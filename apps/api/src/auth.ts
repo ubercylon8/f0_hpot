@@ -63,7 +63,7 @@ export function verifyAgentKey(presented: string, storedHash: string): boolean {
   return presentedHash.length === stored.length && presentedHash.equals(stored);
 }
 
-function isValidAgentCredential(
+export function isValidAgentCredential(
   db: Db,
   agentId: string,
   key: string,
