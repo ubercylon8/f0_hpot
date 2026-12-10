@@ -6,6 +6,7 @@ import {
   tokenTypeSchema,
   tokenStatusSchema,
   incidentSeveritySchema,
+  eventIdSchema,
 } from "@f0/deception-shared";
 import { getTokenType } from "@f0/deception-tokens-core";
 import type { Db } from "../db/index.js";
@@ -13,6 +14,7 @@ import { tokens, incidents, tokenFiles } from "../db/schema.js";
 import { newId, newTokenId } from "../ids.js";
 import type { AlertDispatcher } from "../alerts/dispatcher.js";
 import type { TriggerEvent } from "@f0/deception-shared";
+import { resolveEventTime } from "../ingest/event-time.js";
 import { extractSourceIp, type GeoLookup } from "../geoip.js";
 
 // Whitelist for custom_image uploads (no svg: script-bearing markup).
@@ -403,6 +405,7 @@ export function registerTokenRoutes(
         acknowledged: incidents.acknowledged,
         event: incidents.event,
         seenAt: incidents.seenAt,
+        receivedAt: incidents.receivedAt,
         sourceIp: incidents.sourceIp,
         geo: incidents.geo,
         notes: incidents.notes,
@@ -429,6 +432,7 @@ export function registerTokenRoutes(
         acknowledged: incidents.acknowledged,
         event: incidents.event,
         seenAt: incidents.seenAt,
+        receivedAt: incidents.receivedAt,
         sourceIp: incidents.sourceIp,
         geo: incidents.geo,
         notes: incidents.notes,
@@ -556,6 +560,7 @@ export function registerTokenRoutes(
         .object({
           tokenId: z.string().min(1),
           severity: incidentSeveritySchema.default("medium"),
+          eventId: eventIdSchema.optional(),
           event: z.record(z.string(), z.unknown()),
         })
         .safeParse(request.body);
@@ -595,6 +600,20 @@ export function registerTokenRoutes(
         severity = match.severity;
       }
 
+      // Idempotency: a retried event (same eventId on the same token) answers
+      // with the incident already recorded.
+      const eventId = parsed.data.eventId ?? null;
+      const findDuplicate = () =>
+        eventId === null
+          ? undefined
+          : db
+              .select({ id: incidents.id })
+              .from(incidents)
+              .where(and(eq(incidents.tokenId, token.id), eq(incidents.eventId, eventId)))
+              .get();
+      const existing = findDuplicate();
+      if (existing) return reply.code(200).send({ id: existing.id, duplicate: true });
+
       const incidentId = `inc_${Date.now().toString(36)}${Math.random()
         .toString(36)
         .slice(2, 8)}`;
@@ -602,17 +621,28 @@ export function registerTokenRoutes(
       // the authoritative full record.
       const sourceIp = extractSourceIp(eventRecord) ?? null;
       const geoInfo = sourceIp ? geo.lookup(sourceIp) : null;
-      db.insert(incidents)
-        .values({
-          id: incidentId,
-          tokenId: token.id,
-          severity,
-          event: parsed.data.event,
-          seenAt: new Date().toISOString(),
-          sourceIp,
-          geo: geoInfo,
-        })
-        .run();
+      const receivedAt = new Date();
+      const eventTime = resolveEventTime(eventRecord["timestamp"], receivedAt);
+      try {
+        db.insert(incidents)
+          .values({
+            id: incidentId,
+            tokenId: token.id,
+            severity,
+            event: parsed.data.event,
+            seenAt: eventTime,
+            receivedAt: receivedAt.toISOString(),
+            eventId,
+            sourceIp,
+            geo: geoInfo,
+          })
+          .run();
+      } catch (err) {
+        // Two retries can race past the lookup; the unique index settles it.
+        const raced = findDuplicate();
+        if (raced) return reply.code(200).send({ id: raced.id, duplicate: true });
+        throw err;
+      }
 
       // Fire-and-forget alerting; incident is already durably recorded.
       void dispatcher.dispatch({
@@ -620,7 +650,7 @@ export function registerTokenRoutes(
         tokenType: token.type,
         severity,
         incidentId,
-        seenAt: new Date().toISOString(),
+        seenAt: eventTime,
         event: parsed.data.event as TriggerEvent,
       });
 

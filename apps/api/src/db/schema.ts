@@ -1,4 +1,5 @@
-import { sqliteTable, text, integer, index } from "drizzle-orm/sqlite-core";
+import { sqliteTable, text, integer, index, uniqueIndex } from "drizzle-orm/sqlite-core";
+import { sql } from "drizzle-orm";
 
 export const tokens = sqliteTable(
   "tokens",
@@ -30,6 +31,10 @@ export const incidents = sqliteTable(
     seenAt: text("seen_at")
       .notNull()
       .$defaultFn(() => new Date().toISOString()),
+    // Ingest time; seenAt is when the event happened (see resolveEventTime).
+    receivedAt: text("received_at"),
+    // Sender-supplied idempotency key, unique per token when present.
+    eventId: text("event_id"),
     notes: text("notes"),
     // Extracted at insert time for filtering/enrichment (event JSON holds
     // the authoritative full record).
@@ -40,6 +45,9 @@ export const incidents = sqliteTable(
     index("incidents_token_idx").on(t.tokenId),
     index("incidents_seen_idx").on(t.seenAt),
     index("incidents_source_ip_idx").on(t.sourceIp),
+    uniqueIndex("incidents_event_idx")
+      .on(t.tokenId, t.eventId)
+      .where(sql`${t.eventId} IS NOT NULL`),
   ],
 );
 

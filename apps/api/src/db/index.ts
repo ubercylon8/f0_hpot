@@ -137,6 +137,11 @@ export function migrate(db: Db): void {
   addColumnIfMissing(client, "incidents", "notes", "notes TEXT");
   addColumnIfMissing(client, "incidents", "source_ip", "source_ip TEXT");
   addColumnIfMissing(client, "incidents", "geo", "geo TEXT");
+  addColumnIfMissing(client, "incidents", "received_at", "received_at TEXT");
+  addColumnIfMissing(client, "incidents", "event_id", "event_id TEXT");
+  client.exec(
+    "CREATE UNIQUE INDEX IF NOT EXISTS incidents_event_idx ON incidents (token_id, event_id) WHERE event_id IS NOT NULL",
+  );
   addColumnIfMissing(client, "api_keys", "last_used_at", "last_used_at TEXT");
   addColumnIfMissing(client, "agents", "memo", "memo TEXT");
   client.exec(
