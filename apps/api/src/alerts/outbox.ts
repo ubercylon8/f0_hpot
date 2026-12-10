@@ -20,13 +20,14 @@ const OTHER_TERMINAL = ["dead", "cancelled", "summarized"] as const;
 
 /**
  * Writes an alert and one pending delivery per channel, due now and expiring
- * `maxAgeHours` from now. Returns the alert id, or `null` (writing nothing)
- * when there is no channel to deliver to. Call it inside the transaction
- * that records what the alert is about.
+ * `maxAgeHours` from now. Returns the alert id (`alert.id` when given), or
+ * `null` (writing nothing) when there is no channel to deliver to. Call it
+ * inside the transaction that records what the alert is about.
  */
 export function enqueueAlert(
   tx: DbOrTx,
   alert: {
+    id?: string;
     kind: AlertKind;
     incidentId?: string;
     tokenId?: string;
@@ -38,7 +39,7 @@ export function enqueueAlert(
   maxAgeHours: number,
 ): string | null {
   if (channelIds.length === 0) return null;
-  const alertId = newId("alr");
+  const alertId = alert.id ?? newId("alr");
   const createdAt = now.toISOString();
   const expiresAt = new Date(now.getTime() + maxAgeHours * 3_600_000).toISOString();
   const payload: AlertPayload = { ...alert.payload, alertId };

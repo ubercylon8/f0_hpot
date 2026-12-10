@@ -300,7 +300,28 @@ export class DeliveryWorker {
     const now = this.now();
     const attempts = delivery.attempts + 1;
     const error = message.slice(0, MAX_ERROR_LENGTH);
-    this.db.transaction((tx) => {
+    const recorded = this.db.transaction((tx) => {
+      const current = tx
+        .select({ enabled: alertChannels.enabled })
+        .from(alertChannels)
+        .where(eq(alertChannels.id, channel.id))
+        .get();
+      if (current && !current.enabled) {
+        // Disabled while this send ran: disabling cancels the channel's
+        // queue, and this row was `sending` then, so it is cancelled here
+        // rather than retried. The failure says nothing about health the
+        // operator still wants to know.
+        tx.update(alertDeliveries)
+          .set({
+            status: "cancelled",
+            attempts,
+            lastError: error,
+            updatedAt: new Date(now).toISOString(),
+          })
+          .where(and(eq(alertDeliveries.id, delivery.id), eq(alertDeliveries.status, "sending")))
+          .run();
+        return false;
+      }
       tx.update(alertDeliveries)
         .set({
           status: "pending",
@@ -316,8 +337,9 @@ export class DeliveryWorker {
         .set({ failureCount: sql`${alertChannels.failureCount} + 1` })
         .where(eq(alertChannels.id, channel.id))
         .run();
+      return true;
     });
-    this.callHook("onResult", () => this.hooks.onResult?.(channel.id, false, error));
+    if (recorded) this.callHook("onResult", () => this.hooks.onResult?.(channel.id, false, error));
   }
 
   private callHook(name: string, fn: () => void): void {

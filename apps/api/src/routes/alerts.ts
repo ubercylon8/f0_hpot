@@ -61,8 +61,16 @@ export function registerAlertRoutes(
 ): void {
   app.get("/api/v1/alert-channels", async () => {
     // Secrets are write-only: the console never needs them back.
+    // The health columns (failing_since, last_error, ...) are not part of this response yet.
     return db
-      .select()
+      .select({
+        id: alertChannels.id,
+        kind: alertChannels.kind,
+        config: alertChannels.config,
+        enabled: alertChannels.enabled,
+        failureCount: alertChannels.failureCount,
+        createdAt: alertChannels.createdAt,
+      })
       .from(alertChannels)
       .orderBy(desc(alertChannels.createdAt))
       .all()
@@ -128,11 +136,18 @@ export function registerAlertRoutes(
       .get();
     if (!existing) return reply.notFound("channel not found");
 
-    const patch: { enabled?: boolean; failureCount?: number; config?: unknown } = {};
+    const patch: Partial<typeof alertChannels.$inferInsert> = {};
     if (parsed.data.enabled !== undefined) {
-      // Re-enabling clears the circuit breaker, as before.
+      // Enabling or disabling restarts the consecutive-failure count.
       patch.enabled = parsed.data.enabled;
       patch.failureCount = 0;
+      if (parsed.data.enabled) {
+        // A re-enabled channel starts clean: no failing state, no stale
+        // error, and no mark from the pre-outbox breaker.
+        patch.failingSince = null;
+        patch.lastError = null;
+        patch.legacyBreakerDisabled = false;
+      }
     }
 
     if (parsed.data.config) {
@@ -169,7 +184,7 @@ export function registerAlertRoutes(
         return reply.badRequest(result.error.issues.map((i) => i.message).join("; "));
       }
       patch.config = result.data;
-      // A reconfigured channel deserves a fresh start on the breaker.
+      // Failures against the old configuration say nothing about the new one.
       patch.failureCount = 0;
     }
 

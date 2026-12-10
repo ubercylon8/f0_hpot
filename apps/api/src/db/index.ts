@@ -2,6 +2,7 @@ import { drizzle } from "drizzle-orm/better-sqlite3";
 import type { BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
 import Database from "better-sqlite3";
 import * as schema from "./schema.js";
+import { markLegacyBreakerDisabled } from "../alerts/health.js";
 
 export type Db = BetterSQLite3Database<typeof schema>;
 
@@ -204,6 +205,20 @@ export function migrate(db: Db): void {
   client.exec(
     "CREATE UNIQUE INDEX IF NOT EXISTS incidents_event_idx ON incidents (token_id, event_id) WHERE event_id IS NOT NULL",
   );
+  addColumnIfMissing(client, "alert_channels", "failing_since", "failing_since TEXT");
+  addColumnIfMissing(client, "alert_channels", "last_success_at", "last_success_at TEXT");
+  addColumnIfMissing(client, "alert_channels", "last_error", "last_error TEXT");
+  if (
+    addColumnIfMissing(
+      client,
+      "alert_channels",
+      "legacy_breaker_disabled",
+      "legacy_breaker_disabled INTEGER NOT NULL DEFAULT 0",
+    )
+  ) {
+    // Only on the upgrade itself: afterwards the mark is the operator's to clear.
+    markLegacyBreakerDisabled(client);
+  }
   addColumnIfMissing(client, "api_keys", "last_used_at", "last_used_at TEXT");
   addColumnIfMissing(client, "agents", "memo", "memo TEXT");
   client.exec(
@@ -211,14 +226,15 @@ export function migrate(db: Db): void {
   );
 }
 
+/** Adds the column unless it exists; returns whether it added it. */
 function addColumnIfMissing(
   client: Database.Database,
   table: string,
   column: string,
   ddl: string,
-): void {
+): boolean {
   const cols = client.pragma(`table_info(${table})`) as { name: string }[];
-  if (!cols.some((c) => c.name === column)) {
-    client.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl}`);
-  }
+  if (cols.some((c) => c.name === column)) return false;
+  client.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl}`);
+  return true;
 }

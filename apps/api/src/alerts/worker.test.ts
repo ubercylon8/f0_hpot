@@ -351,6 +351,28 @@ describe("DeliveryWorker", () => {
     expect(row(d)).toMatchObject({ status: "pending", attempts: 0 });
   });
 
+  it("a send that fails after its channel was disabled cancels the delivery", async () => {
+    addChannel("chan_a", "slow");
+    const d = enqueue("chan_a");
+    let fail: (e: Error) => void = () => {};
+    const slow: AlertSender = {
+      send: () => new Promise<void>((_, reject) => (fail = reject)),
+    };
+    const results: boolean[] = [];
+    const worker = makeWorker({ slow }, { onResult: (_c, ok) => results.push(ok) });
+
+    const pass = worker.tick();
+    expect(status(d)).toBe("sending");
+    // What PATCH { enabled: false } does: the in-flight row is not pending, so it is not cancelled there.
+    client.prepare("UPDATE alert_channels SET enabled = 0, failure_count = 0 WHERE id = 'chan_a'").run();
+    fail(new SendError("x", 503));
+    await pass;
+
+    expect(row(d)).toMatchObject({ status: "cancelled", attempts: 1 });
+    expect(failureCount("chan_a")).toBe(0);
+    expect(results).toEqual([]);
+  });
+
   it("a channel kind with no sender is a non-blocking failure", async () => {
     addChannel("chan_a", "carrier_pigeon");
     const d1 = enqueue("chan_a");

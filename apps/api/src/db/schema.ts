@@ -109,10 +109,19 @@ export const alertChannels = sqliteTable("alert_channels", {
   kind: text("kind").notNull(),
   config: text("config", { mode: "json" }).notNull().default("{}"),
   enabled: integer("enabled", { mode: "boolean" }).notNull().default(true),
+  // Consecutive failed attempts, reset by any success (see alerts/health.ts).
   failureCount: integer("failure_count").notNull().default(0),
   createdAt: text("created_at")
     .notNull()
     .$defaultFn(() => new Date().toISOString()),
+  // Set when failure_count reaches the failing threshold; cleared by a success.
+  failingSince: text("failing_since"),
+  lastSuccessAt: text("last_success_at"),
+  lastError: text("last_error"),
+  // Turned off by the pre-outbox circuit breaker, marked once at upgrade.
+  legacyBreakerDisabled: integer("legacy_breaker_disabled", { mode: "boolean" })
+    .notNull()
+    .default(false),
 });
 
 /**

@@ -34,7 +34,7 @@ export const syslogSender: AlertSender = {
         if (err) reject(err);
         else resolve();
       });
-      // UDP is fire-and-forget; don't hang the dispatcher.
+      // UDP is fire-and-forget: settle after 2 s so the send never holds the channel's queue.
       setTimeout(() => {
         try {
           sock.close();

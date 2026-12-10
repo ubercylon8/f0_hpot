@@ -11,6 +11,7 @@ import { registerStatsRoutes } from "./routes/stats.js";
 import { registerStatusRoutes } from "./routes/status.js";
 import { registerCodeSignRoutes } from "./routes/codesign.js";
 import { registerEnrollmentRoutes } from "./routes/enrollment.js";
+import { ChannelHealth } from "./alerts/health.js";
 import { AlertPipeline } from "./alerts/pipeline.js";
 import { senders as defaultSenders } from "./alerts/senders.js";
 import { ThrottleStore } from "./alerts/throttle.js";
@@ -90,12 +91,15 @@ export function buildServer(
     maxPerMinute: positiveIntEnv("F0_MAX_ALERTS_PER_MINUTE", 1),
     maxPerTokenPerMinute: positiveIntEnv("F0_MAX_ALERTS_PER_TOKEN_PER_MINUTE", 10),
   });
-  const pipeline = new AlertPipeline(db, worker, throttle, {
-    maxAgeHours: positiveIntEnv("F0_ALERT_MAX_AGE_HOURS", 24),
-    now,
-    senders,
-  });
+  const maxAgeHours = positiveIntEnv("F0_ALERT_MAX_AGE_HOURS", 24);
+  const pipeline = new AlertPipeline(db, worker, throttle, { maxAgeHours, now, senders });
+  const health = new ChannelHealth(db, { maxAgeHours, now });
   worker.setHooks({ onTick: (t) => pipeline.sweep(t) });
+  worker.setHooks({
+    onResult: (channelId, ok, error) => health.onResult(channelId, ok, error),
+    onDelivered: (deliveryId) => health.onDelivered(deliveryId),
+    onDead: (deliveryIds) => health.onDead(deliveryIds),
+  });
   // Digests for windows that fell due while the API was down.
   pipeline.sweep(now());
   app.addHook("onClose", async () => {
