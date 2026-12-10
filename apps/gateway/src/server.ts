@@ -3,6 +3,7 @@ import { startDnsServer, extractTokenHints } from "./dns.js";
 import { startSmtpServer } from "./smtp.js";
 import { extractTokenHints as extractHostHints } from "./http.js";
 import { artifactResponder } from "./artifacts.js";
+import { parseTrustedProxies } from "./client-ip.js";
 import { matchEventToType } from "@f0/deception-tokens-core";
 
 const baseDomains = (process.env.F0_TOKEN_DOMAINS ?? "tokens.example.com")
@@ -14,6 +15,7 @@ const gatewayOrigin =
   process.env.F0_GATEWAY_ORIGIN ?? `http://${baseDomains[0]}:${process.env.F0_HTTP_PORT ?? 8080}`;
 const apiBaseUrl = process.env.F0_API_BASE_URL ?? "http://127.0.0.1:8443";
 const apiInternalSecret = process.env.F0_INTERNAL_SECRET;
+const trustedProxies = parseTrustedProxies(process.env.F0_TRUSTED_PROXIES);
 
 async function forwardIncident(body: unknown): Promise<void> {
   try {
@@ -72,8 +74,9 @@ const dnsPort = Number(process.env.F0_DNS_PORT ?? 5353);
 startHttpServer({
   port: httpPort,
   baseDomains,
+  trustedProxies,
   onEvent,
-  respond: artifactResponder({ gatewayOrigin, apiBaseUrl, apiInternalSecret }),
+  respond: artifactResponder({ gatewayOrigin, apiBaseUrl, apiInternalSecret, trustedProxies }),
 }).listen(httpPort, () => console.log(`gateway HTTP listening on :${httpPort}`));
 
 startDnsServer({
