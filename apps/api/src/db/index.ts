@@ -170,6 +170,30 @@ export function migrate(db: Db): void {
     );
   `);
 
+  // Alert throttle and digests (see alerts/throttle.ts). window_start and
+  // last_hit_at are epoch milliseconds, window_len_s is seconds.
+  client.exec(`
+    CREATE TABLE IF NOT EXISTS alert_throttle (
+      token_id TEXT NOT NULL,
+      source_ip TEXT NOT NULL,
+      window_start INTEGER NOT NULL,
+      window_len_s INTEGER NOT NULL,
+      alerted INTEGER NOT NULL DEFAULT 0,
+      suppressed INTEGER NOT NULL DEFAULT 0,
+      max_severity_alerted TEXT NOT NULL,
+      max_severity_suppressed TEXT,
+      first_suppressed_at TEXT,
+      last_hit_at INTEGER NOT NULL,
+      last_incident_id TEXT NOT NULL,
+      sources TEXT,
+      PRIMARY KEY (token_id, source_ip)
+    );
+    CREATE INDEX IF NOT EXISTS alert_throttle_window_end_idx
+      ON alert_throttle (window_start + window_len_s * 1000);
+    CREATE INDEX IF NOT EXISTS alert_throttle_quiet_idx
+      ON alert_throttle (last_hit_at) WHERE suppressed > 0;
+  `);
+
   // Additive column migrations (SQLite has no IF NOT EXISTS for columns).
   addColumnIfMissing(client, "incidents", "notes", "notes TEXT");
   addColumnIfMissing(client, "incidents", "source_ip", "source_ip TEXT");

@@ -1,5 +1,6 @@
-import { sqliteTable, text, integer, index, uniqueIndex } from "drizzle-orm/sqlite-core";
+import { sqliteTable, text, integer, index, primaryKey, uniqueIndex } from "drizzle-orm/sqlite-core";
 import { sql } from "drizzle-orm";
+import type { IncidentSeverity } from "@f0/deception-shared";
 
 export const tokens = sqliteTable(
   "tokens",
@@ -153,6 +154,38 @@ export const alertDeliveries = sqliteTable(
   (t) => [
     index("alert_deliveries_due_idx").on(t.status, t.nextAttemptAt),
     index("alert_deliveries_channel_idx").on(t.channelId, t.createdAt),
+  ],
+);
+
+/**
+ * Alert throttle state (see alerts/throttle.ts), one row per (token, source)
+ * with an open window. `source_ip` is "-" for an absent source and "*" for
+ * the token-level row. `window_start` and `last_hit_at` are epoch
+ * milliseconds; `window_len_s` is seconds; `first_suppressed_at` is ISO-8601.
+ * `sources` (token-level row only) maps address → suppressed hit count.
+ */
+export const alertThrottle = sqliteTable(
+  "alert_throttle",
+  {
+    tokenId: text("token_id").notNull(),
+    sourceIp: text("source_ip").notNull(),
+    windowStart: integer("window_start").notNull(),
+    windowLenS: integer("window_len_s").notNull(),
+    alerted: integer("alerted").notNull().default(0),
+    suppressed: integer("suppressed").notNull().default(0),
+    maxSeverityAlerted: text("max_severity_alerted").$type<IncidentSeverity>().notNull(),
+    maxSeveritySuppressed: text("max_severity_suppressed").$type<IncidentSeverity>(),
+    firstSuppressedAt: text("first_suppressed_at"),
+    lastHitAt: integer("last_hit_at").notNull(),
+    lastIncidentId: text("last_incident_id").notNull(),
+    sources: text("sources", { mode: "json" }).$type<Record<string, number>>(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.tokenId, t.sourceIp] }),
+    // closeDue: a window's end, and the quiet deadline of rows holding
+    // suppressed hits. The query must spell these expressions the same way.
+    index("alert_throttle_window_end_idx").on(sql`${t.windowStart} + ${t.windowLenS} * 1000`),
+    index("alert_throttle_quiet_idx").on(t.lastHitAt).where(sql`${t.suppressed} > 0`),
   ],
 );
 
