@@ -11,7 +11,11 @@ import { registerStatsRoutes } from "./routes/stats.js";
 import { registerStatusRoutes } from "./routes/status.js";
 import { registerCodeSignRoutes } from "./routes/codesign.js";
 import { registerEnrollmentRoutes } from "./routes/enrollment.js";
-import { AlertDispatcher } from "./alerts/dispatcher.js";
+import { AlertPipeline } from "./alerts/pipeline.js";
+import { senders as defaultSenders } from "./alerts/senders.js";
+import { ThrottleStore } from "./alerts/throttle.js";
+import type { AlertSender } from "./alerts/types.js";
+import { DeliveryWorker } from "./alerts/worker.js";
 import { buildAuthContext, isOpenMode, makeAuthHook } from "./auth.js";
 import { createGeoLookup } from "./geoip.js";
 import {
@@ -21,7 +25,18 @@ import {
   parseTrustedProxies,
 } from "./rate-limit.js";
 
-export function buildServer(opts: { dbPath?: string } = {}) {
+/** A positive integer from the environment, or `fallback` for anything else. */
+function positiveIntEnv(name: string, fallback: number): number {
+  const raw = process.env[name]?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return fallback;
+  const n = Number(raw);
+  return Number.isSafeInteger(n) && n > 0 ? n : fallback;
+}
+
+export function buildServer(
+  opts: { dbPath?: string; senders?: Record<string, AlertSender>; now?: () => number } = {},
+) {
+  const now = opts.now ?? Date.now;
   const dbPath = opts.dbPath ?? process.env.F0_DB_PATH ?? "./f0_deception.db";
   const db = createDb(dbPath);
   migrate(db);
@@ -67,8 +82,24 @@ export function buildServer(opts: { dbPath?: string } = {}) {
     );
   }
 
-  const dispatcher = new AlertDispatcher(db, {
-    maxAlertsPerMinute: Number(process.env.F0_MAX_ALERTS_PER_MINUTE ?? 1),
+  // Alert outbox: ingest enqueues inside its transaction, the worker delivers.
+  // The worker is started by the entry point below, never here (tests tick it).
+  const senders = opts.senders ?? defaultSenders;
+  const worker = new DeliveryWorker(db, { senders, now });
+  const throttle = new ThrottleStore({
+    maxPerMinute: positiveIntEnv("F0_MAX_ALERTS_PER_MINUTE", 1),
+    maxPerTokenPerMinute: positiveIntEnv("F0_MAX_ALERTS_PER_TOKEN_PER_MINUTE", 10),
+  });
+  const pipeline = new AlertPipeline(db, worker, throttle, {
+    maxAgeHours: positiveIntEnv("F0_ALERT_MAX_AGE_HOURS", 24),
+    now,
+    senders,
+  });
+  worker.setHooks({ onTick: (t) => pipeline.sweep(t) });
+  // Digests for windows that fell due while the API was down.
+  pipeline.sweep(now());
+  app.addHook("onClose", async () => {
+    await worker.stop();
   });
   const geo = createGeoLookup(process.env.F0_GEOIP_DB, {
     warn: (msg) => app.log.warn(msg),
@@ -76,8 +107,8 @@ export function buildServer(opts: { dbPath?: string } = {}) {
 
   app.after(() => {
     registerAuthRoutes(app, db, authCtx);
-    registerTokenRoutes(app, db, dispatcher, geo);
-    registerAlertRoutes(app, db, dispatcher);
+    registerTokenRoutes(app, db, pipeline, geo, now);
+    registerAlertRoutes(app, db, pipeline, now);
     registerAgentRoutes(app, db);
     registerReleaseRoutes(app, db);
     registerCodeSignRoutes(app, db);
@@ -89,11 +120,12 @@ export function buildServer(opts: { dbPath?: string } = {}) {
     });
   });
 
-  return { app, db };
+  return { app, db, worker, pipeline };
 }
 
 if (process.argv[1] && import.meta.url.endsWith(process.argv[1].split("/").pop()!)) {
-  const { app } = buildServer();
+  const { app, worker } = buildServer();
+  worker.start();
   const port = Number(process.env.F0_API_PORT ?? 8443);
   app
     .listen({ port, host: "0.0.0.0" })

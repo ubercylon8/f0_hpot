@@ -200,6 +200,7 @@ export function migrate(db: Db): void {
   addColumnIfMissing(client, "incidents", "geo", "geo TEXT");
   addColumnIfMissing(client, "incidents", "received_at", "received_at TEXT");
   addColumnIfMissing(client, "incidents", "event_id", "event_id TEXT");
+  addColumnIfMissing(client, "incidents", "throttled", "throttled INTEGER NOT NULL DEFAULT 0");
   client.exec(
     "CREATE UNIQUE INDEX IF NOT EXISTS incidents_event_idx ON incidents (token_id, event_id) WHERE event_id IS NOT NULL",
   );

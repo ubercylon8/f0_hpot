@@ -63,7 +63,9 @@ F0_API_BASE_URL=http://127.0.0.1:18443 F0_HTTP_PORT=18080 F0_DNS_PORT=15353 npx 
 | `F0_HTTP_PORT` / `F0_DNS_PORT` / `F0_SMTP_PORT` | gateway | `8080`/`5353`/`2525` | listener ports |
 | `F0_MAIL_DOMAINS` | gateway smtp | = token domains | accepted email-token domains |
 | `F0_API_BASE_URL` | gateway, mcp | `http://127.0.0.1:8443` | console API location |
-| `F0_MAX_ALERTS_PER_MINUTE` | api | `1` | alert throttle per (token, source IP) |
+| `F0_MAX_ALERTS_PER_MINUTE` | api | `1` | alert throttle per (token, source IP): immediate alerts in the first 60 s window |
+| `F0_MAX_ALERTS_PER_TOKEN_PER_MINUTE` | api | `10` | immediate-alert ceiling per token across all sources; hits beyond it go to a digest |
+| `F0_ALERT_MAX_AGE_HOURS` | api | `24` | age at which an undelivered alert is given up (delivery marked `dead`) |
 | `F0_TRUSTED_PROXIES` | api, gateway | unset (no proxy trusted) | comma-separated proxy IPs whose `X-Forwarded-For` is trusted; name the proxy alone, never a network |
 | `F0_GEOIP_DB` | api | unset (disabled) | MaxMind .mmdb path for incident source-IP geo enrichment |
 | `F0_ADMIN_TOKEN` | api | unset (open-mode if no keys) | console master key; bootstrap for `POST /api/v1/auth/keys` |

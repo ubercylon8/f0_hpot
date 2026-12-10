@@ -36,6 +36,8 @@ export const incidents = sqliteTable(
     receivedAt: text("received_at"),
     // Sender-supplied idempotency key, unique per token when present.
     eventId: text("event_id"),
+    // The alert throttle suppressed this incident; a digest reports it.
+    throttled: integer("throttled", { mode: "boolean" }).notNull().default(false),
     notes: text("notes"),
     // Extracted at insert time for filtering/enrichment (event JSON holds
     // the authoritative full record).

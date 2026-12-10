@@ -7,13 +7,13 @@ import {
   tokenStatusSchema,
   incidentSeveritySchema,
   eventIdSchema,
+  type IncidentSeverity,
 } from "@f0/deception-shared";
 import { getTokenType } from "@f0/deception-tokens-core";
 import type { Db } from "../db/index.js";
-import { tokens, incidents, tokenFiles } from "../db/schema.js";
+import { tokens, incidents, tokenFiles, alertThrottle } from "../db/schema.js";
 import { newId, newTokenId } from "../ids.js";
-import type { AlertDispatcher } from "../alerts/dispatcher.js";
-import type { TriggerEvent } from "@f0/deception-shared";
+import type { AlertPipeline } from "../alerts/pipeline.js";
 import { resolveEventTime } from "../ingest/event-time.js";
 import { extractSourceIp, type GeoLookup } from "../geoip.js";
 
@@ -31,8 +31,9 @@ const IMAGE_CONTENT_TYPES = new Set([
 export function registerTokenRoutes(
   app: FastifyInstance,
   db: Db,
-  dispatcher: AlertDispatcher,
+  pipeline: AlertPipeline,
   geo: GeoLookup,
+  now: () => number = Date.now,
 ): void {
   app.post("/api/v1/tokens", async (request, reply) => {
       const parsed = z
@@ -583,7 +584,7 @@ export function registerTokenRoutes(
       const agentReported =
         typeof detail?.["sensor"] === "string" && detail["sensor"].length > 0;
 
-      let severity: string;
+      let severity: IncidentSeverity;
       if (agentReported) {
         severity = parsed.data.severity;
       } else {
@@ -621,38 +622,45 @@ export function registerTokenRoutes(
       // the authoritative full record.
       const sourceIp = extractSourceIp(eventRecord) ?? null;
       const geoInfo = sourceIp ? geo.lookup(sourceIp) : null;
-      const receivedAt = new Date();
+      const receivedAt = new Date(now());
       const eventTime = resolveEventTime(eventRecord["timestamp"], receivedAt);
+      // One transaction: the incident, the throttle decision and its alert
+      // commit together or not at all.
       try {
-        db.insert(incidents)
-          .values({
-            id: incidentId,
+        db.transaction((tx) => {
+          const { throttled } = pipeline.recordIncident(tx, {
+            incidentId,
             tokenId: token.id,
+            tokenType: token.type,
             severity,
-            event: parsed.data.event,
+            sourceIp,
             seenAt: eventTime,
             receivedAt: receivedAt.toISOString(),
-            eventId,
-            sourceIp,
-            geo: geoInfo,
-          })
-          .run();
+            event: parsed.data.event,
+          });
+          tx.insert(incidents)
+            .values({
+              id: incidentId,
+              tokenId: token.id,
+              severity,
+              event: parsed.data.event,
+              seenAt: eventTime,
+              receivedAt: receivedAt.toISOString(),
+              eventId,
+              sourceIp,
+              geo: geoInfo,
+              throttled,
+            })
+            .run();
+        });
       } catch (err) {
-        // Two retries can race past the lookup; the unique index settles it.
+        // Two retries can race past the lookup; the unique index settles it
+        // and the rollback takes the alert and throttle change with it.
         const raced = findDuplicate();
         if (raced) return reply.code(200).send({ id: raced.id, duplicate: true });
         throw err;
       }
-
-      // Fire-and-forget alerting; incident is already durably recorded.
-      void dispatcher.dispatch({
-        tokenId: token.id,
-        tokenType: token.type,
-        severity,
-        incidentId,
-        seenAt: eventTime,
-        event: parsed.data.event as TriggerEvent,
-      });
+      pipeline.afterCommit();
 
       return reply.code(201).send({ id: incidentId });
   });
@@ -663,9 +671,13 @@ function gatewayOriginFor(_tokenId: string): string {
   return process.env.F0_GATEWAY_ORIGIN ?? `https://${baseDomain}`;
 }
 
-/** Hard delete: token + its files + its incident history. */
+/**
+ * Hard delete: token + its files + its incident history + its throttle
+ * state. Alerts already in the outbox are snapshots and are still delivered.
+ */
 function hardDeleteToken(db: Db, id: string): void {
   db.delete(incidents).where(eq(incidents.tokenId, id)).run();
+  db.delete(alertThrottle).where(eq(alertThrottle.tokenId, id)).run();
   db.delete(tokenFiles).where(eq(tokenFiles.tokenId, id)).run();
   db.delete(tokens).where(eq(tokens.id, id)).run();
 }

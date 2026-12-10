@@ -1,10 +1,10 @@
-import { eq, desc } from "drizzle-orm";
+import { and, eq, desc } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import type { Db } from "../db/index.js";
-import { alertChannels } from "../db/schema.js";
+import { alertChannels, alertDeliveries } from "../db/schema.js";
 import { newId } from "../ids.js";
-import type { AlertDispatcher } from "../alerts/dispatcher.js";
+import type { AlertPipeline } from "../alerts/pipeline.js";
 import { alertChannelKindSchema } from "@f0/deception-shared";
 
 const channelConfigSchemas: Record<string, z.ZodType> = {
@@ -56,7 +56,8 @@ function maskSecrets(config: Record<string, unknown>): Record<string, unknown> {
 export function registerAlertRoutes(
   app: FastifyInstance,
   db: Db,
-  dispatcher: AlertDispatcher,
+  pipeline: AlertPipeline,
+  now: () => number = Date.now,
 ): void {
   app.get("/api/v1/alert-channels", async () => {
     // Secrets are write-only: the console never needs them back.
@@ -172,14 +173,23 @@ export function registerAlertRoutes(
       patch.failureCount = 0;
     }
 
-    db.update(alertChannels).set(patch).where(eq(alertChannels.id, id)).run();
+    db.transaction((tx) => {
+      tx.update(alertChannels).set(patch).where(eq(alertChannels.id, id)).run();
+      if (patch.enabled === false) {
+        // A disabled channel takes nothing from the outbox, queued or new.
+        tx.update(alertDeliveries)
+          .set({ status: "cancelled", updatedAt: new Date(now()).toISOString() })
+          .where(and(eq(alertDeliveries.channelId, id), eq(alertDeliveries.status, "pending")))
+          .run();
+      }
+    });
     return reply.send({ ok: true });
   });
 
   app.post("/api/v1/alert-channels/:id/test", async (request, reply) => {
     const { id } = request.params as { id: string };
     try {
-      await dispatcher.testChannel(id);
+      await pipeline.testChannel(id);
     } catch (err) {
       return reply.badRequest(
         `test delivery failed: ${err instanceof Error ? err.message : String(err)}`,

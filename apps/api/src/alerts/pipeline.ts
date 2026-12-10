@@ -1,0 +1,198 @@
+/*
+ * Copyright 2026 The f0_hpot Authors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+import type { IncidentSeverity, TriggerEvent } from "@f0/deception-shared";
+import { eq } from "drizzle-orm";
+import type { Db } from "../db/index.js";
+import { alertChannels, incidents, tokens } from "../db/schema.js";
+import { enqueueAlert, type DbOrTx } from "./outbox.js";
+import { senders as defaultSenders } from "./senders.js";
+import type { DigestSpec, ThrottleStore } from "./throttle.js";
+import type { AlertSender } from "./types.js";
+import type { DeliveryWorker } from "./worker.js";
+
+/** What ingest knows about an incident when it records it. */
+export interface IncidentAlert {
+  incidentId: string;
+  tokenId: string;
+  tokenType: string;
+  severity: IncidentSeverity;
+  sourceIp: string | null;
+  seenAt: string;
+  receivedAt: string;
+  event: Record<string, unknown>;
+}
+
+/**
+ * Turns incidents into alerts in the outbox (spec §4.3–4.4). Ingest calls
+ * `recordIncident` inside its transaction, so the incident, the throttle
+ * decision and the alert commit together; the delivery worker sends them.
+ */
+export class AlertPipeline {
+  private readonly now: () => number;
+  private readonly senders: Record<string, AlertSender>;
+
+  constructor(
+    private readonly db: Db,
+    private readonly worker: DeliveryWorker,
+    private readonly throttle: ThrottleStore,
+    private readonly opts: {
+      maxAgeHours: number;
+      now?: () => number;
+      senders?: Record<string, AlertSender>;
+    },
+  ) {
+    this.now = opts.now ?? Date.now;
+    this.senders = opts.senders ?? defaultSenders;
+  }
+
+  /**
+   * Takes the throttle decision for an incident and, when it alerts, enqueues
+   * an `incident` alert to every enabled channel. Due windows are closed
+   * first, so one that expired between worker ticks cannot suppress this hit.
+   * Everything is written through `tx`.
+   */
+  recordIncident(tx: DbOrTx, inc: IncidentAlert): { throttled: boolean } {
+    const now = this.now();
+    this.closeDueWindows(tx, now);
+    const { alert } = this.throttle.decide(tx, {
+      tokenId: inc.tokenId,
+      sourceIp: inc.sourceIp,
+      severity: inc.severity,
+      incidentId: inc.incidentId,
+      now,
+    });
+    if (alert) {
+      enqueueAlert(
+        tx,
+        {
+          kind: "incident",
+          incidentId: inc.incidentId,
+          tokenId: inc.tokenId,
+          severity: inc.severity,
+          payload: {
+            kind: "incident",
+            incidentId: inc.incidentId,
+            tokenId: inc.tokenId,
+            tokenType: inc.tokenType,
+            severity: inc.severity,
+            seenAt: inc.seenAt,
+            receivedAt: inc.receivedAt,
+            event: inc.event as TriggerEvent,
+          },
+        },
+        enabledChannelIds(tx),
+        new Date(now),
+        this.opts.maxAgeHours,
+      );
+    }
+    return { throttled: !alert };
+  }
+
+  /** Closes the throttle windows due at `now` and enqueues their digests. */
+  sweep(now: number): void {
+    this.db.transaction((tx) => this.closeDueWindows(tx, now));
+  }
+
+  /** Call once the ingest transaction has committed. */
+  afterCommit(): void {
+    this.worker.nudge();
+  }
+
+  /**
+   * Sends a sample alert to one channel now, outside the outbox: nothing is
+   * recorded and the channel's health is untouched. Throws what the sender
+   * throws.
+   */
+  async testChannel(channelId: string): Promise<void> {
+    const channel = this.db
+      .select()
+      .from(alertChannels)
+      .where(eq(alertChannels.id, channelId))
+      .get();
+    if (!channel) throw new Error("channel not found");
+    const sender = this.senders[channel.kind];
+    if (!sender) throw new Error(`unknown channel kind: ${channel.kind}`);
+    const nowIso = new Date(this.now()).toISOString();
+    await sender.send(channel.config as Record<string, unknown>, {
+      alertId: "test",
+      kind: "incident",
+      receivedAt: nowIso,
+      tokenId: "test00000000",
+      tokenType: "test",
+      severity: "low",
+      incidentId: "test",
+      seenAt: nowIso,
+      event: {
+        kind: "http",
+        tokenHint: "test00000000",
+        timestamp: nowIso,
+        sourceIp: "127.0.0.1",
+        http: { method: "GET", host: "test.tokens.invalid", path: "/test" },
+      },
+    });
+  }
+
+  private closeDueWindows(tx: DbOrTx, now: number): void {
+    const due = this.throttle.closeDue(tx, now);
+    if (due.length === 0) return;
+    const channelIds = enabledChannelIds(tx);
+    for (const spec of due) this.enqueueDigest(tx, spec, channelIds, now);
+  }
+
+  /**
+   * One `digest` alert. Its legacy fields describe the latest suppressed
+   * incident; a token that no longer exists gets no digest.
+   */
+  private enqueueDigest(tx: DbOrTx, spec: DigestSpec, channelIds: string[], now: number): void {
+    const token = tx
+      .select({ type: tokens.type })
+      .from(tokens)
+      .where(eq(tokens.id, spec.tokenId))
+      .get();
+    if (!token) return;
+    const last = tx
+      .select({ event: incidents.event, seenAt: incidents.seenAt, receivedAt: incidents.receivedAt })
+      .from(incidents)
+      .where(eq(incidents.id, spec.lastIncidentId))
+      .get();
+    enqueueAlert(
+      tx,
+      {
+        kind: "digest",
+        incidentId: spec.lastIncidentId,
+        tokenId: spec.tokenId,
+        severity: spec.severity,
+        payload: {
+          kind: "digest",
+          incidentId: spec.lastIncidentId,
+          tokenId: spec.tokenId,
+          tokenType: token.type,
+          severity: spec.severity,
+          seenAt: last?.seenAt ?? spec.lastAt,
+          receivedAt: last?.receivedAt ?? spec.lastAt,
+          event: (last?.event ?? {}) as TriggerEvent,
+          digest: {
+            suppressedCount: spec.suppressedCount,
+            firstAt: spec.firstAt,
+            lastAt: spec.lastAt,
+            ...(spec.sources ? { sources: spec.sources } : {}),
+          },
+        },
+      },
+      channelIds,
+      new Date(now),
+      this.opts.maxAgeHours,
+    );
+  }
+}
+
+function enabledChannelIds(tx: DbOrTx): string[] {
+  return tx
+    .select({ id: alertChannels.id })
+    .from(alertChannels)
+    .where(eq(alertChannels.enabled, true))
+    .all()
+    .map((c) => c.id);
+}

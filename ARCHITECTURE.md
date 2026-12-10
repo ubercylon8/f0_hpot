@@ -41,11 +41,11 @@ flowchart TD
         F -->|no| H[run the token's own matchTrigger]
         H -->|no match| E
         H -->|match| I[severity from the match]
-        G --> J[(incident recorded<br/>SQLite WAL)]
+        G --> J[(one transaction: incident recorded,<br/>throttle decision, alert enqueued<br/>SQLite WAL)]
         I --> J
     end
 
-    J --> K[alert fan-out<br/>throttled per token + source IP]
+    J --> K[alert outbox with retries<br/>throttled hits reported as digests]
     K --> L[email · webhook · syslog · elasticsearch · loki]
 ```
 
@@ -130,10 +130,15 @@ authoritative record. The source IP is extracted once at ingest and, if a
 MaxMind-format database is configured, enriched with geo data — enrichment
 failure never blocks ingest.
 
-Alert dispatch is fire-and-forget once the incident is durable, and throttled
-per `(token, source IP)` pair. Without that throttle, one attacker refreshing a
-cloned login page would generate one alert per request, and the first genuinely
-interesting event would arrive on page four of an inbox.
+Alerting is an outbox with retries. The incident, the throttle decision and
+the alert (one delivery per enabled channel) are written in one transaction, so
+a crash cannot leave an incident that never alerts; a worker in the API then
+delivers each alert, retrying with backoff until it succeeds or expires. The
+throttle is kept per `(token, source IP)` pair, with a ceiling per token, and
+throttled hits are reported as digests rather than dropped. Without that
+throttle, one attacker refreshing a cloned login page would generate one alert
+per request, and the first genuinely interesting event would arrive on page
+four of an inbox.
 
 ## Components
 
@@ -395,6 +400,6 @@ configuration comes from `F0_*` environment variables with no secrets in code.
 | What does an artifact actually serve? | `apps/gateway/src/artifacts.ts` |
 | Is this event a trigger? | `apps/api/src/routes/tokens.ts` (`POST /api/v1/incidents`) |
 | What are the token types? | `packages/tokens-core/src/registry.ts` |
-| How are alerts throttled and dispatched? | `apps/api/src/alerts/dispatcher.ts` |
+| How are alerts throttled and delivered? | `apps/api/src/alerts/pipeline.ts`, `throttle.ts`, `worker.ts` |
 | What does an agent do on each beat? | `agent/main.go`, `apps/api/src/routes/agents.ts` |
 | What shapes cross app boundaries? | `packages/shared/src/` |
