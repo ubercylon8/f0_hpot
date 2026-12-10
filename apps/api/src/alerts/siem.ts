@@ -1,3 +1,4 @@
+import { summaryLine } from "./render.js";
 import { SendError, type AlertSender } from "./types.js";
 
 interface ElasticConfig {
@@ -34,6 +35,10 @@ export const elasticsearchSender: AlertSender = {
         incident_id: alert.incidentId,
         source_ip: alert.event.sourceIp,
         event: alert.event,
+        kind: alert.kind,
+        alert_id: alert.alertId,
+        ...(alert.digest ? { digest: alert.digest } : {}),
+        ...(alert.system ? { system: alert.system } : {}),
       }),
       signal: AbortSignal.timeout(10_000),
     });
@@ -60,6 +65,7 @@ export const lokiSender: AlertSender = {
       throw new Error("loki config requires an http(s) url");
     }
     const line =
+      summaryLine(alert) ??
       `canary_triggered token=${alert.tokenId} type=${alert.tokenType} ` +
       `severity=${alert.severity} source=${alert.event.sourceIp} ` +
       `incident=${alert.incidentId}`;

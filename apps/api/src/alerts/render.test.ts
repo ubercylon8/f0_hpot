@@ -1,0 +1,212 @@
+/*
+ * Copyright 2026 The f0_hpot Authors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+import dgram from "node:dgram";
+import nodemailer from "nodemailer";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { renderText, emailSender } from "./email.js";
+import { syslogSender } from "./syslog.js";
+import { elasticsearchSender, lokiSender } from "./siem.js";
+import { summaryLine } from "./render.js";
+import type { AlertPayload } from "./types.js";
+
+const base = {
+  alertId: "alr_1",
+  tokenId: "abc234def567",
+  tokenType: "web_bug",
+  severity: "medium" as const,
+  incidentId: "inc_1",
+  seenAt: "2026-12-10T12:04:59.000Z",
+  receivedAt: "2026-12-10T12:05:00.000Z",
+};
+const event = {
+  kind: "http" as const,
+  tokenHint: "abc234def567",
+  timestamp: "2026-12-10T12:04:59.000Z",
+  sourceIp: "203.0.113.9",
+  http: { method: "GET", host: "abc234def567.t.example.com", path: "/abc234def567/pixel.gif", userAgent: "ua/1" },
+};
+const incident: AlertPayload = { ...base, kind: "incident", event };
+const window = { firstAt: "2026-12-10T12:00:00.000Z", lastAt: "2026-12-10T12:04:59.000Z" };
+const digest: AlertPayload = {
+  ...base,
+  kind: "digest",
+  event,
+  digest: { suppressedCount: 37, ...window },
+};
+const tokenDigest: AlertPayload = {
+  ...base,
+  kind: "digest",
+  event,
+  digest: {
+    suppressedCount: 120,
+    ...window,
+    sources: {
+      distinct: 9,
+      top: [
+        { ip: "203.0.113.9", count: 80 },
+        { ip: "198.51.100.4", count: 20 },
+      ],
+    },
+  },
+};
+const system: AlertPayload = {
+  ...base,
+  kind: "system",
+  tokenId: "system",
+  tokenType: "system",
+  event,
+  system: {
+    code: "channel_failing",
+    subject: "webhook",
+    message: 'Alert channel "webhook" is failing: webhook responded 503. 3 alert(s) queued.',
+  },
+};
+
+afterEach(() => vi.restoreAllMocks());
+
+/** Captures the datagram the syslog sender writes; no socket is opened. */
+async function syslogMessage(alert: AlertPayload): Promise<string> {
+  let out = "";
+  vi.spyOn(dgram, "createSocket").mockReturnValue({
+    send: (buf: Buffer, _p: number, _h: string, cb: (e: Error | null) => void) => {
+      out = buf.toString("utf8");
+      cb(null);
+    },
+    close: () => {},
+  } as unknown as dgram.Socket);
+  await syslogSender.send({ host: "127.0.0.1" }, alert);
+  return out;
+}
+
+async function emailSent(alert: AlertPayload): Promise<{ subject: string; text: string }> {
+  let sent = { subject: "", text: "" };
+  vi.spyOn(nodemailer, "createTransport").mockReturnValue({
+    sendMail: async (m: { subject: string; text: string }) => {
+      sent = m;
+    },
+  } as never);
+  await emailSender.send({ smtp_host: "x", from: "a@x", to: "b@x" }, alert);
+  return sent;
+}
+
+async function fetched(
+  send: (alert: AlertPayload) => Promise<void>,
+  alert: AlertPayload,
+): Promise<unknown> {
+  let body = "";
+  vi.stubGlobal("fetch", async (_u: string, init: { body: string }) => {
+    body = init.body;
+    return new Response("{}", { status: 200 });
+  });
+  await send(alert);
+  vi.unstubAllGlobals();
+  return JSON.parse(body);
+}
+const es = (a: AlertPayload) => fetched((x) => elasticsearchSender.send({ url: "http://es" }, x), a);
+const loki = (a: AlertPayload) => fetched((x) => lokiSender.send({ url: "http://loki" }, x), a);
+
+describe("summaryLine", () => {
+  it("returns null for an incident", () => expect(summaryLine(incident)).toBeNull());
+  it("renders a single-source digest", () =>
+    expect(summaryLine(digest)).toBe(
+      "37 more hit(s) on web_bug (abc234def567) from 203.0.113.9 between 2026-12-10T12:00:00.000Z and 2026-12-10T12:04:59.000Z",
+    ));
+  it("renders an unknown source when a single-source digest has none", () => {
+    const a = { ...digest, event: {} as AlertPayload["event"] };
+    expect(summaryLine(a)).toBe(
+      "37 more hit(s) on web_bug (abc234def567) from an unknown source between 2026-12-10T12:00:00.000Z and 2026-12-10T12:04:59.000Z",
+    );
+  });
+  it("renders a token-level digest with its top sources", () =>
+    expect(summaryLine(tokenDigest)).toBe(
+      "120 more hit(s) on web_bug (abc234def567) from 9 source(s) between 2026-12-10T12:00:00.000Z and 2026-12-10T12:04:59.000Z; top: 203.0.113.9 ×80, 198.51.100.4 ×20",
+    ));
+  it("renders a system alert", () =>
+    expect(summaryLine(system)).toBe(
+      '[pipeline] Alert channel "webhook" is failing: webhook responded 503. 3 alert(s) queued.',
+    ));
+  it("strips line breaks and control characters from attacker-influenced text", () => {
+    const a = { ...digest, event: { ...event, sourceIp: "1.2.3.4\r\n<13>1 forged" } };
+    expect(summaryLine(a)).not.toMatch(/[\r\n]/);
+    const s = { ...system, system: { ...system.system!, message: "a\nb\u0000c" } };
+    expect(summaryLine(s)).toBe("[pipeline] a b c");
+  });
+});
+
+describe("incident output is unchanged", () => {
+  it("an incident email is unchanged", async () => {
+    const sent = await emailSent(incident);
+    expect(sent.subject).toBe("[f0_deception] canary triggered: web_bug (abc234def567)");
+    expect(renderText(incident)).toBe(
+      [
+        "A canarytoken was triggered.",
+        "",
+        "Token:   web_bug (abc234def567)",
+        "Severity: medium",
+        "Seen at:  2026-12-10T12:04:59.000Z",
+        "Source IP: 203.0.113.9",
+        "HTTP: GET abc234def567.t.example.com/abc234def567/pixel.gif",
+        "User-Agent: ua/1",
+      ].join("\n"),
+    );
+    expect(sent.text).toBe(renderText(incident));
+  });
+  it("an incident syslog message is unchanged", async () => {
+    const m = await syslogMessage(incident);
+    expect(m.replace(/ \S+Z f0_deception/, " <ts> f0_deception")).toBe(
+      '<12>1 <ts> f0_deception - canary [f0_deception@61836 token_id="abc234def567" token_type="web_bug" source_ip="203.0.113.9"] Canarytoken web_bug (abc234def567) triggered from 203.0.113.9',
+    );
+  });
+  it("an incident Loki line is unchanged", async () => {
+    const b = (await loki(incident)) as { streams: { values: string[][] }[] };
+    expect(b.streams[0]!.values[0]![1]).toBe(
+      "canary_triggered token=abc234def567 type=web_bug severity=medium source=203.0.113.9 incident=inc_1",
+    );
+  });
+  it("an incident Elasticsearch document keeps its fields", async () => {
+    expect(await es(incident)).toEqual({
+      "@timestamp": "2026-12-10T12:04:59.000Z",
+      token_id: "abc234def567",
+      token_type: "web_bug",
+      severity: "medium",
+      incident_id: "inc_1",
+      source_ip: "203.0.113.9",
+      event,
+      kind: "incident",
+      alert_id: "alr_1",
+    });
+  });
+});
+
+describe("digest and system output", () => {
+  it("email subject and first body line are the summary", async () => {
+    const sent = await emailSent(digest);
+    const line = summaryLine(digest)!;
+    expect(sent.subject).toBe(`[f0_deception] ${line}`);
+    expect(sent.text.split("\n")[0]).toBe(line);
+    const sys = await emailSent(system);
+    expect(sys.subject).toBe(`[f0_deception] ${summaryLine(system)}`);
+    expect(sys.text.split("\n")[0]).toBe(summaryLine(system));
+  });
+  it("syslog carries the summary as the message", async () => {
+    const m = await syslogMessage(system);
+    expect(m.endsWith(`] ${summaryLine(system)}`)).toBe(true);
+    expect(m).not.toContain("triggered from");
+  });
+  it("syslog cannot be split by a hostile source address", async () => {
+    const m = await syslogMessage({ ...digest, event: { ...event, sourceIp: "1.1.1.1\n<13>1 forged" } });
+    expect(m).not.toMatch(/[\r\n]/);
+  });
+  it("Loki line is the summary", async () => {
+    const b = (await loki(tokenDigest)) as { streams: { values: string[][] }[] };
+    expect(b.streams[0]!.values[0]![1]).toBe(summaryLine(tokenDigest));
+  });
+  it("the Elasticsearch document carries kind and alert_id", async () => {
+    expect(await es(digest)).toMatchObject({ kind: "digest", alert_id: "alr_1", digest: digest.digest });
+    const s = await es(system);
+    expect(s).toMatchObject({ kind: "system", alert_id: "alr_1", system: system.system });
+    expect(s).not.toHaveProperty("digest");
+  });
+});
