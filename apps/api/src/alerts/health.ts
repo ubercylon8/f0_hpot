@@ -19,6 +19,8 @@ export const BACKLOG_SUMMARY_THRESHOLD = 20;
 
 /** Alert kinds a backlog summary may stand in for; system alerts are always sent. */
 const SUMMARIZABLE = ["incident", "digest"] as const;
+/** Tokens named in a backlog summary, most collapsed alerts first; the rest are counted. */
+const SUMMARY_TOP_TOKENS = 5;
 const SEVERITY_RANK: Record<IncidentSeverity, number> = { low: 0, medium: 1, high: 2 };
 
 export interface SystemAlert {
@@ -273,6 +275,24 @@ export class ChannelHealth {
       const first = groups.map((g) => g.first ?? nowIso).sort()[0] ?? nowIso;
       const last = groups.map((g) => g.last ?? nowIso).sort().at(-1) ?? nowIso;
       const counts = bySeverity.map((g) => `${g.severity} ${g.n}`).join(", ");
+      const byToken = tx
+        .select({ tokenId: alerts.tokenId, n: count() })
+        .from(alertDeliveries)
+        .innerJoin(alerts, eq(alerts.id, alertDeliveries.alertId))
+        .where(and(queuedHere, inArray(alerts.kind, [...SUMMARIZABLE])))
+        .groupBy(alerts.tokenId)
+        .all()
+        .map((t) => ({ tokenId: t.tokenId ?? "-", n: t.n }))
+        // Most collapsed alerts first; ties by token id.
+        .sort((x, y) => y.n - x.n || (x.tokenId < y.tokenId ? -1 : x.tokenId > y.tokenId ? 1 : 0));
+      const tokens =
+        byToken
+          .slice(0, SUMMARY_TOP_TOKENS)
+          .map((t) => `${t.tokenId} ×${t.n}`)
+          .join(", ") +
+        (byToken.length > SUMMARY_TOP_TOKENS
+          ? ` and ${byToken.length - SUMMARY_TOP_TOKENS} more token(s)`
+          : "");
       const summaryAlertId = raiseSystemAlert(
         tx,
         {
@@ -282,7 +302,8 @@ export class ChannelHealth {
           onlyChannelId: ch.id,
           message:
             `${total} alert(s) queued while this channel was failing are summarized here ` +
-            `instead of sent one by one (${counts}), raised ${first} to ${last}.`,
+            `instead of sent one by one (${counts}), raised ${first} to ${last}. ` +
+            `Tokens: ${tokens}. See Alert deliveries in the console.`,
         },
         now,
         this.opts.maxAgeHours,

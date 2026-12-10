@@ -73,31 +73,45 @@ async function setup() {
   const chA = await mkChannel(URL_A);
   const chB = await mkChannel(URL_B);
 
-  /** Enqueues one incident alert for `channelIds`, then moves the clock 1 ms so order is stable. */
-  const enqueue = (channelIds: string[], severity: IncidentSeverity = "medium"): string => {
+  /**
+   * Enqueues one alert (an incident unless `opts.kind` says digest) for
+   * `channelIds`, then moves the clock 1 ms so order is stable.
+   */
+  const enqueue = (
+    channelIds: string[],
+    severity: IncidentSeverity = "medium",
+    opts: { tokenId?: string; kind?: "incident" | "digest" } = {},
+  ): string => {
     const iso = new Date(clock.t).toISOString();
+    const tokenId = opts.tokenId ?? "tok1";
+    const kind = opts.kind ?? "incident";
     const id = enqueueAlert(
       db,
       {
-        kind: "incident",
+        kind,
         incidentId: "inc_1",
-        tokenId: "tok1",
+        tokenId,
         severity,
         payload: {
-          kind: "incident",
+          kind,
           incidentId: "inc_1",
-          tokenId: "tok1",
+          tokenId,
           tokenType: "web_bug",
           severity,
           seenAt: iso,
           receivedAt: iso,
           event: {
             kind: "http",
-            tokenHint: "tok1",
+            tokenHint: tokenId,
             timestamp: iso,
             sourceIp: "203.0.113.9",
-            http: { method: "GET", host: "tok1.t.example.invalid", path: "/tok1/pixel.gif" },
+            http: {
+              method: "GET",
+              host: `${tokenId}.t.example.invalid`,
+              path: `/${tokenId}/pixel.gif`,
+            },
           },
+          ...(kind === "digest" ? { digest: { suppressedCount: 3, firstAt: iso, lastAt: iso } } : {}),
         },
       },
       channelIds,
@@ -272,8 +286,10 @@ describe("channel health", () => {
   it("more than 20 queued alerts collapse into one summary", () =>
     withServer(async (s) => {
       await s.makeAFailing();
+      // 12 on tok_a, 8 on tok_c, 5 on tok_b; one high among them.
+      const tokenOf = (i: number) => (i < 12 ? "tok_a" : i < 20 ? "tok_c" : "tok_b");
       const backlog = Array.from({ length: 25 }, (_, i) =>
-        s.enqueue([s.chA], i === 7 ? "high" : "low"),
+        s.enqueue([s.chA], i === 7 ? "high" : "low", { tokenId: tokenOf(i) }),
       );
       await s.recoverA();
       const before = s.sentTo(URL_A).length;
@@ -284,11 +300,50 @@ describe("channel health", () => {
       expect(next).toHaveLength(1);
       expect(next[0]?.payload.system?.code).toBe("backlog_summary");
       expect(next[0]?.payload.severity).toBe("high");
-      expect(next[0]?.payload.system?.message).toMatch(/\b25 alert\(s\)/);
+      const message = next[0]?.payload.system?.message ?? "";
+      expect(message).toMatch(/^25 alert\(s\) /);
+      expect(message).toContain("(high 1, low 24)");
+      expect(message).toContain(
+        `raised ${new Date(s.clock.t - STEP - 25).toISOString()} to ${new Date(s.clock.t - STEP - 1).toISOString()}.`,
+      );
+      expect(message).toMatch(
+        / Tokens: tok_a ×12, tok_c ×8, tok_b ×5\. See Alert deliveries in the console\.$/,
+      );
+      expect(message).not.toContain("\n");
       expect(s.deliveriesOf(backlog).map((d) => d.status)).toEqual(Array(25).fill("summarized"));
 
       for (let i = 0; i < 5; i++) await s.tickAfter(STEP);
       expect(s.sentTo(URL_A).length).toBe(before + 1);
+    }));
+
+  it("a summary names the top five tokens, counts digests once, and counts the rest", () =>
+    withServer(async (s) => {
+      await s.makeAFailing();
+      // tok_a and tok_b tie at 4 (id order breaks it); tok_e and tok_d tie at 2.
+      const plan: Array<[string, number]> = [
+        ["tok_g", 6],
+        ["tok_b", 4],
+        ["tok_a", 4],
+        ["tok_c", 3],
+        ["tok_e", 2],
+        ["tok_d", 2],
+        ["tok_f", 1],
+      ];
+      for (const [tokenId, n] of plan) {
+        for (let i = 0; i < n; i++) {
+          // One of tok_g's six is a digest: it counts once under its token.
+          const kind = tokenId === "tok_g" && i === 0 ? "digest" : "incident";
+          s.enqueue([s.chA], "medium", { tokenId, kind });
+        }
+      }
+      await s.recoverA();
+
+      const summary = s.systemFor(s.chA).find((r) => r.payload.system?.code === "backlog_summary");
+      const message = summary?.payload.system?.message ?? "";
+      expect(message).toMatch(/^22 alert\(s\) /);
+      expect(message).toMatch(
+        / Tokens: tok_g ×6, tok_a ×4, tok_b ×4, tok_c ×3, tok_d ×2 and 2 more token\(s\)\. See Alert deliveries in the console\.$/,
+      );
     }));
 
   it("20 queued alerts drain one by one", () =>
