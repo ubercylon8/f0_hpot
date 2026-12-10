@@ -166,4 +166,54 @@ describe("incident rate limits", () => {
       await app.close();
     }
   });
+
+  it("exempts the gateway from internal lookups, but not callers without the secret", async () => {
+    const app = await server();
+    try {
+      const url = "/api/v1/tokens/abc234/internal-config";
+      for (let i = 0; i < 400; i++) {
+        const res = await app.inject({
+          method: "GET",
+          url,
+          remoteAddress: "10.9.9.9",
+          headers: { authorization: `Bearer ${SECRET}` },
+        });
+        expect(res.statusCode).not.toBe(429);
+      }
+      let limited = false;
+      for (let i = 0; i < 400; i++) {
+        const res = await app.inject({
+          method: "GET",
+          url,
+          remoteAddress: "10.9.9.8",
+          headers: { authorization: "Bearer nope" },
+        });
+        if (res.statusCode === 429) limited = true;
+      }
+      expect(limited).toBe(true);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("enforces 10/min on enroll and login per client address", async () => {
+    const app = await server();
+    try {
+      const calls: [string, unknown][] = [
+        ["/api/v1/agent/enroll", { enrollment_token: "wrong", hostname: "h", platform: "linux" }],
+        ["/api/v1/auth/login", { key: "wrong" }],
+      ];
+      for (const [url, payload] of calls) {
+        const send = (ip: string) =>
+          app.inject({ method: "POST", url, payload: payload as object, remoteAddress: ip });
+        for (let i = 0; i < 10; i++) {
+          expect((await send("10.1.1.1")).statusCode).not.toBe(429);
+        }
+        expect((await send("10.1.1.1")).statusCode).toBe(429);
+        expect((await send("10.1.1.2")).statusCode).not.toBe(429);
+      }
+    } finally {
+      await app.close();
+    }
+  });
 });

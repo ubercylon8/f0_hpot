@@ -49,7 +49,14 @@ export function buildServer(opts: { dbPath?: string } = {}) {
   // onRoute hook (per-route limits such as enroll's 10/min) only sees routes
   // registered after it, and its app-level hook must precede the auth hook.
   app.after(() => {
-    app.addHook("onRequest", app.rateLimit());
+    const globalLimit = app.rateLimit();
+    app.addHook("onRequest", async function (req, reply) {
+      // Routes with their own rateLimit config (enroll, login) are limited by
+      // the plugin's route hook; the plugin runs only one limiter per request,
+      // so the global one must not pre-empt it.
+      if (req.routeOptions.config?.rateLimit != null) return;
+      await globalLimit.call(this, req, reply);
+    });
     app.addHook("onRequest", makeAuthHook(db, authCtx));
   });
   if (isOpenMode(db, authCtx)) {

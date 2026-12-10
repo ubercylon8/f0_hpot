@@ -37,6 +37,12 @@ const INTERNAL_ROUTES: { method: string; path: RegExp }[] = [
   { method: "GET", path: /^\/api\/v1\/tokens\/[^/]+\/internal-(config|page|image)$/ },
 ];
 
+/** True for the gateway-scope routes (incident forwarding, artifact lookups). */
+export function isInternalRoute(method: string, url: string): boolean {
+  const path = url.split("?")[0] ?? url;
+  return INTERNAL_ROUTES.some((r) => r.method === method && r.path.test(path));
+}
+
 const RELEASE_DOWNLOAD_ROUTES: { method: string; path: RegExp }[] = [
   // Agent binary download only — list/build/sign/delete stay console scope.
   // The install one-liner fetches the binary before the host has any console
