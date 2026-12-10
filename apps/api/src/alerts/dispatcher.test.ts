@@ -4,6 +4,9 @@ import type { AlertPayload } from "./types.js";
 
 function makeAlert(sourceIp: string, tokenId = "tok1"): AlertPayload {
   return {
+    alertId: "alr_test",
+    kind: "incident",
+    receivedAt: new Date().toISOString(),
     tokenId,
     tokenType: "web_bug",
     severity: "medium",

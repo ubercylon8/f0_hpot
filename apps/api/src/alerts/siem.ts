@@ -1,4 +1,4 @@
-import type { AlertPayload, AlertSender } from "./types.js";
+import { SendError, type AlertSender } from "./types.js";
 
 interface ElasticConfig {
   url: string; // e.g. https://elastic.internal:9200
@@ -38,7 +38,10 @@ export const elasticsearchSender: AlertSender = {
       signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok) {
-      throw new Error(`elasticsearch responded ${res.status}: ${(await res.text()).slice(0, 200)}`);
+      throw new SendError(
+        `elasticsearch responded ${res.status}: ${(await res.text()).slice(0, 200)}`,
+        res.status,
+      );
     }
   },
 };
@@ -78,7 +81,10 @@ export const lokiSender: AlertSender = {
       signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok) {
-      throw new Error(`loki responded ${res.status}: ${(await res.text()).slice(0, 200)}`);
+      throw new SendError(
+        `loki responded ${res.status}: ${(await res.text()).slice(0, 200)}`,
+        res.status,
+      );
     }
   },
 };

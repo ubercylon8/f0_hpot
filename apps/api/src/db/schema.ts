@@ -112,6 +112,56 @@ export const alertChannels = sqliteTable("alert_channels", {
     .$defaultFn(() => new Date().toISOString()),
 });
 
+/**
+ * Alert outbox: an alert is the thing to say (a full payload snapshot, so it
+ * outlives its incident — no foreign keys); a delivery is saying it to one
+ * channel. All timestamps are ISO-8601 strings and compare as text.
+ */
+export const alerts = sqliteTable("alerts", {
+  id: text("id").primaryKey(),
+  kind: text("kind").notNull(),
+  incidentId: text("incident_id"),
+  tokenId: text("token_id"),
+  severity: text("severity").notNull(),
+  payload: text("payload", { mode: "json" }).notNull(),
+  createdAt: text("created_at").notNull(),
+});
+
+export const alertDeliveries = sqliteTable(
+  "alert_deliveries",
+  {
+    id: text("id").primaryKey(),
+    alertId: text("alert_id")
+      .notNull()
+      .references(() => alerts.id, { onDelete: "cascade" }),
+    channelId: text("channel_id")
+      .notNull()
+      .references(() => alertChannels.id, { onDelete: "cascade" }),
+    status: text("status").notNull().default("pending"),
+    attempts: integer("attempts").notNull().default(0),
+    // 1 when the last failure means the endpoint is down: later deliveries
+    // on the channel wait behind this one.
+    blocking: integer("blocking").notNull().default(0),
+    nextAttemptAt: text("next_attempt_at").notNull(),
+    expiresAt: text("expires_at").notNull(),
+    lastError: text("last_error"),
+    summaryDeliveryId: text("summary_delivery_id"),
+    createdAt: text("created_at").notNull(),
+    updatedAt: text("updated_at").notNull(),
+    sentAt: text("sent_at"),
+  },
+  (t) => [
+    index("alert_deliveries_due_idx").on(t.status, t.nextAttemptAt),
+    index("alert_deliveries_channel_idx").on(t.channelId, t.createdAt),
+  ],
+);
+
+export const pipelineState = sqliteTable("pipeline_state", {
+  key: text("key").primaryKey(),
+  value: text("value", { mode: "json" }).notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
 export const apiKeys = sqliteTable("api_keys", {
   id: text("id").primaryKey(),
   keyHash: text("key_hash").notNull(),

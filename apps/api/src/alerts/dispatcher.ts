@@ -1,7 +1,9 @@
 import type { Db } from "../db/index.js";
 import { alertChannels } from "../db/schema.js";
 import { eq } from "drizzle-orm";
+import type { IncidentSeverity } from "@f0/deception-shared";
 import type { AlertPayload, AlertSender } from "./types.js";
+import { newId } from "../ids.js";
 import { webhookSender } from "./webhook.js";
 import { emailSender } from "./email.js";
 import { syslogSender } from "./syslog.js";
@@ -16,6 +18,12 @@ const senders: Record<string, AlertSender> = {
 };
 
 const MAX_FAILURES = 5;
+
+/** What ingest hands the dispatcher; it stamps the alert id, kind and receive time. */
+export type DispatchAlert = Omit<
+  AlertPayload,
+  "alertId" | "kind" | "receivedAt" | "severity" | "digest" | "system"
+> & { severity: string };
 
 interface ThrottleEntry {
   count: number;
@@ -52,8 +60,15 @@ export class AlertDispatcher {
     return false;
   }
 
-  async dispatch(alert: AlertPayload): Promise<void> {
-    if (!this.shouldAlert(alert.tokenId, alert.event.sourceIp)) return;
+  async dispatch(input: DispatchAlert): Promise<void> {
+    if (!this.shouldAlert(input.tokenId, input.event.sourceIp)) return;
+    const alert: AlertPayload = {
+      ...input,
+      severity: input.severity as IncidentSeverity,
+      alertId: newId("alr"),
+      kind: "incident",
+      receivedAt: new Date((this.opts.now ?? Date.now)()).toISOString(),
+    };
 
     const channels = this.db
       .select()
@@ -104,6 +119,9 @@ export class AlertDispatcher {
     const sender = senders[channel.kind];
     if (!sender) throw new Error(`unknown channel kind: ${channel.kind}`);
     await sender.send(channel.config as Record<string, unknown>, {
+      alertId: "test",
+      kind: "incident",
+      receivedAt: new Date().toISOString(),
       tokenId: "test00000000",
       tokenType: "test",
       severity: "low",

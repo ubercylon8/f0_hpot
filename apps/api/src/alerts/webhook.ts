@@ -1,4 +1,4 @@
-import type { AlertPayload, AlertSender } from "./types.js";
+import { SendError, type AlertPayload, type AlertSender } from "./types.js";
 
 /**
  * Generic webhook channel. POSTs the alert JSON to a user-configured URL.
@@ -26,7 +26,7 @@ export const webhookSender: AlertSender = {
         signal: controller.signal,
       });
       if (!res.ok) {
-        throw new Error(`webhook responded ${res.status}`);
+        throw new SendError(`webhook responded ${res.status}`, res.status);
       }
     } finally {
       clearTimeout(timer);

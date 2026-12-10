@@ -133,6 +133,43 @@ export function migrate(db: Db): void {
     "CREATE INDEX IF NOT EXISTS agent_deployments_agent_idx ON agent_deployments (agent_id)",
   );
 
+  // Alert outbox (see alerts/outbox.ts, alerts/worker.ts).
+  client.exec(`
+    CREATE TABLE IF NOT EXISTS alerts (
+      id TEXT PRIMARY KEY,
+      kind TEXT NOT NULL,
+      incident_id TEXT,
+      token_id TEXT,
+      severity TEXT NOT NULL,
+      payload TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS alert_deliveries (
+      id TEXT PRIMARY KEY,
+      alert_id TEXT NOT NULL REFERENCES alerts(id) ON DELETE CASCADE,
+      channel_id TEXT NOT NULL REFERENCES alert_channels(id) ON DELETE CASCADE,
+      status TEXT NOT NULL DEFAULT 'pending',
+      attempts INTEGER NOT NULL DEFAULT 0,
+      blocking INTEGER NOT NULL DEFAULT 0,
+      next_attempt_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      last_error TEXT,
+      summary_delivery_id TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      sent_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS alert_deliveries_due_idx ON alert_deliveries (status, next_attempt_at);
+    CREATE INDEX IF NOT EXISTS alert_deliveries_channel_idx ON alert_deliveries (channel_id, created_at);
+
+    CREATE TABLE IF NOT EXISTS pipeline_state (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+  `);
+
   // Additive column migrations (SQLite has no IF NOT EXISTS for columns).
   addColumnIfMissing(client, "incidents", "notes", "notes TEXT");
   addColumnIfMissing(client, "incidents", "source_ip", "source_ip TEXT");
