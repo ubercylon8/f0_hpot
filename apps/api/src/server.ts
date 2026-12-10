@@ -9,6 +9,7 @@ import { registerReleaseRoutes } from "./routes/releases.js";
 import { registerAuthRoutes } from "./routes/auth.js";
 import { registerStatsRoutes } from "./routes/stats.js";
 import { registerStatusRoutes } from "./routes/status.js";
+import { outboxStatus, registerPipelineRoutes } from "./routes/pipeline.js";
 import { registerCodeSignRoutes } from "./routes/codesign.js";
 import { registerEnrollmentRoutes } from "./routes/enrollment.js";
 import { ChannelHealth } from "./alerts/health.js";
@@ -113,6 +114,7 @@ export function buildServer(
     registerAuthRoutes(app, db, authCtx);
     registerTokenRoutes(app, db, pipeline, geo, now);
     registerAlertRoutes(app, db, pipeline, now);
+    registerPipelineRoutes(app, db, { worker, now });
     registerAgentRoutes(app, db);
     registerReleaseRoutes(app, db);
     registerCodeSignRoutes(app, db);
@@ -121,6 +123,11 @@ export function buildServer(
     registerStatusRoutes(app, {
       geoEnabled: geo.enabled,
       isOpenMode: () => isOpenMode(db, authCtx),
+      pipeline: () => ({
+        outbox: outboxStatus(db, now()),
+        // Placeholder until the gateway reports in (Task 14 swaps this source).
+        gateway: { state: "unknown", lastSeenAt: null, queued: 0, dropped: 0 },
+      }),
     });
   });
 

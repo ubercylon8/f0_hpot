@@ -556,11 +556,11 @@ describe("channel health", () => {
         failingSince: null,
         lastError: null,
       });
-      // The list carries routing (label, filter, throttle); health joins it in a later task.
+      // The list carries routing (label, filter, throttle) and health.
       const list = await s.app.inject({ method: "GET", url: "/api/v1/alert-channels" });
       const listed = (list.json() as Record<string, unknown>[]).find((c) => c["id"] === s.chA);
       expect(Object.keys(listed ?? {}).sort()).toEqual(
-        ["config", "createdAt", "enabled", "failureCount", "filter", "id", "kind", "label", "throttle"].sort(),
+        ["config", "createdAt", "enabled", "failureCount", "filter", "health", "id", "kind", "label", "legacyBreakerDisabled", "throttle"].sort(),
       );
     }));
 });

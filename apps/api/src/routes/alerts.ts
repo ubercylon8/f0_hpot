@@ -5,6 +5,7 @@ import type { Db } from "../db/index.js";
 import { alertChannels, alertDeliveries } from "../db/schema.js";
 import { newId } from "../ids.js";
 import type { AlertPipeline } from "../alerts/pipeline.js";
+import { channelHealth } from "./pipeline.js";
 import { alertChannelFilterSchema, alertChannelKindSchema } from "@f0/deception-shared";
 
 const channelConfigSchemas: Record<string, z.ZodType> = {
@@ -64,7 +65,6 @@ export function registerAlertRoutes(
 ): void {
   app.get("/api/v1/alert-channels", async () => {
     // Secrets are write-only: the console never needs them back.
-    // The health columns (failing_since, last_error, ...) are not part of this response yet.
     return db
       .select({
         id: alertChannels.id,
@@ -76,12 +76,17 @@ export function registerAlertRoutes(
         enabled: alertChannels.enabled,
         failureCount: alertChannels.failureCount,
         createdAt: alertChannels.createdAt,
+        failingSince: alertChannels.failingSince,
+        lastSuccessAt: alertChannels.lastSuccessAt,
+        lastError: alertChannels.lastError,
+        legacyBreakerDisabled: alertChannels.legacyBreakerDisabled,
       })
       .from(alertChannels)
       .orderBy(desc(alertChannels.createdAt))
       .all()
-      .map((c) => ({
+      .map(({ failingSince, lastSuccessAt, lastError, ...c }) => ({
         ...c,
+        health: channelHealth(db, { id: c.id, failingSince, lastSuccessAt, lastError }),
         label: c.label ?? c.kind,
         filter: c.filter ?? null,
         config: maskSecrets(c.config as Record<string, unknown>),

@@ -1,4 +1,4 @@
-import { eq, desc, sql, and, like, inArray, type SQL } from "drizzle-orm";
+import { eq, desc, asc, sql, and, like, inArray, type SQL } from "drizzle-orm";
 import QRCode from "qrcode";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
@@ -11,7 +11,7 @@ import {
 } from "@f0/deception-shared";
 import { getTokenType } from "@f0/deception-tokens-core";
 import type { Db } from "../db/index.js";
-import { tokens, incidents, tokenFiles, alertThrottle } from "../db/schema.js";
+import { tokens, incidents, tokenFiles, alertThrottle, alerts, alertDeliveries, alertChannels } from "../db/schema.js";
 import { newId, newTokenId } from "../ids.js";
 import type { AlertPipeline } from "../alerts/pipeline.js";
 import { resolveEventTime } from "../ingest/event-time.js";
@@ -437,13 +437,35 @@ export function registerTokenRoutes(
         sourceIp: incidents.sourceIp,
         geo: incidents.geo,
         notes: incidents.notes,
+        throttled: incidents.throttled,
       })
       .from(incidents)
       .innerJoin(tokens, eq(incidents.tokenId, tokens.id))
       .where(eq(incidents.id, id))
       .get();
     if (!row) return reply.notFound("incident not found");
-    return row;
+    // One entry per delivery of every alert about this incident (its own and
+    // a digest naming it). Only these fields: never the stored payload.
+    const deliveries = db
+      .select({
+        channelId: alertDeliveries.channelId,
+        channelLabel: alertChannels.label,
+        channelKind: alertChannels.kind,
+        kind: alerts.kind,
+        status: alertDeliveries.status,
+        attempts: alertDeliveries.attempts,
+        sentAt: alertDeliveries.sentAt,
+        lastError: alertDeliveries.lastError,
+        nextAttemptAt: alertDeliveries.nextAttemptAt,
+      })
+      .from(alerts)
+      .innerJoin(alertDeliveries, eq(alertDeliveries.alertId, alerts.id))
+      .innerJoin(alertChannels, eq(alertChannels.id, alertDeliveries.channelId))
+      .where(eq(alerts.incidentId, id))
+      .orderBy(asc(alerts.createdAt), asc(alertDeliveries.createdAt), asc(alertDeliveries.id))
+      .all()
+      .map((d) => ({ ...d, channelLabel: d.channelLabel ?? d.channelKind }));
+    return { ...row, alerts: deliveries };
   });
 
   // Operator triage notes (free text, replaces on each PATCH).
