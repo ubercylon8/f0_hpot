@@ -1,7 +1,7 @@
 import http from "node:http";
 import type net from "node:net";
 import type { TriggerEvent } from "@f0/deception-shared";
-import { clientIp } from "./client-ip.js";
+import { resolveClient } from "./client-ip.js";
 
 export interface HttpServerOptions {
   port: number;
@@ -37,8 +37,11 @@ export function startHttpServer(opts: HttpServerOptions): http.Server {
       return;
     }
 
-    const peer = req.socket.remoteAddress;
-    const sourceIp = clientIp(peer, req.headers["x-forwarded-for"], opts.trustedProxies);
+    const { ip: sourceIp, forwarded } = resolveClient(
+      req.socket.remoteAddress,
+      req.headers["x-forwarded-for"],
+      opts.trustedProxies,
+    );
     const event: TriggerEvent = {
       kind: "http",
       tokenHint:
@@ -46,7 +49,7 @@ export function startHttpServer(opts: HttpServerOptions): http.Server {
       timestamp: new Date().toISOString(),
       sourceIp,
       // The peer's port belongs to the proxy when the address was forwarded.
-      sourcePort: sourceIp === peer ? req.socket.remotePort : undefined,
+      sourcePort: forwarded ? undefined : req.socket.remotePort,
       http: {
         method: req.method ?? "?",
         host,

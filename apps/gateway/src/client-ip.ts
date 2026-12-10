@@ -55,20 +55,28 @@ export function parseTrustedProxies(raw: string | undefined): net.BlockList {
  * the nearest trusted proxy saw. Anything unparsable falls back to the peer.
  * The walk is bounded by the header size Node already caps.
  */
-export function clientIp(
+export function resolveClient(
   peer: string | undefined,
   xff: string | string[] | undefined,
   trusted: net.BlockList,
-): string {
-  if (peer === undefined) return "0.0.0.0";
+): { ip: string; forwarded: boolean } {
+  if (peer === undefined) return { ip: "0.0.0.0", forwarded: false };
   const p = strip(peer);
-  if (!isTrusted(p, trusted)) return p;
+  if (!isTrusted(p, trusted)) return { ip: p, forwarded: false };
   const joined = Array.isArray(xff) ? xff.join(",") : (xff ?? "");
   const entries = joined.split(",").map(strip).filter((e) => e !== "");
   for (let i = entries.length - 1; i >= 0; i--) {
     const e = entries[i]!;
     if (isTrusted(e, trusted)) continue;
-    return net.isIP(e) !== 0 ? e : p;
+    return net.isIP(e) !== 0 ? { ip: e, forwarded: true } : { ip: p, forwarded: false };
   }
-  return p;
+  return { ip: p, forwarded: false };
+}
+
+export function clientIp(
+  peer: string | undefined,
+  xff: string | string[] | undefined,
+  trusted: net.BlockList,
+): string {
+  return resolveClient(peer, xff, trusted).ip;
 }
