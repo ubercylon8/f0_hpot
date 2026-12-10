@@ -339,6 +339,20 @@ describe("DeliveryWorker", () => {
     expect(onDead).toHaveBeenCalledWith([d]);
   });
 
+  it("does not pick a delivery parked behind a backlog summary, even once it is due", async () => {
+    addChannel("chan_a", "rec");
+    const rec = recorder();
+    const d = enqueue("chan_a");
+    client
+      .prepare("UPDATE alert_deliveries SET summary_delivery_id = 'dlv_summary', next_attempt_at = expires_at WHERE id = ?")
+      .run(d);
+    clock = Date.parse(row(d).expires_at);
+    const worker = makeWorker({ rec });
+    expect(await worker.tick()).toBe(false);
+    expect(rec.calls).toHaveLength(0);
+    expect(status(d)).toBe("pending");
+  });
+
   it("skips a disabled channel's deliveries", async () => {
     addChannel("chan_a", "rec", false);
     const rec = recorder();

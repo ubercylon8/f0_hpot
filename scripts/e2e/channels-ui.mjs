@@ -263,6 +263,7 @@ try {
       method: "POST",
       body: JSON.stringify({
         kind: "webhook",
+        label: "e2e dead end",
         config: { url: "http://127.0.0.1:9/dead-end" },
       }),
     });
@@ -300,17 +301,19 @@ try {
       method: "POST",
       body: JSON.stringify({
         kind: "webhook",
+        label: "Slack webhook",
         config: { url: "https://hooks.slack.example.com/services/T00/B00/xxx", secret: "shhh" },
       }),
     });
     await apiJson("/api/v1/alert-channels", {
       method: "POST",
-      body: JSON.stringify({ kind: "syslog", config: { host: "siem.corp.local", port: 514 } }),
+      body: JSON.stringify({ kind: "syslog", label: "SIEM syslog", config: { host: "siem.corp.local", port: 514 } }),
     });
     await apiJson("/api/v1/alert-channels", {
       method: "POST",
       body: JSON.stringify({
         kind: "email",
+        label: "SOC email",
         config: { smtp_host: "smtp.corp.local", from: "f0_hpot@corp.local", to: "soc@corp.local", subject_prefix: "[f0_hpot]" },
       }),
     });

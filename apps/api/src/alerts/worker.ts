@@ -2,7 +2,7 @@
  * Copyright 2026 The f0_hpot Authors
  * SPDX-License-Identifier: Apache-2.0
  */
-import { and, asc, eq, inArray, lt, lte, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, lt, lte, sql } from "drizzle-orm";
 import type { Db } from "../db/index.js";
 import { alertChannels, alertDeliveries, alerts, pipelineState } from "../db/schema.js";
 import { blocksQueue, retryDelayMs } from "./backoff.js";
@@ -212,6 +212,9 @@ export class DeliveryWorker {
     const pendingHere = and(
       eq(alertDeliveries.channelId, channelId),
       eq(alertDeliveries.status, "pending"),
+      // A row parked behind a backlog summary is due at its expiry, which is
+      // too late to send; the summary's delivery or death releases it.
+      isNull(alertDeliveries.summaryDeliveryId),
     );
     const head = this.db
       .select()

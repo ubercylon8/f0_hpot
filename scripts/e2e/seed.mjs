@@ -70,12 +70,14 @@ const has = (needle) => channels.some((c) => JSON.stringify(c.config).includes(n
 if (!has("hooks.slack.example.com")) {
   await post("/api/v1/alert-channels", {
     kind: "webhook",
+    label: "Slack webhook",
     config: { url: "https://hooks.slack.example.com/services/T0/B0/xxx" },
   });
 }
 if (!has("siem.corp.local")) {
   const { id } = await post("/api/v1/alert-channels", {
     kind: "syslog",
+    label: "SIEM syslog",
     config: { host: "siem.corp.local", port: 514 },
   });
   await api(`/api/v1/alert-channels/${id}`, {
@@ -88,6 +90,7 @@ if (!has("smtp.corp.local")) {
   mailId = (
     await post("/api/v1/alert-channels", {
       kind: "email",
+      label: "SOC email",
       config: { smtp_host: "smtp.corp.local", from: "f0@corp.local", to: "soc@corp.local" },
     })
   ).id;

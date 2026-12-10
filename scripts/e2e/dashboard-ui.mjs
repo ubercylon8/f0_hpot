@@ -55,7 +55,7 @@ try {
   await forwardIncident(dnsTok.id, dnsEvent(dnsTok.id, "198.51.100.99"));
   await apiJson("/api/v1/alert-channels", {
     method: "POST",
-    body: JSON.stringify({ kind: "webhook", config: { url: "http://127.0.0.1:9/dead" } }),
+    body: JSON.stringify({ kind: "webhook", label: "e2e dead webhook", config: { url: "http://127.0.0.1:9/dead" } }),
   });
   await gwFetch(`/${tok.id}/pixel.gif`);
 

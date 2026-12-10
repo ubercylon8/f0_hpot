@@ -61,17 +61,17 @@ async function setup() {
   const { app, db, worker } = built;
   await app.ready();
 
-  const mkChannel = async (url: string) => {
+  const mkChannel = async (url: string, label: string) => {
     const res = await app.inject({
       method: "POST",
       url: "/api/v1/alert-channels",
-      payload: { kind: "webhook", config: { url } },
+      payload: { kind: "webhook", label, config: { url } },
     });
     expect(res.statusCode).toBe(201);
     return (res.json() as { id: string }).id;
   };
-  const chA = await mkChannel(URL_A);
-  const chB = await mkChannel(URL_B);
+  const chA = await mkChannel(URL_A, "A");
+  const chB = await mkChannel(URL_B, "B");
 
   /**
    * Enqueues one alert (an incident unless `opts.kind` says digest) for
@@ -234,7 +234,7 @@ describe("channel health", () => {
       expect(toB[0]?.payload.system).toEqual({
         code: "channel_failing",
         subject: s.chA,
-        message: 'Alert channel "webhook" is failing: receiver down. 1 alert(s) queued.',
+        message: 'Alert channel "A" is failing: receiver down. 1 alert(s) queued.',
       });
       expect(s.systemFor(s.chA)).toHaveLength(0);
 
@@ -357,6 +357,27 @@ describe("channel health", () => {
 
       const after = s.sentTo(URL_A).slice(before);
       expect(after.map((c) => c.payload.kind)).toEqual(Array(20).fill("incident"));
+      expect(s.codesFor(s.chA)).not.toContain("backlog_summary");
+      expect(s.deliveriesOf(backlog).every((d) => d.status === "sent")).toBe(true);
+    }));
+
+  it("an every-incident channel never receives a backlog summary", () =>
+    withServer(async (s) => {
+      const patched = await s.app.inject({
+        method: "PATCH",
+        url: `/api/v1/alert-channels/${s.chA}`,
+        payload: { throttle: false },
+      });
+      expect(patched.statusCode).toBe(200);
+      await s.makeAFailing();
+      const backlog = Array.from({ length: 25 }, () => s.enqueue([s.chA]));
+      await s.recoverA();
+      const before = s.sentTo(URL_A).length;
+
+      for (let i = 0; i < 40; i++) await s.tickAfter(0);
+
+      const after = s.sentTo(URL_A).slice(before);
+      expect(after.map((c) => c.payload.kind)).toEqual(Array(25).fill("incident"));
       expect(s.codesFor(s.chA)).not.toContain("backlog_summary");
       expect(s.deliveriesOf(backlog).every((d) => d.status === "sent")).toBe(true);
     }));
@@ -535,11 +556,11 @@ describe("channel health", () => {
         failingSince: null,
         lastError: null,
       });
-      // The list response is unchanged until the console reads health (a later task).
+      // The list carries routing (label, filter, throttle); health joins it in a later task.
       const list = await s.app.inject({ method: "GET", url: "/api/v1/alert-channels" });
       const listed = (list.json() as Record<string, unknown>[]).find((c) => c["id"] === s.chA);
       expect(Object.keys(listed ?? {}).sort()).toEqual(
-        ["config", "createdAt", "enabled", "failureCount", "id", "kind"].sort(),
+        ["config", "createdAt", "enabled", "failureCount", "filter", "id", "kind", "label", "throttle"].sort(),
       );
     }));
 });

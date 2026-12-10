@@ -81,11 +81,11 @@ async function setup(
     expect(res.statusCode).toBe(201);
     return (res.json() as { id: string }).id;
   };
-  const mkChannel = async (url: string) => {
+  const mkChannel = async (url: string, extra: Record<string, unknown> = {}) => {
     const res = await app.inject({
       method: "POST",
       url: "/api/v1/alert-channels",
-      payload: { kind: "webhook", config: { url } },
+      payload: { kind: "webhook", label: url, config: { url }, ...extra },
     });
     expect(res.statusCode).toBe(201);
     return (res.json() as { id: string }).id;

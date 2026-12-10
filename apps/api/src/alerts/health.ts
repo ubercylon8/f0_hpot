@@ -4,11 +4,12 @@
  */
 import type Database from "better-sqlite3";
 import type { IncidentSeverity, SystemAlertCode, TriggerEvent } from "@f0/deception-shared";
-import { and, count, eq, exists, inArray, isNull, max, min, ne, sql } from "drizzle-orm";
+import { and, count, eq, exists, inArray, isNull, max, min, sql } from "drizzle-orm";
 import type { Db } from "../db/index.js";
 import { alertChannels, alertDeliveries, alerts, pipelineState } from "../db/schema.js";
 import { newId } from "../ids.js";
 import { enqueueAlert, type DbOrTx } from "./outbox.js";
+import { channelsFor } from "./routing.js";
 
 /** Consecutive failed attempts that make a channel `failing`. */
 export const FAILING_THRESHOLD = 3;
@@ -60,18 +61,20 @@ export function raiseSystemAlert(
     if (Number.isFinite(lastAt) && now.getTime() - lastAt < SYSTEM_ALERT_INTERVAL_MS) return null;
   }
 
-  const target =
+  // The channel a backlog summary is about hears it whatever its filter says.
+  const channelIds =
     a.onlyChannelId !== undefined
-      ? eq(alertChannels.id, a.onlyChannelId)
-      : a.excludeChannelId !== undefined
-        ? ne(alertChannels.id, a.excludeChannelId)
-        : undefined;
-  const channelIds = tx
-    .select({ id: alertChannels.id })
-    .from(alertChannels)
-    .where(and(eq(alertChannels.enabled, true), target))
-    .all()
-    .map((c) => c.id);
+      ? tx
+          .select({ id: alertChannels.id })
+          .from(alertChannels)
+          .where(and(eq(alertChannels.id, a.onlyChannelId), eq(alertChannels.enabled, true)))
+          .all()
+          .map((c) => c.id)
+      : channelsFor(
+          tx,
+          { kind: "system", severity: a.severity },
+          { throttleAllowed: true, ...(a.excludeChannelId ? { excludeChannelId: a.excludeChannelId } : {}) },
+        );
 
   const id = newId("alr");
   const alertId = enqueueAlert(
@@ -162,7 +165,7 @@ export class ChannelHealth {
           subject: ch.id,
           severity: "high",
           excludeChannelId: ch.id,
-          message: `Alert channel "${ch.kind}" is failing: ${reason}. ${queued} alert(s) queued.`,
+          message: `Alert channel "${ch.label ?? ch.kind}" is failing: ${reason}. ${queued} alert(s) queued.`,
         },
         now,
         this.opts.maxAgeHours,
@@ -267,7 +270,8 @@ export class ChannelHealth {
       .all();
     const total = groups.reduce((sum, g) => sum + g.n, 0);
 
-    if (total > BACKLOG_SUMMARY_THRESHOLD) {
+    // An every-incident channel drains its backlog one by one, whatever its length.
+    if (ch.throttle && total > BACKLOG_SUMMARY_THRESHOLD) {
       const bySeverity = groups
         .map((g) => ({ ...g, severity: asSeverity(g.severity) }))
         .sort((x, y) => SEVERITY_RANK[y.severity] - SEVERITY_RANK[x.severity]);
@@ -352,7 +356,7 @@ export class ChannelHealth {
         subject: ch.id,
         severity: "low",
         excludeChannelId: ch.id,
-        message: `Alert channel "${ch.kind}" is delivering again after failing since ${ch.failingSince}.`,
+        message: `Alert channel "${ch.label ?? ch.kind}" is delivering again after failing since ${ch.failingSince}.`,
       },
       now,
       this.opts.maxAgeHours,

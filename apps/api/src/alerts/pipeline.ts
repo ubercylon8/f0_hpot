@@ -7,6 +7,7 @@ import { eq } from "drizzle-orm";
 import type { Db } from "../db/index.js";
 import { alertChannels, incidents, tokens } from "../db/schema.js";
 import { enqueueAlert, type DbOrTx } from "./outbox.js";
+import { channelsFor } from "./routing.js";
 import { senders as defaultSenders } from "./senders.js";
 import type { DigestSpec, ThrottleStore } from "./throttle.js";
 import type { AlertSender } from "./types.js";
@@ -49,9 +50,10 @@ export class AlertPipeline {
 
   /**
    * Takes the throttle decision for an incident and, when it alerts, enqueues
-   * an `incident` alert to every enabled channel. Due windows are closed
-   * first, so one that expired between worker ticks cannot suppress this hit.
-   * Everything is written through `tx`.
+   * an `incident` alert to the channels routing picks (§4.6): every matching
+   * every-incident channel always, throttled ones only on an "alert" verdict.
+   * Due windows are closed first, so one that expired between worker ticks
+   * cannot suppress this hit. Everything is written through `tx`.
    */
   recordIncident(tx: DbOrTx, inc: IncidentAlert): { throttled: boolean } {
     const now = this.now();
@@ -63,7 +65,12 @@ export class AlertPipeline {
       incidentId: inc.incidentId,
       now,
     });
-    if (alert) {
+    const channelIds = channelsFor(
+      tx,
+      { kind: "incident", severity: inc.severity, tokenType: inc.tokenType, tokenId: inc.tokenId },
+      { throttleAllowed: alert },
+    );
+    if (channelIds.length > 0) {
       enqueueAlert(
         tx,
         {
@@ -82,7 +89,7 @@ export class AlertPipeline {
             event: inc.event as TriggerEvent,
           },
         },
-        enabledChannelIds(tx),
+        channelIds,
         new Date(now),
         this.opts.maxAgeHours,
       );
@@ -137,21 +144,26 @@ export class AlertPipeline {
   private closeDueWindows(tx: DbOrTx, now: number): void {
     const due = this.throttle.closeDue(tx, now);
     if (due.length === 0) return;
-    const channelIds = enabledChannelIds(tx);
-    for (const spec of due) this.enqueueDigest(tx, spec, channelIds, now);
+    for (const spec of due) this.enqueueDigest(tx, spec, now);
   }
 
   /**
    * One `digest` alert. Its legacy fields describe the latest suppressed
    * incident; a token that no longer exists gets no digest.
    */
-  private enqueueDigest(tx: DbOrTx, spec: DigestSpec, channelIds: string[], now: number): void {
+  private enqueueDigest(tx: DbOrTx, spec: DigestSpec, now: number): void {
     const token = tx
       .select({ type: tokens.type })
       .from(tokens)
       .where(eq(tokens.id, spec.tokenId))
       .get();
     if (!token) return;
+    const channelIds = channelsFor(
+      tx,
+      { kind: "digest", severity: spec.severity, tokenType: token.type, tokenId: spec.tokenId },
+      { throttleAllowed: true },
+    );
+    if (channelIds.length === 0) return;
     const last = tx
       .select({ event: incidents.event, seenAt: incidents.seenAt, receivedAt: incidents.receivedAt })
       .from(incidents)
@@ -186,13 +198,4 @@ export class AlertPipeline {
       this.opts.maxAgeHours,
     );
   }
-}
-
-function enabledChannelIds(tx: DbOrTx): string[] {
-  return tx
-    .select({ id: alertChannels.id })
-    .from(alertChannels)
-    .where(eq(alertChannels.enabled, true))
-    .all()
-    .map((c) => c.id);
 }

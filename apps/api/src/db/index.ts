@@ -3,6 +3,7 @@ import type { BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
 import Database from "better-sqlite3";
 import * as schema from "./schema.js";
 import { markLegacyBreakerDisabled } from "../alerts/health.js";
+import { backfillLabels } from "../alerts/routing.js";
 
 export type Db = BetterSQLite3Database<typeof schema>;
 
@@ -218,6 +219,12 @@ export function migrate(db: Db): void {
   ) {
     // Only on the upgrade itself: afterwards the mark is the operator's to clear.
     markLegacyBreakerDisabled(client);
+  }
+  addColumnIfMissing(client, "alert_channels", "filter", "filter TEXT");
+  addColumnIfMissing(client, "alert_channels", "throttle", "throttle INTEGER NOT NULL DEFAULT 1");
+  if (addColumnIfMissing(client, "alert_channels", "label", "label TEXT")) {
+    // Only on the upgrade itself: afterwards a label is the operator's.
+    backfillLabels(client);
   }
   addColumnIfMissing(client, "api_keys", "last_used_at", "last_used_at TEXT");
   addColumnIfMissing(client, "agents", "memo", "memo TEXT");

@@ -5,7 +5,7 @@ import type { Db } from "../db/index.js";
 import { alertChannels, alertDeliveries } from "../db/schema.js";
 import { newId } from "../ids.js";
 import type { AlertPipeline } from "../alerts/pipeline.js";
-import { alertChannelKindSchema } from "@f0/deception-shared";
+import { alertChannelFilterSchema, alertChannelKindSchema } from "@f0/deception-shared";
 
 const channelConfigSchemas: Record<string, z.ZodType> = {
   webhook: z.object({
@@ -39,6 +39,9 @@ const channelConfigSchemas: Record<string, z.ZodType> = {
   }),
 };
 
+/** Trimmed, then 1 to 80 characters. */
+const labelSchema = z.string().trim().min(1).max(80);
+
 const SECRET_KEY_RE = /pass|secret|token|key/i;
 
 /** Sentinel returned in place of a stored secret; never a real value. */
@@ -66,6 +69,9 @@ export function registerAlertRoutes(
       .select({
         id: alertChannels.id,
         kind: alertChannels.kind,
+        label: alertChannels.label,
+        filter: alertChannels.filter,
+        throttle: alertChannels.throttle,
         config: alertChannels.config,
         enabled: alertChannels.enabled,
         failureCount: alertChannels.failureCount,
@@ -74,13 +80,21 @@ export function registerAlertRoutes(
       .from(alertChannels)
       .orderBy(desc(alertChannels.createdAt))
       .all()
-      .map((c) => ({ ...c, config: maskSecrets(c.config as Record<string, unknown>) }));
+      .map((c) => ({
+        ...c,
+        label: c.label ?? c.kind,
+        filter: c.filter ?? null,
+        config: maskSecrets(c.config as Record<string, unknown>),
+      }));
   });
 
   app.post("/api/v1/alert-channels", async (request, reply) => {
     const parsed = z
       .object({
         kind: alertChannelKindSchema,
+        label: labelSchema,
+        filter: alertChannelFilterSchema.nullable().optional(),
+        throttle: z.boolean().optional(),
         config: z.record(z.string(), z.unknown()),
       })
       .safeParse(request.body);
@@ -98,6 +112,9 @@ export function registerAlertRoutes(
       .values({
         id,
         kind: parsed.data.kind,
+        label: parsed.data.label,
+        filter: parsed.data.filter ?? null,
+        throttle: parsed.data.throttle ?? true,
         config: configResult.data,
         enabled: true,
         failureCount: 0,
@@ -120,9 +137,12 @@ export function registerAlertRoutes(
       .object({
         enabled: z.boolean().optional(),
         config: z.record(z.string(), z.unknown()).optional(),
+        label: labelSchema.optional(),
+        filter: alertChannelFilterSchema.nullable().optional(),
+        throttle: z.boolean().optional(),
       })
-      .refine((b) => b.enabled !== undefined || b.config !== undefined, {
-        message: "nothing to update: provide enabled and/or config",
+      .refine((b) => Object.values(b).some((v) => v !== undefined), {
+        message: "nothing to update: provide enabled, config, label, filter and/or throttle",
       })
       .safeParse(request.body);
     if (!parsed.success) {
@@ -137,6 +157,9 @@ export function registerAlertRoutes(
     if (!existing) return reply.notFound("channel not found");
 
     const patch: Partial<typeof alertChannels.$inferInsert> = {};
+    if (parsed.data.label !== undefined) patch.label = parsed.data.label;
+    if (parsed.data.filter !== undefined) patch.filter = parsed.data.filter;
+    if (parsed.data.throttle !== undefined) patch.throttle = parsed.data.throttle;
     if (parsed.data.enabled !== undefined) {
       // Enabling or disabling restarts the consecutive-failure count.
       patch.enabled = parsed.data.enabled;

@@ -1,6 +1,6 @@
 import { sqliteTable, text, integer, index, primaryKey, uniqueIndex } from "drizzle-orm/sqlite-core";
 import { sql } from "drizzle-orm";
-import type { IncidentSeverity } from "@f0/deception-shared";
+import type { AlertChannelFilter, IncidentSeverity } from "@f0/deception-shared";
 
 export const tokens = sqliteTable(
   "tokens",
@@ -122,6 +122,13 @@ export const alertChannels = sqliteTable("alert_channels", {
   legacyBreakerDisabled: integer("legacy_breaker_disabled", { mode: "boolean" })
     .notNull()
     .default(false),
+  // Routing (spec §4.6). The API requires a label; the column is nullable
+  // because rows written before it existed are backfilled by `migrate`.
+  label: text("label"),
+  // AlertChannelFilter as JSON; null matches everything.
+  filter: text("filter", { mode: "json" }).$type<AlertChannelFilter>(),
+  // true: first hit then digests (§4.4); false: every incident, no digests.
+  throttle: integer("throttle", { mode: "boolean" }).notNull().default(true),
 });
 
 /**
