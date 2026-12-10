@@ -1,0 +1,104 @@
+/*
+ * Copyright 2026 The f0_hpot Authors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+import { z } from "zod";
+import { incidentSeveritySchema } from "./incident.js";
+import { tokenTypeSchema } from "./token.js";
+
+export const eventIdSchema = z.string().regex(/^[a-z0-9]{16,64}$/);
+export type EventId = z.infer<typeof eventIdSchema>;
+
+export const alertKindSchema = z.enum(["incident", "digest", "system"]);
+export type AlertKind = z.infer<typeof alertKindSchema>;
+
+export const systemAlertCodeSchema = z.enum([
+  "channel_failing",
+  "channel_recovered",
+  "alerts_expired",
+  "backlog_summary",
+  "gateway_silent",
+  "gateway_recovered",
+  "gateway_dropped",
+]);
+export type SystemAlertCode = z.infer<typeof systemAlertCodeSchema>;
+
+export const deliveryStatusSchema = z.enum(["pending", "sending", "sent", "dead", "cancelled", "summarized"]);
+export type DeliveryStatus = z.infer<typeof deliveryStatusSchema>;
+
+export const alertChannelFilterSchema = z
+  .object({
+    minSeverity: incidentSeveritySchema.optional(),
+    tokenTypes: z.array(tokenTypeSchema).max(32).optional(),
+    tokenIds: z.array(z.string().max(64)).max(200).optional(),
+    system: z.boolean().optional(),
+  })
+  .strict();
+export type AlertChannelFilter = z.infer<typeof alertChannelFilterSchema>;
+
+export const alertPayloadSchema = z.object({
+  alertId: z.string(),
+  kind: alertKindSchema,
+  tokenId: z.string(),
+  tokenType: z.string(),
+  severity: incidentSeveritySchema,
+  incidentId: z.string(),
+  seenAt: z.string().datetime(),
+  receivedAt: z.string().datetime(),
+  event: z.record(z.string(), z.unknown()),
+  digest: z
+    .object({
+      suppressedCount: z.number().int(),
+      firstAt: z.string().datetime(),
+      lastAt: z.string().datetime(),
+      sources: z
+        .object({
+          distinct: z.number().int(),
+          top: z.array(z.object({ ip: z.string(), count: z.number().int() })),
+        })
+        .optional(),
+    })
+    .optional(),
+  system: z
+    .object({
+      code: systemAlertCodeSchema,
+      message: z.string(),
+      subject: z.string().optional(),
+    })
+    .optional(),
+});
+export type AlertPayload = z.infer<typeof alertPayloadSchema>;
+
+export const channelHealthSchema = z.object({
+  state: z.enum(["healthy", "failing"]),
+  failingSince: z.string().nullable(),
+  lastSuccessAt: z.string().nullable(),
+  lastError: z.string().nullable(),
+  queued: z.number().int(),
+  nextAttemptAt: z.string().nullable(),
+});
+export type ChannelHealth = z.infer<typeof channelHealthSchema>;
+
+export const gatewayStatusReportSchema = z.object({
+  queued: z.number().int().min(0),
+  oldestAgeSec: z.number().int().min(0),
+  dropped: z.number().int().min(0),
+  startedAt: z.string().datetime(),
+  version: z.string().max(64),
+});
+export type GatewayStatusReport = z.infer<typeof gatewayStatusReportSchema>;
+
+export const pipelineStatusSchema = z.object({
+  outbox: z.object({
+    pending: z.number().int(),
+    oldestPendingAgeSec: z.number().int().nullable(),
+    dead24h: z.number().int(),
+  }),
+  gateway: z.object({
+    state: z.enum(["unknown", "ok", "silent"]),
+    lastSeenAt: z.string().nullable(),
+    queued: z.number().int(),
+    dropped: z.number().int(),
+  }),
+});
+export type PipelineStatus = z.infer<typeof pipelineStatusSchema>;

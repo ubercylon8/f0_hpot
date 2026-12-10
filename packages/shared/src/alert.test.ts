@@ -1,0 +1,78 @@
+/*
+ * Copyright 2026 The f0_hpot Authors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+import { describe, it, expect } from "vitest";
+import {
+  eventIdSchema,
+  alertChannelFilterSchema,
+  alertPayloadSchema,
+  channelHealthSchema,
+  gatewayStatusReportSchema,
+  pipelineStatusSchema,
+} from "./index.js";
+
+const basePayload = {
+  alertId: "a1",
+  kind: "incident" as const,
+  tokenId: "abc23456",
+  tokenType: "web-bug",
+  severity: "high" as const,
+  incidentId: "inc1",
+  seenAt: "2026-12-10T10:00:00.000Z",
+  receivedAt: "2026-12-10T10:00:01.000Z",
+  event: { kind: "http" },
+};
+
+describe("alert shapes", () => {
+  it("accepts a 32-char hex event id and rejects uppercase or short ones", () => {
+    expect(eventIdSchema.safeParse("0123456789abcdef0123456789abcdef").success).toBe(true);
+    expect(eventIdSchema.safeParse("ABCDEF0123456789").success).toBe(false);
+    expect(eventIdSchema.safeParse("abc").success).toBe(false);
+  });
+  it("rejects unknown filter keys", () => {
+    expect(alertChannelFilterSchema.safeParse({ minSeverity: "high" }).success).toBe(true);
+    expect(alertChannelFilterSchema.safeParse({ severity: "high" }).success).toBe(false);
+  });
+  it("accepts an agent event in a payload", () => {
+    expect(
+      alertPayloadSchema.safeParse({ ...basePayload, event: { kind: "agent", detail: { sensor: "ssh" } } }).success,
+    ).toBe(true);
+  });
+  it("requires the legacy fields on every kind", () => {
+    const { tokenId: _t, ...noToken } = { ...basePayload, kind: "system" as const };
+    expect(alertPayloadSchema.safeParse(noToken).success).toBe(false);
+  });
+  it("accepts digest and system payload parts", () => {
+    expect(
+      alertPayloadSchema.safeParse({
+        ...basePayload,
+        kind: "digest",
+        digest: { suppressedCount: 3, firstAt: basePayload.seenAt, lastAt: basePayload.receivedAt, sources: { distinct: 1, top: [{ ip: "203.0.113.9", count: 3 }] } },
+      }).success,
+    ).toBe(true);
+    expect(
+      alertPayloadSchema.safeParse({ ...basePayload, kind: "system", system: { code: "channel_failing", message: "x" } }).success,
+    ).toBe(true);
+    expect(
+      alertPayloadSchema.safeParse({ ...basePayload, kind: "system", system: { code: "bogus", message: "x" } }).success,
+    ).toBe(false);
+  });
+  it("validates health, gateway report and pipeline status", () => {
+    expect(
+      channelHealthSchema.safeParse({ state: "healthy", failingSince: null, lastSuccessAt: null, lastError: null, queued: 0, nextAttemptAt: null }).success,
+    ).toBe(true);
+    expect(
+      gatewayStatusReportSchema.safeParse({ queued: 0, oldestAgeSec: 0, dropped: 0, startedAt: basePayload.seenAt, version: "1" }).success,
+    ).toBe(true);
+    expect(
+      gatewayStatusReportSchema.safeParse({ queued: -1, oldestAgeSec: 0, dropped: 0, startedAt: basePayload.seenAt, version: "1" }).success,
+    ).toBe(false);
+    expect(
+      pipelineStatusSchema.safeParse({
+        outbox: { pending: 0, oldestPendingAgeSec: null, dead24h: 0 },
+        gateway: { state: "unknown", lastSeenAt: null, queued: 0, dropped: 0 },
+      }).success,
+    ).toBe(true);
+  });
+});
