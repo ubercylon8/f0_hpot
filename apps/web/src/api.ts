@@ -3,19 +3,24 @@ const BASE = "/api/v1";
 const LEGACY_KEY_STORAGE = "f0_api_key";
 
 export type { DashboardStats } from "@f0/deception-shared";
-import type {
-  AccessKeyCreateInput,
-  AccessKeyRow,
-  AlertChannelFilter,
-  AuditPage,
-  AuditQuery,
-  ChannelHealth,
-  DashboardStats,
-  DeliveryStatus,
-  MeResponse,
-  PipelineStatus,
-  RetentionStatus,
-  SecretsAtRest,
+import {
+  credentialRevealSchema,
+  type AccessKeyCreateInput,
+  type AccessKeyRow,
+  type AgentInfo,
+  type AlertChannelFilter,
+  type AuditPage,
+  type AuditQuery,
+  type CapturedEntry,
+  type ChannelHealth,
+  type CredentialReveal,
+  type DashboardStats,
+  type DeliveryStatus,
+  type Incident as IncidentShape,
+  type MeResponse,
+  type PipelineStatus,
+  type RetentionStatus,
+  type SecretsAtRest,
 } from "@f0/deception-shared";
 
 /**
@@ -58,6 +63,23 @@ export class ForbiddenError extends Error {
     super("Your role does not allow this");
     this.name = "ForbiddenError";
     this.permission = permission;
+  }
+}
+
+/**
+ * Any other refusal or failure the API answered. The message is what the
+ * console shows (`<status>: <the API's message>`); `status` and `code`
+ * (the body's `error` field) let a caller tell its cases apart.
+ */
+export class ApiError extends Error {
+  readonly status: number;
+  /** The `error` field of the body: `nothing_captured`, `Not Found`, …; null when absent. */
+  readonly code: string | null;
+  constructor(status: number, message: string, code: string | null) {
+    super(`${status}: ${message}`);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
   }
 }
 
@@ -118,6 +140,12 @@ export interface Incident {
     http?: { method: string; host: string; path: string; userAgent?: string };
     dns?: { queryName: string; queryType: string };
     detail?: Record<string, unknown>;
+    /**
+     * What was captured, never the values (POST /incidents/:id/reveal
+     * returns those). Read it with `capturedEntries`, which drops
+     * malformed entries.
+     */
+    captured?: unknown;
   };
   seenAt: string;
   /** When the API stored it; differs from seenAt for queued/replayed events. */
@@ -130,7 +158,13 @@ export interface Incident {
   sourceIp?: string | null;
   geo?: GeoInfo | null;
   notes?: string | null;
+  /** The agent that reported it; null or absent for the gateway's and a console key's events. */
+  agentId?: IncidentShape["agentId"];
+  /** GET /incidents/:id only: the reporting agent while it is enrolled, else null. */
+  agent?: IncidentShape["agent"];
 }
+
+export type { CapturedEntry };
 
 export interface IncidentAlert {
   channelId: string;
@@ -144,7 +178,10 @@ export interface IncidentAlert {
   nextAttemptAt: string | null;
 }
 
-export interface SensorRow {
+/** What the agent last reported about a sensor (see agentInfoSchema). */
+type SensorRunReport = Pick<AgentInfo["sensors"][number], "state" | "stateError" | "stateAt" | "panics">;
+
+export interface SensorRow extends SensorRunReport {
   id: string;
   agentId?: string;
   kind: string;
@@ -160,6 +197,8 @@ export interface AgentRow {
   memo?: string | null;
   status: string;
   lastSeenAt: string | null;
+  /** Until when an enrollment under this hostname may replace the agent's key; null when closed. */
+  reenrollUntil: string | null;
   sensors: SensorRow[];
 }
 
@@ -177,6 +216,12 @@ export interface AlertChannel {
   health: ChannelHealth;
   /** Turned off by the pre-outbox circuit breaker; needs a re-enable. */
   legacyBreakerDisabled: boolean;
+  /**
+   * Present when a stored secret of this channel does not open (the master
+   * key is wrong or missing): that field reads null, and the channel cannot
+   * send until the key is right.
+   */
+  storedSecretError?: string;
 }
 
 export interface ChannelDelivery {
@@ -309,7 +354,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
         "Request refused: it did not come from this console. Reload the page and try again.",
       );
     }
-    throw new Error(`${res.status}: ${message}`);
+    throw new ApiError(res.status, message, typeof parsed.error === "string" ? parsed.error : null);
   }
   return (await res.json()) as T;
 }
@@ -413,6 +458,20 @@ export const api = {
       body: JSON.stringify({ notes }),
     }),
   getIncident: (id: string) => request<Incident>(`/incidents/${id}`),
+  /**
+   * The incident's captured values (audited). Throws ApiError: 410 when
+   * every value has expired, 404 when nothing was captured (or no such
+   * incident), 500 `secret_unreadable`, 429 past 30 a minute; ForbiddenError
+   * without `credentials:reveal`. The caller holds the values in component
+   * state only.
+   */
+  revealIncident: async (id: string): Promise<CredentialReveal> => {
+    const parsed = credentialRevealSchema.safeParse(
+      await request<unknown>(`/incidents/${id}/reveal`, { method: "POST" }),
+    );
+    if (!parsed.success) throw new Error("The server's answer to Reveal was not understood.");
+    return parsed.data;
+  },
   tokenIncidents: (tokenId: string) =>
     request<Incident[]>(`/tokens/${tokenId}/incidents`),
   listChannels: () => request<AlertChannel[]>("/alert-channels"),
@@ -442,6 +501,9 @@ export const api = {
     ),
   deleteEnrollmentToken: (id: string) =>
     request(`/enrollment-tokens/${id}`, { method: "DELETE" }),
+  /** Let one enrollment under this agent's hostname, within the hour, replace its key. */
+  allowReenroll: (agentId: string) =>
+    request<{ reenrollUntil: string }>(`/agents/${agentId}/reenroll`, { method: "POST" }),
   patchAgent: (id: string, memo: string | null) =>
     request(`/agents/${id}`, { method: "PATCH", body: JSON.stringify({ memo }) }),
   deleteAgent: (id: string) => request(`/agents/${id}`, { method: "DELETE" }),

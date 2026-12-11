@@ -4,20 +4,34 @@
  * Seeds deterministic incidents via the API, then drives the real console:
  * list rendering, severity/type/ack-state/text filters, expand + raw event,
  * notes (save + preview), single ack, checkbox bulk-ack, select-all
- * bulk-ack, and the source-IP tooltip.
+ * bulk-ack, and the source-IP tooltip. Then an agent-reported credential:
+ * what it captured and which host reported it, revealed by an analyst and
+ * gone again once the panel closes (and never in the page's storage), no
+ * Reveal for an operator, and attacker text whose invisible characters show
+ * as code points. Last, the BUILT console under the deployment's
+ * Content-Security-Policy (see audit-ui.mjs).
  *
+ *   pnpm --filter @f0/deception-web build      # for the CSP check
  *   F0_E2E_KEY=f0k_... node scripts/e2e/incidents-ui.mjs
  */
+import { randomBytes } from "node:crypto";
 import {
   CONSOLE,
+  agentReport,
   apiJson,
+  assignSensor,
+  builtConsoleUnderCsp,
+  createKey,
   dnsEvent,
+  enrollAgent,
   forwardIncident,
   httpEvent,
   launchBrowser,
   loginPage,
   makeReporter,
   requireKey,
+  signedInContext,
+  uniqueHostname,
   waitForRateBudget,
 } from "./lib.mjs";
 
@@ -35,6 +49,14 @@ const IPA = `203.0.113.${IPO}`;
 const IPB = `203.0.113.${IPO + 1}`;
 const DELAYED_UA = `e2e-delayed-${RUN}`;
 const NOTE = `e2e triage note ${RUN}`;
+// The agent-reported credential: a host of this run, a user only this run
+// sends, and a password made at run time (never a literal).
+const REPORTER = uniqueHostname("e2e-reporter");
+const CRED_USER = `e2e-cred-${RUN}`;
+const PASSWORD = `pw-${randomBytes(9).toString("base64url")}`;
+// Attacker-chosen text with a tag character, a soft hyphen and a line separator.
+const HIDDEN_USER = `e2e-hidden-${RUN}`;
+const HIDDEN = `${HIDDEN_USER}\u{E0041}x\u00ADy\u2028z`;
 
 /** Incident row card containing `text` (rows are the only rounded-lg cards). */
 function rowCard(page, text) {
@@ -89,6 +111,49 @@ async function seed() {
   return { webId: web.id, dnsId: dns.id };
 }
 
+/** An enrolled agent of this run reports one credential attempt and one with hidden characters. */
+async function seedAgentCredential() {
+  const agent = await enrollAgent(REPORTER);
+  const tokenId = await assignSensor(agent.agentId, "ssh");
+  await agentReport(agent, tokenId, {
+    sensor: "ssh",
+    event: "credential_attempt",
+    user: CRED_USER,
+    password: PASSWORD,
+  });
+  await agentReport(agent, tokenId, { sensor: "ssh", event: "credential_attempt", user: HIDDEN, password: "x" });
+  return agent;
+}
+
+/** A page signed in with `key` on the incidents list, filtered to `q`. */
+async function incidentsAs(key, q) {
+  const ctx = await signedInContext(browser, key);
+  const p = await ctx.newPage();
+  p.setDefaultTimeout(10_000);
+  await p.goto(`${CONSOLE}/incidents?q=${encodeURIComponent(q)}`);
+  await p.waitForSelector("text=Trigger events across tokens and sensors");
+  return p;
+}
+
+/** Open or close a row by its header (the token id), never by the panel's own controls. */
+async function toggleRow(p, text) {
+  await rowCard(p, text).locator("span.font-mono").first().click();
+}
+
+/** Every value the page keeps where it outlives the panel: storage, the URL, the title. */
+function keptValues(p) {
+  return p.evaluate(() => {
+    const all = [document.title, location.href];
+    for (const store of [localStorage, sessionStorage]) {
+      for (let n = 0; n < store.length; n++) {
+        const k = store.key(n);
+        if (k !== null) all.push(k, store.getItem(k) ?? "");
+      }
+    }
+    return all;
+  });
+}
+
 async function check(name, fn) {
   try {
     await fn();
@@ -100,8 +165,12 @@ async function check(name, fn) {
 }
 
 const { webId, dnsId } = await seed();
+const reporter = await seedAgentCredential();
+const analyst = await createKey("analyst", `e2e-analyst-${RUN}`);
+const operator = await createKey("operator", `e2e-operator-${RUN}`);
 const browser = await launchBrowser();
 const page = await loginPage(browser);
+let csp = null;
 try {
   await page.goto(`${CONSOLE}/incidents`);
   await page.waitForSelector("text=Trigger events across tokens and sensors");
@@ -220,8 +289,100 @@ try {
     await rowCard(page, IPB).locator("span.font-mono").last().hover();
     await page.waitForSelector('[role="tooltip"]');
   });
+
+  // ---- an agent-reported credential --------------------------------------
+  let asAnalyst = null;
+  await check("an agent's credential report shows what was captured and the reporting host, linked", async () => {
+    asAnalyst = await incidentsAs(analyst.key, CRED_USER);
+    const row = rowCard(asAnalyst, CRED_USER);
+    await row.waitFor();
+    await toggleRow(asAnalyst, CRED_USER);
+    await row.getByText(`password captured (${PASSWORD.length} characters)`, { exact: true }).waitFor();
+    const host = row.getByRole("link", { name: REPORTER });
+    await host.waitFor();
+    const href = await host.getAttribute("href");
+    if (!href?.startsWith("/agents")) throw new Error(`the host links to ${href}`);
+    if ((await row.textContent())?.includes(PASSWORD)) throw new Error("the password is on the page before Reveal");
+  });
+
+  await check("as an analyst, Reveal shows the password and says the reveal is audited", async () => {
+    if (!asAnalyst) throw new Error("no analyst page");
+    const row = rowCard(asAnalyst, CRED_USER);
+    await row.getByText(/recorded in the audit log/).waitFor();
+    await row.getByRole("button", { name: "Reveal", exact: true }).click();
+    await row.getByText(PASSWORD, { exact: true }).waitFor();
+    await row.getByRole("button", { name: "Hide", exact: true }).waitFor();
+  });
+
+  await check("closing and reopening the panel hides the password again", async () => {
+    if (!asAnalyst) throw new Error("no analyst page");
+    const row = rowCard(asAnalyst, CRED_USER);
+    await toggleRow(asAnalyst, CRED_USER);
+    await row.getByText(PASSWORD).waitFor({ state: "detached" });
+    await toggleRow(asAnalyst, CRED_USER);
+    await row.getByRole("button", { name: "Reveal", exact: true }).waitFor();
+    if ((await asAnalyst.getByText(PASSWORD).count()) !== 0) throw new Error("the password is back without Reveal");
+  });
+
+  await check("no storage value, the URL or the title holds the revealed password", async () => {
+    if (!asAnalyst) throw new Error("no analyst page");
+    const row = rowCard(asAnalyst, CRED_USER);
+    await row.getByRole("button", { name: "Reveal", exact: true }).click();
+    await row.getByText(PASSWORD, { exact: true }).waitFor();
+    const kept = await keptValues(asAnalyst);
+    if (kept.some((v) => v.includes(PASSWORD))) throw new Error("the password was kept outside the panel");
+    // Another incident opened: the value goes with the panel it was in.
+    await asAnalyst.getByPlaceholder("search raw event (path, UA, DNS name)…").fill(RUN);
+    await rowCard(asAnalyst, HIDDEN_USER).waitFor();
+    await toggleRow(asAnalyst, HIDDEN_USER);
+    await asAnalyst.getByText(PASSWORD).waitFor({ state: "detached" });
+  });
+
+  await check("as an operator the credential is described but there is no Reveal", async () => {
+    const p = await incidentsAs(operator.key, CRED_USER);
+    try {
+      const row = rowCard(p, CRED_USER);
+      await row.waitFor();
+      await toggleRow(p, CRED_USER);
+      await row.getByText(`password captured (${PASSWORD.length} characters)`, { exact: true }).waitFor();
+      const n = await row.getByRole("button", { name: "Reveal" }).count();
+      if (n !== 0) throw new Error(`${n} Reveal button(s) for an operator`);
+    } finally {
+      await p.context().close();
+    }
+  });
+
+  await check("a tag character, a soft hyphen and a line separator in attacker text show as code points", async () => {
+    if (!asAnalyst) throw new Error("no analyst page");
+    const label = await rowCard(asAnalyst, HIDDEN_USER).innerText();
+    for (const cp of ["U+E0041", "U+00AD", "U+2028"]) {
+      if (!label.includes(cp)) throw new Error(`${cp} not shown in "${label.slice(0, 200)}"`);
+    }
+    if (/[\u{E0041}\u00AD\u2028]/u.test(label)) throw new Error("a hidden character is on the page as itself");
+  });
+  if (asAnalyst) await asAnalyst.context().close();
+
+  await check("the built console under the deployment CSP: Incidents and a revealed credential, no violation", async () => {
+    const ctx = await signedInContext(browser, analyst.key);
+    csp = await builtConsoleUnderCsp(ctx);
+    const p = await ctx.newPage();
+    p.setDefaultTimeout(15_000);
+    await p.goto(`${csp.origin}/incidents?q=${encodeURIComponent(CRED_USER)}`);
+    const row = rowCard(p, CRED_USER);
+    await row.waitFor();
+    await toggleRow(p, CRED_USER);
+    await row.getByRole("button", { name: "Reveal", exact: true }).click();
+    await row.getByText(PASSWORD, { exact: true }).waitFor();
+    await p.waitForTimeout(1000);
+    if (csp.violations.length > 0) throw new Error(csp.violations.slice(0, 5).join(" | "));
+  });
 } finally {
   await browser.close();
+  if (csp) csp.stop();
+  for (const k of [analyst, operator]) {
+    await apiJson(`/api/v1/auth/keys/${k.id}`, { method: "DELETE" }).catch(() => {});
+  }
+  await apiJson(`/api/v1/agents/${reporter.agentId}`, { method: "DELETE" }).catch(() => {});
 }
 
 if (summarize("incident UI checks") > 0) process.exit(1);

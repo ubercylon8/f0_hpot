@@ -108,6 +108,7 @@ describe("alert delivery surface", () => {
       failingSince: null,
       lastSuccessAt: null,
       lastError: null,
+      lastErrorClass: null,
       queued: 0,
       nextAttemptAt: null,
     });
@@ -126,6 +127,8 @@ describe("alert delivery surface", () => {
     expect(c?.health.state).toBe("failing");
     expect(c?.health.failingSince).toEqual(expect.any(String));
     expect(c?.health.lastError).toContain("receiver down");
+    // The class the API chose, shown beside the receiver's own words.
+    expect(c?.health.lastErrorClass).toBe("other");
     expect(c?.health.queued).toBe(2);
     const next = s.db.select().from(alertDeliveries).all().map((d) => d.nextAttemptAt).sort()[0];
     expect(c?.health.nextAttemptAt).toBe(next);

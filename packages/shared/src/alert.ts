@@ -94,6 +94,12 @@ export const channelHealthSchema = z.object({
   failingSince: z.string().nullable(),
   lastSuccessAt: z.string().nullable(),
   lastError: z.string().nullable(),
+  /**
+   * What kind of failure the last error was, in words the API chose
+   * (`timeout`, `connection refused`, `HTTP 503`, `other`, …), never the
+   * receiver's; null when no failure is recorded.
+   */
+  lastErrorClass: z.string().nullable(),
   queued: z.number().int(),
   nextAttemptAt: z.string().nullable(),
 });

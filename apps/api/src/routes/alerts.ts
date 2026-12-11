@@ -138,14 +138,15 @@ export function registerAlertRoutes(
         failingSince: alertChannels.failingSince,
         lastSuccessAt: alertChannels.lastSuccessAt,
         lastError: alertChannels.lastError,
+        lastErrorClass: alertChannels.lastErrorClass,
         legacyBreakerDisabled: alertChannels.legacyBreakerDisabled,
       })
       .from(alertChannels)
       .orderBy(desc(alertChannels.createdAt))
       .all()
-      .map(({ failingSince, lastSuccessAt, lastError, ...c }) => ({
+      .map(({ failingSince, lastSuccessAt, lastError, lastErrorClass, ...c }) => ({
         ...c,
-        health: channelHealth(db, { id: c.id, failingSince, lastSuccessAt, lastError }),
+        health: channelHealth(db, { id: c.id, failingSince, lastSuccessAt, lastError, lastErrorClass }),
         label: c.label ?? c.kind,
         filter: c.filter ?? null,
         ...shown(c.id, c.config as Record<string, unknown>),

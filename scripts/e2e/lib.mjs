@@ -2,7 +2,13 @@
  * Shared helpers for the f0_hpot e2e suites (see tokens-ui.mjs,
  * incidents-ui.mjs). Run with the demo stack up and F0_E2E_KEY set.
  */
+import { spawn } from "node:child_process";
+import { existsSync, readdirSync, statSync } from "node:fs";
+import { createServer } from "node:net";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
+import { CONSOLE_CSP } from "../../deploy/install-lib.mjs";
 
 export const CONSOLE = process.env.F0_E2E_CONSOLE ?? "http://localhost:5173";
 export const API = process.env.F0_E2E_API ?? "http://127.0.0.1:18443";
@@ -215,6 +221,203 @@ export async function driveChannelToFailing(channelId, ms = 40_000, call = apiJs
     }
     // Paced: every suite shares the API's per-address rate limit (see apiJson).
     await sleep(2000);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Agents, as the e2e suites play them: through the API, no binary.
+
+/** Distinguishes this process's hostnames from every earlier run's. */
+const RUN_SUFFIX = `${Date.now().toString(36)}${Math.floor(Math.random() * 1296).toString(36)}`;
+
+/**
+ * `base` with this run's suffix. An enrolled hostname is refused a second
+ * enrollment (409 hostname_enrolled) until an operator opens its
+ * re-enrollment window, so every suite names its agents with this.
+ */
+export function uniqueHostname(base) {
+  return `${base}-${RUN_SUFFIX}`;
+}
+
+/**
+ * Enroll an agent named `hostname` through the API, with the enrollment
+ * token the console itself shows (GET /agent-bootstrap). Enrollment is
+ * limited to 10 a minute per address: a 429 waits out Retry-After, at most
+ * three times. Answers `{ agentId, agentKey, reenrolled }`; `reenrolled`
+ * is true when the enrollment replaced an enrolled agent's key (200).
+ */
+export async function enrollAgent(hostname) {
+  const { enrollmentToken } = await apiJson("/api/v1/agent-bootstrap");
+  if (!enrollmentToken) throw new Error("the API has no F0_ENROLLMENT_TOKEN");
+  for (let attempt = 0; ; attempt++) {
+    const res = await fetch(`${API}/api/v1/agent/enroll`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ enrollment_token: enrollmentToken, hostname, platform: "linux/amd64", version: "1.4.2" }),
+    });
+    if (res.status === 429 && attempt < 3) {
+      await sleep((Number(res.headers.get("retry-after")) || 10) * 1000 + 250);
+      continue;
+    }
+    if (!res.ok) throw new Error(`enroll ${hostname}: ${res.status} ${await res.text()}`);
+    const body = await res.json();
+    return { agentId: body.agent_id, agentKey: body.agent_key, reenrolled: res.status === 200 };
+  }
+}
+
+/**
+ * Add a sensor of `kind` to the agent, keeping the ones it has (the API
+ * replaces the whole set), and answer the token id the API provisioned for
+ * it. Saving the set resets every sensor's reported state to unknown.
+ */
+export async function assignSensor(agentId, kind) {
+  const find = async () => {
+    const agent = (await apiJson("/api/v1/agents")).find((a) => a.id === agentId);
+    if (!agent) throw new Error(`agent ${agentId} not listed`);
+    return agent;
+  };
+  const before = (await find()).sensors;
+  const kept = new Set(before.map((s) => s.config.token_id));
+  await apiJson(`/api/v1/agents/${agentId}/sensors`, {
+    method: "PUT",
+    body: JSON.stringify({
+      sensors: [
+        ...before.map((s) => ({ kind: s.kind, enabled: s.enabled, config: s.config })),
+        { kind, enabled: true, config: {} },
+      ],
+    }),
+  });
+  const added = (await find()).sensors.find((s) => s.kind === kind && !kept.has(s.config.token_id));
+  if (!added) throw new Error(`no ${kind} sensor after saving`);
+  return added.config.token_id;
+}
+
+/** Headers an agent authenticates with (its key, with its id). */
+function agentHeaders(agent) {
+  return {
+    "content-type": "application/json",
+    authorization: `Bearer ${agent.agentKey}`,
+    "x-agent-id": agent.agentId,
+  };
+}
+
+/**
+ * Report an incident as `agent` (`{ agentId, agentKey }`) against a token
+ * assigned to it, the way the Go agent does; answers the incident id.
+ */
+export async function agentReport(agent, tokenId, detail, severity = "high") {
+  const res = await fetch(`${API}/api/v1/incidents`, {
+    method: "POST",
+    headers: agentHeaders(agent),
+    body: JSON.stringify({
+      tokenId,
+      severity,
+      event: { kind: "agent", timestamp: new Date().toISOString(), sourceIp: "203.0.113.200", detail },
+    }),
+  });
+  if (!res.ok) throw new Error(`agent report: ${res.status} ${await res.text()}`);
+  return (await res.json()).id;
+}
+
+/**
+ * A heartbeat from `agent`. `sensors`, when given, is the state report:
+ * `[{ id, kind, state: "running" | "failed", error?, panics }]`, ids as
+ * the heartbeat's answer names them. Answers the API's reply (its
+ * `sensors` list carries each sensor's id and kind).
+ */
+export async function agentHeartbeat(agent, sensors) {
+  const res = await fetch(`${API}/api/v1/agent/heartbeat`, {
+    method: "POST",
+    headers: agentHeaders(agent),
+    body: JSON.stringify({ agent_id: agent.agentId, ...(sensors ? { sensors } : {}) }),
+  });
+  if (!res.ok) throw new Error(`heartbeat: ${res.status} ${await res.text()}`);
+  return res.json();
+}
+
+// ---------------------------------------------------------------------------
+// The built console under the deployment's Content-Security-Policy.
+
+function freeLoopbackPort() {
+  return new Promise((resolve, reject) => {
+    const srv = createServer();
+    srv.once("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const { port } = srv.address();
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+/** The first file under `dirs` modified after `mtimeMs`, or null. */
+function newerThan(mtimeMs, dirs) {
+  for (const dir of dirs) {
+    for (const name of readdirSync(dir, { recursive: true })) {
+      const file = path.join(dir, String(name));
+      const st = statSync(file);
+      if (st.isFile() && st.mtimeMs > mtimeMs) return file;
+    }
+  }
+  return null;
+}
+
+/**
+ * Serve the BUILT console (`vite preview` of apps/web/dist on a free
+ * loopback port, same host as CONSOLE so a session cookie goes along) with
+ * the deployment's Content-Security-Policy on every document `ctx` loads
+ * from it, and collect every violation the pages report. Answers
+ * `{ origin, violations, stop }`; call `stop()` when done. Throws when
+ * there is no build, or it is older than the console's sources.
+ */
+export async function builtConsoleUnderCsp(ctx) {
+  const web = fileURLToPath(new URL("../../apps/web/", import.meta.url));
+  const built = path.join(web, "dist/index.html");
+  if (!existsSync(built)) throw new Error("no apps/web/dist: run pnpm --filter @f0/deception-web build");
+  const stale = newerThan(statSync(built).mtimeMs, [
+    path.join(web, "src"),
+    fileURLToPath(new URL("../../packages/shared/dist/", import.meta.url)),
+  ]);
+  if (stale) throw new Error(`the build is older than ${stale}: run pnpm --filter @f0/deception-web build`);
+  const port = await freeLoopbackPort();
+  const host = new URL(CONSOLE).hostname;
+  const preview = spawn(
+    process.execPath,
+    [path.join(web, "node_modules/vite/bin/vite.js"), "preview", "--host", host, "--port", String(port), "--strictPort"],
+    { cwd: web, env: { ...process.env, F0_API_PORT: new URL(API).port }, stdio: "ignore" },
+  );
+  const stop = () => preview.kill();
+  try {
+    const origin = `${new URL(CONSOLE).protocol}//${new URL(CONSOLE).hostname}:${port}`;
+    const deadline = Date.now() + 30_000;
+    for (;;) {
+      const ok = await fetch(`${origin}/`).then((r) => r.ok, () => false);
+      if (ok) break;
+      if (Date.now() > deadline) throw new Error(`vite preview never answered on ${origin}`);
+      await sleep(300);
+    }
+    const violations = [];
+    await ctx.exposeFunction("__cspViolation", (v) => violations.push(v));
+    await ctx.addInitScript(() => {
+      document.addEventListener("securitypolicyviolation", (e) =>
+        window.__cspViolation(`${e.violatedDirective} ${e.blockedURI} ${e.sourceFile}:${e.lineNumber}`),
+      );
+    });
+    // Only the document: a routed API request would lose Sec-Fetch-Site
+    // and be refused as cross-site.
+    await ctx.route(`${origin}/**`, async (route) => {
+      if (route.request().resourceType() !== "document") return route.continue();
+      const res = await route.fetch();
+      await route.fulfill({ response: res, headers: { ...res.headers(), "content-security-policy": CONSOLE_CSP } });
+    });
+    ctx.on("page", (p) =>
+      p.on("console", (m) => {
+        if (/Content.Security.Policy|Refused to/i.test(m.text())) violations.push(`console: ${m.text()}`);
+      }),
+    );
+    return { origin, violations, stop };
+  } catch (err) {
+    stop();
+    throw err;
   }
 }
 

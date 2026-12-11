@@ -14,6 +14,7 @@ import {
   heartbeatSensorsSchema,
   agentInfoSchema,
   systemAlertCodeSchema,
+  credentialRevealSchema,
   type Role,
 } from "./index.js";
 
@@ -93,5 +94,15 @@ describe("audit query", () => {
     for (const bad of [{ limit: "201" }, { limit: "0" }, { before: "0" }, { action: "nope" }, { actor: "" }, { since: "yesterday" }])
       expect(auditQuerySchema.safeParse(bad).success).toBe(false);
     expect(auditQuerySchema.safeParse({ since: "2026-12-11T09:00:00+01:00" }).success).toBe(true);
+  });
+});
+
+describe("credential reveal", () => {
+  it("takes values by name and the expired names, and nothing but strings", () => {
+    expect(credentialRevealSchema.safeParse({ secrets: { password: "x" } }).success).toBe(true);
+    expect(credentialRevealSchema.safeParse({ secrets: { password: "" }, expired: ["hashcat"] }).success).toBe(true);
+    expect(credentialRevealSchema.safeParse({ secrets: { password: 1 } }).success).toBe(false);
+    expect(credentialRevealSchema.safeParse({ secrets: {}, expired: "hashcat" }).success).toBe(false);
+    expect(credentialRevealSchema.safeParse({ expired: [] }).success).toBe(false);
   });
 });

@@ -5,7 +5,10 @@
  * (memo edit, sensor editor incl. enable/disable, retire with confirm),
  * release binaries download, and release-signing-key management
  * (generate, list, sign — with a cryptographic verification of the
- * resulting manifest).
+ * resulting manifest). Sensor state as heartbeats report it (failed with
+ * its error, running with its panics, unknown before any report), "Allow
+ * re-enrollment" and the window it opens, and the BUILT console's Agents
+ * page under the deployment's Content-Security-Policy (see audit-ui.mjs).
  *
  * Needs the demo stack with F0_AGENT_RELEASE_DIR populated (make -C agent
  * release) and F0_ENROLLMENT_TOKEN set on the API.
@@ -21,11 +24,17 @@ import os from "node:os";
 import path from "node:path";
 import {
   CONSOLE,
+  agentHeartbeat,
   apiJson,
+  assignSensor,
+  builtConsoleUnderCsp,
+  enrollAgent,
   launchBrowser,
   loginPage,
   makeReporter,
   requireKey,
+  signedInContext,
+  uniqueHostname,
   waitForRateBudget,
 } from "./lib.mjs";
 
@@ -70,9 +79,36 @@ function row(page, text) {
   return page.locator("tr", { hasText: text }).first();
 }
 
+// Sensor state: one agent reports a failed ssh sensor and an http_login
+// sensor running after two panics; another has a sensor and reports nothing.
+const STATE_HOST = uniqueHostname("e2e-sensors");
+const SILENT_HOST = uniqueHostname("e2e-silent");
+const SENSOR_ERROR = `listen tcp :2222: bind: address already in use (${RUN})`;
+
+async function seedSensorStates() {
+  const reporting = await enrollAgent(STATE_HOST);
+  await assignSensor(reporting.agentId, "ssh");
+  await assignSensor(reporting.agentId, "http_login");
+  const { sensors } = await agentHeartbeat(reporting);
+  const id = (kind) => {
+    const s = sensors.find((x) => x.kind === kind);
+    if (!s) throw new Error(`no ${kind} sensor in the heartbeat answer`);
+    return s.id;
+  };
+  await agentHeartbeat(reporting, [
+    { id: id("ssh"), kind: "ssh", state: "failed", error: SENSOR_ERROR, panics: 0 },
+    { id: id("http_login"), kind: "http_login", state: "running", panics: 2 },
+  ]);
+  const silent = await enrollAgent(SILENT_HOST);
+  await assignSensor(silent.agentId, "ssh");
+  return { reporting, silent };
+}
+
 const seeded = await seed();
+const states = await seedSensorStates();
 const browser = await launchBrowser();
 const page = await loginPage(browser);
+let csp = null;
 try {
   await page.goto(`${CONSOLE}/agents`);
   await page.waitForSelector("text=Honeypot fleet, sensors, and releases");
@@ -82,6 +118,71 @@ try {
     const r = row(page, HOST);
     await r.locator("text=linux/amd64").waitFor();
     await r.locator("text=online").waitFor();
+  });
+
+  await check("sensor state: failed with its error, running with 2 panics", async () => {
+    const r = row(page, STATE_HOST);
+    await r.waitFor();
+    await r.getByText("failed", { exact: true }).waitFor();
+    await r.getByText("running", { exact: true }).waitFor();
+    await r.getByText("2 panics", { exact: true }).waitFor();
+    await r.getByText(SENSOR_ERROR).waitFor();
+    // The drawer says the same, with when the state was reported.
+    await r.click();
+    const drawer = page.getByRole("dialog");
+    await drawer.getByText(SENSOR_ERROR).waitFor();
+    await drawer.getByText("2 panics", { exact: true }).waitFor();
+    await drawer.getByText(/reported (just now|\d+m ago)/).first().waitFor();
+    await page.keyboard.press("Escape");
+  });
+
+  await check("an agent that reported no sensor state shows unknown, explained", async () => {
+    const r = row(page, SILENT_HOST);
+    await r.waitFor();
+    const unknown = r.getByText("unknown", { exact: true });
+    await unknown.waitFor();
+    await unknown.hover();
+    await page.getByRole("tooltip").getByText(/has not reported this sensor's state yet/).first().waitFor();
+    for (const word of ["running", "failed"]) {
+      if ((await r.getByText(word, { exact: true }).count()) !== 0) throw new Error(`"${word}" on the silent agent`);
+    }
+  });
+
+  await check("Allow re-enrollment: the row shows the window, and the hostname enrolls again", async () => {
+    await page.mouse.move(0, 0);
+    await row(page, STATE_HOST).click();
+    const drawer = page.getByRole("dialog");
+    await drawer.getByRole("button", { name: "Allow re-enrollment", exact: true }).click();
+    // The confirmation says what it permits and warns against an unexpected request.
+    await drawer.getByText(/within one hour/).waitFor();
+    await drawer.getByText(/did not expect/).waitFor();
+    await drawer.getByRole("button", { name: "confirm allow re-enrollment", exact: true }).click();
+    await page.waitForSelector("text=re-enrollment allowed for one hour");
+    await page.keyboard.press("Escape");
+    await row(page, STATE_HOST).getByText(/re-enrollment open until \d{1,2}:\d{2}/).waitFor();
+    const again = await enrollAgent(STATE_HOST);
+    if (!again.reenrolled || again.agentId !== states.reporting.agentId) {
+      throw new Error(`enrolling again answered ${JSON.stringify({ ...again, agentKey: undefined })}`);
+    }
+    await page.reload();
+    await row(page, STATE_HOST).waitFor();
+    if ((await row(page, STATE_HOST).getByText(/re-enrollment open/).count()) !== 0) {
+      throw new Error("the window still shows after the enrollment used it");
+    }
+  });
+
+  await check("the built console under the deployment CSP: Agents and its drawer, no violation", async () => {
+    const ctx = await signedInContext(browser);
+    csp = await builtConsoleUnderCsp(ctx);
+    const p = await ctx.newPage();
+    p.setDefaultTimeout(15_000);
+    await p.goto(`${csp.origin}/agents`);
+    await row(p, STATE_HOST).getByText("failed", { exact: true }).waitFor();
+    await row(p, STATE_HOST).click();
+    await p.getByRole("dialog").getByText(SENSOR_ERROR).waitFor();
+    await p.waitForTimeout(1000);
+    await ctx.close();
+    if (csp.violations.length > 0) throw new Error(csp.violations.slice(0, 5).join(" | "));
   });
 
   await check("add-agent dialog shows the install one-liner with enrollment token", async () => {
@@ -403,6 +504,10 @@ try {
   });
 } finally {
   await browser.close();
+  if (csp) csp.stop();
+  for (const a of [states.reporting, states.silent]) {
+    await apiJson(`/api/v1/agents/${a.agentId}`, { method: "DELETE" }).catch(() => {});
+  }
 }
 
 if (summarize("agent UI checks") > 0) process.exit(1);

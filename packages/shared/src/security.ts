@@ -148,6 +148,16 @@ export const capturedEntrySchema = z.object({
 });
 export type CapturedEntry = z.infer<typeof capturedEntrySchema>;
 
+/**
+ * 200 of POST /api/v1/incidents/:id/reveal: each captured value by entry
+ * name, and the names whose value retention deleted (only when some were).
+ */
+export const credentialRevealSchema = z.object({
+  secrets: z.record(z.string(), z.string()),
+  expired: z.array(z.string()).optional(),
+});
+export type CredentialReveal = z.infer<typeof credentialRevealSchema>;
+
 export const accessKeyCreateInputSchema = z
   .object({
     label: z.string().min(1).max(128),

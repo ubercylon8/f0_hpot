@@ -26,7 +26,13 @@ const unparkedOpen = (channelId?: string) =>
 /** Health of one channel, read from the markers the health code maintains. */
 export function channelHealth(
   db: Db,
-  channel: { id: string; failingSince: string | null; lastSuccessAt: string | null; lastError: string | null },
+  channel: {
+    id: string;
+    failingSince: string | null;
+    lastSuccessAt: string | null;
+    lastError: string | null;
+    lastErrorClass: string | null;
+  },
 ): ChannelHealth {
   const queued =
     db
@@ -50,6 +56,7 @@ export function channelHealth(
     failingSince: channel.failingSince,
     lastSuccessAt: channel.lastSuccessAt,
     lastError: channel.lastError,
+    lastErrorClass: channel.lastErrorClass,
     queued,
     nextAttemptAt: next?.at ?? null,
   };

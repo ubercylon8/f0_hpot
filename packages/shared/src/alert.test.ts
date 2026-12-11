@@ -78,8 +78,11 @@ describe("alert shapes", () => {
   });
   it("validates health, gateway report and pipeline status", () => {
     expect(
-      channelHealthSchema.safeParse({ state: "healthy", failingSince: null, lastSuccessAt: null, lastError: null, queued: 0, nextAttemptAt: null }).success,
+      channelHealthSchema.safeParse({ state: "healthy", failingSince: null, lastSuccessAt: null, lastError: null, lastErrorClass: null, queued: 0, nextAttemptAt: null }).success,
     ).toBe(true);
+    expect(
+      channelHealthSchema.safeParse({ state: "healthy", failingSince: null, lastSuccessAt: null, lastError: null, queued: 0, nextAttemptAt: null }).success,
+    ).toBe(false);
     expect(
       gatewayStatusReportSchema.safeParse({ queued: 0, oldestAgeSec: 0, dropped: 0, startedAt: basePayload.seenAt, version: "1" }).success,
     ).toBe(true);

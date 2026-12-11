@@ -1,10 +1,12 @@
 import { useEffect, useState } from "react";
-import { DownloadCloud, Hammer, KeyRound, Plus, RefreshCw, ShieldCheck, Terminal, Trash2, Upload } from "lucide-react";
+import { useSearchParams } from "react-router-dom";
+import { DownloadCloud, Hammer, KeyRound, Plus, RefreshCw, RotateCcw, ShieldCheck, Terminal, Trash2, Upload } from "lucide-react";
 import { toast } from "sonner";
-import { api, downloadFile, type AgentRow, type Capabilities, type CodeSignCertRow, type DeploymentRow, type EnrollmentTokenRow, type ReleaseKeyRow, type TokenRow } from "../api.js";
+import { api, downloadFile, type AgentRow, type Capabilities, type CodeSignCertRow, type DeploymentRow, type EnrollmentTokenRow, type ReleaseKeyRow, type SensorRow, type TokenRow } from "../api.js";
 import { usePoll } from "@/lib/use-poll";
 import { Can, useSession } from "@/lib/session";
-import { timeAgo } from "@/lib/time";
+import { InertText } from "@/lib/inert-text";
+import { clockTime, localDateTime, timeAgo } from "@/lib/time";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { CopyButton } from "@/components/CopyButton";
 import { ConfirmButton } from "@/components/ConfirmButton";
@@ -45,6 +47,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 
 /** Checkbox selection state shared by the four removable lists on this page. */
@@ -143,6 +146,126 @@ function OnlineDot({ agent }: { agent: AgentRow }) {
       <span className={cn("inline-block h-1.5 w-1.5 rounded-full", online ? "bg-accent" : "bg-danger")} />
       {online ? "online" : "offline"}
     </span>
+  );
+}
+
+/**
+ * A sensor's state as its agent last reported it: "running", "failed" or
+ * "unknown" (explained on hover), the report's time relative with the
+ * exact time on hover, its panic count when above zero, and a failure's
+ * text (the agent's words, shown inert).
+ */
+function SensorStateLine({ sensor }: { sensor: SensorRow }) {
+  const reported = sensor.stateAt ? `reported ${localDateTime(sensor.stateAt)}` : undefined;
+  return (
+    <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
+      {sensor.state === "running" && (
+        <span className="text-accent" title={reported}>
+          running
+        </span>
+      )}
+      {sensor.state === "failed" && (
+        <span className="text-danger" title={reported}>
+          failed
+        </span>
+      )}
+      {sensor.state === "unknown" && (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <span tabIndex={0} className="cursor-help text-faint underline decoration-dotted underline-offset-2">
+              unknown
+            </span>
+          </TooltipTrigger>
+          <TooltipContent>
+            The agent has not reported this sensor&apos;s state yet, or the sensors were just saved: it reports
+            on its next heartbeat.
+          </TooltipContent>
+        </Tooltip>
+      )}
+      {sensor.panics > 0 && (
+        <span className="text-warning">
+          {sensor.panics} panic{sensor.panics === 1 ? "" : "s"}
+        </span>
+      )}
+      {sensor.state === "failed" && sensor.stateError && (
+        <span className="min-w-0 break-words text-danger/80">
+          <InertText value={sensor.stateError} />
+        </span>
+      )}
+    </span>
+  );
+}
+
+/** Whether the agent's re-enrollment window is open now. */
+function reenrollOpen(agent: AgentRow): agent is AgentRow & { reenrollUntil: string } {
+  return agent.reenrollUntil !== null && Date.parse(agent.reenrollUntil) > Date.now();
+}
+
+/**
+ * "Allow re-enrollment": one enrollment under this agent's hostname, within
+ * the hour, replaces its key. The API's refusal to a host that enrolls
+ * again names this control, so its label stays exactly that.
+ */
+function ReenrollSection({ agent, onChanged }: { agent: AgentRow; onChanged: () => void }) {
+  const [confirming, setConfirming] = useState(false);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => setConfirming(false), [agent.id]);
+
+  async function allow() {
+    setBusy(true);
+    try {
+      await api.allowReenroll(agent.id);
+      toast.success("re-enrollment allowed for one hour");
+      setConfirming(false);
+      onChanged();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="space-y-2">
+      <h3 className="text-xs font-medium uppercase tracking-wider text-faint">Re-enrollment</h3>
+      {reenrollOpen(agent) && (
+        <p className="text-xs text-warning" title={localDateTime(agent.reenrollUntil)}>
+          Open until {clockTime(agent.reenrollUntil)}: the next enrollment from a host named{" "}
+          <InertText value={agent.hostname} className="font-mono" /> replaces this agent&apos;s key.
+        </p>
+      )}
+      {confirming ? (
+        <div className="space-y-2 rounded-md border border-warning/30 bg-warning-dim p-3 text-xs">
+          <p className="text-foreground">
+            Allow one enrollment from a host named <InertText value={agent.hostname} className="font-mono" /> within
+            one hour. It replaces this agent&apos;s key: the agent keeps its id, sensors and history, and the key it
+            has now stops working.
+          </p>
+          <p className="text-muted">
+            Use it when this host was rebuilt or its agent reinstalled, and its enrollment is refused because the
+            name is already enrolled.
+          </p>
+          <p className="text-warning">
+            Do not use it for an enrollment request you did not expect: whoever enrolls under this name within the
+            hour takes this agent over.
+          </p>
+          <div className="flex gap-2">
+            <Button size="sm" disabled={busy} onClick={() => void allow()}>
+              {busy ? "allowing…" : "confirm allow re-enrollment"}
+            </Button>
+            <Button variant="outline" size="sm" onClick={() => setConfirming(false)}>
+              cancel
+            </Button>
+          </div>
+        </div>
+      ) : (
+        <Button variant="outline" size="sm" onClick={() => setConfirming(true)}>
+          <RotateCcw className="h-3.5 w-3.5" />
+          Allow re-enrollment
+        </Button>
+      )}
+    </div>
   );
 }
 
@@ -1323,7 +1446,7 @@ function AgentDrawer({
           <>
             <SheetHeader>
               <SheetTitle className="flex items-center gap-3">
-                {agent.hostname}
+                <InertText value={agent.hostname} />
                 <OnlineDot agent={agent} />
               </SheetTitle>
               <SheetDescription className="font-mono text-xs">
@@ -1371,14 +1494,24 @@ function AgentDrawer({
                   </Can>
                 </div>
                 {agent.sensors.map((s) => (
-                  <div key={s.id} className="flex items-center gap-2.5 text-sm">
-                    <Badge variant={s.enabled ? "accent" : "default"} className="font-mono">
-                      {s.kind}
-                    </Badge>
-                    <span className="truncate text-xs text-faint">{sensorSummary(s.config)}</span>
-                    <span className="ml-auto shrink-0 font-mono text-xs text-faint">
-                      → {String(s.config["token_id"] ?? "no token")}
-                    </span>
+                  <div key={s.id} className="space-y-1">
+                    <div className="flex items-center gap-2.5 text-sm">
+                      <Badge variant={s.enabled ? "accent" : "default"} className="font-mono">
+                        {s.kind}
+                      </Badge>
+                      <span className="truncate text-xs text-faint">{sensorSummary(s.config)}</span>
+                      <span className="ml-auto shrink-0 font-mono text-xs text-faint">
+                        → {String(s.config["token_id"] ?? "no token")}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-x-2 pl-1">
+                      <SensorStateLine sensor={s} />
+                      {s.stateAt && (
+                        <span className="text-[11px] text-faint" title={localDateTime(s.stateAt)}>
+                          reported {timeAgo(s.stateAt)}
+                        </span>
+                      )}
+                    </div>
                   </div>
                 ))}
                 {agent.sensors.length === 0 && (
@@ -1403,12 +1536,16 @@ function AgentDrawer({
 
                 <Separator />
 
+                <ReenrollSection agent={agent} onChanged={onChanged} />
+
+                <Separator />
+
                 <div className="space-y-2">
                   <h3 className="text-xs font-medium uppercase tracking-wider text-faint">Danger zone</h3>
                   {confirming ? (
                     <div className="space-y-3 rounded-md border border-danger/30 bg-danger-dim p-3">
                       <p className="text-xs text-foreground">
-                        Retire <strong>{agent.hostname}</strong>? Its key stops working
+                        Retire <strong><InertText value={agent.hostname} /></strong>? Its key stops working
                         immediately and past incidents are kept.
                       </p>
                       {/* Retiring is server-side only. Saying so plainly beats
@@ -1469,7 +1606,9 @@ export function AgentsPage() {
   // Track the id, not the row object: the drawer must re-render from the
   // polled list after a mutation, or it keeps showing pre-save sensors and
   // leaves the memo save button enabled as though nothing landed.
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  // A link from an incident (?agent=<id>) opens that agent's drawer.
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [selectedId, setSelectedId] = useState<string | null>(() => searchParams.get("agent"));
   const sel = useSelection();
   const [bulkBusy, setBulkBusy] = useState(false);
   const canWrite = useSession().can("agents:write");
@@ -1545,18 +1684,28 @@ export function AgentsPage() {
                     />
                   </TableCell>
                 )}
-                <TableCell className="font-medium">{a.hostname}</TableCell>
+                <TableCell className="font-medium">
+                  <InertText value={a.hostname} />
+                  {reenrollOpen(a) && (
+                    <div className="text-[11px] font-normal text-warning" title={localDateTime(a.reenrollUntil)}>
+                      re-enrollment open until {clockTime(a.reenrollUntil)}
+                    </div>
+                  )}
+                </TableCell>
                 <TableCell className="max-w-40 truncate text-muted">{a.memo ?? "—"}</TableCell>
                 <TableCell className="text-muted">
                   {a.platform} · v{a.version}
                 </TableCell>
-                <TableCell>
-                  <span className="flex flex-wrap gap-1">
+                <TableCell className="max-w-96">
+                  <span className="flex flex-col gap-1">
                     {a.sensors.length === 0 && <span className="text-faint">—</span>}
                     {a.sensors.map((s) => (
-                      <Badge key={s.id} variant={s.enabled ? "outline" : "default"} className="font-mono text-[10px]">
-                        {s.kind}
-                      </Badge>
+                      <span key={s.id} className="flex min-w-0 items-center gap-2">
+                        <Badge variant={s.enabled ? "outline" : "default"} className="shrink-0 font-mono text-[10px]">
+                          {s.kind}
+                        </Badge>
+                        <SensorStateLine sensor={s} />
+                      </span>
                     ))}
                   </span>
                 </TableCell>
@@ -1590,7 +1739,22 @@ export function AgentsPage() {
       </div>
 
       <AddAgentDialog open={addOpen} onOpenChange={setAddOpen} />
-      <AgentDrawer agent={selected} onClose={() => setSelectedId(null)} onChanged={() => void reload()} />
+      <AgentDrawer
+        agent={selected}
+        onClose={() => {
+          setSelectedId(null);
+          if (searchParams.has("agent")) {
+            setSearchParams(
+              (prev) => {
+                prev.delete("agent");
+                return prev;
+              },
+              { replace: true },
+            );
+          }
+        }}
+        onChanged={() => void reload()}
+      />
     </section>
   );
 }
