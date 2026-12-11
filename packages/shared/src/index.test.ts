@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import {
+  sensorKindSchema,
   triggerEventSchema,
   incidentCreateInputSchema,
   tokenCreateInputSchema,
@@ -145,5 +146,11 @@ describe("id schemas", () => {
     for (const id of ["inc_x?hard=true", "inc_../x", "inc_a/b", "inc_a%2fb", "inc_a#b", "inc_", "", `inc_${"a".repeat(33)}`, "inc_Abc", "INC_abc", "abc"]) {
       expect(incidentIdSchema.safeParse(id).success, id).toBe(false);
     }
+  });
+});
+
+describe("sensorKindSchema", () => {
+  it("holds the kinds the agent runs, by the names it reports", () => {
+    expect(sensorKindSchema.options).toEqual(["ssh", "http_login", "smb", "rdp", "planted_credential", "file_watch"]);
   });
 });

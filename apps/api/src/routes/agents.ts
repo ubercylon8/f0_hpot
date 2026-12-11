@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { and, asc, desc, eq, gt } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
-import { heartbeatSensorsSchema, MAX_AGENT_SENSORS, type SensorRunState } from "@f0/deception-shared";
+import { heartbeatSensorsSchema, MAX_AGENT_SENSORS, sensorKindSchema, type SensorRunState } from "@f0/deception-shared";
 import { getTokenType } from "@f0/deception-tokens-core";
 import type { Db } from "../db/index.js";
 import { agentDeployments, agents, agentSensors, agentTokens, tokens, tokenFiles } from "../db/schema.js";
@@ -20,7 +20,7 @@ import { DEFAULT_LIMIT } from "../rate-limit.js";
 const SENSOR_CONFIG_SCHEMA = z
   .array(
     z.object({
-      kind: z.enum(["ssh", "http_login", "smb", "rdp", "planted_credential", "file_watch"]),
+      kind: sensorKindSchema,
       enabled: z.boolean().default(true),
       config: z.record(z.string(), z.unknown()).default({}),
     }),

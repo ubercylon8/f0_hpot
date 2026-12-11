@@ -1,9 +1,10 @@
 import { describe, it, expect, afterEach } from "vitest";
 import type { FastifyInstance } from "fastify";
+import { readdirSync, readFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { eq } from "drizzle-orm";
-import { dashboardStatsSchema } from "@f0/deception-shared";
+import { dashboardStatsSchema, sensorKindSchema } from "@f0/deception-shared";
 import { buildServer } from "./server.js";
 import { enrollmentTokens } from "./db/schema.js";
 
@@ -752,6 +753,39 @@ describe("a heartbeat the API cannot read", () => {
       expect((await beat({}, tooLong)).statusCode).toBe(401);
       expect((await beat(auth, {})).statusCode).toBe(401);
       expect((await beat(auth, { agent_id })).statusCode).toBe(200);
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+describe("sensor kinds", () => {
+  const saved = savedEnv();
+  afterEach(() => restoreEnv(saved));
+
+  it("the shared list is the Go agent's sensor names", () => {
+    const dir = new URL("../../../agent/internal/sensors/", import.meta.url);
+    const names = readdirSync(dir)
+      .filter((f) => f.endsWith(".go") && !f.endsWith("_test.go"))
+      .flatMap((f) => [...readFileSync(new URL(f, dir), "utf8").matchAll(/\) Name\(\) string \{ return "([a-z_]+)" \}/g)])
+      .map((m) => m[1]);
+    expect(names.length).toBeGreaterThan(0);
+    expect([...names].sort()).toEqual([...sensorKindSchema.options].sort());
+  });
+
+  it("a sensor config takes each shared kind and refuses any other", async () => {
+    process.env.F0_ENROLLMENT_TOKEN = "enroll-token";
+    const app = await makeServer();
+    try {
+      const agentId = await enrollAgent(app, "sensor-kinds");
+      const put = (kind: string) =>
+        app.inject({
+          method: "PUT",
+          url: `/api/v1/agents/${agentId}/sensors`,
+          payload: { sensors: [{ kind, enabled: false, config: { port: 2222, path: "/srv/decoy", label: "decoy" } }] },
+        });
+      for (const kind of sensorKindSchema.options) expect((await put(kind)).statusCode, kind).toBe(200);
+      for (const kind of ["smb_share", "rdp_banner", "SSH"]) expect((await put(kind)).statusCode, kind).toBe(400);
     } finally {
       await app.close();
     }

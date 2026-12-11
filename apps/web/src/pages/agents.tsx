@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
+import { sensorKindSchema, type SensorKind } from "@f0/deception-shared";
 import { DownloadCloud, Hammer, KeyRound, Plus, RefreshCw, RotateCcw, ShieldCheck, Terminal, Trash2, Upload } from "lucide-react";
 import { toast } from "sonner";
 import { api, ApiError, downloadFile, type AgentRow, type Capabilities, type CodeSignCertRow, type DeploymentRow, type EnrollmentTokenRow, type ReleaseKeyRow, type SensorRow, type TokenRow } from "../api.js";
@@ -1156,14 +1157,17 @@ function CodeSigningCard() {
 // token_id is deliberately absent here: every sensor needs one, and the API
 // provisions it when a row arrives without one. It lives behind the per-row
 // "token:" disclosure for the case where several sensors should share a token.
-const SENSOR_KINDS = [
-  { id: "ssh", fields: ["port"] },
-  { id: "http_login", fields: ["port"] },
-  { id: "smb", fields: ["port"] },
-  { id: "rdp", fields: ["port"] },
-  { id: "planted_credential", fields: ["path", "label"] },
-  { id: "file_watch", fields: ["path", "label"] },
-] as const;
+// The kinds are the shared list (what the API accepts and the agent runs);
+// a kind added there and not here fails the build.
+type SensorField = "port" | "path" | "label";
+const SENSOR_FIELDS: Record<SensorKind, readonly SensorField[]> = {
+  ssh: ["port"],
+  http_login: ["port"],
+  smb: ["port"],
+  rdp: ["port"],
+  planted_credential: ["path", "label"],
+  file_watch: ["path", "label"],
+};
 
 // Server personas the agent ships (agent/internal/sensors/persona.go is the
 // authority). An id the agent does not know falls back to its default and is
@@ -1180,10 +1184,9 @@ const SENSOR_PERSONAS = [
 /** Sensor kinds whose advertised server identity is configurable. */
 const IDENTITY_KINDS = new Set(["smb", "rdp"]);
 
-type SensorField = (typeof SENSOR_KINDS)[number]["fields"][number];
-
 function fieldsFor(kind: string): readonly SensorField[] {
-  return SENSOR_KINDS.find((k) => k.id === kind)?.fields ?? ["port"];
+  const known = sensorKindSchema.safeParse(kind);
+  return known.success ? SENSOR_FIELDS[known.data] : ["port"];
 }
 
 /** Render a sensor's config for the read-only list. */
@@ -1275,8 +1278,8 @@ function SensorEditor({
         <div key={i} className="space-y-1">
           <div className="flex flex-wrap items-center gap-2">
             <select value={r.kind} onChange={(e) => update(i, { kind: e.target.value })} className={`${selectClass} w-40`}>
-              {SENSOR_KINDS.map((k) => (
-                <option key={k.id}>{k.id}</option>
+              {sensorKindSchema.options.map((k) => (
+                <option key={k}>{k}</option>
               ))}
             </select>
             {fieldsFor(r.kind).includes("port") && (

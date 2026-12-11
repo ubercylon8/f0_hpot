@@ -8,11 +8,16 @@ export const agentStatusSchema = z.enum([
 ]);
 export type AgentStatus = z.infer<typeof agentStatusSchema>;
 
+/**
+ * The sensors an agent runs, by the names it reports them under (each
+ * sensor's `Name()` in agent/internal/sensors). The API validates a sensor
+ * config against it and the console offers it.
+ */
 export const sensorKindSchema = z.enum([
   "ssh",
   "http_login",
-  "smb_share",
-  "rdp_banner",
+  "smb",
+  "rdp",
   "planted_credential",
   "file_watch",
 ]);
