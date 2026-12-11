@@ -13,6 +13,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -246,13 +247,19 @@ func (c *Client) Heartbeat(results []DeploymentResult, states []SensorState) (po
 	}
 	if len(raw) > maxHeartbeatAnswer {
 		if !c.tooLarge.Swap(true) {
-			log.Printf("[heartbeat] the console's answer (status %d) is over 8 MiB (%d bytes); refused until it is smaller", res.StatusCode, maxHeartbeatAnswer)
+			// Its size is known when the console declared it; otherwise
+			// only that it is over the limit, which is where reading stopped.
+			size := fmt.Sprintf("more than %d bytes", maxHeartbeatAnswer)
+			if res.ContentLength > maxHeartbeatAnswer {
+				size = fmt.Sprintf("%d bytes", res.ContentLength)
+			}
+			log.Printf("[heartbeat] the console's answer (status %d, size %s) is over the %d-byte limit; refused until it is smaller", res.StatusCode, size, maxHeartbeatAnswer)
 		}
 		return 0, nil, nil, ErrHeartbeatTooLarge
 	}
 	c.tooLarge.Store(false)
 	decodeErr := json.Unmarshal(raw, &out)
-	if res.StatusCode == http.StatusBadRequest && (sentStates == nil || !namesTheStates(out.Message)) {
+	if res.StatusCode == http.StatusBadRequest && (sentStates == nil || !blamesTheStates(out.Message)) {
 		// Not the states' fault: sent again with the next heartbeat, and
 		// the refusal said once while it lasts.
 		msg := quoteMessage(out.Message)
@@ -310,17 +317,31 @@ func (c *Client) Heartbeat(results []DeploymentResult, states []SensorState) (po
 // allows. Sensors with none are not listed.
 func (c *Client) DecoysAwaited() map[string]int { return c.decoys.awaitedFiles() }
 
-// namesTheStates reports whether a 400's message names the sensor states:
-// the console names each issue's field (`sensors.0.kind: …`), issues
-// separated by "; ".
-func namesTheStates(msg string) bool {
+// blamesTheStates reports whether a 400 to a heartbeat that carried sensor
+// states is taken as refusing them. The console names each issue's field
+// (`sensors.0.kind: …`, issues separated by "; "): then the states are
+// blamed only if a field is under sensors. A message in any other form (a
+// console older than field names, no message, a malformed body) blames
+// them, as before field names: the next heartbeat goes without them, so a
+// report the console refuses never keeps the configuration from arriving.
+func blamesTheStates(msg string) bool {
+	if msg == "" {
+		return true
+	}
 	for _, issue := range strings.Split(msg, "; ") {
-		if strings.HasPrefix(issue, "sensors.") || strings.HasPrefix(issue, "sensors:") {
+		path, _, ok := strings.Cut(issue, ": ")
+		if !ok || !fieldPath.MatchString(path) {
+			return true
+		}
+		if path == "sensors" || strings.HasPrefix(path, "sensors.") {
 			return true
 		}
 	}
 	return false
 }
+
+// fieldPath is a field as the console names it: dotted names and indexes.
+var fieldPath = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)*$`)
 
 // ErrHeartbeatTooLarge means the console's answer was over 8 MiB and was
 // not read past that. The client logs it when it starts, not on every

@@ -246,7 +246,12 @@ func TestHeartbeatRefusesAnAnswerOver8MiB(t *testing.T) {
 			t.Fatalf("err = %v; want ErrHeartbeatTooLarge", err)
 		}
 	}
-	if n := strings.Count(logs.String(), "over 8 MiB"); n != 1 {
+	// The answer is chunked, so its size is known only to be over the limit.
+	if !strings.Contains(logs.String(), fmt.Sprintf("the %d-byte limit", maxHeartbeatAnswer)) ||
+		!strings.Contains(logs.String(), fmt.Sprintf("size more than %d bytes", maxHeartbeatAnswer)) {
+		t.Fatalf("the log does not name the limit and the size: %q", logs.String())
+	}
+	if n := strings.Count(logs.String(), "over the"); n != 1 {
 		t.Fatalf("logged %d times; want once: %q", n, logs.String())
 	}
 	big.Store(false)
@@ -257,7 +262,7 @@ func TestHeartbeatRefusesAnAnswerOver8MiB(t *testing.T) {
 	if _, _, _, err := c.Heartbeat(nil, nil); !errors.Is(err, ErrHeartbeatTooLarge) {
 		t.Fatalf("err = %v", err)
 	}
-	if n := strings.Count(logs.String(), "over 8 MiB"); n != 2 {
+	if n := strings.Count(logs.String(), "over the"); n != 2 {
 		t.Fatalf("logged %d times; want twice: %q", n, logs.String())
 	}
 }

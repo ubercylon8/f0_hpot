@@ -403,8 +403,9 @@ const maxDecoyHold = 5
 // takes its new configuration when its files are complete, or after
 // maxDecoyHold heartbeats with what has arrived. Only a sensor whose files
 // are awaited is held: any other change (another sensor added, removed,
-// disabled or reconfigured) applies at once. A sensor not running, or
-// without an id to match it by, applies at once.
+// disabled or reconfigured) applies at once, and so does disabling or
+// removing the held sensor itself: a hold never delays a stop. A sensor
+// not running, or without an id to match it by, applies at once.
 type decoyHold struct{ beats map[string]int }
 
 // set returns the sensor set to run: delivered, with each held sensor's
@@ -423,7 +424,7 @@ func (h *decoyHold) set(current, delivered []api.SensorSpec, awaited map[string]
 		out[i] = d
 		cur, isRunning := running[d.ID]
 		n := awaited[d.ID]
-		if d.ID == "" || n == 0 || !isRunning || h.beats[d.ID] >= maxDecoyHold ||
+		if d.ID == "" || !d.Enabled || n == 0 || !isRunning || h.beats[d.ID] >= maxDecoyHold ||
 			specsEqual([]api.SensorSpec{cur}, []api.SensorSpec{d}) {
 			continue
 		}

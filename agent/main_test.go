@@ -399,6 +399,16 @@ func TestDecoyHoldHoldsOnlyTheSensorAwaitingFiles(t *testing.T) {
 	if got := h.set(current, delivered, awaiting); !reflect.DeepEqual(got, []api.SensorSpec{smb("a", "c"), ssh(2222, false)}) {
 		t.Fatalf("got %+v", got)
 	}
+	// Disabling or removing the sensor that awaits files: at once.
+	current = []api.SensorSpec{smb("a", "c"), ssh(2222, false)}
+	off := smb("a", "c", "d")
+	off.Enabled = false
+	if got := h.set(current, []api.SensorSpec{off, ssh(2222, false)}, awaiting); !reflect.DeepEqual(got, []api.SensorSpec{off, ssh(2222, false)}) {
+		t.Fatalf("a disabled sensor was held: %+v", got)
+	}
+	if got := h.set(current, []api.SensorSpec{ssh(2222, false)}, awaiting); !reflect.DeepEqual(got, []api.SensorSpec{ssh(2222, false)}) {
+		t.Fatalf("a removed sensor was held: %+v", got)
+	}
 	// Nothing awaited: all of it at once.
 	if got := h.set(current, delivered, nil); !reflect.DeepEqual(got, delivered) {
 		t.Fatalf("got %+v", got)

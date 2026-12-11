@@ -341,3 +341,49 @@ func TestA400ThatDoesNotNameTheStatesDoesNotRefuseThem(t *testing.T) {
 		t.Fatalf("logged the refusal %d times; want once: %q", n, logs.String())
 	}
 }
+
+// Which 400s blame the states. A console that names each issue's field
+// (`path: message`) blames them only under `sensors`; any other answer,
+// including one from a console older than field names, blames them as
+// Task 13 did, so the agent still gets its configuration.
+func TestWhich400sRefuseTheStates(t *testing.T) {
+	long := strings.Repeat("q", 5000)
+	cases := []struct {
+		name, body string
+		refused    bool
+	}{
+		{"old form, no field names", `{"message":"Too big: expected string to have <=32 characters"}`, true},
+		{"old form, one word", `{"message":"Required"}`, true},
+		{"no message", `{"statusCode":400}`, true},
+		{"malformed body", `not json`, true},
+		{"very long message", `{"message":"` + long + `"}`, true},
+		{"only decoy_have", `{"message":"decoy_have.0: a sha256 is 64 lowercase hex characters"}`, false},
+		{"only other fields", `{"message":"deployment_results.0.id: too short; version: too long"}`, false},
+		{"decoy_have and sensors", `{"message":"decoy_have.0: bad; sensors.0.kind: too long"}`, true},
+		{"sensors alone", `{"message":"sensors: too many"}`, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureLog(t)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			t.Cleanup(srv.Close)
+			c := New(srv.URL, "a", "k")
+			_, _, _, err := c.Heartbeat(nil, []SensorState{{ID: "sns_1", Kind: "ssh", State: "running"}})
+			if errors.Is(err, ErrHeartbeatRefused) != tc.refused {
+				t.Fatalf("err = %v; want refused %v", err, tc.refused)
+			}
+			c.mu.Lock()
+			remembered := c.refusedStates != nil
+			c.mu.Unlock()
+			if remembered != tc.refused {
+				t.Fatalf("states remembered as refused: %v; want %v", remembered, tc.refused)
+			}
+			if strings.Contains(logs.String(), strings.Repeat("q", 201)) {
+				t.Fatalf("the log quotes more than 200 bytes of the message")
+			}
+		})
+	}
+}
