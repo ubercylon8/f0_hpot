@@ -7,6 +7,7 @@ import type { Db } from "../db/index.js";
 import { alertChannels, alertDeliveries, alerts, pipelineState } from "../db/schema.js";
 import { openChannelConfig, SECRET_UNAVAILABLE } from "../sealed-columns.js";
 import { SealError, type Sealer } from "../sealing.js";
+import { redactStored } from "../vault.js";
 import { blocksQueue, retryDelayMs } from "./backoff.js";
 import { sweepRetention } from "./outbox.js";
 import type { AlertPayload, AlertSender } from "./types.js";
@@ -276,8 +277,11 @@ export class DeliveryWorker {
       return true;
     }
 
+    // An alert queued before the vault still holds its event as captured:
+    // it leaves without the credential.
+    const payload = alert.payload as AlertPayload;
     try {
-      await sendWithTimeout(sender, config, alert.payload as AlertPayload);
+      await sendWithTimeout(sender, config, { ...payload, event: redactStored(payload.event) as AlertPayload["event"] });
     } catch (err) {
       this.recordFailure(channel, delivery, errorMessage(err), blocksQueue(err));
       return true;

@@ -7,7 +7,7 @@ import { and, asc, eq, gt, sql, type SQL } from "drizzle-orm";
 import type { DbOrTx } from "./alerts/outbox.js";
 import { recordAudit, SYSTEM_ACTOR } from "./audit.js";
 import { scrubFreedPages, type Db } from "./db/index.js";
-import { alertChannels, pipelineState } from "./db/schema.js";
+import { alertChannels, incidentSecrets, pipelineState } from "./db/schema.js";
 import { aadFor, SealError, SEALED_PREFIX, type Sealer } from "./sealing.js";
 
 /**
@@ -165,7 +165,9 @@ function opens(sealer: Sealer, stored: string, aad: string): boolean {
  * names fixed in code. Each batch reads, through the primary key, only rows
  * whose value is a non-empty string without SEALED_PREFIX, so it reads no
  * sealed value and has none to report as unreadable. Reuse this for any
- * column sealed whole; do not write a SealedColumn by hand.
+ * column sealed whole whose values the API chose; a column whose plaintext
+ * is attacker-chosen (and so may itself start with SEALED_PREFIX) needs a
+ * flag instead, as incidentSecretsColumn has.
  */
 export function textColumn(table: string, column: string, idColumn = "id"): SealedColumn {
   const t = sql.identifier(table);
@@ -248,12 +250,44 @@ export const channelConfigColumn: SealedColumn = {
   },
 };
 
-/** Every sealed column. Task 7 adds the vault's (with textColumn). */
+/**
+ * `incident_secrets.value`, the vault (vault.ts). Not a textColumn: a
+ * captured value is attacker-chosen and may itself start with
+ * SEALED_PREFIX, so the `sealed` flag, not the value's prefix, says what is
+ * still to be sealed. Each batch reads, through the primary key, only rows
+ * with `sealed = 0`, and seals the value and sets the flag in one UPDATE.
+ * It reads no sealed value, so it has none to open and none to report as
+ * unreadable.
+ */
+export const incidentSecretsColumn: SealedColumn = {
+  name: "incident_secrets.value",
+  sealBatch(tx, sealer, { after, limit }) {
+    // Plaintext mode seals nothing; reading would claim progress.
+    if (sealer.mode !== "encrypted") return { read: 0, sealed: 0, lastId: null };
+    const rows = tx
+      .select({ id: incidentSecrets.id, value: incidentSecrets.value })
+      .from(incidentSecrets)
+      .where(and(eq(incidentSecrets.sealed, false), after === null ? undefined : gt(incidentSecrets.id, after)))
+      .orderBy(asc(incidentSecrets.id))
+      .limit(limit)
+      .all();
+    for (const row of rows) {
+      tx.update(incidentSecrets)
+        .set({ value: sealer.seal(row.value, aadFor("incident_secrets", "value", row.id)), sealed: true })
+        .where(eq(incidentSecrets.id, row.id))
+        .run();
+    }
+    return { read: rows.length, sealed: rows.length, lastId: rows.at(-1)?.id ?? null };
+  },
+};
+
+/** Every sealed column. */
 export const SEALED_COLUMNS: SealedColumn[] = [
   textColumn("release_keys", "private_key"),
   textColumn("code_signing_certs", "pfx"),
   textColumn("code_signing_certs", "passphrase"),
   channelConfigColumn,
+  incidentSecretsColumn,
 ];
 
 // ---------------------------------------------------------------------------
@@ -342,7 +376,12 @@ export async function sealAllPlaintext(
  */
 export const SCRUB_PENDING_KEY = "sealing:scrub_pending";
 
-function markScrubPending(tx: DbOrTx, now: Date): void {
+/**
+ * Set SCRUB_PENDING_KEY, in the transaction of the change that replaced a
+ * value which must not stay on disk (a sealing batch, or the vault's
+ * backfill rewriting an event).
+ */
+export function markScrubPending(tx: DbOrTx, now: Date): void {
   tx.insert(pipelineState)
     .values({ key: SCRUB_PENDING_KEY, value: true, updatedAt: now.toISOString() })
     .onConflictDoNothing()

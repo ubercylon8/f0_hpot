@@ -27,6 +27,7 @@ import { envAdminLastUsedAt } from "./principal.js";
 import { initSealing } from "./sealing.js";
 import { SEALED_COLUMNS, sealAllPlaintext, scrubIfPending, scrubPending } from "./sealed-columns.js";
 import { createGeoLookup } from "./geoip.js";
+import { backfillVault } from "./vault.js";
 import {
   AGENT_INCIDENT_LIMIT,
   DEFAULT_LIMIT,
@@ -138,10 +139,18 @@ export function buildServer(
   const pipeline = new AlertPipeline(db, worker, throttle, { maxAgeHours, now, senders, sealer });
   const health = new ChannelHealth(db, { maxAgeHours, now });
   const gatewayMonitor = new GatewayMonitor(db, { maxAgeHours, now, onAlert: () => worker.nudge() });
-  // The one onTick hook: the sweep, the gateway check and the channel health
-  // check are independent, so a throw from one must not skip the others.
+  // The one onTick hook: the vault backfill, the sweep, the gateway check
+  // and the channel health check are independent, so a throw from one must
+  // not skip the others.
   worker.setHooks({
     onTick: (t) => {
+      try {
+        // Rewrites events stored before the vault, a batch a tick; returns
+        // at once when done. The pass that finishes compacts the database.
+        backfillVault(db, sealer, undefined, { info: (m) => app.log.info(m), error: (m) => app.log.error(m) });
+      } catch (err) {
+        app.log.error({ err }, "vault backfill failed");
+      }
       try {
         pipeline.sweep(t);
       } catch (err) {
@@ -175,7 +184,7 @@ export function buildServer(
 
   app.after(() => {
     registerAuthRoutes(app, db, authCtx, now);
-    registerTokenRoutes(app, db, pipeline, geo, now);
+    registerTokenRoutes(app, db, pipeline, geo, sealer, now);
     registerAlertRoutes(app, db, pipeline, sealer, now);
     registerPipelineRoutes(app, db, { worker, gatewayMonitor, now });
     registerAgentRoutes(app, db);

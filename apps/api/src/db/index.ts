@@ -334,6 +334,21 @@ export function migrate(db: Db): void {
       created_at TEXT NOT NULL
     );
   `);
+  // Captured credentials (vault.ts), split out of incident events at
+  // ingest. `sealed` says whether `value` is sealed: the value is
+  // attacker-chosen, so its own first characters cannot say so.
+  client.exec(`
+    CREATE TABLE IF NOT EXISTS incident_secrets (
+      id TEXT PRIMARY KEY,
+      incident_id TEXT NOT NULL REFERENCES incidents(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      value TEXT NOT NULL,
+      sealed INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      UNIQUE (incident_id, name)
+    );
+    CREATE INDEX IF NOT EXISTS incident_secrets_created_idx ON incident_secrets (created_at);
+  `);
 }
 
 /** Adds the column unless it exists; returns whether it added it. */

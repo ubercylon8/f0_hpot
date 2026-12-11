@@ -8,6 +8,7 @@ import type { Db } from "../db/index.js";
 import { alertChannels, incidents, tokens } from "../db/schema.js";
 import { openChannelConfig, SECRET_UNAVAILABLE } from "../sealed-columns.js";
 import { SealError, type Sealer } from "../sealing.js";
+import { redactEvent, redactStored } from "../vault.js";
 import { enqueueAlert, type DbOrTx } from "./outbox.js";
 import { channelsFor } from "./routing.js";
 import { senders as defaultSenders } from "./senders.js";
@@ -137,6 +138,13 @@ export class AlertPipeline {
       throw err;
     }
     const nowIso = new Date(this.now()).toISOString();
+    const event: TriggerEvent = {
+      kind: "http",
+      tokenHint: "test00000000",
+      timestamp: nowIso,
+      sourceIp: "127.0.0.1",
+      http: { method: "GET", host: "test.tokens.invalid", path: "/test" },
+    };
     await sender.send(config, {
       alertId: "test",
       kind: "incident",
@@ -146,13 +154,8 @@ export class AlertPipeline {
       severity: "low",
       incidentId: "test",
       seenAt: nowIso,
-      event: {
-        kind: "http",
-        tokenHint: "test00000000",
-        timestamp: nowIso,
-        sourceIp: "127.0.0.1",
-        http: { method: "GET", host: "test.tokens.invalid", path: "/test" },
-      },
+      // A sample event, sent as every alert is: through the vault's redaction.
+      event: redactEvent(event) as TriggerEvent,
     });
   }
 
@@ -199,7 +202,9 @@ export class AlertPipeline {
           severity: spec.severity,
           seenAt: last?.seenAt ?? spec.lastAt,
           receivedAt: last?.receivedAt ?? spec.lastAt,
-          event: (last?.event ?? {}) as TriggerEvent,
+          // The incident may predate the vault: its stored event can still
+          // hold a captured credential, which a digest must not carry.
+          event: (last ? redactStored(last.event) : {}) as TriggerEvent,
           digest: {
             suppressedCount: spec.suppressedCount,
             firstAt: spec.firstAt,

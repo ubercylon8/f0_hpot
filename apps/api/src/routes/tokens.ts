@@ -18,6 +18,16 @@ import type { AlertPipeline } from "../alerts/pipeline.js";
 import { actorOf, recordAudit } from "../audit.js";
 import { resolveEventTime } from "../ingest/event-time.js";
 import { extractSourceIp, type GeoLookup } from "../geoip.js";
+import type { Sealer } from "../sealing.js";
+import {
+  redactStored,
+  revealSecrets,
+  REVEALS_PER_MINUTE,
+  searchableEvent,
+  splitCaptured,
+  storeSecrets,
+  UnreadableSecretError,
+} from "../vault.js";
 
 // Whitelist for custom_image uploads (no svg: script-bearing markup).
 const IMAGE_CONTENT_TYPES = new Set([
@@ -35,6 +45,7 @@ export function registerTokenRoutes(
   db: Db,
   pipeline: AlertPipeline,
   geo: GeoLookup,
+  sealer: Sealer,
   now: () => number = Date.now,
 ): void {
   app.post("/api/v1/tokens", { config: { permission: "tokens:write", audit: "token.create" } }, async (request, reply) => {
@@ -381,7 +392,8 @@ export function registerTokenRoutes(
         severity: incidentSeveritySchema.optional(),
         type: z.string().max(64).optional(),
         token_id: z.string().max(64).optional(),
-        // Substring match against the raw event JSON (path, UA, DNS name...).
+        // Substring match against the event JSON (path, UA, DNS name...),
+        // never against a captured credential (searchableEvent).
         q: z.string().max(200).optional(),
       })
       .safeParse(request.query);
@@ -400,7 +412,7 @@ export function registerTokenRoutes(
     if (query.severity) conditions.push(eq(incidents.severity, query.severity));
     if (query.type) conditions.push(eq(tokens.type, query.type));
     if (query.token_id) conditions.push(eq(incidents.tokenId, query.token_id));
-    if (query.q) conditions.push(like(incidents.event, `%${query.q}%`));
+    if (query.q) conditions.push(like(searchableEvent(db), `%${query.q}%`));
     let stmt = db
       .select({
         id: incidents.id,
@@ -423,7 +435,7 @@ export function registerTokenRoutes(
     if (conditions.length > 0) {
       stmt = stmt.where(and(...conditions));
     }
-    return stmt.all();
+    return stmt.all().map((row) => ({ ...row, event: redactStored(row.event) }));
   });
 
   app.get("/api/v1/incidents/:id", { config: { permission: "read" } }, async (request, reply) => {
@@ -469,8 +481,50 @@ export function registerTokenRoutes(
       .orderBy(asc(alerts.createdAt), asc(alertDeliveries.createdAt), asc(alertDeliveries.id))
       .all()
       .map((d) => ({ ...d, channelLabel: d.channelLabel ?? d.channelKind }));
-    return { ...row, alerts: deliveries };
+    return { ...row, event: redactStored(row.event), alerts: deliveries };
   });
+
+  // The one way a captured credential leaves the API (vault.ts). Limited
+  // per principal on top of the global per-address limit; the reply is
+  // never cached, and neither the audit row nor any log line holds a value.
+  const revealLimit = app.createRateLimit({
+    max: REVEALS_PER_MINUTE,
+    timeWindow: "1 minute",
+    keyGenerator: (req) => `reveal:${req.principal ? `${req.principal.kind}:${req.principal.id}` : req.ip}`,
+  });
+  app.post(
+    "/api/v1/incidents/:id/reveal",
+    { config: { permission: "credentials:reveal", audit: "credential.reveal" } },
+    async (request, reply) => {
+      reply.header("cache-control", "no-store");
+      const { id } = request.params as { id: string };
+      request.audit.target = { type: "incident", id };
+      const limit = await revealLimit(request);
+      if (!limit.isAllowed && limit.isExceeded) {
+        reply.header("retry-after", String(limit.ttlInSeconds));
+        return reply.code(429).send({ error: "rate_limited" });
+      }
+      let result: ReturnType<typeof revealSecrets>;
+      try {
+        result = revealSecrets(db, sealer, id);
+      } catch (err) {
+        if (!(err instanceof UnreadableSecretError)) throw err;
+        app.log.error(err.ref, "a captured credential could not be opened");
+        return reply.code(500).send({ error: "secret_unreadable" });
+      }
+      switch (result.status) {
+        case "not_found":
+          return reply.notFound("incident not found");
+        case "nothing_captured":
+          return reply.notFound("nothing was captured for this incident");
+        case "expired":
+          return reply.code(410).send({ error: "expired" });
+        case "ok":
+          request.audit.detail = { names: Object.keys(result.secrets) };
+          return reply.send({ secrets: result.secrets });
+      }
+    },
+  );
 
   // Operator triage notes (free text, replaces on each PATCH).
   app.patch("/api/v1/incidents/:id/notes", { config: { permission: "incidents:triage", audit: "incident.notes" } }, async (request, reply) => {
@@ -578,7 +632,7 @@ export function registerTokenRoutes(
       .orderBy(desc(incidents.seenAt))
       .limit(200)
       .all();
-    return rows;
+    return rows.map((row) => ({ ...row, event: redactStored(row.event) }));
   });
 
   app.post("/api/v1/incidents", { config: { scope: ["internal", "agent"], permission: "tokens:write" } }, async (request, reply) => {
@@ -652,8 +706,12 @@ export function registerTokenRoutes(
       const geoInfo = sourceIp ? geo.lookup(sourceIp) : null;
       const receivedAt = new Date(now());
       const eventTime = resolveEventTime(eventRecord["timestamp"], receivedAt);
-      // One transaction: the incident, the throttle decision and its alert
-      // commit together or not at all.
+      // Captured credentials leave the event here, whoever sent it: the
+      // incident row, its alert and every reader get the redacted event,
+      // and the values go to the vault in the same transaction.
+      const { event: storedEvent, secrets } = splitCaptured(eventRecord);
+      // One transaction: the incident, its secrets, the throttle decision
+      // and its alert commit together or not at all.
       try {
         db.transaction((tx) => {
           const { throttled } = pipeline.recordIncident(tx, {
@@ -664,14 +722,14 @@ export function registerTokenRoutes(
             sourceIp,
             seenAt: eventTime,
             receivedAt: receivedAt.toISOString(),
-            event: parsed.data.event,
+            event: storedEvent,
           });
           tx.insert(incidents)
             .values({
               id: incidentId,
               tokenId: token.id,
               severity,
-              event: parsed.data.event,
+              event: storedEvent,
               seenAt: eventTime,
               receivedAt: receivedAt.toISOString(),
               eventId,
@@ -680,6 +738,7 @@ export function registerTokenRoutes(
               throttled,
             })
             .run();
+          storeSecrets(tx, sealer, incidentId, secrets, receivedAt.toISOString());
           // The gateway's and agents' reports are not audited one by one; a
           // console key's or the admin token's is, with the incident. (Open
           // mode's anonymous is not: it cannot be told from the gateway.)
