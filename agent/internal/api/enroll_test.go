@@ -79,3 +79,15 @@ func TestEnrollFailureIsNotARefusal(t *testing.T) {
 		t.Fatalf("want a plain error, got %v", err)
 	}
 }
+
+// The enrollment answer is read through a 1 MiB limit.
+func TestEnrollReadsAtMost1MiB(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"pad":"` + strings.Repeat("x", 2<<20) + `","agent_id":"a1","agent_key":"k1"}`))
+	}))
+	defer srv.Close()
+	if _, _, err := Enroll(srv.URL, "enroll-token", "host", "linux", "test"); err == nil {
+		t.Fatal("took an answer over 1 MiB")
+	}
+}

@@ -294,7 +294,7 @@ func TestA400WithoutSensorStatesIsAPlainFailure(t *testing.T) {
 // The console's message is quoted, cut at 200 bytes.
 func TestTheRefusalQuotesAtMost200BytesOfTheMessage(t *testing.T) {
 	logs := captureLog(t)
-	long := strings.Repeat("m", 5000)
+	long := "sensors.0.kind: " + strings.Repeat("m", 5000)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = w.Write([]byte(`{"message":"` + long + `"}`))
@@ -304,7 +304,40 @@ func TestTheRefusalQuotesAtMost200BytesOfTheMessage(t *testing.T) {
 	if !errors.Is(err, ErrHeartbeatRefused) {
 		t.Fatalf("err = %v", err)
 	}
-	if strings.Contains(logs.String(), strings.Repeat("m", 201)) || !strings.Contains(logs.String(), strings.Repeat("m", 200)) {
+	if strings.Contains(logs.String(), strings.Repeat("m", 185)) || !strings.Contains(logs.String(), long[:200]) {
 		t.Fatalf("the log quotes %d bytes of the message", strings.Count(logs.String(), "m"))
+	}
+}
+
+// A 400 whose message does not name the states is not the states' fault:
+// they are sent again, and the refusal is logged once while it lasts.
+func TestA400ThatDoesNotNameTheStatesDoesNotRefuseThem(t *testing.T) {
+	logs := captureLog(t)
+	var bodies []map[string]json.RawMessage
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var body map[string]json.RawMessage
+		_ = json.Unmarshal(raw, &body)
+		bodies = append(bodies, body)
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"message":"deployment_results.0.id: too short; version: too long"}`))
+	}))
+	t.Cleanup(srv.Close)
+	c := New(srv.URL, "a", "k")
+	states := []SensorState{{ID: "sns_1", Kind: "ssh", State: "running"}}
+	for i := 0; i < 3; i++ {
+		_, _, _, err := c.Heartbeat(nil, states)
+		if err == nil || errors.Is(err, ErrHeartbeatRefused) {
+			t.Fatalf("beat %d: err = %v; want a plain failure", i+1, err)
+		}
+		if _, ok := bodies[i]["sensors"]; !ok {
+			t.Fatalf("beat %d: the states were not sent", i+1)
+		}
+	}
+	if strings.Contains(logs.String(), refusedLine) {
+		t.Fatalf("blamed the states: %q", logs.String())
+	}
+	if n := strings.Count(logs.String(), "version: too long"); n != 1 {
+		t.Fatalf("logged the refusal %d times; want once: %q", n, logs.String())
 	}
 }

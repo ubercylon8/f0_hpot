@@ -204,12 +204,11 @@ func beats(t *testing.T, c *api.Client, f *fakeDecoyAPI, current *[]api.SensorSp
 		if err != nil {
 			t.Fatalf("beat %d: %v", i+1, err)
 		}
-		if hold.apply(*current, specs, c.DecoysAwaited()) {
-			if !specsEqual(*current, specs) {
-				restarts++
-			}
-			*current = specs
+		applied := hold.set(*current, specs, c.DecoysAwaited())
+		if !specsEqual(*current, applied) {
+			restarts++
 		}
+		*current = applied
 		fs := sensors.ParseDecoyFiles(toSensors(*current, "agt_x", "host")[0].Config)
 		f.mu.Lock()
 		all := fs.Len() == len(f.files)+1
@@ -357,23 +356,83 @@ func TestFilesArrivingOverSeveralBeatsRestartTheSensorOnce(t *testing.T) {
 	}
 }
 
-// A set with nothing awaited, or a first start, is applied at once.
-func TestDecoyHoldAppliesAtOnceWhenNothingIsAwaited(t *testing.T) {
-	a := []api.SensorSpec{{Kind: "smb", Enabled: true, Config: map[string]interface{}{"port": float64(4450)}}}
-	b := []api.SensorSpec{{Kind: "smb", Enabled: true, Config: map[string]interface{}{"port": float64(4451)}}}
-	var h decoyHold
-	if !h.apply(nil, a, 3) {
-		t.Fatal("a first start waited")
-	}
-	if !h.apply(a, b, 0) {
-		t.Fatal("a change with nothing awaited waited")
-	}
-	for i := 0; i < maxDecoyHold; i++ {
-		if h.apply(a, b, 1) {
-			t.Fatalf("beat %d: applied while a file is awaited", i+1)
+// Only a sensor whose files are awaited is held, for at most five beats;
+// a change to any other sensor, or a first start, applies at once.
+func TestDecoyHoldHoldsOnlyTheSensorAwaitingFiles(t *testing.T) {
+	smb := func(files ...string) api.SensorSpec {
+		var list []interface{}
+		for _, f := range files {
+			list = append(list, map[string]interface{}{"name": f, "text": "x"})
 		}
+		return api.SensorSpec{ID: "sns_smb", Kind: "smb", Enabled: true, Config: map[string]interface{}{"files": list}}
 	}
-	if !h.apply(a, b, 1) {
-		t.Fatalf("held past %d beats", maxDecoyHold)
+	ssh := func(port float64, enabled bool) api.SensorSpec {
+		return api.SensorSpec{ID: "sns_ssh", Kind: "ssh", Enabled: enabled, Config: map[string]interface{}{"port": port}}
+	}
+	rdp := api.SensorSpec{ID: "sns_rdp", Kind: "rdp_banner", Enabled: true, Config: map[string]interface{}{}}
+	awaiting := map[string]int{"sns_smb": 1}
+	var h decoyHold
+
+	if got := h.set(nil, []api.SensorSpec{smb("a"), ssh(22, true)}, awaiting); !reflect.DeepEqual(got, []api.SensorSpec{smb("a"), ssh(22, true)}) {
+		t.Fatalf("a first start was held: %+v", got)
+	}
+	current := []api.SensorSpec{smb("a"), ssh(22, true), rdp}
+
+	// The SMB sensor's new set awaits a file: it keeps its running one.
+	// The SSH sensor's new port, and the RDP sensor's removal, apply now.
+	delivered := []api.SensorSpec{smb("a", "c"), ssh(2222, true)}
+	want := []api.SensorSpec{smb("a"), ssh(2222, true)}
+	for beat := 1; beat <= maxDecoyHold; beat++ {
+		if got := h.set(current, delivered, awaiting); !reflect.DeepEqual(got, want) {
+			t.Fatalf("beat %d: %+v; want %+v", beat, got, want)
+		}
+		current = want
+	}
+	// Five beats held: it takes what has arrived.
+	if got := h.set(current, delivered, awaiting); !reflect.DeepEqual(got, delivered) {
+		t.Fatalf("held past %d beats: %+v", maxDecoyHold, got)
+	}
+	current = delivered
+
+	// Disabling the other sensor while the SMB one awaits again: applied.
+	delivered = []api.SensorSpec{smb("a", "c", "d"), ssh(2222, false)}
+	if got := h.set(current, delivered, awaiting); !reflect.DeepEqual(got, []api.SensorSpec{smb("a", "c"), ssh(2222, false)}) {
+		t.Fatalf("got %+v", got)
+	}
+	// Nothing awaited: all of it at once.
+	if got := h.set(current, delivered, nil); !reflect.DeepEqual(got, delivered) {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+// The steady beat's comparison does not encode the files' bytes: a file
+// with a sha256 is compared without its data. (The restart count cannot
+// show it: the cache puts the same bytes back on every beat, so the
+// configurations are equal either way; what comparableConfig saves is
+// encoding megabytes of base64 every minute.)
+func TestASteadyBeatComparesWithoutEncodingTheBytes(t *testing.T) {
+	f, srv := newFakeDecoyAPI(t)
+	f.files = map[string][]byte{}
+	for i := 0; i < 16; i++ {
+		b := make([]byte, 256<<10)
+		b[0] = byte(i)
+		f.files[fmt.Sprintf("p%d.png", i)] = b
+	}
+	c := api.New(srv.URL, "agt_x", "k")
+	var current []api.SensorSpec
+	beats(t, c, f, &current, 2)
+	_, specs, _, err := c.Heartbeat(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	equal := specsEqual(current, specs)
+	runtime.ReadMemStats(&after)
+	if !equal {
+		t.Fatal("a steady beat differs")
+	}
+	if n := after.TotalAlloc - before.TotalAlloc; n > 1<<20 {
+		t.Fatalf("comparing a steady beat allocated %d bytes; the files hold 4 MiB", n)
 	}
 }

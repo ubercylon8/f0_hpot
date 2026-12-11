@@ -40,6 +40,9 @@ type Client struct {
 	// without them, so a console that cannot take the report still
 	// delivers configuration; nil once a report is accepted.
 	refusedStates []byte
+	// lastRefusal is the message of the last 400 not attributed to the
+	// states, logged when it changes; "" once a heartbeat succeeds.
+	lastRefusal string
 
 	// decoys holds the bytes of the token files the sensors serve; each
 	// heartbeat lists their hashes, and the console leaves those bytes out.
@@ -96,7 +99,7 @@ func Enroll(serverURL, enrollmentToken, hostname, platform, version string) (age
 		AgentKey string `json:"agent_key"`
 		Error    string `json:"message"`
 	}
-	decodeErr := json.NewDecoder(res.Body).Decode(&out)
+	decodeErr := json.NewDecoder(io.LimitReader(res.Body, maxEnrollAnswer)).Decode(&out)
 	if res.StatusCode == http.StatusConflict {
 		msg := out.Error
 		if msg == "" {
@@ -112,6 +115,10 @@ func Enroll(serverURL, enrollmentToken, hostname, platform, version string) (age
 	}
 	return out.AgentID, out.AgentKey, nil
 }
+
+// maxEnrollAnswer is the most of an enrollment answer read: an id, a key
+// and a message.
+const maxEnrollAnswer = 1 << 20
 
 // EnrollRefusedError is the console declining to enroll this host (409),
 // typically because the hostname is already enrolled and re-enrollment has
@@ -239,12 +246,25 @@ func (c *Client) Heartbeat(results []DeploymentResult, states []SensorState) (po
 	}
 	if len(raw) > maxHeartbeatAnswer {
 		if !c.tooLarge.Swap(true) {
-			log.Printf("[heartbeat] the console's answer (%d) is over 8 MiB; refused until it is smaller", res.StatusCode)
+			log.Printf("[heartbeat] the console's answer (status %d) is over 8 MiB (%d bytes); refused until it is smaller", res.StatusCode, maxHeartbeatAnswer)
 		}
 		return 0, nil, nil, ErrHeartbeatTooLarge
 	}
 	c.tooLarge.Store(false)
 	decodeErr := json.Unmarshal(raw, &out)
+	if res.StatusCode == http.StatusBadRequest && (sentStates == nil || !namesTheStates(out.Message)) {
+		// Not the states' fault: sent again with the next heartbeat, and
+		// the refusal said once while it lasts.
+		msg := quoteMessage(out.Message)
+		c.mu.Lock()
+		changed := c.lastRefusal != msg
+		c.lastRefusal = msg
+		c.mu.Unlock()
+		if changed {
+			log.Printf("[heartbeat] the console refused this heartbeat (400: %s)", msg)
+		}
+		return 0, nil, nil, fmt.Errorf("heartbeat failed (400): %s", msg)
+	}
 	if sentStates != nil {
 		switch res.StatusCode {
 		case http.StatusBadRequest:
@@ -278,13 +298,29 @@ func (c *Client) Heartbeat(results []DeploymentResult, states []SensorState) (po
 	if res.StatusCode != http.StatusOK {
 		return 0, nil, nil, fmt.Errorf("heartbeat failed (%d)", res.StatusCode)
 	}
+	c.mu.Lock()
+	c.lastRefusal = ""
+	c.mu.Unlock()
 	return out.PollIntervalSeconds, c.decoys.resolve(out.Sensors), out.Deployments, nil
 }
 
-// DecoysAwaited is how many decoy files the last heartbeat's configuration
-// left out because their bytes are not held yet: the console sends them on
-// a later heartbeat, as its answer's bound allows.
-func (c *Client) DecoysAwaited() int { return c.decoys.awaitedFiles() }
+// DecoysAwaited is, by sensor id, how many decoy files the last
+// heartbeat's configuration left out because their bytes are not held yet:
+// the console sends them on a later heartbeat, as its answer's bound
+// allows. Sensors with none are not listed.
+func (c *Client) DecoysAwaited() map[string]int { return c.decoys.awaitedFiles() }
+
+// namesTheStates reports whether a 400's message names the sensor states:
+// the console names each issue's field (`sensors.0.kind: …`), issues
+// separated by "; ".
+func namesTheStates(msg string) bool {
+	for _, issue := range strings.Split(msg, "; ") {
+		if strings.HasPrefix(issue, "sensors.") || strings.HasPrefix(issue, "sensors:") {
+			return true
+		}
+	}
+	return false
+}
 
 // ErrHeartbeatTooLarge means the console's answer was over 8 MiB and was
 // not read past that. The client logs it when it starts, not on every

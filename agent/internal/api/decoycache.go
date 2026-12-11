@@ -4,12 +4,12 @@
 package api
 
 import (
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"log"
 	"sort"
 	"sync"
+
+	"github.com/f0rt1ka/f0-deception-agent/internal/decoyhash"
 )
 
 // The decoy cache: the bytes of the token files the sensors serve, kept in
@@ -24,9 +24,10 @@ const (
 	// packages/shared/src/agent.ts: the most bytes of token files the
 	// console gives one agent.
 	maxDecoyCacheBytes = 4 << 20
-	// maxDecoyCacheEntries bounds the entries whatever their size; it is
-	// within MAX_DECOY_HAVE (1024), the most hashes a heartbeat may list.
-	maxDecoyCacheEntries = 64
+	// maxDecoyCacheEntries is MAX_DECOY_HAVE in packages/shared/src/agent.ts:
+	// the most hashes a heartbeat may list, all of which the cache can hold
+	// within maxDecoyCacheBytes.
+	maxDecoyCacheEntries = 1024
 	// maxDecoyData is DECOY_FILE_LIMITS.maxArtifactBytes: data longer than
 	// its base64 is not decoded (the sensors' parser refuses it).
 	maxDecoyData = 256 << 10
@@ -40,17 +41,21 @@ type decoyCache struct {
 	// logged holds the hashes already logged as mismatched or missing, so
 	// each is said once while the configuration names it.
 	logged map[string]bool
-	// awaited is how many files the last resolve left out because their
-	// bytes were not held: they come on a later heartbeat.
-	awaited int
+	// awaited is, by sensor id, how many files the last resolve left out
+	// because their bytes were not held: they come on a later heartbeat.
+	awaited map[string]int
 }
 
-// awaitedFiles is how many files the last resolve left out until their
-// bytes arrive.
-func (c *decoyCache) awaitedFiles() int {
+// awaitedFiles is, by sensor id, how many files the last resolve left out
+// until their bytes arrive; sensors with none are not listed.
+func (c *decoyCache) awaitedFiles() map[string]int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.awaited
+	out := make(map[string]int, len(c.awaited))
+	for id, n := range c.awaited {
+		out[id] = n
+	}
+	return out
 }
 
 // have lists the hashes held, sorted.
@@ -74,7 +79,7 @@ func (c *decoyCache) get(h string) ([]byte, bool) {
 	if !ok {
 		return nil, false
 	}
-	if hexSHA256(b) != h {
+	if decoyhash.Of(b) != h {
 		c.dropLocked(h)
 		c.logOnceLocked(h, "[decoys] held bytes for %s… do not hash to it; dropped", h[:12])
 		return nil, false
@@ -157,10 +162,38 @@ func (c *decoyCache) resolve(specs []SensorSpec) []SensorSpec {
 		}
 	}
 	c.keep(referenced)
-	c.mu.Lock()
-	c.awaited = 0
-	c.mu.Unlock()
 
+	// First every received file's bytes, so one sensor's file can take the
+	// bytes another sensor's entry for the same hash brought.
+	received := map[[2]int]bool{} // spec, entry → its data hashes to its sha256
+	for i, s := range specs {
+		entries, _ := s.Config["files"].([]interface{})
+		for j, e := range entries {
+			h, ok := cacheable(e)
+			if !ok {
+				continue
+			}
+			m := e.(map[string]interface{})
+			data, has := m["data"]
+			if !has {
+				continue
+			}
+			b, ok := decodeData(data)
+			if !ok {
+				continue // the parser's to drop
+			}
+			if decoyhash.Of(b) != h {
+				name, _ := m["name"].(string)
+				c.logOnce(h, "[decoys] file %q: the bytes received do not hash to its sha256; left out", name)
+				received[[2]int{i, j}] = false
+				continue
+			}
+			received[[2]int{i, j}] = true
+			c.put(h, b)
+		}
+	}
+
+	awaited := map[string]int{}
 	out := make([]SensorSpec, len(specs))
 	for i, s := range specs {
 		out[i] = s
@@ -169,10 +202,32 @@ func (c *decoyCache) resolve(specs []SensorSpec) []SensorSpec {
 			continue
 		}
 		files := make([]interface{}, 0, len(entries))
-		for _, e := range entries {
-			if f, keep := c.resolveFile(e); keep {
-				files = append(files, f)
+		for j, e := range entries {
+			h, ok := cacheable(e)
+			if !ok {
+				files = append(files, e)
+				continue
 			}
+			m := e.(map[string]interface{})
+			if _, has := m["data"]; has {
+				if match, checked := received[[2]int{i, j}]; !checked || match {
+					files = append(files, e)
+				}
+				continue
+			}
+			b, held := c.get(h)
+			if !held {
+				awaited[s.ID]++
+				name, _ := m["name"].(string)
+				c.logOnce(h, "[decoys] file %q: bytes not held; left out until a later heartbeat brings them", name)
+				continue
+			}
+			f := make(map[string]interface{}, len(m)+1)
+			for k, v := range m {
+				f[k] = v
+			}
+			f["data"] = base64.StdEncoding.EncodeToString(b)
+			files = append(files, f)
 		}
 		cfg := make(map[string]interface{}, len(s.Config))
 		for k, v := range s.Config {
@@ -181,48 +236,21 @@ func (c *decoyCache) resolve(specs []SensorSpec) []SensorSpec {
 		cfg["files"] = files
 		out[i].Config = cfg
 	}
+	c.mu.Lock()
+	c.awaited = awaited
+	c.mu.Unlock()
 	return out
 }
 
-// resolveFile is one entry of resolve: the entry to pass on, or false to
-// leave it out.
-func (c *decoyCache) resolveFile(e interface{}) (interface{}, bool) {
-	h, ok := cacheable(e)
-	if !ok {
-		return e, true
-	}
-	m := e.(map[string]interface{})
-	name, _ := m["name"].(string)
-	if data, has := m["data"]; has {
-		s, _ := data.(string)
-		if len(s) > base64.StdEncoding.EncodedLen(maxDecoyData) {
-			return e, true
-		}
-		b, err := base64.StdEncoding.DecodeString(s)
-		if err != nil {
-			return e, true
-		}
-		if hexSHA256(b) != h {
-			c.logOnce(h, "[decoys] file %q: the bytes received do not hash to its sha256; left out", name)
-			return nil, false
-		}
-		c.put(h, b)
-		return e, true
-	}
-	b, held := c.get(h)
-	if !held {
-		c.mu.Lock()
-		c.awaited++
-		c.mu.Unlock()
-		c.logOnce(h, "[decoys] file %q: bytes not held; left out until a later heartbeat brings them", name)
+// decodeData decodes a delivered data value: standard base64 of at most
+// maxDecoyData bytes, its length checked before it is decoded.
+func decodeData(data interface{}) ([]byte, bool) {
+	s, ok := data.(string)
+	if !ok || len(s) > base64.StdEncoding.EncodedLen(maxDecoyData) {
 		return nil, false
 	}
-	f := make(map[string]interface{}, len(m)+1)
-	for k, v := range m {
-		f[k] = v
-	}
-	f["data"] = base64.StdEncoding.EncodeToString(b)
-	return f, true
+	b, err := base64.StdEncoding.DecodeString(s)
+	return b, err == nil
 }
 
 // cacheable returns the hash of a token file entry the cache handles: an
@@ -237,27 +265,8 @@ func cacheable(e interface{}) (string, bool) {
 		return "", false
 	}
 	h, _ := m["sha256"].(string)
-	if !validSHA256(h) {
+	if !decoyhash.Valid(h) {
 		return "", false
 	}
 	return h, true
-}
-
-// validSHA256 is the rule of decoySha256Schema: 64 lowercase hex
-// characters.
-func validSHA256(s string) bool {
-	if len(s) != sha256.Size*2 {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		if !('0' <= s[i] && s[i] <= '9' || 'a' <= s[i] && s[i] <= 'f') {
-			return false
-		}
-	}
-	return true
-}
-
-func hexSHA256(b []byte) string {
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:])
 }

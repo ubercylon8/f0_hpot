@@ -96,9 +96,12 @@ func TestTheDecoyCacheDropsBytesThatDoNotHashToTheirKey(t *testing.T) {
 	}
 }
 
-func TestTheDecoyCacheNeverExceeds4MiBOr64Entries(t *testing.T) {
+func TestTheDecoyCacheNeverExceeds4MiBOr1024Entries(t *testing.T) {
+	if maxDecoyCacheEntries != 1024 {
+		t.Fatalf("maxDecoyCacheEntries = %d; MAX_DECOY_HAVE is 1024", maxDecoyCacheEntries)
+	}
 	var c decoyCache
-	for i := 0; i < 70; i++ {
+	for i := 0; i < 1100; i++ {
 		b := []byte(fmt.Sprintf("file %d", i))
 		c.put(hexSHA(b), b)
 	}
@@ -256,5 +259,94 @@ func TestHeartbeatRefusesAnAnswerOver8MiB(t *testing.T) {
 	}
 	if n := strings.Count(logs.String(), "over 8 MiB"); n != 2 {
 		t.Fatalf("logged %d times; want twice: %q", n, logs.String())
+	}
+}
+
+// The cache holds as many files as a heartbeat may list, within its 4 MiB:
+// 128 files of 32 KiB over eight sensors are all held once delivered, and
+// a steady heartbeat then carries none of their bytes.
+func TestHeartbeatHolds128FilesOf32KiB(t *testing.T) {
+	var specs []SensorSpec
+	want := map[string][]byte{}
+	for s := 0; s < 8; s++ {
+		var files []interface{}
+		for i := 0; i < 16; i++ {
+			b := make([]byte, 32<<10)
+			b[0], b[1] = byte(s), byte(i)
+			name := fmt.Sprintf("f%d-%d.bin", s, i)
+			want[name] = b
+			files = append(files, tokenFile(name, b, true))
+		}
+		specs = append(specs, SensorSpec{ID: fmt.Sprintf("sns_%d", s), Kind: "smb", Enabled: true, Config: map[string]interface{}{"files": files}})
+	}
+	var dataSent atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			DecoyHave []string `json:"decoy_have"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		held := map[string]bool{}
+		for _, h := range body.DecoyHave {
+			held[h] = true
+		}
+		out := make([]SensorSpec, len(specs))
+		for i, s := range specs {
+			var files []interface{}
+			for _, e := range s.Config["files"].([]interface{}) {
+				m := map[string]interface{}{}
+				for k, v := range e.(map[string]interface{}) {
+					m[k] = v
+				}
+				if held[m["sha256"].(string)] {
+					delete(m, "data")
+				} else {
+					dataSent.Add(1)
+				}
+				files = append(files, m)
+			}
+			out[i] = SensorSpec{ID: s.ID, Kind: s.Kind, Enabled: true, Config: map[string]interface{}{"files": files}}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"poll_interval_seconds": 60, "sensors": out})
+	}))
+	t.Cleanup(srv.Close)
+	c := New(srv.URL, "a", "k")
+	for beat := 1; beat <= 3; beat++ {
+		_, got, _, err := c.Heartbeat(nil, nil)
+		if err != nil {
+			t.Fatalf("beat %d: %v", beat, err)
+		}
+		n := 0
+		for _, s := range got {
+			for name, f := range filesOf(t, []SensorSpec{s}) {
+				if f["data"] != base64.StdEncoding.EncodeToString(want[name]) {
+					t.Fatalf("beat %d: %s has other bytes", beat, name)
+				}
+				n++
+			}
+		}
+		if n != 128 {
+			t.Fatalf("beat %d: %d files", beat, n)
+		}
+	}
+	if n := len(c.decoys.have()); n != 128 {
+		t.Fatalf("holds %d files; want 128", n)
+	}
+	if n := dataSent.Load(); n != 128 {
+		t.Fatalf("the console sent %d files' bytes; want 128, all on the first beat", n)
+	}
+}
+
+// Which sensors' files are awaited, by sensor id.
+func TestResolveCountsAwaitedFilesBySensor(t *testing.T) {
+	captureLog(t)
+	var c decoyCache
+	a, b := []byte("first file"), []byte("second file")
+	specs := []SensorSpec{
+		{ID: "sns_1", Kind: "smb", Config: map[string]interface{}{"files": []interface{}{tokenFile("a.bin", a, false), tokenFile("b.bin", b, false)}}},
+		{ID: "sns_2", Kind: "ssh", Config: map[string]interface{}{"files": []interface{}{tokenFile("a.bin", a, true)}}},
+	}
+	c.resolve(specs)
+	if got := c.awaitedFiles(); !reflect.DeepEqual(got, map[string]int{"sns_1": 1}) {
+		t.Fatalf("awaited = %v; want sns_1: 1 (a.bin came with sns_2)", got)
 	}
 }

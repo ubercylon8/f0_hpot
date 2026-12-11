@@ -201,9 +201,7 @@ func runAgent(ctx context.Context, state config.State) {
 			if interval > 0 {
 				poll = time.Duration(interval) * time.Second
 			}
-			if hold.apply(currentSpecs, specs, client.DecoysAwaited()) {
-				currentSpecs = syncSensors(currentSpecs, specs, state.AgentID, report)
-			}
+			currentSpecs = syncSensors(currentSpecs, hold.set(currentSpecs, specs, client.DecoysAwaited()), state.AgentID, report)
 			// One-shot token deployments from the console: plant now,
 			// report outcomes on a later heartbeat.
 			if len(deployments) > 0 {
@@ -394,30 +392,49 @@ func comparableConfig(cfg map[string]interface{}) map[string]interface{} {
 	return out
 }
 
-// maxDecoyHold is how many heartbeats a running sensor set is kept while a
-// new one's decoy files are still arriving.
+// maxDecoyHold is how many heartbeats a running sensor is kept while its
+// new configuration's decoy files are still arriving.
 const maxDecoyHold = 5
 
-// decoyHold keeps the running sensor set while the delivered one waits for
-// decoy file bytes, which the console sends over several heartbeats when
-// they do not fit in one answer. Restarting as each file arrives would drop
-// every open session once per file; instead the sensors restart when the
-// set is complete, or after maxDecoyHold heartbeats with what has arrived.
-// Nothing running, or nothing awaited, applies at once.
-type decoyHold struct{ beats int }
+// decoyHold keeps a running sensor's configuration while the delivered one
+// waits for decoy file bytes, which the console sends over several
+// heartbeats when they do not fit in one answer. Restarting as each file
+// arrives would drop every open session once per file; instead a sensor
+// takes its new configuration when its files are complete, or after
+// maxDecoyHold heartbeats with what has arrived. Only a sensor whose files
+// are awaited is held: any other change (another sensor added, removed,
+// disabled or reconfigured) applies at once. A sensor not running, or
+// without an id to match it by, applies at once.
+type decoyHold struct{ beats map[string]int }
 
-// apply reports whether to apply delivered now, given how many of its
-// files are awaited.
-func (h *decoyHold) apply(current, delivered []api.SensorSpec, awaited int) bool {
-	if awaited == 0 || len(current) == 0 || specsEqual(current, delivered) || h.beats >= maxDecoyHold {
-		h.beats = 0
-		return true
+// set returns the sensor set to run: delivered, with each held sensor's
+// running configuration in place of its delivered one. awaited is, by
+// sensor id, how many of its files are still arriving.
+func (h *decoyHold) set(current, delivered []api.SensorSpec, awaited map[string]int) []api.SensorSpec {
+	running := make(map[string]api.SensorSpec, len(current))
+	for _, s := range current {
+		if s.ID != "" {
+			running[s.ID] = s
+		}
 	}
-	if h.beats == 0 {
-		log.Printf("[decoys] %d file(s) still arriving; the sensors keep running as they are for up to %d heartbeats", awaited, maxDecoyHold)
+	next := map[string]int{}
+	out := make([]api.SensorSpec, len(delivered))
+	for i, d := range delivered {
+		out[i] = d
+		cur, isRunning := running[d.ID]
+		n := awaited[d.ID]
+		if d.ID == "" || n == 0 || !isRunning || h.beats[d.ID] >= maxDecoyHold ||
+			specsEqual([]api.SensorSpec{cur}, []api.SensorSpec{d}) {
+			continue
+		}
+		if h.beats[d.ID] == 0 {
+			log.Printf("[decoys] sensor %s: %d file(s) still arriving; it keeps running as it is for up to %d heartbeats", d.ID, n, maxDecoyHold)
+		}
+		next[d.ID] = h.beats[d.ID] + 1
+		out[i] = cur
 	}
-	h.beats++
-	return false
+	h.beats = next
+	return out
 }
 
 // toAPIStates converts the sensors' states into their wire form.

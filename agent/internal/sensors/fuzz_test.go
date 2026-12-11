@@ -680,6 +680,10 @@ func FuzzDecoyFiles(f *testing.F) {
 		`{"files":[{"name":"a.bin","data":"AQID","artifact_of":"abc23456","sha256":"` + zero + `"}]}`,
 		`{"files":[{"name":"a.bin","artifact_of":"abc23456","sha256":"` + good + `"}]}`,
 		`{"files":[{"name":"a.txt","text":"x","sha256":"` + good + `"},{"name":"b.txt","text":"x","artifact_of":"abc23456"}]}`,
+		// Two entries under one name, ignoring case: the parser keeps the
+		// first it accepts, which need not be the first or the last.
+		`{"files":[{"name":"a.bin","data":"AQID"},{"name":"A.bin","data":"AQID","sha256":"` + zero + `"}]}`,
+		`{"files":[{"name":"a.bin","data":"AQID","sha256":"` + zero + `"},{"name":"A.bin","data":"AQID"}]}`,
 	} {
 		f.Add([]byte(seed))
 	}
@@ -694,25 +698,49 @@ func FuzzDecoyFiles(f *testing.F) {
 		if fs.Len() > maxDecoyFiles || fs.Len() != len(fs.Files()) {
 			t.Fatalf("Len() = %d with %d files", fs.Len(), len(fs.Files()))
 		}
-		// The hash each entry names, by name: a kept file holds bytes that
-		// hash to it, and text never carries one.
-		named := map[string]interface{}{}
+		// What the entries under each name (ASCII case ignored) say of their
+		// hash. The parser keeps the first entry under a name that it
+		// accepts, which need not be the first or the last, so a kept file
+		// must match one of them: one without a sha256, or one whose sha256
+		// its bytes hash to.
+		type claims struct {
+			unhashed bool
+			hashes   []interface{}
+		}
+		named := map[string]*claims{}
 		entries, _ := cfg["files"].([]interface{})
 		for _, e := range entries {
-			if m, ok := e.(map[string]interface{}); ok {
-				if name, ok := m["name"].(string); ok {
-					if h, has := m["sha256"]; has {
-						named[asciiLower(name)] = h
-					}
-				}
+			m, ok := e.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			name, ok := m["name"].(string)
+			if !ok {
+				continue
+			}
+			c := named[asciiLower(name)]
+			if c == nil {
+				c = &claims{}
+				named[asciiLower(name)] = c
+			}
+			if h, has := m["sha256"]; has {
+				c.hashes = append(c.hashes, h)
+			} else {
+				c.unhashed = true
 			}
 		}
 		for _, file := range fs.Files() {
-			if h, has := named[asciiLower(file.Name)]; has {
-				sum := sha256.Sum256(file.Data)
-				if h != hex.EncodeToString(sum[:]) {
-					t.Fatalf("%s holds bytes that do not hash to %v", file.Name, h)
-				}
+			c := named[asciiLower(file.Name)]
+			if c == nil {
+				t.Fatalf("kept %s, which no entry names", file.Name)
+			}
+			sum := sha256.Sum256(file.Data)
+			matched := c.unhashed
+			for _, h := range c.hashes {
+				matched = matched || h == hex.EncodeToString(sum[:])
+			}
+			if !matched {
+				t.Fatalf("%s holds bytes that hash to none of %v", file.Name, c.hashes)
 			}
 			if !validDecoyName(file.Name) {
 				t.Fatalf("kept the name %q", file.Name)

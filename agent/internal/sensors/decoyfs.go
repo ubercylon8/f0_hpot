@@ -8,12 +8,13 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
-	"encoding/hex"
 	"fmt"
 	"log"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/f0rt1ka/f0-deception-agent/internal/decoyhash"
 )
 
 // The decoy file model: the few read-only files an SMB share and the SSH
@@ -185,11 +186,10 @@ func parseDecoyFile(entry interface{}) (DecoyFile, error) {
 			// where they were received: a file is never served with bytes
 			// that are not the ones the console named.
 			want, ok := sum.(string)
-			if !ok || !validSHA256(want) {
+			if !ok || !decoyhash.Valid(want) {
 				return DecoyFile{}, fmt.Errorf("sha256 is not 64 lowercase hex characters")
 			}
-			got := sha256.Sum256(b)
-			if hex.EncodeToString(got[:]) != want {
+			if decoyhash.Of(b) != want {
 				return DecoyFile{}, fmt.Errorf("data does not hash to its sha256")
 			}
 		}
@@ -235,20 +235,6 @@ func defaultDecoyModified(name string) time.Time {
 	days := binary.BigEndian.Uint32(sum[0:4]) % 300
 	secs := binary.BigEndian.Uint32(sum[4:8]) % 86400
 	return currentDecoyEpoch().AddDate(0, 0, -int(days)).Add(-time.Duration(secs) * time.Second)
-}
-
-// validSHA256 is the rule of decoySha256Schema: 64 lowercase hex
-// characters.
-func validSHA256(s string) bool {
-	if len(s) != 64 {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		if !('0' <= s[i] && s[i] <= '9' || 'a' <= s[i] && s[i] <= 'f') {
-			return false
-		}
-	}
-	return true
 }
 
 // validTokenID is the rule of tokenIdSchema.
