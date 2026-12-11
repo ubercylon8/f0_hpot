@@ -5,7 +5,6 @@ package sensors
 
 import (
 	"bytes"
-	"crypto/tls"
 	"encoding/binary"
 	"strings"
 	"testing"
@@ -55,7 +54,7 @@ func runRDP(t *testing.T, input []byte) (*scriptConn, []Trigger) {
 	return runRDPWithCert(t, input, nil)
 }
 
-func runRDPWithCert(t *testing.T, input []byte, cert *tls.Certificate) (*scriptConn, []Trigger) {
+func runRDPWithCert(t *testing.T, input []byte, cert *rdpCert) (*scriptConn, []Trigger) {
 	t.Helper()
 	saved := rdpTLSPause
 	rdpTLSPause = 0
@@ -68,10 +67,10 @@ func runRDPWithCert(t *testing.T, input []byte, cert *tls.Certificate) (*scriptC
 	return conn, log.all()
 }
 
-func rdpTestCert(t *testing.T) *tls.Certificate {
+func rdpTestCert(t *testing.T) *rdpCert {
 	t.Helper()
 	id := Resolve(map[string]interface{}{"agent_hostname": "testhost"}, "rdp")
-	cert, err := rdpCertificate(keystore.Memory(), "rdp-3389.pem", id, time.Now())
+	cert, err := newRDPCert(keystore.Memory(), "rdp-3389.pem", id, time.Now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -181,7 +180,7 @@ func TestRDPAnswersByWhatTheClientOffers(t *testing.T) {
 	cases := []struct {
 		name      string
 		pdu       []byte
-		cert      *tls.Certificate
+		cert      *rdpCert
 		prefix    []byte
 		exact     bool
 		selected  string

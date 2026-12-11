@@ -29,9 +29,8 @@ const tsRequestMax = 16 << 10
 
 // tsRequest is what the sensor reads from a TSRequest (MS-CSSP 2.2.1).
 type tsRequest struct {
-	Version       int
-	NegoToken     []byte // the first token, or nil
-	HasPubKeyAuth bool
+	Version   int
+	NegoToken []byte // the first token, or nil
 }
 
 // readTSRequest reads one TSRequest: tag 0x30, a length in short form or
@@ -71,10 +70,14 @@ func readTSRequest(r io.Reader) ([]byte, error) {
 	return out, nil
 }
 
+// tsRequestMaxFields bounds the fields of one TSRequest; MS-CSSP defines
+// seven.
+const tsRequestMaxFields = 8
+
 // parseTSRequest reads the fields of a TSRequest the sensor uses: version
-// [0], the first of negoTokens [1] (SEQUENCE OF SEQUENCE { [0] OCTET
-// STRING }) and whether pubKeyAuth [3] is present. Other fields are
-// skipped; more than 8 fields, or a malformed one it reads, is false.
+// [0] and the first of negoTokens [1] (SEQUENCE OF SEQUENCE { [0] OCTET
+// STRING }). Other fields are skipped; more than tsRequestMaxFields
+// fields, or a malformed one it reads, is false.
 func parseTSRequest(b []byte) (tsRequest, bool) {
 	var req tsRequest
 	tag, body, _, ok := derRead(b)
@@ -82,7 +85,7 @@ func parseTSRequest(b []byte) (tsRequest, bool) {
 		return req, false
 	}
 	for fields := 0; len(body) > 0; fields++ {
-		if fields == 8 {
+		if fields == tsRequestMaxFields {
 			return req, false
 		}
 		tag, field, rest, ok := derRead(body)
@@ -103,8 +106,6 @@ func parseTSRequest(b []byte) (tsRequest, bool) {
 				return req, false
 			}
 			req.NegoToken = tok
-		case 0xa3:
-			req.HasPubKeyAuth = true
 		}
 	}
 	return req, true
@@ -180,6 +181,10 @@ func handleRDPCredSSP(tlsConn net.Conn, tokenID string, id Identity, report Repo
 	// Held across CredSSP round trips: the AUTHENTICATE must be scored
 	// against the challenge we issued, or the hashcat line is worthless.
 	var serverChallenge [8]byte
+	// Once the sensor has selected NTLMSSP in its own reply, later SPNEGO
+	// replies carry no supportedMech: only the first reply does (RFC 4178
+	// 4.2.2).
+	mechSelected := false
 	for round := 0; round < 3; round++ {
 		raw, err := readTSRequest(tlsConn)
 		if err != nil {
@@ -199,6 +204,7 @@ func handleRDPCredSSP(tlsConn net.Conn, tokenID string, id Identity, report Repo
 			if _, err := tlsConn.Write(buildTSRequestToken(v, spnegoSelectNTLM())); err != nil {
 				return
 			}
+			mechSelected = true
 		case IsNegotiate(msg):
 			chalMsg, chal, err := BuildChallenge(id)
 			if err != nil {
@@ -206,8 +212,12 @@ func handleRDPCredSSP(tlsConn net.Conn, tokenID string, id Identity, report Repo
 			}
 			serverChallenge = chal
 			reply := chalMsg
-			if wrapped {
+			switch {
+			case wrapped && mechSelected:
+				reply = spnegoContinue(chalMsg)
+			case wrapped:
 				reply = spnegoChallenge(chalMsg)
+				mechSelected = true
 			}
 			if _, err := tlsConn.Write(buildTSRequestToken(v, reply)); err != nil {
 				return
@@ -229,9 +239,9 @@ func handleRDPCredSSP(tlsConn net.Conn, tokenID string, id Identity, report Repo
 				Detail: withHashcat(map[string]interface{}{
 					"event":     "credssp_credentials",
 					"source_ip": remoteIP(tlsConn),
-					"username":  auth.Username,
-					"domain":    auth.Domain,
-					"host":      auth.Host,
+					"username":  rdpReportName(auth.Username),
+					"domain":    rdpReportName(auth.Domain),
+					"host":      rdpReportName(auth.Host),
 				}, line),
 				SeenAt: time.Now().UTC(),
 			})
@@ -247,15 +257,36 @@ func handleRDPCredSSP(tlsConn net.Conn, tokenID string, id Identity, report Repo
 	}
 }
 
+// spnegoContinue is the NegTokenResp carrying the NTLM CHALLENGE once
+// NTLMSSP has been selected: negState accept-incomplete and the
+// responseToken, without supportedMech, which only the first reply
+// carries (RFC 4178 4.2.2).
+func spnegoContinue(ntlm []byte) []byte {
+	return negTokenResp(negStateField(negStateAcceptIncomplete), derTLV(0xa2, derTLV(0x04, ntlm)))
+}
+
+// rdpReportName is a name from an AUTHENTICATE as the report carries it:
+// control characters shown as '?', at most rdpMaxCookieUser bytes, cut on
+// a character boundary.
+func rdpReportName(s string) string {
+	clean := []rune(s)
+	for i, r := range clean {
+		if r < 0x20 || (r >= 0x7f && r <= 0x9f) {
+			clean[i] = '?'
+		}
+	}
+	return truncateUTF8(string(clean), rdpMaxCookieUser)
+}
+
 // upgradeRDPToTLS wraps an established RDP connection in TLS using the
-// sensor's certificate. Returns nil if there is no certificate or the
-// handshake fails (client rejected).
-func upgradeRDPToTLS(raw net.Conn, cert *tls.Certificate) net.Conn {
+// sensor's certificate, checked again for this handshake. Returns nil if
+// there is no certificate or the handshake fails (client rejected).
+func upgradeRDPToTLS(raw net.Conn, cert *rdpCert) net.Conn {
 	if cert == nil {
 		return nil
 	}
 	tlsConn := tls.Server(raw, &tls.Config{
-		Certificates: []tls.Certificate{*cert},
+		GetCertificate: cert.getCertificate,
 	})
 	tlsConn.SetReadDeadline(time.Now().Add(10 * time.Second))
 	if err := tlsConn.Handshake(); err != nil {

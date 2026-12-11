@@ -5,10 +5,18 @@ package sensors
 
 import (
 	"bytes"
+	"crypto/rand"
 	"crypto/rsa"
+	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/asn1"
+	"encoding/pem"
 	"errors"
+	"math/big"
+	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -89,15 +97,14 @@ func TestRDPCertificateIsReissuedForANewHostNameWithTheSameKey(t *testing.T) {
 func TestRDPCertificateIsReissuedInItsLastWeek(t *testing.T) {
 	ks := keystore.Memory()
 	id := rdpTestIdentity("fs-win-02")
-	now := time.Now()
-	first, key := mustRDPCertificate(t, ks, id, now)
+	first, key := mustRDPCertificate(t, ks, id, time.Now())
 
-	same, _ := mustRDPCertificate(t, ks, id, now.Add(172*24*time.Hour))
+	same, _ := mustRDPCertificate(t, ks, id, first.NotAfter.Add(-8*24*time.Hour))
 	if !bytes.Equal(first.Raw, same.Raw) {
 		t.Fatal("reissued with eight days left")
 	}
 
-	renewed, renewedKey := mustRDPCertificate(t, ks, id, now.Add(174*24*time.Hour))
+	renewed, renewedKey := mustRDPCertificate(t, ks, id, first.NotAfter.Add(-6*24*time.Hour))
 	if !renewed.NotAfter.After(first.NotAfter) {
 		t.Fatalf("NotAfter %v is not later than %v", renewed.NotAfter, first.NotAfter)
 	}
@@ -120,22 +127,124 @@ func TestRDPCertificateRecoversFromAValueThatDoesNotParse(t *testing.T) {
 	}
 }
 
+// otherRDPPEM is a stored value in the sensor's layout whose key or
+// certificate is not the shape the sensor makes.
+func otherRDPPEM(t *testing.T, bits int, sig x509.SignatureAlgorithm, subject pkix.Name, certKey *rsa.PrivateKey) ([]byte, *rsa.PrivateKey) {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, bits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if certKey == nil {
+		certKey = key
+	}
+	now := time.Now()
+	tmpl := x509.Certificate{
+		SerialNumber: big.NewInt(7), Subject: subject,
+		NotBefore: now.Add(-time.Hour), NotAfter: now.AddDate(0, 6, 0),
+		SignatureAlgorithm: sig,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &certKey.PublicKey, certKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkcs8, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8})
+	return append(out, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})...), key
+}
+
+// A stored pair that is not the sensor's shape is replaced like one that
+// does not parse: a new key, and the new pair stored.
+func TestRDPCertificateReplacesAStoredPairOfAnotherShape(t *testing.T) {
+	id := rdpTestIdentity("fs-win-02")
+	cn := pkix.Name{CommonName: id.DNSHostname}
+	stranger, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name    string
+		bits    int
+		sig     x509.SignatureAlgorithm
+		subject pkix.Name
+		certKey *rsa.PrivateKey
+	}{
+		{"an RSA-1024 key", 1024, x509.SHA256WithRSA, cn, nil},
+		{"an RSA-3072 key", 3072, x509.SHA256WithRSA, cn, nil},
+		{"a SHA-384 signature", 2048, x509.SHA384WithRSA, cn, nil},
+		{"a subject with an organization", 2048, x509.SHA256WithRSA, pkix.Name{CommonName: id.DNSHostname, Organization: []string{"x"}}, nil},
+		{"a certificate for another key", 2048, x509.SHA256WithRSA, cn, stranger},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, oldKey := otherRDPPEM(t, tc.bits, tc.sig, tc.subject, tc.certKey)
+			if _, _, err := parseRDPCertPEM(raw); err == nil {
+				t.Fatal("parseRDPCertPEM accepted it")
+			}
+			ks := keystore.Memory()
+			if err := ks.Replace(rdpTestCertName, raw); err != nil {
+				t.Fatal(err)
+			}
+			cert, key := mustRDPCertificate(t, ks, id, time.Now())
+			if key.Equal(oldKey) || key.N.BitLen() != 2048 {
+				t.Fatalf("kept the stored key (%d bits)", key.N.BitLen())
+			}
+			if stored := storedRDPCertificate(t, ks); !bytes.Equal(stored.Raw, cert.Raw) {
+				t.Fatal("the new pair was not stored")
+			}
+		})
+	}
+}
+
+// The certificate has the shape of the one a Windows host makes for RDP.
 func TestRDPCertificateLooksLikeTheHostsOwn(t *testing.T) {
 	id := rdpTestIdentity("fs-win-02")
-	now := time.Now()
-	a, _ := mustRDPCertificate(t, keystore.Memory(), id, now)
+	now := time.Now().Truncate(time.Second)
+	a, key := mustRDPCertificate(t, keystore.Memory(), id, now)
 	b, _ := mustRDPCertificate(t, keystore.Memory(), id, now)
+
 	if a.SerialNumber.Cmp(b.SerialNumber) == 0 {
-		t.Error("two stores gave the same serial")
+		t.Error("two certificates have the same serial")
 	}
-	if a.SerialNumber.Sign() <= 0 || a.SerialNumber.BitLen() <= 1 {
-		t.Errorf("serial %v", a.SerialNumber)
+	for _, c := range []*x509.Certificate{a, b} {
+		serial := c.SerialNumber.Bytes()
+		if c.SerialNumber.Sign() <= 0 || len(serial) != 16 || serial[0]&0x80 != 0 {
+			t.Errorf("serial % x: want 16 bytes, top bit clear", serial)
+		}
 	}
-	if got, want := a.Subject.String(), "CN="+id.DNSHostname; got != want {
-		t.Errorf("Subject = %q, want %q", got, want)
+	want := "CN=" + id.DNSHostname
+	if a.Subject.String() != want || a.Issuer.String() != want {
+		t.Errorf("subject %q issuer %q, want %q", a.Subject, a.Issuer, want)
 	}
-	if d := a.NotAfter.Sub(a.NotBefore); d != 181*24*time.Hour {
-		t.Errorf("validity %v, want 181 days", d)
+	if !a.NotBefore.Equal(now.Add(-24*time.Hour)) || !a.NotAfter.Equal(a.NotBefore.AddDate(0, 6, 0)) {
+		t.Errorf("valid %v to %v; want from %v for six months", a.NotBefore, a.NotAfter, now.Add(-24*time.Hour))
+	}
+	if key.N.BitLen() != 2048 || a.SignatureAlgorithm != x509.SHA256WithRSA {
+		t.Errorf("RSA-%d, %v", key.N.BitLen(), a.SignatureAlgorithm)
+	}
+	if len(a.DNSNames) != 0 || len(a.IPAddresses) != 0 || a.BasicConstraintsValid {
+		t.Errorf("SAN %v %v, basic constraints %v", a.DNSNames, a.IPAddresses, a.BasicConstraintsValid)
+	}
+
+	// The extensions: extended key usage serverAuth, then key usage
+	// keyEncipherment and dataEncipherment, neither critical, nothing else.
+	wantExt := []struct {
+		id    asn1.ObjectIdentifier
+		value []byte
+	}{
+		{asn1.ObjectIdentifier{2, 5, 29, 37}, []byte{0x30, 0x0a, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01}},
+		{asn1.ObjectIdentifier{2, 5, 29, 15}, []byte{0x03, 0x02, 0x04, 0x30}},
+	}
+	if len(a.Extensions) != len(wantExt) {
+		t.Fatalf("extensions %+v", a.Extensions)
+	}
+	for i, w := range wantExt {
+		e := a.Extensions[i]
+		if !e.Id.Equal(w.id) || e.Critical || !bytes.Equal(e.Value, w.value) {
+			t.Errorf("extension %d: %v critical=%v % x; want %v not critical % x", i, e.Id, e.Critical, e.Value, w.id, w.value)
+		}
 	}
 	if a.KeyUsage != x509.KeyUsageKeyEncipherment|x509.KeyUsageDataEncipherment {
 		t.Errorf("key usage %#x", a.KeyUsage)
@@ -143,10 +252,8 @@ func TestRDPCertificateLooksLikeTheHostsOwn(t *testing.T) {
 	if len(a.ExtKeyUsage) != 1 || a.ExtKeyUsage[0] != x509.ExtKeyUsageServerAuth {
 		t.Errorf("extended key usage %v", a.ExtKeyUsage)
 	}
-	if a.SignatureAlgorithm != x509.SHA256WithRSA {
-		t.Errorf("signature %v", a.SignatureAlgorithm)
-	}
-	text := strings.ToLower(a.Subject.String() + " " + a.Issuer.String() + " " + strings.Join(a.DNSNames, " "))
+
+	text := strings.ToLower(a.Subject.String() + " " + a.Issuer.String())
 	for _, word := range []string{"hpot", "deception", "honey", "canary", "decoy"} {
 		if strings.Contains(text, word) {
 			t.Errorf("the certificate names %q: %s", word, text)
@@ -201,3 +308,58 @@ func (s readOnlyStore) LoadOrCreate(string, func() ([]byte, error)) ([]byte, boo
 	return append([]byte(nil), s.raw...), false, nil
 }
 func (readOnlyStore) Replace(string, []byte) error { return errors.New("read-only file system") }
+
+// handshakeRDPCert runs one TLS handshake against c and returns the
+// certificate it served. The client does not verify it: the sensor's
+// certificate names no SAN, as a Windows host's does not.
+func handshakeRDPCert(t *testing.T, c *rdpCert) *x509.Certificate {
+	t.Helper()
+	server, client := net.Pipe()
+	defer client.Close()
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer server.Close()
+		_ = tls.Server(server, &tls.Config{GetCertificate: c.getCertificate}).Handshake()
+	}()
+	tc := tls.Client(client, &tls.Config{InsecureSkipVerify: true})
+	if err := tc.Handshake(); err != nil {
+		t.Fatal(err)
+	}
+	_ = tc.Close()
+	wg.Wait()
+	return tc.ConnectionState().PeerCertificates[0]
+}
+
+// A sensor that runs past its certificate's end reissues it at the next
+// handshake, for the same key, and stores it.
+func TestRDPCertificateIsCheckedAtEachHandshake(t *testing.T) {
+	ks := keystore.Memory()
+	id := rdpTestIdentity("fs-win-02")
+	var mu sync.Mutex
+	clock := time.Now()
+	now := func() time.Time { mu.Lock(); defer mu.Unlock(); return clock }
+	c, err := newRDPCert(ks, rdpTestCertName, id, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := handshakeRDPCert(t, c)
+	if again := handshakeRDPCert(t, c); !bytes.Equal(again.Raw, first.Raw) {
+		t.Fatal("a second handshake served another certificate")
+	}
+
+	mu.Lock()
+	clock = first.NotAfter.Add(time.Hour)
+	mu.Unlock()
+	served := handshakeRDPCert(t, c)
+	if !served.NotAfter.After(clock) {
+		t.Fatalf("served a certificate that ended %v at %v", served.NotAfter, clock)
+	}
+	if !served.PublicKey.(*rsa.PublicKey).Equal(first.PublicKey) {
+		t.Fatal("the key changed")
+	}
+	if stored := storedRDPCertificate(t, ks); !bytes.Equal(stored.Raw, served.Raw) {
+		t.Fatal("the reissued certificate was not stored")
+	}
+}

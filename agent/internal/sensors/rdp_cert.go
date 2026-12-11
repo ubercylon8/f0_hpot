@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -20,15 +21,42 @@ import (
 	"github.com/f0rt1ka/f0-deception-agent/internal/keystore"
 )
 
-// The RDP certificate's lifetime, and how long before its end the sensor
-// issues a new one for the same key. A real host's self-signed RDP
-// certificate is renewed the same way, keeping its key, so a client that
-// pinned the key sees no change.
+// The RDP certificate has the shape of the one a Windows host makes for
+// itself: valid from a day before it was made for six calendar months,
+// and reissued for the same key in its last week, so a client that pinned
+// the key sees no change.
 const (
-	rdpCertValidity = 180 * 24 * time.Hour
+	rdpCertMonths   = 6
 	rdpCertBackdate = 24 * time.Hour
 	rdpCertRenewal  = 7 * 24 * time.Hour
+	rdpCertKeyBits  = 2048
 )
+
+// The two extensions of a Windows RDP certificate, in its order and both
+// not critical: extended key usage serverAuth, then key usage
+// keyEncipherment and dataEncipherment. Go marks a key usage it renders
+// itself as critical, so both are written here.
+var (
+	oidExtKeyUsage    = asn1.ObjectIdentifier{2, 5, 29, 37}
+	oidKeyUsage       = asn1.ObjectIdentifier{2, 5, 29, 15}
+	oidServerAuth     = asn1.ObjectIdentifier{1, 3, 6, 1, 5, 5, 7, 3, 1}
+	oidCommonName     = asn1.ObjectIdentifier{2, 5, 4, 3}
+	rdpCertExtensions = mustRDPCertExtensions()
+)
+
+func mustRDPCertExtensions() []pkix.Extension {
+	eku, err := asn1.Marshal([]asn1.ObjectIdentifier{oidServerAuth})
+	if err != nil {
+		panic(err)
+	}
+	// keyEncipherment is bit 2, dataEncipherment bit 3: 0011 in the top
+	// nibble, four unused bits.
+	ku, err := asn1.Marshal(asn1.BitString{Bytes: []byte{0x30}, BitLength: 4})
+	if err != nil {
+		panic(err)
+	}
+	return []pkix.Extension{{Id: oidExtKeyUsage, Value: eku}, {Id: oidKeyUsage, Value: ku}}
+}
 
 var (
 	// rdpFallbackKeys holds the certificate of a sensor whose key store
@@ -41,11 +69,13 @@ var (
 
 // rdpCertificate returns the RDP sensor's key and certificate, kept in ks
 // under name as PEM: a PKCS#8 "PRIVATE KEY" block, then a "CERTIFICATE"
-// block. The first call makes them. A stored value that does not parse is
-// replaced by a new pair; a certificate for another host name, or with
-// less than a week left, is reissued for the same key and stored again.
-// When ks cannot give or keep the value, the pair is kept in memory for
-// this process instead, and that is logged once.
+// block. The first call makes them. A stored value that does not parse,
+// or is not the shape the sensor makes (an RSA-2048 key, a SHA-256 RSA
+// signature, a subject of the CN alone), is replaced by a new pair; a
+// certificate for another host name, or with less than a week left, is
+// reissued for the same key and stored again. When ks cannot give or keep
+// the value, the pair is kept in memory for this process instead, and
+// that is logged once.
 func rdpCertificate(ks KeyStore, name string, id Identity, now time.Time) (*tls.Certificate, error) {
 	pair, err := rdpCertificateFrom(ks, name, id, now)
 	if err == nil || !errors.Is(err, errRDPStore) || ks == KeyStore(rdpFallbackKeys) {
@@ -71,10 +101,16 @@ func rdpCertificateFrom(ks KeyStore, name string, id Identity, now time.Time) (*
 		log.Printf("[rdp] %s holds no usable certificate (%v); making a new key", name, err)
 		return rdpReplaceCert(ks, name, nil, id, now)
 	}
-	if cert.Subject.CommonName != id.DNSHostname || cert.NotAfter.Sub(now) < rdpCertRenewal {
+	if rdpCertDue(cert, id, now) {
 		return rdpReplaceCert(ks, name, key, id, now)
 	}
 	return rdpTLSPair(key, cert), nil
+}
+
+// rdpCertDue reports whether cert must be reissued: it names another host,
+// or it has less than a week left (or none).
+func rdpCertDue(cert *x509.Certificate, id Identity, now time.Time) bool {
+	return cert.Subject.CommonName != id.DNSHostname || cert.NotAfter.Sub(now) < rdpCertRenewal
 }
 
 // rdpReplaceCert issues a certificate for key (a new key when nil) and
@@ -96,32 +132,28 @@ func rdpReplaceCert(ks KeyStore, name string, key *rsa.PrivateKey, id Identity, 
 }
 
 // newRDPCertPEM issues a self-signed certificate for key, making an
-// RSA-2048 key when key is nil, and renders both as PEM.
+// RSA-2048 key when key is nil, and renders both as PEM. The certificate
+// is a Windows host's own: subject and issuer the host name as CN alone,
+// no subject alternative name, no basic constraints.
 func newRDPCertPEM(key *rsa.PrivateKey, id Identity, now time.Time) ([]byte, error) {
 	if key == nil {
 		var err error
-		if key, err = rsa.GenerateKey(rand.Reader, 2048); err != nil {
+		if key, err = rsa.GenerateKey(rand.Reader, rdpCertKeyBits); err != nil {
 			return nil, err
 		}
 	}
-	// A random 16-byte serial, positive and with its top byte non-zero
-	// so it encodes in exactly 16 bytes.
-	serial := make([]byte, 16)
-	if _, err := rand.Read(serial); err != nil {
+	serial, err := rdpCertSerial()
+	if err != nil {
 		return nil, err
 	}
-	serial[0] = serial[0]&0x7f | 0x40
+	notBefore := now.Add(-rdpCertBackdate)
 	tmpl := x509.Certificate{
-		SerialNumber:       new(big.Int).SetBytes(serial),
+		SerialNumber:       serial,
 		Subject:            pkix.Name{CommonName: id.DNSHostname},
-		NotBefore:          now.Add(-rdpCertBackdate),
-		NotAfter:           now.Add(rdpCertValidity),
-		KeyUsage:           x509.KeyUsageKeyEncipherment | x509.KeyUsageDataEncipherment,
-		ExtKeyUsage:        []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		NotBefore:          notBefore,
+		NotAfter:           notBefore.AddDate(0, rdpCertMonths, 0),
+		ExtraExtensions:    rdpCertExtensions,
 		SignatureAlgorithm: x509.SHA256WithRSA,
-	}
-	if id.DNSHostname != "" {
-		tmpl.DNSNames = []string{id.DNSHostname}
 	}
 	der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &key.PublicKey, key)
 	if err != nil {
@@ -135,8 +167,21 @@ func newRDPCertPEM(key *rsa.PrivateKey, id Identity, now time.Time) ([]byte, err
 	return append(out, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})...), nil
 }
 
-// parseRDPCertPEM reads what newRDPCertPEM writes: an RSA key and a
-// certificate for it, in that order.
+// rdpCertSerial is a random 16-byte serial: the top bit clear so it is
+// positive, the next one set so it takes all 16 bytes.
+func rdpCertSerial() (*big.Int, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return nil, err
+	}
+	b[0] = b[0]&0x7f | 0x40
+	return new(big.Int).SetBytes(b), nil
+}
+
+// parseRDPCertPEM reads what newRDPCertPEM writes: an RSA-2048 key and a
+// certificate for it, signed SHA-256 with RSA, whose subject is a CN and
+// nothing else. Anything else is an error, and the caller makes a new
+// pair.
 func parseRDPCertPEM(raw []byte) (*rsa.PrivateKey, *x509.Certificate, error) {
 	keyBlock, rest := pem.Decode(raw)
 	if keyBlock == nil || keyBlock.Type != "PRIVATE KEY" {
@@ -154,6 +199,9 @@ func parseRDPCertPEM(raw []byte) (*rsa.PrivateKey, *x509.Certificate, error) {
 	if !ok {
 		return nil, nil, fmt.Errorf("the key is %T, not RSA", parsed)
 	}
+	if bits := key.N.BitLen(); bits != rdpCertKeyBits {
+		return nil, nil, fmt.Errorf("the key is RSA-%d, not RSA-%d", bits, rdpCertKeyBits)
+	}
 	cert, err := x509.ParseCertificate(certBlock.Bytes)
 	if err != nil {
 		return nil, nil, err
@@ -161,9 +209,54 @@ func parseRDPCertPEM(raw []byte) (*rsa.PrivateKey, *x509.Certificate, error) {
 	if !key.PublicKey.Equal(cert.PublicKey) {
 		return nil, nil, errors.New("the certificate is not for the key")
 	}
+	if cert.SignatureAlgorithm != x509.SHA256WithRSA {
+		return nil, nil, fmt.Errorf("the certificate is signed %v, not SHA-256 with RSA", cert.SignatureAlgorithm)
+	}
+	if names := cert.Subject.Names; len(names) != 1 || !names[0].Type.Equal(oidCommonName) {
+		return nil, nil, fmt.Errorf("the subject %q is not a CN alone", cert.Subject.String())
+	}
 	return key, cert, nil
 }
 
 func rdpTLSPair(key *rsa.PrivateKey, cert *x509.Certificate) *tls.Certificate {
 	return &tls.Certificate{Certificate: [][]byte{cert.Raw}, PrivateKey: key, Leaf: cert}
+}
+
+// rdpCert is the certificate an RDP sensor serves. It is checked again at
+// each handshake, so a sensor that runs for months never serves one past
+// its end: in its last week it is reissued for the same key and stored.
+type rdpCert struct {
+	ks   KeyStore
+	name string
+	id   Identity
+	now  func() time.Time
+
+	mu   sync.Mutex
+	pair *tls.Certificate
+}
+
+// newRDPCert loads the sensor's certificate (rdpCertificate) and keeps it
+// for the handshakes to come.
+func newRDPCert(ks KeyStore, name string, id Identity, now func() time.Time) (*rdpCert, error) {
+	pair, err := rdpCertificate(ks, name, id, now())
+	if err != nil {
+		return nil, err
+	}
+	return &rdpCert{ks: ks, name: name, id: id, now: now, pair: pair}, nil
+}
+
+// getCertificate serves as tls.Config.GetCertificate.
+func (c *rdpCert) getCertificate(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := c.now()
+	if rdpCertDue(c.pair.Leaf, c.id, now) {
+		pair, err := rdpCertificate(c.ks, c.name, c.id, now)
+		if err != nil {
+			log.Printf("[rdp] %s: reissue failed (%v); serving the certificate it has", c.name, err)
+		} else {
+			c.pair = pair
+		}
+	}
+	return c.pair, nil
 }

@@ -48,7 +48,7 @@ func TestRDPRealClientXfreerdp(t *testing.T) {
 		}
 	}
 	id := Resolve(map[string]interface{}{"agent_hostname": "testhost"}, "rdp")
-	cert, err := rdpCertificate(sensorKeys(), "rdp-test.pem", id, time.Now())
+	cert, err := newRDPCert(sensorKeys(), "rdp-test.pem", id, time.Now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,6 +86,9 @@ func TestRDPRealClientXfreerdp(t *testing.T) {
 	defer ccancel()
 	cmd := exec.CommandContext(cctx, bin, "/v:"+ln.Addr().String(), "/u:alice", "/p:x", "/cert:ignore", "+auth-only")
 	cmd.Env = clientEnv(t)
+	// The client's output pipes close when it exits, not when a child it
+	// left holds them: stop waiting for them soon after.
+	cmd.WaitDelay = 5 * time.Second
 	var output bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &output, &output
 	_ = cmd.Run() // the logon is refused: the exit status says nothing

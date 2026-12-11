@@ -6,7 +6,6 @@ package sensors
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/binary"
 	"io"
 	"log"
@@ -32,7 +31,7 @@ func (RDPSensor) Start(ctx context.Context, cfg map[string]interface{}, report R
 	// per connection: an RSA-2048 keygen costs ~100ms, and NLA is the
 	// common path. They live in the state directory, so the sensor
 	// presents the same certificate across restarts, as a real host does.
-	cert, err := rdpCertificate(sensorKeys(), sensorKeyName("rdp", port, "pem"), id, time.Now())
+	cert, err := newRDPCert(sensorKeys(), sensorKeyName("rdp", port, "pem"), id, time.Now)
 	if err != nil {
 		log.Printf("[rdp] no certificate (%v); NLA credential capture disabled", err)
 		cert = nil
@@ -203,7 +202,7 @@ func rdpConnectionConfirm(req rdpCR, selected, failure uint32) []byte {
 	return binary.LittleEndian.AppendUint32(cc, failure)
 }
 
-func handleRDPConn(conn net.Conn, tokenID string, id Identity, cert *tls.Certificate, report Reporter) {
+func handleRDPConn(conn net.Conn, tokenID string, id Identity, cert *rdpCert, report Reporter) {
 	defer conn.Close()
 	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 

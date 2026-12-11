@@ -4,6 +4,7 @@
 package sensors
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"go/ast"
@@ -359,7 +360,7 @@ func FuzzRDPConn(f *testing.F) {
 	// One certificate for the whole run, as RDPSensor.Start makes one per
 	// sensor generation: an NLA request then reaches the TLS handshake.
 	id := Resolve(map[string]interface{}{"agent_hostname": "fuzzhost"}, "rdp")
-	cert, err := rdpCertificate(keystore.Memory(), "rdp-3389.pem", id, time.Now())
+	cert, err := newRDPCert(keystore.Memory(), "rdp-3389.pem", id, time.Now)
 	if err != nil {
 		f.Fatal(err)
 	}
@@ -417,10 +418,17 @@ func FuzzTSRequest(f *testing.F) {
 	f.Add(buildTSRequestToken(2, spnegoNegTokenInit(ntlmNegotiateMessage())))
 	f.Add(tsRequestWithPubKeyAuth(6, spnegoNegTokenResp(ntlmv2Authenticate())))
 	f.Add(buildTSRequestError(6, 0xC000006D))
+	// Whatever parseTSRequest accepts, the builder renders its fields
+	// again, and they parse back the same: a version of one positive DER
+	// byte and a token, or none.
 	f.Fuzz(func(t *testing.T, data []byte) {
 		req, ok := parseTSRequest(data)
-		if ok && len(req.NegoToken) > len(data) {
-			t.Fatalf("a %d-byte token from %d bytes", len(req.NegoToken), len(data))
+		if !ok || req.NegoToken == nil || req.Version < 0 || req.Version > 0x7f {
+			return
+		}
+		again, ok := parseTSRequest(buildTSRequestToken(req.Version, req.NegoToken))
+		if !ok || again.Version != req.Version || !bytes.Equal(again.NegoToken, req.NegoToken) || again.NegoToken == nil {
+			t.Fatalf("parsed %+v, re-encoded and parsed %+v (%v)", req, again, ok)
 		}
 	})
 }

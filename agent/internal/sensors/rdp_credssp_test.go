@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -49,7 +50,7 @@ func runCredSSP(t *testing.T, input []byte) (*scriptConn, []Trigger) {
 func TestTSRequestRoundTrip(t *testing.T) {
 	tok := []byte("NTLMSSP\x00token")
 	req, ok := parseTSRequest(buildTSRequestToken(6, tok))
-	if !ok || req.Version != 6 || !bytes.Equal(req.NegoToken, tok) || req.HasPubKeyAuth {
+	if !ok || req.Version != 6 || !bytes.Equal(req.NegoToken, tok) {
 		t.Fatalf("%+v %v", req, ok)
 	}
 
@@ -212,5 +213,118 @@ func TestRDPFixtureFromXfreerdp(t *testing.T) {
 	_, triggers := runCredSSP(t, credssp)
 	if len(triggers) != 1 || triggers[0].Detail["event"] != "credssp_credentials" || triggers[0].Detail["username"] != "alice" {
 		t.Fatalf("%+v", triggers)
+	}
+	// The fixture was recorded under the host name rdpFixtureHost.
+	if h := triggers[0].Detail["host"]; h != rdpFixtureHost {
+		t.Errorf("host = %v, want %q", h, rdpFixtureHost)
+	}
+	// NetNTLMv2 (hashcat mode 5600): user::domain:challenge:NTProofStr:blob.
+	line, _ := triggers[0].Detail["hashcat"].(string)
+	if !hashcat5600.MatchString(line) || !strings.HasPrefix(line, "alice::") {
+		t.Errorf("hashcat = %q, not a mode 5600 line for alice", line)
+	}
+}
+
+var hashcat5600 = regexp.MustCompile(`^[^:]+::[^:]*:[0-9a-f]{16}:[0-9a-f]{32}:[0-9a-f]{56,}$`)
+
+// tsRequestFields is a TSRequest of a version and n fields after it:
+// unknown context tags [7].
+func tsRequestFields(n int) []byte {
+	body := tsRequestVersion(6)
+	for i := 0; i < n; i++ {
+		body = append(body, derTLV(0xa7, derTLV(0x02, []byte{byte(i)}))...)
+	}
+	return derTLV(0x30, body)
+}
+
+func TestTSRequestFieldCap(t *testing.T) {
+	if _, ok := parseTSRequest(tsRequestFields(tsRequestMaxFields - 1)); !ok {
+		t.Errorf("%d fields refused", tsRequestMaxFields)
+	}
+	if _, ok := parseTSRequest(tsRequestFields(tsRequestMaxFields)); ok {
+		t.Errorf("%d fields accepted", tsRequestMaxFields+1)
+	}
+}
+
+func TestTSRequestVersionIsAnIntegerOfAtMostFourBytes(t *testing.T) {
+	version := func(content []byte) []byte {
+		return derTLV(0x30, derTLV(0xa0, derTLV(0x02, content)))
+	}
+	if req, ok := parseTSRequest(version([]byte{0x00, 0x00, 0x00, 0x06})); !ok || req.Version != 6 {
+		t.Errorf("a four-byte version: %+v %v", req, ok)
+	}
+	if req, ok := parseTSRequest(version([]byte{0xff})); !ok || req.Version != -1 {
+		t.Errorf("version ff: %+v %v", req, ok)
+	}
+	for _, content := range [][]byte{{0x00, 0x00, 0x00, 0x00, 0x06}, {}} {
+		if req, ok := parseTSRequest(version(content)); ok {
+			t.Errorf("version % x accepted: %+v", content, req)
+		}
+	}
+	if _, ok := parseTSRequest(derTLV(0x30, derTLV(0xa0, derTLV(0x04, []byte{6})))); ok {
+		t.Error("a version that is not an INTEGER accepted")
+	}
+}
+
+// Once the sensor has selected NTLMSSP, the reply carrying the challenge
+// holds negState and responseToken only (RFC 4178 4.2.2); a first reply
+// carrying it also names the mechanism.
+func TestCredSSPOmitsSupportedMechAfterSelectingNTLM(t *testing.T) {
+	notNTLM := spnegoNegTokenInit([]byte{0x60, 0x03, 0x06, 0x01, 0x00})
+	input := append(buildTSRequestToken(6, notNTLM), buildTSRequestToken(6, spnegoNegTokenResp(ntlmNegotiateMessage()))...)
+	conn, _ := runCredSSP(t, input)
+	replies := tsRequestReplies(t, conn.Written())
+	if len(replies) != 2 || !bytes.Equal(replies[0].NegoToken, spnegoSelectNTLM()) {
+		t.Fatalf("replies %+v", replies)
+	}
+	if got := negTokenRespTags(t, replies[1].NegoToken); !bytes.Equal(got, []byte{0xa0, 0xa2}) {
+		t.Fatalf("the challenge reply's fields are % x, want a0 a2", got)
+	}
+	if !isChallengeMessage(findNTLMBlob(replies[1].NegoToken)) {
+		t.Fatal("no challenge in the second reply")
+	}
+
+	conn, _ = runCredSSP(t, buildTSRequestToken(6, spnegoNegTokenInit(ntlmNegotiateMessage())))
+	replies = tsRequestReplies(t, conn.Written())
+	if got := negTokenRespTags(t, replies[0].NegoToken); !bytes.Equal(got, []byte{0xa0, 0xa1, 0xa2}) {
+		t.Fatalf("a first reply's fields are % x, want a0 a1 a2", got)
+	}
+}
+
+// negTokenRespTags lists the field tags of a1 { 30 { fields } }.
+func negTokenRespTags(t *testing.T, tok []byte) []byte {
+	t.Helper()
+	inner, _ := derOne(t, tok, 0xa1)
+	body, _ := derOne(t, inner, 0x30)
+	var tags []byte
+	for len(body) > 0 {
+		tag, _, rest, ok := derRead(body)
+		if !ok {
+			t.Fatalf("NegTokenResp % x", tok)
+		}
+		tags, body = append(tags, tag), rest
+	}
+	return tags
+}
+
+// The names a client sends are reported capped and without control
+// characters, as cookie_user is; the hashcat line keeps them whole.
+func TestCredSSPReportsNamesCappedAndClean(t *testing.T) {
+	long := strings.Repeat("é", 40) // 80 bytes of UTF-8
+	auth := ntlmAuthenticateMessage("CO\x01RP", long, "WS\x1b01", make([]byte, 24), []byte(strings.Repeat("v2-response-filler-", 3)))
+	input := append(buildTSRequestToken(6, ntlmNegotiateMessage()), buildTSRequestToken(6, auth)...)
+	_, triggers := runCredSSP(t, input)
+	if len(triggers) != 1 {
+		t.Fatalf("%+v", triggers)
+	}
+	d := triggers[0].Detail
+	if d["domain"] != "CO?RP" || d["host"] != "WS?01" {
+		t.Errorf("domain %q host %q", d["domain"], d["host"])
+	}
+	if u, _ := d["username"].(string); u != strings.Repeat("é", rdpMaxCookieUser/2) {
+		t.Errorf("username %q (%d bytes), want %d bytes of whole characters", u, len(u), rdpMaxCookieUser)
+	}
+	if rdpReportName("a\u0085b\x7fc") != "a?b?c" {
+		t.Errorf("C1 and DEL: %q", rdpReportName("a\u0085b\x7fc"))
 	}
 }
