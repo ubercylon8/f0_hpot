@@ -135,3 +135,31 @@ func stopCurrentLocked() {
 	runCancel, runWG = nil, nil
 	setGeneration(nil)
 }
+
+// UpdateIDs gives the running generation's records the ids of specs, which
+// must be the running set again (same kinds, enabled flags and config)
+// with only the console's ids changed. Records and enabled specs are
+// matched by position. If the enabled specs do not line up with the
+// records, in number or kind, nothing changes: a wrong id would report
+// one sensor's state as another's.
+func UpdateIDs(specs []SensorSpec) {
+	enabled := make([]SensorSpec, 0, len(specs))
+	for _, s := range specs {
+		if s.Enabled {
+			enabled = append(enabled, s)
+		}
+	}
+	genMu.Lock()
+	defer genMu.Unlock()
+	if len(enabled) != len(genRecords) {
+		return
+	}
+	for i, r := range genRecords {
+		if r.snapshot().Kind != enabled[i].Kind {
+			return
+		}
+	}
+	for i, r := range genRecords {
+		r.setID(enabled[i].ID)
+	}
+}

@@ -77,8 +77,16 @@ func Enroll(serverURL, enrollmentToken, hostname, platform, version string) (age
 		AgentKey string `json:"agent_key"`
 		Error    string `json:"message"`
 	}
-	if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
-		return "", "", fmt.Errorf("enroll decode: %w", err)
+	decodeErr := json.NewDecoder(res.Body).Decode(&out)
+	if res.StatusCode == http.StatusConflict {
+		msg := out.Error
+		if msg == "" {
+			msg = "the console answered 409 without a message"
+		}
+		return "", "", &EnrollRefusedError{Message: msg}
+	}
+	if decodeErr != nil {
+		return "", "", fmt.Errorf("enroll decode: %w", decodeErr)
 	}
 	if res.StatusCode != 200 && res.StatusCode != 201 {
 		return "", "", fmt.Errorf("enroll failed (%d): %s", res.StatusCode, out.Error)
@@ -86,8 +94,17 @@ func Enroll(serverURL, enrollmentToken, hostname, platform, version string) (age
 	return out.AgentID, out.AgentKey, nil
 }
 
-// SensorSpec describes one honeypot/sensor the agent should run.
+// EnrollRefusedError is the console declining to enroll this host (409),
+// typically because the hostname is already enrolled and re-enrollment has
+// not been allowed. Message is the console's explanation for the operator.
+type EnrollRefusedError struct{ Message string }
+
+func (e *EnrollRefusedError) Error() string { return "enrollment refused: " + e.Message }
+
+// SensorSpec describes one honeypot/sensor the agent should run. ID is the
+// console's id for it; an older console sends none.
 type SensorSpec struct {
+	ID      string                 `json:"id"`
 	Kind    string                 `json:"kind"`
 	Enabled bool                   `json:"enabled"`
 	Config  map[string]interface{} `json:"config"`
@@ -112,15 +129,42 @@ type DeploymentResult struct {
 	Error string `json:"error,omitempty"`
 }
 
+// SensorState is how one running sensor is doing, as the heartbeat
+// carries it: field for field sensors.SensorState.
+type SensorState struct {
+	ID     string `json:"id"`
+	Kind   string `json:"kind"`
+	State  string `json:"state"`
+	Error  string `json:"error,omitempty"`
+	Panics int    `json:"panics"`
+}
+
+// maxHeartbeatSensors is the most states the console takes in one
+// heartbeat; it refuses the whole heartbeat over that.
+const maxHeartbeatSensors = 64
+
 // Heartbeat reports liveness (plus any deployment results from previous
-// work) and returns current sensor configuration and pending deployments.
-func (c *Client) Heartbeat(results []DeploymentResult) (pollIntervalSeconds int, sensors []SensorSpec, deployments []Deployment, err error) {
+// work, and the state of the running sensors) and returns current sensor
+// configuration and pending deployments.
+func (c *Client) Heartbeat(results []DeploymentResult, states []SensorState) (pollIntervalSeconds int, sensors []SensorSpec, deployments []Deployment, err error) {
 	// Report the running version every beat. It used to be sent only at
 	// enrollment, so the console kept showing whatever version first
 	// enrolled — an upgraded fleet still looked unpatched.
 	body := map[string]interface{}{"agent_id": c.AgentID, "version": c.Version}
 	if len(results) > 0 {
 		body["deployment_results"] = results
+	}
+	// Only states the console can attribute: one without an id came from
+	// a console that assigns none. Sent to any console: an older one drops
+	// fields it does not know.
+	withID := make([]SensorState, 0, len(states))
+	for _, st := range states {
+		if st.ID != "" && len(withID) < maxHeartbeatSensors {
+			withID = append(withID, st)
+		}
+	}
+	if len(withID) > 0 {
+		body["sensors"] = withID
 	}
 	payload, _ := json.Marshal(body)
 	req, err := http.NewRequest(http.MethodPost, c.ServerURL+"/api/v1/agent/heartbeat", bytes.NewReader(payload))
@@ -192,6 +236,8 @@ const (
 // ReportIncident sends one incident. The error is non-nil only when no HTTP
 // response arrived. Done is true for 2xx and for 4xx other than 401, 403,
 // 408 and 429 (those may clear up; the rest are definitive rejections).
+// A 422 is the console refusing a report for a token that is not assigned
+// to this agent: final as well, and logged so the host's operator sees it.
 func (c *Client) ReportIncident(inc Incident) (ReportResult, error) {
 	payload, err := json.Marshal(inc)
 	if err != nil {
@@ -219,6 +265,9 @@ func (c *Client) ReportIncident(inc Incident) (ReportResult, error) {
 	case res.StatusCode >= 400 && res.StatusCode < 500:
 		switch res.StatusCode {
 		case 401, 403, 408, 429:
+		case http.StatusUnprocessableEntity:
+			out.Done = true
+			log.Printf("report refused by the console (token not assigned to this agent); dropped")
 		default:
 			out.Done = true
 		}

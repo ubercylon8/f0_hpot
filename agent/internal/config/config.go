@@ -3,6 +3,7 @@ package config
 
 import (
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 
@@ -70,18 +71,22 @@ func Load() (State, error) {
 	if err != nil {
 		return State{}, err
 	}
-	data, err := os.ReadFile(p)
+	s, err := readState(p)
 	if os.IsNotExist(err) {
 		// One-time migration from the pre-service per-user location so an
 		// agent enrolled before the state moved keeps its identity.
-		if migrated, ok := loadLegacy(); ok {
-			if err := Save(migrated); err != nil {
-				return migrated, nil
-			}
+		if migrated, ok := migrateLegacy(p); ok {
 			return migrated, nil
 		}
 		return State{}, nil
 	}
+	return s, err
+}
+
+// readState reads and parses the state file at p. A missing file is the
+// os.ReadFile error, so os.IsNotExist holds for it.
+func readState(p string) (State, error) {
+	data, err := os.ReadFile(p)
 	if err != nil {
 		return State{}, err
 	}
@@ -114,19 +119,38 @@ func (s State) Enrolled() bool {
 	return s.AgentID != "" && s.AgentKey != ""
 }
 
-// loadLegacy reads state from the previous location, if any.
-func loadLegacy() (State, bool) {
-	dir, err := legacyStateDir()
+// legacyDir is legacyStateDir, replaceable in tests.
+var legacyDir = legacyStateDir
+
+// migrateLegacy loads an enrolled identity from the previous location, if
+// there is one, and copies it to the state file at p. The legacy copy sits
+// in a per-user directory without the state directory's protection, so it
+// is deleted, together with its directory when that leaves it empty; but
+// only once the new copy has been read back and found equal. Until then
+// the legacy file may be the only copy of the identity, and it stays.
+func migrateLegacy(p string) (State, bool) {
+	dir, err := legacyDir()
 	if err != nil || dir == "" {
 		return State{}, false
 	}
-	data, err := os.ReadFile(filepath.Join(dir, "agent.yaml"))
-	if err != nil {
+	legacy := filepath.Join(dir, "agent.yaml")
+	s, err := readState(legacy)
+	if err != nil || !s.Enrolled() {
 		return State{}, false
 	}
-	var s State
-	if err := yaml.Unmarshal(data, &s); err != nil {
-		return State{}, false
+	if err := Save(s); err != nil {
+		log.Printf("state: kept %s: copying it to the state directory failed: %v", legacy, err)
+		return s, true
 	}
-	return s, s.Enrolled()
+	if saved, err := readState(p); err != nil || saved != s {
+		log.Printf("state: kept %s: the copy in the state directory could not be confirmed (read back: %v)", legacy, err)
+		return s, true
+	}
+	if err := os.Remove(legacy); err != nil {
+		log.Printf("state: could not remove %s after moving it to the state directory: %v", legacy, err)
+		return s, true
+	}
+	_ = os.Remove(dir) // fails, harmlessly, unless the directory is now empty
+	log.Printf("state: moved %s to the state directory", legacy)
+	return s, true
 }

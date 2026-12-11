@@ -53,6 +53,12 @@ func (r *runRecord) fail(msg string) {
 	r.state.Error = truncateUTF8(msg, maxStateError)
 }
 
+func (r *runRecord) setID(id string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.state.ID = id
+}
+
 func (r *runRecord) countPanic() {
 	r.mu.Lock()
 	defer r.mu.Unlock()

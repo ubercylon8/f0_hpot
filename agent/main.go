@@ -53,6 +53,10 @@ func main() {
 		}
 		host, _ := os.Hostname()
 		id, key, err := api.Enroll(*serverURL, *enrollToken, host, runtime.GOOS+"/"+runtime.GOARCH, version)
+		var refused *api.EnrollRefusedError
+		if errors.As(err, &refused) {
+			log.Fatalf("Enrollment refused: %s", refused.Message)
+		}
 		if err != nil {
 			log.Fatalf("enrollment failed: %v", err)
 		}
@@ -163,7 +167,7 @@ func runAgent(ctx context.Context, state config.State) {
 			log.Println("shutting down")
 			return
 		}
-		interval, specs, deployments, err := client.Heartbeat(pendingResults)
+		interval, specs, deployments, err := client.Heartbeat(pendingResults, toAPIStates(sensors.States()))
 		switch {
 		case err == nil:
 			// Results we just sent are acked by the server; clear them.
@@ -171,11 +175,7 @@ func runAgent(ctx context.Context, state config.State) {
 			if interval > 0 {
 				poll = time.Duration(interval) * time.Second
 			}
-			if !specsEqual(currentSpecs, specs) {
-				currentSpecs = specs
-				hostname, _ := os.Hostname()
-				sensors.StartAll(toSensors(specs, state.AgentID, hostname), report)
-			}
+			currentSpecs = syncSensors(currentSpecs, specs, state.AgentID, report)
 			// One-shot token deployments from the console: plant now,
 			// report outcomes on a later heartbeat.
 			if len(deployments) > 0 {
@@ -292,6 +292,30 @@ func releaseArtifactName() string {
 	return name
 }
 
+// syncSensors brings the running sensors in line with the delivered specs
+// and returns them as the new current set. A change of kind, enabled flag
+// or config restarts the sensors; a change of the console's ids alone only
+// renames the running records, because a restart would drop every open
+// honeypot session for nothing.
+func syncSensors(current, delivered []api.SensorSpec, agentID string, report sensors.Reporter) []api.SensorSpec {
+	hostname, _ := os.Hostname()
+	if specsEqual(current, delivered) {
+		sensors.UpdateIDs(toSensors(delivered, agentID, hostname))
+	} else {
+		sensors.StartAll(toSensors(delivered, agentID, hostname), report)
+	}
+	return delivered
+}
+
+// toAPIStates converts the sensors' states into their wire form.
+func toAPIStates(in []sensors.SensorState) []api.SensorState {
+	out := make([]api.SensorState, 0, len(in))
+	for _, s := range in {
+		out = append(out, api.SensorState{ID: s.ID, Kind: s.Kind, State: s.State, Error: s.Error, Panics: s.Panics})
+	}
+	return out
+}
+
 // toSensors converts server-delivered specs into runnable ones, injecting
 // the agent's own identity. These two keys are agent-supplied: they
 // overwrite any operator value of the same name, because a sensor must not
@@ -305,7 +329,7 @@ func toSensors(in []api.SensorSpec, agentID, hostname string) []sensors.SensorSp
 		}
 		cfg["agent_id"] = agentID
 		cfg["agent_hostname"] = hostname
-		out = append(out, sensors.SensorSpec{Kind: s.Kind, Enabled: s.Enabled, Config: cfg})
+		out = append(out, sensors.SensorSpec{ID: s.ID, Kind: s.Kind, Enabled: s.Enabled, Config: cfg})
 	}
 	return out
 }
@@ -314,7 +338,7 @@ func toSensors(in []api.SensorSpec, agentID, hostname string) []sensors.SensorSp
 // running. Config must be part of the comparison: a port/path/token_id edit
 // in the console changes neither kind nor enabled, and comparing only those
 // left the agent running the old config indefinitely while the console
-// showed the new one as deployed.
+// showed the new one as deployed. Ids are not compared: see syncSensors.
 func specsEqual(a, b []api.SensorSpec) bool {
 	if len(a) != len(b) {
 		return false

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -228,4 +229,48 @@ func currentRecord(t *testing.T, i int) *runRecord {
 		t.Fatalf("no record %d in the running generation", i)
 	}
 	return genRecords[i]
+}
+
+// UpdateIDs renames the running records without restarting anything:
+// position among the enabled specs decides which record gets which id.
+func TestUpdateIDsRenamesTheRunningRecordsInPlace(t *testing.T) {
+	var starts atomic.Int32
+	block := func(ctx context.Context, _ map[string]interface{}, _ Reporter) error {
+		starts.Add(1)
+		<-ctx.Done()
+		return nil
+	}
+	registerFunc(t, "test_ids_a", block)
+	registerFunc(t, "test_ids_b", block)
+	StartAll([]SensorSpec{
+		{ID: "a1", Kind: "test_ids_a", Enabled: true},
+		{ID: "off", Kind: "test_ids_a", Enabled: false},
+		{ID: "b1", Kind: "test_ids_b", Enabled: true},
+	}, func(Trigger) {})
+	waitFor(t, 2*time.Second, "both sensors started", func() bool { return starts.Load() == 2 })
+
+	UpdateIDs([]SensorSpec{
+		{ID: "a2", Kind: "test_ids_a", Enabled: true},
+		{ID: "off2", Kind: "test_ids_a", Enabled: false},
+		{ID: "b2", Kind: "test_ids_b", Enabled: true},
+	})
+	if got := States(); len(got) != 2 || got[0].ID != "a2" || got[1].ID != "b2" {
+		t.Fatalf("States() = %+v, want ids a2, b2", got)
+	}
+
+	// A list that does not line up with the running one changes nothing:
+	// a wrong id would put one sensor's state on another.
+	UpdateIDs([]SensorSpec{{ID: "a3", Kind: "test_ids_a", Enabled: true}})
+	UpdateIDs([]SensorSpec{
+		{ID: "b3", Kind: "test_ids_b", Enabled: true},
+		{ID: "a3", Kind: "test_ids_a", Enabled: true},
+	})
+	if got := States(); len(got) != 2 || got[0].ID != "a2" || got[1].ID != "b2" {
+		t.Fatalf("States() = %+v after mismatched lists, want ids a2, b2 kept", got)
+	}
+
+	time.Sleep(20 * time.Millisecond)
+	if n := starts.Load(); n != 2 {
+		t.Fatalf("sensors started %d times; UpdateIDs must not restart them", n)
+	}
 }

@@ -4,6 +4,7 @@
 package api
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -40,5 +41,41 @@ func TestEnrollReturnsIdentity(t *testing.T) {
 	id, key, err := Enroll(srv.URL, "enroll-token", "host", "linux", "test")
 	if err != nil || id != "a1" || key != "k1" {
 		t.Fatalf("id=%q key=%q err=%v", id, key, err)
+	}
+}
+
+// A console that refuses enrollment (the hostname is already enrolled and
+// re-enrollment is not open) says why; the operator must see that text.
+func TestEnrollRefusedCarriesTheConsolesMessage(t *testing.T) {
+	const msg = "host-a is already enrolled; allow re-enrollment in the console first"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("content-type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(`{"error":"hostname_enrolled","message":"` + msg + `"}`))
+	}))
+	defer srv.Close()
+
+	_, _, err := Enroll(srv.URL, "enroll-token", "host-a", "linux", "test")
+	var refused *EnrollRefusedError
+	if !errors.As(err, &refused) {
+		t.Fatalf("want an EnrollRefusedError, got %v", err)
+	}
+	if refused.Message != msg {
+		t.Fatalf("Message = %q, want %q", refused.Message, msg)
+	}
+}
+
+// Any other failure is not a refusal.
+func TestEnrollFailureIsNotARefusal(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"message":"invalid enrollment token"}`))
+	}))
+	defer srv.Close()
+
+	_, _, err := Enroll(srv.URL, "enroll-token", "host-a", "linux", "test")
+	var refused *EnrollRefusedError
+	if err == nil || errors.As(err, &refused) {
+		t.Fatalf("want a plain error, got %v", err)
 	}
 }

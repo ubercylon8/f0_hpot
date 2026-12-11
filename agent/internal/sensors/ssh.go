@@ -85,26 +85,6 @@ func serveSSH(ctx context.Context, ln net.Listener, tokenID, banner string, repo
 		}
 	}
 
-	passwordHandler := func(ctx glssh.Context, password string) bool {
-		detail := map[string]interface{}{
-			"event":          "credential_attempt",
-			"user":           ctx.User(),
-			"password":       password,
-			"source_ip":      addrIP(ctx.RemoteAddr()),
-			"auth":           "password",
-			"client_version": ctx.ClientVersion(),
-		}
-		log.Printf("[ssh] cred attempt user=%q pass=%q from %s", ctx.User(), password, ctx.RemoteAddr())
-		report(Trigger{
-			Sensor:   "ssh",
-			TokenID:  tokenID,
-			Severity: "high",
-			Detail:   detail,
-			SeenAt:   time.Now().UTC(),
-		})
-		return true // accept everyone; this IS the honeypot
-	}
-
 	server := &glssh.Server{
 		Handler: func(session glssh.Session) {
 			guardSSH(ctx, session.Context(), func() { reporter(session) })
@@ -112,7 +92,10 @@ func serveSSH(ctx context.Context, ln net.Listener, tokenID, banner string, repo
 		Version: banner,
 		PasswordHandler: func(sctx glssh.Context, password string) bool {
 			accepted := false
-			guardSSH(ctx, sctx, func() { accepted = passwordHandler(sctx, password) })
+			guardSSH(ctx, sctx, func() {
+				recordSSHPassword(sctx.User(), password, sctx.RemoteAddr(), sctx.ClientVersion(), tokenID, report)
+				accepted = true // accept everyone; this IS the honeypot
+			})
 			return accepted
 		},
 		ConnCallback: func(sctx glssh.Context, conn net.Conn) net.Conn {
@@ -133,4 +116,27 @@ func serveSSH(ctx context.Context, ln net.Listener, tokenID, banner string, repo
 		return nil
 	}
 	return err
+}
+
+// recordSSHPassword reports one password attempt. The trigger carries the
+// password: the console seals it and shows it only to those allowed to
+// reveal it. The agent's own log, a plain file on this host, gets its
+// length only.
+func recordSSHPassword(user, password string, remote net.Addr, clientVersion, tokenID string, report Reporter) {
+	detail := map[string]interface{}{
+		"event":          "credential_attempt",
+		"user":           user,
+		"password":       password,
+		"source_ip":      addrIP(remote),
+		"auth":           "password",
+		"client_version": clientVersion,
+	}
+	log.Printf("[ssh] cred attempt user=%q pass_len=%d from %s", user, len(password), remote)
+	report(Trigger{
+		Sensor:   "ssh",
+		TokenID:  tokenID,
+		Severity: "high",
+		Detail:   detail,
+		SeenAt:   time.Now().UTC(),
+	})
 }
