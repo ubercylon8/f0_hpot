@@ -71,8 +71,9 @@ export const emailSender: AlertSender = {
       const reason = err instanceof Error ? err.message : String(err);
       throw new SendError(`email delivery failed: ${scrubbedReply(reason, "", smtpCredentials(config))}`, undefined, err);
     } finally {
+      // Ends the connection however the send ended; the transport holds
+      // no pool to close.
       guard.dispose();
-      transport.close();
     }
   },
 };
