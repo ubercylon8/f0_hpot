@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { tokenIdSchema } from "./token.js";
 
 export const agentStatusSchema = z.enum([
   "online",
@@ -90,3 +91,125 @@ export const MAX_AGENT_SENSORS = 64;
 
 export const heartbeatSensorsSchema = z.array(sensorStateSchema).max(MAX_AGENT_SENSORS);
 export type HeartbeatSensors = z.infer<typeof heartbeatSensorsSchema>;
+
+/**
+ * Bounds on the files an SMB share or an SSH shell serves. The agent
+ * enforces the same numbers (agent/internal/sensors/decoyfs.go).
+ */
+export const DECOY_FILE_LIMITS = {
+  maxFiles: 16,
+  maxInlineBytes: 8192,
+  maxNameLength: 64,
+  maxArtifactBytes: 262144,
+} as const;
+
+/** Lowercases ASCII letters only, the way an SMB server compares names. */
+const asciiFold = (s: string) => s.replace(/[A-Z]/g, (c) => c.toLowerCase());
+
+/**
+ * A name both an SMB client and a shell can show: printable ASCII, none of
+ * the characters Windows refuses in a file name, not `.` or `..`, and no
+ * leading or trailing space or trailing dot (Windows strips them).
+ */
+export const decoyFileNameSchema = z
+  .string()
+  .regex(
+    new RegExp(`^[\\x20-\\x7e]{1,${DECOY_FILE_LIMITS.maxNameLength}}$`),
+    "1 to 64 printable ASCII characters",
+  )
+  .refine((s) => !/[\\/:*?"<>|]/.test(s), 'none of \\ / : * ? " < > |')
+  .refine((s) => !s.startsWith(" ") && !s.endsWith(" "), "no leading or trailing space")
+  .refine((s) => !s.endsWith("."), "no trailing dot, which also refuses . and ..");
+export type DecoyFileName = z.infer<typeof decoyFileNameSchema>;
+
+// The package compiles against ES2022 alone; every runtime it runs in (Node,
+// the console's browser) has TextEncoder.
+declare const TextEncoder: new () => { encode(input: string): Uint8Array };
+const utf8Length = (s: string) => new TextEncoder().encode(s).length;
+
+/**
+ * An RFC 3339 time, seconds included: zod alone also takes `T05:06Z`, which
+ * the agent's parser (Go's time.RFC3339) refuses.
+ */
+const decoyTimeSchema = z
+  .string()
+  .datetime({ offset: true })
+  .regex(/T\d{2}:\d{2}:\d{2}/, "seconds included");
+
+const inlineTextSchema = z
+  .string()
+  .refine((s) => utf8Length(s) <= DECOY_FILE_LIMITS.maxInlineBytes, "at most 8192 bytes of UTF-8");
+
+/**
+ * One configured decoy file: inline text, or the file of a token. Its size
+ * is its content's length; nothing else may claim one.
+ */
+export const decoyFileSchema = z.union([
+  z.strictObject({
+    name: decoyFileNameSchema,
+    text: inlineTextSchema,
+    modified: decoyTimeSchema.optional(),
+  }),
+  z.strictObject({
+    name: decoyFileNameSchema,
+    token_id: tokenIdSchema,
+    modified: decoyTimeSchema.optional(),
+  }),
+]);
+export type DecoyFile = z.infer<typeof decoyFileSchema>;
+
+/** At most 16 files, no two names equal when ASCII case is ignored. */
+export const decoyFilesSchema = z
+  .array(decoyFileSchema)
+  .max(DECOY_FILE_LIMITS.maxFiles)
+  .refine(
+    (files) => new Set(files.map((f) => asciiFold(f.name))).size === files.length,
+    "two files share a name, ignoring case",
+  );
+export type DecoyFiles = z.infer<typeof decoyFilesSchema>;
+
+/** Bytes a standard, padded base64 string decodes to. */
+const base64DecodedLength = (s: string) =>
+  (s.length / 4) * 3 - (s.endsWith("==") ? 2 : s.endsWith("=") ? 1 : 0);
+
+/**
+ * A decoy file as the agent receives it: a token's file is rendered to its
+ * bytes (`data`) and names the token it belongs to (`artifact_of`).
+ */
+export const deliveredDecoyFileSchema = z
+  .strictObject({
+    name: decoyFileNameSchema,
+    modified: decoyTimeSchema,
+    text: inlineTextSchema.optional(),
+    data: z
+      .base64()
+      .refine(
+        (s) => base64DecodedLength(s) <= DECOY_FILE_LIMITS.maxArtifactBytes,
+        "at most 262144 bytes decoded",
+      )
+      .optional(),
+    artifact_of: z.string().max(64).optional(),
+  })
+  .refine((f) => (f.text === undefined) !== (f.data === undefined), "exactly one of text and data");
+export type DeliveredDecoyFile = z.infer<typeof deliveredDecoyFileSchema>;
+
+/** An SMB share name: no `$` (administrative shares), no spaces. */
+export const smbShareNameSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/);
+export type SmbShareName = z.infer<typeof smbShareNameSchema>;
+
+/** A banner a sensor sends: one line of printable ASCII. */
+export const sensorBannerSchema = z.string().regex(/^[\x20-\x7e]{1,200}$/);
+export type SensorBanner = z.infer<typeof sensorBannerSchema>;
+
+/**
+ * The keys of a sensor's config this package knows the shape of. Other keys
+ * pass through untouched.
+ */
+export const sensorConfigSchema = z
+  .object({
+    banner: sensorBannerSchema.optional(),
+    share: smbShareNameSchema.optional(),
+    files: decoyFilesSchema.optional(),
+  })
+  .passthrough();
+export type SensorConfig = z.infer<typeof sensorConfigSchema>;

@@ -1,0 +1,128 @@
+/*
+ * Copyright 2026 The f0_hpot Authors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+import { describe, it, expect } from "vitest";
+import {
+  DECOY_FILE_LIMITS,
+  decoyFilesSchema,
+  deliveredDecoyFileSchema,
+  sensorBannerSchema,
+  sensorConfigSchema,
+  smbShareNameSchema,
+} from "./index.js";
+
+const ok = (v: unknown) => decoyFilesSchema.safeParse(v).success;
+const file = (name: string) => ({ name, text: "x" });
+
+describe("decoy files", () => {
+  it("has the limits the agent enforces", () => {
+    expect(DECOY_FILE_LIMITS).toEqual({
+      maxFiles: 16,
+      maxInlineBytes: 8192,
+      maxNameLength: 64,
+      maxArtifactBytes: 262144,
+    });
+  });
+
+  it("takes 16 files and refuses 17", () => {
+    expect(ok(Array.from({ length: 16 }, (_, i) => file(`f${i}.txt`)))).toBe(true);
+    expect(ok(Array.from({ length: 17 }, (_, i) => file(`f${i}.txt`)))).toBe(false);
+  });
+
+  it("counts inline text in UTF-8 bytes: 8192 pass, 8193 do not", () => {
+    expect(ok([{ name: "a.txt", text: "é".repeat(4096) }])).toBe(true);
+    expect(ok([{ name: "a.txt", text: "é".repeat(4096) + "a" }])).toBe(false);
+  });
+
+  it("wants exactly one of text and token_id, and no other key", () => {
+    expect(ok([{ name: "a.txt", text: "x" }])).toBe(true);
+    expect(ok([{ name: "a.docx", token_id: "abc23456" }])).toBe(true);
+    expect(ok([{ name: "a.txt", text: "x", modified: "2025-03-04T05:06:07Z" }])).toBe(true);
+    expect(ok([{ name: "a.txt", text: "x", token_id: "abc23456" }])).toBe(false);
+    expect(ok([{ name: "a.txt" }])).toBe(false);
+    expect(ok([{ name: "a.txt", text: "x", size: 5 }])).toBe(false);
+    expect(ok([{ name: "a.docx", token_id: "ABC" }])).toBe(false);
+    expect(ok([{ name: "a.txt", text: "x", modified: "yesterday" }])).toBe(false);
+    expect(ok([{ name: "a.txt", text: "x", modified: "2025-03-04T05:06:07.5+02:00" }])).toBe(true);
+    expect(ok([{ name: "a.txt", text: "x", modified: "2025-03-04T05:06Z" }])).toBe(false);
+  });
+
+  it("refuses names an SMB client or a shell could not show", () => {
+    for (const name of [
+      "",
+      ".",
+      "..",
+      "a/b",
+      "a\\b",
+      "c:x",
+      "a*",
+      "a?",
+      " a",
+      "a ",
+      "a.",
+      "é.txt",
+      "a\u0000b",
+      "n".repeat(65),
+    ])
+      expect(ok([file(name)]), JSON.stringify(name)).toBe(false);
+    expect(ok([file("Q3 forecast (final).docx")])).toBe(true);
+    expect(ok([file("n".repeat(64))])).toBe(true);
+  });
+
+  it("refuses two names that differ only in case", () =>
+    expect(ok([file("Notes.txt"), file("notes.TXT")])).toBe(false));
+});
+
+describe("delivered decoy files", () => {
+  const ok = (v: unknown) => deliveredDecoyFileSchema.safeParse(v).success;
+  const modified = "2025-03-04T05:06:07Z";
+
+  it("carries exactly one of text and data", () => {
+    expect(ok({ name: "a.txt", modified, text: "x" })).toBe(true);
+    expect(ok({ name: "a.docx", modified, data: "eA==", artifact_of: "abc23456" })).toBe(true);
+    expect(ok({ name: "a.txt", modified, text: "x", data: "eA==" })).toBe(false);
+    expect(ok({ name: "a.txt", modified })).toBe(false);
+    expect(ok({ name: "a.txt", text: "x" })).toBe(false);
+  });
+
+  it("wants data in standard base64, at most 256 KiB decoded", () => {
+    expect(ok({ name: "a.bin", modified, data: "not base64!" })).toBe(false);
+    // n zero bytes in base64: "AAAA" per three, then the padded remainder.
+    const zeros = (n: number) => "AAAA".repeat(Math.floor(n / 3)) + ["", "AA==", "AAA="][n % 3];
+    const max = zeros(DECOY_FILE_LIMITS.maxArtifactBytes);
+    const over = zeros(DECOY_FILE_LIMITS.maxArtifactBytes + 1);
+    expect(ok({ name: "a.bin", modified, data: zeros(3) + "=" })).toBe(false);
+    expect(ok({ name: "a.bin", modified, data: max })).toBe(true);
+    expect(ok({ name: "a.bin", modified, data: over })).toBe(false);
+  });
+});
+
+describe("sensor config", () => {
+  it("share names", () => {
+    for (const name of ["Finance", "IT_Backup-2", "a".repeat(32)])
+      expect(smbShareNameSchema.safeParse(name).success, name).toBe(true);
+    for (const name of ["", "IPC$", "a b", "-x", "a".repeat(33)])
+      expect(smbShareNameSchema.safeParse(name).success, name).toBe(false);
+  });
+
+  it("banner: 1 to 200 printable ASCII", () => {
+    for (const banner of ["SSH-2.0-OpenSSH_9.6", "a".repeat(200)])
+      expect(sensorBannerSchema.safeParse(banner).success, banner).toBe(true);
+    for (const banner of ["", "a".repeat(201), "a\r\nb", "é"])
+      expect(sensorBannerSchema.safeParse(banner).success, JSON.stringify(banner)).toBe(false);
+  });
+
+  it("sensorConfigSchema keeps keys it does not know", () =>
+    expect(sensorConfigSchema.parse({ port: 445, alert_on_get: true })).toEqual({
+      port: 445,
+      alert_on_get: true,
+    }));
+
+  it("sensorConfigSchema checks the keys it knows", () => {
+    expect(sensorConfigSchema.safeParse({ share: "Finance", files: [file("a.txt")] }).success).toBe(true);
+    expect(sensorConfigSchema.safeParse({ share: "IPC$" }).success).toBe(false);
+    expect(sensorConfigSchema.safeParse({ files: [file("a/b")] }).success).toBe(false);
+    expect(sensorConfigSchema.safeParse({ banner: "" }).success).toBe(false);
+  });
+});

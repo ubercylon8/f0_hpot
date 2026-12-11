@@ -5,6 +5,7 @@ package sensors
 
 import (
 	"encoding/binary"
+	"encoding/json"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -351,6 +352,37 @@ func FuzzRDPConn(f *testing.F) {
 		runToCompletion(t, func() {
 			handleRDPConn(newScriptConn(data), "tok", id, cert, discardTriggers)
 		})
+	})
+}
+
+func FuzzDecoyFiles(f *testing.F) {
+	quietLog(f)
+	f.Add([]byte(`{"agent_id":"a","files":[{"name":"notes.txt","text":"hello"},{"name":"doc.docx","data":"AQID","artifact_of":"tok","modified":"2025-01-02T03:04:05Z"}]}`))
+	f.Add([]byte(`{"files":[{"name":"NOTES.txt","text":"x"},{"name":"notes.TXT","text":"y"},{"name":"a/b","text":"z"},{"name":"both","text":"x","data":"eA=="}]}`))
+	f.Add([]byte(`{"files":"notes.txt"}`))
+	f.Add([]byte(`{"files":[1,2,null,{"name":5}]}`))
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		var cfg map[string]interface{}
+		if json.Unmarshal(data, &cfg) != nil {
+			return
+		}
+		var fs *DecoyFS
+		runToCompletion(t, func() { fs = ParseDecoyFiles(cfg) })
+		if fs.Len() > maxDecoyFiles || fs.Len() != len(fs.Files()) {
+			t.Fatalf("Len() = %d with %d files", fs.Len(), len(fs.Files()))
+		}
+		for _, file := range fs.Files() {
+			if !validDecoyName(file.Name) {
+				t.Fatalf("kept the name %q", file.Name)
+			}
+			if len(file.Data) > maxDecoyArtifact {
+				t.Fatalf("%s holds %d bytes", file.Name, len(file.Data))
+			}
+			if got, ok := fs.Lookup(file.Name); !ok || got.Name != file.Name {
+				t.Fatalf("Lookup(%q) = %q, %v", file.Name, got.Name, ok)
+			}
+		}
 	})
 }
 
