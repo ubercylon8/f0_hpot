@@ -3,10 +3,10 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * Helpers of deploy/install.mjs. Everything is pure (so it can be tested)
- * except writeEnvFile, the one function that touches the disk.
+ * except the writers at the end of the file, which touch the disk.
  */
 
-import { chmodSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import path from "node:path";
 
@@ -227,4 +227,89 @@ export function writeEnvFile(dir, text) {
     }
     throw err;
   }
+}
+
+// ------------------------------------------------- files the containers read
+// The services run as uid 1000. Every file they read is written with an
+// explicit mode, set after writing: the mode given to writeFileSync is
+// masked by the installer's umask (077 on a hardened host).
+
+const realIo = { writeFileSync, chmodSync, renameSync, unlinkSync };
+
+/** Host directories (under deploy/) that init-perms gives to uid 1000, and where it mounts them. */
+export const INIT_PERMS_DIRS = { "release-bin": "/own/release-bin", certs: "/own/certs" };
+
+export function notWritableMessage(file, code) {
+  const dir = path.dirname(file);
+  return (
+    `cannot write ${file} (${code}): after the first start ${dir} belongs to uid 1000, the services' user. ` +
+    `Run the installer as root (sudo node deploy/install.mjs), or give the directory back to your account ` +
+    `first (sudo chown -R "$(id -u)" ${dir}); the next start hands it to uid 1000 again.`
+  );
+}
+
+/**
+ * Write file with exactly `mode`: through a temporary file created 0600 in
+ * the same directory, set to `mode`, then renamed over the old one, so a key
+ * never sits in a looser file. When the directory refuses the write (EACCES
+ * or EPERM: it belongs to uid 1000 after the first start) the write goes to
+ * `fallback(file, data, mode)`; with none, the error names the file and says
+ * what to do. Returns "direct" or "fallback".
+ */
+export function placeFile(file, data, mode, { fallback = null, io = realIo } = {}) {
+  const tmp = path.join(path.dirname(file), `.${path.basename(file)}.${randomBytes(6).toString("hex")}.tmp`);
+  try {
+    io.writeFileSync(tmp, data, { flag: "wx", mode: 0o600 });
+    io.chmodSync(tmp, mode);
+    io.renameSync(tmp, file);
+    return "direct";
+  } catch (err) {
+    try {
+      io.unlinkSync(tmp);
+    } catch {
+      // the temporary file was never created
+    }
+    if (err?.code !== "EACCES" && err?.code !== "EPERM") throw err;
+    if (!fallback) throw new Error(notWritableMessage(file, err.code));
+    fallback(file, data, mode);
+    return "fallback";
+  }
+}
+
+/**
+ * The imported wildcard certificate (0644) and key (0600, whatever the mode
+ * of the file it was read from) in deploy/certs. Copied, never linked.
+ */
+export function placeTlsFiles(certsDir, certPath, keyPath, options = {}) {
+  placeFile(path.join(certsDir, "wildcard.crt"), readFileSync(certPath), 0o644, options);
+  placeFile(path.join(certsDir, "wildcard.key"), readFileSync(keyPath), 0o600, options);
+}
+
+/** Make a file 0644 or a directory 0755 unless all can already read (and search) it. */
+export function ensureReadableByAll(p, io = { statSync, chmodSync }) {
+  const st = io.statSync(p);
+  const wanted = st.isDirectory() ? 0o555 : 0o444;
+  if ((st.mode & wanted) === wanted) return false;
+  try {
+    io.chmodSync(p, st.isDirectory() ? 0o755 : 0o644);
+  } catch (err) {
+    throw new Error(`cannot make ${p} readable by the services (uid 1000): ${err.code ?? err.message}; run \`sudo chmod a+rX ${p}\``);
+  }
+  return true;
+}
+
+// Run as uid 1000 in the init-perms container: the data arrives on stdin and
+// never on a command line; the file is created 0600, set to its mode, then
+// renamed into place.
+export const PLACE_SCRIPT =
+  'set -eu; umask 077; t="$1/.$2.$$.tmp"; trap \'rm -f "$t"\' EXIT; cat >"$t"; chmod "$3" "$t"; mv -f "$t" "$1/$2"';
+
+/** `docker compose` arguments that write `file` (under deploy/) as uid 1000 through init-perms. */
+export function initPermsPlaceArgs(deployDir, file, mode) {
+  const target = INIT_PERMS_DIRS[path.relative(deployDir, path.dirname(file))];
+  if (!target) throw new Error(`${file} is not in a directory that init-perms mounts`);
+  return [
+    "run", "--rm", "--no-deps", "-T", "--user", "1000:1000", "--cap-drop", "ALL",
+    "--entrypoint", "/bin/sh", "init-perms", "-c", PLACE_SCRIPT, "place", target, path.basename(file), mode.toString(8),
+  ];
 }

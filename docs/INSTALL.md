@@ -197,13 +197,23 @@ meaning it imports only Node builtins, so it runs on a fresh clone with no
    confirms the API answers through the console proxy, the gateway serves
    HTTP on the public IP, and the gateway's DNS actually answers
    authoritatively for the token zone. Every service runs as uid 1000 and
-   holds no capabilities. A one-shot `init-perms` service runs first, gives
+   holds no capabilities; the gateway and Caddy bind ports 25, 53, 80 and
+   443 through the `net.ipv4.ip_unprivileged_port_start` sysctl the compose
+   file sets, which the host's kernel and Docker daemon must allow (see
+   `deploy/README.md`, "Unprivileged services", for the check and what the
+   failure looks like). A one-shot `init-perms` service runs first, gives
    the data volume, Caddy's volumes, `deploy/release-bin` and
    `deploy/certs` to uid 1000, and exits: `exited (0)` in
    `docker compose ps -a` is expected. On the first start after upgrading
    from a version that ran as root, this changes the owner of those
-   volumes and host directories to uid 1000 (see `deploy/README.md`,
-   "Unprivileged services").
+   volumes and host directories to uid 1000 for good; your own account then
+   needs `sudo` (or the installer, which writes through the `init-perms`
+   container) to change them. On a host where uid 1000 is another person's
+   account, that person can read an imported TLS private key and replace
+   the agent binaries: run on a host where uid 1000 is you or nobody, or use
+   the built-in certificate modes. Under userns-remap or rootless Docker the
+   host-side owner is a subordinate uid. Copy, never hard-link, files into
+   `deploy/certs`.
 7. **Done** — prints the console URL, the one-time admin token, and a
    ready-to-paste command to install your first agent.
 

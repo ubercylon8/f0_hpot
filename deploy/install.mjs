@@ -10,20 +10,31 @@
  * Flags:
  *   --dry-run       stop before `docker compose up` (writes .env + Caddyfile)
  */
-import { execFileSync, execFile, spawn } from "node:child_process";
+import { execFileSync, execFile, spawn, spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
   readFileSync,
   writeFileSync,
-  copyFileSync,
   createWriteStream,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { createInterface } from "node:readline";
 import { randomBytes } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { buildEnv, consoleBlock, writeEnvFile } from "./install-lib.mjs";
+import {
+  buildEnv,
+  consoleBlock,
+  ensureReadableByAll,
+  initPermsPlaceArgs,
+  placeFile,
+  placeTlsFiles,
+  writeEnvFile,
+} from "./install-lib.mjs";
 
 const DEPLOY_DIR = fileURLToPath(new URL(".", import.meta.url));
 const REPO_ROOT = path.resolve(DEPLOY_DIR, "..");
@@ -645,20 +656,25 @@ function renderCaddyfile() {
   let tokenBlock = "";
   if (answers.tlsMode === "import") {
     mkdirSync(path.join(DEPLOY_DIR, "certs"), { recursive: true });
-    copyFileSync(answers.certPath, path.join(DEPLOY_DIR, "certs", "wildcard.crt"));
-    copyFileSync(answers.keyPath, path.join(DEPLOY_DIR, "certs", "wildcard.key"));
+    // Key 0600 and certificate 0644, whatever the source files' modes; on a
+    // re-run deploy/certs belongs to uid 1000 and the write goes through it.
+    placeTlsFiles(path.join(DEPLOY_DIR, "certs"), answers.certPath, answers.keyPath, {
+      fallback: placeThroughInitPerms,
+    });
     tokenBlock = `{$TOKEN_DOMAIN}, *.{$TOKEN_DOMAIN} {\n\ttls /certs/wildcard.crt /certs/wildcard.key\n\treverse_proxy {$GATEWAY_ORIGIN}\n}`;
   } else if (answers.tlsMode === "on_demand") {
     tokenBlock = `{$TOKEN_DOMAIN}, *.{$TOKEN_DOMAIN} {\n\ttls {\n\t\ton_demand\n\t}\n\treverse_proxy {$GATEWAY_ORIGIN}\n}`;
   }
 
   const template = readFileSync(path.join(DEPLOY_DIR, "Caddyfile.template"), "utf8");
-  writeFileSync(
+  // 0644 whatever the umask: Caddy reads it as uid 1000.
+  placeFile(
     path.join(DEPLOY_DIR, "Caddyfile"),
     globalOpts +
       template
         .replaceAll("{{CONSOLE_BLOCK}}", consoleBlock(answers.consoleMode))
         .replaceAll("{{TOKEN_BLOCK}}", tokenBlock),
+    0o644,
   );
   sp.succeed(`Caddyfile rendered (console: ${answers.consoleMode}, tokens: ${answers.tlsMode})`);
 }
@@ -741,17 +757,35 @@ async function phaseDns() {
 
 async function phaseBuild() {
   phase(5, "Binaries & GeoIP");
-  mkdirSync(path.join(DEPLOY_DIR, "release-bin"), { recursive: true });
+  const releaseDir = path.join(DEPLOY_DIR, "release-bin");
+  mkdirSync(releaseDir, { recursive: true });
   mkdirSync(path.join(DEPLOY_DIR, "data"), { recursive: true });
+  ensureReadableByAll(path.join(DEPLOY_DIR, "data")); // mounted read-only for the API (uid 1000)
 
   if (answers.buildBinaries) {
+    // Built in a directory of our own, then placed: after the first start
+    // deploy/release-bin belongs to uid 1000, and the write goes through it.
+    const out = mkdtempSync(path.join(tmpdir(), "f0-release-"));
     try {
       await runTask("cross-compiling 5 agent platforms (go build)", "make", [
-        "-C", path.join(REPO_ROOT, "agent"), "release",
-        `OUT=${path.join(DEPLOY_DIR, "release-bin")}`,
+        "-C", path.join(REPO_ROOT, "agent"), "release", `OUT=${out}`,
       ]);
-    } catch {
-      info("binary build failed — see install.log; place binaries into deploy/release-bin manually");
+      const sp = spinner(`placing agent binaries in ${releaseDir}`);
+      const names = readdirSync(out).filter((n) => n.startsWith("f0-deception-agent-"));
+      for (const name of names) {
+        placeFile(path.join(releaseDir, name), readFileSync(path.join(out, name)), 0o755, {
+          fallback: placeThroughInitPerms,
+        });
+      }
+      sp.succeed(`${names.length} agent binaries placed in ${releaseDir}`);
+    } catch (err) {
+      info(
+        err.message.startsWith("cannot write")
+          ? err.message
+          : `binary build failed (make -C agent release, see ${LOG_PATH}); place binaries into ${releaseDir} yourself (make -C agent release OUT=<dir>, then copy them there).`,
+      );
+    } finally {
+      rmSync(out, { recursive: true, force: true });
     }
   } else {
     info("skipping binary build — place release binaries into deploy/release-bin yourself (make -C agent release).");
@@ -762,19 +796,49 @@ async function phaseBuild() {
     await downloadWithProgress(url, path.join(DEPLOY_DIR, "data", "dbip-city-lite.mmdb.gz"), "geoip db");
     const sp = spinner("decompressing geoip db");
     run("gunzip", ["-f", path.join(DEPLOY_DIR, "data", "dbip-city-lite.mmdb.gz")]);
+    ensureReadableByAll(path.join(DEPLOY_DIR, "data", "dbip-city-lite.mmdb")); // read by uid 1000
     sp.succeed("geoip database ready (DB-IP city-lite)");
   } else if (answers.geoip) {
+    ensureReadableByAll(path.join(DEPLOY_DIR, "data", "dbip-city-lite.mmdb"));
     info("geoip database already present, keeping it.");
   }
 }
 
+function composeArgs(args) {
+  return ["compose", "-f", path.join(DEPLOY_DIR, "docker-compose.yml"), "--env-file", ENV_PATH, ...args];
+}
+
 function compose(args, label) {
-  const composeArgs = [
-    "compose", "-f", path.join(DEPLOY_DIR, "docker-compose.yml"), "--env-file", ENV_PATH, ...args,
-  ];
   return dockerSudo
-    ? runTask(label, "sudo", ["docker", ...composeArgs])
-    : runTask(label, "docker", composeArgs);
+    ? runTask(label, "sudo", ["docker", ...composeArgs(args)])
+    : runTask(label, "docker", composeArgs(args));
+}
+
+/** The docker command as this run invokes it, for messages. */
+const dockerCommand = () => `${dockerSudo ? "sudo " : ""}docker`;
+
+/**
+ * Fallback of placeFile for deploy/certs and deploy/release-bin once they
+ * belong to uid 1000: the init-perms container, run as uid 1000 with no
+ * capability, writes the file from stdin into the directory it mounts.
+ * Works for anyone who can run docker (this run's way, with or without
+ * sudo); the data never appears on a command line.
+ */
+function placeThroughInitPerms(file, data, mode) {
+  const args = composeArgs(initPermsPlaceArgs(DEPLOY_DIR, file, mode));
+  log(`writing ${file} (mode ${mode.toString(8)}) through init-perms as uid 1000`);
+  const r = dockerSudo
+    ? spawnSync("sudo", ["docker", ...args], { input: data, stdio: ["pipe", "pipe", "pipe"] })
+    : spawnSync("docker", args, { input: data, stdio: ["pipe", "pipe", "pipe"] });
+  const stderr = `${r.stderr ?? ""}`.trim();
+  if (stderr) log(stderr);
+  if (r.status !== 0) {
+    throw new Error(
+      `cannot write ${file}: ${path.dirname(file)} belongs to uid 1000, and writing it through the init-perms ` +
+        `container failed (${dockerCommand()} compose … run init-perms, ${r.error ? r.error.message : `exit ${r.status}`}` +
+        `${stderr ? `: ${stderr.split("\n").at(-1)}` : ""}). Run the installer as root (sudo node deploy/install.mjs).`,
+    );
+  }
 }
 
 async function phaseDeploy() {
@@ -788,7 +852,7 @@ async function phaseDeploy() {
   try {
     await compose(["up", "-d", "--build"], "docker compose up -d --build");
   } catch (err) {
-    info("if init-perms failed, `docker compose -f deploy/docker-compose.yml logs init-perms` says what it could not hand over.");
+    info(`if init-perms failed, \`${dockerCommand()} compose -f deploy/docker-compose.yml logs init-perms\` says what it could not hand over.`);
     throw err;
   }
 

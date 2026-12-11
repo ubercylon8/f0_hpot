@@ -143,23 +143,64 @@ are `up -d --build` again.
 
 Every service runs as uid and gid 1000 (the user each image declares) and
 holds no capability, not even in its bounding set, with `no-new-privileges`
-set. The gateway and Caddy bind their low ports (80, 53, 443) through the
-`net.ipv4.ip_unprivileged_port_start` sysctl of their own network namespace.
+set.
 
-A one-shot service, `init-perms`, runs before the api and console: it gives
+**Low ports.** The gateway (80, 53 and the SMTP port, 25 if you chose it) and
+Caddy (443) bind their ports as uid 1000 because the compose file sets
+`net.ipv4.ip_unprivileged_port_start=0` in their own network namespace. That
+needs a daemon that allows `net.*` sysctls in a container's network
+namespace (Docker's `docker run` reference: they are namespaced, and not
+allowed with `--network=host`; Docker Engine 20.10.0 added such a default
+for unprivileged ports) and a kernel that has the setting: check that
+`/proc/sys/net/ipv4/ip_unprivileged_port_start` exists on the host. Without
+it the containers do not start, and `up` reports
+`OCI runtime create failed: … open sysctl net.ipv4.ip_unprivileged_port_start file: … No such file or directory`
+(or `… not allowed in host network namespace` under host networking). A
+service that came up without the setting would log
+`listen EACCES: permission denied 0.0.0.0:80`. Under rootless Docker the host
+side of a published port below 1024 also needs, per Docker's rootless
+documentation, `CAP_NET_BIND_SERVICE` on `rootlesskit` or
+`net.ipv4.ip_unprivileged_port_start=0` on the host itself.
+
+**init-perms.** A one-shot service runs before the api and console: it gives
 the api's data volume, `deploy/release-bin`, `deploy/certs` and Caddy's data
 and config volumes to uid 1000, then exits. It runs as root with `CHOWN` and
-`DAC_READ_SEARCH` only, no network and a read-only root file system; it never
-follows a symbolic link, changes only what is not 1000's yet, and on every
-start after the first finds nothing to change. `docker compose ps -a` shows
-it as `exited (0)`: that is expected. If it cannot hand something over it
-exits non-zero, the api and console do not start, and
+`DAC_READ_SEARCH` only, no network and a read-only root file system, changes
+only what is not 1000's yet, and on every start after the first finds
+nothing to change. It never descends through a symbolic link, changes a link
+itself rather than its target, and stops if a directory on the way to an
+entry was replaced (by a link or anything else) after it was listed; a
+replacement in the instant between that check and the change is not caught,
+and could only give something it mounts to uid 1000. `docker compose ps -a`
+shows it as `exited (0)`: that is expected. If it cannot hand something over
+it exits non-zero, the api and console do not start, and
 `docker compose -f deploy/docker-compose.yml logs init-perms` names the path.
 
 **Upgrading from a version that ran as root:** the first start after the
 upgrade changes the owner of the data volume, Caddy's volumes,
-`deploy/release-bin` and `deploy/certs` on the host to uid 1000. Files put
-into those directories as root later are handed over at the next `up`.
+`deploy/release-bin` and `deploy/certs` on the host to uid 1000, and they stay
+so. Your own account (unless it is uid 1000) can then no longer write to
+those directories: change them with `sudo`, or let the installer do it. A
+re-run of the installer places the imported certificate and key and the
+agent binaries through the `init-perms` container, running as uid 1000 with
+no capability, with the same `docker` (or `sudo docker`) it uses for
+everything else. Files put into those directories as root are handed over at
+the next `up`.
+
+**Security notes:**
+
+- Whoever has uid 1000 on the host owns `deploy/certs` and
+  `deploy/release-bin`: they can read an imported TLS private key and replace
+  the agent binaries the console serves. Run the deployment on a host where
+  uid 1000 is the operator or nobody, or use the built-in certificate modes
+  (`http` or on-demand TLS) instead of importing a key.
+- The imported key is written 0600 and the certificate 0644, whatever the
+  modes of the files you pointed the installer at.
+- Copy files into `deploy/certs`, never hard-link them: a hard link is the
+  same file, and the next start would give the original to uid 1000 too.
+- Under userns-remap or a rootless daemon, uid 1000 in the containers is a
+  subordinate uid on the host: the host-side owner of those directories and
+  volumes is that uid, not 1000.
 
 ## Operations
 

@@ -6,7 +6,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync, chmodSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -19,6 +19,12 @@ import {
   consoleBlock,
   parseEnv,
   resolveSecrets,
+  INIT_PERMS_DIRS,
+  PLACE_SCRIPT,
+  ensureReadableByAll,
+  initPermsPlaceArgs,
+  placeFile,
+  placeTlsFiles,
 } from "./install-lib.mjs";
 
 const DEPLOY = path.dirname(fileURLToPath(import.meta.url));
@@ -174,6 +180,23 @@ test("every service drops all capabilities and forbids new privileges; only init
   for (const name of ["api", "console"]) {
     assert.equal(services[name].depends_on?.["init-perms"]?.condition, "service_completed_successfully", name);
   }
+  // Exactly these mounts, so a Docker socket, the .env or all of deploy/ cannot be added unnoticed.
+  assert.deepEqual(
+    init.volumes.map((v) => [v.type, v.source, v.target, v.read_only ?? false]),
+    [
+      ["volume", "api-data", "/own/api-data", false],
+      ["bind", path.join(DEPLOY, "release-bin"), "/own/release-bin", false],
+      ["bind", path.join(DEPLOY, "certs"), "/own/certs", false],
+      ["volume", "caddy-data", "/own/caddy-data", false],
+      ["volume", "caddy-config", "/own/caddy-config", false],
+    ],
+  );
+  // Every mount is handed over and nothing else is named.
+  assert.deepEqual([...init.command].sort(), init.volumes.map((v) => v.target).sort());
+  // The installer's fallback writes into the same host directories at the same places.
+  for (const [dir, target] of Object.entries(INIT_PERMS_DIRS)) {
+    assert.ok(init.volumes.some((v) => v.source === path.join(DEPLOY, dir) && v.target === target), dir);
+  }
   // Every writable mount of a service is handed over by init-perms first.
   const handed = new Set(init.volumes.map((v) => v.source));
   for (const name of ["api", "console"]) {
@@ -181,6 +204,120 @@ test("every service drops all capabilities and forbids new privileges; only init
       if (!v.read_only && v.type !== "tmpfs") assert.ok(handed.has(v.source), `${name}: ${v.source}`);
     }
   }
+});
+
+// ------------------------------------------- files the containers read
+const withUmask = (mask, fn) => {
+  const old = process.umask(mask);
+  try {
+    return fn();
+  } finally {
+    process.umask(old);
+  }
+};
+const modeOf = (p) => statSync(p).mode & 0o777;
+const ioError = (code) => Object.assign(new Error(code), { code });
+
+test("files the containers read get their exact mode under umask 077", () => {
+  withUmask(0o077, () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "place-"));
+    assert.equal(placeFile(path.join(dir, "Caddyfile"), "x", 0o644), "direct");
+    placeFile(path.join(dir, "f0-deception-agent-linux-amd64"), "bin", 0o755);
+    placeFile(path.join(dir, "wildcard.key"), "k", 0o600);
+    assert.equal(modeOf(path.join(dir, "Caddyfile")), 0o644);
+    assert.equal(modeOf(path.join(dir, "f0-deception-agent-linux-amd64")), 0o755);
+    assert.equal(modeOf(path.join(dir, "wildcard.key")), 0o600);
+    placeFile(path.join(dir, "Caddyfile"), "y", 0o644); // replaces
+    assert.equal(readFileSync(path.join(dir, "Caddyfile"), "utf8"), "y");
+    assert.deepEqual(readdirSync(dir).sort(), ["Caddyfile", "f0-deception-agent-linux-amd64", "wildcard.key"]);
+
+    const data = path.join(dir, "data");
+    mkdirSync(data); // 0700 under this umask
+    writeFileSync(path.join(data, "db.mmdb"), "m"); // 0600
+    assert.equal(ensureReadableByAll(data), true);
+    assert.equal(ensureReadableByAll(path.join(data, "db.mmdb")), true);
+    assert.equal(modeOf(data), 0o755);
+    assert.equal(modeOf(path.join(data, "db.mmdb")), 0o644);
+    assert.equal(ensureReadableByAll(data), false); // already readable: left alone
+  });
+});
+
+test("the imported key is 0600 and the certificate 0644, whatever the source modes", () => {
+  withUmask(0o077, () => {
+    const src = mkdtempSync(path.join(tmpdir(), "src-"));
+    const certs = mkdtempSync(path.join(tmpdir(), "certs-"));
+    const keyText = `not a key ${random(8)}`;
+    writeFileSync(path.join(src, "k.pem"), keyText);
+    chmodSync(path.join(src, "k.pem"), 0o644);
+    writeFileSync(path.join(src, "c.pem"), "certificate");
+    chmodSync(path.join(src, "c.pem"), 0o600);
+    placeTlsFiles(certs, path.join(src, "c.pem"), path.join(src, "k.pem"));
+    assert.equal(modeOf(path.join(certs, "wildcard.key")), 0o600);
+    assert.equal(modeOf(path.join(certs, "wildcard.crt")), 0o644);
+    assert.equal(readFileSync(path.join(certs, "wildcard.key"), "utf8"), keyText);
+  });
+});
+
+test("a refused write goes to the fallback (EACCES and EPERM, at any step)", () => {
+  for (const [code, step] of [["EACCES", "writeFileSync"], ["EPERM", "writeFileSync"], ["EACCES", "renameSync"], ["EPERM", "chmodSync"]]) {
+    const calls = [];
+    const unlinked = [];
+    const io = {
+      writeFileSync: () => { if (step === "writeFileSync") throw ioError(code); },
+      chmodSync: () => { if (step === "chmodSync") throw ioError(code); },
+      renameSync: () => { if (step === "renameSync") throw ioError(code); },
+      unlinkSync: (p) => unlinked.push(p),
+    };
+    const r = placeFile("/srv/deploy/certs/wildcard.key", "k", 0o600, { io, fallback: (...a) => calls.push(a) });
+    assert.equal(r, "fallback", `${code} ${step}`);
+    assert.deepEqual(calls, [["/srv/deploy/certs/wildcard.key", "k", 0o600]]);
+    assert.equal(unlinked.length, 1); // the temporary file is never left behind
+  }
+});
+
+test("with no fallback a refused write names the file and says what to do", () => {
+  const io = { writeFileSync: () => { throw ioError("EACCES"); }, chmodSync() {}, renameSync() {}, unlinkSync() {} };
+  assert.throws(
+    () => placeFile("/srv/deploy/release-bin/f0-deception-agent-linux-amd64", "b", 0o755, { io }),
+    (e) => e.message.includes("/srv/deploy/release-bin/f0-deception-agent-linux-amd64") && e.message.includes("uid 1000") && /sudo/.test(e.message),
+  );
+});
+
+test("a real directory that refuses the write uses the fallback", { skip: process.getuid?.() === 0 && "root writes anywhere" }, () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "ro-"));
+  chmodSync(dir, 0o500);
+  const calls = [];
+  try {
+    assert.equal(placeFile(path.join(dir, "wildcard.key"), "k", 0o600, { fallback: (f) => calls.push(f) }), "fallback");
+    assert.deepEqual(calls, [path.join(dir, "wildcard.key")]);
+    assert.throws(() => placeFile(path.join(dir, "wildcard.key"), "k", 0o600), /cannot write .*wildcard\.key \(EACCES\)/);
+  } finally {
+    chmodSync(dir, 0o700);
+  }
+});
+
+test("other write errors are not mistaken for ownership", () => {
+  const io = { writeFileSync: () => { throw ioError("ENOSPC"); }, chmodSync() {}, renameSync() {}, unlinkSync() {} };
+  let called = false;
+  assert.throws(() => placeFile("/x/certs/a", "a", 0o644, { io, fallback: () => { called = true; } }), /ENOSPC/);
+  assert.equal(called, false);
+});
+
+test("the fallback runs init-perms as uid 1000 with the data on stdin only", () => {
+  const args = initPermsPlaceArgs("/srv/deploy", "/srv/deploy/certs/wildcard.key", 0o600);
+  assert.deepEqual(args.slice(0, 10), ["run", "--rm", "--no-deps", "-T", "--user", "1000:1000", "--cap-drop", "ALL", "--entrypoint", "/bin/sh"]);
+  assert.deepEqual(args.slice(-4), ["place", "/own/certs", "wildcard.key", "600"]);
+  assert.throws(() => initPermsPlaceArgs("/srv/deploy", "/srv/deploy/.env", 0o600), /not in a directory that init-perms mounts/);
+  // The script itself, run by this host's sh: content from stdin, exact mode, nothing else left.
+  withUmask(0o022, () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "script-"));
+    const body = `not a key ${random(8)}`;
+    const r = spawnSync("sh", ["-c", PLACE_SCRIPT, "place", dir, "wildcard.key", "600"], { input: body });
+    assert.equal(r.status, 0, `${r.stderr}`);
+    assert.equal(readFileSync(path.join(dir, "wildcard.key"), "utf8"), body);
+    assert.equal(modeOf(path.join(dir, "wildcard.key")), 0o600);
+    assert.deepEqual(readdirSync(dir), ["wildcard.key"]);
+  });
 });
 
 test("the final stage of every service image runs as a non-root user", () => {

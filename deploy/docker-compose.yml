@@ -32,8 +32,15 @@ services:
   # (and the imported certificates Caddy reads) to uid 1000, then exits 0.
   # Needed once after an upgrade from images that ran as root; on every
   # later start it finds nothing to change. Root, but with CHOWN and
-  # DAC_READ_SEARCH only (to list directories already closed to root), no
-  # network, a read-only root file system, and the API image it reuses.
+  # DAC_READ_SEARCH only, no network, a read-only root file system, and the
+  # API image it reuses.
+  # DAC_READ_SEARCH lets it list directories already closed to root (Caddy's
+  # are 0700); it also lets root read any file, and under Docker's default
+  # seccomp profile it permits open_by_handle_at, the call known for opening
+  # host files from inside a container. Acceptable here: the command is the
+  # image's fixed script, it reads no file contents, the names it lists are
+  # passed to chown and never to an interpreter, there is no network to take
+  # anything out, and it exits before the services start.
   init-perms:
     build:
       context: ..
