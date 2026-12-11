@@ -541,6 +541,21 @@ into the protected directory and read it back, it deletes the old copy.
 | Clean shutdown | On `SIGTERM` or `SIGINT` the API stops accepting requests, lets those in flight finish for up to 10 seconds, stops the delivery worker, checkpoints and closes the database and exits 0; after 10 seconds it exits regardless. The gateway flushes its queue for up to 5 seconds and closes its listeners |
 | Proxy headers are believed only from the proxy | `X-Forwarded-For`, `-Proto` and `-Host` are read only when the TCP peer is in `F0_TRUSTED_PROXIES`; the compose file sets it to Caddy's fixed address alone |
 
+The Semgrep rules are a syntactic guard, not a sandbox: a module name the
+code computes at run time, the gateway's third-party dependencies, and the
+workspace packages it imports (`packages/shared`, `packages/tokens-core`)
+are not covered and remain a reviewer's obligation.
+
+`.semgrep.yml` holds four more rules, blocking like the gateway's and
+tested the same way (a fixture and a canary each): `sensors-no-exec-in-handler`
+(no `exec.Command` in `agent/internal/sensors`), `no-string-sql-concat`
+(no `run` or `exec` of a string built with `+` in `apps/api/src`),
+`no-plaintext-http-urls-in-api` (no literal `http://` URL to another host
+in `apps/api/src`) and `no-hardcoded-secrets` (a variable named like a
+credential given a string literal of eight characters or more; tests and
+the e2e scripts are left out). They catch one spelling each and are no
+proof of absence.
+
 ### Rate limits
 
 A route with a limit of its own counts in a budget of its own, per client
@@ -571,21 +586,6 @@ after its usual interval; deployment results it has not delivered are
 sent with a later heartbeat. While it stays refused the console counts it
 offline and, if it has an enabled sensor, raises `agent_silent` after 5
 minutes.
-
-The Semgrep rules are a syntactic guard, not a sandbox: a module name the
-code computes at run time, the gateway's third-party dependencies, and the
-workspace packages it imports (`packages/shared`, `packages/tokens-core`)
-are not covered and remain a reviewer's obligation.
-
-`.semgrep.yml` holds four more rules, blocking like the gateway's and
-tested the same way (a fixture and a canary each): `sensors-no-exec-in-handler`
-(no `exec.Command` in `agent/internal/sensors`), `no-string-sql-concat`
-(no `run` or `exec` of a string built with `+` in `apps/api/src`),
-`no-plaintext-http-urls-in-api` (no literal `http://` URL to another host
-in `apps/api/src`) and `no-hardcoded-secrets` (a variable named like a
-credential given a string literal of eight characters or more; tests and
-the e2e scripts are left out). They catch one spelling each and are no
-proof of absence.
 
 ## Outbound requests
 
