@@ -6,7 +6,24 @@
  * except the writers at the end of the file, which touch the disk.
  */
 
-import { chmodSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  closeSync,
+  constants,
+  fchmodSync,
+  fchownSync,
+  fstatSync,
+  fsyncSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeSync,
+} from "node:fs";
 import { randomBytes } from "node:crypto";
 import path from "node:path";
 
@@ -209,66 +226,79 @@ export function buildEnv(existingText, answers, random) {
 }
 
 /**
- * Write dir/.env through a temporary file created with mode 0600 in the same
- * directory, then rename it over the old one: new secrets never sit in a file
+ * Write dir/.env (0600) through placeFile: new secrets never sit in a file
  * with looser permissions and a crash leaves no half-written .env.
  */
-export function writeEnvFile(dir, text) {
-  const tmp = path.join(dir, `.env.${randomBytes(6).toString("hex")}.tmp`);
-  try {
-    writeFileSync(tmp, text, { flag: "wx", mode: 0o600 });
-    chmodSync(tmp, 0o600);
-    renameSync(tmp, path.join(dir, ".env"));
-  } catch (err) {
-    try {
-      unlinkSync(tmp);
-    } catch {
-      // the temporary file was never created
-    }
-    throw err;
-  }
+export function writeEnvFile(dir, text, options = {}) {
+  return placeFile(path.join(dir, ".env"), text, 0o600, options);
 }
 
-// ------------------------------------------------- files the containers read
-// The services run as uid 1000. Every file they read is written with an
-// explicit mode, set after writing: the mode given to writeFileSync is
-// masked by the installer's umask (077 on a hardened host).
-
-const realIo = { writeFileSync, chmodSync, renameSync, unlinkSync };
+// ------------------------------------------------- files the installer writes
+// Every file the installer writes under deploy/ goes through placeFile. The
+// containers run as uid 1000 and read some of them, so each gets an exact
+// mode (the mode given to open() is masked by the umask, 077 on a hardened
+// host). deploy/certs and deploy/release-bin belong to uid 1000 after the
+// first start, and the installer may run as root: placeFile therefore never
+// acts on a path it did not just create itself.
 
 /** Host directories (under deploy/) that init-perms gives to uid 1000, and where it mounts them. */
 export const INIT_PERMS_DIRS = { "release-bin": "/own/release-bin", certs: "/own/certs" };
 
+// Exclusive creation that does not follow a link (O_EXCL already refuses one
+// at the name; O_NOFOLLOW where the platform has it, as a second guard).
+const CREATE_FLAGS = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
+
+export const realIo = {
+  openSync, fstatSync, fchmodSync, fchownSync, writeSync, fsyncSync, closeSync,
+  renameSync, unlinkSync, lstatSync, randomBytes,
+  geteuid: () => (typeof process.geteuid === "function" ? process.geteuid() : -1),
+};
+
 export function notWritableMessage(file, code) {
   const dir = path.dirname(file);
+  if (Object.hasOwn(INIT_PERMS_DIRS, path.basename(dir))) {
+    return (
+      `cannot write ${file} (${code}): after the first start ${dir} belongs to uid 1000, the services' user. ` +
+      `Run the installer as root (sudo node deploy/install.mjs), or give the directory back to your account ` +
+      `first (sudo chown -R "$(id -u)" ${dir}); the next start hands it to uid 1000 again.`
+    );
+  }
   return (
-    `cannot write ${file} (${code}): after the first start ${dir} belongs to uid 1000, the services' user. ` +
-    `Run the installer as root (sudo node deploy/install.mjs), or give the directory back to your account ` +
-    `first (sudo chown -R "$(id -u)" ${dir}); the next start hands it to uid 1000 again.`
+    `cannot write ${file} (${code}): this account cannot create files in ${dir}. ` +
+    `Check its owner and mode (ls -ld ${dir}): the installer needs to write there as the account that owns the checkout.`
   );
 }
 
+const ATTEMPTS = 3;
+const sameFile = (a, b) => a.ino === b.ino && a.dev === b.dev;
+
 /**
- * Write file with exactly `mode`: through a temporary file created 0600 in
- * the same directory, set to `mode`, then renamed over the old one, so a key
- * never sits in a looser file. When the directory refuses the write (EACCES
- * or EPERM: it belongs to uid 1000 after the first start) the write goes to
- * `fallback(file, data, mode)`; with none, the error names the file and says
- * what to do. Returns "direct" or "fallback".
+ * Write file with exactly `mode`. A temporary file with an unpredictable name
+ * is created in the same directory, exclusively and without following a link;
+ * its owner (when running as root: the directory's owner) and mode are set on
+ * the open descriptor, the data is written and synced through it, and it is
+ * renamed over the destination (a link there is replaced, never written
+ * through). Nothing is ever done through a path the helper did not just
+ * create: a process that can write the directory and swaps the temporary
+ * name, or what lands at the destination, makes this attempt start again
+ * with a new name (three attempts, then an error). On any failure the
+ * temporary file is removed by the name created.
+ * When the directory refuses the write (EACCES or EPERM: deploy/certs and
+ * deploy/release-bin belong to uid 1000 after the first start) the write goes
+ * to `fallback(file, data, mode)`; with none, the error names the file and
+ * says what to do. Returns "direct" or "fallback".
  */
 export function placeFile(file, data, mode, { fallback = null, io = realIo } = {}) {
-  const tmp = path.join(path.dirname(file), `.${path.basename(file)}.${randomBytes(6).toString("hex")}.tmp`);
+  const buf = typeof data === "string" ? Buffer.from(data) : data;
   try {
-    io.writeFileSync(tmp, data, { flag: "wx", mode: 0o600 });
-    io.chmodSync(tmp, mode);
-    io.renameSync(tmp, file);
-    return "direct";
-  } catch (err) {
-    try {
-      io.unlinkSync(tmp);
-    } catch {
-      // the temporary file was never created
+    for (let attempt = 1; attempt <= ATTEMPTS; attempt++) {
+      if (placeOnce(file, buf, mode, io)) return "direct";
     }
+    throw Object.assign(
+      new Error(`${file} was replaced each time it was written (${ATTEMPTS} attempts): something else is writing ${path.dirname(file)}`),
+      { code: "ERACED" },
+    );
+  } catch (err) {
     if (err?.code !== "EACCES" && err?.code !== "EPERM") throw err;
     if (!fallback) throw new Error(notWritableMessage(file, err.code));
     fallback(file, data, mode);
@@ -276,20 +306,174 @@ export function placeFile(file, data, mode, { fallback = null, io = realIo } = {
   }
 }
 
-/**
- * The imported wildcard certificate (0644) and key (0600, whatever the mode
- * of the file it was read from) in deploy/certs. Copied, never linked.
- */
-export function placeTlsFiles(certsDir, certPath, keyPath, options = {}) {
-  placeFile(path.join(certsDir, "wildcard.crt"), readFileSync(certPath), 0o644, options);
-  placeFile(path.join(certsDir, "wildcard.key"), readFileSync(keyPath), 0o600, options);
+/** One attempt: true when the destination is the file written; false to try again. */
+function placeOnce(file, buf, mode, io) {
+  const dir = path.dirname(file);
+  const tmp = path.join(dir, `.${path.basename(file)}.${io.randomBytes(9).toString("hex")}.tmp`);
+  let fd = null;
+  let created = false;
+  try {
+    try {
+      fd = io.openSync(tmp, CREATE_FLAGS, 0o600);
+    } catch (err) {
+      if (err?.code === "EEXIST") return false; // something sits at that name: not ours, left alone
+      throw err;
+    }
+    created = true;
+    if (io.geteuid() === 0) {
+      const owner = io.lstatSync(dir);
+      io.fchownSync(fd, owner.uid, owner.gid);
+    }
+    io.fchmodSync(fd, mode);
+    for (let off = 0; off < buf.length; ) off += io.writeSync(fd, buf, off, buf.length - off);
+    io.fsyncSync(fd);
+    const mine = io.fstatSync(fd);
+    if (!sameFile(io.lstatSync(tmp), mine)) return false; // the name was swapped: not moved into place
+    io.renameSync(tmp, file);
+    created = false; // the name is the destination's now
+    // A swap between that check and the rename lands something else at the
+    // destination; the next attempt's rename replaces it.
+    return sameFile(io.lstatSync(file), mine);
+  } catch (err) {
+    if (err?.code === "ENOENT" && fd !== null) return false; // a name was taken away while it ran
+    throw err;
+  } finally {
+    if (fd !== null) {
+      try {
+        io.closeSync(fd);
+      } catch {
+        // nothing to do
+      }
+    }
+    if (created) {
+      try {
+        io.unlinkSync(tmp);
+      } catch {
+        // already gone
+      }
+    }
+  }
 }
 
-/** Make a file 0644 or a directory 0755 unless all can already read (and search) it. */
-export function ensureReadableByAll(p, io = { statSync, chmodSync }) {
-  const st = io.statSync(p);
+function within(p, dir) {
+  const rel = path.relative(dir, p);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+function realOrResolved(p) {
+  try {
+    return realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
+/**
+ * Follow `p` the way open() would, one link at a time, and return the real
+ * path of the file and the real directory of every name on the way.
+ */
+function linkChain(p, io) {
+  const dirs = [];
+  let cur = path.resolve(p);
+  for (let hops = 0; hops < 40; hops++) {
+    const dir = io.realpathSync(path.dirname(cur));
+    dirs.push(dir);
+    const full = path.join(dir, path.basename(cur));
+    if (!io.lstatSync(full).isSymbolicLink()) return { real: full, dirs };
+    cur = path.resolve(dir, io.readlinkSync(full));
+  }
+  throw Object.assign(new Error("too many symbolic links"), { code: "ELOOP" });
+}
+
+/**
+ * Read a file the operator named (the certificate or key to import). Links
+ * the operator set up are followed (a Let's Encrypt live/ path is one); the
+ * file itself is then opened without following a link and must be a regular
+ * file. Running as root, a file named in, or reached through a link in, a
+ * directory that uid 1000 can change (deploy/certs, deploy/release-bin) is
+ * refused: a process of that uid could have made it a link to a file only
+ * root may read.
+ */
+export function readSourceFile(
+  p,
+  what,
+  { uidDirs = [], io = { realpathSync, lstatSync, readlinkSync, openSync, fstatSync, readFileSync, closeSync }, euid = realIo.geteuid() } = {},
+) {
+  const why = (err) => {
+    switch (err.code) {
+      case "ENOENT": return "it does not exist";
+      case "EACCES": return `this account (uid ${euid}) cannot read it; make it readable or run the installer as root`;
+      case "ELOOP": return "it is, or was replaced by, a symbolic link that cannot be followed";
+      case "EISDIR": return "it is a directory";
+      default: return err.code ?? err.message;
+    }
+  };
+  let chain;
+  try {
+    chain = linkChain(p, io);
+  } catch (err) {
+    throw new Error(`cannot read the ${what} ${p}: ${why(err)}`);
+  }
+  if (euid === 0) {
+    const reals = uidDirs.map((d) => [d, realOrResolved(d)]);
+    const hit = reals.find(([, real]) => chain.dirs.some((d) => within(d, real)));
+    if (hit) {
+      throw new Error(
+        `refusing to read the ${what} ${p} as root: it is in, or reached through, ${hit[0]}, which uid 1000 can change. ` +
+          `Copy it somewhere only you can write and give that path.`,
+      );
+    }
+  }
+  let fd;
+  try {
+    fd = io.openSync(chain.real, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  } catch (err) {
+    throw new Error(`cannot read the ${what} ${p}: ${why(err)}`);
+  }
+  try {
+    if (!io.fstatSync(fd).isFile()) throw new Error(`cannot read the ${what} ${p}: it is not a regular file`);
+    return io.readFileSync(fd);
+  } finally {
+    io.closeSync(fd);
+  }
+}
+
+/**
+ * The imported wildcard certificate (0644) and key (0600, whatever the mode
+ * of the file it was read from) in deploy/certs. Copied, never linked. A
+ * source that is already the destination (a re-run given deploy/certs/
+ * wildcard.key) is kept as it is. Returns the notes to show.
+ */
+export function placeTlsFiles(certsDir, certPath, keyPath, options = {}) {
+  const notes = [];
+  const uidDirs = [certsDir, path.join(path.dirname(certsDir), "release-bin")];
+  for (const [src, name, mode, what] of [
+    [certPath, "wildcard.crt", 0o644, "certificate"],
+    [keyPath, "wildcard.key", 0o600, "key"],
+  ]) {
+    const dest = path.join(certsDir, name);
+    if (path.resolve(src) === dest || realOrResolved(src) === realOrResolved(dest)) {
+      notes.push(`keeping the existing ${dest} (the ${what} given is that file)`);
+      continue;
+    }
+    placeFile(dest, readSourceFile(src, what, { uidDirs, euid: options.euid ?? realIo.geteuid() }), mode, options);
+  }
+  return notes;
+}
+
+/**
+ * Make a file 0644 or a directory 0755 unless all can already read (and
+ * search) it. A symbolic link is never changed through: its target must
+ * already be readable by all.
+ */
+export function ensureReadableByAll(p, io = { lstatSync, statSync, chmodSync }) {
+  const link = io.lstatSync(p);
+  const st = link.isSymbolicLink() ? io.statSync(p) : link;
   const wanted = st.isDirectory() ? 0o555 : 0o444;
   if ((st.mode & wanted) === wanted) return false;
+  if (link.isSymbolicLink()) {
+    throw new Error(`${p} is a symbolic link to a file the services (uid 1000) cannot read; run \`chmod a+rX\` on its target yourself`);
+  }
   try {
     io.chmodSync(p, st.isDirectory() ? 0o755 : 0o644);
   } catch (err) {
@@ -298,18 +482,45 @@ export function ensureReadableByAll(p, io = { statSync, chmodSync }) {
   return true;
 }
 
-// Run as uid 1000 in the init-perms container: the data arrives on stdin and
-// never on a command line; the file is created 0600, set to its mode, then
-// renamed into place.
+// Run as uid 1000 in a container that mounts only the target directory: the
+// data arrives on stdin and never on a command line. mktemp creates the
+// temporary file exclusively (mode 0600, an unpredictable name); it is set to
+// its mode and renamed into place.
 export const PLACE_SCRIPT =
-  'set -eu; umask 077; t="$1/.$2.$$.tmp"; trap \'rm -f "$t"\' EXIT; cat >"$t"; chmod "$3" "$t"; mv -f "$t" "$1/$2"';
+  'set -eu; umask 077; t=; trap \'[ -z "$t" ] || rm -f "$t"\' EXIT; t=$(mktemp "$1/.$2.XXXXXXXXXX"); cat >"$t"; chmod "$3" "$t"; mv -f "$t" "$1/$2"; t=';
 
-/** `docker compose` arguments that write `file` (under deploy/) as uid 1000 through init-perms. */
-export function initPermsPlaceArgs(deployDir, file, mode) {
-  const target = INIT_PERMS_DIRS[path.relative(deployDir, path.dirname(file))];
-  if (!target) throw new Error(`${file} is not in a directory that init-perms mounts`);
+/**
+ * Compose override for one fallback write: init-perms with only the one
+ * directory mounted and no capability added. Fixed text, nothing from the
+ * operator; relative paths resolve against deploy/, like the main file's.
+ */
+export function placeOverride(dirName) {
+  const target = INIT_PERMS_DIRS[dirName];
+  if (!target) throw new Error(`${dirName} is not a directory that init-perms mounts`);
   return [
-    "run", "--rm", "--no-deps", "-T", "--user", "1000:1000", "--cap-drop", "ALL",
-    "--entrypoint", "/bin/sh", "init-perms", "-c", PLACE_SCRIPT, "place", target, path.basename(file), mode.toString(8),
-  ];
+    "# Written by deploy/install.mjs for one write; not a deployment file.",
+    "services:",
+    "  init-perms:",
+    "    cap_add: !reset []",
+    "    volumes: !override",
+    `      - ./${dirName}:${target}`,
+    "",
+  ].join("\n");
+}
+
+/**
+ * Where `file` (under deploy/) is written by the fallback, and the `docker
+ * compose` arguments that follow `-f <main> -f <placeOverride(dir)>`.
+ */
+export function initPermsPlaceArgs(deployDir, file, mode) {
+  const dir = path.relative(deployDir, path.dirname(file));
+  const target = INIT_PERMS_DIRS[dir];
+  if (!target) throw new Error(`${file} is not in a directory that init-perms mounts`);
+  return {
+    dir,
+    args: [
+      "run", "--rm", "--no-deps", "-T", "--user", "1000:1000", "--cap-drop", "ALL",
+      "--entrypoint", "/bin/sh", "init-perms", "-c", PLACE_SCRIPT, "place", target, path.basename(file), mode.toString(8),
+    ],
+  };
 }

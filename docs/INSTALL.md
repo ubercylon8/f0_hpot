@@ -211,8 +211,9 @@ meaning it imports only Node builtins, so it runs on a fresh clone with no
    container) to change them. On a host where uid 1000 is another person's
    account, that person can read an imported TLS private key and replace
    the agent binaries: run on a host where uid 1000 is you or nobody, or use
-   the built-in certificate modes. Under userns-remap or rootless Docker the
-   host-side owner is a subordinate uid. Copy, never hard-link, files into
+   the built-in certificate modes. Under rootless Docker the host-side owner
+   is a subordinate uid; userns-remap is not supported as installed (see
+   `deploy/README.md` for what to create first if you use it). Copy, never hard-link, files into
    `deploy/certs`.
 7. **Done** — prints the console URL, the one-time admin token, and a
    ready-to-paste command to install your first agent.

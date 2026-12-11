@@ -64,10 +64,14 @@ FROM caddy:2-alpine AS web
 # The base image gives the binary a file capability (cap_net_bind_service).
 # Removed: Caddy starts like every other service, as uid 1000 with no
 # capability at all, and binds its low ports through the sysctl in compose.
-# setcap -r fails on a binary without one, hence the test; the last check
-# fails the build if any capability is left.
-RUN if [ -n "$(getcap /usr/bin/caddy)" ]; then setcap -r /usr/bin/caddy; fi \
- && [ -z "$(getcap /usr/bin/caddy)" ]
+# setcap -r fails on a binary without one, hence the test. Each getcap must
+# succeed and print nothing (its errors count as output: it reports a missing
+# file on stderr with exit status 0), so the build fails if getcap is missing
+# or fails, and if any capability is left.
+RUN caps=$(getcap /usr/bin/caddy 2>&1) \
+ && if [ -n "$caps" ]; then setcap -r /usr/bin/caddy; fi \
+ && caps=$(getcap /usr/bin/caddy 2>&1) \
+ && [ -z "$caps" ]
 COPY --chmod=0644 deploy/Caddyfile /etc/caddy/Caddyfile
 COPY --from=web-build /app/dist /srv/www
 USER 1000:1000

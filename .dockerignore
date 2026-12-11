@@ -1,0 +1,57 @@
+# Copyright 2026 The f0_hpot Authors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Build context of the Dockerfile at the repository root. The Dockerfile
+# copies whole application trees, so anything local under them (an .env, a
+# database, a key) would be baked into an image, readable by all. Excluded:
+# secrets and local state wherever they are, the installer's outputs, version
+# control, and build output the Dockerfile produces itself.
+# Patterns follow Docker's rules: relative to this directory, `**` matches any
+# number of directories, a later `!` line takes a path back in.
+# deploy/install-lib.test.mjs checks the sensitive patterns and that every
+# COPY source of the Dockerfile stays in.
+
+# version control, scratch and worktrees
+.git
+**/.git
+.worktrees
+.superpowers
+.remember
+docs/internal
+
+# dependencies and build output (installed and built inside the image)
+**/node_modules
+**/dist
+**/build
+**/.turbo
+**/*.tsbuildinfo
+agent/bin
+agent/f0-deception-agent
+
+# test output
+**/coverage
+**/test-results
+**/playwright-report
+**/*.log
+
+# installer outputs: secrets, keys, data, binaries
+deploy/certs
+deploy/data
+deploy/release-bin
+deploy/.env*
+!deploy/.env.example
+
+# secrets and local state anywhere
+**/.env
+**/.env.*
+!**/.env.example
+**/*.db
+**/*.db-wal
+**/*.db-shm
+**/*.db-journal
+**/*.sqlite
+**/*.sqlite3
+**/*.pem
+**/*.key
+**/*.pfx
+**/*.p12

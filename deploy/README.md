@@ -167,11 +167,17 @@ the api's data volume, `deploy/release-bin`, `deploy/certs` and Caddy's data
 and config volumes to uid 1000, then exits. It runs as root with `CHOWN` and
 `DAC_READ_SEARCH` only, no network and a read-only root file system, changes
 only what is not 1000's yet, and on every start after the first finds
-nothing to change. It never descends through a symbolic link, changes a link
-itself rather than its target, and stops if a directory on the way to an
-entry was replaced (by a link or anything else) after it was listed; a
-replacement in the instant between that check and the change is not caught,
-and could only give something it mounts to uid 1000. `docker compose ps -a`
+nothing to change. It never descends through a symbolic link and changes a
+link itself rather than its target. Before changing an entry it enters the
+entry's directory and checks that the directory resolves to the path it
+listed, so a directory on the way that was replaced by a link after the
+listing stops the run, with nothing more changed. Not detected: a real
+directory renamed into the place of a listed one (it resolves to the same
+path; doing that needs write access to both parent directories on the same
+file system, which is the same as being able to put it there before the run,
+when it would have been handed over anyway), and a replacement in the instant
+between the check and the change. Either can only give something inside the
+directories it mounts to uid 1000. `docker compose ps -a`
 shows it as `exited (0)`: that is expected. If it cannot hand something over
 it exits non-zero, the api and console do not start, and
 `docker compose -f deploy/docker-compose.yml logs init-perms` names the path.
@@ -182,9 +188,11 @@ upgrade changes the owner of the data volume, Caddy's volumes,
 so. Your own account (unless it is uid 1000) can then no longer write to
 those directories: change them with `sudo`, or let the installer do it. A
 re-run of the installer places the imported certificate and key and the
-agent binaries through the `init-perms` container, running as uid 1000 with
-no capability, with the same `docker` (or `sudo docker`) it uses for
-everything else. Files put into those directories as root are handed over at
+agent binaries through the `init-perms` image, run as uid 1000 with every
+capability dropped and none added (its effective and bounding sets are
+empty), no network, a read-only root file system, and only the one directory
+it writes to mounted; the data goes in on standard input. It uses the same
+`docker` (or `sudo docker`) as everything else. Files put into those directories as root are handed over at
 the next `up`.
 
 **Security notes:**
@@ -198,9 +206,21 @@ the next `up`.
   modes of the files you pointed the installer at.
 - Copy files into `deploy/certs`, never hard-link them: a hard link is the
   same file, and the next start would give the original to uid 1000 too.
-- Under userns-remap or a rootless daemon, uid 1000 in the containers is a
-  subordinate uid on the host: the host-side owner of those directories and
-  volumes is that uid, not 1000.
+- Under a rootless daemon, uid 1000 in the containers is a subordinate uid on
+  the host: the host-side owner of those directories and volumes is that
+  uid, not 1000. Not exercised.
+- **userns-remap is not supported as installed.** With it, root in
+  `init-perms` is a subordinate uid, and the kernel lets it change the owner
+  only of files whose host owner is inside the daemon's uid map; the
+  installer creates `deploy/release-bin` and `deploy/certs` as your account,
+  which is outside it, so `init-perms` fails on them and nothing starts. If
+  you use userns-remap, create those two directories before the first start,
+  owned by the host uid and gid that container uid and gid 1000 map to (the
+  start of the remap user's range in `/etc/subuid` and `/etc/subgid`, plus
+  1000), for example
+  `sudo install -d -o $((SUBUID_START + 1000)) -g $((SUBGID_START + 1000)) deploy/release-bin deploy/certs`.
+  The installer then writes into them through the `init-perms` image. This
+  has not been exercised.
 
 ## Operations
 

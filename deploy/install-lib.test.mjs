@@ -6,7 +6,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync, chmodSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, statSync, symlinkSync, writeFileSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -24,7 +24,10 @@ import {
   ensureReadableByAll,
   initPermsPlaceArgs,
   placeFile,
+  placeOverride,
   placeTlsFiles,
+  readSourceFile,
+  realIo,
 } from "./install-lib.mjs";
 
 const DEPLOY = path.dirname(fileURLToPath(import.meta.url));
@@ -258,28 +261,140 @@ test("the imported key is 0600 and the certificate 0644, whatever the source mod
   });
 });
 
+// The real I/O with one step replaced: the seam through which a test plays
+// the process that shares the directory.
+const ioWith = (over) => ({ ...realIo, ...over });
+const victimIn = (dir, text = "only root reads this") => {
+  const victim = path.join(dir, "victim");
+  writeFileSync(victim, text);
+  chmodSync(victim, 0o600);
+  return victim;
+};
+
+test("a swapped temporary name redirects nothing: the victim keeps its mode, the destination is the file written", () => {
+  // The reviewer's reproduction: between creating the file and setting its
+  // mode, a process that can write the directory renames the temporary file
+  // away and puts a link to a victim at its name.
+  const dir = mkdtempSync(path.join(tmpdir(), "swap-"));
+  const victim = victimIn(dir);
+  let swaps = 0;
+  const io = ioWith({
+    openSync: (p, flags, mode) => {
+      const fd = realIo.openSync(p, flags, mode);
+      if (swaps++ === 0) {
+        renameSync(p, `${p}.moved`);
+        symlinkSync(victim, p);
+      }
+      return fd;
+    },
+  });
+  assert.equal(placeFile(path.join(dir, "wildcard.crt"), "CERT", 0o644, { io }), "direct");
+  assert.equal(modeOf(victim), 0o600);
+  assert.equal(readFileSync(victim, "utf8"), "only root reads this");
+  const st = lstatSync(path.join(dir, "wildcard.crt"));
+  assert.ok(st.isFile());
+  assert.equal(st.mode & 0o777, 0o644);
+  assert.equal(readFileSync(path.join(dir, "wildcard.crt"), "utf8"), "CERT");
+  // The swapped link at the temporary name was removed; the moved-away copy is the other process's.
+  assert.deepEqual(readdirSync(dir).filter((n) => !n.endsWith(".moved")).sort(), ["victim", "wildcard.crt"]);
+});
+
+test("a swap right before the rename is caught at the destination and written again", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "swap2-"));
+  const victim = victimIn(dir);
+  let swaps = 0;
+  const io = ioWith({
+    renameSync: (from, to) => {
+      if (swaps++ === 0) {
+        renameSync(from, `${from}.moved`);
+        symlinkSync(victim, from);
+      }
+      return realIo.renameSync(from, to);
+    },
+  });
+  placeFile(path.join(dir, "f0-deception-agent-linux-amd64"), "BIN", 0o755, { io });
+  const st = lstatSync(path.join(dir, "f0-deception-agent-linux-amd64"));
+  assert.ok(st.isFile());
+  assert.equal(st.mode & 0o777, 0o755);
+  assert.equal(readFileSync(path.join(dir, "f0-deception-agent-linux-amd64"), "utf8"), "BIN");
+  assert.equal(modeOf(victim), 0o600);
+});
+
+test("a directory that keeps swapping the name gets an error, not a write through a link", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "swap3-"));
+  const victim = victimIn(dir);
+  const io = ioWith({
+    openSync: (p, flags, mode) => {
+      const fd = realIo.openSync(p, flags, mode);
+      renameSync(p, `${p}.moved`);
+      symlinkSync(victim, p);
+      return fd;
+    },
+  });
+  assert.throws(() => placeFile(path.join(dir, "wildcard.key"), "KEY", 0o600, { io }), /replaced each time it was written \(3 attempts\)/);
+  assert.equal(modeOf(victim), 0o600);
+  assert.equal(readFileSync(victim, "utf8"), "only root reads this");
+  assert.equal(readdirSync(dir).includes("wildcard.key"), false);
+});
+
+test("a link already at the destination is replaced, never written through", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "dest-"));
+  const victim = victimIn(dir);
+  symlinkSync(victim, path.join(dir, "wildcard.key"));
+  placeFile(path.join(dir, "wildcard.key"), "KEY", 0o600);
+  assert.ok(lstatSync(path.join(dir, "wildcard.key")).isFile());
+  assert.equal(readFileSync(path.join(dir, "wildcard.key"), "utf8"), "KEY");
+  assert.equal(readFileSync(victim, "utf8"), "only root reads this");
+  assert.equal(modeOf(victim), 0o600);
+});
+
+test("a link planted at a guessed temporary name is neither followed nor removed", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "guess-"));
+  const victim = victimIn(dir);
+  const guessed = Buffer.alloc(9, 7);
+  const planted = path.join(dir, `.wildcard.crt.${guessed.toString("hex")}.tmp`);
+  symlinkSync(victim, planted);
+  let n = 0;
+  const io = ioWith({ randomBytes: (k) => (n++ === 0 ? guessed : realIo.randomBytes(k)) });
+  placeFile(path.join(dir, "wildcard.crt"), "CERT", 0o644, { io });
+  assert.equal(readlinkSync(planted), victim);
+  assert.equal(readFileSync(victim, "utf8"), "only root reads this");
+  assert.equal(modeOf(victim), 0o600);
+  assert.equal(readFileSync(path.join(dir, "wildcard.crt"), "utf8"), "CERT");
+  assert.equal(modeOf(path.join(dir, "wildcard.crt")), 0o644);
+});
+
+test("as root the owner is set on the descriptor, to the directory's owner", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "owner-"));
+  const chowned = [];
+  const io = ioWith({ geteuid: () => 0, fchownSync: (fd, uid, gid) => chowned.push([typeof fd, uid, gid]) });
+  placeFile(path.join(dir, "wildcard.key"), "KEY", 0o600, { io });
+  const d = statSync(dir);
+  assert.deepEqual(chowned, [["number", d.uid, d.gid]]);
+});
+
 test("a refused write goes to the fallback (EACCES and EPERM, at any step)", () => {
-  for (const [code, step] of [["EACCES", "writeFileSync"], ["EPERM", "writeFileSync"], ["EACCES", "renameSync"], ["EPERM", "chmodSync"]]) {
+  for (const [code, step] of [["EACCES", "openSync"], ["EPERM", "openSync"], ["EPERM", "fchmodSync"], ["EACCES", "renameSync"]]) {
+    const dir = mkdtempSync(path.join(tmpdir(), "refuse-"));
     const calls = [];
-    const unlinked = [];
-    const io = {
-      writeFileSync: () => { if (step === "writeFileSync") throw ioError(code); },
-      chmodSync: () => { if (step === "chmodSync") throw ioError(code); },
-      renameSync: () => { if (step === "renameSync") throw ioError(code); },
-      unlinkSync: (p) => unlinked.push(p),
-    };
-    const r = placeFile("/srv/deploy/certs/wildcard.key", "k", 0o600, { io, fallback: (...a) => calls.push(a) });
+    const io = ioWith({ [step]: () => { throw ioError(code); } });
+    const r = placeFile(path.join(dir, "wildcard.key"), "k", 0o600, { io, fallback: (...a) => calls.push(a) });
     assert.equal(r, "fallback", `${code} ${step}`);
-    assert.deepEqual(calls, [["/srv/deploy/certs/wildcard.key", "k", 0o600]]);
-    assert.equal(unlinked.length, 1); // the temporary file is never left behind
+    assert.deepEqual(calls, [[path.join(dir, "wildcard.key"), "k", 0o600]]);
+    assert.deepEqual(readdirSync(dir), [], `${code} ${step}`); // the temporary file is never left behind
   }
 });
 
-test("with no fallback a refused write names the file and says what to do", () => {
-  const io = { writeFileSync: () => { throw ioError("EACCES"); }, chmodSync() {}, renameSync() {}, unlinkSync() {} };
+test("with no fallback a refused write names the file and says what is true for it", () => {
+  const io = ioWith({ openSync: () => { throw ioError("EACCES"); } });
   assert.throws(
     () => placeFile("/srv/deploy/release-bin/f0-deception-agent-linux-amd64", "b", 0o755, { io }),
     (e) => e.message.includes("/srv/deploy/release-bin/f0-deception-agent-linux-amd64") && e.message.includes("uid 1000") && /sudo/.test(e.message),
+  );
+  // deploy/ itself is never given to uid 1000: no such claim, and no chown of all of it.
+  assert.throws(
+    () => placeFile("/srv/deploy/Caddyfile", "c", 0o644, { io }),
+    (e) => e.message.includes("/srv/deploy/Caddyfile") && !e.message.includes("uid 1000") && !/chown/.test(e.message) && e.message.includes("ls -ld /srv/deploy"),
   );
 });
 
@@ -297,26 +412,99 @@ test("a real directory that refuses the write uses the fallback", { skip: proces
 });
 
 test("other write errors are not mistaken for ownership", () => {
-  const io = { writeFileSync: () => { throw ioError("ENOSPC"); }, chmodSync() {}, renameSync() {}, unlinkSync() {} };
+  const dir = mkdtempSync(path.join(tmpdir(), "nospc-"));
+  const io = ioWith({ writeSync: () => { throw ioError("ENOSPC"); } });
   let called = false;
-  assert.throws(() => placeFile("/x/certs/a", "a", 0o644, { io, fallback: () => { called = true; } }), /ENOSPC/);
+  assert.throws(() => placeFile(path.join(dir, "a"), "a", 0o644, { io, fallback: () => { called = true; } }), /ENOSPC/);
   assert.equal(called, false);
+  assert.deepEqual(readdirSync(dir), []);
 });
 
-test("the fallback runs init-perms as uid 1000 with the data on stdin only", () => {
-  const args = initPermsPlaceArgs("/srv/deploy", "/srv/deploy/certs/wildcard.key", 0o600);
+test("a key given as its own destination is kept, unread; other unreadable sources are named with the reason", { skip: process.getuid?.() === 0 && "root reads anything" }, () => {
+  const certs = mkdtempSync(path.join(tmpdir(), "certs-"));
+  writeFileSync(path.join(certs, "wildcard.key"), "OLD KEY");
+  chmodSync(path.join(certs, "wildcard.key"), 0o000); // as when it belongs to uid 1000 and this account is not
+  const src = mkdtempSync(path.join(tmpdir(), "src-"));
+  writeFileSync(path.join(src, "c.pem"), "CERT");
+  try {
+    const notes = placeTlsFiles(certs, path.join(src, "c.pem"), path.join(certs, "wildcard.key"));
+    assert.equal(notes.length, 1);
+    assert.match(notes[0], /keeping the existing .*wildcard\.key/);
+    assert.equal(readFileSync(path.join(certs, "wildcard.crt"), "utf8"), "CERT");
+    writeFileSync(path.join(src, "k.pem"), "KEY");
+    chmodSync(path.join(src, "k.pem"), 0o000);
+    assert.throws(
+      () => placeTlsFiles(certs, path.join(src, "c.pem"), path.join(src, "k.pem")),
+      (e) => e.message.includes(path.join(src, "k.pem")) && /cannot read it/.test(e.message),
+    );
+    assert.throws(() => placeTlsFiles(certs, path.join(src, "missing.pem"), path.join(src, "k.pem")), /missing\.pem: it does not exist/);
+  } finally {
+    chmodSync(path.join(certs, "wildcard.key"), 0o600);
+  }
+});
+
+test("as root, a source in a directory uid 1000 can change is refused; the operator's own links are followed", () => {
+  const deploy = mkdtempSync(path.join(tmpdir(), "deploy-"));
+  const certs = path.join(deploy, "certs");
+  mkdirSync(certs);
+  mkdirSync(path.join(deploy, "release-bin"));
+  const victim = victimIn(deploy, "root's secret");
+  symlinkSync(victim, path.join(deploy, "release-bin", "k.pem")); // planted by a uid-1000 process
+  writeFileSync(path.join(certs, "c.pem"), "CERT");
+  assert.throws(
+    () => placeTlsFiles(certs, path.join(certs, "c.pem"), path.join(deploy, "release-bin", "k.pem"), { euid: 0, io: ioWith({ geteuid: () => 0, fchownSync() {} }) }),
+    /refusing to read the certificate .*c\.pem as root/,
+  );
+  assert.throws(
+    () => readSourceFile(path.join(deploy, "release-bin", "k.pem"), "key", { euid: 0, uidDirs: [certs, path.join(deploy, "release-bin")] }),
+    /refusing to read the key/,
+  );
+  assert.equal(readdirSync(certs).includes("wildcard.key"), false);
+  // Not root, or outside those directories: a link the operator made (Let's Encrypt live/) is followed.
+  const live = mkdtempSync(path.join(tmpdir(), "live-"));
+  writeFileSync(path.join(live, "privkey1.pem"), "KEY");
+  symlinkSync(path.join(live, "privkey1.pem"), path.join(live, "privkey.pem"));
+  assert.equal(readSourceFile(path.join(live, "privkey.pem"), "key", { euid: 0, uidDirs: [certs] }).toString(), "KEY");
+  assert.throws(() => readSourceFile(live, "key"), /not a regular file/);
+});
+
+test("ensureReadableByAll never changes a mode through a link", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "link-"));
+  const victim = victimIn(dir);
+  symlinkSync(victim, path.join(dir, "dbip-city-lite.mmdb"));
+  assert.throws(() => ensureReadableByAll(path.join(dir, "dbip-city-lite.mmdb")), /symbolic link/);
+  assert.equal(modeOf(victim), 0o600);
+});
+
+test("the fallback runs init-perms as uid 1000 with one directory mounted and the data on stdin only", () => {
+  const { dir, args } = initPermsPlaceArgs("/srv/deploy", "/srv/deploy/certs/wildcard.key", 0o600);
+  assert.equal(dir, "certs");
   assert.deepEqual(args.slice(0, 10), ["run", "--rm", "--no-deps", "-T", "--user", "1000:1000", "--cap-drop", "ALL", "--entrypoint", "/bin/sh"]);
   assert.deepEqual(args.slice(-4), ["place", "/own/certs", "wildcard.key", "600"]);
   assert.throws(() => initPermsPlaceArgs("/srv/deploy", "/srv/deploy/.env", 0o600), /not in a directory that init-perms mounts/);
+  // The override mounts that one directory and adds no capability.
+  for (const [name, target] of Object.entries(INIT_PERMS_DIRS)) {
+    const text = placeOverride(name);
+    assert.match(text, /^ {4}cap_add: !reset \[\]$/m);
+    assert.match(text, /^ {4}volumes: !override$/m);
+    assert.deepEqual(text.match(/^ {6}- .*$/gm), [`      - ./${name}:${target}`]);
+  }
+  assert.throws(() => placeOverride("data"), /not a directory that init-perms mounts/);
   // The script itself, run by this host's sh: content from stdin, exact mode, nothing else left.
   withUmask(0o022, () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "script-"));
+    const dir2 = mkdtempSync(path.join(tmpdir(), "script-"));
     const body = `not a key ${random(8)}`;
-    const r = spawnSync("sh", ["-c", PLACE_SCRIPT, "place", dir, "wildcard.key", "600"], { input: body });
+    const victim = victimIn(dir2);
+    // The names the old script used ($$ is 1 as the container's first process) and the destination as links.
+    symlinkSync(victim, path.join(dir2, ".wildcard.key.1.tmp"));
+    symlinkSync(victim, path.join(dir2, "wildcard.key"));
+    const r = spawnSync("sh", ["-c", PLACE_SCRIPT, "place", dir2, "wildcard.key", "600"], { input: body });
     assert.equal(r.status, 0, `${r.stderr}`);
-    assert.equal(readFileSync(path.join(dir, "wildcard.key"), "utf8"), body);
-    assert.equal(modeOf(path.join(dir, "wildcard.key")), 0o600);
-    assert.deepEqual(readdirSync(dir), ["wildcard.key"]);
+    assert.ok(lstatSync(path.join(dir2, "wildcard.key")).isFile());
+    assert.equal(readFileSync(path.join(dir2, "wildcard.key"), "utf8"), body);
+    assert.equal(modeOf(path.join(dir2, "wildcard.key")), 0o600);
+    assert.equal(readFileSync(victim, "utf8"), "only root reads this");
+    assert.deepEqual(readdirSync(dir2).sort(), [".wildcard.key.1.tmp", "victim", "wildcard.key"]);
   });
 });
 
@@ -512,4 +700,91 @@ test("the shipped deploy/.env.example is accepted as an existing install", () =>
   assert.match(r.notes[0], /^No F0_MASTER_KEY in \.env/);
   const out = r.text.split("\n");
   for (const line of text.split("\n").filter((l) => l.startsWith("#"))) assert.ok(out.includes(line), line);
+});
+
+// ------------------------------------------------------------ .dockerignore
+// Docker's rules (moby/patternmatcher): patterns are relative to the context,
+// `*` and `?` stay within one path element, `**` spans any number of them,
+// a pattern that matches a parent directory matches everything below it, and
+// the last matching line wins (`!` takes a path back in).
+function dockerIgnore(text) {
+  const rules = text
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith("#"))
+    .map((l) => {
+      const exclusion = l.startsWith("!");
+      const pattern = path.posix.normalize(exclusion ? l.slice(1).trim() : l).replace(/^\/+/, "");
+      let re = "";
+      for (let i = 0; i < pattern.length; i++) {
+        const c = pattern[i];
+        if (c === "*" && pattern[i + 1] === "*") {
+          i++;
+          if (pattern[i + 1] === "/") {
+            i++;
+            re += "(?:.*/)?";
+          } else re += ".*";
+        } else if (c === "*") re += "[^/]*";
+        else if (c === "?") re += "[^/]";
+        else re += c.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+      }
+      return { exclusion, re: new RegExp(`^${re}$`) };
+    });
+  return (file) => {
+    const parts = file.split("/");
+    const candidates = parts.map((_, i) => parts.slice(0, i + 1).join("/"));
+    let excluded = false;
+    for (const { exclusion, re } of rules) {
+      if (candidates.some((c) => re.test(c))) excluded = !exclusion;
+    }
+    return excluded;
+  };
+}
+
+test("the .dockerignore matcher follows Docker's rules", () => {
+  const ig = dockerIgnore("*.db\n**/*.key\nsecrets\n!secrets/keep\n");
+  assert.equal(ig("a.db"), true);
+  assert.equal(ig("apps/a.db"), false); // a plain * stays at the top
+  assert.equal(ig("apps/x/tls.key"), true);
+  assert.equal(ig("secrets/one"), true);
+  assert.equal(ig("secrets/keep"), false);
+});
+
+test(".dockerignore keeps secrets, local state and build output out of the images", () => {
+  const ignored = dockerIgnore(readFileSync(path.join(ROOT, ".dockerignore"), "utf8"));
+  for (const p of [
+    ".git/config", ".git", "apps/api/.git",
+    "node_modules/.pnpm/x/index.js", "apps/api/node_modules/fastify/package.json",
+    "deploy/.env", "deploy/.env.bak", "deploy/.env.0a1b2c.tmp", "apps/api/.env", "packages/shared/.env.local", ".env",
+    "deploy/certs/wildcard.key", "deploy/certs/wildcard.crt", "deploy/certs/planted.key",
+    "deploy/data/dbip-city-lite.mmdb", "deploy/release-bin/f0-deception-agent-linux-amd64",
+    "apps/api/leak.db", "apps/api/data/f0.db", "apps/api/data/f0.db-wal", "apps/api/data/f0.db-shm", "f0.db",
+    "apps/api/tls.pem", "apps/gateway/server.key", "packages/shared/id.pfx", "x.p12",
+    ".superpowers/sdd/report.md", ".worktrees/edge-track/deploy/.env", ".remember/now.md", "docs/internal/notes.md",
+    "apps/web/dist/index.html", "apps/api/dist/server.js", "apps/api/coverage/index.html", "test-results/x.json",
+    "deploy/install.log", "apps/api/tsconfig.tsbuildinfo", ".turbo/cache",
+  ]) {
+    assert.equal(ignored(p), true, `${p} must not reach the build context`);
+  }
+  // Everything the Dockerfile copies from the context stays in.
+  const copies = [...readFileSync(path.join(ROOT, "Dockerfile"), "utf8").matchAll(/^COPY\s+(?!.*--from)(.*)$/gm)]
+    .map((m) => m[1].split(/\s+/).filter((t) => !t.startsWith("--")).slice(0, -1))
+    .flat();
+  assert.ok(copies.length >= 10, copies.join(" "));
+  for (const src of copies) {
+    assert.equal(ignored(src.replace(/\/$/, "")), false, `COPY ${src} needs it`);
+  }
+  // And their sources: every file under a copied tree's src/ and every manifest.
+  const walk = (d) => readdirSync(path.join(ROOT, d), { withFileTypes: true }).flatMap((e) => {
+    const rel = path.posix.join(d, e.name);
+    if (e.isDirectory()) return ["node_modules", "dist"].includes(e.name) ? [] : walk(rel);
+    return [rel];
+  });
+  const trees = copies.filter((c) => c.endsWith("/") && !c.endsWith("package.json")).map((c) => c.replace(/\/$/, ""));
+  for (const tree of trees) {
+    for (const f of walk(tree).filter((f) => f.includes("/src/") || /(^|\/)(package\.json|tsconfig[^/]*\.json)$/.test(f))) {
+      assert.equal(ignored(f), false, f);
+    }
+  }
+  assert.equal(ignored("deploy/.env.example"), false);
 });

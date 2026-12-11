@@ -16,6 +16,7 @@ import {
   mkdirSync,
   readFileSync,
   writeFileSync,
+  constants,
   createWriteStream,
   mkdtempSync,
   readdirSync,
@@ -32,6 +33,7 @@ import {
   ensureReadableByAll,
   initPermsPlaceArgs,
   placeFile,
+  placeOverride,
   placeTlsFiles,
   writeEnvFile,
 } from "./install-lib.mjs";
@@ -352,7 +354,11 @@ function log(line) {
   // Best-effort: a broken log file (wrong owner, full disk) must never
   // take down the install itself.
   try {
-    writeFileSync(LOG_PATH, `${new Date().toISOString()} ${line}\n`, { flag: "a" });
+    // Appended, created 0600, never through a link.
+    writeFileSync(LOG_PATH, `${new Date().toISOString()} ${line}\n`, {
+      flag: constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0),
+      mode: 0o600,
+    });
   } catch {
     /* ignore */
   }
@@ -654,11 +660,12 @@ function renderCaddyfile() {
   const globalOpts =
     answers.acmeEmail ? `{\n\temail {$ACME_EMAIL}\n}\n\n` : "";
   let tokenBlock = "";
+  let notes = [];
   if (answers.tlsMode === "import") {
     mkdirSync(path.join(DEPLOY_DIR, "certs"), { recursive: true });
     // Key 0600 and certificate 0644, whatever the source files' modes; on a
     // re-run deploy/certs belongs to uid 1000 and the write goes through it.
-    placeTlsFiles(path.join(DEPLOY_DIR, "certs"), answers.certPath, answers.keyPath, {
+    notes = placeTlsFiles(path.join(DEPLOY_DIR, "certs"), answers.certPath, answers.keyPath, {
       fallback: placeThroughInitPerms,
     });
     tokenBlock = `{$TOKEN_DOMAIN}, *.{$TOKEN_DOMAIN} {\n\ttls /certs/wildcard.crt /certs/wildcard.key\n\treverse_proxy {$GATEWAY_ORIGIN}\n}`;
@@ -677,6 +684,7 @@ function renderCaddyfile() {
     0o644,
   );
   sp.succeed(`Caddyfile rendered (console: ${answers.consoleMode}, tokens: ${answers.tlsMode})`);
+  for (const note of notes) info(note);
 }
 
 async function phaseDns() {
@@ -767,23 +775,30 @@ async function phaseBuild() {
     // deploy/release-bin belongs to uid 1000, and the write goes through it.
     const out = mkdtempSync(path.join(tmpdir(), "f0-release-"));
     try {
-      await runTask("cross-compiling 5 agent platforms (go build)", "make", [
-        "-C", path.join(REPO_ROOT, "agent"), "release", `OUT=${out}`,
-      ]);
-      const sp = spinner(`placing agent binaries in ${releaseDir}`);
-      const names = readdirSync(out).filter((n) => n.startsWith("f0-deception-agent-"));
-      for (const name of names) {
-        placeFile(path.join(releaseDir, name), readFileSync(path.join(out, name)), 0o755, {
-          fallback: placeThroughInitPerms,
-        });
+      let built = false;
+      try {
+        await runTask("cross-compiling 5 agent platforms (go build)", "make", [
+          "-C", path.join(REPO_ROOT, "agent"), "release", `OUT=${out}`,
+        ]);
+        built = true;
+      } catch {
+        info(`binary build failed (make -C agent release, see ${LOG_PATH}); place binaries into ${releaseDir} yourself (make -C agent release OUT=<dir>, then copy them there).`);
       }
-      sp.succeed(`${names.length} agent binaries placed in ${releaseDir}`);
-    } catch (err) {
-      info(
-        err.message.startsWith("cannot write")
-          ? err.message
-          : `binary build failed (make -C agent release, see ${LOG_PATH}); place binaries into ${releaseDir} yourself (make -C agent release OUT=<dir>, then copy them there).`,
-      );
+      if (built) {
+        const sp = spinner(`placing agent binaries in ${releaseDir}`);
+        try {
+          const names = readdirSync(out).filter((n) => n.startsWith("f0-deception-agent-"));
+          for (const name of names) {
+            placeFile(path.join(releaseDir, name), readFileSync(path.join(out, name)), 0o755, {
+              fallback: placeThroughInitPerms,
+            });
+          }
+          sp.succeed(`${names.length} agent binaries placed in ${releaseDir}`);
+        } catch (err) {
+          sp.fail(`the agent binaries were built but could not be placed in ${releaseDir}`);
+          info(err.message.startsWith("cannot write") ? err.message : `placing them failed: ${err.code ? `${err.code}: ` : ""}${err.message}`);
+        }
+      }
     } finally {
       rmSync(out, { recursive: true, force: true });
     }
@@ -793,11 +808,18 @@ async function phaseBuild() {
 
   if (answers.geoip && !existsSync(path.join(DEPLOY_DIR, "data", "dbip-city-lite.mmdb"))) {
     const url = "https://download.db-ip.com/free/dbip-city-lite-2026-08.mmdb.gz";
-    await downloadWithProgress(url, path.join(DEPLOY_DIR, "data", "dbip-city-lite.mmdb.gz"), "geoip db");
-    const sp = spinner("decompressing geoip db");
-    run("gunzip", ["-f", path.join(DEPLOY_DIR, "data", "dbip-city-lite.mmdb.gz")]);
-    ensureReadableByAll(path.join(DEPLOY_DIR, "data", "dbip-city-lite.mmdb")); // read by uid 1000
-    sp.succeed("geoip database ready (DB-IP city-lite)");
+    // Downloaded and unpacked in a private directory, then placed 0644 (the
+    // API reads it as uid 1000).
+    const dl = mkdtempSync(path.join(DEPLOY_DIR, "data", ".download-"));
+    try {
+      await downloadWithProgress(url, path.join(dl, "dbip-city-lite.mmdb.gz"), "geoip db");
+      const sp = spinner("decompressing geoip db");
+      run("gunzip", ["-f", path.join(dl, "dbip-city-lite.mmdb.gz")]);
+      placeFile(path.join(DEPLOY_DIR, "data", "dbip-city-lite.mmdb"), readFileSync(path.join(dl, "dbip-city-lite.mmdb")), 0o644);
+      sp.succeed("geoip database ready (DB-IP city-lite)");
+    } finally {
+      rmSync(dl, { recursive: true, force: true });
+    }
   } else if (answers.geoip) {
     ensureReadableByAll(path.join(DEPLOY_DIR, "data", "dbip-city-lite.mmdb"));
     info("geoip database already present, keeping it.");
@@ -819,25 +841,34 @@ const dockerCommand = () => `${dockerSudo ? "sudo " : ""}docker`;
 
 /**
  * Fallback of placeFile for deploy/certs and deploy/release-bin once they
- * belong to uid 1000: the init-perms container, run as uid 1000 with no
- * capability, writes the file from stdin into the directory it mounts.
- * Works for anyone who can run docker (this run's way, with or without
- * sudo); the data never appears on a command line.
+ * belong to uid 1000: the init-perms image, run as uid 1000 with every
+ * capability dropped and none added, and only the target directory mounted
+ * (an override written to a private temporary directory), writes the file
+ * from stdin. Works for anyone who can run docker (this run's way, with or
+ * without sudo); the data never appears on a command line.
  */
 function placeThroughInitPerms(file, data, mode) {
-  const args = composeArgs(initPermsPlaceArgs(DEPLOY_DIR, file, mode));
-  log(`writing ${file} (mode ${mode.toString(8)}) through init-perms as uid 1000`);
-  const r = dockerSudo
-    ? spawnSync("sudo", ["docker", ...args], { input: data, stdio: ["pipe", "pipe", "pipe"] })
-    : spawnSync("docker", args, { input: data, stdio: ["pipe", "pipe", "pipe"] });
-  const stderr = `${r.stderr ?? ""}`.trim();
-  if (stderr) log(stderr);
-  if (r.status !== 0) {
-    throw new Error(
-      `cannot write ${file}: ${path.dirname(file)} belongs to uid 1000, and writing it through the init-perms ` +
-        `container failed (${dockerCommand()} compose … run init-perms, ${r.error ? r.error.message : `exit ${r.status}`}` +
-        `${stderr ? `: ${stderr.split("\n").at(-1)}` : ""}). Run the installer as root (sudo node deploy/install.mjs).`,
-    );
+  const { dir, args } = initPermsPlaceArgs(DEPLOY_DIR, file, mode);
+  const own = mkdtempSync(path.join(tmpdir(), "f0-place-"));
+  try {
+    const override = path.join(own, "place.yml");
+    placeFile(override, placeOverride(dir), 0o600);
+    const full = ["compose", "-f", path.join(DEPLOY_DIR, "docker-compose.yml"), "-f", override, "--env-file", ENV_PATH, ...args];
+    log(`writing ${file} (mode ${mode.toString(8)}) through init-perms as uid 1000, ${dir} only`);
+    const r = dockerSudo
+      ? spawnSync("sudo", ["docker", ...full], { input: data, stdio: ["pipe", "pipe", "pipe"] })
+      : spawnSync("docker", full, { input: data, stdio: ["pipe", "pipe", "pipe"] });
+    const stderr = `${r.stderr ?? ""}`.trim();
+    if (stderr) log(stderr);
+    if (r.status !== 0) {
+      throw new Error(
+        `cannot write ${file}: ${path.dirname(file)} belongs to uid 1000, and writing it through the init-perms ` +
+          `container failed (${dockerCommand()} compose … run init-perms, ${r.error ? r.error.message : `exit ${r.status}`}` +
+          `${stderr ? `: ${stderr.split("\n").at(-1)}` : ""}). Run the installer as root (sudo node deploy/install.mjs).`,
+      );
+    }
+  } finally {
+    rmSync(own, { recursive: true, force: true });
   }
 }
 
