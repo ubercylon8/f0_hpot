@@ -4,7 +4,9 @@
  */
 import { describe, it, expect } from "vitest";
 import {
+  configUrlSchema,
   eventIdSchema,
+  MAX_CONFIG_URL_CHARS,
   alertChannelFilterSchema,
   alertPayloadSchema,
   channelHealthSchema,
@@ -23,6 +25,16 @@ const basePayload = {
   receivedAt: "2026-12-10T10:00:01.000Z",
   event: { kind: "http" },
 };
+
+describe("config url", () => {
+  it("takes a URL up to MAX_CONFIG_URL_CHARS and refuses a longer one", () => {
+    const at = (n: number) => `https://hooks.example.com/${"a".repeat(n - "https://hooks.example.com/".length)}`;
+    expect(at(MAX_CONFIG_URL_CHARS)).toHaveLength(MAX_CONFIG_URL_CHARS);
+    expect(configUrlSchema.safeParse(at(MAX_CONFIG_URL_CHARS)).success).toBe(true);
+    expect(configUrlSchema.safeParse(at(MAX_CONFIG_URL_CHARS + 1)).success).toBe(false);
+    expect(configUrlSchema.safeParse("not a url").success).toBe(false);
+  });
+});
 
 describe("alert shapes", () => {
   it("accepts a 32-char hex event id and rejects uppercase or short ones", () => {

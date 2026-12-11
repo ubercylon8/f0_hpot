@@ -14,7 +14,7 @@ import { createDb, migrate } from "./db/index.js";
 import { alertChannels, alertDeliveries, alerts, pipelineState } from "./db/schema.js";
 import { markLegacyBreakerDisabled } from "./alerts/health.js";
 import { enqueueAlert } from "./alerts/outbox.js";
-import type { AlertPayload, AlertSender } from "./alerts/types.js";
+import { SendError, type AlertPayload, type AlertSender } from "./alerts/types.js";
 
 const ENV = [
   "F0_ADMIN_TOKEN",
@@ -53,7 +53,7 @@ async function setup() {
     async send(config, payload) {
       calls.push({ url: config["url"], payload });
       if (typeof config["url"] === "string" && down.has(config["url"])) {
-        throw new Error("receiver down");
+        throw new SendError("receiver down");
       }
     },
   };

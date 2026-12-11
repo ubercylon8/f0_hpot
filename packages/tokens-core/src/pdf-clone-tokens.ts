@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { TriggerEvent } from "@f0/deception-shared";
+import { configUrlSchema, type TriggerEvent } from "@f0/deception-shared";
 import { eventMentionsToken } from "./network-tokens.js";
 import type { TokenTypeDefinition, MatchResult } from "./types.js";
 
@@ -23,7 +23,7 @@ export const clonedWebsiteToken: TokenTypeDefinition = {
   // cloner injects a beacon and leaves the markup alone. Dropped rather
   // than presented as a working option.
   configSchema: z.object({
-    target_url: z.string().url(),
+    target_url: configUrlSchema,
   }),
   generate(ctx) {
     return [

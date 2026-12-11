@@ -19,13 +19,14 @@ import { channelHealth } from "./pipeline.js";
 import {
   alertChannelFilterSchema,
   alertChannelKindSchema,
+  configUrlSchema,
   webhookSigningSchema,
   type WebhookSigning,
 } from "@f0/deception-shared";
 
 const channelConfigSchemas: Record<string, z.ZodType> = {
   webhook: z.object({
-    url: z.string().url(),
+    url: configUrlSchema,
     secret: z.string().optional(),
     // Not a secret: stored and returned in the clear.
     signing: webhookSigningSchema.optional(),
@@ -45,13 +46,13 @@ const channelConfigSchemas: Record<string, z.ZodType> = {
     app_name: z.string().optional(),
   }),
   elasticsearch: z.object({
-    url: z.string().url(),
+    url: configUrlSchema,
     index: z.string().optional(),
     username: z.string().optional(),
     password: z.string().optional(),
   }),
   loki: z.object({
-    url: z.string().url(),
+    url: configUrlSchema,
     labels: z.record(z.string(), z.string()).optional(),
     tenant_id: z.string().optional(),
   }),

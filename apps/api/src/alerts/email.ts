@@ -1,6 +1,6 @@
 import nodemailer from "nodemailer";
 import { rendering, summaryLine } from "./render.js";
-import type { AlertPayload, AlertSender } from "./types.js";
+import { SendError, type AlertPayload, type AlertSender } from "./types.js";
 
 interface EmailConfig {
   smtp_host: string;
@@ -26,7 +26,7 @@ function isEmailConfig(
 export const emailSender: AlertSender = {
   async send(config, alert) {
     if (!isEmailConfig(config)) {
-      throw new Error("email channel requires smtp_host, from, to");
+      throw new SendError("email channel requires smtp_host, from, to");
     }
     const transport = nodemailer.createTransport({
       host: config.smtp_host,
@@ -48,12 +48,18 @@ export const emailSender: AlertSender = {
         text: renderText(alert),
       };
     });
-    await transport.sendMail({
-      from: config.from,
-      to: config.to,
-      subject,
-      text,
-    });
+    try {
+      await transport.sendMail({
+        from: config.from,
+        to: config.to,
+        subject,
+        text,
+      });
+    } catch (err) {
+      // nodemailer's text names the SMTP host or quotes the server's reply
+      // (shown in the console only); the email config has no URL.
+      throw new SendError(`email delivery failed: ${err instanceof Error ? err.message : String(err)}`, undefined, err);
+    }
   },
 };
 

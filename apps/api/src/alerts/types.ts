@@ -18,16 +18,43 @@ export interface AlertSender {
 /**
  * A failed delivery, with the receiver's HTTP status when it answered.
  * The status decides whether the failure blocks the channel's queue
- * (see `blocksQueue`).
+ * (see `blocksQueue`). Its message is what `last_error` records, so a
+ * sender builds it from words it chose; `cause` (never stored) lets
+ * `failureClass` read the underlying error's code.
+ *
+ * Every failure a sender expects is a SendError. Anything else reaching
+ * the worker or the test route is unexpected: its message is not stored
+ * or returned (see `unexpectedFailure`).
  */
 export class SendError extends Error {
   constructor(
     message: string,
     readonly status?: number,
+    cause?: unknown,
   ) {
-    super(message);
+    super(message, cause === undefined ? undefined : { cause });
     this.name = "SendError";
   }
+}
+
+/**
+ * The fixed text stored and returned for an exception a sender did not
+ * expect (not a SendError): its message may hold anything, the channel URL
+ * included, so only the error's constructor name is kept.
+ */
+export function unexpectedFailure(kind: string, err: unknown): string {
+  const name =
+    err !== null && typeof err === "object" && typeof err.constructor?.name === "string" ? err.constructor.name : "";
+  return `${kind} sender failed unexpectedly (${/^[A-Za-z][A-Za-z0-9_]{0,40}$/.test(name) ? name : "Error"})`;
+}
+
+/** The stack frames of `err` without its message, for a server log line. */
+export function stackFrames(err: unknown): string {
+  const stack = err instanceof Error && typeof err.stack === "string" ? err.stack : "";
+  return stack
+    .split("\n")
+    .filter((line) => /^\s+at /.test(line))
+    .join("\n");
 }
 
 /**

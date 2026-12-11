@@ -521,6 +521,24 @@ describe("website clone", () => {
     }
   });
 
+  it("refuses a clone target over 2048 characters before fetching it", async () => {
+    process.env.F0_CLONE_ALLOW_PRIVATE = "1";
+    const { seen, port } = await httpServer(ok);
+    const app = await openServer();
+    try {
+      const prefix = `http://127.0.0.1:${port}/`;
+      const at = (n: number) => `${prefix}${"c".repeat(n - prefix.length)}`;
+      const over = await create(app, at(2049));
+      expect(over.statusCode).toBe(400);
+      expect(seen).toHaveLength(0);
+      const at2048 = await create(app, at(2048));
+      expect(at2048.statusCode).toBe(201);
+      expect(seen).toHaveLength(1);
+    } finally {
+      await app.close();
+    }
+  });
+
   it("F0_CLONE_ALLOW_PRIVATE=1 lifts the address check only", async () => {
     process.env.F0_CLONE_ALLOW_PRIVATE = "1";
     const { port } = await httpServer(hops);

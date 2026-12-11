@@ -14,9 +14,10 @@ import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import { buildServer } from "./server.js";
 import { alertChannels, alertDeliveries, alerts, auditLog } from "./db/schema.js";
-import { REPLY_WITHHELD, scrubbedReply } from "./alerts/http.js";
+import { quotedReply, REPLY_READ_MAX_BYTES, REPLY_WITHHELD, scrubbedReply } from "./alerts/http.js";
 import { enqueueAlert } from "./alerts/outbox.js";
-import { failureClass, SendError, type AlertPayload } from "./alerts/types.js";
+import { failureClass, SendError, unexpectedFailure, type AlertPayload, type AlertSender } from "./alerts/types.js";
+import { senders } from "./alerts/senders.js";
 import { webhookSender } from "./alerts/webhook.js";
 
 const ENV = ["F0_ADMIN_TOKEN", "F0_INTERNAL_SECRET", "F0_MASTER_KEY", "F0_MASTER_KEY_FILE", "F0_MASTER_KEY_OLD"] as const;
@@ -46,9 +47,12 @@ afterAll(async () => {
 });
 
 /** A local receiver on 127.0.0.1; `answer` decides each reply. */
-async function receiver(answer: (req: Request) => { status: number; body?: string; headers?: Record<string, string> }) {
+async function receiver(
+  answer: (req: Request) => { status: number; body?: string; headers?: Record<string, string> },
+  opts: { maxHeaderSize?: number } = {},
+) {
   const seen: Request[] = [];
-  const server = createServer((req, res) => {
+  const server = createServer({ maxHeaderSize: opts.maxHeaderSize ?? 16 * 1024 }, (req, res) => {
     const chunks: Buffer[] = [];
     req.on("data", (c: Buffer) => chunks.push(c));
     req.on("end", () => {
@@ -99,7 +103,7 @@ async function closedPort(): Promise<number> {
 }
 
 /** An open-mode API with an injected clock (plaintext secrets unless `sealed`). */
-async function setup(opts: { sealed?: boolean } = {}) {
+async function setup(opts: { sealed?: boolean; senders?: Record<string, AlertSender> } = {}) {
   delete process.env.F0_ADMIN_TOKEN;
   delete process.env.F0_INTERNAL_SECRET;
   delete process.env.F0_MASTER_KEY_FILE;
@@ -107,7 +111,11 @@ async function setup(opts: { sealed?: boolean } = {}) {
   if (opts.sealed) process.env.F0_MASTER_KEY = randomBytes(32).toString("base64");
   else delete process.env.F0_MASTER_KEY;
   const clock = { t: Date.now() };
-  const built = buildServer({ dbPath: ":memory:", now: () => clock.t });
+  const built = buildServer({
+    dbPath: ":memory:",
+    now: () => clock.t,
+    ...(opts.senders ? { senders: { ...senders, ...opts.senders } } : {}),
+  });
   await built.app.ready();
   const { app, db, worker } = built;
 
@@ -563,6 +571,72 @@ describe("no channel URL in any error", () => {
       await s.app.close();
     }
   });
+
+  it("a URL too long to scrub withholds the reply, and never throws its parts into an error", async () => {
+    // 5000 segments, about 80 KB: past the scrub's caps (and once past the
+    // regular-expression engine's size limit, which threw the URL back).
+    const segments = Array.from({ length: 5000 }, (_, i) => `${MARKER}${i}`).join("/");
+    const echo = await receiver((req) => ({ status: 400, body: `no index at ${req.url}` }), { maxHeaderSize: 1024 * 1024 });
+    const logs = captureLogs();
+    const s = await setup();
+    try {
+      const id = await s.channel("elasticsearch", { url: "https://placeholder.example.com/x" }, "long");
+      // Stored as one past the length cap would have been before it existed.
+      s.db.update(alertChannels).set({ config: { url: `${echo.url}/${segments}` } }).where(eq(alertChannels.id, id)).run();
+      s.enqueue([id]);
+      await s.tickAfter(0);
+      const test = await s.app.inject({ method: "POST", url: `/api/v1/alert-channels/${id}/test` });
+      expect(echo.seen.length).toBe(2);
+
+      const [attempt] = await s.deliveries(id);
+      expect(attempt?.lastError).toBe("elasticsearch responded 400: reply withheld");
+      const row = s.db.select().from(alertChannels).where(eq(alertChannels.id, id)).get();
+      expect(row?.lastError).toBe("elasticsearch responded 400: reply withheld");
+      expect(row?.lastErrorClass).toBe("HTTP 400");
+      expect(test.statusCode).toBe(400);
+      expect(test.json()).toMatchObject({ message: "test delivery failed: elasticsearch responded 400: reply withheld" });
+      const { config: _c, ...stored } = row ?? {};
+      for (const [where, value] of Object.entries({ attempt, stored, test: test.body, logs })) {
+        expect(JSON.stringify(value), where).not.toContain(MARKER);
+      }
+    } finally {
+      await s.app.close();
+    }
+  });
+
+  it("an exception a sender did not expect is stored and returned as a fixed text", async () => {
+    const thrower: AlertSender = {
+      async send() {
+        throw new SyntaxError(`Invalid regular expression: /${MARKER}|${QMARKER}/: too large`);
+      },
+    };
+    const logs = captureLogs();
+    const s = await setup({ senders: { webhook: thrower } });
+    try {
+      const id = await s.channel("webhook", { url: "https://hooks.example.com/in" });
+      s.enqueue([id]);
+      await s.tickAfter(0);
+      const test = await s.app.inject({ method: "POST", url: `/api/v1/alert-channels/${id}/test` });
+
+      const fixed = "webhook sender failed unexpectedly (SyntaxError)";
+      const [attempt] = await s.deliveries(id);
+      expect(attempt?.lastError).toBe(fixed);
+      const row = s.db.select().from(alertChannels).where(eq(alertChannels.id, id)).get();
+      expect(row?.lastError).toBe(fixed);
+      expect(row?.lastErrorClass).toBe("other");
+      expect(test.statusCode).toBe(400);
+      expect(test.json()).toMatchObject({ message: `test delivery failed: ${fixed}` });
+      // Logged server-side, by name and stack frames only.
+      expect(logs.join("\n")).toContain(fixed);
+      for (const [where, value] of Object.entries({ attempt, row, test: test.body, logs, list: await s.listed() })) {
+        expect(JSON.stringify(value), where).not.toContain(MARKER);
+        expect(JSON.stringify(value), where).not.toContain(QMARKER);
+      }
+    } finally {
+      await s.app.close();
+    }
+  });
+
 });
 
 describe("reply scrub", () => {
@@ -602,5 +676,136 @@ describe("reply scrub", () => {
     const reply = "mapper_parsing_exception: failed to parse field [event.http.path] of type [keyword] in document";
     expect(scrubbedReply(reply, url)).toBe(reply);
     expect(scrubbedReply("x".repeat(500), url)).toHaveLength(200);
+  });
+});
+
+describe("unexpected failures", () => {
+  it("names the error by its constructor, or Error when the name is not an identifier", () => {
+    expect(unexpectedFailure("loki", new TypeError("x"))).toBe("loki sender failed unexpectedly (TypeError)");
+    class Odd extends Error {}
+    Object.defineProperty(Odd, "name", { value: "odd name: with spaces" });
+    expect(unexpectedFailure("loki", new Odd("x"))).toBe("loki sender failed unexpectedly (Error)");
+    expect(unexpectedFailure("loki", "a string")).toBe("loki sender failed unexpectedly (Error)");
+    expect(unexpectedFailure("loki", null)).toBe("loki sender failed unexpectedly (Error)");
+  });
+});
+
+describe("url length cap", () => {
+  const long = (n: number) => `https://hooks.example.com/${"a".repeat(n - "https://hooks.example.com/".length)}`;
+
+  it("refuses a channel URL over 2048 characters on create and update", async () => {
+    const s = await setup();
+    try {
+      for (const kind of ["webhook", "elasticsearch", "loki"]) {
+        const res = await s.app.inject({
+          method: "POST",
+          url: "/api/v1/alert-channels",
+          payload: { kind, label: kind, config: { url: long(2049) } },
+        });
+        expect(res.statusCode, kind).toBe(400);
+        const id = await s.channel(kind, { url: long(2048) });
+        const patched = await s.app.inject({
+          method: "PATCH",
+          url: `/api/v1/alert-channels/${id}`,
+          payload: { config: { url: long(2049) } },
+        });
+        expect(patched.statusCode, kind).toBe(400);
+      }
+    } finally {
+      await s.app.close();
+    }
+  });
+
+  it("a longer URL stored before the cap keeps reading and sending", async () => {
+    const r = await receiver(() => ({ status: 200 }));
+    const s = await setup();
+    try {
+      const id = await s.channel("webhook", { url: `${r.url}/hook` });
+      const stored = `${r.url}/${"b".repeat(3000)}`;
+      s.db.update(alertChannels).set({ config: { url: stored, signing: "hmac" } }).where(eq(alertChannels.id, id)).run();
+      expect((await s.listedOne(id)).config["url"]).toBe(stored);
+      // A signing-only edit does not re-check the stored URL.
+      const res = await s.app.inject({ method: "PATCH", url: `/api/v1/alert-channels/${id}`, payload: { config: { signing: "legacy" } } });
+      expect(res.statusCode, res.body).toBe(200);
+      s.enqueue([id]);
+      await s.tickAfter(0);
+      expect(r.seen).toHaveLength(1);
+      expect(r.seen[0]?.url).toBe(`/${"b".repeat(3000)}`);
+      expect((await s.deliveries(id))[0]?.status).toBe("sent");
+    } finally {
+      await s.app.close();
+    }
+  });
+});
+
+describe("bounded reply read", () => {
+  it("reads at most REPLY_READ_MAX_BYTES of a reply and cancels the rest", async () => {
+    let pulled = 0;
+    let cancelled = false;
+    const chunk = new Uint8Array(16 * 1024).fill(0x61);
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulled += chunk.length;
+        controller.enqueue(chunk);
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const quoted = await quotedReply(new Response(body, { status: 500 }), "https://hooks.example.com/in");
+    expect(quoted).toBe("a".repeat(200));
+    expect(pulled).toBeLessThanOrEqual(REPLY_READ_MAX_BYTES + 2 * chunk.length);
+    expect(cancelled).toBe(true);
+  });
+
+  it("a receiver streaming megabytes does not hold the sender", async () => {
+    // Per request: bytes written, whether all were, and when the connection closed.
+    let written = 0;
+    let finished = false;
+    let closed: () => void = () => undefined;
+    const total = 32 * 1024 * 1024;
+    const server = createServer((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        res.writeHead(500, { "content-type": "text/plain" });
+        const chunk = Buffer.alloc(64 * 1024, 0x62);
+        const pump = () => {
+          while (written < total) {
+            written += chunk.length;
+            if (!res.write(chunk)) return void res.once("drain", pump);
+          }
+          finished = true;
+          res.end();
+        };
+        res.on("close", () => closed());
+        pump();
+      });
+    });
+    servers.push(server);
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const port = (server.address() as AddressInfo).port;
+    const s = await setup();
+    try {
+      for (const kind of ["elasticsearch", "loki", "webhook"]) {
+        written = 0;
+        finished = false;
+        const serverClosed = new Promise<void>((r) => (closed = r));
+        const id = await s.channel(kind, { url: `http://127.0.0.1:${port}` }, kind);
+        s.enqueue([id]);
+        const started = Date.now();
+        await s.tickAfter(0);
+        expect(Date.now() - started, kind).toBeLessThan(5000);
+        const [attempt] = await s.deliveries(id);
+        expect(attempt?.lastError, kind).toMatch(new RegExp(`^${kind} responded 500`));
+        expect((attempt?.lastError ?? "").length, kind).toBeLessThanOrEqual(240);
+        await s.app.inject({ method: "PATCH", url: `/api/v1/alert-channels/${id}`, payload: { enabled: false } });
+        await serverClosed;
+        // The connection was closed long before the 32 MiB were written.
+        expect(finished, kind).toBe(false);
+        expect(written, kind).toBeLessThan(total);
+      }
+    } finally {
+      await s.app.close();
+    }
   });
 });

@@ -13,7 +13,7 @@ import { enqueueAlert, type DbOrTx } from "./outbox.js";
 import { channelsFor } from "./routing.js";
 import { senders as defaultSenders } from "./senders.js";
 import type { DigestSpec, ThrottleStore } from "./throttle.js";
-import type { AlertSender } from "./types.js";
+import { SendError, stackFrames, unexpectedFailure, type AlertSender } from "./types.js";
 import type { DeliveryWorker } from "./worker.js";
 
 /** What ingest knows about an incident when it records it. */
@@ -145,7 +145,7 @@ export class AlertPipeline {
       sourceIp: "127.0.0.1",
       http: { method: "GET", host: "test.tokens.invalid", path: "/test" },
     };
-    await sender.send(config, {
+    const alert = {
       alertId: "test",
       kind: "incident",
       receivedAt: nowIso,
@@ -156,7 +156,15 @@ export class AlertPipeline {
       seenAt: nowIso,
       // A sample event, sent as every alert is: through the vault's redaction.
       event: redactEvent(event) as TriggerEvent,
-    });
+    } as const;
+    try {
+      await sender.send(config, alert);
+    } catch (err) {
+      if (err instanceof SendError) throw err;
+      // As in the worker: an unexpected exception's message is not returned or logged.
+      console.error(`channel test of ${channel.id} failed unexpectedly: ${unexpectedFailure(channel.kind, err)}\n${stackFrames(err)}`);
+      throw new Error(unexpectedFailure(channel.kind, err));
+    }
   }
 
   private closeDueWindows(tx: DbOrTx, now: number): void {

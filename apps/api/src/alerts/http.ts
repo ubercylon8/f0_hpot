@@ -73,6 +73,21 @@ const MIN_SCRUB_CHARS = 4;
 const PARTIAL_ECHO_CHARS = 8;
 /** What `last_error` quotes instead of a reply that may still echo the URL. */
 export const REPLY_WITHHELD = "reply withheld";
+/**
+ * The most bytes of a receiver's reply read for a quote: far more than the
+ * 200 characters kept, and a bound on memory whatever the receiver sends.
+ * The rest is never read; the connection is cancelled.
+ */
+export const REPLY_READ_MAX_BYTES = 64 * 1024;
+/**
+ * A channel URL longer than this, or with more scrubbable parts than
+ * MAX_SCRUB_PARTS, is not scrubbed: the reply is withheld. A real hook URL
+ * has a handful of segments and query pairs; the caps bound the work (one
+ * small pattern per part, over at most REPLY_READ_MAX_BYTES of text) and
+ * keep every pattern far below the engine's size limit.
+ */
+const MAX_SCRUB_URL_CHARS = 8192;
+const MAX_SCRUB_PARTS = 256;
 
 /**
  * The first characters of a receiver's reply, for `last_error`, scrubbed of
@@ -81,11 +96,34 @@ export const REPLY_WITHHELD = "reply withheld";
 export async function quotedReply(res: Response, channelUrl: string): Promise<string> {
   let text: string;
   try {
-    text = await res.text();
+    text = await readCapped(res, REPLY_READ_MAX_BYTES);
   } catch {
     return "(reply unreadable)";
   }
   return scrubbedReply(text, channelUrl);
+}
+
+/**
+ * At most `maxBytes` of `res`'s body, decoded as UTF-8; the rest is not
+ * read and the body is cancelled, which closes the connection.
+ */
+export async function readCapped(res: Response, maxBytes: number): Promise<string> {
+  const reader = res.body?.getReader();
+  if (!reader) return "";
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (total < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const take = value.subarray(0, maxBytes - total);
+      chunks.push(take);
+      total += take.length;
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
+  return new TextDecoder().decode(Buffer.concat(chunks));
 }
 
 /** `raw`, and what it decodes to as a URL component and as a form value. */
@@ -145,14 +183,29 @@ function urlParts(url: string): { all: string[]; secret: string[] } {
  * The first characters of `text` for `last_error`. Every part of `url` the
  * text echoes (raw or decoded, in any case) is replaced by `[url]`; if a
  * secret-bearing part, or a run of PARTIAL_ECHO_CHARS of one, can still be
- * found, the whole reply is withheld instead.
+ * found, the whole reply is withheld instead. Never throws: any failure,
+ * and a URL past the caps, withholds the reply.
  */
 export function scrubbedReply(text: string, url: string): string {
+  try {
+    return scrub(text, url);
+  } catch {
+    return REPLY_WITHHELD;
+  }
+}
+
+function scrub(text: string, url: string): string {
+  if (url.length > MAX_SCRUB_URL_CHARS) return REPLY_WITHHELD;
   const { all, secret } = urlParts(url);
+  if (all.length > MAX_SCRUB_PARTS) return REPLY_WITHHELD;
   const escape = (p: string) => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const pattern =
-    all.length === 0 ? null : new RegExp([...all].sort((a, b) => b.length - a.length).map(escape).join("|"), "gi");
-  const quoted = (pattern ? text.replace(pattern, "[url]") : text).slice(0, REPLY_QUOTE_CHARS);
+  // One small pattern per part, longest first, so a longer part is
+  // replaced before a shorter part inside it.
+  let out = text;
+  for (const part of [...all].sort((a, b) => b.length - a.length)) {
+    out = out.replace(new RegExp(escape(part), "gi"), "[url]");
+  }
+  const quoted = out.slice(0, REPLY_QUOTE_CHARS);
   const haystack = quoted.toLowerCase();
   for (const part of secret) {
     const p = part.toLowerCase();

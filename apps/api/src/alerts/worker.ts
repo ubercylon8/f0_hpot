@@ -10,7 +10,14 @@ import { SealError, type Sealer } from "../sealing.js";
 import { redactStored } from "../vault.js";
 import { blocksQueue, retryDelayMs } from "./backoff.js";
 import { sweepRetention } from "./outbox.js";
-import { failureClass, type AlertPayload, type AlertSender } from "./types.js";
+import {
+  failureClass,
+  SendError,
+  stackFrames,
+  unexpectedFailure,
+  type AlertPayload,
+  type AlertSender,
+} from "./types.js";
 
 /** A send still unsettled after this long counts as a blocking failure. */
 export const SEND_TIMEOUT_MS = 15_000;
@@ -288,7 +295,17 @@ export class DeliveryWorker {
     try {
       await sendWithTimeout(sender, config, { ...payload, event: redactStored(payload.event) as AlertPayload["event"] });
     } catch (err) {
-      this.recordFailure(channel, delivery, errorMessage(err), failureClass(err), blocksQueue(err));
+      if (err instanceof SendError) {
+        this.recordFailure(channel, delivery, err.message, failureClass(err), blocksQueue(err));
+        return true;
+      }
+      // Not a failure the sender expected: its message may hold anything
+      // (the channel URL included), so it is neither stored nor logged; the
+      // log gets the error's name and stack frames.
+      console.error(
+        `alert delivery to ${channel.id} failed unexpectedly: ${unexpectedFailure(channel.kind, err)}\n${stackFrames(err)}`,
+      );
+      this.recordFailure(channel, delivery, unexpectedFailure(channel.kind, err), "other", blocksQueue(err));
       return true;
     }
     this.recordSuccess(channel, delivery);
@@ -392,7 +409,7 @@ async function sendWithTimeout(
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
-      const err = new Error(`send timed out after ${SEND_TIMEOUT_MS} ms`);
+      const err = new SendError(`send timed out after ${SEND_TIMEOUT_MS} ms`);
       // failureClass reads the name: the class is `timeout`.
       err.name = "TimeoutError";
       reject(err);
