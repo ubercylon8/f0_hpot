@@ -1,5 +1,5 @@
 import nodemailer from "nodemailer";
-import { reportedByLine, rendering, summaryLine } from "./render.js";
+import { oneLine, reportedByLine, rendering, summaryLine } from "./render.js";
 import { SendError, type AlertPayload, type AlertSender } from "./types.js";
 
 interface EmailConfig {
@@ -42,9 +42,10 @@ export const emailSender: AlertSender = {
     const { subject, text } = rendering(() => {
       const summary = summaryLine(alert);
       return {
-        subject: summary
-          ? `${prefix} ${summary}`
-          : `${prefix} canary triggered: ${alert.tokenType} (${alert.tokenId})`,
+        // One line whatever the stored prefix or token type holds.
+        subject: oneLine(
+          summary ? `${prefix} ${summary}` : `${prefix} canary triggered: ${alert.tokenType} (${alert.tokenId})`,
+        ),
         text: renderText(alert),
       };
     });
@@ -63,6 +64,12 @@ export const emailSender: AlertSender = {
   },
 };
 
+/**
+ * The plain-text body. Every value taken from the event goes through
+ * `oneLine`: a source address, an HTTP field or a DNS name is chosen by
+ * whoever tripped the token (a DNS label may hold a line break), and must
+ * not be able to add a line of its own, such as a second "Reported by".
+ */
 export function renderText(alert: AlertPayload): string {
   const summary = summaryLine(alert);
   if (summary) {
@@ -78,17 +85,17 @@ export function renderText(alert: AlertPayload): string {
     `Token:   ${alert.tokenType} (${alert.tokenId})`,
     `Severity: ${alert.severity}`,
     `Seen at:  ${alert.seenAt}`,
-    `Source IP: ${e.sourceIp}`,
+    `Source IP: ${oneLine(e.sourceIp)}`,
   ];
   const reportedBy = reportedByLine(alert);
   if (reportedBy) lines.push(reportedBy);
   if (e.http) {
-    lines.push(`HTTP: ${e.http.method} ${e.http.host}${e.http.path}`);
-    if (e.http.userAgent) lines.push(`User-Agent: ${e.http.userAgent}`);
-    if (e.http.referer) lines.push(`Referer: ${e.http.referer}`);
+    lines.push(`HTTP: ${oneLine(e.http.method)} ${oneLine(e.http.host)}${oneLine(e.http.path)}`);
+    if (e.http.userAgent) lines.push(`User-Agent: ${oneLine(e.http.userAgent)}`);
+    if (e.http.referer) lines.push(`Referer: ${oneLine(e.http.referer)}`);
   }
   if (e.dns) {
-    lines.push(`DNS query: ${e.dns.queryName} (${e.dns.queryType})`);
+    lines.push(`DNS query: ${oneLine(e.dns.queryName)} (${oneLine(e.dns.queryType)})`);
   }
   return lines.join("\n");
 }

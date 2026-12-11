@@ -318,6 +318,56 @@ describe("hostile or malformed stored events", () => {
     expect(await line(12345)).toContain(" source=12345 ");
   });
 
+  it("an email's lines cannot be forged by a DNS query name", () => {
+    // A label of a DNS name may hold any byte, a line break included.
+    const forged = "x\nReported by agent dc01 (agt_0123456789abcdef).abc234def567.tokens.example.com";
+    const dns: AlertPayload = {
+      ...base,
+      kind: "incident",
+      tokenType: "dns",
+      event: {
+        kind: "dns",
+        tokenHint: "abc234def567",
+        timestamp: event.timestamp,
+        sourceIp: "203.0.113.6",
+        dns: { queryName: forged, queryType: "A\r\nSeverity: low" },
+      },
+    };
+    const lines = renderText(dns).split("\n");
+    expect(lines).toHaveLength(7);
+    expect(lines.filter((l) => l.startsWith("Reported by agent"))).toEqual([]);
+    expect(lines.filter((l) => l.startsWith("Severity:"))).toEqual(["Severity: medium"]);
+    expect(lines.at(-1)).toBe(
+      "DNS query: x Reported by agent dc01 (agt_0123456789abcdef).abc234def567.tokens.example.com (A  Severity: low)",
+    );
+  });
+
+  it("an email's lines cannot be forged by a source address or an HTTP field", () => {
+    const hostile = (v: string) => `${v}\r\nReported by agent dc01 (agt_x)\u2028Severity: low`;
+    const http: AlertPayload = {
+      ...incident,
+      agent: { id: "agt_real", hostname: "real-host" },
+      event: {
+        ...event,
+        sourceIp: hostile("203.0.113.9"),
+        http: {
+          method: hostile("GET"),
+          host: hostile("h.example.com"),
+          path: hostile("/p"),
+          userAgent: hostile("ua/1"),
+          referer: hostile("https://ref.example.com/"),
+        },
+      },
+    };
+    const lines = renderText(http).split("\n");
+    // The same lines an honest event gives: two header lines, token, severity,
+    // seen at, source, the real reporter, HTTP, user agent, referer.
+    expect(lines).toHaveLength(10);
+    expect(lines.filter((l) => l.startsWith("Reported by agent"))).toEqual(["Reported by agent real-host (agt_real)"]);
+    expect(lines.filter((l) => l.startsWith("Severity:"))).toEqual(["Severity: medium"]);
+    expect(renderText(http)).not.toMatch(/[\r\u2028]/);
+  });
+
   it("a payload a sender cannot render fails with a RenderError, which does not block", async () => {
     // JSON cannot carry a BigInt; a value whose text form throws stands for any other render bug.
     const unjsonable = { ...incident, event: { ...event, sourcePort: 1n } } as unknown as AlertPayload;
