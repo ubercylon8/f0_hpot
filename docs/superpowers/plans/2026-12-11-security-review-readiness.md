@@ -395,7 +395,7 @@ it("open-mode login answers 204 without a cookie", …);
 
 **Files:**
 - Create: `apps/api/src/audit.ts`, `apps/api/src/routes/audit.ts`
-- Modify: `apps/api/src/server.ts`, `apps/api/src/route-access.ts`, `apps/api/src/principal.ts`, `apps/api/src/routes/auth.ts`, `apps/api/src/routes/tokens.ts` (the ingest handler), `apps/api/src/db/index.ts`, `apps/api/src/db/schema.ts`
+- Modify: `apps/api/src/server.ts`, `apps/api/src/route-access.ts`, `apps/api/src/principal.ts`, `apps/api/src/routes/auth.ts`, `apps/api/src/routes/tokens.ts` (the ingest handler), `apps/api/src/routes/alerts.ts`, `apps/api/src/routes/enrollment.ts`, `apps/api/src/routes/releases.ts`, `apps/api/src/routes/codesign.ts`, `apps/api/src/routes/agents.ts`, `apps/api/src/routes/pipeline.ts` (each gets its `audit` declarations), `apps/api/src/db/index.ts`, `apps/api/src/db/schema.ts`
 - Test: `apps/api/src/audit.test.ts`; add a row to `MATRIX` in `authz.test.ts`
 
 **Interfaces:**
@@ -423,7 +423,7 @@ it("records a write with its actor, target and outcome", async () => {
 it("records every 403", …);                       // viewer POST /tokens → action token.create, outcome denied, detail.permission "tokens:write"
 it("records a cross-site refusal", …);            // detail.reason "cross_site"
 it("records a failed write as error", …);         // POST /tokens {type:"nope"} → 400 → outcome error
-it("does not record reads", …);                   // GET /tokens, GET /incidents → no rows
+it("does not record reads", …);                   // GET /tokens, GET /incidents → the reads add no row (compare the row count before and after; start-up events may already be there)
 it("records sign-in, failed sign-in and sign-out", …);
 // the failed row has actorKind anonymous, a source_ip, and JSON.stringify(row) does not contain the key that was tried
 it("records an expired key once an hour", …);     // three uses → one key.expired_use row; clock +1 h, one more use → two
@@ -544,7 +544,7 @@ it("status shows secretsAtRest, open mode and admin-token use to an admin only",
 - Produces in `sealed-columns.ts`:
   - `CHANNEL_SECRET_FIELDS = ["secret", "smtp_pass", "password"] as const`.
   - `sealChannelConfig(sealer: Sealer, channelId: string, config: Record<string, unknown>): Record<string, unknown>` and `openChannelConfig(...)` with the same signature — only the three fields are touched, and only when they are non-empty strings; additional data `aadFor("alert_channels", "config." + field, channelId)`.
-  - `SEALED_COLUMNS` entries named `release_keys.private_key`, `code_signing_certs.pfx`, `code_signing_certs.passphrase`, `alert_channels.config`, each sealing the rows whose value does not start with `SEALED_PREFIX`. Additional data is `aadFor(<table>, <column>, <row id>)`.
+  - `SEALED_COLUMNS` entries named `release_keys.private_key`, `code_signing_certs.pfx`, `code_signing_certs.passphrase`, `alert_channels.config`, each sealing the rows whose value does not start with `SEALED_PREFIX`, with additional data `aadFor(<table>, <column>, <row id>)` — except `alert_channels.config`, which is not sealed whole: its entry seals each non-empty secret field that does not start with `SEALED_PREFIX` through `sealChannelConfig` (additional data `aadFor("alert_channels", "config." + field, id)`).
 - Every reader and writer of those columns takes the `Sealer`: `generateReleaseKey`, `signManifestWithStoredKey`, `insertCert`, `generateCodeSignCert`, `storeUploadedCodeSignCert`, `signWindowsExe`, `signMachO`, `signReleaseBinaries`, and the route registrars that call them (`registerReleaseRoutes`, `registerCodeSignRoutes`, `registerAlertRoutes`). `DeliveryWorker`'s options and `AlertPipeline`'s options gain `sealer: Sealer`; `attemptChannel` and `testChannel` pass `openChannelConfig(...)` to the sender. A `SealError` there is a failed attempt with the error text `stored secret could not be opened`; it is not thrown out of the tick.
 - Channel create and update seal before writing. `maskSecrets` output is unchanged (a sealed field is still shown as the mask), and a mask or empty string sent back on update still means "keep what is stored".
 - A passphrase or channel secret that starts with `f0enc:` or contains a line break is refused with `400`.
@@ -593,7 +593,7 @@ it("works in plaintext mode exactly as before", …);          // no key: column
 
 **Files:**
 - Create: `apps/api/src/vault.ts`
-- Modify: `apps/api/src/routes/tokens.ts`, `apps/api/src/alerts/worker.ts`, `apps/api/src/sealed-columns.ts`, `apps/api/src/server.ts`, `apps/api/src/db/index.ts`, `apps/api/src/db/schema.ts`
+- Modify: `apps/api/src/routes/tokens.ts`, `apps/api/src/alerts/pipeline.ts`, `apps/api/src/alerts/worker.ts`, `apps/api/src/sealed-columns.ts`, `apps/api/src/server.ts`, `apps/api/src/db/index.ts`, `apps/api/src/db/schema.ts`
 - Test: `apps/api/src/vault.test.ts`
 
 **Interfaces:**
@@ -638,7 +638,7 @@ it("never leaves a listed field behind, whatever its type", () => {            /
 it("is idempotent and leaves other events alone", …);       // split(split(e).event) adds nothing; a gateway http event is returned equal
 it("drops a captured list supplied by the sender", …);      // { captured: "x" } and { captured: [{ name: 1 }] } → no captured key
 it("an SSH login's password is in no stored event, alert payload or read route", async () => {
-  // webhook and elasticsearch channels; agent.report({ tokenId, event: agentEvent(tokenId, { event: "credential_attempt", user: "root", password: pw }) })
+  // webhook and elasticsearch channels; `tokenId` comes from `agent.sensorToken()` so the report is for a token this agent was given; agent.report({ tokenId, event: agentEvent(tokenId, { event: "credential_attempt", user: "root", password: pw }) })
   // then worker.tick()
   expect(JSON.stringify(allRows("incidents"))).not.toContain(pw);
   expect(JSON.stringify(allRows("alerts"))).not.toContain(pw);
@@ -753,7 +753,7 @@ it("status reports the retention in effect", …);
 
 **Files:**
 - Modify: `apps/api/src/routes/tokens.ts` (ingest), `apps/api/src/routes/agents.ts`, `apps/api/src/enrollment.ts`, `apps/api/src/db/index.ts`, `apps/api/src/db/schema.ts`, `apps/api/src/server.ts`
-- Test: `apps/api/src/agent-trust.test.ts`; adapt `apps/api/src/ingest.test.ts`, `apps/api/src/alert-pipeline.test.ts`, `apps/api/src/alert-routing.test.ts`
+- Test: `apps/api/src/agent-trust.test.ts`; adapt `apps/api/src/ingest.test.ts`, `apps/api/src/alert-pipeline.test.ts`, `apps/api/src/alert-routing.test.ts`, `apps/api/src/auth.test.ts`, `apps/api/src/rate-limit.test.ts`
 
 **Interfaces:**
 - Consumes: `request.principal` (Task 2); `recordAudit`, `actorOf`, `request.audit` (Task 4); `agentFixture`, `agentEvent` (Task 2).
@@ -927,7 +927,7 @@ it("a refused enrollment raises agent_enroll_refused", …);                    
   ```
 - `tcpserver.go`: `serveTCPSensor` keeps its signature and now only listens and calls `serveListener(ctx, name, ln, tokenID, handle, report)`, which wraps the listener with `limitListener(ln, maxSensorConns)`, wraps each connection with `capConn(conn, now + connTotal)` and runs the handler under `guardConn`.
 - SSH: the sensor listens itself and calls `server.Serve(limitListener(ln, maxSensorConns))`; `sshIdleTimeout = 30 * time.Second` and `sshMaxTimeout = 300 * time.Second` (package variables) are set as the server's `IdleTimeout` and `MaxTimeout`.
-- HTTP login: served through `limitListener` too; the login handler wraps the body with `http.MaxBytesReader(w, r.Body, 64<<10)` before `ParseForm`. An over-long form is still reported as an attempt, with whatever was parsed.
+- HTTP login: served through `limitListener` and `capConn` too (the same 128-connection cap and 60 seconds in total per connection); the login handler wraps the body with `http.MaxBytesReader(w, r.Body, 64<<10)` before `ParseForm`. An over-long form is still reported as an attempt, with whatever was parsed.
 - RDP: `handleRDPConn` indexes `x224[0]` after a read loop that may have read nothing. It must check the length the TPKT header announces (at least 11, at most the buffer) and that the bytes arrived, and close otherwise. The 200 ms pause before the TLS upgrade becomes `var rdpTLSPause = 200 * time.Millisecond`.
 - SMB2: `smbSessionLoop` reads SecurityBufferOffset at bytes 78–80 and the length at 80–82; `truncateToFirstMessage` reads 76–78 and 78–80. MS-SMB2 2.2.5 puts them at 76 and 78 (64-byte header, then StructureSize 2, Flags 1, SecurityMode 1, Capabilities 4, Channel 4). Both callers use one new function, `smb2SecurityBuffer(msg []byte) (blob []byte, ok bool)`, which reads 76 and 78 and returns `ok == false` when the range leaves the message.
 - Produces in `testconn_test.go`: `newScriptConn(input []byte) *scriptConn` — a `net.Conn` whose reads return `input` and then `io.EOF`, whose writes are kept (up to 1 MiB) in `Written()`, whose deadlines do nothing and whose `RemoteAddr` is `192.0.2.1:40000`. Task 12 uses it.
@@ -1381,7 +1381,7 @@ test("Caddy accepts the rendered file", …);
 test("the master key reaches the api service and not the gateway", …);
 // `docker compose -f deploy/docker-compose.yml --env-file <temp .env with a run-time key> config --format json`:
 // services.api.environment.F0_MASTER_KEY is set; services.gateway.environment and services.console.environment have no F0_MASTER_KEY*
-test("every variable of spec §4.12 is in AGENTS.md and deploy/.env.example", …);   // the eight names of the table
+test("every variable of spec §4.12 is in AGENTS.md and deploy/.env.example", …);   // the nine variables in the table's eight rows
 ```
 
 - [ ] **Step 2: Run** `node --test deploy/` — FAIL.
@@ -1401,7 +1401,7 @@ This task changes how every service starts. It is accepted only if the upgrade i
 **Interfaces:**
 - Fixed choices:
   - Every service runs as uid and gid 1000 (the `node` user in the Node images).
-  - `deploy/entrypoint.sh` (POSIX `sh`, licence header) is the entrypoint of the `api` and `web` images. Started as root, it gives each existing directory named in `F0_OWN_DIRS` to 1000:1000 (`chown -R`), then replaces itself with the command running as 1000:1000 with no supplementary groups. Started as any other user, it runs the command directly. The `api` image sets `F0_OWN_DIRS="/data /release-bin"` and drops with `setpriv`; the `web` image sets `F0_OWN_DIRS="/data /config"` and drops with a tool installed in that image (`apk add --no-cache setpriv` or `su-exec`).
+  - `deploy/entrypoint.sh` (POSIX `sh`, licence header) is the entrypoint of the `api` and `web` images. Started as root, it gives each existing directory named in `OWN_DIRS` to 1000:1000 (`chown -R`), then replaces itself with the command running as 1000:1000 with no supplementary groups. Started as any other user, it runs the command directly. The `api` image sets `OWN_DIRS="/data /release-bin"` and drops with `setpriv`; the `web` image sets `OWN_DIRS="/data /config"` and drops with a tool installed in that image (`apk add --no-cache setpriv` or `su-exec`).
   - The `gateway` image has no volume: `USER node`, no entrypoint.
   - The Caddy binary in `caddy:2-alpine` carries a file capability; if it then refuses to start as uid 1000 (`operation not permitted`), the `web` image clears it with `setcap -r /usr/bin/caddy`.
   - Compose, every service: `cap_drop: [ALL]` and `security_opt: ["no-new-privileges:true"]`. `api` and `console` add back `CHOWN`, `SETUID`, `SETGID` (needed by the entrypoint only; the process has none after the drop). `gateway` and `console` bind low ports through `sysctls: { net.ipv4.ip_unprivileged_port_start: "0" }`. Adding `NET_BIND_SERVICE` does not work here: Docker grants a capability to a non-root process only as a file capability, and `no-new-privileges` switches those off.
@@ -1452,10 +1452,10 @@ The workflow runs only on a tag, so it cannot be run here. The workflow audit mu
 - Consumes: `update.UpdatePublicKey` (set with `-ldflags -X`; today nothing sets it in CI, so CI-built agents never update); `newerThan` (Task 13), which needs the release version to be a plain dotted number with an optional leading `v` — the tag.
 - Produces:
   - `agent/Makefile`: `UPDATE_PUBKEY ?=`; when it is not empty `LDFLAGS` gains `-X github.com/f0rt1ka/f0-deception-agent/internal/update.UpdatePublicKey=$(UPDATE_PUBKEY)`.
-  - `agent/main.go`: a `--version` flag that prints two lines and exits 0: `version <version>` and `update-key <first 16 hex characters of the SHA-256 of the embedded key, or "none">`.
+  - `agent/main.go`: a `--version` flag that prints two lines and exits 0: `version <version>` and `update-key <first 16 hex characters of the SHA-256 of the decoded 32 public-key bytes of the embedded key, or "none">`.
   - `release.yml`:
     - the step that derives `F0_RELEASE_PUB_B64` from `secrets.RELEASE_ED25519_KEY` moves before the build, and the build becomes `make release VERSION="$VERSION" UPDATE_PUBKEY="$F0_RELEASE_PUB_B64"` (values reach `run:` through `env:`, never by `${{ }}` inside the script);
-    - a self-check step runs the linux/amd64 binary with `--version` and fails unless its `update-key` line equals the fingerprint of the derived key;
+    - a self-check step runs the linux/amd64 binary with `--version` and fails unless its `update-key` line equals the fingerprint of the derived key (the same SHA-256 of the decoded 32 public-key bytes, first 16 hex characters);
     - `anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4` with `format: spdx-json`, the `agent` directory as its path, an output file `f0-deception-agent.spdx.json`, and its own uploads switched off; the existing publish step attaches that file;
     - `actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2` with `subject-path` covering the release binaries and the manifest;
     - job `permissions` become `contents: write`, `id-token: write`, `attestations: write`, and nothing else.
@@ -1486,7 +1486,7 @@ func TestVersionFlagReportsTheEmbeddedUpdateKey(t *testing.T) {
 
 **Files:**
 - Create: `apps/web/src/lib/session.tsx`, `scripts/e2e/session-ui.mjs`
-- Modify: `apps/web/src/lib/api.ts`, `apps/web/src/App.tsx`, `apps/web/src/components/LoginView.tsx`, `apps/web/src/components/layout/AppShell.tsx`, every file in `apps/web/src/pages/`, `apps/web/vite.config.ts`, `scripts/e2e/lib.mjs`, `scripts/e2e/seed.mjs`, `package.json` (add the script to `e2e:ui`)
+- Modify: `apps/web/src/api.ts`, `apps/web/src/App.tsx`, `apps/web/src/components/LoginView.tsx`, `apps/web/src/components/layout/AppShell.tsx`, every file in `apps/web/src/pages/`, `apps/web/vite.config.ts`, `scripts/e2e/lib.mjs`, `scripts/e2e/seed.mjs`, `package.json` (add the script to `e2e:ui`)
 
 **Interfaces:**
 - Consumes: `POST /auth/login` (sets the cookie, `204`), `POST /auth/logout`, `GET /auth/me` → `meResponseSchema`, `403 { error: "forbidden", permission }`, `403 { error: "cross_site" }` (Tasks 2 and 3); `Permission`, `MeResponse` from `@f0/deception-shared`; the policy `CONSOLE_CSP` of Task 19, which the built console must satisfy.
@@ -1524,7 +1524,7 @@ func TestVersionFlagReportsTheEmbeddedUpdateKey(t *testing.T) {
 
 **Files:**
 - Create: `apps/web/src/pages/audit.tsx`, `scripts/e2e/audit-ui.mjs`
-- Modify: `apps/web/src/pages/settings.tsx`, `apps/web/src/lib/api.ts`, `apps/web/src/App.tsx`, `apps/web/src/components/layout/AppShell.tsx`, `scripts/e2e/settings-ui.mjs`, `package.json`
+- Modify: `apps/web/src/pages/settings.tsx`, `apps/web/src/api.ts`, `apps/web/src/App.tsx`, `apps/web/src/components/layout/AppShell.tsx`, `scripts/e2e/settings-ui.mjs`, `package.json`
 
 **Interfaces:**
 - Consumes: `useSession`, `<Can>`, `createKey` (Task 22); `POST /auth/keys` body `{ label, role, expires_in_days? }` → `{ id, key, label, role, expiresAt }`; `GET /auth/keys` → `accessKeyRowSchema[]`; `GET /status` → `secretsAtRest`, `authOpenMode`, `envAdminLastUsedAt` (admin only) and `retention`; `GET /audit` → `auditPageSchema`, with `before`, `limit`, `action`, `actor`, `outcome`, `since`, `until`.
@@ -1544,7 +1544,7 @@ func TestVersionFlagReportsTheEmbeddedUpdateKey(t *testing.T) {
 ### Task 24: Reveal, reporting agent, sensor state, re-enrollment, webhook signing
 
 **Files:**
-- Modify: `apps/web/src/pages/incidents.tsx`, `agents.tsx`, `channels.tsx`, `apps/web/src/lib/api.ts`, `scripts/e2e/lib.mjs`, `scripts/e2e/incidents-ui.mjs`, `agents-ui.mjs`, `channels-ui.mjs`
+- Modify: `apps/web/src/pages/incidents.tsx`, `agents.tsx`, `channels.tsx`, `apps/web/src/api.ts`, `scripts/e2e/lib.mjs`, `scripts/e2e/incidents-ui.mjs`, `agents-ui.mjs`, `channels-ui.mjs`
 
 **Interfaces:**
 - Consumes: incident reads with `event.captured: { name, length, expired? }[]`, `agentId`, and `agent: { id, hostname } | null`; `POST /incidents/:id/reveal` → `{ secrets }`, `410` after expiry (Task 7); `GET /agents` sensors with `state`, `stateError`, `stateAt`, `panics`, and rows with `reenrollUntil`; `POST /agents/:id/reenroll` (Tasks 9 and 10); channel reads with `signing`, and `PATCH /alert-channels/:id` accepting `config.signing` (Task 16); `useSession().can` (Task 22).
@@ -1588,7 +1588,7 @@ func TestVersionFlagReportsTheEmbeddedUpdateKey(t *testing.T) {
 | 6 | Enrolling the first agent's hostname again is `409`; after `POST /agents/:id/reenroll` it succeeds once and is `409` again | 8 |
 | 7 | Four bytes `03 00 00 0b` sent to the RDP port and the connection closed: the agent process is still running, its next heartbeat arrives, and the SSH port still answers | 9 |
 | 8 | A `POST` with the session cookie and `sec-fetch-site: cross-site` is `403 cross_site`; the same with `same-origin` succeeds | 4 |
-| 9 | The database file and its `-wal` contain none of: the password, the webhook secret, the Elasticsearch password, a code-signing passphrase, and the base64 of the fixed 16-byte PKCS#8 Ed25519 header (computed in the script from its DER bytes), with which every unsealed release private key begins | 5 |
+| 9 | The database file and its `-wal` contain none of: the password, the webhook secret, the Elasticsearch password, a code-signing passphrase, and the base64 of the first 15 bytes of the fixed 16-byte PKCS#8 Ed25519 header (20 characters, no padding, computed in the script from its DER bytes), with which every unsealed release private key begins | 5 |
 | 10 | The API started on the same database without `F0_MASTER_KEY` exits non-zero and prints a line naming `F0_MASTER_KEY` | 5 |
 | 11 | `SIGTERM` to the API: exit code 0 in under 10 seconds, and it starts again on the same database | 14 |
 | 12 | The built console (`apps/web/dist`), served by a small static server inside the script that sends `CONSOLE_CSP` from `deploy/install-lib.mjs` and proxies `/api` to the API: sign in and open every page, a token's detail, an incident's detail, the audit page, and raise one toast and one dialog; no `securitypolicyviolation` event and no CSP message in the browser console | §4.9 |
@@ -1608,8 +1608,8 @@ Every example uses `example.com`, RFC 5737 addresses and `<placeholder>` values.
 
 - [ ] **Step 1: `docs/SECURITY-OVERVIEW.md`** — the document a reviewer reads first. Sections, in this order: what the product is and its trust boundaries (console users, gateway, agents, attackers reaching tokens and sensors); principals and the role table of §4.1; sessions and the cross-site rule; the audit log (what is recorded, what is not, retention); secrets at rest (what is sealed, the format, the four start-up rules, rotation, what the master key does not protect against — a host that holds both the key and the database); captured credentials (the two field names, the vault, Reveal, retention, and that SSH commands, environment variables and what the gateway records about a request are **not** vaulted); agent trust (binding, re-enrollment, forward-only updates, sensor state and the five alerts); edge rules and how each is enforced (Semgrep rule ids, the schema caps, the tests); outbound requests; containers (or "not done", with the reason, if Task 20 was blocked); release supply chain (SBOM, provenance, and that the release workflow has not been exercised before the first tag); known limits (single tenant, no user accounts, the audit log is not hash-chained or forwarded, alert channels may send to private addresses, `'unsafe-inline'` for styles in the console policy and why); how to verify each claim (the test or script that proves it, taken from the acceptance map below).
 - [ ] **Step 2: `CHANGELOG.md`, under `## [Unreleased]`**, an "Upgrade notes" block in this order: (1) captured credential values older than 30 days are deleted by the first sweep — set `F0_CREDENTIAL_RETENTION_DAYS` before upgrading to keep them; (2) an API with no admin token, no internal secret and no key refuses to start unless `F0_OPEN_MODE=1`; (3) "Encrypting secrets at rest": generate a key with `openssl rand -base64 32`, set `F0_MASTER_KEY` or `F0_MASTER_KEY_FILE`, restart; from then on the API will not start without it; keep it out of database backups; rotation with `F0_MASTER_KEY_OLD`; (4) existing keys become `admin`; new keys need a role; (5) the console signs in with a session — nothing to do; (6) alerts and MCP results no longer contain `event.detail.password` or `hashcat`; use Reveal; (7) existing webhooks keep the legacy header until switched; (8) MCP over HTTP needs a bearer key on every request and listens on loopback unless `F0_MCP_HOST` is set; (9) re-installing an agent on a host whose record exists needs "Allow re-enrollment"; (10) agent events already spooled for a sensor removed before the upgrade are refused; (11) scripts that posted agent-style incidents with a console key or the internal secret must enroll an agent; (12) containers run as uid 1000 and the first start re-owns the data volume and `deploy/release-bin` (only if Task 20 shipped); (13) website clone refuses private addresses unless `F0_CLONE_ALLOW_PRIVATE=1`; (14) agents built from a non-release version (`dev`, or a commit between tags) do not self-update. Then the usual Added / Changed / Fixed / Security entries.
-- [ ] **Step 3: `AGENTS.md`.** Check the env table has all eight rows of spec §4.12 (earlier tasks added them). Invariants: rewrite the auth invariant (every route declares a permission or scope; an undeclared route is refused; one `resolvePrincipal`); add "secrets in the database are sealed through `sealing.ts`; a new secret column is added to `SEALED_COLUMNS`", "a captured credential field is added to both lists (`packages/shared/src/security.ts` and `agent/internal/sensors/captured.go`)", "the agent event path is for agent principals only"; update the repo layout and roadmap lines. `CLAUDE.md`: the trigger-flow steps 3 and 5 gain one sentence each (vault split at ingest; token binding).
-- [ ] **Step 4: `ARCHITECTURE.md`.** Component sections for principals and route declarations, sessions, audit, sealing, the vault, the agent monitor; the trigger flow gains the split and the binding check; the "why" for each of the sixteen calls in spec §9, briefly.
+- [ ] **Step 3: `AGENTS.md`.** Check the env table has all nine variables (eight rows) of spec §4.12 (earlier tasks added them). Invariants: rewrite the auth invariant (every route declares a permission or scope; an undeclared route is refused; one `resolvePrincipal`); add "secrets in the database are sealed through `sealing.ts`; a new secret column is added to `SEALED_COLUMNS`", "a captured credential field is added to both lists (`packages/shared/src/security.ts` and `agent/internal/sensors/captured.go`)", "the agent event path is for agent principals only"; update the repo layout and roadmap lines. `CLAUDE.md`: the trigger-flow steps 3 and 5 gain one sentence each (vault split at ingest; token binding).
+- [ ] **Step 4: `ARCHITECTURE.md`.** Component sections for principals and route declarations, sessions, audit, sealing, the vault, the agent monitor; the trigger flow gains the split and the binding check; the "why" for each of the calls 1–31 in spec §9, briefly.
 - [ ] **Step 5: `docs/AGENT-GUIDE.md`.** Enrollment: the `409` and what the operator does. Sensor state and the alerts. Trigger spool: a `422` is dropped. Signed self-update: forward-only, the version form, `--version` to check the embedded key. Retirement: the legacy state file is removed after migration.
 - [ ] **Step 6: `docs/ALERTING.md`.** The five new system alerts with their severities. Alert payload: `captured` replaces credential fields. Webhook signing with a verification example for a receiver, in Node:
 
