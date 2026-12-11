@@ -28,6 +28,17 @@ afterEach(async () => {
 
 const PRIVATE = "SQLITE_CONSTRAINT: UNIQUE constraint failed: api_keys.key_hash at /var/lib/f0/api.db";
 
+/** Thrown values that are not Errors; each must be a 500 with the fixed body. */
+const THROWN: Record<string, unknown> = {
+  null: null,
+  undefined: undefined,
+  string: PRIVATE,
+  number: 400,
+  // Looks like an HTTP error, but is no Error: not trusted for its status or its words.
+  object: { statusCode: 400, message: PRIVATE },
+  "object-200": { statusCode: 200, message: PRIVATE },
+};
+
 interface LogLine {
   level: number;
   reqId?: string;
@@ -74,6 +85,12 @@ async function setup(mode: "open" | "closed" = "open") {
   app.get("/api/v1/throws-409", { config: { permission: "read" } }, async (_request, reply) => {
     return reply.conflict("already there");
   });
+  // Values that are not an Error, as a library or a careless handler may throw them.
+  for (const [name, value] of Object.entries(THROWN)) {
+    app.get(`/api/v1/throws-${name}`, { config: { permission: "read" } }, async () => {
+      throw value;
+    });
+  }
   app.log.level = "silent";
   await app.ready();
   return { app, lines };
@@ -101,6 +118,23 @@ describe("a 5xx answer", () => {
       expect(lines, url).toHaveLength(1);
       expect(lines[0]?.reqId).toBe(body["requestId"]);
       expect(lines[0]?.err?.message).toBe(PRIVATE);
+    }
+  });
+
+  it("a thrown value that is not an Error is a 500 with the fixed body, and is logged", async () => {
+    const { app, lines } = await setup();
+    for (const name of Object.keys(THROWN)) {
+      const url = `/api/v1/throws-${name}`;
+      lines.length = 0;
+      const res = await app.inject({ method: "GET", url });
+      expect(res.statusCode, url).toBe(500);
+      const body = res.json() as Record<string, unknown>;
+      expect(body, url).toEqual({ error: "internal_error", message: "Internal server error", requestId: body["requestId"] });
+      expect(typeof body["requestId"], url).toBe("string");
+      expect(res.body, url).not.toContain("SQLITE");
+      expect(res.body, url).not.toContain("TypeError");
+      expect(lines, url).toHaveLength(1);
+      expect(lines[0]?.reqId, url).toBe(body["requestId"]);
     }
   });
 

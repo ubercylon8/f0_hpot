@@ -1,6 +1,6 @@
 import http from "node:http";
 import type { Socket } from "node:net";
-import Fastify, { type FastifyInstance } from "fastify";
+import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import sensible from "@fastify/sensible";
 import rateLimit from "@fastify/rate-limit";
 import { placeholderSecretRefusal, retentionStatusSchema } from "@f0/deception-shared";
@@ -176,16 +176,23 @@ export function buildServer(
   // database's or a library's and stays in the log, on one error line with
   // the same id. Anything below 500 is passed on to Fastify's own handler,
   // so validation errors, the refusals handlers send, the rate limiter's
-  // 429 and its headers, 413 and 404 keep their shape and words.
+  // 429 and its headers, 413 and 404 keep their shape and words. A thrown
+  // value that is not an Error (null, a string, a plain object that looks
+  // like an HTTP error) names no status anyone vouched for: it is a 500.
+  const internalError = (request: FastifyRequest, reply: FastifyReply, status: number) =>
+    reply.code(status).send({ error: "internal_error", message: "Internal server error", requestId: request.id });
   app.setErrorHandler((error: Error & { statusCode?: unknown; status?: unknown }, request, reply) => {
+    const thrown: unknown = error;
+    if (!(thrown instanceof Error)) {
+      request.log.error({ err: thrown, reqId: request.id }, "request failed");
+      return internalError(request, reply, 500);
+    }
     const declared = typeof error.statusCode === "number" ? error.statusCode : error.status;
     const clientError = typeof declared === "number" && declared >= 400 && declared < 500;
     if (clientError) return reply.send(error);
     const status = typeof declared === "number" && declared >= 500 && declared <= 599 ? declared : 500;
     request.log.error({ err: error, reqId: request.id }, "request failed");
-    return reply
-      .code(status)
-      .send({ error: "internal_error", message: "Internal server error", requestId: request.id });
+    return internalError(request, reply, status);
   });
   app.register(sensible);
   // Generous global ceiling; sign-in, enrollment and the routes that start

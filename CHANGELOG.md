@@ -210,7 +210,8 @@ back.
 28. **A server error no longer carries its cause.** Every `5xx` answer is
     `{"error":"internal_error","message":"Internal server error",
     "requestId":"<id>"}`; the cause is in the API's log under that id.
-    `4xx` answers are unchanged. Three `500` answers keep a code of their
+    So is the answer to anything thrown that is not an error object (`null`,
+    a string, a plain object naming a status). `4xx` answers are unchanged. Three `500` answers keep a code of their
     own: `route_unclassified`, `secret_unreadable` and `audit_unavailable`.
 
 #### Encrypting secrets at rest
