@@ -118,6 +118,8 @@ export const alertChannels = sqliteTable("alert_channels", {
   failingSince: text("failing_since"),
   lastSuccessAt: text("last_success_at"),
   lastError: text("last_error"),
+  // failureClass of the last failure: what channel health and system alerts say.
+  lastErrorClass: text("last_error_class"),
   // Turned off by the pre-outbox circuit breaker, marked once at upgrade.
   legacyBreakerDisabled: integer("legacy_breaker_disabled", { mode: "boolean" })
     .notNull()

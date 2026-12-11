@@ -10,7 +10,7 @@ import { SealError, type Sealer } from "../sealing.js";
 import { redactStored } from "../vault.js";
 import { blocksQueue, retryDelayMs } from "./backoff.js";
 import { sweepRetention } from "./outbox.js";
-import type { AlertPayload, AlertSender } from "./types.js";
+import { failureClass, type AlertPayload, type AlertSender } from "./types.js";
 
 /** A send still unsettled after this long counts as a blocking failure. */
 export const SEND_TIMEOUT_MS = 15_000;
@@ -27,7 +27,12 @@ export interface WorkerOpts {
   sealer: Sealer;
   now?: () => number;
   rand?: () => number;
-  onResult?: (channelId: string, ok: boolean, error?: string) => void;
+  /**
+   * After each attempt. On a failure, `error` is the failure's text (it may
+   * quote the receiver; shown in the console only) and `reasonClass` is
+   * `failureClass` of it (what channel health and system alerts say).
+   */
+  onResult?: (channelId: string, ok: boolean, error?: string, reasonClass?: string) => void;
   onTick?: (now: number) => void;
   onDelivered?: (deliveryId: string) => void;
   onDead?: (deliveryIds: string[]) => void;
@@ -255,12 +260,12 @@ export class DeliveryWorker {
 
     const sender = this.opts.senders[channel.kind];
     if (!sender) {
-      this.recordFailure(channel, delivery, `no sender for channel kind "${channel.kind}"`, false);
+      this.recordFailure(channel, delivery, `no sender for channel kind "${channel.kind}"`, "other", false);
       return true;
     }
     if (!alert) {
       // Unreachable while the foreign key holds; never leave the row `sending`.
-      this.recordFailure(channel, delivery, `alert ${delivery.alertId} not found`, false);
+      this.recordFailure(channel, delivery, `alert ${delivery.alertId} not found`, "other", false);
       return true;
     }
 
@@ -273,7 +278,7 @@ export class DeliveryWorker {
       console.warn(`alert delivery to ${channel.id} failed: ${err.message}`);
       // This channel's attempt fails; the other channels in the tick go on.
       // Not blocking: the endpoint is not down, and a retry will not help either.
-      this.recordFailure(channel, delivery, SECRET_UNAVAILABLE, false);
+      this.recordFailure(channel, delivery, SECRET_UNAVAILABLE, "other", false);
       return true;
     }
 
@@ -283,7 +288,7 @@ export class DeliveryWorker {
     try {
       await sendWithTimeout(sender, config, { ...payload, event: redactStored(payload.event) as AlertPayload["event"] });
     } catch (err) {
-      this.recordFailure(channel, delivery, errorMessage(err), blocksQueue(err));
+      this.recordFailure(channel, delivery, errorMessage(err), failureClass(err), blocksQueue(err));
       return true;
     }
     this.recordSuccess(channel, delivery);
@@ -315,6 +320,7 @@ export class DeliveryWorker {
     channel: Channel,
     delivery: Delivery,
     message: string,
+    reasonClass: string,
     blocking: boolean,
   ): void {
     const now = this.now();
@@ -359,7 +365,7 @@ export class DeliveryWorker {
         .run();
       return true;
     });
-    if (recorded) this.callHook("onResult", () => this.hooks.onResult?.(channel.id, false, error));
+    if (recorded) this.callHook("onResult", () => this.hooks.onResult?.(channel.id, false, error, reasonClass));
   }
 
   private callHook(name: string, fn: () => void): void {
@@ -385,10 +391,12 @@ async function sendWithTimeout(
   const send = (async () => sender.send(config, alert))();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(
-      () => reject(new Error(`send timed out after ${SEND_TIMEOUT_MS} ms`)),
-      SEND_TIMEOUT_MS,
-    );
+    timer = setTimeout(() => {
+      const err = new Error(`send timed out after ${SEND_TIMEOUT_MS} ms`);
+      // failureClass reads the name: the class is `timeout`.
+      err.name = "TimeoutError";
+      reject(err);
+    }, SEND_TIMEOUT_MS);
   });
   try {
     await Promise.race([send, timeout]);

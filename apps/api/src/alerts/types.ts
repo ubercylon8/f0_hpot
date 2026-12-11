@@ -1,3 +1,7 @@
+/*
+ * Copyright 2026 The f0_hpot Authors
+ * SPDX-License-Identifier: Apache-2.0
+ */
 import type { AlertPayload as SharedAlertPayload, TriggerEvent } from "@f0/deception-shared";
 
 /**
@@ -36,4 +40,79 @@ export class RenderError extends SendError {
     super(message);
     this.name = "RenderError";
   }
+}
+
+/**
+ * The request never got an answer (refused, timed out, TLS, a URL fetch
+ * would not take). The message names the class and, for `other`, the error
+ * code only: never the URL, which may itself be a credential, and never the
+ * underlying error's text, which can quote it.
+ */
+export class TransportError extends SendError {
+  readonly reasonClass: string;
+
+  constructor(kind: string, cause: unknown) {
+    const reasonClass = failureClass(cause);
+    const code = reasonClass === "other" ? errorCode(cause) : undefined;
+    super(`${kind} request failed: ${reasonClass}${code ? ` (${code})` : ""}`);
+    this.name = "TransportError";
+    this.reasonClass = reasonClass;
+  }
+}
+
+const TLS_CODES = new Set([
+  "DEPTH_ZERO_SELF_SIGNED_CERT",
+  "SELF_SIGNED_CERT_IN_CHAIN",
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+]);
+const TIMEOUT_CODES = new Set(["UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT", "ETIMEDOUT"]);
+
+/** `err`, its causes and the members of an AggregateError, a few levels deep. */
+function errorChain(err: unknown): Record<string, unknown>[] {
+  const out: Record<string, unknown>[] = [];
+  const visit = (e: unknown, depth: number) => {
+    if (depth > 4 || e === null || typeof e !== "object" || out.includes(e as Record<string, unknown>)) return;
+    const rec = e as Record<string, unknown>;
+    out.push(rec);
+    visit(rec["cause"], depth + 1);
+    const members = rec["errors"];
+    if (Array.isArray(members)) for (const m of members.slice(0, 4)) visit(m, depth + 1);
+  };
+  visit(err, 0);
+  return out;
+}
+
+/** A Node or undici error code in the chain: a fixed identifier, safe to show. */
+function errorCode(err: unknown): string | undefined {
+  for (const e of errorChain(err)) {
+    const code = e["code"];
+    if (typeof code === "string" && /^[A-Z][A-Z0-9_]{1,40}$/.test(code)) return code;
+  }
+  return undefined;
+}
+
+/**
+ * What kind of failure `err` is, in words the API chose: `refused redirect`,
+ * `HTTP <status>`, `timeout`, `connection refused`, `TLS error` or `other`.
+ * System alerts and channel health say this, never the receiver's reply.
+ */
+export function failureClass(err: unknown): string {
+  if (err instanceof TransportError) return err.reasonClass;
+  if (err instanceof SendError && err.status !== undefined) {
+    return err.status >= 300 && err.status <= 399 ? "refused redirect" : `HTTP ${err.status}`;
+  }
+  const chain = errorChain(err);
+  const codes = chain.map((e) => e["code"]).filter((c): c is string => typeof c === "string");
+  if (chain.some((e) => e["name"] === "AbortError" || e["name"] === "TimeoutError") || codes.some((c) => TIMEOUT_CODES.has(c))) {
+    return "timeout";
+  }
+  if (codes.includes("ECONNREFUSED")) return "connection refused";
+  if (
+    codes.some(
+      (c) => c.startsWith("ERR_TLS") || c.startsWith("ERR_SSL") || c.startsWith("CERT_") || TLS_CODES.has(c),
+    )
+  ) {
+    return "TLS error";
+  }
+  return "other";
 }

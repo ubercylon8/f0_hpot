@@ -32,7 +32,7 @@ describe("alert channel editing", () => {
         payload: {
           kind: "webhook",
           label: "hook",
-          config: { url: "https://old.example.com/hook", secret: "s3cr3t-value" },
+          config: { url: "https://old.example.com/hook", secret: "s3cr3t-value", signing: "legacy" },
         },
       });
       expect(created.statusCode).toBe(201);
@@ -91,7 +91,7 @@ describe("alert channel editing", () => {
         payload: {
           kind: "webhook",
           label: "hook",
-          config: { url: "https://old.example/h", secret: "kept-secret" },
+          config: { url: "https://old.example/h", secret: "kept-secret", signing: "legacy" },
         },
       });
       const { id } = created.json() as { id: string };
@@ -126,7 +126,7 @@ describe("alert channel editing", () => {
       const created = await app.inject({
         method: "POST",
         url: "/api/v1/alert-channels",
-        payload: { kind: "webhook", label: "hook", config: { url: "https://x.example/h", secret: "old" } },
+        payload: { kind: "webhook", label: "hook", config: { url: "https://x.example/h", secret: "old", signing: "legacy" } },
       });
       const { id } = created.json() as { id: string };
       const res = await app.inject({

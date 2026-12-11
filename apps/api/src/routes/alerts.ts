@@ -16,12 +16,19 @@ import {
 } from "../sealed-columns.js";
 import type { Sealer } from "../sealing.js";
 import { channelHealth } from "./pipeline.js";
-import { alertChannelFilterSchema, alertChannelKindSchema } from "@f0/deception-shared";
+import {
+  alertChannelFilterSchema,
+  alertChannelKindSchema,
+  webhookSigningSchema,
+  type WebhookSigning,
+} from "@f0/deception-shared";
 
 const channelConfigSchemas: Record<string, z.ZodType> = {
   webhook: z.object({
     url: z.string().url(),
     secret: z.string().optional(),
+    // Not a secret: stored and returned in the clear.
+    signing: webhookSigningSchema.optional(),
   }),
   email: z.object({
     smtp_host: z.string().min(1),
@@ -79,6 +86,14 @@ function refusal(config: Record<string, unknown>, kept: ReadonlySet<string> = ne
   return null;
 }
 
+/**
+ * The signing a webhook config uses: what it says, and `legacy` for a
+ * config stored before the field existed.
+ */
+function signingOf(config: Record<string, unknown>): WebhookSigning {
+  return config["signing"] === "hmac" ? "hmac" : "legacy";
+}
+
 /** Secrets are write-only and shown as the mask; a sealed url is shown (the caller opens it). */
 function maskSecrets(config: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(
@@ -133,7 +148,8 @@ export function registerAlertRoutes(
         label: c.label ?? c.kind,
         filter: c.filter ?? null,
         ...shown(c.id, c.config as Record<string, unknown>),
-      }));
+      }))
+      .map((c) => (c.kind === "webhook" ? { ...c, config: { ...c.config, signing: signingOf(c.config) } } : c));
   });
 
   app.post("/api/v1/alert-channels", { config: { permission: "channels:write", audit: "channel.create" } }, async (request, reply) => {
@@ -159,6 +175,8 @@ export function registerAlertRoutes(
     const refused = refusal(parsed.data.config);
     if (refused) return reply.badRequest(refused);
     const config = configResult.data as Record<string, unknown>;
+    // A new webhook signs with HMAC unless the operator asks otherwise.
+    if (parsed.data.kind === "webhook" && config["signing"] === undefined) config["signing"] = "hmac";
     const id = newId("chan");
     db.insert(alertChannels)
       .values({
@@ -174,7 +192,11 @@ export function registerAlertRoutes(
       })
       .run();
     request.audit.target = { type: "channel", id };
-    request.audit.detail = { kind: parsed.data.kind, label: parsed.data.label };
+    request.audit.detail = {
+      kind: parsed.data.kind,
+      label: parsed.data.label,
+      ...(parsed.data.kind === "webhook" ? { signing: signingOf(config) } : {}),
+    };
     return reply.code(201).send({ id });
   });
 
@@ -231,11 +253,23 @@ export function registerAlertRoutes(
         // error, and no mark from the pre-outbox breaker.
         patch.failingSince = null;
         patch.lastError = null;
+        patch.lastErrorClass = null;
         patch.legacyBreakerDisabled = false;
       }
     }
 
-    if (parsed.data.config) {
+    const storedConfig = (existing.config ?? {}) as Record<string, unknown>;
+    const incomingKeys = parsed.data.config ? Object.keys(parsed.data.config) : [];
+    if (parsed.data.config && "signing" in parsed.data.config && existing.kind !== "webhook") {
+      return reply.badRequest("signing applies to webhook channels only");
+    }
+    if (parsed.data.config && incomingKeys.length > 0 && incomingKeys.every((k) => k === "signing")) {
+      // Only the signing changes: every other field, sealed or not, stays as stored.
+      const signing = webhookSigningSchema.safeParse(parsed.data.config["signing"]);
+      if (!signing.success) return reply.badRequest(signing.error.issues.map((i) => i.message).join("; "));
+      patch.config = { ...storedConfig, signing: signing.data };
+      patch.failureCount = 0;
+    } else if (parsed.data.config) {
       // Secrets are masked on read, so an edit form cannot echo them back.
       // A field left at the mask (or omitted) keeps the stored value; a new
       // value replaces it. Without this, saving an edited channel would
@@ -243,6 +277,10 @@ export function registerAlertRoutes(
       const stored = (existing.config ?? {}) as Record<string, unknown>;
       const incoming = parsed.data.config;
       const merged: Record<string, unknown> = { ...incoming };
+      // A form that does not know the field keeps the stored signing.
+      if (existing.kind === "webhook" && incoming["signing"] === undefined && stored["signing"] !== undefined) {
+        merged["signing"] = stored["signing"];
+      }
 
       // Drive this from the STORED keys, not the incoming ones. A form that
       // omits blank fields never sends the secret at all, so iterating over
@@ -280,6 +318,13 @@ export function registerAlertRoutes(
       patch.config = { ...valid, ...sealChannelConfig(sealer, id, fresh) };
       // Failures against the old configuration say nothing about the new one.
       patch.failureCount = 0;
+    }
+
+    if (existing.kind === "webhook" && patch.config !== undefined) {
+      const from = signingOf(storedConfig);
+      const to = signingOf(patch.config as Record<string, unknown>);
+      // Audited with the two values, never the secret.
+      if (from !== to) request.audit.detail = { signing: { from, to } };
     }
 
     db.transaction((tx) => {

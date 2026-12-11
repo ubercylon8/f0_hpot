@@ -234,7 +234,7 @@ describe("channel health", () => {
       expect(toB[0]?.payload.system).toEqual({
         code: "channel_failing",
         subject: s.chA,
-        message: 'Alert channel "A" is failing: receiver down. 1 alert(s) queued.',
+        message: 'Alert channel "A" is failing: other. 1 alert(s) queued.',
       });
       expect(s.systemFor(s.chA)).toHaveLength(0);
 
@@ -265,7 +265,7 @@ describe("channel health", () => {
       expect(s.codesFor(s.chB)).toEqual(["channel_failing", "channel_recovered", "channel_failing"]);
       const last = s.systemFor(s.chB).at(-1);
       expect(last?.payload.system?.message).toBe(
-        'Alert channel "A" is failing: receiver down. 1 alert(s) queued.',
+        'Alert channel "A" is failing: other. 1 alert(s) queued.',
       );
 
       // Announced once: later failures and ticks add nothing.

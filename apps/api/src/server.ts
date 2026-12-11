@@ -243,7 +243,7 @@ export function buildServer(
     },
   });
   worker.setHooks({
-    onResult: (channelId, ok, error) => health.onResult(channelId, ok, error),
+    onResult: (channelId, ok, error, reasonClass) => health.onResult(channelId, ok, error, reasonClass),
     onDelivered: (deliveryId) => health.onDelivered(deliveryId),
     onDead: (deliveryIds) => health.onDead(deliveryIds),
   });
