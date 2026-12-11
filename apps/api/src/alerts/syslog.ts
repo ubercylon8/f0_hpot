@@ -1,5 +1,5 @@
 import dgram from "node:dgram";
-import { oneLine, summaryLine } from "./render.js";
+import { oneLine, rendering, summaryLine } from "./render.js";
 import type { AlertPayload, AlertSender } from "./types.js";
 
 const FACILITY_USER = 1; // RFC5424 facility 1 = user-level
@@ -10,7 +10,7 @@ const SEVERITY_MAP: Record<string, number> = {
 };
 
 /** RFC5424 PARAM-VALUE: no line breaks, and `"`, `\\` and `]` escaped. */
-function sdValue(v: string): string {
+function sdValue(v: unknown): string {
   return oneLine(v).replace(/["\\\]]/g, (c) => `\\${c}`);
 }
 
@@ -27,11 +27,14 @@ export const syslogSender: AlertSender = {
 
     const pri = FACILITY_USER * 8 + (SEVERITY_MAP[alert.severity] ?? 4);
     const msgId = "canary";
-    const sd = `[f0_deception@61836 token_id="${alert.tokenId}" token_type="${alert.tokenType}" source_ip="${sdValue(alert.event.sourceIp ?? "-")}"]`;
-    const message =
-      `<${pri}>1 ${new Date().toISOString()} ${appName} - ${msgId} ${sd} ` +
-      (summaryLine(alert) ??
-        `Canarytoken ${alert.tokenType} (${alert.tokenId}) triggered from ${alert.event.sourceIp}`);
+    const message = rendering(() => {
+      const sd = `[f0_deception@61836 token_id="${alert.tokenId}" token_type="${alert.tokenType}" source_ip="${sdValue(alert.event.sourceIp ?? "-")}"]`;
+      return (
+        `<${pri}>1 ${new Date().toISOString()} ${appName} - ${msgId} ${sd} ` +
+        (summaryLine(alert) ??
+          `Canarytoken ${alert.tokenType} (${alert.tokenId}) triggered from ${oneLine(alert.event.sourceIp)}`)
+      );
+    });
 
     await new Promise<void>((resolve, reject) => {
       const sock = dgram.createSocket("udp4");

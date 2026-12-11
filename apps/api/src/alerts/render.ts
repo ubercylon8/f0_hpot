@@ -2,12 +2,29 @@
  * Copyright 2026 The f0_hpot Authors
  * SPDX-License-Identifier: Apache-2.0
  */
-import type { AlertPayload } from "./types.js";
+import { RenderError, type AlertPayload } from "./types.js";
 
-/** Replaces line breaks and other control characters so one line stays one line. */
-export function oneLine(s: string): string {
+/**
+ * Replaces line breaks and other control characters so one line stays one
+ * line. Total: a value that is not a string (a stored event is only as
+ * well-formed as what was posted) is converted first.
+ */
+export function oneLine(s: unknown): string {
   // eslint-disable-next-line no-control-regex
-  return s.replace(/[\u0000-\u001f\u007f\u0085\u2028\u2029]/g, " ");
+  return String(s).replace(/[\u0000-\u001f\u007f\u0085\u2028\u2029]/g, " ");
+}
+
+/**
+ * Runs a sender's formatting step. Anything it throws becomes a
+ * `RenderError`: a payload that cannot be rendered must not be taken for an
+ * endpoint that is down.
+ */
+export function rendering<T>(build: () => T): T {
+  try {
+    return build();
+  } catch (err) {
+    throw new RenderError(`could not render alert: ${err instanceof Error ? err.message : String(err)}`);
+  }
 }
 
 /**

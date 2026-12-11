@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type Database from "better-sqlite3";
 import { createDb, migrate, type Db } from "../db/index.js";
 import type { AlertPayload, AlertSender } from "./types.js";
-import { SendError } from "./types.js";
+import { RenderError, SendError } from "./types.js";
 import { blocksQueue, retryDelayMs } from "./backoff.js";
 import { enqueueAlert, sweepRetention } from "./outbox.js";
 import { DeliveryWorker, SEND_TIMEOUT_MS, type WorkerOpts } from "./worker.js";
@@ -230,6 +230,32 @@ describe("DeliveryWorker", () => {
     await worker.tick();
 
     expect(row(d1)).toMatchObject({ status: "pending", attempts: 1, blocking: 0 });
+    expect(row(d2)).toMatchObject({ status: "sent", attempts: 1 });
+    expect(delivered).toEqual([row(d2).alert_id]);
+  });
+
+  it("a payload the sender cannot render does not hold back later deliveries", async () => {
+    addChannel("chan_a", "picky");
+    const delivered: string[] = [];
+    let first = true;
+    const picky: AlertSender = {
+      async send(_c, alert) {
+        if (first) {
+          first = false;
+          throw new RenderError("could not render alert: s.replace is not a function");
+        }
+        delivered.push(alert.alertId);
+      },
+    };
+    const d1 = enqueue("chan_a");
+    const d2 = enqueue("chan_a");
+    const worker = makeWorker({ picky });
+
+    await worker.tick();
+    await worker.tick();
+
+    expect(row(d1)).toMatchObject({ status: "pending", attempts: 1, blocking: 0 });
+    expect(row(d1).last_error).toContain("could not render alert");
     expect(row(d2)).toMatchObject({ status: "sent", attempts: 1 });
     expect(delivered).toEqual([row(d2).alert_id]);
   });

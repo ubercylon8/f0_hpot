@@ -7,6 +7,7 @@ import {
   tokenStatusSchema,
   incidentSeveritySchema,
   eventIdSchema,
+  reportedEventSchema,
   type IncidentSeverity,
 } from "@f0/deception-shared";
 import { getTokenType } from "@f0/deception-tokens-core";
@@ -584,7 +585,9 @@ export function registerTokenRoutes(
           tokenId: z.string().min(1),
           severity: incidentSeveritySchema.default("medium"),
           eventId: eventIdSchema.optional(),
-          event: z.record(z.string(), z.unknown()),
+          // The fields senders read are checked for every event: a gateway
+          // event always passes, an agent-reported one gets no other check.
+          event: reportedEventSchema,
         })
         .safeParse(request.body);
       if (!parsed.success) {

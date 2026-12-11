@@ -25,3 +25,15 @@ export class SendError extends Error {
     this.name = "SendError";
   }
 }
+
+/**
+ * The sender could not build its message from the stored payload. The
+ * endpoint was never contacted, so the failure says nothing about it and
+ * does not block the channel's queue (see `blocksQueue`).
+ */
+export class RenderError extends SendError {
+  constructor(message: string) {
+    super(message);
+    this.name = "RenderError";
+  }
+}

@@ -9,7 +9,9 @@ import { renderText, emailSender } from "./email.js";
 import { syslogSender } from "./syslog.js";
 import { elasticsearchSender, lokiSender } from "./siem.js";
 import { summaryLine } from "./render.js";
-import type { AlertPayload } from "./types.js";
+import { webhookSender } from "./webhook.js";
+import { blocksQueue } from "./backoff.js";
+import { RenderError, type AlertPayload } from "./types.js";
 
 const base = {
   alertId: "alr_1",
@@ -208,5 +210,69 @@ describe("digest and system output", () => {
     const s = await es(system);
     expect(s).toMatchObject({ kind: "system", alert_id: "alr_1", system: system.system });
     expect(s).not.toHaveProperty("digest");
+  });
+});
+
+describe("hostile or malformed stored events", () => {
+  /** A payload stored before ingest checked the event's shape. */
+  const withIp = (sourceIp: unknown): AlertPayload =>
+    ({ ...incident, event: { ...event, sourceIp } }) as unknown as AlertPayload;
+
+  it("syslog sends an incident whose sourceIp is not a string", async () => {
+    const expected: Array<[unknown, string]> = [
+      [12345, "12345"],
+      [true, "true"],
+      [["x"], "x"],
+      [{}, "[object Object\\]"], // `]` is escaped in an SD-PARAM value
+    ];
+    for (const [ip, text] of expected) {
+      const m = await syslogMessage(withIp(ip));
+      expect(m).toContain(`source_ip="${text}"`);
+    }
+  });
+
+  it("syslog's incident line cannot be split by a hostile source address", async () => {
+    const m = await syslogMessage(withIp("1.1.1.1\r\n<13>1 forged"));
+    expect(m).not.toMatch(/[\r\n]/);
+    expect(m.endsWith("triggered from 1.1.1.1  <13>1 forged")).toBe(true);
+  });
+
+  it("a Loki incident line cannot gain fields or lines from the source address", async () => {
+    const line = async (ip: unknown) =>
+      ((await loki(withIp(ip))) as { streams: { values: string[][] }[] }).streams[0]!.values[0]![1];
+    expect(await line("1.2.3.4 severity=low incident=inc_x")).toBe(
+      "canary_triggered token=abc234def567 type=web_bug severity=medium " +
+        "source=1.2.3.4_severity_low_incident_inc_x incident=inc_1",
+    );
+    expect(await line("1.2.3.4\nforged=1")).not.toMatch(/[\r\n]/);
+    expect(await line(12345)).toContain(" source=12345 ");
+  });
+
+  it("a payload a sender cannot render fails with a RenderError, which does not block", async () => {
+    // JSON cannot carry a BigInt; a value whose text form throws stands for any other render bug.
+    const unjsonable = { ...incident, event: { ...event, sourcePort: 1n } } as unknown as AlertPayload;
+    const untextable = withIp({
+      toString() {
+        throw new Error("boom");
+      },
+    });
+    vi.stubGlobal("fetch", async () => new Response("{}", { status: 200 }));
+    vi.spyOn(nodemailer, "createTransport").mockReturnValue({ sendMail: async () => {} } as never);
+    const cases: Array<[string, Promise<void>]> = [
+      ["webhook", webhookSender.send({ url: "http://hook" }, unjsonable)],
+      ["elasticsearch", elasticsearchSender.send({ url: "http://es" }, unjsonable)],
+      ["loki", lokiSender.send({ url: "http://loki" }, untextable)],
+      ["syslog", syslogSender.send({ host: "127.0.0.1" }, untextable)],
+      ["email", emailSender.send({ smtp_host: "x", from: "a@x", to: "b@x" }, untextable)],
+    ];
+    for (const [kind, p] of cases) {
+      const err = await p.then(
+        () => null,
+        (e: unknown) => e,
+      );
+      expect(err, kind).toBeInstanceOf(RenderError);
+      expect(blocksQueue(err), kind).toBe(false);
+    }
+    vi.unstubAllGlobals();
   });
 });

@@ -43,6 +43,12 @@ every alert is retried until it is delivered or expires. See
   report: its key goes to the configured console only.
 - Agent credentials are accepted only on `POST /api/v1/incidents`, no
   longer on the gateway status route.
+- `POST /api/v1/incidents` refuses (`400`) an event whose `sourceIp` is not
+  a string of at most 64 characters, or whose `http`, `dns` or `smtp` part
+  is not an object. Every event the gateway and the agent's sensors send
+  passes. A source address in a syslog or Loki incident line can no longer
+  add a line or a field, and an alert a sender cannot render fails alone
+  instead of holding back its channel's queue.
 
 ### Added
 

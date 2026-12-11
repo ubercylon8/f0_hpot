@@ -91,6 +91,9 @@ and raises `alerts_expired`.
 - **Delivery rejected** — any other 4xx (a mapping conflict, wrong
   credentials). That delivery retries on its own schedule and the queue
   moves on behind it.
+- **Cannot render** — the sender could not build its message from the
+  stored alert (the endpoint was never contacted). Treated like a rejected
+  delivery: it retries on its own and the queue moves on.
 - **Manual retry** — `POST /api/v1/alert-deliveries/:id/retry` (the console's
   "retry now") makes a `pending` or `dead` delivery due now with one more
   hour to succeed.

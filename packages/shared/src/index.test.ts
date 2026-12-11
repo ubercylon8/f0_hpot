@@ -3,6 +3,8 @@ import {
   triggerEventSchema,
   incidentCreateInputSchema,
   tokenCreateInputSchema,
+  reportedEventSchema,
+  SOURCE_IP_MAX_LENGTH,
 } from "./index.js";
 
 describe("triggerEventSchema", () => {
@@ -25,6 +27,57 @@ describe("triggerEventSchema", () => {
       sourceIp: "203.0.113.9",
     });
     expect(result.success).toBe(false);
+  });
+});
+
+describe("reportedEventSchema", () => {
+  const ok = (event: unknown) => reportedEventSchema.safeParse(event).success;
+
+  it("accepts what the agent's sensors send", () => {
+    const agent = (sourceIp: string) => ({
+      kind: "agent",
+      tokenHint: "abc234def567",
+      timestamp: new Date().toISOString(),
+      sourceIp,
+      detail: { sensor: "ssh", source_ip: sourceIp, user: "root" },
+    });
+    // A file sensor has no peer; the agent sends an empty string.
+    expect(ok(agent(""))).toBe(true);
+    expect(ok(agent("203.0.113.9"))).toBe(true);
+    // The longest IPv6 text form, and a link-local address with a zone.
+    expect(ok(agent("ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255"))).toBe(true);
+    expect(ok(agent("fe80::1%enp0s31f6"))).toBe(true);
+    expect(ok({ ...agent(""), sourceIp: undefined })).toBe(true);
+  });
+
+  it("accepts a gateway event", () => {
+    expect(
+      ok({
+        kind: "http",
+        tokenHint: "abc123",
+        timestamp: new Date().toISOString(),
+        sourceIp: "203.0.113.9",
+        http: { method: "GET", host: "abc123.t.example.com", path: "/" },
+      }),
+    ).toBe(true);
+  });
+
+  it("refuses a source address that is not a short string", () => {
+    for (const sourceIp of [12345, {}, ["x"], true, null, "x".repeat(SOURCE_IP_MAX_LENGTH + 1)]) {
+      expect(ok({ kind: "agent", sourceIp })).toBe(false);
+    }
+    expect(ok({ kind: "agent", sourceIp: "x".repeat(SOURCE_IP_MAX_LENGTH) })).toBe(true);
+  });
+
+  it("refuses http, dns or smtp parts that are not objects", () => {
+    for (const part of ["http", "dns", "smtp"]) {
+      for (const v of ["x", 1, ["x"], null]) expect(ok({ kind: "agent", [part]: v })).toBe(false);
+    }
+  });
+
+  it("keeps every other field", () => {
+    const parsed = reportedEventSchema.parse({ kind: "agent", detail: { sensor: "ssh" }, extra: 1 });
+    expect(parsed).toEqual({ kind: "agent", detail: { sensor: "ssh" }, extra: 1 });
   });
 });
 

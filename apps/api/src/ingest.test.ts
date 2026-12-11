@@ -4,6 +4,7 @@
  */
 import { describe, it, expect, afterEach } from "vitest";
 import { buildServer } from "./server.js";
+import { alertThrottle, incidents } from "./db/schema.js";
 import {
   resolveEventTime,
   MAX_EVENT_AGE_MS,
@@ -155,6 +156,91 @@ describe("incident ingest identity and event time", () => {
       expect(res.statusCode).toBe(201);
       const row = (await get((res.json() as { id: string }).id)).json() as { seenAt: string };
       expect(Math.abs(Date.now() - Date.parse(row.seenAt))).toBeLessThan(5_000);
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+describe("incident ingest event shape", () => {
+  afterEach(() => {
+    for (const v of ENV) {
+      if (saved[v] === undefined) delete process.env[v];
+      else process.env[v] = saved[v];
+    }
+  });
+
+  async function setup() {
+    delete process.env["F0_ADMIN_TOKEN"];
+    delete process.env["F0_INTERNAL_SECRET"];
+    const { app, db } = buildServer({ dbPath: ":memory:" });
+    await app.ready();
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/v1/tokens",
+      payload: { type: "web_bug", memo: "t", config: {} },
+    });
+    expect(res.statusCode).toBe(201);
+    const tokenId = (res.json() as { id: string }).id;
+    const post = (event: unknown) =>
+      app.inject({
+        method: "POST",
+        url: "/api/v1/incidents",
+        payload: { tokenId, severity: "high", event } as object,
+      });
+    const count = () => db.select().from(incidents).all().length;
+    return { app, db, tokenId, post, count };
+  }
+
+  it("refuses an agent event whose sourceIp is not a string of at most 64 characters", async () => {
+    const { app, tokenId, post, count } = await setup();
+    try {
+      for (const ip of [12345, {}, ["x"], true, "x".repeat(65)]) {
+        const res = await post({ ...agentEvent(tokenId), sourceIp: ip });
+        expect(res.statusCode, JSON.stringify(ip).slice(0, 20)).toBe(400);
+      }
+      expect(count()).toBe(0);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("refuses an agent event whose http, dns or smtp part is not an object", async () => {
+    const { app, tokenId, post, count } = await setup();
+    try {
+      for (const part of ["http", "dns", "smtp"]) {
+        const res = await post({ ...agentEvent(tokenId), [part]: "x" });
+        expect(res.statusCode, part).toBe(400);
+      }
+      expect(count()).toBe(0);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("accepts every source address a real sensor sends", async () => {
+    const { app, tokenId, post, count } = await setup();
+    try {
+      // A file sensor has no peer (empty string); network sensors send the peer address.
+      for (const ip of ["", "203.0.113.9", "2001:db8::1", "fe80::1%enp0s31f6"]) {
+        const res = await post(agentEvent(tokenId, new Date().toISOString(), ip));
+        expect(res.statusCode, ip).toBe(201);
+      }
+      expect(count()).toBe(4);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("never takes an over-long detail address as the incident's source", async () => {
+    const { app, db, tokenId, post } = await setup();
+    try {
+      const long = "y".repeat(10_000);
+      const res = await post({ ...agentEvent(tokenId, new Date().toISOString(), ""), detail: { sensor: "ssh", source_ip: long } });
+      expect(res.statusCode).toBe(201);
+      const rows = db.select().from(incidents).all();
+      expect(rows.map((r) => r.sourceIp)).toEqual([null]);
+      expect(db.select().from(alertThrottle).all().every((r) => r.sourceIp.length <= 64)).toBe(true);
     } finally {
       await app.close();
     }

@@ -34,6 +34,26 @@ export const triggerEventSchema = z.object({
 });
 export type TriggerEvent = z.infer<typeof triggerEventSchema>;
 
+/**
+ * The longest source address an incident may carry. The longest IPv6 text
+ * form is 45 characters; the rest leaves room for a zone (`%eth0`).
+ */
+export const SOURCE_IP_MAX_LENGTH = 64;
+
+/**
+ * The fields of a reported event (`POST /api/v1/incidents`) that alert
+ * senders read, checked at ingest for every event: agent-reported events
+ * get no other check. Every other field passes through as posted.
+ */
+export const reportedEventSchema = z
+  .object({
+    sourceIp: z.string().max(SOURCE_IP_MAX_LENGTH).optional(),
+    http: z.record(z.string(), z.unknown()).optional(),
+    dns: z.record(z.string(), z.unknown()).optional(),
+    smtp: z.record(z.string(), z.unknown()).optional(),
+  })
+  .passthrough();
+
 export const incidentSeveritySchema = z.enum(["low", "medium", "high"]);
 export type IncidentSeverity = z.infer<typeof incidentSeveritySchema>;
 
