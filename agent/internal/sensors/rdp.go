@@ -245,7 +245,7 @@ func handleRDPConn(conn net.Conn, tokenID string, id Identity, cert *tls.Certifi
 		detail["cookie_user"] = req.CookieUser
 	}
 	if req.RoutingToken {
-		detail["routing_token"] = true
+		detail["routing_cookie"] = true
 	}
 	// A client that offers no NLA is the rarer one, so it is high.
 	severity := "high"

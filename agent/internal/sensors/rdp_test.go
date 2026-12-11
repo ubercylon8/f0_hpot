@@ -302,7 +302,7 @@ func TestRDPCookieUserIsCappedAndPrintable(t *testing.T) {
 		t.Fatalf("routing token: %+v %v", req, ok)
 	}
 	_, triggers := runRDP(t, rdpCRWithVariablePart(routing))
-	if len(triggers) != 1 || triggers[0].Detail["routing_token"] != true {
+	if len(triggers) != 1 || triggers[0].Detail["routing_cookie"] != true {
 		t.Fatalf("routing token not reported: %+v", triggers)
 	}
 	if _, ok := triggers[0].Detail["cookie_user"]; ok {
@@ -353,6 +353,46 @@ func TestRDPLengthIndicatorMustFitTheTPKT(t *testing.T) {
 	req, ok = parseRDPConnectionRequest(outside)
 	if !ok || req.HasNegReq || req.Protocols != 0 {
 		t.Fatalf("a NEG_REQ outside the LI was read: %+v %v", req, ok)
+	}
+}
+
+func TestRDPTPKTLengthMustBeTheWholePDU(t *testing.T) {
+	pdu := rdpCRBytes("alice", 0x2, true)
+	for _, delta := range []int{+1, -1} {
+		bad := append([]byte(nil), pdu...)
+		binary.BigEndian.PutUint16(bad[2:4], uint16(len(bad)+delta))
+		if req, ok := parseRDPConnectionRequest(bad); ok {
+			t.Errorf("TPKT length len%+d parsed: %+v", delta, req)
+		}
+	}
+}
+
+// Only the high nibble of the code byte names the PDU; the low nibble is
+// the credit allocation (CDT).
+func TestRDPOnlyTheCodeBytesHighNibbleCounts(t *testing.T) {
+	pdu := rdpCRBytes("alice", 0x2, true)
+	pdu[5] = 0xe7
+	req, ok := parseRDPConnectionRequest(pdu)
+	if !ok || req.CookieUser != "alice" || req.Protocols != 2 {
+		t.Fatalf("code e7: %+v %v", req, ok)
+	}
+}
+
+func TestRDPANegotiationRequestNeedsItsTypeAndLength(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		at   int
+		val  byte
+	}{
+		{"type 0x02", 0, 0x02},
+		{"length 08 01", 3, 0x01},
+	} {
+		neg := rdpNegReq(0, 0x2)
+		neg[tc.at] = tc.val
+		req, ok := parseRDPConnectionRequest(rdpCRWithVariablePart(append([]byte("Cookie: mstshash=alice\r\n"), neg...)))
+		if !ok || req.HasNegReq || req.Protocols != 0 {
+			t.Errorf("%s: taken as a negotiation request: %+v %v", tc.name, req, ok)
+		}
 	}
 }
 

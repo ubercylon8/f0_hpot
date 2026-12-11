@@ -59,8 +59,7 @@ func TestSSHPasswordIsNotLogged(t *testing.T) {
 // notCredentials are event-detail keys that match credentialKey but hold
 // no credential.
 var notCredentials = map[string]string{
-	"password_len":  "the length of the HTTP login form's password, not the password",
-	"routing_token": "true when an RDP request carried a load-balancer routing cookie; its value is not kept",
+	"password_len": "the length of the HTTP login form's password, not the password",
 }
 
 var credentialKey = regexp.MustCompile(`(?i)pass|secret|hash|cred|ntlm|key|token`)
