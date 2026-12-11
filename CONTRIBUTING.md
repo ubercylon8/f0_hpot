@@ -62,13 +62,12 @@ A few notes:
 
 - `semgrep scan --config .semgrep.yml` encodes a handful of project-specific
   invariants (no hardcoded secrets, no string-built SQL, etc.) on top of
-  registry rules. It is blocking in CI. Note that two of the rules in
-  `.semgrep.yml` — `gateway-no-exec` and `gateway-no-fs-from-request` — are
-  written for Go syntax but scoped to `apps/gateway`, which is entirely
-  TypeScript, so they can never fire; they do not actually enforce anything
-  today. The invariants they were meant to cover (no exec, no
-  request-path→filesystem mapping in the gateway) are real and are enforced
-  by code review, not by this tool — see `AGENTS.md` and `ARCHITECTURE.md`.
+  registry rules. It is blocking in CI. The gateway rules
+  `gateway-no-dangerous-import` and `gateway-no-eval` enforce no-exec and
+  no-filesystem in `apps/gateway/src`; CI runs their fixtures through
+  `semgrep --test` (`sh scripts/ci/semgrep-test.sh` does the same locally).
+  The size caps are enforced by `reportedEventSchema` and the gateway tests,
+  not by Semgrep — see `AGENTS.md` and `ARCHITECTURE.md`.
 
 - `./scripts/ci/check-identifiers.sh` fails a tracked file that contains a
   real operational identifier — the point being that deception

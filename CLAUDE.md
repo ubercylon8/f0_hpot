@@ -51,6 +51,6 @@ Adding a token type = one file in `packages/tokens-core/src/` + registration; it
 ## Non-negotiables (from AGENTS.md)
 
 - Token IDs are lowercase-only (`23456789abcdefghjkmnpqrstuvwxyz`) — DNS is case-insensitive.
-- Gateway: no exec, no request-path→filesystem mapping, size caps on all input. These are design rules the current code upholds, not automated checks — the `.semgrep.yml` rules meant to cover the first two are written in Go for a directory that is entirely TypeScript and so can never match, and no rule covers the size caps at all (see `ARCHITECTURE.md`, Components).
+- Gateway: no exec, no request-path→filesystem mapping, size caps on all input. No-exec and no-filesystem are enforced by the Semgrep rules `gateway-no-dangerous-import` and `gateway-no-eval`, whose fixtures CI runs through `semgrep --test` (`scripts/ci/semgrep-test.sh`); the size caps are enforced by `reportedEventSchema` and the gateway tests, not by Semgrep (see `ARCHITECTURE.md`, Components).
 - TypeScript strict with `noUncheckedIndexedAccess` — handle `undefined` explicitly.
 - Config via `F0_*` env vars only (table in `AGENTS.md`); Apache-2.0 license headers on new source files.

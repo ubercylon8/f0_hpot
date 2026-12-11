@@ -5,33 +5,40 @@
 rules:
   # --- Gateway hardening invariants (attacker-facing code) ---
 
-  - id: gateway-no-exec
-    message: The gateway parses attacker input by design — os/exec is forbidden there.
+  - id: gateway-no-dangerous-import
+    message: >-
+      The gateway parses attacker input by design: it must not execute programs or
+      touch the filesystem. Do not import child_process, fs, fs/promises,
+      worker_threads or vm there.
     severity: ERROR
-    languages: [go]
+    languages: [typescript]
     paths:
       include:
-        - "*/apps/gateway/**"
-    patterns:
-      - pattern: exec.Command(...)
-
-  - id: gateway-no-fs-from-request
-    message: Never map request-derived paths to the filesystem in the gateway.
-    severity: ERROR
-    languages: [go]
-    paths:
-      include:
-        - "*/apps/gateway/**"
+        - "/apps/gateway/src/**"
     patterns:
       - pattern-either:
-          - pattern: os.ReadFile($REQPATH)
-          - pattern: os.Open($REQPATH)
-          - pattern: os.Create($REQPATH)
-    metavariable-pattern:
-      metavariable: $REQPATH
-      pattern-either:
-        - pattern: $REQ.URL
-        - pattern: $REQ.RequestURI
+          - pattern: import $X from "$M"
+          - pattern: import "$M"
+          - pattern: import * as $X from "$M"
+          - pattern: import { ... } from "$M"
+          - pattern: require("$M")
+          - pattern: import("$M")
+          - pattern: export { ... } from "$M"
+          - pattern: export * from "$M"
+      - metavariable-regex:
+          metavariable: $M
+          regex: ^(node:)?(child_process|fs|fs/promises|worker_threads|vm)$
+
+  - id: gateway-no-eval
+    message: Dynamic code evaluation is forbidden in the gateway.
+    severity: ERROR
+    languages: [typescript]
+    paths:
+      include:
+        - "/apps/gateway/src/**"
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: new Function(...)
 
   - id: sensors-no-exec-in-handler
     message: Sensor handlers must not shell out — parse protocols in-process.

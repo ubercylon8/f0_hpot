@@ -58,7 +58,7 @@ F0_API_BASE_URL=http://127.0.0.1:18443 F0_HTTP_PORT=18080 F0_DNS_PORT=15353 npx 
 2. **Token id may sit at ANY label depth** under the base domain (`sub.<id>.tokens.example.com`). The gateway forwards every matching candidate label; the API drops ids that aren't live tokens (404 is benign in gateway logs).
 3. All cross-app data shapes should live in `packages/shared` zod schemas — never redefine them locally. `apps/mcp` derives its token-type enum from `tokenTypeSchema`; it still hand-declares a few inline response shapes, which are read-only and local to one tool.
 4. New token types = one file in `packages/tokens-core/src/` implementing `TokenTypeDefinition` + registration. Trigger rules in `matchTrigger` must mirror artifact paths served by the gateway's `artifactResponder`.
-5. The gateway parses attacker-controlled input by definition: cap sizes, never shell out, no dynamic path→filesystem mapping. These are design rules the current code upholds, not something a tool checks for you — see `ARCHITECTURE.md` (Components) for why the `.semgrep.yml` rules meant to cover this can't match.
+5. The gateway parses attacker-controlled input by definition: cap sizes, never shell out, no dynamic path→filesystem mapping. No-exec and no-filesystem are enforced by the `.semgrep.yml` rules `gateway-no-dangerous-import` and `gateway-no-eval`, whose fixtures CI runs through `semgrep --test`; the size caps are enforced by `reportedEventSchema` and the gateway tests, not by Semgrep — see `ARCHITECTURE.md` (Components).
 6. No secrets in code; config via env (`F0_*`). `.env.example` documents each var.
 7. TypeScript strict mode; `noUncheckedIndexedAccess` on — handle undefined explicitly.
 8. Apache-2.0; keep license headers on new source files.
