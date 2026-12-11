@@ -213,17 +213,21 @@ export function migrate(db: Db): void {
   addColumnIfMissing(client, "alert_channels", "failing_since", "failing_since TEXT");
   addColumnIfMissing(client, "alert_channels", "last_success_at", "last_success_at TEXT");
   addColumnIfMissing(client, "alert_channels", "last_error", "last_error TEXT");
-  if (
-    addColumnIfMissing(
-      client,
-      "alert_channels",
-      "legacy_breaker_disabled",
-      "legacy_breaker_disabled INTEGER NOT NULL DEFAULT 0",
-    )
-  ) {
-    // Only on the upgrade itself: afterwards the mark is the operator's to clear.
-    markLegacyBreakerDisabled(client);
-  }
+  // The column gates the mark, so both commit together: a crash between them
+  // would leave the column added and the mark never applied.
+  client.transaction(() => {
+    if (
+      addColumnIfMissing(
+        client,
+        "alert_channels",
+        "legacy_breaker_disabled",
+        "legacy_breaker_disabled INTEGER NOT NULL DEFAULT 0",
+      )
+    ) {
+      // Only on the upgrade itself: afterwards the mark is the operator's to clear.
+      markLegacyBreakerDisabled(client);
+    }
+  })();
   addColumnIfMissing(client, "alert_channels", "filter", "filter TEXT");
   addColumnIfMissing(client, "alert_channels", "throttle", "throttle INTEGER NOT NULL DEFAULT 1");
   if (addColumnIfMissing(client, "alert_channels", "label", "label TEXT")) {

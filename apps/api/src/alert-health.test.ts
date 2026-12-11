@@ -684,6 +684,47 @@ describe("channel health", () => {
     }
   });
 
+  it("migrate adds the legacy column and its mark together or not at all", () => {
+    const dir = mkdtempSync(join(tmpdir(), "f0-health-"));
+    const path = join(dir, "api.db");
+    try {
+      const old = new Database(path);
+      old.exec(`
+        CREATE TABLE alert_channels (
+          id TEXT PRIMARY KEY,
+          kind TEXT NOT NULL,
+          config TEXT NOT NULL DEFAULT '{}',
+          enabled INTEGER NOT NULL DEFAULT 1,
+          failure_count INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL
+        );
+        INSERT INTO alert_channels VALUES ('chan_breaker', 'webhook', '{}', 0, 5, '2026-01-01T00:00:00.000Z');
+        -- Stands in for a crash between adding the column and marking the rows.
+        CREATE TRIGGER crash_on_mark BEFORE UPDATE ON alert_channels
+        BEGIN SELECT RAISE(ABORT, 'crashed before the mark'); END;
+      `);
+      old.close();
+
+      const db = createDb(path);
+      const client = (db as unknown as { $client: Database.Database }).$client;
+      expect(() => migrate(db)).toThrow("crashed before the mark");
+      const columns = () =>
+        (client.prepare("PRAGMA table_info(alert_channels)").all() as { name: string }[]).map((c) => c.name);
+      expect(columns()).not.toContain("legacy_breaker_disabled");
+
+      // The next start runs the upgrade again, whole.
+      client.exec("DROP TRIGGER crash_on_mark");
+      migrate(db);
+      const mark = client
+        .prepare("SELECT legacy_breaker_disabled AS m FROM alert_channels WHERE id = 'chan_breaker'")
+        .get() as { m: number };
+      expect(mark.m).toBe(1);
+      client.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("enabling a channel clears the legacy mark", () =>
     withServer(async (s) => {
       s.db
