@@ -21,10 +21,11 @@ export const elasticsearchSender: AlertSender = {
       throw new SendError("elasticsearch config requires an http(s) url");
     }
     const index = typeof cfg.index === "string" && cfg.index ? cfg.index : "f0_deception";
-    const auth =
-      cfg.username && cfg.password
-        ? `Basic ${Buffer.from(`${cfg.username}:${cfg.password}`).toString("base64")}`
-        : undefined;
+    const pair = cfg.username && cfg.password ? `${cfg.username}:${cfg.password}` : undefined;
+    const basic = pair !== undefined ? Buffer.from(pair).toString("base64") : undefined;
+    const auth = basic !== undefined ? `Basic ${basic}` : undefined;
+    // What a reply quoted in last_error must not hold: the credential as sent and as stored.
+    const credentials = [basic, pair, cfg.password].filter((c): c is string => typeof c === "string");
 
     const reporter = reportingAgent(alert);
     const body = rendering(() =>
@@ -53,7 +54,7 @@ export const elasticsearchSender: AlertSender = {
     if (!res.ok) {
       // The reply is quoted for the console (last_error) only; channel
       // health and system alerts say the failure's class.
-      throw new SendError(`elasticsearch responded ${res.status}: ${await quotedReply(res, cfg.url)}`, res.status);
+      throw new SendError(`elasticsearch responded ${res.status}: ${await quotedReply(res, cfg.url, credentials)}`, res.status);
     }
     await discard(res);
   },

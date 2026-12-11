@@ -694,6 +694,81 @@ describe("reply scrub", () => {
   });
 });
 
+describe("credentials in a quoted reply", () => {
+  // Built at run time: the repository is scanned for secret-looking literals.
+  const password = () => `pw-${randomBytes(12).toString("hex")}`;
+
+  /** Every way a credential of `cfg` could reach the reply, for the checks below. */
+  const forms = (user: string, pass: string) => {
+    const pair = `${user}:${pass}`;
+    return { pass, pair, basic: Buffer.from(pair).toString("base64") };
+  };
+
+  it("an elasticsearch receiver echoing the Authorization header does not put the credential in last_error", async () => {
+    // Echoes the request's headers, as some proxies' error pages do.
+    const echo = await receiver((req) => ({
+      status: 401,
+      body: `denied: authorization=${String(req.headers.authorization)} user=${req.body.length > 0 ? "x" : ""}`,
+    }));
+    const s = await setup({ sealed: true });
+    try {
+      const pass = password();
+      const f = forms("elastic", pass);
+      const id = await s.channel("elasticsearch", { url: echo.url, username: "elastic", password: pass }, "es");
+      s.enqueue([id]);
+      await s.tickAfter(0);
+      const [attempt] = await s.deliveries(id);
+      const row = s.db.select().from(alertChannels).where(eq(alertChannels.id, id)).get();
+      expect(echo.seen[0]?.headers.authorization).toBe(`Basic ${f.basic}`);
+      expect(attempt?.lastError).toBe("elasticsearch responded 401: denied: authorization=Basic [redacted] user=x");
+      for (const text of [attempt?.lastError, row?.lastError]) {
+        for (const value of Object.values(f)) expect(text ?? "").not.toContain(value);
+      }
+    } finally {
+      await s.app.close();
+    }
+  });
+
+  it("removes the password, the user:password pair and the Basic value before cutting the reply", () => {
+    const pass = password();
+    const f = forms("elastic", pass);
+    const url = "https://es.example.com:9200";
+    // Each form is replaced, the longest first, wherever it stands.
+    expect(scrubbedReply(`a ${f.basic} b ${f.pair} c ${f.pass} d`, url, [f.basic, f.pair, f.pass])).toBe(
+      "a [redacted] b [redacted] c [redacted] d",
+    );
+    // Removed before the 200 characters are cut, so a credential across the cut leaves nothing behind.
+    const padded = `${"x".repeat(190)}${f.basic}`;
+    expect(scrubbedReply(padded, url, [f.basic])).toBe(`${"x".repeat(190)}[redacted]`);
+    // A cut echo of a credential withholds the reply.
+    expect(scrubbedReply(`auth ${f.basic.slice(0, 12)}…`, url, [f.basic])).toBe(REPLY_WITHHELD);
+    // As an escaped JSON string, too.
+    const quoted = 'p"w\\x-long-enough';
+    expect(scrubbedReply(`{"password":${JSON.stringify(quoted)}}`, url, [quoted])).toBe('{"password":"[redacted]"}');
+  });
+
+  it("a webhook's secret and signature never reach last_error, whatever the receiver echoes", async () => {
+    const echo = await receiver((req) => ({ status: 400, body: `bad: ${JSON.stringify(req.headers)}` }));
+    const s = await setup({ sealed: true });
+    try {
+      for (const signing of ["legacy", "hmac"]) {
+        const key = randomBytes(24).toString("hex");
+        const id = await s.channel("webhook", { url: `${echo.url}/hook`, secret: key, signing }, `hook-${signing}`);
+        s.enqueue([id]);
+        await s.tickAfter(0);
+        const [attempt] = await s.deliveries(id);
+        const seen = echo.seen.at(-1);
+        const sent = String(seen?.headers["x-f0-signature"] ?? seen?.headers["x-f0-signature-256"]);
+        expect(attempt?.lastError, signing).toMatch(/^webhook responded 400/);
+        expect(attempt?.lastError ?? "", signing).not.toContain(key);
+        expect(attempt?.lastError ?? "", signing).not.toContain(sent);
+      }
+    } finally {
+      await s.app.close();
+    }
+  });
+});
+
 describe("unexpected failures", () => {
   it("names the error by its constructor, or Error when the name is not an identifier", () => {
     expect(unexpectedFailure("loki", new TypeError("x"))).toBe("loki sender failed unexpectedly (TypeError)");

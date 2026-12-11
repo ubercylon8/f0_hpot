@@ -392,7 +392,11 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   seconds, closes the database and exits.
 - **Outbound requests.** Webhook, Elasticsearch and Loki senders do not
   follow redirects and read at most 64 KiB of a reply; `channel_failing`
-  carries a reason class instead of the receiver's text. Website clone
+  carries a reason class instead of the receiver's text. An Elasticsearch
+  or Loki reply quoted in a delivery's last error has the parts of the
+  channel URL and every credential the sender sent or holds (the Basic
+  value, the `user:password` pair, the password) removed, or is withheld.
+  Website clone
   refuses private addresses (`F0_CLONE_ALLOW_PRIVATE=1` for labs) and
   follows at most 5 redirects. Channel and clone URLs are at most 2 048
   characters on create and update.

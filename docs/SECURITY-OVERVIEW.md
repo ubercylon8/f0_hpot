@@ -565,8 +565,11 @@ website clones.
   redirects (a `3xx` is a failed delivery), give up after 10 seconds, and
   read at most 64 KiB of a reply. A delivery's last error is shown on the
   channel and incident pages to anyone with `read`; an Elasticsearch or
-  Loki reply quoted in it has the parts of the channel URL removed, or is
-  withheld when that cannot be done safely. The `channel_failing` alert
+  Loki reply quoted in it has the parts of the channel URL and every
+  credential the sender sent or holds (an Elasticsearch channel's Basic
+  value, `user:password` pair and password) replaced by `[redacted]`, or
+  is withheld when that cannot be done safely. A webhook's failure never
+  quotes the reply, so its secret and signature cannot reach it. The `channel_failing` alert
   carries only a reason class (`HTTP 503`, `timeout`, `connection
   refused`, `TLS error`, `refused redirect`, `other`), never the receiver's
   text. Channel URLs are at most 2 048 characters on create and update.
