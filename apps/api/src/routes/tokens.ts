@@ -393,6 +393,7 @@ export function registerTokenRoutes(
       db.delete(tokenFiles)
         .where(and(eq(tokenFiles.tokenId, id), eq(tokenFiles.idx, 0)))
         .run();
+      forgetDecoyHash(id);
       db.insert(tokenFiles)
         .values({
           id: newId("file"),
@@ -1000,6 +1001,7 @@ function storeClonedPage(
   db.delete(tokenFiles)
     .where(and(eq(tokenFiles.tokenId, tokenId), eq(tokenFiles.idx, 0)))
     .run();
+  forgetDecoyHash(tokenId);
   db.insert(tokenFiles)
     .values({
       id: newId("file"),

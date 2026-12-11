@@ -14,7 +14,7 @@ import {
 } from "@f0/deception-shared";
 import { agentDeployments, agentTokens, auditLog, tokenFiles, tokens } from "./db/schema.js";
 import { newId, newTokenId } from "./ids.js";
-import { hasCachedDecoyHash, stampModified } from "./decoy-files.js";
+import { hasCachedDecoyHash, stampModified, sweepDecoyHashes } from "./decoy-files.js";
 import { buildServer } from "./server.js";
 import { agentEvent, agentFixture, bearer } from "./test-helpers.js";
 
@@ -628,6 +628,15 @@ describe("decoy files the agent holds", () => {
     expect(steady.body.length).toBeLessThan(64 * 1024);
   });
 
+  it("names the field a refused heartbeat breaks, so the agent can tell its states from the rest", async () => {
+    const { beatWith } = await setup();
+    const states = await beatWith({ sensors: [{ id: "sns_1", kind: "k".repeat(33), state: "running", panics: 0 }] });
+    expect(states.statusCode).toBe(400);
+    expect(message(states)).toMatch(/^sensors\.0\.kind: /);
+    const have = await beatWith({ decoy_have: ["Q".repeat(64)] });
+    expect(message(have)).toMatch(/^decoy_have\.0: /);
+  });
+
   it("refuses 1025 hashes or a malformed one, without quoting it", async () => {
     const { save, beatWith, image } = await setup();
     const id = await image(100);
@@ -641,6 +650,22 @@ describe("decoy files the agent holds", () => {
       expect(res.body).not.toContain(bad);
       expect(res.body.length).toBeLessThan(1000);
     }
+  });
+
+  it("forgets a token's hash when its file is replaced, and sweeps one whose row went another way", async () => {
+    const { db, save, beatWith, image } = await setup();
+    const id = await image(100);
+    expect((await save([{ kind: "smb", config: { files: [{ name: "p.png", token_id: id }] } }])).statusCode).toBe(200);
+    filesOf(await beatWith({ decoy_have: [] }));
+    expect(hasCachedDecoyHash(id)).toBe(true);
+    await image(200, id);
+    expect(hasCachedDecoyHash(id)).toBe(false);
+    filesOf(await beatWith({ decoy_have: [] }));
+    expect(hasCachedDecoyHash(id)).toBe(true);
+    // A row deleted by a path that does not call forgetDecoyHash.
+    db.delete(tokenFiles).where(eq(tokenFiles.tokenId, id)).run();
+    sweepDecoyHashes(db, Date.now(), true);
+    expect(hasCachedDecoyHash(id)).toBe(false);
   });
 
   it("forgets a token's hash with its files", async () => {
@@ -787,6 +812,34 @@ describe("the heartbeat answer's bound", () => {
       results = answer.deployments.map((d) => ({ id: d.id, ok: true }));
     }
     expect(got).toEqual(ids);
+  });
+
+  it("keeps the worst answer under the 8 MiB the agent reads: the largest deployment, a large configuration and one owed file", async () => {
+    const { db, save, beatWith, image, deploy } = await setup();
+    // The largest payload the API queues: exactly the bound in base64.
+    const dep = await image(1000);
+    const largest = Buffer.alloc((BOUND / 4) * 3, 7).toString("base64");
+    expect(largest.length).toBe(BOUND);
+    db.update(tokenFiles).set({ data: largest }).where(eq(tokenFiles.tokenId, dep)).run();
+    const queued = await deploy(dep);
+    expect(queued.statusCode).toBe(201);
+    // The largest decoy file, and close to the 1 MiB a sensor save takes of text.
+    const file = await image(DECOY_FILE_LIMITS.maxArtifactBytes);
+    const text = (i: number) => ({ name: `t${i}.txt`, text: "x".repeat(8000) });
+    const sensors = Array.from({ length: 7 }, (_, s) => ({
+      kind: s % 2 === 0 ? "smb" : "ssh",
+      config: { port: 4450 + s, files: Array.from({ length: s === 0 ? 15 : 16 }, (_, i) => text(i)) },
+    }));
+    sensors[0]!.config.files.push({ name: "p.png", token_id: file } as never);
+    expect((await save(sensors)).statusCode).toBe(200);
+    const res = await beatWith({ decoy_have: [] });
+    expect(res.statusCode).toBe(200);
+    const answer = res.json<Answer>();
+    expect(answer.deployments).toHaveLength(1);
+    expect(answer.sensors[0]?.config.files?.find((f) => f["name"] === "p.png")).toHaveProperty("data");
+    const size = Buffer.byteLength(res.body);
+    expect(size).toBeGreaterThan(BOUND + 800 * 1024);
+    expect(size).toBeLessThan(AGENT_READS);
   });
 
   it("refuses to queue a deployment whose file alone is over the bound, and fails one already queued", async () => {

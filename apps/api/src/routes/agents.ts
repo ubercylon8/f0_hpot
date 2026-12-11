@@ -33,6 +33,7 @@ import {
   type OwedDecoyFile,
   plantableFile,
   stampModified,
+  sweepDecoyHashes,
   undeliveredFiles,
 } from "../decoy-files.js";
 import { dataFieldSize, deploymentSize, packAnswer } from "../heartbeat-answer.js";
@@ -386,7 +387,11 @@ export function registerAgentRoutes(
       })
       .safeParse(request.body);
     if (!body.success) {
-      return reply.badRequest(body.error.issues.map((i) => i.message).join("; "));
+      // Each issue names its field (`sensors.0.kind: …`): the agent stops
+      // sending a state report the console refuses only when the message
+      // names the states. A field's path and the schema's message never
+      // quote the value.
+      return reply.badRequest(body.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; "));
     }
     const reported = body.data.sensors;
 
@@ -436,6 +441,7 @@ export function registerAgentRoutes(
     // The agent echoes each sensor's id back in its state reports. A token
     // file is delivered as its bytes (decoy-files.ts), within one budget
     // for the whole heartbeat, spent in the order the sensors were saved.
+    sweepDecoyHashes(db, at);
     const budget = decoyBudget();
     // The decoy files the agent holds go without their bytes.
     const have = body.data.decoy_have === undefined ? undefined : new Set(body.data.decoy_have);
@@ -477,7 +483,7 @@ export function registerAgentRoutes(
         targetDir: agentDeployments.targetDir,
         filename: agentDeployments.filename,
         url: agentDeployments.url,
-        payloadLength: sql<number>`coalesce(length(${agentDeployments.payload}), 0)`,
+        payloadLength: sql<number | null>`length(${agentDeployments.payload})`,
       })
       .from(agentDeployments)
       .where(
@@ -491,8 +497,12 @@ export function registerAgentRoutes(
       .all();
     // One queued before deployments were checked at creation may be too
     // large for any answer the agent reads: failed, so the rest move on.
-    const deliverable = pending.filter((d) => {
-      if (d.payloadLength <= MAX_HEARTBEAT_ANSWER_BYTES) return true;
+    const deliverable: typeof pending = [];
+    for (const d of pending) {
+      if ((d.payloadLength ?? 0) <= MAX_HEARTBEAT_ANSWER_BYTES) {
+        deliverable.push(d);
+        continue;
+      }
       db.update(agentDeployments)
         .set({
           status: "failed",
@@ -502,8 +512,7 @@ export function registerAgentRoutes(
         .where(and(eq(agentDeployments.id, d.id), eq(agentDeployments.status, "pending")))
         .run();
       request.log.warn(`agent ${agent.id}: deployment ${d.id} failed: too large to deliver in a heartbeat`);
-      return false;
-    });
+    }
 
     // Within MAX_HEARTBEAT_ANSWER_BYTES: the deployments, then the bytes of
     // the decoy files the agent does not hold (heartbeat-answer.ts). The
@@ -513,7 +522,7 @@ export function registerAgentRoutes(
     const base = Buffer.byteLength(JSON.stringify({ poll_interval_seconds: pollSeconds, sensors, deployments: [] }));
     const fit = packAnswer(
       base,
-      deliverable.map(({ payloadLength, ...meta }) => deploymentSize(meta, payloadLength)),
+      deliverable.map(({ payloadLength, ...meta }, i) => deploymentSize(meta, payloadLength, i === 0)),
       owed.map((o) => dataFieldSize(o.length)),
       MAX_HEARTBEAT_ANSWER_BYTES,
     );

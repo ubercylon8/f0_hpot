@@ -1,7 +1,7 @@
 // Copyright 2026 The f0_hpot Authors
 // SPDX-License-Identifier: Apache-2.0
 import { createHash } from "node:crypto";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import {
   DECOY_FILE_LIMITS,
   decoyFileNameSchema,
@@ -63,14 +63,43 @@ function plantableSize(db: DbOrTx, tokenId: string, tokenType: string): { size: 
  * token_files row it was computed from. A token file is replaced (deleted
  * and inserted under a new id), never updated in place, so the row id
  * marks the version: a token has one file to plant, so the map holds at
- * most one entry per token file, and forgetDecoyHash drops a token's entry
- * when its files are deleted.
+ * most one entry per token file. forgetDecoyHash drops a token's entry
+ * where its files are deleted or replaced (routes/tokens.ts), and
+ * sweepDecoyHashes, at most once a minute, any entry whose row is gone by
+ * another path (a cascade, a future writer).
  */
 const decoyHashes = new Map<string, { rowId: string; sha256: string }>();
 
-/** Drops the hash kept for a token's file; called when the token's files are deleted. */
+/** Drops the hash kept for a token's file; called when the token's files are deleted or replaced. */
 export function forgetDecoyHash(tokenId: string): void {
   decoyHashes.delete(tokenId);
+}
+
+const SWEEP_EVERY_MS = 60_000;
+const SWEEP_CHUNK = 500;
+let lastSweep = Number.NEGATIVE_INFINITY;
+
+/**
+ * Drops every kept hash whose token_files row no longer exists, if the last
+ * sweep was a minute or more before `nowMs` (or `force`). Reads row ids
+ * only.
+ */
+export function sweepDecoyHashes(db: DbOrTx, nowMs: number, force = false): void {
+  if ((!force && nowMs - lastSweep < SWEEP_EVERY_MS) || decoyHashes.size === 0) return;
+  lastSweep = nowMs;
+  const entries = [...decoyHashes.entries()];
+  for (let i = 0; i < entries.length; i += SWEEP_CHUNK) {
+    const chunk = entries.slice(i, i + SWEEP_CHUNK);
+    const live = new Set(
+      db
+        .select({ id: tokenFiles.id })
+        .from(tokenFiles)
+        .where(inArray(tokenFiles.id, chunk.map(([, e]) => e.rowId)))
+        .all()
+        .map((r) => r.id),
+    );
+    for (const [tokenId, e] of chunk) if (!live.has(e.rowId)) decoyHashes.delete(tokenId);
+  }
 }
 
 /** Whether a hash is kept for a token's file (for tests). */
