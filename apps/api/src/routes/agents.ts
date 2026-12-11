@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { and, asc, desc, eq, gt } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
-import { heartbeatSensorsSchema, type SensorRunState } from "@f0/deception-shared";
+import { heartbeatSensorsSchema, MAX_AGENT_SENSORS, type SensorRunState } from "@f0/deception-shared";
 import { getTokenType } from "@f0/deception-tokens-core";
 import type { Db } from "../db/index.js";
 import { agentDeployments, agents, agentSensors, agentTokens, tokens, tokenFiles } from "../db/schema.js";
@@ -13,15 +13,18 @@ import { RefusalAudit, recordAudit } from "../audit.js";
 import type { DbOrTx } from "../alerts/outbox.js";
 import type { AgentMonitor } from "../alerts/agent-monitor.js";
 import { agentStatus, pollIntervalSeconds } from "../agent-status.js";
+import { hostLabel } from "../alerts/render.js";
 import { generateContextFor } from "./tokens.js";
 
-const SENSOR_CONFIG_SCHEMA = z.array(
-  z.object({
-    kind: z.enum(["ssh", "http_login", "smb", "rdp", "planted_credential", "file_watch"]),
-    enabled: z.boolean().default(true),
-    config: z.record(z.string(), z.unknown()).default({}),
-  }),
-);
+const SENSOR_CONFIG_SCHEMA = z
+  .array(
+    z.object({
+      kind: z.enum(["ssh", "http_login", "smb", "rdp", "planted_credential", "file_watch"]),
+      enabled: z.boolean().default(true),
+      config: z.record(z.string(), z.unknown()).default({}),
+    }),
+  )
+  .max(MAX_AGENT_SENSORS);
 
 /** A sensor named a token that can't receive its detections. */
 class SensorTokenError extends Error {}
@@ -229,28 +232,13 @@ export function registerAgentRoutes(
   app.post("/api/v1/agent/heartbeat", { config: { scope: "open" } }, async (request, reply) => {
     const auth = request.headers.authorization;
     const key = auth?.startsWith("Bearer ") ? auth.slice(7) : undefined;
-    const body = z
-      .object({
-        agent_id: z.string().min(1),
-        version: z.string().max(32).optional(),
-        deployment_results: z
-          .array(
-            z.object({
-              id: z.string().min(1),
-              ok: z.boolean(),
-              error: z.string().max(500).optional(),
-            }),
-          )
-          .max(100)
-          .optional(),
-        // Checked below, once the agent is known: a list that fails its
-        // schema is a 400 to the agent, not a 401.
-        sensors: z.unknown().optional(),
-      })
-      .safeParse(request.body);
-    if (!key || !body.success) return reply.unauthorized("missing credentials");
+    // Who is asking comes first, from the agent id alone. The rest of the
+    // body is checked once the agent is known: a body that fails its schema
+    // is a 400 to the agent, not a 401.
+    const named = z.object({ agent_id: z.string().min(1) }).safeParse(request.body);
+    if (!key || !named.success) return reply.unauthorized("missing credentials");
 
-    const agent = db.select().from(agents).where(eq(agents.id, body.data.agent_id)).get();
+    const agent = db.select().from(agents).where(eq(agents.id, named.data.agent_id)).get();
     // Distinguish "this agent was retired" from "these credentials are
     // wrong". A retired agent is told so definitively (410) so it can stop
     // its sensors instead of running honeypots nobody is listening to.
@@ -268,11 +256,27 @@ export function registerAgentRoutes(
     if (!verifyAgentKey(key, agent.agentKeyHash)) {
       return reply.unauthorized("unknown agent or bad key");
     }
-    // Like any other invalid heartbeat, a bad sensor list applies nothing.
-    const reported = heartbeatSensorsSchema.optional().safeParse(body.data.sensors);
-    if (!reported.success) {
-      return reply.badRequest(reported.error.issues.map((i) => i.message).join("; "));
+    // An invalid heartbeat applies nothing.
+    const body = z
+      .object({
+        version: z.string().max(32).optional(),
+        deployment_results: z
+          .array(
+            z.object({
+              id: z.string().min(1),
+              ok: z.boolean(),
+              error: z.string().max(500).optional(),
+            }),
+          )
+          .max(100)
+          .optional(),
+        sensors: heartbeatSensorsSchema.optional(),
+      })
+      .safeParse(request.body);
+    if (!body.success) {
+      return reply.badRequest(body.error.issues.map((i) => i.message).join("; "));
     }
+    const reported = body.data.sensors;
 
     // One write transaction: liveness, deployment results and sensor state
     // (with the sensor_failed alerts it raises) commit together.
@@ -311,8 +315,8 @@ export function registerAgentRoutes(
       }
 
       // An absent list leaves the stored state alone.
-      if (reported.data !== undefined) {
-        monitor.recordSensorStates(agent.id, agent.hostname, reported.data, at, tx);
+      if (reported !== undefined) {
+        monitor.recordSensorStates(agent.id, agent.hostname, reported, at, tx);
       }
     });
 
@@ -470,13 +474,16 @@ export function registerAgentRoutes(
             tokenId = newTokenId();
             // The honeypot type's own config keys, finally populated: they
             // render the artifact label as "Sensor reference (ssh on host)".
+            // The host is named as alerts name it (hostLabel): the agent
+            // chose its hostname, and the memo is read as text everywhere.
+            const host = hostLabel(agent.hostname);
             tx.insert(tokens)
               .values({
                 id: tokenId,
                 type: "honeypot",
-                memo: `${agent.hostname} · ${s.kind}`,
+                memo: `${host} · ${s.kind}`,
                 status: "active",
-                config: { sensor: s.kind, host: agent.hostname },
+                config: { sensor: s.kind, host },
                 createdAt: now,
               })
               .run();

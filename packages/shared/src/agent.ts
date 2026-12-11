@@ -77,5 +77,11 @@ export const sensorStateSchema = z.object({
 });
 export type SensorState = z.infer<typeof sensorStateSchema>;
 
-export const heartbeatSensorsSchema = z.array(sensorStateSchema).max(64);
+/**
+ * The most sensors one agent has: the cap on the set an operator saves
+ * (PUT /agents/:id/sensors) and on the states one heartbeat carries.
+ */
+export const MAX_AGENT_SENSORS = 64;
+
+export const heartbeatSensorsSchema = z.array(sensorStateSchema).max(MAX_AGENT_SENSORS);
 export type HeartbeatSensors = z.infer<typeof heartbeatSensorsSchema>;

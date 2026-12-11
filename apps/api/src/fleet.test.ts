@@ -726,6 +726,38 @@ async function listTokens(
 // detects, but nothing ever reaches the console. Making the operator paste a
 // token id by hand made that the default outcome, so the server now provisions
 // the reference token itself.
+describe("a heartbeat the API cannot read", () => {
+  const saved = savedEnv();
+  afterEach(() => restoreEnv(saved));
+
+  it("is 400 for the agent it came from and 401 without the agent's key", async () => {
+    process.env.F0_ENROLLMENT_TOKEN = "enroll-token";
+    const app = await makeServer();
+    try {
+      const enroll = await app.inject({
+        method: "POST",
+        url: "/api/v1/agent/enroll",
+        payload: { enrollment_token: "enroll-token", hostname: "beat-host", platform: "linux/amd64" },
+      });
+      const { agent_id, agent_key } = enroll.json() as { agent_id: string; agent_key: string };
+      const beat = (headers: Record<string, string>, payload: Record<string, unknown>) =>
+        app.inject({ method: "POST", url: "/api/v1/agent/heartbeat", headers, payload });
+      const auth = { authorization: `Bearer ${agent_key}` };
+      const tooLong = { agent_id, deployment_results: [{ id: "dep_x", ok: false, error: "e".repeat(501) }] };
+
+      expect((await beat(auth, tooLong)).statusCode).toBe(400);
+      expect((await beat(auth, { agent_id, version: "v".repeat(33) })).statusCode).toBe(400);
+      // Who is asking comes first: a body nobody can vouch for is not described.
+      expect((await beat({ authorization: "Bearer wrong" }, tooLong)).statusCode).toBe(401);
+      expect((await beat({}, tooLong)).statusCode).toBe(401);
+      expect((await beat(auth, {})).statusCode).toBe(401);
+      expect((await beat(auth, { agent_id })).statusCode).toBe(200);
+    } finally {
+      await app.close();
+    }
+  });
+});
+
 describe("sensor honeypot tokens are provisioned automatically", () => {
   const saved = savedEnv();
   afterEach(() => restoreEnv(saved));
@@ -856,6 +888,56 @@ describe("sensor honeypot tokens are provisioned automatically", () => {
       // The whole save is rejected, so the agent keeps its previous config
       // rather than half-applying a broken one.
       expect(await getSensors(app, agentId)).toEqual([]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("names the token with the host's label, as alerts show the host", async () => {
+    process.env.F0_ENROLLMENT_TOKEN = "enroll-token";
+    const app = await makeServer();
+    try {
+      // A backslash is a character a hostname may hold and a label escapes.
+      const agentId = await enrollAgent(app, "dc\\u{202E}01");
+      const res = await app.inject({
+        method: "PUT",
+        url: `/api/v1/agents/${agentId}/sensors`,
+        payload: { sensors: [{ kind: "ssh", enabled: true, config: {} }] },
+      });
+      expect(res.statusCode).toBe(200);
+      const tokenId = (await getSensors(app, agentId))[0]?.config["token_id"];
+      const detail = (await app.inject({ method: "GET", url: `/api/v1/tokens/${String(tokenId)}` })).json() as {
+        memo: string;
+        config: Record<string, unknown>;
+      };
+      expect(detail.memo).toBe("dc\\u{005C}u{202E}01 · ssh");
+      expect(detail.config["host"]).toBe("dc\\u{005C}u{202E}01");
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("takes at most 64 sensors for one agent", async () => {
+    process.env.F0_ENROLLMENT_TOKEN = "enroll-token";
+    const app = await makeServer();
+    try {
+      const agentId = await enrollAgent(app, "sensor-cap");
+      const sensors = (n: number) =>
+        Array.from({ length: n }, (_, i) => ({ kind: "ssh", enabled: false, config: { port: 2000 + i } }));
+      const over = await app.inject({
+        method: "PUT",
+        url: `/api/v1/agents/${agentId}/sensors`,
+        payload: { sensors: sensors(65) },
+      });
+      expect(over.statusCode).toBe(400);
+      expect(await getSensors(app, agentId)).toHaveLength(0);
+      const atCap = await app.inject({
+        method: "PUT",
+        url: `/api/v1/agents/${agentId}/sensors`,
+        payload: { sensors: sensors(64) },
+      });
+      expect(atCap.statusCode).toBe(200);
+      expect(await getSensors(app, agentId)).toHaveLength(64);
     } finally {
       await app.close();
     }
