@@ -9,14 +9,14 @@
  *
  *   F0_E2E_ADMIN=<admin token> node scripts/e2e/seed.mjs
  *
- * It prints the console key to use as F0_E2E_KEY.
+ * It prints the console key to use as F0_E2E_KEY. The email channel is
+ * driven to failing through real deliveries, so seeding takes a few seconds.
  */
-import { existsSync } from "node:fs";
+import { ensureSeededChannels } from "./lib.mjs";
 
 const API = process.env.F0_E2E_API ?? "http://127.0.0.1:18443";
 const ADMIN = process.env.F0_E2E_ADMIN;
 const ENROLL = process.env.F0_E2E_ENROLL ?? "bootstrap-test-123";
-const DB = process.env.F0_DB_PATH;
 
 if (!ADMIN) {
   console.error("F0_E2E_ADMIN (the API's F0_ADMIN_TOKEN) is required");
@@ -63,51 +63,9 @@ if (!agents.some((a) => a.hostname === "dmz-honeypot-01")) {
 }
 
 // 3. Three channels in the states the channels suite asserts: a healthy
-//    webhook, a disabled syslog, and an email channel showing failures.
-const channels = await api("/api/v1/alert-channels");
-const has = (needle) => channels.some((c) => JSON.stringify(c.config).includes(needle));
-
-if (!has("hooks.slack.example.com")) {
-  await post("/api/v1/alert-channels", {
-    kind: "webhook",
-    config: { url: "https://hooks.slack.example.com/services/T0/B0/xxx" },
-  });
-}
-if (!has("siem.corp.local")) {
-  const { id } = await post("/api/v1/alert-channels", {
-    kind: "syslog",
-    config: { host: "siem.corp.local", port: 514 },
-  });
-  await api(`/api/v1/alert-channels/${id}`, {
-    method: "PATCH",
-    body: JSON.stringify({ enabled: false }),
-  });
-}
-let mailId = null;
-if (!has("smtp.corp.local")) {
-  mailId = (
-    await post("/api/v1/alert-channels", {
-      kind: "email",
-      config: { smtp_host: "smtp.corp.local", from: "f0@corp.local", to: "soc@corp.local" },
-    })
-  ).id;
-}
-
-// failure_count is server-managed (incremented only by real dispatch
-// failures), so the "N consecutive failures" badge has to be set directly.
-if (mailId) {
-  if (DB && existsSync(DB)) {
-    const { DatabaseSync } = await import("node:sqlite");
-    const db = new DatabaseSync(DB);
-    db.prepare("UPDATE alert_channels SET failure_count = 3 WHERE id = ?").run(mailId);
-    db.close();
-  } else {
-    console.warn(
-      "! F0_DB_PATH not set or missing: the email channel's failure badge was not seeded,\n" +
-        "  so 'seeded channels render' will fail. Re-run with F0_DB_PATH pointing at the demo DB.",
-    );
-  }
-}
+//    webhook, a disabled syslog, and an email channel failing for real. Each
+//    is filtered so that no other suite's traffic reaches it (see lib.mjs).
+await ensureSeededChannels(api);
 
 console.log("seeded: demo-console key, dmz-honeypot-01 agent, 3 alert channels");
 if (consoleKey) console.log(`\nexport F0_E2E_KEY=${consoleKey}`);

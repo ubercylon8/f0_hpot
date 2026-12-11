@@ -31,6 +31,7 @@ describe("alert channel editing", () => {
         url: "/api/v1/alert-channels",
         payload: {
           kind: "webhook",
+          label: "hook",
           config: { url: "https://old.example.com/hook", secret: "s3cr3t-value" },
         },
       });
@@ -89,6 +90,7 @@ describe("alert channel editing", () => {
         url: "/api/v1/alert-channels",
         payload: {
           kind: "webhook",
+          label: "hook",
           config: { url: "https://old.example/h", secret: "kept-secret" },
         },
       });
@@ -124,7 +126,7 @@ describe("alert channel editing", () => {
       const created = await app.inject({
         method: "POST",
         url: "/api/v1/alert-channels",
-        payload: { kind: "webhook", config: { url: "https://x.example/h", secret: "old" } },
+        payload: { kind: "webhook", label: "hook", config: { url: "https://x.example/h", secret: "old" } },
       });
       const { id } = created.json() as { id: string };
       const res = await app.inject({
@@ -160,7 +162,7 @@ describe("alert channel editing", () => {
       const created = await app.inject({
         method: "POST",
         url: "/api/v1/alert-channels",
-        payload: { kind: "webhook", config: { url: "https://x.example/h" } },
+        payload: { kind: "webhook", label: "hook", config: { url: "https://x.example/h" } },
       });
       const { id } = created.json() as { id: string };
       const res = await app.inject({
@@ -180,7 +182,7 @@ describe("alert channel editing", () => {
       const created = await app.inject({
         method: "POST",
         url: "/api/v1/alert-channels",
-        payload: { kind: "webhook", config: { url: "https://x.example/h" } },
+        payload: { kind: "webhook", label: "hook", config: { url: "https://x.example/h" } },
       });
       const { id } = created.json() as { id: string };
       const res = await app.inject({
@@ -202,7 +204,7 @@ describe("alert channel editing", () => {
       const created = await app.inject({
         method: "POST",
         url: "/api/v1/alert-channels",
-        payload: { kind: "webhook", config: { url: "https://x.example/h" } },
+        payload: { kind: "webhook", label: "hook", config: { url: "https://x.example/h" } },
       });
       const { id } = created.json() as { id: string };
       const res = await app.inject({

@@ -9,13 +9,37 @@ import { registerReleaseRoutes } from "./routes/releases.js";
 import { registerAuthRoutes } from "./routes/auth.js";
 import { registerStatsRoutes } from "./routes/stats.js";
 import { registerStatusRoutes } from "./routes/status.js";
+import { outboxStatus, registerPipelineRoutes } from "./routes/pipeline.js";
 import { registerCodeSignRoutes } from "./routes/codesign.js";
 import { registerEnrollmentRoutes } from "./routes/enrollment.js";
-import { AlertDispatcher } from "./alerts/dispatcher.js";
+import { ChannelHealth } from "./alerts/health.js";
+import { GatewayMonitor } from "./alerts/gateway-monitor.js";
+import { AlertPipeline } from "./alerts/pipeline.js";
+import { senders as defaultSenders } from "./alerts/senders.js";
+import { ThrottleStore } from "./alerts/throttle.js";
+import type { AlertSender } from "./alerts/types.js";
+import { DeliveryWorker } from "./alerts/worker.js";
 import { buildAuthContext, isOpenMode, makeAuthHook } from "./auth.js";
 import { createGeoLookup } from "./geoip.js";
+import {
+  AGENT_INCIDENT_LIMIT,
+  DEFAULT_LIMIT,
+  incidentPrincipal,
+  parseTrustedProxies,
+} from "./rate-limit.js";
 
-export function buildServer(opts: { dbPath?: string } = {}) {
+/** A positive integer from the environment, or `fallback` for anything else. */
+function positiveIntEnv(name: string, fallback: number): number {
+  const raw = process.env[name]?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return fallback;
+  const n = Number(raw);
+  return Number.isSafeInteger(n) && n > 0 ? n : fallback;
+}
+
+export function buildServer(
+  opts: { dbPath?: string; senders?: Record<string, AlertSender>; now?: () => number } = {},
+) {
+  const now = opts.now ?? Date.now;
   const dbPath = opts.dbPath ?? process.env.F0_DB_PATH ?? "./f0_deception.db";
   const db = createDb(dbPath);
   migrate(db);
@@ -23,13 +47,36 @@ export function buildServer(opts: { dbPath?: string } = {}) {
   const app = Fastify({
     logger: true,
     bodyLimit: 1024 * 1024,
+    // Name the proxy alone (never a network): see spec §4.2.
+    trustProxy: parseTrustedProxies(process.env.F0_TRUSTED_PROXIES),
   });
   app.register(sensible);
-  // Generous global ceiling; sensitive public endpoints tighten it per-route.
-  app.register(rateLimit, { max: 300, timeWindow: "1 minute" });
-
   const authCtx = buildAuthContext();
-  app.addHook("onRequest", makeAuthHook(db, authCtx));
+  // Generous global ceiling; sensitive public endpoints tighten it per-route.
+  // Incident ingest is limited per authenticated principal (rate-limit.ts).
+  app.register(rateLimit, {
+    // Applied below as an app-level hook so it runs before authentication
+    // (failed-auth requests must still be counted).
+    global: false,
+    timeWindow: "1 minute",
+    keyGenerator: (req) => incidentPrincipal(req, db, authCtx),
+    allowList: (_req, key) => key === "gateway",
+    max: (_req, key) => (key.startsWith("agent:") ? AGENT_INCIDENT_LIMIT : DEFAULT_LIMIT),
+  });
+  // Hooks and routes are added once the rate-limit plugin has loaded: its
+  // onRoute hook (per-route limits such as enroll's 10/min) only sees routes
+  // registered after it, and its app-level hook must precede the auth hook.
+  app.after(() => {
+    const globalLimit = app.rateLimit();
+    app.addHook("onRequest", async function (req, reply) {
+      // Routes with their own rateLimit config (enroll, login) are limited by
+      // the plugin's route hook; the plugin runs only one limiter per request,
+      // so the global one must not pre-empt it.
+      if (req.routeOptions.config?.rateLimit != null) return;
+      await globalLimit.call(this, req, reply);
+    });
+    app.addHook("onRequest", makeAuthHook(db, authCtx));
+  });
   if (isOpenMode(db, authCtx)) {
     app.log.warn(
       "API AUTH IS OPEN: no F0_ADMIN_TOKEN/F0_INTERNAL_SECRET set and no API " +
@@ -38,31 +85,79 @@ export function buildServer(opts: { dbPath?: string } = {}) {
     );
   }
 
-  const dispatcher = new AlertDispatcher(db, {
-    maxAlertsPerMinute: Number(process.env.F0_MAX_ALERTS_PER_MINUTE ?? 1),
+  // Alert outbox: ingest enqueues inside its transaction, the worker delivers.
+  // The worker is started by the entry point below, never here (tests tick it).
+  const senders = opts.senders ?? defaultSenders;
+  const worker = new DeliveryWorker(db, { senders, now });
+  const throttle = new ThrottleStore({
+    maxPerMinute: positiveIntEnv("F0_MAX_ALERTS_PER_MINUTE", 1),
+    maxPerTokenPerMinute: positiveIntEnv("F0_MAX_ALERTS_PER_TOKEN_PER_MINUTE", 10),
+  });
+  const maxAgeHours = positiveIntEnv("F0_ALERT_MAX_AGE_HOURS", 24);
+  const pipeline = new AlertPipeline(db, worker, throttle, { maxAgeHours, now, senders });
+  const health = new ChannelHealth(db, { maxAgeHours, now });
+  const gatewayMonitor = new GatewayMonitor(db, { maxAgeHours, now, onAlert: () => worker.nudge() });
+  // The one onTick hook: the sweep, the gateway check and the channel health
+  // check are independent, so a throw from one must not skip the others.
+  worker.setHooks({
+    onTick: (t) => {
+      try {
+        pipeline.sweep(t);
+      } catch (err) {
+        app.log.error({ err }, "pipeline sweep failed");
+      }
+      try {
+        gatewayMonitor.check(t);
+      } catch (err) {
+        app.log.error({ err }, "gateway silence check failed");
+      }
+      try {
+        health.check(t);
+      } catch (err) {
+        app.log.error({ err }, "channel health check failed");
+      }
+    },
+  });
+  worker.setHooks({
+    onResult: (channelId, ok, error) => health.onResult(channelId, ok, error),
+    onDelivered: (deliveryId) => health.onDelivered(deliveryId),
+    onDead: (deliveryIds) => health.onDead(deliveryIds),
+  });
+  // Digests for windows that fell due while the API was down.
+  pipeline.sweep(now());
+  app.addHook("onClose", async () => {
+    await worker.stop();
   });
   const geo = createGeoLookup(process.env.F0_GEOIP_DB, {
     warn: (msg) => app.log.warn(msg),
   });
 
-  registerAuthRoutes(app, db, authCtx);
-  registerTokenRoutes(app, db, dispatcher, geo);
-  registerAlertRoutes(app, db, dispatcher);
-  registerAgentRoutes(app, db);
-  registerReleaseRoutes(app, db);
-  registerCodeSignRoutes(app, db);
-  registerEnrollmentRoutes(app, db);
-  registerStatsRoutes(app, db);
-  registerStatusRoutes(app, {
-    geoEnabled: geo.enabled,
-    isOpenMode: () => isOpenMode(db, authCtx),
+  app.after(() => {
+    registerAuthRoutes(app, db, authCtx);
+    registerTokenRoutes(app, db, pipeline, geo, now);
+    registerAlertRoutes(app, db, pipeline, now);
+    registerPipelineRoutes(app, db, { worker, gatewayMonitor, now });
+    registerAgentRoutes(app, db);
+    registerReleaseRoutes(app, db);
+    registerCodeSignRoutes(app, db);
+    registerEnrollmentRoutes(app, db);
+    registerStatsRoutes(app, db);
+    registerStatusRoutes(app, {
+      geoEnabled: geo.enabled,
+      isOpenMode: () => isOpenMode(db, authCtx),
+      pipeline: () => ({
+        outbox: outboxStatus(db, now()),
+        gateway: gatewayMonitor.status(),
+      }),
+    });
   });
 
-  return { app, db };
+  return { app, db, worker, pipeline };
 }
 
 if (process.argv[1] && import.meta.url.endsWith(process.argv[1].split("/").pop()!)) {
-  const { app } = buildServer();
+  const { app, worker } = buildServer();
+  worker.start();
   const port = Number(process.env.F0_API_PORT ?? 8443);
   app
     .listen({ port, host: "0.0.0.0" })

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"log"
 	"os"
 	"os/signal"
@@ -19,6 +20,7 @@ import (
 	"github.com/f0rt1ka/f0-deception-agent/internal/config"
 	"github.com/f0rt1ka/f0-deception-agent/internal/deploy"
 	"github.com/f0rt1ka/f0-deception-agent/internal/sensors"
+	"github.com/f0rt1ka/f0-deception-agent/internal/spool"
 	"github.com/f0rt1ka/f0-deception-agent/internal/update"
 )
 
@@ -98,11 +100,32 @@ func runAgent(ctx context.Context, state config.State) {
 	client := api.New(state.ServerURL, state.AgentID, state.AgentKey)
 	client.Version = version
 
+	// Every trigger goes to the on-disk spool first and is sent from there,
+	// so a host cut off from the console keeps its evidence. The sender is
+	// a child of ctx so retirement can stop it without stopping the agent.
+	sp := openSpool()
+	sendCtx, stopSending := context.WithCancel(ctx)
+	sendDone := make(chan struct{})
+	go func() {
+		defer close(sendDone)
+		sp.Run(sendCtx, client.ReportIncident)
+	}()
+	// On the way out (after the sensors stop: defers run last-first) give
+	// the sender a moment to save the overflow counts. Triggers themselves
+	// are already on disk; a send in flight is simply retried next start.
+	defer func() {
+		stopSending()
+		select {
+		case <-sendDone:
+		case <-time.After(2 * time.Second):
+		}
+	}()
+
 	report := func(t sensors.Trigger) {
 		detail := t.Detail
 		detail["sensor"] = t.Sensor
 		sourceIP, _ := detail["source_ip"].(string)
-		err := client.ReportIncident(api.Incident{
+		sp.Put(api.Incident{
 			TokenID:  t.TokenID,
 			Severity: t.Severity,
 			Event: map[string]interface{}{
@@ -113,9 +136,6 @@ func runAgent(ctx context.Context, state config.State) {
 				"detail":    detail,
 			},
 		})
-		if err != nil {
-			log.Printf("report incident: %v", err)
-		}
 	}
 
 	sensors.Register(sensors.HTTPLoginSensor{})
@@ -178,15 +198,30 @@ func runAgent(ctx context.Context, state config.State) {
 			// evidence, and an API restored from an older backup would
 			// tell healthy agents they are unknown. Going dormant is
 			// recoverable; deleting yourself is not.
+			//
+			// The sender stops with the sensors. Spooled triggers stay on
+			// disk: a re-enrolled agent sends them, a retired one prunes
+			// them hourly below as they pass MaxAge.
 			sensors.StopAll()
+			stopSending()
 			log.Printf("this agent was retired from the console: %v", err)
 			log.Printf("sensors stopped. To remove the service from this host, run: %s --uninstall", self)
 			log.Printf("to put it back to work, re-enroll: %s --server <url> --enroll <token>", self)
 			// Stay alive and idle rather than exiting: the service manager
 			// would only restart us into the same state, and a crash loop
-			// buries the message above.
-			<-ctx.Done()
-			return
+			// buries the message above. While idle, keep ageing the spool
+			// out hourly: it holds captured credentials in clear, and they
+			// must not outlive MaxAge just because the sender stopped.
+			prune := time.NewTicker(time.Hour)
+			defer prune.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-prune.C:
+					sp.Prune()
+				}
+			}
 		default:
 			log.Printf("heartbeat failed, retrying in %s: %v", poll, err)
 		}
@@ -206,6 +241,43 @@ func runAgent(ctx context.Context, state config.State) {
 		case <-time.After(poll):
 		}
 	}
+}
+
+// openSpool opens the trigger spool under the state directory. If that
+// fails the agent still runs, spooling to a fresh private directory under
+// the system temp dir instead (not resumed after a restart), and failing
+// that, or if access to that directory cannot be restricted, to memory.
+func openSpool() *spool.Spool {
+	dir, err := config.SpoolDir()
+	if err == nil {
+		var sp *spool.Spool
+		if sp, err = spool.Open(dir); err == nil {
+			if n := sp.Len(); n > 0 {
+				log.Printf("spool: %d trigger(s) waiting from a previous run", n)
+			}
+			return sp
+		}
+	}
+	log.Printf("spool: cannot use the state directory (%v); spooling to the temp dir instead", err)
+	tmp, terr := os.MkdirTemp("", "f0-deception-spool-")
+	if terr == nil {
+		// Captured credentials go only where access could be restricted.
+		if terr = config.RestrictDir(tmp); terr != nil {
+			_ = os.Remove(tmp)
+			terr = fmt.Errorf("cannot restrict access to %s: %w", tmp, terr)
+		}
+	}
+	if terr == nil {
+		var sp *spool.Spool
+		if sp, terr = spool.Open(tmp); terr == nil {
+			return sp
+		}
+	}
+	// Nothing on disk is usable (a full disk at first start, say). Keep the
+	// sensors running and report from memory rather than exit into a
+	// restart loop with every honeypot down.
+	log.Printf("spool: no usable directory (%v); triggers are held in memory only and lost on exit", terr)
+	return spool.Memory()
 }
 
 // releaseArtifactName is the manifest key for this platform's binary. It

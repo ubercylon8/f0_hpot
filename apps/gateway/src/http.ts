@@ -1,9 +1,13 @@
 import http from "node:http";
+import type net from "node:net";
 import type { TriggerEvent } from "@f0/deception-shared";
+import { resolveClient } from "./client-ip.js";
 
 export interface HttpServerOptions {
   port: number;
   baseDomains: string[];
+  /** Proxies whose X-Forwarded-For is believed (F0_TRUSTED_PROXIES). */
+  trustedProxies: net.BlockList;
   /** Called for every request that belongs to one of our token domains. */
   onEvent(event: TriggerEvent): void;
   /**
@@ -18,7 +22,7 @@ export interface HttpServerOptions {
  * configured base domain is normalized into a TriggerEvent and then handed
  * to `respond` for artifact delivery.
  *
- * Hardening: strict size caps, no proxy trust, no dynamic file access.
+ * Hardening: strict size caps, trusts only F0_TRUSTED_PROXIES, no dynamic file access.
  */
 export function startHttpServer(opts: HttpServerOptions): http.Server {
   const server = http.createServer(async (req, res) => {
@@ -33,13 +37,19 @@ export function startHttpServer(opts: HttpServerOptions): http.Server {
       return;
     }
 
+    const { ip: sourceIp, forwarded } = resolveClient(
+      req.socket.remoteAddress,
+      req.headers["x-forwarded-for"],
+      opts.trustedProxies,
+    );
     const event: TriggerEvent = {
       kind: "http",
       tokenHint:
         extractTokenHints(host, opts.baseDomains)[0] ?? "",
       timestamp: new Date().toISOString(),
-      sourceIp: req.socket.remoteAddress ?? "0.0.0.0",
-      sourcePort: req.socket.remotePort,
+      sourceIp,
+      // The peer's port belongs to the proxy when the address was forwarded.
+      sourcePort: forwarded ? undefined : req.socket.remotePort,
       http: {
         method: req.method ?? "?",
         host,

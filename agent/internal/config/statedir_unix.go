@@ -31,3 +31,7 @@ func stateDir() (string, error) {
 
 // No migration needed on unix: the state path has not moved.
 func legacyStateDir() (string, error) { return "", nil }
+
+// RestrictDir is a no-op off Windows: the directory was created 0700, which
+// already limits it to the agent's own user.
+func RestrictDir(string) error { return nil }

@@ -34,8 +34,16 @@ const OPEN_ROUTES: { method: string; path: RegExp }[] = [
 const INTERNAL_ROUTES: { method: string; path: RegExp }[] = [
   // Gateway incident forwarding + artifact lookups.
   { method: "POST", path: /^\/api\/v1\/incidents$/ },
+  // Gateway status report (the heartbeat the silence alert depends on).
+  { method: "POST", path: /^\/api\/v1\/internal\/gateway-status$/ },
   { method: "GET", path: /^\/api\/v1\/tokens\/[^/]+\/internal-(config|page|image)$/ },
 ];
+
+/** True for the gateway-scope routes (incident forwarding, artifact lookups). */
+export function isInternalRoute(method: string, url: string): boolean {
+  const path = url.split("?")[0] ?? url;
+  return INTERNAL_ROUTES.some((r) => r.method === method && r.path.test(path));
+}
 
 const RELEASE_DOWNLOAD_ROUTES: { method: string; path: RegExp }[] = [
   // Agent binary download only — list/build/sign/delete stay console scope.
@@ -63,7 +71,7 @@ export function verifyAgentKey(presented: string, storedHash: string): boolean {
   return presentedHash.length === stored.length && presentedHash.equals(stored);
 }
 
-function isValidAgentCredential(
+export function isValidAgentCredential(
   db: Db,
   agentId: string,
   key: string,
@@ -162,8 +170,11 @@ export function makeAuthHook(db: Db, ctx: AuthContext) {
       }
       if (key && ctx.adminToken && timingSafeMatch(key, ctx.adminToken)) return;
       if (key && isValidConsoleKey(db, key)) return;
-      // Agents report incidents with their own key + x-agent-id.
-      if (method === "POST" && key) {
+      // Agents report incidents with their own key + x-agent-id, and ONLY
+      // there: an agent runs on a monitored endpoint an attacker may control,
+      // so its credential must not reach the other internal routes (e.g. the
+      // gateway status report, which would let it mask a dead gateway).
+      if (method === "POST" && url === "/api/v1/incidents" && key) {
         const agentId = request.headers["x-agent-id"];
         if (typeof agentId === "string" && isValidAgentCredential(db, agentId, key)) {
           return;

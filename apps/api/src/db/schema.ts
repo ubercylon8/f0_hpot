@@ -1,4 +1,6 @@
-import { sqliteTable, text, integer, index } from "drizzle-orm/sqlite-core";
+import { sqliteTable, text, integer, index, primaryKey, uniqueIndex } from "drizzle-orm/sqlite-core";
+import { sql } from "drizzle-orm";
+import type { AlertChannelFilter, IncidentSeverity } from "@f0/deception-shared";
 
 export const tokens = sqliteTable(
   "tokens",
@@ -30,6 +32,12 @@ export const incidents = sqliteTable(
     seenAt: text("seen_at")
       .notNull()
       .$defaultFn(() => new Date().toISOString()),
+    // Ingest time; seenAt is when the event happened (see resolveEventTime).
+    receivedAt: text("received_at"),
+    // Sender-supplied idempotency key, unique per token when present.
+    eventId: text("event_id"),
+    // The alert throttle suppressed this incident; a digest reports it.
+    throttled: integer("throttled", { mode: "boolean" }).notNull().default(false),
     notes: text("notes"),
     // Extracted at insert time for filtering/enrichment (event JSON holds
     // the authoritative full record).
@@ -40,6 +48,9 @@ export const incidents = sqliteTable(
     index("incidents_token_idx").on(t.tokenId),
     index("incidents_seen_idx").on(t.seenAt),
     index("incidents_source_ip_idx").on(t.sourceIp),
+    uniqueIndex("incidents_event_idx")
+      .on(t.tokenId, t.eventId)
+      .where(sql`${t.eventId} IS NOT NULL`),
   ],
 );
 
@@ -98,10 +109,110 @@ export const alertChannels = sqliteTable("alert_channels", {
   kind: text("kind").notNull(),
   config: text("config", { mode: "json" }).notNull().default("{}"),
   enabled: integer("enabled", { mode: "boolean" }).notNull().default(true),
+  // Consecutive failed attempts, reset by any success (see alerts/health.ts).
   failureCount: integer("failure_count").notNull().default(0),
   createdAt: text("created_at")
     .notNull()
     .$defaultFn(() => new Date().toISOString()),
+  // Set when failure_count reaches the failing threshold; cleared by a success.
+  failingSince: text("failing_since"),
+  lastSuccessAt: text("last_success_at"),
+  lastError: text("last_error"),
+  // Turned off by the pre-outbox circuit breaker, marked once at upgrade.
+  legacyBreakerDisabled: integer("legacy_breaker_disabled", { mode: "boolean" })
+    .notNull()
+    .default(false),
+  // Routing (spec §4.6). The API requires a label; the column is nullable
+  // because rows written before it existed are backfilled by `migrate`.
+  label: text("label"),
+  // AlertChannelFilter as JSON; null matches everything.
+  filter: text("filter", { mode: "json" }).$type<AlertChannelFilter>(),
+  // true: first hit then digests (§4.4); false: every incident, no digests.
+  throttle: integer("throttle", { mode: "boolean" }).notNull().default(true),
+});
+
+/**
+ * Alert outbox: an alert is the thing to say (a full payload snapshot, so it
+ * outlives its incident — no foreign keys); a delivery is saying it to one
+ * channel. All timestamps are ISO-8601 strings and compare as text.
+ */
+export const alerts = sqliteTable("alerts", {
+  id: text("id").primaryKey(),
+  kind: text("kind").notNull(),
+  incidentId: text("incident_id"),
+  tokenId: text("token_id"),
+  severity: text("severity").notNull(),
+  payload: text("payload", { mode: "json" }).notNull(),
+  createdAt: text("created_at").notNull(),
+});
+
+export const alertDeliveries = sqliteTable(
+  "alert_deliveries",
+  {
+    id: text("id").primaryKey(),
+    alertId: text("alert_id")
+      .notNull()
+      .references(() => alerts.id, { onDelete: "cascade" }),
+    channelId: text("channel_id")
+      .notNull()
+      .references(() => alertChannels.id, { onDelete: "cascade" }),
+    status: text("status").notNull().default("pending"),
+    attempts: integer("attempts").notNull().default(0),
+    // 1 when the last failure means the endpoint is down: later deliveries
+    // on the channel wait behind this one.
+    blocking: integer("blocking").notNull().default(0),
+    nextAttemptAt: text("next_attempt_at").notNull(),
+    expiresAt: text("expires_at").notNull(),
+    lastError: text("last_error"),
+    summaryDeliveryId: text("summary_delivery_id"),
+    createdAt: text("created_at").notNull(),
+    updatedAt: text("updated_at").notNull(),
+    sentAt: text("sent_at"),
+  },
+  (t) => [
+    index("alert_deliveries_due_idx").on(t.status, t.nextAttemptAt),
+    index("alert_deliveries_channel_idx").on(t.channelId, t.createdAt),
+    index("alert_deliveries_queue_idx").on(t.channelId, t.status, t.createdAt, t.id),
+    index("alert_deliveries_expiry_idx").on(t.status, t.expiresAt),
+  ],
+);
+
+/**
+ * Alert throttle state (see alerts/throttle.ts), one row per (token, source)
+ * with an open window. `source_ip` is "-" for an absent source and "*" for
+ * the token-level row. `window_start` and `last_hit_at` are epoch
+ * milliseconds; `window_len_s` is seconds; `first_suppressed_at` is ISO-8601.
+ * `sources` (token-level row only) maps address → suppressed hit count.
+ */
+export const alertThrottle = sqliteTable(
+  "alert_throttle",
+  {
+    tokenId: text("token_id").notNull(),
+    sourceIp: text("source_ip").notNull(),
+    windowStart: integer("window_start").notNull(),
+    windowLenS: integer("window_len_s").notNull(),
+    alerted: integer("alerted").notNull().default(0),
+    suppressed: integer("suppressed").notNull().default(0),
+    maxSeverityAlerted: text("max_severity_alerted").$type<IncidentSeverity>().notNull(),
+    maxSeveritySuppressed: text("max_severity_suppressed").$type<IncidentSeverity>(),
+    firstSuppressedAt: text("first_suppressed_at"),
+    lastHitAt: integer("last_hit_at").notNull(),
+    lastIncidentId: text("last_incident_id").notNull(),
+    sources: text("sources", { mode: "json" }).$type<Record<string, number>>(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.tokenId, t.sourceIp] }),
+    // closeDue: a window's end, and the quiet deadline of rows holding
+    // suppressed hits. The query must spell these expressions the same way.
+    index("alert_throttle_window_end_idx").on(sql`${t.windowStart} + ${t.windowLenS} * 1000`),
+    index("alert_throttle_quiet_idx").on(t.lastHitAt).where(sql`${t.suppressed} > 0`),
+  ],
+);
+
+export const pipelineState = sqliteTable("pipeline_state", {
+  key: text("key").primaryKey(),
+  value: text("value", { mode: "json" }).notNull(),
+  updatedAt: text("updated_at").notNull(),
 });
 
 export const apiKeys = sqliteTable("api_keys", {

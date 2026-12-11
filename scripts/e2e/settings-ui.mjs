@@ -21,9 +21,11 @@ import {
   loginPage,
   makeReporter,
   requireKey,
+  waitForRateBudget,
 } from "./lib.mjs";
 
 requireKey();
+await waitForRateBudget();
 const { report, summarize } = makeReporter();
 const RUN = Date.now().toString(36);
 

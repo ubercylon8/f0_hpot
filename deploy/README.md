@@ -86,6 +86,43 @@ not carry — build releases on a host checkout instead.
 Private console access: `ssh -L 8080:127.0.0.1:8080 <user>@<host>` →
 `http://localhost:8080`.
 
+## The proxy's fixed address (`F0_TRUSTED_PROXIES`)
+
+Caddy (the `console` service) sits in front of the API for every console
+request, and in front of the gateway for HTTPS token hits when
+`TOKEN_TLS_MODE` is not `http`. Without help, both would see Caddy's address
+as every client's: the API's rate limit would put the whole console and every
+agent in one bucket, and every HTTPS token hit would share one source IP.
+
+So the compose network has a fixed subnet (`F0_COMPOSE_SUBNET`, default
+`172.28.0.0/24`), Caddy has a fixed address in it (`F0_PROXY_IP`, default
+`172.28.0.10`), and compose sets `F0_TRUSTED_PROXIES` to that one address on
+the api and gateway. Only a request whose TCP peer is that address has its
+`X-Forwarded-For` believed; the gateway takes the right-most entry that is
+not itself trusted. From anyone else the header is ignored — it is
+attacker-controlled.
+
+- Trust the proxy's address alone, never the subnet. The gateway's port 80
+  is published straight onto the same network, and under some Docker setups
+  a direct client's peer address is the bridge address: trusting the network
+  would let that client forge its source.
+- Change `F0_COMPOSE_SUBNET` and `F0_PROXY_IP` together, and only if the
+  default subnet collides with a network the host already has; the address
+  must lie inside the subnet.
+
+**Upgrading an existing deployment:** the fixed subnet and address are a
+change to the compose network, which `up -d` does not apply to a network
+that already exists. Recreate it once:
+
+```sh
+docker compose -f deploy/docker-compose.yml down
+docker compose -f deploy/docker-compose.yml up -d --build
+```
+
+`down` keeps the named volumes (the database, Caddy's certificates); it
+removes the containers and the network only. After that, ordinary upgrades
+are `up -d --build` again.
+
 ## Operations
 
 ```sh

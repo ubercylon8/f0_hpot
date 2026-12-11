@@ -1,4 +1,6 @@
 import type http from "node:http";
+import type net from "node:net";
+import { clientIp } from "./client-ip.js";
 import QRCode from "qrcode";
 
 const PIXEL_GIF = Buffer.from(
@@ -12,6 +14,8 @@ export interface ArtifactResponderOptions {
   apiBaseUrl: string;
   /** Shared secret authorizing gateway→API internal calls (F0_INTERNAL_SECRET). */
   apiInternalSecret?: string;
+  /** Proxies whose X-Forwarded-For is believed (F0_TRUSTED_PROXIES). */
+  trustedProxies: net.BlockList;
 }
 
 function apiHeaders(secret?: string): Record<string, string> {
@@ -145,7 +149,7 @@ export function artifactResponder(opts: ArtifactResponderOptions) {
     if (segments.length < 2) return false;
 
     const [tokenId, action] = segments as [string, string];
-    const sourceIp = req.socket.remoteAddress ?? "unknown";
+    const sourceIp = clientIp(req.socket.remoteAddress, req.headers["x-forwarded-for"], opts.trustedProxies);
 
     if (action === "pixel.gif") {
       res.writeHead(200, {

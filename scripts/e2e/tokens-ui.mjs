@@ -26,9 +26,11 @@ import {
   requireKey,
   settle,
   waitForIncident,
+  waitForRateBudget,
 } from "./lib.mjs";
 
 requireKey();
+await waitForRateBudget();
 const { report, summarize } = makeReporter();
 
 /** Chrome mutates suggested filenames: leading dots are stripped from

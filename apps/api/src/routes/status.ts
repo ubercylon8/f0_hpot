@@ -1,10 +1,13 @@
 import type { FastifyInstance } from "fastify";
+import type { PipelineStatus } from "@f0/deception-shared";
 import { capabilities } from "../capabilities.js";
 
 export interface StatusDeps {
   geoEnabled: boolean;
   /** Evaluated per request (open mode flips without a restart). */
   isOpenMode: () => boolean;
+  /** Evaluated per request: the outbox is read live, the gateway part comes from the GatewayMonitor. */
+  pipeline: () => PipelineStatus;
 }
 
 /**
@@ -20,5 +23,6 @@ export function registerStatusRoutes(app: FastifyInstance, deps: StatusDeps): vo
     // Host-dependent console actions; the UI disables what cannot work here
     // instead of letting the button fail with an opaque 400.
     capabilities: capabilities(),
+    pipeline: deps.pipeline(),
   }));
 }

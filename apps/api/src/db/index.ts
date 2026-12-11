@@ -2,6 +2,8 @@ import { drizzle } from "drizzle-orm/better-sqlite3";
 import type { BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
 import Database from "better-sqlite3";
 import * as schema from "./schema.js";
+import { markLegacyBreakerDisabled } from "../alerts/health.js";
+import { backfillLabels } from "../alerts/routing.js";
 
 export type Db = BetterSQLite3Database<typeof schema>;
 
@@ -133,10 +135,105 @@ export function migrate(db: Db): void {
     "CREATE INDEX IF NOT EXISTS agent_deployments_agent_idx ON agent_deployments (agent_id)",
   );
 
+  // Alert outbox (see alerts/outbox.ts, alerts/worker.ts).
+  client.exec(`
+    CREATE TABLE IF NOT EXISTS alerts (
+      id TEXT PRIMARY KEY,
+      kind TEXT NOT NULL,
+      incident_id TEXT,
+      token_id TEXT,
+      severity TEXT NOT NULL,
+      payload TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS alert_deliveries (
+      id TEXT PRIMARY KEY,
+      alert_id TEXT NOT NULL REFERENCES alerts(id) ON DELETE CASCADE,
+      channel_id TEXT NOT NULL REFERENCES alert_channels(id) ON DELETE CASCADE,
+      status TEXT NOT NULL DEFAULT 'pending',
+      attempts INTEGER NOT NULL DEFAULT 0,
+      blocking INTEGER NOT NULL DEFAULT 0,
+      next_attempt_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      last_error TEXT,
+      summary_delivery_id TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      sent_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS alert_deliveries_due_idx ON alert_deliveries (status, next_attempt_at);
+    CREATE INDEX IF NOT EXISTS alert_deliveries_channel_idx ON alert_deliveries (channel_id, created_at);
+    -- The worker's per-channel queue lookups read only pending rows, in order.
+    CREATE INDEX IF NOT EXISTS alert_deliveries_queue_idx ON alert_deliveries (channel_id, status, created_at, id);
+    -- The worker's expiry pass reads only the pending rows already past their expiry.
+    CREATE INDEX IF NOT EXISTS alert_deliveries_expiry_idx ON alert_deliveries (status, expires_at);
+
+    CREATE TABLE IF NOT EXISTS pipeline_state (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+  `);
+
+  // Alert throttle and digests (see alerts/throttle.ts). window_start and
+  // last_hit_at are epoch milliseconds, window_len_s is seconds.
+  client.exec(`
+    CREATE TABLE IF NOT EXISTS alert_throttle (
+      token_id TEXT NOT NULL,
+      source_ip TEXT NOT NULL,
+      window_start INTEGER NOT NULL,
+      window_len_s INTEGER NOT NULL,
+      alerted INTEGER NOT NULL DEFAULT 0,
+      suppressed INTEGER NOT NULL DEFAULT 0,
+      max_severity_alerted TEXT NOT NULL,
+      max_severity_suppressed TEXT,
+      first_suppressed_at TEXT,
+      last_hit_at INTEGER NOT NULL,
+      last_incident_id TEXT NOT NULL,
+      sources TEXT,
+      PRIMARY KEY (token_id, source_ip)
+    );
+    CREATE INDEX IF NOT EXISTS alert_throttle_window_end_idx
+      ON alert_throttle (window_start + window_len_s * 1000);
+    CREATE INDEX IF NOT EXISTS alert_throttle_quiet_idx
+      ON alert_throttle (last_hit_at) WHERE suppressed > 0;
+  `);
+
   // Additive column migrations (SQLite has no IF NOT EXISTS for columns).
   addColumnIfMissing(client, "incidents", "notes", "notes TEXT");
   addColumnIfMissing(client, "incidents", "source_ip", "source_ip TEXT");
   addColumnIfMissing(client, "incidents", "geo", "geo TEXT");
+  addColumnIfMissing(client, "incidents", "received_at", "received_at TEXT");
+  addColumnIfMissing(client, "incidents", "event_id", "event_id TEXT");
+  addColumnIfMissing(client, "incidents", "throttled", "throttled INTEGER NOT NULL DEFAULT 0");
+  client.exec(
+    "CREATE UNIQUE INDEX IF NOT EXISTS incidents_event_idx ON incidents (token_id, event_id) WHERE event_id IS NOT NULL",
+  );
+  addColumnIfMissing(client, "alert_channels", "failing_since", "failing_since TEXT");
+  addColumnIfMissing(client, "alert_channels", "last_success_at", "last_success_at TEXT");
+  addColumnIfMissing(client, "alert_channels", "last_error", "last_error TEXT");
+  // The column gates the mark, so both commit together: a crash between them
+  // would leave the column added and the mark never applied.
+  client.transaction(() => {
+    if (
+      addColumnIfMissing(
+        client,
+        "alert_channels",
+        "legacy_breaker_disabled",
+        "legacy_breaker_disabled INTEGER NOT NULL DEFAULT 0",
+      )
+    ) {
+      // Only on the upgrade itself: afterwards the mark is the operator's to clear.
+      markLegacyBreakerDisabled(client);
+    }
+  })();
+  addColumnIfMissing(client, "alert_channels", "filter", "filter TEXT");
+  addColumnIfMissing(client, "alert_channels", "throttle", "throttle INTEGER NOT NULL DEFAULT 1");
+  if (addColumnIfMissing(client, "alert_channels", "label", "label TEXT")) {
+    // Only on the upgrade itself: afterwards a label is the operator's.
+    backfillLabels(client);
+  }
   addColumnIfMissing(client, "api_keys", "last_used_at", "last_used_at TEXT");
   addColumnIfMissing(client, "agents", "memo", "memo TEXT");
   client.exec(
@@ -144,14 +241,15 @@ export function migrate(db: Db): void {
   );
 }
 
+/** Adds the column unless it exists; returns whether it added it. */
 function addColumnIfMissing(
   client: Database.Database,
   table: string,
   column: string,
   ddl: string,
-): void {
+): boolean {
   const cols = client.pragma(`table_info(${table})`) as { name: string }[];
-  if (!cols.some((c) => c.name === column)) {
-    client.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl}`);
-  }
+  if (cols.some((c) => c.name === column)) return false;
+  client.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl}`);
+  return true;
 }

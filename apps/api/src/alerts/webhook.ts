@@ -1,4 +1,5 @@
-import type { AlertPayload, AlertSender } from "./types.js";
+import { rendering } from "./render.js";
+import { SendError, type AlertPayload, type AlertSender } from "./types.js";
 
 /**
  * Generic webhook channel. POSTs the alert JSON to a user-configured URL.
@@ -11,6 +12,7 @@ export const webhookSender: AlertSender = {
     if (typeof url !== "string" || !/^https?:\/\//.test(url)) {
       throw new Error("webhook config requires an http(s) url");
     }
+    const body = rendering(() => JSON.stringify(alert));
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 10_000);
     try {
@@ -22,11 +24,11 @@ export const webhookSender: AlertSender = {
             ? { "x-f0-signature": config["secret"] }
             : {}),
         },
-        body: JSON.stringify(alert),
+        body,
         signal: controller.signal,
       });
       if (!res.ok) {
-        throw new Error(`webhook responded ${res.status}`);
+        throw new SendError(`webhook responded ${res.status}`, res.status);
       }
     } finally {
       clearTimeout(timer);

@@ -1,4 +1,5 @@
 import nodemailer from "nodemailer";
+import { rendering, summaryLine } from "./render.js";
 import type { AlertPayload, AlertSender } from "./types.js";
 
 interface EmailConfig {
@@ -37,17 +38,33 @@ export const emailSender: AlertSender = {
           : undefined,
       connectionTimeout: 10_000,
     });
-    const subject = `${config.subject_prefix ?? "[f0_deception]"} canary triggered: ${alert.tokenType} (${alert.tokenId})`;
+    const prefix = config.subject_prefix ?? "[f0_deception]";
+    const { subject, text } = rendering(() => {
+      const summary = summaryLine(alert);
+      return {
+        subject: summary
+          ? `${prefix} ${summary}`
+          : `${prefix} canary triggered: ${alert.tokenType} (${alert.tokenId})`,
+        text: renderText(alert),
+      };
+    });
     await transport.sendMail({
       from: config.from,
       to: config.to,
       subject,
-      text: renderText(alert),
+      text,
     });
   },
 };
 
 export function renderText(alert: AlertPayload): string {
+  const summary = summaryLine(alert);
+  if (summary) {
+    const lines = [summary, ``];
+    if (alert.kind === "digest") lines.push(`Token:   ${alert.tokenType} (${alert.tokenId})`);
+    lines.push(`Severity: ${alert.severity}`, `Seen at:  ${alert.seenAt}`);
+    return lines.join("\n");
+  }
   const e = alert.event;
   const lines = [
     `A canarytoken was triggered.`,

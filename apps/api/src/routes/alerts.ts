@@ -1,11 +1,13 @@
-import { eq, desc } from "drizzle-orm";
+import { and, eq, desc, inArray } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import type { Db } from "../db/index.js";
-import { alertChannels } from "../db/schema.js";
+import { alertChannels, alertDeliveries, pipelineState } from "../db/schema.js";
+import { announcedFailureKey, channelStateKeys } from "../alerts/health.js";
 import { newId } from "../ids.js";
-import type { AlertDispatcher } from "../alerts/dispatcher.js";
-import { alertChannelKindSchema } from "@f0/deception-shared";
+import type { AlertPipeline } from "../alerts/pipeline.js";
+import { channelHealth } from "./pipeline.js";
+import { alertChannelFilterSchema, alertChannelKindSchema } from "@f0/deception-shared";
 
 const channelConfigSchemas: Record<string, z.ZodType> = {
   webhook: z.object({
@@ -39,6 +41,9 @@ const channelConfigSchemas: Record<string, z.ZodType> = {
   }),
 };
 
+/** Trimmed, then 1 to 80 characters. */
+const labelSchema = z.string().trim().min(1).max(80);
+
 const SECRET_KEY_RE = /pass|secret|token|key/i;
 
 /** Sentinel returned in place of a stored secret; never a real value. */
@@ -56,22 +61,46 @@ function maskSecrets(config: Record<string, unknown>): Record<string, unknown> {
 export function registerAlertRoutes(
   app: FastifyInstance,
   db: Db,
-  dispatcher: AlertDispatcher,
+  pipeline: AlertPipeline,
+  now: () => number = Date.now,
 ): void {
   app.get("/api/v1/alert-channels", async () => {
     // Secrets are write-only: the console never needs them back.
     return db
-      .select()
+      .select({
+        id: alertChannels.id,
+        kind: alertChannels.kind,
+        label: alertChannels.label,
+        filter: alertChannels.filter,
+        throttle: alertChannels.throttle,
+        config: alertChannels.config,
+        enabled: alertChannels.enabled,
+        failureCount: alertChannels.failureCount,
+        createdAt: alertChannels.createdAt,
+        failingSince: alertChannels.failingSince,
+        lastSuccessAt: alertChannels.lastSuccessAt,
+        lastError: alertChannels.lastError,
+        legacyBreakerDisabled: alertChannels.legacyBreakerDisabled,
+      })
       .from(alertChannels)
       .orderBy(desc(alertChannels.createdAt))
       .all()
-      .map((c) => ({ ...c, config: maskSecrets(c.config as Record<string, unknown>) }));
+      .map(({ failingSince, lastSuccessAt, lastError, ...c }) => ({
+        ...c,
+        health: channelHealth(db, { id: c.id, failingSince, lastSuccessAt, lastError }),
+        label: c.label ?? c.kind,
+        filter: c.filter ?? null,
+        config: maskSecrets(c.config as Record<string, unknown>),
+      }));
   });
 
   app.post("/api/v1/alert-channels", async (request, reply) => {
     const parsed = z
       .object({
         kind: alertChannelKindSchema,
+        label: labelSchema,
+        filter: alertChannelFilterSchema.nullable().optional(),
+        throttle: z.boolean().optional(),
         config: z.record(z.string(), z.unknown()),
       })
       .safeParse(request.body);
@@ -89,6 +118,9 @@ export function registerAlertRoutes(
       .values({
         id,
         kind: parsed.data.kind,
+        label: parsed.data.label,
+        filter: parsed.data.filter ?? null,
+        throttle: parsed.data.throttle ?? true,
         config: configResult.data,
         enabled: true,
         failureCount: 0,
@@ -100,8 +132,13 @@ export function registerAlertRoutes(
 
   app.delete("/api/v1/alert-channels/:id", async (request, reply) => {
     const { id } = request.params as { id: string };
-    const result = db.delete(alertChannels).where(eq(alertChannels.id, id)).run();
-    if (result.changes === 0) return reply.notFound("channel not found");
+    const deleted = db.transaction((tx) => {
+      const result = tx.delete(alertChannels).where(eq(alertChannels.id, id)).run();
+      // Its hourly limits and announced-failure marker go with it.
+      tx.delete(pipelineState).where(inArray(pipelineState.key, channelStateKeys(id))).run();
+      return result.changes > 0;
+    });
+    if (!deleted) return reply.notFound("channel not found");
     return reply.send({ ok: true });
   });
 
@@ -111,9 +148,12 @@ export function registerAlertRoutes(
       .object({
         enabled: z.boolean().optional(),
         config: z.record(z.string(), z.unknown()).optional(),
+        label: labelSchema.optional(),
+        filter: alertChannelFilterSchema.nullable().optional(),
+        throttle: z.boolean().optional(),
       })
-      .refine((b) => b.enabled !== undefined || b.config !== undefined, {
-        message: "nothing to update: provide enabled and/or config",
+      .refine((b) => Object.values(b).some((v) => v !== undefined), {
+        message: "nothing to update: provide enabled, config, label, filter and/or throttle",
       })
       .safeParse(request.body);
     if (!parsed.success) {
@@ -127,11 +167,24 @@ export function registerAlertRoutes(
       .get();
     if (!existing) return reply.notFound("channel not found");
 
-    const patch: { enabled?: boolean; failureCount?: number; config?: unknown } = {};
+    const patch: Partial<typeof alertChannels.$inferInsert> = {};
+    if (parsed.data.label !== undefined) patch.label = parsed.data.label;
+    if (parsed.data.filter !== undefined) patch.filter = parsed.data.filter;
+    if (parsed.data.throttle !== undefined) patch.throttle = parsed.data.throttle;
+    // Only a real off-to-on change resets health: "enable" sent to a channel
+    // that is already on (and perhaps failing) must not erase its failure.
+    const turnsOn = parsed.data.enabled === true && !existing.enabled;
     if (parsed.data.enabled !== undefined) {
-      // Re-enabling clears the circuit breaker, as before.
       patch.enabled = parsed.data.enabled;
-      patch.failureCount = 0;
+      // Disabling, or enabling a disabled channel, restarts the consecutive-failure count.
+      if (!parsed.data.enabled || turnsOn) patch.failureCount = 0;
+      if (turnsOn) {
+        // A re-enabled channel starts clean: no failing state, no stale
+        // error, and no mark from the pre-outbox breaker.
+        patch.failingSince = null;
+        patch.lastError = null;
+        patch.legacyBreakerDisabled = false;
+      }
     }
 
     if (parsed.data.config) {
@@ -168,18 +221,29 @@ export function registerAlertRoutes(
         return reply.badRequest(result.error.issues.map((i) => i.message).join("; "));
       }
       patch.config = result.data;
-      // A reconfigured channel deserves a fresh start on the breaker.
+      // Failures against the old configuration say nothing about the new one.
       patch.failureCount = 0;
     }
 
-    db.update(alertChannels).set(patch).where(eq(alertChannels.id, id)).run();
+    db.transaction((tx) => {
+      tx.update(alertChannels).set(patch).where(eq(alertChannels.id, id)).run();
+      // Starting clean also means no recovery is owed for a failure before the switch-off.
+      if (turnsOn) tx.delete(pipelineState).where(eq(pipelineState.key, announcedFailureKey(id))).run();
+      if (patch.enabled === false) {
+        // A disabled channel takes nothing from the outbox, queued or new.
+        tx.update(alertDeliveries)
+          .set({ status: "cancelled", updatedAt: new Date(now()).toISOString() })
+          .where(and(eq(alertDeliveries.channelId, id), eq(alertDeliveries.status, "pending")))
+          .run();
+      }
+    });
     return reply.send({ ok: true });
   });
 
   app.post("/api/v1/alert-channels/:id/test", async (request, reply) => {
     const { id } = request.params as { id: string };
     try {
-      await dispatcher.testChannel(id);
+      await pipeline.testChannel(id);
     } catch (err) {
       return reply.badRequest(
         `test delivery failed: ${err instanceof Error ? err.message : String(err)}`,

@@ -1,4 +1,4 @@
-import { eq, desc, sql, and, like, inArray, type SQL } from "drizzle-orm";
+import { eq, desc, asc, sql, and, like, inArray, type SQL } from "drizzle-orm";
 import QRCode from "qrcode";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
@@ -6,13 +6,16 @@ import {
   tokenTypeSchema,
   tokenStatusSchema,
   incidentSeveritySchema,
+  eventIdSchema,
+  reportedEventSchema,
+  type IncidentSeverity,
 } from "@f0/deception-shared";
 import { getTokenType } from "@f0/deception-tokens-core";
 import type { Db } from "../db/index.js";
-import { tokens, incidents, tokenFiles } from "../db/schema.js";
+import { tokens, incidents, tokenFiles, alertThrottle, alerts, alertDeliveries, alertChannels } from "../db/schema.js";
 import { newId, newTokenId } from "../ids.js";
-import type { AlertDispatcher } from "../alerts/dispatcher.js";
-import type { TriggerEvent } from "@f0/deception-shared";
+import type { AlertPipeline } from "../alerts/pipeline.js";
+import { resolveEventTime } from "../ingest/event-time.js";
 import { extractSourceIp, type GeoLookup } from "../geoip.js";
 
 // Whitelist for custom_image uploads (no svg: script-bearing markup).
@@ -29,8 +32,9 @@ const IMAGE_CONTENT_TYPES = new Set([
 export function registerTokenRoutes(
   app: FastifyInstance,
   db: Db,
-  dispatcher: AlertDispatcher,
+  pipeline: AlertPipeline,
   geo: GeoLookup,
+  now: () => number = Date.now,
 ): void {
   app.post("/api/v1/tokens", async (request, reply) => {
       const parsed = z
@@ -403,6 +407,7 @@ export function registerTokenRoutes(
         acknowledged: incidents.acknowledged,
         event: incidents.event,
         seenAt: incidents.seenAt,
+        receivedAt: incidents.receivedAt,
         sourceIp: incidents.sourceIp,
         geo: incidents.geo,
         notes: incidents.notes,
@@ -429,16 +434,39 @@ export function registerTokenRoutes(
         acknowledged: incidents.acknowledged,
         event: incidents.event,
         seenAt: incidents.seenAt,
+        receivedAt: incidents.receivedAt,
         sourceIp: incidents.sourceIp,
         geo: incidents.geo,
         notes: incidents.notes,
+        throttled: incidents.throttled,
       })
       .from(incidents)
       .innerJoin(tokens, eq(incidents.tokenId, tokens.id))
       .where(eq(incidents.id, id))
       .get();
     if (!row) return reply.notFound("incident not found");
-    return row;
+    // One entry per delivery of every alert about this incident (its own and
+    // a digest naming it). Only these fields: never the stored payload.
+    const deliveries = db
+      .select({
+        channelId: alertDeliveries.channelId,
+        channelLabel: alertChannels.label,
+        channelKind: alertChannels.kind,
+        kind: alerts.kind,
+        status: alertDeliveries.status,
+        attempts: alertDeliveries.attempts,
+        sentAt: alertDeliveries.sentAt,
+        lastError: alertDeliveries.lastError,
+        nextAttemptAt: alertDeliveries.nextAttemptAt,
+      })
+      .from(alerts)
+      .innerJoin(alertDeliveries, eq(alertDeliveries.alertId, alerts.id))
+      .innerJoin(alertChannels, eq(alertChannels.id, alertDeliveries.channelId))
+      .where(eq(alerts.incidentId, id))
+      .orderBy(asc(alerts.createdAt), asc(alertDeliveries.createdAt), asc(alertDeliveries.id))
+      .all()
+      .map((d) => ({ ...d, channelLabel: d.channelLabel ?? d.channelKind }));
+    return { ...row, alerts: deliveries };
   });
 
   // Operator triage notes (free text, replaces on each PATCH).
@@ -556,7 +584,10 @@ export function registerTokenRoutes(
         .object({
           tokenId: z.string().min(1),
           severity: incidentSeveritySchema.default("medium"),
-          event: z.record(z.string(), z.unknown()),
+          eventId: eventIdSchema.optional(),
+          // The fields senders read are checked for every event: a gateway
+          // event always passes, an agent-reported one gets no other check.
+          event: reportedEventSchema,
         })
         .safeParse(request.body);
       if (!parsed.success) {
@@ -578,7 +609,7 @@ export function registerTokenRoutes(
       const agentReported =
         typeof detail?.["sensor"] === "string" && detail["sensor"].length > 0;
 
-      let severity: string;
+      let severity: IncidentSeverity;
       if (agentReported) {
         severity = parsed.data.severity;
       } else {
@@ -595,6 +626,20 @@ export function registerTokenRoutes(
         severity = match.severity;
       }
 
+      // Idempotency: a retried event (same eventId on the same token) answers
+      // with the incident already recorded.
+      const eventId = parsed.data.eventId ?? null;
+      const findDuplicate = () =>
+        eventId === null
+          ? undefined
+          : db
+              .select({ id: incidents.id })
+              .from(incidents)
+              .where(and(eq(incidents.tokenId, token.id), eq(incidents.eventId, eventId)))
+              .get();
+      const existing = findDuplicate();
+      if (existing) return reply.code(200).send({ id: existing.id, duplicate: true });
+
       const incidentId = `inc_${Date.now().toString(36)}${Math.random()
         .toString(36)
         .slice(2, 8)}`;
@@ -602,27 +647,45 @@ export function registerTokenRoutes(
       // the authoritative full record.
       const sourceIp = extractSourceIp(eventRecord) ?? null;
       const geoInfo = sourceIp ? geo.lookup(sourceIp) : null;
-      db.insert(incidents)
-        .values({
-          id: incidentId,
-          tokenId: token.id,
-          severity,
-          event: parsed.data.event,
-          seenAt: new Date().toISOString(),
-          sourceIp,
-          geo: geoInfo,
-        })
-        .run();
-
-      // Fire-and-forget alerting; incident is already durably recorded.
-      void dispatcher.dispatch({
-        tokenId: token.id,
-        tokenType: token.type,
-        severity,
-        incidentId,
-        seenAt: new Date().toISOString(),
-        event: parsed.data.event as TriggerEvent,
-      });
+      const receivedAt = new Date(now());
+      const eventTime = resolveEventTime(eventRecord["timestamp"], receivedAt);
+      // One transaction: the incident, the throttle decision and its alert
+      // commit together or not at all.
+      try {
+        db.transaction((tx) => {
+          const { throttled } = pipeline.recordIncident(tx, {
+            incidentId,
+            tokenId: token.id,
+            tokenType: token.type,
+            severity,
+            sourceIp,
+            seenAt: eventTime,
+            receivedAt: receivedAt.toISOString(),
+            event: parsed.data.event,
+          });
+          tx.insert(incidents)
+            .values({
+              id: incidentId,
+              tokenId: token.id,
+              severity,
+              event: parsed.data.event,
+              seenAt: eventTime,
+              receivedAt: receivedAt.toISOString(),
+              eventId,
+              sourceIp,
+              geo: geoInfo,
+              throttled,
+            })
+            .run();
+        });
+      } catch (err) {
+        // Two retries can race past the lookup; the unique index settles it
+        // and the rollback takes the alert and throttle change with it.
+        const raced = findDuplicate();
+        if (raced) return reply.code(200).send({ id: raced.id, duplicate: true });
+        throw err;
+      }
+      pipeline.afterCommit();
 
       return reply.code(201).send({ id: incidentId });
   });
@@ -633,9 +696,13 @@ function gatewayOriginFor(_tokenId: string): string {
   return process.env.F0_GATEWAY_ORIGIN ?? `https://${baseDomain}`;
 }
 
-/** Hard delete: token + its files + its incident history. */
+/**
+ * Hard delete: token + its files + its incident history + its throttle
+ * state. Alerts already in the outbox are snapshots and are still delivered.
+ */
 function hardDeleteToken(db: Db, id: string): void {
   db.delete(incidents).where(eq(incidents.tokenId, id)).run();
+  db.delete(alertThrottle).where(eq(alertThrottle.tokenId, id)).run();
   db.delete(tokenFiles).where(eq(tokenFiles.tokenId, id)).run();
   db.delete(tokens).where(eq(tokens.id, id)).run();
 }
