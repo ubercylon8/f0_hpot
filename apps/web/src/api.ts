@@ -2,7 +2,13 @@ const BASE = "/api/v1";
 const KEY_STORAGE = "f0_api_key";
 
 export type { DashboardStats } from "@f0/deception-shared";
-import type { DashboardStats } from "@f0/deception-shared";
+import type {
+  AlertChannelFilter,
+  ChannelHealth,
+  DashboardStats,
+  DeliveryStatus,
+  PipelineStatus,
+} from "@f0/deception-shared";
 
 export function getApiKey(): string {
   return localStorage.getItem(KEY_STORAGE) ?? "";
@@ -86,10 +92,28 @@ export interface Incident {
     detail?: Record<string, unknown>;
   };
   seenAt: string;
+  /** When the API stored it; differs from seenAt for queued/replayed events. */
+  receivedAt: string;
+  /** Suppressed by the throttle on throttled channels (counted in a digest). */
+  throttled?: boolean;
+  /** Present on GET /incidents/:id only. */
+  alerts?: IncidentAlert[];
   // Populated at ingest (GeoIP enrichment); null when disabled/unmatched.
   sourceIp?: string | null;
   geo?: GeoInfo | null;
   notes?: string | null;
+}
+
+export interface IncidentAlert {
+  channelId: string;
+  channelLabel: string;
+  channelKind: string;
+  kind: "incident" | "digest" | "system";
+  status: DeliveryStatus;
+  attempts: number;
+  sentAt: string | null;
+  lastError: string | null;
+  nextAttemptAt: string | null;
 }
 
 export interface SensorRow {
@@ -114,10 +138,39 @@ export interface AgentRow {
 export interface AlertChannel {
   id: string;
   kind: string;
+  label: string;
   enabled: boolean;
   failureCount: number;
   createdAt: string;
   config: Record<string, unknown>;
+  filter: AlertChannelFilter | null;
+  /** false = every incident is delivered, no throttling. */
+  throttle: boolean;
+  health: ChannelHealth;
+  /** Turned off by the pre-outbox circuit breaker; needs a re-enable. */
+  legacyBreakerDisabled: boolean;
+}
+
+export interface ChannelDelivery {
+  id: string;
+  alertId: string;
+  kind: "incident" | "digest" | "system";
+  severity: "low" | "medium" | "high";
+  status: DeliveryStatus;
+  attempts: number;
+  lastError: string | null;
+  createdAt: string;
+  sentAt: string | null;
+  nextAttemptAt: string | null;
+}
+
+/** Fields of a channel the console can change; `filter: null` clears it. */
+export interface ChannelPatch {
+  enabled?: boolean;
+  label?: string;
+  config?: Record<string, unknown>;
+  filter?: AlertChannelFilter | null;
+  throttle?: boolean;
 }
 
 export interface AuthKeyRow {
@@ -142,6 +195,7 @@ export interface ServerStatus {
   alertThrottlePerMinute: number;
   /** Host-dependent actions; absent on older APIs, so treat as available. */
   capabilities?: Capabilities;
+  pipeline: PipelineStatus;
 }
 
 export interface ReleaseKeyRow {
@@ -296,6 +350,7 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify({ notes }),
     }),
+  getIncident: (id: string) => request<Incident>(`/incidents/${id}`),
   tokenIncidents: (tokenId: string) =>
     request<Incident[]>(`/tokens/${tokenId}/incidents`),
   listChannels: () => request<AlertChannel[]>("/alert-channels"),
@@ -369,25 +424,30 @@ export const api = {
       method: "PUT",
       body: JSON.stringify({ sensors }),
     }),
-  createChannel: (kind: string, config: object) =>
+  createChannel: (
+    kind: string,
+    label: string,
+    config: object,
+    filter: AlertChannelFilter | null,
+    throttle: boolean,
+  ) =>
     request<{ id: string }>("/alert-channels", {
       method: "POST",
-      body: JSON.stringify({ kind, config }),
-    }),
-  patchChannel: (id: string, enabled: boolean) =>
-    request(`/alert-channels/${id}`, {
-      method: "PATCH",
-      body: JSON.stringify({ enabled }),
+      body: JSON.stringify({ kind, label, config, filter, throttle }),
     }),
   /**
-   * Update a channel's settings. Secret fields left blank keep their stored
+   * Update a channel. Secret fields left blank in `config` keep their stored
    * value — the client never receives them, only a mask.
    */
-  updateChannelConfig: (id: string, config: Record<string, unknown>) =>
+  updateChannel: (id: string, patch: ChannelPatch) =>
     request(`/alert-channels/${id}`, {
       method: "PATCH",
-      body: JSON.stringify({ config }),
+      body: JSON.stringify(patch),
     }),
+  listDeliveries: (channelId: string) =>
+    request<ChannelDelivery[]>(`/alert-channels/${channelId}/deliveries?limit=100`),
+  retryDelivery: (id: string) =>
+    request(`/alert-deliveries/${id}/retry`, { method: "POST" }),
   testChannel: (id: string) =>
     request(`/alert-channels/${id}/test`, { method: "POST" }),
   deleteChannel: (id: string) =>

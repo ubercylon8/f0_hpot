@@ -117,3 +117,21 @@ export function dnsEvent(tokenId, ip) {
     dns: { queryName: `${tokenId}.tokens.example.com`, queryType: "A" },
   };
 }
+
+/**
+ * Push a channel to `failing`: three failed attempts are needed and the
+ * retry backoff is 5 s then 30 s, so hurry each pending delivery along.
+ */
+export async function driveChannelToFailing(channelId, ms = 40_000) {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    const ch = (await apiJson("/api/v1/alert-channels")).find((c) => c.id === channelId);
+    if (ch?.health.state === "failing") return;
+    if (Date.now() > deadline) throw new Error(`never failing: ${JSON.stringify(ch?.health)}`);
+    const rows = await apiJson(`/api/v1/alert-channels/${channelId}/deliveries`);
+    for (const d of rows.filter((r) => r.status === "pending" && r.attempts > 0)) {
+      await apiJson(`/api/v1/alert-deliveries/${d.id}/retry`, { method: "POST" }).catch(() => {});
+    }
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+}

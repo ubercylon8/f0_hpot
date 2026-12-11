@@ -2,9 +2,10 @@ import { useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { CheckCheck, Search, X } from "lucide-react";
 import { toast } from "sonner";
-import { api, type Incident } from "../api.js";
+import { api, type Incident, type IncidentAlert } from "../api.js";
 import { usePoll } from "@/lib/use-poll";
 import { geoLabel, geoTitle, incidentSummary } from "@/lib/incident";
+import { clockTimeSec, formatDuration } from "@/lib/time";
 import { TOKEN_TYPES } from "@/lib/token-types";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { SeverityBadge } from "@/components/SeverityBadge";
@@ -54,6 +55,75 @@ function NotesEditor({ incident, onSaved }: { incident: Incident; onSaved: () =>
         >
           {busy ? "saving…" : "save notes"}
         </Button>
+      )}
+    </div>
+  );
+}
+
+/** One line of the Alerts block, from the delivery row's state. */
+function alertLine(a: IncidentAlert): string {
+  const who = `${a.channelLabel} (${a.channelKind})`;
+  switch (a.status) {
+    case "sent":
+      return `${who}  delivered ${a.sentAt ? clockTimeSec(a.sentAt) : "?"} · ${a.attempts} attempt${a.attempts === 1 ? "" : "s"}`;
+    case "pending":
+    case "sending": {
+      const retry = a.nextAttemptAt
+        ? ` · retry in ${formatDuration(new Date(a.nextAttemptAt).getTime() - Date.now())}`
+        : "";
+      return `${who}  queued${retry}${a.lastError ? ` · ${a.lastError}` : ""}`;
+    }
+    case "dead":
+      return `${who}  expired`;
+    case "summarized":
+      return `${who}  summarized`;
+    default:
+      return `${who}  ${a.status}`;
+  }
+}
+
+/** Delivery state of an incident: fetched on expand (the list omits it). */
+function AlertsBlock({ incident }: { incident: Incident }) {
+  const [detail, setDetail] = useState<Incident | null>(null);
+  const [failed, setFailed] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    const load = () =>
+      api
+        .getIncident(incident.id)
+        .then((d) => {
+          if (live) {
+            setDetail(d);
+            setFailed(null);
+          }
+        })
+        .catch((err: unknown) => {
+          if (live) setFailed(err instanceof Error ? err.message : String(err));
+        });
+    void load();
+    const t = setInterval(() => void load(), 15_000);
+    return () => {
+      live = false;
+      clearInterval(t);
+    };
+  }, [incident.id]);
+
+  const delayMs = new Date(incident.receivedAt).getTime() - new Date(incident.seenAt).getTime();
+  const alerts = detail?.alerts ?? [];
+  return (
+    <div className="mt-3 space-y-0.5 text-xs text-muted" data-testid="incident-alerts">
+      <div className="text-[11px] font-medium uppercase tracking-wider text-faint">Alerts</div>
+      {failed && <div className="text-danger">{failed}</div>}
+      {detail && alerts.map((a, n) => <div key={n}>{alertLine(a)}</div>)}
+      {detail?.throttled && (
+        <div>suppressed by throttle on throttled channels · counted in a digest</div>
+      )}
+      {detail && alerts.length === 0 && !detail.throttled && <div>no delivery records kept</div>}
+      {delayMs > 60_000 && (
+        <div>
+          Happened {clockTimeSec(incident.seenAt)} · received {clockTimeSec(incident.receivedAt)}{" "}
+          (delayed {formatDuration(delayMs)})
+        </div>
       )}
     </div>
   );
@@ -307,6 +377,7 @@ export function IncidentsPage() {
                     <pre className="mt-3 overflow-x-auto rounded-md border border-border bg-background p-3 font-mono text-xs text-muted">
                       {JSON.stringify(i.event, null, 2)}
                     </pre>
+                    <AlertsBlock incident={i} />
                     <NotesEditor incident={i} onSaved={() => void reload()} />
                   </>
                 )}

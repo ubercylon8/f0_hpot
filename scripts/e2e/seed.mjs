@@ -96,13 +96,16 @@ if (!has("smtp.corp.local")) {
   ).id;
 }
 
-// failure_count is server-managed (incremented only by real dispatch
-// failures), so the "N consecutive failures" badge has to be set directly.
+// failure_count / failing_since / last_error are server-managed (set only by
+// real delivery failures), so the card's "failing since" state is seeded
+// directly.
 if (mailId) {
   if (DB && existsSync(DB)) {
     const { DatabaseSync } = await import("node:sqlite");
     const db = new DatabaseSync(DB);
-    db.prepare("UPDATE alert_channels SET failure_count = 3 WHERE id = ?").run(mailId);
+    db.prepare(
+      "UPDATE alert_channels SET failure_count = 3, failing_since = ?, last_error = ? WHERE id = ?",
+    ).run(new Date(Date.now() - 5 * 60_000).toISOString(), "smtp connect refused", mailId);
     db.close();
   } else {
     console.warn(

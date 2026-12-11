@@ -8,6 +8,7 @@ import {
   CONSOLE,
   apiJson,
   dnsEvent,
+  driveChannelToFailing,
   forwardIncident,
   gwFetch,
   httpEvent,
@@ -53,11 +54,13 @@ try {
     body: JSON.stringify({ type: "dns", memo: `e2e-dash-dns-${RUN}` }),
   });
   await forwardIncident(dnsTok.id, dnsEvent(dnsTok.id, "198.51.100.99"));
-  await apiJson("/api/v1/alert-channels", {
+  const dead = await apiJson("/api/v1/alert-channels", {
     method: "POST",
     body: JSON.stringify({ kind: "webhook", label: "e2e dead webhook", config: { url: "http://127.0.0.1:9/dead" } }),
   });
   await gwFetch(`/${tok.id}/pixel.gif`);
+  // a channel is "failing" only after three failed attempts
+  await driveChannelToFailing(dead.id);
 
   await page.goto(CONSOLE);
   await page.waitForSelector("text=Posture across tokens, incidents, and fleet");

@@ -15,11 +15,13 @@ import { createSocket } from "node:dgram";
 import {
   CONSOLE,
   apiJson,
+  driveChannelToFailing,
   gwFetch,
   launchBrowser,
   loginPage,
   makeReporter,
   requireKey,
+  settle,
 } from "./lib.mjs";
 
 requireKey();
@@ -131,12 +133,21 @@ const page = await loginPage(browser);
 
 const SECRET = "e2e-secret-123";
 
-async function addChannel(kindLabel, fill) {
+/** n-th kind-specific input of the dialog (the Label input comes first). */
+const field = (d, n) => d.locator("input").nth(n + 1);
+
+async function openAddDialog(kindLabel) {
   await page.getByRole("button", { name: "Add channel" }).click();
   const dialog = page.getByRole("dialog");
   await dialog.waitFor();
   await dialog.getByRole("combobox").first().click();
   await page.getByRole("option", { name: kindLabel, exact: true }).click();
+  return dialog;
+}
+
+async function addChannel(kindLabel, fill) {
+  const dialog = await openAddDialog(kindLabel);
+  await dialog.locator("#channel-label").fill(`e2e ${kindLabel}`);
   await fill(dialog);
   await dialog.getByRole("button", { name: "Add channel", exact: true }).click();
   await page.waitForSelector("text=channel added");
@@ -152,14 +163,66 @@ try {
     await card(page, "smtp.corp.local").waitFor();
     // seeded: syslog disabled, email has failure badge
     await card(page, "siem.corp.local").locator("text=disabled").waitFor();
-    await card(page, "smtp.corp.local").locator("text=consecutive failures").waitFor();
+    await card(page, "smtp.corp.local").locator("text=failing since").waitFor();
+    await card(page, "smtp.corp.local").locator("text=last error: smtp connect refused").waitFor();
+    await card(page, "https://hooks.slack.example.com").locator("text=never delivered").waitFor();
+    await card(page, "https://hooks.slack.example.com")
+      .locator("text=receives: all severities · all token types · throttled")
+      .waitFor();
+  });
+
+  await check("add dialog refuses an empty label and shows the routing controls", async () => {
+    const dialog = await openAddDialog("Webhook");
+    await field(dialog, 0).fill("http://127.0.0.1:9/never-created");
+    await dialog.getByRole("button", { name: "Add channel", exact: true }).click();
+    await page.waitForSelector("text=Label is required");
+    if (!(await dialog.isVisible())) throw new Error("dialog closed on an empty label");
+    for (const t of ["Label", "Minimum severity", "Token types", "Pipeline health alerts", "Send every incident (no throttling)"]) {
+      await dialog.getByText(t, { exact: true }).waitFor();
+    }
+    const system = dialog.locator("#channel-system");
+    const every = dialog.locator("#channel-every");
+    if ((await system.getAttribute("aria-checked")) !== "true") throw new Error("health alerts not on by default");
+    if ((await every.getAttribute("aria-checked")) !== "false") throw new Error("webhook should be throttled by default");
+    // loki is an indexing backend: every-incident defaults on
+    await dialog.getByRole("combobox").first().click();
+    await page.getByRole("option", { name: "Grafana Loki", exact: true }).click();
+    if ((await dialog.locator("#channel-every").getAttribute("aria-checked")) !== "true") {
+      throw new Error("loki should default to every incident");
+    }
+    await page.keyboard.press("Escape");
+    await settle(page);
+    const channels = await apiJson("/api/v1/alert-channels");
+    if (channels.some((c) => JSON.stringify(c.config).includes("never-created"))) {
+      throw new Error("a channel was created without a label");
+    }
+  });
+
+  await check("routing controls: high-only, selected types, every incident shown on the card", async () => {
+    const url = `http://127.0.0.1:${http.port}/routed`;
+    const dialog = await openAddDialog("Webhook");
+    await dialog.locator("#channel-label").fill("routed-pager");
+    await field(dialog, 0).fill(url);
+    await dialog.getByRole("combobox").nth(1).click();
+    await page.getByRole("option", { name: "high", exact: true }).click();
+    await dialog.getByLabel("dns", { exact: true }).check();
+    await dialog.locator("#channel-every").click();
+    await dialog.getByRole("button", { name: "Add channel", exact: true }).click();
+    await page.waitForSelector("text=channel added");
+    const c = card(page, url);
+    await c.locator("text=webhook · routed-pager").waitFor();
+    await c.locator("text=receives: high only · 1 token type · every incident").waitFor();
+    const made = (await apiJson("/api/v1/alert-channels")).find((x) => x.config.url === url);
+    if (made?.throttle !== false || made.filter?.minSeverity !== "high") {
+      throw new Error(`stored routing wrong: ${JSON.stringify(made)}`);
+    }
   });
 
   await check("webhook: form, test delivery, signature header, secret masked", async () => {
     const url = `http://127.0.0.1:${http.port}/webhook`;
     await addChannel("Webhook", async (d) => {
-      await d.locator("input").nth(0).fill(url);
-      await d.locator("input").nth(1).fill(SECRET);
+      await field(d, 0).fill(url);
+      await field(d, 1).fill(SECRET);
     });
     await card(page, url).waitFor();
     await card(page, url).getByRole("button", { name: "test" }).click();
@@ -185,10 +248,10 @@ try {
   await check("elasticsearch: form + test delivery to <index>/_doc with basic auth", async () => {
     const url = `http://127.0.0.1:${http.port}/elastic`;
     await addChannel("Elasticsearch", async (d) => {
-      await d.locator("input").nth(0).fill(url);
-      await d.locator("input").nth(1).fill("e2e_idx");
-      await d.locator("input").nth(2).fill("elastic");
-      await d.locator("input").nth(3).fill("e2e-es-pass");
+      await field(d, 0).fill(url);
+      await field(d, 1).fill("e2e_idx");
+      await field(d, 2).fill("elastic");
+      await field(d, 3).fill("e2e-es-pass");
     });
     await card(page, url).getByRole("button", { name: "test" }).click();
     await page.waitForSelector("text=test alert delivered via elasticsearch");
@@ -203,8 +266,8 @@ try {
   await check("loki: form + test delivery to /loki/api/v1/push with tenant header", async () => {
     const url = `http://127.0.0.1:${http.port}/loki`;
     await addChannel("Grafana Loki", async (d) => {
-      await d.locator("input").nth(0).fill(url);
-      await d.locator("input").nth(1).fill("e2e-tenant");
+      await field(d, 0).fill(url);
+      await field(d, 1).fill("e2e-tenant");
     });
     await card(page, url).getByRole("button", { name: "test" }).click();
     await page.waitForSelector("text=test alert delivered via loki");
@@ -218,9 +281,9 @@ try {
 
   await check("syslog: form + UDP datagram with RFC5424 content", async () => {
     await addChannel("Syslog (UDP)", async (d) => {
-      await d.locator("input").nth(0).fill("127.0.0.1");
-      await d.locator("input").nth(1).fill(String(udp.port));
-      await d.locator("input").nth(2).fill("e2e-syslog");
+      await field(d, 0).fill("127.0.0.1");
+      await field(d, 1).fill(String(udp.port));
+      await field(d, 2).fill("e2e-syslog");
     });
     await card(page, `127.0.0.1:${udp.port}`).getByRole("button", { name: "test" }).click();
     // syslog is UDP fire-and-forget; the console no longer claims delivery.
@@ -235,12 +298,12 @@ try {
 
   await check("email: form + SMTP delivery with subject prefix", async () => {
     await addChannel("Email (SMTP)", async (d) => {
-      await d.locator("input").nth(0).fill("127.0.0.1");
-      await d.locator("input").nth(1).fill(String(smtp.port));
+      await field(d, 0).fill("127.0.0.1");
+      await field(d, 1).fill(String(smtp.port));
       // smtp_user / smtp_pass intentionally left blank (optional)
-      await d.locator("input").nth(4).fill("f0_hpot@e2e.local");
-      await d.locator("input").nth(5).fill("soc@e2e.local");
-      await d.locator("input").nth(6).fill("[e2e]");
+      await field(d, 4).fill("f0_hpot@e2e.local");
+      await field(d, 5).fill("soc@e2e.local");
+      await field(d, 6).fill("[e2e]");
     });
     await card(page, "f0_hpot@e2e.local").getByRole("button", { name: "test" }).click();
     await page.waitForSelector("text=test alert delivered via email");
@@ -256,15 +319,18 @@ try {
     await page.waitForSelector("text=test delivery failed", { timeout: 15_000 });
   });
 
-  await check("dispatch failure badge appears, disable resets it, enable restores", async () => {
-    // a channel pointing at a dead port, then a REAL trigger through the
-    // gateway so the dispatcher actually fails against it
-    const dead = await apiJson("/api/v1/alert-channels", {
+  await check("failing channel: failing since, deliveries sheet, retry now delivers once the sink is up", async () => {
+    // a port nothing listens on: bind to get a free one, then release it
+    const probe = httpCreateServer();
+    await new Promise((r) => probe.listen(0, "127.0.0.1", r));
+    const port = probe.address().port;
+    await new Promise((r) => probe.close(r));
+    const created = await apiJson("/api/v1/alert-channels", {
       method: "POST",
       body: JSON.stringify({
         kind: "webhook",
-        label: "e2e dead end",
-        config: { url: "http://127.0.0.1:9/dead-end" },
+        label: "e2e flaky",
+        config: { url: `http://127.0.0.1:${port}/flaky` },
       }),
     });
     const tok = await apiJson("/api/v1/tokens", {
@@ -272,15 +338,47 @@ try {
       body: JSON.stringify({ type: "web_bug", memo: "e2e channel failure" }),
     });
     await gwFetch(`/${tok.id}/pixel.gif`);
-    const deadCard = card(page, "127.0.0.1:9/dead-end");
-    await deadCard.locator("text=consecutive failures").waitFor({ timeout: 20_000 });
-    await deadCard.locator('button[role="switch"]').click();
-    await page.waitForSelector("text=channel disabled (failure counter reset)");
-    await deadCard.locator("text=disabled").waitFor();
-    if ((await deadCard.locator("text=consecutive failures").count()) !== 0) {
-      throw new Error("failure badge still visible after reset");
+    await driveChannelToFailing(created.id);
+    await page.reload();
+    const flaky = card(page, `127.0.0.1:${port}/flaky`);
+    await flaky.locator("text=failing since").waitFor({ timeout: 20_000 });
+    await flaky.locator("text=last error:").waitFor();
+    await flaky.locator("text=never delivered").waitFor();
+
+    await flaky.getByRole("button", { name: "deliveries" }).click();
+    const sheet = page.getByRole("dialog");
+    await sheet.getByText("Deliveries", { exact: true }).waitFor();
+    await sheet.getByRole("row", { name: /incident.*pending/ }).waitFor();
+    await sheet.getByRole("button", { name: "retry", exact: true }).first().waitFor();
+    await page.keyboard.press("Escape");
+    await settle(page);
+
+    // bring the sink up, then retry now
+    const got = [];
+    const sink = httpCreateServer((req, res) => {
+      req.on("data", () => {});
+      req.on("end", () => {
+        got.push(req.url);
+        res.writeHead(200).end("{}");
+      });
+    });
+    await new Promise((r) => sink.listen(port, "127.0.0.1", r));
+    try {
+      await flaky.getByRole("button", { name: "retry now" }).click();
+      await until(() => got, "delivery to the revived sink", 15_000);
+      await flaky.locator("text=failing since").waitFor({ state: "detached", timeout: 20_000 });
+      await flaky.locator("text=last delivered").waitFor();
+    } finally {
+      sink.close();
     }
-    await deadCard.locator('button[role="switch"]').click();
+  });
+
+  await check("disable then enable a channel", async () => {
+    const c = card(page, "/flaky");
+    await c.locator('button[role="switch"]').click();
+    await page.waitForSelector("text=channel disabled (failure counter reset)");
+    await c.locator("text=disabled").first().waitFor();
+    await c.locator('button[role="switch"]').click();
     await page.waitForSelector("text=channel enabled");
   });
 

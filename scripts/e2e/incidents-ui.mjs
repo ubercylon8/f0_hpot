@@ -31,6 +31,7 @@ const ACKED_UA = `e2e-acked-${RUN}`;
 const IPO = 50 + Math.floor(Math.random() * 150);
 const IPA = `203.0.113.${IPO}`;
 const IPB = `203.0.113.${IPO + 1}`;
+const DELAYED_UA = `e2e-delayed-${RUN}`;
 const NOTE = `e2e triage note ${RUN}`;
 
 /** Incident row card containing `text` (rows are the only rounded-lg cards). */
@@ -79,6 +80,10 @@ async function seed() {
   await forwardIncident(dns.id, dnsEvent(dns.id, "198.51.100.77"));
   const acked = await forwardIncident(web.id, httpEvent(web.id, `203.0.113.${IPO + 2}`, ACKED_UA));
   await apiJson(`/api/v1/incidents/${acked}/ack`, { method: "PATCH" });
+  // Happened 10 minutes before the console heard of it (a replayed event).
+  const late = httpEvent(web.id, `203.0.113.${IPO + 3}`, DELAYED_UA);
+  late.timestamp = new Date(Date.now() - 10 * 60_000).toISOString();
+  await forwardIncident(web.id, late);
   return { webId: web.id, dnsId: dns.id };
 }
 
@@ -154,6 +159,28 @@ try {
     await rowCard(page, IPA).click();
     await page.waitForSelector(`pre:has-text("${MARK}")`);
     await page.waitForSelector('textarea[placeholder="triage notes…"]');
+  });
+
+  await check("expanded row shows the Alerts block with one entry per delivery", async () => {
+    const block = page.getByTestId("incident-alerts");
+    await block.getByText("Alerts", { exact: true }).waitFor();
+    // the seeded channels each hold a delivery row for this incident, or a
+    // throttle suppressed it; either way the block must say which.
+    await page.waitForFunction(() => {
+      const t = document.querySelector('[data-testid="incident-alerts"]')?.textContent ?? "";
+      return /\((webhook|syslog|email)\)/.test(t) || /suppressed by throttle|no delivery records kept/.test(t);
+    });
+    const text = await block.innerText();
+    if (/Happened/.test(text)) throw new Error(`unexpected delay line: ${text}`);
+  });
+
+  await check("a replayed incident shows when it happened and how late it arrived", async () => {
+    await rowCard(page, IPA).click(); // collapse
+    await rowCard(page, DELAYED_UA).click();
+    const block = page.getByTestId("incident-alerts");
+    await block.getByText(/Happened .* · received .* \(delayed 1\dm( \d+s)?\)/).waitFor();
+    await rowCard(page, DELAYED_UA).click(); // collapse
+    await rowCard(page, IPA).click(); // reopen for the notes check
   });
 
   await check("notes save shows toast and collapsed preview", async () => {

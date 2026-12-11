@@ -93,9 +93,46 @@ function AttentionCard({
   if (status.authOpenMode) {
     items.push({ text: "API is in open mode — no authentication", to: "/settings", tone: "danger" });
   }
-  const failing = channels.filter((c) => c.enabled && c.failureCount > 0);
+  const failing = channels.filter((c) => c.enabled && c.health.state === "failing");
   if (failing.length > 0) {
     items.push({ text: `${failing.length} alert channel(s) failing`, to: "/channels", tone: "warn" });
+  }
+  const { outbox, gateway } = status.pipeline;
+  if ((outbox.oldestPendingAgeSec ?? 0) > 300) {
+    items.push({
+      text: `${outbox.pending} alert(s) queued for more than 5 minutes`,
+      to: "/channels",
+      tone: "warn",
+    });
+  }
+  if (outbox.dead24h > 0) {
+    items.push({
+      text: `${outbox.dead24h} alert(s) expired in the last 24 hours`,
+      to: "/channels",
+      tone: "warn",
+    });
+  }
+  if (gateway.state === "silent") {
+    items.push({
+      text: `gateway silent since ${gateway.lastSeenAt ? new Date(gateway.lastSeenAt).toLocaleTimeString() : "unknown"}`,
+      to: "/settings",
+      tone: "danger",
+    });
+  }
+  if (gateway.dropped > 0) {
+    items.push({
+      text: `gateway dropped ${gateway.dropped} event(s)`,
+      to: "/settings",
+      tone: "danger",
+    });
+  }
+  const legacy = channels.filter((c) => c.legacyBreakerDisabled && !c.enabled);
+  if (legacy.length > 0) {
+    items.push({
+      text: `${legacy.length} channel(s) disabled by the old circuit breaker — re-enable`,
+      to: "/channels",
+      tone: "warn",
+    });
   }
   const offline = agents.filter((a) => a.status !== "online");
   if (offline.length > 0) {
