@@ -51,7 +51,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync
 import http from "node:http";
 import net from "node:net";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import {
   ROOT,
@@ -67,8 +67,6 @@ import {
 } from "./stack.mjs";
 
 const STARTED = Date.now();
-// What the API writes in front of a sealed value, from its own build (check 9).
-const { SEALED_PREFIX } = await import(pathToFileURL(join(ROOT, "apps/api/dist/sealing.js")).href);
 const API_JS = join(ROOT, "apps/api/dist/server.js");
 const MCP_JS = join(ROOT, "apps/mcp/dist/server.js");
 // `make -C agent build` writes bin/f0-deception-agent; `make release` the per-platform names.
@@ -112,6 +110,13 @@ for (const [what, path] of [["API", API_JS], ["MCP", MCP_JS], ["agent", AGENT_BI
   }
 }
 
+// Both after the build check, so a missing build gets its instruction, not a module error.
+// What the API writes in front of a sealed value, from its own build (check 9).
+const { SEALED_PREFIX } = await import(pathToFileURL(join(ROOT, "apps/api/dist/sealing.js")).href);
+// The SQLite module the API itself runs on (check 9 reads the stopped database with it): no
+// dependency of its own, and it loads on every Node the API supports.
+const Database = createRequire(join(ROOT, "apps/api/package.json"))("better-sqlite3");
+
 // ---------------------------------------------------------------- secrets and output
 
 /** Letters and digits only: nothing a shell or a URL would treat specially. */
@@ -147,6 +152,8 @@ function redact(text) {
   }
   return out;
 }
+/** At most `n` characters of `text` for a message, redacted before it is cut (a cut secret would escape redact). */
+const clip = (text, n = 200) => redact(text).slice(0, n);
 const say = (line) => console.log(redact(line));
 const sayErr = (line) => console.error(redact(line));
 
@@ -232,7 +239,7 @@ async function call(path, { method = "GET", body, key = ADMIN, headers = {} } = 
 async function api(path, init = {}) {
   const res = await call(path, init);
   if (res.status < 200 || res.status >= 300) {
-    throw new Error(`${init.method ?? "GET"} ${path}: ${res.status} ${res.text.slice(0, 200)}`);
+    throw new Error(`${init.method ?? "GET"} ${path}: ${res.status} ${clip(res.text)}`);
   }
   return res.body;
 }
@@ -382,7 +389,7 @@ async function setUp() {
     method: "POST",
     body: { label: `security ${RUN}`, generate: true, commonName: "f0 security check", passphrase: CODESIGN_PASSPHRASE },
   });
-  if (cert.status !== 201) state.codesignError = `${cert.status} ${cert.text.slice(0, 200)}`;
+  if (cert.status !== 201) state.codesignError = `${cert.status} ${clip(cert.text)}`;
   else state.codesignId = cert.body.id;
   state.markerToken = (await api("/api/v1/tokens", { method: "POST", body: { type: "web_bug", memo: MARKER } })).id;
 
@@ -494,11 +501,11 @@ function sshIncident() {
     } catch (err) {
       if (!login.askpassRan) {
         throw new Error(
-          `ssh never ran SSH_ASKPASS (exit ${login.code ?? login.signal}: ${login.stderr.slice(0, 200) || "no message"}); ` +
+          `ssh never ran SSH_ASKPASS (exit ${login.code ?? login.signal}: ${clip(login.stderr) || "no message"}); ` +
             "this ssh may not support SSH_ASKPASS_REQUIRE=force (OpenSSH 8.4 or later)",
         );
       }
-      throw new Error(`${err.message}; ssh exit ${login.code ?? login.signal}: ${login.stderr.slice(0, 200)}`);
+      throw new Error(`${err.message}; ssh exit ${login.code ?? login.signal}: ${clip(login.stderr)}`);
     }
   })();
   return sshIncidentPromise;
@@ -570,7 +577,8 @@ async function alertBodies() {
   for (const r of received) {
     for (const form of forms(PASSWORD)) {
       assert(!r.raw.includes(Buffer.from(form)), `a ${r.path} body holds the password`);
-      assert(!r.path.includes(form), `a request path (${r.path.slice(0, 20)}…) holds the password`);
+      // The whole path: say() redacts the password's full forms, which a truncated copy would not match.
+      assert(!r.path.includes(form), `a request path (${r.path}) holds the password`);
       for (const [name, value] of Object.entries(r.headers)) {
         const values = Array.isArray(value) ? value : [String(value)];
         assert(!values.some((v) => v.includes(form)), `the ${name} header of a ${r.path} request holds the password`);
@@ -619,7 +627,7 @@ async function mcpListing() {
   const seen = [];
   for (const role of ["analyst", "viewer"]) {
     const r = await mcpCall(state.keys[role].key, "list_incidents", { limit: 50 });
-    assert(r.status === 200 && !r.isError, `list_incidents as ${role}: ${r.status} ${r.text.slice(0, 200)}`);
+    assert(r.status === 200 && !r.isError, `list_incidents as ${role}: ${r.status} ${clip(r.text)}`);
     assert(r.text.includes(incident.id), `the ${role}'s list does not hold incident ${incident.id}`);
     assertNoPassword(r.text, `the ${role}'s MCP list`);
     seen.push(role);
@@ -634,7 +642,7 @@ async function revealGated() {
   const { incident } = await sshIncident();
   const { analyst, operator } = state.keys;
   const ok = await call(`/api/v1/incidents/${incident.id}/reveal`, { method: "POST", key: analyst.key });
-  assert(ok.status === 200, `analyst reveal: ${ok.status} ${ok.text.slice(0, 200)}`);
+  assert(ok.status === 200, `analyst reveal: ${ok.status} ${clip(ok.text)}`);
   assert(ok.body?.secrets?.password === PASSWORD, "the analyst's reveal did not return the password typed");
   assert(ok.headers.get("cache-control") === "no-store", `reveal cache-control: ${ok.headers.get("cache-control")}`);
   const denied = await call(`/api/v1/incidents/${incident.id}/reveal`, { method: "POST", key: operator.key });
@@ -642,7 +650,7 @@ async function revealGated() {
   assertNoPassword(denied.text, "the operator's answer");
   assert(
     denied.body?.error === "forbidden" && denied.body?.permission === "credentials:reveal",
-    `operator reveal body: ${denied.text.slice(0, 200)}`,
+    `operator reveal body: ${clip(denied.text)}`,
   );
   const audit = await call("/api/v1/audit?action=credential.reveal");
   assert(audit.status === 200, `GET /audit: ${audit.status}`);
@@ -670,7 +678,7 @@ function enroll(hostname) {
 async function reportRefused() {
   const hostname = `sec-second-${RUN}.test`;
   const enrolled = await enroll(hostname);
-  assert(enrolled.status === 201, `enrolling the second agent: ${enrolled.status} ${enrolled.text.slice(0, 200)}`);
+  assert(enrolled.status === 201, `enrolling the second agent: ${enrolled.status} ${clip(enrolled.text)}`);
   SECRETS.add(enrolled.body.agent_key);
   const second = { id: enrolled.body.agent_id, key: enrolled.body.agent_key };
   const total = async () => (await api("/api/v1/incidents?limit=500")).length;
@@ -702,9 +710,9 @@ async function reportRefused() {
   const message = String(alert.json.system?.message ?? "");
   assert(
     message.includes(second.id) && message.includes(hostname),
-    `the alert does not name the second agent (${second.id}, ${hostname}): ${JSON.stringify(alert.json.system).slice(0, 300)}`,
+    `the alert does not name the second agent (${second.id}, ${hostname}): ${clip(JSON.stringify(alert.json.system), 300)}`,
   );
-  assert(message.includes(state.agent.sshToken), `the alert does not name the token ${state.agent.sshToken}: ${message.slice(0, 300)}`);
+  assert(message.includes(state.agent.sshToken), `the alert does not name the token ${state.agent.sshToken}: ${clip(message, 300)}`);
   return (
     `422 token_not_assigned; incidents ${before} → ${after}; agent_report_refused (${alert.json.severity}) ` +
     `reached the receiver naming the second agent (${hostname}, ${second.id}) and the token`
@@ -715,7 +723,7 @@ async function reportRefused() {
 async function enrollmentTakeover() {
   const { id, hostname } = state.agent;
   const first = await enroll(hostname);
-  assert(first.status === 409 && first.body?.error === "hostname_enrolled", `enrolling it again: ${first.status} ${first.text.slice(0, 200)}`);
+  assert(first.status === 409 && first.body?.error === "hostname_enrolled", `enrolling it again: ${first.status} ${clip(first.text)}`);
   const opened = await call(`/api/v1/agents/${id}/reenroll`, { method: "POST", key: state.keys.operator.key });
   assert(opened.status === 200, `opening the window: ${opened.status}`);
   // The host is reinstalled: the agent enrolls itself with the enrollment token again.
@@ -812,10 +820,10 @@ async function crossSiteWrite() {
   const made = async () => (await api("/api/v1/tokens")).filter((t) => t.memo === memo).length;
   try {
     const cross = await write("cross-site");
-    assert(cross.status === 403 && cross.body?.error === "cross_site", `cross-site: ${cross.status} ${cross.text.slice(0, 200)}`);
+    assert(cross.status === 403 && cross.body?.error === "cross_site", `cross-site: ${cross.status} ${clip(cross.text)}`);
     assert((await made()) === 0, "the cross-site write created a token");
     const same = await write("same-origin");
-    assert(same.status === 201, `same-origin: ${same.status} ${same.text.slice(0, 200)}`);
+    assert(same.status === 201, `same-origin: ${same.status} ${clip(same.text)}`);
     assert((await made()) === 1, "the same-origin write created no token");
     return "cross-site: 403 cross_site and nothing created; same-origin: 201 and the token exists";
   } finally {
@@ -871,7 +879,7 @@ const kib = (n) => `${(n / 1024).toFixed(0)} KiB`;
  * the same channel config must fail.
  */
 function unsealedSecrets(incidentId) {
-  const db = new DatabaseSync(DB_PATH, { readOnly: true });
+  const db = new Database(DB_PATH, { readonly: true, fileMustExist: true });
   try {
     const problems = [];
     const expect = (what, value) => {
@@ -927,7 +935,7 @@ async function roundTrips(incident) {
     assert(decoded === expected, `an Elasticsearch request's authorization is not Basic for the configured user and password`);
   }
   const signed = await call("/api/v1/agent-releases/sign", { method: "POST", body: { keyId: state.releaseKey.id, version: `security-${RUN}` } });
-  assert(signed.status === 200, `signing a release with the stored key: ${signed.status} ${signed.text.slice(0, 200)}`);
+  assert(signed.status === 200, `signing a release with the stored key: ${signed.status} ${clip(signed.text)}`);
   const manifest = JSON.parse(readFileSync(join(RELEASE_DIR, "release-manifest.json"), "utf8"));
   // The bytes the agent verifies (apps/api/src/release-signing.ts), rebuilt here: plain names need no escaping.
   const inner = Object.keys(manifest.files)
@@ -998,8 +1006,8 @@ async function noStartWithoutKey() {
   // The start-up rule's own refusal (apps/api/src/sealing.ts), not any line naming the variable.
   const line = output.split("\n").find((l) => l.includes("This database holds encrypted secrets but F0_MASTER_KEY is not set"));
   assert(result.code !== 0 && result.code !== null, `the API exited with ${result.code ?? result.signal}`);
-  assert(line, `the API did not give the master-key refusal: ${output.trim().slice(0, 300)}`);
-  return `exit ${result.code} after ${((Date.now() - startedAt) / 1000).toFixed(1)} s: "${line.trim().slice(0, 120)}"`;
+  assert(line, `the API did not give the master-key refusal: ${clip(output.trim(), 300)}`);
+  return `exit ${result.code} after ${((Date.now() - startedAt) / 1000).toFixed(1)} s: "${clip(line.trim(), 120)}"`;
 }
 
 /** 11. SIGTERM ends the API cleanly within 10 seconds, and it starts again on the same database. */

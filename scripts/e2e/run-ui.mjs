@@ -2,10 +2,13 @@
  * Copyright 2026 The f0_hpot Authors
  * SPDX-License-Identifier: Apache-2.0
  *
- * Runs every Playwright UI suite in order (`pnpm e2e:ui`), each to its end
- * even when an earlier one failed, then prints one line per suite and exits
- * 1 if any failed. Needs what the suites need: the demo stack running and
- * seeded, F0_E2E_KEY set (see AGENTS.md).
+ * Runs every Playwright UI suite (`pnpm e2e:ui`): each `scripts/e2e/*-ui.mjs`,
+ * found at run time and run in name order, each to its end even when an
+ * earlier one failed; then prints one line per suite and exits 1 if any
+ * failed. No suite depends on another having run first (each sets up what
+ * it needs and restores the seeded channels: AGENTS.md), so there is no
+ * order list to keep in step with the files. Needs what the suites need:
+ * the demo stack running and seeded, F0_E2E_KEY set (see AGENTS.md).
  *
  *   node scripts/e2e/run-ui.mjs                 # all suites
  *   node scripts/e2e/run-ui.mjs tokens agents   # some (names without -ui.mjs)
@@ -17,12 +20,16 @@
  * SIGKILL of it (each suite protects its own children the same way).
  */
 import { spawn } from "node:child_process";
-import { dirname, join } from "node:path";
+import { readdirSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { configure, guard, killTree, waitExit } from "./stack.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const SUITES = ["dashboard", "tokens", "incidents", "agents", "channels", "settings", "audit", "session"];
+const SUITES = readdirSync(HERE)
+  .filter((f) => f.endsWith("-ui.mjs") && f !== basename(fileURLToPath(import.meta.url)))
+  .map((f) => f.slice(0, -"-ui.mjs".length))
+  .sort();
 
 const asked = process.argv.slice(2);
 const unknown = asked.filter((a) => !SUITES.includes(a));

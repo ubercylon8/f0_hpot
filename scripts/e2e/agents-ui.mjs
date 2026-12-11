@@ -19,10 +19,10 @@ import { createPublicKey, verify } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
 import os from "node:os";
 import path from "node:path";
 import { guard, guardPath, killTree } from "./stack.mjs";
+import { TEMP_ROOT } from "./temp-paths.mjs";
 import {
   CONSOLE,
   agentHeartbeat,
@@ -464,7 +464,7 @@ try {
     await page.waitForSelector("text=signed 3 binary(ies)", { timeout: 60_000 });
     // The PE must now carry an extractable Authenticode signature.
     const exe = path.join(RELEASE_DIR, "f0-deception-agent-windows-amd64.exe");
-    const sigDir = guardPath(mkdtempSync(path.join(tmpdir(), "f0-sig-")));
+    const sigDir = guardPath(mkdtempSync(path.join(TEMP_ROOT, "f0-sig-")));
     try {
       const out = path.join(sigDir, "sig.der");
       execFileSync("osslsigncode", ["extract-signature", "-in", exe, "-out", out]);
@@ -483,8 +483,9 @@ try {
 
   await check("live agent deploys a token to disk via the console (full loop)", async () => {
     // Removed on any exit of the suite, too (the home holds the agent's key).
-    const home = guardPath(mkdtempSync(path.join(tmpdir(), "f0-agent-home-")));
-    const targetDir = guardPath(`/tmp/f0deploy-${RUN}`);
+    const home = guardPath(mkdtempSync(path.join(TEMP_ROOT, "f0-agent-home-")));
+    // An unpredictable name, made here: the agent plants into it (it accepts an existing directory).
+    const targetDir = guardPath(mkdtempSync(path.join(TEMP_ROOT, "f0-deploy-")));
     const bin = path.join(RELEASE_DIR, "f0-deception-agent");
     const api = process.env.F0_E2E_API ?? "http://127.0.0.1:18443";
     // a file-bearing token to deploy

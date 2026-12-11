@@ -13,27 +13,60 @@
  *   done         the parent cleaned up itself: kill nothing
  * When the pipe closes, which the kernel does however the parent ends
  * (normal exit, a signal, SIGKILL), it kills what is still listed unless it
- * was told `done`, removes every listed directory, and exits. It ignores
- * SIGINT, SIGTERM and SIGHUP: a Ctrl-C or a closed terminal reaches the
- * parent, whose death is this process's cue.
+ * was told `done`, removes every listed path, and exits. It ignores SIGINT,
+ * SIGTERM and SIGHUP: a Ctrl-C or a closed terminal reaches the parent,
+ * whose death is this process's cue.
+ *
+ * It trusts nothing it reads: a number must be decimal digits only and
+ * greater than 1; a path must pass temp-paths.mjs (absolute, normal form,
+ * strictly inside the system temp directory, carrying one of the scripts'
+ * prefixes). Anything else is ignored and reported on stderr.
  */
 import { rmSync } from "node:fs";
+import { tempPathProblem } from "./temp-paths.mjs";
 
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => {});
+// The parent's stderr may be gone by the time this reports: that must not stop the clean-up.
+process.stderr.on("error", () => {});
 
 const pids = new Map(); // pid -> "pid" | "group"
 const dirs = new Set();
 let done = false;
 let pending = "";
 
+const refuse = (line, why) => {
+  try {
+    process.stderr.write(`watchdog: ignored ${JSON.stringify(line.slice(0, 200))}: ${why}\n`);
+  } catch {
+    // nowhere to report it
+  }
+};
+
+/** A process or group id as the parent sends it: decimal digits, greater than 1. */
+function processNumber(text) {
+  if (!/^\d+$/.test(text)) return null;
+  const n = Number(text);
+  return Number.isSafeInteger(n) && n > 1 ? n : null;
+}
+
 function apply(line) {
   const space = line.indexOf(" ");
   const verb = space === -1 ? line : line.slice(0, space);
   const arg = space === -1 ? "" : line.slice(space + 1);
-  if (verb === "pid" || verb === "group") pids.set(Number(arg), verb);
-  else if (verb === "unpid") pids.delete(Number(arg));
-  else if (verb === "dir" && arg) dirs.add(arg);
-  else if (verb === "done") done = true;
+  if (verb === "pid" || verb === "group" || verb === "unpid") {
+    const n = processNumber(arg);
+    if (n === null) return refuse(line, "not a process number (decimal digits, greater than 1)");
+    if (verb === "unpid") pids.delete(n);
+    else pids.set(n, verb);
+  } else if (verb === "dir") {
+    const problem = tempPathProblem(arg);
+    if (problem) return refuse(line, problem);
+    dirs.add(arg);
+  } else if (verb === "done" && arg === "") {
+    done = true;
+  } else {
+    refuse(line, "unknown instruction");
+  }
 }
 
 process.stdin.setEncoding("utf8");
@@ -48,11 +81,10 @@ process.stdin.on("data", (chunk) => {
 process.stdin.on("end", () => {
   if (!done) {
     for (const [pid, kind] of pids) {
-      if (!Number.isInteger(pid) || pid <= 1) continue;
       try {
         process.kill(kind === "group" ? -pid : pid, "SIGKILL");
       } catch {
-        // gone already (or, for a group, its leader's group is gone)
+        // gone already (or, for a group, every member is gone)
       }
     }
   }

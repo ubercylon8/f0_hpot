@@ -14,7 +14,8 @@
  */
 import { spawn } from "node:child_process";
 import { guard, guardPath, killTree } from "./stack.mjs";
-import { openSync, rmSync } from "node:fs";
+import { TEMP_ROOT } from "./temp-paths.mjs";
+import { mkdtempSync, openSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -35,11 +36,13 @@ await waitForRateBudget();
 const { report, summarize } = makeReporter();
 const RUN = Date.now().toString(36);
 
+let failures = 0;
 async function check(name, fn) {
   try {
     await fn();
     report(name, true);
   } catch (err) {
+    failures++;
     report(name, false, err instanceof Error ? err.message : String(err));
   }
 }
@@ -351,8 +354,11 @@ try {
 const API_B_PORT = 18444;
 const VITE_B_PORT = 5174;
 const procs = [];
-// Part B's database, removed on any exit of the suite (its logs are kept for diagnosis).
-for (const suffix of ["", "-wal", "-shm"]) guardPath(`/tmp/f0settings-${RUN}.db${suffix}`);
+// Part B's database and logs: an unpredictable directory, removed on any exit
+// of the suite. The logs' last lines are printed first when a part B check fails.
+const PART_B_DIR = guardPath(mkdtempSync(path.join(TEMP_ROOT, "f0-settings-")));
+const PART_B_LOGS = { "part B API": path.join(PART_B_DIR, "api.log"), "part B console": path.join(PART_B_DIR, "vite.log") };
+const failuresBeforeB = failures;
 
 /** Long-running child with output to a log file (execFile pipe buffers
  *  fill up with vite's startup chatter and stall the child). Uses a
@@ -380,19 +386,19 @@ spawnLogged(
   "npx tsx src/server.ts",
   path.join(repoRoot, "apps/api"),
   {
-    F0_DB_PATH: `/tmp/f0settings-${RUN}.db`,
+    F0_DB_PATH: path.join(PART_B_DIR, "f0.db"),
     F0_API_PORT: String(API_B_PORT),
     F0_GATEWAY_ORIGIN: "http://localhost:18080",
     // An API with no credentials refuses to start without it.
     F0_OPEN_MODE: "1",
   },
-  `/tmp/f0settings-apib-${RUN}.log`,
+  PART_B_LOGS["part B API"],
 );
 spawnLogged(
   `pnpm dev --port ${VITE_B_PORT} --strictPort`,
   path.join(repoRoot, "apps/web"),
   { F0_API_PORT: String(API_B_PORT) },
-  `/tmp/f0settings-viteb-${RUN}.log`,
+  PART_B_LOGS["part B console"],
 );
 
 async function waitForHttp(url, ms = 45_000) {
@@ -518,7 +524,18 @@ try {
   }
 } finally {
   for (const p of procs) killTree(p, "SIGTERM");
-  rmSync(`/tmp/f0settings-${RUN}.db`, { force: true });
+  if (failures > failuresBeforeB) {
+    for (const [what, log] of Object.entries(PART_B_LOGS)) {
+      let tail = "";
+      try {
+        tail = readFileSync(log, "utf8").trimEnd().split("\n").slice(-15).join("\n");
+      } catch {
+        tail = "(no log)";
+      }
+      console.error(`\n--- last lines of the ${what} log ---\n${tail}`);
+    }
+  }
+  rmSync(PART_B_DIR, { recursive: true, force: true });
 }
 
 if (summarize("settings UI checks") > 0) process.exit(1);

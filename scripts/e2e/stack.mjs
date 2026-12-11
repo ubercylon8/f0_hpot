@@ -11,33 +11,45 @@
  * to `guardPath`:
  *   - normal exit, `process.exit`, an uncaught exception, an unhandled
  *     rejection, SIGINT, SIGTERM and SIGHUP: the `exit` hook SIGKILLs each
- *     child (its whole process group when it was started in one) and
- *     removes the directories and paths. The signals exit with 128 + their number.
+ *     child still running (its whole process group when it was started in
+ *     one) and removes the paths. The signals exit with 128 + their number.
  *   - the script killed with SIGKILL (or dying any other way no hook sees):
  *     a watchdog process (watchdog.mjs, in a session of its own) holds the
  *     list and does the same when the pipe from this process closes.
  * Children started through `startChild` run in a process group of their
- * own, so what they spawn themselves goes with them.
+ * own, so what they spawn themselves goes with them while they run.
+ *
+ * Never signalled: a child that has exited. Every signal this module sends
+ * goes through `signalChild`, which sends nothing once the child's
+ * `exitCode` or `signalCode` is set. Node sets them in the same callback
+ * that reaps the child, and until it is reaped the child (running or a
+ * zombie) still holds its number, so a number signalled is always this
+ * script's own child and never a reused one.
  *
  * Not guaranteed: SIGKILL of the watchdog itself together with the script;
- * a child that leaves its process group (setsid) before it is killed; a
- * PID reused by an unrelated process in the instant between a child's exit
- * and the watchdog hearing of it (the watchdog is told `unpid` on every
- * exit the script sees, and `done` after a clean-up of its own).
+ * a child that leaves its process group (setsid) before it is killed;
+ * processes left in a child's group after the child itself has exited
+ * (signalling the group then would name an exited child's number); a PID
+ * reused by an unrelated process in the instant between a child's exit and
+ * the watchdog hearing of it (it is told `unpid` in the callback that
+ * reaps the child, and `done` after a clean-up of the script's own).
+ * Paths are refused unless temp-paths.mjs allows them.
  */
 import { spawn } from "node:child_process";
 import { createSocket } from "node:dgram";
 import { createWriteStream, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import net from "node:net";
-import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { TEMP_PREFIXES, TEMP_ROOT, tempPathProblem } from "./temp-paths.mjs";
 
 export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const WATCHDOG = fileURLToPath(new URL("./watchdog.mjs", import.meta.url));
 
-/** pid -> whether it leads a process group of its own. */
+/** The children still running: child -> whether it leads a process group of its own. */
 const guarded = new Map();
+/** Every guarded child's group flag, kept after it exits (for `killTree`). */
+const groupOf = new WeakMap();
 const dirs = new Set();
 let watchdog = null;
 let hooksInstalled = false;
@@ -48,17 +60,26 @@ function tell(line) {
   if (watchdog?.stdin.writable) watchdog.stdin.write(`${line}\n`);
 }
 
-function killEntry(pid, group, signal = "SIGKILL") {
+export const exited = (child) => child.exitCode !== null || child.signalCode !== null;
+
+/**
+ * The only place this module signals a number. Sends nothing to a child
+ * that never started or has exited (see the header for why a number that
+ * passes is this script's own child); answers whether it sent.
+ */
+function signalChild(child, group, signal) {
+  if (child.pid === undefined || exited(child)) return false;
   try {
-    process.kill(group ? -pid : pid, signal);
+    process.kill(group ? -child.pid : child.pid, signal);
+    return true;
   } catch {
-    // gone already
+    return false; // a group whose members are all gone, or a permission error
   }
 }
 
-/** Kills every guarded child and removes every directory; synchronous, for the `exit` hook. */
+/** Kills every guarded child still running and removes every path; synchronous, for the `exit` hook. */
 function cleanUp() {
-  for (const [pid, group] of guarded) killEntry(pid, group);
+  for (const [child, group] of guarded) signalChild(child, group, "SIGKILL");
   guarded.clear();
   for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
   dirs.clear();
@@ -70,7 +91,8 @@ const SIGNAL_CODES = { SIGHUP: 129, SIGINT: 130, SIGTERM: 143 };
 function installHooks() {
   if (hooksInstalled) return;
   hooksInstalled = true;
-  watchdog = spawn(process.execPath, [WATCHDOG], { detached: true, stdio: ["pipe", "ignore", "ignore"] });
+  // Its stderr is this script's: it reports there what it refused to act on.
+  watchdog = spawn(process.execPath, [WATCHDOG], { detached: true, stdio: ["pipe", "ignore", "inherit"] });
   watchdog.stdin.on("error", () => {});
   // Neither the watchdog nor its pipe may keep this process alive.
   watchdog.unref();
@@ -101,38 +123,43 @@ export function configure({ printError: printer, onSignal: handler } = {}) {
 /**
  * Kill `child` on any exit of this process, and through the watchdog if
  * this process dies without running its hooks. `group`: it leads a process
- * group of its own (spawned with `detached: true`); the whole group is
- * killed, also when the leader exits first.
+ * group of its own (spawned with `detached: true`); while it runs, the
+ * whole group is killed.
  */
 export function guard(child, { group = false } = {}) {
   installHooks();
   const pid = child.pid;
   if (pid === undefined) return child; // never started: its 'error' event says why
-  guarded.set(pid, group);
+  groupOf.set(child, group);
+  if (exited(child)) return child;
+  guarded.set(child, group);
   tell(`${group ? "group" : "pid"} ${pid}`);
+  // In the callback that reaps it (exitCode is already set): forget it here and in the watchdog.
   child.once("exit", () => {
-    if (group) killEntry(pid, true); // what it left behind in its group
-    guarded.delete(pid);
+    guarded.delete(child);
     tell(`unpid ${pid}`);
   });
   return child;
 }
 
-/** Removes `path` (a file or a directory, recursively) on any exit of this process, as for a child. */
+/**
+ * Removes `path` (a file or a directory, recursively) on any exit of this
+ * process, as for a child. Throws unless temp-paths.mjs allows the path, so
+ * a mistake shows at once rather than as a path the watchdog ignores.
+ */
 export function guardPath(path) {
+  const problem = tempPathProblem(path);
+  if (problem) throw new Error(`guardPath(${JSON.stringify(path)}): ${problem}`);
   installHooks();
   dirs.add(path);
   tell(`dir ${path}`);
   return path;
 }
 
-/** Stops `child` now: `signal` to it (to its group when guarded as one). */
+/** Stops `child` now, if it is still running: `signal` to it (to its group when guarded as one). */
 export function killTree(child, signal = "SIGKILL") {
-  if (child.pid === undefined) return;
-  killEntry(child.pid, guarded.get(child.pid) ?? false, signal);
+  signalChild(child, groupOf.get(child) ?? false, signal);
 }
-
-export const exited = (child) => child.exitCode !== null || child.signalCode !== null;
 
 /** Resolves with `{ code, signal }` once `child` has exited, or null after `ms`. */
 export function waitExit(child, ms) {
@@ -148,8 +175,7 @@ export function waitExit(child, ms) {
 
 /** Sends `signal` to `child` alone, then SIGKILL to its group if it has not exited after `graceMs`. */
 export async function stopChild(child, signal = "SIGTERM", graceMs = 15_000) {
-  if (exited(child)) return;
-  child.kill(signal);
+  if (!signalChild(child, false, signal)) return;
   if (!(await waitExit(child, graceMs))) {
     killTree(child, "SIGKILL");
     await waitExit(child, 5_000);
@@ -162,10 +188,8 @@ export async function stopChild(child, signal = "SIGTERM", graceMs = 15_000) {
  * cleaned up as the header says.
  */
 export function createStack(prefix) {
-  installHooks();
-  const dir = mkdtempSync(join(tmpdir(), prefix));
-  dirs.add(dir);
-  tell(`dir ${dir}`);
+  if (!TEMP_PREFIXES.includes(prefix)) throw new Error(`createStack: ${prefix} is not one of temp-paths.mjs TEMP_PREFIXES`);
+  const dir = guardPath(mkdtempSync(join(TEMP_ROOT, prefix)));
   const logs = new Map();
   return {
     dir,
