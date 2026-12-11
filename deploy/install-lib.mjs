@@ -56,13 +56,22 @@ export function assertTokenTlsMode(mode, where) {
   throw new Error(`${where}: TOKEN_TLS_MODE is not a mode the installer can set up. ${choices}`);
 }
 
-/** The value of TOKEN_TLS_MODE in an .env as Compose reads it; undefined when unset or empty. */
+/**
+ * The value of TOKEN_TLS_MODE in an .env as Compose reads it; undefined when
+ * unset or empty. Compose also takes a line that is indented, starts with
+ * `export ` or has spaces around `=` (parseEnv skips those), and the last
+ * assignment wins.
+ */
 function tokenTlsModeIn(text) {
-  const raw = parseEnv(text).TOKEN_TLS_MODE;
+  let raw;
+  for (const line of text.split(/\r?\n/)) {
+    const m = line.match(/^\s*(?:export\s+)?TOKEN_TLS_MODE\s*=(.*)$/);
+    if (m) raw = (m[1] ?? "").trim();
+  }
   if (raw === undefined) return undefined;
   const quoted = raw.match(/^(['"])(.*)\1$/);
-  const value = quoted ? quoted[2] : raw.replace(/\s+#.*$/, "");
-  return value.trim() === "" ? undefined : value.trim();
+  const value = (quoted ? quoted[2] : raw.replace(/\s+#.*$/, "")).trim();
+  return value === "" ? undefined : value;
 }
 
 /**

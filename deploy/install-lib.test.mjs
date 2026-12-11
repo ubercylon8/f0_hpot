@@ -6,7 +6,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, statSync, symlinkSync, writeFileSync, chmodSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -121,13 +121,21 @@ test("the installer offers only the http and import token TLS modes", () => {
 });
 
 test("an .env holding the removed on_demand mode is refused, whatever its quoting", () => {
-  for (const line of ["TOKEN_TLS_MODE=on_demand", 'TOKEN_TLS_MODE="on_demand"', "TOKEN_TLS_MODE='on_demand'", "TOKEN_TLS_MODE=on_demand # old"]) {
+  // Every form Docker Compose (v5.8) reads as TOKEN_TLS_MODE=on_demand, checked with `docker compose config`.
+  for (const line of [
+    "TOKEN_TLS_MODE=on_demand", 'TOKEN_TLS_MODE="on_demand"', "TOKEN_TLS_MODE='on_demand'", "TOKEN_TLS_MODE=on_demand # old",
+    "export TOKEN_TLS_MODE=on_demand", "export\tTOKEN_TLS_MODE=on_demand", "  TOKEN_TLS_MODE=on_demand", "TOKEN_TLS_MODE = on_demand",
+    "TOKEN_TLS_MODE=http\nexport TOKEN_TLS_MODE=on_demand",
+  ]) {
     const text = `F0_TOKEN_DOMAINS=tokens.example.com\n${line}\n`;
     assert.throws(() => assertEnvTokenTlsMode(text), (e) => e.message.startsWith("deploy/.env: ") && REMOVED_MODE.test(e.message), line);
     assert.throws(() => buildEnv(text, { ...ANSWERS, tlsMode: "http" }, random), REMOVED_MODE, line);
   }
   assert.throws(() => assertEnvTokenTlsMode("TOKEN_TLS_MODE=letsencrypt\n"), /not a mode the installer can set up.*Nothing was written/);
-  for (const ok of [null, "", "TOKEN_TLS_MODE=\n", "TOKEN_TLS_MODE=http\n", "TOKEN_TLS_MODE=import\n", "# TOKEN_TLS_MODE=on_demand\n"]) {
+  for (const ok of [
+    null, "", "TOKEN_TLS_MODE=\n", "TOKEN_TLS_MODE=http\n", "TOKEN_TLS_MODE=import\n", "# TOKEN_TLS_MODE=on_demand\n",
+    "export TOKEN_TLS_MODE=on_demand\nTOKEN_TLS_MODE=import\n", "exportTOKEN_TLS_MODE=on_demand\n", "MY_TOKEN_TLS_MODE=on_demand\n",
+  ]) {
     assert.doesNotThrow(() => assertEnvTokenTlsMode(ok), String(ok));
   }
 });
@@ -142,12 +150,16 @@ test("the installer stops on an on_demand .env before it writes anything", () =>
   for (const f of ["install.mjs", "install-lib.mjs"]) writeFileSync(path.join(dir, f), readFileSync(path.join(DEPLOY, f)));
   const env = "F0_TOKEN_DOMAINS=tokens.example.com\nTOKEN_TLS_MODE=on_demand\n";
   writeFileSync(path.join(dir, ".env"), env);
-  const before = readdirSync(dir).sort();
-  const r = spawnSync(process.execPath, [path.join(dir, "install.mjs")], { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 30_000 });
-  assert.equal(r.status, 1, r.stderr);
-  assert.match(r.stdout, /TOKEN_TLS_MODE=on_demand was removed/);
-  assert.deepEqual(readdirSync(dir).sort(), before);
-  assert.equal(readFileSync(path.join(dir, ".env"), "utf8"), env);
+  try {
+    const before = readdirSync(dir).sort();
+    const r = spawnSync(process.execPath, [path.join(dir, "install.mjs")], { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 30_000 });
+    assert.equal(r.status, 1, r.stderr);
+    assert.match(r.stdout, /TOKEN_TLS_MODE=on_demand was removed/);
+    assert.deepEqual(readdirSync(dir).sort(), before);
+    assert.equal(readFileSync(path.join(dir, ".env"), "utf8"), env);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("no Caddyfile the installer writes asks for on-demand TLS", () => {
@@ -165,38 +177,43 @@ test("Caddy accepts every Caddyfile the installer can write", { skip: needDocker
   assert.ok(CADDY_IMAGE, "the Dockerfile's web stage names a caddy image");
   const template = readFileSync(path.join(DEPLOY, "Caddyfile.template"), "utf8");
   const dir = mkdtempSync(path.join(tmpdir(), "caddy-modes-"));
-  // A throwaway certificate where the import mode's Caddyfile looks for one.
-  const certs = path.join(dir, "certs");
-  mkdirSync(certs);
-  const gen = spawnSync("openssl", [
-    "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "1",
-    "-subj", "/CN=*.tokens.example.com", "-keyout", path.join(certs, "wildcard.key"), "-out", path.join(certs, "wildcard.crt"),
-  ], { encoding: "utf8" });
-  assert.equal(gen.status, 0, gen.stderr);
-  chmodSync(path.join(certs, "wildcard.key"), 0o644);
-  const failures = [];
-  for (const consoleMode of ["private", "public"]) {
-    for (const tlsMode of TOKEN_TLS_MODES) {
-      const name = `${consoleMode}-${tlsMode}`;
-      const file = path.join(dir, `Caddyfile.${name}`);
-      const text = renderCaddyfile(template, {
-        consoleMode,
-        tlsMode,
-        acmeEmail: consoleMode === "public" ? "ops@example.com" : "",
-      });
-      writeFileSync(file, text);
-      const r = spawnSync("docker", [
-        "run", "--rm", "--network", "none", "--name", `f0sec-caddy-${name}-${process.pid}`,
-        "-v", `${file}:/etc/caddy/Caddyfile:ro`, "-v", `${certs}:/certs:ro`,
-        "-e", "CONSOLE_DOMAIN=console.example.com", "-e", "ACME_EMAIL=ops@example.com",
-        "-e", "API_ORIGIN=http://api:8443", "-e", "GATEWAY_ORIGIN=http://gateway:80",
-        "-e", "TOKEN_DOMAIN=tokens.example.com",
-        CADDY_IMAGE, "caddy", "validate", "--config", "/etc/caddy/Caddyfile",
-      ], { encoding: "utf8" });
-      if (r.status !== 0) failures.push(`${name}: ${(r.stderr || r.stdout).trim().split("\n").pop()}`);
+  // The directory holds a throwaway private key: removed whatever the outcome.
+  try {
+    // A throwaway certificate where the import mode's Caddyfile looks for one.
+    const certs = path.join(dir, "certs");
+    mkdirSync(certs);
+    const gen = spawnSync("openssl", [
+      "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "1",
+      "-subj", "/CN=*.tokens.example.com", "-keyout", path.join(certs, "wildcard.key"), "-out", path.join(certs, "wildcard.crt"),
+    ], { encoding: "utf8" });
+    assert.equal(gen.status, 0, gen.stderr);
+    chmodSync(path.join(certs, "wildcard.key"), 0o644);
+    const failures = [];
+    for (const consoleMode of ["private", "public"]) {
+      for (const tlsMode of TOKEN_TLS_MODES) {
+        const name = `${consoleMode}-${tlsMode}`;
+        const file = path.join(dir, `Caddyfile.${name}`);
+        const text = renderCaddyfile(template, {
+          consoleMode,
+          tlsMode,
+          acmeEmail: consoleMode === "public" ? "ops@example.com" : "",
+        });
+        writeFileSync(file, text);
+        const r = spawnSync("docker", [
+          "run", "--rm", "--network", "none", "--name", `f0sec-caddy-${name}-${process.pid}`,
+          "-v", `${file}:/etc/caddy/Caddyfile:ro`, "-v", `${certs}:/certs:ro`,
+          "-e", "CONSOLE_DOMAIN=console.example.com", "-e", "ACME_EMAIL=ops@example.com",
+          "-e", "API_ORIGIN=http://api:8443", "-e", "GATEWAY_ORIGIN=http://gateway:80",
+          "-e", "TOKEN_DOMAIN=tokens.example.com",
+          CADDY_IMAGE, "caddy", "validate", "--config", "/etc/caddy/Caddyfile",
+        ], { encoding: "utf8" });
+        if (r.status !== 0) failures.push(`${name}: ${(r.stderr || r.stdout).trim().split("\n").pop()}`);
+      }
     }
+    assert.deepEqual(failures, []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
-  assert.deepEqual(failures, []);
 });
 
 test("the master key reaches the api service and not the gateway", { skip: needDocker }, () => {
