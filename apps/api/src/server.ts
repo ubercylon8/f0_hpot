@@ -27,12 +27,21 @@ import { envAdminLastUsedAt } from "./principal.js";
 import { initSealing } from "./sealing.js";
 import { SEALED_COLUMNS, sealAllPlaintext, scrubIfPending, scrubPending } from "./sealed-columns.js";
 import { createGeoLookup } from "./geoip.js";
+import { closeDatabase, installShutdown } from "./shutdown.js";
 import {
   AGENT_INCIDENT_LIMIT,
   DEFAULT_LIMIT,
   incidentPrincipal,
   parseTrustedProxies,
 } from "./rate-limit.js";
+
+/** Set on every API response; see buildServer. */
+const SECURITY_HEADERS = {
+  "x-content-type-options": "nosniff",
+  "x-frame-options": "DENY",
+  "referrer-policy": "no-referrer",
+  "cache-control": "no-store",
+} as const;
 
 /** A positive integer from the environment, or `fallback` for anything else. */
 function positiveIntEnv(name: string, fallback: number): number {
@@ -82,6 +91,21 @@ export function buildServer(
   // Before the rate-limit and auth hooks (added in app.after below), so
   // every request, refused or not, has request.audit when its row is written.
   registerAudit(app, db, now);
+  // Security headers on every response (spec §4.9). The onSend hook sets
+  // them on every reply that goes through Fastify's reply (handlers, the 404
+  // handler, validation and body-limit errors, the rate limiter's 429,
+  // errors thrown by hooks), overriding a handler's own cache-control. The
+  // request listener sets them first on the raw response, for the replies
+  // Fastify writes without its hooks: a malformed URL (400), an over-long
+  // path parameter (414) and the 503 for a request arriving on a kept-alive
+  // connection while the server is closing.
+  app.server.prependListener("request", (_req, res) => {
+    for (const [name, value] of Object.entries(SECURITY_HEADERS)) res.setHeader(name, value);
+  });
+  app.addHook("onSend", async (_request, reply, payload) => {
+    reply.headers(SECURITY_HEADERS);
+    return payload;
+  });
   app.register(sensible);
   // Generous global ceiling; sensitive public endpoints tighten it per-route.
   // Incident ingest is limited per authenticated principal (rate-limit.ts).
@@ -204,12 +228,21 @@ export function buildServer(
  * Listen, then start the delivery worker. listen() runs the onReady hooks
  * first (sealing and the scrub), so no delivery goes out before they have
  * finished, and none at all when they fail. Rejects with listen()'s error.
+ *
+ * When `opts.stopping()` is true once listen() resolves (a shutdown signal
+ * arrived during start-up), the worker is not started: the server is
+ * closed again and the promise rejects.
  */
 export async function startServer(
   built: Pick<ReturnType<typeof buildServer>, "app" | "worker">,
   at: { port: number; host: string },
+  opts: { stopping?: () => boolean } = {},
 ): Promise<string> {
   const address = await built.app.listen(at);
+  if (opts.stopping?.()) {
+    await built.app.close();
+    throw new Error("shut down during start-up");
+  }
   built.worker.start();
   return address;
 }
@@ -225,12 +258,18 @@ if (process.argv[1] && import.meta.url.endsWith(process.argv[1].split("/").pop()
     }
     throw err;
   }
-  const { app } = built;
+  const { app, db } = built;
+  // Before listen(): start-up (sealing, compaction) can take a while, and
+  // a container's PID 1 ignores SIGTERM until a handler exists.
+  const stop = installShutdown({ app, db });
   const port = Number(process.env.F0_API_PORT ?? 8443);
-  startServer(built, { port, host: "0.0.0.0" })
+  startServer(built, { port, host: "0.0.0.0" }, { stopping: () => stop.stopping })
     .then((addr) => app.log.info(`f0_deception API listening on ${addr}`))
     .catch((err) => {
+      // A failure caused by a shutdown under way is the shutdown's to end.
+      if (stop.stopping) return;
       app.log.error(err);
+      closeDatabase(db, app.log);
       process.exit(1);
     });
 }
