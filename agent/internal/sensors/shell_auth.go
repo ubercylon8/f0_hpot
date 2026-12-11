@@ -75,7 +75,7 @@ func (e *shellEnv) su(args []string, x *shellIO) int {
 	fmt.Fprint(x.err, "Password: ")
 	pw, err := x.in.ReadLine("", true)
 	if err == nil {
-		e.reportPassword(x, pw)
+		e.reportSecret(x, pw, false) // su reads the terminal, never a pipe
 	}
 	e.wait(shellSudoDelay)
 	fmt.Fprint(x.err, "su: Authentication failure\n")

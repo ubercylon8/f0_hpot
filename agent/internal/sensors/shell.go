@@ -62,11 +62,6 @@ const (
 	// script before it is split: its bytes, then its lines.
 	shellMaxScript      = 64 << 10
 	shellMaxScriptLines = 256
-	// shellMaxSecrets is how many captured passwords a session masks.
-	shellMaxSecrets = 32
-	// shellMinSecret is the shortest captured password masked in the
-	// commands reported: a shorter one would mask ordinary text.
-	shellMinSecret = 4
 	// shellMask replaces a captured password in a reported command.
 	shellMask = "********"
 )
@@ -355,6 +350,10 @@ type shellEvent struct {
 	// raw is the command as typed: Detail's command is made from it,
 	// masked and cut, when the event is reported.
 	raw string
+	// onLine is set on a password read from the command line itself (a
+	// pipe, a here-string or a here-document): that line is masked.
+	onLine bool
+	secret string // the password whole, as the line holds it
 }
 
 // shellBudget is what a session may still write, its output and its
@@ -416,7 +415,7 @@ type shellSession struct {
 	sudoReports int
 	pending     *shellEvent  // the command being run, until it is reported
 	queue       []shellEvent // the line's reports, sent when it ends
-	secrets     []string     // the passwords captured, masked in the commands reported
+	secrets     []string     // the passwords the line delivered and reported: masked in its commands
 	// more reads the next line of a here-document: the script's, or the
 	// input's after a "> " prompt.
 	more func(prompt string) (string, error)
@@ -561,24 +560,30 @@ func (s *shellSession) runLine(line string) (status int, ran, end bool) {
 		}
 	}
 	status = e.status
-	if !s.readHeredocs(line) {
-		e.status = 130
-		return 130, false, false
-	}
+	// The here-documents' bodies are read first, as bash does; each is
+	// reported with the command that opened it. A line whose reading was
+	// interrupted (Ctrl-C), or whose client went away, is reported and
+	// not run.
+	complete := s.readHeredocs(line)
+	bodies := slices.Clone(e.heredocs)
 	e.discard = false
 	for _, item := range splitCommandList(line) {
-		if e.gone() || e.discard {
-			return status, ran, true
+		raw := item.text
+		for range shellHeredocs(item.text) {
+			if len(bodies) > 0 {
+				raw += "\n" + bodies[0].body + bodies[0].delim
+				bodies = bodies[1:]
+			}
 		}
 		s.seq++
 		ev := s.event("command", map[string]interface{}{
 			"seq": s.seq,
 			"pty": e.PTY,
 		})
-		ev.raw = item.text
+		ev.raw = raw
 		s.pending = &ev
-		e.command = item.text
-		if !(item.op == "&&" && status != 0 || item.op == "||" && status == 0) {
+		e.command = raw
+		if complete && !e.gone() && !e.discard && !(item.op == "&&" && status != 0 || item.op == "||" && status == 0) {
 			e.hasRead = false
 			status = s.runPipeline(item.text, nil, false, s.out, s.errw)
 			e.status, ran = status, true
@@ -596,6 +601,13 @@ func (s *shellSession) runLine(line string) (status int, ran, end bool) {
 		if e.exitReq {
 			return e.exitStatus, true, true
 		}
+	}
+	switch {
+	case !complete:
+		e.status = 130
+		return 130, false, false
+	case e.gone():
+		return status, ran, true
 	}
 	return status, ran, false
 }
@@ -621,16 +633,19 @@ func (s *shellSession) flush() {
 // They are queued until the line ends (flushLine).
 func (s *shellSession) report(ev shellEvent) {
 	if ev.Event == "sudo_password" {
-		if pw, _ := ev.Detail["password"].(string); len(pw) >= shellMinSecret && len(s.secrets) < shellMaxSecrets && !slices.Contains(s.secrets, pw) {
-			s.secrets = append(s.secrets, pw)
-			// Longest first: a password that holds another is masked whole.
-			sort.SliceStable(s.secrets, func(i, j int) bool { return len(s.secrets[i]) > len(s.secrets[j]) })
-		}
 		s.flush()
 		if s.sudoReports >= shellMaxSudoReports {
 			return
 		}
 		s.sudoReports++
+		// A password the line itself delivered is masked in that line's
+		// commands, and only there: in another line the same text is
+		// evidence. One read at a prompt is on no line.
+		if pw := ev.secret; ev.onLine && pw != "" && !slices.Contains(s.secrets, pw) {
+			s.secrets = append(s.secrets, pw)
+			// Longest first: a password that holds another is masked whole.
+			sort.SliceStable(s.secrets, func(i, j int) bool { return len(s.secrets[i]) > len(s.secrets[j]) })
+		}
 		for k, v := range s.event("", map[string]interface{}{}).Detail {
 			ev.Detail[k] = v
 		}
@@ -646,20 +661,26 @@ func (s *shellSession) report(ev shellEvent) {
 	}
 }
 
-// flushLine sends the line's reports, each command with every password
-// captured in the session masked, then cut to shellMaxLine bytes.
+// flushLine sends the line's reports, each command with the passwords the
+// line delivered masked (and masked: true when that changed it), then cut
+// to shellMaxLine bytes.
 func (s *shellSession) flushLine() {
 	s.flush()
 	for _, ev := range s.queue {
 		if ev.raw != "" || ev.Event == "command" {
-			ev.Detail["command"] = reportText(s.mask(ev.raw), shellMaxLine)
+			text := s.mask(ev.raw)
+			if text != ev.raw {
+				ev.Detail["masked"] = true
+			}
+			ev.Detail["command"] = reportText(text, shellMaxLine)
 		}
 		s.emit(ev)
 	}
 	s.queue = s.queue[:0]
+	s.secrets = s.secrets[:0]
 }
 
-// mask is text with each password captured in the session replaced.
+// mask is text with each password the line delivered replaced.
 func (s *shellSession) mask(text string) string {
 	for _, pw := range s.secrets {
 		text = strings.ReplaceAll(text, pw, shellMask)
@@ -679,8 +700,12 @@ type shellHeredocBody struct {
 	delim, body string
 }
 
-// shellMaxHeredocs bounds the here-documents of one line.
-const shellMaxHeredocs = 8
+// shellMaxHeredocs bounds the here-documents of one line, and
+// shellMaxHeredocLines the lines of their bodies together.
+const (
+	shellMaxHeredocs     = 8
+	shellMaxHeredocLines = 64
+)
 
 // shellHeredocs answers the here-documents line opens (<<word, <<-word;
 // not <<<), in order: outside quotes and comments.
@@ -729,16 +754,24 @@ func shellHeredocs(line string) []shellHeredoc {
 
 // readHeredocs reads the bodies of the here-documents line opens, as bash
 // does before it runs the line: from the script's next lines, or after a
-// "> " prompt. A body keeps at most shellMaxPipe bytes. It answers false
-// when the reading was interrupted (Ctrl-C): the line does not run.
+// "> " prompt. The line's bodies keep at most shellMaxHeredocLines lines
+// and shellMaxPipe bytes together; past either the reading stops, and the
+// lines that follow are read as commands. It answers false when the
+// reading was interrupted (Ctrl-C) or the client went away: the line is
+// reported with what was read, and does not run.
 func (s *shellSession) readHeredocs(line string) bool {
 	e := s.env
 	e.heredocs = e.heredocs[:0]
+	lines, size := 0, 0
 	for _, d := range shellHeredocs(line) {
 		var body strings.Builder
 		for {
+			if lines >= shellMaxHeredocLines || size >= shellMaxPipe {
+				break
+			}
 			l, err := s.more("> ")
-			if errors.Is(err, errShellInterrupt) {
+			if errors.Is(err, errShellInterrupt) || e.gone() {
+				e.heredocs = append(e.heredocs, shellHeredocBody{d.delim, body.String()})
 				return false
 			}
 			if err != nil {
@@ -752,10 +785,11 @@ func (s *shellSession) readHeredocs(line string) bool {
 			if l == d.delim {
 				break
 			}
-			if body.Len()+len(l)+1 <= shellMaxPipe {
-				body.WriteString(l)
-				body.WriteByte('\n')
-			}
+			lines++
+			l = truncateUTF8(l, shellMaxPipe-size-1)
+			size += len(l) + 1
+			body.WriteString(l)
+			body.WriteByte('\n')
 		}
 		e.heredocs = append(e.heredocs, shellHeredocBody{d.delim, body.String()})
 	}

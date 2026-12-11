@@ -1080,7 +1080,7 @@ func (e *shellEnv) askSudo(in shellLineSource, x *shellIO, prompt string, piped 
 			}
 			return 1
 		}
-		e.reportPassword(x, pw)
+		e.reportSecret(x, pw, piped)
 		e.wait(shellSudoDelay)
 		if try < shellMaxSudoTries-1 {
 			fmt.Fprint(w, "Sorry, try again.\n")
@@ -1091,9 +1091,14 @@ func (e *shellEnv) askSudo(in shellLineSource, x *shellIO, prompt string, piped 
 }
 
 // reportPassword reports a password typed or piped to sudo, su, passwd or
-// chpasswd.
-func (e *shellEnv) reportPassword(x *shellIO, pw string) {
+// chpasswd. One that came through a pipe, a here-string or a
+// here-document is on the command line: the line is masked when reported.
+func (e *shellEnv) reportPassword(x *shellIO, pw string) { e.reportSecret(x, pw, x.piped) }
+
+// reportSecret reports pw, read from the command line (onLine) or at a
+// prompt.
+func (e *shellEnv) reportSecret(x *shellIO, pw string, onLine bool) {
 	x.emit(shellEvent{Event: "sudo_password", Detail: map[string]interface{}{
 		"password": truncateUTF8(pw, shellMaxPassword),
-	}, raw: e.command})
+	}, raw: e.command, onLine: onLine, secret: pw})
 }
