@@ -4,12 +4,18 @@ const LEGACY_KEY_STORAGE = "f0_api_key";
 
 export type { DashboardStats } from "@f0/deception-shared";
 import type {
+  AccessKeyCreateInput,
+  AccessKeyRow,
   AlertChannelFilter,
+  AuditPage,
+  AuditQuery,
   ChannelHealth,
   DashboardStats,
   DeliveryStatus,
   MeResponse,
   PipelineStatus,
+  RetentionStatus,
+  SecretsAtRest,
 } from "@f0/deception-shared";
 
 /**
@@ -195,12 +201,10 @@ export interface ChannelPatch {
   throttle?: boolean;
 }
 
-export interface AuthKeyRow {
-  id: string;
-  label: string;
-  createdAt: string;
-  lastUsedAt: string | null;
-}
+export type AuthKeyRow = AccessKeyRow;
+
+/** POST /auth/keys: the row's fields plus the key itself, returned this once. */
+export type CreatedAuthKey = Pick<AccessKeyRow, "id" | "label" | "role" | "expiresAt"> & { key: string };
 
 export interface Capabilities {
   buildReleases: boolean;
@@ -210,14 +214,28 @@ export interface Capabilities {
   reasons: Record<string, string>;
 }
 
+/**
+ * GET /status. The security posture (the optional fields) is sent only to
+ * a principal that may manage keys (an admin); every other field goes to
+ * every role.
+ */
 export interface ServerStatus {
   geoipEnabled: boolean;
-  authOpenMode: boolean;
   enrollmentConfigured: boolean;
   alertThrottlePerMinute: number;
   /** Host-dependent actions; absent on older APIs, so treat as available. */
   capabilities?: Capabilities;
   pipeline: PipelineStatus;
+  /** The retention settings in effect, fixed at the API's start. */
+  retention: RetentionStatus;
+  /** Admins only: no credential is configured and the console is open to anyone. */
+  authOpenMode?: boolean;
+  /** Admins only: whether stored secrets are sealed with F0_MASTER_KEY. */
+  secretsAtRest?: SecretsAtRest;
+  /** Admins only: when F0_ADMIN_TOKEN last authenticated a request; null if never. */
+  envAdminLastUsedAt?: string | null;
+  /** Admins only: old plaintext copies are still to be removed from the database file. */
+  secretsScrubPending?: boolean;
 }
 
 export interface ReleaseKeyRow {
@@ -299,15 +317,30 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 /**
  * Exchange an access key for a session: the API sets the HttpOnly session
  * cookie and answers 204. The key is sent once, in the body, and kept
- * nowhere. Throws when the key is refused.
+ * nowhere. Throws when the sign-in fails, with a message that tells a
+ * wrong key from too many attempts and from a server that could not be
+ * reached.
  */
 export async function login(key: string): Promise<void> {
-  const res = await fetch(`${BASE}/auth/login`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ key }),
-  });
-  if (!res.ok) throw new Error(`${res.status}: invalid key`);
+  let res: Response;
+  try {
+    res = await fetch(`${BASE}/auth/login`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ key }),
+    });
+  } catch {
+    throw new Error("The server could not be reached. Check the connection and try again.");
+  }
+  if (res.ok) return;
+  if (res.status === 401 || res.status === 400) throw new Error("Invalid key");
+  if (res.status === 429) {
+    throw new Error("Too many sign-in attempts from this address. Wait a minute and try again.");
+  }
+  if (res.status >= 500) {
+    throw new Error(`The server could not be reached (HTTP ${res.status}). Try again later.`);
+  }
+  throw new Error(`Sign-in refused (HTTP ${res.status})`);
 }
 
 /** End the session: the API deletes it and clears the cookie. */
@@ -480,12 +513,16 @@ export const api = {
     request(`/alert-channels/${id}`, { method: "DELETE" }),
   getStatus: () => request<ServerStatus>("/status"),
   listAuthKeys: () => request<AuthKeyRow[]>("/auth/keys"),
-  // Every key the console creates is an admin key until the access-keys
-  // page gets a role picker.
-  createAuthKey: (label: string) =>
-    request<{ id: string; key: string; label: string }>("/auth/keys", {
-      method: "POST",
-      body: JSON.stringify({ label, role: "admin" }),
-    }),
+  createAuthKey: (input: AccessKeyCreateInput) =>
+    request<CreatedAuthKey>("/auth/keys", { method: "POST", body: JSON.stringify(input) }),
   deleteAuthKey: (id: string) => request(`/auth/keys/${id}`, { method: "DELETE" }),
+  /** One page of the audit log, newest first; `nextBefore` asks for the next. */
+  listAudit: (query: Partial<AuditQuery> = {}) => {
+    const qs = new URLSearchParams(
+      Object.entries(query)
+        .filter((kv) => kv[1] !== undefined && kv[1] !== "")
+        .map(([k, v]) => [k, String(v)]),
+    ).toString();
+    return request<AuditPage>(`/audit${qs ? `?${qs}` : ""}`);
+  },
 };

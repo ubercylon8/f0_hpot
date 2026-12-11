@@ -13,7 +13,8 @@ import { TokensPage } from "@/pages/tokens";
 import { IncidentsPage } from "@/pages/incidents";
 import { AgentsPage } from "@/pages/agents";
 import { ChannelsPage } from "@/pages/channels";
-import { SettingsPage } from "@/pages/settings";
+import { NewKeyRevealProvider, SettingsPage } from "@/pages/settings";
+import { AuditPage } from "@/pages/audit";
 
 /** Who is signed in: null when no one is (401), or the error that stopped the check. */
 type Boot = { state: "loading" } | { state: "ready"; me: MeResponse | null } | { state: "error"; message: string };
@@ -62,11 +63,24 @@ export default function App() {
     return () => setUnauthorizedHandler(null);
   }, [check, setMe]);
 
-  // The toaster sits outside every state, so an error stays visible
-  // whichever of them the app is in or moves to.
+  // A first key signed the console in: read who that is, without passing
+  // through the loading state (the page behind the key dialog stays).
+  const onKeySignedIn = useCallback(() => {
+    currentPrincipal()
+      .then(setMe)
+      .catch((err: unknown) =>
+        setBoot({ state: "error", message: err instanceof Error ? err.message : String(err) }),
+      );
+  }, [setMe]);
+
+  // The toaster and the new-key dialog sit outside every state, so an error
+  // or a key shown once stays visible whichever of them the app is in or
+  // moves to.
   return (
     <>
-      <Console boot={boot} setMe={setMe} retry={() => check(currentPrincipal)} />
+      <NewKeyRevealProvider onSignedIn={onKeySignedIn}>
+        <Console boot={boot} setMe={setMe} retry={() => check(currentPrincipal)} />
+      </NewKeyRevealProvider>
       <Toaster />
     </>
   );
@@ -107,6 +121,7 @@ function Console({
               <Route path="incidents" element={<IncidentsPage />} />
               <Route path="agents" element={<AgentsPage />} />
               <Route path="channels" element={<ChannelsPage />} />
+              <Route path="audit" element={<AuditPage />} />
               <Route path="settings" element={<SettingsPage />} />
               <Route path="*" element={<Navigate to="/" replace />} />
             </Route>

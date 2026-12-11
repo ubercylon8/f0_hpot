@@ -117,6 +117,23 @@ export const auditPageSchema = z.object({
 export type AuditPage = z.infer<typeof auditPageSchema>;
 
 /**
+ * The query of GET /api/v1/audit. `before` pages by id (rows older than
+ * it); `since` and `until` are inclusive; `actor` equals the actor's id or
+ * its label.
+ */
+export const auditQuerySchema = z.object({
+  before: z.coerce.number().int().min(1).optional(),
+  limit: z.coerce.number().int().min(1).max(200).default(50),
+  action: auditActionSchema.optional(),
+  actor: z.string().min(1).max(256).optional(),
+  outcome: auditOutcomeSchema.optional(),
+  since: z.string().datetime({ offset: true }).optional(),
+  until: z.string().datetime({ offset: true }).optional(),
+});
+/** The query as the API reads it, `limit` defaulted. */
+export type AuditQuery = z.infer<typeof auditQuerySchema>;
+
+/**
  * The event-detail keys that hold a captured credential: `password` from the
  * SSH sensor, `hashcat` from the SMB, SMB1 and RDP sensors (SMB1 legacy
  * password bytes travel inside that line). `http_login` sends `password_len` only.

@@ -10,6 +10,7 @@ import {
   CAPTURED_CREDENTIAL_FIELDS,
   accessKeyCreateInputSchema,
   auditActionSchema,
+  auditQuerySchema,
   heartbeatSensorsSchema,
   systemAlertCodeSchema,
   type Role,
@@ -54,5 +55,20 @@ describe("vocabulary", () => {
   it("knows the five agent alert codes", () => {
     for (const c of ["agent_silent", "agent_recovered", "sensor_failed", "agent_report_refused", "agent_enroll_refused"])
       expect(systemAlertCodeSchema.safeParse(c).success).toBe(true);
+  });
+});
+
+describe("audit query", () => {
+  it("reads query-string values, defaults the limit and caps it at 200", () => {
+    expect(auditQuerySchema.parse({})).toEqual({ limit: 50 });
+    expect(auditQuerySchema.parse({ before: "12", limit: "200", action: "token.create", outcome: "denied" })).toEqual({
+      before: 12,
+      limit: 200,
+      action: "token.create",
+      outcome: "denied",
+    });
+    for (const bad of [{ limit: "201" }, { limit: "0" }, { before: "0" }, { action: "nope" }, { actor: "" }, { since: "yesterday" }])
+      expect(auditQuerySchema.safeParse(bad).success).toBe(false);
+    expect(auditQuerySchema.safeParse({ since: "2026-12-11T09:00:00+01:00" }).success).toBe(true);
   });
 });

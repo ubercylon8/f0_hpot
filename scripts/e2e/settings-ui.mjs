@@ -1,12 +1,14 @@
 /**
  * f0_hpot e2e: systematic UI test of the Settings section.
  *
- * Part A (demo API, authenticated): server status card, API-key list
- * (last-used), create key (show-once flow), revoke.
+ * Part A (demo API, authenticated, in plaintext mode: no F0_MASTER_KEY):
+ * server status card, the access-key list (last use), an analyst key with
+ * an expiry (shown once, signs in, revoked, no longer signs in), the
+ * Security card, and the standing plaintext banner (admin yes, viewer no).
  *
- * Part B (fresh keyless API on :18444 + vite on :5174): open-mode warning
- * banner, create first key → open mode closes → login gate → log in with
- * the new key → banner gone.
+ * Part B (fresh keyless API on :18444 + vite on :5174): open-mode banner,
+ * the first key closes open mode and signs the console in with it; then,
+ * open mode again, a first key whose sign-in fails stays on screen.
  *
  *   F0_E2E_KEY=f0k_... node scripts/e2e/settings-ui.mjs
  */
@@ -17,10 +19,13 @@ import { fileURLToPath } from "node:url";
 import {
   CONSOLE,
   apiJson,
+  createKey,
   launchBrowser,
   loginPage,
   makeReporter,
   requireKey,
+  settle,
+  signedInContext,
   waitForRateBudget,
 } from "./lib.mjs";
 
@@ -39,8 +44,8 @@ async function check(name, fn) {
 }
 
 function card(page, title) {
-  // Scope by the card's heading, not free text — the open-mode banner
-  // also contains the words "API key".
+  // Scope by the card's heading, not free text — the banners also
+  // mention keys and open mode.
   return page
     .locator("div.rounded-lg.border", {
       has: page.getByRole("heading", { name: title, exact: true }),
@@ -48,7 +53,56 @@ function card(page, title) {
     .first();
 }
 
+/** The row of the access-key table whose label (first) cell is `label`. */
+function keyRow(page, label) {
+  return card(page, "Access keys")
+    .locator("tbody tr")
+    .filter({ has: page.locator("td:first-child").getByText(label, { exact: true }) });
+}
+
+/** "<n> days", or "kept indefinitely" for 0, as the Security card writes a retention setting. */
+const retentionText = (days) => (days === 0 ? "kept indefinitely" : `${days} day${days === 1 ? "" : "s"}`);
+
+/**
+ * Opens the create dialog, fills it and submits; returns the key the
+ * show-once dialog reveals. `role` null leaves the picker as it is.
+ */
+async function createThroughDialog(page, { label, role, days }) {
+  await page.getByRole("button", { name: "create key", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "New access key" });
+  await dialog.getByLabel("Label").fill(label);
+  if (role) {
+    await dialog.getByRole("combobox", { name: "Role" }).click();
+    await page.getByRole("option", { name: role, exact: true }).click();
+  }
+  if (days !== undefined) await dialog.getByLabel("Expires in (days)").fill(String(days));
+  await dialog.getByRole("button", { name: "Create", exact: true }).click();
+  const reveal = page.getByRole("dialog", { name: "Copy your new access key" });
+  await reveal.getByText("never be shown again").waitFor();
+  const key = await reveal.getByLabel("new access key", { exact: true }).inputValue();
+  if (!key.startsWith("f0k_")) throw new Error(`no key in the show-once dialog (${key.slice(0, 4)}…)`);
+  return { reveal, key };
+}
+
+/** Where the page could have kept a value: storage, URL, title. */
+async function pageHolds(page, value) {
+  return page.evaluate((v) => {
+    const places = [];
+    for (const [name, s] of [["localStorage", localStorage], ["sessionStorage", sessionStorage]]) {
+      for (let i = 0; i < s.length; i++) {
+        const k = s.key(i);
+        if (k !== null && `${k}=${s.getItem(k) ?? ""}`.includes(v)) places.push(name);
+      }
+    }
+    if (location.href.includes(v)) places.push("URL");
+    if (document.title.includes(v)) places.push("title");
+    return places;
+  }, value);
+}
+
 // ---------------------------------------------------------------- Part A
+const status = await apiJson("/api/v1/status");
+const viewer = await createKey("viewer", `e2e-settings-viewer-${RUN}`);
 const browser = await launchBrowser();
 const page = await loginPage(browser);
 try {
@@ -56,61 +110,157 @@ try {
   await page.waitForSelector("text=Access control and server configuration");
 
   await check("server status card shows geoip/enrollment/throttle state", async () => {
-    const serverStatus = await apiJson("/api/v1/status");
-    const status = card(page, "Server status");
-    await status.locator("text=GeoIP enrichment").waitFor();
+    const serverStatus = card(page, "Server status");
+    await serverStatus.locator("text=GeoIP enrichment").waitFor();
     // badge mirrors the live F0_GEOIP_DB state
-    await status.locator(`text=${serverStatus.geoipEnabled ? "enabled" : "disabled"}`).first().waitFor();
-    await status.locator("text=Agent enrollment").waitFor();
-    await status.locator("text=configured").waitFor();
-    await status.locator("text=Alert throttle").waitFor();
-    await status.locator("text=/min per token+IP").waitFor();
+    await serverStatus.locator(`text=${status.geoipEnabled ? "enabled" : "disabled"}`).first().waitFor();
+    await serverStatus.locator("text=Agent enrollment").waitFor();
+    await serverStatus.locator("text=configured").waitFor();
+    await serverStatus.locator("text=Alert throttle").waitFor();
+    await serverStatus.locator("text=/min per token+IP").waitFor();
   });
 
   await check("open-mode banner is hidden while auth is enforced", async () => {
-    if ((await page.locator("text=open mode").count()) !== 0) {
-      throw new Error("banner visible despite closed auth");
-    }
+    await card(page, "Security").waitFor();
+    const n = await page.getByTestId("banner-open-mode").count();
+    if (n !== 0) throw new Error("banner visible despite closed auth");
   });
 
-  await check("API key list shows the current key with a last-used time", async () => {
-    const keys = card(page, "API keys");
-    await keys.locator("text=demo-console").waitFor();
-    // Scope to the demo-console row: any other never-used key in the list
-    // (debris from an earlier run) would otherwise fail this assertion.
-    const demoRow = keys.locator("div", { hasText: "demo-console" }).last();
-    if ((await demoRow.locator("text=never").count()) !== 0) {
+  await check("access key list shows the current key with role and a last-used time", async () => {
+    const row = keyRow(page, "demo-console");
+    await row.waitFor();
+    await row.getByText("admin", { exact: true }).waitFor();
+    const lastUsed = (await row.getByTestId("key-last-used").textContent())?.trim();
+    if (!lastUsed || lastUsed === "never") {
       throw new Error("demo key shows never-used despite driving the console");
     }
   });
 
-  await check("create key: show-once box, copy button, done, row appears", async () => {
-    const keys = card(page, "API keys");
-    await keys.getByPlaceholder("key label (e.g. laptop, ci-runner)").fill(`e2e-${RUN}`);
-    await keys.getByRole("button", { name: "create key" }).click();
-    await page.waitForSelector("text=never be shown again");
-    const code = keys.locator("code", { hasText: "f0k_" });
-    await code.waitFor();
-    await keys.getByTitle("copy new API key").waitFor();
-    await keys.getByRole("button", { name: "done" }).click();
-    await page.waitForTimeout(400);
-    await keys.locator(`text=e2e-${RUN}`).waitFor();
+  const label = `e2e-${RUN}`;
+  let analystKey = "";
+  await check("create an analyst key expiring in 7 days: shown once, row shows analyst and the expiry date", async () => {
+    const before = Date.now();
+    const { reveal, key } = await createThroughDialog(page, { label, role: "analyst", days: 7 });
+    analystKey = key;
+    await reveal.getByRole("button", { name: "copy new access key" }).waitFor();
+    const held = await pageHolds(page, key);
+    if (held.length > 0) throw new Error(`the key is in ${held.join(", ")}`);
+    await reveal.getByRole("button", { name: "Done", exact: true }).click();
+    await settle(page);
+    if ((await page.content()).includes(key)) throw new Error("the key is still in the page after the dialog closed");
+    const row = keyRow(page, label);
+    await row.waitFor();
+    await row.getByText("analyst", { exact: true }).waitFor();
+    const listed = (await apiJson("/api/v1/auth/keys")).find((k) => k.label === label);
+    if (!listed?.expiresAt) throw new Error("the API stored no expiry");
+    const days = (Date.parse(listed.expiresAt) - before) / 86_400_000;
+    if (days < 6.99 || days > 7.01) throw new Error(`expiry ${listed.expiresAt} is not 7 days out`);
+    const shown = await page.evaluate((iso) => new Date(iso).toLocaleDateString(), listed.expiresAt);
+    await row.getByTestId("key-expires").getByText(shown).waitFor();
   });
 
-  await check("revoke removes the key from the list", async () => {
-    const keys = card(page, "API keys");
-    const row = keys.locator("div", { hasText: `e2e-${RUN}` }).last();
-    // Two-step now: revoking the key you are using is a footgun.
+  await check("signing in with the new analyst key works", async () => {
+    if (!analystKey) throw new Error("no key from the previous check");
+    const p = await loginPage(browser, analystKey);
+    try {
+      await p.getByTestId("signed-in-as").getByText("analyst", { exact: true }).waitFor();
+    } finally {
+      await p.context().close();
+    }
+  });
+
+  await check("revoke asks for confirmation and removes the key; it no longer signs in", async () => {
+    const row = keyRow(page, label);
     await row.getByRole("button", { name: "revoke", exact: true }).click();
     await row.getByRole("button", { name: "confirm revoke" }).click();
-    await page.waitForSelector(`text=key "e2e-${RUN}" revoked`);
+    await page.waitForSelector(`text=key "${label}" revoked`);
     await page.waitForTimeout(600);
-    if ((await keys.locator(`text=e2e-${RUN}`).count()) !== 0) {
-      throw new Error("key still listed after revoke");
+    if ((await keyRow(page, label).count()) !== 0) throw new Error("key still listed after revoke");
+    const ctx = await browser.newContext();
+    try {
+      const p = await ctx.newPage();
+      p.setDefaultTimeout(10_000);
+      await p.goto(CONSOLE);
+      await p.getByPlaceholder("access key").fill(analystKey);
+      await p.getByRole("button", { name: "sign in" }).click();
+      await p.getByText("Invalid key").waitFor();
+      if ((await p.getByRole("button", { name: "Sign out" }).count()) !== 0) throw new Error("signed in");
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  await check("the sign-in form tells too many attempts and an unreachable server from a wrong key", async () => {
+    const ctx = await browser.newContext();
+    try {
+      const p = await ctx.newPage();
+      p.setDefaultTimeout(10_000);
+      await p.goto(CONSOLE);
+      // Answered here, not by the API: no real attempt is spent.
+      const cases = [
+        [(route) => route.fulfill({ status: 429, json: { error: "Too Many Requests" } }), "Too many sign-in attempts"],
+        [(route) => route.fulfill({ status: 502, body: "bad gateway" }), "The server could not be reached (HTTP 502)"],
+        [(route) => route.abort("failed"), "The server could not be reached. Check the connection"],
+      ];
+      for (const [answer, text] of cases) {
+        await p.route("**/api/v1/auth/login", answer);
+        await p.getByPlaceholder("access key").fill("not-a-key");
+        await p.getByRole("button", { name: "sign in" }).click();
+        await p.getByText(text).waitFor();
+        if ((await p.getByText("Invalid key").count()) !== 0) throw new Error(`"${text}" also says invalid key`);
+        await p.unroute("**/api/v1/auth/login");
+      }
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  await check("Security card shows the stack's encryption state and the three retention values", async () => {
+    const sec = card(page, "Security");
+    if (status.secretsAtRest === "plaintext") {
+      await sec.getByText("Plaintext", { exact: true }).waitFor();
+      await sec.getByText("openssl rand -base64 32").waitFor();
+      await sec.getByText("F0_MASTER_KEY", { exact: true }).first().waitFor();
+    } else {
+      await sec.getByText("Encrypted", { exact: true }).waitFor();
+    }
+    await sec.getByTestId("open-mode").getByText(status.authOpenMode ? "on" : "off", { exact: true }).waitFor();
+    const r = status.retention;
+    for (const [id, days] of [
+      ["retention-credentials", r.credentialDays],
+      ["retention-incidents", r.incidentDays],
+      ["retention-audit", r.auditDays],
+    ]) {
+      await sec.getByTestId(id).getByText(retentionText(days), { exact: true }).waitFor();
+    }
+  });
+
+  await check("plaintext mode: the standing banner is shown to an admin and not to a viewer", async () => {
+    if (status.secretsAtRest !== "plaintext") {
+      throw new Error("run the demo stack without F0_MASTER_KEY: this check needs plaintext mode");
+    }
+    await page.getByTestId("banner-plaintext").waitFor();
+    const ctx = await signedInContext(browser, viewer.key);
+    try {
+      const v = await ctx.newPage();
+      v.setDefaultTimeout(10_000);
+      // Count only once the page has its data: the viewer's role is known
+      // and the key list has loaded.
+      await v.goto(`${CONSOLE}/settings`);
+      await v.getByTestId("signed-in-as").getByText("viewer", { exact: true }).waitFor();
+      await keyRow(v, "demo-console").waitFor();
+      await v.waitForTimeout(500);
+      for (const id of ["banner-plaintext", "banner-open-mode"]) {
+        if ((await v.getByTestId(id).count()) !== 0) throw new Error(`${id} shown to a viewer`);
+      }
+      if ((await card(v, "Security").count()) !== 0) throw new Error("Security card shown to a viewer");
+    } finally {
+      await ctx.close();
     }
   });
 } finally {
   await browser.close();
+  await apiJson(`/api/v1/auth/keys/${viewer.id}`, { method: "DELETE" }).catch(() => {});
 }
 
 // ---------------------------------------------------------------- Part B
@@ -173,32 +323,74 @@ try {
   const pageB = await (await browserB.newContext()).newPage();
   pageB.setDefaultTimeout(15_000);
   try {
+    const B = `http://localhost:${VITE_B_PORT}`;
     await check("open mode: banner visible and console works without a key", async () => {
-      await pageB.goto(`http://localhost:${VITE_B_PORT}/settings`);
-      await pageB.waitForSelector("text=API is running in open mode");
+      await pageB.goto(`${B}/settings`);
+      await pageB.getByTestId("banner-open-mode").getByText("API is running in open mode").waitFor();
       await card(pageB, "Server status").waitFor();
-      await card(pageB, "API keys").locator("text=No persistent keys").waitFor();
+      await card(pageB, "Access keys").getByText("No access keys").waitFor();
     });
 
-    await check("first key bootstrap: show-once box, no gate, banner clears, session persists", async () => {
-      const keys = card(pageB, "API keys");
-      await keys.getByPlaceholder("key label (e.g. laptop, ci-runner)").fill(`first-${RUN}`);
-      await keys.getByRole("button", { name: "create key" }).click();
-      await pageB.waitForSelector("text=never be shown again");
-      const newKey = await keys.locator("code", { hasText: "f0k_" }).textContent();
-      if (!newKey?.startsWith("f0k_")) throw new Error("no fresh key in the show-once box");
-      // the bootstrap fix: the new key is adopted as the session key —
-      // reloading must NOT bounce to the login gate
+    let firstKey = "";
+    await check("first key: admin only, shown once, signs the console in, banner clears, session persists", async () => {
+      await pageB.getByRole("button", { name: "create key", exact: true }).click();
+      const dialog = pageB.getByRole("dialog", { name: "New access key" });
+      // The first key ends open mode: anything but admin would lock key management out.
+      const role = dialog.getByRole("combobox", { name: "Role" });
+      if (!(await role.isDisabled())) throw new Error("the role of the first key can be changed");
+      await role.getByText("admin", { exact: true }).waitFor();
+      await pageB.keyboard.press("Escape");
+      await settle(pageB);
+      const { reveal, key } = await createThroughDialog(pageB, { label: `first-${RUN}`, role: null });
+      firstKey = key;
+      // Signed in with it behind the dialog, which stays until dismissed.
+      await pageB.getByTestId("signed-in-as").getByText(`first-${RUN}`, { exact: true }).waitFor();
+      await pageB.waitForTimeout(2000);
+      if ((await reveal.getByLabel("new access key", { exact: true }).inputValue()) !== key) throw new Error("the key left the screen");
+      await reveal.getByRole("button", { name: "Done", exact: true }).click();
       await pageB.reload();
       await pageB.waitForSelector("text=Access control and server configuration");
-      if ((await pageB.locator('input[type="password"]').count()) !== 0) {
-        throw new Error("login gate appeared despite bootstrap key adoption");
+      if ((await pageB.getByPlaceholder("access key").count()) !== 0) {
+        throw new Error("sign-in form appeared after the first key signed the console in");
       }
-      if ((await pageB.locator("text=API is running in open mode").count()) !== 0) {
+      if ((await pageB.getByTestId("banner-open-mode").count()) !== 0) {
         throw new Error("banner still visible after first key");
       }
-      // and the session is authenticated with it (list loads the new key)
-      await card(pageB, "API keys").locator(`text=first-${RUN}`).waitFor();
+      await keyRow(pageB, `first-${RUN}`).waitFor();
+    });
+
+    await check("first key whose sign-in fails: the key stays on screen with the failure, then signs in", async () => {
+      if (!firstKey) throw new Error("no key from the previous check");
+      // Back to open mode: remove the only key, with itself.
+      const keys = await (await fetch(`http://127.0.0.1:${API_B_PORT}/api/v1/auth/keys`, {
+        headers: { authorization: `Bearer ${firstKey}` },
+      })).json();
+      for (const k of keys) {
+        await fetch(`http://127.0.0.1:${API_B_PORT}/api/v1/auth/keys/${k.id}`, {
+          method: "DELETE",
+          headers: { authorization: `Bearer ${firstKey}` },
+        });
+      }
+      await pageB.goto(`${B}/settings`);
+      await pageB.getByTestId("banner-open-mode").waitFor();
+      await pageB.route("**/api/v1/auth/login", (route) => route.abort("failed"));
+      try {
+        const { reveal, key } = await createThroughDialog(pageB, { label: `second-${RUN}`, role: null });
+        await reveal.getByText("Signing in with the new key failed").waitFor();
+        // Open mode is over and the console has no session: it is back at
+        // the sign-in form, behind the dialog that still shows the key.
+        await pageB.getByPlaceholder("access key").waitFor({ state: "attached" });
+        await pageB.waitForTimeout(2000);
+        if ((await reveal.getByLabel("new access key", { exact: true }).inputValue()) !== key) throw new Error("the key left the screen");
+        await reveal.getByRole("button", { name: "Done", exact: true }).click();
+        await settle(pageB);
+        await pageB.unroute("**/api/v1/auth/login");
+        await pageB.getByPlaceholder("access key").fill(key);
+        await pageB.getByRole("button", { name: "sign in" }).click();
+        await pageB.getByTestId("signed-in-as").getByText(`second-${RUN}`, { exact: true }).waitFor();
+      } finally {
+        await pageB.unroute("**/api/v1/auth/login").catch(() => {});
+      }
     });
   } finally {
     await browserB.close();

@@ -4,21 +4,9 @@
  */
 import { and, desc, eq, gte, lt, lte, or, type SQL } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
-import { z } from "zod";
-import { auditActionSchema, auditOutcomeSchema, auditPageSchema, type AuditPage } from "@f0/deception-shared";
+import { auditPageSchema, auditQuerySchema, type AuditPage } from "@f0/deception-shared";
 import type { Db } from "../db/index.js";
 import { auditLog } from "../db/schema.js";
-
-const querySchema = z.object({
-  before: z.coerce.number().int().min(1).optional(),
-  limit: z.coerce.number().int().min(1).max(200).default(50),
-  action: auditActionSchema.optional(),
-  /** Equals the actor's id or its label. */
-  actor: z.string().min(1).max(256).optional(),
-  outcome: auditOutcomeSchema.optional(),
-  since: z.string().datetime({ offset: true }).optional(),
-  until: z.string().datetime({ offset: true }).optional(),
-});
 
 /**
  * GET /api/v1/audit: the audit log, newest first, paged by id (`before`).
@@ -27,7 +15,7 @@ const querySchema = z.object({
  */
 export function registerAuditRoutes(app: FastifyInstance, db: Db): void {
   app.get("/api/v1/audit", { config: { permission: "audit:read", audit: "audit.view" } }, async (request, reply) => {
-    const parsed = querySchema.safeParse(request.query);
+    const parsed = auditQuerySchema.safeParse(request.query);
     if (!parsed.success) {
       return reply.badRequest(parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; "));
     }
