@@ -171,6 +171,22 @@ export function buildServer(
     if (closing) reply.header("connection", "close");
     return payload;
   });
+  // A 5xx answer (an error that names a status of 500 or more, or none)
+  // is a fixed body with the request id: the error's own text may be a
+  // database's or a library's and stays in the log, on one error line with
+  // the same id. Anything below 500 is passed on to Fastify's own handler,
+  // so validation errors, the refusals handlers send, the rate limiter's
+  // 429 and its headers, 413 and 404 keep their shape and words.
+  app.setErrorHandler((error: Error & { statusCode?: unknown; status?: unknown }, request, reply) => {
+    const declared = typeof error.statusCode === "number" ? error.statusCode : error.status;
+    const clientError = typeof declared === "number" && declared >= 400 && declared < 500;
+    if (clientError) return reply.send(error);
+    const status = typeof declared === "number" && declared >= 500 && declared <= 599 ? declared : 500;
+    request.log.error({ err: error, reqId: request.id }, "request failed");
+    return reply
+      .code(status)
+      .send({ error: "internal_error", message: "Internal server error", requestId: request.id });
+  });
   app.register(sensible);
   // Generous global ceiling; sensitive public endpoints tighten it per-route.
   // Incident ingest is limited per authenticated principal (rate-limit.ts).
@@ -320,7 +336,8 @@ export function buildServer(
 /**
  * Listen, then start the delivery worker. listen() runs the onReady hooks
  * first (sealing and the scrub), so no delivery goes out before they have
- * finished, and none at all when they fail. Rejects with listen()'s error.
+ * finished, and none at all when they fail. Resolves to the bound address;
+ * rejects with listen()'s error.
  *
  * When `opts.stopping()` is true once listen() resolves (a shutdown signal
  * arrived during start-up), the worker is not started: the server is
@@ -331,13 +348,26 @@ export async function startServer(
   at: { port: number; host: string },
   opts: { stopping?: () => boolean } = {},
 ): Promise<string> {
-  const address = await built.app.listen(at);
+  await built.app.listen(at);
   if (opts.stopping?.()) {
     await built.app.close();
     throw new Error("shut down during start-up");
   }
   built.worker.start();
-  return address;
+  return boundAddress(built.app);
+}
+
+/**
+ * The address the server is bound to, as `http://host:port`. Read from the
+ * socket: what listen() resolves to is an interface's address, and nothing
+ * at all when it is bound to every address on a host with no interface up.
+ */
+function boundAddress(app: FastifyInstance): string {
+  const address = app.server.address();
+  if (address === null) return "an unknown address";
+  if (typeof address === "string") return address;
+  const host = address.family === "IPv6" ? `[${address.address}]` : address.address;
+  return `http://${host}:${address.port}`;
 }
 
 if (process.argv[1] && import.meta.url.endsWith(process.argv[1].split("/").pop()!)) {

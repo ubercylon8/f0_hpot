@@ -69,6 +69,29 @@ function deferred(): { promise: Promise<void>; resolve: () => void } {
   return { promise, resolve };
 }
 
+describe("startServer", () => {
+  it("resolves to the address the server listens on", async () => {
+    const built = build();
+    const address = await startServer(built, { port: 0, host: "127.0.0.1" });
+    const { port } = built.app.server.address() as AddressInfo;
+    expect(address).toBe(`http://127.0.0.1:${port}`);
+  });
+
+  it("names the bound address when Fastify names none", async () => {
+    // Bound to every address on a host with no interface up, Fastify's
+    // listen() has no address to name and resolves to undefined.
+    const built = build();
+    const listen = built.app.listen.bind(built.app);
+    vi.spyOn(built.app, "listen").mockImplementation((async (at: { port: number; host: string }) => {
+      await listen(at);
+      return undefined;
+    }) as unknown as typeof built.app.listen);
+    const address = await startServer(built, { port: 0, host: "127.0.0.1" });
+    const { port } = built.app.server.address() as AddressInfo;
+    expect(address).toBe(`http://127.0.0.1:${port}`);
+  });
+});
+
 describe("installShutdown", () => {
   it("stops the server, checkpoints and closes the database, and exits 0", async () => {
     const built = build();
