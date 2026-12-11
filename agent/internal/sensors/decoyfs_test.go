@@ -5,7 +5,9 @@ package sensors
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"fmt"
 	"log"
 	"strings"
@@ -183,8 +185,8 @@ func TestAMissingModifiedTimeIsStableAndNotNow(t *testing.T) {
 			t.Errorf("%s: %v then %v", first[i].Name, first[i].Modified, again[i].Modified)
 		}
 		m := first[i].Modified
-		if m.After(base) || m.Before(base.AddDate(0, 0, -299)) || m.Truncate(24*time.Hour) != m {
-			t.Errorf("%s: %v is not a whole day in the 300 days up to %v", first[i].Name, m, base)
+		if m.After(base) || !m.After(base.AddDate(0, 0, -300)) {
+			t.Errorf("%s: %v is not in the 300 days up to %v", first[i].Name, m, base)
 		}
 	}
 	if first[0].Modified.Equal(first[1].Modified) {
@@ -235,13 +237,50 @@ func TestSetDecoyEpochMovesTheDefaultTimes(t *testing.T) {
 	if got, want := moved.Sub(epoch), before.Sub(fixed); got != want {
 		t.Errorf("offset from the epoch is %v, was %v from the fixed one", got, want)
 	}
-	if moved.After(epoch) || moved.Before(epoch.AddDate(0, 0, -299)) {
+	if moved.After(epoch) || !moved.After(epoch.AddDate(0, 0, -300)) {
 		t.Errorf("%v is not in the 300 days up to %v", moved, epoch)
 	}
 
 	SetDecoyEpoch(time.Time{})
 	if got := parse().Modified; !got.Equal(before) {
 		t.Errorf("the zero time did not restore the fixed epoch: %v, want %v", got, before)
+	}
+}
+
+func TestDefaultDecoyTimesDifferInTimeOfDay(t *testing.T) {
+	t.Cleanup(func() { SetDecoyEpoch(time.Time{}) })
+	for _, epoch := range []time.Time{
+		time.Date(2025, 6, 1, 0, 0, 0, 0, time.UTC),
+		time.Date(2031, 3, 14, 15, 9, 26, 0, time.UTC),
+	} {
+		SetDecoyEpoch(epoch)
+		seen := map[time.Duration]string{}
+		for i := 0; i < 500; i++ {
+			name := fmt.Sprintf("file%d.txt", i)
+			m := defaultDecoyModified("agent-a", name)
+			if again := defaultDecoyModified("agent-a", name); !again.Equal(m) {
+				t.Fatalf("%s: %v then %v", name, m, again)
+			}
+			back := epoch.Sub(m)
+			if back < 0 || back >= 300*24*time.Hour {
+				t.Fatalf("%s: %v is not in the 300 days up to %v", name, m, epoch)
+			}
+			// The whole days back are the hash's first four bytes, as before.
+			sum := sha256.Sum256([]byte("agent-a\x00" + name))
+			if days := time.Duration(binary.BigEndian.Uint32(sum[:4])%300) * 24 * time.Hour; back.Truncate(24*time.Hour) != days {
+				t.Fatalf("%s: %v back, want %v and part of a day", name, back, days)
+			}
+			seen[back%(24*time.Hour)] = name
+		}
+		// 500 draws from 86,400 seconds: a few collisions would be chance,
+		// fewer than 450 distinct times of day would not.
+		if len(seen) < 450 {
+			t.Errorf("epoch %v: 500 files share %d times of day", epoch, len(seen))
+		}
+	}
+	a, b := defaultDecoyModified("agent-a", "a.txt"), defaultDecoyModified("agent-a", "b.txt")
+	if a.Sub(a.Truncate(24*time.Hour)) == b.Sub(b.Truncate(24*time.Hour)) {
+		t.Errorf("a.txt and b.txt share the time of day %v", a.Format("15:04:05"))
 	}
 }
 

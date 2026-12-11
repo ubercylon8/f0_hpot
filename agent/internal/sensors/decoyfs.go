@@ -172,14 +172,17 @@ func decoyYear(t time.Time) bool {
 	return y >= minDecoyYear && y <= maxDecoyYear
 }
 
-// defaultDecoyModified is a whole number of days, fewer than 300, before
-// the decoy epoch, chosen by the agent and the name: stable across
-// restarts, different between files and between agents, and never the
-// current time.
+// defaultDecoyModified is a time in the 300 days up to the decoy epoch,
+// never after it, chosen by the agent and the name: a whole number of days
+// back (fewer than 300, the hash's first four bytes) and a number of
+// seconds less than a day further (the next four), so files do not share a
+// time of day. It is stable across restarts, differs between files and
+// between agents, and is never the current time.
 func defaultDecoyModified(agentID, name string) time.Time {
 	sum := sha256.Sum256([]byte(agentID + "\x00" + name))
-	days := binary.BigEndian.Uint32(sum[:4]) % 300
-	return currentDecoyEpoch().AddDate(0, 0, -int(days))
+	days := binary.BigEndian.Uint32(sum[0:4]) % 300
+	secs := binary.BigEndian.Uint32(sum[4:8]) % 86400
+	return currentDecoyEpoch().AddDate(0, 0, -int(days)).Add(-time.Duration(secs) * time.Second)
 }
 
 // validTokenID is the rule of tokenIdSchema.
