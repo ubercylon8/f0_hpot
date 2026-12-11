@@ -3,11 +3,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import { randomBytes } from "node:crypto";
+import net from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
-import { desc, sql } from "drizzle-orm";
-import type { FastifyInstance, LightMyRequestResponse } from "fastify";
+import { desc, eq, sql } from "drizzle-orm";
+import type { FastifyInstance, FastifyRequest, LightMyRequestResponse } from "fastify";
 import { auditPageSchema } from "@f0/deception-shared";
-import { auditLog } from "./db/schema.js";
+import { alertChannels, auditLog } from "./db/schema.js";
 import { buildServer } from "./server.js";
 import { agentEvent, bearer, makeKey } from "./test-helpers.js";
 
@@ -41,7 +42,7 @@ interface Env {
   openMode?: boolean;
 }
 
-async function setup(env: Env = { admin: true }) {
+async function setup(env: Env = { admin: true }, beforeReady?: (app: FastifyInstance) => void) {
   if (env.admin) process.env.F0_ADMIN_TOKEN = ADMIN;
   else delete process.env.F0_ADMIN_TOKEN;
   if (env.internal) process.env.F0_INTERNAL_SECRET = INTERNAL;
@@ -51,6 +52,7 @@ async function setup(env: Env = { admin: true }) {
 
   const built = buildServer({ dbPath: ":memory:", now: () => clock.t });
   open.push(built.app);
+  beforeReady?.(built.app);
   await built.app.ready();
   const { app, db, routes } = built;
 
@@ -388,5 +390,115 @@ describe("GET /api/v1/audit", () => {
     const audit = routes.filter((r) => r.url.startsWith("/api/v1/audit"));
     expect(audit.map((r) => `${r.method} ${r.url}`)).toEqual(expect.arrayContaining(["GET /api/v1/audit"]));
     expect(audit.map((r) => r.method)).toEqual(expect.not.arrayContaining(["POST", "PUT", "PATCH", "DELETE"]));
+  });
+});
+
+/** A promise and the function that settles it. */
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+describe("each request writes its row exactly once", () => {
+  it("records a write whose client went away before the handler finished", async () => {
+    const entered = deferred();
+    const release = deferred();
+    const { app, db, post, rows } = await setup({ admin: true }, (a) => {
+      // Holds the DELETE open past the client's disconnect.
+      a.addHook("preHandler", async (request) => {
+        if (request.method !== "DELETE") return;
+        entered.resolve();
+        await release.promise;
+      });
+    });
+    const k = makeKey(db, "operator", { label: "leaver" });
+    const created = await post(
+      "/api/v1/alert-channels",
+      { kind: "webhook", label: "gone", config: { url: "https://hook.example.com/x" } },
+      bearer(k.key),
+    );
+    expect(created.statusCode).toBe(201);
+    const id = created.json<{ id: string }>().id;
+
+    await app.listen({ port: 0, host: "127.0.0.1" });
+    const address = app.server.address();
+    if (address === null || typeof address === "string") throw new Error("no listening port");
+    const socket = net.connect(address.port, "127.0.0.1");
+    socket.on("error", () => {});
+    socket.write(
+      `DELETE /api/v1/alert-channels/${id} HTTP/1.1\r\nhost: localhost\r\n` +
+        `authorization: Bearer ${k.key}\r\ncontent-length: 0\r\n\r\n`,
+    );
+    await entered.promise;
+    socket.destroy();
+    await sleep(50);
+    release.resolve();
+
+    const gone = () => db.select().from(alertChannels).where(eq(alertChannels.id, id)).get() === undefined;
+    for (let i = 0; i < 100 && !gone(); i++) await sleep(10);
+    expect(gone()).toBe(true);
+    await sleep(50);
+    const deletes = rows().filter((r) => r.action === "channel.delete");
+    expect(deletes).toHaveLength(1);
+    expect(deletes[0]).toMatchObject({ outcome: "ok", actorId: k.id, targetType: "channel", targetId: id });
+  });
+
+  it("writes one row, not two, for a completed write and for a refusal", async () => {
+    const { db, post, count } = await setup();
+    const ops = makeKey(db, "operator");
+    const viewer = makeKey(db, "viewer");
+    let before = count();
+    expect((await post("/api/v1/tokens", { type: "web_bug" }, bearer(ops.key))).statusCode).toBe(201);
+    await sleep(20);
+    expect(count()).toBe(before + 1);
+    before = count();
+    expect((await post("/api/v1/tokens", { type: "web_bug" }, bearer(viewer.key))).statusCode).toBe(403);
+    await sleep(20);
+    expect(count()).toBe(before + 1);
+  });
+
+  it("records a handler that throws as one error row", async () => {
+    const { db, post, rows, count } = await setup({ admin: true }, (a) => {
+      a.post("/api/v1/throws-test", { config: { permission: "tokens:write", audit: "token.update" } }, async () => {
+        throw new Error("handler failed");
+      });
+    });
+    const k = makeKey(db, "operator");
+    const before = count();
+    expect((await post("/api/v1/throws-test", {}, bearer(k.key))).statusCode).toBe(500);
+    await sleep(20);
+    expect(count()).toBe(before + 1);
+    expect(rows()[0]).toMatchObject({ action: "token.update", outcome: "error", actorId: k.id, detail: { status: 500 } });
+  });
+
+  it("logs a failed row write at error level and leaves the response alone", async () => {
+    const logged: unknown[][] = [];
+    const { db, post } = await setup({ admin: true }, (a) => {
+      a.addHook("onRequest", async (request: FastifyRequest) => {
+        const log = request.log;
+        request.log = Object.create(log, {
+          error: { value: (...args: unknown[]) => logged.push(args) },
+        }) as typeof log;
+      });
+    });
+    const k = makeKey(db, "operator");
+    db.run(sql`DROP TABLE audit_log`);
+    const secret = randomBytes(16).toString("hex");
+    const res = await post(
+      "/api/v1/alert-channels",
+      { kind: "webhook", label: "hook", config: { url: "https://hook.example.com/x", secret } },
+      bearer(k.key),
+    );
+    expect(res.statusCode).toBe(201);
+    await sleep(20);
+    const failures = logged.filter((args) => args[1] === "audit log write failed");
+    expect(failures).toHaveLength(1);
+    expect(failures[0]?.[0]).toMatchObject({ action: "channel.create", route: "/api/v1/alert-channels" });
+    expect(JSON.stringify(logged)).not.toContain(secret);
   });
 });

@@ -17,18 +17,18 @@ import type { Principal } from "./principal.js";
 import type { AuthRefusal } from "./route-access.js";
 
 /**
- * The audit log: who did what, and with what outcome. An onResponse hook
- * (registerAudit) writes one row for every completed request to a route
- * that declares `config.audit` when a console principal made it, and one
- * for every 403. Events that are not such a request — sign-in and sign-out,
- * a failed sign-in, a use of an expired key, start-up events — are written
- * by an explicit recordAudit call.
+ * The audit log: who did what, and with what outcome. The hooks in
+ * registerAudit write one row for every request to a route that declares
+ * `config.audit` when a console principal made it, and one for every 403.
+ * Events that are not such a request — sign-in and sign-out, a failed
+ * sign-in, a use of an expired key, start-up events — are written by an
+ * explicit recordAudit call.
  *
  * A row never holds a secret: the hook never copies a request body, and a
  * handler that wants detail sets `request.audit.detail` to non-secret
- * fields. A failure to write a row in the hook is logged; the response has
- * already been decided and sent, so it cannot turn a refusal into an
- * admission. An explicit call that fails throws, failing its request.
+ * fields. A failure to write a row in the hook is logged and never changes
+ * the response, so it cannot turn a refusal into an admission. An explicit
+ * call that fails throws, failing its request.
  */
 
 export interface AuditActor {
@@ -160,23 +160,50 @@ function auditEventFor(request: FastifyRequest, status: number): AuditEvent | nu
 }
 
 /**
- * Give every request a fresh `request.audit` and write its row once the
- * response is sent. Register before the auth hook so `request.audit`
- * exists even on a request the auth hook refuses.
+ * Give every request a fresh `request.audit` and write its row exactly
+ * once. Register before the auth hook so `request.audit` exists even on a
+ * request the auth hook refuses.
+ *
+ * The row is written from onSend: the status is final there, and Fastify
+ * runs it for every reply (a handler's, the auth hook's 401/403, the error
+ * reply of a handler that throws, a 204 with no body) even when the client
+ * has already gone, where onResponse never fires. onResponse writes only
+ * for a request onSend did not see. The socket's `close` is no writer: it
+ * can fire before the handler has decided the outcome.
  */
 export function registerAudit(app: FastifyInstance, db: Db, now: () => number): void {
+  const written = new WeakSet<FastifyRequest>();
+  const writeOnce = (request: FastifyRequest, status: number): void => {
+    if (written.has(request)) return;
+    // Marked before the attempt: a failed write is logged, not retried.
+    written.add(request);
+    let event: AuditEvent | null = null;
+    try {
+      event = auditEventFor(request, status);
+      if (event) recordAudit(db, event, new Date(now()));
+    } catch (err) {
+      request.log.error(
+        {
+          err,
+          action: event?.action ?? request.routeOptions.config?.audit ?? null,
+          route: request.routeOptions.url ?? null,
+        },
+        "audit log write failed",
+      );
+    }
+  };
+
   // Fastify refuses a shared object as a decoration's initial value; the
   // onRequest hook below replaces this null before anything reads it.
   app.decorateRequest("audit", null as unknown as AuditRequestInfo);
   app.addHook("onRequest", async (request) => {
     request.audit = {};
   });
+  app.addHook("onSend", async (request, reply, payload) => {
+    writeOnce(request, reply.statusCode);
+    return payload;
+  });
   app.addHook("onResponse", async (request, reply) => {
-    try {
-      const event = auditEventFor(request, reply.statusCode);
-      if (event) recordAudit(db, event, new Date(now()));
-    } catch (err) {
-      request.log.error({ err }, "audit log write failed");
-    }
+    writeOnce(request, reply.statusCode);
   });
 }
