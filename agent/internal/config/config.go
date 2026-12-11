@@ -3,8 +3,10 @@ package config
 
 import (
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"gopkg.in/yaml.v3"
 )
@@ -20,6 +22,18 @@ type State struct {
 }
 
 func statePath() (string, error) {
+	dir, err := openStateDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "agent.yaml"), nil
+}
+
+// openStateDir creates the state directory if needed and restricts who can
+// read it. The directory holds the agent key and, under spool/, captured
+// credentials; the restriction is reapplied on every start so a directory
+// created by an older agent is tightened too.
+func openStateDir() (string, error) {
 	dir, err := stateDir()
 	if err != nil {
 		return "", err
@@ -27,7 +41,26 @@ func statePath() (string, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
-	return filepath.Join(dir, "agent.yaml"), nil
+	if err := RestrictDir(dir); err != nil {
+		restrictLogOnce.Do(func() { log.Printf("state dir: could not restrict access to %s: %v", dir, err) })
+	}
+	return dir, nil
+}
+
+var restrictLogOnce sync.Once
+
+// SpoolDir returns <state dir>/spool, creating it 0700. It holds triggers
+// waiting to be sent to the console.
+func SpoolDir() (string, error) {
+	dir, err := openStateDir()
+	if err != nil {
+		return "", err
+	}
+	spool := filepath.Join(dir, "spool")
+	if err := os.MkdirAll(spool, 0o700); err != nil {
+		return "", err
+	}
+	return spool, nil
 }
 
 // Load reads persisted state; returns zero State if absent.

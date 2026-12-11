@@ -3,7 +3,7 @@
 `agent/` is a Go binary that enrolls with the console, sends a periodic
 heartbeat, and runs whatever sensors the console has configured for it. This
 guide covers enrollment, the sensor kinds, how configuration reaches a
-running agent, self-update, and retirement — including three limitations you
+running agent, the on-disk trigger spool, self-update, and retirement — including three limitations you
 should know about before you rely on any of this in production.
 
 ## Read this first: three limitations
@@ -228,6 +228,151 @@ before the new one binds them (`shutdownGrace` in
 routinely fail with "address already in use" as the old listener held the
 port a moment longer than the new one waited.
 
+## Trigger spool
+
+A sensor never talks to the console itself. Every trigger is first written
+to a spool directory on the host, and a single sender goroutine delivers
+the spool to `POST /api/v1/incidents`, deleting each file only once the
+console has answered for it (`agent/internal/spool/spool.go`, wired up in
+`runAgent` in `agent/main.go`). An attacker who cuts the host off from the
+console delays the evidence; they do not erase it.
+
+**Where it lives.** `<state dir>/spool/`, directory `0700`, files `0600`:
+
+- Linux and macOS: `~/.f0-deception/spool/` of the account running the
+  agent — `/root/.f0-deception/spool/` for the shipped systemd unit. The
+  unit's `ReadWritePaths` already names the state directory, so installed
+  agents need no reinstall to write the spool.
+- Windows: `%PROGRAMDATA%\f0-deception\spool\`.
+
+If the state directory cannot be used at startup the agent logs it and
+spools to a fresh private directory under the system temp directory
+(`f0-deception-spool-*`, not picked up again after a restart); if even that
+fails it keeps running and holds triggers in memory only.
+
+**Files.** One file per trigger, named `<unix nanoseconds, 19
+digits>-<8 hex>.json` so that name order is time order. The content is
+the incident body exactly as it is posted, including its `eventId`; every
+retry reuses that id, so the console deduplicates a report that arrived
+but whose answer was lost. Files are written to a temp file, synced and
+renamed, so a crash leaves either the whole file or a `*.tmp` that the
+next start removes. When the spool is read back, only regular files
+matching that exact name pattern are touched; symlinks are not followed.
+
+**Sending.** Oldest first, one at a time. A `Done` answer (2xx, or a
+definitive 4xx such as 400, 404, 413, 422) deletes the file. Anything
+else — no answer, 401, 403, 408, 429, 5xx — keeps it and retries after a
+delay that starts at 1 s and doubles to 60 s, with ±20 % jitter, or after
+the console's `Retry-After` when it sends one. When the console is up the
+only added latency is the file write. A file that is not valid JSON is
+deleted and its name logged; a file the agent cannot read is skipped and
+logged once, and tried again an hour later.
+
+**Limits.** These are Go constants; the agent takes no environment
+variables for them.
+
+| Limit | Value |
+|---|---|
+| Files | 10 000 |
+| Total size | 20 MiB |
+| Age | 7 days (checked at start and hourly; older files are dropped and the count logged) |
+| One trigger | 64 KiB (a larger one is refused and counted as dropped) |
+
+**Overflow.** At a limit the spool keeps the oldest triggers and drops
+the new one. Dropped triggers are counted per token — count, first, last —
+in `spool/overflow.json`, which survives a restart. Once the spool has
+drained, the agent reports one `high` incident per affected token, retried
+like any other, and removes `overflow.json` when every summary is
+delivered:
+
+```json
+{
+  "tokenId": "<token id>",
+  "severity": "high",
+  "eventId": "<32 hex>",
+  "event": {
+    "kind": "agent",
+    "tokenHint": "<token id>",
+    "timestamp": "<time of the last drop>",
+    "sourceIp": "",
+    "detail": {
+      "sensor": "agent",
+      "event": "spool_overflow",
+      "dropped": 412,
+      "first": "<time of the first drop>",
+      "last": "<time of the last drop>"
+    }
+  }
+}
+```
+
+`overflow.json` tracks at most 1 000 tokens. Drops for any further token
+are counted together under the key `"*"`. That bucket cannot be reported
+— the console only accepts an incident against a real token id — so its
+count is written to the agent log when the summaries are cleared.
+
+**Disk full.** If a trigger cannot be written, it goes to a 256-slot
+in-memory queue that the same sender drains after the files; the failure
+is logged at most once a minute. A full queue counts as overflow.
+Triggers in that queue are lost if the agent stops, and the agent logs how
+many when it does.
+
+**It holds captured credentials in clear.** The spool stores what the
+sensors capture: `ssh` keeps attempted usernames and plaintext passwords,
+`smb` keeps NTLM responses as hashcat lines, `http_login` keeps
+usernames. It sits in the same directory as the agent key. Treat the state
+directory, and any backup of it, as you would the key.
+
+**Windows access list.** `mkdir` modes mean nothing on Windows: a
+directory under `%PROGRAMDATA%` normally inherits an access list that lets
+every local user read it. On every start the agent therefore replaces the
+state directory's access list with a protected one (nothing inherited)
+granting full control to `NT AUTHORITY\SYSTEM`, `BUILTIN\Administrators`
+and the account the agent runs as, passed down to the spool and every file
+(`RestrictDir` in `agent/internal/config/statedir_windows.go`). A failure
+is logged once (`state dir: could not restrict access to ...`) and the
+agent carries on. To check a host, from an elevated prompt once the
+service has started:
+
+```text
+> icacls C:\ProgramData\f0-deception
+C:\ProgramData\f0-deception NT AUTHORITY\SYSTEM:(OI)(CI)(F)
+                            BUILTIN\Administrators:(OI)(CI)(F)
+
+Successfully processed 1 files; Failed processing 0 files
+```
+
+Directly after enrollment, before the service first starts, a third line
+names the administrator who enrolled; the service, running as SYSTEM,
+drops it on its first start. `BUILTIN\Users`, `Everyone`, `Authenticated
+Users` or any entry marked `(I)` (inherited) on this directory means the
+restriction did not apply: look for the log line above.
+
+**Clearing it by hand.** Stop the agent first — it holds counts in memory
+and would recreate files — then delete the directory's contents and start
+it again:
+
+```sh
+sudo systemctl stop f0-deception-agent
+sudo rm -f /root/.f0-deception/spool/*
+sudo systemctl start f0-deception-agent
+```
+
+```powershell
+Stop-Service f0-deception-agent
+Remove-Item C:\ProgramData\f0-deception\spool\*
+Start-Service f0-deception-agent
+```
+
+Deleting `overflow.json` with the rest discards the drop counts, so no
+`spool_overflow` incident will be sent for them.
+
+**Retired agents.** When the console answers a heartbeat with 410 the
+sender stops with the sensors and the spool stays on disk. A re-enrolled
+agent sends it. A retired agent that stays idle prunes nothing: files
+older than 7 days are removed the next time the agent starts, or delete
+them by hand as above.
+
 ## Signed self-update
 
 If `F0_UPDATE_MANIFEST_URL` is set, the agent checks for an update once
@@ -254,5 +399,6 @@ this.
 ## Retirement
 
 See limitation 2 above for the mechanism and the deliberate reasoning
-behind it. In short: retiring stops sensors and idles the process; it is
+behind it, and [Trigger spool](#trigger-spool) for what happens to
+undelivered triggers. In short: retiring stops sensors and idles the process; it is
 never a substitute for `--uninstall` run on the host itself.
