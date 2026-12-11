@@ -135,7 +135,23 @@ describe("alert delivery surface", () => {
     expect(channelHealthSchema.safeParse(c?.health).success).toBe(true);
   });
 
-  it("lists deliveries newest first and caps limit at 200", async () => {
+  it("reads a stored reason class only in the API's own words: anything else is other", async () => {
+    const s = (current = await setup());
+    const read = async (stored: string | null) => {
+      s.db.update(alertChannels).set({ lastErrorClass: stored }).run();
+      const [c] = await s.channels();
+      expect(channelHealthSchema.safeParse(c?.health).success).toBe(true);
+      return c?.health.lastErrorClass;
+    };
+    expect(await read("HTTP 503")).toBe("HTTP 503");
+    expect(await read("connection refused")).toBe("connection refused");
+    expect(await read("TLS error")).toBe("TLS error");
+    expect(await read(null)).toBe(null);
+    expect(await read("the receiver said <b>hi</b>")).toBe("other");
+    expect(await read("HTTP 5033")).toBe("other");
+  });
+
+    it("lists deliveries newest first and caps limit at 200", async () => {
     const s = (current = await setup());
     const first = s.enqueue();
     const second = s.enqueue({ incidentId: "inc_2" });

@@ -89,17 +89,25 @@ export const alertPayloadSchema = z.object({
 });
 export type AlertPayload = z.infer<typeof alertPayloadSchema>;
 
+/**
+ * What kind of failure a channel's last attempt was, in the words the API's
+ * `failureClass` chooses (apps/api/src/alerts/types.ts): `refused redirect`,
+ * `HTTP <status>`, `timeout`, `connection refused`, `TLS error` or `other`.
+ * Never the receiver's own words.
+ */
+export const channelFailureClassSchema = z.union([
+  z.enum(["refused redirect", "timeout", "connection refused", "TLS error", "other"]),
+  z.string().regex(/^HTTP [1-5]\d\d$/),
+]);
+export type ChannelFailureClass = z.infer<typeof channelFailureClassSchema>;
+
 export const channelHealthSchema = z.object({
   state: z.enum(["healthy", "failing"]),
   failingSince: z.string().nullable(),
   lastSuccessAt: z.string().nullable(),
   lastError: z.string().nullable(),
-  /**
-   * What kind of failure the last error was, in words the API chose
-   * (`timeout`, `connection refused`, `HTTP 503`, `other`, …), never the
-   * receiver's; null when no failure is recorded.
-   */
-  lastErrorClass: z.string().nullable(),
+  /** The class of the last error (channelFailureClassSchema); null when no failure is recorded. */
+  lastErrorClass: channelFailureClassSchema.nullable(),
   queued: z.number().int(),
   nextAttemptAt: z.string().nullable(),
 });

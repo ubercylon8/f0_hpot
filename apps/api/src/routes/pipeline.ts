@@ -5,7 +5,12 @@
 import { and, desc, eq, gte, inArray, isNull, min, sql } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
-import { gatewayStatusReportSchema, type ChannelHealth, type PipelineStatus } from "@f0/deception-shared";
+import {
+  channelFailureClassSchema,
+  gatewayStatusReportSchema,
+  type ChannelHealth,
+  type PipelineStatus,
+} from "@f0/deception-shared";
 import type { Db } from "../db/index.js";
 import { alertChannels, alertDeliveries, alerts } from "../db/schema.js";
 import type { DeliveryWorker } from "../alerts/worker.js";
@@ -56,7 +61,13 @@ export function channelHealth(
     failingSince: channel.failingSince,
     lastSuccessAt: channel.lastSuccessAt,
     lastError: channel.lastError,
-    lastErrorClass: channel.lastErrorClass,
+    // A stored value in other words (none is written today) reads as other.
+    lastErrorClass:
+      channel.lastErrorClass === null
+        ? null
+        : channelFailureClassSchema.safeParse(channel.lastErrorClass).success
+          ? channel.lastErrorClass
+          : "other",
     queued,
     nextAttemptAt: next?.at ?? null,
   };

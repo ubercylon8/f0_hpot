@@ -9,6 +9,7 @@ import {
   MAX_CONFIG_URL_CHARS,
   alertChannelFilterSchema,
   alertPayloadSchema,
+  channelFailureClassSchema,
   channelHealthSchema,
   gatewayStatusReportSchema,
   pipelineStatusSchema,
@@ -76,7 +77,13 @@ describe("alert shapes", () => {
       alertPayloadSchema.safeParse({ ...basePayload, kind: "system", system: { code: "bogus", message: "x" } }).success,
     ).toBe(false);
   });
-  it("validates health, gateway report and pipeline status", () => {
+  it("takes a channel failure class only in the API's own words", () => {
+    for (const ok of ["refused redirect", "timeout", "connection refused", "TLS error", "other", "HTTP 503", "HTTP 404"])
+      expect(channelFailureClassSchema.safeParse(ok).success).toBe(true);
+    for (const bad of ["", "HTTP", "HTTP 5033", "HTTP 99", "http 503", "receiver down", "timeout "])
+      expect(channelFailureClassSchema.safeParse(bad).success).toBe(false);
+  });
+    it("validates health, gateway report and pipeline status", () => {
     expect(
       channelHealthSchema.safeParse({ state: "healthy", failingSince: null, lastSuccessAt: null, lastError: null, lastErrorClass: null, queued: 0, nextAttemptAt: null }).success,
     ).toBe(true);

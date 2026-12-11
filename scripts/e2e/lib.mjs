@@ -364,10 +364,17 @@ function newerThan(mtimeMs, dirs) {
 /**
  * Serve the BUILT console (`vite preview` of apps/web/dist on a free
  * loopback port, same host as CONSOLE so a session cookie goes along) with
- * the deployment's Content-Security-Policy on every document `ctx` loads
- * from it, and collect every violation the pages report. Answers
- * `{ origin, violations, stop }`; call `stop()` when done. Throws when
- * there is no build, or it is older than the console's sources.
+ * the deployment's Content-Security-Policy (CONSOLE_CSP, exactly) on every
+ * document `ctx` loads from it, and collect every violation its pages
+ * report. Answers `{ origin, violations, stop }`; call `stop()` when done.
+ *
+ * Before it answers, it proves it can see a violation: a control page under
+ * the same policy loads an off-origin image, and at least one violation
+ * must be recorded. The control's violations are then dropped, so
+ * `violations` holds only what the caller's own pages report, and an empty
+ * list means something. `ctx` must not be used for other pages before this
+ * returns. Throws when there is no build, it is older than the console's
+ * sources, or the control is not seen.
  */
 export async function builtConsoleUnderCsp(ctx) {
   const web = fileURLToPath(new URL("../../apps/web/", import.meta.url));
@@ -414,6 +421,23 @@ export async function builtConsoleUnderCsp(ctx) {
         if (/Content.Security.Policy|Refused to/i.test(m.text())) violations.push(`console: ${m.text()}`);
       }),
     );
+    // The control: one violation the policy must refuse (img-src 'self').
+    const control = await ctx.newPage();
+    try {
+      await control.goto(`${origin}/`);
+      await control.evaluate(() => {
+        const img = document.createElement("img");
+        img.src = "https://example.com/csp-control.png";
+        document.body.append(img);
+      });
+      const until = Date.now() + 10_000;
+      while (violations.length === 0 && Date.now() < until) await sleep(100);
+      if (violations.length === 0) throw new Error("the CSP control saw no violation: the check cannot see any");
+    } finally {
+      await control.close();
+    }
+    await sleep(300); // late reports from the closed control page
+    violations.length = 0;
     return { origin, violations, stop };
   } catch (err) {
     stop();

@@ -6,7 +6,7 @@ import { api, ApiError, ForbiddenError, type CapturedEntry, type Incident, type 
 import { usePoll } from "@/lib/use-poll";
 import { Can, useSession } from "@/lib/session";
 import { capturedEntries, capturedLine, geoLabel, geoTitle, incidentSummary } from "@/lib/incident";
-import { InertText, inertSegments } from "@/lib/inert-text";
+import { InertText, inertSegments, inertString } from "@/lib/inert-text";
 import { clockTimeSec, formatDuration } from "@/lib/time";
 import { TOKEN_TYPES } from "@/lib/token-types";
 import { PageHeader } from "@/components/layout/PageHeader";
@@ -133,7 +133,7 @@ function AlertsBlock({
       {failed && <div className="text-danger">{failed}</div>}
       {detail &&
         alerts.map((a, n) => (
-          <div key={n}>
+          <div key={n} className="wrap-anywhere">
             <InertText value={alertLine(a)} />
           </div>
         ))}
@@ -161,11 +161,11 @@ function ReporterLine({ incident, detail }: { incident: Incident; detail: Incide
   const agent = detail?.agent;
   if (agent) {
     return (
-      <div className="mt-3 text-xs text-muted" data-testid="incident-reporter">
+      <div className="mt-3 min-w-0 text-xs text-muted wrap-anywhere" data-testid="incident-reporter">
         Reported by agent{" "}
         <Link
           to={`/agents?agent=${encodeURIComponent(agent.id)}`}
-          className="font-mono text-accent underline-offset-4 hover:underline"
+          className="font-mono text-accent underline-offset-4 wrap-anywhere hover:underline"
           onClick={(e) => e.stopPropagation()}
         >
           <InertText value={agent.hostname ?? agent.id} />
@@ -175,7 +175,7 @@ function ReporterLine({ incident, detail }: { incident: Incident; detail: Incide
   }
   if (detail && incident.agentId) {
     return (
-      <div className="mt-3 text-xs text-muted" data-testid="incident-reporter">
+      <div className="mt-3 min-w-0 text-xs text-muted wrap-anywhere" data-testid="incident-reporter">
         Reported by an agent that is no longer enrolled (<span className="font-mono">{incident.agentId}</span>)
       </div>
     );
@@ -192,11 +192,11 @@ function revealFailure(err: unknown): { message: string; allExpired?: true } {
     if (err.status === 410) {
       return { message: "Every captured value of this incident has expired: retention deleted it.", allExpired: true };
     }
-    if (err.status === 404) {
-      // POST /reveal answers 404 for "nothing captured" and for "no such incident".
-      return err.code === "nothing_captured" || /nothing was captured/i.test(err.message)
-        ? { message: "Nothing was captured for this incident: there is no value to reveal." }
-        : { message: "This incident no longer exists." };
+    if (err.status === 404 && err.code === "nothing_captured") {
+      return { message: "Nothing was captured for this incident: there is no value to reveal." };
+    }
+    if (err.status === 404 && err.code === "not_found") {
+      return { message: "This incident no longer exists." };
     }
     if (err.status === 500 && err.code === "secret_unreadable") {
       return {
@@ -241,10 +241,11 @@ function RevealedValue({ value }: { value: string }) {
   }
 
   return (
-    <span className="flex min-w-0 items-center gap-2">
+    <span className="flex min-w-0 max-w-full items-center gap-2">
+      {/* A long value wraps anywhere and scrolls inside the field. */}
       <code
         ref={field}
-        className="min-w-0 break-all rounded border border-border bg-background px-2 py-1 font-mono text-xs text-foreground"
+        className="max-h-32 min-w-0 overflow-y-auto rounded border border-border bg-background px-2 py-1 font-mono text-xs text-foreground wrap-anywhere"
       >
         {value === "" ? <span className="text-faint">(empty)</span> : <InertText value={value} />}
       </code>
@@ -252,14 +253,16 @@ function RevealedValue({ value }: { value: string }) {
         <Copy className="h-3.5 w-3.5" />
         copy
       </Button>
-      {copy === "copied" && <span className="shrink-0 text-faint">copied</span>}
-      {copy === "selected" && (
-        <span className="shrink-0 text-faint">
-          {hidden
-            ? "selected: copying it by hand gives the code points as text"
-            : "selected: press Ctrl+C to copy"}
-        </span>
-      )}
+      {/* Always present, so a screen reader announces what lands in it. */}
+      <span role="status" aria-live="polite" className="shrink-0 text-faint">
+        {copy === "copied"
+          ? "copied"
+          : copy === "selected"
+            ? hidden
+              ? "selected: copying it by hand gives the code points as text"
+              : "selected: press Ctrl+C to copy"
+            : ""}
+      </span>
     </span>
   );
 }
@@ -306,7 +309,7 @@ function CapturedBlock({ incident }: { incident: Incident }) {
 
   return (
     <div
-      className="mt-3 space-y-1.5 text-xs text-muted"
+      className="mt-3 min-w-0 space-y-1.5 text-xs text-muted"
       data-testid="incident-captured"
       onClick={(e) => e.stopPropagation()}
     >
@@ -314,16 +317,23 @@ function CapturedBlock({ incident }: { incident: Incident }) {
       {entries.map((e) => {
         const value = revealed?.get(e.name);
         return (
-          <div key={e.name} className="flex flex-wrap items-center gap-x-3 gap-y-1">
-            <span>
-              <InertText value={e.name} /> captured ({e.length} character{e.length === 1 ? "" : "s"})
+          <div key={e.name} className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
+            {/* A long name is cut short here; the raw event below holds all of it. */}
+            <span className="flex min-w-0 max-w-full items-baseline gap-1">
+              <span className="min-w-0 truncate" title={inertString(e.name)}>
+                <InertText value={e.name} />
+              </span>
+              <span className="shrink-0"> captured ({e.length} character{e.length === 1 ? "" : "s"})</span>
             </span>
             {value !== undefined ? (
               <RevealedValue value={value} />
             ) : isExpired(e) ? (
               revealed ? (
-                <span className="text-warning">
-                  <InertText value={e.name} /> has expired
+                <span className="flex min-w-0 max-w-full items-baseline gap-1 text-warning">
+                  <span className="min-w-0 truncate">
+                    <InertText value={e.name} />
+                  </span>
+                  <span className="shrink-0"> has expired</span>
                 </span>
               ) : (
                 <span className="text-faint">expired</span>
@@ -333,8 +343,10 @@ function CapturedBlock({ incident }: { incident: Incident }) {
         );
       })}
       {unlisted.map((name) => (
-        <div key={name} className="flex flex-wrap items-center gap-x-3 gap-y-1">
-          <InertText value={name} />
+        <div key={name} className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
+          <span className="min-w-0 max-w-full truncate" title={inertString(name)}>
+            <InertText value={name} />
+          </span>
           <RevealedValue value={revealed?.get(name) ?? ""} />
         </div>
       ))}
@@ -388,7 +400,7 @@ function IncidentPanel({
         <NotesEditor incident={incident} onSaved={onSaved} />
       ) : (
         incident.notes && (
-          <p className="mt-2 whitespace-pre-wrap text-xs text-warning/80">{incident.notes}</p>
+          <p className="mt-2 whitespace-pre-wrap text-xs text-warning/80 wrap-anywhere">{incident.notes}</p>
         )
       )}
     </>
@@ -660,7 +672,7 @@ export function IncidentsPage() {
             <div className="flex shrink-0 items-center gap-4 text-xs text-muted">
               <Tooltip>
                 <TooltipTrigger asChild>
-                  <span className="cursor-default font-mono">
+                  <span className="inline-block max-w-56 cursor-default truncate align-bottom font-mono">
                     <InertText value={sourceIp} />
                     {geo && <span className="text-faint"> · {geo}</span>}
                   </span>

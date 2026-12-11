@@ -148,16 +148,96 @@ try {
     }
   });
 
+  await check("fleet table: report time beside the state, exact time by keyboard, an old report marked, a long error clamped", async () => {
+    // Served as stored rows could be: a 10 000-character error with nowhere
+    // to break, and a state reported ten minutes before the last heartbeat.
+    const LONG = "E".repeat(10_000);
+    const agentsUrl = (url) => url.pathname === "/api/v1/agents";
+    await page.route(agentsUrl, async (route) => {
+      const res = await route.fetch();
+      const rows = await res.json();
+      for (const a of rows.filter((x) => x.hostname === STATE_HOST)) {
+        for (const s of a.sensors) {
+          if (s.kind === "ssh") s.stateError = LONG;
+          if (s.kind === "http_login") s.stateAt = new Date(Date.parse(a.lastSeenAt) - 10 * 60_000).toISOString();
+        }
+      }
+      await route.fulfill({ response: res, json: rows });
+    });
+    try {
+      await page.reload();
+      const r = row(page, STATE_HOST);
+      await r.getByText("failed", { exact: true }).waitFor();
+      const box = await r.boundingBox();
+      if (!box || box.height > 160) throw new Error(`the row is ${box?.height}px tall`);
+      const w = await page.evaluate(() => ({ scroll: document.documentElement.scrollWidth, inner: window.innerWidth }));
+      if (w.scroll > w.inner) throw new Error(`the page is ${w.scroll}px wide in a ${w.inner}px window`);
+      // The http_login report trails the last heartbeat by ten minutes.
+      await r.getByText("old", { exact: true }).waitFor();
+      // Each state has its report time beside it; the exact time is one Tab away.
+      const when = r.getByRole("button", { name: /^reported / }).first();
+      await when.waitFor();
+      await when.focus();
+      await page.getByRole("tooltip").getByText(/reported .*\d{4}/).first().waitFor();
+      if (!(await when.evaluate((el) => el === document.activeElement))) throw new Error("the time is not focusable");
+      // The drawer holds the whole error and the exact time as text.
+      await r.click();
+      const drawer = page.getByRole("dialog");
+      const full = drawer.getByText(LONG, { exact: true });
+      await full.waitFor();
+      await drawer.getByText(/reported .*\(.*\d{4}.*\)/).first().waitFor();
+      await page.keyboard.press("Escape");
+    } finally {
+      await page.unroute(agentsUrl);
+      await page.reload();
+    }
+  });
+
+  await check("Allow re-enrollment on an agent retired meanwhile says so, in a sentence", async () => {
+    await page.mouse.move(0, 0);
+    await row(page, STATE_HOST).click();
+    const drawer = page.getByRole("dialog");
+    // The API's answer when the agent is gone (reply.notFound).
+    const reenrollUrl = (url) => /^\/api\/v1\/agents\/[^/]+\/reenroll$/.test(url.pathname);
+    await page.route(reenrollUrl, (route) =>
+      route.fulfill({ status: 404, json: { statusCode: 404, error: "Not Found", message: "agent not found" } }),
+    );
+    try {
+      await drawer.getByRole("button", { name: "Allow re-enrollment", exact: true }).click();
+      await drawer.getByRole("button", { name: "confirm allow re-enrollment", exact: true }).click();
+      await page.getByText("This agent was retired meanwhile: there is nothing to re-enroll.").waitFor();
+      if ((await page.getByText("404: agent not found").count()) !== 0) throw new Error("the raw 404 is shown");
+    } finally {
+      await page.unroute(reenrollUrl);
+      await page.keyboard.press("Escape");
+    }
+  });
+
   await check("Allow re-enrollment: the row shows the window, and the hostname enrolls again", async () => {
     await page.mouse.move(0, 0);
     await row(page, STATE_HOST).click();
     const drawer = page.getByRole("dialog");
-    await drawer.getByRole("button", { name: "Allow re-enrollment", exact: true }).click();
+    // By keyboard: the confirmation takes focus (on cancel), and cancel gives it back.
+    const trigger = drawer.getByRole("button", { name: "Allow re-enrollment", exact: true });
+    await trigger.focus();
+    await page.keyboard.press("Enter");
+    const group = drawer.getByRole("group", { name: "Confirm allow re-enrollment" });
+    await group.waitFor();
+    if (!(await group.evaluate((el) => el.contains(document.activeElement)))) {
+      throw new Error("focus did not move into the confirmation");
+    }
+    await page.keyboard.press("Enter"); // the focused cancel
+    await group.waitFor({ state: "detached" });
+    if (!(await trigger.evaluate((el) => el === document.activeElement))) throw new Error("focus did not return to the trigger");
+    await trigger.click();
     // The confirmation says what it permits and warns against an unexpected request.
     await drawer.getByText(/within one hour/).waitFor();
     await drawer.getByText(/did not expect/).waitFor();
     await drawer.getByRole("button", { name: "confirm allow re-enrollment", exact: true }).click();
     await page.waitForSelector("text=re-enrollment allowed for one hour");
+    if (!(await trigger.evaluate((el) => el === document.activeElement))) {
+      throw new Error("focus did not return to the trigger after success");
+    }
     await page.keyboard.press("Escape");
     await row(page, STATE_HOST).getByText(/re-enrollment open until \d{1,2}:\d{2}/).waitFor();
     const again = await enrollAgent(STATE_HOST);

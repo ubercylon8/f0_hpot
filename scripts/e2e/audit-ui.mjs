@@ -7,23 +7,18 @@
  * Who sees it (the link and the page follow `audit:read`), what it shows
  * after a named operator key changes something, the action filter, a
  * refused request recorded as denied, and "Load more". The last check
- * serves the BUILT console (`vite preview` of apps/web/dist, started here
- * on a free loopback port) under the deployment's Content-Security-Policy
+ * serves the BUILT console under the deployment's Content-Security-Policy
+ * (lib.mjs `builtConsoleUnderCsp`, which first proves it sees a violation)
  * and expects the Settings and Audit pages to load without one violation.
  *
  *   pnpm --filter @f0/deception-web build      # for the CSP check
  *   F0_E2E_KEY=<admin console key> node scripts/e2e/audit-ui.mjs
  */
-import { spawn } from "node:child_process";
-import { existsSync, readdirSync, statSync } from "node:fs";
-import { createServer } from "node:net";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { CONSOLE_CSP } from "../../deploy/install-lib.mjs";
 import {
   API,
   CONSOLE,
   apiJson,
+  builtConsoleUnderCsp,
   createKey,
   launchBrowser,
   makeReporter,
@@ -137,7 +132,7 @@ const created = [];
 
 const browser = await launchBrowser();
 let admin = null;
-let preview = null;
+let csp = null;
 try {
   admin = await signedIn(browser, process.env.F0_E2E_KEY);
   const viewerSession = await signedIn(browser, viewer.key);
@@ -342,44 +337,12 @@ try {
   });
 
   await check("7. the built console under the deployment CSP: Settings and Audit load with no violation", async () => {
-    const web = fileURLToPath(new URL("../../apps/web/", import.meta.url));
-    const built = path.join(web, "dist/index.html");
-    if (!existsSync(built)) throw new Error("no apps/web/dist: run pnpm --filter @f0/deception-web build");
-    const stale = newerThan(statSync(built).mtimeMs, [
-      path.join(web, "src"),
-      fileURLToPath(new URL("../../packages/shared/dist/", import.meta.url)),
-    ]);
-    if (stale) throw new Error(`the build is older than ${stale}: run pnpm --filter @f0/deception-web build`);
-    const port = await freePort();
-    preview = spawn(
-      process.execPath,
-      [path.join(web, "node_modules/vite/bin/vite.js"), "preview", "--port", String(port), "--strictPort"],
-      { cwd: web, env: { ...process.env, F0_API_PORT: new URL(API).port }, stdio: "ignore" },
-    );
-    // Same host as the dev console, so the admin's session cookie (Path=/api) goes along.
-    const origin = `${new URL(CONSOLE).protocol}//${new URL(CONSOLE).hostname}:${port}`;
-    await waitForHttp(`${origin}/`);
-
-    const violations = [];
-    const ctx = admin.ctx;
-    await ctx.exposeFunction("__cspViolation", (v) => violations.push(v));
-    await ctx.addInitScript(() => {
-      document.addEventListener("securitypolicyviolation", (e) =>
-        window.__cspViolation(`${e.violatedDirective} ${e.blockedURI} ${e.sourceFile}:${e.lineNumber}`),
-      );
-    });
-    // Only the document: a routed API request would lose Sec-Fetch-Site
-    // and be refused as cross-site.
-    await ctx.route(`${origin}/**`, async (route) => {
-      if (route.request().resourceType() !== "document") return route.continue();
-      const res = await route.fetch();
-      await route.fulfill({ response: res, headers: { ...res.headers(), "content-security-policy": CONSOLE_CSP } });
-    });
+    // A context of its own: the helper's control page must be its first.
+    const ctx = await signedInContext(browser, process.env.F0_E2E_KEY);
+    csp = await builtConsoleUnderCsp(ctx);
+    const { origin, violations } = csp;
     const p = await ctx.newPage();
     p.setDefaultTimeout(15_000);
-    p.on("console", (m) => {
-      if (/Content.Security.Policy|Refused to/i.test(m.text())) violations.push(`console: ${m.text()}`);
-    });
     await p.goto(`${origin}/settings`);
     await card(p, "Access keys").locator("tbody tr").first().waitFor();
     await card(p, "Security").waitFor();
@@ -391,7 +354,7 @@ try {
   });
 } finally {
   await browser.close();
-  if (preview) preview.kill();
+  if (csp) csp.stop();
   for (const id of created) {
     await apiJson(`/api/v1/tokens/${id}?hard=true`, { method: "DELETE" }).catch(() => {});
   }
@@ -404,40 +367,6 @@ function card(page, title) {
   return page
     .locator("div.rounded-lg.border", { has: page.getByRole("heading", { name: title, exact: true }) })
     .first();
-}
-
-/** The first file under `dirs` modified after `mtimeMs`, or null. */
-function newerThan(mtimeMs, dirs) {
-  for (const dir of dirs) {
-    for (const name of readdirSync(dir, { recursive: true })) {
-      const file = path.join(dir, String(name));
-      const st = statSync(file);
-      if (st.isFile() && st.mtimeMs > mtimeMs) return path.relative(process.cwd(), file);
-    }
-  }
-  return null;
-}
-
-function freePort() {
-  return new Promise((resolve, reject) => {
-    const srv = createServer();
-    srv.once("error", reject);
-    srv.listen(0, "127.0.0.1", () => {
-      const { port } = srv.address();
-      srv.close(() => resolve(port));
-    });
-  });
-}
-
-async function waitForHttp(url, ms = 30_000) {
-  const deadline = Date.now() + ms;
-  while (Date.now() < deadline) {
-    try {
-      if ((await fetch(url)).ok) return;
-    } catch {}
-    await sleep(300);
-  }
-  throw new Error(`timeout waiting for ${url}`);
 }
 
 if (summarize("audit UI checks") > 0) process.exit(1);

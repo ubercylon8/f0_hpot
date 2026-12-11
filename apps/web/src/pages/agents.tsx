@@ -1,8 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { DownloadCloud, Hammer, KeyRound, Plus, RefreshCw, RotateCcw, ShieldCheck, Terminal, Trash2, Upload } from "lucide-react";
 import { toast } from "sonner";
-import { api, downloadFile, type AgentRow, type Capabilities, type CodeSignCertRow, type DeploymentRow, type EnrollmentTokenRow, type ReleaseKeyRow, type SensorRow, type TokenRow } from "../api.js";
+import { api, ApiError, downloadFile, type AgentRow, type Capabilities, type CodeSignCertRow, type DeploymentRow, type EnrollmentTokenRow, type ReleaseKeyRow, type SensorRow, type TokenRow } from "../api.js";
 import { usePoll } from "@/lib/use-poll";
 import { Can, useSession } from "@/lib/session";
 import { InertText } from "@/lib/inert-text";
@@ -150,25 +150,88 @@ function OnlineDot({ agent }: { agent: AgentRow }) {
 }
 
 /**
- * A sensor's state as its agent last reported it: "running", "failed" or
- * "unknown" (explained on hover), the report's time relative with the
- * exact time on hover, its panic count when above zero, and a failure's
- * text (the agent's words, shown inert).
+ * How far a sensor's report may trail its agent's last heartbeat before it
+ * is marked old. Every heartbeat carries the state of each running sensor,
+ * and the API writes `stateAt` and `lastSeenAt` from one clock in one
+ * transaction, so a sensor the agent still reports trails by nothing. A gap
+ * means heartbeats came without it: the agent no longer runs it, or it is
+ * past the 64 states one heartbeat takes. Five minutes is five heartbeats at
+ * the default interval (60 s; the console is not told the configured one),
+ * and leaves room for an enrollment, which also sets lastSeenAt, before
+ * the first heartbeat after it.
  */
-function SensorStateLine({ sensor }: { sensor: SensorRow }) {
-  const reported = sensor.stateAt ? `reported ${localDateTime(sensor.stateAt)}` : undefined;
+const OLD_REPORT_MS = 5 * 60_000;
+
+/** Whether the sensor's report trails the agent's last heartbeat by more than OLD_REPORT_MS. */
+function reportIsOld(sensor: SensorRow, lastSeenAt: string | null): boolean {
+  if (!sensor.stateAt || !lastSeenAt) return false;
+  return Date.parse(lastSeenAt) - Date.parse(sensor.stateAt) > OLD_REPORT_MS;
+}
+
+const OLD_REPORT_NOTE =
+  "older than the agent's last heartbeat by more than five minutes: the agent has stopped reporting this sensor";
+
+/**
+ * When the state was reported. In the table: the relative time, a focusable
+ * control whose name and tooltip carry the exact time. In the drawer: both
+ * as text.
+ */
+function ReportTime({ stateAt, old, full }: { stateAt: string; old: boolean; full: boolean }) {
+  const exact = localDateTime(stateAt);
+  if (full) {
+    return (
+      <span className={old ? "text-[11px] text-warning" : "text-[11px] text-faint"}>
+        reported {timeAgo(stateAt)} ({exact}){old ? `, ${OLD_REPORT_NOTE}` : ""}
+      </span>
+    );
+  }
+  return (
+    <>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <button
+            type="button"
+            aria-label={`reported ${timeAgo(stateAt)} (${exact})${old ? `, ${OLD_REPORT_NOTE}` : ""}`}
+            className="cursor-help rounded-sm text-[11px] text-faint underline decoration-dotted underline-offset-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+          >
+            {timeAgo(stateAt)}
+          </button>
+        </TooltipTrigger>
+        <TooltipContent>
+          reported {exact}
+          {old ? `, ${OLD_REPORT_NOTE}` : ""}
+        </TooltipContent>
+      </Tooltip>
+      {old && (
+        <Badge variant="medium" className="text-[10px]" aria-hidden>
+          old
+        </Badge>
+      )}
+    </>
+  );
+}
+
+/**
+ * A sensor's state as its agent last reported it: "running", "failed" or
+ * "unknown" (explained in a tooltip), when it was reported (marked old when
+ * it trails the agent's last heartbeat, see OLD_REPORT_MS), its panic count
+ * when above zero, and a failure's text (the agent's words, shown inert).
+ * In the table (`full` false) the failure text is cut to three lines; the
+ * drawer (`full`) shows all of it.
+ */
+function SensorStateLine({
+  sensor,
+  lastSeenAt,
+  full = false,
+}: {
+  sensor: SensorRow;
+  lastSeenAt: string | null;
+  full?: boolean;
+}) {
   return (
     <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
-      {sensor.state === "running" && (
-        <span className="text-accent" title={reported}>
-          running
-        </span>
-      )}
-      {sensor.state === "failed" && (
-        <span className="text-danger" title={reported}>
-          failed
-        </span>
-      )}
+      {sensor.state === "running" && <span className="text-accent">running</span>}
+      {sensor.state === "failed" && <span className="text-danger">failed</span>}
       {sensor.state === "unknown" && (
         <Tooltip>
           <TooltipTrigger asChild>
@@ -182,13 +245,20 @@ function SensorStateLine({ sensor }: { sensor: SensorRow }) {
           </TooltipContent>
         </Tooltip>
       )}
+      {sensor.stateAt && <ReportTime stateAt={sensor.stateAt} old={reportIsOld(sensor, lastSeenAt)} full={full} />}
       {sensor.panics > 0 && (
         <span className="text-warning">
           {sensor.panics} panic{sensor.panics === 1 ? "" : "s"}
         </span>
       )}
       {sensor.state === "failed" && sensor.stateError && (
-        <span className="min-w-0 break-words text-danger/80">
+        <span
+          className={
+            full
+              ? "min-w-0 basis-full text-danger/80 wrap-anywhere"
+              : "line-clamp-3 min-w-0 basis-full text-danger/80 wrap-anywhere"
+          }
+        >
           <InertText value={sensor.stateError} />
         </span>
       )}
@@ -209,18 +279,43 @@ function reenrollOpen(agent: AgentRow): agent is AgentRow & { reenrollUntil: str
 function ReenrollSection({ agent, onChanged }: { agent: AgentRow; onChanged: () => void }) {
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const cancel = useRef<HTMLButtonElement>(null);
+  const returnFocus = useRef(false);
 
   useEffect(() => setConfirming(false), [agent.id]);
+
+  // Opening puts focus on cancel, the choice that changes nothing; closing
+  // by cancel or by success gives it back to the trigger.
+  useEffect(() => {
+    if (confirming) cancel.current?.focus();
+    else if (returnFocus.current) {
+      returnFocus.current = false;
+      trigger.current?.focus();
+    }
+  }, [confirming]);
+
+  function close() {
+    returnFocus.current = true;
+    setConfirming(false);
+  }
 
   async function allow() {
     setBusy(true);
     try {
       await api.allowReenroll(agent.id);
       toast.success("re-enrollment allowed for one hour");
-      setConfirming(false);
+      close();
       onChanged();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
+      if (err instanceof ApiError && err.status === 404) {
+        // Retired from another session meanwhile: the reload drops it.
+        toast.error("This agent was retired meanwhile: there is nothing to re-enroll.");
+        setConfirming(false);
+        onChanged();
+      } else {
+        toast.error(err instanceof Error ? err.message : String(err));
+      }
     } finally {
       setBusy(false);
     }
@@ -230,14 +325,18 @@ function ReenrollSection({ agent, onChanged }: { agent: AgentRow; onChanged: () 
     <div className="space-y-2">
       <h3 className="text-xs font-medium uppercase tracking-wider text-faint">Re-enrollment</h3>
       {reenrollOpen(agent) && (
-        <p className="text-xs text-warning" title={localDateTime(agent.reenrollUntil)}>
+        <p className="text-xs text-warning wrap-anywhere" title={localDateTime(agent.reenrollUntil)}>
           Open until {clockTime(agent.reenrollUntil)}: the next enrollment from a host named{" "}
           <InertText value={agent.hostname} className="font-mono" /> replaces this agent&apos;s key.
         </p>
       )}
       {confirming ? (
-        <div className="space-y-2 rounded-md border border-warning/30 bg-warning-dim p-3 text-xs">
-          <p className="text-foreground">
+        <div
+          role="group"
+          aria-label="Confirm allow re-enrollment"
+          className="space-y-2 rounded-md border border-warning/30 bg-warning-dim p-3 text-xs"
+        >
+          <p className="text-foreground wrap-anywhere">
             Allow one enrollment from a host named <InertText value={agent.hostname} className="font-mono" /> within
             one hour. It replaces this agent&apos;s key: the agent keeps its id, sensors and history, and the key it
             has now stops working.
@@ -254,13 +353,13 @@ function ReenrollSection({ agent, onChanged }: { agent: AgentRow; onChanged: () 
             <Button size="sm" disabled={busy} onClick={() => void allow()}>
               {busy ? "allowing…" : "confirm allow re-enrollment"}
             </Button>
-            <Button variant="outline" size="sm" onClick={() => setConfirming(false)}>
+            <Button ref={cancel} variant="outline" size="sm" onClick={close}>
               cancel
             </Button>
           </div>
         </div>
       ) : (
-        <Button variant="outline" size="sm" onClick={() => setConfirming(true)}>
+        <Button ref={trigger} variant="outline" size="sm" onClick={() => setConfirming(true)}>
           <RotateCcw className="h-3.5 w-3.5" />
           Allow re-enrollment
         </Button>
@@ -1445,8 +1544,10 @@ function AgentDrawer({
         {agent && (
           <>
             <SheetHeader>
-              <SheetTitle className="flex items-center gap-3">
-                <InertText value={agent.hostname} />
+              <SheetTitle className="flex min-w-0 items-center gap-3">
+                <span className="min-w-0 wrap-anywhere">
+                  <InertText value={agent.hostname} />
+                </span>
                 <OnlineDot agent={agent} />
               </SheetTitle>
               <SheetDescription className="font-mono text-xs">
@@ -1504,13 +1605,8 @@ function AgentDrawer({
                         → {String(s.config["token_id"] ?? "no token")}
                       </span>
                     </div>
-                    <div className="flex flex-wrap items-center gap-x-2 pl-1">
-                      <SensorStateLine sensor={s} />
-                      {s.stateAt && (
-                        <span className="text-[11px] text-faint" title={localDateTime(s.stateAt)}>
-                          reported {timeAgo(s.stateAt)}
-                        </span>
-                      )}
+                    <div className="pl-1">
+                      <SensorStateLine sensor={s} lastSeenAt={agent.lastSeenAt} full />
                     </div>
                   </div>
                 ))}
@@ -1544,7 +1640,7 @@ function AgentDrawer({
                   <h3 className="text-xs font-medium uppercase tracking-wider text-faint">Danger zone</h3>
                   {confirming ? (
                     <div className="space-y-3 rounded-md border border-danger/30 bg-danger-dim p-3">
-                      <p className="text-xs text-foreground">
+                      <p className="text-xs text-foreground wrap-anywhere">
                         Retire <strong><InertText value={agent.hostname} /></strong>? Its key stops working
                         immediately and past incidents are kept.
                       </p>
@@ -1684,7 +1780,7 @@ export function AgentsPage() {
                     />
                   </TableCell>
                 )}
-                <TableCell className="font-medium">
+                <TableCell className="max-w-64 font-medium wrap-anywhere">
                   <InertText value={a.hostname} />
                   {reenrollOpen(a) && (
                     <div className="text-[11px] font-normal text-warning" title={localDateTime(a.reenrollUntil)}>
@@ -1704,7 +1800,7 @@ export function AgentsPage() {
                         <Badge variant={s.enabled ? "outline" : "default"} className="shrink-0 font-mono text-[10px]">
                           {s.kind}
                         </Badge>
-                        <SensorStateLine sensor={s} />
+                        <SensorStateLine sensor={s} lastSeenAt={a.lastSeenAt} />
                       </span>
                     ))}
                   </span>

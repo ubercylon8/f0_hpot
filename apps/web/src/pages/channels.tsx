@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Plus, Send } from "lucide-react";
 import { toast } from "sonner";
 import { MAX_CONFIG_URL_CHARS, tokenTypeSchema, type AlertChannelFilter } from "@f0/deception-shared";
 import { api, ApiError, type AlertChannel, type ChannelDelivery } from "../api.js";
 import { usePoll } from "@/lib/use-poll";
 import { Can } from "@/lib/session";
-import { InertText } from "@/lib/inert-text";
+import { InertText, inertString } from "@/lib/inert-text";
 import { clockTime, formatDuration, timeAgo } from "@/lib/time";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { Badge } from "@/components/ui/badge";
@@ -415,8 +415,15 @@ function DeliveriesSheet({
       <SheetContent className="sm:max-w-3xl">
         <SheetHeader>
           <SheetTitle>Deliveries</SheetTitle>
-          <SheetDescription>
-            {channel ? `${channel.kind} · ${channel.label}` : ""} — most recent first
+          <SheetDescription className="wrap-anywhere">
+            {channel ? (
+              <>
+                {channel.kind} · <InertText value={channel.label} />
+              </>
+            ) : (
+              ""
+            )}{" "}
+            — most recent first
           </SheetDescription>
         </SheetHeader>
         <SheetBody>
@@ -447,7 +454,7 @@ function DeliveriesSheet({
                       </Badge>
                     </TableCell>
                     <TableCell className="text-xs">{d.attempts}</TableCell>
-                    <TableCell className="max-w-56 break-words text-xs text-muted">
+                    <TableCell className="max-w-56 text-xs text-muted wrap-anywhere">
                       {d.lastError ? <InertText value={d.lastError} /> : ""}
                     </TableCell>
                     <TableCell>
@@ -483,7 +490,26 @@ function ChannelCard({
 }) {
   const [busy, setBusy] = useState<"test" | "toggle" | "retry" | "signing" | null>(null);
   const [confirmSigning, setConfirmSigning] = useState(false);
+  const signingTrigger = useRef<HTMLButtonElement>(null);
+  const signingCancel = useRef<HTMLButtonElement>(null);
+  const returnFocus = useRef(false);
   const h = channel.health;
+
+  // Opening puts focus on cancel, the choice that changes nothing; cancel
+  // gives it back to the trigger. After a switch the trigger is gone: the
+  // channel is HMAC from then on.
+  useEffect(() => {
+    if (confirmSigning) signingCancel.current?.focus();
+    else if (returnFocus.current) {
+      returnFocus.current = false;
+      signingTrigger.current?.focus();
+    }
+  }, [confirmSigning]);
+
+  function cancelSigning() {
+    returnFocus.current = true;
+    setConfirmSigning(false);
+  }
   const unreadable = channel.storedSecretError !== undefined;
   const signing = channel.kind === "webhook" ? webhookSigning(channel) : null;
 
@@ -564,10 +590,10 @@ function ChannelCard({
         <div className="flex items-center justify-between gap-4">
           <div className="flex min-w-0 items-center gap-2.5">
             <Badge variant="accent">{KIND_LABELS[channel.kind] ?? channel.kind}</Badge>
-            <span className="truncate text-sm font-medium">
-              {channel.kind} · {channel.label}
+            <span className="min-w-0 truncate text-sm font-medium" title={inertString(channel.label)}>
+              {channel.kind} · <InertText value={channel.label} />
             </span>
-            <span className="font-mono text-xs text-faint">{channel.id}</span>
+            <span className="shrink-0 font-mono text-xs text-faint">{channel.id}</span>
             {!channel.enabled && <Badge variant="default">disabled</Badge>}
             {channel.legacyBreakerDisabled && (
               <Badge variant="high">disabled by the old circuit breaker</Badge>
@@ -608,7 +634,7 @@ function ChannelCard({
                 ● failing since {clockTime(h.failingSince)} — {h.queued} queued{nextRetry}
               </p>
               {h.lastError && (
-                <p className="break-words text-xs text-danger/80">
+                <p className="text-xs text-danger/80 wrap-anywhere">
                   {h.lastErrorClass && (
                     <Badge variant="high" className="mr-1.5" title="the kind of failure, as the API classed it">
                       {h.lastErrorClass}
@@ -640,7 +666,13 @@ function ChannelCard({
               edit
             </Button>
             {signing === "legacy" && !confirmSigning && (
-              <Button variant="outline" size="sm" disabled={busy !== null} onClick={() => setConfirmSigning(true)}>
+              <Button
+                ref={signingTrigger}
+                variant="outline"
+                size="sm"
+                disabled={busy !== null}
+                onClick={() => setConfirmSigning(true)}
+              >
                 Switch to HMAC
               </Button>
             )}
@@ -668,7 +700,11 @@ function ChannelCard({
           </Can>
         </div>
         {confirmSigning && (
-          <div className="space-y-2 rounded-md border border-warning/30 bg-warning-dim p-3 text-xs">
+          <div
+            role="group"
+            aria-label="Confirm switch to HMAC"
+            className="space-y-2 rounded-md border border-warning/30 bg-warning-dim p-3 text-xs"
+          >
             <p className="text-foreground">
               From the next delivery, requests carry an HMAC-SHA256 signature in{" "}
               <code className="font-mono">x-f0-signature-256</code> (
@@ -683,7 +719,7 @@ function ChannelCard({
               <Button size="sm" disabled={busy !== null} onClick={() => void switchToHmac()}>
                 {busy === "signing" ? "switching…" : "confirm switch to HMAC"}
               </Button>
-              <Button variant="outline" size="sm" onClick={() => setConfirmSigning(false)}>
+              <Button ref={signingCancel} variant="outline" size="sm" onClick={cancelSigning}>
                 cancel
               </Button>
             </div>

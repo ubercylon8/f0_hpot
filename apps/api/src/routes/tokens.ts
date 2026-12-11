@@ -546,10 +546,11 @@ export function registerTokenRoutes(
         return reply.code(500).send({ error: "secret_unreadable" });
       }
       switch (result.status) {
+        // Each refusal has its own stable code, as 410, 429 and 500 do here.
         case "not_found":
-          return reply.notFound("incident not found");
+          return reply.code(404).send({ error: "not_found", message: "incident not found" });
         case "nothing_captured":
-          return reply.notFound("nothing was captured for this incident");
+          return reply.code(404).send({ error: "nothing_captured", message: "nothing was captured for this incident" });
         case "expired":
           return reply.code(410).send({ error: "expired" });
         case "ok":

@@ -18,21 +18,29 @@
  */
 
 /**
- * Characters that act on the text instead of showing in it, each shown as
- * its code point:
+ * Characters that act on the text instead of showing in it, or show as
+ * nothing, each shown as its code point:
  * - every format character (Unicode category Cf): the bidirectional
  *   controls (ALM, LRM, RLM, the embeddings and overrides U+202A–U+202E,
  *   the isolates U+2066–U+2069), the zero-width space, non-joiner and
  *   joiner, the word joiner and invisible operators U+2060–U+2064, the
  *   byte-order mark, the soft hyphen U+00AD, the Mongolian vowel separator
  *   U+180E, and the tag characters U+E0001 and U+E0020–U+E007F;
+ * - the C0 and C1 controls except tab, line feed and carriage return
+ *   (U+0000–U+0008, U+000B, U+000C, U+000E–U+001F, U+007F–U+009F), and a
+ *   carriage return that is not followed by a line feed;
  * - the line and paragraph separators U+2028 and U+2029;
- * - the variation selectors U+FE00–U+FE0F and U+E0100–U+E01EF, and the
+ * - the variation selectors U+FE00–U+FE0F and U+E0100–U+E01EF, the
+ *   Mongolian free variation selectors U+180B–U+180D and U+180F, and the
  *   combining grapheme joiner U+034F, which change how a neighbour looks;
+ * - the blanks that are letters or symbols: the Hangul fillers U+115F,
+ *   U+1160, U+3164 and U+FFA0, and the Braille blank U+2800;
  * - private-use code points (category Co), which no font agrees on.
- * U+180E is listed apart for Unicode data from before it became Cf.
+ * U+180E is listed (inside U+180B–U+180F) for Unicode data from before it
+ * became Cf.
  */
-const INVISIBLE = /[\p{Cf}\p{Co}\u2028\u2029\uFE00-\uFE0F\u{E0100}-\u{E01EF}\u034F\u180E]/gu;
+const INVISIBLE =
+  /[\p{Cf}\p{Co}\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u2028\u2029\uFE00-\uFE0F\u{E0100}-\u{E01EF}\u034F\u115F\u1160\u180B-\u180F\u2800\u3164\uFFA0]|\r(?!\n)/gu;
 
 /** "U+202E" for one character. */
 function codePoint(ch: string): string {

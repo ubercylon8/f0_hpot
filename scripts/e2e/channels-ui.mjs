@@ -330,7 +330,19 @@ try {
     await page.reload();
     const c = card(page, url);
     await c.getByText("Legacy secret header", { exact: true }).waitFor();
-    await c.getByRole("button", { name: "Switch to HMAC", exact: true }).click();
+    // By keyboard: the confirmation takes focus (on cancel), and cancel gives it back.
+    const trigger = c.getByRole("button", { name: "Switch to HMAC", exact: true });
+    await trigger.focus();
+    await page.keyboard.press("Enter");
+    const group = c.getByRole("group", { name: "Confirm switch to HMAC" });
+    await group.waitFor();
+    if (!(await group.evaluate((el) => el.contains(document.activeElement)))) {
+      throw new Error("focus did not move into the confirmation");
+    }
+    await page.keyboard.press("Enter"); // the focused cancel
+    await group.waitFor({ state: "detached" });
+    if (!(await trigger.evaluate((el) => el === document.activeElement))) throw new Error("focus did not return to the trigger");
+    await trigger.click();
     // The confirmation says what the receiver must do first, and that it is one way.
     await c.getByText(/The receiver must already verify x-f0-signature-256/).waitFor();
     await c.getByText(/cannot be undone from the console/).waitFor();

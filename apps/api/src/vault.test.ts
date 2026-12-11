@@ -481,15 +481,18 @@ describe("reveal", () => {
     expect(JSON.stringify(rows)).not.toContain(pw);
   });
 
-  it("reveal answers 404 for no incident and for nothing captured", async () => {
+  it("reveal answers 404 for no incident and for nothing captured, each with its own code", async () => {
     const b = await start();
-    expect((await reveal(b.app, "inc_none")).statusCode).toBe(404);
+    const missing = await reveal(b.app, "inc_none");
+    expect(missing.statusCode).toBe(404);
+    expect(missing.json()).toEqual({ error: "not_found", message: "incident not found" });
     const agent = await agentFixture(b.app, { admin });
     const tokenId = await agent.sensorToken();
     const res = await agent.report({ tokenId, event: agentEvent(tokenId, { event: "command_execution", user: "root", command: ["id"] }) });
     expect(res.statusCode).toBe(201);
     const none = await reveal(b.app, (res.json() as { id: string }).id);
     expect(none.statusCode).toBe(404);
+    expect(none.json()).toEqual({ error: "nothing_captured", message: "nothing was captured for this incident" });
     expect(none.headers["cache-control"]).toBe("no-store");
   });
 
