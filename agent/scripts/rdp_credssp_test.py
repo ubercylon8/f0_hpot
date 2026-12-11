@@ -18,13 +18,23 @@ import sys
 import time
 
 
+def der(tag: int, content: bytes) -> bytes:
+    n = len(content)
+    if n < 0x80:
+        length = bytes([n])
+    elif n <= 0xff:
+        length = bytes([0x81, n])
+    else:
+        length = bytes([0x82]) + struct.pack(">H", n)
+    return bytes([tag]) + length + content
+
+
 def tsrequest(blob: bytes) -> bytes:
-    inner = (b"\xa1" + bytes([len(blob) + 4])
-             + b"\x30" + bytes([len(blob) + 2])
-             + b"\x04" + bytes([len(blob)]) + blob)
-    return (b"\x30" + bytes([len(inner) + 7])
-            + b"\xa0\x03\x02\x01\x05"
-            + b"\xa1" + bytes([len(inner)]) + inner)
+    # TSRequest (MS-CSSP 2.2.1): version 6, then negoTokens as
+    # [1] SEQUENCE OF SEQUENCE { [0] OCTET STRING }
+    version = der(0xa0, der(0x02, b"\x06"))
+    nego = der(0xa1, der(0x30, der(0x30, der(0xa0, der(0x04, blob)))))
+    return der(0x30, version + nego)
 
 
 def main() -> None:

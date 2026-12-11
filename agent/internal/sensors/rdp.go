@@ -28,16 +28,14 @@ func (RDPSensor) Start(ctx context.Context, cfg map[string]interface{}, report R
 	tokenID := str(cfg, "token_id", "")
 	id := Resolve(cfg, "rdp")
 	log.Printf("[rdp] identity: persona=%s computer=%s cn=%s", id.Persona.ID, id.NBComputer, id.DNSHostname)
-	// One RSA-2048 keygen per sensor generation, not per connection. NLA is
-	// the default for mstsc and for essentially every RDP scanner, so
-	// generating here would put ~100ms of CPU on the critical path of every
-	// connection — a port sweep against unbounded per-connection goroutines
-	// saturates a vCPU and can blow the TLS handshake deadline, losing the
-	// credential capture the sensor exists for. Still per-identity, still no
-	// shared mutable package state.
-	cert := selfSignedCert(id)
-	if cert == nil {
-		log.Printf("[rdp] certificate generation failed; NLA credential capture disabled")
+	// The key and certificate are loaded once per sensor generation, never
+	// per connection: an RSA-2048 keygen costs ~100ms, and NLA is the
+	// common path. They live in the state directory, so the sensor
+	// presents the same certificate across restarts, as a real host does.
+	cert, err := rdpCertificate(sensorKeys(), sensorKeyName("rdp", port, "pem"), id, time.Now())
+	if err != nil {
+		log.Printf("[rdp] no certificate (%v); NLA credential capture disabled", err)
+		cert = nil
 	}
 	handle := func(conn net.Conn, tokenID string, report Reporter) {
 		handleRDPConn(conn, tokenID, id, cert, report)
@@ -51,6 +49,10 @@ const rdpMaxPDU = 1024
 // rdpTLSPause is how long the sensor waits after the Connection Confirm
 // before starting TLS; tests shorten it.
 var rdpTLSPause = 200 * time.Millisecond
+
+// rdpAfterTLS sees each connection once TLS is up, before the sensor reads
+// from it; tests record through it.
+var rdpAfterTLS = func(c net.Conn) net.Conn { return c }
 
 // Protocol bits of RDP_NEG_REQ.requestedProtocols (MS-RDPBCGR 2.2.1.1.1)
 // and RDP_NEG_RSP.selectedProtocol (MS-RDPBCGR 2.2.1.2.1), failure codes
@@ -280,6 +282,7 @@ func handleRDPConn(conn net.Conn, tokenID string, id Identity, cert *tls.Certifi
 	if tlsConn == nil {
 		return
 	}
+	tlsConn = rdpAfterTLS(tlsConn)
 	if selected == rdpProtocolHybrid {
 		handleRDPCredSSP(tlsConn, tokenID, id, report)
 		return

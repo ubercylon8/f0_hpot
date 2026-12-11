@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/f0rt1ka/f0-deception-agent/internal/keystore"
 )
 
 // Every shipped persona must be internally consistent. The defect this
@@ -219,9 +221,9 @@ func TestRDPCertificateCommonNameMatchesTheIdentity(t *testing.T) {
 	id := Resolve(map[string]interface{}{
 		"agent_hostname": "fs-win-02", "domain": "CONTOSO", "persona": "windows-server-2019",
 	}, "rdp")
-	cert := selfSignedCert(id)
-	if cert == nil || len(cert.Certificate) == 0 {
-		t.Fatal("selfSignedCert returned nothing")
+	cert, err := rdpCertificate(keystore.Memory(), "rdp-3389.pem", id, time.Now())
+	if err != nil || len(cert.Certificate) == 0 {
+		t.Fatalf("rdpCertificate returned nothing: %v", err)
 	}
 	parsed, err := x509.ParseCertificate(cert.Certificate[0])
 	if err != nil {

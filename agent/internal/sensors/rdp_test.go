@@ -9,6 +9,9 @@ import (
 	"encoding/binary"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/f0rt1ka/f0-deception-agent/internal/keystore"
 )
 
 // rdpTPKT frames an X.224 payload in a TPKT header whose length field is
@@ -67,9 +70,10 @@ func runRDPWithCert(t *testing.T, input []byte, cert *tls.Certificate) (*scriptC
 
 func rdpTestCert(t *testing.T) *tls.Certificate {
 	t.Helper()
-	cert := selfSignedCert(Resolve(map[string]interface{}{"agent_hostname": "testhost"}, "rdp"))
-	if cert == nil {
-		t.Fatal("selfSignedCert returned nil")
+	id := Resolve(map[string]interface{}{"agent_hostname": "testhost"}, "rdp")
+	cert, err := rdpCertificate(keystore.Memory(), "rdp-3389.pem", id, time.Now())
+	if err != nil {
+		t.Fatal(err)
 	}
 	return cert
 }

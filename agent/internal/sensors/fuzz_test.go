@@ -17,6 +17,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/f0rt1ka/f0-deception-agent/internal/keystore"
 )
 
 // Fuzz targets over the parsers that read attacker bytes. Each target calls
@@ -357,9 +359,9 @@ func FuzzRDPConn(f *testing.F) {
 	// One certificate for the whole run, as RDPSensor.Start makes one per
 	// sensor generation: an NLA request then reaches the TLS handshake.
 	id := Resolve(map[string]interface{}{"agent_hostname": "fuzzhost"}, "rdp")
-	cert := selfSignedCert(id)
-	if cert == nil {
-		f.Fatal("selfSignedCert returned nil")
+	cert, err := rdpCertificate(keystore.Memory(), "rdp-3389.pem", id, time.Now())
+	if err != nil {
+		f.Fatal(err)
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
 		runToCompletion(t, func() {
@@ -407,6 +409,41 @@ func FuzzRDPConnectionRequest(f *testing.F) {
 		if !req.HasNegReq && req.Protocols != 0 {
 			t.Fatalf("protocols %#x without a negotiation request", req.Protocols)
 		}
+	})
+}
+
+func FuzzTSRequest(f *testing.F) {
+	f.Add(buildTSRequestToken(6, ntlmNegotiateMessage()))
+	f.Add(buildTSRequestToken(2, spnegoNegTokenInit(ntlmNegotiateMessage())))
+	f.Add(tsRequestWithPubKeyAuth(6, spnegoNegTokenResp(ntlmv2Authenticate())))
+	f.Add(buildTSRequestError(6, 0xC000006D))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		req, ok := parseTSRequest(data)
+		if ok && len(req.NegoToken) > len(data) {
+			t.Fatalf("a %d-byte token from %d bytes", len(req.NegoToken), len(data))
+		}
+	})
+}
+
+// FuzzRDPCredSSP drives the CredSSP handler past the TLS layer over the
+// package's in-memory connection.
+func FuzzRDPCredSSP(f *testing.F) {
+	quietLog(f)
+	f.Add(credSSPConversation(6, false))
+	f.Add(credSSPConversation(6, true))
+	f.Add(credSSPConversation(2, true))
+	f.Add(buildTSRequestToken(6, spnegoNegTokenInit([]byte{0x60, 0x03, 0x06, 0x01, 0x00})))
+	fixture, err := os.ReadFile(rdpFixtureCredSSP)
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Add(fixture)
+
+	id := Resolve(map[string]interface{}{"agent_hostname": "fuzzhost"}, "rdp")
+	f.Fuzz(func(t *testing.T, data []byte) {
+		runToCompletion(t, func() {
+			handleRDPCredSSP(newScriptConn(data), "tok", id, discardTriggers)
+		})
 	})
 }
 
