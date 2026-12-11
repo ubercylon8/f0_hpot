@@ -57,22 +57,37 @@ export function assertTokenTlsMode(mode, where) {
 }
 
 /**
- * The value of TOKEN_TLS_MODE in an .env as Compose reads it; undefined when
- * unset or empty. Compose also takes a line that is indented, starts with
+ * The text after `=` of an .env line as Compose reads it: surrounding
+ * quotes removed, or, unquoted, a trailing ` # comment` dropped.
+ */
+function composeValue(raw) {
+  const text = raw.trim();
+  const quoted = text.match(/^(['"])(.*)\1$/);
+  return (quoted ? quoted[2] : text.replace(/\s+#.*$/, "")).trim();
+}
+
+/** A line assigning `names` in any form Compose reads: indented, `export `, spaces around `=`. */
+const composeAssignment = (names) => new RegExp(`^\\s*(?:export\\s+)?(${names.join("|")})\\s*=(.*)$`);
+
+/**
+ * The value of `name` in an .env as Compose reads it; undefined when unset
+ * or empty. Compose also takes a line that is indented, starts with
  * `export ` or has spaces around `=` (parseEnv skips those), and the last
  * assignment wins.
  */
-function tokenTlsModeIn(text) {
+export function composeEnvValue(text, name) {
+  const assignment = composeAssignment([name]);
   let raw;
   for (const line of text.split(/\r?\n/)) {
-    const m = line.match(/^\s*(?:export\s+)?TOKEN_TLS_MODE\s*=(.*)$/);
-    if (m) raw = (m[1] ?? "").trim();
+    const m = line.match(assignment);
+    if (m) raw = m[2] ?? "";
   }
   if (raw === undefined) return undefined;
-  const quoted = raw.match(/^(['"])(.*)\1$/);
-  const value = (quoted ? quoted[2] : raw.replace(/\s+#.*$/, "")).trim();
+  const value = composeValue(raw);
   return value === "" ? undefined : value;
 }
+
+const tokenTlsModeIn = (text) => composeEnvValue(text, "TOKEN_TLS_MODE");
 
 /**
  * Refuse an existing .env whose TOKEN_TLS_MODE the installer cannot set up.
@@ -138,13 +153,22 @@ export function parseEnv(text) {
 }
 
 const TOKENS = ["F0_ADMIN_TOKEN", "F0_INTERNAL_SECRET", "F0_ENROLLMENT_TOKEN"];
+const TOKEN_ASSIGNMENT = composeAssignment(TOKENS);
 // Key settings of an existing install, carried over untouched.
 const KEPT_KEY_SETTINGS = ["F0_MASTER_KEY_FILE", "F0_MASTER_KEY_OLD"];
 
 /**
- * Keep what an existing .env holds, generate what is missing. A master key is
- * generated only for a new install (existing === null): a database sealed
- * under a key that is then replaced cannot be read.
+ * What the published example once held for the three tokens. A value that
+ * begins so is known to everyone: it counts as unset here, and the API
+ * refuses to start with one.
+ */
+export const PLACEHOLDER_PREFIX = "change-me";
+
+/**
+ * Keep what an existing .env holds, generate what is missing. A token that
+ * is still a placeholder is missing: a real one is generated and a note
+ * says so. A master key is generated only for a new install (existing ===
+ * null): a database sealed under a key that is then replaced cannot be read.
  */
 export function resolveSecrets(existing, random) {
   const values = {};
@@ -152,10 +176,15 @@ export function resolveSecrets(existing, random) {
   const notes = [];
   for (const key of TOKENS) {
     const kept = existing?.[key];
-    if (kept) values[key] = kept;
+    if (kept && !kept.startsWith(PLACEHOLDER_PREFIX)) values[key] = kept;
     else {
       values[key] = random(24);
       generated.push(key);
+      if (kept) {
+        notes.push(
+          `${key} in .env was a placeholder (${PLACEHOLDER_PREFIX}...), which is no secret: a new value was generated.`,
+        );
+      }
     }
   }
   if (existing === null) {
@@ -233,28 +262,59 @@ export function assertMasterKeyLinesPlain(text) {
 }
 
 /**
+ * Refuse an .env in which a line names one of the three tokens without
+ * assigning anything in a form Compose reads (`NAME: value`, `set NAME
+ * value`; a comment is fine). Such a line cannot be read here, so the
+ * installer would generate a new token beside it. Lines Compose does read
+ * (indented, `export`, spaces around `=`) are understood, not refused. The
+ * message names the line and the variable, never the value.
+ */
+export function assertTokenLinesReadable(text) {
+  const anyAssignment = /^\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*\s*=/;
+  splitLines(text).forEach(({ body }, i) => {
+    if (body.trimStart().startsWith("#")) return; // a comment, kept as it is
+    const name = TOKENS.find((n) => body.includes(n));
+    if (name && !anyAssignment.test(body)) {
+      throw new Error(
+        `.env line ${i + 1} mentions ${name} in a form the installer cannot read. ` +
+          `Rewrite it as ${name}=value and run the installer again. Nothing was written.`,
+      );
+    }
+  });
+}
+
+/**
  * The new text of an .env. A line that assigns an owned variable is replaced
  * in place when its value changes (master key variables are never replaced);
  * every other line is kept byte for byte; owned variables with a value and no
- * line are appended. An owned variable with no value is left as it is.
- * Throws, before producing anything, on a master key line it cannot parse.
+ * line are appended. An owned variable with no value is left as it is. A
+ * token line is recognised in every form Compose reads and kept byte for byte
+ * while its value, as Compose reads it, is the one wanted.
+ * Throws, before producing anything, on a master key line it cannot parse or
+ * a token line it cannot read.
  */
 export function renderEnv(existingText, values) {
   for (const [name, value] of Object.entries(values)) {
     if (/[\r\n]/.test(value)) throw new Error(`${name} must not contain a line break`);
   }
   const fresh = existingText === null;
-  if (!fresh) assertMasterKeyLinesPlain(existingText);
+  if (!fresh) {
+    assertMasterKeyLinesPlain(existingText);
+    assertTokenLinesReadable(existingText);
+  }
   const eolStyle = !fresh && existingText.includes("\r\n") ? "\r\n" : "\n";
   const lines = fresh ? ENV_HEADER.map((body) => ({ body, eol: eolStyle })).concat([{ body: "", eol: eolStyle }]) : splitLines(existingText);
   const present = new Set();
   const out = lines.map((line) => {
-    const m = line.body.match(ASSIGNMENT);
+    const plain = line.body.match(ASSIGNMENT);
+    const m = plain && OWNED_ENV_VARS.includes(plain[1]) ? plain : line.body.match(TOKEN_ASSIGNMENT);
     const name = m?.[1];
     if (!m || !name || !OWNED_ENV_VARS.includes(name)) return line;
     present.add(name);
     const next = values[name];
-    if (next === undefined || MASTER_KEY_VARS.includes(name) || (m[2] ?? "").trim() === next) return line;
+    const current = m[2] ?? "";
+    if (next === undefined || MASTER_KEY_VARS.includes(name) || current.trim() === next) return line;
+    if (TOKENS.includes(name) && composeValue(current) === next) return line;
     return { body: `${name}=${next}`, eol: line.eol };
   });
   const last = out[out.length - 1];
@@ -273,8 +333,20 @@ export function renderEnv(existingText, values) {
 export function buildEnv(existingText, answers, random) {
   assertEnvTokenTlsMode(existingText);
   assertTokenTlsMode(answers.tlsMode, "installer answers");
-  if (existingText !== null) assertMasterKeyLinesPlain(existingText);
+  if (existingText !== null) {
+    assertMasterKeyLinesPlain(existingText);
+    assertTokenLinesReadable(existingText);
+  }
   const existing = existingText === null ? null : parseEnv(existingText);
+  if (existing !== null) {
+    // The three tokens are read as Compose reads them, so a line it takes
+    // (and the API therefore runs on) is never answered with a second token.
+    for (const name of TOKENS) {
+      const value = composeEnvValue(existingText, name);
+      if (value === undefined) delete existing[name];
+      else existing[name] = value;
+    }
+  }
   const { values: secrets, generated, notes } = resolveSecrets(existing, random);
   const values = {
     F0_TOKEN_DOMAINS: answers.tokenDomain,

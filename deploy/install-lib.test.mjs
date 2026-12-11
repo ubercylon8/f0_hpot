@@ -837,6 +837,106 @@ test("install write path: mode 600, a second run keeps every secret and the oper
   assert.equal(parseEnv(readFileSync(file, "utf8")).F0_MASTER_KEY, a.F0_MASTER_KEY);
 });
 
+test("a placeholder token counts as unset: a real one is generated, with a note", () => {
+  const r = resolveSecrets(
+    { F0_ADMIN_TOKEN: "change-me-admin-token", F0_INTERNAL_SECRET: "change-me", F0_ENROLLMENT_TOKEN: "e-fake" },
+    random,
+  );
+  assert.deepEqual(r.generated, ["F0_ADMIN_TOKEN", "F0_INTERNAL_SECRET"]);
+  assert.equal(r.values.F0_ENROLLMENT_TOKEN, "e-fake");
+  for (const name of ["F0_ADMIN_TOKEN", "F0_INTERNAL_SECRET"]) {
+    assert.equal(Buffer.from(r.values[name], "base64").length, 24, name);
+    assert.ok(r.notes.some((n) => n.includes(name) && /placeholder/.test(n)), name);
+  }
+  assert.ok(!r.notes.some((n) => n.includes("F0_ENROLLMENT_TOKEN")));
+});
+
+test("an .env copied from an example that shipped placeholder credentials gets real ones", () => {
+  const text =
+    "F0_ADMIN_TOKEN=change-me-admin-token\n# mine\nF0_INTERNAL_SECRET=change-me-internal-secret\n" +
+    "F0_ENROLLMENT_TOKEN=change-me-enrollment-token\n";
+  const r = build(text);
+  assert.deepEqual(r.generated, ["F0_ADMIN_TOKEN", "F0_INTERNAL_SECRET", "F0_ENROLLMENT_TOKEN"]);
+  assert.ok(!r.text.includes("change-me"));
+  const env = parseEnv(r.text);
+  const lines = r.text.split("\n");
+  // Replaced in place, each once.
+  assert.equal(lines[0], `F0_ADMIN_TOKEN=${env.F0_ADMIN_TOKEN}`);
+  assert.equal(lines[1], "# mine");
+  for (const name of r.generated) {
+    assert.equal(Buffer.from(env[name], "base64").length, 24, name);
+    assert.equal(lines.filter((l) => l.includes(`${name}=`)).length, 1, name);
+  }
+});
+
+test("the shipped deploy/.env.example holds no credential: the installer generates all three", () => {
+  const text = readFileSync(path.join(DEPLOY, ".env.example"), "utf8");
+  assert.ok(!/^\s*[^#\s].*change-me/m.test(text), "no assignment holds a placeholder");
+  for (const name of ["F0_ADMIN_TOKEN", "F0_INTERNAL_SECRET", "F0_ENROLLMENT_TOKEN"]) {
+    assert.match(text, new RegExp(`^${name}=$`, "m"), `${name} is blank`);
+  }
+  const r = build(text);
+  for (const name of ["F0_ADMIN_TOKEN", "F0_INTERNAL_SECRET", "F0_ENROLLMENT_TOKEN"]) {
+    assert.ok(r.generated.includes(name), name);
+    assert.equal(r.text.split("\n").filter((l) => l.startsWith(`${name}=`)).length, 1, name);
+  }
+  // Compose refuses the example as it ships: the two it needs are empty.
+  const compose = readFileSync(path.join(DEPLOY, "docker-compose.yml"), "utf8");
+  assert.match(compose, /F0_ADMIN_TOKEN: \$\{F0_ADMIN_TOKEN:\?/);
+  assert.match(compose, /F0_INTERNAL_SECRET: \$\{F0_INTERNAL_SECRET:\?/);
+});
+
+test("a token line in any form Compose reads is understood and kept as it is", () => {
+  for (const name of ["F0_ADMIN_TOKEN", "F0_INTERNAL_SECRET", "F0_ENROLLMENT_TOKEN"]) {
+    for (const line of [
+      `  ${name}=tok-fake`,
+      `export ${name}=tok-fake`,
+      `${name} = tok-fake`,
+      `\texport  ${name} =tok-fake`,
+      `${name}="tok-fake"`,
+      `${name}='tok-fake'`,
+      `${name}=tok-fake # mine`,
+    ]) {
+      const text = `A=1\n${line}\nB=2\n`;
+      const r = build(text);
+      assert.equal(r.secrets[name], "tok-fake", line);
+      assert.ok(!r.generated.includes(name), line);
+      assert.ok(r.text.startsWith(text), `kept byte for byte: ${line}`);
+      assert.equal(r.text.split("\n").filter((l) => l.includes(name)).length, 1, `no second line: ${line}`);
+    }
+  }
+});
+
+test("of two token lines the last wins, whatever their form, and an empty or placeholder one is replaced in place", () => {
+  let r = build("F0_ADMIN_TOKEN=one-fake\nexport F0_ADMIN_TOKEN=two-fake\n");
+  assert.equal(r.secrets.F0_ADMIN_TOKEN, "two-fake");
+  assert.deepEqual(r.text.split("\n").slice(0, 2), ["F0_ADMIN_TOKEN=two-fake", "export F0_ADMIN_TOKEN=two-fake"]);
+  for (const line of ["export F0_ADMIN_TOKEN=", "  F0_ADMIN_TOKEN = change-me-admin-token", 'export F0_ADMIN_TOKEN=""']) {
+    r = build(`A=1\n${line}\n`);
+    assert.ok(r.generated.includes("F0_ADMIN_TOKEN"), line);
+    const lines = r.text.split("\n");
+    assert.equal(lines[1], `F0_ADMIN_TOKEN=${r.secrets.F0_ADMIN_TOKEN}`, line);
+    assert.equal(lines.filter((l) => l.includes("F0_ADMIN_TOKEN")).length, 1, line);
+  }
+});
+
+test("a token line the installer cannot read stops the install, naming the line and not the value", () => {
+  for (const [line, name] of [
+    ["F0_ADMIN_TOKEN: tok-fake", "F0_ADMIN_TOKEN"],
+    ["set F0_INTERNAL_SECRET tok-fake", "F0_INTERNAL_SECRET"],
+    ["F0_ENROLLMENT_TOKEN tok-fake", "F0_ENROLLMENT_TOKEN"],
+  ]) {
+    assert.throws(
+      () => build(`A=1\n${line}\n`),
+      (e) => e.message.includes("line 2") && e.message.includes(name) && !e.message.includes("tok-fake") && /Nothing was written/.test(e.message),
+      line,
+    );
+  }
+  // A comment, or another variable whose value names one, is not such a line.
+  const text = "# F0_ADMIN_TOKEN: see the vault\nNOTE=rotate F0_ADMIN_TOKEN yearly\n";
+  assert.ok(build(text).text.startsWith(text));
+});
+
 test("commented master key lines are comments: kept verbatim, no abort", () => {
   const text = `#F0_MASTER_KEY=${KEY}\n  # F0_MASTER_KEY_FILE=/k\n# F0_MASTER_KEY_OLD=${KEY}\nA=1\n`;
   const r = build(text);

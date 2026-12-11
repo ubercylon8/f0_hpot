@@ -155,6 +155,36 @@ const ACCESS_TABLE = [
   "GET /api/v1/status read -",
 ];
 
+describe("placeholder credentials", () => {
+  it("the API refuses to start while a token still begins with change-me, naming the variable", () => {
+    for (const name of ["F0_ADMIN_TOKEN", "F0_INTERNAL_SECRET", "F0_ENROLLMENT_TOKEN"] as const) {
+      applyEnv({ admin: true, internal: true });
+      delete process.env.F0_ENROLLMENT_TOKEN;
+      process.env[name] = "change-me-and-the-rest";
+      let thrown: unknown;
+      try {
+        open.push(buildServer({ dbPath: ":memory:" }).app);
+      } catch (err) {
+        thrown = err;
+      }
+      expect(thrown, name).toBeInstanceOf(StartupError);
+      const message = (thrown as Error).message;
+      expect(message).toContain(name);
+      expect(message).toContain("openssl rand -hex 32");
+      expect(message).not.toContain("and-the-rest");
+    }
+  });
+
+  it("starts with real values, and with the enrollment token unset", async () => {
+    applyEnv({ admin: true, internal: true });
+    delete process.env.F0_ENROLLMENT_TOKEN;
+    const built = buildServer({ dbPath: ":memory:" });
+    open.push(built.app);
+    await built.app.ready();
+    expect((await built.app.inject({ method: "GET", url: "/api/v1/status", headers: bearer(ADMIN) })).statusCode).toBe(200);
+  });
+});
+
 describe("route declarations", () => {
   it("every route is classified, and every write route names an audit action", async () => {
     const { routes } = await setup({ admin: true });

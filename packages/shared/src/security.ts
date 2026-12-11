@@ -201,3 +201,29 @@ export const retentionStatusSchema = z.object({
   auditDays: z.number().int(),
 });
 export type RetentionStatus = z.infer<typeof retentionStatusSchema>;
+
+/**
+ * What an example configuration once shipped for the admin token, the
+ * internal secret and the enrollment token. A value that begins so is known
+ * to everyone, so nothing starts with one.
+ */
+export const PLACEHOLDER_SECRET_PREFIX = "change-me";
+
+/**
+ * Why a service must not start with this environment, or null: the first
+ * of `names` whose value begins with PLACEHOLDER_SECRET_PREFIX. The message
+ * names the variable and says how to make a real value; it never holds the
+ * value itself.
+ */
+export function placeholderSecretRefusal(
+  env: Readonly<Record<string, string | undefined>>,
+  names: readonly string[],
+): string | null {
+  const name = names.find((n) => env[n]?.trim().startsWith(PLACEHOLDER_SECRET_PREFIX));
+  if (name === undefined) return null;
+  return (
+    `${name} still holds a placeholder (a value beginning with "${PLACEHOLDER_SECRET_PREFIX}"), which is public. ` +
+    `Set it to a secret of your own, for example the output of \`openssl rand -hex 32\`, ` +
+    `and give the same value to everything that uses it.`
+  );
+}

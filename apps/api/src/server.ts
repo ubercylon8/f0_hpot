@@ -3,7 +3,7 @@ import type { Socket } from "node:net";
 import Fastify, { type FastifyInstance } from "fastify";
 import sensible from "@fastify/sensible";
 import rateLimit from "@fastify/rate-limit";
-import { retentionStatusSchema } from "@f0/deception-shared";
+import { placeholderSecretRefusal, retentionStatusSchema } from "@f0/deception-shared";
 import { createDb, migrate } from "./db/index.js";
 import { registerTokenRoutes } from "./routes/tokens.js";
 import { registerAlertRoutes } from "./routes/alerts.js";
@@ -87,6 +87,9 @@ function clientErrorHandler(this: FastifyInstance, err: Error & { code?: string 
   socket.destroy(err);
 }
 
+/** The credentials the API reads from its environment; none may be a placeholder. */
+const PLACEHOLDER_CHECKED = ["F0_ADMIN_TOKEN", "F0_INTERNAL_SECRET", "F0_ENROLLMENT_TOKEN"] as const;
+
 /** A positive integer from the environment, or `fallback` for anything else. */
 function positiveIntEnv(name: string, fallback: number): number {
   const raw = process.env[name]?.trim();
@@ -99,6 +102,11 @@ export function buildServer(
   opts: { dbPath?: string; senders?: Record<string, AlertSender>; now?: () => number } = {},
 ) {
   const now = opts.now ?? Date.now;
+  // Refuses (StartupError) a token that is still the placeholder an example
+  // file once shipped: such a value is public, so a deployment running on it
+  // has no credential at all.
+  const placeholder = placeholderSecretRefusal(process.env, PLACEHOLDER_CHECKED);
+  if (placeholder) throw new StartupError(placeholder);
   // Refuses (StartupError) a retention that is not a whole number of days,
   // before anything touches the database.
   const retention = retentionStatusSchema.parse(retentionConfig(process.env));

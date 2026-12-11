@@ -14,8 +14,16 @@ import {
 } from "./forward-queue.js";
 import { runShutdown } from "./shutdown.js";
 import { startBeacon } from "./status-beacon.js";
+import { startupRefusal } from "./startup.js";
 import { createRequire } from "node:module";
 import type { GatewayStatusReport } from "@f0/deception-shared";
+
+// Before anything listens: a placeholder secret is refused, as the API refuses it.
+const refusal = startupRefusal(process.env);
+if (refusal) {
+  console.error(refusal);
+  process.exit(1);
+}
 
 const baseDomains = (process.env.F0_TOKEN_DOMAINS ?? "tokens.example.com")
   .split(",")

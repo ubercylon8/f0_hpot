@@ -15,6 +15,8 @@ import {
   agentInfoSchema,
   systemAlertCodeSchema,
   credentialRevealSchema,
+  PLACEHOLDER_SECRET_PREFIX,
+  placeholderSecretRefusal,
   type Role,
 } from "./index.js";
 
@@ -104,5 +106,31 @@ describe("credential reveal", () => {
     expect(credentialRevealSchema.safeParse({ secrets: { password: 1 } }).success).toBe(false);
     expect(credentialRevealSchema.safeParse({ secrets: {}, expired: "hashcat" }).success).toBe(false);
     expect(credentialRevealSchema.safeParse({ expired: [] }).success).toBe(false);
+  });
+});
+
+describe("placeholder secrets", () => {
+  const NAMES = ["F0_ADMIN_TOKEN", "F0_INTERNAL_SECRET", "F0_ENROLLMENT_TOKEN"];
+
+  it("names the first variable that still holds a placeholder, and never its value", () => {
+    expect(PLACEHOLDER_SECRET_PREFIX).toBe("change-me");
+    for (const name of NAMES) {
+      const refusal = placeholderSecretRefusal({ [name]: "change-me-and-the-rest" }, NAMES);
+      expect(refusal).toContain(name);
+      expect(refusal).toContain("openssl rand -hex 32");
+      expect(refusal).not.toContain("and-the-rest");
+    }
+    expect(placeholderSecretRefusal({ F0_ADMIN_TOKEN: "  change-me" }, NAMES)).toContain("F0_ADMIN_TOKEN");
+    expect(
+      placeholderSecretRefusal({ F0_ADMIN_TOKEN: "x".repeat(24), F0_ENROLLMENT_TOKEN: "change-me" }, NAMES),
+    ).toContain("F0_ENROLLMENT_TOKEN");
+  });
+
+  it("accepts unset, empty and real values, and only looks at the names given", () => {
+    expect(placeholderSecretRefusal({}, NAMES)).toBeNull();
+    expect(placeholderSecretRefusal({ F0_ADMIN_TOKEN: "", F0_INTERNAL_SECRET: "x".repeat(24) }, NAMES)).toBeNull();
+    // Only a value that begins with the placeholder: one that merely holds it is someone's own.
+    expect(placeholderSecretRefusal({ F0_ADMIN_TOKEN: "do-not-change-me" }, NAMES)).toBeNull();
+    expect(placeholderSecretRefusal({ F0_OTHER: "change-me" }, NAMES)).toBeNull();
   });
 });

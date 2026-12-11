@@ -14,6 +14,7 @@
  * (default 8444); there each caller's own bearer key is checked against the
  * API and used for that request, and F0_API_TOKEN is not used.
  */
+import { placeholderSecretRefusal } from "@f0/deception-shared";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { createServer } from "./tools.js";
 import { listenOptionsFromEnv, startHttp } from "./http.js";
@@ -26,6 +27,9 @@ async function main(): Promise<void> {
     await startHttp({ host, port, apiBase: API_BASE });
     console.log(`f0_deception MCP (streamable HTTP) listening on ${host}:${port}`);
   } else {
+    // The one credential this transport reads: never a published placeholder.
+    const refusal = placeholderSecretRefusal(process.env, ["F0_API_TOKEN"]);
+    if (refusal) throw new Error(refusal);
     const server = createServer({ apiBase: API_BASE, apiToken: process.env.F0_API_TOKEN ?? "" });
     await server.connect(new StdioServerTransport());
   }
