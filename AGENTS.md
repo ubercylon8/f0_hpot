@@ -26,7 +26,7 @@ pnpm build                   # turbo build all
 pnpm test                    # turbo test all
 pnpm typecheck               # tsc --noEmit everywhere
 pnpm dev                     # parallel dev servers
-pnpm e2e                     # the pipeline checks first (self-contained, below), then
+pnpm e2e                     # the pipeline and security checks first (self-contained, below), then
                              # `pnpm e2e:ui`: the Playwright UI suites (7 pages + sign-in). A red UI
                              # suite cannot keep the pipeline checks from running. The UI
                              # part needs the demo stack running AND seeded:
@@ -46,6 +46,11 @@ node scripts/e2e/pipeline.mjs   # outage, crash and burst checks of the alert pi
                              # temp DB); needs `pnpm build` and `make -C agent build` first.
                              # Its API, gateway and sensor listen on all interfaces while
                              # it runs; its own traffic stays on localhost
+node scripts/e2e/security.mjs   # the release's security claims, 12 checks (docs/SECURITY-OVERVIEW.md,
+                             # "How to verify"); self-contained like the pipeline script: API with a
+                             # run-time F0_MASTER_KEY, MCP over HTTP, a real agent (ssh, rdp), a local
+                             # alert receiver; also needs the ssh client and Chromium. Its API and
+                             # sensors listen on all interfaces while it runs; the rest on 127.0.0.1
 
 # smoke run (local, no root ports); without a credential the API refuses to start
 # (F0_OPEN_MODE=1 instead serves it unauthenticated, local demo only):

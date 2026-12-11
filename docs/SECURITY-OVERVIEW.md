@@ -677,12 +677,13 @@ after the table names what has none. Run the API tests with
 | The gateway rules can fail | `sh scripts/ci/semgrep-test.sh` (fixtures through `semgrep --test`, then a `child_process` import written into the real gateway directory must fail the scan) |
 | `SIGTERM` ends the API within 10 seconds with a clean database | `apps/api/src/shutdown.test.ts`: "SIGTERM ends the process within 10 seconds and leaves a clean database" |
 | The alert pipeline still survives outages, crashes and bursts | `node scripts/e2e/pipeline.mjs` (self-contained; 5 of 5) |
+| The claims above, end to end on a running stack: a password typed into a real agent's SSH sensor reaches no stored event, alert body, MCP result or database file (nor its WAL), and only an analyst's reveal returns it, audited with the operator's refusal; the webhook signature verifies; an agent cannot report another's token or re-enroll a host unasked; four attacker bytes do not stop the agent; a cross-site cookie write is refused; no start without the master key; `SIGTERM` exits 0 within 10 seconds; the built console raises no CSP violation | `node scripts/e2e/security.mjs` (self-contained; 12 of 12; needs the ssh client and Chromium) |
 
 **No automated check covers:**
 
-- the built console working under its content security policy in a
-  browser: the generated headers are checked as text, but no test loads
-  the console behind them;
+- the console behind the real Caddy: `scripts/e2e/security.mjs` check 12
+  and the UI suites load the built console under the same policy string,
+  but the test sets that header, not Caddy;
 - the containers at run time: that the services start without
   capabilities on a real daemon, and that `init-perms` re-owns the volumes
   of an existing deployment on upgrade (exercised by hand, not in CI);

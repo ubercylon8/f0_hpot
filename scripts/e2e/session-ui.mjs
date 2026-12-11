@@ -318,13 +318,21 @@ try {
     } finally {
       await page.unroute("**/api/v1/auth/logout");
     }
+    // The retry the message asks for: the same button on the same page, no
+    // reload, now that the API is reachable again.
+    await page.getByRole("button", { name: "Sign out" }).click();
+    await page.getByPlaceholder("access key").waitFor();
   });
 
   await check("9. sign out: the sign-in form, /auth/me answers 401, the cookie is gone", async () => {
-    // The session survives 9a; a reload starts from it whatever 9a found.
+    // 9a's retry signed out; when 9a stopped before it, the session is still
+    // open and this signs out. A reload starts from it whatever 9a found.
     await page.goto(CONSOLE);
-    await page.getByRole("button", { name: "Sign out" }).click();
-    await page.getByPlaceholder("access key").waitFor();
+    const signOut = page.getByRole("button", { name: "Sign out" });
+    const form = page.getByPlaceholder("access key");
+    await signOut.or(form).waitFor();
+    if ((await signOut.count()) > 0) await signOut.click();
+    await form.waitFor();
     const status = await page.evaluate(() => fetch("/api/v1/auth/me").then((r) => r.status));
     if (status !== 401) throw new Error(`/auth/me answered ${status}`);
     if ((await ctxPage.cookies()).some((c) => c.name === "f0_session")) throw new Error("cookie still set");

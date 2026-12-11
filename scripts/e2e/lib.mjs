@@ -126,6 +126,15 @@ export async function loginPage(browser, key = KEY) {
   const page = await ctx.newPage();
   page.setDefaultTimeout(10_000);
   await page.goto(CONSOLE);
+  await signInThroughForm(page, key);
+  return page;
+}
+
+/**
+ * Sign `page` (showing the console's sign-in form) in with `key` through
+ * the form, paced like every sign-in, and wait for the signed-in console.
+ */
+export async function signInThroughForm(page, key) {
   await signInPaced(async () => {
     await page.getByPlaceholder("access key").fill(key);
     const [res] = await Promise.all([
@@ -135,7 +144,6 @@ export async function loginPage(browser, key = KEY) {
     return { status: res.status(), retryAfter: res.headers()["retry-after"] };
   });
   await page.getByRole("button", { name: "Sign out" }).waitFor();
-  return page;
 }
 
 /**
@@ -368,15 +376,20 @@ function newerThan(mtimeMs, dirs) {
  * document `ctx` loads from it, and collect every violation its pages
  * report. Answers `{ origin, violations, stop }`; call `stop()` when done.
  *
- * Before it answers, it proves it can see a violation: a control page under
- * the same policy loads an off-origin image, and at least one violation
- * must be recorded. The control's violations are then dropped, so
- * `violations` holds only what the caller's own pages report, and an empty
- * list means something. `ctx` must not be used for other pages before this
- * returns. Throws when there is no build, it is older than the console's
- * sources, or the control is not seen.
+ * Before it answers, it proves it can see a violation of each kind that
+ * matters: a control page under the same policy loads an off-origin image
+ * and runs an inline script, and a violation of `img-src` and one of
+ * `script-src` must both be recorded. The control's violations are then
+ * dropped, so `violations` holds only what the caller's own pages report,
+ * and an empty list means something. `ctx` must not be used for other
+ * pages before this returns. Throws when there is no build, it is older
+ * than the console's sources, or a control is not seen.
+ *
+ * `onSpawn(child)`, when given, is called with the preview server's
+ * process as soon as it is started, so a caller that kills its children
+ * by PID on exit can include it.
  */
-export async function builtConsoleUnderCsp(ctx) {
+export async function builtConsoleUnderCsp(ctx, { onSpawn } = {}) {
   const web = fileURLToPath(new URL("../../apps/web/", import.meta.url));
   const built = path.join(web, "dist/index.html");
   if (!existsSync(built)) throw new Error("no apps/web/dist: run pnpm --filter @f0/deception-web build");
@@ -392,6 +405,7 @@ export async function builtConsoleUnderCsp(ctx) {
     [path.join(web, "node_modules/vite/bin/vite.js"), "preview", "--host", host, "--port", String(port), "--strictPort"],
     { cwd: web, env: { ...process.env, F0_API_PORT: new URL(API).port }, stdio: "ignore" },
   );
+  onSpawn?.(preview);
   const stop = () => preview.kill();
   try {
     const origin = `${new URL(CONSOLE).protocol}//${new URL(CONSOLE).hostname}:${port}`;
@@ -421,7 +435,8 @@ export async function builtConsoleUnderCsp(ctx) {
         if (/Content.Security.Policy|Refused to/i.test(m.text())) violations.push(`console: ${m.text()}`);
       }),
     );
-    // The control: one violation the policy must refuse (img-src 'self').
+    // The controls: two things the policy must refuse, an off-origin image
+    // (img-src 'self') and an inline script (script-src 'self').
     const control = await ctx.newPage();
     try {
       await control.goto(`${origin}/`);
@@ -429,10 +444,21 @@ export async function builtConsoleUnderCsp(ctx) {
         const img = document.createElement("img");
         img.src = "https://example.com/csp-control.png";
         document.body.append(img);
+        const script = document.createElement("script");
+        script.textContent = "window.__cspControlRan = true;";
+        document.body.append(script);
       });
+      const seen = (directive) => violations.some((v) => v.startsWith(directive));
       const until = Date.now() + 10_000;
-      while (violations.length === 0 && Date.now() < until) await sleep(100);
-      if (violations.length === 0) throw new Error("the CSP control saw no violation: the check cannot see any");
+      while (!(seen("img-src") && seen("script-src")) && Date.now() < until) await sleep(100);
+      for (const directive of ["img-src", "script-src"]) {
+        if (!seen(directive)) {
+          throw new Error(`the CSP control saw no ${directive} violation: the check cannot see one`);
+        }
+      }
+      if (await control.evaluate(() => window.__cspControlRan === true)) {
+        throw new Error("the CSP control's inline script ran: the policy was not applied");
+      }
     } finally {
       await control.close();
     }

@@ -48,6 +48,8 @@ const MEMO = `e2e memo ${RUN}`;
 const KEY_LABEL = `e2e-${RUN}`;
 const SIGN_VERSION = `v-e2e-${RUN}`;
 const RELEASE_DIR = process.env.F0_E2E_RELEASE_DIR ?? "agent/bin";
+// The stack's own enrollment token, as the console shows it: no setting to keep in step.
+const { enrollmentToken: ENROLL } = await apiJson("/api/v1/agent-bootstrap");
 
 const SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
 
@@ -65,7 +67,7 @@ async function seed() {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
-      enrollment_token: process.env.F0_E2E_ENROLL ?? "demo-enroll-token",
+      enrollment_token: ENROLL,
       hostname: HOST,
       platform: "linux/amd64",
       version: "1.4.2",
@@ -269,8 +271,7 @@ try {
     await page.getByRole("button", { name: "Add agent" }).click();
     const dialog = page.getByRole("dialog");
     await dialog.waitFor();
-    const enroll = process.env.F0_E2E_ENROLL ?? "demo-enroll-token";
-    await dialog.locator(`code:has-text("${enroll}")`).waitFor();
+    await dialog.locator(`code:has-text("${ENROLL}")`).waitFor();
     await dialog.locator(`code:has-text("--install")`).waitFor();
     await dialog.getByTitle("copy one-liner").waitFor();
     // create a managed per-install token: the one-liner adopts it
@@ -310,7 +311,7 @@ try {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
-          enrollment_token: process.env.F0_E2E_ENROLL ?? "demo-enroll-token",
+          enrollment_token: ENROLL,
           hostname: h,
           platform: "linux/amd64",
         }),
@@ -373,7 +374,6 @@ try {
     for (const f of ["linux-amd64", "linux-arm64", "darwin-amd64", "darwin-arm64", "windows-amd64.exe"]) {
       await page.locator(`text=f0-deception-agent-${f}`).first().waitFor();
     }
-    await page.locator("text=signed release manifest present").waitFor();
   });
 
   await check("release binary downloads with the right name and size", async () => {
@@ -424,6 +424,11 @@ try {
     await page.getByPlaceholder("version (default: dev-<date>)").fill(SIGN_VERSION);
     await page.getByRole("button", { name: "sign release dir" }).click();
     await page.waitForSelector(`text=signed manifest ${SIGN_VERSION} covering 5 file(s)`);
+    // Asserted here, after this run signed, not in the listing check: on a
+    // fresh stack no manifest exists until a run has signed one. The
+    // releases card reads it when the page loads.
+    await page.reload();
+    await page.locator("text=signed release manifest present").waitFor();
   });
 
   await check("signed manifest verifies cryptographically against the new key", async () => {
@@ -480,20 +485,26 @@ try {
     const targetDir = `/tmp/f0deploy-${RUN}`;
     const bin = path.join(RELEASE_DIR, "f0-deception-agent");
     const api = process.env.F0_E2E_API ?? "http://127.0.0.1:18443";
-    const enroll = process.env.F0_E2E_ENROLL ?? "demo-enroll-token";
     // a file-bearing token to deploy
     const tok = await apiJson("/api/v1/tokens", {
       method: "POST",
       body: JSON.stringify({ type: "word_doc", memo: `e2e-deploy-${RUN}` }),
     });
+    // The real binary enrolls under this machine's hostname, which an
+    // earlier run that stopped before its clean-up may have left enrolled:
+    // enrolling it again is refused (409) until its window is opened.
+    const host = os.hostname();
+    const stale = (await apiJson("/api/v1/agents")).find((a) => a.hostname === host);
+    if (stale) await apiJson(`/api/v1/agents/${stale.id}/reenroll`, { method: "POST" });
     // spawn the real agent binary in an isolated HOME
-    const child = spawn(bin, ["--server", api, "--enroll", enroll], {
+    const child = spawn(bin, ["--server", api, "--enroll", ENROLL], {
       env: { ...process.env, HOME: home },
       stdio: ["ignore", "ignore", "ignore"],
     });
+    let spawnError = null;
+    child.on("error", (err) => (spawnError = err));
     try {
       // wait for the agent to appear in the fleet with this host's name
-      const host = os.hostname();
       let agentRow;
       for (let i = 0; i < 20; i++) {
         const agents = await apiJson("/api/v1/agents");
@@ -501,7 +512,7 @@ try {
         if (agentRow) break;
         await new Promise((r) => setTimeout(r, 500));
       }
-      if (!agentRow) throw new Error("live agent did not enroll");
+      if (!agentRow) throw new Error(spawnError ? `the agent did not start: ${spawnError.message}` : "live agent did not enroll");
 
       // drive the console: drawer -> deploy token to host
       await page.reload();

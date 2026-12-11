@@ -1,0 +1,1083 @@
+/*
+ * Copyright 2026 The f0_hpot Authors
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * f0_hpot e2e: the release's security claims, proved against a running stack.
+ *
+ * Self-contained, like pipeline.mjs: it starts its own API (with a run-time
+ * F0_MASTER_KEY), an MCP server over HTTP, a real agent built from agent/
+ * with ssh and rdp sensors, and a local HTTP receiver that a webhook channel
+ * (HMAC) and an Elasticsearch channel send to. No gateway: no check needs one.
+ * The database, the agent's HOME (its key and spool) and every log live in
+ * one temp directory. On exit (success, failure, an uncaught error, SIGINT
+ * or SIGTERM) it kills every child it started, by PID, and removes that
+ * directory. It never prints a secret it generated; where a diagnostic
+ * needs one it prints its length.
+ *
+ * Network exposure while it runs, all on random free ports:
+ *   - the API listens on all interfaces (0.0.0.0; the API has no bind setting);
+ *   - the agent's ssh and rdp sensors listen on all interfaces (:port);
+ *   - the MCP server, the receiver and check 12's console preview listen on
+ *     127.0.0.1 only;
+ *   - the script's own traffic, the ssh client's and the browser's go to
+ *     127.0.0.1 only.
+ * Run it on a host whose firewall you trust, or in a container.
+ *
+ *   pnpm build && make -C agent build && node scripts/e2e/security.mjs
+ *   node scripts/e2e/security.mjs 3 9     # only some checks (1-12; anything else exits 2)
+ *
+ * Check 1 needs the system ssh client (OpenSSH 8.4 or later, for
+ * SSH_ASKPASS_REQUIRE); check 12 needs Chromium (lib.mjs launchBrowser) and
+ * a current build of the console (apps/web/dist).
+ *
+ * Checks (spec §6 of the security-review-readiness design; the number in
+ * brackets is the spec section each proves):
+ *   1 ssh password captured, not stored [6]   2 alert bodies and signature [6]
+ *   3 MCP [6]   4 reveal and its audit [6]   5 agent token binding [7]
+ *   6 enrollment takeover [8]   7 attacker bytes vs the agent [9]
+ *   8 cross-site write [4]   9 secrets at rest [5]   10 no start without the key [5]
+ *   11 SIGTERM [14]   12 the built console under its CSP [4.9]
+ * Each prints `PASS n …`, `FAIL n …` or `SKIP n … (depends on m)`; the exit
+ * code is 1 unless every check run passed.
+ */
+import { spawn } from "node:child_process";
+import { createHmac, generateKeyPairSync, randomBytes, timingSafeEqual } from "node:crypto";
+import { chmodSync, createWriteStream, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import http from "node:http";
+import net from "node:net";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const STARTED = Date.now();
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const API_JS = join(ROOT, "apps/api/dist/server.js");
+const MCP_JS = join(ROOT, "apps/mcp/dist/server.js");
+// `make -C agent build` writes bin/f0-deception-agent; `make release` the per-platform names.
+const AGENT_BIN = [
+  join(ROOT, "agent/bin/f0-deception-agent"),
+  join(ROOT, `agent/bin/f0-deception-agent-${process.platform}-${process.arch === "x64" ? "amd64" : process.arch}`),
+].find((p) => existsSync(p));
+
+const CHECKS = [
+  [1, "ssh password captured, not stored", sshPasswordCaptured],
+  [2, "alert bodies hold no password; webhook signature verifies", alertBodies],
+  [3, "MCP incident list holds no password; no bearer is 401", mcpListing],
+  [4, "reveal: analyst gets it, operator 403, both audited", revealGated],
+  [5, "an agent cannot report another agent's token", reportRefused],
+  [6, "enrollment cannot take over a host", enrollmentTakeover],
+  [7, "attacker bytes do not stop the agent", attackerBytes],
+  [8, "cross-site write with the session cookie is refused", crossSiteWrite],
+  [9, "no secret readable in the database files", secretsAtRest],
+  [10, "no start without F0_MASTER_KEY", noStartWithoutKey],
+  [11, "SIGTERM: exit 0 within 10 s, starts again", sigterm],
+  [12, "built console under its CSP: no violation", consoleUnderCsp],
+];
+/** A check is skipped when one it builds on ran in this run and did not pass. */
+const DEPENDS = { 2: [1], 3: [1], 4: [1], 7: [6], 9: [1] };
+
+const CHECK_NUMBERS = CHECKS.map(([n]) => n);
+const args = process.argv.slice(2);
+const unknown = args.filter((a) => !CHECK_NUMBERS.includes(Number(a)));
+if (unknown.length > 0) {
+  // A typo must not pass by running nothing.
+  console.error(`unknown check(s): ${unknown.join(" ")}; choose from ${CHECK_NUMBERS.join(" ")}`);
+  process.exit(2);
+}
+const selected = new Set(args.map(Number));
+const wants = (n) => selected.size === 0 || selected.has(n);
+
+for (const [what, path] of [["API", API_JS], ["MCP", MCP_JS], ["agent", AGENT_BIN]]) {
+  if (!path || !existsSync(path)) {
+    console.error(`${what} build not found (${path ?? "agent/bin/"}): run pnpm build && make -C agent build`);
+    process.exit(2);
+  }
+}
+
+// ---------------------------------------------------------------- secrets and output
+
+/** Letters and digits only: nothing a shell or a URL would treat specially. */
+function alnum(length) {
+  let out = "";
+  while (out.length < length) out += randomBytes(length).toString("base64").replace(/[^A-Za-z0-9]/g, "");
+  return out.slice(0, length);
+}
+
+const ADMIN = randomBytes(24).toString("hex");
+const ENROLL = randomBytes(12).toString("hex");
+const MASTER_KEY = randomBytes(32).toString("base64");
+const PASSWORD = alnum(24);
+const WEBHOOK_SECRET = alnum(32);
+const ES_PASSWORD = alnum(24);
+const CODESIGN_PASSPHRASE = alnum(24);
+const RUN = randomBytes(4).toString("hex");
+const SSH_USER = `sec${RUN}`;
+const MARKER = `security-marker-${RUN}`;
+
+/**
+ * Every value this run generated or was handed that must not appear in its
+ * output. Access keys and agent keys join as they are created. Each is
+ * replaced by `<redacted, n chars>` in every line printed.
+ */
+const SECRETS = new Set([ADMIN, ENROLL, MASTER_KEY, PASSWORD, WEBHOOK_SECRET, ES_PASSWORD, CODESIGN_PASSPHRASE]);
+const forms = (s) => [s, Buffer.from(s).toString("base64").replace(/=+$/, ""), Buffer.from(s).toString("hex")];
+
+function redact(text) {
+  let out = String(text);
+  for (const secret of SECRETS) {
+    for (const form of forms(secret)) out = out.split(form).join(`<redacted, ${secret.length} chars>`);
+  }
+  return out;
+}
+const say = (line) => console.log(redact(line));
+const sayErr = (line) => console.error(redact(line));
+
+// ---------------------------------------------------------------- lifecycle
+
+const TMP = mkdtempSync(join(tmpdir(), "f0-security-"));
+const DB_PATH = join(TMP, "f0.db");
+const AGENT_HOME = join(TMP, "agent-home");
+mkdirSync(AGENT_HOME);
+const children = new Set();
+const logs = new Map();
+
+function cleanup() {
+  for (const child of children) {
+    try {
+      process.kill(child.pid, "SIGKILL");
+    } catch {
+      // already gone
+    }
+  }
+  children.clear();
+  rmSync(TMP, { recursive: true, force: true });
+}
+process.on("exit", cleanup);
+process.on("SIGINT", () => process.exit(130));
+process.on("SIGTERM", () => process.exit(143));
+process.on("uncaughtException", (err) => {
+  sayErr(err instanceof Error ? (err.stack ?? err.message) : String(err));
+  process.exit(1);
+});
+process.on("unhandledRejection", (err) => {
+  sayErr(err instanceof Error ? (err.stack ?? err.message) : String(err));
+  process.exit(1);
+});
+
+/** Tracks `child` for the exit kill until it exits. */
+function track(child) {
+  children.add(child);
+  child.on("exit", () => children.delete(child));
+  return child;
+}
+
+/** Starts a child whose output goes to `<TMP>/<name>.log` (appended across restarts). */
+function startChild(name, cmd, argv, env) {
+  const path = join(TMP, `${name}.log`);
+  logs.set(name, path);
+  const out = createWriteStream(path, { flags: "a" });
+  const child = spawn(cmd, argv, { cwd: ROOT, env, stdio: ["ignore", "pipe", "pipe"] });
+  child.stdout.pipe(out, { end: false });
+  child.stderr.pipe(out, { end: false });
+  child.on("error", () => {}); // reported through the caller's own wait
+  return track(child);
+}
+
+const exited = (child) => child.exitCode !== null || child.signalCode !== null;
+
+/** Resolves with `{ code, signal }` once `child` has exited, or null after `ms`. */
+function waitExit(child, ms) {
+  return new Promise((done) => {
+    if (exited(child)) return done({ code: child.exitCode, signal: child.signalCode });
+    const timer = setTimeout(() => done(null), ms);
+    child.once("exit", (code, signal) => {
+      clearTimeout(timer);
+      done({ code, signal });
+    });
+  });
+}
+
+/** Sends `signal`, then SIGKILL if it has not exited after `graceMs`. */
+async function stopChild(child, signal = "SIGTERM", graceMs = 15_000) {
+  if (exited(child)) return;
+  child.kill(signal);
+  if (!(await waitExit(child, graceMs))) {
+    child.kill("SIGKILL");
+    await waitExit(child, 5_000);
+  }
+}
+
+const readLog = (name) => (logs.has(name) ? readFileSync(logs.get(name), "utf8") : "");
+
+function freeTcpPort() {
+  return new Promise((done, fail) => {
+    const srv = net.createServer();
+    srv.on("error", fail);
+    srv.listen(0, "127.0.0.1", () => {
+      const { port } = srv.address();
+      srv.close(() => done(port));
+    });
+  });
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** Polls `probe` until it returns a truthy value; throws with the last detail after `ms`. */
+async function waitUntil(what, ms, probe, every = 500) {
+  const deadline = Date.now() + ms;
+  let last = "";
+  for (;;) {
+    try {
+      const v = await probe();
+      if (v) return v;
+    } catch (err) {
+      last = err instanceof Error ? err.message : String(err);
+    }
+    if (Date.now() > deadline) throw new Error(`${what}: not within ${ms / 1000} s${last ? ` (${last})` : ""}`);
+    await sleep(every);
+  }
+}
+
+function assert(cond, message) {
+  if (!cond) throw new Error(message);
+}
+
+// ---------------------------------------------------------------- the stack
+
+const [API_PORT, MCP_PORT, SSH_PORT, RDP_PORT] = await Promise.all([
+  freeTcpPort(),
+  freeTcpPort(),
+  freeTcpPort(),
+  freeTcpPort(),
+]);
+const API = `http://127.0.0.1:${API_PORT}`;
+const MCP_URL = `http://127.0.0.1:${MCP_PORT}/`;
+
+// A clean environment: nothing from the caller's shell (F0_* or otherwise) leaks in.
+const baseEnv = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: TMP, LANG: "C.UTF-8" };
+const apiEnv = {
+  ...baseEnv,
+  F0_DB_PATH: DB_PATH,
+  F0_API_PORT: String(API_PORT),
+  F0_ADMIN_TOKEN: ADMIN,
+  F0_ENROLLMENT_TOKEN: ENROLL,
+  F0_MASTER_KEY: MASTER_KEY,
+  // Sensor config reaches the agent on its next heartbeat.
+  F0_AGENT_POLL_INTERVAL: "2",
+};
+
+// lib.mjs reads its locations when it loads. The console's sign-in cookie
+// is per host, not per port, so the API's own origin serves as CONSOLE.
+process.env.F0_E2E_API = API;
+process.env.F0_E2E_CONSOLE = API;
+const lib = await import("./lib.mjs");
+
+/**
+ * One API request. `key` is the bearer (the admin token by default; null
+ * for none). Answers `{ status, body, text, headers }`; `body` is the parsed
+ * JSON or null. Never throws on a status: callers assert what they expect.
+ */
+async function call(path, { method = "GET", body, key = ADMIN, headers = {} } = {}) {
+  for (let attempt = 0; ; attempt++) {
+    const res = await fetch(`${API}${path}`, {
+      method,
+      headers: {
+        ...(body === undefined ? {} : { "content-type": "application/json" }),
+        ...(key ? { authorization: `Bearer ${key}` } : {}),
+        ...headers,
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const text = await res.text();
+    if (res.status === 429 && attempt < 3) {
+      await sleep((Number(res.headers.get("retry-after")) || 5) * 1000 + 250);
+      continue;
+    }
+    let parsed = null;
+    try {
+      parsed = text ? JSON.parse(text) : null;
+    } catch {
+      // not JSON
+    }
+    return { status: res.status, body: parsed, text, headers: res.headers };
+  }
+}
+
+/** `call`, and the parsed body, or throws naming the status (bodies are redacted when printed). */
+async function api(path, init = {}) {
+  const res = await call(path, init);
+  if (res.status < 200 || res.status >= 300) {
+    throw new Error(`${init.method ?? "GET"} ${path}: ${res.status} ${res.text.slice(0, 200)}`);
+  }
+  return res.body;
+}
+
+let apiProc = null;
+
+async function startApi() {
+  apiProc = startChild("api", process.execPath, [API_JS], apiEnv);
+  const proc = apiProc;
+  await waitUntil("API up", 30_000, async () => {
+    if (exited(proc)) throw new Error(`the API exited (${proc.exitCode ?? proc.signalCode})`);
+    return (await call("/api/v1/status")).status === 200;
+  }, 200);
+}
+
+async function ensureApiRunning() {
+  if (!apiProc || exited(apiProc)) await startApi();
+}
+
+async function ensureApiStopped() {
+  if (apiProc) await stopChild(apiProc, "SIGTERM");
+  apiProc = null;
+}
+
+/**
+ * The receiver: records every request (path, headers, the raw body bytes)
+ * and answers 200, or 201 to an Elasticsearch `_doc` write.
+ */
+const received = [];
+const receiver = http.createServer((req, res) => {
+  const chunks = [];
+  req.on("data", (c) => chunks.push(c));
+  req.on("end", () => {
+    const raw = Buffer.concat(chunks);
+    let json = null;
+    try {
+      json = JSON.parse(raw.toString("utf8"));
+    } catch {
+      // kept raw
+    }
+    received.push({ path: req.url ?? "", headers: req.headers, raw, json, at: Date.now() });
+    const es = (req.url ?? "").endsWith("/_doc");
+    res.writeHead(es ? 201 : 200, { "content-type": "application/json" });
+    res.end(es ? '{"result":"created"}' : "{}");
+  });
+});
+await new Promise((done, fail) => {
+  receiver.once("error", fail);
+  receiver.listen(0, "127.0.0.1", done);
+});
+const RECEIVER = `http://127.0.0.1:${receiver.address().port}`;
+const webhookRequests = () => received.filter((r) => r.path === "/hook");
+const esRequests = () => received.filter((r) => r.path.startsWith("/es/"));
+
+/** True once something accepts a TCP connection on `port` (127.0.0.1). */
+function tcpOpen(port) {
+  return new Promise((done) => {
+    const s = net.connect(port, "127.0.0.1", () => {
+      s.destroy();
+      done(true);
+    });
+    s.on("error", () => done(false));
+  });
+}
+
+/** The first line the server at `port` sends (an SSH banner), or throws. */
+function bannerOf(port, ms = 5_000) {
+  return new Promise((done, fail) => {
+    const s = net.connect(port, "127.0.0.1");
+    let got = "";
+    const timer = setTimeout(() => {
+      s.destroy();
+      fail(new Error(`no banner from :${port} within ${ms / 1000} s`));
+    }, ms);
+    s.on("data", (d) => {
+      got += d.toString("latin1");
+      if (got.includes("\n")) {
+        clearTimeout(timer);
+        s.destroy();
+        done(got.split(/\r?\n/)[0]);
+      }
+    });
+    s.on("error", (err) => {
+      clearTimeout(timer);
+      fail(err);
+    });
+  });
+}
+
+const state = {
+  keys: {}, // role -> { id, key }
+  agent: null, // { id, hostname, sshToken, rdpToken }
+  agentProc: null,
+  markerToken: null,
+  codesignError: null,
+};
+
+function startAgent(withEnroll) {
+  const argv = withEnroll ? ["--server", API, "--enroll", ENROLL] : [];
+  state.agentProc = startChild("agent", AGENT_BIN, argv, { ...baseEnv, HOME: AGENT_HOME });
+  return state.agentProc;
+}
+
+const agentRow = async () => (await api("/api/v1/agents")).find((a) => a.id === state.agent.id);
+
+/** Waits until the agent's lastSeenAt is later than `after` (ms). */
+async function heartbeatAfter(after, ms = 20_000) {
+  return waitUntil("a heartbeat", ms, async () => {
+    const row = await agentRow();
+    return row && Date.parse(row.lastSeenAt) > after ? row : null;
+  });
+}
+
+async function setUp() {
+  await startApi();
+  for (const role of ["viewer", "analyst", "operator", "admin"]) {
+    const k = await api("/api/v1/auth/keys", { method: "POST", body: { label: `security ${role} ${RUN}`, role } });
+    SECRETS.add(k.key);
+    state.keys[role] = { id: k.id, key: k.key };
+  }
+  // Throttling off: every incident is sent at once, not folded into a digest.
+  await api("/api/v1/alert-channels", {
+    method: "POST",
+    body: {
+      kind: "webhook",
+      label: "security webhook",
+      throttle: false,
+      config: { url: `${RECEIVER}/hook`, secret: WEBHOOK_SECRET, signing: "hmac" },
+    },
+  });
+  await api("/api/v1/alert-channels", {
+    method: "POST",
+    body: {
+      kind: "elasticsearch",
+      label: "security elasticsearch",
+      throttle: false,
+      config: { url: `${RECEIVER}/es`, index: "f0-security", username: "elastic", password: ES_PASSWORD },
+    },
+  });
+  // A release signing key and a code-signing certificate, so their secrets are in the database.
+  await api("/api/v1/release-keys", { method: "POST", body: { label: `security ${RUN}` } });
+  const cert = await call("/api/v1/codesign-certs", {
+    method: "POST",
+    body: { label: `security ${RUN}`, generate: true, commonName: "f0 security check", passphrase: CODESIGN_PASSPHRASE },
+  });
+  if (cert.status !== 201) state.codesignError = `${cert.status} ${cert.text.slice(0, 200)}`;
+  state.markerToken = (await api("/api/v1/tokens", { method: "POST", body: { type: "web_bug", memo: MARKER } })).id;
+
+  const mcp = startChild("mcp", process.execPath, [MCP_JS], {
+    ...baseEnv,
+    F0_MCP_HTTP: "1",
+    F0_MCP_HOST: "127.0.0.1",
+    F0_MCP_PORT: String(MCP_PORT),
+    F0_API_BASE_URL: API,
+  });
+  await waitUntil("MCP up", 15_000, async () => {
+    if (exited(mcp)) throw new Error("the MCP server exited");
+    return tcpOpen(MCP_PORT);
+  }, 200);
+
+  const agentProc = startAgent(true);
+  const listed = await waitUntil("agent enrolled", 20_000, async () => {
+    if (exited(agentProc)) throw new Error("the agent exited");
+    return (await api("/api/v1/agents"))[0];
+  });
+  await api(`/api/v1/agents/${listed.id}/sensors`, {
+    method: "PUT",
+    body: {
+      sensors: [
+        { kind: "ssh", enabled: true, config: { port: SSH_PORT } },
+        { kind: "rdp", enabled: true, config: { port: RDP_PORT } },
+      ],
+    },
+  });
+  const row = (await api("/api/v1/agents")).find((a) => a.id === listed.id);
+  const tokenOf = (kind) => row.sensors.find((s) => s.kind === kind)?.config.token_id;
+  state.agent = { id: listed.id, hostname: listed.hostname, sshToken: tokenOf("ssh"), rdpToken: tokenOf("rdp") };
+  assert(state.agent.sshToken && state.agent.rdpToken, "the sensors were saved without tokens");
+  await waitUntil("ssh sensor answering", 30_000, async () => (await bannerOf(SSH_PORT, 2_000)).startsWith("SSH-"));
+  await waitUntil("rdp sensor listening", 30_000, () => tcpOpen(RDP_PORT));
+}
+
+// ---------------------------------------------------------------- the ssh login (checks 1-4, 9)
+
+/** Runs the system ssh client once against the sensor; the password comes from SSH_ASKPASS. */
+function sshLogin() {
+  const askpass = join(TMP, "askpass.sh");
+  const used = join(TMP, "askpass.used");
+  // The script hands the password to ssh through the environment, never a
+  // file (the agent's spool, inside the temp directory, holds it until sent).
+  writeFileSync(askpass, `#!/bin/sh\n: > '${used}'\nprintf '%s\\n' "$F0_SECURITY_SSH_PASSWORD"\n`);
+  chmodSync(askpass, 0o700);
+  return new Promise((done, fail) => {
+    const child = track(
+      spawn(
+        "ssh",
+        [
+          "-F", "/dev/null",
+          "-o", "StrictHostKeyChecking=no",
+          "-o", "UserKnownHostsFile=/dev/null",
+          "-o", "GlobalKnownHostsFile=/dev/null",
+          "-o", "PubkeyAuthentication=no",
+          "-o", "PreferredAuthentications=password",
+          "-o", "NumberOfPasswordPrompts=1",
+          "-o", "ConnectTimeout=10",
+          "-o", "LogLevel=ERROR",
+          "-p", String(SSH_PORT),
+          `${SSH_USER}@127.0.0.1`,
+          "exit",
+        ],
+        {
+          env: {
+            ...baseEnv,
+            SSH_ASKPASS: askpass,
+            SSH_ASKPASS_REQUIRE: "force",
+            F0_SECURITY_SSH_PASSWORD: PASSWORD,
+          },
+          stdio: ["ignore", "ignore", "pipe"],
+        },
+      ),
+    );
+    let stderr = "";
+    child.stderr.on("data", (d) => (stderr += d));
+    const timer = setTimeout(() => child.kill("SIGKILL"), 30_000);
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      fail(
+        new Error(
+          err.code === "ENOENT"
+            ? "the system ssh client is not installed (no ssh on PATH); this check needs it"
+            : `ssh could not be started: ${err.message}`,
+        ),
+      );
+    });
+    child.on("exit", (code, signal) => {
+      clearTimeout(timer);
+      done({ code, signal, stderr: stderr.trim(), askpassRan: existsSync(used) });
+    });
+  });
+}
+
+let sshIncidentPromise = null;
+
+/** The credential incident the ssh login produced (memoized: one login a run). */
+function sshIncident() {
+  sshIncidentPromise ??= (async () => {
+    const login = await sshLogin();
+    const matches = (i) => i.event?.detail?.user === SSH_USER && i.event?.detail?.event === "credential_attempt";
+    try {
+      const found = await waitUntil("the ssh credential incident", 20_000, async () =>
+        (await api(`/api/v1/incidents?token_id=${state.agent.sshToken}&limit=100`)).find(matches),
+      );
+      return { incident: found, login };
+    } catch (err) {
+      if (!login.askpassRan) {
+        throw new Error(
+          `ssh never ran SSH_ASKPASS (exit ${login.code ?? login.signal}: ${login.stderr.slice(0, 200) || "no message"}); ` +
+            "this ssh may not support SSH_ASKPASS_REQUIRE=force (OpenSSH 8.4 or later)",
+        );
+      }
+      throw new Error(`${err.message}; ssh exit ${login.code ?? login.signal}: ${login.stderr.slice(0, 200)}`);
+    }
+  })();
+  return sshIncidentPromise;
+}
+
+/** Throws when `text` holds the password in any of its plain, base64 or hex forms. */
+function assertNoPassword(text, where) {
+  for (const form of forms(PASSWORD)) assert(!text.includes(form), `${where} holds the password`);
+}
+
+// ---------------------------------------------------------------- checks
+
+/** 1. An SSH login's password reaches the vault, not the incident. */
+async function sshPasswordCaptured() {
+  const { incident, login } = await sshIncident();
+  assert(!("password" in incident.event.detail), "the event's detail has a password field");
+  const captured = Array.isArray(incident.event.captured) ? incident.event.captured : [];
+  const entry = captured.find((c) => c.name === "password");
+  assert(entry, `the event has no captured password entry (captured: ${JSON.stringify(incident.event.captured)})`);
+  assert(entry.length === PASSWORD.length, `captured length ${entry.length}, the password has ${PASSWORD.length}`);
+  const one = await call(`/api/v1/incidents/${incident.id}`);
+  assert(one.status === 200, `GET the incident: ${one.status}`);
+  assertNoPassword(one.text, "the incident read");
+  const list = await call(`/api/v1/incidents?q=${SSH_USER}`);
+  assertNoPassword(list.text, "the incident list");
+  return (
+    `ssh (askpass ${login.askpassRan ? "used" : "NOT used"}, exit ${login.code ?? login.signal}) → incident ${incident.id}: ` +
+    `captured [password, ${entry.length} chars]; no password in the event, its read or the list`
+  );
+}
+
+/** Verifies `x-f0-signature-256` over the raw body, independently of the product's code. */
+function signatureVerifies(req) {
+  const header = req.headers["x-f0-signature-256"];
+  const m = typeof header === "string" ? /^t=(\d+),v1=([0-9a-f]{64})$/.exec(header) : null;
+  if (!m) return { ok: false, why: `header ${header === undefined ? "missing" : "malformed"}` };
+  const t = Number(m[1]);
+  const expected = createHmac("sha256", WEBHOOK_SECRET).update(`${t}.`).update(req.raw).digest();
+  const given = Buffer.from(m[2], "hex");
+  if (!timingSafeEqual(expected, given)) return { ok: false, why: "MAC mismatch" };
+  if (Math.abs(Math.floor(req.at / 1000) - t) > 300) return { ok: false, why: `t is ${t}, received at ${req.at}` };
+  return { ok: true };
+}
+
+/** 2. What the channels sent holds no password, and the webhook's HMAC verifies. */
+async function alertBodies() {
+  const { incident } = await sshIncident();
+  const hook = await waitUntil("the webhook alert for the incident", 20_000, () =>
+    webhookRequests().find((r) => r.json?.kind === "incident" && r.json?.incidentId === incident.id),
+  );
+  await waitUntil("the Elasticsearch document for the incident", 20_000, () =>
+    esRequests().find((r) => r.json?.incident_id === incident.id),
+  );
+  const all = [...webhookRequests(), ...esRequests()];
+  for (const r of all) {
+    for (const form of forms(PASSWORD)) {
+      assert(!r.raw.includes(Buffer.from(form)), `a ${r.path} body holds the password`);
+    }
+  }
+  assert(hook.json.event?.captured, "the webhook body has no captured list: not the split event");
+  const hooks = webhookRequests();
+  for (const r of hooks) {
+    const v = signatureVerifies(r);
+    assert(v.ok, `a webhook signature does not verify: ${v.why}`);
+  }
+  return (
+    `${hooks.length} webhook and ${esRequests().length} Elasticsearch bodies, none with the password; ` +
+    `${hooks.length} of ${hooks.length} x-f0-signature-256 verify (HMAC-SHA256 over "<t>." + raw body)`
+  );
+}
+
+/** One MCP JSON-RPC call over HTTP; answers `{ status, text }` with the tool's text. */
+async function mcpCall(key, name, argsObj) {
+  const res = await fetch(MCP_URL, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+      ...(key ? { authorization: `Bearer ${key}` } : {}),
+    },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: argsObj } }),
+  });
+  const raw = await res.text();
+  if (res.status !== 200) return { status: res.status, text: raw };
+  const data = raw.split("\n").find((l) => l.startsWith("data:"))?.slice(5) ?? raw;
+  const result = JSON.parse(data).result;
+  return { status: res.status, isError: result?.isError, text: (result?.content ?? []).map((c) => c.text).join("") };
+}
+
+/** 3. MCP: an analyst's incident list holds no password; no bearer is refused. */
+async function mcpListing() {
+  const { incident } = await sshIncident();
+  const seen = [];
+  for (const role of ["analyst", "viewer"]) {
+    const r = await mcpCall(state.keys[role].key, "list_incidents", { limit: 50 });
+    assert(r.status === 200 && !r.isError, `list_incidents as ${role}: ${r.status} ${r.text.slice(0, 200)}`);
+    assert(r.text.includes(incident.id), `the ${role}'s list does not hold incident ${incident.id}`);
+    assertNoPassword(r.text, `the ${role}'s MCP list`);
+    seen.push(role);
+  }
+  const anonymous = await mcpCall(null, "list_incidents", { limit: 50 });
+  assert(anonymous.status === 401, `without a bearer: ${anonymous.status}, not 401`);
+  return `list_incidents as ${seen.join(" and ")} holds ${incident.id} and no password; without a bearer 401`;
+}
+
+/** 4. Reveal is for the analyst, not the operator, and both attempts are audited. */
+async function revealGated() {
+  const { incident } = await sshIncident();
+  const { analyst, operator } = state.keys;
+  const ok = await call(`/api/v1/incidents/${incident.id}/reveal`, { method: "POST", key: analyst.key });
+  assert(ok.status === 200, `analyst reveal: ${ok.status} ${ok.text.slice(0, 200)}`);
+  assert(ok.body?.secrets?.password === PASSWORD, "the analyst's reveal did not return the password typed");
+  assert(ok.headers.get("cache-control") === "no-store", `reveal cache-control: ${ok.headers.get("cache-control")}`);
+  const denied = await call(`/api/v1/incidents/${incident.id}/reveal`, { method: "POST", key: operator.key });
+  assert(denied.status === 403, `operator reveal: ${denied.status}, not 403`);
+  assertNoPassword(denied.text, "the operator's answer");
+  assert(
+    denied.body?.error === "forbidden" && denied.body?.permission === "credentials:reveal",
+    `operator reveal body: ${denied.text.slice(0, 200)}`,
+  );
+  const audit = await call("/api/v1/audit?action=credential.reveal");
+  assert(audit.status === 200, `GET /audit: ${audit.status}`);
+  assertNoPassword(audit.text, "the audit log");
+  const rows = audit.body.entries;
+  const okRows = rows.filter((r) => r.outcome === "ok");
+  const deniedRows = rows.filter((r) => r.outcome === "denied");
+  assert(okRows.length === 1 && deniedRows.length === 1, `${okRows.length} ok and ${deniedRows.length} denied rows`);
+  assert(okRows[0].actorId === analyst.id, `the ok row's actor is ${okRows[0].actorId}, not the analyst key`);
+  assert(deniedRows[0].actorId === operator.id, `the denied row's actor is ${deniedRows[0].actorId}, not the operator key`);
+  assert(rows.every((r) => r.targetId === incident.id), "a reveal row names another incident");
+  return `analyst 200 with the password (no-store), operator 403 forbidden; audit: 1 ok (analyst), 1 denied (operator)`;
+}
+
+/** Enrolls an agent named `hostname` through the API; answers the raw response. */
+function enroll(hostname) {
+  return call("/api/v1/agent/enroll", {
+    method: "POST",
+    key: null,
+    body: { enrollment_token: ENROLL, hostname, platform: "linux/amd64", version: "1.0.0" },
+  });
+}
+
+/** 5. A second agent reporting the first agent's token is refused, records nothing and raises an alert. */
+async function reportRefused() {
+  const hostname = `sec-second-${RUN}.test`;
+  const enrolled = await enroll(hostname);
+  assert(enrolled.status === 201, `enrolling the second agent: ${enrolled.status} ${enrolled.text.slice(0, 200)}`);
+  SECRETS.add(enrolled.body.agent_key);
+  const second = { id: enrolled.body.agent_id, key: enrolled.body.agent_key };
+  const total = async () => (await api("/api/v1/incidents?limit=500")).length;
+  const before = await total();
+  const res = await fetch(`${API}/api/v1/incidents`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${second.key}`, "x-agent-id": second.id },
+    body: JSON.stringify({
+      tokenId: state.agent.sshToken,
+      severity: "high",
+      event: {
+        kind: "agent",
+        timestamp: new Date().toISOString(),
+        sourceIp: "203.0.113.7",
+        detail: { sensor: "ssh", event: "credential_attempt", user: `impostor-${RUN}` },
+      },
+    }),
+  });
+  const body = await res.json().catch(() => null);
+  assert(res.status === 422, `the second agent's report: ${res.status}, not 422`);
+  assert(body?.error === "token_not_assigned", `refusal body: ${JSON.stringify(body)}`);
+  await sleep(1_000);
+  const after = await total();
+  assert(after === before, `incidents went from ${before} to ${after}`);
+  const alert = await waitUntil("agent_report_refused at the receiver", 20_000, () =>
+    webhookRequests().find((r) => r.json?.kind === "system" && r.json?.system?.code === "agent_report_refused"),
+  );
+  return (
+    `422 token_not_assigned; incidents ${before} → ${after}; ` +
+    `agent_report_refused (${alert.json.severity}) reached the receiver`
+  );
+}
+
+/** 6. An enrolled hostname cannot be enrolled again until an operator opens its window, and then only once. */
+async function enrollmentTakeover() {
+  const { id, hostname } = state.agent;
+  const first = await enroll(hostname);
+  assert(first.status === 409 && first.body?.error === "hostname_enrolled", `enrolling it again: ${first.status} ${first.text.slice(0, 200)}`);
+  const opened = await call(`/api/v1/agents/${id}/reenroll`, { method: "POST", key: state.keys.operator.key });
+  assert(opened.status === 200, `opening the window: ${opened.status}`);
+  // The host is reinstalled: the agent enrolls itself with the enrollment token again.
+  await stopChild(state.agentProc, "SIGTERM");
+  const logFrom = readLog("agent").length;
+  const agentProc = startAgent(true);
+  const seen = await waitUntil("the reinstalled agent enrolls", 20_000, () => {
+    const text = readLog("agent").slice(logFrom);
+    const enrolled = /enrolled as (\S+);/.exec(text);
+    if (enrolled) return { id: enrolled[1] };
+    // A refusal ends the agent: report it at once rather than wait out the deadline.
+    if (exited(agentProc)) return { failed: text.trim().split("\n").pop() ?? `exit ${agentProc.exitCode}` };
+    return null;
+  });
+  assert(!seen.failed, `the reinstalled agent did not enroll: ${seen.failed}`);
+  assert(seen.id === id, `the agent enrolled as ${seen.id}, not as ${id} (a new agent, not a re-enrollment)`);
+  const again = await enroll(hostname);
+  assert(again.status === 409 && again.body?.error === "hostname_enrolled", `after the re-enrollment: ${again.status}`);
+  const agents = await api("/api/v1/agents");
+  assert(agents.filter((a) => a.hostname === hostname).length === 1, "the hostname is enrolled more than once");
+  const enrollRows = (await api("/api/v1/audit?action=agent.enroll")).entries.filter(
+    (r) => r.targetId === id && r.detail?.reenrolled === true,
+  );
+  assert(enrollRows.length === 1, `${enrollRows.length} re-enrollment audit rows for the agent`);
+  // Back in service before check 7 relies on it.
+  await heartbeatAfter(Date.now());
+  await waitUntil("ssh sensor answering again", 30_000, async () => (await bannerOf(SSH_PORT, 2_000)).startsWith("SSH-"));
+  return "409 hostname_enrolled; window opened; the reinstalled agent re-enrolled as the same id (audited once); then 409 again";
+}
+
+/** 7. Four bytes of a truncated RDP header do not stop the agent. */
+async function attackerBytes() {
+  assert(state.agentProc && !exited(state.agentProc), "the agent is not running before the bytes are sent");
+  const sentAt = Date.now();
+  await new Promise((done, fail) => {
+    const s = net.connect(RDP_PORT, "127.0.0.1", () => {
+      s.end(Buffer.from([0x03, 0x00, 0x00, 0x0b]));
+    });
+    const timer = setTimeout(() => {
+      s.destroy();
+      done();
+    }, 5_000);
+    s.on("close", () => {
+      clearTimeout(timer);
+      done();
+    });
+    s.on("error", (err) => {
+      clearTimeout(timer);
+      fail(new Error(`the rdp port: ${err.message}`));
+    });
+  });
+  const row = await heartbeatAfter(sentAt);
+  assert(!exited(state.agentProc), `the agent exited (${state.agentProc.exitCode ?? state.agentProc.signalCode})`);
+  process.kill(state.agentProc.pid, 0); // throws when the process is gone
+  const banner = await bannerOf(SSH_PORT);
+  assert(banner.startsWith("SSH-2.0"), `the ssh port answered ${JSON.stringify(banner)}`);
+  const rdp = row.sensors.find((s) => s.kind === "rdp");
+  return (
+    `sent 03 00 00 0b and closed; agent pid ${state.agentProc.pid} running, heartbeat ` +
+    `${((Date.parse(row.lastSeenAt) - sentAt) / 1000).toFixed(1)} s later, ssh answers ${JSON.stringify(banner)}; ` +
+    `rdp sensor ${rdp?.state ?? "?"}, panics ${rdp?.panics ?? "?"}`
+  );
+}
+
+/** 8. A cookie-authenticated write from another site is refused; from the console's own origin it is not. */
+async function crossSiteWrite() {
+  const login = await fetch(`${API}/api/v1/auth/login`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ key: state.keys.operator.key }),
+  });
+  assert(login.status === 204, `sign-in: ${login.status}`);
+  const cookie = login.headers
+    .getSetCookie()
+    .map((c) => c.split(";")[0])
+    .find((c) => c.startsWith("f0_session="));
+  assert(cookie, "sign-in set no f0_session cookie");
+  SECRETS.add(cookie.slice("f0_session=".length));
+  const memo = `security cross-site ${RUN}`;
+  const write = (site) =>
+    call("/api/v1/tokens", {
+      method: "POST",
+      key: null,
+      headers: { cookie, "sec-fetch-site": site },
+      body: { type: "web_bug", memo },
+    });
+  const made = async () => (await api("/api/v1/tokens")).filter((t) => t.memo === memo).length;
+  try {
+    const cross = await write("cross-site");
+    assert(cross.status === 403 && cross.body?.error === "cross_site", `cross-site: ${cross.status} ${cross.text.slice(0, 200)}`);
+    assert((await made()) === 0, "the cross-site write created a token");
+    const same = await write("same-origin");
+    assert(same.status === 201, `same-origin: ${same.status} ${same.text.slice(0, 200)}`);
+    assert((await made()) === 1, "the same-origin write created no token");
+    return "cross-site: 403 cross_site and nothing created; same-origin: 201 and the token exists";
+  } finally {
+    await call("/api/v1/auth/logout", { method: "POST", key: null, headers: { cookie } });
+  }
+}
+
+/** The 16-byte DER header every PKCS#8 Ed25519 private key starts with. */
+const ED25519_PKCS8_HEADER = Buffer.from([
+  0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+]);
+{
+  const der = generateKeyPairSync("ed25519").privateKey.export({ format: "der", type: "pkcs8" });
+  assert(der.subarray(0, 16).equals(ED25519_PKCS8_HEADER), "node's PKCS#8 Ed25519 header is not the expected one");
+}
+/** Its first 15 bytes in base64 (20 characters, no padding): how every unsealed stored release key begins. */
+const RELEASE_KEY_PREFIX = ED25519_PKCS8_HEADER.subarray(0, 15).toString("base64");
+
+/** The database file and its WAL and shared-memory files that exist, with their bytes. */
+function databaseFiles() {
+  return [DB_PATH, `${DB_PATH}-wal`, `${DB_PATH}-shm`]
+    .filter((p) => existsSync(p))
+    .map((p) => ({ name: p.slice(TMP.length + 1), bytes: readFileSync(p) }));
+}
+
+/** Searches the database files for every secret; answers what was found, by name and form. */
+function scanDatabase() {
+  const needles = [];
+  const add = (what, value) => {
+    needles.push([`${what} (UTF-8)`, Buffer.from(value, "utf8")]);
+    needles.push([`${what} (UTF-16LE)`, Buffer.from(value, "utf16le")]);
+  };
+  add("the SSH password", PASSWORD);
+  add("the SSH password in base64", Buffer.from(PASSWORD).toString("base64").replace(/=+$/, ""));
+  add("the SSH password in hex", Buffer.from(PASSWORD).toString("hex"));
+  add("the webhook secret", WEBHOOK_SECRET);
+  add("the Elasticsearch password", ES_PASSWORD);
+  add("the code-signing passphrase", CODESIGN_PASSPHRASE);
+  add("an unsealed release key", RELEASE_KEY_PREFIX);
+  const files = databaseFiles();
+  const found = [];
+  for (const f of files) for (const [what, n] of needles) if (f.bytes.includes(n)) found.push(`${what} in ${f.name}`);
+  const marker = files.some((f) => f.bytes.includes(Buffer.from(MARKER)));
+  const sealed = files.reduce((sum, f) => sum + f.bytes.toString("latin1").split("f0enc:v1:").length - 1, 0);
+  return { files, found, marker, sealed, needles: needles.length };
+}
+
+const kib = (n) => `${(n / 1024).toFixed(0)} KiB`;
+
+/** 9. No secret is readable in the database files, while the API runs and after it stops. */
+async function secretsAtRest() {
+  assert(!state.codesignError, `the code-signing certificate could not be stored (${state.codesignError}): its passphrase is not in the database to look for`);
+  await ensureApiRunning();
+  await sshIncident();
+  // Every secret above has been written; give a checkpoint the chance to run.
+  await sleep(2_000);
+  const live = scanDatabase();
+  await ensureApiStopped();
+  const stopped = scanDatabase();
+  for (const [phase, scan] of [["while running", live], ["after stopping", stopped]]) {
+    assert(scan.found.length === 0, `${phase}: ${scan.found.join("; ")}`);
+    assert(scan.marker, `the control marker is not in the files ${phase}: the search reads the wrong files`);
+    assert(scan.sealed > 0, `no sealed value in the files ${phase}`);
+  }
+  const sizes = (scan) => scan.files.map((f) => `${f.name} ${kib(f.bytes.length)}`).join(", ");
+  return (
+    `${live.needles} forms of 5 secrets, none found; running: ${sizes(live)}; stopped: ${sizes(stopped)}; ` +
+    `control marker found, ${stopped.sealed} sealed values`
+  );
+}
+
+/** 10. The API refuses to start without the master key once secrets are sealed. */
+async function noStartWithoutKey() {
+  await ensureApiStopped();
+  const { F0_MASTER_KEY: _omitted, ...withoutKey } = apiEnv;
+  const port = await freeTcpPort();
+  const startedAt = Date.now();
+  const child = startChild("api-without-key", process.execPath, [API_JS], { ...withoutKey, F0_API_PORT: String(port) });
+  const result = await waitExit(child, 20_000);
+  if (!result) {
+    await stopChild(child, "SIGKILL");
+    throw new Error("the API was still running 20 s after starting without F0_MASTER_KEY");
+  }
+  const output = readLog("api-without-key");
+  const line = output.split("\n").find((l) => l.includes("F0_MASTER_KEY"));
+  assert(result.code !== 0 && result.code !== null, `the API exited with ${result.code ?? result.signal}`);
+  assert(line, `no line names F0_MASTER_KEY in its output: ${output.trim().slice(0, 300)}`);
+  return `exit ${result.code} after ${((Date.now() - startedAt) / 1000).toFixed(1)} s: "${line.trim().slice(0, 120)}"`;
+}
+
+/** 11. SIGTERM ends the API cleanly within 10 seconds, and it starts again on the same database. */
+async function sigterm() {
+  await ensureApiRunning();
+  const proc = apiProc;
+  const sentAt = Date.now();
+  proc.kill("SIGTERM");
+  const result = await waitExit(proc, 15_000);
+  const took = Date.now() - sentAt;
+  apiProc = null;
+  if (!result) {
+    proc.kill("SIGKILL");
+    await waitExit(proc, 5_000);
+    throw new Error("the API had not exited 15 s after SIGTERM");
+  }
+  assert(result.code === 0, `exit ${result.code ?? result.signal}`);
+  assert(took < 10_000, `took ${(took / 1000).toFixed(1)} s`);
+  const wal = `${DB_PATH}-wal`;
+  const walLeft = existsSync(wal) ? statSync(wal).size : 0;
+  await startApi();
+  const markerBack = (await api("/api/v1/tokens")).some((t) => t.memo === MARKER);
+  assert(markerBack, "the restarted API does not have the run's tokens: not the same database");
+  return `exit 0 in ${took} ms (WAL left: ${walLeft} bytes); started again on the same database`;
+}
+
+/** 12. The built console, under the deployment's CSP, raises no violation on any page. */
+async function consoleUnderCsp() {
+  await ensureApiRunning();
+  // An incident to open: the ssh one when this run has it, else one made here.
+  const fromSsh = (await sshIncidentPromise?.catch(() => null))?.incident.id;
+  let incidentId = fromSsh;
+  if (!incidentId) {
+    incidentId = (
+      await api("/api/v1/incidents", {
+        method: "POST",
+        body: {
+          tokenId: state.markerToken,
+          event: lib.httpEvent(state.markerToken, "203.0.113.9", `security-${RUN}`),
+        },
+      })
+    ).id;
+  }
+  const browser = await lib.launchBrowser();
+  let csp = null;
+  try {
+    const ctx = await browser.newContext();
+    csp = await lib.builtConsoleUnderCsp(ctx, { onSpawn: track });
+    const page = await ctx.newPage();
+    page.setDefaultTimeout(15_000);
+    await page.goto(`${csp.origin}/`);
+    await lib.signInThroughForm(page, state.keys.admin.key);
+    const pages = [
+      ["/", "Security Dashboard"],
+      ["/tokens", "Tokens"],
+      ["/incidents", "Incidents"],
+      ["/agents", "Agents"],
+      ["/channels", "Alert Channels"],
+      ["/settings", "Settings"],
+      ["/audit", "Audit log"],
+    ];
+    for (const [path, heading] of pages) {
+      await page.goto(`${csp.origin}${path}`);
+      await page.getByRole("heading", { name: heading, exact: true }).waitFor();
+      await page.waitForLoadState("networkidle");
+    }
+    await page.getByTestId("audit-row").first().waitFor();
+    // A token's detail.
+    await page.goto(`${csp.origin}/tokens`);
+    await page.getByText(MARKER, { exact: true }).first().click();
+    await page.getByRole("dialog").getByText(state.markerToken).first().waitFor();
+    await page.keyboard.press("Escape");
+    await lib.settle(page);
+    // An incident's detail.
+    await page.goto(`${csp.origin}/incidents?expanded=${incidentId}`);
+    await page.getByPlaceholder("triage notes…").waitFor();
+    if (fromSsh) await page.getByText("Reported by agent").waitFor();
+    // A dialog and a toast: create a token.
+    await page.goto(`${csp.origin}/tokens`);
+    await page.getByRole("button", { name: "New token" }).click();
+    const dialog = page.getByRole("dialog");
+    await dialog.waitFor();
+    await dialog.getByPlaceholder("where this is planted").fill(`security console ${RUN}`);
+    await dialog.getByRole("button", { name: "Create token" }).click();
+    await page.getByText(/^Token \S+ created$/).waitFor();
+    await page.waitForTimeout(1_000);
+    if (csp.violations.length > 0) throw new Error(csp.violations.slice(0, 5).join(" | "));
+    return (
+      `${pages.length} pages, a token's detail, an incident's detail, the New token dialog and its toast: ` +
+      "0 violations (the controls saw img-src and inline-script violations first)"
+    );
+  } finally {
+    await browser.close().catch(() => {});
+    if (csp) csp.stop();
+  }
+}
+
+// ---------------------------------------------------------------- run
+
+say(
+  `security checks: API :${API_PORT} (all interfaces), MCP 127.0.0.1:${MCP_PORT}, receiver ${RECEIVER}, ` +
+    `agent ssh :${SSH_PORT} rdp :${RDP_PORT} (all interfaces); temp directory ${TMP}`,
+);
+
+let setupError = null;
+try {
+  await setUp();
+  say(`stack up: agent ${state.agent.id} with ssh and rdp sensors, keys for viewer, analyst, operator and admin`);
+} catch (err) {
+  setupError = err instanceof Error ? err.message : String(err);
+}
+
+const outcome = new Map();
+for (const [n, name, fn] of CHECKS) {
+  if (!wants(n)) continue;
+  if (setupError) {
+    say(`FAIL ${n} ${name} — setup failed: ${setupError}`);
+    outcome.set(n, "fail");
+    continue;
+  }
+  const blocker = (DEPENDS[n] ?? []).find((d) => outcome.has(d) && outcome.get(d) !== "pass");
+  if (blocker !== undefined) {
+    say(`SKIP ${n} ${name} (depends on ${blocker})`);
+    outcome.set(n, "skip");
+    continue;
+  }
+  try {
+    const evidence = await fn();
+    say(`PASS ${n} ${name} — ${evidence}`);
+    outcome.set(n, "pass");
+  } catch (err) {
+    say(`FAIL ${n} ${name} — ${err instanceof Error ? err.message : String(err)}`);
+    outcome.set(n, "fail");
+  }
+}
+
+const passed = [...outcome.values()].filter((o) => o === "pass").length;
+say(`\n${passed}/${outcome.size} security checks passed in ${((Date.now() - STARTED) / 1000).toFixed(0)} s`);
+if (passed < outcome.size) {
+  for (const name of logs.keys()) {
+    const tail = readLog(name).trimEnd().split("\n").slice(-15).join("\n");
+    sayErr(`\n--- last lines of ${name} log ---\n${tail}`);
+  }
+}
+receiver.close();
+process.exit(passed === outcome.size ? 0 : 1);
