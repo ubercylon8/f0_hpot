@@ -164,6 +164,10 @@ export function migrate(db: Db): void {
     );
     CREATE INDEX IF NOT EXISTS alert_deliveries_due_idx ON alert_deliveries (status, next_attempt_at);
     CREATE INDEX IF NOT EXISTS alert_deliveries_channel_idx ON alert_deliveries (channel_id, created_at);
+    -- The worker's per-channel queue lookups read only pending rows, in order.
+    CREATE INDEX IF NOT EXISTS alert_deliveries_queue_idx ON alert_deliveries (channel_id, status, created_at, id);
+    -- The worker's expiry pass reads only the pending rows already past their expiry.
+    CREATE INDEX IF NOT EXISTS alert_deliveries_expiry_idx ON alert_deliveries (status, expires_at);
 
     CREATE TABLE IF NOT EXISTS pipeline_state (
       key TEXT PRIMARY KEY,

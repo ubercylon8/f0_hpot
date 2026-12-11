@@ -511,6 +511,34 @@ describe("DeliveryWorker", () => {
     expect(rec.calls).toHaveLength(2);
   });
 
+  it("finds a channel's next delivery and the expired ones through indexes", async () => {
+    addChannel("chan_a", "ok");
+    enqueue("chan_a");
+    const prepare = vi.spyOn(client, "prepare");
+    await makeWorker({ ok: recorder() }).tick();
+    const statements = prepare.mock.calls.map(([s]) => s);
+    prepare.mockRestore();
+    const planOf = (sql: string | undefined) => {
+      expect(sql).toBeDefined();
+      const params = Array.from({ length: (sql ?? "").split("?").length - 1 }, () => "x");
+      return (client.prepare(`EXPLAIN QUERY PLAN ${sql ?? ""}`).all(...params) as { detail: string }[])
+        .map((p) => p.detail)
+        .join("\n");
+    };
+    const head = statements.find(
+      (s) => s.startsWith("select") && s.includes('"alert_deliveries"."blocking" = ?') && s.includes("order by"),
+    );
+    const headPlan = planOf(head);
+    // Only this channel's pending rows are read, in order: no walk over its sent history.
+    expect(headPlan).toContain("alert_deliveries_queue_idx (channel_id=? AND status=?)");
+    expect(headPlan).not.toContain("TEMP B-TREE");
+    const expired = statements.find(
+      (s) => s.startsWith("select") && s.includes('"alert_deliveries"."expires_at" < ?'),
+    );
+    const expiredPlan = planOf(expired);
+    expect(expiredPlan).toContain("alert_deliveries_expiry_idx (status=? AND expires_at<?)");
+  });
+
   it("sweeps retention at most once a day", async () => {
     addChannel("chan_a", "rec");
     const worker = makeWorker({ rec: recorder() });
