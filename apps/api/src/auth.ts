@@ -15,7 +15,8 @@ import { hashEquals } from "./secret-compare.js";
  * Open mode — the console served without authentication — is never a
  * default. It needs F0_OPEN_MODE=1 and holds only while there is no admin
  * token, no internal secret and no row in api_keys; creating the first key
- * closes it without a restart. An API with no credentials at all and no
+ * closes it without a restart, and the last key cannot be revoked through
+ * the API while that would open it again. An API with no credentials at all and no
  * F0_OPEN_MODE=1 refuses to start (assertStartable).
  */
 
@@ -79,8 +80,9 @@ function hasAnyKey(db: Db): boolean {
 
 /**
  * Evaluated per request: open only with F0_OPEN_MODE=1 and while no
- * credential of any kind exists. Deleting the last key re-opens it only
- * when the flag is set; without it the API stays closed.
+ * credential of any kind exists. Once a key exists the key routes keep it
+ * so: they refuse to revoke the last key while the flag is set and no
+ * token or secret is (routes/auth.ts).
  */
 export function isOpenMode(db: Db, ctx: AuthContext): boolean {
   if (!ctx.openModeAllowed) return false;

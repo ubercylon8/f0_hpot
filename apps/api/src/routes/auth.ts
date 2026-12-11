@@ -168,12 +168,53 @@ export function registerAuthRoutes(
       .all();
   });
 
+  // Revoking a key must not leave the deployment without anyone who can
+  // manage keys, nor open it again. While no F0_ADMIN_TOKEN is set, the last
+  // usable admin key (not expired) is refused; and where open mode is
+  // allowed and no token or secret is set, so is the last key of any kind,
+  // because with no key left the API would admit anonymous callers again.
   app.delete("/api/v1/auth/keys/:id", { config: { permission: "keys:manage", audit: "key.revoke" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
-    const result = db.delete(apiKeys).where(eq(apiKeys.id, id)).run();
-    if (result.changes === 0) return reply.notFound("key not found");
-    return reply.send({ ok: true });
+    const t = now();
+    const outcome = db.transaction((tx): "deleted" | "not_found" | "last_admin_key" | "last_key" => {
+      const keys = tx.select({ id: apiKeys.id, role: apiKeys.role, expiresAt: apiKeys.expiresAt }).from(apiKeys).all();
+      if (!keys.some((k) => k.id === id)) return "not_found";
+      if (!ctx.adminToken) {
+        const usableAdmins = keys.filter((k) => k.role === "admin" && !keyExpired(k.expiresAt, t));
+        if (usableAdmins.length === 1 && usableAdmins[0]?.id === id) return "last_admin_key";
+        if (ctx.openModeAllowed && !ctx.internalSecret && keys.length === 1) return "last_key";
+      }
+      tx.delete(apiKeys).where(eq(apiKeys.id, id)).run();
+      return "deleted";
+    });
+    switch (outcome) {
+      case "not_found":
+        return reply.notFound("key not found");
+      case "last_admin_key":
+        return reply.code(409).send({
+          error: "last_admin_key",
+          message:
+            "This is the last usable admin key: without it nobody could manage keys. " +
+            "Create another admin key first, or set F0_ADMIN_TOKEN, then revoke this one.",
+        });
+      case "last_key":
+        return reply.code(409).send({
+          error: "last_admin_key",
+          message:
+            "This is the last access key, and F0_OPEN_MODE=1 is set: without it the console would be open to " +
+            "anyone. Create an admin key first, or set F0_ADMIN_TOKEN, then revoke this one.",
+        });
+      case "deleted":
+        return reply.send({ ok: true });
+    }
   });
+}
+
+/** Whether a key's expiry has passed at `t`; one that does not parse counts as passed (as liveKey reads it). */
+function keyExpired(expiresAt: string | null, t: number): boolean {
+  if (expiresAt === null) return false;
+  const at = Date.parse(expiresAt);
+  return !Number.isFinite(at) || t >= at;
 }
 
 /** Whom a session opened by `principal` belongs to; null for anything but a console key or the admin token. */
