@@ -9,9 +9,9 @@ plus agent-deployed honeypots/sensors, web console, and MCP server.
 
 ## Repo layout
 
-- `apps/api` — Fastify REST API + Drizzle ORM + SQLite (WAL). Source of truth for tokens, incidents, agents, alert channels.
+- `apps/api` — Fastify REST API + Drizzle ORM + SQLite (WAL). Source of truth for tokens, incidents, agents, alert channels, access keys and the audit log; seals stored secrets under the master key.
 - `apps/gateway` — public trigger catcher: HTTP catch-all (artifacts: pixel gifs, redirects) + authoritative DNS server (dns-packet/UDP).
-- `apps/web` — React 19 + Vite + Tailwind console (Phase 1+).
+- `apps/web` — React 19 + Vite + Tailwind console, seven pages (Audit for admins only); signs in with a session cookie, never stores a key.
 - `apps/mcp` — MCP server (stdio + streamable HTTP) for management/triage.
 - `packages/shared` — zod schemas; single source of truth for API validation and MCP tool definitions; a tokens-core test asserts its token-type enum matches the registry — see the note under invariant 3.
 - `packages/tokens-core` — token type registry. Each token type = `{configSchema, generate(), matchTrigger()}`.
@@ -27,7 +27,7 @@ pnpm test                    # turbo test all
 pnpm typecheck               # tsc --noEmit everywhere
 pnpm dev                     # parallel dev servers
 pnpm e2e                     # the pipeline checks first (self-contained, below), then
-                             # `pnpm e2e:ui`: the Playwright UI suites (6 pages). A red UI
+                             # `pnpm e2e:ui`: the Playwright UI suites (7 pages + sign-in). A red UI
                              # suite cannot keep the pipeline checks from running. The UI
                              # part needs the demo stack running AND seeded:
                              #   F0_E2E_ADMIN=<F0_ADMIN_TOKEN> F0_E2E_ENROLL=<F0_ENROLLMENT_TOKEN> \
@@ -47,10 +47,15 @@ node scripts/e2e/pipeline.mjs   # outage, crash and burst checks of the alert pi
                              # Its API, gateway and sensor listen on all interfaces while
                              # it runs; its own traffic stays on localhost
 
-# smoke run (local, no root ports):
-F0_DB_PATH=/tmp/f0.db F0_API_PORT=18443 F0_CLONE_ALLOW_PRIVATE=1 npx tsx src/server.ts   # in apps/api
+# smoke run (local, no root ports); without a credential the API refuses to start
+# (F0_OPEN_MODE=1 instead serves it unauthenticated, local demo only):
+F0_DB_PATH=/tmp/f0.db F0_API_PORT=18443 F0_ADMIN_TOKEN=<admin token> F0_INTERNAL_SECRET=<secret> \
+  F0_ENROLLMENT_TOKEN=<enroll token> F0_CLONE_ALLOW_PRIVATE=1 npx tsx src/server.ts   # in apps/api
                              # (F0_CLONE_ALLOW_PRIVATE=1: the UI suite clones a loopback site; local demo only)
-F0_API_BASE_URL=http://127.0.0.1:18443 F0_HTTP_PORT=18080 F0_DNS_PORT=15353 npx tsx src/server.ts  # in apps/gateway
+F0_API_BASE_URL=http://127.0.0.1:18443 F0_INTERNAL_SECRET=<secret> F0_HTTP_PORT=18080 F0_DNS_PORT=15353 \
+  npx tsx src/server.ts      # in apps/gateway
+F0_API_PORT=18443 npx vite   # in apps/web: console on http://localhost:5173; its /api proxy
+                             # targets 127.0.0.1:$F0_API_PORT (default 8443, not the smoke API)
 ```
 
 ## Conventions & invariants (do not break)
@@ -59,10 +64,14 @@ F0_API_BASE_URL=http://127.0.0.1:18443 F0_HTTP_PORT=18080 F0_DNS_PORT=15353 npx 
 2. **Token id may sit at ANY label depth** under the base domain (`sub.<id>.tokens.example.com`). The gateway forwards every matching candidate label; the API drops ids that aren't live tokens (404 is benign in gateway logs).
 3. All cross-app data shapes should live in `packages/shared` zod schemas — never redefine them locally. `apps/mcp` derives its token-type enum from `tokenTypeSchema`; it still hand-declares a few inline response shapes, which are read-only and local to one tool.
 4. New token types = one file in `packages/tokens-core/src/` implementing `TokenTypeDefinition` + registration. Trigger rules in `matchTrigger` must mirror artifact paths served by the gateway's `artifactResponder`.
-5. The gateway parses attacker-controlled input by definition: cap sizes, never shell out, no dynamic path→filesystem mapping. In `apps/gateway/src` the Semgrep rules `gateway-no-dangerous-import`, `gateway-no-eval` and `gateway-no-process-escape` forbid importing or requiring `child_process`, `fs` (and any sub-path), `worker_threads`, `vm`, `cluster`, `sqlite`, `inspector` and `repl` (including through `createRequire(...)("fs")`), `eval`/`Function`, string timers, and `process.binding`/`dlopen`/`mainModule`/`_linkedBinding`; CI runs their fixtures through `semgrep --test` and a canary proves that a violation in the real directory fails the scan. They are a syntactic guard, not a sandbox: a computed or obfuscated module name, third-party packages the gateway depends on, and code in the workspace packages it imports (`packages/shared`, `packages/tokens-core`) are not covered and remain a reviewer's obligation. Size caps are not a lint: the gateway cuts every field of an event to `EVENT_CAPS` before forwarding (tested in `apps/gateway/src/event-caps.test.ts` and the HTTP test that checks a hostile request against the schema), and the API's `reportedEventSchema` refuses anything larger. See `ARCHITECTURE.md` (Components).
+5. The gateway parses attacker-controlled input by definition: cap sizes, never shell out, no dynamic path→filesystem mapping. In `apps/gateway/src` the Semgrep rules `gateway-no-dangerous-import`, `gateway-no-eval` and `gateway-no-process-escape` forbid importing or requiring `child_process`, `fs` (and any sub-path), `worker_threads`, `vm`, `cluster`, `sqlite`, `inspector` and `repl` (including through `createRequire(...)("fs")`), `eval`/`Function`, string timers, and `process.binding`/`dlopen`/`mainModule`/`_linkedBinding`; CI runs their fixtures through `semgrep --test` and a canary proves that a violation in the real directory fails the scan. They are a syntactic guard, not a sandbox: a computed or obfuscated module name, third-party packages the gateway depends on, and code in the workspace packages it imports (`packages/shared`, `packages/tokens-core`) are not covered and remain a reviewer's obligation. Size caps are not a lint: the gateway cuts every field of an event to `EVENT_CAPS` before forwarding (tested in `apps/gateway/src/event-caps.test.ts` and the HTTP test that checks a hostile request against the schema), and the API's `reportedEventSchema` refuses an event whose source IP, HTTP path, host, user agent, referer, accept-language or headers (value length and count), DNS query name, or SMTP from, to or subject is over its cap, or whose `detail` is not an object; every other field passes through, bounded only by the 128 KiB body limit of `POST /api/v1/incidents`. See `ARCHITECTURE.md` (Components).
 6. No secrets in code; config via env (`F0_*`). `.env.example` documents each var.
 7. TypeScript strict mode; `noUncheckedIndexedAccess` on — handle undefined explicitly.
 8. Apache-2.0; keep license headers on new source files.
+9. **Every API route declares its access** in its Fastify `config` — a `permission`, a non-console `scope` (`internal`, `agent`, `enrollment`), or both — or it answers `500 route_unclassified` to everyone and fails `authz.test.ts`. Such a route learns its caller only from `resolvePrincipal` (`apps/api/src/principal.ts`) and never checks a credential itself; one needing a permission other than `read` and no scope also names its `audit` action. The one exception is `scope: "open"`: its handler authenticates the caller itself (sign-in, sign-out, agent enrollment and heartbeat) and a comment where it is declared says so.
+10. Secrets in the database are sealed through `apps/api/src/sealing.ts`; a new secret column is added to `SEALED_COLUMNS` (`apps/api/src/sealed-columns.ts`). Hashed credentials (keys, session ids) stay hashed.
+11. A captured credential field is added to both lists: `CAPTURED_CREDENTIAL_FIELDS` in `packages/shared/src/security.ts` and `CapturedFields` in `agent/internal/sensors/captured.go`. Ingest moves those fields to the vault; nothing downstream may read them from an event.
+12. The agent event path (the sensor's own severity, no `matchTrigger`) is for agent principals only, and an agent reports only tokens bound to it (`agent_tokens`, filled when a sensor or deployment gives it one); anything else is `422 token_not_assigned`. A gateway or console event is always judged by the token's rules.
 
 ## Env vars
 
@@ -80,12 +89,12 @@ F0_API_BASE_URL=http://127.0.0.1:18443 F0_HTTP_PORT=18080 F0_DNS_PORT=15353 npx 
 | `F0_MAX_ALERTS_PER_MINUTE` | api | `1` | alert throttle per (token, source IP): immediate alerts in the first 60 s window |
 | `F0_MAX_ALERTS_PER_TOKEN_PER_MINUTE` | api | `10` | immediate-alert ceiling per token across all sources; hits beyond it go to a digest |
 | `F0_ALERT_MAX_AGE_HOURS` | api | `24` | age at which an undelivered alert is given up (delivery marked `dead`) |
-| `F0_TRUSTED_PROXIES` | api, gateway | unset (no proxy trusted) | comma-separated proxy IPs or CIDRs whose `X-Forwarded-For` is trusted; name the proxy alone, never a network |
+| `F0_TRUSTED_PROXIES` | api, gateway | unset (no proxy trusted) | comma-separated proxy IPs or CIDRs whose `X-Forwarded-For` is trusted; name the proxy alone, never a network. On the API it also decides the session cookie's `Secure` attribute (through `X-Forwarded-Proto`) and the host used in the cross-site check (`X-Forwarded-Host`) |
 | `F0_PROXY_IP` | deploy (compose) | `172.28.0.10` | fixed address of the Caddy (console) container on the compose network; compose sets `F0_TRUSTED_PROXIES` to it for the api and gateway. Must lie inside `F0_COMPOSE_SUBNET` |
 | `F0_COMPOSE_SUBNET` | deploy (compose) | `172.28.0.0/24` | subnet of the compose network; change it (and `F0_PROXY_IP`) only if it collides with an existing network |
 | `F0_GEOIP_DB` | api | unset (disabled) | MaxMind .mmdb path for incident source-IP geo enrichment |
 | `F0_CLONE_ALLOW_PRIVATE` | api | unset | `1` lets website clone reach loopback, private and link-local addresses (labs only). Even unset, a `tokens:write` caller can tell a refused internal name (`unresolvable` or `private_address`, never the address), probe ports of public hosts through clone errors, and read any public URL as the server sees it: that is what a clone is |
-| `F0_ADMIN_TOKEN` | api | unset | console master key; bootstrap for `POST /api/v1/auth/keys` |
+| `F0_ADMIN_TOKEN` | api | unset | environment admin credential (role `admin`, as a bearer or to sign in to the console); bootstrap for `POST /api/v1/auth/keys`. Not an encryption key: that is `F0_MASTER_KEY` |
 | `F0_OPEN_MODE` | api | unset | `1` allows an API with no credentials to serve the console unauthenticated; without it such an API refuses to start |
 | `F0_INTERNAL_SECRET` | api, gateway | unset | gateway→API shared secret (incident forwarding, internal-config/page) |
 | `F0_MASTER_KEY` / `F0_MASTER_KEY_FILE` | api | unset | key-encryption key for stored secrets, 32 bytes base64 (or a file holding it); without one, secrets are stored in plaintext. The installer generates one for a new install and never changes an existing one |
@@ -103,7 +112,8 @@ F0_API_BASE_URL=http://127.0.0.1:18443 F0_HTTP_PORT=18080 F0_DNS_PORT=15353 npx 
 
 - **Trigger authority is per-token-type at the API**: the gateway forwards candidate
   events; `POST /api/v1/incidents` runs the token's own `matchTrigger` before recording.
-  Severity comes from that match, not the gateway.
+  Severity comes from that match, not the gateway. Only a request made with an agent
+  key skips the match (invariant 12).
 - Token ids may be in hostname labels OR the first path segment (apex-hosted
   artifacts like documents embed `https://base.domain/<tokenId>/pixel.gif`).
 - Agent sensors reference managed token ids so honeypot hits stay linked to
@@ -122,3 +132,7 @@ F0_API_BASE_URL=http://127.0.0.1:18443 F0_HTTP_PORT=18080 F0_DNS_PORT=15353 npx 
   self-updates, CI (build/test/semgrep/gitleaks)
 - P7 ✅ web console overhaul → f0_hpot (A–G: stats/fleet APIs, dark-SOC
   design system, dashboard, tokens/agents/channels/settings UX)
+- P8 ✅ security: roles + sessions, audit log, sealed secrets,
+  credential vault + retention, agent token binding + re-enrollment window,
+  tamper alerts, gateway caps + Semgrep gate, outbound guard, webhook HMAC,
+  unprivileged containers, release SBOM + provenance (`docs/SECURITY-OVERVIEW.md`)

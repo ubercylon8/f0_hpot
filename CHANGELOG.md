@@ -8,53 +8,244 @@ public release rather than reconstructing a history that predates it.
 
 ## [Unreleased]
 
+Security: every action is tied to a named access key with a role and
+written to an audit log; the console holds a session, never a key; stored
+secrets and captured credentials are encrypted under a master key;
+captured credentials leave the API only through an audited reveal and
+expire; an agent can report only its own tokens, and an enrolled host
+cannot be taken over by enrolling again; the operator is told when an
+agent goes silent or a sensor fails. `docs/SECURITY-OVERVIEW.md` states what is protected and
+what is not.
+
 Durable alert delivery: an event a sensor or the gateway has accepted
 becomes exactly one incident even when the console was unreachable, and
 every alert is retried until it is delivered or expires. See
 `docs/ALERTING.md` and the trigger flow in `ARCHITECTURE.md`.
 
-### Changed
+### Upgrade notes
 
-- **A persistent source now produces one alert and then digests**, not one
-  alert a minute. Further hits are counted and reported in digests whose
-  windows grow 60 s → 5 min → 15 min → 60 min; every hit is still counted
-  in a message. Channels that want every hit can be switched to
-  every-incident mode.
-- **One token is capped at ten immediate alerts a minute** across all its
-  sources (`F0_MAX_ALERTS_PER_TOKEN_PER_MINUTE`); hits beyond it are
-  reported in one token-level digest naming the top sources.
-- **A failing channel is no longer disabled.** Five failures used to turn a
-  channel off silently. Now three consecutive failures mark it `failing`,
-  its alerts keep queueing, the other channels are told, and it recovers on
-  its own when the receiver comes back.
-- `POST /api/v1/alert-channels` requires `label`. Existing channels were
-  named `<kind> <n>`.
-- An incident's `seenAt` is the time the event happened (taken from the
-  event when it is plausible), and the new `receivedAt` is the time the
-  API recorded it. Delayed delivery no longer misdates an intrusion.
-- **Rate limits are now actually enforced.** Before this release the
-  limiter was registered but applied to no route. A client over 300
-  requests a minute from one address now gets `429` with `Retry-After`.
-  Incident ingest is limited per authenticated principal instead: the
-  gateway is exempt and each agent has its own bucket of 600 a minute.
-- The gateway records an IPv4-mapped IPv6 source (`::ffff:a.b.c.d`) as
-  plain IPv4.
-- The agent no longer follows HTTP redirects on enrollment, heartbeat or
-  incident report: its enrollment token and key go to the configured
-  console only. Enrolling against an address that redirects (for example
-  `http://` to `https://`) now fails with an error naming the redirect;
-  give the agent the address that answers directly.
-- Agent credentials are accepted only on `POST /api/v1/incidents`, no
-  longer on the gateway status route.
-- `POST /api/v1/incidents` refuses (`400`) an event whose `sourceIp` is not
-  a string of at most 64 characters, or whose `http`, `dns` or `smtp` part
-  is not an object. Every event the gateway and the agent's sensors send
-  passes. A source address in a syslog or Loki incident line can no longer
-  add a line or a field, and an alert a sender cannot render fails alone
-  instead of holding back its channel's queue.
+Read these before upgrading; the first two concern data you cannot get
+back.
+
+1. **Before you upgrade, back up the database; there is no way back
+   without it.**
+   - Stop the API (`docker compose -f deploy/docker-compose.yml stop api`)
+     and copy the database volume as `deploy/README.md` ("Operations")
+     shows. The copy holds every channel secret, signing key and captured
+     credential in plaintext: store it like a secret, keep it only until
+     you are satisfied with the upgrade, then destroy it.
+   - Once the new version has started, the old one cannot take its
+     database back: captured credential values are moved out of incidents
+     and alert payloads (and later deleted, note 2), stored events and
+     alert payloads are rewritten, and with a master key the sealed values
+     cannot be read by the old version. Going back means restoring that
+     copy and losing everything recorded since.
+   - The first start converts the stored incidents and alert payloads in
+     the background, 500 rows at a time, and once it has rewritten
+     anything it compacts the whole database file (`VACUUM`) inside the
+     running API, with or without a master key. During the compaction the
+     API answers no request, for a time in proportion to the size of the
+     database (agents spool and the gateway queues meanwhile, within their
+     limits), and it needs free disk of about twice the compacted
+     database. Plan the upgrade for a quiet time and check the free space.
+2. **Captured credential values older than 30 days are deleted by the
+   retention sweep**, which first runs as soon as the upgraded API starts.
+   Values still inside incidents the background conversion has not reached
+   yet are deleted at later hourly sweeps, as the conversion moves them.
+   To keep them, set `F0_CREDENTIAL_RETENTION_DAYS` before you upgrade:
+   in `deploy/.env` for the compose deployment, in the API's environment
+   otherwise. The value must be a whole number of days, `0` or more (`0`
+   keeps them); anything else (`30d`, `-1`) stops the API at start with
+   `F0_CREDENTIAL_RETENTION_DAYS must be a whole number of days, 0 or more
+   (0 keeps everything).` The incidents themselves are kept; their
+   credentials show as expired. The other two retention settings follow
+   the same rule: `F0_INCIDENT_RETENTION_DAYS` (default `0`, incidents
+   are kept) and `F0_AUDIT_RETENTION_DAYS` (default `365`). Take a backup
+   before you set `F0_INCIDENT_RETENTION_DAYS`: the settings are read when
+   the API starts, so it takes a restart, and right after that start the
+   sweep deletes, in one run, every incident received longer ago than that
+   (except one with an alert still being delivered), with its alerts and
+   its captured values. It cannot be undone.
+3. **An API with no `F0_ADMIN_TOKEN`, no `F0_INTERNAL_SECRET` and no access
+   key now refuses to start** unless `F0_OPEN_MODE=1` is set. Set an admin
+   token (and the internal secret the gateway uses), or set
+   `F0_OPEN_MODE=1` for a local demonstration only. The compose deployment
+   always sets both and is not affected.
+4. **Encrypt the secrets the API stores** by adding a master key: see
+   [Encrypting secrets at rest](#encrypting-secrets-at-rest) below. Without
+   one the API keeps working in plaintext mode and warns at every start.
+5. **Existing access keys become `admin`**, the power they had. Create a
+   key with the least role that works for each person and integration,
+   then revoke the old ones. Creating a key now needs a `role`
+   (`POST /api/v1/auth/keys` without one answers `400`).
+6. **The console signs in with a session.** Nothing to do: a key an earlier
+   console kept in the browser is exchanged for a session once and
+   removed.
+7. **Alerts and MCP results no longer carry `event.detail.password` or
+   `hashcat`.** They carry `event.captured: [{ name, length }]` instead.
+   A receiver that read those fields will not find them: an analyst or
+   admin uses Reveal on the incident in the console.
+8. **Webhooks created before this release keep sending the legacy
+   `x-f0-signature` header** (the shared secret itself) until you switch
+   them to HMAC on the Channels page. Update each receiver first, as
+   `docs/ALERTING.md` ("Moving a webhook to HMAC") describes, or it will
+   reject the signed alerts.
+9. **MCP over HTTP needs a bearer access key on every request** and
+   listens on `127.0.0.1` unless `F0_MCP_HOST` is set. Give each MCP client
+   its own key (its role applies); a request without one gets `401`.
+   `F0_API_TOKEN` is used by the stdio transport only.
+10. **Re-installing an agent on a host whose record still exists needs
+   "Allow re-enrollment"** on the Agents page first; otherwise enrollment
+   answers `409 hostname_enrolled` and the agent stops with a message
+   saying so. Agents already enrolled keep working.
+11. **Agent events spooled for a sensor that was removed before the
+    upgrade are refused** (`422 token_not_assigned`) and dropped from the
+    agent's spool: nothing recorded which agent that sensor's token was
+    given to. Bindings for every existing sensor and deployment are created
+    at upgrade, so other spooled events arrive as before.
+12. **Scripts that posted agent-style incidents** (with `detail.sensor`)
+    using a console key or `F0_INTERNAL_SECRET` must enroll an agent and
+    post with its key. Otherwise their events are judged by the token's
+    own trigger rules, which a `honeypot` token never matches (`404`).
+13. **Containers run as uid 1000.** The first start runs a one-shot
+    `init-perms` service that gives the data volume, Caddy's volumes,
+    `deploy/certs` and `deploy/release-bin` to uid 1000 for good. Your own
+    account (unless it is uid 1000) then needs `sudo` to change those
+    directories; the installer writes them for you. See
+    `deploy/README.md`, "Unprivileged services". The images now need
+    BuildKit (the default builder of current Docker), and a build fails
+    when `pnpm-lock.yaml` does not match the manifests.
+14. **Website clone refuses private addresses** (loopback, private,
+    link-local, carrier-grade NAT and the like), in the console and the
+    API alike, with `400 clone_refused`, unless `F0_CLONE_ALLOW_PRIVATE=1`
+    is set on the API. A clone token whose target is an internal page can
+    no longer be re-cloned without it; set it only for a lab.
+15. **Agents built from a non-release version do not update themselves**:
+    plain `go build` binaries (`0.1.0-dev`) and builds from a commit between
+    tags cannot be ordered against a release version. Install a release
+    build where you rely on self-update; `f0-deception-agent --version`
+    shows the version and the embedded update key.
+16. **On Windows, delete a stale `%USERPROFILE%\.f0-deception\agent.yaml`
+    in the profile of the administrator who enrolled the agent.** The agent
+    service runs as LocalSystem and removes that copy only when that
+    administrator next runs the binary. Until then it holds the agent's key
+    outside the protected state directory. Delete it by hand, or run the
+    binary once as that account.
+17. **The installer has no `--reconfigure` flag any more.** Every run asks
+    the questions, keeps the secrets in `deploy/.env` and every line it does
+    not own, and never generates or replaces `F0_MASTER_KEY` on an existing
+    `.env`. To rotate `F0_ADMIN_TOKEN`, `F0_INTERNAL_SECRET` or
+    `F0_ENROLLMENT_TOKEN`, delete its line and run the installer again.
+    Never delete the `F0_MASTER_KEY` line: the API will not start without
+    it once secrets are sealed.
+18. Channels the old circuit breaker disabled are **flagged, not
+    re-enabled**: they stay off and appear under "needs attention" until you
+    enable them. A breaker-disabled channel whose config was edited since
+    cannot be recognised and is not flagged.
+19. Docker deployments must run `docker compose down` and then `up` once,
+    so the compose network is recreated with the fixed subnet and proxy
+    address (`deploy/README.md`).
+20. **A deployment with `TOKEN_TLS_MODE=on_demand` must change it to `http`
+    or `import` in `deploy/.env` before running the installer**, which
+    stops on that value and writes nothing. The bundled Caddy refuses to
+    start with on-demand TLS when no permission check limits the hostnames
+    it requests certificates for, so in that mode the console service
+    does not start. With `import`, the installer asks for a wildcard certificate
+    and key for the token domain and places them in `deploy/certs/`.
+21. **Behind your own reverse proxy (not the compose pack), set
+    `F0_TRUSTED_PROXIES`** on the API (and the gateway, if it is proxied
+    too) to the proxy's address. Rate limits are enforced per client
+    address; without it every request appears to come from the proxy, so
+    the console and every agent heartbeat share one bucket of 300 requests
+    a minute and start getting `429`. It also decides whether the session
+    cookie gets `Secure` (from `X-Forwarded-Proto`) and which host the
+    cross-site check compares with (`X-Forwarded-Host`). Name the proxy
+    alone, never a network.
+22. Agents and gateways from before this release keep working against the
+    new API. They send no `eventId` and are not deduplicated; a gateway
+    that never reports shows as `unknown`, not silent; an agent that sends
+    no sensor state shows its sensors as `unknown`.
+
+#### Encrypting secrets at rest
+
+A new install made with `deploy/install.mjs` already has a master key. An
+existing one is encrypted as follows. Read this first: once the API has
+sealed its secrets, **it will not start without that key**, and losing the
+key loses the signing keys, channel secrets and captured credentials it
+protects. Keep a copy of the key somewhere safe, and keep it **out of
+database backups**: a backup that holds both the database and `.env`
+protects nothing.
+
+1. Generate a key: `openssl rand -base64 32`, and put a copy of it in
+   that safe place.
+2. Add it to `deploy/.env` as `F0_MASTER_KEY=<the key>`. Or set
+   `F0_MASTER_KEY_FILE=<path>` instead: the path is read inside the API
+   container, compose does not mount any file for it (add the volume to
+   the `api` service yourself), and the file must be readable by uid 1000.
+3. Restart the API (`docker compose -f deploy/docker-compose.yml up -d`).
+   Before it answers requests, it seals every stored secret and then
+   compacts the database file so no plaintext copy remains (the first
+   start after the upgrade may already have compacted it once, for the
+   converted incidents: note 1). Compaction takes time in proportion to
+   the file and needs free disk of about twice the compacted database;
+   the Settings page shows administrators when it is still pending, and
+   it is retried at each start.
+4. Check that Settings → Security says "Encrypted".
+
+Backups taken before this step still hold plaintext.
+
+To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
+`F0_MASTER_KEY_OLD`, start the API once, then remove `F0_MASTER_KEY_OLD`.
 
 ### Added
 
+- **Access control.** Four fixed roles (`viewer`, `analyst`, `operator`,
+  `admin`) over nine permissions; access keys carry a role, an optional
+  expiry and their creator. Every API route declares its permission or
+  scope, and an undeclared route is refused (`500 route_unclassified`).
+  `GET /api/v1/auth/me` describes the caller.
+- **Console sessions.** Sign-in exchanges a key for an HttpOnly,
+  `SameSite=Strict` session cookie lasting 12 hours; `POST
+  /api/v1/auth/logout` ends it; cookie-authenticated writes from another
+  site are refused (`403 cross_site`). The console shows the signed-in
+  label and role and hides what the role cannot do.
+- **Audit log.** Privileged actions, permission refusals, sign-ins,
+  credential reveals, enrollments and their refusals, refused agent
+  reports, and start-up events, at `GET /api/v1/audit`
+  (`audit:read`) and on the console's new Audit page.
+- **Secrets at rest.** With `F0_MASTER_KEY` or `F0_MASTER_KEY_FILE`, release
+  signing keys, code-signing certificates and passphrases, channel secrets
+  and URLs, and captured credentials are sealed with AES-256-GCM;
+  `F0_MASTER_KEY_OLD` rotates the key. The installer generates a key for a
+  new install.
+- **Captured credentials.** Passwords and NTLM `hashcat` lines go to a
+  vault at ingest; the event keeps their names and lengths. `POST
+  /api/v1/incidents/:id/reveal` (`credentials:reveal`, audited) returns
+  them; the console's incident detail has a Reveal button.
+- **Retention.** An hourly sweep deletes captured credentials after
+  `F0_CREDENTIAL_RETENTION_DAYS` (30), incidents after
+  `F0_INCIDENT_RETENTION_DAYS` (0 = keep) and audit rows after
+  `F0_AUDIT_RETENTION_DAYS` (365), and expired sessions.
+- **Agents.** Each heartbeat reports sensor state (`running`, `failed`,
+  error text, panic count), shown on the Agents page. "Allow
+  re-enrollment" opens a one-hour window for a reinstalled host
+  (`POST /api/v1/agents/:id/reenroll`). The incident detail names the
+  reporting host. `f0-deception-agent --version` prints the version and
+  the embedded update key's fingerprint.
+- **Alerts.** System alerts `agent_silent`, `agent_recovered`,
+  `sensor_failed`, `agent_report_refused` and `agent_enroll_refused`;
+  alerts for agent-reported incidents carry an `agent` block naming the
+  reporting host.
+- **Webhook signatures.** `x-f0-signature-256: t=<unix seconds>,v1=<hex
+  HMAC-SHA256>` over the timestamp and the body, the default for new
+  webhooks; the Channels page shows each webhook's mode and offers "Switch
+  to HMAC".
+- **Settings → Security** shows administrators encryption at rest, open
+  mode, the last use of `F0_ADMIN_TOKEN` and the retention in effect.
+- **Release signing.** The release workflow embeds the update public key
+  in the agents it builds and publishes an SPDX SBOM and a
+  build-provenance attestation.
+- `docs/SECURITY-OVERVIEW.md`.
 - Idempotent ingest: `POST /api/v1/incidents` accepts an `eventId`; a repeat
   answers `200` with `duplicate: true` and creates no second incident or
   alert. The gateway and the agent send one with every event.
@@ -100,24 +291,142 @@ every alert is retried until it is delivered or expires. See
 - `scripts/e2e/pipeline.mjs`: console outage, channel outage, crash, burst
   and recovery-storm checks against a real API, gateway and agent.
 
-### Upgrade notes
+### Changed
 
-- Channels the old circuit breaker disabled are **flagged, not
-  re-enabled**: they stay off and appear under "needs attention" until you
-  enable them. A breaker-disabled channel whose config was edited since
-  cannot be recognised and is not flagged.
-- Docker deployments must run `docker compose down` and then `up` once, so
-  the compose network is recreated with the fixed subnet and proxy address
-  (`deploy/README.md`).
-- **Behind your own reverse proxy (not the compose pack), set
-  `F0_TRUSTED_PROXIES`** on the API (and the gateway, if it is proxied too)
-  to the proxy's address. Rate limits are now enforced per client address;
-  without it every request appears to come from the proxy, so the console
-  and every agent heartbeat share one bucket of 300 requests a minute and
-  start getting `429`. Name the proxy alone, never a network.
-- Agents and gateways from before this release keep working against the new
-  API (they send no `eventId` and are simply not deduplicated); a gateway
-  that never reports shows as `unknown`, not silent.
+- **Open mode is a decision.** An API with no admin token, no internal
+  secret and no key refuses to start unless `F0_OPEN_MODE=1`; the first
+  key created in open mode must be an admin key.
+- **Agent events are agent-only.** The agent path (the sensor's own
+  severity, no token rule) is taken only for a request made with an agent
+  key; an agent may report only tokens it was given (`422
+  token_not_assigned` otherwise, which the agent drops from its spool).
+- **Enrolling an already enrolled hostname is refused** (`409
+  hostname_enrolled`) until an operator allows re-enrollment. Hostnames
+  with whitespace, control, format, private-use or unassigned characters
+  are refused (`400`).
+- **Agent updates only move forward**: a manifest whose version is not
+  higher than the running one is not applied, and a development build
+  never updates itself.
+- **The SSH honeypot no longer writes passwords to the agent log.** A
+  Windows agent deletes its old per-user `agent.yaml` once it has copied
+  it into the protected state directory.
+- **MCP over HTTP** requires a bearer access key on every request, acts
+  with that key, reads at most 1 MiB and binds `127.0.0.1` unless
+  `F0_MCP_HOST` is set.
+- **Gateway and API hardening.** The gateway caps each event field by
+  field (header values 1 024 characters, 32 headers, SMTP addresses 320,
+  path 2 048, DNS name 255, subject 200). The API refuses (`400`) an event
+  whose source address, HTTP path, host, user agent, referrer, language
+  or headers, DNS name, or SMTP sender, recipient or subject exceeds those
+  caps; every other field of an event, an agent's `detail` included, is
+  bounded only by the body limit: `POST /api/v1/incidents` takes at most
+  128 KiB, and a token id of at most 64 characters. The API sets `nosniff`, `x-frame-options: DENY`,
+  `referrer-policy: no-referrer` and `cache-control: no-store` on every
+  response, and on `SIGTERM` finishes in-flight requests for up to 10
+  seconds, closes the database and exits.
+- **Outbound requests.** Webhook, Elasticsearch and Loki senders do not
+  follow redirects and read at most 64 KiB of a reply; `channel_failing`
+  carries a reason class instead of the receiver's text. Website clone
+  refuses private addresses (`F0_CLONE_ALLOW_PRIVATE=1` for labs) and
+  follows at most 5 redirects. Channel and clone URLs are at most 2 048
+  characters on create and update.
+- **Deployment.** Every service runs as uid 1000 with no capabilities and
+  `no-new-privileges`; the generated Caddyfile sends a content security
+  policy and the other security headers for the console, and HSTS on the
+  public console. Images install exactly the locked dependencies.
+- **Installer.** `--reconfigure` is gone: every run keeps the existing
+  secrets and the lines of `.env` it does not own.
+- `GET /api/v1/status` returns open mode, encryption at rest and the admin
+  token's last use to administrators only.
+- **A persistent source now produces one alert and then digests**, not one
+  alert a minute. Further hits are counted and reported in digests whose
+  windows grow 60 s → 5 min → 15 min → 60 min; every hit is still counted
+  in a message. Channels that want every hit can be switched to
+  every-incident mode.
+- **One token is capped at ten immediate alerts a minute** across all its
+  sources (`F0_MAX_ALERTS_PER_TOKEN_PER_MINUTE`); hits beyond it are
+  reported in one token-level digest naming the top sources.
+- **A failing channel is no longer disabled.** Five failures used to turn a
+  channel off silently. Now three consecutive failures mark it `failing`,
+  its alerts keep queueing, the other channels are told, and it recovers on
+  its own when the receiver comes back.
+- `POST /api/v1/alert-channels` requires `label`. Existing channels were
+  named `<kind> <n>`.
+- An incident's `seenAt` is the time the event happened (taken from the
+  event when it is plausible), and the new `receivedAt` is the time the
+  API recorded it. Delayed delivery no longer misdates an intrusion.
+- **Rate limits are now actually enforced.** Before this release the
+  limiter was registered but applied to no route. A client over 300
+  requests a minute from one address now gets `429` with `Retry-After`.
+  Incident ingest is limited per authenticated principal instead: the
+  gateway is exempt and each agent has its own bucket of 600 a minute.
+- The gateway's DNS server answers only a query with exactly one
+  question; any other is dropped unanswered.
+- The gateway records an IPv4-mapped IPv6 source (`::ffff:a.b.c.d`) as
+  plain IPv4.
+- The agent no longer follows HTTP redirects on enrollment, heartbeat or
+  incident report: its enrollment token and key go to the configured
+  console only. Enrolling against an address that redirects (for example
+  `http://` to `https://`) now fails with an error naming the redirect;
+  give the agent the address that answers directly.
+- An agent's key is accepted only on `POST /api/v1/incidents` and on its
+  own heartbeat, no longer on the gateway status route.
+- `POST /api/v1/incidents` refuses (`400`) an event whose `sourceIp` is not
+  a string of at most 64 characters, or whose `http`, `dns` or `smtp` part
+  is not an object. Every event the gateway and the agent's sensors send
+  passes. A source address in a syslog or Loki incident line can no longer
+  add a line or a field, and an alert a sender cannot render fails alone
+  instead of holding back its channel's queue.
+
+### Removed
+
+- **The `on_demand` token TLS mode.** The bundled Caddy refuses a
+  configuration that uses it, and the console service then does not
+  start. The installer offers `http` and `import`
+  and stops on an `.env` that still holds `on_demand` (upgrade note 20).
+
+### Fixed
+
+- One RDP connection that sent a TPKT header and nothing else crashed the
+  agent and every honeypot on it. Every connection handler now recovers
+  from a panic and closes only its own connection.
+- The SMB honeypot took every SMB2 client for SMB1 and dropped it, and
+  read the SMB2 session-setup security buffer from the wrong offset.
+- A token trigger rule that throws on a malformed event now answers "does
+  not match" (`404`) instead of `500`, which made the gateway retry it.
+- The gateway's DNS responder can no longer throw out of its socket
+  handler on an answer it cannot encode.
+- An id passed to an MCP tool went into the API path unchecked, so
+  `revoke_token` with `x?hard=true` deleted the token and its history, and
+  `../agents/<id>` reached another route. Ids are now checked against the
+  shape the API gives them, and percent-encoded, before any request.
+
+### Security
+
+- **Access control:** every route is classified and enforced by role; the
+  admin token, the internal secret, agent keys and session ids are compared
+  in constant time; the gateway's secret is refused on console routes.
+- **Audit:** privileged actions and every `403` are recorded, refused agent
+  reports and enrollments at a bounded rate; a request refused for want
+  of a valid credential (`401`) is not, apart from a failed sign-in and
+  the use of an expired key (once an hour per key). No route changes or
+  deletes a row.
+- **Secrets at rest:** envelope encryption under an operator-held master
+  key; the API will not start with sealed data and no key; the database is
+  compacted after sealing so no plaintext copy stays in the file.
+- **Captured credentials:** never in an alert payload, an MCP result or a
+  read route; revealed only to `credentials:reveal`, with an audit row;
+  deleted after 30 days by default. A reported event whose `detail` is not
+  an object, which would keep its credential fields, is refused with `400`.
+- **Agents:** reports bound to their own tokens, enrollment cannot replace
+  an enrolled host, parsers fuzzed in CI, connections capped, updates
+  forward-only.
+- **Gateway:** Semgrep rules that can actually fail now guard the gateway
+  (`gateway-no-dangerous-import`, `gateway-no-eval`,
+  `gateway-no-process-escape`), proven by fixtures and a canary in CI.
+- **Release signing:** CI-built agents carry the update key; releases
+  carry an SBOM and provenance. The release workflow has not yet been run
+  with the real signing secret.
 
 ## [0.1.0]
 

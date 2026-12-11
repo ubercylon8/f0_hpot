@@ -37,17 +37,28 @@ verdicts: every gateway-forwarded event has to satisfy the token type's own
 match rules at the API before it becomes an incident, and the severity comes
 from that match. Agent detections take the other branch — a sensor that watched
 an SSH credential attempt has no artifact URL to match on, so it reports
-against a managed token id and carries its own severity.
+against a managed token id and carries its own severity; only an agent's own
+key takes that branch, and only for tokens that agent was given.
 [ARCHITECTURE.md](ARCHITECTURE.md) walks the whole flow and the invariants
 behind it.
+
+Every person and integration signs in with a named access key that carries
+a role (`viewer`, `analyst`, `operator`, `admin`). Every change made with a
+key, every request refused for lack of permission, and every sign-in lands
+in an audit log. Stored secrets and captured credentials are encrypted
+under a master key you hold (a new install gets one; an existing one adds
+it), and a captured password leaves the API only through an audited
+reveal — never in an alert.
+[docs/SECURITY-OVERVIEW.md](docs/SECURITY-OVERVIEW.md) states what is
+protected, how, and what is not.
 
 ## What ships
 
 | Component | State |
 |---|---|
 | `apps/gateway` | Public trigger catcher — HTTP catch-all, authoritative DNS, SMTP. The only thing that *should* face the internet, and the only component whose input is attacker-controlled. |
-| `apps/api` | Trigger authority and source of truth: tokens, incidents, agents, alert channels, API keys. Fastify + Drizzle + SQLite (WAL). |
-| `apps/web` | React 19 + Vite + Tailwind console: dashboard, tokens, incidents, agents, alert channels, settings. |
+| `apps/api` | Trigger authority and source of truth: tokens, incidents, agents, alert channels, access keys and roles, the audit log. Fastify + Drizzle + SQLite (WAL). |
+| `apps/web` | React 19 + Vite + Tailwind console: dashboard, tokens, incidents, agents, alert channels, audit, settings. |
 | `apps/mcp` | MCP server over stdio and streamable HTTP — 8 management and triage tools for an LLM client. |
 | `agent/` | Go endpoint agent: enroll, heartbeat, fleet-managed sensors. Runs as a systemd unit or a Windows SCM service, with Ed25519-signed self-update and a 5-platform cross-build. |
 | `packages/tokens-core` | The 16 token types, each a single `TokenTypeDefinition` pairing `generate()` with the `matchTrigger()` that detects it. |
@@ -119,7 +130,7 @@ Terminal 1 — the API:
 
 ```sh
 cd apps/api
-F0_DB_PATH=/tmp/f0-demo.db F0_API_PORT=18443 \
+F0_OPEN_MODE=1 F0_DB_PATH=/tmp/f0-demo.db F0_API_PORT=18443 \
 F0_GATEWAY_ORIGIN=http://localhost:18080 \
 F0_TOKEN_DOMAINS=localhost,tokens.example.com \
   npx tsx src/server.ts
@@ -138,9 +149,12 @@ F0_GATEWAY_ORIGIN=http://localhost:18080 \
 
 Both must agree on `F0_TOKEN_DOMAINS`, and `localhost` has to be **first** in
 the list: the API builds every artifact from the first entry, so anything else
-in front of it produces tokens pointing at a name you cannot reach. With no
-`F0_ADMIN_TOKEN` set and no API keys created, the API logs a loud warning and
-runs unauthenticated — fine for this demo, not for anything reachable.
+in front of it produces tokens pointing at a name you cannot reach.
+`F0_OPEN_MODE=1` makes the API run unauthenticated, with a loud warning at
+start — fine for this demo on your own machine, never for anything
+reachable. Without it, an API that has no `F0_ADMIN_TOKEN`, no
+`F0_INTERNAL_SECRET` and no access key refuses to start. Open mode ends as
+soon as any of those exists.
 
 Terminal 3 — plant a token and trip it:
 
@@ -243,8 +257,12 @@ are in [deploy/README.md](deploy/README.md).
   what trips it, how it is scored, where to deploy it.
 - [docs/AGENT-GUIDE.md](docs/AGENT-GUIDE.md) — enrollment, sensor kinds,
   self-update, retirement, and three limitations to know before relying on it.
-- [docs/ALERTING.md](docs/ALERTING.md) — channels, payload, throttling, and
-  which integrations are proven versus merely asserted.
+- [docs/ALERTING.md](docs/ALERTING.md) — channels, payload, throttling,
+  webhook signatures, and which integrations are proven versus merely
+  asserted.
+- [docs/SECURITY-OVERVIEW.md](docs/SECURITY-OVERVIEW.md) — for a security
+  reviewer: trust boundaries, roles, audit, encryption at rest, captured
+  credentials, agent trust, and the known limits.
 - [docs/HARDENING-LOG.md](docs/HARDENING-LOG.md) — a self-audit of a live
   deployment: every defect found, paired with the commit that fixed it.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — setup, the gate list a PR must pass.

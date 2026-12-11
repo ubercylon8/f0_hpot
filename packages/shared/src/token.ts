@@ -33,6 +33,18 @@ export type TokenStatus = z.infer<typeof tokenStatusSchema>;
  */
 export const TOKEN_ID_MAX_LENGTH = 64;
 
+/** The characters of every token id (lowercase: DNS is case-insensitive). */
+export const TOKEN_ID_ALPHABET = "23456789abcdefghjkmnpqrstuvwxyz";
+
+/**
+ * A token id as a client may name one: only the id alphabet, at most
+ * TOKEN_ID_MAX_LENGTH characters. Nothing that could change a URL path or
+ * query (`/`, `.`, `?`, `#`, `%`) can pass.
+ */
+export const tokenIdSchema = z
+  .string()
+  .regex(new RegExp(`^[${TOKEN_ID_ALPHABET}]{1,${TOKEN_ID_MAX_LENGTH}}$`), "not a valid token id");
+
 export const tokenArtifactSchema = z.object({
   kind: z.enum(["url", "hostname", "file_download"]),
   label: z.string(),

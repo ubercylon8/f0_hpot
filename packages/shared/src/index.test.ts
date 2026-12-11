@@ -5,6 +5,8 @@ import {
   tokenCreateInputSchema,
   reportedEventSchema,
   SOURCE_IP_MAX_LENGTH,
+  tokenIdSchema,
+  incidentIdSchema,
 } from "./index.js";
 
 describe("triggerEventSchema", () => {
@@ -102,6 +104,17 @@ describe("reportedEventSchema", () => {
     const parsed = reportedEventSchema.parse({ kind: "agent", detail: { sensor: "ssh" }, extra: 1 });
     expect(parsed).toEqual({ kind: "agent", detail: { sensor: "ssh" }, extra: 1 });
   });
+
+  it("takes a detail only as an object", () => {
+    expect(ok({ kind: "agent" })).toBe(true);
+    expect(ok({ kind: "agent", detail: {} })).toBe(true);
+    expect(ok({ kind: "agent", detail: { sensor: "ssh", nested: [1, { a: null }] } })).toBe(true);
+    for (const detail of [[], [{ password: "x" }], "password=x", "", 42, 0, true, false, null]) {
+      const r = reportedEventSchema.safeParse({ kind: "agent", detail });
+      expect(r.success, JSON.stringify(detail)).toBe(false);
+      expect(r.error?.issues.map((i) => i.message).join("; ")).toBe("detail must be an object");
+    }
+  });
 });
 
 describe("tokenCreateInputSchema", () => {
@@ -116,5 +129,21 @@ describe("tokenCreateInputSchema", () => {
       memo: "a".repeat(501),
     });
     expect(result.success).toBe(false);
+  });
+});
+
+describe("id schemas", () => {
+  it("accepts ids as the API makes them", () => {
+    expect(tokenIdSchema.safeParse("abcdefabcdef").success).toBe(true);
+    expect(incidentIdSchema.safeParse(`inc_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`).success).toBe(true);
+  });
+
+  it("refuses anything that could change a URL", () => {
+    for (const id of ["x?hard=true", "../agents/agt_x", "a/b", "a%2fb", "a#b", "", "a".repeat(65), "Abcdef", "abc.def"]) {
+      expect(tokenIdSchema.safeParse(id).success, id).toBe(false);
+    }
+    for (const id of ["inc_x?hard=true", "inc_../x", "inc_a/b", "inc_a%2fb", "inc_a#b", "inc_", "", `inc_${"a".repeat(33)}`, "inc_Abc", "INC_abc", "abc"]) {
+      expect(incidentIdSchema.safeParse(id).success, id).toBe(false);
+    }
   });
 });

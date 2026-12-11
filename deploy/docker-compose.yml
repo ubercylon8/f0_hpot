@@ -164,7 +164,7 @@ services:
       # (source IPs must arrive unproxied); the console cert uses the
       # TLS-ALPN-01 challenge, which needs only :443.
       - "${CONSOLE_PUBLISH_IP:-127.0.0.1}:8080:8080"
-      # Token surface HTTPS (only used when TOKEN_TLS_MODE != http) and
+      # Token surface HTTPS (only used when TOKEN_TLS_MODE=import) and
       # public console (when CONSOLE_PUBLISH_IP is public).
       - "${GATEWAY_PUBLISH_IP:-0.0.0.0}:443:443"
 

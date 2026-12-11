@@ -54,8 +54,11 @@ const ctx = await browser.newContext({
 });
 const page = await ctx.newPage();
 
-// The console reads its key from localStorage, which only exists once the
-// origin has been loaded — so visit first, store the key, then navigate.
+// The console signs in with a session cookie and never keeps a key. A key
+// left in localStorage under `f0_api_key`, where earlier consoles kept it,
+// is exchanged for a session on the next load and removed, so storing it
+// there signs this page in. localStorage only exists once the origin has
+// been loaded — so visit first, store the key, then navigate.
 await page.goto(BASE);
 await page.evaluate((k) => localStorage.setItem("f0_api_key", k), KEY);
 

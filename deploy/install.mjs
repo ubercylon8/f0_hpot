@@ -28,13 +28,14 @@ import { randomBytes } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  assertEnvTokenTlsMode,
   buildEnv,
-  consoleBlock,
   ensureReadableByAll,
   initPermsPlaceArgs,
   placeFile,
   placeOverride,
   placeTlsFiles,
+  renderCaddyfile,
   writeEnvFile,
 } from "./install-lib.mjs";
 
@@ -616,7 +617,6 @@ async function phaseQuestions() {
   answers.tlsMode = await select("Token-surface TLS mode", [
     { label: "http (default)", value: "http", hint: "reach-back content isn't secret; simplest" },
     { label: "import wildcard cert", value: "import", hint: "you provide cert+key for *.<token domain>" },
-    { label: "on-demand TLS", value: "on_demand", hint: "per-hostname certs; rate-limit bound" },
   ]);
   if (answers.tlsMode === "import") {
     answers.certPath = await prompt("wildcard certificate file (full chain)", {
@@ -652,14 +652,11 @@ function phaseSecrets() {
   sp.succeed(`.env written (${ENV_PATH}, mode 600)`);
   for (const note of notes) info(note);
 
-  renderCaddyfile();
+  writeCaddyfile();
 }
 
-function renderCaddyfile() {
+function writeCaddyfile() {
   const sp = spinner("rendering Caddyfile");
-  const globalOpts =
-    answers.acmeEmail ? `{\n\temail {$ACME_EMAIL}\n}\n\n` : "";
-  let tokenBlock = "";
   let notes = [];
   if (answers.tlsMode === "import") {
     mkdirSync(path.join(DEPLOY_DIR, "certs"), { recursive: true });
@@ -668,21 +665,11 @@ function renderCaddyfile() {
     notes = placeTlsFiles(path.join(DEPLOY_DIR, "certs"), answers.certPath, answers.keyPath, {
       fallback: placeThroughInitPerms,
     });
-    tokenBlock = `{$TOKEN_DOMAIN}, *.{$TOKEN_DOMAIN} {\n\ttls /certs/wildcard.crt /certs/wildcard.key\n\treverse_proxy {$GATEWAY_ORIGIN}\n}`;
-  } else if (answers.tlsMode === "on_demand") {
-    tokenBlock = `{$TOKEN_DOMAIN}, *.{$TOKEN_DOMAIN} {\n\ttls {\n\t\ton_demand\n\t}\n\treverse_proxy {$GATEWAY_ORIGIN}\n}`;
   }
 
   const template = readFileSync(path.join(DEPLOY_DIR, "Caddyfile.template"), "utf8");
   // 0644 whatever the umask: Caddy reads it as uid 1000.
-  placeFile(
-    path.join(DEPLOY_DIR, "Caddyfile"),
-    globalOpts +
-      template
-        .replaceAll("{{CONSOLE_BLOCK}}", consoleBlock(answers.consoleMode))
-        .replaceAll("{{TOKEN_BLOCK}}", tokenBlock),
-    0o644,
-  );
+  placeFile(path.join(DEPLOY_DIR, "Caddyfile"), renderCaddyfile(template, answers), 0o644);
   sp.succeed(`Caddyfile rendered (console: ${answers.consoleMode}, tokens: ${answers.tlsMode})`);
   for (const note of notes) info(note);
 }
@@ -965,6 +952,8 @@ function phaseFinish() {
 async function main() {
   banner();
   try {
+    // An .env this installer cannot carry forward stops it before anything is written.
+    assertEnvTokenTlsMode(existsSync(ENV_PATH) ? readFileSync(ENV_PATH, "utf8") : null);
     await phasePreflight();
     await phaseQuestions();
     phaseSecrets();

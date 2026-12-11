@@ -79,10 +79,11 @@ afterEach(async () => {
 
 /** A server on the temp-file database with the admin token set, and `key` as its master key (or none). */
 async function start(
-  opts: { key?: string; now?: () => number; beforeReady?: (b: Built) => void } = {},
+  opts: { key?: string; internalSecret?: string; now?: () => number; beforeReady?: (b: Built) => void } = {},
 ): Promise<Built> {
   for (const v of ENV) delete process.env[v];
   process.env.F0_ADMIN_TOKEN = ADMIN;
+  if (opts.internalSecret) process.env.F0_INTERNAL_SECRET = opts.internalSecret;
   process.env.F0_ENROLLMENT_TOKEN = "e".repeat(24);
   if (opts.key) process.env.F0_MASTER_KEY = opts.key;
   const built = buildServer({ dbPath, senders, ...(opts.now ? { now: opts.now } : {}) });
@@ -354,6 +355,64 @@ describe("ingest", () => {
       { name: "password", length: pw.length },
     ]);
     expect(sent["webhook"]?.[0]?.event).toMatchObject({ captured: [{ name: "password", length: pw.length }] });
+  });
+
+  // A detail that is not an object would keep its credential fields: the
+  // vault splits only fields of an object detail. Refused at ingest, for
+  // every caller, before anything is stored.
+  const notObjects: { name: string; detail: (pw: string) => unknown }[] = [
+    { name: "an array", detail: (pw) => [{ password: pw }] },
+    { name: "a string", detail: (pw) => `password=${pw}` },
+    { name: "a number", detail: () => 42 },
+    { name: "null", detail: () => null },
+  ];
+  it.each(notObjects)("a report whose detail is $name is 400 for every caller and stores nothing", async ({ detail }) => {
+    const internal = "i".repeat(24);
+    const b = await start({ internalSecret: internal });
+    await channels(b.app);
+    const agent = await agentFixture(b.app, { admin });
+    const agentToken = await agent.sensorToken();
+    const webToken = insertToken(b.db);
+    const pw = newPw();
+    const httpEvent = {
+      kind: "http",
+      tokenHint: webToken,
+      timestamp: new Date().toISOString(),
+      sourceIp: "203.0.113.9",
+      http: { method: "GET", host: `${webToken}.tokens.example.com`, path: `/${webToken}/pixel.gif` },
+      detail: detail(pw),
+    };
+    const answers = [
+      await agent.report({ tokenId: agentToken, severity: "high", event: { ...agentEvent(agentToken), detail: detail(pw) } }),
+      ...(await Promise.all(
+        [bearer(internal), admin, bearer(makeKey(b.db, "admin").key)].map((headers) =>
+          b.app.inject({ method: "POST", url: "/api/v1/incidents", headers, payload: { tokenId: webToken, event: httpEvent } }),
+        ),
+      )),
+    ];
+    // Agent key, gateway internal secret, admin token, console key.
+    expect(answers.map((r) => r.statusCode)).toEqual([400, 400, 400, 400]);
+    for (const res of answers) expect(res.json().message).toMatch(/detail must be an object/);
+    await b.worker.tick();
+    expect(allRows(b.db, "incidents")).toEqual([]);
+    expect(allRows(b.db, "incident_secrets")).toEqual([]);
+    expect(allRows(b.db, "alerts")).toEqual([]);
+    expect(sent["webhook"]).toEqual([]);
+    // The same gateway-style event with an object detail is taken, and its
+    // password goes to the vault (the agent's case is the test above).
+    const ok = await b.app.inject({
+      method: "POST",
+      url: "/api/v1/incidents",
+      headers: bearer(internal),
+      payload: { tokenId: webToken, event: { ...httpEvent, detail: { password: pw } } },
+    });
+    expect(ok.statusCode, ok.body).toBe(201);
+    await b.worker.tick();
+    expect(allRows(b.db, "incident_secrets")).toHaveLength(1);
+    expect(JSON.stringify(allRows(b.db, "incidents"))).not.toContain(pw);
+    expect(JSON.stringify(allRows(b.db, "alerts"))).not.toContain(pw);
+    expect(JSON.stringify(sent["webhook"])).not.toContain(pw);
+    expect(sent["webhook"]).toHaveLength(1);
   });
 
   // One case per shape a shipped sensor sends (agent/internal/sensors/).

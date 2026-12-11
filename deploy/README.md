@@ -38,7 +38,7 @@ it offers `systemctl enable --now docker`.
 | Token base domain | attacker-facing token URLs + the DNS zone the gateway answers |
 | Console exposure | `private` (loopback, `ssh -L`) or `public` (ACME TLS, needs FQDN + email) |
 | Email-token domain | `F0_MAIL_DOMAINS` (MX target) |
-| Token-surface TLS | `http` (default) / `import` your wildcard cert / `on_demand` |
+| Token-surface TLS | `http` (default) / `import` your wildcard cert |
 | SMTP port | email-token ingest (default 2525; 25 if no MTA) |
 | GeoIP download | DB-IP city-lite (~62MB, optional, enables the world map) |
 | Binary build | cross-compile all 5 agent platforms with Go (optional) |
@@ -46,8 +46,18 @@ it offers `systemctl enable --now docker`.
 Secrets (`F0_ADMIN_TOKEN`, `F0_INTERNAL_SECRET`, `F0_ENROLLMENT_TOKEN`,
 and for a new install `F0_MASTER_KEY`)
 are generated for you and written to `deploy/.env` (mode 600). The admin
-token is shown **once** on the final card — the console runs in open mode
-until you create the first API key with it (Settings), so store it.
+token is shown **once** on the final card, so store it. Sign in with it and
+create an access key with a role for each person (Settings), then keep the
+admin token for recovery. The compose file requires `F0_ADMIN_TOKEN` and
+`F0_INTERNAL_SECRET`, so this deployment never runs in open mode (an API
+with no admin token, no internal secret and no access key refuses to start
+unless `F0_OPEN_MODE=1`).
+
+Every run of the installer asks the questions again and keeps the secrets
+already in `deploy/.env`, and every line of it the installer does not
+write. To rotate `F0_ADMIN_TOKEN`, `F0_INTERNAL_SECRET` or
+`F0_ENROLLMENT_TOKEN`, delete its line and run the installer again. Never
+delete `F0_MASTER_KEY`.
 
 `F0_MASTER_KEY` encrypts the secrets the API stores. The installer writes it
 once, for a new install, and never changes or adds one on an existing `.env`:
@@ -98,7 +108,7 @@ not carry — build releases on a host checkout instead.
 | Surface | Exposure | Ports |
 |---|---|---|
 | Gateway (attacker reach-back) | public IP | 80/tcp (HTTP triggers), 53/udp (DNS), SMTP |
-| Token TLS (import/on-demand) | public IP | 443/tcp |
+| Token TLS (`import`) | public IP | 443/tcp |
 | Console + API proxy | loopback (default) or public | 8080 (private) / 443 (public; TLS-ALPN ACME — the gateway owns :80, so use `https://` explicitly) |
 | API | internal only | — |
 
@@ -109,7 +119,7 @@ Private console access: `ssh -L 8080:127.0.0.1:8080 <user>@<host>` →
 
 Caddy (the `console` service) sits in front of the API for every console
 request, and in front of the gateway for HTTPS token hits when
-`TOKEN_TLS_MODE` is not `http`. Without help, both would see Caddy's address
+`TOKEN_TLS_MODE` is `import`. Without help, both would see Caddy's address
 as every client's: the API's rate limit would put the whole console and every
 agent in one bucket, and every HTTPS token hit would share one source IP.
 
@@ -128,6 +138,10 @@ attacker-controlled.
 - Change `F0_COMPOSE_SUBNET` and `F0_PROXY_IP` together, and only if the
   default subnet collides with a network the host already has; the address
   must lie inside the subnet.
+- On the API the same setting decides whether the console's session cookie
+  is marked `Secure` (from `X-Forwarded-Proto`) and which host the
+  cross-site check compares a request's `Origin` with (`X-Forwarded-Host`).
+  Behind a proxy of your own, set it to that proxy's address.
 
 **Upgrading an existing deployment:** the fixed subnet and address are a
 change to the compose network, which `up -d` does not apply to a network
@@ -146,7 +160,14 @@ are `up -d --build` again.
 
 Every service runs as uid and gid 1000 (the user each image declares) and
 holds no capability, not even in its bounding set, with `no-new-privileges`
-set.
+set. A host account with uid 1000 therefore has the same uid as every
+service process (see the security notes).
+
+**Building the images** needs BuildKit, the default builder of current
+Docker (the `Dockerfile` uses `COPY --chmod`), and installs exactly the
+dependencies in `pnpm-lock.yaml` (`pnpm install --frozen-lockfile`): a
+build from a checkout whose lock file does not match its `package.json`
+files fails rather than resolving new versions.
 
 **Low ports.** The gateway (80, 53 and the SMTP port, 25 if you chose it) and
 Caddy (443) bind their ports as uid 1000 because the compose file sets
@@ -201,11 +222,16 @@ Files put into those directories as root are handed over at the next `up`.
 
 **Security notes:**
 
-- Whoever has uid 1000 on the host owns `deploy/certs` and
-  `deploy/release-bin`: they can read an imported TLS private key and replace
-  the agent binaries the console serves. Run the deployment on a host where
-  uid 1000 is the operator or nobody, or use the built-in certificate modes
-  (`http` or on-demand TLS) instead of importing a key.
+- A host account with uid 1000 has the same uid as every service process,
+  and those processes hold no capabilities that set them apart: treat such
+  an account as having full control of the deployment. It can read and
+  write the data volume, `deploy/certs` (an imported TLS private key
+  included) and `deploy/release-bin` (the agent binaries the console
+  serves), read the services' environment, which holds the master key,
+  the admin token and the internal secret, and signal the services. Make
+  sure no interactive or shared account on the host has uid 1000:
+  `getent passwd 1000` prints nothing when none does. Where one must
+  exist, at least keep token TLS on `http` instead of importing a key.
 - The installer writes into `deploy/certs` and `deploy/release-bin` without
   ever acting on a name it did not just create, but it does not guard
   against `deploy/` itself, or a directory above it, being swapped. That is

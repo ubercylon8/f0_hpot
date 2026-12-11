@@ -35,6 +35,73 @@ export const CONSOLE_CSP =
 export const PERMISSIONS_POLICY =
   "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()";
 
+/** Token-surface TLS modes the installer can set up. */
+export const TOKEN_TLS_MODES = ["http", "import"];
+
+/**
+ * Throw unless mode is one of TOKEN_TLS_MODES. `where` says where the value
+ * came from, for the message. Never falls back to another mode.
+ */
+export function assertTokenTlsMode(mode, where) {
+  if (TOKEN_TLS_MODES.includes(mode)) return;
+  const choices =
+    "Set TOKEN_TLS_MODE to http, or to import with a wildcard certificate for the token domain " +
+    "(the installer places it in deploy/certs/), and run the installer again. Nothing was written.";
+  if (mode === "on_demand") {
+    throw new Error(
+      `${where}: TOKEN_TLS_MODE=on_demand was removed, because the bundled Caddy refuses to start with ` +
+        `on-demand TLS when no permission check limits the hostnames it requests certificates for. ${choices}`,
+    );
+  }
+  throw new Error(`${where}: TOKEN_TLS_MODE is not a mode the installer can set up. ${choices}`);
+}
+
+/**
+ * The value of TOKEN_TLS_MODE in an .env as Compose reads it; undefined when
+ * unset or empty. Compose also takes a line that is indented, starts with
+ * `export ` or has spaces around `=` (parseEnv skips those), and the last
+ * assignment wins.
+ */
+function tokenTlsModeIn(text) {
+  let raw;
+  for (const line of text.split(/\r?\n/)) {
+    const m = line.match(/^\s*(?:export\s+)?TOKEN_TLS_MODE\s*=(.*)$/);
+    if (m) raw = (m[1] ?? "").trim();
+  }
+  if (raw === undefined) return undefined;
+  const quoted = raw.match(/^(['"])(.*)\1$/);
+  const value = (quoted ? quoted[2] : raw.replace(/\s+#.*$/, "")).trim();
+  return value === "" ? undefined : value;
+}
+
+/**
+ * Refuse an existing .env whose TOKEN_TLS_MODE the installer cannot set up.
+ * Called before the installer writes anything.
+ */
+export function assertEnvTokenTlsMode(existingText) {
+  if (existingText === null) return;
+  const mode = tokenTlsModeIn(existingText);
+  if (mode !== undefined) assertTokenTlsMode(mode, "deploy/.env");
+}
+
+/** The Caddy site block for the token surface over HTTPS ("" for plain HTTP). */
+export function tokenBlock(tlsMode) {
+  assertTokenTlsMode(tlsMode, "installer answers");
+  if (tlsMode === "import") {
+    return `{$TOKEN_DOMAIN}, *.{$TOKEN_DOMAIN} {\n\ttls /certs/wildcard.crt /certs/wildcard.key\n\treverse_proxy {$GATEWAY_ORIGIN}\n}`;
+  }
+  return "";
+}
+
+/** The whole Caddyfile the installer writes, from Caddyfile.template. */
+export function renderCaddyfile(template, { consoleMode, tlsMode, acmeEmail }) {
+  const globalOpts = acmeEmail ? `{\n\temail {$ACME_EMAIL}\n}\n\n` : "";
+  return (
+    globalOpts +
+    template.replaceAll("{{CONSOLE_BLOCK}}", consoleBlock(consoleMode)).replaceAll("{{TOKEN_BLOCK}}", tokenBlock(tlsMode))
+  );
+}
+
 /** The Caddy site block that serves the console and proxies /api/*. */
 export function consoleBlock(mode) {
   const headers = [
@@ -204,6 +271,8 @@ export function renderEnv(existingText, values) {
  * the new text, the secrets (for the final card) and notes for the operator.
  */
 export function buildEnv(existingText, answers, random) {
+  assertEnvTokenTlsMode(existingText);
+  assertTokenTlsMode(answers.tlsMode, "installer answers");
   if (existingText !== null) assertMasterKeyLinesPlain(existingText);
   const existing = existingText === null ? null : parseEnv(existingText);
   const { values: secrets, generated, notes } = resolveSecrets(existing, random);

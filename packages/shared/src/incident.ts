@@ -54,6 +54,12 @@ export const EVENT_CAPS = {
  * The fields of a reported event (`POST /api/v1/incidents`) that alert
  * senders read, checked at ingest for every event: agent-reported events
  * get no other check. Every other field passes through as posted.
+ *
+ * `detail`, when present, must be a JSON object: the API splits captured
+ * credentials only out of an object detail, so any other shape would be
+ * stored with them in it. No shipped sender sends anything else (the
+ * gateway sends no detail, the agent always a map), and `null` is refused
+ * like the rest.
  */
 export const reportedEventSchema = z
   .object({
@@ -86,8 +92,18 @@ export const reportedEventSchema = z
       })
       .passthrough()
       .optional(),
+    detail: z.record(z.string(), z.unknown(), { error: "detail must be an object" }).optional(),
   })
   .passthrough();
+
+/**
+ * An incident id as a client may name one. The API makes them as `inc_`
+ * followed by base-36 time and random digits (`routes/tokens.ts`), always
+ * lowercase letters and digits; the cap leaves room above the 14 or so
+ * characters it produces.
+ */
+export const INCIDENT_ID_PATTERN = /^inc_[0-9a-z]{1,32}$/;
+export const incidentIdSchema = z.string().regex(INCIDENT_ID_PATTERN, "not a valid incident id");
 
 export const incidentSeveritySchema = z.enum(["low", "medium", "high"]);
 export type IncidentSeverity = z.infer<typeof incidentSeveritySchema>;
