@@ -284,10 +284,20 @@ func TestCredSSPOmitsSupportedMechAfterSelectingNTLM(t *testing.T) {
 		t.Fatal("no challenge in the second reply")
 	}
 
-	conn, _ = runCredSSP(t, buildTSRequestToken(6, spnegoNegTokenInit(ntlmNegotiateMessage())))
+	// A first reply that carries the challenge names the mechanism; a
+	// second NEGOTIATE after it gets a challenge without it.
+	input = append(buildTSRequestToken(6, spnegoNegTokenInit(ntlmNegotiateMessage())),
+		buildTSRequestToken(6, spnegoNegTokenResp(ntlmNegotiateMessage()))...)
+	conn, _ = runCredSSP(t, input)
 	replies = tsRequestReplies(t, conn.Written())
+	if len(replies) != 2 {
+		t.Fatalf("replies %+v", replies)
+	}
 	if got := negTokenRespTags(t, replies[0].NegoToken); !bytes.Equal(got, []byte{0xa0, 0xa1, 0xa2}) {
 		t.Fatalf("a first reply's fields are % x, want a0 a1 a2", got)
+	}
+	if got := negTokenRespTags(t, replies[1].NegoToken); !bytes.Equal(got, []byte{0xa0, 0xa2}) {
+		t.Fatalf("the reply to a second NEGOTIATE has fields % x, want a0 a2", got)
 	}
 }
 
@@ -326,5 +336,13 @@ func TestCredSSPReportsNamesCappedAndClean(t *testing.T) {
 	}
 	if rdpReportName("a\u0085b\x7fc") != "a?b?c" {
 		t.Errorf("C1 and DEL: %q", rdpReportName("a\u0085b\x7fc"))
+	}
+	// Format characters: a right-to-left override, a zero-width space, a
+	// byte order mark.
+	if got := rdpReportName("adm\u202enim\u200bx\ufeffy"); got != "adm?nim?x?y" {
+		t.Errorf("format characters: %q", got)
+	}
+	if got := rdpReportName("José"); got != "José" {
+		t.Errorf("a letter outside ASCII: %q", got)
 	}
 }

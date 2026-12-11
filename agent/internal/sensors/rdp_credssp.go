@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"time"
+	"unicode"
 )
 
 // CredSSP/NLA credential capture on top of TLS (MS-CSSP):
@@ -230,8 +231,9 @@ func handleRDPCredSSP(tlsConn net.Conn, tokenID string, id Identity, report Repo
 			}
 			auth.Challenge = serverChallenge
 			line := HashcatLine(auth)
+			user, domain, host := rdpReportName(auth.Username), rdpReportName(auth.Domain), rdpReportName(auth.Host)
 			log.Printf("[rdp] captured credentials user=%q domain=%q from %s",
-				auth.Username, auth.Domain, remoteIP(tlsConn))
+				user, domain, remoteIP(tlsConn))
 			report(Trigger{
 				Sensor:   "rdp",
 				TokenID:  tokenID,
@@ -239,9 +241,9 @@ func handleRDPCredSSP(tlsConn net.Conn, tokenID string, id Identity, report Repo
 				Detail: withHashcat(map[string]interface{}{
 					"event":     "credssp_credentials",
 					"source_ip": remoteIP(tlsConn),
-					"username":  rdpReportName(auth.Username),
-					"domain":    rdpReportName(auth.Domain),
-					"host":      rdpReportName(auth.Host),
+					"username":  user,
+					"domain":    domain,
+					"host":      host,
 				}, line),
 				SeenAt: time.Now().UTC(),
 			})
@@ -265,13 +267,15 @@ func spnegoContinue(ntlm []byte) []byte {
 	return negTokenResp(negStateField(negStateAcceptIncomplete), derTLV(0xa2, derTLV(0x04, ntlm)))
 }
 
-// rdpReportName is a name from an AUTHENTICATE as the report carries it:
-// control characters shown as '?', at most rdpMaxCookieUser bytes, cut on
-// a character boundary.
+// rdpReportName is a name from an AUTHENTICATE as the report and the log
+// carry it: control characters (C0, DEL, C1) and Unicode format
+// characters (category Cf: bidirectional overrides, zero-width spaces, the
+// byte order mark) shown as '?', at most rdpMaxCookieUser bytes, cut on a
+// character boundary.
 func rdpReportName(s string) string {
 	clean := []rune(s)
 	for i, r := range clean {
-		if r < 0x20 || (r >= 0x7f && r <= 0x9f) {
+		if r < 0x20 || (r >= 0x7f && r <= 0x9f) || unicode.Is(unicode.Cf, r) {
 			clean[i] = '?'
 		}
 	}

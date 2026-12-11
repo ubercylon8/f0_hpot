@@ -420,8 +420,13 @@ func FuzzTSRequest(f *testing.F) {
 	f.Add(buildTSRequestError(6, 0xC000006D))
 	// Whatever parseTSRequest accepts, the builder renders its fields
 	// again, and they parse back the same: a version of one positive DER
-	// byte and a token, or none.
+	// byte and a token, or none. An input longer than any TSRequest the
+	// sensor reads is not rebuilt: its token can fill a 0xffff length, and
+	// with the version added the rebuilt request would not fit one.
 	f.Fuzz(func(t *testing.T, data []byte) {
+		if len(data) > tsRequestMax+4 {
+			return
+		}
 		req, ok := parseTSRequest(data)
 		if !ok || req.NegoToken == nil || req.Version < 0 || req.Version > 0x7f {
 			return

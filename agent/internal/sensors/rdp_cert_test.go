@@ -17,6 +17,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -176,6 +177,12 @@ func TestRDPCertificateReplacesAStoredPairOfAnotherShape(t *testing.T) {
 		{"an RSA-3072 key", 3072, x509.SHA256WithRSA, cn, nil},
 		{"a SHA-384 signature", 2048, x509.SHA384WithRSA, cn, nil},
 		{"a subject with an organization", 2048, x509.SHA256WithRSA, pkix.Name{CommonName: id.DNSHostname, Organization: []string{"x"}}, nil},
+		{"a subject of two CNs", 2048, x509.SHA256WithRSA, pkix.Name{ExtraNames: []pkix.AttributeTypeAndValue{
+			{Type: oidCommonName, Value: id.DNSHostname}, {Type: oidCommonName, Value: "other"},
+		}}, nil},
+		{"a CN followed by another attribute", 2048, x509.SHA256WithRSA, pkix.Name{ExtraNames: []pkix.AttributeTypeAndValue{
+			{Type: oidCommonName, Value: id.DNSHostname}, {Type: asn1.ObjectIdentifier{2, 5, 4, 10}, Value: "x"},
+		}}, nil},
 		{"a certificate for another key", 2048, x509.SHA256WithRSA, cn, stranger},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -361,5 +368,56 @@ func TestRDPCertificateIsCheckedAtEachHandshake(t *testing.T) {
 	}
 	if stored := storedRDPCertificate(t, ks); !bytes.Equal(stored.Raw, served.Raw) {
 		t.Fatal("the reissued certificate was not stored")
+	}
+}
+
+// switchStore is a working store until fail is set, then one that gives
+// and keeps nothing.
+type switchStore struct {
+	KeyStore
+	fail atomic.Bool
+}
+
+func (s *switchStore) LoadOrCreate(name string, create func() ([]byte, error)) ([]byte, bool, error) {
+	if s.fail.Load() {
+		return failingStore{}.LoadOrCreate(name, create)
+	}
+	return s.KeyStore.LoadOrCreate(name, create)
+}
+
+func (s *switchStore) Replace(name string, data []byte) error {
+	if s.fail.Load() {
+		return failingStore{}.Replace(name, data)
+	}
+	return s.KeyStore.Replace(name, data)
+}
+
+// A store that fails when a handshake needs a reissue does not change
+// the key: the certificate in use is reissued in memory for its own key.
+func TestRDPCertificateKeepsItsKeyWhenTheStoreFailsAtAHandshake(t *testing.T) {
+	ks := &switchStore{KeyStore: keystore.Memory()}
+	id := rdpTestIdentity("fs-win-02")
+	var mu sync.Mutex
+	clock := time.Now()
+	now := func() time.Time { mu.Lock(); defer mu.Unlock(); return clock }
+	c, err := newRDPCert(ks, "rdp-3390.pem", id, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := handshakeRDPCert(t, c)
+
+	ks.fail.Store(true)
+	mu.Lock()
+	clock = first.NotAfter.Add(time.Hour)
+	mu.Unlock()
+	served := handshakeRDPCert(t, c)
+	if !served.NotAfter.After(clock) {
+		t.Fatalf("served a certificate that ended %v at %v", served.NotAfter, clock)
+	}
+	if !served.PublicKey.(*rsa.PublicKey).Equal(first.PublicKey) {
+		t.Fatal("the key changed when the store failed")
+	}
+	if again := handshakeRDPCert(t, c); !bytes.Equal(again.Raw, served.Raw) {
+		t.Fatal("the next handshake reissued again")
 	}
 }

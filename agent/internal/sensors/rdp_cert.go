@@ -245,18 +245,45 @@ func newRDPCert(ks KeyStore, name string, id Identity, now func() time.Time) (*r
 	return &rdpCert{ks: ks, name: name, id: id, now: now, pair: pair}, nil
 }
 
-// getCertificate serves as tls.Config.GetCertificate.
+// getCertificate serves as tls.Config.GetCertificate. When the store
+// cannot give the certificate at reissue, the one in use is reissued in
+// memory for the key it already has, so the key a client saw stays put.
 func (c *rdpCert) getCertificate(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.now()
-	if rdpCertDue(c.pair.Leaf, c.id, now) {
-		pair, err := rdpCertificate(c.ks, c.name, c.id, now)
-		if err != nil {
-			log.Printf("[rdp] %s: reissue failed (%v); serving the certificate it has", c.name, err)
-		} else {
-			c.pair = pair
-		}
+	if !rdpCertDue(c.pair.Leaf, c.id, now) {
+		return c.pair, nil
 	}
+	pair, err := rdpCertificateFrom(c.ks, c.name, c.id, now)
+	if errors.Is(err, errRDPStore) {
+		if _, logged := rdpFallbackLogged.LoadOrStore(c.name, true); !logged {
+			log.Printf("[rdp] %s: %v; the certificate is reissued in memory until the agent restarts", c.name, err)
+		}
+		pair, err = rdpReissueInMemory(c.pair, c.id, now)
+	}
+	if err != nil {
+		log.Printf("[rdp] %s: reissue failed (%v); serving the certificate it has", c.name, err)
+		return c.pair, nil
+	}
+	c.pair = pair
 	return c.pair, nil
+}
+
+// rdpReissueInMemory issues a certificate for the key of pair, kept
+// nowhere but in the pair it returns.
+func rdpReissueInMemory(pair *tls.Certificate, id Identity, now time.Time) (*tls.Certificate, error) {
+	key, ok := pair.PrivateKey.(*rsa.PrivateKey)
+	if !ok {
+		return nil, fmt.Errorf("the key in use is %T, not RSA", pair.PrivateKey)
+	}
+	raw, err := newRDPCertPEM(key, id, now)
+	if err != nil {
+		return nil, err
+	}
+	key, cert, err := parseRDPCertPEM(raw)
+	if err != nil {
+		return nil, err
+	}
+	return rdpTLSPair(key, cert), nil
 }
