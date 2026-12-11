@@ -285,12 +285,12 @@ export class AgentMonitor {
    * the same error raises nothing more, however long it stays so.
    *
    * Alerts are per subject (`<host>/<kind>`), once an hour. When the
-   * subject's hour is free, all its held failures go out together in one
-   * alert (the reports of this heartbeat join them); with none held, the
-   * first new failure goes out alone and the others are held. Held failures
-   * are written only when they are new or their text changed, never merely
-   * because a heartbeat arrived, and deleted in the transaction that raises
-   * them.
+   * subject's hour is free, one alert carries every failure pending for it:
+   * those held before and those of this heartbeat. Failures are held only
+   * while the hour is not free, or when no channel takes the alert; held
+   * ones are written only when they are new or their text changed, never
+   * merely because a heartbeat arrived, and deleted in the transaction that
+   * raises them.
    *
    * Pass the heartbeat's transaction as `tx` so the heartbeat is one write
    * transaction; without it the call opens its own.
@@ -382,9 +382,8 @@ export class AgentMonitor {
         hold([...g.held, ...g.fresh]);
         continue;
       }
-      const send = g.held.length > 0 ? [...g.held, ...g.fresh] : g.fresh.slice(0, 1);
-      const rest = g.held.length > 0 ? [] : g.fresh.slice(1);
-      const messages = send.map((k) => failureOf(k)?.message ?? "").filter((m) => m !== "");
+      // The hour is free: everything pending for the subject goes out together.
+      const messages = [...g.held, ...g.fresh].map((k) => failureOf(k)?.message ?? "").filter((m) => m !== "");
       if (messages.length === 0) continue;
       const id = raiseSystemAlert(
         tx,
@@ -399,7 +398,6 @@ export class AgentMonitor {
       }
       raised = true;
       if (g.held.length > 0) tx.delete(pipelineState).where(inArray(pipelineState.key, g.held)).run();
-      hold(rest);
     }
     return raised;
   }

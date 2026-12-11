@@ -408,19 +408,24 @@ describe("sensor state from heartbeats", () => {
     expect(held()).toBeUndefined();
   });
 
-  it("held failures of one sensor kind drain together in one alert", async () => {
+  it("sensors of one kind failing together raise one alert; a later one is held and goes out alone", async () => {
     const s = await setup();
     const a = await s.agent("host-a", false);
     const put = await s.app.inject({
       method: "PUT",
       url: `/api/v1/agents/${a.agentId}/sensors`,
       headers: s.admin,
-      payload: { sensors: Array.from({ length: 10 }, () => ({ kind: "ssh", enabled: true, config: {} })) },
+      payload: { sensors: Array.from({ length: 11 }, () => ({ kind: "ssh", enabled: true, config: {} })) },
     });
     expect(put.statusCode).toBe(200);
     const ids = (await s.listed(a.agentId)).sensors.map((x) => x.id);
-    expect(ids).toHaveLength(10);
-    const reports = ids.map((id, i) => ({ id, kind: "ssh", state: "failed", error: `error ${i}`, panics: 0 }));
+    expect(ids).toHaveLength(11);
+    const report = (failing: number) =>
+      ids.map((id, i) =>
+        i < failing
+          ? { id, kind: "ssh", state: "failed", error: `error ${i}`, panics: 0 }
+          : { id, kind: "ssh", state: "running", panics: 0 },
+      );
     const heldKeys = () =>
       s.db
         .select()
@@ -428,21 +433,31 @@ describe("sensor state from heartbeats", () => {
         .all()
         .filter((r) => r.key.startsWith(`sensor:owed:${a.agentId}:`));
 
-    await s.beat(a, reports);
+    // Ten fail in one heartbeat with the hour free: one alert for all ten.
+    await s.beat(a, report(10));
+    const first = s.systemAlerts("sensor_failed");
+    expect(first).toHaveLength(1);
+    expect(first[0]?.system.subject).toBe("host-a/ssh");
+    expect(first[0]?.system.message).toMatch(/^10 ssh sensors on host-a reported failures\./);
+    expect(first[0]?.system.message.match(/error \d/g)).toHaveLength(5);
+    expect(first[0]?.system.message).toContain("And 5 more.");
+    expect(heldKeys()).toHaveLength(0);
+
+    // An eleventh ten minutes later: held, the hour is not over.
+    s.clock.t = T0 + 10 * MIN;
+    await s.beat(a, report(11));
     expect(s.systemAlerts("sensor_failed")).toHaveLength(1);
-    expect(heldKeys()).toHaveLength(9);
+    expect(heldKeys()).toHaveLength(1);
     s.clock.t = T0 + 30 * MIN;
-    await s.beat(a, reports);
+    await s.beat(a, report(11));
     expect(s.systemAlerts("sensor_failed")).toHaveLength(1);
 
+    // Once the hour is over it goes out alone.
     s.clock.t = T0 + HOUR + 1;
-    await s.beat(a, reports);
+    await s.beat(a, report(11));
     const raised = s.systemAlerts("sensor_failed");
     expect(raised).toHaveLength(2);
-    expect(raised[1]?.system.subject).toBe("host-a/ssh");
-    expect(raised[1]?.system.message).toMatch(/^9 ssh sensors on host-a reported failures\./);
-    expect(raised[1]?.system.message).toContain("And 4 more.");
-    expect(raised[1]?.system.message.match(/error \d/g)).toHaveLength(5);
+    expect(raised[1]?.system.message).toBe("Sensor ssh on host-a failed: error 10.");
     expect(heldKeys()).toHaveLength(0);
   });
 
