@@ -2,6 +2,7 @@
  * Copyright 2026 The f0_hpot Authors
  * SPDX-License-Identifier: Apache-2.0
  */
+import { createHash } from "node:crypto";
 import { RenderError, type AlertPayload } from "./types.js";
 
 /**
@@ -27,13 +28,62 @@ export function rendering<T>(build: () => T): T {
   }
 }
 
+/** The longest hostname label an alert carries; enrollment accepts names up to 255 characters. */
+export const HOST_LABEL_MAX_CHARS = 255;
+
+/**
+ * Code points a hostname label shows as an escape: controls, format
+ * characters (bidi overrides, zero-width marks, soft hyphen, tags), private
+ * use, unassigned, lone surrogates, line and paragraph separators, every
+ * space but U+0020, and the backslash itself.
+ */
+const HOST_UNSAFE = /^[\p{Cc}\p{Cf}\p{Co}\p{Cn}\p{Cs}\p{Zl}\p{Zp}\p{Zs}\\]$/u;
+
+/** Marks a cut label. Never in an uncut one: there every backslash starts `\u{`. */
+const CUT_MARK = "\\~";
+const CUT_DIGEST_HEX = 12;
+
+/**
+ * A hostname as it may appear in an alert subject, message or field. Each
+ * unsafe code point (see HOST_UNSAFE) becomes a visible `\u{XXXX}`; every
+ * other character is kept, nothing is trimmed or collapsed. Because the
+ * backslash is escaped too, a `\u{…}` in the label can only come from an
+ * escape, so two different names never give the same uncut label: a
+ * lookalike (`host-a` plus an invisible mark) cannot borrow another host's
+ * subject or its hourly alert limit.
+ *
+ * Past `max` code points the label is cut and ends in `\~` and 12 hex
+ * digits of a SHA-256 of the whole label, so names that differ only past
+ * the cut still differ; `\~` cannot occur in an uncut label.
+ */
+export function hostLabel(hostname: string, max: number = HOST_LABEL_MAX_CHARS): string {
+  const chars = Array.from(hostname, (c) =>
+    HOST_UNSAFE.test(c) && c !== " "
+      ? `\\u{${(c.codePointAt(0) ?? 0).toString(16).toUpperCase().padStart(4, "0")}}`
+      : c,
+  );
+  const label = chars.join("");
+  const codePoints = Array.from(label);
+  if (codePoints.length <= max) return label;
+  const digest = createHash("sha256").update(label).digest("hex").slice(0, CUT_DIGEST_HEX);
+  return codePoints.slice(0, max - CUT_MARK.length - CUT_DIGEST_HEX).join("") + CUT_MARK + digest;
+}
+
+/**
+ * The reporting agent of an incident alert as channels show it: the id as
+ * stored, the hostname as a `hostLabel`. Undefined when no agent reported it.
+ */
+export function reportingAgent(alert: AlertPayload): { id: string; hostname: string } | undefined {
+  return alert.agent ? { id: alert.agent.id, hostname: hostLabel(alert.agent.hostname) } : undefined;
+}
+
 /**
  * "Reported by agent <hostname> (<id>)" for an incident that came through
- * the agent path, or `null`. The hostname is the agent's own, so it is kept
- * to one line like any other value a host can influence.
+ * the agent path, or `null`. The hostname is shown as a `hostLabel`.
  */
 export function reportedByLine(alert: AlertPayload): string | null {
-  return alert.agent ? oneLine(`Reported by agent ${alert.agent.hostname} (${alert.agent.id})`) : null;
+  const agent = reportingAgent(alert);
+  return agent ? oneLine(`Reported by agent ${agent.hostname} (${agent.id})`) : null;
 }
 
 /**

@@ -588,6 +588,31 @@ describe("enrollment cannot take over a host", () => {
     }
   });
 
+  it("a hostname with an invisible, private-use, unassigned or lone surrogate code point is 400", async () => {
+    const s = await setup();
+    expect((await s.enroll("host-a")).statusCode).toBe(201);
+    // Each would enroll as a host apart from host-a yet read as "host-a".
+    const lookalikes = [
+      "\u200e", // left-to-right mark (Cf)
+      "\u00ad", // soft hyphen (Cf)
+      "\u202e", // right-to-left override (Cf)
+      "\u2066", // left-to-right isolate (Cf)
+      "\u061c", // Arabic letter mark (Cf)
+      "\u{e0041}", // tag letter A (Cf)
+      "\ue000", // private use (Co)
+      "\u0378", // unassigned (Cn)
+      "\ud800", // lone surrogate (Cs)
+      "\u3000", // ideographic space
+    ];
+    for (const [i, mark] of lookalikes.entries()) {
+      for (const name of [`host-a${mark}`, `ho${mark}st-a`]) {
+        const res = await s.enroll(name, ENROLL, `198.51.100.${i * 2 + (name.startsWith("host-a") ? 1 : 2)}`);
+        expect(res.statusCode, JSON.stringify(name)).toBe(400);
+      }
+    }
+    expect(s.count("agents")).toBe(1);
+  });
+
   it("one trailing dot is ignored when comparing hostnames", async () => {
     const s = await setup();
     expect((await s.enroll("host-a")).statusCode).toBe(201);

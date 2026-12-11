@@ -42,12 +42,16 @@ function trimAsciiSpaces(value: string): string {
 }
 
 /**
- * Whitespace or control characters inside a hostname (once its surrounding
- * ASCII spaces are trimmed): no host is named so, and such a name could pass
- * for another in the console. C0/C1 controls, every Unicode space and line
- * separator, and the zero-width characters.
+ * Code points no hostname may hold (once its surrounding ASCII spaces are
+ * trimmed): no host is named so, and such a name could pass for another in
+ * the console and in alerts. Every whitespace, space and line separator;
+ * controls (Cc); format characters (Cf: zero-width and bidi marks, soft
+ * hyphen, tags), which make `host-a` plus a mark read as `host-a`; private
+ * use (Co), unassigned (Cn) and lone surrogates (Cs). U+180E and the
+ * zero-width characters are Cf; they stay listed for older Unicode data.
  */
-const HOSTNAME_FORBIDDEN = /[\s\p{Cc}\p{Zs}\p{Zl}\p{Zp}\u180E\u200B-\u200D\u2060\uFEFF]/u;
+const HOSTNAME_FORBIDDEN =
+  /[\s\p{Cc}\p{Cf}\p{Co}\p{Cn}\p{Cs}\p{Zs}\p{Zl}\p{Zp}\u180E\u200B-\u200D\u2060\uFEFF]/u;
 
 /**
  * The form two enrollment hostnames are compared in: surrounding ASCII
@@ -65,7 +69,7 @@ const enrollHostnameSchema = z
   .min(1)
   .max(255)
   .refine((h) => !HOSTNAME_FORBIDDEN.test(trimAsciiSpaces(h)), {
-    message: "hostname must not contain whitespace or control characters",
+    message: "hostname must not contain whitespace, control, format, private-use or unassigned characters",
   })
   .refine((h) => hostnameKey(h).length > 0, { message: "hostname must name a host" });
 

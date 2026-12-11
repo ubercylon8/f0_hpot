@@ -246,7 +246,8 @@ describe("an incident an agent reported names the host", () => {
     );
     const forged = await syslogMessage(hostile);
     expect(forged).not.toMatch(/[\r\n\u2028]/);
-    expect(forged).toContain('agent_hostname="host-a  Subject: forged\\" x=1\\] <13>1 more"');
+    // Shown as escapes (the SD value escapes each backslash again), never as a break.
+    expect(forged).toContain('agent_hostname="host-a\\\\u{000D}\\\\u{000A}Subject: forged\\" x=1\\]\\\\u{2028}<13>1 more"');
   });
   it("Loki and Elasticsearch carry the agent as fields", async () => {
     const line = ((await loki(byAgent)) as { streams: { values: string[][] }[] }).streams[0]!.values[0]![1];
@@ -258,6 +259,23 @@ describe("an incident an agent reported names the host", () => {
     expect(forged.split(" ").filter((f) => f.startsWith("x="))).toEqual([]);
     expect(await es(byAgent)).toMatchObject({ agent_id: "agt_0a1b", agent_hostname: "host-a", token_id: "abc234def567" });
     expect(await es(incident)).not.toHaveProperty("agent_id");
+  });
+  it("every channel shows an invisible or bidi character in the hostname as a visible escape", async () => {
+    const spoof: AlertPayload = { ...incident, agent: { id: "agt_0a1b", hostname: "host-a\u202e\u200e" } };
+    const label = "host-a\\u{202E}\\u{200E}";
+    const invisible = /[\u202e\u200e]/;
+    expect(reportedByLine(spoof)).toBe(`Reported by agent ${label} (agt_0a1b)`);
+    const mail = await emailSent(spoof);
+    expect(mail.text).toContain(`Reported by agent ${label} (agt_0a1b)`);
+    const m = await syslogMessage(spoof);
+    expect(m).not.toMatch(invisible);
+    expect(m).toContain('agent_hostname="host-a\\\\u{202E}\\\\u{200E}"'); // `\` escaped in an SD value
+    expect(m.endsWith(`; Reported by agent ${label} (agt_0a1b)`)).toBe(true);
+    const line = ((await loki(spoof)) as { streams: { values: string[][] }[] }).streams[0]!.values[0]![1] ?? "";
+    expect(line).not.toMatch(invisible);
+    expect(line).toContain(` agent=${label} agent_id=agt_0a1b`);
+    expect(await es(spoof)).toMatchObject({ agent_id: "agt_0a1b", agent_hostname: label });
+    expect(await hook(spoof)).toMatchObject({ agent: { id: "agt_0a1b", hostname: label } });
   });
   it("the webhook JSON carries the agent", async () => {
     expect(await hook(byAgent)).toMatchObject({ agent: { id: "agt_0a1b", hostname: "host-a" } });

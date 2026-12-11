@@ -1,4 +1,4 @@
-import { oneLine, rendering, summaryLine } from "./render.js";
+import { oneLine, rendering, reportingAgent, summaryLine } from "./render.js";
 import { SendError, type AlertSender } from "./types.js";
 
 interface ElasticConfig {
@@ -21,6 +21,7 @@ export const elasticsearchSender: AlertSender = {
         ? `Basic ${Buffer.from(`${cfg.username}:${cfg.password}`).toString("base64")}`
         : undefined;
 
+    const reporter = reportingAgent(alert);
     const body = rendering(() =>
       JSON.stringify({
         "@timestamp": alert.seenAt,
@@ -34,7 +35,7 @@ export const elasticsearchSender: AlertSender = {
         alert_id: alert.alertId,
         ...(alert.digest ? { digest: alert.digest } : {}),
         ...(alert.system ? { system: alert.system } : {}),
-        ...(alert.agent ? { agent_id: alert.agent.id, agent_hostname: alert.agent.hostname } : {}),
+        ...(reporter ? { agent_id: reporter.id, agent_hostname: reporter.hostname } : {}),
       }),
     );
     const res = await fetch(`${cfg.url}/${index}/_doc`, {
@@ -76,15 +77,14 @@ export const lokiSender: AlertSender = {
     if (typeof cfg.url !== "string" || !/^https?:\/\//.test(cfg.url)) {
       throw new Error("loki config requires an http(s) url");
     }
+    const reporter = reportingAgent(alert);
     const body = rendering(() => {
       const line =
         summaryLine(alert) ??
         `canary_triggered token=${alert.tokenId} type=${alert.tokenType} ` +
           `severity=${alert.severity} source=${lokiValue(alert.event.sourceIp)} ` +
           `incident=${alert.incidentId}` +
-          (alert.agent
-            ? ` agent=${lokiValue(alert.agent.hostname)} agent_id=${lokiValue(alert.agent.id)}`
-            : "");
+          (reporter ? ` agent=${lokiValue(reporter.hostname)} agent_id=${lokiValue(reporter.id)}` : "");
       return JSON.stringify({
         streams: [
           {

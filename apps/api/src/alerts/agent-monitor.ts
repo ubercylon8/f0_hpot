@@ -8,6 +8,7 @@ import type { Db } from "../db/index.js";
 import { agents, agentSensors, pipelineState } from "../db/schema.js";
 import { raiseSystemAlert, SYSTEM_ALERT_INTERVAL_MS, systemAlertDue, type SystemAlert } from "./health.js";
 import type { DbOrTx } from "./outbox.js";
+import { hostLabel } from "./render.js";
 
 /** An agent with an enabled sensor that has not sent a heartbeat for this long is silent. */
 export const AGENT_SILENT_MS = 300_000;
@@ -15,8 +16,8 @@ export const AGENT_SILENT_MS = 300_000;
 export const SENSOR_ERROR_MAX_CHARS = 200;
 /** The most of a refused enrollment's hostname (sender-supplied) its subject carries. */
 export const ENROLL_SUBJECT_MAX_CHARS = 64;
-/** The longest hostname enrollment accepts; older stored names are cut to it too. */
-const HOSTNAME_MAX_CHARS = 255;
+/** Sensors' error texts one combined `sensor_failed` quotes; the rest are counted. */
+const SENSOR_FAILURES_SHOWN = 5;
 /** How long a refusal alert that was held back waits before the database is asked again. */
 const REFUSAL_RETRY_MS = 60_000;
 /** Refusal subjects the in-memory gate remembers; the oldest is forgotten first. */
@@ -55,18 +56,30 @@ function keysFrom(prefix: string) {
 const UNSAFE_CHARS = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
 
 /**
- * Text from an agent or an enrollment, made safe to put in a message or a
- * subject: each control, format or line-breaking character becomes a space
- * (an injected line break cannot forge a second line in an email or a
- * syslog record), and the result is cut to `max` characters.
+ * Text from an agent that is not an identity (a sensor's error text, a
+ * sensor kind, a token id, an address), made safe to put in a message: each
+ * control, format or line-breaking character becomes a space (an injected
+ * line break cannot forge a second line in an email or a syslog record), and
+ * the result is cut to `max` characters. A hostname, which names a subject
+ * and its hourly limit, goes through `hostLabel` instead, which keeps two
+ * different names apart.
  */
 export function safeText(value: string, max: number): string {
   const chars = Array.from(value.replace(UNSAFE_CHARS, " ").trim());
   return chars.length > max ? chars.slice(0, max).join("") : chars.join("");
 }
 
-function hostSubject(hostname: string): string {
-  return safeText(hostname, HOSTNAME_MAX_CHARS);
+/** A held-back `sensor_failed`, kept under `sensor:owed:<agent id>:<sensor id>`. */
+interface HeldFailure {
+  /** The sensor's kind, which with the host names the alert's subject. */
+  kind: string;
+  message: string;
+}
+
+function readHeld(value: unknown): HeldFailure | null {
+  const v = value as { kind?: unknown; message?: unknown } | null;
+  if (typeof v?.message !== "string") return null;
+  return { kind: typeof v.kind === "string" ? v.kind : "sensor", message: v.message };
 }
 
 interface SilentMark {
@@ -93,9 +106,17 @@ function heardSince(lastSeenAt: string | null, mark: SilentMark): boolean {
  * Every alert goes through `raiseSystemAlert`, once an hour per code and
  * subject. Silence and sensor failures are deferred, not dropped: what could
  * not be raised is kept in `pipeline_state` and tried again (silence on each
- * tick, a sensor failure on the agent's next heartbeat). Refusals are raised
- * on the refusal itself; an in-memory gate keeps a flood of them from
- * reaching the database once per refusal.
+ * tick, a sensor failure on the agent's next heartbeat that reports
+ * sensors). One exception: `PUT /agents/:id/sensors` replaces the rows, so
+ * a held `sensor_failed` for a replaced sensor is deleted unsent (the next
+ * tick removes keys whose sensor is gone); the operator has just
+ * reconfigured that agent's sensors. Refusals are raised on the refusal
+ * itself; an in-memory gate keeps a flood of them from reaching the
+ * database once per refusal.
+ *
+ * Hostnames enter subjects and messages as a `hostLabel`: two different
+ * stored names never share a subject, so a lookalike host cannot speak for
+ * another or use up its hourly limit.
  *
  * Silence is measured from the later of the agent's last heartbeat and this
  * process's start: while the API is down no agent can reach it, so a restart
@@ -167,14 +188,14 @@ export class AgentMonitor {
             .all();
 
     const toSilence = quiet.filter(
-      (a) => !markOf.has(a.id) && systemAlertDue(this.db, "agent_silent", hostSubject(a.hostname), now),
+      (a) => !markOf.has(a.id) && systemAlertDue(this.db, "agent_silent", hostLabel(a.hostname), now),
     );
     const toRecover = marked.filter((a) => {
       const mark = markOf.get(a.id);
       return (
         mark !== undefined &&
         heardSince(a.lastSeenAt, mark) &&
-        systemAlertDue(this.db, "agent_recovered", hostSubject(a.hostname), now)
+        systemAlertDue(this.db, "agent_recovered", hostLabel(a.hostname), now)
       );
     });
     const present = new Set(marked.map((a) => a.id));
@@ -187,7 +208,7 @@ export class AgentMonitor {
     let raised = false;
     this.db.transaction((tx) => {
       for (const a of toSilence) {
-        const host = hostSubject(a.hostname);
+        const host = hostLabel(a.hostname);
         const last = a.lastSeenAt === null ? NaN : Date.parse(a.lastSeenAt);
         const since = Number.isFinite(last)
           ? `since ${a.lastSeenAt} (${Math.floor((now - last) / 60_000)} min)`
@@ -212,7 +233,7 @@ export class AgentMonitor {
           .run();
       }
       for (const a of toRecover) {
-        const host = hostSubject(a.hostname);
+        const host = hostLabel(a.hostname);
         const id = raiseSystemAlert(
           tx,
           {
@@ -254,10 +275,22 @@ export class AgentMonitor {
   }
 
   /**
-   * Stores what a heartbeat says about the agent's sensors and raises
-   * `sensor_failed` for a failed sensor or a rise in its panic count. An id
-   * that is not one of this agent's sensors changes nothing; when an id
-   * repeats, its first entry is used. `state_at` is this server's clock.
+   * Stores what a heartbeat says about the agent's sensors. An id that is
+   * not one of this agent's sensors changes nothing; when an id repeats, its
+   * first entry is used. `state_at` is this server's clock.
+   *
+   * A report is a `sensor_failed` event when the sensor turns `failed` (its
+   * stored state was not), when its error text changes while it stays
+   * `failed`, or when its panic count rises. A sensor that stays failed with
+   * the same error raises nothing more, however long it stays so.
+   *
+   * Alerts are per subject (`<host>/<kind>`), once an hour. When the
+   * subject's hour is free, all its held failures go out together in one
+   * alert (the reports of this heartbeat join them); with none held, the
+   * first new failure goes out alone and the others are held. Held failures
+   * are written only when they are new or their text changed, never merely
+   * because a heartbeat arrived, and deleted in the transaction that raises
+   * them.
    *
    * Pass the heartbeat's transaction as `tx` so the heartbeat is one write
    * transaction; without it the call opens its own.
@@ -279,23 +312,34 @@ export class AgentMonitor {
   ): boolean {
     const nowDate = new Date(now);
     const nowIso = nowDate.toISOString();
-    const host = hostSubject(hostname);
-    const owed = new Map(
-      tx
-        .select({ key: pipelineState.key, value: pipelineState.value })
-        .from(pipelineState)
-        .where(keysFrom(owedPrefix(agentId)))
-        .all()
-        .map((r) => [r.key, r.value]),
-    );
+    const host = hostLabel(hostname);
+    const prefix = owedPrefix(agentId);
+
+    // Failures held back before this heartbeat, by key.
+    const held = new Map<string, HeldFailure>();
+    for (const r of tx
+      .select({ key: pipelineState.key, value: pipelineState.value })
+      .from(pipelineState)
+      .where(keysFrom(prefix))
+      .all()) {
+      const h = readHeld(r.value);
+      if (h) held.set(r.key, h);
+    }
+
+    // This heartbeat's failure events, by key, in report order.
+    const fresh = new Map<string, HeldFailure>();
     const seen = new Set<string>();
-    let raised = false;
     for (const s of states) {
       if (seen.has(s.id)) continue;
       seen.add(s.id);
       const mine = and(eq(agentSensors.id, s.id), eq(agentSensors.agentId, agentId));
       const row = tx
-        .select({ kind: agentSensors.kind, panics: agentSensors.panics })
+        .select({
+          kind: agentSensors.kind,
+          panics: agentSensors.panics,
+          state: agentSensors.state,
+          stateError: agentSensors.stateError,
+        })
         .from(agentSensors)
         .where(mine)
         .get();
@@ -304,29 +348,58 @@ export class AgentMonitor {
         .set({ state: s.state, stateError: s.error ?? null, stateAt: nowIso, panics: s.panics })
         .where(mine)
         .run();
+      const message = sensorMessage(host, row.kind, s, row);
+      if (message !== null) fresh.set(`${prefix}${s.id}`, { kind: row.kind, message });
+    }
 
-      const key = `${owedPrefix(agentId)}${s.id}`;
-      const held = owed.get(key);
-      const fresh = sensorMessage(host, row.kind, s, row.panics);
-      const message = fresh ?? heldMessage(held);
-      if (message === null) continue;
-      const id = raiseSystemAlert(
-        tx,
-        { code: "sensor_failed", subject: `${host}/${safeText(row.kind, 32)}`, severity: "high", message },
-        nowDate,
-        this.opts.maxAgeHours,
-      );
-      if (id !== null) {
-        raised = true;
-        if (held !== undefined) tx.delete(pipelineState).where(eq(pipelineState.key, key)).run();
-      } else if (fresh !== null) {
-        // Held back (the hourly limit, or no channel): kept for a later heartbeat.
-        const value = { message: fresh };
+    // Per subject: the keys already held (their text possibly replaced by
+    // this heartbeat's) and the new ones.
+    const groups = new Map<string, { held: string[]; fresh: string[] }>();
+    const groupOf = (kind: string) => {
+      let g = groups.get(kind);
+      if (!g) groups.set(kind, (g = { held: [], fresh: [] }));
+      return g;
+    };
+    for (const [key, h] of held) groupOf(fresh.get(key)?.kind ?? h.kind).held.push(key);
+    for (const [key, f] of fresh) if (!held.has(key)) groupOf(f.kind).fresh.push(key);
+
+    const failureOf = (key: string): HeldFailure | undefined => fresh.get(key) ?? held.get(key);
+    const hold = (keys: string[]) => {
+      for (const key of keys) {
+        const value = fresh.get(key);
+        if (!value) continue; // unchanged since it was held: not rewritten
         tx.insert(pipelineState)
           .values({ key, value, updatedAt: nowIso })
           .onConflictDoUpdate({ target: pipelineState.key, set: { value, updatedAt: nowIso } })
           .run();
       }
+    };
+
+    let raised = false;
+    for (const [kind, g] of groups) {
+      const subject = `${host}/${safeText(kind, 32)}`;
+      if (!systemAlertDue(tx, "sensor_failed", subject, now)) {
+        hold([...g.held, ...g.fresh]);
+        continue;
+      }
+      const send = g.held.length > 0 ? [...g.held, ...g.fresh] : g.fresh.slice(0, 1);
+      const rest = g.held.length > 0 ? [] : g.fresh.slice(1);
+      const messages = send.map((k) => failureOf(k)?.message ?? "").filter((m) => m !== "");
+      if (messages.length === 0) continue;
+      const id = raiseSystemAlert(
+        tx,
+        { code: "sensor_failed", subject, severity: "high", message: combinedMessage(host, kind, messages) },
+        nowDate,
+        this.opts.maxAgeHours,
+      );
+      if (id === null) {
+        // No channel to tell: everything stays held.
+        hold([...g.held, ...g.fresh]);
+        continue;
+      }
+      raised = true;
+      if (g.held.length > 0) tx.delete(pipelineState).where(inArray(pipelineState.key, g.held)).run();
+      hold(rest);
     }
     return raised;
   }
@@ -343,7 +416,7 @@ export class AgentMonitor {
 
   /** An agent reported against a token it was not given (the 422 of POST /incidents). */
   reportRefused(agent: { id: string; hostname: string }, tokenId: string, now: number): void {
-    const host = hostSubject(agent.hostname);
+    const host = hostLabel(agent.hostname);
     this.raiseRefusal(
       {
         code: "agent_report_refused",
@@ -359,7 +432,7 @@ export class AgentMonitor {
 
   /** An enrollment under a hostname already enrolled was refused (the 409 of POST /agent/enroll). */
   enrollRefused(hostname: string, sourceIp: string, now: number): void {
-    const subject = safeText(hostname, ENROLL_SUBJECT_MAX_CHARS);
+    const subject = hostLabel(hostname, ENROLL_SUBJECT_MAX_CHARS);
     this.raiseRefusal(
       {
         code: "agent_enroll_refused",
@@ -398,19 +471,37 @@ export class AgentMonitor {
   }
 }
 
-/** The `sensor_failed` message a report calls for, or null when it calls for none. */
-function sensorMessage(host: string, kind: string, s: SensorState, storedPanics: number): string | null {
-  const rise = s.panics > storedPanics;
-  if (s.state !== "failed" && !rise) return null;
+/**
+ * The `sensor_failed` message a report calls for, or null when it calls for
+ * none: the sensor turned `failed`, its error text changed while `failed`,
+ * or its panic count rose.
+ */
+function sensorMessage(
+  host: string,
+  kind: string,
+  s: SensorState,
+  stored: { state: string | null; stateError: string | null; panics: number },
+): string | null {
+  const failed = s.state === "failed";
+  const entered = failed && stored.state !== "failed";
+  const errorChanged = failed && stored.state === "failed" && (s.error ?? null) !== stored.stateError;
+  const rise = s.panics > stored.panics;
+  if (!entered && !errorChanged && !rise) return null;
   const sensor = `Sensor ${safeText(kind, 32)} on ${host}`;
-  const head =
-    s.state === "failed"
-      ? `${sensor} failed${s.error ? `: ${safeText(s.error, SENSOR_ERROR_MAX_CHARS)}` : ""}.`
-      : `${sensor} panicked.`;
-  return rise ? `${head} ${s.panics} panic(s) since the agent started, ${storedPanics} at the previous report.` : head;
+  const head = failed
+    ? `${sensor} failed${s.error ? `: ${safeText(s.error, SENSOR_ERROR_MAX_CHARS)}` : ""}.`
+    : `${sensor} panicked.`;
+  return rise ? `${head} ${s.panics} panic(s) since the agent started, ${stored.panics} at the previous report.` : head;
 }
 
-function heldMessage(value: unknown): string | null {
-  const v = value as { message?: unknown } | undefined;
-  return typeof v?.message === "string" ? v.message : null;
+/** One alert for one or more failures of one subject: up to five quoted, the rest counted. */
+function combinedMessage(host: string, kind: string, messages: string[]): string {
+  const [only] = messages;
+  if (messages.length === 1 && only !== undefined) return only;
+  const more = messages.length - SENSOR_FAILURES_SHOWN;
+  return (
+    `${messages.length} ${safeText(kind, 32)} sensors on ${host} reported failures. ` +
+    messages.slice(0, SENSOR_FAILURES_SHOWN).join(" ") +
+    (more > 0 ? ` And ${more} more.` : "")
+  );
 }

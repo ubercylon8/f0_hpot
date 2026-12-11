@@ -1,4 +1,4 @@
-import { rendering } from "./render.js";
+import { rendering, reportingAgent } from "./render.js";
 import { SendError, type AlertPayload, type AlertSender } from "./types.js";
 
 /**
@@ -12,7 +12,9 @@ export const webhookSender: AlertSender = {
     if (typeof url !== "string" || !/^https?:\/\//.test(url)) {
       throw new Error("webhook config requires an http(s) url");
     }
-    const body = rendering(() => JSON.stringify(alert));
+    // The reporting agent's hostname goes out as a hostLabel, as on every channel.
+    const agent = reportingAgent(alert);
+    const body = rendering(() => JSON.stringify(agent ? { ...alert, agent } : alert));
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 10_000);
     try {

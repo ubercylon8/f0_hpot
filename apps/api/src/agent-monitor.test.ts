@@ -248,16 +248,43 @@ describe("agent silence", () => {
     expect(s.silentKey(a.agentId)).toBeUndefined();
   });
 
-  it("strips control characters from the hostname in the subject and message", async () => {
+  it("shows control characters in a stored hostname as visible escapes in the subject and message", async () => {
     const s = await setup();
     const a = await s.agent("host-a");
     // A name stored before enrollment refused such characters.
-    s.db.update(agents).set({ hostname: "host-a\r\nforged: 1\u0000" }).where(eq(agents.id, a.agentId)).run();
+    s.db.update(agents).set({ hostname: " host-a\r\nforged: 1\u0000\\" }).where(eq(agents.id, a.agentId)).run();
     s.monitor.check(T0 + AGENT_SILENT_MS + 1);
     const [alert] = s.systemAlerts("agent_silent");
-    expect(alert?.system.subject).not.toMatch(/[\u0000-\u001f]/);
+    const label = " host-a\\u{000D}\\u{000A}forged: 1\\u{0000}\\u{005C}";
+    expect(alert?.system.subject).toBe(label);
+    expect(alert?.system.message).toContain(`Agent ${label} has sent`);
     expect(alert?.system.message).not.toMatch(/[\u0000-\u001f]/);
-    expect(alert?.system.subject).toContain("host-a");
+  });
+
+  it("a lookalike hostname gets its own subjects and its own hourly limit", async () => {
+    const s = await setup();
+    const a = await s.agent("host-a");
+    const b = await s.agent("host-b");
+    const tokenB = await b.sensorToken();
+    const tokenA = await a.sensorToken();
+    // Saving a sensor replaces the rows: take the ids as they are now.
+    const sensorOf = async (x: Agent) => (await s.listed(x.agentId)).sensors[0]?.id ?? "";
+    const [sensorA, sensorB] = [await sensorOf(a), await sensorOf(b)];
+    // Stored directly: enrollment refuses this name now.
+    s.db.update(agents).set({ hostname: "host-a\u200e" }).where(eq(agents.id, b.agentId)).run();
+    const lookalike = "host-a\\u{200E}";
+
+    expect((await b.report({ tokenId: tokenA, event: agentEvent(tokenA) })).statusCode).toBe(422);
+    s.clock.t = T0 + MIN;
+    expect((await a.report({ tokenId: tokenB, event: agentEvent(tokenB) })).statusCode).toBe(422);
+    expect(s.systemAlerts("agent_report_refused").map((p) => p.system.subject)).toEqual([lookalike, "host-a"]);
+
+    await s.beat(b, [{ id: sensorB, kind: "ssh", state: "failed", error: "spoofed by attacker", panics: 0 }]);
+    s.clock.t = T0 + 2 * MIN;
+    await s.beat(a, [{ id: sensorA, kind: "ssh", state: "failed", error: "real failure", panics: 0 }]);
+    const failed = s.systemAlerts("sensor_failed");
+    expect(failed.map((p) => p.system.subject)).toEqual([`${lookalike}/ssh`, "host-a/ssh"]);
+    expect(failed[1]?.system.message).toContain("real failure");
   });
 });
 
@@ -343,6 +370,80 @@ describe("sensor state from heartbeats", () => {
     s.clock.t = T0 + 3 * HOUR;
     await s.beat(a, [{ id, kind: "ssh", state: "running", panics: 1 }]);
     expect(s.systemAlerts("sensor_failed")).toHaveLength(2);
+  });
+
+  it("a sensor that stays failed with the same error raises one alert; a new error raises another", async () => {
+    const s = await setup();
+    const a = await s.agent("host-a");
+    const failed = (error: string) => [{ id: a.sensorId, kind: "ssh", state: "failed", error, panics: 0 }];
+    for (const t of [T0, T0 + HOUR + 1, T0 + 2 * HOUR + 2, T0 + 3 * HOUR + 3]) {
+      s.clock.t = t;
+      await s.beat(a, failed("bind: address already in use"));
+    }
+    expect(s.systemAlerts("sensor_failed")).toHaveLength(1);
+    s.clock.t = T0 + 3 * HOUR + 4;
+    await s.beat(a, failed("permission denied"));
+    expect(s.systemAlerts("sensor_failed")).toHaveLength(2);
+    expect(s.systemAlerts("sensor_failed")[1]?.system.message).toContain("permission denied");
+  });
+
+  it("a held failure is not rewritten on every heartbeat", async () => {
+    const s = await setup();
+    const a = await s.agent("host-a");
+    const failed = (error: string) => [{ id: a.sensorId, kind: "ssh", state: "failed", error, panics: 0 }];
+    await s.beat(a, failed("first"));
+    s.clock.t = T0 + 10 * MIN;
+    await s.beat(a, failed("second")); // held: the hour is not over
+    const held = () =>
+      s.db.select().from(pipelineState).where(eq(pipelineState.key, `sensor:owed:${a.agentId}:${a.sensorId}`)).get();
+    const written = held()?.updatedAt;
+    expect(written).toBe(new Date(T0 + 10 * MIN).toISOString());
+    s.clock.t = T0 + 20 * MIN;
+    await s.beat(a, failed("second"));
+    expect(held()?.updatedAt).toBe(written);
+    s.clock.t = T0 + HOUR + 1;
+    await s.beat(a, failed("second"));
+    expect(s.systemAlerts("sensor_failed")).toHaveLength(2);
+    expect(s.systemAlerts("sensor_failed")[1]?.system.message).toContain("second");
+    expect(held()).toBeUndefined();
+  });
+
+  it("held failures of one sensor kind drain together in one alert", async () => {
+    const s = await setup();
+    const a = await s.agent("host-a", false);
+    const put = await s.app.inject({
+      method: "PUT",
+      url: `/api/v1/agents/${a.agentId}/sensors`,
+      headers: s.admin,
+      payload: { sensors: Array.from({ length: 10 }, () => ({ kind: "ssh", enabled: true, config: {} })) },
+    });
+    expect(put.statusCode).toBe(200);
+    const ids = (await s.listed(a.agentId)).sensors.map((x) => x.id);
+    expect(ids).toHaveLength(10);
+    const reports = ids.map((id, i) => ({ id, kind: "ssh", state: "failed", error: `error ${i}`, panics: 0 }));
+    const heldKeys = () =>
+      s.db
+        .select()
+        .from(pipelineState)
+        .all()
+        .filter((r) => r.key.startsWith(`sensor:owed:${a.agentId}:`));
+
+    await s.beat(a, reports);
+    expect(s.systemAlerts("sensor_failed")).toHaveLength(1);
+    expect(heldKeys()).toHaveLength(9);
+    s.clock.t = T0 + 30 * MIN;
+    await s.beat(a, reports);
+    expect(s.systemAlerts("sensor_failed")).toHaveLength(1);
+
+    s.clock.t = T0 + HOUR + 1;
+    await s.beat(a, reports);
+    const raised = s.systemAlerts("sensor_failed");
+    expect(raised).toHaveLength(2);
+    expect(raised[1]?.system.subject).toBe("host-a/ssh");
+    expect(raised[1]?.system.message).toMatch(/^9 ssh sensors on host-a reported failures\./);
+    expect(raised[1]?.system.message).toContain("And 4 more.");
+    expect(raised[1]?.system.message.match(/error \d/g)).toHaveLength(5);
+    expect(heldKeys()).toHaveLength(0);
   });
 
   it("cuts the error text to 200 characters and strips control characters from it", async () => {
@@ -493,7 +594,7 @@ describe("refusal alerts", () => {
     expect(raised[0]?.system.message).not.toContain(ENROLL);
   });
 
-  it("cuts a refused enrollment's hostname to 64 characters in the subject", async () => {
+  it("cuts a refused enrollment's hostname to 64 characters in the subject, ending in a digest", async () => {
     const s = await setup();
     const long = `h${"a".repeat(99)}`;
     const enroll = () =>
@@ -505,6 +606,18 @@ describe("refusal alerts", () => {
     expect((await enroll()).statusCode).toBe(201);
     expect((await enroll()).statusCode).toBe(409);
     const [raised] = s.systemAlerts("agent_enroll_refused");
-    expect(raised?.system.subject).toBe(long.slice(0, 64));
+    expect(raised?.system.subject).toHaveLength(64);
+    expect(raised?.system.subject).toMatch(new RegExp(`^${long.slice(0, 50)}\\\\~[0-9a-f]{12}$`));
+  });
+
+  it("two long hostnames that differ only at the end get different subjects", async () => {
+    const s = await setup();
+    const stem = "h".repeat(99);
+    s.monitor.enrollRefused(`${stem}1`, "192.0.2.10", T0);
+    s.monitor.enrollRefused(`${stem}2`, "192.0.2.10", T0);
+    const subjects = s.systemAlerts("agent_enroll_refused").map((p) => p.system.subject);
+    expect(subjects).toHaveLength(2);
+    expect(subjects[0]).not.toBe(subjects[1]);
+    expect(subjects.every((x) => x.length === 64)).toBe(true);
   });
 });
