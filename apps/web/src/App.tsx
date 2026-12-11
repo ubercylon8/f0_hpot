@@ -62,19 +62,38 @@ export default function App() {
     return () => setUnauthorizedHandler(null);
   }, [check, setMe]);
 
+  // The toaster sits outside every state, so an error stays visible
+  // whichever of them the app is in or moves to.
+  return (
+    <>
+      <Console boot={boot} setMe={setMe} retry={() => check(currentPrincipal)} />
+      <Toaster />
+    </>
+  );
+}
+
+function Console({
+  boot,
+  setMe,
+  retry,
+}: {
+  boot: Boot;
+  setMe: (me: MeResponse | null) => void;
+  retry: () => void;
+}) {
   if (boot.state === "loading") return null;
   if (boot.state === "error") {
     return (
       <div className="flex min-h-screen flex-col items-center justify-center gap-3 p-4 text-sm">
         <p className="text-danger">Could not reach the API: {boot.message}</p>
-        <Button variant="outline" size="sm" onClick={() => check(currentPrincipal)}>
+        <Button variant="outline" size="sm" onClick={retry}>
           retry
         </Button>
       </div>
     );
   }
   if (boot.me === null) {
-    return <LoginView onSuccess={() => check(currentPrincipal)} />;
+    return <LoginView onSuccess={retry} />;
   }
 
   return (
@@ -92,7 +111,6 @@ export default function App() {
               <Route path="*" element={<Navigate to="/" replace />} />
             </Route>
           </Routes>
-          <Toaster />
         </TooltipProvider>
       </BrowserRouter>
     </SessionProvider>

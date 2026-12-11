@@ -209,6 +209,9 @@ importers:
       world-atlas:
         specifier: ^2.0.2
         version: 2.0.2
+      zod:
+        specifier: ^4.0.0
+        version: 4.4.3
     devDependencies:
       '@tailwindcss/vite':
         specifier: ^4.0.0

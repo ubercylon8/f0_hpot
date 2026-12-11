@@ -18,14 +18,19 @@ import type {
  * exchanges it for a session once and the browser never holds it again.
  */
 export function takeLegacyKey(): string | null {
+  let key: string | null = null;
   try {
-    const key = localStorage.getItem(LEGACY_KEY_STORAGE);
-    localStorage.removeItem(LEGACY_KEY_STORAGE);
-    return key;
+    key = localStorage.getItem(LEGACY_KEY_STORAGE);
   } catch {
-    // Storage disabled or blocked: there is nothing this page could have kept.
-    return null;
+    // Storage disabled or blocked: nothing this page could read.
+  } finally {
+    try {
+      localStorage.removeItem(LEGACY_KEY_STORAGE);
+    } catch {
+      // Storage refused the removal: there is nothing more the page can do.
+    }
   }
+  return key;
 }
 
 /** Thrown on HTTP 401 so the app can show the login gate. */
@@ -280,6 +285,11 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     }
     if (res.status === 403 && parsed.error === "forbidden") {
       throw new ForbiddenError(typeof parsed.permission === "string" ? parsed.permission : null);
+    }
+    if (res.status === 403 && parsed.error === "cross_site") {
+      throw new Error(
+        "Request refused: it did not come from this console. Reload the page and try again.",
+      );
     }
     throw new Error(`${res.status}: ${message}`);
   }

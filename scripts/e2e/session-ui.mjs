@@ -179,14 +179,20 @@ const browser = await launchBrowser();
 try {
   // Requests are recorded from the moment the form is submitted.
   const authorized = [];
+  let apiRequests = 0;
   const ctxPage = await browser.newContext();
   const page = await ctxPage.newPage();
   page.setDefaultTimeout(10_000);
   await page.goto(CONSOLE);
   page.on("request", (req) => {
-    void req.allHeaders().then((h) => {
-      if (h["authorization"] !== undefined) authorized.push(`${req.method()} ${req.url()}`);
-    });
+    if (req.url().includes("/api/") && !req.url().endsWith("/auth/login")) apiRequests++;
+    req
+      .allHeaders()
+      .then((h) => {
+        if (h["authorization"] !== undefined) authorized.push(`${req.method()} ${req.url()}`);
+      })
+      // A request still in flight when its context closes has no headers to read.
+      .catch(() => {});
   });
 
   await check("1. sign in through the form: the dashboard loads, the shell shows the key's label and role", async () => {
@@ -228,6 +234,7 @@ try {
 
   await check("4. no request the page made after sign-in carried an authorization header", async () => {
     await page.waitForTimeout(300);
+    if (apiRequests === 0) throw new Error("no /api/ request was seen after sign-in");
     if (authorized.length > 0) throw new Error(authorized.slice(0, 5).join(", "));
   });
 
@@ -298,7 +305,23 @@ try {
     await viewerCtx.close();
   }
 
+  await check("9a. a sign-out the API never confirms keeps the console signed in and says so", async () => {
+    await page.goto(CONSOLE);
+    await page.route("**/api/v1/auth/logout", (route) => route.abort("failed"));
+    try {
+      await page.getByRole("button", { name: "Sign out" }).click();
+      await page.getByText("Sign-out failed").waitFor();
+      await page.getByRole("button", { name: "Sign out" }).waitFor();
+      if ((await page.getByPlaceholder("access key").count()) !== 0) throw new Error("sign-in form shown");
+      const status = await page.evaluate(() => fetch("/api/v1/auth/me").then((r) => r.status));
+      if (status !== 200) throw new Error(`/auth/me answered ${status}`);
+    } finally {
+      await page.unroute("**/api/v1/auth/logout");
+    }
+  });
+
   await check("9. sign out: the sign-in form, /auth/me answers 401, the cookie is gone", async () => {
+    // The session survives 9a; a reload starts from it whatever 9a found.
     await page.goto(CONSOLE);
     await page.getByRole("button", { name: "Sign out" }).click();
     await page.getByPlaceholder("access key").waitFor();

@@ -16,7 +16,11 @@ import { api, logout, UnauthorizedError } from "../api.js";
 export interface Session {
   me: MeResponse | null;
   can(permission: Permission): boolean;
-  /** End the session on the API; the console returns to the sign-in form. */
+  /**
+   * End the session on the API. The console returns to the sign-in form
+   * only once the session is known to be over; otherwise it stays signed
+   * in and says the sign-out failed.
+   */
   signOut(): Promise<void>;
   /** Read GET /auth/me again (after a sign-in the page itself made). */
   refresh(): Promise<void>;
@@ -46,14 +50,29 @@ export function SessionProvider({
     }
   }, [onChange]);
 
+  // The console leaves the session only once it is known to be over: the
+  // API confirmed the sign-out, or no longer accepts the cookie. The cookie
+  // is HttpOnly, so a sign-out that failed cannot be finished here, and
+  // showing the form would leave a live session behind it for whoever
+  // opens the console next.
   const signOut = useCallback(async () => {
     try {
       await logout();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
-    } finally {
-      onChange(null);
+    } catch {
+      let ended = false;
+      try {
+        await api.getMe();
+      } catch (err) {
+        ended = err instanceof UnauthorizedError;
+      }
+      if (!ended) {
+        toast.error("Sign-out failed: your session is still active. Try again.", {
+          id: "sign-out-failed",
+        });
+        return;
+      }
     }
+    onChange(null);
   }, [onChange]);
 
   const value = useMemo<Session>(
