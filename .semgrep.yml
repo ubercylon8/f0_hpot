@@ -1,6 +1,12 @@
-# f0_deception Semgrep ruleset
-# Registry rules cover common vulns; custom rules encode project invariants.
-# CI runs `semgrep ci --config .semgrep.yml` — findings block the build.
+# f0_deception Semgrep ruleset: project invariants as rules.
+# CI runs `semgrep scan --config .semgrep.yml --error`: any finding blocks the
+# build. Every rule has a fixture under scripts/ci/semgrep-fixtures and a
+# canary in scripts/ci/semgrep-test.sh, which CI runs too, so a rule that
+# stops matching fails the build as well.
+#
+# `paths:` patterns follow .gitignore rules from the repository root: a
+# leading `/` anchors there. (`*/apps/...` would need a directory above the
+# root and so match nothing.)
 
 rules:
   # --- Gateway hardening invariants (attacker-facing code) ---
@@ -68,39 +74,60 @@ rules:
     languages: [go]
     paths:
       include:
-        - "*/agent/internal/sensors/**"
-    patterns:
+        - "/agent/internal/sensors/**"
+    pattern-either:
       - pattern: exec.Command(...)
+      - pattern: exec.CommandContext(...)
 
   # --- Credential hygiene ---
 
+  # A name that says "credential" given a string literal of eight characters
+  # or more. Tests and the e2e scripts are left out: they build throwaway
+  # values. Key formats (cloud key ids, private keys) are gitleaks' job.
   - id: no-hardcoded-secrets
     message: Possible hardcoded credential — load from env/config instead.
     severity: WARNING
     languages: [go, typescript, javascript]
+    paths:
+      exclude:
+        - "*.test.ts"
+        - "*.test.mjs"
+        - "*_test.go"
+        - "/scripts/e2e/**"
+        - "/scripts/ci/semgrep-fixtures/**"
     patterns:
       - pattern-either:
-          - pattern: $X = "password..."
-          - pattern: $X = "secret..."
-          - pattern: $X = "api_key..."
-          - pattern: $X = "apikey..."
-          - pattern: $X = "AKIA..."
-    metavariable-regex:
-      metavariable: $X
-      regex: (?i)^(password|passwd|secret|token|api_?key|apikey)$
+          - pattern: $X = "$V"
+          - pattern: $X := "$V"
+          - pattern: const $X = "$V"
+          - pattern: var $X = "$V"
+      - metavariable-regex:
+          metavariable: $X
+          regex: (?i)^(password|passwd|secret|token|api_?key|apikey)$
+      - metavariable-regex:
+          metavariable: $V
+          regex: ^.{8,}$
 
+  # A literal `http://` URL in API code, other than to this host. URLs an
+  # operator configures (channel destinations, F0_API_BASE_URL) are data and
+  # are not this rule's subject.
   - id: no-plaintext-http-urls-in-api
-    message: API-to-API calls should use https in production configs.
+    message: A literal http:// URL to another host in API code — use https.
     severity: INFO
     languages: [typescript]
     paths:
       include:
-        - "*/apps/api/**"
+        - "/apps/api/src/**"
+      exclude:
+        - "*.test.ts"
     patterns:
-      - pattern: $URL
-    metavariable-regex:
-      metavariable: $URL
-      regex: ^http://(?!127\.0\.0\.1|localhost)
+      - pattern: |
+          "$URL"
+      - metavariable-regex:
+          metavariable: $URL
+          # At least one character of host must be written out: in
+          # `http://${host}` the literal part is the scheme alone.
+          regex: ^http://(?!127\.0\.0\.1|localhost|\[::1\]).
 
   # --- SQL safety (drizzle parameterizes; catch raw string concat) ---
 
@@ -110,7 +137,9 @@ rules:
     languages: [typescript]
     paths:
       include:
-        - "*/apps/api/src/**"
+        - "/apps/api/src/**"
+      exclude:
+        - "*.test.ts"
     patterns:
       - pattern-either:
           - pattern: $DB.run($Q + $X)
