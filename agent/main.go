@@ -5,6 +5,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -26,13 +29,34 @@ import (
 
 var version = "0.1.0-dev"
 
+// updateKeyFingerprint names an embedded update key without printing it: the
+// first 16 hex characters of the SHA-256 of the decoded public-key bytes.
+// An empty key is "none"; one that does not decode is "invalid".
+func updateKeyFingerprint(b64 string) string {
+	if b64 == "" {
+		return "none"
+	}
+	raw, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil {
+		return "invalid"
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])[:16]
+}
+
 func main() {
 	log.SetFlags(log.LstdFlags | log.LUTC)
 	serverURL := flag.String("server", "", "console API base URL (enrollment)")
 	enrollToken := flag.String("enroll", "", "one-time enrollment token (enrollment)")
 	install := flag.Bool("install", false, "install as a system service")
 	uninstall := flag.Bool("uninstall", false, "remove the system service")
+	showVersion := flag.Bool("version", false, "print the version and the embedded update key fingerprint, then exit")
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Printf("version %s\nupdate-key %s\n", version, updateKeyFingerprint(update.UpdatePublicKey))
+		return
+	}
 
 	if *uninstall {
 		if err := uninstallService(); err != nil {

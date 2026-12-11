@@ -4,13 +4,16 @@ on:
   push:
     tags: ["v*"]
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
   release:
     name: Build, sign, publish
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -19,6 +22,15 @@ jobs:
           # action-gh-release publishes via the API with its own token input.
           persist-credentials: false
 
+      # The agent only takes an update whose version it can order (internal/update
+      # /version.go), so a tag such as v1.3.0-rc1 would stamp builds that then
+      # refuse every later update. Refuse to build from it.
+      - name: Check the tag is a plain dotted version
+        working-directory: agent
+        env:
+          TAG: ${{ github.ref_name }}
+        run: ./check_release_tag.sh "$TAG"
+
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
         with:
           go-version-file: agent/go.mod
@@ -26,26 +38,59 @@ jobs:
           # reach them. Cold builds are cheap; cache stays off here (CI keeps it).
           cache: false
 
+      - name: Install signing tools
+        run: sudo apt-get update && sudo apt-get install -y openssl
+
+      # Derive the public half first so the build can embed it. Only the public
+      # key and its fingerprint leave this step; the secret is never echoed.
+      - name: Derive the update public key
+        env:
+          RELEASE_ED25519_KEY: ${{ secrets.RELEASE_ED25519_KEY }}
+        run: |
+          # Raw 32-byte public key, base64.
+          pub=$(printf '%s\n' "$RELEASE_ED25519_KEY" | openssl pkey -pubout -outform DER | tail -c 32 | base64 -w0)
+          fp=$(printf '%s' "$pub" | base64 -d | sha256sum | cut -c1-16)
+          [ "${#fp}" -eq 16 ] || { echo "could not derive the update key fingerprint" >&2; exit 1; }
+          echo "F0_RELEASE_PUB_B64=$pub" >> "$GITHUB_ENV"
+          echo "F0_RELEASE_PUB_FP=$fp" >> "$GITHUB_ENV"
+
       - name: Build + cross-compile
         working-directory: agent
         env:
           VERSION: ${{ github.ref_name }}
-        run: make release VERSION="$VERSION"
+          F0_RELEASE_PUB_B64: ${{ env.F0_RELEASE_PUB_B64 }}
+        run: make release VERSION="$VERSION" UPDATE_PUBKEY="$F0_RELEASE_PUB_B64"
 
-      - name: Install signing tools
-        run: sudo apt-get update && sudo apt-get install -y openssl
+      - name: Verify the embedded update key (self-check)
+        working-directory: agent
+        env:
+          VERSION: ${{ github.ref_name }}
+          F0_RELEASE_PUB_FP: ${{ env.F0_RELEASE_PUB_FP }}
+        run: |
+          out=$(bin/f0-deception-agent-linux-amd64 --version)
+          printf '%s\n' "$out"
+          [ "$(printf '%s\n' "$out" | sed -n 1p)" = "version $VERSION" ] || { echo "binary version differs from the tag" >&2; exit 1; }
+          [ "$(printf '%s\n' "$out" | sed -n 2p)" = "update-key $F0_RELEASE_PUB_FP" ] || { echo "embedded update key does not match the signing key" >&2; exit 1; }
 
       - name: Sign release manifest
         working-directory: agent
         env:
           RELEASE_ED25519_KEY: ${{ secrets.RELEASE_ED25519_KEY }}
+          RELEASE_VERSION: ${{ github.ref_name }}
         run: |
           echo "$RELEASE_ED25519_KEY" > release.key
           chmod 600 release.key
           ./sign_release.sh release.key bin/f0-deception-agent-*
-          # Raw 32-byte public key, base64 — consumed by the self-check below.
-          echo "F0_RELEASE_PUB_B64=$(openssl pkey -in release.key -pubout -outform DER | tail -c 32 | base64 -w0)" >> "$GITHUB_ENV"
           rm release.key
+
+      - name: Verify the manifest version (self-check)
+        working-directory: agent
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          # The manifest and the binaries must carry the one validated tag.
+          [ "$(python3 -c 'import json; print(json.load(open("bin/release-manifest.json"))["version"])')" = "$VERSION" ] \
+            || { echo "manifest version differs from the tag" >&2; exit 1; }
 
       - name: Verify signature (self-check)
         working-directory: agent
@@ -53,6 +98,15 @@ jobs:
           # Fail the release if the signed manifest doesn't verify against
           # the agent's own canonicalization + verifier.
           go test ./internal/update/ -run TestOpensslSignedManifest -v
+
+      - name: Generate SBOM
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56  # v0.24.4
+        with:
+          path: agent
+          format: spdx-json
+          output-file: f0-deception-agent.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
 
       - name: Package
         working-directory: agent
@@ -65,6 +119,13 @@ jobs:
           tar -czf "f0-deception-agent-$VERSION-linux-amd64.tar.gz" \
             -C bin f0-deception-agent-linux-amd64 release-manifest.json
 
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-path: |
+            agent/bin/f0-deception-agent-*
+            agent/bin/release-manifest.json
+
       - name: Publish GitHub Release
         # zizmor: ignore[superfluous-actions]
         # `gh release create` could replace this, but the action's glob handling and
@@ -76,3 +137,4 @@ jobs:
             agent/bin/f0-deception-agent-*
             agent/bin/release-manifest.json
             agent/bin/SHA256SUMS
+            f0-deception-agent.spdx.json
