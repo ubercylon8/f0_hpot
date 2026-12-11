@@ -68,7 +68,7 @@ interface Item {
   seq: number;
   bytes: number;
   enqueuedAt: number;
-  /** Counted against the unconfirmed half of the queue. */
+  /** Counted against the unconfirmed half of the queue, in entries and bytes. */
   unconfirmed: boolean;
 }
 
@@ -89,7 +89,13 @@ export class ForwardQueue {
   private readonly perToken = new Map<string, number>();
   /** Token ids the API accepted; Map order is recency, oldest first. */
   private readonly confirmed = new Map<string, true>();
+  /**
+   * Entries (and their bytes) counted against the unconfirmed half. Both
+   * halves are reserved — by count and by bytes — so traffic for random ids
+   * cannot crowd out real tokens' events through either cap.
+   */
   private unconfirmedCount = 0;
+  private unconfirmedBytes = 0;
   private bytes = 0;
   private nextSeq = 0;
 
@@ -131,7 +137,9 @@ export class ForwardQueue {
       this.size() >= this.maxEntries ||
       this.bytes + bytes > this.maxBytes ||
       (this.perToken.get(entry.tokenId) ?? 0) >= this.perTokenMax ||
-      (unconfirmed && this.unconfirmedCount >= this.maxEntries / 2)
+      (unconfirmed &&
+        (this.unconfirmedCount >= this.maxEntries / 2 ||
+          this.unconfirmedBytes + bytes > this.maxBytes / 2))
     ) {
       this.drop();
       return false;
@@ -139,7 +147,10 @@ export class ForwardQueue {
     this.waiting.push({ entry, seq: this.nextSeq++, bytes, enqueuedAt: this.now(), unconfirmed });
     this.bytes += bytes;
     this.perToken.set(entry.tokenId, (this.perToken.get(entry.tokenId) ?? 0) + 1);
-    if (unconfirmed) this.unconfirmedCount += 1;
+    if (unconfirmed) {
+      this.unconfirmedCount += 1;
+      this.unconfirmedBytes += bytes;
+    }
     this.pump();
     return true;
   }
@@ -262,7 +273,10 @@ export class ForwardQueue {
   /** Returns an entry's share of every bound. */
   private release(item: Item): void {
     this.bytes -= item.bytes;
-    if (item.unconfirmed) this.unconfirmedCount -= 1;
+    if (item.unconfirmed) {
+      this.unconfirmedCount -= 1;
+      this.unconfirmedBytes -= item.bytes;
+    }
     const n = (this.perToken.get(item.entry.tokenId) ?? 1) - 1;
     if (n > 0) this.perToken.set(item.entry.tokenId, n);
     else this.perToken.delete(item.entry.tokenId);

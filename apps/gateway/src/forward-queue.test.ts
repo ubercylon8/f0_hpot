@@ -290,6 +290,47 @@ describe("ForwardQueue", () => {
     expect(q.stats()).toMatchObject({ queued: 4, dropped: 1 });
   });
 
+  // Large-header HTTP events, the shape that fills the byte cap first.
+  const bigEvent: TriggerEvent = {
+    ...event,
+    http: { ...event.http!, userAgent: "u".repeat(8_000), headers: { "user-agent": "u".repeat(8_000) } },
+  };
+  const bigSize = (tokenId: string) => Buffer.byteLength(JSON.stringify(entry(tokenId, bigEvent)), "utf8");
+
+  it("reserves half the bytes for confirmed tokens", async () => {
+    const { post, calls } = controllablePost();
+    const one = bigSize("rnd1");
+    const q = makeQueue({ post, maxBytes: one * 4 + 10 });
+    q.enqueue(entry("good"));
+    await settle();
+    calls[0]!.resolve({ status: 201 });
+    await settle();
+    // From here on post never settles. Unconfirmed entries may hold half the bytes.
+    expect(q.enqueue(entry("rnd1", bigEvent))).toBe(true);
+    expect(q.enqueue(entry("rnd2", bigEvent))).toBe(true);
+    expect(q.enqueue(entry("rnd3", bigEvent))).toBe(false);
+    expect(q.stats()).toMatchObject({ queued: 2, dropped: 1 });
+    // The other half stays free for a token the API has accepted before.
+    expect(q.enqueue(entry("good", bigEvent))).toBe(true);
+    expect(q.enqueue(entry("good", bigEvent))).toBe(true);
+    expect(q.stats()).toMatchObject({ queued: 4, dropped: 1 });
+  });
+
+  it("releases unconfirmed bytes when an unconfirmed entry finishes", async () => {
+    const { post, calls } = controllablePost();
+    const one = bigSize("rnd1");
+    const q = makeQueue({ post, maxBytes: one * 4 + 10 });
+    expect(q.enqueue(entry("rnd1", bigEvent))).toBe(true);
+    expect(q.enqueue(entry("rnd2", bigEvent))).toBe(true);
+    expect(q.enqueue(entry("rnd3", bigEvent))).toBe(false);
+    await settle();
+    calls[0]!.resolve({ status: 404 }); // done, and does not confirm rnd1
+    await settle();
+    expect(q.enqueue(entry("rnd4", bigEvent))).toBe(true);
+    expect(q.enqueue(entry("rnd5", bigEvent))).toBe(false);
+    expect(q.stats()).toMatchObject({ queued: 2, dropped: 2 });
+  });
+
   it("does not confirm a token on 404", async () => {
     const { post, calls } = controllablePost();
     const q = makeQueue({ post, maxEntries: 2 });
@@ -352,18 +393,25 @@ describe("ForwardQueue", () => {
     const { post, calls } = controllablePost();
     const one = Buffer.byteLength(JSON.stringify(entry("x")), "utf8");
     const q = makeQueue({ post, maxBytes: one * 2 + 10 });
-    expect(q.enqueue(entry("x"))).toBe(true);
-    expect(q.enqueue(entry("x"))).toBe(true);
-    expect(q.enqueue(entry("x"))).toBe(false);
-    // Multi-byte characters count by their UTF-8 length.
-    const big: TriggerEvent = { ...event, http: { ...event.http!, path: "/" + "é".repeat(64) } };
-    expect(q.enqueue(entry("y", big))).toBe(false);
-    expect(q.stats()).toMatchObject({ queued: 2, dropped: 2 });
-    // Bytes are released when an entry finishes.
+    // Confirm "x" first so the unconfirmed half-reserve does not apply.
+    q.enqueue(entry("x"));
     await settle();
     calls[0]!.resolve({ status: 201 });
     await settle();
     expect(q.enqueue(entry("x"))).toBe(true);
+    expect(q.enqueue(entry("x"))).toBe(true);
+    expect(q.enqueue(entry("x"))).toBe(false);
+    // Bytes are released when an entry finishes: one + 10 bytes are free.
+    calls[1]!.resolve({ status: 201 });
+    await settle();
+    // Multi-byte characters count by their UTF-8 length: this entry is
+    // one + 6 characters long but one + 21 bytes, so it does not fit.
+    const accented: TriggerEvent = { ...event, http: { ...event.http!, path: "/" + "é".repeat(15) } };
+    const e = entry("x", accented);
+    expect(JSON.stringify(e).length).toBeLessThanOrEqual(one + 10);
+    expect(q.enqueue(e)).toBe(false);
+    expect(q.enqueue(entry("x"))).toBe(true);
+    expect(q.stats()).toMatchObject({ queued: 2, dropped: 2 });
   });
 
   it("drops an entry older than an hour", async () => {
