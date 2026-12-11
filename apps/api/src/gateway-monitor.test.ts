@@ -208,6 +208,42 @@ describe("POST /api/v1/internal/gateway-status", () => {
     expect(st.json().pipeline.gateway).toMatchObject({ state: "ok", queued: 0 });
   });
 
+  it("rejects an enrolled agent's credential and leaves the state unchanged", async () => {
+    process.env["F0_INTERNAL_SECRET"] = "internal-secret-gw-test";
+    process.env["F0_ADMIN_TOKEN"] = "admin-token-gw-test";
+    process.env["F0_ENROLLMENT_TOKEN"] = "enroll-me";
+    cleanup.push(() => void delete process.env["F0_ENROLLMENT_TOKEN"]);
+    const { app, db } = buildServer({ dbPath: ":memory:" });
+    await app.ready();
+    cleanup.push(() => app.close());
+    const enrolled = await app.inject({
+      method: "POST",
+      url: "/api/v1/agent/enroll",
+      payload: { enrollment_token: "enroll-me", hostname: "h", platform: "linux/amd64", version: "test" },
+    });
+    expect(enrolled.statusCode).toBe(201);
+    const { agent_id, agent_key } = enrolled.json() as { agent_id: string; agent_key: string };
+    const headers = { authorization: `Bearer ${agent_key}`, "x-agent-id": agent_id };
+
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/v1/internal/gateway-status",
+      headers,
+      payload: rep({ queued: 99 }),
+    });
+    expect(res.statusCode).toBe(401);
+    expect(new GatewayMonitor(db, { maxAgeHours: 24 }).status().state).toBe("unknown");
+
+    // Incident reporting keeps accepting the agent credential (not 401).
+    const inc = await app.inject({
+      method: "POST",
+      url: "/api/v1/incidents",
+      headers,
+      payload: { tokenId: "abcdefghjkmn", severity: "low", event: {} },
+    });
+    expect(inc.statusCode).not.toBe(401);
+  });
+
   it("is not rate limited for the gateway", async () => {
     process.env["F0_INTERNAL_SECRET"] = "internal-secret-gw-test";
     delete process.env["F0_ADMIN_TOKEN"];

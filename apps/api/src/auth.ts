@@ -170,8 +170,11 @@ export function makeAuthHook(db: Db, ctx: AuthContext) {
       }
       if (key && ctx.adminToken && timingSafeMatch(key, ctx.adminToken)) return;
       if (key && isValidConsoleKey(db, key)) return;
-      // Agents report incidents with their own key + x-agent-id.
-      if (method === "POST" && key) {
+      // Agents report incidents with their own key + x-agent-id, and ONLY
+      // there: an agent runs on a monitored endpoint an attacker may control,
+      // so its credential must not reach the other internal routes (e.g. the
+      // gateway status report, which would let it mask a dead gateway).
+      if (method === "POST" && url === "/api/v1/incidents" && key) {
         const agentId = request.headers["x-agent-id"];
         if (typeof agentId === "string" && isValidAgentCredential(db, agentId, key)) {
           return;
