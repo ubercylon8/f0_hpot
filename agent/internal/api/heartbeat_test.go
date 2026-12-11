@@ -6,6 +6,7 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -154,5 +155,156 @@ func TestHeartbeatSaysHowManySensorStatesItLeftOut(t *testing.T) {
 	}
 	if got := beat(70); !strings.Contains(got, "6 sensor state") {
 		t.Fatalf("after a heartbeat that fit, the count is new again: %q", got)
+	}
+}
+
+// refusingServer answers 400 to a heartbeat that carries sensor states
+// (while refuse says so) and 200 otherwise, and keeps every request body.
+func refusingServer(t *testing.T, refuse func(sensors json.RawMessage) bool) (*httptest.Server, *[]map[string]json.RawMessage) {
+	t.Helper()
+	var bodies []map[string]json.RawMessage
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var body map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &body); err != nil {
+			t.Errorf("heartbeat body is not a JSON object: %v", err)
+		}
+		bodies = append(bodies, body)
+		w.Header().Set("content-type", "application/json")
+		if s, ok := body["sensors"]; ok && refuse(s) {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"message":"sensors.0.kind: too long"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"poll_interval_seconds":60,"sensors":[{"id":"sns_1","kind":"ssh","enabled":true,"config":{}}]}`))
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &bodies
+}
+
+func captureLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	prevOut, prevFlags := log.Writer(), log.Flags()
+	log.SetOutput(&buf)
+	log.SetFlags(0)
+	t.Cleanup(func() { log.SetOutput(prevOut); log.SetFlags(prevFlags) })
+	return &buf
+}
+
+const refusedLine = "refused this sensor-state report"
+
+// A console that refuses the states (an older console, a field it does not
+// take) refuses the whole heartbeat. Sending the same states again on every
+// beat would leave the agent without configuration and looking offline.
+func TestARefusedSensorStateReportIsNotSentAgainUntilItChanges(t *testing.T) {
+	logs := captureLog(t)
+	srv, bodies := refusingServer(t, func(json.RawMessage) bool { return true })
+	c := New(srv.URL, "a", "k")
+	statesA := []SensorState{{ID: "sns_1", Kind: "ssh", State: "running"}}
+	statesB := []SensorState{{ID: "sns_1", Kind: "ssh", State: "running", Panics: 1}}
+
+	if _, _, _, err := c.Heartbeat(nil, statesA); !errors.Is(err, ErrHeartbeatRefused) {
+		t.Fatalf("beat 1: err = %v; want ErrHeartbeatRefused", err)
+	}
+	if _, ok := (*bodies)[0]["sensors"]; !ok {
+		t.Fatal("beat 1 carried no sensors")
+	}
+	if !strings.Contains(logs.String(), "400: sensors.0.kind: too long") {
+		t.Fatalf("the log does not quote the console: %q", logs.String())
+	}
+	for beat := 2; beat <= 3; beat++ {
+		_, specs, _, err := c.Heartbeat(nil, statesA)
+		if err != nil {
+			t.Fatalf("beat %d: %v", beat, err)
+		}
+		if len(specs) != 1 {
+			t.Fatalf("beat %d: the configuration did not arrive: %+v", beat, specs)
+		}
+		if _, ok := (*bodies)[beat-1]["sensors"]; ok {
+			t.Fatalf("beat %d sent the refused states again", beat)
+		}
+	}
+	if n := strings.Count(logs.String(), refusedLine); n != 1 {
+		t.Fatalf("logged the refusal %d times; want once: %q", n, logs.String())
+	}
+
+	if _, _, _, err := c.Heartbeat(nil, statesB); !errors.Is(err, ErrHeartbeatRefused) {
+		t.Fatalf("beat 4: err = %v; want ErrHeartbeatRefused", err)
+	}
+	if _, ok := (*bodies)[3]["sensors"]; !ok {
+		t.Fatal("beat 4: changed states were not sent")
+	}
+	if n := strings.Count(logs.String(), refusedLine); n != 2 {
+		t.Fatalf("logged the refusal %d times; want twice: %q", n, logs.String())
+	}
+}
+
+func TestAnAcceptedReportClearsTheRefusal(t *testing.T) {
+	captureLog(t)
+	refuseA := true
+	srv, bodies := refusingServer(t, func(json.RawMessage) bool { return refuseA })
+	c := New(srv.URL, "a", "k")
+	statesA := []SensorState{{ID: "sns_1", Kind: "ssh", State: "running"}}
+	statesB := []SensorState{{ID: "sns_1", Kind: "ssh", State: "failed", Error: "boom"}}
+
+	if _, _, _, err := c.Heartbeat(nil, statesA); !errors.Is(err, ErrHeartbeatRefused) {
+		t.Fatalf("A: err = %v; want ErrHeartbeatRefused", err)
+	}
+	refuseA = false
+	if _, _, _, err := c.Heartbeat(nil, statesB); err != nil {
+		t.Fatalf("B: %v", err)
+	}
+	if _, ok := (*bodies)[1]["sensors"]; !ok {
+		t.Fatal("B was not sent")
+	}
+	if _, _, _, err := c.Heartbeat(nil, statesA); err != nil {
+		t.Fatalf("A again: %v", err)
+	}
+	if _, ok := (*bodies)[2]["sensors"]; !ok {
+		t.Fatal("A again was not sent, though an accepted report came between")
+	}
+}
+
+func TestA400WithoutSensorStatesIsAPlainFailure(t *testing.T) {
+	logs := captureLog(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("content-type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"message":"agent_id: required"}`))
+	}))
+	t.Cleanup(srv.Close)
+	c := New(srv.URL, "a", "k")
+	for i := 0; i < 2; i++ {
+		_, _, _, err := c.Heartbeat(nil, nil)
+		if err == nil || errors.Is(err, ErrHeartbeatRefused) {
+			t.Fatalf("err = %v; want a plain failure", err)
+		}
+	}
+	if strings.Contains(logs.String(), refusedLine) {
+		t.Fatalf("logged a refusal of states that were never sent: %q", logs.String())
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.refusedStates != nil {
+		t.Fatalf("remembered %q", c.refusedStates)
+	}
+}
+
+// The console's message is quoted, cut at 200 bytes.
+func TestTheRefusalQuotesAtMost200BytesOfTheMessage(t *testing.T) {
+	logs := captureLog(t)
+	long := strings.Repeat("m", 5000)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"message":"` + long + `"}`))
+	}))
+	t.Cleanup(srv.Close)
+	_, _, _, err := New(srv.URL, "a", "k").Heartbeat(nil, []SensorState{{ID: "sns_1", Kind: "ssh", State: "running"}})
+	if !errors.Is(err, ErrHeartbeatRefused) {
+		t.Fatalf("err = %v", err)
+	}
+	if strings.Contains(logs.String(), strings.Repeat("m", 201)) || !strings.Contains(logs.String(), strings.Repeat("m", 200)) {
+		t.Fatalf("the log quotes %d bytes of the message", strings.Count(logs.String(), "m"))
 	}
 }
