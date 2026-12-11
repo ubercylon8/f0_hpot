@@ -34,6 +34,7 @@ export const elasticsearchSender: AlertSender = {
         alert_id: alert.alertId,
         ...(alert.digest ? { digest: alert.digest } : {}),
         ...(alert.system ? { system: alert.system } : {}),
+        ...(alert.agent ? { agent_id: alert.agent.id, agent_hostname: alert.agent.hostname } : {}),
       }),
     );
     const res = await fetch(`${cfg.url}/${index}/_doc`, {
@@ -80,7 +81,10 @@ export const lokiSender: AlertSender = {
         summaryLine(alert) ??
         `canary_triggered token=${alert.tokenId} type=${alert.tokenType} ` +
           `severity=${alert.severity} source=${lokiValue(alert.event.sourceIp)} ` +
-          `incident=${alert.incidentId}`;
+          `incident=${alert.incidentId}` +
+          (alert.agent
+            ? ` agent=${lokiValue(alert.agent.hostname)} agent_id=${lokiValue(alert.agent.id)}`
+            : "");
       return JSON.stringify({
         streams: [
           {

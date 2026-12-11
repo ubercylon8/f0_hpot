@@ -71,6 +71,12 @@ export const alertPayloadSchema = z.object({
       subject: z.string().optional(),
     })
     .optional(),
+  /**
+   * The agent that reported the incident, when it came through the agent
+   * path. Absent for the gateway's and a console key's events, and in
+   * alerts stored before it existed.
+   */
+  agent: z.object({ id: z.string(), hostname: z.string() }).optional(),
 });
 export type AlertPayload = z.infer<typeof alertPayloadSchema>;
 

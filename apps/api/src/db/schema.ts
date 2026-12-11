@@ -104,6 +104,13 @@ export const agentSensors = sqliteTable(
     createdAt: text("created_at")
       .notNull()
       .$defaultFn(() => new Date().toISOString()),
+    // What the agent last reported in a heartbeat (alerts/agent-monitor.ts):
+    // "running" | "failed", null until it reports; the error text it sent;
+    // when the API received that report; the panics it has counted.
+    state: text("state"),
+    stateError: text("state_error"),
+    stateAt: text("state_at"),
+    panics: integer("panics").notNull().default(0),
   },
   (t) => [index("agent_sensors_agent_idx").on(t.agentId)],
 );

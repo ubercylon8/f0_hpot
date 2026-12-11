@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { and, asc, desc, eq, gt } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
+import { heartbeatSensorsSchema, type SensorRunState } from "@f0/deception-shared";
 import { getTokenType } from "@f0/deception-tokens-core";
 import type { Db } from "../db/index.js";
 import { agentDeployments, agents, agentSensors, agentTokens, tokens, tokenFiles } from "../db/schema.js";
@@ -10,6 +11,7 @@ import { hashAgentKey, verifyAgentKey } from "../auth.js";
 import { findEnrollmentCredential, recordEnrollmentUse } from "../enrollment.js";
 import { RefusalAudit, recordAudit } from "../audit.js";
 import type { DbOrTx } from "../alerts/outbox.js";
+import type { AgentMonitor } from "../alerts/agent-monitor.js";
 import { agentStatus, pollIntervalSeconds } from "../agent-status.js";
 import { generateContextFor } from "./tokens.js";
 
@@ -72,7 +74,17 @@ type EnrollOutcome =
   | { kind: "reenrolled"; agentId: string }
   | { kind: "refused"; agentId: string };
 
-export function registerAgentRoutes(app: FastifyInstance, db: Db, now: () => number = Date.now): void {
+/** A sensor's stored state as the API reports it: `unknown` until its agent reports one. */
+function runState(state: string | null): SensorRunState {
+  return state === "running" || state === "failed" ? state : "unknown";
+}
+
+export function registerAgentRoutes(
+  app: FastifyInstance,
+  db: Db,
+  monitor: AgentMonitor,
+  now: () => number = Date.now,
+): void {
   // Which refused enrollments get an audit row (RefusalAudit): one a minute
   // per address and hostname, five a minute per address, the rest counted
   // (on top of the route's own limit of 10 requests a minute per address).
@@ -181,6 +193,10 @@ export function registerAgentRoutes(app: FastifyInstance, db: Db, now: () => num
           new Date(at),
         );
       }
+      // A system alert on every refusal, audited or not: the monitor bounds
+      // it (once an hour per hostname). The subject is the compared form,
+      // which names an enrolled host, so senders cannot mint new subjects.
+      monitor.enrollRefused(key, request.ip, at);
       return reply.code(409).send({ error: "hostname_enrolled", message: hostnameEnrolledMessage(hostname) });
     }
     return reply
@@ -223,6 +239,9 @@ export function registerAgentRoutes(app: FastifyInstance, db: Db, now: () => num
           )
           .max(100)
           .optional(),
+        // Checked below, once the agent is known: a list that fails its
+        // schema is a 400 to the agent, not a 401.
+        sensors: z.unknown().optional(),
       })
       .safeParse(request.body);
     if (!key || !body.success) return reply.unauthorized("missing credentials");
@@ -245,41 +264,59 @@ export function registerAgentRoutes(app: FastifyInstance, db: Db, now: () => num
     if (!verifyAgentKey(key, agent.agentKeyHash)) {
       return reply.unauthorized("unknown agent or bad key");
     }
-
-    db.update(agents)
-      .set({
-        status: "online",
-        lastSeenAt: new Date().toISOString(),
-        // Refresh on every beat: recorded only at enrollment, it went stale
-        // the moment an agent was upgraded, so the fleet list showed old
-        // versions for hosts that were already patched.
-        ...(body.data.version ? { version: body.data.version } : {}),
-      })
-      .where(eq(agents.id, agent.id))
-      .run();
-
-    // Token-deployment results from the agent's previous work (agent-scoped
-    // update only — an agent can only complete its own pending deployments).
-    for (const r of body.data.deployment_results ?? []) {
-      db.update(agentDeployments)
-        .set({
-          status: r.ok ? "done" : "failed",
-          error: r.ok ? null : (r.error ?? "agent reported failure"),
-          completedAt: new Date().toISOString(),
-        })
-        .where(
-          and(
-            eq(agentDeployments.id, r.id),
-            eq(agentDeployments.agentId, agent.id),
-            eq(agentDeployments.status, "pending"),
-          ),
-        )
-        .run();
+    // Like any other invalid heartbeat, a bad sensor list applies nothing.
+    const reported = heartbeatSensorsSchema.optional().safeParse(body.data.sensors);
+    if (!reported.success) {
+      return reply.badRequest(reported.error.issues.map((i) => i.message).join("; "));
     }
 
+    // One write transaction: liveness, deployment results and sensor state
+    // (with the sensor_failed alerts it raises) commit together.
+    const at = now();
+    const atIso = new Date(at).toISOString();
+    db.transaction((tx) => {
+      tx.update(agents)
+        .set({
+          status: "online",
+          lastSeenAt: atIso,
+          // Refresh on every beat: recorded only at enrollment, it went stale
+          // the moment an agent was upgraded, so the fleet list showed old
+          // versions for hosts that were already patched.
+          ...(body.data.version ? { version: body.data.version } : {}),
+        })
+        .where(eq(agents.id, agent.id))
+        .run();
+
+      // Token-deployment results from the agent's previous work (agent-scoped
+      // update only — an agent can only complete its own pending deployments).
+      for (const r of body.data.deployment_results ?? []) {
+        tx.update(agentDeployments)
+          .set({
+            status: r.ok ? "done" : "failed",
+            error: r.ok ? null : (r.error ?? "agent reported failure"),
+            completedAt: atIso,
+          })
+          .where(
+            and(
+              eq(agentDeployments.id, r.id),
+              eq(agentDeployments.agentId, agent.id),
+              eq(agentDeployments.status, "pending"),
+            ),
+          )
+          .run();
+      }
+
+      // An absent list leaves the stored state alone.
+      if (reported.data !== undefined) {
+        monitor.recordSensorStates(agent.id, agent.hostname, reported.data, at, tx);
+      }
+    });
+
     // Sensor configuration is fleet-managed via the console (DB-backed).
+    // The agent echoes each sensor's id back in its state reports.
     const sensors = db
       .select({
+        id: agentSensors.id,
         kind: agentSensors.kind,
         enabled: agentSensors.enabled,
         config: agentSensors.config,
@@ -347,7 +384,8 @@ export function registerAgentRoutes(app: FastifyInstance, db: Db, now: () => num
         .select()
         .from(agentSensors)
         .where(eq(agentSensors.agentId, a.id))
-        .all(),
+        .all()
+        .map((s) => ({ ...s, state: runState(s.state) })),
     }));
   });
 
@@ -379,6 +417,8 @@ export function registerAgentRoutes(app: FastifyInstance, db: Db, now: () => num
     db.transaction((tx) => {
       tx.delete(agentSensors).where(eq(agentSensors.agentId, id)).run();
       tx.delete(agents).where(eq(agents.id, id)).run();
+      // No longer watched: what the monitor kept about it goes with it.
+      monitor.forgetAgent(tx, id);
     });
     return reply.send({ ok: true });
   });

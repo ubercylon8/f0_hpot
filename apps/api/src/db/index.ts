@@ -386,6 +386,12 @@ export function migrate(db: Db): void {
   // replace its key; null: it may not.
   addColumnIfMissing(client, "agents", "reenroll_until", "reenroll_until TEXT");
   bindExistingAgentTokens(client);
+  // Each sensor's state as its agent last reported it in a heartbeat
+  // (alerts/agent-monitor.ts): null until it reports.
+  addColumnIfMissing(client, "agent_sensors", "state", "state TEXT");
+  addColumnIfMissing(client, "agent_sensors", "state_error", "state_error TEXT");
+  addColumnIfMissing(client, "agent_sensors", "state_at", "state_at TEXT");
+  addColumnIfMissing(client, "agent_sensors", "panics", "panics INTEGER NOT NULL DEFAULT 0");
 }
 
 /**

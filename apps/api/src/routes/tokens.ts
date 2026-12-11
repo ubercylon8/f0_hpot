@@ -26,6 +26,7 @@ import {
 } from "../db/schema.js";
 import { newId, newTokenId } from "../ids.js";
 import type { AlertPipeline } from "../alerts/pipeline.js";
+import type { AgentMonitor } from "../alerts/agent-monitor.js";
 import { actorOf, RefusalAudit, recordAudit } from "../audit.js";
 import { resolveEventTime } from "../ingest/event-time.js";
 import { extractSourceIp, type GeoLookup } from "../geoip.js";
@@ -60,6 +61,7 @@ export function registerTokenRoutes(
   pipeline: AlertPipeline,
   geo: GeoLookup,
   sealer: Sealer,
+  monitor: AgentMonitor,
   now: () => number = Date.now,
 ): void {
   app.post("/api/v1/tokens", { config: { permission: "tokens:write", audit: "token.create" } }, async (request, reply) => {
@@ -724,6 +726,9 @@ export function registerTokenRoutes(
             new Date(at),
           );
         }
+        // A system alert on every refusal, audited or not: the monitor
+        // bounds it (once an hour per agent host).
+        monitor.reportRefused({ id: agentId, hostname: principal?.label ?? agentId }, parsed.data.tokenId, at);
         return reply.code(422).send({ error: "token_not_assigned" });
       }
       if (!token || token.status !== "active") {
@@ -800,6 +805,9 @@ export function registerTokenRoutes(
             seenAt: eventTime,
             receivedAt: receivedAt.toISOString(),
             event: storedEvent,
+            // Names the host whose agent reported it: an event an agent
+            // made up must not pass for a gateway hit with those told.
+            ...(agentId !== null ? { agent: { id: agentId, hostname: principal?.label ?? agentId } } : {}),
           });
           tx.insert(incidents)
             .values({

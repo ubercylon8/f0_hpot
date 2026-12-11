@@ -18,6 +18,10 @@ export const sensorKindSchema = z.enum([
 ]);
 export type SensorKind = z.infer<typeof sensorKindSchema>;
 
+/** What the API and console say about a sensor; `unknown` until a heartbeat reports it. */
+export const sensorRunStateSchema = z.enum(["running", "failed", "unknown"]);
+export type SensorRunState = z.infer<typeof sensorRunStateSchema>;
+
 export const agentInfoSchema = z.object({
   id: z.string(),
   hostname: z.string(),
@@ -35,6 +39,14 @@ export const agentInfoSchema = z.object({
       kind: sensorKindSchema,
       enabled: z.boolean(),
       config: z.record(z.string(), z.unknown()).default({}),
+      /** What the agent last reported; `unknown` until a heartbeat reports it. */
+      state: sensorRunStateSchema.default("unknown"),
+      /** The error text that report carried, as the agent sent it. */
+      stateError: z.string().nullable().default(null),
+      /** When the API received that report (the API's clock). */
+      stateAt: z.string().datetime().nullable().default(null),
+      /** Panics the agent counted for this sensor since it started. */
+      panics: z.number().int().min(0).default(0),
     }),
   ),
 });
@@ -67,7 +79,3 @@ export type SensorState = z.infer<typeof sensorStateSchema>;
 
 export const heartbeatSensorsSchema = z.array(sensorStateSchema).max(64);
 export type HeartbeatSensors = z.infer<typeof heartbeatSensorsSchema>;
-
-/** What the API and console say about a sensor; `unknown` until a heartbeat reports it. */
-export const sensorRunStateSchema = z.enum(["running", "failed", "unknown"]);
-export type SensorRunState = z.infer<typeof sensorRunStateSchema>;

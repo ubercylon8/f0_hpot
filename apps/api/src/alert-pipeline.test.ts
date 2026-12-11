@@ -11,7 +11,15 @@ import { alertPayloadSchema } from "@f0/deception-shared";
 import { eq } from "drizzle-orm";
 import { buildServer } from "./server.js";
 import type { Db } from "./db/index.js";
-import { alertChannels, alertDeliveries, alerts, alertThrottle, incidents, tokens } from "./db/schema.js";
+import {
+  agents,
+  alertChannels,
+  alertDeliveries,
+  alerts,
+  alertThrottle,
+  incidents,
+  tokens,
+} from "./db/schema.js";
 import type { AlertPayload, AlertSender } from "./alerts/types.js";
 import { agentFixture } from "./test-helpers.js";
 
@@ -104,7 +112,7 @@ async function setup(
     expect(res.statusCode).toBe(201);
     return (res.json() as { id: string }).id;
   };
-  return { ...built, clock, calls: rec.calls, mkToken, mkChannel, post, hit };
+  return { ...built, clock, calls: rec.calls, agent, mkToken, mkChannel, post, hit };
 }
 
 const alertRows = (db: Db) => db.select().from(alerts).all();
@@ -153,6 +161,48 @@ describe("alert pipeline", () => {
         expect(alertPayloadSchema.safeParse(payload).success).toBe(true);
       }
       expect(deliveryRows(s.db).every((d) => d.status === "sent")).toBe(true);
+    } finally {
+      await s.app.close();
+    }
+  });
+
+  it("an agent's incident alert names the reporting agent; a gateway hit's does not", async () => {
+    const s = await setup();
+    try {
+      const tokenId = await s.mkToken();
+      await s.mkChannel(URL_A);
+      await s.hit(tokenId);
+      const hostname = s.db.select().from(agents).where(eq(agents.id, s.agent.agentId)).get()?.hostname;
+      expect(hostname).toBeTruthy();
+      const [byAgent] = alertRows(s.db);
+      expect(byAgent?.payload).toMatchObject({ agent: { id: s.agent.agentId, hostname } });
+
+      // A pixel hit as the gateway forwards it (open mode: no credential), from another address.
+      const res = await s.app.inject({
+        method: "POST",
+        url: "/api/v1/incidents",
+        payload: {
+          tokenId,
+          event: {
+            kind: "http",
+            tokenHint: tokenId,
+            timestamp: new Date(s.clock.t).toISOString(),
+            sourceIp: "198.51.100.7",
+            http: { method: "GET", host: `${tokenId}.tokens.example.com`, path: `/${tokenId}/pixel.gif` },
+          },
+        },
+      });
+      expect(res.statusCode).toBe(201);
+      const fromGateway = alertRows(s.db).find((r) => r.id !== byAgent?.id);
+      expect(fromGateway).toBeDefined();
+      expect(fromGateway?.payload).not.toHaveProperty("agent");
+
+      // The two alerts share a creation time, so their order is not fixed.
+      for (let i = 0; i < 5 && s.calls.length < 2; i++) await s.worker.tick();
+      expect(s.calls).toHaveLength(2);
+      const sent = s.calls.find((c) => c.payload.agent !== undefined);
+      expect(sent?.payload.agent).toEqual({ id: s.agent.agentId, hostname });
+      for (const { payload } of s.calls) expect(alertPayloadSchema.safeParse(payload).success).toBe(true);
     } finally {
       await s.app.close();
     }

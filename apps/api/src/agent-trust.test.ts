@@ -154,7 +154,7 @@ describe("agent reports are bound to assigned tokens", () => {
     });
   });
 
-  it("a refused report stores nothing in any table but the audit log", async () => {
+  it("a refused report stores nothing in any table but the audit log and its system alert", async () => {
     const s = await setup();
     const ch = await s.post("/api/v1/alert-channels", {
       kind: "webhook",
@@ -174,9 +174,17 @@ describe("agent reports are bound to assigned tokens", () => {
       event: agentEvent(tokenB, { event: "credential_attempt", user: "root", password: "pw-not-kept" }),
     });
     expect(res.statusCode).toBe(422);
-    for (const table of ["incidents", "alerts", "alert_deliveries", "incident_secrets"]) {
+    for (const table of ["incidents", "incident_secrets"]) {
       expect(s.count(table), table).toBe(0);
     }
+    // The one alert is the agent_report_refused system alert (Task 10),
+    // which names the host and carries nothing of the refused event.
+    const stored = client(s.db).prepare("SELECT kind, payload FROM alerts").all() as { kind: string; payload: string }[];
+    expect(stored.map((r) => [r.kind, (JSON.parse(r.payload) as { system?: { code: string } }).system?.code])).toEqual([
+      ["system", "agent_report_refused"],
+    ]);
+    expect(stored[0]?.payload).not.toContain("pw-not-kept");
+    expect(s.count("alert_deliveries")).toBe(1);
     expect(s.count("alert_throttle")).toBe(before.throttle);
     expect(s.count("audit_log")).toBe(before.audit + 1);
   });

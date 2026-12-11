@@ -28,6 +28,15 @@ export function rendering<T>(build: () => T): T {
 }
 
 /**
+ * "Reported by agent <hostname> (<id>)" for an incident that came through
+ * the agent path, or `null`. The hostname is the agent's own, so it is kept
+ * to one line like any other value a host can influence.
+ */
+export function reportedByLine(alert: AlertPayload): string | null {
+  return alert.agent ? oneLine(`Reported by agent ${alert.agent.hostname} (${alert.agent.id})`) : null;
+}
+
+/**
  * The one-line wording of a digest or system alert, shared by every sender.
  * `null` for an incident: each sender keeps its own incident wording.
  *

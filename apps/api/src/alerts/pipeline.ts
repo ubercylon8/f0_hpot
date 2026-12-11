@@ -26,6 +26,8 @@ export interface IncidentAlert {
   seenAt: string;
   receivedAt: string;
   event: Record<string, unknown>;
+  /** The agent that reported the incident, when it came through the agent path. */
+  agent?: { id: string; hostname: string };
 }
 
 /**
@@ -92,6 +94,7 @@ export class AlertPipeline {
             seenAt: inc.seenAt,
             receivedAt: inc.receivedAt,
             event: inc.event as TriggerEvent,
+            ...(inc.agent ? { agent: inc.agent } : {}),
           },
         },
         channelIds,

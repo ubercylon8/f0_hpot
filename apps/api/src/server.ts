@@ -17,6 +17,7 @@ import { registerAuditRoutes } from "./routes/audit.js";
 import { recordAudit, registerAudit, SYSTEM_ACTOR } from "./audit.js";
 import { ChannelHealth } from "./alerts/health.js";
 import { GatewayMonitor } from "./alerts/gateway-monitor.js";
+import { AgentMonitor } from "./alerts/agent-monitor.js";
 import { AlertPipeline } from "./alerts/pipeline.js";
 import { senders as defaultSenders } from "./alerts/senders.js";
 import { ThrottleStore } from "./alerts/throttle.js";
@@ -144,13 +145,16 @@ export function buildServer(
   const pipeline = new AlertPipeline(db, worker, throttle, { maxAgeHours, now, senders, sealer });
   const health = new ChannelHealth(db, { maxAgeHours, now });
   const gatewayMonitor = new GatewayMonitor(db, { maxAgeHours, now, onAlert: () => worker.nudge() });
+  // Takes its start time now: silence is measured from it, not from before a restart.
+  const agentMonitor = new AgentMonitor(db, { maxAgeHours, now, onAlert: () => worker.nudge() });
   const retentionSweep = new RetentionSweep(db, retention, {
     info: (m) => app.log.info(m),
     error: (m) => app.log.error(m),
   });
   // The one onTick hook: the vault backfill, the retention sweep, the
-  // pipeline sweep, the gateway check and the channel health check are
-  // independent, so a throw from one must not skip the others.
+  // pipeline sweep, the gateway check, the agent check and the channel
+  // health check are independent, so a throw from one must not skip the
+  // others.
   worker.setHooks({
     onTick: (t) => {
       try {
@@ -178,6 +182,11 @@ export function buildServer(
         app.log.error({ err }, "gateway silence check failed");
       }
       try {
+        agentMonitor.check(t);
+      } catch (err) {
+        app.log.error({ err }, "agent silence check failed");
+      }
+      try {
         health.check(t);
       } catch (err) {
         app.log.error({ err }, "channel health check failed");
@@ -200,10 +209,10 @@ export function buildServer(
 
   app.after(() => {
     registerAuthRoutes(app, db, authCtx, now);
-    registerTokenRoutes(app, db, pipeline, geo, sealer, now);
+    registerTokenRoutes(app, db, pipeline, geo, sealer, agentMonitor, now);
     registerAlertRoutes(app, db, pipeline, sealer, now);
     registerPipelineRoutes(app, db, { worker, gatewayMonitor, now });
-    registerAgentRoutes(app, db, now);
+    registerAgentRoutes(app, db, agentMonitor, now);
     registerReleaseRoutes(app, db, sealer);
     registerCodeSignRoutes(app, db, sealer);
     registerEnrollmentRoutes(app, db);
@@ -223,7 +232,7 @@ export function buildServer(
     });
   });
 
-  return { app, db, worker, pipeline, routes, sealer };
+  return { app, db, worker, pipeline, routes, sealer, agentMonitor };
 }
 
 /**

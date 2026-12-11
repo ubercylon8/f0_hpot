@@ -39,6 +39,12 @@ describe("alert shapes", () => {
       alertPayloadSchema.safeParse({ ...basePayload, event: { kind: "agent", detail: { sensor: "ssh" } } }).success,
     ).toBe(true);
   });
+  it("carries the reporting agent, optional so alerts stored before it still parse", () => {
+    const withAgent = alertPayloadSchema.safeParse({ ...basePayload, agent: { id: "agt_1", hostname: "host-a" } });
+    expect(withAgent.success && withAgent.data.agent).toEqual({ id: "agt_1", hostname: "host-a" });
+    expect(alertPayloadSchema.safeParse(basePayload).success).toBe(true);
+    expect(alertPayloadSchema.safeParse({ ...basePayload, agent: { id: "agt_1" } }).success).toBe(false);
+  });
   it("requires the legacy fields on every kind", () => {
     const { tokenId: _t, ...noToken } = { ...basePayload, kind: "system" as const };
     expect(alertPayloadSchema.safeParse(noToken).success).toBe(false);
