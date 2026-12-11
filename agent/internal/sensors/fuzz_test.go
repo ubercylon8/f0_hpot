@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -709,6 +710,113 @@ func FuzzSSHForwardTarget(f *testing.F) {
 		for _, r := range shown {
 			if r < 0x20 || (r >= 0x7f && r <= 0x9f) {
 				t.Fatalf("reported target %q holds %U", shown, r)
+			}
+		}
+	})
+}
+
+// FuzzShellLine runs the shell over intruder text: the first byte picks an
+// exec request or a shell, with or without a PTY, and the rest is the
+// command or the input. It must return, write at most shellMaxOutput
+// bytes, and report at most shellMaxCommands commands (shellMaxPerLine for
+// each line of an exec), each cleaned and at most shellMaxLine bytes.
+func FuzzShellLine(f *testing.F) {
+	quietLog(f)
+	shellSudoDelay = 0
+	f.Cleanup(func() { shellSudoDelay = 2 * time.Second })
+	for _, mode := range []byte{0, 1, 2, 3} {
+		f.Add(append([]byte{mode}, "whoami; ls -la /etc && cat notes.txt || id\ncd /var/log; pwd; ls -l ~"...))
+		f.Add(append([]byte{mode}, "sudo -l\rpw\x7f\x03sudo id\rx\ry\rz\rexit\r"...))
+		f.Add(append([]byte{mode}, "cat 'a b' \"c\\\"d\" `id` $(id) > /tmp/x | tee y; ps aux; w; env; history; uname -a"...))
+		f.Add(append([]byte{mode}, "\x1b[A\x1b[200~ls\x1b[201~\r\x00\xff\xfe\x04"...))
+		f.Add(append([]byte{mode | 4}, "sudo -C"...))
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		if len(data) == 0 {
+			return
+		}
+		mode, rest := data[0], data[1:]
+		user := "alice"
+		if mode&4 != 0 {
+			user = "root"
+		}
+		env := testShellEnv(t, user)
+		env.PTY = mode&1 != 0
+		script, in := string(rest), io.Reader(nil)
+		if mode&2 != 0 {
+			script, in = "", bytes.NewReader(rest)
+		}
+		var out countingWriter
+		commands := 0
+		runToCompletion(t, func() {
+			runShellIO(env, script, in, &out, func(e shellEvent) {
+				if e.Event != "command" {
+					return
+				}
+				commands++
+				c, _ := e.Detail["command"].(string)
+				if len(c) > shellMaxLine || !utf8.ValidString(c) || strings.ContainsFunc(c, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+					t.Fatalf("reported command %q", c)
+				}
+			})
+		})
+		if out.n > shellMaxOutput {
+			t.Fatalf("wrote %d bytes", out.n)
+		}
+		limit := shellMaxCommands
+		if script != "" {
+			limit = min(limit, shellMaxPerLine*(strings.Count(script, "\n")+1))
+		}
+		if commands > limit {
+			t.Fatalf("reported %d commands, at most %d", commands, limit)
+		}
+	})
+}
+
+type countingWriter struct{ n int }
+
+func (w *countingWriter) Write(p []byte) (int, error) {
+	w.n += len(p)
+	return len(p), nil
+}
+
+// FuzzShellLineReader reads lines from intruder bytes, with and without a
+// PTY, with and without echo: every line is at most shellMaxLine bytes,
+// and the input ends in io.EOF within one read per byte.
+func FuzzShellLineReader(f *testing.F) {
+	f.Add([]byte("whoamx\x7fi\r\nls\x1b[A\x1b[D\r\x15id\x03\x04a\x04b\n"))
+	f.Add([]byte("\x1b[200~paste\nmore\x1b[201~\r" + strings.Repeat("\x1b", 40) + "O"))
+	f.Add([]byte(strings.Repeat("a", 600) + "\r" + strings.Repeat("é", 300) + "\n\xff\x00"))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		for _, pty := range []bool{false, true} {
+			for _, noEcho := range []bool{false, true} {
+				var echo countingWriter
+				l := newLineReader(bytes.NewReader(data), &echo, pty)
+				reads := 0
+				runToCompletion(t, func() {
+					for {
+						reads++
+						if reads > len(data)+2 {
+							t.Fatalf("pty %v: more reads than bytes", pty)
+						}
+						line, err := l.ReadLine("", noEcho)
+						if len(line) > shellMaxLine {
+							t.Fatalf("pty %v: a line of %d bytes", pty, len(line))
+						}
+						if errors.Is(err, errShellInterrupt) {
+							continue
+						}
+						if err != nil {
+							if err != io.EOF {
+								t.Fatalf("pty %v: ended with %v", pty, err)
+							}
+							return
+						}
+					}
+				})
+				if !pty && echo.n != 0 {
+					t.Fatalf("echoed %d bytes without a PTY", echo.n)
+				}
 			}
 		}
 	})

@@ -68,6 +68,9 @@ rules:
       - pattern: process.mainModule
       - pattern: process._linkedBinding(...)
 
+  # The real-client tests start a client and dial the sensor; they are left
+  # out. The package's own test TestSensorsRunNoProcessAndDialNothing reads
+  # the same code on every `go test`.
   - id: sensors-no-exec-in-handler
     message: Sensor handlers must not shell out — parse protocols in-process.
     severity: WARNING
@@ -75,9 +78,34 @@ rules:
     paths:
       include:
         - "/agent/internal/sensors/**"
+      exclude:
+        - "*_test.go"
     pattern-either:
       - pattern: exec.Command(...)
       - pattern: exec.CommandContext(...)
+      - pattern: os.StartProcess(...)
+      - pattern: syscall.Exec(...)
+      - pattern: syscall.ForkExec(...)
+
+  - id: sensors-no-outbound-connection
+    message: A sensor opens no connection for anyone — a honeypot must not be a way out.
+    severity: WARNING
+    languages: [go]
+    paths:
+      include:
+        - "/agent/internal/sensors/**"
+      exclude:
+        - "*_test.go"
+    pattern-either:
+      - pattern: net.Dial(...)
+      - pattern: net.DialTimeout(...)
+      - pattern: net.DialTCP(...)
+      - pattern: net.DialUDP(...)
+      - pattern: tls.Dial(...)
+      - pattern: $D.DialContext(...)
+      - pattern: http.Get(...)
+      - pattern: http.Post(...)
+      - pattern: http.DefaultClient.$M(...)
 
   # --- Credential hygiene ---
 

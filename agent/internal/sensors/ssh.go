@@ -2,6 +2,7 @@ package sensors
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log"
@@ -15,8 +16,9 @@ import (
 )
 
 // SSHSensor runs a low-interaction SSH honeypot: accepts any
-// password-authenticated login, captures credentials and commands, and
-// answers every command with a plausible empty result.
+// password-authenticated login, captures credentials, and gives the
+// session an emulated shell (runShell) that reports every command and runs
+// none.
 type SSHSensor struct{}
 
 func (SSHSensor) Name() string { return "ssh" }
@@ -48,7 +50,15 @@ func (SSHSensor) Start(ctx context.Context, cfg map[string]interface{}, report R
 		return err
 	}
 	log.Printf("[ssh] listening on :%d (accepts all credentials)", port)
-	return serveSSH(ctx, ln, sshConfig{TokenID: tokenID, Banner: banner, Signers: signers}, report)
+	return serveSSH(ctx, ln, sshConfig{
+		TokenID: tokenID,
+		Banner:  banner,
+		Signers: signers,
+		Host:    shellHostName(str(cfg, "hostname", str(cfg, "agent_hostname", ""))),
+		FS:      ParseDecoyFiles(cfg),
+		Seed:    sha256.Sum256([]byte(str(cfg, "agent_id", "") + "ssh")),
+		Since:   time.Now().UTC(),
+	}, report)
 }
 
 // sshConfig is what one SSH sensor serves with.
@@ -62,6 +72,12 @@ type sshConfig struct {
 	Signers []gossh.Signer
 	Host    string   // the shell's host name
 	FS      *DecoyFS // the shell's files
+	// Seed is what makes this honeypot's shell differ from another's.
+	Seed [32]byte
+	// Since is when the sensor started (shellEnv.Since).
+	Since time.Time
+	// Logins is the last login of each user; serveSSH makes one.
+	Logins *shellLogins
 }
 
 // sshConnKey holds a connection's sshConn in its gliderlabs context.
@@ -172,33 +188,16 @@ func serveSSH(ctx context.Context, ln net.Listener, cfg sshConfig, report Report
 		hostSigners = append(hostSigners, s)
 	}
 	tokenID := cfg.TokenID
-	reporter := func(session glssh.Session) {
-		cmd := session.Command()
-		command := reportText(session.RawCommand(), sshMaxReportedCommand)
-		detail := map[string]interface{}{
-			"event":     "command_execution",
-			"user":      reportName(session.User()),
-			"command":   command,
-			"source_ip": addrIP(session.RemoteAddr()),
-			"env":       sshReportedEnv(session.Environ()),
-		}
-		log.Printf("[ssh] user=%q cmd=%q from %s", detail["user"], command, detail["source_ip"])
-		report(Trigger{
-			Sensor:   "ssh",
-			TokenID:  tokenID,
-			Severity: "high",
-			Detail:   detail,
-			SeenAt:   time.Now().UTC(),
-		})
-		// Plausible no-op output so interactive attackers keep typing.
-		if len(cmd) > 0 {
-			fmt.Fprintln(session, "")
-		}
+	if cfg.Logins == nil {
+		cfg.Logins = newShellLogins()
+	}
+	if cfg.Since.IsZero() {
+		cfg.Since = time.Now().UTC()
 	}
 
 	server := &glssh.Server{
 		Handler: func(session glssh.Session) {
-			guardSSH(session.Context(), func() { reporter(session) })
+			guardSSH(session.Context(), func() { runShell(session, cfg, report) })
 		},
 		Version:     sshServerVersion(cfg.Banner),
 		HostSigners: hostSigners,
@@ -261,27 +260,6 @@ func serveSSH(ctx context.Context, ln net.Listener, cfg sshConfig, report Report
 		return nil
 	}
 	return err
-}
-
-// What command_execution carries of a session's command and environment:
-// client text, cleaned and capped.
-const (
-	sshMaxReportedCommand = 512
-	sshMaxReportedEnv     = 16
-	sshMaxReportedEnvVar  = 256
-)
-
-// sshReportedEnv is env as reported: at most sshMaxReportedEnv entries,
-// each cleaned and at most sshMaxReportedEnvVar bytes.
-func sshReportedEnv(env []string) []string {
-	if len(env) > sshMaxReportedEnv {
-		env = env[:sshMaxReportedEnv]
-	}
-	out := make([]string, 0, len(env))
-	for _, kv := range env {
-		out = append(out, reportText(kv, sshMaxReportedEnvVar))
-	}
-	return out
 }
 
 // recordSSHPassword reports one password attempt. The trigger carries the

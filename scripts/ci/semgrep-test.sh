@@ -62,7 +62,7 @@ while read -r name pattern; do
 done <<'GROUPS'
 gateway gateway-[a-z-]*
 api no-string-sql-concat|no-plaintext-http-urls-in-api
-sensors sensors-no-exec-in-handler
+sensors sensors-no-[a-z-]*
 secrets no-hardcoded-secrets
 GROUPS
 
@@ -111,6 +111,8 @@ canary gateway-no-process-escape apps/gateway/src/__semgrep_canary.ts apps/gatew
   'export const canary = (): unknown => process.binding("fs");\n'
 canary sensors-no-exec-in-handler agent/internal/sensors/__semgrep_canary.go agent/internal/sensors \
   'package sensors\n\nimport "os/exec"\n\nfunc canary() error { return exec.Command("id").Run() }\n'
+canary sensors-no-outbound-connection agent/internal/sensors/__semgrep_canary.go agent/internal/sensors \
+  'package sensors\n\nimport "net"\n\nfunc canary() { _, _ = net.Dial("tcp", "127.0.0.1:1") }\n'
 canary no-string-sql-concat apps/api/src/__semgrep_canary.ts apps/api/src \
   'export const canary = (db: { run(q: string): void }, x: string): void => db.run("DELETE FROM t WHERE id = " + x);\n'
 canary no-plaintext-http-urls-in-api apps/api/src/__semgrep_canary.ts apps/api/src \
