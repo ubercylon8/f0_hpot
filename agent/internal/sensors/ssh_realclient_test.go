@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -22,7 +23,10 @@ import (
 	"github.com/f0rt1ka/f0-deception-agent/internal/keystore"
 )
 
-const sshFixtureInput = "testdata/ssh/openssh-pty-input.bin"
+const (
+	sshFixturePiped = "testdata/ssh/openssh-piped-input.bin" // stdin was a pipe
+	sshFixturePTY   = "testdata/ssh/openssh-pty-input.bin"   // typed on a terminal (ssh_realclient_pty_linux_test.go)
+)
 
 // sshFixtureScript is what the OpenSSH client is given to type: five
 // commands, with the three answers to sudo's password prompts between them.
@@ -97,6 +101,18 @@ func sshOnPort(t *testing.T, addr string, ks KeyStore) (int, *triggerLog, func()
 	return port, log, stop
 }
 
+// opensshArgs are the client's options: nothing is read from this
+// machine's configuration, agent or keys, and the host keys go to known.
+func opensshArgs(port int, strict, known, tty string) []string {
+	return []string{"-F", "/dev/null", tty,
+		"-o", "UserKnownHostsFile=" + known, "-o", "GlobalKnownHostsFile=/dev/null",
+		"-o", "StrictHostKeyChecking=" + strict,
+		"-o", "PubkeyAuthentication=no", "-o", "PreferredAuthentications=password",
+		"-o", "NumberOfPasswordPrompts=1",
+		"-o", "IdentityAgent=none", "-o", "IdentitiesOnly=yes", "-o", "SendEnv=none", "-o", "SetEnv=LANG=C",
+		"-p", fmt.Sprint(port), "alice@127.0.0.1"}
+}
+
 // opensshEnv is all the client gets: no login, host or display of this
 // machine, a home of its own and the askpass script.
 func opensshEnv(home, askpass string) []string {
@@ -111,6 +127,9 @@ func opensshEnv(home, askpass string) []string {
 // same host key after a restart, and a refusal after the keys change.
 // With -update-fixtures it saves what the shell read from the client.
 func TestSSHRealClientOpenSSH(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the test needs a POSIX ssh client")
+	}
 	bin, err := exec.LookPath("ssh")
 	if err != nil {
 		t.Skip("ssh is not installed")
@@ -134,13 +153,7 @@ func TestSSHRealClientOpenSSH(t *testing.T) {
 	run := func(port int, strict, stdin string) (string, string, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, bin, "-F", "/dev/null", "-tt",
-			"-o", "UserKnownHostsFile="+known, "-o", "GlobalKnownHostsFile=/dev/null",
-			"-o", "StrictHostKeyChecking="+strict,
-			"-o", "PubkeyAuthentication=no", "-o", "PreferredAuthentications=password",
-			"-o", "NumberOfPasswordPrompts=1",
-			"-o", "IdentityAgent=none", "-o", "IdentitiesOnly=yes", "-o", "SendEnv=none", "-o", "SetEnv=LANG=C",
-			"-p", fmt.Sprint(port), "alice@127.0.0.1")
+		cmd := exec.CommandContext(ctx, bin, opensshArgs(port, strict, known, "-tt")...)
 		cmd.Env = opensshEnv(home, askpass)
 		cmd.Dir = dir
 		cmd.WaitDelay = 5 * time.Second
@@ -158,7 +171,10 @@ func TestSSHRealClientOpenSSH(t *testing.T) {
 	if ee, ok := err.(*exec.ExitError); !ok || ee.ExitCode() != 1 {
 		t.Fatalf("run 1: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
 	}
-	for _, want := range []string{"alice", "notes.txt", "secret notes", "[sudo] password for alice:"} {
+	if !strings.Contains(stdout, "whoami\r\nalice\r\n") && !strings.Contains(stdout, "$ whoami\nalice\n") {
+		t.Errorf("run 1: whoami's own output line is missing:\n%q", stdout)
+	}
+	for _, want := range []string{"notes.txt", "secret notes", "[sudo] password for alice:"} {
 		if !strings.Contains(stdout, want) {
 			t.Errorf("run 1: the output lacks %q:\n%s", want, stdout)
 		}
@@ -172,6 +188,7 @@ func TestSSHRealClientOpenSSH(t *testing.T) {
 			break
 		}
 	}
+	triggers = log.all() // once more: a command beyond the five fails the test
 	if n := countEvents(triggers, "credential_attempt"); n != 1 {
 		t.Errorf("%d credential attempts, want 1", n)
 	}
@@ -200,7 +217,7 @@ func TestSSHRealClientOpenSSH(t *testing.T) {
 		if !strings.Contains(string(input), "sudo -l") {
 			t.Fatalf("no session input recorded: %q", input)
 		}
-		writeFixture(t, sshFixtureInput, input)
+		writeFixture(t, sshFixturePiped, input)
 	}
 
 	// The same keys on the same port after a restart: OpenSSH still trusts
@@ -223,26 +240,20 @@ func TestSSHRealClientOpenSSH(t *testing.T) {
 	}
 }
 
-// TestShellFixtureFromOpenSSH runs the shell on the keystrokes OpenSSH
-// sent, with no client and no network.
-func TestShellFixtureFromOpenSSH(t *testing.T) {
-	data, err := os.ReadFile(sshFixtureInput)
+// replayFixture runs the shell on what OpenSSH sent and answers the
+// commands and sudo passwords it reported, its output and its status.
+func replayFixture(t *testing.T, path string) (cmds []string, passwords int, out string, status int) {
+	t.Helper()
+	data, err := os.ReadFile(path)
 	if err != nil {
-		t.Fatalf("%v (run TestSSHRealClientOpenSSH with -update-fixtures)", err)
+		t.Fatalf("%v (run the real-client tests with -update-fixtures)", err)
 	}
-	checkFixtureHasNoLocalNames(t, sshFixtureInput, data)
+	checkFixtureHasNoLocalNames(t, path, data)
 	env := testShellEnv(t, "alice")
 	env.PTY = true
 	env.Term = "xterm"
-	var out bytes.Buffer
-	var events []shellEvent
-	status := runShellIO(env, "", bytes.NewReader(data), &out, func(e shellEvent) { events = append(events, e) })
-	if status != 1 { // exit answers sudo -l's status
-		t.Errorf("status %d, want 1", status)
-	}
-	var cmds []string
-	passwords := 0
-	for _, e := range events {
+	var buf bytes.Buffer
+	status = runShellIO(env, "", bytes.NewReader(data), &buf, func(e shellEvent) {
 		switch e.Event {
 		case "command":
 			c, _ := e.Detail["command"].(string)
@@ -250,16 +261,26 @@ func TestShellFixtureFromOpenSSH(t *testing.T) {
 		case "sudo_password":
 			passwords++
 		}
+	})
+	return cmds, passwords, buf.String(), status
+}
+
+// TestShellFixtureFromOpenSSH replays the keystrokes OpenSSH sent with a
+// pipe as its input, with no client and no network.
+func TestShellFixtureFromOpenSSH(t *testing.T) {
+	cmds, passwords, out, status := replayFixture(t, sshFixturePiped)
+	if status != 1 { // exit answers sudo -l's status
+		t.Errorf("status %d, want 1", status)
 	}
 	if want := []string{"whoami", "ls", "cat notes.txt", "sudo -l", "exit"}; fmt.Sprint(cmds) != fmt.Sprint(want) {
-		t.Errorf("commands = %q, want %q\n%s", cmds, want, out.String())
+		t.Errorf("commands = %q, want %q\n%s", cmds, want, out)
 	}
 	if passwords != 3 {
 		t.Errorf("%d sudo passwords, want 3", passwords)
 	}
 	for _, want := range []string{"alice", "secret notes"} {
-		if !strings.Contains(out.String(), want) {
-			t.Errorf("the output lacks %q:\n%s", want, out.String())
+		if !strings.Contains(out, want) {
+			t.Errorf("the output lacks %q:\n%s", want, out)
 		}
 	}
 }
@@ -296,5 +317,19 @@ func checkFixtureHasNoLocalNames(t *testing.T, path string, data []byte) {
 		if bytes.Contains(lower, []byte(strings.ToLower(name))) {
 			t.Fatalf("%s carries this machine's name %q", path, name)
 		}
+	}
+}
+
+// TestShellFixtureFromOpenSSHOnATerminal replays what OpenSSH sent when a
+// person typed on a terminal (escape sequences, CR, control bytes). It
+// needs no client and no pseudo-terminal.
+func TestShellFixtureFromOpenSSHOnATerminal(t *testing.T) {
+	cmds, passwords, out, status := replayFixture(t, sshFixturePTY)
+	want := []string{"whoami", "ls", "whoami", "echo acb", "cat note", "id", "sudo -l", "echo done"}
+	if fmt.Sprintf("%q", cmds) != fmt.Sprintf("%q", want) {
+		t.Errorf("commands = %q, want %q\n%s", cmds, want, out)
+	}
+	if passwords != 1 || status != 0 {
+		t.Errorf("%d sudo passwords (want 1), status %d (want 0)", passwords, status)
 	}
 }
