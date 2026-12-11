@@ -29,9 +29,13 @@ flowchart TD
     subgraph GW["apps/gateway — public, parses hostile input by design"]
         B[HTTP · authoritative DNS · SMTP catch-all]
         B --> C[lowercase hostname<br/>extract every candidate token id<br/>any label depth, or first path segment]
+        C --> Q[bounded in-memory forward queue<br/>retries until the API answers]
     end
 
-    C -->|candidate event| D
+    S[agent sensor] --> SP[on-disk spool<br/>retries until the API answers]
+
+    Q -->|candidate event + eventId| D
+    SP -->|agent event + eventId| D
 
     subgraph API["apps/api — the trigger authority"]
         D{token exists<br/>and active?}
@@ -45,7 +49,7 @@ flowchart TD
         I --> J
     end
 
-    J --> K[alert outbox with retries<br/>throttled hits reported as digests]
+    J --> K[alert outbox in SQLite<br/>delivery worker retries until sent or expired<br/>throttled hits reported as digests]
     K --> L[email · webhook · syslog · elasticsearch · loki]
 ```
 
@@ -105,7 +109,11 @@ system working — the noise floor is being rejected exactly where it should be.
 
 The gateway therefore treats `404` as success and logs nothing. Any *other*
 non-2xx response is a genuine fault — a misconfigured shared secret, an API
-that is down — and is logged loudly. If 404s were alarms, the alert stream
+that is down — and is logged, at most once a minute per status so a flood
+cannot become a log flood. What happens next follows the answer: `400`, `413`
+and `422` are final (retrying cannot help); `401`, `403`, `408`, `429`, any
+`5xx` and a network error keep the event queued and retry it (see
+[Three retry points](#three-retry-points)). If 404s were alarms, the alert stream
 would be a feed of internet background radiation, and the real alerts would be
 buried in it. **A high 404 count on the gateway is not a symptom.** If you are
 debugging a token that will not fire, the useful signal is a `401`/`403`, or
@@ -131,14 +139,36 @@ MaxMind-format database is configured, enriched with geo data — enrichment
 failure never blocks ingest.
 
 Alerting is an outbox with retries. The incident, the throttle decision and
-the alert (one delivery per enabled channel) are written in one transaction, so
-a crash cannot leave an incident that never alerts; a worker in the API then
-delivers each alert, retrying with backoff until it succeeds or expires. The
+the alert (one delivery per enabled channel whose filter and throttle mode
+accept it) are written in one transaction, so a crash cannot leave an incident
+that never alerts; a worker in the API then delivers each alert, retrying with
+backoff until it succeeds or expires. A channel that keeps failing is marked
+`failing` and the other channels are told; it is never switched off.
+`docs/ALERTING.md` has the schedule, the digest windows and the routing
+rules. The
 throttle is kept per `(token, source IP)` pair, with a ceiling per token, and
 throttled hits are reported as digests rather than dropped. Without that
 throttle, one attacker refreshing a cloned login page would generate one alert
 per request, and the first genuinely interesting event would arrive on page
 four of an inbox.
+
+### Three retry points
+
+An event can be held at three places on its way to a receiver, and each
+retries until the next hop takes it. The sender mints an `eventId` once per
+event and ingest dedupes on `(token id, eventId)`, so a retried post never
+makes a second incident; the incident's `seenAt` is the time the event
+happened, not the time it finally arrived.
+
+| Where | Holds | Retries | Lost on a crash of that process |
+|---|---|---|---|
+| Agent spool (`agent/internal/spool/`) | One file per trigger under the agent's state directory: at most 10 000 files, 20 MiB, 7 days | 1 s doubling to 60 s, jittered, honouring `Retry-After` | Nothing on disk. Triggers held in the 256-slot memory fallback (when the spool cannot be written) are lost. Beyond the bounds new triggers are dropped and counted per token, and reported as one `spool_overflow` incident per token once the spool drains |
+| Gateway forward queue (`apps/gateway/src/forward-queue.ts`) | Memory only: `F0_GATEWAY_QUEUE_MAX` entries (10 000), 16 MiB, 200 per token, 1 hour per entry; half of both reserved for tokens the API has accepted before | 1 s doubling to 30 s, honouring `Retry-After` | Everything queued. On SIGTERM it spends up to 5 s flushing first. Overflow drops the new event and counts it; the count reaches the console in the gateway's 30 s status report and raises `gateway_dropped` |
+| Alert outbox (`apps/api/src/alerts/`) | `alerts` and `alert_deliveries` rows in SQLite, written in the ingest transaction | 5 s, 30 s, 2 min, 10 min, 30 min, then hourly, ±20 %, until `F0_ALERT_MAX_AGE_HOURS` (24) | Nothing. A send interrupted by the crash is sent again on restart, so a receiver can see the same `alertId` twice |
+
+The gateway is the one hop that can lose events, by design: it keeps no disk
+state. It runs on the same host as the API, so an API outage it has to ride
+out is a restart, not days.
 
 ## Components
 
@@ -193,8 +223,9 @@ TypeScript, so neither can match; there is no rule covering the size caps
 either. Treat these three rules as reviewer obligations on every gateway
 change, not as something CI will catch.
 
-The gateway also holds almost nothing worth stealing. No database, no console
-credentials. It carries one shared secret (`F0_INTERNAL_SECRET`) whose scope is
+The gateway also holds almost nothing worth stealing. No database, no disk
+state, no console credentials — only a bounded in-memory queue of events
+waiting to be forwarded. It carries one shared secret (`F0_INTERNAL_SECRET`) whose scope is
 *only* incident forwarding and internal artifact lookups; that credential is
 deliberately rejected on console routes, so gateway compromise does not become
 console compromise.
@@ -400,6 +431,9 @@ configuration comes from `F0_*` environment variables with no secrets in code.
 | What does an artifact actually serve? | `apps/gateway/src/artifacts.ts` |
 | Is this event a trigger? | `apps/api/src/routes/tokens.ts` (`POST /api/v1/incidents`) |
 | What are the token types? | `packages/tokens-core/src/registry.ts` |
-| How are alerts throttled and delivered? | `apps/api/src/alerts/pipeline.ts`, `throttle.ts`, `worker.ts` |
+| How are alerts throttled and delivered? | `apps/api/src/alerts/pipeline.ts`, `throttle.ts`, `worker.ts`, `routing.ts` |
+| When is a channel failing, and who is told? | `apps/api/src/alerts/health.ts`, `gateway-monitor.ts` |
+| How does the gateway hold events while the API is down? | `apps/gateway/src/forward-queue.ts`, `status-beacon.ts` |
+| How does an agent hold triggers while the console is unreachable? | `agent/internal/spool/spool.go` |
 | What does an agent do on each beat? | `agent/main.go`, `apps/api/src/routes/agents.ts` |
 | What shapes cross app boundaries? | `packages/shared/src/` |

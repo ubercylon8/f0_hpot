@@ -165,8 +165,9 @@ An alert row is only created when at least one delivery is.
 **Recovery without a storm.** When a failing channel succeeds again:
 
 - A throttled channel (§4.6) with more than 20 pending deliveries gets one `system` alert,
-  `backlog_summary` — counts by token and severity, the time range, a console link. The
-  backlog is marked `summarized` only once that summary has been delivered.
+  `backlog_summary` — counts by severity, the time range, the top tokens, and a pointer to
+  the console in words (amended during implementation; see §4.5). The backlog is marked
+  `summarized` only once that summary has been delivered.
 - `backlog_summary` is addressed to the recovering channel itself and is exempt from every
   system-alert rule in §4.5: the exclusion of the subject channel, the hourly limit and the
   `system` filter switch. Otherwise the backlog would be dropped with nothing sent.
@@ -228,6 +229,16 @@ system alerts, except the channel it is about. It is never throttled, but each
 | `gateway_recovered` | It reports again | low |
 | `gateway_dropped` | A gateway report shows newly dropped events | high |
 
+(Amended during implementation.) A `gateway_silent` held back by the once-an-hour limit, or
+by there being no channel to tell, is deferred, not dropped: it is retried on every check
+until it is raised. `gateway_recovered` is raised only after a `gateway_silent` that was
+actually sent, so an outage nobody was told about does not end with a recovery message.
+
+(Amended during implementation.) The `backlog_summary` message gives the counts by severity
+and the time range, names the top five tokens by number of queued alerts (the rest as a
+count), and ends with a pointer in words — "See Alert deliveries in the console." — not a
+link, because the API has no setting for the console's URL.
+
 When no channel is left to tell, the console is the only signal. `GET /api/v1/status` exposes
 the same health for an external monitor to poll. That route is console scope and API keys are
 unscoped, so the monitor holds a full key until scoped keys arrive in phase 2.
@@ -272,8 +283,10 @@ connections. This also bounds the gateway's own sockets during a flood.
 - **On overflow the new event is dropped** and counted. First contact is the valuable event,
   and an attacker must not be able to evict it.
 - Half the capacity is reserved for token ids the API has accepted before (a bounded
-  most-recently-used set of 10 000). Without this, a flood of well-formed but fake ids during
-  an API outage could fill the queue.
+  most-recently-used set of 10 000): half the entries and half the bytes (amended during
+  implementation; this said entries only, which left the 16 MiB byte cap open to the same
+  flood). Without this, a flood of well-formed but fake ids during an API outage could fill
+  the queue.
 - On SIGTERM the gateway spends up to 5 s flushing. A crash loses what is queued; this is the
   accepted cost of keeping the gateway stateless.
 
@@ -289,6 +302,11 @@ goroutine; a sensor is never blocked on the console again.
 
 - **Location:** `<state dir>/spool/`, directory `0700`, files `0600`. The state dir is already
   writable under the shipped systemd unit, so installed agents need no reinstall.
+- **Windows** (amended during implementation): at every start the agent gives the state
+  directory a protected access list — SYSTEM, Administrators and the account it runs as, full
+  control, inherited by the files and `spool\` below, nothing inherited from
+  `%PROGRAMDATA%` — since `0700`/`0600` mean nothing there and the inherited list let every
+  local user read the agent key and the spooled credentials.
 - **Format:** one file per event, `<unix nanos>-<8 hex>.json`, holding the incident body with
   its `eventId`. Written as temp file, fsync, rename.
 - **Sender:** oldest first, one at a time. Retry delay grows from 1 s to 60 s with jitter and
@@ -301,7 +319,9 @@ goroutine; a sensor is never blocked on the console again.
 - **If the spool cannot be written** (disk full), the event goes to a 256-slot in-memory
   queue for the same sender, and the failure is logged.
 - **Revoked agent:** the sender stops with the sensors. Files stay and age out; a re-enrolled
-  agent resumes them.
+  agent resumes them. A retired agent that stays running prunes the spool hourly, so captured
+  credentials do not outlive the 7 days because the sender stopped (amended during
+  implementation).
 
 The spool holds captured credentials in clear on the honeypot host, in the directory that
 already holds the agent key.

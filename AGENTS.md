@@ -26,14 +26,21 @@ pnpm build                   # turbo build all
 pnpm test                    # turbo test all
 pnpm typecheck               # tsc --noEmit everywhere
 pnpm dev                     # parallel dev servers
-pnpm e2e                     # Playwright UI suite (63 checks across 6 pages) — needs the
-                             # demo stack running AND seeded:
+pnpm e2e                     # Playwright UI suite (68 checks across 6 pages), then the
+                             # pipeline checks — the UI part needs the demo stack running
+                             # AND seeded:
                              #   F0_E2E_ADMIN=<F0_ADMIN_TOKEN> F0_DB_PATH=<demo db> \
                              #     node scripts/e2e/seed.mjs      # prints F0_E2E_KEY
                              #   export F0_E2E_KEY=... F0_E2E_ENROLL=<F0_ENROLLMENT_TOKEN>
                              # The suites assume a demo-console key, an enrolled agent and
                              # three alert channels; without the seed they fail in ways that
-                             # look like product bugs.
+                             # look like product bugs. Start the e2e API with a short
+                             # F0_AGENT_POLL_INTERVAL (e.g. 5): sensor config reaches an agent
+                             # on its next heartbeat, and the dashboard counts an agent offline
+                             # only after two missed beats (so wait that long after seeding).
+node scripts/e2e/pipeline.mjs   # outage, crash and burst checks of the alert pipeline;
+                             # self-contained (own API, gateway and agent on free ports,
+                             # temp DB); needs `pnpm build` and `make -C agent build` first
 
 # smoke run (local, no root ports):
 F0_DB_PATH=/tmp/f0.db F0_API_PORT=18443 npx tsx src/server.ts   # in apps/api
@@ -67,12 +74,14 @@ F0_API_BASE_URL=http://127.0.0.1:18443 F0_HTTP_PORT=18080 F0_DNS_PORT=15353 npx 
 | `F0_MAX_ALERTS_PER_MINUTE` | api | `1` | alert throttle per (token, source IP): immediate alerts in the first 60 s window |
 | `F0_MAX_ALERTS_PER_TOKEN_PER_MINUTE` | api | `10` | immediate-alert ceiling per token across all sources; hits beyond it go to a digest |
 | `F0_ALERT_MAX_AGE_HOURS` | api | `24` | age at which an undelivered alert is given up (delivery marked `dead`) |
-| `F0_TRUSTED_PROXIES` | api, gateway | unset (no proxy trusted) | comma-separated proxy IPs whose `X-Forwarded-For` is trusted; name the proxy alone, never a network |
+| `F0_TRUSTED_PROXIES` | api, gateway | unset (no proxy trusted) | comma-separated proxy IPs or CIDRs whose `X-Forwarded-For` is trusted; name the proxy alone, never a network |
+| `F0_PROXY_IP` | deploy (compose) | `172.28.0.10` | fixed address of the Caddy (console) container on the compose network; compose sets `F0_TRUSTED_PROXIES` to it for the api and gateway. Must lie inside `F0_COMPOSE_SUBNET` |
+| `F0_COMPOSE_SUBNET` | deploy (compose) | `172.28.0.0/24` | subnet of the compose network; change it (and `F0_PROXY_IP`) only if it collides with an existing network |
 | `F0_GEOIP_DB` | api | unset (disabled) | MaxMind .mmdb path for incident source-IP geo enrichment |
 | `F0_ADMIN_TOKEN` | api | unset (open-mode if no keys) | console master key; bootstrap for `POST /api/v1/auth/keys` |
 | `F0_INTERNAL_SECRET` | api, gateway | unset | gateway→API shared secret (incident forwarding, internal-config/page) |
 | `F0_ENROLLMENT_TOKEN` | api | unset (enroll disabled) | bootstrap token for agent enrollment |
-| `F0_AGENT_POLL_INTERVAL` | api | `60` | heartbeat interval served to agents |
+| `F0_AGENT_POLL_INTERVAL` | api | `60` | heartbeat interval (seconds) served to agents; an agent counts as offline after two missed beats. Set it short (e.g. `5`) for e2e stacks |
 | `F0_MCP_HTTP` / `F0_MCP_PORT` | mcp | stdio / `8444` | HTTP transport for MCP |
 | `F0_API_TOKEN` | mcp | none | Bearer token sent to API |
 
