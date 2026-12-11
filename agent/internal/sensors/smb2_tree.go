@@ -64,7 +64,9 @@ const (
 	smbReadOnlyAccess         = 0x001200A9 // what a tree grants
 	smb2MaxPath               = 520        // bytes of a TREE_CONNECT path
 	smb2MaxRead               = 65536      // the MaxReadSize NEGOTIATE announces
-	smb2ValidateNegotiate     = 0x00140204 // FSCTL_VALIDATE_NEGOTIATE_INFO: Task 8's
+	smb2ValidateNegotiate     = 0x00140204 // FSCTL_VALIDATE_NEGOTIATE_INFO
+	smb2DFSReferrals          = 0x00060194 // FSCTL_DFS_GET_REFERRALS
+	smb2DFSReferralsEx        = 0x000601B0 // FSCTL_DFS_GET_REFERRALS_EX
 	smbShareReportName        = 80         // bytes of a share name a report carries
 	smbIPCShare               = "IPC$"
 )
@@ -93,7 +95,11 @@ type smb2Open struct {
 	tree uint32
 	dir  bool
 	file DecoyFile
-	next int // Task 8: the next directory entry
+	// A listing's state (MS-FSA 2.1.5.6.3): the next entry, the pattern
+	// kept from the first query, and whether there was one.
+	next    int
+	pattern string
+	scanned bool
 }
 
 // smb2Share is a connection's share state, held in its smb2Conn.
@@ -109,6 +115,7 @@ type smb2Share struct {
 	refusalReports, refusalsUnreported int
 	treeReports, treesUnreported       int
 	truncatedReported                  bool // refusals_truncated is sent
+	listed                             bool // share_listed is sent
 }
 
 // smb2Body4 is the 4-byte body of the TREE_DISCONNECT, LOGOFF and ECHO
@@ -214,30 +221,15 @@ func (c *smb2Conn) serveShare(req smb2Request, prev *smb2Result) smb2Result {
 	case smb2Ioctl:
 		res = c.ioctl(req, prev, tree)
 	case smb2QueryDirectory:
-		res = c.notYet(req, "QUERY_DIRECTORY", 66, -1)
+		res = c.queryDirectory(req, prev, tree)
 	case smb2QueryInfo:
-		res = c.notYet(req, "QUERY_INFO", 66, 67)
+		res = c.queryInfo(req, prev)
 	default:
 		c.unserved(smb2CommandName(req.Command))
 		res = smb2Result{Status: statusNotSupported}
 	}
 	res.TreeID = tree.id
 	return res
-}
-
-// notYet answers a command Task 8 serves with STATUS_NOT_SUPPORTED, and
-// names it in the summary with its information type and class.
-func (c *smb2Conn) notYet(req smb2Request, name string, typeAt, classAt int) smb2Result {
-	m := req.Msg
-	what := name
-	switch {
-	case classAt >= 0 && len(m) > classAt:
-		what = fmt.Sprintf("%s %d/%d", name, m[typeAt], m[classAt])
-	case classAt < 0 && len(m) > typeAt:
-		what = fmt.Sprintf("%s %d", name, m[typeAt])
-	}
-	c.unserved(what)
-	return smb2Result{Status: statusNotSupported}
 }
 
 // tree returns a copy of the connection's tree id, or nil: a copy, because
@@ -570,18 +562,22 @@ func (c *smb2Conn) refuseOn(req smb2Request, prev *smb2Result, tree *smb2Tree, a
 	return res
 }
 
-// ioctl refuses every IOCTL (MS-SMB2 2.2.31): CtlCode at 68, FileId at 72,
+// ioctl answers an IOCTL (MS-SMB2 2.2.31): CtlCode at 68, FileId at 72,
 // which names the open when it is one. FSCTL_VALIDATE_NEGOTIATE_INFO is
-// left to Task 8.
+// answered, DFS referrals on IPC$ are not found, and every other IOCTL is
+// refused.
 func (c *smb2Conn) ioctl(req smb2Request, prev *smb2Result, tree *smb2Tree) smb2Result {
 	m := req.Msg
 	if len(m) < 88 {
 		return smb2Result{Status: statusInvalidParameter}
 	}
 	code := binary.LittleEndian.Uint32(m[68:])
-	if code == smb2ValidateNegotiate {
-		c.unserved(fmt.Sprintf("IOCTL 0x%08x", code))
-		return smb2Result{Status: statusNotSupported}
+	switch {
+	case code == smb2ValidateNegotiate:
+		return c.validateNegotiate(req)
+	case tree.ipc && (code == smb2DFSReferrals || code == smb2DFSReferralsEx):
+		// Not a DFS server: what Windows answers on IPC$ without DFS.
+		return smb2Result{Status: statusNotFound}
 	}
 	file := ""
 	o, st := c.open(req, 72, prev)
@@ -643,4 +639,30 @@ func (c *smb2Conn) reportUnreported() {
 		},
 		SeenAt: time.Now().UTC(),
 	})
+}
+
+// validateNegotiate answers FSCTL_VALIDATE_NEGOTIATE_INFO
+// (MS-SMB2 2.2.32.6) with what NEGOTIATE said: no capabilities, the
+// server GUID, signing enabled, the dialect. FileId must be all ones
+// (MS-SMB2 3.3.5.15). The reply is unsigned, as nothing in a guest
+// session can be; it is not reported.
+func (c *smb2Conn) validateNegotiate(req smb2Request) smb2Result {
+	m := req.Msg
+	for _, b := range m[72:88] {
+		if b != 0xff {
+			return smb2Result{Status: statusInvalidParameter}
+		}
+	}
+	body := make([]byte, 48, 48+24)
+	binary.LittleEndian.PutUint16(body[0:], 49)
+	copy(body[4:8], m[68:72])  // CtlCode
+	copy(body[8:24], m[72:88]) // FileId
+	binary.LittleEndian.PutUint32(body[24:], smb2HeaderSize+48)
+	binary.LittleEndian.PutUint32(body[32:], smb2HeaderSize+48)
+	binary.LittleEndian.PutUint32(body[36:], 24)
+	out := make([]byte, 24)
+	copy(out[4:20], c.id.GUID[:])
+	binary.LittleEndian.PutUint16(out[20:], 0x0001) // SecurityMode: signing enabled
+	binary.LittleEndian.PutUint16(out[22:], c.dialect)
+	return smb2Result{Body: append(body, out...)}
 }

@@ -387,11 +387,23 @@ func FuzzSMB2Conn(f *testing.F) {
 		smb2Req(0x0005, 3, 0x0000100000000001, 1, make([]byte, 57)),
 		smb2Req(0x0008, 4, 0x0000100000000001, 1, make([]byte, 49))))))
 
+	// smbclient listing the share, fetching a file and refused a put
+	// (TestSMBRealClientSmbclient), which reaches the share when the ids
+	// count as they did when it was recorded.
+	fixture, err := os.ReadFile(smbFixtureLsGetPut)
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Add(fixture)
+
+	saved := smbNewID
+	f.Cleanup(func() { smbNewID = saved })
 	id := Resolve(map[string]interface{}{"agent_hostname": "fuzzhost"}, "smb")
-	share := smbConfig{Share: "Finance", FS: ParseDecoyFiles(nil)}
+	share := smbclientShare()
 	f.Fuzz(func(t *testing.T, data []byte) {
 		runToCompletion(t, func() {
 			handleSMBConn(newScriptConn(data), "tok", id, smbConfig{}, discardTriggers)
+			smbNewID = countingSMBIDs()
 			handleSMBConn(newScriptConn(data), "tok", id, share, discardTriggers)
 		})
 	})
@@ -495,6 +507,29 @@ func FuzzSMB2Session(f *testing.F) {
 		related(closeReq(12, 1, [16]byte{}, 0), 72))))
 	f.Add(netbiosFrame(chain(openReq(10, 1, "notes.txt"), fourByteReq(0x000c, 11, 1),
 		related(readReq(12, 1, [16]byte{}, 0, 4), 80))))
+	// Listings and file details: every class, the flags, a pattern, a
+	// buffer that holds part of an entry, and a CREATE with its QUERY_INFO
+	// and CLOSE as one chain.
+	for _, req := range [][]byte{
+		queryDirReq(6, 1, root, 0x25, 0, "*", 65536),
+		queryDirReq(6, 1, root, 0x25, 0x13, "*.txt", 65536),
+		queryDirReq(6, 1, root, 0x03, 0x02, "<.t>t", 108),
+		queryDirReq(6, 1, root, 0x0c, 0, `notes"txt`, 30),
+		queryDirReq(6, 1, file, 0x01, 0, "", 65536),
+		queryInfoReq(6, 1, file, 1, 18, 101),
+		queryInfoReq(6, 1, root, 1, 22, 1024),
+		queryInfoReq(6, 1, file, 1, 21, 1024),
+		queryInfoReq(6, 1, root, 2, 5, 14),
+		queryInfoReq(6, 1, root, 2, 7, 1024),
+	} {
+		f.Add(netbiosFrame(req))
+	}
+	f.Add(netbiosFrame(chain(openReq(10, 1, "notes.txt"),
+		related(queryInfoReq(11, 1, [16]byte{}, 1, 34, 1024), 88),
+		related(closeReq(12, 1, [16]byte{}, 0), 72))))
+	f.Add(netbiosFrame(chain(createReq(10, 1, "", readAccess, 1, 0x01),
+		related(queryDirReq(11, 1, [16]byte{}, 0x25, 0, "*", 65536), 72),
+		related(queryDirReq(12, 1, [16]byte{}, 0x25, 0, "*", 65536), 72))))
 	f.Add(netbiosFrame(chain(treeConnectReq(10, `\\h\Finance`),
 		related(openReq(11, 0, "notes.txt"), 0),
 		related(readReq(12, 0, [16]byte{}, 0, 4096), 80))))
