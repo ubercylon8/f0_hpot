@@ -73,6 +73,13 @@ jobs:
       - name: Test
         run: go test ./...
 
+      - name: Fuzz the sensor parsers (10 s per target)
+        working-directory: agent
+        run: |
+          for target in FuzzNTLMParse FuzzSMBFraming FuzzSMB1Conn FuzzSMB2Conn FuzzRDPConn; do
+            go test ./internal/sensors -run '^$' -fuzz "^${target}\$" -fuzztime 10s
+          done
+
       - name: Cross-compile (all platforms)
         run: make release
 
