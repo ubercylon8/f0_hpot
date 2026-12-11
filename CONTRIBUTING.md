@@ -62,12 +62,18 @@ A few notes:
 
 - `semgrep scan --config .semgrep.yml` encodes a handful of project-specific
   invariants (no hardcoded secrets, no string-built SQL, etc.) on top of
-  registry rules. It is blocking in CI. The gateway rules
-  `gateway-no-dangerous-import` and `gateway-no-eval` enforce no-exec and
-  no-filesystem in `apps/gateway/src`; CI runs their fixtures through
-  `semgrep --test` (`sh scripts/ci/semgrep-test.sh` does the same locally).
-  The size caps are enforced by `reportedEventSchema` and the gateway tests,
-  not by Semgrep — see `AGENTS.md` and `ARCHITECTURE.md`.
+  registry rules. It is blocking in CI. In `apps/gateway/src`
+  the rules `gateway-no-dangerous-import`, `gateway-no-eval` and
+  `gateway-no-process-escape` forbid importing or requiring `child_process`,
+  `fs` (and any sub-path), `worker_threads`, `vm`, `cluster`, `sqlite`,
+  `inspector` and `repl`, `eval`/`Function`, string timers, and
+  `process.binding`/`dlopen`/`mainModule`/`_linkedBinding`; CI runs their
+  fixtures through `semgrep --test` and a canary proves a violation fails the
+  scan (`sh scripts/ci/semgrep-test.sh` does the same locally). They are a
+  syntactic guard, not a sandbox: computed or obfuscated module names,
+  third-party packages and code in `packages/shared` or `packages/tokens-core`
+  are not covered and stay a reviewer's obligation. Size caps are not a lint: the gateway cuts every field of an event to `EVENT_CAPS` before forwarding (tested in `apps/gateway/src/event-caps.test.ts` and the HTTP test that checks a hostile request against the schema), and the API's `reportedEventSchema` refuses anything larger. See `AGENTS.md`
+  and `ARCHITECTURE.md`.
 
 - `./scripts/ci/check-identifiers.sh` fails a tracked file that contains a
   real operational identifier — the point being that deception

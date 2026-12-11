@@ -214,12 +214,8 @@ paths onto the filesystem, size caps on every input. Keeping that surface to
 exactly one process is the point — every other component gets to assume its
 input came from something that already authenticated.
 
-No-exec and no-filesystem are enforced by two Semgrep rules in `.semgrep.yml`,
-`gateway-no-dangerous-import` and `gateway-no-eval`, scoped to
-`apps/gateway/src`. CI runs their fixtures through `semgrep --test` and checks
-that a violation written into the real directory fails the scan
-(`scripts/ci/semgrep-test.sh`). The size caps are not a Semgrep matter: they
-are enforced by `reportedEventSchema` and the gateway tests.
+In `apps/gateway/src` the Semgrep rules `gateway-no-dangerous-import`, `gateway-no-eval` and `gateway-no-process-escape` (`.semgrep.yml`, `scripts/ci/semgrep-test.sh`) forbid importing or requiring `child_process`, `fs` (and any sub-path), `worker_threads`, `vm`, `cluster`, `sqlite`, `inspector` and `repl` (including through `createRequire(...)("fs")`), `eval`/`Function`, string timers, and `process.binding`/`dlopen`/`mainModule`/`_linkedBinding`; CI runs their fixtures through `semgrep --test` and a canary proves that a violation in the real directory fails the scan. They are a syntactic guard, not a sandbox: a computed or obfuscated module name, third-party packages the gateway depends on, and code in the workspace packages it imports (`packages/shared`, `packages/tokens-core`) are not covered and remain a reviewer's obligation.
+Size caps are not a lint: the gateway cuts every field of an event to `EVENT_CAPS` before forwarding (tested in `apps/gateway/src/event-caps.test.ts` and the HTTP test that checks a hostile request against the schema), and the API's `reportedEventSchema` refuses anything larger.
 `apps/gateway/src/artifacts.ts` imports no filesystem or path module at all,
 and nothing in the gateway spawns a process.
 
@@ -373,8 +369,10 @@ Storing artifacts as rows removes the category: there is no path to normalise,
 no symlink to follow, no directory to escape. It also makes tokens portable —
 a backup of the database is a complete backup of every artifact — and lets the
 stateless gateway be redeployed or replicated freely. The Semgrep rule
-`gateway-no-dangerous-import` checks this (see [Components](#components)); the
-gateway upholds it: no module under `apps/gateway/src/` touches the filesystem.
+`gateway-no-dangerous-import` flags imports of filesystem modules in the gateway
+source, as a syntactic guard with the limits listed under
+[Components](#components); the gateway upholds it: no module under
+`apps/gateway/src/` touches the filesystem.
 
 **4. Agent-reported incidents bypass type rules and carry their own severity.**
 An event with `event.detail.sensor` set is a full-interaction detection: a

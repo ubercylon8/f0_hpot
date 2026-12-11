@@ -8,8 +8,9 @@ rules:
   - id: gateway-no-dangerous-import
     message: >-
       The gateway parses attacker input by design: it must not execute programs or
-      touch the filesystem. Do not import child_process, fs, fs/promises,
-      worker_threads or vm there.
+      touch the filesystem. Do not import or require child_process, fs (and any
+      sub-path such as fs/promises), worker_threads, vm, cluster, sqlite, inspector
+      or repl there, however the require function was obtained.
     severity: ERROR
     languages: [typescript]
     paths:
@@ -25,9 +26,12 @@ rules:
           - pattern: import("$M")
           - pattern: export { ... } from "$M"
           - pattern: export * from "$M"
+          # any call with one string-literal argument: createRequire(...)("fs"),
+          # process.mainModule.require("fs"), a renamed require
+          - pattern: $F("$M")
       - metavariable-regex:
           metavariable: $M
-          regex: ^(node:)?(child_process|fs|fs/promises|worker_threads|vm)$
+          regex: (?i)^(node:)?(child_process|fs|worker_threads|vm|cluster|sqlite|inspector|repl)(/.*)?$
 
   - id: gateway-no-eval
     message: Dynamic code evaluation is forbidden in the gateway.
@@ -38,7 +42,25 @@ rules:
         - "/apps/gateway/src/**"
     pattern-either:
       - pattern: eval(...)
+      - pattern: Function(...)
       - pattern: new Function(...)
+      - pattern: globalThis.eval(...)
+      - pattern: (0, eval)(...)
+      - pattern: setTimeout("...", ...)
+      - pattern: setInterval("...", ...)
+
+  - id: gateway-no-process-escape
+    message: process.binding, dlopen, mainModule and _linkedBinding reach native code or modules the import rule cannot see.
+    severity: ERROR
+    languages: [typescript]
+    paths:
+      include:
+        - "/apps/gateway/src/**"
+    pattern-either:
+      - pattern: process.binding(...)
+      - pattern: process.dlopen(...)
+      - pattern: process.mainModule
+      - pattern: process._linkedBinding(...)
 
   - id: sensors-no-exec-in-handler
     message: Sensor handlers must not shell out — parse protocols in-process.
