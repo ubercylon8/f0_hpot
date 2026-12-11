@@ -2,7 +2,10 @@
 package config
 
 import (
+	"crypto/subtle"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
@@ -80,7 +83,11 @@ func Load() (State, error) {
 		}
 		return State{}, nil
 	}
-	return s, err
+	if err != nil {
+		return State{}, err
+	}
+	removeStaleLegacy(s)
+	return s, nil
 }
 
 // readState reads and parses the state file at p. A missing file is the
@@ -146,11 +153,79 @@ func migrateLegacy(p string) (State, bool) {
 		log.Printf("state: kept %s: the copy in the state directory could not be confirmed (read back: %v)", legacy, err)
 		return s, true
 	}
+	log.Printf("state: copied %s to the state directory", legacy)
+	removeLegacy(dir, legacy)
+	return s, true
+}
+
+// removeStaleLegacy removes a legacy state file that an earlier agent
+// copied into the state directory and left behind, which holds the agent
+// key outside the protected directory. It runs on every start, so a
+// removal that failed once is tried again. A legacy file that holds
+// another identity, or none, is not this agent's to delete: it stays, with
+// a warning. Nothing here stops the agent from starting.
+func removeStaleLegacy(current State) {
+	dir, err := legacyDir()
+	if err != nil || dir == "" {
+		return
+	}
+	legacy := filepath.Join(dir, "agent.yaml")
+	data, err := os.ReadFile(legacy)
+	if errors.Is(err, fs.ErrNotExist) {
+		return
+	}
+	if err != nil {
+		log.Printf("state: warning: left %s in place: cannot read it: %v", legacy, err)
+		return
+	}
+	// The parse error is not logged: it can quote the file's contents.
+	var old State
+	if yaml.Unmarshal(data, &old) != nil {
+		log.Printf("state: warning: left %s in place: it is not valid agent state", legacy)
+		return
+	}
+	if !sameIdentity(old, current) {
+		log.Printf("state: warning: left %s in place: it holds another agent identity than the state directory", legacy)
+		return
+	}
+	removeLegacy(dir, legacy)
+}
+
+// sameIdentity compares agent id and key, the key in constant time.
+func sameIdentity(a, b State) bool {
+	keys := subtle.ConstantTimeCompare([]byte(a.AgentKey), []byte(b.AgentKey)) == 1
+	return a.AgentID == b.AgentID && keys
+}
+
+// removeLegacy removes the legacy state file, then its directory if that
+// leaves it empty. It removes nothing unless the directory is a plain
+// directory and the file a regular file: a link (a symlink, or on Windows
+// a junction or other reparse point, which Lstat reports as ModeSymlink or
+// ModeIrregular) may lead somewhere this agent has no business deleting.
+// Every failure is a log line.
+func removeLegacy(dir, legacy string) {
+	di, err := os.Lstat(dir)
+	if err != nil {
+		log.Printf("state: could not remove %s: %v", legacy, err)
+		return
+	}
+	if !di.IsDir() || di.Mode()&(fs.ModeSymlink|fs.ModeIrregular) != 0 {
+		log.Printf("state: did not remove %s: %s is not a plain directory (mode %v)", legacy, dir, di.Mode())
+		return
+	}
+	fi, err := os.Lstat(legacy)
+	if err != nil {
+		log.Printf("state: could not remove %s: %v", legacy, err)
+		return
+	}
+	if !fi.Mode().IsRegular() {
+		log.Printf("state: did not remove %s: it is not a regular file (mode %v)", legacy, fi.Mode())
+		return
+	}
 	if err := os.Remove(legacy); err != nil {
-		log.Printf("state: could not remove %s after moving it to the state directory: %v", legacy, err)
-		return s, true
+		log.Printf("state: could not remove %s: %v", legacy, err)
+		return
 	}
 	_ = os.Remove(dir) // fails, harmlessly, unless the directory is now empty
-	log.Printf("state: moved %s to the state directory", legacy)
-	return s, true
+	log.Printf("state: removed the legacy copy %s", legacy)
 }
