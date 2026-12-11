@@ -69,6 +69,10 @@ services:
       dockerfile: Dockerfile
       target: api
     restart: unless-stopped
+    # The API gives in-flight requests 10 s to finish, then checkpoints and
+    # closes the database. Docker's default grace is the same 10 s, so allow
+    # more: a SIGKILL in the middle of that close is what this avoids.
+    stop_grace_period: 15s
     user: "1000:1000"
     <<: *unprivileged
     depends_on: *after-init-perms

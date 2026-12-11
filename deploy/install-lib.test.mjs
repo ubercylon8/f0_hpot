@@ -170,6 +170,9 @@ test("every service drops all capabilities and forbids new privileges; only init
     assert.equal(s.cap_add, undefined, name);
     assert.equal(s.user, "1000:1000", name);
   }
+  // Longer than the API's own 10 s shutdown limit (apps/api/src/shutdown.ts),
+  // so Docker does not kill it while it closes the database.
+  assert.equal(services.api.stop_grace_period, "15s");
   // Low ports without NET_BIND_SERVICE: the services that bind them lower the threshold in their own namespace.
   for (const name of ["gateway", "console"]) {
     assert.equal(services[name].sysctls?.["net.ipv4.ip_unprivileged_port_start"], "0", name);
