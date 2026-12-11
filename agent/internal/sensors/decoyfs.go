@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"log"
 	"strings"
@@ -107,10 +108,12 @@ type DecoyFS struct {
 
 // ParseDecoyFiles reads cfg["files"], a list of entries each a map with a
 // valid name and exactly one of text (a string of at most 8 KiB) or data
-// (standard base64 of at most 256 KiB), an optional artifact_of string and
-// an optional RFC 3339 modified time. An entry that breaks a rule, repeats a
-// name (ignoring ASCII case) or comes after the sixteenth is dropped and
-// logged; the rest stand. It never fails and never returns nil.
+// (standard base64 of at most 256 KiB), an optional RFC 3339 modified time,
+// and with data only, an optional artifact_of token id and an optional
+// sha256 (64 lowercase hex characters) that the bytes must hash to. An
+// entry that breaks a rule, repeats a name (ignoring ASCII case) or comes
+// after the sixteenth is dropped and logged; the rest stand. It never fails
+// and never returns nil.
 func ParseDecoyFiles(cfg map[string]interface{}) *DecoyFS {
 	fs := &DecoyFS{byName: map[string]int{}}
 	entries, _ := cfg["files"].([]interface{})
@@ -151,7 +154,14 @@ func parseDecoyFile(entry interface{}) (DecoyFile, error) {
 
 	text, hasText := m["text"]
 	data, hasData := m["data"]
+	_, hasRef := m["artifact_of"]
+	sum, hasSum := m["sha256"]
 	switch {
+	case hasText && (hasRef || hasSum):
+		// The API never sends it: text names no token and has no hash.
+		return DecoyFile{}, fmt.Errorf("text with artifact_of or sha256")
+	case hasSum && !hasData:
+		return DecoyFile{}, fmt.Errorf("sha256 without data")
 	case hasText == hasData:
 		return DecoyFile{}, fmt.Errorf("wants exactly one of text and data")
 	case hasText:
@@ -169,6 +179,19 @@ func parseDecoyFile(entry interface{}) (DecoyFile, error) {
 		b, err := base64.StdEncoding.DecodeString(s)
 		if err != nil || len(b) > maxDecoyArtifact {
 			return DecoyFile{}, fmt.Errorf("data is not base64 of at most %d bytes", maxDecoyArtifact)
+		}
+		if hasSum {
+			// Checked here, where the sensor takes the bytes, as well as
+			// where they were received: a file is never served with bytes
+			// that are not the ones the console named.
+			want, ok := sum.(string)
+			if !ok || !validSHA256(want) {
+				return DecoyFile{}, fmt.Errorf("sha256 is not 64 lowercase hex characters")
+			}
+			got := sha256.Sum256(b)
+			if hex.EncodeToString(got[:]) != want {
+				return DecoyFile{}, fmt.Errorf("data does not hash to its sha256")
+			}
 		}
 		file.Data = b
 	}
@@ -212,6 +235,20 @@ func defaultDecoyModified(name string) time.Time {
 	days := binary.BigEndian.Uint32(sum[0:4]) % 300
 	secs := binary.BigEndian.Uint32(sum[4:8]) % 86400
 	return currentDecoyEpoch().AddDate(0, 0, -int(days)).Add(-time.Duration(secs) * time.Second)
+}
+
+// validSHA256 is the rule of decoySha256Schema: 64 lowercase hex
+// characters.
+func validSHA256(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if !('0' <= s[i] && s[i] <= '9' || 'a' <= s[i] && s[i] <= 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // validTokenID is the rule of tokenIdSchema.

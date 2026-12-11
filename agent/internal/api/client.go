@@ -40,6 +40,13 @@ type Client struct {
 	// without them, so a console that cannot take the report still
 	// delivers configuration; nil once a report is accepted.
 	refusedStates []byte
+
+	// decoys holds the bytes of the token files the sensors serve; each
+	// heartbeat lists their hashes, and the console leaves those bytes out.
+	decoys decoyCache
+	// tooLarge is whether the last answer was over maxHeartbeatAnswer;
+	// that is logged when it starts.
+	tooLarge atomic.Bool
 }
 
 func New(serverURL, agentID, agentKey string) *Client {
@@ -155,6 +162,12 @@ type SensorState struct {
 // heartbeat; it refuses the whole heartbeat over that.
 const maxHeartbeatSensors = 64
 
+// maxHeartbeatAnswer is the largest heartbeat answer read. The console's
+// largest is the base64 of 4 MiB of token files, sent only to an agent that
+// does not hold them, and the rest of the sensor configuration, within the
+// 1 MiB the console takes for it.
+const maxHeartbeatAnswer = 8 << 20
+
 // Heartbeat reports liveness (plus any deployment results from previous
 // work, and the state of the running sensors) and returns current sensor
 // configuration and pending deployments.
@@ -162,7 +175,7 @@ func (c *Client) Heartbeat(results []DeploymentResult, states []SensorState) (po
 	// Report the running version every beat. It used to be sent only at
 	// enrollment, so the console kept showing whatever version first
 	// enrolled — an upgraded fleet still looked unpatched.
-	body := map[string]interface{}{"agent_id": c.AgentID, "version": c.Version}
+	body := map[string]interface{}{"agent_id": c.AgentID, "version": c.Version, "decoy_have": c.decoys.have()}
 	if len(results) > 0 {
 		body["deployment_results"] = results
 	}
@@ -218,7 +231,18 @@ func (c *Client) Heartbeat(results []DeploymentResult, states []SensorState) (po
 		Deployments         []Deployment `json:"deployments"`
 		Message             string       `json:"message"`
 	}
-	decodeErr := json.NewDecoder(res.Body).Decode(&out)
+	raw, err := io.ReadAll(io.LimitReader(res.Body, maxHeartbeatAnswer+1))
+	if err != nil {
+		return 0, nil, nil, fmt.Errorf("heartbeat: %w", err)
+	}
+	if len(raw) > maxHeartbeatAnswer {
+		if !c.tooLarge.Swap(true) {
+			log.Printf("[heartbeat] the console's answer (%d) is over 8 MiB; refused until it is smaller", res.StatusCode)
+		}
+		return 0, nil, nil, ErrHeartbeatTooLarge
+	}
+	c.tooLarge.Store(false)
+	decodeErr := json.Unmarshal(raw, &out)
 	if sentStates != nil {
 		switch res.StatusCode {
 		case http.StatusBadRequest:
@@ -252,8 +276,13 @@ func (c *Client) Heartbeat(results []DeploymentResult, states []SensorState) (po
 	if res.StatusCode != http.StatusOK {
 		return 0, nil, nil, fmt.Errorf("heartbeat failed (%d)", res.StatusCode)
 	}
-	return out.PollIntervalSeconds, out.Sensors, out.Deployments, nil
+	return out.PollIntervalSeconds, c.decoys.resolve(out.Sensors), out.Deployments, nil
 }
+
+// ErrHeartbeatTooLarge means the console's answer was over 8 MiB and was
+// not read past that. The client logs it when it starts, not on every
+// heartbeat.
+var ErrHeartbeatTooLarge = errors.New("heartbeat answer over 8 MiB")
 
 // ErrHeartbeatRefused means the console answered 400 to a heartbeat that
 // carried sensor states. The next heartbeat goes without those states.

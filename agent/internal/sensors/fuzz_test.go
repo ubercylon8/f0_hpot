@@ -5,7 +5,9 @@ package sensors
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"go/ast"
@@ -667,6 +669,20 @@ func FuzzDecoyFiles(f *testing.F) {
 	f.Add([]byte(`{"files":[{"name":"NOTES.txt","text":"x"},{"name":"notes.TXT","text":"y"},{"name":"a/b","text":"z"},{"name":"both","text":"x","data":"eA=="}]}`))
 	f.Add([]byte(`{"files":"notes.txt"}`))
 	f.Add([]byte(`{"files":[1,2,null,{"name":5}]}`))
+	// A token's file with the SHA-256 of its bytes (01 02 03), with a wrong
+	// one, with one and no bytes, and text that names a hash or a token.
+	// The hashes are computed: the repository is scanned for hash-like
+	// literals.
+	sum := sha256.Sum256([]byte{1, 2, 3})
+	good, zero := hex.EncodeToString(sum[:]), strings.Repeat("0", 64)
+	for _, seed := range []string{
+		`{"files":[{"name":"a.bin","data":"AQID","artifact_of":"abc23456","sha256":"` + good + `"}]}`,
+		`{"files":[{"name":"a.bin","data":"AQID","artifact_of":"abc23456","sha256":"` + zero + `"}]}`,
+		`{"files":[{"name":"a.bin","artifact_of":"abc23456","sha256":"` + good + `"}]}`,
+		`{"files":[{"name":"a.txt","text":"x","sha256":"` + good + `"},{"name":"b.txt","text":"x","artifact_of":"abc23456"}]}`,
+	} {
+		f.Add([]byte(seed))
+	}
 
 	f.Fuzz(func(t *testing.T, data []byte) {
 		var cfg map[string]interface{}
@@ -678,7 +694,26 @@ func FuzzDecoyFiles(f *testing.F) {
 		if fs.Len() > maxDecoyFiles || fs.Len() != len(fs.Files()) {
 			t.Fatalf("Len() = %d with %d files", fs.Len(), len(fs.Files()))
 		}
+		// The hash each entry names, by name: a kept file holds bytes that
+		// hash to it, and text never carries one.
+		named := map[string]interface{}{}
+		entries, _ := cfg["files"].([]interface{})
+		for _, e := range entries {
+			if m, ok := e.(map[string]interface{}); ok {
+				if name, ok := m["name"].(string); ok {
+					if h, has := m["sha256"]; has {
+						named[asciiLower(name)] = h
+					}
+				}
+			}
+		}
 		for _, file := range fs.Files() {
+			if h, has := named[asciiLower(file.Name)]; has {
+				sum := sha256.Sum256(file.Data)
+				if h != hex.EncodeToString(sum[:]) {
+					t.Fatalf("%s holds bytes that do not hash to %v", file.Name, h)
+				}
+			}
 			if !validDecoyName(file.Name) {
 				t.Fatalf("kept the name %q", file.Name)
 			}

@@ -247,6 +247,9 @@ func runAgent(ctx context.Context, state config.State) {
 					sp.Prune()
 				}
 			}
+		case errors.Is(err, api.ErrHeartbeatTooLarge):
+			// The client said so when it started; said on every beat it
+			// would bury the rest of the log.
 		default:
 			log.Printf("heartbeat failed, retrying in %s: %v", poll, err)
 		}
@@ -353,6 +356,41 @@ func syncSensors(current, delivered []api.SensorSpec, agentID string, report sen
 	return delivered
 }
 
+// comparableConfig is cfg as specsEqual compares it: a token file that
+// carries its sha256 without its data. The hash names the bytes, and the
+// bytes may or may not have come with the heartbeat, so they are not
+// compared (nor encoded on every beat). cfg is not changed.
+func comparableConfig(cfg map[string]interface{}) map[string]interface{} {
+	entries, ok := cfg["files"].([]interface{})
+	if !ok {
+		return cfg
+	}
+	files := make([]interface{}, len(entries))
+	for i, e := range entries {
+		files[i] = e
+		m, ok := e.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if _, hashed := m["sha256"]; !hashed {
+			continue
+		}
+		f := make(map[string]interface{}, len(m))
+		for k, v := range m {
+			if k != "data" {
+				f[k] = v
+			}
+		}
+		files[i] = f
+	}
+	out := make(map[string]interface{}, len(cfg))
+	for k, v := range cfg {
+		out[k] = v
+	}
+	out["files"] = files
+	return out
+}
+
 // toAPIStates converts the sensors' states into their wire form.
 func toAPIStates(in []sensors.SensorState) []api.SensorState {
 	out := make([]api.SensorState, 0, len(in))
@@ -396,8 +434,8 @@ func specsEqual(a, b []api.SensorSpec) bool {
 		// JSON-encode for a stable deep compare: config comes off the wire as
 		// map[string]interface{}, and Go's map iteration order is randomised,
 		// so encoding/json's sorted keys give a canonical form.
-		ja, errA := json.Marshal(a[i].Config)
-		jb, errB := json.Marshal(b[i].Config)
+		ja, errA := json.Marshal(comparableConfig(a[i].Config))
+		jb, errB := json.Marshal(comparableConfig(b[i].Config))
 		if errA != nil || errB != nil || !bytes.Equal(ja, jb) {
 			return false
 		}

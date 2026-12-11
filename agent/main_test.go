@@ -1,10 +1,20 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"runtime"
+	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -109,5 +119,201 @@ func TestToAPIStatesCopiesEveryField(t *testing.T) {
 	want := []api.SensorState{{ID: "sns_1", Kind: "ssh", State: "failed", Error: "boom", Panics: 2}}
 	if got := toAPIStates(in); !reflect.DeepEqual(got, want) {
 		t.Fatalf("toAPIStates = %+v, want %+v", got, want)
+	}
+}
+
+// fakeDecoyAPI stands in for the console's heartbeat: one SMB sensor
+// serving files, each with its sha256, and its bytes unless the heartbeat
+// lists that hash in decoy_have (or withhold says to leave them out once).
+type fakeDecoyAPI struct {
+	mu       sync.Mutex
+	files    map[string][]byte // by name
+	withhold map[string]bool   // send this file's hash without its bytes, once
+	dataSent int               // files sent with their bytes
+}
+
+func (f *fakeDecoyAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		DecoyHave *[]string `json:"decoy_have"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	held := map[string]bool{}
+	if body.DecoyHave != nil {
+		for _, h := range *body.DecoyHave {
+			held[h] = true
+		}
+	}
+	names := make([]string, 0, len(f.files))
+	for name := range f.files {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	files := []interface{}{map[string]interface{}{"name": "notes.txt", "modified": "2025-03-04T05:06:07Z", "text": "hi"}}
+	for _, name := range names {
+		sum := sha256.Sum256(f.files[name])
+		h := hex.EncodeToString(sum[:])
+		entry := map[string]interface{}{"name": name, "modified": "2025-03-04T05:06:07Z", "artifact_of": "abc23456", "sha256": h}
+		if f.withhold[name] {
+			delete(f.withhold, name)
+		} else if !held[h] {
+			entry["data"] = base64.StdEncoding.EncodeToString(f.files[name])
+			f.dataSent++
+		}
+		files = append(files, entry)
+	}
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		"poll_interval_seconds": 60,
+		"sensors": []interface{}{map[string]interface{}{
+			"id": "sns_1", "kind": "smb", "enabled": true,
+			"config": map[string]interface{}{"share": "Finance", "port": 4450, "files": files},
+		}},
+	})
+}
+
+func (f *fakeDecoyAPI) sent() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.dataSent
+}
+
+func newFakeDecoyAPI(t *testing.T) (*fakeDecoyAPI, *httptest.Server) {
+	t.Helper()
+	f := &fakeDecoyAPI{files: map[string][]byte{}, withhold: map[string]bool{}}
+	for i := 0; i < 4; i++ {
+		f.files[fmt.Sprintf("report-%d.docx", i)] = bytes.Repeat([]byte{byte('a' + i)}, 1000*(i+1))
+	}
+	srv := httptest.NewServer(f)
+	t.Cleanup(srv.Close)
+	return f, srv
+}
+
+// beats runs n heartbeats as the main loop does and counts the restarts
+// syncSensors would make. After each, the files a sensor would serve are
+// exactly the API's.
+func beats(t *testing.T, c *api.Client, f *fakeDecoyAPI, current *[]api.SensorSpec, n int) (restarts int, complete []bool) {
+	t.Helper()
+	for i := 0; i < n; i++ {
+		_, specs, _, err := c.Heartbeat(nil, nil)
+		if err != nil {
+			t.Fatalf("beat %d: %v", i+1, err)
+		}
+		if !specsEqual(*current, specs) {
+			restarts++
+		}
+		*current = specs
+		fs := sensors.ParseDecoyFiles(toSensors(specs, "agt_x", "host")[0].Config)
+		f.mu.Lock()
+		all := fs.Len() == len(f.files)+1
+		for name, b := range f.files {
+			if got, ok := fs.Lookup(name); ok && !bytes.Equal(got.Data, b) {
+				t.Fatalf("beat %d: %s serves other bytes", i+1, name)
+			} else if !ok {
+				all = false
+			}
+		}
+		f.mu.Unlock()
+		complete = append(complete, all)
+	}
+	return restarts, complete
+}
+
+// Once the agent holds the files, the console stops sending their bytes
+// and nothing restarts: ten steady beats, one start.
+func TestTenSteadyHeartbeatsRestartNoSensor(t *testing.T) {
+	f, srv := newFakeDecoyAPI(t)
+	c := api.New(srv.URL, "agt_x", "k")
+	var current []api.SensorSpec
+	restarts, complete := beats(t, c, f, &current, 1)
+	if restarts != 1 || !complete[0] || f.sent() != 4 {
+		t.Fatalf("first beat: %d restarts, complete %v, %d files sent", restarts, complete, f.sent())
+	}
+	restarts, complete = beats(t, c, f, &current, 10)
+	if restarts != 0 {
+		t.Fatalf("ten steady beats restarted the sensors %d times", restarts)
+	}
+	for i, ok := range complete {
+		if !ok {
+			t.Fatalf("steady beat %d: a file is missing", i+1)
+		}
+	}
+	if f.sent() != 4 {
+		t.Fatalf("the console sent %d files' bytes; want 4, all on the first beat", f.sent())
+	}
+
+	// A changed file is sent again and restarts the sensor once.
+	f.mu.Lock()
+	f.files["report-0.docx"] = []byte("revised")
+	f.mu.Unlock()
+	restarts, complete = beats(t, c, f, &current, 5)
+	if restarts != 1 || !complete[0] || f.sent() != 5 {
+		t.Fatalf("after a change: %d restarts, complete %v, %d files sent", restarts, complete, f.sent())
+	}
+}
+
+// A restarted agent holds nothing: the first beat after it carries every
+// file's bytes, and from the second on it is steady.
+func TestARestartedAgentRecoversInTwoBeats(t *testing.T) {
+	f, srv := newFakeDecoyAPI(t)
+	var current []api.SensorSpec
+	beats(t, api.New(srv.URL, "agt_x", "k"), f, &current, 3)
+
+	var after []api.SensorSpec
+	restarts, complete := beats(t, api.New(srv.URL, "agt_x", "k"), f, &after, 10)
+	if !complete[1] || restarts != 1 {
+		t.Fatalf("after a restart: complete %v, %d restarts", complete, restarts)
+	}
+	if f.sent() != 8 {
+		t.Fatalf("the console sent %d files' bytes; want 8", f.sent())
+	}
+}
+
+// A hash delivered without bytes the agent does not hold (evicted, say):
+// the file is left out, the next heartbeat does not list it, the answer
+// carries it, and the sensor restarts once with the full set.
+func TestAFileWhoseBytesAreMissingIsAskedForAgain(t *testing.T) {
+	f, srv := newFakeDecoyAPI(t)
+	f.withhold["report-2.docx"] = true
+	var current []api.SensorSpec
+	restarts, complete := beats(t, api.New(srv.URL, "agt_x", "k"), f, &current, 10)
+	if complete[0] || !complete[1] {
+		t.Fatalf("complete = %v; want the file missing on the first beat only", complete)
+	}
+	if restarts != 2 {
+		t.Fatalf("%d restarts; want 2 (the first set, then the full one)", restarts)
+	}
+}
+
+// A token file is the same file when its hash is: whether its bytes came
+// with it does not matter. Without a hash, the bytes are compared.
+func TestSpecsEqualComparesATokenFileByItsHash(t *testing.T) {
+	spec := func(files ...interface{}) []api.SensorSpec {
+		return []api.SensorSpec{{Kind: "smb", Enabled: true, Config: map[string]interface{}{"files": files}}}
+	}
+	file := func(h, data string) map[string]interface{} {
+		m := map[string]interface{}{"name": "a.bin", "modified": "2025-03-04T05:06:07Z", "artifact_of": "abc23456"}
+		if h != "" {
+			m["sha256"] = h
+		}
+		if data != "" {
+			m["data"] = data
+		}
+		return m
+	}
+	h1, h2 := strings.Repeat("1", 64), strings.Repeat("2", 64)
+	if !specsEqual(spec(file(h1, "eA==")), spec(file(h1, ""))) {
+		t.Error("the same hash with and without data differs")
+	}
+	if specsEqual(spec(file(h1, "eA==")), spec(file(h2, "eA=="))) {
+		t.Error("two hashes are equal")
+	}
+	if specsEqual(spec(file("", "eA==")), spec(file("", "eQ=="))) {
+		t.Error("two files without a hash and with other bytes are equal")
+	}
+	moved := file(h1, "")
+	moved["modified"] = "2025-03-05T05:06:07Z"
+	if specsEqual(spec(file(h1, "")), spec(moved)) {
+		t.Error("a new time is not a change")
 	}
 }

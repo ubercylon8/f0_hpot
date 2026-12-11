@@ -386,3 +386,57 @@ func TestLoadDecoySeed(t *testing.T) {
 		t.Errorf("no store was not logged: %s", logs)
 	}
 }
+
+func hexSHA256(b []byte) string {
+	sum := sha256.Sum256(b)
+	return fmt.Sprintf("%x", sum[:])
+}
+
+// A token's file carries the SHA-256 of its bytes. The parser serves no
+// file whose bytes do not hash to it, and refuses the forms the API never
+// sends: text with a token or a hash, a hash without the bytes.
+func TestParseDecoyFilesChecksTheSHA256(t *testing.T) {
+	logs := captureLog(t)
+	b := []byte("quarterly figures")
+	sum := hexSHA256(b)
+	data := base64.StdEncoding.EncodeToString(b)
+	art := func(extra map[string]interface{}) map[string]interface{} {
+		m := map[string]interface{}{"artifact_of": "abc23456", "sha256": sum, "data": data}
+		for k, v := range extra {
+			if v == nil {
+				delete(m, k)
+			} else {
+				m[k] = v
+			}
+		}
+		return m
+	}
+	fs := ParseDecoyFiles(decoyConfig(
+		art(map[string]interface{}{"name": "good.bin"}),
+		art(map[string]interface{}{"name": "nohash.bin", "sha256": nil}),
+		art(map[string]interface{}{"name": "wrong.bin", "sha256": hexSHA256([]byte("other"))}),
+		art(map[string]interface{}{"name": "upper.bin", "sha256": strings.ToUpper(sum)}),
+		art(map[string]interface{}{"name": "short.bin", "sha256": sum[:62]}),
+		art(map[string]interface{}{"name": "num.bin", "sha256": 7}),
+		art(map[string]interface{}{"name": "nodata.bin", "data": nil}),
+		map[string]interface{}{"name": "text-ref.txt", "text": "x", "artifact_of": "abc23456"},
+		map[string]interface{}{"name": "text-hash.txt", "text": "x", "sha256": hexSHA256([]byte("x"))},
+		textEntry("plain.txt", "x"),
+	))
+	var names []string
+	for _, f := range fs.Files() {
+		names = append(names, f.Name)
+	}
+	if want := "good.bin,nohash.bin,plain.txt"; strings.Join(names, ",") != want {
+		t.Fatalf("kept %q, want %s", names, want)
+	}
+	if f, _ := fs.Lookup("good.bin"); !bytes.Equal(f.Data, b) {
+		t.Errorf("good.bin holds %q", f.Data)
+	}
+	if n := strings.Count(logs.String(), "dropped"); n != 7 {
+		t.Errorf("logged %d dropped entries, want 7: %q", n, logs.String())
+	}
+	if strings.Contains(logs.String(), "quarterly") {
+		t.Errorf("the log quotes a file's content: %q", logs.String())
+	}
+}
