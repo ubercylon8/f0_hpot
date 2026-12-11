@@ -12,8 +12,10 @@ export function createDb(path: string): Db {
   sqlite.pragma("journal_mode = WAL");
   sqlite.pragma("foreign_keys = ON");
   // Overwrite deleted and replaced content with zeros, so a value replaced by
-  // its sealed form (or deleted) leaves no copy in free space, freed overflow
-  // pages or the WAL (see sealAllPlaintext's checkpoint).
+  // its sealed form (or deleted) leaves no copy in free space or freed
+  // overflow pages. What a connection without it left behind, and old page
+  // images in the WAL, go when the file is compacted (scrubFreedPages, run
+  // by scrubIfPending in sealed-columns.ts).
   sqlite.pragma("secure_delete = ON");
   return drizzle(sqlite, { schema });
 }
@@ -31,8 +33,9 @@ export interface ScrubResult {
  * left in it: VACUUM (which drops free pages and the stale cells that page
  * splits leave in pages still in use), then a truncating WAL checkpoint
  * (which empties the WAL, old page images included). For any change that
- * replaces values which must not stay on disk; secure_delete covers later
- * writes, but not what an earlier connection without it left behind.
+ * replaces values which must not stay on disk, and once on the first start
+ * with a master key; secure_delete covers later writes, but not what an
+ * earlier connection without it deleted or replaced.
  *
  * It rewrites the whole file: it takes time in proportion to the database
  * and transiently needs free disk of about twice its size (VACUUM's

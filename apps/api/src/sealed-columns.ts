@@ -8,7 +8,7 @@ import type { DbOrTx } from "./alerts/outbox.js";
 import { recordAudit, SYSTEM_ACTOR } from "./audit.js";
 import { scrubFreedPages, type Db } from "./db/index.js";
 import { alertChannels, incidentSecrets, pipelineState } from "./db/schema.js";
-import { aadFor, SealError, SEALED_PREFIX, type Sealer } from "./sealing.js";
+import { aadFor, SCRUB_PENDING_KEY, SealError, SEALED_PREFIX, type Sealer } from "./sealing.js";
 
 /**
  * The stored columns that hold secrets (spec §4.4, "What is sealed"), and
@@ -365,16 +365,9 @@ export async function sealAllPlaintext(
 }
 
 // ---------------------------------------------------------------------------
-// Scrubbing what sealing replaced
+// Scrubbing what sealing replaced, and what was deleted before there was a key
 
-/**
- * `pipeline_state` key set (in the transaction of a batch that sealed a
- * row) while the plaintext a sealing pass replaced may still be on disk:
- * an older version wrote without secure_delete, and its page splits left
- * stale copies of cells that only a VACUUM removes. Cleared once
- * scrubFreedPages has succeeded.
- */
-export const SCRUB_PENDING_KEY = "sealing:scrub_pending";
+export { SCRUB_PENDING_KEY };
 
 /**
  * Set SCRUB_PENDING_KEY, in the transaction of the change that replaced a
@@ -397,9 +390,9 @@ export function scrubPending(db: DbOrTx): boolean {
 }
 
 /**
- * Run scrubFreedPages when SCRUB_PENDING_KEY is set (a pass sealed rows,
- * now or at an earlier start that crashed or whose scrub failed), and clear
- * the key only when it succeeded. A failure does not throw: it logs one
+ * Run scrubFreedPages when SCRUB_PENDING_KEY is set (this is the first start
+ * with a master key, or a pass sealed rows, now or at an earlier start that
+ * crashed or whose scrub failed), and clear the key only when it succeeded. A failure does not throw: it logs one
  * error line and the key stays, so the next start retries. Returns
  * "none" (nothing owed), "done" or "failed".
  */

@@ -6,7 +6,7 @@ import { createPublicKey, randomBytes, verify } from "node:crypto";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { enqueueAlert } from "./alerts/outbox.js";
@@ -15,7 +15,14 @@ import { generateCodeSignCert, runTool, signMachO, signReleaseBinaries, signWind
 import { createDb, migrate, type Db } from "./db/index.js";
 import { alertChannels, alertDeliveries, auditLog, codeSigningCerts, pipelineState, releaseKeys } from "./db/schema.js";
 import { canonicalManifestBytes, signManifestWithStoredKey } from "./release-signing.js";
-import { SCRUB_PENDING_KEY, SEALED_COLUMNS, sealAllPlaintext, scrubPending, type SealedColumn } from "./sealed-columns.js";
+import {
+  SCRUB_PENDING_KEY,
+  SEALED_COLUMNS,
+  sealAllPlaintext,
+  scrubIfPending,
+  scrubPending,
+  type SealedColumn,
+} from "./sealed-columns.js";
 import { aadFor, initSealing, SEALED_PREFIX, type Sealer } from "./sealing.js";
 import { buildServer, startServer } from "./server.js";
 import Database from "better-sqlite3";
@@ -940,6 +947,70 @@ describe("the scrub after sealing", () => {
     await stop(clean);
   });
 
+  it("the first start with a master key compacts once, even when nothing is left to seal", async () => {
+    // The previous release: no master key, and secure_delete off, so what it
+    // deleted stays in the pages it freed.
+    const old = await start(undefined, (b) => {
+      (b.db as unknown as { $client: { pragma(p: string): unknown } }).$client.pragma("secure_delete = OFF");
+    });
+    const needles: Record<string, string> = {};
+    const ids: string[] = [];
+    for (let i = 0; i < 40; i++) {
+      const hookSecret = secret("hook");
+      const res = await post(old.app, "/api/v1/alert-channels", {
+        kind: "webhook",
+        label: `hook ${i}`,
+        config: { url: `https://hooks.example.com/services/${randomBytes(12).toString("hex")}`, secret: hookSecret },
+      });
+      expect(res.statusCode).toBe(201);
+      ids.push((res.json() as { id: string }).id);
+      needles[`channel secret ${i}`] = hookSecret;
+    }
+    for (const id of ids) {
+      expect((await old.app.inject({ method: "DELETE", url: `/api/v1/alert-channels/${id}` })).statusCode).toBe(200);
+    }
+    await stop(old);
+    // The premise: the deleted secrets are still in the file.
+    expect(foundOnDisk(needles).length).toBeGreaterThan(0);
+
+    const key = masterKey();
+    let lines = { info: [] as string[], error: [] as string[] };
+    const keyed = await start(key, (b) => (lines = logsOf(b)));
+    // Nothing was left to seal, and the file was compacted all the same.
+    expect(sealedAuditRows(keyed.db)).toEqual([]);
+    expect(compacting(lines)).toHaveLength(1);
+    expect(lines.error).toEqual([]);
+    expect(scrubPending(keyed.db)).toBe(false);
+    expect(await statusPending(keyed.app)).toBe(false);
+    await stop(keyed);
+    expect(foundOnDisk(needles)).toEqual([]);
+
+    const again = await start(key, (b) => (lines = logsOf(b)));
+    expect(compacting(lines)).toEqual([]);
+    expect(scrubPending(again.db)).toBe(false);
+    await stop(again);
+  });
+
+  it("the marker is set with the first data key, in one transaction, and not by a later start", async () => {
+    const db = createDb(":memory:");
+    dbs.push(db);
+    migrate(db);
+    const key = masterKey();
+    initSealing(db, { F0_MASTER_KEY: key }, new Date());
+    expect(scrubPending(db)).toBe(true);
+    expect(scrubIfPending(db, { info: () => {}, error: () => {} })).toBe("done");
+    initSealing(db, { F0_MASTER_KEY: key }, new Date());
+    expect(scrubPending(db)).toBe(false);
+
+    // A marker that cannot be written leaves no data key behind either.
+    const broken = createDb(":memory:");
+    dbs.push(broken);
+    migrate(broken);
+    broken.run(sql`DROP TABLE pipeline_state`);
+    expect(() => initSealing(broken, { F0_MASTER_KEY: key }, new Date())).toThrow();
+    expect(broken.all(sql`SELECT id FROM data_keys`)).toEqual([]);
+  });
+
   it("a failed scrub keeps the marker, logs one error, and the server still starts; the next start retries", async () => {
     const plain = await start();
     await createSecrets(plain.app);
@@ -981,6 +1052,8 @@ describe("the scrub after sealing", () => {
     dbs.push(db);
     migrate(db);
     const sealer = initSealing(db, { F0_MASTER_KEY: masterKey() }, new Date());
+    // The first data key owes one scrub of its own; done, nothing is owed.
+    expect(scrubIfPending(db, { info: () => {}, error: () => {} })).toBe("done");
     await sealAllPlaintext(db, sealer, SEALED_COLUMNS, new Date(), () => {});
     expect(scrubPending(db)).toBe(false); // nothing sealed, nothing owed
     db.insert(releaseKeys).values({ id: "rkey_a", label: "a", publicKey: "x", privateKey: "plain", createdAt: new Date().toISOString() }).run();

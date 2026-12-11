@@ -9,7 +9,7 @@ import type { SecretsAtRest } from "@f0/deception-shared";
 import { recordAudit, SYSTEM_ACTOR } from "./audit.js";
 import { StartupError } from "./auth.js";
 import type { Db } from "./db/index.js";
-import { dataKeys } from "./db/schema.js";
+import { dataKeys, pipelineState } from "./db/schema.js";
 import { newId } from "./ids.js";
 
 /**
@@ -33,6 +33,17 @@ import { newId } from "./ids.js";
  */
 
 export const SEALED_PREFIX = "f0enc:v1:";
+
+/**
+ * `pipeline_state` key set while plaintext that must not stay on disk may
+ * still be in the database file: what an earlier version stored and then
+ * deleted or replaced (it wrote without secure_delete), or the plaintext a
+ * sealing pass has just replaced. Only a VACUUM removes it. Set with the
+ * first data key (initSealing), by a sealing batch and by the vault's
+ * backfill (markScrubPending in sealed-columns.ts); cleared once
+ * scrubIfPending there has compacted the file.
+ */
+export const SCRUB_PENDING_KEY = "sealing:scrub_pending";
 
 export class SealError extends Error {
   constructor(message: string) {
@@ -209,7 +220,11 @@ function encryptedSealer(keys: ReadonlyMap<string, Buffer>, newestId: string): S
 /**
  * Apply the start-up rules (spec §4.4) and return the sealer the API uses.
  *
- * 1. A master key and no data key: create one.
+ * 1. A master key and no data key: create one, and in the same transaction
+ *    set SCRUB_PENDING_KEY. This is the first start with a master key, and
+ *    whatever the database held before was written in plaintext: values
+ *    that were deleted since are in no row for rule 2 to seal, yet may
+ *    still be in the file. The marker makes the start compact it once.
  * 3. Data keys and no master key, or a master key (and old key) that does
  *    not unwrap every one of them: StartupError, before any row is written.
  * 4. No master key and no data keys: plaintext mode, and one
@@ -238,7 +253,11 @@ export function initSealing(db: Db, env: NodeJS.ProcessEnv, now: Date): Sealer {
   if (rows.length === 0) {
     const id = newId("dk");
     const dataKey = randomBytes(KEY_BYTES);
-    db.insert(dataKeys).values({ id, wrapped: wrapDataKey(current, id, dataKey), createdAt: now.toISOString() }).run();
+    const at = now.toISOString();
+    db.transaction((tx) => {
+      tx.insert(dataKeys).values({ id, wrapped: wrapDataKey(current, id, dataKey), createdAt: at }).run();
+      tx.insert(pipelineState).values({ key: SCRUB_PENDING_KEY, value: true, updatedAt: at }).onConflictDoNothing().run();
+    });
     return encryptedSealer(new Map([[id, dataKey]]), id);
   }
 
