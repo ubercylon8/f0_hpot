@@ -505,6 +505,27 @@ describe("reveal", () => {
     expect(res.json()).toEqual({ error: "expired" });
   });
 
+  it("an invalid captured entry hides nothing: valid entries and stored values still count", async () => {
+    const b = await start();
+    const hc = hashcatLine();
+    const { id, pw } = await sshLogin(b, newPw(), { hashcat: hc });
+    client(b.db).prepare("DELETE FROM incident_secrets WHERE incident_id = ? AND name = 'hashcat'").run(id);
+    const setCaptured = (captured: unknown) => {
+      const row = client(b.db).prepare("SELECT event FROM incidents WHERE id = ?").get(id) as { event: string };
+      client(b.db).prepare("UPDATE incidents SET event = ? WHERE id = ?").run(JSON.stringify({ ...JSON.parse(row.event), captured }), id);
+    };
+    // One valid live entry, one valid expired entry, one invalid entry.
+    setCaptured([{ name: "password", length: pw.length }, { name: "hashcat", length: hc.length, expired: true }, { name: 1 }]);
+    let res = await reveal(b.app, id);
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ secrets: { password: pw }, expired: ["hashcat"] });
+    // A list with no valid entry at all: the stored value is still the truth.
+    setCaptured("not a list");
+    res = await reveal(b.app, id);
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ secrets: { password: pw } });
+  });
+
   it("an empty captured password reveals as the empty string", async () => {
     const b = await start();
     const { id } = await sshLogin(b, "");

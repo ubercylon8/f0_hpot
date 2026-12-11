@@ -263,11 +263,17 @@ export class RetentionSweep {
 
 /** One batch of incidents received before `before` with no alert still being delivered. */
 function incidentsBatch(tx: DbOrTx, before: string): number {
+  // Driven from the incident: its alerts by alerts_incident_idx, their
+  // deliveries by alert_deliveries_alert_idx. The unary + keeps the planner
+  // off the status indexes, which would walk every pending or sending
+  // delivery for each candidate incident.
   const inDelivery = tx
     .select({ one: sql`1` })
     .from(alerts)
     .innerJoin(alertDeliveries, eq(alertDeliveries.alertId, alerts.id))
-    .where(and(eq(alerts.incidentId, incidents.id), inArray(alertDeliveries.status, ["pending", "sending"])));
+    .where(
+      and(eq(alerts.incidentId, incidents.id), inArray(sql`+${alertDeliveries.status}`, ["pending", "sending"])),
+    );
   const ids = tx
     .select({ id: incidents.id })
     .from(incidents)
@@ -284,11 +290,13 @@ function incidentsBatch(tx: DbOrTx, before: string): number {
 }
 
 function auditBatch(tx: DbOrTx, before: string): number {
+  // Oldest first, in the order of audit_log_at_idx, so the batch is read
+  // from that index instead of a scan of the whole table.
   const batch = tx
     .select({ id: auditLog.id })
     .from(auditLog)
     .where(lt(auditLog.at, before))
-    .orderBy(asc(auditLog.id))
+    .orderBy(asc(auditLog.at), asc(auditLog.id))
     .limit(RETENTION_BATCH);
   return tx.delete(auditLog).where(inArray(auditLog.id, batch)).run().changes;
 }

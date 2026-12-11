@@ -7,7 +7,7 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type Database from "better-sqlite3";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { retentionStatusSchema, roleSchema, type CapturedEntry } from "@f0/deception-shared";
 import { StartupError } from "./auth.js";
 import type { Db } from "./db/index.js";
@@ -434,6 +434,64 @@ describe("run", () => {
     expect(count(b, "alert_deliveries")).toBe(1);
     expect(count(b, "incident_secrets")).toBe(0);
     expect(logged.error).toEqual([]);
+  });
+
+  it("waits for an incident whose only delivery is sending, and for one whose only delivery is pending", async () => {
+    const b = await start();
+    const tok = insertToken(b);
+    const channel = insertChannel(b);
+    const old = NOW - 8 * DAY;
+    const sendingOnly = insertIncident(b, tok, { receivedAt: old });
+    const sending = insertDelivery(b, insertAlert(b, sendingOnly), channel, "sending");
+    const pendingOnly = insertIncident(b, tok, { receivedAt: old });
+    const pending = insertDelivery(b, insertAlert(b, pendingOnly), channel, "pending");
+    const settled = insertIncident(b, tok, { receivedAt: old });
+    insertDelivery(b, insertAlert(b, settled), channel, "sent");
+
+    const sweep = sweepOf(b, { incidentDays: 7 });
+    expect(sweep.run(NOW).incidents).toBe(1);
+    expect(ids(b, "incidents")).toEqual([sendingOnly, pendingOnly].sort());
+    client(b.db).prepare("UPDATE alert_deliveries SET status = 'sent' WHERE id IN (?, ?)").run(sending, pending);
+    expect(sweep.run(NOW).incidents).toBe(2);
+    expect(count(b, "incidents")).toBe(0);
+  });
+
+  it("reads through indexes: deliveries by alert_id for the cascade and the in-delivery check, audit rows by at", async () => {
+    const b = await start();
+    const tok = insertToken(b);
+    const channel = insertChannel(b);
+    const id = insertIncident(b, tok, { receivedAt: NOW - 8 * DAY });
+    insertDelivery(b, insertAlert(b, id), channel, "sent");
+    insertAudit(b, NOW - 400 * DAY);
+    // Every statement the sweep prepares, then the plan SQLite gives each.
+    const c = client(b.db);
+    const statements: string[] = [];
+    const prepare = c.prepare.bind(c);
+    vi.spyOn(c, "prepare").mockImplementation(((source: string) => {
+      statements.push(source);
+      return prepare(source);
+    }) as typeof c.prepare);
+    expect(sweepOf(b, { incidentDays: 7 }).run(NOW)).toMatchObject({ incidents: 1, audit: 1 });
+    vi.restoreAllMocks();
+    const plan = (source: string) =>
+      (c.prepare(`EXPLAIN QUERY PLAN ${source}`).all(...Array<string>((source.match(/\?/g) ?? []).length).fill("x")) as {
+        detail: string;
+      }[]).map((r) => r.detail);
+    const planOf = (pattern: RegExp) => {
+      const source = statements.find((st) => pattern.test(st));
+      expect(source, String(pattern)).toBeDefined();
+      return plan(source ?? "");
+    };
+    const viaAlertId = /^SEARCH alert_deliveries USING (COVERING )?INDEX alert_deliveries_alert_idx \(alert_id=\?\)$/;
+
+    // The in-delivery check (NOT EXISTS) and the alert delete's cascade to deliveries.
+    for (const steps of [planOf(/not exists/i), planOf(/^delete from "alerts"/i)]) {
+      expect(steps.some((d) => viaAlertId.test(d)), steps.join(" | ")).toBe(true);
+      expect(steps.filter((d) => /alert_deliveries/.test(d) && !viaAlertId.test(d)), steps.join(" | ")).toEqual([]);
+    }
+    const audit = planOf(/^delete from "audit_log"/i);
+    expect(audit.some((d) => /USING (COVERING )?INDEX audit_log_at_idx/.test(d)), audit.join(" | ")).toBe(true);
+    expect(audit.filter((d) => /^SCAN audit_log/.test(d))).toEqual([]);
   });
 
   it("a failing kind does not stop the others, and is logged once by kind and error class", async () => {

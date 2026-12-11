@@ -179,6 +179,7 @@ export const alertDeliveries = sqliteTable(
     index("alert_deliveries_channel_idx").on(t.channelId, t.createdAt),
     index("alert_deliveries_queue_idx").on(t.channelId, t.status, t.createdAt, t.id),
     index("alert_deliveries_expiry_idx").on(t.status, t.expiresAt),
+    index("alert_deliveries_alert_idx").on(t.alertId),
   ],
 );
 

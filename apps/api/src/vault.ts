@@ -137,7 +137,10 @@ export class UnreadableSecretError extends SealError {
 /**
  * An incident's captured values by name, and the names of entries whose
  * value the retention sweep deleted (`expired: true`, the only thing that
- * says a value expired). A value the backfill has not yet moved is taken
+ * says a value expired). Every stored value is returned, whatever the
+ * event's `captured` list says: the vault row is the truth, the list a
+ * description of it, read entry by entry (an invalid entry is ignored, the
+ * valid ones still count). A value the backfill has not yet moved is taken
  * from the event itself; an entry of length 0 that is not expired is the
  * empty string (an attempt with an empty password). An entry with no value
  * that is neither is left out: nothing says it was ever stored.
@@ -156,13 +159,25 @@ export function revealSecrets(
   | { status: "not_found" | "nothing_captured" | "expired" } {
   const row = db.select({ event: incidents.event }).from(incidents).where(eq(incidents.id, incidentId)).get();
   if (!row) return { status: "not_found" };
-  if (!isPlainObject(row.event)) return { status: "nothing_captured" };
-  const { event, secrets: notYetMoved } = splitCaptured(row.event);
-  const listed = capturedListSchema.safeParse(event["captured"]);
-  const entries = listed.success ? listed.data : [];
-  if (entries.length === 0) return { status: "nothing_captured" };
+  const entries = new Map<string, CapturedEntry>();
+  let notYetMoved: Secret[] = [];
+  if (isPlainObject(row.event)) {
+    const { captured, ...rest } = row.event;
+    if (Array.isArray(captured)) {
+      for (const item of captured) {
+        const entry = capturedEntrySchema.safeParse(item);
+        if (entry.success) entries.set(entry.data.name, entry.data);
+      }
+    }
+    // Without the stored list, splitCaptured describes only what it splits
+    // now; that description wins, as it does when splitCaptured merges.
+    const split = splitCaptured(rest);
+    notYetMoved = split.secrets;
+    const fresh = capturedListSchema.safeParse(split.event["captured"]);
+    if (fresh.success) for (const entry of fresh.data) entries.set(entry.name, entry);
+  }
 
-  // A Map, not an object: an entry's name may be any string ("__proto__").
+  // Maps, not objects: an entry's name may be any string ("__proto__").
   const out = new Map<string, string>();
   for (const { name, value } of notYetMoved) out.set(name, value);
   const stored = db
@@ -183,10 +198,10 @@ export function revealSecrets(
       throw err;
     }
   }
-  for (const e of entries) {
+  for (const e of entries.values()) {
     if (e.length === 0 && e.expired !== true && !out.has(e.name)) out.set(e.name, "");
   }
-  const expired = entries.filter((e) => e.expired === true && !out.has(e.name)).map((e) => e.name);
+  const expired = [...entries.values()].filter((e) => e.expired === true && !out.has(e.name)).map((e) => e.name);
   if (out.size === 0) return { status: expired.length > 0 ? "expired" : "nothing_captured" };
   return { status: "ok", secrets: Object.fromEntries(out), expired };
 }

@@ -363,6 +363,10 @@ export function migrate(db: Db): void {
   // The retention sweep (retention.ts) and the incident detail route find an
   // incident's alerts by it.
   client.exec("CREATE INDEX IF NOT EXISTS alerts_incident_idx ON alerts (incident_id)");
+  // Deleting an alert cascades to its deliveries through it, and the
+  // retention sweep's "still being delivered" check joins on it; without it
+  // each lookup scans alert_deliveries.
+  client.exec("CREATE INDEX IF NOT EXISTS alert_deliveries_alert_idx ON alert_deliveries (alert_id)");
 }
 
 /** Adds the column unless it exists; returns whether it added it. */
