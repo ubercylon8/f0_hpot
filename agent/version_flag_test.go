@@ -67,15 +67,19 @@ func TestUpdateKeyFingerprintRejectsUndecodableKeys(t *testing.T) {
 // runs that same script, so the workflow and the test cannot drift.
 func TestReleaseTagCheck(t *testing.T) {
 	cases := map[string]bool{
-		"v1.2.3":      true,
-		"v1":          true,
-		"v1.2.3.4":    true,
-		"1.2.3":       false,
-		"v1.2.3-rc1":  false,
-		"v1.2.3.4.5":  false,
-		"vx":          false,
-		"":            false,
-		"v1.2.3\nfoo": false,
+		"v1.2.3":        true,
+		"v1":            true,
+		"v1.2.3.4":      true,
+		"1.2.3":         false,
+		"v1.2.3-rc1":    false,
+		"v1.2.3.4.5":    false,
+		"vx":            false,
+		"":              false,
+		"v1.2.3\nfoo":   false,
+		"v1234567890":   false,
+		"v1.1234567890": false,
+		"v123456789":    true,
+		"v01.002":       true,
 	}
 	for tag, ok := range cases {
 		err := exec.Command("bash", "./check_release_tag.sh", tag).Run()

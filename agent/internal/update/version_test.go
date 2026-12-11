@@ -3,7 +3,11 @@
 
 package update
 
-import "testing"
+import (
+	"os/exec"
+	"strings"
+	"testing"
+)
 
 func TestNewerThan(t *testing.T) {
 	cases := []struct {
@@ -60,5 +64,25 @@ func TestNewerThanTakesOneLowercaseV(t *testing.T) {
 	// Nine digits is the most a part may have.
 	if got, err := newerThan("999999999", "1"); err != nil || !got {
 		t.Errorf("newerThan(\"999999999\", \"1\") = %v, %v; want true, nil", got, err)
+	}
+}
+
+// The release workflow refuses any tag check_release_tag.sh refuses. That
+// script must accept exactly the versions parseVersion accepts with a leading
+// "v" (a bare "1.2.3" parses, but a release tag always carries the "v").
+func TestReleaseTagCheckMatchesParseVersion(t *testing.T) {
+	tags := []string{
+		"v1", "v1.2", "v1.2.3", "v1.2.3.4", "v1.2.3.4.5", "v01.002", "v123456789",
+		"v1234567890", "v1.1234567890", "v1.", "v.1", "v1..2", "v", "", "vx", "v1.x",
+		"v1.2.3-rc1", "v1.2.3+b", "vv1.2", "v-1", "v 1", "v1.2.3\n", "v1.2.3\nfoo",
+		"1.2.3", "V1.2.3",
+	}
+	for _, tag := range tags {
+		_, err := parseVersion(tag)
+		want := err == nil && strings.HasPrefix(tag, "v")
+		got := exec.Command("bash", "../../check_release_tag.sh", tag).Run() == nil
+		if got != want {
+			t.Errorf("tag %q: check_release_tag.sh accepts=%v, parseVersion with v accepts=%v", tag, got, want)
+		}
 	}
 }
