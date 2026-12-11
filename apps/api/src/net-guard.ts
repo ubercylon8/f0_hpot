@@ -28,6 +28,11 @@ export type CloneRefusal = "private_address" | "too_many_redirects" | "bad_schem
  * A fetch the guard would not make. `bad_scheme` also covers a URL that is
  * not one at all, one with user information, port 0, and a redirect from
  * `https:` to `http:`.
+ *
+ * Trade-off, accepted: the reasons are told to the caller (clone route,
+ * `tokens:write`), so `unresolvable` versus `private_address` reveals
+ * whether an internal name exists and resolves to a private address. No
+ * address is ever revealed.
  */
 export class CloneRefusedError extends Error {
   constructor(public readonly reason: CloneRefusal) {
@@ -72,10 +77,11 @@ function ipv6Groups(s: string): number[] | null {
  * Loopback, "this network" (first octet 0, which holds the unspecified
  * address), the three private ranges, link-local (first two octets 169 and
  * 254, which holds the cloud metadata address), carrier-grade NAT (first
- * octet 100, second 64 to 127), and multicast and everything above it
- * (first octet 224 or more).
+ * octet 100, second 64 to 127), the IETF protocol-assignments block (first
+ * three octets 192, 0, 0), benchmarking (first octet 198, second 18 or 19),
+ * and multicast and everything above it (first octet 224 or more).
  */
-function ipv4Blocked([a = 0, b = 0]: number[]): boolean {
+function ipv4Blocked([a = 0, b = 0, c = 0]: number[]): boolean {
   return (
     a === 0 ||
     a === 10 ||
@@ -84,6 +90,8 @@ function ipv4Blocked([a = 0, b = 0]: number[]): boolean {
     (a === 172 && b >= 16 && b <= 31) ||
     (a === 192 && b === 168) ||
     (a === 100 && b >= 64 && b <= 127) ||
+    (a === 192 && b === 0 && c === 0) ||
+    (a === 198 && (b === 18 || b === 19)) ||
     a >= 224
   );
 }
@@ -105,6 +113,14 @@ function ipv6Blocked(g: number[]): boolean {
   if (g0 === 0x64 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
     return ipv4Blocked(embedded(g6, g7));
   }
+  // NAT64 local-use prefix 64:ff9b:1::/48 (RFC 8215): only local
+  // translators use it, so it is never a public address, whatever it embeds.
+  if (g0 === 0x64 && g1 === 0xff9b && g2 === 1) return true;
+  // Not recognised, by design: a NAT64 prefix the network operator chose
+  // (any /32 to /96 of their own) looks like any public address and cannot
+  // be told apart; and Teredo (2001::/32), which is left allowed because it
+  // reaches nothing without a Teredo relay on the path, and the API host is
+  // not expected to have one.
   // 6to4 (2002::/16): the IPv4 address is the next 32 bits.
   if (g0 === 0x2002) return ipv4Blocked(embedded(g1, g2));
   return (

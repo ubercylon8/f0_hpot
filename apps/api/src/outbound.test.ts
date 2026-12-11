@@ -2,14 +2,19 @@
  * Copyright 2026 The f0_hpot Authors
  * SPDX-License-Identifier: Apache-2.0
  */
+import { execFileSync } from "node:child_process";
 import { createHmac, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import { createServer, type IncomingHttpHeaders, type Server } from "node:http";
+import { createServer as createHttpsServer } from "node:https";
 import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import { buildServer } from "./server.js";
 import { alertChannels, alertDeliveries, alerts, auditLog } from "./db/schema.js";
+import { REPLY_WITHHELD, scrubbedReply } from "./alerts/http.js";
 import { enqueueAlert } from "./alerts/outbox.js";
 import { failureClass, SendError, type AlertPayload } from "./alerts/types.js";
 import { webhookSender } from "./alerts/webhook.js";
@@ -58,6 +63,30 @@ async function receiver(answer: (req: Request) => { status: number; body?: strin
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   const port = (server.address() as AddressInfo).port;
   return { seen, port, url: `http://127.0.0.1:${port}` };
+}
+
+/** A local HTTPS server with a self-signed certificate: every fetch to it is a TLS failure. */
+async function selfSignedServer(): Promise<number> {
+  const dir = fs.mkdtempSync(join(tmpdir(), "f0-outbound-"));
+  try {
+    execFileSync(
+      "openssl",
+      [
+        "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+        "-keyout", join(dir, "k.pem"), "-out", join(dir, "c.pem"), "-days", "2", "-subj", "/CN=self.test",
+      ],
+      { stdio: "ignore" },
+    );
+    const server = createHttpsServer(
+      { key: fs.readFileSync(join(dir, "k.pem")), cert: fs.readFileSync(join(dir, "c.pem")) },
+      (_req, res) => res.writeHead(200).end("{}"),
+    );
+    servers.push(server as unknown as Server);
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    return (server.address() as AddressInfo).port;
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 /** A port nothing listens on. */
@@ -428,8 +457,15 @@ describe("no channel URL in any error", () => {
     return out;
   }
 
-  it("neither an unparsable URL nor one that fails to connect reaches errors, alerts, responses or logs", async () => {
+  it("no failure puts the channel URL in errors, alerts, responses, the audit log or logs", async () => {
     const dead = await closedPort();
+    const tlsPort = await selfSignedServer();
+    const redirecting = await receiver(() => ({
+      status: 302,
+      headers: { location: `http://elsewhere.test/${MARKER}?k=${QMARKER}` },
+    }));
+    // Echoes the request line and body in a 500, as some proxies do.
+    const echoing = await receiver((req) => ({ status: 500, body: `bad request to ${req.url}: ${req.body}` }));
     const observer = await receiver(() => ({ status: 200 }));
     const logs = captureLogs();
     const s = await setup();
@@ -452,7 +488,12 @@ describe("no channel URL in any error", () => {
           s.db.update(alertChannels).set({ config: { url } }).where(eq(alertChannels.id, id)).run();
           ids.push(id);
         }
+        // Valid URLs, created through the API (and so through its audit log).
+        ids.push(await s.channel(kind, { url: `https://127.0.0.1:${tlsPort}/${MARKER}?k=${QMARKER}` }, `${kind}-tls`));
+        ids.push(await s.channel(kind, { url: `${redirecting.url}/in` }, `${kind}-redirect`));
       }
+      const echoId = await s.channel("elasticsearch", { url: `${echoing.url}/${MARKER}?k=${QMARKER}` }, "es-echo");
+      ids.push(echoId);
       s.enqueue(ids);
       await s.tickAfter(0);
       await s.tickAfter(STEP);
@@ -470,6 +511,11 @@ describe("no channel URL in any error", () => {
       expect(errors.filter((e) => e !== null).length).toBeGreaterThanOrEqual(ids.length);
       expect(errors.join("\n")).toMatch(/url is not a valid http\(s\) url/);
       expect(errors.join("\n")).toMatch(/request failed: connection refused/);
+      expect(errors.join("\n")).toMatch(/request failed: TLS error/);
+      expect(errors.join("\n")).toMatch(/refused redirect \(HTTP 302\)/);
+      // The echo is quoted, without the URL's parts.
+      expect(errors.join("\n")).toMatch(/elasticsearch responded 500: bad request to \[url\]/);
+      expect(echoing.seen.length).toBeGreaterThanOrEqual(1);
       expect(tests.join("\n")).toMatch(/request failed: other \(ERR_INVALID_URL|request failed: other/);
       expect(s.systemAlerts().filter((a) => a.system?.code === "channel_failing")).toHaveLength(ids.length);
 
@@ -484,8 +530,11 @@ describe("no channel URL in any error", () => {
         systemAlerts: s.systemAlerts(),
         observer: observer.seen.map((r) => r.body),
         tests,
+        audit: s.db.select().from(auditLog).all(),
         logs,
       };
+      // The audit search is live: the channels created above are in it.
+      expect(places.audit.some((r) => r.action === "channel.create")).toBe(true);
       for (const [where, value] of Object.entries(places)) {
         const text = JSON.stringify(value);
         expect(text, where).not.toContain(MARKER);
@@ -513,5 +562,45 @@ describe("no channel URL in any error", () => {
     } finally {
       await s.app.close();
     }
+  });
+});
+
+describe("reply scrub", () => {
+  const base = "https://hooks.example.com";
+
+  it("removes a raw percent-encoded query value, and its decoded form", () => {
+    const url = `${base}/in?sig=ab%2Bcd%2Fef&mode=full`;
+    expect(scrubbedReply("bad sig ab%2Bcd%2Fef given", url)).toBe("bad sig [url] given");
+    expect(scrubbedReply("bad sig ab+cd/ef given", url)).toBe("bad sig [url] given");
+    // A query name is scrubbed too.
+    expect(scrubbedReply("unknown parameter MODE", url)).toBe("unknown parameter [url]");
+  });
+
+  it("removes a path segment echoed in another case", () => {
+    const url = `${base}/services/AbCdEfGhIjKlMnOp`;
+    expect(scrubbedReply("no hook ABCDEFGHIJKLMNOP", url)).toBe("no hook [url]");
+    expect(scrubbedReply("no hook abcdefghijklmnop", url)).toBe("no hook [url]");
+    expect(scrubbedReply("route /SERVICES/abcdefghijklmnop", url)).toBe("route [url]");
+  });
+
+  it("withholds a reply that echoes part of a segment", () => {
+    const url = `${base}/services/AbCdEfGhIjKlMnOp`;
+    expect(scrubbedReply("no hook starting abcdefghij…", url)).toBe(REPLY_WITHHELD);
+    expect(scrubbedReply("tail …ijklmnop", url)).toBe(REPLY_WITHHELD);
+    // So does a cut query value or password.
+    expect(scrubbedReply("sig=zyxwvutsrq…", `${base}/in?sig=zyxwvutsrqponmlk`)).toBe(REPLY_WITHHELD);
+    expect(scrubbedReply("user pw passw0rdlong…", "https://u:passw0rdlongvalue@hooks.example.com/")).toBe(REPLY_WITHHELD);
+  });
+
+  it("removes the user information and the host", () => {
+    const url = "https://Operator:hunter-two@es.example.com:9200";
+    expect(scrubbedReply("denied for operator at ES.EXAMPLE.COM", url)).toBe("denied for [url] at [url]");
+  });
+
+  it("leaves short segments and an ordinary reply alone, and keeps 200 characters", () => {
+    const url = `${base}/v1/en/api`;
+    const reply = "mapper_parsing_exception: failed to parse field [event.http.path] of type [keyword] in document";
+    expect(scrubbedReply(reply, url)).toBe(reply);
+    expect(scrubbedReply("x".repeat(500), url)).toHaveLength(200);
   });
 });

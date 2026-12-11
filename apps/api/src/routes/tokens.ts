@@ -816,6 +816,15 @@ type ClonePage =
 /**
  * Fetch a clone target through the SSRF guard (net-guard.ts). Loopback,
  * private and link-local targets are refused unless F0_CLONE_ALLOW_PRIVATE=1.
+ *
+ * Trade-offs, accepted (a caller needs `tokens:write`):
+ * - a refusal's reason is returned, so `unresolvable` versus
+ *   `private_address` tells whether an internal name exists and resolves
+ *   privately (never the address);
+ * - for a public target a failed fetch keeps the connection error's own
+ *   text (refused, timed out, TLS), so the route can probe the ports of
+ *   public hosts;
+ * - a clone is, by design, a way to read any public URL as the server sees it.
  */
 async function fetchClonePage(targetUrl: string): Promise<ClonePage> {
   try {

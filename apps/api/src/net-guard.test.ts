@@ -54,6 +54,18 @@ const BLOCKED = [
   // carrier-grade NAT, first and last
   "100.64.0.0",
   "100.127.255.255",
+  // IETF protocol assignments, first and last
+  "192.0.0.0",
+  "192.0.0.255",
+  // benchmarking, first and last
+  "198.18.0.0",
+  "198.19.255.255",
+  "::ffff:198.18.0.1",
+  // NAT64 local-use prefix, whatever it embeds
+  "64:ff9b:1::",
+  "64:ff9b:1::cb00:710a",
+  "64:ff9b:1:ffff:ffff:ffff:ffff:ffff",
+  "64:FF9B:1:0:0:0:c633:6407",
   // multicast and above
   "224.0.0.1",
   "239.255.255.250",
@@ -90,6 +102,17 @@ const ALLOWED = [
   "64:ff9b::cb00:710a",
   "2002:cb00:710a::1",
   "2002:c633:6407::",
+  // just outside the IETF protocol-assignments block
+  "191.255.255.255",
+  "192.0.1.0",
+  // just outside the benchmarking range
+  "198.17.255.255",
+  "198.20.0.0",
+  // just outside the NAT64 local-use prefix
+  "64:ff9b:0:ffff:ffff:ffff:ffff:ffff",
+  "64:ff9b:2::",
+  // Teredo: allowed (it needs a relay to reach anything)
+  "2001:0:cb00:710a:8000:63bf:3fff:fdd2",
 ];
 
 describe("isBlockedAddress", () => {
@@ -514,8 +537,11 @@ describe("website clone", () => {
       expect(tooMany.statusCode).toBe(400);
       expect(tooMany.json()).toEqual({ error: "clone_refused", reason: "too_many_redirects" });
 
-      const scheme = await create(app, "file:///etc/passwd");
-      expect([400]).toContain(scheme.statusCode);
+      for (const target of ["file:///etc/passwd", "ftp://example.com/", "http://user:pass@example.com/", `http://127.0.0.1:0/`]) {
+        const refused = await create(app, target);
+        expect(refused.statusCode, target).toBe(400);
+        expect(refused.json(), target).toEqual({ error: "clone_refused", reason: "bad_scheme" });
+      }
     } finally {
       await app.close();
     }

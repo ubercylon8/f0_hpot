@@ -117,6 +117,10 @@ export const alertChannels = sqliteTable("alert_channels", {
   // Set when failure_count reaches the failing threshold; cleared by a success.
   failingSince: text("failing_since"),
   lastSuccessAt: text("last_success_at"),
+  // The last failure's text, which may quote the receiver's reply: it may be
+  // returned by authenticated read routes (the channel routes and the
+  // incident detail route), but never quoted in an outbound message (system
+  // alert, digest, health text), which says last_error_class instead.
   lastError: text("last_error"),
   // failureClass of the last failure: what channel health and system alerts say.
   lastErrorClass: text("last_error_class"),
@@ -165,6 +169,7 @@ export const alertDeliveries = sqliteTable(
     blocking: integer("blocking").notNull().default(0),
     nextAttemptAt: text("next_attempt_at").notNull(),
     expiresAt: text("expires_at").notNull(),
+    // Same rule as alert_channels.last_error: read routes only, never an outbound message.
     lastError: text("last_error"),
     summaryDeliveryId: text("summary_delivery_id"),
     createdAt: text("created_at").notNull(),

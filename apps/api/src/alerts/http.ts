@@ -58,9 +58,25 @@ export async function discard(res: Response): Promise<void> {
 }
 
 /**
- * The first characters of a receiver's reply, for `last_error`, with every
- * part of the channel's URL path, query and user information that the reply
- * echoes replaced by `[url]`.
+ * Parts of the channel URL shorter than this are not scrubbed: a segment or
+ * name of one to three characters (`v1`, `api`, `en`) carries no secret
+ * worth the name and matches ordinary words, so removing it everywhere
+ * would shred the reply the operator needs to read.
+ */
+const MIN_SCRUB_CHARS = 4;
+/**
+ * A run of this many characters of a longer secret-bearing part, still found
+ * after scrubbing, is a partial echo: the reply is withheld. Shorter runs
+ * would match ordinary words too often, and give away at most seven
+ * characters of a part.
+ */
+const PARTIAL_ECHO_CHARS = 8;
+/** What `last_error` quotes instead of a reply that may still echo the URL. */
+export const REPLY_WITHHELD = "reply withheld";
+
+/**
+ * The first characters of a receiver's reply, for `last_error`, scrubbed of
+ * the channel URL (see `scrubbedReply`).
  */
 export async function quotedReply(res: Response, channelUrl: string): Promise<string> {
   let text: string;
@@ -69,37 +85,81 @@ export async function quotedReply(res: Response, channelUrl: string): Promise<st
   } catch {
     return "(reply unreadable)";
   }
-  return withoutUrlParts(text, channelUrl).slice(0, REPLY_QUOTE_CHARS);
+  return scrubbedReply(text, channelUrl);
 }
 
-/** `text` with the parts of `url` that may carry a secret replaced by `[url]`. */
-export function withoutUrlParts(text: string, url: string): string {
-  const parts = new Set<string>([url]);
+/** `raw`, and what it decodes to as a URL component and as a form value. */
+function decodings(raw: string): string[] {
+  const out = [raw];
+  for (const decode of [(x: string) => decodeURIComponent(x), (x: string) => decodeURIComponent(x.replace(/\+/g, " "))]) {
+    try {
+      out.push(decode(raw));
+    } catch {
+      // Not valid percent-encoding: the raw form stands alone.
+    }
+  }
+  return out;
+}
+
+/**
+ * The parts of a channel URL a reply must not quote. `secret` holds the
+ * parts that may carry a credential (every path segment, every query name
+ * and value, the user information), raw and decoded; `all` adds the whole
+ * URL and its larger pieces, and the host.
+ */
+function urlParts(url: string): { all: string[]; secret: string[] } {
+  const all = new Set<string>();
+  const secret = new Set<string>();
+  const add = (into: Set<string>[], raw: string) => {
+    for (const d of decodings(raw)) {
+      if (d.length < MIN_SCRUB_CHARS) continue;
+      for (const set of into) set.add(d);
+    }
+  };
+  const both = [all, secret];
+  add([all], url);
   try {
     const u = new URL(url);
-    const add = (p: string) => {
-      if (p.length >= 4) parts.add(p);
-    };
-    add(u.href);
-    add(`${u.pathname}${u.search}`);
-    add(u.pathname);
-    add(u.search);
-    add(u.search.slice(1));
-    add(u.username);
-    add(u.password);
-    for (const seg of u.pathname.split("/")) {
-      add(seg);
-      try {
-        add(decodeURIComponent(seg));
-      } catch {
-        // Not percent-encoded text.
+    for (const p of [u.href, u.host, u.hostname, `${u.pathname}${u.search}`, u.pathname, u.search, u.search.slice(1)]) {
+      add([all], p);
+    }
+    add(both, u.username);
+    add(both, u.password);
+    for (const seg of u.pathname.split("/")) add(both, seg);
+    for (const pair of `${u.search.slice(1)}&${u.hash.slice(1)}`.split("&")) {
+      add(both, pair);
+      const eq = pair.indexOf("=");
+      if (eq !== -1) {
+        add(both, pair.slice(0, eq));
+        add(both, pair.slice(eq + 1));
       }
     }
-    for (const [, v] of u.searchParams) add(v);
   } catch {
-    // Not a URL: only the text as configured is removed.
+    // Not a URL: every piece between separators is treated as secret.
+    for (const piece of url.split(/[/?&=#@:]/)) add(both, piece);
   }
-  let out = text;
-  for (const p of [...parts].sort((a, b) => b.length - a.length)) out = out.split(p).join("[url]");
-  return out;
+  return { all: [...all], secret: [...secret] };
+}
+
+/**
+ * The first characters of `text` for `last_error`. Every part of `url` the
+ * text echoes (raw or decoded, in any case) is replaced by `[url]`; if a
+ * secret-bearing part, or a run of PARTIAL_ECHO_CHARS of one, can still be
+ * found, the whole reply is withheld instead.
+ */
+export function scrubbedReply(text: string, url: string): string {
+  const { all, secret } = urlParts(url);
+  const escape = (p: string) => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const pattern =
+    all.length === 0 ? null : new RegExp([...all].sort((a, b) => b.length - a.length).map(escape).join("|"), "gi");
+  const quoted = (pattern ? text.replace(pattern, "[url]") : text).slice(0, REPLY_QUOTE_CHARS);
+  const haystack = quoted.toLowerCase();
+  for (const part of secret) {
+    const p = part.toLowerCase();
+    const run = Math.min(p.length, PARTIAL_ECHO_CHARS);
+    for (let i = 0; i + run <= p.length; i += 1) {
+      if (haystack.includes(p.slice(i, i + run))) return REPLY_WITHHELD;
+    }
+  }
+  return quoted;
 }
