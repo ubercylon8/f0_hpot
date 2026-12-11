@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"strings"
 	"time"
 
 	glssh "github.com/gliderlabs/ssh"
@@ -29,6 +30,7 @@ var (
 func (SSHSensor) Start(ctx context.Context, cfg map[string]interface{}, report Reporter) error {
 	port := intVal(cfg, "port", 2222)
 	tokenID := str(cfg, "token_id", "")
+	// The full identification line, as docs/AGENT-GUIDE.md documents it.
 	banner := str(cfg, "banner", "SSH-2.0-OpenSSH_9.6")
 
 	var lc net.ListenConfig
@@ -60,7 +62,21 @@ func guardSSH(ctx context.Context, sctx glssh.Context, fn func()) {
 	}
 }
 
-// serveSSH serves the honeypot on ln until ctx is cancelled.
+// sshProtocolPrefix starts every SSH-2 identification line. The SSH
+// library writes it itself before the server's version.
+const sshProtocolPrefix = "SSH-2.0-"
+
+// sshServerVersion is the part of the identification line after the
+// protocol prefix. `banner` may be the full line (the documented form,
+// e.g. "SSH-2.0-OpenSSH_9.6") or the software version alone; either way
+// exactly one prefix goes on the wire, as a real server sends it. A
+// doubled prefix would mark the sensor as a honeypot in one packet.
+func sshServerVersion(banner string) string {
+	return strings.TrimPrefix(banner, sshProtocolPrefix)
+}
+
+// serveSSH serves the honeypot on ln until ctx is cancelled. `banner` is
+// the identification line or its version part (sshServerVersion).
 func serveSSH(ctx context.Context, ln net.Listener, tokenID, banner string, report Reporter) error {
 	reporter := func(session glssh.Session) {
 		cmd := session.Command()
@@ -89,7 +105,7 @@ func serveSSH(ctx context.Context, ln net.Listener, tokenID, banner string, repo
 		Handler: func(session glssh.Session) {
 			guardSSH(ctx, session.Context(), func() { reporter(session) })
 		},
-		Version: banner,
+		Version: sshServerVersion(banner),
 		PasswordHandler: func(sctx glssh.Context, password string) bool {
 			accepted := false
 			guardSSH(ctx, sctx, func() {
