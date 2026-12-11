@@ -75,6 +75,86 @@ async function setup(env: Env, beforeReady?: (app: FastifyInstance) => void) {
   return built;
 }
 
+/** Routes declared in a way the access rules do not allow, each with why. */
+function weakDeclarations(routes: RouteInfo[]): string[] {
+  const out: string[] = [];
+  for (const r of routes) {
+    const name = `${r.method} ${r.url}`;
+    if (r.permission === undefined && r.scopes.length === 0) out.push(`${name}: no access declared`);
+    else if (r.method !== "GET" && r.method !== "HEAD" && r.permission === "read") {
+      out.push(`${name}: a write that asks for read alone`);
+    }
+  }
+  return out;
+}
+
+/** `METHOD path permission scopes` for every route but the HEADs (`-` for none). */
+const ACCESS_TABLE = [
+  "POST /api/v1/auth/login - open",
+  "POST /api/v1/auth/logout - open",
+  "GET /api/v1/auth/me read -",
+  "POST /api/v1/auth/keys keys:manage -",
+  "GET /api/v1/auth/keys read -",
+  "DELETE /api/v1/auth/keys/:id keys:manage -",
+  "POST /api/v1/tokens tokens:write -",
+  "GET /api/v1/tokens read -",
+  "GET /api/v1/tokens/:id read -",
+  "POST /api/v1/tokens/bulk tokens:write -",
+  "DELETE /api/v1/tokens/:id tokens:write -",
+  "PATCH /api/v1/tokens/:id/status tokens:write -",
+  "PATCH /api/v1/tokens/:id tokens:write -",
+  "POST /api/v1/tokens/:id/reclone tokens:write -",
+  "GET /api/v1/tokens/:id/files/:idx read -",
+  "POST /api/v1/tokens/:id/image tokens:write -",
+  "GET /api/v1/incidents read -",
+  "GET /api/v1/incidents/:id read -",
+  "POST /api/v1/incidents/:id/reveal credentials:reveal -",
+  "PATCH /api/v1/incidents/:id/notes incidents:triage -",
+  "PATCH /api/v1/incidents/:id/ack incidents:triage -",
+  "POST /api/v1/incidents/bulk-ack incidents:triage -",
+  "GET /api/v1/tokens/:id/internal-config - internal",
+  "GET /api/v1/tokens/:id/internal-page - internal",
+  "GET /api/v1/tokens/:id/internal-image - internal",
+  "GET /api/v1/tokens/:id/incidents read -",
+  "POST /api/v1/incidents tokens:write internal,agent",
+  "GET /api/v1/alert-channels read -",
+  "POST /api/v1/alert-channels channels:write -",
+  "DELETE /api/v1/alert-channels/:id channels:write -",
+  "PATCH /api/v1/alert-channels/:id channels:write -",
+  "POST /api/v1/alert-channels/:id/test channels:write -",
+  "POST /api/v1/internal/gateway-status - internal",
+  "GET /api/v1/alert-channels/:id/deliveries read -",
+  "POST /api/v1/alert-deliveries/:id/retry channels:write -",
+  "POST /api/v1/agent/enroll - open",
+  "POST /api/v1/agents/:id/reenroll agents:write -",
+  "POST /api/v1/agent/heartbeat - open",
+  "GET /api/v1/agent-bootstrap agents:write -",
+  "GET /api/v1/agents read -",
+  "PATCH /api/v1/agents/:id agents:write -",
+  "DELETE /api/v1/agents/:id agents:write -",
+  "PUT /api/v1/agents/:id/sensors agents:write -",
+  "POST /api/v1/agents/:id/deploy agents:write -",
+  "GET /api/v1/agents/:id/deployments read -",
+  "POST /api/v1/agent-releases/build releases:write -",
+  "GET /api/v1/agent-releases read -",
+  "GET /api/v1/agent-releases/:file read enrollment",
+  "DELETE /api/v1/agent-releases/:file releases:write -",
+  "POST /api/v1/release-keys releases:write -",
+  "GET /api/v1/release-keys read -",
+  "DELETE /api/v1/release-keys/:id releases:write -",
+  "POST /api/v1/agent-releases/sign releases:write -",
+  "POST /api/v1/codesign-certs releases:write -",
+  "GET /api/v1/codesign-certs read -",
+  "DELETE /api/v1/codesign-certs/:id releases:write -",
+  "POST /api/v1/agent-releases/codesign releases:write -",
+  "POST /api/v1/enrollment-tokens agents:write -",
+  "GET /api/v1/enrollment-tokens read -",
+  "DELETE /api/v1/enrollment-tokens/:id agents:write -",
+  "GET /api/v1/audit audit:read -",
+  "GET /api/v1/stats read -",
+  "GET /api/v1/status read -",
+];
+
 describe("route declarations", () => {
   it("every route is classified, and every write route names an audit action", async () => {
     const { routes } = await setup({ admin: true });
@@ -83,6 +163,38 @@ describe("route declarations", () => {
       expect(r.permission !== undefined || r.scopes.length > 0, `${r.method} ${r.url}`).toBe(true);
       if (r.permission && r.permission !== "read" && r.scopes.length === 0)
         expect(r.audit, `${r.method} ${r.url}`).toBeDefined();
+    }
+  });
+
+  it("no route is undeclared, and none that changes something asks for read alone", async () => {
+    const { routes } = await setup({ admin: true });
+    expect(weakDeclarations(routes)).toEqual([]);
+
+    // The check itself: it names a route registered either way.
+    const planted = await setup({ admin: true }, (a) => {
+      a.get("/api/v1/undeclared-test", async () => "x");
+      a.post("/api/v1/read-write-test", { config: { permission: "read" } }, async () => "x");
+      a.delete("/api/v1/read-delete-test", { config: { permission: "read", scope: "enrollment" } }, async () => "x");
+      a.put("/api/v1/scoped-write-test", { config: { scope: "internal" } }, async () => "x");
+    });
+    expect(weakDeclarations(planted.routes)).toEqual([
+      "GET /api/v1/undeclared-test: no access declared",
+      "HEAD /api/v1/undeclared-test: no access declared",
+      "POST /api/v1/read-write-test: a write that asks for read alone",
+      "DELETE /api/v1/read-delete-test: a write that asks for read alone",
+    ]);
+  });
+
+  it("the access table is exactly this one", async () => {
+    // Every route with what it asks for: method, path, permission, scopes.
+    // A route added, removed or re-declared fails here until this table
+    // says the same, so the table never changes without being read.
+    const { routes } = await setup({ admin: true });
+    const line = (r: RouteInfo) => `${r.method} ${r.url} ${r.permission ?? "-"} ${r.scopes.join(",") || "-"}`;
+    expect(routes.filter((r) => r.method !== "HEAD").map(line).sort()).toEqual([...ACCESS_TABLE].sort());
+    // Fastify adds a HEAD for each GET, declared as its GET is.
+    for (const head of routes.filter((r) => r.method === "HEAD")) {
+      expect(ACCESS_TABLE, line(head)).toContain(line({ ...head, method: "GET" }));
     }
   });
 
