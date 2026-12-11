@@ -18,6 +18,12 @@ interface GatewayState {
   /** Epoch ms the last report arrived. */
   receivedAt: number;
   silent: boolean;
+  /**
+   * The `gateway_silent` alert for the current outage went out. Absent in state
+   * stored before this field existed: read as `silent` (an announced outage is
+   * not announced again).
+   */
+  silentAlerted?: boolean;
   /** Dropped events not yet named in a raised `gateway_dropped` alert. */
   unreportedDropped?: number;
 }
@@ -36,6 +42,10 @@ export class GatewayMonitor {
     private readonly opts: { maxAgeHours: number; now?: () => number; onAlert?: () => void },
   ) {
     this.now = opts.now ?? Date.now;
+  }
+
+  private alerted(s: GatewayState): boolean {
+    return s.silentAlerted ?? s.silent;
   }
 
   private load(tx: Pick<Db, "select"> = this.db): GatewayState | null {
@@ -62,7 +72,7 @@ export class GatewayMonitor {
         if (id !== null) raised = true;
         return id !== null;
       };
-      if (prev?.silent) raise("gateway_recovered", "low", "Gateway is reporting again.");
+      if (prev?.silent && this.alerted(prev)) raise("gateway_recovered", "low", "Gateway is reporting again.");
 
       const grew = prev && prev.report.startedAt === r.startedAt ? r.dropped - prev.report.dropped : r.dropped;
       let unreported = prev?.unreportedDropped ?? 0;
@@ -71,19 +81,28 @@ export class GatewayMonitor {
         const n = unreported;
         if (raise("gateway_dropped", "high", `Gateway dropped ${n} event(s) it could not forward.`)) unreported = 0;
       }
-      this.store(tx, { report: r, receivedAt: now, silent: false, unreportedDropped: unreported }, nowDate.toISOString());
+      this.store(tx, { report: r, receivedAt: now, silent: false, silentAlerted: false, unreportedDropped: unreported }, nowDate.toISOString());
     });
     if (raised) this.opts.onAlert?.();
   }
 
+  /**
+   * Called every worker tick. A suppressed `gateway_silent` (hourly limit, or no
+   * channel to tell) is deferred, not dropped: it is retried on each check until
+   * it is raised. The stored state is read first so a retry that changes nothing
+   * opens no write transaction.
+   */
   check(now: number): void {
+    const seen = this.load();
+    if (!seen || now - seen.receivedAt <= GATEWAY_SILENT_MS) return;
+    if (seen.silent && this.alerted(seen)) return;
     let raised = false;
     this.db.transaction((tx) => {
       const prev = this.load(tx);
-      if (!prev || prev.silent || now - prev.receivedAt <= GATEWAY_SILENT_MS) return;
+      if (!prev || now - prev.receivedAt <= GATEWAY_SILENT_MS) return;
+      if (prev.silent && this.alerted(prev)) return;
       const nowDate = new Date(now);
       const secs = Math.floor((now - prev.receivedAt) / 1000);
-      this.store(tx, { ...prev, silent: true }, nowDate.toISOString());
       const id = raiseSystemAlert(
         tx,
         {
@@ -96,6 +115,10 @@ export class GatewayMonitor {
         this.opts.maxAgeHours,
       );
       raised = id !== null;
+      // Write only on a change: the first mark, or the alert going out.
+      if (!prev.silent || raised) {
+        this.store(tx, { ...prev, silent: true, silentAlerted: raised }, nowDate.toISOString());
+      }
     });
     if (raised) this.opts.onAlert?.();
   }

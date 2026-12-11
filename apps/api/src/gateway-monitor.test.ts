@@ -40,17 +40,20 @@ afterEach(async () => {
 });
 
 /** An open-mode server with one webhook channel and a monitor on its db. */
-async function setup() {
+async function setup(opts: { channel?: boolean } = {}) {
   for (const v of ENV) delete process.env[v];
   const { app, db } = buildServer({ dbPath: ":memory:" });
   await app.ready();
   cleanup.push(() => app.close());
-  const res = await app.inject({
-    method: "POST",
-    url: "/api/v1/alert-channels",
-    payload: { kind: "webhook", label: "A", config: { url: "https://a.example.invalid/h" } },
-  });
-  expect(res.statusCode).toBe(201);
+  const addChannel = async () => {
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/v1/alert-channels",
+      payload: { kind: "webhook", label: "A", config: { url: "https://a.example.invalid/h" } },
+    });
+    expect(res.statusCode).toBe(201);
+  };
+  if (opts.channel !== false) await addChannel();
   const clock = { t: T0 };
   const onAlert = vi.fn();
   const monitor = new GatewayMonitor(db, { maxAgeHours: 24, now: () => clock.t, onAlert });
@@ -62,7 +65,7 @@ async function setup() {
       .all()
       .map((a) => (a.payload as { system: { code: string; message: string }; severity: string }))
       .filter((p) => code === undefined || p.system.code === code);
-  return { app, db, monitor, clock, onAlert, systemAlerts };
+  return { app, db, monitor, clock, onAlert, systemAlerts, addChannel };
 }
 
 describe("GatewayMonitor", () => {
@@ -102,6 +105,51 @@ describe("GatewayMonitor", () => {
     s.clock.t = T0 + 170_000;
     s.monitor.report(rep());
     expect(s.systemAlerts("gateway_recovered")).toHaveLength(1);
+  });
+
+  it("raises gateway_silent again when an outage follows a recovery inside the hour", async () => {
+    const s = await setup();
+    const MIN = 60_000;
+    s.monitor.report(rep());
+    s.monitor.check(T0 + 121_000);
+    expect(s.systemAlerts("gateway_silent")).toHaveLength(1);
+    s.clock.t = T0 + 5 * MIN;
+    s.monitor.report(rep());
+    expect(s.systemAlerts("gateway_recovered")).toHaveLength(1);
+    // Dies for good; the hourly limit suppresses the alert, the state is silent.
+    s.monitor.check(T0 + 30 * MIN + 121_000);
+    expect(s.systemAlerts("gateway_silent")).toHaveLength(1);
+    expect(s.monitor.status().state).toBe("silent");
+    s.monitor.check(T0 + 63 * MIN);
+    expect(s.systemAlerts("gateway_silent")).toHaveLength(2);
+    s.monitor.check(T0 + 64 * MIN);
+    s.monitor.check(T0 + 200 * MIN);
+    expect(s.systemAlerts("gateway_silent")).toHaveLength(2);
+  });
+
+  it("announces an outage once a channel exists", async () => {
+    const s = await setup({ channel: false });
+    s.monitor.report(rep());
+    s.monitor.check(T0 + 130_000);
+    s.monitor.check(T0 + 140_000);
+    expect(s.systemAlerts()).toHaveLength(0);
+    await s.addChannel();
+    s.monitor.check(T0 + 150_000);
+    s.monitor.check(T0 + 160_000);
+    const a = s.systemAlerts("gateway_silent");
+    expect(a).toHaveLength(1);
+    expect(a[0]!.system.message).toBe("Gateway has not reported for 150 s. Tokens may be blind.");
+  });
+
+  it("does not announce a recovery from an outage nobody was told about", async () => {
+    const s = await setup({ channel: false });
+    s.monitor.report(rep());
+    s.monitor.check(T0 + 130_000);
+    await s.addChannel();
+    s.clock.t = T0 + 140_000;
+    s.monitor.report(rep());
+    expect(s.systemAlerts("gateway_recovered")).toHaveLength(0);
+    expect(s.monitor.status().state).toBe("ok");
   });
 
   it("raises gateway_dropped for newly dropped events only", async () => {
