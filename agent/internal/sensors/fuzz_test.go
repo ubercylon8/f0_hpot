@@ -229,7 +229,12 @@ func FuzzNTLMParse(f *testing.F) {
 				return
 			}
 			if auth, err := ParseAuthenticate(msg); err == nil {
-				_ = HashcatLine(auth)
+				// A line has exactly the five separators of its six fields
+				// and nothing that could end it early.
+				if line := HashcatLine(auth); line != "" &&
+					(strings.Count(line, ":") != 5 || strings.ContainsAny(line, "\r\n\x00\x7f")) {
+					t.Errorf("malformed hashcat line %q", line)
+				}
 			}
 		})
 	})
@@ -249,14 +254,16 @@ func FuzzDER(f *testing.F) {
 			rest := data
 			for steps := 1; ; steps++ {
 				if steps > len(data)+1 {
-					t.Fatalf("derRead ran %d times over %d bytes", steps, len(data))
+					t.Errorf("derRead ran %d times over %d bytes", steps, len(data))
+					return
 				}
 				_, content, next, ok := derRead(rest)
 				if !ok {
 					return
 				}
 				if len(content) > len(rest) || len(next) >= len(rest) {
-					t.Fatalf("derRead returned %d content and %d rest bytes from %d", len(content), len(next), len(rest))
+					t.Errorf("derRead returned %d content and %d rest bytes from %d", len(content), len(next), len(rest))
+					return
 				}
 				if len(next) == 0 {
 					return

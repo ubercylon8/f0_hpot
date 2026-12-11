@@ -8,12 +8,15 @@ package sensors
 // or accept; anything longer is refused rather than guessed at.
 
 // derTLV renders one DER element: a length under 0x80 in short form, up to
-// 0xff as 81 nn, longer as 82 hi lo. Content over 0xffff bytes is a
-// programming error; nothing here builds one.
+// 0xff as 81 nn, up to 0xffff as 82 hi lo. It returns nil for content over
+// 0xffff bytes rather than write a length that does not match it; Resolve
+// bounds every name a token carries, so nothing here builds one.
 func derTLV(tag byte, content []byte) []byte {
 	n := len(content)
 	var out []byte
 	switch {
+	case n > 0xffff:
+		return nil
 	case n < 0x80:
 		out = make([]byte, 0, 2+n)
 		out = append(out, tag, byte(n))

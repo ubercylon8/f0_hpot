@@ -234,3 +234,42 @@ func TestRDPCertificateCommonNameMatchesTheIdentity(t *testing.T) {
 		t.Error("certificate still carries the old constant")
 	}
 }
+
+// Configuration names are bounded before any of them reaches a 16-bit AV
+// pair length or a DER length: NetBIOS names to 15 characters, DNS names to
+// 253 and each DNS label to 63.
+func TestResolveCapsTheNamesItDerives(t *testing.T) {
+	long := strings.Repeat("a", 300)
+	for _, cfg := range []map[string]interface{}{
+		{"agent_hostname": long + ".example.test", "domain": strings.Repeat("b", 300)},
+		{"hostname": strings.Repeat("ü", 400), "domain": strings.Repeat("c.", 200) + strings.Repeat("d", 100)},
+		{"agent_hostname": strings.Repeat("h", 70), "domain": strings.Repeat("e", 1<<20)},
+	} {
+		id := Resolve(cfg, "smb")
+		for _, nb := range []string{id.NBDomain, id.NBComputer} {
+			if n := len([]rune(nb)); n == 0 || n > 15 {
+				t.Errorf("NetBIOS name of %d characters", n)
+			}
+		}
+		for _, dns := range []string{id.DNSDomain, id.DNSHostname} {
+			if len(dns) > 253 {
+				t.Errorf("DNS name of %d bytes", len(dns))
+			}
+			for _, label := range strings.Split(dns, ".") {
+				if len(label) > 63 {
+					t.Errorf("DNS label of %d bytes in %q", len(label), dns)
+				}
+			}
+		}
+		if id.DNSHostname == "" {
+			t.Error("empty DNS host name")
+		}
+		msg, _, err := BuildChallenge(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(spnegoChallenge(msg)) == 0 {
+			t.Error("the challenge did not fit a SPNEGO token")
+		}
+	}
+}

@@ -50,7 +50,7 @@ func TestHashcatLineCarriesTheServerChallenge(t *testing.T) {
 	auth := &ntlmAuth{
 		Username:     "svc_backup",
 		Domain:       "CORP",
-		NtlmResponse: bytes.Repeat([]byte{0xab}, 32),
+		NtlmResponse: bytes.Repeat([]byte{0xab}, 16+28),
 	}
 
 	// Regression: without threading, the line carries 16 zeros.
@@ -387,5 +387,204 @@ func TestTargetInfoNamesDifferForDomainAndComputer(t *testing.T) {
 	}
 	if !bytes.Contains(ti, utf16Encode("FS-WIN-02")) {
 		t.Error("target info is missing the NetBIOS computer name")
+	}
+}
+
+// avPairs decodes a TargetInfo list into its ids, in order, and values.
+func avPairs(t *testing.T, ti []byte) (ids []uint16, values map[uint16]string) {
+	t.Helper()
+	values = map[uint16]string{}
+	for len(ti) >= 4 {
+		id := binary.LittleEndian.Uint16(ti[0:2])
+		n := int(binary.LittleEndian.Uint16(ti[2:4]))
+		if 4+n > len(ti) {
+			t.Fatalf("AV pair %d of %d bytes runs past the list", id, n)
+		}
+		ids = append(ids, id)
+		values[id] = utf16ToString(ti[4 : 4+n])
+		ti = ti[4+n:]
+		if id == avEOL {
+			break
+		}
+	}
+	if len(ti) != 0 {
+		t.Fatalf("%d bytes after the EOL pair", len(ti))
+	}
+	return ids, values
+}
+
+func challengeTargetInfo(t *testing.T, id Identity) []byte {
+	t.Helper()
+	msg, _, err := BuildChallenge(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := int(binary.LittleEndian.Uint16(msg[40:42]))
+	off := int(binary.LittleEndian.Uint32(msg[44:48]))
+	if off+n > len(msg) {
+		t.Fatal("TargetInfo runs past the message")
+	}
+	return msg[off : off+n]
+}
+
+// The ids were wrong (MS-NLMP 2.2.2.1): the NetBIOS domain went out as 1,
+// which is the computer name, the computer as 3, the DNS computer name, and
+// the DNS host name as 6, which is MsvAvFlags and holds four bytes.
+func TestTargetInfoSendsTheRightAVPairIDs(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		cfg     map[string]interface{}
+		wantIDs []uint16
+	}{
+		{"domain", map[string]interface{}{"agent_hostname": "fs-win-02", "domain": "CORP"},
+			[]uint16{avNbDomainName, avNbComputerName, avDnsDomainName, avDnsComputerName, avEOL}},
+		{"workgroup", map[string]interface{}{"agent_hostname": "fs-win-02"},
+			[]uint16{avNbDomainName, avNbComputerName, avDnsComputerName, avEOL}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			id := Resolve(c.cfg, "smb")
+			ids, values := avPairs(t, challengeTargetInfo(t, id))
+			if !equalIDs(ids, c.wantIDs) {
+				t.Fatalf("ids %v, want %v", ids, c.wantIDs)
+			}
+			want := map[uint16]string{
+				avNbDomainName: id.NBDomain, avNbComputerName: id.NBComputer,
+				avDnsComputerName: id.DNSHostname, avEOL: "",
+			}
+			if id.DNSDomain != "" {
+				want[avDnsDomainName] = id.DNSDomain
+			}
+			for k, v := range want {
+				if values[k] != v {
+					t.Errorf("AV pair %d = %q, want %q", k, values[k], v)
+				}
+			}
+		})
+	}
+	if avNbComputerName != 1 || avNbDomainName != 2 || avDnsComputerName != 3 || avDnsDomainName != 4 {
+		t.Fatal("the AV pair id constants do not follow MS-NLMP")
+	}
+}
+
+func equalIDs(a, b []uint16) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// An AUTHENTICATE whose last field is empty puts its offset exactly at the
+// end of the message. That is valid, and the event was being dropped.
+func TestParseAuthenticateAcceptsAnEmptyFieldAtTheEnd(t *testing.T) {
+	msg := ntlmAuthenticateMessage("Domain", "User", "", nlmpLMv1, nlmpNTv1)
+	if off := int(binary.LittleEndian.Uint32(msg[48:52])); off != len(msg) {
+		t.Fatalf("premise: the host offset is %d, not the message length %d", off, len(msg))
+	}
+	auth, err := ParseAuthenticate(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if auth.Username != "User" || auth.Domain != "Domain" || auth.Host != "" {
+		t.Fatalf("parsed %q %q %q", auth.Username, auth.Domain, auth.Host)
+	}
+}
+
+// HashcatLine gives a line only for responses hashcat can use, and only for
+// names that cannot corrupt the line's colon-separated fields.
+func TestHashcatLineIsEmptyUnlessTheResponsesAreAHash(t *testing.T) {
+	v2 := append(append([]byte(nil), nlmpNTProofStr...), nlmpNTLMv2Temp()...)
+	for _, c := range []struct {
+		name         string
+		user, domain string
+		lm, nt       []byte
+		wantLine     bool
+	}{
+		{"ntlmv1", "User", "Domain", nlmpLMv1, nlmpNTv1, true},
+		{"ntlmv2", "User", "Domain", make([]byte, 24), v2, true},
+		{"ntlmv2 at its minimum", "User", "Domain", nil, make([]byte, 16+28), true},
+		{"ntlmv2 one byte short", "User", "Domain", nil, make([]byte, 16+27), false},
+		{"ntlmv1 without an LM response", "User", "Domain", nil, nlmpNTv1, false},
+		{"anonymous", "", "", nil, nil, false},
+		{"anonymous with a one-byte LM", "", "", []byte{0}, nil, false},
+		{"no responses", "User", "Domain", nil, nil, false},
+		{"colon and newline in the user", "a:b\nevil::D:00:11:22", "Domain", nlmpLMv1, nlmpNTv1, false},
+		{"colon in the domain", "User", "D:x", nlmpLMv1, nlmpNTv1, false},
+		{"control character in the user", "User\x01", "Domain", nlmpLMv1, nlmpNTv1, false},
+		{"DEL in the domain", "User", "Dom\x7fain", nil, v2, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			auth, err := ParseAuthenticate(ntlmAuthenticateMessage(c.domain, c.user, "WS", c.lm, c.nt))
+			if err != nil {
+				t.Fatal(err)
+			}
+			auth.Challenge = nlmpServerChallenge
+			if line := HashcatLine(auth); (line != "") != c.wantLine {
+				t.Fatalf("line %q, want one: %v", line, c.wantLine)
+			}
+		})
+	}
+}
+
+// A name of odd UTF-16 length decodes to nothing; a line keyed on it would
+// carry the wrong user and never crack.
+func TestHashcatLineIsEmptyForANameOfOddLength(t *testing.T) {
+	for _, field := range []int{28, 36} { // domain, user length fields
+		msg := ntlmAuthenticateMessage("Domain", "User", "WS", nlmpLMv1, nlmpNTv1)
+		n := binary.LittleEndian.Uint16(msg[field : field+2])
+		binary.LittleEndian.PutUint16(msg[field:field+2], n-1)
+		auth, err := ParseAuthenticate(msg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		auth.Challenge = nlmpServerChallenge
+		if line := HashcatLine(auth); line != "" {
+			t.Errorf("field at %d: got a line %q for an odd-length name", field, line)
+		}
+	}
+}
+
+// Without a usable line the attempt is still reported, user and domain
+// included, and the report has no hashcat field at all.
+func TestAnonymousAuthenticateIsReportedWithoutAHashcatField(t *testing.T) {
+	id := Resolve(map[string]interface{}{"agent_hostname": "h"}, "smb")
+	anon := ntlmAuthenticateMessage("", "", "WS01", nil, nil)
+	ext := smb1NegotiateRequest(smb1Flags2Unicode | smb1Flags2Status32 | smb1Flags2ExtSecurity | smb1Flags2LongNames)
+	smb2 := smb2NegotiateRequest()
+	for name, input := range map[string][]byte{
+		"smb1": concat(netbiosFrame(ext),
+			netbiosFrame(smb1SessionSetupExtended(spnegoNegTokenInit(ntlmNegotiateMessage()))),
+			netbiosFrame(smb1SessionSetupExtended(spnegoNegTokenResp(anon)))),
+		"smb2": concat(netbiosFrame(smb2),
+			netbiosFrame(smb2SessionSetupRequest(ntlmNegotiateMessage())),
+			netbiosFrame(smb2SessionSetupRequest(anon))),
+	} {
+		t.Run(name, func(t *testing.T) {
+			var triggers triggerLog
+			handleSMBConn(newScriptConn(input), "tok", id, triggers.report)
+			var found bool
+			for _, tr := range triggers.all() {
+				if tr.Detail["event"] != "ntlm_credentials" {
+					continue
+				}
+				found = true
+				if _, ok := tr.Detail["hashcat"]; ok {
+					t.Errorf("report carries hashcat %q", tr.Detail["hashcat"])
+				}
+				if _, ok := tr.Detail["username"]; !ok {
+					t.Error("report lost the username field")
+				}
+				if _, ok := tr.Detail["domain"]; !ok {
+					t.Error("report lost the domain field")
+				}
+			}
+			if !found {
+				t.Fatal("the attempt was not reported")
+			}
+		})
 	}
 }

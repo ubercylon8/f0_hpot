@@ -65,14 +65,13 @@ func handleRDPCredSSP(tlsConn net.Conn, tokenID string, id Identity, report Repo
 				Sensor:   "rdp",
 				TokenID:  tokenID,
 				Severity: "high",
-				Detail: map[string]interface{}{
+				Detail: withHashcat(map[string]interface{}{
 					"event":     "credssp_credentials",
 					"source_ip": remoteIP(tlsConn),
 					"username":  auth.Username,
 					"domain":    auth.Domain,
 					"host":      auth.Host,
-					"hashcat":   line,
-				},
+				}, line),
 				SeenAt: time.Now().UTC(),
 			})
 			return

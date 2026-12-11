@@ -252,14 +252,13 @@ func handleSMB1LegacySetup(t *smbTransport, buf []byte, challenge [8]byte, uid u
 		Sensor:   "smb",
 		TokenID:  tokenID,
 		Severity: "high",
-		Detail: map[string]interface{}{
+		Detail: withHashcat(map[string]interface{}{
 			"event":     "legacy_credentials",
 			"protocol":  "SMB1-legacy",
 			"source_ip": remoteIP(t.conn),
 			"username":  account,
 			"domain":    domain,
-			"hashcat":   line,
-		},
+		}, line),
 		SeenAt: time.Now().UTC(),
 	})
 	_ = t.writeMsg(buildSMB1SessionSetupReply(buf, statusLogonFailure, uid, nil, id))
@@ -334,15 +333,14 @@ func handleSMB1(t *smbTransport, firstMsg []byte, tokenID string, id Identity, r
 				Sensor:   "smb",
 				TokenID:  tokenID,
 				Severity: "high",
-				Detail: map[string]interface{}{
+				Detail: withHashcat(map[string]interface{}{
 					"event":     "ntlm_credentials",
 					"protocol":  "SMB1",
 					"source_ip": remoteIP(t.conn),
 					"username":  auth.Username,
 					"domain":    auth.Domain,
 					"host":      auth.Host,
-					"hashcat":   line,
-				},
+				}, line),
 				SeenAt: time.Now().UTC(),
 			})
 			_ = t.writeMsg(buildSMB1SessionSetupReply(buf, statusLogonFailure, uid, nil, id))

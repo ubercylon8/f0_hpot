@@ -206,3 +206,15 @@ func TestSMB1ChallengeReplyCarriesTheWholeSPNEGOToken(t *testing.T) {
 func isChallengeMessage(msg []byte) bool {
 	return len(msg) >= 12 && bytes.Equal(msg[:8], ntlmMagic) && binary.LittleEndian.Uint32(msg[8:12]) == ntlmTypeChallenge
 }
+
+// derTLV holds lengths up to 0xffff; past that it refuses, without a
+// panic, rather than write a length that does not match its content.
+func TestDERTLVRefusesContentOver0xffff(t *testing.T) {
+	if got := derTLV(0x04, make([]byte, 0x10000)); got != nil {
+		t.Fatalf("got %d bytes for 0x10000 bytes of content", len(got))
+	}
+	enc := derTLV(0x04, make([]byte, 0xffff))
+	if _, content, rest, ok := derRead(enc); !ok || len(content) != 0xffff || len(rest) != 0 {
+		t.Fatalf("0xffff bytes did not round-trip: ok=%v, %d content, %d rest", ok, len(content), len(rest))
+	}
+}

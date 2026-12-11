@@ -148,14 +148,13 @@ func smbSessionLoop(t *smbTransport, tokenID string, id Identity, report Reporte
 				Sensor:   "smb",
 				TokenID:  tokenID,
 				Severity: "high",
-				Detail: map[string]interface{}{
+				Detail: withHashcat(map[string]interface{}{
 					"event":     "ntlm_credentials",
 					"source_ip": remoteIP(t.conn),
 					"username":  auth.Username,
 					"domain":    auth.Domain,
 					"host":      auth.Host,
-					"hashcat":   line,
-				},
+				}, line),
 				SeenAt: time.Now().UTC(),
 			})
 			fail := buildSMB2StatusReply(0xC000006D, sessionID|1, nil) // LOGON_FAILURE

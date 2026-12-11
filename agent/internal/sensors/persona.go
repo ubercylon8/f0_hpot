@@ -78,10 +78,61 @@ type Identity struct {
 
 func netbios(s string) string {
 	s = strings.ToUpper(strings.TrimSpace(s))
-	if len(s) > 15 {
-		s = s[:15]
+	if r := []rune(s); len(r) > 15 {
+		s = string(r[:15])
 	}
 	return s
+}
+
+// DNS bounds (RFC 1035 2.3.4): 255 octets on the wire, so 253 characters in
+// dotted form, and each label at most 63 bytes.
+const (
+	maxDNSName  = 253
+	maxDNSLabel = 63
+)
+
+// dnsName bounds a dotted name: each label is cut to maxDNSLabel bytes on a
+// character boundary, empty labels are dropped, and labels are kept from the
+// left while the name stays within maxDNSName. Configuration feeds these
+// names into 16-bit AV pair lengths and DER lengths, so they are bounded
+// here, once, rather than trusted downstream.
+func dnsName(s string) string {
+	var b strings.Builder
+	for _, label := range strings.Split(s, ".") {
+		label = truncateBytes(label, maxDNSLabel)
+		if label == "" {
+			continue
+		}
+		extra := len(label)
+		if b.Len() > 0 {
+			extra++
+		}
+		if b.Len()+extra > maxDNSName {
+			break
+		}
+		if b.Len() > 0 {
+			b.WriteByte('.')
+		}
+		b.WriteString(label)
+	}
+	return b.String()
+}
+
+// truncateBytes cuts s to at most n bytes without splitting a character.
+func truncateBytes(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	// The last character start at or before n is the longest cut that
+	// splits nothing.
+	end := 0
+	for i := range s {
+		if i > n {
+			break
+		}
+		end = i
+	}
+	return s[:end]
 }
 
 // Resolve never fails: a sensor that cannot name itself is worse than one
@@ -112,7 +163,7 @@ func Resolve(cfg map[string]interface{}, kind string) Identity {
 	// cloud image routinely returns an FQDN ("ip-10-0-1-23.ec2.internal"),
 	// and a NetBIOS name may not contain a dot — deriving NBComputer from
 	// the full string advertised "IP-10-0-1-23.EC", truncated mid-label.
-	shortHost := strings.SplitN(host, ".", 2)[0]
+	shortHost := truncateBytes(strings.SplitN(host, ".", 2)[0], maxDNSLabel)
 
 	id := Identity{
 		Persona:    p,
@@ -121,12 +172,12 @@ func Resolve(cfg map[string]interface{}, kind string) Identity {
 	}
 	short := strings.ToLower(shortHost)
 	if id.NBDomain != "WORKGROUP" {
-		id.DNSDomain = strings.ToLower(domain) + "." + p.DNSSuffix
-		id.DNSHostname = short + "." + id.DNSDomain
+		id.DNSDomain = dnsName(strings.ToLower(domain) + "." + p.DNSSuffix)
+		id.DNSHostname = dnsName(short + "." + id.DNSDomain)
 	} else {
 		// A standalone machine has no DNS domain. Emitting
 		// "workgroup.local" would be a tell of its own.
-		id.DNSHostname = short
+		id.DNSHostname = dnsName(short)
 	}
 
 	mac := hmac.New(sha256.New, []byte(str(cfg, "agent_id", "unenrolled")))

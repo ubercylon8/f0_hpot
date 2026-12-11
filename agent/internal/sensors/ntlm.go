@@ -81,6 +81,9 @@ type ntlmAuth struct {
 	LmResponse   []byte
 	NtlmResponse []byte // first 16 bytes = NTProofStr; rest = blob
 	Challenge    [8]byte
+	// oddName is set when the user or domain field has an odd number of
+	// bytes: it is not UTF-16, so it decodes to nothing usable.
+	oddName bool
 }
 
 // IsAuthenticate returns true if the blob is an NTLM AUTHENTICATE message.
@@ -117,6 +120,11 @@ func ParseAuthenticate(msg []byte) (*ntlmAuth, error) {
 	hostLen, hostOff := u16(44), u32off(48)
 
 	safe := func(off, l int) ([]byte, error) {
+		// An empty field reads nothing wherever it points; a client puts
+		// the last one's offset exactly at the end of the message.
+		if l == 0 {
+			return nil, nil
+		}
 		// Honeypot-tolerant: clients (and our own emulators) sometimes lie
 		// by a couple of bytes. Clamp rather than reject.
 		if off < 0 || l < 0 || off >= len(msg) {
@@ -149,6 +157,7 @@ func ParseAuthenticate(msg []byte) (*ntlmAuth, error) {
 	if err != nil {
 		return nil, err
 	}
+	auth.oddName = len(user)%2 != 0 || len(domain)%2 != 0
 	auth.Username = utf16ToString(user)
 	auth.Domain = utf16ToString(domain)
 	auth.Host = utf16ToString(host)
@@ -168,14 +177,15 @@ func utf16ToString(b []byte) string {
 	return sb.String()
 }
 
-// NTLM AV pair IDs (MS-NLMP 2.2.2.1)
+// NTLM AV pair IDs (MS-NLMP 2.2.2.1). The list used 1 for the NetBIOS
+// domain, 3 for the NetBIOS computer and 6, which is MsvAvFlags and holds a
+// four-byte value, for the DNS host name.
 const (
-	avEOL         = 0x0000
-	avNbDomain    = 0x0001
-	avNbComputer  = 0x0003
-	avDnsDomain   = 0x0004
-	avDnsServer   = 0x0005
-	avDnsHostname = 0x0006
+	avEOL             = 0x0000
+	avNbComputerName  = 0x0001
+	avNbDomainName    = 0x0002
+	avDnsComputerName = 0x0003
+	avDnsDomainName   = 0x0004
 )
 
 func avPair(id uint16, value string) []byte {
@@ -203,13 +213,16 @@ func decodeVersion(b []byte) (major, minor uint8, build uint16, ok bool) {
 // and other clients parse them eagerly; an empty list trips some parsers).
 // The domain and the computer are separate names: a server whose NetBIOS
 // domain equals its own hostname is a tell.
+//
+// The order is a Windows server's: NetBIOS domain, NetBIOS computer, DNS
+// domain (only when there is one), DNS computer name, EOL.
 func buildTargetInfo(id Identity) []byte {
-	ti := avPair(avNbDomain, id.NBDomain)
-	ti = append(ti, avPair(avNbComputer, id.NBComputer)...)
+	ti := avPair(avNbDomainName, id.NBDomain)
+	ti = append(ti, avPair(avNbComputerName, id.NBComputer)...)
 	if id.DNSDomain != "" {
-		ti = append(ti, avPair(avDnsDomain, id.DNSDomain)...)
+		ti = append(ti, avPair(avDnsDomainName, id.DNSDomain)...)
 	}
-	ti = append(ti, avPair(avDnsHostname, id.DNSHostname)...)
+	ti = append(ti, avPair(avDnsComputerName, id.DNSHostname)...)
 	ti = append(ti, avPair(avEOL, "")...) // 4-byte EOL: type + zero length
 	return ti
 }
@@ -292,24 +305,56 @@ func le32(dst []byte, v int) []byte {
 
 // HashcatLine renders the captured material in hashcat's NetNTLMv2 format
 // (mode 5600): user::domain:challenge:NTProofStr:rest of the NT response,
-// or its NetNTLMv1 format (mode 5500) when the NT response is 24 bytes:
+// or its NetNTLMv1 format (mode 5500) when both responses are 24 bytes:
 // user::domain:LM response:NT response:challenge. The user field is the
 // bare name: hashcat keys NTLMv2 on UPPER(user) + domain, so a
 // "DOMAIN\user" there never cracks.
+//
+// It returns "" when there is nothing hashcat can use: anonymous
+// authentication, responses of any other length, a name that is not
+// UTF-16, or a name holding ':' or a control character, which no Windows
+// account name holds and which would corrupt the line's fields.
 func HashcatLine(auth *ntlmAuth) string {
+	if auth.oddName || !hashcatSafe(auth.Username) || !hashcatSafe(auth.Domain) {
+		return ""
+	}
 	user := auth.Username
 	chal := hexLower(auth.Challenge[:])
-	if len(auth.NtlmResponse) == 24 {
+	switch {
+	case len(auth.NtlmResponse) == 24 && len(auth.LmResponse) == 24:
 		return fmt.Sprintf("%s::%s:%s:%s:%s",
 			user, auth.Domain,
 			hexLower(auth.LmResponse), hexLower(auth.NtlmResponse), chal)
-	}
-	if len(auth.NtlmResponse) >= 16 {
+	case len(auth.NtlmResponse) >= ntlmv2MinResponse:
 		return fmt.Sprintf("%s::%s:%s:%s:%s",
 			user, auth.Domain, chal,
 			hexLower(auth.NtlmResponse[:16]), hexLower(auth.NtlmResponse[16:]))
 	}
-	return fmt.Sprintf("%s::%s:%s:::", user, auth.Domain, chal)
+	return ""
+}
+
+// ntlmv2MinResponse is the shortest NTLMv2 response (MS-NLMP 2.2.2.8):
+// NTProofStr 16, then the fixed 28 bytes of the client challenge structure
+// before its AV pairs.
+const ntlmv2MinResponse = 16 + 28
+
+// hashcatSafe reports whether a name can sit in a colon-separated line.
+func hashcatSafe(s string) bool {
+	for _, r := range s {
+		if r == ':' || r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// withHashcat adds the hashcat line to a report's detail when there is one;
+// without one the attempt is still reported, user and domain included.
+func withHashcat(detail map[string]interface{}, line string) map[string]interface{} {
+	if line != "" {
+		detail["hashcat"] = line
+	}
+	return detail
 }
 
 func hexLower(b []byte) string {
