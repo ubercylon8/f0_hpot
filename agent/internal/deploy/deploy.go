@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"unicode/utf8"
 
 	"github.com/f0rt1ka/f0-deception-agent/internal/api"
 )
@@ -21,9 +22,26 @@ func Execute(deployments []api.Deployment) []api.DeploymentResult {
 	return results
 }
 
+// maxResultError is the longest error the console takes in a result. It
+// refuses the whole heartbeat over that, and the agent sends a result
+// again until it is taken, so a longer one would never be delivered.
+const maxResultError = 500
+
+// boundError cuts msg to at most maxResultError bytes, between two runes.
+func boundError(msg string) string {
+	if len(msg) <= maxResultError {
+		return msg
+	}
+	cut := maxResultError
+	for cut > 0 && !utf8.RuneStart(msg[cut]) {
+		cut--
+	}
+	return msg[:cut]
+}
+
 func executeOne(d api.Deployment) api.DeploymentResult {
 	fail := func(err error) api.DeploymentResult {
-		return api.DeploymentResult{ID: d.ID, OK: false, Error: err.Error()}
+		return api.DeploymentResult{ID: d.ID, OK: false, Error: boundError(err.Error())}
 	}
 	if d.ID == "" || d.Filename == "" || d.TargetDir == "" {
 		return fail(fmt.Errorf("incomplete deployment descriptor"))

@@ -28,6 +28,9 @@ type Client struct {
 	AgentKey  string
 	Version   string
 	http      *http.Client
+	// How many sensor states the last heartbeat left out (over
+	// maxHeartbeatSensors); the count is logged when it changes.
+	statesLeftOut atomic.Int64
 }
 
 func New(serverURL, agentID, agentKey string) *Client {
@@ -158,10 +161,21 @@ func (c *Client) Heartbeat(results []DeploymentResult, states []SensorState) (po
 	// a console that assigns none. Sent to any console: an older one drops
 	// fields it does not know.
 	withID := make([]SensorState, 0, len(states))
+	leftOut := 0
 	for _, st := range states {
-		if st.ID != "" && len(withID) < maxHeartbeatSensors {
-			withID = append(withID, st)
+		if st.ID == "" {
+			continue
 		}
+		if len(withID) < maxHeartbeatSensors {
+			withID = append(withID, st)
+		} else {
+			leftOut++
+		}
+	}
+	// Said once for each count, not on every heartbeat: the console shows
+	// no state for those sensors, and nothing else tells the operator why.
+	if prev := c.statesLeftOut.Swap(int64(leftOut)); leftOut > 0 && prev != int64(leftOut) {
+		log.Printf("[heartbeat] %d sensor state(s) not reported: a heartbeat carries at most %d", leftOut, maxHeartbeatSensors)
 	}
 	if len(withID) > 0 {
 		body["sensors"] = withID

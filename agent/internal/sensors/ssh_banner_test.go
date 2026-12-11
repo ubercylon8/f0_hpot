@@ -5,9 +5,12 @@ package sensors
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"log"
 	"net"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -57,5 +60,59 @@ func TestSSHBannerHasOneProtocolPrefix(t *testing.T) {
 				t.Fatalf("first line %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+// A banner the SSH library cannot send as one identification line (a
+// control byte, too long, nothing in it) used to leave a sensor that
+// reported "running" and answered no client. The default goes out instead.
+func TestSSHBannerFallsBackToTheDefault(t *testing.T) {
+	const fallback = "SSH-2.0-OpenSSH_9.6\r\n"
+	cases := []struct{ name, banner string }{
+		{"a newline", "SSH-2.0-OpenSSH_9.6\nSSH-2.0-second"},
+		{"a carriage return", "OpenSSH_9.6\r"},
+		{"a NUL", "OpenSSH\x009.6"},
+		{"a tab", "OpenSSH\t9.6"},
+		{"DEL", "OpenSSH_9.6\x7f"},
+		{"201 bytes", "SSH-2.0-" + strings.Repeat("a", 193)},
+		{"only spaces", "    "},
+		{"the prefix and nothing else", "SSH-2.0-"},
+		{"the prefix and spaces", "SSH-2.0-  "},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := firstSSHLine(t, map[string]interface{}{"banner": tc.banner}); got != fallback {
+				t.Fatalf("first line %q, want the default %q", got, fallback)
+			}
+		})
+	}
+}
+
+func TestSSHBannerOf200BytesIsSentAsConfigured(t *testing.T) {
+	banner := "SSH-2.0-" + strings.Repeat("a", 192)
+	if got := firstSSHLine(t, map[string]interface{}{"banner": banner}); got != banner+"\r\n" {
+		t.Fatalf("first line is %d bytes, want the configured %d-byte banner", len(got), len(banner))
+	}
+}
+
+func TestSSHBannerChoiceSaysWhyOnce(t *testing.T) {
+	var buf bytes.Buffer
+	prevOut, prevFlags := log.Writer(), log.Flags()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(prevOut); log.SetFlags(prevFlags) })
+
+	if got := sshBanner("OpenSSH_8.9"); got != "OpenSSH_8.9" || buf.Len() != 0 {
+		t.Fatalf("a usable banner: got %q, logged %q", got, buf.String())
+	}
+	if got := sshBanner("bad\x01banner"); got != defaultSSHBanner {
+		t.Fatalf("got %q, want the default", got)
+	}
+	logged := buf.String()
+	if strings.Count(logged, "\n") != 1 || !strings.Contains(logged, "banner") || !strings.Contains(logged, defaultSSHBanner) {
+		t.Fatalf("want one line naming the banner and the default, got %q", logged)
+	}
+	// The line is a log line: the refused bytes are quoted, never written raw.
+	if strings.ContainsRune(logged, 0x01) {
+		t.Fatalf("the control byte reached the log: %q", logged)
 	}
 }

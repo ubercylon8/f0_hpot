@@ -4,12 +4,15 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -103,5 +106,53 @@ func TestHeartbeatReadsSensorIDs(t *testing.T) {
 	}
 	if specs[0].Kind != "ssh" || !specs[0].Enabled || specs[0].Config["port"] != float64(2222) {
 		t.Fatalf("spec 0 = %+v", specs[0])
+	}
+}
+
+// States past the 64th are not sent. The operator is told how many, once
+// for each count, not on every heartbeat.
+func TestHeartbeatSaysHowManySensorStatesItLeftOut(t *testing.T) {
+	var buf bytes.Buffer
+	prevOut, prevFlags := log.Writer(), log.Flags()
+	log.SetOutput(&buf)
+	log.SetFlags(0)
+	t.Cleanup(func() { log.SetOutput(prevOut); log.SetFlags(prevFlags) })
+
+	srv, _ := heartbeatRecorder(t, `{"poll_interval_seconds":60}`)
+	c := New(srv.URL, "a", "k")
+	states := func(n int) []SensorState {
+		out := make([]SensorState, n)
+		for i := range out {
+			out[i] = SensorState{ID: fmt.Sprintf("sns_%d", i), Kind: "ssh", State: "running"}
+		}
+		return out
+	}
+	beat := func(n int) string {
+		t.Helper()
+		buf.Reset()
+		if _, _, _, err := c.Heartbeat(nil, states(n)); err != nil {
+			t.Fatal(err)
+		}
+		return buf.String()
+	}
+
+	if got := beat(64); got != "" {
+		t.Fatalf("64 states fit: logged %q", got)
+	}
+	first := beat(70)
+	if strings.Count(first, "\n") != 1 || !strings.Contains(first, "6 sensor state") || !strings.Contains(first, "64") {
+		t.Fatalf("want one line saying 6 states over 64 were left out, got %q", first)
+	}
+	if got := beat(70); got != "" {
+		t.Fatalf("the same count again is not logged again: %q", got)
+	}
+	if got := beat(66); !strings.Contains(got, "2 sensor state") {
+		t.Fatalf("a new count is logged: %q", got)
+	}
+	if got := beat(10); got != "" {
+		t.Fatalf("nothing left out, nothing logged: %q", got)
+	}
+	if got := beat(70); !strings.Contains(got, "6 sensor state") {
+		t.Fatalf("after a heartbeat that fit, the count is new again: %q", got)
 	}
 }

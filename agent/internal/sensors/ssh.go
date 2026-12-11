@@ -31,7 +31,7 @@ func (SSHSensor) Start(ctx context.Context, cfg map[string]interface{}, report R
 	port := intVal(cfg, "port", 2222)
 	tokenID := str(cfg, "token_id", "")
 	// The full identification line, as docs/AGENT-GUIDE.md documents it.
-	banner := str(cfg, "banner", "SSH-2.0-OpenSSH_9.6")
+	banner := sshBanner(str(cfg, "banner", defaultSSHBanner))
 
 	var lc net.ListenConfig
 	ln, err := lc.Listen(ctx, "tcp", fmt.Sprintf(":%d", port))
@@ -65,6 +65,46 @@ func guardSSH(ctx context.Context, sctx glssh.Context, fn func()) {
 // sshProtocolPrefix starts every SSH-2 identification line. The SSH
 // library writes it itself before the server's version.
 const sshProtocolPrefix = "SSH-2.0-"
+
+// defaultSSHBanner is the identification line sent when none is
+// configured, or when the configured one cannot be sent.
+const defaultSSHBanner = "SSH-2.0-OpenSSH_9.6"
+
+// maxSSHBanner is the longest configured banner taken. RFC 4253 allows an
+// identification line of 255 bytes with its line ending.
+const maxSSHBanner = 200
+
+// sshBanner answers the banner to send: the configured one, or the default
+// when the configured one holds a control byte (below 0x20, or 0x7f), is
+// over maxSSHBanner bytes, or has nothing in it after the protocol prefix.
+// Such a line is not one a client accepts as an identification line, so the
+// sensor would listen, report "running" and complete no handshake. The
+// reason is logged here, once for each start of the sensor.
+func sshBanner(configured string) string {
+	reason := ""
+	switch {
+	case len(configured) > maxSSHBanner:
+		reason = fmt.Sprintf("is %d bytes, over %d", len(configured), maxSSHBanner)
+	case strings.TrimSpace(sshServerVersion(strings.TrimSpace(configured))) == "":
+		reason = "is empty"
+	default:
+		for i := 0; i < len(configured); i++ {
+			if b := configured[i]; b < 0x20 || b == 0x7f {
+				reason = fmt.Sprintf("holds the control byte 0x%02x", b)
+				break
+			}
+		}
+	}
+	if reason == "" {
+		return configured
+	}
+	shown := configured
+	if len(shown) > 64 {
+		shown = shown[:64]
+	}
+	log.Printf("[ssh] the configured banner %q %s: sending the default %s instead", shown, reason, defaultSSHBanner)
+	return defaultSSHBanner
+}
 
 // sshServerVersion is the part of the identification line after the
 // protocol prefix. `banner` may be the full line (the documented form,
