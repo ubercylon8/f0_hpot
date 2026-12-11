@@ -6,12 +6,16 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   CONSOLE_CSP,
+  buildEnv,
+  renderEnv,
+  writeEnvFile,
+  OWNED_ENV_VARS,
   consoleBlock,
   parseEnv,
   resolveSecrets,
@@ -21,6 +25,11 @@ const DEPLOY = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(DEPLOY, "..");
 const random = (n) => randomBytes(n).toString("base64");
 const dockerOk = spawnSync("docker", ["info"], { stdio: "ignore" }).status === 0;
+// Without Docker these tests skip locally and fail in CI, where a skip would pass for a check.
+const needDocker = process.env.CI ? false : !dockerOk && "docker not available";
+if (process.env.CI && !dockerOk) {
+  test("docker is available in CI", () => assert.fail("the Caddy and compose checks need docker"));
+}
 
 test("a new install gets a 32-byte master key", () => {
   const r = resolveSecrets(null, random);
@@ -87,7 +96,7 @@ test("the policy allows same-origin only and no inline script", () => {
   assert.equal(script, "script-src 'self'");
 });
 
-test("Caddy accepts the rendered file", { skip: !dockerOk && "docker not available" }, () => {
+test("Caddy accepts the rendered file", { skip: needDocker }, () => {
   const template = readFileSync(path.join(DEPLOY, "Caddyfile.template"), "utf8");
   const dir = mkdtempSync(path.join(tmpdir(), "caddy-"));
   for (const mode of ["public", "private"]) {
@@ -106,7 +115,7 @@ test("Caddy accepts the rendered file", { skip: !dockerOk && "docker not availab
   }
 });
 
-test("the master key reaches the api service and not the gateway", { skip: !dockerOk && "docker not available" }, () => {
+test("the master key reaches the api service and not the gateway", { skip: needDocker }, () => {
   const dir = mkdtempSync(path.join(tmpdir(), "compose-"));
   const envFile = path.join(dir, ".env");
   const key = random(32);
@@ -142,4 +151,156 @@ test("every variable of spec 4.12 is in AGENTS.md and deploy/.env.example", () =
     assert.ok(agents.includes(`\`${v}\``), `${v} missing from AGENTS.md`);
     assert.ok(example.includes(v), `${v} missing from deploy/.env.example`);
   }
+});
+
+// ------------------------------------------------------- .env rendering
+const answers = {
+  tokenDomain: "tokens.example.com", ip: "203.0.113.10", mailDomain: "mail.example.com",
+  smtpPort: 2525, consoleDomain: "console.example.com", consoleMode: "private",
+  tlsMode: "http", acmeEmail: "", geoip: false,
+};
+const build = (text) => buildEnv(text, answers, random);
+const KEY = "ab+/c=" + "x".repeat(30) + "=";
+
+test("a first install writes a header, the installer's variables and a 32-byte key", () => {
+  const r = build(null);
+  assert.match(r.text, /^# f0_hpot production configuration/);
+  const env = parseEnv(r.text);
+  assert.equal(Buffer.from(env.F0_MASTER_KEY, "base64").length, 32);
+  assert.equal(env.F0_TOKEN_DOMAINS, "tokens.example.com");
+  assert.equal(env.CONSOLE_PUBLISH_IP, "127.0.0.1");
+  assert.equal(env.F0_MAX_ALERTS_PER_MINUTE, "1");
+  assert.deepEqual(r.notes, []);
+});
+
+test("an existing key round-trips byte for byte, whatever its shape", () => {
+  for (const line of [
+    `F0_MASTER_KEY=${KEY}`,
+    `F0_MASTER_KEY="${KEY}"`,
+    `F0_MASTER_KEY='${KEY}'`,
+    `F0_MASTER_KEY=${KEY} # keep safe`,
+    `F0_MASTER_KEY_FILE=/run/secrets/k`,
+    `F0_MASTER_KEY_OLD=${KEY}`,
+  ]) {
+    const text = `F0_ADMIN_TOKEN=a-fake\n${line}\nF0_TOKEN_DOMAINS=old.example.com\n`;
+    const r = build(text);
+    assert.ok(r.text.split("\n").includes(line), line);
+    assert.ok(!r.text.includes("F0_MASTER_KEY=") || line.startsWith("F0_MASTER_KEY="), "no second key added");
+    assert.ok(!r.generated.includes("F0_MASTER_KEY"));
+  }
+});
+
+test("an existing file without a key gets none, and the note", () => {
+  const r = build("F0_ADMIN_TOKEN=a-fake\n");
+  assert.ok(!/F0_MASTER_KEY/.test(r.text));
+  assert.equal(r.notes.length, 1);
+  assert.match(r.notes[0], /^No F0_MASTER_KEY in \.env/);
+});
+
+test("an empty existing file is an existing install: no key, the note", () => {
+  const r = build("");
+  assert.ok(!/F0_MASTER_KEY/.test(r.text));
+  assert.equal(r.notes.length, 1);
+  assert.equal(parseEnv(r.text).F0_TOKEN_DOMAINS, "tokens.example.com");
+});
+
+test("unknown variables, comments and blank lines stay where they are", () => {
+  const text = "# mine\n\nF0_CREDENTIAL_RETENTION_DAYS=0\nF0_AUDIT_RETENTION_DAYS=0\n  export ODD = 1\nF0_TOKEN_DOMAINS=old.example.com\nF0_OPEN_MODE=1\n";
+  const out = build(text).text;
+  const lines = out.split("\n");
+  assert.deepEqual(lines.slice(0, 5), ["# mine", "", "F0_CREDENTIAL_RETENTION_DAYS=0", "F0_AUDIT_RETENTION_DAYS=0", "  export ODD = 1"]);
+  assert.equal(lines[5], "F0_TOKEN_DOMAINS=tokens.example.com"); // replaced in place
+  assert.equal(lines[6], "F0_OPEN_MODE=1");
+});
+
+test("existing tokens and the throttle setting are untouched", () => {
+  const text = "F0_ADMIN_TOKEN=a-fake\nF0_MAX_ALERTS_PER_MINUTE=5 # mine\n";
+  const out = build(text).text;
+  assert.ok(out.startsWith("F0_ADMIN_TOKEN=a-fake\nF0_MAX_ALERTS_PER_MINUTE=5 # mine\n"));
+});
+
+test("CRLF endings are preserved, appended lines use them too", () => {
+  const out = build("# c\r\nF0_ADMIN_TOKEN=a-fake\r\nF0_MASTER_KEY=" + KEY + "\r\n").text;
+  assert.ok(!/[^\r]\n/.test(out), "every line ends CRLF");
+  assert.ok(out.startsWith("# c\r\nF0_ADMIN_TOKEN=a-fake\r\nF0_MASTER_KEY=" + KEY + "\r\n"));
+});
+
+test("a missing final newline is supplied before appending", () => {
+  const out = renderEnv("A=1", { F0_TOKEN_DOMAINS: "t.example.com" });
+  assert.equal(out, "A=1\nF0_TOKEN_DOMAINS=t.example.com\n");
+});
+
+test("with duplicate assignments the last one wins, as in Compose, and all lines stay consistent", () => {
+  const first = random(32), second = random(32);
+  const text = `F0_MASTER_KEY=${first}\nF0_MASTER_KEY=${second}\nF0_ADMIN_TOKEN=one-fake\nF0_ADMIN_TOKEN=two-fake\n`;
+  const r = build(text);
+  assert.equal(r.secrets.F0_MASTER_KEY, second);
+  assert.equal(r.secrets.F0_ADMIN_TOKEN, "two-fake");
+  const lines = r.text.split("\n");
+  assert.equal(lines[0], `F0_MASTER_KEY=${first}`); // key lines are never rewritten
+  assert.equal(lines[1], `F0_MASTER_KEY=${second}`);
+  assert.equal(lines[2], "F0_ADMIN_TOKEN=two-fake");
+  assert.equal(lines[3], "F0_ADMIN_TOKEN=two-fake");
+  assert.equal(parseEnv(r.text).F0_MASTER_KEY, second);
+});
+
+test("a key written in a form the installer cannot parse stops the install", () => {
+  for (const line of [
+    `  F0_MASTER_KEY=${KEY}`,
+    `export F0_MASTER_KEY=${KEY}`,
+    `F0_MASTER_KEY = ${KEY}`,
+    `#F0_MASTER_KEY=${KEY}`,
+    `export F0_MASTER_KEY_FILE=/k`,
+    `# F0_MASTER_KEY_OLD=${KEY}`,
+  ]) {
+    assert.throws(
+      () => build(`A=1\n${line}\n`),
+      (e) => {
+        const name = line.match(/F0_MASTER_KEY(_FILE|_OLD)?/)[0];
+        return e.message.includes("line 2") && e.message.includes(name) && !e.message.includes(KEY) && /NAME|=value/.test(e.message);
+      },
+      line,
+    );
+  }
+});
+
+test("a refused .env is left untouched and no temporary file remains", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "env-"));
+  const before = `  export F0_MASTER_KEY=${KEY}\n`;
+  writeFileSync(path.join(dir, ".env"), before);
+  assert.throws(() => writeEnvFile(dir, build(before).text));
+  assert.equal(readFileSync(path.join(dir, ".env"), "utf8"), before);
+  assert.deepEqual(readdirSync(dir), [".env"]);
+});
+
+test("the owned variables are the ones buildEnv sets", () => {
+  const set = Object.keys(parseEnv(build(null).text));
+  for (const v of set) assert.ok(OWNED_ENV_VARS.includes(v), v);
+});
+
+test("install write path: mode 600, a second run keeps every secret and the operator's lines", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "env-"));
+  const file = path.join(dir, ".env");
+  const run = (existing) => {
+    const r = buildEnv(existing, answers, random);
+    writeEnvFile(dir, r.text);
+    return r;
+  };
+  run(null);
+  assert.equal(statSync(file).mode & 0o777, 0o600);
+  const first = readFileSync(file, "utf8");
+  writeFileSync(file, first + "F0_AUDIT_RETENTION_DAYS=0\n");
+  chmodSync(file, 0o644); // a looser mode must not survive the rewrite
+  const second = run(readFileSync(file, "utf8"));
+  const a = parseEnv(first), b = parseEnv(readFileSync(file, "utf8"));
+  for (const k of ["F0_ADMIN_TOKEN", "F0_INTERNAL_SECRET", "F0_ENROLLMENT_TOKEN", "F0_MASTER_KEY"]) assert.equal(b[k], a[k], k);
+  assert.equal(b.F0_AUDIT_RETENTION_DAYS, "0");
+  assert.deepEqual(second.generated, []);
+  assert.equal(statSync(file).mode & 0o777, 0o600);
+  assert.deepEqual(readdirSync(dir), [".env"]);
+  // rotating a token: delete its line, the master key stays
+  writeFileSync(file, readFileSync(file, "utf8").replace(/^F0_ADMIN_TOKEN=.*\n/m, ""));
+  const third = run(readFileSync(file, "utf8"));
+  assert.deepEqual(third.generated, ["F0_ADMIN_TOKEN"]);
+  assert.equal(parseEnv(readFileSync(file, "utf8")).F0_MASTER_KEY, a.F0_MASTER_KEY);
 });

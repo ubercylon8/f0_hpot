@@ -216,9 +216,9 @@ A zero-dependency TUI: it imports nothing but Node builtins, so there is no
 missing Docker, `dig` or `openssl`), asks for your domain and exposure mode,
 generates the secrets into `deploy/.env`, prints the DNS records and verifies
 them against the parent zone's authoritative nameserver, then brings up Docker
-Compose and health-checks it. Two flags: `--dry-run` writes `deploy/.env` and
-the Caddyfile and stops before `docker compose up`; `--reconfigure` re-asks
-every question while preserving the generated secrets.
+Compose and health-checks it. One flag: `--dry-run` writes `deploy/.env` and
+the Caddyfile and stops before `docker compose up`. A re-run keeps the
+existing secrets.
 
 **Node.js ≥ 20 has to be on the host already** — it is the one dependency the
 installer cannot install for you, being a Node script itself. Everything else,

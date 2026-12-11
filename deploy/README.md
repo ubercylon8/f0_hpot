@@ -15,8 +15,11 @@ offers the exact `apt-get` command before running it) → questions → secrets
 → DNS records (verified) → binaries/GeoIP → `docker compose up` → health
 checks → first-run card with your console URL and admin token.
 
-Flags: `--reconfigure` (re-ask everything, secrets preserved),
-`--dry-run` (write `.env` + `Caddyfile`, stop before compose up).
+Flag: `--dry-run` (write `.env` + `Caddyfile`, stop before compose up).
+Re-running the installer asks the questions again and keeps every existing
+secret and every line of `.env` it does not own. To rotate a token, delete its
+line from `.env` and run the installer again; it never regenerates
+`F0_MASTER_KEY`.
 
 Runs as root or as a regular user with sudo. Preflight verifies docker
 *daemon access* (not just the binary): if your user can't reach the

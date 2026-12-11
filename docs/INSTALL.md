@@ -182,7 +182,9 @@ meaning it imports only Node builtins, so it runs on a fresh clone with no
    and whether to cross-compile agent binaries for all 5 platforms.
 3. **Secrets & config** — generates `F0_ADMIN_TOKEN`, `F0_INTERNAL_SECRET`,
    `F0_ENROLLMENT_TOKEN` into `deploy/.env` (mode 600, preserved across
-   re-runs unless `--reconfigure`), and renders `deploy/Caddyfile` from
+   re-runs: an existing `.env` is updated in place, its other lines are kept,
+   and `F0_MASTER_KEY` is generated only for a new install and never changed;
+   to rotate a token, delete its line and run the installer again), and renders `deploy/Caddyfile` from
    `deploy/Caddyfile.template`.
 4. **DNS records** — prints the exact records to create and then verifies
    them by querying the *parent* zone's authoritative nameserver directly
@@ -198,8 +200,7 @@ meaning it imports only Node builtins, so it runs on a fresh clone with no
 7. **Done** — prints the console URL, the one-time admin token, and a
    ready-to-paste command to install your first agent.
 
-Flags: `--dry-run` (writes `.env` + `Caddyfile`, stops before `compose up`)
-and `--reconfigure` (re-asks every question; existing secrets are kept).
+Flag: `--dry-run` (writes `.env` + `Caddyfile`, stops before `compose up`).
 
 ### TLS: shipped, not something you add
 

@@ -44,7 +44,7 @@ jobs:
         run: pnpm test
 
       - name: Installer tests
-        run: node --test deploy/
+        run: node --test 'deploy/*.test.mjs'
 
   agent:
     name: Go agent — vet, test, build
