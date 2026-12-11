@@ -26,21 +26,26 @@ pnpm build                   # turbo build all
 pnpm test                    # turbo test all
 pnpm typecheck               # tsc --noEmit everywhere
 pnpm dev                     # parallel dev servers
-pnpm e2e                     # Playwright UI suite (68 checks across 6 pages), then the
-                             # pipeline checks — the UI part needs the demo stack running
-                             # AND seeded:
-                             #   F0_E2E_ADMIN=<F0_ADMIN_TOKEN> F0_DB_PATH=<demo db> \
+pnpm e2e                     # the pipeline checks first (self-contained, below), then
+                             # `pnpm e2e:ui`: the Playwright UI suites (6 pages). A red UI
+                             # suite cannot keep the pipeline checks from running. The UI
+                             # part needs the demo stack running AND seeded:
+                             #   F0_E2E_ADMIN=<F0_ADMIN_TOKEN> F0_E2E_ENROLL=<F0_ENROLLMENT_TOKEN> \
                              #     node scripts/e2e/seed.mjs      # prints F0_E2E_KEY
-                             #   export F0_E2E_KEY=... F0_E2E_ENROLL=<F0_ENROLLMENT_TOKEN>
+                             #   export F0_E2E_KEY=...
                              # The suites assume a demo-console key, an enrolled agent and
                              # three alert channels; without the seed they fail in ways that
-                             # look like product bugs. Start the e2e API with a short
-                             # F0_AGENT_POLL_INTERVAL (e.g. 5): sensor config reaches an agent
-                             # on its next heartbeat, and the dashboard counts an agent offline
-                             # only after two missed beats (so wait that long after seeding).
+                             # look like product bugs. The seeded channels are filtered so
+                             # no other suite's traffic reaches them, and the channels suite
+                             # restores them, so the suites pass in any order. Start the e2e
+                             # API with a short F0_AGENT_POLL_INTERVAL (e.g. 5): sensor config
+                             # reaches an agent on its next heartbeat, and the dashboard counts
+                             # an agent offline only after two missed beats (its suite waits).
 node scripts/e2e/pipeline.mjs   # outage, crash and burst checks of the alert pipeline;
                              # self-contained (own API, gateway and agent on free ports,
-                             # temp DB); needs `pnpm build` and `make -C agent build` first
+                             # temp DB); needs `pnpm build` and `make -C agent build` first.
+                             # Its API, gateway and sensor listen on all interfaces while
+                             # it runs; its own traffic stays on localhost
 
 # smoke run (local, no root ports):
 F0_DB_PATH=/tmp/f0.db F0_API_PORT=18443 npx tsx src/server.ts   # in apps/api

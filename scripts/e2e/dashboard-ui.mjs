@@ -16,9 +16,11 @@ import {
   loginPage,
   makeReporter,
   requireKey,
+  waitForRateBudget,
 } from "./lib.mjs";
 
 requireKey();
+await waitForRateBudget();
 const { report, summarize } = makeReporter();
 const RUN = Date.now().toString(36);
 
@@ -71,6 +73,16 @@ try {
   });
 
   await check("attention card lists failing channels, offline agents, pending deploys, unacked high", async () => {
+    // The seeded agent never heartbeats, but it only counts as offline after
+    // two missed beats (2 × F0_AGENT_POLL_INTERVAL): straight after seeding
+    // it is still online. Wait for that instead of assuming it has passed.
+    const deadline = Date.now() + 180_000;
+    while (!(await apiJson("/api/v1/agents")).some((a) => a.status !== "online")) {
+      if (Date.now() > deadline) throw new Error("no agent went offline within 3 min");
+      await new Promise((r) => setTimeout(r, 2000));
+    }
+    await page.reload();
+    await page.waitForSelector("text=Posture across tokens, incidents, and fleet");
     const card = page.locator("div.rounded-lg.border", { hasText: "needs attention" }).first();
     await card.locator("text=alert channel(s) failing").waitFor();
     await card.locator("text=agent(s) offline").waitFor();

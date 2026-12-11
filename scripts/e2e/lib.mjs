@@ -32,16 +32,46 @@ export function makeReporter() {
   };
 }
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Every suite, and the console it drives through the dev proxy, reaches the
+ * API from 127.0.0.1, so they all share one 300-a-minute rate-limit bucket
+ * (fixed one-minute window). A suite's own call that is answered 429 waits
+ * out `Retry-After` and is sent again, at most three times.
+ */
 export async function apiJson(path, init = {}) {
-  const res = await fetch(`${API}${path}`, {
-    ...init,
-    headers: {
-      ...(init.body ? { "content-type": "application/json" } : {}),
-      authorization: `Bearer ${KEY}`,
-    },
-  });
-  if (!res.ok) throw new Error(`${path}: ${res.status}`);
-  return res.json();
+  for (let attempt = 0; ; attempt++) {
+    const res = await fetch(`${API}${path}`, {
+      ...init,
+      headers: {
+        ...(init.body ? { "content-type": "application/json" } : {}),
+        authorization: `Bearer ${KEY}`,
+      },
+    });
+    if (res.status === 429 && attempt < 3) {
+      await sleep((Number(res.headers.get("retry-after")) || 5) * 1000 + 250);
+      continue;
+    }
+    if (!res.ok) throw new Error(`${path}: ${res.status}`);
+    return res.json();
+  }
+}
+
+/**
+ * Starts a suite with the shared bucket at least `min` requests deep: when
+ * the suites before it left less, wait for the window to reset. Without it
+ * a suite that starts right after a busy one sees its console pages
+ * answered 429 and fails checks that have nothing to do with it.
+ */
+export async function waitForRateBudget(min = 200) {
+  for (let i = 0; i < 3; i++) {
+    const res = await fetch(`${API}/api/v1/status`, { headers: { authorization: `Bearer ${KEY}` } });
+    const remaining = Number(res.headers.get("x-ratelimit-remaining"));
+    const reset = Number(res.headers.get("x-ratelimit-reset") ?? res.headers.get("retry-after"));
+    if (res.ok && Number.isFinite(remaining) && remaining >= min) return;
+    await sleep((Number.isFinite(reset) ? reset : 60) * 1000 + 500);
+  }
 }
 
 export async function gwFetch(path, redirect = "manual") {
@@ -121,17 +151,89 @@ export function dnsEvent(tokenId, ip) {
 /**
  * Push a channel to `failing`: three failed attempts are needed and the
  * retry backoff is 5 s then 30 s, so hurry each pending delivery along.
+ * `call` is the authenticated JSON fetch to use (the console key by default).
  */
-export async function driveChannelToFailing(channelId, ms = 40_000) {
+export async function driveChannelToFailing(channelId, ms = 40_000, call = apiJson) {
   const deadline = Date.now() + ms;
   for (;;) {
-    const ch = (await apiJson("/api/v1/alert-channels")).find((c) => c.id === channelId);
+    const ch = (await call("/api/v1/alert-channels")).find((c) => c.id === channelId);
     if (ch?.health.state === "failing") return;
     if (Date.now() > deadline) throw new Error(`never failing: ${JSON.stringify(ch?.health)}`);
-    const rows = await apiJson(`/api/v1/alert-channels/${channelId}/deliveries`);
+    const rows = await call(`/api/v1/alert-channels/${channelId}/deliveries`);
     for (const d of rows.filter((r) => r.status === "pending" && r.attempts > 0)) {
-      await apiJson(`/api/v1/alert-deliveries/${d.id}/retry`, { method: "POST" }).catch(() => {});
+      await call(`/api/v1/alert-deliveries/${d.id}/retry`, { method: "POST" }).catch(() => {});
     }
-    await new Promise((r) => setTimeout(r, 1000));
+    // Paced: every suite shares the API's per-address rate limit (see apiJson).
+    await sleep(2000);
+  }
+}
+
+/** Text that finds each seeded channel's card (and its config, for lookups). */
+export const SEEDED_CHANNELS = {
+  webhook: "hooks.slack.example.com",
+  syslog: "siem.corp.local",
+  email: "soc@corp.local",
+};
+
+/** A filter id that can never be a token id (token ids never contain `-` or `0`). */
+const NO_TOKEN = "e2e-seeded-0";
+
+/**
+ * Creates the three alert channels the channels suite's seeded check
+ * asserts, in states nothing else the suites do can change. Safe to run
+ * again: a channel that exists is left alone, and the email channel is
+ * driven back to failing only if it is not.
+ *
+ * - "Slack webhook": healthy, never delivered. Its filter names an id that
+ *   can never be a token id and turns system alerts off, so it receives
+ *   nothing: no real delivery error can change it. (The card's receives
+ *   line does not show token ids, so it still reads "all token types".)
+ * - "SIEM syslog": disabled.
+ * - "SOC email": failing for real. Its SMTP server is 127.0.0.1:9, where
+ *   nothing listens, and its filter takes only a fixture token of its own,
+ *   so its last error is always a refused connection.
+ *
+ * `call(path, init)` is an authenticated JSON fetch (admin token or key).
+ */
+export async function ensureSeededChannels(call) {
+  const post = (path, body) => call(path, { method: "POST", body: JSON.stringify(body) });
+  const find = async (needle) =>
+    (await call("/api/v1/alert-channels")).find((c) => JSON.stringify(c.config).includes(needle));
+
+  if (!(await find(SEEDED_CHANNELS.webhook))) {
+    await post("/api/v1/alert-channels", {
+      kind: "webhook",
+      label: "Slack webhook",
+      filter: { tokenIds: [NO_TOKEN], system: false },
+      config: { url: `https://${SEEDED_CHANNELS.webhook}/services/T0/B0/xxx`, secret: "shhh" },
+    });
+  }
+  if (!(await find(SEEDED_CHANNELS.syslog))) {
+    const { id } = await post("/api/v1/alert-channels", {
+      kind: "syslog",
+      label: "SIEM syslog",
+      config: { host: SEEDED_CHANNELS.syslog, port: 514 },
+    });
+    await call(`/api/v1/alert-channels/${id}`, { method: "PATCH", body: JSON.stringify({ enabled: false }) });
+  }
+  let mail = await find(SEEDED_CHANNELS.email);
+  if (!mail) {
+    const { id } = await post("/api/v1/alert-channels", {
+      kind: "email",
+      label: "SOC email",
+      filter: { tokenIds: [NO_TOKEN], system: false },
+      config: { smtp_host: "127.0.0.1", smtp_port: 9, from: "f0@corp.local", to: SEEDED_CHANNELS.email },
+    });
+    mail = { id, health: { state: "healthy" } };
+  }
+  if (mail.health.state !== "failing") {
+    // One incident on a token only this channel takes, retried until failing.
+    const tok = await post("/api/v1/tokens", { type: "web_bug", memo: "e2e seeded email fixture" });
+    await call(`/api/v1/alert-channels/${mail.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ filter: { tokenIds: [tok.id], system: false } }),
+    });
+    await post("/api/v1/incidents", { tokenId: tok.id, event: httpEvent(tok.id, "203.0.113.50", "e2e-seed") });
+    await driveChannelToFailing(mail.id, 60_000, call);
   }
 }

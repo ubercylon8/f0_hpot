@@ -18,9 +18,11 @@ import {
   loginPage,
   makeReporter,
   requireKey,
+  waitForRateBudget,
 } from "./lib.mjs";
 
 requireKey();
+await waitForRateBudget();
 const { report, summarize } = makeReporter();
 
 // Run-unique anchors: repeated runs must not collide with leftover

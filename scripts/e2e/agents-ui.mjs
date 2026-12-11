@@ -26,9 +26,11 @@ import {
   loginPage,
   makeReporter,
   requireKey,
+  waitForRateBudget,
 } from "./lib.mjs";
 
 requireKey();
+await waitForRateBudget();
 const { report, summarize } = makeReporter();
 
 const RUN = Date.now().toString(36);
@@ -390,13 +392,14 @@ try {
     await page.waitForSelector("text=agent retired");
     await page.waitForTimeout(800);
     if ((await row(page, HOST).count()) !== 0) throw new Error("agent still in table");
-    // its key must be dead now
+    // Its key must be dead now: a retired agent is told so definitively (410
+    // Gone, so it stops its sensors), not 401 as for a wrong key.
     const hb = await fetch(`${process.env.F0_E2E_API ?? "http://127.0.0.1:18443"}/api/v1/agent/heartbeat`, {
       method: "POST",
       headers: { "content-type": "application/json", authorization: `Bearer ${seeded.agent_key}` },
       body: JSON.stringify({ agent_id: seeded.agent_id }),
     });
-    if (hb.status !== 401) throw new Error(`heartbeat after retire: ${hb.status} != 401`);
+    if (hb.status !== 410) throw new Error(`heartbeat after retire: ${hb.status} != 410`);
   });
 } finally {
   await browser.close();

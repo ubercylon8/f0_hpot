@@ -14,17 +14,21 @@ import { createServer as netCreateServer } from "node:net";
 import { createSocket } from "node:dgram";
 import {
   CONSOLE,
+  SEEDED_CHANNELS,
   apiJson,
   driveChannelToFailing,
+  ensureSeededChannels,
   gwFetch,
   launchBrowser,
   loginPage,
   makeReporter,
   requireKey,
   settle,
+  waitForRateBudget,
 } from "./lib.mjs";
 
 requireKey();
+await waitForRateBudget();
 const { report, summarize } = makeReporter();
 
 async function check(name, fn) {
@@ -158,17 +162,20 @@ try {
   await page.waitForSelector("text=Where incident alerts are delivered");
 
   await check("seeded channels render with endpoint summaries and states", async () => {
-    await card(page, "https://hooks.slack.example.com").waitFor();
-    await card(page, "siem.corp.local").waitFor();
-    await card(page, "smtp.corp.local").waitFor();
-    // seeded: syslog disabled, email has failure badge
-    await card(page, "siem.corp.local").locator("text=disabled").waitFor();
-    await card(page, "smtp.corp.local").locator("text=failing since").waitFor();
-    await card(page, "smtp.corp.local").locator("text=last error: smtp connect refused").waitFor();
-    await card(page, "https://hooks.slack.example.com").locator("text=never delivered").waitFor();
-    await card(page, "https://hooks.slack.example.com")
-      .locator("text=receives: all severities · all token types · throttled")
-      .waitFor();
+    // seed.mjs (or this suite's last check, on an earlier run) made them; no
+    // other suite's traffic reaches them, so their states hold in any order.
+    const webhook = card(page, `https://${SEEDED_CHANNELS.webhook}`);
+    const syslog = card(page, SEEDED_CHANNELS.syslog);
+    const email = card(page, SEEDED_CHANNELS.email);
+    await webhook.waitFor();
+    await syslog.waitFor();
+    await email.waitFor();
+    // seeded: syslog disabled, email failing against a port nothing listens on
+    await syslog.locator("text=disabled").waitFor();
+    await email.locator("text=failing since").waitFor();
+    await email.locator("text=last error: connect ECONNREFUSED 127.0.0.1:9").waitFor();
+    await webhook.locator("text=never delivered").waitFor();
+    await webhook.locator("text=receives: all severities · all token types · throttled").waitFor();
   });
 
   await check("add dialog refuses an empty label and shows the routing controls", async () => {
@@ -315,7 +322,7 @@ try {
   });
 
   await check("error toast on unreachable endpoint", async () => {
-    await card(page, "hooks.slack.example.com").getByRole("button", { name: "test" }).click();
+    await card(page, SEEDED_CHANNELS.webhook).getByRole("button", { name: "test" }).click();
     await page.waitForSelector("text=test delivery failed", { timeout: 15_000 });
   });
 
@@ -394,34 +401,11 @@ try {
       await page.waitForTimeout(300);
     }
     await page.waitForSelector("text=No channels yet");
-    // restore the demo's seeded channels via the API
-    await apiJson("/api/v1/alert-channels", {
-      method: "POST",
-      body: JSON.stringify({
-        kind: "webhook",
-        label: "Slack webhook",
-        config: { url: "https://hooks.slack.example.com/services/T00/B00/xxx", secret: "shhh" },
-      }),
-    });
-    await apiJson("/api/v1/alert-channels", {
-      method: "POST",
-      body: JSON.stringify({ kind: "syslog", label: "SIEM syslog", config: { host: "siem.corp.local", port: 514 } }),
-    });
-    await apiJson("/api/v1/alert-channels", {
-      method: "POST",
-      body: JSON.stringify({
-        kind: "email",
-        label: "SOC email",
-        config: { smtp_host: "smtp.corp.local", from: "f0_hpot@corp.local", to: "soc@corp.local", subject_prefix: "[f0_hpot]" },
-      }),
-    });
-    const syslog = (await apiJson("/api/v1/alert-channels")).find((c) => c.kind === "syslog");
-    await apiJson(`/api/v1/alert-channels/${syslog.id}`, {
-      method: "PATCH",
-      body: JSON.stringify({ enabled: false }),
-    });
+    // restore the demo's seeded channels, in the states the first check asserts
+    await ensureSeededChannels(apiJson);
     await page.reload();
-    await card(page, "hooks.slack.example.com").waitFor({ timeout: 15_000 });
+    await card(page, SEEDED_CHANNELS.webhook).waitFor({ timeout: 15_000 });
+    await card(page, SEEDED_CHANNELS.email).locator("text=failing since").waitFor({ timeout: 15_000 });
   });
 } finally {
   await browser.close();
