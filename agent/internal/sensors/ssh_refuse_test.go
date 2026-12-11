@@ -274,7 +274,7 @@ func TestSSHFilterPassesRefusalsOnInOrder(t *testing.T) {
 	shell := &gossh.Request{Type: "shell"}
 	in <- shell
 	close(in)
-	go sshFilterSessionRequests(filterTestContext{ctx: ctx}, in, out)
+	go sshFilterSessionRequests(filterTestContext{ctx: ctx}, in, out, nil)
 
 	var got []*gossh.Request
 	for req := range out {
@@ -320,7 +320,7 @@ func TestSSHFilterStopsWhenTheConnectionEnds(t *testing.T) {
 	out := make(chan *gossh.Request)
 	in <- &gossh.Request{Type: "pty-req"}
 	cancel()
-	go sshFilterSessionRequests(filterTestContext{ctx: ctx}, in, out)
+	go sshFilterSessionRequests(filterTestContext{ctx: ctx}, in, out, nil)
 	time.Sleep(50 * time.Millisecond) // the filter finds no taker and the connection gone
 	select {
 	case req, ok := <-out:

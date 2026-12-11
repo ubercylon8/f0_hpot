@@ -8,7 +8,9 @@ import (
 	"log"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	glssh "github.com/gliderlabs/ssh"
@@ -39,7 +41,61 @@ const (
 	// passed on to the library under: one it does not know, so it answers
 	// false in turn.
 	sshInternalRequest = "refused"
+	// sshWidthEnv is the name of the variable the filter sets in a
+	// session's environment (through the library's own env request,
+	// before any of the client's) to name the width its window-change
+	// requests keep: not a name a client can send, and shown nowhere.
+	sshWidthEnv = "\x00window"
 )
+
+// sshWidths are the widths of a connection's sessions, by the name the
+// filter gave each.
+type sshWidths struct {
+	mu   sync.Mutex
+	next int
+	by   map[string]*atomic.Int64
+}
+
+// add makes a session's width, and answers its name.
+func (w *sshWidths) add() (string, *atomic.Int64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.by == nil {
+		w.by = map[string]*atomic.Int64{}
+	}
+	w.next++
+	name := strconv.Itoa(w.next)
+	v := &atomic.Int64{}
+	w.by[name] = v
+	return name, v
+}
+
+func (w *sshWidths) get(name string) *atomic.Int64 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.by[name]
+}
+
+func (w *sshWidths) drop(name string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	delete(w.by, name)
+}
+
+// sshSessionWidth answers the width the filter keeps for a session, or
+// nil.
+func sshSessionWidth(s glssh.Session) *atomic.Int64 {
+	c := sshConnOf(s.Context())
+	if c == nil {
+		return nil
+	}
+	for _, kv := range s.Environ() {
+		if name, ok := strings.CutPrefix(kv, sshWidthEnv+"="); ok {
+			return c.widths.get(name)
+		}
+	}
+	return nil
+}
 
 // sshRefuseChannel refuses a channel the sensor does not serve (a
 // direct-tcpip connection to somewhere, a tunnel, anything but a session)
@@ -120,8 +176,13 @@ func sshSessionChannel(srv *glssh.Server, conn *gossh.ServerConn, newChan gossh.
 		}
 		defer c.sessions.Add(-1)
 	}
+	fc := &sshFilteredChannel{NewChannel: newChan, ctx: ctx}
+	if c != nil {
+		fc.widthName, fc.width = c.widths.add()
+		defer c.widths.drop(fc.widthName)
+	}
 	guardSSH(ctx, func() {
-		glssh.DefaultSessionHandler(srv, conn, sshFilteredChannel{NewChannel: newChan, ctx: ctx}, ctx)
+		glssh.DefaultSessionHandler(srv, conn, fc, ctx)
 	})
 }
 
@@ -129,16 +190,30 @@ func sshSessionChannel(srv *glssh.Server, conn *gossh.ServerConn, newChan gossh.
 // library the channel, its input bounded, and the filtered requests.
 type sshFilteredChannel struct {
 	gossh.NewChannel
-	ctx glssh.Context
+	ctx       glssh.Context
+	widthName string        // the session's name for its width; "": none
+	width     *atomic.Int64 // the columns the last window-change gave
 }
 
-func (c sshFilteredChannel) Accept() (gossh.Channel, <-chan *gossh.Request, error) {
+func (c *sshFilteredChannel) Accept() (gossh.Channel, <-chan *gossh.Request, error) {
 	ch, in, err := c.NewChannel.Accept()
 	if err != nil {
 		return nil, nil, err
 	}
 	out := make(chan *gossh.Request)
-	go guardSSH(c.ctx, func() { sshFilterSessionRequests(c.ctx, in, out) })
+	go guardSSH(c.ctx, func() {
+		if c.width != nil {
+			// The session's environment names its width first.
+			name := gossh.Marshal(struct{ Key, Value string }{sshWidthEnv, c.widthName})
+			select {
+			case out <- &gossh.Request{Type: "env", Payload: name}:
+			case <-c.ctx.Done():
+				close(out)
+				return
+			}
+		}
+		sshFilterSessionRequests(c.ctx, in, out, c.width)
+	})
 	return newSSHBoundedChannel(ch, func(fn func()) { guardSSH(c.ctx, fn) }), out, nil
 }
 
@@ -158,7 +233,7 @@ func (c sshFilteredChannel) Accept() (gossh.Channel, <-chan *gossh.Request, erro
 //     requests for good. To keep the order, a no-op request (one that
 //     wants no reply) goes to the library first: once it takes that one,
 //     it has answered every request before it.
-func sshFilterSessionRequests(ctx glssh.Context, in <-chan *gossh.Request, out chan<- *gossh.Request) {
+func sshFilterSessionRequests(ctx glssh.Context, in <-chan *gossh.Request, out chan<- *gossh.Request, width *atomic.Int64) {
 	defer close(out)
 	pass := func(req *gossh.Request) bool {
 		select {
@@ -183,6 +258,10 @@ func sshFilterSessionRequests(ctx glssh.Context, in <-chan *gossh.Request, out c
 				req.Type = sshInternalRequest
 			}
 		case "window-change":
+			var size struct{ Cols, Rows, Width, Height uint32 }
+			if width != nil && gossh.Unmarshal(req.Payload, &size) == nil && size.Cols > 0 && size.Cols < 1<<16 {
+				width.Store(int64(size.Cols))
+			}
 			if !pass(&gossh.Request{Type: sshInternalRequest}) {
 				return
 			}

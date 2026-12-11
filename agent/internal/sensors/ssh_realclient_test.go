@@ -325,7 +325,9 @@ func checkFixtureHasNoLocalNames(t *testing.T, path string, data []byte) {
 // needs no client and no pseudo-terminal.
 func TestShellFixtureFromOpenSSHOnATerminal(t *testing.T) {
 	cmds, passwords, out, status := replayFixture(t, sshFixturePTY)
-	want := []string{"whoami", "ls", "whoami", "echo acb", "cat note", "id", "sudo -l", "echo done"}
+	// What bash would run for the keys (sshPTYReported): Up recalls
+	// "whoami", Left inserts in the middle, Tab completes notes.txt.
+	want := []string{"whoami", "ls", "whoami", "whoami", "echo abc", "cat notes.txt", "id", "sudo -l", "echo done"}
 	if fmt.Sprintf("%q", cmds) != fmt.Sprintf("%q", want) {
 		t.Errorf("commands = %q, want %q\n%s", cmds, want, out)
 	}

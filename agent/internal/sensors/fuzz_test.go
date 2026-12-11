@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -864,11 +865,44 @@ func FuzzShellLineReader(f *testing.F) {
 	f.Add([]byte("whoamx\x7fi\r\nls\x1b[A\x1b[D\r\x15id\x03\x04a\x04b\n"))
 	f.Add([]byte("\x1b[200~paste\nmore\x1b[201~\r" + strings.Repeat("\x1b", 40) + "O"))
 	f.Add([]byte(strings.Repeat("a", 600) + "\r" + strings.Repeat("é", 300) + "\n\xff\x00"))
+	// Every editing key: arrows and Home/End in both forms, Delete, the
+	// control keys, Tab once and twice, Ctrl-L, Ctrl-R, history.
+	f.Add([]byte("ac\x1b[Db\x1b[C\x1b[H\x1b[F\x1bOH\x1bOF\x1b[1~\x1b[4~\x1b[3~\x01\x05\x02\x06\x15\x0b\x17\x04\r"))
+	f.Add([]byte("\x1b[A\x1b[A\x1b[A\x1b[B\x10\x0e\x7f\x7fx\r\x0c\x12w\t\t\tno\t\x1b[D\x1b[D\té\x1b[D\x7f\r"))
+	f.Add([]byte(strings.Repeat("ab\x1b[D", 300) + "\t\t" + strings.Repeat("\x17", 10) + "\x1b[A" + strings.Repeat("é\x01", 200) + "\r"))
+	f.Add([]byte("\xe2\x82\x1b[D\xac\xf0\x9f\x98\x80\x01\x1b[3~\x1b[5~\x1b[1;5C\x1b\x1b[A\r"))
+	prev := lineEditCheck
+	f.Cleanup(func() { lineEditCheck = prev })
+	var bad string
+	lineEditCheck = func(line []byte, cur int) {
+		at := 0 // the character boundaries, as utf8 decodes the line
+		for at < cur && at < len(line) {
+			_, size := utf8.DecodeRune(line[at:])
+			at += size
+		}
+		if cur < 0 || cur > len(line) || len(line) > shellMaxLine || at != cur {
+			bad = fmt.Sprintf("cursor %d in a line of %d bytes", cur, len(line))
+		}
+	}
+	hist := []string{"ls -l", strings.Repeat("h", shellMaxLine), "é"}
+	var many []string
+	for i := 0; i < 300; i++ {
+		many = append(many, fmt.Sprintf("w%03d%s", i, strings.Repeat("x", 200)))
+	}
 	f.Fuzz(func(t *testing.T, data []byte) {
 		for _, pty := range []bool{false, true} {
 			for _, noEcho := range []bool{false, true} {
-				var echo countingWriter
-				l := newLineReader(bytes.NewReader(data), &echo, pty)
+				bad = ""
+				echo := &maxWriter{}
+				l := newLineReader(bytes.NewReader(data), echo, pty)
+				l.history = func() []string { return hist }
+				l.complete = func(word string, command bool) []string {
+					if command {
+						return many
+					}
+					return []string{"notes.txt"}
+				}
+				const prompt = "alice@fs01:~$ "
 				reads := 0
 				runToCompletion(t, func() {
 					for {
@@ -876,9 +910,12 @@ func FuzzShellLineReader(f *testing.F) {
 						if reads > len(data)+2 {
 							t.Fatalf("pty %v: more reads than bytes", pty)
 						}
-						line, err := l.ReadLine("", noEcho)
+						line, err := l.ReadLine(prompt, noEcho)
 						if len(line) > shellMaxLine {
 							t.Fatalf("pty %v: a line of %d bytes", pty, len(line))
+						}
+						if bad != "" {
+							t.Fatalf("pty %v: %s", pty, bad)
 						}
 						if errors.Is(err, errShellInterrupt) {
 							continue
@@ -891,12 +928,26 @@ func FuzzShellLineReader(f *testing.F) {
 						}
 					}
 				})
-				if !pty && echo.n != 0 {
+				if !pty && echo.n != len(prompt)*echo.writes {
 					t.Fatalf("echoed %d bytes without a PTY", echo.n)
+				}
+				// One key, one write: none past the bound.
+				if echo.max > shellMaxKeyEcho+len(prompt) {
+					t.Fatalf("one key echoed %d bytes", echo.max)
 				}
 			}
 		}
 	})
+}
+
+// maxWriter counts what is written, and the largest write.
+type maxWriter struct{ n, max, writes int }
+
+func (w *maxWriter) Write(p []byte) (int, error) {
+	w.n += len(p)
+	w.max = max(w.max, len(p))
+	w.writes++
+	return len(p), nil
 }
 
 // ciFuzzStep returns the fuzz step of the agent job in ci.yml: the lines

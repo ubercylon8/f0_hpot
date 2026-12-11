@@ -71,21 +71,17 @@ func (s *screen) await(t *testing.T, want string, n int) {
 	t.Fatalf("no %dth %q on the terminal:\n%q", n, want, s.text())
 }
 
-// sshPTYReported is what the shell reports for the keys typed below. The
-// shell swallows the arrow keys (the up arrow recalls nothing, Left and
-// Right do not move the cursor) and drops Tab and Ctrl-L, so three lines
-// differ from what bash would have run: Up and Enter is an empty line that
-// is not reported (bash: "whoami" again), "echo ac", Left, "b", Right is
-// "echo acb" (bash: "echo abc"), and "cat note", Tab is "cat note" (bash:
-// "cat notes.txt"). The Ctrl-C line is not reported, as in bash.
+// sshPTYReported is what the shell reports for the keys typed below: what
+// bash would run. The Ctrl-C line is not reported, as in bash.
 var sshPTYReported = []string{
 	"whoami",
 	"ls",
-	"whoami",   // the mistyped line, corrected with backspace
-	"echo acb", // Left, b, Right: bash would insert in the middle, "echo abc"
-	"cat note", // Tab: bash would complete it, "cat notes.txt"
-	"id",       // after Ctrl-C (nothing reported) and Ctrl-L (nothing to report)
-	"sudo -l",  // one password, Ctrl-C at the second prompt
+	"whoami",        // the mistyped line, corrected with backspace
+	"whoami",        // Up and Enter: the last line again
+	"echo abc",      // Left, b, Right: b goes in before the c
+	"cat notes.txt", // Tab completes the one name
+	"id",            // after Ctrl-C (nothing reported) and Ctrl-L (nothing to report)
+	"sudo -l",       // one password, Ctrl-C at the second prompt
 	"echo done",
 }
 

@@ -102,6 +102,8 @@ type sshConn struct {
 	raw     net.Conn        // closed when a handler panics
 	tokenID string
 	report  Reporter
+	// widths are its sessions' terminal widths (sshSessionWidth).
+	widths sshWidths
 	// refusals counts the forward_refused reports of the connection.
 	refusals atomic.Int64
 	// sessions counts the connection's open session channels.

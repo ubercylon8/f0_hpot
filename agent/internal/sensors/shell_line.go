@@ -6,11 +6,13 @@ package sensors
 import (
 	"errors"
 	"io"
+	"sync/atomic"
 	"unicode/utf8"
 )
 
-// The shell's line reading, written by hand: a few editing keys, the rest
-// of what a terminal sends consumed and dropped. Nothing here grows past
+// The shell's line reading, written by hand: with a PTY, the editing keys
+// bash's readline answers most often (lineEditor), the rest of what a
+// terminal sends consumed and dropped. Nothing here grows past
 // shellMaxLine bytes, whatever arrives.
 
 // errShellInterrupt is Ctrl-C: the line is dropped.
@@ -33,9 +35,15 @@ type lineReader struct {
 	escLen int   // bytes of the escape sequence being swallowed; 0 when none
 	escCSI bool  // the sequence is ESC [ …
 	escSS3 bool  // the sequence is ESC O and one byte
-	// dropping is set while the rest of a character that did not fit is
-	// arriving.
-	dropping bool
+	esc    [shellMaxEscape]byte
+
+	// history answers the lines Up and Down browse; complete the words
+	// Tab may complete (word, and whether it is in a command's place);
+	// width is the terminal's columns. Each may be nil.
+	history  func() []string
+	complete func(word string, command bool) []string
+	width    *atomic.Int64
+	prompt   string // the prompt of the line being read: Ctrl-L redraws it
 }
 
 func newLineReader(r io.Reader, echo io.Writer, pty bool) *lineReader {
@@ -84,6 +92,7 @@ func (l *lineReader) next() (byte, error) {
 // shellMaxLine bytes. The input's end is io.EOF; with a PTY a line not
 // ended by then is dropped, without one it is answered first.
 func (l *lineReader) ReadLine(prompt string, noEcho bool) (string, error) {
+	l.prompt = prompt
 	if prompt != "" {
 		_, _ = io.WriteString(l.echo, prompt)
 	}
@@ -120,10 +129,94 @@ func trimCR(line []byte) string {
 }
 
 func (l *lineReader) readEdited(noEcho bool) (string, error) {
-	line := make([]byte, 0, 64)
-	echo := func(s string) {
-		_, _ = io.WriteString(l.echo, s)
+	if noEcho {
+		return l.readSecret()
 	}
+	ed := &lineEditor{l: l, line: make([]byte, 0, 64)}
+	if l.history != nil {
+		ed.hist = l.history()
+		ed.idx = len(ed.hist)
+	}
+	defer ed.flush()
+	for {
+		b, err := l.next()
+		if err != nil {
+			return "", io.EOF
+		}
+		if l.sawCR {
+			l.sawCR = false
+			if b == '\n' {
+				continue
+			}
+		}
+		if l.escLen > 0 {
+			if seq, done := l.swallowEscape(b); done {
+				ed.escape(seq)
+			}
+			ed.flush()
+			continue
+		}
+		tab := ed.tab
+		ed.tab = false
+		if (b >= 0x80 || len(ed.pend) > 0) && ed.utf8(b) {
+			ed.flush()
+			continue
+		}
+		switch {
+		case b == '\r' || b == '\n':
+			ed.out("\r\n")
+			l.sawCR = b == '\r'
+			return string(ed.line), nil
+		case b == 0x7f || b == 0x08:
+			ed.backspace()
+		case b == 0x01: // Ctrl-A
+			ed.home()
+		case b == 0x05: // Ctrl-E
+			ed.end()
+		case b == 0x02: // Ctrl-B
+			ed.left()
+		case b == 0x06: // Ctrl-F
+			ed.right()
+		case b == 0x15: // Ctrl-U
+			ed.kill(0, ed.cur)
+		case b == 0x0b: // Ctrl-K
+			ed.kill(ed.cur, len(ed.line))
+		case b == 0x17: // Ctrl-W
+			ed.kill(ed.wordStart(), ed.cur)
+		case b == 0x10: // Ctrl-P
+			ed.escape("\x1b[A")
+		case b == 0x0e: // Ctrl-N
+			ed.escape("\x1b[B")
+		case b == 0x0c: // Ctrl-L
+			ed.redraw("\x1b[H\x1b[2J")
+		case b == 0x09:
+			ed.completeWord(tab)
+		case b == 0x12: // Ctrl-R: no search here
+			ed.out("\a")
+		case b == 0x03:
+			ed.out("^C\r\n")
+			return "", errShellInterrupt
+		case b == 0x04:
+			if len(ed.line) == 0 {
+				return "", io.EOF
+			}
+			ed.deleteChar()
+		case b == 0x1b:
+			l.escLen, l.escCSI, l.escSS3 = 1, false, false
+			l.esc[0] = b
+		case b < 0x20:
+			// Dropped.
+		default:
+			ed.insert([]byte{b})
+		}
+		ed.flush()
+	}
+}
+
+// readSecret reads a password: no echo, and no editing but backspace,
+// Ctrl-U, Ctrl-C and Ctrl-D on an empty line.
+func (l *lineReader) readSecret() (string, error) {
+	line := make([]byte, 0, 64)
 	for {
 		b, err := l.next()
 		if err != nil {
@@ -141,26 +234,18 @@ func (l *lineReader) readEdited(noEcho bool) (string, error) {
 		}
 		switch {
 		case b == '\r' || b == '\n':
-			echo("\r\n")
+			_, _ = io.WriteString(l.echo, "\r\n")
 			l.sawCR = b == '\r'
 			return string(line), nil
 		case b == 0x7f || b == 0x08:
 			if len(line) > 0 {
 				_, size := utf8.DecodeLastRune(line)
 				line = line[:len(line)-size]
-				if !noEcho {
-					echo("\b \b")
-				}
 			}
 		case b == 0x15:
-			if !noEcho {
-				for n := utf8.RuneCount(line); n > 0; n-- {
-					echo("\b \b")
-				}
-			}
 			line = line[:0]
 		case b == 0x03:
-			echo("^C\r\n")
+			_, _ = io.WriteString(l.echo, "^C\r\n")
 			return "", errShellInterrupt
 		case b == 0x04:
 			if len(line) == 0 {
@@ -169,45 +254,23 @@ func (l *lineReader) readEdited(noEcho bool) (string, error) {
 		case b == 0x1b:
 			l.escLen, l.escCSI, l.escSS3 = 1, false, false
 		case b < 0x20:
-			// Dropped.
 		default:
-			if l.dropping && b >= 0x80 && b < 0xc0 {
-				continue
-			}
-			l.dropping = false
-			if !l.fits(line, b) {
-				l.dropping = b >= 0xc0
-				continue
-			}
-			line = append(line, b)
-			if !noEcho {
-				_, _ = l.echo.Write([]byte{b})
+			if len(line) < shellMaxLine {
+				line = append(line, b)
 			}
 		}
 	}
 }
 
-// fits reports whether b may join line: it keeps the line within
-// shellMaxLine bytes, and the first byte of a character goes in only when
-// the whole character will fit.
-func (l *lineReader) fits(line []byte, b byte) bool {
-	room := shellMaxLine - len(line)
-	switch {
-	case b >= 0xf0 && b < 0xf8:
-		return room >= 4
-	case b >= 0xe0 && b < 0xf0:
-		return room >= 3
-	case b >= 0xc0 && b < 0xe0:
-		return room >= 2
-	}
-	return room >= 1
-}
-
 // swallowEscape takes b as part of the escape sequence being read: after
 // ESC, '[' starts a CSI sequence ended by a byte from 0x40 to 0x7e, 'O' an
 // SS3 sequence of one more byte, another ESC starts over, and anything else
-// ends it. No sequence is longer than shellMaxEscape bytes.
-func (l *lineReader) swallowEscape(b byte) {
+// ends it. No sequence is longer than shellMaxEscape bytes. When the
+// sequence ends it is answered whole (done), to be acted on or dropped.
+func (l *lineReader) swallowEscape(b byte) (seq string, done bool) {
+	if l.escLen < len(l.esc) {
+		l.esc[l.escLen] = b
+	}
 	l.escLen++
 	end := false
 	switch {
@@ -225,6 +288,13 @@ func (l *lineReader) swallowEscape(b byte) {
 		end = true
 	}
 	if end || l.escLen >= shellMaxEscape {
+		n := min(l.escLen, len(l.esc))
+		seq = string(l.esc[:n])
+		if !end {
+			seq = "" // cut: nothing to act on
+		}
 		l.escLen, l.escCSI, l.escSS3 = 0, false, false
+		return seq, true
 	}
+	return "", false
 }

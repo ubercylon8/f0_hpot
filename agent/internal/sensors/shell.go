@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	glssh "github.com/gliderlabs/ssh"
@@ -83,6 +84,9 @@ type shellEnv struct {
 	Session string
 	// Width is the terminal's width in columns: ls lays names out in it.
 	Width int
+	// LiveWidth is the width as window-change requests set it; each line
+	// takes it into Width as it starts. nil: Width throughout.
+	LiveWidth *atomic.Int64
 	// LastLogin and LastFrom are the previous login the banner shows;
 	// zero: the last of the logins the seed places (lastLogin).
 	LastLogin time.Time
@@ -447,9 +451,7 @@ func runShellIO(env *shellEnv, script string, in io.Reader, out io.Writer, emit 
 		_, _ = rand.Read(b[:])
 		env.Session = hex.EncodeToString(b[:])
 	}
-	if env.Width < 20 || env.Width > 500 {
-		env.Width = 80
-	}
+	env.Width = shellWidth(env.Width)
 	budget := &shellBudget{left: shellMaxOutput}
 	s := &shellSession{env: env, out: &shellOutput{w: out, pty: env.PTY, budget: budget}, emit: emit}
 	env.sess = s
@@ -461,6 +463,13 @@ func runShellIO(env *shellEnv, script string, in io.Reader, out io.Writer, emit 
 		in = gateReader{r: in, e: env}
 	}
 	s.in = newLineReader(in, s.out, env.PTY)
+	if env.LiveWidth == nil {
+		env.LiveWidth = &atomic.Int64{}
+		env.LiveWidth.Store(int64(env.Width))
+	}
+	s.in.width = env.LiveWidth
+	s.in.history = func() []string { return env.History }
+	s.in.complete = env.completions
 	env.startProcesses()
 
 	if script != "" {
@@ -568,6 +577,9 @@ func (s *shellSession) cut() bool {
 func (s *shellSession) runLine(line string) (status int, ran, end bool) {
 	e := s.env
 	defer s.flushLine()
+	if e.LiveWidth != nil {
+		e.Width = shellWidth(int(e.LiveWidth.Load()))
+	}
 	line = truncateUTF8(line, shellMaxLine)
 	if strings.TrimSpace(line) != "" {
 		e.History = append(e.History, line)
@@ -857,6 +869,15 @@ func (e *shellEnv) wait(d time.Duration) {
 // spent its work budget.
 func (e *shellEnv) gone() bool { return e.dropped || e.Ctx != nil && e.Ctx.Err() != nil }
 
+// shellWidth is a terminal's width as the shell takes it: 80 when it is
+// not one a terminal has.
+func shellWidth(w int) int {
+	if w < 20 || w > 500 {
+		return 80
+	}
+	return w
+}
+
 // shellInputTap sees a session's input on its way to the shell; Task 11
 // records through it.
 var shellInputTap = func(r io.Reader) io.Reader { return r }
@@ -876,7 +897,13 @@ func runShell(s glssh.Session, cfg sshConfig, report Reporter) {
 	env.PTY = isPty
 	if isPty {
 		env.Term = shellTerm(pty.Term)
-		env.Width = pty.Window.Width
+		env.Width = shellWidth(pty.Window.Width)
+		// The width window-change requests set (sshFilterSessionRequests
+		// keeps it: the library's own channel for them is not read).
+		if live := sshSessionWidth(s); live != nil {
+			live.CompareAndSwap(0, int64(pty.Window.Width))
+			env.LiveWidth = live
+		}
 	}
 	script := s.RawCommand()
 	env.Exec = script != ""
