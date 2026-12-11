@@ -618,3 +618,247 @@ func TestSMBConfigShareName(t *testing.T) {
 		t.Errorf("files not parsed: %+v", cfg.FS)
 	}
 }
+
+// smb2Commands splits a reply frame into its chained responses.
+func smb2Commands(t *testing.T, frame []byte) [][]byte {
+	t.Helper()
+	reqs, ok := parseSMB2Frame(frame)
+	if !ok {
+		t.Fatalf("a reply frame that does not split: % x", frame)
+	}
+	out := make([][]byte, len(reqs))
+	for i, r := range reqs {
+		out[i] = r.Msg
+	}
+	return out
+}
+
+// guestSession is NEGOTIATE and both SESSION_SETUPs, with fixSMBIDs.
+func guestSession(auth []byte) [][]byte {
+	return [][]byte{
+		smb2NegotiateReq(0, 0x0210),
+		smb2SessionSetupReq(1, 0, spnegoNegTokenInit(ntlmNegotiateMessage())),
+		smb2SessionSetupReq(2, 0x0000100000000001, spnegoNegTokenResp(auth)),
+	}
+}
+
+// One connection reports at most three credentials; the rest are answered
+// as before, counted, and the count is in the connection's summary line.
+func TestSMB2CredentialReportsAreCappedPerConnection(t *testing.T) {
+	fixSMBIDs(t)
+	logs := captureLogSafe(t)
+	frames := [][]byte{smb2NegotiateReq(0, 0x0210)}
+	for i := uint64(0); i < 10; i++ {
+		frames = append(frames,
+			smb2SessionSetupReq(1+2*i, 0, spnegoNegTokenInit(ntlmNegotiateMessage())),
+			smb2SessionSetupReq(2+2*i, 0x0000100000000001, spnegoNegTokenResp(ntlmv2Authenticate())))
+	}
+	var triggers triggerLog
+	rs := runSMB(t, shareConfig(), triggers.report, frames...)
+	if len(rs) != 21 {
+		t.Fatalf("%d replies, want 21", len(rs))
+	}
+	for i := 2; i < 21; i += 2 {
+		if st := le32At(rs[i], 8); st != 0 {
+			t.Errorf("AUTHENTICATE %d answered %#x", i/2, st)
+		}
+	}
+	if n := countEvents(triggers.all(), "ntlm_credentials"); n != 3 {
+		t.Errorf("%d ntlm_credentials reports, want 3", n)
+	}
+	if line := logs.line("commands: "); !strings.HasSuffix(line, "; credentials not reported: 7") {
+		t.Errorf("summary %q", line)
+	}
+
+	// Sixteen AUTHENTICATEs in one compound frame: three reports.
+	var chained [][]byte
+	for i := uint64(0); i < smb2MaxCompound; i++ {
+		chained = append(chained, smb2SessionSetupReq(3+i, 0x0000100000000001, spnegoNegTokenResp(ntlmv2Authenticate())))
+	}
+	triggers = triggerLog{}
+	rs = runSMB(t, shareConfig(), triggers.report, append(guestSession(ntlmv2Authenticate()), chain(chained...))...)
+	if len(rs) != 4 || len(smb2Commands(t, rs[3])) != smb2MaxCompound {
+		t.Fatalf("%d replies", len(rs))
+	}
+	if n := countEvents(triggers.all(), "ntlm_credentials"); n != 3 {
+		t.Errorf("compound: %d ntlm_credentials reports, want 3", n)
+	}
+}
+
+// Names are reported cleaned and capped, and the connection keeps the
+// cleaned ones for its later reports; the cracking line is built from the
+// names as sent, and left out when one of them is over 256 bytes.
+func TestSMB2ReportedNamesAreCleanedAndCapped(t *testing.T) {
+	fixSMBIDs(t)
+	long := strings.Repeat("u", 20000)
+	for _, c := range []struct {
+		name               string
+		auth               []byte
+		user, domain, host string
+		line               bool
+	}{
+		{"a 20 000-byte user name", ntlmAuthenticateMessage("CORP", long, "WS01", make([]byte, 24), make([]byte, 60)),
+			strings.Repeat("u", maxReportName), "CORP", "WS01", false},
+		{"U+202E in the domain", ntlmAuthenticateMessage("C‮ORP", "alice", "WS\x1b01", make([]byte, 24), make([]byte, 60)),
+			"alice", "C?ORP", "WS?01", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var triggers triggerLog
+			var in []byte
+			frames := guestSession(c.auth)
+			for _, f := range frames[1:] {
+				in = append(in, netbiosFrame(f)...)
+			}
+			conn := newScriptConn(in)
+			sc := newSMB2Conn(newSMBTransport(conn), "tok", Resolve(map[string]interface{}{"agent_hostname": "h"}, "smb"), shareConfig(), triggers.report)
+			serveSMB2(sc, frames[0])
+			all := triggers.all()
+			if len(all) != 1 {
+				t.Fatalf("%d reports", len(all))
+			}
+			d := all[0].Detail
+			if d["username"] != c.user || d["domain"] != c.domain || d["host"] != c.host {
+				t.Errorf("reported %q %q %q, want %q %q %q", d["username"], d["domain"], d["host"], c.user, c.domain, c.host)
+			}
+			if sc.user != c.user || sc.domain != c.domain {
+				t.Errorf("the connection keeps %q %q", sc.user, sc.domain)
+			}
+			line, ok := d["hashcat"].(string)
+			if ok != c.line {
+				t.Fatalf("hashcat %q, want one: %v", line, c.line)
+			}
+			if ok && !strings.HasPrefix(line, "alice::C‮ORP:") {
+				t.Errorf("hashcat %q is not built from the names as sent", line)
+			}
+		})
+	}
+}
+
+// The Related flag of a request is echoed in its response.
+func TestSMB2CompoundResponsesEchoTheRelatedFlag(t *testing.T) {
+	fixSMBIDs(t)
+	a := smb2Req(0x0003, 3, 0x0000100000000001, 0, make([]byte, 8))
+	b := smb2Req(0x0003, 4, 0x0000100000000001, 0, make([]byte, 8))
+	binary.LittleEndian.PutUint32(b[16:20], smb2FlagsRelated)
+	rs := runSMB(t, shareConfig(), discardTriggers, append(guestSession(ntlmv2Authenticate()), chain(a, b))...)
+	if len(rs) != 4 {
+		t.Fatalf("%d replies", len(rs))
+	}
+	cmds := smb2Commands(t, rs[3])
+	if len(cmds) != 2 {
+		t.Fatalf("%d responses in the compound reply", len(cmds))
+	}
+	if f0, f1 := le32At(cmds[0], 16), le32At(cmds[1], 16); f0 != 0x1 || f1 != 0x5 {
+		t.Errorf("flags %#x %#x, want 0x1 0x5", f0, f1)
+	}
+	if next := le32At(rs[3], 20); next == 0 || next%8 != 0 {
+		t.Errorf("first NextCommand %d", next)
+	}
+}
+
+// A connection is served smb2MaxRequests commands, then closed.
+func TestSMB2StopsAfterMaxRequests(t *testing.T) {
+	frames := [][]byte{smb2NegotiateReq(0, 0x0210)}
+	echo := smb2Req(0x000d, 1, 0, 0, []byte{4, 0, 0, 0})
+	for sent := 1; sent <= smb2MaxRequests+16; sent += smb2MaxCompound {
+		var batch [][]byte
+		for i := 0; i < smb2MaxCompound; i++ {
+			batch = append(batch, echo)
+		}
+		frames = append(frames, chain(batch...))
+	}
+	rs := runSMB(t, smbConfig{}, discardTriggers, frames...)
+	answered := 0
+	for _, r := range rs {
+		answered += len(smb2Commands(t, r))
+	}
+	if answered != smb2MaxRequests {
+		t.Fatalf("%d commands answered, want %d", answered, smb2MaxRequests)
+	}
+	if len(rs) >= len(frames) {
+		t.Errorf("every one of %d frames got a reply", len(frames))
+	}
+}
+
+// DialectCount 0 is refused with STATUS_INVALID_PARAMETER and negotiation
+// stays open.
+func TestSMB2NegotiateWithNoDialects(t *testing.T) {
+	rs := runSMB(t, smbConfig{}, discardTriggers, smb2NegotiateReq(0), smb2NegotiateReq(1, 0x0210))
+	if len(rs) != 2 {
+		t.Fatalf("%d replies, want 2", len(rs))
+	}
+	if st := le32At(rs[0], 8); st != 0xC000000D {
+		t.Errorf("status %#x, want INVALID_PARAMETER", st)
+	}
+	if st, d := le32At(rs[1], 8), le16At(rs[1], 68); st != 0 || d != 0x0210 {
+		t.Errorf("then %#x, dialect %#x", st, d)
+	}
+}
+
+// The per-message idle is smbIdle with a share and smbIdleNoShare without,
+// on SMB2 and on SMB1, NetBIOS-framed and raw.
+func TestSMBIdleDependsOnTheShare(t *testing.T) {
+	savedIdle, savedNoShare := smbIdle, smbIdleNoShare
+	smbIdle, smbIdleNoShare = 3*time.Second, 100*time.Millisecond
+	t.Cleanup(func() { smbIdle, smbIdleNoShare = savedIdle, savedNoShare })
+	quiet := captureLogSafe(t)
+	_ = quiet
+
+	ext := smb1NegotiateRequest(smb1Flags2Unicode | smb1Flags2Status32 | smb1Flags2ExtSecurity | smb1Flags2LongNames)
+	protocols := map[string][2][]byte{
+		"SMB2": {smb2NegotiateReq(0, 0x0210), smb2SessionSetupReq(1, 0, spnegoNegTokenInit(ntlmNegotiateMessage()))},
+		"SMB1": {ext, smb1SessionSetupExtended(spnegoNegTokenInit(ntlmNegotiateMessage()))},
+	}
+	for proto, msgs := range protocols {
+		for _, raw := range []bool{false, true} {
+			for _, share := range []bool{false, true} {
+				name := proto + map[bool]string{false: " NetBIOS", true: " raw"}[raw] + map[bool]string{false: " without a share", true: " with a share"}[share]
+				t.Run(name, func(t *testing.T) {
+					cfg := smbConfig{}
+					if share {
+						cfg = shareConfig()
+					}
+					client, server := net.Pipe()
+					defer client.Close()
+					done := make(chan struct{})
+					go func() {
+						defer close(done)
+						handleSMBConn(server, "tok", Resolve(nil, "smb"), cfg, discardTriggers)
+					}()
+					send := func(m []byte) error {
+						if !raw {
+							m = netbiosFrame(m)
+						}
+						_ = client.SetWriteDeadline(time.Now().Add(time.Second))
+						_, err := client.Write(m)
+						return err
+					}
+					recv := func() error {
+						_ = client.SetReadDeadline(time.Now().Add(time.Second))
+						_, err := client.Read(make([]byte, 64<<10))
+						return err
+					}
+					if err := send(msgs[0]); err != nil {
+						t.Fatal(err)
+					}
+					if err := recv(); err != nil {
+						t.Fatalf("no reply to the first message: %v", err)
+					}
+					time.Sleep(400 * time.Millisecond)
+					err := send(msgs[1])
+					if err == nil {
+						err = recv()
+					}
+					if share && err != nil {
+						t.Errorf("with a share the second message, 400 ms later, was not answered: %v", err)
+					}
+					if !share && err == nil {
+						t.Error("without a share the second message, 400 ms later, was answered")
+					}
+					client.Close()
+					<-done
+				})
+			}
+		}
+	}
+}

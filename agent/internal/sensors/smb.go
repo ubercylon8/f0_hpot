@@ -78,8 +78,21 @@ func parseSMBConfig(cfg map[string]interface{}) smbConfig {
 // intruder more than it protects.
 var smbShareConnTotal = 300 * time.Second
 
-// smbIdle is the read deadline for each message after the first.
-var smbIdle = 60 * time.Second
+// smbIdle is the read deadline for each message after the first when a
+// share is configured; smbIdleNoShare without one, as before there was a
+// share to browse.
+var (
+	smbIdle        = 60 * time.Second
+	smbIdleNoShare = 5 * time.Second
+)
+
+// idle is how long the sensor waits for a connection's next message.
+func (c smbConfig) idle() time.Duration {
+	if c.Share != "" {
+		return smbIdle
+	}
+	return smbIdleNoShare
+}
 
 // smbNewID returns 8 random non-zero bytes as a session (or file) id;
 // tests make it a counter.
@@ -96,6 +109,27 @@ var smbNewID = func() uint64 {
 			return id
 		}
 	}
+}
+
+// smbMaxCredentialReports is the most credential reports one connection
+// makes. Further logons are answered as before and only counted: a client
+// that repeats SESSION_SETUP cannot flood the spool.
+const smbMaxCredentialReports = 3
+
+// smbCredentials counts a connection's credential reports.
+type smbCredentials struct {
+	reported, unreported int
+}
+
+// take is true while the connection may report one more; otherwise it
+// counts the one not reported.
+func (s *smbCredentials) take() bool {
+	if s.reported < smbMaxCredentialReports {
+		s.reported++
+		return true
+	}
+	s.unreported++
+	return false
 }
 
 // smbMaxFrame is the largest SMB message (NetBIOS frame) the sensor reads.

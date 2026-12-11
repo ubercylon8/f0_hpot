@@ -258,14 +258,6 @@ func handleRDPCredSSP(tlsConn net.Conn, tokenID string, id Identity, report Repo
 	}
 }
 
-// spnegoContinue is the NegTokenResp carrying the NTLM CHALLENGE once
-// NTLMSSP has been selected: negState accept-incomplete and the
-// responseToken, without supportedMech, which only the first reply
-// carries (RFC 4178 4.2.2).
-func spnegoContinue(ntlm []byte) []byte {
-	return negTokenResp(negStateField(negStateAcceptIncomplete), derTLV(0xa2, derTLV(0x04, ntlm)))
-}
-
 // upgradeRDPToTLS wraps an established RDP connection in TLS using the
 // sensor's certificate, checked again for this handshake. Returns nil if
 // there is no certificate or the handshake fails (client rejected).

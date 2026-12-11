@@ -318,7 +318,7 @@ func FuzzSMBFraming(f *testing.F) {
 			// Every successful read consumes input, so this ends when the
 			// script runs out.
 			for {
-				if _, err := tr.readMsg(); err != nil {
+				if _, err := tr.readMsg(time.Second); err != nil {
 					return
 				}
 			}
@@ -341,8 +341,8 @@ func FuzzSMB1Conn(f *testing.F) {
 		netbiosFrame(smb1LegacySetup(smb1Flags2LongNames|smb1Flags2Unicode, 13,
 			make([]byte, 24), make([]byte, 24), "alice", "WORKGROUP", "Unix", "Samba"))))
 	f.Add(ext) // direct TCP
-	if fixture, err := os.ReadFile(smb1FixtureLegacySetup); err == nil {
-		f.Add(concat(netbiosFrame(smb1NegotiateRequest(smb1Flags2LongNames|smb1Flags2Unicode)), netbiosFrame(fixture)))
+	if fixture, err := os.ReadFile(smb1FixtureLegacy); err == nil {
+		f.Add(fixture)
 	} else {
 		f.Fatal(err)
 	}

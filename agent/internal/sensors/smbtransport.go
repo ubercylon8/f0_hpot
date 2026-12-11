@@ -49,8 +49,10 @@ func (t *smbTransport) readHead() ([]byte, error) {
 	}
 }
 
-// readMsg reads the next message using the detected framing.
-func (t *smbTransport) readMsg() ([]byte, error) {
+// readMsg reads the next message using the detected framing, waiting at
+// most idle for it to begin. Both framings are bounded the same way.
+func (t *smbTransport) readMsg(idle time.Duration) ([]byte, error) {
+	_ = t.conn.SetReadDeadline(time.Now().Add(idle))
 	if t.raw {
 		return t.rawReadMessage(nil)
 	}
@@ -71,9 +73,9 @@ func (t *smbTransport) readMsg() ([]byte, error) {
 
 // rawReadMessage accumulates bytes until a short silence or EOF, then
 // truncates to the first complete SMB message in the buffer. Without a
-// prefix it first waits, under the deadline the caller set, for the
-// message to begin: the silence that ends a message is not the idle time
-// between two.
+// prefix it first waits, under the deadline readMsg set, for the message
+// to begin: the silence that ends a message is not the idle time between
+// two.
 func (t *smbTransport) rawReadMessage(prefix []byte) ([]byte, error) {
 	buf := prefix
 	chunk := make([]byte, 4096)
@@ -92,7 +94,6 @@ func (t *smbTransport) rawReadMessage(prefix []byte) ([]byte, error) {
 			break // timeout/EOF: work with what we have
 		}
 	}
-	t.conn.SetReadDeadline(time.Time{}) // clear for next round
 	if len(buf) < 4 {
 		return nil, errBadFrame
 	}

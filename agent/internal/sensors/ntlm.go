@@ -346,6 +346,25 @@ func HashcatLine(auth *ntlmAuth) string {
 	return ""
 }
 
+// The most a reported cracking line takes from a client: a user or domain
+// of maxHashcatName bytes and responses of maxHashcatResponse bytes. One
+// event then stays far below the spool's 64 KiB, whatever a client sends.
+const (
+	maxHashcatName     = 256
+	maxHashcatResponse = 4096
+)
+
+// reportableHashcatLine is HashcatLine, or "" when the user or domain is
+// longer than maxHashcatName bytes or a response longer than
+// maxHashcatResponse: the report then goes without its line.
+func reportableHashcatLine(auth *ntlmAuth) string {
+	if len(auth.Username) > maxHashcatName || len(auth.Domain) > maxHashcatName ||
+		len(auth.LmResponse) > maxHashcatResponse || len(auth.NtlmResponse) > maxHashcatResponse {
+		return ""
+	}
+	return HashcatLine(auth)
+}
+
 // ntlmv2MinResponse is the shortest NTLMv2 response (MS-NLMP 2.2.2.8):
 // NTProofStr 16, then the fixed 28 bytes of the client challenge structure
 // before its AV pairs.

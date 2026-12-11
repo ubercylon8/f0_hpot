@@ -89,19 +89,30 @@ func buildSMB1NegotiateResponse(req []byte, id Identity) []byte {
 }
 
 // selectDialectIndex picks "NT LM 0.12" from the client's dialect list
-// (SMB1 negotiate request: WordCount=0, ByteCount, null-terminated strings).
+// (SMB1 negotiate request: WordCount=0, ByteCount, null-terminated
+// strings), or -1 when the client does not offer it: no other SMB1
+// dialect is served.
 func selectDialectIndex(req []byte) int {
-	if len(req) < 37 {
-		return 0
-	}
-	dialects := smb1Dialects(req)
-	for i, name := range dialects {
+	for i, name := range smb1Dialects(req) {
 		// Dialect entries are prefixed with a 0x02 format byte.
 		if name == "\x02NT LM 0.12" {
 			return i
 		}
 	}
-	return len(dialects) - 1 // last offered dialect as fallback
+	return -1
+}
+
+// buildSMB1NoDialectResponse is the NEGOTIATE response for a client that
+// offers no dialect the server supports (MS-CIFS 2.2.4.52.2): WordCount 1,
+// DialectIndex 0xFFFF, ByteCount 0.
+func buildSMB1NoDialectResponse(req []byte) []byte {
+	out := make([]byte, 32, 38)
+	copy(out[0:4], "\xffSMB")
+	out[4] = smb1CmdNegotiate
+	out[9] = req[9]
+	binary.LittleEndian.PutUint16(out[10:12], binary.LittleEndian.Uint16(req[10:12])&^0x0800)
+	copy(out[12:32], req[12:32])
+	return append(out, 1, 0xff, 0xff, 0, 0)
 }
 
 // smb1Dialects returns the dialect strings of an SMB1 NEGOTIATE request,
@@ -256,8 +267,15 @@ const smb1MaxLegacyName = 256
 // ok is false unless WordCount is 13 and both passwords lie inside the
 // message; a name without its terminator runs to the end of the data.
 func smb1LegacyNames(buf []byte) (account, domain string, ok bool) {
+	account, domain, _, ok = smb1LegacyNamesCut(buf)
+	return account, domain, ok
+}
+
+// smb1LegacyNamesCut is smb1LegacyNames that also says whether a name was
+// cut to smb1MaxLegacyName characters.
+func smb1LegacyNamesCut(buf []byte) (account, domain string, cut, ok bool) {
 	if len(buf) < 61 || buf[32] != 13 {
-		return "", "", false
+		return "", "", false, false
 	}
 	oemLen := int(binary.LittleEndian.Uint16(buf[47:49]))
 	uniLen := int(binary.LittleEndian.Uint16(buf[49:51]))
@@ -267,22 +285,22 @@ func smb1LegacyNames(buf []byte) (account, domain string, ok bool) {
 	}
 	pos := 61 + oemLen + uniLen
 	if pos > end {
-		return "", "", false
+		return "", "", false, false
 	}
 	unicode := binary.LittleEndian.Uint16(buf[10:12])&0x8000 != 0
 	if unicode && pos%2 == 1 {
 		pos++
 	}
 	data := buf[min(pos, end):end]
-	account, data = smb1String(data, unicode)
-	domain, _ = smb1String(data, unicode)
-	return account, domain, true
+	account, data, cutAccount := smb1String(data, unicode)
+	domain, _, cutDomain := smb1String(data, unicode)
+	return account, domain, cutAccount || cutDomain, true
 }
 
 // smb1String reads one null-terminated string from the front of data, OEM
 // or UTF-16LE, and returns it, cut to smb1MaxLegacyName characters, with
-// what follows its terminator.
-func smb1String(data []byte, unicode bool) (string, []byte) {
+// what follows its terminator and whether it was cut.
+func smb1String(data []byte, unicode bool) (string, []byte, bool) {
 	var raw, rest []byte
 	if unicode {
 		i := 0
@@ -305,17 +323,17 @@ func smb1String(data []byte, unicode bool) (string, []byte) {
 		s = string(raw)
 	}
 	if r := []rune(s); len(r) > smb1MaxLegacyName {
-		s = string(r[:smb1MaxLegacyName])
+		return string(r[:smb1MaxLegacyName]), rest, true
 	}
-	return s, rest
+	return s, rest, false
 }
 
 // handleSMB1LegacySetup captures credentials from a legacy (non-SPNEGO)
 // Session Setup AndX: the OEM and Unicode password fields carry the LM and
 // NT responses to the negotiate's challenge, and the data names the account
 // and its domain (smb1LegacyNames).
-func handleSMB1LegacySetup(t *smbTransport, buf []byte, challenge [8]byte, uid uint16, tokenID string, id Identity, report Reporter) {
-	account, domain, ok := smb1LegacyNames(buf)
+func handleSMB1LegacySetup(t *smbTransport, buf []byte, challenge [8]byte, uid uint16, tokenID string, id Identity, creds *smbCredentials, report Reporter) {
+	account, domain, cut, ok := smb1LegacyNamesCut(buf)
 	if !ok {
 		return
 	}
@@ -325,7 +343,8 @@ func handleSMB1LegacySetup(t *smbTransport, buf []byte, challenge [8]byte, uid u
 	uniPwd := buf[61+oemLen : 61+oemLen+uniLen]
 
 	// An account of the form "DOMAIN\user" names its domain only when
-	// PrimaryDomain does not.
+	// PrimaryDomain does not: when both are given, PrimaryDomain wins and
+	// the account is reported as sent.
 	if domain == "" {
 		if slash := strings.LastIndex(account, "\\"); slash >= 0 {
 			domain = account[:slash]
@@ -333,28 +352,36 @@ func handleSMB1LegacySetup(t *smbTransport, buf []byte, challenge [8]byte, uid u
 		}
 	}
 
-	line := HashcatLine(&ntlmAuth{
-		Username:     account,
-		Domain:       domain,
-		LmResponse:   oemPwd,
-		NtlmResponse: uniPwd,
-		Challenge:    challenge,
-	})
-	log.Printf("[smb1] captured legacy credentials user=%q domain=%q from %s",
-		account, domain, remoteIP(t.conn))
-	report(Trigger{
-		Sensor:   "smb",
-		TokenID:  tokenID,
-		Severity: "high",
-		Detail: withHashcat(map[string]interface{}{
-			"event":     "legacy_credentials",
-			"protocol":  "SMB1-legacy",
-			"source_ip": remoteIP(t.conn),
-			"username":  account,
-			"domain":    domain,
-		}, line),
-		SeenAt: time.Now().UTC(),
-	})
+	if creds.take() {
+		// The line is built from the names as sent, so that it cracks; a
+		// name cut to smb1MaxLegacyName would not.
+		line := ""
+		if !cut {
+			line = reportableHashcatLine(&ntlmAuth{
+				Username:     account,
+				Domain:       domain,
+				LmResponse:   oemPwd,
+				NtlmResponse: uniPwd,
+				Challenge:    challenge,
+			})
+		}
+		user, dom := reportName(account), reportName(domain)
+		log.Printf("[smb1] captured legacy credentials user=%q domain=%q from %s",
+			user, dom, remoteIP(t.conn))
+		report(Trigger{
+			Sensor:   "smb",
+			TokenID:  tokenID,
+			Severity: "high",
+			Detail: withHashcat(map[string]interface{}{
+				"event":     "legacy_credentials",
+				"protocol":  "SMB1-legacy",
+				"source_ip": remoteIP(t.conn),
+				"username":  user,
+				"domain":    dom,
+			}, line),
+			SeenAt: time.Now().UTC(),
+		})
+	}
 	_ = t.writeMsg(buildSMB1SessionSetupReply(buf, statusLogonFailure, uid, nil, id))
 }
 
@@ -376,6 +403,13 @@ func handleSMB1(t *smbTransport, firstMsg []byte, tokenID string, id Identity, c
 			return
 		}
 	}
+	if selectDialectIndex(firstMsg) < 0 {
+		_ = t.writeMsg(buildSMB1NoDialectResponse(firstMsg))
+		return
+	}
+	// One connection makes at most smbMaxCredentialReports credential
+	// reports; this path ends after its first.
+	var creds smbCredentials
 	var challenge [8]byte
 	if clientRequestedExtendedSecurity(firstMsg) {
 		if err := t.writeMsg(buildSMB1NegotiateResponse(firstMsg, id)); err != nil {
@@ -396,8 +430,9 @@ func handleSMB1(t *smbTransport, firstMsg []byte, tokenID string, id Identity, c
 	// Held across round trips so the AUTHENTICATE can be scored against
 	// the challenge we actually issued (extended-security path).
 	var serverChallenge [8]byte
+	challenged := false
 	for i := 0; i < 4; i++ {
-		buf, err := t.readMsg()
+		buf, err := t.readMsg(cfg.idle())
 		if err != nil || len(buf) < 35 {
 			return
 		}
@@ -405,7 +440,7 @@ func handleSMB1(t *smbTransport, firstMsg []byte, tokenID string, id Identity, c
 			return
 		}
 		if !clientRequestedExtendedSecurity(firstMsg) {
-			handleSMB1LegacySetup(t, buf, challenge, uid, tokenID, id, report)
+			handleSMB1LegacySetup(t, buf, challenge, uid, tokenID, id, &creds, report)
 			return
 		}
 		blob := findNTLMBlob(buf)
@@ -418,7 +453,7 @@ func handleSMB1(t *smbTransport, firstMsg []byte, tokenID string, id Identity, c
 			if err != nil {
 				return
 			}
-			serverChallenge = chal
+			serverChallenge, challenged = chal, true
 			resp := spnegoChallenge(chalMsg)
 			uid += 0x10
 			if err := t.writeMsg(buildSMB1SessionSetupReply(buf, statusMoreProcessing, uid, resp, id)); err != nil {
@@ -432,23 +467,29 @@ func handleSMB1(t *smbTransport, firstMsg []byte, tokenID string, id Identity, c
 				return
 			}
 			auth.Challenge = serverChallenge
-			line := HashcatLine(auth)
-			log.Printf("[smb1] captured credentials user=%q domain=%q host=%q from %s",
-				auth.Username, auth.Domain, auth.Host, remoteIP(t.conn))
-			report(Trigger{
-				Sensor:   "smb",
-				TokenID:  tokenID,
-				Severity: "high",
-				Detail: withHashcat(map[string]interface{}{
-					"event":     "ntlm_credentials",
-					"protocol":  "SMB1",
-					"source_ip": remoteIP(t.conn),
-					"username":  auth.Username,
-					"domain":    auth.Domain,
-					"host":      auth.Host,
-				}, line),
-				SeenAt: time.Now().UTC(),
-			})
+			if creds.take() {
+				line := ""
+				if challenged {
+					line = reportableHashcatLine(auth)
+				}
+				user, domain, host := reportName(auth.Username), reportName(auth.Domain), reportName(auth.Host)
+				log.Printf("[smb1] captured credentials user=%q domain=%q host=%q from %s",
+					user, domain, host, remoteIP(t.conn))
+				report(Trigger{
+					Sensor:   "smb",
+					TokenID:  tokenID,
+					Severity: "high",
+					Detail: withHashcat(map[string]interface{}{
+						"event":     "ntlm_credentials",
+						"protocol":  "SMB1",
+						"source_ip": remoteIP(t.conn),
+						"username":  user,
+						"domain":    domain,
+						"host":      host,
+					}, line),
+					SeenAt: time.Now().UTC(),
+				})
+			}
 			_ = t.writeMsg(buildSMB1SessionSetupReply(buf, statusLogonFailure, uid, nil, id))
 			return
 

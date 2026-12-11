@@ -235,3 +235,13 @@ func TestSPNEGOTokensAreNilWhenAFieldIs(t *testing.T) {
 		t.Error("a 4 KiB challenge did not round-trip")
 	}
 }
+
+func TestSPNEGOContinueIsNilWhenTheTokenIs(t *testing.T) {
+	if got := spnegoContinue(make([]byte, 0x10000)); got != nil {
+		t.Errorf("spnegoContinue of 0x10000 bytes = %d bytes, want nil", len(got))
+	}
+	msg := append(append([]byte(nil), ntlmMagic...), 0x02, 0, 0, 0)
+	if got := findNTLMBlob(spnegoContinue(msg)); !bytes.Equal(got, msg) {
+		t.Error("spnegoContinue does not carry the message")
+	}
+}

@@ -8,6 +8,9 @@ import (
 )
 
 func TestSelectDialect(t *testing.T) {
+	if got := selectDialectIndex(smb1NegotiateDialects("LANMAN1.0")); got != -1 {
+		t.Errorf("without NT LM 0.12: %d, want -1", got)
+	}
 	dialects := [][]byte{
 		[]byte("\x02PC NETWORK PROGRAM 1.0"), []byte("\x02LANMAN1.0"),
 		[]byte("\x02Windows for Workgroups 3.1a"), []byte("\x02LM1.2X002"),
@@ -178,26 +181,122 @@ func TestSMB1LegacyNegotiateResponseHasTheNTLMLayout(t *testing.T) {
 	}
 }
 
-// smb1FixtureLegacySetup is smbclient's legacy Session Setup AndX, recorded
-// with SMB1 forced and SPNEGO off (smbclient -m NT1 --option='client min
-// protocol=NT1' --option='client use spnego=no', user alice, password x,
-// in a namespace with the host name ws01). Its strings are Unicode, and
-// the data reaches the names at an odd offset, so a pad byte comes first.
-const smb1FixtureLegacySetup = "testdata/smb/smbclient-nt1-legacy-setup.bin"
+// smb1FixtureLegacy is what smbclient sent with SMB1 forced and SPNEGO off
+// (smbclient -m NT1 --option='client min protocol=NT1' --option='client
+// use spnego=no', user alice, password x, in a namespace with the host
+// name ws01): its NEGOTIATE and its legacy Session Setup AndX, each in its
+// NetBIOS frame. The setup's strings are Unicode and the data reaches the
+// names at an odd offset, so a pad byte comes first.
+const smb1FixtureLegacy = "testdata/smb/smbclient-nt1-legacy.bin"
 
-func TestSMB1LegacyNamesFromARealClient(t *testing.T) {
-	m, err := os.ReadFile(smb1FixtureLegacySetup)
+func TestSMB1LegacySetupFromARealClient(t *testing.T) {
+	stream, err := os.ReadFile(smb1FixtureLegacy)
 	if err != nil {
 		t.Fatal(err)
 	}
+	frames := netbiosReplies(t, stream)
+	if len(frames) != 2 {
+		t.Fatalf("premise: %d frames, want the negotiate and the setup", len(frames))
+	}
+	m := frames[1]
 	if m[32] != 13 || binary.LittleEndian.Uint16(m[10:12])&smb1Flags2Unicode == 0 {
 		t.Fatalf("premise: WordCount %d, flags2 %#x", m[32], binary.LittleEndian.Uint16(m[10:12]))
 	}
 	if (61+int(binary.LittleEndian.Uint16(m[47:49]))+int(binary.LittleEndian.Uint16(m[49:51])))%2 != 1 {
 		t.Fatal("premise: the names do not start at an odd offset")
 	}
-	account, domain, ok := smb1LegacyNames(m)
-	if !ok || account != "alice" || domain != "WORKGROUP" {
-		t.Fatalf("got %q %q %v, want alice WORKGROUP", account, domain, ok)
+
+	var triggers triggerLog
+	conn := newScriptConn(stream)
+	handleSMBConn(conn, "tok", Resolve(map[string]interface{}{"agent_hostname": "h"}, "smb"), smbConfig{}, triggers.report)
+	var got []Trigger
+	for _, tr := range triggers.all() {
+		if tr.Detail["event"] == "legacy_credentials" {
+			got = append(got, tr)
+		}
+	}
+	if len(got) != 1 {
+		t.Fatalf("%d legacy_credentials reports, want 1", len(got))
+	}
+	d := got[0].Detail
+	if d["username"] != "alice" || d["domain"] != "WORKGROUP" {
+		t.Errorf("username %q domain %q, want alice WORKGROUP", d["username"], d["domain"])
+	}
+	// The client answered with NTLMv2 (mode 5600): user::domain:challenge:
+	// NTProofStr:blob, the challenge being the one this run issued.
+	reply := netbiosReplies(t, conn.Written())[0]
+	chal := hexLower(reply[69:77])
+	line, _ := d["hashcat"].(string)
+	f := strings.Split(line, ":")
+	if len(f) != 6 || f[0] != "alice" || f[1] != "" || f[2] != "WORKGROUP" || f[3] != chal || len(f[4]) != 32 || len(f[5]) == 0 {
+		t.Errorf("hashcat %q, want alice::WORKGROUP:%s:<32 hex>:<blob>", line, chal)
+	}
+}
+
+// When the account is "DOMAIN\user" and PrimaryDomain is also given,
+// PrimaryDomain wins and the account is reported as sent.
+func TestSMB1LegacyPrimaryDomainWinsOverADomainInTheAccount(t *testing.T) {
+	var triggers triggerLog
+	setup := smb1LegacySetup(smb1Flags2LongNames, 13, make([]byte, 24), make([]byte, 24), `CORP\alice`, "WORKGROUP", "Unix", "Samba")
+	handleSMBConn(newScriptConn(concat(netbiosFrame(smb1NegotiateRequest(smb1Flags2LongNames)), netbiosFrame(setup))),
+		"tok", Resolve(map[string]interface{}{"agent_hostname": "h"}, "smb"), smbConfig{}, triggers.report)
+	all := triggers.all()
+	if len(all) != 2 || all[1].Detail["username"] != `CORP\alice` || all[1].Detail["domain"] != "WORKGROUP" {
+		t.Fatalf("triggers %+v", all)
+	}
+}
+
+// Names a client sends are reported cleaned and capped on every SMB1 path:
+// control characters as '?', at most maxReportName bytes.
+func TestSMB1ReportedNamesAreCleaned(t *testing.T) {
+	id := Resolve(map[string]interface{}{"agent_hostname": "h"}, "smb")
+	legacy := smb1LegacySetup(smb1Flags2LongNames, 13, make([]byte, 24), make([]byte, 24), "al\x1bice", "WORK\x1bGROUP", "Unix", "Samba")
+	var triggers triggerLog
+	handleSMBConn(newScriptConn(concat(netbiosFrame(smb1NegotiateRequest(smb1Flags2LongNames)), netbiosFrame(legacy))),
+		"tok", id, smbConfig{}, triggers.report)
+	all := triggers.all()
+	if len(all) != 2 || all[1].Detail["username"] != "al?ice" || all[1].Detail["domain"] != "WORK?GROUP" {
+		t.Fatalf("legacy: %+v", all)
+	}
+	// hashcatSafe refuses a control character in the raw name: no line.
+	if line, ok := all[1].Detail["hashcat"]; ok {
+		t.Errorf("legacy hashcat %q", line)
+	}
+
+	ext := smb1NegotiateRequest(smb1Flags2Unicode | smb1Flags2Status32 | smb1Flags2ExtSecurity | smb1Flags2LongNames)
+	long := strings.Repeat("u", 20000)
+	triggers = triggerLog{}
+	handleSMBConn(newScriptConn(concat(netbiosFrame(ext),
+		netbiosFrame(smb1SessionSetupExtended(spnegoNegTokenInit(ntlmNegotiateMessage()))),
+		netbiosFrame(smb1SessionSetupExtended(spnegoNegTokenResp(
+			ntlmAuthenticateMessage("C\u202eORP", long, "WS\x1b01", nil, make([]byte, 60))))))),
+		"tok", id, smbConfig{}, triggers.report)
+	all = triggers.all()
+	if len(all) != 2 {
+		t.Fatalf("extended: %d triggers", len(all))
+	}
+	d := all[1].Detail
+	if u, _ := d["username"].(string); u != strings.Repeat("u", maxReportName) {
+		t.Errorf("username of %d bytes", len(u))
+	}
+	if d["domain"] != "C?ORP" || d["host"] != "WS?01" {
+		t.Errorf("domain %q host %q", d["domain"], d["host"])
+	}
+	if _, ok := d["hashcat"]; ok {
+		t.Error("a 20 000-byte user name still produced a cracking line")
+	}
+}
+
+// A client that offers no dialect the sensor supports gets the short
+// answer: WordCount 1, DialectIndex 0xFFFF, ByteCount 0.
+func TestSMB1NegotiateWithoutASupportedDialect(t *testing.T) {
+	rs := runSMB(t, smbConfig{}, discardTriggers,
+		smb1NegotiateDialects("PC NETWORK PROGRAM 1.0", "LANMAN1.0"),
+		smb1SessionSetupLegacy())
+	if len(rs) != 1 {
+		t.Fatalf("%d replies, want 1 and then the end of the connection", len(rs))
+	}
+	if r := rs[0]; len(r) != 37 || r[32] != 1 || r[33] != 0xff || r[34] != 0xff || r[35] != 0 || r[36] != 0 {
+		t.Fatalf("reply % x", r)
 	}
 }

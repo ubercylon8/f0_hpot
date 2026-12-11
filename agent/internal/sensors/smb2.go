@@ -229,6 +229,7 @@ type smb2Conn struct {
 	// mechSelected: a SPNEGO reply has named NTLMSSP already.
 	mechSelected bool
 
+	creds     smbCredentials
 	commands  []string // names in first-seen order, for the summary line
 	notServed []string
 }
@@ -264,8 +265,7 @@ func serveSMB2(c *smb2Conn, first []byte) {
 	served := 0
 	for {
 		if frame == nil {
-			_ = c.t.conn.SetReadDeadline(time.Now().Add(smbIdle))
-			f, err := c.t.readMsg()
+			f, err := c.t.readMsg(c.cfg.idle())
 			if err != nil {
 				return
 			}
@@ -357,6 +357,10 @@ func (c *smb2Conn) negotiate(req smb2Request) smb2Result {
 	if count > smb2MaxDialects || len(m) < 100+2*count {
 		return smb2Result{Close: true, NoReply: true}
 	}
+	if count == 0 {
+		// Fail the request (MS-SMB2 3.3.5.3.1); negotiation is still open.
+		return smb2Result{Status: statusInvalidParameter}
+	}
 	dialects := make([]uint16, count)
 	for i := range dialects {
 		dialects[i] = binary.LittleEndian.Uint16(m[100+2*i:])
@@ -408,27 +412,33 @@ func (c *smb2Conn) sessionSetup(req smb2Request) smb2Result {
 			return smb2Result{Status: statusInvalidParameter, Close: true}
 		}
 		auth.Challenge = c.challenge
-		line := ""
-		if c.challenged {
-			// Without a challenge of ours the responses answer nothing
-			// hashcat can be given.
-			line = HashcatLine(auth)
+		// What the connection keeps for later reports, and what this one
+		// carries, is the cleaned name; the line is built from the names
+		// as sent, so that it cracks.
+		user, domain, host := reportName(auth.Username), reportName(auth.Domain), reportName(auth.Host)
+		if c.creds.take() {
+			line := ""
+			if c.challenged {
+				// Without a challenge of ours the responses answer nothing
+				// hashcat can be given.
+				line = reportableHashcatLine(auth)
+			}
+			log.Printf("[smb] captured credentials user=%q domain=%q host=%q from %s",
+				user, domain, host, c.ip)
+			c.report(Trigger{
+				Sensor:   "smb",
+				TokenID:  c.tokenID,
+				Severity: "high",
+				Detail: withHashcat(map[string]interface{}{
+					"event":     "ntlm_credentials",
+					"source_ip": c.ip,
+					"username":  user,
+					"domain":    domain,
+					"host":      host,
+				}, line),
+				SeenAt: time.Now().UTC(),
+			})
 		}
-		log.Printf("[smb] captured credentials user=%q domain=%q host=%q from %s",
-			auth.Username, auth.Domain, auth.Host, c.ip)
-		c.report(Trigger{
-			Sensor:   "smb",
-			TokenID:  c.tokenID,
-			Severity: "high",
-			Detail: withHashcat(map[string]interface{}{
-				"event":     "ntlm_credentials",
-				"source_ip": c.ip,
-				"username":  auth.Username,
-				"domain":    auth.Domain,
-				"host":      auth.Host,
-			}, line),
-			SeenAt: time.Now().UTC(),
-		})
 		if c.cfg.Share == "" {
 			return smb2Result{Status: statusLogonFailure, Close: true}
 		}
@@ -436,7 +446,7 @@ func (c *smb2Conn) sessionSetup(req smb2Request) smb2Result {
 		if auth.Username == "" && len(auth.NtlmResponse) == 0 {
 			flags = smb2SessionFlagIsNull
 		}
-		c.authed, c.user, c.domain = true, auth.Username, auth.Domain
+		c.authed, c.user, c.domain = true, user, domain
 		var accept []byte
 		if wrapped {
 			accept = spnegoAccept()
@@ -494,5 +504,9 @@ func (c *smb2Conn) logSummary() {
 	if len(c.notServed) > 0 {
 		notServed = strings.Join(c.notServed, " ")
 	}
-	log.Printf("[smb] %s commands: %s; not served: %s", c.ip, strings.Join(c.commands, " "), notServed)
+	unreported := ""
+	if c.creds.unreported > 0 {
+		unreported = fmt.Sprintf("; credentials not reported: %d", c.creds.unreported)
+	}
+	log.Printf("[smb] %s commands: %s; not served: %s%s", c.ip, strings.Join(c.commands, " "), notServed, unreported)
 }

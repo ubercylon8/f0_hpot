@@ -69,6 +69,14 @@ func spnegoChallenge(ntlm []byte) []byte {
 	)
 }
 
+// spnegoContinue is the NegTokenResp carrying the NTLM CHALLENGE once
+// NTLMSSP has been selected: negState accept-incomplete and the
+// responseToken, without supportedMech, which only the first reply
+// carries (RFC 4178 4.2.2). Nil when the message is too long for one.
+func spnegoContinue(ntlm []byte) []byte {
+	return negTokenResp(negStateField(negStateAcceptIncomplete), derWrap(0xa2, derTLV(0x04, ntlm)))
+}
+
 // spnegoAccept is the NegTokenResp that ends the exchange: accept-completed.
 func spnegoAccept() []byte {
 	return negTokenResp(negStateField(negStateAcceptCompleted))
