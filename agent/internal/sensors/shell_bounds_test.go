@@ -5,7 +5,9 @@ package sensors
 
 import (
 	"fmt"
+	"io"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -155,5 +157,64 @@ func TestSSHSecondLoginSeesTheFirst(t *testing.T) {
 	}
 	if pid2 <= pid1 {
 		t.Errorf("bash is %d at the first login and %d at the second", pid1, pid2)
+	}
+}
+
+// floodReader feeds a session n lines that each set something the session
+// keeps (a variable, an alias, an exported name, history) or pipe data
+// between commands, all printing nothing, and samples the heap after
+// line at and at the end.
+type floodReader struct {
+	n, i, at int
+	buf      []byte
+	heap     [2]uint64
+}
+
+func heapInuse() uint64 {
+	runtime.GC()
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return m.HeapInuse
+}
+
+func (f *floodReader) Read(p []byte) (int, error) {
+	if len(f.buf) == 0 {
+		if f.i == f.at {
+			f.heap[0] = heapInuse()
+		}
+		if f.i == f.n {
+			f.heap[1] = heapInuse()
+			return 0, io.EOF
+		}
+		v := strings.Repeat("v", 200)
+		f.buf = []byte(fmt.Sprintf("V%d=%s%d; alias a%d='ls %s'; export E%d=%d; cat /etc/passwd | grep -v x%d | sort | uniq >/dev/null # %s\n",
+			f.i, v, f.i, f.i, v, f.i, f.i, f.i, strings.Repeat("h", 200)))
+		f.i++
+	}
+	n := copy(p, f.buf)
+	f.buf = f.buf[n:]
+	return n, nil
+}
+
+// A session flooded with lines that each add a variable, an alias, an
+// export and a history line, and pipe a file through four commands, holds
+// no more after 20000 lines than after 2000: every per-session store is
+// bounded, and the pipes' buffers are not kept.
+func TestShellHeapStaysFlatUnderAFlood(t *testing.T) {
+	env := testShellEnv(t, "alice")
+	f := &floodReader{n: 20000, at: 2000}
+	var events int
+	status := runShellIO(env, "", f, io.Discard, func(shellEvent) { events++ })
+	if f.heap[1] == 0 {
+		t.Fatalf("the session ended before the flood did (status %d)", status)
+	}
+	if grew := int64(f.heap[1]) - int64(f.heap[0]); grew > 1<<20 {
+		t.Errorf("the heap grew %d bytes from line 2000 to line 20000", grew)
+	}
+	if len(env.vars) > shellMaxVars || len(env.aliases) > shellMaxVars || len(env.History) > shellMaxHistory {
+		t.Errorf("the session holds %d variables, %d aliases, %d history lines", len(env.vars), len(env.aliases), len(env.History))
+	}
+	if events != shellMaxCommands+1 {
+		t.Errorf("%d events reported, want %d and one session_truncated", events, shellMaxCommands)
 	}
 }

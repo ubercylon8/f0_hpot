@@ -76,6 +76,8 @@ func checkBashCases(t *testing.T, cases []bashCase) {
 func TestShellBuiltinsAnswerAsBash(t *testing.T) {
 	sixty := "printf '0123456789%s'" + strings.Repeat(" a", 60)
 	checkBashCases(t, []bashCase{
+		// bash -c reads no .bashrc, but keeps an alias it is given.
+		{script: "alias a=b; alias; alias ll", out: "alias a='b'\n", err: "bash: line 1: alias: ll: not found\n", status: 1},
 		{script: "echo ok", out: "ok\n"},
 		{script: `echo -e "\x6F\x6B"`, out: "ok\n"},
 		{script: `echo "\x6F\x6B"`, out: "\\x6F\\x6B\n"},

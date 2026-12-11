@@ -137,11 +137,13 @@ func (e *shellEnv) keepVar(name string, v shellVar) {
 	e.varNames = append(e.varNames, name)
 }
 
-// aliasTable is an interactive shell's aliases: Ubuntu's .bashrc's, and
-// those set in the session.
+// aliasTable is the session's aliases: Ubuntu's .bashrc's in an
+// interactive shell, and those set in the session.
 func (e *shellEnv) aliasTable() map[string]string {
-	if !e.interactive() {
-		return nil
+	if e.aliases == nil && !e.interactive() {
+		// bash -c reads no .bashrc: no aliases until one is set (and
+		// none is expanded).
+		e.aliases = map[string]string{}
 	}
 	if e.aliases == nil {
 		e.aliases = map[string]string{
@@ -559,7 +561,7 @@ func (e *shellEnv) alias(args []string, x *shellIO) int {
 	for _, a := range args {
 		name, value, set := strings.Cut(a, "=")
 		if set {
-			if table != nil && (len(table) < shellMaxVars || table[name] != "") {
+			if len(table) < shellMaxVars || table[name] != "" {
 				table[name] = truncateUTF8(value, shellMaxVarLen)
 			}
 			continue
