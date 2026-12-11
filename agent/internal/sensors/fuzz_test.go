@@ -730,6 +730,7 @@ func FuzzShellLine(f *testing.F) {
 		f.Add(append([]byte{mode}, "cat 'a b' \"c\\\"d\" `id` $(id) > /tmp/x | tee y; ps aux; w; env; history; uname -a"...))
 		f.Add(append([]byte{mode}, "\x1b[A\x1b[200~ls\x1b[201~\r\x00\xff\xfe\x04"...))
 		f.Add(append([]byte{mode | 4}, "sudo -C"...))
+		f.Add(append([]byte{mode}, "sudo -S id\nhunter2\nsudo -Su root -n id\nx\n"...))
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
 		if len(data) == 0 {

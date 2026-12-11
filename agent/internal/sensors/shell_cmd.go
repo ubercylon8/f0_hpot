@@ -353,14 +353,10 @@ func (e *shellEnv) dotNodes(p string) []shellNode {
 		self.mode, self.links = "drwx------", 5
 	}
 	nodes := []shellNode{self, parent}
-	for _, f := range []struct {
-		name string
-		size int
-	}{{".bash_logout", 220}, {".bashrc", 3771}, {".profile", 807}} {
-		if e.UID == 0 && f.name == ".bash_logout" {
-			continue
+	for _, f := range e.dotFiles() {
+		if _, ok := e.dotFile(f.name); ok {
+			nodes = append(nodes, shellNode{name: f.name, mode: "-rw-r--r--", links: 1, owner: e.User, group: e.User, size: len(f.text), mod: e.stamp("home", inst)})
 		}
-		nodes = append(nodes, shellNode{name: f.name, mode: "-rw-r--r--", links: 1, owner: e.User, group: e.User, size: f.size, mod: e.stamp("home", inst)})
 	}
 	return nodes
 }
@@ -377,6 +373,9 @@ func (e *shellEnv) file(p string) (data []byte, decoy DecoyFile, isDecoy, found,
 	if dir == e.Home {
 		if f, ok := e.FS.Lookup(name); ok && f.Name == name {
 			return f.Data, f, true, true, false
+		}
+		if text, ok := e.dotFile(name); ok {
+			return []byte(text), DecoyFile{}, false, true, false
 		}
 		return nil, DecoyFile{}, false, false, false
 	}
@@ -486,6 +485,9 @@ func (e *shellEnv) run(argv []string, in *lineReader, out io.Writer, emit func(s
 		return 0, false, DecoyFile{}, false
 	}
 	args := argv[1:]
+	if !shellBuiltins[argv[0]] {
+		e.fork()
+	}
 	switch argv[0] {
 	case "whoami":
 		fmt.Fprintln(out, e.User)
@@ -523,6 +525,10 @@ func (e *shellEnv) run(argv []string, in *lineReader, out io.Writer, emit func(s
 	}
 	return 0, false, DecoyFile{}, false
 }
+
+// shellBuiltins are the commands bash runs itself, in no process of their
+// own.
+var shellBuiltins = map[string]bool{"cd": true, "pwd": true, "history": true, "exit": true, "logout": true}
 
 func (e *shellEnv) id(args []string, out io.Writer) int {
 	var flags string
@@ -911,50 +917,54 @@ type shellProc struct {
 	comm, args string
 }
 
+// procs are the host's processes and the session's: sshd's privileged
+// child (not for root), the user's systemd, sshd's child, bash (in an exec,
+// when the script runs more than one command) and ps itself.
 func (e *shellEnv) procs(psArgs string) []shellProc {
-	boot := e.boot()
-	j := 280 + e.seedN("pid-journald", 120)
-	resolved := 560 + e.seedN("pid-resolved", 150)
-	sshd := 900 + e.seedN("pid-sshd", 300)
-	priv := 2000 + e.seedN("pid-session", 60000)
-	at := func(sec int) time.Time { return boot.Add(time.Duration(sec) * time.Second) }
-	procs := []shellProc{
-		{"root", 1, 0, "0.0", "0.6", 22356, 13184, "?", "Ss", at(0), 7, "systemd", "/sbin/init"},
-		{"root", 2, 0, "0.0", "0.0", 0, 0, "?", "S", at(0), 0, "kthreadd", "[kthreadd]"},
-		{"root", j, 1, "0.0", "0.8", 50292, 16384, "?", "Ss", at(2), 2, "systemd-journal", "/usr/lib/systemd/systemd-journald"},
-		{"root", j + 38 + e.seedN("pid-udevd", 20), 1, "0.0", "0.3", 25948, 6528, "?", "Ss", at(2), 1, "systemd-udevd", "/usr/lib/systemd/systemd-udevd"},
-		{"systemd-resolve", resolved, 1, "0.0", "0.6", 21452, 12800, "?", "Ss", at(4), 0, "systemd-resolve", "/usr/lib/systemd/systemd-resolved"},
-		{"root", resolved + 90 + e.seedN("pid-cron", 40), 1, "0.0", "0.1", 7196, 2688, "?", "Ss", at(5), 0, "cron", "/usr/sbin/cron -f -P"},
-		{"syslog", resolved + 140 + e.seedN("pid-rsyslogd", 40), 1, "0.0", "0.2", 222508, 5888, "?", "Ssl", at(5), 0, "rsyslogd", "/usr/sbin/rsyslogd -n -iNONE"},
-		{"root", sshd, 1, "0.0", "0.3", 12020, 7936, "?", "Ss", at(6), 0, "sshd", "sshd: /usr/sbin/sshd -D [listener] 0 of 10-100 startups"},
+	procs, _ := e.hostProcs()
+	listener := 0
+	for _, p := range procs {
+		if p.comm == "sshd" {
+			listener = p.pid
+		}
 	}
-	tty, notty := "pts/0", "?"
+	m := e.machine()
+	add := func(p shellProc) {
+		p.rss = p.rss * (95 + e.seedN("session-size/"+p.args, 11)) / 100 &^ 3
+		p.mem = fmt.Sprintf("%.1f", float64(p.rss)*100/float64(m.memKB))
+		p.cpu = "0.0"
+		procs = append(procs, p)
+	}
+	tty, link := "pts/0", e.User+"@pts/0"
 	if !e.PTY {
-		tty = notty
+		tty, link = "?", e.User+"@notty"
 	}
-	userSSHD := priv + 100 + e.seedN("pid-child", 30)
+	parent := listener
+	if e.UID != 0 {
+		add(shellProc{user: "root", pid: e.pid.priv, ppid: listener, vsz: 14876, rss: 9216, tty: "?", stat: "Ss", start: e.started, comm: "sshd", args: "sshd: " + e.User + " [priv]"})
+		parent = e.pid.priv
+	}
+	add(shellProc{user: e.User, pid: e.pid.manager, ppid: 1, vsz: 20112, rss: 11264, tty: "?", stat: "Ss", start: e.started, comm: "systemd", args: "/usr/lib/systemd/systemd --user"})
+	add(shellProc{user: e.User, pid: e.pid.sdpam, ppid: e.pid.manager, vsz: 21148, rss: 3516, tty: "?", stat: "S", start: e.started, comm: "(sd-pam)", args: "(sd-pam)"})
+	childStat := "S"
 	if e.UID == 0 {
-		userSSHD = priv
-	} else {
-		procs = append(procs, shellProc{"root", priv, sshd, "0.0", "0.4", 14876, 9216, "?", "Ss", e.started, 0, "sshd", "sshd: " + e.User + " [priv]"})
+		childStat = "Ss"
 	}
-	link := e.User + "@pts/0"
-	if !e.PTY {
-		link = e.User + "@notty"
-	}
-	procs = append(procs, shellProc{e.User, userSSHD, priv, "0.0", "0.3", 15024, 6904, "?", "S", e.started, 0, "sshd", "sshd: " + link})
-	bash := userSSHD + 1
-	if e.UID == 0 {
-		procs[len(procs)-1].ppid, procs[len(procs)-1].stat = sshd, "Ss"
-	}
-	if !e.Exec {
-		procs = append(procs, shellProc{e.User, bash, userSSHD, "0.0", "0.2", 8648, 5376, tty, "Ss", e.started, 0, "bash", "-bash"})
+	add(shellProc{user: e.User, pid: e.pid.child, ppid: parent, vsz: 15024, rss: 6904, tty: "?", stat: childStat, start: e.started, comm: "sshd", args: "sshd: " + link})
+	psParent := e.pid.child
+	switch {
+	case !e.Exec:
+		add(shellProc{user: e.User, pid: e.pid.bash, ppid: e.pid.child, vsz: 8648, rss: 5376, tty: tty, stat: "Ss", start: e.started, comm: "bash", args: "-bash"})
+		psParent = e.pid.bash
+	case e.execMany:
+		add(shellProc{user: e.User, pid: e.pid.bash, ppid: e.pid.child, vsz: 7760, rss: 3584, tty: tty, stat: "Ss", start: e.started, comm: "bash", args: "bash -c " + e.script})
+		psParent = e.pid.bash
 	}
 	stat := "R+"
 	if !e.PTY {
 		stat = "R"
 	}
-	procs = append(procs, shellProc{e.User, bash + e.runs, bash, "0.0", "0.2", 11320, 4608, tty, stat, e.Now().UTC(), 0, "ps", strings.TrimSpace("ps " + psArgs)})
+	add(shellProc{user: e.User, pid: e.lastPID, ppid: psParent, vsz: 11320, rss: 4608, tty: tty, stat: stat, start: e.Now().UTC(), comm: "ps", args: strings.TrimSpace("ps " + psArgs)})
 	return procs
 }
 
@@ -979,7 +989,9 @@ func (e *shellEnv) ps(args []string, out io.Writer) {
 	all := e.procs(joined)
 	var rows []shellProc
 	for _, p := range all {
-		mine := p.user == e.User && (p.tty != "?" || !e.PTY)
+		// ps alone: the user's processes on the invoker's terminal (none
+		// in an exec, whose processes have none either).
+		mine := p.user == e.User && (p.tty == "pts/0") == e.PTY
 		if every || mine {
 			rows = append(rows, p)
 		}
@@ -1039,7 +1051,8 @@ func (e *shellEnv) w(out io.Writer) {
 	if users == 1 {
 		plural = ""
 	}
-	fmt.Fprintf(out, " %s up %s,  %d user%s,  load average: 0.00, 0.01, 0.05\n", now.Format("15:04:05"), uptime, users, plural)
+	load := e.loadAvg()
+	fmt.Fprintf(out, " %s up %s,  %d user%s,  load average: %.2f, %.2f, %.2f\n", now.Format("15:04:05"), uptime, users, plural, load[0], load[1], load[2])
 	fmt.Fprintln(out, "USER     TTY      FROM             LOGIN@   IDLE   JCPU   PCPU WHAT")
 	if e.PTY {
 		from := e.RemoteIP
@@ -1063,18 +1076,47 @@ func (e *shellEnv) env(out io.Writer) {
 }
 
 // sudo as root runs the rest of the line through the table; for anyone
-// else it asks for a password, with a PTY, and refuses each one.
+// else it asks for a password, with a PTY or with -S (from the session's
+// input), and refuses each one.
 func (e *shellEnv) sudo(args []string, in *lineReader, out io.Writer, emit func(shellEvent)) (status int, exit bool, file DecoyFile, hasFile bool) {
-	list, shell := false, false
+	list, shell, stdin, nonInteractive := false, false, false, false
 	i := 0
+options:
 	for ; i < len(args) && strings.HasPrefix(args[i], "-"); i++ {
-		switch a := args[i]; {
-		case a == "-l" || a == "--list":
+		a := args[i]
+		switch {
+		case a == "--":
+			i++
+			break options
+		case a == "--list":
 			list = true
-		case a == "-i" || a == "-s" || a == "-su":
+		case a == "--stdin":
+			stdin = true
+		case a == "--non-interactive":
+			nonInteractive = true
+		case a == "--login" || a == "--shell":
 			shell = true
-		case (a == "-u" || a == "-g" || a == "-C" || a == "-D" || a == "-h") && i+1 < len(args):
-			i++ // the option's value
+		case strings.HasPrefix(a, "--"):
+		default:
+			for j := 1; j < len(a); j++ {
+				switch a[j] {
+				case 'l':
+					list = true
+				case 'S':
+					stdin = true
+				case 'n':
+					nonInteractive = true
+				case 'i', 's':
+					shell = true
+				case 'u', 'g', 'C', 'D', 'h', 'p', 'U', 'r', 't', 'T', 'R':
+					// An option with a value: the rest of the word, or
+					// the next one.
+					if j == len(a)-1 && i+1 < len(args) {
+						i++
+					}
+					continue options
+				}
+			}
 		}
 	}
 	command := args[min(i, len(args)):]
@@ -1098,17 +1140,45 @@ func (e *shellEnv) sudo(args []string, in *lineReader, out io.Writer, emit func(
 			"usage: sudo -e [-ABkNnS] [-C num] [-D directory] [-g group] [-h host] [-p\n            prompt] [-R directory] [-T timeout] [-u user] file ...\n")
 		return 1, false, DecoyFile{}, false
 	}
+	switch {
+	case nonInteractive:
+		fmt.Fprint(out, "sudo: a password is required\n")
+		return 1, false, DecoyFile{}, false
+	case stdin:
+		return e.askPasswords(in, out, emit, "[sudo] password for "+e.User+": "), false, DecoyFile{}, false
+	}
 	if !e.PTY {
 		fmt.Fprint(out, "sudo: a terminal is required to read the password; either use the -S option to read from standard input or configure an askpass helper\nsudo: a password is required\n")
 		return 1, false, DecoyFile{}, false
 	}
-	for try := 1; try <= shellMaxSudoTries; try++ {
-		pw, err := in.ReadLine("[sudo] password for "+e.User+": ", true)
+	return e.askPasswords(in, out, emit, "[sudo] password for "+e.User+": "), false, DecoyFile{}, false
+}
+
+// askPasswords asks for sudo's password up to three times and refuses
+// each, as pam_unix does after a pause. The lines read are passwords,
+// reported as sudo_password and never as commands; with a PTY they are not
+// echoed. Ctrl-C or the input's end stops it.
+func (e *shellEnv) askPasswords(in *lineReader, out io.Writer, emit func(shellEvent), prompt string) int {
+	for try := 0; try < shellMaxSudoTries; try++ {
+		fmt.Fprint(out, prompt)
+		pw, err := in.ReadLine("", true)
+		if errors.Is(err, errShellInterrupt) {
+			return 1
+		}
 		if err != nil {
-			if !errors.Is(err, errShellInterrupt) {
+			if e.PTY {
 				fmt.Fprint(out, "\n")
 			}
-			return 1, false, DecoyFile{}, false
+			fmt.Fprint(out, "sudo: no password was provided\n")
+			switch try {
+			case 0:
+				fmt.Fprint(out, "sudo: a password is required\n")
+			case 1:
+				fmt.Fprint(out, "sudo: 1 incorrect password attempt\n")
+			default:
+				fmt.Fprintf(out, "sudo: %d incorrect password attempts\n", try)
+			}
+			return 1
 		}
 		emit(shellEvent{Event: "sudo_password", Detail: map[string]interface{}{
 			"password": truncateUTF8(pw, shellMaxPassword),
@@ -1117,10 +1187,10 @@ func (e *shellEnv) sudo(args []string, in *lineReader, out io.Writer, emit func(
 		if shellSudoDelay > 0 {
 			time.Sleep(shellSudoDelay)
 		}
-		if try < shellMaxSudoTries {
+		if try < shellMaxSudoTries-1 {
 			fmt.Fprint(out, "Sorry, try again.\n")
 		}
 	}
 	fmt.Fprintf(out, "sudo: %d incorrect password attempts\n", shellMaxSudoTries)
-	return 1, false, DecoyFile{}, false
+	return 1
 }

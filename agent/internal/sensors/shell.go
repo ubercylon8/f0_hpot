@@ -83,12 +83,23 @@ type shellEnv struct {
 	// zero: one Seed places before Since.
 	LastLogin time.Time
 	LastFrom  string
+	// PIDs hands out the sensor's process ids; nil: the session's own.
+	PIDs *shellPIDs
 
 	started     time.Time // the session's start
 	command     string    // the command being run, as reported
 	line        int       // the line being run: of the script, or read
 	historyBase int       // lines dropped from History
-	runs        int       // commands run, for the pid ps shows itself with
+	pid         shellSessionPIDs
+	lastPID     int    // the id of the last command run in a process of its own
+	hostMax     int    // the pid the host's own processes reached
+	script      string // an exec's script, as ps shows it
+	execMany    bool   // the exec's script runs more than one command
+}
+
+// shellSessionPIDs are the ids of a session's processes.
+type shellSessionPIDs struct {
+	priv, manager, sdpam, child, bash int
 }
 
 // shellUserName is a login name the shell takes as its user; any other is
@@ -163,15 +174,23 @@ func (e *shellEnv) installed() time.Time {
 		time.Duration(e.seedN("install-secs", 86400))*time.Second)
 }
 
-// lastLogin is the previous login the banner shows.
+// lastLogin is the previous login the banner shows: the one recorded, or
+// one the seed places for this user.
 func (e *shellEnv) lastLogin() (time.Time, string) {
 	if !e.LastLogin.IsZero() && e.LastFrom != "" {
 		return e.LastLogin, e.LastFrom
 	}
-	at := e.Since.Add(-time.Duration(1+e.seedN("last-days", 30))*24*time.Hour -
-		time.Duration(e.seedN("last-secs", 86400))*time.Second)
-	from := fmt.Sprintf("10.%d.%d.%d", e.seedN("last-a", 256), e.seedN("last-b", 256), 1+e.seedN("last-c", 254))
-	return at, from
+	at := e.Since.Add(-time.Duration(1+e.seedN("last-days/"+e.User, 30))*24*time.Hour -
+		time.Duration(e.seedN("last-secs/"+e.User, 86400))*time.Second)
+	return at, shellLastFrom(e.Seed, "first/"+e.User)
+}
+
+// shellLastFrom is the address a later login is shown the earlier one came
+// from: never the real one (an intruder's, or the operator's own), but a
+// private address on the honeypot's admin network, one for each source.
+func shellLastFrom(seed [32]byte, from string) string {
+	e := shellEnv{Seed: seed}
+	return fmt.Sprintf("10.%d.%d.%d", e.seedN("admin-net-a", 256), e.seedN("admin-net-b", 256), 2+e.seedN("from/"+from, 252))
 }
 
 // prompt is bash's on Ubuntu: user@host:dir$ (# for root).
@@ -287,9 +306,18 @@ func runShellIO(env *shellEnv, script string, in io.Reader, out io.Writer, emit 
 	}
 	s := &shellSession{env: env, out: &shellOutput{w: out, pty: env.PTY, left: shellMaxOutput}, emit: emit}
 	s.in = newLineReader(in, s.out, env.PTY)
+	env.startProcesses()
 
 	if script != "" {
 		env.Exec = true
+		env.script = reportText(script, shellMaxLine)
+		commands := 0
+		for _, line := range strings.Split(script, "\n") {
+			if commands += len(splitCommands(truncateUTF8(line, shellMaxLine))); commands > 1 {
+				env.execMany = true
+				break
+			}
+		}
 		for i, line := range strings.Split(script, "\n") {
 			env.line = i + 1
 			st, ran, end := s.runLine(line)
@@ -368,7 +396,6 @@ func (s *shellSession) runLine(line string) (status int, ran, end bool) {
 		if shellRedirectsOutput(cmd) {
 			w = io.Discard
 		}
-		e.runs++
 		st, exit, file, hasFile := e.run(shellArgv(cmd, e.Home), s.in, w, s.report)
 		if hasFile && s.pending != nil {
 			s.pending.Detail["file"] = file.Name
@@ -451,8 +478,9 @@ func runShell(s glssh.Session, cfg sshConfig, report Reporter) {
 	}
 	script := s.RawCommand()
 	env.Exec = script != ""
+	env.PIDs = cfg.PIDs
 	if isPty && cfg.Logins != nil {
-		env.LastLogin, env.LastFrom = cfg.Logins.swap(env.User, env.Now().UTC(), env.RemoteIP)
+		env.LastLogin, env.LastFrom = cfg.Logins.swap(env.User, env.Now().UTC(), shellLastFrom(env.Seed, env.RemoteIP))
 	}
 	login := reportName(s.User())
 	status := runShellIO(env, script, shellInputTap(s), s, func(ev shellEvent) {
@@ -500,8 +528,8 @@ const shellMaxLogins = 64
 
 func newShellLogins() *shellLogins { return &shellLogins{last: map[string]shellLogin{}} }
 
-// swap records a login of user at from, and answers the one before it
-// (zero when there was none).
+// swap records a login of user at from (an address shellLastFrom made), and
+// answers the one before it (zero when there was none).
 func (l *shellLogins) swap(user string, at time.Time, from string) (time.Time, string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -510,4 +538,65 @@ func (l *shellLogins) swap(user string, at time.Time, from string) (time.Time, s
 		l.last[user] = shellLogin{at: at, from: from}
 	}
 	return prev.at, prev.from
+}
+
+// shellPIDs hands out a sensor's process ids. Each is above the last one
+// given and above what the host's own activity since boot would have
+// reached by now, so ids rise between logins as on a real host and none
+// repeats within a run.
+type shellPIDs struct {
+	mu   sync.Mutex
+	boot time.Time
+	last int
+}
+
+// shellPIDMax is the kernel's pid_max on a 64-bit Ubuntu.
+const shellPIDMax = 4194304
+
+func newShellPIDs() *shellPIDs { return &shellPIDs{} }
+
+// take answers the next id for e, gap ids after the last one.
+func (p *shellPIDs) take(e *shellEnv, gap int) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if boot := e.boot(); !boot.Equal(p.boot) {
+		p.boot, p.last = boot, 0
+	}
+	p.last = max(p.last, e.pidFloor())
+	p.last += max(gap, 1)
+	if p.last > shellPIDMax {
+		p.last = 300 + gap // the kernel starts over above its own
+	}
+	return p.last
+}
+
+// startProcesses gives the session its processes: sshd's privileged
+// child (not for root), the user's systemd and sshd's child, and bash.
+func (e *shellEnv) startProcesses() {
+	if e.PIDs == nil {
+		e.PIDs = newShellPIDs()
+	}
+	gap := 3 + e.seedN(fmt.Sprintf("session-gap/%d", e.PIDs.peek()), 40)
+	if e.UID != 0 {
+		e.pid.priv = e.PIDs.take(e, gap)
+		gap = 2 + e.seedN("manager-gap", 3)
+	}
+	e.pid.manager = e.PIDs.take(e, gap)
+	e.pid.sdpam = e.PIDs.take(e, 1)
+	e.pid.child = e.PIDs.take(e, 1+e.seedN("child-gap", 3))
+	e.pid.bash = e.PIDs.take(e, 1)
+	e.lastPID = e.pid.bash
+}
+
+// peek answers the last id given.
+func (p *shellPIDs) peek() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.last
+}
+
+// fork answers the id of a new process of the session.
+func (e *shellEnv) fork() int {
+	e.lastPID = e.PIDs.take(e, 1)
+	return e.lastPID
 }

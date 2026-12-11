@@ -78,6 +78,8 @@ type sshConfig struct {
 	Since time.Time
 	// Logins is the last login of each user; serveSSH makes one.
 	Logins *shellLogins
+	// PIDs hands out the shell's process ids; serveSSH makes it.
+	PIDs *shellPIDs
 }
 
 // sshConnKey holds a connection's sshConn in its gliderlabs context.
@@ -190,6 +192,9 @@ func serveSSH(ctx context.Context, ln net.Listener, cfg sshConfig, report Report
 	tokenID := cfg.TokenID
 	if cfg.Logins == nil {
 		cfg.Logins = newShellLogins()
+	}
+	if cfg.PIDs == nil {
+		cfg.PIDs = newShellPIDs()
 	}
 	if cfg.Since.IsZero() {
 		cfg.Since = time.Now().UTC()

@@ -13,6 +13,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strings"
 	"sync"
@@ -166,10 +167,10 @@ func TestShellCommands(t *testing.T) {
 		{"root", "cat /etc/shadow", matches(`(?m)^root:\$y\$j9T\$[./0-9A-Za-z]{22}\$[./0-9A-Za-z]{43}:\d+:0:99999:7:::$`), 0},
 		{"root", "cat /etc/shadow", matches(`(?m)^daemon:\*:\d+:0:99999:7:::$`), 0},
 		{"alice", "cat notes.txt /nope", exact("secret notes\ncat: /nope: No such file or directory\n"), 1},
-		{"alice", "ps", matches(`^    PID TTY          TIME CMD\n +\d+ \?        00:00:00 sshd\n +\d+ \?        00:00:00 ps\n$`), 0},
+		{"alice", "ps", matches(`^    PID TTY          TIME CMD\n +\d+ \?        00:00:00 systemd\n +\d+ \?        00:00:00 \(sd-pam\)\n +\d+ \?        00:00:00 sshd\n +\d+ \?        00:00:00 ps\n$`), 0},
 		{"alice", "ps aux", has("USER         PID %CPU %MEM    VSZ   RSS TTY      STAT START   TIME COMMAND\n", "/sbin/init", "[kthreadd]", "cron", "sshd: alice [priv]", "ps aux"), 0},
 		{"alice", "ps -ef", has("UID          PID    PPID  C STIME TTY          TIME CMD\n", "/usr/sbin/rsyslogd"), 0},
-		{"alice", "w", has("load average: 0.00, 0.01, 0.05\n", "USER     TTY      FROM             LOGIN@   IDLE   JCPU   PCPU WHAT\n"), 0},
+		{"alice", "w", matches(`^ 07:08:09 up \d+ days?, +\d+:\d\d,  0 users,  load average: \d\.\d\d, \d\.\d\d, \d\.\d\d\nUSER     TTY      FROM             LOGIN@   IDLE   JCPU   PCPU WHAT\n$`), 0},
 		{"alice", "env", has("SHELL=/bin/bash\n", "HOME=/home/alice\n", "USER=alice\n", "LOGNAME=alice\n", "PWD=/home/alice\n", "LANG=en_US.UTF-8\n", "SHLVL=1\n", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n", "_=/usr/bin/env\n"), 0},
 		{"alice", "whoami; history", has("alice\n    1  whoami; history\n"), 0},
 		{"alice", "frobnicate --now", exact("bash: line 1: frobnicate: command not found\n"), 127},
@@ -253,7 +254,7 @@ func TestShellLastLoginAndUptimeHoldStill(t *testing.T) {
 		env.Since = since
 		env.Now = func() time.Time { return at }
 		env.RemoteIP = from
-		env.LastLogin, env.LastFrom = logins.swap(env.User, at, from)
+		env.LastLogin, env.LastFrom = logins.swap(env.User, at, shellLastFrom(env.Seed, from))
 		var out bytes.Buffer
 		runShellIO(env, "", strings.NewReader("w\rexit\r"), &out, func(shellEvent) {})
 		s := out.String()
@@ -266,11 +267,12 @@ func TestShellLastLoginAndUptimeHoldStill(t *testing.T) {
 		t.Fatalf("first login: %q", first)
 	}
 	again, _ := banner(testShellNow.Add(2*time.Minute), "198.51.100.9")
-	if again != "Last login: Wed May  6 07:08:09 2026 from 192.0.2.7" {
+	seed := sha256.Sum256([]byte("agent-1ssh"))
+	if again != "Last login: Wed May  6 07:08:09 2026 from "+shellLastFrom(seed, "192.0.2.7") {
 		t.Errorf("second login: %q", again)
 	}
 	third, up3 := banner(testShellNow.Add(3*time.Hour+5*time.Minute), "192.0.2.7")
-	if third != "Last login: Wed May  6 07:10:09 2026 from 198.51.100.9" {
+	if third != "Last login: Wed May  6 07:10:09 2026 from "+shellLastFrom(seed, "198.51.100.9") {
 		t.Errorf("third login: %q", third)
 	}
 	if up1 == "" || up1 == up3 {
@@ -850,5 +852,304 @@ func TestShellOutputIsCappedAt256KiB(t *testing.T) {
 	}
 	if tr := commandEvents(triggers, "session_truncated"); len(tr) == 1 && (tr[0].Detail["reason"] != "output" || tr[0].Severity != "medium") {
 		t.Errorf("%+v", tr[0])
+	}
+}
+
+// --- leaks and tells (fix round 1, A) ---
+
+// sessionPIDs answers the process ids ps shows for the session's own
+// processes in out: the rows of user.
+func sessionPIDs(t *testing.T, out, user string) []int {
+	t.Helper()
+	var ids []int
+	for _, line := range strings.Split(out, "\n") {
+		f := strings.Fields(line)
+		if len(f) > 2 && f[0] == user {
+			var id int
+			if _, err := fmt.Sscan(f[1], &id); err != nil {
+				t.Fatalf("pid of %q", line)
+			}
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		t.Fatalf("no process of %s in %q", user, out)
+	}
+	return ids
+}
+
+// The session's process ids rise from one login to the next on one sensor,
+// and from one command to the next in a session; none repeats.
+func TestShellPIDsRiseBetweenLogins(t *testing.T) {
+	pids := newShellPIDs()
+	seen := map[int]bool{}
+	last := 0
+	for i := 0; i < 4; i++ {
+		env := testShellEnv(t, "alice")
+		env.PIDs = pids
+		env.Since = testShellNow.Add(-time.Hour) // the sensor's start, as runShell gives it
+		env.Now = func() time.Time { return testShellNow.Add(time.Duration(i) * time.Minute) }
+		out, _, _ := execShell(env, "ps aux; ps aux")
+		first, second := out[:strings.LastIndex(out, "USER ")], out[strings.LastIndex(out, "USER "):]
+		a, b := sessionPIDs(t, first, "alice"), sessionPIDs(t, second, "alice")
+		if a[0] <= last {
+			t.Errorf("login %d starts at pid %d, not above %d", i, a[0], last)
+		}
+		if b[len(b)-1] <= a[len(a)-1] {
+			t.Errorf("login %d: the second ps is pid %d, the first %d", i, b[len(b)-1], a[len(a)-1])
+		}
+		for _, id := range append(a, b[len(b)-1]) {
+			if seen[id] {
+				t.Errorf("pid %d again", id)
+			}
+			seen[id] = true
+			last = max(last, id)
+		}
+	}
+}
+
+// The first last-login line differs between users, and a later login never
+// shows the address the earlier one came from: a private address that this
+// honeypot derives from it, the same each time.
+func TestShellLastLoginShowsNoRealAddress(t *testing.T) {
+	banner := func(user string, logins *shellLogins, from string) string {
+		env := testShellEnv(t, user)
+		env.PTY = true
+		env.RemoteIP = from
+		if logins != nil {
+			env.LastLogin, env.LastFrom = logins.swap(env.User, testShellNow, shellLastFrom(env.Seed, from))
+		}
+		var out bytes.Buffer
+		runShellIO(env, "", strings.NewReader("exit\r"), &out, func(shellEvent) {})
+		return regexp.MustCompile(`Last login: [^\r]*`).FindString(out.String())
+	}
+	if a, b := banner("alice", nil, "192.0.2.7"), banner("bob", nil, "192.0.2.7"); a == b {
+		t.Errorf("alice and bob see the same first last login %q", a)
+	}
+	logins := newShellLogins()
+	banner("alice", logins, "192.0.2.7")
+	second := banner("alice", logins, "198.51.100.9")
+	third := banner("alice", logins, "192.0.2.7")
+	fourth := banner("alice", logins, "198.51.100.9")
+	for _, b := range []string{second, third, fourth} {
+		if strings.Contains(b, "192.0.2.7") || strings.Contains(b, "198.51.100.9") ||
+			!regexp.MustCompile(` from 10\.\d+\.\d+\.\d+$`).MatchString(b) {
+			t.Errorf("a later login shows %q", b)
+		}
+	}
+	from := func(b string) string { return b[strings.LastIndex(b, " ")+1:] }
+	if from(second) != from(fourth) || from(second) == from(third) {
+		t.Errorf("addresses %q, %q, %q: one source must give one private address, two give two", from(second), from(third), from(fourth))
+	}
+	for _, rec := range logins.last {
+		if rec.from == "192.0.2.7" || rec.from == "198.51.100.9" {
+			t.Errorf("the login record keeps the real address %q", rec.from)
+		}
+	}
+}
+
+// sudo -S reads the password from the session's input: reported as a
+// sudo_password, never as a command, never logged.
+func TestShellSudoSReadsThePasswordFromInput(t *testing.T) {
+	shellSudoDelay = 0
+	t.Cleanup(func() { shellSudoDelay = 2 * time.Second })
+	run := func(env *shellEnv, script, input string) (string, int, []shellEvent) {
+		var out bytes.Buffer
+		var events []shellEvent
+		status := runShellIO(env, script, strings.NewReader(input), &out, func(e shellEvent) { events = append(events, e) })
+		return out.String(), status, events
+	}
+	noCommandHolds := func(events []shellEvent, secrets ...string) {
+		t.Helper()
+		for _, e := range events {
+			c, _ := e.Detail["command"].(string)
+			for _, s := range secrets {
+				if e.Event == "command" && strings.Contains(c, s) {
+					t.Errorf("a command event holds the password: %+v", e.Detail)
+				}
+			}
+		}
+	}
+	passwords := func(events []shellEvent) []string {
+		var pw []string
+		for _, e := range events {
+			if e.Event == "sudo_password" {
+				pw = append(pw, e.Detail["password"].(string))
+				if e.Detail["command"] != "sudo -S id" {
+					t.Errorf("sudo_password for %q", e.Detail["command"])
+				}
+			}
+		}
+		return pw
+	}
+
+	// An exec: the password is the input's first line.
+	out, status, events := run(testShellEnv(t, "alice"), "sudo -S id", "hunter2\nwrong2\n")
+	want := "[sudo] password for alice: Sorry, try again.\n[sudo] password for alice: Sorry, try again.\n" +
+		"[sudo] password for alice: sudo: no password was provided\nsudo: 2 incorrect password attempts\n"
+	if out != want || status != 1 {
+		t.Errorf("exec: %q, status %d; want %q", out, status, want)
+	}
+	if pw := passwords(events); !reflect.DeepEqual(pw, []string{"hunter2", "wrong2"}) {
+		t.Errorf("exec: passwords %q", pw)
+	}
+	noCommandHolds(events, "hunter2", "wrong2")
+
+	// Nothing to read.
+	out, status, _ = run(testShellEnv(t, "alice"), "sudo -S id", "")
+	if out != "[sudo] password for alice: sudo: no password was provided\nsudo: a password is required\n" || status != 1 {
+		t.Errorf("no input: %q, %d", out, status)
+	}
+
+	// A shell without a PTY: the lines after sudo -S are its passwords,
+	// not commands; the line after them is a command again.
+	_, _, events = run(testShellEnv(t, "alice"), "", "sudo -S id\nhunter2\nx2\nx3\nwhoami\n")
+	var cmds []string
+	for _, e := range events {
+		if e.Event == "command" {
+			cmds = append(cmds, e.Detail["command"].(string))
+		}
+	}
+	if !reflect.DeepEqual(cmds, []string{"sudo -S id", "whoami"}) || !reflect.DeepEqual(passwords(events), []string{"hunter2", "x2", "x3"}) {
+		t.Errorf("shell without a PTY: commands %q, passwords %q", cmds, passwords(events))
+	}
+	noCommandHolds(events, "hunter2", "x2", "x3")
+
+	// With a PTY the password is not echoed.
+	env := testShellEnv(t, "alice")
+	env.PTY = true
+	out, _, events = run(env, "", "sudo -S id\rhunter2\rexit\r")
+	if strings.Contains(out, "hunter2") || !strings.Contains(out, "[sudo] password for alice: \r\nSorry, try again.\r\n") {
+		t.Errorf("with a PTY: %q", out)
+	}
+	noCommandHolds(events, "hunter2")
+
+	// root needs no password.
+	if out, status, _ := run(testShellEnv(t, "root"), "sudo -S id", "hunter2\n"); out != "uid=0(root) gid=0(root) groups=0(root)\n" || status != 0 {
+		t.Errorf("root: %q, %d", out, status)
+	}
+}
+
+// Over SSH, with the agent's log captured: a sudo -S password reaches the
+// sudo_password trigger only.
+func TestSSHSudoSPasswordIsNeitherACommandNorLogged(t *testing.T) {
+	shellSudoDelay = 0
+	t.Cleanup(func() { shellSudoDelay = 2 * time.Second })
+	logged := &lockedLog{}
+	prev := log.Writer()
+	log.SetOutput(logged)
+	t.Cleanup(func() { log.SetOutput(prev) })
+
+	addr, triggers := sshShellServer(t)
+	client := sshLogin(t, addr)
+	session, err := client.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	session.Stdin = strings.NewReader("hunter2\n")
+	_, _ = session.CombinedOutput("sudo -S id")
+	session, err = client.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	session.Stdin = strings.NewReader("sudo -S whoami\nsesame9\n")
+	if err := session.Shell(); err != nil {
+		t.Fatal(err)
+	}
+	_ = session.Wait()
+
+	pws := commandEvents(triggers, "sudo_password")
+	if len(pws) != 2 || pws[0].Detail["password"] != "hunter2" || pws[1].Detail["password"] != "sesame9" {
+		t.Fatalf("sudo_password triggers %+v", pws)
+	}
+	for _, tr := range triggers.all() {
+		if tr.Detail["event"] == "sudo_password" {
+			continue
+		}
+		if s := fmt.Sprint(tr.Detail); strings.Contains(s, "hunter2") || strings.Contains(s, "sesame9") {
+			t.Errorf("a %v trigger holds the password: %s", tr.Detail["event"], s)
+		}
+	}
+	if s := logged.String(); strings.Contains(s, "hunter2") || strings.Contains(s, "sesame9") {
+		t.Errorf("the agent log holds a password:\n%s", s)
+	}
+}
+
+// The dot files ls -a lists are Ubuntu's own: /etc/skel's for a user,
+// base-files' for root.
+func TestShellDotFilesAreUbuntus(t *testing.T) {
+	stock := map[string]struct {
+		size int
+		sum  string
+	}{
+		"alice/.bashrc":      {3771, "342099da4dd28c394d3f8782d90d7465cb2eaa611193f8f378d6918261cb9bb8"},
+		"alice/.profile":     {807, "28b4a453b68dde64f814e94bab14ee651f4f162e15dd9920490aa1d49f05d2a4"},
+		"alice/.bash_logout": {220, "26882b79471c25f945c970f8233d8ce29d54e9d5eedcd2884f88affa84a18f56"},
+		"root/.bashrc":       {3106, "34fbc467b8c624d92abcdf3edcf35ee46032618a6f23b210efab0e6824978126"},
+		"root/.profile":      {161, "bbee58b1e0787bb851e7f7a4d0c187a8122d68eb67e5fa464696310398ac005b"},
+	}
+	for key, want := range stock {
+		user, name, _ := strings.Cut(key, "/")
+		for _, path := range []string{name, "~/" + name} {
+			out, status, _ := execShell(testShellEnv(t, user), "cat "+path)
+			if sum := sha256.Sum256([]byte(out)); len(out) != want.size || fmt.Sprintf("%x", sum) != want.sum || status != 0 {
+				t.Errorf("%s: cat %s: %d bytes, status %d", user, path, len(out), status)
+			}
+		}
+		out, _, _ := execShell(testShellEnv(t, user), "ls -la")
+		if !regexp.MustCompile(fmt.Sprintf(`(?m)^-rw-r--r-- +1 %s +%s +%d .* %s$`, user, user, want.size, regexp.QuoteMeta(name))).MatchString(out) {
+			t.Errorf("%s: ls -la does not list %s at %d bytes:\n%s", user, name, want.size, out)
+		}
+	}
+	if out, status, _ := execShell(testShellEnv(t, "root"), "cat .bash_logout"); status != 1 || !strings.Contains(out, "No such file") {
+		t.Errorf("root's .bash_logout: %q", out)
+	}
+}
+
+// What a host shows of its load, its processes and their sizes differs
+// between honeypots and holds still from one minute to the next.
+func TestShellLoadAndProcessesDifferBetweenHoneypots(t *testing.T) {
+	load := regexp.MustCompile(`load average: [^\n]*`)
+	loads, lists, sizes := map[string]bool{}, map[string]bool{}, map[string]bool{}
+	for i := 0; i < 6; i++ {
+		seed := sha256.Sum256([]byte(fmt.Sprintf("seed-%d", i)))
+		at := func(d time.Duration) (string, string) {
+			env := testShellEnv(t, "alice")
+			env.Seed = seed
+			env.Now = func() time.Time { return testShellNow.Add(d) }
+			w, _, _ := execShell(env, "w")
+			env = testShellEnv(t, "alice")
+			env.Seed = seed
+			env.Now = func() time.Time { return testShellNow.Add(d) }
+			ps, _, _ := execShell(env, "ps aux")
+			return load.FindString(w), ps
+		}
+		l1, ps1 := at(0)
+		l2, ps2 := at(time.Minute)
+		if l1 == "" || l1 != l2 {
+			t.Errorf("seed %d: the load moves within a minute: %q, %q", i, l1, l2)
+		}
+		// The processes: everything but the session's own rows and the
+		// clock-driven columns (START, TIME, %CPU) holds still.
+		still := func(ps string) (cmds, rows string) {
+			for _, line := range strings.Split(ps, "\n") {
+				f := strings.Fields(line)
+				if len(f) < 11 || f[0] == "alice" || f[0] == "USER" {
+					continue
+				}
+				cmds += strings.Join(f[10:], " ") + "\n"
+				rows += strings.Join([]string{f[0], f[1], f[3], f[4], f[5]}, " ") + "\n"
+			}
+			return cmds, rows
+		}
+		c1, r1 := still(ps1)
+		c2, r2 := still(ps2)
+		if c1 != c2 || r1 != r2 {
+			t.Errorf("seed %d: the process list moves within a minute", i)
+		}
+		loads[l1], lists[c1], sizes[r1] = true, true, true
+	}
+	if len(loads) < 3 || len(lists) < 3 || len(sizes) < 3 {
+		t.Errorf("six honeypots show %d loads, %d process lists, %d sets of sizes", len(loads), len(lists), len(sizes))
 	}
 }

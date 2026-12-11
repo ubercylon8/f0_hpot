@@ -122,7 +122,7 @@ func TestSensorsRunNoProcessAndDialNothing(t *testing.T) {
 			})
 		}
 	}
-	if files < 20 || shellFiles != 3 {
+	if files < 20 || shellFiles != 4 {
 		t.Fatalf("read %d files, %d of the shell: the check is not reading the package", files, shellFiles)
 	}
 }
