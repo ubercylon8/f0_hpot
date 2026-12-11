@@ -33,15 +33,18 @@
  * reused by an unrelated process in the instant between a child's exit and
  * the watchdog hearing of it (it is told `unpid` in the callback that
  * reaps the child, and `done` after a clean-up of the script's own).
- * Paths are refused unless temp-paths.mjs allows them.
+ * Paths are refused unless temp-paths.mjs allows them: one mkdtemp
+ * directory directly under the temp root, not a symbolic link (checked at
+ * registration and again at removal). The watchdog is told everything as
+ * one JSON object per line (see watchdog.mjs).
  */
 import { spawn } from "node:child_process";
 import { createSocket } from "node:dgram";
-import { createWriteStream, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createWriteStream, mkdtempSync, readFileSync, rmdirSync } from "node:fs";
 import net from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { TEMP_PREFIXES, TEMP_ROOT, tempPathProblem } from "./temp-paths.mjs";
+import { TEMP_PREFIXES, removeTempPath, tempPathProblem, tempRoot } from "./temp-paths.mjs";
 
 export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const WATCHDOG = fileURLToPath(new URL("./watchdog.mjs", import.meta.url));
@@ -56,8 +59,9 @@ let hooksInstalled = false;
 let printError = (err) => console.error(err instanceof Error ? (err.stack ?? err.message) : String(err));
 let onSignal = (_signal, code) => process.exit(code);
 
-function tell(line) {
-  if (watchdog?.stdin.writable) watchdog.stdin.write(`${line}\n`);
+/** One message to the watchdog: JSON.stringify escapes any newline in a value, so it stays one line. */
+function tell(message) {
+  if (watchdog?.stdin.writable) watchdog.stdin.write(`${JSON.stringify(message)}\n`);
 }
 
 export const exited = (child) => child.exitCode !== null || child.signalCode !== null;
@@ -77,13 +81,26 @@ function signalChild(child, group, signal) {
   }
 }
 
-/** Kills every guarded child still running and removes every path; synchronous, for the `exit` hook. */
+/**
+ * Kills every guarded child still running and removes every path;
+ * synchronous, for the `exit` hook. The watchdog is told `done` as soon as
+ * the kills are sent, before anything that can throw, so it never kills
+ * those numbers again; each removal is on its own and cannot stop the rest.
+ */
 function cleanUp() {
   for (const [child, group] of guarded) signalChild(child, group, "SIGKILL");
   guarded.clear();
-  for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
+  tell({ op: "done" });
+  for (const dir of dirs) {
+    try {
+      const problem = removeTempPath(dir);
+      if (problem) console.error(`left ${JSON.stringify(dir)}: ${problem}`);
+      else tell({ op: "undir", path: dir });
+    } catch (err) {
+      console.error(`left ${JSON.stringify(dir)}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
   dirs.clear();
-  tell("done");
 }
 
 const SIGNAL_CODES = { SIGHUP: 129, SIGINT: 130, SIGTERM: 143 };
@@ -133,11 +150,11 @@ export function guard(child, { group = false } = {}) {
   groupOf.set(child, group);
   if (exited(child)) return child;
   guarded.set(child, group);
-  tell(`${group ? "group" : "pid"} ${pid}`);
+  tell({ op: group ? "group" : "pid", n: pid });
   // In the callback that reaps it (exitCode is already set): forget it here and in the watchdog.
   child.once("exit", () => {
     guarded.delete(child);
-    tell(`unpid ${pid}`);
+    tell({ op: "unpid", n: pid });
   });
   return child;
 }
@@ -152,8 +169,26 @@ export function guardPath(path) {
   if (problem) throw new Error(`guardPath(${JSON.stringify(path)}): ${problem}`);
   installHooks();
   dirs.add(path);
-  tell(`dir ${path}`);
+  tell({ op: "dir", path });
   return path;
+}
+
+/**
+ * A new `<temp root>/<prefix>XXXXXX` directory (mkdtemp), removed on any
+ * exit of this process (`guardPath`). `prefix` must be one of
+ * temp-paths.mjs TEMP_PREFIXES. Throws, naming the problem, before anything
+ * is created when the temp root is unusable; if the new directory is then
+ * refused, it is removed again.
+ */
+export function makeTempDir(prefix) {
+  if (!TEMP_PREFIXES.includes(prefix)) throw new Error(`${prefix} is not one of temp-paths.mjs TEMP_PREFIXES`);
+  const dir = mkdtempSync(join(tempRoot(), prefix));
+  try {
+    return guardPath(dir);
+  } catch (err) {
+    rmdirSync(dir); // ours, made an instant ago and still empty
+    throw err;
+  }
 }
 
 /** Stops `child` now, if it is still running: `signal` to it (to its group when guarded as one). */
@@ -188,8 +223,7 @@ export async function stopChild(child, signal = "SIGTERM", graceMs = 15_000) {
  * cleaned up as the header says.
  */
 export function createStack(prefix) {
-  if (!TEMP_PREFIXES.includes(prefix)) throw new Error(`createStack: ${prefix} is not one of temp-paths.mjs TEMP_PREFIXES`);
-  const dir = guardPath(mkdtempSync(join(TEMP_ROOT, prefix)));
+  const dir = makeTempDir(prefix);
   const logs = new Map();
   return {
     dir,

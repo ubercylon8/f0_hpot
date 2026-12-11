@@ -13,9 +13,8 @@
  *   F0_E2E_KEY=f0k_... node scripts/e2e/settings-ui.mjs
  */
 import { spawn } from "node:child_process";
-import { guard, guardPath, killTree } from "./stack.mjs";
-import { TEMP_ROOT } from "./temp-paths.mjs";
-import { mkdtempSync, openSync, readFileSync, rmSync } from "node:fs";
+import { guard, killTree, makeTempDir, waitExit } from "./stack.mjs";
+import { openSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -356,7 +355,7 @@ const VITE_B_PORT = 5174;
 const procs = [];
 // Part B's database and logs: an unpredictable directory, removed on any exit
 // of the suite. The logs' last lines are printed first when a part B check fails.
-const PART_B_DIR = guardPath(mkdtempSync(path.join(TEMP_ROOT, "f0-settings-")));
+const PART_B_DIR = makeTempDir("f0-settings-");
 const PART_B_LOGS = { "part B API": path.join(PART_B_DIR, "api.log"), "part B console": path.join(PART_B_DIR, "vite.log") };
 const failuresBeforeB = failures;
 
@@ -523,7 +522,21 @@ try {
     await browserB.close();
   }
 } finally {
+  // Stop part B and wait for it (bounded) before its directory goes: a file
+  // its API writes while the directory is removed would make the removal fail.
   for (const p of procs) killTree(p, "SIGTERM");
+  for (const p of procs) {
+    if (!(await waitExit(p, 15_000))) {
+      killTree(p, "SIGKILL");
+      await waitExit(p, 5_000);
+    }
+  }
+  // The API is a grandchild of its group's leader: also wait until its port is closed.
+  for (const until = Date.now() + 10_000; Date.now() < until; ) {
+    const open = await fetch(`http://127.0.0.1:${API_B_PORT}/api/v1/status`).then(() => true, () => false);
+    if (!open) break;
+    await new Promise((r) => setTimeout(r, 250));
+  }
   if (failures > failuresBeforeB) {
     for (const [what, log] of Object.entries(PART_B_LOGS)) {
       let tail = "";
@@ -535,7 +548,11 @@ try {
       console.error(`\n--- last lines of the ${what} log ---\n${tail}`);
     }
   }
-  rmSync(PART_B_DIR, { recursive: true, force: true });
+  try {
+    rmSync(PART_B_DIR, { recursive: true, force: true, maxRetries: 3 });
+  } catch (err) {
+    console.error(`part B's directory was not removed now (${err.code ?? err}); it is removed on exit`);
+  }
 }
 
 if (summarize("settings UI checks") > 0) process.exit(1);
