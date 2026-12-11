@@ -232,7 +232,7 @@ function ChannelDialog({
           <DialogDescription>
             {editing
               ? "Changes take effect on the next incident. Leave a secret blank to keep the stored value."
-              : "New incidents are dispatched to every enabled channel (throttled per token + source IP)."}
+              : "New incidents go to every enabled channel whose filter accepts them. A throttled channel gets one alert per source, then digests; an every-incident channel gets each one."}
           </DialogDescription>
         </DialogHeader>
         <div className="space-y-3">

@@ -400,6 +400,9 @@ Alerts
 
 - The Alerts block lists the delivery rows that exist. The suppressed line comes from
   `incidents.throttled`. Once rows are swept (§4.3) it reads "no delivery records kept".
+  (Amended during implementation.) With no rows and no throttle flag it reads "no alert on
+  record: no channel took it, or its delivery records were swept", since the same empty list
+  also means no channel matched when the incident arrived.
 - The add/edit dialog gains the label, the filter (minimum severity, token types, a
   "pipeline health alerts" switch for `system`) and the throttled / every-incident switch.
   `tokenIds` is API-only until tokens have tags.

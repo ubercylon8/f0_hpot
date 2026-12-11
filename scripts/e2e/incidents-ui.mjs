@@ -168,7 +168,7 @@ try {
     // throttle suppressed it; either way the block must say which.
     await page.waitForFunction(() => {
       const t = document.querySelector('[data-testid="incident-alerts"]')?.textContent ?? "";
-      return /\((webhook|syslog|email)\)/.test(t) || /suppressed by throttle|no delivery records kept/.test(t);
+      return /\((webhook|syslog|email)\)/.test(t) || /suppressed by throttle|no alert on record/.test(t);
     });
     const text = await block.innerText();
     if (/Happened/.test(text)) throw new Error(`unexpected delay line: ${text}`);

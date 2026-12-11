@@ -118,7 +118,9 @@ function AlertsBlock({ incident }: { incident: Incident }) {
       {detail?.throttled && (
         <div>suppressed by throttle on throttled channels · counted in a digest</div>
       )}
-      {detail && alerts.length === 0 && !detail.throttled && <div>no delivery records kept</div>}
+      {detail && alerts.length === 0 && !detail.throttled && (
+        <div>no alert on record: no channel took it, or its delivery records were swept</div>
+      )}
       {delayMs > 60_000 && (
         <div>
           Happened {clockTimeSec(incident.seenAt)} · received {clockTimeSec(incident.receivedAt)}{" "}
