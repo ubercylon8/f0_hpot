@@ -1,0 +1,18 @@
+# False positives of gitleaks' generic-api-key rule. Each line is one finding:
+# <commit>:<file>:<rule>:<line>. Nothing else is ignored.
+#
+# Both values are placeholder token ids. A token id is a public identifier (it
+# appears in URLs and DNS names), not a credential.
+
+# "abc234def567" — test fixture
+ea3f3eda990800e62e5c1218cf2209dbf6e8d27d:apps/api/src/alerts/render.test.ts:generic-api-key:16
+ea3f3eda990800e62e5c1218cf2209dbf6e8d27d:apps/api/src/alerts/render.test.ts:generic-api-key:25
+ea3f3eda990800e62e5c1218cf2209dbf6e8d27d:apps/api/src/alerts/render.test.ts:generic-api-key:159
+ea3f3eda990800e62e5c1218cf2209dbf6e8d27d:apps/api/src/alerts/render.test.ts:generic-api-key:165
+ea3f3eda990800e62e5c1218cf2209dbf6e8d27d:apps/api/src/alerts/render.test.ts:generic-api-key:171
+8317b45a35a1b984118f9c3ebb4c355a16fb0f6e:apps/api/src/alerts/render.test.ts:generic-api-key:244
+8317b45a35a1b984118f9c3ebb4c355a16fb0f6e:packages/shared/src/index.test.ts:generic-api-key:39
+
+# "q7m3x9kd2wpa" — payload example in the alerting guide
+178b93a103040cdd232f32e4126210c0e292b36d:docs/ALERTING.md:generic-api-key:265
+178b93a103040cdd232f32e4126210c0e292b36d:docs/ALERTING.md:generic-api-key:279
