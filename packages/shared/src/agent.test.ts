@@ -7,6 +7,7 @@ import {
   DECOY_FILE_LIMITS,
   decoyFilesSchema,
   deliveredDecoyFileSchema,
+  mergeSensorConfig,
   sensorBannerSchema,
   sensorConfigSchema,
   smbShareNameSchema,
@@ -156,4 +157,36 @@ describe("sensor config", () => {
     expect(sensorConfigSchema.safeParse({ files: [file("a/b")] }).success).toBe(false);
     expect(sensorConfigSchema.safeParse({ banner: "" }).success).toBe(false);
   });
+});
+
+describe("mergeSensorConfig", () => {
+  it("keeps the keys the form does not show", () =>
+    expect(
+      mergeSensorConfig({ port: 2222, banner: "SSH-2.0-OpenSSH_9.6", token_id: "t" }, { port: 2200, token_id: "t" }),
+    ).toEqual({ port: 2200, banner: "SSH-2.0-OpenSSH_9.6", token_id: "t" }));
+
+  it("drops a key the form cleared", () => {
+    expect(
+      mergeSensorConfig({ port: 445, share: "Finance", domain: "CORP" }, { port: 445, share: "", domain: undefined }),
+    ).toEqual({ port: 445 });
+  });
+
+  it("does not change its arguments", () => {
+    const stored = { port: 445, share: "Finance", content: { a: 1 }, files: [file("a.txt")] };
+    const shown = { port: 446, share: "", files: undefined };
+    const storedCopy = JSON.parse(JSON.stringify(stored)) as typeof stored;
+    const shownCopy = { ...shown };
+    const merged = mergeSensorConfig(stored, shown);
+    expect(stored).toEqual(storedCopy);
+    expect(shown).toEqual(shownCopy);
+    expect(merged).not.toBe(stored);
+    expect(merged).toEqual({ port: 446, content: { a: 1 } });
+  });
+
+  it("sets a key the stored config did not have, and keeps a false or zero value", () =>
+    expect(mergeSensorConfig({ alert_on_get: false }, { port: 0, share: "Finance" })).toEqual({
+      alert_on_get: false,
+      port: 0,
+      share: "Finance",
+    }));
 });

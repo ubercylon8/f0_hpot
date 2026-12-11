@@ -41,7 +41,32 @@ export function incidentSummary(i: Incident): IncidentSummary {
     const event = str("event");
     let label: string;
     let extra = "";
-    if (event === "ntlm_credentials" || event === "credssp_credentials") {
+    if (event === "sudo_password") {
+      const pw = capturedAs("password");
+      label = `${sensor}: sudo credential attempt user="${str("user") ?? "?"}"` + (pw ? ` · ${capturedLine(pw)}` : "");
+      const cmd = str("command");
+      if (cmd) extra = `command: ${cmd}`;
+    } else if (event === "file_read") {
+      label = `${sensor}: file read "${str("file") ?? "?"}" on ${str("share") ?? "?"}`;
+    } else if (event === "share_listed") {
+      const files = d["files"];
+      const n = Array.isArray(files) ? files.length : undefined;
+      label = `${sensor}: share ${str("share") ?? "?"} listed` + (n === undefined ? "" : ` (${n} file${n === 1 ? "" : "s"})`);
+    } else if (event === "write_refused") {
+      const file = str("file");
+      label = `${sensor}: ${str("operation") ?? "write"} refused` + (file ? ` · "${file}"` : "");
+    } else if (event === "tree_connect") {
+      label = `${sensor}: share ${str("share") ?? "?"} ${d["granted"] === true ? "connected" : "refused"}`;
+    } else if (event === "forward_refused") {
+      const target = str("target");
+      label = `${sensor}: ${str("kind") ?? "forward"} refused` + (target ? ` · "${target}"` : "");
+    } else if (event === "publickey_attempt") {
+      label = `${sensor}: public key offered by "${str("user") ?? "?"}"`;
+      extra = [str("algorithm"), str("fingerprint")].filter(Boolean).join(" ");
+    } else if (event === "connection_request") {
+      const cookieUser = str("cookie_user");
+      label = `${sensor}: ${event}` + (cookieUser ? ` · cookie user "${cookieUser}"` : "");
+    } else if (event === "ntlm_credentials" || event === "credssp_credentials") {
       label = `${sensor}: CAPTURED credentials ${str("domain") ?? ""}\\${str("username") ?? "?"}`;
       const hash = capturedAs("hashcat");
       extra = hash ? capturedLine(hash) : "";

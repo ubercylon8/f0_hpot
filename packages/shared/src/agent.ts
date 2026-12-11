@@ -240,7 +240,9 @@ export const deliveredDecoyFileSchema = z
 export type DeliveredDecoyFile = z.infer<typeof deliveredDecoyFileSchema>;
 
 /** An SMB share name: no `$` (administrative shares), no spaces. */
-export const smbShareNameSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/);
+export const smbShareNameSchema = z
+  .string()
+  .regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/, "1 to 32 letters, digits, _ or -, the first a letter or digit");
 export type SmbShareName = z.infer<typeof smbShareNameSchema>;
 
 /** A banner a sensor sends: one line of printable ASCII. */
@@ -261,3 +263,23 @@ export const sensorConfigSchema = z
   })
   .passthrough();
 export type SensorConfig = z.infer<typeof sensorConfigSchema>;
+
+/**
+ * A sensor's config as a form saves it: a copy of `stored` (the config as
+ * loaded) in which every key of `shown` (the keys the form edits) is set,
+ * or deleted when its value is `undefined` or `""`. Keys of `stored` that
+ * `shown` does not name are kept, so a save never drops what the form does
+ * not show (a banner, content, keys set through the API). Neither argument
+ * is changed.
+ */
+export function mergeSensorConfig(
+  stored: Record<string, unknown>,
+  shown: Record<string, unknown>,
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = { ...stored };
+  for (const [key, value] of Object.entries(shown)) {
+    if (value === undefined || value === "") delete merged[key];
+    else merged[key] = value;
+  }
+  return merged;
+}

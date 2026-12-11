@@ -1,6 +1,17 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import { sensorKindSchema, type SensorKind } from "@f0/deception-shared";
+import {
+  DECOY_FILE_LIMITS,
+  FILE_SERVING_SENSOR_KINDS,
+  decoyFilesSchema,
+  mergeSensorConfig,
+  sensorKindSchema,
+  smbShareNameSchema,
+  type DecoyFile,
+  type SensorKind,
+  type UndeliveredReason,
+  undeliveredReasonSchema,
+} from "@f0/deception-shared";
 import { DownloadCloud, Hammer, KeyRound, Plus, RefreshCw, RotateCcw, ShieldCheck, Terminal, Trash2, Upload } from "lucide-react";
 import { toast } from "sonner";
 import { api, ApiError, downloadFile, type AgentRow, type Capabilities, type CodeSignCertRow, type DeploymentRow, type EnrollmentTokenRow, type ReleaseKeyRow, type SensorRow, type TokenRow } from "../api.js";
@@ -23,6 +34,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Textarea } from "@/components/ui/textarea";
 import {
   Select,
   SelectContent,
@@ -1165,15 +1177,21 @@ function CodeSigningCard() {
 // "token:" disclosure for the case where several sensors should share a token.
 // The kinds are the shared list (what the API accepts and the agent runs);
 // a kind added there and not here fails the build.
-type SensorField = "port" | "path" | "label";
+type SensorField = "port" | "path" | "label" | "share";
 const SENSOR_FIELDS: Record<SensorKind, readonly SensorField[]> = {
   ssh: ["port"],
   http_login: ["port"],
-  smb: ["port"],
+  smb: ["port", "share"],
   rdp: ["port"],
   planted_credential: ["path", "label"],
   file_watch: ["path", "label"],
 };
+
+/**
+ * Sensor kinds that serve decoy files (the SMB share, the SSH shell's home
+ * directory): the only ones the API takes `files` and `share` on.
+ */
+const FILE_KINDS: ReadonlySet<string> = new Set(FILE_SERVING_SENSOR_KINDS);
 
 // Server personas the agent ships (agent/internal/sensors/persona.go is the
 // authority). An id the agent does not know falls back to its default and is
@@ -1201,6 +1219,9 @@ function sensorSummary(config: Record<string, unknown>): string {
   if (config["port"] !== undefined && config["port"] !== null) bits.push(`port ${String(config["port"])}`);
   if (config["path"]) bits.push(String(config["path"]));
   if (config["label"]) bits.push(`“${String(config["label"])}”`);
+  if (typeof config["share"] === "string" && config["share"]) bits.push(`share ${config["share"]}`);
+  const files = config["files"];
+  if (Array.isArray(files) && files.length > 0) bits.push(`${files.length} file${files.length === 1 ? "" : "s"}`);
   return bits.join(" · ");
 }
 
@@ -1214,12 +1235,361 @@ interface SensorRowState {
   persona: string;
   domain: string;
   hostname: string;
+  /**
+   * The config as loaded ({} for a new row, and once its kind changes):
+   * saved back with the form's fields set on it, so keys the form does not
+   * show (a banner, content, keys set through the API) are kept.
+   */
+  stored: Record<string, unknown>;
+  share: string;
+  files: DecoyFile[];
   /** UI-only: whether this row's token override is expanded. */
   advanced: boolean;
 }
 
+/**
+ * The decoy files of a loaded config, as the editor holds them. The API
+ * checked them on save; an entry that is not an object is left out, and
+ * one the schema refuses is shown with its issue rather than dropped.
+ */
+function loadedFiles(value: unknown): DecoyFile[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((e): e is Record<string, unknown> => typeof e === "object" && e !== null && !Array.isArray(e))
+    .map((e) => ({ ...e, name: typeof e["name"] === "string" ? e["name"] : "" }) as DecoyFile);
+}
+
+const isTokenFile = (f: DecoyFile): f is Extract<DecoyFile, { token_id: string }> => "token_id" in f;
+
+/** Bytes of UTF-8, as the shared schema counts inline text. */
+const utf8Bytes = (s: string) => new TextEncoder().encode(s).length;
+
+/** A byte limit as the operator reads it: "256 KiB", "4 MiB". */
+const kib = (n: number) => (n >= 1_048_576 ? `${n / 1_048_576} MiB` : `${n / 1024} KiB`);
+
+/** What each reason the API gives for a file it did not send to the agent means. */
+const UNDELIVERED_REASONS: Readonly<Record<UndeliveredReason, string>> = {
+  token_missing: "its token no longer exists",
+  token_inactive: "its token is no longer active",
+  no_file: "its token has no file to serve",
+  too_large: `its token's file is over ${kib(DECOY_FILE_LIMITS.maxArtifactBytes)}`,
+  over_budget: `this agent's token files are over ${kib(DECOY_FILE_LIMITS.maxAgentArtifactBytes)} together`,
+  invalid: "the stored entry is not a valid file",
+};
+
+/**
+ * The files of a sensor the API does not send to the agent (`undelivered`
+ * in GET /agents), by folded name, each with why. A reason the console
+ * does not know (an API newer than it) is shown as the API gave it.
+ */
+function undeliveredFiles(sensor: { undelivered?: readonly { name: string; reason: string }[] }): ReadonlyMap<string, string> {
+  const out = new Map<string, string>();
+  for (const { name, reason } of sensor.undelivered ?? []) {
+    const known = undeliveredReasonSchema.safeParse(reason);
+    out.set(asciiFold(name), known.success ? UNDELIVERED_REASONS[known.data] : reason);
+  }
+  return out;
+}
+
+const NONE_UNDELIVERED: ReadonlyMap<string, string> = new Map();
+
+/** ASCII case folded, as the agent and the shared schema compare file names. */
+const asciiFold = (s: string) => s.replace(/[A-Z]/g, (c) => c.toLowerCase());
+
+/**
+ * A field of a row that an issue can name: `port`, `share`, `token_id`,
+ * `path`, `label`, `files` (the list as a whole), or one part of a file,
+ * `file.<index>.<name|text|token>`.
+ */
+type FieldKey = string;
+
+interface RowIssue {
+  field: FieldKey;
+  message: string;
+}
+
+type SchemaIssue = NonNullable<ReturnType<typeof decoyFilesSchema.safeParse>["error"]>["issues"][number];
+
+/**
+ * The first issue of a parse. A union of file shapes is described by the
+ * shape it came closest to, as the API describes it in a 400.
+ */
+function firstIssue(issues: readonly SchemaIssue[]): SchemaIssue | undefined {
+  const first = issues[0];
+  if (first?.code === "invalid_union" && first.errors.length > 0) {
+    const closest = first.errors.reduce((a, b) => (b.length < a.length ? b : a));
+    const inner = firstIssue(closest);
+    if (inner) return { ...inner, path: [...first.path, ...inner.path] } as SchemaIssue;
+  }
+  return first;
+}
+
+/** The first thing wrong with a row's share or files, or null. */
+function rowIssue(r: SensorRowState): RowIssue | null {
+  if (fieldsFor(r.kind).includes("share") && r.share !== "") {
+    const share = smbShareNameSchema.safeParse(r.share);
+    if (!share.success) return { field: "share", message: `share name: ${share.error.issues[0]?.message ?? "not valid"}` };
+  }
+  if (!FILE_KINDS.has(r.kind)) return null;
+  const files = decoyFilesSchema.safeParse(r.files);
+  if (files.success) return null;
+  const issue = firstIssue(files.error.issues);
+  if (!issue) return { field: "files", message: "the files are not valid" };
+  const [index, key] = issue.path;
+  if (typeof index !== "number") return { field: "files", message: issue.message };
+  if (key === "token_id") return { field: `file.${index}.token`, message: `file ${index + 1}: choose a token` };
+  const part = key === "text" ? "text" : "name";
+  return { field: `file.${index}.${part}`, message: `file ${index + 1}, ${part}: ${issue.message}` };
+}
+
+/** Where a refused save's message belongs: a row and the field it names, when it names one. */
+interface Refusal {
+  row: number | null;
+  field: FieldKey | null;
+  message: string;
+}
+
+/**
+ * Places the API's 400 on the field it names. The API names a field by
+ * its path (`sensors.0.config.files.2.name: …`) or, for a token, by the
+ * sensor's kind and the file's name (`sensor "smb" file "x.docx": token …`,
+ * `sensor "ssh" names unknown token …`).
+ */
+function placeRefusal(message: string, rows: readonly SensorRowState[]): Refusal {
+  const path = /^sensors\.(\d+)\.(?:config\.)?(\w+)(?:\.(\d+)(?:\.(\w+))?)?/.exec(message);
+  if (path) {
+    const row = Number(path[1]);
+    if (!rows[row]) return { row: null, field: null, message };
+    const key = path[2];
+    if (key === "files") {
+      if (path[3] === undefined) return { row, field: "files", message };
+      const part = path[4] === "text" ? "text" : path[4] === "token_id" ? "token" : "name";
+      return { row, field: `file.${path[3]}.${part}`, message };
+    }
+    if (key === "port" || key === "share" || key === "token_id" || key === "path" || key === "label") {
+      return { row, field: key, message };
+    }
+    return { row, field: null, message };
+  }
+  const named = /^sensor "([a-z_]+)"(?: file "([^"]*)")?/.exec(message);
+  if (named) {
+    const kind = named[1];
+    const file = named[2];
+    if (file !== undefined) {
+      for (const [row, r] of rows.entries()) {
+        if (r.kind !== kind) continue;
+        const index = r.files.findIndex((f) => asciiFold(f.name) === asciiFold(file));
+        const target = r.files[index];
+        if (target) return { row, field: `file.${index}.${isTokenFile(target) ? "token" : "name"}`, message };
+      }
+      return { row: null, field: null, message };
+    }
+    const token = /names (?:\w+ )?token (\S+)/.exec(message)?.[1];
+    const byToken = rows.findIndex((r) => r.kind === kind && token !== undefined && r.token_id.trim() === token);
+    const row = byToken >= 0 ? byToken : rows.findIndex((r) => r.kind === kind);
+    if (row >= 0) return { row, field: "token_id", message };
+  }
+  return { row: null, field: null, message };
+}
+
 const selectClass =
   "h-8 rounded-md border border-border bg-raised px-2 text-sm text-foreground focus-visible:outline-2 focus-visible:outline-accent";
+
+/** Tokens a decoy file can be the file of: active ones with a file (not a sensor's reference token). */
+function useFileTokens(): TokenRow[] | null {
+  const [tokens, setTokens] = useState<TokenRow[] | null>(null);
+  useEffect(() => {
+    let live = true;
+    api
+      .listTokens()
+      .then((rows) => {
+        if (live) setTokens(rows.filter((t) => t.status === "active" && t.type !== "honeypot"));
+      })
+      .catch(() => {
+        if (live) setTokens([]);
+      });
+    return () => {
+      live = false;
+    };
+  }, []);
+  return tokens;
+}
+
+/**
+ * The decoy files of one sensor: a name, and inline text or a token's
+ * file. `fieldId` names each control so an issue can describe it and a
+ * refused save can focus it.
+ */
+function DecoyFilesEditor({
+  kind,
+  files,
+  onChange,
+  tokens,
+  fieldId,
+  describedBy,
+  refusal,
+  undelivered,
+}: {
+  kind: string;
+  files: DecoyFile[];
+  onChange: (files: DecoyFile[]) => void;
+  tokens: TokenRow[] | null;
+  fieldId: (field: FieldKey) => string;
+  /** The ids that describe a field (its issue, a refusal), or undefined. */
+  describedBy: (field: FieldKey) => string | undefined;
+  /** The refused save's message when it names one of these files, and its element id. */
+  refusal: { field: FieldKey; id: string; message: string } | null;
+  /** Files of the saved config the API did not send to the agent, by folded name, with the reason. */
+  undelivered: ReadonlyMap<string, string>;
+}) {
+  const full = files.length >= DECOY_FILE_LIMITS.maxFiles;
+  const set = (j: number, file: DecoyFile) => onChange(files.map((f, k) => (k === j ? file : f)));
+  const kept = (f: DecoyFile) => (f.modified !== undefined ? { modified: f.modified } : {});
+  const headingId = fieldId("files-heading");
+  return (
+    <div role="group" aria-labelledby={headingId} className="space-y-2 rounded-md border border-border p-2">
+      <div className="flex flex-wrap items-baseline justify-between gap-2 text-xs">
+        <span id={headingId} className="font-medium text-muted">
+          {kind === "smb" ? "Files on the share" : "Files in the home directory"}
+        </span>
+        <span className="text-faint" id={fieldId("files")}>
+          {files.length} of {DECOY_FILE_LIMITS.maxFiles} files
+        </span>
+      </div>
+      {[...undelivered].filter(([name]) => !files.some((f) => asciiFold(f.name) === name)).map(([name, why]) => (
+        <p key={name} className="text-[11px] text-warning wrap-anywhere">
+          <InertText value={name} /> is not sent to the agent: {why}
+        </p>
+      ))}
+      {files.map((f, j) => {
+        const nameId = fieldId(`file.${j}.name`);
+        const token = isTokenFile(f);
+        const text = token ? "" : typeof f.text === "string" ? f.text : "";
+        const bytes = token ? 0 : utf8Bytes(text);
+        const countId = fieldId(`file.${j}.count`);
+        const tokenListed = token && tokens?.some((t) => t.id === f.token_id);
+        const inThisFile = refusal !== null && refusal.field.startsWith(`file.${j}.`);
+        const notSent = undelivered.get(asciiFold(f.name));
+        return (
+          <div key={j} className="space-y-1 border-t border-border pt-2 first:border-t-0 first:pt-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <Label htmlFor={nameId} className="sr-only">
+                file {j + 1} name
+              </Label>
+              <Input
+                id={nameId}
+                placeholder="file name"
+                value={f.name}
+                maxLength={DECOY_FILE_LIMITS.maxNameLength * 4}
+                onChange={(e) => set(j, { ...f, name: e.target.value })}
+                aria-invalid={describedBy(`file.${j}.name`) ? true : undefined}
+                aria-describedby={describedBy(`file.${j}.name`)}
+                className="h-8 min-w-36 flex-1 font-mono text-xs"
+              />
+              <select
+                aria-label={`file ${j + 1} source`}
+                value={token ? "token" : "text"}
+                onChange={(e) =>
+                  set(j, e.target.value === "token" ? { name: f.name, token_id: "", ...kept(f) } : { name: f.name, text: "", ...kept(f) })
+                }
+                className={`${selectClass} w-24 text-xs`}
+              >
+                <option value="text">text</option>
+                <option value="token">token</option>
+              </select>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="text-danger hover:text-danger"
+                aria-label={`remove file ${j + 1}`}
+                onClick={() => onChange(files.filter((_, k) => k !== j))}
+              >
+                remove file
+              </Button>
+            </div>
+            {token ? (
+              <div className="space-y-1">
+                <Select value={f.token_id} onValueChange={(v) => set(j, { name: f.name, token_id: v, ...kept(f) })}>
+                  <SelectTrigger
+                    id={fieldId(`file.${j}.token`)}
+                    aria-label={`file ${j + 1} token`}
+                    aria-invalid={describedBy(`file.${j}.token`) ? true : undefined}
+                    aria-describedby={[fieldId(`file.${j}.bound`), describedBy(`file.${j}.token`)].filter(Boolean).join(" ")}
+                    className="h-8 text-xs"
+                  >
+                    <SelectValue placeholder={tokens === null ? "loading tokens…" : "choose a token…"} />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {f.token_id !== "" && !tokenListed && (
+                      <SelectItem value={f.token_id}>
+                        <span className="font-mono">{f.token_id}</span> (not in the token list)
+                      </SelectItem>
+                    )}
+                    {(tokens ?? []).map((t) => (
+                      <SelectItem key={t.id} value={t.id}>
+                        {t.type} · <InertText value={t.memo ?? t.id} />
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                <p id={fieldId(`file.${j}.bound`)} className="text-[11px] text-faint">
+                  {tokens !== null && tokens.length === 0
+                    ? "No active token with a file to serve: create one on the Tokens page."
+                    : `The token's own file (at most ${kib(DECOY_FILE_LIMITS.maxArtifactBytes)}): its bytes are sent to this agent's sensor, and opening it triggers the token.`}
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-1">
+                <Textarea
+                  id={fieldId(`file.${j}.text`)}
+                  aria-label={`file ${j + 1} text`}
+                  value={text}
+                  rows={3}
+                  onChange={(e) => set(j, { name: f.name, text: e.target.value, ...kept(f) })}
+                  aria-invalid={describedBy(`file.${j}.text`) ? true : undefined}
+                  aria-describedby={[countId, describedBy(`file.${j}.text`)].filter(Boolean).join(" ")}
+                  className="font-mono text-xs"
+                />
+                <p
+                  id={countId}
+                  className={cn("text-[11px]", bytes > DECOY_FILE_LIMITS.maxInlineBytes ? "text-danger" : "text-faint")}
+                >
+                  {bytes} of {DECOY_FILE_LIMITS.maxInlineBytes} bytes (UTF-8)
+                </p>
+              </div>
+            )}
+            {notSent !== undefined && (
+              <p className="text-[11px] text-warning wrap-anywhere">
+                not sent to the agent: <InertText value={notSent} />
+              </p>
+            )}
+            {inThisFile && (
+              <p id={refusal.id} role="alert" className="text-xs text-danger wrap-anywhere">
+                Not saved: <InertText value={refusal.message} />
+              </p>
+            )}
+          </div>
+        );
+      })}
+      <div className="flex flex-wrap items-center gap-2">
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={full}
+          aria-describedby={fieldId("files")}
+          onClick={() => onChange([...files, { name: "", text: "" }])}
+        >
+          + add file
+        </Button>
+        <span className="text-[11px] text-faint">
+          token files: at most {kib(DECOY_FILE_LIMITS.maxArtifactBytes)} each, {kib(DECOY_FILE_LIMITS.maxAgentArtifactBytes)} for all
+          of this agent&apos;s sensors
+        </span>
+        {full && <span className="text-[11px] text-faint">at most {DECOY_FILE_LIMITS.maxFiles} files: remove one to add another</span>}
+      </div>
+    </div>
+  );
+}
 
 function SensorEditor({
   agentId,
@@ -1227,9 +1597,17 @@ function SensorEditor({
   onDone,
 }: {
   agentId: string;
-  initial: { kind: string; enabled: boolean; config: Record<string, unknown> }[];
+  initial: {
+    kind: string;
+    enabled: boolean;
+    config: Record<string, unknown>;
+    undelivered?: readonly { name: string; reason: string }[];
+  }[];
   onDone: () => void;
 }) {
+  // What the API last left out of each loaded sensor's files, by the row's
+  // loaded config: a row added here, or whose kind changed, has none.
+  const [undelivered] = useState(() => new Map<object, ReadonlyMap<string, string>>(initial.map((s) => [s.config, undeliveredFiles(s)])));
   const [rows, setRows] = useState<SensorRowState[]>(
     initial.map((s) => ({
       kind: s.kind,
@@ -1241,13 +1619,58 @@ function SensorEditor({
       persona: String(s.config["persona"] ?? ""),
       domain: String(s.config["domain"] ?? ""),
       hostname: String(s.config["hostname"] ?? ""),
+      stored: s.config,
+      share: typeof s.config["share"] === "string" ? s.config["share"] : "",
+      files: loadedFiles(s.config["files"]),
       advanced: false,
     })),
   );
   const [busy, setBusy] = useState(false);
+  const [refusal, setRefusal] = useState<Refusal | null>(null);
+  const tokens = useFileTokens();
+  const base = useId();
+  const focusNext = useRef<string | null>(null);
+
+  const fieldId = (i: number, field: FieldKey) => `${base}-s${i}-${field.replace(/\./g, "-")}`;
+  const issueId = (i: number) => fieldId(i, "issue");
+  const refusalId = `${base}-refusal`;
+  const issues = rows.map(rowIssue);
+  const blocked = issues.some((x) => x !== null);
+
+  /** The ids that describe a row's field: its issue, a refusal naming it. */
+  const describedBy = (i: number, field: FieldKey): string | undefined => {
+    const ids: string[] = [];
+    if (issues[i]?.field === field) ids.push(issueId(i));
+    if (refusal?.row === i && refusal.field === field) ids.push(refusalId);
+    return ids.length > 0 ? ids.join(" ") : undefined;
+  };
+
+  // A refused save moves focus to the field it names, once that field is shown.
+  useEffect(() => {
+    const id = focusNext.current;
+    focusNext.current = null;
+    if (id) document.getElementById(id)?.focus();
+  }, [refusal]);
+
+  function change(next: SensorRowState[]) {
+    setRows(next);
+    setRefusal(null);
+  }
 
   function update(i: number, patch: Partial<SensorRowState>) {
-    setRows(rows.map((r, j) => (j === i ? { ...r, ...patch } : r)));
+    change(rows.map((r, j) => (j === i ? { ...r, ...patch } : r)));
+  }
+
+  /** A new kind starts from an empty config: one kind's keys do not follow the row to another. */
+  function changeKind(i: number, kind: string) {
+    const r = rows[i];
+    if (!r) return;
+    update(i, {
+      kind,
+      stored: {},
+      share: fieldsFor(kind).includes("share") ? r.share : "",
+      files: FILE_KINDS.has(kind) ? r.files : [],
+    });
   }
 
   async function save() {
@@ -1258,7 +1681,7 @@ function SensorEditor({
         rows.map((r) => ({
           kind: r.kind,
           enabled: r.enabled,
-          config: {
+          config: mergeSensorConfig(r.stored, {
             port: r.port ? Number(r.port) : undefined,
             path: r.path || undefined,
             label: r.label || undefined,
@@ -1266,105 +1689,210 @@ function SensorEditor({
             persona: r.persona || undefined,
             domain: r.domain || undefined,
             hostname: r.hostname || undefined,
-          },
+            // The API takes a share and files on the kinds that serve
+            // files only; another kind drops them.
+            share: FILE_KINDS.has(r.kind) ? r.share : undefined,
+            files: FILE_KINDS.has(r.kind) && r.files.length > 0 ? r.files : undefined,
+          }),
         })),
       );
       toast.success("Sensor config deployed — agent picks it up on next heartbeat");
       onDone();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
+      if (err instanceof ApiError && err.status === 400) {
+        // The API's sentence, without the "400: " the client puts before it.
+        const placed = placeRefusal(err.message.replace(/^400: /, ""), rows);
+        if (placed.row !== null && placed.field === "token_id") {
+          setRows(rows.map((r, j) => (j === placed.row ? { ...r, advanced: true } : r)));
+        }
+        // The field it names, or the message itself when no control holds that field.
+        focusNext.current =
+          placed.row !== null && placed.field !== null && placed.field !== "files" ? fieldId(placed.row, placed.field) : refusalId;
+        setRefusal(placed);
+      } else {
+        toast.error(err instanceof Error ? err.message : String(err));
+      }
     } finally {
       setBusy(false);
     }
   }
 
+  const refusalNote = (
+    <p id={refusalId} role="alert" tabIndex={-1} className="text-xs text-danger wrap-anywhere">
+      Not saved: <InertText value={refusal?.message ?? ""} />
+    </p>
+  );
+
   return (
     <div className="space-y-2 rounded-md border border-border bg-background p-3">
-      {rows.map((r, i) => (
-        <div key={i} className="space-y-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <select value={r.kind} onChange={(e) => update(i, { kind: e.target.value })} className={`${selectClass} w-40`}>
-              {sensorKindSchema.options.map((k) => (
-                <option key={k}>{k}</option>
-              ))}
-            </select>
-            {fieldsFor(r.kind).includes("port") && (
-              <Input placeholder="port" value={r.port} onChange={(e) => update(i, { port: e.target.value })} className="h-8 w-20" />
-            )}
-            {fieldsFor(r.kind).includes("path") && (
-              <Input placeholder="/absolute/path" value={r.path} onChange={(e) => update(i, { path: e.target.value })} className="h-8 min-w-36 flex-1" />
-            )}
-            {fieldsFor(r.kind).includes("label") && (
-              <Input placeholder="label" value={r.label} onChange={(e) => update(i, { label: e.target.value })} className="h-8 w-28" />
-            )}
-            <div className="flex items-center gap-1.5">
-              <Switch checked={r.enabled} onCheckedChange={(v) => update(i, { enabled: v })} />
-            </div>
-            <Button
-              variant="ghost"
-              size="sm"
-              className="font-mono text-xs text-faint"
-              aria-expanded={r.advanced}
-              onClick={() => update(i, { advanced: !r.advanced })}
-            >
-              {r.advanced ? "▾" : "▸"} token: {r.token_id || "auto"}
-            </Button>
-            <Button variant="ghost" size="sm" className="text-danger hover:text-danger" onClick={() => setRows(rows.filter((_, j) => j !== i))}>
-              remove
-            </Button>
-          </div>
-          {r.advanced && (
-            <div className="flex flex-wrap items-center gap-2 pl-2 text-xs text-faint">
-              <span>reports to</span>
-              <Input
-                placeholder="auto"
-                value={r.token_id}
-                onChange={(e) => update(i, { token_id: e.target.value })}
-                className="h-7 w-40 font-mono text-xs"
-              />
-              <span>
-                {r.token_id
-                  ? "existing token — several sensors may share one"
-                  : "a honeypot token is created for this sensor on save"}
-              </span>
-            </div>
-          )}
-          {r.advanced && IDENTITY_KINDS.has(r.kind) && (
-            <div className="flex flex-wrap items-center gap-2 pl-2 text-xs text-faint">
-              <span>advertises as</span>
+      {rows.map((r, i) => {
+        const fields = fieldsFor(r.kind);
+        const issue = issues[i];
+        const refusedHere = refusal !== null && refusal.row === i;
+        const refusedInFiles = refusedHere && refusal.field !== null && refusal.field.startsWith("file.");
+        return (
+          <div key={i} className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
               <select
-                value={r.persona}
-                onChange={(e) => update(i, { persona: e.target.value })}
-                className={`${selectClass} h-7 w-48 text-xs`}
+                aria-label={`sensor ${i + 1} kind`}
+                value={r.kind}
+                onChange={(e) => changeKind(i, e.target.value)}
+                className={`${selectClass} w-40`}
               >
-                <option value="">windows-server-2019 (default)</option>
-                {SENSOR_PERSONAS.map((p) => (
-                  <option key={p} value={p}>{p}</option>
+                {sensorKindSchema.options.map((k) => (
+                  <option key={k}>{k}</option>
                 ))}
               </select>
-              <Input
-                placeholder="WORKGROUP"
-                value={r.domain}
-                onChange={(e) => update(i, { domain: e.target.value })}
-                className="h-7 w-32 font-mono text-xs"
-              />
-              <Input
-                placeholder="(agent hostname)"
-                value={r.hostname}
-                onChange={(e) => update(i, { hostname: e.target.value })}
-                className="h-7 w-40 font-mono text-xs"
-              />
-              <span>set the domain to blend into a real AD estate</span>
+              {fields.includes("port") && (
+                <Input
+                  id={fieldId(i, "port")}
+                  aria-label="port"
+                  placeholder="port"
+                  value={r.port}
+                  onChange={(e) => update(i, { port: e.target.value })}
+                  aria-describedby={describedBy(i, "port")}
+                  className="h-8 w-20"
+                />
+              )}
+              {fields.includes("share") && (
+                <Input
+                  id={fieldId(i, "share")}
+                  aria-label="share name"
+                  placeholder="share name"
+                  value={r.share}
+                  maxLength={64}
+                  onChange={(e) => update(i, { share: e.target.value })}
+                  aria-invalid={issue?.field === "share" || (refusedHere && refusal.field === "share") ? true : undefined}
+                  aria-describedby={describedBy(i, "share")}
+                  className="h-8 w-32 font-mono text-xs"
+                />
+              )}
+              {fields.includes("path") && (
+                <Input
+                  id={fieldId(i, "path")}
+                  aria-label="path"
+                  placeholder="/absolute/path"
+                  value={r.path}
+                  onChange={(e) => update(i, { path: e.target.value })}
+                  aria-describedby={describedBy(i, "path")}
+                  className="h-8 min-w-36 flex-1"
+                />
+              )}
+              {fields.includes("label") && (
+                <Input
+                  id={fieldId(i, "label")}
+                  aria-label="label"
+                  placeholder="label"
+                  value={r.label}
+                  onChange={(e) => update(i, { label: e.target.value })}
+                  aria-describedby={describedBy(i, "label")}
+                  className="h-8 w-28"
+                />
+              )}
+              <div className="flex items-center gap-1.5">
+                <Switch
+                  aria-label={`sensor ${i + 1} enabled`}
+                  checked={r.enabled}
+                  onCheckedChange={(v) => update(i, { enabled: v })}
+                />
+              </div>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="font-mono text-xs text-faint"
+                aria-expanded={r.advanced}
+                onClick={() => update(i, { advanced: !r.advanced })}
+              >
+                {r.advanced ? "▾" : "▸"} token: {r.token_id || "auto"}
+              </Button>
+              <Button variant="ghost" size="sm" className="text-danger hover:text-danger" onClick={() => change(rows.filter((_, j) => j !== i))}>
+                remove
+              </Button>
             </div>
-          )}
-        </div>
-      ))}
-      <div className="flex gap-2 pt-1">
+            {r.advanced && (
+              <div className="flex flex-wrap items-center gap-2 pl-2 text-xs text-faint">
+                <span>reports to</span>
+                <Input
+                  id={fieldId(i, "token_id")}
+                  aria-label="reports to token"
+                  placeholder="auto"
+                  value={r.token_id}
+                  onChange={(e) => update(i, { token_id: e.target.value })}
+                  aria-invalid={refusedHere && refusal.field === "token_id" ? true : undefined}
+                  aria-describedby={describedBy(i, "token_id")}
+                  className="h-7 w-40 font-mono text-xs"
+                />
+                <span>
+                  {r.token_id
+                    ? "existing token — several sensors may share one"
+                    : "a honeypot token is created for this sensor on save"}
+                </span>
+              </div>
+            )}
+            {r.advanced && IDENTITY_KINDS.has(r.kind) && (
+              <div className="flex flex-wrap items-center gap-2 pl-2 text-xs text-faint">
+                <span>advertises as</span>
+                <select
+                  aria-label="persona"
+                  value={r.persona}
+                  onChange={(e) => update(i, { persona: e.target.value })}
+                  className={`${selectClass} h-7 w-48 text-xs`}
+                >
+                  <option value="">windows-server-2019 (default)</option>
+                  {SENSOR_PERSONAS.map((p) => (
+                    <option key={p} value={p}>{p}</option>
+                  ))}
+                </select>
+                <Input
+                  aria-label="domain"
+                  placeholder="WORKGROUP"
+                  value={r.domain}
+                  onChange={(e) => update(i, { domain: e.target.value })}
+                  className="h-7 w-32 font-mono text-xs"
+                />
+                <Input
+                  aria-label="host name"
+                  placeholder="(agent hostname)"
+                  value={r.hostname}
+                  onChange={(e) => update(i, { hostname: e.target.value })}
+                  className="h-7 w-40 font-mono text-xs"
+                />
+                <span>set the domain to blend into a real AD estate</span>
+              </div>
+            )}
+            {FILE_KINDS.has(r.kind) && (
+              <div className="pl-2">
+                <DecoyFilesEditor
+                  kind={r.kind}
+                  files={r.files}
+                  onChange={(files) => update(i, { files })}
+                  tokens={tokens}
+                  fieldId={(field) => fieldId(i, field)}
+                  describedBy={(field) => describedBy(i, field)}
+                  undelivered={undelivered.get(r.stored) ?? NONE_UNDELIVERED}
+                  refusal={refusedInFiles && refusal.field !== null ? { field: refusal.field, id: refusalId, message: refusal.message } : null}
+                />
+              </div>
+            )}
+            {r.kind === "smb" && r.files.length > 0 && r.share === "" && (
+              <p className="pl-2 text-xs text-warning">no share name: the files are not served and logons are refused</p>
+            )}
+            {issue && (
+              <p id={issueId(i)} className="pl-2 text-xs text-danger">
+                {issue.message}
+              </p>
+            )}
+            {refusedHere && !refusedInFiles && refusalNote}
+          </div>
+        );
+      })}
+      {refusal !== null && refusal.row === null && refusalNote}
+      <div className="flex flex-wrap items-center gap-2 pt-1">
         <Button
           variant="outline"
           size="sm"
           onClick={() =>
-            setRows([
+            change([
               ...rows,
               {
                 kind: "http_login",
@@ -1376,6 +1904,9 @@ function SensorEditor({
                 persona: "",
                 domain: "",
                 hostname: "",
+                stored: {},
+                share: "",
+                files: [],
                 advanced: false,
               },
             ])
@@ -1394,9 +1925,14 @@ function SensorEditor({
             onConfirm={() => void save()}
           />
         ) : (
-          <Button size="sm" disabled={busy} onClick={() => void save()}>
+          <Button size="sm" disabled={busy || blocked} aria-describedby={blocked ? `${base}-blocked` : undefined} onClick={() => void save()}>
             {busy ? "deploying…" : "save & deploy"}
           </Button>
+        )}
+        {blocked && (
+          <span id={`${base}-blocked`} className="text-xs text-faint">
+            a sensor above has an issue to fix before saving
+          </span>
         )}
       </div>
     </div>
@@ -1613,7 +2149,9 @@ function AgentDrawer({
                       <Badge variant={s.enabled ? "accent" : "default"} className="font-mono">
                         {s.kind}
                       </Badge>
-                      <span className="truncate text-xs text-faint">{sensorSummary(s.config)}</span>
+                      <span className="truncate text-xs text-faint">
+                        <InertText value={sensorSummary(s.config)} />
+                      </span>
                       <span className="ml-auto shrink-0 font-mono text-xs text-faint">
                         → {String(s.config["token_id"] ?? "no token")}
                       </span>

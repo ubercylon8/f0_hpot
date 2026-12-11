@@ -106,6 +106,13 @@ async function seedSensorStates() {
   return { reporting, silent };
 }
 
+// The sensor editor's agents: one whose sensors carry keys the form does
+// not show, one whose share and files are set through the form.
+const KEEP_HOST = uniqueHostname("e2e-keep");
+const SHARE_HOST = uniqueHostname("e2e-share");
+const extraAgents = [];
+const extraTokens = [];
+
 const seeded = await seed();
 const states = await seedSensorStates();
 const browser = await launchBrowser();
@@ -370,6 +377,173 @@ try {
     if (await page.locator("text=→ no token").count()) {
       throw new Error("a saved sensor was left without a reporting token");
     }
+    await page.keyboard.press("Escape");
+  });
+
+  // The editor saves back what it does not show: a banner, an http_login
+  // sensor's content and options, a key set through the API.
+  await check("the sensor editor keeps keys it does not show", async () => {
+    const agent = await enrollAgent(KEEP_HOST);
+    extraAgents.push(agent);
+    await apiJson(`/api/v1/agents/${agent.agentId}/sensors`, {
+      method: "PUT",
+      body: JSON.stringify({
+        sensors: [
+          { kind: "ssh", enabled: true, config: { port: 12201, banner: "SSH-2.0-OpenSSH_9.6p1" } },
+          {
+            kind: "http_login",
+            enabled: true,
+            config: { port: 12202, alert_on_get: true, app_name: "Intranet", content: "<p>sign in</p>", e2e_unknown: RUN },
+          },
+        ],
+      }),
+    });
+    await page.reload();
+    await row(page, KEEP_HOST).click();
+    const drawer = page.getByRole("dialog");
+    await drawer.getByRole("button", { name: "edit sensors" }).click();
+    // Rows are in the saved order: ssh first.
+    if ((await drawer.getByRole("combobox", { name: "sensor 1 kind" }).inputValue()) !== "ssh") throw new Error("first row is not ssh");
+    await drawer.getByRole("textbox", { name: "port", exact: true }).first().fill("12203");
+    await drawer.getByRole("button", { name: "save & deploy" }).click();
+    await page.waitForSelector("text=Sensor config deployed");
+    await page.keyboard.press("Escape");
+    const saved = (await apiJson("/api/v1/agents")).find((a) => a.id === agent.agentId);
+    const ssh = saved?.sensors.find((x) => x.kind === "ssh")?.config;
+    const http = saved?.sensors.find((x) => x.kind === "http_login")?.config;
+    if (ssh?.port !== 12203) throw new Error(`ssh port is ${ssh?.port}`);
+    if (ssh?.banner !== "SSH-2.0-OpenSSH_9.6p1") throw new Error(`banner is ${JSON.stringify(ssh?.banner)}`);
+    for (const [key, want] of [["alert_on_get", true], ["app_name", "Intranet"], ["content", "<p>sign in</p>"], ["e2e_unknown", RUN], ["port", 12202]]) {
+      if (http?.[key] !== want) throw new Error(`http_login ${key} is ${JSON.stringify(http?.[key])}`);
+    }
+  });
+
+  await check("the sensor editor sets a share and its files", async () => {
+    const agent = await enrollAgent(SHARE_HOST);
+    extraAgents.push(agent);
+    await page.reload();
+    await row(page, SHARE_HOST).click();
+    const drawer = page.getByRole("dialog");
+    await drawer.getByRole("button", { name: "edit sensors" }).click();
+    await drawer.getByRole("button", { name: "+ add sensor" }).click();
+    // A kind without a share or files shows no file editor.
+    if ((await drawer.getByRole("button", { name: "+ add file" }).count()) !== 0) throw new Error("http_login shows the file editor");
+    await drawer.getByRole("combobox", { name: "sensor 1 kind" }).selectOption("smb");
+    await drawer.getByRole("button", { name: "+ add file" }).click();
+    await drawer.getByText("1 of 16 files").waitFor();
+    await drawer.getByRole("textbox", { name: "file 1 name" }).fill("notes.txt");
+    await drawer.getByRole("textbox", { name: "file 1 text" }).fill("Q3 numbers: é\n");
+    // Counted in UTF-8 bytes: é is two.
+    await drawer.getByText("15 of 8192 bytes (UTF-8)").waitFor();
+    // Files without a share: said, not refused.
+    await drawer.getByText("no share name: the files are not served and logons are refused").waitFor();
+    await drawer.getByRole("textbox", { name: "share name" }).fill("Finance");
+    await drawer.getByText("no share name").waitFor({ state: "detached" });
+    await drawer.getByRole("button", { name: "save & deploy" }).click();
+    await page.waitForSelector("text=Sensor config deployed");
+    await page.keyboard.press("Escape");
+    const saved = (await apiJson("/api/v1/agents")).find((a) => a.id === agent.agentId);
+    const smb = saved?.sensors.find((x) => x.kind === "smb")?.config;
+    if (smb?.share !== "Finance") throw new Error(`share is ${JSON.stringify(smb?.share)}`);
+    const file = smb?.files?.[0];
+    if (file?.name !== "notes.txt" || file?.text !== "Q3 numbers: é\n") throw new Error(`files are ${JSON.stringify(smb?.files)}`);
+    if (typeof file.modified !== "string") throw new Error("the file has no modified time");
+  });
+
+  await check("a seventeenth file cannot be added, and a bad name blocks the save", async () => {
+    await page.reload();
+    await row(page, SHARE_HOST).click();
+    const drawer = page.getByRole("dialog");
+    await drawer.getByRole("button", { name: "edit sensors" }).click();
+    // The saved file loads back into the editor.
+    if ((await drawer.getByRole("textbox", { name: "file 1 name" }).inputValue()) !== "notes.txt") throw new Error("the saved file did not load");
+    const add = drawer.getByRole("button", { name: "+ add file" });
+    for (let n = 2; n <= 16; n++) {
+      await add.click();
+      await drawer.getByRole("textbox", { name: `file ${n} name` }).fill(`f${n}.txt`);
+    }
+    await drawer.getByText("16 of 16 files").waitFor();
+    if (!(await add.isDisabled())) throw new Error("+ add file is enabled at 16 files");
+    const save = drawer.getByRole("button", { name: "save & deploy" });
+    if (await save.isDisabled()) throw new Error("save is disabled with 16 good files");
+    const name = drawer.getByRole("textbox", { name: "file 2 name" });
+    await name.fill("a/b");
+    await drawer.getByText('file 2, name: none of \\ / : * ? " < > |').waitFor();
+    if ((await name.getAttribute("aria-invalid")) !== "true") throw new Error("the name is not marked invalid");
+    const describedBy = (await name.getAttribute("aria-describedby")) ?? "";
+    const described = await page.evaluate(
+      (ids) => ids.split(" ").map((id) => document.getElementById(id)?.textContent ?? "").join(" "),
+      describedBy,
+    );
+    if (!described.includes("none of")) throw new Error(`the name is described by "${described}"`);
+    if (!(await save.isDisabled())) throw new Error("save is enabled with a bad name");
+    // Removing a file asks nothing: it is undone by not saving.
+    await drawer.getByRole("button", { name: "remove file 2" }).click();
+    if (await save.isDisabled()) throw new Error("save stays disabled once the bad file is removed");
+    if (await add.isDisabled()) throw new Error("+ add file stays disabled at 15 files");
+    await drawer.getByRole("button", { name: "close editor" }).click();
+    await page.keyboard.press("Escape");
+    const smb = (await apiJson("/api/v1/agents")).find((a) => a.hostname === SHARE_HOST)?.sensors[0]?.config;
+    if (smb?.files?.length !== 1) throw new Error("closing the editor saved its files");
+  });
+
+  await check("a refused save shows the API's message at the field it names, and focuses it", async () => {
+    await page.reload();
+    await row(page, SHARE_HOST).click();
+    const drawer = page.getByRole("dialog");
+    await drawer.getByRole("button", { name: "edit sensors" }).click();
+    const sensorsUrl = (url) => /^\/api\/v1\/agents\/[^/]+\/sensors$/.test(url.pathname);
+    // A message as the API words a refused field, by its path.
+    const message = "sensors.0.config.files.0.text: at most 8192 bytes of UTF-8";
+    await page.route(sensorsUrl, (route) =>
+      route.request().method() === "PUT"
+        ? route.fulfill({ status: 400, json: { statusCode: 400, error: "Bad Request", message } })
+        : route.continue(),
+    );
+    try {
+      await drawer.getByRole("button", { name: "save & deploy" }).click();
+      await drawer.getByRole("alert").filter({ hasText: "at most 8192 bytes of UTF-8" }).waitFor();
+      const focused = await page.evaluate(() => document.activeElement?.getAttribute("aria-label") ?? "");
+      if (focused !== "file 1 text") throw new Error(`focus is on "${focused}"`);
+      // Shown next to the file it names, not elsewhere.
+      const fileBlock = drawer.getByRole("textbox", { name: "file 1 text" }).locator("xpath=../..");
+      if ((await fileBlock.getByRole("alert").count()) !== 1) throw new Error("the message is not beside the file");
+    } finally {
+      await page.unroute(sensorsUrl);
+      await drawer.getByRole("button", { name: "close editor" }).click().catch(() => {});
+      await page.keyboard.press("Escape");
+    }
+  });
+
+  await check("a file's token is chosen from the token list, and a file not sent says why", async () => {
+    const memo = `e2e-decoy-${RUN}`;
+    const tok = await apiJson("/api/v1/tokens", { method: "POST", body: JSON.stringify({ type: "word_doc", memo }) });
+    extraTokens.push(tok.id);
+    await page.reload();
+    await row(page, SHARE_HOST).click();
+    const drawer = page.getByRole("dialog");
+    await drawer.getByRole("button", { name: "edit sensors" }).click();
+    await drawer.getByRole("button", { name: "+ add file" }).click();
+    await drawer.getByRole("textbox", { name: "file 2 name" }).fill("plan.docx");
+    await drawer.getByRole("combobox", { name: "file 2 source" }).selectOption("token");
+    await drawer.getByText("its bytes are sent to this agent's sensor", { exact: false }).waitFor();
+    // Until a token is chosen, the row says so and nothing saves.
+    await drawer.getByText("file 2: choose a token").waitFor();
+    await drawer.getByRole("combobox", { name: "file 2 token" }).click();
+    await page.getByRole("option", { name: `word_doc · ${memo}` }).click();
+    await drawer.getByText("file 2: choose a token").waitFor({ state: "detached" });
+    await drawer.getByRole("button", { name: "save & deploy" }).click();
+    await page.waitForSelector("text=Sensor config deployed");
+    await page.keyboard.press("Escape");
+    const smb = (await apiJson("/api/v1/agents")).find((a) => a.hostname === SHARE_HOST)?.sensors[0]?.config;
+    if (smb?.files?.[1]?.token_id !== tok.id) throw new Error(`files are ${JSON.stringify(smb?.files)}`);
+    // Revoked, the token's file is no longer sent: the editor says so beside it.
+    await apiJson(`/api/v1/tokens/${tok.id}/status`, { method: "PATCH", body: JSON.stringify({ status: "revoked" }) });
+    await page.reload();
+    await row(page, SHARE_HOST).click();
+    await drawer.getByRole("button", { name: "edit sensors" }).click();
+    await drawer.getByText("not sent to the agent: its token is no longer active").waitFor();
+    await drawer.getByRole("button", { name: "close editor" }).click();
     await page.keyboard.press("Escape");
   });
 
@@ -683,8 +857,11 @@ try {
 } finally {
   await browser.close();
   if (csp) csp.stop();
-  for (const a of [states.reporting, states.silent]) {
+  for (const a of [states.reporting, states.silent, ...extraAgents]) {
     await apiJson(`/api/v1/agents/${a.agentId}`, { method: "DELETE" }).catch(() => {});
+  }
+  for (const id of extraTokens) {
+    await apiJson(`/api/v1/tokens/${id}`, { method: "DELETE" }).catch(() => {});
   }
 }
 
