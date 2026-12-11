@@ -1,4 +1,4 @@
-import { sqliteTable, text, integer, index, primaryKey, uniqueIndex, check } from "drizzle-orm/sqlite-core";
+import { sqliteTable, text, integer, index, primaryKey, uniqueIndex, unique, check } from "drizzle-orm/sqlite-core";
 import { sql } from "drizzle-orm";
 import type { AlertChannelFilter, IncidentSeverity } from "@f0/deception-shared";
 
@@ -358,3 +358,24 @@ export const dataKeys = sqliteTable("data_keys", {
   wrapped: text("wrapped").notNull(),
   createdAt: text("created_at").notNull(),
 });
+
+/**
+ * Captured credentials (vault.ts): one row per listed field split out of an
+ * incident's event. `value` is sealed when `sealed` is set (additional data
+ * `incident_secrets.value:<id>`); the value is attacker-chosen, so only the
+ * flag says whether it is sealed, never its first characters.
+ */
+export const incidentSecrets = sqliteTable(
+  "incident_secrets",
+  {
+    id: text("id").primaryKey(),
+    incidentId: text("incident_id")
+      .notNull()
+      .references(() => incidents.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    value: text("value").notNull(),
+    sealed: integer("sealed", { mode: "boolean" }).notNull().default(false),
+    createdAt: text("created_at").notNull(),
+  },
+  (t) => [unique().on(t.incidentId, t.name), index("incident_secrets_created_idx").on(t.createdAt)],
+);

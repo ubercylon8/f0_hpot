@@ -167,7 +167,7 @@ const MATRIX: { permission: Permission; method: "GET" | "POST"; url: string; pay
   { permission: "releases:write", method: "POST", url: "/api/v1/release-keys", payload: { label: "t" } },
   { permission: "keys:manage", method: "POST", url: "/api/v1/auth/keys", payload: { label: "t", role: "viewer" } },
   { permission: "audit:read", method: "GET", url: "/api/v1/audit" },
-]; // Task 7 tests credentials:reveal for each role against a real incident
+]; // credentials:reveal is tested for each role against a real incident in vault.test.ts
 
 /** Sign in with `key` and return the request headers a same-origin console request would carry. */
 async function sessionHeaders(app: FastifyInstance, key: string): Promise<Record<string, string>> {

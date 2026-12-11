@@ -374,6 +374,7 @@ describe("sealed signing keys, certificates and channel secrets", () => {
       "code_signing_certs.pfx": 1,
       "code_signing_certs.passphrase": 1,
       "alert_channels.config": 3,
+      "incident_secrets.value": 0,
     });
 
     expect(signatureVerifies(db, sealer, s.keyId)).toBe(true);
@@ -455,6 +456,7 @@ describe("sealed signing keys, certificates and channel secrets", () => {
       "code_signing_certs.pfx": 0,
       "code_signing_certs.passphrase": 0,
       "alert_channels.config": 1,
+      "incident_secrets.value": 0,
     });
     const es = channelConfig(db, s.channels.es);
     expect(sealer.open(es["url"] as string, aadFor("alert_channels", "config.url", s.channels.es))).toBe(s.esUrl);
@@ -838,8 +840,8 @@ describe("the start-up pass is bounded", () => {
 
     expect(counts["release_keys.private_key"]).toBe(KEYS);
     expect(counts["alert_channels.config"]).toBe(CHANNELS);
-    // Keys: 500, 500, 203; no certificates; channels (url and secret each): 500 rows, then 1.
-    expect(perTransaction).toEqual([500, 500, 203, 0, 0, 1000, 2]);
+    // Keys: 500, 500, 203; no certificates; channels (url and secret each): 500 rows, then 1; no captured credentials.
+    expect(perTransaction).toEqual([500, 500, 203, 0, 0, 1000, 2, 0]);
     expect(tickedBetween).toBe(true);
     for (const k of db.select().from(releaseKeys).all()) expect(k.privateKey.startsWith(SEALED_PREFIX)).toBe(true);
     for (const c of db.select().from(alertChannels).all()) {
