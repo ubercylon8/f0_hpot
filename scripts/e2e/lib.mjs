@@ -97,6 +97,20 @@ export async function launchBrowser() {
 }
 
 /**
+ * Sign-in is limited to 10 a minute per address, and every suite signs in
+ * from 127.0.0.1: one answered 429 waits out Retry-After and is tried
+ * again, at most three times. `attempt()` signs in once and returns the
+ * HTTP status of POST /auth/login and its Retry-After.
+ */
+async function signInPaced(attempt) {
+  for (let n = 0; ; n++) {
+    const { status, retryAfter } = await attempt();
+    if (status !== 429 || n >= 3) return status;
+    await sleep((Number(retryAfter) || 10) * 1000 + 250);
+  }
+}
+
+/**
  * New context+page signed in through the console's own form with `key`.
  * The session lives in the HttpOnly cookie the API sets; nothing is
  * written to the page's storage.
@@ -106,8 +120,14 @@ export async function loginPage(browser, key = KEY) {
   const page = await ctx.newPage();
   page.setDefaultTimeout(10_000);
   await page.goto(CONSOLE);
-  await page.getByPlaceholder("access key").fill(key);
-  await page.getByRole("button", { name: "sign in" }).click();
+  await signInPaced(async () => {
+    await page.getByPlaceholder("access key").fill(key);
+    const [res] = await Promise.all([
+      page.waitForResponse((r) => new URL(r.url()).pathname === "/api/v1/auth/login"),
+      page.getByRole("button", { name: "sign in" }).click(),
+    ]);
+    return { status: res.status(), retryAfter: res.headers()["retry-after"] };
+  });
   await page.getByRole("button", { name: "Sign out" }).waitFor();
   return page;
 }
@@ -119,8 +139,11 @@ export async function loginPage(browser, key = KEY) {
  */
 export async function signedInContext(browser, key = KEY) {
   const ctx = await browser.newContext({ acceptDownloads: true });
-  const res = await ctx.request.post(`${CONSOLE}/api/v1/auth/login`, { data: { key } });
-  if (res.status() !== 204) throw new Error(`sign-in: ${res.status()}`);
+  const status = await signInPaced(async () => {
+    const res = await ctx.request.post(`${CONSOLE}/api/v1/auth/login`, { data: { key } });
+    return { status: res.status(), retryAfter: res.headers()["retry-after"] };
+  });
+  if (status !== 204) throw new Error(`sign-in: ${status}`);
   return ctx;
 }
 

@@ -148,6 +148,13 @@ try {
     await reveal.getByRole("button", { name: "Done", exact: true }).click();
     await settle(page);
     if ((await page.content()).includes(key)) throw new Error("the key is still in the page after the dialog closed");
+    // The dialog hands focus back one tick after it closes.
+    await page
+      .waitForFunction(() => document.activeElement?.id === "create-access-key", null, { timeout: 2000 })
+      .catch(async () => {
+        const at = await page.evaluate(() => document.activeElement?.tagName ?? "nothing");
+        throw new Error(`focus went to ${at}, not the create key button`);
+      });
     const row = keyRow(page, label);
     await row.waitFor();
     await row.getByText("analyst", { exact: true }).waitFor();
@@ -190,7 +197,7 @@ try {
     }
   });
 
-  await check("the sign-in form tells too many attempts and an unreachable server from a wrong key", async () => {
+  await check("the sign-in form tells too many attempts, an unreachable server and a failed one from a wrong key", async () => {
     const ctx = await browser.newContext();
     try {
       const p = await ctx.newPage();
@@ -200,6 +207,8 @@ try {
       const cases = [
         [(route) => route.fulfill({ status: 429, json: { error: "Too Many Requests" } }), "Too many sign-in attempts"],
         [(route) => route.fulfill({ status: 502, body: "bad gateway" }), "The server could not be reached (HTTP 502)"],
+        [(route) => route.fulfill({ status: 503, body: "unavailable" }), "The server could not be reached (HTTP 503)"],
+        [(route) => route.fulfill({ status: 500, json: { error: "Internal Server Error" } }), "The server failed (HTTP 500)"],
         [(route) => route.abort("failed"), "The server could not be reached. Check the connection"],
       ];
       for (const [answer, text] of cases) {
@@ -232,6 +241,79 @@ try {
       ["retention-audit", r.auditDays],
     ]) {
       await sec.getByTestId(id).getByText(retentionText(days), { exact: true }).waitFor();
+    }
+  });
+
+  // States a running stack cannot be put in on demand, from stubbed answers
+  // (as the sign-in check stubs /auth/login).
+  const daysAgo = (n) => new Date(Date.now() - n * 86_400_000).toISOString();
+
+  await check("Security card, stubbed status: the admin token's last use (40 days ago, never, today) and a pending plaintext scrub", async () => {
+    const today = new Date().toISOString();
+    const shownToday = await page.evaluate(
+      (iso) => new Date(iso).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }),
+      today,
+    );
+    for (const [lastUsed, expected, absent] of [
+      [daysAgo(40), "Not used in the last 30 days", "Last used"],
+      [null, "Never used", "Last used"],
+      [today, `Last used ${shownToday}`, "Not used in the last 30 days"],
+    ]) {
+      await page.route("**/api/v1/status", (route) =>
+        route.fulfill({ json: { ...status, envAdminLastUsedAt: lastUsed, secretsScrubPending: true } }),
+      );
+      try {
+        await page.goto(`${CONSOLE}/settings`);
+        const sec = card(page, "Security");
+        const envAdmin = sec.getByTestId("env-admin");
+        await envAdmin.getByText(expected).waitFor();
+        if ((await envAdmin.getByText(absent).count()) !== 0) throw new Error(`"${absent}" shown for ${lastUsed}`);
+        const advice = await envAdmin.getByText("Replace it with named access keys").count();
+        if ((advice > 0) !== (lastUsed === today)) throw new Error(`replacement advice ${advice > 0 ? "shown" : "missing"} for ${lastUsed}`);
+        await sec
+          .getByTestId("secrets-scrub-pending")
+          .getByText("Old plaintext copies are still being removed from the database file")
+          .waitFor();
+      } finally {
+        await page.unroute("**/api/v1/status");
+      }
+    }
+  });
+
+  await check("access keys, stubbed list: a key that expired yesterday reads expired, looks different, and revoke sends the request", async () => {
+    const fake = {
+      id: `key_e2eexpired${RUN}`,
+      label: `e2e-expired-${RUN}`,
+      role: "viewer",
+      createdAt: daysAgo(10),
+      lastUsedAt: null,
+      expiresAt: daysAgo(1),
+      createdBy: "demo-console",
+    };
+    const listed = await apiJson("/api/v1/auth/keys");
+    const sent = [];
+    await page.route("**/api/v1/auth/keys", (route) =>
+      route.request().method() === "GET" ? route.fulfill({ json: [...listed, fake] }) : route.continue(),
+    );
+    await page.route(`**/api/v1/auth/keys/${fake.id}`, (route) => {
+      sent.push(route.request().method());
+      return route.fulfill({ json: { ok: true } });
+    });
+    try {
+      await page.goto(`${CONSOLE}/settings`);
+      const row = keyRow(page, fake.label);
+      await row.getByText("expired", { exact: true }).waitFor();
+      if ((await row.getAttribute("data-expired")) !== "true") throw new Error("the row is not marked expired");
+      const background = (r) => r.evaluate((el) => getComputedStyle(el).backgroundColor);
+      const [mine, other] = [await background(row), await background(keyRow(page, "demo-console"))];
+      if (mine === other) throw new Error(`the expired row looks like any other (${mine})`);
+      await row.getByRole("button", { name: "revoke", exact: true }).click();
+      await row.getByRole("button", { name: "confirm revoke" }).click();
+      await page.getByText(`key "${fake.label}" revoked`).waitFor();
+      if (!sent.includes("DELETE")) throw new Error(`requests sent: ${sent.join(", ") || "none"}`);
+    } finally {
+      await page.unroute("**/api/v1/auth/keys");
+      await page.unroute(`**/api/v1/auth/keys/${fake.id}`);
     }
   });
 
@@ -329,6 +411,36 @@ try {
       await pageB.getByTestId("banner-open-mode").getByText("API is running in open mode").waitFor();
       await card(pageB, "Server status").waitFor();
       await card(pageB, "Access keys").getByText("No access keys").waitFor();
+    });
+
+    await check("open mode: the API refuses a non-admin first key, and the dialog shows its message", async () => {
+      const apiB = `http://127.0.0.1:${API_B_PORT}/api/v1/auth/keys`;
+      const res = await fetch(apiB, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ label: `viewer-first-${RUN}`, role: "viewer" }),
+      });
+      const body = await res.json();
+      if (res.status !== 400 || body.error !== "first_key_must_be_admin") {
+        throw new Error(`answered ${res.status} ${JSON.stringify(body)}`);
+      }
+      const after = await fetch(apiB);
+      if (after.status !== 200 || (await after.json()).length !== 0) throw new Error("a key exists or open mode ended");
+      // The console locks the role to admin, so only a stubbed refusal reaches the dialog.
+      await pageB.route("**/api/v1/auth/keys", (route) =>
+        route.request().method() === "POST" ? route.fulfill({ status: 400, json: body }) : route.continue(),
+      );
+      try {
+        await pageB.getByRole("button", { name: "create key", exact: true }).click();
+        const dialog = pageB.getByRole("dialog", { name: "New access key" });
+        await dialog.getByLabel("Label").fill(`refused-${RUN}`);
+        await dialog.getByRole("button", { name: "Create", exact: true }).click();
+        await dialog.getByTestId("create-key-refusal").getByText(body.message).waitFor();
+      } finally {
+        await pageB.keyboard.press("Escape");
+        await settle(pageB);
+        await pageB.unroute("**/api/v1/auth/keys");
+      }
     });
 
     let firstKey = "";

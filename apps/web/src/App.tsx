@@ -13,7 +13,8 @@ import { TokensPage } from "@/pages/tokens";
 import { IncidentsPage } from "@/pages/incidents";
 import { AgentsPage } from "@/pages/agents";
 import { ChannelsPage } from "@/pages/channels";
-import { NewKeyRevealProvider, SettingsPage } from "@/pages/settings";
+import { SettingsPage } from "@/pages/settings";
+import { NewKeyRevealProvider } from "@/components/NewKeyReveal";
 import { AuditPage } from "@/pages/audit";
 
 /** Who is signed in: null when no one is (401), or the error that stopped the check. */

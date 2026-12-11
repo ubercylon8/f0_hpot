@@ -28,7 +28,7 @@ import {
   launchBrowser,
   makeReporter,
   requireKey,
-  settle,
+  signedInContext,
   waitForRateBudget,
 } from "./lib.mjs";
 
@@ -61,22 +61,9 @@ async function asKey(key, apiPath, init = {}) {
   return { status: res.status, body: await res.json().catch(() => null) };
 }
 
-/**
- * A context signed in with `key` through POST /auth/login. Sign-in is
- * limited to 10 a minute per address and every suite signs in from
- * 127.0.0.1, so a 429 waits out Retry-After and tries again.
- */
+/** A context and page signed in with `key` (lib.mjs paces sign-ins that answer 429). */
 async function signedIn(browser, key) {
-  const ctx = await browser.newContext();
-  for (let attempt = 0; ; attempt++) {
-    const res = await ctx.request.post(`${CONSOLE}/api/v1/auth/login`, { data: { key } });
-    if (res.status() === 204) break;
-    if (res.status() === 429 && attempt < 3) {
-      await sleep((Number(res.headers()["retry-after"]) || 10) * 1000 + 250);
-      continue;
-    }
-    throw new Error(`sign-in: ${res.status()}`);
-  }
+  const ctx = await signedInContext(browser, key);
   const page = await ctx.newPage();
   page.setDefaultTimeout(10_000);
   return { ctx, page };
@@ -143,6 +130,9 @@ if (me.role !== "admin") {
 }
 const operator = await createKey("operator", `${MARK}-operator`);
 const viewer = await createKey("viewer", `${MARK}-viewer`);
+// A label that a right-to-left override would show as "rtl exe.png end".
+const RTL_LABEL = `${MARK} rtl \u202Egnp.exe\u202C end`;
+const rtl = await createKey("viewer", RTL_LABEL);
 const created = [];
 
 const browser = await launchBrowser();
@@ -194,6 +184,73 @@ try {
     if (!first.target.includes(tok.body.id)) throw new Error(`target "${first.target}"`);
   });
 
+  await check("3k. keyboard: Tab reaches the first row's button, Enter shows its details, Enter again hides them", async () => {
+    await openAudit(page);
+    // Start from the last filter; a datetime field has tab stops of its own.
+    await page.getByLabel("To", { exact: true }).focus();
+    let reached = false;
+    for (let i = 0; i < 25 && !reached; i++) {
+      await page.keyboard.press("Tab");
+      reached = await page.evaluate(() => {
+        const a = document.activeElement;
+        const row = document.querySelector("[data-testid=audit-row]");
+        return a?.tagName === "BUTTON" && row?.contains(a) === true;
+      });
+    }
+    if (!reached) throw new Error("Tab never reached a button in the first row");
+    const row = page.getByTestId("audit-row").first();
+    const button = row.getByRole("button");
+    const [action] = (await auditRows(page)).map((r) => r.action);
+    const name = (await button.getAttribute("aria-label")) ?? "";
+    if (!name.includes("Details of") || !action || !name.includes(action)) throw new Error(`button name "${name}"`);
+    const panel = page.locator(`[id="${await button.getAttribute("aria-controls")}"]`);
+    if ((await button.getAttribute("aria-expanded")) !== "false") throw new Error("starts expanded");
+    await page.keyboard.press("Enter");
+    await panel.getByText("actor kind").waitFor();
+    if ((await button.getAttribute("aria-expanded")) !== "true") throw new Error("aria-expanded not true");
+    await page.keyboard.press("Enter");
+    await panel.waitFor({ state: "hidden" });
+    if ((await button.getAttribute("aria-expanded")) !== "false") throw new Error("aria-expanded not false");
+  });
+
+  await check("3t. 'to' takes the whole chosen minute: until is its last millisecond", async () => {
+    await openAudit(page);
+    const chosen = "2026-12-11T23:59";
+    const expected = await page.evaluate((v) => new Date(new Date(v).getTime() + 59_999).toISOString(), chosen);
+    const [req] = await Promise.all([
+      page.waitForRequest((r) => {
+        const u = new URL(r.url());
+        return r.method() === "GET" && u.pathname === "/api/v1/audit" && u.searchParams.has("until");
+      }),
+      page.getByLabel("To", { exact: true }).fill(chosen),
+    ]);
+    const until = new URL(req.url()).searchParams.get("until");
+    if (until !== expected) throw new Error(`until=${until}, expected ${expected}`);
+    await settled(page);
+    await openAudit(page);
+  });
+
+  await check("3r. a right-to-left override in a label shows as U+202E, letters in stored order, in the cell and the detail", async () => {
+    const res = await asKey(rtl.key, "/api/v1/tokens", {
+      method: "POST",
+      body: JSON.stringify({ type: "web_bug", memo: `${MARK} must not exist` }),
+    });
+    if (res.status !== 403) throw new Error(`the write answered ${res.status}`);
+    await refresh(page);
+    const row = page.getByTestId("audit-row").first();
+    const cell = row.locator("[data-col=actor]");
+    const seen = await cell.innerText();
+    if (!seen.includes("U+202E") || !seen.includes("U+202C")) throw new Error(`cell reads "${seen}"`);
+    if (!/rtl\s*U\+202E\s*gnp\.exe\s*U\+202C\s*end/.test(seen)) throw new Error(`letters out of order: "${seen}"`);
+    if ((await cell.textContent())?.includes("\u202E")) throw new Error("the override character itself is in the cell");
+    if ((await cell.locator("bdi").count()) === 0) throw new Error("the value is not isolated");
+    await row.getByRole("button").click();
+    const panel = page.locator(`[id="${await row.getByRole("button").getAttribute("aria-controls")}"]`);
+    const detail = await panel.innerText();
+    if (!detail.includes("U+202E") || detail.includes("\u202E")) throw new Error(`detail reads "${detail.slice(0, 200)}"`);
+    await row.getByRole("button").click();
+  });
+
   await check("4. filtering by action token.create leaves only such rows; no match is an empty result, not a refusal", async () => {
     await pickAction(page, "token.create");
     const rows = await auditRows(page);
@@ -243,6 +300,45 @@ try {
     if (kept !== firstPage.map((r) => r.id).join(",")) throw new Error("the first page changed");
     const lastShown = firstPage[firstPage.length - 1].id;
     if (!both.slice(PAGE_SIZE).every((r) => r.id < lastShown)) throw new Error("appended rows are not older");
+  });
+
+  await check("6r. a Load more answered after the filters changed and came back is not appended", async () => {
+    await openAudit(page);
+    const before = await auditRows(page);
+    if (before.length !== PAGE_SIZE) throw new Error(`first page has ${before.length} rows`);
+    let held = 0;
+    // Hold the next page's answer until the filters have moved on and back.
+    const auditUrl = (url) => url.pathname === "/api/v1/audit";
+    await page.route(auditUrl, async (route) => {
+      if (new URL(route.request().url()).searchParams.has("before")) {
+        held++;
+        await sleep(4000);
+      }
+      await route.continue().catch(() => {});
+    });
+    try {
+      await page.getByRole("button", { name: "Load more", exact: true }).click();
+      // Only the answers are awaited, not the page: it may show "Loading…"
+      // until the held page arrives, and that is the moment under test.
+      const pickOutcome = async (name) => {
+        await page.getByRole("combobox", { name: "Outcome" }).click();
+        await Promise.all([
+          page.waitForResponse(isAuditRead),
+          page.getByRole("option", { name, exact: true }).click(),
+        ]);
+      };
+      await pickOutcome("ok");
+      await pickOutcome("all outcomes");
+      await sleep(5000);
+      await settled(page);
+      if (held !== 1) throw new Error(`${held} next-page requests`);
+      const after = await auditRows(page);
+      const ids = after.map((r) => r.id);
+      if (after.length !== PAGE_SIZE) throw new Error(`${after.length} rows: the stale page was appended`);
+      if (new Set(ids).size !== ids.length) throw new Error("duplicate rows");
+    } finally {
+      await page.unroute(auditUrl);
+    }
   });
 
   await check("7. the built console under the deployment CSP: Settings and Audit load with no violation", async () => {
@@ -299,7 +395,7 @@ try {
   for (const id of created) {
     await apiJson(`/api/v1/tokens/${id}?hard=true`, { method: "DELETE" }).catch(() => {});
   }
-  for (const k of [operator, viewer]) {
+  for (const k of [operator, viewer, rtl]) {
     await apiJson(`/api/v1/auth/keys/${k.id}`, { method: "DELETE" }).catch(() => {});
   }
 }

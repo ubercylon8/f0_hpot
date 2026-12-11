@@ -2,8 +2,8 @@
  * Copyright 2026 The f0_hpot Authors
  * SPDX-License-Identifier: Apache-2.0
  */
-import { Fragment, useEffect, useMemo, useState } from "react";
-import { RefreshCw } from "lucide-react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { ChevronRight, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import {
   auditActionSchema,
@@ -14,6 +14,7 @@ import {
   type AuditQuery,
 } from "@f0/deception-shared";
 import { api, ForbiddenError, UnauthorizedError } from "../api.js";
+import { InertText, inertString } from "@/lib/inert-text";
 import { cn } from "@/lib/utils";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { Badge } from "@/components/ui/badge";
@@ -30,16 +31,30 @@ const TYPING_MS = 400;
 /** The filters, one per query parameter of GET /audit (`limit` and `before` are the page's). */
 type Filters = Pick<AuditQuery, "action" | "actor" | "outcome" | "since" | "until">;
 
-type Loaded =
-  | { key: string; state: "ok"; entries: AuditEntry[]; nextBefore: number | null }
-  | { key: string; state: "forbidden" }
-  | { key: string; state: "error"; message: string };
+/**
+ * A loaded list. `key` names its filters (and refresh); `seq` names the
+ * request that loaded it, so a Load more answer is appended only to the
+ * list it was asked for, even when the filters have since come back to the
+ * same values.
+ */
+type Loaded = { key: string; seq: number } & (
+  | { state: "ok"; entries: AuditEntry[]; nextBefore: number | null }
+  | { state: "forbidden" }
+  | { state: "error"; message: string }
+);
 
-/** A `datetime-local` value (the viewer's local time) as an ISO instant; undefined when empty or invalid. */
-function localToIso(value: string): string | undefined {
+/**
+ * A `datetime-local` value (the viewer's local time) as an ISO instant;
+ * undefined when empty or invalid. The field has minute precision and the
+ * API's `until` is inclusive, so `end` takes the last millisecond of the
+ * chosen minute (or second, when the value carries seconds).
+ */
+function localToIso(value: string, end = false): string | undefined {
   if (!value) return undefined;
   const t = new Date(value).getTime();
-  return Number.isNaN(t) ? undefined : new Date(t).toISOString();
+  if (Number.isNaN(t)) return undefined;
+  const last = end ? (value.length <= 16 ? 59_999 : 999) : 0;
+  return new Date(t + last).toISOString();
 }
 
 const OUTCOME_BADGE: Record<AuditOutcome, "accent" | "medium" | "high"> = {
@@ -51,13 +66,14 @@ const OUTCOME_BADGE: Record<AuditOutcome, "accent" | "medium" | "high"> = {
 /**
  * A value from the API, shown as text and cut to the cell's width; the
  * whole value is on hover and in the expanded row. Actor labels, targets
- * and addresses can come from an attacker: React escapes them, and nothing
- * here renders them as HTML.
+ * and addresses can come from an attacker: React escapes them, nothing
+ * here renders them as HTML, and InertText shows bidirectional and
+ * invisible characters as code points in an isolate of their own.
  */
 function Clipped({ value, className }: { value: string; className?: string }) {
   return (
-    <span className={cn("block truncate", className)} title={value}>
-      {value}
+    <span className={cn("block truncate", className)} title={inertString(value)}>
+      <InertText value={value} />
     </span>
   );
 }
@@ -74,6 +90,8 @@ function targetText(e: AuditEntry): string {
 function EntryDetail({ e }: { e: AuditEntry }) {
   const fields: [string, string][] = [
     ["time (UTC)", e.at],
+    ["action", e.action],
+    ["outcome", e.outcome],
     ["actor kind", e.actorKind],
     ["actor id", e.actorId ?? "—"],
     ["actor label", e.actorLabel ?? "—"],
@@ -87,13 +105,15 @@ function EntryDetail({ e }: { e: AuditEntry }) {
         {fields.map(([k, v]) => (
           <Fragment key={k}>
             <dt className="text-faint">{k}</dt>
-            <dd className="break-all font-mono text-muted">{v}</dd>
+            <dd className="break-all font-mono text-muted">
+              <InertText value={v} />
+            </dd>
           </Fragment>
         ))}
       </dl>
       {e.detail && (
         <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded-md border border-border bg-background p-3 font-mono text-xs text-muted">
-          {JSON.stringify(e.detail, null, 2)}
+          <InertText value={JSON.stringify(e.detail, null, 2)} />
         </pre>
       )}
     </div>
@@ -110,7 +130,9 @@ export function AuditPage() {
   const [typed, setTyped] = useState({ actor: "", since: "", until: "" });
   const [generation, setGeneration] = useState(0);
   const [loaded, setLoaded] = useState<Loaded | null>(null);
-  const [loadingMore, setLoadingMore] = useState(false);
+  /** The `seq` of the list a Load more is running for, if any. */
+  const [loadingMoreFor, setLoadingMoreFor] = useState<number | null>(null);
+  const lastSeq = useRef(0);
   const [expanded, setExpanded] = useState<number | null>(null);
 
   const commitTyped = () => setTyped({ actor: actorDraft.trim(), since: sinceDraft, until: untilDraft });
@@ -127,7 +149,7 @@ export function AuditPage() {
       outcome,
       actor: typed.actor || undefined,
       since: localToIso(typed.since),
-      until: localToIso(typed.until),
+      until: localToIso(typed.until, true),
     }),
     [action, outcome, typed],
   );
@@ -137,14 +159,16 @@ export function AuditPage() {
 
   useEffect(() => {
     let live = true;
+    const seq = ++lastSeq.current;
     api.listAudit({ ...filters, limit: PAGE_SIZE }).then(
-      (page) => live && setLoaded({ key: listKey, state: "ok", entries: page.entries, nextBefore: page.nextBefore }),
+      (page) =>
+        live && setLoaded({ key: listKey, seq, state: "ok", entries: page.entries, nextBefore: page.nextBefore }),
       (err: unknown) => {
         if (!live || err instanceof UnauthorizedError) return;
         setLoaded(
           err instanceof ForbiddenError
-            ? { key: listKey, state: "forbidden" }
-            : { key: listKey, state: "error", message: err instanceof Error ? err.message : String(err) },
+            ? { key: listKey, seq, state: "forbidden" }
+            : { key: listKey, seq, state: "error", message: err instanceof Error ? err.message : String(err) },
         );
       },
     );
@@ -155,17 +179,18 @@ export function AuditPage() {
   }, [listKey]);
 
   const current = loaded?.key === listKey ? loaded : null;
+  const loadingMore = current !== null && loadingMoreFor === current.seq;
   const loading = current === null || loadingMore;
 
   function loadMore() {
     if (current?.state !== "ok" || current.nextBefore === null) return;
-    const key = listKey;
-    setLoadingMore(true);
+    const seq = current.seq;
+    setLoadingMoreFor(seq);
     api
       .listAudit({ ...filters, limit: PAGE_SIZE, before: current.nextBefore })
       .then((page) =>
         setLoaded((prev) =>
-          prev && prev.key === key && prev.state === "ok"
+          prev && prev.seq === seq && prev.state === "ok"
             ? { ...prev, entries: [...prev.entries, ...page.entries], nextBefore: page.nextBefore }
             : prev,
         ),
@@ -173,7 +198,7 @@ export function AuditPage() {
       .catch((err: unknown) => {
         if (!(err instanceof UnauthorizedError)) toast.error(err instanceof Error ? err.message : String(err));
       })
-      .finally(() => setLoadingMore(false));
+      .finally(() => setLoadingMoreFor((cur) => (cur === seq ? null : cur)));
   }
 
   const filtered =
@@ -294,46 +319,65 @@ export function AuditPage() {
             </TableRow>
           </TableHeader>
           <TableBody>
-            {current.entries.map((e) => (
-              <Fragment key={e.id}>
-                <TableRow
-                  data-testid="audit-row"
-                  data-audit-id={e.id}
-                  className="cursor-pointer text-xs"
-                  aria-expanded={expanded === e.id}
-                  onClick={() => setExpanded(expanded === e.id ? null : e.id)}
-                >
-                  <TableCell data-col="time">
-                    <time dateTime={e.at} title={e.at} className="whitespace-nowrap">
-                      {new Date(e.at).toLocaleString()}
-                    </time>
-                  </TableCell>
-                  <TableCell data-col="actor">
-                    <Clipped value={actorName(e)} className="text-foreground" />
-                    <span className="font-mono text-[11px] text-muted">{e.role ?? e.actorKind}</span>
-                  </TableCell>
-                  <TableCell data-col="action">
-                    <Clipped value={e.action} className="font-mono" />
-                  </TableCell>
-                  <TableCell data-col="target">
-                    <Clipped value={targetText(e)} className="font-mono text-muted" />
-                  </TableCell>
-                  <TableCell data-col="outcome">
-                    <Badge variant={OUTCOME_BADGE[e.outcome]}>{e.outcome}</Badge>
-                  </TableCell>
-                  <TableCell data-col="source">
-                    <Clipped value={e.sourceIp ?? "—"} className="font-mono text-muted" />
-                  </TableCell>
-                </TableRow>
-                {expanded === e.id && (
-                  <TableRow className="hover:bg-transparent">
-                    <TableCell colSpan={6}>
-                      <EntryDetail e={e} />
+            {current.entries.map((e) => {
+              const open = expanded === e.id;
+              const toggle = () => setExpanded(open ? null : e.id);
+              const detailId = `audit-detail-${e.id}`;
+              const when = new Date(e.at).toLocaleString();
+              return (
+                <Fragment key={e.id}>
+                  <TableRow
+                    data-testid="audit-row"
+                    data-audit-id={e.id}
+                    className="cursor-pointer text-xs"
+                    // A convenience for the mouse; the button in the first cell
+                    // is the control (keyboard, screen reader).
+                    onClick={toggle}
+                  >
+                    <TableCell data-col="time">
+                      <button
+                        type="button"
+                        aria-expanded={open}
+                        aria-controls={detailId}
+                        aria-label={`Details of ${e.action} by ${inertString(actorName(e))}, ${when}`}
+                        className="inline-flex cursor-pointer items-center gap-1 rounded-sm text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          toggle();
+                        }}
+                      >
+                        <ChevronRight
+                          aria-hidden
+                          className={cn("h-3 w-3 shrink-0 text-faint transition-transform", open && "rotate-90")}
+                        />
+                        <time dateTime={e.at} title={e.at} className="whitespace-nowrap">
+                          {when}
+                        </time>
+                      </button>
+                    </TableCell>
+                    <TableCell data-col="actor">
+                      <Clipped value={actorName(e)} className="text-foreground" />
+                      <span className="font-mono text-[11px] text-muted">{e.role ?? e.actorKind}</span>
+                    </TableCell>
+                    <TableCell data-col="action">
+                      <Clipped value={e.action} className="font-mono" />
+                    </TableCell>
+                    <TableCell data-col="target">
+                      <Clipped value={targetText(e)} className="font-mono text-muted" />
+                    </TableCell>
+                    <TableCell data-col="outcome">
+                      <Badge variant={OUTCOME_BADGE[e.outcome]}>{e.outcome}</Badge>
+                    </TableCell>
+                    <TableCell data-col="source">
+                      <Clipped value={e.sourceIp ?? "—"} className="font-mono text-muted" />
                     </TableCell>
                   </TableRow>
-                )}
-              </Fragment>
-            ))}
+                  <TableRow id={detailId} hidden={!open} data-testid="audit-detail" className="hover:bg-transparent">
+                    <TableCell colSpan={6}>{open && <EntryDetail e={e} />}</TableCell>
+                  </TableRow>
+                </Fragment>
+              );
+            })}
           </TableBody>
         </Table>
       )}

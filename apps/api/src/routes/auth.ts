@@ -123,6 +123,15 @@ export function registerAuthRoutes(
       return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
     }
     const { label, role, expires_in_days: days } = parsed.data;
+    // Only open mode lets an unauthenticated caller here, and its first key
+    // ends open mode: unless that key is an admin, nobody (absent the admin
+    // token) could create or revoke keys afterwards.
+    if (request.principal?.kind === "anonymous" && role !== "admin") {
+      return reply.code(400).send({
+        error: "first_key_must_be_admin",
+        message: "The first access key must have the admin role, or nobody could manage keys afterwards.",
+      });
+    }
     const t = now();
     const id = newId("key");
     const key = newApiKey();

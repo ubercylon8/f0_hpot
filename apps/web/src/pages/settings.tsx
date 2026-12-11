@@ -1,5 +1,5 @@
-import { createContext, useCallback, useContext, useState, type ReactNode } from "react";
-import { Copy, KeyRound, Plus, ShieldCheck } from "lucide-react";
+import { useState, type ReactNode } from "react";
+import { KeyRound, Plus, ShieldCheck } from "lucide-react";
 import { toast } from "sonner";
 import {
   accessKeyCreateInputSchema,
@@ -7,12 +7,13 @@ import {
   roleSchema,
   type Role,
 } from "@f0/deception-shared";
-import { api, login, type AuthKeyRow, type CreatedAuthKey, type ServerStatus } from "../api.js";
+import { api, type AuthKeyRow, type ServerStatus } from "../api.js";
 import { usePoll } from "@/lib/use-poll";
 import { Can, useSession } from "@/lib/session";
-import { timeAgo } from "@/lib/time";
+import { localDateTime, timeAgo } from "@/lib/time";
 import { cn } from "@/lib/utils";
 import { PageHeader } from "@/components/layout/PageHeader";
+import { useReveal } from "@/components/NewKeyReveal";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ConfirmButton } from "@/components/ConfirmButton";
@@ -33,153 +34,9 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 const DAY_MS = 86_400_000;
 /** The least privileged role: a new key gets more only when someone picks it. */
 const DEFAULT_ROLE: Role = "viewer";
-
-/** Local date and time, for a moment the operator acts on. */
-function localDateTime(iso: string): string {
-  return new Date(iso).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
-}
-
-// ------------------------------------------------------------ show-once key
-
-/** How signing the console in with a first key went; null when no sign-in was needed. */
-type SignIn = null | { state: "pending" } | { state: "done" } | { state: "failed"; message: string };
-type Revealed = { created: CreatedAuthKey; signIn: SignIn };
-type Reveal = (created: CreatedAuthKey, opts: { signIn: boolean }) => void;
-
-const RevealContext = createContext<Reveal | null>(null);
-const KEY_FIELD_ID = "new-access-key";
-
-/**
- * Shows a newly created access key until the operator dismisses it. It sits
- * above the app's session gate: creating the first key ends open mode, and
- * the console may be signed out (any request then answers 401) before the
- * sign-in with that key completes. The key must stay on screen through
- * that. It lives in this component's state only (never storage, the URL or
- * the title) and is dropped when the dialog closes.
- *
- * `onSignedIn` re-reads who is signed in once a first key has opened a
- * session.
- */
-export function NewKeyRevealProvider({
-  onSignedIn,
-  children,
-}: {
-  onSignedIn: () => void;
-  children: ReactNode;
-}) {
-  const [shown, setShown] = useState<Revealed | null>(null);
-  const [copy, setCopy] = useState<"idle" | "copied" | "selected">("idle");
-
-  const reveal = useCallback<Reveal>(
-    (created, { signIn }) => {
-      setCopy("idle");
-      setShown({ created, signIn: signIn ? { state: "pending" } : null });
-      if (!signIn) return;
-      // Only for the dialog still showing this key.
-      const update = (s: SignIn) =>
-        setShown((cur) => (cur && cur.created.id === created.id ? { ...cur, signIn: s } : cur));
-      login(created.key).then(
-        () => {
-          update({ state: "done" });
-          onSignedIn();
-        },
-        (err: unknown) => update({ state: "failed", message: err instanceof Error ? err.message : String(err) }),
-      );
-    },
-    [onSignedIn],
-  );
-
-  function close() {
-    setShown(null);
-    setCopy("idle");
-  }
-
-  async function copyKey(key: string) {
-    try {
-      await navigator.clipboard.writeText(key);
-      setCopy("copied");
-    } catch {
-      // No clipboard (insecure origin, permission refused): select the key
-      // so the operator can copy it by hand.
-      const field = document.getElementById(KEY_FIELD_ID);
-      if (field instanceof HTMLInputElement) {
-        field.focus();
-        field.select();
-      }
-      setCopy("selected");
-    }
-  }
-
-  const k = shown?.created;
-  const signIn = shown?.signIn ?? null;
-  return (
-    <RevealContext.Provider value={reveal}>
-      {children}
-      <Dialog open={shown !== null} onOpenChange={(open) => !open && close()}>
-        {k && (
-          <DialogContent
-            className="max-w-xl"
-            // Dismissed on purpose only: a stray click or Esc must not lose the key.
-            onPointerDownOutside={(e) => e.preventDefault()}
-            onInteractOutside={(e) => e.preventDefault()}
-            onEscapeKeyDown={(e) => e.preventDefault()}
-          >
-            <DialogHeader>
-              <DialogTitle>Copy your new access key</DialogTitle>
-              <DialogDescription>
-                Key <strong className="text-foreground">{k.label}</strong> ({k.role},{" "}
-                {k.expiresAt ? `expires ${localDateTime(k.expiresAt)}` : "no expiry"}). It will never be
-                shown again: copy it now and keep it somewhere safe.
-              </DialogDescription>
-            </DialogHeader>
-            <div className="flex items-center gap-2">
-              <Input
-                id={KEY_FIELD_ID}
-                readOnly
-                aria-label="new access key"
-                value={k.key}
-                spellCheck={false}
-                autoComplete="off"
-                className="font-mono text-xs text-accent"
-                onFocus={(e) => e.currentTarget.select()}
-              />
-              <Button variant="outline" size="sm" aria-label="copy new access key" onClick={() => void copyKey(k.key)}>
-                <Copy className="h-3.5 w-3.5" />
-                {copy === "copied" ? "copied" : "copy"}
-              </Button>
-            </div>
-            {copy === "selected" && (
-              <p className="text-xs text-warning">
-                The clipboard is not available here. The key is selected: copy it with Ctrl+C (⌘C on a Mac).
-              </p>
-            )}
-            {signIn?.state === "pending" && (
-              <p className="text-xs text-muted">Signing in with the new key…</p>
-            )}
-            {signIn?.state === "done" && (
-              <p className="text-xs text-muted">Open mode is over. This console is now signed in with the new key.</p>
-            )}
-            {signIn?.state === "failed" && (
-              <p className="text-xs text-danger" role="alert">
-                Signing in with the new key failed: {signIn.message} Open mode is over, so copy the key now and
-                sign in with it once this dialog is closed.
-              </p>
-            )}
-            <DialogFooter>
-              <Button onClick={close}>Done</Button>
-            </DialogFooter>
-          </DialogContent>
-        )}
-      </Dialog>
-    </RevealContext.Provider>
-  );
-}
-
-function useReveal(): Reveal {
-  const reveal = useContext(RevealContext);
-  if (!reveal) throw new Error("useReveal outside NewKeyRevealProvider");
-  return reveal;
-}
+/** The button that opens the create dialog: focus returns to it when the new key is dismissed. */
+const CREATE_KEY_BUTTON_ID = "create-access-key";
+const focusCreateButton = () => document.getElementById(CREATE_KEY_BUTTON_ID);
 
 // ------------------------------------------------------------ create dialog
 
@@ -203,6 +60,8 @@ function CreateKeyDialog({ onCreated }: { onCreated: () => void }) {
   const [role, setRole] = useState<Role>(DEFAULT_ROLE);
   const [daysText, setDaysText] = useState("");
   const [busy, setBusy] = useState(false);
+  /** The API's refusal, shown in the dialog (the form stays as it was). */
+  const [refusal, setRefusal] = useState<string | null>(null);
 
   const days = parseDays(daysText);
   const effectiveRole: Role = firstKey ? "admin" : role;
@@ -217,22 +76,25 @@ function CreateKeyDialog({ onCreated }: { onCreated: () => void }) {
     setLabel("");
     setRole(DEFAULT_ROLE);
     setDaysText("");
+    setRefusal(null);
   }
 
   async function submit() {
     if (!parsed.success || !days.ok) return;
     setBusy(true);
+    setRefusal(null);
     try {
       const created = await api.createAuthKey(parsed.data);
       setOpen(false);
       reset();
       // The key is on screen before anything else can happen.
-      reveal(created, { signIn: firstKey });
+      reveal(created, { signIn: firstKey, returnFocus: focusCreateButton });
       // A first key closes open mode: until its sign-in is done every
       // request answers 401, so the list reloads with the new session.
       if (!firstKey) onCreated();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
+      // request() prefixes the status: "400: <the API's message>".
+      setRefusal((err instanceof Error ? err.message : String(err)).replace(/^\d{3}: /, ""));
     } finally {
       setBusy(false);
     }
@@ -240,7 +102,7 @@ function CreateKeyDialog({ onCreated }: { onCreated: () => void }) {
 
   return (
     <>
-      <Button size="sm" variant="outline" onClick={() => setOpen(true)}>
+      <Button id={CREATE_KEY_BUTTON_ID} size="sm" variant="outline" onClick={() => setOpen(true)}>
         <Plus className="h-3.5 w-3.5" />
         create key
       </Button>
@@ -251,7 +113,16 @@ function CreateKeyDialog({ onCreated }: { onCreated: () => void }) {
           if (!o) reset();
         }}
       >
-        <DialogContent className="max-w-md">
+        <DialogContent
+          className="max-w-md"
+          onCloseAutoFocus={(e) => {
+            const button = focusCreateButton();
+            if (button) {
+              e.preventDefault();
+              button.focus();
+            }
+          }}
+        >
           <DialogHeader>
             <DialogTitle>New access key</DialogTitle>
             <DialogDescription>
@@ -311,8 +182,14 @@ function CreateKeyDialog({ onCreated }: { onCreated: () => void }) {
                   onChange={(e) => setDaysText(e.target.value)}
                   className="w-28"
                   aria-invalid={!days.ok}
+                  aria-describedby="key-expiry-hint"
                 />
-                <span className={cn("text-xs", days.ok ? "text-muted" : "text-danger")} data-testid="expiry-preview">
+                <span
+                  id="key-expiry-hint"
+                  aria-live="polite"
+                  className={cn("text-xs", days.ok ? "text-muted" : "text-danger")}
+                  data-testid="expiry-preview"
+                >
                   {!days.ok
                     ? "whole days from 1 to 3650"
                     : days.days === undefined
@@ -321,6 +198,11 @@ function CreateKeyDialog({ onCreated }: { onCreated: () => void }) {
                 </span>
               </div>
             </div>
+            {refusal && (
+              <p className="text-xs text-danger" role="alert" data-testid="create-key-refusal">
+                {refusal}
+              </p>
+            )}
             <DialogFooter>
               <Button type="button" variant="ghost" onClick={() => setOpen(false)}>
                 Cancel
@@ -530,7 +412,11 @@ function AccessKeysCard() {
               {keys.map((k) => {
                 const expired = k.expiresAt !== null && new Date(k.expiresAt).getTime() <= Date.now();
                 return (
-                  <TableRow key={k.id} className={cn("text-xs", expired && "bg-danger-dim/40 text-muted")}>
+                  <TableRow
+                    key={k.id}
+                    data-expired={expired || undefined}
+                    className={cn("text-xs", expired && "bg-danger-dim/40 text-muted")}
+                  >
                     <TableCell>
                       <span className="block max-w-56 truncate text-foreground" title={`${k.label} (${k.id})`}>
                         {k.label}

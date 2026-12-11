@@ -318,8 +318,8 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
  * Exchange an access key for a session: the API sets the HttpOnly session
  * cookie and answers 204. The key is sent once, in the body, and kept
  * nowhere. Throws when the sign-in fails, with a message that tells a
- * wrong key from too many attempts and from a server that could not be
- * reached.
+ * wrong key from too many attempts, from a server that could not be
+ * reached and from one that failed.
  */
 export async function login(key: string): Promise<void> {
   let res: Response;
@@ -337,9 +337,12 @@ export async function login(key: string): Promise<void> {
   if (res.status === 429) {
     throw new Error("Too many sign-in attempts from this address. Wait a minute and try again.");
   }
-  if (res.status >= 500) {
+  // 502, 503 and 504 come from whatever stands in front of the API: it
+  // could not get an answer. Any other 5xx is the API answering that it failed.
+  if (res.status === 502 || res.status === 503 || res.status === 504) {
     throw new Error(`The server could not be reached (HTTP ${res.status}). Try again later.`);
   }
+  if (res.status >= 500) throw new Error(`The server failed (HTTP ${res.status}). Try again later.`);
   throw new Error(`Sign-in refused (HTTP ${res.status})`);
 }
 

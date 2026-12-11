@@ -86,6 +86,50 @@ describe("API auth", () => {
     await app.close();
   });
 
+  it("open mode: the first key must be an admin key; a refused one leaves open mode on", async () => {
+    delete process.env.F0_ADMIN_TOKEN;
+    delete process.env.F0_INTERNAL_SECRET;
+    const { app } = buildServer({ dbPath: ":memory:" });
+    await app.ready();
+
+    let res = await app.inject({
+      method: "POST",
+      url: "/api/v1/auth/keys",
+      payload: { label: "reader", role: "viewer" },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json()).toEqual({
+      error: "first_key_must_be_admin",
+      message: "The first access key must have the admin role, or nobody could manage keys afterwards.",
+    });
+    // Nothing was created: open mode still lets anyone in.
+    res = await app.inject({ method: "GET", url: "/api/v1/auth/keys" });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual([]);
+
+    res = await app.inject({
+      method: "POST",
+      url: "/api/v1/auth/keys",
+      payload: { label: "console", role: "admin" },
+    });
+    expect(res.statusCode).toBe(201);
+    const { key } = res.json() as { key: string };
+    // Open mode is over.
+    res = await app.inject({ method: "GET", url: "/api/v1/auth/keys" });
+    expect(res.statusCode).toBe(401);
+
+    // An authenticated admin creates keys of any role, as before.
+    res = await app.inject({
+      method: "POST",
+      url: "/api/v1/auth/keys",
+      payload: { label: "reader", role: "viewer" },
+      headers: { authorization: `Bearer ${key}` },
+    });
+    expect(res.statusCode).toBe(201);
+
+    await app.close();
+  });
+
   it("admin token grants console scope; wrong keys are rejected", async () => {
     process.env.F0_ADMIN_TOKEN = "test-admin-token";
     delete process.env.F0_INTERNAL_SECRET;
