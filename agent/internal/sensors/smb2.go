@@ -265,6 +265,7 @@ func serveSMB2(c *smb2Conn, first []byte) {
 	defer func() {
 		c.logSummary()
 		c.creds.reportTruncated(c.report, c.tokenID, c.ip)
+		c.reportUnreported()
 	}()
 	frame := first
 	served := 0
@@ -295,7 +296,10 @@ func serveSMB2(c *smb2Conn, first []byte) {
 			if !res.NoReply {
 				out = append(out, smb2Response(req, res, c.responseSessionID(req)))
 			}
-			prev = &res
+			if req.Command != smb2Cancel {
+				// A CANCEL is no command a related one can follow.
+				prev = &res
+			}
 			if res.Close {
 				stop = true
 				break

@@ -547,7 +547,7 @@ func TestSMB2CloseAndUnknownHandles(t *testing.T) {
 }
 
 // After authentication the session, tree and file ids a request names must
-// be the connection's own (MS-SMB2 3.3.5.2.9, 3.3.5.2.11).
+// be the connection's own (MS-SMB2 3.3.5.2.9) (MS-SMB2 3.3.5.2.11).
 func TestSMB2IDsMustBeTheConnections(t *testing.T) {
 	s := smbSession(t, passwordsShare())
 	tree := connectFinance(t, s)
@@ -735,15 +735,114 @@ func TestSMB2CancelNotifyAndOplockBreak(t *testing.T) {
 func TestSMB2TreeConnectReportsAreCapped(t *testing.T) {
 	logs := captureLogSafe(t)
 	s := smbSession(t, passwordsShare())
-	for i := 0; i < smb2MaxRefusalReports+4; i++ {
+	for i := 0; i < smb2MaxTreeConnectReports+4; i++ {
 		s.one(treeConnectReq(uint64(3+i), `\\h\C$`))
 	}
-	if n := len(eventsOf(s.triggers.all(), "tree_connect")); n != smb2MaxRefusalReports {
-		t.Errorf("%d tree_connect reports, want %d", n, smb2MaxRefusalReports)
+	if n := len(eventsOf(s.triggers.all(), "tree_connect")); n != smb2MaxTreeConnectReports {
+		t.Errorf("%d tree_connect reports, want %d", n, smb2MaxTreeConnectReports)
 	}
 	s.close()
 	if line := logs.line("commands: "); !strings.Contains(line, "tree connects not reported: 4") {
 		t.Errorf("summary %q", line)
+	}
+	got := eventsOf(s.triggers.all(), "refusals_truncated")
+	if len(got) != 1 || got[0].Severity != "medium" || got[0].Detail["tree_connects"] != 4 ||
+		got[0].Detail["refusals"] != 0 || got[0].Detail["source_ip"] == nil {
+		t.Errorf("refusals_truncated %+v", got)
+	}
+}
+
+// Refusals and tree connects that went unreported are counted in one
+// refusals_truncated report when the connection ends.
+func TestSMB2UnreportedRefusalsAreCountedOnce(t *testing.T) {
+	s := smbSession(t, passwordsShare())
+	tree := connectFinance(t, s)
+	fid := fileIDOf(t, s.one(openReq(4, tree, "passwords.txt")))
+	for i := 0; i < smb2MaxRefusalReports+2; i++ {
+		s.one(writeReq(uint64(5+i), tree, fid, []byte("x")))
+	}
+	// With the Finance connect above: two over the cap.
+	for i := 0; i < smb2MaxTreeConnectReports+1; i++ {
+		s.one(treeConnectReq(uint64(30+i), `\\h\C$`))
+	}
+	if n := len(eventsOf(s.triggers.all(), "refusals_truncated")); n != 0 {
+		t.Fatalf("%d refusals_truncated before the connection ended", n)
+	}
+	s.close()
+	got := eventsOf(s.triggers.all(), "refusals_truncated")
+	if len(got) != 1 || got[0].Detail["refusals"] != 2 || got[0].Detail["tree_connects"] != 2 {
+		t.Errorf("refusals_truncated %+v", got)
+	}
+
+	// Nothing unreported: no report.
+	s = smbSession(t, passwordsShare())
+	tree = connectFinance(t, s)
+	s.one(createReq(4, tree, "new.txt", readAccess, 5, 0))
+	s.close()
+	if n := len(eventsOf(s.triggers.all(), "refusals_truncated")); n != 0 {
+		t.Errorf("%d refusals_truncated with every refusal reported", n)
+	}
+}
+
+// A related chain stops after a command that left it no handle; a command
+// that fails on a valid handle passes the handle on, so a related CLOSE
+// still closes it (as Windows and Samba do).
+func TestSMB2AFailedCommandOnAHandleDoesNotStopTheChain(t *testing.T) {
+	s := smbSession(t, passwordsShare())
+	tree := connectFinance(t, s)
+	for i := 0; i < smb2MaxOpens+1; i++ {
+		id := uint64(10 + 3*i)
+		rs := s.do(openReq(id, tree, "passwords.txt"),
+			related(readReq(id+1, tree, [16]byte{}, 1000, 10), 80),
+			related(closeReq(id+2, tree, [16]byte{}, 0), 72))
+		if len(rs) != 3 || status(rs[0]) != 0 || status(rs[1]) != 0xC0000011 || status(rs[2]) != 0 {
+			t.Fatalf("frame %d: %d responses, statuses %#x %#x %#x", i, len(rs), status(rs[0]), status(rs[1]), status(rs[2]))
+		}
+	}
+	if r := s.one(openReq(100, tree, "passwords.txt")); status(r) != 0 {
+		t.Errorf("an open after 17 chains with a failed READ: %#x", status(r))
+	}
+
+	// A refused WRITE on the handle passes it on too.
+	rs := s.do(openReq(101, tree, "passwords.txt"),
+		related(writeReq(102, tree, [16]byte{}, []byte("x")), 80),
+		related(closeReq(103, tree, [16]byte{}, 0), 72))
+	if len(rs) != 3 || status(rs[1]) != 0xC0000022 || status(rs[2]) != 0 {
+		t.Errorf("CREATE + refused WRITE + CLOSE: statuses %#x %#x", status(rs[1]), status(rs[2]))
+	}
+	// A failed CREATE fails the related commands after it with its status.
+	rs = s.do(openReq(104, tree, "missing"),
+		related(readReq(105, tree, [16]byte{}, 0, 10), 80),
+		related(closeReq(106, tree, [16]byte{}, 0), 72))
+	if len(rs) != 3 || status(rs[1]) != 0xC0000034 || status(rs[2]) != 0xC0000034 {
+		t.Errorf("failed CREATE chain: statuses %#x %#x", status(rs[1]), status(rs[2]))
+	}
+}
+
+// A CANCEL in a chain is not the command the next related one relates to.
+func TestSMB2ACancelInAChainIsNotThePreviousCommand(t *testing.T) {
+	s := smbSession(t, passwordsShare())
+	tree := connectFinance(t, s)
+	rs := s.do(openReq(10, tree, "passwords.txt"),
+		fourByteReq(0x000c, 11, tree),
+		related(readReq(12, tree, [16]byte{}, 0, 4), 80))
+	if len(rs) != 2 || status(rs[0]) != 0 || status(rs[1]) != 0 || !bytes.Equal(rs[1][80:84], []byte("hunt")) {
+		t.Fatalf("CREATE + CANCEL + related READ: %d responses", len(rs))
+	}
+}
+
+// A CreateDisposition past FILE_OVERWRITE_IF (5) is a malformed request,
+// not a write.
+func TestSMB2AnUnknownDispositionIsInvalid(t *testing.T) {
+	s := smbSession(t, passwordsShare())
+	tree := connectFinance(t, s)
+	for _, d := range []uint32{6, 0xFFFFFFFF} {
+		if r := s.one(createReq(4, tree, "passwords.txt", readAccess, d, 0)); status(r) != 0xC000000D {
+			t.Errorf("disposition %#x: %#x", d, status(r))
+		}
+	}
+	if n := len(eventsOf(s.triggers.all(), "write_refused")); n != 0 {
+		t.Errorf("%d refusals reported", n)
 	}
 }
 

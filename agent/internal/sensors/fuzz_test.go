@@ -490,6 +490,11 @@ func FuzzSMB2Session(f *testing.F) {
 	f.Add(netbiosFrame(chain(openReq(10, 1, "passwords.txt"),
 		related(readReq(11, 1, [16]byte{}, 0, 4096), 80),
 		related(closeReq(12, 1, [16]byte{}, 1), 72))))
+	f.Add(netbiosFrame(chain(openReq(10, 1, "notes.txt"),
+		related(readReq(11, 1, [16]byte{}, 1000, 1), 80),
+		related(closeReq(12, 1, [16]byte{}, 0), 72))))
+	f.Add(netbiosFrame(chain(openReq(10, 1, "notes.txt"), fourByteReq(0x000c, 11, 1),
+		related(readReq(12, 1, [16]byte{}, 0, 4), 80))))
 	f.Add(netbiosFrame(chain(treeConnectReq(10, `\\h\Finance`),
 		related(openReq(11, 0, "notes.txt"), 0),
 		related(readReq(12, 0, [16]byte{}, 0, 4096), 80))))

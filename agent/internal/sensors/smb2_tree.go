@@ -12,7 +12,8 @@ import (
 	"unicode/utf16"
 )
 
-// The share an SMB2 guest session reaches (MS-SMB2 3.3.5.7 to 3.3.5.21):
+// The share an SMB2 guest session reaches (MS-SMB2 section 3.3.5, from
+// receiving a TREE_CONNECT to receiving a SET_INFO request):
 // the configured share and IPC$, a flat set of read-only decoy files.
 // Opening, reading and closing a file is served; every write, every pipe
 // open, lock, flush and IOCTL is refused and reported. Nothing a client
@@ -55,21 +56,23 @@ const (
 )
 
 const (
-	smb2MaxTrees          = 8          // tree connects held at once
-	smb2MaxOpens          = 16         // open handles held at once
-	smb2MaxRefusalReports = 16         // write_refused reports per connection; also tree_connect reports
-	smbWriteAccess        = 0x500D0156 // write data, append, write EA, delete child, write attributes, DELETE, WRITE_DAC, WRITE_OWNER, GENERIC_ALL, GENERIC_WRITE
-	smbReadOnlyAccess     = 0x001200A9 // what a tree grants
-	smb2MaxPath           = 520        // bytes of a TREE_CONNECT path
-	smb2MaxRead           = 65536      // the MaxReadSize NEGOTIATE announces
-	smb2ValidateNegotiate = 0x00140204 // FSCTL_VALIDATE_NEGOTIATE_INFO: Task 8's
-	smbShareReportName    = 80         // bytes of a share name a report carries
-	smbIPCShare           = "IPC$"
+	smb2MaxTrees              = 8          // tree connects held at once
+	smb2MaxOpens              = 16         // open handles held at once
+	smb2MaxRefusalReports     = 16         // write_refused reports per connection
+	smb2MaxTreeConnectReports = 16         // tree_connect reports per connection
+	smbWriteAccess            = 0x500D0156 // write data, append, write EA, delete child, write attributes, DELETE, WRITE_DAC, WRITE_OWNER, GENERIC_ALL, GENERIC_WRITE
+	smbReadOnlyAccess         = 0x001200A9 // what a tree grants
+	smb2MaxPath               = 520        // bytes of a TREE_CONNECT path
+	smb2MaxRead               = 65536      // the MaxReadSize NEGOTIATE announces
+	smb2ValidateNegotiate     = 0x00140204 // FSCTL_VALIDATE_NEGOTIATE_INFO: Task 8's
+	smbShareReportName        = 80         // bytes of a share name a report carries
+	smbIPCShare               = "IPC$"
 )
 
 // CREATE request fields (MS-SMB2 2.2.13).
 const (
 	smbFileOpen          = 1      // CreateDisposition FILE_OPEN
+	smbFileOverwriteIf   = 5      // CreateDisposition FILE_OVERWRITE_IF, the last
 	smbDirectoryFile     = 0x0001 // CreateOptions FILE_DIRECTORY_FILE
 	smbNonDirectoryFile  = 0x0040 // CreateOptions FILE_NON_DIRECTORY_FILE
 	smbDeleteOnClose     = 0x1000 // CreateOptions FILE_DELETE_ON_CLOSE
@@ -105,6 +108,7 @@ type smb2Share struct {
 
 	refusalReports, refusalsUnreported int
 	treeReports, treesUnreported       int
+	truncatedReported                  bool // refusals_truncated is sent
 }
 
 // smb2Body4 is the 4-byte body of the TREE_DISCONNECT, LOGOFF and ECHO
@@ -148,8 +152,11 @@ func decodeUTF16(b []byte) (string, bool) {
 }
 
 // serveShare serves a command of an authenticated session. A related
-// command (MS-SMB2 3.3.5.2.7.2) takes the session and tree of the command
-// before it and fails as that one did; every other command must name the
+// command (MS-SMB2 3.3.5.2.7.2) takes the session, tree and handle of the
+// command before it. It fails as that one did when that one failed
+// leaving it no handle (a CREATE that opened nothing); a command that
+// failed on a valid handle passes the handle on, so a related CLOSE still
+// closes it, as Windows and Samba do. Every other command must name the
 // connection's session (MS-SMB2 3.3.5.2.9) and one of its trees
 // (MS-SMB2 3.3.5.2.11).
 func (c *smb2Conn) serveShare(req smb2Request, prev *smb2Result) smb2Result {
@@ -157,7 +164,7 @@ func (c *smb2Conn) serveShare(req smb2Request, prev *smb2Result) smb2Result {
 		if prev == nil {
 			return smb2Result{Status: statusInvalidParameter}
 		}
-		if failed(prev.Status) {
+		if failed(prev.Status) && !prev.HasFile {
 			return smb2Result{Status: prev.Status, TreeID: prev.TreeID}
 		}
 		req.SessionID, req.TreeID = c.sessionID, prev.TreeID
@@ -296,7 +303,7 @@ func (c *smb2Conn) treeConnect(req smb2Request) smb2Result {
 }
 
 func (c *smb2Conn) reportTreeConnect(share string, granted bool) {
-	if c.share.treeReports == smb2MaxRefusalReports {
+	if c.share.treeReports == smb2MaxTreeConnectReports {
 		c.share.treesUnreported++
 		return
 	}
@@ -371,6 +378,10 @@ func (c *smb2Conn) create(req smb2Request, tree *smb2Tree) smb2Result {
 	}
 
 	switch {
+	case disposition > smbFileOverwriteIf:
+		// No disposition past FILE_OVERWRITE_IF exists (MS-SMB2 2.2.13): a
+		// malformed request, not a write.
+		return smb2Result{Status: statusInvalidParameter}
 	case tree.ipc:
 		return c.refuse("pipe", name, map[string]interface{}{"share": smbIPCShare})
 	case disposition != smbFileOpen || access&smbWriteAccess != 0 || options&smbDeleteOnClose != 0:
@@ -611,4 +622,25 @@ func (c *smb2Conn) refuse(operation, file string, extra map[string]interface{}) 
 	log.Printf("[smb] refused %s share=%q file=%q user=%q from %s", operation, detail["share"], detail["file"], c.user, c.ip)
 	c.report(Trigger{Sensor: "smb", TokenID: c.tokenID, Severity: "high", Detail: detail, SeenAt: time.Now().UTC()})
 	return smb2Result{Status: statusAccessDenied}
+}
+
+// reportUnreported reports, once, how many refusals and tree connects the
+// connection answered without reporting, when there were any.
+func (c *smb2Conn) reportUnreported() {
+	if c.share.refusalsUnreported == 0 && c.share.treesUnreported == 0 || c.share.truncatedReported {
+		return
+	}
+	c.share.truncatedReported = true
+	c.report(Trigger{
+		Sensor:   "smb",
+		TokenID:  c.tokenID,
+		Severity: "medium",
+		Detail: map[string]interface{}{
+			"event":         "refusals_truncated",
+			"refusals":      c.share.refusalsUnreported,
+			"tree_connects": c.share.treesUnreported,
+			"source_ip":     c.ip,
+		},
+		SeenAt: time.Now().UTC(),
+	})
 }
