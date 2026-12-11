@@ -10,8 +10,8 @@ import {
   Settings,
   Siren,
 } from "lucide-react";
-import { getApiKey, logout } from "../../api.js";
 import { cn } from "@/lib/utils";
+import { useSession } from "@/lib/session";
 import { Wordmark } from "../Wordmark.js";
 import { Button } from "../ui/button.js";
 import {
@@ -40,6 +40,7 @@ const SHORTCUTS = [
 
 export function AppShell() {
   const navigate = useNavigate();
+  const { me, signOut } = useSession();
   const [helpOpen, setHelpOpen] = useState(false);
 
   useEffect(() => {
@@ -124,15 +125,23 @@ export function AppShell() {
             <Keyboard className="h-4 w-4" />
             shortcuts
           </Button>
-          {getApiKey() && (
+          {me && (
+            <div className="px-1 text-xs" data-testid="signed-in-as">
+              <p className="truncate text-foreground" title={me.label}>
+                {me.label}
+              </p>
+              <p className="font-mono text-[11px] text-muted">{me.role}</p>
+            </div>
+          )}
+          {me && me.kind !== "anonymous" && (
             <Button
               variant="ghost"
               size="sm"
               className="w-full justify-start"
-              onClick={() => logout()}
+              onClick={() => void signOut()}
             >
               <LogOut className="h-4 w-4" />
-              log out
+              Sign out
             </Button>
           )}
           <p className="px-1 font-mono text-[10px] text-faint">f0_hpot console</p>

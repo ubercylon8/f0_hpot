@@ -4,6 +4,7 @@ import { CheckCheck, Search, X } from "lucide-react";
 import { toast } from "sonner";
 import { api, type Incident, type IncidentAlert } from "../api.js";
 import { usePoll } from "@/lib/use-poll";
+import { Can, useSession } from "@/lib/session";
 import { geoLabel, geoTitle, incidentSummary } from "@/lib/incident";
 import { clockTimeSec, formatDuration } from "@/lib/time";
 import { TOKEN_TYPES } from "@/lib/token-types";
@@ -199,8 +200,11 @@ export function IncidentsPage() {
     () => searchParams.get("expanded"),
   );
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
+  const { can } = useSession();
+  const canTriage = can("incidents:triage");
 
-  const selectable = list.filter((i) => !i.acknowledged);
+  // Selection exists only to acknowledge in bulk.
+  const selectable = canTriage ? list.filter((i) => !i.acknowledged) : [];
   const allSelected = selectable.length > 0 && selectable.every((i) => selected.has(i.id));
 
   function toggleAll() {
@@ -229,7 +233,7 @@ export function IncidentsPage() {
   return (
     <section className="space-y-4">
       <PageHeader title="Incidents" description="Trigger events across tokens and sensors">
-        {selected.size > 0 && (
+        {canTriage && selected.size > 0 && (
           <Button onClick={() => void bulkAck()}>
             <CheckCheck className="h-4 w-4" />
             ack {selected.size} selected
@@ -355,7 +359,7 @@ export function IncidentsPage() {
             )}
           >
             <div className="flex min-w-0 flex-1 items-start gap-3">
-              {!i.acknowledged && (
+              {canTriage && !i.acknowledged && (
                 <input
                   type="checkbox"
                   className="mt-1 h-3.5 w-3.5 shrink-0 accent-accent"
@@ -380,7 +384,13 @@ export function IncidentsPage() {
                       {JSON.stringify(i.event, null, 2)}
                     </pre>
                     <AlertsBlock incident={i} />
-                    <NotesEditor incident={i} onSaved={() => void reload()} />
+                    {canTriage ? (
+                      <NotesEditor incident={i} onSaved={() => void reload()} />
+                    ) : (
+                      i.notes && (
+                        <p className="mt-2 whitespace-pre-wrap text-xs text-warning/80">{i.notes}</p>
+                      )
+                    )}
                   </>
                 )}
               </div>
@@ -397,20 +407,22 @@ export function IncidentsPage() {
               </Tooltip>
               <span>{new Date(i.seenAt).toLocaleString()}</span>
               {!i.acknowledged && (
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() =>
-                    void api
-                      .ackIncident(i.id)
-                      .then(() => void reload())
-                      .catch((err: unknown) =>
-                        toast.error(err instanceof Error ? err.message : String(err)),
-                      )
-                  }
-                >
-                  ack
-                </Button>
+                <Can permission="incidents:triage">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() =>
+                      void api
+                        .ackIncident(i.id)
+                        .then(() => void reload())
+                        .catch((err: unknown) =>
+                          toast.error(err instanceof Error ? err.message : String(err)),
+                        )
+                    }
+                  >
+                    ack
+                  </Button>
+                </Can>
               )}
             </div>
           </Card>

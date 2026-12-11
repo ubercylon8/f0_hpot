@@ -96,14 +96,41 @@ export async function launchBrowser() {
   });
 }
 
-/** New context+page with the console key stored (logged-in console). */
-export async function loginPage(browser) {
+/**
+ * New context+page signed in through the console's own form with `key`.
+ * The session lives in the HttpOnly cookie the API sets; nothing is
+ * written to the page's storage.
+ */
+export async function loginPage(browser, key = KEY) {
   const ctx = await browser.newContext({ acceptDownloads: true });
   const page = await ctx.newPage();
   page.setDefaultTimeout(10_000);
   await page.goto(CONSOLE);
-  await page.evaluate((k) => localStorage.setItem("f0_api_key", k), KEY);
+  await page.getByPlaceholder("access key").fill(key);
+  await page.getByRole("button", { name: "sign in" }).click();
+  await page.getByRole("button", { name: "Sign out" }).waitFor();
   return page;
+}
+
+/**
+ * New context holding a session for `key`, opened through the API's
+ * sign-in endpoint (the context's request client shares its cookie jar)
+ * rather than the form.
+ */
+export async function signedInContext(browser, key = KEY) {
+  const ctx = await browser.newContext({ acceptDownloads: true });
+  const res = await ctx.request.post(`${CONSOLE}/api/v1/auth/login`, { data: { key } });
+  if (res.status() !== 204) throw new Error(`sign-in: ${res.status()}`);
+  return ctx;
+}
+
+/** A new console access key with `role`, created with the suite key: `{ id, key }`. */
+export async function createKey(role, label) {
+  const { id, key } = await apiJson("/api/v1/auth/keys", {
+    method: "POST",
+    body: JSON.stringify({ label, role }),
+  });
+  return { id, key };
 }
 
 /** Wait for radix dialogs/sheets to finish closing before continuing. */

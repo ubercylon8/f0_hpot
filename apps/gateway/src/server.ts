@@ -12,6 +12,7 @@ import {
   parseQueueMax,
   type ForwardEntry,
 } from "./forward-queue.js";
+import { runShutdown } from "./shutdown.js";
 import { startBeacon } from "./status-beacon.js";
 import { createRequire } from "node:module";
 import type { GatewayStatusReport } from "@f0/deception-shared";
@@ -53,13 +54,14 @@ const statusBeacon = startBeacon({
 // On SIGTERM/SIGINT spend up to 5 s delivering what is queued (spec §4.7).
 // `once`: a second signal takes the default action and exits at once.
 async function shutdown(signal: string): Promise<void> {
-  await forwardQueue.flush(5_000);
-  const { queued } = forwardQueue.stats();
-  if (queued > 0) {
-    console.error(`gateway ${signal}: exiting with ${queued} incident forward(s) undelivered`);
-  }
-  statusBeacon.stop();
-  forwardQueue.stop();
+  await runShutdown(signal, {
+    listeners: { http: httpServer, dns: dnsSocket, smtp: smtpServer },
+    queue: forwardQueue,
+    stopBeacon: () => statusBeacon.stop(),
+    closeMs: 3_000,
+    flushMs: 5_000,
+    log: (m) => console.error(m),
+  });
   process.exit(0);
 }
 process.once("SIGTERM", () => void shutdown("SIGTERM"));
@@ -198,7 +200,7 @@ function isOnBaseDomain(host: string): boolean {
 const httpPort = Number(process.env.F0_HTTP_PORT ?? 8080);
 const dnsPort = Number(process.env.F0_DNS_PORT ?? 5353);
 
-startHttpServer({
+const httpServer = startHttpServer({
   port: httpPort,
   baseDomains,
   trustedProxies,
@@ -206,7 +208,7 @@ startHttpServer({
   respond: artifactResponder({ gatewayOrigin, apiBaseUrl, apiInternalSecret, trustedProxies }),
 }).listen(httpPort, () => console.log(`gateway HTTP listening on :${httpPort}`));
 
-startDnsServer({
+const dnsSocket = startDnsServer({
   port: dnsPort,
   host: gatewayIp,
   baseDomains,
@@ -215,7 +217,7 @@ startDnsServer({
 console.log(`gateway DNS listening on udp/:${dnsPort}`);
 
 const smtpPort = Number(process.env.F0_SMTP_PORT ?? 2525);
-startSmtpServer({
+const smtpServer = startSmtpServer({
   port: smtpPort,
   mailDomains: (process.env.F0_MAIL_DOMAINS ?? baseDomains.join(","))
     .split(",")

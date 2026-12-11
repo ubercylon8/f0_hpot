@@ -19,6 +19,7 @@ import { actorOf, recordAudit } from "../audit.js";
 import { resolveEventTime } from "../ingest/event-time.js";
 import { extractSourceIp, type GeoLookup } from "../geoip.js";
 import type { Sealer } from "../sealing.js";
+import { CloneRefusedError, guardedGet, type CloneRefusal } from "../net-guard.js";
 import {
   redactStored,
   revealSecrets,
@@ -66,6 +67,15 @@ export function registerTokenRoutes(
       const configResult = def.configSchema.safeParse(parsed.data.config ?? {});
       if (!configResult.success) {
         return reply.badRequest(configResult.error.issues.map((i) => i.message).join("; "));
+      }
+
+      // Cloned-site tokens: the target page is fetched before anything is
+      // stored, so a target the guard refuses creates no token.
+      const page =
+        def.id === "cloned_website" ? await fetchClonePage(String(configResult.data["target_url"] ?? "")) : undefined;
+      if (page && !page.ok && page.refused) {
+        request.audit.detail = { type: def.id, refused: page.refused };
+        return reply.code(400).send({ error: "clone_refused", reason: page.refused });
       }
 
       const id = newTokenId();
@@ -131,15 +141,10 @@ export function registerTokenRoutes(
           .run();
       }
 
-      // Cloned-site tokens: fetch the target page now, inject the beacon,
-      // store it for the gateway to serve at /<tokenId>/site.
-      if (def.id === "cloned_website") {
-        await cloneWebsiteForToken(
-          app,
-          db,
-          id,
-          String(configResult.data["target_url"] ?? ""),
-        );
+      // Cloned-site tokens: inject the beacon into the page fetched above
+      // and store it for the gateway to serve at /<tokenId>/site.
+      if (page) {
+        storeClonedPage(app, db, id, String(configResult.data["target_url"] ?? ""), page);
       }
 
       return reply.code(201).send({
@@ -308,6 +313,9 @@ export function registerTokenRoutes(
     const targetUrl = String((row.config as Record<string, unknown>)["target_url"] ?? "");
     if (!targetUrl) return reply.badRequest("token has no target_url configured");
     const result = await cloneWebsiteForToken(app, db, id, targetUrl);
+    if (!result.ok && result.refused) {
+      return reply.code(400).send({ error: "clone_refused", reason: result.refused });
+    }
     if (!result.ok) return reply.badRequest(`re-clone failed: ${result.error}`);
     return reply.send({ ok: true });
   });
@@ -805,17 +813,52 @@ export function generateContextFor(tokenId: string, config: Record<string, unkno
   };
 }
 
+/** Website clone's time limit, all redirect hops together. Its body cap is net-guard's (5 MiB). */
+const CLONE_TIMEOUT_MS = 10_000;
+
+type ClonePage =
+  | { ok: true; html: string }
+  | { ok: false; error: string; refused?: CloneRefusal };
+
 /**
- * Fetch a clone target, inject the pixel beacon, store the page in
- * token_files idx 0, and record the outcome in the token's config
- * (clone_status / clone_error / cloned_at) so the console can show it.
+ * Fetch a clone target through the SSRF guard (net-guard.ts). Loopback,
+ * private and link-local targets are refused unless F0_CLONE_ALLOW_PRIVATE=1.
+ *
+ * Trade-offs, accepted (a caller needs `tokens:write`):
+ * - a refusal's reason is returned, so `unresolvable` versus
+ *   `private_address` tells whether an internal name exists and resolves
+ *   privately (never the address);
+ * - for a public target a failed fetch keeps the connection error's own
+ *   text (refused, timed out, TLS), so the route can probe the ports of
+ *   public hosts;
+ * - a clone is, by design, a way to read any public URL as the server sees it.
  */
-async function cloneWebsiteForToken(
+async function fetchClonePage(targetUrl: string): Promise<ClonePage> {
+  try {
+    const res = await guardedGet(targetUrl, {
+      allowPrivate: process.env.F0_CLONE_ALLOW_PRIVATE === "1",
+      timeoutMs: CLONE_TIMEOUT_MS,
+    });
+    if (res.status < 200 || res.status > 299) return { ok: false, error: `target responded ${res.status}` };
+    return { ok: true, html: res.body.toString("utf8") };
+  } catch (err) {
+    if (err instanceof CloneRefusedError) return { ok: false, error: err.message, refused: err.reason };
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+/**
+ * Store a fetched clone page with the pixel beacon injected in token_files
+ * idx 0, and record the outcome in the token's config (clone_status /
+ * clone_error / cloned_at) so the console can show it.
+ */
+function storeClonedPage(
   app: FastifyInstance,
   db: Db,
   tokenId: string,
   targetUrl: string,
-): Promise<{ ok: boolean; error?: string }> {
+  page: ClonePage,
+): void {
   const stamp = (status: "ok" | "failed", error: string | null) => {
     const row = db
       .select({ config: tokens.config })
@@ -831,42 +874,41 @@ async function cloneWebsiteForToken(
     db.update(tokens).set({ config }).where(eq(tokens.id, tokenId)).run();
   };
 
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 10_000);
-    const res = await fetch(targetUrl, {
-      signal: controller.signal,
-      redirect: "follow",
-      headers: { "user-agent": "Mozilla/5.0 (compatible; f0_deception)" },
-    });
-    clearTimeout(timer);
-    if (!res.ok) throw new Error(`target responded ${res.status}`);
-    let html = await res.text();
-    const beacon =
-      `<img src="${gatewayOriginFor(tokenId)}/${tokenId}/pixel.gif" width="1" height="1" alt="" style="display:none">`;
-    html = html.includes("</body>")
-      ? html.replace(/<\/body>/i, `${beacon}</body>`)
-      : html + beacon;
-    db.delete(tokenFiles)
-      .where(and(eq(tokenFiles.tokenId, tokenId), eq(tokenFiles.idx, 0)))
-      .run();
-    db.insert(tokenFiles)
-      .values({
-        id: newId("file"),
-        tokenId,
-        idx: 0,
-        filename: "cloned_page.html",
-        contentType: "text/html",
-        data: Buffer.from(html).toString("base64"),
-        createdAt: new Date().toISOString(),
-      })
-      .run();
-    stamp("ok", null);
-    return { ok: true };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    app.log.warn(`clone fetch failed for ${targetUrl}: ${msg}`);
-    stamp("failed", msg);
-    return { ok: false, error: msg };
+  if (!page.ok) {
+    app.log.warn(`clone fetch failed for ${targetUrl}: ${page.error}`);
+    stamp("failed", page.error);
+    return;
   }
+  const beacon =
+    `<img src="${gatewayOriginFor(tokenId)}/${tokenId}/pixel.gif" width="1" height="1" alt="" style="display:none">`;
+  const html = page.html.includes("</body>")
+    ? page.html.replace(/<\/body>/i, `${beacon}</body>`)
+    : page.html + beacon;
+  db.delete(tokenFiles)
+    .where(and(eq(tokenFiles.tokenId, tokenId), eq(tokenFiles.idx, 0)))
+    .run();
+  db.insert(tokenFiles)
+    .values({
+      id: newId("file"),
+      tokenId,
+      idx: 0,
+      filename: "cloned_page.html",
+      contentType: "text/html",
+      data: Buffer.from(html).toString("base64"),
+      createdAt: new Date().toISOString(),
+    })
+    .run();
+  stamp("ok", null);
+}
+
+/** Fetch a clone target and store it for `tokenId` (see storeClonedPage). */
+async function cloneWebsiteForToken(
+  app: FastifyInstance,
+  db: Db,
+  tokenId: string,
+  targetUrl: string,
+): Promise<{ ok: boolean; error?: string; refused?: CloneRefusal }> {
+  const page = await fetchClonePage(targetUrl);
+  storeClonedPage(app, db, tokenId, targetUrl, page);
+  return page.ok ? { ok: true } : { ok: false, error: page.error, ...(page.refused ? { refused: page.refused } : {}) };
 }

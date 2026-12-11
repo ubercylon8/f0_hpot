@@ -1,3 +1,8 @@
+/*
+ * Copyright 2026 The f0_hpot Authors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+import { discard, postToReceiver, quotedReply } from "./http.js";
 import { oneLine, rendering, summaryLine } from "./render.js";
 import { SendError, type AlertSender } from "./types.js";
 
@@ -13,7 +18,7 @@ export const elasticsearchSender: AlertSender = {
   async send(config, alert) {
     const cfg = config as unknown as ElasticConfig;
     if (typeof cfg.url !== "string" || !/^https?:\/\//.test(cfg.url)) {
-      throw new Error("elasticsearch config requires an http(s) url");
+      throw new SendError("elasticsearch config requires an http(s) url");
     }
     const index = typeof cfg.index === "string" && cfg.index ? cfg.index : "f0_deception";
     const auth =
@@ -36,21 +41,19 @@ export const elasticsearchSender: AlertSender = {
         ...(alert.system ? { system: alert.system } : {}),
       }),
     );
-    const res = await fetch(`${cfg.url}/${index}/_doc`, {
-      method: "POST",
+    const res = await postToReceiver("elasticsearch", `${cfg.url}/${index}/_doc`, {
       headers: {
         "content-type": "application/json",
         ...(auth ? { authorization: auth } : {}),
       },
       body,
-      signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok) {
-      throw new SendError(
-        `elasticsearch responded ${res.status}: ${(await res.text()).slice(0, 200)}`,
-        res.status,
-      );
+      // The reply is quoted for the console (last_error) only; channel
+      // health and system alerts say the failure's class.
+      throw new SendError(`elasticsearch responded ${res.status}: ${await quotedReply(res, cfg.url)}`, res.status);
     }
+    await discard(res);
   },
 };
 
@@ -73,7 +76,7 @@ export const lokiSender: AlertSender = {
   async send(config, alert) {
     const cfg = config as unknown as LokiConfig;
     if (typeof cfg.url !== "string" || !/^https?:\/\//.test(cfg.url)) {
-      throw new Error("loki config requires an http(s) url");
+      throw new SendError("loki config requires an http(s) url");
     }
     const body = rendering(() => {
       const line =
@@ -90,20 +93,16 @@ export const lokiSender: AlertSender = {
         ],
       });
     });
-    const res = await fetch(`${cfg.url.replace(/\/$/, "")}/loki/api/v1/push`, {
-      method: "POST",
+    const res = await postToReceiver("loki", `${cfg.url.replace(/\/$/, "")}/loki/api/v1/push`, {
       headers: {
         "content-type": "application/json",
         ...(cfg.tenant_id ? { "x-scope-orgid": cfg.tenant_id } : {}),
       },
       body,
-      signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok) {
-      throw new SendError(
-        `loki responded ${res.status}: ${(await res.text()).slice(0, 200)}`,
-        res.status,
-      );
+      throw new SendError(`loki responded ${res.status}: ${await quotedReply(res, cfg.url)}`, res.status);
     }
+    await discard(res);
   },
 };

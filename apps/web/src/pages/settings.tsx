@@ -1,8 +1,9 @@
 import { useState } from "react";
 import { KeyRound, Plus, ShieldAlert } from "lucide-react";
 import { toast } from "sonner";
-import { api, getApiKey, setApiKey, type AuthKeyRow, type ServerStatus } from "../api.js";
+import { api, login, type AuthKeyRow, type ServerStatus } from "../api.js";
 import { usePoll } from "@/lib/use-poll";
+import { Can, useSession } from "@/lib/session";
 import { timeAgo } from "@/lib/time";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { CopyButton } from "@/components/CopyButton";
@@ -57,6 +58,7 @@ function ApiKeysCard() {
   const [label, setLabel] = useState("");
   const [fresh, setFresh] = useState<{ id: string; key: string; label: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  const { me, refresh } = useSession();
 
   async function create() {
     if (!label.trim()) {
@@ -66,11 +68,15 @@ function ApiKeysCard() {
     setBusy(true);
     try {
       const k = await api.createAuthKey(label.trim());
-      // Bootstrap path: in open mode the first key closes auth the
-      // instant it exists — adopt it as the session key or every
-      // follow-up call 401s and the show-once box is lost.
-      if (!getApiKey()) setApiKey(k.key);
+      // Show it first: whatever happens next, the key is not lost.
       setFresh(k);
+      // Bootstrap path: in open mode the first key closes auth the
+      // instant it exists — sign in with it, or every follow-up call
+      // 401s and the console falls back to the sign-in form.
+      if (me?.kind === "anonymous") {
+        await login(k.key);
+        await refresh();
+      }
       setLabel("");
       void reload();
     } catch (err) {
@@ -109,18 +115,20 @@ function ApiKeysCard() {
             </Button>
           </div>
         )}
-        <div className="flex gap-2">
-          <Input
-            placeholder="key label (e.g. laptop, ci-runner)"
-            value={label}
-            onChange={(e) => setLabel(e.target.value)}
-            className="h-8 max-w-64"
-          />
-          <Button size="sm" variant="outline" disabled={busy} onClick={() => void create()}>
-            <Plus className="h-3.5 w-3.5" />
-            {busy ? "creating…" : "create key"}
-          </Button>
-        </div>
+        <Can permission="keys:manage">
+          <div className="flex gap-2">
+            <Input
+              placeholder="key label (e.g. laptop, ci-runner)"
+              value={label}
+              onChange={(e) => setLabel(e.target.value)}
+              className="h-8 max-w-64"
+            />
+            <Button size="sm" variant="outline" disabled={busy} onClick={() => void create()}>
+              <Plus className="h-3.5 w-3.5" />
+              {busy ? "creating…" : "create key"}
+            </Button>
+          </div>
+        </Can>
         <div className="space-y-1.5">
           {(keys ?? []).map((k) => (
             <div key={k.id} className="flex items-center gap-3 text-xs">
@@ -130,20 +138,22 @@ function ApiKeysCard() {
                 created {timeAgo(k.createdAt)} · last used{" "}
                 {k.lastUsedAt ? timeAgo(k.lastUsedAt) : "never"}
               </span>
-              <ConfirmButton
-                label="revoke"
-                className="ml-auto"
-                title="Revoking the key this browser is using signs you out."
-                onConfirm={() =>
-                  void api
-                    .deleteAuthKey(k.id)
-                    .then(() => void reload())
-                    .then(() => toast.success(`key "${k.label}" revoked`))
-                    .catch((err: unknown) =>
-                      toast.error(err instanceof Error ? err.message : String(err)),
-                    )
-                }
-              />
+              <Can permission="keys:manage">
+                <ConfirmButton
+                  label="revoke"
+                  className="ml-auto"
+                  title="Revoking the key this browser is using signs you out."
+                  onConfirm={() =>
+                    void api
+                      .deleteAuthKey(k.id)
+                      .then(() => void reload())
+                      .then(() => toast.success(`key "${k.label}" revoked`))
+                      .catch((err: unknown) =>
+                        toast.error(err instanceof Error ? err.message : String(err)),
+                      )
+                  }
+                />
+              </Can>
             </div>
           ))}
           {(keys ?? []).length === 0 && (

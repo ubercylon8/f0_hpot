@@ -1,5 +1,6 @@
 const BASE = "/api/v1";
-const KEY_STORAGE = "f0_api_key";
+/** Where consoles before cookie sessions kept the access key. Read once, then removed. */
+const LEGACY_KEY_STORAGE = "f0_api_key";
 
 export type { DashboardStats } from "@f0/deception-shared";
 import type {
@@ -7,16 +8,29 @@ import type {
   ChannelHealth,
   DashboardStats,
   DeliveryStatus,
+  MeResponse,
   PipelineStatus,
 } from "@f0/deception-shared";
 
-export function getApiKey(): string {
-  return localStorage.getItem(KEY_STORAGE) ?? "";
-}
-
-export function setApiKey(key: string): void {
-  if (key) localStorage.setItem(KEY_STORAGE, key);
-  else localStorage.removeItem(KEY_STORAGE);
+/**
+ * The access key a console from before cookie sessions left in
+ * localStorage, removed from storage whatever happens next: the caller
+ * exchanges it for a session once and the browser never holds it again.
+ */
+export function takeLegacyKey(): string | null {
+  let key: string | null = null;
+  try {
+    key = localStorage.getItem(LEGACY_KEY_STORAGE);
+  } catch {
+    // Storage disabled or blocked: nothing this page could read.
+  } finally {
+    try {
+      localStorage.removeItem(LEGACY_KEY_STORAGE);
+    } catch {
+      // Storage refused the removal: there is nothing more the page can do.
+    }
+  }
+  return key;
 }
 
 /** Thrown on HTTP 401 so the app can show the login gate. */
@@ -27,17 +41,25 @@ export class UnauthorizedError extends Error {
   }
 }
 
-let unauthorizedHandler: (() => void) | null = null;
-
-/** Registered once by the app shell: called whenever the API answers 401. */
-export function setUnauthorizedHandler(fn: (() => void) | null): void {
-  unauthorizedHandler = fn;
+/**
+ * Thrown when the API answers 403 forbidden: the signed-in role lacks the
+ * permission the route declares. Its message is what the console shows.
+ */
+export class ForbiddenError extends Error {
+  /** The permission the route needs, as the API named it. */
+  readonly permission: string | null;
+  constructor(permission: string | null) {
+    super("Your role does not allow this");
+    this.name = "ForbiddenError";
+    this.permission = permission;
+  }
 }
 
-/** Drop the stored key and bounce the app to the login gate. */
-export function logout(): void {
-  setApiKey("");
-  unauthorizedHandler?.();
+let unauthorizedHandler: (() => void) | null = null;
+
+/** Registered once by the app: called whenever the API answers 401. */
+export function setUnauthorizedHandler(fn: (() => void) | null): void {
+  unauthorizedHandler = fn;
 }
 
 export interface TokenArtifact {
@@ -237,15 +259,13 @@ export interface CodeSignCertRow {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const key = getApiKey();
+  // No Authorization header: the session cookie (HttpOnly, Path=/api)
+  // authenticates every same-origin request.
   const res = await fetch(`${BASE}${path}`, {
     ...init,
-    headers: {
-      // Only when a body is present — an empty body with a JSON
-      // content-type is a 400 (FST_ERR_CTP_EMPTY_JSON_BODY).
-      ...(init?.body ? { "content-type": "application/json" } : {}),
-      ...(key ? { authorization: `Bearer ${key}` } : {}),
-    },
+    // Only when a body is present — an empty body with a JSON
+    // content-type is a 400 (FST_ERR_CTP_EMPTY_JSON_BODY).
+    headers: init?.body ? { "content-type": "application/json" } : {},
   });
   if (res.status === 401) {
     unauthorizedHandler?.();
@@ -256,18 +276,31 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     // Fastify error bodies are JSON with a message field — surface that,
     // not the raw blob (e.g. channel test failures).
     let message = body;
+    let parsed: { message?: unknown; error?: unknown; permission?: unknown } = {};
     try {
-      const parsed = JSON.parse(body) as { message?: string };
-      if (parsed.message) message = parsed.message;
+      parsed = JSON.parse(body) as typeof parsed;
+      if (typeof parsed.message === "string" && parsed.message) message = parsed.message;
     } catch {
       /* not JSON — use the raw body */
+    }
+    if (res.status === 403 && parsed.error === "forbidden") {
+      throw new ForbiddenError(typeof parsed.permission === "string" ? parsed.permission : null);
+    }
+    if (res.status === 403 && parsed.error === "cross_site") {
+      throw new Error(
+        "Request refused: it did not come from this console. Reload the page and try again.",
+      );
     }
     throw new Error(`${res.status}: ${message}`);
   }
   return (await res.json()) as T;
 }
 
-/** Validate a key against the API without storing it. Throws on reject. */
+/**
+ * Exchange an access key for a session: the API sets the HttpOnly session
+ * cookie and answers 204. The key is sent once, in the body, and kept
+ * nowhere. Throws when the key is refused.
+ */
 export async function login(key: string): Promise<void> {
   const res = await fetch(`${BASE}/auth/login`, {
     method: "POST",
@@ -277,16 +310,18 @@ export async function login(key: string): Promise<void> {
   if (!res.ok) throw new Error(`${res.status}: invalid key`);
 }
 
+/** End the session: the API deletes it and clears the cookie. */
+export async function logout(): Promise<void> {
+  const res = await fetch(`${BASE}/auth/logout`, { method: "POST" });
+  if (!res.ok) throw new Error(`${res.status}: sign-out failed`);
+}
+
 /**
- * Authenticated file download. Plain <a href download> navigations do NOT
- * send our Bearer key, so they 401 whenever console auth is enforced —
- * fetch as a blob and save via an object URL instead.
+ * File download through the session cookie, saved via an object URL so a
+ * failure surfaces as an error rather than a saved error page.
  */
 export async function downloadFile(path: string, filename: string): Promise<void> {
-  const key = getApiKey();
-  const res = await fetch(`${BASE}${path}`, {
-    headers: key ? { authorization: `Bearer ${key}` } : {},
-  });
+  const res = await fetch(`${BASE}${path}`);
   if (!res.ok) throw new Error(`${res.status}: ${await res.text()}`);
   const url = URL.createObjectURL(await res.blob());
   const a = document.createElement("a");
@@ -296,17 +331,8 @@ export async function downloadFile(path: string, filename: string): Promise<void
   URL.revokeObjectURL(url);
 }
 
-/** Same authenticated-fetch pattern for inline <img> sources. */
-export async function fetchObjectUrl(path: string): Promise<string> {
-  const key = getApiKey();
-  const res = await fetch(`${BASE}${path}`, {
-    headers: key ? { authorization: `Bearer ${key}` } : {},
-  });
-  if (!res.ok) throw new Error(`${res.status}`);
-  return URL.createObjectURL(await res.blob());
-}
-
 export const api = {
+  getMe: () => request<MeResponse>("/auth/me"),
   listTokens: () => request<TokenRow[]>("/tokens"),
   getStats: () => request<DashboardStats>("/stats"),
   createToken: (type: string, memo?: string, config: object = {}) =>
@@ -454,10 +480,12 @@ export const api = {
     request(`/alert-channels/${id}`, { method: "DELETE" }),
   getStatus: () => request<ServerStatus>("/status"),
   listAuthKeys: () => request<AuthKeyRow[]>("/auth/keys"),
+  // Every key the console creates is an admin key until the access-keys
+  // page gets a role picker.
   createAuthKey: (label: string) =>
     request<{ id: string; key: string; label: string }>("/auth/keys", {
       method: "POST",
-      body: JSON.stringify({ label }),
+      body: JSON.stringify({ label, role: "admin" }),
     }),
   deleteAuthKey: (id: string) => request(`/auth/keys/${id}`, { method: "DELETE" }),
 };

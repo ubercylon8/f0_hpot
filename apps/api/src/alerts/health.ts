@@ -171,8 +171,12 @@ export class ChannelHealth {
     this.now = opts.now ?? Date.now;
   }
 
-  /** After each attempt; the worker has already written `failure_count`. */
-  onResult(channelId: string, ok: boolean, error?: string): void {
+  /**
+   * After each attempt; the worker has already written `failure_count`.
+   * `error` is kept for the console (`last_error`); `reasonClass` is what
+   * the system alerts say, so a receiver's own words never reach them.
+   */
+  onResult(channelId: string, ok: boolean, error?: string, reasonClass?: string): void {
     const now = new Date(this.now());
     const nowIso = now.toISOString();
     this.db.transaction((tx) => {
@@ -188,14 +192,19 @@ export class ChannelHealth {
         return;
       }
       const reason = error ?? "unknown error";
+      const lastErrorClass = reasonClass ?? "other";
       const turnsFailing =
         ch.enabled && ch.failingSince === null && ch.failureCount >= FAILING_THRESHOLD;
       tx.update(alertChannels)
-        .set(turnsFailing ? { lastError: reason, failingSince: nowIso } : { lastError: reason })
+        .set({ lastError: reason, lastErrorClass, ...(turnsFailing ? { failingSince: nowIso } : {}) })
         .where(eq(alertChannels.id, ch.id))
         .run();
       if (ch.enabled) {
-        this.announce(tx, { ...ch, lastError: reason, failingSince: turnsFailing ? nowIso : ch.failingSince }, now);
+        this.announce(
+          tx,
+          { ...ch, lastError: reason, lastErrorClass, failingSince: turnsFailing ? nowIso : ch.failingSince },
+          now,
+        );
       }
     });
   }
@@ -269,7 +278,8 @@ export class ChannelHealth {
           subject: ch.id,
           severity: "high",
           excludeChannelId: ch.id,
-          message: `Alert channel "${ch.label ?? ch.kind}" is failing: ${ch.lastError ?? "unknown error"}. ${queued} alert(s) queued.`,
+          // The class, never last_error: that can quote the receiver's reply.
+          message: `Alert channel "${ch.label ?? ch.kind}" is failing: ${ch.lastErrorClass ?? "other"}. ${queued} alert(s) queued.`,
         },
         now,
         this.opts.maxAgeHours,

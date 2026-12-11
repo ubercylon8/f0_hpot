@@ -8,7 +8,7 @@ import { pipelineStatusSchema, channelHealthSchema } from "@f0/deception-shared"
 import { buildServer } from "./server.js";
 import { alertChannels, alertDeliveries, incidents, tokens } from "./db/schema.js";
 import { enqueueAlert } from "./alerts/outbox.js";
-import type { AlertPayload, AlertSender } from "./alerts/types.js";
+import { SendError, type AlertPayload, type AlertSender } from "./alerts/types.js";
 
 const ENV = ["F0_ADMIN_TOKEN", "F0_INTERNAL_SECRET", "F0_ALERT_MAX_AGE_HOURS"] as const;
 const saved: Record<string, string | undefined> = {};
@@ -28,7 +28,7 @@ async function setup(adminToken?: string) {
   const sent: AlertPayload[] = [];
   const sender: AlertSender = {
     async send(_config, payload) {
-      if (down) throw new Error("receiver down");
+      if (down) throw new SendError("receiver down");
       sent.push(payload);
     },
   };

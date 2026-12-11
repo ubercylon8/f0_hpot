@@ -2,6 +2,8 @@ import http from "node:http";
 import type net from "node:net";
 import type { TriggerEvent } from "@f0/deception-shared";
 import { resolveClient } from "./client-ip.js";
+import { cap, capHeaders } from "./event-caps.js";
+import { EVENT_CAPS } from "@f0/deception-shared";
 
 export interface HttpServerOptions {
   port: number;
@@ -52,12 +54,12 @@ export function startHttpServer(opts: HttpServerOptions): http.Server {
       sourcePort: forwarded ? undefined : req.socket.remotePort,
       http: {
         method: req.method ?? "?",
-        host,
-        path: (req.url ?? "/").slice(0, 2048),
-        userAgent: req.headers["user-agent"],
-        referer: req.headers.referer,
-        acceptLanguage: req.headers["accept-language"],
-        headers: req.headers as Record<string, string>,
+        host: host.slice(0, EVENT_CAPS.dnsName),
+        path: (req.url ?? "/").slice(0, EVENT_CAPS.path),
+        userAgent: cap(req.headers["user-agent"], EVENT_CAPS.headerValue),
+        referer: cap(req.headers.referer, EVENT_CAPS.headerValue),
+        acceptLanguage: cap(req.headers["accept-language"], EVENT_CAPS.headerValue),
+        headers: capHeaders(req.headers),
       },
     };
     opts.onEvent(event);
@@ -74,7 +76,10 @@ export function startHttpServer(opts: HttpServerOptions): http.Server {
     }
   });
 
-  server.maxHeadersCount = 32;
+  // No header-count limit here: Node answers a request over `maxHeadersCount`
+  // by destroying the connection, so the trigger would never become an event.
+  // The 16 KiB header-size limit bounds the parser; `capHeaders` keeps 32.
+  server.maxHeadersCount = 0;
   server.on("clientError", (_err, socket) => {
     socket.destroy();
   });

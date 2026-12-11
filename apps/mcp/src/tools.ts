@@ -1,0 +1,174 @@
+/*
+ * Copyright 2026 The f0_hpot Authors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+/**
+ * The MCP tool definitions. The API token is a parameter: stdio mode passes
+ * F0_API_TOKEN, HTTP mode passes the caller's own key, one server per request.
+ */
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { z } from "zod";
+import { tokenTypeSchema } from "@f0/deception-shared";
+
+type Api = <T>(path: string, init?: RequestInit) => Promise<T>;
+
+function makeApi(apiBase: string, apiToken: string): Api {
+  return async function api<T>(path: string, init?: RequestInit): Promise<T> {
+    const res = await fetch(`${apiBase}/api/v1${path}`, {
+      ...init,
+      redirect: "manual",
+      headers: {
+        "content-type": "application/json",
+        ...(apiToken ? { authorization: `Bearer ${apiToken}` } : {}),
+        ...init?.headers,
+      },
+    });
+    if (res.status >= 300 && res.status < 400) throw new Error(`API ${res.status}: redirect not followed`);
+    const text = await res.text();
+    if (!res.ok) throw new Error(`API ${res.status}: ${text.slice(0, 300)}`);
+    return (text ? JSON.parse(text) : {}) as T;
+  };
+}
+
+export function createServer(opts: { apiBase: string; apiToken: string }): McpServer {
+  const s = new McpServer(
+    { name: "f0-deception", version: "0.1.0" },
+    { instructions:
+      "Management and triage tools for the f0_deception canarytoken/deception platform. " +
+      "Use create_token to plant canaries, list_incidents/get_incident to triage alerts, " +
+      "list_agents for honeypot fleet status." },
+  );
+  registerTools(s, makeApi(opts.apiBase, opts.apiToken));
+  return s;
+}
+
+function registerTools(s: McpServer, api: Api): void {
+s.tool(
+  "create_token",
+  "Create a new canarytoken. Returns the artifacts to deploy (URLs, hostnames, or file downloads).",
+  {
+    // Derived from packages/shared rather than restated here. A
+    // hand-written copy had already lost pdf_doc and cloned_website, so
+    // neither could be created through MCP while every document promised
+    // all 16. packages/tokens-core guards the schema against the registry.
+    type: tokenTypeSchema.describe("Token type"),
+    memo: z.string().max(500).optional().describe("What this token is for / where it's planted"),
+    config: z.record(z.string(), z.unknown()).optional()
+      .describe("Type-specific config, e.g. {target_url} for fast_redirect, {cmd_name} for sensitive_cmd"),
+  },
+  async ({ type, memo, config }) => {
+    const out = await api("/tokens", {
+      method: "POST",
+      body: JSON.stringify({ type, memo, config: config ?? {} }),
+    });
+    return { content: [{ type: "text", text: JSON.stringify(out, null, 2) }] };
+  },
+);
+
+s.tool(
+  "list_tokens",
+  "List all canarytokens with status.",
+  {},
+  async () => ({
+    content: [{ type: "text", text: JSON.stringify(await api("/tokens"), null, 2) }],
+  }),
+);
+
+s.tool(
+  "revoke_token",
+  "Revoke a canarytoken (stops alerting; keeps history). Prefer revoking over deleting.",
+  { tokenId: z.string().describe("Token id") },
+  async ({ tokenId }) => ({
+    content: [{
+      type: "text",
+      text: JSON.stringify(await api(`/tokens/${tokenId}`, { method: "DELETE" })),
+    }],
+  }),
+);
+
+s.tool(
+  "list_incidents",
+  "List triggered-token incidents, newest first.",
+  {
+    limit: z.number().int().min(1).max(500).default(50),
+    unacknowledged_only: z.boolean().default(false),
+  },
+  async ({ limit, unacknowledged_only }) => ({
+    content: [{
+      type: "text",
+      text: JSON.stringify(
+        await api(`/incidents?limit=${limit}${unacknowledged_only ? "&acknowledged=false" : ""}`),
+        null,
+        2,
+      ),
+    }],
+  }),
+);
+
+s.tool(
+  "get_incident_detail",
+  "Full evidence for one incident: raw request/DNS data, source IP, geo, notes.",
+  { incidentId: z.string() },
+  async ({ incidentId }) => ({
+    content: [{
+      type: "text",
+      text: JSON.stringify(await api(`/incidents/${incidentId}`), null, 2),
+    }],
+  }),
+);
+
+s.tool(
+  "acknowledge_incident",
+  "Mark an incident as acknowledged after triage.",
+  { incidentId: z.string() },
+  async ({ incidentId }) => ({
+    content: [{
+      type: "text",
+      text: JSON.stringify(await api(`/incidents/${incidentId}/ack`, { method: "PATCH" })),
+    }],
+  }),
+);
+
+s.tool(
+  "list_agents",
+  "List enrolled endpoint agents (honeypot hosts) with sensor configs.",
+  {},
+  async () => ({
+    content: [{ type: "text", text: JSON.stringify(await api("/agents"), null, 2) }],
+  }),
+);
+
+s.tool(
+  "get_platform_stats",
+  "Summary counts: active tokens, recent incidents, agents online.",
+  {},
+  async () => {
+    const [tokens, incidents, agents] = await Promise.all([
+      api<{ status: string }[]>("/tokens"),
+      api<{ seenAt: string; acknowledged: boolean }[]>("/incidents?limit=500"),
+      api<{ status: string; lastSeenAt: string | null }[]>("/agents"),
+    ]);
+    const now = Date.now();
+    return {
+      content: [{
+        type: "text",
+        text: JSON.stringify({
+          active_tokens: tokens.filter((t) => t.status === "active").length,
+          total_tokens: tokens.length,
+          incidents_24h: incidents.filter((i) => now - Date.parse(i.seenAt) < 86_400_000).length,
+          unacknowledged_incidents: incidents.filter((i) => !i.acknowledged).length,
+          agents_online: agents.filter(
+            (a) =>
+              a.status === "online" &&
+              a.lastSeenAt !== null &&
+              now - Date.parse(a.lastSeenAt) < 180_000,
+          ).length,
+          total_agents: agents.length,
+        }, null, 2),
+      }],
+    };
+  },
+);
+
+}
+

@@ -1,8 +1,11 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
-import { setUnauthorizedHandler } from "./api.js";
+import type { MeResponse } from "@f0/deception-shared";
+import { api, login, setUnauthorizedHandler, takeLegacyKey, UnauthorizedError } from "./api.js";
+import { SessionProvider } from "@/lib/session";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { Toaster } from "@/components/ui/sonner";
+import { Button } from "@/components/ui/button";
 import { AppShell } from "@/components/layout/AppShell";
 import { LoginView } from "@/components/LoginView";
 import { DashboardPage } from "@/pages/dashboard";
@@ -12,34 +15,104 @@ import { AgentsPage } from "@/pages/agents";
 import { ChannelsPage } from "@/pages/channels";
 import { SettingsPage } from "@/pages/settings";
 
+/** Who is signed in: null when no one is (401), or the error that stopped the check. */
+type Boot = { state: "loading" } | { state: "ready"; me: MeResponse | null } | { state: "error"; message: string };
+
+async function currentPrincipal(): Promise<MeResponse | null> {
+  try {
+    return await api.getMe();
+  } catch (err) {
+    if (err instanceof UnauthorizedError) return null;
+    throw err;
+  }
+}
+
+/**
+ * The load-time sign-in, run once per page load even when StrictMode
+ * mounts the app twice. A console from before cookie sessions left the
+ * key in localStorage: it is taken out (and removed) here and exchanged
+ * for a session; if that fails it is dropped and the form is shown.
+ */
+let loadSignIn: Promise<MeResponse | null> | null = null;
+function signInAtLoad(): Promise<MeResponse | null> {
+  loadSignIn ??= (async () => {
+    const legacy = takeLegacyKey();
+    if (legacy) await login(legacy).catch(() => {});
+    return currentPrincipal();
+  })();
+  return loadSignIn;
+}
+
 export default function App() {
-  const [needsAuth, setNeedsAuth] = useState(false);
+  const [boot, setBoot] = useState<Boot>({ state: "loading" });
+  const setMe = useCallback((me: MeResponse | null) => setBoot({ state: "ready", me }), []);
+
+  const check = useCallback((run: () => Promise<MeResponse | null>) => {
+    setBoot({ state: "loading" });
+    run()
+      .then(setMe)
+      .catch((err: unknown) =>
+        setBoot({ state: "error", message: err instanceof Error ? err.message : String(err) }),
+      );
+  }, [setMe]);
 
   useEffect(() => {
-    setUnauthorizedHandler(() => setNeedsAuth(true));
+    setUnauthorizedHandler(() => setMe(null));
+    check(signInAtLoad);
     return () => setUnauthorizedHandler(null);
-  }, []);
+  }, [check, setMe]);
 
-  if (needsAuth) {
-    return <LoginView onSuccess={() => setNeedsAuth(false)} />;
+  // The toaster sits outside every state, so an error stays visible
+  // whichever of them the app is in or moves to.
+  return (
+    <>
+      <Console boot={boot} setMe={setMe} retry={() => check(currentPrincipal)} />
+      <Toaster />
+    </>
+  );
+}
+
+function Console({
+  boot,
+  setMe,
+  retry,
+}: {
+  boot: Boot;
+  setMe: (me: MeResponse | null) => void;
+  retry: () => void;
+}) {
+  if (boot.state === "loading") return null;
+  if (boot.state === "error") {
+    return (
+      <div className="flex min-h-screen flex-col items-center justify-center gap-3 p-4 text-sm">
+        <p className="text-danger">Could not reach the API: {boot.message}</p>
+        <Button variant="outline" size="sm" onClick={retry}>
+          retry
+        </Button>
+      </div>
+    );
+  }
+  if (boot.me === null) {
+    return <LoginView onSuccess={retry} />;
   }
 
   return (
-    <BrowserRouter>
-      <TooltipProvider>
-        <Routes>
-          <Route element={<AppShell />}>
-            <Route index element={<DashboardPage />} />
-            <Route path="tokens" element={<TokensPage />} />
-            <Route path="incidents" element={<IncidentsPage />} />
-            <Route path="agents" element={<AgentsPage />} />
-            <Route path="channels" element={<ChannelsPage />} />
-            <Route path="settings" element={<SettingsPage />} />
-            <Route path="*" element={<Navigate to="/" replace />} />
-          </Route>
-        </Routes>
-        <Toaster />
-      </TooltipProvider>
-    </BrowserRouter>
+    <SessionProvider me={boot.me} onChange={setMe}>
+      <BrowserRouter>
+        <TooltipProvider>
+          <Routes>
+            <Route element={<AppShell />}>
+              <Route index element={<DashboardPage />} />
+              <Route path="tokens" element={<TokensPage />} />
+              <Route path="incidents" element={<IncidentsPage />} />
+              <Route path="agents" element={<AgentsPage />} />
+              <Route path="channels" element={<ChannelsPage />} />
+              <Route path="settings" element={<SettingsPage />} />
+              <Route path="*" element={<Navigate to="/" replace />} />
+            </Route>
+          </Routes>
+        </TooltipProvider>
+      </BrowserRouter>
+    </SessionProvider>
   );
 }

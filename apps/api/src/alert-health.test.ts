@@ -14,7 +14,7 @@ import { createDb, migrate } from "./db/index.js";
 import { alertChannels, alertDeliveries, alerts, pipelineState } from "./db/schema.js";
 import { markLegacyBreakerDisabled } from "./alerts/health.js";
 import { enqueueAlert } from "./alerts/outbox.js";
-import type { AlertPayload, AlertSender } from "./alerts/types.js";
+import { SendError, type AlertPayload, type AlertSender } from "./alerts/types.js";
 
 const ENV = [
   "F0_ADMIN_TOKEN",
@@ -53,7 +53,7 @@ async function setup() {
     async send(config, payload) {
       calls.push({ url: config["url"], payload });
       if (typeof config["url"] === "string" && down.has(config["url"])) {
-        throw new Error("receiver down");
+        throw new SendError("receiver down");
       }
     },
   };
@@ -234,7 +234,7 @@ describe("channel health", () => {
       expect(toB[0]?.payload.system).toEqual({
         code: "channel_failing",
         subject: s.chA,
-        message: 'Alert channel "A" is failing: receiver down. 1 alert(s) queued.',
+        message: 'Alert channel "A" is failing: other. 1 alert(s) queued.',
       });
       expect(s.systemFor(s.chA)).toHaveLength(0);
 
@@ -265,7 +265,7 @@ describe("channel health", () => {
       expect(s.codesFor(s.chB)).toEqual(["channel_failing", "channel_recovered", "channel_failing"]);
       const last = s.systemFor(s.chB).at(-1);
       expect(last?.payload.system?.message).toBe(
-        'Alert channel "A" is failing: receiver down. 1 alert(s) queued.',
+        'Alert channel "A" is failing: other. 1 alert(s) queued.',
       );
 
       // Announced once: later failures and ticks add nothing.

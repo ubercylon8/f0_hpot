@@ -269,6 +269,7 @@ export function migrate(db: Db): void {
   addColumnIfMissing(client, "alert_channels", "failing_since", "failing_since TEXT");
   addColumnIfMissing(client, "alert_channels", "last_success_at", "last_success_at TEXT");
   addColumnIfMissing(client, "alert_channels", "last_error", "last_error TEXT");
+  addColumnIfMissing(client, "alert_channels", "last_error_class", "last_error_class TEXT");
   // The column gates the mark, so both commit together: a crash between them
   // would leave the column added and the mark never applied.
   client.transaction(() => {

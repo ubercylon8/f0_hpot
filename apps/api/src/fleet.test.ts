@@ -355,6 +355,9 @@ describe("fleet + dashboard API", () => {
   });
 
   it("cloned_website: clone outcome is stamped in config; reclone works and failures surface", async () => {
+    // The target is a loopback server: lift the clone guard's address check for this test.
+    const allowPrivate = process.env.F0_CLONE_ALLOW_PRIVATE;
+    process.env.F0_CLONE_ALLOW_PRIVATE = "1";
     // Tiny static site to clone.
     const site = createHttpServer((_req, res) => {
       res.writeHead(200, { "content-type": "text/html" });
@@ -402,6 +405,8 @@ describe("fleet + dashboard API", () => {
     } finally {
       site.close();
       await app.close();
+      if (allowPrivate === undefined) delete process.env.F0_CLONE_ALLOW_PRIVATE;
+      else process.env.F0_CLONE_ALLOW_PRIVATE = allowPrivate;
     }
   });
 

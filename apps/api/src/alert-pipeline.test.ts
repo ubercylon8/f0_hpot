@@ -12,7 +12,7 @@ import { eq } from "drizzle-orm";
 import { buildServer } from "./server.js";
 import type { Db } from "./db/index.js";
 import { alertChannels, alertDeliveries, alerts, alertThrottle, incidents, tokens } from "./db/schema.js";
-import type { AlertPayload, AlertSender } from "./alerts/types.js";
+import { SendError, type AlertPayload, type AlertSender } from "./alerts/types.js";
 
 const ENV = [
   "F0_ADMIN_TOKEN",
@@ -39,7 +39,7 @@ function recorder(opts: { fail?: boolean; gate?: { url: string; wait: Promise<vo
     async send(config, payload) {
       calls.push({ url: config["url"], payload });
       if (opts.gate && config["url"] === opts.gate.url) await opts.gate.wait;
-      if (opts.fail) throw new Error("receiver refused");
+      if (opts.fail) throw new SendError("receiver refused");
     },
   };
   return { sender, calls };

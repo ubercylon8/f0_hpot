@@ -48,7 +48,8 @@ node scripts/e2e/pipeline.mjs   # outage, crash and burst checks of the alert pi
                              # it runs; its own traffic stays on localhost
 
 # smoke run (local, no root ports):
-F0_DB_PATH=/tmp/f0.db F0_API_PORT=18443 npx tsx src/server.ts   # in apps/api
+F0_DB_PATH=/tmp/f0.db F0_API_PORT=18443 F0_CLONE_ALLOW_PRIVATE=1 npx tsx src/server.ts   # in apps/api
+                             # (F0_CLONE_ALLOW_PRIVATE=1: the UI suite clones a loopback site; local demo only)
 F0_API_BASE_URL=http://127.0.0.1:18443 F0_HTTP_PORT=18080 F0_DNS_PORT=15353 npx tsx src/server.ts  # in apps/gateway
 ```
 
@@ -58,7 +59,7 @@ F0_API_BASE_URL=http://127.0.0.1:18443 F0_HTTP_PORT=18080 F0_DNS_PORT=15353 npx 
 2. **Token id may sit at ANY label depth** under the base domain (`sub.<id>.tokens.example.com`). The gateway forwards every matching candidate label; the API drops ids that aren't live tokens (404 is benign in gateway logs).
 3. All cross-app data shapes should live in `packages/shared` zod schemas — never redefine them locally. `apps/mcp` derives its token-type enum from `tokenTypeSchema`; it still hand-declares a few inline response shapes, which are read-only and local to one tool.
 4. New token types = one file in `packages/tokens-core/src/` implementing `TokenTypeDefinition` + registration. Trigger rules in `matchTrigger` must mirror artifact paths served by the gateway's `artifactResponder`.
-5. The gateway parses attacker-controlled input by definition: cap sizes, never shell out, no dynamic path→filesystem mapping. These are design rules the current code upholds, not something a tool checks for you — see `ARCHITECTURE.md` (Components) for why the `.semgrep.yml` rules meant to cover this can't match.
+5. The gateway parses attacker-controlled input by definition: cap sizes, never shell out, no dynamic path→filesystem mapping. In `apps/gateway/src` the Semgrep rules `gateway-no-dangerous-import`, `gateway-no-eval` and `gateway-no-process-escape` forbid importing or requiring `child_process`, `fs` (and any sub-path), `worker_threads`, `vm`, `cluster`, `sqlite`, `inspector` and `repl` (including through `createRequire(...)("fs")`), `eval`/`Function`, string timers, and `process.binding`/`dlopen`/`mainModule`/`_linkedBinding`; CI runs their fixtures through `semgrep --test` and a canary proves that a violation in the real directory fails the scan. They are a syntactic guard, not a sandbox: a computed or obfuscated module name, third-party packages the gateway depends on, and code in the workspace packages it imports (`packages/shared`, `packages/tokens-core`) are not covered and remain a reviewer's obligation. Size caps are not a lint: the gateway cuts every field of an event to `EVENT_CAPS` before forwarding (tested in `apps/gateway/src/event-caps.test.ts` and the HTTP test that checks a hostile request against the schema), and the API's `reportedEventSchema` refuses anything larger. See `ARCHITECTURE.md` (Components).
 6. No secrets in code; config via env (`F0_*`). `.env.example` documents each var.
 7. TypeScript strict mode; `noUncheckedIndexedAccess` on — handle undefined explicitly.
 8. Apache-2.0; keep license headers on new source files.
@@ -83,6 +84,7 @@ F0_API_BASE_URL=http://127.0.0.1:18443 F0_HTTP_PORT=18080 F0_DNS_PORT=15353 npx 
 | `F0_PROXY_IP` | deploy (compose) | `172.28.0.10` | fixed address of the Caddy (console) container on the compose network; compose sets `F0_TRUSTED_PROXIES` to it for the api and gateway. Must lie inside `F0_COMPOSE_SUBNET` |
 | `F0_COMPOSE_SUBNET` | deploy (compose) | `172.28.0.0/24` | subnet of the compose network; change it (and `F0_PROXY_IP`) only if it collides with an existing network |
 | `F0_GEOIP_DB` | api | unset (disabled) | MaxMind .mmdb path for incident source-IP geo enrichment |
+| `F0_CLONE_ALLOW_PRIVATE` | api | unset | `1` lets website clone reach loopback, private and link-local addresses (labs only). Even unset, a `tokens:write` caller can tell a refused internal name (`unresolvable` or `private_address`, never the address), probe ports of public hosts through clone errors, and read any public URL as the server sees it: that is what a clone is |
 | `F0_ADMIN_TOKEN` | api | unset | console master key; bootstrap for `POST /api/v1/auth/keys` |
 | `F0_OPEN_MODE` | api | unset | `1` allows an API with no credentials to serve the console unauthenticated; without it such an API refuses to start |
 | `F0_INTERNAL_SECRET` | api, gateway | unset | gateway→API shared secret (incident forwarding, internal-config/page) |
@@ -94,9 +96,8 @@ F0_API_BASE_URL=http://127.0.0.1:18443 F0_HTTP_PORT=18080 F0_DNS_PORT=15353 npx 
 | `F0_ENROLLMENT_TOKEN` | api | unset (enroll disabled) | bootstrap token for agent enrollment |
 | `F0_AGENT_POLL_INTERVAL` | api | `60` | heartbeat interval (seconds) served to agents; an agent counts as offline after two missed beats. Set it short (e.g. `5`) for e2e stacks |
 | `F0_MCP_HTTP` / `F0_MCP_PORT` | mcp | stdio / `8444` | HTTP transport for MCP |
-| `F0_API_TOKEN` | mcp | none | Bearer token sent to API |
-| `F0_CLONE_ALLOW_PRIVATE` | api | unset | `1` lets website clone reach private addresses |
-| `F0_MCP_HOST` | mcp | `127.0.0.1` | bind address of the MCP HTTP transport |
+| `F0_MCP_HOST` | mcp | `127.0.0.1` | bind address of the MCP HTTP transport. It is plain HTTP, so a non-loopback address sends callers' access keys in cleartext unless put behind TLS. When the API runs in open mode (`F0_OPEN_MODE=1`, no credentials) any bearer is accepted and acts as admin, as on the API itself |
+| `F0_API_TOKEN` | mcp | none | Bearer token sent to API; used in stdio mode only (HTTP mode acts with each caller's own key) |
 
 ## Architecture notes
 

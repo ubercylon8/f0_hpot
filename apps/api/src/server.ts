@@ -1,4 +1,6 @@
-import Fastify from "fastify";
+import http from "node:http";
+import type { Socket } from "node:net";
+import Fastify, { type FastifyInstance } from "fastify";
 import sensible from "@fastify/sensible";
 import rateLimit from "@fastify/rate-limit";
 import { retentionStatusSchema } from "@f0/deception-shared";
@@ -28,6 +30,7 @@ import { envAdminLastUsedAt } from "./principal.js";
 import { initSealing } from "./sealing.js";
 import { SEALED_COLUMNS, sealAllPlaintext, scrubIfPending, scrubPending } from "./sealed-columns.js";
 import { createGeoLookup } from "./geoip.js";
+import { closeDatabase, installShutdown } from "./shutdown.js";
 import { backfillVault } from "./vault.js";
 import { retentionConfig, RetentionSweep } from "./retention.js";
 import {
@@ -36,6 +39,52 @@ import {
   incidentPrincipal,
   parseTrustedProxies,
 } from "./rate-limit.js";
+
+/** Set on every API response; see buildServer. */
+const SECURITY_HEADERS = {
+  "x-content-type-options": "nosniff",
+  "x-frame-options": "DENY",
+  "referrer-policy": "no-referrer",
+  "cache-control": "no-store",
+} as const;
+
+/**
+ * Fastify's default client-error handler (fastify.js, defaultClientErrorHandler)
+ * with the security headers and `connection: close` added. Node calls it for
+ * a request it could not parse, before any request or reply exists, and the
+ * answer is written to the socket as raw bytes. Same status lines and fixed
+ * bodies as the default; nothing from the request is echoed. Same safety: a
+ * reset or destroyed socket is left alone, nothing is written to a socket
+ * that is not writable, and the socket is destroyed afterwards.
+ */
+function clientErrorHandler(this: FastifyInstance, err: Error & { code?: string }, socket: Socket): void {
+  if (err.code === "ECONNRESET" || socket.destroyed) return;
+  let status: 400 | 408 | 431;
+  let message: string;
+  if (err.code === "ERR_HTTP_REQUEST_TIMEOUT") {
+    status = 408;
+    message = "Client Timeout";
+  } else if (err.code === "HPE_HEADER_OVERFLOW") {
+    status = 431;
+    message = "Exceeded maximum allowed HTTP header size";
+  } else {
+    status = 400;
+    message = "Client Error";
+  }
+  const reason = http.STATUS_CODES[status] ?? "Error";
+  const body = `{"error":"${reason}","message":"${message}","statusCode":${status}}`;
+  this.log.trace({ err }, `client error ${status}`);
+  if (socket.writable) {
+    const headers = Object.entries(SECURITY_HEADERS)
+      .map(([name, value]) => `${name}: ${value}\r\n`)
+      .join("");
+    socket.write(
+      `HTTP/1.1 ${status} ${reason}\r\nContent-Length: ${Buffer.byteLength(body)}\r\n` +
+        `Content-Type: application/json\r\n${headers}Connection: close\r\n\r\n${body}`,
+    );
+  }
+  socket.destroy(err);
+}
 
 /** A positive integer from the environment, or `fallback` for anything else. */
 function positiveIntEnv(name: string, fallback: number): number {
@@ -67,6 +116,7 @@ export function buildServer(
     bodyLimit: 1024 * 1024,
     // Name the proxy alone (never a network): see spec §4.2.
     trustProxy: parseTrustedProxies(process.env.F0_TRUSTED_PROXIES),
+    clientErrorHandler,
   });
   // Rule 2: seal what is still plaintext, before the server listens (ready()
   // runs onReady hooks first; a throw fails the start). Batches of
@@ -88,6 +138,30 @@ export function buildServer(
   // Before the rate-limit and auth hooks (added in app.after below), so
   // every request, refused or not, has request.audit when its row is written.
   registerAudit(app, db, now);
+  // Security headers on every response (spec §4.9). The onSend hook sets
+  // them on every reply that goes through Fastify's reply (handlers, the 404
+  // handler, validation and body-limit errors, the rate limiter's 429,
+  // errors thrown by hooks), overriding a handler's own cache-control. The
+  // request listener sets them first on the raw response, for the replies
+  // Fastify writes without its hooks: a malformed URL (400), an over-long
+  // path parameter (414) and the 503 for a request arriving on a kept-alive
+  // connection while the server is closing.
+  app.server.prependListener("request", (_req, res) => {
+    for (const [name, value] of Object.entries(SECURITY_HEADERS)) res.setHeader(name, value);
+  });
+  // Once close() has begun (preClose runs first), every reply also asks for
+  // the connection to close: a keep-alive client whose request was in flight
+  // at the signal would otherwise keep its socket open, and server.close()
+  // would wait for it until the shutdown deadline (see shutdown.ts).
+  let closing = false;
+  app.addHook("preClose", async () => {
+    closing = true;
+  });
+  app.addHook("onSend", async (_request, reply, payload) => {
+    reply.headers(SECURITY_HEADERS);
+    if (closing) reply.header("connection", "close");
+    return payload;
+  });
   app.register(sensible);
   // Generous global ceiling; sensitive public endpoints tighten it per-route.
   // Incident ingest is limited per authenticated principal (rate-limit.ts).
@@ -185,7 +259,7 @@ export function buildServer(
     },
   });
   worker.setHooks({
-    onResult: (channelId, ok, error) => health.onResult(channelId, ok, error),
+    onResult: (channelId, ok, error, reasonClass) => health.onResult(channelId, ok, error, reasonClass),
     onDelivered: (deliveryId) => health.onDelivered(deliveryId),
     onDead: (deliveryIds) => health.onDead(deliveryIds),
   });
@@ -230,12 +304,21 @@ export function buildServer(
  * Listen, then start the delivery worker. listen() runs the onReady hooks
  * first (sealing and the scrub), so no delivery goes out before they have
  * finished, and none at all when they fail. Rejects with listen()'s error.
+ *
+ * When `opts.stopping()` is true once listen() resolves (a shutdown signal
+ * arrived during start-up), the worker is not started: the server is
+ * closed again and the promise rejects.
  */
 export async function startServer(
   built: Pick<ReturnType<typeof buildServer>, "app" | "worker">,
   at: { port: number; host: string },
+  opts: { stopping?: () => boolean } = {},
 ): Promise<string> {
   const address = await built.app.listen(at);
+  if (opts.stopping?.()) {
+    await built.app.close();
+    throw new Error("shut down during start-up");
+  }
   built.worker.start();
   return address;
 }
@@ -251,12 +334,18 @@ if (process.argv[1] && import.meta.url.endsWith(process.argv[1].split("/").pop()
     }
     throw err;
   }
-  const { app } = built;
+  const { app, db } = built;
+  // Before listen(): start-up (sealing, compaction) can take a while, and
+  // a container's PID 1 ignores SIGTERM until a handler exists.
+  const stop = installShutdown({ app, db });
   const port = Number(process.env.F0_API_PORT ?? 8443);
-  startServer(built, { port, host: "0.0.0.0" })
+  startServer(built, { port, host: "0.0.0.0" }, { stopping: () => stop.stopping })
     .then((addr) => app.log.info(`f0_deception API listening on ${addr}`))
     .catch((err) => {
+      // A failure caused by a shutdown under way is the shutdown's to end.
+      if (stop.stopping) return;
       app.log.error(err);
+      closeDatabase(db, app.log);
       process.exit(1);
     });
 }

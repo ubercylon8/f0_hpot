@@ -31,6 +31,15 @@ export type SystemAlertCode = z.infer<typeof systemAlertCodeSchema>;
 export const deliveryStatusSchema = z.enum(["pending", "sending", "sent", "dead", "cancelled", "summarized"]);
 export type DeliveryStatus = z.infer<typeof deliveryStatusSchema>;
 
+/**
+ * The longest URL an operator may give an alert channel or a website clone.
+ * It applies to create and update input only: a longer URL stored before
+ * the cap keeps reading and sending.
+ */
+export const MAX_CONFIG_URL_CHARS = 2048;
+/** An operator-given URL (channel `url`, clone `target_url`). */
+export const configUrlSchema = z.string().max(MAX_CONFIG_URL_CHARS).url();
+
 export const alertChannelFilterSchema = z
   .object({
     minSeverity: incidentSeveritySchema.optional(),

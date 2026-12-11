@@ -1,5 +1,5 @@
 import net from "node:net";
-import type { TriggerEvent } from "@f0/deception-shared";
+import { EVENT_CAPS, type TriggerEvent } from "@f0/deception-shared";
 
 export interface SmtpServerOptions {
   port: number;
@@ -59,9 +59,9 @@ export function startSmtpServer(opts: SmtpServerOptions): net.Server {
           sourceIp: socket.remoteAddress ?? "0.0.0.0",
           sourcePort: socket.remotePort,
           smtp: {
-            from: mailFrom,
-            to,
-            subject: subjectLine?.slice(8).trim().slice(0, 200),
+            from: mailFrom.slice(0, EVENT_CAPS.smtpAddress),
+            to: to.slice(0, EVENT_CAPS.smtpAddress),
+            subject: subjectLine?.slice(8).trim().slice(0, EVENT_CAPS.subject),
           },
         });
       }
