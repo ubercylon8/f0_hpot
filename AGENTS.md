@@ -86,7 +86,7 @@ F0_API_BASE_URL=http://127.0.0.1:18443 F0_HTTP_PORT=18080 F0_DNS_PORT=15353 npx 
 | `F0_ADMIN_TOKEN` | api | unset | console master key; bootstrap for `POST /api/v1/auth/keys` |
 | `F0_OPEN_MODE` | api | unset | `1` allows an API with no credentials to serve the console unauthenticated; without it such an API refuses to start |
 | `F0_INTERNAL_SECRET` | api, gateway | unset | gateway→API shared secret (incident forwarding, internal-config/page) |
-| `F0_MASTER_KEY` / `F0_MASTER_KEY_FILE` | api | unset | key-encryption key, 32 bytes base64 (or a file holding it); without one, secrets are stored in plaintext |
+| `F0_MASTER_KEY` / `F0_MASTER_KEY_FILE` | api | unset | key-encryption key for stored secrets, 32 bytes base64 (or a file holding it); without one, secrets are stored in plaintext. The installer generates one for a new install and never changes an existing one |
 | `F0_MASTER_KEY_OLD` | api | unset | previous key, for one rotation start |
 | `F0_CREDENTIAL_RETENTION_DAYS` | api | `30` | days a captured credential value is kept; `0` keeps |
 | `F0_INCIDENT_RETENTION_DAYS` | api | `0` | days an incident is kept; `0` keeps |
@@ -95,12 +95,6 @@ F0_API_BASE_URL=http://127.0.0.1:18443 F0_HTTP_PORT=18080 F0_DNS_PORT=15353 npx 
 | `F0_AGENT_POLL_INTERVAL` | api | `60` | heartbeat interval (seconds) served to agents; an agent counts as offline after two missed beats. Set it short (e.g. `5`) for e2e stacks |
 | `F0_MCP_HTTP` / `F0_MCP_PORT` | mcp | stdio / `8444` | HTTP transport for MCP |
 | `F0_API_TOKEN` | mcp | none | Bearer token sent to API |
-| `F0_OPEN_MODE` | api | unset | `1` allows an API with no credentials to serve the console unauthenticated |
-| `F0_MASTER_KEY` / `F0_MASTER_KEY_FILE` | api | unset | key-encryption key for stored secrets, 32 bytes base64; the installer generates one for a new install and never changes an existing one |
-| `F0_MASTER_KEY_OLD` | api | unset | previous key, for one rotation start |
-| `F0_CREDENTIAL_RETENTION_DAYS` | api | `30` | days captured credential values are kept; `0` keeps them |
-| `F0_INCIDENT_RETENTION_DAYS` | api | `0` | days incidents are kept; `0` keeps them |
-| `F0_AUDIT_RETENTION_DAYS` | api | `365` | days audit rows are kept; `0` keeps them |
 | `F0_CLONE_ALLOW_PRIVATE` | api | unset | `1` lets website clone reach private addresses |
 | `F0_MCP_HOST` | mcp | `127.0.0.1` | bind address of the MCP HTTP transport |
 

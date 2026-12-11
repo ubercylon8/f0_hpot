@@ -144,9 +144,9 @@ func TestCapturedFieldsMatchTheSharedList(t *testing.T) {
 	const path = "../../../packages/shared/src/security.ts"
 	src, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
-		// security.ts arrives with the API track of this branch's parent;
-		// until the two tracks merge there is nothing to compare against.
-		t.Skipf("%s is not in this tree yet", path)
+		// A missing file must fail, not skip: a skipped comparison would
+		// let the two lists drift apart unnoticed.
+		t.Fatalf("%s is missing: the shared list cannot be compared", path)
 	}
 	if err != nil {
 		t.Fatal(err)
