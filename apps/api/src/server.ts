@@ -55,7 +55,6 @@ export function buildServer(
   // Refuses (StartupError) to start when the master key cannot open the
   // stored secrets; with no key and nothing sealed, plaintext mode.
   const sealer = initSealing(db, process.env, new Date(now()));
-  sealAllPlaintext(db, sealer, SEALED_COLUMNS, new Date(now()));
 
   const app = Fastify({
     logger: true,
@@ -63,6 +62,9 @@ export function buildServer(
     // Name the proxy alone (never a network): see spec §4.2.
     trustProxy: parseTrustedProxies(process.env.F0_TRUSTED_PROXIES),
   });
+  // Rule 2: seal what is still plaintext; a sealed value that does not open
+  // is logged (table, column, row id) and left as it is.
+  sealAllPlaintext(db, sealer, SEALED_COLUMNS, new Date(now()), (message) => app.log.warn(message));
   // Every route declares its access in `config` (route-access.ts); this
   // records them as they register, so it must precede every route.
   const routes = collectRoutes(app);
@@ -118,13 +120,13 @@ export function buildServer(
   // Alert outbox: ingest enqueues inside its transaction, the worker delivers.
   // The worker is started by the entry point below, never here (tests tick it).
   const senders = opts.senders ?? defaultSenders;
-  const worker = new DeliveryWorker(db, { senders, now });
+  const worker = new DeliveryWorker(db, { senders, now, sealer });
   const throttle = new ThrottleStore({
     maxPerMinute: positiveIntEnv("F0_MAX_ALERTS_PER_MINUTE", 1),
     maxPerTokenPerMinute: positiveIntEnv("F0_MAX_ALERTS_PER_TOKEN_PER_MINUTE", 10),
   });
   const maxAgeHours = positiveIntEnv("F0_ALERT_MAX_AGE_HOURS", 24);
-  const pipeline = new AlertPipeline(db, worker, throttle, { maxAgeHours, now, senders });
+  const pipeline = new AlertPipeline(db, worker, throttle, { maxAgeHours, now, senders, sealer });
   const health = new ChannelHealth(db, { maxAgeHours, now });
   const gatewayMonitor = new GatewayMonitor(db, { maxAgeHours, now, onAlert: () => worker.nudge() });
   // The one onTick hook: the sweep, the gateway check and the channel health
@@ -165,11 +167,11 @@ export function buildServer(
   app.after(() => {
     registerAuthRoutes(app, db, authCtx, now);
     registerTokenRoutes(app, db, pipeline, geo, now);
-    registerAlertRoutes(app, db, pipeline, now);
+    registerAlertRoutes(app, db, pipeline, sealer, now);
     registerPipelineRoutes(app, db, { worker, gatewayMonitor, now });
     registerAgentRoutes(app, db);
-    registerReleaseRoutes(app, db);
-    registerCodeSignRoutes(app, db);
+    registerReleaseRoutes(app, db, sealer);
+    registerCodeSignRoutes(app, db, sealer);
     registerEnrollmentRoutes(app, db);
     registerAuditRoutes(app, db);
     registerStatsRoutes(app, db);

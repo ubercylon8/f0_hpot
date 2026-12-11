@@ -6,6 +6,8 @@ import { alertChannels, alertDeliveries, pipelineState } from "../db/schema.js";
 import { announcedFailureKey, channelStateKeys } from "../alerts/health.js";
 import { newId } from "../ids.js";
 import type { AlertPipeline } from "../alerts/pipeline.js";
+import { CHANNEL_SECRET_FIELDS, isStorableSecret, sealChannelConfig } from "../sealed-columns.js";
+import type { Sealer } from "../sealing.js";
 import { channelHealth } from "./pipeline.js";
 import { alertChannelFilterSchema, alertChannelKindSchema } from "@f0/deception-shared";
 
@@ -49,6 +51,20 @@ const SECRET_KEY_RE = /pass|secret|token|key/i;
 /** Sentinel returned in place of a stored secret; never a real value. */
 export const SECRET_MASK = "•••";
 
+const REFUSED_SECRET = "a channel secret must not start with f0enc: or contain a line break";
+
+/** Whether every secret field of `config` outside `kept` may be stored. */
+function secretsStorable(config: Record<string, unknown>, kept: ReadonlySet<string> = new Set()): boolean {
+  return CHANNEL_SECRET_FIELDS.every((field) => {
+    const value = config[field];
+    return kept.has(field) || typeof value !== "string" || isStorableSecret(value);
+  });
+}
+
+/**
+ * Secrets are write-only, and a sealed field is masked like any other: this
+ * never opens one, so a field that does not open cannot fail the list.
+ */
 function maskSecrets(config: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(
     Object.entries(config).map(([k, v]) => [
@@ -62,6 +78,7 @@ export function registerAlertRoutes(
   app: FastifyInstance,
   db: Db,
   pipeline: AlertPipeline,
+  sealer: Sealer,
   now: () => number = Date.now,
 ): void {
   app.get("/api/v1/alert-channels", { config: { permission: "read" } }, async () => {
@@ -113,6 +130,8 @@ export function registerAlertRoutes(
     if (!configResult.success) {
       return reply.badRequest(configResult.error.issues.map((i) => i.message).join("; "));
     }
+    const config = configResult.data as Record<string, unknown>;
+    if (!secretsStorable(config)) return reply.badRequest(REFUSED_SECRET);
     const id = newId("chan");
     db.insert(alertChannels)
       .values({
@@ -121,7 +140,7 @@ export function registerAlertRoutes(
         label: parsed.data.label,
         filter: parsed.data.filter ?? null,
         throttle: parsed.data.throttle ?? true,
-        config: configResult.data,
+        config: sealChannelConfig(sealer, id, config),
         enabled: true,
         failureCount: 0,
         createdAt: new Date().toISOString(),
@@ -202,11 +221,15 @@ export function registerAlertRoutes(
       // omits blank fields never sends the secret at all, so iterating over
       // `incoming` would never see it and the stored credential would be
       // silently dropped on every edit.
+      // A kept value is stored as it is (sealed in encrypted mode, so it is
+      // not sealed again); only a new value is checked and sealed.
       const keptFromStore = (k: string, v: unknown) =>
         v === undefined || v === "" || v === SECRET_MASK;
+      const kept = new Set<string>();
       for (const [k, v] of Object.entries(stored)) {
         if (SECRET_KEY_RE.test(k) && keptFromStore(k, incoming[k])) {
           merged[k] = v;
+          kept.add(k);
         }
       }
       // A masked or blank secret with nothing stored behind it is not a
@@ -216,13 +239,16 @@ export function registerAlertRoutes(
           delete merged[k];
         }
       }
+      if (!secretsStorable(merged, kept)) return reply.badRequest(REFUSED_SECRET);
       const schema = channelConfigSchemas[existing.kind];
       if (!schema) return reply.badRequest(`unsupported kind: ${existing.kind}`);
       const result = schema.safeParse(merged);
       if (!result.success) {
         return reply.badRequest(result.error.issues.map((i) => i.message).join("; "));
       }
-      patch.config = result.data;
+      const valid = result.data as Record<string, unknown>;
+      const fresh = Object.fromEntries(Object.entries(valid).filter(([k]) => !kept.has(k)));
+      patch.config = { ...valid, ...sealChannelConfig(sealer, id, fresh) };
       // Failures against the old configuration say nothing about the new one.
       patch.failureCount = 0;
     }

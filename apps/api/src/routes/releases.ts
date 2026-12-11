@@ -12,6 +12,8 @@ import {
 import { releaseKeys } from "../db/schema.js";
 import { eq } from "drizzle-orm";
 import { runTool } from "../codesign.js";
+import { SECRET_UNAVAILABLE } from "../sealed-columns.js";
+import { SealError, type Sealer } from "../sealing.js";
 
 const FILENAME_RE = /^f0-deception-agent-[a-z0-9.-]+$/;
 const VERSION_RE = /^v?[A-Za-z0-9][A-Za-z0-9._-]{0,39}$/;
@@ -48,7 +50,7 @@ function listFiles(dir: string) {
  * GET  /api/v1/release-keys            -> list (raw embeddable public keys)
  * POST /api/v1/agent-releases/sign     -> hash dir + sign {keyId, version?}
  */
-export function registerReleaseRoutes(app: FastifyInstance, db: Db): void {
+export function registerReleaseRoutes(app: FastifyInstance, db: Db, sealer: Sealer): void {
   const dir = process.env.F0_AGENT_RELEASE_DIR ?? "";
 
   app.post("/api/v1/agent-releases/build", { config: { permission: "releases:write", audit: "release.build" } }, async (request, reply) => {
@@ -66,7 +68,7 @@ export function registerReleaseRoutes(app: FastifyInstance, db: Db): void {
       // OUT overrides the Makefile's default (agent/bin) so binaries land
       // directly in F0_AGENT_RELEASE_DIR.
       await runTool("make", ["-C", agentSourceDir(), "release", `OUT=${dir}`], {
-        env: { ...process.env, VERSION: version },
+        env: { ...process.env, VERSION: version }, // runTool drops the F0_ variables
         timeoutMs: 300_000,
       });
     } catch (err) {
@@ -128,7 +130,7 @@ export function registerReleaseRoutes(app: FastifyInstance, db: Db): void {
     if (!parsed.success) {
       return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
     }
-    const key = generateReleaseKey(db, parsed.data.label);
+    const key = generateReleaseKey(db, sealer, parsed.data.label);
     request.audit.target = { type: "release_key", id: key.id };
     request.audit.detail = { label: key.label };
     app.log.warn(
@@ -167,7 +169,13 @@ export function registerReleaseRoutes(app: FastifyInstance, db: Db): void {
       parsed.data.version ??
       `dev-${new Date().toISOString().slice(0, 10).replaceAll("-", "")}`;
     request.audit.detail = { keyId: parsed.data.keyId, version };
-    const manifest = signReleaseDir(db, parsed.data.keyId, dir, version);
+    let manifest: ReturnType<typeof signReleaseDir>;
+    try {
+      manifest = signReleaseDir(db, sealer, parsed.data.keyId, dir, version);
+    } catch (err) {
+      if (err instanceof SealError) return reply.badRequest(SECRET_UNAVAILABLE);
+      throw err;
+    }
     if (!manifest) {
       return reply.badRequest(
         "unknown keyId, or no f0-deception-agent-* binaries in the release dir",

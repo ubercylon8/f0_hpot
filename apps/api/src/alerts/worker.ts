@@ -5,6 +5,8 @@
 import { and, asc, eq, inArray, isNull, lt, lte, sql } from "drizzle-orm";
 import type { Db } from "../db/index.js";
 import { alertChannels, alertDeliveries, alerts, pipelineState } from "../db/schema.js";
+import { openChannelConfig, SECRET_UNAVAILABLE } from "../sealed-columns.js";
+import { SealError, type Sealer } from "../sealing.js";
 import { blocksQueue, retryDelayMs } from "./backoff.js";
 import { sweepRetention } from "./outbox.js";
 import type { AlertPayload, AlertSender } from "./types.js";
@@ -20,6 +22,8 @@ const MAX_ERROR_LENGTH = 500;
 
 export interface WorkerOpts {
   senders: Record<string, AlertSender>;
+  /** Opens the channel's secret fields for each send. */
+  sealer: Sealer;
   now?: () => number;
   rand?: () => number;
   onResult?: (channelId: string, ok: boolean, error?: string) => void;
@@ -259,12 +263,19 @@ export class DeliveryWorker {
       return true;
     }
 
+    let config: Record<string, unknown>;
     try {
-      await sendWithTimeout(
-        sender,
-        channel.config as Record<string, unknown>,
-        alert.payload as AlertPayload,
-      );
+      config = openChannelConfig(this.opts.sealer, channel.id, channel.config as Record<string, unknown>);
+    } catch (err) {
+      if (!(err instanceof SealError)) throw err;
+      // This channel's attempt fails; the other channels in the tick go on.
+      // Not blocking: the endpoint is not down, and a retry will not help either.
+      this.recordFailure(channel, delivery, SECRET_UNAVAILABLE, false);
+      return true;
+    }
+
+    try {
+      await sendWithTimeout(sender, config, alert.payload as AlertPayload);
     } catch (err) {
       this.recordFailure(channel, delivery, errorMessage(err), blocksQueue(err));
       return true;

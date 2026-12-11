@@ -5,6 +5,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type Database from "better-sqlite3";
 import { createDb, migrate, type Db } from "../db/index.js";
+import { initSealing, type Sealer } from "../sealing.js";
 import type { AlertPayload, AlertSender } from "./types.js";
 import { RenderError, SendError } from "./types.js";
 import { blocksQueue, retryDelayMs } from "./backoff.js";
@@ -18,6 +19,7 @@ const DAY = 24 * HOUR;
 let db: Db;
 let client: Database.Database;
 let clock: number;
+let sealer: Sealer;
 
 interface DeliveryRow {
   id: string;
@@ -119,7 +121,7 @@ function failing(statusCode?: number): AlertSender & { calls: number } {
 }
 
 function makeWorker(senders: Record<string, AlertSender>, extra: Partial<WorkerOpts> = {}): DeliveryWorker {
-  return new DeliveryWorker(db, { senders, now: () => clock, rand: () => 0.5, ...extra });
+  return new DeliveryWorker(db, { senders, sealer, now: () => clock, rand: () => 0.5, ...extra });
 }
 
 beforeEach(() => {
@@ -127,6 +129,8 @@ beforeEach(() => {
   migrate(db);
   client = (db as unknown as { $client: Database.Database }).$client;
   clock = T0;
+  // No master key: channel configs are stored and sent as they are.
+  sealer = initSealing(db, {}, new Date(T0));
 });
 
 afterEach(() => {
