@@ -2,6 +2,7 @@ import type http from "node:http";
 import type net from "node:net";
 import { clientIp } from "./client-ip.js";
 import QRCode from "qrcode";
+import { BoundedCache } from "./bounded-cache.js";
 
 const PIXEL_GIF = Buffer.from(
   "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7",
@@ -75,8 +76,8 @@ interface CachedPage {
  * (cloned page).
  */
 export function artifactResponder(opts: ArtifactResponderOptions) {
-  const configCache = new Map<string, CachedConfig>();
-  const pageCache = new Map<string, CachedPage>();
+  const configCache = new BoundedCache<CachedConfig>();
+  const pageCache = new BoundedCache<CachedPage>();
 
   /** Fetch a stored file from the API and serve it (with a short cache). */
   async function serveApiFile(

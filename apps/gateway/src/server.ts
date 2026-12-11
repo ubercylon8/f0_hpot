@@ -12,6 +12,7 @@ import {
   parseQueueMax,
   type ForwardEntry,
 } from "./forward-queue.js";
+import { closeListeners } from "./shutdown.js";
 import { startBeacon } from "./status-beacon.js";
 import { createRequire } from "node:module";
 import type { GatewayStatusReport } from "@f0/deception-shared";
@@ -60,6 +61,7 @@ async function shutdown(signal: string): Promise<void> {
   }
   statusBeacon.stop();
   forwardQueue.stop();
+  await closeListeners({ http: httpServer, dns: dnsSocket, smtp: smtpServer }, 3_000);
   process.exit(0);
 }
 process.once("SIGTERM", () => void shutdown("SIGTERM"));
@@ -198,7 +200,7 @@ function isOnBaseDomain(host: string): boolean {
 const httpPort = Number(process.env.F0_HTTP_PORT ?? 8080);
 const dnsPort = Number(process.env.F0_DNS_PORT ?? 5353);
 
-startHttpServer({
+const httpServer = startHttpServer({
   port: httpPort,
   baseDomains,
   trustedProxies,
@@ -206,7 +208,7 @@ startHttpServer({
   respond: artifactResponder({ gatewayOrigin, apiBaseUrl, apiInternalSecret, trustedProxies }),
 }).listen(httpPort, () => console.log(`gateway HTTP listening on :${httpPort}`));
 
-startDnsServer({
+const dnsSocket = startDnsServer({
   port: dnsPort,
   host: gatewayIp,
   baseDomains,
@@ -215,7 +217,7 @@ startDnsServer({
 console.log(`gateway DNS listening on udp/:${dnsPort}`);
 
 const smtpPort = Number(process.env.F0_SMTP_PORT ?? 2525);
-startSmtpServer({
+const smtpServer = startSmtpServer({
   port: smtpPort,
   mailDomains: (process.env.F0_MAIL_DOMAINS ?? baseDomains.join(","))
     .split(",")

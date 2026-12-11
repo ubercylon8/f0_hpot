@@ -1,0 +1,30 @@
+/*
+ * Copyright 2026 The f0_hpot Authors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+import type http from "node:http";
+import { EVENT_CAPS } from "@f0/deception-shared";
+
+/** Cut a string to `max` characters; `undefined` stays `undefined`. */
+export function cap(value: string | undefined, max: number): string | undefined {
+  return value === undefined ? undefined : value.slice(0, max);
+}
+
+/**
+ * Request headers as the API's schema wants them: the first 32, one string
+ * each (array values joined with ", "), each cut to 1 024 characters. The
+ * gateway must do this itself: the API refuses an over-cap event outright
+ * and the forward queue treats that refusal as final.
+ */
+export function capHeaders(headers: http.IncomingHttpHeaders): Record<string, string> {
+  const out: Record<string, string> = {};
+  let count = 0;
+  for (const [name, value] of Object.entries(headers)) {
+    if (count >= EVENT_CAPS.headers) break;
+    if (value === undefined) continue;
+    const joined = Array.isArray(value) ? value.join(", ") : value;
+    out[name] = joined.slice(0, EVENT_CAPS.headerValue);
+    count += 1;
+  }
+  return out;
+}
