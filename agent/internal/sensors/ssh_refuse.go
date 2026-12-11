@@ -4,9 +4,11 @@
 package sensors
 
 import (
+	"io"
 	"log"
 	"net"
 	"strconv"
+	"sync"
 	"time"
 
 	glssh "github.com/gliderlabs/ssh"
@@ -27,6 +29,16 @@ const (
 	sshMaxEnvRequests = 16
 	// sshMaxTarget is the most bytes of a refused target reported.
 	sshMaxTarget = 300
+	// sshMaxSessions is how many session channels one connection holds
+	// open at once, as OpenSSH's MaxSessions.
+	sshMaxSessions = 10
+	// sshMaxSessionInput is how much of a session's input waits to be
+	// read; what arrives past it is dropped.
+	sshMaxSessionInput = 64 << 10
+	// sshInternalRequest is the type a request the filter refuses is
+	// passed on to the library under: one it does not know, so it answers
+	// false in turn.
+	sshInternalRequest = "refused"
 )
 
 // sshRefuseChannel refuses a channel the sensor does not serve (a
@@ -53,7 +65,9 @@ func sshRefuseGlobal(ctx glssh.Context, srv *glssh.Server, req *gossh.Request) (
 // or a socket path, or "" when its payload does not parse or kind names
 // none: the destination of a direct-tcpip channel (RFC 4254 section 7.2),
 // the bind address of a tcpip-forward or its cancellation (section 7.1),
-// the socket path of a streamlocal-forward@openssh.com.
+// the socket path of a streamlocal-forward@openssh.com or a
+// direct-streamlocal@openssh.com channel (OpenSSH's PROTOCOL, 2.4 and
+// 2.5: the path, then fields that are not read).
 func sshForwardTarget(kind string, payload []byte) string {
 	switch kind {
 	case "direct-tcpip":
@@ -76,8 +90,11 @@ func sshForwardTarget(kind string, payload []byte) string {
 			return ""
 		}
 		return net.JoinHostPort(p.Addr, strconv.FormatUint(uint64(p.Port), 10))
-	case "streamlocal-forward@openssh.com":
-		var p struct{ Path string }
+	case "streamlocal-forward@openssh.com", "direct-streamlocal@openssh.com":
+		var p struct {
+			Path string
+			Rest []byte `ssh:"rest"`
+		}
 		if gossh.Unmarshal(payload, &p) != nil {
 			return ""
 		}
@@ -87,18 +104,29 @@ func sshForwardTarget(kind string, payload []byte) string {
 }
 
 // sshSessionChannel serves a session as the library does, through a
-// filter on its requests: agent and X11 forwarding are refused and
-// reported there, env requests past sshMaxEnvRequests are refused, and
-// window changes are answered there. The library would accept an agent
-// request, and has no hook for X11.
+// filter on its requests (sshFilterSessionRequests) and with its input
+// bounded (sshBoundedChannel). A connection holds at most sshMaxSessions
+// sessions open; one more is refused, and reported once.
 func sshSessionChannel(srv *glssh.Server, conn *gossh.ServerConn, newChan gossh.NewChannel, ctx glssh.Context) {
+	c := sshConnOf(ctx)
+	if c != nil {
+		if c.sessions.Add(1) > sshMaxSessions {
+			c.sessions.Add(-1)
+			if c.sessionsRefused.CompareAndSwap(false, true) {
+				guardSSH(ctx, func() { sshReportRefusal(ctx, "session", "") })
+			}
+			_ = newChan.Reject(gossh.Prohibited, "open failed")
+			return
+		}
+		defer c.sessions.Add(-1)
+	}
 	guardSSH(ctx, func() {
 		glssh.DefaultSessionHandler(srv, conn, sshFilteredChannel{NewChannel: newChan, ctx: ctx}, ctx)
 	})
 }
 
 // sshFilteredChannel is a session channel request whose Accept hands the
-// library the channel and the filtered requests.
+// library the channel, its input bounded, and the filtered requests.
 type sshFilteredChannel struct {
 	gossh.NewChannel
 	ctx glssh.Context
@@ -111,44 +139,127 @@ func (c sshFilteredChannel) Accept() (gossh.Channel, <-chan *gossh.Request, erro
 	}
 	out := make(chan *gossh.Request)
 	go guardSSH(c.ctx, func() { sshFilterSessionRequests(c.ctx, in, out) })
-	return ch, out, nil
+	return newSSHBoundedChannel(ch, func(fn func()) { guardSSH(c.ctx, fn) }), out, nil
 }
 
-// sshFilterSessionRequests passes the requests of in to out but those it
-// refuses itself, and closes out when in closes or the connection ends.
+// sshFilterSessionRequests passes the requests of in to out, in order,
+// and closes out when in closes or the connection ends.
+//
+//   - Agent and X11 forwarding are reported, and passed on as
+//     sshInternalRequest: the library answers false, after its answers to
+//     the requests before them. (Replies carry no id: answered here, a
+//     refusal could overtake the library's answer to an earlier request,
+//     and OpenSSH sends pty-req and x11-req back to back.) The library
+//     would accept an agent request, and has no hook for X11.
+//   - An env request past sshMaxEnvRequests is passed on the same way.
+//   - A window-change is answered here, true, as OpenSSH answers it, and
+//     not passed on: the library hands a new size to a channel of one that
+//     no handler here reads, and waits, which would stop the session's
+//     requests for good. To keep the order, a no-op request (one that
+//     wants no reply) goes to the library first: once it takes that one,
+//     it has answered every request before it.
 func sshFilterSessionRequests(ctx glssh.Context, in <-chan *gossh.Request, out chan<- *gossh.Request) {
 	defer close(out)
+	pass := func(req *gossh.Request) bool {
+		select {
+		case out <- req:
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
 	envs := 0
 	for req := range in {
 		switch req.Type {
 		case "auth-agent-req@openssh.com":
 			sshReportRefusal(ctx, "agent", "")
-			_ = req.Reply(false, nil)
-			continue
+			req.Type = sshInternalRequest
 		case "x11-req":
 			// The payload holds the client's X11 cookie: not reported.
 			sshReportRefusal(ctx, "x11", "")
-			_ = req.Reply(false, nil)
-			continue
+			req.Type = sshInternalRequest
 		case "env":
 			if envs++; envs > sshMaxEnvRequests {
-				_ = req.Reply(false, nil)
-				continue
+				req.Type = sshInternalRequest
 			}
 		case "window-change":
-			// The library hands each new size to a channel of one that no
-			// handler here reads, and waits: the second would stop the
-			// session's requests, then the connection's, holding its slot
-			// until the sensor stops. Answered as OpenSSH answers it.
+			if !pass(&gossh.Request{Type: sshInternalRequest}) {
+				return
+			}
 			_ = req.Reply(true, nil)
 			continue
 		}
-		select {
-		case out <- req:
-		case <-ctx.Done():
+		if !pass(req) {
 			return
 		}
 	}
+}
+
+// sshBoundedChannel is a session channel whose input is read as it
+// arrives, so the library's buffer for it (up to its 2 MiB window, which
+// it does not let a server change) stays near empty: at most
+// sshMaxSessionInput bytes wait here to be read, and what arrives past
+// that is dropped. Extended input, which nothing reads, is dropped.
+type sshBoundedChannel struct {
+	gossh.Channel
+	mu   sync.Mutex
+	more *sync.Cond
+	buf  []byte
+	err  error // why the input ended
+}
+
+func newSSHBoundedChannel(ch gossh.Channel, guard func(func())) *sshBoundedChannel {
+	b := &sshBoundedChannel{Channel: ch}
+	b.more = sync.NewCond(&b.mu)
+	go guard(b.fill)
+	go guard(func() { _, _ = io.Copy(io.Discard, ch.Stderr()) })
+	return b
+}
+
+// fill reads the channel's input until it ends. If it ends early (a
+// panic in a read), Read answers io.EOF.
+func (b *sshBoundedChannel) fill() {
+	var err error
+	defer func() {
+		if err == nil {
+			err = io.EOF
+		}
+		b.mu.Lock()
+		b.err = err
+		b.more.Broadcast()
+		b.mu.Unlock()
+	}()
+	p := make([]byte, 32<<10)
+	for {
+		var n int
+		n, err = b.Channel.Read(p)
+		if n > 0 {
+			b.mu.Lock()
+			if room := sshMaxSessionInput - len(b.buf); room > 0 {
+				b.buf = append(b.buf, p[:min(n, room)]...)
+				b.more.Broadcast()
+			}
+			b.mu.Unlock()
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+// Read answers the input that is waiting, or waits for some.
+func (b *sshBoundedChannel) Read(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for len(b.buf) == 0 && b.err == nil {
+		b.more.Wait()
+	}
+	if len(b.buf) == 0 {
+		return 0, b.err
+	}
+	n := copy(p, b.buf)
+	b.buf = append(b.buf[:0], b.buf[n:]...)
+	return n, nil
 }
 
 // sshReportRefusal reports one refused request of the connection of ctx,

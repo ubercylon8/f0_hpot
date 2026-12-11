@@ -654,7 +654,7 @@ func FuzzDecoyFiles(f *testing.F) {
 // FuzzSSHForwardTarget reads a forwarding request's payload as each kind
 // that names a target; what is reported of it is short and clean.
 func FuzzSSHForwardTarget(f *testing.F) {
-	kinds := []string{"direct-tcpip", "tcpip-forward", "cancel-tcpip-forward", "streamlocal-forward@openssh.com", "tun@openssh.com"}
+	kinds := []string{"direct-tcpip", "tcpip-forward", "cancel-tcpip-forward", "streamlocal-forward@openssh.com", "direct-streamlocal@openssh.com", "tun@openssh.com"}
 	f.Add(uint8(0), directTCPIPPayload("192.0.2.10", 22))
 	f.Add(uint8(1), []byte{0, 0, 0, 9, '1', '2', '7', '.', '0', '.', '0', '.', '1', 0, 0, 0, 0})
 	f.Add(uint8(3), []byte{0, 0, 0, 4, '/', 't', 'm', 'p'})
