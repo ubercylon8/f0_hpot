@@ -799,3 +799,84 @@ func TestUndeletableFileIsNotResentInALoop(t *testing.T) {
 		t.Fatalf("a Done file that could not be deleted was sent %d times", n)
 	}
 }
+
+// movableClock steps 1µs per call from a base the test can move forward.
+type movableClock struct{ nanos atomic.Int64 }
+
+func (c *movableClock) now() time.Time { return time.Unix(0, c.nanos.Add(int64(time.Microsecond))) }
+
+func writeSpoolFile(t *testing.T, dir string, at time.Time) string {
+	t.Helper()
+	name := spoolName(at)
+	raw, _ := json.Marshal(incident("tok1", name))
+	if err := os.WriteFile(filepath.Join(dir, name), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return name
+}
+
+// A retired agent stops Run but must still age its spool out.
+func TestPruneWithoutRunDropsOnlyExpiredFiles(t *testing.T) {
+	dir := t.TempDir()
+	clock := &movableClock{}
+	start := time.Now()
+	clock.nanos.Store(start.UnixNano())
+	soon := writeSpoolFile(t, dir, start.Add(-MaxAge+time.Hour)) // expires in an hour
+	later := writeSpoolFile(t, dir, start.Add(-MaxAge+3*time.Hour))
+	s := openT(t, dir, WithClock(clock.now))
+	if s.Len() != 2 {
+		t.Fatalf("Len() after Open = %d, want 2", s.Len())
+	}
+
+	clock.nanos.Add(int64(2 * time.Hour))
+	if n := s.Prune(); n != 1 {
+		t.Fatalf("Prune() dropped %d, want 1", n)
+	}
+	if _, err := os.Stat(filepath.Join(dir, soon)); !os.IsNotExist(err) {
+		t.Fatal("file older than MaxAge not pruned")
+	}
+	if _, err := os.Stat(filepath.Join(dir, later)); err != nil {
+		t.Fatal("file younger than MaxAge pruned")
+	}
+	if s.Len() != 1 {
+		t.Fatalf("Len() after Prune = %d, want 1", s.Len())
+	}
+	if n := s.Prune(); n != 0 || s.Len() != 1 {
+		t.Fatalf("second Prune dropped %d, Len() = %d; want 0 and 1", n, s.Len())
+	}
+
+	// The remaining file still counts toward the limits correctly.
+	s.Put(incident("tok1", "fresh"))
+	if s.Len() != 2 || len(spoolFiles(t, dir)) != 2 {
+		t.Fatalf("Len() = %d with %d files on disk, want 2", s.Len(), len(spoolFiles(t, dir)))
+	}
+}
+
+func TestPruneIsSafeAlongsidePut(t *testing.T) {
+	dir := t.TempDir()
+	for i := 0; i < 20; i++ {
+		writeSpoolFile(t, dir, time.Now().Add(-MaxAge+time.Hour).Add(time.Duration(i)*time.Millisecond))
+	}
+	clock := &movableClock{}
+	clock.nanos.Store(time.Now().UnixNano())
+	s := openT(t, dir, WithClock(clock.now))
+	clock.nanos.Add(int64(2 * time.Hour)) // all 20 now expired
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 50; i++ {
+			s.Put(incident("tok1", ""))
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 5; i++ {
+			s.Prune()
+		}
+	}()
+	wg.Wait()
+	if got, onDisk := s.Len(), len(spoolFiles(t, dir)); got != 50 || onDisk != 50 {
+		t.Fatalf("Len() = %d with %d files on disk, want 50 and 50", got, onDisk)
+	}
+}

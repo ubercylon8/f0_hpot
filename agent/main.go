@@ -199,8 +199,8 @@ func runAgent(ctx context.Context, state config.State) {
 			// recoverable; deleting yourself is not.
 			//
 			// The sender stops with the sensors. Spooled triggers stay on
-			// disk: a re-enrolled agent sends them, a retired one lets
-			// them age out.
+			// disk: a re-enrolled agent sends them, a retired one prunes
+			// them hourly below as they pass MaxAge.
 			sensors.StopAll()
 			stopSending()
 			log.Printf("this agent was retired from the console: %v", err)
@@ -208,9 +208,19 @@ func runAgent(ctx context.Context, state config.State) {
 			log.Printf("to put it back to work, re-enroll: %s --server <url> --enroll <token>", self)
 			// Stay alive and idle rather than exiting: the service manager
 			// would only restart us into the same state, and a crash loop
-			// buries the message above.
-			<-ctx.Done()
-			return
+			// buries the message above. While idle, keep ageing the spool
+			// out hourly: it holds captured credentials in clear, and they
+			// must not outlive MaxAge just because the sender stopped.
+			prune := time.NewTicker(time.Hour)
+			defer prune.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-prune.C:
+					sp.Prune()
+				}
+			}
 		default:
 			log.Printf("heartbeat failed, retrying in %s: %v", poll, err)
 		}

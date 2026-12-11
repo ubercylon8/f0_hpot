@@ -555,16 +555,27 @@ func (s *Spool) listPending(skip map[string]struct{}) []string {
 	return names
 }
 
-// remove deletes a spool file and takes it off the counts.
+// remove deletes a spool file and reports whether it is gone.
 func (s *Spool) remove(name string, size int64) bool {
-	if err := os.Remove(filepath.Join(s.dir, name)); err != nil {
-		if !errors.Is(err, fs.ErrNotExist) {
-			log.Printf("spool: remove %s: %v", name, err)
-			return false
-		}
+	_, gone := s.removeFile(name, size)
+	return gone
+}
+
+// removeFile deletes a spool file. Only the call that actually deleted it
+// takes it off the counts, so Prune beside Run (or two Prunes) cannot
+// count one file twice; a file already gone is reported gone, not deleted.
+func (s *Spool) removeFile(name string, size int64) (deleted, gone bool) {
+	err := os.Remove(filepath.Join(s.dir, name))
+	switch {
+	case err == nil:
+		s.forget(size)
+		return true, true
+	case errors.Is(err, fs.ErrNotExist):
+		return false, true
+	default:
+		log.Printf("spool: remove %s: %v", name, err)
+		return false, false
 	}
-	s.forget(size)
-	return true
 }
 
 func (s *Spool) forget(size int64) {
@@ -852,25 +863,38 @@ func (s *Spool) finishOverflow() {
 	s.persistOverflow()
 }
 
-// prune drops files older than MaxAge and lets skipped files be retried.
-func (s *Spool) prune(st *runState) {
-	st.lastPrune = s.now()
-	names := s.listPending(nil)
-	present := make(map[string]struct{}, len(names))
+// Prune deletes spool files older than MaxAge, keeps the counts in step,
+// and returns how many it deleted. Run calls it hourly; call it yourself
+// while Run is stopped (a retired agent) so captured data still ages out.
+// It is safe alongside Put, Run and another Prune.
+func (s *Spool) Prune() int {
 	dropped := 0
 	now := s.now()
-	for _, name := range names {
-		if s.tooOld(name, now) {
-			fi, err := os.Lstat(filepath.Join(s.dir, name))
-			if err == nil && s.remove(name, fi.Size()) {
-				dropped++
-				continue
-			}
+	for _, name := range s.listPending(nil) {
+		if !s.tooOld(name, now) {
+			continue
 		}
-		present[name] = struct{}{}
+		fi, err := os.Lstat(filepath.Join(s.dir, name))
+		if err != nil {
+			continue
+		}
+		if deleted, _ := s.removeFile(name, fi.Size()); deleted {
+			dropped++
+		}
 	}
 	if dropped > 0 {
 		log.Printf("spool: dropped %d trigger(s) older than %s", dropped, MaxAge)
+	}
+	return dropped
+}
+
+// prune is Run's hourly pass: Prune, then let skipped files be retried.
+func (s *Spool) prune(st *runState) {
+	st.lastPrune = s.now()
+	s.Prune()
+	present := map[string]struct{}{}
+	for _, name := range s.listPending(nil) {
+		present[name] = struct{}{}
 	}
 	for name := range st.warned {
 		if _, ok := present[name]; !ok {

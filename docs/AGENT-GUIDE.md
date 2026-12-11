@@ -369,9 +369,9 @@ Deleting `overflow.json` with the rest discards the drop counts, so no
 
 **Retired agents.** When the console answers a heartbeat with 410 the
 sender stops with the sensors and the spool stays on disk. A re-enrolled
-agent sends it. A retired agent that stays idle prunes nothing: files
-older than 7 days are removed the next time the agent starts, or delete
-them by hand as above.
+agent sends it. A retired agent that stays idle keeps pruning hourly, so
+the files, and the credentials in them, are deleted once they pass 7 days;
+to remove them sooner, delete them by hand as above.
 
 ## Signed self-update
 
