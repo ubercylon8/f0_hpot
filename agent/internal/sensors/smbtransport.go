@@ -32,7 +32,7 @@ func (t *smbTransport) readHead() ([]byte, error) {
 	case head[0] == 0x00:
 		// NetBIOS session message: 3-byte big-endian length follows.
 		length := int(head[1])<<16 | int(head[2])<<8 | int(head[3])
-		if length <= 0 || length > 64*1024 {
+		if length <= 0 || length > smbMaxFrame {
 			return nil, errBadFrame
 		}
 		buf := make([]byte, length)
@@ -59,7 +59,7 @@ func (t *smbTransport) readMsg() ([]byte, error) {
 		return nil, err
 	}
 	length := int(head[1])<<16 | int(head[2])<<8 | int(head[3])
-	if length <= 0 || length > 64*1024 {
+	if length <= 0 || length > smbMaxFrame {
 		return nil, errBadFrame
 	}
 	buf := make([]byte, length)
@@ -70,12 +70,22 @@ func (t *smbTransport) readMsg() ([]byte, error) {
 }
 
 // rawReadMessage accumulates bytes until a short silence or EOF, then
-// truncates to the first complete SMB message in the buffer.
+// truncates to the first complete SMB message in the buffer. Without a
+// prefix it first waits, under the deadline the caller set, for the
+// message to begin: the silence that ends a message is not the idle time
+// between two.
 func (t *smbTransport) rawReadMessage(prefix []byte) ([]byte, error) {
 	buf := prefix
-	t.conn.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
 	chunk := make([]byte, 4096)
-	for len(buf) < 64*1024 {
+	if len(buf) == 0 {
+		n, err := t.conn.Read(chunk)
+		if n == 0 && err != nil {
+			return nil, err
+		}
+		buf = append(buf, chunk[:n]...)
+	}
+	t.conn.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+	for len(buf) < smbMaxFrame {
 		n, err := t.conn.Read(chunk)
 		buf = append(buf, chunk[:n]...)
 		if err != nil {

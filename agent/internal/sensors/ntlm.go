@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // Minimal NTLMSSP message handling for credential capture.
@@ -186,10 +187,14 @@ const (
 	avNbDomainName    = 0x0002
 	avDnsComputerName = 0x0003
 	avDnsDomainName   = 0x0004
+	avTimestamp       = 0x0007
 )
 
 func avPair(id uint16, value string) []byte {
-	v := utf16Encode(value)
+	return avPairBytes(id, utf16Encode(value))
+}
+
+func avPairBytes(id uint16, v []byte) []byte {
 	out := le16(nil, int(id))
 	out = le16(out, len(v))
 	return append(out, v...)
@@ -211,18 +216,26 @@ func decodeVersion(b []byte) (major, minor uint8, build uint16, ok bool) {
 
 // buildTargetInfo constructs AV pairs the way real servers do (impacket
 // and other clients parse them eagerly; an empty list trips some parsers).
-// The domain and the computer are separate names: a server whose NetBIOS
-// domain equals its own hostname is a tell.
 //
-// The order is a Windows server's: NetBIOS domain, NetBIOS computer, DNS
-// domain (only when there is one), DNS computer name, EOL.
-func buildTargetInfo(id Identity) []byte {
-	ti := avPair(avNbDomainName, id.NBDomain)
-	ti = append(ti, avPair(avNbComputerName, id.NBComputer)...)
-	if id.DNSDomain != "" {
-		ti = append(ti, avPair(avDnsDomainName, id.DNSDomain)...)
+// The order and the names are a Windows server's: NetBIOS domain, NetBIOS
+// computer, DNS domain, DNS computer name, the time (MsvAvTimestamp), EOL.
+// A domain member names its domain in the two domain fields. A standalone
+// server (a workgroup) has no domain and names itself there: its computer
+// name as the NetBIOS domain and its DNS computer name as the DNS domain.
+//
+// The timestamp is what a current Windows server sends; a client that sees
+// it puts it in its NTLMv2 response and may add a MIC, which the sensor
+// does not need to check.
+func buildTargetInfo(id Identity, now time.Time) []byte {
+	nbDomain, dnsDomain := id.NBDomain, id.DNSDomain
+	if id.NBDomain == "WORKGROUP" {
+		nbDomain, dnsDomain = id.NBComputer, id.DNSHostname
 	}
+	ti := avPair(avNbDomainName, nbDomain)
+	ti = append(ti, avPair(avNbComputerName, id.NBComputer)...)
+	ti = append(ti, avPair(avDnsDomainName, dnsDomain)...)
 	ti = append(ti, avPair(avDnsComputerName, id.DNSHostname)...)
+	ti = append(ti, avPairBytes(avTimestamp, filetime(now))...)
 	ti = append(ti, avPair(avEOL, "")...) // 4-byte EOL: type + zero length
 	return ti
 }
@@ -250,7 +263,7 @@ func BuildChallenge(id Identity) (msg []byte, challenge [8]byte, err error) {
 		flags |= ntlmTargetTypeDomain
 		target = utf16Encode(id.NBDomain)
 	}
-	ti := buildTargetInfo(id)
+	ti := buildTargetInfo(id, time.Now())
 
 	var version []byte
 	if id.Persona.HasVersion {

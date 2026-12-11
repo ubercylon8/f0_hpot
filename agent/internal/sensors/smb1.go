@@ -1,6 +1,7 @@
 package sensors
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/binary"
 	"fmt"
@@ -27,7 +28,12 @@ const (
 // ticks since 1601-01-01, which is 116444736000000000 ticks before the Unix
 // epoch. Both negotiate responses used to ship the same frozen literal.
 func filetimeNow() []byte {
-	ft := uint64(time.Now().UTC().UnixNano()/100) + 116444736000000000
+	return filetime(time.Now())
+}
+
+// filetime renders t as a little-endian FILETIME.
+func filetime(t time.Time) []byte {
+	ft := uint64(t.UTC().UnixNano()/100) + 116444736000000000
 	out := make([]byte, 8)
 	binary.LittleEndian.PutUint64(out, ft)
 	return out
@@ -88,27 +94,53 @@ func selectDialectIndex(req []byte) int {
 	if len(req) < 37 {
 		return 0
 	}
+	dialects := smb1Dialects(req)
+	for i, name := range dialects {
+		// Dialect entries are prefixed with a 0x02 format byte.
+		if name == "\x02NT LM 0.12" {
+			return i
+		}
+	}
+	return len(dialects) - 1 // last offered dialect as fallback
+}
+
+// smb1Dialects returns the dialect strings of an SMB1 NEGOTIATE request,
+// each with its 0x02 format byte, as far as ByteCount and the message go.
+func smb1Dialects(req []byte) []string {
+	if len(req) < 35 {
+		return nil
+	}
 	count := int(binary.LittleEndian.Uint16(req[33:35]))
 	pos := 35
 	end := pos + count
 	if end > len(req) {
 		end = len(req)
 	}
-	cur := 0
+	var out []string
 	for pos < end {
 		start := pos
 		for pos < end && req[pos] != 0 {
 			pos++
 		}
-		name := string(req[start:pos])
+		out = append(out, string(req[start:pos]))
 		pos++ // skip null
-		// Dialect entries are prefixed with a 0x02 format byte.
-		if name == "\x02NT LM 0.12" {
-			return cur
-		}
-		cur++
 	}
-	return cur - 1 // last offered dialect as fallback
+	return out
+}
+
+// smb1OffersSMB2 reports which SMB2 dialect strings an SMB1 NEGOTIATE
+// offers: "SMB 2.???" (wildcard: any SMB2 dialect, as Windows with SMB1
+// enabled sends it) and "SMB 2.002" (as older Samba sends it alone).
+func smb1OffersSMB2(req []byte) (wildcard, v202 bool) {
+	for _, name := range smb1Dialects(req) {
+		switch name {
+		case "\x02SMB 2.???":
+			wildcard = true
+		case "\x02SMB 2.002":
+			v202 = true
+		}
+	}
+	return wildcard, v202
 }
 
 // buildSMB1SessionSetupReply answers a Session Setup AndX with a status
@@ -144,10 +176,13 @@ func buildSMB1SessionSetupReply(req []byte, status uint32, uid uint16, blob []by
 }
 
 // buildSMB1LegacyNegotiateResponse: for clients that did NOT request
-// extended security (flags2 EXTENDED_SECURITY clear). Same 34-byte
-// parameter layout, but capabilities WITHOUT CAP_EXTENDED_SECURITY and
-// the raw 8-byte challenge as Data (clients hash against it directly).
-func buildSMB1LegacyNegotiateResponse(req []byte) ([]byte, [8]byte, error) {
+// extended security (flags2 EXTENDED_SECURITY clear). The NT LM 0.12
+// response (MS-CIFS 2.2.4.52.2): the same 34 parameter bytes as the
+// extended one, capabilities without CAP_EXTENDED_SECURITY, and as data
+// the raw 8-byte challenge (clients hash against it directly), then the
+// server's domain and computer names, in UTF-16 when the client's strings
+// are.
+func buildSMB1LegacyNegotiateResponse(req []byte, id Identity) ([]byte, [8]byte, error) {
 	var challenge [8]byte
 	if _, err := rand.Read(challenge[:]); err != nil {
 		return nil, challenge, err
@@ -157,9 +192,8 @@ func buildSMB1LegacyNegotiateResponse(req []byte) ([]byte, [8]byte, error) {
 	copy(hdr[0:4], "\xffSMB")
 	hdr[4] = smb1CmdNegotiate
 	hdr[9] = req[9]
-	// LONG_NAMES only — no STATUS32/EXT bits in legacy mode
-	flags2 := binary.LittleEndian.Uint16(req[10:12]) &^ 0x8800
-	flags2 |= 0x0400
+	// The client's flags without EXTENDED_SECURITY: this answer has none.
+	flags2 := binary.LittleEndian.Uint16(req[10:12]) &^ 0x0800
 	binary.LittleEndian.PutUint16(hdr[10:12], flags2)
 	copy(hdr[12:32], req[12:32])
 
@@ -167,23 +201,34 @@ func buildSMB1LegacyNegotiateResponse(req []byte) ([]byte, [8]byte, error) {
 	words = append(words, 17) // WordCount
 	w := func(v uint16) { words = append(words, byte(v), byte(v>>8)) }
 	w32 := func(v uint32) { words = append(words, byte(v), byte(v>>8), byte(v>>16), byte(v>>24)) }
-	w(5)                        // DialectIndex: NT LM 0.12
-	words = append(words, 0x03) // SecurityMode
-	words = append(words, 0x00) // Reserved
-	w(50)                       // MaxMpxCount
-	w(1)                        // MaxNumberVCs
-	w32(65535)                  // MaxBufferSize
-	w32(65535)                  // MaxRawSize
-	w32(0)                      // SessionKey
-	w32(0x000002D0)             // Capabilities: NO extended security
+	// There is no Reserved byte after SecurityMode: one used to sit there
+	// and put every later field a byte late.
+	w(uint16(selectDialectIndex(req))) // DialectIndex: NT LM 0.12
+	words = append(words, 0x03)        // SecurityMode: user + encrypted passwords
+	w(50)                              // MaxMpxCount
+	w(1)                               // MaxNumberVCs
+	w32(65535)                         // MaxBufferSize
+	w32(65535)                         // MaxRawSize
+	w32(0)                             // SessionKey
+	// UNICODE|NT_SMBS|STATUS32|LEVEL_II_OPLOCKS|NT_FIND, without extended
+	// security.
+	w32(0x000002D4)
 	// SystemTime, previously a fixed literal shared by every deployment.
 	words = append(words, filetimeNow()...)
 	w(0)                     // ServerTimeZone
 	words = append(words, 8) // ChallengeLength
 
+	data := append([]byte(nil), challenge[:]...)
+	for _, name := range []string{id.NBDomain, id.NBComputer} {
+		if flags2&0x8000 != 0 {
+			data = append(append(data, utf16Encode(name)...), 0, 0)
+		} else {
+			data = append(append(data, name...), 0)
+		}
+	}
 	out := append(hdr, words...)
-	out = append(out, 0x08, 0x00) // ByteCount = 8
-	return append(out, challenge[:]...), challenge, nil
+	out = binary.LittleEndian.AppendUint16(out, uint16(len(data)))
+	return append(out, data...), challenge, nil
 }
 
 // clientRequestedExtendedSecurity: flags2 EXTENDED_SECURITY_NEGOTIATE bit.
@@ -194,55 +239,104 @@ func clientRequestedExtendedSecurity(req []byte) bool {
 	return binary.LittleEndian.Uint16(req[10:12])&0x0800 != 0
 }
 
-// handleSMB1LegacySetup captures credentials from a legacy (non-SPNEGO)
-// Session Setup AndX: ANSI/Unicode password fields + account + domain.
-// Request layout (WordCount 13): AndX(3) MaxBuffer(2) MaxMpx(2) VC(2)
-// SessionKey(4) AnsiPwdLen(2) UniPwdLen(2) Reserved(4) Capabilities(4),
-// ByteCount(2), then data: ansiPwd, uniPwd, account, domain, nativeOS...
-// Field offsets are absolute from the start of the SMB message.
-func handleSMB1LegacySetup(t *smbTransport, buf []byte, challenge [8]byte, uid uint16, tokenID string, id Identity, report Reporter) {
-	if len(buf) < 61 {
-		return
-	}
-	ansiPwdLen := int(binary.LittleEndian.Uint16(buf[47:49]))
-	uniPwdLen := int(binary.LittleEndian.Uint16(buf[49:51]))
-	accountLen := int(binary.LittleEndian.Uint16(buf[51:53]))
+// smb1MaxLegacyName is the most characters kept of a legacy session
+// setup's AccountName or PrimaryDomain.
+const smb1MaxLegacyName = 256
 
-	// Data layout: ansiPwd, uniPwd, account ("DOMAIN\user" or "user"),
-	// nativeOS, lanMan... starting after ByteCount: 32 hdr + 1 wc + wc*2
-	// params + 2 bc. No separate domain-length field in legacy setups.
-	dataStart := 35 + int(buf[32])*2
-	if dataStart+ansiPwdLen+uniPwdLen+accountLen > len(buf) {
-		return
+// smb1LegacyNames reads AccountName and PrimaryDomain from a legacy (not
+// extended-security) Session Setup AndX request (MS-CIFS 2.2.4.53.1). After
+// the 32-byte header: WordCount 13 at 32, AndX 33-36, MaxBufferSize 37,
+// MaxMpxCount 39, VcNumber 41, SessionKey 43, OEMPasswordLen 47,
+// UnicodePasswordLen 49, Reserved 51-54, Capabilities 55, ByteCount 59, and
+// the data from 61: OEMPassword, UnicodePassword, a pad byte when the
+// strings are Unicode (Flags2 0x8000) and the next offset from the start of
+// the header is odd, then AccountName, PrimaryDomain, NativeOS and
+// NativeLanMan, each null-terminated. There is no account length field.
+//
+// ok is false unless WordCount is 13 and both passwords lie inside the
+// message; a name without its terminator runs to the end of the data.
+func smb1LegacyNames(buf []byte) (account, domain string, ok bool) {
+	if len(buf) < 61 || buf[32] != 13 {
+		return "", "", false
 	}
-
+	oemLen := int(binary.LittleEndian.Uint16(buf[47:49]))
+	uniLen := int(binary.LittleEndian.Uint16(buf[49:51]))
+	end := 61 + int(binary.LittleEndian.Uint16(buf[59:61]))
+	if end > len(buf) {
+		end = len(buf)
+	}
+	pos := 61 + oemLen + uniLen
+	if pos > end {
+		return "", "", false
+	}
 	unicode := binary.LittleEndian.Uint16(buf[10:12])&0x8000 != 0
-	decode := func(b []byte) string {
-		if unicode {
-			return utf16ToString(b)
+	if unicode && pos%2 == 1 {
+		pos++
+	}
+	data := buf[min(pos, end):end]
+	account, data = smb1String(data, unicode)
+	domain, _ = smb1String(data, unicode)
+	return account, domain, true
+}
+
+// smb1String reads one null-terminated string from the front of data, OEM
+// or UTF-16LE, and returns it, cut to smb1MaxLegacyName characters, with
+// what follows its terminator.
+func smb1String(data []byte, unicode bool) (string, []byte) {
+	var raw, rest []byte
+	if unicode {
+		i := 0
+		for i+1 < len(data) && (data[i] != 0 || data[i+1] != 0) {
+			i += 2
 		}
-		return string(b)
+		raw = data[:min(i, len(data)&^1)]
+		rest = data[min(i+2, len(data)):]
+	} else {
+		i := bytes.IndexByte(data, 0)
+		if i < 0 {
+			i = len(data)
+		}
+		raw, rest = data[:i], data[min(i+1, len(data)):]
+	}
+	var s string
+	if unicode {
+		s = utf16ToString(raw)
+	} else {
+		s = string(raw)
+	}
+	if r := []rune(s); len(r) > smb1MaxLegacyName {
+		s = string(r[:smb1MaxLegacyName])
+	}
+	return s, rest
+}
+
+// handleSMB1LegacySetup captures credentials from a legacy (non-SPNEGO)
+// Session Setup AndX: the OEM and Unicode password fields carry the LM and
+// NT responses to the negotiate's challenge, and the data names the account
+// and its domain (smb1LegacyNames).
+func handleSMB1LegacySetup(t *smbTransport, buf []byte, challenge [8]byte, uid uint16, tokenID string, id Identity, report Reporter) {
+	account, domain, ok := smb1LegacyNames(buf)
+	if !ok {
+		return
+	}
+	oemLen := int(binary.LittleEndian.Uint16(buf[47:49]))
+	uniLen := int(binary.LittleEndian.Uint16(buf[49:51]))
+	oemPwd := buf[61 : 61+oemLen]
+	uniPwd := buf[61+oemLen : 61+oemLen+uniLen]
+
+	// An account of the form "DOMAIN\user" names its domain only when
+	// PrimaryDomain does not.
+	if domain == "" {
+		if slash := strings.LastIndex(account, "\\"); slash >= 0 {
+			domain = account[:slash]
+			account = account[slash+1:]
+		}
 	}
 
-	pos := dataStart
-	ansiPwd := buf[pos : pos+ansiPwdLen]
-	pos += ansiPwdLen
-	uniPwd := buf[pos : pos+uniPwdLen]
-	pos += uniPwdLen
-	account := strings.TrimRight(decode(buf[pos:pos+accountLen]), "\x00")
-
-	// Account is often "DOMAIN\user".
-	domain := ""
-	if slash := strings.LastIndex(account, "\\"); slash >= 0 {
-		domain = account[:slash]
-		account = account[slash+1:]
-	}
-
-	// The ANSI and Unicode password fields carry the LM and NT responses.
 	line := HashcatLine(&ntlmAuth{
 		Username:     account,
 		Domain:       domain,
-		LmResponse:   ansiPwd,
+		LmResponse:   oemPwd,
 		NtlmResponse: uniPwd,
 		Challenge:    challenge,
 	})
@@ -264,11 +358,23 @@ func handleSMB1LegacySetup(t *smbTransport, buf []byte, challenge [8]byte, uid u
 	_ = t.writeMsg(buildSMB1SessionSetupReply(buf, statusLogonFailure, uid, nil, id))
 }
 
-// handleSMB1 runs the SMB1 state machine after the negotiate frame.
-func handleSMB1(t *smbTransport, firstMsg []byte, tokenID string, id Identity, report Reporter) {
+// handleSMB1 runs the SMB1 state machine after the negotiate frame. A
+// client that also offers SMB2 is answered in SMB2 when a share is
+// configured, so that it reaches the share; otherwise SMB1 captures and
+// refuses.
+func handleSMB1(t *smbTransport, firstMsg []byte, tokenID string, id Identity, cfg smbConfig, report Reporter) {
 	// Negotiate: extended (SPNEGO) vs legacy (raw challenge) by flags2.
 	if len(firstMsg) < 35 || firstMsg[4] != smb1CmdNegotiate {
 		return
+	}
+	if cfg.Share != "" {
+		if wildcard, v202 := smb1OffersSMB2(firstMsg); wildcard || v202 {
+			c := newSMB2Conn(t, tokenID, id, cfg, report)
+			if c.answerSMB1Negotiate(wildcard) {
+				serveSMB2(c, nil)
+			}
+			return
+		}
 	}
 	var challenge [8]byte
 	if clientRequestedExtendedSecurity(firstMsg) {
@@ -276,7 +382,7 @@ func handleSMB1(t *smbTransport, firstMsg []byte, tokenID string, id Identity, r
 			return
 		}
 	} else {
-		resp, chal, err := buildSMB1LegacyNegotiateResponse(firstMsg)
+		resp, chal, err := buildSMB1LegacyNegotiateResponse(firstMsg, id)
 		if err != nil {
 			return
 		}

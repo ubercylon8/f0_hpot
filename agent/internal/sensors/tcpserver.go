@@ -42,6 +42,20 @@ func serveListener(
 	handle func(conn net.Conn, tokenID string, report Reporter),
 	report Reporter,
 ) error {
+	return serveListenerFor(ctx, name, ln, tokenID, connTotal, handle, report)
+}
+
+// serveListenerFor is serveListener with total in place of connTotal: how
+// long one connection may last, however active it is.
+func serveListenerFor(
+	ctx context.Context,
+	name string,
+	ln net.Listener,
+	tokenID string,
+	total time.Duration,
+	handle func(conn net.Conn, tokenID string, report Reporter),
+	report Reporter,
+) error {
 	limited := limitListener(ln, maxSensorConns)
 	defer limited.Close()
 
@@ -60,7 +74,7 @@ func serveListener(
 			}
 			return fmt.Errorf("accept: %w", err)
 		}
-		conn = capConn(conn, time.Now().Add(connTotal))
+		conn = capConn(conn, time.Now().Add(total))
 		go func() {
 			defer conn.Close()
 			guardConn(ctx, name, func() { handle(conn, tokenID, report) })

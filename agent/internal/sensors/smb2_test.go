@@ -6,8 +6,36 @@ package sensors
 import (
 	"bytes"
 	"encoding/binary"
+	"sync"
 	"testing"
 )
+
+// fixSMBIDs makes smbNewID count from 0x0000100000000001 for the test.
+func fixSMBIDs(t *testing.T) {
+	t.Helper()
+	saved := smbNewID
+	var mu sync.Mutex
+	next := uint64(0x0000100000000001)
+	smbNewID = func() uint64 {
+		mu.Lock()
+		defer mu.Unlock()
+		id := next
+		next++
+		return id
+	}
+	t.Cleanup(func() { smbNewID = saved })
+}
+
+// smb2Req is an SMB2 request (MS-SMB2 2.2.1.2): a sync header asking for
+// one credit, then body.
+func smb2Req(command uint16, messageID, sessionID uint64, treeID uint32, body []byte) []byte {
+	h := smb2Header(command)
+	binary.LittleEndian.PutUint16(h[14:16], 1) // CreditRequest
+	binary.LittleEndian.PutUint64(h[24:32], messageID)
+	binary.LittleEndian.PutUint32(h[36:40], treeID)
+	binary.LittleEndian.PutUint64(h[40:48], sessionID)
+	return append(h, body...)
+}
 
 // smb2Header is a 64-byte SMB2 sync header (MS-SMB2 2.2.1.2) for a
 // client request: ProtocolId, StructureSize 64, then Command at 12.
@@ -114,7 +142,7 @@ func TestSMB2SessionSetupFromAConformantClientGetsAChallenge(t *testing.T) {
 		netbiosFrame(smb2SessionSetupRequest(ntlmNegotiateMessage()))...)
 	conn := newScriptConn(script)
 	var log triggerLog
-	handleSMBConn(conn, "tok", id, log.report)
+	handleSMBConn(conn, "tok", id, smbConfig{}, log.report)
 
 	challenge := append(append([]byte(nil), ntlmMagic...), 0x02, 0x00, 0x00, 0x00)
 	if !bytes.Contains(conn.Written(), challenge) {

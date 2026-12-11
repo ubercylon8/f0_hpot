@@ -151,7 +151,7 @@ func TestSMB1ChallengeReplyCarriesTheWholeSPNEGOToken(t *testing.T) {
 	ext := smb1NegotiateRequest(smb1Flags2Unicode | smb1Flags2Status32 | smb1Flags2ExtSecurity | smb1Flags2LongNames)
 	setup := smb1SessionSetupExtended(spnegoNegTokenInit(ntlmNegotiateMessage()))
 	conn := newScriptConn(concat(netbiosFrame(ext), netbiosFrame(setup)))
-	handleSMBConn(conn, "tok", id, discardTriggers)
+	handleSMBConn(conn, "tok", id, smbConfig{}, discardTriggers)
 
 	out := conn.Written()
 	var frames [][]byte
@@ -216,5 +216,22 @@ func TestDERTLVRefusesContentOver0xffff(t *testing.T) {
 	enc := derTLV(0x04, make([]byte, 0xffff))
 	if _, content, rest, ok := derRead(enc); !ok || len(content) != 0xffff || len(rest) != 0 {
 		t.Fatalf("0xffff bytes did not round-trip: ok=%v, %d content, %d rest", ok, len(content), len(rest))
+	}
+}
+
+// A token whose content does not fit derTLV is nil, not a wrapper around
+// nothing: a field that failed must not become an empty element.
+func TestSPNEGOTokensAreNilWhenAFieldIs(t *testing.T) {
+	if got := negTokenResp(negStateField(negStateAcceptIncomplete), nil); got != nil {
+		t.Errorf("negTokenResp with a nil field = % x", got)
+	}
+	for _, n := range []int{0x10000, 0xfff0} {
+		if got := spnegoChallenge(make([]byte, n)); got != nil {
+			t.Errorf("spnegoChallenge of %d bytes = %d bytes, want nil", n, len(got))
+		}
+	}
+	msg := append(append([]byte(nil), ntlmMagic...), make([]byte, 0x1000)...)
+	if got := findNTLMBlob(spnegoChallenge(msg)); !bytes.Equal(got, msg) {
+		t.Error("a 4 KiB challenge did not round-trip")
 	}
 }

@@ -286,10 +286,29 @@ func FuzzSMBFraming(f *testing.F) {
 	f.Add(concat(setup, negotiate))
 	f.Add(concat(netbiosFrame(negotiate), netbiosFrame(setup)))
 	f.Add(smb1NegotiateRequest(smb1Flags2ExtSecurity | smb1Flags2LongNames))
+	f.Add(chain(smb2Req(0x0005, 10, 7, 3, make([]byte, 57)), smb2Req(0x0008, 11, 7, 3, make([]byte, 49))))
 
 	f.Fuzz(func(t *testing.T, data []byte) {
 		runToCompletion(t, func() {
 			_, _ = truncateToFirstMessage(data)
+
+			// A frame splits into at most smb2MaxCompound commands of 64
+			// bytes or more, each a piece of the frame in order.
+			if reqs, ok := parseSMB2Frame(data); ok {
+				if len(reqs) == 0 || len(reqs) > smb2MaxCompound {
+					t.Fatalf("%d commands", len(reqs))
+				}
+				total := 0
+				for _, r := range reqs {
+					if len(r.Msg) < 64 {
+						t.Fatalf("a %d-byte command", len(r.Msg))
+					}
+					total += len(r.Msg)
+				}
+				if total > len(data) {
+					t.Fatalf("%d bytes of commands from a %d-byte frame", total, len(data))
+				}
+			}
 
 			tr := newSMBTransport(newScriptConn(data))
 			if _, err := tr.readHead(); err != nil {
@@ -317,12 +336,31 @@ func FuzzSMB1Conn(f *testing.F) {
 		netbiosFrame(smb1SessionSetupExtended(spnegoNegTokenResp(ntlmv2Authenticate()))),
 	))
 	f.Add(concat(netbiosFrame(legacy), netbiosFrame(smb1SessionSetupLegacy())))
+	f.Add(concat(netbiosFrame(smb1NegotiateRequest(smb1Flags2LongNames|smb1Flags2Unicode)),
+		netbiosFrame(smb1LegacySetup(smb1Flags2LongNames|smb1Flags2Unicode, 13,
+			make([]byte, 24), make([]byte, 24), "alice", "WORKGROUP", "Unix", "Samba"))))
 	f.Add(ext) // direct TCP
+	if fixture, err := os.ReadFile(smb1FixtureLegacySetup); err == nil {
+		f.Add(concat(netbiosFrame(smb1NegotiateRequest(smb1Flags2LongNames|smb1Flags2Unicode)), netbiosFrame(fixture)))
+	} else {
+		f.Fatal(err)
+	}
+	// An SMB1 negotiate that offers SMB2, answered in SMB2 when a share is
+	// configured, then the SMB2 session.
+	f.Add(concat(
+		netbiosFrame(smb1NegotiateDialects("NT LM 0.12", "SMB 2.002", "SMB 2.???")),
+		netbiosFrame(smb2NegotiateReq(1, 0x0202, 0x0210)),
+		netbiosFrame(smb2SessionSetupReq(2, 0, spnegoNegTokenInit(ntlmNegotiateMessage())))))
+	f.Add(concat(
+		netbiosFrame(smb1NegotiateDialects("NT LM 0.12", "SMB 2.002")),
+		netbiosFrame(smb2SessionSetupReq(1, 0, spnegoNegTokenInit(ntlmNegotiateMessage())))))
 
 	id := Resolve(map[string]interface{}{"agent_hostname": "fuzzhost"}, "smb")
+	share := smbConfig{Share: "Finance", FS: ParseDecoyFiles(nil)}
 	f.Fuzz(func(t *testing.T, data []byte) {
 		runToCompletion(t, func() {
-			handleSMBConn(newScriptConn(data), "tok", id, discardTriggers)
+			handleSMBConn(newScriptConn(data), "tok", id, smbConfig{}, discardTriggers)
+			handleSMBConn(newScriptConn(data), "tok", id, share, discardTriggers)
 		})
 	})
 }
@@ -337,11 +375,23 @@ func FuzzSMB2Conn(f *testing.F) {
 		netbiosFrame(smb2SessionSetupRequest(spnegoNegTokenInit(ntlmNegotiateMessage()))),
 		netbiosFrame(smb2SessionSetupRequest(spnegoNegTokenResp(ntlmv2Authenticate())))))
 	f.Add(negotiate) // direct TCP
+	// The guest session, then a command it does not serve yet, and the
+	// same as one compound frame.
+	session := concat(
+		netbiosFrame(smb2NegotiateReq(0, 0x0202, 0x0210)),
+		netbiosFrame(smb2SessionSetupReq(1, 0, spnegoNegTokenInit(ntlmNegotiateMessage()))),
+		netbiosFrame(smb2SessionSetupReq(2, 0x0000100000000001, spnegoNegTokenResp(ntlmv2Authenticate()))))
+	f.Add(concat(session, netbiosFrame(smb2Req(0x0003, 3, 0x0000100000000001, 0, make([]byte, 8)))))
+	f.Add(concat(session, netbiosFrame(chain(
+		smb2Req(0x0005, 3, 0x0000100000000001, 1, make([]byte, 57)),
+		smb2Req(0x0008, 4, 0x0000100000000001, 1, make([]byte, 49))))))
 
 	id := Resolve(map[string]interface{}{"agent_hostname": "fuzzhost"}, "smb")
+	share := smbConfig{Share: "Finance", FS: ParseDecoyFiles(nil)}
 	f.Fuzz(func(t *testing.T, data []byte) {
 		runToCompletion(t, func() {
-			handleSMBConn(newScriptConn(data), "tok", id, discardTriggers)
+			handleSMBConn(newScriptConn(data), "tok", id, smbConfig{}, discardTriggers)
+			handleSMBConn(newScriptConn(data), "tok", id, share, discardTriggers)
 		})
 	})
 }

@@ -29,9 +29,24 @@ func spnegoServerInit() []byte {
 	return derTLV(0x60, concatBytes(spnegoOID, init))
 }
 
-// negTokenResp renders a1 { 30 { fields } }.
+// negTokenResp renders a1 { 30 { fields } }. It is nil when a field is nil
+// (one that did not fit derTLV) or the fields together do not fit: a token
+// that silently dropped its content would still look well formed.
 func negTokenResp(fields ...[]byte) []byte {
-	return derTLV(0xa1, derTLV(0x30, concatBytes(fields...)))
+	for _, f := range fields {
+		if f == nil {
+			return nil
+		}
+	}
+	return derWrap(0xa1, derTLV(0x30, concatBytes(fields...)))
+}
+
+// derWrap is derTLV over an element that may have failed: nil stays nil.
+func derWrap(tag byte, inner []byte) []byte {
+	if inner == nil {
+		return nil
+	}
+	return derTLV(tag, inner)
 }
 
 func negStateField(state byte) []byte {
@@ -45,12 +60,12 @@ func spnegoSelectNTLM() []byte {
 }
 
 // spnegoChallenge is spnegoSelectNTLM carrying the NTLM CHALLENGE as its
-// responseToken.
+// responseToken, or nil when the message is too long for one.
 func spnegoChallenge(ntlm []byte) []byte {
 	return negTokenResp(
 		negStateField(negStateAcceptIncomplete),
 		derTLV(0xa1, ntlmOID),
-		derTLV(0xa2, derTLV(0x04, ntlm)),
+		derWrap(0xa2, derTLV(0x04, ntlm)),
 	)
 }
 

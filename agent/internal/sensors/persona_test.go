@@ -165,7 +165,7 @@ func TestNegotiateResponsesCarryANonZeroServerGUID(t *testing.T) {
 		t.Fatal("resolved identity has a zero GUID")
 	}
 
-	smb2 := buildSMB2NegotiateResponse(id)
+	smb2 := smb2Response(smb2Request{}, smb2Result{Body: smb2NegotiateBody(id, 0x0210)}, 0)
 	// MS-SMB2 2.2.4: ServerGuid occupies body bytes 8..24, and the body
 	// begins after the 64-byte header.
 	if got := smb2[64+8 : 64+24]; bytes.Equal(got, make([]byte, 16)) {
@@ -189,7 +189,7 @@ func TestNegotiateResponsesCarryANonZeroServerGUID(t *testing.T) {
 // that fingerprint.
 func TestNegotiateResponseSystemTimeIsPlausible(t *testing.T) {
 	id := Resolve(map[string]interface{}{"agent_id": "agt_test", "agent_hostname": "h"}, "smb")
-	smb2 := buildSMB2NegotiateResponse(id)
+	smb2 := smb2Response(smb2Request{}, smb2Result{Body: smb2NegotiateBody(id, 0x0210)}, 0)
 	// MS-SMB2 2.2.4: SystemTime occupies body bytes 40..48, and the body
 	// begins after the 64-byte header.
 	ticks := binary.LittleEndian.Uint64(smb2[64+40 : 64+48])
@@ -270,7 +270,7 @@ func TestResolveCapsTheNamesItDerives(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(spnegoChallenge(msg)) == 0 {
+		if !bytes.Equal(findNTLMBlob(spnegoChallenge(msg)), msg) {
 			t.Error("the challenge did not fit a SPNEGO token")
 		}
 	}

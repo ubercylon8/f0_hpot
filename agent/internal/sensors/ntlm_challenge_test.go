@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The server challenge is issued with the CHALLENGE message and must be
@@ -161,17 +162,19 @@ func TestSMB1LegacyLineIsMode5500(t *testing.T) {
 	legacy := smb1NegotiateRequest(smb1Flags2LongNames)
 	conn := newScriptConn(concat(netbiosFrame(legacy), netbiosFrame(smb1SessionSetupLegacy())))
 	var triggers triggerLog
-	handleSMBConn(conn, "tok", Resolve(map[string]interface{}{"agent_hostname": "h"}, "smb"), triggers.report)
+	handleSMBConn(conn, "tok", Resolve(map[string]interface{}{"agent_hostname": "h"}, "smb"), smbConfig{}, triggers.report)
 
 	out := conn.Written()
 	if len(out) < 4 {
 		t.Fatal("no negotiate response")
 	}
 	n := int(out[1])<<16 | int(out[2])<<8 | int(out[3])
-	if 4+n > len(out) || n < 8 {
+	if 4+n > len(out) || n < 77 {
 		t.Fatalf("negotiate response frame of %d bytes", n)
 	}
-	chal := out[4+n-8 : 4+n] // the raw challenge ends the legacy negotiate response
+	// The raw challenge begins the data, after 32 header bytes, WordCount,
+	// 34 parameter bytes and ByteCount.
+	chal := out[4+69 : 4+77]
 
 	var line string
 	for _, tr := range triggers.all() {
@@ -351,7 +354,8 @@ func TestChallengePayloadOffsetsFollowTheVersionBlock(t *testing.T) {
 			if got := utf16ToString(msg[tnOff : tnOff+tnLen]); got != id.NBDomain {
 				t.Errorf("TargetName offset points at %q, want the NetBIOS domain %q", got, id.NBDomain)
 			}
-			if !bytes.Equal(msg[tiOff:tiOff+tiLen], buildTargetInfo(id)) {
+			ti := msg[tiOff : tiOff+tiLen]
+			if !bytes.Equal(ti, buildTargetInfo(id, targetInfoTime(t, ti))) {
 				t.Error("TargetInfo offset does not point at the AV pair list")
 			}
 			if p.HasVersion && !bytes.Equal(msg[48:56], encodeVersion(p.VerMajor, p.VerMinor, p.VerBuild)) {
@@ -380,9 +384,9 @@ func TestChallengePreservesTheDeliberatelyWeakFlags(t *testing.T) {
 }
 
 func TestTargetInfoNamesDifferForDomainAndComputer(t *testing.T) {
-	id := Resolve(map[string]interface{}{"agent_hostname": "fs-win-02"}, "smb")
-	ti := buildTargetInfo(id)
-	if !bytes.Contains(ti, utf16Encode("WORKGROUP")) {
+	id := Resolve(map[string]interface{}{"agent_hostname": "fs-win-02", "domain": "CORP"}, "smb")
+	ti := buildTargetInfo(id, time.Now())
+	if !bytes.Contains(ti, utf16Encode("CORP")) {
 		t.Error("target info is missing the NetBIOS domain")
 	}
 	if !bytes.Contains(ti, utf16Encode("FS-WIN-02")) {
@@ -390,10 +394,12 @@ func TestTargetInfoNamesDifferForDomainAndComputer(t *testing.T) {
 	}
 }
 
-// avPairs decodes a TargetInfo list into its ids, in order, and values.
-func avPairs(t *testing.T, ti []byte) (ids []uint16, values map[uint16]string) {
+// avPairs decodes a TargetInfo list into its ids, in order, and values: as
+// UTF-16 text in values, as they are in raw.
+func avPairs(t *testing.T, ti []byte) (ids []uint16, values map[uint16]string, raw map[uint16][]byte) {
 	t.Helper()
 	values = map[uint16]string{}
+	raw = map[uint16][]byte{}
 	for len(ti) >= 4 {
 		id := binary.LittleEndian.Uint16(ti[0:2])
 		n := int(binary.LittleEndian.Uint16(ti[2:4]))
@@ -402,6 +408,7 @@ func avPairs(t *testing.T, ti []byte) (ids []uint16, values map[uint16]string) {
 		}
 		ids = append(ids, id)
 		values[id] = utf16ToString(ti[4 : 4+n])
+		raw[id] = ti[4 : 4+n]
 		ti = ti[4+n:]
 		if id == avEOL {
 			break
@@ -410,7 +417,19 @@ func avPairs(t *testing.T, ti []byte) (ids []uint16, values map[uint16]string) {
 	if len(ti) != 0 {
 		t.Fatalf("%d bytes after the EOL pair", len(ti))
 	}
-	return ids, values
+	return ids, values, raw
+}
+
+// targetInfoTime is the MsvAvTimestamp of a TargetInfo list.
+func targetInfoTime(t *testing.T, ti []byte) time.Time {
+	t.Helper()
+	_, _, raw := avPairs(t, ti)
+	ts, ok := raw[avTimestamp]
+	if !ok || len(ts) != 8 {
+		t.Fatalf("no 8-byte timestamp pair: % x", ts)
+	}
+	const filetimeUnixOffsetTicks = 116444736000000000
+	return time.Unix(0, int64(binary.LittleEndian.Uint64(ts)-filetimeUnixOffsetTicks)*100)
 }
 
 func challengeTargetInfo(t *testing.T, id Identity) []byte {
@@ -430,38 +449,49 @@ func challengeTargetInfo(t *testing.T, id Identity) []byte {
 // The ids were wrong (MS-NLMP 2.2.2.1): the NetBIOS domain went out as 1,
 // which is the computer name, the computer as 3, the DNS computer name, and
 // the DNS host name as 6, which is MsvAvFlags and holds four bytes.
+//
+// A machine in a workgroup answers as a standalone Windows server does: its
+// own computer name as the NetBIOS domain and its DNS computer name as the
+// DNS domain. Every list carries the current time (pair 7) before the end.
 func TestTargetInfoSendsTheRightAVPairIDs(t *testing.T) {
+	wantIDs := []uint16{avNbDomainName, avNbComputerName, avDnsDomainName, avDnsComputerName, avTimestamp, avEOL}
 	for _, c := range []struct {
 		name    string
 		cfg     map[string]interface{}
-		wantIDs []uint16
+		nbDom   string
+		dnsDom  string
+		dnsHost string
 	}{
 		{"domain", map[string]interface{}{"agent_hostname": "fs-win-02", "domain": "CORP"},
-			[]uint16{avNbDomainName, avNbComputerName, avDnsDomainName, avDnsComputerName, avEOL}},
+			"CORP", "corp.local", "fs-win-02.corp.local"},
 		{"workgroup", map[string]interface{}{"agent_hostname": "fs-win-02"},
-			[]uint16{avNbDomainName, avNbComputerName, avDnsComputerName, avEOL}},
+			"FS-WIN-02", "fs-win-02", "fs-win-02"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			id := Resolve(c.cfg, "smb")
-			ids, values := avPairs(t, challengeTargetInfo(t, id))
-			if !equalIDs(ids, c.wantIDs) {
-				t.Fatalf("ids %v, want %v", ids, c.wantIDs)
+			ti := challengeTargetInfo(t, id)
+			ids, values, raw := avPairs(t, ti)
+			if !equalIDs(ids, wantIDs) {
+				t.Fatalf("ids %v, want %v", ids, wantIDs)
 			}
 			want := map[uint16]string{
-				avNbDomainName: id.NBDomain, avNbComputerName: id.NBComputer,
-				avDnsComputerName: id.DNSHostname, avEOL: "",
-			}
-			if id.DNSDomain != "" {
-				want[avDnsDomainName] = id.DNSDomain
+				avNbDomainName: c.nbDom, avNbComputerName: "FS-WIN-02",
+				avDnsDomainName: c.dnsDom, avDnsComputerName: c.dnsHost, avEOL: "",
 			}
 			for k, v := range want {
 				if values[k] != v {
 					t.Errorf("AV pair %d = %q, want %q", k, values[k], v)
 				}
 			}
+			if len(raw[avTimestamp]) != 8 {
+				t.Fatalf("timestamp of %d bytes", len(raw[avTimestamp]))
+			}
+			if d := time.Since(targetInfoTime(t, ti)); d < -time.Minute || d > time.Minute {
+				t.Errorf("timestamp %s from now", d)
+			}
 		})
 	}
-	if avNbComputerName != 1 || avNbDomainName != 2 || avDnsComputerName != 3 || avDnsDomainName != 4 {
+	if avNbComputerName != 1 || avNbDomainName != 2 || avDnsComputerName != 3 || avDnsDomainName != 4 || avTimestamp != 7 {
 		t.Fatal("the AV pair id constants do not follow MS-NLMP")
 	}
 }
@@ -565,7 +595,7 @@ func TestAnonymousAuthenticateIsReportedWithoutAHashcatField(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			var triggers triggerLog
-			handleSMBConn(newScriptConn(input), "tok", id, triggers.report)
+			handleSMBConn(newScriptConn(input), "tok", id, smbConfig{}, triggers.report)
 			var found bool
 			for _, tr := range triggers.all() {
 				if tr.Detail["event"] != "ntlm_credentials" {
