@@ -82,7 +82,7 @@ export function registerCodeSignRoutes(app: FastifyInstance, db: Db, sealer: Sea
 
   app.post("/api/v1/agent-releases/codesign", { config: { permission: "releases:write", audit: "release.codesign" } }, async (request, reply) => {
     const parsed = z
-      .object({ certId: z.string().min(1) })
+      .object({ certId: z.string().min(1).max(64) })
       .safeParse(request.body);
     if (!parsed.success) {
       return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));

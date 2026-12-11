@@ -155,7 +155,7 @@ export function registerReleaseRoutes(app: FastifyInstance, db: Db, sealer: Seal
   app.post("/api/v1/agent-releases/sign", { config: { permission: "releases:write", audit: "release.sign" } }, async (request, reply) => {
     const parsed = z
       .object({
-        keyId: z.string().min(1),
+        keyId: z.string().min(1).max(64),
         version: z.string().min(1).max(100).optional(),
       })
       .safeParse(request.body);

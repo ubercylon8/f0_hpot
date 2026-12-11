@@ -95,10 +95,25 @@ export function recordAudit(db: DbOrTx, e: AuditEvent, now: Date): void {
       role: e.actor.role,
       action: e.action,
       targetType: e.target?.type ?? null,
+/** The most bytes a row's detail may take as JSON. */
+export const AUDIT_DETAIL_MAX_BYTES = 4096;
+
+/**
+ * The detail as it is stored: itself, or, when its JSON is over
+ * AUDIT_DETAIL_MAX_BYTES, `{ truncated: true, bytes }` in its place. Every
+ * row goes through here, so no caller can grow the log with what it copies
+ * into a detail.
+ */
+function boundedDetail(detail: Record<string, unknown> | undefined): Record<string, unknown> | null {
+  if (detail === undefined) return null;
+  const bytes = Buffer.byteLength(JSON.stringify(detail), "utf8");
+  return bytes > AUDIT_DETAIL_MAX_BYTES ? { truncated: true, bytes } : detail;
+}
+
       targetId: e.target?.id ?? null,
       sourceIp: e.sourceIp ?? null,
       outcome: e.outcome,
-      detail: e.detail ?? null,
+      detail: boundedDetail(e.detail),
     })
     .run();
 }

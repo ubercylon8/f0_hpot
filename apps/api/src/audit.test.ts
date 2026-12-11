@@ -4,15 +4,17 @@
  */
 import { randomBytes } from "node:crypto";
 import net from "node:net";
+import { tmpdir } from "node:os";
 import { afterEach, describe, expect, it } from "vitest";
 import { desc, eq, sql } from "drizzle-orm";
 import type { FastifyInstance, FastifyRequest, LightMyRequestResponse } from "fastify";
 import { auditPageSchema } from "@f0/deception-shared";
+import { AUDIT_DETAIL_MAX_BYTES, recordAudit, SYSTEM_ACTOR } from "./audit.js";
 import { alertChannels, auditLog } from "./db/schema.js";
 import { buildServer } from "./server.js";
 import { bearer, makeKey } from "./test-helpers.js";
 
-const ENV = ["F0_ADMIN_TOKEN", "F0_INTERNAL_SECRET", "F0_OPEN_MODE"] as const;
+const ENV = ["F0_ADMIN_TOKEN", "F0_INTERNAL_SECRET", "F0_OPEN_MODE", "F0_AGENT_RELEASE_DIR"] as const;
 const saved: Record<string, string | undefined> = {};
 for (const v of ENV) saved[v] = process.env[v];
 
@@ -319,6 +321,50 @@ describe("what is recorded", () => {
     expect((await post("/api/v1/tokens", { type: "web_bug" }, bearer(viewer.key))).statusCode).toBe(403);
     expect((await get("/api/v1/tokens", bearer(expired.key))).statusCode).toBeGreaterThanOrEqual(400);
     expect((await post("/api/v1/auth/login", { key: "f0k_wrong" })).statusCode).toBeGreaterThanOrEqual(400);
+  });
+});
+
+describe("a row's detail is bounded", () => {
+  const write = (db: Parameters<typeof recordAudit>[0], detail: Record<string, unknown>) =>
+    recordAudit(db, { actor: SYSTEM_ACTOR, action: "system.retention", outcome: "ok", detail }, new Date(T0));
+
+  it("a detail over 4 KiB is replaced by its size", async () => {
+    const { db, rows } = await setup();
+    expect(AUDIT_DETAIL_MAX_BYTES).toBe(4096);
+    // {"note":"…"} is 11 bytes around the text.
+    const atCap = { note: "x".repeat(AUDIT_DETAIL_MAX_BYTES - 11) };
+    write(db, atCap);
+    expect(rows()[0]?.detail).toEqual(atCap);
+    write(db, { note: "x".repeat(AUDIT_DETAIL_MAX_BYTES - 10) });
+    expect(rows()[0]?.detail).toEqual({ truncated: true, bytes: AUDIT_DETAIL_MAX_BYTES + 1 });
+    // Counted in bytes, not characters.
+    write(db, { note: "é".repeat(AUDIT_DETAIL_MAX_BYTES / 2) });
+    expect(rows()[0]?.detail).toEqual({ truncated: true, bytes: AUDIT_DETAIL_MAX_BYTES + 11 });
+  });
+
+  it("an over-long keyId or certId is refused and leaves no large row", async () => {
+    // An existing release directory, so the routes get as far as the id.
+    process.env.F0_AGENT_RELEASE_DIR = tmpdir();
+    const { db, post, rows } = await setup();
+    const admin = bearer(ADMIN);
+    for (const [url, body] of [
+      ["/api/v1/agent-releases/sign", { keyId: "k".repeat(65) }],
+      ["/api/v1/agent-releases/sign", { keyId: "k".repeat(1_000_000) }],
+      ["/api/v1/agent-releases/codesign", { certId: "c".repeat(65) }],
+      ["/api/v1/agent-releases/codesign", { certId: "c".repeat(1_000_000) }],
+    ] as const) {
+      const res = await post(url, body, admin);
+      expect(res.statusCode, url).toBe(400);
+      expect(res.body.length, url).toBeLessThan(1024);
+    }
+    await sleep(20);
+    const stored = db.all<{ n: number }>(sql`SELECT max(length(detail)) AS n FROM audit_log`);
+    expect(stored[0]?.n).toBeLessThan(200);
+    expect(rows().filter((r) => r.action === "release.sign")).toHaveLength(2);
+    // An id of the longest length allowed reaches the lookup.
+    const ok = await post("/api/v1/agent-releases/sign", { keyId: "k".repeat(64) }, admin);
+    expect(ok.statusCode).toBe(400);
+    expect(ok.body).not.toMatch(/Too big/);
   });
 });
 
