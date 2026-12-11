@@ -40,6 +40,13 @@ export const MAX_CONFIG_URL_CHARS = 2048;
 /** An operator-given URL (channel `url`, clone `target_url`). */
 export const configUrlSchema = z.string().max(MAX_CONFIG_URL_CHARS).url();
 
+/**
+ * The `error` of the 400 that PATCH /api/v1/alert-channels/:id answers when
+ * an edit would keep a stored secret while changing where the channel sends
+ * (or how a webhook presents its secret): the secret must be entered again.
+ */
+export const CHANNEL_SECRET_REQUIRED = "secret_required";
+
 export const alertChannelFilterSchema = z
   .object({
     minSeverity: incidentSeveritySchema.optional(),

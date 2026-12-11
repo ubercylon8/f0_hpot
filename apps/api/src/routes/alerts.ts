@@ -19,6 +19,7 @@ import { channelHealth } from "./pipeline.js";
 import {
   alertChannelFilterSchema,
   alertChannelKindSchema,
+  CHANNEL_SECRET_REQUIRED,
   configUrlSchema,
   webhookSigningSchema,
   type WebhookSigning,
@@ -95,6 +96,52 @@ function signingOf(config: Record<string, unknown>): WebhookSigning {
   return config["signing"] === "hmac" ? "hmac" : "legacy";
 }
 
+const SECRET_REQUIRED_MESSAGE =
+  "re-enter the secret when changing where the channel sends, or when switching a webhook to legacy signing";
+
+const DEFAULT_PORT: Record<string, number> = { email: 587, syslog: 514 };
+
+/**
+ * Where a channel of `kind` sends, as one comparable string: the origin and
+ * path of a `url` (so the same URL written another way is the same place,
+ * and a query string is not part of it), or the host and port of an email
+ * or syslog channel. Null when it cannot be told (a url that does not parse
+ * or did not open).
+ */
+function destinationOf(kind: string, config: Record<string, unknown>): string | null {
+  if (kind === "email" || kind === "syslog") {
+    const host = config[kind === "email" ? "smtp_host" : "host"];
+    const port = config[kind === "email" ? "smtp_port" : "port"] ?? DEFAULT_PORT[kind];
+    return typeof host === "string" && typeof port === "number" ? `${host.trim().toLowerCase()}:${port}` : null;
+  }
+  const url = config["url"];
+  if (typeof url !== "string") return null;
+  try {
+    const parsed = new URL(url);
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return null;
+  }
+}
+
+/** Whether a stored config field holds a secret (not absent, not blank). */
+const holdsSecret = (value: unknown): boolean => typeof value === "string" && value !== "";
+
+/**
+ * A channel `url` as a principal without `channels:write` reads it: the
+ * origin followed by `/…`. The path, query, fragment and any user name or
+ * password are left out, because for an incoming-webhook URL they are the
+ * credential. A value that does not parse is shown as `…` alone.
+ */
+function originOnly(url: string): string {
+  try {
+    const { origin } = new URL(url);
+    return origin === "null" ? "…" : `${origin}/…`;
+  } catch {
+    return "…";
+  }
+}
+
 /** Secrets are write-only and shown as the mask; a sealed url is shown (the caller opens it). */
 function maskSecrets(config: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(
@@ -116,11 +163,16 @@ export function registerAlertRoutes(
     // Secrets are write-only: the console never needs them back. Sealed
     // fields are opened one by one; one that does not open degrades its own
     // row (null in place of the value, storedSecretError set), never the list.
+    // A url can itself be the credential (an incoming-webhook URL), so only
+    // a principal that may edit channels reads it whole.
+    const wholeUrl = request.principal?.permissions.includes("channels:write") === true;
     const shown = (id: string, config: Record<string, unknown>) => {
       const opened = openChannelConfigLeniently(sealer, id, config);
       for (const err of opened.unreadable) request.log.warn(err.message);
+      const masked = maskSecrets(opened.config);
+      if (!wholeUrl && typeof masked["url"] === "string") masked["url"] = originOnly(masked["url"]);
       return {
-        config: maskSecrets(opened.config),
+        config: masked,
         ...(opened.unreadable.length > 0 ? { storedSecretError: SECRET_UNAVAILABLE } : {}),
       };
     };
@@ -262,6 +314,13 @@ export function registerAlertRoutes(
 
     const storedConfig = (existing.config ?? {}) as Record<string, unknown>;
     const incomingKeys = parsed.data.config ? Object.keys(parsed.data.config) : [];
+    // A stored secret that an edit keeps must go on being used as it was:
+    // to the same destination, and never as the legacy header's value where
+    // it was an HMAC key. Otherwise an edit would be a way to read it.
+    const secretRequired = () =>
+      reply.code(400).send({ statusCode: 400, error: CHANNEL_SECRET_REQUIRED, message: SECRET_REQUIRED_MESSAGE });
+    /** Config field names that changed, and whether the destination did; never a value. */
+    let configChange: { changed: string[]; destinationChanged: boolean } | undefined;
     if (parsed.data.config && "signing" in parsed.data.config && existing.kind !== "webhook") {
       return reply.badRequest("signing applies to webhook channels only");
     }
@@ -269,6 +328,9 @@ export function registerAlertRoutes(
       // Only the signing changes: every other field, sealed or not, stays as stored.
       const signing = webhookSigningSchema.safeParse(parsed.data.config["signing"]);
       if (!signing.success) return reply.badRequest(signing.error.issues.map((i) => i.message).join("; "));
+      const from = signingOf(storedConfig);
+      if (from === "hmac" && signing.data === "legacy" && holdsSecret(storedConfig["secret"])) return secretRequired();
+      configChange = { changed: from === signing.data ? [] : ["signing"], destinationChanged: false };
       patch.config = { ...storedConfig, signing: signing.data };
       patch.failureCount = 0;
     } else if (parsed.data.config) {
@@ -316,17 +378,45 @@ export function registerAlertRoutes(
         return reply.badRequest(result.error.issues.map((i) => i.message).join("; "));
       }
       const valid = result.data as Record<string, unknown>;
+
+      // Compared on the opened values: a url is sealed at rest. One that
+      // does not open has no known destination, which counts as a change.
+      const before = openChannelConfigLeniently(sealer, id, stored).config;
+      const was = destinationOf(existing.kind, before);
+      const willBe = destinationOf(existing.kind, valid);
+      const destinationChanged = was === null || willBe === null || was !== willBe;
+      const keptSecrets = [...kept].filter((k) => holdsSecret(stored[k]));
+      if (keptSecrets.length > 0 && destinationChanged) return secretRequired();
+      if (
+        existing.kind === "webhook" &&
+        keptSecrets.includes("secret") &&
+        signingOf(stored) === "hmac" &&
+        signingOf(valid) === "legacy"
+      ) {
+        return secretRequired();
+      }
+      const changed = [...new Set([...Object.keys(before), ...Object.keys(valid)])]
+        .filter((k) => {
+          if (kept.has(k)) return false;
+          // A secret given again counts as changed whatever its value.
+          if (SECRET_KEY_RE.test(k)) return valid[k] !== undefined || before[k] !== undefined;
+          return JSON.stringify(before[k]) !== JSON.stringify(valid[k]);
+        })
+        .sort();
+      configChange = { changed, destinationChanged };
+
       const fresh = Object.fromEntries(Object.entries(valid).filter(([k]) => !kept.has(k)));
       patch.config = { ...valid, ...sealChannelConfig(sealer, id, fresh) };
       // Failures against the old configuration say nothing about the new one.
       patch.failureCount = 0;
     }
 
+    if (configChange) request.audit.detail = { ...configChange };
     if (existing.kind === "webhook" && patch.config !== undefined) {
       const from = signingOf(storedConfig);
       const to = signingOf(patch.config as Record<string, unknown>);
       // Audited with the two values, never the secret.
-      if (from !== to) request.audit.detail = { signing: { from, to } };
+      if (from !== to) request.audit.detail = { ...request.audit.detail, signing: { from, to } };
     }
 
     db.transaction((tx) => {

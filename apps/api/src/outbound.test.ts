@@ -324,19 +324,26 @@ describe("webhook signing", () => {
       res = await s.app.inject({
         method: "PATCH",
         url: `/api/v1/alert-channels/${id}`,
-        payload: { config: { url: `${r.url}/hook2`, secret: "•••" } },
+        payload: { config: { url: `${r.url}/hook?v=2`, secret: "•••" } },
       });
       expect(res.statusCode, res.body).toBe(200);
       expect((await s.listedOne(id)).config["signing"]).toBe("hmac");
 
-      // And back: an operator can undo it.
+      // Back to legacy sends the secret itself, so it takes the secret again.
       res = await s.app.inject({ method: "PATCH", url: `/api/v1/alert-channels/${id}`, payload: { config: { signing: "legacy" } } });
+      expect(res.statusCode, res.body).toBe(400);
+      expect((await s.listedOne(id)).config["signing"]).toBe("hmac");
+      res = await s.app.inject({
+        method: "PATCH",
+        url: `/api/v1/alert-channels/${id}`,
+        payload: { config: { url: `${r.url}/hook?v=2`, secret: key, signing: "legacy" } },
+      });
       expect(res.statusCode, res.body).toBe(200);
       expect((await s.listedOne(id)).config["signing"]).toBe("legacy");
       s.enqueue([id]);
       await s.tickAfter(0);
       expect(r.seen[1]?.headers["x-f0-signature"]).toBe(key);
-      expect(r.seen[1]?.url).toBe("/hook2");
+      expect(r.seen[1]?.url).toBe("/hook?v=2");
 
       // Both switches are audited with the old and new value, never the secret.
       const rows = s.db
@@ -345,8 +352,16 @@ describe("webhook signing", () => {
         .where(eq(auditLog.action, "channel.update"))
         .all();
       const details = rows.map((row) => row.detail);
-      expect(details).toContainEqual({ signing: { from: "legacy", to: "hmac" } });
-      expect(details).toContainEqual({ signing: { from: "hmac", to: "legacy" } });
+      expect(details).toContainEqual({
+        changed: ["signing"],
+        destinationChanged: false,
+        signing: { from: "legacy", to: "hmac" },
+      });
+      expect(details).toContainEqual({
+        changed: ["secret", "signing"],
+        destinationChanged: false,
+        signing: { from: "hmac", to: "legacy" },
+      });
       expect(JSON.stringify(rows)).not.toContain(key);
 
       // Signing is for webhooks alone; and it is one of the two values.

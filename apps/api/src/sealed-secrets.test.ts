@@ -322,9 +322,9 @@ describe("sealed signing keys, certificates and channel secrets", () => {
       const res = await app.inject({
         method: "PATCH",
         url: `/api/v1/alert-channels/${s.channels.webhook}`,
-        payload: { config: { url: "https://hooks.example.com/moved", ...(kept === undefined ? {} : { secret: kept }) } },
+        payload: { config: { url: `${s.webhookUrl}?edited=1`, ...(kept === undefined ? {} : { secret: kept }) } },
       });
-      expect(res.statusCode).toBe(200);
+      expect(res.statusCode, res.body).toBe(200);
       // Kept exactly as stored: not sealed a second time.
       expect(channelConfig(db, s.channels.webhook)["secret"]).toBe(storedBefore);
     }
