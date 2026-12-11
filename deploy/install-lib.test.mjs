@@ -249,9 +249,7 @@ test("a key written in a form the installer cannot parse stops the install", () 
     `  F0_MASTER_KEY=${KEY}`,
     `export F0_MASTER_KEY=${KEY}`,
     `F0_MASTER_KEY = ${KEY}`,
-    `#F0_MASTER_KEY=${KEY}`,
     `export F0_MASTER_KEY_FILE=/k`,
-    `# F0_MASTER_KEY_OLD=${KEY}`,
   ]) {
     assert.throws(
       () => build(`A=1\n${line}\n`),
@@ -303,4 +301,24 @@ test("install write path: mode 600, a second run keeps every secret and the oper
   const third = run(readFileSync(file, "utf8"));
   assert.deepEqual(third.generated, ["F0_ADMIN_TOKEN"]);
   assert.equal(parseEnv(readFileSync(file, "utf8")).F0_MASTER_KEY, a.F0_MASTER_KEY);
+});
+
+test("commented master key lines are comments: kept verbatim, no abort", () => {
+  const text = `#F0_MASTER_KEY=${KEY}\n  # F0_MASTER_KEY_FILE=/k\n# F0_MASTER_KEY_OLD=${KEY}\nA=1\n`;
+  const r = build(text);
+  assert.ok(r.text.startsWith(text));
+  assert.equal(r.notes.length, 1);
+});
+
+test("the shipped deploy/.env.example is accepted as an existing install", () => {
+  const text = readFileSync(path.join(DEPLOY, ".env.example"), "utf8");
+  parseEnv(text);
+  const r = build(text);
+  assert.equal(renderEnv(text, {}), text);
+  assert.ok(!r.generated.includes("F0_MASTER_KEY"));
+  assert.equal(r.secrets.F0_MASTER_KEY, undefined);
+  assert.equal(r.notes.length, 1);
+  assert.match(r.notes[0], /^No F0_MASTER_KEY in \.env/);
+  const out = r.text.split("\n");
+  for (const line of text.split("\n").filter((l) => l.startsWith("#"))) assert.ok(out.includes(line), line);
 });

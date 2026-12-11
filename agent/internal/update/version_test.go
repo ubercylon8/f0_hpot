@@ -72,7 +72,7 @@ func TestNewerThanTakesOneLowercaseV(t *testing.T) {
 // "v" (a bare "1.2.3" parses, but a release tag always carries the "v").
 func TestReleaseTagCheckMatchesParseVersion(t *testing.T) {
 	tags := []string{
-		"v1", "v1.2", "v1.2.3", "v1.2.3.4", "v1.2.3.4.5", "v01.002", "v123456789",
+		"v1", "v1.2", "v1.2.3", "v1.2.3.4", "v1.2.3.4.5", "v01.002", "v123456789", // includes a four- and a five-part version
 		"v1234567890", "v1.1234567890", "v1.", "v.1", "v1..2", "v", "", "vx", "v1.x",
 		"v1.2.3-rc1", "v1.2.3+b", "vv1.2", "v-1", "v 1", "v1.2.3\n", "v1.2.3\nfoo",
 		"1.2.3", "V1.2.3",

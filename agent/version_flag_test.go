@@ -79,7 +79,7 @@ func TestReleaseTagCheck(t *testing.T) {
 		"v1.2.3.4":      true,
 		"1.2.3":         false,
 		"v1.2.3-rc1":    false,
-		"v1.2.3.4.5":    false,
+		"v1.2.3.4.5":    false, // a five-part version
 		"vx":            false,
 		"":              false,
 		"v1.2.3\nfoo":   false,

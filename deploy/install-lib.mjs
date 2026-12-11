@@ -132,16 +132,17 @@ function splitLines(text) {
 /**
  * Refuse an .env in which a master key variable is written in a form this
  * installer does not parse but Compose may still read (indented, `export`,
- * spaces around `=`, commented out): rewriting would silently drop the key.
+ * spaces around `=`; a comment is fine): rewriting would silently drop the key.
  * The message names the line and the variable, never the value.
  */
 export function assertMasterKeyLinesPlain(text) {
   splitLines(text).forEach(({ body }, i) => {
+    if (body.trimStart().startsWith("#")) return; // a comment, kept as it is
     const name = MASTER_KEY_VARS.find((n) => body.includes(n));
     if (name && !ASSIGNMENT.test(body)) {
       throw new Error(
         `.env line ${i + 1} mentions ${name} in a form the installer cannot keep safe. ` +
-          `Rewrite it as ${name}=value (or delete the commented line) and run the installer again. Nothing was written.`,
+          `Rewrite it as ${name}=value and run the installer again. Nothing was written.`,
       );
     }
   });
