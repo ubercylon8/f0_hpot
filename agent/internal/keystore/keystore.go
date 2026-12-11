@@ -26,13 +26,27 @@ import (
 // MaxValue bounds one stored value, read or written.
 const MaxValue = 64 << 10
 
-// namePattern admits a plain file name: no separator, no leading dot, at
-// most 64 characters.
-var namePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
+// namePattern admits a plain file name: no separator, beginning and ending
+// in a letter or digit (Windows drops a trailing dot), at most 64
+// characters.
+var namePattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9._-]{0,62}[a-z0-9])?$`)
+
+// deviceNames are the Windows device names. A file name whose stem is one
+// of them, whatever its extension, opens the device on Windows; they are
+// refused everywhere so a name means the same on every platform.
+var deviceNames = map[string]bool{
+	"con": true, "prn": true, "aux": true, "nul": true,
+	"com1": true, "com2": true, "com3": true, "com4": true, "com5": true, "com6": true, "com7": true, "com8": true, "com9": true,
+	"lpt1": true, "lpt2": true, "lpt3": true, "lpt4": true, "lpt5": true, "lpt6": true, "lpt7": true, "lpt8": true, "lpt9": true,
+}
 
 // tmpSuffix marks a value being written. A name may not end in it, so no
 // value can be another's temp file.
 const tmpSuffix = ".tmp"
+
+// beforeTempOpen, when set, runs between the removal of a stale temp file
+// and the exclusive open of a new one. Tests set it to plant a link there.
+var beforeTempOpen func(tmp string)
 
 // Store holds values in a directory, or in memory when made by Memory.
 type Store struct {
@@ -50,7 +64,8 @@ func Open(dir string) *Store { return &Store{dir: dir} }
 func Memory() *Store { return &Store{mem: map[string][]byte{}} }
 
 func checkName(name string) error {
-	if !namePattern.MatchString(name) || strings.HasSuffix(name, tmpSuffix) {
+	stem, _, _ := strings.Cut(name, ".")
+	if !namePattern.MatchString(name) || strings.HasSuffix(name, tmpSuffix) || deviceNames[stem] {
 		return fmt.Errorf("keys: invalid name %q", name)
 	}
 	return nil
@@ -118,6 +133,11 @@ func (s *Store) load(name string) ([]byte, error) {
 	if !fi.Mode().IsRegular() {
 		return nil, fmt.Errorf("keys: %s is not a regular file (mode %v)", p, fi.Mode())
 	}
+	// A second hard link may make the key the same inode as a file outside
+	// the directory: neither read nor chmodded.
+	if n := linkCount(fi); n > 1 {
+		return nil, fmt.Errorf("keys: %s has %d hard links", p, n)
+	}
 	if err := checkSize(name, int(min(fi.Size(), MaxValue+1))); err != nil {
 		return nil, err
 	}
@@ -157,14 +177,19 @@ func (s *Store) store(name string, data []byte) error {
 	}
 	p := filepath.Join(s.dir, name)
 	tmp := p + tmpSuffix
-	// A temp file left by an interrupted write is stale; a link there must
-	// not be followed by the open below.
+	// A temp file left by an interrupted write is stale: remove it (a link
+	// is removed, not followed), then create a new one exclusively, so a
+	// link planted in between makes the open fail instead of being
+	// followed.
 	if err := os.Remove(tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
+		return fmt.Errorf("keys: removing the stale %s: %w", tmp, err)
 	}
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if beforeTempOpen != nil {
+		beforeTempOpen(tmp)
+	}
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL|os.O_TRUNC, 0o600)
 	if err != nil {
-		return err
+		return fmt.Errorf("keys: creating %s: %w", tmp, err)
 	}
 	_, err = f.Write(data)
 	if err == nil {

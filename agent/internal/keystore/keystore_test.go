@@ -5,6 +5,7 @@ package keystore
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -48,7 +49,16 @@ func TestNamesThatLeaveTheDirectoryAreRefused(t *testing.T) {
 	dir := t.TempDir()
 	s := Open(dir)
 	gen := func() ([]byte, error) { return []byte("v"), nil }
-	for _, name := range []string{"", "../x", "a/b", `a\b`, ".hidden", "UPPER", strings.Repeat("a", 65), "ssh-2222.key.tmp"} {
+	refused := []string{"", "../x", "a/b", `a\b`, ".hidden", "UPPER", strings.Repeat("a", 65), "ssh-2222.key.tmp",
+		// A name ends in a letter or digit: Windows drops a trailing dot.
+		"ssh-2222.", "rdp-3389-", "x_",
+		// A Windows device name, with or without an extension, opens the
+		// device instead of a file there.
+		"con", "prn", "aux", "nul", "con.key", "nul.pem", "aux.tar.gz"}
+	for i := 1; i <= 9; i++ {
+		refused = append(refused, fmt.Sprintf("com%d", i), fmt.Sprintf("lpt%d.key", i))
+	}
+	for _, name := range refused {
 		if _, _, err := s.LoadOrCreate(name, gen); err == nil {
 			t.Errorf("LoadOrCreate(%q): no error", name)
 		}
@@ -66,9 +76,12 @@ func TestNamesThatLeaveTheDirectoryAreRefused(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(filepath.Dir(dir), "x")); !os.IsNotExist(err) {
 		t.Fatalf("a value was written outside the directory (stat err: %v)", err)
 	}
-	// 64 characters is the longest name allowed.
-	if _, _, err := s.LoadOrCreate(strings.Repeat("a", 64), gen); err != nil {
-		t.Fatalf("64-character name: %v", err)
+	// 64 characters is the longest name allowed; a device name is refused
+	// only as the whole stem.
+	for _, name := range []string{strings.Repeat("a", 64), "rdp-3389.pem", "ssh-2222.key", "a", "com0", "com10", "console.key", "x.con", "nul-1.key"} {
+		if _, _, err := s.LoadOrCreate(name, gen); err != nil {
+			t.Errorf("LoadOrCreate(%q): %v", name, err)
+		}
 	}
 }
 
