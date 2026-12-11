@@ -43,10 +43,12 @@ key takes that branch, and only for tokens that agent was given.
 behind it.
 
 Every person and integration signs in with a named access key that carries
-a role (`viewer`, `analyst`, `operator`, `admin`), and every change and
-refusal lands in an audit log. Stored secrets and captured credentials are
-encrypted under a master key you hold, and a captured password leaves the
-API only through an audited reveal — never in an alert.
+a role (`viewer`, `analyst`, `operator`, `admin`). Every change made with a
+key, every request refused for lack of permission, and every sign-in lands
+in an audit log. Stored secrets and captured credentials are encrypted
+under a master key you hold (a new install gets one; an existing one adds
+it), and a captured password leaves the API only through an audited
+reveal — never in an alert.
 [docs/SECURITY-OVERVIEW.md](docs/SECURITY-OVERVIEW.md) states what is
 protected, how, and what is not.
 

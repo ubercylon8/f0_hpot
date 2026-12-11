@@ -91,9 +91,11 @@ focuses the search box).
   to HMAC**; update the receiver to verify `x-f0-signature-256` first
   (`docs/ALERTING.md`, "Moving a webhook to HMAC"). A new webhook is
   always HMAC.
-- **Audit** (administrators) – who did what: every change, every refused
-  action, sign-ins, credential reveals and agent enrollments, newest
-  first, filtered by action, actor, outcome and time range.
+- **Audit** (administrators) – who did what: every change made with an
+  access key or the admin token, every action refused for lack of
+  permission, sign-ins and failed sign-ins, credential
+  reveals, agent enrollments and refused agent reports and enrollments,
+  newest first, filtered by action, actor, outcome and time range.
 - **Settings** – **Access keys**: create one per person or integration
   with a label, a role and an expiry in days (the key is shown once), see
   who created each and when it was last used, revoke. **Security**
@@ -213,7 +215,7 @@ documents or shortened URLs.
 | ssh | 22-ish | usernames, passwords (to the credential vault), post-login commands |
 | http_login | 8080-ish | login POST creds (user + pass length) |
 | smb | 445 | negotiate probes, **NTLM user/domain/hash** (hashcat format, to the credential vault) |
-| rdp | 3389 | connection probes incl. requested security; **CredSSP/NLA creds** |
+| rdp | 3389 | connection probes incl. requested security; **CredSSP/NLA creds** (NTLM, to the credential vault) |
 | planted_credential | — | bait file reads/tampering/deletion |
 | file_watch | — | access/modification of real sensitive files |
 
@@ -274,13 +276,23 @@ Channel notes:
 Over stdio the server acts with the access key in `F0_API_TOKEN`. Over
 HTTP (`F0_MCP_HTTP=1`) every request must carry its own key as
 `Authorization: Bearer <access key>`, and the server listens on
-`127.0.0.1` unless `F0_MCP_HOST` says otherwise. Either way the key's
-role applies: give the LLM its own key with the least role that works
-(`viewer` to read, `analyst` to acknowledge).
+`127.0.0.1` unless `F0_MCP_HOST` says otherwise.
 
-Tools available to the LLM: create/list/revoke tokens, list incidents +
-detail/acknowledge, list agents, platform stats. No destructive operations,
-and no tool reveals a captured credential.
+Tools available to the LLM: `list_tokens`, `create_token`, `revoke_token`,
+`list_incidents`, `get_incident_detail`, `acknowledge_incident`,
+`list_agents` and `get_platform_stats`. `revoke_token` stops a token from
+detecting anything (its incident history is kept); `create_token` can
+create any token type, a website clone included. No tool hard-deletes a
+token or an incident, retires an agent, changes a sensor or a channel, or
+reveals a captured credential, and an id the model passes is checked
+before any request is made, so it cannot point a tool at another route.
+
+The key's role is the only other limit on what the model can do, and the
+model can be steered: what it reads includes text written by attackers
+(request paths and headers, usernames, commands typed into a honeypot).
+Give the MCP server its own key with a `viewer` role, or `analyst` if it
+should acknowledge incidents. Use an `operator` or `admin` key only if you
+want it to create and revoke tokens.
 
 ## 7. Triage workflow
 

@@ -2,9 +2,10 @@
 
 This document is for a security reviewer deciding whether to deploy
 f0_hpot. It states what the product trusts, what it stores and how that is
-protected, what is recorded, and what is not protected. Each claim names
-the test or file that shows it; [How to verify](#how-to-verify) collects
-them. `ARCHITECTURE.md` explains the design behind these rules.
+protected, what is recorded, and what is not protected. The main claims
+name the test or file that shows them; [How to verify](#how-to-verify)
+collects those, and lists what no automated check covers.
+`ARCHITECTURE.md` explains the design behind these rules.
 
 ## What the product is and where its trust boundaries lie
 
@@ -12,27 +13,47 @@ f0_hpot is a self-hosted, single-tenant deception platform. It plants decoy
 artifacts (a pixel URL in a document, a DNS name in a config file) whose
 use reaches back over the internet, and it runs honeypot services (SSH,
 SMB, RDP, an HTTP login page) and file sensors on hosts you control
-through an endpoint agent. Every contact becomes an incident and an alert.
+through an endpoint agent. A contact the API accepts becomes an incident,
+and an alert or a line in a digest.
 The honeypots capture credentials that attackers type: that is their
 purpose, and it is why the product holds sensitive data.
 
-Five parties meet at four boundaries:
+Six parties meet at these boundaries:
 
 | Party | Reaches | Trusted with |
 |---|---|---|
 | Console users and integrations | The API through the console (Caddy), or the MCP server | What their access key's role allows; nothing else |
 | The gateway (`apps/gateway`) | The internet on ports 80, 53/udp and an SMTP port; the API on its internal routes | Forwarding candidate events and reading token artifacts, with `F0_INTERNAL_SECRET`. It decides nothing: the API judges every event |
+| Caddy (the compose `console` service) | The internet on `:443`, and loopback `:8080`; the API and the gateway inside the compose network | Terminating TLS and proxying: the console and `/api/*` to the API, and with `import` or `on_demand` token TLS the token domain to the gateway. It holds the console's and the token domain's TLS keys |
 | Agents (`agent/`) | The API: enroll, heartbeat, report | Reporting incidents for the tokens it was given, with its own key |
-| Attackers | The gateway, and the honeypot ports an agent opens | Nothing. Their input is parsed by design and is capped in size |
+| Attackers | The gateway, Caddy's `:443`, the honeypot ports an agent opens, and in the public console mode the API's sign-in, enrollment and heartbeat routes | Nothing. Their input is parsed by design and is capped in size |
 | The host operator | The host, Docker, `deploy/.env`, the database volume | Everything. A host administrator can read every secret (see [Secrets at rest](#secrets-at-rest)) |
 
-The deployment that `deploy/install.mjs` builds publishes only the gateway
-to the internet. The API has no published port: it is reached through
-Caddy, which serves the console on loopback (`127.0.0.1:8080`, used over
-an SSH tunnel) unless the operator chooses a public console on `:443`
-with an ACME certificate. The MCP server is not part of that deployment;
-its HTTP transport listens on loopback unless `F0_MCP_HOST` says
-otherwise.
+In the deployment that `deploy/install.mjs` builds:
+
+- The gateway publishes ports 80, 53/udp and the SMTP port on the host's
+  public address.
+- Caddy publishes `:443` on that address in every mode. It answers there
+  only for the names its generated configuration lists: the console
+  domain in the public console mode, and the token domain and the names
+  one label under it when token TLS is `import` or `on_demand`. With
+  `on_demand` no `ask` endpoint is configured: anyone who names a matching
+  host in a TLS handshake makes Caddy request a certificate for it, held
+  back only by Caddy's and the certificate authority's rate limits.
+- The API has no published port. In the private console mode (the
+  default) Caddy serves the console and `/api/*` on `127.0.0.1:8080` only,
+  reached over an SSH tunnel. An agent on another network then has no
+  route to the API: the installer's agent command points at
+  `http://localhost:8080`, which works on the deployment host itself, and
+  an agent elsewhere needs a path the operator provides (a tunnel or VPN
+  to the host, or the public mode). In the public console mode the console
+  domain on `:443` serves `/api/*` to the internet, and agents anywhere
+  reach the API there: the routes that authenticate in their handler
+  (sign-in, sign-out, enrollment, heartbeat) are open to anyone who can
+  reach the address, and every other route sits behind its credential
+  check.
+- The MCP server is not part of that deployment; its HTTP transport
+  listens on loopback unless `F0_MCP_HOST` says otherwise.
 
 The API never connects to an agent. Agents dial out to the API, and their
 sensor configuration travels back on the heartbeat answer.
@@ -47,8 +68,8 @@ Every request to the API resolves to at most one principal:
 | Console session | Cookie `f0_session`, opened with an access key or the admin token | The role of the key it was opened with, read again on every request |
 | Environment admin | `F0_ADMIN_TOKEN`, as a bearer or to open a session | `admin` |
 | Gateway | `F0_INTERNAL_SECRET` as a bearer | The internal routes only: forwarding an event, reading a token's artifact |
-| Agent | Its agent key as a bearer, with its id in `x-agent-id` | Reporting incidents; heartbeat and release download |
-| Enrollment | `F0_ENROLLMENT_TOKEN`, or a managed enrollment token from the console | Enrolling an agent and downloading an agent release |
+| Agent | Its agent key as a bearer, with its id in `x-agent-id` (in the body for the heartbeat) | Reporting incidents (`POST /api/v1/incidents`); its heartbeat route checks the key itself |
+| Enrollment | `F0_ENROLLMENT_TOKEN`, or a managed enrollment token from the console | Enrolling an agent, and downloading an agent binary from `GET /api/v1/agent-releases/:file` (which any console key with `read` may also do) |
 
 The four roles are fixed bundles of permissions (`packages/shared/src/security.ts`):
 
@@ -97,14 +118,33 @@ written to the audit log at start, logged as a warning, and shown to
 administrators in the console. The deployment the installer builds always
 sets an admin token and an internal secret and never runs open.
 
+Agents do not use their key to update themselves: an agent fetches its
+update manifest and binaries without any credential from
+`F0_UPDATE_MANIFEST_URL`, a static server of the operator's choosing, and
+trusts them only after the signature check
+([Agent trust](#agent-trust)).
+
 **The MCP server** is an API client with no privileges of its own. Over
 stdio it acts with the access key in `F0_API_TOKEN`. Over HTTP it requires
 `Authorization: Bearer <access key>` on every request, checks the key
 against the API, and makes that request's API calls with it, so the
 caller's role applies; it reads at most 1 MiB of a request and listens on
 `127.0.0.1` unless `F0_MCP_HOST` says otherwise. The transport is plain
-HTTP: on any other address, put TLS in front of it. None of its eight
-tools reveals a captured credential.
+HTTP: on any other address, put TLS in front of it.
+
+Its eight tools list and create tokens, revoke a token (it stops
+detecting; its history is kept), list incidents, read one and
+acknowledge it, list agents and summarise the platform. None hard-deletes
+a token or an incident, retires an agent, changes a sensor or a channel,
+or reveals a captured credential. An id in a tool's arguments is checked
+against the shape the API gives ids and percent-encoded before any request
+is made, so it cannot point a tool at another route
+(`apps/mcp/src/tools.test.ts`). The key's role is the only other limit,
+and the model can be steered: what it reads includes text attackers wrote
+(request paths and headers, usernames, commands typed into a honeypot).
+Give the MCP server a `viewer` key, or `analyst` if it should acknowledge
+incidents; an `operator` or `admin` key lets attacker-written text lead it
+to create or revoke tokens.
 
 ## Sessions and the cross-site rule
 
@@ -122,9 +162,10 @@ token for a session:
   belongs to, its times, the address and the user agent.
 - A session lasts 12 hours from sign-in, with no idle timeout (the console
   polls, so an idle timer would never fire).
-- The role is read from the key on every request: demoting, expiring or
-  revoking a key takes effect at once, and revoking it deletes its
-  sessions. A session opened with the admin token ends when
+- The key is read on every request: its expiry and its revocation take
+  effect at once, and revoking it deletes its sessions. No route changes a
+  key's role; to change someone's role, create a new key and revoke the
+  old one. A session opened with the admin token ends when
   `F0_ADMIN_TOKEN` changes.
 - Signing out deletes the session and clears the cookie. Expired sessions
   are deleted by the hourly retention sweep.
@@ -148,8 +189,10 @@ outcome (`ok`, `denied`, `error`) and a detail object.
 
 **Recorded:**
 
-- every request to a route that needs a permission other than `read`,
-  whatever the method, with its outcome;
+- every request a console principal (an access key, a session, the admin
+  token, or open mode's anonymous admin) makes to a route that needs a
+  permission other than `read`, whatever the method, with its outcome;
+  `POST /api/v1/incidents` writes its own rows instead (below);
 - every `403`, with the route, the method, the reason (missing permission
   or cross-site) and the permission;
 - sign-in, failed sign-in (address only), sign-out, key created, key
@@ -163,10 +206,12 @@ outcome (`ok`, `denied`, `error`) and a detail object.
   sealed, master key rotated; and each retention run that deleted
   anything.
 
-**Not recorded:** other reads; the gateway's forwarded events and agents'
-reports and heartbeats one by one (they are not administrative actions,
-and would flood the table); incidents posted in open mode. A row never
-holds a request body or a secret.
+**Not recorded:** other reads; a request refused with `401` (no
+credential, or one that names nothing), apart from a failed sign-in and
+an expired key's use once an hour; the gateway's forwarded events and
+agents' reports and heartbeats one by one (they are not administrative
+actions, and would flood the table); incidents posted in open mode. A row
+never holds a request body or a secret.
 
 Refusals that a caller can repeat at will are bounded so they cannot flood
 the table: a refused agent report writes at most one row a minute per
@@ -278,14 +323,32 @@ a partial answer names the expired entries. No MCP tool reveals a
 credential. The console shows a value only while the incident panel is
 open and never writes it to browser storage.
 
-**Retention.** Values older than `F0_CREDENTIAL_RETENTION_DAYS` (default
-30, `0` keeps) are deleted; the incident keeps its entry marked
-`expired: true`.
+**Retention.** An hourly sweep, first run right after start, deletes:
+
+| Setting | Default | Deletes |
+|---|---|---|
+| `F0_CREDENTIAL_RETENTION_DAYS` | `30` | Captured values older than that; the incident keeps each entry, marked `expired: true` |
+| `F0_INCIDENT_RETENTION_DAYS` | `0` (keep) | Incidents received longer ago than that, with their alerts and captured values, except one with an alert still being delivered |
+| `F0_AUDIT_RETENTION_DAYS` | `365` | Audit rows older than that |
+
+`0` keeps. A value that is not a whole number of days, zero or more
+(`30d`, `-1`), stops the API at start with
+`<variable> must be a whole number of days, 0 or more (0 keeps everything).`
+Turning incident retention on deletes every overdue incident in one pass
+at the next sweep; nothing can bring them back, so take a backup first.
+Expired sessions are deleted by the same sweep.
 
 **Incidents stored before this release** are converted in the background,
 500 rows a pass, and redacted on every read until then. A row the
 conversion cannot parse (an event that is not JSON, or a `detail` that is
-an array) keeps its text until incident retention removes it.
+an array) is left as it is: its plaintext stays in the database file,
+redacted on every read. Credential retention does not touch it; incident
+retention removes it, and with that at its default of `0` it stays
+indefinitely. The API logs each such row once, by table and id, never its
+content (`Vault backfill: incidents row <id> was left as it was …`). No
+route deletes a single incident: deleting its token permanently
+(`DELETE /api/v1/tokens/<id>?hard=true`) removes it with the token's whole
+history, and otherwise it has to be deleted in the database by hand.
 
 **Not vaulted:**
 
@@ -310,9 +373,12 @@ of that agent references, or one a deployment queued for it carries.
 Bindings are kept while the agent exists, so a trigger spooled for a
 sensor that was since removed still arrives. Anything else answers
 `422 token_not_assigned`, whether or not the token exists, so the answer
-does not reveal which ids exist. The agent treats `422` as final and drops
-the event from its spool. The refusal is audited and raises
-`agent_report_refused`. Bindings for existing sensors and deployments are
+does not reveal which ids exist; a bound token that has since been
+hard-deleted is refused the same way, while a revoked or paused one
+answers `404`. The agent treats `422` as final and drops the event from
+its spool. The refusal is audited and raises `agent_report_refused`, so
+hard-deleting a honeypot token while an agent still holds triggers for it
+raises a false alarm (`docs/AGENT-GUIDE.md`, "Trigger spool"). Bindings for existing sensors and deployments are
 created at upgrade.
 
 **Enrollment cannot take over a host.** Enrolling under a hostname that
@@ -329,7 +395,9 @@ host enrolls as new.
 
 **Limits on what an agent sends.** `POST /api/v1/incidents` takes at most
 128 KiB, a token id of at most 64 characters, and a severity of `low`,
-`medium` or `high`. Each agent has its own limit of 600 reports a minute.
+`medium` or `high`. Within the body, only the fields listed under
+[Edge rules](#edge-rules-and-how-each-is-enforced) have caps of their own;
+an agent's `detail` is bounded by the 128 KiB alone. Each agent has its own limit of 600 reports a minute.
 
 **Attacker bytes cannot stop the agent.** Every honeypot connection handler
 and every sensor's start runs under a panic guard: a panic is logged with
@@ -338,7 +406,8 @@ Each TCP honeypot serves at most 128 connections at once and gives each 60
 seconds in total; the SSH honeypot has a 30-second idle and a 300-second
 total timeout; the HTTP login honeypot reads at most 64 KiB of form. The
 NTLM, SMB framing, SMB1, SMB2 and RDP parsers have Go fuzz targets that CI
-runs for 10 seconds each on every push.
+runs for 10 seconds each on every pull request and every push to the
+default branch.
 
 **Updates only move forward.** An agent applies a signed update manifest
 only when the manifest's Ed25519 signature verifies against the public key
@@ -346,7 +415,8 @@ compiled into the binary, the downloaded binary matches the manifest's
 SHA-256, and the manifest's version is higher than the running one.
 Versions are one to four dot-separated numbers with an optional leading
 `v`; a version either side cannot parse is refused, so a development build
-(`dev`, or one built between tags) never updates itself. The release
+(a plain `go build` reports `0.1.0-dev`; one built between tags has a
+`-<n>-g<commit>` suffix) never updates itself. The release
 workflow embeds the update key derived from the signing secret, and checks
 that the binary it built reports it: `f0-deception-agent --version` prints
 the version and the first 16 hex characters of the SHA-256 of the embedded
@@ -385,8 +455,8 @@ into the protected directory and read it back, it deletes the old copy.
 |---|---|
 | The gateway runs no process, touches no file system and loads no code at run time | Semgrep rules `gateway-no-dangerous-import`, `gateway-no-eval` and `gateway-no-process-escape` over `apps/gateway/src` (`.semgrep.yml`): no import or require of `child_process`, `fs` and its sub-paths, `worker_threads`, `vm`, `cluster`, `sqlite`, `inspector` or `repl`, no `eval` or `Function`, no string timers, no `process.binding`, `dlopen`, `mainModule` or `_linkedBinding`. `scripts/ci/semgrep-test.sh` runs the rules' fixtures through `semgrep --test` and proves a violation in the real directory fails the scan; the Semgrep workflow is a blocking check |
 | No request path maps to a file | Token artifacts are rows in the database, read through the API; the gateway holds no database and no disk state |
-| Every input from an attacker is capped | The gateway cuts each event to `EVENT_CAPS` (`packages/shared/src/incident.ts`): each header value 1 024 characters, 32 headers, an SMTP sender and each recipient 320, a path 2 048, a DNS name 255, a subject 200 (`apps/gateway/src/event-caps.test.ts`). The API's `reportedEventSchema` refuses anything larger from any sender with `400`, and the incident route refuses a body over 128 KiB with `413`. The gateway's artifact caches hold 1 000 entries, oldest out |
-| A gateway compromise is not a console compromise | `F0_INTERNAL_SECRET` is admitted only on the internal routes (`401` elsewhere), and the internal routes refuse console keys and the admin token |
+| Every input from an attacker is capped | The gateway cuts each event to `EVENT_CAPS` (`packages/shared/src/incident.ts`): each header value 1 024 characters, 32 headers, an SMTP sender and each recipient 320, a path 2 048, a DNS name 255, a subject 200 (`apps/gateway/src/event-caps.test.ts`). The API's `reportedEventSchema` refuses (`400`), from any sender, an event whose source address, HTTP path, host, user agent, referrer, language or headers, DNS name, or SMTP sender, recipient or subject exceeds those caps. Every other field, an agent's `detail` included, passes through as posted and is bounded only by the incident route's body limit of 128 KiB (`413` above it). The gateway's artifact caches hold 1 000 entries, oldest out |
+| A gateway compromise is not a console compromise | `F0_INTERNAL_SECRET` is admitted only on `POST /api/v1/incidents` and the gateway-only routes (`401` elsewhere). The gateway-only routes (`/api/v1/tokens/:id/internal-config`, `internal-page`, `internal-image` and `/api/v1/internal/gateway-status`) refuse console keys and the admin token (`403`); `POST /api/v1/incidents` also admits a console principal with `tokens:write` |
 | Rate limits | 300 requests a minute per client address; sign-in and enrollment 10 a minute per address; reveal 30 a minute per principal; incident reports 600 a minute per agent (the gateway is exempt). `429` with `Retry-After` |
 | Security headers | The API sets `x-content-type-options: nosniff`, `x-frame-options: DENY`, `referrer-policy: no-referrer` and `cache-control: no-store` on every response. The installer's Caddyfile sets, for the console, a content security policy (`default-src 'none'`; scripts, images, fonts and connections from the console's own origin; styles from its own origin and inline; `frame-ancestors 'none'`, `base-uri 'self'`, `form-action 'self'`), `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, a `Permissions-Policy` that turns off camera, microphone, geolocation, payment, USB and motion sensors, and, on the public HTTPS console only, `Strict-Transport-Security` for one year |
 | Clean shutdown | On `SIGTERM` or `SIGINT` the API stops accepting requests, lets those in flight finish for up to 10 seconds, stops the delivery worker, checkpoints and closes the database and exits 0; after 10 seconds it exits regardless. The gateway flushes its queue for up to 5 seconds and closes its listeners |
@@ -432,7 +502,7 @@ website clones.
 ## Containers
 
 Every image declares `USER 1000:1000`. In the compose deployment every
-service runs as uid 1000 with all capabilities dropped (none left in its
+long-running service runs as uid 1000 with all capabilities dropped (none left in its
 bounding set) and `no-new-privileges`. The gateway and Caddy bind their
 low ports through the `net.ipv4.ip_unprivileged_port_start=0` sysctl of
 their own network namespace, not through a capability. A one-shot
@@ -447,10 +517,14 @@ keeps `.env` files, databases, keys and certificates out of the build
 context.
 
 On the host, the data volume, `deploy/certs` and `deploy/release-bin`
-belong to uid 1000. A host account with that uid can read an imported TLS
-private key, replace the agent binaries the console serves, and read and
-write the database wherever it can reach the volume's directory. Run the
-deployment on a host where uid 1000 is the operator or nobody.
+belong to uid 1000. A host account with uid 1000 has the same uid as
+every service process, and those processes hold no capabilities that set
+them apart: treat such an account as having full control of the
+deployment. It can read and write the data volume, the certificates and
+the release binaries, read the services' environment (which holds the
+master key, the admin token and the internal secret), and signal the
+services. Make sure no interactive or shared account on the host has uid
+1000: `getent passwd 1000` prints nothing when none does.
 `deploy/README.md` ("Unprivileged services") covers the details and the
 setups that are not supported.
 
@@ -523,9 +597,13 @@ nobody assumes it is.
   that does not resolve from one that resolves to a private address,
   probe ports of public hosts through the error text, and read any public
   URL as the server sees it.
-- **Look-alike hostnames.** Agent hostnames that differ only in Unicode
-  normalisation or a variation selector are distinct hosts and can look
-  the same. Alerts show unsafe characters as visible `\u{XXXX}` escapes.
+- **Look-alike hostnames.** Agent hostnames that use letters from another
+  script that look like Latin ones (confusables such as Cyrillic `а`), or
+  that differ only in Unicode normalisation or a variation selector, are
+  distinct hosts and can look the same. Alerts show invisible and
+  line-breaking characters as visible `\u{XXXX}` escapes, not look-alikes.
+  The silence and sensor alerts name the host only; the agent's id, on the
+  Agents page and in incident alerts, tells hosts apart.
 - **Refusal-audit bounds are in memory.** More than a few thousand
   distinct source addresses in one minute can reset one address's ceiling,
   and a restart may write one more row per agent or address.
@@ -542,9 +620,11 @@ for the token domain; a fleet of thousands of agents.
 
 ## How to verify
 
-Each claim above is backed by an automated check. Run the API tests with
+The main claims above have an automated check, listed here; the list
+after the table names what has none. Run the API tests with
 `cd apps/api && npx vitest run src/<file>`, the agent tests with
-`cd agent && go test ./...`.
+`cd agent && go test ./...`, the deployment tests with
+`node --test 'deploy/*.test.mjs'`.
 
 | Claim | Check |
 |---|---|
@@ -558,6 +638,10 @@ Each claim above is backed by an automated check. Run the API tests with
 | The API will not start without the key once secrets are sealed | `apps/api/src/sealing.test.ts`: "rule 3: refuses to start without the key once data keys exist" |
 | An SSH password reaches no stored event, alert or read route; reveal is role-gated and audited | `vault.test.ts`: "an SSH login's password is in no stored event, alert payload or read route", "reveal as %s", "a reveal writes an audit row without the value" |
 | An MCP tool returns what the API returned for the caller's key | `apps/mcp/src/http.test.ts`: "a tool result is what the API returned for that key" |
+| An id in an MCP tool's arguments cannot change the API route | `apps/mcp/src/tools.test.ts`: "ids in tool arguments" |
+| Refusals cannot flood the audit log | `agent-trust.test.ts`: "writes at most one refusal row a minute per agent and token", "writes at most five refusal rows a minute per address, then the count of the rest" |
+| A malformed retention value stops the start | `apps/api/src/retention.test.ts`: "refuses a value that is not a whole number of days" |
+| The console's headers are generated; services drop every capability | `deploy/install-lib.test.mjs`: "both console blocks carry the headers; HSTS only with TLS", "every service drops all capabilities and forbids new privileges; only init-perms adds any" (needs Docker) |
 | An agent cannot report another agent's token | `apps/api/src/agent-trust.test.ts`: "an agent reporting another agent's token gets 422 and nothing is recorded"; `apps/api/src/agent-monitor.test.ts`: "a refused report raises agent_report_refused" |
 | Enrollment cannot take over a host | `agent-trust.test.ts`: "enrolling under an existing hostname is refused", "after the window is opened, re-enrollment succeeds once" |
 | Attacker bytes do not stop the agent | `agent/internal/sensors/rdp_test.go`: `TestRDPHeaderWithNothingAfterItDoesNotPanic`; `agent/internal/sensors/guard_test.go`: `TestPanickingHandlerClosesOneConnectionAndTheSensorKeepsAccepting` |
@@ -567,3 +651,21 @@ Each claim above is backed by an automated check. Run the API tests with
 | The gateway rules can fail | `sh scripts/ci/semgrep-test.sh` (fixtures through `semgrep --test`, then a `child_process` import written into the real gateway directory must fail the scan) |
 | `SIGTERM` ends the API within 10 seconds with a clean database | `apps/api/src/shutdown.test.ts`: "SIGTERM ends the process within 10 seconds and leaves a clean database" |
 | The alert pipeline still survives outages, crashes and bursts | `node scripts/e2e/pipeline.mjs` (self-contained; 5 of 5) |
+
+**No automated check covers:**
+
+- the built console working under its content security policy in a
+  browser: the generated headers are checked as text, but no test loads
+  the console behind them;
+- the containers at run time: that the services start without
+  capabilities on a real daemon, and that `init-perms` re-owns the volumes
+  of an existing deployment on upgrade (exercised by hand, not in CI);
+- the Windows state-directory access list:
+  `agent/internal/config/restrict_windows_test.go` runs only on Windows,
+  and CI has no Windows runner;
+- the release workflow, which has not yet run with the real signing
+  secret;
+- the deployment's network exposure (what Caddy answers on `:443`,
+  on-demand certificate requests), and the installer on a real host;
+- the upgrade itself: the background conversion and the compaction on a
+  large existing database.

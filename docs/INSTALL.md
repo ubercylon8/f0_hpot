@@ -316,7 +316,12 @@ child (gateway) answers instead.
 - [ ] Decide how long to keep captured credentials, incidents and the audit
   log (`F0_CREDENTIAL_RETENTION_DAYS`, default 30;
   `F0_INCIDENT_RETENTION_DAYS`, default 0 = keep;
-  `F0_AUDIT_RETENTION_DAYS`, default 365)
+  `F0_AUDIT_RETENTION_DAYS`, default 365). Each must be a whole number of
+  days, 0 or more (`0` keeps); anything else (`30d`, `-1`) stops the API at
+  start with `<variable> must be a whole number of days, 0 or more (0 keeps
+  everything).` Turning incident retention on deletes every overdue
+  incident, with its alerts and captured values, at the next hourly sweep,
+  and that cannot be undone: take a backup first
 - [ ] Console headers: the generated Caddyfile sends a content security
   policy, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`,
   `Referrer-Policy: no-referrer` and a `Permissions-Policy` for the

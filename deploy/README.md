@@ -160,9 +160,8 @@ are `up -d --build` again.
 
 Every service runs as uid and gid 1000 (the user each image declares) and
 holds no capability, not even in its bounding set, with `no-new-privileges`
-set. Whoever is uid 1000 on the host can therefore read and write the
-database volume wherever their account can reach it, and the directories
-the services mount (see the security notes).
+set. A host account with uid 1000 therefore has the same uid as every
+service process (see the security notes).
 
 **Building the images** needs BuildKit, the default builder of current
 Docker (the `Dockerfile` uses `COPY --chmod`), and installs exactly the
@@ -223,13 +222,17 @@ Files put into those directories as root are handed over at the next `up`.
 
 **Security notes:**
 
-- Whoever has uid 1000 on the host owns `deploy/certs` and
-  `deploy/release-bin`, and the data volume: they can read an imported TLS
-  private key, replace the agent binaries the console serves, and read or
-  change the database (sealed secrets stay sealed without the master key,
-  which is in `deploy/.env`, not on the volume). Run the deployment on a host where
-  uid 1000 is the operator or nobody, or use the built-in certificate modes
-  (`http` or on-demand TLS) instead of importing a key.
+- A host account with uid 1000 has the same uid as every service process,
+  and those processes hold no capabilities that set them apart: treat such
+  an account as having full control of the deployment. It can read and
+  write the data volume, `deploy/certs` (an imported TLS private key
+  included) and `deploy/release-bin` (the agent binaries the console
+  serves), read the services' environment, which holds the master key,
+  the admin token and the internal secret, and signal the services. Make
+  sure no interactive or shared account on the host has uid 1000:
+  `getent passwd 1000` prints nothing when none does. Where one must
+  exist, at least use the built-in certificate modes (`http` or on-demand
+  TLS) instead of importing a key.
 - The installer writes into `deploy/certs` and `deploy/release-bin` without
   ever acting on a name it did not just create, but it does not guard
   against `deploy/` itself, or a directory above it, being swapped. That is

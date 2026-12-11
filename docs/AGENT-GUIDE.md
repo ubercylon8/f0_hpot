@@ -171,8 +171,8 @@ crashing the sensor.
 |---|---|---|---|
 | `ssh` | `agent/internal/sensors/ssh.go` | `port` (default `2222`), `banner` (default `SSH-2.0-OpenSSH_9.6`) | Accepts *any* password for *any* user — that's the point — and captures the attempted credentials plus, on interactive login, the command and environment. The password goes to the console's credential vault; the agent log records the username, the password's length and the commands, never the password. Each connection gets 30 seconds idle and 300 seconds in total. |
 | `http_login` | `agent/internal/sensors/httplogin.go` | `port` (default `8081`), `app_name` (default `Router Admin`), `alert_on_get` (bool, default `false`) | Serves a fake login form; a `POST /login` always reports the attempt and returns 503. With `alert_on_get: true`, a plain page view alerts too — off by default so a scanner's GET doesn't also fire. |
-| `smb` | `agent/internal/sensors/smb.go` | `port` (default `445`) | Protocol-aware: parses the NetBIOS session header and SMB negotiate request and replies with a minimal SMB2 negotiate response advertising NTLM, so a scanner proceeds far enough to be worth logging. Full NTLM credential capture is future work. |
-| `rdp` | `agent/internal/sensors/rdp.go` | `port` (default `3389`) | Parses the X.224 connection request (client version, requested protocols, and — for some clients — the username via a cookie routing token) and replies with a connection confirm. Full TLS/NLA credential capture is future work. |
+| `smb` | `agent/internal/sensors/smb.go`, `smb1.go` | `port` (default `445`) | Answers SMB2 and SMB1 negotiation (a non-SMB payload is reported as a probe, a negotiation as an incident of its own), then runs one NTLM challenge round in session setup and refuses the logon. A client that authenticates with NTLM (SMB2, or SMB1 with extended security) is captured as username, domain, workstation and its NTLM response as a hashcat line scored against the challenge the sensor issued; an SMB1 client using legacy security is captured as username, domain and the password bytes it sent. The hashcat line goes to the console's credential vault. Not captured: Kerberos, and anything after the logon (shares and files are not emulated). |
+| `rdp` | `agent/internal/sensors/rdp.go`, `rdp_credssp.go` | `port` (default `3389`) | Parses the X.224 connection request (requested protocols and, for some clients, the username via a cookie routing token), reports it and replies with a connection confirm. A client that asks for NLA is taken into TLS with a self-signed certificate made when the sensor starts, and its CredSSP NTLM exchange is captured: username, domain, workstation and the NTLM response as a hashcat line (to the credential vault). A client that asks for plain TLS or standard RDP security is reported as a connection only; no credentials are captured there, nor from Kerberos, and no session is emulated after authentication. |
 | `planted_credential` | `agent/internal/sensors/planted.go` | `path` (**required**), `label` (default: `path`), `content` (default: a canned bait file), `interval_seconds` (default `5`) | Writes a bait file (creating parent directories as needed) if it doesn't already exist, then polls its access/modification signature. Any access — read or write — reports a high-severity trigger; a deletion reports once and the sensor stops (re-plant to resume). Subject to limitation 1 above. |
 | `file_watch` | `agent/internal/sensors/filewatch.go` | `path` (**required**), `label` (default: `path`), `interval_seconds` (default `5`), `watch_atime` (bool, default `true`) | Watches an *existing* file you did not create (`/etc/shadow`, a browser cookie store, a KeePass database) for any change to its modification time, and — unless `watch_atime` is set to `false` — its access time. Same read-detection caveat as `planted_credential`. |
 
@@ -328,8 +328,18 @@ the console refused the report because its token was not given to this
 agent (by one of its sensors or a deployment); the agent logs
 `report refused by the console (token not assigned to this agent);
 dropped` and the event is gone. That happens to triggers spooled for a
-sensor removed before the console was upgraded, and to an agent whose key
-is being used to report tokens that are not its own. Anything
+sensor removed before the console was upgraded, to triggers for a token
+that was hard-deleted, and to an agent whose key is being used to report
+tokens that are not its own.
+
+**Deleting a honeypot token raises a false alarm** if an agent still has
+triggers for it in its spool, or a sensor that still uses it: each such
+report is refused with `422`, recorded in the audit log, and raises a
+high-severity `agent_report_refused`. Before you delete such a token
+(**delete permanently** in its drawer, `?hard=true` in the API), remove or re-point
+the sensor first and let the agent take the change at its next heartbeat;
+otherwise expect the alert and dismiss it. Revoking the token instead
+raises nothing: the agent's reports for it answer `404` and are dropped. Anything
 else — no answer, 401, 403, 408, 429, 5xx — keeps it and retries after a
 delay that starts at 1 s and doubles to 60 s, with ±20 % jitter, or after
 the console's `Retry-After` when it sends one. When the console is up the

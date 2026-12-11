@@ -150,7 +150,10 @@ switch alone. Health is tracked beside it
 the channel and incident pages. It never goes into an alert. An
 Elasticsearch or Loki reply quoted in it has the parts of the channel URL
 removed, or is replaced by `reply withheld` when that cannot be done
-safely. The `channel_failing` alert carries only a reason class instead:
+safely. A sender that fails in a way it does not expect (a fault rather
+than a refusal from the receiver) is stored as a fixed text,
+`<kind> sender failed unexpectedly (<error class>)`, never the error's own
+message; the API's log gets the same text and the stack frames. The `channel_failing` alert carries only a reason class instead:
 `HTTP <status>`, `timeout`, `connection refused`, `TLS error`,
 `refused redirect` or `other`. A receiver's reply can hold anything,
 including a fragment of what it was sent, and the other channels may be
@@ -245,7 +248,7 @@ raised at most once an hour.
 | `agent_silent` | An agent with at least one enabled sensor has sent no heartbeat for 5 minutes, counted from the API's start when that is later. Raised once per silence, not hourly | high |
 | `agent_recovered` | An agent announced as silent sends a heartbeat again | low |
 | `sensor_failed` | A heartbeat reports a sensor turning `failed`, its error text changing while it is failed, or its panic count rising. Several sensors of one kind failing on one host arrive as one alert. Not repeated while a sensor stays failed | high |
-| `agent_report_refused` | An agent reported an incident for a token it was not given (the report is refused with `422` and recorded nowhere but the audit log) | high |
+| `agent_report_refused` | An agent reported an incident for a token it was not given, or for one it was given that has since been hard-deleted (the report is refused with `422` and recorded nowhere but the audit log). After a honeypot token is deleted, its agent's spooled triggers raise this as a false alarm: see `docs/AGENT-GUIDE.md`, "Trigger spool" | high |
 | `agent_enroll_refused` | An enrollment under a hostname that is already enrolled was refused (`409`); unless that host was reinstalled, someone holding an enrollment token tried to take its place | medium |
 
 `backlog_summary` goes only to the recovering channel and ignores the
@@ -267,8 +270,14 @@ raised by the next refusal for the same subject.
 
 Fleet alerts name the agent's host. A hostname shows each control,
 format, private-use, unassigned or separator character other than a plain
-space, and the backslash, as a visible `\u{XXXX}` escape, so two different
-hosts never read the same.
+space, and the backslash, as a visible `\u{XXXX}` escape, so an invisible
+or line-breaking character cannot disguise one host as another. Visible
+look-alikes are not escaped: a name using letters from another script
+that look like Latin ones (Cyrillic `а` for `a`), or differing only by a
+variation selector or Unicode normalisation form, can read the same as
+another host's. `agent_silent`, `agent_recovered` and `sensor_failed`
+name the host only; the Agents page, an incident alert's `agent` field and
+`agent_report_refused` give the agent's id, which tells hosts apart.
 
 The gateway reports `{queued, oldestAgeSec, dropped, startedAt, version}`
 every 30 s. When no channel is left to tell, the console is the only
@@ -432,10 +441,24 @@ export function verifyF0Signature(header, rawBody, secret) {
   return given.length === expected.length && timingSafeEqual(given, expected);
 }
 
+// The body is read before it can be verified, so cap it: otherwise anyone
+// who can reach the receiver can make it buffer an endless request. An
+// alert is far smaller (the API takes an incident of at most 128 KiB).
+const MAX_BODY_BYTES = 1024 * 1024;
+
 createServer((req, res) => {
   const chunks = [];
-  req.on("data", (chunk) => chunks.push(chunk));
+  let size = 0;
+  req.on("data", (chunk) => {
+    size += chunk.length;
+    if (size > MAX_BODY_BYTES) {
+      if (!res.headersSent) res.writeHead(413, { connection: "close" }).end(() => req.destroy());
+      return;
+    }
+    chunks.push(chunk);
+  });
   req.on("end", () => {
+    if (size > MAX_BODY_BYTES) return;
     const rawBody = Buffer.concat(chunks);
     if (!verifyF0Signature(req.headers["x-f0-signature-256"], rawBody, process.env.WEBHOOK_SECRET)) {
       res.writeHead(401).end();
@@ -467,7 +490,15 @@ secret header". To switch without losing an alert:
    Every attempt from then on, retries of alerts already queued included,
    is signed and no longer carries the secret.
 3. Press **test** on the channel and check that the receiver accepted it.
-4. Remove the legacy check from the receiver.
+4. Replace the secret. Until now the channel sent it in the clear, in a
+   header, with every delivery, so it may sit in the receiver's or a
+   proxy's logs. In this order, so that no alert is refused:
+   1. Give the receiver a new secret and have it accept a signature made
+      with either the old or the new one.
+   2. Edit the channel on the Channels page and type the new secret.
+      Every attempt from then on is signed with it, retries included.
+   3. Press **test** again and check that the receiver accepted it.
+5. Remove from the receiver the legacy check and the old secret.
 
 An alert the receiver refuses during the switch is not lost: the delivery
 fails and is retried on the schedule above. `{"config":{"signing":"legacy"}}`

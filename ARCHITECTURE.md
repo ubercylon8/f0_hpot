@@ -145,7 +145,9 @@ own references or a deployment queued for it carries (`agent_tokens`). A
 stolen agent key therefore cannot raise incidents on the rest of the estate's
 tokens. The check runs before the token is looked up, and every token the
 agent was not given answers the same `422 token_not_assigned`, so the answer
-does not reveal which ids exist. The agent treats `422` as final and drops the
+does not reveal which ids exist. A token the agent was given that has since
+been hard-deleted no longer exists to check against, and is refused the
+same way; a revoked or paused one answers `404`. The agent treats `422` as final and drops the
 event from its spool, which keeps a refused report from blocking every report
 behind it. Bindings are never removed while the agent exists, because a
 trigger for a sensor removed a minute ago may still be in that agent's spool.
@@ -317,9 +319,9 @@ declaration sits on the route because a separate list of paths drifts from
 the routes it describes, and the failure of drift is a route nobody guards;
 here the failure of a forgotten declaration is a route nobody can use.
 
-One function to resolve, and one place to compare, is also the seam for
-single sign-on later: a signed assertion becomes one more branch in
-`resolvePrincipal`, and the permission names are the ones it would carry.
+Because identity is resolved in one function and compared in one place,
+a new kind of credential is one more branch in `resolvePrincipal`, and every
+route's declaration applies to it unchanged.
 
 ### Console sessions
 
@@ -561,9 +563,9 @@ configuration comes from `F0_*` environment variables with no secrets in code.
 The security model rests on a set of deliberate choices. Each is listed with
 the reason, so that it is changed on purpose or not at all.
 
-1. **Identity is a named access key, not a user account.** Single sign-on
-   will come from a fronting identity provider; a password and MFA stack
-   built here would be bypassed by it.
+1. **Identity is a named access key, not a user account.** There are no
+   passwords to store, reset or guess, and every action is attributed to a
+   key an administrator named and can revoke.
 2. **Four fixed roles; `credentials:reveal` goes to `analyst` and `admin`,
    not `operator`.** Those who run the sensors need not see what the
    sensors capture.
@@ -608,8 +610,10 @@ the reason, so that it is changed on purpose or not at all.
 20. **The internal routes refuse console keys and the admin token.** Each
     credential works where it is meant to, and nowhere else.
 21. **An agent gets `422` for any token it was not given, whether or not it
-    exists.** The answer must not reveal which ids exist. A token it was
-    given that has since been deleted answers `404` as before.
+    exists.** The answer must not reveal which ids exist. A bound token that
+    was hard-deleted is refused the same way, so it also raises
+    `agent_report_refused`; a bound token that is revoked or paused answers
+    `404`.
 22. **A refused enrollment does not use up a managed enrollment token.**
     An attempt to take over a host must not also cost the operator a token.
 23. **`GET /api/v1/auth/keys` stays under `read`.** Every role can see who
