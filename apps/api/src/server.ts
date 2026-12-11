@@ -214,9 +214,10 @@ export function buildServer(
   app.after(() => {
     const globalLimit = app.rateLimit();
     // A route with its own `rateLimit` config gets its own limiter, made
-    // once per route (keyed by the route's config object) with the
-    // registration's key generator, allow list and time window, and its own
-    // bucket: it does not draw on the global one. It runs here, at the app
+    // once per route (keyed by that `rateLimit` object, which a GET route
+    // shares with the HEAD route Fastify adds for it, so the two draw on one
+    // budget) with the registration's key generator, allow list and time
+    // window, and its own bucket: it does not draw on the global one. It runs here, at the app
     // level, because the hook the plugin adds to such a route runs after the
     // auth hook below, which would refuse a request without credentials
     // before it was counted. The plugin's own route hook then finds the
@@ -229,10 +230,10 @@ export function buildServer(
         await globalLimit.call(this, req, reply);
         return;
       }
-      let limit = routeLimits.get(config);
+      let limit = routeLimits.get(own);
       if (limit === undefined) {
         limit = app.rateLimit(own);
-        routeLimits.set(config, limit);
+        routeLimits.set(own, limit);
       }
       await limit.call(this, req, reply);
     });

@@ -288,6 +288,25 @@ describe("incident rate limits", () => {
     }
   });
 
+  it("a GET route and its automatic HEAD route share one budget", async () => {
+    const app = await server();
+    try {
+      for (const [i, url] of ["/api/v1/agent-releases", "/api/v1/agent-releases/f0-deception-agent-linux-amd64"].entries()) {
+        const ip = `198.51.100.${30 + i}`;
+        for (let n = 0; n < 300; n++) {
+          const res = await app.inject({ method: n % 2 === 0 ? "GET" : "HEAD", url, remoteAddress: ip });
+          expect(res.statusCode, url).toBe(401);
+        }
+        for (const method of ["GET", "HEAD"] as const) {
+          const over = await app.inject({ method, url, remoteAddress: ip });
+          expect(over.statusCode, `${method} ${url}`).toBe(429);
+        }
+      }
+    } finally {
+      await app.close();
+    }
+  });
+
   it("enforces 10/min on enroll and login per client address", async () => {
     const app = await server();
     try {
