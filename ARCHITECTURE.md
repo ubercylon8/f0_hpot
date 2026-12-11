@@ -68,9 +68,10 @@ well-formed request out of courtesy.
 Normalising that input is all the gateway does:
 
 - **HTTP** — lowercase the `Host` header, strip the base domain, split what
-  remains into labels, and treat *every* label as a candidate token id. For
-  apex-hosted artifacts (documents embed `https://tokens.example.com/<id>/pixel.gif`)
-  the first path segment is a candidate too.
+  remains into labels, and treat every label that has the shape of a token id
+  as a candidate. For apex-hosted artifacts (documents embed
+  `https://tokens.example.com/<id>/pixel.gif`) the first path segment is a
+  candidate too, on the same condition.
 - **DNS** — same label extraction on the lowercased query name. The gateway is
   authoritative for the token domain and answers a fixed A record; anything
   outside its domains is `REFUSED`, because it is not a resolver.
@@ -495,9 +496,13 @@ first URL path segment.** Attackers and the software they touch mangle
 hostnames: a resolver may prepend labels, a mail system may qualify a name, a
 document viewer may fetch a subresource. Pinning the id to the leftmost label
 would make a trigger's detectability depend on someone else's string handling.
-So the gateway forwards *every* label as a candidate, plus the first path
-segment for apex-hosted artifacts (a document embeds
-`https://tokens.example.com/<id>/pixel.gif`, not a per-token hostname). Ids that
+So the gateway forwards *every* label that has the shape of a token id as a
+candidate, plus the first path segment for apex-hosted artifacts (a document
+embeds `https://tokens.example.com/<id>/pixel.gif`, not a per-token hostname).
+The shape is the shared `tokenIdSchema` (the id alphabet, at most 64
+characters), checked in `apps/gateway/src/candidates.ts` before anything is
+forwarded or placed in an API path: `..`, `www-1` or an over-long label cannot
+be a token, so it costs no request and cannot name another API route. Ids that
 are not live tokens are dropped by the API — which is precisely why 404s are
 expected in gateway logs rather than alarming.
 
@@ -647,8 +652,8 @@ the reason, so that it is changed on purpose or not at all.
 
 | Question | File |
 |---|---|
-| How is a candidate extracted from a request? | `apps/gateway/src/http.ts`, `dns.ts`, `smtp.ts` |
-| Which candidates get forwarded? | `apps/gateway/src/server.ts` |
+| How is a candidate extracted from a request? | `apps/gateway/src/candidates.ts` (labels from `http.ts`, `dns.ts`; recipients from `smtp.ts`) |
+| Which candidates get forwarded? | `apps/gateway/src/candidates.ts` (the id shape), then `apps/gateway/src/server.ts` (the type's trigger rule) |
 | What does an artifact actually serve? | `apps/gateway/src/artifacts.ts` |
 | Is this event a trigger? | `apps/api/src/routes/tokens.ts` (`POST /api/v1/incidents`) |
 | What are the token types? | `packages/tokens-core/src/registry.ts` |

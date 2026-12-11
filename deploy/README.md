@@ -21,6 +21,19 @@ secret and every line of `.env` it does not own. To rotate a token, delete its
 line from `.env` and run the installer again; it never regenerates
 `F0_MASTER_KEY`.
 
+`deploy/.env.example` holds no credential: `F0_ADMIN_TOKEN`,
+`F0_INTERNAL_SECRET` and `F0_ENROLLMENT_TOKEN` are empty there, and
+`docker compose up` refuses to start without the first two. If you write
+`.env` by hand, generate each with `openssl rand -hex 32`. A token whose
+value begins `change-me` (what an earlier example shipped) is public: the
+installer treats it as missing, generates a real one and says so, and the
+API and the gateway refuse to start with one. A token line in any form
+Compose reads (indented, `export NAME=value`, spaces around `=`, quoted)
+is understood and kept as it is; a line that names a token in a form
+Compose would not read (`NAME: value`) stops the installer before it
+writes anything, since it would otherwise generate a second token beside
+yours.
+
 Run it as your own account (a regular user; it uses sudo where it needs to).
 Running the whole installer as root is supported only when `deploy/` and
 every directory above it are not writable by uid 1000 (see "Unprivileged
@@ -142,6 +155,23 @@ attacker-controlled.
   is marked `Secure` (from `X-Forwarded-Proto`) and which host the
   cross-site check compares a request's `Origin` with (`X-Forwarded-Host`).
   Behind a proxy of your own, set it to that proxy's address.
+
+**A proxy of your own in front of the console must not send its own
+`Authorization` header on to the API.** The API takes an `Authorization`
+header, when there is one, as the caller's credential and then does not
+read the session cookie. A proxy that asks for HTTP basic authentication
+and forwards that header therefore makes every console call answer `401`,
+however the user signed in. Strip it at the proxy. In Caddy:
+
+```
+reverse_proxy 127.0.0.1:8080 {
+	header_up -Authorization
+}
+```
+
+API clients that send a bearer access key need that header to arrive: give
+them a route that does not pass through the basic-auth proxy, or do not
+strip it for them.
 
 **Upgrading an existing deployment:** the fixed subnet and address are a
 change to the compose network, which `up -d` does not apply to a network

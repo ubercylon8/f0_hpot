@@ -69,9 +69,10 @@ focuses the search box).
   Each sensor shows its state as reported by the last heartbeat:
   "running", "failed" with the error text, or "unknown", and how many
   times it has panicked when that is above zero. To reinstall an agent on
-  a host that is still listed, choose **Allow re-enrollment** on its row
-  first: the confirmation explains that the host may then enroll again
-  within one hour, and the row shows until when. Without it the new
+  a host that is still listed, open its drawer and choose **Allow
+  re-enrollment** first: the confirmation explains that the host may then
+  enroll again within one hour, and the drawer and the row show until
+  when. Without it the new
   enrollment is refused (see `docs/AGENT-GUIDE.md`, "Enrolling a host that
   is already enrolled").
   Retiring is server-side dormancy, not uninstall: the agent's key stops
@@ -83,9 +84,13 @@ focuses the search box).
 - **Alert Channels** – webhook / email / syslog / Elasticsearch / Loki.
   Every channel has **edit**, a **test** button, and an enable switch
   (disabling resets the failure counter); failing channels show a failure
-  badge. Editing re-shows a masked `•••` in place of any stored secret —
-  leave it as the mask (or blank) to keep the stored value, or type a new
-  one to replace it; the mask is never written back as a literal secret.
+  badge. The edit form shows a stored secret as an empty field marked
+  "unchanged": leave it empty to keep the stored value, or type a new one
+  to replace it. Changing where a channel sends (its URL, or the SMTP host
+  or port) needs the secret typed again, and the form says so under the
+  secret field: a kept secret is never sent to a new destination. A viewer
+  or analyst sees a channel's URL as its scheme, host and port only
+  (`https://hooks.example.com/…`); operators and admins see all of it.
   Each webhook shows how it proves itself to its receiver: "HMAC
   signature" or "Legacy secret header". A legacy webhook offers **Switch
   to HMAC**; update the receiver to verify `x-f0-signature-256` first
@@ -215,7 +220,7 @@ documents or shortened URLs.
 | ssh | 22-ish | usernames, passwords (to the credential vault), post-login commands |
 | http_login | 8080-ish | login POST creds (user + pass length) |
 | smb | 445 | negotiate probes, **NTLM user/domain/hash** (hashcat format, to the credential vault) |
-| rdp | 3389 | connection probes incl. requested security; **CredSSP/NLA creds** (NTLM, to the credential vault) |
+| rdp | 3389 | **not yet reported for standard RDP clients** (`mstsc`, FreeRDP, common scanners): see `docs/AGENT-GUIDE.md`, the `rdp` row. Do not rely on it in this release |
 | planted_credential | — | bait file reads/tampering/deletion |
 | file_watch | — | access/modification of real sensitive files |
 

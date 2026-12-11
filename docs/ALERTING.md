@@ -144,7 +144,19 @@ switch alone. Health is tracked beside it
   its failing state and last error.
 
 `GET /api/v1/alert-channels` returns each channel's `health`:
-`{state, failingSince, lastSuccessAt, lastError, queued, nextAttemptAt}`.
+`{state, failingSince, lastSuccessAt, lastError, lastErrorClass, queued,
+nextAttemptAt}`. `lastErrorClass` is the kind of the last failure, in the
+API's own words: `HTTP <status>`, `timeout`, `connection refused`,
+`TLS error`, `refused redirect` or `other`; `null` when no failure is
+recorded. The console shows it as a badge beside the last error.
+
+A channel whose stored secret cannot be opened (the API runs with a
+different master key than the one the secret was sealed with, or the
+stored value is damaged) carries `storedSecretError` in the same answer
+and cannot send. The console marks it **stored secret unreadable** and
+turns editing off, so nothing overwrites what is stored. Start the API
+with the right master key; if it already has it, delete the channel and
+add it again, entering the secret anew.
 
 `lastError` is for the console only: anyone with read access sees it on
 the channel and incident pages. It never goes into an alert. An
@@ -264,8 +276,11 @@ recovery messages until they are sent. `channel_recovered`,
 that was announced, so nobody is told of a recovery from something they
 never heard about. `agent_silent` is retried on each worker pass; a held
 `sensor_failed` goes out with the agent's next heartbeat after the hour
-has passed, and is dropped if the agent's sensors are replaced first. The
-two refusal alerts are raised by the refusal itself: one held back is
+has passed. Saving an agent's sensors replaces them: a `sensor_failed`
+held for a sensor that was replaced is deleted, unsent, by the worker's
+next pass (about two seconds later), but it is still sent when a
+heartbeat from that agent arrives before that pass and the hour has
+passed. The two refusal alerts are raised by the refusal itself: one held back is
 raised by the next refusal for the same subject.
 
 Fleet alerts name the agent's host. A hostname shows each control,
@@ -507,8 +522,11 @@ secret header". To switch without losing an alert:
 5. Remove from the receiver the legacy check and the old secret.
 
 An alert the receiver refuses during the switch is not lost: the delivery
-fails and is retried on the schedule above. `{"config":{"signing":"legacy"}}`
-switches a channel back.
+fails and is retried on the schedule above. Switching back needs the
+secret again, because legacy signing sends it on the wire: send the
+channel's config with the secret typed in,
+`{"config":{"url":"<the url>","secret":"<the secret>","signing":"legacy"}}`.
+`{"config":{"signing":"legacy"}}` alone answers `400 secret_required`.
 
 ## Editing channel secrets: blank means keep, not clear
 
@@ -516,8 +534,12 @@ switches a channel back.
 key whose name matches `pass|secret|token|key` (case-insensitive) comes
 back masked as `•••` (`SECRET_MASK` in `apps/api/src/routes/alerts.ts`).
 With a master key, those fields and the channel's `url` are stored
-encrypted; the `url` is shown in the clear to anyone with read access,
-since the console needs it to display the channel.
+encrypted. The `url` is returned whole only to a role with
+`channels:write` (operator, admin). A viewer or analyst gets its scheme,
+host and port followed by `/…` (`https://hooks.example.com/…`): for an
+incoming webhook the path is the credential, and whoever holds it can post
+to the receiver. Two channels on one host then differ, for those roles, by
+label only.
 Because of that, `PATCH /api/v1/alert-channels/:id` treats a secret field
 in the submitted config as **unchanged** if it is omitted, empty, or still
 the mask string — only a genuinely new, non-empty value overwrites what's
@@ -525,7 +547,28 @@ stored. This is deliberate: an edit form that shows the mask (or a UI that
 only sends the fields the user touched) must not be able to overwrite a
 real secret with an empty string just because the user didn't retype it.
 
-The consequence: there is no way to set a secret field to *empty* through
+**A kept secret stays with its destination.** An edit that keeps a stored
+secret (omitted, empty or the mask) may not change where the channel
+sends:
+
+| Kind | What counts as the destination |
+|---|---|
+| `webhook`, `elasticsearch`, `loki` | The `url`'s scheme, host, port and path. A different spelling of the same URL (upper-case host, default port written out) and a changed query string are not a change |
+| `email` | `smtp_host` and `smtp_port` |
+| `syslog` | Holds no secret: host and port change freely |
+
+Nor may it switch a webhook's `signing` from `hmac` to `legacy`, which
+sends the secret itself in a header. In both cases the API answers
+`400 {"error":"secret_required", …}` and changes nothing; send the secret
+again in the same request and it is accepted. Without this rule, anyone
+with `channels:write` could point a channel at a server of their own, press
+**test**, and read a secret the API never shows. In the console the edit
+form says so under the secret field. Changing the label, the filter, the
+throttle mode or `enabled`, or switching to HMAC, never needs the secret.
+The audit row of an edit (`channel.update`) lists the config fields that
+changed, by name only, and `destinationChanged`.
+
+The other consequence: there is no way to set a secret field to *empty* through
 this endpoint — "blank" always means "leave it alone." If you genuinely
 need to clear a stored secret, delete the channel and recreate it.
 Changing a channel's `kind` isn't supported either, for the same

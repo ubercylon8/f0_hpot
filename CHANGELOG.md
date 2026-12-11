@@ -165,6 +165,53 @@ back.
     new API. They send no `eventId` and are not deduplicated; a gateway
     that never reports shows as `unknown`, not silent; an agent that sends
     no sensor state shows its sensors as `unknown`.
+23. **A deployment still running on a placeholder token will not start.**
+    Earlier versions of `deploy/.env.example` shipped `F0_ADMIN_TOKEN`,
+    `F0_INTERNAL_SECRET` and `F0_ENROLLMENT_TOKEN` with values beginning
+    `change-me`. Those values are public. The API now refuses to start
+    while any of the three begins with `change-me`, the gateway does the
+    same for `F0_INTERNAL_SECRET`, and the MCP server (stdio) for
+    `F0_API_TOKEN`; each names the variable. Before you upgrade, look in
+    `deploy/.env`. Replace each such value with a real one (`openssl rand
+    -hex 32`), or delete the line and run the installer again, which
+    generates it and says so. The gateway reads the same `.env`; if yours
+    runs elsewhere, give it the new `F0_INTERNAL_SECRET` too. Agents
+    already enrolled keep working (they hold their own key); use the new
+    enrollment token for the next host. Treat anything such a deployment
+    held as read by others. `deploy/.env.example` now leaves the three
+    empty.
+24. **The first start with a master key compacts the database once**,
+    whether or not anything is left to seal. The release before this one
+    did not overwrite deleted rows, so a deleted channel's secret or a
+    deleted signing key could still sit in the file's free pages. Allow
+    for the time and the free disk space described under "Encrypting
+    secrets at rest".
+25. **Editing a channel: a kept secret stays with its destination.** A
+    `PATCH /api/v1/alert-channels/:id` that changes where the channel
+    sends (the URL's scheme, host, port or path; for email the SMTP host
+    or port), or switches a webhook from `hmac` to `legacy` signing, while
+    keeping the stored secret, now answers `400 secret_required`. Send the
+    secret in the same request. A script that repoints a channel must be
+    changed; edits to the label, the filter, the throttle mode or
+    `enabled` are not affected. The console's edit form says so under the
+    secret field.
+26. **The last admin key cannot be removed.** With no `F0_ADMIN_TOKEN`
+    set, `DELETE /api/v1/auth/keys/:id` answers `409 last_admin_key` for
+    the last usable admin key; with `F0_OPEN_MODE=1` and no other
+    credential, it answers the same for the last key of any role, since
+    deleting it would open the API to everyone again. Create another admin
+    key first, or set `F0_ADMIN_TOKEN`.
+27. **A viewer or analyst no longer reads a channel's whole URL.**
+    `GET /api/v1/alert-channels` returns `url` in full only to a role with
+    `channels:write` (operator, admin). Other roles get the scheme, host
+    and port followed by `/…`, because the path of an incoming webhook is
+    its credential. An integration that reads channel URLs needs an
+    operator or admin key.
+28. **A server error no longer carries its cause.** Every `5xx` answer is
+    `{"error":"internal_error","message":"Internal server error",
+    "requestId":"<id>"}`; the cause is in the API's log under that id.
+    `4xx` answers are unchanged. Three `500` answers keep a code of their
+    own: `route_unclassified`, `secret_unreadable` and `audit_unavailable`.
 
 #### Encrypting secrets at rest
 
@@ -184,9 +231,11 @@ protects nothing.
    the `api` service yourself), and the file must be readable by uid 1000.
 3. Restart the API (`docker compose -f deploy/docker-compose.yml up -d`).
    Before it answers requests, it seals every stored secret and then
-   compacts the database file so no plaintext copy remains (the first
-   start after the upgrade may already have compacted it once, for the
-   converted incidents: note 1). Compaction takes time in proportion to
+   compacts the database file so no plaintext copy remains. It compacts
+   on this first start with a key even when there is nothing to seal,
+   because rows deleted under the earlier release were not overwritten
+   (the first start after the upgrade may already have compacted it once,
+   for the converted incidents: note 1). Compaction takes time in proportion to
    the file and needs free disk of about twice the compacted database;
    the Settings page shows administrators when it is still pending, and
    it is retried at each start.
@@ -290,6 +339,23 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   as, at every start, and refuses to start if it cannot.
 - `scripts/e2e/pipeline.mjs`: console outage, channel outage, crash, burst
   and recovery-storm checks against a real API, gateway and agent.
+- `scripts/e2e/security.mjs`: twelve checks of the security properties in
+  `docs/SECURITY-OVERVIEW.md` against a running stack it starts itself
+  (API with a master key, gateway, MCP over HTTP, a real agent, a local
+  alert receiver). `pnpm e2e` runs it after the pipeline checks.
+- `pnpm e2e:ui` (`scripts/e2e/run-ui.mjs`) runs every console suite and
+  exits non-zero if any of them failed.
+- **Placeholder credentials are refused.** The API, the gateway and the
+  MCP server will not start with a token that begins `change-me`; the
+  installer replaces such a value with a generated one (upgrade note 23).
+- **The last admin key is protected** (`409 last_admin_key`, upgrade note
+  26).
+- Semgrep rules for the API and the agent's sensors, each with a fixture
+  and a canary: `sensors-no-exec-in-handler`, `no-string-sql-concat`,
+  `no-plaintext-http-urls-in-api`, `no-hardcoded-secrets`.
+- A channel's `health` carries `lastErrorClass` (`HTTP <status>`,
+  `timeout`, `connection refused`, `TLS error`, `refused redirect`,
+  `other`).
 
 ### Changed
 
@@ -377,6 +443,42 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   passes. A source address in a syslog or Loki incident line can no longer
   add a line or a field, and an alert a sender cannot render fails alone
   instead of holding back its channel's queue.
+- **A kept channel secret cannot be sent somewhere new** (upgrade note
+  25). The audit row of a channel edit lists the config fields that
+  changed, by name, and whether the destination changed.
+- **A channel's URL is whole only for `channels:write`** (upgrade note
+  27).
+- **A reveal is recorded before it is answered.** The audit row of a
+  credential reveal is written first; if it cannot be written the API
+  answers `500 audit_unavailable` and sends no value.
+- **Server errors are generic** (upgrade note 28).
+- **The gateway forwards only what has the shape of a token id.** A host
+  label, first path segment, DNS label or SMTP recipient that is not in
+  the id alphabet or is longer than 64 characters is neither forwarded
+  nor looked up, so a name of 127 labels no longer costs 127 requests and
+  no path segment can name another API route.
+- An audit row's detail is at most 4 KiB; a larger one is stored as
+  `{"truncated":true,"bytes":n}`. `keyId` (release signing) and `certId`
+  (code signing) are at most 64 characters.
+- An agent has at most 64 sensors (`PUT /api/v1/agents/:id/sensors`
+  answers `400` for more), the number a heartbeat reports. The agent logs
+  how many sensor states it left out of a heartbeat.
+- A heartbeat with an invalid body from an authenticated agent answers
+  `400`; it used to answer `401`, as if the agent's key were wrong.
+- The memo and `host` of a honeypot token made for a sensor hold the
+  agent's hostname as the alerts show it, without control or
+  direction-changing characters.
+- The console renders every value that comes from an agent, an attacker
+  or another user as inert text on the Dashboard, Tokens, Agents,
+  Incidents, Channels and Settings pages, and encodes such a value when
+  it goes into a link.
+- `deploy/.env.example` holds no token value. The installer reads a token
+  line in any form Compose reads (indented, `export`, spaces around `=`,
+  quoted) and keeps it; a line naming a token in a form it cannot read
+  stops the install before anything is written, where it used to append
+  a second token.
+- The release workflow writes the signing key file with owner-only
+  permissions.
 
 ### Removed
 
@@ -400,6 +502,41 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   `revoke_token` with `x?hard=true` deleted the token and its history, and
   `../agents/<id>` reached another route. Ids are now checked against the
   shape the API gives them, and percent-encoded, before any request.
+- The SSH honeypot sent its protocol prefix twice (`SSH-2.0-SSH-2.0-…`)
+  when the configured banner already began with it, which marks a server
+  as not a real one. The banner now has one prefix. Agents send the
+  doubled banner until they are upgraded.
+- An SSH banner holding a control character, longer than 200 bytes or
+  empty made the sensor refuse every client while it reported `running`.
+  The sensor now sends the default banner and logs why.
+- A deployment error longer than 500 bytes was refused by the API and
+  resent by the agent until it restarted. The agent now cuts it to 500
+  bytes.
+- A newline in a DNS query name or in a source address reported by an
+  agent could add lines to an alert email, including a forged "Reported
+  by agent" line. Every such field is now written on one line.
+- On the first start with a master key, secrets in rows deleted under
+  the earlier release stayed in the database file when nothing was left
+  to seal, and the status said no compaction was pending (upgrade note
+  24).
+- Three of the Semgrep rules could never match: their paths needed a
+  directory above the repository, and one held its condition outside the
+  pattern. They are repaired and tested.
+- The Add agent dialog said that enrolling again with the same hostname
+  re-keys the agent. It is refused until **Allow re-enrollment** is
+  chosen in the agent's drawer; the dialog now says so.
+- The API logged "listening on undefined" at start; it logs the address
+  it is bound to.
+- `deploy/.env.example` pointed `F0_GEOIP_DB` at `/data/…`; Compose
+  mounts the database under `/geoip`.
+
+### Known issues
+
+- **The `rdp` sensor does not report connections from standard RDP
+  clients** (`mstsc`, FreeRDP, the common scanners): it reads the first
+  byte of the X.224 connection request as the PDU type, where those
+  clients send the length first. Do not rely on it to see RDP connection
+  attempts in this release; see the `rdp` row in `docs/AGENT-GUIDE.md`.
 
 ### Security
 
@@ -423,7 +560,13 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   forward-only.
 - **Gateway:** Semgrep rules that can actually fail now guard the gateway
   (`gateway-no-dangerous-import`, `gateway-no-eval`,
-  `gateway-no-process-escape`), proven by fixtures and a canary in CI.
+  `gateway-no-process-escape`); all seven of the project's rules are
+  proven by a fixture and a canary each in CI. Only id-shaped candidates
+  reach the API.
+- **Channels:** a stored secret is write-only and stays with its
+  destination; a webhook URL is whole only for `channels:write`.
+- **Credentials of the deployment:** a placeholder token stops the start;
+  the last admin key cannot be removed.
 - **Release signing:** CI-built agents carry the update key; releases
   carry an SBOM and provenance. The release workflow has not yet been run
   with the real signing secret.

@@ -115,7 +115,9 @@ ssh -p 12222 admin@127.0.0.1          # any password → captured
 # HTTP login honeypot
 curl -s "http://127.0.0.1:18081/?user=admin&pass=hunter2"
 
-# SMB / RDP: use any scanner against 127.0.0.1:1445 / :13389
+# SMB: use any scanner against 127.0.0.1:1445
+# RDP (:13389): standard clients and scanners are not reported in this
+# release (docs/AGENT-GUIDE.md, the `rdp` row)
 ```
 
 Open the console → **Incidents** appear within seconds.
@@ -124,7 +126,8 @@ Open the console → **Incidents** appear within seconds.
 
 | Token | Works locally? | Notes |
 |---|---|---|
-| http_login, ssh, smb, rdp honeypots | ✅ | fully functional on high ports |
+| http_login, ssh, smb honeypots | ✅ | fully functional on high ports |
+| rdp honeypot | ⚠️ | listens, but does not yet report connections from standard RDP clients (`docs/AGENT-GUIDE.md`, the `rdp` row) |
 | cloned_website | ✅ | clone any public page; a page on `localhost` or a private address is refused unless the API runs with `F0_CLONE_ALLOW_PRIVATE=1` |
 | pdf_doc, aws_keys, azure_config | ✅ | decoys generate fine; cloud detection needs cloud wiring |
 | dns | ⚠️ | gateway listens on :15353/udp — test with `dig -p 15353 @127.0.0.1 <id>.tokens.example.com` |

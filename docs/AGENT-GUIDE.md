@@ -111,7 +111,15 @@ not itself run the agent loop:
   hardens the process (`NoNewPrivileges=yes`, `ProtectSystem=full`) while
   leaving the state directory and the binary's own directory writable —
   the latter because self-update replaces the executable in place, and a
-  read-only binary directory makes that impossible.
+  read-only binary directory makes that impossible. The unit starts the
+  binary at the path `--install` was run from, as root, and `--install`
+  does not move it or change its owner or mode. Before you run
+  `--install`, put the binary in a directory of its own that root owns and
+  nobody else can write (for example `install -d -m 755 -o root -g root
+  /opt/f0-deception` and `install -m 755 -o root -g root
+  f0-deception-agent /opt/f0-deception/`), and run it from there: whoever
+  can write the binary or its directory runs code as root at the next
+  start.
 - **Windows** (`agent/install_windows.go`, `agent/service_windows.go`):
   connects to the Windows Service Control Manager and creates a real
   service running as `LocalSystem`, with automatic-restart recovery
@@ -137,9 +145,9 @@ Enrollment refused: An agent named <hostname> is already enrolled. Ask an operat
 This is what you see when you reinstall an agent on a host whose record is
 still in the console. To let it through:
 
-1. On the Agents page, choose **Allow re-enrollment** on that host's row
-   (the operator or admin role). The row shows until when the window is
-   open: one hour.
+1. On the Agents page, click that host's row to open its drawer and choose
+   **Allow re-enrollment** there (the operator or admin role). The drawer
+   and the row show until when the window is open: one hour.
 2. Run the enrollment one-liner on the host again within that hour.
 
 One enrollment in the window replaces the agent's key and closes the
@@ -169,10 +177,10 @@ crashing the sensor.
 
 | Kind | File | Config fields | Notes |
 |---|---|---|---|
-| `ssh` | `agent/internal/sensors/ssh.go` | `port` (default `2222`), `banner`: the identification line it sends (default `SSH-2.0-OpenSSH_9.6`; a value without the `SSH-2.0-` prefix gets it, and the prefix is never sent twice) | Accepts *any* password for *any* user — that's the point — and captures the attempted credentials plus, on interactive login, the command and environment. The password goes to the console's credential vault; the agent log records the username, the password's length and the commands, never the password. Each connection gets 30 seconds idle and 300 seconds in total. |
+| `ssh` | `agent/internal/sensors/ssh.go` | `port` (default `2222`), `banner`: the identification line it sends (default `SSH-2.0-OpenSSH_9.6`; a value without the `SSH-2.0-` prefix gets it, and the prefix is never sent twice; a value that holds a control character, is longer than 200 bytes or is empty is not one a client accepts, so the default is sent instead and the agent's log says why) | Accepts *any* password for *any* user — that's the point — and captures the attempted credentials plus, on interactive login, the command and environment. The password goes to the console's credential vault; the agent log records the username, the password's length and the commands, never the password. Each connection gets 30 seconds idle and 300 seconds in total. |
 | `http_login` | `agent/internal/sensors/httplogin.go` | `port` (default `8081`), `app_name` (default `Router Admin`), `alert_on_get` (bool, default `false`) | Serves a fake login form; a `POST /login` always reports the attempt and returns 503. With `alert_on_get: true`, a plain page view alerts too — off by default so a scanner's GET doesn't also fire. |
 | `smb` | `agent/internal/sensors/smb.go`, `smb1.go` | `port` (default `445`) | Answers SMB2 and SMB1 negotiation (a non-SMB payload is reported as a probe, a negotiation as an incident of its own), then runs one NTLM challenge round in session setup and refuses the logon. A client that authenticates with NTLM (SMB2, or SMB1 with extended security) is captured as username, domain, workstation and its NTLM response as a hashcat line scored against the challenge the sensor issued; an SMB1 client using legacy security is captured as username, domain and the password bytes it sent. The hashcat line goes to the console's credential vault. Not captured: Kerberos, and anything after the logon (shares and files are not emulated). |
-| `rdp` | `agent/internal/sensors/rdp.go`, `rdp_credssp.go` | `port` (default `3389`) | Parses the X.224 connection request (requested protocols and, for some clients, the username via a cookie routing token), reports it and replies with a connection confirm. A client that asks for NLA is taken into TLS with a self-signed certificate made when the sensor starts, and its CredSSP NTLM exchange is captured: username, domain, workstation and the NTLM response as a hashcat line (to the credential vault). A client that asks for plain TLS or standard RDP security is reported as a connection only; no credentials are captured there, nor from Kerberos, and no session is emulated after authentication. |
+| `rdp` | `agent/internal/sensors/rdp.go`, `rdp_credssp.go` | `port` (default `3389`) | **Known issue: connections from standard RDP clients are not reported yet.** The handler reads the first byte after the TPKT header as the X.224 PDU type (`0xe0`), where a conforming client (`mstsc`, FreeRDP, the common scanners) sends the length indicator first and the type second. Such a connection is closed without an incident, so nothing below happens for it. A sender that puts `0xe0` first is reported as a `connection_request` with its source address and the security it asked for, and answered with a connection confirm; if it asked for NLA it is taken into TLS with a self-signed certificate made when the sensor starts, and its CredSSP NTLM exchange is captured (username, domain, workstation and the NTLM response as a hashcat line, to the credential vault). The username from a `mstshash` cookie is not reported. No session is emulated after authentication. Until this is fixed, do not rely on the `rdp` sensor to see RDP connection attempts; the `smb` and `ssh` sensors are not affected. |
 | `planted_credential` | `agent/internal/sensors/planted.go` | `path` (**required**), `label` (default: `path`), `content` (default: a canned bait file), `interval_seconds` (default `5`) | Writes a bait file (creating parent directories as needed) if it doesn't already exist, then polls its access/modification signature. Any access — read or write — reports a high-severity trigger; a deletion reports once and the sensor stops (re-plant to resume). Subject to limitation 1 above. |
 | `file_watch` | `agent/internal/sensors/filewatch.go` | `path` (**required**), `label` (default: `path`), `interval_seconds` (default `5`), `watch_atime` (bool, default `true`) | Watches an *existing* file you did not create (`/etc/shadow`, a browser cookie store, a KeePass database) for any change to its modification time, and — unless `watch_atime` is set to `false` — its access time. Same read-detection caveat as `planted_credential`. |
 
@@ -266,7 +274,12 @@ Each heartbeat reports, for every sensor the agent runs, its state —
 handler has panicked. The Agents page shows each sensor as "running",
 "failed" (with the error text) or "unknown", and its panic count when it
 is above zero. An agent from before this release reports nothing, and its
-sensors show "unknown".
+sensors show "unknown". Beside the state is the time it was reported. It
+is marked "old" when it is more than five minutes behind the agent's last
+heartbeat: the agent is still heard from but has stopped reporting that
+sensor, so the state shown may no longer hold. An agent reports at most 64
+sensors a heartbeat, the most the console lets you configure for one
+agent; one that somehow runs more logs how many it left out.
 
 The honeypots are built to survive hostile input: every connection handler
 and every sensor's start runs under a panic guard, so a panic is logged

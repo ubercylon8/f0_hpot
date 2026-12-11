@@ -83,14 +83,14 @@ The four roles are fixed bundles of permissions (`packages/shared/src/security.t
 
 | Permission | What it allows | viewer | analyst | operator | admin |
 |---|---|:-:|:-:|:-:|:-:|
-| `read` | Every read-only route. Captured credentials are redacted and channel secrets masked | ✓ | ✓ | ✓ | ✓ |
+| `read` | Every read-only route. Captured credentials are redacted, channel secrets masked, and a channel's URL cut to its scheme, host and port unless the role also has `channels:write` | ✓ | ✓ | ✓ | ✓ |
 | `incidents:triage` | Acknowledge incidents, write notes | | ✓ | ✓ | ✓ |
 | `credentials:reveal` | Reveal a captured credential ([below](#captured-credentials)) | | ✓ | | ✓ |
 | `tokens:write` | Create, change and delete tokens and their files; clone a website; post an incident by hand | | | ✓ | ✓ |
 | `agents:write` | Sensors, deployments, rename and retire agents, enrollment tokens, view the bootstrap enrollment token, open a re-enrollment window | | | ✓ | ✓ |
-| `channels:write` | Alert channels, test sends, retrying a delivery | | | ✓ | ✓ |
+| `channels:write` | Alert channels, test sends, retrying a delivery; reading a channel's whole URL | | | ✓ | ✓ |
 | `releases:write` | Build, sign and code-sign agent releases; release keys and signing certificates | | | | ✓ |
-| `keys:manage` | Create and revoke access keys | | | | ✓ |
+| `keys:manage` | Create and revoke access keys (but not the last admin key, below) | | | | ✓ |
 | `audit:read` | Read the audit log | | | | ✓ |
 
 The operator role cannot reveal credentials on purpose: the people who
@@ -112,7 +112,9 @@ principal, and one hook compares the principal with the declaration:
   console credentials;
 - a route that declares nothing answers `500 route_unclassified` to every
   caller, so a forgotten declaration fails closed. A test walks the route
-  table and fails the build if any route lacks a declaration.
+  table and fails the build if any route lacks a declaration, if a route
+  that changes something asks for `read` alone, or if the table of every
+  route with its permission differs from the one written in the test.
 
 Presented secrets (agent key hashes, the admin token, the internal secret,
 the bootstrap enrollment token, session ids) are compared in constant time.
@@ -125,6 +127,25 @@ have the `admin` role. Open mode is for a local demonstration only: it is
 written to the audit log at start, logged as a warning, and shown to
 administrators in the console. The deployment the installer builds always
 sets an admin token and an internal secret and never runs open.
+
+**The last admin key.** While no `F0_ADMIN_TOKEN` is set, revoking the last
+usable admin key (one that has not expired) is refused with
+`409 last_admin_key`: nobody could manage keys afterwards. Where
+`F0_OPEN_MODE=1` is set and neither `F0_ADMIN_TOKEN` nor
+`F0_INTERNAL_SECRET` is, revoking the last key of any kind is refused the
+same way, so open mode does not return once the first key has ended it.
+The answer says what to do: create another admin key first, or set
+`F0_ADMIN_TOKEN`. The rule covers revoking only: a last admin key that
+reaches its expiry is not replaced, so give that key no expiry or renew it
+in time.
+
+**Placeholder credentials.** The API refuses to start when
+`F0_ADMIN_TOKEN`, `F0_INTERNAL_SECRET` or `F0_ENROLLMENT_TOKEN` begins with
+`change-me`, the placeholder an earlier `deploy/.env.example` shipped: such
+a value is public. The gateway refuses the same for `F0_INTERNAL_SECRET`,
+and the MCP server's stdio transport for `F0_API_TOKEN`. The example file
+now leaves the three empty, and the installer generates a value for one
+that is empty or still a placeholder.
 
 Agents do not use their key to update themselves: an agent fetches its
 update manifest and binaries without any credential from
@@ -193,7 +214,9 @@ itself.
 The audit log is a table in the API's database. Each row holds the time,
 the actor (kind `key`, `env_admin`, `agent`, `system` or `anonymous`, with
 its id, label and role), the action, the target, the source address, the
-outcome (`ok`, `denied`, `error`) and a detail object.
+outcome (`ok`, `denied`, `error`) and a detail object. A detail whose JSON
+is over 4 KiB is stored as `{"truncated": true, "bytes": <size>}`, so no
+request can grow the table by more than that a row.
 
 **Recorded:**
 
@@ -207,7 +230,11 @@ outcome (`ok`, `denied`, `error`) and a detail object.
   revoked, and a use of an expired key (once an hour per key);
 - every credential reveal (the names revealed, never a value), every view
   of the bootstrap enrollment token, and every read of the audit log
-  itself;
+  itself. A reveal's row is written before the values are sent: when it
+  cannot be written, the reveal answers `500 audit_unavailable` and sends
+  no value;
+- a channel edit, with the names of the config fields that changed (never
+  a value) and whether the destination changed;
 - an incident posted by hand with a console key or the admin token;
 - an agent enrolled, an enrollment refused, an agent report refused;
 - start-up events: open mode in effect, plaintext mode in effect, secrets
@@ -258,6 +285,21 @@ administrators a standing warning in the console.
 Access keys, agent keys, enrollment tokens and session ids are stored as
 SHA-256 hashes; the server never needs them back.
 
+**Channel secrets are write-only and cannot be redirected.** No route
+returns a channel's `secret`, `smtp_pass` or `password`: they read `•••`.
+An edit that keeps a stored secret (one not entered again in the same
+request) may not change where the channel sends, which is the URL's
+scheme, host, port and path for a webhook, Elasticsearch or Loki channel
+and the SMTP host and port for email; nor may it switch a webhook from
+HMAC to legacy signing, which sends the secret itself. The API answers
+`400 secret_required` and changes nothing. Otherwise a user with
+`channels:write` could point a channel at a server of their own and
+receive the secret they were never shown. A channel's `url` is returned
+whole only to a role with `channels:write` (operator, admin): a viewer or
+analyst reads its scheme, host and port followed by `/…`, because for an
+incoming webhook the rest of the URL is the credential. Host fields that
+are not secrets (`smtp_host`, a syslog `host`) are shown to every role.
+
 **How.** `F0_MASTER_KEY` (32 bytes, base64), or `F0_MASTER_KEY_FILE` naming
 a file that holds it, is the key-encryption key. It never enters the
 database. It wraps random 32-byte data keys stored in the `data_keys`
@@ -266,15 +308,22 @@ table, and values are sealed with a data key as
 AES-256-GCM with a random 96-bit nonce per value, and additional data
 `<table>.<column>:<row id>`, so a sealed value moved to another row or
 column does not open. SQLite runs with `secure_delete` on, so deleted
-values are overwritten in the file.
+values are overwritten in the file from then on; what a version before
+that setting deleted is removed by the one compaction of rule 1.
 
 **Start-up rules:**
 
-1. A master key and no data key yet: the API creates one.
+1. A master key and no data key yet (the first start with a master key):
+   the API creates one and, in the same transaction, marks the database
+   for one compaction.
 2. A master key: the API seals every listed value that is still plaintext,
-   in batches, before it listens. If it sealed anything, it then compacts
-   the whole database file (`VACUUM` and a truncating WAL checkpoint) so
-   no old plaintext copy stays in it. Until that has succeeded,
+   in batches, before it listens. If it sealed anything, or this is the
+   first start with a master key, it then compacts the whole database file
+   (`VACUUM` and a truncating WAL checkpoint) so no old plaintext copy
+   stays in it: neither the values just sealed nor secrets deleted earlier
+   (a removed channel, a deleted release key), which an earlier version
+   left in the pages it freed. On the first start with a key this happens
+   even when nothing was left to seal. Until it has succeeded,
    `GET /api/v1/status` shows administrators `secretsScrubPending`, and it
    is tried again at every start.
 3. Data keys exist but no master key is configured, or the key does not
@@ -325,7 +374,9 @@ therefore see only the redacted event.
 **Reveal** is the one way a value leaves the API:
 `POST /api/v1/incidents/:id/reveal` (`credentials:reveal`: the analyst and
 admin roles). It is audited as `credential.reveal` with the names
-revealed, limited to 30 a minute per principal, and answered with
+revealed, and the audit row is written first: a reveal that cannot be
+recorded answers `500 audit_unavailable` and returns nothing. It is
+limited to 30 a minute per principal, and answered with
 `cache-control: no-store`. It answers `410` once the values have expired;
 a partial answer names the expired entries. No MCP tool reveals a
 credential. The console shows a value only while the incident panel is
@@ -481,6 +532,8 @@ into the protected directory and read it back, it deletes the old copy.
 |---|---|
 | The gateway runs no process, touches no file system and loads no code at run time | Semgrep rules `gateway-no-dangerous-import`, `gateway-no-eval` and `gateway-no-process-escape` over `apps/gateway/src` (`.semgrep.yml`): no import or require of `child_process`, `fs` and its sub-paths, `worker_threads`, `vm`, `cluster`, `sqlite`, `inspector` or `repl`, no `eval` or `Function`, no string timers, no `process.binding`, `dlopen`, `mainModule` or `_linkedBinding`. `scripts/ci/semgrep-test.sh` runs the rules' fixtures through `semgrep --test` and proves a violation in the real directory fails the scan; the Semgrep workflow is a blocking check |
 | No request path maps to a file | Token artifacts are rows in the database, read through the API; the gateway holds no database and no disk state |
+| Only a token id reaches the API from the gateway | Every candidate the gateway takes from a host name, the first path segment, a DNS name or an SMTP recipient is checked against the shared token id shape (`tokenIdSchema`: the id alphabet, at most 64 characters) before it is forwarded or placed in an API path (`apps/gateway/src/candidates.ts`). `..`, an encoded dot, an upper-case or over-long label is answered as an unknown token is, without a request to the API; of a DNS name with many labels only those with the id shape are forwarded |
+| A server error tells the caller nothing internal | The API answers every `5xx` with `{"error":"internal_error","message":"Internal server error","requestId":"<id>"}` and logs the error with that id; a database or library message never reaches the caller. `4xx` answers keep their own words. Three `500` answers are written on purpose and keep their code: `route_unclassified`, `secret_unreadable` and `audit_unavailable` |
 | Every input from an attacker is capped | The gateway cuts each event to `EVENT_CAPS` (`packages/shared/src/incident.ts`): each header value 1 024 characters, 32 headers, an SMTP sender and each recipient 320, a path 2 048, a DNS name 255, a subject 200 (`apps/gateway/src/event-caps.test.ts`). The API's `reportedEventSchema` refuses (`400`), from any sender, an event whose source address, HTTP path, host, user agent, referrer, language or headers, DNS name, or SMTP sender, recipient or subject exceeds those caps. Every other field, an agent's `detail` included, passes through as posted and is bounded only by the incident route's body limit of 128 KiB (`413` above it). The gateway's artifact caches hold 1 000 entries, oldest out |
 | A gateway compromise is not a console compromise | `F0_INTERNAL_SECRET` is admitted only on `POST /api/v1/incidents` and the gateway-only routes (`401` elsewhere). The gateway-only routes (`/api/v1/tokens/:id/internal-config`, `internal-page`, `internal-image` and `/api/v1/internal/gateway-status`) refuse console keys and the admin token (`403`); `POST /api/v1/incidents` also admits a console principal with `tokens:write` |
 | Rate limits | 300 requests a minute per client address; sign-in and enrollment 10 a minute per address; reveal 30 a minute per principal; incident reports 600 a minute per agent (the gateway is exempt). `429` with `Retry-After` |
@@ -492,6 +545,16 @@ The Semgrep rules are a syntactic guard, not a sandbox: a module name the
 code computes at run time, the gateway's third-party dependencies, and the
 workspace packages it imports (`packages/shared`, `packages/tokens-core`)
 are not covered and remain a reviewer's obligation.
+
+`.semgrep.yml` holds four more rules, blocking like the gateway's and
+tested the same way (a fixture and a canary each): `sensors-no-exec-in-handler`
+(no `exec.Command` in `agent/internal/sensors`), `no-string-sql-concat`
+(no `run` or `exec` of a string built with `+` in `apps/api/src`),
+`no-plaintext-http-urls-in-api` (no literal `http://` URL to another host
+in `apps/api/src`) and `no-hardcoded-secrets` (a variable named like a
+credential given a string literal of eight characters or more; tests and
+the e2e scripts are left out). They catch one spelling each and are no
+proof of absence.
 
 ## Outbound requests
 
@@ -507,6 +570,15 @@ website clones.
   carries only a reason class (`HTTP 503`, `timeout`, `connection
   refused`, `TLS error`, `refused redirect`, `other`), never the receiver's
   text. Channel URLs are at most 2 048 characters on create and update.
+- **What is sent in cleartext.** The API encrypts a delivery only when the
+  channel's own settings do. Email is sent over SMTP with STARTTLS when
+  the server offers it and in cleartext when it does not: there is no
+  setting that requires TLS, so someone on the path who removes the offer
+  reads the alert and the SMTP password. Syslog is sent over UDP, always
+  in cleartext. A webhook, Elasticsearch or Loki channel whose URL begins
+  `http://` sends the alert, its basic-auth password and, for a legacy
+  webhook, the secret in cleartext. Use `https://` URLs, and keep email
+  and syslog receivers on a network you trust.
 - **Webhook signatures.** A webhook channel with a secret signs each
   attempt with `x-f0-signature-256: t=<unix seconds>,v1=<hex
   HMAC-SHA256(secret, "<t>." + body)>` and does not send the secret. New
@@ -595,6 +667,16 @@ nobody assumes it is.
 - **Alert channels may send to private addresses.** Internal SIEMs are the
   usual receiver, so a user with `channels:write` can point a channel at
   any address the API host reaches.
+- **Email, syslog and `http://` channels are not encrypted**
+  ([Outbound requests](#outbound-requests)).
+- **The RDP sensor does not report standard RDP clients.** It reads the
+  first byte of the X.224 connection request as the PDU type, where a
+  conforming client (`mstsc`, FreeRDP, the common scanners) sends a length
+  first, so their connections are dropped unreported and no NLA credential
+  is captured from them. Only a sender that omits that length byte is
+  reported. Do not count on the `rdp` sensor in this release.
+- **A last admin key that expires locks key management** until
+  `F0_ADMIN_TOKEN` is set: only revoking it is refused.
 - **The console's content security policy allows inline styles**
   (`style-src 'self' 'unsafe-inline'`). The console's toast and dialog
   components insert `<style>` elements at run time, and a static file
@@ -655,12 +737,23 @@ after the table names what has none. Run the API tests with
 | Claim | Check |
 |---|---|
 | Every route declares a permission or a scope, and every write route an audit action | `apps/api/src/authz.test.ts`: "every route is classified, and every write route names an audit action" |
+| The permission table cannot drift unnoticed | `authz.test.ts`: "no route is undeclared, and none that changes something asks for read alone", "the access table is exactly this one" |
+| A placeholder credential stops the start | `authz.test.ts`: "the API refuses to start while a token still begins with change-me, naming the variable"; `apps/gateway/src/startup.test.ts`: "refuses an internal secret that is still a placeholder, naming the variable only"; `deploy/install-lib.test.mjs`: "a placeholder token counts as unset: a real one is generated, with a note", "the shipped deploy/.env.example holds no credential: the installer generates all three" |
+| The last admin key cannot be revoked, and open mode does not return | `apps/api/src/auth.test.ts`: "the last usable admin key cannot be revoked while no admin token is set", "with an admin token set, the last admin key can be revoked" |
+| A kept channel secret cannot be sent somewhere new | `apps/api/src/alert-channel-redirect.test.ts`: "an Elasticsearch channel: a new url with the password kept is refused and nothing is sent there", "an HMAC webhook: switching to legacy and then moving the url sends the secret nowhere", "an email channel: a new SMTP host or port with the password kept is refused" |
+| A role without `channels:write` reads no more of a channel URL than its origin | `alert-channel-redirect.test.ts`: "is whole for a role that may edit channels and cut to its origin for one that may not" |
+| A `5xx` answer carries no internal text | `apps/api/src/error-handler.test.ts`: "is the fixed body with the request id, and the thrown text is only in the log" |
+| An audit detail is bounded | `apps/api/src/audit.test.ts`: "a detail over 4 KiB is replaced by its size" |
+| A reveal that cannot be audited reveals nothing | `apps/api/src/vault.test.ts`: "a reveal that cannot be audited reveals nothing" |
 | An undeclared route is refused | `authz.test.ts`: "an undeclared route answers 500 route_unclassified to everyone" |
 | Each role gets exactly its permissions | `authz.test.ts`: the `describe.each` over the roles against `MATRIX`, one route per permission |
 | An expired key is refused | `apps/api/src/sessions.test.ts`: "an expired key is refused like an unknown one" |
 | The console signs in with a session and stores no key; a viewer sees no write control; sign-out ends the session | `scripts/e2e/session-ui.mjs`, checks 1–3, 7 and 9 (needs the demo stack, see `AGENTS.md`) |
 | A cross-site write with the cookie is refused | `sessions.test.ts`: "refuses a cross-site write made with the cookie" |
 | No secret is readable in a database written with a master key | `apps/api/src/sealed-secrets.test.ts`: "a database written with a master key holds none of the secrets"; `apps/api/src/vault.test.ts`: "with a master key the stored value is sealed" |
+| Secrets deleted before the first keyed start do not stay in the file | `sealed-secrets.test.ts`: "the first start with a master key compacts once, even when nothing is left to seal" |
+| An alert email's lines cannot be forged by an event | `apps/api/src/alerts/render.test.ts`: "an email's lines cannot be forged by a DNS query name", "an email's lines cannot be forged by a source address or an HTTP field" |
+| The gateway asks the API about token ids only | `apps/gateway/src/candidates.test.ts`: "asks the API nothing for a first segment that is not a token id", "a DNS name of 127 labels gives only the labels with the id shape, each once" |
 | The API will not start without the key once secrets are sealed | `apps/api/src/sealing.test.ts`: "rule 3: refuses to start without the key once data keys exist" |
 | An SSH password reaches no stored event, alert or read route; reveal is role-gated and audited | `vault.test.ts`: "an SSH login's password is in no stored event, alert payload or read route", "reveal as %s", "a reveal writes an audit row without the value" |
 | An MCP tool returns what the API returned for the caller's key | `apps/mcp/src/http.test.ts`: "a tool result is what the API returned for that key" |
@@ -674,7 +767,7 @@ after the table names what has none. Run the API tests with
 | Every fuzz target runs in CI | `agent/internal/sensors/fuzz_test.go`: `TestEveryFuzzTargetRunsInCI`, and the step "Fuzz the sensor parsers (10 s per target)" in `.github/workflows/ci.yml` |
 | An older signed manifest is not applied | `agent/internal/update/update_test.go`: `TestAnOlderSignedManifestIsNotApplied` |
 | Silence and sensor failures raise alerts | `agent-monitor.test.ts`: "raises agent_silent after 5 minutes without a heartbeat", "raises sensor_failed for a failed sensor and for a rise in panics" |
-| The gateway rules can fail | `sh scripts/ci/semgrep-test.sh` (fixtures through `semgrep --test`, then a `child_process` import written into the real gateway directory must fail the scan) |
+| Every Semgrep rule can fail | `sh scripts/ci/semgrep-test.sh` (each rule's fixture through `semgrep --test`, then for each rule a violation written into a real directory it covers must fail the scan under that rule's id; a rule with no fixture or no canary fails the script) |
 | `SIGTERM` ends the API within 10 seconds with a clean database | `apps/api/src/shutdown.test.ts`: "SIGTERM ends the process within 10 seconds and leaves a clean database" |
 | The alert pipeline still survives outages, crashes and bursts | `node scripts/e2e/pipeline.mjs` (self-contained; 5 of 5) |
 | The claims above, sampled on a running stack: a password typed into a real agent's SSH sensor is in no stored event, incident read or `?q=` list, request the alert channels send (path, headers or body), MCP incident list (`list_incidents`), or database file (nor its WAL), and only an analyst's reveal returns it, audited with the operator's refusal; each stored secret (the webhook secret, the Elasticsearch password, the release key, the code-signing certificate and its passphrase, the vault value) is sealed in its own field and, but for the certificate, shown still in use (the HMAC, Basic auth, a signed manifest, reveal); the SSH banner carries one protocol prefix; an agent cannot report another's token (the alert names both) or re-enroll a host unasked; four truncated-RDP bytes neither stop the agent nor count a panic; a cross-site cookie write is refused; the API refuses to start without the master key, with its own message; `SIGTERM` exits 0 within 10 seconds; the built console raises no CSP violation, as an event or on the browser console, on every console page, a dialog and a toast | `node scripts/e2e/security.mjs` (self-contained; 12 of 12; needs the ssh client and Chromium) |

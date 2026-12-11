@@ -60,16 +60,26 @@ A few notes:
 - `gofmt -l .` should print nothing; any listed file is not gofmt-formatted
   and needs `gofmt -w <file>`.
 
-- `semgrep scan --config .semgrep.yml` encodes a handful of project-specific
-  invariants (no hardcoded secrets, no string-built SQL, etc.) on top of
-  registry rules. It is blocking in CI. In `apps/gateway/src`
+- `semgrep scan --config .semgrep.yml --error` runs the project's own seven
+  rules; any finding blocks CI. Four of them: `sensors-no-exec-in-handler`
+  (no `exec.Command` in `agent/internal/sensors`), `no-string-sql-concat`
+  (no `run`/`exec` of a string built with `+` in `apps/api/src`),
+  `no-plaintext-http-urls-in-api` (no literal `http://` URL to another host
+  in `apps/api/src`) and `no-hardcoded-secrets` (a variable named
+  `password`, `secret`, `token` or `apiKey` given a string literal of eight
+  characters or more; tests and `scripts/e2e` are left out). The registry
+  set `p/security-audit` runs beside them and does not block. Every rule has
+  a fixture in `scripts/ci/semgrep-fixtures` and a canary in
+  `scripts/ci/semgrep-test.sh`: a rule you add without both fails that
+  script, and so CI. In `apps/gateway/src`
   the rules `gateway-no-dangerous-import`, `gateway-no-eval` and
   `gateway-no-process-escape` forbid importing or requiring `child_process`,
   `fs` (and any sub-path), `worker_threads`, `vm`, `cluster`, `sqlite`,
   `inspector` and `repl`, `eval`/`Function`, string timers, and
-  `process.binding`/`dlopen`/`mainModule`/`_linkedBinding`; CI runs their
-  fixtures through `semgrep --test` and a canary proves a violation fails the
-  scan (`sh scripts/ci/semgrep-test.sh` does the same locally). They are a
+  `process.binding`/`dlopen`/`mainModule`/`_linkedBinding`; CI runs every
+  rule's fixture through `semgrep --test` and, for each rule, a canary
+  proves a violation in the real directory fails the scan
+  (`sh scripts/ci/semgrep-test.sh` does the same locally). They are a
   syntactic guard, not a sandbox: computed or obfuscated module names,
   third-party packages and code in `packages/shared` or `packages/tokens-core`
   are not covered and stay a reviewer's obligation. Size caps are not a lint: the gateway cuts every field of an event to `EVENT_CAPS` before forwarding (tested in `apps/gateway/src/event-caps.test.ts` and the HTTP test that checks a hostile request against the schema), and the API's `reportedEventSchema` refuses anything larger. See `AGENTS.md`
@@ -101,9 +111,9 @@ A few notes:
   first:
 
   ```sh
-  F0_E2E_ADMIN=<F0_ADMIN_TOKEN> F0_DB_PATH=<demo db> node scripts/e2e/seed.mjs
+  F0_E2E_ADMIN=<F0_ADMIN_TOKEN> F0_E2E_ENROLL=<F0_ENROLLMENT_TOKEN> node scripts/e2e/seed.mjs
   # prints the F0_E2E_KEY to export, then:
-  export F0_E2E_KEY=... F0_E2E_ENROLL=<F0_ENROLLMENT_TOKEN>
+  export F0_E2E_KEY=...
   pnpm e2e                       # or one suite: node scripts/e2e/tokens-ui.mjs
   ```
 
