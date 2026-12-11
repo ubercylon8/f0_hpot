@@ -6,8 +6,8 @@ import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import { and, asc, eq, gt, sql, type SQL } from "drizzle-orm";
 import type { DbOrTx } from "./alerts/outbox.js";
 import { recordAudit, SYSTEM_ACTOR } from "./audit.js";
-import type { Db } from "./db/index.js";
-import { alertChannels } from "./db/schema.js";
+import { scrubFreedPages, type Db } from "./db/index.js";
+import { alertChannels, pipelineState } from "./db/schema.js";
 import { aadFor, SealError, SEALED_PREFIX, type Sealer } from "./sealing.js";
 
 /**
@@ -69,7 +69,7 @@ export const SECRET_UNAVAILABLE = "stored secret could not be opened";
  * would be silently shortened or altered.
  */
 export function isStorableSecret(value: string): boolean {
-  return !value.startsWith("f0enc:") && !value.startsWith("﻿") && !/[\r\n\0]/.test(value);
+  return !value.startsWith("f0enc:") && !value.startsWith("\uFEFF") && !/[\r\n\0]/.test(value);
 }
 
 /** SQL: whether `value` is a string still to be sealed (non-empty, without SEALED_PREFIX; case-sensitive). */
@@ -272,8 +272,9 @@ export const SEALED_COLUMNS: SealedColumn[] = [
  * - one `system.secrets_sealed` audit row records the counts of the batches
  *   committed, also when a later batch or column throws (outcome `error`,
  *   and the error is rethrown);
- * - a truncating WAL checkpoint follows, so (with secure_delete on) the old
- *   plaintext is in neither the database file nor its WAL.
+ * - the batch that sealed it also set SCRUB_PENDING_KEY, in its own
+ *   transaction: the old plaintext may still be on disk until
+ *   scrubIfPending has run (call it after this).
  *
  * A stored value read alongside that carries the sealed prefix but does
  * not open is left as it is and reported through `warn`, one line per
@@ -302,9 +303,11 @@ export async function sealAllPlaintext(
       };
       let after: string | null = null;
       for (;;) {
-        const batch: SealBatchResult = db.transaction((tx) =>
-          column.sealBatch(tx, sealer, { after, limit: SEAL_BATCH_ROWS }, report),
-        );
+        const batch: SealBatchResult = db.transaction((tx) => {
+          const result = column.sealBatch(tx, sealer, { after, limit: SEAL_BATCH_ROWS }, report);
+          if (result.sealed > 0) markScrubPending(tx, now);
+          return result;
+        });
         counts[column.name] = (counts[column.name] ?? 0) + batch.sealed;
         if (batch.read < SEAL_BATCH_ROWS || batch.lastId === null) break;
         if (after !== null && batch.lastId <= after) break; // no progress: never loop on the same rows
@@ -324,11 +327,56 @@ export async function sealAllPlaintext(
     throw err;
   }
   record("ok");
-  if (anySealed()) {
-    const [result] = db.all<{ busy: number }>(sql`PRAGMA wal_checkpoint(TRUNCATE)`);
-    if (result && result.busy !== 0) {
-      warn("The WAL could not be checkpointed after sealing; old plaintext may remain in it until the next checkpoint.");
-    }
-  }
   return counts;
+}
+
+// ---------------------------------------------------------------------------
+// Scrubbing what sealing replaced
+
+/**
+ * `pipeline_state` key set (in the transaction of a batch that sealed a
+ * row) while the plaintext a sealing pass replaced may still be on disk:
+ * an older version wrote without secure_delete, and its page splits left
+ * stale copies of cells that only a VACUUM removes. Cleared once
+ * scrubFreedPages has succeeded.
+ */
+export const SCRUB_PENDING_KEY = "sealing:scrub_pending";
+
+function markScrubPending(tx: DbOrTx, now: Date): void {
+  tx.insert(pipelineState)
+    .values({ key: SCRUB_PENDING_KEY, value: true, updatedAt: now.toISOString() })
+    .onConflictDoNothing()
+    .run();
+}
+
+/** Whether a scrub is still owed (shown on GET /status to an admin). */
+export function scrubPending(db: DbOrTx): boolean {
+  return (
+    db.select({ key: pipelineState.key }).from(pipelineState).where(eq(pipelineState.key, SCRUB_PENDING_KEY)).get() !==
+    undefined
+  );
+}
+
+/**
+ * Run scrubFreedPages when SCRUB_PENDING_KEY is set (a pass sealed rows,
+ * now or at an earlier start that crashed or whose scrub failed), and clear
+ * the key only when it succeeded. A failure does not throw: it logs one
+ * error line and the key stays, so the next start retries. Returns
+ * "none" (nothing owed), "done" or "failed".
+ */
+export function scrubIfPending(
+  db: Db,
+  log: { info(message: string): void; error(message: string): void },
+): "none" | "done" | "failed" {
+  if (!scrubPending(db)) return "none";
+  const result = scrubFreedPages(db, log);
+  if (!result.ok) {
+    log.error(
+      `Compacting the database after sealing failed (${result.reason ?? "unknown reason"}): old plaintext may ` +
+        "remain in the database file. It will be retried at the next start.",
+    );
+    return "failed";
+  }
+  db.delete(pipelineState).where(eq(pipelineState.key, SCRUB_PENDING_KEY)).run();
+  return "done";
 }

@@ -25,7 +25,7 @@ import { assertStartable, buildAuthContext, isOpenMode, StartupError } from "./a
 import { collectRoutes, makeAuthHook } from "./route-access.js";
 import { envAdminLastUsedAt } from "./principal.js";
 import { initSealing } from "./sealing.js";
-import { SEALED_COLUMNS, sealAllPlaintext } from "./sealed-columns.js";
+import { SEALED_COLUMNS, sealAllPlaintext, scrubIfPending, scrubPending } from "./sealed-columns.js";
 import { createGeoLookup } from "./geoip.js";
 import {
   AGENT_INCIDENT_LIMIT,
@@ -66,8 +66,13 @@ export function buildServer(
   // runs onReady hooks first; a throw fails the start). Batches of
   // SEAL_BATCH_ROWS rows yield to the event loop in between. A sealed value
   // read alongside that does not open is logged (table, column, row id).
+  // Then, if sealing replaced anything (now or at a start whose scrub never
+  // finished), compact the file so the old plaintext is gone from it; a
+  // failed scrub is logged and retried at the next start, never fatal.
+  // The delivery worker starts only after all of this (startServer).
   app.addHook("onReady", async () => {
     await sealAllPlaintext(db, sealer, SEALED_COLUMNS, new Date(now()), (message) => app.log.warn(message));
+    scrubIfPending(db, { info: (m) => app.log.info(m), error: (m) => app.log.error(m) });
   });
   // Every route declares its access in `config` (route-access.ts); this
   // records them as they register, so it must precede every route.
@@ -184,6 +189,7 @@ export function buildServer(
       isOpenMode: () => isOpenMode(db, authCtx),
       secretsAtRest: sealer.mode,
       envAdminLastUsedAt: () => envAdminLastUsedAt(db),
+      secretsScrubPending: () => scrubPending(db),
       pipeline: () => ({
         outbox: outboxStatus(db, now()),
         gateway: gatewayMonitor.status(),
@@ -192,6 +198,20 @@ export function buildServer(
   });
 
   return { app, db, worker, pipeline, routes, sealer };
+}
+
+/**
+ * Listen, then start the delivery worker. listen() runs the onReady hooks
+ * first (sealing and the scrub), so no delivery goes out before they have
+ * finished, and none at all when they fail. Rejects with listen()'s error.
+ */
+export async function startServer(
+  built: Pick<ReturnType<typeof buildServer>, "app" | "worker">,
+  at: { port: number; host: string },
+): Promise<string> {
+  const address = await built.app.listen(at);
+  built.worker.start();
+  return address;
 }
 
 if (process.argv[1] && import.meta.url.endsWith(process.argv[1].split("/").pop()!)) {
@@ -205,11 +225,9 @@ if (process.argv[1] && import.meta.url.endsWith(process.argv[1].split("/").pop()
     }
     throw err;
   }
-  const { app, worker } = built;
-  worker.start();
+  const { app } = built;
   const port = Number(process.env.F0_API_PORT ?? 8443);
-  app
-    .listen({ port, host: "0.0.0.0" })
+  startServer(built, { port, host: "0.0.0.0" })
     .then((addr) => app.log.info(`f0_deception API listening on ${addr}`))
     .catch((err) => {
       app.log.error(err);

@@ -18,6 +18,47 @@ export function createDb(path: string): Db {
   return drizzle(sqlite, { schema });
 }
 
+export interface ScrubResult {
+  /** VACUUM and a truncating WAL checkpoint both succeeded (a busy checkpoint is not success). */
+  ok: boolean;
+  /** Why it failed: SQLite's message, which names no stored value. */
+  reason?: string;
+  ms: number;
+}
+
+/**
+ * Rewrite the database so nothing that earlier writes freed or replaced is
+ * left in it: VACUUM (which drops free pages and the stale cells that page
+ * splits leave in pages still in use), then a truncating WAL checkpoint
+ * (which empties the WAL, old page images included). For any change that
+ * replaces values which must not stay on disk; secure_delete covers later
+ * writes, but not what an earlier connection without it left behind.
+ *
+ * It rewrites the whole file: it takes time in proportion to the database
+ * and transiently needs free disk of about twice its size (VACUUM's
+ * temporary copy, then the WAL holding every page). Logs one info line
+ * before and one after, with the duration. Never throws.
+ */
+export function scrubFreedPages(db: Db, log: { info(message: string): void }): ScrubResult {
+  const client = (db as unknown as { $client: Database.Database }).$client;
+  log.info("Compacting the database (VACUUM): this rewrites the whole file and can take a while on a large database.");
+  const started = performance.now();
+  let result: Omit<ScrubResult, "ms">;
+  try {
+    client.exec("VACUUM");
+    const [checkpoint] = client.pragma("wal_checkpoint(TRUNCATE)") as { busy: number }[];
+    result =
+      checkpoint && checkpoint.busy === 0
+        ? { ok: true }
+        : { ok: false, reason: "the WAL checkpoint was blocked by another reader" };
+  } catch (err) {
+    result = { ok: false, reason: err instanceof Error ? err.message : String(err) };
+  }
+  const ms = Math.round(performance.now() - started);
+  log.info(`Database compaction ${result.ok ? "finished" : "did not finish"} after ${ms} ms.`);
+  return { ...result, ms };
+}
+
 export function migrate(db: Db): void {
   const client = (db as unknown as { $client: Database.Database }).$client;
   client.exec(`

@@ -13,11 +13,12 @@ import { enqueueAlert } from "./alerts/outbox.js";
 import type { AlertPayload, AlertSender } from "./alerts/types.js";
 import { generateCodeSignCert, runTool, signMachO, signReleaseBinaries, signWindowsExe, storeUploadedCodeSignCert } from "./codesign.js";
 import { createDb, migrate, type Db } from "./db/index.js";
-import { alertChannels, alertDeliveries, auditLog, codeSigningCerts, releaseKeys } from "./db/schema.js";
+import { alertChannels, alertDeliveries, auditLog, codeSigningCerts, pipelineState, releaseKeys } from "./db/schema.js";
 import { canonicalManifestBytes, signManifestWithStoredKey } from "./release-signing.js";
-import { SEALED_COLUMNS, sealAllPlaintext, type SealedColumn } from "./sealed-columns.js";
+import { SCRUB_PENDING_KEY, SEALED_COLUMNS, sealAllPlaintext, scrubPending, type SealedColumn } from "./sealed-columns.js";
 import { aadFor, initSealing, SEALED_PREFIX, type Sealer } from "./sealing.js";
-import { buildServer } from "./server.js";
+import { buildServer, startServer } from "./server.js";
+import Database from "better-sqlite3";
 
 // ---------------------------------------------------------------------------
 // Every child process the API starts is recorded, then run for real.
@@ -131,9 +132,10 @@ function withEnv<T>(names: readonly string[], vars: Record<string, string>, fn: 
 }
 
 /** A server on the temp-file database, in open mode, with `key` as its master key (or none). */
-async function start(key?: string) {
+async function start(key?: string, beforeReady?: (built: ReturnType<typeof buildServer>) => void) {
   const built = withEnv(START_VARS, key ? { F0_MASTER_KEY: key } : {}, () => buildServer({ dbPath, senders }));
   servers.push(built.app);
+  beforeReady?.(built);
   await built.app.ready();
   return built;
 }
@@ -856,5 +858,183 @@ describe("the start-up pass is bounded", () => {
     expect(calls).toEqual({ seal: 0, open: 0 });
     expect(perTransaction.every((n) => n === 0)).toBe(true);
     expect(sealedAuditRows(db)).toHaveLength(1);
+  });
+});
+
+describe("an upgrade from a database the released version wrote", () => {
+  it("leaves none of the old values in the database files", async () => {
+    // Phase 1 stands in for the released version: no master key, and
+    // secure_delete OFF (SQLite's default then), set on the server's own
+    // connection before anything is written. Enough rows for several b-tree
+    // pages per table, so the old version's page splits leave stale cells.
+    const old = await start(undefined, (b) => {
+      (b.db as unknown as { $client: { pragma(p: string): unknown } }).$client.pragma("secure_delete = OFF");
+    });
+    const needles: Record<string, string> = {};
+    for (let i = 0; i < 100; i++) {
+      const res = await post(old.app, "/api/v1/release-keys", { label: `key ${i}` });
+      expect(res.statusCode).toBe(201);
+      const id = (res.json() as { id: string }).id;
+      needles[`private key ${i}`] = keyRow(old.db, id).privateKey;
+    }
+    for (let i = 0; i < 60; i++) {
+      const url = `https://hooks.example.com/services/${randomBytes(12).toString("hex")}`;
+      const hookSecret = secret("hook");
+      const res = await post(old.app, "/api/v1/alert-channels", { kind: "webhook", label: `hook ${i}`, config: { url, secret: hookSecret } });
+      expect(res.statusCode).toBe(201);
+      needles[`url ${i}`] = url;
+      needles[`channel secret ${i}`] = hookSecret;
+    }
+    const P = secret("pass");
+    const cert = await post(old.app, "/api/v1/codesign-certs", { label: "cert", generate: true, commonName: "Old Version", passphrase: P });
+    expect(cert.statusCode).toBe(201);
+    needles["passphrase"] = P;
+    needles["pfx head"] = certRow(old.db, (cert.json() as { id: string }).id).pfx.slice(0, 64);
+    for (const v of Object.values(needles)) expect(v.startsWith(SEALED_PREFIX)).toBe(false);
+    await stop(old);
+
+    const upgraded = await withKey();
+    await stop(upgraded);
+    const survivors = foundOnDisk(needles);
+    const values = new Set(survivors.map((f) => f.slice(0, f.lastIndexOf(" in "))));
+    expect(
+      survivors,
+      `${values.size} of ${Object.keys(needles).length} old values still on disk (${survivors.length} value-file hits)`,
+    ).toEqual([]);
+  });
+});
+
+describe("the scrub after sealing", () => {
+  /** Info and error lines the server logs while it gets ready. */
+  const logsOf = (built: ReturnType<typeof buildServer>) => {
+    const lines = { info: [] as string[], error: [] as string[] };
+    vi.spyOn(built.app.log, "info").mockImplementation(((m: unknown) => void lines.info.push(String(m))) as never);
+    vi.spyOn(built.app.log, "error").mockImplementation(((m: unknown) => void lines.error.push(String(m))) as never);
+    return lines;
+  };
+  const compacting = (lines: { info: string[] }) => lines.info.filter((l) => l.startsWith("Compacting the database"));
+  const statusPending = async (app: FastifyInstance) =>
+    ((await app.inject({ method: "GET", url: "/api/v1/status" })).json() as { secretsScrubPending?: boolean }).secretsScrubPending;
+
+  it("runs when a scrub is owed, clears the marker, and a clean start does not run it", async () => {
+    const key = masterKey();
+    await stop(await withKey(key));
+    // Owed from an earlier start (one that crashed before its scrub), with nothing left to seal.
+    const raw = new Database(dbPath);
+    raw.prepare("INSERT INTO pipeline_state (key, value, updated_at) VALUES (?, 'true', ?)").run(SCRUB_PENDING_KEY, new Date().toISOString());
+    raw.close();
+
+    let lines = { info: [] as string[], error: [] as string[] };
+    const owed = await start(key, (b) => (lines = logsOf(b)));
+    expect(compacting(lines)).toHaveLength(1);
+    expect(lines.info.some((l) => /^Database compaction finished after \d+ ms\.$/.test(l))).toBe(true);
+    expect(lines.error).toEqual([]);
+    expect(scrubPending(owed.db)).toBe(false);
+    expect(await statusPending(owed.app)).toBe(false);
+    await stop(owed);
+
+    const clean = await start(key, (b) => (lines = logsOf(b)));
+    expect(compacting(lines)).toEqual([]);
+    await stop(clean);
+  });
+
+  it("a failed scrub keeps the marker, logs one error, and the server still starts; the next start retries", async () => {
+    const plain = await start();
+    await createSecrets(plain.app);
+    await stop(plain);
+
+    // The scrub fails as it would on a full disk: VACUUM throws on the server's connection.
+    const key = masterKey();
+    let lines = { info: [] as string[], error: [] as string[] };
+    const failed = await start(key, (b) => {
+      lines = logsOf(b);
+      const client = (b.db as unknown as { $client: Database.Database }).$client;
+      const exec = client.exec.bind(client);
+      vi.spyOn(client, "exec").mockImplementation((source: string) => {
+        if (source === "VACUUM") throw new Error("database or disk is full");
+        return exec(source);
+      });
+    });
+    expect(compacting(lines)).toHaveLength(1);
+    expect(lines.error).toHaveLength(1);
+    expect(lines.error[0]).toBe(
+      "Compacting the database after sealing failed (database or disk is full): old plaintext may remain " +
+        "in the database file. It will be retried at the next start.",
+    );
+    expect(scrubPending(failed.db)).toBe(true);
+    expect(await statusPending(failed.app)).toBe(true);
+    // Started: it serves requests.
+    expect((await failed.app.inject({ method: "GET", url: "/api/v1/alert-channels" })).statusCode).toBe(200);
+    await stop(failed);
+
+    const retried = await start(key, (b) => (lines = logsOf(b)));
+    expect(compacting(lines)).toHaveLength(1);
+    expect(lines.error).toEqual([]);
+    expect(scrubPending(retried.db)).toBe(false);
+    expect(await statusPending(retried.app)).toBe(false);
+  });
+
+  it("the marker is set in the transaction of the batch that sealed", async () => {
+    const db = createDb(":memory:");
+    dbs.push(db);
+    migrate(db);
+    const sealer = initSealing(db, { F0_MASTER_KEY: masterKey() }, new Date());
+    await sealAllPlaintext(db, sealer, SEALED_COLUMNS, new Date(), () => {});
+    expect(scrubPending(db)).toBe(false); // nothing sealed, nothing owed
+    db.insert(releaseKeys).values({ id: "rkey_a", label: "a", publicKey: "x", privateKey: "plain", createdAt: new Date().toISOString() }).run();
+    const keyColumn = SEALED_COLUMNS.find((c) => c.name === "release_keys.private_key")!;
+    const throwing: SealedColumn = { name: "throwing", sealBatch() { throw new Error("boom"); } };
+    await expect(sealAllPlaintext(db, sealer, [keyColumn, throwing], new Date())).rejects.toThrow("boom");
+    // The key's batch committed, and with it the marker.
+    expect(scrubPending(db)).toBe(true);
+    expect(db.select().from(pipelineState).all().map((r) => r.key)).toContain(SCRUB_PENDING_KEY);
+  });
+});
+
+describe("the delivery worker", () => {
+  /** A database with a release key and a webhook channel with one pending delivery, written without a key. */
+  async function pendingDelivery(): Promise<void> {
+    const plain = await start();
+    const s = await createSecrets(plain.app);
+    enqueueTo(plain.db, [s.channels.webhook]);
+    await stop(plain);
+  }
+  const build = (key: string) => {
+    const built = withEnv(START_VARS, { F0_MASTER_KEY: key }, () => buildServer({ dbPath, senders }));
+    servers.push(built.app);
+    return built;
+  };
+
+  it("does not start when the sealing pass fails, and nothing is sent", async () => {
+    await pendingDelivery();
+    const raw = new Database(dbPath);
+    raw.exec("CREATE TRIGGER refuse_seal BEFORE UPDATE OF private_key ON release_keys BEGIN SELECT RAISE(ABORT, 'refused by test'); END");
+    raw.close();
+
+    const built = build(masterKey());
+    const started = vi.spyOn(built.worker, "start");
+    const failure = await startServer(built, { port: 0, host: "127.0.0.1" }).then(
+      () => null,
+      (err: unknown) => err as Error & { cause?: Error },
+    );
+    expect(failure?.cause?.message).toBe("refused by test");
+    await new Promise((r) => setTimeout(r, 300));
+    expect(started).not.toHaveBeenCalled();
+    expect(sent).toEqual([]);
+  });
+
+  it("starts only once sealing has finished", async () => {
+    await pendingDelivery();
+    const built = build(masterKey());
+    let sealedWhenStarted: boolean | null = null;
+    const start = built.worker.start.bind(built.worker);
+    vi.spyOn(built.worker, "start").mockImplementation(() => {
+      sealedWhenStarted = built.db.select().from(releaseKeys).all().every((k) => k.privateKey.startsWith(SEALED_PREFIX));
+      start();
+    });
+    await startServer(built, { port: 0, host: "127.0.0.1" });
+    expect(sealedWhenStarted).toBe(true);
+    for (let i = 0; i < 50 && sent.length === 0; i++) await new Promise((r) => setTimeout(r, 50));
+    expect(sent.map((x) => x.kind)).toEqual(["webhook"]);
   });
 });

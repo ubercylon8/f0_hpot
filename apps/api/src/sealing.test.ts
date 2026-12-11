@@ -528,7 +528,7 @@ describe("status", () => {
       expect(res.statusCode).toBe(200);
       return res.json<Record<string, unknown>>();
     };
-    const SECURITY_KEYS = ["secretsAtRest", "authOpenMode", "envAdminLastUsedAt"];
+    const SECURITY_KEYS = ["secretsAtRest", "authOpenMode", "envAdminLastUsedAt", "secretsScrubPending"];
 
     const asAdmin = await get(bearer(ADMIN));
     expect(asAdmin).toMatchObject({ secretsAtRest: "encrypted", authOpenMode: false, envAdminLastUsedAt: NOW.toISOString() });

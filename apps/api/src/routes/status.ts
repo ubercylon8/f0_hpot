@@ -12,6 +12,8 @@ export interface StatusDeps {
   secretsAtRest: SecretsAtRest;
   /** Evaluated per request: pipeline_state["env_admin:last_used"]. */
   envAdminLastUsedAt: () => string | null;
+  /** Evaluated per request: a compaction is still owed after sealing (sealed-columns.ts). */
+  secretsScrubPending: () => boolean;
 }
 
 /**
@@ -29,6 +31,7 @@ export function registerStatusRoutes(app: FastifyInstance, deps: StatusDeps): vo
             authOpenMode: deps.isOpenMode(),
             secretsAtRest: deps.secretsAtRest,
             envAdminLastUsedAt: deps.envAdminLastUsedAt(),
+            secretsScrubPending: deps.secretsScrubPending(),
           }
         : {};
     return {
