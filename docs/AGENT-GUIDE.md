@@ -3,7 +3,8 @@
 `agent/` is a Go binary that enrolls with the console, sends a periodic
 heartbeat, and runs whatever sensors the console has configured for it. This
 guide covers enrollment, the sensor kinds, how configuration reaches a
-running agent, the on-disk trigger spool, self-update, and retirement — including three limitations you
+running agent, sensor state and the alerts it raises, the on-disk trigger
+spool, self-update, and retirement — including three limitations you
 should know about before you rely on any of this in production.
 
 ## Read this first: three limitations
@@ -82,9 +83,7 @@ of enrollment token work:
   just that install (`apps/api/src/enrollment.ts`).
 
 `POST /api/v1/agent/enroll` accepts either kind, checks it, and returns an
-`agent_id` plus a per-agent `agent_key`. A hostname that is already
-enrolled is refused (`409`) until an operator chooses "Allow re-enrollment"
-for that agent; the next enrollment within one hour then replaces its key. The console's
+`agent_id` plus a per-agent `agent_key`. The console's
 "add agent" screen renders this as a copyable one-liner using whichever
 token you generated, for example:
 
@@ -125,6 +124,37 @@ not itself run the agent loop:
 
 Uninstalling either service is `--uninstall` on the same binary.
 
+### Enrolling a host that is already enrolled
+
+An enrollment token alone cannot take over a host that already has an agent
+record. Enrolling under such a hostname answers `409 hostname_enrolled`, and
+the agent logs this and exits:
+
+```text
+Enrollment refused: An agent named <hostname> is already enrolled. Ask an operator to choose "Allow re-enrollment" for it in the console, then enroll again within one hour.
+```
+
+This is what you see when you reinstall an agent on a host whose record is
+still in the console. To let it through:
+
+1. On the Agents page, choose **Allow re-enrollment** on that host's row
+   (the operator or admin role). The row shows until when the window is
+   open: one hour.
+2. Run the enrollment one-liner on the host again within that hour.
+
+One enrollment in the window replaces the agent's key and closes the
+window; the old key stops working at once. If you did not reinstall that
+host, a `409` means someone holding an enrollment token tried to take its
+place: the console raises `agent_enroll_refused` (see
+[Sensor state and alerts](#sensor-state-and-alerts)) and the audit log
+records the attempt.
+
+The comparison ignores letter case, surrounding spaces and one trailing
+dot. A hostname containing whitespace, control, format, private-use or
+unassigned characters is refused with `400`. A refused enrollment does not
+use up a managed enrollment token. A retired agent's record is deleted, so
+its host enrolls as new with no window needed.
+
 ## Sensor kinds
 
 Six sensor kinds are registered (`agent/main.go`, `sensors.Register(...)`).
@@ -139,7 +169,7 @@ crashing the sensor.
 
 | Kind | File | Config fields | Notes |
 |---|---|---|---|
-| `ssh` | `agent/internal/sensors/ssh.go` | `port` (default `2222`), `banner` (default `SSH-2.0-OpenSSH_9.6`) | Accepts *any* password for *any* user — that's the point — and captures the attempted credentials plus, on interactive login, the command and environment. |
+| `ssh` | `agent/internal/sensors/ssh.go` | `port` (default `2222`), `banner` (default `SSH-2.0-OpenSSH_9.6`) | Accepts *any* password for *any* user — that's the point — and captures the attempted credentials plus, on interactive login, the command and environment. The password goes to the console's credential vault; the agent log records the username, the password's length and the commands, never the password. Each connection gets 30 seconds idle and 300 seconds in total. |
 | `http_login` | `agent/internal/sensors/httplogin.go` | `port` (default `8081`), `app_name` (default `Router Admin`), `alert_on_get` (bool, default `false`) | Serves a fake login form; a `POST /login` always reports the attempt and returns 503. With `alert_on_get: true`, a plain page view alerts too — off by default so a scanner's GET doesn't also fire. |
 | `smb` | `agent/internal/sensors/smb.go` | `port` (default `445`) | Protocol-aware: parses the NetBIOS session header and SMB negotiate request and replies with a minimal SMB2 negotiate response advertising NTLM, so a scanner proceeds far enough to be worth logging. Full NTLM credential capture is future work. |
 | `rdp` | `agent/internal/sensors/rdp.go` | `port` (default `3389`) | Parses the X.224 connection request (client version, requested protocols, and — for some clients — the username via a cookie routing token) and replies with a connection confirm. Full TLS/NLA credential capture is future work. |
@@ -229,6 +259,35 @@ before the new one binds them (`shutdownGrace` in
 routinely fail with "address already in use" as the old listener held the
 port a moment longer than the new one waited.
 
+## Sensor state and alerts
+
+Each heartbeat reports, for every sensor the agent runs, its state —
+`running`, or `failed` with the error — and how many times a connection
+handler has panicked. The Agents page shows each sensor as "running",
+"failed" (with the error text) or "unknown", and its panic count when it
+is above zero. An agent from before this release reports nothing, and its
+sensors show "unknown".
+
+The honeypots are built to survive hostile input: every connection handler
+and every sensor's start runs under a panic guard, so a panic is logged
+with its stack, counted, and closes only that connection. Each TCP
+honeypot serves at most 128 connections at once and gives each 60 seconds
+in total; the HTTP login honeypot reads at most 64 KiB of a form.
+
+The console raises five system alerts about the fleet, through the alert
+channels ([`docs/ALERTING.md`](ALERTING.md#system-alerts)):
+
+| Code | Raised when | Severity |
+|---|---|---|
+| `agent_silent` | An agent with at least one enabled sensor has sent no heartbeat for 5 minutes (counted from the console's start when that is later) | high |
+| `agent_recovered` | That agent sends heartbeats again | low |
+| `sensor_failed` | A sensor turns `failed`, its error changes while failed, or its panic count rises. Several sensors of one kind failing on one host arrive as one alert | high |
+| `agent_report_refused` | The agent reported a token it was not given (see [Trigger spool](#trigger-spool)) | high |
+| `agent_enroll_refused` | An enrollment under an already enrolled hostname was refused | medium |
+
+A sensor that stays failed does not alert again every hour; a new error or
+a new panic does.
+
 ## Trigger spool
 
 A sensor never talks to the console itself. Every trigger is first written
@@ -264,7 +323,13 @@ next start removes. When the spool is read back, only regular files
 matching that exact name pattern are touched; symlinks are not followed.
 
 **Sending.** Oldest first, one at a time. A `Done` answer (2xx, or a
-definitive 4xx such as 400, 404, 413, 422) deletes the file. Anything
+definitive 4xx such as 400, 404, 413, 422) deletes the file. A `422` means
+the console refused the report because its token was not given to this
+agent (by one of its sensors or a deployment); the agent logs
+`report refused by the console (token not assigned to this agent);
+dropped` and the event is gone. That happens to triggers spooled for a
+sensor removed before the console was upgraded, and to an agent whose key
+is being used to report tokens that are not its own. Anything
 else — no answer, 401, 403, 408, 429, 5xx — keeps it and retries after a
 delay that starts at 1 s and doubles to 60 s, with ±20 % jitter, or after
 the console's `Retry-After` when it sends one. When the console is up the
@@ -324,8 +389,10 @@ many when it does.
 **It holds captured credentials in clear.** The spool stores what the
 sensors capture: `ssh` keeps attempted usernames and plaintext passwords,
 `smb` keeps NTLM responses as hashcat lines, `http_login` keeps
-usernames. It sits in the same directory as the agent key. Treat the state
-directory, and any backup of it, as you would the key.
+usernames. The console moves those credentials into its encrypted vault
+when it receives them; the spool, until then, does not. It sits in the
+same directory as the agent key. Treat the state directory, and any backup
+of it, as you would the key.
 
 **Windows access list.** `mkdir` modes mean nothing on Windows: a
 directory under `%PROGRAMDATA%` normally inherits an access list that lets
@@ -399,6 +466,33 @@ before staging it over the running binary and re-executing. A manifest that
 doesn't verify, or a download that doesn't match, is discarded and logged;
 the agent keeps running its current version.
 
+**Updates only move forward.** The agent applies a verified manifest only
+when its version is higher than the one it runs. A version is one to four
+dot-separated numbers of up to nine digits, with an optional leading `v`
+(`v1.4`, `1.4.0`); parts are compared as numbers, and a missing part counts
+as zero. If either version does not have that form the update is refused.
+An older or equal signed release is therefore never installed, and an
+agent built from a development version (a plain `go build` reports
+`0.1.0-dev`; a build from a commit between tags, `v1.4.0-3-g<commit>`)
+never updates itself: install a release build where you rely on
+self-update. The release workflow refuses to build from a tag of any other
+form.
+
+**Check the embedded key.** `--version` prints the version and a
+fingerprint of the embedded update key, then exits:
+
+```text
+$ ./f0-deception-agent-linux-amd64 --version
+version v1.4.0
+update-key <first 16 hex characters of the SHA-256 of the key>
+```
+
+`update-key none` means the binary carries no update key and will never
+update; `invalid` means the key it carries cannot be used. Agents built by
+the release workflow carry the key derived from the release signing secret;
+a binary built by hand carries one only if you embed it
+(`docs/INSTALL.md`, "Upgrading the agent fleet").
+
 Note: replacing the binary requires the binary's own directory to be
 writable. On Linux under the shipped systemd unit that directory is
 explicitly listed in `ReadWritePaths` alongside the state directory — a
@@ -411,3 +505,15 @@ See limitation 2 above for the mechanism and the deliberate reasoning
 behind it, and [Trigger spool](#trigger-spool) for what happens to
 undelivered triggers. In short: retiring stops sensors and idles the process; it is
 never a substitute for `--uninstall` run on the host itself.
+
+**The old Windows state file.** Agents enrolled before the state directory
+moved to `%PROGRAMDATA%\f0-deception` kept their identity in the enrolling
+administrator's profile (`%USERPROFILE%\.f0-deception\agent.yaml`). An
+agent that finds that file copies it into the protected state directory,
+reads the copy back, and only then deletes the old one (and its directory,
+when that leaves it empty). At every start it also deletes an old copy it
+left behind earlier, provided it holds the same identity. The service runs
+as LocalSystem, whose profile is not the administrator's, so a copy in an
+administrator's profile is removed only when that administrator next runs
+the binary: delete it by hand, or run the binary once as that account. Until
+then it holds the agent's key outside the protected directory.

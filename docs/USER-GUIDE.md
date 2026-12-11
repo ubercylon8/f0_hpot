@@ -13,6 +13,8 @@ How to use f0_deception day-to-day: plant tokens, read alerts, run honeypots.
 | **Gateway** | public listener that catches token triggers (HTTP / DNS / SMTP) |
 | **Agent** | endpoint software running honeypot sensors + local canary detectors |
 | **Sensor** | one deception component on an agent (SSH, SMB, planted credential…) |
+| **Access key** | a named credential for a person or an integration, with a role and an optional expiry |
+| **Role** | what a key may do: `viewer`, `analyst`, `operator` or `admin` (see below) |
 
 **Golden rule:** every sensor references a *managed token id*, so all
 detections — network or agent-side — appear in the same incident feed and can
@@ -20,10 +22,28 @@ be revoked/alerted centrally.
 
 ## 2. Console tour
 
-Open `http://<console-host>` and log in with an API key (create one with
-`POST /api/v1/auth/keys` or use `F0_ADMIN_TOKEN`). The console has a
-sidebar with six pages; press `?` anywhere for keyboard shortcuts
-(`1–6` jump between pages, `/` focuses the search box).
+Open `http://<console-host>` and sign in with your access key (an
+administrator creates one for you on the Settings page; the first one can
+be made with `F0_ADMIN_TOKEN`). Signing in exchanges the key for a session
+that lasts 12 hours; the browser keeps only the session cookie, never the
+key, so you sign in again after 12 hours or after **Sign out**. The
+sidebar shows who you are signed in as and your role.
+
+What you can do depends on your key's role. Controls your role does not
+allow are hidden or disabled, and an action refused by the API shows
+"Your role does not allow this".
+
+| Role | Can |
+|---|---|
+| `viewer` | see tokens, incidents, agents, alert channels, access keys (never a key itself) and server status; not captured credential values or the audit log |
+| `analyst` | as viewer, plus acknowledge and annotate incidents, and reveal captured credentials |
+| `operator` | as viewer, plus acknowledge and annotate incidents, manage tokens, agents and alert channels; cannot reveal credentials |
+| `admin` | everything, including access keys, releases and signing keys, and the audit log |
+
+The console has a sidebar with seven pages (Audit appears for
+administrators only); press `?` anywhere for keyboard shortcuts (`1–6`
+jump between the pages from Dashboard to Settings, skipping Audit; `/`
+focuses the search box).
 
 - **Dashboard** – posture at a glance: unacknowledged/24h/7d counters,
   active tokens, agents online, 30-day incident timeline, severity mix,
@@ -37,9 +57,23 @@ sidebar with six pages; press `?` anywhere for keyboard shortcuts
   search over the raw event. Select multiple unacknowledged incidents and
   **ack selected** in one shot; click a row for the raw event JSON and
   triage notes. Severity colors: red = high, amber = medium, blue = low.
+  An incident reported by an agent names the reporting host, with a link
+  to it on the Agents page. A captured password or NTLM hash is not shown:
+  the event says "password captured (N characters)", and an analyst or
+  admin can press **Reveal** to see the value. Every reveal is recorded in
+  the audit log. Values are deleted after 30 days by default; after that
+  the incident shows them as expired.
 - **Agents** – fleet table (status, sensors, last seen). **Add agent**
   gives a copy-paste install one-liner. Click a row for the drawer: memo,
   sensor editor (*save & deploy* lands on the next heartbeat), retire.
+  Each sensor shows its state as reported by the last heartbeat:
+  "running", "failed" with the error text, or "unknown", and how many
+  times it has panicked when that is above zero. To reinstall an agent on
+  a host that is still listed, choose **Allow re-enrollment** on its row
+  first: the confirmation explains that the host may then enroll again
+  within one hour, and the row shows until when. Without it the new
+  enrollment is refused (see `docs/AGENT-GUIDE.md`, "Enrolling a host that
+  is already enrolled").
   Retiring is server-side dormancy, not uninstall: the agent's key stops
   working immediately (its past incidents are kept), and on its next
   heartbeat it learns it was retired and shuts its sensors down — but the
@@ -52,9 +86,23 @@ sidebar with six pages; press `?` anywhere for keyboard shortcuts
   badge. Editing re-shows a masked `•••` in place of any stored secret —
   leave it as the mask (or blank) to keep the stored value, or type a new
   one to replace it; the mask is never written back as a literal secret.
-- **Settings** – API keys (create → shown once, revoke), server status
-  (GeoIP, enrollment, throttle), and an open-mode warning when the API
-  is running unauthenticated.
+  Each webhook shows how it proves itself to its receiver: "HMAC
+  signature" or "Legacy secret header". A legacy webhook offers **Switch
+  to HMAC**; update the receiver to verify `x-f0-signature-256` first
+  (`docs/ALERTING.md`, "Moving a webhook to HMAC"). A new webhook is
+  always HMAC.
+- **Audit** (administrators) – who did what: every change, every refused
+  action, sign-ins, credential reveals and agent enrollments, newest
+  first, filtered by action, actor, outcome and time range.
+- **Settings** – **Access keys**: create one per person or integration
+  with a label, a role and an expiry in days (the key is shown once), see
+  who created each and when it was last used, revoke. **Security**
+  (administrators): whether stored secrets are encrypted at rest, with the
+  steps to turn it on, whether the API runs in open mode, when
+  `F0_ADMIN_TOKEN` was last used, and how long credentials, incidents and
+  audit entries are kept. **Server status**: GeoIP, enrollment, throttle.
+  Administrators also see a standing banner while the API runs in open
+  mode or without encryption at rest.
 
 ![The tokens table: types, memos, hit counts and status](img/console-tokens.png)
 
@@ -72,6 +120,7 @@ screenshot, bait picture) — max 4 MiB, common raster formats (no svg):
 
 ```sh
 curl -X POST $CONSOLE/api/v1/tokens/<id>/image \
+  -H "authorization: Bearer $F0_KEY" \
   -H 'content-type: application/json' \
   -d "{\"data\":\"$(base64 -w0 bait.png)\",\"contentType\":\"image/png\",\"filename\":\"bait.png\"}"
 ```
@@ -107,7 +156,10 @@ Give it a URL to clone (e.g. your VPN portal). You get a lookalike page on
 your infrastructure with an invisible beacon. Phish-test your users or watch
 for link-scrapers. Any visit = high severity. The token's detail drawer
 shows the clone status — if the fetch failed or the target page changed,
-fix the target and hit **re-clone now** there.
+fix the target and hit **re-clone now** there. The API refuses to clone a
+page on a loopback, private, link-local or similar internal address
+("clone refused"), unless it runs with `F0_CLONE_ALLOW_PRIVATE=1`; it
+follows at most 5 redirects and never from `https:` to `http:`.
 
 ### Windows folder
 Create `windows_folder` → download the generated `desktop.ini` (plus a
@@ -158,9 +210,9 @@ documents or shortened URLs.
 
 | Sensor | Port | What it captures |
 |---|---|---|
-| ssh | 22-ish | usernames, passwords, post-login commands |
+| ssh | 22-ish | usernames, passwords (to the credential vault), post-login commands |
 | http_login | 8080-ish | login POST creds (user + pass length) |
-| smb | 445 | negotiate probes, **NTLM user/domain/hash** (hashcat format) |
+| smb | 445 | negotiate probes, **NTLM user/domain/hash** (hashcat format, to the credential vault) |
 | rdp | 3389 | connection probes incl. requested security; **CredSSP/NLA creds** |
 | planted_credential | — | bait file reads/tampering/deletion |
 | file_watch | — | access/modification of real sensitive files |
@@ -176,18 +228,27 @@ Deployment tips:
 
 ## 5. Alerting
 
-Configure channels under **Alert Channels**, then test with the API:
+Configure channels under **Alert Channels**, then press **test** on the
+card, or use the API:
 
 ```sh
-curl -X POST $F0/api/v1/alert-channels/<id>/test
+curl -X POST -H "authorization: Bearer $F0_KEY" $F0/api/v1/alert-channels/<id>/test
 ```
 
-Throttling: max 1 alert per unique (token, source IP) per minute by default
-(`F0_MAX_ALERTS_PER_MINUTE`). Incidents are ALWAYS recorded even when alerts
-are throttled.
+Throttling: one immediate alert per (token, source IP) by default
+(`F0_MAX_ALERTS_PER_MINUTE`), then digests of the further hits. Incidents
+are ALWAYS recorded even when alerts are throttled. `docs/ALERTING.md`
+has the details, and the system alerts about failing channels, gateways,
+silent agents and failed sensors.
+
+No alert carries a captured password or NTLM hash; it says only that one
+was captured and how long it is.
 
 Channel notes:
-- **webhook**: JSON POST of the whole alert; `secret` goes in `x-f0-signature`
+- **webhook**: JSON POST of the whole alert, signed with HMAC-SHA256 in
+  `x-f0-signature-256` when it has a secret (`docs/ALERTING.md`, "Webhook
+  signatures"); a webhook created before this signing existed sends the
+  secret itself in `x-f0-signature` until switched
 - **syslog**: UDP RFC5424, severity-mapped (high→critical)
 - **elasticsearch**: indexes to `<url>/<index>/_doc`
 - **loki**: pushes log lines with labels `{app="f0_deception", severity=…}`
@@ -201,14 +262,25 @@ Channel notes:
     "f0_deception": {
       "command": "node",
       "args": ["/path/to/apps/mcp/dist/server.js"],
-      "env": { "F0_API_BASE_URL": "http://localhost:18443" }
+      "env": {
+        "F0_API_BASE_URL": "http://localhost:18443",
+        "F0_API_TOKEN": "<access key>"
+      }
     }
   }
 }
 ```
 
+Over stdio the server acts with the access key in `F0_API_TOKEN`. Over
+HTTP (`F0_MCP_HTTP=1`) every request must carry its own key as
+`Authorization: Bearer <access key>`, and the server listens on
+`127.0.0.1` unless `F0_MCP_HOST` says otherwise. Either way the key's
+role applies: give the LLM its own key with the least role that works
+(`viewer` to read, `analyst` to acknowledge).
+
 Tools available to the LLM: create/list/revoke tokens, list incidents +
-detail/acknowledge, list agents, platform stats. No destructive operations.
+detail/acknowledge, list agents, platform stats. No destructive operations,
+and no tool reveals a captured credential.
 
 ## 7. Triage workflow
 

@@ -46,8 +46,18 @@ it offers `systemctl enable --now docker`.
 Secrets (`F0_ADMIN_TOKEN`, `F0_INTERNAL_SECRET`, `F0_ENROLLMENT_TOKEN`,
 and for a new install `F0_MASTER_KEY`)
 are generated for you and written to `deploy/.env` (mode 600). The admin
-token is shown **once** on the final card — the console runs in open mode
-until you create the first API key with it (Settings), so store it.
+token is shown **once** on the final card, so store it. Sign in with it and
+create an access key with a role for each person (Settings), then keep the
+admin token for recovery. The compose file requires `F0_ADMIN_TOKEN` and
+`F0_INTERNAL_SECRET`, so this deployment never runs in open mode (an API
+with no admin token, no internal secret and no access key refuses to start
+unless `F0_OPEN_MODE=1`).
+
+Every run of the installer asks the questions again and keeps the secrets
+already in `deploy/.env`, and every line of it the installer does not
+write. To rotate `F0_ADMIN_TOKEN`, `F0_INTERNAL_SECRET` or
+`F0_ENROLLMENT_TOKEN`, delete its line and run the installer again. Never
+delete `F0_MASTER_KEY`.
 
 `F0_MASTER_KEY` encrypts the secrets the API stores. The installer writes it
 once, for a new install, and never changes or adds one on an existing `.env`:
@@ -128,6 +138,10 @@ attacker-controlled.
 - Change `F0_COMPOSE_SUBNET` and `F0_PROXY_IP` together, and only if the
   default subnet collides with a network the host already has; the address
   must lie inside the subnet.
+- On the API the same setting decides whether the console's session cookie
+  is marked `Secure` (from `X-Forwarded-Proto`) and which host the
+  cross-site check compares a request's `Origin` with (`X-Forwarded-Host`).
+  Behind a proxy of your own, set it to that proxy's address.
 
 **Upgrading an existing deployment:** the fixed subnet and address are a
 change to the compose network, which `up -d` does not apply to a network
@@ -146,7 +160,15 @@ are `up -d --build` again.
 
 Every service runs as uid and gid 1000 (the user each image declares) and
 holds no capability, not even in its bounding set, with `no-new-privileges`
-set.
+set. Whoever is uid 1000 on the host can therefore read and write the
+database volume wherever their account can reach it, and the directories
+the services mount (see the security notes).
+
+**Building the images** needs BuildKit, the default builder of current
+Docker (the `Dockerfile` uses `COPY --chmod`), and installs exactly the
+dependencies in `pnpm-lock.yaml` (`pnpm install --frozen-lockfile`): a
+build from a checkout whose lock file does not match its `package.json`
+files fails rather than resolving new versions.
 
 **Low ports.** The gateway (80, 53 and the SMTP port, 25 if you chose it) and
 Caddy (443) bind their ports as uid 1000 because the compose file sets
@@ -202,8 +224,10 @@ Files put into those directories as root are handed over at the next `up`.
 **Security notes:**
 
 - Whoever has uid 1000 on the host owns `deploy/certs` and
-  `deploy/release-bin`: they can read an imported TLS private key and replace
-  the agent binaries the console serves. Run the deployment on a host where
+  `deploy/release-bin`, and the data volume: they can read an imported TLS
+  private key, replace the agent binaries the console serves, and read or
+  change the database (sealed secrets stay sealed without the master key,
+  which is in `deploy/.env`, not on the volume). Run the deployment on a host where
   uid 1000 is the operator or nobody, or use the built-in certificate modes
   (`http` or on-demand TLS) instead of importing a key.
 - The installer writes into `deploy/certs` and `deploy/release-bin` without

@@ -7,9 +7,14 @@ outbox: one delivery per matching enabled channel. A worker in the API
 sends the deliveries and retries them until they succeed or expire
 (`apps/api/src/alerts/`). This guide covers the five channel kinds, how
 delivery, throttling, digests and routing work, the system alerts that
-report a broken hop, the payload receivers get, and how channel secrets
-are edited — and is deliberately blunt about which integrations are proven
+report a broken hop or a fleet problem, the payload receivers get, how a
+receiver verifies a webhook's signature, and how channel secrets are
+edited — and is deliberately blunt about which integrations are proven
 end to end versus asserted-but-unverified.
+
+No alert carries a credential a honeypot captured: those stay in the
+console's vault, and an alert says only that one was captured
+([Alert payload](#alert-payload)).
 
 ## Integration status — read this before you pick a channel
 
@@ -40,10 +45,14 @@ Config shapes are enforced server-side by zod schemas
 - **`email`** — `{ smtp_host, smtp_port?, smtp_user?, smtp_pass?, from, to, subject_prefix? }`.
   Plain SMTP via `nodemailer`, STARTTLS when the server offers it, default
   port `587` (`apps/api/src/alerts/email.ts`).
-- **`webhook`** — `{ url, secret? }`. POSTs the alert JSON to `url`; if
-  `secret` is set it's sent verbatim as an `X-F0-Signature` header (a
-  shared-secret check, not an HMAC signature — that's a stated future
-  hardening step, not a bug) (`apps/api/src/alerts/webhook.ts`).
+- **`webhook`** — `{ url, secret?, signing? }`. POSTs the alert JSON to
+  `url`. With a `secret`, `signing: "hmac"` (the default for a new webhook)
+  signs every attempt in an `x-f0-signature-256` header and never sends the
+  secret; `signing: "legacy"` sends the secret itself as `x-f0-signature`,
+  which is what webhooks created before HMAC existed still do until
+  switched. Without a secret, neither header is sent. See
+  [Webhook signatures](#webhook-signatures)
+  (`apps/api/src/alerts/webhook.ts`).
 - **`syslog`** — `{ host, port?, app_name? }`. Sends one RFC 5424 message
   over UDP per alert, default port `514`, severity mapped from the
   incident's `low`/`medium`/`high` to syslog's informational/warning/critical
@@ -67,8 +76,14 @@ raised (`apps/api/src/alerts/pipeline.ts`, `outbox.ts`).
 The worker (`apps/api/src/alerts/worker.ts`) runs inside the API process.
 It wakes on every new alert and every 2 s, and per channel sends one
 delivery at a time, oldest first; channels run concurrently. A send that
-has not settled after 15 s counts as failed (the webhook sender gives up
-after 10 s).
+has not settled after 15 s counts as failed (the webhook, Elasticsearch
+and Loki senders give up after 10 s).
+
+**Redirects are not followed.** The webhook, Elasticsearch and Loki
+senders treat a `3xx` answer as a failed delivery (`refused redirect`), so
+an alert, its signature or a channel credential never goes to an address
+the operator did not configure. Point a channel at the address that
+answers directly. They read at most 64 KiB of a receiver's reply.
 
 | After failed attempt | Next attempt in |
 |---|---|
@@ -130,6 +145,16 @@ switch alone. Health is tracked beside it
 
 `GET /api/v1/alert-channels` returns each channel's `health`:
 `{state, failingSince, lastSuccessAt, lastError, queued, nextAttemptAt}`.
+
+`lastError` is for the console only: anyone with read access sees it on
+the channel and incident pages. It never goes into an alert. An
+Elasticsearch or Loki reply quoted in it has the parts of the channel URL
+removed, or is replaced by `reply withheld` when that cannot be done
+safely. The `channel_failing` alert carries only a reason class instead:
+`HTTP <status>`, `timeout`, `connection refused`, `TLS error`,
+`refused redirect` or `other`. A receiver's reply can hold anything,
+including a fragment of what it was sent, and the other channels may be
+read by more people than the console.
 
 Channels that the circuit breaker in earlier versions turned off (disabled
 with five or more failures) are flagged once on upgrade
@@ -203,9 +228,10 @@ Each channel has a `label` (required when creating one), an optional
 
 ## System alerts
 
-A `system` alert reports a broken hop. It goes to every enabled channel
-whose filter has `system` on, except the channel it is about, and is never
-throttled; each `(code, subject)` is raised at most once an hour.
+A `system` alert reports a broken hop or a problem in the agent fleet. It
+goes to every enabled channel whose filter has `system` on, except the
+channel it is about, and is never throttled; each `(code, subject)` is
+raised at most once an hour.
 
 | Code | Raised when | Severity |
 |---|---|---|
@@ -216,6 +242,11 @@ throttled; each `(code, subject)` is raised at most once an hour.
 | `gateway_silent` | A gateway that has reported before is quiet for 120 s (counted from the API's start when that is later, so an API restart is no false alarm) | high |
 | `gateway_recovered` | A gateway announced as silent reports again | low |
 | `gateway_dropped` | A gateway report shows newly dropped events | high |
+| `agent_silent` | An agent with at least one enabled sensor has sent no heartbeat for 5 minutes, counted from the API's start when that is later. Raised once per silence, not hourly | high |
+| `agent_recovered` | An agent announced as silent sends a heartbeat again | low |
+| `sensor_failed` | A heartbeat reports a sensor turning `failed`, its error text changing while it is failed, or its panic count rising. Several sensors of one kind failing on one host arrive as one alert. Not repeated while a sensor stays failed | high |
+| `agent_report_refused` | An agent reported an incident for a token it was not given (the report is refused with `422` and recorded nowhere but the audit log) | high |
+| `agent_enroll_refused` | An enrollment under a hostname that is already enrolled was refused (`409`); unless that host was reinstalled, someone holding an enrollment token tried to take its place | medium |
 
 `backlog_summary` goes only to the recovering channel and ignores the
 hourly limit and the `system` switch.
@@ -225,9 +256,19 @@ hourly limit (or having no channel to tell) holds back is retried until it
 goes out: `channel_failing` on the channel's next failed attempt or the
 worker's next pass, `alerts_expired` with the whole count of alerts expired
 since the last one, `gateway_dropped` while any drop is unreported, and the
-recovery messages until they are sent. `channel_recovered` and
-`gateway_recovered` only follow a failure or outage that was announced, so
-nobody is told of a recovery from something they never heard about.
+recovery messages until they are sent. `channel_recovered`,
+`gateway_recovered` and `agent_recovered` only follow a failure or outage
+that was announced, so nobody is told of a recovery from something they
+never heard about. `agent_silent` is retried on each worker pass; a held
+`sensor_failed` goes out with the agent's next heartbeat after the hour
+has passed, and is dropped if the agent's sensors are replaced first. The
+two refusal alerts are raised by the refusal itself: one held back is
+raised by the next refusal for the same subject.
+
+Fleet alerts name the agent's host. A hostname shows each control,
+format, private-use, unassigned or separator character other than a plain
+space, and the backslash, as a visible `\u{XXXX}` escape, so two different
+hosts never read the same.
 
 The gateway reports `{queued, oldestAgeSec, dropped, startedAt, version}`
 every 30 s. When no channel is left to tell, the console is the only
@@ -252,12 +293,31 @@ interface AlertPayload {
   seenAt: string;        // ISO 8601: when the event happened
   receivedAt: string;    // ISO 8601: when the API recorded it
   event: TriggerEvent;   // kind, tokenHint, timestamp, sourceIp, plus an
-                         // http/dns/smtp block or an agent's detail
+                         // http/dns/smtp block or an agent's detail, and
+                         // captured?: { name: string; length: number; expired?: boolean }[]
   digest?: { suppressedCount: number; firstAt: string; lastAt: string;
              sources?: { distinct: number; top: { ip: string; count: number }[] } };
   system?: { code: string; message: string; subject?: string };
+  agent?: { id: string; hostname: string };  // the reporting agent, for an
+                                             // agent-reported incident
 }
 ```
+
+**Captured credentials are never in a payload.** The honeypots capture an
+attempted password (`event.detail.password`, SSH) and NTLM responses
+(`event.detail.hashcat`, SMB and RDP). The API takes both out of the event
+when it records the incident, before any alert is built, and the event
+carries `captured` in their place: one entry per value with its name and
+length, for example `"captured": [{ "name": "password", "length": 12 }]`.
+To see a value, an analyst or admin opens the incident in the console and
+uses Reveal, which is audited. A receiver that read `detail.password` or
+`detail.hashcat` will not find them.
+
+**`agent`** names the host whose agent reported the incident: `{ "id":
+"agt_<…>", "hostname": "dmz-01" }`. It is absent for the gateway's events
+and for incidents posted with a console key. A hostname is shown with
+unsafe characters escaped, as in system alerts. `email` and `syslog` add
+the line `Reported by agent <hostname> (<id>)`.
 
 The fields from earlier versions are present for every kind, so a receiver
 written against them still parses; `kind` tells the three apart. For a
@@ -311,7 +371,7 @@ A system alert:
              "timestamp": "2026-12-10T14:02:00.000Z",
              "http": { "method": "GET", "host": "system.tokens.invalid", "path": "/system" } },
   "system": { "code": "channel_failing", "subject": "chan_bsg2sz2e9bj6",
-              "message": "Alert channel \"soc-pager\" is failing: webhook responded 503. 3 alert(s) queued." }
+              "message": "Alert channel \"soc-pager\" is failing: HTTP 503. 3 alert(s) queued." }
 }
 ```
 
@@ -326,11 +386,101 @@ attacker-influenced text cannot inject a header or a record.
 channel at once, outside the outbox: nothing is queued or retried and the
 channel's health is untouched.
 
+## Webhook signatures
+
+A webhook channel with a secret and `signing: "hmac"` sends, with every
+attempt,
+
+```text
+x-f0-signature-256: t=<unix seconds>,v1=<HMAC-SHA256 in lowercase hex>
+```
+
+where the MAC is computed with the channel's secret over the ASCII text
+`<t>.` followed by the request body exactly as sent. Each attempt, retries
+included, is signed afresh with its own `t`. The secret itself is never
+sent.
+
+A receiver verifies it in four steps:
+
+1. Read the body as raw bytes, before any JSON parsing: re-serialising
+   parsed JSON changes the bytes and the MAC no longer matches.
+2. Parse the header; refuse a request without one, or with any other form.
+3. Refuse a `t` more than five minutes from your own clock, so a captured
+   request cannot be replayed later.
+4. Compute the MAC over `<t>.` and the raw body, and compare it with `v1`
+   in constant time, never with `==` on strings.
+
+In Node:
+
+```js
+import { createHmac, timingSafeEqual } from "node:crypto";
+import { createServer } from "node:http";
+
+const TOLERANCE_SECONDS = 300;
+
+// header: the x-f0-signature-256 request header; rawBody: the body as
+// received (a Buffer); secret: the channel's secret.
+export function verifyF0Signature(header, rawBody, secret) {
+  if (typeof secret !== "string" || secret === "") return false;
+  const match = /^t=(\d{1,12}),v1=([0-9a-f]{64})$/.exec(typeof header === "string" ? header : "");
+  if (match === null) return false;
+  const [, t, v1] = match;
+  if (Math.abs(Date.now() / 1000 - Number(t)) > TOLERANCE_SECONDS) return false;
+  const expected = createHmac("sha256", secret).update(`${t}.`).update(rawBody).digest();
+  const given = Buffer.from(v1, "hex");
+  // timingSafeEqual throws on buffers of different lengths.
+  return given.length === expected.length && timingSafeEqual(given, expected);
+}
+
+createServer((req, res) => {
+  const chunks = [];
+  req.on("data", (chunk) => chunks.push(chunk));
+  req.on("end", () => {
+    const rawBody = Buffer.concat(chunks);
+    if (!verifyF0Signature(req.headers["x-f0-signature-256"], rawBody, process.env.WEBHOOK_SECRET)) {
+      res.writeHead(401).end();
+      return;
+    }
+    const alert = JSON.parse(rawBody.toString("utf8"));
+    // Delivery is at least once: dedupe on alert.alertId.
+    res.writeHead(204).end();
+  });
+}).listen(8080);
+```
+
+A missing secret, a malformed header, a `v1` of the wrong length or a
+stale `t` returns `false`; nothing in `verifyF0Signature` throws for any
+header a sender can send.
+
+### Moving a webhook to HMAC
+
+A webhook created before HMAC signing existed keeps sending its secret in
+`x-f0-signature` until you switch it; the Channels page labels it "Legacy
+secret header". To switch without losing an alert:
+
+1. Change the receiver to accept either: verify `x-f0-signature-256` as
+   above when it is present, and otherwise compare `x-f0-signature` with
+   the secret in constant time. Deploy it.
+2. On the Channels page choose **Switch to HMAC** on the channel (or send
+   `PATCH /api/v1/alert-channels/<id>` with
+   `{"config":{"signing":"hmac"}}`; nothing else in the channel changes).
+   Every attempt from then on, retries of alerts already queued included,
+   is signed and no longer carries the secret.
+3. Press **test** on the channel and check that the receiver accepted it.
+4. Remove the legacy check from the receiver.
+
+An alert the receiver refuses during the switch is not lost: the delivery
+fails and is retried on the schedule above. `{"config":{"signing":"legacy"}}`
+switches a channel back.
+
 ## Editing channel secrets: blank means keep, not clear
 
 `GET /api/v1/alert-channels` never returns real secret values — any config
 key whose name matches `pass|secret|token|key` (case-insensitive) comes
 back masked as `•••` (`SECRET_MASK` in `apps/api/src/routes/alerts.ts`).
+With a master key, those fields and the channel's `url` are stored
+encrypted; the `url` is shown in the clear to anyone with read access,
+since the console needs it to display the channel.
 Because of that, `PATCH /api/v1/alert-channels/:id` treats a secret field
 in the submitted config as **unchanged** if it is omitted, empty, or still
 the mask string — only a genuinely new, non-empty value overwrites what's
