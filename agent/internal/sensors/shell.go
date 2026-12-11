@@ -49,17 +49,6 @@ const (
 // pam_unix does. Tests shorten it.
 var shellSudoDelay = 2 * time.Second
 
-// The persona the shell answers as. Ubuntu 24.04 ships OpenSSH 9.6, the
-// default banner's version.
-const (
-	shellDistro  = "Ubuntu 24.04.1 LTS"
-	shellKernel  = "6.8.0-45-generic"
-	shellBuild   = "#45-Ubuntu SMP PREEMPT_DYNAMIC Fri Aug 30 12:02:04 UTC 2024"
-	shellArch    = "x86_64"
-	shellPath    = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin"
-	shellDefHost = "ubuntu"
-)
-
 // shellEnv is one session as the shell sees it.
 type shellEnv struct {
 	User, Host, Home, Cwd, Term, RemoteIP string

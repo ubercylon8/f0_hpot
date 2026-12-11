@@ -4,6 +4,7 @@
 package sensors
 
 import (
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -31,18 +32,30 @@ var noexecImports = map[string]string{
 // StartProcess, Syscall) starts or controls a process.
 var noexecSyscallTypes = map[string]bool{"Stat_t": true, "Win32FileAttributeData": true}
 
-// noexecSelectors may not be used: each dials somewhere or is a client
-// that does.
+// noexecSelectors may not be used: each dials somewhere, resolves a name,
+// or is a client, dialer or resolver that does. The types are refused
+// wherever they appear (a variable, a field, new, a literal). Every
+// net.Dial* and net.Lookup* is refused as well (noexecPrefixes).
 var noexecSelectors = map[string]bool{
-	"net.Dial": true, "net.DialTimeout": true, "net.DialTCP": true, "net.DialUDP": true, "net.DialIP": true, "net.DialUnix": true,
 	"tls.Dial": true, "tls.DialWithDialer": true,
 	"http.Get": true, "http.Post": true, "http.Head": true, "http.PostForm": true, "http.DefaultClient": true,
+	"http.Client": true, "http.Transport": true, "http.DefaultTransport": true,
+	"net.Dialer": true, "net.Resolver": true, "net.DefaultResolver": true,
 	"gossh.Dial": true, "ssh.Dial": true,
 	"os.StartProcess": true,
 }
 
-// noexecLiterals may not be built: a dialer or a client.
-var noexecLiterals = map[string]bool{"net.Dialer": true, "http.Client": true, "http.Transport": true}
+// noexecPrefixes are the families of functions that may not be called.
+var noexecPrefixes = []string{"net.Dial", "net.Lookup"}
+
+// noexecShellImports may not be imported by the shell's files: the shell
+// answers from memory, so it opens no file, makes no system call and has
+// no use for the network.
+var noexecShellImports = map[string]bool{
+	"os": true, "path/filepath": true, "io/ioutil": true, "syscall": true,
+	"golang.org/x/sys/unix": true, "golang.org/x/sys/windows": true,
+	"net": true, "net/http": true,
+}
 
 func TestSensorsRunNoProcessAndDialNothing(t *testing.T) {
 	fset := token.NewFileSet()
@@ -52,77 +65,180 @@ func TestSensorsRunNoProcessAndDialNothing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	files, shellFiles := 0, 0
+	files, shellFiles := 0, map[string]bool{}
 	for _, pkg := range pkgs {
 		for fname, file := range pkg.Files {
 			files++
-			shell := strings.HasPrefix(filepath.Base(fname), "shell")
-			if shell {
-				shellFiles++
+			if noexecShellFile(fname) {
+				shellFiles[filepath.Base(fname)] = true
 			}
-			// The local names of the imports, so an alias is caught.
-			local := map[string]string{}
-			for _, imp := range file.Imports {
-				path, _ := strconv.Unquote(imp.Path.Value)
-				if why, banned := noexecImports[path]; banned {
-					t.Errorf("%s imports %s, which %s", fset.Position(imp.Pos()), path, why)
-				}
-				// The shell answers from memory: it opens no file at all.
-				if shell && (path == "os" || path == "path/filepath" || path == "io/ioutil" || path == "syscall") {
-					t.Errorf("%s: the shell imports %s", fset.Position(imp.Pos()), path)
-				}
-				parts := strings.Split(path, "/")
-				name := parts[len(parts)-1]
-				if imp.Name != nil {
-					name = imp.Name.Name
-				}
-				switch path {
-				case "golang.org/x/crypto/ssh":
-					local[name] = "gossh"
-				case "crypto/tls":
-					local[name] = "tls"
-				default:
-					local[name] = parts[len(parts)-1]
-				}
+			for _, f := range noexecFile(fset, fname, file) {
+				t.Errorf("%s %s", f.at, f.what)
 			}
-			qualified := func(e ast.Expr) string {
-				sel, ok := e.(*ast.SelectorExpr)
-				if !ok {
-					return ""
-				}
-				id, ok := sel.X.(*ast.Ident)
-				if !ok {
-					return ""
-				}
-				pkg, ok := local[id.Name]
-				if !ok {
-					return ""
-				}
-				return pkg + "." + sel.Sel.Name
-			}
-			ast.Inspect(file, func(n ast.Node) bool {
-				switch n := n.(type) {
-				case *ast.SelectorExpr:
-					q := qualified(n)
-					if noexecSelectors[q] {
-						t.Errorf("%s uses %s", fset.Position(n.Pos()), q)
-					}
-					if strings.HasPrefix(q, "syscall.") && !noexecSyscallTypes[strings.TrimPrefix(q, "syscall.")] {
-						t.Errorf("%s uses %s", fset.Position(n.Pos()), q)
-					}
-					if n.Sel.Name == "DialContext" {
-						t.Errorf("%s calls a DialContext", fset.Position(n.Pos()))
-					}
-				case *ast.CompositeLit:
-					if q := qualified(n.Type); noexecLiterals[q] {
-						t.Errorf("%s builds a %s", fset.Position(n.Pos()), q)
-					}
-				}
-				return true
-			})
 		}
 	}
-	if files < 20 || shellFiles != 9 {
-		t.Fatalf("read %d files, %d of the shell: the check is not reading the package", files, shellFiles)
+	if files < 20 || len(shellFiles) < 9 {
+		t.Fatalf("read %d files, %d of the shell: the check is not reading the package", files, len(shellFiles))
+	}
+	// Every shell*.go is read as the shell's, whatever its build tags.
+	all, err := filepath.Glob("shell*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range all {
+		if !strings.HasSuffix(f, "_test.go") && !shellFiles[f] {
+			t.Errorf("%s was not read as one of the shell's files", f)
+		}
+	}
+}
+
+// noexecShellFile reports whether fname is one of the shell's files, which
+// answer from memory and so may not even open a file.
+func noexecShellFile(fname string) bool {
+	return strings.HasPrefix(filepath.Base(fname), "shell")
+}
+
+// noexecFinding is a use the check refuses, and where it is.
+type noexecFinding struct {
+	at   token.Position
+	what string
+}
+
+// noexecFile answers every use in file that the package may not make.
+func noexecFile(fset *token.FileSet, fname string, file *ast.File) []noexecFinding {
+	var found []noexecFinding
+	add := func(n ast.Node, format string, args ...interface{}) {
+		found = append(found, noexecFinding{fset.Position(n.Pos()), fmt.Sprintf(format, args...)})
+	}
+	shell := noexecShellFile(fname)
+	// The local names of the imports, so an alias is caught.
+	local := map[string]string{}
+	for _, imp := range file.Imports {
+		path, _ := strconv.Unquote(imp.Path.Value)
+		if why, banned := noexecImports[path]; banned {
+			add(imp, "imports %s, which %s", path, why)
+		}
+		if shell && noexecShellImports[path] {
+			add(imp, "the shell imports %s", path)
+		}
+		// A dot-import would let a banned name be called unqualified.
+		if imp.Name != nil && imp.Name.Name == "." {
+			add(imp, "dot-imports %s", path)
+		}
+		parts := strings.Split(path, "/")
+		name := parts[len(parts)-1]
+		if imp.Name != nil {
+			name = imp.Name.Name
+		}
+		switch path {
+		case "golang.org/x/crypto/ssh":
+			local[name] = "gossh"
+		case "crypto/tls":
+			local[name] = "tls"
+		default:
+			local[name] = parts[len(parts)-1]
+		}
+	}
+	qualified := func(e ast.Expr) string {
+		sel, ok := e.(*ast.SelectorExpr)
+		if !ok {
+			return ""
+		}
+		id, ok := sel.X.(*ast.Ident)
+		if !ok {
+			return ""
+		}
+		pkg, ok := local[id.Name]
+		if !ok {
+			return ""
+		}
+		return pkg + "." + sel.Sel.Name
+	}
+	ast.Inspect(file, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.SelectorExpr:
+			q := qualified(n)
+			if noexecSelectors[q] {
+				add(n, "uses %s", q)
+			}
+			for _, p := range noexecPrefixes {
+				if strings.HasPrefix(q, p) {
+					add(n, "uses %s", q)
+				}
+			}
+			if strings.HasPrefix(q, "syscall.") && !noexecSyscallTypes[strings.TrimPrefix(q, "syscall.")] {
+				add(n, "uses %s", q)
+			}
+			if n.Sel.Name == "DialContext" {
+				add(n, "calls a DialContext")
+			}
+		}
+		return true
+	})
+	return found
+}
+
+// The check itself refuses each banned form: every line marked "want" in
+// these sources is found, and no other.
+func TestNoexecFindsEveryBannedForm(t *testing.T) {
+	sources := map[string]string{
+		// A sensor's own file: it may listen and serve HTTP, but builds no
+		// dialer, resolver or client and looks up no name.
+		"tcp_canary.go": `package sensors
+
+import (
+	"context"
+	"net"
+	"net/http"
+	. "strings" // want: a dot-import hides what is called
+)
+
+var _ = HasPrefix
+var dialer net.Dialer   // want
+var resolver = &net.Resolver{} // want
+var client *http.Client // want
+var transport = http.Transport{} // want
+
+func canary(ctx context.Context) {
+	_, _ = net.Listen("tcp", "127.0.0.1:0")
+	_ = http.ListenAndServe
+	_, _ = net.LookupHost("example.test") // want
+	_, _ = net.LookupIP("example.test") // want
+	_, _ = net.DefaultResolver.LookupHost(ctx, "example.test") // want
+	_, _ = net.DialIP("ip4:1", nil, nil) // want
+	_, _ = net.Dial("tcp", "198.51.100.7:1") // want
+	_ = new(net.Dialer) // want
+}
+`,
+		// A shell file answers from memory: no network, no system calls.
+		"shell_canary.go": `package sensors
+
+import (
+	"net" // want
+	web "net/http" // want
+	"golang.org/x/sys/unix" // want
+)
+
+var _ = net.ParseIP
+var _ = web.StatusOK
+var _ = unix.Getpid
+`,
+	}
+	for name, src := range sources {
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, name, src, parser.ParseComments)
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := map[int][]string{}
+		for _, f := range noexecFile(fset, name, file) {
+			found[f.at.Line] = append(found[f.at.Line], f.what)
+		}
+		for i, line := range strings.Split(src, "\n") {
+			want := strings.Contains(line, "// want")
+			if got := found[i+1]; want != (len(got) > 0) {
+				t.Errorf("%s:%d %q: found %q", name, i+1, strings.TrimSpace(line), got)
+			}
+		}
 	}
 }

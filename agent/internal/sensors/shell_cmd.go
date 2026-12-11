@@ -46,13 +46,6 @@ func (e *shellEnv) stamp(name string, base time.Time) time.Time {
 // shellCleanPath is p cleaned as a path string.
 func shellCleanPath(p string) string { return path.Clean(p) }
 
-// shellLinks are the links of the tree: /bin, /lib, /lib64 and /sbin into
-// /usr, as on Ubuntu since 20.04, and /var/run and /var/lock into /run.
-var shellLinks = map[string]string{
-	"/bin": "/usr/bin", "/lib": "/usr/lib", "/lib64": "/usr/lib64", "/sbin": "/usr/sbin",
-	"/var/run": "/run", "/var/lock": "/run/lock",
-}
-
 // resolve answers the absolute, clean form of p from the working
 // directory, with the tree's links followed.
 func (e *shellEnv) resolve(p string) string {
@@ -192,9 +185,6 @@ func (e *shellEnv) dir(p string) (entries []shellNode, isDir, allowed bool) {
 	}
 	return nil, false, false
 }
-
-// shellRootLinks are the links of /.
-var shellRootLinks = []string{"bin", "lib", "lib64", "sbin"}
 
 // homeNode is a user's home directory as its parent lists it.
 func (e *shellEnv) homeNode(name string) shellNode {
@@ -725,13 +715,6 @@ type shellProc struct {
 	start      time.Time
 	cpuSeconds int
 	comm, args string
-}
-
-// shellToolSizes are the VSZ and RSS (KiB) of the tools a pipeline runs.
-var shellToolSizes = map[string][2]int{
-	"grep": {6480, 2304}, "wc": {5512, 1792}, "head": {5600, 1792}, "tail": {5600, 1792}, "awk": {5632, 1920},
-	"sort": {5832, 1920}, "cut": {5580, 1792}, "uniq": {5580, 1792}, "sh": {2800, 1536}, "bash": {7760, 3584},
-	"cat": {5580, 1792}, "tee": {5580, 1792}, "base64": {5580, 1792}, "xargs": {5612, 1792}, "sudo": {11240, 5360},
 }
 
 // procs are the host's processes and the session's: sshd's privileged

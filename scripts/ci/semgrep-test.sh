@@ -13,7 +13,7 @@ set -eu
 
 fixtures=scripts/ci/semgrep-fixtures
 work=$(mktemp -d)
-canaries="apps/gateway/src/__semgrep_canary.ts apps/api/src/__semgrep_canary.ts agent/internal/sensors/__semgrep_canary.go"
+canaries="apps/gateway/src/__semgrep_canary.ts apps/api/src/__semgrep_canary.ts agent/internal/sensors/__semgrep_canary.go agent/internal/sensors/shell_semgrep_canary.go"
 
 cleanup() {
   # shellcheck disable=SC2086
@@ -63,6 +63,7 @@ done <<'GROUPS'
 gateway gateway-[a-z-]*
 api no-string-sql-concat|no-plaintext-http-urls-in-api
 sensors sensors-no-[a-z-]*
+shell shell-no-[a-z-]*
 secrets no-hardcoded-secrets
 GROUPS
 
@@ -71,7 +72,7 @@ for id in $(rule_ids); do
     *" $id "*) ;;
     *) echo "FAIL: rule $id has no fixture group in scripts/ci/semgrep-test.sh" >&2; exit 1 ;;
   esac
-  for name in gateway api sensors secrets; do
+  for name in gateway api sensors secrets shell; do
     if grep -q "^  - id: $id\$" "$work/$name.yml" && ! grep -q "ruleid: .*$id" "$fixtures/$name".*; then
       echo "FAIL: no fixture line is annotated 'ruleid: $id'" >&2
       exit 1
@@ -113,6 +114,16 @@ canary sensors-no-exec-in-handler agent/internal/sensors/__semgrep_canary.go age
   'package sensors\n\nimport "os/exec"\n\nfunc canary() error { return exec.Command("id").Run() }\n'
 canary sensors-no-outbound-connection agent/internal/sensors/__semgrep_canary.go agent/internal/sensors \
   'package sensors\n\nimport "net"\n\nfunc canary() { _, _ = net.Dial("tcp", "127.0.0.1:1") }\n'
+canary sensors-no-outbound-connection agent/internal/sensors/__semgrep_canary.go agent/internal/sensors \
+  'package sensors\n\nimport "net"\n\nfunc canary() { _, _ = net.LookupHost("example.test") }\n'
+canary sensors-no-outbound-connection agent/internal/sensors/__semgrep_canary.go agent/internal/sensors \
+  'package sensors\n\nimport "net"\n\nvar canary = &net.Resolver{PreferGo: true}\n'
+canary sensors-no-dot-import agent/internal/sensors/__semgrep_canary.go agent/internal/sensors \
+  'package sensors\n\nimport . "net"\n\nvar canary = ParseIP\n'
+canary shell-no-host-access agent/internal/sensors/shell_semgrep_canary.go agent/internal/sensors \
+  'package sensors\n\nimport "golang.org/x/sys/unix"\n\nvar canary = unix.Getpid\n'
+canary shell-no-host-access agent/internal/sensors/shell_semgrep_canary.go agent/internal/sensors \
+  'package sensors\n\nimport "net/http"\n\nvar canary = http.StatusOK\n'
 canary no-string-sql-concat apps/api/src/__semgrep_canary.ts apps/api/src \
   'export const canary = (db: { run(q: string): void }, x: string): void => db.run("DELETE FROM t WHERE id = " + x);\n'
 canary no-plaintext-http-urls-in-api apps/api/src/__semgrep_canary.ts apps/api/src \

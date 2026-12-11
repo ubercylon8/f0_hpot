@@ -18,6 +18,17 @@ import (
 // load) comes from the seed, and what moves (load, CPU time) from the seed
 // and the time.
 
+// The persona the shell answers as. Ubuntu 24.04 ships OpenSSH 9.6, the
+// default banner's version.
+const (
+	shellDistro  = "Ubuntu 24.04.1 LTS"
+	shellKernel  = "6.8.0-45-generic"
+	shellBuild   = "#45-Ubuntu SMP PREEMPT_DYNAMIC Fri Aug 30 12:02:04 UTC 2024"
+	shellArch    = "x86_64"
+	shellPath    = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin"
+	shellDefHost = "ubuntu"
+)
+
 // shellMachine is the persona's hardware.
 type shellMachine struct {
 	cpus     int
@@ -806,3 +817,20 @@ fi
 
 mesg n 2> /dev/null || true
 `
+
+// shellLinks are the links of the tree: /bin, /lib, /lib64 and /sbin into
+// /usr, as on Ubuntu since 20.04, and /var/run and /var/lock into /run.
+var shellLinks = map[string]string{
+	"/bin": "/usr/bin", "/lib": "/usr/lib", "/lib64": "/usr/lib64", "/sbin": "/usr/sbin",
+	"/var/run": "/run", "/var/lock": "/run/lock",
+}
+
+// shellRootLinks are the links of /.
+var shellRootLinks = []string{"bin", "lib", "lib64", "sbin"}
+
+// shellToolSizes are the VSZ and RSS (KiB) of the tools a pipeline runs.
+var shellToolSizes = map[string][2]int{
+	"grep": {6480, 2304}, "wc": {5512, 1792}, "head": {5600, 1792}, "tail": {5600, 1792}, "awk": {5632, 1920},
+	"sort": {5832, 1920}, "cut": {5580, 1792}, "uniq": {5580, 1792}, "sh": {2800, 1536}, "bash": {7760, 3584},
+	"cat": {5580, 1792}, "tee": {5580, 1792}, "base64": {5580, 1792}, "xargs": {5612, 1792}, "sudo": {11240, 5360},
+}

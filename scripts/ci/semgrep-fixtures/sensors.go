@@ -18,6 +18,14 @@ import (
 	"time"
 )
 
+// ruleid: sensors-no-dot-import
+import . "strings"
+
+// ok: sensors-no-dot-import
+import _ "embed"
+
+var _ = HasPrefix
+
 func handle(ctx context.Context, name string) {
 	// ruleid: sensors-no-exec-in-handler
 	_ = exec.Command("sh", "-c", name).Run()
@@ -37,6 +45,8 @@ func handle(ctx context.Context, name string) {
 	_ = command(name)
 }
 
+// A dialer as a parameter is refused too.
+// ruleid: sensors-no-outbound-connection
 func connect(ctx context.Context, d *net.Dialer, target string) {
 	// ruleid: sensors-no-outbound-connection
 	_, _ = net.Dial("tcp", target)
@@ -56,7 +66,47 @@ func connect(ctx context.Context, d *net.Dialer, target string) {
 	_, _ = http.Post("https://"+target, "text/plain", nil)
 	// ruleid: sensors-no-outbound-connection
 	_, _ = http.DefaultClient.Do(&http.Request{})
+	// ruleid: sensors-no-outbound-connection
+	_, _ = net.DialIP("ip4:1", nil, nil)
+	// ruleid: sensors-no-outbound-connection
+	_, _ = net.LookupHost(target)
+	// ruleid: sensors-no-outbound-connection
+	lookup := net.LookupIP
+	_ = lookup
+	// ruleid: sensors-no-outbound-connection
+	_, _ = net.DefaultResolver.LookupHost(ctx, target)
+	// ruleid: sensors-no-outbound-connection
+	_, _ = http.Head("https://" + target)
+	// ruleid: sensors-no-outbound-connection
+	_ = &net.Resolver{PreferGo: true}
+	// ruleid: sensors-no-outbound-connection
+	_ = new(net.Dialer)
+	// ruleid: sensors-no-outbound-connection
+	_ = http.Client{}
+	// ruleid: sensors-no-outbound-connection
+	var t *http.Transport
+	_ = t
+	// ruleid: sensors-no-outbound-connection
+	_ = http.DefaultTransport
 
 	// ok: sensors-no-outbound-connection
 	_, _ = net.Listen("tcp", target)
+	// ok: sensors-no-outbound-connection
+	_ = net.ParseIP(target)
+	// ok: sensors-no-outbound-connection
+	_ = http.Server{}
+}
+
+// ruleid: sensors-no-outbound-connection
+type proxy struct {
+	name   string
+	client *http.Client
+}
+
+// ruleid: sensors-no-outbound-connection
+func through(d *net.Dialer) {}
+
+// ok: sensors-no-outbound-connection
+type listener struct {
+	ln net.Listener
 }
