@@ -150,8 +150,8 @@ const withKey = (key = masterKey()) => start(key);
 
 type Built = Awaited<ReturnType<typeof start>>;
 
-async function post(app: FastifyInstance, url: string, payload: unknown) {
-  return app.inject({ method: "POST", url, payload: payload as Record<string, unknown> });
+async function post(app: FastifyInstance, url: string, payload: unknown, remoteAddress?: string) {
+  return app.inject({ method: "POST", url, payload: payload as Record<string, unknown>, ...(remoteAddress ? { remoteAddress } : {}) });
 }
 
 /** The five secrets: a release key, a certificate with passphrase P, and three channel secrets. */
@@ -632,9 +632,11 @@ describe("sealed signing keys, certificates and channel secrets", () => {
       expect(res.body).not.toContain(token);
     };
 
-    for (const passphrase of values) {
-      refused(await post(app, "/api/v1/codesign-certs", { label: "c", generate: true, commonName: "Refused", passphrase }), PASS_REFUSED);
-      refused(await post(app, "/api/v1/codesign-certs", { label: "c", pfx: "A".repeat(120), passphrase }), PASS_REFUSED);
+    // Certificate creation admits 10 requests a minute per address: one address per value.
+    for (const [i, passphrase] of values.entries()) {
+      const from = `198.51.100.${i + 1}`;
+      refused(await post(app, "/api/v1/codesign-certs", { label: "c", generate: true, commonName: "Refused", passphrase }, from), PASS_REFUSED);
+      refused(await post(app, "/api/v1/codesign-certs", { label: "c", pfx: "A".repeat(120), passphrase }, from), PASS_REFUSED);
     }
     expect(db.select().from(codeSigningCerts).all()).toEqual([]);
 

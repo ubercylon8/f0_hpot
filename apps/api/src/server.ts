@@ -188,11 +188,13 @@ export function buildServer(
       .send({ error: "internal_error", message: "Internal server error", requestId: request.id });
   });
   app.register(sensible);
-  // Generous global ceiling; sensitive public endpoints tighten it per-route.
+  // Generous global ceiling; sign-in, enrollment and the routes that start
+  // a build or a signing have tighter limits of their own, set per route.
   // Incident ingest is limited per authenticated principal (rate-limit.ts).
   app.register(rateLimit, {
-    // Applied below as an app-level hook so it runs before authentication
-    // (failed-auth requests must still be counted).
+    // Applied below as an app-level hook, the global limit and each route's
+    // own, so it runs before authentication (failed-auth requests must still
+    // be counted).
     global: false,
     timeWindow: "1 minute",
     keyGenerator: (req) => incidentPrincipal(req, db, authCtx),
@@ -200,16 +202,32 @@ export function buildServer(
     max: (_req, key) => (key.startsWith("agent:") ? AGENT_INCIDENT_LIMIT : DEFAULT_LIMIT),
   });
   // Hooks and routes are added once the rate-limit plugin has loaded: its
-  // onRoute hook (per-route limits such as enroll's 10/min) only sees routes
-  // registered after it, and its app-level hook must precede the auth hook.
+  // onRoute hook only sees routes registered after it, and the limiting hook
+  // must precede the auth hook.
   app.after(() => {
     const globalLimit = app.rateLimit();
+    // A route with its own `rateLimit` config gets its own limiter, made
+    // once per route (keyed by the route's config object) with the
+    // registration's key generator, allow list and time window, and its own
+    // bucket: it does not draw on the global one. It runs here, at the app
+    // level, because the hook the plugin adds to such a route runs after the
+    // auth hook below, which would refuse a request without credentials
+    // before it was counted. The plugin's own route hook then finds the
+    // request already limited and does nothing.
+    const routeLimits = new WeakMap<object, ReturnType<typeof app.rateLimit>>();
     app.addHook("onRequest", async function (req, reply) {
-      // Routes with their own rateLimit config (enroll, login) are limited by
-      // the plugin's route hook; the plugin runs only one limiter per request,
-      // so the global one must not pre-empt it.
-      if (req.routeOptions.config?.rateLimit != null) return;
-      await globalLimit.call(this, req, reply);
+      const config = req.routeOptions.config;
+      const own = config?.rateLimit;
+      if (config == null || own == null || typeof own !== "object") {
+        await globalLimit.call(this, req, reply);
+        return;
+      }
+      let limit = routeLimits.get(config);
+      if (limit === undefined) {
+        limit = app.rateLimit(own);
+        routeLimits.set(config, limit);
+      }
+      await limit.call(this, req, reply);
     });
     app.addHook("onRequest", makeAuthHook(db, authCtx, now));
   });

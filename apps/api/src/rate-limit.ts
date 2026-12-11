@@ -12,6 +12,8 @@ import { secretEquals } from "./secret-compare.js";
 export const AGENT_INCIDENT_LIMIT = 600;
 /** Default ceiling per client IP. */
 export const DEFAULT_LIMIT = 300;
+/** Per client IP, on a route that starts a build or a signing (its own bucket per route). */
+export const EXPENSIVE_LIMIT = 10;
 
 /** F0_TRUSTED_PROXIES → Fastify `trustProxy` (trimmed entries, or false). */
 export function parseTrustedProxies(raw: string | undefined): string[] | false {

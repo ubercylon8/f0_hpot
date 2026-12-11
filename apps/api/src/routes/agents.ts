@@ -15,6 +15,7 @@ import type { AgentMonitor } from "../alerts/agent-monitor.js";
 import { agentStatus, pollIntervalSeconds } from "../agent-status.js";
 import { hostLabel } from "../alerts/render.js";
 import { generateContextFor } from "./tokens.js";
+import { DEFAULT_LIMIT } from "../rate-limit.js";
 
 const SENSOR_CONFIG_SCHEMA = z
   .array(
@@ -238,7 +239,7 @@ export function registerAgentRoutes(
 
   // Open: the agent key is checked below, where a retired agent's 410 is
   // told apart from a bad key's 401.
-  app.post("/api/v1/agent/heartbeat", { config: { scope: "open" } }, async (request, reply) => {
+  app.post("/api/v1/agent/heartbeat", { config: { scope: "open", rateLimit: { max: DEFAULT_LIMIT } } }, async (request, reply) => {
     const auth = request.headers.authorization;
     const key = auth?.startsWith("Bearer ") ? auth.slice(7) : undefined;
     // Who is asking comes first, from the agent id alone. The rest of the

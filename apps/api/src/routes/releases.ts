@@ -14,6 +14,7 @@ import { eq } from "drizzle-orm";
 import { runTool } from "../codesign.js";
 import { SECRET_UNAVAILABLE } from "../sealed-columns.js";
 import { SealError, type Sealer } from "../sealing.js";
+import { DEFAULT_LIMIT, EXPENSIVE_LIMIT } from "../rate-limit.js";
 
 const FILENAME_RE = /^f0-deception-agent-[a-z0-9.-]+$/;
 const VERSION_RE = /^v?[A-Za-z0-9][A-Za-z0-9._-]{0,39}$/;
@@ -53,7 +54,7 @@ function listFiles(dir: string) {
 export function registerReleaseRoutes(app: FastifyInstance, db: Db, sealer: Sealer): void {
   const dir = process.env.F0_AGENT_RELEASE_DIR ?? "";
 
-  app.post("/api/v1/agent-releases/build", { config: { permission: "releases:write", audit: "release.build" } }, async (request, reply) => {
+  app.post("/api/v1/agent-releases/build", { config: { permission: "releases:write", audit: "release.build", rateLimit: { max: EXPENSIVE_LIMIT } } }, async (request, reply) => {
     const parsed = z
       .object({ version: z.string().regex(VERSION_RE, "invalid version") })
       .safeParse(request.body);
@@ -82,7 +83,7 @@ export function registerReleaseRoutes(app: FastifyInstance, db: Db, sealer: Seal
     return reply.send({ ok: true, version, files: listFiles(dir) });
   });
 
-  app.get("/api/v1/agent-releases", { config: { permission: "read" } }, async () => {
+  app.get("/api/v1/agent-releases", { config: { permission: "read", rateLimit: { max: DEFAULT_LIMIT } } }, async () => {
     if (!dir || !existsSync(dir)) return { files: [], manifest: null };
     const manifestPath = path.join(dir, "release-manifest.json");
     let manifest: unknown = null;
@@ -92,7 +93,7 @@ export function registerReleaseRoutes(app: FastifyInstance, db: Db, sealer: Seal
     return { files: listFiles(dir), manifest };
   });
 
-  app.get("/api/v1/agent-releases/:file", { config: { scope: "enrollment", permission: "read" } }, async (request, reply) => {
+  app.get("/api/v1/agent-releases/:file", { config: { scope: "enrollment", permission: "read", rateLimit: { max: DEFAULT_LIMIT } } }, async (request, reply) => {
     const { file } = request.params as { file: string };
     // Strict filename validation — no path traversal, known prefix only.
     if (!FILENAME_RE.test(file)) {
@@ -107,7 +108,7 @@ export function registerReleaseRoutes(app: FastifyInstance, db: Db, sealer: Seal
     return reply.send((await import("node:fs")).createReadStream(full));
   });
 
-  app.delete("/api/v1/agent-releases/:file", { config: { permission: "releases:write", audit: "release.delete" } }, async (request, reply) => {
+  app.delete("/api/v1/agent-releases/:file", { config: { permission: "releases:write", audit: "release.delete", rateLimit: { max: DEFAULT_LIMIT } } }, async (request, reply) => {
     const { file } = request.params as { file: string };
     if (file !== "release-manifest.json" && !FILENAME_RE.test(file)) {
       return reply.badRequest("invalid filename");
@@ -152,7 +153,7 @@ export function registerReleaseRoutes(app: FastifyInstance, db: Db, sealer: Seal
     return reply.send({ ok: true });
   });
 
-  app.post("/api/v1/agent-releases/sign", { config: { permission: "releases:write", audit: "release.sign" } }, async (request, reply) => {
+  app.post("/api/v1/agent-releases/sign", { config: { permission: "releases:write", audit: "release.sign", rateLimit: { max: EXPENSIVE_LIMIT } } }, async (request, reply) => {
     const parsed = z
       .object({
         keyId: z.string().min(1).max(64),

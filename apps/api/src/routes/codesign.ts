@@ -4,6 +4,7 @@ import { z } from "zod";
 import type { Db } from "../db/index.js";
 import { isStorableSecret, SECRET_UNAVAILABLE } from "../sealed-columns.js";
 import { SealError, type Sealer } from "../sealing.js";
+import { EXPENSIVE_LIMIT } from "../rate-limit.js";
 import {
   deleteCodeSignCert,
   generateCodeSignCert,
@@ -27,7 +28,7 @@ function errorText(request: FastifyRequest, err: unknown): string {
  * from Ed25519 release-manifest signing.
  */
 export function registerCodeSignRoutes(app: FastifyInstance, db: Db, sealer: Sealer): void {
-  app.post("/api/v1/codesign-certs", { config: { permission: "releases:write", audit: "codesign_cert.create" } }, async (request, reply) => {
+  app.post("/api/v1/codesign-certs", { config: { permission: "releases:write", audit: "codesign_cert.create", rateLimit: { max: EXPENSIVE_LIMIT } } }, async (request, reply) => {
     const parsed = z
       .union([
         z.object({
@@ -80,7 +81,7 @@ export function registerCodeSignRoutes(app: FastifyInstance, db: Db, sealer: Sea
     return reply.send({ ok: true });
   });
 
-  app.post("/api/v1/agent-releases/codesign", { config: { permission: "releases:write", audit: "release.codesign" } }, async (request, reply) => {
+  app.post("/api/v1/agent-releases/codesign", { config: { permission: "releases:write", audit: "release.codesign", rateLimit: { max: EXPENSIVE_LIMIT } } }, async (request, reply) => {
     const parsed = z
       .object({ certId: z.string().min(1).max(64) })
       .safeParse(request.body);

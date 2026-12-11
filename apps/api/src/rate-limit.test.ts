@@ -204,6 +204,90 @@ describe("incident rate limits", () => {
     }
   });
 
+  it("a route that starts a build or a signing has its own limit of 10 a minute, counted before authentication", async () => {
+    const app = await server();
+    try {
+      const routes = [
+        "/api/v1/agent-releases/build",
+        "/api/v1/agent-releases/sign",
+        "/api/v1/agent-releases/codesign",
+        "/api/v1/codesign-certs",
+      ];
+      for (const [i, url] of routes.entries()) {
+        const ip = `198.51.100.${10 + i}`;
+        const send = (headers: Record<string, string> = {}) =>
+          app.inject({ method: "POST", url, payload: {}, remoteAddress: ip, headers });
+        // No credential: refused by authentication, and counted all the same.
+        for (let n = 0; n < 10; n++) {
+          const res = await send();
+          expect(res.statusCode, url).toBe(401);
+          expect(res.headers["x-ratelimit-limit"], url).toBe("10");
+          expect(res.headers["x-ratelimit-remaining"], url).toBe(String(9 - n));
+        }
+        const over = await send({ authorization: `Bearer ${ADMIN}` });
+        expect(over.statusCode, url).toBe(429);
+        expect(over.headers["x-ratelimit-limit"], url).toBe("10");
+        expect(over.headers["x-ratelimit-remaining"], url).toBe("0");
+        expect(over.headers["retry-after"], url).toBeDefined();
+        // Its own bucket: the address's global budget is untouched.
+        const status = await app.inject({
+          method: "GET",
+          url: "/api/v1/status",
+          remoteAddress: ip,
+          headers: { authorization: `Bearer ${ADMIN}` },
+        });
+        expect(status.statusCode, url).toBe(200);
+        expect(status.headers["x-ratelimit-limit"], url).toBe("300");
+        expect(status.headers["x-ratelimit-remaining"], url).toBe("299");
+      }
+      // Each route counts apart: one exhausted does not limit another.
+      const other = await app.inject({
+        method: "POST",
+        url: "/api/v1/agent-releases/sign",
+        payload: {},
+        remoteAddress: "198.51.100.10",
+      });
+      expect(other.statusCode).toBe(401);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("the routes that read or serve release files, and the heartbeat, have their own 300 a minute", async () => {
+    const app = await server();
+    try {
+      const routes: { method: "GET" | "POST" | "DELETE"; url: string }[] = [
+        { method: "GET", url: "/api/v1/agent-releases" },
+        { method: "GET", url: "/api/v1/agent-releases/f0-deception-agent-linux-amd64" },
+        { method: "DELETE", url: "/api/v1/agent-releases/f0-deception-agent-linux-amd64" },
+        { method: "POST", url: "/api/v1/agent/heartbeat" },
+      ];
+      for (const [i, { method, url }] of routes.entries()) {
+        const ip = `198.51.100.${20 + i}`;
+        const send = (headers: Record<string, string> = {}) =>
+          app.inject({ method, url, remoteAddress: ip, headers, ...(method === "POST" ? { payload: {} } : {}) });
+        for (let n = 0; n < 300; n++) {
+          const res = await send();
+          expect(res.statusCode, url).toBe(401);
+        }
+        const over = await send({ authorization: `Bearer ${ADMIN}` });
+        expect(over.statusCode, url).toBe(429);
+        expect(over.headers["x-ratelimit-limit"], url).toBe("300");
+        expect(over.headers["retry-after"], url).toBeDefined();
+        const status = await app.inject({
+          method: "GET",
+          url: "/api/v1/status",
+          remoteAddress: ip,
+          headers: { authorization: `Bearer ${ADMIN}` },
+        });
+        expect(status.statusCode, url).toBe(200);
+        expect(status.headers["x-ratelimit-remaining"], url).toBe("299");
+      }
+    } finally {
+      await app.close();
+    }
+  });
+
   it("enforces 10/min on enroll and login per client address", async () => {
     const app = await server();
     try {

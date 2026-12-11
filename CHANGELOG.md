@@ -156,8 +156,8 @@ back.
     `F0_TRUSTED_PROXIES`** on the API (and the gateway, if it is proxied
     too) to the proxy's address. Rate limits are enforced per client
     address; without it every request appears to come from the proxy, so
-    the console and every agent heartbeat share one bucket of 300 requests
-    a minute and start getting `429`. It also decides whether the session
+    the whole console shares one bucket of 300 requests a minute, and
+    every agent heartbeat another, and they start getting `429`. It also decides whether the session
     cookie gets `Secure` (from `X-Forwarded-Proto`) and which host the
     cross-site check compares with (`X-Forwarded-Host`). Name the proxy
     alone, never a network.
@@ -426,6 +426,14 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   requests a minute from one address now gets `429` with `Retry-After`.
   Incident ingest is limited per authenticated principal instead: the
   gateway is exempt and each agent has its own bucket of 600 a minute.
+- Building, signing or code-signing a release and creating a code-signing
+  certificate, which start a compiler, `openssl` or `osslsigncode`, are
+  limited to 10 requests a minute per address, each route on its own.
+  The agent heartbeat and the routes that list, download or delete
+  release files have 300 a minute per address each, apart from the
+  address's general 300. Every limit per address, these and sign-in's
+  and enrollment's included, counts a request before its credential is
+  checked.
 - The gateway's DNS server answers only a query with exactly one
   question; any other is dropped unanswered.
 - The gateway records an IPv4-mapped IPv6 source (`::ffff:a.b.c.d`) as
