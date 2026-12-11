@@ -64,7 +64,7 @@ export function registerAlertRoutes(
   pipeline: AlertPipeline,
   now: () => number = Date.now,
 ): void {
-  app.get("/api/v1/alert-channels", async () => {
+  app.get("/api/v1/alert-channels", { config: { permission: "read" } }, async () => {
     // Secrets are write-only: the console never needs them back.
     return db
       .select({
@@ -94,7 +94,7 @@ export function registerAlertRoutes(
       }));
   });
 
-  app.post("/api/v1/alert-channels", async (request, reply) => {
+  app.post("/api/v1/alert-channels", { config: { permission: "channels:write", audit: "channel.create" } }, async (request, reply) => {
     const parsed = z
       .object({
         kind: alertChannelKindSchema,
@@ -130,7 +130,7 @@ export function registerAlertRoutes(
     return reply.code(201).send({ id });
   });
 
-  app.delete("/api/v1/alert-channels/:id", async (request, reply) => {
+  app.delete("/api/v1/alert-channels/:id", { config: { permission: "channels:write", audit: "channel.delete" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
     const deleted = db.transaction((tx) => {
       const result = tx.delete(alertChannels).where(eq(alertChannels.id, id)).run();
@@ -142,7 +142,7 @@ export function registerAlertRoutes(
     return reply.send({ ok: true });
   });
 
-  app.patch("/api/v1/alert-channels/:id", async (request, reply) => {
+  app.patch("/api/v1/alert-channels/:id", { config: { permission: "channels:write", audit: "channel.update" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
     const parsed = z
       .object({
@@ -240,7 +240,7 @@ export function registerAlertRoutes(
     return reply.send({ ok: true });
   });
 
-  app.post("/api/v1/alert-channels/:id/test", async (request, reply) => {
+  app.post("/api/v1/alert-channels/:id/test", { config: { permission: "channels:write", audit: "channel.test" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
     try {
       await pipeline.testChannel(id);

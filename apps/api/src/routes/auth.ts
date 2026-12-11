@@ -4,47 +4,44 @@ import { z } from "zod";
 import type { Db } from "../db/index.js";
 import { apiKeys } from "../db/schema.js";
 import { newId } from "../ids.js";
-import {
-  hashApiKey,
-  isOpenMode,
-  isValidConsoleKey,
-  newApiKey,
-  timingSafeMatch,
-  type AuthContext,
-} from "../auth.js";
+import { hashApiKey, isOpenMode, newApiKey, type AuthContext } from "../auth.js";
+import { principalForBearer } from "../principal.js";
 
 /**
  * Console auth self-service.
  *
- * POST /auth/login is a side-effect-free probe the console uses to validate
- * a presented key before storing it. Key management routes are gated by the
- * global auth hook (console scope) — the first key can be created in open
- * mode, after which a valid key or the admin token is required.
+ * POST /auth/login is a probe the console uses to validate a presented key
+ * before storing it (its only side effect is a key's last_used_at). It is
+ * scope `open` and checks the key itself. Key management needs
+ * `keys:manage` — the first key can be created in open mode, after which a
+ * key holding it or the admin token is required.
  */
 export function registerAuthRoutes(
   app: FastifyInstance,
   db: Db,
   ctx: AuthContext,
+  now: () => number = Date.now,
 ): void {
   app.post(
     "/api/v1/auth/login",
-    { config: { rateLimit: { max: 10, timeWindow: "1 minute" } } },
+    { config: { scope: "open", rateLimit: { max: 10, timeWindow: "1 minute" } } },
     async (request, reply) => {
       const parsed = z
         .object({ key: z.string().min(1).max(256) })
         .safeParse(request.body);
       if (!parsed.success) return reply.unauthorized("invalid key");
-      const { key } = parsed.data;
-      if (ctx.adminToken && timingSafeMatch(key, ctx.adminToken)) {
+      // Only a console credential signs in: the gateway secret, an agent
+      // key or an enrollment token is not one.
+      const principal = principalForBearer(db, ctx, parsed.data.key, undefined, now());
+      if (principal?.kind === "key" || principal?.kind === "env_admin") {
         return reply.code(204).send();
       }
-      if (isValidConsoleKey(db, key)) return reply.code(204).send();
       if (isOpenMode(db, ctx)) return reply.code(204).send();
       return reply.unauthorized("invalid key");
     },
   );
 
-  app.post("/api/v1/auth/keys", async (request, reply) => {
+  app.post("/api/v1/auth/keys", { config: { permission: "keys:manage", audit: "key.create" } }, async (request, reply) => {
     const parsed = z
       .object({ label: z.string().min(1).max(128) })
       .safeParse(request.body);
@@ -65,7 +62,7 @@ export function registerAuthRoutes(
     return reply.code(201).send({ id, key, label: parsed.data.label });
   });
 
-  app.get("/api/v1/auth/keys", async () => {
+  app.get("/api/v1/auth/keys", { config: { permission: "read" } }, async () => {
     return db
       .select({
         id: apiKeys.id,
@@ -77,7 +74,7 @@ export function registerAuthRoutes(
       .all();
   });
 
-  app.delete("/api/v1/auth/keys/:id", async (request, reply) => {
+  app.delete("/api/v1/auth/keys/:id", { config: { permission: "keys:manage", audit: "key.revoke" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
     const result = db.delete(apiKeys).where(eq(apiKeys.id, id)).run();
     if (result.changes === 0) return reply.notFound("key not found");

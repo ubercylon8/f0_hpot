@@ -19,7 +19,8 @@ import { senders as defaultSenders } from "./alerts/senders.js";
 import { ThrottleStore } from "./alerts/throttle.js";
 import type { AlertSender } from "./alerts/types.js";
 import { DeliveryWorker } from "./alerts/worker.js";
-import { buildAuthContext, isOpenMode, makeAuthHook } from "./auth.js";
+import { assertStartable, buildAuthContext, isOpenMode, StartupError } from "./auth.js";
+import { collectRoutes, makeAuthHook } from "./route-access.js";
 import { createGeoLookup } from "./geoip.js";
 import {
   AGENT_INCIDENT_LIMIT,
@@ -43,6 +44,9 @@ export function buildServer(
   const dbPath = opts.dbPath ?? process.env.F0_DB_PATH ?? "./f0_deception.db";
   const db = createDb(dbPath);
   migrate(db);
+  const authCtx = buildAuthContext();
+  // Refuses (StartupError) to serve with no credentials unless F0_OPEN_MODE=1.
+  assertStartable(db, authCtx);
 
   const app = Fastify({
     logger: true,
@@ -50,8 +54,11 @@ export function buildServer(
     // Name the proxy alone (never a network): see spec §4.2.
     trustProxy: parseTrustedProxies(process.env.F0_TRUSTED_PROXIES),
   });
+  // Every route declares its access in `config` (route-access.ts); this
+  // records them as they register, so it must precede every route.
+  const routes = collectRoutes(app);
+  app.decorateRequest("principal", null);
   app.register(sensible);
-  const authCtx = buildAuthContext();
   // Generous global ceiling; sensitive public endpoints tighten it per-route.
   // Incident ingest is limited per authenticated principal (rate-limit.ts).
   app.register(rateLimit, {
@@ -75,13 +82,13 @@ export function buildServer(
       if (req.routeOptions.config?.rateLimit != null) return;
       await globalLimit.call(this, req, reply);
     });
-    app.addHook("onRequest", makeAuthHook(db, authCtx));
+    app.addHook("onRequest", makeAuthHook(db, authCtx, now));
   });
   if (isOpenMode(db, authCtx)) {
     app.log.warn(
-      "API AUTH IS OPEN: no F0_ADMIN_TOKEN/F0_INTERNAL_SECRET set and no API " +
-        "keys exist. All console routes are unauthenticated until you set " +
-        "F0_ADMIN_TOKEN or create a key via POST /api/v1/auth/keys.",
+      "API AUTH IS OPEN (F0_OPEN_MODE=1): no F0_ADMIN_TOKEN/F0_INTERNAL_SECRET " +
+        "set and no API keys exist. All console routes are unauthenticated until " +
+        "you set F0_ADMIN_TOKEN or create a key via POST /api/v1/auth/keys.",
     );
   }
 
@@ -133,7 +140,7 @@ export function buildServer(
   });
 
   app.after(() => {
-    registerAuthRoutes(app, db, authCtx);
+    registerAuthRoutes(app, db, authCtx, now);
     registerTokenRoutes(app, db, pipeline, geo, now);
     registerAlertRoutes(app, db, pipeline, now);
     registerPipelineRoutes(app, db, { worker, gatewayMonitor, now });
@@ -152,11 +159,21 @@ export function buildServer(
     });
   });
 
-  return { app, db, worker, pipeline };
+  return { app, db, worker, pipeline, routes };
 }
 
 if (process.argv[1] && import.meta.url.endsWith(process.argv[1].split("/").pop()!)) {
-  const { app, worker } = buildServer();
+  let built: ReturnType<typeof buildServer>;
+  try {
+    built = buildServer();
+  } catch (err) {
+    if (err instanceof StartupError) {
+      process.stderr.write(`${err.message}\n`);
+      process.exit(1);
+    }
+    throw err;
+  }
+  const { app, worker } = built;
   worker.start();
   const port = Number(process.env.F0_API_PORT ?? 8443);
   app

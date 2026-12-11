@@ -83,7 +83,8 @@ F0_API_BASE_URL=http://127.0.0.1:18443 F0_HTTP_PORT=18080 F0_DNS_PORT=15353 npx 
 | `F0_PROXY_IP` | deploy (compose) | `172.28.0.10` | fixed address of the Caddy (console) container on the compose network; compose sets `F0_TRUSTED_PROXIES` to it for the api and gateway. Must lie inside `F0_COMPOSE_SUBNET` |
 | `F0_COMPOSE_SUBNET` | deploy (compose) | `172.28.0.0/24` | subnet of the compose network; change it (and `F0_PROXY_IP`) only if it collides with an existing network |
 | `F0_GEOIP_DB` | api | unset (disabled) | MaxMind .mmdb path for incident source-IP geo enrichment |
-| `F0_ADMIN_TOKEN` | api | unset (open-mode if no keys) | console master key; bootstrap for `POST /api/v1/auth/keys` |
+| `F0_ADMIN_TOKEN` | api | unset | console master key; bootstrap for `POST /api/v1/auth/keys` |
+| `F0_OPEN_MODE` | api | unset | `1` allows an API with no credentials to serve the console unauthenticated; without it such an API refuses to start |
 | `F0_INTERNAL_SECRET` | api, gateway | unset | gateway→API shared secret (incident forwarding, internal-config/page) |
 | `F0_ENROLLMENT_TOKEN` | api | unset (enroll disabled) | bootstrap token for agent enrollment |
 | `F0_AGENT_POLL_INTERVAL` | api | `60` | heartbeat interval (seconds) served to agents; an agent counts as offline after two missed beats. Set it short (e.g. `5`) for e2e stacks |

@@ -36,7 +36,7 @@ export function registerTokenRoutes(
   geo: GeoLookup,
   now: () => number = Date.now,
 ): void {
-  app.post("/api/v1/tokens", async (request, reply) => {
+  app.post("/api/v1/tokens", { config: { permission: "tokens:write", audit: "token.create" } }, async (request, reply) => {
       const parsed = z
         .object({
           type: tokenTypeSchema,
@@ -151,7 +151,7 @@ export function registerTokenRoutes(
       });
       });
 
-  app.get("/api/v1/tokens", async () => {
+  app.get("/api/v1/tokens", { config: { permission: "read" } }, async () => {
     const rows = db.select().from(tokens).orderBy(desc(tokens.createdAt)).all();
     return rows.map((row) => ({
       ...row,
@@ -163,7 +163,7 @@ export function registerTokenRoutes(
     }));
   });
 
-  app.get("/api/v1/tokens/:id", async (request, reply) => {
+  app.get("/api/v1/tokens/:id", { config: { permission: "read" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
     const row = db.select().from(tokens).where(eq(tokens.id, id)).get();
     if (!row) return reply.notFound("token not found");
@@ -194,7 +194,7 @@ export function registerTokenRoutes(
   });
 
   // Bulk revoke/hard-delete for the console's selection toolbar.
-  app.post("/api/v1/tokens/bulk", async (request, reply) => {
+  app.post("/api/v1/tokens/bulk", { config: { permission: "tokens:write", audit: "token.bulk" } }, async (request, reply) => {
     const parsed = z
       .object({
         ids: z.array(z.string().min(1)).min(1).max(1000),
@@ -226,7 +226,7 @@ export function registerTokenRoutes(
     return reply.send({ ok: true, updated: present });
   });
 
-  app.delete("/api/v1/tokens/:id", async (request, reply) => {
+  app.delete("/api/v1/tokens/:id", { config: { permission: "tokens:write", audit: "token.delete" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
     // ?hard=true deletes the token, its files, and its incident history;
     // the default is a soft revoke (history preserved, triggering stops).
@@ -247,7 +247,7 @@ export function registerTokenRoutes(
     return reply.send({ ok: true });
   });
 
-  app.patch("/api/v1/tokens/:id/status", async (request, reply) => {
+  app.patch("/api/v1/tokens/:id/status", { config: { permission: "tokens:write", audit: "token.status" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
     const parsed = z
       .object({ status: tokenStatusSchema })
@@ -265,7 +265,7 @@ export function registerTokenRoutes(
   });
 
   // Operator memo edit (status changes use the dedicated route above).
-  app.patch("/api/v1/tokens/:id", async (request, reply) => {
+  app.patch("/api/v1/tokens/:id", { config: { permission: "tokens:write", audit: "token.update" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
     const parsed = z
       .object({ memo: z.string().max(500).nullable() })
@@ -284,7 +284,7 @@ export function registerTokenRoutes(
 
   // Re-run the clone for cloned_website tokens (first attempt failed, or
   // the target page changed). Outcome is stamped into the token config.
-  app.post("/api/v1/tokens/:id/reclone", async (request, reply) => {
+  app.post("/api/v1/tokens/:id/reclone", { config: { permission: "tokens:write", audit: "token.reclone" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
     const row = db.select().from(tokens).where(eq(tokens.id, id)).get();
     if (!row) return reply.notFound("token not found");
@@ -298,7 +298,7 @@ export function registerTokenRoutes(
     return reply.send({ ok: true });
   });
 
-  app.get("/api/v1/tokens/:id/files/:idx", async (request, reply) => {
+  app.get("/api/v1/tokens/:id/files/:idx", { config: { permission: "read" } }, async (request, reply) => {
     const { id, idx } = request.params as { id: string; idx: string };
     const row = db
       .select()
@@ -314,7 +314,7 @@ export function registerTokenRoutes(
   app.post(
     "/api/v1/tokens/:id/image",
     // Roomy body cap: 4 MiB image + base64 overhead + envelope.
-    { bodyLimit: 6 * 1024 * 1024 },
+    { bodyLimit: 6 * 1024 * 1024, config: { permission: "tokens:write", audit: "token.image_upload" } },
     async (request, reply) => {
       const { id } = request.params as { id: string };
       const parsed = z
@@ -369,7 +369,7 @@ export function registerTokenRoutes(
     },
   );
 
-  app.get("/api/v1/incidents", async (request, reply) => {
+  app.get("/api/v1/incidents", { config: { permission: "read" } }, async (request, reply) => {
     const parsed = z
       .object({
         limit: z.coerce.number().int().min(1).max(500).default(200),
@@ -423,7 +423,7 @@ export function registerTokenRoutes(
     return stmt.all();
   });
 
-  app.get("/api/v1/incidents/:id", async (request, reply) => {
+  app.get("/api/v1/incidents/:id", { config: { permission: "read" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
     const row = db
       .select({
@@ -470,7 +470,7 @@ export function registerTokenRoutes(
   });
 
   // Operator triage notes (free text, replaces on each PATCH).
-  app.patch("/api/v1/incidents/:id/notes", async (request, reply) => {
+  app.patch("/api/v1/incidents/:id/notes", { config: { permission: "incidents:triage", audit: "incident.notes" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
     const parsed = z
       .object({ notes: z.string().max(4000).nullable() })
@@ -487,7 +487,7 @@ export function registerTokenRoutes(
     return reply.send({ ok: true });
   });
 
-  app.patch("/api/v1/incidents/:id/ack", async (request, reply) => {
+  app.patch("/api/v1/incidents/:id/ack", { config: { permission: "incidents:triage", audit: "incident.ack" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
     const result = db
       .update(incidents)
@@ -499,7 +499,7 @@ export function registerTokenRoutes(
   });
 
   // Bulk triage: acknowledge up to 500 incidents in one call.
-  app.post("/api/v1/incidents/bulk-ack", async (request, reply) => {
+  app.post("/api/v1/incidents/bulk-ack", { config: { permission: "incidents:triage", audit: "incident.bulk_ack" } }, async (request, reply) => {
     const parsed = z
       .object({ ids: z.array(z.string().min(1)).min(1).max(500) })
       .safeParse(request.body);
@@ -514,7 +514,7 @@ export function registerTokenRoutes(
     return reply.send({ ok: true, updated: result.changes });
   });
 
-  app.get("/api/v1/tokens/:id/internal-config", async (request, reply) => {
+  app.get("/api/v1/tokens/:id/internal-config", { config: { scope: "internal" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
     const row = db
       .select({ type: tokens.type, config: tokens.config, status: tokens.status })
@@ -526,7 +526,7 @@ export function registerTokenRoutes(
   });
 
   // Internal: gateway serves cloned pages from here.
-  app.get("/api/v1/tokens/:id/internal-page", async (request, reply) => {
+  app.get("/api/v1/tokens/:id/internal-page", { config: { scope: "internal" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
     const token = db
       .select({ type: tokens.type, status: tokens.status })
@@ -547,7 +547,7 @@ export function registerTokenRoutes(
   });
 
   // Internal: gateway serves custom_image uploads from here.
-  app.get("/api/v1/tokens/:id/internal-image", async (request, reply) => {
+  app.get("/api/v1/tokens/:id/internal-image", { config: { scope: "internal" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
     const token = db
       .select({ type: tokens.type, status: tokens.status })
@@ -567,7 +567,7 @@ export function registerTokenRoutes(
     return reply.send(Buffer.from(file.data, "base64"));
   });
 
-  app.get("/api/v1/tokens/:id/incidents", async (request, reply) => {    const { id } = request.params as { id: string };
+  app.get("/api/v1/tokens/:id/incidents", { config: { permission: "read" } }, async (request, reply) => {    const { id } = request.params as { id: string };
     const rows = db
       .select()
       .from(incidents)
@@ -578,7 +578,7 @@ export function registerTokenRoutes(
     return rows;
   });
 
-  app.post("/api/v1/incidents", async (request, reply) => {
+  app.post("/api/v1/incidents", { config: { scope: ["internal", "agent"], permission: "tokens:write" } }, async (request, reply) => {
       // Internal endpoint used by the gateway.
       const parsed = z
         .object({

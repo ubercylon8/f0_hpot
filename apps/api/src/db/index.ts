@@ -235,6 +235,8 @@ export function migrate(db: Db): void {
     backfillLabels(client);
   }
   addColumnIfMissing(client, "api_keys", "last_used_at", "last_used_at TEXT");
+  // Keys created before roles existed keep the full power they had.
+  addColumnIfMissing(client, "api_keys", "role", "role TEXT NOT NULL DEFAULT 'admin'");
   addColumnIfMissing(client, "agents", "memo", "memo TEXT");
   client.exec(
     "CREATE INDEX IF NOT EXISTS incidents_source_ip_idx ON incidents (source_ip)",

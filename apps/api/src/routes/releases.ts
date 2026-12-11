@@ -51,7 +51,7 @@ function listFiles(dir: string) {
 export function registerReleaseRoutes(app: FastifyInstance, db: Db): void {
   const dir = process.env.F0_AGENT_RELEASE_DIR ?? "";
 
-  app.post("/api/v1/agent-releases/build", async (request, reply) => {
+  app.post("/api/v1/agent-releases/build", { config: { permission: "releases:write", audit: "release.build" } }, async (request, reply) => {
     const parsed = z
       .object({ version: z.string().regex(VERSION_RE, "invalid version") })
       .safeParse(request.body);
@@ -80,7 +80,7 @@ export function registerReleaseRoutes(app: FastifyInstance, db: Db): void {
     return reply.send({ ok: true, version, files: listFiles(dir) });
   });
 
-  app.get("/api/v1/agent-releases", async () => {
+  app.get("/api/v1/agent-releases", { config: { permission: "read" } }, async () => {
     if (!dir || !existsSync(dir)) return { files: [], manifest: null };
     const manifestPath = path.join(dir, "release-manifest.json");
     let manifest: unknown = null;
@@ -90,7 +90,7 @@ export function registerReleaseRoutes(app: FastifyInstance, db: Db): void {
     return { files: listFiles(dir), manifest };
   });
 
-  app.get("/api/v1/agent-releases/:file", async (request, reply) => {
+  app.get("/api/v1/agent-releases/:file", { config: { scope: "enrollment", permission: "read" } }, async (request, reply) => {
     const { file } = request.params as { file: string };
     // Strict filename validation — no path traversal, known prefix only.
     if (!FILENAME_RE.test(file)) {
@@ -105,7 +105,7 @@ export function registerReleaseRoutes(app: FastifyInstance, db: Db): void {
     return reply.send((await import("node:fs")).createReadStream(full));
   });
 
-  app.delete("/api/v1/agent-releases/:file", async (request, reply) => {
+  app.delete("/api/v1/agent-releases/:file", { config: { permission: "releases:write", audit: "release.delete" } }, async (request, reply) => {
     const { file } = request.params as { file: string };
     if (file !== "release-manifest.json" && !FILENAME_RE.test(file)) {
       return reply.badRequest("invalid filename");
@@ -120,7 +120,7 @@ export function registerReleaseRoutes(app: FastifyInstance, db: Db): void {
     return reply.send({ ok: true, deleted: file });
   });
 
-  app.post("/api/v1/release-keys", async (request, reply) => {
+  app.post("/api/v1/release-keys", { config: { permission: "releases:write", audit: "release_key.create" } }, async (request, reply) => {
     const parsed = z
       .object({ label: z.string().min(1).max(200) })
       .safeParse(request.body);
@@ -134,12 +134,12 @@ export function registerReleaseRoutes(app: FastifyInstance, db: Db): void {
     return reply.code(201).send(key);
   });
 
-  app.get("/api/v1/release-keys", async () => listReleaseKeys(db));
+  app.get("/api/v1/release-keys", { config: { permission: "read" } }, async () => listReleaseKeys(db));
 
   // Delete a signing key. Note: deployed agents embed a public key at
   // build time — deleting the key it belongs to means you can no longer
   // sign updates those agents will accept (they keep their embedded key).
-  app.delete("/api/v1/release-keys/:id", async (request, reply) => {
+  app.delete("/api/v1/release-keys/:id", { config: { permission: "releases:write", audit: "release_key.delete" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
     const result = db.delete(releaseKeys).where(eq(releaseKeys.id, id)).run();
     if (result.changes === 0) return reply.notFound("release key not found");
@@ -147,7 +147,7 @@ export function registerReleaseRoutes(app: FastifyInstance, db: Db): void {
     return reply.send({ ok: true });
   });
 
-  app.post("/api/v1/agent-releases/sign", async (request, reply) => {
+  app.post("/api/v1/agent-releases/sign", { config: { permission: "releases:write", audit: "release.sign" } }, async (request, reply) => {
     const parsed = z
       .object({
         keyId: z.string().min(1),

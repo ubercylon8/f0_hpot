@@ -8,11 +8,11 @@ import {
 } from "../enrollment.js";
 
 /**
- * Managed enrollment tokens (see enrollment.ts). Console scope via the
- * global auth hook. The raw token is returned exactly once at creation.
+ * Managed enrollment tokens (see enrollment.ts). Each route declares its
+ * permission (route-access.ts). The raw token is returned exactly once at creation.
  */
 export function registerEnrollmentRoutes(app: FastifyInstance, db: Db): void {
-  app.post("/api/v1/enrollment-tokens", async (request, reply) => {
+  app.post("/api/v1/enrollment-tokens", { config: { permission: "agents:write", audit: "enrollment_token.create" } }, async (request, reply) => {
     const parsed = z
       .object({
         label: z.string().min(1).max(128),
@@ -31,9 +31,9 @@ export function registerEnrollmentRoutes(app: FastifyInstance, db: Db): void {
     return reply.code(201).send(created);
   });
 
-  app.get("/api/v1/enrollment-tokens", async () => listEnrollmentTokens(db));
+  app.get("/api/v1/enrollment-tokens", { config: { permission: "read" } }, async () => listEnrollmentTokens(db));
 
-  app.delete("/api/v1/enrollment-tokens/:id", async (request, reply) => {
+  app.delete("/api/v1/enrollment-tokens/:id", { config: { permission: "agents:write", audit: "enrollment_token.delete" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
     if (!deleteEnrollmentToken(db, id)) return reply.notFound("enrollment token not found");
     app.log.warn(`enrollment token ${id} deleted`);

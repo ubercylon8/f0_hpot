@@ -8,6 +8,7 @@ import { agentDeployments, agents, agentSensors, tokens, tokenFiles } from "../d
 import { newId, newTokenId } from "../ids.js";
 import { hashAgentKey, verifyAgentKey } from "../auth.js";
 import { consumeEnrollmentToken } from "../enrollment.js";
+import { secretEquals } from "../secret-compare.js";
 import { agentStatus, pollIntervalSeconds } from "../agent-status.js";
 import { generateContextFor } from "./tokens.js";
 
@@ -25,7 +26,8 @@ class SensorTokenError extends Error {}
 export function registerAgentRoutes(app: FastifyInstance, db: Db): void {
   app.post(
     "/api/v1/agent/enroll",
-    { config: { rateLimit: { max: 10, timeWindow: "1 minute" } } },
+    // Open: the enrollment token travels in the body and is checked below.
+    { config: { scope: "open", rateLimit: { max: 10, timeWindow: "1 minute" } } },
     async (request, reply) => {
     const parsed = z
       .object({
@@ -41,7 +43,7 @@ export function registerAgentRoutes(app: FastifyInstance, db: Db): void {
     const expected = process.env.F0_ENROLLMENT_TOKEN;
     const presented = parsed.data.enrollment_token;
     const valid =
-      (expected !== undefined && expected !== "" && presented === expected) ||
+      (expected !== undefined && expected !== "" && secretEquals(presented, expected)) ||
       consumeEnrollmentToken(db, presented);
     if (!valid) {
       return reply.unauthorized("invalid enrollment token");
@@ -84,7 +86,9 @@ export function registerAgentRoutes(app: FastifyInstance, db: Db): void {
     },
   );
 
-  app.post("/api/v1/agent/heartbeat", async (request, reply) => {
+  // Open: the agent key is checked below, where a retired agent's 410 is
+  // told apart from a bad key's 401.
+  app.post("/api/v1/agent/heartbeat", { config: { scope: "open" } }, async (request, reply) => {
     const auth = request.headers.authorization;
     const key = auth?.startsWith("Bearer ") ? auth.slice(7) : undefined;
     const body = z
@@ -193,14 +197,14 @@ export function registerAgentRoutes(app: FastifyInstance, db: Db): void {
     });
   });
 
-  // Console-scope: what the "add agent" flow needs to render a one-liner.
+  // What the "add agent" flow needs to render a one-liner (agents:write).
   // The enrollment token is a bootstrap secret shared with console
   // operators — they can already mint agent keys by definition.
-  app.get("/api/v1/agent-bootstrap", async () => {
+  app.get("/api/v1/agent-bootstrap", { config: { permission: "agents:write", audit: "bootstrap_token.view" } }, async () => {
     return { enrollmentToken: process.env.F0_ENROLLMENT_TOKEN ?? null };
   });
 
-  app.get("/api/v1/agents", async () => {
+  app.get("/api/v1/agents", { config: { permission: "read" } }, async () => {
     const rows = db
       .select({
         id: agents.id,
@@ -226,7 +230,7 @@ export function registerAgentRoutes(app: FastifyInstance, db: Db): void {
   });
 
   // Update operator-facing metadata (memo/alias).
-  app.patch("/api/v1/agents/:id", async (request, reply) => {
+  app.patch("/api/v1/agents/:id", { config: { permission: "agents:write", audit: "agent.update" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
     const parsed = z
       .object({ memo: z.string().max(500).nullable() })
@@ -245,7 +249,7 @@ export function registerAgentRoutes(app: FastifyInstance, db: Db): void {
 
   // Retire an agent: its key dies with the row (heartbeats/reporting start
   // returning 401). Incident history lives against tokens, not agents.
-  app.delete("/api/v1/agents/:id", async (request, reply) => {
+  app.delete("/api/v1/agents/:id", { config: { permission: "agents:write", audit: "agent.revoke" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
     if (!db.select({ id: agents.id }).from(agents).where(eq(agents.id, id)).get()) {
       return reply.notFound("agent not found");
@@ -264,7 +268,7 @@ export function registerAgentRoutes(app: FastifyInstance, db: Db): void {
   // runs, listens, detects — and is never heard from. Requiring the operator to
   // paste a token id by hand made that silence the default outcome, so a row
   // that arrives without one gets its reference token provisioned here.
-  app.put("/api/v1/agents/:id/sensors", async (request, reply) => {
+  app.put("/api/v1/agents/:id/sensors", { config: { permission: "agents:write", audit: "agent.sensors_set" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
     const agent = db.select().from(agents).where(eq(agents.id, id)).get();
     if (!agent) {
@@ -332,7 +336,7 @@ export function registerAgentRoutes(app: FastifyInstance, db: Db): void {
 
   // Queue a token deployment to an agent (one-shot; executed on the next
   // heartbeat, result reported on the one after).
-  app.post("/api/v1/agents/:id/deploy", async (request, reply) => {
+  app.post("/api/v1/agents/:id/deploy", { config: { permission: "agents:write", audit: "agent.deploy" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
     const parsed = z
       .object({
@@ -379,7 +383,7 @@ export function registerAgentRoutes(app: FastifyInstance, db: Db): void {
     return reply.code(201).send({ id: depId, ...deployment, status: "pending" });
   });
 
-  app.get("/api/v1/agents/:id/deployments", async (request, reply) => {
+  app.get("/api/v1/agents/:id/deployments", { config: { permission: "read" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
     return db
       .select({

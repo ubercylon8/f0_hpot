@@ -223,6 +223,8 @@ export const apiKeys = sqliteTable("api_keys", {
     .notNull()
     .$defaultFn(() => new Date().toISOString()),
   lastUsedAt: text("last_used_at"),
+  /** A Role from @f0/deception-shared; keys created before roles existed are admin. */
+  role: text("role").notNull().default("admin"),
 });
 
 export const releaseKeys = sqliteTable("release_keys", {

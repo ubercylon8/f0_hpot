@@ -11,11 +11,11 @@ export interface StatusDeps {
 }
 
 /**
- * Server/runtime status for the settings page. Console scope (the global
- * auth hook gates it like every other console route).
+ * Server/runtime status for the settings page. Needs `read`, like every
+ * other console GET (route-access.ts).
  */
 export function registerStatusRoutes(app: FastifyInstance, deps: StatusDeps): void {
-  app.get("/api/v1/status", async () => ({
+  app.get("/api/v1/status", { config: { permission: "read" } }, async () => ({
     geoipEnabled: deps.geoEnabled,
     authOpenMode: deps.isOpenMode(),
     enrollmentConfigured: !!process.env.F0_ENROLLMENT_TOKEN,

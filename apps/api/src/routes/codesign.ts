@@ -16,7 +16,7 @@ import {
  * from Ed25519 release-manifest signing.
  */
 export function registerCodeSignRoutes(app: FastifyInstance, db: Db): void {
-  app.post("/api/v1/codesign-certs", async (request, reply) => {
+  app.post("/api/v1/codesign-certs", { config: { permission: "releases:write", audit: "codesign_cert.create" } }, async (request, reply) => {
     const parsed = z
       .union([
         z.object({
@@ -54,15 +54,15 @@ export function registerCodeSignRoutes(app: FastifyInstance, db: Db): void {
     }
   });
 
-  app.get("/api/v1/codesign-certs", async () => listCodeSignCerts(db));
+  app.get("/api/v1/codesign-certs", { config: { permission: "read" } }, async () => listCodeSignCerts(db));
 
-  app.delete("/api/v1/codesign-certs/:id", async (request, reply) => {
+  app.delete("/api/v1/codesign-certs/:id", { config: { permission: "releases:write", audit: "codesign_cert.delete" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
     if (!deleteCodeSignCert(db, id)) return reply.notFound("cert not found");
     return reply.send({ ok: true });
   });
 
-  app.post("/api/v1/agent-releases/codesign", async (request, reply) => {
+  app.post("/api/v1/agent-releases/codesign", { config: { permission: "releases:write", audit: "release.codesign" } }, async (request, reply) => {
     const parsed = z
       .object({ certId: z.string().min(1) })
       .safeParse(request.body);

@@ -74,8 +74,8 @@ describe("API auth", () => {
       headers: { authorization: `Bearer ${key}` },
     });
     expect(res.statusCode).toBe(200);
-    // Revoking the LAST key re-opens the escape hatch (documented behavior:
-    // open while no tokens configured and the table is empty).
+    // Revoking the LAST key re-opens the escape hatch, because F0_OPEN_MODE=1
+    // (vitest.config.ts): open only with the flag, no tokens and no keys.
     res = await app.inject({
       method: "GET",
       url: "/api/v1/tokens",
