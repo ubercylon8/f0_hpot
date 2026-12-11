@@ -482,12 +482,14 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   agent's hostname as the alerts show it, without control or
   direction-changing characters.
 - The console renders the values that come from an agent or an attacker
-  (incident labels and source addresses, an agent's hostname, platform,
-  version and reported errors) as inert text on the Dashboard, Tokens,
-  Agents, Incidents and Channels pages, and encodes such a value when it
-  goes into a link. Labels typed by an operator or admin (for a key, an
-  enrollment token, a release key or a certificate) are escaped but not
-  yet shown this way.
+  (incident labels and source addresses, the GeoIP place and network of a
+  source, an agent's hostname, platform, version and reported errors) as
+  inert text on the Dashboard, Tokens, Agents, Incidents and Channels
+  pages, and encodes such a value when it goes into a link. Labels typed
+  by an operator or admin (an access key, including the one signed in, an
+  enrollment token, a release key, a certificate and its subject, a
+  signed manifest's version) are shown the same way, in the page and in
+  the notices that name them.
 - `deploy/.env.example` holds no token value. The installer reads a token
   line in any form Compose reads (indented, `export`, spaces around `=`,
   quoted) and keeps it; a line naming a token in a form it cannot read

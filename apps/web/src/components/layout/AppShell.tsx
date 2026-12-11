@@ -17,6 +17,7 @@ import { api, type ServerStatus } from "../../api.js";
 import { cn } from "@/lib/utils";
 import { usePoll } from "@/lib/use-poll";
 import { useSession } from "@/lib/session";
+import { InertText, inertString } from "@/lib/inert-text";
 import { Wordmark } from "../Wordmark.js";
 import { Button } from "../ui/button.js";
 import {
@@ -179,8 +180,8 @@ export function AppShell() {
           </Button>
           {me && (
             <div className="px-1 text-xs" data-testid="signed-in-as">
-              <p className="truncate text-foreground" title={me.label}>
-                {me.label}
+              <p className="truncate text-foreground" title={inertString(me.label)}>
+                <InertText value={me.label} />
               </p>
               <p className="font-mono text-[11px] text-muted">{me.role}</p>
             </div>

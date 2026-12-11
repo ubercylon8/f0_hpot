@@ -692,7 +692,9 @@ export function IncidentsPage() {
                     )}
                   </span>
                 </TooltipTrigger>
-                <TooltipContent>{geoTitle(i)}</TooltipContent>
+                <TooltipContent>
+                  <InertText value={geoTitle(i)} />
+                </TooltipContent>
               </Tooltip>
               <span>{new Date(i.seenAt).toLocaleString()}</span>
               {!i.acknowledged && (

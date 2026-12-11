@@ -201,6 +201,32 @@ try {
     }
   });
 
+  await check("a key label with hidden characters shows them as code points: show-once dialog, signed-in label, revoke toast", async () => {
+    const hostile = `e2e-\u202Einert\u200B-${RUN}`;
+    const inert = (where, text, ...cps) => {
+      for (const cp of cps) if (!text.includes(cp)) throw new Error(`${where}: ${cp} not shown in "${text}"`);
+      if (/[\u202E\u200B]/.test(text)) throw new Error(`${where}: a hidden character is on the page as itself`);
+    };
+    const { reveal, key } = await createThroughDialog(page, { label: hostile, role: "viewer" });
+    inert("show-once dialog", (await reveal.getByText("never be shown again").textContent()) ?? "", "U+202E", "U+200B");
+    await reveal.getByRole("button", { name: "Done", exact: true }).click();
+    await settle(page);
+    const p = await loginPage(browser, key);
+    try {
+      const who = p.getByTestId("signed-in-as");
+      await who.getByText("viewer", { exact: true }).waitFor();
+      inert("signed-in label", (await who.textContent()) ?? "", "U+202E", "U+200B");
+      inert("signed-in label title", (await who.locator("[title]").first().getAttribute("title")) ?? "", "[U+202E]", "[U+200B]");
+    } finally {
+      await p.context().close();
+    }
+    const row = card(page, "Access keys").locator("tbody tr", { hasText: `inert` }).filter({ hasText: RUN }).first();
+    await row.getByRole("button", { name: "revoke", exact: true }).click();
+    await row.getByRole("button", { name: "confirm revoke" }).click();
+    const toastText = (await page.locator("[data-sonner-toast]", { hasText: "revoked" }).first().textContent()) ?? "";
+    inert("revoke toast", toastText, "[U+202E]", "[U+200B]");
+  });
+
   await check("the sign-in form tells too many attempts, an unreachable server and a failed one from a wrong key", async () => {
     const ctx = await browser.newContext();
     try {

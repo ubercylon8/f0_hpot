@@ -408,7 +408,7 @@ function AddAgentDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (
   // otherwise the env bootstrap token.
   const token = fresh?.token ?? bootstrap;
   const tokenNote = fresh
-    ? `using new token "${fresh.label}" (shown now — store it)`
+    ? `using new token "${inertString(fresh.label)}" (shown now — store it)`
     : bootstrap
       ? "using the F0_ENROLLMENT_TOKEN bootstrap value"
       : null;
@@ -447,7 +447,7 @@ function AddAgentDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (
       setFresh(created);
       setLabel("");
       setExpires("");
-      toast.success(`enrollment token "${created.label}" created`);
+      toast.success(`enrollment token "${inertString(created.label)}" created`);
       reload();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
@@ -538,7 +538,9 @@ function AddAgentDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (
             )}
             {managed.map((t) => (
               <div key={t.id} className="flex items-center gap-3 text-xs">
-                <Badge variant="outline">{t.label}</Badge>
+                <Badge variant="outline">
+                  <InertText value={t.label} />
+                </Badge>
                 <span className="text-muted">
                   {t.uses} use(s)
                   {t.lastUsedAt ? ` · last ${timeAgo(t.lastUsedAt)}` : ""}
@@ -551,7 +553,7 @@ function AddAgentDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (
                     void api
                       .deleteEnrollmentToken(t.id)
                       .then(() => {
-                        toast.success(`token "${t.label}" deleted`);
+                        toast.success(`token "${inertString(t.label)}" deleted`);
                         reload();
                       })
                       .catch((err: unknown) =>
@@ -610,7 +612,7 @@ function SigningKeysCard() {
     setBusy(true);
     try {
       const r = await api.signReleases(signKey, version.trim() || undefined);
-      toast.success(`signed manifest ${r.version} covering ${r.files.length} file(s)`);
+      toast.success(`signed manifest ${inertString(r.version)} covering ${r.files.length} file(s)`);
       setVersion("");
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
@@ -672,7 +674,9 @@ function SigningKeysCard() {
                 onChange={() => sel.toggle(k.id)}
               />
             )}
-            <Badge variant="outline">{k.label}</Badge>
+            <Badge variant="outline">
+              <InertText value={k.label} />
+            </Badge>
             <span className="font-mono text-faint">{k.id}</span>
             <span className="min-w-0 flex-1 truncate font-mono text-muted">{k.publicKey}</span>
             <CopyButton value={k.publicKey} label="copy embeddable public key" />
@@ -685,7 +689,7 @@ function SigningKeysCard() {
                   void api
                     .deleteReleaseKey(k.id)
                     .then(() => {
-                      toast.success(`key "${k.label}" deleted`);
+                      toast.success(`key "${inertString(k.label)}" deleted`);
                       void reload();
                     })
                     .catch((err: unknown) =>
@@ -722,7 +726,7 @@ function SigningKeysCard() {
                 <SelectContent>
                   {(keys ?? []).map((k) => (
                     <SelectItem key={k.id} value={k.id}>
-                      {k.label} ({k.id})
+                      <InertText value={k.label} /> ({k.id})
                     </SelectItem>
                   ))}
                 </SelectContent>
@@ -974,7 +978,7 @@ function CodeSigningCard() {
       await api.uploadCodeSignCert(upLabel.trim(), b64, upPass);
       setUpLabel("");
       setUpPass("");
-    }, `certificate "${upLabel.trim()}" stored`);
+    }, `certificate "${inertString(upLabel.trim())}" stored`);
   }
 
   return (
@@ -1042,9 +1046,11 @@ function CodeSigningCard() {
                 onChange={() => sel.toggle(c.id)}
               />
             )}
-            <Badge variant="outline">{c.label}</Badge>
-            <span className="min-w-0 flex-1 truncate text-muted" title={c.subject}>
-              {c.subject}
+            <Badge variant="outline">
+              <InertText value={c.label} />
+            </Badge>
+            <span className="min-w-0 flex-1 truncate text-muted" title={inertString(c.subject)}>
+              <InertText value={c.subject} />
             </span>
             <span className="shrink-0 text-faint">
               expires {new Date(c.notAfter).toLocaleDateString()}
@@ -1061,7 +1067,7 @@ function CodeSigningCard() {
                     .codeSignRelease(c.id)
                     .then((r) =>
                       toast.success(
-                        `signed ${r.signed.length} binary(ies) with ${c.label}` +
+                        `signed ${r.signed.length} binary(ies) with ${inertString(c.label)}` +
                           (r.skipped.length ? ` — skipped: ${r.skipped.join(", ")}` : ""),
                       ),
                     )
@@ -1076,7 +1082,7 @@ function CodeSigningCard() {
               <ConfirmButton
                 label="delete"
                 busy={busy}
-                onConfirm={() => void run(() => api.deleteCodeSignCert(c.id), `cert "${c.label}" deleted`)}
+                onConfirm={() => void run(() => api.deleteCodeSignCert(c.id), `cert "${inertString(c.label)}" deleted`)}
               />
             </Can>
           </div>
@@ -1107,7 +1113,7 @@ function CodeSigningCard() {
                     await api.generateCodeSignCert(label.trim(), cn.trim(), genPass);
                     setLabel("");
                     setGenPass("");
-                  }, `certificate "${label.trim()}" generated`)
+                  }, `certificate "${inertString(label.trim())}" generated`)
                 }
               >
                 generate

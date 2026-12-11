@@ -447,7 +447,7 @@ function AccessKeysCard() {
                             void api
                               .deleteAuthKey(k.id)
                               .then(() => void reload())
-                              .then(() => toast.success(`key "${k.label}" revoked`))
+                              .then(() => toast.success(`key "${inertString(k.label)}" revoked`))
                               .catch((err: unknown) =>
                                 toast.error(err instanceof Error ? err.message : String(err)),
                               )

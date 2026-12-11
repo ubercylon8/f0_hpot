@@ -6,6 +6,7 @@ import { createContext, useCallback, useContext, useState, type ReactNode } from
 import { Copy } from "lucide-react";
 import { login, type CreatedAuthKey } from "../api.js";
 import { localDateTime } from "@/lib/time";
+import { InertText } from "@/lib/inert-text";
 import { Button } from "./ui/button.js";
 import {
   Dialog,
@@ -121,7 +122,10 @@ export function NewKeyRevealProvider({
             <DialogHeader>
               <DialogTitle>Copy your new access key</DialogTitle>
               <DialogDescription>
-                Key <strong className="text-foreground">{k.label}</strong> ({k.role},{" "}
+                Key{" "}
+                <strong className="text-foreground">
+                  <InertText value={k.label} />
+                </strong> ({k.role},{" "}
                 {k.expiresAt ? `expires ${localDateTime(k.expiresAt)}` : "no expiry"}). It will never be
                 shown again: copy it now and keep it somewhere safe.
               </DialogDescription>

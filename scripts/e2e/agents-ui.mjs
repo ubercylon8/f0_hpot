@@ -571,6 +571,81 @@ try {
     }
   });
 
+  await check("operator-typed labels and a certificate subject show hidden characters as code points", async () => {
+    // Stubbed lists: an enrollment token, a release key and a certificate
+    // whose label (and subject) hold a right-to-left override and a
+    // zero-width space; deleting the key is stubbed too, for its toast.
+    const label = `e2e-\u202Elbl\u200B-${RUN}`;
+    const subject = `CN=e2e\u202Esubj-${RUN}`;
+    const at = new Date().toISOString();
+    const ctx = await signedInContext(browser);
+    try {
+      const p = await ctx.newPage();
+      p.setDefaultTimeout(10_000);
+      await p.route(
+        (url) => url.pathname === "/api/v1/enrollment-tokens",
+        (route) =>
+          route.request().method() === "GET"
+            ? route.fulfill({ json: [{ id: "etk_e2einert", label, expiresAt: null, lastUsedAt: null, uses: 0, createdAt: at }] })
+            : route.fallback(),
+      );
+      await p.route(
+        (url) => url.pathname === "/api/v1/release-keys",
+        (route) =>
+          route.request().method() === "GET"
+            ? route.fulfill({ json: [{ id: "rk_e2einert", label, publicKey: "e2e-public-key", createdAt: at }] })
+            : route.fallback(),
+      );
+      await p.route(
+        (url) => url.pathname === "/api/v1/release-keys/rk_e2einert",
+        (route) => route.fulfill({ json: { ok: true } }),
+      );
+      await p.route(
+        (url) => url.pathname === "/api/v1/codesign-certs",
+        (route) =>
+          route.request().method() === "GET"
+            ? route.fulfill({ json: [{ id: "csc_e2einert", label, subject, issuer: subject, notAfter: at, createdAt: at }] })
+            : route.fallback(),
+      );
+      const inert = (where, text, ...cps) => {
+        for (const cp of cps) if (!text.includes(cp)) throw new Error(`${where}: ${cp} not shown in "${text}"`);
+        if (/[\u202E\u200B]/.test(text)) throw new Error(`${where}: a hidden character is on the page as itself`);
+      };
+      await p.goto(`${CONSOLE}/agents`);
+      await p.getByText(`subj-${RUN}`).first().waitFor();
+
+      // The release key: its badge, and its entry in the signing menu.
+      const keyRow = p.locator("div.flex.items-center.gap-3", { hasText: "rk_e2einert" }).first();
+      inert("release key badge", (await keyRow.locator("div,span").first().textContent()) ?? "", "U+202E", "U+200B");
+      await p.locator("div.border-t").getByRole("combobox").click();
+      const option = p.getByRole("option", { name: /rk_e2einert/ });
+      inert("signing menu", (await option.textContent()) ?? "", "U+202E", "U+200B");
+      await p.keyboard.press("Escape");
+
+      // The certificate: label and subject, as text and in the subject's title.
+      const certRow = p.locator("div.flex.items-center.gap-3", { hasText: `subj-${RUN}` }).first();
+      const certText = (await certRow.textContent()) ?? "";
+      inert("certificate row", certText, "U+202E", "U+200B");
+      const title = (await certRow.locator("span[title]").first().getAttribute("title")) ?? "";
+      inert("certificate subject title", title, "[U+202E]");
+
+      // The deleted key's toast.
+      await keyRow.getByRole("button", { name: "delete", exact: true }).click();
+      await keyRow.getByRole("button", { name: "confirm delete" }).click();
+      const toastText = (await p.locator("[data-sonner-toast]", { hasText: "deleted" }).first().textContent()) ?? "";
+      inert("key deleted toast", toastText, "[U+202E]", "[U+200B]");
+
+      // The enrollment token, in the Add agent dialog's managed list.
+      await p.getByRole("button", { name: "Add agent" }).click();
+      const dialog = p.getByRole("dialog");
+      const tokRow = dialog.locator("div.flex.items-center.gap-3", { hasText: "use(s)" }).first();
+      await tokRow.waitFor();
+      inert("enrollment token badge", (await tokRow.textContent()) ?? "", "U+202E", "U+200B");
+    } finally {
+      await ctx.close();
+    }
+  });
+
   await check("suite cleans up its generated keys and certs", async () => {
     const keys = await apiJson("/api/v1/release-keys");
     for (const k of keys.filter((x) => x.label === KEY_LABEL)) {

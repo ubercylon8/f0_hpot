@@ -75,6 +75,10 @@ const WIDE_USER = `e2e-wide-${RUN}`;
 const WIDE_NAME = "Z".repeat(10_000);
 const WIDE_HOST = "h".repeat(255);
 const WIDE_VALUE = "Y".repeat(10_000);
+// A stubbed incident whose GeoIP record holds hidden characters (a GeoIP
+// database is data from outside: its city and organisation names too).
+const GEO_ID = `inc_e2egeo${RUN}`;
+const GEO_TOKEN = `e2egeo${RUN}`;
 
 /** Incident row card containing `text` (rows are the only rounded-lg cards). */
 function rowCard(page, text) {
@@ -472,6 +476,48 @@ try {
     }
   });
   if (asAnalyst) await asAnalyst.context().close();
+
+  await check("GeoIP text in the source tooltip shows hidden characters as code points", async () => {
+    const ctx = await signedInContext(browser, analyst.key);
+    try {
+      const p = await ctx.newPage();
+      p.setDefaultTimeout(10_000);
+      const at = new Date().toISOString();
+      const incident = {
+        id: GEO_ID,
+        tokenId: GEO_TOKEN,
+        tokenType: "web_bug",
+        severity: "medium",
+        acknowledged: false,
+        event: { kind: "http", sourceIp: "203.0.113.10", http: { method: "GET", host: "example.com", path: "/" } },
+        seenAt: at,
+        receivedAt: at,
+        sourceIp: "203.0.113.10",
+        geo: { country: "XX", countryName: "Exampleland", city: "\u202Eytic", asn: 64500, org: "Org\u200BName" },
+      };
+      await p.route(
+        (url) => url.pathname === "/api/v1/incidents",
+        async (route) => {
+          const res = await route.fetch();
+          await route.fulfill({ response: res, json: [incident, ...(await res.json())] });
+        },
+      );
+      await p.goto(`${CONSOLE}/incidents?q=${encodeURIComponent(GEO_TOKEN)}`);
+      const row = rowCard(p, GEO_TOKEN);
+      await row.waitFor();
+      await row.locator("span.inline-block.font-mono").first().hover();
+      const tip = p.locator('[role="tooltip"]').first();
+      await tip.waitFor();
+      const text = (await tip.textContent()) ?? "";
+      for (const cp of ["U+202E", "U+200B"]) {
+        if (!text.includes(cp)) throw new Error(`${cp} not shown in the tooltip "${text}"`);
+      }
+      if (/[\u202E\u200B]/.test(text)) throw new Error("a hidden character is in the tooltip as itself");
+      if (!text.includes("AS64500")) throw new Error(`the tooltip reads "${text}"`);
+    } finally {
+      await ctx.close();
+    }
+  });
 
   await check("the built console under the deployment CSP: Incidents and a revealed credential, no violation", async () => {
     const ctx = await signedInContext(browser, analyst.key);
