@@ -57,8 +57,15 @@ func TestVersionFlagWithoutAnEmbeddedKeySaysNone(t *testing.T) {
 	}
 }
 
-func TestUpdateKeyFingerprintRejectsUndecodableKeys(t *testing.T) {
-	if got := updateKeyFingerprint("not base64!"); got != "invalid" {
+// A key the updater refuses (here 31 bytes) must not get a fingerprint.
+func TestVersionFlagSaysInvalidForAKeyTheUpdaterRefuses(t *testing.T) {
+	short := base64.StdEncoding.EncodeToString(make([]byte, 31))
+	bin := buildAgent(t, "-X "+updatePkg+".UpdatePublicKey="+short+" -X main.version=1.2.3")
+	got, err := exec.Command(bin, "--version").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "version 1.2.3\nupdate-key invalid\n" {
 		t.Fatalf("got %q", got)
 	}
 }
@@ -106,15 +113,21 @@ func TestSignReleaseUsesTheGivenVersion(t *testing.T) {
 	if err := os.WriteFile(bin, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll("bin", 0o755); err != nil {
+	// Run a copy of the script in a temp tree so nothing is written into the
+	// repository (sign_release.sh cds to its own directory and writes bin/).
+	script, err := os.ReadFile("sign_release.sh")
+	if err != nil {
 		t.Fatal(err)
 	}
-	manifest := filepath.Join("bin", "release-manifest.json")
-	if _, err := os.Stat(manifest); err == nil {
-		t.Skip("bin/release-manifest.json exists; not overwriting a real build")
+	tree := filepath.Join(dir, "tree")
+	if err := os.MkdirAll(filepath.Join(tree, "bin"), 0o755); err != nil {
+		t.Fatal(err)
 	}
-	t.Cleanup(func() { os.Remove(manifest) })
-	cmd := exec.Command("bash", "./sign_release.sh", key, bin)
+	if err := os.WriteFile(filepath.Join(tree, "sign_release.sh"), script, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	manifest := filepath.Join(tree, "bin", "release-manifest.json")
+	cmd := exec.Command("bash", filepath.Join(tree, "sign_release.sh"), key, bin)
 	cmd.Env = append(os.Environ(), "RELEASE_VERSION=v9.8.7")
 	if b, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("sign_release.sh: %v\n%s", err, b)

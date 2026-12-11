@@ -5,9 +5,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -29,19 +26,17 @@ import (
 
 var version = "0.1.0-dev"
 
-// updateKeyFingerprint names an embedded update key without printing it: the
-// first 16 hex characters of the SHA-256 of the decoded public-key bytes.
-// An empty key is "none"; one that does not decode is "invalid".
-func updateKeyFingerprint(b64 string) string {
-	if b64 == "" {
+// updateKeyLine is the --version fingerprint: "none" when no key is embedded,
+// "invalid" when the updater would refuse the embedded key.
+func updateKeyLine() string {
+	if !update.HasKey() {
 		return "none"
 	}
-	raw, err := base64.StdEncoding.DecodeString(b64)
+	fp, err := update.KeyFingerprint()
 	if err != nil {
 		return "invalid"
 	}
-	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:])[:16]
+	return fp
 }
 
 func main() {
@@ -54,7 +49,7 @@ func main() {
 	flag.Parse()
 
 	if *showVersion {
-		fmt.Printf("version %s\nupdate-key %s\n", version, updateKeyFingerprint(update.UpdatePublicKey))
+		fmt.Printf("version %s\nupdate-key %s\n", version, updateKeyLine())
 		return
 	}
 

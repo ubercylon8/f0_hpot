@@ -44,13 +44,18 @@ jobs:
       # Derive the public half first so the build can embed it. Only the public
       # key and its fingerprint leave this step; the secret is never echoed.
       - name: Derive the update public key
+        shell: bash  # bash -eo pipefail: a failing openssl fails the step
         env:
           RELEASE_ED25519_KEY: ${{ secrets.RELEASE_ED25519_KEY }}
         run: |
-          # Raw 32-byte public key, base64.
-          pub=$(printf '%s\n' "$RELEASE_ED25519_KEY" | openssl pkey -pubout -outform DER | tail -c 32 | base64 -w0)
+          # Raw 32-byte public key, base64 (44 characters). Nothing derived from
+          # the secret is printed on failure.
+          pub=$(printf '%s\n' "$RELEASE_ED25519_KEY" | openssl pkey -pubout -outform DER 2>/dev/null | tail -c 32 | base64 -w0) || pub=""
+          if [ "${#pub}" -ne 44 ]; then
+            echo "could not derive the public key from the signing secret" >&2
+            exit 1
+          fi
           fp=$(printf '%s' "$pub" | base64 -d | sha256sum | cut -c1-16)
-          [ "${#fp}" -eq 16 ] || { echo "could not derive the update key fingerprint" >&2; exit 1; }
           echo "F0_RELEASE_PUB_B64=$pub" >> "$GITHUB_ENV"
           echo "F0_RELEASE_PUB_FP=$fp" >> "$GITHUB_ENV"
 
@@ -62,6 +67,7 @@ jobs:
         run: make release VERSION="$VERSION" UPDATE_PUBKEY="$F0_RELEASE_PUB_B64"
 
       - name: Verify the embedded update key (self-check)
+        shell: bash
         working-directory: agent
         env:
           VERSION: ${{ github.ref_name }}
@@ -84,6 +90,7 @@ jobs:
           rm release.key
 
       - name: Verify the manifest version (self-check)
+        shell: bash
         working-directory: agent
         env:
           VERSION: ${{ github.ref_name }}
@@ -94,6 +101,9 @@ jobs:
 
       - name: Verify signature (self-check)
         working-directory: agent
+        env:
+          # Make the test fail, not skip, when the key or manifest is missing.
+          F0_REQUIRE_RELEASE_CHECK: "1"
         run: |
           # Fail the release if the signed manifest doesn't verify against
           # the agent's own canonicalization + verifier.
@@ -119,6 +129,11 @@ jobs:
           tar -czf "f0-deception-agent-$VERSION-linux-amd64.tar.gz" \
             -C bin f0-deception-agent-linux-amd64 release-manifest.json
 
+      - name: Check the SBOM exists
+        shell: bash
+        run: |
+          [ -s f0-deception-agent.spdx.json ] || { echo "SBOM f0-deception-agent.spdx.json is missing or empty" >&2; exit 1; }
+
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
         with:
@@ -133,6 +148,7 @@ jobs:
         uses: softprops/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228  # v3.0.2
         with:
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
             agent/bin/f0-deception-agent-*
             agent/bin/release-manifest.json

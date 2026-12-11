@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Copyright 2026 The f0_hpot Authors
+# SPDX-License-Identifier: Apache-2.0
 # Fails unless the given release tag is a plain dotted number the agent's
 # forward-only updater can parse (see internal/update/version.go): a leading
 # "v", then one to four dot-separated numbers of 1-9 digits. release.yml runs this first.

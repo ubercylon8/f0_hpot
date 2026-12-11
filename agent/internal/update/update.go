@@ -50,6 +50,22 @@ func parsePublicKey() (ed25519.PublicKey, error) {
 	return ed25519.PublicKey(raw), nil
 }
 
+// KeyFingerprint names the embedded update key without printing it: the first
+// 16 hex characters of the SHA-256 of its 32 raw bytes. It goes through
+// parsePublicKey, so it fails exactly when the updater would refuse the key
+// (none embedded, not base64, or not 32 bytes).
+func KeyFingerprint() (string, error) {
+	pub, err := parsePublicKey()
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(pub)
+	return hex.EncodeToString(sum[:])[:16], nil
+}
+
+// HasKey reports whether any update key is embedded at all.
+func HasKey() bool { return UpdatePublicKey != "" }
+
 // VerifyManifest checks the Ed25519 signature over the manifest with the
 // signature field removed (canonical re-encode), then returns it.
 func VerifyManifest(manifestJSON []byte) (*Manifest, error) {
