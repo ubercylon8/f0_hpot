@@ -19,6 +19,9 @@ export interface HttpServerOptions {
   respond(req: http.IncomingMessage, res: http.ServerResponse): Promise<boolean>;
 }
 
+/** How long the 431 for an over-long head may take to write before the connection is destroyed. */
+const REFUSAL_WRITE_TIMEOUT_MS = 1_000;
+
 /**
  * Catch-all HTTP listener for token trigger URLs. Every request under a
  * configured base domain is normalized into a TriggerEvent and then handed
@@ -76,15 +79,22 @@ export function startHttpServer(opts: HttpServerOptions): http.Server {
     }
   });
 
-  // No header-count limit here: Node answers a request over `maxHeadersCount`
-  // by destroying the connection, so the trigger would never become an event.
-  // MAX_HEADER_BYTES bounds the parser; `capHeaders` keeps 32.
+  // No header-count limit here: Node refuses a request over `maxHeadersCount`
+  // as a header overflow (the 431 below), so the trigger would never become
+  // an event. MAX_HEADER_BYTES bounds the parser; `capHeaders` keeps 32.
   server.maxHeadersCount = 0;
   server.on("clientError", (err: NodeJS.ErrnoException, socket) => {
     // A head over MAX_HEADER_BYTES is told so; any other malformed request
     // is dropped without an answer.
+    // The connection is then closed from this side: a peer that keeps its
+    // side open would otherwise hold it until Node's header-timeout sweep.
     if (err.code === "HPE_HEADER_OVERFLOW" && socket.writable) {
-      socket.end("HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+      const stop = setTimeout(() => socket.destroy(), REFUSAL_WRITE_TIMEOUT_MS);
+      stop.unref();
+      socket.end("HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n", () => {
+        clearTimeout(stop);
+        socket.destroy();
+      });
       return;
     }
     socket.destroy();

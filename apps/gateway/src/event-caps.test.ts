@@ -144,6 +144,39 @@ describe("header size", () => {
     expect(MAX_HEADER_BYTES).toBe(16 * 1024);
   });
 
+  it("closes the connection itself after the 431, though the peer never closes", async () => {
+    const server = startHttpServer({
+      port: 0,
+      baseDomains: ["tokens.example.com"],
+      trustedProxies: new net.BlockList(),
+      onEvent: () => undefined,
+      respond: async () => false,
+    });
+    server.listen(0, "127.0.0.1");
+    try {
+      const port = await listening(server);
+      // A peer that keeps its side open: it never ends, and does not close when the server ends.
+      const socket = net.connect({ port, host: "127.0.0.1", allowHalfOpen: true });
+      const chunks: Buffer[] = [];
+      socket.on("data", (c: Buffer) => chunks.push(c));
+      socket.on("error", () => undefined);
+      const answered = new Promise<void>((resolve) => socket.on("end", () => resolve()));
+      socket.write(request(MAX_HEADER_BYTES + 1024));
+      await answered;
+      expect(Buffer.concat(chunks).toString("latin1").startsWith("HTTP/1.1 431 ")).toBe(true);
+      // The server holds the connection no longer, though the peer's side is still open.
+      const open = () => new Promise<number>((r) => server.getConnections((_e, n) => r(n)));
+      const started = Date.now();
+      while ((await open()) > 0 && Date.now() - started < 2000) await new Promise((r) => setTimeout(r, 20));
+      const held = await open();
+      socket.destroy();
+      expect(held).toBe(0);
+      expect(Date.now() - started).toBeLessThan(2000);
+    } finally {
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
   it("serves a request under the limit and refuses one over it with 431", async () => {
     const events: TriggerEvent[] = [];
     const server = startHttpServer({

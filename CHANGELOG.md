@@ -382,9 +382,11 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   `F0_MCP_HOST` is set.
 - **Gateway and API hardening.** The gateway caps each event field by
   field (header values 1 024 characters, 32 headers, SMTP addresses 320,
-  path 2 048, DNS name 255, subject 200), and its HTTP listener reads at
-  most 16 KiB of a request's line and headers, answering `431` above it
-  with no event. The API refuses (`400`) an event
+  path 2 048, DNS name 255, subject 200), and its HTTP listener parses at
+  most 16 KiB of a request's line plus header names and values (the head
+  on the wire, separators included, can be several times that),
+  answering `431` above it with no event and closing the connection. The
+  API refuses (`400`) an event
   whose source address, HTTP path, host, user agent, referrer, language
   or headers, DNS name, or SMTP sender, recipient or subject exceeds those
   caps; every other field of an event, an agent's `detail` included, is

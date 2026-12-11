@@ -6,9 +6,12 @@ import type http from "node:http";
 import { EVENT_CAPS } from "@f0/deception-shared";
 
 /**
- * The most bytes of an HTTP request's head (request line and headers) the
- * gateway reads; a longer one is answered 431 and becomes no event. Set
- * explicitly, so the bound does not move with Node's default.
+ * Node's `maxHeaderSize` for the HTTP listener: the most bytes of request
+ * line plus header names and values it parses (separators and line ends
+ * are not counted, so the head on the wire may be several times this: a
+ * head of many one-character headers, about 48 KB, still fits). A request
+ * over it is answered 431 and becomes no event. Set explicitly, so the
+ * bound does not move with Node's default.
  */
 export const MAX_HEADER_BYTES = 16 * 1024;
 
