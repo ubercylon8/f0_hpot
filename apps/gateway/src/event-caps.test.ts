@@ -6,7 +6,7 @@ import { describe, it, expect } from "vitest";
 import http from "node:http";
 import net from "node:net";
 import { reportedEventSchema, type TriggerEvent } from "@f0/deception-shared";
-import { cap, capHeaders } from "./event-caps.js";
+import { cap, capHeaders, MAX_HEADER_BYTES } from "./event-caps.js";
 import { startHttpServer } from "./http.js";
 import { startSmtpServer } from "./smtp.js";
 import { startDnsServer } from "./dns.js";
@@ -123,5 +123,49 @@ describe("events built from hostile input pass the API schema", () => {
     sock.close();
     expect(events[0]!.dns!.queryName.length).toBeLessThanOrEqual(255);
     expect(reportedEventSchema.safeParse(events[0]).success).toBe(true);
+  });
+});
+
+describe("header size", () => {
+  /** Sends `request` raw and resolves with everything the server wrote before it closed. */
+  function raw(port: number, request: string): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const chunks: Buffer[] = [];
+      const socket = net.connect(port, "127.0.0.1", () => socket.end(request));
+      socket.on("data", (c: Buffer) => chunks.push(c));
+      socket.on("error", reject);
+      socket.on("close", () => resolve(Buffer.concat(chunks).toString("latin1")));
+    });
+  }
+  const request = (headerBytes: number) =>
+    `GET /p HTTP/1.1\r\nHost: abc.tokens.example.com\r\nConnection: close\r\nX-Pad: ${"a".repeat(headerBytes)}\r\n\r\n`;
+
+  it("is 16 KiB", () => {
+    expect(MAX_HEADER_BYTES).toBe(16 * 1024);
+  });
+
+  it("serves a request under the limit and refuses one over it with 431", async () => {
+    const events: TriggerEvent[] = [];
+    const server = startHttpServer({
+      port: 0,
+      baseDomains: ["tokens.example.com"],
+      trustedProxies: new net.BlockList(),
+      onEvent: (e) => events.push(e),
+      respond: async () => false,
+    });
+    server.listen(0, "127.0.0.1");
+    try {
+      const port = await listening(server);
+      // Set on the server itself, not left to the default of the Node it runs on.
+      expect((server as unknown as { maxHeaderSize?: number }).maxHeaderSize).toBe(MAX_HEADER_BYTES);
+      const under = await raw(port, request(MAX_HEADER_BYTES - 1024));
+      expect(under.startsWith("HTTP/1.1 404 ")).toBe(true);
+      expect(events).toHaveLength(1);
+      const over = await raw(port, request(MAX_HEADER_BYTES + 1024));
+      expect(over.startsWith("HTTP/1.1 431 ")).toBe(true);
+      expect(events).toHaveLength(1);
+    } finally {
+      await new Promise<void>((r) => server.close(() => r()));
+    }
   });
 });

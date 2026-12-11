@@ -2,7 +2,7 @@ import http from "node:http";
 import type net from "node:net";
 import type { TriggerEvent } from "@f0/deception-shared";
 import { resolveClient } from "./client-ip.js";
-import { cap, capHeaders } from "./event-caps.js";
+import { cap, capHeaders, MAX_HEADER_BYTES } from "./event-caps.js";
 import { EVENT_CAPS } from "@f0/deception-shared";
 
 export interface HttpServerOptions {
@@ -27,7 +27,7 @@ export interface HttpServerOptions {
  * Hardening: strict size caps, trusts only F0_TRUSTED_PROXIES, no dynamic file access.
  */
 export function startHttpServer(opts: HttpServerOptions): http.Server {
-  const server = http.createServer(async (req, res) => {
+  const server = http.createServer({ maxHeaderSize: MAX_HEADER_BYTES }, async (req, res) => {
     const host = (req.headers.host ?? "").toLowerCase().split(":")[0] ?? "";
     const isOurs = opts.baseDomains.some(
       (d) => host === d || host.endsWith(`.${d}`),
@@ -78,9 +78,15 @@ export function startHttpServer(opts: HttpServerOptions): http.Server {
 
   // No header-count limit here: Node answers a request over `maxHeadersCount`
   // by destroying the connection, so the trigger would never become an event.
-  // The 16 KiB header-size limit bounds the parser; `capHeaders` keeps 32.
+  // MAX_HEADER_BYTES bounds the parser; `capHeaders` keeps 32.
   server.maxHeadersCount = 0;
-  server.on("clientError", (_err, socket) => {
+  server.on("clientError", (err: NodeJS.ErrnoException, socket) => {
+    // A head over MAX_HEADER_BYTES is told so; any other malformed request
+    // is dropped without an answer.
+    if (err.code === "HPE_HEADER_OVERFLOW" && socket.writable) {
+      socket.end("HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+      return;
+    }
     socket.destroy();
   });
   return server;

@@ -5,6 +5,13 @@
 import type http from "node:http";
 import { EVENT_CAPS } from "@f0/deception-shared";
 
+/**
+ * The most bytes of an HTTP request's head (request line and headers) the
+ * gateway reads; a longer one is answered 431 and becomes no event. Set
+ * explicitly, so the bound does not move with Node's default.
+ */
+export const MAX_HEADER_BYTES = 16 * 1024;
+
 /** Cut a string to `max` characters; `undefined` stays `undefined`. */
 export function cap(value: string | undefined, max: number): string | undefined {
   return value === undefined ? undefined : value.slice(0, max);
