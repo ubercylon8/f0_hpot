@@ -10,6 +10,7 @@ import { getTokenType } from "@f0/deception-tokens-core";
 import { REFUSAL_AUDIT_MAX_KEYS, RefusalAudit } from "./audit.js";
 import { createDb, migrate, type Db } from "./db/index.js";
 import { auditLog } from "./db/schema.js";
+import { hostnameKey } from "./routes/agents.js";
 import { buildServer } from "./server.js";
 import { agentEvent, agentFixture, bearer, makeKey } from "./test-helpers.js";
 
@@ -611,6 +612,27 @@ describe("enrollment cannot take over a host", () => {
       }
     }
     expect(s.count("agents")).toBe(1);
+  });
+
+  it("hostnameKey trims only the surrounding ASCII spaces", () => {
+    expect(hostnameKey(" Host-A ")).toBe("host-a");
+    expect(hostnameKey("   host-a.")).toBe("host-a");
+    expect(hostnameKey("host a")).toBe("host a");
+    expect(hostnameKey(" \thost-a\t ")).toBe("\thost-a\t");
+    expect(hostnameKey("    ")).toBe("");
+    expect(hostnameKey("")).toBe("");
+  });
+
+  it("a long run of spaces inside a hostname is handled in linear time", async () => {
+    const name = `a${" ".repeat(100_000)}b`;
+    const started = performance.now();
+    expect(hostnameKey(name)).toBe(name);
+    expect(hostnameKey(` ${name} `)).toBe(name);
+    expect(performance.now() - started).toBeLessThan(500);
+    const s = await setup();
+    const res = await s.enroll(name);
+    expect(res.statusCode).toBe(400);
+    expect(performance.now() - started).toBeLessThan(2_000);
   });
 
   it("one trailing dot is ignored when comparing hostnames", async () => {

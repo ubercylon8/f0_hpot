@@ -39,9 +39,18 @@ function hostnameEnrolledMessage(hostname: string): string {
   );
 }
 
-/** Surrounding ASCII spaces, which an enrollment hostname may carry and comparison ignores. */
+/**
+ * Surrounding ASCII spaces, which an enrollment hostname may carry and
+ * comparison ignores. A loop over indices, not a regular expression: the
+ * value comes from the caller, and a pattern anchored only at the end is
+ * quadratic on a long run of spaces inside it.
+ */
 function trimAsciiSpaces(value: string): string {
-  return value.replace(/^ +| +$/g, "");
+  let start = 0;
+  let end = value.length;
+  while (start < end && value.charCodeAt(start) === 0x20) start++;
+  while (end > start && value.charCodeAt(end - 1) === 0x20) end--;
+  return value.slice(start, end);
 }
 
 /**
