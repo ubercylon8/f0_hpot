@@ -21,7 +21,10 @@ secret and every line of `.env` it does not own. To rotate a token, delete its
 line from `.env` and run the installer again; it never regenerates
 `F0_MASTER_KEY`.
 
-Runs as root or as a regular user with sudo. Preflight verifies docker
+Run it as your own account (a regular user; it uses sudo where it needs to).
+Running the whole installer as root is supported only when `deploy/` and
+every directory above it are not writable by uid 1000 (see "Unprivileged
+services"). Preflight verifies docker
 *daemon access* (not just the binary): if your user can't reach the
 socket it offers to add you to the docker group (effective next login)
 and finishes the current run through sudo; if the daemon isn't running
@@ -192,8 +195,9 @@ agent binaries through the `init-perms` image, run as uid 1000 with every
 capability dropped and none added (its effective and bounding sets are
 empty), no network, a read-only root file system, and only the one directory
 it writes to mounted; the data goes in on standard input. It uses the same
-`docker` (or `sudo docker`) as everything else. Files put into those directories as root are handed over at
-the next `up`.
+`docker` (or `sudo docker`) as everything else, so run the installer as
+your own account: it needs no root of its own for these two directories.
+Files put into those directories as root are handed over at the next `up`.
 
 **Security notes:**
 
@@ -202,6 +206,13 @@ the next `up`.
   the agent binaries the console serves. Run the deployment on a host where
   uid 1000 is the operator or nobody, or use the built-in certificate modes
   (`http` or on-demand TLS) instead of importing a key.
+- The installer writes into `deploy/certs` and `deploy/release-bin` without
+  ever acting on a name it did not just create, but it does not guard
+  against `deploy/` itself, or a directory above it, being swapped. That is
+  only possible for an account that can write `deploy/` or a directory
+  above it, which uid 1000 cannot on an ordinary checkout. Run the whole
+  installer as root only when that holds (`ls -ld` each of them: none owned
+  by uid 1000 nor writable by its group or by all).
 - The imported key is written 0600 and the certificate 0644, whatever the
   modes of the files you pointed the installer at.
 - Copy files into `deploy/certs`, never hard-link them: a hard link is the

@@ -5,14 +5,14 @@
 # copies whole application trees, so anything local under them (an .env, a
 # database, a key) would be baked into an image, readable by all. Excluded:
 # secrets and local state wherever they are, the installer's outputs, version
-# control, and build output the Dockerfile produces itself.
+# control, and build output the Dockerfile produces itself. pnpm-lock.yaml
+# must stay in: the image installs exactly what it pins.
 # Patterns follow Docker's rules: relative to this directory, `**` matches any
-# number of directories, a later `!` line takes a path back in.
-# deploy/install-lib.test.mjs checks the sensitive patterns and that every
-# COPY source of the Dockerfile stays in.
+# number of directories (none included), a later `!` line takes a path back
+# in. deploy/install-lib.test.mjs checks that each line below still catches
+# what it is for, and that every COPY source of the Dockerfile stays in.
 
 # version control, scratch and worktrees
-.git
 **/.git
 .worktrees
 .superpowers
@@ -28,30 +28,39 @@ docs/internal
 agent/bin
 agent/f0-deception-agent
 
-# test output
+# test output, logs, editor leftovers
 **/coverage
 **/test-results
 **/playwright-report
 **/*.log
+**/*.swp
+**/*~
 
 # installer outputs: secrets, keys, data, binaries
 deploy/certs
 deploy/data
 deploy/release-bin
 deploy/.env*
-!deploy/.env.example
 
 # secrets and local state anywhere
-**/.env
+**/*.env
 **/.env.*
-!**/.env.example
+**/.envrc
+**/.npmrc
 **/*.db
 **/*.db-wal
 **/*.db-shm
 **/*.db-journal
 **/*.sqlite
 **/*.sqlite3
+**/*.mmdb
 **/*.pem
 **/*.key
 **/*.pfx
 **/*.p12
+**/id_rsa
+**/id_ecdsa
+**/id_ed25519
+
+# templates with no values
+!**/.env.example

@@ -477,11 +477,12 @@ test("ensureReadableByAll never changes a mode through a link", () => {
 });
 
 test("the fallback runs init-perms as uid 1000 with one directory mounted and the data on stdin only", () => {
-  const { dir, args } = initPermsPlaceArgs("/srv/deploy", "/srv/deploy/certs/wildcard.key", 0o600);
+  const { dir, args } = initPermsPlaceArgs("/srv/deploy", "/srv/deploy/certs/wildcard.key", 0o600, 1234);
   assert.equal(dir, "certs");
   assert.deepEqual(args.slice(0, 10), ["run", "--rm", "--no-deps", "-T", "--user", "1000:1000", "--cap-drop", "ALL", "--entrypoint", "/bin/sh"]);
-  assert.deepEqual(args.slice(-4), ["place", "/own/certs", "wildcard.key", "600"]);
-  assert.throws(() => initPermsPlaceArgs("/srv/deploy", "/srv/deploy/.env", 0o600), /not in a directory that init-perms mounts/);
+  assert.deepEqual(args.slice(-5), ["place", "/own/certs", "wildcard.key", "600", "1234"]);
+  assert.throws(() => initPermsPlaceArgs("/srv/deploy", "/srv/deploy/.env", 0o600, 1), /not in a directory that init-perms mounts/);
+  assert.throws(() => initPermsPlaceArgs("/srv/deploy", "/srv/deploy/certs/wildcard.key", 0o600, "1; rm"), /whole number/);
   // The override mounts that one directory and adds no capability.
   for (const [name, target] of Object.entries(INIT_PERMS_DIRS)) {
     const text = placeOverride(name);
@@ -498,7 +499,7 @@ test("the fallback runs init-perms as uid 1000 with one directory mounted and th
     // The names the old script used ($$ is 1 as the container's first process) and the destination as links.
     symlinkSync(victim, path.join(dir2, ".wildcard.key.1.tmp"));
     symlinkSync(victim, path.join(dir2, "wildcard.key"));
-    const r = spawnSync("sh", ["-c", PLACE_SCRIPT, "place", dir2, "wildcard.key", "600"], { input: body });
+    const r = spawnSync("sh", ["-c", PLACE_SCRIPT, "place", dir2, "wildcard.key", "600", String(Buffer.byteLength(body))], { input: body });
     assert.equal(r.status, 0, `${r.stderr}`);
     assert.ok(lstatSync(path.join(dir2, "wildcard.key")).isFile());
     assert.equal(readFileSync(path.join(dir2, "wildcard.key"), "utf8"), body);
@@ -506,6 +507,65 @@ test("the fallback runs init-perms as uid 1000 with one directory mounted and th
     assert.equal(readFileSync(victim, "utf8"), "only root reads this");
     assert.deepEqual(readdirSync(dir2).sort(), [".wildcard.key.1.tmp", "victim", "wildcard.key"]);
   });
+});
+
+test("the fallback script refuses a directory at the destination, an empty or short stream, and a bad count", () => {
+  const place = (dir, name, input, count) => spawnSync("sh", ["-c", PLACE_SCRIPT, "place", dir, name, "600", count], { input, encoding: "utf8" });
+  const dir = mkdtempSync(path.join(tmpdir(), "script2-"));
+  mkdirSync(path.join(dir, "wildcard.key"));
+  let r = place(dir, "wildcard.key", "KEY", "3");
+  assert.notEqual(r.status, 0);
+  assert.deepEqual(readdirSync(path.join(dir, "wildcard.key")), []); // not moved into it
+  r = place(dir, "wildcard.crt", "", "1200");
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, new RegExp(`${dir}/wildcard\\.crt: received 0 bytes, expected 1200; not placed`));
+  r = place(dir, "wildcard.crt", "CERT-CUT", "1200");
+  assert.match(r.stderr, /received 8 bytes, expected 1200/);
+  r = place(dir, "wildcard.crt", "CERT", "4; touch x");
+  assert.match(r.stderr, /bad byte count/);
+  assert.deepEqual(readdirSync(dir), ["wildcard.key"]); // no temporary file, nothing placed
+  r = place(dir, "wildcard.crt", "CERT", "4");
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(readFileSync(path.join(dir, "wildcard.crt"), "utf8"), "CERT");
+});
+
+test("a link at the destination is replaced by a copy even when it points at the source", () => {
+  const certs = mkdtempSync(path.join(tmpdir(), "certs-"));
+  const src = mkdtempSync(path.join(tmpdir(), "src-"));
+  writeFileSync(path.join(src, "c.pem"), "CERT");
+  writeFileSync(path.join(src, "k.pem"), "KEY");
+  symlinkSync(path.join(src, "c.pem"), path.join(certs, "wildcard.crt"));
+  symlinkSync(path.join(src, "k.pem"), path.join(certs, "wildcard.key"));
+  const notes = placeTlsFiles(certs, path.join(src, "c.pem"), path.join(src, "k.pem"));
+  assert.deepEqual(notes, []);
+  for (const [name, text, mode] of [["wildcard.crt", "CERT", 0o644], ["wildcard.key", "KEY", 0o600]]) {
+    const st = lstatSync(path.join(certs, name));
+    assert.ok(st.isFile(), name);
+    assert.equal(st.mode & 0o777, mode, name);
+    assert.equal(readFileSync(path.join(certs, name), "utf8"), text);
+  }
+});
+
+test("a name starting with .. inside a uid-1000 directory is inside it", () => {
+  const deploy = mkdtempSync(path.join(tmpdir(), "deploy-"));
+  const certs = path.join(deploy, "certs");
+  mkdirSync(path.join(certs, "..x"), { recursive: true });
+  writeFileSync(path.join(certs, "..x", "k.pem"), "KEY");
+  assert.throws(() => readSourceFile(path.join(certs, "..x", "k.pem"), "key", { euid: 0, uidDirs: [certs] }), /refusing to read the key/);
+  writeFileSync(path.join(deploy, "k.pem"), "KEY"); // the real parent is not inside
+  assert.equal(readSourceFile(path.join(deploy, "k.pem"), "key", { euid: 0, uidDirs: [certs] }).toString(), "KEY");
+});
+
+test("the image installs exactly what the lockfile pins", () => {
+  const build = readFileSync(path.join(ROOT, "Dockerfile"), "utf8").split(/^FROM /m).find((st) => /^\S+ AS build\s*$/m.test(st.split("\n")[0]));
+  assert.ok(build, "build stage");
+  const lines = build.split("\n");
+  const install = lines.findIndex((l) => /^RUN\b.*\bpnpm install\b/.test(l));
+  assert.ok(install > 0, "pnpm install in the build stage");
+  assert.match(lines[install], /--frozen-lockfile/);
+  assert.doesNotMatch(lines[install], /\|\||;|&&|\\$/, "no fallback after the frozen install");
+  const lock = lines.findIndex((l) => /^COPY\s+(?!--from).*\bpnpm-lock\.yaml\b/.test(l));
+  assert.ok(lock >= 0 && lock < install, "pnpm-lock.yaml is copied before the install");
 });
 
 test("the final stage of every service image runs as a non-root user", () => {
@@ -750,27 +810,70 @@ test("the .dockerignore matcher follows Docker's rules", () => {
   assert.equal(ig("secrets/keep"), false);
 });
 
+// Each line of .dockerignore with a path that only it keeps out: removing
+// any one line fails the test.
+const IGNORE_LINES = [
+  ["**/.git", "apps/api/.git/config"],
+  [".worktrees", ".worktrees/edge-track/README.md"],
+  [".superpowers", ".superpowers/sdd/report.md"],
+  [".remember", ".remember/now.md"],
+  ["docs/internal", "docs/internal/notes.md"],
+  ["**/node_modules", "apps/api/node_modules/fastify/package.json"],
+  ["**/dist", "apps/web/dist/index.html"],
+  ["**/build", "apps/web/build/out.js"],
+  ["**/.turbo", ".turbo/cache/x"],
+  ["**/*.tsbuildinfo", "apps/api/tsconfig.tsbuildinfo"],
+  ["agent/bin", "agent/bin/f0-deception-agent-linux-amd64"],
+  ["agent/f0-deception-agent", "agent/f0-deception-agent"],
+  ["**/coverage", "apps/api/coverage/index.html"],
+  ["**/test-results", "test-results/x.json"],
+  ["**/playwright-report", "playwright-report/index.html"],
+  ["**/*.log", "deploy/install.log"],
+  ["**/*.swp", "apps/api/src/.server.ts.swp"],
+  ["**/*~", "apps/api/src/server.ts~"],
+  ["deploy/certs", "deploy/certs/wildcard.crt"],
+  ["deploy/data", "deploy/data/README"],
+  ["deploy/release-bin", "deploy/release-bin/f0-deception-agent-linux-amd64"],
+  ["deploy/.env*", "deploy/.envbackup"],
+  ["**/*.env", "apps/api/local.env"],
+  ["**/.env.*", "packages/shared/.env.local"],
+  ["**/.envrc", "apps/api/.envrc"],
+  ["**/.npmrc", "apps/api/.npmrc"],
+  ["**/*.db", "apps/api/leak.db"],
+  ["**/*.db-wal", "apps/api/data/f0.db-wal"],
+  ["**/*.db-shm", "apps/api/data/f0.db-shm"],
+  ["**/*.db-journal", "apps/api/data/f0.db-journal"],
+  ["**/*.sqlite", "apps/api/data/f0.sqlite"],
+  ["**/*.sqlite3", "apps/api/data/f0.sqlite3"],
+  ["**/*.mmdb", "apps/api/dbip-city-lite.mmdb"],
+  ["**/*.pem", "apps/api/tls.pem"],
+  ["**/*.key", "apps/gateway/server.key"],
+  ["**/*.pfx", "packages/shared/id.pfx"],
+  ["**/*.p12", "packages/shared/id.p12"],
+  ["**/id_rsa", "apps/api/id_rsa"],
+  ["**/id_ecdsa", "apps/api/id_ecdsa"],
+  ["**/id_ed25519", "apps/api/id_ed25519"],
+];
+
 test(".dockerignore keeps secrets, local state and build output out of the images", () => {
-  const ignored = dockerIgnore(readFileSync(path.join(ROOT, ".dockerignore"), "utf8"));
-  for (const p of [
-    ".git/config", ".git", "apps/api/.git",
-    "node_modules/.pnpm/x/index.js", "apps/api/node_modules/fastify/package.json",
-    "deploy/.env", "deploy/.env.bak", "deploy/.env.0a1b2c.tmp", "apps/api/.env", "packages/shared/.env.local", ".env",
-    "deploy/certs/wildcard.key", "deploy/certs/wildcard.crt", "deploy/certs/planted.key",
-    "deploy/data/dbip-city-lite.mmdb", "deploy/release-bin/f0-deception-agent-linux-amd64",
-    "apps/api/leak.db", "apps/api/data/f0.db", "apps/api/data/f0.db-wal", "apps/api/data/f0.db-shm", "f0.db",
-    "apps/api/tls.pem", "apps/gateway/server.key", "packages/shared/id.pfx", "x.p12",
-    ".superpowers/sdd/report.md", ".worktrees/edge-track/deploy/.env", ".remember/now.md", "docs/internal/notes.md",
-    "apps/web/dist/index.html", "apps/api/dist/server.js", "apps/api/coverage/index.html", "test-results/x.json",
-    "deploy/install.log", "apps/api/tsconfig.tsbuildinfo", ".turbo/cache",
-  ]) {
-    assert.equal(ignored(p), true, `${p} must not reach the build context`);
+  const text = readFileSync(path.join(ROOT, ".dockerignore"), "utf8");
+  const lines = text.split("\n").map((l) => l.trim());
+  const ignored = dockerIgnore(text);
+  for (const [line, sample] of IGNORE_LINES) {
+    assert.ok(lines.includes(line), `.dockerignore has ${line}`);
+    assert.equal(ignored(sample), true, `${sample} must not reach the build context`);
+    // Without this one line the sample gets in: no line is only a shadow of another.
+    const without = dockerIgnore(lines.filter((l) => l !== line).join("\n"));
+    assert.equal(without(sample), false, `${line} is the line that keeps ${sample} out`);
   }
-  // Everything the Dockerfile copies from the context stays in.
+  for (const p of [".git", ".git/config", "deploy/.env", "deploy/.env.bak", ".env", "apps/api/.env", "deploy/certs/planted.key"]) {
+    assert.equal(ignored(p), true, p);
+  }
+  // Everything the Dockerfile copies from the context stays in, the lockfile included.
   const copies = [...readFileSync(path.join(ROOT, "Dockerfile"), "utf8").matchAll(/^COPY\s+(?!.*--from)(.*)$/gm)]
     .map((m) => m[1].split(/\s+/).filter((t) => !t.startsWith("--")).slice(0, -1))
     .flat();
-  assert.ok(copies.length >= 10, copies.join(" "));
+  assert.ok(copies.includes("pnpm-lock.yaml"), copies.join(" "));
   for (const src of copies) {
     assert.equal(ignored(src.replace(/\/$/, "")), false, `COPY ${src} needs it`);
   }
@@ -780,7 +883,7 @@ test(".dockerignore keeps secrets, local state and build output out of the image
     if (e.isDirectory()) return ["node_modules", "dist"].includes(e.name) ? [] : walk(rel);
     return [rel];
   });
-  const trees = copies.filter((c) => c.endsWith("/") && !c.endsWith("package.json")).map((c) => c.replace(/\/$/, ""));
+  const trees = copies.filter((c) => c.endsWith("/")).map((c) => c.replace(/\/$/, ""));
   for (const tree of trees) {
     for (const f of walk(tree).filter((f) => f.includes("/src/") || /(^|\/)(package\.json|tsconfig[^/]*\.json)$/.test(f))) {
       assert.equal(ignored(f), false, f);

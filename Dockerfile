@@ -4,13 +4,17 @@ RUN corepack enable && corepack prepare pnpm@11.23.0 --activate
 WORKDIR /app
 
 FROM base AS build
-COPY pnpm-workspace.yaml package.json tsconfig.base.json turbo.json ./
+# The lockfile pins every dependency: the install fails, rather than
+# resolving afresh, when a package.json no longer matches it. Only the
+# workspace packages the images build are copied; pnpm installs the
+# lockfile's entries for those and skips the rest (apps/mcp).
+COPY pnpm-lock.yaml pnpm-workspace.yaml package.json tsconfig.base.json turbo.json ./
 COPY packages/shared/package.json packages/shared/
 COPY packages/tokens-core/package.json packages/tokens-core/
 COPY apps/api/package.json apps/api/
 COPY apps/gateway/package.json apps/gateway/
 COPY apps/web/package.json apps/web/
-RUN pnpm install --frozen-lockfile || pnpm install
+RUN pnpm install --frozen-lockfile
 COPY packages/shared/ packages/shared/
 COPY packages/tokens-core/ packages/tokens-core/
 COPY apps/api/ apps/api/

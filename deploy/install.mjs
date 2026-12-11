@@ -848,7 +848,8 @@ const dockerCommand = () => `${dockerSudo ? "sudo " : ""}docker`;
  * without sudo); the data never appears on a command line.
  */
 function placeThroughInitPerms(file, data, mode) {
-  const { dir, args } = initPermsPlaceArgs(DEPLOY_DIR, file, mode);
+  const size = typeof data === "string" ? Buffer.byteLength(data) : data.length;
+  const { dir, args } = initPermsPlaceArgs(DEPLOY_DIR, file, mode, size);
   const own = mkdtempSync(path.join(tmpdir(), "f0-place-"));
   try {
     const override = path.join(own, "place.yml");
@@ -864,7 +865,7 @@ function placeThroughInitPerms(file, data, mode) {
       throw new Error(
         `cannot write ${file}: ${path.dirname(file)} belongs to uid 1000, and writing it through the init-perms ` +
           `container failed (${dockerCommand()} compose … run init-perms, ${r.error ? r.error.message : `exit ${r.status}`}` +
-          `${stderr ? `: ${stderr.split("\n").at(-1)}` : ""}). Run the installer as root (sudo node deploy/install.mjs).`,
+          `${stderr ? `: ${stderr.split("\n").at(-1)}` : ""}). Check that ${dockerCommand()} compose works for this account, and see ${LOG_PATH}.`,
       );
     }
   } finally {

@@ -259,8 +259,9 @@ export function notWritableMessage(file, code) {
   if (Object.hasOwn(INIT_PERMS_DIRS, path.basename(dir))) {
     return (
       `cannot write ${file} (${code}): after the first start ${dir} belongs to uid 1000, the services' user. ` +
-      `Run the installer as root (sudo node deploy/install.mjs), or give the directory back to your account ` +
-      `first (sudo chown -R "$(id -u)" ${dir}); the next start hands it to uid 1000 again.`
+      `Run the installer as your own account: it writes these two directories through docker (with sudo when ` +
+      `your account needs it). Or give the directory back to your account first (sudo chown -R "$(id -u)" ${dir}); ` +
+      `the next start hands it to uid 1000 again.`
     );
   }
   return (
@@ -356,8 +357,9 @@ function placeOnce(file, buf, mode, io) {
 }
 
 function within(p, dir) {
+  // By path segment: a name that merely starts with ".." (certs/..x) is inside.
   const rel = path.relative(dir, p);
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 }
 
 function realOrResolved(p) {
@@ -402,7 +404,7 @@ export function readSourceFile(
   const why = (err) => {
     switch (err.code) {
       case "ENOENT": return "it does not exist";
-      case "EACCES": return `this account (uid ${euid}) cannot read it; make it readable or run the installer as root`;
+      case "EACCES": return `this account (uid ${euid}) cannot read it; copy it somewhere this account can read and give that path`;
       case "ELOOP": return "it is, or was replaced by, a symbolic link that cannot be followed";
       case "EISDIR": return "it is a directory";
       default: return err.code ?? err.message;
@@ -452,7 +454,16 @@ export function placeTlsFiles(certsDir, certPath, keyPath, options = {}) {
     [keyPath, "wildcard.key", 0o600, "key"],
   ]) {
     const dest = path.join(certsDir, name);
-    if (path.resolve(src) === dest || realOrResolved(src) === realOrResolved(dest)) {
+    // Only a regular file at the destination can be the source itself; a
+    // link there (even to the source) is replaced by a copy, since Caddy
+    // cannot follow a host path from inside its container.
+    let destIsFile = false;
+    try {
+      destIsFile = lstatSync(dest).isFile();
+    } catch {
+      // nothing there yet
+    }
+    if (destIsFile && (path.resolve(src) === dest || realOrResolved(src) === realOrResolved(dest))) {
       notes.push(`keeping the existing ${dest} (the ${what} given is that file)`);
       continue;
     }
@@ -484,10 +495,23 @@ export function ensureReadableByAll(p, io = { lstatSync, statSync, chmodSync }) 
 
 // Run as uid 1000 in a container that mounts only the target directory: the
 // data arrives on stdin and never on a command line. mktemp creates the
-// temporary file exclusively (mode 0600, an unpredictable name); it is set to
-// its mode and renamed into place.
-export const PLACE_SCRIPT =
-  'set -eu; umask 077; t=; trap \'[ -z "$t" ] || rm -f "$t"\' EXIT; t=$(mktemp "$1/.$2.XXXXXXXXXX"); cat >"$t"; chmod "$3" "$t"; mv -f "$t" "$1/$2"; t=';
+// temporary file exclusively (mode 0600, an unpredictable name); unless it
+// holds exactly the expected number of bytes ($4: an empty or cut-short
+// stream) it is removed and the run fails; otherwise it is set to its mode
+// and renamed onto the destination name (mv -T: a directory there is an
+// error, never a place to move into).
+export const PLACE_SCRIPT = [
+  "set -eu; umask 077",
+  'case "$4" in ""|*[!0-9]*) echo "place: $1/$2: bad byte count" >&2; exit 1;; esac',
+  "t=; trap '[ -z \"$t\" ] || rm -f \"$t\"' EXIT",
+  't=$(mktemp "$1/.$2.XXXXXXXXXX")',
+  'cat >"$t"',
+  'n=$(wc -c <"$t" | tr -d " ")',
+  'if [ "$n" != "$4" ]; then echo "place: $1/$2: received $n bytes, expected $4; not placed" >&2; exit 1; fi',
+  'chmod "$3" "$t"',
+  'mv -fT "$t" "$1/$2"',
+  "t=",
+].join("; ");
 
 /**
  * Compose override for one fallback write: init-perms with only the one
@@ -509,10 +533,11 @@ export function placeOverride(dirName) {
 }
 
 /**
- * Where `file` (under deploy/) is written by the fallback, and the `docker
+ * Where `file` (under deploy/) is written by the fallback, `size` bytes, and the `docker
  * compose` arguments that follow `-f <main> -f <placeOverride(dir)>`.
  */
-export function initPermsPlaceArgs(deployDir, file, mode) {
+export function initPermsPlaceArgs(deployDir, file, mode, size) {
+  if (!Number.isSafeInteger(size) || size < 0) throw new Error(`byte count for ${file} must be a whole number`);
   const dir = path.relative(deployDir, path.dirname(file));
   const target = INIT_PERMS_DIRS[dir];
   if (!target) throw new Error(`${file} is not in a directory that init-perms mounts`);
@@ -520,7 +545,7 @@ export function initPermsPlaceArgs(deployDir, file, mode) {
     dir,
     args: [
       "run", "--rm", "--no-deps", "-T", "--user", "1000:1000", "--cap-drop", "ALL",
-      "--entrypoint", "/bin/sh", "init-perms", "-c", PLACE_SCRIPT, "place", target, path.basename(file), mode.toString(8),
+      "--entrypoint", "/bin/sh", "init-perms", "-c", PLACE_SCRIPT, "place", target, path.basename(file), mode.toString(8), String(size),
     ],
   };
 }

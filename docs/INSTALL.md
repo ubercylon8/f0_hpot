@@ -208,13 +208,16 @@ meaning it imports only Node builtins, so it runs on a fresh clone with no
    from a version that ran as root, this changes the owner of those
    volumes and host directories to uid 1000 for good; your own account then
    needs `sudo` (or the installer, which writes through the `init-perms`
-   container) to change them. On a host where uid 1000 is another person's
+   container) to change them. Run the installer as your own account: it
+   writes those two directories through docker (with sudo if needed).
+   Running the whole installer as root is supported only when `deploy/` and
+   every directory above it are not writable by uid 1000. On a host where uid 1000 is another person's
    account, that person can read an imported TLS private key and replace
    the agent binaries: run on a host where uid 1000 is you or nobody, or use
    the built-in certificate modes. Under rootless Docker the host-side owner
    is a subordinate uid; userns-remap is not supported as installed (see
-   `deploy/README.md` for what to create first if you use it). Copy, never hard-link, files into
-   `deploy/certs`.
+   `deploy/README.md` for what to create first if you use it). Copy, never
+   hard-link, files into `deploy/certs`.
 7. **Done** — prints the console URL, the one-time admin token, and a
    ready-to-paste command to install your first agent.
 
