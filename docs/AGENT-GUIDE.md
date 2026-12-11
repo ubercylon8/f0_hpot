@@ -245,10 +245,13 @@ console delays the evidence; they do not erase it.
   agents need no reinstall to write the spool.
 - Windows: `%PROGRAMDATA%\f0-deception\spool\`.
 
-If the state directory cannot be used at startup the agent logs it and
-spools to a fresh private directory under the system temp directory
-(`f0-deception-spool-*`, not picked up again after a restart); if even that
-fails it keeps running and holds triggers in memory only.
+If the spool directory cannot be created or opened at startup the agent
+logs it and spools to a fresh private directory under the system temp
+directory (`f0-deception-spool-*`, not picked up again after a restart); if
+that fails too, or access to that directory cannot be restricted, it keeps
+running and holds triggers in memory only. (A state directory whose access
+cannot be restricted is different: the agent does not start at all, see
+"Windows access list" below.)
 
 **Files.** One file per trigger, named `<unix nanoseconds, 19
 digits>-<8 hex>.json` so that name order is time order. The content is
@@ -329,10 +332,14 @@ every local user read it. On every start the agent therefore replaces the
 state directory's access list with a protected one (nothing inherited)
 granting full control to `NT AUTHORITY\SYSTEM`, `BUILTIN\Administrators`
 and the account the agent runs as, passed down to the spool and every file
-(`RestrictDir` in `agent/internal/config/statedir_windows.go`). A failure
-is logged once (`state dir: could not restrict access to ...`) and the
-agent carries on. To check a host, from an elevated prompt once the
-service has started:
+(`RestrictDir` in `agent/internal/config/statedir_windows.go`). If that
+fails the agent refuses to start (`load state: cannot restrict access to
+the state directory ...`) rather than keep its key or captured credentials
+where other accounts may read them; the console then shows the agent
+offline. The usual cause is an agent started by an account that is neither
+SYSTEM nor an administrator in an elevated prompt. `--uninstall` still
+works. To check a host, from an elevated prompt once the service has
+started:
 
 ```text
 > icacls C:\ProgramData\f0-deception
@@ -346,7 +353,8 @@ Directly after enrollment, before the service first starts, a third line
 names the administrator who enrolled; the service, running as SYSTEM,
 drops it on its first start. `BUILTIN\Users`, `Everyone`, `Authenticated
 Users` or any entry marked `(I)` (inherited) on this directory means the
-restriction did not apply: look for the log line above.
+restriction is not in place: that agent predates this behaviour or has
+not started since the directory was changed.
 
 **Clearing it by hand.** Stop the agent first — it holds counts in memory
 and would recreate files — then delete the directory's contents and start

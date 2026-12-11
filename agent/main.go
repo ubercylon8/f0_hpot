@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"log"
 	"os"
 	"os/signal"
@@ -245,7 +246,7 @@ func runAgent(ctx context.Context, state config.State) {
 // openSpool opens the trigger spool under the state directory. If that
 // fails the agent still runs, spooling to a fresh private directory under
 // the system temp dir instead (not resumed after a restart), and failing
-// that to memory.
+// that, or if access to that directory cannot be restricted, to memory.
 func openSpool() *spool.Spool {
 	dir, err := config.SpoolDir()
 	if err == nil {
@@ -260,9 +261,13 @@ func openSpool() *spool.Spool {
 	log.Printf("spool: cannot use the state directory (%v); spooling to the temp dir instead", err)
 	tmp, terr := os.MkdirTemp("", "f0-deception-spool-")
 	if terr == nil {
-		if rerr := config.RestrictDir(tmp); rerr != nil {
-			log.Printf("spool: could not restrict access to %s: %v", tmp, rerr)
+		// Captured credentials go only where access could be restricted.
+		if terr = config.RestrictDir(tmp); terr != nil {
+			_ = os.Remove(tmp)
+			terr = fmt.Errorf("cannot restrict access to %s: %w", tmp, terr)
 		}
+	}
+	if terr == nil {
 		var sp *spool.Spool
 		if sp, terr = spool.Open(tmp); terr == nil {
 			return sp

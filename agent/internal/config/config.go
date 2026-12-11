@@ -3,10 +3,8 @@ package config
 
 import (
 	"fmt"
-	"log"
 	"os"
 	"path/filepath"
-	"sync"
 
 	"gopkg.in/yaml.v3"
 )
@@ -32,7 +30,9 @@ func statePath() (string, error) {
 // openStateDir creates the state directory if needed and restricts who can
 // read it. The directory holds the agent key and, under spool/, captured
 // credentials; the restriction is reapplied on every start so a directory
-// created by an older agent is tightened too.
+// created by an older agent is tightened too. If it cannot be applied the
+// directory is refused, which stops the agent at start: better no sensor on
+// this host, visibly offline in the console, than its secrets left readable.
 func openStateDir() (string, error) {
 	dir, err := stateDir()
 	if err != nil {
@@ -41,13 +41,14 @@ func openStateDir() (string, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
-	if err := RestrictDir(dir); err != nil {
-		restrictLogOnce.Do(func() { log.Printf("state dir: could not restrict access to %s: %v", dir, err) })
+	if err := restrictDir(dir); err != nil {
+		return "", fmt.Errorf("cannot restrict access to the state directory %s, and the agent keeps no key or captured credentials where other accounts may read them: %w", dir, err)
 	}
 	return dir, nil
 }
 
-var restrictLogOnce sync.Once
+// restrictDir is RestrictDir, replaceable in tests.
+var restrictDir = RestrictDir
 
 // SpoolDir returns <state dir>/spool, creating it 0700. It holds triggers
 // waiting to be sent to the console.

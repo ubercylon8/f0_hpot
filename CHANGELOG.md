@@ -96,7 +96,7 @@ every alert is retried until it is delivered or expires. See
   unreachable console loses nothing. Overflow is counted and reported as
   one `spool_overflow` incident per token. On Windows the agent restricts
   its state directory to SYSTEM, Administrators and the account it runs
-  as, at every start.
+  as, at every start, and refuses to start if it cannot.
 - `scripts/e2e/pipeline.mjs`: console outage, channel outage, crash, burst
   and recovery-storm checks against a real API, gateway and agent.
 
