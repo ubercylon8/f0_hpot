@@ -2,11 +2,19 @@
 // SPDX-License-Identifier: Apache-2.0
 import { createHash } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
-import { DECOY_FILE_LIMITS, decoyFileSchema, type DecoyFile, type DeliveredDecoyFile } from "@f0/deception-shared";
+import {
+  DECOY_FILE_LIMITS,
+  decoyFileNameSchema,
+  decoyFileSchema,
+  type DecoyFile,
+  type DeliveredDecoyFile,
+  type UndeliveredFile,
+  type UndeliveredReason,
+} from "@f0/deception-shared";
 import { getTokenType } from "@f0/deception-tokens-core";
 import type { DbOrTx } from "./alerts/outbox.js";
 import type { Db } from "./db/index.js";
-import { agentTokens, tokenFiles, tokens } from "./db/schema.js";
+import { tokenFiles, tokens } from "./db/schema.js";
 
 /**
  * The decoy files a sensor serves (an SMB share, the SSH shell): stored as
@@ -14,20 +22,12 @@ import { agentTokens, tokenFiles, tokens } from "./db/schema.js";
  * its bytes only in the heartbeat that delivers it to the agent.
  */
 
-/**
- * The most bytes of token files one agent is given in one heartbeat, all
- * its sensors together: one full sensor's worth (16 files of 256 KiB). With
- * the 1 MiB that a saved sensor set can take, this bounds the sensors in a
- * heartbeat's answer to under 7 MiB.
- */
-export const DECOY_DELIVERY_MAX_BYTES = DECOY_FILE_LIMITS.maxFiles * DECOY_FILE_LIMITS.maxArtifactBytes;
-
-/** What is left of DECOY_DELIVERY_MAX_BYTES; one per sensor save or heartbeat, shared by its sensors. */
+/** What is left of DECOY_FILE_LIMITS.maxAgentArtifactBytes; one per sensor save, heartbeat or listing, shared by the agent's sensors. */
 export interface DecoyBudget {
   remaining: number;
 }
 
-export const decoyBudget = (): DecoyBudget => ({ remaining: DECOY_DELIVERY_MAX_BYTES });
+export const decoyBudget = (): DecoyBudget => ({ remaining: DECOY_FILE_LIMITS.maxAgentArtifactBytes });
 
 const MAX_BYTES = DECOY_FILE_LIMITS.maxArtifactBytes;
 const DAY_MS = 86_400_000;
@@ -78,37 +78,46 @@ export function plantableFile(
 }
 
 /**
- * Why token `tokenId` cannot give a decoy file (the end of a sentence that
- * starts "token <id>"), or the size of its file, which is then taken from
- * `budget`. With `agentId`, the token must also be bound to that agent.
+ * Why token `tokenId` cannot give a decoy file, or its type and the size of
+ * its file, which is then taken from `budget`. Whether the token is bound
+ * to an agent does not matter: the stored sensor configuration is what
+ * authorises the delivery, and a binding would let the agent raise
+ * incidents on the token.
  */
 function tokenFileCheck(
   db: DbOrTx,
   tokenId: string,
   budget: DecoyBudget | undefined,
-  agentId?: string,
-): { problem: string } | { size: number; tokenType: string } {
+): { reason: UndeliveredReason; status?: string } | { size: number; tokenType: string } {
   const token = db.select({ status: tokens.status, type: tokens.type }).from(tokens).where(eq(tokens.id, tokenId)).get();
-  if (!token) return { problem: "not found" };
-  if (token.status !== "active") return { problem: `is ${token.status}` };
-  if (agentId !== undefined) {
-    const bound = db
-      .select({ tokenId: agentTokens.tokenId })
-      .from(agentTokens)
-      .where(and(eq(agentTokens.agentId, agentId), eq(agentTokens.tokenId, tokenId)))
-      .get();
-    if (!bound) return { problem: "is not bound to this agent" };
-  }
+  if (!token) return { reason: "token_missing" };
+  if (token.status !== "active") return { reason: "token_inactive", status: token.status };
   const size = plantableSize(db, tokenId, token.type);
-  if (size === null) return { problem: "has no file to plant" };
-  if (size > MAX_BYTES) return { problem: `is larger than ${MAX_BYTES} bytes` };
+  if (size === null) return { reason: "no_file" };
+  if (size > MAX_BYTES) return { reason: "too_large" };
   if (budget !== undefined) {
-    if (size > budget.remaining) {
-      return { problem: `takes this agent's token files over ${DECOY_DELIVERY_MAX_BYTES} bytes` };
-    }
+    if (size > budget.remaining) return { reason: "over_budget" };
     budget.remaining -= size;
   }
   return { size, tokenType: token.type };
+}
+
+/** The end of a sentence that starts "token <id>", for a 400. */
+function problemText(check: { reason: UndeliveredReason; status?: string }): string {
+  switch (check.reason) {
+    case "token_missing":
+      return "not found";
+    case "token_inactive":
+      return `is ${check.status ?? "not active"}`;
+    case "no_file":
+      return "has no file to plant";
+    case "too_large":
+      return `is larger than ${MAX_BYTES} bytes`;
+    case "over_budget":
+      return `takes this agent's token files over ${DECOY_FILE_LIMITS.maxAgentArtifactBytes} bytes`;
+    case "invalid":
+      return "is not a valid file";
+  }
 }
 
 /**
@@ -116,8 +125,8 @@ function tokenFileCheck(
  * 400 (`sensor "smb" file "x.docx": token <id> is revoked`), or null. A
  * token file must name an active token that has a file to plant of at most
  * 256 KiB; with `budget`, the token files of all the agent's sensors
- * together stay within DECOY_DELIVERY_MAX_BYTES. Every value it names was
- * checked by decoyFileSchema, so none is large.
+ * together stay within DECOY_FILE_LIMITS.maxAgentArtifactBytes. Every value
+ * it names was checked by decoyFileSchema, so none is large.
  */
 export function decoyFilesError(
   tx: DbOrTx,
@@ -128,7 +137,7 @@ export function decoyFilesError(
   for (const f of files) {
     if (!("token_id" in f)) continue;
     const check = tokenFileCheck(tx, f.token_id, budget);
-    if ("problem" in check) return `sensor "${kind}" file "${f.name}": token ${f.token_id} ${check.problem}`;
+    if ("reason" in check) return `sensor "${kind}" file "${f.name}": token ${f.token_id} ${problemText(check)}`;
   }
   return null;
 }
@@ -153,59 +162,80 @@ export function stampModified(files: DecoyFile[], sensorTokenId: string, now: Da
   });
 }
 
-export interface DeliverOptions {
-  /** The agent the heartbeat is from: a token file is delivered only for a token bound to it. */
-  agentId: string;
-  /** Shared by the sensors of one heartbeat. */
-  budget: DecoyBudget;
-  /** Told about each file left out; never given a file's content. */
-  log: (message: string) => void;
+type PlannedFile =
+  | { name: string; modified: string; text: string }
+  | { name: string; modified: string; tokenId: string; tokenType: string };
+
+/**
+ * Which of a stored config's files the agent is given, taking each token
+ * file's size from `budget`, and which are left out and why. null when the
+ * config has no `files` key. At most DECOY_FILE_LIMITS.maxFiles entries
+ * are read; the rest are left out as invalid.
+ */
+function planFiles(
+  db: DbOrTx,
+  config: Record<string, unknown>,
+  budget: DecoyBudget,
+): { planned: PlannedFile[]; undelivered: UndeliveredFile[] } | null {
+  const stored = config["files"];
+  if (stored === undefined) return null;
+  const planned: PlannedFile[] = [];
+  const undelivered: UndeliveredFile[] = [];
+  const entries: unknown[] = Array.isArray(stored) ? stored : [stored];
+  entries.forEach((entry, i) => {
+    const parsed = i < DECOY_FILE_LIMITS.maxFiles && Array.isArray(stored) ? decoyFileSchema.safeParse(entry) : null;
+    // One without modified was saved before files were stamped; stamping it
+    // here would move its time at every heartbeat.
+    if (!parsed?.success || parsed.data.modified === undefined) {
+      const name = (entry as { name?: unknown } | null)?.name;
+      undelivered.push({ name: decoyFileNameSchema.safeParse(name).success ? (name as string) : `#${i + 1}`, reason: "invalid" });
+      return;
+    }
+    const f = parsed.data;
+    const modified = parsed.data.modified;
+    if ("text" in f) {
+      planned.push({ name: f.name, modified, text: f.text });
+      return;
+    }
+    const check = tokenFileCheck(db, f.token_id, budget);
+    if ("reason" in check) undelivered.push({ name: f.name, reason: check.reason });
+    else planned.push({ name: f.name, modified, tokenId: f.token_id, tokenType: check.tokenType });
+  });
+  return { planned, undelivered };
 }
 
 /**
  * A stored sensor config as the agent receives it: `files` rewritten to
  * deliveredDecoyFileSchema's form, an inline file as `{ name, modified,
  * text }` and a token file as `{ name, modified, data, artifact_of }` (the
- * bytes of plantableFile). A file whose token is gone, no longer active, not
- * bound to the agent, without a file, over 256 KiB or over the heartbeat's
- * budget is left out and logged, as is an entry that is not a valid stored
- * file (one without `modified` was saved before it was stamped). Every other
- * key is returned as stored.
+ * bytes of plantableFile), and the files left out: one whose token is gone
+ * or no longer active, has no file, is over 256 KiB or over `budget` (shared
+ * by the agent's sensors, in the order they were saved), or an entry that is
+ * not a valid stored file. Every other key is returned as stored.
  */
 export function deliverSensorConfig(
   db: Db,
   config: Record<string, unknown>,
-  opts: DeliverOptions,
-): Record<string, unknown> {
-  const stored = config["files"];
-  if (stored === undefined) return config;
-  const entries: unknown[] = Array.isArray(stored) ? stored.slice(0, DECOY_FILE_LIMITS.maxFiles) : [];
-  if (!Array.isArray(stored)) {
-    opts.log("decoy files left out: not a list");
-  } else if (stored.length > entries.length) {
-    opts.log(`decoy files beyond the first ${DECOY_FILE_LIMITS.maxFiles} left out`);
-  }
+  budget: DecoyBudget,
+): { config: Record<string, unknown>; undelivered: UndeliveredFile[] } {
+  const plan = planFiles(db, config, budget);
+  if (plan === null) return { config, undelivered: [] };
   const files: DeliveredDecoyFile[] = [];
-  entries.forEach((entry, i) => {
-    const parsed = decoyFileSchema.safeParse(entry);
-    if (!parsed.success || parsed.data.modified === undefined) {
-      opts.log(`decoy file ${i + 1} left out: not a valid stored file`);
-      return;
+  const undelivered = [...plan.undelivered];
+  for (const p of plan.planned) {
+    if ("text" in p) {
+      files.push(p);
+      continue;
     }
-    const f = parsed.data;
-    const modified = parsed.data.modified;
-    if ("text" in f) {
-      files.push({ name: f.name, modified, text: f.text });
-      return;
-    }
-    const check = tokenFileCheck(db, f.token_id, opts.budget, opts.agentId);
-    const file = "problem" in check ? null : plantableFile(db, f.token_id, check.tokenType);
-    if (file === null) {
-      const problem = "problem" in check ? check.problem : "has no file to plant";
-      opts.log(`decoy file "${f.name}" left out: token ${f.token_id} ${problem}`);
-      return;
-    }
-    files.push({ name: f.name, modified, data: file.data, artifact_of: f.token_id });
-  });
-  return { ...config, files };
+    // Read in the same synchronous step as its size, so it is still there.
+    const file = plantableFile(db, p.tokenId, p.tokenType);
+    if (file === null) undelivered.push({ name: p.name, reason: "no_file" });
+    else files.push({ name: p.name, modified: p.modified, data: file.data, artifact_of: p.tokenId });
+  }
+  return { config: { ...config, files }, undelivered };
+}
+
+/** The files deliverSensorConfig would leave out, without reading any file's bytes. */
+export function undeliveredFiles(db: Db, config: Record<string, unknown>, budget: DecoyBudget): UndeliveredFile[] {
+  return planFiles(db, config, budget)?.undelivered ?? [];
 }

@@ -28,6 +28,27 @@ export type SensorKind = z.infer<typeof sensorKindSchema>;
 export const sensorRunStateSchema = z.enum(["running", "failed", "unknown"]);
 export type SensorRunState = z.infer<typeof sensorRunStateSchema>;
 
+/**
+ * Why a configured decoy file was not delivered to the agent: its token is
+ * gone or no longer active, has no file to plant, its file is over
+ * DECOY_FILE_LIMITS.maxArtifactBytes or past the agent's
+ * maxAgentArtifactBytes (files are counted in the order the sensors were
+ * saved), or the stored entry is not a valid file.
+ */
+export const undeliveredReasonSchema = z.enum([
+  "token_missing",
+  "token_inactive",
+  "no_file",
+  "too_large",
+  "over_budget",
+  "invalid",
+]);
+export type UndeliveredReason = z.infer<typeof undeliveredReasonSchema>;
+
+/** A decoy file left out of what the agent receives: its name (`#<n>`, its position, when it has no valid one) and why. */
+export const undeliveredFileSchema = z.object({ name: z.string(), reason: undeliveredReasonSchema });
+export type UndeliveredFile = z.infer<typeof undeliveredFileSchema>;
+
 export const agentInfoSchema = z.object({
   id: z.string(),
   hostname: z.string(),
@@ -53,6 +74,8 @@ export const agentInfoSchema = z.object({
       stateAt: z.string().datetime().nullable().default(null),
       /** Panics the agent counted for this sensor since its sensors last started (at its start or a configuration change). */
       panics: z.number().int().min(0).default(0),
+      /** The configured decoy files the agent is not being given, as of now. */
+      undelivered: z.array(undeliveredFileSchema).default([]),
     }),
   ),
 });
@@ -101,7 +124,12 @@ export const DECOY_FILE_LIMITS = {
   maxInlineBytes: 8192,
   maxNameLength: 64,
   maxArtifactBytes: 262144,
+  /** The most bytes of token files one agent is given, all its sensors together (16 x 256 KiB). */
+  maxAgentArtifactBytes: 4194304,
 } as const;
+
+/** The sensor kinds that serve decoy files (an SMB share, the SSH shell): the only ones that take `files` and `share`. */
+export const FILE_SERVING_SENSOR_KINDS = ["smb", "ssh"] as const satisfies readonly SensorKind[];
 
 /** Lowercases ASCII letters only, the way an SMB server compares names. */
 const asciiFold = (s: string) => s.replace(/[A-Z]/g, (c) => c.toLowerCase());
@@ -216,7 +244,9 @@ export const smbShareNameSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,
 export type SmbShareName = z.infer<typeof smbShareNameSchema>;
 
 /** A banner a sensor sends: one line of printable ASCII. */
-export const sensorBannerSchema = z.string().regex(/^[\x20-\x7e]{1,200}$/);
+export const sensorBannerSchema = z
+  .string()
+  .regex(/^[\x20-\x7e]{1,200}$/, "banner must be 1 to 200 printable ASCII characters");
 export type SensorBanner = z.infer<typeof sensorBannerSchema>;
 
 /**

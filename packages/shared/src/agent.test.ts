@@ -22,7 +22,9 @@ describe("decoy files", () => {
       maxInlineBytes: 8192,
       maxNameLength: 64,
       maxArtifactBytes: 262144,
+      maxAgentArtifactBytes: 4194304,
     });
+    expect(DECOY_FILE_LIMITS.maxAgentArtifactBytes).toBe(DECOY_FILE_LIMITS.maxFiles * DECOY_FILE_LIMITS.maxArtifactBytes);
   });
 
   it("takes 16 files and refuses 17", () => {

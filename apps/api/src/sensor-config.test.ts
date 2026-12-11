@@ -4,11 +4,13 @@ import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { and, desc, eq } from "drizzle-orm";
 import type { FastifyInstance, LightMyRequestResponse } from "fastify";
-import { DECOY_FILE_LIMITS, deliveredDecoyFileSchema } from "@f0/deception-shared";
-import { agentTokens, auditLog, tokenFiles } from "./db/schema.js";
-import { DECOY_DELIVERY_MAX_BYTES, stampModified } from "./decoy-files.js";
+import { AUDIT_DETAIL_MAX_BYTES } from "./audit.js";
+import { DECOY_FILE_LIMITS, deliveredDecoyFileSchema, sensorKindSchema, type UndeliveredFile } from "@f0/deception-shared";
+import { agentTokens, auditLog, tokenFiles, tokens } from "./db/schema.js";
+import { newId, newTokenId } from "./ids.js";
+import { stampModified } from "./decoy-files.js";
 import { buildServer } from "./server.js";
-import { agentFixture, bearer } from "./test-helpers.js";
+import { agentEvent, agentFixture, bearer } from "./test-helpers.js";
 
 const ENV = ["F0_ADMIN_TOKEN", "F0_INTERNAL_SECRET", "F0_ENROLLMENT_TOKEN", "F0_OPEN_MODE"] as const;
 const saved: Record<string, string | undefined> = {};
@@ -17,6 +19,7 @@ for (const v of ENV) saved[v] = process.env[v];
 // Built at run time: the repository is scanned for secret-looking literals.
 const ADMIN = "a".repeat(24);
 const DAY = 86_400_000;
+const BUDGET = DECOY_FILE_LIMITS.maxAgentArtifactBytes;
 
 const open: FastifyInstance[] = [];
 
@@ -29,7 +32,9 @@ afterEach(async () => {
 });
 
 interface StoredSensor {
+  id: string;
   kind: string;
+  undelivered?: UndeliveredFile[];
   config: Record<string, unknown> & { files?: Record<string, unknown>[] };
 }
 
@@ -40,6 +45,15 @@ async function setup() {
   delete process.env.F0_OPEN_MODE;
   const built = buildServer({ dbPath: ":memory:" });
   open.push(built.app);
+  // What request loggers warn, for the tests that check what is logged.
+  const warnings: string[] = [];
+  built.app.addHook("onRequest", async (req) => {
+    const warn = req.log.warn.bind(req.log);
+    req.log.warn = ((...args: unknown[]) => {
+      warnings.push(args.map(String).join(" "));
+      return (warn as (...a: unknown[]) => void)(...args);
+    }) as typeof req.log.warn;
+  });
   await built.app.ready();
   const { app, db } = built;
   const admin = bearer(ADMIN);
@@ -73,14 +87,19 @@ async function setup() {
     const res = await app.inject({ method: "DELETE", url: `/api/v1/tokens/${tokenId}`, headers: admin });
     expect(res.statusCode).toBe(200);
   };
-  /** A custom_image token whose image is `size` random bytes. */
-  const image = async (size: number, tokenId?: string) => {
+  /** A custom_image token whose image is `size` random bytes (or `bytes`), uploaded as `encode` gives them. */
+  const image = async (
+    size: number,
+    tokenId?: string,
+    bytes: Buffer = randomBytes(size),
+    encode = (b: Buffer) => b.toString("base64"),
+  ) => {
     const id = tokenId ?? (await mkToken("custom_image"));
     const res = await app.inject({
       method: "POST",
       url: `/api/v1/tokens/${id}/image`,
       headers: admin,
-      payload: { data: randomBytes(size).toString("base64"), contentType: "image/png", filename: "photo.png" },
+      payload: { data: encode(bytes), contentType: "image/png", filename: "photo.png" },
     });
     expect(res.statusCode).toBe(200);
     return id;
@@ -98,7 +117,7 @@ async function setup() {
       headers: admin,
       payload: { token_id: tokenId, target_dir: "/srv/share" },
     });
-  return { app, db, admin, fixture, save, stored, beat, beatRaw, mkToken, revoke, image, fileData, deploy };
+  return { app, db, admin, fixture, warnings, save, stored, beat, beatRaw, mkToken, revoke, image, fileData, deploy };
 }
 
 const message = (res: LightMyRequestResponse) => res.json<{ message: string }>().message;
@@ -109,7 +128,7 @@ describe("sensor configuration checks", () => {
     for (const banner of ["SSH-2.0-OpenSSH_9.6\r\nX", "é", "", "a".repeat(201)]) {
       const res = await save([{ kind: "ssh", config: { banner } }]);
       expect(res.statusCode, JSON.stringify(banner)).toBe(400);
-      expect(message(res)).toContain("banner");
+      expect(message(res)).toBe("sensors.0.config.banner: banner must be 1 to 200 printable ASCII characters");
     }
     expect((await save([{ kind: "ssh", config: { banner: "a".repeat(200) } }])).statusCode).toBe(200);
   });
@@ -131,6 +150,22 @@ describe("sensor configuration checks", () => {
       expect(message(res)).toContain(field);
     }
     expect((await save([{ kind: "smb", config: { share: "Finance", files: [file(1)] } }])).statusCode).toBe(200);
+  });
+
+  it("takes files and share on smb and ssh only", async () => {
+    const { save } = await setup();
+    const files = [{ name: "notes.txt", text: "hi" }];
+    for (const kind of sensorKindSchema.options) {
+      const serves = kind === "smb" || kind === "ssh";
+      for (const [key, value] of [
+        ["files", files],
+        ["share", "Finance"],
+      ] as const) {
+        const res = await save([{ kind, config: { [key]: value } }]);
+        expect(res.statusCode, `${kind} ${key}`).toBe(serves ? 200 : 400);
+        if (!serves) expect(message(res)).toBe(`sensors.0.config.${key}: only an smb or ssh sensor takes ${key}`);
+      }
+    }
   });
 
   it("names the field without echoing a large value", async () => {
@@ -200,7 +235,7 @@ describe("sensor configuration checks", () => {
   it("refuses token files over the agent's budget, across sensors", async () => {
     const { save, image } = await setup();
     const per = DECOY_FILE_LIMITS.maxArtifactBytes;
-    const count = DECOY_DELIVERY_MAX_BYTES / per;
+    const count = BUDGET / per;
     expect(count).toBe(16);
     const tokens = await Promise.all(Array.from({ length: count + 1 }, () => image(per)));
     const files = (ids: string[]) => ids.map((token_id, i) => ({ name: `p${i}.png`, token_id }));
@@ -209,7 +244,7 @@ describe("sensor configuration checks", () => {
     const res = await save([full, { kind: "ssh", config: { files: files(tokens.slice(count)) } }]);
     expect(res.statusCode).toBe(400);
     expect(message(res)).toContain(`sensor "ssh" file "p0.png"`);
-    expect(message(res)).toContain(String(DECOY_DELIVERY_MAX_BYTES));
+    expect(message(res)).toContain(String(BUDGET));
   });
 
   it("a save over the 1 MiB request limit is refused whole", async () => {
@@ -228,8 +263,8 @@ describe("sensor configuration checks", () => {
 });
 
 describe("what is stored", () => {
-  it("stores the reference and not the bytes, and binds the token to the agent", async () => {
-    const { db, fixture, save, stored, mkToken } = await setup();
+  it("stores the reference and not the bytes, and does not bind the token to the agent", async () => {
+    const { db, fixture, save, stored, beat, mkToken } = await setup();
     const doc = await mkToken("word_doc");
     expect((await save([{ kind: "smb", config: { files: [{ name: "Q3-forecast.docx", token_id: doc }] } }])).statusCode).toBe(200);
     const [file] = (await stored())[0]?.config.files ?? [];
@@ -239,7 +274,13 @@ describe("what is stored", () => {
       .from(agentTokens)
       .where(and(eq(agentTokens.agentId, fixture.agentId), eq(agentTokens.tokenId, doc)))
       .get();
-    expect(bound).toBeDefined();
+    expect(bound).toBeUndefined();
+    // The agent cannot raise incidents on the file's token...
+    const report = await fixture.report({ tokenId: doc, event: agentEvent(doc) });
+    expect(report.statusCode).toBe(422);
+    expect(report.json<{ error: string }>().error).toBe("token_not_assigned");
+    // ...and is still given its file.
+    expect((await beat()).sensors[0]?.config.files?.[0]?.["artifact_of"]).toBe(doc);
   });
 
   it("stamps modified once and keeps it across saves", async () => {
@@ -291,8 +332,43 @@ describe("what is stored", () => {
       ).statusCode,
     ).toBe(200);
     const row = db.select().from(auditLog).where(eq(auditLog.action, "agent.sensors_set")).orderBy(desc(auditLog.id)).get();
-    expect(row?.detail).toEqual({ sensors: 2, kinds: ["smb", "ssh"], files: 2, token_files: 1 });
+    expect(row?.detail).toEqual({ sensors: 2, kinds: ["smb", "ssh"], files: 2, token_files: 1, token_ids: [doc] });
     expect(JSON.stringify(row)).not.toContain(secret);
+  });
+
+  it("lists the token ids once each, within the audit detail's size", async () => {
+    const { db, save, mkToken } = await setup();
+    const one = await mkToken("aws_keys");
+    const shared = [{ name: "a.ini", token_id: one }];
+    expect((await save([{ kind: "smb", config: { files: shared } }, { kind: "ssh", config: { files: shared } }])).statusCode).toBe(200);
+    const last = () =>
+      db.select().from(auditLog).where(eq(auditLog.action, "agent.sensors_set")).orderBy(desc(auditLog.id)).get()
+        ?.detail as Record<string, unknown> | undefined;
+    expect(last()?.["token_ids"]).toEqual([one]);
+
+    // 20 sensors of 16 files, each its own token: more ids than 4 KiB holds.
+    // Written to the database: creating 320 through the API meets its rate limit.
+    const createdAt = new Date().toISOString();
+    const ids = Array.from({ length: 320 }, () => newTokenId());
+    for (const id of ids) {
+      db.insert(tokens).values({ id, type: "aws_keys", memo: null, status: "active", config: {}, createdAt }).run();
+      db.insert(tokenFiles)
+        .values({ id: newId("file"), tokenId: id, idx: 1, filename: "credentials", contentType: "text/plain", data: "eA==", createdAt })
+        .run();
+    }
+    const sensors = Array.from({ length: 20 }, (_, i) => ({
+      kind: "ssh",
+      config: { files: ids.slice(i * 16, i * 16 + 16).map((token_id, j) => ({ name: `c${j}.ini`, token_id })) },
+    }));
+    expect((await save(sensors)).statusCode).toBe(200);
+    const detail = last()!;
+    expect(detail["truncated"]).toBeUndefined();
+    expect(detail["token_files"]).toBe(320);
+    const listed = detail["token_ids"] as string[];
+    expect(listed.length).toBeGreaterThan(0);
+    expect(listed.length + (detail["token_ids_omitted"] as number)).toBe(320);
+    expect(listed).toEqual(ids.slice(0, listed.length));
+    expect(Buffer.byteLength(JSON.stringify(detail))).toBeLessThanOrEqual(AUDIT_DETAIL_MAX_BYTES);
   });
 });
 
@@ -370,6 +446,74 @@ describe("delivery to the agent", () => {
     expect(sensors[0]?.config.files?.map((f) => f["name"])).not.toContain("p0.png");
     expect(sensors[0]?.config.files).toHaveLength(15);
     expect(sensors[1]?.config.files).toHaveLength(1);
+  });
+});
+
+describe("files left out", () => {
+  it("delivers an image uploaded as unpadded base64 padded, with the same bytes", async () => {
+    const { save, beat, image } = await setup();
+    const bytes = randomBytes(1000); // 1000 = 3 x 333 + 1: two padding characters
+    const id = await image(bytes.length, undefined, bytes, (b) => b.toString("base64").replace(/=+$/, ""));
+    expect((await save([{ kind: "smb", config: { files: [{ name: "p.png", token_id: id }] } }])).statusCode).toBe(200);
+    const data = String((await beat()).sensors[0]?.config.files?.[0]?.["data"]);
+    expect(data).toBe(bytes.toString("base64"));
+    expect(data.endsWith("==")).toBe(true);
+    expect(Buffer.from(data, "base64").equals(bytes)).toBe(true);
+  });
+
+  it("leaves out a file whose token no longer exists, and says so", async () => {
+    const { app, admin, save, beat, stored, mkToken } = await setup();
+    const doc = await mkToken("word_doc");
+    const files = [{ name: "a.docx", token_id: doc }, { name: "notes.txt", text: "hi" }];
+    expect((await save([{ kind: "smb", config: { files } }])).statusCode).toBe(200);
+    const gone = await app.inject({ method: "DELETE", url: `/api/v1/tokens/${doc}?hard=true`, headers: admin });
+    expect(gone.statusCode).toBe(200);
+    expect((await beat()).sensors[0]?.config.files?.map((f) => f["name"])).toEqual(["notes.txt"]);
+    expect((await stored())[0]?.undelivered).toEqual([{ name: "a.docx", reason: "token_missing" }]);
+  });
+
+  it("shows what is not delivered and why, and logs each change once", async () => {
+    const { save, beat, stored, mkToken, revoke, warnings } = await setup();
+    const a = await mkToken("word_doc");
+    const b = await mkToken("word_doc");
+    const files = [{ name: "a.docx", token_id: a }, { name: "b.docx", token_id: b }];
+    expect((await save([{ kind: "smb", config: { files } }])).statusCode).toBe(200);
+    expect((await stored())[0]?.undelivered).toEqual([]);
+    const logged = () => warnings.filter((w) => w.includes("decoy files not delivered"));
+
+    await revoke(a);
+    expect((await stored())[0]?.undelivered).toEqual([{ name: "a.docx", reason: "token_inactive" }]);
+    for (let i = 0; i < 3; i++) await beat();
+    expect(logged()).toHaveLength(1);
+    expect(logged()[0]).toContain('file "a.docx": token_inactive');
+
+    await revoke(b);
+    for (let i = 0; i < 3; i++) await beat();
+    expect(logged()).toHaveLength(2);
+    expect(logged()[1]).toContain('file "b.docx": token_inactive');
+    // Nothing of a file's content is logged.
+    expect(warnings.join("\n")).not.toContain("UEsDB");
+  });
+
+  it("leaves out the same files on every beat, in the order the sensors were saved", async () => {
+    const { save, beat, stored, image } = await setup();
+    const per = DECOY_FILE_LIMITS.maxArtifactBytes;
+    // 17 sensors of one file each: once every image is at the limit, the last saved is over the budget.
+    const ids = await Promise.all(Array.from({ length: 17 }, () => image(1024)));
+    const sensors = ids.map((token_id, i) => ({ kind: "ssh", config: { port: 2200 + i, files: [{ name: "p.png", token_id }] } }));
+    expect((await save(sensors)).statusCode).toBe(200);
+    for (const id of ids) await image(per, id);
+
+    const leftOut = async () =>
+      (await beat()).sensors.filter((s) => (s.config.files ?? []).length === 0).map((s) => s.config["port"]);
+    const first = await leftOut();
+    expect(first).toEqual([2216]);
+    for (let i = 0; i < 3; i++) expect(await leftOut()).toEqual(first);
+    const listed = await stored();
+    expect(listed.map((s) => s.config["port"])).toEqual(sensors.map((s) => s.config.port));
+    expect(listed.filter((s) => (s.undelivered ?? []).length > 0).map((s) => [s.config["port"], s.undelivered])).toEqual([
+      [2216, [{ name: "p.png", reason: "over_budget" }]],
+    ]);
   });
 });
 
