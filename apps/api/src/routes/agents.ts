@@ -4,6 +4,7 @@ import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import {
   FILE_SERVING_SENSOR_KINDS,
+  decoyHaveSchema,
   heartbeatSensorsSchema,
   MAX_AGENT_SENSORS,
   sensorConfigSchema,
@@ -378,6 +379,7 @@ export function registerAgentRoutes(
           .max(100)
           .optional(),
         sensors: heartbeatSensorsSchema.optional(),
+        decoy_have: decoyHaveSchema.optional(),
       })
       .safeParse(request.body);
     if (!body.success) {
@@ -432,6 +434,8 @@ export function registerAgentRoutes(
     // file is delivered as its bytes (decoy-files.ts), within one budget
     // for the whole heartbeat, spent in the order the sensors were saved.
     const budget = decoyBudget();
+    // The decoy files the agent holds go without their bytes.
+    const have = body.data.decoy_have === undefined ? undefined : new Set(body.data.decoy_have);
     const left: string[] = [];
     const sensors = db
       .select({
@@ -446,7 +450,7 @@ export function registerAgentRoutes(
       .all()
       .map((s) => {
         if (!isConfigObject(s.config)) return s;
-        const delivered = deliverSensorConfig(db, s.config, budget);
+        const delivered = deliverSensorConfig(db, s.config, budget, have);
         for (const u of delivered.undelivered) left.push(`sensor ${s.id} (${s.kind}) file "${u.name}": ${u.reason}`);
         return { ...s, config: delivered.config };
       });

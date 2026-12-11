@@ -214,12 +214,30 @@ export type DecoyFiles = z.infer<typeof decoyFilesSchema>;
 const base64DecodedLength = (s: string) =>
   (s.length / 4) * 3 - (s.endsWith("==") ? 2 : s.endsWith("=") ? 1 : 0);
 
+/** The SHA-256 of a decoy file's bytes, as 64 lowercase hex characters. */
+export const decoySha256Schema = z.string().regex(/^[0-9a-f]{64}$/, "a sha256 is 64 lowercase hex characters");
+
+/**
+ * The most hashes a heartbeat's `decoy_have` lists: one per file the
+ * agent's sensors can serve, 64 sensors of 16 files.
+ */
+export const MAX_DECOY_HAVE = 1024;
+
+/**
+ * `decoy_have` in a heartbeat: the SHA-256 of each decoy file's bytes the
+ * agent holds. The heartbeat leaves out `data` for a file whose `sha256` is
+ * listed; a hash the API does not deliver is ignored.
+ */
+export const decoyHaveSchema = z.array(decoySha256Schema).max(MAX_DECOY_HAVE);
+export type DecoyHave = z.infer<typeof decoyHaveSchema>;
+
 /**
  * A decoy file as the agent receives it: inline `text`, or a token's file
- * rendered to its bytes (`data`) together with the token it belongs to
  * (`artifact_of`, a token id, which the agent checks as tokenIdSchema
- * does). A file has exactly one of `text` and `artifact_of`: text names no
- * token, and every token file names its own.
+ * does) with the SHA-256 of its bytes (`sha256`), and the bytes themselves
+ * (`data`) unless the heartbeat listed that hash in `decoy_have`. A file
+ * has exactly one of `text` and `artifact_of`: text names no token and
+ * carries no hash, and every token file names its own token and hash.
  */
 export const deliveredDecoyFileSchema = z
   .strictObject({
@@ -234,9 +252,11 @@ export const deliveredDecoyFileSchema = z
       )
       .optional(),
     artifact_of: tokenIdSchema.optional(),
+    sha256: decoySha256Schema.optional(),
   })
-  .refine((f) => (f.text === undefined) !== (f.data === undefined), "exactly one of text and data")
-  .refine((f) => (f.text === undefined) !== (f.artifact_of === undefined), "exactly one of text and artifact_of");
+  .refine((f) => (f.text === undefined) !== (f.artifact_of === undefined), "exactly one of text and artifact_of")
+  .refine((f) => f.text === undefined || (f.data === undefined && f.sha256 === undefined), "text has no data or sha256")
+  .refine((f) => f.artifact_of === undefined || f.sha256 !== undefined, "a token's file has its sha256");
 export type DeliveredDecoyFile = z.infer<typeof deliveredDecoyFileSchema>;
 
 /** An SMB share name: no `$` (administrative shares), no spaces. */

@@ -39,12 +39,14 @@ function plantIndex(tokenType: string): number {
 
 /**
  * The size of a token's file to plant, read from the length of its stored
- * base64 without loading it; null when the token has none. An upper bound
- * when the stored value is not clean base64.
+ * base64 without loading it, and the id of its row; null when the token has
+ * none. The size is an upper bound when the stored value is not clean
+ * base64.
  */
-function plantableSize(db: DbOrTx, tokenId: string, tokenType: string): number | null {
+function plantableSize(db: DbOrTx, tokenId: string, tokenType: string): { size: number; rowId: string } | null {
   const row = db
     .select({
+      rowId: tokenFiles.id,
       length: sql<number>`length(${tokenFiles.data})`,
       tail: sql<string>`substr(${tokenFiles.data}, -2)`,
     })
@@ -53,7 +55,33 @@ function plantableSize(db: DbOrTx, tokenId: string, tokenType: string): number |
     .get();
   if (!row) return null;
   const padding = row.tail.endsWith("==") ? 2 : row.tail.endsWith("=") ? 1 : 0;
-  return Math.max(0, Math.floor((row.length * 3) / 4) - padding);
+  return { size: Math.max(0, Math.floor((row.length * 3) / 4) - padding), rowId: row.rowId };
+}
+
+/**
+ * The SHA-256 (hex) of each token's file to plant, by token id, with the
+ * token_files row it was computed from. A token file is replaced (deleted
+ * and inserted under a new id), never updated in place, so the row id
+ * marks the version: a token has one file to plant, so the map holds at
+ * most one entry per token file, and forgetDecoyHash drops a token's entry
+ * when its files are deleted.
+ */
+const decoyHashes = new Map<string, { rowId: string; sha256: string }>();
+
+/** Drops the hash kept for a token's file; called when the token's files are deleted. */
+export function forgetDecoyHash(tokenId: string): void {
+  decoyHashes.delete(tokenId);
+}
+
+/** Whether a hash is kept for a token's file (for tests). */
+export function hasCachedDecoyHash(tokenId: string): boolean {
+  return decoyHashes.has(tokenId);
+}
+
+/** The kept hash of a token's file, if it was computed from row `rowId`. */
+function knownDecoyHash(tokenId: string, rowId: string): string | undefined {
+  const known = decoyHashes.get(tokenId);
+  return known?.rowId === rowId ? known.sha256 : undefined;
 }
 
 /**
@@ -88,18 +116,19 @@ function tokenFileCheck(
   db: DbOrTx,
   tokenId: string,
   budget: DecoyBudget | undefined,
-): { reason: UndeliveredReason; status?: string } | { size: number; tokenType: string } {
+): { reason: UndeliveredReason; status?: string } | { size: number; tokenType: string; rowId: string } {
   const token = db.select({ status: tokens.status, type: tokens.type }).from(tokens).where(eq(tokens.id, tokenId)).get();
   if (!token) return { reason: "token_missing" };
   if (token.status !== "active") return { reason: "token_inactive", status: token.status };
-  const size = plantableSize(db, tokenId, token.type);
-  if (size === null) return { reason: "no_file" };
+  const file = plantableSize(db, tokenId, token.type);
+  if (file === null) return { reason: "no_file" };
+  const { size, rowId } = file;
   if (size > MAX_BYTES) return { reason: "too_large" };
   if (budget !== undefined) {
     if (size > budget.remaining) return { reason: "over_budget" };
     budget.remaining -= size;
   }
-  return { size, tokenType: token.type };
+  return { size, tokenType: token.type, rowId };
 }
 
 /** The end of a sentence that starts "token <id>", for a 400. */
@@ -164,7 +193,7 @@ export function stampModified(files: DecoyFile[], sensorTokenId: string, now: Da
 
 type PlannedFile =
   | { name: string; modified: string; text: string }
-  | { name: string; modified: string; tokenId: string; tokenType: string };
+  | { name: string; modified: string; tokenId: string; tokenType: string; rowId: string };
 
 /**
  * Which of a stored config's files the agent is given, taking each token
@@ -199,7 +228,7 @@ function planFiles(
     }
     const check = tokenFileCheck(db, f.token_id, budget);
     if ("reason" in check) undelivered.push({ name: f.name, reason: check.reason });
-    else planned.push({ name: f.name, modified, tokenId: f.token_id, tokenType: check.tokenType });
+    else planned.push({ name: f.name, modified, tokenId: f.token_id, tokenType: check.tokenType, rowId: check.rowId });
   });
   return { planned, undelivered };
 }
@@ -207,16 +236,20 @@ function planFiles(
 /**
  * A stored sensor config as the agent receives it: `files` rewritten to
  * deliveredDecoyFileSchema's form, an inline file as `{ name, modified,
- * text }` and a token file as `{ name, modified, data, artifact_of }` (the
- * bytes of plantableFile), and the files left out: one whose token is gone
- * or no longer active, has no file, is over 256 KiB or over `budget` (shared
- * by the agent's sensors, in the order they were saved), or an entry that is
- * not a valid stored file. Every other key is returned as stored.
+ * text }` and a token file as `{ name, modified, artifact_of, sha256, data }`
+ * (the bytes of plantableFile and their SHA-256), and the files left out:
+ * one whose token is gone or no longer active, has no file, is over 256 KiB
+ * or over `budget` (shared by the agent's sensors, in the order they were
+ * saved), or an entry that is not a valid stored file. Every other key is
+ * returned as stored. A token file whose hash is in `have` (the heartbeat's
+ * decoy_have) goes without `data`; it still counts against the budget. With
+ * no `have` (an agent that sends none) every token file has its data.
  */
 export function deliverSensorConfig(
   db: Db,
   config: Record<string, unknown>,
   budget: DecoyBudget,
+  have?: ReadonlySet<string>,
 ): { config: Record<string, unknown>; undelivered: UndeliveredFile[] } {
   const plan = planFiles(db, config, budget);
   if (plan === null) return { config, undelivered: [] };
@@ -227,10 +260,27 @@ export function deliverSensorConfig(
       files.push(p);
       continue;
     }
-    // Read in the same synchronous step as its size, so it is still there.
+    const known = knownDecoyHash(p.tokenId, p.rowId);
+    if (known !== undefined && have?.has(known)) {
+      files.push({ name: p.name, modified: p.modified, artifact_of: p.tokenId, sha256: known });
+      continue;
+    }
+    // Read in the same synchronous step as its size, so it is still the
+    // row p.rowId.
     const file = plantableFile(db, p.tokenId, p.tokenType);
-    if (file === null) undelivered.push({ name: p.name, reason: "no_file" });
-    else files.push({ name: p.name, modified: p.modified, data: file.data, artifact_of: p.tokenId });
+    if (file === null) {
+      undelivered.push({ name: p.name, reason: "no_file" });
+      continue;
+    }
+    const sha256 = known ?? createHash("sha256").update(Buffer.from(file.data, "base64")).digest("hex");
+    decoyHashes.set(p.tokenId, { rowId: p.rowId, sha256 });
+    files.push({
+      name: p.name,
+      modified: p.modified,
+      artifact_of: p.tokenId,
+      sha256,
+      ...(have?.has(sha256) ? {} : { data: file.data }),
+    });
   }
   return { config: { ...config, files }, undelivered };
 }

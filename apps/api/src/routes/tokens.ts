@@ -24,6 +24,7 @@ import {
   agents,
   agentTokens,
 } from "../db/schema.js";
+import { forgetDecoyHash } from "../decoy-files.js";
 import { newId, newTokenId } from "../ids.js";
 import type { AlertPipeline } from "../alerts/pipeline.js";
 import type { AgentMonitor } from "../alerts/agent-monitor.js";
@@ -911,6 +912,7 @@ function hardDeleteToken(db: Db, id: string): void {
   db.delete(alertThrottle).where(eq(alertThrottle.tokenId, id)).run();
   db.delete(tokenFiles).where(eq(tokenFiles.tokenId, id)).run();
   db.delete(tokens).where(eq(tokens.id, id)).run();
+  forgetDecoyHash(id);
 }
 
 export function generateContextFor(tokenId: string, config: Record<string, unknown>) {

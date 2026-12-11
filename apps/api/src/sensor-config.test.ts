@@ -1,6 +1,6 @@
 // Copyright 2026 The f0_hpot Authors
 // SPDX-License-Identifier: Apache-2.0
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { and, desc, eq } from "drizzle-orm";
 import type { FastifyInstance, LightMyRequestResponse } from "fastify";
@@ -8,7 +8,7 @@ import { AUDIT_DETAIL_MAX_BYTES } from "./audit.js";
 import { DECOY_FILE_LIMITS, deliveredDecoyFileSchema, sensorKindSchema, type UndeliveredFile } from "@f0/deception-shared";
 import { agentTokens, auditLog, tokenFiles, tokens } from "./db/schema.js";
 import { newId, newTokenId } from "./ids.js";
-import { stampModified } from "./decoy-files.js";
+import { hasCachedDecoyHash, stampModified } from "./decoy-files.js";
 import { buildServer } from "./server.js";
 import { agentEvent, agentFixture, bearer } from "./test-helpers.js";
 
@@ -73,6 +73,14 @@ async function setup() {
       headers: bearer(fixture.agentKey),
       payload: { agent_id: fixture.agentId },
     });
+  /** A heartbeat with more fields, `decoy_have` say. */
+  const beatWith = (extra: Record<string, unknown>) =>
+    app.inject({
+      method: "POST",
+      url: "/api/v1/agent/heartbeat",
+      headers: bearer(fixture.agentKey),
+      payload: { agent_id: fixture.agentId, ...extra },
+    });
   const beat = async () => {
     const res = await beatRaw();
     expect(res.statusCode).toBe(200);
@@ -117,10 +125,12 @@ async function setup() {
       headers: admin,
       payload: { token_id: tokenId, target_dir: "/srv/share" },
     });
-  return { app, db, admin, fixture, warnings, save, stored, beat, beatRaw, mkToken, revoke, image, fileData, deploy };
+  return { app, db, admin, fixture, warnings, save, stored, beat, beatRaw, beatWith, mkToken, revoke, image, fileData, deploy };
 }
 
 const message = (res: LightMyRequestResponse) => res.json<{ message: string }>().message;
+/** The hex SHA-256 of the bytes a base64 string holds. */
+const sha256Of = (b64: string | undefined) => createHash("sha256").update(Buffer.from(b64 ?? "", "base64")).digest("hex");
 
 describe("sensor configuration checks", () => {
   it("refuses a banner that is not 1 to 200 printable ASCII characters", async () => {
@@ -386,7 +396,13 @@ describe("delivery to the agent", () => {
     const config = (await beat()).sensors[0]!.config;
     expect(config["share"]).toBe("Finance");
     expect(config.files).toEqual([
-      { name: "Q3-forecast.docx", modified: expect.any(String), data: fileData(doc, 0), artifact_of: doc },
+      {
+        name: "Q3-forecast.docx",
+        modified: expect.any(String),
+        data: fileData(doc, 0),
+        artifact_of: doc,
+        sha256: sha256Of(fileData(doc, 0)),
+      },
       { name: "notes.txt", modified: expect.any(String), text: "hi" },
     ]);
     expect(config.files?.[0]).not.toHaveProperty("token_id");
@@ -514,6 +530,122 @@ describe("files left out", () => {
     expect(listed.filter((s) => (s.undelivered ?? []).length > 0).map((s) => [s.config["port"], s.undelivered])).toEqual([
       [2216, [{ name: "p.png", reason: "over_budget" }]],
     ]);
+  });
+});
+
+describe("decoy files the agent holds", () => {
+  type Files = Record<string, unknown>[];
+  const filesOf = (res: LightMyRequestResponse, sensor = 0): Files => {
+    expect(res.statusCode).toBe(200);
+    return res.json<{ sensors: StoredSensor[] }>().sensors[sensor]?.config.files ?? [];
+  };
+
+  it("sends a token file's sha256 always and its data only when the agent does not list the hash", async () => {
+    const { save, beatWith, image, fileData } = await setup();
+    const id = await image(5000);
+    expect((await save([{ kind: "smb", config: { files: [{ name: "p.png", token_id: id }, { name: "n.txt", text: "hi" }] } }])).statusCode).toBe(200);
+    const sha256 = sha256Of(fileData(id, 0));
+
+    const [first, text] = filesOf(await beatWith({ decoy_have: [] }));
+    expect(first).toEqual({ name: "p.png", modified: expect.any(String), artifact_of: id, sha256, data: expect.any(String) });
+    expect(sha256Of(String(first?.["data"]))).toBe(sha256);
+    expect(text).toEqual({ name: "n.txt", modified: expect.any(String), text: "hi" });
+
+    for (let i = 0; i < 3; i++) {
+      const [held, again] = filesOf(await beatWith({ decoy_have: [sha256] }));
+      expect(held).toEqual({ name: "p.png", modified: first?.["modified"], artifact_of: id, sha256 });
+      expect(again).toEqual(text);
+      expect(deliveredDecoyFileSchema.safeParse(held).success).toBe(true);
+    }
+
+    // A changed file is sent again, under its new hash.
+    await image(6000, id);
+    const changed = sha256Of(fileData(id, 0));
+    expect(changed).not.toBe(sha256);
+    const [fresh] = filesOf(await beatWith({ decoy_have: [sha256] }));
+    expect(fresh?.["sha256"]).toBe(changed);
+    expect(sha256Of(String(fresh?.["data"]))).toBe(changed);
+    const [heldAgain] = filesOf(await beatWith({ decoy_have: [sha256, changed] }));
+    expect(heldAgain).not.toHaveProperty("data");
+  });
+
+  it("sends the data to an agent that sends no decoy_have, on every beat", async () => {
+    const { save, beat, beatWith, image, fileData } = await setup();
+    const id = await image(3000);
+    expect((await save([{ kind: "ssh", config: { files: [{ name: "p.png", token_id: id }] } }])).statusCode).toBe(200);
+    const sha256 = sha256Of(fileData(id, 0));
+    expect(filesOf(await beatWith({ decoy_have: [sha256] }))[0]).not.toHaveProperty("data");
+    for (let i = 0; i < 3; i++) {
+      const [f] = (await beat()).sensors[0]?.config.files ?? [];
+      expect(f?.["data"]).toBe(fileData(id, 0));
+      expect(f?.["sha256"]).toBe(sha256);
+    }
+  });
+
+  it("ignores hashes it does not deliver, and leaves the budget and undelivered as they were", async () => {
+    const { save, beatWith, stored, image, fileData } = await setup();
+    const per = DECOY_FILE_LIMITS.maxArtifactBytes;
+    const ids = await Promise.all(Array.from({ length: 17 }, () => image(1024)));
+    const files = (list: string[]) => list.map((token_id, i) => ({ name: `p${i}.png`, token_id }));
+    expect(
+      (
+        await save([
+          { kind: "smb", config: { files: files(ids.slice(0, 16)) } },
+          { kind: "ssh", config: { files: files(ids.slice(16)) } },
+        ])
+      ).statusCode,
+    ).toBe(200);
+    for (const id of ids) await image(per, id);
+    const have = ids.map((id) => sha256Of(fileData(id, 0)));
+    const unknown = "0".repeat(64);
+    const res = await beatWith({ decoy_have: [unknown, ...have] });
+    expect(filesOf(res, 0)).toHaveLength(16);
+    expect(filesOf(res, 1)).toEqual([]);
+    for (const f of filesOf(res, 0)) expect(f).not.toHaveProperty("data");
+    expect((await stored())[1]?.undelivered).toEqual([{ name: "p0.png", reason: "over_budget" }]);
+    // A hash it does not deliver changes nothing for the rest.
+    const [only] = filesOf(await beatWith({ decoy_have: [unknown] }), 0);
+    expect(only?.["data"]).toBe(fileData(ids[0]!, 0));
+  });
+
+  it("answers an agent at the budget in under 64 KiB once it holds the files", async () => {
+    const { save, beatWith, image } = await setup();
+    const ids = await Promise.all(Array.from({ length: 16 }, () => image(DECOY_FILE_LIMITS.maxArtifactBytes)));
+    const files = ids.map((token_id, i) => ({ name: `p${i}.png`, token_id }));
+    expect((await save([{ kind: "smb", config: { share: "Finance", files } }])).statusCode).toBe(200);
+    const first = await beatWith({ decoy_have: [] });
+    expect(first.body.length).toBeGreaterThan(BUDGET);
+    const have = filesOf(first).map((f) => String(f["sha256"]));
+    expect(have).toHaveLength(16);
+    const steady = await beatWith({ decoy_have: have });
+    expect(filesOf(steady)).toHaveLength(16);
+    expect(steady.body.length).toBeLessThan(64 * 1024);
+  });
+
+  it("refuses 1025 hashes or a malformed one, without quoting it", async () => {
+    const { save, beatWith, image } = await setup();
+    const id = await image(100);
+    expect((await save([{ kind: "smb", config: { files: [{ name: "p.png", token_id: id }] } }])).statusCode).toBe(200);
+    const hash = (i: number) => i.toString(16).padStart(64, "0");
+    expect((await beatWith({ decoy_have: Array.from({ length: 1024 }, (_, i) => hash(i)) })).statusCode).toBe(200);
+    const bad = "Q".repeat(64);
+    for (const decoy_have of [Array.from({ length: 1025 }, (_, i) => hash(i)), [bad], ["ab".repeat(31)], "ab", [7]]) {
+      const res = await beatWith({ decoy_have });
+      expect(res.statusCode, JSON.stringify(decoy_have).slice(0, 80)).toBe(400);
+      expect(res.body).not.toContain(bad);
+      expect(res.body.length).toBeLessThan(1000);
+    }
+  });
+
+  it("forgets a token's hash with its files", async () => {
+    const { app, admin, save, beatWith, image } = await setup();
+    const id = await image(100);
+    expect((await save([{ kind: "smb", config: { files: [{ name: "p.png", token_id: id }] } }])).statusCode).toBe(200);
+    filesOf(await beatWith({ decoy_have: [] }));
+    expect(hasCachedDecoyHash(id)).toBe(true);
+    const gone = await app.inject({ method: "DELETE", url: `/api/v1/tokens/${id}?hard=true`, headers: admin });
+    expect(gone.statusCode).toBe(200);
+    expect(hasCachedDecoyHash(id)).toBe(false);
   });
 });
 

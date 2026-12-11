@@ -5,7 +5,9 @@
 import { describe, it, expect } from "vitest";
 import {
   DECOY_FILE_LIMITS,
+  MAX_DECOY_HAVE,
   decoyFilesSchema,
+  decoyHaveSchema,
   deliveredDecoyFileSchema,
   mergeSensorConfig,
   sensorBannerSchema,
@@ -99,12 +101,17 @@ describe("delivered decoy files", () => {
   const ok = (v: unknown) => deliveredDecoyFileSchema.safeParse(v).success;
   const modified = "2025-03-04T05:06:07Z";
 
-  it("carries exactly one of text and data", () => {
+  // Built at run time: the repository is scanned for secret-looking literals.
+  const sha256 = "ab".repeat(32);
+  const art = { name: "a.docx", modified, artifact_of: "abc23456", sha256 };
+
+  it("carries text, or a token's file with its sha256 and maybe its data", () => {
     expect(ok({ name: "a.txt", modified, text: "x" })).toBe(true);
-    expect(ok({ name: "a.docx", modified, data: "eA==", artifact_of: "abc23456" })).toBe(true);
-    expect(ok({ name: "a.docx", modified, data: "eA==", artifact_of: "Abc23456" })).toBe(false);
-    expect(ok({ name: "a.docx", modified, data: "eA==", artifact_of: "" })).toBe(false);
-    expect(ok({ name: "a.docx", modified, data: "eA==", artifact_of: "a".repeat(65) })).toBe(false);
+    expect(ok({ ...art, data: "eA==" })).toBe(true);
+    expect(ok(art)).toBe(true);
+    expect(ok({ ...art, data: "eA==", artifact_of: "Abc23456" })).toBe(false);
+    expect(ok({ ...art, data: "eA==", artifact_of: "" })).toBe(false);
+    expect(ok({ ...art, data: "eA==", artifact_of: "a".repeat(65) })).toBe(false);
     expect(ok({ name: "a.txt", modified: "2100-01-01T00:00:00Z", text: "x" })).toBe(false);
     expect(ok({ name: "nul", modified, text: "x" })).toBe(false);
     expect(ok({ name: "a.txt", modified, text: "x", data: "eA==" })).toBe(false);
@@ -112,13 +119,22 @@ describe("delivered decoy files", () => {
     expect(ok({ name: "a.txt", text: "x" })).toBe(false);
   });
 
-  it("names a token for data and for data only", () => {
+  it("names a token for a token's file only, and a token's file always has its sha256", () => {
     expect(ok({ name: "a.txt", modified, text: "x", artifact_of: "abc23456" })).toBe(false);
+    expect(ok({ name: "a.txt", modified, text: "x", sha256 })).toBe(false);
     expect(ok({ name: "a.docx", modified, data: "eA==" })).toBe(false);
+    expect(ok({ name: "a.docx", modified, data: "eA==", sha256 })).toBe(false);
+    expect(ok({ name: "a.docx", modified, data: "eA==", artifact_of: "abc23456" })).toBe(false);
+  });
+
+  it("wants sha256 as 64 lowercase hex characters", () => {
+    expect(ok({ ...art, sha256: "AB".repeat(32) })).toBe(false);
+    expect(ok({ ...art, sha256: "ab".repeat(31) })).toBe(false);
+    expect(ok({ ...art, sha256: "ab".repeat(33) })).toBe(false);
+    expect(ok({ ...art, sha256: "zz".repeat(32) })).toBe(false);
   });
 
   it("wants data in standard base64, at most 256 KiB decoded", () => {
-    const art = { name: "a.bin", modified, artifact_of: "abc23456" };
     expect(ok({ ...art, data: "not base64!" })).toBe(false);
     // n zero bytes in base64: "AAAA" per three, then the padded remainder.
     const zeros = (n: number) => "AAAA".repeat(Math.floor(n / 3)) + ["", "AA==", "AAA="][n % 3];
@@ -127,6 +143,27 @@ describe("delivered decoy files", () => {
     expect(ok({ ...art, data: zeros(3) + "=" })).toBe(false);
     expect(ok({ ...art, data: max })).toBe(true);
     expect(ok({ ...art, data: over })).toBe(false);
+  });
+});
+
+describe("the decoy files an agent holds", () => {
+  const ok = (v: unknown) => decoyHaveSchema.safeParse(v).success;
+  const hash = (i: number) => i.toString(16).padStart(64, "0");
+
+  it("takes up to 1024 lowercase hex sha256 strings", () => {
+    expect(MAX_DECOY_HAVE).toBe(1024);
+    expect(ok([])).toBe(true);
+    expect(ok(Array.from({ length: 1024 }, (_, i) => hash(i)))).toBe(true);
+    expect(ok(Array.from({ length: 1025 }, (_, i) => hash(i)))).toBe(false);
+  });
+
+  it("refuses a malformed hash without quoting it", () => {
+    for (const bad of ["AB".repeat(32), "ab".repeat(31), "ab".repeat(33), "g".repeat(64), "", 7]) {
+      const res = decoyHaveSchema.safeParse([bad]);
+      expect(res.success, String(bad)).toBe(false);
+      if (typeof bad === "string" && bad.length > 0)
+        expect(JSON.stringify(res.error?.issues.map((i) => i.message))).not.toContain(bad);
+    }
   });
 });
 
