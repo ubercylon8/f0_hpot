@@ -160,11 +160,15 @@ add it again, entering the secret anew.
 
 `lastError` is for the console only: anyone with read access sees it on
 the channel and incident pages. It never goes into an alert. An
-Elasticsearch or Loki reply quoted in it has the parts of the channel URL
-removed, and every credential the sender sent or holds (an Elasticsearch
-channel's Basic value, `user:password` pair and password) replaced by
-`[redacted]`, or is replaced by `reply withheld` when that cannot be done
-safely. A webhook's failure quotes no reply. A sender that fails in a way it does not expect (a fault rather
+Elasticsearch or Loki reply quoted in it, or an SMTP server's reply quoted
+in an email failure, has the parts of the channel URL removed, and every
+form of the credential the sender sent or holds (an Elasticsearch
+channel's Basic value and password; an email channel's password, the
+base64 forms AUTH LOGIN and AUTH PLAIN send, and the base64 of the user
+name) replaced by `[redacted]`; the user name itself stays. It is replaced
+by `reply withheld` when that cannot be done safely, and always when the
+password is shorter than four characters. A webhook's failure quotes no
+reply. A sender that fails in a way it does not expect (a fault rather
 than a refusal from the receiver) is stored as a fixed text,
 `<kind> sender failed unexpectedly (<error class>)`, never the error's own
 message; the API's log gets the same text and the stack frames. The `channel_failing` alert carries only a reason class instead:

@@ -1,4 +1,5 @@
 import nodemailer from "nodemailer";
+import { scrubbedReply, type SentCredentials } from "./http.js";
 import { oneLine, reportedByLine, rendering, summaryLine } from "./render.js";
 import { SendError, type AlertPayload, type AlertSender } from "./types.js";
 
@@ -58,11 +59,31 @@ export const emailSender: AlertSender = {
       });
     } catch (err) {
       // nodemailer's text names the SMTP host or quotes the server's reply
-      // (shown in the console only); the email config has no URL.
-      throw new SendError(`email delivery failed: ${err instanceof Error ? err.message : String(err)}`, undefined, err);
+      // (shown in the console only), which may echo the AUTH argument: it
+      // is scrubbed of every form of the credential the client sent. The
+      // email config has no URL.
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new SendError(`email delivery failed: ${scrubbedReply(reason, "", smtpCredentials(config))}`, undefined, err);
     }
   },
 };
+
+/**
+ * Every form in which the SMTP client sends the password: as is, and in
+ * base64 for AUTH LOGIN, and `\0user\0password` in base64 for AUTH PLAIN.
+ * AUTH LOGIN also sends the user name in base64, which is not a secret
+ * alone. CRAM-MD5 sends no secret: its answer is a keyed digest.
+ */
+function smtpCredentials(config: EmailConfig): SentCredentials {
+  const pass = typeof config.smtp_pass === "string" ? config.smtp_pass : "";
+  const user = typeof config.smtp_user === "string" ? config.smtp_user : "";
+  if (pass === "") return {};
+  const b64 = (v: string) => Buffer.from(v, "utf8").toString("base64");
+  return {
+    secrets: [pass, b64(pass), ...(user ? [b64(`\0${user}\0${pass}`)] : [])],
+    sent: user ? [b64(user)] : [],
+  };
+}
 
 /**
  * The plain-text body. Every value taken from the event goes through

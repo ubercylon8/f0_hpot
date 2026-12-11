@@ -564,12 +564,17 @@ website clones.
 - **Alert channels.** Webhook, Elasticsearch and Loki senders do not follow
   redirects (a `3xx` is a failed delivery), give up after 10 seconds, and
   read at most 64 KiB of a reply. A delivery's last error is shown on the
-  channel and incident pages to anyone with `read`; an Elasticsearch or
-  Loki reply quoted in it has the parts of the channel URL and every
-  credential the sender sent or holds (an Elasticsearch channel's Basic
-  value, `user:password` pair and password) replaced by `[redacted]`, or
-  is withheld when that cannot be done safely. A webhook's failure never
-  quotes the reply, so its secret and signature cannot reach it. The `channel_failing` alert
+  channel and incident pages to anyone with `read`. An Elasticsearch or
+  Loki reply, or an SMTP server's reply quoted in an email failure, has the
+  parts of the channel URL and every form of the credential the sender
+  sent or holds replaced by `[redacted]`: an Elasticsearch channel's Basic
+  value and password; an email channel's password, its base64 (AUTH
+  LOGIN), the base64 of `\0user\0password` (AUTH PLAIN) and the base64 of
+  the user name. The user name itself is not hidden. The reply is withheld
+  instead when a cut echo of a credential remains, or when the password is
+  shorter than four characters, too short to replace without shredding
+  ordinary words. A webhook's failure never quotes the reply, so its
+  secret and signature cannot reach it; a syslog channel gets no reply. The `channel_failing` alert
   carries only a reason class (`HTTP 503`, `timeout`, `connection
   refused`, `TLS error`, `refused redirect`, `other`), never the receiver's
   text. Channel URLs are at most 2 048 characters on create and update.

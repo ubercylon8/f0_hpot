@@ -90,16 +90,34 @@ const MAX_SCRUB_URL_CHARS = 8192;
 const MAX_SCRUB_PARTS = 256;
 
 /**
+ * What a sender sent with its request or holds in its config, which a
+ * reply quoted in `last_error` must not show (see `scrubbedReply`).
+ */
+export interface SentCredentials {
+  /**
+   * Secret values, each in every form it was sent (a password, a Basic
+   * value, an AUTH argument). Replaced by `[redacted]` wherever echoed; a
+   * run of PARTIAL_ECHO_CHARS of one still found withholds the reply, and
+   * one shorter than MIN_SCRUB_CHARS withholds it outright, since replacing
+   * it would shred ordinary words and show which characters it is.
+   */
+  secrets?: readonly string[];
+  /**
+   * Values sent beside a secret that are not secret alone (an encoded user
+   * name): replaced where echoed whole, nothing more.
+   */
+  sent?: readonly string[];
+}
+
+/**
  * The first characters of a receiver's reply, for `last_error`, scrubbed of
- * the channel URL and of `credentials`: every credential the sender sent
- * with the request or holds in its config, in the form it was sent (a
- * Basic value, a `user:password` pair, a password), since a receiver may
- * echo the request's headers in its error page (see `scrubbedReply`).
+ * the channel URL and of `credentials`: a receiver may echo the request's
+ * headers in its error page (see `scrubbedReply`).
  */
 export async function quotedReply(
   res: Response,
   channelUrl: string,
-  credentials: readonly string[] = [],
+  credentials: SentCredentials = {},
 ): Promise<string> {
   let text: string;
   try {
@@ -186,47 +204,52 @@ function urlParts(url: string): { all: string[]; secret: string[] } {
   return { all: [...all], secret: [...secret] };
 }
 
-/** Each credential as sent and as a JSON string would hold it; none empty. */
-function credentialForms(credentials: readonly string[]): string[] {
+/** Each value as sent and as a JSON string would hold it; none empty. */
+function forms(values: readonly string[]): string[] {
   const out = new Set<string>();
-  for (const c of credentials) {
-    if (c.length === 0) continue;
-    out.add(c);
-    out.add(JSON.stringify(c).slice(1, -1));
+  for (const v of values) {
+    if (v.length === 0) continue;
+    out.add(v);
+    out.add(JSON.stringify(v).slice(1, -1));
   }
   return [...out];
 }
 
 /**
- * The first characters of `text` for `last_error`. Every credential in
- * `credentials` the text echoes (as sent or JSON-escaped, in any case,
- * whatever its length) is replaced by `[redacted]`, then every part of
- * `url` (raw or decoded, in any case) by `[url]`, both before the text is
- * cut; if a credential or a secret-bearing part of the URL, or a run of
- * PARTIAL_ECHO_CHARS of one, can still be found, the whole reply is
- * withheld instead. Never throws: any failure, and a URL past the caps,
- * withholds the reply.
+ * The first characters of `text` for `last_error`. Every secret and sent
+ * value in `credentials` the text echoes (as sent or JSON-escaped, in any
+ * case) is replaced by `[redacted]`, then every part of `url` (raw or
+ * decoded, in any case) by `[url]`, both before the text is cut. The whole
+ * reply is withheld instead when a secret is shorter than MIN_SCRUB_CHARS,
+ * or when a secret or a secret-bearing part of the URL, or a run of
+ * PARTIAL_ECHO_CHARS of one, can still be found. Never throws: any
+ * failure, and a URL past the caps, withholds the reply. `url` may be empty
+ * for a sender that has none.
  */
-export function scrubbedReply(text: string, url: string, credentials: readonly string[] = []): string {
+export function scrubbedReply(text: string, url: string, credentials: SentCredentials = {}): string {
   try {
-    return scrub(text, url, credentialForms(credentials));
+    return scrub(text, url, credentials);
   } catch {
     return REPLY_WITHHELD;
   }
 }
 
-function scrub(text: string, url: string, credentials: string[]): string {
+function scrub(text: string, url: string, credentials: SentCredentials): string {
   if (url.length > MAX_SCRUB_URL_CHARS) return REPLY_WITHHELD;
+  const rawSecrets = (credentials.secrets ?? []).filter((c) => c.length > 0);
+  if (rawSecrets.some((c) => c.length < MIN_SCRUB_CHARS)) return REPLY_WITHHELD;
+  const secrets = forms(rawSecrets);
+  const sent = forms((credentials.sent ?? []).filter((c) => c.length >= MIN_SCRUB_CHARS));
   const parts = urlParts(url);
   const all = parts.all;
-  const secret = [...parts.secret, ...credentials];
-  if (all.length + credentials.length > MAX_SCRUB_PARTS) return REPLY_WITHHELD;
+  const secret = [...parts.secret, ...secrets];
+  if (all.length + secrets.length + sent.length > MAX_SCRUB_PARTS) return REPLY_WITHHELD;
   const escape = (p: string) => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   // One small pattern per part, longest first, so a longer part is
   // replaced before a shorter part inside it; the credentials first, so a
   // URL part inside one cannot break it apart.
   let out = text;
-  for (const credential of [...credentials].sort((a, b) => b.length - a.length)) {
+  for (const credential of [...secrets, ...sent].sort((a, b) => b.length - a.length)) {
     out = out.replace(new RegExp(escape(credential), "gi"), "[redacted]");
   }
   for (const part of [...all].sort((a, b) => b.length - a.length)) {

@@ -7,7 +7,7 @@ import { createHmac, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import { createServer, type IncomingHttpHeaders, type Server } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
-import type { AddressInfo } from "node:net";
+import { createServer as createTcpServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
@@ -729,22 +729,68 @@ describe("credentials in a quoted reply", () => {
     }
   });
 
-  it("removes the password, the user:password pair and the Basic value before cutting the reply", () => {
+  it("removes the password and the Basic value before cutting the reply; the user name stays", () => {
     const pass = password();
     const f = forms("elastic", pass);
     const url = "https://es.example.com:9200";
-    // Each form is replaced, the longest first, wherever it stands.
-    expect(scrubbedReply(`a ${f.basic} b ${f.pair} c ${f.pass} d`, url, [f.basic, f.pair, f.pass])).toBe(
-      "a [redacted] b [redacted] c [redacted] d",
+    const secrets = { secrets: [f.basic, f.pass] };
+    // Each form is replaced, the longest first, wherever it stands; a
+    // user:password pair keeps the user name.
+    expect(scrubbedReply(`a ${f.basic} b ${f.pair} c ${f.pass} d`, url, secrets)).toBe(
+      "a [redacted] b elastic:[redacted] c [redacted] d",
     );
     // Removed before the 200 characters are cut, so a credential across the cut leaves nothing behind.
     const padded = `${"x".repeat(190)}${f.basic}`;
-    expect(scrubbedReply(padded, url, [f.basic])).toBe(`${"x".repeat(190)}[redacted]`);
-    // A cut echo of a credential withholds the reply.
-    expect(scrubbedReply(`auth ${f.basic.slice(0, 12)}…`, url, [f.basic])).toBe(REPLY_WITHHELD);
+    expect(scrubbedReply(padded, url, secrets)).toBe(`${"x".repeat(190)}[redacted]`);
+    // A cut echo of a secret withholds the reply.
+    expect(scrubbedReply(`auth ${f.basic.slice(0, 12)}…`, url, secrets)).toBe(REPLY_WITHHELD);
     // As an escaped JSON string, too.
     const quoted = 'p"w\\x-long-enough';
-    expect(scrubbedReply(`{"password":${JSON.stringify(quoted)}}`, url, [quoted])).toBe('{"password":"[redacted]"}');
+    expect(scrubbedReply(`{"password":${JSON.stringify(quoted)}}`, url, { secrets: [quoted] })).toBe('{"password":"[redacted]"}');
+    // A value sent beside a secret is replaced whole, and a part of it withholds nothing.
+    const user64 = Buffer.from("alerts-sender").toString("base64");
+    expect(scrubbedReply(`login ${user64} refused`, url, { sent: [user64] })).toBe("login [redacted] refused");
+    expect(scrubbedReply(`login ${user64.slice(0, 10)} refused`, url, { sent: [user64] })).toBe(
+      `login ${user64.slice(0, 10)} refused`,
+    );
+  });
+
+  it("a reply that names the user is quoted whole", async () => {
+    const user = "elastic-writer";
+    const reply = `action [indices:data/write/index] is unauthorized for user [${user}] with roles [viewer]`;
+    expect(scrubbedReply(reply, "https://es.example.com:9200", { secrets: [forms(user, password()).basic, password()] })).toBe(reply);
+    const echo = await receiver(() => ({ status: 403, body: reply }));
+    const s = await setup({ sealed: true });
+    try {
+      const id = await s.channel("elasticsearch", { url: echo.url, username: user, password: password() }, "es-403");
+      s.enqueue([id]);
+      await s.tickAfter(0);
+      const [attempt] = await s.deliveries(id);
+      expect(attempt?.lastError).toBe(`elasticsearch responded 403: ${reply}`);
+    } finally {
+      await s.app.close();
+    }
+  });
+
+  it("a credential shorter than four characters withholds the reply instead of being replaced", async () => {
+    const reply = "index_not_found_exception: no such index [f0_deception]";
+    for (const short of ["x", "pw", "abc"]) {
+      expect(scrubbedReply(reply, "https://es.example.com:9200", { secrets: [short] }), short).toBe(REPLY_WITHHELD);
+    }
+    expect(scrubbedReply(reply, "https://es.example.com:9200", { secrets: ["abcd"] })).toBe(reply);
+    const echo = await receiver(() => ({ status: 404, body: reply }));
+    const s = await setup({ sealed: true });
+    try {
+      const id = await s.channel("elasticsearch", { url: echo.url, username: "elastic", password: "x" }, "es-short");
+      s.enqueue([id]);
+      await s.tickAfter(0);
+      const [attempt] = await s.deliveries(id);
+      expect(attempt?.lastError).toBe("elasticsearch responded 404: reply withheld");
+      const row = s.db.select().from(alertChannels).where(eq(alertChannels.id, id)).get();
+      expect(row?.lastErrorClass).toBe("HTTP 404");
+    } finally {
+      await s.app.close();
+    }
   });
 
   it("a webhook's secret and signature never reach last_error, whatever the receiver echoes", async () => {
@@ -767,6 +813,80 @@ describe("credentials in a quoted reply", () => {
       await s.app.close();
     }
   });
+});
+
+describe("credentials in an SMTP server's reply", () => {
+  /**
+   * A loopback SMTP server offering one AUTH method, without STARTTLS, that
+   * refuses the login and quotes what the client sent, as some servers do.
+   */
+  async function echoingSmtp(method: "PLAIN" | "LOGIN") {
+    const server = createTcpServer((socket) => {
+      let buffer = "";
+      let login: string[] | null = null;
+      socket.write("220 smtp.example.com ESMTP\r\n");
+      socket.on("data", (chunk: Buffer) => {
+        buffer += chunk.toString("latin1");
+        let at: number;
+        while ((at = buffer.indexOf("\r\n")) !== -1) {
+          const line = buffer.slice(0, at);
+          buffer = buffer.slice(at + 2);
+          if (login !== null) {
+            login.push(line);
+            if (login.length === 1) socket.write("334 UGFzc3dvcmQ6\r\n");
+            else {
+              socket.write(`535 5.7.8 Authentication failed for ${login.join(" ")}\r\n`);
+              login = null;
+            }
+          } else if (/^(EHLO|HELO)/i.test(line)) {
+            socket.write(`250-smtp.example.com\r\n250 AUTH ${method}\r\n`);
+          } else if (/^AUTH PLAIN /i.test(line)) {
+            socket.write(`535 5.7.8 Authentication failed for ${line.slice(11)}\r\n`);
+          } else if (/^AUTH LOGIN/i.test(line)) {
+            login = [];
+            socket.write("334 VXNlcm5hbWU6\r\n");
+          } else if (/^QUIT/i.test(line)) {
+            socket.end("221 bye\r\n");
+          } else {
+            socket.write("502 not here\r\n");
+          }
+        }
+      });
+      socket.on("error", () => undefined);
+    });
+    servers.push(server as unknown as Server);
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    return (server.address() as AddressInfo).port;
+  }
+
+  for (const method of ["PLAIN", "LOGIN"] as const) {
+    it(`AUTH ${method}: no form of the password reaches last_error`, async () => {
+      const port = await echoingSmtp(method);
+      const s = await setup({ sealed: true });
+      try {
+        const user = "alerts-sender";
+        const pass = `pw-${randomBytes(12).toString("hex")}`;
+        const b64 = (v: string) => Buffer.from(v).toString("base64");
+        const forms = [pass, b64(pass), b64(`\0${user}\0${pass}`), b64(user)];
+        const id = await s.channel(
+          "email",
+          { smtp_host: "127.0.0.1", smtp_port: port, smtp_user: user, smtp_pass: pass, from: "f0@example.com", to: "soc@example.com" },
+          `mail-${method}`,
+        );
+        s.enqueue([id]);
+        await s.tickAfter(0);
+        const [attempt] = await s.deliveries(id);
+        const row = s.db.select().from(alertChannels).where(eq(alertChannels.id, id)).get();
+        // The refusal is quoted, its credential replaced.
+        expect(attempt?.lastError).toMatch(/^email delivery failed: .*535 5\.7\.8 Authentication failed for \[redacted\]/);
+        for (const text of [attempt?.lastError, row?.lastError]) {
+          for (const form of forms) expect(text ?? "", form).not.toContain(form);
+        }
+      } finally {
+        await s.app.close();
+      }
+    });
+  }
 });
 
 describe("unexpected failures", () => {

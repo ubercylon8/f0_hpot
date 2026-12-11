@@ -24,8 +24,11 @@ export const elasticsearchSender: AlertSender = {
     const pair = cfg.username && cfg.password ? `${cfg.username}:${cfg.password}` : undefined;
     const basic = pair !== undefined ? Buffer.from(pair).toString("base64") : undefined;
     const auth = basic !== undefined ? `Basic ${basic}` : undefined;
-    // What a reply quoted in last_error must not hold: the credential as sent and as stored.
-    const credentials = [basic, pair, cfg.password].filter((c): c is string => typeof c === "string");
+    // What a reply quoted in last_error must not hold: the Basic value and
+    // the password. The user name is not a secret: a reply may name it.
+    const credentials = {
+      secrets: [basic, cfg.password].filter((c): c is string => typeof c === "string"),
+    };
 
     const reporter = reportingAgent(alert);
     const body = rendering(() =>
