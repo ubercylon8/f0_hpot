@@ -47,6 +47,8 @@ function report(text) {
 }
 const refuse = (line, why) => report(`ignored ${JSON.stringify(line.slice(0, 300))}: ${why}`);
 
+// Looked up with Object.hasOwn only: `constructor`, `__proto__` and
+// `toString` are names every object answers to, and are not messages.
 const SHAPES = {
   pid: ["n"],
   group: ["n"],
@@ -65,8 +67,8 @@ function parse(line) {
     return { why: "not JSON" };
   }
   if (typeof msg !== "object" || msg === null || Array.isArray(msg)) return { why: "not an object" };
+  if (typeof msg.op !== "string" || !Object.hasOwn(SHAPES, msg.op)) return { why: "unknown op" };
   const fields = SHAPES[msg.op];
-  if (typeof msg.op !== "string" || !fields) return { why: "unknown op" };
   const keys = Object.keys(msg).sort();
   const expected = ["op", ...fields].sort();
   if (keys.length !== expected.length || keys.some((k, i) => k !== expected[i])) {
