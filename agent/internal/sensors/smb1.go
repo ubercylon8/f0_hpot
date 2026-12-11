@@ -33,18 +33,10 @@ func filetimeNow() []byte {
 	return out
 }
 
-// spnegoInitNTLM is a minimal SPNEGO NegTokenInit offering only NTLMSSP.
-func spnegoInitNTLM() []byte {
-	oid := []byte{0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x02, 0x0a} // NTLMSSP OID
-	mechTypes := append([]byte{0x30, byte(len(oid))}, oid...)
-	negTokenInit := append([]byte{0xa0, byte(len(mechTypes))}, mechTypes...)
-	return append([]byte{0x60, byte(len(negTokenInit))}, negTokenInit...)
-}
-
 // buildSMB1NegotiateResponse answers a core/NTLM negotiate with extended
 // security so clients send SPNEGO blobs we already understand.
 func buildSMB1NegotiateResponse(req []byte, id Identity) []byte {
-	blob := spnegoInitNTLM()
+	blob := spnegoServerInit()
 	dialectIdx := selectDialectIndex(req)
 
 	hdr := make([]byte, 32)
@@ -134,7 +126,8 @@ func buildSMB1SessionSetupReply(req []byte, status uint32, uid uint16, blob []by
 
 	// Session Setup AndX response: WordCount 4
 	//   AndXCommand(1) Reserved(1) AndXOffset(2) | Action(2) | SecBlobLen(2)
-	words := []byte{4, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, byte(len(blob)), 0x00}
+	words := []byte{4, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00}
+	words = binary.LittleEndian.AppendUint16(words, uint16(len(blob)))
 	// Data = blob + NativeOS + NativeLanMan (z-strings); ByteCount covers all
 	// Unicode z-strings: utf16le + double-null terminator
 	// Hardcoded Unix/Samba here contradicted the Windows version block the
@@ -245,9 +238,14 @@ func handleSMB1LegacySetup(t *smbTransport, buf []byte, challenge [8]byte, uid u
 		account = account[slash+1:]
 	}
 
-	line := fmt.Sprintf("%s::%s:%s:%s:%s",
-		account, domain, hexLower(challenge[:]),
-		hexLower(ansiPwd), hexLower(uniPwd))
+	// The ANSI and Unicode password fields carry the LM and NT responses.
+	line := HashcatLine(&ntlmAuth{
+		Username:     account,
+		Domain:       domain,
+		LmResponse:   ansiPwd,
+		NtlmResponse: uniPwd,
+		Challenge:    challenge,
+	})
 	log.Printf("[smb1] captured legacy credentials user=%q domain=%q from %s",
 		account, domain, remoteIP(t.conn))
 	report(Trigger{
@@ -316,13 +314,7 @@ func handleSMB1(t *smbTransport, firstMsg []byte, tokenID string, id Identity, r
 				return
 			}
 			serverChallenge = chal
-			// Wrap challenge in SPNEGO negTokenResp (accept-completed):
-			// a1 { 30 { a0 negState, a2 responseToken } }
-			respTok := append([]byte{0x04, byte(len(chalMsg))}, chalMsg...)
-			inner := append([]byte{0xa0, 0x03, 0x0a, 0x01, 0x00},
-				append([]byte{0xa2, byte(len(respTok))}, respTok...)...)
-			body := append([]byte{0x30, byte(len(inner))}, inner...)
-			resp := append([]byte{0xa1, byte(len(body))}, body...)
+			resp := spnegoChallenge(chalMsg)
 			uid += 0x10
 			if err := t.writeMsg(buildSMB1SessionSetupReply(buf, statusMoreProcessing, uid, resp, id)); err != nil {
 				return

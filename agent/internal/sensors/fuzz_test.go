@@ -74,26 +74,9 @@ func runToCompletion(t *testing.T, fn func()) {
 	}
 }
 
-// derTLV renders one DER element, with a long-form length when needed.
-func derTLV(tag byte, content []byte) []byte {
-	n := len(content)
-	var out []byte
-	switch {
-	case n < 0x80:
-		out = []byte{tag, byte(n)}
-	case n <= 0xff:
-		out = []byte{tag, 0x81, byte(n)}
-	default:
-		out = []byte{tag, 0x82, byte(n >> 8), byte(n)}
-	}
-	return append(out, content...)
-}
-
 // spnegoNegTokenInit wraps an NTLM token in a GSS-API SPNEGO NegTokenInit
 // (RFC 4178) offering NTLMSSP, as SMB and CredSSP clients send it.
 func spnegoNegTokenInit(tok []byte) []byte {
-	spnegoOID := []byte{0x06, 0x06, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x02}
-	ntlmOID := []byte{0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x02, 0x0a}
 	mechTypes := derTLV(0xa0, derTLV(0x30, ntlmOID))
 	mechToken := derTLV(0xa2, derTLV(0x04, tok))
 	init := derTLV(0xa0, derTLV(0x30, append(mechTypes, mechToken...)))
@@ -255,6 +238,38 @@ func FuzzNTLMParse(f *testing.F) {
 			}
 			if auth, err := ParseAuthenticate(msg); err == nil {
 				_ = HashcatLine(auth)
+			}
+		})
+	})
+}
+
+// FuzzDER walks derRead over its own rest until it refuses or the input is
+// spent; every read consumes at least the two header bytes.
+func FuzzDER(f *testing.F) {
+	f.Add(spnegoServerInit())
+	f.Add(spnegoChallenge(ntlmv2Authenticate()))
+	f.Add(spnegoNegTokenInit(ntlmNegotiateMessage()))
+	f.Add([]byte{0x30, 0x82, 0xff, 0xff})
+	f.Add([]byte{0x30, 0x81, 0x01, 0x00, 0x04, 0x00})
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		runToCompletion(t, func() {
+			rest := data
+			for steps := 1; ; steps++ {
+				if steps > len(data)+1 {
+					t.Fatalf("derRead ran %d times over %d bytes", steps, len(data))
+				}
+				_, content, next, ok := derRead(rest)
+				if !ok {
+					return
+				}
+				if len(content) > len(rest) || len(next) >= len(rest) {
+					t.Fatalf("derRead returned %d content and %d rest bytes from %d", len(content), len(next), len(rest))
+				}
+				if len(next) == 0 {
+					return
+				}
+				rest = next
 			}
 		})
 	})

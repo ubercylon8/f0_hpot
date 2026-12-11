@@ -1,6 +1,7 @@
 package sensors
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/binary"
 	"fmt"
@@ -32,17 +33,30 @@ const (
 	ntlmNegotiateSeal       = 0x00000020
 	ntlmNegotiateNTLM       = 0x00000200
 	ntlmNegotiateAlwaysSign = 0x00008000
+	// One target type is set, naming what TargetName holds.
+	ntlmTargetTypeDomain          = 0x00010000
+	ntlmTargetTypeServer          = 0x00020000
+	ntlmNegotiateExtendedSecurity = 0x00080000
+	ntlmNegotiateTargetInfo       = 0x00800000
 	// ntlmNegotiateVersion is the only flag a persona controls; it is set
 	// with the VERSION structure and cleared without it. Real Samba sends
 	// neither.
 	ntlmNegotiateVersion = 0x02000000
+	ntlmNegotiate128     = 0x20000000
 	ntlmNegotiateKeyExch = 0x40000000
+	ntlmNegotiate56      = 0x80000000
 )
 
-// ntlmChallengeFlags we advertise on the challenge. Deliberately NOT
-// advertising key exchange or strong crypto (sign/seal) so clients fall
-// back to crackable NTLMv1/v2 responses over our challenge.
-const ntlmChallengeFlags = ntlmNegotiateUnicode | ntlmNegotiateNTLM | ntlmNegotiateAlwaysSign
+// ntlmChallengeFlags we advertise on the challenge, the set capture servers
+// of the Responder kind send. It holds the ones current clients insist on:
+// a client ignores TargetInfo unless TARGET_INFO is set, and Samba then
+// refuses to compute NTLMv2; Samba requires EXTENDED_SESSIONSECURITY with
+// NTLMv2; Windows requires 128-bit by default. Deliberately NOT advertising key
+// exchange, sign or seal: the responses stay crackable NTLMv1/v2 over our
+// challenge, and nothing HashcatLine reads changes.
+const ntlmChallengeFlags = ntlmNegotiateUnicode | ntlmRequestTarget | ntlmNegotiateNTLM |
+	ntlmNegotiateAlwaysSign | ntlmNegotiateExtendedSecurity | ntlmNegotiateTargetInfo |
+	ntlmNegotiate128 | ntlmNegotiate56
 
 // findNTLMBlob locates the NTLMSSP signature inside a security blob,
 // which may be raw or SPNEGO-wrapped.
@@ -54,13 +68,10 @@ func findNTLMBlob(blob []byte) []byte {
 	return blob[idx:]
 }
 
+// indexOf compares the whole needle, whatever its length. It compared
+// eight bytes, so the six-byte "mstsha" never matched.
 func indexOf(haystack, needle []byte) int {
-	for i := 0; i+8 <= len(haystack); i++ {
-		if haystack[i] == needle[0] && string(haystack[i:i+8]) == string(needle) {
-			return i
-		}
-	}
-	return -1
+	return bytes.Index(haystack, needle)
 }
 
 type ntlmAuth struct {
@@ -211,15 +222,23 @@ func buildTargetInfo(id Identity) []byte {
 const ntlmChallengeFixedLen = 48
 
 // BuildChallenge constructs an NTLM CHALLENGE (type 2) message with a
-// fresh random server challenge, naming the identity's NetBIOS domain.
+// fresh random server challenge. A standalone server (NetBIOS domain
+// WORKGROUP) names itself as the target, a domain member its domain.
 func BuildChallenge(id Identity) (msg []byte, challenge [8]byte, err error) {
 	if _, err := rand.Read(challenge[:]); err != nil {
 		return nil, challenge, err
 	}
-	target := utf16Encode(id.NBDomain)
+	flags := uint32(ntlmChallengeFlags)
+	var target []byte
+	if id.NBDomain == "WORKGROUP" {
+		flags |= ntlmTargetTypeServer
+		target = utf16Encode(id.NBComputer)
+	} else {
+		flags |= ntlmTargetTypeDomain
+		target = utf16Encode(id.NBDomain)
+	}
 	ti := buildTargetInfo(id)
 
-	flags := uint32(ntlmChallengeFlags)
 	var version []byte
 	if id.Persona.HasVersion {
 		flags |= ntlmNegotiateVersion
@@ -271,20 +290,19 @@ func le32(dst []byte, v int) []byte {
 	return append(dst, byte(v), byte(v>>8), byte(v>>16), byte(v>>24))
 }
 
-// HashcatLine renders the captured material in hashcat NTLMv2 format
-// (mode 5600): user::domain:challenge:NTproofstr:blob — or NTLMv1
-// (mode 5500) style when the response is 24 bytes.
+// HashcatLine renders the captured material in hashcat's NetNTLMv2 format
+// (mode 5600): user::domain:challenge:NTProofStr:rest of the NT response,
+// or its NetNTLMv1 format (mode 5500) when the NT response is 24 bytes:
+// user::domain:LM response:NT response:challenge. The user field is the
+// bare name: hashcat keys NTLMv2 on UPPER(user) + domain, so a
+// "DOMAIN\user" there never cracks.
 func HashcatLine(auth *ntlmAuth) string {
 	user := auth.Username
-	if auth.Domain != "" {
-		user = auth.Domain + "\\" + auth.Username
-	}
 	chal := hexLower(auth.Challenge[:])
 	if len(auth.NtlmResponse) == 24 {
-		// NTLMv1: user::domain:challenge:lm:ntlm
 		return fmt.Sprintf("%s::%s:%s:%s:%s",
-			user, auth.Domain, chal,
-			hexLower(auth.LmResponse), hexLower(auth.NtlmResponse))
+			user, auth.Domain,
+			hexLower(auth.LmResponse), hexLower(auth.NtlmResponse), chal)
 	}
 	if len(auth.NtlmResponse) >= 16 {
 		return fmt.Sprintf("%s::%s:%s:%s:%s",
