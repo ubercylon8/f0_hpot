@@ -382,7 +382,7 @@ func (e *shellEnv) uname(args []string, x *shellIO) int {
 		flag  byte
 		value string
 	}{
-		{'s', "Linux"}, {'n', e.Host}, {'r', shellKernel}, {'v', shellBuild},
+		{'s', "Linux"}, {'n', e.Host}, {'r', e.kernel().release}, {'v', e.kernel().build},
 		{'m', shellArch}, {'p', shellArch}, {'i', shellArch}, {'o', "GNU/Linux"},
 	}
 	want := map[byte]bool{}
@@ -668,14 +668,18 @@ func shellColumns(names []string, width int) []string {
 // cat prints its files, or its input when it has none (or "-"). The first
 // configured file it prints is reported with the command.
 func (e *shellEnv) cat(args []string, x *shellIO) int {
-	status, any := 0, false
+	status, any, stdinRead := 0, false, false
 	for _, a := range args {
 		if strings.HasPrefix(a, "-") && len(a) > 1 {
 			continue
 		}
 		any = true
 		if a == "-" {
-			_, _ = x.out.Write(x.stdin)
+			// The input is read once: a second "-" finds its end.
+			if !stdinRead {
+				_, _ = x.out.Write(x.stdin)
+				stdinRead = true
+			}
 			continue
 		}
 		p := e.resolve(a)
@@ -1077,7 +1081,7 @@ func (e *shellEnv) askSudo(in shellLineSource, x *shellIO, prompt string, piped 
 			return 1
 		}
 		e.reportPassword(x, pw)
-		shellWait(shellSudoDelay)
+		e.wait(shellSudoDelay)
 		if try < shellMaxSudoTries-1 {
 			fmt.Fprint(w, "Sorry, try again.\n")
 		}
@@ -1091,6 +1095,5 @@ func (e *shellEnv) askSudo(in shellLineSource, x *shellIO, prompt string, piped 
 func (e *shellEnv) reportPassword(x *shellIO, pw string) {
 	x.emit(shellEvent{Event: "sudo_password", Detail: map[string]interface{}{
 		"password": truncateUTF8(pw, shellMaxPassword),
-		"command":  e.command,
-	}})
+	}, raw: e.command})
 }

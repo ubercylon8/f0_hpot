@@ -4,6 +4,7 @@
 package sensors
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
@@ -13,6 +14,8 @@ import (
 	"io"
 	"log"
 	"regexp"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -49,6 +52,25 @@ const (
 // pam_unix does. Tests shorten it.
 var shellSudoDelay = 2 * time.Second
 
+// shellDelayBudget is how long one session's commands may pause in all
+// (sudo, the network tools, sleep): past it every pause is none, so a
+// script of many pauses cannot hold its handler. Tests shorten it.
+var shellDelayBudget = 30 * time.Second
+
+const (
+	// shellMaxScript and shellMaxScriptLines bound an exec request's
+	// script before it is split: its bytes, then its lines.
+	shellMaxScript      = 64 << 10
+	shellMaxScriptLines = 256
+	// shellMaxSecrets is how many captured passwords a session masks.
+	shellMaxSecrets = 32
+	// shellMinSecret is the shortest captured password masked in the
+	// commands reported: a shorter one would mask ordinary text.
+	shellMinSecret = 4
+	// shellMask replaces a captured password in a reported command.
+	shellMask = "********"
+)
+
 // shellEnv is one session as the shell sees it.
 type shellEnv struct {
 	User, Host, Home, Cwd, Term, RemoteIP string
@@ -70,11 +92,16 @@ type shellEnv struct {
 	// zero: the last of the logins the seed places (lastLogin).
 	LastLogin time.Time
 	LastFrom  string
+	// LastEnd is when the previous login ended; zero: it has not.
+	LastEnd time.Time
 	// PIDs hands out the sensor's process ids; nil: the session's own.
 	PIDs *shellPIDs
 	// Stderr is where an exec, or a shell without a PTY, writes its
 	// errors; nil: with the output. With a PTY both are the terminal.
 	Stderr io.Writer
+	// Ctx ends with the session: every pause returns, and no further
+	// command runs. nil: it does not end.
+	Ctx context.Context
 
 	started     time.Time // the session's start
 	command     string    // the command being run, as reported
@@ -99,7 +126,13 @@ type shellEnv struct {
 	exitStatus  int
 	read        DecoyFile // the configured file cat read, if hasRead
 	hasRead     bool
-	depth       int // the groups the command being run is in
+	depth       int                // the groups the command being run is in
+	delayLeft   time.Duration      // what the session may still pause (shellDelayBudget)
+	sess        *shellSession      // the session running: substitutions and bash -c run through it
+	nest        int                // 1 inside a substitution or bash -c
+	nestName    string             // the child shell's name: bash, sh or dash
+	discard     bool               // an expansion failed: the rest of the line is dropped
+	heredocs    []shellHeredocBody // the bodies of the line's here-documents, not yet read
 }
 
 // shellPipeProc is a command of the pipeline being run, as ps shows it.
@@ -302,6 +335,10 @@ func (e *shellEnv) prompt() string {
 // from a pipe.
 func (e *shellEnv) errPrefix() string {
 	switch {
+	case e.nest > 0 && (e.nestName == "sh" || e.nestName == "dash"):
+		return e.nestName + ": 1: "
+	case e.nest > 0:
+		return "bash: line 1: "
 	case e.Exec:
 		return fmt.Sprintf("bash: line %d: ", e.line)
 	case !e.PTY:
@@ -315,6 +352,9 @@ func (e *shellEnv) errPrefix() string {
 type shellEvent struct {
 	Event  string
 	Detail map[string]interface{}
+	// raw is the command as typed: Detail's command is made from it,
+	// masked and cut, when the event is reported.
+	raw string
 }
 
 // shellBudget is what a session may still write, its output and its
@@ -374,7 +414,12 @@ type shellSession struct {
 	reported    int
 	cutCommands bool
 	sudoReports int
-	pending     *shellEvent // the command being run, until it is reported
+	pending     *shellEvent  // the command being run, until it is reported
+	queue       []shellEvent // the line's reports, sent when it ends
+	secrets     []string     // the passwords captured, masked in the commands reported
+	// more reads the next line of a here-document: the script's, or the
+	// input's after a "> " prompt.
+	more func(prompt string) (string, error)
 }
 
 // runShellIO runs a session. A non-empty script is an exec request: its
@@ -390,6 +435,7 @@ func runShellIO(env *shellEnv, script string, in io.Reader, out io.Writer, emit 
 		env.Now = time.Now
 	}
 	env.started = env.Now().UTC()
+	env.delayLeft = shellDelayBudget
 	if env.Session == "" {
 		var b [4]byte
 		_, _ = rand.Read(b[:])
@@ -400,6 +446,7 @@ func runShellIO(env *shellEnv, script string, in io.Reader, out io.Writer, emit 
 	}
 	budget := &shellBudget{left: shellMaxOutput}
 	s := &shellSession{env: env, out: &shellOutput{w: out, pty: env.PTY, budget: budget}, emit: emit}
+	env.sess = s
 	s.errw = s.out
 	if env.Stderr != nil && !env.PTY {
 		s.errw = &shellOutput{w: env.Stderr, budget: budget}
@@ -410,15 +457,28 @@ func runShellIO(env *shellEnv, script string, in io.Reader, out io.Writer, emit 
 	if script != "" {
 		env.Exec = true
 		env.script = reportText(script, shellMaxLine)
+		lines := strings.SplitN(truncateUTF8(script, shellMaxScript), "\n", shellMaxScriptLines+1)
+		if len(lines) > shellMaxScriptLines {
+			lines = lines[:shellMaxScriptLines]
+		}
 		commands := 0
-		for _, line := range strings.Split(script, "\n") {
+		for _, line := range lines {
 			if commands += len(splitCommands(truncateUTF8(line, shellMaxLine))); commands > 1 {
 				env.execMany = true
 				break
 			}
 		}
-		for i, line := range strings.Split(script, "\n") {
-			env.line = i + 1
+		next := 0
+		s.more = func(string) (string, error) {
+			if next >= len(lines) {
+				return "", io.EOF
+			}
+			next++
+			env.line = next
+			return lines[next-1], nil
+		}
+		for next < len(lines) && !env.gone() {
+			line, _ := s.more("")
 			st, ran, end := s.runLine(line)
 			if ran {
 				status = st
@@ -433,7 +493,17 @@ func runShellIO(env *shellEnv, script string, in io.Reader, out io.Writer, emit 
 	if env.PTY {
 		at, from := env.lastLogin()
 		fmt.Fprintf(s.out, "Welcome to %s (GNU/Linux %s %s)\n\n%s\nLast login: %s from %s\n",
-			shellDistro, shellKernel, shellArch, env.motd(), at.UTC().Format("Mon Jan _2 15:04:05 2006"), from)
+			env.kernel().distro(), env.kernel().release, shellArch, env.motd(), at.UTC().Format("Mon Jan _2 15:04:05 2006"), from)
+	}
+	s.more = func(prompt string) (string, error) {
+		if !env.PTY {
+			prompt = ""
+		}
+		line, err := s.in.ReadLine(prompt, false)
+		if err == nil {
+			env.line++
+		}
+		return line, err
 	}
 	for {
 		prompt := ""
@@ -443,6 +513,9 @@ func runShellIO(env *shellEnv, script string, in io.Reader, out io.Writer, emit 
 		line, err := s.in.ReadLine(prompt, false)
 		if s.cut() {
 			return 1
+		}
+		if env.gone() {
+			return 0
 		}
 		if errors.Is(err, errShellInterrupt) {
 			env.status = 130
@@ -473,9 +546,12 @@ func (s *shellSession) cut() bool {
 
 // runLine runs the commands of one line and answers the status of the
 // last, whether one ran, and whether the session ends. Each command is
-// reported, run or not (a command after && or || may not run).
+// reported, run or not (a command after && or || may not run); the line's
+// reports are sent when it ends, with every password captured so far
+// masked in their commands.
 func (s *shellSession) runLine(line string) (status int, ran, end bool) {
 	e := s.env
+	defer s.flushLine()
 	line = truncateUTF8(line, shellMaxLine)
 	if strings.TrimSpace(line) != "" {
 		e.History = append(e.History, line)
@@ -485,15 +561,23 @@ func (s *shellSession) runLine(line string) (status int, ran, end bool) {
 		}
 	}
 	status = e.status
+	if !s.readHeredocs(line) {
+		e.status = 130
+		return 130, false, false
+	}
+	e.discard = false
 	for _, item := range splitCommandList(line) {
+		if e.gone() || e.discard {
+			return status, ran, true
+		}
 		s.seq++
 		ev := s.event("command", map[string]interface{}{
-			"command": reportText(shellMaskPasswords(item.text), shellMaxLine),
-			"seq":     s.seq,
-			"pty":     e.PTY,
+			"seq": s.seq,
+			"pty": e.PTY,
 		})
+		ev.raw = item.text
 		s.pending = &ev
-		e.command = ev.Detail["command"].(string)
+		e.command = item.text
 		if !(item.op == "&&" && status != 0 || item.op == "||" && status == 0) {
 			e.hasRead = false
 			status = s.runPipeline(item.text, nil, false, s.out, s.errw)
@@ -534,8 +618,14 @@ func (s *shellSession) flush() {
 
 // report reports a command or a sudo password, the command being run
 // first: at most shellMaxCommands of them, then one session_truncated.
+// They are queued until the line ends (flushLine).
 func (s *shellSession) report(ev shellEvent) {
 	if ev.Event == "sudo_password" {
+		if pw, _ := ev.Detail["password"].(string); len(pw) >= shellMinSecret && len(s.secrets) < shellMaxSecrets && !slices.Contains(s.secrets, pw) {
+			s.secrets = append(s.secrets, pw)
+			// Longest first: a password that holds another is masked whole.
+			sort.SliceStable(s.secrets, func(i, j int) bool { return len(s.secrets[i]) > len(s.secrets[j]) })
+		}
 		s.flush()
 		if s.sudoReports >= shellMaxSudoReports {
 			return
@@ -547,14 +637,165 @@ func (s *shellSession) report(ev shellEvent) {
 	}
 	if s.reported < shellMaxCommands {
 		s.reported++
-		s.emit(ev)
+		s.queue = append(s.queue, ev)
 		return
 	}
 	if !s.cutCommands {
 		s.cutCommands = true
-		s.emit(s.event("session_truncated", map[string]interface{}{"reason": "commands"}))
+		s.queue = append(s.queue, s.event("session_truncated", map[string]interface{}{"reason": "commands"}))
 	}
 }
+
+// flushLine sends the line's reports, each command with every password
+// captured in the session masked, then cut to shellMaxLine bytes.
+func (s *shellSession) flushLine() {
+	s.flush()
+	for _, ev := range s.queue {
+		if ev.raw != "" || ev.Event == "command" {
+			ev.Detail["command"] = reportText(s.mask(ev.raw), shellMaxLine)
+		}
+		s.emit(ev)
+	}
+	s.queue = s.queue[:0]
+}
+
+// mask is text with each password captured in the session replaced.
+func (s *shellSession) mask(text string) string {
+	for _, pw := range s.secrets {
+		text = strings.ReplaceAll(text, pw, shellMask)
+	}
+	return text
+}
+
+// shellHeredoc is a here-document a line opens: its delimiter, and
+// whether leading tabs are stripped (<<-).
+type shellHeredoc struct {
+	delim string
+	strip bool
+}
+
+// shellHeredocBody is a here-document's body, read after its line.
+type shellHeredocBody struct {
+	delim, body string
+}
+
+// shellMaxHeredocs bounds the here-documents of one line.
+const shellMaxHeredocs = 8
+
+// shellHeredocs answers the here-documents line opens (<<word, <<-word;
+// not <<<), in order: outside quotes and comments.
+func shellHeredocs(line string) []shellHeredoc {
+	var out []shellHeredoc
+	var quote byte
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		switch {
+		case quote != 0:
+			if c == '\\' && quote == '"' {
+				i++
+			} else if c == quote {
+				quote = 0
+			}
+		case c == '\\':
+			i++
+		case c == '\'' || c == '"' || c == '`':
+			quote = c
+		case c == '#' && shellWordStart(line, i):
+			return out
+		case c == '<' && strings.HasPrefix(line[i:], "<<<"):
+			i += 2
+		case c == '<' && strings.HasPrefix(line[i:], "<<"):
+			j := i + 2
+			strip := j < len(line) && line[j] == '-'
+			if strip {
+				j++
+			}
+			for j < len(line) && (line[j] == ' ' || line[j] == '\t') {
+				j++
+			}
+			k := j
+			for k < len(line) && strings.IndexByte(" \t;&|<>()", line[k]) < 0 {
+				k++
+			}
+			word := strings.NewReplacer("'", "", `"`, "", `\`, "").Replace(line[j:k])
+			if word != "" && len(out) < shellMaxHeredocs {
+				out = append(out, shellHeredoc{word, strip})
+			}
+			i = k - 1
+		}
+	}
+	return out
+}
+
+// readHeredocs reads the bodies of the here-documents line opens, as bash
+// does before it runs the line: from the script's next lines, or after a
+// "> " prompt. A body keeps at most shellMaxPipe bytes. It answers false
+// when the reading was interrupted (Ctrl-C): the line does not run.
+func (s *shellSession) readHeredocs(line string) bool {
+	e := s.env
+	e.heredocs = e.heredocs[:0]
+	for _, d := range shellHeredocs(line) {
+		var body strings.Builder
+		for {
+			l, err := s.more("> ")
+			if errors.Is(err, errShellInterrupt) {
+				return false
+			}
+			if err != nil {
+				fmt.Fprintf(s.errw, "%swarning: here-document at line %d delimited by end-of-file (wanted `%s')\n", e.errPrefix(), e.line, d.delim)
+				break
+			}
+			l = truncateUTF8(l, shellMaxLine)
+			if d.strip {
+				l = strings.TrimLeft(l, "\t")
+			}
+			if l == d.delim {
+				break
+			}
+			if body.Len()+len(l)+1 <= shellMaxPipe {
+				body.WriteString(l)
+				body.WriteByte('\n')
+			}
+		}
+		e.heredocs = append(e.heredocs, shellHeredocBody{d.delim, body.String()})
+	}
+	return true
+}
+
+// heredoc answers the body of the line's first unread here-document with
+// delimiter delim (empty when there is none), and marks it read.
+func (e *shellEnv) heredoc(delim string) string {
+	for i, h := range e.heredocs {
+		if h.delim == delim {
+			e.heredocs = append(e.heredocs[:i:i], e.heredocs[i+1:]...)
+			return h.body
+		}
+	}
+	return ""
+}
+
+// wait pauses as a command would, for at most what is left of the
+// session's delay budget, and returns at once when the session ends.
+func (e *shellEnv) wait(d time.Duration) {
+	if d <= 0 || e.delayLeft <= 0 || e.gone() {
+		return
+	}
+	d = min(d, e.delayLeft)
+	e.delayLeft -= d
+	t := time.NewTimer(d)
+	defer t.Stop()
+	if e.Ctx == nil {
+		<-t.C
+		return
+	}
+	select {
+	case <-t.C:
+	case <-e.Ctx.Done():
+	}
+}
+
+// gone reports whether the session has ended (its client went away).
+func (e *shellEnv) gone() bool { return e.Ctx != nil && e.Ctx.Err() != nil }
 
 // shellInputTap sees a session's input on its way to the shell; Task 11
 // records through it.
@@ -570,6 +811,7 @@ func runShell(s glssh.Session, cfg sshConfig, report Reporter) {
 	env.RemotePort = addrPort(s.RemoteAddr())
 	env.LocalPort = cfg.LocalPort
 	env.Stderr = s.Stderr()
+	env.Ctx = s.Context()
 	pty, _, isPty := s.Pty()
 	env.PTY = isPty
 	if isPty {
@@ -580,7 +822,10 @@ func runShell(s glssh.Session, cfg sshConfig, report Reporter) {
 	env.Exec = script != ""
 	env.PIDs = cfg.PIDs
 	if isPty && cfg.Logins != nil {
-		env.LastLogin, env.LastFrom = cfg.Logins.swap(env.User, env.Now().UTC(), shellLastFrom(env.Seed, env.RemoteIP))
+		at := env.Now().UTC()
+		prev := cfg.Logins.record(env.User, at, shellLastFrom(env.Seed, env.RemoteIP))
+		env.LastLogin, env.LastFrom, env.LastEnd = prev.at, prev.from, prev.end
+		defer cfg.Logins.end(env.User, at, time.Now().UTC)
 	}
 	login := reportName(s.User())
 	status := runShellIO(env, script, shellInputTap(s), s, func(ev shellEvent) {
@@ -620,8 +865,8 @@ type shellLogins struct {
 }
 
 type shellLogin struct {
-	at   time.Time
-	from string
+	at, end time.Time
+	from    string
 }
 
 const shellMaxLogins = 64
@@ -631,43 +876,99 @@ func newShellLogins() *shellLogins { return &shellLogins{last: map[string]shellL
 // swap records a login of user at from (an address shellLastFrom made), and
 // answers the one before it (zero when there was none).
 func (l *shellLogins) swap(user string, at time.Time, from string) (time.Time, string) {
+	prev := l.record(user, at, from)
+	return prev.at, prev.from
+}
+
+// record is swap, answering the previous login whole.
+func (l *shellLogins) record(user string, at time.Time, from string) shellLogin {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	prev, seen := l.last[user]
 	if seen || len(l.last) < shellMaxLogins {
 		l.last[user] = shellLogin{at: at, from: from}
 	}
-	return prev.at, prev.from
+	return prev
+}
+
+// end records when user's login made at ended, unless a later one has
+// taken its place.
+func (l *shellLogins) end(user string, at time.Time, now func() time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if rec, ok := l.last[user]; ok && rec.at.Equal(at) {
+		rec.end = now()
+		l.last[user] = rec
+	}
 }
 
 // shellPIDs hands out a sensor's process ids. Each is above the last one
 // given and above what the host's own activity since boot would have
 // reached by now, so ids rise between logins as on a real host and none
-// repeats within a run.
+// repeats within a run. With a key store they also go on rising across a
+// restart: ids are reserved there in blocks of shellPIDBlock, one write
+// per block, and a restart starts above the block last reserved for the
+// same boot.
 type shellPIDs struct {
-	mu   sync.Mutex
-	boot time.Time
-	last int
+	mu       sync.Mutex
+	boot     time.Time
+	last     int
+	ks       KeyStore // nil: none, ids start again at a restart
+	name     string   // the reservation's name in ks
+	reserved int      // ids up to this are reserved in ks for boot
 }
 
 // shellPIDMax is the kernel's pid_max on a 64-bit Ubuntu.
 const shellPIDMax = 4194304
 
+// shellPIDBlock is how many ids one write to the key store reserves.
+const shellPIDBlock = 4096
+
 func newShellPIDs() *shellPIDs { return &shellPIDs{} }
+
+// newStoredPIDs keeps its reservations in ks under name.
+func newStoredPIDs(ks KeyStore, name string) *shellPIDs {
+	return &shellPIDs{ks: ks, name: name}
+}
 
 // take answers the next id for e, gap ids after the last one.
 func (p *shellPIDs) take(e *shellEnv, gap int) int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if boot := e.boot(); !boot.Equal(p.boot) {
-		p.boot, p.last = boot, 0
+		p.boot, p.last, p.reserved = boot, 0, 0
+		p.last = p.stored()
 	}
 	p.last = max(p.last, e.pidFloor())
 	p.last += max(gap, 1)
 	if p.last > shellPIDMax {
 		p.last = 300 + gap // the kernel starts over above its own
+		p.reserved = 0
+	}
+	if p.ks != nil && p.last >= p.reserved {
+		p.reserved = p.last + shellPIDBlock
+		// A failed write costs only the continuity across a restart.
+		_ = p.ks.Replace(p.name, []byte(fmt.Sprintf("%d %d", p.boot.Unix(), p.reserved)))
 	}
 	return p.last
+}
+
+// stored is the top of the block reserved in the key store for the boot,
+// or 0: ids handed out before a restart are below it.
+func (p *shellPIDs) stored() int {
+	if p.ks == nil {
+		return 0
+	}
+	raw, _, err := p.ks.LoadOrCreate(p.name, func() ([]byte, error) { return []byte("0 0"), nil })
+	if err != nil {
+		return 0
+	}
+	var boot int64
+	var top int
+	if n, _ := fmt.Sscanf(string(raw), "%d %d", &boot, &top); n != 2 || boot != p.boot.Unix() || top < 0 || top > shellPIDMax {
+		return 0
+	}
+	return top
 }
 
 // startProcesses gives the session its processes: sshd's privileged

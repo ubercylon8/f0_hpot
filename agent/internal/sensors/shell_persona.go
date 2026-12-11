@@ -20,10 +20,8 @@ import (
 
 // The persona the shell answers as. Ubuntu 24.04 ships OpenSSH 9.6, the
 // default banner's version.
+// The kernel and point release vary between honeypots (shellKernels).
 const (
-	shellDistro  = "Ubuntu 24.04.1 LTS"
-	shellKernel  = "6.8.0-45-generic"
-	shellBuild   = "#45-Ubuntu SMP PREEMPT_DYNAMIC Fri Aug 30 12:02:04 UTC 2024"
 	shellArch    = "x86_64"
 	shellPath    = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin"
 	shellDefHost = "ubuntu"
@@ -107,7 +105,67 @@ func (e *shellEnv) hostAddr() string {
 	return fmt.Sprintf("10.%d.%d.%d", e.seedN("admin-net-a", 256), e.seedN("admin-net-b", 256), 2+e.seedN("host-addr", 250))
 }
 
-// shellOSRelease is /etc/os-release, base-files 13ubuntu10.1's.
+// shellKernel is a kernel an Ubuntu 24.04 server boots, and the point
+// release its base-files says it is.
+type shellKernel struct {
+	point   string // "24.04.1"
+	release string // uname -r
+	build   string // uname -v
+	host    string // the buildd that built it, as /proc/version says
+	gcc     string // the compiler's Ubuntu version
+}
+
+// shellKernels are noble's generic kernels, from the 24.04.1 point release
+// on: the default banner's OpenSSH 9.6p1 is noble's, so the persona is
+// 24.04 throughout. One is chosen per honeypot (kernelFor).
+var shellKernels = []shellKernel{
+	{"24.04.1", "6.8.0-45-generic", "#45-Ubuntu SMP PREEMPT_DYNAMIC Fri Aug 30 12:02:04 UTC 2024", "lcy02-amd64-115", "13.2.0-23ubuntu4) 13.2.0"},
+	{"24.04.1", "6.8.0-48-generic", "#48-Ubuntu SMP PREEMPT_DYNAMIC Fri Sep 27 14:04:52 UTC 2024", "lcy02-amd64-040", "13.2.0-23ubuntu4) 13.2.0"},
+	{"24.04.1", "6.8.0-49-generic", "#49-Ubuntu SMP PREEMPT_DYNAMIC Mon Nov  4 02:06:24 UTC 2024", "lcy02-amd64-103", "13.2.0-23ubuntu4) 13.2.0"},
+	{"24.04.1", "6.8.0-51-generic", "#52-Ubuntu SMP PREEMPT_DYNAMIC Thu Dec  5 13:09:44 UTC 2024", "lcy02-amd64-099", "13.3.0-6ubuntu2~24.04) 13.3.0"},
+	{"24.04.1", "6.8.0-52-generic", "#53-Ubuntu SMP PREEMPT_DYNAMIC Sat Jan 11 00:06:25 UTC 2025", "lcy02-amd64-046", "13.3.0-6ubuntu2~24.04) 13.3.0"},
+	{"24.04.2", "6.8.0-55-generic", "#57-Ubuntu SMP PREEMPT_DYNAMIC Wed Feb 12 23:42:21 UTC 2025", "lcy02-amd64-112", "13.3.0-6ubuntu2~24.04) 13.3.0"},
+	{"24.04.2", "6.8.0-57-generic", "#59-Ubuntu SMP PREEMPT_DYNAMIC Sat Mar 15 17:40:59 UTC 2025", "lcy02-amd64-108", "13.3.0-6ubuntu2~24.04) 13.3.0"},
+	{"24.04.2", "6.8.0-60-generic", "#63-Ubuntu SMP PREEMPT_DYNAMIC Tue Apr 15 19:04:15 UTC 2025", "lcy02-amd64-098", "13.3.0-6ubuntu2~24.04) 13.3.0"},
+}
+
+// built is when the kernel was built, from uname -v.
+func (k shellKernel) built() time.Time {
+	i := strings.Index(k.build, "DYNAMIC ")
+	t, _ := time.Parse("Mon Jan _2 15:04:05 MST 2006", k.build[i+len("DYNAMIC "):])
+	return t
+}
+
+// distro is the release's name as the banner and /etc/issue give it.
+func (k shellKernel) distro() string { return "Ubuntu " + k.point + " LTS" }
+
+// kernelFor is the kernel a honeypot with seed boots: the seed's choice of
+// shellKernels, or, if that was built after boot, the newest one built
+// before it (the oldest if none was).
+func kernelFor(seed [32]byte, boot time.Time) shellKernel {
+	e := shellEnv{Seed: seed}
+	k := shellKernels[e.seedN("kernel", len(shellKernels))]
+	if !k.built().After(boot) {
+		return k
+	}
+	k = shellKernels[0]
+	for _, c := range shellKernels {
+		if !c.built().After(boot) {
+			k = c
+		}
+	}
+	return k
+}
+
+// kernel is the kernel the persona booted.
+func (e *shellEnv) kernel() shellKernel { return kernelFor(e.Seed, e.boot()) }
+
+// osRelease is /etc/os-release, base-files 13ubuntu10's.
+func (e *shellEnv) osRelease() string {
+	return strings.ReplaceAll(shellOSRelease, "24.04.1", e.kernel().point)
+}
+
+// shellOSRelease is /etc/os-release for 24.04.1 (osRelease).
 const shellOSRelease = `PRETTY_NAME="Ubuntu 24.04.1 LTS"
 NAME="Ubuntu"
 VERSION_ID="24.04"
@@ -194,7 +252,7 @@ var shellCommandDir = map[string]string{
 	"df": "/usr/bin", "nproc": "/usr/bin", "passwd": "/usr/bin", "su": "/usr/bin", "base64": "/usr/bin", "xargs": "/usr/bin",
 	"which": "/usr/bin", "date": "/usr/bin", "sleep": "/usr/bin", "chpasswd": "/usr/sbin", "ip": "/usr/sbin",
 	"kill": "/usr/bin", "true": "/usr/bin", "false": "/usr/bin", "echo": "/usr/bin", "printf": "/usr/bin", "pwd": "/usr/bin",
-	"test": "/usr/bin", "[": "/usr/bin",
+	"test": "/usr/bin", "[": "/usr/bin", "mount": "/usr/bin", "findmnt": "/usr/bin", "dmesg": "/usr/bin",
 }
 
 // sessionID is the login's number since boot, as logind gives it.
@@ -312,11 +370,11 @@ func (e *shellEnv) etcFile(name string) ([]byte, bool) {
 		fmt.Fprintf(&b, "127.0.0.1 localhost\n127.0.1.1 %s\n\n# The following lines are desirable for IPv6 capable hosts\n"+
 			"::1     ip6-localhost ip6-loopback\nfe00::0 ip6-localnet\nff00::0 ip6-mcastprefix\nff02::1 ip6-allnodes\nff02::2 ip6-allrouters\n", e.Host)
 	case "os-release":
-		b.WriteString(shellOSRelease)
+		b.WriteString(e.osRelease())
 	case "issue":
-		b.WriteString(shellDistro + " \\n \\l\n\n")
+		b.WriteString(e.kernel().distro() + " \\n \\l\n\n")
 	case "lsb-release":
-		b.WriteString("DISTRIB_ID=Ubuntu\nDISTRIB_RELEASE=24.04\nDISTRIB_CODENAME=noble\nDISTRIB_DESCRIPTION=\"" + shellDistro + "\"\n")
+		b.WriteString("DISTRIB_ID=Ubuntu\nDISTRIB_RELEASE=24.04\nDISTRIB_CODENAME=noble\nDISTRIB_DESCRIPTION=\"" + e.kernel().distro() + "\"\n")
 	case "passwd":
 		for _, a := range e.accounts() {
 			fmt.Fprintf(&b, "%s:x:%d:%d:%s:%s:%s\n", a.name, a.uid, a.gid, a.gecos, a.home, a.shell)

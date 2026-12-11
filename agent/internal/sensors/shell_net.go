@@ -119,13 +119,13 @@ func (e *shellEnv) wget(args []string, x *shellIO) int {
 			fmt.Fprintf(x.err, "--%s--  %s\n", e.now().Format("2006-01-02 15:04:05"), full)
 		}
 		if shellIsIP(host) {
-			shellWait(shellNetDelay / 20)
+			e.wait(shellNetDelay / 20)
 			if !quiet {
 				fmt.Fprintf(x.err, "Connecting to %s:%d... failed: Connection refused.\n", host, port)
 			}
 			continue
 		}
-		shellWait(shellNetDelay)
+		e.wait(shellNetDelay)
 		if !quiet {
 			fmt.Fprintf(x.err, "Resolving %s (%s)... failed: Temporary failure in name resolution.\n", host, host)
 		}
@@ -180,14 +180,14 @@ func (e *shellEnv) curl(args []string, x *shellIO) int {
 	for _, u := range urls {
 		host, port, _ := shellURL(u)
 		if shellIsIP(host) {
-			shellWait(shellNetDelay / 20)
+			e.wait(shellNetDelay / 20)
 			if say {
 				fmt.Fprintf(x.err, "curl: (7) Failed to connect to %s port %d after %d ms: Couldn't connect to server\n", host, port, (shellNetDelay / 20).Milliseconds())
 			}
 			status = 7
 			continue
 		}
-		shellWait(shellNetDelay)
+		e.wait(shellNetDelay)
 		if say {
 			fmt.Fprintf(x.err, "curl: (6) Could not resolve host: %s\n", host)
 		}
@@ -219,7 +219,7 @@ func (e *shellEnv) nc(args []string, x *shellIO) int {
 	host, port := operands[0], operands[1]
 	_, verbose := flags['v']
 	if shellIsIP(host) {
-		shellWait(shellNetDelay / 20)
+		e.wait(shellNetDelay / 20)
 		if verbose {
 			proto := "tcp"
 			if _, udp := flags['u']; udp {
@@ -229,7 +229,7 @@ func (e *shellEnv) nc(args []string, x *shellIO) int {
 		}
 		return 1
 	}
-	shellWait(shellNetDelay)
+	e.wait(shellNetDelay)
 	fmt.Fprintf(x.err, "nc: getaddrinfo for host \"%s\" port %s: Temporary failure in name resolution\n", host, port)
 	return 1
 }
@@ -237,12 +237,12 @@ func (e *shellEnv) nc(args []string, x *shellIO) int {
 const shellNcUsage = "usage: nc [-46CDdFhklNnrStUuvZz] [-I length] [-i interval] [-M ttl]\n\t  [-m minttl] [-O length] [-P proxy_username] [-p source_port]\n\t  [-q seconds] [-s sourceaddr] [-T keyword] [-V rtable] [-W recvlimit]\n\t  [-w timeout] [-X proxy_protocol] [-x proxy_address[:port]]\n\t  [destination] [port]\n"
 
 // sshTo is what ssh says of a connection to host on port.
-func sshTo(host string, port int) string {
+func (e *shellEnv) sshTo(host string, port int) string {
 	if shellIsIP(host) {
-		shellWait(shellNetDelay / 20)
+		e.wait(shellNetDelay / 20)
 		return fmt.Sprintf("ssh: connect to host %s port %d: Connection refused\n", host, port)
 	}
-	shellWait(shellNetDelay)
+	e.wait(shellNetDelay)
 	return fmt.Sprintf("ssh: Could not resolve hostname %s: Temporary failure in name resolution\n", host)
 }
 
@@ -260,7 +260,7 @@ func (e *shellEnv) ssh(args []string, x *shellIO) int {
 	if p, err := strconv.Atoi(flags['p']); err == nil {
 		port = p
 	}
-	fmt.Fprint(x.err, sshTo(strings.ToLower(host), port))
+	fmt.Fprint(x.err, e.sshTo(strings.ToLower(host), port))
 	return 255
 }
 
@@ -282,7 +282,7 @@ func (e *shellEnv) scp(args []string, x *shellIO) int {
 		if p, err := strconv.Atoi(flags['P']); err == nil {
 			port = p
 		}
-		fmt.Fprint(x.err, sshTo(strings.ToLower(at), port)+"scp: Connection closed\n")
+		fmt.Fprint(x.err, e.sshTo(strings.ToLower(at), port)+"scp: Connection closed\n")
 		return 255
 	}
 	return e.cp(operands, x)

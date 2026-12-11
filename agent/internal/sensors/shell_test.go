@@ -107,11 +107,11 @@ func TestShellCommands(t *testing.T) {
 		{"alice", "id bob", exact("id: ‘bob’: no such user\n"), 1},
 		{"alice", "hostname", exact("fs01\n"), 0},
 		{"alice", "uname", exact("Linux\n"), 0},
-		{"alice", "uname -r", exact("6.8.0-45-generic\n"), 0},
+		{"alice", "uname -r", exact("6.8.0-51-generic\n"), 0},
 		{"alice", "uname -n", exact("fs01\n"), 0},
 		{"alice", "uname -m", exact("x86_64\n"), 0},
-		{"alice", "uname -rm", exact("6.8.0-45-generic x86_64\n"), 0},
-		{"alice", "uname -a", exact("Linux fs01 6.8.0-45-generic #45-Ubuntu SMP PREEMPT_DYNAMIC Fri Aug 30 12:02:04 UTC 2024 x86_64 x86_64 x86_64 GNU/Linux\n"), 0},
+		{"alice", "uname -rm", exact("6.8.0-51-generic x86_64\n"), 0},
+		{"alice", "uname -a", exact("Linux fs01 6.8.0-51-generic #52-Ubuntu SMP PREEMPT_DYNAMIC Thu Dec  5 13:09:44 UTC 2024 x86_64 x86_64 x86_64 GNU/Linux\n"), 0},
 		{"alice", "uname -z", has("uname: invalid option -- 'z'\n"), 1},
 		{"alice", "pwd", exact("/home/alice\n"), 0},
 		{"root", "pwd", exact("/root\n"), 0},
@@ -300,7 +300,7 @@ func TestShellWithAPTY(t *testing.T) {
 	var events []shellEvent
 	status := runShellIO(env, "", strings.NewReader("whoami\rcd /etc\rcd ~/\rcd /\r\x04"), &out, func(e shellEvent) { events = append(events, e) })
 	got := out.String()
-	wantStart := "Welcome to Ubuntu 24.04.1 LTS (GNU/Linux 6.8.0-45-generic x86_64)\r\n\r\n * Documentation:  "
+	wantStart := "Welcome to Ubuntu 24.04.1 LTS (GNU/Linux 6.8.0-51-generic x86_64)\r\n\r\n * Documentation:  "
 	if !strings.HasPrefix(got, wantStart) || !strings.Contains(got, "\r\n\r\nLast login: ") {
 		t.Fatalf("output starts %q", got[:min(len(got), 120)])
 	}
@@ -709,7 +709,7 @@ func TestSSHInteractiveShell(t *testing.T) {
 		t.Fatal(err)
 	}
 	banner := e.expect(t, "alice@fs01:~$ ")
-	if !strings.HasPrefix(banner, "Welcome to Ubuntu 24.04.1 LTS (GNU/Linux 6.8.0-45-generic x86_64)\r\n\r\n * Documentation:  ") || !strings.Contains(banner, "\r\n\r\nLast login: ") {
+	if !strings.HasPrefix(banner, "Welcome to Ubuntu 24.04.1 LTS (GNU/Linux 6.8.0-51-generic x86_64)\r\n\r\n * Documentation:  ") || !strings.Contains(banner, "\r\n\r\nLast login: ") {
 		t.Errorf("banner %q", banner)
 	}
 	send := func(s string) {

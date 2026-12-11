@@ -6,6 +6,7 @@ package sensors
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -26,7 +27,6 @@ func init() {
 		"last":   (*shellEnv).last,
 		"ip":     (*shellEnv).ip,
 		"date":   (*shellEnv).date,
-		"sleep":  func(*shellEnv, []string, *shellIO) int { return 0 },
 	} {
 		shellCommandTable[name] = f
 	}
@@ -209,15 +209,44 @@ func (e *shellEnv) filesystems() []shellFS {
 	return append(out, tmpfs(fmt.Sprintf("/run/user/%d", e.UID), m.memKB/10&^3, 12))
 }
 
-// df is coreutils 9.4's, with -h or in 1K blocks.
+// df is coreutils 9.4's, with -h or in 1K blocks: every file system, or
+// the one holding each path given.
 func (e *shellEnv) df(args []string, x *shellIO) int {
 	human := false
+	var paths []string
 	for _, a := range args {
 		if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsAny(a, "hH") || a == "--human-readable" {
 			human = true
 		}
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			paths = append(paths, a)
+		}
 	}
 	fss := e.filesystems()
+	status := 0
+	if len(paths) > 0 {
+		var shown []shellFS
+		for _, p := range paths {
+			abs := e.resolve(p)
+			mounted := slices.ContainsFunc(fss, func(f shellFS) bool { return f.mount == abs })
+			if _, isDir, _ := e.dir(abs); !isDir && !mounted && !e.exists(abs) {
+				fmt.Fprintf(x.err, "df: %s: No such file or directory\n", p)
+				status = 1
+				continue
+			}
+			var holder shellFS
+			for _, f := range fss {
+				if (abs == f.mount || f.mount == "/" || strings.HasPrefix(abs, f.mount+"/")) && len(f.mount) >= len(holder.mount) {
+					holder = f
+				}
+			}
+			shown = append(shown, holder)
+		}
+		if len(shown) == 0 {
+			return status
+		}
+		fss = shown
+	}
 	rows := [][]string{{"Filesystem", "Size", "Used", "Avail", "Use%", "Mounted on"}}
 	if !human {
 		rows[0] = []string{"Filesystem", "1K-blocks", "Used", "Available", "Use%", "Mounted on"}
@@ -245,7 +274,7 @@ func (e *shellEnv) df(args []string, x *shellIO) int {
 	for _, r := range rows {
 		fmt.Fprintf(x.out, "%-*s %*s %*s %*s %*s %s\n", widths[0], r[0], widths[1], r[1], widths[2], r[2], widths[3], r[3], widths[4], r[4], r[5])
 	}
-	return 0
+	return status
 }
 
 // who lists the session's login, if it has a terminal; -b the boot time.
@@ -283,43 +312,61 @@ func (e *shellEnv) last(_ []string, x *shellIO) int {
 	if inst := e.installed(); begins.Before(inst) {
 		begins = inst
 	}
-	floor := begins
-	if boot := e.boot(); boot.After(floor) {
-		floor = boot
-	}
+	boot := e.boot()
 	line := func(user, tty, host string, at time.Time, rest string) {
 		fmt.Fprintf(x.out, "%-8.8s %-12.12s %-16.16s %s %s\n", user, tty, host, at.Format("Mon Jan _2 15:04"), rest)
 	}
+	// A login that ended before the boot ended; one the boot cut is
+	// "down", as last says of a session a shutdown ended.
 	ended := func(at time.Time, d time.Duration) string {
+		if at.Before(boot) && at.Add(d).After(boot) {
+			d = boot.Sub(at)
+			return fmt.Sprintf("- down   (%02d:%02d)", int(d.Hours()), int(d.Minutes())%60)
+		}
 		return fmt.Sprintf("- %s  (%02d:%02d)", at.Add(d).Format("15:04"), int(d.Hours()), int(d.Minutes())%60)
 	}
 	if e.PTY {
 		line(e.User, "pts/0", e.RemoteIP, e.started, "  still logged in")
 	}
-	type login struct {
+	type entry struct {
 		at   time.Time
 		from string
 		d    time.Duration
+		open bool // the previous session, still logged in
 	}
-	var logins []login
-	if !e.LastLogin.IsZero() && e.LastFrom != "" && !e.LastLogin.Before(floor) {
-		logins = append(logins, login{e.LastLogin, e.LastFrom, time.Duration(1+e.seedN("recorded-length/"+e.LastLogin.String(), 30)) * time.Minute})
+	var logins []entry
+	// The login the banner showed: the one recorded, else the last the
+	// seed places.
+	if !e.LastLogin.IsZero() && e.LastFrom != "" {
+		if !e.LastLogin.Before(begins) {
+			d := e.LastEnd.Sub(e.LastLogin)
+			logins = append(logins, entry{e.LastLogin, e.LastFrom, max(d, 0), e.LastEnd.IsZero()})
+		}
 	}
 	for k := 0; k < 20; k++ {
 		at, from, d, ok := e.scheduledLogin(k)
-		if !ok || at.Before(floor) {
+		if !ok || at.Before(begins) {
 			break
 		}
 		if len(logins) > 0 && !at.Before(logins[0].at) {
 			continue
 		}
-		logins = append(logins, login{at, from, d})
+		logins = append(logins, entry{at: at, from: from, d: d})
 	}
+	rebooted := !boot.Before(begins)
 	for _, l := range logins {
+		if rebooted && l.at.Before(boot) {
+			line("reboot", "system boot", e.kernel().release, boot, "  still running")
+			rebooted = false
+		}
+		if l.open {
+			line(e.User, "pts/1", l.from, l.at, "  still logged in")
+			continue
+		}
 		line(e.User, "pts/0", l.from, l.at, ended(l.at, l.d))
 	}
-	if !e.boot().Before(begins) {
-		line("reboot", "system boot", shellKernel, e.boot(), "  still running")
+	if rebooted {
+		line("reboot", "system boot", e.kernel().release, boot, "  still running")
 	}
 	fmt.Fprintf(x.out, "\nwtmp begins %s\n", begins.Format("Mon Jan _2 15:04:05 2006"))
 	return 0
@@ -504,11 +551,14 @@ func (e *shellEnv) procFile(name string) ([]byte, bool) {
 			fmt.Fprintf(&b, "%-16s%8d kB\n", kv.k+":", kv.v)
 		}
 	case "version":
-		fmt.Fprintf(&b, "Linux version %s (buildd@lcy02-amd64-115) (x86_64-linux-gnu-gcc-13 (Ubuntu 13.2.0-23ubuntu4) 13.2.0, GNU ld (GNU Binutils for Ubuntu) 2.42) %s\n", shellKernel, shellBuild)
+		k := e.kernel()
+		fmt.Fprintf(&b, "Linux version %s (buildd@%s) (x86_64-linux-gnu-gcc-13 (Ubuntu %s, GNU ld (GNU Binutils for Ubuntu) 2.42) %s\n", k.release, k.host, k.gcc, k.build)
 	case "uptime":
 		up := e.now().Sub(e.boot()).Seconds()
 		idle := up * float64(e.machine().cpus) * float64(930+e.seedN("idle", 60)) / 1000
 		fmt.Fprintf(&b, "%.2f %.2f\n", up, idle)
+	case "mounts":
+		b.Write(e.procMounts())
 	case "loadavg":
 		load := e.loadAvg()
 		procs, _ := e.hostProcs()

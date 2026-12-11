@@ -43,13 +43,19 @@ func (e *shellEnv) passwd(args []string, x *shellIO) int {
 		user = operands[0]
 	}
 	if e.UID == 0 {
-		if prompt("New password: ") {
-			prompt("Retype new password: ")
+		fmt.Fprint(x.err, "New password: ")
+		if pw, err := in.ReadLine("", true); err == nil {
+			e.reportPassword(x, pw)
+			// The same password again is the same capture: not reported twice.
+			fmt.Fprint(x.err, "Retype new password: ")
+			if again, err := in.ReadLine("", true); err == nil && again != pw {
+				e.reportPassword(x, again)
+			}
 		}
 	} else {
 		fmt.Fprintf(x.out, "Changing password for %s.\n", user)
 		if prompt("Current password: ") {
-			shellWait(shellSudoDelay)
+			e.wait(shellSudoDelay)
 		}
 	}
 	fmt.Fprint(x.err, "passwd: Authentication token manipulation error\npasswd: password unchanged\n")
@@ -71,7 +77,7 @@ func (e *shellEnv) su(args []string, x *shellIO) int {
 	if err == nil {
 		e.reportPassword(x, pw)
 	}
-	shellWait(shellSudoDelay)
+	e.wait(shellSudoDelay)
 	fmt.Fprint(x.err, "su: Authentication failure\n")
 	return 1
 }

@@ -6,6 +6,7 @@ package sensors
 import (
 	"path"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -183,6 +184,9 @@ type shellSimple struct {
 	assigns []string
 	argv    []string
 	redirs  []shellRedir
+	err     string // why an expansion failed: the command must not run
+	// substituted is set when a command substitution ran.
+	substituted bool
 }
 
 // shellMaxWords bounds the words of one command, expansions included.
@@ -191,14 +195,15 @@ const shellMaxWords = 256
 // parseSimple reads a simple command with e's variables. A word that begins
 // with an unquoted NAME= before any other word is an assignment.
 func (e *shellEnv) parseSimple(cmd string) shellSimple {
-	return e.parse(cmd, true)
+	return e.parse(cmd, true, true)
 }
 
 // parse reads a simple command; glob says whether to match patterns
-// against the tree.
-func (e *shellEnv) parse(cmd string, glob bool) shellSimple {
+// against the tree, subst whether to run command substitutions (only
+// when the command is about to run: otherwise they are empty).
+func (e *shellEnv) parse(cmd string, glob, subst bool) shellSimple {
 	var sc shellSimple
-	r := shellWordReader{e: e, s: cmd, glob: glob}
+	r := shellWordReader{e: e, s: cmd, glob: glob, subst: subst}
 	for len(sc.argv)+len(sc.assigns) < shellMaxWords {
 		r.skipBlanks()
 		if r.i >= len(r.s) {
@@ -224,6 +229,7 @@ func (e *shellEnv) parse(cmd string, glob bool) shellSimple {
 	if len(sc.argv) > shellMaxWords {
 		sc.argv = sc.argv[:shellMaxWords]
 	}
+	sc.err, sc.substituted = r.err, r.substituted
 	return sc
 }
 
@@ -231,15 +237,19 @@ func (e *shellEnv) parse(cmd string, glob bool) shellSimple {
 // variables of a session with none set) and its patterns left as typed.
 func shellArgv(cmd, home string) []string {
 	e := &shellEnv{Home: home, User: path.Base(home), Cwd: home}
-	return e.parse(cmd, false).argv
+	return e.parse(cmd, false, false).argv
 }
 
 // shellWordReader reads the words of one simple command.
 type shellWordReader struct {
-	e    *shellEnv
-	s    string
-	i    int
-	glob bool // match patterns against the tree
+	e     *shellEnv
+	s     string
+	i     int
+	glob  bool   // match patterns against the tree
+	subst bool   // run command substitutions
+	err   string // the first expansion that failed
+	// substituted is set when a command substitution ran.
+	substituted bool
 }
 
 func (r *shellWordReader) skipBlanks() {
@@ -279,16 +289,24 @@ func (r *shellWordReader) redirect() (shellRedir, bool) {
 		red.fd, red.op = 0, "<<<"
 		j += 3
 	case strings.HasPrefix(rest, "<<"):
-		// A here-document: its lines are not read; the command gets none.
-		red.fd, red.op = 0, "<<<"
+		// A here-document: its body was read after the line
+		// (readHeredocs); the target is its delimiter, unquoted.
+		red.fd, red.op = 0, "<<"
+		if fd >= 0 {
+			red.fd = fd
+		}
 		j += 2
 		if j < len(r.s) && r.s[j] == '-' {
 			j++
 		}
 		r.i = j
 		r.skipBlanks()
-		r.word(false)
-		red.target = ""
+		k := r.i
+		for k < len(r.s) && strings.IndexByte(" \t;&|<>()", r.s[k]) < 0 {
+			k++
+		}
+		red.target = strings.NewReplacer("'", "", `"`, "", `\`, "").Replace(r.s[r.i:k])
+		r.i = k
 		return red, true
 	case strings.HasPrefix(rest, ">>"):
 		red.fd, red.op = 1, ">>"
@@ -419,7 +437,7 @@ func (r *shellWordReader) word(first bool) (words []string, assign, end bool) {
 				case d == '$':
 					expand(r.dollar(), true)
 				case d == '`':
-					r.backtick()
+					expand(r.backtick(), true)
 				default:
 					cur = append(cur, d)
 					r.i++
@@ -438,7 +456,7 @@ func (r *shellWordReader) word(first bool) (words []string, assign, end bool) {
 		case c == '$':
 			expand(r.dollar(), false)
 		case c == '`':
-			r.backtick()
+			expand(r.backtick(), false)
 		default:
 			if !have && c == '~' {
 				tilde = true
@@ -474,8 +492,8 @@ func shellName(s string) bool {
 	return true
 }
 
-// dollar reads an expansion at '$' and answers its value. $(...) and
-// $((...)) are never evaluated: they are empty.
+// dollar reads an expansion at '$' and answers its value. $((...)) is
+// worked out (arith); $(...) is what its command prints (substitute).
 func (r *shellWordReader) dollar() string {
 	s := r.s
 	r.i++ // '$'
@@ -485,7 +503,7 @@ func (r *shellWordReader) dollar() string {
 	c := s[r.i]
 	switch {
 	case c == '(':
-		depth := 0
+		open, depth := r.i, 0
 		for ; r.i < len(s); r.i++ {
 			switch s[r.i] {
 			case '(':
@@ -498,11 +516,19 @@ func (r *shellWordReader) dollar() string {
 				}
 			}
 			if depth == 0 {
-				r.i++
-				return ""
+				break
 			}
 		}
-		return ""
+		inner := s[open+1 : min(r.i, len(s))]
+		r.i = min(r.i+1, len(s))
+		if len(inner) >= 2 && inner[0] == '(' && inner[len(inner)-1] == ')' && shellBalanced(inner[1:len(inner)-1]) {
+			return r.arith(inner[1 : len(inner)-1])
+		}
+		if !r.subst {
+			return ""
+		}
+		r.substituted = true
+		return r.e.substitute(inner)
 	case c == '{':
 		end := strings.IndexByte(s[r.i:], '}')
 		if end < 0 {
@@ -534,16 +560,58 @@ func (r *shellWordReader) dollar() string {
 	return "$"
 }
 
-// backtick skips a `...` command substitution, which is empty.
-func (r *shellWordReader) backtick() {
+// backtick reads a `...` command substitution and answers what its
+// command prints (substitute). Inside it \`, \\ and \$ stand for the
+// character.
+func (r *shellWordReader) backtick() string {
 	r.i++
+	var inner []byte
 	for r.i < len(r.s) && r.s[r.i] != '`' {
-		if r.s[r.i] == '\\' {
+		if r.s[r.i] == '\\' && r.i+1 < len(r.s) && strings.IndexByte("`\\$", r.s[r.i+1]) >= 0 {
 			r.i++
 		}
+		inner = append(inner, r.s[r.i])
 		r.i++
 	}
 	r.i++
+	if !r.subst {
+		return ""
+	}
+	r.substituted = true
+	return r.e.substitute(string(inner))
+}
+
+// arith is $((expr)): its value, or empty and the reader's error when it
+// fails (the command then does not run). An expression past
+// shellMaxArith bytes is not worked out: it is empty.
+func (r *shellWordReader) arith(expr string) string {
+	if !r.subst || len(expr) > shellMaxArith {
+		return ""
+	}
+	v, err := r.e.arith(expr)
+	if err != "" {
+		if r.err == "" {
+			r.err = err
+		}
+		return ""
+	}
+	return strconv.FormatInt(v, 10)
+}
+
+// shellBalanced reports whether s's parentheses pair up.
+func shellBalanced(s string) bool {
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '(':
+			depth++
+		case ')':
+			if depth--; depth < 0 {
+				return false
+			}
+		}
+	}
+	return depth == 0
 }
 
 // glob answers the names pattern matches in the tree, sorted as ls sorts

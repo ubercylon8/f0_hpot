@@ -32,10 +32,16 @@ func (e *shellEnv) inputs(tool string, files []string, x *shellIO) ([]shellInput
 		return []shellInput{{"", x.stdin}}, true
 	}
 	var out []shellInput
-	ok := true
+	ok, stdinRead := true, false
 	for _, f := range files {
 		if f == "-" {
-			out = append(out, shellInput{"", x.stdin})
+			// The input is read once: a second "-" finds its end.
+			data := x.stdin
+			if stdinRead {
+				data = nil
+			}
+			out = append(out, shellInput{"", data})
+			stdinRead = true
 			continue
 		}
 		p := e.resolve(f)
@@ -386,6 +392,11 @@ func (e *shellEnv) awk(args []string, x *shellIO) int {
 			return 2
 		}
 	}
+	// print's list, without the statement's closing ';' ({print $1;}).
+	expr := strings.TrimRight(strings.TrimSpace(m[3]), "; \t")
+	if expr != "" {
+		expr = " " + expr
+	}
 	onlyLine := -1
 	if m[2] != "" {
 		onlyLine, _ = strconv.Atoi(m[2])
@@ -408,7 +419,7 @@ func (e *shellEnv) awk(args []string, x *shellIO) int {
 			} else {
 				fields = strings.Fields(line)
 			}
-			out, good := shellAwkPrint(m[3], line, fields, nr)
+			out, good := shellAwkPrint(expr, line, fields, nr)
 			if !good {
 				return 0
 			}

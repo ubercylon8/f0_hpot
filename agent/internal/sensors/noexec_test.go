@@ -49,13 +49,18 @@ var noexecSelectors = map[string]bool{
 var noexecPrefixes = []string{"net.Dial", "net.Lookup"}
 
 // noexecShellImports may not be imported by the shell's files: the shell
-// answers from memory, so it opens no file, makes no system call and has
-// no use for the network.
+// answers from memory, so it opens no file, makes no system call, has no
+// use for the network, and reads nothing of the host it runs on (its
+// users, its CPUs, its system: runtime and its sub-packages).
 var noexecShellImports = map[string]bool{
 	"os": true, "path/filepath": true, "io/ioutil": true, "syscall": true,
 	"golang.org/x/sys/unix": true, "golang.org/x/sys/windows": true,
-	"net": true, "net/http": true,
+	"net": true, "net/http": true, "os/user": true,
 }
+
+// noexecShellSelectors may not be used by the shell's files: each reads
+// the host's time zone.
+var noexecShellSelectors = map[string]bool{"time.Local": true, "time.LoadLocation": true}
 
 func TestSensorsRunNoProcessAndDialNothing(t *testing.T) {
 	fset := token.NewFileSet()
@@ -118,7 +123,7 @@ func noexecFile(fset *token.FileSet, fname string, file *ast.File) []noexecFindi
 		if why, banned := noexecImports[path]; banned {
 			add(imp, "imports %s, which %s", path, why)
 		}
-		if shell && noexecShellImports[path] {
+		if shell && (noexecShellImports[path] || path == "runtime" || strings.HasPrefix(path, "runtime/")) {
 			add(imp, "the shell imports %s", path)
 		}
 		// A dot-import would let a banned name be called unqualified.
@@ -172,6 +177,13 @@ func noexecFile(fset *token.FileSet, fname string, file *ast.File) []noexecFindi
 			if n.Sel.Name == "DialContext" {
 				add(n, "calls a DialContext")
 			}
+			if shell && noexecShellSelectors[q] {
+				add(n, "the shell uses %s", q)
+			}
+			// t.Local() converts to the host's time zone.
+			if shell && q == "" && n.Sel.Name == "Local" {
+				add(n, "the shell calls a Local")
+			}
 		}
 		return true
 	})
@@ -217,11 +229,22 @@ import (
 	"net" // want
 	web "net/http" // want
 	"golang.org/x/sys/unix" // want
+	"os/user" // want
+	"runtime" // want
+	"runtime/debug" // want
+	"time"
 )
 
 var _ = net.ParseIP
 var _ = web.StatusOK
 var _ = unix.Getpid
+var _, _ = user.Current()
+var _ = runtime.NumCPU()
+var _ = debug.Stack
+var _ = time.Local // want
+var _, _ = time.LoadLocation("UTC") // want
+var _ = time.Now().Local() // want
+var _ = time.Now().UTC()
 `,
 	}
 	for name, src := range sources {

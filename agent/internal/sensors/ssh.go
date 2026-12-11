@@ -202,6 +202,9 @@ func serveSSH(ctx context.Context, ln net.Listener, cfg sshConfig, report Report
 	}
 	if cfg.PIDs == nil {
 		cfg.PIDs = newShellPIDs()
+		if ks := sensorKeys(); ks != nil {
+			cfg.PIDs = newStoredPIDs(ks, sensorKeyName("ssh", cfg.LocalPort, "pids"))
+		}
 	}
 
 	server := &glssh.Server{

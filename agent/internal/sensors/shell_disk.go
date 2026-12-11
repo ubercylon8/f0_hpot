@@ -34,30 +34,58 @@ func (e *shellEnv) perl(args []string, x *shellIO) int {
 	return 0
 }
 
-// sh answers sh, dash and bash: -c, a piped script and -i run nothing; a
-// script file that is not there is said as each shell says it.
-func (e *shellEnv) sh(args []string, x *shellIO) int {
+// sh answers sh, dash and bash. -c's argument, or a script piped in, runs
+// through the table as a child shell's would, one deep (nested); a script
+// file that is not there is said as each shell says it, one that is runs
+// nothing.
+func (e *shellEnv) sh(name string, args []string, x *shellIO) int {
+	command := false
 	for _, a := range args {
 		switch {
-		case a == "--version":
+		case a == "--version" && name == "bash":
 			fmt.Fprint(x.out, "GNU bash, version 5.2.21(1)-release (x86_64-pc-linux-gnu)\nCopyright (C) 2022 Free Software Foundation, Inc.\nLicense GPLv3+: GNU GPL version 3 or later <http://gnu.org/licenses/gpl.html>\n\nThis is free software; you are free to change and redistribute it.\nThere is NO WARRANTY, to the extent permitted by law.\n")
 			return 0
-		case strings.HasPrefix(a, "-"):
-			if strings.ContainsRune(a, 'c') {
-				return 0
-			}
+		case strings.HasPrefix(a, "-") && !command:
+			command = strings.ContainsRune(a, 'c')
+		case command:
+			status, _ := e.nestedAs(name, a, x)
+			return status
 		default:
 			if _, isDir, _ := e.dir(e.resolve(a)); isDir {
 				return 0
 			}
 			if _, _, _, found, _ := e.file(e.resolve(a)); !found {
-				fmt.Fprintf(x.err, "bash: %s: No such file or directory\n", a)
+				if name == "bash" {
+					fmt.Fprintf(x.err, "bash: %s: No such file or directory\n", a)
+				} else {
+					fmt.Fprintf(x.err, "%s: 0: cannot open %s: No such file\n", name, a)
+				}
 				return 127
 			}
 			return 0
 		}
 	}
+	if command {
+		if name == "bash" {
+			fmt.Fprint(x.err, "bash: -c: option requires an argument\n")
+		} else {
+			fmt.Fprintf(x.err, "%s: 0: -c requires an argument\n", name)
+		}
+		return 2
+	}
+	if x.piped {
+		status, _ := e.nestedAs(name, string(x.stdin), &shellIO{in: x.in, out: x.out, err: x.err, emit: x.emit})
+		return status
+	}
 	return 0
+}
+
+// nestedAs runs text as the child shell name would (nested).
+func (e *shellEnv) nestedAs(name, text string, x *shellIO) (int, bool) {
+	prev := e.nestName
+	e.nestName = name
+	defer func() { e.nestName = prev }()
+	return e.nested(text, x.stdin, x.piped, x.out, x.err)
 }
 
 // --- the disk: read-only where the user may write ---

@@ -6,6 +6,7 @@ package sensors
 import (
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"time"
 )
@@ -123,7 +124,7 @@ func (s *shellSession) runPipeline(text string, stdin []byte, piped bool, out, e
 	pids := make([]int, len(stages))
 	var procs []shellPipeProc
 	for i, st := range stages {
-		argv := e.parseSimple(st.text).argv
+		argv := e.parse(st.text, true, false).argv
 		if _, _, _, ok := shellGroup(st.text); ok {
 			argv = []string{"bash"}
 		}
@@ -135,6 +136,9 @@ func (s *shellSession) runPipeline(text string, stdin []byte, piped bool, out, e
 	}
 	status := 0
 	for i, st := range stages {
+		if e.gone() {
+			break
+		}
 		var w io.Writer = out
 		var buf *shellPipeBuf
 		if i < len(stages)-1 {
@@ -153,6 +157,74 @@ func (s *shellSession) runPipeline(text string, stdin []byte, piped bool, out, e
 	}
 	e.pipeline = nil
 	return status
+}
+
+// runList runs the commands of a list (a group's body, bash -c's
+// argument, a command substitution) and answers the last one's status.
+func (s *shellSession) runList(body string, stdin []byte, piped bool, out, errw io.Writer) int {
+	e := s.env
+	status := e.status
+	for _, item := range splitCommandList(body) {
+		if e.gone() || e.discard {
+			break
+		}
+		if item.op == "&&" && status != 0 || item.op == "||" && status == 0 {
+			continue
+		}
+		status = s.runPipeline(item.text, stdin, piped, out, errw)
+		e.status = status
+		if e.exitReq {
+			break
+		}
+	}
+	return status
+}
+
+// shellCapture keeps what a command substitution printed: at most
+// shellMaxLine bytes.
+type shellCapture struct{ b []byte }
+
+func (c *shellCapture) Write(p []byte) (int, error) {
+	if room := shellMaxLine - len(c.b); room > 0 {
+		c.b = append(c.b, p[:min(len(p), room)]...)
+	}
+	return len(p), nil
+}
+
+// nested runs text as a child bash would (a command substitution, or bash
+// -c), in a subshell of the session, through the same table: only one
+// deep, so a substitution or bash -c inside it does nothing. What it
+// prints counts against the session's output, and its pauses against its
+// budget. It answers false when it ran nothing.
+func (e *shellEnv) nested(text string, stdin []byte, piped bool, out, errw io.Writer) (int, bool) {
+	s := e.sess
+	if s == nil || e.nest >= 1 || e.gone() {
+		return 0, false
+	}
+	e.nest++
+	sv := e.save()
+	curPID, pipeline, command, depth, discard := e.curPID, e.pipeline, e.command, e.depth, e.discard
+	defer func() {
+		e.restore(sv)
+		e.curPID, e.pipeline, e.command, e.depth, e.discard = curPID, pipeline, command, depth, discard
+		e.nest--
+	}()
+	e.depth, e.status, e.discard = 0, 0, false
+	return s.runList(text, stdin, piped, out, errw), true
+}
+
+// substitute is $(text) or `text`: what text prints, at most shellMaxLine
+// bytes, without its trailing newlines.
+func (e *shellEnv) substitute(text string) string {
+	if e.sess == nil {
+		return ""
+	}
+	c := &shellCapture{}
+	status, ran := e.nested(text, nil, false, &shellOutput{w: c, budget: e.sess.out.budget}, e.sess.errw)
+	if ran {
+		e.status = status
+	}
+	return strings.TrimRight(string(c.b), "\n")
 }
 
 // forkFor answers the id of a command's process. A one-command exec runs
@@ -183,23 +255,19 @@ func (s *shellSession) runStage(text string, stdin []byte, piped bool, out, errw
 		}
 		e.depth++
 		defer func() { e.depth-- }()
-		status = e.status
-		for _, item := range splitCommandList(body) {
-			if item.op == "&&" && status != 0 || item.op == "||" && status == 0 {
-				continue
-			}
-			status = s.runPipeline(item.text, x.stdin, x.piped, x.out, x.err)
-			e.status = status
-			if e.exitReq {
-				break
-			}
-		}
-		return status
+		return s.runList(body, x.stdin, x.piped, x.out, x.err)
 	}
 	if e.interactive() {
 		text = e.expandAlias(text)
 	}
 	sc := e.parseSimple(text)
+	if sc.err != "" {
+		// An expansion failed (bash's arithmetic): the command does not
+		// run, nor the rest of the line (bash discards it).
+		fmt.Fprintf(errw, "%s%s\n", e.errPrefix(), sc.err)
+		e.discard = true
+		return 1
+	}
 	x, status, ok := s.redirect(sc.redirs, stdin, piped, out, errw)
 	if !ok {
 		return status
@@ -209,6 +277,9 @@ func (s *shellSession) runStage(text string, stdin []byte, piped bool, out, errw
 		for _, a := range sc.assigns {
 			name, value, _ := strings.Cut(a, "=")
 			e.setVar(name, value, false)
+		}
+		if sc.substituted {
+			return e.status // a command of only substitutions: the last one's
 		}
 		return 0
 	}
@@ -230,11 +301,11 @@ func (s *shellSession) redirect(rs []shellRedir, stdin []byte, piped bool, out, 
 		}
 		if host, ok := shellDevTCP(r.target); ok && r.op != "dup" && r.op != "close" {
 			if shellIsIP(host) {
-				shellWait(shellNetDelay / 20)
+				e.wait(shellNetDelay / 20)
 				fmt.Fprintf(fds[2], "%sconnect: Connection refused\n", e.errPrefix())
 				return fail(r.target + ": Connection refused")
 			}
-			shellWait(shellNetDelay)
+			e.wait(shellNetDelay)
 			fmt.Fprintf(fds[2], "%s%s: Temporary failure in name resolution\n", e.errPrefix(), host)
 			return fail(r.target + ": Invalid argument")
 		}
@@ -245,6 +316,11 @@ func (s *shellSession) redirect(rs []shellRedir, stdin []byte, piped bool, out, 
 				if r.target != "" {
 					x.stdin = []byte(truncateUTF8(r.target, shellMaxLine) + "\n")
 				}
+			}
+		case "<<":
+			body := e.heredoc(r.target)
+			if r.fd == 0 {
+				x.stdin, x.piped = []byte(body), true
 			}
 		case "<":
 			if r.target == "" {
@@ -299,13 +375,6 @@ func shellDevTCP(p string) (string, bool) {
 		}
 	}
 	return "", false
-}
-
-// shellWait is a network tool's pause before it fails.
-func shellWait(d time.Duration) {
-	if d > 0 {
-		time.Sleep(d)
-	}
 }
 
 // readPath answers the content of the file a redirect reads, or why it
@@ -382,70 +451,28 @@ func (e *shellEnv) mayWrite(p string) bool {
 	return false
 }
 
-// shellMaskPasswords is cmd as reported: when a pipeline gives a password
-// to sudo -S, chpasswd or passwd --stdin through echo or printf, their
-// arguments are hidden.
-func shellMaskPasswords(cmd string) string {
-	stages := splitPipeline(cmd)
-	masked := false
-	for i := 1; i < len(stages); i++ {
-		if !shellReadsPasswords(shellArgv(stages[i].text, "/")) {
-			continue
-		}
-		prev := shellArgv(stages[i-1].text, "/")
-		if len(prev) > 1 && (prev[0] == "echo" || prev[0] == "printf") {
-			stages[i-1].text = prev[0] + " ********"
-			masked = true
-		}
-	}
-	if !masked {
-		return cmd
-	}
-	parts := make([]string, len(stages))
-	for i, st := range stages {
-		parts[i] = st.text
-		if st.errToPipe && i < len(stages)-1 {
-			parts[i] += " |&"
-		}
-	}
-	return strings.Join(parts, " | ")
-}
-
-// shellReadsPasswords reports whether argv reads passwords from its input.
-func shellReadsPasswords(argv []string) bool {
-	if len(argv) == 0 {
-		return false
-	}
-	name := argv[0][strings.LastIndexByte(argv[0], '/')+1:]
-	switch name {
-	case "chpasswd":
-		return true
-	case "sudo", "passwd":
-		for _, a := range argv[1:] {
-			if a == "--stdin" || name == "sudo" && strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsRune(a, 'S') {
-				return true
-			}
-			if !strings.HasPrefix(a, "-") {
-				break
-			}
-		}
-	}
-	return false
-}
-
 // interactive reports whether bash would be interactive: a shell with a
-// PTY.
-func (e *shellEnv) interactive() bool { return e.PTY && !e.Exec }
+// PTY, and not in a child (bash -c, a substitution).
+func (e *shellEnv) interactive() bool { return e.PTY && !e.Exec && e.nest == 0 }
 
 // expandAlias replaces the first word of an interactive shell's command
-// with its alias, once.
+// with its alias, and the first word of that with its own, as bash does:
+// no alias is expanded twice, so one naming itself, or a loop, ends.
 func (e *shellEnv) expandAlias(text string) string {
-	end := strings.IndexAny(text, " \t")
-	if end < 0 {
-		end = len(text)
-	}
-	if value, ok := e.aliasTable()[text[:end]]; ok {
-		return value + text[end:]
+	table := e.aliasTable()
+	var used []string
+	for len(used) < len(table) {
+		end := strings.IndexAny(text, " \t")
+		if end < 0 {
+			end = len(text)
+		}
+		word := text[:end]
+		value, ok := table[word]
+		if !ok || slices.Contains(used, word) {
+			break
+		}
+		used = append(used, word)
+		text = value + text[end:]
 	}
 	return text
 }
@@ -493,6 +520,10 @@ func (e *shellEnv) notFound(name string, x *shellIO) int {
 			return 127
 		}
 		fmt.Fprintf(x.err, "%s: command not found\n", name)
+		return 127
+	}
+	if e.nest > 0 && (e.nestName == "sh" || e.nestName == "dash") {
+		fmt.Fprintf(x.err, "%s%s: not found\n", e.errPrefix(), name)
 		return 127
 	}
 	fmt.Fprintf(x.err, "%s%s: command not found\n", e.errPrefix(), name)

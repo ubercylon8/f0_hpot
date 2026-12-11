@@ -154,10 +154,11 @@ rules:
     pattern: import . "$P"
 
   # The SSH shell answers from memory: it opens no file, makes no system
-  # call and has no use for the network. Semgrep matches an import of a
-  # package's sub-packages too ("net" covers "net/http").
+  # call, has no use for the network and reads nothing of the host it runs
+  # on (its users, CPUs, system or time zone). Semgrep matches an import of
+  # a package's sub-packages too ("net" covers "net/http").
   - id: shell-no-host-access
-    message: The SSH shell answers from memory — it may not import the file system, system calls or the network.
+    message: The SSH shell answers from memory — it may not use the file system, system calls, the network or anything of the host it runs on.
     severity: WARNING
     languages: [go]
     paths:
@@ -172,6 +173,11 @@ rules:
       - pattern: import "syscall"
       - pattern: import "golang.org/x/sys"
       - pattern: import "net"
+      - pattern: import "os/user"
+      - pattern: import "runtime"
+      - pattern: time.Local
+      - pattern: time.LoadLocation(...)
+      - pattern: $T.Local()
 
   # --- Credential hygiene ---
 

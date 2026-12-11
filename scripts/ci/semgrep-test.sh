@@ -124,6 +124,10 @@ canary shell-no-host-access agent/internal/sensors/shell_semgrep_canary.go agent
   'package sensors\n\nimport "golang.org/x/sys/unix"\n\nvar canary = unix.Getpid\n'
 canary shell-no-host-access agent/internal/sensors/shell_semgrep_canary.go agent/internal/sensors \
   'package sensors\n\nimport "net/http"\n\nvar canary = http.StatusOK\n'
+canary shell-no-host-access agent/internal/sensors/shell_semgrep_canary.go agent/internal/sensors \
+  'package sensors\n\nimport "time"\n\nvar canary = time.Local\n'
+canary shell-no-host-access agent/internal/sensors/shell_semgrep_canary.go agent/internal/sensors \
+  'package sensors\n\nimport "runtime"\n\nvar canary = runtime.NumCPU()\n'
 canary no-string-sql-concat apps/api/src/__semgrep_canary.ts apps/api/src \
   'export const canary = (db: { run(q: string): void }, x: string): void => db.run("DELETE FROM t WHERE id = " + x);\n'
 canary no-plaintext-http-urls-in-api apps/api/src/__semgrep_canary.ts apps/api/src \
