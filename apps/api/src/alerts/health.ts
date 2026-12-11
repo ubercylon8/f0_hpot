@@ -35,12 +35,48 @@ export interface SystemAlert {
   onlyChannelId?: string;
 }
 
+/** The `pipeline_state` key of the hourly limit on one `(code, subject)`. */
+export function systemAlertLimitKey(code: SystemAlertCode, subject: string): string {
+  return `system:${code}:${subject}`;
+}
+
+/**
+ * The `pipeline_state` key that marks a channel's current failure as
+ * announced (a `channel_failing` went out and no `channel_recovered` since).
+ * Its value is the `failing_since` that was announced.
+ */
+export function announcedFailureKey(channelId: string): string {
+  return `announced:channel_failing:${channelId}`;
+}
+
+/** Expired alerts not yet counted in a raised `alerts_expired`. */
+const UNREPORTED_EXPIRED_KEY = "unreported:alerts_expired";
+
+/** Whether the hourly limit lets `(code, subject)` be raised at `now`. */
+export function systemAlertDue(
+  tx: Pick<Db, "select">,
+  code: SystemAlertCode,
+  subject: string,
+  now: number,
+): boolean {
+  const last = tx
+    .select({ value: pipelineState.value })
+    .from(pipelineState)
+    .where(eq(pipelineState.key, systemAlertLimitKey(code, subject)))
+    .get();
+  const lastAt = typeof last?.value === "string" ? Date.parse(last.value) : NaN;
+  return !(Number.isFinite(lastAt) && now - lastAt < SYSTEM_ALERT_INTERVAL_MS);
+}
+
 /**
  * Enqueues a `system` alert to every enabled channel but `excludeChannelId`,
  * or to `onlyChannelId` alone. Returns the alert id, or `null` when the
  * `(code, subject)` was raised within the hour or no channel qualifies. The
- * hour is only counted from an alert that was enqueued, so one raised while
- * there was nobody to tell is raised again once there is.
+ * hour is only counted from an alert that was enqueued.
+ *
+ * A `null` is a deferral, not a verdict: every caller keeps what it could
+ * not say (spec §4.5) and calls again on a later attempt, report or tick
+ * until the alert is actually raised.
  */
 export function raiseSystemAlert(
   tx: DbOrTx,
@@ -49,17 +85,9 @@ export function raiseSystemAlert(
   maxAgeHours: number,
 ): string | null {
   const nowIso = now.toISOString();
-  const limitKey = `system:${a.code}:${a.subject}`;
+  const limitKey = systemAlertLimitKey(a.code, a.subject);
   const limited = a.onlyChannelId === undefined;
-  if (limited) {
-    const last = tx
-      .select({ value: pipelineState.value })
-      .from(pipelineState)
-      .where(eq(pipelineState.key, limitKey))
-      .get();
-    const lastAt = typeof last?.value === "string" ? Date.parse(last.value) : NaN;
-    if (Number.isFinite(lastAt) && now.getTime() - lastAt < SYSTEM_ALERT_INTERVAL_MS) return null;
-  }
+  if (limited && !systemAlertDue(tx, a.code, a.subject, now.getTime())) return null;
 
   // The channel a backlog summary is about hears it whatever its filter says.
   const channelIds =
@@ -113,6 +141,12 @@ export function raiseSystemAlert(
  * collapses a recovering channel's backlog (§4.3). A channel is marked
  * `failing`, never disabled: `enabled` is the operator's alone. Each hook's
  * writes, including the system alerts it raises, commit together.
+ *
+ * System alerts are deferred, not dropped. What the other channels were
+ * last told about a channel (its announced-failure marker) is brought in
+ * line with its state on every attempt and on every tick: a failure is
+ * announced once it can be, and a recovery only after an announced
+ * failure. Expired alerts not yet reported are kept as a count.
  */
 export class ChannelHealth {
   private readonly now: () => number;
@@ -137,6 +171,7 @@ export class ChannelHealth {
           .where(eq(alertChannels.id, ch.id))
           .run();
         if (ch.failingSince !== null && ch.enabled) this.recover(tx, ch, now);
+        if (ch.enabled) this.announce(tx, { ...ch, failingSince: null }, now);
         return;
       }
       const reason = error ?? "unknown error";
@@ -146,7 +181,63 @@ export class ChannelHealth {
         .set(turnsFailing ? { lastError: reason, failingSince: nowIso } : { lastError: reason })
         .where(eq(alertChannels.id, ch.id))
         .run();
-      if (!turnsFailing) return;
+      if (ch.enabled) {
+        this.announce(tx, { ...ch, lastError: reason, failingSince: turnsFailing ? nowIso : ch.failingSince }, now);
+      }
+    });
+  }
+
+  /**
+   * Called every worker tick: raises what earlier attempts had to hold back
+   * (hourly limit, or no channel to tell). The state is read first, so a
+   * tick with nothing owed, or nothing due yet, opens no transaction.
+   */
+  check(nowMs: number): void {
+    const now = new Date(nowMs);
+    const channels = this.db
+      .select({ id: alertChannels.id, failingSince: alertChannels.failingSince })
+      .from(alertChannels)
+      .where(eq(alertChannels.enabled, true))
+      .all();
+    const announced = new Set(
+      channels.length === 0
+        ? []
+        : this.db
+            .select({ key: pipelineState.key })
+            .from(pipelineState)
+            .where(inArray(pipelineState.key, channels.map((c) => announcedFailureKey(c.id))))
+            .all()
+            .map((r) => r.key),
+    );
+    const owed = channels.filter((c) => {
+      const told = announced.has(announcedFailureKey(c.id));
+      if (c.failingSince !== null && !told) return systemAlertDue(this.db, "channel_failing", c.id, nowMs);
+      if (c.failingSince === null && told) return systemAlertDue(this.db, "channel_recovered", c.id, nowMs);
+      return false;
+    });
+    const expired = this.unreportedExpired(this.db);
+    const expiredDue = expired > 0 && systemAlertDue(this.db, "alerts_expired", "outbox", nowMs);
+    if (owed.length === 0 && !expiredDue) return;
+    this.db.transaction((tx) => {
+      for (const { id } of owed) {
+        const ch = tx.select().from(alertChannels).where(eq(alertChannels.id, id)).get();
+        if (ch?.enabled) this.announce(tx, ch, now);
+      }
+      if (expiredDue) this.reportExpired(tx, 0, now);
+    });
+  }
+
+  /**
+   * Brings what the other channels were told about `ch` in line with its
+   * state: an unannounced failure raises `channel_failing`, an announced one
+   * that has ended raises `channel_recovered`. Either is retried later when
+   * held back.
+   */
+  private announce(tx: DbOrTx, ch: typeof alertChannels.$inferSelect, now: Date): void {
+    const key = announcedFailureKey(ch.id);
+    const marker = tx.select({ value: pipelineState.value }).from(pipelineState).where(eq(pipelineState.key, key)).get();
+    const nowIso = now.toISOString();
+    if (ch.failingSince !== null && !marker) {
       const queued =
         tx
           .select({ n: count() })
@@ -158,19 +249,75 @@ export class ChannelHealth {
             ),
           )
           .get()?.n ?? 0;
-      raiseSystemAlert(
+      const raised = raiseSystemAlert(
         tx,
         {
           code: "channel_failing",
           subject: ch.id,
           severity: "high",
           excludeChannelId: ch.id,
-          message: `Alert channel "${ch.label ?? ch.kind}" is failing: ${reason}. ${queued} alert(s) queued.`,
+          message: `Alert channel "${ch.label ?? ch.kind}" is failing: ${ch.lastError ?? "unknown error"}. ${queued} alert(s) queued.`,
         },
         now,
         this.opts.maxAgeHours,
       );
-    });
+      if (raised !== null) {
+        tx.insert(pipelineState).values({ key, value: ch.failingSince, updatedAt: nowIso }).run();
+      }
+    } else if (ch.failingSince === null && marker) {
+      const since = typeof marker.value === "string" ? marker.value : "an earlier failure";
+      const raised = raiseSystemAlert(
+        tx,
+        {
+          code: "channel_recovered",
+          subject: ch.id,
+          severity: "low",
+          excludeChannelId: ch.id,
+          message: `Alert channel "${ch.label ?? ch.kind}" is delivering again after failing since ${since}.`,
+        },
+        now,
+        this.opts.maxAgeHours,
+      );
+      if (raised !== null) tx.delete(pipelineState).where(eq(pipelineState.key, key)).run();
+    }
+  }
+
+  private unreportedExpired(tx: Pick<Db, "select">): number {
+    const row = tx
+      .select({ value: pipelineState.value })
+      .from(pipelineState)
+      .where(eq(pipelineState.key, UNREPORTED_EXPIRED_KEY))
+      .get();
+    return typeof row?.value === "number" && row.value > 0 ? row.value : 0;
+  }
+
+  /**
+   * Adds `more` expired alerts to the unreported count and raises one
+   * `alerts_expired` for the total; the count is kept when it is held back.
+   */
+  private reportExpired(tx: DbOrTx, more: number, now: Date): void {
+    const total = this.unreportedExpired(tx) + more;
+    if (total === 0) return;
+    const raised = raiseSystemAlert(
+      tx,
+      {
+        code: "alerts_expired",
+        subject: "outbox",
+        severity: "high",
+        message: `${total} alert(s) expired undelivered.`,
+      },
+      now,
+      this.opts.maxAgeHours,
+    );
+    const nowIso = now.toISOString();
+    if (raised !== null) {
+      tx.delete(pipelineState).where(eq(pipelineState.key, UNREPORTED_EXPIRED_KEY)).run();
+    } else if (more > 0) {
+      tx.insert(pipelineState)
+        .values({ key: UNREPORTED_EXPIRED_KEY, value: total, updatedAt: nowIso })
+        .onConflictDoUpdate({ target: pipelineState.key, set: { value: total, updatedAt: nowIso } })
+        .run();
+    }
   }
 
   /** A delivered backlog summary marks the backlog it stands for `summarized`. */
@@ -197,7 +344,8 @@ export class ChannelHealth {
   /**
    * Deliveries that expired: a dead summary hands its backlog back to the
    * queue, due now; expired alerts on enabled channels raise one
-   * `alerts_expired`. Dead system alerts are not counted, so an undelivered
+   * `alerts_expired`, or are counted towards the next one when it is held
+   * back. Dead system alerts are not counted, so an undelivered
    * `alerts_expired` cannot raise another.
    */
   onDead(deliveryIds: string[]): void {
@@ -228,17 +376,7 @@ export class ChannelHealth {
 
       const expired = rows.filter((r) => r.kind !== "system" && r.enabled).length;
       if (expired === 0) return;
-      raiseSystemAlert(
-        tx,
-        {
-          code: "alerts_expired",
-          subject: "outbox",
-          severity: "high",
-          message: `${expired} alert(s) expired undelivered.`,
-        },
-        now,
-        this.opts.maxAgeHours,
-      );
+      this.reportExpired(tx, expired, now);
     });
   }
 
@@ -246,8 +384,8 @@ export class ChannelHealth {
    * A failing channel delivered again. A backlog above the threshold is
    * parked behind one `backlog_summary` addressed to the channel itself (due
    * now, so it is sent next); the parked rows stay `pending`, not due before
-   * they expire, until the summary is delivered or dies. Then the other
-   * channels are told.
+   * they expire, until the summary is delivered or dies. The other channels
+   * are told by `announce`, if they were told of the failure.
    */
   private recover(tx: DbOrTx, ch: typeof alertChannels.$inferSelect, now: Date): void {
     const nowIso = now.toISOString();
@@ -349,18 +487,6 @@ export class ChannelHealth {
       }
     }
 
-    raiseSystemAlert(
-      tx,
-      {
-        code: "channel_recovered",
-        subject: ch.id,
-        severity: "low",
-        excludeChannelId: ch.id,
-        message: `Alert channel "${ch.label ?? ch.kind}" is delivering again after failing since ${ch.failingSince}.`,
-      },
-      now,
-      this.opts.maxAgeHours,
-    );
   }
 }
 

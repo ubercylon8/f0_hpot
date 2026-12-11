@@ -70,7 +70,9 @@ every alert is retried until it is delivered or expires. See
 - System alerts for a broken hop: `channel_failing`, `channel_recovered`,
   `alerts_expired`, `backlog_summary`, `gateway_silent`,
   `gateway_recovered`, `gateway_dropped`. A recovering channel with more
-  than 20 queued alerts gets one summary instead of a storm.
+  than 20 queued alerts gets one summary instead of a storm. One held back
+  by the once-an-hour limit, or by having no channel to tell, is sent
+  later, not dropped.
 - Channel health in `GET /api/v1/alert-channels`, recent deliveries at
   `GET /api/v1/alert-channels/:id/deliveries`, manual retry at
   `POST /api/v1/alert-deliveries/:id/retry`, and a `pipeline` block in

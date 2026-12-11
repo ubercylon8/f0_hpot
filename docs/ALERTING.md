@@ -218,9 +218,16 @@ throttled; each `(code, subject)` is raised at most once an hour.
 | `gateway_dropped` | A gateway report shows newly dropped events | high |
 
 `backlog_summary` goes only to the recovering channel and ignores the
-hourly limit and the `system` switch. A `gateway_silent` that the hourly
-limit (or having no channel to tell) holds back is retried until it goes
-out, and `gateway_recovered` only follows a `gateway_silent` that did.
+hourly limit and the `system` switch.
+
+**Held back is deferred, not dropped.** Any other system alert that the
+hourly limit (or having no channel to tell) holds back is retried until it
+goes out: `channel_failing` on the channel's next failed attempt or the
+worker's next pass, `alerts_expired` with the whole count of alerts expired
+since the last one, `gateway_dropped` while any drop is unreported, and the
+recovery messages until they are sent. `channel_recovered` and
+`gateway_recovered` only follow a failure or outage that was announced, so
+nobody is told of a recovery from something they never heard about.
 
 The gateway reports `{queued, oldestAgeSec, dropped, startedAt, version}`
 every 30 s. When no channel is left to tell, the console is the only

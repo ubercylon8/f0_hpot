@@ -97,8 +97,8 @@ export function buildServer(
   const pipeline = new AlertPipeline(db, worker, throttle, { maxAgeHours, now, senders });
   const health = new ChannelHealth(db, { maxAgeHours, now });
   const gatewayMonitor = new GatewayMonitor(db, { maxAgeHours, now, onAlert: () => worker.nudge() });
-  // The one onTick hook: the sweep and the gateway silence check are independent,
-  // so a throw from one must not skip the other.
+  // The one onTick hook: the sweep, the gateway check and the channel health
+  // check are independent, so a throw from one must not skip the others.
   worker.setHooks({
     onTick: (t) => {
       try {
@@ -110,6 +110,11 @@ export function buildServer(
         gatewayMonitor.check(t);
       } catch (err) {
         app.log.error({ err }, "gateway silence check failed");
+      }
+      try {
+        health.check(t);
+      } catch (err) {
+        app.log.error({ err }, "channel health check failed");
       }
     },
   });

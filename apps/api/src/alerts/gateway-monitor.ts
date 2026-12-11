@@ -6,7 +6,7 @@ import type { GatewayStatusReport, PipelineStatus } from "@f0/deception-shared";
 import { eq } from "drizzle-orm";
 import type { Db } from "../db/index.js";
 import { pipelineState } from "../db/schema.js";
-import { raiseSystemAlert } from "./health.js";
+import { raiseSystemAlert, systemAlertDue } from "./health.js";
 
 /** A gateway that has not reported for this long is silent (spec §4.7). */
 export const GATEWAY_SILENT_MS = 120_000;
@@ -19,9 +19,10 @@ interface GatewayState {
   receivedAt: number;
   silent: boolean;
   /**
-   * The `gateway_silent` alert for the current outage went out. Absent in state
-   * stored before this field existed: read as `silent` (an announced outage is
-   * not announced again).
+   * The operator's last word is "silent": a `gateway_silent` went out and no
+   * `gateway_recovered` since. With `silent` false it means a recovery is
+   * still owed. Absent in state stored before this field existed: read as
+   * `silent` (an announced outage is not announced again).
    */
   silentAlerted?: boolean;
   /** Dropped events not yet named in a raised `gateway_dropped` alert. */
@@ -84,55 +85,74 @@ export class GatewayMonitor {
         if (id !== null) raised = true;
         return id !== null;
       };
-      if (prev?.silent && this.alerted(prev)) raise("gateway_recovered", "low", "Gateway is reporting again.");
+      // A recovery is owed while the operator's last word is "silent"; held back, it stays owed.
+      let told = prev ? this.alerted(prev) : false;
+      if (told && raise("gateway_recovered", "low", "Gateway is reporting again.")) told = false;
 
       const grew = prev && prev.report.startedAt === r.startedAt ? r.dropped - prev.report.dropped : r.dropped;
-      let unreported = prev?.unreportedDropped ?? 0;
-      if (grew > 0) {
-        unreported += grew;
-        const n = unreported;
-        if (raise("gateway_dropped", "high", `Gateway dropped ${n} event(s) it could not forward.`)) unreported = 0;
+      let unreported = (prev?.unreportedDropped ?? 0) + Math.max(grew, 0);
+      // Retried on every report (and check) while any drop is unreported, not only on growth.
+      if (unreported > 0 && raise("gateway_dropped", "high", `Gateway dropped ${unreported} event(s) it could not forward.`)) {
+        unreported = 0;
       }
-      this.store(tx, { report: r, receivedAt: now, silent: false, silentAlerted: false, unreportedDropped: unreported }, nowDate.toISOString());
+      this.store(tx, { report: r, receivedAt: now, silent: false, silentAlerted: told, unreportedDropped: unreported }, nowDate.toISOString());
     });
     if (raised) this.opts.onAlert?.();
   }
 
   /**
-   * Called every worker tick. A suppressed `gateway_silent` (hourly limit, or no
-   * channel to tell) is deferred, not dropped: it is retried on each check until
-   * it is raised. The stored state is read first so a retry that changes nothing
-   * opens no write transaction.
+   * Called every worker tick. Every gateway alert is deferred, not dropped: a
+   * `gateway_silent`, `gateway_recovered` or `gateway_dropped` held back by
+   * the hourly limit, or by having no channel to tell, is retried on each
+   * check until it is raised. The stored state is read first, so a check with
+   * nothing owed, or nothing due yet, opens no transaction.
    */
   check(now: number): void {
     const seen = this.load();
-    if (!seen || !this.quiet(seen, now)) return;
-    if (seen.silent && this.alerted(seen)) return;
+    if (!seen || !this.owes(this.db, seen, now)) return;
     let raised = false;
     this.db.transaction((tx) => {
       const prev = this.load(tx);
-      if (!prev || !this.quiet(prev, now)) return;
-      if (prev.silent && this.alerted(prev)) return;
+      if (!prev || !this.owes(tx, prev, now)) return;
       const nowDate = new Date(now);
-      const secs = Math.floor((now - prev.receivedAt) / 1000);
-      const id = raiseSystemAlert(
-        tx,
-        {
-          code: "gateway_silent",
-          subject: SUBJECT,
-          severity: "high",
-          message: `Gateway has not reported for ${secs} s. Tokens may be blind.`,
-        },
-        nowDate,
-        this.opts.maxAgeHours,
-      );
-      raised = id !== null;
-      // Write only on a change: the first mark, or the alert going out.
-      if (!prev.silent || raised) {
-        this.store(tx, { ...prev, silent: true, silentAlerted: raised }, nowDate.toISOString());
+      const raise = (code: "gateway_silent" | "gateway_recovered" | "gateway_dropped", severity: "low" | "high", message: string) => {
+        const id = raiseSystemAlert(tx, { code, subject: SUBJECT, severity, message }, nowDate, this.opts.maxAgeHours);
+        if (id !== null) raised = true;
+        return id !== null;
+      };
+      const next: GatewayState = { ...prev, silentAlerted: this.alerted(prev) };
+      if (this.quiet(prev, now)) {
+        // Already told "silent" (even if a recovery was owed): mark it, say nothing new.
+        if (!next.silentAlerted) {
+          const secs = Math.floor((now - prev.receivedAt) / 1000);
+          next.silentAlerted = raise("gateway_silent", "high", `Gateway has not reported for ${secs} s. Tokens may be blind.`);
+        }
+        next.silent = true;
+      } else if (!prev.silent && next.silentAlerted) {
+        if (raise("gateway_recovered", "low", "Gateway is reporting again.")) next.silentAlerted = false;
+      }
+      const unreported = prev.unreportedDropped ?? 0;
+      if (unreported > 0 && raise("gateway_dropped", "high", `Gateway dropped ${unreported} event(s) it could not forward.`)) {
+        next.unreportedDropped = 0;
+      }
+      // Write only on a change: the first mark, or an alert going out.
+      if (raised || next.silent !== prev.silent || next.silentAlerted !== this.alerted(prev)) {
+        this.store(tx, next, nowDate.toISOString());
       }
     });
     if (raised) this.opts.onAlert?.();
+  }
+
+  /** Whether a check at `now` has something to mark or an alert that is due. */
+  private owes(tx: Pick<Db, "select">, s: GatewayState, now: number): boolean {
+    const told = this.alerted(s);
+    if (this.quiet(s, now)) {
+      if (!s.silent) return true; // the first mark
+      if (!told && systemAlertDue(tx, "gateway_silent", SUBJECT, now)) return true;
+    } else if (!s.silent && told && systemAlertDue(tx, "gateway_recovered", SUBJECT, now)) {
+      return true;
+    }
+    return (s.unreportedDropped ?? 0) > 0 && systemAlertDue(tx, "gateway_dropped", SUBJECT, now);
   }
 
   status(): PipelineStatus["gateway"] {

@@ -237,6 +237,20 @@ by there being no channel to tell, is deferred, not dropped: it is retried on ev
 until it is raised. `gateway_recovered` is raised only after a `gateway_silent` that was
 actually sent, so an outage nobody was told about does not end with a recovery message.
 
+(Amended during implementation.) The same deferred-not-dropped rule applies to every system
+alert code, not only `gateway_silent`:
+
+- `channel_failing`: an "announced" marker is kept per failing channel. Until a
+  `channel_failing` has actually been raised for the current failure, it is retried on every
+  later failed attempt and on every worker tick. `channel_recovered` is raised only after an
+  announced failure, and is itself retried until it goes out; a channel that fails again
+  before its recovery was announced is not announced twice.
+- `alerts_expired`: expired alerts not yet named in a raised alert are kept as a count and
+  retried on the tick; the next alert carries the whole count.
+- `gateway_recovered` is retried until it goes out, and `gateway_dropped` is retried while
+  unreported drops remain, on each report and each check, not only when the count grows.
+- `backlog_summary` is exempt from the hourly limit and needs no deferral.
+
 (Amended during implementation.) The `backlog_summary` message gives the counts by severity
 and the time range, names the top five tokens by number of queued alerts (the rest as a
 count), and ends with a pointer in words — "See Alert deliveries in the console." — not a

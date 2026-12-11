@@ -190,6 +190,84 @@ describe("GatewayMonitor", () => {
     expect(a[1]!.system.message).toContain("dropped 5 "); // 3 + 2
   });
 
+  it("retries unreported drops on a later report even when nothing new was dropped", async () => {
+    const s = await setup();
+    s.monitor.report(rep({ dropped: 5 }));
+    s.clock.t += 10 * 60_000;
+    s.monitor.report(rep({ dropped: 8 })); // +3, limited
+    s.clock.t += HOUR;
+    s.monitor.report(rep({ dropped: 8 })); // nothing new; the 3 are still owed
+    const a = s.systemAlerts("gateway_dropped");
+    expect(a.map((x) => x.system.message)).toEqual([
+      "Gateway dropped 5 event(s) it could not forward.",
+      "Gateway dropped 3 event(s) it could not forward.",
+    ]);
+    s.clock.t += 30_000;
+    s.monitor.report(rep({ dropped: 8 }));
+    expect(s.systemAlerts("gateway_dropped")).toHaveLength(2);
+  });
+
+  it("retries unreported drops on the check when the gateway goes quiet", async () => {
+    const s = await setup();
+    s.monitor.report(rep({ dropped: 5 }));
+    s.clock.t += 10 * 60_000;
+    s.monitor.report(rep({ dropped: 8 })); // +3, limited; then no more reports
+    s.monitor.check(T0 + 30 * 60_000);
+    expect(s.systemAlerts("gateway_dropped")).toHaveLength(1);
+    s.monitor.check(T0 + HOUR + 1_000);
+    expect(s.systemAlerts("gateway_dropped").map((x) => x.system.message)).toEqual([
+      "Gateway dropped 5 event(s) it could not forward.",
+      "Gateway dropped 3 event(s) it could not forward.",
+    ]);
+    s.monitor.check(T0 + 3 * HOUR);
+    expect(s.systemAlerts("gateway_dropped")).toHaveLength(2);
+  });
+
+  it("a gateway_recovered held back by the hourly limit is raised later", async () => {
+    const s = await setup();
+    const MIN = 60_000;
+    s.monitor.report(rep());
+    s.monitor.check(T0 + 121_000); // silent #1
+    s.clock.t = T0 + 5 * MIN;
+    s.monitor.report(rep()); // recovered #1
+    s.clock.t = T0 + 30 * MIN;
+    s.monitor.report(rep()); // then quiet for good
+    s.monitor.check(T0 + 63 * MIN); // silent #2, an hour after #1
+    expect(s.systemAlerts("gateway_silent")).toHaveLength(2);
+    s.clock.t = T0 + 64 * MIN;
+    s.monitor.report(rep()); // back, but recovered #1 was less than an hour ago
+    expect(s.systemAlerts("gateway_recovered")).toHaveLength(1);
+    expect(s.monitor.status().state).toBe("ok");
+    s.monitor.check(T0 + 66 * MIN);
+    expect(s.systemAlerts("gateway_recovered")).toHaveLength(2);
+    s.monitor.check(T0 + 67 * MIN);
+    s.clock.t = T0 + 68 * MIN;
+    s.monitor.report(rep());
+    expect(s.systemAlerts("gateway_recovered")).toHaveLength(2);
+  });
+
+  it("an outage that resumes before its recovery went out is not announced twice", async () => {
+    const s = await setup();
+    const MIN = 60_000;
+    s.monitor.report(rep());
+    s.monitor.check(T0 + 121_000); // silent #1
+    s.clock.t = T0 + 5 * MIN;
+    s.monitor.report(rep()); // recovered #1
+    s.clock.t = T0 + 30 * MIN;
+    s.monitor.report(rep());
+    s.monitor.check(T0 + 63 * MIN); // silent #2
+    s.clock.t = T0 + 64 * MIN;
+    s.monitor.report(rep()); // recovery held back
+    s.monitor.check(T0 + 64 * MIN + 121_000); // quiet again: the operator's last word is still "silent"
+    expect(s.monitor.status().state).toBe("silent");
+    s.monitor.check(T0 + 3 * HOUR);
+    expect(s.systemAlerts("gateway_silent")).toHaveLength(2);
+    expect(s.systemAlerts("gateway_recovered")).toHaveLength(1);
+    s.clock.t = T0 + 3 * HOUR + MIN;
+    s.monitor.report(rep());
+    expect(s.systemAlerts("gateway_recovered")).toHaveLength(2);
+  });
+
   it("remembers the gateway across an API restart, measuring silence from the restart", async () => {
     for (const v of ENV) delete process.env[v];
     const dir = mkdtempSync(join(tmpdir(), "gwmon-"));

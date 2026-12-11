@@ -11,7 +11,7 @@ import { alertPayloadSchema, type IncidentSeverity } from "@f0/deception-shared"
 import { and, eq } from "drizzle-orm";
 import { buildServer } from "./server.js";
 import { createDb, migrate } from "./db/index.js";
-import { alertChannels, alertDeliveries, alerts } from "./db/schema.js";
+import { alertChannels, alertDeliveries, alerts, pipelineState } from "./db/schema.js";
 import { markLegacyBreakerDisabled } from "./alerts/health.js";
 import { enqueueAlert } from "./alerts/outbox.js";
 import type { AlertPayload, AlertSender } from "./alerts/types.js";
@@ -248,21 +248,92 @@ describe("channel health", () => {
       expect(p?.incidentId).toBe(p?.alertId);
     }));
 
-  it("does not repeat channel_failing within the hour when the channel flaps", () =>
+  it("a channel_failing held back by the hourly limit is raised once the hour has passed", () =>
     withServer(async (s) => {
       await s.makeAFailing();
       await s.recoverA();
       expect(s.channel(s.chA).failingSince).toBeNull();
 
+      // Fails again inside the hour: the limit holds the alert back.
       await s.makeAFailing();
       expect(s.channel(s.chA).failingSince).not.toBeNull();
-      expect(s.codesFor(s.chB).filter((c) => c === "channel_failing")).toHaveLength(1);
+      expect(s.codesFor(s.chB)).toEqual(["channel_failing", "channel_recovered"]);
 
-      // An hour after the first one it may be raised again.
+      // Deferred, not dropped: once the hour has passed it goes out while A still fails.
       s.clock.t += HOUR;
-      await s.recoverA();
-      await s.makeAFailing();
+      await s.tickAfter(0);
+      expect(s.codesFor(s.chB)).toEqual(["channel_failing", "channel_recovered", "channel_failing"]);
+      const last = s.systemFor(s.chB).at(-1);
+      expect(last?.payload.system?.message).toBe(
+        'Alert channel "A" is failing: receiver down. 1 alert(s) queued.',
+      );
+
+      // Announced once: later failures and ticks add nothing.
+      await s.tickAfter(STEP);
+      await s.tickAfter(HOUR);
       expect(s.codesFor(s.chB).filter((c) => c === "channel_failing")).toHaveLength(2);
+
+      // That failure was announced, so its recovery is too. (The head now
+      // retries hourly: give it longer than one step to come round.)
+      s.down.delete(URL_A);
+      await s.tickAfter(2 * HOUR);
+      expect(s.channel(s.chA).failingSince).toBeNull();
+      expect(s.codesFor(s.chB).filter((c) => c === "channel_recovered")).toHaveLength(2);
+    }));
+
+  it("a channel_failing with nobody to tell is raised once a channel can hear it", () =>
+    withServer(async (s) => {
+      const patchB = (enabled: boolean) =>
+        s.app.inject({ method: "PATCH", url: `/api/v1/alert-channels/${s.chB}`, payload: { enabled } });
+      expect((await patchB(false)).statusCode).toBe(200);
+      await s.makeAFailing();
+      expect(s.channel(s.chA).failingSince).not.toBeNull();
+      expect(s.codesFor(s.chB)).toEqual([]);
+
+      expect((await patchB(true)).statusCode).toBe(200);
+      await s.tickAfter(0);
+      expect(s.codesFor(s.chB)).toEqual(["channel_failing"]);
+    }));
+
+  it("channel_recovered follows only a failure that was announced", () =>
+    withServer(async (s) => {
+      // An earlier channel_failing for A went out a moment ago.
+      const iso = new Date(s.clock.t).toISOString();
+      s.db
+        .insert(pipelineState)
+        .values({ key: `system:channel_failing:${s.chA}`, value: iso, updatedAt: iso })
+        .run();
+      await s.makeAFailing();
+      expect(s.codesFor(s.chB)).toEqual([]);
+      await s.recoverA();
+      expect(s.channel(s.chA).failingSince).toBeNull();
+      expect(s.codesFor(s.chB)).toEqual([]);
+      // Recovered before it was ever announced: nothing is owed later either.
+      await s.tickAfter(2 * HOUR);
+      expect(s.codesFor(s.chB)).toEqual([]);
+    }));
+
+  it("a channel_recovered held back by the hourly limit is raised later", () =>
+    withServer(async (s) => {
+      await s.makeAFailing();
+      const failingSince = s.channel(s.chA).failingSince;
+      // An earlier channel_recovered for A went out a moment ago.
+      const iso = new Date(s.clock.t).toISOString();
+      s.db
+        .insert(pipelineState)
+        .values({ key: `system:channel_recovered:${s.chA}`, value: iso, updatedAt: iso })
+        .run();
+      await s.recoverA();
+      expect(s.codesFor(s.chB)).toEqual(["channel_failing"]);
+
+      s.clock.t += HOUR;
+      await s.tickAfter(0);
+      expect(s.codesFor(s.chB)).toEqual(["channel_failing", "channel_recovered"]);
+      expect(s.systemFor(s.chB).at(-1)?.payload.system?.message).toBe(
+        `Alert channel "A" is delivering again after failing since ${failingSince}.`,
+      );
+      await s.tickAfter(2 * HOUR);
+      expect(s.codesFor(s.chB)).toEqual(["channel_failing", "channel_recovered"]);
     }));
 
   it("a success clears failing and sends channel_recovered", () =>
@@ -436,6 +507,33 @@ describe("channel health", () => {
         subject: "outbox",
         message: "2 alert(s) expired undelivered.",
       });
+    }));
+
+  it("expired alerts held back by the hourly limit are counted in a later alerts_expired", () =>
+    withServer(async (s) => {
+      s.down.add(URL_A);
+      s.enqueue([s.chA]);
+      await s.tickAfter(0);
+      s.clock.t = T0 + 30 * MINUTE;
+      s.enqueue([s.chA]);
+
+      const expiredMessages = () =>
+        s
+          .systemFor(s.chB)
+          .filter((r) => r.payload.system?.code === "alerts_expired")
+          .map((r) => r.payload.system?.message);
+      s.clock.t = T0 + 24 * HOUR + MINUTE;
+      await s.worker.tick(); // the first dies: raised
+      expect(expiredMessages()).toEqual(["1 alert(s) expired undelivered."]);
+      s.clock.t = T0 + 24 * HOUR + 31 * MINUTE;
+      await s.worker.tick(); // the second dies inside the hour: held back
+      expect(expiredMessages()).toHaveLength(1);
+
+      s.clock.t = T0 + 25 * HOUR + 2 * MINUTE;
+      await s.worker.tick();
+      expect(expiredMessages()).toEqual(["1 alert(s) expired undelivered.", "1 alert(s) expired undelivered."]);
+      await s.tickAfter(2 * HOUR);
+      expect(expiredMessages()).toHaveLength(2);
     }));
 
   it("alerts_expired does not count a disabled channel's deliveries", () =>
