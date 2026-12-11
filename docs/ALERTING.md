@@ -77,7 +77,7 @@ The worker (`apps/api/src/alerts/worker.ts`) runs inside the API process.
 It wakes on every new alert and every 2 s, and per channel sends one
 delivery at a time, oldest first; channels run concurrently. A send that
 has not settled after 15 s counts as failed (the webhook, Elasticsearch
-and Loki senders give up after 10 s).
+and Loki senders give up after 10 s, the email sender after 12 s).
 
 **Redirects are not followed.** The webhook, Elasticsearch and Loki
 senders treat a `3xx` answer as a failed delivery (`refused redirect`), so

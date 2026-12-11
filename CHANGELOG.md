@@ -522,8 +522,10 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   (XOAUTH2) stopped the API, and the pending delivery stopped it again
   after each restart. It is now a failed delivery. An email session also
   reads at most 32 KiB from the server and lasts at most 12 seconds, so a
-  server sending endless reply lines cannot stall the API or hold the
-  channel test open.
+  server sending endless reply lines cannot hold the channel test open,
+  and before STARTTLS cannot stall the API. After STARTTLS a server with
+  a certificate valid for the configured host can still stall it for
+  some seconds (`docs/SECURITY-OVERVIEW.md`).
 - One RDP connection that sent a TPKT header and nothing else crashed the
   agent and every honeypot on it. Every connection handler now recovers
   from a panic and closes only its own connection.

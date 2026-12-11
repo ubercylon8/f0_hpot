@@ -616,8 +616,9 @@ website clones.
   XOAUTH2 is a failed delivery. Before STARTTLS a fault in the SMTP
   client's handling of an answer also ends as a failed delivery; after it,
   the server has passed certificate checks, the byte count is checked
-  every 20 ms, and a flood of reply lines can hold the API for about 4
-  seconds before the session is cut.
+  every 20 ms, and a flood of reply lines can hold the API for about ten
+  seconds on a fast processor, longer on a slow one, before the session
+  is cut.
 - **What is sent in cleartext.** The API encrypts a delivery only when the
   channel's own settings do. Email is sent over SMTP with STARTTLS when
   the server offers it and in cleartext when it does not: there is no
