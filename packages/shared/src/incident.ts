@@ -40,6 +40,16 @@ export type TriggerEvent = z.infer<typeof triggerEventSchema>;
  */
 export const SOURCE_IP_MAX_LENGTH = 64;
 
+/** Caps on the attacker-controlled fields of an event, in characters (headers: entries). */
+export const EVENT_CAPS = {
+  headerValue: 1024,
+  headers: 32,
+  smtpAddress: 320,
+  path: 2048,
+  dnsName: 255,
+  subject: 200,
+} as const;
+
 /**
  * The fields of a reported event (`POST /api/v1/incidents`) that alert
  * senders read, checked at ingest for every event: agent-reported events
@@ -48,9 +58,34 @@ export const SOURCE_IP_MAX_LENGTH = 64;
 export const reportedEventSchema = z
   .object({
     sourceIp: z.string().max(SOURCE_IP_MAX_LENGTH).optional(),
-    http: z.record(z.string(), z.unknown()).optional(),
-    dns: z.record(z.string(), z.unknown()).optional(),
-    smtp: z.record(z.string(), z.unknown()).optional(),
+    http: z
+      .object({
+        path: z.string().max(EVENT_CAPS.path).optional(),
+        host: z.string().max(EVENT_CAPS.dnsName).optional(),
+        userAgent: z.string().max(EVENT_CAPS.headerValue).optional(),
+        referer: z.string().max(EVENT_CAPS.headerValue).optional(),
+        acceptLanguage: z.string().max(EVENT_CAPS.headerValue).optional(),
+        headers: z
+          .record(z.string(), z.string().max(EVENT_CAPS.headerValue))
+          .refine((h) => Object.keys(h).length <= EVENT_CAPS.headers, {
+            message: `at most ${EVENT_CAPS.headers} headers`,
+          })
+          .optional(),
+      })
+      .passthrough()
+      .optional(),
+    dns: z
+      .object({ queryName: z.string().max(EVENT_CAPS.dnsName).optional() })
+      .passthrough()
+      .optional(),
+    smtp: z
+      .object({
+        from: z.string().max(EVENT_CAPS.smtpAddress).optional(),
+        to: z.string().max(EVENT_CAPS.smtpAddress).optional(),
+        subject: z.string().max(EVENT_CAPS.subject).optional(),
+      })
+      .passthrough()
+      .optional(),
   })
   .passthrough();
 

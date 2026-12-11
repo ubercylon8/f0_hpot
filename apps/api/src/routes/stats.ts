@@ -12,7 +12,7 @@ const DAY_MS = 86_400_000;
  * lastSeenAt are ISO-8601 strings, so cutoffs compare lexicographically.
  */
 export function registerStatsRoutes(app: FastifyInstance, db: Db): void {
-  app.get("/api/v1/stats", async () => {
+  app.get("/api/v1/stats", { config: { permission: "read" } }, async () => {
     const now = Date.now();
     const cutoff = (ms: number) => new Date(now - ms).toISOString();
 

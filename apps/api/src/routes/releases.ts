@@ -12,6 +12,8 @@ import {
 import { releaseKeys } from "../db/schema.js";
 import { eq } from "drizzle-orm";
 import { runTool } from "../codesign.js";
+import { SECRET_UNAVAILABLE } from "../sealed-columns.js";
+import { SealError, type Sealer } from "../sealing.js";
 
 const FILENAME_RE = /^f0-deception-agent-[a-z0-9.-]+$/;
 const VERSION_RE = /^v?[A-Za-z0-9][A-Za-z0-9._-]{0,39}$/;
@@ -48,10 +50,10 @@ function listFiles(dir: string) {
  * GET  /api/v1/release-keys            -> list (raw embeddable public keys)
  * POST /api/v1/agent-releases/sign     -> hash dir + sign {keyId, version?}
  */
-export function registerReleaseRoutes(app: FastifyInstance, db: Db): void {
+export function registerReleaseRoutes(app: FastifyInstance, db: Db, sealer: Sealer): void {
   const dir = process.env.F0_AGENT_RELEASE_DIR ?? "";
 
-  app.post("/api/v1/agent-releases/build", async (request, reply) => {
+  app.post("/api/v1/agent-releases/build", { config: { permission: "releases:write", audit: "release.build" } }, async (request, reply) => {
     const parsed = z
       .object({ version: z.string().regex(VERSION_RE, "invalid version") })
       .safeParse(request.body);
@@ -66,7 +68,7 @@ export function registerReleaseRoutes(app: FastifyInstance, db: Db): void {
       // OUT overrides the Makefile's default (agent/bin) so binaries land
       // directly in F0_AGENT_RELEASE_DIR.
       await runTool("make", ["-C", agentSourceDir(), "release", `OUT=${dir}`], {
-        env: { ...process.env, VERSION: version },
+        env: { ...process.env, VERSION: version }, // runTool drops the F0_ variables
         timeoutMs: 300_000,
       });
     } catch (err) {
@@ -80,7 +82,7 @@ export function registerReleaseRoutes(app: FastifyInstance, db: Db): void {
     return reply.send({ ok: true, version, files: listFiles(dir) });
   });
 
-  app.get("/api/v1/agent-releases", async () => {
+  app.get("/api/v1/agent-releases", { config: { permission: "read" } }, async () => {
     if (!dir || !existsSync(dir)) return { files: [], manifest: null };
     const manifestPath = path.join(dir, "release-manifest.json");
     let manifest: unknown = null;
@@ -90,7 +92,7 @@ export function registerReleaseRoutes(app: FastifyInstance, db: Db): void {
     return { files: listFiles(dir), manifest };
   });
 
-  app.get("/api/v1/agent-releases/:file", async (request, reply) => {
+  app.get("/api/v1/agent-releases/:file", { config: { scope: "enrollment", permission: "read" } }, async (request, reply) => {
     const { file } = request.params as { file: string };
     // Strict filename validation — no path traversal, known prefix only.
     if (!FILENAME_RE.test(file)) {
@@ -105,7 +107,7 @@ export function registerReleaseRoutes(app: FastifyInstance, db: Db): void {
     return reply.send((await import("node:fs")).createReadStream(full));
   });
 
-  app.delete("/api/v1/agent-releases/:file", async (request, reply) => {
+  app.delete("/api/v1/agent-releases/:file", { config: { permission: "releases:write", audit: "release.delete" } }, async (request, reply) => {
     const { file } = request.params as { file: string };
     if (file !== "release-manifest.json" && !FILENAME_RE.test(file)) {
       return reply.badRequest("invalid filename");
@@ -117,29 +119,32 @@ export function registerReleaseRoutes(app: FastifyInstance, db: Db): void {
     }
     unlinkSync(full);
     app.log.warn(`release file deleted: ${file}`);
+    request.audit.target = { type: "release", id: file };
     return reply.send({ ok: true, deleted: file });
   });
 
-  app.post("/api/v1/release-keys", async (request, reply) => {
+  app.post("/api/v1/release-keys", { config: { permission: "releases:write", audit: "release_key.create" } }, async (request, reply) => {
     const parsed = z
       .object({ label: z.string().min(1).max(200) })
       .safeParse(request.body);
     if (!parsed.success) {
       return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
     }
-    const key = generateReleaseKey(db, parsed.data.label);
+    const key = generateReleaseKey(db, sealer, parsed.data.label);
+    request.audit.target = { type: "release_key", id: key.id };
+    request.audit.detail = { label: key.label };
     app.log.warn(
       `release key ${key.id} ("${key.label}") generated — private key lives in the DB; protect it`,
     );
     return reply.code(201).send(key);
   });
 
-  app.get("/api/v1/release-keys", async () => listReleaseKeys(db));
+  app.get("/api/v1/release-keys", { config: { permission: "read" } }, async () => listReleaseKeys(db));
 
   // Delete a signing key. Note: deployed agents embed a public key at
   // build time — deleting the key it belongs to means you can no longer
   // sign updates those agents will accept (they keep their embedded key).
-  app.delete("/api/v1/release-keys/:id", async (request, reply) => {
+  app.delete("/api/v1/release-keys/:id", { config: { permission: "releases:write", audit: "release_key.delete" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
     const result = db.delete(releaseKeys).where(eq(releaseKeys.id, id)).run();
     if (result.changes === 0) return reply.notFound("release key not found");
@@ -147,7 +152,7 @@ export function registerReleaseRoutes(app: FastifyInstance, db: Db): void {
     return reply.send({ ok: true });
   });
 
-  app.post("/api/v1/agent-releases/sign", async (request, reply) => {
+  app.post("/api/v1/agent-releases/sign", { config: { permission: "releases:write", audit: "release.sign" } }, async (request, reply) => {
     const parsed = z
       .object({
         keyId: z.string().min(1),
@@ -163,7 +168,17 @@ export function registerReleaseRoutes(app: FastifyInstance, db: Db): void {
     const version =
       parsed.data.version ??
       `dev-${new Date().toISOString().slice(0, 10).replaceAll("-", "")}`;
-    const manifest = signReleaseDir(db, parsed.data.keyId, dir, version);
+    request.audit.detail = { keyId: parsed.data.keyId, version };
+    let manifest: ReturnType<typeof signReleaseDir>;
+    try {
+      manifest = signReleaseDir(db, sealer, parsed.data.keyId, dir, version);
+    } catch (err) {
+      if (err instanceof SealError) {
+        request.log.warn(err.message); // names table, column and row id, never a value
+        return reply.badRequest(SECRET_UNAVAILABLE);
+      }
+      throw err;
+    }
     if (!manifest) {
       return reply.badRequest(
         "unknown keyId, or no f0-deception-agent-* binaries in the release dir",

@@ -1,6 +1,7 @@
 import Fastify from "fastify";
 import sensible from "@fastify/sensible";
 import rateLimit from "@fastify/rate-limit";
+import { retentionStatusSchema } from "@f0/deception-shared";
 import { createDb, migrate } from "./db/index.js";
 import { registerTokenRoutes } from "./routes/tokens.js";
 import { registerAlertRoutes } from "./routes/alerts.js";
@@ -12,6 +13,8 @@ import { registerStatusRoutes } from "./routes/status.js";
 import { outboxStatus, registerPipelineRoutes } from "./routes/pipeline.js";
 import { registerCodeSignRoutes } from "./routes/codesign.js";
 import { registerEnrollmentRoutes } from "./routes/enrollment.js";
+import { registerAuditRoutes } from "./routes/audit.js";
+import { recordAudit, registerAudit, SYSTEM_ACTOR } from "./audit.js";
 import { ChannelHealth } from "./alerts/health.js";
 import { GatewayMonitor } from "./alerts/gateway-monitor.js";
 import { AlertPipeline } from "./alerts/pipeline.js";
@@ -19,8 +22,14 @@ import { senders as defaultSenders } from "./alerts/senders.js";
 import { ThrottleStore } from "./alerts/throttle.js";
 import type { AlertSender } from "./alerts/types.js";
 import { DeliveryWorker } from "./alerts/worker.js";
-import { buildAuthContext, isOpenMode, makeAuthHook } from "./auth.js";
+import { assertStartable, buildAuthContext, isOpenMode, StartupError } from "./auth.js";
+import { collectRoutes, makeAuthHook } from "./route-access.js";
+import { envAdminLastUsedAt } from "./principal.js";
+import { initSealing } from "./sealing.js";
+import { SEALED_COLUMNS, sealAllPlaintext, scrubIfPending, scrubPending } from "./sealed-columns.js";
 import { createGeoLookup } from "./geoip.js";
+import { backfillVault } from "./vault.js";
+import { retentionConfig, RetentionSweep } from "./retention.js";
 import {
   AGENT_INCIDENT_LIMIT,
   DEFAULT_LIMIT,
@@ -40,9 +49,18 @@ export function buildServer(
   opts: { dbPath?: string; senders?: Record<string, AlertSender>; now?: () => number } = {},
 ) {
   const now = opts.now ?? Date.now;
+  // Refuses (StartupError) a retention that is not a whole number of days,
+  // before anything touches the database.
+  const retention = retentionStatusSchema.parse(retentionConfig(process.env));
   const dbPath = opts.dbPath ?? process.env.F0_DB_PATH ?? "./f0_deception.db";
   const db = createDb(dbPath);
   migrate(db);
+  const authCtx = buildAuthContext();
+  // Refuses (StartupError) to serve with no credentials unless F0_OPEN_MODE=1.
+  assertStartable(db, authCtx);
+  // Refuses (StartupError) to start when the master key cannot open the
+  // stored secrets; with no key and nothing sealed, plaintext mode.
+  const sealer = initSealing(db, process.env, new Date(now()));
 
   const app = Fastify({
     logger: true,
@@ -50,8 +68,27 @@ export function buildServer(
     // Name the proxy alone (never a network): see spec §4.2.
     trustProxy: parseTrustedProxies(process.env.F0_TRUSTED_PROXIES),
   });
+  // Rule 2: seal what is still plaintext, before the server listens (ready()
+  // runs onReady hooks first; a throw fails the start). Batches of
+  // SEAL_BATCH_ROWS rows yield to the event loop in between. A sealed value
+  // read alongside that does not open is logged (table, column, row id).
+  // Then, if sealing replaced anything (now or at a start whose scrub never
+  // finished), compact the file so the old plaintext is gone from it; a
+  // failed scrub is logged and retried at the next start, never fatal.
+  // The delivery worker starts only after all of this (startServer).
+  app.addHook("onReady", async () => {
+    await sealAllPlaintext(db, sealer, SEALED_COLUMNS, new Date(now()), (message) => app.log.warn(message));
+    scrubIfPending(db, { info: (m) => app.log.info(m), error: (m) => app.log.error(m) });
+  });
+  // Every route declares its access in `config` (route-access.ts); this
+  // records them as they register, so it must precede every route.
+  const routes = collectRoutes(app);
+  app.decorateRequest("principal", null);
+  app.decorateRequest("refusal", null);
+  // Before the rate-limit and auth hooks (added in app.after below), so
+  // every request, refused or not, has request.audit when its row is written.
+  registerAudit(app, db, now);
   app.register(sensible);
-  const authCtx = buildAuthContext();
   // Generous global ceiling; sensitive public endpoints tighten it per-route.
   // Incident ingest is limited per authenticated principal (rate-limit.ts).
   app.register(rateLimit, {
@@ -75,32 +112,61 @@ export function buildServer(
       if (req.routeOptions.config?.rateLimit != null) return;
       await globalLimit.call(this, req, reply);
     });
-    app.addHook("onRequest", makeAuthHook(db, authCtx));
+    app.addHook("onRequest", makeAuthHook(db, authCtx, now));
   });
   if (isOpenMode(db, authCtx)) {
     app.log.warn(
-      "API AUTH IS OPEN: no F0_ADMIN_TOKEN/F0_INTERNAL_SECRET set and no API " +
-        "keys exist. All console routes are unauthenticated until you set " +
-        "F0_ADMIN_TOKEN or create a key via POST /api/v1/auth/keys.",
+      "API AUTH IS OPEN (F0_OPEN_MODE=1): no F0_ADMIN_TOKEN/F0_INTERNAL_SECRET " +
+        "set and no API keys exist. All console routes are unauthenticated until " +
+        "you set F0_ADMIN_TOKEN or create a key via POST /api/v1/auth/keys.",
+    );
+    recordAudit(db, { actor: SYSTEM_ACTOR, action: "system.open_mode", outcome: "ok" }, new Date(now()));
+  }
+  if (sealer.mode === "plaintext") {
+    // initSealing has written the system.plaintext_mode audit row.
+    app.log.warn(
+      "SECRETS ARE STORED IN PLAINTEXT: F0_MASTER_KEY is not set. Signing keys, " +
+        "certificates, channel secrets and captured credentials are readable by " +
+        "anyone who reads the database. Set F0_MASTER_KEY or F0_MASTER_KEY_FILE " +
+        "(openssl rand -base64 32) to encrypt them at the next start.",
     );
   }
 
   // Alert outbox: ingest enqueues inside its transaction, the worker delivers.
   // The worker is started by the entry point below, never here (tests tick it).
   const senders = opts.senders ?? defaultSenders;
-  const worker = new DeliveryWorker(db, { senders, now });
+  const worker = new DeliveryWorker(db, { senders, now, sealer });
   const throttle = new ThrottleStore({
     maxPerMinute: positiveIntEnv("F0_MAX_ALERTS_PER_MINUTE", 1),
     maxPerTokenPerMinute: positiveIntEnv("F0_MAX_ALERTS_PER_TOKEN_PER_MINUTE", 10),
   });
   const maxAgeHours = positiveIntEnv("F0_ALERT_MAX_AGE_HOURS", 24);
-  const pipeline = new AlertPipeline(db, worker, throttle, { maxAgeHours, now, senders });
+  const pipeline = new AlertPipeline(db, worker, throttle, { maxAgeHours, now, senders, sealer });
   const health = new ChannelHealth(db, { maxAgeHours, now });
   const gatewayMonitor = new GatewayMonitor(db, { maxAgeHours, now, onAlert: () => worker.nudge() });
-  // The one onTick hook: the sweep, the gateway check and the channel health
-  // check are independent, so a throw from one must not skip the others.
+  const retentionSweep = new RetentionSweep(db, retention, {
+    info: (m) => app.log.info(m),
+    error: (m) => app.log.error(m),
+  });
+  // The one onTick hook: the vault backfill, the retention sweep, the
+  // pipeline sweep, the gateway check and the channel health check are
+  // independent, so a throw from one must not skip the others.
   worker.setHooks({
     onTick: (t) => {
+      try {
+        // Rewrites events stored before the vault, a batch a tick; returns
+        // at once when done. The pass that finishes compacts the database.
+        backfillVault(db, sealer, undefined, { info: (m) => app.log.info(m), error: (m) => app.log.error(m) });
+      } catch (err) {
+        app.log.error({ err }, "vault backfill failed");
+      }
+      try {
+        // At most hourly (the first tick after a start runs it); after the
+        // backfill, so values it moves this tick are swept by their age.
+        retentionSweep.runIfDue(t);
+      } catch (err) {
+        app.log.error({ err }, "retention sweep failed");
+      }
       try {
         pipeline.sweep(t);
       } catch (err) {
@@ -133,18 +199,23 @@ export function buildServer(
   });
 
   app.after(() => {
-    registerAuthRoutes(app, db, authCtx);
-    registerTokenRoutes(app, db, pipeline, geo, now);
-    registerAlertRoutes(app, db, pipeline, now);
+    registerAuthRoutes(app, db, authCtx, now);
+    registerTokenRoutes(app, db, pipeline, geo, sealer, now);
+    registerAlertRoutes(app, db, pipeline, sealer, now);
     registerPipelineRoutes(app, db, { worker, gatewayMonitor, now });
     registerAgentRoutes(app, db);
-    registerReleaseRoutes(app, db);
-    registerCodeSignRoutes(app, db);
+    registerReleaseRoutes(app, db, sealer);
+    registerCodeSignRoutes(app, db, sealer);
     registerEnrollmentRoutes(app, db);
+    registerAuditRoutes(app, db);
     registerStatsRoutes(app, db);
     registerStatusRoutes(app, {
       geoEnabled: geo.enabled,
       isOpenMode: () => isOpenMode(db, authCtx),
+      secretsAtRest: sealer.mode,
+      envAdminLastUsedAt: () => envAdminLastUsedAt(db),
+      secretsScrubPending: () => scrubPending(db),
+      retention,
       pipeline: () => ({
         outbox: outboxStatus(db, now()),
         gateway: gatewayMonitor.status(),
@@ -152,15 +223,37 @@ export function buildServer(
     });
   });
 
-  return { app, db, worker, pipeline };
+  return { app, db, worker, pipeline, routes, sealer };
+}
+
+/**
+ * Listen, then start the delivery worker. listen() runs the onReady hooks
+ * first (sealing and the scrub), so no delivery goes out before they have
+ * finished, and none at all when they fail. Rejects with listen()'s error.
+ */
+export async function startServer(
+  built: Pick<ReturnType<typeof buildServer>, "app" | "worker">,
+  at: { port: number; host: string },
+): Promise<string> {
+  const address = await built.app.listen(at);
+  built.worker.start();
+  return address;
 }
 
 if (process.argv[1] && import.meta.url.endsWith(process.argv[1].split("/").pop()!)) {
-  const { app, worker } = buildServer();
-  worker.start();
+  let built: ReturnType<typeof buildServer>;
+  try {
+    built = buildServer();
+  } catch (err) {
+    if (err instanceof StartupError) {
+      process.stderr.write(`${err.message}\n`);
+      process.exit(1);
+    }
+    throw err;
+  }
+  const { app } = built;
   const port = Number(process.env.F0_API_PORT ?? 8443);
-  app
-    .listen({ port, host: "0.0.0.0" })
+  startServer(built, { port, host: "0.0.0.0" })
     .then((addr) => app.log.info(`f0_deception API listening on ${addr}`))
     .catch((err) => {
       app.log.error(err);

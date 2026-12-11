@@ -11,7 +11,63 @@ export function createDb(path: string): Db {
   const sqlite = new Database(path);
   sqlite.pragma("journal_mode = WAL");
   sqlite.pragma("foreign_keys = ON");
+  // Overwrite deleted and replaced content with zeros, so a value replaced by
+  // its sealed form (or deleted) leaves no copy in free space, freed overflow
+  // pages or the WAL (see sealAllPlaintext's checkpoint).
+  sqlite.pragma("secure_delete = ON");
   return drizzle(sqlite, { schema });
+}
+
+export interface ScrubResult {
+  /** VACUUM and a truncating WAL checkpoint both succeeded (a busy checkpoint is not success). */
+  ok: boolean;
+  /** Why it failed: SQLite's message, which names no stored value. */
+  reason?: string;
+  ms: number;
+}
+
+/**
+ * Rewrite the database so nothing that earlier writes freed or replaced is
+ * left in it: VACUUM (which drops free pages and the stale cells that page
+ * splits leave in pages still in use), then a truncating WAL checkpoint
+ * (which empties the WAL, old page images included). For any change that
+ * replaces values which must not stay on disk; secure_delete covers later
+ * writes, but not what an earlier connection without it left behind.
+ *
+ * It rewrites the whole file: it takes time in proportion to the database
+ * and transiently needs free disk of about twice its size (VACUUM's
+ * temporary copy, then the WAL holding every page). Logs one info line
+ * before and one after, with the duration. Never throws.
+ */
+export function scrubFreedPages(db: Db, log: { info(message: string): void }): ScrubResult {
+  const client = (db as unknown as { $client: Database.Database }).$client;
+  log.info("Compacting the database (VACUUM): this rewrites the whole file and can take a while on a large database.");
+  const started = performance.now();
+  let result: Omit<ScrubResult, "ms">;
+  try {
+    client.exec("VACUUM");
+    result = truncateWal(db)
+      ? { ok: true }
+      : { ok: false, reason: "the WAL checkpoint was blocked by another reader" };
+  } catch (err) {
+    result = { ok: false, reason: err instanceof Error ? err.message : String(err) };
+  }
+  const ms = Math.round(performance.now() - started);
+  log.info(`Database compaction ${result.ok ? "finished" : "did not finish"} after ${ms} ms.`);
+  return { ...result, ms };
+}
+
+/**
+ * A truncating WAL checkpoint: every page in the WAL is copied into the
+ * database file and the WAL is emptied, so the old page images it held
+ * (deleted or replaced values among them) are gone from it. Run it outside
+ * any transaction. Returns false when a reader kept it from finishing
+ * (SQLITE_BUSY); throws what SQLite throws otherwise.
+ */
+export function truncateWal(db: Db): boolean {
+  const client = (db as unknown as { $client: Database.Database }).$client;
+  const [checkpoint] = client.pragma("wal_checkpoint(TRUNCATE)") as { busy: number }[];
+  return checkpoint !== undefined && checkpoint.busy === 0;
 }
 
 export function migrate(db: Db): void {
@@ -235,10 +291,82 @@ export function migrate(db: Db): void {
     backfillLabels(client);
   }
   addColumnIfMissing(client, "api_keys", "last_used_at", "last_used_at TEXT");
+  // Keys created before roles existed keep the full power they had.
+  addColumnIfMissing(client, "api_keys", "role", "role TEXT NOT NULL DEFAULT 'admin'");
+  // Null: the key never expires. created_by is the label of the principal that made it.
+  addColumnIfMissing(client, "api_keys", "expires_at", "expires_at TEXT");
+  addColumnIfMissing(client, "api_keys", "created_by", "created_by TEXT");
+  // Console sessions (sessions.ts). id_hash is the SHA-256 of the cookie
+  // value; the value itself is never stored. A session belongs to a key
+  // (and dies with it) or to the environment admin token (and dies when the
+  // token changes): exactly one of key_id and admin_token_hash is set.
+  client.exec(`
+    CREATE TABLE IF NOT EXISTS sessions (
+      id_hash TEXT PRIMARY KEY,
+      key_id TEXT REFERENCES api_keys(id) ON DELETE CASCADE,
+      admin_token_hash TEXT,
+      created_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      source_ip TEXT,
+      user_agent TEXT,
+      CONSTRAINT sessions_one_owner CHECK ((key_id IS NULL) <> (admin_token_hash IS NULL))
+    );
+    CREATE INDEX IF NOT EXISTS sessions_expires_idx ON sessions (expires_at);
+  `);
   addColumnIfMissing(client, "agents", "memo", "memo TEXT");
+  // Who did what (audit.ts): insert-only; detail is JSON and never a secret.
+  client.exec(`
+    CREATE TABLE IF NOT EXISTS audit_log (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      at TEXT NOT NULL,
+      actor_kind TEXT NOT NULL,
+      actor_id TEXT,
+      actor_label TEXT,
+      role TEXT,
+      action TEXT NOT NULL,
+      target_type TEXT,
+      target_id TEXT,
+      source_ip TEXT,
+      outcome TEXT NOT NULL,
+      detail TEXT
+    );
+    CREATE INDEX IF NOT EXISTS audit_log_at_idx ON audit_log (at);
+    CREATE INDEX IF NOT EXISTS audit_log_action_idx ON audit_log (action, id);
+  `);
   client.exec(
     "CREATE INDEX IF NOT EXISTS incidents_source_ip_idx ON incidents (source_ip)",
   );
+  // Data keys for sealed values (sealing.ts). `wrapped` is the data key
+  // under the master key, which never enters the database.
+  client.exec(`
+    CREATE TABLE IF NOT EXISTS data_keys (
+      id TEXT PRIMARY KEY,
+      wrapped TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+  `);
+  // Captured credentials (vault.ts), split out of incident events at
+  // ingest. `sealed` says whether `value` is sealed: the value is
+  // attacker-chosen, so its own first characters cannot say so.
+  client.exec(`
+    CREATE TABLE IF NOT EXISTS incident_secrets (
+      id TEXT PRIMARY KEY,
+      incident_id TEXT NOT NULL REFERENCES incidents(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      value TEXT NOT NULL,
+      sealed INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      UNIQUE (incident_id, name)
+    );
+    CREATE INDEX IF NOT EXISTS incident_secrets_created_idx ON incident_secrets (created_at);
+  `);
+  // The retention sweep (retention.ts) and the incident detail route find an
+  // incident's alerts by it.
+  client.exec("CREATE INDEX IF NOT EXISTS alerts_incident_idx ON alerts (incident_id)");
+  // Deleting an alert cascades to its deliveries through it, and the
+  // retention sweep's "still being delivered" check joins on it; without it
+  // each lookup scans alert_deliveries.
+  client.exec("CREATE INDEX IF NOT EXISTS alert_deliveries_alert_idx ON alert_deliveries (alert_id)");
 }
 
 /** Adds the column unless it exists; returns whether it added it. */

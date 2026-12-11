@@ -49,3 +49,20 @@ export const alertChannelKindSchema = z.enum([
   "loki",
 ]);
 export type AlertChannelKind = z.infer<typeof alertChannelKindSchema>;
+
+/** Run state of one sensor, as the agent reports it in a heartbeat. */
+export const sensorStateSchema = z.object({
+  id: z.string().min(1).max(64),
+  kind: z.string().min(1).max(32),
+  state: z.enum(["running", "failed"]),
+  error: z.string().max(500).optional(),
+  panics: z.number().int().min(0),
+});
+export type SensorState = z.infer<typeof sensorStateSchema>;
+
+export const heartbeatSensorsSchema = z.array(sensorStateSchema).max(64);
+export type HeartbeatSensors = z.infer<typeof heartbeatSensorsSchema>;
+
+/** What the API and console say about a sensor; `unknown` until a heartbeat reports it. */
+export const sensorRunStateSchema = z.enum(["running", "failed", "unknown"]);
+export type SensorRunState = z.infer<typeof sensorRunStateSchema>;

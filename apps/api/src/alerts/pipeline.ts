@@ -6,6 +6,9 @@ import type { IncidentSeverity, TriggerEvent } from "@f0/deception-shared";
 import { eq } from "drizzle-orm";
 import type { Db } from "../db/index.js";
 import { alertChannels, incidents, tokens } from "../db/schema.js";
+import { openChannelConfig, SECRET_UNAVAILABLE } from "../sealed-columns.js";
+import { SealError, type Sealer } from "../sealing.js";
+import { redactEvent, redactStored } from "../vault.js";
 import { enqueueAlert, type DbOrTx } from "./outbox.js";
 import { channelsFor } from "./routing.js";
 import { senders as defaultSenders } from "./senders.js";
@@ -42,6 +45,8 @@ export class AlertPipeline {
       maxAgeHours: number;
       now?: () => number;
       senders?: Record<string, AlertSender>;
+      /** Opens the channel's secret fields for a test send. */
+      sealer: Sealer;
     },
   ) {
     this.now = opts.now ?? Date.now;
@@ -110,7 +115,7 @@ export class AlertPipeline {
   /**
    * Sends a sample alert to one channel now, outside the outbox: nothing is
    * recorded and the channel's health is untouched. Throws what the sender
-   * throws.
+   * throws, or an Error saying the stored secret could not be opened.
    */
   async testChannel(channelId: string): Promise<void> {
     const channel = this.db
@@ -121,8 +126,26 @@ export class AlertPipeline {
     if (!channel) throw new Error("channel not found");
     const sender = this.senders[channel.kind];
     if (!sender) throw new Error(`unknown channel kind: ${channel.kind}`);
+    let config: Record<string, unknown>;
+    try {
+      config = openChannelConfig(this.opts.sealer, channel.id, channel.config as Record<string, unknown>);
+    } catch (err) {
+      if (err instanceof SealError) {
+        // The SealError names table, column and row id, never a value.
+        console.warn(`channel test of ${channel.id} failed: ${err.message}`);
+        throw new Error(SECRET_UNAVAILABLE);
+      }
+      throw err;
+    }
     const nowIso = new Date(this.now()).toISOString();
-    await sender.send(channel.config as Record<string, unknown>, {
+    const event: TriggerEvent = {
+      kind: "http",
+      tokenHint: "test00000000",
+      timestamp: nowIso,
+      sourceIp: "127.0.0.1",
+      http: { method: "GET", host: "test.tokens.invalid", path: "/test" },
+    };
+    await sender.send(config, {
       alertId: "test",
       kind: "incident",
       receivedAt: nowIso,
@@ -131,13 +154,8 @@ export class AlertPipeline {
       severity: "low",
       incidentId: "test",
       seenAt: nowIso,
-      event: {
-        kind: "http",
-        tokenHint: "test00000000",
-        timestamp: nowIso,
-        sourceIp: "127.0.0.1",
-        http: { method: "GET", host: "test.tokens.invalid", path: "/test" },
-      },
+      // A sample event, sent as every alert is: through the vault's redaction.
+      event: redactEvent(event) as TriggerEvent,
     });
   }
 
@@ -184,7 +202,9 @@ export class AlertPipeline {
           severity: spec.severity,
           seenAt: last?.seenAt ?? spec.lastAt,
           receivedAt: last?.receivedAt ?? spec.lastAt,
-          event: (last?.event ?? {}) as TriggerEvent,
+          // The incident may predate the vault: its stored event can still
+          // hold a captured credential, which a digest must not carry.
+          event: (last ? redactStored(last.event) : {}) as TriggerEvent,
           digest: {
             suppressedCount: spec.suppressedCount,
             firstAt: spec.firstAt,

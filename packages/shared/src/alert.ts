@@ -20,6 +20,11 @@ export const systemAlertCodeSchema = z.enum([
   "gateway_silent",
   "gateway_recovered",
   "gateway_dropped",
+  "agent_silent",
+  "agent_recovered",
+  "sensor_failed",
+  "agent_report_refused",
+  "agent_enroll_refused",
 ]);
 export type SystemAlertCode = z.infer<typeof systemAlertCodeSchema>;
 
