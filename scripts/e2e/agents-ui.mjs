@@ -632,7 +632,9 @@ try {
       // The deleted key's toast.
       await keyRow.getByRole("button", { name: "delete", exact: true }).click();
       await keyRow.getByRole("button", { name: "confirm delete" }).click();
-      const toastText = (await p.locator("[data-sonner-toast]", { hasText: "deleted" }).first().textContent()) ?? "";
+      const toast = p.locator("[data-sonner-toast]", { hasText: "deleted" }).filter({ hasText: "lbl" }).first();
+      await toast.waitFor();
+      const toastText = (await toast.textContent()) ?? "";
       inert("key deleted toast", toastText, "[U+202E]", "[U+200B]");
 
       // The enrollment token, in the Add agent dialog's managed list.

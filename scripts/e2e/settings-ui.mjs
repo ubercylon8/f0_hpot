@@ -223,7 +223,10 @@ try {
     const row = card(page, "Access keys").locator("tbody tr", { hasText: `inert` }).filter({ hasText: RUN }).first();
     await row.getByRole("button", { name: "revoke", exact: true }).click();
     await row.getByRole("button", { name: "confirm revoke" }).click();
-    const toastText = (await page.locator("[data-sonner-toast]", { hasText: "revoked" }).first().textContent()) ?? "";
+    // This key's toast: an earlier check's may still be on screen.
+    const toast = page.locator("[data-sonner-toast]", { hasText: "revoked" }).filter({ hasText: "inert" }).first();
+    await toast.waitFor();
+    const toastText = (await toast.textContent()) ?? "";
     inert("revoke toast", toastText, "[U+202E]", "[U+200B]");
   });
 
