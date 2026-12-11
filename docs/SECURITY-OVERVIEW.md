@@ -509,7 +509,7 @@ been tampered with ([`docs/ALERTING.md`](ALERTING.md#system-alerts)):
 |---|---|---|
 | `agent_silent` | An agent with at least one enabled sensor has sent no heartbeat for 5 minutes, counted from the later of its last heartbeat and the API's start | high |
 | `agent_recovered` | That agent is heard from again | low |
-| `sensor_failed` | A heartbeat reports a sensor turning `failed`, its error changing while failed, or its panic count rising | high |
+| `sensor_failed` | A heartbeat reports a sensor turning `failed`, its error changing while failed, or its panic count rising (the first report after the agent restarted: any panic it counts) | high |
 | `agent_report_refused` | An agent reported a token it was not given | high |
 | `agent_enroll_refused` | An enrollment under an enrolled hostname was refused | medium |
 
@@ -700,6 +700,13 @@ nobody assumes it is.
   account and is not encrypted.
 - **The SSH library's own goroutines are outside the sensor's panic
   guard.** A panic there would stop the agent.
+- **Self-update compares with the running version only.** An agent
+  applies any validly signed release whose version is higher than the one
+  it runs, not only the latest, and it keeps no record of the highest
+  version it has installed. Whoever can serve the manifest URL can offer
+  an older signed release, as long as it is newer than the running one;
+  after an operator installs an older release by hand, the agent accepts
+  again every signed release above it.
 - **The gateway's Semgrep rules are a syntactic guard, not a sandbox**
   ([Edge rules](#edge-rules-and-how-each-is-enforced)).
 - **Website clone, even with private addresses blocked:** a NAT64 prefix

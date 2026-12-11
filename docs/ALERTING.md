@@ -261,7 +261,7 @@ raised at most once an hour.
 | `gateway_dropped` | A gateway report shows newly dropped events | high |
 | `agent_silent` | An agent with at least one enabled sensor has sent no heartbeat for 5 minutes, counted from the API's start when that is later. Raised once per silence, not hourly | high |
 | `agent_recovered` | An agent announced as silent sends a heartbeat again | low |
-| `sensor_failed` | A heartbeat reports a sensor turning `failed`, its error text changing while it is failed, or its panic count rising. Several sensors of one kind failing on one host arrive as one alert. Not repeated while a sensor stays failed | high |
+| `sensor_failed` | A heartbeat reports a sensor turning `failed`, its error text changing while it is failed, or its panic count rising (the first report after the agent restarted: any panic it counts). Several sensors of one kind failing on one host arrive as one alert. Not repeated while a sensor stays failed | high |
 | `agent_report_refused` | An agent reported an incident for a token it was not given, or for one it was given that has since been hard-deleted (the report is refused with `422` and recorded nowhere but the audit log). After a honeypot token is deleted, its agent's spooled triggers raise this as a false alarm: see `docs/AGENT-GUIDE.md`, "Trigger spool" | high |
 | `agent_enroll_refused` | An enrollment under a hostname that is already enrolled was refused (`409`); unless that host was reinstalled, someone holding an enrollment token tried to take its place | medium |
 

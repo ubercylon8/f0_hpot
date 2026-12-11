@@ -353,6 +353,31 @@ describe("sensor state from heartbeats", () => {
     expect((await s.listed(a.agentId)).sensors[0]).toMatchObject({ state: "running", stateError: null, panics: 0 });
   });
 
+  it("panics counted after a restart are raised even when the new count is below the stored one", async () => {
+    const s = await setup();
+    const a = await s.agent("host-a");
+    const id = a.sensorId;
+    await s.beat(a, [{ id, kind: "ssh", state: "running", panics: 5 }]);
+    expect(s.systemAlerts("sensor_failed")).toHaveLength(1);
+    // The agent restarted and its sensor panicked twice before the first heartbeat.
+    s.clock.t = T0 + HOUR + 1;
+    await s.beat(a, [{ id, kind: "ssh", state: "running", panics: 2 }]);
+    expect(s.systemAlerts("sensor_failed")).toHaveLength(2);
+    expect(s.systemAlerts("sensor_failed")[1]?.system.message).toBe(
+      "Sensor ssh on host-a panicked. 2 panic(s) since the agent restarted.",
+    );
+    expect(s.sensorRow(id)?.panics).toBe(2);
+    // From there the count rises from the new one, as before.
+    s.clock.t = T0 + 3 * HOUR;
+    await s.beat(a, [{ id, kind: "ssh", state: "running", panics: 2 }]);
+    expect(s.systemAlerts("sensor_failed")).toHaveLength(2);
+    s.clock.t = T0 + 5 * HOUR;
+    await s.beat(a, [{ id, kind: "ssh", state: "running", panics: 3 }]);
+    expect(s.systemAlerts("sensor_failed")[2]?.system.message).toBe(
+      "Sensor ssh on host-a panicked. 3 panic(s) since the agent started, 2 at the previous report.",
+    );
+  });
+
   it("a panic rise held back by the hourly limit is raised after it", async () => {
     const s = await setup();
     const a = await s.agent("host-a");

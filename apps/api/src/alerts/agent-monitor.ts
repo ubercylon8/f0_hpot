@@ -472,7 +472,8 @@ export class AgentMonitor {
 /**
  * The `sensor_failed` message a report calls for, or null when it calls for
  * none: the sensor turned `failed`, its error text changed while `failed`,
- * or its panic count rose.
+ * or its panic count rose. The agent counts panics from its start, so a
+ * count below the stored one means it restarted: every panic in it is new.
  */
 function sensorMessage(
   host: string,
@@ -483,13 +484,17 @@ function sensorMessage(
   const failed = s.state === "failed";
   const entered = failed && stored.state !== "failed";
   const errorChanged = failed && stored.state === "failed" && (s.error ?? null) !== stored.stateError;
-  const rise = s.panics > stored.panics;
+  const restarted = s.panics < stored.panics;
+  const rise = s.panics > (restarted ? 0 : stored.panics);
   if (!entered && !errorChanged && !rise) return null;
   const sensor = `Sensor ${safeText(kind, 32)} on ${host}`;
   const head = failed
     ? `${sensor} failed${s.error ? `: ${safeText(s.error, SENSOR_ERROR_MAX_CHARS)}` : ""}.`
     : `${sensor} panicked.`;
-  return rise ? `${head} ${s.panics} panic(s) since the agent started, ${stored.panics} at the previous report.` : head;
+  if (!rise) return head;
+  return restarted
+    ? `${head} ${s.panics} panic(s) since the agent restarted.`
+    : `${head} ${s.panics} panic(s) since the agent started, ${stored.panics} at the previous report.`;
 }
 
 /** One alert for one or more failures of one subject: up to five quoted, the rest counted. */
