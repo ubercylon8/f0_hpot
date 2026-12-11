@@ -162,7 +162,10 @@ incident row, the alert payload, every channel, the search, the MCP tools —
 therefore sees a redacted event and needs no rule of its own; a new consumer
 cannot leak a credential by forgetting one. The split applies to every
 sender's event, not only an agent's: the gateway never sends those fields, so
-nothing changes for it, and one rule is easier to trust than two.
+nothing changes for it, and one rule is easier to trust than two. The split
+reads only an object `detail`, so a report whose `detail` is anything else
+(an array, a string, `null`) is refused with `400` before anything is
+stored.
 
 ### After the match
 
@@ -248,7 +251,7 @@ exactly one process is the point — every other component gets to assume its
 input came from something that already authenticated.
 
 In `apps/gateway/src` the Semgrep rules `gateway-no-dangerous-import`, `gateway-no-eval` and `gateway-no-process-escape` (`.semgrep.yml`, `scripts/ci/semgrep-test.sh`) forbid importing or requiring `child_process`, `fs` (and any sub-path), `worker_threads`, `vm`, `cluster`, `sqlite`, `inspector` and `repl` (including through `createRequire(...)("fs")`), `eval`/`Function`, string timers, and `process.binding`/`dlopen`/`mainModule`/`_linkedBinding`; CI runs their fixtures through `semgrep --test` and a canary proves that a violation in the real directory fails the scan. They are a syntactic guard, not a sandbox: a computed or obfuscated module name, third-party packages the gateway depends on, and code in the workspace packages it imports (`packages/shared`, `packages/tokens-core`) are not covered and remain a reviewer's obligation.
-Size caps are not a lint: the gateway cuts every field of an event to `EVENT_CAPS` before forwarding (tested in `apps/gateway/src/event-caps.test.ts` and the HTTP test that checks a hostile request against the schema), and the API's `reportedEventSchema` refuses anything larger.
+Size caps are not a lint: the gateway cuts every field of an event to `EVENT_CAPS` before forwarding (tested in `apps/gateway/src/event-caps.test.ts` and the HTTP test that checks a hostile request against the schema), and the API's `reportedEventSchema` refuses an event whose source IP, HTTP path, host, user agent, referer, accept-language or headers (value length and count), DNS query name, or SMTP from, to or subject is over its cap, or whose `detail` is not an object; every other field passes through, bounded only by the 128 KiB body limit of `POST /api/v1/incidents`.
 `apps/gateway/src/artifacts.ts` imports no filesystem or path module at all,
 and nothing in the gateway spawns a process.
 

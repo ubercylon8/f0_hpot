@@ -416,7 +416,8 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   compacted after sealing so no plaintext copy stays in the file.
 - **Captured credentials:** never in an alert payload, an MCP result or a
   read route; revealed only to `credentials:reveal`, with an audit row;
-  deleted after 30 days by default.
+  deleted after 30 days by default. A reported event whose `detail` is not
+  an object, which would keep its credential fields, is refused with `400`.
 - **Agents:** reports bound to their own tokens, enrollment cannot replace
   an enrolled host, parsers fuzzed in CI, connections capped, updates
   forward-only.

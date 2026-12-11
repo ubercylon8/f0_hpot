@@ -349,16 +349,29 @@ them back, so take a backup first.
 Expired sessions are deleted by the same sweep.
 
 **Incidents stored before this release** are converted in the background,
-500 rows a pass, and redacted on every read until then. Two kinds
-of row are left as they are. An incident whose stored event is not JSON
-is logged once, by table and id, never its content
-(`Vault backfill: incidents row <id> was left as it was (its event is not JSON).`).
-An incident whose `detail` is an array is neither selected nor logged:
-the vault counts only fields of an object `detail` as captured
-credentials, at ingest as well, so nothing in it is split off or
-redacted. Both keep their content in the database file. Credential
-retention does not touch them; incident retention removes them, and with that at its
-default of `0` they stay indefinitely. No
+500 rows a pass, and redacted on every read until then. Since this
+release the API refuses a report whose `detail` is not an object
+(`400 detail must be an object`), so every newly stored event has its
+credential fields split out. Two kinds of older row are not converted
+and keep what they hold in the database file until incident retention
+(off by default) or deleting their token removes them: an event that is
+not JSON, which the API logs once by id, never its content
+(`Vault backfill: incidents row <id> was left as it was (its event is not JSON).`),
+and an event whose `detail` is not an object (an array, a string,
+`null`), which is not logged. The API has always stored events as JSON,
+so the first kind comes only from a change made to the database by hand.
+The agent and the gateway never send the second: only a caller that
+posted to the API directly, with an agent key, an admin or operator key,
+the admin token or the internal secret, could have stored one, so an
+ordinary install is unlikely to hold either. To look, run this read-only query on a copy of the database
+(`f0_deception.db` in the backup archive that `deploy/README.md`,
+"Operations", shows how to make), never on the live file:
+
+```sh
+sqlite3 -readonly f0_deception.db "SELECT id, received_at FROM incidents WHERE CASE WHEN json_valid(event) THEN json_type(event, '\$.detail') <> 'object' ELSE 1 END"
+```
+
+No
 route deletes a single incident: deleting its token permanently
 (`DELETE /api/v1/tokens/<id>?hard=true`) removes it with the token's whole
 history, and otherwise it has to be deleted in the database by hand.
