@@ -11,6 +11,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -95,24 +96,51 @@ func TestSSHBannerOf200BytesIsSentAsConfigured(t *testing.T) {
 	}
 }
 
+// lockedLog is a log destination other goroutines may write to while a test reads it.
+type lockedLog struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *lockedLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+// bannerLines returns the logged lines about a configured banner. Sensors
+// that earlier tests stopped may still log their own lines to the same
+// destination; those are not this test's.
+func (l *lockedLog) bannerLines() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var lines []string
+	for _, line := range strings.Split(l.buf.String(), "\n") {
+		if strings.Contains(line, "configured banner") {
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
+
 func TestSSHBannerChoiceSaysWhyOnce(t *testing.T) {
-	var buf bytes.Buffer
+	logged := &lockedLog{}
 	prevOut, prevFlags := log.Writer(), log.Flags()
-	log.SetOutput(&buf)
+	log.SetOutput(logged)
 	t.Cleanup(func() { log.SetOutput(prevOut); log.SetFlags(prevFlags) })
 
-	if got := sshBanner("OpenSSH_8.9"); got != "OpenSSH_8.9" || buf.Len() != 0 {
-		t.Fatalf("a usable banner: got %q, logged %q", got, buf.String())
+	if got := sshBanner("OpenSSH_8.9"); got != "OpenSSH_8.9" || len(logged.bannerLines()) != 0 {
+		t.Fatalf("a usable banner: got %q, logged %q", got, logged.bannerLines())
 	}
 	if got := sshBanner("bad\x01banner"); got != defaultSSHBanner {
 		t.Fatalf("got %q, want the default", got)
 	}
-	logged := buf.String()
-	if strings.Count(logged, "\n") != 1 || !strings.Contains(logged, "banner") || !strings.Contains(logged, defaultSSHBanner) {
-		t.Fatalf("want one line naming the banner and the default, got %q", logged)
+	lines := logged.bannerLines()
+	if len(lines) != 1 || !strings.Contains(lines[0], defaultSSHBanner) {
+		t.Fatalf("want one line naming the banner and the default, got %q", lines)
 	}
 	// The line is a log line: the refused bytes are quoted, never written raw.
-	if strings.ContainsRune(logged, 0x01) {
-		t.Fatalf("the control byte reached the log: %q", logged)
+	if strings.ContainsRune(lines[0], 0x01) {
+		t.Fatalf("the control byte reached the log: %q", lines[0])
 	}
 }
