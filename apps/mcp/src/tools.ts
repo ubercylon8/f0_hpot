@@ -16,12 +16,21 @@ type Api = <T>(path: string, init?: RequestInit) => Promise<T>;
  * Ids come from a model that reads attacker-written incident data, so an id
  * must never choose the API route a tool calls: `x?hard=true` would turn a
  * revoke into a hard delete, `../agents/<id>` a token revoke into an agent
- * retirement. Two independent guards: each id argument is checked against
- * the shared id schema before the handler runs (a refused id is a tool
- * error and no request is made), and every value put into a path is
- * percent-encoded.
+ * retirement. Each id argument is checked against the shared id schema
+ * before the handler runs (a refused id is a tool error and no request is
+ * made). As a second layer, every value put into a path goes through
+ * `pathSegment`, which percent-encodes it and throws on an empty value, `.`
+ * and `..`: encoding leaves dots alone, and a URL parser resolves those
+ * segments against the path, so encoding alone does not keep a value inside
+ * its segment.
  */
-const seg = encodeURIComponent;
+export function pathSegment(value: string): string {
+  if (value === "" || value === "." || value === "..") {
+    throw new Error("refused: a path segment must not be empty, '.' or '..'");
+  }
+  return encodeURIComponent(value);
+}
+const seg = pathSegment;
 
 function makeApi(apiBase: string, apiToken: string): Api {
   return async function api<T>(path: string, init?: RequestInit): Promise<T> {

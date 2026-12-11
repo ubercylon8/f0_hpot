@@ -7,7 +7,7 @@ import type { AddressInfo } from "node:net";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { createServer } from "./tools.js";
+import { createServer, pathSegment } from "./tools.js";
 
 /**
  * Ids in tool arguments come from a model that reads attacker-written
@@ -90,5 +90,17 @@ describe("ids in tool arguments", () => {
     expect(out.text).toMatch(/not a valid token id/);
     const inc = await call("acknowledge_incident", { incidentId: "../agents/agt_x" });
     expect(inc.text).toMatch(/not a valid incident id/);
+  });
+});
+
+describe("pathSegment", () => {
+  it.each([".", "..", ""])("refuses %j before any request", (value) => {
+    expect(() => pathSegment(value)).toThrow(/must not be empty, '\.' or '\.\.'/);
+  });
+
+  it("percent-encodes everything else, dots inside a value included", () => {
+    expect(pathSegment("a/b?c#d")).toBe("a%2Fb%3Fc%23d");
+    expect(pathSegment("...")).toBe("...");
+    expect(pathSegment("inc_abc123")).toBe("inc_abc123");
   });
 });
