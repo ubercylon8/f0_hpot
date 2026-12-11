@@ -104,6 +104,17 @@ describe("reportedEventSchema", () => {
     const parsed = reportedEventSchema.parse({ kind: "agent", detail: { sensor: "ssh" }, extra: 1 });
     expect(parsed).toEqual({ kind: "agent", detail: { sensor: "ssh" }, extra: 1 });
   });
+
+  it("takes a detail only as an object", () => {
+    expect(ok({ kind: "agent" })).toBe(true);
+    expect(ok({ kind: "agent", detail: {} })).toBe(true);
+    expect(ok({ kind: "agent", detail: { sensor: "ssh", nested: [1, { a: null }] } })).toBe(true);
+    for (const detail of [[], [{ password: "x" }], "password=x", "", 42, 0, true, false, null]) {
+      const r = reportedEventSchema.safeParse({ kind: "agent", detail });
+      expect(r.success, JSON.stringify(detail)).toBe(false);
+      expect(r.error?.issues.map((i) => i.message).join("; ")).toBe("detail must be an object");
+    }
+  });
 });
 
 describe("tokenCreateInputSchema", () => {

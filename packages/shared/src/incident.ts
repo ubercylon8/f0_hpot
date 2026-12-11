@@ -54,6 +54,12 @@ export const EVENT_CAPS = {
  * The fields of a reported event (`POST /api/v1/incidents`) that alert
  * senders read, checked at ingest for every event: agent-reported events
  * get no other check. Every other field passes through as posted.
+ *
+ * `detail`, when present, must be a JSON object: the API splits captured
+ * credentials only out of an object detail, so any other shape would be
+ * stored with them in it. No shipped sender sends anything else (the
+ * gateway sends no detail, the agent always a map), and `null` is refused
+ * like the rest.
  */
 export const reportedEventSchema = z
   .object({
@@ -86,6 +92,7 @@ export const reportedEventSchema = z
       })
       .passthrough()
       .optional(),
+    detail: z.record(z.string(), z.unknown(), { error: "detail must be an object" }).optional(),
   })
   .passthrough();
 
