@@ -528,6 +528,46 @@ describe("reveal", () => {
     expect(JSON.stringify(rows)).not.toContain(pw);
   });
 
+  it("a reveal that cannot be audited reveals nothing", async () => {
+    const logged: unknown[][] = [];
+    const b = await start({
+      beforeReady: ({ app }) =>
+        app.addHook("onRequest", async (request) => {
+          const log = request.log;
+          request.log = Object.create(log, {
+            error: { value: (...args: unknown[]) => logged.push(args) },
+          }) as typeof log;
+        }),
+    });
+    const { id, pw } = await sshLogin(b);
+    const analyst = makeKey(b.db, "analyst");
+    // The audit log refuses the row, as a full disk or a damaged table would.
+    client(b.db).exec(
+      "CREATE TRIGGER audit_down BEFORE INSERT ON audit_log WHEN NEW.action = 'credential.reveal' " +
+        "BEGIN SELECT RAISE(ABORT, 'audit log is down'); END",
+    );
+    const refused = await reveal(b.app, id, bearer(analyst.key));
+    expect(refused.statusCode).toBe(500);
+    expect(refused.json()).toEqual({
+      error: "audit_unavailable",
+      message: "The reveal could not be recorded in the audit log, so nothing was revealed.",
+    });
+    expect(refused.body).not.toContain(pw);
+    expect(refused.headers["cache-control"]).toBe("no-store");
+    expect(logged.some((args) => args[1] === "audit log write failed: nothing was revealed")).toBe(true);
+    expect(JSON.stringify(logged.map((args) => args[1]))).not.toContain(pw);
+
+    // With the log writable again the reveal goes through, with one row.
+    client(b.db).exec("DROP TRIGGER audit_down");
+    const ok = await reveal(b.app, id, bearer(analyst.key));
+    expect(ok.statusCode).toBe(200);
+    expect(ok.json()).toEqual({ secrets: { password: pw } });
+    const rows = allRows(b.db, "audit_log") as { action: string; outcome: string; actor_id: string }[];
+    expect(rows.filter((r) => r.action === "credential.reveal")).toEqual([
+      expect.objectContaining({ outcome: "ok", actor_id: analyst.id }),
+    ]);
+  });
+
   it("a refused reveal is audited as denied", async () => {
     const b = await start();
     const { id, pw } = await sshLogin(b);

@@ -26,9 +26,12 @@ import type { AuthRefusal } from "./route-access.js";
  *
  * A row never holds a secret: the hook never copies a request body, and a
  * handler that wants detail sets `request.audit.detail` to non-secret
- * fields. A failure to write a row in the hook is logged and never changes
- * the response, so it cannot turn a refusal into an admission. An explicit
- * call that fails throws, failing its request.
+ * fields. A detail is at most AUDIT_DETAIL_MAX_BYTES of JSON (boundedDetail).
+ * A failure to write a row in the hook is logged and never changes the
+ * response, so it cannot turn a refusal into an admission. An explicit call
+ * that fails throws, failing its request. A handler whose answer must never
+ * go out unrecorded (the credential reveal) writes its row itself, before
+ * it answers, with `request.recordAuditNow`.
  */
 
 export interface AuditActor {
@@ -51,6 +54,14 @@ declare module "fastify" {
   interface FastifyRequest {
     /** A fresh object per request (registerAudit); the handler fills it in. */
     audit: AuditRequestInfo;
+    /**
+     * Write this request's audit row now, as the response hook would for a
+     * reply with `status`, and return whether a row was written. Unlike the
+     * hook it throws when the write fails. For a handler whose answer must
+     * not go out unrecorded: it calls this first and answers only on true.
+     * The hook then writes no second row.
+     */
+    recordAuditNow(status: number): boolean;
   }
 }
 
@@ -84,17 +95,6 @@ export interface AuditEvent {
   detail?: Record<string, unknown>;
 }
 
-/** Write one audit row. Throws when the write fails. */
-export function recordAudit(db: DbOrTx, e: AuditEvent, now: Date): void {
-  db.insert(auditLog)
-    .values({
-      at: now.toISOString(),
-      actorKind: e.actor.kind,
-      actorId: e.actor.id,
-      actorLabel: e.actor.label,
-      role: e.actor.role,
-      action: e.action,
-      targetType: e.target?.type ?? null,
 /** The most bytes a row's detail may take as JSON. */
 export const AUDIT_DETAIL_MAX_BYTES = 4096;
 
@@ -110,6 +110,17 @@ function boundedDetail(detail: Record<string, unknown> | undefined): Record<stri
   return bytes > AUDIT_DETAIL_MAX_BYTES ? { truncated: true, bytes } : detail;
 }
 
+/** Write one audit row. Throws when the write fails. */
+export function recordAudit(db: DbOrTx, e: AuditEvent, now: Date): void {
+  db.insert(auditLog)
+    .values({
+      at: now.toISOString(),
+      actorKind: e.actor.kind,
+      actorId: e.actor.id,
+      actorLabel: e.actor.label,
+      role: e.actor.role,
+      action: e.action,
+      targetType: e.target?.type ?? null,
       targetId: e.target?.id ?? null,
       sourceIp: e.sourceIp ?? null,
       outcome: e.outcome,
@@ -295,6 +306,17 @@ export function registerAudit(app: FastifyInstance, db: Db, now: () => number): 
     }
   };
 
+  // The row of a request that is about to answer with `status`, written by
+  // its handler. Throws when the write fails (nothing is marked, so the
+  // hook still tries to record how the request ended).
+  app.decorateRequest("recordAuditNow", function (this: FastifyRequest, status: number): boolean {
+    if (written.has(this)) return false;
+    const event = auditEventFor(this, status);
+    if (!event) return false;
+    recordAudit(db, event, new Date(now()));
+    written.add(this);
+    return true;
+  });
   // Fastify refuses a shared object as a decoration's initial value; the
   // onRequest hook below replaces this null before anything reads it.
   app.decorateRequest("audit", null as unknown as AuditRequestInfo);

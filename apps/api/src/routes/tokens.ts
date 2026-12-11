@@ -520,6 +520,8 @@ export function registerTokenRoutes(
   // The one way a captured credential leaves the API (vault.ts). Limited
   // per principal on top of the global per-address limit; the reply is
   // never cached, and neither the audit row nor any log line holds a value.
+  // The audit row of a reveal is written before the values are sent, and a
+  // failure to write it is a 500 that sends none.
   const revealLimit = app.createRateLimit({
     max: REVEALS_PER_MINUTE,
     timeWindow: "1 minute",
@@ -553,12 +555,30 @@ export function registerTokenRoutes(
           return reply.code(404).send({ error: "nothing_captured", message: "nothing was captured for this incident" });
         case "expired":
           return reply.code(410).send({ error: "expired" });
-        case "ok":
+        case "ok": {
           request.audit.detail = { names: Object.keys(result.secrets) };
+          // A reveal is always audited: its row is written here, before any
+          // value is sent, and a reveal that cannot be recorded sends none.
+          let recorded = false;
+          try {
+            recorded = request.recordAuditNow(200);
+          } catch (err) {
+            request.log.error(
+              { err, route: request.routeOptions.url ?? null },
+              "audit log write failed: nothing was revealed",
+            );
+          }
+          if (!recorded) {
+            return reply.code(500).send({
+              error: "audit_unavailable",
+              message: "The reveal could not be recorded in the audit log, so nothing was revealed.",
+            });
+          }
           // Entries whose value the retention sweep deleted are named apart.
           return reply.send(
             result.expired.length > 0 ? { secrets: result.secrets, expired: result.expired } : { secrets: result.secrets },
           );
+        }
       }
     },
   );
