@@ -41,8 +41,13 @@ export function startDnsServer(opts: DnsServerOptions): dgram.Socket {
       } catch {
         return;
       }
-      const question = query.questions?.[0];
-      if (!question) return;
+      // Exactly one question or no answer: echoing several would let a small
+      // spoofed query draw a large response, and encoding them costs CPU.
+      if (query.questions?.length !== 1) {
+        logDrop(new Error(`${query.questions?.length ?? 0} questions`));
+        return;
+      }
+      const question = query.questions[0]!;
 
       const qname = question.name.toLowerCase().replace(/\.$/, "");
       const isOurs = opts.baseDomains.some(
@@ -66,7 +71,7 @@ export function startDnsServer(opts: DnsServerOptions): dgram.Socket {
         type: "response",
         // 0x0005 = RCODE REFUSED, 0x0080 = RD
         flags: isOurs ? 0x0080 : 0x0005,
-        questions: query.questions,
+        questions: [question],
         answers:
           isOurs && question.type === "A"
             ? [

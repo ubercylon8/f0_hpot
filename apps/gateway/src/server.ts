@@ -12,7 +12,7 @@ import {
   parseQueueMax,
   type ForwardEntry,
 } from "./forward-queue.js";
-import { closeListeners } from "./shutdown.js";
+import { runShutdown } from "./shutdown.js";
 import { startBeacon } from "./status-beacon.js";
 import { createRequire } from "node:module";
 import type { GatewayStatusReport } from "@f0/deception-shared";
@@ -54,14 +54,14 @@ const statusBeacon = startBeacon({
 // On SIGTERM/SIGINT spend up to 5 s delivering what is queued (spec §4.7).
 // `once`: a second signal takes the default action and exits at once.
 async function shutdown(signal: string): Promise<void> {
-  await forwardQueue.flush(5_000);
-  const { queued } = forwardQueue.stats();
-  if (queued > 0) {
-    console.error(`gateway ${signal}: exiting with ${queued} incident forward(s) undelivered`);
-  }
-  statusBeacon.stop();
-  forwardQueue.stop();
-  await closeListeners({ http: httpServer, dns: dnsSocket, smtp: smtpServer }, 3_000);
+  await runShutdown(signal, {
+    listeners: { http: httpServer, dns: dnsSocket, smtp: smtpServer },
+    queue: forwardQueue,
+    stopBeacon: () => statusBeacon.stop(),
+    closeMs: 3_000,
+    flushMs: 5_000,
+    log: (m) => console.error(m),
+  });
   process.exit(0);
 }
 process.once("SIGTERM", () => void shutdown("SIGTERM"));

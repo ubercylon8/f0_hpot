@@ -42,3 +42,33 @@ export function closeListeners(
     });
   });
 }
+
+export interface ShutdownDeps {
+  listeners: { http: http.Server; dns: dgram.Socket; smtp: net.Server };
+  queue: {
+    flush(timeoutMs: number): Promise<void>;
+    stats(): { queued: number };
+    stop(): void;
+  };
+  stopBeacon(): void;
+  closeMs: number;
+  flushMs: number;
+  log(message: string): void;
+}
+
+/**
+ * Orderly stop. Listeners close first, so nothing new arrives and requests
+ * already in flight finish and enqueue; only then is the queue flushed, the
+ * undelivered count taken and the queue stopped. Any other order drops
+ * triggers that finish during shutdown without a trace.
+ */
+export async function runShutdown(signal: string, d: ShutdownDeps): Promise<void> {
+  await closeListeners(d.listeners, d.closeMs);
+  await d.queue.flush(d.flushMs);
+  const { queued } = d.queue.stats();
+  if (queued > 0) {
+    d.log(`gateway ${signal}: exiting with ${queued} incident forward(s) undelivered`);
+  }
+  d.stopBeacon();
+  d.queue.stop();
+}
