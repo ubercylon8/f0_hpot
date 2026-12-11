@@ -48,6 +48,8 @@ export function registerCodeSignRoutes(app: FastifyInstance, db: Db): void {
               pfx: Buffer.from(parsed.data.pfx, "base64"),
               passphrase: parsed.data.passphrase,
             });
+      request.audit.target = { type: "codesign_cert", id: view.id };
+      request.audit.detail = { label: view.label };
       return reply.code(201).send(view);
     } catch (err) {
       return reply.badRequest(err instanceof Error ? err.message : String(err));

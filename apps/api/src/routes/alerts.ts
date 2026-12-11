@@ -127,6 +127,8 @@ export function registerAlertRoutes(
         createdAt: new Date().toISOString(),
       })
       .run();
+    request.audit.target = { type: "channel", id };
+    request.audit.detail = { kind: parsed.data.kind, label: parsed.data.label };
     return reply.code(201).send({ id });
   });
 

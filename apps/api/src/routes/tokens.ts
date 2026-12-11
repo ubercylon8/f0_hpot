@@ -15,6 +15,7 @@ import type { Db } from "../db/index.js";
 import { tokens, incidents, tokenFiles, alertThrottle, alerts, alertDeliveries, alertChannels } from "../db/schema.js";
 import { newId, newTokenId } from "../ids.js";
 import type { AlertPipeline } from "../alerts/pipeline.js";
+import { actorOf, recordAudit } from "../audit.js";
 import { resolveEventTime } from "../ingest/event-time.js";
 import { extractSourceIp, type GeoLookup } from "../geoip.js";
 
@@ -68,6 +69,8 @@ export function registerTokenRoutes(
           createdAt,
         })
         .run();
+      request.audit.target = { type: "token", id };
+      request.audit.detail = { type: def.id };
 
       const ctx = generateContextFor(id, configResult.data);
       const artifacts = def.generate(ctx);
@@ -677,6 +680,24 @@ export function registerTokenRoutes(
               throttled,
             })
             .run();
+          // The gateway's and agents' reports are not audited one by one; a
+          // console key's or the admin token's is, with the incident. (Open
+          // mode's anonymous is not: it cannot be told from the gateway.)
+          const p = request.principal;
+          if (p && (p.kind === "key" || p.kind === "env_admin")) {
+            recordAudit(
+              tx,
+              {
+                actor: actorOf(p),
+                action: "incident.create",
+                outcome: "ok",
+                target: { type: "incident", id: incidentId },
+                sourceIp: request.ip,
+                detail: { tokenId: token.id },
+              },
+              receivedAt,
+            );
+          }
         });
       } catch (err) {
         // Two retries can race past the lookup; the unique index settles it

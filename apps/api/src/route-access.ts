@@ -29,13 +29,22 @@ declare module "fastify" {
   interface FastifyContextConfig {
     permission?: Permission;
     scope?: RouteScope | readonly RouteScope[];
-    /** Written to the audit log from Task 4 on. */
+    /** The action audit.ts records for this route. */
     audit?: AuditAction;
   }
   interface FastifyRequest {
     /** Set by the auth hook on every admitted request to a non-open route; null otherwise. */
     principal: Principal | null;
+    /** Set by the auth hook when it answers 403, for the audit row; null otherwise. */
+    refusal: AuthRefusal | null;
   }
+}
+
+/** Who the auth hook refused with 403, and why. */
+export interface AuthRefusal {
+  principal: Principal;
+  reason: "permission" | "cross_site";
+  permission: Permission | null;
 }
 
 export interface RouteInfo {
@@ -153,6 +162,7 @@ export function makeAuthHook(
       case "key":
       case "env_admin":
         if (access.permission === undefined || !principal.permissions.includes(access.permission)) {
+          request.refusal = { principal, reason: "permission", permission: access.permission ?? null };
           return reply.code(403).send({ error: "forbidden", permission: access.permission ?? null });
         }
         // The browser attaches the session cookie to any request it makes,
@@ -160,6 +170,7 @@ export function makeAuthHook(
         // console's own origin. Bearer requests carry their credential
         // explicitly and are not subject to this.
         if (principal.via === "session" && !SAFE_METHODS.has(request.method) && !crossSiteOk(request)) {
+          request.refusal = { principal, reason: "cross_site", permission: access.permission };
           return reply.code(403).send({ error: "cross_site" });
         }
         break;

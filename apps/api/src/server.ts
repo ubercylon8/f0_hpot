@@ -12,6 +12,8 @@ import { registerStatusRoutes } from "./routes/status.js";
 import { outboxStatus, registerPipelineRoutes } from "./routes/pipeline.js";
 import { registerCodeSignRoutes } from "./routes/codesign.js";
 import { registerEnrollmentRoutes } from "./routes/enrollment.js";
+import { registerAuditRoutes } from "./routes/audit.js";
+import { recordAudit, registerAudit, SYSTEM_ACTOR } from "./audit.js";
 import { ChannelHealth } from "./alerts/health.js";
 import { GatewayMonitor } from "./alerts/gateway-monitor.js";
 import { AlertPipeline } from "./alerts/pipeline.js";
@@ -58,6 +60,10 @@ export function buildServer(
   // records them as they register, so it must precede every route.
   const routes = collectRoutes(app);
   app.decorateRequest("principal", null);
+  app.decorateRequest("refusal", null);
+  // Before the rate-limit and auth hooks (added in app.after below), so
+  // every request, refused or not, has request.audit when its row is written.
+  registerAudit(app, db, now);
   app.register(sensible);
   // Generous global ceiling; sensitive public endpoints tighten it per-route.
   // Incident ingest is limited per authenticated principal (rate-limit.ts).
@@ -90,6 +96,7 @@ export function buildServer(
         "set and no API keys exist. All console routes are unauthenticated until " +
         "you set F0_ADMIN_TOKEN or create a key via POST /api/v1/auth/keys.",
     );
+    recordAudit(db, { actor: SYSTEM_ACTOR, action: "system.open_mode", outcome: "ok" }, new Date(now()));
   }
 
   // Alert outbox: ingest enqueues inside its transaction, the worker delivers.
@@ -148,6 +155,7 @@ export function buildServer(
     registerReleaseRoutes(app, db);
     registerCodeSignRoutes(app, db);
     registerEnrollmentRoutes(app, db);
+    registerAuditRoutes(app, db);
     registerStatsRoutes(app, db);
     registerStatusRoutes(app, {
       geoEnabled: geo.enabled,

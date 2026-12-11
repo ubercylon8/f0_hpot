@@ -258,6 +258,25 @@ export function migrate(db: Db): void {
     CREATE INDEX IF NOT EXISTS sessions_expires_idx ON sessions (expires_at);
   `);
   addColumnIfMissing(client, "agents", "memo", "memo TEXT");
+  // Who did what (audit.ts): insert-only; detail is JSON and never a secret.
+  client.exec(`
+    CREATE TABLE IF NOT EXISTS audit_log (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      at TEXT NOT NULL,
+      actor_kind TEXT NOT NULL,
+      actor_id TEXT,
+      actor_label TEXT,
+      role TEXT,
+      action TEXT NOT NULL,
+      target_type TEXT,
+      target_id TEXT,
+      source_ip TEXT,
+      outcome TEXT NOT NULL,
+      detail TEXT
+    );
+    CREATE INDEX IF NOT EXISTS audit_log_at_idx ON audit_log (at);
+    CREATE INDEX IF NOT EXISTS audit_log_action_idx ON audit_log (action, id);
+  `);
   client.exec(
     "CREATE INDEX IF NOT EXISTS incidents_source_ip_idx ON incidents (source_ip)",
   );

@@ -319,3 +319,30 @@ export const codeSigningCerts = sqliteTable("code_signing_certs", {
     .notNull()
     .$defaultFn(() => new Date().toISOString()),
 });
+
+/**
+ * Who did what (audit.ts). Rows are only ever inserted, and deleted by the
+ * retention sweep; the API offers no way to change one. `detail` never holds
+ * a secret.
+ */
+export const auditLog = sqliteTable(
+  "audit_log",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    at: text("at").notNull(),
+    /** An AuditActorKind from @f0/deception-shared. */
+    actorKind: text("actor_kind").notNull(),
+    actorId: text("actor_id"),
+    actorLabel: text("actor_label"),
+    role: text("role"),
+    /** An AuditAction from @f0/deception-shared. */
+    action: text("action").notNull(),
+    targetType: text("target_type"),
+    targetId: text("target_id"),
+    sourceIp: text("source_ip"),
+    /** An AuditOutcome from @f0/deception-shared. */
+    outcome: text("outcome").notNull(),
+    detail: text("detail", { mode: "json" }).$type<Record<string, unknown>>(),
+  },
+  (t) => [index("audit_log_at_idx").on(t.at), index("audit_log_action_idx").on(t.action, t.id)],
+);

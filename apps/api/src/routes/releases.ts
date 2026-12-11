@@ -117,6 +117,7 @@ export function registerReleaseRoutes(app: FastifyInstance, db: Db): void {
     }
     unlinkSync(full);
     app.log.warn(`release file deleted: ${file}`);
+    request.audit.target = { type: "release", id: file };
     return reply.send({ ok: true, deleted: file });
   });
 
@@ -128,6 +129,8 @@ export function registerReleaseRoutes(app: FastifyInstance, db: Db): void {
       return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
     }
     const key = generateReleaseKey(db, parsed.data.label);
+    request.audit.target = { type: "release_key", id: key.id };
+    request.audit.detail = { label: key.label };
     app.log.warn(
       `release key ${key.id} ("${key.label}") generated — private key lives in the DB; protect it`,
     );
@@ -163,6 +166,7 @@ export function registerReleaseRoutes(app: FastifyInstance, db: Db): void {
     const version =
       parsed.data.version ??
       `dev-${new Date().toISOString().slice(0, 10).replaceAll("-", "")}`;
+    request.audit.detail = { keyId: parsed.data.keyId, version };
     const manifest = signReleaseDir(db, parsed.data.keyId, dir, version);
     if (!manifest) {
       return reply.badRequest(
