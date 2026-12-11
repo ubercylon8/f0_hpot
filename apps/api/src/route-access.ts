@@ -14,6 +14,7 @@ import {
 import type { AuthContext } from "./auth.js";
 import type { Db } from "./db/index.js";
 import { resolvePrincipal, type Principal } from "./principal.js";
+import { crossSiteOk } from "./sessions.js";
 
 /**
  * Route access. Every route declares in its Fastify `config` what it needs:
@@ -106,13 +107,17 @@ const SERVICE_SCOPE: Record<"gateway" | "agent" | "enrollment", RouteScope> = {
   enrollment: "enrollment",
 };
 
+const SAFE_METHODS = new Set(["GET", "HEAD"]);
+
 /**
  * The onRequest hook enforcing route declarations. Order: unknown path →
  * let the 404 handler answer; no declaration → 500; scope `open` → the
  * handler authenticates; no principal → 401; open-mode anonymous → allowed;
  * gateway/agent/enrollment → allowed only where the route names their
  * scope, else 401 (the credential is not valid there); a console principal
- * → allowed when it holds the declared permission, else 403.
+ * → allowed when it holds the declared permission, else 403; then a
+ * session principal's write → allowed only when crossSiteOk, else
+ * 403 cross_site.
  */
 export function makeAuthHook(
   db: Db,
@@ -149,6 +154,13 @@ export function makeAuthHook(
       case "env_admin":
         if (access.permission === undefined || !principal.permissions.includes(access.permission)) {
           return reply.code(403).send({ error: "forbidden", permission: access.permission ?? null });
+        }
+        // The browser attaches the session cookie to any request it makes,
+        // so a cookie-authenticated write must show it came from the
+        // console's own origin. Bearer requests carry their credential
+        // explicitly and are not subject to this.
+        if (principal.via === "session" && !SAFE_METHODS.has(request.method) && !crossSiteOk(request)) {
+          return reply.code(403).send({ error: "cross_site" });
         }
         break;
       default: {

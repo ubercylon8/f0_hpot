@@ -34,7 +34,7 @@ describe("API auth", () => {
     res = await app.inject({
       method: "POST",
       url: "/api/v1/auth/keys",
-      payload: { label: "console" },
+      payload: { label: "console", role: "admin" },
     });
     expect(res.statusCode).toBe(201);
     const { key } = res.json() as { key: string };

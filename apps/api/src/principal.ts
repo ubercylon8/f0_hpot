@@ -13,9 +13,10 @@ import {
 } from "@f0/deception-shared";
 import { findAgentByKey, hashApiKey, isOpenMode, type AuthContext } from "./auth.js";
 import type { Db } from "./db/index.js";
-import { apiKeys } from "./db/schema.js";
+import { apiKeys, pipelineState } from "./db/schema.js";
 import { findEnrollmentCredential } from "./enrollment.js";
-import { secretEquals } from "./secret-compare.js";
+import { hashEquals, secretEquals } from "./secret-compare.js";
+import { adminTokenHash, findSession, parseCookies, SESSION_COOKIE } from "./sessions.js";
 
 export type PrincipalKind = "key" | "env_admin" | "gateway" | "agent" | "enrollment" | "anonymous";
 
@@ -46,6 +47,7 @@ function consolePrincipal(
   id: string,
   label: string,
   role: Role,
+  how: { via: "bearer" | "session"; keyExpiresAt?: string | null; sessionExpiresAt?: string | null },
 ): Principal {
   return {
     kind,
@@ -53,9 +55,9 @@ function consolePrincipal(
     label,
     role,
     permissions: [...ROLE_PERMISSIONS[role]],
-    via: "bearer",
-    keyExpiresAt: null,
-    sessionExpiresAt: null,
+    via: how.via,
+    keyExpiresAt: how.keyExpiresAt ?? null,
+    sessionExpiresAt: how.sessionExpiresAt ?? null,
   };
 }
 
@@ -72,22 +74,108 @@ function servicePrincipal(kind: "gateway" | "agent" | "enrollment", id: string, 
   };
 }
 
-/** A stored console key, with last_used_at recorded. Null for anything else, including a row whose role is unknown. */
-function keyPrincipal(db: Db, value: string, now: number): Principal | null {
-  if (!value.startsWith(KEY_PREFIX)) return null;
-  const row = db
-    .select({ id: apiKeys.id, label: apiKeys.label, role: apiKeys.role })
-    .from(apiKeys)
-    .where(eq(apiKeys.keyHash, hashApiKey(value)))
-    .get();
+const keyColumns = {
+  id: apiKeys.id,
+  label: apiKeys.label,
+  role: apiKeys.role,
+  expiresAt: apiKeys.expiresAt,
+};
+type KeyRow = { id: string; label: string; role: string; expiresAt: string | null };
+
+/**
+ * The key a row describes, if it may act now: its role is known and its
+ * expiry, when it has one, is still ahead. An expiry that does not parse
+ * counts as passed. Records the use (last_used_at).
+ */
+function liveKey(
+  db: Db,
+  row: KeyRow | undefined,
+  now: number,
+): { id: string; label: string; role: Role; expiresAt: string | null } | null {
   if (!row) return null;
   const role = roleSchema.safeParse(row.role);
   if (!role.success) return null;
+  if (row.expiresAt !== null) {
+    const expiresAt = Date.parse(row.expiresAt);
+    if (!Number.isFinite(expiresAt) || now >= expiresAt) return null;
+  }
   db.update(apiKeys)
     .set({ lastUsedAt: new Date(now).toISOString() })
     .where(eq(apiKeys.id, row.id))
     .run();
-  return consolePrincipal("key", row.id, row.label, role.data);
+  return { id: row.id, label: row.label, role: role.data, expiresAt: row.expiresAt };
+}
+
+/** A stored console key, presented as a bearer. Null for anything else; an expired key is null like an unknown one. */
+function keyPrincipal(db: Db, value: string, now: number): Principal | null {
+  if (!value.startsWith(KEY_PREFIX)) return null;
+  const row = db.select(keyColumns).from(apiKeys).where(eq(apiKeys.keyHash, hashApiKey(value))).get();
+  const key = liveKey(db, row, now);
+  if (!key) return null;
+  return consolePrincipal("key", key.id, key.label, key.role, { via: "bearer", keyExpiresAt: key.expiresAt });
+}
+
+const ENV_ADMIN_LAST_USED = "env_admin:last_used";
+const ENV_ADMIN_USE_RESOLUTION_MS = 60_000;
+
+/**
+ * Record a use of the environment admin token in
+ * pipeline_state["env_admin:last_used"] (ISO time), at most once a minute.
+ */
+function noteEnvAdminUse(db: Db, now: number): void {
+  const stored = db
+    .select({ value: pipelineState.value })
+    .from(pipelineState)
+    .where(eq(pipelineState.key, ENV_ADMIN_LAST_USED))
+    .get();
+  const last = typeof stored?.value === "string" ? Date.parse(stored.value) : NaN;
+  if (Number.isFinite(last) && now - last <= ENV_ADMIN_USE_RESOLUTION_MS) return;
+  const nowIso = new Date(now).toISOString();
+  db.insert(pipelineState)
+    .values({ key: ENV_ADMIN_LAST_USED, value: nowIso, updatedAt: nowIso })
+    .onConflictDoUpdate({ target: pipelineState.key, set: { value: nowIso, updatedAt: nowIso } })
+    .run();
+}
+
+function envAdminPrincipal(
+  db: Db,
+  now: number,
+  how: { via: "bearer" } | { via: "session"; sessionExpiresAt: string },
+): Principal {
+  noteEnvAdminUse(db, now);
+  return consolePrincipal("env_admin", "env_admin", "admin token", "admin", how);
+}
+
+/**
+ * The principal a session cookie names: the key it was opened with, at that
+ * key's current role and only while the key exists and has not expired; or
+ * the environment admin, only while F0_ADMIN_TOKEN is the token it was
+ * opened with. Null for no cookie, an unknown or expired session, or either
+ * of those conditions failing.
+ */
+function sessionPrincipal(db: Db, ctx: AuthContext, request: FastifyRequest, now: number): Principal | null {
+  const value = parseCookies(request.headers.cookie)[SESSION_COOKIE];
+  if (value === undefined) return null;
+  const session = findSession(db, value, now);
+  if (!session) return null;
+  if (session.keyId !== null) {
+    const row = db.select(keyColumns).from(apiKeys).where(eq(apiKeys.id, session.keyId)).get();
+    const key = liveKey(db, row, now);
+    if (!key) return null;
+    return consolePrincipal("key", key.id, key.label, key.role, {
+      via: "session",
+      keyExpiresAt: key.expiresAt,
+      sessionExpiresAt: session.expiresAt,
+    });
+  }
+  if (
+    session.adminTokenHash !== null &&
+    ctx.adminToken &&
+    hashEquals(adminTokenHash(ctx.adminToken), session.adminTokenHash)
+  ) {
+    return envAdminPrincipal(db, now, { via: "session", sessionExpiresAt: session.expiresAt });
+  }
+  return null;
 }
 
 /**
@@ -103,7 +191,7 @@ export function principalForBearer(
   now: number,
 ): Principal | null {
   if (ctx.adminToken && secretEquals(value, ctx.adminToken)) {
-    return consolePrincipal("env_admin", "env_admin", "admin token", "admin");
+    return envAdminPrincipal(db, now, { via: "bearer" });
   }
   const key = keyPrincipal(db, value, now);
   if (key) return key;
@@ -134,9 +222,12 @@ function openModePrincipal(): Principal {
 }
 
 /**
- * Resolve a request to its principal, or null when it has none. A bearer
- * that names no credential falls through to the open-mode check, which
- * fails unless F0_OPEN_MODE=1 and no credential of any kind exists.
+ * Resolve a request to its principal, or null when it has none. A request
+ * with an Authorization header is resolved from it alone: the session
+ * cookie is read only when there is no such header, so a bearer always
+ * wins and a bad one is never rescued by a cookie. What names no
+ * credential falls through to the open-mode check, which fails unless
+ * F0_OPEN_MODE=1 and no credential of any kind exists.
  */
 export function resolvePrincipal(
   db: Db,
@@ -144,11 +235,16 @@ export function resolvePrincipal(
   request: FastifyRequest,
   now: number,
 ): Principal | null {
-  const value = bearerValue(request);
-  if (value !== undefined) {
-    const header = request.headers["x-agent-id"];
-    const agentId = typeof header === "string" && header.length > 0 ? header : undefined;
-    const principal = principalForBearer(db, ctx, value, agentId, now);
+  if (request.headers.authorization !== undefined) {
+    const value = bearerValue(request);
+    if (value !== undefined) {
+      const header = request.headers["x-agent-id"];
+      const agentId = typeof header === "string" && header.length > 0 ? header : undefined;
+      const principal = principalForBearer(db, ctx, value, agentId, now);
+      if (principal) return principal;
+    }
+  } else {
+    const principal = sessionPrincipal(db, ctx, request, now);
     if (principal) return principal;
   }
   if (isOpenMode(db, ctx)) return openModePrincipal();

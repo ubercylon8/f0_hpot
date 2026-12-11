@@ -237,6 +237,26 @@ export function migrate(db: Db): void {
   addColumnIfMissing(client, "api_keys", "last_used_at", "last_used_at TEXT");
   // Keys created before roles existed keep the full power they had.
   addColumnIfMissing(client, "api_keys", "role", "role TEXT NOT NULL DEFAULT 'admin'");
+  // Null: the key never expires. created_by is the label of the principal that made it.
+  addColumnIfMissing(client, "api_keys", "expires_at", "expires_at TEXT");
+  addColumnIfMissing(client, "api_keys", "created_by", "created_by TEXT");
+  // Console sessions (sessions.ts). id_hash is the SHA-256 of the cookie
+  // value; the value itself is never stored. A session belongs to a key
+  // (and dies with it) or to the environment admin token (and dies when the
+  // token changes): exactly one of key_id and admin_token_hash is set.
+  client.exec(`
+    CREATE TABLE IF NOT EXISTS sessions (
+      id_hash TEXT PRIMARY KEY,
+      key_id TEXT REFERENCES api_keys(id) ON DELETE CASCADE,
+      admin_token_hash TEXT,
+      created_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      source_ip TEXT,
+      user_agent TEXT,
+      CONSTRAINT sessions_one_owner CHECK ((key_id IS NULL) <> (admin_token_hash IS NULL))
+    );
+    CREATE INDEX IF NOT EXISTS sessions_expires_idx ON sessions (expires_at);
+  `);
   addColumnIfMissing(client, "agents", "memo", "memo TEXT");
   client.exec(
     "CREATE INDEX IF NOT EXISTS incidents_source_ip_idx ON incidents (source_ip)",

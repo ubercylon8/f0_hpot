@@ -136,11 +136,18 @@ describe("route declarations", () => {
         kind: request.principal?.kind,
         role: request.principal?.role,
         label: request.principal?.label,
+        via: request.principal?.via,
       }));
     });
     const k = makeKey(db, "analyst", { label: "triage desk" });
     const res = await app.inject({ method: "GET", url: "/api/v1/whoami-test", headers: bearer(k.key) });
-    expect(res.json()).toEqual({ kind: "key", role: "analyst", label: "triage desk" });
+    expect(res.json()).toEqual({ kind: "key", role: "analyst", label: "triage desk", via: "bearer" });
+    const viaCookie = await app.inject({
+      method: "GET",
+      url: "/api/v1/whoami-test",
+      headers: await sessionHeaders(app, k.key),
+    });
+    expect(viaCookie.json()).toEqual({ kind: "key", role: "analyst", label: "triage desk", via: "session" });
     const env = await app.inject({ method: "GET", url: "/api/v1/whoami-test", headers: bearer(ADMIN) });
     expect(env.json()).toMatchObject({ kind: "env_admin", role: "admin" });
   });
@@ -161,13 +168,26 @@ const MATRIX: { permission: Permission; method: "GET" | "POST"; url: string; pay
   { permission: "keys:manage", method: "POST", url: "/api/v1/auth/keys", payload: { label: "t", role: "viewer" } },
 ]; // Task 4 adds the audit:read row; Task 7 tests credentials:reveal for each role against a real incident
 
+/** Sign in with `key` and return the request headers a same-origin console request would carry. */
+async function sessionHeaders(app: FastifyInstance, key: string): Promise<Record<string, string>> {
+  const res = await app.inject({ method: "POST", url: "/api/v1/auth/login", payload: { key } });
+  const cookie = String(res.headers["set-cookie"]).split(";")[0] ?? "";
+  if (!cookie.startsWith("f0_session=")) throw new Error(`login answered ${res.statusCode} without a session`);
+  return { cookie, "sec-fetch-site": "same-origin" };
+}
+
+// A session acts with exactly its key's role: the same matrix, through the cookie.
 describe.each(roleSchema.options)("role %s", (role) => {
-  it.each(MATRIX)("$permission on $method $url", async (row) => {
+  it.each(MATRIX.flatMap((row) => [
+    { ...row, via: "bearer" as const },
+    { ...row, via: "session" as const },
+  ]))("$permission on $method $url via $via", async (row) => {
     const { app, db } = await setup({ admin: true });
+    const key = makeKey(db, role).key;
     const res = await app.inject({
       method: row.method,
       url: row.url,
-      headers: bearer(makeKey(db, role).key),
+      headers: row.via === "bearer" ? bearer(key) : await sessionHeaders(app, key),
       ...(row.payload ? { payload: row.payload } : {}),
     });
     if (roleHas(role, row.permission)) {

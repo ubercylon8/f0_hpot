@@ -1,4 +1,4 @@
-import { sqliteTable, text, integer, index, primaryKey, uniqueIndex } from "drizzle-orm/sqlite-core";
+import { sqliteTable, text, integer, index, primaryKey, uniqueIndex, check } from "drizzle-orm/sqlite-core";
 import { sql } from "drizzle-orm";
 import type { AlertChannelFilter, IncidentSeverity } from "@f0/deception-shared";
 
@@ -225,7 +225,31 @@ export const apiKeys = sqliteTable("api_keys", {
   lastUsedAt: text("last_used_at"),
   /** A Role from @f0/deception-shared; keys created before roles existed are admin. */
   role: text("role").notNull().default("admin"),
+  /** ISO time after which the key is refused like an unknown one; null = never. */
+  expiresAt: text("expires_at"),
+  /** Label of the principal that created the key; null for keys created before it was recorded. */
+  createdBy: text("created_by"),
 });
+
+/** Console sessions (sessions.ts). Exactly one of keyId and adminTokenHash is set. */
+export const sessions = sqliteTable(
+  "sessions",
+  {
+    /** SHA-256 (hex) of the cookie value. */
+    idHash: text("id_hash").primaryKey(),
+    keyId: text("key_id").references(() => apiKeys.id, { onDelete: "cascade" }),
+    /** SHA-256 (hex) of F0_ADMIN_TOKEN at sign-in. */
+    adminTokenHash: text("admin_token_hash"),
+    createdAt: text("created_at").notNull(),
+    expiresAt: text("expires_at").notNull(),
+    sourceIp: text("source_ip"),
+    userAgent: text("user_agent"),
+  },
+  (t) => [
+    index("sessions_expires_idx").on(t.expiresAt),
+    check("sessions_one_owner", sql`(${t.keyId} IS NULL) <> (${t.adminTokenHash} IS NULL)`),
+  ],
+);
 
 export const releaseKeys = sqliteTable("release_keys", {
   id: text("id").primaryKey(),

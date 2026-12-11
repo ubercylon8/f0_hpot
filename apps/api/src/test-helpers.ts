@@ -12,17 +12,15 @@ import { newId } from "./ids.js";
 
 /** Test fixtures shared by the API's test files. Not imported by the server. */
 
-/** Store a console key with `role`; the raw key comes from newApiKey() and only its hash is kept. */
+/**
+ * Store a console key with `role` (and `expiresAt`, null = never); the raw
+ * key comes from newApiKey() and only its hash is kept.
+ */
 export function makeKey(
   db: Db,
   role: Role,
   opts: { label?: string; expiresAt?: string | null } = {},
 ): { id: string; key: string } {
-  if (opts.expiresAt != null) {
-    // api_keys has no expiry column yet: refuse rather than hand back a key
-    // that silently never expires.
-    throw new Error("makeKey: key expiry is not stored yet");
-  }
   const id = newId("key");
   const key = newApiKey();
   db.insert(apiKeys)
@@ -32,6 +30,7 @@ export function makeKey(
       label: opts.label ?? `${role} key`,
       role,
       createdAt: new Date().toISOString(),
+      expiresAt: opts.expiresAt ?? null,
     })
     .run();
   return { id, key };
