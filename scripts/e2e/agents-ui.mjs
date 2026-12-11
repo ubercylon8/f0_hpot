@@ -404,7 +404,14 @@ try {
     await drawer.getByRole("button", { name: "edit sensors" }).click();
     // Rows are in the saved order: ssh first.
     if ((await drawer.getByRole("combobox", { name: "sensor 1 kind" }).inputValue()) !== "ssh") throw new Error("first row is not ssh");
-    await drawer.getByRole("textbox", { name: "port", exact: true }).first().fill("12203");
+    // The banner shows, and a bad one blocks the save until corrected.
+    const banner = drawer.getByRole("textbox", { name: "sensor 1 banner", exact: true });
+    if ((await banner.inputValue()) !== "SSH-2.0-OpenSSH_9.6p1") throw new Error("the stored banner is not shown");
+    await banner.fill("SSH-2.0-é");
+    await drawer.getByText("banner must be 1 to 200 printable ASCII characters", { exact: true }).waitFor();
+    if (!(await drawer.getByRole("button", { name: "save & deploy" }).isDisabled())) throw new Error("save is enabled with a bad banner");
+    await banner.fill("SSH-2.0-OpenSSH_9.6p1");
+    await drawer.getByRole("textbox", { name: "sensor 1 port", exact: true }).fill("12203");
     await drawer.getByRole("button", { name: "save & deploy" }).click();
     await page.waitForSelector("text=Sensor config deployed");
     await page.keyboard.press("Escape");
@@ -437,7 +444,7 @@ try {
     await drawer.getByText("15 of 8192 bytes (UTF-8)").waitFor();
     // Files without a share: said, not refused.
     await drawer.getByText("no share name: the files are not served and logons are refused").waitFor();
-    await drawer.getByRole("textbox", { name: "share name" }).fill("Finance");
+    await drawer.getByRole("textbox", { name: "sensor 1 share name", exact: true }).fill("Finance");
     await drawer.getByText("no share name").waitFor({ state: "detached" });
     await drawer.getByRole("button", { name: "save & deploy" }).click();
     await page.waitForSelector("text=Sensor config deployed");
@@ -468,7 +475,7 @@ try {
     if (await save.isDisabled()) throw new Error("save is disabled with 16 good files");
     const name = drawer.getByRole("textbox", { name: "file 2 name" });
     await name.fill("a/b");
-    await drawer.getByText('file 2, name: none of \\ / : * ? " < > |').waitFor();
+    await drawer.getByText('file 2, name: none of \\ / : * ? " < > |', { exact: true }).waitFor();
     if ((await name.getAttribute("aria-invalid")) !== "true") throw new Error("the name is not marked invalid");
     const describedBy = (await name.getAttribute("aria-describedby")) ?? "";
     const described = await page.evaluate(
@@ -477,8 +484,13 @@ try {
     );
     if (!described.includes("none of")) throw new Error(`the name is described by "${described}"`);
     if (!(await save.isDisabled())) throw new Error("save is enabled with a bad name");
-    // Removing a file asks nothing: it is undone by not saving.
-    await drawer.getByRole("button", { name: "remove file 2" }).click();
+    // Why the save is blocked is said below it, reachable by keyboard, and leads to the field.
+    const why = drawer.getByRole("button", { name: /^sensor 1 \(smb\): file 2, name: none of/ });
+    await why.focus();
+    await page.keyboard.press("Enter");
+    if (!(await name.evaluate((el) => el === document.activeElement))) throw new Error("the blocked-save note does not lead to the field");
+    // Removing a file asks nothing: it is undone by not saving. Its button names the file.
+    await drawer.getByRole("button", { name: "remove file a/b", exact: true }).click();
     if (await save.isDisabled()) throw new Error("save stays disabled once the bad file is removed");
     if (await add.isDisabled()) throw new Error("+ add file stays disabled at 15 files");
     await drawer.getByRole("button", { name: "close editor" }).click();
@@ -494,7 +506,7 @@ try {
     await drawer.getByRole("button", { name: "edit sensors" }).click();
     const sensorsUrl = (url) => /^\/api\/v1\/agents\/[^/]+\/sensors$/.test(url.pathname);
     // A message as the API words a refused field, by its path.
-    const message = "sensors.0.config.files.0.text: at most 8192 bytes of UTF-8";
+    let message = "sensors.0.config.files.0.text: at most 8192 bytes of UTF-8";
     await page.route(sensorsUrl, (route) =>
       route.request().method() === "PUT"
         ? route.fulfill({ status: 400, json: { statusCode: 400, error: "Bad Request", message } })
@@ -508,6 +520,10 @@ try {
       // Shown next to the file it names, not elsewhere.
       const fileBlock = drawer.getByRole("textbox", { name: "file 1 text" }).locator("xpath=../..");
       if ((await fileBlock.getByRole("alert").count()) !== 1) throw new Error("the message is not beside the file");
+      // A key the form does not show is named, and said not to be editable here.
+      message = "sensors.0.config.content: Invalid input: expected string, received number";
+      await drawer.getByRole("button", { name: "save & deploy" }).click();
+      await drawer.getByRole("alert").filter({ hasText: "The key content is not editable here" }).waitFor();
     } finally {
       await page.unroute(sensorsUrl);
       await drawer.getByRole("button", { name: "close editor" }).click().catch(() => {});
@@ -528,10 +544,10 @@ try {
     await drawer.getByRole("combobox", { name: "file 2 source" }).selectOption("token");
     await drawer.getByText("its bytes are sent to this agent's sensor", { exact: false }).waitFor();
     // Until a token is chosen, the row says so and nothing saves.
-    await drawer.getByText("file 2: choose a token").waitFor();
+    await drawer.getByText("file 2: choose a token", { exact: true }).waitFor();
     await drawer.getByRole("combobox", { name: "file 2 token" }).click();
     await page.getByRole("option", { name: `word_doc · ${memo}` }).click();
-    await drawer.getByText("file 2: choose a token").waitFor({ state: "detached" });
+    await drawer.getByText("file 2: choose a token", { exact: true }).waitFor({ state: "detached" });
     await drawer.getByRole("button", { name: "save & deploy" }).click();
     await page.waitForSelector("text=Sensor config deployed");
     await page.keyboard.press("Escape");

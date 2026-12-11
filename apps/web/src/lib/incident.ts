@@ -32,6 +32,15 @@ export interface IncidentSummary {
 export function incidentSummary(i: Incident): IncidentSummary {
   const d = (i.event.detail ?? {}) as Record<string, unknown>;
   const str = (k: string) => (typeof d[k] === "string" ? (d[k] as string) : undefined);
+  const num = (k: string) => (typeof d[k] === "number" && Number.isFinite(d[k]) ? (d[k] as number) : undefined);
+  const plural = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;
+  /** The account an SMB event names: DOMAIN\user, or user. */
+  const account = () => {
+    const user = str("username");
+    if (!user) return "";
+    const domain = str("domain");
+    return `by ${domain ? `${domain}\\` : ""}${user}`;
+  };
   const sourceIp = i.sourceIp ?? i.event.sourceIp ?? str("source_ip") ?? "unknown";
   const captured = capturedEntries(i);
   const capturedAs = (name: string) => captured.find((e) => e.name === name);
@@ -48,24 +57,50 @@ export function incidentSummary(i: Incident): IncidentSummary {
       if (cmd) extra = `command: ${cmd}`;
     } else if (event === "file_read") {
       label = `${sensor}: file read "${str("file") ?? "?"}" on ${str("share") ?? "?"}`;
+      extra = account();
     } else if (event === "share_listed") {
       const files = d["files"];
       const n = Array.isArray(files) ? files.length : undefined;
-      label = `${sensor}: share ${str("share") ?? "?"} listed` + (n === undefined ? "" : ` (${n} file${n === 1 ? "" : "s"})`);
+      label = `${sensor}: share ${str("share") ?? "?"} listed` + (n === undefined ? "" : ` (${plural(n, "file")})`);
+      extra = account();
     } else if (event === "write_refused") {
       const file = str("file");
-      label = `${sensor}: ${str("operation") ?? "write"} refused` + (file ? ` · "${file}"` : "");
+      label = `${sensor}: ${str("operation") ?? "write"} refused` + (file ? ` on "${file}"` : "") + ` in share ${str("share") ?? "?"}`;
+      extra = account();
     } else if (event === "tree_connect") {
       label = `${sensor}: share ${str("share") ?? "?"} ${d["granted"] === true ? "connected" : "refused"}`;
+      extra = account();
+    } else if (event === "credentials_truncated") {
+      const n = num("count");
+      label = `${sensor}: ${n === undefined ? "further" : n} more credential attempt${n === 1 ? " on this connection was" : "s on this connection were"} not reported`;
+    } else if (event === "refusals_truncated") {
+      const refusals = num("refusals") ?? 0;
+      const trees = num("tree_connects") ?? 0;
+      const parts = [refusals > 0 ? plural(refusals, "refused request") : "", trees > 0 ? plural(trees, "share connection") : ""].filter(Boolean);
+      const one = refusals + trees === 1;
+      label = `${sensor}: ${parts.length > 0 ? parts.join(" and ") : "further requests"} on this connection ${one ? "was" : "were"} not reported`;
     } else if (event === "forward_refused") {
       const target = str("target");
-      label = `${sensor}: ${str("kind") ?? "forward"} refused` + (target ? ` · "${target}"` : "");
+      label = `${sensor}: ${str("kind") ?? "forwarding"} request refused` + (target ? `, target "${target}"` : "");
+      const user = str("user");
+      if (user) extra = `user "${user}"`;
     } else if (event === "publickey_attempt") {
       label = `${sensor}: public key offered by "${str("user") ?? "?"}"`;
       extra = [str("algorithm"), str("fingerprint")].filter(Boolean).join(" ");
+    } else if (event === "session_truncated") {
+      const reason = str("reason");
+      label =
+        `${sensor}: the rest of the session of "${str("user") ?? "?"}" was not reported` +
+        (reason === "commands" ? ": too many commands" : reason === "output" ? ": too much output" : "");
     } else if (event === "connection_request") {
       const cookieUser = str("cookie_user");
-      label = `${sensor}: ${event}` + (cookieUser ? ` · cookie user "${cookieUser}"` : "");
+      const selected = str("selected");
+      label =
+        `${sensor}: connection request` +
+        (cookieUser ? ` with cookie user "${cookieUser}"` : "") +
+        (selected && selected !== "none" ? `, ${selected} selected` : ", no protocol selected");
+      const requested = d["requested_protocols"];
+      if (Array.isArray(requested)) extra = `requested: ${requested.filter((x) => typeof x === "string").join(", ") || "none"}`;
     } else if (event === "ntlm_credentials" || event === "credssp_credentials") {
       label = `${sensor}: CAPTURED credentials ${str("domain") ?? ""}\\${str("username") ?? "?"}`;
       const hash = capturedAs("hashcat");

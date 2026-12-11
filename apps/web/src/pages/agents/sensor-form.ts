@@ -1,0 +1,300 @@
+// Copyright 2026 The f0_hpot Authors
+// SPDX-License-Identifier: Apache-2.0
+
+/**
+ * The sensor editor's model: which fields each kind shows, a row's state,
+ * its issues under the shared schemas, and where the API's refusal of a
+ * save belongs. No markup here; the editor is sensor-editor.tsx.
+ */
+import { useEffect, useState } from "react";
+import {
+  DECOY_FILE_LIMITS,
+  FILE_SERVING_SENSOR_KINDS,
+  decoyFilesSchema,
+  sensorBannerSchema,
+  sensorKindSchema,
+  smbShareNameSchema,
+  type DecoyFile,
+  type SensorKind,
+  type UndeliveredReason,
+  undeliveredReasonSchema,
+} from "@f0/deception-shared";
+import { api, type TokenRow } from "../../api.js";
+import { FILE_TOKEN_TYPES } from "@/lib/token-types";
+
+// token_id is deliberately absent here: every sensor needs one, and the API
+// provisions it when a row arrives without one. It lives behind the per-row
+// "token:" disclosure for the case where several sensors should share a token.
+// The kinds are the shared list (what the API accepts and the agent runs);
+// a kind added there and not here fails the build.
+export type SensorField = "port" | "path" | "label" | "share" | "banner";
+export const SENSOR_FIELDS: Record<SensorKind, readonly SensorField[]> = {
+  ssh: ["port", "banner"],
+  http_login: ["port"],
+  smb: ["port", "share"],
+  rdp: ["port"],
+  planted_credential: ["path", "label"],
+  file_watch: ["path", "label"],
+};
+
+/**
+ * Sensor kinds that serve decoy files (the SMB share, the SSH shell's home
+ * directory): the only ones the API takes `files` and `share` on.
+ */
+export const FILE_KINDS: ReadonlySet<string> = new Set(FILE_SERVING_SENSOR_KINDS);
+
+// Server personas the agent ships (agent/internal/sensors/persona.go is the
+// authority). An id the agent does not know falls back to its default and is
+// logged, so a stale entry here costs a missing menu option, never a dead
+// sensor. Deliberately not shared via packages/shared: a list that degrades
+// when it drifts beats one that lies.
+export const SENSOR_PERSONAS = [
+  "windows-server-2019",
+  "windows-server-2022",
+  "windows-11",
+  "samba-ubuntu-2204",
+] as const;
+
+/** Sensor kinds whose advertised server identity is configurable. */
+export const IDENTITY_KINDS = new Set(["smb", "rdp"]);
+
+export function fieldsFor(kind: string): readonly SensorField[] {
+  const known = sensorKindSchema.safeParse(kind);
+  return known.success ? SENSOR_FIELDS[known.data] : ["port"];
+}
+
+/** Render a sensor's config for the read-only list. */
+export function sensorSummary(config: Record<string, unknown>): string {
+  const bits: string[] = [];
+  if (config["port"] !== undefined && config["port"] !== null) bits.push(`port ${String(config["port"])}`);
+  if (config["path"]) bits.push(String(config["path"]));
+  if (config["label"]) bits.push(`“${String(config["label"])}”`);
+  if (typeof config["share"] === "string" && config["share"]) bits.push(`share ${config["share"]}`);
+  const files = config["files"];
+  if (Array.isArray(files) && files.length > 0) bits.push(`${files.length} file${files.length === 1 ? "" : "s"}`);
+  return bits.join(" · ");
+}
+
+export interface SensorRowState {
+  kind: string;
+  enabled: boolean;
+  port: string;
+  path: string;
+  label: string;
+  token_id: string;
+  persona: string;
+  domain: string;
+  hostname: string;
+  /** The SSH sensor's banner; empty for the agent's default. */
+  banner: string;
+  /**
+   * The config as loaded ({} for a new row, and once its kind changes):
+   * saved back with the form's fields set on it, so keys the form does not
+   * show (a banner, content, keys set through the API) are kept.
+   */
+  stored: Record<string, unknown>;
+  share: string;
+  files: DecoyFile[];
+  /** UI-only: whether this row's token override is expanded. */
+  advanced: boolean;
+}
+
+/**
+ * The decoy files of a loaded config, as the editor holds them. The API
+ * checked them on save; an entry that is not an object is left out, and
+ * one the schema refuses is shown with its issue rather than dropped.
+ */
+export function loadedFiles(value: unknown): DecoyFile[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((e): e is Record<string, unknown> => typeof e === "object" && e !== null && !Array.isArray(e))
+    .map((e) => ({ ...e, name: typeof e["name"] === "string" ? e["name"] : "" }) as DecoyFile);
+}
+
+export const isTokenFile = (f: DecoyFile): f is Extract<DecoyFile, { token_id: string }> => "token_id" in f;
+
+/** Bytes of UTF-8, as the shared schema counts inline text. */
+export const utf8Bytes = (s: string) => new TextEncoder().encode(s).length;
+
+/** A byte limit as the operator reads it: "256 KiB", "4 MiB". */
+export const kib = (n: number) => (n >= 1_048_576 ? `${n / 1_048_576} MiB` : `${n / 1024} KiB`);
+
+/** What each reason the API gives for a file it did not send to the agent means. */
+export const UNDELIVERED_REASONS: Readonly<Record<UndeliveredReason, string>> = {
+  token_missing: "its token no longer exists",
+  token_inactive: "its token is no longer active",
+  no_file: "its token has no file to serve",
+  too_large: `its token's file is over ${kib(DECOY_FILE_LIMITS.maxArtifactBytes)}`,
+  over_budget: `this agent's token files are over ${kib(DECOY_FILE_LIMITS.maxAgentArtifactBytes)} together`,
+  invalid: "the stored entry is not a valid file",
+};
+
+/** A file the API does not send to the agent: its name as stored, and why. */
+export interface UndeliveredNote {
+  name: string;
+  why: string;
+}
+
+/**
+ * The files of a sensor the API does not send to the agent (`undelivered`
+ * in GET /agents), by folded name (to find the file in the editor), each
+ * with its name as stored and why. A reason the console does not know (an
+ * API newer than it) is shown as the API gave it.
+ */
+export function undeliveredFiles(sensor: {
+  undelivered?: readonly { name: string; reason: string }[];
+}): ReadonlyMap<string, UndeliveredNote> {
+  const out = new Map<string, UndeliveredNote>();
+  for (const { name, reason } of sensor.undelivered ?? []) {
+    const known = undeliveredReasonSchema.safeParse(reason);
+    out.set(asciiFold(name), { name, why: known.success ? UNDELIVERED_REASONS[known.data] : reason });
+  }
+  return out;
+}
+
+export const NONE_UNDELIVERED: ReadonlyMap<string, UndeliveredNote> = new Map();
+
+/** ASCII case folded, as the agent and the shared schema compare file names. */
+export const asciiFold = (s: string) => s.replace(/[A-Z]/g, (c) => c.toLowerCase());
+
+/**
+ * A field of a row that an issue can name: `kind`, `port`, `share`,
+ * `banner`, `token_id`, `path`, `label`, `persona`, `domain`, `hostname`,
+ * `files` (the list as a whole), or one part of a file,
+ * `file.<index>.<name|text|token>`.
+ */
+export type FieldKey = string;
+
+export interface RowIssue {
+  field: FieldKey;
+  message: string;
+}
+
+export type SchemaIssue = NonNullable<ReturnType<typeof decoyFilesSchema.safeParse>["error"]>["issues"][number];
+
+/**
+ * The first issue of a parse. A union of file shapes is described by the
+ * shape it came closest to, as the API describes it in a 400.
+ */
+export function firstIssue(issues: readonly SchemaIssue[]): SchemaIssue | undefined {
+  const first = issues[0];
+  if (first?.code === "invalid_union" && first.errors.length > 0) {
+    const closest = first.errors.reduce((a, b) => (b.length < a.length ? b : a));
+    const inner = firstIssue(closest);
+    if (inner) return { ...inner, path: [...first.path, ...inner.path] } as SchemaIssue;
+  }
+  return first;
+}
+
+/** The first thing wrong with a row's banner, share or files, or null. */
+export function rowIssue(r: SensorRowState): RowIssue | null {
+  if (fieldsFor(r.kind).includes("banner") && r.banner !== "") {
+    const banner = sensorBannerSchema.safeParse(r.banner);
+    if (!banner.success) return { field: "banner", message: banner.error.issues[0]?.message ?? "banner: not valid" };
+  }
+  if (fieldsFor(r.kind).includes("share") && r.share !== "") {
+    const share = smbShareNameSchema.safeParse(r.share);
+    if (!share.success) return { field: "share", message: `share name: ${share.error.issues[0]?.message ?? "not valid"}` };
+  }
+  if (!FILE_KINDS.has(r.kind)) return null;
+  const files = decoyFilesSchema.safeParse(r.files);
+  if (files.success) return null;
+  const issue = firstIssue(files.error.issues);
+  if (!issue) return { field: "files", message: "the files are not valid" };
+  const [index, key] = issue.path;
+  if (typeof index !== "number") return { field: "files", message: issue.message };
+  if (key === "token_id") return { field: `file.${index}.token`, message: `file ${index + 1}: choose a token` };
+  const part = key === "text" ? "text" : "name";
+  return { field: `file.${index}.${part}`, message: `file ${index + 1}, ${part}: ${issue.message}` };
+}
+
+/**
+ * Where a refused save's message belongs: a row and the field it names,
+ * when it names one. `hiddenKey` is a key of the row's config the form
+ * does not show, when the message names one.
+ */
+export interface Refusal {
+  row: number | null;
+  field: FieldKey | null;
+  message: string;
+  hiddenKey?: string;
+}
+
+/** Whether row `r` shows a control for config key `key`. */
+function shows(r: SensorRowState, key: string): boolean {
+  if (key === "token_id") return true;
+  if (key === "files") return FILE_KINDS.has(r.kind);
+  if (key === "persona" || key === "domain" || key === "hostname") return IDENTITY_KINDS.has(r.kind);
+  return (fieldsFor(r.kind) as readonly string[]).includes(key);
+}
+
+/**
+ * Places the API's 400 on the field it names. The API names a field by
+ * its path (`sensors.0.config.files.2.name: …`) or, for a token, by the
+ * sensor's kind and the file's name (`sensor "smb" file "x.docx": token …`,
+ * `sensor "ssh" names unknown token …`).
+ */
+export function placeRefusal(message: string, rows: readonly SensorRowState[]): Refusal {
+  const path = /^sensors\.(\d+)\.(config\.)?([^.:]+)(?:\.(\d+)(?:\.(\w+))?)?:/.exec(message);
+  if (path) {
+    const row = Number(path[1]);
+    const r = rows[row];
+    const key = path[3];
+    if (!r || key === undefined) return { row: null, field: null, message };
+    if (path[2] === undefined) return { row, field: key === "kind" ? "kind" : null, message };
+    if (!shows(r, key)) return { row, field: null, message, hiddenKey: key };
+    if (key === "files") {
+      if (path[4] === undefined) return { row, field: "files", message };
+      const part = path[5] === "text" ? "text" : path[5] === "token_id" ? "token" : "name";
+      return { row, field: `file.${path[4]}.${part}`, message };
+    }
+    return { row, field: key, message };
+  }
+  const named = /^sensor "([a-z_]+)"(?: file "([^"]*)")?/.exec(message);
+  if (named) {
+    const kind = named[1];
+    const file = named[2];
+    if (file !== undefined) {
+      for (const [row, r] of rows.entries()) {
+        if (r.kind !== kind) continue;
+        const index = r.files.findIndex((f) => asciiFold(f.name) === asciiFold(file));
+        const target = r.files[index];
+        if (target) return { row, field: `file.${index}.${isTokenFile(target) ? "token" : "name"}`, message };
+      }
+      return { row: null, field: null, message };
+    }
+    const token = /names (?:\w+ )?token (\S+)/.exec(message)?.[1];
+    const byToken = rows.findIndex((r) => r.kind === kind && token !== undefined && r.token_id.trim() === token);
+    const row = byToken >= 0 ? byToken : rows.findIndex((r) => r.kind === kind);
+    if (row >= 0) return { row, field: "token_id", message };
+  }
+  return { row: null, field: null, message };
+}
+
+export const selectClass =
+  "h-8 rounded-md border border-border bg-raised px-2 text-sm text-foreground focus-visible:outline-2 focus-visible:outline-accent";
+
+/**
+ * Tokens a decoy file can be the file of: active ones of the types that can
+ * have a file (FILE_TOKEN_TYPES). One that has none (an image not uploaded
+ * yet) is refused by the API on save, and its message is shown at the
+ * file's token field.
+ */
+export function useFileTokens(): TokenRow[] | null {
+  const [tokens, setTokens] = useState<TokenRow[] | null>(null);
+  useEffect(() => {
+    let live = true;
+    api
+      .listTokens()
+      .then((rows) => {
+        if (live) setTokens(rows.filter((t) => t.status === "active" && FILE_TOKEN_TYPES.has(t.type)));
+      })
+      .catch(() => {
+        if (live) setTokens([]);
+      });
+    return () => {
+      live = false;
+    };
+  }, []);
+  return tokens;
+}
