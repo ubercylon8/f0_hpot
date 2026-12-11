@@ -397,6 +397,115 @@ func FuzzSMB2Conn(f *testing.F) {
 	})
 }
 
+// smb2SessionPrelude is FuzzSMB2Session's fixed start: NEGOTIATE, both
+// SESSION_SETUPs, TREE_CONNECT to the share (tree 1), CREATE of the root
+// and of notes.txt, with smbNewID counting from testSessionID.
+func smb2SessionPrelude() []byte {
+	var prelude []byte
+	for _, fr := range guestSession(ntlmv2Authenticate()) {
+		prelude = append(prelude, netbiosFrame(fr)...)
+	}
+	prelude = append(prelude, netbiosFrame(treeConnectReq(3, `\\h\Finance`))...)
+	prelude = append(prelude, netbiosFrame(createReq(4, 1, "", readAccess, 1, 0x01))...)
+	return append(prelude, netbiosFrame(openReq(5, 1, "notes.txt"))...)
+}
+
+// smb2PreludeHandle is the FileId of the prelude's nth open (1 the root,
+// 2 notes.txt): persistent n, volatile the id counter after the session's.
+func smb2PreludeHandle(n uint64) [16]byte {
+	var id [16]byte
+	binary.LittleEndian.PutUint64(id[0:8], n)
+	binary.LittleEndian.PutUint64(id[8:16], testSessionID+n)
+	return id
+}
+
+// smb2FuzzShare is the share FuzzSMB2Session serves: three files.
+func smb2FuzzShare() smbConfig {
+	return smbConfig{Share: "Finance", FS: ParseDecoyFiles(map[string]interface{}{"files": []interface{}{
+		map[string]interface{}{"name": "notes.txt", "text": "quarterly figures\n"},
+		map[string]interface{}{"name": "Passwords.txt", "text": "hunter2-ish"},
+		map[string]interface{}{"name": "backup.bin", "data": "AAECAwQFBgcICQ==", "artifact_of": "k7m2p9q4r8"},
+	}})}
+}
+
+// countingSMBIDs makes smbNewID count from testSessionID, afresh.
+func countingSMBIDs() func() uint64 {
+	next := uint64(testSessionID)
+	return func() uint64 { next++; return next - 1 }
+}
+
+// The fuzz target's prelude reaches the share: a READ of its file handle
+// after it is served.
+func TestFuzzSMB2SessionPreludeOpensItsHandles(t *testing.T) {
+	saved := smbNewID
+	t.Cleanup(func() { smbNewID = saved })
+	smbNewID = countingSMBIDs()
+	in := concat(smb2SessionPrelude(), netbiosFrame(readReq(6, 1, smb2PreludeHandle(2), 0, 100)))
+	conn := newScriptConn(in)
+	handleSMBConn(conn, "tok", Resolve(nil, "smb"), smb2FuzzShare(), discardTriggers)
+	rs := netbiosReplies(t, conn.Written())
+	if len(rs) != 7 {
+		t.Fatalf("%d replies, want 7", len(rs))
+	}
+	if r := rs[6]; le32At(r, 8) != 0 || !bytes.Equal(r[80:], []byte("quarterly figures\n")) {
+		t.Fatalf("READ after the prelude: status %#x", le32At(r, 8))
+	}
+}
+
+// FuzzSMB2Session plays smb2SessionPrelude and then the input as the rest
+// of the stream: the share's commands with a known session, tree 1 and two
+// open handles.
+func FuzzSMB2Session(f *testing.F) {
+	quietLog(f)
+	saved := smbNewID
+	f.Cleanup(func() { smbNewID = saved })
+
+	prelude := smb2SessionPrelude()
+	root, file := smb2PreludeHandle(1), smb2PreludeHandle(2)
+	for _, req := range [][]byte{
+		treeConnectReq(6, `\\h\IPC$`),
+		openReq(6, 1, "Passwords.TXT"),
+		createReq(6, 1, "new.txt", 0x40000000, 5, 0),
+		createReq(6, 2, "srvsvc", readAccess, 1, 0),
+		readReq(6, 1, file, 0, 65536),
+		readReq(6, 1, file, 1<<63, 0xFFFFFFFF),
+		readReq(6, 1, root, 0, 1),
+		closeReq(6, 1, file, 1),
+		writeReq(6, 1, file, []byte("x")),
+		setInfoReq(6, 1, file, 1, 13, []byte{1}),
+		lockReq(6, 1, file),
+		flushReq(6, 1, file),
+		ioctlReq(6, 1, 0x00060194, allOnes),
+		ioctlReq(6, 1, 0x00140204, allOnes),
+		smb2Req(0x000e, 6, testSessionID, 1, make([]byte, 33)),
+		smb2Req(0x0010, 6, testSessionID, 1, make([]byte, 41)),
+		smb2Req(0x000f, 6, testSessionID, 1, make([]byte, 32)),
+		fourByteReq(0x000c, 6, 1),
+		fourByteReq(0x000d, 6, 0),
+		fourByteReq(0x0004, 6, 1),
+		fourByteReq(0x0002, 6, 0),
+	} {
+		f.Add(netbiosFrame(req))
+	}
+	f.Add(netbiosFrame(chain(openReq(10, 1, "passwords.txt"),
+		related(readReq(11, 1, [16]byte{}, 0, 4096), 80),
+		related(closeReq(12, 1, [16]byte{}, 1), 72))))
+	f.Add(netbiosFrame(chain(treeConnectReq(10, `\\h\Finance`),
+		related(openReq(11, 0, "notes.txt"), 0),
+		related(readReq(12, 0, [16]byte{}, 0, 4096), 80))))
+
+	id := Resolve(map[string]interface{}{"agent_hostname": "fuzzhost"}, "smb")
+	share := smb2FuzzShare()
+	f.Fuzz(func(t *testing.T, data []byte) {
+		// The same ids for every input, so that the seeds' handles name
+		// the prelude's opens.
+		smbNewID = countingSMBIDs()
+		runToCompletion(t, func() {
+			handleSMBConn(newScriptConn(concat(prelude, data)), "tok", id, share, discardTriggers)
+		})
+	})
+}
+
 func FuzzRDPConn(f *testing.F) {
 	quietLog(f)
 	saved := rdpTLSPause

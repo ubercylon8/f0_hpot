@@ -410,6 +410,7 @@ func handleSMB1(t *smbTransport, firstMsg []byte, tokenID string, id Identity, c
 	// One connection makes at most smbMaxCredentialReports credential
 	// reports; this path ends after its first.
 	var creds smbCredentials
+	defer creds.reportTruncated(report, tokenID, remoteIP(t.conn))
 	var challenge [8]byte
 	if clientRequestedExtendedSecurity(firstMsg) {
 		if err := t.writeMsg(buildSMB1NegotiateResponse(firstMsg, id)); err != nil {

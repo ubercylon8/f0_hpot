@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"sync"
 	"time"
 )
 
@@ -46,7 +47,10 @@ func serveListener(
 }
 
 // serveListenerFor is serveListener with total in place of connTotal: how
-// long one connection may last, however active it is.
+// long one connection may last, however active it is. It keeps the
+// connections it has accepted and closes them all when it returns, so a
+// new sensor set does not leave an intruder in a session with the old
+// configuration.
 func serveListenerFor(
 	ctx context.Context,
 	name string,
@@ -58,6 +62,18 @@ func serveListenerFor(
 ) error {
 	limited := limitListener(ln, maxSensorConns)
 	defer limited.Close()
+
+	var (
+		connsMu sync.Mutex
+		conns   = map[net.Conn]struct{}{}
+	)
+	defer func() {
+		connsMu.Lock()
+		defer connsMu.Unlock()
+		for c := range conns {
+			_ = c.Close()
+		}
+	}()
 
 	// Unblock Accept on cancellation, including one waiting for a slot.
 	go func() {
@@ -75,8 +91,16 @@ func serveListenerFor(
 			return fmt.Errorf("accept: %w", err)
 		}
 		conn = capConn(conn, time.Now().Add(total))
+		connsMu.Lock()
+		conns[conn] = struct{}{}
+		connsMu.Unlock()
 		go func() {
-			defer conn.Close()
+			defer func() {
+				connsMu.Lock()
+				delete(conns, conn)
+				connsMu.Unlock()
+				conn.Close()
+			}()
 			guardConn(ctx, name, func() { handle(conn, tokenID, report) })
 		}()
 	}

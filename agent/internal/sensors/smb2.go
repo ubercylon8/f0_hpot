@@ -229,6 +229,8 @@ type smb2Conn struct {
 	// mechSelected: a SPNEGO reply has named NTLMSSP already.
 	mechSelected bool
 
+	share smb2Share // trees, handles and report counts (smb2_tree.go)
+
 	creds     smbCredentials
 	commands  []string // names in first-seen order, for the summary line
 	notServed []string
@@ -260,7 +262,10 @@ func (c *smb2Conn) answerSMB1Negotiate(wildcard bool) bool {
 // with Close, or smb2MaxRequests commands, and logs the connection's
 // summary when it ends.
 func serveSMB2(c *smb2Conn, first []byte) {
-	defer c.logSummary()
+	defer func() {
+		c.logSummary()
+		c.creds.reportTruncated(c.report, c.tokenID, c.ip)
+	}()
 	frame := first
 	served := 0
 	for {
@@ -309,12 +314,13 @@ func serveSMB2(c *smb2Conn, first []byte) {
 
 // responseSessionID is the SessionId a response carries: none for
 // NEGOTIATE, the connection's for SESSION_SETUP (whose first request has
-// none yet), the request's otherwise.
+// none yet) and for a related command (which inherits it), the request's
+// otherwise.
 func (c *smb2Conn) responseSessionID(req smb2Request) uint64 {
-	switch req.Command {
-	case smb2Negotiate:
+	switch {
+	case req.Command == smb2Negotiate:
 		return 0
-	case smb2SessionSetup:
+	case req.Command == smb2SessionSetup, req.Flags&smb2FlagsRelated != 0:
 		return c.sessionID
 	}
 	return req.SessionID
@@ -323,7 +329,6 @@ func (c *smb2Conn) responseSessionID(req smb2Request) uint64 {
 // handle serves one command. prev is the result of the command before it
 // in the same frame, nil for the first.
 func (c *smb2Conn) handle(req smb2Request, prev *smb2Result) smb2Result {
-	_ = prev // related commands read it from Task 7 on
 	if c.dialect == 0 {
 		// Negotiation is not done: only a NEGOTIATE may come, and anything
 		// else ends the connection (MS-SMB2 3.3.5.2).
@@ -338,12 +343,15 @@ func (c *smb2Conn) handle(req smb2Request, prev *smb2Result) smb2Result {
 		return smb2Result{Close: true, NoReply: true}
 	case smb2SessionSetup:
 		return c.sessionSetup(req)
+	case smb2Cancel:
+		// A CANCEL is never answered (MS-SMB2 3.3.5.16); there is nothing
+		// pending to cancel.
+		return smb2Result{NoReply: true}
 	}
 	if !c.authed {
 		return smb2Result{Status: statusUserSessionDeleted}
 	}
-	c.unserved(smb2CommandName(req.Command))
-	return smb2Result{Status: statusNotSupported}
+	return c.serveShare(req, prev)
 }
 
 // negotiate answers an SMB2 NEGOTIATE request (MS-SMB2 2.2.3): DialectCount
@@ -505,8 +513,17 @@ func (c *smb2Conn) logSummary() {
 		notServed = strings.Join(c.notServed, " ")
 	}
 	unreported := ""
-	if c.creds.unreported > 0 {
-		unreported = fmt.Sprintf("; credentials not reported: %d", c.creds.unreported)
+	for _, n := range []struct {
+		what  string
+		count int
+	}{
+		{"credentials", c.creds.unreported},
+		{"refusals", c.share.refusalsUnreported},
+		{"tree connects", c.share.treesUnreported},
+	} {
+		if n.count > 0 {
+			unreported += fmt.Sprintf("; %s not reported: %d", n.what, n.count)
+		}
 	}
 	log.Printf("[smb] %s commands: %s; not served: %s%s", c.ip, strings.Join(c.commands, " "), notServed, unreported)
 }

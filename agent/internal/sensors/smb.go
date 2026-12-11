@@ -119,6 +119,28 @@ const smbMaxCredentialReports = 3
 // smbCredentials counts a connection's credential reports.
 type smbCredentials struct {
 	reported, unreported int
+	truncatedReported    bool
+}
+
+// reportTruncated reports, once, how many credential attempts the
+// connection did not report, when there were any. Every SMB path calls it
+// as the connection ends.
+func (s *smbCredentials) reportTruncated(report Reporter, tokenID, ip string) {
+	if s.unreported == 0 || s.truncatedReported {
+		return
+	}
+	s.truncatedReported = true
+	report(Trigger{
+		Sensor:   "smb",
+		TokenID:  tokenID,
+		Severity: "medium",
+		Detail: map[string]interface{}{
+			"event":     "credentials_truncated",
+			"count":     s.unreported,
+			"source_ip": ip,
+		},
+		SeenAt: time.Now().UTC(),
+	})
 }
 
 // take is true while the connection may report one more; otherwise it

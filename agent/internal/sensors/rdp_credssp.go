@@ -229,7 +229,7 @@ func handleRDPCredSSP(tlsConn net.Conn, tokenID string, id Identity, report Repo
 				return
 			}
 			auth.Challenge = serverChallenge
-			line := HashcatLine(auth)
+			line := reportableHashcatLine(auth)
 			user, domain, host := reportName(auth.Username), reportName(auth.Domain), reportName(auth.Host)
 			log.Printf("[rdp] captured credentials user=%q domain=%q from %s",
 				user, domain, remoteIP(tlsConn))
