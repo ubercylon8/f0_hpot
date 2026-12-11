@@ -162,10 +162,12 @@ type SensorState struct {
 // heartbeat; it refuses the whole heartbeat over that.
 const maxHeartbeatSensors = 64
 
-// maxHeartbeatAnswer is the largest heartbeat answer read. The console's
-// largest is the base64 of 4 MiB of token files, sent only to an agent that
-// does not hold them, and the rest of the sensor configuration, within the
-// 1 MiB the console takes for it.
+// maxHeartbeatAnswer is the largest heartbeat answer read. The console
+// bounds its answers at MAX_HEARTBEAT_ANSWER_BYTES (6 MiB, in
+// packages/shared/src/agent.ts), going over only by one deployment that is
+// alone over it (refused when queued if its payload is) or by one decoy
+// file's bytes; the rest of the sensor configuration is within the 1 MiB
+// the console takes for it.
 const maxHeartbeatAnswer = 8 << 20
 
 // Heartbeat reports liveness (plus any deployment results from previous
@@ -278,6 +280,11 @@ func (c *Client) Heartbeat(results []DeploymentResult, states []SensorState) (po
 	}
 	return out.PollIntervalSeconds, c.decoys.resolve(out.Sensors), out.Deployments, nil
 }
+
+// DecoysAwaited is how many decoy files the last heartbeat's configuration
+// left out because their bytes are not held yet: the console sends them on
+// a later heartbeat, as its answer's bound allows.
+func (c *Client) DecoysAwaited() int { return c.decoys.awaitedFiles() }
 
 // ErrHeartbeatTooLarge means the console's answer was over 8 MiB and was
 // not read past that. The client logs it when it starts, not on every

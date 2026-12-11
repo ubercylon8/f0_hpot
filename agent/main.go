@@ -186,6 +186,7 @@ func runAgent(ctx context.Context, state config.State) {
 
 	poll := 60 * time.Second
 	var currentSpecs []api.SensorSpec
+	var hold decoyHold
 	var pendingResults []api.DeploymentResult
 	for {
 		if ctx.Err() != nil {
@@ -200,7 +201,9 @@ func runAgent(ctx context.Context, state config.State) {
 			if interval > 0 {
 				poll = time.Duration(interval) * time.Second
 			}
-			currentSpecs = syncSensors(currentSpecs, specs, state.AgentID, report)
+			if hold.apply(currentSpecs, specs, client.DecoysAwaited()) {
+				currentSpecs = syncSensors(currentSpecs, specs, state.AgentID, report)
+			}
 			// One-shot token deployments from the console: plant now,
 			// report outcomes on a later heartbeat.
 			if len(deployments) > 0 {
@@ -389,6 +392,32 @@ func comparableConfig(cfg map[string]interface{}) map[string]interface{} {
 	}
 	out["files"] = files
 	return out
+}
+
+// maxDecoyHold is how many heartbeats a running sensor set is kept while a
+// new one's decoy files are still arriving.
+const maxDecoyHold = 5
+
+// decoyHold keeps the running sensor set while the delivered one waits for
+// decoy file bytes, which the console sends over several heartbeats when
+// they do not fit in one answer. Restarting as each file arrives would drop
+// every open session once per file; instead the sensors restart when the
+// set is complete, or after maxDecoyHold heartbeats with what has arrived.
+// Nothing running, or nothing awaited, applies at once.
+type decoyHold struct{ beats int }
+
+// apply reports whether to apply delivered now, given how many of its
+// files are awaited.
+func (h *decoyHold) apply(current, delivered []api.SensorSpec, awaited int) bool {
+	if awaited == 0 || len(current) == 0 || specsEqual(current, delivered) || h.beats >= maxDecoyHold {
+		h.beats = 0
+		return true
+	}
+	if h.beats == 0 {
+		log.Printf("[decoys] %d file(s) still arriving; the sensors keep running as they are for up to %d heartbeats", awaited, maxDecoyHold)
+	}
+	h.beats++
+	return false
 }
 
 // toAPIStates converts the sensors' states into their wire form.

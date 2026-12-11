@@ -40,6 +40,17 @@ type decoyCache struct {
 	// logged holds the hashes already logged as mismatched or missing, so
 	// each is said once while the configuration names it.
 	logged map[string]bool
+	// awaited is how many files the last resolve left out because their
+	// bytes were not held: they come on a later heartbeat.
+	awaited int
+}
+
+// awaitedFiles is how many files the last resolve left out until their
+// bytes arrive.
+func (c *decoyCache) awaitedFiles() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.awaited
 }
 
 // have lists the hashes held, sorted.
@@ -146,6 +157,9 @@ func (c *decoyCache) resolve(specs []SensorSpec) []SensorSpec {
 		}
 	}
 	c.keep(referenced)
+	c.mu.Lock()
+	c.awaited = 0
+	c.mu.Unlock()
 
 	out := make([]SensorSpec, len(specs))
 	for i, s := range specs {
@@ -197,7 +211,10 @@ func (c *decoyCache) resolveFile(e interface{}) (interface{}, bool) {
 	}
 	b, held := c.get(h)
 	if !held {
-		c.logOnce(h, "[decoys] file %q: bytes not held; left out until the next heartbeat brings them", name)
+		c.mu.Lock()
+		c.awaited++
+		c.mu.Unlock()
+		c.logOnce(h, "[decoys] file %q: bytes not held; left out until a later heartbeat brings them", name)
 		return nil, false
 	}
 	f := make(map[string]interface{}, len(m)+1)

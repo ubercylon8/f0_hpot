@@ -129,6 +129,7 @@ type fakeDecoyAPI struct {
 	mu       sync.Mutex
 	files    map[string][]byte // by name
 	withhold map[string]bool   // send this file's hash without its bytes, once
+	perBeat  int               // if > 0, the most files sent with their bytes in one answer
 	dataSent int               // files sent with their bytes
 }
 
@@ -151,15 +152,17 @@ func (f *fakeDecoyAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	sort.Strings(names)
 	files := []interface{}{map[string]interface{}{"name": "notes.txt", "modified": "2025-03-04T05:06:07Z", "text": "hi"}}
+	sentNow := 0
 	for _, name := range names {
 		sum := sha256.Sum256(f.files[name])
 		h := hex.EncodeToString(sum[:])
 		entry := map[string]interface{}{"name": name, "modified": "2025-03-04T05:06:07Z", "artifact_of": "abc23456", "sha256": h}
 		if f.withhold[name] {
 			delete(f.withhold, name)
-		} else if !held[h] {
+		} else if !held[h] && (f.perBeat == 0 || sentNow < f.perBeat) {
 			entry["data"] = base64.StdEncoding.EncodeToString(f.files[name])
 			f.dataSent++
+			sentNow++
 		}
 		files = append(files, entry)
 	}
@@ -189,21 +192,25 @@ func newFakeDecoyAPI(t *testing.T) (*fakeDecoyAPI, *httptest.Server) {
 	return f, srv
 }
 
-// beats runs n heartbeats as the main loop does and counts the restarts
-// syncSensors would make. After each, the files a sensor would serve are
-// exactly the API's.
+// beats runs n heartbeats as the main loop does (with a fresh decoyHold
+// when hold is nil) and counts the restarts syncSensors would make. After
+// each, complete says whether the files the running sensor serves are
+// exactly the API's; whatever it serves is the API's bytes.
 func beats(t *testing.T, c *api.Client, f *fakeDecoyAPI, current *[]api.SensorSpec, n int) (restarts int, complete []bool) {
 	t.Helper()
+	var hold decoyHold
 	for i := 0; i < n; i++ {
 		_, specs, _, err := c.Heartbeat(nil, nil)
 		if err != nil {
 			t.Fatalf("beat %d: %v", i+1, err)
 		}
-		if !specsEqual(*current, specs) {
-			restarts++
+		if hold.apply(*current, specs, c.DecoysAwaited()) {
+			if !specsEqual(*current, specs) {
+				restarts++
+			}
+			*current = specs
 		}
-		*current = specs
-		fs := sensors.ParseDecoyFiles(toSensors(specs, "agt_x", "host")[0].Config)
+		fs := sensors.ParseDecoyFiles(toSensors(*current, "agt_x", "host")[0].Config)
 		f.mu.Lock()
 		all := fs.Len() == len(f.files)+1
 		for name, b := range f.files {
@@ -315,5 +322,58 @@ func TestSpecsEqualComparesATokenFileByItsHash(t *testing.T) {
 	moved["modified"] = "2025-03-05T05:06:07Z"
 	if specsEqual(spec(file(h1, "")), spec(moved)) {
 		t.Error("a new time is not a change")
+	}
+}
+
+// Files that arrive over several beats: the sensors start with what came
+// first, keep running while the rest arrive, and restart once when the set
+// is complete, or after five beats with what has arrived.
+func TestFilesArrivingOverSeveralBeatsRestartTheSensorOnce(t *testing.T) {
+	f, srv := newFakeDecoyAPI(t)
+	f.perBeat = 1
+	var current []api.SensorSpec
+	restarts, complete := beats(t, api.New(srv.URL, "agt_x", "k"), f, &current, 10)
+	if want := []bool{false, false, false, true}; !reflect.DeepEqual(complete[:4], want) {
+		t.Fatalf("complete = %v; want the set complete from beat 4", complete)
+	}
+	if restarts != 2 {
+		t.Fatalf("%d restarts; want 2 (the first files, then the complete set)", restarts)
+	}
+
+	// Eight files, one a beat: held for five beats, then started with
+	// seven, then restarted once more with all eight.
+	f2, srv2 := newFakeDecoyAPI(t)
+	f2.perBeat = 1
+	for i := 4; i < 8; i++ {
+		f2.files[fmt.Sprintf("report-%d.docx", i)] = bytes.Repeat([]byte{byte('a' + i)}, 100)
+	}
+	current = nil
+	restarts, complete = beats(t, api.New(srv2.URL, "agt_x", "k"), f2, &current, 10)
+	if restarts != 3 || complete[6] || !complete[7] {
+		t.Fatalf("%d restarts, complete %v; want 3, complete from beat 8", restarts, complete)
+	}
+	if n := len(current[0].Config["files"].([]interface{})); n != 9 {
+		t.Fatalf("the running set has %d files; want 9", n)
+	}
+}
+
+// A set with nothing awaited, or a first start, is applied at once.
+func TestDecoyHoldAppliesAtOnceWhenNothingIsAwaited(t *testing.T) {
+	a := []api.SensorSpec{{Kind: "smb", Enabled: true, Config: map[string]interface{}{"port": float64(4450)}}}
+	b := []api.SensorSpec{{Kind: "smb", Enabled: true, Config: map[string]interface{}{"port": float64(4451)}}}
+	var h decoyHold
+	if !h.apply(nil, a, 3) {
+		t.Fatal("a first start waited")
+	}
+	if !h.apply(a, b, 0) {
+		t.Fatal("a change with nothing awaited waited")
+	}
+	for i := 0; i < maxDecoyHold; i++ {
+		if h.apply(a, b, 1) {
+			t.Fatalf("beat %d: applied while a file is awaited", i+1)
+		}
+	}
+	if !h.apply(a, b, 1) {
+		t.Fatalf("held past %d beats", maxDecoyHold)
 	}
 }
