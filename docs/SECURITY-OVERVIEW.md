@@ -509,7 +509,7 @@ been tampered with ([`docs/ALERTING.md`](ALERTING.md#system-alerts)):
 |---|---|---|
 | `agent_silent` | An agent with at least one enabled sensor has sent no heartbeat for 5 minutes, counted from the later of its last heartbeat and the API's start | high |
 | `agent_recovered` | That agent is heard from again | low |
-| `sensor_failed` | A heartbeat reports a sensor turning `failed`, its error changing while failed, or its panic count rising (the first report after the agent restarted: any panic it counts) | high |
+| `sensor_failed` | A heartbeat reports a sensor turning `failed`, its error changing while failed, or its panic count rising (the first report after the agent or a configuration change restarted its sensors, which start counting again: any panic it counts) | high |
 | `agent_report_refused` | An agent reported a token it was not given | high |
 | `agent_enroll_refused` | An enrollment under an enrolled hostname was refused | medium |
 

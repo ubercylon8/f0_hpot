@@ -294,7 +294,7 @@ channels ([`docs/ALERTING.md`](ALERTING.md#system-alerts)):
 |---|---|---|
 | `agent_silent` | An agent with at least one enabled sensor has sent no heartbeat for 5 minutes (counted from the console's start when that is later) | high |
 | `agent_recovered` | That agent sends heartbeats again | low |
-| `sensor_failed` | A sensor turns `failed`, its error changes while failed, or its panic count rises (after the agent restarted, any panic it counts). Several sensors of one kind failing on one host arrive as one alert | high |
+| `sensor_failed` | A sensor turns `failed`, its error changes while failed, or its panic count rises (after the agent or a configuration change restarted its sensors, which start counting again: any panic it counts). Several sensors of one kind failing on one host arrive as one alert | high |
 | `agent_report_refused` | The agent reported a token it was not given (see [Trigger spool](#trigger-spool)) | high |
 | `agent_enroll_refused` | An enrollment under an already enrolled hostname was refused | medium |
 

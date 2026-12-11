@@ -472,8 +472,10 @@ export class AgentMonitor {
 /**
  * The `sensor_failed` message a report calls for, or null when it calls for
  * none: the sensor turned `failed`, its error text changed while `failed`,
- * or its panic count rose. The agent counts panics from its start, so a
- * count below the stored one means it restarted: every panic in it is new.
+ * or its panic count rose. The agent counts panics from the moment its
+ * sensors start, which is at its own start and at every configuration
+ * change that restarts the sensor set; a count below the stored one means
+ * they restarted, and every panic in it is new.
  */
 function sensorMessage(
   host: string,
@@ -493,8 +495,8 @@ function sensorMessage(
     : `${sensor} panicked.`;
   if (!rise) return head;
   return restarted
-    ? `${head} ${s.panics} panic(s) since the agent restarted.`
-    : `${head} ${s.panics} panic(s) since the agent started, ${stored.panics} at the previous report.`;
+    ? `${head} ${s.panics} panic(s) since the agent's sensors last started.`
+    : `${head} ${s.panics} panic(s) since the agent's sensors last started, ${stored.panics} at the previous report.`;
 }
 
 /** One alert for one or more failures of one subject: up to five quoted, the rest counted. */

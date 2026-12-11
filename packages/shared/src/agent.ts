@@ -50,7 +50,7 @@ export const agentInfoSchema = z.object({
       stateError: z.string().nullable().default(null),
       /** When the API received that report (the API's clock). */
       stateAt: z.string().datetime().nullable().default(null),
-      /** Panics the agent counted for this sensor since it started. */
+      /** Panics the agent counted for this sensor since its sensors last started (at its start or a configuration change). */
       panics: z.number().int().min(0).default(0),
     }),
   ),
