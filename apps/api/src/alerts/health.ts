@@ -3,7 +3,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import type Database from "better-sqlite3";
-import type { IncidentSeverity, SystemAlertCode, TriggerEvent } from "@f0/deception-shared";
+import {
+  systemAlertCodeSchema,
+  type IncidentSeverity,
+  type SystemAlertCode,
+  type TriggerEvent,
+} from "@f0/deception-shared";
 import { and, count, eq, exists, inArray, isNull, max, min, sql } from "drizzle-orm";
 import type { Db } from "../db/index.js";
 import { alertChannels, alertDeliveries, alerts, pipelineState } from "../db/schema.js";
@@ -47,6 +52,14 @@ export function systemAlertLimitKey(code: SystemAlertCode, subject: string): str
  */
 export function announcedFailureKey(channelId: string): string {
   return `announced:channel_failing:${channelId}`;
+}
+
+/** Every `pipeline_state` key kept about one channel, for deleting it with the channel. */
+export function channelStateKeys(channelId: string): string[] {
+  return [
+    ...systemAlertCodeSchema.options.map((code) => systemAlertLimitKey(code, channelId)),
+    announcedFailureKey(channelId),
+  ];
 }
 
 /** Expired alerts not yet counted in a raised `alerts_expired`. */

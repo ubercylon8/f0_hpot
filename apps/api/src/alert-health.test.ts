@@ -566,6 +566,64 @@ describe("channel health", () => {
       expect(s.codesFor(s.chB).filter((c) => c === "channel_recovered")).toHaveLength(1);
     }));
 
+  it("re-enabling an already enabled, failing channel leaves its health alone", () =>
+    withServer(async (s) => {
+      await s.makeAFailing();
+      const before = s.channel(s.chA);
+      expect(before.failingSince).not.toBeNull();
+      const res = await s.app.inject({
+        method: "PATCH",
+        url: `/api/v1/alert-channels/${s.chA}`,
+        payload: { enabled: true },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(s.channel(s.chA)).toMatchObject({
+        failingSince: before.failingSince,
+        failureCount: before.failureCount,
+        lastError: before.lastError,
+      });
+      // So the recovery still runs: the other channel hears of it.
+      s.down.delete(URL_A);
+      await s.tickAfter(2 * HOUR);
+      expect(s.codesFor(s.chB)).toEqual(["channel_failing", "channel_recovered"]);
+    }));
+
+  it("turning a failing channel off and on starts it clean, with no recovery owed", () =>
+    withServer(async (s) => {
+      await s.makeAFailing();
+      const patchA = (enabled: boolean) =>
+        s.app.inject({ method: "PATCH", url: `/api/v1/alert-channels/${s.chA}`, payload: { enabled } });
+      expect((await patchA(false)).statusCode).toBe(200);
+      expect((await patchA(true)).statusCode).toBe(200);
+      expect(s.channel(s.chA)).toMatchObject({ failingSince: null, failureCount: 0, lastError: null });
+      await s.tickAfter(2 * HOUR);
+      expect(s.codesFor(s.chB)).toEqual(["channel_failing"]);
+    }));
+
+  it("deleting a channel deletes its system-alert state", () =>
+    withServer(async (s) => {
+      await s.makeAFailing();
+      await s.recoverA();
+      s.clock.t += HOUR;
+      await s.makeAFailing(); // announced again: an hour has passed
+      // B fails too, so it has state of its own that must survive.
+      s.down.add(URL_B);
+      s.enqueue([s.chB]);
+      for (let i = 0; i < 3; i++) await s.tickAfter(STEP);
+      const keys = () => s.db.select({ key: pipelineState.key }).from(pipelineState).all().map((r) => r.key);
+      const ofA = () => keys().filter((k) => k.endsWith(`:${s.chA}`));
+      expect(ofA().sort()).toEqual(
+        [`announced:channel_failing:${s.chA}`, `system:channel_failing:${s.chA}`, `system:channel_recovered:${s.chA}`].sort(),
+      );
+      const ofB = keys().filter((k) => k.endsWith(`:${s.chB}`));
+      expect(ofB.length).toBeGreaterThan(0);
+
+      const res = await s.app.inject({ method: "DELETE", url: `/api/v1/alert-channels/${s.chA}` });
+      expect(res.statusCode).toBe(200);
+      expect(ofA()).toEqual([]);
+      expect(keys().filter((k) => k.endsWith(`:${s.chB}`))).toEqual(ofB);
+    }));
+
   it("marks only breaker-disabled rows", () => {
     const db = createDb(":memory:");
     migrate(db);

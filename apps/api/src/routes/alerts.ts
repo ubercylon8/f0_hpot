@@ -1,8 +1,9 @@
-import { and, eq, desc } from "drizzle-orm";
+import { and, eq, desc, inArray } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import type { Db } from "../db/index.js";
-import { alertChannels, alertDeliveries } from "../db/schema.js";
+import { alertChannels, alertDeliveries, pipelineState } from "../db/schema.js";
+import { announcedFailureKey, channelStateKeys } from "../alerts/health.js";
 import { newId } from "../ids.js";
 import type { AlertPipeline } from "../alerts/pipeline.js";
 import { channelHealth } from "./pipeline.js";
@@ -131,8 +132,13 @@ export function registerAlertRoutes(
 
   app.delete("/api/v1/alert-channels/:id", async (request, reply) => {
     const { id } = request.params as { id: string };
-    const result = db.delete(alertChannels).where(eq(alertChannels.id, id)).run();
-    if (result.changes === 0) return reply.notFound("channel not found");
+    const deleted = db.transaction((tx) => {
+      const result = tx.delete(alertChannels).where(eq(alertChannels.id, id)).run();
+      // Its hourly limits and announced-failure marker go with it.
+      tx.delete(pipelineState).where(inArray(pipelineState.key, channelStateKeys(id))).run();
+      return result.changes > 0;
+    });
+    if (!deleted) return reply.notFound("channel not found");
     return reply.send({ ok: true });
   });
 
@@ -165,11 +171,14 @@ export function registerAlertRoutes(
     if (parsed.data.label !== undefined) patch.label = parsed.data.label;
     if (parsed.data.filter !== undefined) patch.filter = parsed.data.filter;
     if (parsed.data.throttle !== undefined) patch.throttle = parsed.data.throttle;
+    // Only a real off-to-on change resets health: "enable" sent to a channel
+    // that is already on (and perhaps failing) must not erase its failure.
+    const turnsOn = parsed.data.enabled === true && !existing.enabled;
     if (parsed.data.enabled !== undefined) {
-      // Enabling or disabling restarts the consecutive-failure count.
       patch.enabled = parsed.data.enabled;
-      patch.failureCount = 0;
-      if (parsed.data.enabled) {
+      // Disabling, or enabling a disabled channel, restarts the consecutive-failure count.
+      if (!parsed.data.enabled || turnsOn) patch.failureCount = 0;
+      if (turnsOn) {
         // A re-enabled channel starts clean: no failing state, no stale
         // error, and no mark from the pre-outbox breaker.
         patch.failingSince = null;
@@ -218,6 +227,8 @@ export function registerAlertRoutes(
 
     db.transaction((tx) => {
       tx.update(alertChannels).set(patch).where(eq(alertChannels.id, id)).run();
+      // Starting clean also means no recovery is owed for a failure before the switch-off.
+      if (turnsOn) tx.delete(pipelineState).where(eq(pipelineState.key, announcedFailureKey(id))).run();
       if (patch.enabled === false) {
         // A disabled channel takes nothing from the outbox, queued or new.
         tx.update(alertDeliveries)
