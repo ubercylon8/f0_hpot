@@ -125,7 +125,8 @@ func truncateToFirstMessage(buf []byte) ([]byte, error) {
 			return buf, nil
 		}
 		cmd := binary.LittleEndian.Uint16(buf[12:14])
-		structSize := int(binary.LittleEndian.Uint16(buf[4:6]))
+		// The command's own StructureSize follows the 64-byte header.
+		structSize := int(binary.LittleEndian.Uint16(buf[64:66]))
 		switch {
 		case cmd == 0 && structSize == 36: // NEGOTIATE
 			dialectCount := int(binary.LittleEndian.Uint16(buf[66:68]))
@@ -134,16 +135,12 @@ func truncateToFirstMessage(buf []byte) ([]byte, error) {
 				end = len(buf)
 			}
 			return buf[:end], nil
-		case cmd == 1: // SESSION_SETUP: blob offset+length delimit the message
-			if len(buf) < 84 {
+		case cmd == 1: // SESSION_SETUP: the security buffer ends the message
+			blob, ok := smb2SecurityBuffer(buf)
+			if !ok {
 				return buf, nil
 			}
-			off := int(binary.LittleEndian.Uint16(buf[76:78]))
-			l := int(binary.LittleEndian.Uint16(buf[78:80]))
-			end := off + l
-			if end > len(buf) || end < 64 {
-				end = len(buf)
-			}
+			end := int(binary.LittleEndian.Uint16(buf[smb2SecBufOffsetAt:])) + len(blob)
 			return buf[:end], nil
 		default:
 			return buf, nil

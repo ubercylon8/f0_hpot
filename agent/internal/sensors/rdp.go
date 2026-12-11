@@ -41,6 +41,13 @@ func (RDPSensor) Start(ctx context.Context, cfg map[string]interface{}, report R
 	return serveTCPSensor(ctx, "rdp", port, tokenID, handle, report)
 }
 
+// rdpMaxPDU is the largest Connection Request PDU the sensor reads.
+const rdpMaxPDU = 1024
+
+// rdpTLSPause is how long the sensor waits after the Connection Confirm
+// before starting TLS; tests shorten it.
+var rdpTLSPause = 200 * time.Millisecond
+
 func handleRDPConn(conn net.Conn, tokenID string, id Identity, cert *tls.Certificate, report Reporter) {
 	defer conn.Close()
 	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
@@ -50,21 +57,17 @@ func handleRDPConn(conn net.Conn, tokenID string, id Identity, cert *tls.Certifi
 	if _, err := io.ReadFull(conn, tpkt); err != nil || tpkt[0] != 3 {
 		return
 	}
+	// The header announces the whole PDU's length. It must cover at least
+	// a Connection Request (4 + 7 bytes) and fit the buffer, and every byte
+	// it announces must arrive: a client that stops early is dropped, not
+	// reported from a partial payload.
 	length := int(binary.BigEndian.Uint16(tpkt[2:4]))
-	if length < 11 || length > 1024 {
+	if length < 11 || length > rdpMaxPDU {
 		return
 	}
-	x224 := make([]byte, 0, length-4)
-	tmp := make([]byte, length-4)
-	for len(x224) < length-4 {
-		n, err := conn.Read(tmp)
-		if n > 0 {
-			x224 = append(x224, tmp[:n]...)
-		}
-		if err != nil {
-			// Short read (scanner closed early) — still report what we have.
-			break
-		}
+	x224 := make([]byte, length-4)
+	if _, err := io.ReadFull(conn, x224); err != nil {
+		return
 	}
 	if x224[0] != 0xe0 { // Connection Request PDU type
 		return
@@ -122,7 +125,7 @@ func handleRDPConn(conn net.Conn, tokenID string, id Identity, cert *tls.Certifi
 	}
 	conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	_, _ = conn.Write(ccf)
-	time.Sleep(200 * time.Millisecond)
+	time.Sleep(rdpTLSPause)
 
 	// NLA/CredSSP: upgrade to TLS and capture the NTLM exchange. The
 	// credential capture is the incident worth having, so only fall back to

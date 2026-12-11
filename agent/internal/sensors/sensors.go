@@ -54,6 +54,7 @@ func Lookup(name string) (Sensor, bool) {
 
 // SensorSpec mirrors the server-delivered sensor configuration.
 type SensorSpec struct {
+	ID      string                 `json:"id"`
 	Kind    string                 `json:"kind"`
 	Enabled bool                   `json:"enabled"`
 	Config  map[string]interface{} `json:"config"`
@@ -74,8 +75,9 @@ var (
 const shutdownGrace = 10 * time.Second
 
 // StartAll stops the currently running sensors, waits for them to release
-// their resources, then launches every enabled spec. Failures are logged,
-// not fatal.
+// their resources, then launches every enabled spec. Failures are logged and
+// recorded in States, not fatal: each start goroutine runs under recover(),
+// and the context it hands to Start carries the spec's run record.
 func StartAll(specs []SensorSpec, report Reporter) {
 	runMu.Lock()
 	defer runMu.Unlock()
@@ -86,23 +88,26 @@ func StartAll(specs []SensorSpec, report Reporter) {
 	wg := &sync.WaitGroup{}
 	runCancel, runWG = cancel, wg
 
+	records := make([]*runRecord, 0, len(specs))
 	for _, spec := range specs {
 		if !spec.Enabled {
 			continue
 		}
+		rec := newRunRecord(spec.ID, spec.Kind)
+		records = append(records, rec)
 		sensor, ok := Lookup(spec.Kind)
 		if !ok {
 			log.Printf("sensor %q not available in this build", spec.Kind)
+			rec.fail(fmt.Sprintf("sensor %q not available in this build", spec.Kind))
 			continue
 		}
 		wg.Add(1)
-		go func(sensor Sensor, cfg map[string]interface{}) {
+		go func(rec *runRecord, sensor Sensor, cfg map[string]interface{}) {
 			defer wg.Done()
-			if err := sensor.Start(ctx, cfg, report); err != nil {
-				log.Printf("sensor %s stopped: %v", sensor.Name(), err)
-			}
-		}(sensor, spec.Config)
+			runStart(ctx, rec, sensor, cfg, report)
+		}(rec, sensor, spec.Config)
 	}
+	setGeneration(records)
 }
 
 // StopAll shuts the running sensors down and waits for them.
@@ -128,4 +133,5 @@ func stopCurrentLocked() {
 		log.Printf("sensors: shutdown timed out after %s; ports may still be held", shutdownGrace)
 	}
 	runCancel, runWG = nil, nil
+	setGeneration(nil)
 }

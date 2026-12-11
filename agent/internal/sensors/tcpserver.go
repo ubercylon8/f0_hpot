@@ -5,11 +5,12 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"time"
 )
 
 // serveTCPSensor is the shared listener harness for banner/handshake
-// honeypots: accepts connections, applies sane limits, and hands each one
-// to a protocol handler.
+// honeypots: it listens on port and serves the connections through
+// serveListener.
 // It blocks until ctx is cancelled or the listener fails, so the caller can
 // wait for the port to be released before starting a new generation.
 func serveTCPSensor(
@@ -25,17 +26,33 @@ func serveTCPSensor(
 	if err != nil {
 		return err
 	}
-	defer ln.Close()
 	log.Printf("[%s] listening on :%d", name, port)
+	return serveListener(ctx, name, ln, tokenID, handle, report)
+}
 
-	// Unblock Accept on cancellation.
+// serveListener accepts connections on ln and hands each one to a protocol
+// handler, under the limits every TCP sensor shares: at most maxSensorConns
+// connections at once, connTotal per connection, and a panic in the
+// handler closes that connection only. It closes ln before returning.
+func serveListener(
+	ctx context.Context,
+	name string,
+	ln net.Listener,
+	tokenID string,
+	handle func(conn net.Conn, tokenID string, report Reporter),
+	report Reporter,
+) error {
+	limited := limitListener(ln, maxSensorConns)
+	defer limited.Close()
+
+	// Unblock Accept on cancellation, including one waiting for a slot.
 	go func() {
 		<-ctx.Done()
-		_ = ln.Close()
+		_ = limited.Close()
 	}()
 
 	for {
-		conn, err := ln.Accept()
+		conn, err := limited.Accept()
 		if err != nil {
 			if ctx.Err() != nil {
 				log.Printf("[%s] stopped", name)
@@ -43,7 +60,11 @@ func serveTCPSensor(
 			}
 			return fmt.Errorf("accept: %w", err)
 		}
-		go handle(conn, tokenID, report)
+		conn = capConn(conn, time.Now().Add(connTotal))
+		go func() {
+			defer conn.Close()
+			guardConn(ctx, name, func() { handle(conn, tokenID, report) })
+		}()
 	}
 }
 
