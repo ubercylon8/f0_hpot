@@ -106,6 +106,12 @@ every alert is retried until it is delivered or expires. See
 - Docker deployments must run `docker compose down` and then `up` once, so
   the compose network is recreated with the fixed subnet and proxy address
   (`deploy/README.md`).
+- **Behind your own reverse proxy (not the compose pack), set
+  `F0_TRUSTED_PROXIES`** on the API (and the gateway, if it is proxied too)
+  to the proxy's address. Rate limits are now enforced per client address;
+  without it every request appears to come from the proxy, so the console
+  and every agent heartbeat share one bucket of 300 requests a minute and
+  start getting `429`. Name the proxy alone, never a network.
 - Agents and gateways from before this release keep working against the new
   API (they send no `eventId` and are simply not deduplicated); a gateway
   that never reports shows as `unknown`, not silent.
