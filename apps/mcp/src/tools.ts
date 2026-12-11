@@ -16,12 +16,14 @@ function makeApi(apiBase: string, apiToken: string): Api {
   return async function api<T>(path: string, init?: RequestInit): Promise<T> {
     const res = await fetch(`${apiBase}/api/v1${path}`, {
       ...init,
+      redirect: "manual",
       headers: {
         "content-type": "application/json",
         ...(apiToken ? { authorization: `Bearer ${apiToken}` } : {}),
         ...init?.headers,
       },
     });
+    if (res.status >= 300 && res.status < 400) throw new Error(`API ${res.status}: redirect not followed`);
     const text = await res.text();
     if (!res.ok) throw new Error(`API ${res.status}: ${text.slice(0, 300)}`);
     return (text ? JSON.parse(text) : {}) as T;

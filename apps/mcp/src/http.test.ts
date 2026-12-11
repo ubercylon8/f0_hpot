@@ -5,8 +5,8 @@
 import { randomBytes } from "node:crypto";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { MAX_BODY_BYTES, startHttp } from "./http.js";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { MAX_BODY_BYTES, listenOptionsFromEnv, startHttp } from "./http.js";
 
 const KEY = `k${randomBytes(24).toString("hex")}`;
 const OTHER = `o${randomBytes(24).toString("hex")}`;
@@ -166,5 +166,130 @@ describe("MCP over HTTP", () => {
     expect(out.isError).toBe(true);
     expect(out.text).toContain("403");
     expect(out.text).not.toContain(KEY);
+  });
+
+  it("answers 405 and closes for a method other than POST", async () => {
+    const { url } = await start();
+    const res = await fetch(url, { method: "GET", headers: { authorization: `Bearer ${KEY}` } });
+    expect(res.status).toBe(405);
+    expect(res.headers.get("connection")).toBe("close");
+  });
+
+  it("logs one line when the API is unreachable, without the key", async () => {
+    const dead = http.createServer();
+    await new Promise<void>((r) => dead.listen(0, "127.0.0.1", r));
+    const port = (dead.address() as AddressInfo).port;
+    await new Promise((r) => dead.close(r));
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const { url } = await start(`http://127.0.0.1:${port}`);
+      expect((await rpc(url, KEY, { jsonrpc: "2.0", id: 1, method: "tools/list" })).status).toBe(503);
+      expect(err).toHaveBeenCalledTimes(1);
+      expect(String(err.mock.calls[0]?.[0])).not.toContain(KEY);
+    } finally {
+      err.mockRestore();
+    }
+  });
+
+  it("logs one line when the API answers 500, without the key", async () => {
+    const broken = http.createServer((_q, res) => res.writeHead(500).end("boom"));
+    await new Promise<void>((r) => broken.listen(0, "127.0.0.1", r));
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const { url } = await start(`http://127.0.0.1:${(broken.address() as AddressInfo).port}`);
+      expect((await rpc(url, KEY, { jsonrpc: "2.0", id: 1, method: "tools/list" })).status).toBe(503);
+      expect(err).toHaveBeenCalledTimes(1);
+      const line = String(err.mock.calls[0]?.[0]);
+      expect(line).toContain("500");
+      expect(line).not.toContain(KEY);
+    } finally {
+      err.mockRestore();
+      broken.close();
+    }
+  });
+
+  describe("redirects", () => {
+    let target: http.Server;
+    let targetHits: number;
+    let redirecting: http.Server;
+    beforeEach(async () => {
+      targetHits = 0;
+      target = http.createServer((_q, res) => {
+        targetHits++;
+        res.writeHead(200, { "content-type": "application/json" }).end("{}");
+      });
+      await new Promise<void>((r) => target.listen(0, "127.0.0.1", r));
+      const to = `http://127.0.0.1:${(target.address() as AddressInfo).port}/api/v1/auth/me`;
+      redirecting = http.createServer((_q, res) => res.writeHead(302, { location: to }).end());
+      await new Promise<void>((r) => redirecting.listen(0, "127.0.0.1", r));
+    });
+    afterEach(() => {
+      target.close();
+      redirecting.close();
+    });
+
+    it("does not follow a redirect from the auth check", async () => {
+      const err = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const { url } = await start(`http://127.0.0.1:${(redirecting.address() as AddressInfo).port}`);
+        expect((await rpc(url, KEY, { jsonrpc: "2.0", id: 1, method: "tools/list" })).status).toBe(503);
+        expect(targetHits).toBe(0);
+      } finally {
+        err.mockRestore();
+      }
+    });
+
+    it("does not follow a redirect from a tool's API call", async () => {
+      // Accepts the key at /auth/me, redirects everything else.
+      const mixed = http.createServer((q, res) => {
+        if (q.url === "/api/v1/auth/me") return void res.writeHead(200, { "content-type": "application/json" }).end("{}");
+        const to = `http://127.0.0.1:${(target.address() as AddressInfo).port}/x`;
+        res.writeHead(302, { location: to }).end();
+      });
+      await new Promise<void>((r) => mixed.listen(0, "127.0.0.1", r));
+      try {
+        const { url } = await start(`http://127.0.0.1:${(mixed.address() as AddressInfo).port}`);
+        const out = await callTool(url, KEY, "list_tokens", {});
+        expect(out.isError).toBe(true);
+        expect(out.text).toContain("302");
+        expect(targetHits).toBe(0);
+      } finally {
+        mixed.close();
+      }
+    });
+  });
+
+  it("keeps two concurrent callers apart", async () => {
+    // Accept both keys; record (path, bearer) per call.
+    const calls: { url: string; auth: string }[] = [];
+    const both = http.createServer((q, res) => {
+      calls.push({ url: q.url ?? "", auth: q.headers.authorization ?? "" });
+      res.writeHead(200, { "content-type": "application/json" }).end(q.url === "/api/v1/auth/me" ? "{}" : "[]");
+    });
+    await new Promise<void>((r) => both.listen(0, "127.0.0.1", r));
+    try {
+      const { url } = await start(`http://127.0.0.1:${(both.address() as AddressInfo).port}`);
+      const keys = [KEY, OTHER];
+      const outs = await Promise.all(
+        Array.from({ length: 20 }, (_, i) => callTool(url, keys[i % 2] as string, "get_platform_stats", {})),
+      );
+      expect(outs.every((o) => !o.isError)).toBe(true);
+      const per = (k: string) => calls.filter((c) => c.auth === `Bearer ${k}`).length;
+      expect(per(KEY)).toBe(per(OTHER));
+      expect(per(KEY) + per(OTHER)).toBe(calls.length);
+      expect(calls.length).toBe(20 * 4);
+    } finally {
+      both.close();
+    }
+  });
+});
+
+describe("listenOptionsFromEnv", () => {
+  it("defaults to loopback and 8444 when unset or empty", () => {
+    expect(listenOptionsFromEnv({})).toEqual({ host: "127.0.0.1", port: 8444 });
+    expect(listenOptionsFromEnv({ F0_MCP_HOST: "", F0_MCP_PORT: "" })).toEqual({ host: "127.0.0.1", port: 8444 });
+  });
+  it("uses set values", () => {
+    expect(listenOptionsFromEnv({ F0_MCP_HOST: "192.0.2.7", F0_MCP_PORT: "9000" })).toEqual({ host: "192.0.2.7", port: 9000 });
   });
 });

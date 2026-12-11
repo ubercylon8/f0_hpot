@@ -16,14 +16,13 @@
  */
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { createServer } from "./tools.js";
-import { startHttp } from "./http.js";
+import { listenOptionsFromEnv, startHttp } from "./http.js";
 
 const API_BASE = process.env.F0_API_BASE_URL || "http://127.0.0.1:8443";
 
 async function main(): Promise<void> {
   if (process.env.F0_MCP_HTTP === "1") {
-    const host = process.env.F0_MCP_HOST || "127.0.0.1";
-    const port = Number(process.env.F0_MCP_PORT || 8444);
+    const { host, port } = listenOptionsFromEnv(process.env);
     await startHttp({ host, port, apiBase: API_BASE });
     console.log(`f0_deception MCP (streamable HTTP) listening on ${host}:${port}`);
   } else {

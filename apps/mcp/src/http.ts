@@ -14,8 +14,21 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { createServer } from "./tools.js";
 
 export const MAX_BODY_BYTES = 1_048_576;
+export const REQUEST_TIMEOUT_MS = 30_000;
+export const HEADERS_TIMEOUT_MS = 10_000;
+export const MAX_CONNECTIONS = 64;
 const AUTH_CHECK_TIMEOUT_MS = 10_000;
 const BEARER = /^Bearer[ \t]+(\S+)$/i;
+
+/** Bind address and port from the environment; empty counts as unset. */
+export function listenOptionsFromEnv(env: NodeJS.ProcessEnv): { host: string; port: number } {
+  return { host: env.F0_MCP_HOST || "127.0.0.1", port: Number(env.F0_MCP_PORT || 8444) };
+}
+
+/** One line per failure; names, messages and statuses only, never the key or a body. */
+function logFailure(what: string, detail: string): void {
+  console.error(`f0 mcp: ${what}: ${detail}`);
+}
 
 function bearerOf(req: http.IncomingMessage): string | null {
   const h = req.headers.authorization;
@@ -46,17 +59,23 @@ async function readBody(req: http.IncomingMessage): Promise<Buffer | null> {
   return Buffer.concat(chunks);
 }
 
-/** The API's verdict on the key: 200 accepted, 401 refused, 503 unreachable. */
+/** The API's verdict on the key: 200 accepted, 401 refused, 503 anything else. */
 async function checkKey(apiBase: string, key: string): Promise<200 | 401 | 503> {
   try {
     const res = await fetch(`${apiBase}/api/v1/auth/me`, {
       headers: { authorization: `Bearer ${key}` },
+      redirect: "manual",
       signal: AbortSignal.timeout(AUTH_CHECK_TIMEOUT_MS),
     });
     await res.body?.cancel();
-    if (res.ok) return 200;
-    return res.status === 401 || res.status === 403 ? 401 : 503;
-  } catch {
+    if (res.status === 200) return 200;
+    if (res.status === 401 || res.status === 403) return 401;
+    logFailure("auth check", `API answered ${res.status}`);
+    return 503;
+  } catch (err) {
+    const e = err instanceof Error ? err : new Error("unknown");
+    const cause = e.cause instanceof Error ? ` (${e.cause.name}: ${e.cause.message})` : "";
+    logFailure("auth check", `${e.name}: ${e.message}${cause}`);
     return 503;
   }
 }
@@ -64,11 +83,15 @@ async function checkKey(apiBase: string, key: string): Promise<200 | 401 | 503> 
 export function startHttp(opts: { host: string; port: number; apiBase: string }): Promise<http.Server> {
   const { apiBase } = opts;
   const server = http.createServer((req, res) => {
-    handle(req, res, apiBase).catch(() => {
+    handle(req, res, apiBase).catch((err) => {
+      logFailure("request", err instanceof Error ? `${err.name}: ${err.message}` : "unknown error");
       if (!res.headersSent) refuse(res, 500);
       else res.destroy();
     });
   });
+  server.requestTimeout = REQUEST_TIMEOUT_MS;
+  server.headersTimeout = HEADERS_TIMEOUT_MS;
+  server.maxConnections = MAX_CONNECTIONS;
   return new Promise((resolve, reject) => {
     server.once("error", reject);
     server.listen(opts.port, opts.host, () => {
@@ -81,7 +104,7 @@ export function startHttp(opts: { host: string; port: number; apiBase: string })
 async function handle(req: http.IncomingMessage, res: http.ServerResponse, apiBase: string): Promise<void> {
   const key = bearerOf(req);
   if (key === null) return refuse(res, 401, { "www-authenticate": "Bearer", connection: "close" });
-  if (req.method !== "POST") return refuse(res, 405, { allow: "POST" });
+  if (req.method !== "POST") return refuse(res, 405, { allow: "POST", connection: "close" });
 
   const declared = Number(req.headers["content-length"] ?? 0);
   if (declared > MAX_BODY_BYTES) return tooLarge(req, res);

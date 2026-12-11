@@ -89,8 +89,8 @@ F0_API_BASE_URL=http://127.0.0.1:18443 F0_HTTP_PORT=18080 F0_DNS_PORT=15353 npx 
 | `F0_ENROLLMENT_TOKEN` | api | unset (enroll disabled) | bootstrap token for agent enrollment |
 | `F0_AGENT_POLL_INTERVAL` | api | `60` | heartbeat interval (seconds) served to agents; an agent counts as offline after two missed beats. Set it short (e.g. `5`) for e2e stacks |
 | `F0_MCP_HTTP` / `F0_MCP_PORT` | mcp | stdio / `8444` | HTTP transport for MCP |
-| `F0_MCP_HOST` | mcp | `127.0.0.1` | bind address of the MCP HTTP transport |
-| `F0_API_TOKEN` | mcp | none | Bearer token sent to API |
+| `F0_MCP_HOST` | mcp | `127.0.0.1` | bind address of the MCP HTTP transport. It is plain HTTP, so a non-loopback address sends callers' access keys in cleartext unless put behind TLS. When the API runs in open mode (`F0_OPEN_MODE=1`, no credentials) any bearer is accepted and acts as admin, as on the API itself |
+| `F0_API_TOKEN` | mcp | none | Bearer token sent to API; used in stdio mode only (HTTP mode acts with each caller's own key) |
 
 ## Architecture notes
 
