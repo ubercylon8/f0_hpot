@@ -158,7 +158,12 @@ describe("alert delivery surface", () => {
     const s = (current = await setup());
     s.enqueue();
     const d = s.db.select().from(alertDeliveries).get()!;
-    s.db.update(alertDeliveries).set({ status: "dead", blocking: 1, summaryDeliveryId: "dlv_x" }).where(eq(alertDeliveries.id, d.id)).run();
+    // A delivery dies by expiring, so its expiry is behind it.
+    s.db
+      .update(alertDeliveries)
+      .set({ status: "dead", blocking: 1, summaryDeliveryId: "dlv_x", expiresAt: new Date(T0).toISOString() })
+      .where(eq(alertDeliveries.id, d.id))
+      .run();
     s.clock.t += 5 * MINUTE;
     const res = await s.app.inject({ method: "POST", url: `/api/v1/alert-deliveries/${d.id}/retry` });
     expect(res.statusCode).toBe(200);
@@ -172,6 +177,33 @@ describe("alert delivery surface", () => {
     await s.tickAfter(0);
     expect(s.sent).toHaveLength(1);
     expect(s.db.select().from(alertDeliveries).get()?.status).toBe("sent");
+  });
+
+  it("retry makes a pending delivery due now and never shortens its expiry", async () => {
+    const s = (current = await setup());
+    s.setDown(true);
+    s.enqueue();
+    await s.tickAfter(0); // fails: blocking head, retried in 5 s
+    const d = s.db.select().from(alertDeliveries).get()!;
+    expect(d).toMatchObject({ status: "pending", blocking: 1 });
+    const created = Date.parse(d.createdAt);
+    expect(Date.parse(d.expiresAt)).toBe(created + 24 * HOUR);
+
+    // Thirty minutes into the outage the operator presses "retry now".
+    s.clock.t += 30 * MINUTE;
+    const res = await s.app.inject({ method: "POST", url: `/api/v1/alert-deliveries/${d.id}/retry` });
+    expect(res.statusCode).toBe(200);
+    const row = s.db.select().from(alertDeliveries).where(eq(alertDeliveries.id, d.id)).get()!;
+    expect(row.status).toBe("pending");
+    expect(Date.parse(row.nextAttemptAt)).toBe(s.clock.t);
+    expect(Date.parse(row.expiresAt)).toBe(created + 24 * HOUR);
+
+    // Near the end of its life a retry still grants a full hour.
+    s.clock.t = created + 23 * HOUR + 30 * MINUTE;
+    const late = await s.app.inject({ method: "POST", url: `/api/v1/alert-deliveries/${d.id}/retry` });
+    expect(late.statusCode).toBe(200);
+    const after = s.db.select().from(alertDeliveries).where(eq(alertDeliveries.id, d.id)).get()!;
+    expect(Date.parse(after.expiresAt)).toBe(s.clock.t + HOUR);
   });
 
   it("retry refuses a sent delivery", async () => {

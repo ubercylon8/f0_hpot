@@ -152,7 +152,10 @@ An alert row is only created when at least one delivery is.
 - `expires_at` is set at creation to now + `F0_ALERT_MAX_AGE_HOURS` (default 24). A delivery
   past it becomes `dead`.
 - A manual retry (§4.9) makes the delivery `pending`, due now, with `expires_at` one hour
-  ahead. It works on `dead` deliveries for that reason.
+  ahead. It works on `dead` deliveries for that reason. (Amended during implementation.) A
+  manual retry never shortens a delivery's life: `expires_at` becomes the later of its
+  current value and one hour ahead, so "retry now" pressed during an outage cannot turn a
+  queued alert with most of its 24 h left into one that dies within the hour.
 - **Endpoint-down failures block the channel's queue** (network error, timeout, 5xx, 408,
   429): later deliveries wait behind the failing head, so a dead endpoint gets one probe per
   backoff step, not one per queued alert.
@@ -345,7 +348,7 @@ Outcome handling, shared by agent and gateway:
 | `GET /api/v1/alert-channels` | Adds `label`, `filter`, `throttle`, `health {state, failingSince, lastSuccessAt, lastError, queued, nextAttemptAt}` |
 | `POST`, `PATCH /api/v1/alert-channels` | Accept `label`, `filter`, `throttle` |
 | `GET /api/v1/alert-channels/:id/deliveries` | New. Recent deliveries, newest first |
-| `POST /api/v1/alert-deliveries/:id/retry` | New. Makes a `pending` or `dead` delivery due now, with an hour to succeed |
+| `POST /api/v1/alert-deliveries/:id/retry` | New. Makes a `pending` or `dead` delivery due now, with at least an hour to succeed (never less than it had; amended during implementation) |
 | `POST /api/v1/internal/gateway-status` | New. Internal scope |
 | `GET /api/v1/status` | Adds `pipeline {outbox {pending, oldestPendingAgeSec, dead24h}, gateway {state, lastSeenAt, queued, dropped}}` |
 

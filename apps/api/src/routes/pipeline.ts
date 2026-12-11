@@ -148,13 +148,16 @@ export function registerPipelineRoutes(
     }
     if (!row.enabled) return reply.conflict("channel is disabled; enable it first");
     const t = now();
+    // At least an hour from now, and never less than it had: a retry pressed
+    // during an outage must not shorten the life of the alert it aims at.
+    const hourFromNow = new Date(t + HOUR_MS).toISOString();
     db.update(alertDeliveries)
       .set({
         status: "pending",
         blocking: 0,
         summaryDeliveryId: null,
         nextAttemptAt: new Date(t).toISOString(),
-        expiresAt: new Date(t + HOUR_MS).toISOString(),
+        expiresAt: sql`max(${alertDeliveries.expiresAt}, ${hourFromNow})`,
         updatedAt: new Date(t).toISOString(),
       })
       .where(eq(alertDeliveries.id, id))

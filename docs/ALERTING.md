@@ -95,8 +95,9 @@ and raises `alerts_expired`.
   stored alert (the endpoint was never contacted). Treated like a rejected
   delivery: it retries on its own and the queue moves on.
 - **Manual retry** — `POST /api/v1/alert-deliveries/:id/retry` (the console's
-  "retry now") makes a `pending` or `dead` delivery due now with one more
-  hour to succeed.
+  "retry now") makes a `pending` or `dead` delivery due now, with at least
+  an hour to succeed. It never shortens a delivery's life: a `pending`
+  delivery with more than an hour left keeps its expiry.
 - **Restart** — at startup a delivery left `sending` (the API stopped
   mid-send) goes back to `pending` and is sent again. The receiver may
   therefore get the same alert twice.
