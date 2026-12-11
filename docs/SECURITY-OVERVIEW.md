@@ -536,10 +536,41 @@ into the protected directory and read it back, it deletes the old copy.
 | A server error tells the caller nothing internal | The API answers every `5xx` with `{"error":"internal_error","message":"Internal server error","requestId":"<id>"}` and logs the error with that id; a database or library message never reaches the caller. A thrown value that is not an `Error` (`null`, a string, a plain object naming a status) is such a `500` too. `4xx` answers keep their own words. Three `500` answers are written on purpose and keep their code: `route_unclassified`, `secret_unreadable` and `audit_unavailable` |
 | Every input from an attacker is capped | The gateway cuts each event to `EVENT_CAPS` (`packages/shared/src/incident.ts`): each header value 1 024 characters, 32 headers, an SMTP sender and each recipient 320, a path 2 048, a DNS name 255, a subject 200 (`apps/gateway/src/event-caps.test.ts`). Its HTTP listener parses at most 16 KiB of a request's line plus header names and values (`MAX_HEADER_BYTES`, Node's `maxHeaderSize`, set explicitly) and answers a longer head `431` with no event. Separators and line ends are not counted, so the head on the wire can be several times 16 KiB (about 48 KB of one-character headers is served). The number of headers is not limited: Node refuses a request over a header-count limit outright, so the trigger would be lost; the event keeps the first 32. The API's `reportedEventSchema` refuses (`400`), from any sender, an event whose source address, HTTP path, host, user agent, referrer, language or headers, DNS name, or SMTP sender, recipient or subject exceeds those caps. Every other field, an agent's `detail` included, passes through as posted and is bounded only by the incident route's body limit of 128 KiB (`413` above it). The gateway's artifact caches hold 1 000 entries, oldest out |
 | A gateway compromise is not a console compromise | `F0_INTERNAL_SECRET` is admitted only on `POST /api/v1/incidents` and the gateway-only routes (`401` elsewhere). The gateway-only routes (`/api/v1/tokens/:id/internal-config`, `internal-page`, `internal-image` and `/api/v1/internal/gateway-status`) refuse console keys and the admin token (`403`); `POST /api/v1/incidents` also admits a console principal with `tokens:write` |
-| Rate limits | 300 requests a minute per client address; sign-in and enrollment 10 a minute per address; building, signing or code-signing a release and creating a code-signing certificate 10 a minute per address; reveal 30 a minute per principal; incident reports 600 a minute per agent (the gateway is exempt). A route with a limit of its own counts in a bucket of its own, not in the address's 300: besides those above, the agent heartbeat and listing, downloading and deleting release files have 300 a minute each per address. Every limit per address counts a request before its credential is checked, so a refused request counts too. `429` with `Retry-After` |
+| Rate limits | Per client address, per route group, a minute: see [Rate limits](#rate-limits) below. Reveal 30 a minute per principal; incident reports 600 a minute per agent (the gateway is exempt). Every limit per address counts a request before its credential is checked, so a refused request counts too. `429` with `Retry-After` |
 | Security headers | The API sets `x-content-type-options: nosniff`, `x-frame-options: DENY`, `referrer-policy: no-referrer` and `cache-control: no-store` on every response. The installer's Caddyfile sets, for the console, a content security policy (`default-src 'none'`; scripts, images, fonts and connections from the console's own origin; styles from its own origin and inline; `frame-ancestors 'none'`, `base-uri 'self'`, `form-action 'self'`), `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, a `Permissions-Policy` that turns off camera, microphone, geolocation, payment, USB and motion sensors, and, on the public HTTPS console only, `Strict-Transport-Security` for one year |
 | Clean shutdown | On `SIGTERM` or `SIGINT` the API stops accepting requests, lets those in flight finish for up to 10 seconds, stops the delivery worker, checkpoints and closes the database and exits 0; after 10 seconds it exits regardless. The gateway flushes its queue for up to 5 seconds and closes its listeners |
 | Proxy headers are believed only from the proxy | `X-Forwarded-For`, `-Proto` and `-Host` are read only when the TCP peer is in `F0_TRUSTED_PROXIES`; the compose file sets it to Caddy's fixed address alone |
+
+### Rate limits
+
+A route with a limit of its own counts in a budget of its own, per client
+address, and not in the address's general 300; a `GET` route and the
+`HEAD` route Fastify adds for it share one. The most one address can send
+in a minute across all routes is therefore the sum of the budgets, not
+300:
+
+| Routes | Per address, a minute |
+|---|---|
+| Every route without a limit of its own | 300 |
+| `POST /api/v1/auth/login` (sign-in) | 10 |
+| `POST /api/v1/agent/enroll` | 10 |
+| `POST /api/v1/agent-releases/build`, `/sign`, `/codesign`, `POST /api/v1/codesign-certs`: each | 10 (40 together) |
+| `GET /api/v1/agent-releases`, `GET /api/v1/agent-releases/:file`, `DELETE /api/v1/agent-releases/:file`, `POST /api/v1/agent/heartbeat`: each | 300 (1 200 together) |
+| **All routes, one address** | **1 560** |
+
+Not in that sum: incident reports an agent sends with its key are counted
+per agent (600 a minute each), the gateway's are not counted, and reveals
+are limited to 30 a minute per principal on top of the address's budget.
+
+The heartbeat's 300 a minute is per source address, so every agent behind
+one address (a NAT, or a proxy without `F0_TRUSTED_PROXIES`) shares it: at
+the default heartbeat interval of 60 seconds about 300 agents fit, at 5
+seconds 25. An agent answered `429` logs "heartbeat failed (429)", keeps
+its sensors running as they are, ignores `Retry-After`, and tries again
+after its usual interval; deployment results it has not delivered are
+sent with a later heartbeat. While it stays refused the console counts it
+offline and, if it has an enabled sensor, raises `agent_silent` after 5
+minutes.
 
 The Semgrep rules are a syntactic guard, not a sandbox: a module name the
 code computes at run time, the gateway's third-party dependencies, and the

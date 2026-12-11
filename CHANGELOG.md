@@ -442,7 +442,11 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   limited to 10 requests a minute per address, each route on its own.
   The agent heartbeat and the routes that list, download or delete
   release files have 300 a minute per address each, apart from the
-  address's general 300. Every limit per address, these and sign-in's
+  address's general 300 (a `GET` route and its `HEAD` share one), so one
+  address can send up to 1 560 requests a minute across all routes; the
+  table is in `docs/SECURITY-OVERVIEW.md`. Agents behind one address share
+  its 300 heartbeats a minute: about 300 agents at the default 60-second
+  interval. Every limit per address, these and sign-in's
   and enrollment's included, counts a request before its credential is
   checked.
 - The gateway's DNS server answers only a query with exactly one

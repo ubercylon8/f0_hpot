@@ -256,6 +256,17 @@ includes the current sensor list (kind, enabled, config) alongside the
 poll interval and any pending one-shot token deployments
 (`apps/api/src/routes/agents.ts`).
 
+The console admits 300 heartbeats a minute per source address. Agents
+behind one address (a NAT, or a proxy the API does not trust through
+`F0_TRUSTED_PROXIES`) share that budget: at the default interval of 60
+seconds about 300 agents fit, at 5 seconds 25. An agent answered `429`
+logs "heartbeat failed (429)", keeps its sensors running as they are,
+does not read `Retry-After`, and tries again after its usual interval;
+deployment results not yet delivered go with a later heartbeat. If it
+stays refused, the console counts it offline and, if it has an enabled
+sensor, raises `agent_silent` after 5 minutes. See the rate-limit table in
+[`docs/SECURITY-OVERVIEW.md`](SECURITY-OVERVIEW.md#rate-limits).
+
 On each heartbeat, the agent deep-compares the delivered sensor set against
 what it's currently running — kind, `enabled`, and the full config object,
 not just kind and enabled (`specsEqual` in `agent/main.go`; a config-only
