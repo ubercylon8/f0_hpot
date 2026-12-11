@@ -4,7 +4,6 @@
 package sensors
 
 import (
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -15,192 +14,13 @@ import (
 	"time"
 )
 
-// The shell's commands. A command line is split and its words read as a
-// shell reads them, without any expansion but a leading ~; the first stage
-// of a pipeline is answered and the rest ignored; a redirect only silences
-// the answer. Paths are resolved as strings (package path, which touches no
-// file system) against the tree below, which lives in memory.
+// The shell's commands and the tree they read. Paths are resolved as
+// strings (package path, which touches no file system) against the tree
+// below, which lives in memory.
 
-// splitCommands splits a line at ';', '&&', '||' and newlines outside
-// quotes, trims each command, drops empty ones and keeps at most
-// shellMaxPerLine.
-func splitCommands(line string) []string {
-	var out []string
-	start := 0
-	add := func(end int) {
-		if c := strings.TrimSpace(line[start:end]); c != "" {
-			out = append(out, c)
-		}
-	}
-	var quote byte
-	for i := 0; i < len(line) && len(out) < shellMaxPerLine; i++ {
-		c := line[i]
-		switch {
-		case quote == '\'':
-			if c == '\'' {
-				quote = 0
-			}
-		case quote == '"':
-			if c == '\\' {
-				i++
-			} else if c == '"' {
-				quote = 0
-			}
-		case c == '\\':
-			i++
-		case c == '\'' || c == '"':
-			quote = c
-		case c == ';' || c == '\n':
-			add(i)
-			start = i + 1
-		case (c == '&' || c == '|') && i+1 < len(line) && line[i+1] == c:
-			add(i)
-			start = i + 2
-			i++
-		}
-	}
-	if len(out) < shellMaxPerLine && start < len(line) {
-		add(len(line))
-	}
-	return out
-}
-
-// shellArgv reads the words of cmd: '…' and "…" group (an unterminated
-// quote takes the rest), a backslash escapes, a leading ~ or ~/ becomes
-// home, and reading stops at the first unquoted '|', '>', '<', '&' or a
-// word starting with '#'. A file descriptor number written against a
-// redirect ("2>") is not a word. Nothing else is expanded: $, `, * and {}
-// stay as typed.
-func shellArgv(cmd, home string) []string {
-	var argv []string
-	var word []byte
-	inWord, tilde, quoted := false, false, false
-	flush := func() {
-		if !inWord {
-			return
-		}
-		w := string(word)
-		if tilde && (w == "~" || strings.HasPrefix(w, "~/")) {
-			w = home + w[1:]
-		}
-		argv = append(argv, w)
-		word, inWord, tilde, quoted = word[:0], false, false, false
-	}
-	literal := func(c byte) {
-		if !inWord && c == '~' {
-			tilde = true
-		}
-		word = append(word, c)
-		inWord = true
-	}
-	var quote byte
-	for i := 0; i < len(cmd); i++ {
-		c := cmd[i]
-		switch quote {
-		case '\'':
-			if c == '\'' {
-				quote = 0
-			} else {
-				word = append(word, c)
-			}
-			continue
-		case '"':
-			switch {
-			case c == '"':
-				quote = 0
-			case c == '\\' && i+1 < len(cmd) && strings.IndexByte("$`\"\\\n", cmd[i+1]) >= 0:
-				i++
-				word = append(word, cmd[i])
-			default:
-				word = append(word, c)
-			}
-			continue
-		}
-		switch {
-		case c == ' ' || c == '\t' || c == '\n' || c == '\r':
-			flush()
-		case c == '\'' || c == '"':
-			quote, inWord, quoted = c, true, true
-		case c == '\\':
-			if i+1 < len(cmd) {
-				i++
-				word = append(word, cmd[i])
-			} else {
-				word = append(word, c)
-			}
-			inWord, quoted = true, true
-		case c == '|' || c == '&':
-			flush()
-			return argv
-		case c == '>' || c == '<':
-			if inWord && !quoted && allDigits(word) {
-				inWord = false
-			}
-			flush()
-			return argv
-		case c == '#' && !inWord:
-			return argv
-		default:
-			literal(c)
-		}
-	}
-	flush()
-	return argv
-}
-
-func allDigits(b []byte) bool {
-	for _, c := range b {
-		if c < '0' || c > '9' {
-			return false
-		}
-	}
-	return len(b) > 0
-}
-
-// shellRedirectsOutput reports whether cmd sends its standard output
-// somewhere other than the terminal: an unquoted '>' with no descriptor
-// number or with 1, or '&>'. The answer is then not shown; nothing is
-// written anywhere.
-func shellRedirectsOutput(cmd string) bool {
-	var quote byte
-	for i := 0; i < len(cmd); i++ {
-		c := cmd[i]
-		switch {
-		case quote == '\'':
-			if c == '\'' {
-				quote = 0
-			}
-		case quote == '"':
-			if c == '\\' {
-				i++
-			} else if c == '"' {
-				quote = 0
-			}
-		case c == '\\':
-			i++
-		case c == '\'' || c == '"':
-			quote = c
-		case c == '>':
-			if i > 0 && cmd[i-1] == '>' {
-				continue
-			}
-			j := i
-			for j > 0 && cmd[j-1] >= '0' && cmd[j-1] <= '9' {
-				j--
-			}
-			fd := cmd[j:i]
-			if fd != "" && j > 0 && cmd[j-1] != ' ' && cmd[j-1] != '\t' {
-				fd = "" // digits inside a word: "a1>b" redirects stdout
-			}
-			if fd == "" || fd == "1" {
-				return true
-			}
-		case c == '&' && i+1 < len(cmd) && cmd[i+1] == '>':
-			return true
-		}
-	}
-	return false
-}
+// shellCommandTable is the commands the shell answers, by name; init
+// functions fill it.
+var shellCommandTable = map[string]func(*shellEnv, []string, *shellIO) int{}
 
 // --- the tree ---
 
@@ -218,58 +38,44 @@ type shellNode struct {
 
 func (n shellNode) isDir() bool { return strings.HasPrefix(n.mode, "d") }
 
-// shellRootDirs are the directories of / that are not links.
-var shellRootDirs = []struct {
-	name, mode string
-	links      int
-	size       int
-	booted     bool // its time is the boot's
-}{
-	{"boot", "drwxr-xr-x", 4, 4096, false},
-	{"dev", "drwxr-xr-x", 19, 4040, true},
-	{"etc", "drwxr-xr-x", 96, 4096, false},
-	{"home", "drwxr-xr-x", 3, 4096, false},
-	{"media", "drwxr-xr-x", 2, 4096, false},
-	{"mnt", "drwxr-xr-x", 2, 4096, false},
-	{"opt", "drwxr-xr-x", 2, 4096, false},
-	{"proc", "dr-xr-xr-x", 95, 0, true},
-	{"root", "drwx------", 5, 4096, false},
-	{"run", "drwxr-xr-x", 28, 880, true},
-	{"srv", "drwxr-xr-x", 2, 4096, false},
-	{"sys", "dr-xr-xr-x", 13, 0, true},
-	{"tmp", "drwxrwxrwt", 12, 4096, true},
-	{"usr", "drwxr-xr-x", 12, 4096, false},
-	{"var", "drwxr-xr-x", 13, 4096, false},
-}
-
-// shellRootLinks are /bin, /lib, /lib64 and /sbin, links into /usr as on
-// Ubuntu since 20.04.
-var shellRootLinks = []string{"bin", "lib", "lib64", "sbin"}
-
 // stamp is a time near base this honeypot always gives name.
 func (e *shellEnv) stamp(name string, base time.Time) time.Time {
 	return base.Add(time.Duration(e.seedN("stamp/"+name, 6*3600)) * time.Second)
 }
 
+// shellCleanPath is p cleaned as a path string.
+func shellCleanPath(p string) string { return path.Clean(p) }
+
+// shellLinks are the links of the tree: /bin, /lib, /lib64 and /sbin into
+// /usr, as on Ubuntu since 20.04, and /var/run and /var/lock into /run.
+var shellLinks = map[string]string{
+	"/bin": "/usr/bin", "/lib": "/usr/lib", "/lib64": "/usr/lib64", "/sbin": "/usr/sbin",
+	"/var/run": "/run", "/var/lock": "/run/lock",
+}
+
 // resolve answers the absolute, clean form of p from the working
-// directory, with the links of / followed.
+// directory, with the tree's links followed.
 func (e *shellEnv) resolve(p string) string {
 	if !strings.HasPrefix(p, "/") {
 		p = e.Cwd + "/" + p
 	}
 	p = path.Clean(p)
-	for _, l := range shellRootLinks {
-		if p == "/"+l || strings.HasPrefix(p, "/"+l+"/") {
-			return "/usr" + p
+	for link, to := range shellLinks {
+		if p == link || strings.HasPrefix(p, link+"/") {
+			return to + p[len(link):]
 		}
 	}
 	return p
 }
 
 // dir answers the entries of the directory at p (resolved), whether it is
-// one, and whether the user may read it.
+// one, and whether the user may read it. Names starting with a dot are
+// dotNodes'.
 func (e *shellEnv) dir(p string) (entries []shellNode, isDir, allowed bool) {
 	boot, inst := e.boot(), e.installed()
+	node := func(name, mode string, links, size int, owner, group string, mod time.Time) shellNode {
+		return shellNode{name: name, mode: mode, links: links, owner: owner, group: group, size: size, mod: mod}
+	}
 	switch p {
 	case "/":
 		for _, l := range shellRootLinks {
@@ -281,16 +87,22 @@ func (e *shellEnv) dir(p string) (entries []shellNode, isDir, allowed bool) {
 			if d.booted {
 				base = boot
 			}
-			entries = append(entries, shellNode{name: d.name, mode: d.mode, links: d.links, owner: "root", group: "root",
-				size: d.size, mod: e.stamp(d.name, base)})
+			links := d.links
+			if d.name == "tmp" {
+				links = 2 + len(e.tmpDirs()) + len(shellTmpHidden)
+			}
+			entries = append(entries, node(d.name, d.mode, links, d.size, "root", "root", e.stamp(d.name, base)))
 		}
 		return entries, true, true
 	case "/etc":
-		for _, name := range []string{"hostname", "hosts", "os-release", "passwd", "shadow"} {
+		for _, name := range shellEtcFiles {
 			data, _ := e.etcFile(name)
-			n := shellNode{name: name, mode: "-rw-r--r--", links: 1, owner: "root", group: "root", size: len(data), mod: e.stamp(name, inst)}
+			n := node(name, "-rw-r--r--", 1, len(data), "root", "root", e.stamp(name, inst))
 			if name == "shadow" {
 				n.mode, n.group = "-rw-r-----", "shadow"
+			}
+			if name == "hostname" || name == "hosts" {
+				n.mod = e.stamp(name, inst.Add(30*time.Minute))
 			}
 			entries = append(entries, n)
 		}
@@ -302,19 +114,54 @@ func (e *shellEnv) dir(p string) (entries []shellNode, isDir, allowed bool) {
 		return entries, true, true
 	case "/usr":
 		for _, name := range shellRootLinks {
-			entries = append(entries, shellNode{name: name, mode: "drwxr-xr-x", links: 2, owner: "root", group: "root", size: 4096, mod: e.stamp("usr/"+name, inst)})
+			entries = append(entries, node(name, "drwxr-xr-x", 2, 4096, "root", "root", e.stamp("usr/"+name, inst)))
 		}
 		return entries, true, true
 	case "/var":
-		return []shellNode{{name: "log", mode: "drwxrwxr-x", links: 2, owner: "root", group: "syslog", size: 4096, mod: e.stamp("log", boot)}}, true, true
+		for _, d := range shellVarDirs {
+			n := node(d.name, d.mode, 2, 4096, "root", d.group, e.stamp("var/"+d.name, inst))
+			if d.booted {
+				n.mod = e.stamp("var/"+d.name, boot)
+			}
+			if target, ok := shellLinks["/var/"+d.name]; ok {
+				n.mode, n.links, n.size, n.target = "lrwxrwxrwx", 1, len(target), target
+			}
+			entries = append(entries, n)
+		}
+		return entries, true, true
 	case e.Home:
 		for _, f := range e.FS.Files() {
-			entries = append(entries, shellNode{name: f.Name, mode: "-rw-r--r--", links: 1, owner: e.User, group: e.User, size: len(f.Data), mod: f.Modified})
+			entries = append(entries, node(f.Name, "-rw-r--r--", 1, len(f.Data), e.User, e.User, f.Modified))
 		}
 		return entries, true, true
 	case "/root":
 		return nil, true, false
-	case "/var/log", "/usr/bin", "/usr/lib", "/usr/lib64", "/usr/sbin":
+	case "/tmp", "/var/tmp":
+		for _, name := range e.tmpDirs() {
+			entries = append(entries, node(name, "drwx------", 3, 4096, "root", "root", e.stamp(p+name, boot)))
+		}
+		return entries, true, true
+	case "/proc":
+		procs := e.procs("")
+		for _, pr := range procs {
+			entries = append(entries, node(fmt.Sprint(pr.pid), "dr-xr-xr-x", 9, 0, pr.user, pr.user, boot))
+		}
+		for _, name := range shellProcNames {
+			mode, links := "-r--r--r--", 1
+			if strings.HasSuffix(name, "/") {
+				name, mode, links = strings.TrimSuffix(name, "/"), "dr-xr-xr-x", 2
+			}
+			entries = append(entries, node(name, mode, links, 0, "root", "root", boot))
+		}
+		return entries, true, true
+	case "/run":
+		entries = append(entries, node("lock", "drwxrwxrwt", 2, 60, "root", "root", e.stamp("run/lock", boot)),
+			node("user", "drwxr-xr-x", 3, 60, "root", "root", e.stamp("run/user", boot)))
+		return entries, true, true
+	case "/run/user":
+		uid := fmt.Sprint(e.UID)
+		return []shellNode{node(uid, "drwx------", 3, 80, e.User, e.User, e.started)}, true, true
+	case "/var/log", "/usr/bin", "/usr/lib", "/usr/lib64", "/usr/sbin", "/run/lock", "/dev/shm":
 		return nil, true, true
 	}
 	if parent, name := path.Split(p); parent == "/" {
@@ -323,27 +170,68 @@ func (e *shellEnv) dir(p string) (entries []shellNode, isDir, allowed bool) {
 				return nil, true, true
 			}
 		}
+	} else if parent == "/var/" {
+		for _, d := range shellVarDirs {
+			if d.name == name {
+				return nil, true, true
+			}
+		}
+	} else if parent == "/tmp/" || parent == "/var/tmp/" {
+		for _, d := range e.tmpDirs() {
+			if d == name {
+				return nil, true, e.UID == 0
+			}
+		}
+		for _, d := range shellTmpHidden {
+			if d == name {
+				return nil, true, true
+			}
+		}
+	} else if parent == "/run/user/" && name == fmt.Sprint(e.UID) {
+		return nil, true, true
 	}
 	return nil, false, false
 }
+
+// shellRootLinks are the links of /.
+var shellRootLinks = []string{"bin", "lib", "lib64", "sbin"}
 
 // homeNode is a user's home directory as its parent lists it.
 func (e *shellEnv) homeNode(name string) shellNode {
 	return shellNode{name: name, mode: "drwxr-x---", links: 2, owner: e.User, group: e.User, size: 4096, mod: e.stamp("home", e.installed())}
 }
 
-// dotNodes are what ls -a adds to a directory: . and .., and in the home
-// directory the files Ubuntu puts there.
+// dotNodes are what ls -a adds to a directory: . and .., the files Ubuntu
+// puts in a home directory, and /tmp's hidden directories.
 func (e *shellEnv) dotNodes(p string) []shellNode {
 	inst := e.installed()
 	self := shellNode{name: ".", mode: "drwxr-xr-x", links: 2, owner: "root", group: "root", size: 4096, mod: e.stamp(p, inst)}
 	parent := shellNode{name: "..", mode: "drwxr-xr-x", links: 19, owner: "root", group: "root", size: 4096, mod: e.stamp("/", inst)}
+	if dir, name := path.Split(p); dir == "/" {
+		for _, n := range func() []shellNode { n, _, _ := e.dir("/"); return n }() {
+			if n.name == name {
+				self = n
+				self.name = "."
+			}
+		}
+	}
 	if p == "/home" {
 		self.links = 3
 	}
 	if path.Dir(p) == "/home" {
 		parent.links = 3
 		parent.mod = e.stamp("/home", inst)
+	}
+	if p == "/tmp" || p == "/var/tmp" {
+		nodes := []shellNode{self, parent}
+		if p == "/var/tmp" {
+			nodes[0].mode = "drwxrwxrwt"
+			return nodes
+		}
+		for _, name := range shellTmpHidden {
+			nodes = append(nodes, shellNode{name: name, mode: "drwxrwxrwt", links: 2, owner: "root", group: "root", size: 4096, mod: e.stamp("tmp/"+name, e.boot())})
+		}
+		return nodes
 	}
 	if p != e.Home {
 		return []shellNode{self, parent}
@@ -362,175 +250,59 @@ func (e *shellEnv) dotNodes(p string) []shellNode {
 }
 
 // file answers the file at p (resolved): a configured file in the home
-// directory, by its exact name, or one of /etc's. denied is set for a file
-// the user may not read.
+// directory, by its exact name, a dot file there, or one of /etc's or
+// /proc's. denied is set for a file the user may not read.
 func (e *shellEnv) file(p string) (data []byte, decoy DecoyFile, isDecoy, found, denied bool) {
 	dir, name := path.Split(p)
 	dir = strings.TrimSuffix(dir, "/")
 	if dir == "" {
 		dir = "/"
 	}
-	if dir == e.Home {
+	switch {
+	case dir == e.Home:
 		if f, ok := e.FS.Lookup(name); ok && f.Name == name {
 			return f.Data, f, true, true, false
 		}
 		if text, ok := e.dotFile(name); ok {
 			return []byte(text), DecoyFile{}, false, true, false
 		}
-		return nil, DecoyFile{}, false, false, false
-	}
-	if dir == "/etc" {
+	case dir == "/etc":
 		if name == "shadow" && e.UID != 0 {
 			return nil, DecoyFile{}, false, true, true
 		}
 		if data, ok := e.etcFile(name); ok {
 			return data, DecoyFile{}, false, true, false
 		}
-	}
-	if dir == "/root" && e.UID != 0 {
+	case dir == "/proc":
+		if data, ok := e.procFile(name); ok {
+			return data, DecoyFile{}, false, true, false
+		}
+	case dir == "/root" && e.UID != 0:
 		return nil, DecoyFile{}, false, false, true
 	}
 	return nil, DecoyFile{}, false, false, false
 }
 
-// shellAccount is one line of /etc/passwd.
-type shellAccount struct {
-	name     string
-	uid, gid int
-	gecos    string
-	home     string
-	shell    string
-}
-
-func (e *shellEnv) accounts() []shellAccount {
-	accounts := []shellAccount{
-		{"root", 0, 0, "root", "/root", "/bin/bash"},
-		{"daemon", 1, 1, "daemon", "/usr/sbin", "/usr/sbin/nologin"},
-		{"bin", 2, 2, "bin", "/bin", "/usr/sbin/nologin"},
-		{"sys", 3, 3, "sys", "/dev", "/usr/sbin/nologin"},
-		{"sync", 4, 65534, "sync", "/bin", "/bin/sync"},
-		{"www-data", 33, 33, "www-data", "/var/www", "/usr/sbin/nologin"},
-		{"nobody", 65534, 65534, "nobody", "/nonexistent", "/usr/sbin/nologin"},
-		{"systemd-network", 998, 998, "systemd Network Management", "/", "/usr/sbin/nologin"},
-		{"systemd-resolve", 991, 991, "systemd Resolver", "/", "/usr/sbin/nologin"},
-		{"syslog", 102, 102, "", "/nonexistent", "/usr/sbin/nologin"},
-		{"sshd", 105, 65534, "", "/run/sshd", "/usr/sbin/nologin"},
-	}
-	if e.UID != 0 {
-		accounts = append(accounts, shellAccount{e.User, 1000, 1000, ",,,", e.Home, "/bin/bash"})
-	}
-	return accounts
-}
-
-func groupName(a shellAccount) string {
-	if a.gid == 65534 {
-		return "nogroup"
-	}
-	return a.name
-}
-
-// etcFile is the content of /etc/name.
-func (e *shellEnv) etcFile(name string) ([]byte, bool) {
-	var b strings.Builder
-	switch name {
-	case "hostname":
-		b.WriteString(e.Host + "\n")
-	case "hosts":
-		fmt.Fprintf(&b, "127.0.0.1 localhost\n127.0.1.1 %s\n\n# The following lines are desirable for IPv6 capable hosts\n"+
-			"::1     ip6-localhost ip6-loopback\nfe00::0 ip6-localnet\nff00::0 ip6-mcastprefix\nff02::1 ip6-allnodes\nff02::2 ip6-allrouters\n", e.Host)
-	case "os-release":
-		b.WriteString("PRETTY_NAME=\"Ubuntu 24.04.1 LTS\"\nNAME=\"Ubuntu\"\nVERSION_ID=\"24.04\"\n" +
-			"VERSION=\"24.04.1 LTS (Noble Numbat)\"\nID=ubuntu\nID_LIKE=debian\n")
-	case "passwd":
-		for _, a := range e.accounts() {
-			fmt.Fprintf(&b, "%s:x:%d:%d:%s:%s:%s\n", a.name, a.uid, a.gid, a.gecos, a.home, a.shell)
-		}
-	case "shadow":
-		day := int(e.installed().Unix() / 86400)
-		for _, a := range e.accounts() {
-			field := "*"
-			if a.name == "root" {
-				field = e.rootHash()
-			}
-			fmt.Fprintf(&b, "%s:%s:%d:0:99999:7:::\n", a.name, field, day)
-		}
-	default:
-		return nil, false
-	}
-	return []byte(b.String()), true
-}
-
-// rootHash is root's /etc/shadow field: a yescrypt string of this
-// honeypot's own, which no password produces.
-func (e *shellEnv) rootHash() string {
-	const alphabet = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
-	var raw []byte
-	for i := 0; len(raw) < 65; i++ {
-		sum := sha256.Sum256(append(append([]byte(nil), e.Seed[:]...), fmt.Sprintf("shadow-%d", i)...))
-		raw = append(raw, sum[:]...)
-	}
-	out := make([]byte, 65)
-	for i := range out {
-		out[i] = alphabet[raw[i]%64]
-	}
-	return "$y$j9T$" + string(out[:22]) + "$" + string(out[22:])
-}
-
 // --- the commands ---
 
-// run answers one command, written to out. It answers its status, whether
-// the session ends, and the configured file cat read, if any.
-func (e *shellEnv) run(argv []string, in *lineReader, out io.Writer, emit func(shellEvent)) (status int, exit bool, file DecoyFile, hasFile bool) {
-	if len(argv) == 0 {
-		return 0, false, DecoyFile{}, false
+func init() {
+	for name, f := range map[string]func(*shellEnv, []string, *shellIO) int{
+		"whoami":   func(e *shellEnv, _ []string, x *shellIO) int { fmt.Fprintln(x.out, e.User); return 0 },
+		"id":       (*shellEnv).id,
+		"hostname": (*shellEnv).hostname,
+		"uname":    (*shellEnv).uname,
+		"ls":       (*shellEnv).ls,
+		"cat":      (*shellEnv).cat,
+		"ps":       (*shellEnv).ps,
+		"w":        (*shellEnv).w,
+		"env":      (*shellEnv).env,
+		"sudo":     (*shellEnv).sudo,
+	} {
+		shellCommandTable[name] = f
 	}
-	args := argv[1:]
-	if !shellBuiltins[argv[0]] {
-		e.fork()
-	}
-	switch argv[0] {
-	case "whoami":
-		fmt.Fprintln(out, e.User)
-	case "id":
-		return e.id(args, out), false, DecoyFile{}, false
-	case "hostname":
-		fmt.Fprintln(out, e.Host)
-	case "uname":
-		return e.uname(args, out), false, DecoyFile{}, false
-	case "pwd":
-		fmt.Fprintln(out, e.Cwd)
-	case "cd":
-		return e.cd(args, out), false, DecoyFile{}, false
-	case "ls":
-		return e.ls(args, out), false, DecoyFile{}, false
-	case "cat":
-		return e.cat(args, out)
-	case "ps":
-		e.ps(args, out)
-	case "w":
-		e.w(out)
-	case "env":
-		e.env(out)
-	case "history":
-		for i, line := range e.History {
-			fmt.Fprintf(out, "%5d  %s\n", e.historyBase+i+1, line)
-		}
-	case "exit", "logout":
-		return 0, true, DecoyFile{}, false
-	case "sudo":
-		return e.sudo(args, in, out, emit)
-	default:
-		fmt.Fprintf(out, "%s%s: command not found\n", e.errPrefix(), argv[0])
-		return 127, false, DecoyFile{}, false
-	}
-	return 0, false, DecoyFile{}, false
 }
 
-// shellBuiltins are the commands bash runs itself, in no process of their
-// own.
-var shellBuiltins = map[string]bool{"cd": true, "pwd": true, "history": true, "exit": true, "logout": true}
-
-func (e *shellEnv) id(args []string, out io.Writer) int {
+func (e *shellEnv) id(args []string, x *shellIO) int {
 	var flags string
 	var names []string
 	for _, a := range args {
@@ -553,7 +325,7 @@ func (e *shellEnv) id(args []string, out io.Writer) int {
 			}
 		}
 		if !found {
-			fmt.Fprintf(out, "id: ‘%s’: no such user\n", names[0])
+			fmt.Fprintf(x.err, "id: ‘%s’: no such user\n", names[0])
 			return 1
 		}
 	}
@@ -574,26 +346,47 @@ func (e *shellEnv) id(args []string, out io.Writer) int {
 	}
 	switch {
 	case strings.ContainsRune(flags, 'u'):
-		fmt.Fprintln(out, show(who.uid, who.name))
+		fmt.Fprintln(x.out, show(who.uid, who.name))
 	case strings.ContainsRune(flags, 'G'):
 		var parts []string
 		for _, g := range groups {
 			parts = append(parts, show(g.id, g.name))
 		}
-		fmt.Fprintln(out, strings.Join(parts, " "))
+		fmt.Fprintln(x.out, strings.Join(parts, " "))
 	case strings.ContainsRune(flags, 'g'):
-		fmt.Fprintln(out, show(who.gid, groupName(who)))
+		fmt.Fprintln(x.out, show(who.gid, groupName(who)))
 	default:
 		var parts []string
 		for _, g := range groups {
 			parts = append(parts, fmt.Sprintf("%d(%s)", g.id, g.name))
 		}
-		fmt.Fprintf(out, "uid=%d(%s) gid=%d(%s) groups=%s\n", who.uid, who.name, who.gid, groupName(who), strings.Join(parts, ","))
+		fmt.Fprintf(x.out, "uid=%d(%s) gid=%d(%s) groups=%s\n", who.uid, who.name, who.gid, groupName(who), strings.Join(parts, ","))
 	}
 	return 0
 }
 
-func (e *shellEnv) uname(args []string, out io.Writer) int {
+// hostname answers the host's name, -I its address (a private one); it
+// may not be changed.
+func (e *shellEnv) hostname(args []string, x *shellIO) int {
+	for _, a := range args {
+		switch {
+		case a == "-I" || a == "--all-ip-addresses" || a == "-i" || a == "--ip-address":
+			fmt.Fprintf(x.out, "%s \n", e.hostAddr())
+			return 0
+		case strings.HasPrefix(a, "-"):
+		default:
+			if e.UID == 0 {
+				return 0
+			}
+			fmt.Fprint(x.err, "hostname: you must be root to change the host name\n")
+			return 1
+		}
+	}
+	fmt.Fprintln(x.out, e.Host)
+	return 0
+}
+
+func (e *shellEnv) uname(args []string, x *shellIO) int {
 	// GNU uname's fields, in its order.
 	fields := []struct {
 		flag  byte
@@ -609,9 +402,9 @@ func (e *shellEnv) uname(args []string, out io.Writer) int {
 		}
 		if !strings.HasPrefix(a, "-") || len(a) < 2 || strings.HasPrefix(a, "--") {
 			if strings.HasPrefix(a, "-") {
-				fmt.Fprintf(out, "uname: unrecognized option '%s'\nTry 'uname --help' for more information.\n", a)
+				fmt.Fprintf(x.err, "uname: unrecognized option '%s'\nTry 'uname --help' for more information.\n", a)
 			} else {
-				fmt.Fprintf(out, "uname: extra operand ‘%s’\nTry 'uname --help' for more information.\n", a)
+				fmt.Fprintf(x.err, "uname: extra operand ‘%s’\nTry 'uname --help' for more information.\n", a)
 			}
 			return 1
 		}
@@ -624,7 +417,7 @@ func (e *shellEnv) uname(args []string, out io.Writer) int {
 				continue
 			}
 			if strings.IndexByte("snrvmpio", c) < 0 {
-				fmt.Fprintf(out, "uname: invalid option -- '%c'\nTry 'uname --help' for more information.\n", c)
+				fmt.Fprintf(x.err, "uname: invalid option -- '%c'\nTry 'uname --help' for more information.\n", c)
 				return 1
 			}
 			want[c] = true
@@ -639,39 +432,8 @@ func (e *shellEnv) uname(args []string, out io.Writer) int {
 			parts = append(parts, f.value)
 		}
 	}
-	fmt.Fprintln(out, strings.Join(parts, " "))
+	fmt.Fprintln(x.out, strings.Join(parts, " "))
 	return 0
-}
-
-func (e *shellEnv) cd(args []string, out io.Writer) int {
-	target := e.Home
-	if len(args) > 1 {
-		fmt.Fprintf(out, "%scd: too many arguments\n", e.errPrefix())
-		return 1
-	}
-	if len(args) == 1 {
-		target = args[0]
-	}
-	p := e.resolve(target)
-	_, isDir, allowed := e.dir(p)
-	switch {
-	case isDir && !allowed:
-		fmt.Fprintf(out, "%scd: %s: Permission denied\n", e.errPrefix(), target)
-		return 1
-	case isDir:
-		e.Cwd = p
-		return 0
-	}
-	if _, _, _, found, denied := e.file(p); found || denied {
-		reason := "Not a directory"
-		if denied && !found {
-			reason = "Permission denied"
-		}
-		fmt.Fprintf(out, "%scd: %s: %s\n", e.errPrefix(), target, reason)
-		return 1
-	}
-	fmt.Fprintf(out, "%scd: %s: No such file or directory\n", e.errPrefix(), target)
-	return 1
 }
 
 // shellCollate is the order ls sorts names in under en_US.UTF-8: letters
@@ -696,23 +458,40 @@ func shellCollate(a, b string) bool {
 	return a < b
 }
 
-func (e *shellEnv) ls(args []string, out io.Writer) int {
-	long, all, almost, one := false, false, false, !e.PTY
+// shellLsFlags are the ls options the shell reads.
+type shellLsFlags struct {
+	long, all, almost, one, columns, self, classify bool
+}
+
+func (e *shellEnv) ls(args []string, x *shellIO) int {
+	f := shellLsFlags{one: !e.PTY}
 	var operands []string
 	for _, a := range args {
 		if strings.HasPrefix(a, "-") && len(a) > 1 && !strings.HasPrefix(a, "--") {
 			for _, c := range a[1:] {
 				switch c {
 				case 'l':
-					long = true
+					f.long = true
 				case 'a':
-					all = true
+					f.all = true
 				case 'A':
-					almost = true
+					f.almost = true
 				case '1':
-					one = true
+					f.one = true
+				case 'C':
+					f.columns, f.one = true, false
+				case 'd':
+					f.self = true
+				case 'F':
+					f.classify = true
 				}
 			}
+			continue
+		}
+		if a == "--classify" {
+			f.classify = true
+		}
+		if strings.HasPrefix(a, "--") {
 			continue
 		}
 		operands = append(operands, a)
@@ -730,15 +509,21 @@ func (e *shellEnv) ls(args []string, out io.Writer) int {
 	for _, op := range operands {
 		p := e.resolve(op)
 		entries, isDir, allowed := e.dir(p)
+		if isDir && f.self {
+			n := e.dotNodes(p)[0]
+			n.name = op
+			files = append(files, n)
+			continue
+		}
 		if isDir && !allowed {
-			fmt.Fprintf(out, "ls: cannot open directory '%s': Permission denied\n", op)
+			fmt.Fprintf(x.err, "ls: cannot open directory '%s': Permission denied\n", op)
 			status = 2
 			continue
 		}
 		if isDir {
-			if all {
+			if f.all {
 				entries = append(e.dotNodes(p), entries...)
-			} else if almost {
+			} else if f.almost {
 				entries = append(e.dotNodes(p)[2:], entries...)
 			}
 			dirs = append(dirs, listing{op, entries})
@@ -748,9 +533,12 @@ func (e *shellEnv) ls(args []string, out io.Writer) int {
 		if found && !denied {
 			n := shellNode{name: op, mode: "-rw-r--r--", links: 1, owner: "root", group: "root", size: len(data), mod: e.stamp(path.Base(p), e.installed())}
 			if dir, _ := path.Split(p); dir == e.Home+"/" {
-				if f, ok := e.FS.Lookup(path.Base(p)); ok {
-					n.owner, n.group, n.mod = e.User, e.User, f.Modified
+				n.owner, n.group = e.User, e.User
+				if cf, ok := e.FS.Lookup(path.Base(p)); ok && cf.Name == path.Base(p) {
+					n.mod = cf.Modified
 				}
+			} else if dir == "/proc/" {
+				n.mode, n.size, n.mod = "-r--r--r--", 0, e.boot()
 			}
 			files = append(files, n)
 			continue
@@ -765,32 +553,43 @@ func (e *shellEnv) ls(args []string, out io.Writer) int {
 			}
 			continue
 		}
-		fmt.Fprintf(out, "ls: cannot access '%s': No such file or directory\n", op)
+		fmt.Fprintf(x.err, "ls: cannot access '%s': No such file or directory\n", op)
 		status = 2
 	}
 	sort.SliceStable(files, func(i, j int) bool { return shellCollate(files[i].name, files[j].name) })
 	sort.SliceStable(dirs, func(i, j int) bool { return shellCollate(dirs[i].name, dirs[j].name) })
 	if len(files) > 0 {
-		e.lsWrite(out, files, long, one, false)
+		e.lsWrite(x.out, files, f, false)
 	}
 	headers := len(dirs)+len(files) > 1 || status != 0 && len(dirs) > 0
 	for i, d := range dirs {
 		if headers {
 			if i > 0 || len(files) > 0 {
-				fmt.Fprintln(out)
+				fmt.Fprintln(x.out)
 			}
-			fmt.Fprintf(out, "%s:\n", d.name)
+			fmt.Fprintf(x.out, "%s:\n", d.name)
 		}
 		sort.SliceStable(d.entries, func(i, j int) bool { return shellCollate(d.entries[i].name, d.entries[j].name) })
-		e.lsWrite(out, d.entries, long, one, true)
+		e.lsWrite(x.out, d.entries, f, true)
 	}
 	return status
 }
 
 // lsWrite writes nodes as ls does: long lines (with the total for a
 // directory), a name a line, or columns as wide as the terminal.
-func (e *shellEnv) lsWrite(out io.Writer, nodes []shellNode, long, one, total bool) {
-	if long {
+func (e *shellEnv) lsWrite(out io.Writer, nodes []shellNode, f shellLsFlags, total bool) {
+	suffix := func(n shellNode) string {
+		switch {
+		case !f.classify:
+			return ""
+		case n.isDir():
+			return "/"
+		case n.mode[0] == 'l' && !f.long:
+			return "@"
+		}
+		return ""
+	}
+	if f.long {
 		var blocks, wLinks, wOwner, wGroup, wSize int
 		for _, n := range nodes {
 			if n.mode[0] != 'l' {
@@ -804,13 +603,13 @@ func (e *shellEnv) lsWrite(out io.Writer, nodes []shellNode, long, one, total bo
 		if total {
 			fmt.Fprintf(out, "total %d\n", blocks)
 		}
-		now := e.Now().UTC()
+		now := e.now()
 		for _, n := range nodes {
 			when := n.mod.UTC().Format("Jan _2 15:04")
 			if age := now.Sub(n.mod); age > 182*24*time.Hour || age < -time.Hour {
 				when = n.mod.UTC().Format("Jan _2  2006")
 			}
-			name := n.name
+			name := n.name + suffix(n)
 			if n.target != "" {
 				name += " -> " + n.target
 			}
@@ -820,9 +619,9 @@ func (e *shellEnv) lsWrite(out io.Writer, nodes []shellNode, long, one, total bo
 	}
 	names := make([]string, len(nodes))
 	for i, n := range nodes {
-		names[i] = n.name
+		names[i] = n.name + suffix(n)
 	}
-	if one {
+	if f.one {
 		for _, n := range names {
 			fmt.Fprintln(out, n)
 		}
@@ -876,33 +675,44 @@ func shellColumns(names []string, width int) []string {
 	return names
 }
 
-func (e *shellEnv) cat(args []string, out io.Writer) (status int, exit bool, file DecoyFile, hasFile bool) {
+// cat prints its files, or its input when it has none (or "-"). The first
+// configured file it prints is reported with the command.
+func (e *shellEnv) cat(args []string, x *shellIO) int {
+	status, any := 0, false
 	for _, a := range args {
 		if strings.HasPrefix(a, "-") && len(a) > 1 {
 			continue
 		}
+		any = true
+		if a == "-" {
+			_, _ = x.out.Write(x.stdin)
+			continue
+		}
 		p := e.resolve(a)
 		if _, isDir, _ := e.dir(p); isDir {
-			fmt.Fprintf(out, "cat: %s: Is a directory\n", a)
+			fmt.Fprintf(x.err, "cat: %s: Is a directory\n", a)
 			status = 1
 			continue
 		}
 		data, decoy, isDecoy, found, denied := e.file(p)
 		switch {
 		case denied:
-			fmt.Fprintf(out, "cat: %s: Permission denied\n", a)
+			fmt.Fprintf(x.err, "cat: %s: Permission denied\n", a)
 			status = 1
 		case !found:
-			fmt.Fprintf(out, "cat: %s: No such file or directory\n", a)
+			fmt.Fprintf(x.err, "cat: %s: No such file or directory\n", a)
 			status = 1
 		default:
-			_, _ = out.Write(data)
-			if isDecoy && !hasFile {
-				file, hasFile = decoy, true
+			_, _ = x.out.Write(data)
+			if isDecoy && !e.hasRead {
+				e.read, e.hasRead = decoy, true
 			}
 		}
 	}
-	return status, false, file, hasFile
+	if !any {
+		_, _ = x.out.Write(x.stdin)
+	}
+	return status
 }
 
 // shellProc is one row of ps.
@@ -917,9 +727,17 @@ type shellProc struct {
 	comm, args string
 }
 
+// shellToolSizes are the VSZ and RSS (KiB) of the tools a pipeline runs.
+var shellToolSizes = map[string][2]int{
+	"grep": {6480, 2304}, "wc": {5512, 1792}, "head": {5600, 1792}, "tail": {5600, 1792}, "awk": {5632, 1920},
+	"sort": {5832, 1920}, "cut": {5580, 1792}, "uniq": {5580, 1792}, "sh": {2800, 1536}, "bash": {7760, 3584},
+	"cat": {5580, 1792}, "tee": {5580, 1792}, "base64": {5580, 1792}, "xargs": {5612, 1792}, "sudo": {11240, 5360},
+}
+
 // procs are the host's processes and the session's: sshd's privileged
 // child (not for root), the user's systemd, sshd's child, bash (in an exec,
-// when the script runs more than one command) and ps itself.
+// when the script runs more than one command), the pipeline's other
+// commands, and ps itself.
 func (e *shellEnv) procs(psArgs string) []shellProc {
 	procs, _ := e.hostProcs()
 	listener := 0
@@ -951,24 +769,40 @@ func (e *shellEnv) procs(psArgs string) []shellProc {
 		childStat = "Ss"
 	}
 	add(shellProc{user: e.User, pid: e.pid.child, ppid: parent, vsz: 15024, rss: 6904, tty: "?", stat: childStat, start: e.started, comm: "sshd", args: "sshd: " + link})
-	psParent := e.pid.child
+	shell := e.pid.child
 	switch {
 	case !e.Exec:
 		add(shellProc{user: e.User, pid: e.pid.bash, ppid: e.pid.child, vsz: 8648, rss: 5376, tty: tty, stat: "Ss", start: e.started, comm: "bash", args: "-bash"})
-		psParent = e.pid.bash
+		shell = e.pid.bash
 	case e.execMany:
 		add(shellProc{user: e.User, pid: e.pid.bash, ppid: e.pid.child, vsz: 7760, rss: 3584, tty: tty, stat: "Ss", start: e.started, comm: "bash", args: "bash -c " + e.script})
-		psParent = e.pid.bash
+		shell = e.pid.bash
 	}
-	stat := "R+"
-	if !e.PTY {
-		stat = "R"
+	fg := ""
+	if e.PTY {
+		fg = "+"
 	}
-	add(shellProc{user: e.User, pid: e.lastPID, ppid: psParent, vsz: 11320, rss: 4608, tty: tty, stat: stat, start: e.Now().UTC(), comm: "ps", args: strings.TrimSpace("ps " + psArgs)})
+	for _, p := range e.pipeline {
+		if p.pid == e.curPID || p.pid == 0 {
+			continue
+		}
+		name, _, _ := strings.Cut(p.args, " ")
+		size, ok := shellToolSizes[name]
+		if !ok {
+			size = [2]int{5600, 1792}
+		}
+		add(shellProc{user: e.User, pid: p.pid, ppid: shell, vsz: size[0], rss: size[1], tty: tty, stat: "S" + fg, start: e.now(), comm: name, args: p.args})
+	}
+	self := e.curPID
+	if self == 0 {
+		self = e.lastPID
+	}
+	add(shellProc{user: e.User, pid: self, ppid: shell, vsz: 11320, rss: 4608, tty: tty, stat: "R" + fg, start: e.now(), comm: "ps", args: strings.TrimSpace("ps " + psArgs)})
+	sort.SliceStable(procs, func(i, j int) bool { return procs[i].pid < procs[j].pid })
 	return procs
 }
 
-func (e *shellEnv) ps(args []string, out io.Writer) {
+func (e *shellEnv) ps(args []string, x *shellIO) int {
 	joined := strings.Join(args, " ")
 	format, every := "short", false
 	for _, a := range args {
@@ -996,7 +830,7 @@ func (e *shellEnv) ps(args []string, out io.Writer) {
 			rows = append(rows, p)
 		}
 	}
-	now := e.Now().UTC()
+	now := e.now()
 	startCol := func(t time.Time) string {
 		switch {
 		case now.Sub(t) < 24*time.Hour:
@@ -1012,6 +846,7 @@ func (e *shellEnv) ps(args []string, out io.Writer) {
 		}
 		return u
 	}
+	out := x.out
 	switch format {
 	case "aux":
 		fmt.Fprintln(out, "USER         PID %CPU %MEM    VSZ   RSS TTY      STAT START   TIME COMMAND")
@@ -1031,18 +866,28 @@ func (e *shellEnv) ps(args []string, out io.Writer) {
 			fmt.Fprintf(out, "%7d %-8s %02d:%02d:%02d %s\n", p.pid, p.tty, p.cpuSeconds/3600, p.cpuSeconds/60%60, p.cpuSeconds%60, p.comm)
 		}
 	}
+	return 0
 }
 
-func (e *shellEnv) w(out io.Writer) {
-	now := e.Now().UTC()
-	up := now.Sub(e.boot())
+// upFor is how long the machine has been up, as w and uptime write it.
+func (e *shellEnv) upFor() string {
+	up := e.now().Sub(e.boot())
 	days, hours, mins := int(up.Hours())/24, int(up.Hours())%24, int(up.Minutes())%60
-	uptime := fmt.Sprintf("%d days, ", days)
-	if hours > 0 {
-		uptime += fmt.Sprintf("%2d:%02d", hours, mins)
-	} else {
-		uptime += fmt.Sprintf("%d min", mins)
+	s := ""
+	switch {
+	case days == 1:
+		s = "1 day, "
+	case days > 1:
+		s = fmt.Sprintf("%d days, ", days)
 	}
+	if hours > 0 {
+		return s + fmt.Sprintf("%2d:%02d", hours, mins)
+	}
+	return s + fmt.Sprintf("%d min", mins)
+}
+
+// uptimeLine is w's and uptime's first line.
+func (e *shellEnv) uptimeLine() string {
 	users := 0
 	if e.PTY {
 		users = 1
@@ -1052,8 +897,12 @@ func (e *shellEnv) w(out io.Writer) {
 		plural = ""
 	}
 	load := e.loadAvg()
-	fmt.Fprintf(out, " %s up %s,  %d user%s,  load average: %.2f, %.2f, %.2f\n", now.Format("15:04:05"), uptime, users, plural, load[0], load[1], load[2])
-	fmt.Fprintln(out, "USER     TTY      FROM             LOGIN@   IDLE   JCPU   PCPU WHAT")
+	return fmt.Sprintf(" %s up %s,  %d user%s,  load average: %.2f, %.2f, %.2f\n", e.now().Format("15:04:05"), e.upFor(), users, plural, load[0], load[1], load[2])
+}
+
+func (e *shellEnv) w(_ []string, x *shellIO) int {
+	fmt.Fprint(x.out, e.uptimeLine())
+	fmt.Fprintln(x.out, "USER     TTY      FROM             LOGIN@   IDLE   JCPU   PCPU WHAT")
 	if e.PTY {
 		from := e.RemoteIP
 		if len(from) > 16 {
@@ -1063,22 +912,83 @@ func (e *shellEnv) w(out io.Writer) {
 		if len(user) > 8 {
 			user = user[:8]
 		}
-		fmt.Fprintf(out, "%-8s %-8s %-16s %s    0.00s  0.02s  0.00s w\n", user, "pts/0", from, e.started.Format("15:04"))
+		fmt.Fprintf(x.out, "%-8s %-8s %-16s %s    0.00s  0.02s  0.00s w\n", user, "pts/0", from, e.started.Format("15:04"))
 	}
+	return 0
 }
 
-func (e *shellEnv) env(out io.Writer) {
-	fmt.Fprintf(out, "SHELL=/bin/bash\nPWD=%s\nLOGNAME=%s\nHOME=%s\nLANG=en_US.UTF-8\n", e.Cwd, e.User, e.Home)
-	if e.PTY {
-		fmt.Fprintf(out, "TERM=%s\n", e.Term)
+// environ is the session's environment: what sshd, PAM and the login give
+// it, as the session changed it.
+func (e *shellEnv) environ() []string {
+	uid := strconv.Itoa(e.UID)
+	base := []struct{ name, value string }{
+		{"SHELL", "/bin/bash"}, {"PWD", e.Cwd}, {"LOGNAME", e.User}, {"XDG_SESSION_TYPE", "tty"}, {"MOTD_SHOWN", "pam"},
+		{"HOME", e.Home}, {"LANG", "en_US.UTF-8"}, {"SSH_CONNECTION", e.sshConnection()}, {"XDG_SESSION_CLASS", "user"},
 	}
-	fmt.Fprintf(out, "USER=%s\nSHLVL=1\nPATH=%s\n_=/usr/bin/env\n", e.User, shellPath)
+	if e.PTY {
+		base = append(base, struct{ name, value string }{"TERM", e.Term})
+	}
+	if e.interactive() {
+		base = append(base, struct{ name, value string }{"LESSOPEN", "| /usr/bin/lesspipe %s"})
+	}
+	base = append(base, []struct{ name, value string }{
+		{"USER", e.User}, {"SHLVL", "1"}, {"XDG_SESSION_ID", strconv.Itoa(e.sessionID())}, {"XDG_RUNTIME_DIR", "/run/user/" + uid},
+		{"SSH_CLIENT", e.sshClient()}, {"XDG_DATA_DIRS", "/usr/local/share:/usr/share:/var/lib/snapd/desktop"}, {"PATH", shellPath},
+		{"DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/" + uid + "/bus"},
+	}...)
+	if e.PTY {
+		base = append(base, struct{ name, value string }{"SSH_TTY", "/dev/pts/0"})
+	}
+	if e.interactive() {
+		base = append(base, struct{ name, value string }{"LESSCLOSE", "/usr/bin/lesspipe %s %s"})
+	}
+	var out []string
+	seen := map[string]bool{}
+	for _, b := range base {
+		seen[b.name] = true
+		value := b.value
+		if v, ok := e.vars[b.name]; ok {
+			if !v.set {
+				continue
+			}
+			value = v.value
+		}
+		out = append(out, b.name+"="+value)
+	}
+	for _, name := range e.varNames {
+		if v := e.vars[name]; v.set && v.exported && !seen[name] {
+			out = append(out, name+"="+v.value)
+		}
+	}
+	return out
+}
+
+func (e *shellEnv) env(args []string, x *shellIO) int {
+	extra := 0
+	for _, a := range args {
+		if strings.Contains(a, "=") && !strings.HasPrefix(a, "-") {
+			extra++
+			continue
+		}
+		if !strings.HasPrefix(a, "-") {
+			// env NAME=value command: the command, with no more said.
+			return e.runArgv(args[extra:], x)
+		}
+	}
+	for _, kv := range e.environ() {
+		fmt.Fprintln(x.out, kv)
+	}
+	for _, a := range args[:extra] {
+		fmt.Fprintln(x.out, a)
+	}
+	fmt.Fprintln(x.out, "_=/usr/bin/env")
+	return 0
 }
 
 // sudo as root runs the rest of the line through the table; for anyone
-// else it asks for a password, with a PTY or with -S (from the session's
-// input), and refuses each one.
-func (e *shellEnv) sudo(args []string, in *lineReader, out io.Writer, emit func(shellEvent)) (status int, exit bool, file DecoyFile, hasFile bool) {
+// else it asks for a password, with a PTY or with -S (from the pipe or the
+// session's input), and refuses each one.
+func (e *shellEnv) sudo(args []string, x *shellIO) int {
 	list, shell, stdin, nonInteractive := false, false, false, false
 	i := 0
 options:
@@ -1123,74 +1033,81 @@ options:
 	if e.UID == 0 {
 		switch {
 		case list:
-			fmt.Fprintf(out, "User root may run the following commands on %s:\n    (ALL : ALL) ALL\n", e.Host)
-			return 0, false, DecoyFile{}, false
+			fmt.Fprintf(x.out, "User root may run the following commands on %s:\n    (ALL : ALL) ALL\n", e.Host)
+			return 0
 		case len(command) > 0:
-			if command[0] == "exit" || command[0] == "logout" {
-				fmt.Fprintf(out, "sudo: %s: command not found\n", command[0])
-				return 1, false, DecoyFile{}, false
+			if shellBuiltin[command[0]] {
+				fmt.Fprintf(x.err, "sudo: %s: command not found\n", command[0])
+				return 1
 			}
-			return e.run(command, in, out, emit)
+			return e.runArgv(command, x)
 		case shell:
-			return 0, false, DecoyFile{}, false
+			return 0
 		}
-		fmt.Fprint(out, "usage: sudo -h | -K | -k | -V\nusage: sudo -v [-ABkNnS] [-g group] [-h host] [-p prompt] [-u user]\n"+
+		fmt.Fprint(x.err, "usage: sudo -h | -K | -k | -V\nusage: sudo -v [-ABkNnS] [-g group] [-h host] [-p prompt] [-u user]\n"+
 			"usage: sudo -l [-ABkNnS] [-g group] [-h host] [-p prompt] [-U user]\n            [-u user] [command [arg ...]]\n"+
 			"usage: sudo [-ABbEHkNnPS] [-C num] [-D directory] [-g group] [-h host] [-p\n            prompt] [-R directory] [-T timeout] [-u user] [VAR=value] [-i | -s]\n            [command [arg ...]]\n"+
 			"usage: sudo -e [-ABkNnS] [-C num] [-D directory] [-g group] [-h host] [-p\n            prompt] [-R directory] [-T timeout] [-u user] file ...\n")
-		return 1, false, DecoyFile{}, false
+		return 1
 	}
+	prompt := "[sudo] password for " + e.User + ": "
 	switch {
 	case nonInteractive:
-		fmt.Fprint(out, "sudo: a password is required\n")
-		return 1, false, DecoyFile{}, false
+		fmt.Fprint(x.err, "sudo: a password is required\n")
+		return 1
 	case stdin:
-		return e.askPasswords(in, out, emit, "[sudo] password for "+e.User+": "), false, DecoyFile{}, false
+		return e.askSudo(x.lines(), x, prompt, stdin && x.piped)
 	}
 	if !e.PTY {
-		fmt.Fprint(out, "sudo: a terminal is required to read the password; either use the -S option to read from standard input or configure an askpass helper\nsudo: a password is required\n")
-		return 1, false, DecoyFile{}, false
+		fmt.Fprint(x.err, "sudo: a terminal is required to read the password; either use the -S option to read from standard input or configure an askpass helper\nsudo: a password is required\n")
+		return 1
 	}
-	return e.askPasswords(in, out, emit, "[sudo] password for "+e.User+": "), false, DecoyFile{}, false
+	return e.askSudo(x.in, x, prompt, false)
 }
 
-// askPasswords asks for sudo's password up to three times and refuses
-// each, as pam_unix does after a pause. The lines read are passwords,
-// reported as sudo_password and never as commands; with a PTY they are not
-// echoed. Ctrl-C or the input's end stops it.
-func (e *shellEnv) askPasswords(in *lineReader, out io.Writer, emit func(shellEvent), prompt string) int {
+// askSudo asks for sudo's password up to three times and refuses each, as
+// pam_unix does after a pause. The lines read are passwords, reported as
+// sudo_password and never as commands; with a PTY they are not echoed.
+// Ctrl-C or the input's end stops it. The prompts go to standard error,
+// or with a PTY to the terminal.
+func (e *shellEnv) askSudo(in shellLineSource, x *shellIO, prompt string, piped bool) int {
+	w := x.err
 	for try := 0; try < shellMaxSudoTries; try++ {
-		fmt.Fprint(out, prompt)
+		fmt.Fprint(w, prompt)
 		pw, err := in.ReadLine("", true)
 		if errors.Is(err, errShellInterrupt) {
 			return 1
 		}
 		if err != nil {
-			if e.PTY {
-				fmt.Fprint(out, "\n")
+			if e.PTY && !piped {
+				fmt.Fprint(w, "\n")
 			}
-			fmt.Fprint(out, "sudo: no password was provided\n")
+			fmt.Fprint(w, "sudo: no password was provided\n")
 			switch try {
 			case 0:
-				fmt.Fprint(out, "sudo: a password is required\n")
+				fmt.Fprint(w, "sudo: a password is required\n")
 			case 1:
-				fmt.Fprint(out, "sudo: 1 incorrect password attempt\n")
+				fmt.Fprint(w, "sudo: 1 incorrect password attempt\n")
 			default:
-				fmt.Fprintf(out, "sudo: %d incorrect password attempts\n", try)
+				fmt.Fprintf(w, "sudo: %d incorrect password attempts\n", try)
 			}
 			return 1
 		}
-		emit(shellEvent{Event: "sudo_password", Detail: map[string]interface{}{
-			"password": truncateUTF8(pw, shellMaxPassword),
-			"command":  e.command,
-		}})
-		if shellSudoDelay > 0 {
-			time.Sleep(shellSudoDelay)
-		}
+		e.reportPassword(x, pw)
+		shellWait(shellSudoDelay)
 		if try < shellMaxSudoTries-1 {
-			fmt.Fprint(out, "Sorry, try again.\n")
+			fmt.Fprint(w, "Sorry, try again.\n")
 		}
 	}
-	fmt.Fprintf(out, "sudo: %d incorrect password attempts\n", shellMaxSudoTries)
+	fmt.Fprintf(w, "sudo: %d incorrect password attempts\n", shellMaxSudoTries)
 	return 1
+}
+
+// reportPassword reports a password typed or piped to sudo, su, passwd or
+// chpasswd.
+func (e *shellEnv) reportPassword(x *shellIO, pw string) {
+	x.emit(shellEvent{Event: "sudo_password", Detail: map[string]interface{}{
+		"password": truncateUTF8(pw, shellMaxPassword),
+		"command":  e.command,
+	}})
 }

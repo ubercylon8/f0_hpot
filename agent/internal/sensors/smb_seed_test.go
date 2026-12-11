@@ -174,8 +174,8 @@ func TestSMBSeedFallsBackToMemory(t *testing.T) {
 	logs := captureLogSafe(t)
 	// A name of its own per run: the fallback is logged once a process.
 	name := fmt.Sprintf("smb-%d.seed", time.Now().UnixNano()%1e9)
-	a := smbLoadSeed(failingStore{}, name)
-	b := smbLoadSeed(failingStore{}, name)
+	a := loadSeed("smb", failingStore{}, name)
+	b := loadSeed("smb", failingStore{}, name)
 	if a != b || a == ([smbSeedSize]byte{}) {
 		t.Errorf("% x then % x", a, b)
 	}
@@ -191,7 +191,7 @@ func TestSMBStoredSeedOfAnotherSizeIsReplaced(t *testing.T) {
 		if err := ks.Replace(name, stored); err != nil {
 			t.Fatal(err)
 		}
-		seed := smbLoadSeed(ks, name)
+		seed := loadSeed("smb", ks, name)
 		raw, _, _ := ks.LoadOrCreate(name, nil)
 		if !bytes.Equal(raw, seed[:]) || len(raw) != smbSeedSize {
 			t.Errorf("stored % x: seed % x, now % x", stored, seed, raw)

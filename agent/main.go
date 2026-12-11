@@ -310,17 +310,20 @@ func openSpool() *spool.Spool {
 // a restart. If that fails they keep the in-memory default: the sensors
 // still run, with keys that change when the process does. It also sets the
 // decoy epoch, stored in the same directory: the time this agent was first
-// set up, or this process's start when there is no directory.
+// set up, or this process's start when there is no directory; and the decoy
+// seed, from which the files' default times are derived.
 func openKeys() {
 	dir, err := config.KeysDir()
 	if err != nil {
 		log.Printf("keys: cannot use the state directory (%v); host keys and certificates last until this process exits", err)
 		sensors.SetDecoyEpoch(sensors.LoadDecoyEpoch(nil, processStart))
+		sensors.SetDecoySeed(sensors.LoadDecoySeed(nil))
 		return
 	}
 	ks := keystore.Open(dir)
 	sensors.SetKeyStore(ks)
 	sensors.SetDecoyEpoch(sensors.LoadDecoyEpoch(ks, processStart))
+	sensors.SetDecoySeed(sensors.LoadDecoySeed(ks))
 }
 
 // releaseArtifactName is the manifest key for this platform's binary. It

@@ -5,6 +5,7 @@ package sensors
 
 import (
 	"bytes"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
@@ -179,7 +180,13 @@ func TestAMissingModifiedTimeIsStableAndNotNow(t *testing.T) {
 	base := time.Date(2025, 6, 1, 0, 0, 0, 0, time.UTC)
 	first := parse("agent-a", textEntry("a.txt", "x"), textEntry("b.txt", "x"))
 	again := parse("agent-a", textEntry("a.txt", "x"), textEntry("b.txt", "x"))
-	other := parse("agent-b", textEntry("a.txt", "x"))
+	// The agent id plays no part: the seed does.
+	if same := parse("agent-b", textEntry("a.txt", "x")); !same[0].Modified.Equal(first[0].Modified) {
+		t.Errorf("two agent ids give a.txt %v and %v", first[0].Modified, same[0].Modified)
+	}
+	SetDecoySeed(sha256.Sum256([]byte("another agent")))
+	other := parse("agent-a", textEntry("a.txt", "x"))
+	SetDecoySeed([32]byte{})
 	for i := range first {
 		if !first[i].Modified.Equal(again[i].Modified) {
 			t.Errorf("%s: %v then %v", first[i].Name, first[i].Modified, again[i].Modified)
@@ -210,7 +217,7 @@ func TestAMissingModifiedTimeIsStableAndNotNow(t *testing.T) {
 		t.Errorf("set.txt: %v, want %v", given[0].Modified, want)
 	}
 	for _, f := range []DecoyFile{given[1], given[2], given[3], given[6]} {
-		if want := defaultDecoyModified("agent-a", f.Name); !f.Modified.Equal(want) {
+		if want := defaultDecoyModified(f.Name); !f.Modified.Equal(want) {
 			t.Errorf("%s: %v, want the default %v", f.Name, f.Modified, want)
 		}
 	}
@@ -257,16 +264,19 @@ func TestDefaultDecoyTimesDifferInTimeOfDay(t *testing.T) {
 		seen := map[time.Duration]string{}
 		for i := 0; i < 500; i++ {
 			name := fmt.Sprintf("file%d.txt", i)
-			m := defaultDecoyModified("agent-a", name)
-			if again := defaultDecoyModified("agent-a", name); !again.Equal(m) {
+			m := defaultDecoyModified(name)
+			if again := defaultDecoyModified(name); !again.Equal(m) {
 				t.Fatalf("%s: %v then %v", name, m, again)
 			}
 			back := epoch.Sub(m)
 			if back < 0 || back >= 300*24*time.Hour {
 				t.Fatalf("%s: %v is not in the 300 days up to %v", name, m, epoch)
 			}
-			// The whole days back are the hash's first four bytes, as before.
-			sum := sha256.Sum256([]byte("agent-a\x00" + name))
+			// The whole days back are the first four bytes of the seed's
+			// HMAC of the name.
+			mac := hmac.New(sha256.New, fixedDecoySeed[:])
+			mac.Write([]byte("modified\x00" + name))
+			sum := mac.Sum(nil)
 			if days := time.Duration(binary.BigEndian.Uint32(sum[:4])%300) * 24 * time.Hour; back.Truncate(24*time.Hour) != days {
 				t.Fatalf("%s: %v back, want %v and part of a day", name, back, days)
 			}
@@ -278,7 +288,7 @@ func TestDefaultDecoyTimesDifferInTimeOfDay(t *testing.T) {
 			t.Errorf("epoch %v: 500 files share %d times of day", epoch, len(seen))
 		}
 	}
-	a, b := defaultDecoyModified("agent-a", "a.txt"), defaultDecoyModified("agent-a", "b.txt")
+	a, b := defaultDecoyModified("a.txt"), defaultDecoyModified("b.txt")
 	if a.Sub(a.Truncate(24*time.Hour)) == b.Sub(b.Truncate(24*time.Hour)) {
 		t.Errorf("a.txt and b.txt share the time of day %v", a.Format("15:04:05"))
 	}
@@ -351,5 +361,28 @@ func TestDecoyFSFilesIsACopy(t *testing.T) {
 	fs.Files()[0].Name = "changed"
 	if f, ok := fs.Lookup("a.txt"); !ok || f.Name != "a.txt" {
 		t.Errorf("a caller's change reached the DecoyFS: %+v", fs.Files())
+	}
+}
+
+// The decoy seed is 32 random bytes kept in the key store: the same at the
+// next start, another for another agent; with no store, one for the run.
+func TestLoadDecoySeed(t *testing.T) {
+	logs := captureLog(t)
+	dir := t.TempDir()
+	a := LoadDecoySeed(keystore.Open(dir))
+	if b := LoadDecoySeed(keystore.Open(dir)); a != b || a == ([32]byte{}) {
+		t.Errorf("% x then % x", a, b)
+	}
+	if c := LoadDecoySeed(keystore.Open(t.TempDir())); c == a {
+		t.Error("two stores give one seed")
+	}
+	if logs.Len() != 0 {
+		t.Errorf("a good load logged: %s", logs)
+	}
+	if x, y := LoadDecoySeed(nil), LoadDecoySeed(nil); x == y || x == ([32]byte{}) {
+		t.Errorf("no store: % x and % x", x, y)
+	}
+	if !strings.Contains(logs.String(), "decoy-seed") {
+		t.Errorf("no store was not logged: %s", logs)
 	}
 }

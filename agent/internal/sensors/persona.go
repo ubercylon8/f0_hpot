@@ -1,8 +1,6 @@
 package sensors
 
 import (
-	"crypto/hmac"
-	"crypto/sha256"
 	"log"
 	"strings"
 )
@@ -136,8 +134,9 @@ func truncateBytes(s string, n int) string {
 }
 
 // Resolve never fails: a sensor that cannot name itself is worse than one
-// that names itself plausibly. agent_id and agent_hostname are injected by
-// the agent, not supplied by the operator.
+// that names itself plausibly. agent_hostname is injected by the agent,
+// not supplied by the operator. The GUID is left zero: a sensor that shows
+// one derives it from its own seed (smbSensorSetup).
 func Resolve(cfg map[string]interface{}, kind string) Identity {
 	p, _ := LookupPersona(defaultPersonaID)
 	if want := str(cfg, "persona", ""); want != "" {
@@ -179,9 +178,5 @@ func Resolve(cfg map[string]interface{}, kind string) Identity {
 		// "workgroup.local" would be a tell of its own.
 		id.DNSHostname = dnsName(short)
 	}
-
-	mac := hmac.New(sha256.New, []byte(str(cfg, "agent_id", "unenrolled")))
-	mac.Write([]byte(kind))
-	copy(id.GUID[:], mac.Sum(nil))
 	return id
 }

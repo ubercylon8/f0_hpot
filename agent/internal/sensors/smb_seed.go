@@ -5,37 +5,21 @@ package sensors
 
 import (
 	"crypto/hmac"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
-	"errors"
-	"fmt"
-	"log"
-	"sync"
 	"time"
-
-	"github.com/f0rt1ka/f0-deception-agent/internal/keystore"
 )
 
 // Every per-sensor value an SMB client can see (the server GUID, the
 // volume's serial, size, free space and creation time, the file ids) is
-// derived from 32 random bytes kept in the agent's key store, with
-// HMAC-SHA-256 and a label per value. So the values are stable across
-// restarts, differ between sensors, and none can be computed from another
-// or from anything a client or the source of this repository shows.
+// derived from the sensor's seed (loadSeed: 32 random bytes kept in the
+// agent's key store), with HMAC-SHA-256 and a label per value. So the
+// values are stable across restarts, differ between sensors, and none can
+// be computed from another or from anything a client or the source of this
+// repository shows.
 
-const smbSeedSize = 32
-
-var (
-	// smbFallbackKeys holds the seed of a sensor whose key store cannot
-	// give or keep it, so the sensor runs on one seed for the process.
-	smbFallbackKeys = keystore.Memory()
-	// smbFallbackLogged records the names whose fallback has been logged.
-	smbFallbackLogged sync.Map
-)
-
-// errSMBStore marks a key store failure.
-var errSMBStore = errors.New("key store")
+// smbSeedSize is the size of an SMB sensor's seed (loadSeed).
+const smbSeedSize = seedSize
 
 // smbSensorSetup is what an SMB sensor serves with: its identity, whose
 // GUID comes from the seed kept in ks under smb-<port>.seed, and its
@@ -43,60 +27,9 @@ var errSMBStore = errors.New("key store")
 func smbSensorSetup(cfg map[string]interface{}, ks KeyStore) (Identity, smbConfig) {
 	id := Resolve(cfg, "smb")
 	smb := parseSMBConfig(cfg)
-	smb.seed = smbLoadSeed(ks, sensorKeyName("smb", intVal(cfg, "port", 445), "seed"))
+	smb.seed = loadSeed("smb", ks, sensorKeyName("smb", intVal(cfg, "port", 445), "seed"))
 	id.GUID = smbServerGUID(smb.seed)
 	return id, smb
-}
-
-// smbLoadSeed returns the seed kept in ks under name; the first call makes
-// it. A stored value of another size is replaced by a new seed. When ks
-// cannot give or keep the seed, it is kept in memory for this process
-// instead (the one just made, if one was), and that is logged once.
-func smbLoadSeed(ks KeyStore, name string) [smbSeedSize]byte {
-	if ks != KeyStore(smbFallbackKeys) {
-		seed, made, err := smbSeedFrom(ks, name)
-		if err == nil {
-			return seed
-		}
-		if _, logged := smbFallbackLogged.LoadOrStore(name, true); !logged {
-			log.Printf("[smb] %s: %v; the seed is kept in memory until the agent restarts", name, err)
-		}
-		if made != nil {
-			_, _, _ = smbFallbackKeys.LoadOrCreate(name, func() ([]byte, error) { return made, nil })
-		}
-	}
-	seed, _, err := smbSeedFrom(smbFallbackKeys, name)
-	if err != nil {
-		// A memory store keeps whatever it is given; this is not reached.
-		panic(fmt.Sprintf("[smb] %s: %v", name, err))
-	}
-	return seed
-}
-
-// smbSeedFrom loads the seed under name, making and storing it when there
-// is none or the stored one has another size. A store failure is an
-// errSMBStore, with the seed made for it, if any.
-func smbSeedFrom(ks KeyStore, name string) (seed [smbSeedSize]byte, made []byte, err error) {
-	fresh := func() ([]byte, error) {
-		made = make([]byte, smbSeedSize)
-		_, err := rand.Read(made)
-		return made, err
-	}
-	raw, _, err := ks.LoadOrCreate(name, fresh)
-	if err != nil {
-		return seed, made, fmt.Errorf("%w: %v", errSMBStore, err)
-	}
-	if len(raw) != smbSeedSize {
-		if raw, err = fresh(); err != nil {
-			return seed, nil, err
-		}
-		if err := ks.Replace(name, raw); err != nil {
-			return seed, made, fmt.Errorf("%w: it holds no usable seed and cannot be replaced: %v", errSMBStore, err)
-		}
-		log.Printf("[smb] %s held no usable seed; it now holds a new one", name)
-	}
-	copy(seed[:], raw)
-	return seed, nil, nil
 }
 
 // smbDerive is the seed's value for label.

@@ -4,6 +4,7 @@
 package sensors
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"math"
 	"strings"
@@ -19,9 +20,52 @@ import (
 
 // shellMachine is the persona's hardware.
 type shellMachine struct {
-	cpus  int
-	memKB int // MemTotal, KiB
+	cpus     int
+	memKB    int // MemTotal, KiB
+	platform shellPlatform
+	cpu      shellCPU
+	diskGiB  int    // the root file system's disk
+	mac      string // the network card's
 }
+
+// shellPlatform is a kind of virtual server: its disk, its network card,
+// how it gets its address and how its disk is laid out.
+type shellPlatform struct {
+	name         string // "kvm", "aws", "vmware"
+	disk, part   string // the disk, and its partitions' prefix
+	nic, altname string
+	macPrefix    string
+	mtu          int
+	dhcp, lvm    bool
+	addressBits  string
+	cpus         []shellCPU
+}
+
+// shellCPU is a processor as /proc/cpuinfo shows it.
+type shellCPU struct {
+	vendor, model        string
+	family, number, step int
+	mhz                  string
+	cache                string
+	threads              int // per core
+	address              string
+}
+
+var (
+	shellIntelKVM  = shellCPU{"GenuineIntel", "Intel Xeon Processor (Cascadelake)", 6, 85, 6, "2992.968", "16384 KB", 1, "40 bits physical, 48 bits virtual"}
+	shellAMDKVM    = shellCPU{"AuthenticAMD", "AMD EPYC-Rome Processor", 23, 49, 0, "2994.374", "512 KB", 1, "40 bits physical, 48 bits virtual"}
+	shellIntelAWS  = shellCPU{"GenuineIntel", "Intel(R) Xeon(R) Platinum 8259CL CPU @ 2.50GHz", 6, 85, 7, "2499.998", "36608 KB", 2, "46 bits physical, 48 bits virtual"}
+	shellAMDAWS    = shellCPU{"AuthenticAMD", "AMD EPYC 7R13 Processor", 25, 1, 1, "2649.998", "512 KB", 2, "48 bits physical, 48 bits virtual"}
+	shellIntelVMW  = shellCPU{"GenuineIntel", "Intel(R) Xeon(R) Gold 6248R CPU @ 3.00GHz", 6, 85, 7, "2999.999", "36608 KB", 1, "45 bits physical, 48 bits virtual"}
+	shellPlatforms = []shellPlatform{
+		{name: "kvm", disk: "vda", part: "vda", nic: "ens3", altname: "enp0s3", macPrefix: "52:54:00", mtu: 1500, dhcp: true, cpus: []shellCPU{shellIntelKVM, shellAMDKVM}},
+		{name: "kvm", disk: "vda", part: "vda", nic: "ens3", altname: "enp0s3", macPrefix: "52:54:00", mtu: 1500, dhcp: true, cpus: []shellCPU{shellIntelKVM, shellAMDKVM}},
+		{name: "kvm", disk: "vda", part: "vda", nic: "ens3", altname: "enp0s3", macPrefix: "52:54:00", mtu: 1500, dhcp: true, cpus: []shellCPU{shellIntelKVM, shellAMDKVM}},
+		{name: "aws", disk: "nvme0n1", part: "nvme0n1p", nic: "ens5", altname: "enp0s5", macPrefix: "02", mtu: 9001, dhcp: true, cpus: []shellCPU{shellIntelAWS, shellAMDAWS}},
+		{name: "aws", disk: "nvme0n1", part: "nvme0n1p", nic: "ens5", altname: "enp0s5", macPrefix: "02", mtu: 9001, dhcp: true, cpus: []shellCPU{shellIntelAWS, shellAMDAWS}},
+		{name: "vmware", disk: "sda", part: "sda", nic: "ens160", altname: "enp3s0", macPrefix: "00:50:56", mtu: 1500, lvm: true, cpus: []shellCPU{shellIntelVMW}},
+	}
+)
 
 // machine is the seed's hardware: a small virtual server.
 func (e *shellEnv) machine() shellMachine {
@@ -29,7 +73,272 @@ func (e *shellEnv) machine() shellMachine {
 	gib := cpus * []int{1, 2, 2, 4}[e.seedN("memory-per-cpu", 4)]
 	// What the kernel reserves for itself leaves 95 to 97 per cent.
 	kb := gib << 20 * (950 + e.seedN("memory-reserved", 25)) / 1000
-	return shellMachine{cpus: cpus, memKB: kb &^ 3}
+	pf := shellPlatforms[e.seedN("platform", len(shellPlatforms))]
+	cpu := pf.cpus[e.seedN("cpu-model", len(pf.cpus))]
+	if cpu.threads == 2 && cpus == 1 {
+		cpu.threads = 1
+	}
+	mac := pf.macPrefix
+	for len(mac) < len("00:00:00:00:00:00") {
+		b := e.seedN(fmt.Sprintf("mac/%d", len(mac)), 256)
+		if pf.name == "vmware" && len(mac) == len("00:50:56") {
+			b &= 0x3f
+		}
+		mac += fmt.Sprintf(":%02x", b)
+	}
+	return shellMachine{cpus: cpus, memKB: kb &^ 3, platform: pf, cpu: cpu,
+		diskGiB: []int{10, 20, 25, 30, 40, 50, 80, 100}[e.seedN("disk", 8)], mac: mac}
+}
+
+// hostAddr is the host's own address: a private one, on the admin
+// network the earlier logins came from (shellLastFrom).
+func (e *shellEnv) hostAddr() string {
+	return fmt.Sprintf("10.%d.%d.%d", e.seedN("admin-net-a", 256), e.seedN("admin-net-b", 256), 2+e.seedN("host-addr", 250))
+}
+
+// shellOSRelease is /etc/os-release, base-files 13ubuntu10.1's.
+const shellOSRelease = `PRETTY_NAME="Ubuntu 24.04.1 LTS"
+NAME="Ubuntu"
+VERSION_ID="24.04"
+VERSION="24.04.1 LTS (Noble Numbat)"
+VERSION_CODENAME=noble
+ID=ubuntu
+ID_LIKE=debian
+HOME_URL="https://www.ubuntu.com/"
+SUPPORT_URL="https://help.ubuntu.com/"
+BUG_REPORT_URL="https://bugs.launchpad.net/ubuntu/"
+PRIVACY_POLICY_URL="https://www.ubuntu.com/legal/terms-and-policies/privacy-policy"
+UBUNTU_CODENAME=noble
+LOGO=ubuntu-logo
+`
+
+// shellEtcFiles are the files of /etc the shell has.
+var shellEtcFiles = []string{"hostname", "hosts", "issue", "lsb-release", "os-release", "passwd", "shadow"}
+
+// shellVarDirs are the entries of /var.
+var shellVarDirs = []struct {
+	name, mode, group string
+	booted            bool
+}{
+	{"backups", "drwxr-xr-x", "root", false}, {"cache", "drwxr-xr-x", "root", false}, {"crash", "drwxrwxrwt", "root", true},
+	{"lib", "drwxr-xr-x", "root", false}, {"local", "drwxrwsr-x", "staff", false}, {"lock", "", "root", false},
+	{"log", "drwxrwxr-x", "syslog", true}, {"mail", "drwxrwsr-x", "mail", false}, {"opt", "drwxr-xr-x", "root", false},
+	{"run", "", "root", false}, {"spool", "drwxr-xr-x", "root", false}, {"tmp", "drwxrwxrwt", "root", true},
+}
+
+// shellTmpHidden are the directories systemd-tmpfiles makes in /tmp.
+var shellTmpHidden = []string{".ICE-unix", ".X11-unix", ".XIM-unix", ".font-unix"}
+
+// shellPrivateTmp are the services that run with a private /tmp.
+var shellPrivateTmp = map[string]string{
+	"ModemManager": "ModemManager", "polkitd": "polkit", "systemd-logind": "systemd-logind",
+	"systemd-resolve": "systemd-resolved", "systemd-timesyn": "systemd-timesyncd", "upowerd": "upower",
+}
+
+// tmpDirs are /tmp's directories: snapd's, and one for each service with
+// a private /tmp, named for the boot.
+func (e *shellEnv) tmpDirs() []string {
+	procs, _ := e.hostProcs()
+	bootID := fmt.Sprintf("%08x%08x%08x%08x", e.seedN("boot-id/0/"+e.boot().String(), 1<<30), e.seedN("boot-id/1/"+e.boot().String(), 1<<30),
+		e.seedN("boot-id/2/"+e.boot().String(), 1<<30), e.seedN("boot-id/3/"+e.boot().String(), 1<<30))
+	const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+	var dirs []string
+	for _, p := range procs {
+		if p.comm == "snapd" {
+			dirs = append(dirs, "snap-private-tmp")
+		}
+		unit, ok := shellPrivateTmp[p.comm]
+		if !ok {
+			continue
+		}
+		suffix := make([]byte, 6)
+		for i := range suffix {
+			suffix[i] = letters[e.seedN(fmt.Sprintf("tmp/%s/%d/%s", unit, i, e.boot()), len(letters))]
+		}
+		dirs = append(dirs, "systemd-private-"+bootID+"-"+unit+".service-"+string(suffix))
+	}
+	return dirs
+}
+
+// shellProcNames are /proc's entries that are not processes; "/" ends a
+// directory's.
+var shellProcNames = []string{"acpi/", "buddyinfo", "bus/", "cgroups", "cmdline", "consoles", "cpuinfo", "crypto",
+	"devices", "diskstats", "dma", "driver/", "execdomains", "fb", "filesystems", "fs/", "interrupts", "iomem",
+	"ioports", "irq/", "kallsyms", "kcore", "key-users", "keys", "kmsg", "kpagecgroup", "kpagecount", "kpageflags",
+	"loadavg", "locks", "mdstat", "meminfo", "misc", "modules", "mounts", "mtrr", "net", "pagetypeinfo", "partitions",
+	"pressure/", "schedstat", "scsi/", "self", "slabinfo", "softirqs", "stat", "swaps", "sys/", "sysrq-trigger",
+	"sysvipc/", "thread-self", "timer_list", "tty/", "uptime", "version", "vmallocinfo", "vmstat", "zoneinfo"}
+
+// shellCommandDir is where each command the shell answers lives, as which
+// and type find it on the PATH.
+var shellCommandDir = map[string]string{
+	"whoami": "/usr/bin", "id": "/usr/bin", "hostname": "/usr/bin", "uname": "/usr/bin", "ls": "/usr/bin",
+	"cat": "/usr/bin", "ps": "/usr/bin", "w": "/usr/bin", "env": "/usr/bin", "sudo": "/usr/bin", "grep": "/usr/bin",
+	"egrep": "/usr/bin", "fgrep": "/usr/bin", "wc": "/usr/bin", "head": "/usr/bin", "tail": "/usr/bin", "awk": "/usr/bin",
+	"mawk": "/usr/bin", "cut": "/usr/bin", "sort": "/usr/bin", "uniq": "/usr/bin", "tee": "/usr/bin", "wget": "/usr/bin",
+	"curl": "/usr/bin", "nc": "/usr/bin", "ssh": "/usr/bin", "scp": "/usr/bin", "python3": "/usr/bin", "perl": "/usr/bin",
+	"sh": "/usr/bin", "dash": "/usr/bin", "bash": "/usr/bin", "chmod": "/usr/bin", "chown": "/usr/bin", "rm": "/usr/bin",
+	"mkdir": "/usr/bin", "touch": "/usr/bin", "mv": "/usr/bin", "cp": "/usr/bin", "apt": "/usr/bin", "apt-get": "/usr/bin",
+	"dpkg": "/usr/bin", "crontab": "/usr/bin", "who": "/usr/bin", "last": "/usr/bin", "uptime": "/usr/bin", "free": "/usr/bin",
+	"df": "/usr/bin", "nproc": "/usr/bin", "passwd": "/usr/bin", "su": "/usr/bin", "base64": "/usr/bin", "xargs": "/usr/bin",
+	"which": "/usr/bin", "date": "/usr/bin", "sleep": "/usr/bin", "chpasswd": "/usr/sbin", "ip": "/usr/sbin",
+	"kill": "/usr/bin", "true": "/usr/bin", "false": "/usr/bin", "echo": "/usr/bin", "printf": "/usr/bin", "pwd": "/usr/bin",
+	"test": "/usr/bin", "[": "/usr/bin",
+}
+
+// sessionID is the login's number since boot, as logind gives it.
+func (e *shellEnv) sessionID() int {
+	n := 1 + e.seedN("session-id", 3)
+	for k := 0; k < 64; k++ {
+		at, _, _, ok := e.scheduledLogin(k)
+		if !ok || at.Before(e.boot()) {
+			break
+		}
+		n++
+	}
+	return n
+}
+
+// motd is what Ubuntu's update-motd shows at login, as on a server with
+// no landscape-common: the help text, Ubuntu Pro's ESM notice and the
+// updates waiting, how many from the seed and the week.
+func (e *shellEnv) motd() string {
+	var b strings.Builder
+	b.WriteString(" * Documentation:  https://help.ubuntu.com\n * Management:     https://landscape.canonical.com\n * Support:        https://ubuntu.com/pro\n\n")
+	b.WriteString("Expanded Security Maintenance for Applications is not enabled.\n\n")
+	week := int(e.now().Sub(e.installed()) / (7 * 24 * time.Hour))
+	n := e.seedN(fmt.Sprintf("updates/%d", week), 40)
+	security := 0
+	if n > 0 {
+		security = e.seedN(fmt.Sprintf("security/%d", week), n+1)
+	}
+	switch n {
+	case 1:
+		b.WriteString("1 update can be applied immediately.\n")
+	default:
+		fmt.Fprintf(&b, "%d updates can be applied immediately.\n", n)
+	}
+	switch {
+	case security == 1:
+		b.WriteString("1 of these updates is a standard security update.\n")
+	case security > 1:
+		fmt.Fprintf(&b, "%d of these updates are standard security updates.\n", security)
+	}
+	if n > 0 {
+		b.WriteString("To see these additional updates run: apt list --upgradable\n")
+	}
+	b.WriteString("\nEnable ESM Apps to receive additional future security updates.\nSee https://ubuntu.com/esm or run: sudo pro status\n\n")
+	return b.String()
+}
+
+// shellRootDirs are the directories of / that are not links.
+var shellRootDirs = []struct {
+	name, mode string
+	links      int
+	size       int
+	booted     bool // its time is the boot's
+}{
+	{"boot", "drwxr-xr-x", 4, 4096, false},
+	{"dev", "drwxr-xr-x", 19, 4040, true},
+	{"etc", "drwxr-xr-x", 96, 4096, false},
+	{"home", "drwxr-xr-x", 3, 4096, false},
+	{"media", "drwxr-xr-x", 2, 4096, false},
+	{"mnt", "drwxr-xr-x", 2, 4096, false},
+	{"opt", "drwxr-xr-x", 2, 4096, false},
+	{"proc", "dr-xr-xr-x", 95, 0, true},
+	{"root", "drwx------", 5, 4096, false},
+	{"run", "drwxr-xr-x", 28, 880, true},
+	{"srv", "drwxr-xr-x", 2, 4096, false},
+	{"sys", "dr-xr-xr-x", 13, 0, true},
+	{"tmp", "drwxrwxrwt", 12, 4096, true},
+	{"usr", "drwxr-xr-x", 12, 4096, false},
+	{"var", "drwxr-xr-x", 13, 4096, false},
+}
+
+// shellAccount is one line of /etc/passwd.
+type shellAccount struct {
+	name     string
+	uid, gid int
+	gecos    string
+	home     string
+	shell    string
+}
+
+func (e *shellEnv) accounts() []shellAccount {
+	accounts := []shellAccount{
+		{"root", 0, 0, "root", "/root", "/bin/bash"},
+		{"daemon", 1, 1, "daemon", "/usr/sbin", "/usr/sbin/nologin"},
+		{"bin", 2, 2, "bin", "/bin", "/usr/sbin/nologin"},
+		{"sys", 3, 3, "sys", "/dev", "/usr/sbin/nologin"},
+		{"sync", 4, 65534, "sync", "/bin", "/bin/sync"},
+		{"www-data", 33, 33, "www-data", "/var/www", "/usr/sbin/nologin"},
+		{"nobody", 65534, 65534, "nobody", "/nonexistent", "/usr/sbin/nologin"},
+		{"systemd-network", 998, 998, "systemd Network Management", "/", "/usr/sbin/nologin"},
+		{"systemd-resolve", 991, 991, "systemd Resolver", "/", "/usr/sbin/nologin"},
+		{"syslog", 102, 102, "", "/nonexistent", "/usr/sbin/nologin"},
+		{"sshd", 105, 65534, "", "/run/sshd", "/usr/sbin/nologin"},
+	}
+	if e.UID != 0 {
+		accounts = append(accounts, shellAccount{e.User, 1000, 1000, ",,,", e.Home, "/bin/bash"})
+	}
+	return accounts
+}
+
+func groupName(a shellAccount) string {
+	if a.gid == 65534 {
+		return "nogroup"
+	}
+	return a.name
+}
+
+// etcFile is the content of /etc/name.
+func (e *shellEnv) etcFile(name string) ([]byte, bool) {
+	var b strings.Builder
+	switch name {
+	case "hostname":
+		b.WriteString(e.Host + "\n")
+	case "hosts":
+		fmt.Fprintf(&b, "127.0.0.1 localhost\n127.0.1.1 %s\n\n# The following lines are desirable for IPv6 capable hosts\n"+
+			"::1     ip6-localhost ip6-loopback\nfe00::0 ip6-localnet\nff00::0 ip6-mcastprefix\nff02::1 ip6-allnodes\nff02::2 ip6-allrouters\n", e.Host)
+	case "os-release":
+		b.WriteString(shellOSRelease)
+	case "issue":
+		b.WriteString(shellDistro + " \\n \\l\n\n")
+	case "lsb-release":
+		b.WriteString("DISTRIB_ID=Ubuntu\nDISTRIB_RELEASE=24.04\nDISTRIB_CODENAME=noble\nDISTRIB_DESCRIPTION=\"" + shellDistro + "\"\n")
+	case "passwd":
+		for _, a := range e.accounts() {
+			fmt.Fprintf(&b, "%s:x:%d:%d:%s:%s:%s\n", a.name, a.uid, a.gid, a.gecos, a.home, a.shell)
+		}
+	case "shadow":
+		day := int(e.installed().Unix() / 86400)
+		for _, a := range e.accounts() {
+			field := "*"
+			if a.name == "root" {
+				field = e.rootHash()
+			}
+			fmt.Fprintf(&b, "%s:%s:%d:0:99999:7:::\n", a.name, field, day)
+		}
+	default:
+		return nil, false
+	}
+	return []byte(b.String()), true
+}
+
+// rootHash is root's /etc/shadow field: a yescrypt string of this
+// honeypot's own, which no password produces.
+func (e *shellEnv) rootHash() string {
+	const alphabet = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+	var raw []byte
+	for i := 0; len(raw) < 65; i++ {
+		sum := sha256.Sum256(append(append([]byte(nil), e.Seed[:]...), fmt.Sprintf("shadow-%d", i)...))
+		raw = append(raw, sum[:]...)
+	}
+	out := make([]byte, 65)
+	for i := range out {
+		out[i] = alphabet[raw[i]%64]
+	}
+	return "$y$j9T$" + string(out[:22]) + "$" + string(out[22:])
 }
 
 // shellDotFile is a file Ubuntu puts in a new home directory.
@@ -63,35 +372,38 @@ type shellService struct {
 	user, comm, args string
 	vsz, rss         int // KiB
 	stat, tty        string
-	after            int  // seconds after boot it started
-	perDay           int  // CPU seconds it uses a day
-	optional         bool // the seed decides whether it runs
+	after            int    // seconds after boot it started
+	perDay           int    // CPU seconds it uses a day
+	optional         bool   // the seed decides whether it runs
+	platform         string // it runs on this platform only ("": every one)
 }
 
 // shellServices are an Ubuntu 24.04 server's processes in the order they
 // start.
 var shellServices = []shellService{
-	{"root", "systemd-journal", "/usr/lib/systemd/systemd-journald", 50392, 15232, "S<s", "?", 2, 40, false},
-	{"root", "multipathd", "/sbin/multipathd -d -s", 288968, 27008, "SLsl", "?", 3, 60, true},
-	{"root", "systemd-udevd", "/usr/lib/systemd/systemd-udevd", 29408, 7552, "Ss", "?", 3, 15, false},
-	{"systemd-network", "systemd-network", "/usr/lib/systemd/systemd-networkd", 19004, 9472, "Ss", "?", 5, 4, false},
-	{"systemd-resolve", "systemd-resolve", "/usr/lib/systemd/systemd-resolved", 21452, 12928, "Ss", "?", 5, 6, false},
-	{"systemd-timesync", "systemd-timesyn", "/usr/lib/systemd/systemd-timesyncd", 91024, 7808, "Ssl", "?", 5, 3, false},
-	{"root", "cron", "/usr/sbin/cron -f -P", 7200, 2816, "Ss", "?", 7, 6, false},
-	{"messagebus", "dbus-daemon", "@dbus-daemon --system --address=systemd: --nofork --nopidfile --systemd-activation --syslog-only", 9988, 5376, "Ss", "?", 7, 5, false},
-	{"root", "irqbalance", "/usr/sbin/irqbalance", 82792, 3840, "Ssl", "?", 7, 30, true},
-	{"root", "networkd-dispat", "/usr/bin/python3 /usr/bin/networkd-dispatcher --run-startup-triggers", 30168, 19328, "Ss", "?", 7, 1, false},
-	{"polkitd", "polkitd", "/usr/lib/polkit-1/polkitd --no-debug", 308168, 7936, "Ssl", "?", 7, 2, false},
-	{"root", "systemd-logind", "/usr/lib/systemd/systemd-logind", 17996, 8064, "Ss", "?", 7, 2, false},
-	{"root", "udisksd", "/usr/libexec/udisks2/udisksd", 468868, 13184, "Ssl", "?", 7, 3, true},
-	{"syslog", "rsyslogd", "/usr/sbin/rsyslogd -n -iNONE", 222508, 6016, "Ssl", "?", 7, 3, false},
-	{"root", "ModemManager", "/usr/sbin/ModemManager", 392148, 12160, "Ssl", "?", 8, 1, true},
-	{"root", "qemu-ga", "/usr/sbin/qemu-ga", 85228, 3712, "Ssl", "?", 8, 4, true},
-	{"root", "snapd", "/usr/lib/snapd/snapd", 1544736, 31616, "Ssl", "?", 8, 40, true},
-	{"root", "agetty", `/sbin/agetty -o -p -- \u --keep-baud 115200,57600,38400,9600 - vt220`, 6148, 2048, "Ss+", "ttyS0", 9, 0, true},
-	{"root", "agetty", `/sbin/agetty -o -p -- \u --noclear - linux`, 6104, 1920, "Ss+", "tty1", 9, 0, false},
-	{"root", "unattended-upgr", "/usr/bin/python3 /usr/share/unattended-upgrades/unattended-upgrade-shutdown --wait-for-signal", 107016, 22784, "Ssl", "?", 9, 0, false},
-	{"root", "sshd", "sshd: /usr/sbin/sshd -D [listener] 0 of 10-100 startups", 12020, 7936, "Ss", "?", 9, 1, false},
+	{"root", "systemd-journal", "/usr/lib/systemd/systemd-journald", 50392, 15232, "S<s", "?", 2, 40, false, ""},
+	{"root", "multipathd", "/sbin/multipathd -d -s", 288968, 27008, "SLsl", "?", 3, 60, true, ""},
+	{"root", "systemd-udevd", "/usr/lib/systemd/systemd-udevd", 29408, 7552, "Ss", "?", 3, 15, false, ""},
+	{"systemd-network", "systemd-network", "/usr/lib/systemd/systemd-networkd", 19004, 9472, "Ss", "?", 5, 4, false, ""},
+	{"systemd-resolve", "systemd-resolve", "/usr/lib/systemd/systemd-resolved", 21452, 12928, "Ss", "?", 5, 6, false, ""},
+	{"systemd-timesync", "systemd-timesyn", "/usr/lib/systemd/systemd-timesyncd", 91024, 7808, "Ssl", "?", 5, 3, false, ""},
+	{"root", "cron", "/usr/sbin/cron -f -P", 7200, 2816, "Ss", "?", 7, 6, false, ""},
+	{"messagebus", "dbus-daemon", "@dbus-daemon --system --address=systemd: --nofork --nopidfile --systemd-activation --syslog-only", 9988, 5376, "Ss", "?", 7, 5, false, ""},
+	{"root", "irqbalance", "/usr/sbin/irqbalance", 82792, 3840, "Ssl", "?", 7, 30, true, ""},
+	{"root", "networkd-dispat", "/usr/bin/python3 /usr/bin/networkd-dispatcher --run-startup-triggers", 30168, 19328, "Ss", "?", 7, 1, false, ""},
+	{"polkitd", "polkitd", "/usr/lib/polkit-1/polkitd --no-debug", 308168, 7936, "Ssl", "?", 7, 2, false, ""},
+	{"root", "systemd-logind", "/usr/lib/systemd/systemd-logind", 17996, 8064, "Ss", "?", 7, 2, false, ""},
+	{"root", "udisksd", "/usr/libexec/udisks2/udisksd", 468868, 13184, "Ssl", "?", 7, 3, true, ""},
+	{"syslog", "rsyslogd", "/usr/sbin/rsyslogd -n -iNONE", 222508, 6016, "Ssl", "?", 7, 3, false, ""},
+	{"root", "ModemManager", "/usr/sbin/ModemManager", 392148, 12160, "Ssl", "?", 8, 1, true, ""},
+	{"root", "qemu-ga", "/usr/sbin/qemu-ga", 85228, 3712, "Ssl", "?", 8, 4, true, "kvm"},
+	{"root", "VGAuthService", "/usr/bin/VGAuthService", 15908, 9984, "Ss", "?", 8, 1, false, "vmware"},
+	{"root", "vmtoolsd", "/usr/bin/vmtoolsd", 243532, 8832, "Ssl", "?", 8, 30, false, "vmware"},
+	{"root", "snapd", "/usr/lib/snapd/snapd", 1544736, 31616, "Ssl", "?", 8, 40, true, ""},
+	{"root", "agetty", `/sbin/agetty -o -p -- \u --keep-baud 115200,57600,38400,9600 - vt220`, 6148, 2048, "Ss+", "ttyS0", 9, 0, true, ""},
+	{"root", "agetty", `/sbin/agetty -o -p -- \u --noclear - linux`, 6104, 1920, "Ss+", "tty1", 9, 0, false, ""},
+	{"root", "unattended-upgr", "/usr/bin/python3 /usr/share/unattended-upgrades/unattended-upgrade-shutdown --wait-for-signal", 107016, 22784, "Ssl", "?", 9, 0, false, ""},
+	{"root", "sshd", "sshd: /usr/sbin/sshd -D [listener] 0 of 10-100 startups", 12020, 7936, "Ss", "?", 9, 1, false, ""},
 }
 
 // shellKernelThreads are a 6.8 kernel's threads: those before the ones of
@@ -105,14 +417,14 @@ var (
 		"kcompactd0", "ksmd", "khugepaged", "kworker/R-kinte", "kworker/R-kbloc", "kworker/R-blkcg", "irq/9-acpi",
 		"kworker/R-tpm_d", "kworker/R-ata_s", "kworker/R-md", "kworker/R-md_bi", "kworker/R-edac-", "kworker/R-devfr",
 		"watchdogd", "kswapd0", "ecryptfs-kthread", "kworker/R-kthro", "kworker/R-acpi_", "scsi_eh_0", "kworker/R-scsi_",
-		"kworker/R-mld", "kworker/R-ipv6_", "kworker/R-kstrp", "kworker/u5:0", "kworker/R-charg", "jbd2/sda1-8", "kworker/R-ext4-"}
+		"kworker/R-mld", "kworker/R-ipv6_", "kworker/R-kstrp", "kworker/u5:0", "kworker/R-charg", "jbd2/%s", "kworker/R-ext4-"}
 )
 
 // hostProcs are the host's own processes, in pid order, and the pid the
 // host's own activity had reached when the last of them started.
 func (e *shellEnv) hostProcs() ([]shellProc, int) {
 	boot := e.boot()
-	now := e.Now().UTC()
+	now := e.now()
 	m := e.machine()
 	at := func(sec int) time.Time { return boot.Add(time.Duration(sec) * time.Second) }
 	// cpu is the CPU time of a process that uses perDay seconds a day,
@@ -158,12 +470,20 @@ func (e *shellEnv) hostProcs() ([]shellProc, int) {
 		}
 	}
 	for _, name := range shellKernelLate {
+		if strings.Contains(name, "%s") {
+			for _, fs := range e.filesystems() {
+				if fs.journal != "" {
+					procs = append(procs, kernel(next(fs.journal), fmt.Sprintf(name, fs.journal)))
+				}
+			}
+			continue
+		}
 		procs = append(procs, kernel(next(name), name))
 	}
 
 	pid += 150 + e.seedN("services-start", 150)
 	for _, s := range shellServices {
-		if s.optional && e.seedN("runs/"+s.args, 3) == 0 {
+		if s.optional && e.seedN("runs/"+s.args, 3) == 0 || s.platform != "" && s.platform != m.platform.name {
 			continue
 		}
 		start := at(s.after)
@@ -197,7 +517,7 @@ func (e *shellEnv) pidFloor() int {
 	if e.hostMax == 0 {
 		_, e.hostMax = e.hostProcs()
 	}
-	minutes := int(e.Now().Sub(e.boot()) / time.Minute)
+	minutes := int(e.now().Sub(e.boot()) / time.Minute)
 	return e.hostMax + 100 + max(0, minutes)*(1+e.seedN("pids-per-minute", 3))/2
 }
 
@@ -205,7 +525,7 @@ func (e *shellEnv) pidFloor() int {
 // the seed, its movement from the seed and the time, in steps of ten
 // minutes (one), half an hour (five) and an hour (fifteen).
 func (e *shellEnv) loadAvg() [3]float64 {
-	now := e.Now().Unix()
+	now := e.now().Unix()
 	base := float64(e.seedN("load-base", 100)) / 1000
 	r := func(label string, step int64) float64 {
 		return float64(e.seedN(fmt.Sprintf("load/%s/%d", label, now/step), 1000)) / 1000

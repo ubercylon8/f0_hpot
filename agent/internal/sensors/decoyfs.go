@@ -4,6 +4,7 @@
 package sensors
 
 import (
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
@@ -62,6 +63,32 @@ func currentDecoyEpoch() time.Time {
 	return decoyEpoch
 }
 
+// fixedDecoySeed is the decoy seed until SetDecoySeed sets one. main sets
+// each agent's own, so the fixed one is for tests.
+var fixedDecoySeed = sha256.Sum256([]byte("decoy files: the fixed seed of tests"))
+
+var decoySeed = fixedDecoySeed
+
+// SetDecoySeed sets the seed the default file times are derived from. A
+// fixed seed would date the files alike on every deployment, and the agent
+// id is shown in the console, logs and API, so main sets the random seed
+// kept in the key store (LoadDecoySeed). Call it before StartAll; the zero
+// seed restores the fixed one.
+func SetDecoySeed(seed [32]byte) {
+	if seed == ([32]byte{}) {
+		seed = fixedDecoySeed
+	}
+	decoyEpochMu.Lock()
+	defer decoyEpochMu.Unlock()
+	decoySeed = seed
+}
+
+func currentDecoySeed() [32]byte {
+	decoyEpochMu.Lock()
+	defer decoyEpochMu.Unlock()
+	return decoySeed
+}
+
 // A DecoyFile is one file as an intruder sees it. Its size is len(Data).
 type DecoyFile struct {
 	Name       string
@@ -87,7 +114,6 @@ type DecoyFS struct {
 func ParseDecoyFiles(cfg map[string]interface{}) *DecoyFS {
 	fs := &DecoyFS{byName: map[string]int{}}
 	entries, _ := cfg["files"].([]interface{})
-	agentID, _ := cfg["agent_id"].(string)
 	for i, entry := range entries {
 		if i == maxDecoyFiles {
 			// One line for the lot: the list can be as long as the
@@ -96,7 +122,7 @@ func ParseDecoyFiles(cfg map[string]interface{}) *DecoyFS {
 				i+1, maxDecoyFiles, len(entries)-i-1)
 			break
 		}
-		file, err := parseDecoyFile(entry, agentID)
+		file, err := parseDecoyFile(entry)
 		if err == nil {
 			if _, dup := fs.byName[asciiLower(file.Name)]; dup {
 				err = fmt.Errorf("the name %q is taken, ignoring case", file.Name)
@@ -112,7 +138,7 @@ func ParseDecoyFiles(cfg map[string]interface{}) *DecoyFS {
 	return fs
 }
 
-func parseDecoyFile(entry interface{}, agentID string) (DecoyFile, error) {
+func parseDecoyFile(entry interface{}) (DecoyFile, error) {
 	m, ok := entry.(map[string]interface{})
 	if !ok {
 		return DecoyFile{}, fmt.Errorf("not an object")
@@ -161,7 +187,7 @@ func parseDecoyFile(entry interface{}, agentID string) (DecoyFile, error) {
 		}
 	}
 	if file.Modified.IsZero() {
-		file.Modified = defaultDecoyModified(agentID, name)
+		file.Modified = defaultDecoyModified(name)
 	}
 	return file, nil
 }
@@ -173,13 +199,16 @@ func decoyYear(t time.Time) bool {
 }
 
 // defaultDecoyModified is a time in the 300 days up to the decoy epoch,
-// never after it, chosen by the agent and the name: a whole number of days
-// back (fewer than 300, the hash's first four bytes) and a number of
-// seconds less than a day further (the next four), so files do not share a
-// time of day. It is stable across restarts, differs between files and
-// between agents, and is never the current time.
-func defaultDecoyModified(agentID, name string) time.Time {
-	sum := sha256.Sum256([]byte(agentID + "\x00" + name))
+// never after it, chosen by the decoy seed and the name: a whole number of
+// days back (fewer than 300, the first four bytes of the seed's HMAC of the
+// name) and a number of seconds less than a day further (the next four),
+// so files do not share a time of day. It is stable across restarts,
+// differs between files and between agents, and is never the current time.
+func defaultDecoyModified(name string) time.Time {
+	seed := currentDecoySeed()
+	mac := hmac.New(sha256.New, seed[:])
+	mac.Write([]byte("modified\x00" + name))
+	sum := mac.Sum(nil)
 	days := binary.BigEndian.Uint32(sum[0:4]) % 300
 	secs := binary.BigEndian.Uint32(sum[4:8]) % 86400
 	return currentDecoyEpoch().AddDate(0, 0, -int(days)).Add(-time.Duration(secs) * time.Second)

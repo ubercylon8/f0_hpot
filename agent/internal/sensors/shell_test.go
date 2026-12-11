@@ -51,6 +51,7 @@ func testShellEnv(t testing.TB, user string) *shellEnv {
 	env.FS = testShellFS(t)
 	env.Seed = sha256.Sum256([]byte("agent-1ssh"))
 	env.RemoteIP = "192.0.2.7"
+	env.RemotePort, env.LocalPort = 51234, 22
 	env.Now = func() time.Time { return testShellNow }
 	env.Session = "0a1b2c3d"
 	return env
@@ -134,16 +135,18 @@ func TestShellCommands(t *testing.T) {
 		{"alice", "ls -la", has("drwxr-x--- 2 alice alice 4096 ", " .\n", "drwxr-xr-x 3 root  root  4096 ", " ..\n", " .bashrc\n"), 0},
 		{"alice", "ls /", exact("bin\nboot\ndev\netc\nhome\nlib\nlib64\nmedia\nmnt\nopt\nproc\nroot\nrun\nsbin\nsrv\nsys\ntmp\nusr\nvar\n"), 0},
 		{"alice", "ls -l /", has("lrwxrwxrwx  1 root root    7 ", " bin -> usr/bin\n", " etc\n"), 0},
-		{"alice", "ls /etc", exact("hostname\nhosts\nos-release\npasswd\nshadow\n"), 0},
+		{"alice", "ls /etc", exact("hostname\nhosts\nissue\nlsb-release\nos-release\npasswd\nshadow\n"), 0},
 		{"alice", "ls /home", exact("alice\n"), 0},
 		{"root", "ls /home", exact(""), 0},
 		{"root", "ls", exact("notes.txt\nreport.docx\n"), 0},
-		{"alice", "ls /tmp", exact(""), 0},
+		{"alice", "ls /tmp", matches(`^snap-private-tmp\n(systemd-private-[0-9a-f]{32}-[a-z-]+\.service-[0-9A-Za-z]{6}\n){3,}$`), 0},
 		{"alice", "ls /root", exact("ls: cannot open directory '/root': Permission denied\n"), 2},
 		{"alice", "ls /nope", exact("ls: cannot access '/nope': No such file or directory\n"), 2},
 		{"alice", "ls /etc/hostname notes.txt", exact("/etc/hostname\nnotes.txt\n"), 0},
-		{"alice", "ls /etc /tmp", exact("/etc:\nhostname\nhosts\nos-release\npasswd\nshadow\n\n/tmp:\n"), 0},
-		{"alice", "ls *", exact("ls: cannot access '*': No such file or directory\n"), 2},
+		{"alice", "ls /etc /home", exact("/etc:\nhostname\nhosts\nissue\nlsb-release\nos-release\npasswd\nshadow\n\n/home:\nalice\n"), 0},
+		{"alice", "ls *", exact("notes.txt\nreport.docx\n"), 0},
+		{"alice", "ls '*'", exact("ls: cannot access '*': No such file or directory\n"), 2},
+		{"alice", "cat *.txt", exact("secret notes\n"), 0},
 		{"alice", "cat notes.txt", exact("secret notes\n"), 0},
 		{"alice", "cat ~/notes.txt", exact("secret notes\n"), 0},
 		{"alice", "cat /home/alice/notes.txt", exact("secret notes\n"), 0},
@@ -154,7 +157,7 @@ func TestShellCommands(t *testing.T) {
 		{"alice", "cat", exact(""), 0},
 		{"alice", "cat /etc", exact("cat: /etc: Is a directory\n"), 1},
 		{"alice", "cat /etc/hostname", exact("fs01\n"), 0},
-		{"alice", "cat /etc/os-release", exact("PRETTY_NAME=\"Ubuntu 24.04.1 LTS\"\nNAME=\"Ubuntu\"\nVERSION_ID=\"24.04\"\nVERSION=\"24.04.1 LTS (Noble Numbat)\"\nID=ubuntu\nID_LIKE=debian\n"), 0},
+		{"alice", "cat /etc/os-release", has("PRETTY_NAME=\"Ubuntu 24.04.1 LTS\"\nNAME=\"Ubuntu\"\nVERSION_ID=\"24.04\"\nVERSION=\"24.04.1 LTS (Noble Numbat)\"\nVERSION_CODENAME=noble\nID=ubuntu\nID_LIKE=debian\n"), 0},
 		{"alice", "cat /etc/hosts", has("127.0.0.1 localhost\n", "127.0.1.1 fs01\n"), 0},
 		{"alice", "cat /etc/passwd", has("root:x:0:0:root:/root:/bin/bash\n", "www-data:x:33:", "sshd:x:", "alice:x:1000:1000:"), 0},
 		{"root", "cat /etc/passwd", func(got string) error {
@@ -171,14 +174,15 @@ func TestShellCommands(t *testing.T) {
 		{"alice", "ps aux", has("USER         PID %CPU %MEM    VSZ   RSS TTY      STAT START   TIME COMMAND\n", "/sbin/init", "[kthreadd]", "cron", "sshd: alice [priv]", "ps aux"), 0},
 		{"alice", "ps -ef", has("UID          PID    PPID  C STIME TTY          TIME CMD\n", "/usr/sbin/rsyslogd"), 0},
 		{"alice", "w", matches(`^ 07:08:09 up \d+ days?, +\d+:\d\d,  0 users,  load average: \d\.\d\d, \d\.\d\d, \d\.\d\d\nUSER     TTY      FROM             LOGIN@   IDLE   JCPU   PCPU WHAT\n$`), 0},
-		{"alice", "env", has("SHELL=/bin/bash\n", "HOME=/home/alice\n", "USER=alice\n", "LOGNAME=alice\n", "PWD=/home/alice\n", "LANG=en_US.UTF-8\n", "SHLVL=1\n", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n", "_=/usr/bin/env\n"), 0},
+		{"alice", "env", has("SHELL=/bin/bash\n", "HOME=/home/alice\n", "USER=alice\n", "LOGNAME=alice\n", "PWD=/home/alice\n", "LANG=en_US.UTF-8\n", "SHLVL=1\n", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin\n", "_=/usr/bin/env\n"), 0},
 		{"alice", "whoami; history", has("alice\n    1  whoami; history\n"), 0},
 		{"alice", "frobnicate --now", exact("bash: line 1: frobnicate: command not found\n"), 127},
 		{"alice", "whoami\nfrobnicate", exact("alice\nbash: line 2: frobnicate: command not found\n"), 127},
 		{"alice", "frobnicate; whoami", exact("bash: line 1: frobnicate: command not found\nalice\n"), 0},
 		{"alice", "exit", exact(""), 0},
 		{"alice", "exit; whoami", exact(""), 0},
-		{"alice", "frobnicate; exit", exact("bash: line 1: frobnicate: command not found\n"), 0},
+		{"alice", "frobnicate; exit", exact("bash: line 1: frobnicate: command not found\n"), 127},
+		{"alice", "frobnicate; exit 0", exact("bash: line 1: frobnicate: command not found\n"), 0},
 		{"alice", "logout", exact(""), 0},
 		{"alice", "sudo -l", exact("sudo: a terminal is required to read the password; either use the -S option to read from standard input or configure an askpass helper\nsudo: a password is required\n"), 1},
 		{"root", "sudo -l", exact("User root may run the following commands on fs01:\n    (ALL : ALL) ALL\n"), 0},
@@ -187,7 +191,8 @@ func TestShellCommands(t *testing.T) {
 		{"root", "sudo -u www-data id", exact("uid=0(root) gid=0(root) groups=0(root)\n"), 0},
 		{"root", "sudo -C", has("usage: sudo -h | -K | -k | -V\n"), 1}, // an option missing its value
 		{"root", "sudo -i", exact(""), 0},
-		{"alice", "whoami > /tmp/x", exact(""), 0},
+		{"alice", "whoami > /tmp/x", exact("bash: line 1: /tmp/x: Read-only file system\n"), 1},
+		{"alice", "whoami > /dev/null", exact(""), 0},
 		{"alice", "ls -l notes.txt | grep x", matches(`notes\.txt\n$`), 0},
 	}
 	for _, c := range cases {
@@ -247,11 +252,9 @@ func TestShellReportsEachCommand(t *testing.T) {
 // moves with the clock; the uptime grows with it.
 func TestShellLastLoginAndUptimeHoldStill(t *testing.T) {
 	logins := newShellLogins()
-	since := testShellNow.Add(-time.Hour)
 	banner := func(at time.Time, from string) (string, string) {
 		env := testShellEnv(t, "alice")
 		env.PTY = true
-		env.Since = since
 		env.Now = func() time.Time { return at }
 		env.RemoteIP = from
 		env.LastLogin, env.LastFrom = logins.swap(env.User, at, shellLastFrom(env.Seed, from))
@@ -279,7 +282,7 @@ func TestShellLastLoginAndUptimeHoldStill(t *testing.T) {
 		t.Errorf("uptime %q then %q three hours later", up1, up3)
 	}
 	// Without a login record (a sensor's first login) the time shown
-	// comes from when the sensor started, not from the clock.
+	// comes from the decoy epoch and the seed, not from the clock.
 	logins = newShellLogins()
 	b, _ := banner(testShellNow.Add(time.Minute), "192.0.2.7")
 	logins = newShellLogins()
@@ -297,8 +300,8 @@ func TestShellWithAPTY(t *testing.T) {
 	var events []shellEvent
 	status := runShellIO(env, "", strings.NewReader("whoami\rcd /etc\rcd ~/\rcd /\r\x04"), &out, func(e shellEvent) { events = append(events, e) })
 	got := out.String()
-	wantStart := "Welcome to Ubuntu 24.04.1 LTS (GNU/Linux 6.8.0-45-generic x86_64)\r\n\r\nLast login: "
-	if !strings.HasPrefix(got, wantStart) {
+	wantStart := "Welcome to Ubuntu 24.04.1 LTS (GNU/Linux 6.8.0-45-generic x86_64)\r\n\r\n * Documentation:  "
+	if !strings.HasPrefix(got, wantStart) || !strings.Contains(got, "\r\n\r\nLast login: ") {
 		t.Fatalf("output starts %q", got[:min(len(got), 120)])
 	}
 	_, rest, _ := strings.Cut(got, "\r\nalice@fs01:~$ ")
@@ -420,7 +423,7 @@ func TestShellWithoutAPTY(t *testing.T) {
 	var out bytes.Buffer
 	status := runShellIO(env, "", strings.NewReader("id\nfrobnicate\nexit\nwhoami\n"), &out, func(shellEvent) {})
 	want := "uid=1000(alice) gid=1000(alice) groups=1000(alice),27(sudo)\n-bash: line 2: frobnicate: command not found\n"
-	if out.String() != want || status != 0 {
+	if out.String() != want || status != 127 {
 		t.Errorf("output %q, status %d", out.String(), status)
 	}
 }
@@ -490,7 +493,7 @@ func TestShellRunsNothingOnTheHost(t *testing.T) {
 	}
 	// The redirect created nothing in the shell's own tree either.
 	out, _, _ = execShell(testShellEnv(t, "alice"), "cat notes.txt > copy.txt; ls; cat copy.txt")
-	if out != "notes.txt\nreport.docx\ncat: copy.txt: No such file or directory\n" {
+	if out != "bash: line 1: copy.txt: Read-only file system\nnotes.txt\nreport.docx\ncat: copy.txt: No such file or directory\n" {
 		t.Errorf("after a redirect: %q", out)
 	}
 }
@@ -569,12 +572,14 @@ func TestSSHExecWithoutAPTYAnswersAndReportsEveryCommand(t *testing.T) { // Revi
 	if err != nil {
 		t.Fatal(err)
 	}
+	var stderr bytes.Buffer
+	session.Stderr = &stderr
 	out, err := session.Output("whoami; ls; cat notes.txt; sudo -l")
-	want := "alice\nnotes.txt\nreport.docx\nsecret notes\n" +
-		"sudo: a terminal is required to read the password; either use the -S option to read from standard input or configure an askpass helper\n" +
+	want := "alice\nnotes.txt\nreport.docx\nsecret notes\n"
+	wantErr := "sudo: a terminal is required to read the password; either use the -S option to read from standard input or configure an askpass helper\n" +
 		"sudo: a password is required\n"
-	if string(out) != want || exitStatus(t, err) != 1 {
-		t.Errorf("output %q, %v", out, err)
+	if string(out) != want || stderr.String() != wantErr || exitStatus(t, err) != 1 {
+		t.Errorf("output %q, errors %q, %v", out, stderr.String(), err)
 	}
 	cmds := commandEvents(triggers, "command")
 	wantCmds := []string{"whoami", "ls", "cat notes.txt", "sudo -l"}
@@ -704,7 +709,7 @@ func TestSSHInteractiveShell(t *testing.T) {
 		t.Fatal(err)
 	}
 	banner := e.expect(t, "alice@fs01:~$ ")
-	if !strings.HasPrefix(banner, "Welcome to Ubuntu 24.04.1 LTS (GNU/Linux 6.8.0-45-generic x86_64)\r\n\r\nLast login: ") {
+	if !strings.HasPrefix(banner, "Welcome to Ubuntu 24.04.1 LTS (GNU/Linux 6.8.0-45-generic x86_64)\r\n\r\n * Documentation:  ") || !strings.Contains(banner, "\r\n\r\nLast login: ") {
 		t.Errorf("banner %q", banner)
 	}
 	send := func(s string) {
@@ -738,7 +743,8 @@ func TestSSHInteractiveShell(t *testing.T) {
 	}
 	send("exit\r")
 	e.expect(t, "exit\r\nlogout\r\n")
-	if err := session.Wait(); err != nil {
+	// exit without a number exits with the last status: Ctrl-C's 130.
+	if err := session.Wait(); exitStatus(t, err) != 130 {
 		t.Errorf("exit status: %v", err)
 	}
 
@@ -887,7 +893,6 @@ func TestShellPIDsRiseBetweenLogins(t *testing.T) {
 	for i := 0; i < 4; i++ {
 		env := testShellEnv(t, "alice")
 		env.PIDs = pids
-		env.Since = testShellNow.Add(-time.Hour) // the sensor's start, as runShell gives it
 		env.Now = func() time.Time { return testShellNow.Add(time.Duration(i) * time.Minute) }
 		out, _, _ := execShell(env, "ps aux; ps aux")
 		first, second := out[:strings.LastIndex(out, "USER ")], out[strings.LastIndex(out, "USER "):]
@@ -1134,7 +1139,7 @@ func TestShellLoadAndProcessesDifferBetweenHoneypots(t *testing.T) {
 		still := func(ps string) (cmds, rows string) {
 			for _, line := range strings.Split(ps, "\n") {
 				f := strings.Fields(line)
-				if len(f) < 11 || f[0] == "alice" || f[0] == "USER" {
+				if len(f) < 11 || f[0] == "alice" || f[0] == "USER" || strings.HasSuffix(line, "[priv]") {
 					continue
 				}
 				cmds += strings.Join(f[10:], " ") + "\n"

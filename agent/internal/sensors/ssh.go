@@ -2,7 +2,6 @@ package sensors
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log"
@@ -51,14 +50,21 @@ func (SSHSensor) Start(ctx context.Context, cfg map[string]interface{}, report R
 	}
 	log.Printf("[ssh] listening on :%d (accepts all credentials)", port)
 	return serveSSH(ctx, ln, sshConfig{
-		TokenID: tokenID,
-		Banner:  banner,
-		Signers: signers,
-		Host:    shellHostName(str(cfg, "hostname", str(cfg, "agent_hostname", ""))),
-		FS:      ParseDecoyFiles(cfg),
-		Seed:    sha256.Sum256([]byte(str(cfg, "agent_id", "") + "ssh")),
-		Since:   time.Now().UTC(),
+		TokenID:   tokenID,
+		Banner:    banner,
+		Signers:   signers,
+		Host:      shellHostName(str(cfg, "hostname", str(cfg, "agent_hostname", ""))),
+		FS:        ParseDecoyFiles(cfg),
+		Seed:      sshSeed(sensorKeys(), port),
+		LocalPort: port,
 	}, report)
+}
+
+// sshSeed is the seed of the SSH sensor on port: 32 random bytes kept in ks
+// under ssh-<port>.seed (loadSeed). The shell derives from it everything
+// that differs between honeypots.
+func sshSeed(ks KeyStore, port int) [32]byte {
+	return loadSeed("ssh", ks, sensorKeyName("ssh", port, "seed"))
 }
 
 // sshConfig is what one SSH sensor serves with.
@@ -72,10 +78,11 @@ type sshConfig struct {
 	Signers []gossh.Signer
 	Host    string   // the shell's host name
 	FS      *DecoyFS // the shell's files
-	// Seed is what makes this honeypot's shell differ from another's.
+	// Seed is what makes this honeypot's shell differ from another's
+	// (sshSeed).
 	Seed [32]byte
-	// Since is when the sensor started (shellEnv.Since).
-	Since time.Time
+	// LocalPort is the port the sensor listens on, as SSH_CLIENT shows it.
+	LocalPort int
 	// Logins is the last login of each user; serveSSH makes one.
 	Logins *shellLogins
 	// PIDs hands out the shell's process ids; serveSSH makes it.
@@ -195,9 +202,6 @@ func serveSSH(ctx context.Context, ln net.Listener, cfg sshConfig, report Report
 	}
 	if cfg.PIDs == nil {
 		cfg.PIDs = newShellPIDs()
-	}
-	if cfg.Since.IsZero() {
-		cfg.Since = time.Now().UTC()
 	}
 
 	server := &glssh.Server{

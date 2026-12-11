@@ -13,6 +13,7 @@ import (
 	"io"
 	"log"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -55,18 +56,19 @@ const (
 	shellKernel  = "6.8.0-45-generic"
 	shellBuild   = "#45-Ubuntu SMP PREEMPT_DYNAMIC Fri Aug 30 12:02:04 UTC 2024"
 	shellArch    = "x86_64"
-	shellPath    = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+	shellPath    = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin"
 	shellDefHost = "ubuntu"
 )
 
 // shellEnv is one session as the shell sees it.
 type shellEnv struct {
 	User, Host, Home, Cwd, Term, RemoteIP string
+	RemotePort, LocalPort                 int  // the connection's, as SSH_CLIENT shows them
 	UID                                   int  // 0 for root, 1000 otherwise
 	PTY                                   bool // the client asked for a terminal
 	Exec                                  bool // an exec request, not a shell
 	FS                                    *DecoyFS
-	Seed                                  [32]byte // sha256(agent_id + "ssh"): what varies between honeypots
+	Seed                                  [32]byte // the sensor's seed (sshSeed): what varies between honeypots
 	Now                                   func() time.Time
 	History                               []string
 
@@ -75,26 +77,52 @@ type shellEnv struct {
 	Session string
 	// Width is the terminal's width in columns: ls lays names out in it.
 	Width int
-	// Since is when the sensor started: the boot time and the first
-	// last-login time are counted back from it, so neither moves with the
-	// clock. Zero: the session's start.
-	Since time.Time
 	// LastLogin and LastFrom are the previous login the banner shows;
-	// zero: one Seed places before Since.
+	// zero: the last of the logins the seed places (lastLogin).
 	LastLogin time.Time
 	LastFrom  string
 	// PIDs hands out the sensor's process ids; nil: the session's own.
 	PIDs *shellPIDs
+	// Stderr is where an exec, or a shell without a PTY, writes its
+	// errors; nil: with the output. With a PTY both are the terminal.
+	Stderr io.Writer
 
 	started     time.Time // the session's start
 	command     string    // the command being run, as reported
 	line        int       // the line being run: of the script, or read
 	historyBase int       // lines dropped from History
 	pid         shellSessionPIDs
-	lastPID     int    // the id of the last command run in a process of its own
-	hostMax     int    // the pid the host's own processes reached
-	script      string // an exec's script, as ps shows it
-	execMany    bool   // the exec's script runs more than one command
+	lastPID     int             // the id of the last process the session started
+	curPID      int             // the id of the command being run
+	pipeline    []shellPipeProc // the processes of the pipeline being run
+	hostMax     int             // the pid the host's own processes reached
+	script      string          // an exec's script, as ps shows it
+	execMany    bool            // the exec's script runs more than one command
+	forked      bool            // a command of the exec ran in a process of its own
+	status      int             // $?
+	oldPWD      string
+	vars        map[string]shellVar // set in the session: at most shellMaxVars
+	varNames    []string            // vars' names, in the order first set
+	aliases     map[string]string   // an interactive shell's: at most shellMaxVars
+	bootAt      time.Time           // boot and installed, once worked out
+	installAt   time.Time
+	exitReq     bool // exit or logout ran
+	exitStatus  int
+	read        DecoyFile // the configured file cat read, if hasRead
+	hasRead     bool
+	depth       int // the groups the command being run is in
+}
+
+// shellPipeProc is a command of the pipeline being run, as ps shows it.
+type shellPipeProc struct {
+	pid  int
+	args string
+}
+
+// shellVar is a variable set, unset or exported in the session.
+type shellVar struct {
+	value         string
+	set, exported bool
 }
 
 // shellSessionPIDs are the ids of a session's processes.
@@ -161,28 +189,100 @@ func (e *shellEnv) seedN(label string, n int) int {
 	return int(binary.BigEndian.Uint32(h.Sum(nil)) % uint32(n))
 }
 
-// boot is when the persona's machine started: 3 to 90 days before the
-// sensor did.
-func (e *shellEnv) boot() time.Time {
-	return e.Since.Add(-time.Duration(3+e.seedN("boot-days", 88))*24*time.Hour -
-		time.Duration(e.seedN("boot-secs", 86400))*time.Second)
+// now is the session's clock.
+func (e *shellEnv) now() time.Time {
+	if e.Now == nil {
+		return time.Now().UTC()
+	}
+	return e.Now().UTC()
 }
 
-// installed is when the persona's machine was set up.
+// The persona's dates count back from the decoy epoch (SetDecoyEpoch), kept
+// in the key store, so a restart moves none of them: the install, and from
+// it the reboots and the logins the seed places.
+
+// installed is when the persona's machine was set up: 300 to 499 days
+// before the decoy epoch, and before every file's date.
 func (e *shellEnv) installed() time.Time {
-	return e.Since.Add(-time.Duration(200+e.seedN("install-days", 400))*24*time.Hour -
+	if !e.installAt.IsZero() {
+		return e.installAt
+	}
+	at := currentDecoyEpoch().Add(-time.Duration(300+e.seedN("install-days", 200))*24*time.Hour -
 		time.Duration(e.seedN("install-secs", 86400))*time.Second)
+	for _, f := range e.FS.Files() {
+		if !f.Modified.After(at) {
+			// A configured date before it: installed a few days earlier.
+			at = f.Modified.Add(-time.Duration(1+e.seedN("install-before", 29))*24*time.Hour -
+				time.Duration(e.seedN("install-before-secs", 86400))*time.Second)
+		}
+	}
+	e.installAt = at.UTC().Truncate(time.Second)
+	return e.installAt
+}
+
+// boot is when the persona's machine last started: it is rebooted every 14
+// to 75 days from the install on, as the seed says, and boot is the last of
+// those reboots before the session.
+func (e *shellEnv) boot() time.Time {
+	if !e.bootAt.IsZero() {
+		return e.bootAt
+	}
+	now := e.started
+	if now.IsZero() {
+		now = e.now()
+	}
+	at := e.installed().Add(time.Duration(600+e.seedN("first-boot", 3000)) * time.Second)
+	for i := 0; ; i++ {
+		next := at.Add(time.Duration(14+e.seedN(fmt.Sprintf("reboot/%d", i), 62))*24*time.Hour +
+			time.Duration(e.seedN(fmt.Sprintf("reboot-secs/%d", i), 86400))*time.Second)
+		if !next.Before(now) {
+			break
+		}
+		at = next
+	}
+	e.bootAt = at
+	return at
+}
+
+// shellLoginSlot is the length of the slots the seed places the admin's
+// logins in: one a slot.
+func (e *shellEnv) loginSlot() time.Duration {
+	return time.Duration(2+e.seedN("login-slot/"+e.User, 8)) * 24 * time.Hour
+}
+
+// scheduledLogin is the k-th last login the seed places for the user
+// before the session (k = 0 is the last), from an address on the admin
+// network, and how long it lasted. ok is false before the install.
+func (e *shellEnv) scheduledLogin(k int) (at time.Time, from string, length time.Duration, ok bool) {
+	now := e.started
+	if now.IsZero() {
+		now = e.now()
+	}
+	base, slot := e.installed(), e.loginSlot()
+	n := int64(now.Sub(base) / slot)
+	for i := n - int64(k); i >= n-int64(k)-1 && i >= 0; i-- {
+		label := fmt.Sprintf("%s/%d", e.User, i)
+		at = base.Add(time.Duration(i)*slot + time.Duration(e.seedN("login/"+label, int(slot/time.Second/2)))*time.Second)
+		if i == n-int64(k) && !at.Before(now.Add(-10*time.Minute)) {
+			continue // not yet: the slot's login is the one before
+		}
+		length = time.Duration(2+e.seedN("login-length/"+label, 88)) * time.Minute
+		return at, shellLastFrom(e.Seed, "admin/"+strconv.Itoa(e.seedN("login-from/"+label, 3))), length, true
+	}
+	return time.Time{}, "", 0, false
 }
 
 // lastLogin is the previous login the banner shows: the one recorded, or
-// one the seed places for this user.
+// the last one the seed places for this user.
 func (e *shellEnv) lastLogin() (time.Time, string) {
 	if !e.LastLogin.IsZero() && e.LastFrom != "" {
 		return e.LastLogin, e.LastFrom
 	}
-	at := e.Since.Add(-time.Duration(1+e.seedN("last-days/"+e.User, 30))*24*time.Hour -
-		time.Duration(e.seedN("last-secs/"+e.User, 86400))*time.Second)
-	return at, shellLastFrom(e.Seed, "first/"+e.User)
+	at, from, _, ok := e.scheduledLogin(0)
+	if !ok {
+		at, from = e.installed(), shellLastFrom(e.Seed, "admin/0")
+	}
+	return at, from
 }
 
 // shellLastFrom is the address a later login is shown the earlier one came
@@ -228,19 +328,26 @@ type shellEvent struct {
 	Detail map[string]interface{}
 }
 
-// shellOutput is a session's output: counted, cut at shellMaxOutput, and
-// with a PTY each \n sent as \r\n.
+// shellBudget is what a session may still write, its output and its
+// errors together.
+type shellBudget struct {
+	left int
+	full bool // something was cut
+}
+
+// shellOutput is a session's output, or its errors: counted against the
+// session's budget, cut at shellMaxOutput, and with a PTY each \n sent as
+// \r\n.
 type shellOutput struct {
 	w      io.Writer
 	pty    bool
-	left   int
-	full   bool  // something was cut
+	budget *shellBudget
 	err    error // the client is gone
 	lastCR bool
 }
 
 func (o *shellOutput) Write(p []byte) (int, error) {
-	if o.full || o.err != nil || len(p) == 0 {
+	if o.budget.full || o.err != nil || len(p) == 0 {
 		return len(p), nil
 	}
 	out := p
@@ -254,11 +361,11 @@ func (o *shellOutput) Write(p []byte) (int, error) {
 			o.lastCR = b == '\r'
 		}
 	}
-	if len(out) > o.left {
-		out = out[:o.left]
-		o.full = true
+	if len(out) > o.budget.left {
+		out = out[:o.budget.left]
+		o.budget.full = true
 	}
-	o.left -= len(out)
+	o.budget.left -= len(out)
 	if len(out) > 0 {
 		if _, err := o.w.Write(out); err != nil {
 			o.err = err
@@ -271,6 +378,7 @@ func (o *shellOutput) Write(p []byte) (int, error) {
 type shellSession struct {
 	env         *shellEnv
 	out         *shellOutput
+	errw        *shellOutput // the errors: out, but for an exec or a shell with no PTY given a Stderr
 	in          *lineReader
 	emit        func(shellEvent)
 	seq         int
@@ -293,9 +401,6 @@ func runShellIO(env *shellEnv, script string, in io.Reader, out io.Writer, emit 
 		env.Now = time.Now
 	}
 	env.started = env.Now().UTC()
-	if env.Since.IsZero() {
-		env.Since = env.started
-	}
 	if env.Session == "" {
 		var b [4]byte
 		_, _ = rand.Read(b[:])
@@ -304,7 +409,12 @@ func runShellIO(env *shellEnv, script string, in io.Reader, out io.Writer, emit 
 	if env.Width < 20 || env.Width > 500 {
 		env.Width = 80
 	}
-	s := &shellSession{env: env, out: &shellOutput{w: out, pty: env.PTY, left: shellMaxOutput}, emit: emit}
+	budget := &shellBudget{left: shellMaxOutput}
+	s := &shellSession{env: env, out: &shellOutput{w: out, pty: env.PTY, budget: budget}, emit: emit}
+	s.errw = s.out
+	if env.Stderr != nil && !env.PTY {
+		s.errw = &shellOutput{w: env.Stderr, budget: budget}
+	}
 	s.in = newLineReader(in, s.out, env.PTY)
 	env.startProcesses()
 
@@ -333,8 +443,8 @@ func runShellIO(env *shellEnv, script string, in io.Reader, out io.Writer, emit 
 
 	if env.PTY {
 		at, from := env.lastLogin()
-		fmt.Fprintf(s.out, "Welcome to %s (GNU/Linux %s %s)\n\nLast login: %s from %s\n",
-			shellDistro, shellKernel, shellArch, at.UTC().Format("Mon Jan _2 15:04:05 2006"), from)
+		fmt.Fprintf(s.out, "Welcome to %s (GNU/Linux %s %s)\n\n%s\nLast login: %s from %s\n",
+			shellDistro, shellKernel, shellArch, env.motd(), at.UTC().Format("Mon Jan _2 15:04:05 2006"), from)
 	}
 	for {
 		prompt := ""
@@ -346,6 +456,7 @@ func runShellIO(env *shellEnv, script string, in io.Reader, out io.Writer, emit 
 			return 1
 		}
 		if errors.Is(err, errShellInterrupt) {
+			env.status = 130
 			continue
 		}
 		if err != nil {
@@ -364,15 +475,16 @@ func runShellIO(env *shellEnv, script string, in io.Reader, out io.Writer, emit 
 // cut reports whether the session must end: its output reached the cap
 // (said once, then) or the client is gone.
 func (s *shellSession) cut() bool {
-	if s.out.full {
+	if s.out.budget.full {
 		s.emit(s.event("session_truncated", map[string]interface{}{"reason": "output"}))
 		return true
 	}
-	return s.out.err != nil
+	return s.out.err != nil || s.errw.err != nil
 }
 
 // runLine runs the commands of one line and answers the status of the
-// last, whether one ran, and whether the session ends.
+// last, whether one ran, and whether the session ends. Each command is
+// reported, run or not (a command after && or || may not run).
 func (s *shellSession) runLine(line string) (status int, ran, end bool) {
 	e := s.env
 	line = truncateUTF8(line, shellMaxLine)
@@ -383,36 +495,33 @@ func (s *shellSession) runLine(line string) (status int, ran, end bool) {
 			e.historyBase++
 		}
 	}
-	for _, cmd := range splitCommands(line) {
+	status = e.status
+	for _, item := range splitCommandList(line) {
 		s.seq++
 		ev := s.event("command", map[string]interface{}{
-			"command": reportText(cmd, shellMaxLine),
+			"command": reportText(shellMaskPasswords(item.text), shellMaxLine),
 			"seq":     s.seq,
 			"pty":     e.PTY,
 		})
 		s.pending = &ev
 		e.command = ev.Detail["command"].(string)
-		var w io.Writer = s.out
-		if shellRedirectsOutput(cmd) {
-			w = io.Discard
-		}
-		st, exit, file, hasFile := e.run(shellArgv(cmd, e.Home), s.in, w, s.report)
-		if hasFile && s.pending != nil {
-			s.pending.Detail["file"] = file.Name
-			if file.ArtifactOf != "" {
-				s.pending.Detail["artifact_of"] = file.ArtifactOf
+		if !(item.op == "&&" && status != 0 || item.op == "||" && status == 0) {
+			e.hasRead = false
+			status = s.runPipeline(item.text, nil, false, s.out, s.errw)
+			e.status, ran = status, true
+			if e.hasRead && s.pending != nil {
+				s.pending.Detail["file"] = e.read.Name
+				if e.read.ArtifactOf != "" {
+					s.pending.Detail["artifact_of"] = e.read.ArtifactOf
+				}
 			}
 		}
 		s.flush()
-		status, ran = st, true
 		if s.cut() {
 			return 1, true, true
 		}
-		if exit {
-			if e.PTY && !e.Exec {
-				fmt.Fprint(s.out, "logout\n")
-			}
-			return 0, true, true
+		if e.exitReq {
+			return e.exitStatus, true, true
 		}
 	}
 	return status, ran, false
@@ -468,8 +577,10 @@ func runShell(s glssh.Session, cfg sshConfig, report Reporter) {
 	env := newShellEnv(s.User(), cfg.Host)
 	env.FS = cfg.FS
 	env.Seed = cfg.Seed
-	env.Since = cfg.Since
 	env.RemoteIP = addrIP(s.RemoteAddr())
+	env.RemotePort = addrPort(s.RemoteAddr())
+	env.LocalPort = cfg.LocalPort
+	env.Stderr = s.Stderr()
 	pty, _, isPty := s.Pty()
 	env.PTY = isPty
 	if isPty {

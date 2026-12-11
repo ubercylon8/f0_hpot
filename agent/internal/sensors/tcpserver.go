@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -128,4 +129,20 @@ func addrIP(a net.Addr) string {
 		return a.String()
 	}
 	return host
+}
+
+// addrPort is the port of a net.Addr; 0 when it has none.
+func addrPort(a net.Addr) int {
+	if a == nil {
+		return 0
+	}
+	_, port, err := net.SplitHostPort(a.String())
+	if err != nil {
+		return 0
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil {
+		return 0
+	}
+	return n
 }

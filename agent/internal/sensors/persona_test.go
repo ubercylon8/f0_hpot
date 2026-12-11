@@ -130,25 +130,13 @@ func TestUnknownPersonaFallsBackToDefault(t *testing.T) {
 	}
 }
 
-// The GUID must be stable for a given agent and sensor, differ between
-// sensors, and never be all-zero — it shipped as 16 zero bytes.
-func TestServerGUIDIsStableUniqueAndNonZero(t *testing.T) {
-	cfg := map[string]interface{}{"agent_id": "agt_1234567890abcdef"}
-	a := Resolve(cfg, "smb")
-	b := Resolve(cfg, "smb")
-	c := Resolve(cfg, "rdp")
-	if a.GUID == ([16]byte{}) {
-		t.Fatal("GUID is all zero")
-	}
-	if a.GUID != b.GUID {
-		t.Error("GUID is not stable across resolutions")
-	}
-	if a.GUID == c.GUID {
-		t.Error("smb and rdp produced the same GUID")
-	}
-	d := Resolve(map[string]interface{}{"agent_id": "agt_différent"}, "smb")
-	if a.GUID == d.GUID {
-		t.Error("different agents produced the same GUID")
+// Nothing a client sees hangs on the agent id, which the console, logs
+// and API show: the SMB GUID comes from the sensor's seed (smbSensorSetup).
+func TestResolveTakesNothingFromTheAgentID(t *testing.T) {
+	a := Resolve(map[string]interface{}{"agent_id": "agt_1234567890abcdef"}, "smb")
+	b := Resolve(map[string]interface{}{"agent_id": "agt_other"}, "smb")
+	if a != b || a.GUID != ([16]byte{}) {
+		t.Errorf("%+v and %+v", a, b)
 	}
 }
 
@@ -160,9 +148,9 @@ func smb1TestRequest() []byte { return make([]byte, 40) }
 // Both negotiate responses shipped a 16-byte all-zero ServerGuid. No real
 // server sends one, so it was a hard fingerprint on every deployment.
 func TestNegotiateResponsesCarryANonZeroServerGUID(t *testing.T) {
-	id := Resolve(map[string]interface{}{"agent_id": "agt_test", "agent_hostname": "h"}, "smb")
+	id, _ := smbSensorSetup(map[string]interface{}{"agent_id": "agt_test", "agent_hostname": "h"}, keystore.Memory())
 	if id.GUID == ([16]byte{}) {
-		t.Fatal("resolved identity has a zero GUID")
+		t.Fatal("the SMB sensor's identity has a zero GUID")
 	}
 
 	smb2 := smb2Response(smb2Request{}, smb2Result{Body: smb2NegotiateBody(id, 0x0210)}, 0)
