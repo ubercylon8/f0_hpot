@@ -75,6 +75,29 @@ describe("reportedEventSchema", () => {
     }
   });
 
+  it("refuses event fields over the caps", () => {
+    const base = { kind: "http", tokenHint: "abc123", sourceIp: "203.0.113.9" };
+    const http = (over: object) => ({ ...base, http: { method: "GET", host: "abc123.t.example.com", path: "/", ...over } });
+    const dns = (over: object) => ({ ...base, kind: "dns", dns: { queryName: "a.test", queryType: "A", ...over } });
+    const smtp = (over: object) => ({ ...base, kind: "smtp", smtp: { from: "a@example.com", to: "b@example.com", ...over } });
+    expect(ok(http({ path: "/" + "a".repeat(2047) }))).toBe(true);
+    expect(ok(http({ path: "/" + "a".repeat(2048) }))).toBe(false);
+    expect(ok(http({ host: "h".repeat(256) }))).toBe(false);
+    expect(ok(http({ headers: { a: "v".repeat(1024) } }))).toBe(true);
+    expect(ok(http({ headers: { a: "v".repeat(1025) } }))).toBe(false);
+    expect(ok(http({ headers: Object.fromEntries(Array.from({ length: 32 }, (_, i) => [`h${i}`, "v"])) }))).toBe(true);
+    expect(ok(http({ headers: Object.fromEntries(Array.from({ length: 33 }, (_, i) => [`h${i}`, "v"])) }))).toBe(false);
+    expect(ok(http({ userAgent: "u".repeat(1025) }))).toBe(false);
+    expect(ok(http({ referer: "r".repeat(1025) }))).toBe(false);
+    expect(ok(http({ acceptLanguage: "l".repeat(1025) }))).toBe(false);
+    expect(ok(dns({ queryName: "a".repeat(255) }))).toBe(true);
+    expect(ok(dns({ queryName: "a".repeat(256) }))).toBe(false);
+    expect(ok(smtp({ from: "a".repeat(321) }))).toBe(false);
+    expect(ok(smtp({ to: "a".repeat(321) }))).toBe(false);
+    expect(ok(smtp({ subject: "s".repeat(201) }))).toBe(false);
+    expect(ok(smtp({ subject: "s".repeat(200) }))).toBe(true);
+  });
+
   it("keeps every other field", () => {
     const parsed = reportedEventSchema.parse({ kind: "agent", detail: { sensor: "ssh" }, extra: 1 });
     expect(parsed).toEqual({ kind: "agent", detail: { sensor: "ssh" }, extra: 1 });

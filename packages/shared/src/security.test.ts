@@ -1,0 +1,58 @@
+/*
+ * Copyright 2026 The f0_hpot Authors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+import { describe, it, expect } from "vitest";
+import {
+  ROLE_PERMISSIONS,
+  roleHas,
+  permissionSchema,
+  CAPTURED_CREDENTIAL_FIELDS,
+  accessKeyCreateInputSchema,
+  auditActionSchema,
+  heartbeatSensorsSchema,
+  systemAlertCodeSchema,
+  type Role,
+} from "./index.js";
+
+describe("roles", () => {
+  it("grants exactly the table in §4.1", () => {
+    const sorted = (r: Role) => [...ROLE_PERMISSIONS[r]].sort();
+    expect(sorted("viewer")).toEqual(["read"]);
+    expect(sorted("analyst")).toEqual(["credentials:reveal", "incidents:triage", "read"]);
+    expect(sorted("operator")).toEqual(["agents:write", "channels:write", "incidents:triage", "read", "tokens:write"]);
+    expect(sorted("admin")).toEqual([...permissionSchema.options].sort());
+    expect(roleHas("operator", "credentials:reveal")).toBe(false);
+    expect(roleHas("analyst", "credentials:reveal")).toBe(true);
+  });
+});
+
+describe("vocabulary", () => {
+  it("names the captured credential fields", () =>
+    expect([...CAPTURED_CREDENTIAL_FIELDS]).toEqual(["password", "hashcat"]));
+
+  it("has 48 audit actions", () => expect(auditActionSchema.options).toHaveLength(48));
+
+  it("requires a role when creating a key", () => {
+    const p = (v: unknown) => accessKeyCreateInputSchema.safeParse(v).success;
+    expect(p({ label: "x" })).toBe(false);
+    expect(p({ label: "x", role: "viewer" })).toBe(true);
+    expect(p({ label: "x", role: "viewer", expires_in_days: 0 })).toBe(false);
+    expect(p({ label: "x", role: "viewer", expires_in_days: 3650 })).toBe(true);
+    expect(p({ label: "x", role: "viewer", expires_in_days: 3651 })).toBe(false);
+    expect(p({ label: "x", role: "viewer", extra: 1 })).toBe(false);
+  });
+
+  it("accepts a sensor state list and caps it", () => {
+    const one = { id: "sns_1", kind: "ssh", state: "running", panics: 0 };
+    expect(heartbeatSensorsSchema.safeParse([one]).success).toBe(true);
+    expect(heartbeatSensorsSchema.safeParse([{ ...one, state: "degraded" }]).success).toBe(false);
+    expect(heartbeatSensorsSchema.safeParse(Array.from({ length: 65 }, () => one)).success).toBe(false);
+    expect(heartbeatSensorsSchema.safeParse([{ ...one, error: "e".repeat(501) }]).success).toBe(false);
+  });
+
+  it("knows the five agent alert codes", () => {
+    for (const c of ["agent_silent", "agent_recovered", "sensor_failed", "agent_report_refused", "agent_enroll_refused"])
+      expect(systemAlertCodeSchema.safeParse(c).success).toBe(true);
+  });
+});

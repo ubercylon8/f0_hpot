@@ -3,3 +3,4 @@ export * from "./incident.js";
 export * from "./agent.js";
 export * from "./stats.js";
 export * from "./alert.js";
+export * from "./security.js";
