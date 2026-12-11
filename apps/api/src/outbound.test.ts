@@ -7,7 +7,7 @@ import { createHmac, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import { createServer, type IncomingHttpHeaders, type Server } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
-import { createServer as createTcpServer, type AddressInfo } from "node:net";
+import { createServer as createTcpServer, type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
@@ -16,6 +16,7 @@ import { buildServer } from "./server.js";
 import { alertChannels, alertDeliveries, alerts, auditLog } from "./db/schema.js";
 import { quotedReply, REPLY_READ_MAX_BYTES, REPLY_WITHHELD, scrubbedReply } from "./alerts/http.js";
 import { enqueueAlert } from "./alerts/outbox.js";
+import { SMTP_SESSION_MAX_MS } from "./alerts/smtp-socket.js";
 import { failureClass, SendError, unexpectedFailure, type AlertPayload, type AlertSender } from "./alerts/types.js";
 import { senders } from "./alerts/senders.js";
 import { webhookSender } from "./alerts/webhook.js";
@@ -887,6 +888,183 @@ describe("credentials in an SMTP server's reply", () => {
       }
     });
   }
+});
+
+describe("an SMTP server's answer cannot stop the API", () => {
+  interface Hostile {
+    /** The answer to EHLO, CRLF-terminated lines; or a function writing it. */
+    ehlo: string | ((socket: Socket) => void);
+    /** The answer to AUTH (default: refused). */
+    auth?: string;
+    /** Say nothing after the greeting. */
+    silent?: boolean;
+  }
+
+  /** A loopback SMTP server answering as `h` says, counting connections and recording commands. */
+  async function hostileSmtp(h: Hostile) {
+    const seen = { connections: 0, closed: 0, commands: [] as string[] };
+    const server = createTcpServer((socket) => {
+      seen.connections += 1;
+      socket.on("close", () => (seen.closed += 1));
+      socket.on("error", () => undefined);
+      socket.write("220 smtp.example.com ESMTP\r\n");
+      // A silent server still reads (and ignores) what it is sent, so it sees the close.
+      if (h.silent) {
+        socket.resume();
+        return;
+      }
+      let buffer = "";
+      socket.on("data", (chunk: Buffer) => {
+        buffer += chunk.toString("latin1");
+        let at: number;
+        while ((at = buffer.indexOf("\r\n")) !== -1) {
+          const line = buffer.slice(0, at);
+          buffer = buffer.slice(at + 2);
+          seen.commands.push(line.split(" ").slice(0, 2).join(" "));
+          if (/^EHLO/i.test(line)) {
+            if (typeof h.ehlo === "string") socket.write(h.ehlo);
+            else h.ehlo(socket);
+          } else if (/^HELO/i.test(line)) socket.write("250 smtp.example.com\r\n");
+          else if (/^AUTH/i.test(line)) socket.write(h.auth ?? "504 5.5.4 unrecognized authentication type\r\n");
+          else if (/^(MAIL|RCPT)/i.test(line)) socket.write("250 ok\r\n");
+          else if (/^DATA/i.test(line)) socket.write("354 go ahead\r\n");
+          else if (line === ".") socket.write("250 queued\r\n");
+          else if (/^QUIT/i.test(line)) socket.end("221 bye\r\n");
+        }
+      });
+    });
+    servers.push(server as unknown as Server);
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    return { port: (server.address() as AddressInfo).port, seen };
+  }
+
+  const mailConfig = (port: number) => ({
+    smtp_host: "127.0.0.1",
+    smtp_port: port,
+    smtp_user: "alerts-sender",
+    smtp_pass: `pw-${randomBytes(12).toString("hex")}`,
+    from: "f0@example.com",
+    to: "soc@example.com",
+  });
+
+  for (const [name, ehlo] of [
+    ["AUTH XOAUTH2", "250-smtp.example.com\r\n250 AUTH XOAUTH2\r\n"],
+    ["AUTH=XOAUTH2", "250-smtp.example.com\r\n250 AUTH=XOAUTH2\r\n"],
+    ["a malformed answer naming XOAUTH2", "2x0 AUTH XOAUTH2\r\n"],
+  ] as const) {
+    it(`a server offering only XOAUTH2 (${name}) is a failed delivery, retried at the ordinary pace`, async () => {
+      const smtp = await hostileSmtp({ ehlo });
+      const s = await setup({ sealed: true });
+      try {
+        const id = await s.channel("email", mailConfig(smtp.port), "mail-xoauth2");
+        s.enqueue([id]);
+        await s.tickAfter(0);
+        const [attempt] = await s.deliveries(id);
+        expect(attempt?.status).toBe("pending");
+        expect(attempt?.lastError).toMatch(/^email delivery failed: .*no sign-in method/);
+        const row = s.db.select().from(alertChannels).where(eq(alertChannels.id, id)).get();
+        expect(row?.lastErrorClass).toBe("other");
+        // No sign-in was attempted.
+        expect(smtp.seen.commands.filter((c) => /^AUTH/i.test(c))).toEqual([]);
+        expect(smtp.seen.connections).toBe(1);
+        // The first retry waits 5 s ± 20 %: nothing at 3 s, one more attempt by 6.1 s.
+        await s.tickAfter(3_000);
+        expect(smtp.seen.connections).toBe(1);
+        await s.tickAfter(3_100);
+        expect(smtp.seen.connections).toBe(2);
+        // The send-test route gets the same failure as an answer.
+        const test = await s.app.inject({ method: "POST", url: `/api/v1/alert-channels/${id}/test` });
+        expect(test.statusCode).toBe(400);
+        expect((test.json() as { message: string }).message).toMatch(/^test delivery failed: email delivery failed: .*no sign-in method/);
+      } finally {
+        await s.app.close();
+      }
+    });
+  }
+
+  it("other advertisements: none, an unknown mechanism, XOAUTH2 beside PLAIN, garbage", async () => {
+    const cases: { ehlo: string; auth?: string; status: string; error?: RegExp; auths: string[] }[] = [
+      // Nothing to sign in with: the message goes without, as before.
+      { ehlo: "250-smtp.example.com\r\n250 SIZE 1000000\r\n", status: "sent", auths: [] },
+      // A mechanism nodemailer does not know: it tries PLAIN, which is refused.
+      { ehlo: "250-smtp.example.com\r\n250 AUTH FOO-BAR\r\n", status: "pending", error: /Invalid login: 504/, auths: ["AUTH PLAIN"] },
+      // XOAUTH2 beside a mechanism the sender can perform: that one is used.
+      { ehlo: "250-smtp.example.com\r\n250 AUTH XOAUTH2 PLAIN\r\n", auth: "235 ok\r\n", status: "sent", auths: ["AUTH PLAIN"] },
+      { ehlo: "garbage \u0000ÿ\r\n", status: "pending", error: /^email delivery failed: /, auths: ["AUTH PLAIN"] },
+    ];
+    for (const c of cases) {
+      const smtp = await hostileSmtp({ ehlo: c.ehlo, ...(c.auth ? { auth: c.auth } : {}) });
+      const s = await setup({ sealed: true });
+      try {
+        const id = await s.channel("email", mailConfig(smtp.port), "mail-adv");
+        s.enqueue([id]);
+        await s.tickAfter(0);
+        const [attempt] = await s.deliveries(id);
+        expect(attempt?.status, JSON.stringify(c.ehlo)).toBe(c.status);
+        if (c.error) expect(attempt?.lastError, JSON.stringify(c.ehlo)).toMatch(c.error);
+        expect(smtp.seen.commands.filter((x) => /^AUTH/i.test(x)), JSON.stringify(c.ehlo)).toEqual(c.auths);
+      } finally {
+        await s.app.close();
+      }
+    }
+  });
+
+  it("a flood of reply lines is cut at the read limit, without stalling the API", async () => {
+    const flood = (socket: Socket) => socket.write(`${"250-x\r\n".repeat(40_000)}250 AUTH PLAIN\r\n`);
+    const smtp = await hostileSmtp({ ehlo: flood });
+    const s = await setup({ sealed: true });
+    try {
+      const id = await s.channel("email", mailConfig(smtp.port), "mail-flood");
+      s.enqueue([id]);
+      const started = Date.now();
+      await s.tickAfter(0);
+      expect(Date.now() - started).toBeLessThan(2_000);
+      const [attempt] = await s.deliveries(id);
+      expect(attempt?.lastError).toBe("email delivery failed: the SMTP server sent more than 32 KiB");
+    } finally {
+      await s.app.close();
+    }
+  });
+
+  it("one endless line is cut at the read limit", async () => {
+    const endless = (socket: Socket) => {
+      const chunk = "a".repeat(1 << 20);
+      for (let i = 0; i < 8; i++) socket.write(chunk);
+    };
+    const smtp = await hostileSmtp({ ehlo: endless });
+    const s = await setup({ sealed: true });
+    try {
+      const id = await s.channel("email", mailConfig(smtp.port), "mail-endless");
+      s.enqueue([id]);
+      await s.tickAfter(0);
+      const [attempt] = await s.deliveries(id);
+      expect(attempt?.lastError).toBe("email delivery failed: the SMTP server sent more than 32 KiB");
+    } finally {
+      await s.app.close();
+    }
+  });
+
+  it("a server that stops answering is given up within the session limit, by the send-test route too", async () => {
+    const smtp = await hostileSmtp({ ehlo: "", silent: true });
+    const s = await setup({ sealed: true });
+    try {
+      const id = await s.channel("email", mailConfig(smtp.port), "mail-silent");
+      const started = Date.now();
+      const test = await s.app.inject({ method: "POST", url: `/api/v1/alert-channels/${id}/test` });
+      const took = Date.now() - started;
+      expect(test.statusCode).toBe(400);
+      expect((test.json() as { message: string }).message).toBe(
+        `test delivery failed: email delivery failed: the SMTP session took longer than ${SMTP_SESSION_MAX_MS / 1000} s`,
+      );
+      expect(took).toBeGreaterThanOrEqual(SMTP_SESSION_MAX_MS - 100);
+      expect(took).toBeLessThan(SMTP_SESSION_MAX_MS + 2_000);
+      // The connection is closed, not left to nodemailer's ten-minute idle timeout.
+      await new Promise((r) => setTimeout(r, 200));
+      expect(smtp.seen.closed).toBe(1);
+    } finally {
+      await s.app.close();
+    }
+  }, 30_000);
 });
 
 describe("unexpected failures", () => {

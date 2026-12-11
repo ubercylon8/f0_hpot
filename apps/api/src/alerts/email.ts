@@ -1,5 +1,7 @@
 import nodemailer from "nodemailer";
+import type SMTPConnection from "nodemailer/lib/smtp-connection/index.js";
 import { scrubbedReply, type SentCredentials } from "./http.js";
+import { guardedSmtpSocket } from "./smtp-socket.js";
 import { oneLine, reportedByLine, rendering, summaryLine } from "./render.js";
 import { SendError, type AlertPayload, type AlertSender } from "./types.js";
 
@@ -29,6 +31,10 @@ export const emailSender: AlertSender = {
     if (!isEmailConfig(config)) {
       throw new SendError("email channel requires smtp_host, from, to");
     }
+    // The session runs on a socket that bounds what the server can make it
+    // read or wait for, and that turns a fault in nodemailer's handling of
+    // an answer into a failed delivery (smtp-socket.ts).
+    const guard = guardedSmtpSocket();
     const transport = nodemailer.createTransport({
       host: config.smtp_host,
       port: config.smtp_port ?? 587,
@@ -38,6 +44,8 @@ export const emailSender: AlertSender = {
           ? { user: config.smtp_user, pass: config.smtp_pass }
           : undefined,
       connectionTimeout: 10_000,
+      socket: guard.socket,
+      customAuth: { XOAUTH2: refuseXoauth2 },
     });
     const prefix = config.subject_prefix ?? "[f0_deception]";
     const { subject, text } = rendering(() => {
@@ -51,22 +59,33 @@ export const emailSender: AlertSender = {
       };
     });
     try {
-      await transport.sendMail({
-        from: config.from,
-        to: config.to,
-        subject,
-        text,
-      });
-    } catch (err) {
+      await Promise.race([transport.sendMail({ from: config.from, to: config.to, subject, text }), guard.failed]);
+    } catch (thrown) {
+      // When the guard stopped the session, nodemailer saw only a closed
+      // connection: the guard's reason is the one that says why.
+      const err = guard.failure() ?? thrown;
       // nodemailer's text names the SMTP host or quotes the server's reply
       // (shown in the console only), which may echo the AUTH argument: it
       // is scrubbed of every form of the credential the client sent. The
       // email config has no URL.
       const reason = err instanceof Error ? err.message : String(err);
       throw new SendError(`email delivery failed: ${scrubbedReply(reason, "", smtpCredentials(config))}`, undefined, err);
+    } finally {
+      guard.dispose();
+      transport.close();
     }
   },
 };
+
+/**
+ * nodemailer picks XOAUTH2 when a server offers it and no mechanism it
+ * prefers (PLAIN, LOGIN, CRAM-MD5); without an OAuth2 client its own
+ * XOAUTH2 code throws from the socket's event handler, which stopped the
+ * API. The sender has no OAuth2 client: the delivery fails instead.
+ */
+function refuseXoauth2(ctx: SMTPConnection.CustomAuthenticationContext): void {
+  ctx.reject(new Error("the SMTP server offers no sign-in method this sender supports (PLAIN, LOGIN, CRAM-MD5), only XOAUTH2"));
+}
 
 /**
  * Every form in which the SMTP client sends the password: as is, and in

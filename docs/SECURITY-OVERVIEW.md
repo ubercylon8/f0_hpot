@@ -609,6 +609,14 @@ website clones.
   carries only a reason class (`HTTP 503`, `timeout`, `connection
   refused`, `TLS error`, `refused redirect`, `other`), never the receiver's
   text. Channel URLs are at most 2 048 characters on create and update.
+  An email session reads at most 32 KiB from the SMTP server and lasts at
+  most 12 seconds, the channel test included (`apps/api/src/alerts/smtp-socket.ts`).
+  It signs in with PLAIN, LOGIN or CRAM-MD5; a server offering only
+  XOAUTH2 is a failed delivery. Before STARTTLS a fault in the SMTP
+  client's handling of an answer also ends as a failed delivery; after it,
+  the server has passed certificate checks, the byte count is checked
+  every 20 ms, and a flood of reply lines can hold the API for about 4
+  seconds before the session is cut.
 - **What is sent in cleartext.** The API encrypts a delivery only when the
   channel's own settings do. Email is sent over SMTP with STARTTLS when
   the server offers it and in cleartext when it does not: there is no
