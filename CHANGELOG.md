@@ -60,11 +60,12 @@ back.
    (0 keeps everything).` The incidents themselves are kept; their
    credentials show as expired. The other two retention settings follow
    the same rule: `F0_INCIDENT_RETENTION_DAYS` (default `0`, incidents
-   are kept) and `F0_AUDIT_RETENTION_DAYS` (default `365`). Setting
-   `F0_INCIDENT_RETENTION_DAYS` deletes, at the next hourly sweep and in
-   one pass, every incident received longer ago than that (except one with
-   an alert still being delivered), with its alerts and its captured
-   values; it cannot be undone, so take a backup first.
+   are kept) and `F0_AUDIT_RETENTION_DAYS` (default `365`). Take a backup
+   before you set `F0_INCIDENT_RETENTION_DAYS`: the settings are read when
+   the API starts, so it takes a restart, and right after that start the
+   sweep deletes, in one run, every incident received longer ago than that
+   (except one with an alert still being delivered), with its alerts and
+   its captured values. It cannot be undone.
 3. **An API with no `F0_ADMIN_TOKEN`, no `F0_INTERNAL_SECRET` and no access
    key now refuses to start** unless `F0_OPEN_MODE=1` is set. Set an admin
    token (and the internal secret the gateway uses), or set
@@ -144,7 +145,14 @@ back.
 19. Docker deployments must run `docker compose down` and then `up` once,
     so the compose network is recreated with the fixed subnet and proxy
     address (`deploy/README.md`).
-20. **Behind your own reverse proxy (not the compose pack), set
+20. **A deployment with `TOKEN_TLS_MODE=on_demand` must change it to `http`
+    or `import` in `deploy/.env` before running the installer**, which
+    stops on that value and writes nothing. The bundled Caddy refuses to
+    start with on-demand TLS when no permission check limits the hostnames
+    it requests certificates for, so in that mode the console service
+    does not start. With `import`, the installer asks for a wildcard certificate
+    and key for the token domain and places them in `deploy/certs/`.
+21. **Behind your own reverse proxy (not the compose pack), set
     `F0_TRUSTED_PROXIES`** on the API (and the gateway, if it is proxied
     too) to the proxy's address. Rate limits are enforced per client
     address; without it every request appears to come from the proxy, so
@@ -153,7 +161,7 @@ back.
     cookie gets `Secure` (from `X-Forwarded-Proto`) and which host the
     cross-site check compares with (`X-Forwarded-Host`). Name the proxy
     alone, never a network.
-21. Agents and gateways from before this release keep working against the
+22. Agents and gateways from before this release keep working against the
     new API. They send no `eventId` and are not deduplicated; a gateway
     that never reports shows as `unknown`, not silent; an agent that sends
     no sensor state shows its sensors as `unknown`.
@@ -369,6 +377,13 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   passes. A source address in a syslog or Loki incident line can no longer
   add a line or a field, and an alert a sender cannot render fails alone
   instead of holding back its channel's queue.
+
+### Removed
+
+- **The `on_demand` token TLS mode.** The bundled Caddy refuses a
+  configuration that uses it, and the console service then does not
+  start. The installer offers `http` and `import`
+  and stops on an `.env` that still holds `on_demand` (upgrade note 20).
 
 ### Fixed
 

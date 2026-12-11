@@ -24,7 +24,7 @@ Six parties meet at these boundaries:
 |---|---|---|
 | Console users and integrations | The API through the console (Caddy), or the MCP server | What their access key's role allows; nothing else |
 | The gateway (`apps/gateway`) | The internet on ports 80, 53/udp and an SMTP port; the API on its internal routes | Forwarding candidate events and reading token artifacts, with `F0_INTERNAL_SECRET`. It decides nothing: the API judges every event |
-| Caddy (the compose `console` service) | The internet on `:443`, and loopback `:8080`; the API and the gateway inside the compose network | Terminating TLS and proxying: the console and `/api/*` to the API, and with `import` or `on_demand` token TLS the token domain to the gateway. It holds the console's and the token domain's TLS keys |
+| Caddy (the compose `console` service) | The internet on `:443` and, in the private console mode, loopback `:8080` (see below); the API and the gateway inside the compose network | Terminating TLS and proxying: the console and `/api/*` to the API, and with `import` token TLS the token domain to the gateway. It holds the console's certificate in the public console mode and the imported token certificate's key in `import` mode |
 | Agents (`agent/`) | The API: enroll, heartbeat, report | Reporting incidents for the tokens it was given, with its own key |
 | Attackers | The gateway, Caddy's `:443`, the honeypot ports an agent opens, and in the public console mode the API's sign-in, enrollment and heartbeat routes | Nothing. Their input is parsed by design and is capped in size |
 | The host operator | The host, Docker, `deploy/.env`, the database volume | Everything. A host administrator can read every secret (see [Secrets at rest](#secrets-at-rest)) |
@@ -33,25 +33,33 @@ In the deployment that `deploy/install.mjs` builds:
 
 - The gateway publishes ports 80, 53/udp and the SMTP port on the host's
   public address.
-- Caddy publishes `:443` on that address in every mode. It answers there
-  only for the names its generated configuration lists: the console
-  domain in the public console mode, and the token domain and the names
-  one label under it when token TLS is `import` or `on_demand`. With
-  `on_demand` no `ask` endpoint is configured: anyone who names a matching
-  host in a TLS handshake makes Caddy request a certificate for it, held
-  back only by Caddy's and the certificate authority's rate limits.
-- The API has no published port. In the private console mode (the
-  default) Caddy serves the console and `/api/*` on `127.0.0.1:8080` only,
-  reached over an SSH tunnel. An agent on another network then has no
-  route to the API: the installer's agent command points at
-  `http://localhost:8080`, which works on the deployment host itself, and
-  an agent elsewhere needs a path the operator provides (a tunnel or VPN
-  to the host, or the public mode). In the public console mode the console
-  domain on `:443` serves `/api/*` to the internet, and agents anywhere
-  reach the API there: the routes that authenticate in their handler
-  (sign-in, sign-out, enrollment, heartbeat) are open to anyone who can
-  reach the address, and every other route sits behind its credential
-  check.
+- The compose file publishes two Caddy ports in every mode: `:443` on the
+  host's public address, and `:8080` on `CONSOLE_PUBLISH_IP`, which the
+  installer sets to `127.0.0.1` in the private console mode and to the
+  public address in the public one. What answers depends on the two
+  choices the installer asks for:
+
+  | Console mode | Token TLS | Public `:443` | `:8080` |
+  |---|---|---|---|
+  | private (default) | `http` (default) | Published, but no site listens on it | `127.0.0.1:8080`: the console and `/api/*`, plain HTTP |
+  | private | `import` | The token domain and the names one label under it, with the imported wildcard certificate, proxied to the gateway | `127.0.0.1:8080`: the console and `/api/*`, plain HTTP |
+  | public | `http` | The console domain: the console and `/api/*`, with a certificate from the ACME TLS-ALPN challenge | Published on the public address, but no site listens on it |
+  | public | `import` | The console domain as above, and the token domain and the names one label under it, proxied to the gateway | Published on the public address, but no site listens on it |
+
+  A TLS handshake for any other name on `:443` fails: Caddy has no
+  certificate for it and never requests one. With token TLS `http`, web
+  token hits reach the gateway on port 80 only.
+- The API has no published port. In the private console mode Caddy's
+  `127.0.0.1:8080` is reached over an SSH tunnel. An agent on another
+  network then has no route to the API: the installer's agent command
+  points at `http://localhost:8080`, which works on the deployment host
+  itself, and an agent elsewhere needs a path the operator provides (a
+  tunnel or VPN to the host, or the public mode). In the public console
+  mode the console domain on `:443` serves `/api/*` to the internet, and
+  agents anywhere reach the API there: the routes that authenticate in
+  their handler (sign-in, sign-out, enrollment, heartbeat) are open to
+  anyone who can reach the address, and every other route sits behind
+  its credential check.
 - The MCP server is not part of that deployment; its HTTP transport
   listens on loopback unless `F0_MCP_HOST` says otherwise.
 
@@ -334,18 +342,23 @@ open and never writes it to browser storage.
 `0` keeps. A value that is not a whole number of days, zero or more
 (`30d`, `-1`), stops the API at start with
 `<variable> must be a whole number of days, 0 or more (0 keeps everything).`
-Turning incident retention on deletes every overdue incident in one pass
-at the next sweep; nothing can bring them back, so take a backup first.
+The settings are read when the API starts, so turning incident retention
+on takes a restart, and the sweep that runs on the first worker tick after
+that start deletes every overdue incident in one run; nothing can bring
+them back, so take a backup first.
 Expired sessions are deleted by the same sweep.
 
 **Incidents stored before this release** are converted in the background,
-500 rows a pass, and redacted on every read until then. A row the
-conversion cannot parse (an event that is not JSON, or a `detail` that is
-an array) is left as it is: its plaintext stays in the database file,
-redacted on every read. Credential retention does not touch it; incident
-retention removes it, and with that at its default of `0` it stays
-indefinitely. The API logs each such row once, by table and id, never its
-content (`Vault backfill: incidents row <id> was left as it was …`). No
+500 rows a pass, and redacted on every read until then. Two kinds
+of row are left as they are. An incident whose stored event is not JSON
+is logged once, by table and id, never its content
+(`Vault backfill: incidents row <id> was left as it was (its event is not JSON).`).
+An incident whose `detail` is an array is neither selected nor logged:
+the vault counts only fields of an object `detail` as captured
+credentials, at ingest as well, so nothing in it is split off or
+redacted. Both keep their content in the database file. Credential
+retention does not touch them; incident retention removes them, and with that at its
+default of `0` they stay indefinitely. No
 route deletes a single incident: deleting its token permanently
 (`DELETE /api/v1/tokens/<id>?hard=true`) removes it with the token's whole
 history, and otherwise it has to be deleted in the database by hand.
@@ -665,7 +678,8 @@ after the table names what has none. Run the API tests with
   and CI has no Windows runner;
 - the release workflow, which has not yet run with the real signing
   secret;
-- the deployment's network exposure (what Caddy answers on `:443`,
-  on-demand certificate requests), and the installer on a real host;
+- the deployment's network exposure on a real host (what answers on
+  `:443` and `:8080` is checked only by validating the generated Caddy
+  configuration), and the installer on a real host;
 - the upgrade itself: the background conversion and the compaction on a
   large existing database.

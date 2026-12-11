@@ -38,7 +38,7 @@ it offers `systemctl enable --now docker`.
 | Token base domain | attacker-facing token URLs + the DNS zone the gateway answers |
 | Console exposure | `private` (loopback, `ssh -L`) or `public` (ACME TLS, needs FQDN + email) |
 | Email-token domain | `F0_MAIL_DOMAINS` (MX target) |
-| Token-surface TLS | `http` (default) / `import` your wildcard cert / `on_demand` |
+| Token-surface TLS | `http` (default) / `import` your wildcard cert |
 | SMTP port | email-token ingest (default 2525; 25 if no MTA) |
 | GeoIP download | DB-IP city-lite (~62MB, optional, enables the world map) |
 | Binary build | cross-compile all 5 agent platforms with Go (optional) |
@@ -108,7 +108,7 @@ not carry — build releases on a host checkout instead.
 | Surface | Exposure | Ports |
 |---|---|---|
 | Gateway (attacker reach-back) | public IP | 80/tcp (HTTP triggers), 53/udp (DNS), SMTP |
-| Token TLS (import/on-demand) | public IP | 443/tcp |
+| Token TLS (`import`) | public IP | 443/tcp |
 | Console + API proxy | loopback (default) or public | 8080 (private) / 443 (public; TLS-ALPN ACME — the gateway owns :80, so use `https://` explicitly) |
 | API | internal only | — |
 
@@ -119,7 +119,7 @@ Private console access: `ssh -L 8080:127.0.0.1:8080 <user>@<host>` →
 
 Caddy (the `console` service) sits in front of the API for every console
 request, and in front of the gateway for HTTPS token hits when
-`TOKEN_TLS_MODE` is not `http`. Without help, both would see Caddy's address
+`TOKEN_TLS_MODE` is `import`. Without help, both would see Caddy's address
 as every client's: the API's rate limit would put the whole console and every
 agent in one bucket, and every HTTPS token hit would share one source IP.
 
@@ -231,8 +231,7 @@ Files put into those directories as root are handed over at the next `up`.
   the admin token and the internal secret, and signal the services. Make
   sure no interactive or shared account on the host has uid 1000:
   `getent passwd 1000` prints nothing when none does. Where one must
-  exist, at least use the built-in certificate modes (`http` or on-demand
-  TLS) instead of importing a key.
+  exist, at least keep token TLS on `http` instead of importing a key.
 - The installer writes into `deploy/certs` and `deploy/release-bin` without
   ever acting on a name it did not just create, but it does not guard
   against `deploy/` itself, or a directory above it, being swapped. That is

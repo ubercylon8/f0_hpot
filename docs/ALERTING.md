@@ -464,7 +464,13 @@ createServer((req, res) => {
       res.writeHead(401).end();
       return;
     }
-    const alert = JSON.parse(rawBody.toString("utf8"));
+    let alert;
+    try {
+      alert = JSON.parse(rawBody.toString("utf8"));
+    } catch {
+      res.writeHead(400).end(); // signed, but not JSON
+      return;
+    }
     // Delivery is at least once: dedupe on alert.alertId.
     res.writeHead(204).end();
   });

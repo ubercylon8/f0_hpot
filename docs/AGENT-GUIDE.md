@@ -335,7 +335,11 @@ tokens that are not its own.
 **Deleting a honeypot token raises a false alarm** if an agent still has
 triggers for it in its spool, or a sensor that still uses it: each such
 report is refused with `422`, recorded in the audit log, and raises a
-high-severity `agent_report_refused`. Before you delete such a token
+high-severity `agent_report_refused`. Both are bounded: the audit log
+gets at most one row a minute for each agent and token, and at most five
+a minute for each agent, and the next row written for that agent counts
+the refusals that got none (`suppressed`); the alert is raised at most
+once an hour for each host name. Before you delete such a token
 (**delete permanently** in its drawer, `?hard=true` in the API), remove or re-point
 the sensor first and let the agent take the change at its next heartbeat;
 otherwise expect the alert and dismiss it. Revoking the token instead

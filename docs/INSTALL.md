@@ -184,8 +184,8 @@ meaning it imports only Node builtins, so it runs on a fresh clone with no
    through `sudo` either way.
 2. **Questions** — public IP (auto-detected), token base domain, console
    exposure (`private`: loopback + `ssh -L`, or `public`: ACME TLS),
-   email-token (MX) domain, token-surface TLS mode (`http` default /
-   import a wildcard cert / on-demand per-hostname certs), SMTP ingest
+   email-token (MX) domain, token-surface TLS mode (`http` default, or
+   `import` a wildcard certificate and key for the token domain), SMTP ingest
    port (default `2525`), whether to download the GeoIP city database,
    and whether to cross-compile agent binaries for all 5 platforms.
 3. **Secrets & config** — generates `F0_ADMIN_TOKEN`, `F0_INTERNAL_SECRET`,
@@ -319,9 +319,10 @@ child (gateway) answers instead.
   `F0_AUDIT_RETENTION_DAYS`, default 365). Each must be a whole number of
   days, 0 or more (`0` keeps); anything else (`30d`, `-1`) stops the API at
   start with `<variable> must be a whole number of days, 0 or more (0 keeps
-  everything).` Turning incident retention on deletes every overdue
-  incident, with its alerts and captured values, at the next hourly sweep,
-  and that cannot be undone: take a backup first
+  everything).` Take a backup before you turn incident retention on: the
+  settings are read when the API starts, so it takes a restart, and right
+  after that start the sweep deletes every overdue incident, with its
+  alerts and captured values, in one run. That cannot be undone
 - [ ] Console headers: the generated Caddyfile sends a content security
   policy, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`,
   `Referrer-Policy: no-referrer` and a `Permissions-Policy` for the
