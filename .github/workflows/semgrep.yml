@@ -21,9 +21,11 @@ jobs:
           # zizmor[artipacked]: the checkout's credentials are not needed past this step.
           persist-credentials: false
       - name: Semgrep gate (repo rules — blocking)
-        # .semgrep.yml encodes the gateway invariants (no exec, no request-path→filesystem
-        # mapping, size caps) — see AGENTS.md "Conventions & invariants".
+        # .semgrep.yml encodes the gateway invariants (no exec, no filesystem) — see
+        # AGENTS.md "Conventions & invariants".
         run: semgrep scan --config .semgrep.yml --error --skip-unknown-extensions
+      - name: Semgrep rules can fail (fixtures + canary)
+        run: sh scripts/ci/semgrep-test.sh
       - name: Semgrep advisory (p/security-audit — high-noise, non-blocking)
         run: semgrep scan --config p/security-audit --skip-unknown-extensions
         continue-on-error: true

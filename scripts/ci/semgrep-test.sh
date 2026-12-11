@@ -1,0 +1,133 @@
+#!/bin/sh
+# Copyright 2026 The f0_hpot Authors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Proves every rule in .semgrep.yml can fail. Run from the repository root.
+#   1. each rule (without its `paths:` scope) matches every annotated line of
+#      its fixture and no other (semgrep --test);
+#   2. for each rule, a violation written into a real directory the rule
+#      covers fails the scan, under that rule's id;
+#   3. the tree as it stands passes the scan.
+# A rule without a fixture fails step 1; a rule without a canary fails step 2.
+set -eu
+
+fixtures=scripts/ci/semgrep-fixtures
+work=$(mktemp -d)
+canaries="apps/gateway/src/__semgrep_canary.ts apps/api/src/__semgrep_canary.ts agent/internal/sensors/__semgrep_canary.go"
+
+cleanup() {
+  # shellcheck disable=SC2086
+  rm -f $canaries
+  rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+
+rule_ids() {
+  sed -n 's/^  - id: //p' .semgrep.yml
+}
+
+# The rules whose id matches the pattern $1, without their `paths:` blocks:
+# this semgrep version applies `paths:` to the temporary directory too. Step 2
+# is what proves the real `paths:` scope covers the real directories.
+rules_matching() {
+  awk -v want="$1" '
+    BEGIN { print "rules:" }
+    /^  - id: / { keep = ($0 ~ ("^  - id: (" want ")$")); inpaths = 0 }
+    /^    paths:$/ { inpaths = 1; next }
+    inpaths && /^      / { next }
+    { inpaths = 0 }
+    keep { print }
+  ' .semgrep.yml
+}
+
+# 1. semgrep --test pairs <name>.yml with every <name>.<ext> beside it.
+#    group: fixture name, then the pattern of the rule ids it holds.
+covered=""
+while read -r name pattern; do
+  [ -n "$name" ] || continue
+  rules_matching "$pattern" > "$work/$name.yml"
+  found=0
+  for fixture in "$fixtures/$name".*; do
+    [ -f "$fixture" ] || continue
+    cp "$fixture" "$work/"
+    found=1
+  done
+  if [ "$found" -ne 1 ]; then
+    echo "FAIL: no fixture $fixtures/$name.* for the rules $pattern" >&2
+    exit 1
+  fi
+  covered="$covered $(sed -n 's/^  - id: //p' "$work/$name.yml" | tr '\n' ' ')"
+done <<'GROUPS'
+gateway gateway-[a-z-]*
+api no-string-sql-concat|no-plaintext-http-urls-in-api
+sensors sensors-no-exec-in-handler
+secrets no-hardcoded-secrets
+GROUPS
+
+for id in $(rule_ids); do
+  case " $covered " in
+    *" $id "*) ;;
+    *) echo "FAIL: rule $id has no fixture group in scripts/ci/semgrep-test.sh" >&2; exit 1 ;;
+  esac
+  for name in gateway api sensors secrets; do
+    if grep -q "^  - id: $id\$" "$work/$name.yml" && ! grep -q "ruleid: .*$id" "$fixtures/$name".*; then
+      echo "FAIL: no fixture line is annotated 'ruleid: $id'" >&2
+      exit 1
+    fi
+  done
+done
+
+semgrep --test "$work"
+echo "ok: fixture annotations match for every rule"
+
+# 2. One violation per rule, written into a directory the rule covers, must
+#    fail the scan of that directory and be reported under that rule.
+canary() {
+  id=$1 file=$2 dir=$3 body=$4
+  printf '%b' "$body" > "$file"
+  status=0
+  semgrep scan --config .semgrep.yml --error --quiet --json "$dir" > "$work/canary.json" 2>/dev/null || status=$?
+  rm -f "$file"
+  if [ "$status" -ne 1 ]; then
+    echo "FAIL: expected findings (exit 1) for a $id violation in $dir, got exit $status" >&2
+    exit 1
+  fi
+  if ! grep -q "\"check_id\": *\"[^\"]*$id\"" "$work/canary.json"; then
+    echo "FAIL: the violation in $dir was not reported as $id" >&2
+    exit 1
+  fi
+  echo "ok: canary for $id in $dir fails the scan"
+  seen="$seen $id"
+}
+
+seen=""
+canary gateway-no-dangerous-import apps/gateway/src/__semgrep_canary.ts apps/gateway/src \
+  'import { spawn } from "child_process";\nexport const canary = spawn;\n'
+canary gateway-no-eval apps/gateway/src/__semgrep_canary.ts apps/gateway/src \
+  'export const canary = (text: string): unknown => eval(text);\n'
+canary gateway-no-process-escape apps/gateway/src/__semgrep_canary.ts apps/gateway/src \
+  'export const canary = (): unknown => process.binding("fs");\n'
+canary sensors-no-exec-in-handler agent/internal/sensors/__semgrep_canary.go agent/internal/sensors \
+  'package sensors\n\nimport "os/exec"\n\nfunc canary() error { return exec.Command("id").Run() }\n'
+canary no-string-sql-concat apps/api/src/__semgrep_canary.ts apps/api/src \
+  'export const canary = (db: { run(q: string): void }, x: string): void => db.run("DELETE FROM t WHERE id = " + x);\n'
+canary no-plaintext-http-urls-in-api apps/api/src/__semgrep_canary.ts apps/api/src \
+  'export const canary = "http://api.example.com/v1/lookup";\n'
+canary no-hardcoded-secrets apps/api/src/__semgrep_canary.ts apps/api/src \
+  'const password = "fixture-value";\nexport const canary = password;\n'
+
+for id in $(rule_ids); do
+  case " $seen " in
+    *" $id "*) ;;
+    *) echo "FAIL: rule $id has no canary in scripts/ci/semgrep-test.sh" >&2; exit 1 ;;
+  esac
+done
+
+# 3. Without the canaries the tree must be clean.
+if ! semgrep scan --config .semgrep.yml --error --quiet --skip-unknown-extensions; then
+  echo "FAIL: the tree does not pass the scan" >&2
+  exit 1
+fi
+echo "ok: the tree is clean"

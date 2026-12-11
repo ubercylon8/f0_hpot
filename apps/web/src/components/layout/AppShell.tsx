@@ -6,12 +6,18 @@ import {
   Keyboard,
   LayoutDashboard,
   LogOut,
+  ScrollText,
   Server,
   Settings,
+  ShieldAlert,
   Siren,
 } from "lucide-react";
-import { getApiKey, logout } from "../../api.js";
+import type { Permission } from "@f0/deception-shared";
+import { api, type ServerStatus } from "../../api.js";
 import { cn } from "@/lib/utils";
+import { usePoll } from "@/lib/use-poll";
+import { useSession } from "@/lib/session";
+import { InertText, inertString } from "@/lib/inert-text";
 import { Wordmark } from "../Wordmark.js";
 import { Button } from "../ui/button.js";
 import {
@@ -22,14 +28,61 @@ import {
   DialogTitle,
 } from "../ui/dialog.js";
 
-const NAV = [
+/** `permission`: shown only to a role that holds it (the API enforces it anyway). */
+const NAV: { to: string; label: string; icon: typeof Settings; end: boolean; permission?: Permission }[] = [
   { to: "/", label: "Dashboard", icon: LayoutDashboard, end: true },
   { to: "/tokens", label: "Tokens", icon: Crosshair, end: false },
   { to: "/incidents", label: "Incidents", icon: Siren, end: false },
   { to: "/agents", label: "Agents", icon: Server, end: false },
   { to: "/channels", label: "Alert Channels", icon: Bell, end: false },
+  { to: "/audit", label: "Audit", icon: ScrollText, end: false, permission: "audit:read" },
   { to: "/settings", label: "Settings", icon: Settings, end: false },
 ];
+
+function Banner({ testId, title, children }: { testId: string; title: string; children: React.ReactNode }) {
+  return (
+    <div
+      role="alert"
+      data-testid={testId}
+      className="flex items-start gap-3 rounded-lg border border-warning/40 bg-warning-dim px-4 py-3"
+    >
+      <ShieldAlert className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
+      <div className="text-sm">
+        <p className="font-medium text-warning">{title}</p>
+        <p className="mt-1 text-muted">{children}</p>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Standing risks, for admins only (the API sends the security fields only
+ * to them). Not dismissible: each stays while the risk does. Nothing shows
+ * until the status has loaded, so nothing flashes.
+ */
+function SecurityBanners() {
+  const { data: status } = usePoll<ServerStatus>(() => api.getStatus(), 30_000);
+  if (!status) return null;
+  const banners = [];
+  if (status.authOpenMode) {
+    banners.push(
+      <Banner key="open" testId="banner-open-mode" title="API is running in open mode">
+        F0_OPEN_MODE=1 is set and no credential exists (no access key, F0_ADMIN_TOKEN or F0_INTERNAL_SECRET):
+        anyone who can reach the console or the API acts as an admin. Create an access key in Settings to close it
+        (no restart needed).
+      </Banner>,
+    );
+  }
+  if (status.secretsAtRest === "plaintext") {
+    banners.push(
+      <Banner key="plaintext" testId="banner-plaintext" title="Secrets are stored unencrypted">
+        F0_MASTER_KEY is not set, so channel credentials, signing keys and captured credentials sit in plaintext
+        in the database file. Settings → Security says how to turn encryption on.
+      </Banner>,
+    );
+  }
+  return banners.length > 0 ? <div className="mb-4 space-y-2">{banners}</div> : null;
+}
 
 const SHORTCUTS = [
   { keys: "1 – 6", action: "Jump to Dashboard / Tokens / Incidents / Agents / Channels / Settings" },
@@ -40,6 +93,7 @@ const SHORTCUTS = [
 
 export function AppShell() {
   const navigate = useNavigate();
+  const { me, can, signOut } = useSession();
   const [helpOpen, setHelpOpen] = useState(false);
 
   useEffect(() => {
@@ -95,7 +149,7 @@ export function AppShell() {
           <p className="mt-1 font-mono text-[11px] text-faint">deception platform</p>
         </div>
         <nav className="flex-1 space-y-1 overflow-y-auto p-3">
-          {NAV.map(({ to, label, icon: Icon, end }) => (
+          {NAV.filter((n) => !n.permission || can(n.permission)).map(({ to, label, icon: Icon, end }) => (
             <NavLink
               key={to}
               to={to}
@@ -124,15 +178,23 @@ export function AppShell() {
             <Keyboard className="h-4 w-4" />
             shortcuts
           </Button>
-          {getApiKey() && (
+          {me && (
+            <div className="px-1 text-xs" data-testid="signed-in-as">
+              <p className="truncate text-foreground" title={inertString(me.label)}>
+                <InertText value={me.label} />
+              </p>
+              <p className="font-mono text-[11px] text-muted">{me.role}</p>
+            </div>
+          )}
+          {me && me.kind !== "anonymous" && (
             <Button
               variant="ghost"
               size="sm"
               className="w-full justify-start"
-              onClick={() => logout()}
+              onClick={() => void signOut()}
             >
               <LogOut className="h-4 w-4" />
-              log out
+              Sign out
             </Button>
           )}
           <p className="px-1 font-mono text-[10px] text-faint">f0_hpot console</p>
@@ -140,6 +202,8 @@ export function AppShell() {
       </aside>
       <main className="pl-60">
         <div className="mx-auto max-w-7xl px-6 py-6">
+          {/* Keyed by principal: a new sign-in reads the status afresh. */}
+          {can("keys:manage") && <SecurityBanners key={me?.id ?? "none"} />}
           <Outlet />
         </div>
       </main>

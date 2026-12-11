@@ -36,3 +36,8 @@ export function clockTimeSec(iso: string): string {
     hour12: false,
   });
 }
+
+/** Local date and time, medium date and short time: "Dec 18, 2026, 4:10 AM". */
+export function localDateTime(iso: string): string {
+  return new Date(iso).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+}

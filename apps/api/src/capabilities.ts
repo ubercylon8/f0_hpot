@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
+import { childEnv } from "./codesign.js";
 
 /**
  * Which host-dependent console actions can actually succeed here.
@@ -33,7 +34,11 @@ function onPath(tool: string): boolean {
   const override = process.env[`F0_${tool.toUpperCase()}`];
   if (override) return existsSync(override);
   try {
-    return !!execFileSync("which", [tool], { encoding: "utf8" }).trim();
+    return !!execFileSync("which", [tool], {
+      encoding: "utf8",
+      env: childEnv(),
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
   } catch {
     return false;
   }

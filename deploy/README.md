@@ -15,10 +15,29 @@ offers the exact `apt-get` command before running it) → questions → secrets
 → DNS records (verified) → binaries/GeoIP → `docker compose up` → health
 checks → first-run card with your console URL and admin token.
 
-Flags: `--reconfigure` (re-ask everything, secrets preserved),
-`--dry-run` (write `.env` + `Caddyfile`, stop before compose up).
+Flag: `--dry-run` (write `.env` + `Caddyfile`, stop before compose up).
+Re-running the installer asks the questions again and keeps every existing
+secret and every line of `.env` it does not own. To rotate a token, delete its
+line from `.env` and run the installer again; it never regenerates
+`F0_MASTER_KEY`.
 
-Runs as root or as a regular user with sudo. Preflight verifies docker
+`deploy/.env.example` holds no credential: `F0_ADMIN_TOKEN`,
+`F0_INTERNAL_SECRET` and `F0_ENROLLMENT_TOKEN` are empty there, and
+`docker compose up` refuses to start without the first two. If you write
+`.env` by hand, generate each with `openssl rand -hex 32`. A token whose
+value begins `change-me` (what an earlier example shipped) is public: the
+installer treats it as missing, generates a real one and says so, and the
+API and the gateway refuse to start with one. A token line in any form
+Compose reads (indented, `export NAME=value`, spaces around `=`, quoted)
+is understood and kept as it is; a line that names a token in a form
+Compose would not read (`NAME: value`) stops the installer before it
+writes anything, since it would otherwise generate a second token beside
+yours.
+
+Run it as your own account (a regular user; it uses sudo where it needs to).
+Running the whole installer as root is supported only when `deploy/` and
+every directory above it are not writable by uid 1000 (see "Unprivileged
+services"). Preflight verifies docker
 *daemon access* (not just the binary): if your user can't reach the
 socket it offers to add you to the docker group (effective next login)
 and finishes the current run through sudo; if the daemon isn't running
@@ -32,15 +51,38 @@ it offers `systemctl enable --now docker`.
 | Token base domain | attacker-facing token URLs + the DNS zone the gateway answers |
 | Console exposure | `private` (loopback, `ssh -L`) or `public` (ACME TLS, needs FQDN + email) |
 | Email-token domain | `F0_MAIL_DOMAINS` (MX target) |
-| Token-surface TLS | `http` (default) / `import` your wildcard cert / `on_demand` |
+| Token-surface TLS | `http` (default) / `import` your wildcard cert |
 | SMTP port | email-token ingest (default 2525; 25 if no MTA) |
 | GeoIP download | DB-IP city-lite (~62MB, optional, enables the world map) |
 | Binary build | cross-compile all 5 agent platforms with Go (optional) |
 
-Secrets (`F0_ADMIN_TOKEN`, `F0_INTERNAL_SECRET`, `F0_ENROLLMENT_TOKEN`)
+Secrets (`F0_ADMIN_TOKEN`, `F0_INTERNAL_SECRET`, `F0_ENROLLMENT_TOKEN`,
+and for a new install `F0_MASTER_KEY`)
 are generated for you and written to `deploy/.env` (mode 600). The admin
-token is shown **once** on the final card — the console runs in open mode
-until you create the first API key with it (Settings), so store it.
+token is shown **once** on the final card, so store it. Sign in with it and
+create an access key with a role for each person (Settings), then keep the
+admin token for recovery. The compose file requires `F0_ADMIN_TOKEN` and
+`F0_INTERNAL_SECRET`, so this deployment never runs in open mode (an API
+with no admin token, no internal secret and no access key refuses to start
+unless `F0_OPEN_MODE=1`).
+
+Every run of the installer asks the questions again and keeps the secrets
+already in `deploy/.env`, and every line of it the installer does not
+write. To rotate `F0_ADMIN_TOKEN`, `F0_INTERNAL_SECRET` or
+`F0_ENROLLMENT_TOKEN`, delete its line and run the installer again. Never
+delete `F0_MASTER_KEY`.
+
+`F0_MASTER_KEY` encrypts the secrets the API stores. The installer writes it
+once, for a new install, and never changes or adds one on an existing `.env`:
+a database sealed under a key that is then replaced cannot be read. An
+existing install without one is told so and stays unencrypted until you add
+one (see "Encrypting secrets at rest" in `CHANGELOG.md`). It is never printed.
+**Back the `.env` up separately from the database**: a backup that holds both
+protects nothing.
+
+The Caddyfile sends `Content-Security-Policy`, `X-Content-Type-Options`,
+`X-Frame-Options`, `Referrer-Policy` and `Permissions-Policy` for the console,
+and `Strict-Transport-Security` (one year) on the HTTPS site only.
 
 ## DNS records (the installer prints and verifies these)
 
@@ -79,7 +121,7 @@ not carry — build releases on a host checkout instead.
 | Surface | Exposure | Ports |
 |---|---|---|
 | Gateway (attacker reach-back) | public IP | 80/tcp (HTTP triggers), 53/udp (DNS), SMTP |
-| Token TLS (import/on-demand) | public IP | 443/tcp |
+| Token TLS (`import`) | public IP | 443/tcp |
 | Console + API proxy | loopback (default) or public | 8080 (private) / 443 (public; TLS-ALPN ACME — the gateway owns :80, so use `https://` explicitly) |
 | API | internal only | — |
 
@@ -90,7 +132,7 @@ Private console access: `ssh -L 8080:127.0.0.1:8080 <user>@<host>` →
 
 Caddy (the `console` service) sits in front of the API for every console
 request, and in front of the gateway for HTTPS token hits when
-`TOKEN_TLS_MODE` is not `http`. Without help, both would see Caddy's address
+`TOKEN_TLS_MODE` is `import`. Without help, both would see Caddy's address
 as every client's: the API's rate limit would put the whole console and every
 agent in one bucket, and every HTTPS token hit would share one source IP.
 
@@ -109,6 +151,27 @@ attacker-controlled.
 - Change `F0_COMPOSE_SUBNET` and `F0_PROXY_IP` together, and only if the
   default subnet collides with a network the host already has; the address
   must lie inside the subnet.
+- On the API the same setting decides whether the console's session cookie
+  is marked `Secure` (from `X-Forwarded-Proto`) and which host the
+  cross-site check compares a request's `Origin` with (`X-Forwarded-Host`).
+  Behind a proxy of your own, set it to that proxy's address.
+
+**A proxy of your own in front of the console must not send its own
+`Authorization` header on to the API.** The API takes an `Authorization`
+header, when there is one, as the caller's credential and then does not
+read the session cookie. A proxy that asks for HTTP basic authentication
+and forwards that header therefore makes every console call answer `401`,
+however the user signed in. Strip it at the proxy. In Caddy:
+
+```
+reverse_proxy 127.0.0.1:8080 {
+	header_up -Authorization
+}
+```
+
+API clients that send a bearer access key need that header to arrive: give
+them a route that does not pass through the basic-auth proxy, or do not
+strip it for them.
 
 **Upgrading an existing deployment:** the fixed subnet and address are a
 change to the compose network, which `up -d` does not apply to a network
@@ -122,6 +185,109 @@ docker compose -f deploy/docker-compose.yml up -d --build
 `down` keeps the named volumes (the database, Caddy's certificates); it
 removes the containers and the network only. After that, ordinary upgrades
 are `up -d --build` again.
+
+## Unprivileged services
+
+Every service runs as uid and gid 1000 (the user each image declares) and
+holds no capability, not even in its bounding set, with `no-new-privileges`
+set. A host account with uid 1000 therefore has the same uid as every
+service process (see the security notes).
+
+**Building the images** needs BuildKit, the default builder of current
+Docker (the `Dockerfile` uses `COPY --chmod`), and installs exactly the
+dependencies in `pnpm-lock.yaml` (`pnpm install --frozen-lockfile`): a
+build from a checkout whose lock file does not match its `package.json`
+files fails rather than resolving new versions.
+
+**Low ports.** The gateway (80, 53 and the SMTP port, 25 if you chose it) and
+Caddy (443) bind their ports as uid 1000 because the compose file sets
+`net.ipv4.ip_unprivileged_port_start=0` in their own network namespace. That
+needs a daemon that allows `net.*` sysctls in a container's network
+namespace (Docker's `docker run` reference: they are namespaced, and not
+allowed with `--network=host`; Docker Engine 20.10.0 added such a default
+for unprivileged ports) and a kernel that has the setting: check that
+`/proc/sys/net/ipv4/ip_unprivileged_port_start` exists on the host. Without
+it the containers do not start, and `up` reports
+`OCI runtime create failed: … open sysctl net.ipv4.ip_unprivileged_port_start file: … No such file or directory`
+(or `… not allowed in host network namespace` under host networking). A
+service that came up without the setting would log
+`listen EACCES: permission denied 0.0.0.0:80`. Under rootless Docker the host
+side of a published port below 1024 also needs, per Docker's rootless
+documentation, `CAP_NET_BIND_SERVICE` on `rootlesskit` or
+`net.ipv4.ip_unprivileged_port_start=0` on the host itself.
+
+**init-perms.** A one-shot service runs before the api and console: it gives
+the api's data volume, `deploy/release-bin`, `deploy/certs` and Caddy's data
+and config volumes to uid 1000, then exits. It runs as root with `CHOWN` and
+`DAC_READ_SEARCH` only, no network and a read-only root file system, changes
+only what is not 1000's yet, and on every start after the first finds
+nothing to change. It never descends through a symbolic link and changes a
+link itself rather than its target. Before changing an entry it enters the
+entry's directory and checks that the directory resolves to the path it
+listed, so a directory on the way that was replaced by a link after the
+listing stops the run, with nothing more changed. Not detected: a real
+directory renamed into the place of a listed one (it resolves to the same
+path; doing that needs write access to both parent directories on the same
+file system, which is the same as being able to put it there before the run,
+when it would have been handed over anyway), and a replacement in the instant
+between the check and the change. Either can only give something inside the
+directories it mounts to uid 1000. `docker compose ps -a`
+shows it as `exited (0)`: that is expected. If it cannot hand something over
+it exits non-zero, the api and console do not start, and
+`docker compose -f deploy/docker-compose.yml logs init-perms` names the path.
+
+**Upgrading from a version that ran as root:** the first start after the
+upgrade changes the owner of the data volume, Caddy's volumes,
+`deploy/release-bin` and `deploy/certs` on the host to uid 1000, and they stay
+so. Your own account (unless it is uid 1000) can then no longer write to
+those directories: change them with `sudo`, or let the installer do it. A
+re-run of the installer places the imported certificate and key and the
+agent binaries through the `init-perms` image, run as uid 1000 with every
+capability dropped and none added (its effective and bounding sets are
+empty), no network, a read-only root file system, and only the one directory
+it writes to mounted; the data goes in on standard input. It uses the same
+`docker` (or `sudo docker`) as everything else, so run the installer as
+your own account: it needs no root of its own for these two directories.
+Files put into those directories as root are handed over at the next `up`.
+
+**Security notes:**
+
+- A host account with uid 1000 has the same uid as every service process,
+  and those processes hold no capabilities that set them apart: treat such
+  an account as having full control of the deployment. It can read and
+  write the data volume, `deploy/certs` (an imported TLS private key
+  included) and `deploy/release-bin` (the agent binaries the console
+  serves), read the services' environment, which holds the master key,
+  the admin token and the internal secret, and signal the services. Make
+  sure no interactive or shared account on the host has uid 1000:
+  `getent passwd 1000` prints nothing when none does. Where one must
+  exist, at least keep token TLS on `http` instead of importing a key.
+- The installer writes into `deploy/certs` and `deploy/release-bin` without
+  ever acting on a name it did not just create, but it does not guard
+  against `deploy/` itself, or a directory above it, being swapped. That is
+  only possible for an account that can write `deploy/` or a directory
+  above it, which uid 1000 cannot on an ordinary checkout. Run the whole
+  installer as root only when that holds (`ls -ld` each of them: none owned
+  by uid 1000 nor writable by its group or by all).
+- The imported key is written 0600 and the certificate 0644, whatever the
+  modes of the files you pointed the installer at.
+- Copy files into `deploy/certs`, never hard-link them: a hard link is the
+  same file, and the next start would give the original to uid 1000 too.
+- Under a rootless daemon, uid 1000 in the containers is a subordinate uid on
+  the host: the host-side owner of those directories and volumes is that
+  uid, not 1000. Not exercised.
+- **userns-remap is not supported as installed.** With it, root in
+  `init-perms` is a subordinate uid, and the kernel lets it change the owner
+  only of files whose host owner is inside the daemon's uid map; the
+  installer creates `deploy/release-bin` and `deploy/certs` as your account,
+  which is outside it, so `init-perms` fails on them and nothing starts. If
+  you use userns-remap, create those two directories before the first start,
+  owned by the host uid and gid that container uid and gid 1000 map to (the
+  start of the remap user's range in `/etc/subuid` and `/etc/subgid`, plus
+  1000), for example
+  `sudo install -d -o $((SUBUID_START + 1000)) -g $((SUBGID_START + 1000)) deploy/release-bin deploy/certs`.
+  The installer then writes into them through the `init-perms` image. This
+  has not been exercised.
 
 ## Operations
 

@@ -1,9 +1,13 @@
-import { useEffect, useState } from "react";
-import { DownloadCloud, Hammer, KeyRound, Plus, RefreshCw, ShieldCheck, Terminal, Trash2, Upload } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { useSearchParams } from "react-router-dom";
+import { sensorKindSchema, type SensorKind } from "@f0/deception-shared";
+import { DownloadCloud, Hammer, KeyRound, Plus, RefreshCw, RotateCcw, ShieldCheck, Terminal, Trash2, Upload } from "lucide-react";
 import { toast } from "sonner";
-import { api, downloadFile, type AgentRow, type Capabilities, type CodeSignCertRow, type DeploymentRow, type EnrollmentTokenRow, type ReleaseKeyRow, type TokenRow } from "../api.js";
+import { api, ApiError, downloadFile, type AgentRow, type Capabilities, type CodeSignCertRow, type DeploymentRow, type EnrollmentTokenRow, type ReleaseKeyRow, type SensorRow, type TokenRow } from "../api.js";
 import { usePoll } from "@/lib/use-poll";
-import { timeAgo } from "@/lib/time";
+import { Can, useSession } from "@/lib/session";
+import { InertText, inertString } from "@/lib/inert-text";
+import { clockTime, localDateTime, timeAgo } from "@/lib/time";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { CopyButton } from "@/components/CopyButton";
 import { ConfirmButton } from "@/components/ConfirmButton";
@@ -44,6 +48,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 
 /** Checkbox selection state shared by the four removable lists on this page. */
@@ -145,6 +150,225 @@ function OnlineDot({ agent }: { agent: AgentRow }) {
   );
 }
 
+/**
+ * How far a sensor's report may trail its agent's last heartbeat before it
+ * is marked old. Every heartbeat carries the state of each running sensor,
+ * and the API writes `stateAt` and `lastSeenAt` from one clock in one
+ * transaction, so a sensor the agent still reports trails by nothing. A gap
+ * means heartbeats came without it: the agent no longer runs it, or it is
+ * past the 64 states one heartbeat takes. Five minutes is five heartbeats at
+ * the default interval (60 s; the console is not told the configured one),
+ * and leaves room for an enrollment, which also sets lastSeenAt, before
+ * the first heartbeat after it.
+ */
+const OLD_REPORT_MS = 5 * 60_000;
+
+/** Whether the sensor's report trails the agent's last heartbeat by more than OLD_REPORT_MS. */
+function reportIsOld(sensor: SensorRow, lastSeenAt: string | null): boolean {
+  if (!sensor.stateAt || !lastSeenAt) return false;
+  return Date.parse(lastSeenAt) - Date.parse(sensor.stateAt) > OLD_REPORT_MS;
+}
+
+const OLD_REPORT_NOTE =
+  "older than the agent's last heartbeat by more than five minutes: the agent has stopped reporting this sensor";
+
+/**
+ * When the state was reported. In the table: the relative time, a focusable
+ * control whose name and tooltip carry the exact time. In the drawer: both
+ * as text.
+ */
+function ReportTime({ stateAt, old, full }: { stateAt: string; old: boolean; full: boolean }) {
+  const exact = localDateTime(stateAt);
+  if (full) {
+    return (
+      <span className={old ? "text-[11px] text-warning" : "text-[11px] text-faint"}>
+        reported {timeAgo(stateAt)} ({exact}){old ? `, ${OLD_REPORT_NOTE}` : ""}
+      </span>
+    );
+  }
+  return (
+    <>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <button
+            type="button"
+            aria-label={`reported ${timeAgo(stateAt)} (${exact})${old ? `, ${OLD_REPORT_NOTE}` : ""}`}
+            className="cursor-help rounded-sm text-[11px] text-faint underline decoration-dotted underline-offset-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+          >
+            {timeAgo(stateAt)}
+          </button>
+        </TooltipTrigger>
+        <TooltipContent>
+          reported {exact}
+          {old ? `, ${OLD_REPORT_NOTE}` : ""}
+        </TooltipContent>
+      </Tooltip>
+      {old && (
+        <Badge variant="medium" className="text-[10px]" aria-hidden>
+          old
+        </Badge>
+      )}
+    </>
+  );
+}
+
+/**
+ * A sensor's state as its agent last reported it: "running", "failed" or
+ * "unknown" (explained in a tooltip), when it was reported (marked old when
+ * it trails the agent's last heartbeat, see OLD_REPORT_MS), its panic count
+ * when above zero, and a failure's text (the agent's words, shown inert).
+ * In the table (`full` false) the failure text is cut to three lines; the
+ * drawer (`full`) shows all of it.
+ */
+function SensorStateLine({
+  sensor,
+  lastSeenAt,
+  full = false,
+}: {
+  sensor: SensorRow;
+  lastSeenAt: string | null;
+  full?: boolean;
+}) {
+  return (
+    <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
+      {sensor.state === "running" && <span className="text-accent">running</span>}
+      {sensor.state === "failed" && <span className="text-danger">failed</span>}
+      {sensor.state === "unknown" && (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <span tabIndex={0} className="cursor-help text-faint underline decoration-dotted underline-offset-2">
+              unknown
+            </span>
+          </TooltipTrigger>
+          <TooltipContent>
+            The agent has not reported this sensor&apos;s state yet, or the sensors were just saved: it reports
+            on its next heartbeat.
+          </TooltipContent>
+        </Tooltip>
+      )}
+      {sensor.stateAt && <ReportTime stateAt={sensor.stateAt} old={reportIsOld(sensor, lastSeenAt)} full={full} />}
+      {sensor.panics > 0 && (
+        <span className="text-warning">
+          {sensor.panics} panic{sensor.panics === 1 ? "" : "s"}
+        </span>
+      )}
+      {sensor.state === "failed" && sensor.stateError && (
+        <span
+          className={
+            full
+              ? "min-w-0 basis-full text-danger/80 wrap-anywhere"
+              : "line-clamp-3 min-w-0 basis-full text-danger/80 wrap-anywhere"
+          }
+        >
+          <InertText value={sensor.stateError} />
+        </span>
+      )}
+    </span>
+  );
+}
+
+/** Whether the agent's re-enrollment window is open now. */
+function reenrollOpen(agent: AgentRow): agent is AgentRow & { reenrollUntil: string } {
+  return agent.reenrollUntil !== null && Date.parse(agent.reenrollUntil) > Date.now();
+}
+
+/**
+ * "Allow re-enrollment": one enrollment under this agent's hostname, within
+ * the hour, replaces its key. The API's refusal to a host that enrolls
+ * again names this control, so its label stays exactly that.
+ */
+function ReenrollSection({ agent, onChanged }: { agent: AgentRow; onChanged: () => void }) {
+  const [confirming, setConfirming] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const cancel = useRef<HTMLButtonElement>(null);
+  const returnFocus = useRef(false);
+
+  useEffect(() => setConfirming(false), [agent.id]);
+
+  // Opening puts focus on cancel, the choice that changes nothing; closing
+  // by cancel or by success gives it back to the trigger.
+  useEffect(() => {
+    if (confirming) cancel.current?.focus();
+    else if (returnFocus.current) {
+      returnFocus.current = false;
+      trigger.current?.focus();
+    }
+  }, [confirming]);
+
+  function close() {
+    returnFocus.current = true;
+    setConfirming(false);
+  }
+
+  async function allow() {
+    setBusy(true);
+    try {
+      await api.allowReenroll(agent.id);
+      toast.success("re-enrollment allowed for one hour");
+      close();
+      onChanged();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) {
+        // Retired from another session meanwhile: the reload drops it.
+        toast.error("This agent was retired meanwhile: there is nothing to re-enroll.");
+        setConfirming(false);
+        onChanged();
+      } else {
+        toast.error(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="space-y-2">
+      <h3 className="text-xs font-medium uppercase tracking-wider text-faint">Re-enrollment</h3>
+      {reenrollOpen(agent) && (
+        <p className="text-xs text-warning wrap-anywhere" title={localDateTime(agent.reenrollUntil)}>
+          Open until {clockTime(agent.reenrollUntil)}: the next enrollment from a host named{" "}
+          <InertText value={agent.hostname} className="font-mono" /> replaces this agent&apos;s key.
+        </p>
+      )}
+      {confirming ? (
+        <div
+          role="group"
+          aria-label="Confirm allow re-enrollment"
+          className="space-y-2 rounded-md border border-warning/30 bg-warning-dim p-3 text-xs"
+        >
+          <p className="text-foreground wrap-anywhere">
+            Allow one enrollment from a host named <InertText value={agent.hostname} className="font-mono" /> within
+            one hour. It replaces this agent&apos;s key: the agent keeps its id, sensors and history, and the key it
+            has now stops working.
+          </p>
+          <p className="text-muted">
+            Use it when this host was rebuilt or its agent reinstalled, and its enrollment is refused because the
+            name is already enrolled.
+          </p>
+          <p className="text-warning">
+            Do not use it for an enrollment request you did not expect: whoever enrolls under this name within the
+            hour takes this agent over.
+          </p>
+          <div className="flex gap-2">
+            <Button size="sm" disabled={busy} onClick={() => void allow()}>
+              {busy ? "allowing…" : "confirm allow re-enrollment"}
+            </Button>
+            <Button ref={cancel} variant="outline" size="sm" onClick={close}>
+              cancel
+            </Button>
+          </div>
+        </div>
+      ) : (
+        <Button ref={trigger} variant="outline" size="sm" onClick={() => setConfirming(true)}>
+          <RotateCcw className="h-3.5 w-3.5" />
+          Allow re-enrollment
+        </Button>
+      )}
+    </div>
+  );
+}
+
 const AGENT_OS_OPTIONS = [
   { id: "linux-amd64", label: "Linux · amd64", binary: "f0-deception-agent-linux-amd64", kind: "shell", note: "installs as a systemd service" },
   { id: "linux-arm64", label: "Linux · arm64", binary: "f0-deception-agent-linux-arm64", kind: "shell", note: "installs as a systemd service" },
@@ -184,7 +408,7 @@ function AddAgentDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (
   // otherwise the env bootstrap token.
   const token = fresh?.token ?? bootstrap;
   const tokenNote = fresh
-    ? `using new token "${fresh.label}" (shown now — store it)`
+    ? `using new token "${inertString(fresh.label)}" (shown now — store it)`
     : bootstrap
       ? "using the F0_ENROLLMENT_TOKEN bootstrap value"
       : null;
@@ -223,7 +447,7 @@ function AddAgentDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (
       setFresh(created);
       setLabel("");
       setExpires("");
-      toast.success(`enrollment token "${created.label}" created`);
+      toast.success(`enrollment token "${inertString(created.label)}" created`);
       reload();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
@@ -314,7 +538,9 @@ function AddAgentDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (
             )}
             {managed.map((t) => (
               <div key={t.id} className="flex items-center gap-3 text-xs">
-                <Badge variant="outline">{t.label}</Badge>
+                <Badge variant="outline">
+                  <InertText value={t.label} />
+                </Badge>
                 <span className="text-muted">
                   {t.uses} use(s)
                   {t.lastUsedAt ? ` · last ${timeAgo(t.lastUsedAt)}` : ""}
@@ -327,7 +553,7 @@ function AddAgentDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (
                     void api
                       .deleteEnrollmentToken(t.id)
                       .then(() => {
-                        toast.success(`token "${t.label}" deleted`);
+                        toast.success(`token "${inertString(t.label)}" deleted`);
                         reload();
                       })
                       .catch((err: unknown) =>
@@ -341,8 +567,8 @@ function AddAgentDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (
 
           <p className="text-xs text-faint">
             The enrollment token authenticates the host once; the agent receives
-            its own key at enrollment. Re-running with the same hostname re-keys
-            the existing agent.
+            its own key at enrollment. A host that is already enrolled is refused
+            until you choose Allow re-enrollment in its drawer.
           </p>
         </div>
       </DialogContent>
@@ -357,6 +583,7 @@ function SigningKeysCard() {
   const [version, setVersion] = useState("");
   const [busy, setBusy] = useState(false);
   const sel = useSelection();
+  const canWrite = useSession().can("releases:write");
 
   const reload = () => api.listReleaseKeys().then(setKeys).catch(() => setKeys([]));
   useEffect(() => {
@@ -385,7 +612,7 @@ function SigningKeysCard() {
     setBusy(true);
     try {
       const r = await api.signReleases(signKey, version.trim() || undefined);
-      toast.success(`signed manifest ${r.version} covering ${r.files.length} file(s)`);
+      toast.success(`signed manifest ${inertString(r.version)} covering ${r.files.length} file(s)`);
       setVersion("");
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
@@ -406,7 +633,7 @@ function SigningKeysCard() {
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-3">
-        {sel.sel.size > 0 && (
+        {canWrite && sel.sel.size > 0 && (
           <SelectionBar
             count={sel.sel.size}
             label="delete keys"
@@ -426,84 +653,96 @@ function SigningKeysCard() {
             }}
           />
         )}
-        <label className="flex items-center gap-2 text-[11px] text-faint">
-          <input
-            type="checkbox"
-            className="h-3 w-3 accent-accent"
-            checked={(keys ?? []).length > 0 && (keys ?? []).every((k) => sel.sel.has(k.id))}
-            onChange={() => sel.toggleAll((keys ?? []).map((k) => k.id))}
-          />
-          select all
-        </label>
-        {(keys ?? []).map((k) => (
-          <div key={k.id} className="flex items-center gap-3 text-xs">
+        {canWrite && (
+          <label className="flex items-center gap-2 text-[11px] text-faint">
             <input
               type="checkbox"
               className="h-3 w-3 accent-accent"
-              checked={sel.sel.has(k.id)}
-              onChange={() => sel.toggle(k.id)}
+              checked={(keys ?? []).length > 0 && (keys ?? []).every((k) => sel.sel.has(k.id))}
+              onChange={() => sel.toggleAll((keys ?? []).map((k) => k.id))}
             />
-            <Badge variant="outline">{k.label}</Badge>
+            select all
+          </label>
+        )}
+        {(keys ?? []).map((k) => (
+          <div key={k.id} className="flex items-center gap-3 text-xs">
+            {canWrite && (
+              <input
+                type="checkbox"
+                className="h-3 w-3 accent-accent"
+                checked={sel.sel.has(k.id)}
+                onChange={() => sel.toggle(k.id)}
+              />
+            )}
+            <Badge variant="outline">
+              <InertText value={k.label} />
+            </Badge>
             <span className="font-mono text-faint">{k.id}</span>
             <span className="min-w-0 flex-1 truncate font-mono text-muted">{k.publicKey}</span>
             <CopyButton value={k.publicKey} label="copy embeddable public key" />
             <span className="shrink-0 text-faint">{new Date(k.createdAt).toLocaleDateString()}</span>
-            <ConfirmButton
-              label="delete"
-              title="delete key (deployed agents keep their embedded public key)"
-              onConfirm={() =>
-                void api
-                  .deleteReleaseKey(k.id)
-                  .then(() => {
-                    toast.success(`key "${k.label}" deleted`);
-                    void reload();
-                  })
-                  .catch((err: unknown) =>
-                    toast.error(err instanceof Error ? err.message : String(err)),
-                  )
-              }
-            />
+            <Can permission="releases:write">
+              <ConfirmButton
+                label="delete"
+                title="delete key (deployed agents keep their embedded public key)"
+                onConfirm={() =>
+                  void api
+                    .deleteReleaseKey(k.id)
+                    .then(() => {
+                      toast.success(`key "${inertString(k.label)}" deleted`);
+                      void reload();
+                    })
+                    .catch((err: unknown) =>
+                      toast.error(err instanceof Error ? err.message : String(err)),
+                    )
+                }
+              />
+            </Can>
           </div>
         ))}
         {(keys ?? []).length === 0 && (
-          <p className="text-xs text-faint">No signing keys yet — generate one below.</p>
+          <p className="text-xs text-faint">
+            {canWrite ? "No signing keys yet — generate one below." : "No signing keys yet."}
+          </p>
         )}
-        <div className="flex flex-wrap items-center gap-2 pt-1">
-          <Input
-            placeholder="key label (e.g. prod-2026)"
-            value={label}
-            onChange={(e) => setLabel(e.target.value)}
-            className="h-8 w-52"
-          />
-          <Button size="sm" variant="outline" disabled={busy} onClick={() => void generate()}>
-            generate key
-          </Button>
-        </div>
-        {(keys ?? []).length > 0 && (
-          <div className="flex flex-wrap items-center gap-2 border-t border-border pt-3">
-            <Select value={signKey} onValueChange={setSignKey}>
-              <SelectTrigger className="h-8 w-52">
-                <SelectValue placeholder="sign with key…" />
-              </SelectTrigger>
-              <SelectContent>
-                {(keys ?? []).map((k) => (
-                  <SelectItem key={k.id} value={k.id}>
-                    {k.label} ({k.id})
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+        <Can permission="releases:write">
+          <div className="flex flex-wrap items-center gap-2 pt-1">
             <Input
-              placeholder="version (default: dev-<date>)"
-              value={version}
-              onChange={(e) => setVersion(e.target.value)}
+              placeholder="key label (e.g. prod-2026)"
+              value={label}
+              onChange={(e) => setLabel(e.target.value)}
               className="h-8 w-52"
             />
-            <Button size="sm" disabled={busy || !signKey} onClick={() => void sign()}>
-              sign release dir
+            <Button size="sm" variant="outline" disabled={busy} onClick={() => void generate()}>
+              generate key
             </Button>
           </div>
-        )}
+          {(keys ?? []).length > 0 && (
+            <div className="flex flex-wrap items-center gap-2 border-t border-border pt-3">
+              <Select value={signKey} onValueChange={setSignKey}>
+                <SelectTrigger className="h-8 w-52">
+                  <SelectValue placeholder="sign with key…" />
+                </SelectTrigger>
+                <SelectContent>
+                  {(keys ?? []).map((k) => (
+                    <SelectItem key={k.id} value={k.id}>
+                      <InertText value={k.label} /> ({k.id})
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <Input
+                placeholder="version (default: dev-<date>)"
+                value={version}
+                onChange={(e) => setVersion(e.target.value)}
+                className="h-8 w-52"
+              />
+              <Button size="sm" disabled={busy || !signKey} onClick={() => void sign()}>
+                sign release dir
+              </Button>
+            </div>
+          )}
+        </Can>
       </CardContent>
     </Card>
   );
@@ -515,6 +754,7 @@ function ReleasesCard() {
   const [version, setVersion] = useState("v1.0.0");
   const [busy, setBusy] = useState(false);
   const sel = useSelection();
+  const canWrite = useSession().can("releases:write");
 
   const [caps, setCaps] = useState<Capabilities | null>(null);
 
@@ -573,31 +813,33 @@ function ReleasesCard() {
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-1.5">
-        <div className="flex flex-wrap items-center gap-2 pb-2">
-          <Input
-            placeholder="v1.0.0"
-            value={version}
-            onChange={(e) => setVersion(e.target.value)}
-            className="h-8 w-36 font-mono"
-          />
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={busy || !canBuild}
-            title={canBuild ? undefined : buildBlockedReason}
-            onClick={() => void build()}
-          >
-            <Hammer className="h-3.5 w-3.5" />
-            {busy ? "building…" : "build binaries"}
-          </Button>
-          {busy && (
-            <span className="text-xs text-faint">cross-compiling 5 platforms, ~1 min</span>
-          )}
-          {!canBuild && buildBlockedReason && (
-            <span className="text-xs text-faint">unavailable — {buildBlockedReason}</span>
-          )}
-        </div>
-        {sel.sel.size > 0 && (
+        <Can permission="releases:write">
+          <div className="flex flex-wrap items-center gap-2 pb-2">
+            <Input
+              placeholder="v1.0.0"
+              value={version}
+              onChange={(e) => setVersion(e.target.value)}
+              className="h-8 w-36 font-mono"
+            />
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={busy || !canBuild}
+              title={canBuild ? undefined : buildBlockedReason}
+              onClick={() => void build()}
+            >
+              <Hammer className="h-3.5 w-3.5" />
+              {busy ? "building…" : "build binaries"}
+            </Button>
+            {busy && (
+              <span className="text-xs text-faint">cross-compiling 5 platforms, ~1 min</span>
+            )}
+            {!canBuild && buildBlockedReason && (
+              <span className="text-xs text-faint">unavailable — {buildBlockedReason}</span>
+            )}
+          </div>
+        </Can>
+        {canWrite && sel.sel.size > 0 && (
           <SelectionBar
             count={sel.sel.size}
             label="delete files"
@@ -613,24 +855,28 @@ function ReleasesCard() {
           <p className="text-xs text-faint">No release binaries found.</p>
         ) : (
           <>
-            <label className="flex items-center gap-2 text-[11px] text-faint">
-              <input
-                type="checkbox"
-                className="h-3 w-3 accent-accent"
-                checked={files.every((f) => sel.sel.has(f.filename))}
-                onChange={() => sel.toggleAll(files.map((f) => f.filename))}
-              />
-              select all
-            </label>
+            {canWrite && (
+              <label className="flex items-center gap-2 text-[11px] text-faint">
+                <input
+                  type="checkbox"
+                  className="h-3 w-3 accent-accent"
+                  checked={files.every((f) => sel.sel.has(f.filename))}
+                  onChange={() => sel.toggleAll(files.map((f) => f.filename))}
+                />
+                select all
+              </label>
+            )}
             {files.map((f) => (
               <div key={f.filename} className="flex items-center justify-between text-sm">
                 <span className="flex items-center gap-2 font-mono text-xs">
-                  <input
-                    type="checkbox"
-                    className="h-3 w-3 accent-accent"
-                    checked={sel.sel.has(f.filename)}
-                    onChange={() => sel.toggle(f.filename)}
-                  />
+                  {canWrite && (
+                    <input
+                      type="checkbox"
+                      className="h-3 w-3 accent-accent"
+                      checked={sel.sel.has(f.filename)}
+                      onChange={() => sel.toggle(f.filename)}
+                    />
+                  )}
                   {f.filename}
                 </span>
                 <span className="flex items-center gap-2 text-xs text-muted">
@@ -648,21 +894,23 @@ function ReleasesCard() {
                   >
                     download
                   </Button>
-                  <ConfirmButton
-                    label="delete"
-                    title={`delete ${f.filename}`}
-                    onConfirm={() =>
-                      void api
-                        .deleteRelease(f.filename)
-                        .then(() => {
-                          toast.success(`deleted ${f.filename}`);
-                          void reload();
-                        })
-                        .catch((err: unknown) =>
-                          toast.error(err instanceof Error ? err.message : String(err)),
-                        )
-                    }
-                  />
+                  <Can permission="releases:write">
+                    <ConfirmButton
+                      label="delete"
+                      title={`delete ${f.filename}`}
+                      onConfirm={() =>
+                        void api
+                          .deleteRelease(f.filename)
+                          .then(() => {
+                            toast.success(`deleted ${f.filename}`);
+                            void reload();
+                          })
+                          .catch((err: unknown) =>
+                            toast.error(err instanceof Error ? err.message : String(err)),
+                          )
+                      }
+                    />
+                  </Can>
                 </span>
               </div>
             ))}
@@ -683,6 +931,7 @@ function CodeSigningCard() {
   const [upPass, setUpPass] = useState("");
   const [busy, setBusy] = useState(false);
   const sel = useSelection();
+  const canWrite = useSession().can("releases:write");
 
   const [caps, setCaps] = useState<Capabilities | null>(null);
   // Two different tools: signing a binary needs osslsigncode, while
@@ -729,7 +978,7 @@ function CodeSigningCard() {
       await api.uploadCodeSignCert(upLabel.trim(), b64, upPass);
       setUpLabel("");
       setUpPass("");
-    }, `certificate "${upLabel.trim()}" stored`);
+    }, `certificate "${inertString(upLabel.trim())}" stored`);
   }
 
   return (
@@ -756,7 +1005,7 @@ function CodeSigningCard() {
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-3">
-        {sel.sel.size > 0 && (
+        {canWrite && sel.sel.size > 0 && (
           <SelectionBar
             count={sel.sel.size}
             label="delete certs"
@@ -776,125 +1025,136 @@ function CodeSigningCard() {
             }}
           />
         )}
-        <label className="flex items-center gap-2 text-[11px] text-faint">
-          <input
-            type="checkbox"
-            className="h-3 w-3 accent-accent"
-            checked={(certs ?? []).length > 0 && (certs ?? []).every((c) => sel.sel.has(c.id))}
-            onChange={() => sel.toggleAll((certs ?? []).map((c) => c.id))}
-          />
-          select all
-        </label>
-        {(certs ?? []).map((c) => (
-          <div key={c.id} className="flex items-center gap-3 text-xs">
+        {canWrite && (
+          <label className="flex items-center gap-2 text-[11px] text-faint">
             <input
               type="checkbox"
               className="h-3 w-3 accent-accent"
-              checked={sel.sel.has(c.id)}
-              onChange={() => sel.toggle(c.id)}
+              checked={(certs ?? []).length > 0 && (certs ?? []).every((c) => sel.sel.has(c.id))}
+              onChange={() => sel.toggleAll((certs ?? []).map((c) => c.id))}
             />
-            <Badge variant="outline">{c.label}</Badge>
-            <span className="min-w-0 flex-1 truncate text-muted" title={c.subject}>
-              {c.subject}
+            select all
+          </label>
+        )}
+        {(certs ?? []).map((c) => (
+          <div key={c.id} className="flex items-center gap-3 text-xs">
+            {canWrite && (
+              <input
+                type="checkbox"
+                className="h-3 w-3 accent-accent"
+                checked={sel.sel.has(c.id)}
+                onChange={() => sel.toggle(c.id)}
+              />
+            )}
+            <Badge variant="outline">
+              <InertText value={c.label} />
+            </Badge>
+            <span className="min-w-0 flex-1 truncate text-muted" title={inertString(c.subject)}>
+              <InertText value={c.subject} />
             </span>
             <span className="shrink-0 text-faint">
               expires {new Date(c.notAfter).toLocaleDateString()}
             </span>
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={busy || !canSign}
-              title={canSign ? undefined : signBlockedReason}
-              onClick={() => {
-                setBusy(true);
-                void api
-                  .codeSignRelease(c.id)
-                  .then((r) =>
-                    toast.success(
-                      `signed ${r.signed.length} binary(ies) with ${c.label}` +
-                        (r.skipped.length ? ` — skipped: ${r.skipped.join(", ")}` : ""),
-                    ),
-                  )
-                  .catch((err: unknown) =>
-                    toast.error(err instanceof Error ? err.message : String(err)),
-                  )
-                  .finally(() => setBusy(false));
-              }}
-            >
-              sign binaries
-            </Button>
-            <ConfirmButton
-              label="delete"
-              busy={busy}
-              onConfirm={() => void run(() => api.deleteCodeSignCert(c.id), `cert "${c.label}" deleted`)}
-            />
+            <Can permission="releases:write">
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={busy || !canSign}
+                title={canSign ? undefined : signBlockedReason}
+                onClick={() => {
+                  setBusy(true);
+                  void api
+                    .codeSignRelease(c.id)
+                    .then((r) =>
+                      toast.success(
+                        `signed ${r.signed.length} binary(ies) with ${inertString(c.label)}` +
+                          (r.skipped.length ? ` — skipped: ${r.skipped.join(", ")}` : ""),
+                      ),
+                    )
+                    .catch((err: unknown) =>
+                      toast.error(err instanceof Error ? err.message : String(err)),
+                    )
+                    .finally(() => setBusy(false));
+                }}
+              >
+                sign binaries
+              </Button>
+              <ConfirmButton
+                label="delete"
+                busy={busy}
+                onConfirm={() => void run(() => api.deleteCodeSignCert(c.id), `cert "${inertString(c.label)}" deleted`)}
+              />
+            </Can>
           </div>
         ))}
         {(certs ?? []).length === 0 && (
           <p className="text-xs text-faint">
-            No certificates yet — generate an org-local one below or upload an
-            existing .p12.
+            {canWrite
+              ? "No certificates yet — generate an org-local one below or upload an existing .p12."
+              : "No certificates yet."}
           </p>
         )}
-        <div className="space-y-2 border-t border-border pt-3">
-          <p className="text-[11px] font-medium uppercase tracking-wider text-faint">
-            generate self-signed (org-local)
-          </p>
-          <div className="flex flex-wrap gap-2">
-            <Input placeholder="label" value={label} onChange={(e) => setLabel(e.target.value)} className="h-8 w-36" />
-            <Input placeholder="common name (CN)" value={cn} onChange={(e) => setCn(e.target.value)} className="h-8 min-w-52 flex-1" />
-            <Input type="password" placeholder="passphrase" value={genPass} onChange={(e) => setGenPass(e.target.value)} className="h-8 w-36" />
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={busy || !canManageCerts || !label.trim() || !cn.trim() || genPass.length < 4}
-              title={canManageCerts ? undefined : certBlockedReason}
-              onClick={() =>
-                void run(async () => {
-                  await api.generateCodeSignCert(label.trim(), cn.trim(), genPass);
-                  setLabel("");
-                  setGenPass("");
-                }, `certificate "${label.trim()}" generated`)
-              }
-            >
-              generate
-            </Button>
+        <Can permission="releases:write">
+          <div className="space-y-2 border-t border-border pt-3">
+            <p className="text-[11px] font-medium uppercase tracking-wider text-faint">
+              generate self-signed (org-local)
+            </p>
+            <div className="flex flex-wrap gap-2">
+              <Input placeholder="label" value={label} onChange={(e) => setLabel(e.target.value)} className="h-8 w-36" />
+              <Input placeholder="common name (CN)" value={cn} onChange={(e) => setCn(e.target.value)} className="h-8 min-w-52 flex-1" />
+              <Input type="password" placeholder="passphrase" value={genPass} onChange={(e) => setGenPass(e.target.value)} className="h-8 w-36" />
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={busy || !canManageCerts || !label.trim() || !cn.trim() || genPass.length < 4}
+                title={canManageCerts ? undefined : certBlockedReason}
+                onClick={() =>
+                  void run(async () => {
+                    await api.generateCodeSignCert(label.trim(), cn.trim(), genPass);
+                    setLabel("");
+                    setGenPass("");
+                  }, `certificate "${inertString(label.trim())}" generated`)
+                }
+              >
+                generate
+              </Button>
+            </div>
           </div>
-        </div>
-        <div className="space-y-2 border-t border-border pt-3">
-          <p className="text-[11px] font-medium uppercase tracking-wider text-faint">
-            or upload .p12 / .pfx
-          </p>
-          <div className="flex flex-wrap items-center gap-2">
-            <Input placeholder="label" value={upLabel} onChange={(e) => setUpLabel(e.target.value)} className="h-8 w-36" />
-            <Input type="password" placeholder="passphrase" value={upPass} onChange={(e) => setUpPass(e.target.value)} className="h-8 w-36" />
-            {/* `cn` here is the Common Name state, not the class helper. */}
-            <label
-              className={
-                canManageCerts
-                  ? "inline-flex cursor-pointer items-center gap-2"
-                  : "inline-flex cursor-not-allowed items-center gap-2 opacity-50"
-              }
-              title={canManageCerts ? undefined : certBlockedReason}
-            >
-              <input
-                type="file"
-                accept=".p12,.pfx,application/x-pkcs12"
-                className="hidden"
-                disabled={busy || !canManageCerts}
-                onChange={(e) => {
-                  const f = e.target.files?.[0];
-                  if (f) upload(f);
-                  e.target.value = "";
-                }}
-              />
-              <span className="inline-flex h-8 items-center gap-2 rounded-md border border-border bg-raised px-3 text-xs text-foreground hover:bg-overlay">
-                <Upload className="h-3.5 w-3.5" />
-                choose .p12
-              </span>
-            </label>
+          <div className="space-y-2 border-t border-border pt-3">
+            <p className="text-[11px] font-medium uppercase tracking-wider text-faint">
+              or upload .p12 / .pfx
+            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <Input placeholder="label" value={upLabel} onChange={(e) => setUpLabel(e.target.value)} className="h-8 w-36" />
+              <Input type="password" placeholder="passphrase" value={upPass} onChange={(e) => setUpPass(e.target.value)} className="h-8 w-36" />
+              {/* `cn` here is the Common Name state, not the class helper. */}
+              <label
+                className={
+                  canManageCerts
+                    ? "inline-flex cursor-pointer items-center gap-2"
+                    : "inline-flex cursor-not-allowed items-center gap-2 opacity-50"
+                }
+                title={canManageCerts ? undefined : certBlockedReason}
+              >
+                <input
+                  type="file"
+                  accept=".p12,.pfx,application/x-pkcs12"
+                  className="hidden"
+                  disabled={busy || !canManageCerts}
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (f) upload(f);
+                    e.target.value = "";
+                  }}
+                />
+                <span className="inline-flex h-8 items-center gap-2 rounded-md border border-border bg-raised px-3 text-xs text-foreground hover:bg-overlay">
+                  <Upload className="h-3.5 w-3.5" />
+                  choose .p12
+                </span>
+              </label>
+            </div>
           </div>
-        </div>
+        </Can>
       </CardContent>
     </Card>
   );
@@ -903,14 +1163,17 @@ function CodeSigningCard() {
 // token_id is deliberately absent here: every sensor needs one, and the API
 // provisions it when a row arrives without one. It lives behind the per-row
 // "token:" disclosure for the case where several sensors should share a token.
-const SENSOR_KINDS = [
-  { id: "ssh", fields: ["port"] },
-  { id: "http_login", fields: ["port"] },
-  { id: "smb", fields: ["port"] },
-  { id: "rdp", fields: ["port"] },
-  { id: "planted_credential", fields: ["path", "label"] },
-  { id: "file_watch", fields: ["path", "label"] },
-] as const;
+// The kinds are the shared list (what the API accepts and the agent runs);
+// a kind added there and not here fails the build.
+type SensorField = "port" | "path" | "label";
+const SENSOR_FIELDS: Record<SensorKind, readonly SensorField[]> = {
+  ssh: ["port"],
+  http_login: ["port"],
+  smb: ["port"],
+  rdp: ["port"],
+  planted_credential: ["path", "label"],
+  file_watch: ["path", "label"],
+};
 
 // Server personas the agent ships (agent/internal/sensors/persona.go is the
 // authority). An id the agent does not know falls back to its default and is
@@ -927,10 +1190,9 @@ const SENSOR_PERSONAS = [
 /** Sensor kinds whose advertised server identity is configurable. */
 const IDENTITY_KINDS = new Set(["smb", "rdp"]);
 
-type SensorField = (typeof SENSOR_KINDS)[number]["fields"][number];
-
 function fieldsFor(kind: string): readonly SensorField[] {
-  return SENSOR_KINDS.find((k) => k.id === kind)?.fields ?? ["port"];
+  const known = sensorKindSchema.safeParse(kind);
+  return known.success ? SENSOR_FIELDS[known.data] : ["port"];
 }
 
 /** Render a sensor's config for the read-only list. */
@@ -1022,8 +1284,8 @@ function SensorEditor({
         <div key={i} className="space-y-1">
           <div className="flex flex-wrap items-center gap-2">
             <select value={r.kind} onChange={(e) => update(i, { kind: e.target.value })} className={`${selectClass} w-40`}>
-              {SENSOR_KINDS.map((k) => (
-                <option key={k.id}>{k.id}</option>
+              {sensorKindSchema.options.map((k) => (
+                <option key={k}>{k}</option>
               ))}
             </select>
             {fieldsFor(r.kind).includes("port") && (
@@ -1205,7 +1467,7 @@ function DeployTokenSection({ agentId }: { agentId: string }) {
           <SelectContent>
             {tokens.map((t) => (
               <SelectItem key={t.id} value={t.id}>
-                {t.type} · {t.memo ?? t.id}
+                {t.type} · <InertText value={t.memo ?? t.id} />
               </SelectItem>
             ))}
           </SelectContent>
@@ -1232,12 +1494,16 @@ function DeployTokenSection({ agentId }: { agentId: string }) {
               <Badge variant="outline" className="font-mono">
                 {d.kind}
               </Badge>
-              <span className="min-w-0 flex-1 truncate font-mono">{d.filename}</span>
-              <span className="max-w-40 truncate text-muted">{d.targetDir}</span>
+              <span className="min-w-0 flex-1 truncate font-mono">
+                <InertText value={d.filename} />
+              </span>
+              <span className="max-w-40 truncate text-muted">
+                <InertText value={d.targetDir} />
+              </span>
               {d.status === "done" ? (
                 <Badge variant="accent">done</Badge>
               ) : d.status === "failed" ? (
-                <Badge variant="high" title={d.error ?? ""}>
+                <Badge variant="high" title={inertString(d.error ?? "")}>
                   failed
                 </Badge>
               ) : (
@@ -1264,6 +1530,7 @@ function AgentDrawer({
   const [editingSensors, setEditingSensors] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
+  const { can } = useSession();
 
   useEffect(() => {
     setMemo(agent?.memo ?? "");
@@ -1290,12 +1557,14 @@ function AgentDrawer({
         {agent && (
           <>
             <SheetHeader>
-              <SheetTitle className="flex items-center gap-3">
-                {agent.hostname}
+              <SheetTitle className="flex min-w-0 items-center gap-3">
+                <span className="min-w-0 wrap-anywhere">
+                  <InertText value={agent.hostname} />
+                </span>
                 <OnlineDot agent={agent} />
               </SheetTitle>
               <SheetDescription className="font-mono text-xs">
-                {agent.id} · {agent.platform} · v{agent.version} · last seen{" "}
+                {agent.id} · <InertText value={agent.platform} /> · v<InertText value={agent.version} /> · last seen{" "}
                 {agent.lastSeenAt ? timeAgo(agent.lastSeenAt) : "never"}
               </SheetDescription>
             </SheetHeader>
@@ -1307,16 +1576,19 @@ function AgentDrawer({
                     placeholder="e.g. dmz honeypot, rack 3"
                     value={memo}
                     onChange={(e) => setMemo(e.target.value)}
+                    readOnly={!can("agents:write")}
                     className="h-8"
                   />
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={busy || memo === (agent.memo ?? "")}
-                    onClick={() => void act(() => api.patchAgent(agent.id, memo.trim() || null), "memo saved")}
-                  >
-                    save
-                  </Button>
+                  <Can permission="agents:write">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={busy || memo === (agent.memo ?? "")}
+                      onClick={() => void act(() => api.patchAgent(agent.id, memo.trim() || null), "memo saved")}
+                    >
+                      save
+                    </Button>
+                  </Can>
                 </div>
               </div>
 
@@ -1325,29 +1597,36 @@ function AgentDrawer({
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
                   <h3 className="text-xs font-medium uppercase tracking-wider text-faint">Sensors</h3>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={() => setEditingSensors(!editingSensors)}
-                  >
-                    {editingSensors ? "close editor" : "edit sensors"}
-                  </Button>
+                  <Can permission="agents:write">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => setEditingSensors(!editingSensors)}
+                    >
+                      {editingSensors ? "close editor" : "edit sensors"}
+                    </Button>
+                  </Can>
                 </div>
                 {agent.sensors.map((s) => (
-                  <div key={s.id} className="flex items-center gap-2.5 text-sm">
-                    <Badge variant={s.enabled ? "accent" : "default"} className="font-mono">
-                      {s.kind}
-                    </Badge>
-                    <span className="truncate text-xs text-faint">{sensorSummary(s.config)}</span>
-                    <span className="ml-auto shrink-0 font-mono text-xs text-faint">
-                      → {String(s.config["token_id"] ?? "no token")}
-                    </span>
+                  <div key={s.id} className="space-y-1">
+                    <div className="flex items-center gap-2.5 text-sm">
+                      <Badge variant={s.enabled ? "accent" : "default"} className="font-mono">
+                        {s.kind}
+                      </Badge>
+                      <span className="truncate text-xs text-faint">{sensorSummary(s.config)}</span>
+                      <span className="ml-auto shrink-0 font-mono text-xs text-faint">
+                        → {String(s.config["token_id"] ?? "no token")}
+                      </span>
+                    </div>
+                    <div className="pl-1">
+                      <SensorStateLine sensor={s} lastSeenAt={agent.lastSeenAt} full />
+                    </div>
                   </div>
                 ))}
                 {agent.sensors.length === 0 && (
                   <p className="text-xs text-faint">No sensors configured.</p>
                 )}
-                {editingSensors && (
+                {editingSensors && can("agents:write") && (
                   <SensorEditor
                     agentId={agent.id}
                     initial={agent.sensors}
@@ -1359,63 +1638,69 @@ function AgentDrawer({
                 )}
               </div>
 
-              <Separator />
+              <Can permission="agents:write">
+                <Separator />
 
-              <DeployTokenSection agentId={agent.id} />
+                <DeployTokenSection agentId={agent.id} />
 
-              <Separator />
+                <Separator />
 
-              <div className="space-y-2">
-                <h3 className="text-xs font-medium uppercase tracking-wider text-faint">Danger zone</h3>
-                {confirming ? (
-                  <div className="space-y-3 rounded-md border border-danger/30 bg-danger-dim p-3">
-                    <p className="text-xs text-foreground">
-                      Retire <strong>{agent.hostname}</strong>? Its key stops working
-                      immediately and past incidents are kept.
-                    </p>
-                    {/* Retiring is server-side only. Saying so plainly beats
-                        letting an operator assume the host was cleaned up. */}
-                    <p className="text-xs text-muted">
-                      This does not uninstall anything. On its next heartbeat the agent
-                      learns it was retired and shuts its sensors down, but the service
-                      stays installed. To remove it, run on the host:
-                    </p>
-                    <code className="block rounded bg-overlay px-2 py-1 font-mono text-[11px] text-foreground">
-                      {agent.platform.startsWith("windows")
-                        ? "f0-deception-agent-windows-amd64.exe --uninstall"
-                        : "sudo f0-deception-agent --uninstall"}
-                    </code>
-                    <div className="flex gap-2">
-                      <Button
-                        variant="destructive"
-                        size="sm"
-                        disabled={busy}
-                        onClick={() =>
-                          void act(async () => {
-                            await api.deleteAgent(agent.id);
-                            onClose();
-                          }, "agent retired")
-                        }
-                      >
-                        {busy ? "retiring…" : "retire agent"}
-                      </Button>
-                      <Button variant="outline" size="sm" onClick={() => setConfirming(false)}>
-                        cancel
-                      </Button>
+                <ReenrollSection agent={agent} onChanged={onChanged} />
+
+                <Separator />
+
+                <div className="space-y-2">
+                  <h3 className="text-xs font-medium uppercase tracking-wider text-faint">Danger zone</h3>
+                  {confirming ? (
+                    <div className="space-y-3 rounded-md border border-danger/30 bg-danger-dim p-3">
+                      <p className="text-xs text-foreground wrap-anywhere">
+                        Retire <strong><InertText value={agent.hostname} /></strong>? Its key stops working
+                        immediately and past incidents are kept.
+                      </p>
+                      {/* Retiring is server-side only. Saying so plainly beats
+                          letting an operator assume the host was cleaned up. */}
+                      <p className="text-xs text-muted">
+                        This does not uninstall anything. On its next heartbeat the agent
+                        learns it was retired and shuts its sensors down, but the service
+                        stays installed. To remove it, run on the host:
+                      </p>
+                      <code className="block rounded bg-overlay px-2 py-1 font-mono text-[11px] text-foreground">
+                        {agent.platform.startsWith("windows")
+                          ? "f0-deception-agent-windows-amd64.exe --uninstall"
+                          : "sudo f0-deception-agent --uninstall"}
+                      </code>
+                      <div className="flex gap-2">
+                        <Button
+                          variant="destructive"
+                          size="sm"
+                          disabled={busy}
+                          onClick={() =>
+                            void act(async () => {
+                              await api.deleteAgent(agent.id);
+                              onClose();
+                            }, "agent retired")
+                          }
+                        >
+                          {busy ? "retiring…" : "retire agent"}
+                        </Button>
+                        <Button variant="outline" size="sm" onClick={() => setConfirming(false)}>
+                          cancel
+                        </Button>
+                      </div>
                     </div>
-                  </div>
-                ) : (
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    className="text-danger hover:text-danger"
-                    onClick={() => setConfirming(true)}
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                    retire agent…
-                  </Button>
-                )}
-              </div>
+                  ) : (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="text-danger hover:text-danger"
+                      onClick={() => setConfirming(true)}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      retire agent…
+                    </Button>
+                  )}
+                </div>
+              </Can>
             </SheetBody>
           </>
         )}
@@ -1430,9 +1715,12 @@ export function AgentsPage() {
   // Track the id, not the row object: the drawer must re-render from the
   // polled list after a mutation, or it keeps showing pre-save sensors and
   // leaves the memo save button enabled as though nothing landed.
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  // A link from an incident (?agent=<id>) opens that agent's drawer.
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [selectedId, setSelectedId] = useState<string | null>(() => searchParams.get("agent"));
   const sel = useSelection();
   const [bulkBusy, setBulkBusy] = useState(false);
+  const canWrite = useSession().can("agents:write");
   const list = agents ?? [];
   const selected = list.find((a) => a.id === selectedId) ?? null;
 
@@ -1449,14 +1737,16 @@ export function AgentsPage() {
   return (
     <section className="space-y-4">
       <PageHeader title="Agents" description="Honeypot fleet, sensors, and releases">
-        <Button onClick={() => setAddOpen(true)}>
-          <Plus className="h-4 w-4" />
-          Add agent
-        </Button>
+        <Can permission="agents:write">
+          <Button onClick={() => setAddOpen(true)}>
+            <Plus className="h-4 w-4" />
+            Add agent
+          </Button>
+        </Can>
       </PageHeader>
       {error && <p className="text-sm text-danger">{error}</p>}
 
-      {sel.sel.size > 0 && (
+      {canWrite && sel.sel.size > 0 && (
         <SelectionBar
           count={sel.sel.size}
           label="retire permanently"
@@ -1472,14 +1762,16 @@ export function AgentsPage() {
         <Table>
           <TableHeader>
             <TableRow>
-              <TableHead className="w-8">
-                <input
-                  type="checkbox"
-                  className="h-3.5 w-3.5 accent-accent"
-                  checked={list.length > 0 && list.every((a) => sel.sel.has(a.id))}
-                  onChange={() => sel.toggleAll(list.map((a) => a.id))}
-                />
-              </TableHead>
+              {canWrite && (
+                <TableHead className="w-8">
+                  <input
+                    type="checkbox"
+                    className="h-3.5 w-3.5 accent-accent"
+                    checked={list.length > 0 && list.every((a) => sel.sel.has(a.id))}
+                    onChange={() => sel.toggleAll(list.map((a) => a.id))}
+                  />
+                </TableHead>
+              )}
               <TableHead>Hostname</TableHead>
               <TableHead>Memo</TableHead>
               <TableHead>Platform</TableHead>
@@ -1491,26 +1783,40 @@ export function AgentsPage() {
           <TableBody>
             {list.map((a) => (
               <TableRow key={a.id} className="cursor-pointer" onClick={() => setSelectedId(a.id)}>
-                <TableCell onClick={(e) => e.stopPropagation()}>
-                  <input
-                    type="checkbox"
-                    className="h-3.5 w-3.5 accent-accent"
-                    checked={sel.sel.has(a.id)}
-                    onChange={() => sel.toggle(a.id)}
-                  />
+                {canWrite && (
+                  <TableCell onClick={(e) => e.stopPropagation()}>
+                    <input
+                      type="checkbox"
+                      className="h-3.5 w-3.5 accent-accent"
+                      checked={sel.sel.has(a.id)}
+                      onChange={() => sel.toggle(a.id)}
+                    />
+                  </TableCell>
+                )}
+                <TableCell className="max-w-64 font-medium wrap-anywhere">
+                  <InertText value={a.hostname} />
+                  {reenrollOpen(a) && (
+                    <div className="text-[11px] font-normal text-warning" title={localDateTime(a.reenrollUntil)}>
+                      re-enrollment open until {clockTime(a.reenrollUntil)}
+                    </div>
+                  )}
                 </TableCell>
-                <TableCell className="font-medium">{a.hostname}</TableCell>
-                <TableCell className="max-w-40 truncate text-muted">{a.memo ?? "—"}</TableCell>
+                <TableCell className="max-w-40 truncate text-muted">
+                  <InertText value={a.memo ?? "—"} />
+                </TableCell>
                 <TableCell className="text-muted">
-                  {a.platform} · v{a.version}
+                  <InertText value={a.platform} /> · v<InertText value={a.version} />
                 </TableCell>
-                <TableCell>
-                  <span className="flex flex-wrap gap-1">
+                <TableCell className="max-w-96">
+                  <span className="flex flex-col gap-1">
                     {a.sensors.length === 0 && <span className="text-faint">—</span>}
                     {a.sensors.map((s) => (
-                      <Badge key={s.id} variant={s.enabled ? "outline" : "default"} className="font-mono text-[10px]">
-                        {s.kind}
-                      </Badge>
+                      <span key={s.id} className="flex min-w-0 items-center gap-2">
+                        <Badge variant={s.enabled ? "outline" : "default"} className="shrink-0 font-mono text-[10px]">
+                          {s.kind}
+                        </Badge>
+                        <SensorStateLine sensor={s} lastSeenAt={a.lastSeenAt} />
+                      </span>
                     ))}
                   </span>
                 </TableCell>
@@ -1528,7 +1834,9 @@ export function AgentsPage() {
           <p className="p-5 text-sm text-faint">
             {loading && !agents
               ? "Loading agents…"
-              : "No agents enrolled — use Add agent to get an install one-liner."}
+              : canWrite
+                ? "No agents enrolled — use Add agent to get an install one-liner."
+                : "No agents enrolled."}
           </p>
         )}
       </Card>
@@ -1542,7 +1850,22 @@ export function AgentsPage() {
       </div>
 
       <AddAgentDialog open={addOpen} onOpenChange={setAddOpen} />
-      <AgentDrawer agent={selected} onClose={() => setSelectedId(null)} onChanged={() => void reload()} />
+      <AgentDrawer
+        agent={selected}
+        onClose={() => {
+          setSelectedId(null);
+          if (searchParams.has("agent")) {
+            setSearchParams(
+              (prev) => {
+                prev.delete("agent");
+                return prev;
+              },
+              { replace: true },
+            );
+          }
+        }}
+        onChanged={() => void reload()}
+      />
     </section>
   );
 }

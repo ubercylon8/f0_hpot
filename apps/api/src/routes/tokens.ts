@@ -8,15 +8,42 @@ import {
   incidentSeveritySchema,
   eventIdSchema,
   reportedEventSchema,
+  TOKEN_ID_MAX_LENGTH,
   type IncidentSeverity,
 } from "@f0/deception-shared";
 import { getTokenType } from "@f0/deception-tokens-core";
 import type { Db } from "../db/index.js";
-import { tokens, incidents, tokenFiles, alertThrottle, alerts, alertDeliveries, alertChannels } from "../db/schema.js";
+import {
+  tokens,
+  incidents,
+  tokenFiles,
+  alertThrottle,
+  alerts,
+  alertDeliveries,
+  alertChannels,
+  agents,
+  agentTokens,
+} from "../db/schema.js";
 import { newId, newTokenId } from "../ids.js";
 import type { AlertPipeline } from "../alerts/pipeline.js";
+import type { AgentMonitor } from "../alerts/agent-monitor.js";
+import { actorOf, RefusalAudit, recordAudit } from "../audit.js";
 import { resolveEventTime } from "../ingest/event-time.js";
 import { extractSourceIp, type GeoLookup } from "../geoip.js";
+import type { Sealer } from "../sealing.js";
+import { CloneRefusedError, guardedGet, type CloneRefusal } from "../net-guard.js";
+import {
+  redactStored,
+  revealSecrets,
+  REVEALS_PER_MINUTE,
+  searchableEvent,
+  splitCaptured,
+  storeSecrets,
+  UnreadableSecretError,
+} from "../vault.js";
+
+/** The most a POST /api/v1/incidents body may hold, in bytes (128 KiB). */
+export const INCIDENT_BODY_LIMIT = 131_072;
 
 // Whitelist for custom_image uploads (no svg: script-bearing markup).
 const IMAGE_CONTENT_TYPES = new Set([
@@ -34,9 +61,11 @@ export function registerTokenRoutes(
   db: Db,
   pipeline: AlertPipeline,
   geo: GeoLookup,
+  sealer: Sealer,
+  monitor: AgentMonitor,
   now: () => number = Date.now,
 ): void {
-  app.post("/api/v1/tokens", async (request, reply) => {
+  app.post("/api/v1/tokens", { config: { permission: "tokens:write", audit: "token.create" } }, async (request, reply) => {
       const parsed = z
         .object({
           type: tokenTypeSchema,
@@ -56,6 +85,15 @@ export function registerTokenRoutes(
         return reply.badRequest(configResult.error.issues.map((i) => i.message).join("; "));
       }
 
+      // Cloned-site tokens: the target page is fetched before anything is
+      // stored, so a target the guard refuses creates no token.
+      const page =
+        def.id === "cloned_website" ? await fetchClonePage(String(configResult.data["target_url"] ?? "")) : undefined;
+      if (page && !page.ok && page.refused) {
+        request.audit.detail = { type: def.id, refused: page.refused };
+        return reply.code(400).send({ error: "clone_refused", reason: page.refused });
+      }
+
       const id = newTokenId();
       const createdAt = new Date().toISOString();
       db.insert(tokens)
@@ -68,6 +106,8 @@ export function registerTokenRoutes(
           createdAt,
         })
         .run();
+      request.audit.target = { type: "token", id };
+      request.audit.detail = { type: def.id };
 
       const ctx = generateContextFor(id, configResult.data);
       const artifacts = def.generate(ctx);
@@ -117,15 +157,10 @@ export function registerTokenRoutes(
           .run();
       }
 
-      // Cloned-site tokens: fetch the target page now, inject the beacon,
-      // store it for the gateway to serve at /<tokenId>/site.
-      if (def.id === "cloned_website") {
-        await cloneWebsiteForToken(
-          app,
-          db,
-          id,
-          String(configResult.data["target_url"] ?? ""),
-        );
+      // Cloned-site tokens: inject the beacon into the page fetched above
+      // and store it for the gateway to serve at /<tokenId>/site.
+      if (page) {
+        storeClonedPage(app, db, id, String(configResult.data["target_url"] ?? ""), page);
       }
 
       return reply.code(201).send({
@@ -151,7 +186,7 @@ export function registerTokenRoutes(
       });
       });
 
-  app.get("/api/v1/tokens", async () => {
+  app.get("/api/v1/tokens", { config: { permission: "read" } }, async () => {
     const rows = db.select().from(tokens).orderBy(desc(tokens.createdAt)).all();
     return rows.map((row) => ({
       ...row,
@@ -163,7 +198,7 @@ export function registerTokenRoutes(
     }));
   });
 
-  app.get("/api/v1/tokens/:id", async (request, reply) => {
+  app.get("/api/v1/tokens/:id", { config: { permission: "read" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
     const row = db.select().from(tokens).where(eq(tokens.id, id)).get();
     if (!row) return reply.notFound("token not found");
@@ -194,7 +229,7 @@ export function registerTokenRoutes(
   });
 
   // Bulk revoke/hard-delete for the console's selection toolbar.
-  app.post("/api/v1/tokens/bulk", async (request, reply) => {
+  app.post("/api/v1/tokens/bulk", { config: { permission: "tokens:write", audit: "token.bulk" } }, async (request, reply) => {
     const parsed = z
       .object({
         ids: z.array(z.string().min(1)).min(1).max(1000),
@@ -226,7 +261,7 @@ export function registerTokenRoutes(
     return reply.send({ ok: true, updated: present });
   });
 
-  app.delete("/api/v1/tokens/:id", async (request, reply) => {
+  app.delete("/api/v1/tokens/:id", { config: { permission: "tokens:write", audit: "token.delete" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
     // ?hard=true deletes the token, its files, and its incident history;
     // the default is a soft revoke (history preserved, triggering stops).
@@ -247,7 +282,7 @@ export function registerTokenRoutes(
     return reply.send({ ok: true });
   });
 
-  app.patch("/api/v1/tokens/:id/status", async (request, reply) => {
+  app.patch("/api/v1/tokens/:id/status", { config: { permission: "tokens:write", audit: "token.status" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
     const parsed = z
       .object({ status: tokenStatusSchema })
@@ -265,7 +300,7 @@ export function registerTokenRoutes(
   });
 
   // Operator memo edit (status changes use the dedicated route above).
-  app.patch("/api/v1/tokens/:id", async (request, reply) => {
+  app.patch("/api/v1/tokens/:id", { config: { permission: "tokens:write", audit: "token.update" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
     const parsed = z
       .object({ memo: z.string().max(500).nullable() })
@@ -284,7 +319,7 @@ export function registerTokenRoutes(
 
   // Re-run the clone for cloned_website tokens (first attempt failed, or
   // the target page changed). Outcome is stamped into the token config.
-  app.post("/api/v1/tokens/:id/reclone", async (request, reply) => {
+  app.post("/api/v1/tokens/:id/reclone", { config: { permission: "tokens:write", audit: "token.reclone" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
     const row = db.select().from(tokens).where(eq(tokens.id, id)).get();
     if (!row) return reply.notFound("token not found");
@@ -294,11 +329,14 @@ export function registerTokenRoutes(
     const targetUrl = String((row.config as Record<string, unknown>)["target_url"] ?? "");
     if (!targetUrl) return reply.badRequest("token has no target_url configured");
     const result = await cloneWebsiteForToken(app, db, id, targetUrl);
+    if (!result.ok && result.refused) {
+      return reply.code(400).send({ error: "clone_refused", reason: result.refused });
+    }
     if (!result.ok) return reply.badRequest(`re-clone failed: ${result.error}`);
     return reply.send({ ok: true });
   });
 
-  app.get("/api/v1/tokens/:id/files/:idx", async (request, reply) => {
+  app.get("/api/v1/tokens/:id/files/:idx", { config: { permission: "read" } }, async (request, reply) => {
     const { id, idx } = request.params as { id: string; idx: string };
     const row = db
       .select()
@@ -314,7 +352,7 @@ export function registerTokenRoutes(
   app.post(
     "/api/v1/tokens/:id/image",
     // Roomy body cap: 4 MiB image + base64 overhead + envelope.
-    { bodyLimit: 6 * 1024 * 1024 },
+    { bodyLimit: 6 * 1024 * 1024, config: { permission: "tokens:write", audit: "token.image_upload" } },
     async (request, reply) => {
       const { id } = request.params as { id: string };
       const parsed = z
@@ -369,7 +407,7 @@ export function registerTokenRoutes(
     },
   );
 
-  app.get("/api/v1/incidents", async (request, reply) => {
+  app.get("/api/v1/incidents", { config: { permission: "read" } }, async (request, reply) => {
     const parsed = z
       .object({
         limit: z.coerce.number().int().min(1).max(500).default(200),
@@ -378,7 +416,8 @@ export function registerTokenRoutes(
         severity: incidentSeveritySchema.optional(),
         type: z.string().max(64).optional(),
         token_id: z.string().max(64).optional(),
-        // Substring match against the raw event JSON (path, UA, DNS name...).
+        // Substring match against the event JSON (path, UA, DNS name...),
+        // never against a captured credential (searchableEvent).
         q: z.string().max(200).optional(),
       })
       .safeParse(request.query);
@@ -397,7 +436,7 @@ export function registerTokenRoutes(
     if (query.severity) conditions.push(eq(incidents.severity, query.severity));
     if (query.type) conditions.push(eq(tokens.type, query.type));
     if (query.token_id) conditions.push(eq(incidents.tokenId, query.token_id));
-    if (query.q) conditions.push(like(incidents.event, `%${query.q}%`));
+    if (query.q) conditions.push(like(searchableEvent(), `%${query.q}%`));
     let stmt = db
       .select({
         id: incidents.id,
@@ -411,6 +450,7 @@ export function registerTokenRoutes(
         sourceIp: incidents.sourceIp,
         geo: incidents.geo,
         notes: incidents.notes,
+        agentId: incidents.agentId,
       })
       .from(incidents)
       .innerJoin(tokens, eq(incidents.tokenId, tokens.id))
@@ -420,10 +460,10 @@ export function registerTokenRoutes(
     if (conditions.length > 0) {
       stmt = stmt.where(and(...conditions));
     }
-    return stmt.all();
+    return stmt.all().map((row) => ({ ...row, event: redactStored(row.event) }));
   });
 
-  app.get("/api/v1/incidents/:id", async (request, reply) => {
+  app.get("/api/v1/incidents/:id", { config: { permission: "read" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
     const row = db
       .select({
@@ -439,12 +479,20 @@ export function registerTokenRoutes(
         geo: incidents.geo,
         notes: incidents.notes,
         throttled: incidents.throttled,
+        agentId: incidents.agentId,
+        agentHostname: agents.hostname,
+        agentFound: agents.id,
       })
       .from(incidents)
       .innerJoin(tokens, eq(incidents.tokenId, tokens.id))
+      .leftJoin(agents, eq(agents.id, incidents.agentId))
       .where(eq(incidents.id, id))
       .get();
     if (!row) return reply.notFound("incident not found");
+    const { agentHostname, agentFound, ...incident } = row;
+    // The reporting agent while its record exists; the id alone stays on
+    // the incident after the agent is revoked.
+    const agent = agentFound !== null ? { id: agentFound, hostname: agentHostname } : null;
     // One entry per delivery of every alert about this incident (its own and
     // a digest naming it). Only these fields: never the stored payload.
     const deliveries = db
@@ -466,11 +514,77 @@ export function registerTokenRoutes(
       .orderBy(asc(alerts.createdAt), asc(alertDeliveries.createdAt), asc(alertDeliveries.id))
       .all()
       .map((d) => ({ ...d, channelLabel: d.channelLabel ?? d.channelKind }));
-    return { ...row, alerts: deliveries };
+    return { ...incident, event: redactStored(incident.event), agent, alerts: deliveries };
   });
 
+  // The one way a captured credential leaves the API (vault.ts). Limited
+  // per principal on top of the global per-address limit; the reply is
+  // never cached, and neither the audit row nor any log line holds a value.
+  // The audit row of a reveal is written before the values are sent, and a
+  // failure to write it is a 500 that sends none.
+  const revealLimit = app.createRateLimit({
+    max: REVEALS_PER_MINUTE,
+    timeWindow: "1 minute",
+    keyGenerator: (req) => `reveal:${req.principal ? `${req.principal.kind}:${req.principal.id}` : req.ip}`,
+  });
+  app.post(
+    "/api/v1/incidents/:id/reveal",
+    { config: { permission: "credentials:reveal", audit: "credential.reveal" } },
+    async (request, reply) => {
+      reply.header("cache-control", "no-store");
+      const { id } = request.params as { id: string };
+      request.audit.target = { type: "incident", id };
+      const limit = await revealLimit(request);
+      if (!limit.isAllowed && limit.isExceeded) {
+        reply.header("retry-after", String(limit.ttlInSeconds));
+        return reply.code(429).send({ error: "rate_limited" });
+      }
+      let result: ReturnType<typeof revealSecrets>;
+      try {
+        result = revealSecrets(db, sealer, id);
+      } catch (err) {
+        if (!(err instanceof UnreadableSecretError)) throw err;
+        app.log.error(err.ref, "a captured credential could not be opened");
+        return reply.code(500).send({ error: "secret_unreadable" });
+      }
+      switch (result.status) {
+        // Each refusal has its own stable code, as 410, 429 and 500 do here.
+        case "not_found":
+          return reply.code(404).send({ error: "not_found", message: "incident not found" });
+        case "nothing_captured":
+          return reply.code(404).send({ error: "nothing_captured", message: "nothing was captured for this incident" });
+        case "expired":
+          return reply.code(410).send({ error: "expired" });
+        case "ok": {
+          request.audit.detail = { names: Object.keys(result.secrets) };
+          // A reveal is always audited: its row is written here, before any
+          // value is sent, and a reveal that cannot be recorded sends none.
+          let recorded = false;
+          try {
+            recorded = request.recordAuditNow(200);
+          } catch (err) {
+            request.log.error(
+              { err, route: request.routeOptions.url ?? null },
+              "audit log write failed: nothing was revealed",
+            );
+          }
+          if (!recorded) {
+            return reply.code(500).send({
+              error: "audit_unavailable",
+              message: "The reveal could not be recorded in the audit log, so nothing was revealed.",
+            });
+          }
+          // Entries whose value the retention sweep deleted are named apart.
+          return reply.send(
+            result.expired.length > 0 ? { secrets: result.secrets, expired: result.expired } : { secrets: result.secrets },
+          );
+        }
+      }
+    },
+  );
+
   // Operator triage notes (free text, replaces on each PATCH).
-  app.patch("/api/v1/incidents/:id/notes", async (request, reply) => {
+  app.patch("/api/v1/incidents/:id/notes", { config: { permission: "incidents:triage", audit: "incident.notes" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
     const parsed = z
       .object({ notes: z.string().max(4000).nullable() })
@@ -487,7 +601,7 @@ export function registerTokenRoutes(
     return reply.send({ ok: true });
   });
 
-  app.patch("/api/v1/incidents/:id/ack", async (request, reply) => {
+  app.patch("/api/v1/incidents/:id/ack", { config: { permission: "incidents:triage", audit: "incident.ack" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
     const result = db
       .update(incidents)
@@ -499,7 +613,7 @@ export function registerTokenRoutes(
   });
 
   // Bulk triage: acknowledge up to 500 incidents in one call.
-  app.post("/api/v1/incidents/bulk-ack", async (request, reply) => {
+  app.post("/api/v1/incidents/bulk-ack", { config: { permission: "incidents:triage", audit: "incident.bulk_ack" } }, async (request, reply) => {
     const parsed = z
       .object({ ids: z.array(z.string().min(1)).min(1).max(500) })
       .safeParse(request.body);
@@ -514,7 +628,7 @@ export function registerTokenRoutes(
     return reply.send({ ok: true, updated: result.changes });
   });
 
-  app.get("/api/v1/tokens/:id/internal-config", async (request, reply) => {
+  app.get("/api/v1/tokens/:id/internal-config", { config: { scope: "internal" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
     const row = db
       .select({ type: tokens.type, config: tokens.config, status: tokens.status })
@@ -526,7 +640,7 @@ export function registerTokenRoutes(
   });
 
   // Internal: gateway serves cloned pages from here.
-  app.get("/api/v1/tokens/:id/internal-page", async (request, reply) => {
+  app.get("/api/v1/tokens/:id/internal-page", { config: { scope: "internal" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
     const token = db
       .select({ type: tokens.type, status: tokens.status })
@@ -547,7 +661,7 @@ export function registerTokenRoutes(
   });
 
   // Internal: gateway serves custom_image uploads from here.
-  app.get("/api/v1/tokens/:id/internal-image", async (request, reply) => {
+  app.get("/api/v1/tokens/:id/internal-image", { config: { scope: "internal" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
     const token = db
       .select({ type: tokens.type, status: tokens.status })
@@ -567,7 +681,7 @@ export function registerTokenRoutes(
     return reply.send(Buffer.from(file.data, "base64"));
   });
 
-  app.get("/api/v1/tokens/:id/incidents", async (request, reply) => {    const { id } = request.params as { id: string };
+  app.get("/api/v1/tokens/:id/incidents", { config: { permission: "read" } }, async (request, reply) => {    const { id } = request.params as { id: string };
     const rows = db
       .select()
       .from(incidents)
@@ -575,14 +689,28 @@ export function registerTokenRoutes(
       .orderBy(desc(incidents.seenAt))
       .limit(200)
       .all();
-    return rows;
+    return rows.map((row) => ({ ...row, event: redactStored(row.event) }));
   });
 
-  app.post("/api/v1/incidents", async (request, reply) => {
-      // Internal endpoint used by the gateway.
+  // Which refused agent reports get an audit row (RefusalAudit): one a
+  // minute per agent and token id, five a minute per agent, the rest counted.
+  const reportRefusals = new RefusalAudit();
+  app.post(
+    "/api/v1/incidents",
+    {
+      // Fastify answers 413 from the content length (or once the body passes
+      // it) before the handler runs; no sender needs more (the agent spools
+      // at most 64 KiB an event, the gateway's events are smaller still).
+      bodyLimit: INCIDENT_BODY_LIMIT,
+      config: { scope: ["internal", "agent"], permission: "tokens:write" },
+    },
+    async (request, reply) => {
+      // The gateway's forwarded events, agents' reports, and a console
+      // key's (tokens:write) hand-made ones.
       const parsed = z
         .object({
-          tokenId: z.string().min(1),
+          // Longer is no token id: 400 for every caller, before any lookup.
+          tokenId: z.string().min(1).max(TOKEN_ID_MAX_LENGTH),
           severity: incidentSeveritySchema.default("medium"),
           eventId: eventIdSchema.optional(),
           // The fields senders read are checked for every event: a gateway
@@ -593,33 +721,69 @@ export function registerTokenRoutes(
       if (!parsed.success) {
         return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
       }
-      const token = db
-        .select()
-        .from(tokens)
-        .where(eq(tokens.id, parsed.data.tokenId))
-        .get();
+      const eventRecord = parsed.data.event as Record<string, unknown>;
+
+      // Only an agent's own credential takes the agent path: its severity
+      // stands and the token's trigger rules are not asked. It may report
+      // only against a token it was given, checked before the token is
+      // looked up, so its answers say nothing about which ids exist (a
+      // bound token since deleted is refused the same way) or which
+      // eventIds were seen. Any other caller's event is judged by the
+      // token's rules, whatever its detail says.
+      const principal = request.principal;
+      const agentId = principal?.kind === "agent" ? principal.id : null;
+      const token =
+        agentId !== null && !isTokenAssigned(db, agentId, parsed.data.tokenId)
+          ? undefined
+          : db.select().from(tokens).where(eq(tokens.id, parsed.data.tokenId)).get();
+      if (agentId !== null && !token) {
+        const at = now();
+        // Fixed-size keys: the agent id is ours, the token id at most
+        // TOKEN_ID_MAX_LENGTH characters.
+        const audit = reportRefusals.admit(agentId, `${agentId}\n${parsed.data.tokenId}`, at);
+        if (audit.write) {
+          recordAudit(
+            db,
+            {
+              actor: actorOf(principal),
+              action: "agent.report_refused",
+              outcome: "denied",
+              target: { type: "token", id: parsed.data.tokenId },
+              sourceIp: request.ip,
+              ...(audit.suppressed > 0 ? { detail: { suppressed: audit.suppressed } } : {}),
+            },
+            new Date(at),
+          );
+        }
+        // A system alert on every refusal, audited or not: the monitor
+        // bounds it (once an hour per agent host).
+        monitor.reportRefused({ id: agentId, hostname: principal?.label ?? agentId }, parsed.data.tokenId, at);
+        return reply.code(422).send({ error: "token_not_assigned" });
+      }
       if (!token || token.status !== "active") {
         return reply.notFound("no active token for this incident");
       }
 
-      // Agent-reported detections carry their own sensor identity and
-      // severity; gateway events must satisfy the token's type rules.
-      const eventRecord = parsed.data.event as Record<string, unknown>;
-      const detail = eventRecord["detail"] as Record<string, unknown> | undefined;
-      const agentReported =
-        typeof detail?.["sensor"] === "string" && detail["sensor"].length > 0;
-
       let severity: IncidentSeverity;
-      if (agentReported) {
+      if (agentId !== null) {
         severity = parsed.data.severity;
       } else {
         // The gateway forwards candidate events; the token's own type rules
         // are authoritative for whether this event is really a hit.
         const def = getTokenType(token.type as Parameters<typeof getTokenType>[0]);
-        const match = def?.matchTrigger(
-          parsed.data.event as never,
-          token.id,
-        );
+        let match: ReturnType<NonNullable<typeof def>["matchTrigger"]> | undefined;
+        try {
+          match = def?.matchTrigger(parsed.data.event as never, token.id);
+        } catch (err) {
+          // A rule that throws on this event has not matched it: answering
+          // 5xx would make the gateway retry the same event. The log names
+          // the rule and the error's class, never the event.
+          request.log.warn(
+            { tokenType: token.type, errorClass: err instanceof Error ? err.constructor.name : typeof err },
+            "token trigger rule failed on an event; treated as no match",
+          );
+          match = undefined;
+        }
         if (!def || !match?.matched) {
           return reply.notFound("event does not match this token's triggers");
         }
@@ -649,8 +813,16 @@ export function registerTokenRoutes(
       const geoInfo = sourceIp ? geo.lookup(sourceIp) : null;
       const receivedAt = new Date(now());
       const eventTime = resolveEventTime(eventRecord["timestamp"], receivedAt);
-      // One transaction: the incident, the throttle decision and its alert
-      // commit together or not at all.
+      // Captured credentials leave the event here, whoever sent it: the
+      // incident row, its alert and every reader get the redacted event,
+      // and the values go to the vault in the same transaction. Only the API
+      // says what was captured: a `captured` list the sender supplied is
+      // dropped first (splitCaptured would merge it in).
+      const reported: Record<string, unknown> = { ...eventRecord };
+      delete reported["captured"];
+      const { event: storedEvent, secrets } = splitCaptured(reported);
+      // One transaction: the incident, its secrets, the throttle decision
+      // and its alert commit together or not at all.
       try {
         db.transaction((tx) => {
           const { throttled } = pipeline.recordIncident(tx, {
@@ -661,22 +833,45 @@ export function registerTokenRoutes(
             sourceIp,
             seenAt: eventTime,
             receivedAt: receivedAt.toISOString(),
-            event: parsed.data.event,
+            event: storedEvent,
+            // Names the host whose agent reported it: an event an agent
+            // made up must not pass for a gateway hit with those told.
+            ...(agentId !== null ? { agent: { id: agentId, hostname: principal?.label ?? agentId } } : {}),
           });
           tx.insert(incidents)
             .values({
               id: incidentId,
               tokenId: token.id,
               severity,
-              event: parsed.data.event,
+              event: storedEvent,
               seenAt: eventTime,
               receivedAt: receivedAt.toISOString(),
               eventId,
               sourceIp,
               geo: geoInfo,
               throttled,
+              agentId,
             })
             .run();
+          storeSecrets(tx, sealer, incidentId, secrets, receivedAt.toISOString());
+          // The gateway's and agents' reports are not audited one by one; a
+          // console key's or the admin token's is, with the incident. (Open
+          // mode's anonymous is not: it cannot be told from the gateway.)
+          const p = request.principal;
+          if (p && (p.kind === "key" || p.kind === "env_admin")) {
+            recordAudit(
+              tx,
+              {
+                actor: actorOf(p),
+                action: "incident.create",
+                outcome: "ok",
+                target: { type: "incident", id: incidentId },
+                sourceIp: request.ip,
+                detail: { tokenId: token.id },
+              },
+              receivedAt,
+            );
+          }
         });
       } catch (err) {
         // Two retries can race past the lookup; the unique index settles it
@@ -688,7 +883,18 @@ export function registerTokenRoutes(
       pipeline.afterCommit();
 
       return reply.code(201).send({ id: incidentId });
-  });
+    },
+  );
+}
+
+function isTokenAssigned(db: Db, agentId: string, tokenId: string): boolean {
+  return (
+    db
+      .select({ tokenId: agentTokens.tokenId })
+      .from(agentTokens)
+      .where(and(eq(agentTokens.agentId, agentId), eq(agentTokens.tokenId, tokenId)))
+      .get() !== undefined
+  );
 }
 
 function gatewayOriginFor(_tokenId: string): string {
@@ -718,17 +924,52 @@ export function generateContextFor(tokenId: string, config: Record<string, unkno
   };
 }
 
+/** Website clone's time limit, all redirect hops together. Its body cap is net-guard's (5 MiB). */
+const CLONE_TIMEOUT_MS = 10_000;
+
+type ClonePage =
+  | { ok: true; html: string }
+  | { ok: false; error: string; refused?: CloneRefusal };
+
 /**
- * Fetch a clone target, inject the pixel beacon, store the page in
- * token_files idx 0, and record the outcome in the token's config
- * (clone_status / clone_error / cloned_at) so the console can show it.
+ * Fetch a clone target through the SSRF guard (net-guard.ts). Loopback,
+ * private and link-local targets are refused unless F0_CLONE_ALLOW_PRIVATE=1.
+ *
+ * Trade-offs, accepted (a caller needs `tokens:write`):
+ * - a refusal's reason is returned, so `unresolvable` versus
+ *   `private_address` tells whether an internal name exists and resolves
+ *   privately (never the address);
+ * - for a public target a failed fetch keeps the connection error's own
+ *   text (refused, timed out, TLS), so the route can probe the ports of
+ *   public hosts;
+ * - a clone is, by design, a way to read any public URL as the server sees it.
  */
-async function cloneWebsiteForToken(
+async function fetchClonePage(targetUrl: string): Promise<ClonePage> {
+  try {
+    const res = await guardedGet(targetUrl, {
+      allowPrivate: process.env.F0_CLONE_ALLOW_PRIVATE === "1",
+      timeoutMs: CLONE_TIMEOUT_MS,
+    });
+    if (res.status < 200 || res.status > 299) return { ok: false, error: `target responded ${res.status}` };
+    return { ok: true, html: res.body.toString("utf8") };
+  } catch (err) {
+    if (err instanceof CloneRefusedError) return { ok: false, error: err.message, refused: err.reason };
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+/**
+ * Store a fetched clone page with the pixel beacon injected in token_files
+ * idx 0, and record the outcome in the token's config (clone_status /
+ * clone_error / cloned_at) so the console can show it.
+ */
+function storeClonedPage(
   app: FastifyInstance,
   db: Db,
   tokenId: string,
   targetUrl: string,
-): Promise<{ ok: boolean; error?: string }> {
+  page: ClonePage,
+): void {
   const stamp = (status: "ok" | "failed", error: string | null) => {
     const row = db
       .select({ config: tokens.config })
@@ -744,42 +985,41 @@ async function cloneWebsiteForToken(
     db.update(tokens).set({ config }).where(eq(tokens.id, tokenId)).run();
   };
 
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 10_000);
-    const res = await fetch(targetUrl, {
-      signal: controller.signal,
-      redirect: "follow",
-      headers: { "user-agent": "Mozilla/5.0 (compatible; f0_deception)" },
-    });
-    clearTimeout(timer);
-    if (!res.ok) throw new Error(`target responded ${res.status}`);
-    let html = await res.text();
-    const beacon =
-      `<img src="${gatewayOriginFor(tokenId)}/${tokenId}/pixel.gif" width="1" height="1" alt="" style="display:none">`;
-    html = html.includes("</body>")
-      ? html.replace(/<\/body>/i, `${beacon}</body>`)
-      : html + beacon;
-    db.delete(tokenFiles)
-      .where(and(eq(tokenFiles.tokenId, tokenId), eq(tokenFiles.idx, 0)))
-      .run();
-    db.insert(tokenFiles)
-      .values({
-        id: newId("file"),
-        tokenId,
-        idx: 0,
-        filename: "cloned_page.html",
-        contentType: "text/html",
-        data: Buffer.from(html).toString("base64"),
-        createdAt: new Date().toISOString(),
-      })
-      .run();
-    stamp("ok", null);
-    return { ok: true };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    app.log.warn(`clone fetch failed for ${targetUrl}: ${msg}`);
-    stamp("failed", msg);
-    return { ok: false, error: msg };
+  if (!page.ok) {
+    app.log.warn(`clone fetch failed for ${targetUrl}: ${page.error}`);
+    stamp("failed", page.error);
+    return;
   }
+  const beacon =
+    `<img src="${gatewayOriginFor(tokenId)}/${tokenId}/pixel.gif" width="1" height="1" alt="" style="display:none">`;
+  const html = page.html.includes("</body>")
+    ? page.html.replace(/<\/body>/i, `${beacon}</body>`)
+    : page.html + beacon;
+  db.delete(tokenFiles)
+    .where(and(eq(tokenFiles.tokenId, tokenId), eq(tokenFiles.idx, 0)))
+    .run();
+  db.insert(tokenFiles)
+    .values({
+      id: newId("file"),
+      tokenId,
+      idx: 0,
+      filename: "cloned_page.html",
+      contentType: "text/html",
+      data: Buffer.from(html).toString("base64"),
+      createdAt: new Date().toISOString(),
+    })
+    .run();
+  stamp("ok", null);
+}
+
+/** Fetch a clone target and store it for `tokenId` (see storeClonedPage). */
+async function cloneWebsiteForToken(
+  app: FastifyInstance,
+  db: Db,
+  tokenId: string,
+  targetUrl: string,
+): Promise<{ ok: boolean; error?: string; refused?: CloneRefusal }> {
+  const page = await fetchClonePage(targetUrl);
+  storeClonedPage(app, db, tokenId, targetUrl, page);
+  return page.ok ? { ok: true } : { ok: false, error: page.error, ...(page.refused ? { refused: page.refused } : {}) };
 }

@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -878,5 +880,35 @@ func TestPruneIsSafeAlongsidePut(t *testing.T) {
 	wg.Wait()
 	if got, onDisk := s.Len(), len(spoolFiles(t, dir)); got != 50 || onDisk != 50 {
 		t.Fatalf("Len() = %d with %d files on disk, want 50 and 50", got, onDisk)
+	}
+}
+
+// A 422 from the console (the token is not assigned to this agent) is
+// final: the trigger leaves the spool after one try, with one log line.
+func TestA422ReportIsDropped(t *testing.T) {
+	logs := captureLog(t)
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("content-type", "application/json")
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_, _ = w.Write([]byte(`{"error":"token_not_assigned"}`))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	s := openT(t, dir)
+	s.Put(incident("tok1", "a"))
+	startRun(t, s, api.New(srv.URL, "agt_x", "fdk_x").ReportIncident)
+	waitFor(t, "an empty spool", func() bool { return s.Len() == 0 && len(spoolFiles(t, dir)) == 0 })
+
+	// The backoff is 1 ms here: a retry, had there been one, would be in.
+	time.Sleep(50 * time.Millisecond)
+	if n := hits.Load(); n != 1 {
+		t.Fatalf("the console was sent the trigger %d time(s); want 1", n)
+	}
+	const line = "report refused by the console (token not assigned to this agent); dropped"
+	if n := strings.Count(logs.String(), line); n != 1 {
+		t.Fatalf("log holds the refusal line %d time(s); want 1:\n%s", n, logs.String())
 	}
 }

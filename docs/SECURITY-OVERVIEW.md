@@ -1,0 +1,848 @@
+# Security overview
+
+This document is for a security reviewer deciding whether to deploy
+f0_hpot. It states what the product trusts, what it stores and how that is
+protected, what is recorded, and what is not protected. The main claims
+name the test or file that shows them; [How to verify](#how-to-verify)
+collects those, and lists what no automated check covers.
+`ARCHITECTURE.md` explains the design behind these rules.
+
+## What the product is and where its trust boundaries lie
+
+f0_hpot is a self-hosted, single-tenant deception platform. It plants decoy
+artifacts (a pixel URL in a document, a DNS name in a config file) whose
+use reaches back over the internet, and it runs honeypot services (SSH,
+SMB, RDP, an HTTP login page) and file sensors on hosts you control
+through an endpoint agent. A contact the API accepts becomes an incident,
+and an alert or a line in a digest.
+The honeypots capture credentials that attackers type: that is their
+purpose, and it is why the product holds sensitive data.
+
+Six parties meet at these boundaries:
+
+| Party | Reaches | Trusted with |
+|---|---|---|
+| Console users and integrations | The API through the console (Caddy), or the MCP server | What their access key's role allows; nothing else |
+| The gateway (`apps/gateway`) | The internet on ports 80, 53/udp and an SMTP port; the API on its internal routes | Forwarding candidate events and reading token artifacts, with `F0_INTERNAL_SECRET`. It decides nothing: the API judges every event |
+| Caddy (the compose `console` service) | The internet on `:443` and, in the private console mode, loopback `:8080` (see below); the API and the gateway inside the compose network | Terminating TLS and proxying: the console and `/api/*` to the API, and with `import` token TLS the token domain to the gateway. It holds the console's certificate in the public console mode and the imported token certificate's key in `import` mode |
+| Agents (`agent/`) | The API: enroll, heartbeat, report | Reporting incidents for the tokens it was given, with its own key |
+| Attackers | The gateway, Caddy's `:443`, the honeypot ports an agent opens, and in the public console mode the API's sign-in, enrollment and heartbeat routes | Nothing. Their input is parsed by design and is capped in size |
+| The host operator | The host, Docker, `deploy/.env`, the database volume | Everything. A host administrator can read every secret (see [Secrets at rest](#secrets-at-rest)) |
+
+In the deployment that `deploy/install.mjs` builds:
+
+- The gateway publishes ports 80, 53/udp and the SMTP port on the host's
+  public address.
+- The compose file publishes two Caddy ports in every mode: `:443` on the
+  host's public address, and `:8080` on `CONSOLE_PUBLISH_IP`, which the
+  installer sets to `127.0.0.1` in the private console mode and to the
+  public address in the public one. What answers depends on the two
+  choices the installer asks for:
+
+  | Console mode | Token TLS | Public `:443` | `:8080` |
+  |---|---|---|---|
+  | private (default) | `http` (default) | Published, but no site listens on it | `127.0.0.1:8080`: the console and `/api/*`, plain HTTP |
+  | private | `import` | The token domain and the names one label under it, with the imported wildcard certificate, proxied to the gateway | `127.0.0.1:8080`: the console and `/api/*`, plain HTTP |
+  | public | `http` | The console domain: the console and `/api/*`, with a certificate from the ACME TLS-ALPN challenge | Published on the public address, but no site listens on it |
+  | public | `import` | The console domain as above, and the token domain and the names one label under it, proxied to the gateway | Published on the public address, but no site listens on it |
+
+  A TLS handshake for any other name on `:443` fails: Caddy has no
+  certificate for it and never requests one. With token TLS `http`, web
+  token hits reach the gateway on port 80 only.
+- The API has no published port. In the private console mode Caddy's
+  `127.0.0.1:8080` is reached over an SSH tunnel. An agent on another
+  network then has no route to the API: the installer's agent command
+  points at `http://localhost:8080`, which works on the deployment host
+  itself, and an agent elsewhere needs a path the operator provides (a
+  tunnel or VPN to the host, or the public mode). In the public console
+  mode the console domain on `:443` serves `/api/*` to the internet, and
+  agents anywhere reach the API there: the routes that authenticate in
+  their handler (sign-in, sign-out, enrollment, heartbeat) are open to
+  anyone who can reach the address, and every other route sits behind
+  its credential check.
+- The MCP server is not part of that deployment; its HTTP transport
+  listens on loopback unless `F0_MCP_HOST` says otherwise.
+
+The API never connects to an agent. Agents dial out to the API, and their
+sensor configuration travels back on the heartbeat answer.
+
+## Principals and roles
+
+Every request to the API resolves to at most one principal:
+
+| Principal | Credential | Allowed |
+|---|---|---|
+| Access key | `Authorization: Bearer f0k_<…>`; stored as a SHA-256 hash with a label, a role, an optional expiry and its creator | The routes its role allows |
+| Console session | Cookie `f0_session`, opened with an access key or the admin token | The role of the key it was opened with, read again on every request |
+| Environment admin | `F0_ADMIN_TOKEN`, as a bearer or to open a session | `admin` |
+| Gateway | `F0_INTERNAL_SECRET` as a bearer | The internal routes only: forwarding an event, reading a token's artifact |
+| Agent | Its agent key as a bearer, with its id in `x-agent-id` (in the body for the heartbeat) | Reporting incidents (`POST /api/v1/incidents`); its heartbeat route checks the key itself |
+| Enrollment | `F0_ENROLLMENT_TOKEN`, or a managed enrollment token from the console | Enrolling an agent, and downloading an agent binary from `GET /api/v1/agent-releases/:file` (which any console key with `read` may also do) |
+
+The four roles are fixed bundles of permissions (`packages/shared/src/security.ts`):
+
+| Permission | What it allows | viewer | analyst | operator | admin |
+|---|---|:-:|:-:|:-:|:-:|
+| `read` | Every read-only route. Captured credentials are redacted, channel secrets masked, and a channel's URL cut to its scheme, host and port unless the role also has `channels:write` | ✓ | ✓ | ✓ | ✓ |
+| `incidents:triage` | Acknowledge incidents, write notes | | ✓ | ✓ | ✓ |
+| `credentials:reveal` | Reveal a captured credential ([below](#captured-credentials)) | | ✓ | | ✓ |
+| `tokens:write` | Create, change and delete tokens and their files; clone a website; post an incident by hand | | | ✓ | ✓ |
+| `agents:write` | Sensors, deployments, rename and retire agents, enrollment tokens, view the bootstrap enrollment token, open a re-enrollment window | | | ✓ | ✓ |
+| `channels:write` | Alert channels, test sends, retrying a delivery; reading a channel's whole URL | | | ✓ | ✓ |
+| `releases:write` | Build, sign and code-sign agent releases; release keys and signing certificates | | | | ✓ |
+| `keys:manage` | Create and revoke access keys (but not the last admin key, below) | | | | ✓ |
+| `audit:read` | Read the audit log | | | | ✓ |
+
+The operator role cannot reveal credentials on purpose: the people who
+manage sensors are not, by default, the people who handle what the sensors
+capture. Every role can list access keys (label, role, creator, last use,
+expiry); no route ever returns a key after it was created.
+
+**How routes are guarded.** Each route declares the permission it needs,
+or the non-console scope it admits (`open`, `internal`, `agent`,
+`enrollment`), next to its handler. One function resolves a request to its
+principal, and one hook compares the principal with the declaration:
+
+- no credential, or one that names nothing, answers `401`; an expired key
+  is refused exactly like an unknown one;
+- a console principal without the permission answers
+  `403 {"error":"forbidden","permission":"<permission>"}`;
+- a gateway, agent or enrollment credential on a route outside its scope
+  answers `401`; the gateway's secret and the agent keys never act as
+  console credentials;
+- a route that declares nothing answers `500 route_unclassified` to every
+  caller, so a forgotten declaration fails closed. A test walks the route
+  table and fails the build if any route lacks a declaration, if a route
+  that changes something asks for `read` alone, or if the table of every
+  route with its permission differs from the one written in the test.
+
+Presented secrets (agent key hashes, the admin token, the internal secret,
+the bootstrap enrollment token, session ids) are compared in constant time.
+
+**Open mode.** An API with no `F0_ADMIN_TOKEN`, no `F0_INTERNAL_SECRET` and
+no access key refuses to start unless `F0_OPEN_MODE=1` is set. With it, the
+API serves every console route to anyone, as an anonymous admin, until the
+first credential exists; the first access key created in open mode must
+have the `admin` role. Open mode is for a local demonstration only: it is
+written to the audit log at start, logged as a warning, and shown to
+administrators in the console. The deployment the installer builds always
+sets an admin token and an internal secret and never runs open.
+
+**The last admin key.** While no `F0_ADMIN_TOKEN` is set, revoking the last
+usable admin key (one that has not expired) is refused with
+`409 last_admin_key`: nobody could manage keys afterwards. Where
+`F0_OPEN_MODE=1` is set and neither `F0_ADMIN_TOKEN` nor
+`F0_INTERNAL_SECRET` is, revoking the last key of any kind is refused the
+same way, so open mode does not return once the first key has ended it.
+The answer says what to do: create another admin key first, or set
+`F0_ADMIN_TOKEN`. The rule covers revoking only: a last admin key that
+reaches its expiry is not replaced, so give that key no expiry or renew it
+in time.
+
+**Placeholder credentials.** The API refuses to start when
+`F0_ADMIN_TOKEN`, `F0_INTERNAL_SECRET` or `F0_ENROLLMENT_TOKEN` begins with
+`change-me`, the placeholder an earlier `deploy/.env.example` shipped: such
+a value is public. The gateway refuses the same for `F0_INTERNAL_SECRET`,
+and the MCP server's stdio transport for `F0_API_TOKEN`. The example file
+now leaves the three empty, and the installer generates a value for one
+that is empty or still a placeholder.
+
+Agents do not use their key to update themselves: an agent fetches its
+update manifest and binaries without any credential from
+`F0_UPDATE_MANIFEST_URL`, a static server of the operator's choosing, and
+trusts them only after the signature check
+([Agent trust](#agent-trust)).
+
+**The MCP server** is an API client with no privileges of its own. Over
+stdio it acts with the access key in `F0_API_TOKEN`. Over HTTP it requires
+`Authorization: Bearer <access key>` on every request, checks the key
+against the API, and makes that request's API calls with it, so the
+caller's role applies; it reads at most 1 MiB of a request and listens on
+`127.0.0.1` unless `F0_MCP_HOST` says otherwise. The transport is plain
+HTTP: on any other address, put TLS in front of it.
+
+Its eight tools list and create tokens, revoke a token (it stops
+detecting; its history is kept), list incidents, read one and
+acknowledge it, list agents and summarise the platform. None hard-deletes
+a token or an incident, retires an agent, changes a sensor or a channel,
+or reveals a captured credential. An id in a tool's arguments is checked
+against the shape the API gives ids and percent-encoded before any request
+is made, so it cannot point a tool at another route
+(`apps/mcp/src/tools.test.ts`). The key's role is the only other limit,
+and the model can be steered: what it reads includes text attackers wrote
+(request paths and headers, usernames, commands typed into a honeypot).
+Give the MCP server a `viewer` key, or `analyst` if it should acknowledge
+incidents; an `operator` or `admin` key lets attacker-written text lead it
+to create or revoke tokens.
+
+## Sessions and the cross-site rule
+
+The console never stores a key. Signing in (`POST /api/v1/auth/login`,
+10 attempts a minute per address) exchanges an access key or the admin
+token for a session:
+
+- The cookie is `f0_session=<32 random bytes, base64url>; HttpOnly;
+  SameSite=Strict; Path=/api; Max-Age=43200`, with `Secure` when the
+  request arrived over HTTPS. Behind a proxy, HTTPS is known from
+  `X-Forwarded-Proto`, believed only from an address in
+  `F0_TRUSTED_PROXIES`. The private console (plain HTTP on loopback,
+  reached through an SSH tunnel) therefore gets no `Secure` attribute.
+- The server stores only the SHA-256 of the session id, with the key it
+  belongs to, its times, the address and the user agent.
+- A session lasts 12 hours from sign-in, with no idle timeout (the console
+  polls, so an idle timer would never fire).
+- The key is read on every request: its expiry and its revocation take
+  effect at once, and revoking it deletes its sessions. No route changes a
+  key's role; to change someone's role, create a new key and revoke the
+  old one. A session opened with the admin token ends when
+  `F0_ADMIN_TOKEN` changes.
+- Signing out deletes the session and clears the cookie. Expired sessions
+  are deleted by the hourly retention sweep.
+- A console that stored a key in `localStorage` before this release
+  exchanges it for a session once and removes it.
+
+**Cross-site requests.** A request authenticated by the cookie, with a
+method other than `GET` or `HEAD`, is refused with `403 cross_site` unless
+`Sec-Fetch-Site` is `same-origin`, or, when the browser sent no
+`Sec-Fetch-Site`, `Origin` names the request's own host (behind a trusted
+proxy, the host in `X-Forwarded-Host`). Requests that carry a bearer
+credential are not subject to this rule: a browser never adds one by
+itself.
+
+## Audit log
+
+The audit log is a table in the API's database. Each row holds the time,
+the actor (kind `key`, `env_admin`, `agent`, `system` or `anonymous`, with
+its id, label and role), the action, the target, the source address, the
+outcome (`ok`, `denied`, `error`) and a detail object. A detail whose JSON
+is over 4 KiB is stored as `{"truncated": true, "bytes": <size>}`, so no
+request can grow the table by more than that a row.
+
+**Recorded:**
+
+- every request a console principal (an access key, a session, the admin
+  token, or open mode's anonymous admin) makes to a route that needs a
+  permission other than `read`, whatever the method, with its outcome;
+  `POST /api/v1/incidents` writes its own rows instead (below);
+- every `403`, with the route, the method, the reason (missing permission
+  or cross-site) and the permission;
+- sign-in, failed sign-in (address only), sign-out, key created, key
+  revoked, and a use of an expired key (once an hour per key);
+- every credential reveal (the names revealed, never a value), every view
+  of the bootstrap enrollment token, and every read of the audit log
+  itself. A reveal's row is written before the values are sent: when it
+  cannot be written, the reveal answers `500 audit_unavailable` and sends
+  no value;
+- a channel edit, with the names of the config fields that changed (never
+  a value) and whether the destination changed;
+- an incident posted by hand with a console key or the admin token;
+- an agent enrolled, an enrollment refused, an agent report refused;
+- start-up events: open mode in effect, plaintext mode in effect, secrets
+  sealed, master key rotated; and each retention run that deleted
+  anything.
+
+**Not recorded:** other reads; a request refused with `401` (no
+credential, or one that names nothing), apart from a failed sign-in and
+an expired key's use once an hour; the gateway's forwarded events and
+agents' reports and heartbeats one by one (they are not administrative
+actions, and would flood the table); incidents posted in open mode. A row
+never holds a request body or a secret.
+
+Refusals that a caller can repeat at will are bounded so they cannot flood
+the table: a refused agent report writes at most one row a minute per
+agent and token, and five a minute per agent; a refused enrollment at most
+one a minute per address and hostname, and five a minute per address. The
+next row written carries `suppressed: <n>`, the number of refusals that
+got none.
+
+`GET /api/v1/audit` (`audit:read`) returns rows newest first, 50 by
+default and at most 200 a page, paged with `before=<id>`, filtered by
+`action`, `actor`, `outcome`, `since` and `until`. The console's Audit page
+shows the same. No route changes or deletes a row. Rows older than
+`F0_AUDIT_RETENTION_DAYS` (default 365, `0` keeps) are deleted by the
+retention sweep.
+
+The log protects against a console user covering their tracks through the
+product. It does not protect against someone with write access to the
+database file: rows are not hash-chained and not forwarded anywhere.
+
+## Secrets at rest
+
+With a master key configured, the secrets the API stores are encrypted in
+the database. Without one, the API runs in **plaintext mode**: it starts,
+logs a warning at every start, writes an audit row, and shows
+administrators a standing warning in the console.
+
+**What is sealed:**
+
+| Stored value | Content |
+|---|---|
+| `release_keys.private_key` | The Ed25519 key that signs agent update manifests |
+| `code_signing_certs.pfx`, `.passphrase` | The Authenticode certificate and its passphrase |
+| `alert_channels.config`, the fields `secret`, `smtp_pass`, `password` and `url` | Channel credentials, and the URL, which for an incoming webhook is itself a credential |
+| `incident_secrets.value` | Captured credentials ([below](#captured-credentials)) |
+
+Access keys, agent keys, enrollment tokens and session ids are stored as
+SHA-256 hashes; the server never needs them back.
+
+**Channel secrets are write-only and cannot be redirected.** No route
+returns a channel's `secret`, `smtp_pass` or `password`: they read `•••`.
+An edit that keeps a stored secret (one not entered again in the same
+request) may not change where the channel sends, which is the URL's
+scheme, host, port and path for a webhook, Elasticsearch or Loki channel
+and the SMTP host and port for email; nor may it switch a webhook from
+HMAC to legacy signing, which sends the secret itself. The API answers
+`400 secret_required` and changes nothing. Otherwise a user with
+`channels:write` could point a channel at a server of their own and
+receive the secret they were never shown. A channel's `url` is returned
+whole only to a role with `channels:write` (operator, admin): a viewer or
+analyst reads its scheme, host and port followed by `/…`, because for an
+incoming webhook the rest of the URL is the credential. Host fields that
+are not secrets (`smtp_host`, a syslog `host`) are shown to every role.
+
+**How.** `F0_MASTER_KEY` (32 bytes, base64), or `F0_MASTER_KEY_FILE` naming
+a file that holds it, is the key-encryption key. It never enters the
+database. It wraps random 32-byte data keys stored in the `data_keys`
+table, and values are sealed with a data key as
+`f0enc:v1:<data key id>:<nonce>:<ciphertext and tag>` (base64url parts):
+AES-256-GCM with a random 96-bit nonce per value, and additional data
+`<table>.<column>:<row id>`, so a sealed value moved to another row or
+column does not open. SQLite runs with `secure_delete` on, so deleted
+values are overwritten in the file from then on; what a version before
+that setting deleted is removed by the one compaction of rule 1.
+
+**Start-up rules:**
+
+1. A master key and no data key yet (the first start with a master key):
+   the API creates one and, in the same transaction, marks the database
+   for one compaction.
+2. A master key: the API seals every listed value that is still plaintext,
+   in batches, before it listens. If it sealed anything, or this is the
+   first start with a master key, it then compacts the whole database file
+   (`VACUUM` and a truncating WAL checkpoint) so no old plaintext copy
+   stays in it: neither the values just sealed nor secrets deleted earlier
+   (a removed channel, a deleted release key), which an earlier version
+   left in the pages it freed. On the first start with a key this happens
+   even when nothing was left to seal. Until it has succeeded,
+   `GET /api/v1/status` shows administrators `secretsScrubPending`, and it
+   is tried again at every start.
+3. Data keys exist but no master key is configured, or the key does not
+   open them: the API refuses to start and says which variable to set.
+   Nothing is written first.
+4. No master key and no data key: plaintext mode.
+
+**Rotation.** Start the API once with the new key in `F0_MASTER_KEY` and
+the old one in `F0_MASTER_KEY_OLD`: the data keys are wrapped again under
+the new key, and the start is recorded in the audit log. Values are not
+re-encrypted. Then remove `F0_MASTER_KEY_OLD`.
+
+**What the master key does not protect against:**
+
+- A host, account or backup that holds both the key and the database.
+  Anyone who can read the API container's environment or `deploy/.env` has
+  the key; keep `.env` (or the key file) out of database backups.
+- Backups of the database taken before the key was set: they hold
+  plaintext.
+- Secrets that are not in the database: `F0_ADMIN_TOKEN`,
+  `F0_INTERNAL_SECRET` and `F0_ENROLLMENT_TOKEN` live in `.env`.
+- Everything else in the database is stored in the clear: incident events
+  (including what [Captured credentials](#captured-credentials) lists as
+  not vaulted), token configurations and artifacts, the audit log, agent
+  records and channel settings other than the fields above.
+- A session opened with the admin token stores an unsalted SHA-256 of
+  `F0_ADMIN_TOKEN`. A copy of the database therefore allows offline
+  guessing of a weak admin token. The installer generates a random one;
+  if you set your own, make it long and random.
+
+## Captured credentials
+
+Two event-detail fields carry a captured credential: `password` (the SSH
+honeypot's attempted password) and `hashcat` (the NTLM response line the
+SMB, SMB1 and RDP honeypots build, which also carries legacy SMB1 password
+bytes). The list is kept in `packages/shared/src/security.ts` and in the
+agent's `agent/internal/sensors/captured.go`; an agent test fails when a
+sensor emits a credential-like field that is not on the list.
+
+**At ingest**, for every event whatever its sender, the API removes those
+two fields from `event.detail` and stores their values in the vault table
+`incident_secrets`, sealed under the master key when there is one. The
+event keeps `captured: [{ name, length }]`. A `captured` list the sender
+supplied is dropped first. The stored incident, its alert payload on every
+channel, the incident search, every read route and every MCP tool
+therefore see only the redacted event.
+
+**Reveal** is the one way a value leaves the API:
+`POST /api/v1/incidents/:id/reveal` (`credentials:reveal`: the analyst and
+admin roles). It is audited as `credential.reveal` with the names
+revealed, and the audit row is written first: a reveal that cannot be
+recorded answers `500 audit_unavailable` and returns nothing. It is
+limited to 30 a minute per principal, and answered with
+`cache-control: no-store`. It answers `410` once the values have expired;
+a partial answer names the expired entries. No MCP tool reveals a
+credential. The console shows a value only while the incident panel is
+open and never writes it to browser storage.
+
+**Retention.** An hourly sweep, first run right after start, deletes:
+
+| Setting | Default | Deletes |
+|---|---|---|
+| `F0_CREDENTIAL_RETENTION_DAYS` | `30` | Captured values older than that; the incident keeps each entry, marked `expired: true` |
+| `F0_INCIDENT_RETENTION_DAYS` | `0` (keep) | Incidents received longer ago than that, with their alerts and captured values, except one with an alert still being delivered |
+| `F0_AUDIT_RETENTION_DAYS` | `365` | Audit rows older than that |
+
+`0` keeps. A value that is not a whole number of days, zero or more
+(`30d`, `-1`), stops the API at start with
+`<variable> must be a whole number of days, 0 or more (0 keeps everything).`
+The settings are read when the API starts, so turning incident retention
+on takes a restart, and the sweep that runs on the first worker tick after
+that start deletes every overdue incident in one run; nothing can bring
+them back, so take a backup first.
+Expired sessions are deleted by the same sweep.
+
+**Incidents stored before this release** are converted in the background,
+500 rows a pass, and redacted on every read until then. Since this
+release the API refuses a report whose `detail` is not an object
+(`400 detail must be an object`), so every newly stored event has its
+credential fields split out. Two kinds of older row are not converted
+and keep what they hold in the database file until incident retention
+(off by default) or deleting their token removes them: an event that is
+not JSON, which the API logs once by id, never its content
+(`Vault backfill: incidents row <id> was left as it was (its event is not JSON).`),
+and an event whose `detail` is not an object (an array, a string,
+`null`), which is not logged. The API has always stored events as JSON,
+so the first kind comes only from a change made to the database by hand.
+The agent and the gateway never send the second: only a caller that
+posted to the API directly, with an agent key, an admin or operator key,
+the admin token or the internal secret, could have stored one, so an
+ordinary install is unlikely to hold either. To look, run this read-only query on a copy of the database
+(`f0_deception.db` in the backup archive that `deploy/README.md`,
+"Operations", shows how to make), never on the live file:
+
+```sh
+sqlite3 -readonly f0_deception.db "SELECT id, received_at FROM incidents WHERE CASE WHEN json_valid(event) THEN json_type(event, '\$.detail') <> 'object' ELSE 1 END"
+```
+
+No
+route deletes a single incident: deleting its token permanently
+(`DELETE /api/v1/tokens/<id>?hard=true`) removes it with the token's whole
+history, and otherwise it has to be deleted in the database by hand.
+
+**Not vaulted:**
+
+- What an SSH intruder types after signing in (commands, environment
+  variables), and usernames from every honeypot. The `http_login`
+  honeypot reports the password's length only.
+- What the gateway records about a request to a token: the path and query,
+  and up to 32 request headers (an `Authorization` or `Cookie` header a
+  client sends to a token URL included), each cut to 1 024 characters.
+- The agent's on-disk spool, which holds each trigger unredacted until it
+  is sent ([Agent trust](#agent-trust)).
+
+## Agent trust
+
+**Agent events are agent-only.** An event takes the agent path (the
+sensor's own severity, no token rule asked) only when the request is
+authenticated with an agent key. The same event from the gateway or a
+console key is judged by the token's own trigger rules like any other.
+
+**Binding.** An agent may report only a token it was given: one a sensor
+of that agent references, or one a deployment queued for it carries.
+Bindings are kept while the agent exists, so a trigger spooled for a
+sensor that was since removed still arrives. Anything else answers
+`422 token_not_assigned`, whether or not the token exists, so the answer
+does not reveal which ids exist; a bound token that has since been
+hard-deleted is refused the same way, while a revoked or paused one
+answers `404`. The agent treats `422` as final and drops the event from
+its spool. The refusal is audited and raises `agent_report_refused`, so
+hard-deleting a honeypot token while an agent still holds triggers for it
+raises a false alarm (`docs/AGENT-GUIDE.md`, "Trigger spool"). Bindings for existing sensors and deployments are
+created at upgrade.
+
+**Enrollment cannot take over a host.** Enrolling under a hostname that
+already has an agent record answers `409 hostname_enrolled`, unless an
+operator opened that agent's re-enrollment window in the last hour
+(`POST /api/v1/agents/:id/reenroll`, `agents:write`, audited); one
+enrollment then replaces the agent's key and closes the window. The
+comparison ignores letter case, surrounding spaces and one trailing dot.
+Hostnames containing whitespace, control, format, private-use or
+unassigned characters are refused (`400`). A refused enrollment does not
+use up a managed enrollment token, is audited and raises
+`agent_enroll_refused`. Retiring an agent deletes its record, so a retired
+host enrolls as new.
+
+**Limits on what an agent sends.** `POST /api/v1/incidents` takes at most
+128 KiB, a token id of at most 64 characters, and a severity of `low`,
+`medium` or `high`. Within the body, only the fields listed under
+[Edge rules](#edge-rules-and-how-each-is-enforced) have caps of their own;
+an agent's `detail` is bounded by the 128 KiB alone. Each agent has its own limit of 600 reports a minute.
+
+**Attacker bytes cannot stop the agent.** Every honeypot connection handler
+and every sensor's start runs under a panic guard: a panic is logged with
+its stack, counted against the sensor, and closes only that connection.
+Each TCP honeypot serves at most 128 connections at once and gives each 60
+seconds in total; the SSH honeypot has a 30-second idle and a 300-second
+total timeout; the HTTP login honeypot reads at most 64 KiB of form. The
+NTLM, SMB framing, SMB1, SMB2 and RDP parsers have Go fuzz targets that CI
+runs for 10 seconds each on every pull request and every push to the
+default branch.
+
+**Updates only move forward.** An agent applies a signed update manifest
+only when the manifest's Ed25519 signature verifies against the public key
+compiled into the binary, the downloaded binary matches the manifest's
+SHA-256, and the manifest's version is higher than the running one.
+Versions are one to four dot-separated numbers with an optional leading
+`v`; a version either side cannot parse is refused, so a development build
+(a plain `go build` reports `0.1.0-dev`; one built between tags has a
+`-<n>-g<commit>` suffix) never updates itself. The release
+workflow embeds the update key derived from the signing secret, and checks
+that the binary it built reports it: `f0-deception-agent --version` prints
+the version and the first 16 hex characters of the SHA-256 of the embedded
+key (`none` when there is none).
+
+**Sensor state and tamper signals.** Each heartbeat reports every sensor's
+state (`running` or `failed`, with an error) and its panic count; the
+console shows them, and an agent from before this release shows
+`unknown`. Five system alerts tell the operator when the fleet may have
+been tampered with ([`docs/ALERTING.md`](ALERTING.md#system-alerts)):
+
+| Code | Raised when | Severity |
+|---|---|---|
+| `agent_silent` | An agent with at least one enabled sensor has sent no heartbeat for 5 minutes, counted from the later of its last heartbeat and the API's start | high |
+| `agent_recovered` | That agent is heard from again | low |
+| `sensor_failed` | A heartbeat reports a sensor turning `failed`, its error changing while failed, or its panic count rising (the first report after the agent or a configuration change restarted its sensors, which start counting again: any panic it counts) | high |
+| `agent_report_refused` | An agent reported a token it was not given | high |
+| `agent_enroll_refused` | An enrollment under an enrolled hostname was refused | medium |
+
+Each code and subject alerts at most once an hour. A silence or sensor
+failure that the hourly limit (or having no channel) holds back is sent
+later; a refusal held back is raised by the next refusal for the same
+subject.
+
+**On the host.** The agent's key and its spool sit in a state directory
+readable only by the agent's account (on Windows, an access list of
+SYSTEM, Administrators and the agent's account, applied at every start;
+the agent refuses to start if it cannot apply it). The SSH honeypot no
+longer writes the password to the agent log; it logs the username and the
+commands run. After a Windows agent has copied a per-user `agent.yaml`
+into the protected directory and read it back, it deletes the old copy.
+
+## Edge rules and how each is enforced
+
+| Rule | Enforced by |
+|---|---|
+| The gateway runs no process, touches no file system and loads no code at run time | Semgrep rules `gateway-no-dangerous-import`, `gateway-no-eval` and `gateway-no-process-escape` over `apps/gateway/src` (`.semgrep.yml`): no import or require of `child_process`, `fs` and its sub-paths, `worker_threads`, `vm`, `cluster`, `sqlite`, `inspector` or `repl`, no `eval` or `Function`, no string timers, no `process.binding`, `dlopen`, `mainModule` or `_linkedBinding`. `scripts/ci/semgrep-test.sh` runs the rules' fixtures through `semgrep --test` and proves a violation in the real directory fails the scan; the Semgrep workflow is a blocking check |
+| No request path maps to a file | Token artifacts are rows in the database, read through the API; the gateway holds no database and no disk state |
+| Only a token id reaches the API from the gateway | Every candidate the gateway takes from a host name, the first path segment, a DNS name or an SMTP recipient is checked against the shared token id shape (`tokenIdSchema`: the id alphabet, at most 64 characters) before it is forwarded or placed in an API path (`apps/gateway/src/candidates.ts`). `..`, an encoded dot, an upper-case or over-long label is answered as an unknown token is, without a request to the API; of a DNS name with many labels only those with the id shape are forwarded |
+| A server error tells the caller nothing internal | The API answers every `5xx` with `{"error":"internal_error","message":"Internal server error","requestId":"<id>"}` and logs the error with that id; a database or library message never reaches the caller. A thrown value that is not an `Error` (`null`, a string, a plain object naming a status) is such a `500` too. `4xx` answers keep their own words. Three `500` answers are written on purpose and keep their code: `route_unclassified`, `secret_unreadable` and `audit_unavailable` |
+| Every input from an attacker is capped | The gateway cuts each event to `EVENT_CAPS` (`packages/shared/src/incident.ts`): each header value 1 024 characters, 32 headers, an SMTP sender and each recipient 320, a path 2 048, a DNS name 255, a subject 200 (`apps/gateway/src/event-caps.test.ts`). Its HTTP listener parses at most 16 KiB of a request's line plus header names and values (`MAX_HEADER_BYTES`, Node's `maxHeaderSize`, set explicitly) and answers a longer head `431` with no event. Separators and line ends are not counted, so the head on the wire can be several times 16 KiB (about 48 KB of one-character headers is served). The number of headers is not limited: Node refuses a request over a header-count limit outright, so the trigger would be lost; the event keeps the first 32. The API's `reportedEventSchema` refuses (`400`), from any sender, an event whose source address, HTTP path, host, user agent, referrer, language or headers, DNS name, or SMTP sender, recipient or subject exceeds those caps. Every other field, an agent's `detail` included, passes through as posted and is bounded only by the incident route's body limit of 128 KiB (`413` above it). The gateway's artifact caches hold 1 000 entries, oldest out |
+| A gateway compromise is not a console compromise | `F0_INTERNAL_SECRET` is admitted only on `POST /api/v1/incidents` and the gateway-only routes (`401` elsewhere). The gateway-only routes (`/api/v1/tokens/:id/internal-config`, `internal-page`, `internal-image` and `/api/v1/internal/gateway-status`) refuse console keys and the admin token (`403`); `POST /api/v1/incidents` also admits a console principal with `tokens:write` |
+| Rate limits | Per client address, per route group, a minute: see [Rate limits](#rate-limits) below. Reveal 30 a minute per principal; incident reports 600 a minute per agent (the gateway is exempt). Every limit per address counts a request before its credential is checked, so a refused request counts too. `429` with `Retry-After` |
+| Security headers | The API sets `x-content-type-options: nosniff`, `x-frame-options: DENY`, `referrer-policy: no-referrer` and `cache-control: no-store` on every response. The installer's Caddyfile sets, for the console, a content security policy (`default-src 'none'`; scripts, images, fonts and connections from the console's own origin; styles from its own origin and inline; `frame-ancestors 'none'`, `base-uri 'self'`, `form-action 'self'`), `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, a `Permissions-Policy` that turns off camera, microphone, geolocation, payment, USB and motion sensors, and, on the public HTTPS console only, `Strict-Transport-Security` for one year |
+| Clean shutdown | On `SIGTERM` or `SIGINT` the API stops accepting requests, lets those in flight finish for up to 10 seconds, stops the delivery worker, checkpoints and closes the database and exits 0; after 10 seconds it exits regardless. The gateway flushes its queue for up to 5 seconds and closes its listeners |
+| Proxy headers are believed only from the proxy | `X-Forwarded-For`, `-Proto` and `-Host` are read only when the TCP peer is in `F0_TRUSTED_PROXIES`; the compose file sets it to Caddy's fixed address alone |
+
+The Semgrep rules are a syntactic guard, not a sandbox: a module name the
+code computes at run time, the gateway's third-party dependencies, and the
+workspace packages it imports (`packages/shared`, `packages/tokens-core`)
+are not covered and remain a reviewer's obligation.
+
+`.semgrep.yml` holds four more rules, blocking like the gateway's and
+tested the same way (a fixture and a canary each): `sensors-no-exec-in-handler`
+(no `exec.Command` in `agent/internal/sensors`), `no-string-sql-concat`
+(no `run` or `exec` of a string built with `+` in `apps/api/src`),
+`no-plaintext-http-urls-in-api` (no literal `http://` URL to another host
+in `apps/api/src`) and `no-hardcoded-secrets` (a variable named like a
+credential given a string literal of eight characters or more; tests and
+the e2e scripts are left out). They catch one spelling each and are no
+proof of absence.
+
+### Rate limits
+
+A route with a limit of its own counts in a budget of its own, per client
+address, and not in the address's general 300; a `GET` route and the
+`HEAD` route Fastify adds for it share one. The most one address can send
+in a minute across all routes is therefore the sum of the budgets, not
+300:
+
+| Routes | Per address, a minute |
+|---|---|
+| Every route without a limit of its own | 300 |
+| `POST /api/v1/auth/login` (sign-in) | 10 |
+| `POST /api/v1/agent/enroll` | 10 |
+| `POST /api/v1/agent-releases/build`, `/sign`, `/codesign`, `POST /api/v1/codesign-certs`: each | 10 (40 together) |
+| `GET /api/v1/agent-releases`, `GET /api/v1/agent-releases/:file`, `DELETE /api/v1/agent-releases/:file`, `POST /api/v1/agent/heartbeat`: each | 300 (1 200 together) |
+| **All routes, one address** | **1 560** |
+
+Not in that sum: incident reports an agent sends with its key are counted
+per agent (600 a minute each), the gateway's are not counted, and reveals
+are limited to 30 a minute per principal on top of the address's budget.
+
+The heartbeat's 300 a minute is per source address, so every agent behind
+one address (a NAT, or a proxy without `F0_TRUSTED_PROXIES`) shares it: at
+the default heartbeat interval of 60 seconds about 300 agents fit, at 5
+seconds 25. An agent answered `429` logs "heartbeat failed (429)", keeps
+its sensors running as they are, ignores `Retry-After`, and tries again
+after its usual interval; deployment results it has not delivered are
+sent with a later heartbeat. While it stays refused the console counts it
+offline and, if it has an enabled sensor, raises `agent_silent` after 5
+minutes.
+
+## Outbound requests
+
+The API sends requests to addresses an operator chose: alert channels and
+website clones.
+
+- **Alert channels.** Webhook, Elasticsearch and Loki senders do not follow
+  redirects (a `3xx` is a failed delivery), give up after 10 seconds, and
+  read at most 64 KiB of a reply. A delivery's last error is shown on the
+  channel and incident pages to anyone with `read`. An Elasticsearch or
+  Loki reply, or an SMTP server's reply quoted in an email failure, has the
+  parts of the channel URL and every form of the credential the sender
+  sent or holds replaced by `[redacted]`: an Elasticsearch channel's Basic
+  value and password; an email channel's password, its base64 (AUTH
+  LOGIN), the base64 of `\0user\0password` (AUTH PLAIN) and the base64 of
+  the user name. The user name itself is not hidden. The reply is withheld
+  instead when a cut echo of a credential remains (also one quoted a few
+  characters a line across an SMTP reply's lines), or when the password is
+  shorter than four characters, too short to replace without shredding
+  ordinary words. A webhook's failure never quotes the reply, so its
+  secret and signature cannot reach it; a syslog channel gets no reply. The `channel_failing` alert
+  carries only a reason class (`HTTP 503`, `timeout`, `connection
+  refused`, `TLS error`, `refused redirect`, `other`), never the receiver's
+  text. Channel URLs are at most 2 048 characters on create and update.
+  An email session reads at most 32 KiB from the SMTP server and lasts at
+  most 12 seconds, the channel test included (`apps/api/src/alerts/smtp-socket.ts`).
+  It signs in with PLAIN, LOGIN or CRAM-MD5; a server offering only
+  XOAUTH2 is a failed delivery. Before STARTTLS a fault in the SMTP
+  client's handling of an answer also ends as a failed delivery; after it,
+  the server has passed certificate checks, the byte count is checked
+  every 20 ms, and a flood of reply lines can hold the API for about ten
+  seconds on a fast processor, longer on a slow one, before the session
+  is cut.
+- **What is sent in cleartext.** The API encrypts a delivery only when the
+  channel's own settings do. Email is sent over SMTP with STARTTLS when
+  the server offers it and in cleartext when it does not: there is no
+  setting that requires TLS, so someone on the path who removes the offer
+  reads the alert and the SMTP password. Syslog is sent over UDP, always
+  in cleartext. A webhook, Elasticsearch or Loki channel whose URL begins
+  `http://` sends the alert, its basic-auth password and, for a legacy
+  webhook, the secret in cleartext. Use `https://` URLs, and keep email
+  and syslog receivers on a network you trust.
+- **Webhook signatures.** A webhook channel with a secret signs each
+  attempt with `x-f0-signature-256: t=<unix seconds>,v1=<hex
+  HMAC-SHA256(secret, "<t>." + body)>` and does not send the secret. New
+  webhooks use it. Webhooks created before this release keep sending the
+  secret itself in `x-f0-signature` until an operator switches them; the
+  console says which a channel uses. The receiver recipe is in
+  [`docs/ALERTING.md`](ALERTING.md#webhook-signatures).
+- **Website clone** (`tokens:write`) refuses a URL whose host resolves to a
+  loopback, private, link-local (the cloud metadata address included),
+  carrier-grade NAT, benchmarking, IETF protocol-assignment, multicast or
+  reserved IPv4 address, an IPv6 link-local, site-local, unique-local or
+  multicast address, or an IPv6 address that embeds a blocked IPv4 one
+  (IPv4-mapped, -compatible and -translated forms, the NAT64 well-known
+  and local-use prefixes, 6to4). It connects to the address it checked,
+  follows at most 5 redirects, never from `https:` to `http:`, and checks
+  each hop. Target URLs are at most 2 048
+  characters. `F0_CLONE_ALLOW_PRIVATE=1` lifts the address check, for labs.
+
+## Containers
+
+Every image declares `USER 1000:1000`. In the compose deployment every
+long-running service runs as uid 1000 with all capabilities dropped (none left in its
+bounding set) and `no-new-privileges`. The gateway and Caddy bind their
+low ports through the `net.ipv4.ip_unprivileged_port_start=0` sysctl of
+their own network namespace, not through a capability. A one-shot
+`init-perms` service, run as root with only `CHOWN` and `DAC_READ_SEARCH`,
+no network and a read-only root file system, gives the data volume,
+Caddy's volumes, `deploy/certs` and `deploy/release-bin` to uid 1000 at
+first start and exits. The uid is fixed at 1000.
+
+Images install exactly the dependencies the lockfile pins
+(`pnpm install --frozen-lockfile`, no fallback), and a `.dockerignore`
+keeps `.env` files, databases, keys and certificates out of the build
+context.
+
+On the host, the data volume, `deploy/certs` and `deploy/release-bin`
+belong to uid 1000. A host account with uid 1000 has the same uid as
+every service process, and those processes hold no capabilities that set
+them apart: treat such an account as having full control of the
+deployment. It can read and write the data volume, the certificates and
+the release binaries, read the services' environment (which holds the
+master key, the admin token and the internal secret), and signal the
+services. Make sure no interactive or shared account on the host has uid
+1000: `getent passwd 1000` prints nothing when none does.
+`deploy/README.md` ("Unprivileged services") covers the details and the
+setups that are not supported.
+
+## Release supply chain
+
+Agent releases are built by `.github/workflows/release.yml` when a `v*`
+tag is pushed. The workflow refuses a tag that is not a plain dotted
+version, embeds the update public key derived from the signing secret,
+checks that the built binary reports that key and the tag's version, signs
+the manifest and verifies the signature with the agent's own code, then
+publishes the binaries, the signed manifest, `SHA256SUMS`, an SPDX SBOM of
+the agent (`f0-deception-agent.spdx.json`) and a build-provenance
+attestation of the binaries and the manifest. Every action is pinned by
+commit SHA, and the workflow audit (zizmor) is a blocking check.
+
+This workflow has not been run with the real signing secret: the first
+tag will be its first run.
+
+The tag check guards against accidents, not attackers: anyone who can push
+a `v*` tag chooses the workflow file that runs with the signing secret.
+Real protection is a repository setting the maintainer must make: a tag
+ruleset that restricts who may create `v*` tags, or a protected
+environment with required reviewers holding the secret.
+
+Container images are built on the deployment host from the checkout; they
+are not published or signed.
+
+## Known limits
+
+These are not protected, by design or for now. Each is stated so that
+nobody assumes it is.
+
+- **Single tenant.** One deployment serves one organisation. There is no
+  separation between users' data.
+- **No user accounts.** Identity is a named access key: no passwords, no
+  single sign-on, no multi-factor authentication. Give each person and each
+  integration its own key, with the least role that works and an expiry.
+  The admin token is shared by whoever holds it, and the audit log records
+  it only as "admin token".
+- **The audit log is not hash-chained or forwarded.** Anyone with write
+  access to the database can change it.
+- **Alert channels may send to private addresses.** Internal SIEMs are the
+  usual receiver, so a user with `channels:write` can point a channel at
+  any address the API host reaches.
+- **Email, syslog and `http://` channels are not encrypted**
+  ([Outbound requests](#outbound-requests)).
+- **The RDP sensor does not report standard RDP clients.** It reads the
+  first byte of the X.224 connection request as the PDU type, where a
+  conforming client (`mstsc`, FreeRDP, the common scanners) sends a length
+  first, so their connections are dropped unreported and no NLA credential
+  is captured from them. Only a sender that omits that length byte is
+  reported. Do not count on the `rdp` sensor in this release.
+- **A last admin key that expires locks key management** until
+  `F0_ADMIN_TOKEN` is set: only revoking it is refused.
+- **The console's content security policy allows inline styles**
+  (`style-src 'self' 'unsafe-inline'`). The console's toast and dialog
+  components insert `<style>` elements at run time, and a static file
+  server cannot issue nonces. Scripts stay limited to the console's own
+  origin.
+- **Sign-in and sign-out.** Sign-out is not protected against a page on
+  the same site (a nuisance: it ends a session, it cannot take one over),
+  and sign-in is open to login CSRF in the usual sense. When a sibling
+  subdomain plants a second `f0_session` cookie, the first one the browser
+  sends wins.
+- **Failed sign-ins are bounded per address only.** Their audit rows come
+  from the sign-in limit of 10 a minute per address. In open mode the
+  key-creation route has no limit of its own beyond the general one.
+- **Incident searches are logged.** The `?q=` text of an incident search
+  appears in the API's request log (it is the operator's own input).
+- **The agent's spool holds unredacted triggers**, credentials an attacker
+  typed included, until they are sent. It is limited to the agent's
+  account and is not encrypted.
+- **The SSH library's own goroutines are outside the sensor's panic
+  guard.** A panic there would stop the agent.
+- **Self-update compares with the running version only.** An agent
+  applies any validly signed release whose version is higher than the one
+  it runs, not only the latest, and it keeps no record of the highest
+  version it has installed. Whoever can serve the manifest URL can offer
+  an older signed release, as long as it is newer than the running one;
+  after an operator installs an older release by hand, the agent accepts
+  again every signed release above it.
+- **The gateway's Semgrep rules are a syntactic guard, not a sandbox**
+  ([Edge rules](#edge-rules-and-how-each-is-enforced)).
+- **Website clone, even with private addresses blocked:** a NAT64 prefix
+  the network operator chose cannot be recognised, and Teredo addresses
+  are not blocked. A user with `tokens:write` can tell an internal name
+  that does not resolve from one that resolves to a private address,
+  probe ports of public hosts through the error text, and read any public
+  URL as the server sees it.
+- **Look-alike hostnames.** Agent hostnames that use letters from another
+  script that look like Latin ones (confusables such as Cyrillic `а`), or
+  that differ only in Unicode normalisation or a variation selector, are
+  distinct hosts and can look the same. Alerts show invisible and
+  line-breaking characters as visible `\u{XXXX}` escapes, not look-alikes.
+  The silence and sensor alerts name the host only; the agent's id, on the
+  Agents page and in incident alerts, tells hosts apart.
+- **Refusal-audit bounds are in memory.** More than a few thousand
+  distinct source addresses in one minute can reset one address's ceiling,
+  and a restart may write one more row per agent or address.
+- **A large fleet and a console outage.** An API outage longer than five
+  minutes raises one `agent_silent` and later one `agent_recovered` per
+  agent. This has not been exercised with thousands of agents.
+
+**Not exercised end to end for this release:** the release workflow with
+the real signing secret; an installer run by an operator whose uid is not
+1000, through `sudo docker`, with user-namespace remapping or rootless
+Docker (user-namespace remapping is not supported as installed);
+receiving email tokens on port 25, and importing a real TLS certificate
+for the token domain; a fleet of thousands of agents.
+
+## How to verify
+
+The main claims above have an automated check, listed here; the list
+after the table names what has none. Run the API tests with
+`cd apps/api && npx vitest run src/<file>`, the agent tests with
+`cd agent && go test ./...`, the deployment tests with
+`node --test 'deploy/*.test.mjs'`.
+
+| Claim | Check |
+|---|---|
+| Every route declares a permission or a scope, and every write route an audit action | `apps/api/src/authz.test.ts`: "every route is classified, and every write route names an audit action" |
+| The permission table cannot drift unnoticed | `authz.test.ts`: "no route is undeclared, and none that changes something asks for read alone", "the access table is exactly this one" |
+| A placeholder credential stops the start | `authz.test.ts`: "the API refuses to start while a token still begins with change-me, naming the variable"; `apps/gateway/src/startup.test.ts`: "refuses an internal secret that is still a placeholder, naming the variable only"; `deploy/install-lib.test.mjs`: "a placeholder token counts as unset: a real one is generated, with a note", "the shipped deploy/.env.example holds no credential: the installer generates all three" |
+| The last admin key cannot be revoked, and open mode does not return | `apps/api/src/auth.test.ts`: "the last usable admin key cannot be revoked while no admin token is set", "with an admin token set, the last admin key can be revoked" |
+| A kept channel secret cannot be sent somewhere new | `apps/api/src/alert-channel-redirect.test.ts`: "an Elasticsearch channel: a new url with the password kept is refused and nothing is sent there", "an HMAC webhook: switching to legacy and then moving the url sends the secret nowhere", "an email channel: a new SMTP host or port with the password kept is refused" |
+| A role without `channels:write` reads no more of a channel URL than its origin | `alert-channel-redirect.test.ts`: "is whole for a role that may edit channels and cut to its origin for one that may not" |
+| A `5xx` answer carries no internal text | `apps/api/src/error-handler.test.ts`: "is the fixed body with the request id, and the thrown text is only in the log" |
+| An audit detail is bounded | `apps/api/src/audit.test.ts`: "a detail over 4 KiB is replaced by its size" |
+| A reveal that cannot be audited reveals nothing | `apps/api/src/vault.test.ts`: "a reveal that cannot be audited reveals nothing" |
+| An undeclared route is refused | `authz.test.ts`: "an undeclared route answers 500 route_unclassified to everyone" |
+| Each role gets exactly its permissions | `authz.test.ts`: the `describe.each` over the roles against `MATRIX`, one route per permission |
+| An expired key is refused | `apps/api/src/sessions.test.ts`: "an expired key is refused like an unknown one" |
+| The console signs in with a session and stores no key; a viewer sees no write control; sign-out ends the session | `scripts/e2e/session-ui.mjs`, checks 1–3, 7 and 9 (needs the demo stack, see `AGENTS.md`) |
+| A cross-site write with the cookie is refused | `sessions.test.ts`: "refuses a cross-site write made with the cookie" |
+| No secret is readable in a database written with a master key | `apps/api/src/sealed-secrets.test.ts`: "a database written with a master key holds none of the secrets"; `apps/api/src/vault.test.ts`: "with a master key the stored value is sealed" |
+| Secrets deleted before the first keyed start do not stay in the file | `sealed-secrets.test.ts`: "the first start with a master key compacts once, even when nothing is left to seal" |
+| An alert email's lines cannot be forged by an event | `apps/api/src/alerts/render.test.ts`: "an email's lines cannot be forged by a DNS query name", "an email's lines cannot be forged by a source address or an HTTP field" |
+| The gateway asks the API about token ids only | `apps/gateway/src/candidates.test.ts`: "asks the API nothing for a first segment that is not a token id", "a DNS name of 127 labels gives only the labels with the id shape, each once" |
+| The API will not start without the key once secrets are sealed | `apps/api/src/sealing.test.ts`: "rule 3: refuses to start without the key once data keys exist" |
+| An SSH password reaches no stored event, alert or read route; reveal is role-gated and audited | `vault.test.ts`: "an SSH login's password is in no stored event, alert payload or read route", "reveal as %s", "a reveal writes an audit row without the value" |
+| An MCP tool returns what the API returned for the caller's key | `apps/mcp/src/http.test.ts`: "a tool result is what the API returned for that key" |
+| An id in an MCP tool's arguments cannot change the API route | `apps/mcp/src/tools.test.ts`: "ids in tool arguments" |
+| Refusals cannot flood the audit log | `agent-trust.test.ts`: "writes at most one refusal row a minute per agent and token", "writes at most five refusal rows a minute per address, then the count of the rest" |
+| A malformed retention value stops the start | `apps/api/src/retention.test.ts`: "refuses a value that is not a whole number of days" |
+| The console's headers are generated; services drop every capability | `deploy/install-lib.test.mjs`: "both console blocks carry the headers; HSTS only with TLS", "every service drops all capabilities and forbids new privileges; only init-perms adds any" (needs Docker) |
+| An agent cannot report another agent's token | `apps/api/src/agent-trust.test.ts`: "an agent reporting another agent's token gets 422 and nothing is recorded"; `apps/api/src/agent-monitor.test.ts`: "a refused report raises agent_report_refused" |
+| Enrollment cannot take over a host | `agent-trust.test.ts`: "enrolling under an existing hostname is refused", "after the window is opened, re-enrollment succeeds once" |
+| Attacker bytes do not stop the agent | `agent/internal/sensors/rdp_test.go`: `TestRDPHeaderWithNothingAfterItDoesNotPanic`; `agent/internal/sensors/guard_test.go`: `TestPanickingHandlerClosesOneConnectionAndTheSensorKeepsAccepting` |
+| Every fuzz target runs in CI | `agent/internal/sensors/fuzz_test.go`: `TestEveryFuzzTargetRunsInCI`, and the step "Fuzz the sensor parsers (10 s per target)" in `.github/workflows/ci.yml` |
+| An older signed manifest is not applied | `agent/internal/update/update_test.go`: `TestAnOlderSignedManifestIsNotApplied` |
+| Silence and sensor failures raise alerts | `agent-monitor.test.ts`: "raises agent_silent after 5 minutes without a heartbeat", "raises sensor_failed for a failed sensor and for a rise in panics" |
+| Every Semgrep rule can fail | `sh scripts/ci/semgrep-test.sh` (each rule's fixture through `semgrep --test`, then for each rule a violation written into a real directory it covers must fail the scan under that rule's id; a rule with no fixture or no canary fails the script) |
+| `SIGTERM` ends the API within 10 seconds with a clean database | `apps/api/src/shutdown.test.ts`: "SIGTERM ends the process within 10 seconds and leaves a clean database" |
+| The alert pipeline still survives outages, crashes and bursts | `node scripts/e2e/pipeline.mjs` (self-contained; 5 of 5) |
+| The claims above, sampled on a running stack: a password typed into a real agent's SSH sensor is in no stored event, incident read or `?q=` list, request the alert channels send (path, headers or body), MCP incident list (`list_incidents`), or database file (nor its WAL), and only an analyst's reveal returns it, audited with the operator's refusal; each stored secret (the webhook secret, the Elasticsearch password, the release key, the code-signing certificate and its passphrase, the vault value) is sealed in its own field and, but for the certificate, shown still in use (the HMAC, Basic auth, a signed manifest, reveal); the SSH banner carries one protocol prefix; an agent cannot report another's token (the alert names both) or re-enroll a host unasked; four truncated-RDP bytes neither stop the agent nor count a panic; a cross-site cookie write is refused; the API refuses to start without the master key, with its own message; `SIGTERM` exits 0 within 10 seconds; the built console raises no CSP violation, as an event or on the browser console, on every console page, a dialog and a toast | `node scripts/e2e/security.mjs` (self-contained; 12 of 12; needs the ssh client and Chromium) |
+
+**No automated check covers:**
+
+- the console behind the real Caddy: `scripts/e2e/security.mjs` check 12
+  and the UI suites load the built console under the same policy string,
+  but the test sets that header, not Caddy;
+- the containers at run time: that the services start without
+  capabilities on a real daemon, and that `init-perms` re-owns the volumes
+  of an existing deployment on upgrade (exercised by hand, not in CI);
+- the Windows state-directory access list:
+  `agent/internal/config/restrict_windows_test.go` runs only on Windows,
+  and CI has no Windows runner;
+- the release workflow, which has not yet run with the real signing
+  secret;
+- the deployment's network exposure on a real host (what answers on
+  `:443` and `:8080` is checked only by validating the generated Caddy
+  configuration), and the installer on a real host;
+- the upgrade itself: the background conversion and the compaction on a
+  large existing database.

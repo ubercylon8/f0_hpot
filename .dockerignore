@@ -1,0 +1,66 @@
+# Copyright 2026 The f0_hpot Authors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Build context of the Dockerfile at the repository root. The Dockerfile
+# copies whole application trees, so anything local under them (an .env, a
+# database, a key) would be baked into an image, readable by all. Excluded:
+# secrets and local state wherever they are, the installer's outputs, version
+# control, and build output the Dockerfile produces itself. pnpm-lock.yaml
+# must stay in: the image installs exactly what it pins.
+# Patterns follow Docker's rules: relative to this directory, `**` matches any
+# number of directories (none included), a later `!` line takes a path back
+# in. deploy/install-lib.test.mjs checks that each line below still catches
+# what it is for, and that every COPY source of the Dockerfile stays in.
+
+# version control, scratch and worktrees
+**/.git
+.worktrees
+.superpowers
+.remember
+docs/internal
+
+# dependencies and build output (installed and built inside the image)
+**/node_modules
+**/dist
+**/build
+**/.turbo
+**/*.tsbuildinfo
+agent/bin
+agent/f0-deception-agent
+
+# test output, logs, editor leftovers
+**/coverage
+**/test-results
+**/playwright-report
+**/*.log
+**/*.swp
+**/*~
+
+# installer outputs: secrets, keys, data, binaries
+deploy/certs
+deploy/data
+deploy/release-bin
+deploy/.env*
+
+# secrets and local state anywhere
+**/*.env
+**/.env.*
+**/.envrc
+**/.npmrc
+**/*.db
+**/*.db-wal
+**/*.db-shm
+**/*.db-journal
+**/*.sqlite
+**/*.sqlite3
+**/*.mmdb
+**/*.pem
+**/*.key
+**/*.pfx
+**/*.p12
+**/id_rsa
+**/id_ecdsa
+**/id_ed25519
+
+# templates with no values
+!**/.env.example

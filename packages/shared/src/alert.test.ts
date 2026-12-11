@@ -4,9 +4,12 @@
  */
 import { describe, it, expect } from "vitest";
 import {
+  configUrlSchema,
   eventIdSchema,
+  MAX_CONFIG_URL_CHARS,
   alertChannelFilterSchema,
   alertPayloadSchema,
+  channelFailureClassSchema,
   channelHealthSchema,
   gatewayStatusReportSchema,
   pipelineStatusSchema,
@@ -24,6 +27,16 @@ const basePayload = {
   event: { kind: "http" },
 };
 
+describe("config url", () => {
+  it("takes a URL up to MAX_CONFIG_URL_CHARS and refuses a longer one", () => {
+    const at = (n: number) => `https://hooks.example.com/${"a".repeat(n - "https://hooks.example.com/".length)}`;
+    expect(at(MAX_CONFIG_URL_CHARS)).toHaveLength(MAX_CONFIG_URL_CHARS);
+    expect(configUrlSchema.safeParse(at(MAX_CONFIG_URL_CHARS)).success).toBe(true);
+    expect(configUrlSchema.safeParse(at(MAX_CONFIG_URL_CHARS + 1)).success).toBe(false);
+    expect(configUrlSchema.safeParse("not a url").success).toBe(false);
+  });
+});
+
 describe("alert shapes", () => {
   it("accepts a 32-char hex event id and rejects uppercase or short ones", () => {
     expect(eventIdSchema.safeParse("0123456789abcdef0123456789abcdef").success).toBe(true);
@@ -38,6 +51,12 @@ describe("alert shapes", () => {
     expect(
       alertPayloadSchema.safeParse({ ...basePayload, event: { kind: "agent", detail: { sensor: "ssh" } } }).success,
     ).toBe(true);
+  });
+  it("carries the reporting agent, optional so alerts stored before it still parse", () => {
+    const withAgent = alertPayloadSchema.safeParse({ ...basePayload, agent: { id: "agt_1", hostname: "host-a" } });
+    expect(withAgent.success && withAgent.data.agent).toEqual({ id: "agt_1", hostname: "host-a" });
+    expect(alertPayloadSchema.safeParse(basePayload).success).toBe(true);
+    expect(alertPayloadSchema.safeParse({ ...basePayload, agent: { id: "agt_1" } }).success).toBe(false);
   });
   it("requires the legacy fields on every kind", () => {
     const { tokenId: _t, ...noToken } = { ...basePayload, kind: "system" as const };
@@ -58,10 +77,19 @@ describe("alert shapes", () => {
       alertPayloadSchema.safeParse({ ...basePayload, kind: "system", system: { code: "bogus", message: "x" } }).success,
     ).toBe(false);
   });
-  it("validates health, gateway report and pipeline status", () => {
+  it("takes a channel failure class only in the API's own words", () => {
+    for (const ok of ["refused redirect", "timeout", "connection refused", "TLS error", "other", "HTTP 503", "HTTP 404"])
+      expect(channelFailureClassSchema.safeParse(ok).success).toBe(true);
+    for (const bad of ["", "HTTP", "HTTP 5033", "HTTP 99", "http 503", "receiver down", "timeout "])
+      expect(channelFailureClassSchema.safeParse(bad).success).toBe(false);
+  });
+    it("validates health, gateway report and pipeline status", () => {
+    expect(
+      channelHealthSchema.safeParse({ state: "healthy", failingSince: null, lastSuccessAt: null, lastError: null, lastErrorClass: null, queued: 0, nextAttemptAt: null }).success,
+    ).toBe(true);
     expect(
       channelHealthSchema.safeParse({ state: "healthy", failingSince: null, lastSuccessAt: null, lastError: null, queued: 0, nextAttemptAt: null }).success,
-    ).toBe(true);
+    ).toBe(false);
     expect(
       gatewayStatusReportSchema.safeParse({ queued: 0, oldestAgeSec: 0, dropped: 0, startedAt: basePayload.seenAt, version: "1" }).success,
     ).toBe(true);

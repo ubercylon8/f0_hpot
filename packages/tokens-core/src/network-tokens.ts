@@ -13,8 +13,8 @@ function defaultHostname(ctx: GenerateContext): string {
  */
 export function eventMentionsToken(event: TriggerEvent, tokenId: string): boolean {
   if (event.tokenHint === tokenId) return true;
-  if (event.dns?.queryName.split(".").includes(tokenId)) return true;
-  const http = event.kind === "http" ? event.http : undefined;
+  if (dnsNameOf(event).split(".").includes(tokenId)) return true;
+  const http = httpOf(event);
   if (http) {
     if (http.host.split(".").includes(tokenId)) return true;
     if (http.path.split("?")[0]!.split("/").includes(tokenId)) return true;
@@ -22,8 +22,37 @@ export function eventMentionsToken(event: TriggerEvent, tokenId: string): boolea
   return false;
 }
 
-function httpOf(event: TriggerEvent) {
-  return event.kind === "http" ? event.http : undefined;
+/*
+ * Rules read events through these: an event reaches a rule from the gateway,
+ * which fills every field, but also from any API caller allowed to report,
+ * whose event may lack a part's fields (the API checks only their types). A
+ * missing field reads as "", which no rule matches.
+ */
+
+function text(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+function partOf(event: TriggerEvent, kind: "http" | "dns" | "smtp"): Record<string, unknown> | undefined {
+  if (event.kind !== kind) return undefined;
+  const part: unknown = (event as Record<string, unknown>)[kind];
+  return typeof part === "object" && part !== null ? (part as Record<string, unknown>) : undefined;
+}
+
+/** An http event's host and path ("" when absent), or undefined for any other event. */
+export function httpOf(event: TriggerEvent): { host: string; path: string } | undefined {
+  const http = partOf(event, "http");
+  return http ? { host: text(http["host"]), path: text(http["path"]) } : undefined;
+}
+
+/** A dns event's query name, or "". */
+export function dnsNameOf(event: TriggerEvent): string {
+  return text(partOf(event, "dns")?.["queryName"]);
+}
+
+/** An smtp event's recipient, or "". */
+export function smtpToOf(event: TriggerEvent): string {
+  return text(partOf(event, "smtp")?.["to"]);
 }
 
 const emptyConfig = z.object({});
@@ -175,8 +204,7 @@ export const emailToken: TokenTypeDefinition = {
   matchTrigger(event, tokenId) {
     if (event.kind !== "smtp") return { matched: false };
     if (!eventMentionsToken(event, tokenId)) return { matched: false };
-    if (!event.smtp) return { matched: false };
-    if (!event.smtp.to.split("@")[0]?.includes(tokenId)) return { matched: false };
+    if (!smtpToOf(event).split("@")[0]?.includes(tokenId)) return { matched: false };
     return { matched: true, severity: "high" };
   },
 };

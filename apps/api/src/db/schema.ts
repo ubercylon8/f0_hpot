@@ -1,4 +1,4 @@
-import { sqliteTable, text, integer, index, primaryKey, uniqueIndex } from "drizzle-orm/sqlite-core";
+import { sqliteTable, text, integer, index, primaryKey, uniqueIndex, unique, check } from "drizzle-orm/sqlite-core";
 import { sql } from "drizzle-orm";
 import type { AlertChannelFilter, IncidentSeverity } from "@f0/deception-shared";
 
@@ -43,6 +43,9 @@ export const incidents = sqliteTable(
     // the authoritative full record).
     sourceIp: text("source_ip"),
     geo: text("geo", { mode: "json" }),
+    // The agent that reported it; null for every other sender. No foreign
+    // key: revoking the agent keeps its incidents as they are.
+    agentId: text("agent_id"),
   },
   (t) => [
     index("incidents_token_idx").on(t.tokenId),
@@ -66,7 +69,27 @@ export const agents = sqliteTable("agents", {
   createdAt: text("created_at")
     .notNull()
     .$defaultFn(() => new Date().toISOString()),
+  // Until when (ISO time) an enrollment under this hostname may replace the
+  // key (POST /agents/:id/reenroll); null: it may not.
+  reenrollUntil: text("reenroll_until"),
 });
+
+/**
+ * The tokens an agent may report against. A row is added when a sensor
+ * naming the token is saved or a deployment of it is queued, and removed
+ * only with the agent (cascade).
+ */
+export const agentTokens = sqliteTable(
+  "agent_tokens",
+  {
+    agentId: text("agent_id")
+      .notNull()
+      .references(() => agents.id, { onDelete: "cascade" }),
+    tokenId: text("token_id").notNull(),
+    assignedAt: text("assigned_at").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.agentId, t.tokenId] })],
+);
 
 export const agentSensors = sqliteTable(
   "agent_sensors",
@@ -81,6 +104,13 @@ export const agentSensors = sqliteTable(
     createdAt: text("created_at")
       .notNull()
       .$defaultFn(() => new Date().toISOString()),
+    // What the agent last reported in a heartbeat (alerts/agent-monitor.ts):
+    // "running" | "failed", null until it reports; the error text it sent;
+    // when the API received that report; the panics it has counted.
+    state: text("state"),
+    stateError: text("state_error"),
+    stateAt: text("state_at"),
+    panics: integer("panics").notNull().default(0),
   },
   (t) => [index("agent_sensors_agent_idx").on(t.agentId)],
 );
@@ -117,7 +147,13 @@ export const alertChannels = sqliteTable("alert_channels", {
   // Set when failure_count reaches the failing threshold; cleared by a success.
   failingSince: text("failing_since"),
   lastSuccessAt: text("last_success_at"),
+  // The last failure's text, which may quote the receiver's reply: it may be
+  // returned by authenticated read routes (the channel routes and the
+  // incident detail route), but never quoted in an outbound message (system
+  // alert, digest, health text), which says last_error_class instead.
   lastError: text("last_error"),
+  // failureClass of the last failure: what channel health and system alerts say.
+  lastErrorClass: text("last_error_class"),
   // Turned off by the pre-outbox circuit breaker, marked once at upgrade.
   legacyBreakerDisabled: integer("legacy_breaker_disabled", { mode: "boolean" })
     .notNull()
@@ -132,19 +168,24 @@ export const alertChannels = sqliteTable("alert_channels", {
 });
 
 /**
- * Alert outbox: an alert is the thing to say (a full payload snapshot, so it
- * outlives its incident — no foreign keys); a delivery is saying it to one
- * channel. All timestamps are ISO-8601 strings and compare as text.
+ * Alert outbox: an alert is the thing to say (a full payload snapshot that
+ * needs no incident row — no foreign keys; the retention sweep deletes an
+ * incident's alerts with it); a delivery is saying it to one channel. All
+ * timestamps are ISO-8601 strings and compare as text.
  */
-export const alerts = sqliteTable("alerts", {
-  id: text("id").primaryKey(),
-  kind: text("kind").notNull(),
-  incidentId: text("incident_id"),
-  tokenId: text("token_id"),
-  severity: text("severity").notNull(),
-  payload: text("payload", { mode: "json" }).notNull(),
-  createdAt: text("created_at").notNull(),
-});
+export const alerts = sqliteTable(
+  "alerts",
+  {
+    id: text("id").primaryKey(),
+    kind: text("kind").notNull(),
+    incidentId: text("incident_id"),
+    tokenId: text("token_id"),
+    severity: text("severity").notNull(),
+    payload: text("payload", { mode: "json" }).notNull(),
+    createdAt: text("created_at").notNull(),
+  },
+  (t) => [index("alerts_incident_idx").on(t.incidentId)],
+);
 
 export const alertDeliveries = sqliteTable(
   "alert_deliveries",
@@ -163,6 +204,7 @@ export const alertDeliveries = sqliteTable(
     blocking: integer("blocking").notNull().default(0),
     nextAttemptAt: text("next_attempt_at").notNull(),
     expiresAt: text("expires_at").notNull(),
+    // Same rule as alert_channels.last_error: read routes only, never an outbound message.
     lastError: text("last_error"),
     summaryDeliveryId: text("summary_delivery_id"),
     createdAt: text("created_at").notNull(),
@@ -174,6 +216,7 @@ export const alertDeliveries = sqliteTable(
     index("alert_deliveries_channel_idx").on(t.channelId, t.createdAt),
     index("alert_deliveries_queue_idx").on(t.channelId, t.status, t.createdAt, t.id),
     index("alert_deliveries_expiry_idx").on(t.status, t.expiresAt),
+    index("alert_deliveries_alert_idx").on(t.alertId),
   ],
 );
 
@@ -223,7 +266,33 @@ export const apiKeys = sqliteTable("api_keys", {
     .notNull()
     .$defaultFn(() => new Date().toISOString()),
   lastUsedAt: text("last_used_at"),
+  /** A Role from @f0/deception-shared; keys created before roles existed are admin. */
+  role: text("role").notNull().default("admin"),
+  /** ISO time after which the key is refused like an unknown one; null = never. */
+  expiresAt: text("expires_at"),
+  /** Label of the principal that created the key; null for keys created before it was recorded. */
+  createdBy: text("created_by"),
 });
+
+/** Console sessions (sessions.ts). Exactly one of keyId and adminTokenHash is set. */
+export const sessions = sqliteTable(
+  "sessions",
+  {
+    /** SHA-256 (hex) of the cookie value. */
+    idHash: text("id_hash").primaryKey(),
+    keyId: text("key_id").references(() => apiKeys.id, { onDelete: "cascade" }),
+    /** SHA-256 (hex) of F0_ADMIN_TOKEN at sign-in. */
+    adminTokenHash: text("admin_token_hash"),
+    createdAt: text("created_at").notNull(),
+    expiresAt: text("expires_at").notNull(),
+    sourceIp: text("source_ip"),
+    userAgent: text("user_agent"),
+  },
+  (t) => [
+    index("sessions_expires_idx").on(t.expiresAt),
+    check("sessions_one_owner", sql`(${t.keyId} IS NULL) <> (${t.adminTokenHash} IS NULL)`),
+  ],
+);
 
 export const releaseKeys = sqliteTable("release_keys", {
   id: text("id").primaryKey(),
@@ -293,3 +362,63 @@ export const codeSigningCerts = sqliteTable("code_signing_certs", {
     .notNull()
     .$defaultFn(() => new Date().toISOString()),
 });
+
+/**
+ * Who did what (audit.ts). Rows are only ever inserted, and deleted by the
+ * retention sweep; the API offers no way to change one. `detail` never holds
+ * a secret.
+ */
+export const auditLog = sqliteTable(
+  "audit_log",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    at: text("at").notNull(),
+    /** An AuditActorKind from @f0/deception-shared. */
+    actorKind: text("actor_kind").notNull(),
+    actorId: text("actor_id"),
+    actorLabel: text("actor_label"),
+    role: text("role"),
+    /** An AuditAction from @f0/deception-shared. */
+    action: text("action").notNull(),
+    targetType: text("target_type"),
+    targetId: text("target_id"),
+    sourceIp: text("source_ip"),
+    /** An AuditOutcome from @f0/deception-shared. */
+    outcome: text("outcome").notNull(),
+    detail: text("detail", { mode: "json" }).$type<Record<string, unknown>>(),
+  },
+  (t) => [index("audit_log_at_idx").on(t.at), index("audit_log_action_idx").on(t.action, t.id)],
+);
+
+/**
+ * Data keys for sealed values (sealing.ts). `wrapped` is
+ * `<nonce>:<ciphertext and tag>` (base64url): the 32-byte data key under the
+ * master key, AES-256-GCM, additional data `data_keys.wrapped:<id>`. The
+ * master key and the unwrapped data key are never stored.
+ */
+export const dataKeys = sqliteTable("data_keys", {
+  id: text("id").primaryKey(),
+  wrapped: text("wrapped").notNull(),
+  createdAt: text("created_at").notNull(),
+});
+
+/**
+ * Captured credentials (vault.ts): one row per listed field split out of an
+ * incident's event. `value` is sealed when `sealed` is set (additional data
+ * `incident_secrets.value:<id>`); the value is attacker-chosen, so only the
+ * flag says whether it is sealed, never its first characters.
+ */
+export const incidentSecrets = sqliteTable(
+  "incident_secrets",
+  {
+    id: text("id").primaryKey(),
+    incidentId: text("incident_id")
+      .notNull()
+      .references(() => incidents.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    value: text("value").notNull(),
+    sealed: integer("sealed", { mode: "boolean" }).notNull().default(false),
+    createdAt: text("created_at").notNull(),
+  },
+  (t) => [unique().on(t.incidentId, t.name), index("incident_secrets_created_idx").on(t.createdAt)],
+);

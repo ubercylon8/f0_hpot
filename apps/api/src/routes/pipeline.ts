@@ -5,7 +5,12 @@
 import { and, desc, eq, gte, inArray, isNull, min, sql } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
-import { gatewayStatusReportSchema, type ChannelHealth, type PipelineStatus } from "@f0/deception-shared";
+import {
+  channelFailureClassSchema,
+  gatewayStatusReportSchema,
+  type ChannelHealth,
+  type PipelineStatus,
+} from "@f0/deception-shared";
 import type { Db } from "../db/index.js";
 import { alertChannels, alertDeliveries, alerts } from "../db/schema.js";
 import type { DeliveryWorker } from "../alerts/worker.js";
@@ -26,7 +31,13 @@ const unparkedOpen = (channelId?: string) =>
 /** Health of one channel, read from the markers the health code maintains. */
 export function channelHealth(
   db: Db,
-  channel: { id: string; failingSince: string | null; lastSuccessAt: string | null; lastError: string | null },
+  channel: {
+    id: string;
+    failingSince: string | null;
+    lastSuccessAt: string | null;
+    lastError: string | null;
+    lastErrorClass: string | null;
+  },
 ): ChannelHealth {
   const queued =
     db
@@ -50,6 +61,13 @@ export function channelHealth(
     failingSince: channel.failingSince,
     lastSuccessAt: channel.lastSuccessAt,
     lastError: channel.lastError,
+    // A stored value in other words (none is written today) reads as other.
+    lastErrorClass:
+      channel.lastErrorClass === null
+        ? null
+        : channelFailureClassSchema.safeParse(channel.lastErrorClass).success
+          ? channel.lastErrorClass
+          : "other",
     queued,
     nextAttemptAt: next?.at ?? null,
   };
@@ -89,8 +107,8 @@ export function registerPipelineRoutes(
 ): void {
   const now = deps.now ?? Date.now;
 
-  // Internal scope (auth.ts INTERNAL_ROUTES): the gateway's 30 s heartbeat.
-  app.post("/api/v1/internal/gateway-status", async (request, reply) => {
+  // Scope `internal`: the gateway's 30 s heartbeat.
+  app.post("/api/v1/internal/gateway-status", { config: { scope: "internal" } }, async (request, reply) => {
     const parsed = gatewayStatusReportSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
@@ -99,7 +117,7 @@ export function registerPipelineRoutes(
     return reply.code(204).send();
   });
 
-  app.get("/api/v1/alert-channels/:id/deliveries", async (request, reply) => {
+  app.get("/api/v1/alert-channels/:id/deliveries", { config: { permission: "read" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
     const parsed = z
       .object({ limit: limitSchema })
@@ -131,7 +149,7 @@ export function registerPipelineRoutes(
       .all();
   });
 
-  app.post("/api/v1/alert-deliveries/:id/retry", async (request, reply) => {
+  app.post("/api/v1/alert-deliveries/:id/retry", { config: { permission: "channels:write", audit: "delivery.retry" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
     const row = db
       .select({

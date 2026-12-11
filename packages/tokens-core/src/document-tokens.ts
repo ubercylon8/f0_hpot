@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { TriggerEvent } from "@f0/deception-shared";
-import { eventMentionsToken } from "./network-tokens.js";
+import { dnsNameOf, eventMentionsToken, httpOf } from "./network-tokens.js";
 import type { TokenTypeDefinition, GenerateContext, TokenArtifactSpec, MatchResult } from "./types.js";
 
 const emptyConfig = z.object({});
@@ -176,7 +176,7 @@ export const windowsFolderToken: TokenTypeDefinition = {
   },
   matchTrigger(event, tokenId) {
     if (event.kind !== "dns") return { matched: false };
-    if (!event.dns?.queryName.split(".").includes(tokenId)) return { matched: false };
+    if (!dnsNameOf(event).split(".").includes(tokenId)) return { matched: false };
     return { matched: true, severity: "high" };
   },
 };
@@ -221,7 +221,7 @@ export const sqlInjectionToken: TokenTypeDefinition = {
     ];
   },
   matchTrigger(event, tokenId) {
-    const http = event.kind === "http" ? event.http : undefined;
+    const http = httpOf(event);
     if (!http || !eventMentionsToken(event, tokenId)) return { matched: false };
     if (!http.path.startsWith(`/${tokenId}/sqli`)) return { matched: false };
     return { matched: true, severity: "high" };
@@ -229,7 +229,7 @@ export const sqlInjectionToken: TokenTypeDefinition = {
 };
 
 function matchPixelPath(event: TriggerEvent, tokenId: string): MatchResult {
-  const http = event.kind === "http" ? event.http : undefined;
+  const http = httpOf(event);
   if (!http || !eventMentionsToken(event, tokenId)) return { matched: false };
   if (!http.path.startsWith(`/${tokenId}/pixel.gif`)) return { matched: false };
   return { matched: true, severity: "high" };

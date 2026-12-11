@@ -6,11 +6,14 @@ import type { IncidentSeverity, TriggerEvent } from "@f0/deception-shared";
 import { eq } from "drizzle-orm";
 import type { Db } from "../db/index.js";
 import { alertChannels, incidents, tokens } from "../db/schema.js";
+import { openChannelConfig, SECRET_UNAVAILABLE } from "../sealed-columns.js";
+import { SealError, type Sealer } from "../sealing.js";
+import { redactEvent, redactStored } from "../vault.js";
 import { enqueueAlert, type DbOrTx } from "./outbox.js";
 import { channelsFor } from "./routing.js";
 import { senders as defaultSenders } from "./senders.js";
 import type { DigestSpec, ThrottleStore } from "./throttle.js";
-import type { AlertSender } from "./types.js";
+import { SendError, stackFrames, unexpectedFailure, type AlertSender } from "./types.js";
 import type { DeliveryWorker } from "./worker.js";
 
 /** What ingest knows about an incident when it records it. */
@@ -23,6 +26,8 @@ export interface IncidentAlert {
   seenAt: string;
   receivedAt: string;
   event: Record<string, unknown>;
+  /** The agent that reported the incident, when it came through the agent path. */
+  agent?: { id: string; hostname: string };
 }
 
 /**
@@ -42,6 +47,8 @@ export class AlertPipeline {
       maxAgeHours: number;
       now?: () => number;
       senders?: Record<string, AlertSender>;
+      /** Opens the channel's secret fields for a test send. */
+      sealer: Sealer;
     },
   ) {
     this.now = opts.now ?? Date.now;
@@ -87,6 +94,7 @@ export class AlertPipeline {
             seenAt: inc.seenAt,
             receivedAt: inc.receivedAt,
             event: inc.event as TriggerEvent,
+            ...(inc.agent ? { agent: inc.agent } : {}),
           },
         },
         channelIds,
@@ -110,7 +118,7 @@ export class AlertPipeline {
   /**
    * Sends a sample alert to one channel now, outside the outbox: nothing is
    * recorded and the channel's health is untouched. Throws what the sender
-   * throws.
+   * throws, or an Error saying the stored secret could not be opened.
    */
   async testChannel(channelId: string): Promise<void> {
     const channel = this.db
@@ -121,8 +129,26 @@ export class AlertPipeline {
     if (!channel) throw new Error("channel not found");
     const sender = this.senders[channel.kind];
     if (!sender) throw new Error(`unknown channel kind: ${channel.kind}`);
+    let config: Record<string, unknown>;
+    try {
+      config = openChannelConfig(this.opts.sealer, channel.id, channel.config as Record<string, unknown>);
+    } catch (err) {
+      if (err instanceof SealError) {
+        // The SealError names table, column and row id, never a value.
+        console.warn(`channel test of ${channel.id} failed: ${err.message}`);
+        throw new Error(SECRET_UNAVAILABLE);
+      }
+      throw err;
+    }
     const nowIso = new Date(this.now()).toISOString();
-    await sender.send(channel.config as Record<string, unknown>, {
+    const event: TriggerEvent = {
+      kind: "http",
+      tokenHint: "test00000000",
+      timestamp: nowIso,
+      sourceIp: "127.0.0.1",
+      http: { method: "GET", host: "test.tokens.invalid", path: "/test" },
+    };
+    const alert = {
       alertId: "test",
       kind: "incident",
       receivedAt: nowIso,
@@ -131,14 +157,17 @@ export class AlertPipeline {
       severity: "low",
       incidentId: "test",
       seenAt: nowIso,
-      event: {
-        kind: "http",
-        tokenHint: "test00000000",
-        timestamp: nowIso,
-        sourceIp: "127.0.0.1",
-        http: { method: "GET", host: "test.tokens.invalid", path: "/test" },
-      },
-    });
+      // A sample event, sent as every alert is: through the vault's redaction.
+      event: redactEvent(event) as TriggerEvent,
+    } as const;
+    try {
+      await sender.send(config, alert);
+    } catch (err) {
+      if (err instanceof SendError) throw err;
+      // As in the worker: an unexpected exception's message is not returned or logged.
+      console.error(`channel test of ${channel.id} failed unexpectedly: ${unexpectedFailure(channel.kind, err)}\n${stackFrames(err)}`);
+      throw new Error(unexpectedFailure(channel.kind, err));
+    }
   }
 
   private closeDueWindows(tx: DbOrTx, now: number): void {
@@ -184,7 +213,9 @@ export class AlertPipeline {
           severity: spec.severity,
           seenAt: last?.seenAt ?? spec.lastAt,
           receivedAt: last?.receivedAt ?? spec.lastAt,
-          event: (last?.event ?? {}) as TriggerEvent,
+          // The incident may predate the vault: its stored event can still
+          // hold a captured credential, which a digest must not carry.
+          event: (last ? redactStored(last.event) : {}) as TriggerEvent,
           digest: {
             suppressedCount: spec.suppressedCount,
             firstAt: spec.firstAt,

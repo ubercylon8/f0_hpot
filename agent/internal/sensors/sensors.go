@@ -54,6 +54,7 @@ func Lookup(name string) (Sensor, bool) {
 
 // SensorSpec mirrors the server-delivered sensor configuration.
 type SensorSpec struct {
+	ID      string                 `json:"id"`
 	Kind    string                 `json:"kind"`
 	Enabled bool                   `json:"enabled"`
 	Config  map[string]interface{} `json:"config"`
@@ -74,8 +75,9 @@ var (
 const shutdownGrace = 10 * time.Second
 
 // StartAll stops the currently running sensors, waits for them to release
-// their resources, then launches every enabled spec. Failures are logged,
-// not fatal.
+// their resources, then launches every enabled spec. Failures are logged and
+// recorded in States, not fatal: each start goroutine runs under recover(),
+// and the context it hands to Start carries the spec's run record.
 func StartAll(specs []SensorSpec, report Reporter) {
 	runMu.Lock()
 	defer runMu.Unlock()
@@ -86,23 +88,26 @@ func StartAll(specs []SensorSpec, report Reporter) {
 	wg := &sync.WaitGroup{}
 	runCancel, runWG = cancel, wg
 
+	records := make([]*runRecord, 0, len(specs))
 	for _, spec := range specs {
 		if !spec.Enabled {
 			continue
 		}
+		rec := newRunRecord(spec.ID, spec.Kind)
+		records = append(records, rec)
 		sensor, ok := Lookup(spec.Kind)
 		if !ok {
 			log.Printf("sensor %q not available in this build", spec.Kind)
+			rec.fail(fmt.Sprintf("sensor %q not available in this build", spec.Kind))
 			continue
 		}
 		wg.Add(1)
-		go func(sensor Sensor, cfg map[string]interface{}) {
+		go func(rec *runRecord, sensor Sensor, cfg map[string]interface{}) {
 			defer wg.Done()
-			if err := sensor.Start(ctx, cfg, report); err != nil {
-				log.Printf("sensor %s stopped: %v", sensor.Name(), err)
-			}
-		}(sensor, spec.Config)
+			runStart(ctx, rec, sensor, cfg, report)
+		}(rec, sensor, spec.Config)
 	}
+	setGeneration(records)
 }
 
 // StopAll shuts the running sensors down and waits for them.
@@ -128,4 +133,33 @@ func stopCurrentLocked() {
 		log.Printf("sensors: shutdown timed out after %s; ports may still be held", shutdownGrace)
 	}
 	runCancel, runWG = nil, nil
+	setGeneration(nil)
+}
+
+// UpdateIDs gives the running generation's records the ids of specs, which
+// must be the running set again (same kinds, enabled flags and config)
+// with only the console's ids changed. Records and enabled specs are
+// matched by position. If the enabled specs do not line up with the
+// records, in number or kind, nothing changes: a wrong id would report
+// one sensor's state as another's.
+func UpdateIDs(specs []SensorSpec) {
+	enabled := make([]SensorSpec, 0, len(specs))
+	for _, s := range specs {
+		if s.Enabled {
+			enabled = append(enabled, s)
+		}
+	}
+	genMu.Lock()
+	defer genMu.Unlock()
+	if len(enabled) != len(genRecords) {
+		return
+	}
+	for i, r := range genRecords {
+		if r.snapshot().Kind != enabled[i].Kind {
+			return
+		}
+	}
+	for i, r := range genRecords {
+		r.setID(enabled[i].ID)
+	}
 }

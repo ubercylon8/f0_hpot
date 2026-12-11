@@ -4,11 +4,14 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 )
@@ -135,5 +138,29 @@ func TestFallbackEventIDFormatAndUniqueness(t *testing.T) {
 			t.Fatalf("bad or repeated fallback id %q", id)
 		}
 		seen[id] = true
+	}
+}
+
+// A 422 means the token is not assigned to this agent: the console will
+// never take the report, so it is final and said once in the log.
+func TestA422ReportIsLoggedOnceAndFinal(t *testing.T) {
+	var buf bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(prev) })
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("content-type", "application/json")
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_, _ = w.Write([]byte(`{"error":"token_not_assigned"}`))
+	}))
+	defer srv.Close()
+	res, err := New(srv.URL, "a", "k").ReportIncident(Incident{TokenID: "t"})
+	if err != nil || !res.Done || res.Status != http.StatusUnprocessableEntity {
+		t.Fatalf("res=%+v err=%v; want Done with status 422", res, err)
+	}
+	const line = "report refused by the console (token not assigned to this agent); dropped"
+	if n := strings.Count(buf.String(), line); n != 1 {
+		t.Fatalf("log holds the refusal line %d time(s); want 1:\n%s", n, buf.String())
 	}
 }

@@ -277,7 +277,11 @@ stop. Its only purpose is to give an agent-run honeypot sensor (SSH, SMB,
 RDP, HTTP login, planted-credential, file-watch — see the agent's own
 sensor kinds) a managed, revocable token id to report detections against.
 Agent-reported incidents carry their own severity and bypass the type's
-`matchTrigger` entirely (`event.detail.sensor` present ⇒ agent event).
+`matchTrigger` entirely. Only a report made with an agent's own key is
+agent-reported, and an agent's report for a token it was not given (by one
+of its sensors or a deployment) is refused with `422`. A report made with
+any other credential is judged by `matchTrigger`, which a `honeypot` token
+never matches.
 
 **You will almost never create one by hand.** Since the sensor-provisioning
 fix, saving a sensor in the Agents console tab without a `token_id`

@@ -1,4 +1,26 @@
-import type { Incident } from "../api.js";
+import { capturedEntrySchema } from "@f0/deception-shared";
+import type { CapturedEntry, Incident } from "../api.js";
+
+/**
+ * What the incident's event says was captured (`event.captured`), entry by
+ * entry; an entry that is not well formed is left out. The values are
+ * never in a read: POST /incidents/:id/reveal returns them.
+ */
+export function capturedEntries(i: Incident): CapturedEntry[] {
+  const list = i.event.captured;
+  if (!Array.isArray(list)) return [];
+  const out: CapturedEntry[] = [];
+  for (const item of list) {
+    const entry = capturedEntrySchema.safeParse(item);
+    if (entry.success) out.push(entry.data);
+  }
+  return out;
+}
+
+/** "password captured (12 characters)": the entry's name and length, never its value. */
+export function capturedLine(e: CapturedEntry): string {
+  return `${e.name} captured (${e.length} character${e.length === 1 ? "" : "s"})`;
+}
 
 export interface IncidentSummary {
   label: string;
@@ -11,6 +33,8 @@ export function incidentSummary(i: Incident): IncidentSummary {
   const d = (i.event.detail ?? {}) as Record<string, unknown>;
   const str = (k: string) => (typeof d[k] === "string" ? (d[k] as string) : undefined);
   const sourceIp = i.sourceIp ?? i.event.sourceIp ?? str("source_ip") ?? "unknown";
+  const captured = capturedEntries(i);
+  const capturedAs = (name: string) => captured.find((e) => e.name === name);
 
   if (i.event.kind === "agent") {
     const sensor = str("sensor") ?? "agent";
@@ -19,11 +43,12 @@ export function incidentSummary(i: Incident): IncidentSummary {
     let extra = "";
     if (event === "ntlm_credentials" || event === "credssp_credentials") {
       label = `${sensor}: CAPTURED credentials ${str("domain") ?? ""}\\${str("username") ?? "?"}`;
-      extra = str("hashcat") ?? "";
-    } else if (event === "credential_attempt" || str("password") !== undefined) {
-      const pw = str("password");
+      const hash = capturedAs("hashcat");
+      extra = hash ? capturedLine(hash) : "";
+    } else if (event === "credential_attempt" || capturedAs("password") !== undefined) {
+      const pw = capturedAs("password");
       label = `${sensor}: credential attempt user="${str("user") ?? str("username") ?? "?"}"` +
-        (pw ? ` password="${pw}"` : "");
+        (pw ? ` · ${capturedLine(pw)}` : "");
       const cv = str("client_version");
       if (cv) extra = `client: ${cv}`;
     } else if (event === "command_execution" || d["command"] !== undefined) {

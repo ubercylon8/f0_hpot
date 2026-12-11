@@ -5,7 +5,10 @@
  * (memo edit, sensor editor incl. enable/disable, retire with confirm),
  * release binaries download, and release-signing-key management
  * (generate, list, sign — with a cryptographic verification of the
- * resulting manifest).
+ * resulting manifest). Sensor state as heartbeats report it (failed with
+ * its error, running with its panics, unknown before any report), "Allow
+ * re-enrollment" and the window it opens, and the BUILT console's Agents
+ * page under the deployment's Content-Security-Policy (see audit-ui.mjs).
  *
  * Needs the demo stack with F0_AGENT_RELEASE_DIR populated (make -C agent
  * release) and F0_ENROLLMENT_TOKEN set on the API.
@@ -15,17 +18,23 @@
 import { createPublicKey, verify } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { guard, killTree, makeTempDir } from "./stack.mjs";
 import {
   CONSOLE,
+  agentHeartbeat,
   apiJson,
+  assignSensor,
+  builtConsoleUnderCsp,
+  enrollAgent,
   launchBrowser,
   loginPage,
   makeReporter,
   requireKey,
+  signedInContext,
+  uniqueHostname,
   waitForRateBudget,
 } from "./lib.mjs";
 
@@ -39,6 +48,8 @@ const MEMO = `e2e memo ${RUN}`;
 const KEY_LABEL = `e2e-${RUN}`;
 const SIGN_VERSION = `v-e2e-${RUN}`;
 const RELEASE_DIR = process.env.F0_E2E_RELEASE_DIR ?? "agent/bin";
+// The stack's own enrollment token, as the console shows it: no setting to keep in step.
+const { enrollmentToken: ENROLL } = await apiJson("/api/v1/agent-bootstrap");
 
 const SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
 
@@ -56,7 +67,7 @@ async function seed() {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
-      enrollment_token: process.env.F0_E2E_ENROLL ?? "demo-enroll-token",
+      enrollment_token: ENROLL,
       hostname: HOST,
       platform: "linux/amd64",
       version: "1.4.2",
@@ -70,9 +81,36 @@ function row(page, text) {
   return page.locator("tr", { hasText: text }).first();
 }
 
+// Sensor state: one agent reports a failed ssh sensor and an http_login
+// sensor running after two panics; another has a sensor and reports nothing.
+const STATE_HOST = uniqueHostname("e2e-sensors");
+const SILENT_HOST = uniqueHostname("e2e-silent");
+const SENSOR_ERROR = `listen tcp :2222: bind: address already in use (${RUN})`;
+
+async function seedSensorStates() {
+  const reporting = await enrollAgent(STATE_HOST);
+  await assignSensor(reporting.agentId, "ssh");
+  await assignSensor(reporting.agentId, "http_login");
+  const { sensors } = await agentHeartbeat(reporting);
+  const id = (kind) => {
+    const s = sensors.find((x) => x.kind === kind);
+    if (!s) throw new Error(`no ${kind} sensor in the heartbeat answer`);
+    return s.id;
+  };
+  await agentHeartbeat(reporting, [
+    { id: id("ssh"), kind: "ssh", state: "failed", error: SENSOR_ERROR, panics: 0 },
+    { id: id("http_login"), kind: "http_login", state: "running", panics: 2 },
+  ]);
+  const silent = await enrollAgent(SILENT_HOST);
+  await assignSensor(silent.agentId, "ssh");
+  return { reporting, silent };
+}
+
 const seeded = await seed();
+const states = await seedSensorStates();
 const browser = await launchBrowser();
 const page = await loginPage(browser);
+let csp = null;
 try {
   await page.goto(`${CONSOLE}/agents`);
   await page.waitForSelector("text=Honeypot fleet, sensors, and releases");
@@ -84,14 +122,161 @@ try {
     await r.locator("text=online").waitFor();
   });
 
+  await check("sensor state: failed with its error, running with 2 panics", async () => {
+    const r = row(page, STATE_HOST);
+    await r.waitFor();
+    await r.getByText("failed", { exact: true }).waitFor();
+    await r.getByText("running", { exact: true }).waitFor();
+    await r.getByText("2 panics", { exact: true }).waitFor();
+    await r.getByText(SENSOR_ERROR).waitFor();
+    // The drawer says the same, with when the state was reported.
+    await r.click();
+    const drawer = page.getByRole("dialog");
+    await drawer.getByText(SENSOR_ERROR).waitFor();
+    await drawer.getByText("2 panics", { exact: true }).waitFor();
+    await drawer.getByText(/reported (just now|\d+m ago)/).first().waitFor();
+    await page.keyboard.press("Escape");
+  });
+
+  await check("an agent that reported no sensor state shows unknown, explained", async () => {
+    const r = row(page, SILENT_HOST);
+    await r.waitFor();
+    const unknown = r.getByText("unknown", { exact: true });
+    await unknown.waitFor();
+    await unknown.hover();
+    await page.getByRole("tooltip").getByText(/has not reported this sensor's state yet/).first().waitFor();
+    for (const word of ["running", "failed"]) {
+      if ((await r.getByText(word, { exact: true }).count()) !== 0) throw new Error(`"${word}" on the silent agent`);
+    }
+  });
+
+  await check("fleet table: report time beside the state, exact time by keyboard, an old report marked, a long error clamped", async () => {
+    // Served as stored rows could be: a 10 000-character error with nowhere
+    // to break, and a state reported ten minutes before the last heartbeat.
+    const LONG = "E".repeat(10_000);
+    const agentsUrl = (url) => url.pathname === "/api/v1/agents";
+    await page.route(agentsUrl, async (route) => {
+      const res = await route.fetch();
+      const rows = await res.json();
+      for (const a of rows.filter((x) => x.hostname === STATE_HOST)) {
+        for (const s of a.sensors) {
+          if (s.kind === "ssh") s.stateError = LONG;
+          if (s.kind === "http_login") s.stateAt = new Date(Date.parse(a.lastSeenAt) - 10 * 60_000).toISOString();
+        }
+      }
+      await route.fulfill({ response: res, json: rows });
+    });
+    try {
+      await page.reload();
+      const r = row(page, STATE_HOST);
+      await r.getByText("failed", { exact: true }).waitFor();
+      const box = await r.boundingBox();
+      if (!box || box.height > 160) throw new Error(`the row is ${box?.height}px tall`);
+      const w = await page.evaluate(() => ({ scroll: document.documentElement.scrollWidth, inner: window.innerWidth }));
+      if (w.scroll > w.inner) throw new Error(`the page is ${w.scroll}px wide in a ${w.inner}px window`);
+      // The http_login report trails the last heartbeat by ten minutes.
+      await r.getByText("old", { exact: true }).waitFor();
+      // Each state has its report time beside it; the exact time is one Tab away.
+      const when = r.getByRole("button", { name: /^reported / }).first();
+      await when.waitFor();
+      await when.focus();
+      await page.getByRole("tooltip").getByText(/reported .*\d{4}/).first().waitFor();
+      if (!(await when.evaluate((el) => el === document.activeElement))) throw new Error("the time is not focusable");
+      // The drawer holds the whole error and the exact time as text.
+      await r.click();
+      const drawer = page.getByRole("dialog");
+      const full = drawer.getByText(LONG, { exact: true });
+      await full.waitFor();
+      await drawer.getByText(/reported .*\(.*\d{4}.*\)/).first().waitFor();
+      await page.keyboard.press("Escape");
+    } finally {
+      await page.unroute(agentsUrl);
+      await page.reload();
+    }
+  });
+
+  await check("Allow re-enrollment on an agent retired meanwhile says so, in a sentence", async () => {
+    await page.mouse.move(0, 0);
+    await row(page, STATE_HOST).click();
+    const drawer = page.getByRole("dialog");
+    // The API's answer when the agent is gone (reply.notFound).
+    const reenrollUrl = (url) => /^\/api\/v1\/agents\/[^/]+\/reenroll$/.test(url.pathname);
+    await page.route(reenrollUrl, (route) =>
+      route.fulfill({ status: 404, json: { statusCode: 404, error: "Not Found", message: "agent not found" } }),
+    );
+    try {
+      await drawer.getByRole("button", { name: "Allow re-enrollment", exact: true }).click();
+      await drawer.getByRole("button", { name: "confirm allow re-enrollment", exact: true }).click();
+      await page.getByText("This agent was retired meanwhile: there is nothing to re-enroll.").waitFor();
+      if ((await page.getByText("404: agent not found").count()) !== 0) throw new Error("the raw 404 is shown");
+    } finally {
+      await page.unroute(reenrollUrl);
+      await page.keyboard.press("Escape");
+    }
+  });
+
+  await check("Allow re-enrollment: the row shows the window, and the hostname enrolls again", async () => {
+    await page.mouse.move(0, 0);
+    await row(page, STATE_HOST).click();
+    const drawer = page.getByRole("dialog");
+    // By keyboard: the confirmation takes focus (on cancel), and cancel gives it back.
+    const trigger = drawer.getByRole("button", { name: "Allow re-enrollment", exact: true });
+    await trigger.focus();
+    await page.keyboard.press("Enter");
+    const group = drawer.getByRole("group", { name: "Confirm allow re-enrollment" });
+    await group.waitFor();
+    if (!(await group.evaluate((el) => el.contains(document.activeElement)))) {
+      throw new Error("focus did not move into the confirmation");
+    }
+    await page.keyboard.press("Enter"); // the focused cancel
+    await group.waitFor({ state: "detached" });
+    if (!(await trigger.evaluate((el) => el === document.activeElement))) throw new Error("focus did not return to the trigger");
+    await trigger.click();
+    // The confirmation says what it permits and warns against an unexpected request.
+    await drawer.getByText(/within one hour/).waitFor();
+    await drawer.getByText(/did not expect/).waitFor();
+    await drawer.getByRole("button", { name: "confirm allow re-enrollment", exact: true }).click();
+    await page.waitForSelector("text=re-enrollment allowed for one hour");
+    if (!(await trigger.evaluate((el) => el === document.activeElement))) {
+      throw new Error("focus did not return to the trigger after success");
+    }
+    await page.keyboard.press("Escape");
+    await row(page, STATE_HOST).getByText(/re-enrollment open until \d{1,2}:\d{2}/).waitFor();
+    const again = await enrollAgent(STATE_HOST);
+    if (!again.reenrolled || again.agentId !== states.reporting.agentId) {
+      throw new Error(`enrolling again answered ${JSON.stringify({ ...again, agentKey: undefined })}`);
+    }
+    await page.reload();
+    await row(page, STATE_HOST).waitFor();
+    if ((await row(page, STATE_HOST).getByText(/re-enrollment open/).count()) !== 0) {
+      throw new Error("the window still shows after the enrollment used it");
+    }
+  });
+
+  await check("the built console under the deployment CSP: Agents and its drawer, no violation", async () => {
+    const ctx = await signedInContext(browser);
+    csp = await builtConsoleUnderCsp(ctx);
+    const p = await ctx.newPage();
+    p.setDefaultTimeout(15_000);
+    await p.goto(`${csp.origin}/agents`);
+    await row(p, STATE_HOST).getByText("failed", { exact: true }).waitFor();
+    await row(p, STATE_HOST).click();
+    await p.getByRole("dialog").getByText(SENSOR_ERROR).waitFor();
+    await p.waitForTimeout(1000);
+    await ctx.close();
+    if (csp.violations.length > 0) throw new Error(csp.violations.slice(0, 5).join(" | "));
+  });
+
   await check("add-agent dialog shows the install one-liner with enrollment token", async () => {
     await page.getByRole("button", { name: "Add agent" }).click();
     const dialog = page.getByRole("dialog");
     await dialog.waitFor();
-    const enroll = process.env.F0_E2E_ENROLL ?? "demo-enroll-token";
-    await dialog.locator(`code:has-text("${enroll}")`).waitFor();
+    await dialog.locator(`code:has-text("${ENROLL}")`).waitFor();
     await dialog.locator(`code:has-text("--install")`).waitFor();
     await dialog.getByTitle("copy one-liner").waitFor();
+    // What happens to a host that is already enrolled: refused, not re-keyed.
+    await dialog.getByText("A host that is already enrolled is refused until you choose Allow re-enrollment in its drawer.").waitFor();
+    if ((await dialog.getByText(/re-keys/).count()) !== 0) throw new Error("the dialog still says a second run re-keys the agent");
     // create a managed per-install token: the one-liner adopts it
     await dialog.getByPlaceholder("label (e.g. dmz-host-01 install)").fill(`e2e-install-${RUN}`);
     await dialog.getByRole("button", { name: "create token" }).click();
@@ -129,7 +314,7 @@ try {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
-          enrollment_token: process.env.F0_E2E_ENROLL ?? "demo-enroll-token",
+          enrollment_token: ENROLL,
           hostname: h,
           platform: "linux/amd64",
         }),
@@ -192,7 +377,6 @@ try {
     for (const f of ["linux-amd64", "linux-arm64", "darwin-amd64", "darwin-arm64", "windows-amd64.exe"]) {
       await page.locator(`text=f0-deception-agent-${f}`).first().waitFor();
     }
-    await page.locator("text=signed release manifest present").waitFor();
   });
 
   await check("release binary downloads with the right name and size", async () => {
@@ -243,6 +427,11 @@ try {
     await page.getByPlaceholder("version (default: dev-<date>)").fill(SIGN_VERSION);
     await page.getByRole("button", { name: "sign release dir" }).click();
     await page.waitForSelector(`text=signed manifest ${SIGN_VERSION} covering 5 file(s)`);
+    // Asserted here, after this run signed, not in the listing check: on a
+    // fresh stack no manifest exists until a run has signed one. The
+    // releases card reads it when the page loads.
+    await page.reload();
+    await page.locator("text=signed release manifest present").waitFor();
   });
 
   await check("signed manifest verifies cryptographically against the new key", async () => {
@@ -277,7 +466,7 @@ try {
     await page.waitForSelector("text=signed 3 binary(ies)", { timeout: 60_000 });
     // The PE must now carry an extractable Authenticode signature.
     const exe = path.join(RELEASE_DIR, "f0-deception-agent-windows-amd64.exe");
-    const sigDir = mkdtempSync(path.join(tmpdir(), "f0-sig-"));
+    const sigDir = makeTempDir("f0-sig-");
     try {
       const out = path.join(sigDir, "sig.der");
       execFileSync("osslsigncode", ["extract-signature", "-in", exe, "-out", out]);
@@ -295,24 +484,37 @@ try {
   });
 
   await check("live agent deploys a token to disk via the console (full loop)", async () => {
-    const home = mkdtempSync(path.join(tmpdir(), "f0-agent-home-"));
-    const targetDir = `/tmp/f0deploy-${RUN}`;
+    // Removed on any exit of the suite, too (the home holds the agent's key).
+    const home = makeTempDir("f0-agent-home-");
+    // An unpredictable name, made here: the agent plants into it (it accepts an existing directory).
+    const targetDir = makeTempDir("f0-deploy-");
     const bin = path.join(RELEASE_DIR, "f0-deception-agent");
     const api = process.env.F0_E2E_API ?? "http://127.0.0.1:18443";
-    const enroll = process.env.F0_E2E_ENROLL ?? "demo-enroll-token";
     // a file-bearing token to deploy
     const tok = await apiJson("/api/v1/tokens", {
       method: "POST",
       body: JSON.stringify({ type: "word_doc", memo: `e2e-deploy-${RUN}` }),
     });
+    // The real binary enrolls under this machine's hostname, which an
+    // earlier run that stopped before its clean-up may have left enrolled:
+    // enrolling it again is refused (409) until its window is opened.
+    const host = os.hostname();
+    const stale = (await apiJson("/api/v1/agents")).find((a) => a.hostname === host);
+    if (stale) await apiJson(`/api/v1/agents/${stale.id}/reenroll`, { method: "POST" });
     // spawn the real agent binary in an isolated HOME
-    const child = spawn(bin, ["--server", api, "--enroll", enroll], {
-      env: { ...process.env, HOME: home },
-      stdio: ["ignore", "ignore", "ignore"],
-    });
+    // Guarded: killed on any exit of this suite, also one that skips the finally.
+    const child = guard(
+      spawn(bin, ["--server", api, "--enroll", ENROLL], {
+        env: { ...process.env, HOME: home },
+        stdio: ["ignore", "ignore", "ignore"],
+        detached: true,
+      }),
+      { group: true },
+    );
+    let spawnError = null;
+    child.on("error", (err) => (spawnError = err));
     try {
       // wait for the agent to appear in the fleet with this host's name
-      const host = os.hostname();
       let agentRow;
       for (let i = 0; i < 20; i++) {
         const agents = await apiJson("/api/v1/agents");
@@ -320,7 +522,7 @@ try {
         if (agentRow) break;
         await new Promise((r) => setTimeout(r, 500));
       }
-      if (!agentRow) throw new Error("live agent did not enroll");
+      if (!agentRow) throw new Error(spawnError ? `the agent did not start: ${spawnError.message}` : "live agent did not enroll");
 
       // drive the console: drawer -> deploy token to host
       await page.reload();
@@ -364,8 +566,85 @@ try {
       await apiJson(`/api/v1/agents/${agentRow.id}`, { method: "DELETE" });
       rmSync(targetDir, { recursive: true, force: true });
     } finally {
-      child.kill();
+      killTree(child, "SIGTERM");
       rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  await check("operator-typed labels and a certificate subject show hidden characters as code points", async () => {
+    // Stubbed lists: an enrollment token, a release key and a certificate
+    // whose label (and subject) hold a right-to-left override and a
+    // zero-width space; deleting the key is stubbed too, for its toast.
+    const label = `e2e-\u202Elbl\u200B-${RUN}`;
+    const subject = `CN=e2e\u202Esubj-${RUN}`;
+    const at = new Date().toISOString();
+    const ctx = await signedInContext(browser);
+    try {
+      const p = await ctx.newPage();
+      p.setDefaultTimeout(10_000);
+      await p.route(
+        (url) => url.pathname === "/api/v1/enrollment-tokens",
+        (route) =>
+          route.request().method() === "GET"
+            ? route.fulfill({ json: [{ id: "etk_e2einert", label, expiresAt: null, lastUsedAt: null, uses: 0, createdAt: at }] })
+            : route.fallback(),
+      );
+      await p.route(
+        (url) => url.pathname === "/api/v1/release-keys",
+        (route) =>
+          route.request().method() === "GET"
+            ? route.fulfill({ json: [{ id: "rk_e2einert", label, publicKey: "e2e-public-key", createdAt: at }] })
+            : route.fallback(),
+      );
+      await p.route(
+        (url) => url.pathname === "/api/v1/release-keys/rk_e2einert",
+        (route) => route.fulfill({ json: { ok: true } }),
+      );
+      await p.route(
+        (url) => url.pathname === "/api/v1/codesign-certs",
+        (route) =>
+          route.request().method() === "GET"
+            ? route.fulfill({ json: [{ id: "csc_e2einert", label, subject, issuer: subject, notAfter: at, createdAt: at }] })
+            : route.fallback(),
+      );
+      const inert = (where, text, ...cps) => {
+        for (const cp of cps) if (!text.includes(cp)) throw new Error(`${where}: ${cp} not shown in "${text}"`);
+        if (/[\u202E\u200B]/.test(text)) throw new Error(`${where}: a hidden character is on the page as itself`);
+      };
+      await p.goto(`${CONSOLE}/agents`);
+      await p.getByText(`subj-${RUN}`).first().waitFor();
+
+      // The release key: its badge, and its entry in the signing menu.
+      const keyRow = p.locator("div.flex.items-center.gap-3", { hasText: "rk_e2einert" }).first();
+      inert("release key badge", (await keyRow.locator("div,span").first().textContent()) ?? "", "U+202E", "U+200B");
+      await p.locator("div.border-t").getByRole("combobox").click();
+      const option = p.getByRole("option", { name: /rk_e2einert/ });
+      inert("signing menu", (await option.textContent()) ?? "", "U+202E", "U+200B");
+      await p.keyboard.press("Escape");
+
+      // The certificate: label and subject, as text and in the subject's title.
+      const certRow = p.locator("div.flex.items-center.gap-3", { hasText: `subj-${RUN}` }).first();
+      const certText = (await certRow.textContent()) ?? "";
+      inert("certificate row", certText, "U+202E", "U+200B");
+      const title = (await certRow.locator("span[title]").first().getAttribute("title")) ?? "";
+      inert("certificate subject title", title, "[U+202E]");
+
+      // The deleted key's toast.
+      await keyRow.getByRole("button", { name: "delete", exact: true }).click();
+      await keyRow.getByRole("button", { name: "confirm delete" }).click();
+      const toast = p.locator("[data-sonner-toast]", { hasText: "deleted" }).filter({ hasText: "lbl" }).first();
+      await toast.waitFor();
+      const toastText = (await toast.textContent()) ?? "";
+      inert("key deleted toast", toastText, "[U+202E]", "[U+200B]");
+
+      // The enrollment token, in the Add agent dialog's managed list.
+      await p.getByRole("button", { name: "Add agent" }).click();
+      const dialog = p.getByRole("dialog");
+      const tokRow = dialog.locator("div.flex.items-center.gap-3", { hasText: "use(s)" }).first();
+      await tokRow.waitFor();
+      inert("enrollment token badge", (await tokRow.textContent()) ?? "", "U+202E", "U+200B");
+    } finally {
+      await ctx.close();
     }
   });
 
@@ -403,6 +682,10 @@ try {
   });
 } finally {
   await browser.close();
+  if (csp) csp.stop();
+  for (const a of [states.reporting, states.silent]) {
+    await apiJson(`/api/v1/agents/${a.agentId}`, { method: "DELETE" }).catch(() => {});
+  }
 }
 
 if (summarize("agent UI checks") > 0) process.exit(1);

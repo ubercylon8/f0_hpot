@@ -30,7 +30,7 @@ Use distinct shells, or append `&`:
 
 ```sh
 # Terminal 1 — API (console backend) on :18443
-F0_API_PORT=18443 F0_DB_PATH=/tmp/f0-demo.db \
+F0_OPEN_MODE=1 F0_API_PORT=18443 F0_DB_PATH=/tmp/f0-demo.db \
 F0_ENROLLMENT_TOKEN=bootstrap-test-123 \
 F0_GATEWAY_ORIGIN=http://localhost:18080 \
 F0_TOKEN_DOMAINS=localhost,tokens.example.com \
@@ -49,7 +49,15 @@ F0_API_PORT=18443 pnpm --filter @f0/deception-web dev
 
 Then open <http://localhost:5173>.
 
-> **Four things this block gets wrong if you trim it:**
+> **Five things this block gets wrong if you trim it:**
+>
+> - **`F0_OPEN_MODE=1` is what lets this API start.** An API with no
+>   `F0_ADMIN_TOKEN`, no `F0_INTERNAL_SECRET` and no access key refuses to
+>   start unless that variable is set; with it, the console and API need no
+>   sign-in and the API logs a warning at every start. Use it only on a
+>   machine nothing else can reach. Creating an access key, or setting
+>   either variable, ends open mode; the first key created must be an
+>   admin key.
 >
 > - **`F0_API_PORT` is not optional on the API.** Without it the server binds
 >   its default `:8443`, and every other command here — the gateway's
@@ -107,7 +115,9 @@ ssh -p 12222 admin@127.0.0.1          # any password → captured
 # HTTP login honeypot
 curl -s "http://127.0.0.1:18081/?user=admin&pass=hunter2"
 
-# SMB / RDP: use any scanner against 127.0.0.1:1445 / :13389
+# SMB: use any scanner against 127.0.0.1:1445
+# RDP (:13389): standard clients and scanners are not reported in this
+# release (docs/AGENT-GUIDE.md, the `rdp` row)
 ```
 
 Open the console → **Incidents** appear within seconds.
@@ -116,8 +126,9 @@ Open the console → **Incidents** appear within seconds.
 
 | Token | Works locally? | Notes |
 |---|---|---|
-| http_login, ssh, smb, rdp honeypots | ✅ | fully functional on high ports |
-| cloned_website | ✅ | clone any page reachable from the gateway |
+| http_login, ssh, smb honeypots | ✅ | fully functional on high ports |
+| rdp honeypot | ⚠️ | listens, but does not yet report connections from standard RDP clients (`docs/AGENT-GUIDE.md`, the `rdp` row) |
+| cloned_website | ✅ | clone any public page; a page on `localhost` or a private address is refused unless the API runs with `F0_CLONE_ALLOW_PRIVATE=1` |
 | pdf_doc, aws_keys, azure_config | ✅ | decoys generate fine; cloud detection needs cloud wiring |
 | dns | ⚠️ | gateway listens on :15353/udp — test with `dig -p 15353 @127.0.0.1 <id>.tokens.example.com` |
 | email | ❌ | needs production MX |
@@ -176,13 +187,15 @@ meaning it imports only Node builtins, so it runs on a fresh clone with no
    through `sudo` either way.
 2. **Questions** — public IP (auto-detected), token base domain, console
    exposure (`private`: loopback + `ssh -L`, or `public`: ACME TLS),
-   email-token (MX) domain, token-surface TLS mode (`http` default /
-   import a wildcard cert / on-demand per-hostname certs), SMTP ingest
+   email-token (MX) domain, token-surface TLS mode (`http` default, or
+   `import` a wildcard certificate and key for the token domain), SMTP ingest
    port (default `2525`), whether to download the GeoIP city database,
    and whether to cross-compile agent binaries for all 5 platforms.
 3. **Secrets & config** — generates `F0_ADMIN_TOKEN`, `F0_INTERNAL_SECRET`,
    `F0_ENROLLMENT_TOKEN` into `deploy/.env` (mode 600, preserved across
-   re-runs unless `--reconfigure`), and renders `deploy/Caddyfile` from
+   re-runs: an existing `.env` is updated in place, its other lines are kept,
+   and `F0_MASTER_KEY` is generated only for a new install and never changed;
+   to rotate a token, delete its line and run the installer again), and renders `deploy/Caddyfile` from
    `deploy/Caddyfile.template`.
 4. **DNS records** — prints the exact records to create and then verifies
    them by querying the *parent* zone's authoritative nameserver directly
@@ -194,12 +207,32 @@ meaning it imports only Node builtins, so it runs on a fresh clone with no
 6. **Launch & health checks** — `docker compose up -d --build`, then
    confirms the API answers through the console proxy, the gateway serves
    HTTP on the public IP, and the gateway's DNS actually answers
-   authoritatively for the token zone.
+   authoritatively for the token zone. Every service runs as uid 1000 and
+   holds no capabilities; the gateway and Caddy bind ports 25, 53, 80 and
+   443 through the `net.ipv4.ip_unprivileged_port_start` sysctl the compose
+   file sets, which the host's kernel and Docker daemon must allow (see
+   `deploy/README.md`, "Unprivileged services", for the check and what the
+   failure looks like). A one-shot `init-perms` service runs first, gives
+   the data volume, Caddy's volumes, `deploy/release-bin` and
+   `deploy/certs` to uid 1000, and exits: `exited (0)` in
+   `docker compose ps -a` is expected. On the first start after upgrading
+   from a version that ran as root, this changes the owner of those
+   volumes and host directories to uid 1000 for good; your own account then
+   needs `sudo` (or the installer, which writes through the `init-perms`
+   container) to change them. Run the installer as your own account: it
+   writes those two directories through docker (with sudo if needed).
+   Running the whole installer as root is supported only when `deploy/` and
+   every directory above it are not writable by uid 1000. On a host where uid 1000 is another person's
+   account, that person can read an imported TLS private key and replace
+   the agent binaries: run on a host where uid 1000 is you or nobody, or use
+   the built-in certificate modes. Under rootless Docker the host-side owner
+   is a subordinate uid; userns-remap is not supported as installed (see
+   `deploy/README.md` for what to create first if you use it). Copy, never
+   hard-link, files into `deploy/certs`.
 7. **Done** — prints the console URL, the one-time admin token, and a
    ready-to-paste command to install your first agent.
 
-Flags: `--dry-run` (writes `.env` + `Caddyfile`, stops before `compose up`)
-and `--reconfigure` (re-asks every question; existing secrets are kept).
+Flag: `--dry-run` (writes `.env` + `Caddyfile`, stops before `compose up`).
 
 ### TLS: shipped, not something you add
 
@@ -275,6 +308,29 @@ child (gateway) answers instead.
   Compose; bare-metal installs need their own reverse proxy + TLS
 - [ ] Enroll agents with the *production* API URL
 - [ ] Configure alert channels (SIEM tab) before planting decoys
+- [ ] Check that Settings → Security says "Encrypted". A new install has a
+  master key (`F0_MASTER_KEY` in `deploy/.env`); an existing one is
+  encrypted as `CHANGELOG.md`, "Encrypting secrets at rest", describes.
+  Keep a copy of the key, and keep it out of the database backups: the API
+  will not start without it, and a backup holding both protects nothing
+- [ ] Give each person and integration its own access key with the least
+  role that works, and an expiry; keep `F0_ADMIN_TOKEN` for recovery
+  (Settings → Security shows when it was last used)
+- [ ] Decide how long to keep captured credentials, incidents and the audit
+  log (`F0_CREDENTIAL_RETENTION_DAYS`, default 30;
+  `F0_INCIDENT_RETENTION_DAYS`, default 0 = keep;
+  `F0_AUDIT_RETENTION_DAYS`, default 365). Each must be a whole number of
+  days, 0 or more (`0` keeps); anything else (`30d`, `-1`) stops the API at
+  start with `<variable> must be a whole number of days, 0 or more (0 keeps
+  everything).` Take a backup before you turn incident retention on: the
+  settings are read when the API starts, so it takes a restart, and right
+  after that start the sweep deletes every overdue incident, with its
+  alerts and captured values, in one run. That cannot be undone
+- [ ] Console headers: the generated Caddyfile sends a content security
+  policy, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`,
+  `Referrer-Policy: no-referrer` and a `Permissions-Policy` for the
+  console, and HSTS for a public one. A bare-metal install behind your own
+  proxy must send the same headers itself
 - [ ] Review `docs/USER-GUIDE.md` § Legal before deploying honeypots
 
 ---
@@ -304,6 +360,27 @@ go build -ldflags "-X github.com/f0rt1ka/f0-deception-agent/internal/update.Upda
 
 Running agents fetch, verify, swap and restart themselves once per poll
 interval (default 60s — not hourly).
+
+An agent installs a release only when its version is higher than its own.
+`make release` takes the version from `git describe`, so build releases
+from a tag such as `v1.4.0`: a build from a commit between tags
+(`v1.4.0-3-g<commit>`), from a repository without tags (a bare commit id)
+or a plain `go build` (`0.1.0-dev`) cannot be ordered, never updates
+itself, and no agent moves to it. Set `VERSION=1.4.1` on the `make` line
+to choose one explicitly, and `UPDATE_PUBKEY=$PUB` to embed the key in
+every binary it builds. Check what a binary carries before you ship it:
+
+```sh
+./bin/f0-deception-agent-linux-amd64 --version
+# version v1.4.0
+# update-key <first 16 hex characters of the SHA-256 of the key>, or none
+```
+
+The release workflow (`.github/workflows/release.yml`, on a `v*` tag) does
+all of this for you: it derives the public key from the
+`RELEASE_ED25519_KEY` secret, embeds it, signs the manifest, checks the
+result, and publishes the binaries with `SHA256SUMS`, an SPDX SBOM and a
+build-provenance attestation.
 
 Note the manifest cannot be served from the console API: `GET
 /api/v1/agent-releases/:file` only matches `f0-deception-agent-*`, so

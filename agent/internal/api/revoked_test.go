@@ -19,7 +19,7 @@ func TestHeartbeatMapsGoneToRevoked(t *testing.T) {
 	defer srv.Close()
 
 	c := New(srv.URL, "agt_x", "fdk_x")
-	_, _, _, err := c.Heartbeat(nil)
+	_, _, _, err := c.Heartbeat(nil, nil)
 	if err == nil {
 		t.Fatal("expected an error for a 410 heartbeat")
 	}
@@ -37,7 +37,7 @@ func TestHeartbeatDoesNotTreatAuthFailureAsRevocation(t *testing.T) {
 	defer srv.Close()
 
 	c := New(srv.URL, "agt_x", "fdk_x")
-	_, _, _, err := c.Heartbeat(nil)
+	_, _, _, err := c.Heartbeat(nil, nil)
 	if err == nil {
 		t.Fatal("expected an error for a 401 heartbeat")
 	}
@@ -57,7 +57,7 @@ func TestHeartbeatServerErrorIsNotRevocation(t *testing.T) {
 	defer srv.Close()
 
 	c := New(srv.URL, "agt_x", "fdk_x")
-	_, _, _, err := c.Heartbeat(nil)
+	_, _, _, err := c.Heartbeat(nil, nil)
 	if err == nil || errors.Is(err, ErrRevoked) {
 		t.Fatalf("a 5xx must be a plain retryable error, got %v", err)
 	}

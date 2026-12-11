@@ -32,6 +32,9 @@ func intVal(cfg map[string]interface{}, key string, def int) int {
 	return def
 }
 
+// maxLoginForm is the most of a login form body the sensor reads.
+const maxLoginForm = 64 << 10
+
 func (HTTPLoginSensor) Start(ctx context.Context, cfg map[string]interface{}, report Reporter) error {
 	port := intVal(cfg, "port", 8081)
 	tokenID := str(cfg, "token_id", "")
@@ -41,6 +44,37 @@ func (HTTPLoginSensor) Start(ctx context.Context, cfg map[string]interface{}, re
 		alertAll = v
 	}
 
+	var lc net.ListenConfig
+	ln, err := lc.Listen(ctx, "tcp", fmt.Sprintf(":%d", port))
+	if err != nil {
+		return err
+	}
+	srv := &http.Server{
+		Handler:           guardHTTP(ctx, "http_login", httpLoginHandler(tokenID, appName, alertAll, report)),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       30 * time.Second,
+		MaxHeaderBytes:    8 * 1024,
+	}
+	log.Printf("[http_login] serving fake %q login on :%d", appName, port)
+	go func() {
+		<-ctx.Done()
+		_ = srv.Close()
+	}()
+	// The same limits as every TCP sensor: maxSensorConns at once,
+	// connTotal per connection however many requests it carries.
+	err = srv.Serve(cappedListener{limitListener(ln, maxSensorConns)})
+	if ctx.Err() != nil {
+		log.Printf("[http_login] stopped")
+		return nil
+	}
+	return err
+}
+
+// httpLoginHandler serves the fake login page and reports sign-in
+// attempts (and, with alertAll, every request).
+func httpLoginHandler(tokenID, appName string, alertAll bool, report Reporter) http.Handler {
 	mux := http.NewServeMux()
 	page := fmt.Sprintf(`<!doctype html><html><head><title>%s Login</title></head>
 <body style="font-family:sans-serif;max-width:360px;margin:80px auto">
@@ -64,6 +98,9 @@ func (HTTPLoginSensor) Start(ctx context.Context, cfg map[string]interface{}, re
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		detail := baseDetail(r)
 		if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/login") {
+			// An over-long form is still an attempt: it is reported with
+			// whatever ParseForm managed before the cap.
+			r.Body = http.MaxBytesReader(w, r.Body, maxLoginForm)
 			_ = r.ParseForm()
 			u := r.PostFormValue("username")
 			p := r.PostFormValue("password")
@@ -80,27 +117,7 @@ func (HTTPLoginSensor) Start(ctx context.Context, cfg map[string]interface{}, re
 		w.Header().Set("content-type", "text/html; charset=utf-8")
 		_, _ = w.Write([]byte(page))
 	})
-
-	srv := &http.Server{
-		Addr:              fmt.Sprintf(":%d", port),
-		Handler:           mux,
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       10 * time.Second,
-		WriteTimeout:      10 * time.Second,
-		IdleTimeout:       30 * time.Second,
-		MaxHeaderBytes:    8 * 1024,
-	}
-	log.Printf("[http_login] serving fake %q login on :%d", appName, port)
-	go func() {
-		<-ctx.Done()
-		_ = srv.Close()
-	}()
-	err := srv.ListenAndServe()
-	if ctx.Err() != nil {
-		log.Printf("[http_login] stopped")
-		return nil
-	}
-	return err
+	return mux
 }
 
 func baseDetail(r *http.Request) map[string]interface{} {

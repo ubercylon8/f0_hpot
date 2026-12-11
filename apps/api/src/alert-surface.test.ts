@@ -8,7 +8,7 @@ import { pipelineStatusSchema, channelHealthSchema } from "@f0/deception-shared"
 import { buildServer } from "./server.js";
 import { alertChannels, alertDeliveries, incidents, tokens } from "./db/schema.js";
 import { enqueueAlert } from "./alerts/outbox.js";
-import type { AlertPayload, AlertSender } from "./alerts/types.js";
+import { SendError, type AlertPayload, type AlertSender } from "./alerts/types.js";
 
 const ENV = ["F0_ADMIN_TOKEN", "F0_INTERNAL_SECRET", "F0_ALERT_MAX_AGE_HOURS"] as const;
 const saved: Record<string, string | undefined> = {};
@@ -28,7 +28,7 @@ async function setup(adminToken?: string) {
   const sent: AlertPayload[] = [];
   const sender: AlertSender = {
     async send(_config, payload) {
-      if (down) throw new Error("receiver down");
+      if (down) throw new SendError("receiver down");
       sent.push(payload);
     },
   };
@@ -108,6 +108,7 @@ describe("alert delivery surface", () => {
       failingSince: null,
       lastSuccessAt: null,
       lastError: null,
+      lastErrorClass: null,
       queued: 0,
       nextAttemptAt: null,
     });
@@ -126,13 +127,31 @@ describe("alert delivery surface", () => {
     expect(c?.health.state).toBe("failing");
     expect(c?.health.failingSince).toEqual(expect.any(String));
     expect(c?.health.lastError).toContain("receiver down");
+    // The class the API chose, shown beside the receiver's own words.
+    expect(c?.health.lastErrorClass).toBe("other");
     expect(c?.health.queued).toBe(2);
     const next = s.db.select().from(alertDeliveries).all().map((d) => d.nextAttemptAt).sort()[0];
     expect(c?.health.nextAttemptAt).toBe(next);
     expect(channelHealthSchema.safeParse(c?.health).success).toBe(true);
   });
 
-  it("lists deliveries newest first and caps limit at 200", async () => {
+  it("reads a stored reason class only in the API's own words: anything else is other", async () => {
+    const s = (current = await setup());
+    const read = async (stored: string | null) => {
+      s.db.update(alertChannels).set({ lastErrorClass: stored }).run();
+      const [c] = await s.channels();
+      expect(channelHealthSchema.safeParse(c?.health).success).toBe(true);
+      return c?.health.lastErrorClass;
+    };
+    expect(await read("HTTP 503")).toBe("HTTP 503");
+    expect(await read("connection refused")).toBe("connection refused");
+    expect(await read("TLS error")).toBe("TLS error");
+    expect(await read(null)).toBe(null);
+    expect(await read("the receiver said <b>hi</b>")).toBe("other");
+    expect(await read("HTTP 5033")).toBe("other");
+  });
+
+    it("lists deliveries newest first and caps limit at 200", async () => {
     const s = (current = await setup());
     const first = s.enqueue();
     const second = s.enqueue({ incidentId: "inc_2" });

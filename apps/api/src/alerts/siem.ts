@@ -1,4 +1,9 @@
-import { oneLine, rendering, summaryLine } from "./render.js";
+/*
+ * Copyright 2026 The f0_hpot Authors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+import { discard, postToReceiver, quotedReply } from "./http.js";
+import { oneLine, rendering, reportingAgent, summaryLine } from "./render.js";
 import { SendError, type AlertSender } from "./types.js";
 
 interface ElasticConfig {
@@ -13,14 +18,19 @@ export const elasticsearchSender: AlertSender = {
   async send(config, alert) {
     const cfg = config as unknown as ElasticConfig;
     if (typeof cfg.url !== "string" || !/^https?:\/\//.test(cfg.url)) {
-      throw new Error("elasticsearch config requires an http(s) url");
+      throw new SendError("elasticsearch config requires an http(s) url");
     }
     const index = typeof cfg.index === "string" && cfg.index ? cfg.index : "f0_deception";
-    const auth =
-      cfg.username && cfg.password
-        ? `Basic ${Buffer.from(`${cfg.username}:${cfg.password}`).toString("base64")}`
-        : undefined;
+    const pair = cfg.username && cfg.password ? `${cfg.username}:${cfg.password}` : undefined;
+    const basic = pair !== undefined ? Buffer.from(pair).toString("base64") : undefined;
+    const auth = basic !== undefined ? `Basic ${basic}` : undefined;
+    // What a reply quoted in last_error must not hold: the Basic value and
+    // the password. The user name is not a secret: a reply may name it.
+    const credentials = {
+      secrets: [basic, cfg.password].filter((c): c is string => typeof c === "string"),
+    };
 
+    const reporter = reportingAgent(alert);
     const body = rendering(() =>
       JSON.stringify({
         "@timestamp": alert.seenAt,
@@ -34,23 +44,22 @@ export const elasticsearchSender: AlertSender = {
         alert_id: alert.alertId,
         ...(alert.digest ? { digest: alert.digest } : {}),
         ...(alert.system ? { system: alert.system } : {}),
+        ...(reporter ? { agent_id: reporter.id, agent_hostname: reporter.hostname } : {}),
       }),
     );
-    const res = await fetch(`${cfg.url}/${index}/_doc`, {
-      method: "POST",
+    const res = await postToReceiver("elasticsearch", `${cfg.url}/${index}/_doc`, {
       headers: {
         "content-type": "application/json",
         ...(auth ? { authorization: auth } : {}),
       },
       body,
-      signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok) {
-      throw new SendError(
-        `elasticsearch responded ${res.status}: ${(await res.text()).slice(0, 200)}`,
-        res.status,
-      );
+      // The reply is quoted for the console (last_error) only; channel
+      // health and system alerts say the failure's class.
+      throw new SendError(`elasticsearch responded ${res.status}: ${await quotedReply(res, cfg.url, credentials)}`, res.status);
     }
+    await discard(res);
   },
 };
 
@@ -73,14 +82,16 @@ export const lokiSender: AlertSender = {
   async send(config, alert) {
     const cfg = config as unknown as LokiConfig;
     if (typeof cfg.url !== "string" || !/^https?:\/\//.test(cfg.url)) {
-      throw new Error("loki config requires an http(s) url");
+      throw new SendError("loki config requires an http(s) url");
     }
+    const reporter = reportingAgent(alert);
     const body = rendering(() => {
       const line =
         summaryLine(alert) ??
         `canary_triggered token=${alert.tokenId} type=${alert.tokenType} ` +
           `severity=${alert.severity} source=${lokiValue(alert.event.sourceIp)} ` +
-          `incident=${alert.incidentId}`;
+          `incident=${alert.incidentId}` +
+          (reporter ? ` agent=${lokiValue(reporter.hostname)} agent_id=${lokiValue(reporter.id)}` : "");
       return JSON.stringify({
         streams: [
           {
@@ -90,20 +101,16 @@ export const lokiSender: AlertSender = {
         ],
       });
     });
-    const res = await fetch(`${cfg.url.replace(/\/$/, "")}/loki/api/v1/push`, {
-      method: "POST",
+    const res = await postToReceiver("loki", `${cfg.url.replace(/\/$/, "")}/loki/api/v1/push`, {
       headers: {
         "content-type": "application/json",
         ...(cfg.tenant_id ? { "x-scope-orgid": cfg.tenant_id } : {}),
       },
       body,
-      signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok) {
-      throw new SendError(
-        `loki responded ${res.status}: ${(await res.text()).slice(0, 200)}`,
-        res.status,
-      );
+      throw new SendError(`loki responded ${res.status}: ${await quotedReply(res, cfg.url)}`, res.status);
     }
+    await discard(res);
   },
 };

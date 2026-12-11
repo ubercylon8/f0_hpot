@@ -1,22 +1,47 @@
 const BASE = "/api/v1";
-const KEY_STORAGE = "f0_api_key";
+/** Where consoles before cookie sessions kept the access key. Read once, then removed. */
+const LEGACY_KEY_STORAGE = "f0_api_key";
 
 export type { DashboardStats } from "@f0/deception-shared";
-import type {
-  AlertChannelFilter,
-  ChannelHealth,
-  DashboardStats,
-  DeliveryStatus,
-  PipelineStatus,
+import {
+  credentialRevealSchema,
+  type AccessKeyCreateInput,
+  type AccessKeyRow,
+  type AgentInfo,
+  type AlertChannelFilter,
+  type AuditPage,
+  type AuditQuery,
+  type CapturedEntry,
+  type ChannelHealth,
+  type CredentialReveal,
+  type DashboardStats,
+  type DeliveryStatus,
+  type Incident as IncidentShape,
+  type MeResponse,
+  type PipelineStatus,
+  type RetentionStatus,
+  type SecretsAtRest,
 } from "@f0/deception-shared";
 
-export function getApiKey(): string {
-  return localStorage.getItem(KEY_STORAGE) ?? "";
-}
-
-export function setApiKey(key: string): void {
-  if (key) localStorage.setItem(KEY_STORAGE, key);
-  else localStorage.removeItem(KEY_STORAGE);
+/**
+ * The access key a console from before cookie sessions left in
+ * localStorage, removed from storage whatever happens next: the caller
+ * exchanges it for a session once and the browser never holds it again.
+ */
+export function takeLegacyKey(): string | null {
+  let key: string | null = null;
+  try {
+    key = localStorage.getItem(LEGACY_KEY_STORAGE);
+  } catch {
+    // Storage disabled or blocked: nothing this page could read.
+  } finally {
+    try {
+      localStorage.removeItem(LEGACY_KEY_STORAGE);
+    } catch {
+      // Storage refused the removal: there is nothing more the page can do.
+    }
+  }
+  return key;
 }
 
 /** Thrown on HTTP 401 so the app can show the login gate. */
@@ -27,17 +52,42 @@ export class UnauthorizedError extends Error {
   }
 }
 
-let unauthorizedHandler: (() => void) | null = null;
-
-/** Registered once by the app shell: called whenever the API answers 401. */
-export function setUnauthorizedHandler(fn: (() => void) | null): void {
-  unauthorizedHandler = fn;
+/**
+ * Thrown when the API answers 403 forbidden: the signed-in role lacks the
+ * permission the route declares. Its message is what the console shows.
+ */
+export class ForbiddenError extends Error {
+  /** The permission the route needs, as the API named it. */
+  readonly permission: string | null;
+  constructor(permission: string | null) {
+    super("Your role does not allow this");
+    this.name = "ForbiddenError";
+    this.permission = permission;
+  }
 }
 
-/** Drop the stored key and bounce the app to the login gate. */
-export function logout(): void {
-  setApiKey("");
-  unauthorizedHandler?.();
+/**
+ * Any other refusal or failure the API answered. The message is what the
+ * console shows (`<status>: <the API's message>`); `status` and `code`
+ * (the body's `error` field) let a caller tell its cases apart.
+ */
+export class ApiError extends Error {
+  readonly status: number;
+  /** The `error` field of the body: `nothing_captured`, `Not Found`, …; null when absent. */
+  readonly code: string | null;
+  constructor(status: number, message: string, code: string | null) {
+    super(`${status}: ${message}`);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+let unauthorizedHandler: (() => void) | null = null;
+
+/** Registered once by the app: called whenever the API answers 401. */
+export function setUnauthorizedHandler(fn: (() => void) | null): void {
+  unauthorizedHandler = fn;
 }
 
 export interface TokenArtifact {
@@ -90,6 +140,12 @@ export interface Incident {
     http?: { method: string; host: string; path: string; userAgent?: string };
     dns?: { queryName: string; queryType: string };
     detail?: Record<string, unknown>;
+    /**
+     * What was captured, never the values (POST /incidents/:id/reveal
+     * returns those). Read it with `capturedEntries`, which drops
+     * malformed entries.
+     */
+    captured?: unknown;
   };
   seenAt: string;
   /** When the API stored it; differs from seenAt for queued/replayed events. */
@@ -102,7 +158,13 @@ export interface Incident {
   sourceIp?: string | null;
   geo?: GeoInfo | null;
   notes?: string | null;
+  /** The agent that reported it; null or absent for the gateway's and a console key's events. */
+  agentId?: IncidentShape["agentId"];
+  /** GET /incidents/:id only: the reporting agent while it is enrolled, else null. */
+  agent?: IncidentShape["agent"];
 }
+
+export type { CapturedEntry };
 
 export interface IncidentAlert {
   channelId: string;
@@ -116,7 +178,10 @@ export interface IncidentAlert {
   nextAttemptAt: string | null;
 }
 
-export interface SensorRow {
+/** What the agent last reported about a sensor (see agentInfoSchema). */
+type SensorRunReport = Pick<AgentInfo["sensors"][number], "state" | "stateError" | "stateAt" | "panics">;
+
+export interface SensorRow extends SensorRunReport {
   id: string;
   agentId?: string;
   kind: string;
@@ -132,6 +197,8 @@ export interface AgentRow {
   memo?: string | null;
   status: string;
   lastSeenAt: string | null;
+  /** Until when an enrollment under this hostname may replace the agent's key; null when closed. */
+  reenrollUntil: string | null;
   sensors: SensorRow[];
 }
 
@@ -149,6 +216,12 @@ export interface AlertChannel {
   health: ChannelHealth;
   /** Turned off by the pre-outbox circuit breaker; needs a re-enable. */
   legacyBreakerDisabled: boolean;
+  /**
+   * Present when a stored secret of this channel does not open (the master
+   * key is wrong or missing): that field reads null, and the channel cannot
+   * send until the key is right.
+   */
+  storedSecretError?: string;
 }
 
 export interface ChannelDelivery {
@@ -173,12 +246,10 @@ export interface ChannelPatch {
   throttle?: boolean;
 }
 
-export interface AuthKeyRow {
-  id: string;
-  label: string;
-  createdAt: string;
-  lastUsedAt: string | null;
-}
+export type AuthKeyRow = AccessKeyRow;
+
+/** POST /auth/keys: the row's fields plus the key itself, returned this once. */
+export type CreatedAuthKey = Pick<AccessKeyRow, "id" | "label" | "role" | "expiresAt"> & { key: string };
 
 export interface Capabilities {
   buildReleases: boolean;
@@ -188,14 +259,28 @@ export interface Capabilities {
   reasons: Record<string, string>;
 }
 
+/**
+ * GET /status. The security posture (the optional fields) is sent only to
+ * a principal that may manage keys (an admin); every other field goes to
+ * every role.
+ */
 export interface ServerStatus {
   geoipEnabled: boolean;
-  authOpenMode: boolean;
   enrollmentConfigured: boolean;
   alertThrottlePerMinute: number;
   /** Host-dependent actions; absent on older APIs, so treat as available. */
   capabilities?: Capabilities;
   pipeline: PipelineStatus;
+  /** The retention settings in effect, fixed at the API's start. */
+  retention: RetentionStatus;
+  /** Admins only: no credential is configured and the console is open to anyone. */
+  authOpenMode?: boolean;
+  /** Admins only: whether stored secrets are sealed with F0_MASTER_KEY. */
+  secretsAtRest?: SecretsAtRest;
+  /** Admins only: when F0_ADMIN_TOKEN last authenticated a request; null if never. */
+  envAdminLastUsedAt?: string | null;
+  /** Admins only: old plaintext copies are still to be removed from the database file. */
+  secretsScrubPending?: boolean;
 }
 
 export interface ReleaseKeyRow {
@@ -237,15 +322,13 @@ export interface CodeSignCertRow {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const key = getApiKey();
+  // No Authorization header: the session cookie (HttpOnly, Path=/api)
+  // authenticates every same-origin request.
   const res = await fetch(`${BASE}${path}`, {
     ...init,
-    headers: {
-      // Only when a body is present — an empty body with a JSON
-      // content-type is a 400 (FST_ERR_CTP_EMPTY_JSON_BODY).
-      ...(init?.body ? { "content-type": "application/json" } : {}),
-      ...(key ? { authorization: `Bearer ${key}` } : {}),
-    },
+    // Only when a body is present — an empty body with a JSON
+    // content-type is a 400 (FST_ERR_CTP_EMPTY_JSON_BODY).
+    headers: init?.body ? { "content-type": "application/json" } : {},
   });
   if (res.status === 401) {
     unauthorizedHandler?.();
@@ -256,37 +339,70 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     // Fastify error bodies are JSON with a message field — surface that,
     // not the raw blob (e.g. channel test failures).
     let message = body;
+    let parsed: { message?: unknown; error?: unknown; permission?: unknown } = {};
     try {
-      const parsed = JSON.parse(body) as { message?: string };
-      if (parsed.message) message = parsed.message;
+      parsed = JSON.parse(body) as typeof parsed;
+      if (typeof parsed.message === "string" && parsed.message) message = parsed.message;
     } catch {
       /* not JSON — use the raw body */
     }
-    throw new Error(`${res.status}: ${message}`);
+    if (res.status === 403 && parsed.error === "forbidden") {
+      throw new ForbiddenError(typeof parsed.permission === "string" ? parsed.permission : null);
+    }
+    if (res.status === 403 && parsed.error === "cross_site") {
+      throw new Error(
+        "Request refused: it did not come from this console. Reload the page and try again.",
+      );
+    }
+    throw new ApiError(res.status, message, typeof parsed.error === "string" ? parsed.error : null);
   }
   return (await res.json()) as T;
 }
 
-/** Validate a key against the API without storing it. Throws on reject. */
+/**
+ * Exchange an access key for a session: the API sets the HttpOnly session
+ * cookie and answers 204. The key is sent once, in the body, and kept
+ * nowhere. Throws when the sign-in fails, with a message that tells a
+ * wrong key from too many attempts, from a server that could not be
+ * reached and from one that failed.
+ */
 export async function login(key: string): Promise<void> {
-  const res = await fetch(`${BASE}/auth/login`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ key }),
-  });
-  if (!res.ok) throw new Error(`${res.status}: invalid key`);
+  let res: Response;
+  try {
+    res = await fetch(`${BASE}/auth/login`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ key }),
+    });
+  } catch {
+    throw new Error("The server could not be reached. Check the connection and try again.");
+  }
+  if (res.ok) return;
+  if (res.status === 401 || res.status === 400) throw new Error("Invalid key");
+  if (res.status === 429) {
+    throw new Error("Too many sign-in attempts from this address. Wait a minute and try again.");
+  }
+  // 502, 503 and 504 come from whatever stands in front of the API: it
+  // could not get an answer. Any other 5xx is the API answering that it failed.
+  if (res.status === 502 || res.status === 503 || res.status === 504) {
+    throw new Error(`The server could not be reached (HTTP ${res.status}). Try again later.`);
+  }
+  if (res.status >= 500) throw new Error(`The server failed (HTTP ${res.status}). Try again later.`);
+  throw new Error(`Sign-in refused (HTTP ${res.status})`);
+}
+
+/** End the session: the API deletes it and clears the cookie. */
+export async function logout(): Promise<void> {
+  const res = await fetch(`${BASE}/auth/logout`, { method: "POST" });
+  if (!res.ok) throw new Error(`${res.status}: sign-out failed`);
 }
 
 /**
- * Authenticated file download. Plain <a href download> navigations do NOT
- * send our Bearer key, so they 401 whenever console auth is enforced —
- * fetch as a blob and save via an object URL instead.
+ * File download through the session cookie, saved via an object URL so a
+ * failure surfaces as an error rather than a saved error page.
  */
 export async function downloadFile(path: string, filename: string): Promise<void> {
-  const key = getApiKey();
-  const res = await fetch(`${BASE}${path}`, {
-    headers: key ? { authorization: `Bearer ${key}` } : {},
-  });
+  const res = await fetch(`${BASE}${path}`);
   if (!res.ok) throw new Error(`${res.status}: ${await res.text()}`);
   const url = URL.createObjectURL(await res.blob());
   const a = document.createElement("a");
@@ -296,17 +412,8 @@ export async function downloadFile(path: string, filename: string): Promise<void
   URL.revokeObjectURL(url);
 }
 
-/** Same authenticated-fetch pattern for inline <img> sources. */
-export async function fetchObjectUrl(path: string): Promise<string> {
-  const key = getApiKey();
-  const res = await fetch(`${BASE}${path}`, {
-    headers: key ? { authorization: `Bearer ${key}` } : {},
-  });
-  if (!res.ok) throw new Error(`${res.status}`);
-  return URL.createObjectURL(await res.blob());
-}
-
 export const api = {
+  getMe: () => request<MeResponse>("/auth/me"),
   listTokens: () => request<TokenRow[]>("/tokens"),
   getStats: () => request<DashboardStats>("/stats"),
   createToken: (type: string, memo?: string, config: object = {}) =>
@@ -351,6 +458,20 @@ export const api = {
       body: JSON.stringify({ notes }),
     }),
   getIncident: (id: string) => request<Incident>(`/incidents/${id}`),
+  /**
+   * The incident's captured values (audited). Throws ApiError: 410 when
+   * every value has expired, 404 when nothing was captured (or no such
+   * incident), 500 `secret_unreadable`, 429 past 30 a minute; ForbiddenError
+   * without `credentials:reveal`. The caller holds the values in component
+   * state only.
+   */
+  revealIncident: async (id: string): Promise<CredentialReveal> => {
+    const parsed = credentialRevealSchema.safeParse(
+      await request<unknown>(`/incidents/${id}/reveal`, { method: "POST" }),
+    );
+    if (!parsed.success) throw new Error("The server's answer to Reveal was not understood.");
+    return parsed.data;
+  },
   tokenIncidents: (tokenId: string) =>
     request<Incident[]>(`/tokens/${tokenId}/incidents`),
   listChannels: () => request<AlertChannel[]>("/alert-channels"),
@@ -380,6 +501,9 @@ export const api = {
     ),
   deleteEnrollmentToken: (id: string) =>
     request(`/enrollment-tokens/${id}`, { method: "DELETE" }),
+  /** Let one enrollment under this agent's hostname, within the hour, replace its key. */
+  allowReenroll: (agentId: string) =>
+    request<{ reenrollUntil: string }>(`/agents/${agentId}/reenroll`, { method: "POST" }),
   patchAgent: (id: string, memo: string | null) =>
     request(`/agents/${id}`, { method: "PATCH", body: JSON.stringify({ memo }) }),
   deleteAgent: (id: string) => request(`/agents/${id}`, { method: "DELETE" }),
@@ -454,10 +578,16 @@ export const api = {
     request(`/alert-channels/${id}`, { method: "DELETE" }),
   getStatus: () => request<ServerStatus>("/status"),
   listAuthKeys: () => request<AuthKeyRow[]>("/auth/keys"),
-  createAuthKey: (label: string) =>
-    request<{ id: string; key: string; label: string }>("/auth/keys", {
-      method: "POST",
-      body: JSON.stringify({ label }),
-    }),
+  createAuthKey: (input: AccessKeyCreateInput) =>
+    request<CreatedAuthKey>("/auth/keys", { method: "POST", body: JSON.stringify(input) }),
   deleteAuthKey: (id: string) => request(`/auth/keys/${id}`, { method: "DELETE" }),
+  /** One page of the audit log, newest first; `nextBefore` asks for the next. */
+  listAudit: (query: Partial<AuditQuery> = {}) => {
+    const qs = new URLSearchParams(
+      Object.entries(query)
+        .filter((kv) => kv[1] !== undefined && kv[1] !== "")
+        .map(([k, v]) => [k, String(v)]),
+    ).toString();
+    return request<AuditPage>(`/audit${qs ? `?${qs}` : ""}`);
+  },
 };

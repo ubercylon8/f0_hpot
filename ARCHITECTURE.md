@@ -38,15 +38,20 @@ flowchart TD
     SP -->|agent event + eventId| D
 
     subgraph API["apps/api — the trigger authority"]
-        D{token exists<br/>and active?}
-        D -->|no| E[404 — benign, not an error]
-        D -->|yes| F{agent-reported?<br/>event.detail.sensor set}
-        F -->|yes| G[trust the sensor's own severity<br/>bypass type rules]
-        F -->|no| H[run the token's own matchTrigger]
+        D{made with<br/>an agent key?}
+        D -->|yes| B2{token bound<br/>to this agent?}
+        B2 -->|no| R[422 token_not_assigned<br/>audited · agent_report_refused]
+        B2 -->|yes| T1{token active?}
+        T1 -->|no| E[404 — benign, not an error]
+        T1 -->|yes| G[trust the sensor's own severity<br/>bypass type rules]
+        D -->|no| T2{token exists<br/>and active?}
+        T2 -->|no| E
+        T2 -->|yes| H[run the token's own matchTrigger]
         H -->|no match| E
         H -->|match| I[severity from the match]
-        G --> J[(one transaction: incident recorded,<br/>throttle decision, alert enqueued<br/>SQLite WAL)]
-        I --> J
+        G --> V[captured credentials move to the vault<br/>event keeps their names and lengths]
+        I --> V
+        V --> J[(one transaction: incident and vault rows,<br/>throttle decision, alert enqueued<br/>SQLite WAL)]
     end
 
     J --> K[alert outbox in SQLite<br/>delivery worker retries until sent or expired<br/>throttled hits reported as digests]
@@ -63,9 +68,10 @@ well-formed request out of courtesy.
 Normalising that input is all the gateway does:
 
 - **HTTP** — lowercase the `Host` header, strip the base domain, split what
-  remains into labels, and treat *every* label as a candidate token id. For
-  apex-hosted artifacts (documents embed `https://tokens.example.com/<id>/pixel.gif`)
-  the first path segment is a candidate too.
+  remains into labels, and treat every label that has the shape of a token id
+  as a candidate. For apex-hosted artifacts (documents embed
+  `https://tokens.example.com/<id>/pixel.gif`) the first path segment is a
+  candidate too, on the same condition.
 - **DNS** — same label extraction on the lowercased query name. The gateway is
   authoritative for the token domain and answers a fixed A record; anything
   outside its domains is `REFUSED`, because it is not a resolver.
@@ -121,15 +127,46 @@ the absence of any forwarded request at all.
 
 ### The agent branch
 
-An event carrying `event.detail.sensor` is an agent-reported detection and
+An event posted with an agent's own key is an agent-reported detection and
 bypasses the type rules, keeping the severity the sensor assigned. This is not
 a shortcut: an SSH honeypot capturing a credential attempt or an SMB sensor
 capturing an NTLM exchange has no artifact URL for a token type's rules to
 match against. The sensor observed the interaction directly and is the only
 component that can grade it.
 
+The branch is chosen by *who sent the event*, never by what it contains. The
+same event from the gateway or a console key, `detail.sensor` and all, is
+judged by the token's rules like any other: otherwise anyone able to post an
+event could pick its severity and skip the rules.
+
 Agent detections still report against a **managed token id**, so a honeypot hit
 lands on the same revocable, alertable, filterable entity as a canarytoken hit.
+And an agent may report only a token it was **given** — one a sensor of its
+own references or a deployment queued for it carries (`agent_tokens`). A
+stolen agent key therefore cannot raise incidents on the rest of the estate's
+tokens. The check runs before the token is looked up, and every token the
+agent was not given answers the same `422 token_not_assigned`, so the answer
+does not reveal which ids exist. A token the agent was given that has since
+been hard-deleted no longer exists to check against, and is refused the
+same way; a revoked or paused one answers `404`. The agent treats `422` as final and drops the
+event from its spool, which keeps a refused report from blocking every report
+behind it. Bindings are never removed while the agent exists, because a
+trigger for a sensor removed a minute ago may still be in that agent's spool.
+
+### Captured credentials leave the event at ingest
+
+Two detail fields hold a credential an attacker typed: `password` (SSH) and
+`hashcat` (the NTLM line of the SMB, SMB1 and RDP honeypots). Before anything
+is written, ingest moves them into the vault (`incident_secrets`) and leaves
+`captured: [{ name, length }]` in the event. Every consumer downstream — the
+incident row, the alert payload, every channel, the search, the MCP tools —
+therefore sees a redacted event and needs no rule of its own; a new consumer
+cannot leak a credential by forgetting one. The split applies to every
+sender's event, not only an agent's: the gateway never sends those fields, so
+nothing changes for it, and one rule is easier to trust than two. The split
+reads only an object `detail`, so a report whose `detail` is anything else
+(an array, a string, `null`) is refused with `400` before anything is
+stored.
 
 ### After the match
 
@@ -214,14 +251,10 @@ paths onto the filesystem, size caps on every input. Keeping that surface to
 exactly one process is the point — every other component gets to assume its
 input came from something that already authenticated.
 
-Those are design rules the current code upholds by construction rather than
-checks a tool applies for you. `apps/gateway/src/artifacts.ts` imports no
-filesystem or path module at all, and nothing in the gateway spawns a process.
-`.semgrep.yml` does declare `gateway-no-exec` and `gateway-no-fs-from-request`,
-but both are written against Go patterns for a directory that contains only
-TypeScript, so neither can match; there is no rule covering the size caps
-either. Treat these three rules as reviewer obligations on every gateway
-change, not as something CI will catch.
+In `apps/gateway/src` the Semgrep rules `gateway-no-dangerous-import`, `gateway-no-eval` and `gateway-no-process-escape` (`.semgrep.yml`, `scripts/ci/semgrep-test.sh`) forbid importing or requiring `child_process`, `fs` (and any sub-path), `worker_threads`, `vm`, `cluster`, `sqlite`, `inspector` and `repl` (including through `createRequire(...)("fs")`), `eval`/`Function`, string timers, and `process.binding`/`dlopen`/`mainModule`/`_linkedBinding`; CI runs their fixtures through `semgrep --test` and a canary proves that a violation in the real directory fails the scan. They are a syntactic guard, not a sandbox: a computed or obfuscated module name, third-party packages the gateway depends on, and code in the workspace packages it imports (`packages/shared`, `packages/tokens-core`) are not covered and remain a reviewer's obligation.
+Size caps are not a lint: the gateway cuts every field of an event to `EVENT_CAPS` before forwarding (tested in `apps/gateway/src/event-caps.test.ts` and the HTTP test that checks a hostile request against the schema), and the API's `reportedEventSchema` refuses an event whose source IP, HTTP path, host, user agent, referer, accept-language or headers (value length and count), DNS query name, or SMTP from, to or subject is over its cap, or whose `detail` is not an object; every other field passes through, bounded only by the 128 KiB body limit of `POST /api/v1/incidents`.
+`apps/gateway/src/artifacts.ts` imports no filesystem or path module at all,
+and nothing in the gateway spawns a process.
 
 The gateway also holds almost nothing worth stealing. No database, no disk
 state, no console credentials — only a bounded in-memory queue of events
@@ -244,7 +277,9 @@ must arrive unproxied for the source IP to mean anything.
 
 The **MCP server** is the same management and triage surface exposed to an LLM
 over stdio or streamable HTTP. It calls the API like any other client and gets
-no privileges the console does not have. Its token-type enum comes from the same zod
+no privileges the console does not have: over stdio it acts with the access key
+in `F0_API_TOKEN`, over HTTP with the bearer key each request carries, which it
+checks against the API first. None of its tools reveals a captured credential. Its token-type enum comes from the same zod
 definition the API validates against (`tokenTypeSchema` in `packages/shared`).
 It did not until recently: `apps/mcp` declared no workspace dependency and
 hand-wrote its tool shapes, and that copy had silently lost `pdf_doc` and
@@ -268,6 +303,97 @@ in the console rather than in a file sitting on the box an intruder is standing
 on. One-shot token deployments ride the same channel — pending work goes out on
 the next heartbeat, and results come back on a *later* one, never the same one.
 
+### Who a request is, and what it may do
+
+Every request resolves to at most one **principal** in one function,
+`resolvePrincipal` (`apps/api/src/principal.ts`): an access key, a console
+session, the environment admin token, the gateway's internal secret, an
+agent's key, or an enrollment token. A bearer header, when present, is the
+only thing read, so a bad bearer is never rescued by a cookie. Console
+principals carry a role, a fixed bundle of permissions
+(`packages/shared/src/security.ts`); the other three carry none and are
+admitted only where a route names their scope.
+
+Each route declares what it needs next to its handler, in its Fastify
+`config`: a `permission`, a scope (`open`, `internal`, `agent`,
+`enrollment`), or both. One hook (`apps/api/src/route-access.ts`) compares.
+A route that declares nothing answers `500 route_unclassified` to every
+caller, and a test walks the route table and fails on any such route. The
+declaration sits on the route because a separate list of paths drifts from
+the routes it describes, and the failure of drift is a route nobody guards;
+here the failure of a forgotten declaration is a route nobody can use.
+
+Because identity is resolved in one function and compared in one place,
+a new kind of credential is one more branch in `resolvePrincipal`, and every
+route's declaration applies to it unchanged.
+
+### Console sessions
+
+The console exchanges a key for a session at sign-in and never keeps the
+key (`apps/api/src/sessions.ts`). The cookie is HttpOnly, so script in the
+page cannot read it, and `SameSite=Strict`; a cookie-authenticated write
+must also show it came from the console's own origin (`Sec-Fetch-Site:
+same-origin`, or a matching `Origin`), or it is refused `403 cross_site`.
+Only the SHA-256 of the session id is stored. The session reads its key's
+role and expiry on every request, and revoking a key ends its sessions, so
+both take effect at once.
+Sessions last 12 hours with no idle timeout: the console polls, so an idle
+timer would never fire.
+
+### The audit log
+
+`apps/api/src/audit.ts` writes one row for every request a console
+principal makes to a route that declares an `audit` action (every route
+needing a permission other than `read`), one for every `403`, and explicit
+rows for what is not such a request: sign-in and its failures, a refused
+agent report or enrollment, start-up events. A row is built from the
+route's declaration and the response, plus non-secret detail a handler
+chooses to add; the request body is never copied, so a row cannot hold a
+secret by accident. A failure to write a row in that hook is logged and
+never changes the response: an audit failure must not turn a refusal into an
+admission. Refusals a caller can repeat at will are bounded in memory, so a
+flood of them cannot flood the table.
+
+### Secrets at rest
+
+`apps/api/src/sealing.ts` is envelope encryption: the master key from the
+environment wraps random data keys stored in `data_keys`, and values are
+sealed under a data key with AES-256-GCM, bound by additional data to their
+table, column and row. `apps/api/src/sealed-columns.ts` lists the columns
+(`SEALED_COLUMNS`) and seals what is still plaintext at start. The key never
+enters the database, so a copy of the database alone opens nothing. A
+missing or wrong key stops the API at start, before anything is written: a
+secret sealed under a key the server then loses is lost silently, and that
+must not happen in the middle of a request. After a pass that sealed
+anything, the API compacts the database file, so the plaintext it replaced
+does not linger in free pages.
+
+### The credential vault and retention
+
+`apps/api/src/vault.ts` holds what ingest split off: one row per captured
+value in `incident_secrets`, sealed when there is a master key. The value
+comes back only through `POST /api/v1/incidents/:id/reveal`, which needs its
+own permission and is audited. Incidents stored before the vault existed are
+rewritten in the background, a batch per worker tick, and redacted on every
+read until then.
+
+`apps/api/src/retention.ts` runs at most once an hour from the same tick and
+deletes in batches of 1 000, so the write lock is never held long: captured
+values after 30 days, audit rows after 365, incidents never (each
+configurable; `0` keeps), and expired sessions.
+
+### The agent monitor
+
+A deception sensor that has been quietly stopped is worse than none: the
+host looks covered. `apps/api/src/alerts/agent-monitor.ts` raises system
+alerts through the same outbox as every other alert: `agent_silent` when an
+agent with an enabled sensor has not been heard from for five minutes
+(counted from the API's start when that is later, so a restart is no false
+alarm), `agent_recovered` when it is heard again, `sensor_failed` when a
+heartbeat reports a sensor failing or panicking, and `agent_report_refused`
+and `agent_enroll_refused` when the binding or the enrollment rule refuses
+someone. Each code and subject alerts at most once an hour.
+
 ## Agent lifecycle
 
 ```mermaid
@@ -289,7 +415,11 @@ stateDiagram-v2
 **Enrolling.** The agent presents a bootstrap enrollment token — either the
 environment-configured one or a managed, hash-stored, optionally expiring token
 minted in the console — and receives an agent id and a long-lived agent key.
-Re-enrolling the same host replaces its key rather than creating a duplicate.
+An enrollment under a hostname that already has an agent record is refused
+(`409 hostname_enrolled`) unless an operator opened that agent's one-hour
+re-enrollment window (`POST /api/v1/agents/:id/reenroll`); inside it, one
+enrollment replaces the key and closes the window. A revoked agent's hostname
+is free again.
 
 Where that state lands is platform-specific, and both cases exist for a
 reason. On **Windows** it is machine-wide (`%PROGRAMDATA%\f0-deception`):
@@ -304,8 +434,9 @@ fallbacks are not cosmetic: systemd starts services with no `HOME`, which makes
 `Environment=HOME=…` so the service resolves the same directory the operator
 enrolled into.
 
-**Active.** Each heartbeat reports the running version and receives the poll
-interval, the sensor set, and any pending deployments. The agent restarts its
+**Active.** Each heartbeat reports the running version and each sensor's state
+(`running` or `failed`, with its error, and its panic count), and receives the
+poll interval, the sensor set, and any pending deployments. The agent restarts its
 sensors only when the delivered set actually differs — and the comparison
 includes each sensor's *config*, not just its kind and enabled flag, because a
 port or path edit changes neither of those and would otherwise leave the host
@@ -313,7 +444,12 @@ running yesterday's configuration while the console displayed today's.
 
 **Updating.** When `F0_UPDATE_MANIFEST_URL` is set, the agent fetches a release
 manifest, verifies an Ed25519 signature against a public key compiled into the
-binary, and only then swaps itself and restarts. Verification is over a
+binary, and only then swaps itself and restarts. It takes a manifest only when
+its version is higher than the running one: a signature proves a release is
+genuine, not that it is newer, and without the comparison anyone able to serve
+an old signed manifest could roll the fleet back to a release with a known
+flaw. A version either side cannot parse is refused, so a development build
+never updates itself. Verification is over a
 *canonical* serialisation of the manifest that the signer and the agent
 reproduce byte-for-byte; both sides are locked by golden tests, and changing
 the encoding on one side alone silently breaks every deployed agent's ability
@@ -360,9 +496,13 @@ first URL path segment.** Attackers and the software they touch mangle
 hostnames: a resolver may prepend labels, a mail system may qualify a name, a
 document viewer may fetch a subresource. Pinning the id to the leftmost label
 would make a trigger's detectability depend on someone else's string handling.
-So the gateway forwards *every* label as a candidate, plus the first path
-segment for apex-hosted artifacts (a document embeds
-`https://tokens.example.com/<id>/pixel.gif`, not a per-token hostname). Ids that
+So the gateway forwards *every* label that has the shape of a token id as a
+candidate, plus the first path segment for apex-hosted artifacts (a document
+embeds `https://tokens.example.com/<id>/pixel.gif`, not a per-token hostname).
+The shape is the shared `tokenIdSchema` (the id alphabet, at most 64
+characters), checked in `apps/gateway/src/candidates.ts` before anything is
+forwarded or placed in an API path: `..`, `www-1` or an over-long label cannot
+be a token, so it costs no request and cannot name another API route. Ids that
 are not live tokens are dropped by the API — which is precisely why 404s are
 expected in gateway logs rather than alarming.
 
@@ -372,19 +512,23 @@ request path onto the filesystem is a traversal bug waiting to be written.
 Storing artifacts as rows removes the category: there is no path to normalise,
 no symlink to follow, no directory to escape. It also makes tokens portable —
 a backup of the database is a complete backup of every artifact — and lets the
-stateless gateway be redeployed or replicated freely. Nothing checks this for
-you — the semgrep rules that were meant to are inert (see
-[Components](#components)) — so it is a rule reviewers enforce. The gateway
-currently upholds it: no module under `apps/gateway/src/` touches the filesystem.
+stateless gateway be redeployed or replicated freely. The Semgrep rule
+`gateway-no-dangerous-import` flags imports of filesystem modules in the gateway
+source, as a syntactic guard with the limits listed under
+[Components](#components); the gateway upholds it: no module under
+`apps/gateway/src/` touches the filesystem.
 
-**4. Agent-reported incidents bypass type rules and carry their own severity.**
-An event with `event.detail.sensor` set is a full-interaction detection: a
-credential attempt against an SSH honeypot, an NTLM exchange with an SMB
-sensor, a read of a planted credential file. There is no artifact URL for a
-token type's `matchTrigger` to inspect, and the sensor is the only component
-that saw enough to grade the event. It still reports against a managed token
-id, so honeypot detections stay attached to a revocable, alertable entity
-instead of becoming a second, parallel class of incident.
+**4. Agent-reported incidents bypass type rules and carry their own severity —
+and only an agent's own key makes an incident agent-reported.** An agent's
+event is a full-interaction detection: a credential attempt against an SSH
+honeypot, an NTLM exchange with an SMB sensor, a read of a planted credential
+file. There is no artifact URL for a token type's `matchTrigger` to inspect,
+and the sensor is the only component that saw enough to grade the event. It
+still reports against a managed token id, so honeypot detections stay attached
+to a revocable, alertable entity instead of becoming a second, parallel class
+of incident. The path is taken for an agent principal alone, and only for a
+token bound to that agent: if the event's content chose the path, any sender
+could choose its own severity.
 
 **5. Sensor config is fleet-managed through `agent_sensors` and delivered by
 heartbeat.** Endpoint-local configuration would have to be reapplied host by
@@ -422,12 +566,94 @@ effectively: cross-app data shapes belong in `packages/shared` zod schemas —
 the API, console and MCP server all validate against those definitions — and
 configuration comes from `F0_*` environment variables with no secrets in code.
 
+## Calls behind the security model
+
+The security model rests on a set of deliberate choices. Each is listed with
+the reason, so that it is changed on purpose or not at all.
+
+1. **Identity is a named access key, not a user account.** There are no
+   passwords to store, reset or guess, and every action is attributed to a
+   key an administrator named and can revoke.
+2. **Four fixed roles; `credentials:reveal` goes to `analyst` and `admin`,
+   not `operator`.** Those who run the sensors need not see what the
+   sensors capture.
+3. **Existing keys became `admin`.** That is the power they had; anything
+   less would lock deployments out at upgrade.
+4. **Open mode needs `F0_OPEN_MODE=1`.** Serving the console to anyone must
+   be a choice, not the default of a forgotten variable.
+5. **Sessions last 12 hours, with no idle timeout.** The console polls, so
+   an idle timer would never fire.
+6. **Without a master key the API still starts**, in plaintext mode with a
+   standing warning: refusing would break every existing deployment at
+   upgrade.
+7. **Captured credentials go to no alert channel**, with no opt-in: a
+   channel is a copy outside the product's control.
+8. **Captured values are deleted after 30 days; incidents are kept.** The
+   value is the risk; the incident is the evidence.
+9. **No MCP tool reveals credentials.** An LLM client should not be the
+   path by which a password leaves the product.
+10. **An unbound agent report answers `422`, and the agent drops it.**
+    Retrying a report that will never be accepted would block the spool.
+11. **Re-enrolling a hostname needs a one-hour window an operator opens.**
+    Otherwise anyone holding an enrollment token could take over a host's
+    identity.
+12. **Existing webhooks stay on the legacy header until switched.**
+    Switching silently would break every receiver that checks it.
+13. **Website clone blocks private addresses by default.** A clone is a
+    request from inside the network that its caller chooses.
+14. **Alert channels may send to private addresses.** Internal SIEMs are
+    the normal receiver.
+15. **Container hardening ships because it was exercised** with Docker
+    against volumes the earlier images created, upgrade included.
+16. **The audit log is not hash-chained or forwarded.** That is a later
+    step; the log is honest about it.
+17. **The console's content security policy allows inline styles.** Its
+    component library inserts `<style>` elements at run time, and a static
+    file server cannot issue nonces; scripts stay same-origin.
+18. **The vault split applies to every event, not only an agent's.** One
+    rule is simpler to trust; the gateway sends no such field.
+19. **The captured fields are exactly `password` and `hashcat`.** What an
+    SSH intruder types after signing in is evidence, not a credential the
+    product can know to be one, and is not vaulted.
+20. **The internal routes refuse console keys and the admin token.** Each
+    credential works where it is meant to, and nowhere else.
+21. **An agent gets `422` for any token it was not given, whether or not it
+    exists.** The answer must not reveal which ids exist. A bound token that
+    was hard-deleted is refused the same way, so it also raises
+    `agent_report_refused`; a bound token that is revoked or paused answers
+    `404`.
+22. **A refused enrollment does not use up a managed enrollment token.**
+    An attempt to take over a host must not also cost the operator a token.
+23. **`GET /api/v1/auth/keys` stays under `read`.** Every role can see who
+    holds keys, with which role and until when; never a key.
+24. **A heartbeat's sensor list over 64 entries, or malformed, is
+    refused.** It is input from a host that may be compromised.
+25. **Update versions are dotted numbers with an optional `v`, and a
+    development build never updates itself.** A version that cannot be
+    ordered cannot be shown to move forward.
+26. **SSH honeypot timeouts: 30 seconds idle, 300 seconds in total.** An
+    attacker must not hold connections open for free.
+27. **MCP over HTTP checks the caller's key against the API on every
+    request.** It holds no state that could outlive a revoked key.
+28. **Website clone connects to the address it checked**, and also refuses
+    carrier-grade NAT, multicast and IPv4-mapped IPv6 addresses: a second
+    lookup could answer differently.
+29. **The installer never adds a master key to an existing `.env`.**
+    Starting an existing deployment with a new key it did not ask for
+    would seal its secrets under a key the operator may not have kept.
+30. **Containers run as uid 1000, and low ports are opened with a
+    sysctl.** A file capability does not work together with
+    `no-new-privileges`.
+31. **A backfilled credential is dated by when its incident was
+    received**, so retention counts from the capture, not from the
+    upgrade.
+
 ## Where to look
 
 | Question | File |
 |---|---|
-| How is a candidate extracted from a request? | `apps/gateway/src/http.ts`, `dns.ts`, `smtp.ts` |
-| Which candidates get forwarded? | `apps/gateway/src/server.ts` |
+| How is a candidate extracted from a request? | `apps/gateway/src/candidates.ts` (labels from `http.ts`, `dns.ts`; recipients from `smtp.ts`) |
+| Which candidates get forwarded? | `apps/gateway/src/candidates.ts` (the id shape), then `apps/gateway/src/server.ts` (the type's trigger rule) |
 | What does an artifact actually serve? | `apps/gateway/src/artifacts.ts` |
 | Is this event a trigger? | `apps/api/src/routes/tokens.ts` (`POST /api/v1/incidents`) |
 | What are the token types? | `packages/tokens-core/src/registry.ts` |
@@ -436,4 +662,10 @@ configuration comes from `F0_*` environment variables with no secrets in code.
 | How does the gateway hold events while the API is down? | `apps/gateway/src/forward-queue.ts`, `status-beacon.ts` |
 | How does an agent hold triggers while the console is unreachable? | `agent/internal/spool/spool.go` |
 | What does an agent do on each beat? | `agent/main.go`, `apps/api/src/routes/agents.ts` |
+| Who is this request, and may it do this? | `apps/api/src/principal.ts`, `route-access.ts`, `packages/shared/src/security.ts` |
+| How do sessions and the cross-site rule work? | `apps/api/src/sessions.ts` |
+| What is audited? | `apps/api/src/audit.ts` |
+| Which secrets are encrypted, and how? | `apps/api/src/sealing.ts`, `sealed-columns.ts` |
+| Where do captured credentials go? | `apps/api/src/vault.ts`, `retention.ts` |
+| When is the operator told an agent went quiet? | `apps/api/src/alerts/agent-monitor.ts` |
 | What shapes cross app boundaries? | `packages/shared/src/` |

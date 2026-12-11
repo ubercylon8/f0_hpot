@@ -355,8 +355,10 @@ describe("POST /api/v1/internal/gateway-status", () => {
     expect(ok.statusCode).toBe(204);
     expect(ok.body).toBe("");
     expect((await post({ authorization: "Bearer internal-secret-gw-test" }, { queued: -1 })).statusCode).toBe(400);
-    // Same as POST /api/v1/incidents: the admin token is accepted on internal routes.
-    expect((await post({ authorization: "Bearer admin-token-gw-test" })).statusCode).toBe(204);
+    // A gateway-only route: the admin token is a console credential, not the gateway's.
+    const asAdmin = await post({ authorization: "Bearer admin-token-gw-test" });
+    expect(asAdmin.statusCode).toBe(403);
+    expect(asAdmin.json()).toEqual({ error: "forbidden", permission: null });
     const st = await app.inject({
       method: "GET",
       url: "/api/v1/status",

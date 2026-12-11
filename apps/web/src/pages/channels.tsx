@@ -1,9 +1,16 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Plus, Send } from "lucide-react";
 import { toast } from "sonner";
-import { tokenTypeSchema, type AlertChannelFilter } from "@f0/deception-shared";
-import { api, type AlertChannel, type ChannelDelivery } from "../api.js";
+import {
+  CHANNEL_SECRET_REQUIRED,
+  MAX_CONFIG_URL_CHARS,
+  tokenTypeSchema,
+  type AlertChannelFilter,
+} from "@f0/deception-shared";
+import { api, ApiError, type AlertChannel, type ChannelDelivery } from "../api.js";
 import { usePoll } from "@/lib/use-poll";
+import { Can } from "@/lib/session";
+import { InertText, inertString } from "@/lib/inert-text";
 import { clockTime, formatDuration, timeAgo } from "@/lib/time";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { Badge } from "@/components/ui/badge";
@@ -85,6 +92,25 @@ const EVERY_INCIDENT_KINDS = new Set(["elasticsearch", "loki", "syslog"]);
 
 const errText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
+/** Config fields that hold a URL, which the API takes up to MAX_CONFIG_URL_CHARS long. */
+const URL_FIELDS = new Set(["url"]);
+
+/** Why a URL field's value cannot be sent, or null. */
+function urlTooLong(key: string, value: string): string | null {
+  const n = value.trim().length;
+  return URL_FIELDS.has(key) && n > MAX_CONFIG_URL_CHARS
+    ? `A URL is at most ${MAX_CONFIG_URL_CHARS} characters (this one has ${n}).`
+    : null;
+}
+
+/**
+ * How a webhook signs its requests. A config stored before the field
+ * existed has none, and is legacy (as the API reads it).
+ */
+function webhookSigning(c: AlertChannel): "hmac" | "legacy" {
+  return c.config["signing"] === "hmac" ? "hmac" : "legacy";
+}
+
 function receivesLine(c: AlertChannel): string {
   const sev =
     c.filter?.minSeverity === "high"
@@ -103,7 +129,8 @@ function endpointSummary(c: AlertChannel): string {
     case "webhook":
     case "elasticsearch":
     case "loki":
-      return g("url");
+      // A sealed URL that did not open reads null: say so, never guess.
+      return c.config["url"] === null ? "URL not shown: it cannot be read" : g("url");
     case "syslog":
       return `${g("host")}:${typeof c.config["port"] === "number" ? c.config["port"] : 514}`;
     case "email":
@@ -134,6 +161,11 @@ function ChannelDialog({
   const [system, setSystem] = useState(true);
   const [everyIncident, setEveryIncident] = useState(false);
   const [busy, setBusy] = useState(false);
+  // The API's own words when it refuses the save (a 400).
+  const [refused, setRefused] = useState<string | null>(null);
+  // The API's reason when an edit needs the stored secret typed again (the
+  // channel would send somewhere else, or would send the secret itself).
+  const [secretNeeded, setSecretNeeded] = useState<string | null>(null);
 
   const fields = KIND_FIELDS[kind] ?? [];
 
@@ -167,6 +199,10 @@ function ChannelDialog({
 
   // Label and routing start fresh each time the add dialog opens.
   useEffect(() => {
+    if (open) {
+      setRefused(null);
+      setSecretNeeded(null);
+    }
     if (open && !channel) {
       setLabel("");
       setMinSeverity("any");
@@ -191,8 +227,15 @@ function ChannelDialog({
         return;
       }
       if (!v) continue;
+      const tooLong = urlTooLong(f.key, v);
+      if (tooLong) {
+        toast.error(tooLong);
+        return;
+      }
       config[f.key] = f.number ? Number(v) : v;
     }
+    // A new webhook signs with HMAC; the console offers no other choice.
+    if (!channel && kind === "webhook") config["signing"] = "hmac";
     // tokenIds is API-only; carry it through an edit untouched.
     const f: AlertChannelFilter = {};
     if (minSeverity !== "any") f.minSeverity = minSeverity;
@@ -201,6 +244,8 @@ function ChannelDialog({
     if (channel?.filter?.tokenIds) f.tokenIds = channel.filter.tokenIds;
     const filter = Object.keys(f).length > 0 ? f : null;
     setBusy(true);
+    setRefused(null);
+    setSecretNeeded(null);
     try {
       if (channel) {
         await api.updateChannel(channel.id, {
@@ -218,7 +263,11 @@ function ChannelDialog({
       onSaved();
       onOpenChange(false);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
+      if (err instanceof ApiError && err.status === 400 && err.code === CHANNEL_SECRET_REQUIRED) {
+        // Shown at the secret field, where the answer goes.
+        setSecretNeeded(err.message.replace(/^400: /, ""));
+      } else if (err instanceof ApiError && err.status === 400) setRefused(err.message);
+      else toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
     }
@@ -263,18 +312,36 @@ function ChannelDialog({
               onChange={(e) => setLabel(e.target.value)}
             />
           </div>
-          {fields.map((f) => (
-            <div key={f.key} className="space-y-1.5">
-              <Label>{f.label}</Label>
-              <Input
-                type={f.secret ? "password" : f.number ? "number" : "text"}
-                placeholder={editing && f.secret ? "unchanged" : f.placeholder}
-                value={values[f.key] ?? ""}
-                onChange={(e) => setValues({ ...values, [f.key]: e.target.value })}
-              />
-              {f.hint && <p className="text-xs text-faint">{f.hint}</p>}
-            </div>
-          ))}
+          {fields.map((f) => {
+            const tooLong = urlTooLong(f.key, values[f.key] ?? "");
+            return (
+              <div key={f.key} className="space-y-1.5">
+                <Label>{f.label}</Label>
+                <Input
+                  type={f.secret ? "password" : f.number ? "number" : "text"}
+                  placeholder={editing && f.secret ? "unchanged" : f.placeholder}
+                  value={values[f.key] ?? ""}
+                  aria-invalid={tooLong ? true : undefined}
+                  onChange={(e) => setValues({ ...values, [f.key]: e.target.value })}
+                />
+                {f.hint && <p className="text-xs text-faint">{f.hint}</p>}
+                {tooLong && <p className="text-xs text-danger">{tooLong}</p>}
+                {f.secret && secretNeeded && !(values[f.key] ?? "").trim() && (
+                  <p role="alert" data-testid="channel-secret-required" className="text-xs text-danger">
+                    Not saved: <InertText value={secretNeeded} />.
+                  </p>
+                )}
+              </div>
+            );
+          })}
+          {kind === "webhook" && !editing && (
+            <p className="text-xs text-faint">
+              With a secret, each request is signed with HMAC-SHA256 in the{" "}
+              <code className="font-mono">x-f0-signature-256</code> header:{" "}
+              <code className="font-mono">t=&lt;unix seconds&gt;,v1=&lt;hex HMAC of t + &quot;.&quot; + body&gt;</code>.
+              The receiver checks it with the same secret.
+            </p>
+          )}
           <div className="space-y-1.5">
             <Label>Minimum severity</Label>
             <Select value={minSeverity} onValueChange={(v) => setMinSeverity(v as typeof minSeverity)}>
@@ -317,6 +384,11 @@ function ChannelDialog({
             <Label htmlFor="channel-every">Send every incident (no throttling)</Label>
             <Switch id="channel-every" checked={everyIncident} onCheckedChange={setEveryIncident} />
           </div>
+          {refused && (
+            <p role="alert" className="text-xs text-danger">
+              The API refused the channel: <InertText value={refused} />
+            </p>
+          )}
         </div>
         <DialogFooter>
           <Button onClick={() => void create()} disabled={busy}>
@@ -363,8 +435,15 @@ function DeliveriesSheet({
       <SheetContent className="sm:max-w-3xl">
         <SheetHeader>
           <SheetTitle>Deliveries</SheetTitle>
-          <SheetDescription>
-            {channel ? `${channel.kind} · ${channel.label}` : ""} — most recent first
+          <SheetDescription className="wrap-anywhere">
+            {channel ? (
+              <>
+                {channel.kind} · <InertText value={channel.label} />
+              </>
+            ) : (
+              ""
+            )}{" "}
+            — most recent first
           </SheetDescription>
         </SheetHeader>
         <SheetBody>
@@ -395,14 +474,16 @@ function DeliveriesSheet({
                       </Badge>
                     </TableCell>
                     <TableCell className="text-xs">{d.attempts}</TableCell>
-                    <TableCell className="max-w-56 break-words text-xs text-muted">
-                      {d.lastError ?? ""}
+                    <TableCell className="max-w-56 text-xs text-muted wrap-anywhere">
+                      {d.lastError ? <InertText value={d.lastError} /> : ""}
                     </TableCell>
                     <TableCell>
                       {(d.status === "pending" || d.status === "dead") && (
-                        <Button variant="outline" size="sm" onClick={() => void retry(d.id)}>
-                          retry
-                        </Button>
+                        <Can permission="channels:write">
+                          <Button variant="outline" size="sm" onClick={() => void retry(d.id)}>
+                            retry
+                          </Button>
+                        </Can>
                       )}
                     </TableCell>
                   </TableRow>
@@ -427,8 +508,45 @@ function ChannelCard({
   onEdit: () => void;
   onDeliveries: () => void;
 }) {
-  const [busy, setBusy] = useState<"test" | "toggle" | "retry" | null>(null);
+  const [busy, setBusy] = useState<"test" | "toggle" | "retry" | "signing" | null>(null);
+  const [confirmSigning, setConfirmSigning] = useState(false);
+  const signingTrigger = useRef<HTMLButtonElement>(null);
+  const signingCancel = useRef<HTMLButtonElement>(null);
+  const returnFocus = useRef(false);
   const h = channel.health;
+
+  // Opening puts focus on cancel, the choice that changes nothing; cancel
+  // gives it back to the trigger. After a switch the trigger is gone: the
+  // channel is HMAC from then on.
+  useEffect(() => {
+    if (confirmSigning) signingCancel.current?.focus();
+    else if (returnFocus.current) {
+      returnFocus.current = false;
+      signingTrigger.current?.focus();
+    }
+  }, [confirmSigning]);
+
+  function cancelSigning() {
+    returnFocus.current = true;
+    setConfirmSigning(false);
+  }
+  const unreadable = channel.storedSecretError !== undefined;
+  const signing = channel.kind === "webhook" ? webhookSigning(channel) : null;
+
+  /** Legacy to HMAC; the console offers no way back. */
+  async function switchToHmac() {
+    setBusy("signing");
+    try {
+      await api.updateChannel(channel.id, { config: { signing: "hmac" } });
+      toast.success("webhook now signs with HMAC");
+      setConfirmSigning(false);
+      onChanged();
+    } catch (err) {
+      toast.error(errText(err));
+    } finally {
+      setBusy(null);
+    }
+  }
 
   async function test() {
     setBusy("test");
@@ -492,32 +610,60 @@ function ChannelCard({
         <div className="flex items-center justify-between gap-4">
           <div className="flex min-w-0 items-center gap-2.5">
             <Badge variant="accent">{KIND_LABELS[channel.kind] ?? channel.kind}</Badge>
-            <span className="truncate text-sm font-medium">
-              {channel.kind} · {channel.label}
+            <span className="min-w-0 truncate text-sm font-medium" title={inertString(channel.label)}>
+              {channel.kind} · <InertText value={channel.label} />
             </span>
-            <span className="font-mono text-xs text-faint">{channel.id}</span>
+            <span className="shrink-0 font-mono text-xs text-faint">{channel.id}</span>
             {!channel.enabled && <Badge variant="default">disabled</Badge>}
             {channel.legacyBreakerDisabled && (
               <Badge variant="high">disabled by the old circuit breaker</Badge>
             )}
+            {unreadable && <Badge variant="high">stored secret unreadable</Badge>}
           </div>
-          <Switch
-            checked={channel.enabled}
-            disabled={busy !== null}
-            onCheckedChange={(v) => void toggle(v)}
-            title={channel.enabled ? "disable channel" : "enable channel"}
-          />
+          <Can permission="channels:write">
+            <Switch
+              checked={channel.enabled}
+              disabled={busy !== null}
+              onCheckedChange={(v) => void toggle(v)}
+              title={channel.enabled ? "disable channel" : "enable channel"}
+            />
+          </Can>
         </div>
         <div className="min-w-0">
-          <p className="truncate font-mono text-xs text-muted">{endpointSummary(channel)}</p>
+          <p className="truncate font-mono text-xs text-muted">
+            <InertText value={endpointSummary(channel)} />
+          </p>
           <p className="mt-0.5 text-xs text-muted">{receivesLine(channel)}</p>
+          {signing && (
+            <p className="mt-0.5 text-xs text-muted">
+              <span className={signing === "hmac" ? "text-accent" : "text-warning"}>
+                {signing === "hmac" ? "HMAC signature" : "Legacy secret header"}
+              </span>
+              {signing === "hmac" ? " · x-f0-signature-256" : " · the secret itself in x-f0-signature"}
+              {channel.config["secret"] === undefined && " · no secret set: requests are not signed"}
+            </p>
+          )}
+          {unreadable && (
+            <p className="mt-0.5 text-xs text-danger">
+              A stored secret of this channel cannot be read, so it cannot send. Check that the API runs with the
+              master key (F0_MASTER_KEY) its secrets were sealed with; if it does, the stored value is damaged:
+              delete the channel and add it again. Editing is off, so the stored values are not overwritten.
+            </p>
+          )}
           {h.state === "failing" && h.failingSince && (
             <>
               <p className="mt-0.5 text-xs text-danger">
                 ● failing since {clockTime(h.failingSince)} — {h.queued} queued{nextRetry}
               </p>
               {h.lastError && (
-                <p className="break-words text-xs text-danger/80">last error: {h.lastError}</p>
+                <p className="text-xs text-danger/80 wrap-anywhere">
+                  {h.lastErrorClass && (
+                    <Badge variant="high" className="mr-1.5" title="the kind of failure, as the API classed it">
+                      {h.lastErrorClass}
+                    </Badge>
+                  )}
+                  last error: <InertText value={h.lastError} />
+                </p>
               )}
             </>
           )}
@@ -527,33 +673,80 @@ function ChannelCard({
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Button variant="outline" size="sm" disabled={busy !== null} onClick={() => void test()}>
-            <Send className="h-3.5 w-3.5" />
-            {busy === "test" ? "sending…" : "test"}
-          </Button>
-          <Button variant="ghost" size="sm" disabled={busy !== null} onClick={onEdit}>
-            edit
-          </Button>
+          <Can permission="channels:write">
+            <Button variant="outline" size="sm" disabled={busy !== null} onClick={() => void test()}>
+              <Send className="h-3.5 w-3.5" />
+              {busy === "test" ? "sending…" : "test"}
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={busy !== null || unreadable}
+              title={unreadable ? "editing is off while a stored secret cannot be read" : undefined}
+              onClick={onEdit}
+            >
+              edit
+            </Button>
+            {signing === "legacy" && !confirmSigning && (
+              <Button
+                ref={signingTrigger}
+                variant="outline"
+                size="sm"
+                disabled={busy !== null}
+                onClick={() => setConfirmSigning(true)}
+              >
+                Switch to HMAC
+              </Button>
+            )}
+          </Can>
           <Button variant="ghost" size="sm" onClick={onDeliveries}>
             deliveries
           </Button>
-          {h.queued > 0 && (
-            <Button variant="outline" size="sm" disabled={busy !== null} onClick={() => void retryNow()}>
-              {busy === "retry" ? "retrying…" : "retry now"}
-            </Button>
-          )}
-          <ConfirmButton
-            label="delete"
-            disabled={busy !== null}
-            onConfirm={() =>
-              void api
-                .deleteChannel(channel.id)
-                .then(onChanged)
-                .then(() => toast.success("channel deleted"))
-                .catch((err: unknown) => toast.error(errText(err)))
-            }
-          />
+          <Can permission="channels:write">
+            {h.queued > 0 && (
+              <Button variant="outline" size="sm" disabled={busy !== null} onClick={() => void retryNow()}>
+                {busy === "retry" ? "retrying…" : "retry now"}
+              </Button>
+            )}
+            <ConfirmButton
+              label="delete"
+              disabled={busy !== null}
+              onConfirm={() =>
+                void api
+                  .deleteChannel(channel.id)
+                  .then(onChanged)
+                  .then(() => toast.success("channel deleted"))
+                  .catch((err: unknown) => toast.error(errText(err)))
+              }
+            />
+          </Can>
         </div>
+        {confirmSigning && (
+          <div
+            role="group"
+            aria-label="Confirm switch to HMAC"
+            className="space-y-2 rounded-md border border-warning/30 bg-warning-dim p-3 text-xs"
+          >
+            <p className="text-foreground">
+              From the next delivery, requests carry an HMAC-SHA256 signature in{" "}
+              <code className="font-mono">x-f0-signature-256</code> (
+              <code className="font-mono">t=&lt;unix seconds&gt;,v1=&lt;hex HMAC of t + &quot;.&quot; + body&gt;</code>)
+              instead of the secret itself in <code className="font-mono">x-f0-signature</code>.
+            </p>
+            <p className="text-warning">
+              The receiver must already verify <code className="font-mono">x-f0-signature-256</code>, or it will refuse
+              every alert. The switch cannot be undone from the console.
+            </p>
+            <div className="flex gap-2">
+              <Button size="sm" disabled={busy !== null} onClick={() => void switchToHmac()}>
+                {busy === "signing" ? "switching…" : "confirm switch to HMAC"}
+              </Button>
+              <Button ref={signingCancel} variant="outline" size="sm" onClick={cancelSigning}>
+                cancel
+              </Button>
+            </div>
+          </div>
+        )}
       </CardContent>
     </Card>
   );
@@ -569,10 +762,12 @@ export function ChannelsPage() {
   return (
     <section className="space-y-4">
       <PageHeader title="Alert Channels" description="Where incident alerts are delivered">
-        <Button onClick={() => setAddOpen(true)}>
-          <Plus className="h-4 w-4" />
-          Add channel
-        </Button>
+        <Can permission="channels:write">
+          <Button onClick={() => setAddOpen(true)}>
+            <Plus className="h-4 w-4" />
+            Add channel
+          </Button>
+        </Can>
       </PageHeader>
       {error && <p className="text-sm text-danger">{error}</p>}
       <div className="space-y-2">

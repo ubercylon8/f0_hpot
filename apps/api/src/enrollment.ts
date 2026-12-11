@@ -1,9 +1,11 @@
 import { randomBytes } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
+import type { DbOrTx } from "./alerts/outbox.js";
 import type { Db } from "./db/index.js";
 import { enrollmentTokens } from "./db/schema.js";
 import { hashAgentKey } from "./auth.js";
 import { newId } from "./ids.js";
+import { secretEquals } from "./secret-compare.js";
 
 /**
  * Managed, per-installation enrollment tokens (f0et_…). An alternative
@@ -58,20 +60,43 @@ export function deleteEnrollmentToken(db: Db, id: string): boolean {
 }
 
 /**
- * Validate a presented token against the managed set: must exist, be
- * unexpired — then record the use (uses + 1, last_used_at).
+ * Non-consuming enrollment-credential check: the bootstrap
+ * F0_ENROLLMENT_TOKEN (id "bootstrap") or a live managed f0et_ token.
+ * Downloading a binary isn't enrolling, so `uses` stays untouched —
+ * recordEnrollmentUse records those at /agent/enroll.
  */
-export function consumeEnrollmentToken(db: Db, presented: string): boolean {
+export function findEnrollmentCredential(
+  db: Db,
+  presented: string,
+  now: number,
+): { id: string; label: string } | null {
+  const bootstrap = process.env.F0_ENROLLMENT_TOKEN;
+  if (bootstrap && secretEquals(presented, bootstrap)) {
+    return { id: "bootstrap", label: "bootstrap enrollment token" };
+  }
   const row = db
-    .select()
+    .select({
+      id: enrollmentTokens.id,
+      label: enrollmentTokens.label,
+      expiresAt: enrollmentTokens.expiresAt,
+    })
     .from(enrollmentTokens)
     .where(eq(enrollmentTokens.tokenHash, hashAgentKey(presented)))
     .get();
-  if (!row) return false;
-  if (row.expiresAt && row.expiresAt < new Date().toISOString()) return false;
+  if (!row) return null;
+  if (row.expiresAt && row.expiresAt < new Date(now).toISOString()) return null;
+  return { id: row.id, label: row.label };
+}
+
+/**
+ * Record a successful enrollment with managed token `id` (uses + 1,
+ * last_used_at). Called in the enrollment's own transaction, so a refused
+ * enrollment uses up nothing; the bootstrap token has no row.
+ */
+export function recordEnrollmentUse(db: DbOrTx, id: string, now: number): void {
+  if (id === "bootstrap") return;
   db.update(enrollmentTokens)
-    .set({ uses: row.uses + 1, lastUsedAt: new Date().toISOString() })
-    .where(eq(enrollmentTokens.id, row.id))
+    .set({ uses: sql`${enrollmentTokens.uses} + 1`, lastUsedAt: new Date(now).toISOString() })
+    .where(eq(enrollmentTokens.id, id))
     .run();
-  return true;
 }

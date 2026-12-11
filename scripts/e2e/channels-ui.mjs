@@ -5,10 +5,16 @@
  * real console: add-channel forms per kind, test-delivery against the
  * sinks (proving each sender's wire format end-to-end), endpoint summaries,
  * secret masking, enable/disable with failure-counter reset, error toast
- * on unreachable endpoints, delete, and the empty state.
+ * on unreachable endpoints, delete, and the empty state. Webhook signing:
+ * a new webhook signs with HMAC (no choice offered), a legacy one offers
+ * "Switch to HMAC". A failing channel shows its reason class next to its
+ * last error, the URL field states its length limit, and the BUILT
+ * console's Channels page loads under the deployment's
+ * Content-Security-Policy (see audit-ui.mjs).
  *
  *   F0_E2E_KEY=f0k_... node scripts/e2e/channels-ui.mjs
  */
+import { createHmac, timingSafeEqual } from "node:crypto";
 import { createServer as httpCreateServer } from "node:http";
 import { createServer as netCreateServer } from "node:net";
 import { createSocket } from "node:dgram";
@@ -16,6 +22,8 @@ import {
   CONSOLE,
   SEEDED_CHANNELS,
   apiJson,
+  builtConsoleUnderCsp,
+  createKey,
   driveChannelToFailing,
   ensureSeededChannels,
   gwFetch,
@@ -24,6 +32,7 @@ import {
   makeReporter,
   requireKey,
   settle,
+  signedInContext,
   waitForRateBudget,
 } from "./lib.mjs";
 
@@ -136,6 +145,15 @@ const browser = await launchBrowser();
 const page = await loginPage(browser);
 
 const SECRET = "e2e-secret-123";
+let csp = null;
+
+/** Whether `header` is `t=<unix seconds>,v1=<hex HMAC-SHA256(secret, t + "." + body)>`. */
+function validSignature(header, secret, body) {
+  const m = /^t=(\d+),v1=([0-9a-f]{64})$/.exec(header ?? "");
+  if (!m) return false;
+  const want = createHmac("sha256", secret).update(`${m[1]}.${body}`).digest();
+  return timingSafeEqual(want, Buffer.from(m[2], "hex"));
+}
 
 /** n-th kind-specific input of the dialog (the Label input comes first). */
 const field = (d, n) => d.locator("input").nth(n + 1);
@@ -173,9 +191,23 @@ try {
     // seeded: syslog disabled, email failing against a port nothing listens on
     await syslog.locator("text=disabled").waitFor();
     await email.locator("text=failing since").waitFor();
-    await email.locator("text=last error: connect ECONNREFUSED 127.0.0.1:9").waitFor();
+    // The sender's words now lead the error ("email delivery failed: connect …").
+    await email.getByText(/last error: .*connect ECONNREFUSED 127\.0\.0\.1:9/).waitFor();
     await webhook.locator("text=never delivered").waitFor();
     await webhook.locator("text=receives: all severities · all token types · throttled").waitFor();
+  });
+
+  await check("a failing channel shows its reason class next to its last error", async () => {
+    // The class is the API's word for the failure (the email sender's
+    // refused connection reads "other"); the card shows whatever it says.
+    const seeded = (await apiJson("/api/v1/alert-channels")).find((c) =>
+      JSON.stringify(c.config).includes(SEEDED_CHANNELS.email),
+    );
+    const cls = seeded?.health.lastErrorClass;
+    if (!cls) throw new Error(`no reason class in the read: ${JSON.stringify(seeded?.health)}`);
+    const email = card(page, SEEDED_CHANNELS.email);
+    await email.getByText(cls, { exact: true }).waitFor();
+    await email.getByText(/last error: /).waitFor();
   });
 
   await check("add dialog refuses an empty label and shows the routing controls", async () => {
@@ -225,13 +257,50 @@ try {
     }
   });
 
-  await check("webhook: form, test delivery, signature header, secret masked", async () => {
+  await check("the add dialog offers no signing choice for a webhook: it is HMAC", async () => {
+    const dialog = await openAddDialog("Webhook");
+    await dialog.getByText(/x-f0-signature-256/).waitFor();
+    // Kind and minimum severity: no third select for the signing.
+    const selects = await dialog.getByRole("combobox").count();
+    if (selects !== 2) throw new Error(`${selects} selects in the webhook dialog`);
+    if ((await dialog.getByText(/legacy/i).count()) !== 0) throw new Error("the dialog mentions the legacy mode");
+    await page.keyboard.press("Escape");
+    await settle(page);
+  });
+
+  await check("the URL field states its 2048-character limit before sending, and shows the API's refusal", async () => {
+    const dialog = await openAddDialog("Webhook");
+    await dialog.locator("#channel-label").fill("e2e too long");
+    await field(dialog, 0).fill(`http://127.0.0.1:9/${"a".repeat(2048)}`);
+    await dialog.getByText(/at most 2048 characters/).waitFor();
+    let posted = false;
+    const watch = (r) => {
+      if (r.method() === "POST" && new URL(r.url()).pathname === "/api/v1/alert-channels") posted = true;
+    };
+    page.on("request", watch);
+    await dialog.getByRole("button", { name: "Add channel", exact: true }).click();
+    await page.waitForTimeout(500);
+    page.off("request", watch);
+    if (posted) throw new Error("the over-long URL was sent");
+    // What the console cannot check, the API refuses: its message shows in the dialog.
+    await field(dialog, 0).fill("not a url");
+    await dialog.getByRole("button", { name: "Add channel", exact: true }).click();
+    await dialog.getByText(/The API refused the channel: .*URL/i).waitFor();
+    await page.keyboard.press("Escape");
+    await settle(page);
+  });
+
+  await check("webhook: form, test delivery, HMAC signature header, labelled HMAC, secret masked", async () => {
     const url = `http://127.0.0.1:${http.port}/webhook`;
     await addChannel("Webhook", async (d) => {
       await field(d, 0).fill(url);
       await field(d, 1).fill(SECRET);
     });
     await card(page, url).waitFor();
+    await card(page, url).getByText("HMAC signature", { exact: true }).waitFor();
+    if ((await card(page, url).getByRole("button", { name: "Switch to HMAC" }).count()) !== 0) {
+      throw new Error("an HMAC webhook offers the switch");
+    }
     await card(page, url).getByRole("button", { name: "test" }).click();
     await page.waitForSelector("text=test alert delivered via webhook");
     const [req] = await until(
@@ -239,9 +308,10 @@ try {
       "webhook request",
     );
     if (req.method !== "POST") throw new Error(`method ${req.method}`);
-    if (req.headers["x-f0-signature"] !== SECRET) {
-      throw new Error("x-f0-signature header missing/wrong");
+    if (!validSignature(req.headers["x-f0-signature-256"], SECRET, req.body)) {
+      throw new Error(`x-f0-signature-256 missing or wrong: ${req.headers["x-f0-signature-256"]}`);
     }
+    if (req.headers["x-f0-signature"] !== undefined) throw new Error("the legacy header was sent too");
     if (!req.body.includes("test00000000")) throw new Error("payload missing test alert");
     // secret is masked server-side in the list endpoint
     const channels = await apiJson("/api/v1/alert-channels");
@@ -250,6 +320,110 @@ try {
     if (created.config.secret !== "•••") {
       throw new Error(`secret not masked: ${JSON.stringify(created.config)}`);
     }
+  });
+
+  await check("editing a webhook: a new URL needs the secret again (said at the secret field, nothing sent), the label alone does not", async () => {
+    const url = `http://127.0.0.1:${http.port}/webhook`;
+    const moved = `http://127.0.0.1:${http.port}/moved`;
+    const openEdit = async (text) => {
+      await card(page, text).getByRole("button", { name: "edit", exact: true }).click();
+      const d = page.getByRole("dialog", { name: "Edit alert channel" });
+      await d.waitFor();
+      return d;
+    };
+    // The label alone: saved, the stored secret untouched and not asked for.
+    let d = await openEdit(url);
+    if ((await field(d, 1).inputValue()) !== "") throw new Error("the secret field is not blank");
+    if ((await field(d, 1).getAttribute("placeholder")) !== "unchanged") throw new Error("the secret field is not marked unchanged");
+    await d.locator("#channel-label").fill("e2e Webhook renamed");
+    await d.getByRole("button", { name: "Save changes", exact: true }).click();
+    await page.waitForSelector("text=channel updated");
+    await settle(page);
+    await card(page, url).getByText("e2e Webhook renamed").waitFor();
+
+    // A new URL with the secret left blank: refused, and the reason is at the secret field.
+    d = await openEdit(url);
+    await field(d, 0).fill(moved);
+    await d.getByRole("button", { name: "Save changes", exact: true }).click();
+    const reason = d.getByTestId("channel-secret-required");
+    await reason.getByText("re-enter the secret when changing where the channel sends").waitFor();
+    const stored = (await apiJson("/api/v1/alert-channels")).find((c) => c.label === "e2e Webhook renamed");
+    if (stored?.config.url !== url) throw new Error(`the channel moved: ${stored?.config.url}`);
+    if (http.requests.some((r) => r.url === "/moved")) throw new Error("something was sent to the new URL");
+
+    // The secret typed again: saved, and the channel signs to the new URL with it.
+    await field(d, 1).fill(SECRET);
+    if ((await reason.count()) !== 0) throw new Error("the reason stays after the secret was typed");
+    await d.getByRole("button", { name: "Save changes", exact: true }).click();
+    await page.waitForSelector("text=channel updated");
+    await settle(page);
+    await card(page, moved).getByRole("button", { name: "test" }).click();
+    const [req] = await until(() => http.requests.filter((r) => r.url === "/moved"), "request to the new URL");
+    if (!validSignature(req.headers["x-f0-signature-256"], SECRET, req.body)) throw new Error("not signed with the re-entered secret");
+  });
+
+  await check("a viewer sees a channel's scheme, host and port and no more of its URL; an admin the whole URL", async () => {
+    const whole = `https://${SEEDED_CHANNELS.webhook}/services/T0/B0/xxx`;
+    await card(page, whole).waitFor();
+    const viewer = await createKey("viewer", `channels viewer ${Date.now().toString(36)}`);
+    const ctx = await signedInContext(browser, viewer.key);
+    try {
+      const v = await ctx.newPage();
+      v.setDefaultTimeout(10_000);
+      await v.goto(`${CONSOLE}/channels`);
+      const seeded = card(v, `https://${SEEDED_CHANNELS.webhook}/…`);
+      await seeded.waitFor();
+      const text = await v.locator("body").innerText();
+      for (const part of ["/services", "T0/B0", "/webhook", "/moved"]) {
+        if (text.includes(part)) throw new Error(`a viewer's Channels page shows ${part}`);
+      }
+      const listed = await (await ctx.request.get(`${CONSOLE}/api/v1/alert-channels`)).json();
+      const urls = listed.map((c) => c.config.url).filter((u) => typeof u === "string");
+      if (urls.length === 0) throw new Error("no channel with a URL in the viewer's list");
+      for (const u of urls) {
+        if (!/^https?:\/\/[^/]+\/…$/.test(u)) throw new Error(`a viewer's list holds ${u}`);
+      }
+      if ((await seeded.getByRole("button", { name: "edit", exact: true }).count()) !== 0) {
+        throw new Error("a viewer is offered edit");
+      }
+    } finally {
+      await ctx.close();
+      await apiJson(`/api/v1/auth/keys/${viewer.id}`, { method: "DELETE" }).catch(() => {});
+    }
+  });
+
+  await check("a legacy webhook offers Switch to HMAC and is labelled HMAC after it", async () => {
+    const url = `http://127.0.0.1:${http.port}/legacy`;
+    const { id } = await apiJson("/api/v1/alert-channels", {
+      method: "POST",
+      body: JSON.stringify({ kind: "webhook", label: "e2e legacy", config: { url, secret: SECRET, signing: "legacy" } }),
+    });
+    await page.reload();
+    const c = card(page, url);
+    await c.getByText("Legacy secret header", { exact: true }).waitFor();
+    // By keyboard: the confirmation takes focus (on cancel), and cancel gives it back.
+    const trigger = c.getByRole("button", { name: "Switch to HMAC", exact: true });
+    await trigger.focus();
+    await page.keyboard.press("Enter");
+    const group = c.getByRole("group", { name: "Confirm switch to HMAC" });
+    await group.waitFor();
+    if (!(await group.evaluate((el) => el.contains(document.activeElement)))) {
+      throw new Error("focus did not move into the confirmation");
+    }
+    await page.keyboard.press("Enter"); // the focused cancel
+    await group.waitFor({ state: "detached" });
+    if (!(await trigger.evaluate((el) => el === document.activeElement))) throw new Error("focus did not return to the trigger");
+    await trigger.click();
+    // The confirmation says what the receiver must do first, and that it is one way.
+    await c.getByText(/The receiver must already verify x-f0-signature-256/).waitFor();
+    await c.getByText(/cannot be undone from the console/).waitFor();
+    await c.getByRole("button", { name: "confirm switch to HMAC", exact: true }).click();
+    await page.waitForSelector("text=webhook now signs with HMAC");
+    await c.getByText("HMAC signature", { exact: true }).waitFor();
+    if ((await c.getByRole("button", { name: "Switch to HMAC" }).count()) !== 0) throw new Error("still offers the switch");
+    const stored = (await apiJson("/api/v1/alert-channels")).find((x) => x.id === id);
+    if (stored?.config.signing !== "hmac") throw new Error(`stored signing ${stored?.config.signing}`);
+    if (stored.config.url !== url || stored.config.secret !== "•••") throw new Error("the switch changed the url or secret");
   });
 
   await check("elasticsearch: form + test delivery to <index>/_doc with basic auth", async () => {
@@ -350,6 +524,8 @@ try {
     const flaky = card(page, `127.0.0.1:${port}/flaky`);
     await flaky.locator("text=failing since").waitFor({ timeout: 20_000 });
     await flaky.locator("text=last error:").waitFor();
+    // Nothing listens on the port: the API classes that "connection refused".
+    await flaky.getByText("connection refused", { exact: true }).waitFor();
     await flaky.locator("text=never delivered").waitFor();
 
     await flaky.getByRole("button", { name: "deliveries" }).click();
@@ -407,8 +583,22 @@ try {
     await card(page, SEEDED_CHANNELS.webhook).waitFor({ timeout: 15_000 });
     await card(page, SEEDED_CHANNELS.email).locator("text=failing since").waitFor({ timeout: 15_000 });
   });
+
+  await check("the built console under the deployment CSP: Channels, no violation", async () => {
+    const ctx = await signedInContext(browser);
+    csp = await builtConsoleUnderCsp(ctx);
+    const p = await ctx.newPage();
+    p.setDefaultTimeout(15_000);
+    await p.goto(`${csp.origin}/channels`);
+    await card(p, SEEDED_CHANNELS.webhook).getByText("HMAC signature", { exact: true }).waitFor();
+    await card(p, SEEDED_CHANNELS.email).locator("text=failing since").waitFor();
+    await p.waitForTimeout(1000);
+    await ctx.close();
+    if (csp.violations.length > 0) throw new Error(csp.violations.slice(0, 5).join(" | "));
+  });
 } finally {
   await browser.close();
+  if (csp) csp.stop();
   http.srv.close();
   udp.sock.close();
   smtp.srv.close();

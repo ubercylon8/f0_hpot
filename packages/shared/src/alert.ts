@@ -20,11 +20,32 @@ export const systemAlertCodeSchema = z.enum([
   "gateway_silent",
   "gateway_recovered",
   "gateway_dropped",
+  "agent_silent",
+  "agent_recovered",
+  "sensor_failed",
+  "agent_report_refused",
+  "agent_enroll_refused",
 ]);
 export type SystemAlertCode = z.infer<typeof systemAlertCodeSchema>;
 
 export const deliveryStatusSchema = z.enum(["pending", "sending", "sent", "dead", "cancelled", "summarized"]);
 export type DeliveryStatus = z.infer<typeof deliveryStatusSchema>;
+
+/**
+ * The longest URL an operator may give an alert channel or a website clone.
+ * It applies to create and update input only: a longer URL stored before
+ * the cap keeps reading and sending.
+ */
+export const MAX_CONFIG_URL_CHARS = 2048;
+/** An operator-given URL (channel `url`, clone `target_url`). */
+export const configUrlSchema = z.string().max(MAX_CONFIG_URL_CHARS).url();
+
+/**
+ * The `error` of the 400 that PATCH /api/v1/alert-channels/:id answers when
+ * an edit would keep a stored secret while changing where the channel sends
+ * (or how a webhook presents its secret): the secret must be entered again.
+ */
+export const CHANNEL_SECRET_REQUIRED = "secret_required";
 
 export const alertChannelFilterSchema = z
   .object({
@@ -66,14 +87,34 @@ export const alertPayloadSchema = z.object({
       subject: z.string().optional(),
     })
     .optional(),
+  /**
+   * The agent that reported the incident, when it came through the agent
+   * path. Absent for the gateway's and a console key's events, and in
+   * alerts stored before it existed.
+   */
+  agent: z.object({ id: z.string(), hostname: z.string() }).optional(),
 });
 export type AlertPayload = z.infer<typeof alertPayloadSchema>;
+
+/**
+ * What kind of failure a channel's last attempt was, in the words the API's
+ * `failureClass` chooses (apps/api/src/alerts/types.ts): `refused redirect`,
+ * `HTTP <status>`, `timeout`, `connection refused`, `TLS error` or `other`.
+ * Never the receiver's own words.
+ */
+export const channelFailureClassSchema = z.union([
+  z.enum(["refused redirect", "timeout", "connection refused", "TLS error", "other"]),
+  z.string().regex(/^HTTP [1-5]\d\d$/),
+]);
+export type ChannelFailureClass = z.infer<typeof channelFailureClassSchema>;
 
 export const channelHealthSchema = z.object({
   state: z.enum(["healthy", "failing"]),
   failingSince: z.string().nullable(),
   lastSuccessAt: z.string().nullable(),
   lastError: z.string().nullable(),
+  /** The class of the last error (channelFailureClassSchema); null when no failure is recorded. */
+  lastErrorClass: channelFailureClassSchema.nullable(),
   queued: z.number().int(),
   nextAttemptAt: z.string().nullable(),
 });

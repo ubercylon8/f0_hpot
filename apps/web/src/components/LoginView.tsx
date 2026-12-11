@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { login, setApiKey } from "../api.js";
+import { login } from "../api.js";
 import { Wordmark } from "./Wordmark.js";
 import { Button } from "./ui/button.js";
 import { Card, CardContent, CardDescription, CardHeader } from "./ui/card.js";
@@ -14,8 +14,10 @@ export function LoginView({ onSuccess }: { onSuccess: () => void }) {
     setBusy(true);
     setError(null);
     try {
+      // The API answers with an HttpOnly session cookie; the key itself is
+      // kept nowhere in the browser.
       await login(key.trim());
-      setApiKey(key.trim());
+      setKey("");
       onSuccess();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -30,7 +32,7 @@ export function LoginView({ onSuccess }: { onSuccess: () => void }) {
         <CardHeader className="gap-3 p-6">
           <Wordmark className="text-2xl" />
           <CardDescription>
-            This console requires an API key. Create one with{" "}
+            Sign in with an access key. Create one with{" "}
             <code className="font-mono text-foreground">POST /api/v1/auth/keys</code>{" "}
             or use the admin token (
             <code className="font-mono text-foreground">F0_ADMIN_TOKEN</code>).
@@ -47,13 +49,14 @@ export function LoginView({ onSuccess }: { onSuccess: () => void }) {
             <Input
               type="password"
               autoFocus
-              placeholder="API key"
+              placeholder="access key"
+              aria-label="access key"
               value={key}
               onChange={(e) => setKey(e.target.value)}
             />
             {error && <p className="text-sm text-danger">{error}</p>}
             <Button type="submit" disabled={busy || !key.trim()} className="w-full">
-              {busy ? "checking…" : "log in"}
+              {busy ? "checking…" : "sign in"}
             </Button>
           </form>
         </CardContent>

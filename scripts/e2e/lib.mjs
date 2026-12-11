@@ -2,7 +2,14 @@
  * Shared helpers for the f0_hpot e2e suites (see tokens-ui.mjs,
  * incidents-ui.mjs). Run with the demo stack up and F0_E2E_KEY set.
  */
+import { spawn } from "node:child_process";
+import { existsSync, readdirSync, statSync } from "node:fs";
+import { createServer } from "node:net";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
+import { CONSOLE_CSP } from "../../deploy/install-lib.mjs";
+import { guard, killTree } from "./stack.mjs";
 
 export const CONSOLE = process.env.F0_E2E_CONSOLE ?? "http://localhost:5173";
 export const API = process.env.F0_E2E_API ?? "http://127.0.0.1:18443";
@@ -96,14 +103,72 @@ export async function launchBrowser() {
   });
 }
 
-/** New context+page with the console key stored (logged-in console). */
-export async function loginPage(browser) {
+/**
+ * Sign-in is limited to 10 a minute per address, and every suite signs in
+ * from 127.0.0.1: one answered 429 waits out Retry-After and is tried
+ * again, at most three times. `attempt()` signs in once and returns the
+ * HTTP status of POST /auth/login and its Retry-After.
+ */
+async function signInPaced(attempt) {
+  for (let n = 0; ; n++) {
+    const { status, retryAfter } = await attempt();
+    if (status !== 429 || n >= 3) return status;
+    await sleep((Number(retryAfter) || 10) * 1000 + 250);
+  }
+}
+
+/**
+ * New context+page signed in through the console's own form with `key`.
+ * The session lives in the HttpOnly cookie the API sets; nothing is
+ * written to the page's storage.
+ */
+export async function loginPage(browser, key = KEY) {
   const ctx = await browser.newContext({ acceptDownloads: true });
   const page = await ctx.newPage();
   page.setDefaultTimeout(10_000);
   await page.goto(CONSOLE);
-  await page.evaluate((k) => localStorage.setItem("f0_api_key", k), KEY);
+  await signInThroughForm(page, key);
   return page;
+}
+
+/**
+ * Sign `page` (showing the console's sign-in form) in with `key` through
+ * the form, paced like every sign-in, and wait for the signed-in console.
+ */
+export async function signInThroughForm(page, key) {
+  await signInPaced(async () => {
+    await page.getByPlaceholder("access key").fill(key);
+    const [res] = await Promise.all([
+      page.waitForResponse((r) => new URL(r.url()).pathname === "/api/v1/auth/login"),
+      page.getByRole("button", { name: "sign in" }).click(),
+    ]);
+    return { status: res.status(), retryAfter: res.headers()["retry-after"] };
+  });
+  await page.getByRole("button", { name: "Sign out" }).waitFor();
+}
+
+/**
+ * New context holding a session for `key`, opened through the API's
+ * sign-in endpoint (the context's request client shares its cookie jar)
+ * rather than the form.
+ */
+export async function signedInContext(browser, key = KEY) {
+  const ctx = await browser.newContext({ acceptDownloads: true });
+  const status = await signInPaced(async () => {
+    const res = await ctx.request.post(`${CONSOLE}/api/v1/auth/login`, { data: { key } });
+    return { status: res.status(), retryAfter: res.headers()["retry-after"] };
+  });
+  if (status !== 204) throw new Error(`sign-in: ${status}`);
+  return ctx;
+}
+
+/** A new console access key with `role`, created with the suite key: `{ id, key }`. */
+export async function createKey(role, label) {
+  const { id, key } = await apiJson("/api/v1/auth/keys", {
+    method: "POST",
+    body: JSON.stringify({ label, role }),
+  });
+  return { id, key };
 }
 
 /** Wait for radix dialogs/sheets to finish closing before continuing. */
@@ -165,6 +230,248 @@ export async function driveChannelToFailing(channelId, ms = 40_000, call = apiJs
     }
     // Paced: every suite shares the API's per-address rate limit (see apiJson).
     await sleep(2000);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Agents, as the e2e suites play them: through the API, no binary.
+
+/** Distinguishes this process's hostnames from every earlier run's. */
+const RUN_SUFFIX = `${Date.now().toString(36)}${Math.floor(Math.random() * 1296).toString(36)}`;
+
+/**
+ * `base` with this run's suffix. An enrolled hostname is refused a second
+ * enrollment (409 hostname_enrolled) until an operator opens its
+ * re-enrollment window, so every suite names its agents with this.
+ */
+export function uniqueHostname(base) {
+  return `${base}-${RUN_SUFFIX}`;
+}
+
+/**
+ * Enroll an agent named `hostname` through the API, with the enrollment
+ * token the console itself shows (GET /agent-bootstrap). Enrollment is
+ * limited to 10 a minute per address: a 429 waits out Retry-After, at most
+ * three times. Answers `{ agentId, agentKey, reenrolled }`; `reenrolled`
+ * is true when the enrollment replaced an enrolled agent's key (200).
+ */
+export async function enrollAgent(hostname) {
+  const { enrollmentToken } = await apiJson("/api/v1/agent-bootstrap");
+  if (!enrollmentToken) throw new Error("the API has no F0_ENROLLMENT_TOKEN");
+  for (let attempt = 0; ; attempt++) {
+    const res = await fetch(`${API}/api/v1/agent/enroll`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ enrollment_token: enrollmentToken, hostname, platform: "linux/amd64", version: "1.4.2" }),
+    });
+    if (res.status === 429 && attempt < 3) {
+      await sleep((Number(res.headers.get("retry-after")) || 10) * 1000 + 250);
+      continue;
+    }
+    if (!res.ok) throw new Error(`enroll ${hostname}: ${res.status} ${await res.text()}`);
+    const body = await res.json();
+    return { agentId: body.agent_id, agentKey: body.agent_key, reenrolled: res.status === 200 };
+  }
+}
+
+/**
+ * Add a sensor of `kind` to the agent, keeping the ones it has (the API
+ * replaces the whole set), and answer the token id the API provisioned for
+ * it. Saving the set resets every sensor's reported state to unknown.
+ */
+export async function assignSensor(agentId, kind) {
+  const find = async () => {
+    const agent = (await apiJson("/api/v1/agents")).find((a) => a.id === agentId);
+    if (!agent) throw new Error(`agent ${agentId} not listed`);
+    return agent;
+  };
+  const before = (await find()).sensors;
+  const kept = new Set(before.map((s) => s.config.token_id));
+  await apiJson(`/api/v1/agents/${agentId}/sensors`, {
+    method: "PUT",
+    body: JSON.stringify({
+      sensors: [
+        ...before.map((s) => ({ kind: s.kind, enabled: s.enabled, config: s.config })),
+        { kind, enabled: true, config: {} },
+      ],
+    }),
+  });
+  const added = (await find()).sensors.find((s) => s.kind === kind && !kept.has(s.config.token_id));
+  if (!added) throw new Error(`no ${kind} sensor after saving`);
+  return added.config.token_id;
+}
+
+/** Headers an agent authenticates with (its key, with its id). */
+function agentHeaders(agent) {
+  return {
+    "content-type": "application/json",
+    authorization: `Bearer ${agent.agentKey}`,
+    "x-agent-id": agent.agentId,
+  };
+}
+
+/**
+ * Report an incident as `agent` (`{ agentId, agentKey }`) against a token
+ * assigned to it, the way the Go agent does; answers the incident id.
+ */
+export async function agentReport(agent, tokenId, detail, severity = "high") {
+  const res = await fetch(`${API}/api/v1/incidents`, {
+    method: "POST",
+    headers: agentHeaders(agent),
+    body: JSON.stringify({
+      tokenId,
+      severity,
+      event: { kind: "agent", timestamp: new Date().toISOString(), sourceIp: "203.0.113.200", detail },
+    }),
+  });
+  if (!res.ok) throw new Error(`agent report: ${res.status} ${await res.text()}`);
+  return (await res.json()).id;
+}
+
+/**
+ * A heartbeat from `agent`. `sensors`, when given, is the state report:
+ * `[{ id, kind, state: "running" | "failed", error?, panics }]`, ids as
+ * the heartbeat's answer names them. Answers the API's reply (its
+ * `sensors` list carries each sensor's id and kind).
+ */
+export async function agentHeartbeat(agent, sensors) {
+  const res = await fetch(`${API}/api/v1/agent/heartbeat`, {
+    method: "POST",
+    headers: agentHeaders(agent),
+    body: JSON.stringify({ agent_id: agent.agentId, ...(sensors ? { sensors } : {}) }),
+  });
+  if (!res.ok) throw new Error(`heartbeat: ${res.status} ${await res.text()}`);
+  return res.json();
+}
+
+// ---------------------------------------------------------------------------
+// The built console under the deployment's Content-Security-Policy.
+
+function freeLoopbackPort() {
+  return new Promise((resolve, reject) => {
+    const srv = createServer();
+    srv.once("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const { port } = srv.address();
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+/** The first file under `dirs` modified after `mtimeMs`, or null. */
+function newerThan(mtimeMs, dirs) {
+  for (const dir of dirs) {
+    for (const name of readdirSync(dir, { recursive: true })) {
+      const file = path.join(dir, String(name));
+      const st = statSync(file);
+      if (st.isFile() && st.mtimeMs > mtimeMs) return file;
+    }
+  }
+  return null;
+}
+
+/**
+ * Serve the BUILT console (`vite preview` of apps/web/dist on a free
+ * loopback port, same host as CONSOLE so a session cookie goes along) with
+ * the deployment's Content-Security-Policy (CONSOLE_CSP, exactly) on every
+ * document `ctx` loads from it, and collect every violation its pages
+ * report. Answers `{ origin, violations, stop }`; call `stop()` when done.
+ *
+ * Violations are seen on two channels: the page's `securitypolicyviolation`
+ * events and the browser console's CSP messages. Before it answers, it
+ * proves it can see each: a control page under the same policy loads an
+ * off-origin image and runs an inline script, and an `img-src` and a
+ * `script-src` event, and at least one console message, must all be
+ * recorded. The control's violations are then dropped, so `violations`
+ * holds only what the caller's own pages report, and an empty list means
+ * something. `ctx` must not be used for other pages before this returns.
+ * Throws when there is no build, it is older than the console's sources,
+ * or a control is not seen.
+ *
+ * The preview server is killed by `stop()`, and on any exit of this
+ * process, also one that skips the caller's `finally` (stack.mjs `guard`).
+ */
+export async function builtConsoleUnderCsp(ctx) {
+  const web = fileURLToPath(new URL("../../apps/web/", import.meta.url));
+  const built = path.join(web, "dist/index.html");
+  if (!existsSync(built)) throw new Error("no apps/web/dist: run pnpm --filter @f0/deception-web build");
+  const stale = newerThan(statSync(built).mtimeMs, [
+    path.join(web, "src"),
+    fileURLToPath(new URL("../../packages/shared/dist/", import.meta.url)),
+  ]);
+  if (stale) throw new Error(`the build is older than ${stale}: run pnpm --filter @f0/deception-web build`);
+  const port = await freeLoopbackPort();
+  const host = new URL(CONSOLE).hostname;
+  const preview = spawn(
+    process.execPath,
+    [path.join(web, "node_modules/vite/bin/vite.js"), "preview", "--host", host, "--port", String(port), "--strictPort"],
+    { cwd: web, env: { ...process.env, F0_API_PORT: new URL(API).port }, stdio: "ignore", detached: true },
+  );
+  guard(preview, { group: true });
+  const stop = () => killTree(preview);
+  try {
+    const origin = `${new URL(CONSOLE).protocol}//${new URL(CONSOLE).hostname}:${port}`;
+    const deadline = Date.now() + 30_000;
+    for (;;) {
+      const ok = await fetch(`${origin}/`).then((r) => r.ok, () => false);
+      if (ok) break;
+      if (Date.now() > deadline) throw new Error(`vite preview never answered on ${origin}`);
+      await sleep(300);
+    }
+    const violations = [];
+    await ctx.exposeFunction("__cspViolation", (v) => violations.push(v));
+    await ctx.addInitScript(() => {
+      document.addEventListener("securitypolicyviolation", (e) =>
+        window.__cspViolation(`${e.violatedDirective} ${e.blockedURI} ${e.sourceFile}:${e.lineNumber}`),
+      );
+    });
+    // Only the document: a routed API request would lose Sec-Fetch-Site
+    // and be refused as cross-site.
+    await ctx.route(`${origin}/**`, async (route) => {
+      if (route.request().resourceType() !== "document") return route.continue();
+      const res = await route.fetch();
+      await route.fulfill({ response: res, headers: { ...res.headers(), "content-security-policy": CONSOLE_CSP } });
+    });
+    ctx.on("page", (p) =>
+      p.on("console", (m) => {
+        if (/Content.Security.Policy|Refused to/i.test(m.text())) violations.push(`console: ${m.text()}`);
+      }),
+    );
+    // The controls: two things the policy must refuse, an off-origin image
+    // (img-src 'self') and an inline script (script-src 'self').
+    const control = await ctx.newPage();
+    try {
+      await control.goto(`${origin}/`);
+      await control.evaluate(() => {
+        const img = document.createElement("img");
+        img.src = "https://example.com/csp-control.png";
+        document.body.append(img);
+        const script = document.createElement("script");
+        script.textContent = "window.__cspControlRan = true;";
+        document.body.append(script);
+      });
+      // Event entries start with the directive; console entries with "console:".
+      const channels = ["img-src", "script-src", "console:"];
+      const seen = (prefix) => violations.some((v) => v.startsWith(prefix));
+      const until = Date.now() + 10_000;
+      while (!channels.every(seen) && Date.now() < until) await sleep(100);
+      for (const prefix of channels) {
+        if (!seen(prefix)) {
+          throw new Error(`the CSP control saw nothing on "${prefix}": the check cannot see such a violation`);
+        }
+      }
+      if (await control.evaluate(() => window.__cspControlRan === true)) {
+        throw new Error("the CSP control's inline script ran: the policy was not applied");
+      }
+    } finally {
+      await control.close();
+    }
+    await sleep(300); // late reports from the closed control page
+    violations.length = 0;
+    return { origin, violations, stop };
+  } catch (err) {
+    stop();
+    throw err;
   }
 }
 

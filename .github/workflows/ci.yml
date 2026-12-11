@@ -43,6 +43,12 @@ jobs:
       - name: Test
         run: pnpm test
 
+      - name: Installer tests
+        run: node --test 'deploy/*.test.mjs'
+
+      - name: E2E helper tests
+        run: node --test 'scripts/e2e/*.test.mjs'
+
   agent:
     name: Go agent — vet, test, build
     runs-on: ubuntu-latest
@@ -72,6 +78,13 @@ jobs:
 
       - name: Test
         run: go test ./...
+
+      - name: Fuzz the sensor parsers (10 s per target)
+        working-directory: agent
+        run: |
+          for target in FuzzNTLMParse FuzzSMBFraming FuzzSMB1Conn FuzzSMB2Conn FuzzRDPConn; do
+            go test ./internal/sensors -run '^$' -fuzz "^${target}\$" -fuzztime 10s
+          done
 
       - name: Cross-compile (all platforms)
         run: make release

@@ -1,6 +1,12 @@
 BINARY := f0-deception-agent
 VERSION ?= $(shell git describe --tags --always 2>/dev/null || echo dev)
+# Base64 of the raw 32-byte Ed25519 public key that verifies update manifests.
+# Without it the agent never applies an update.
+UPDATE_PUBKEY ?=
 LDFLAGS := -s -w -X main.version=$(VERSION)
+ifneq ($(UPDATE_PUBKEY),)
+LDFLAGS += -X github.com/f0rt1ka/f0-deception-agent/internal/update.UpdatePublicKey=$(UPDATE_PUBKEY)
+endif
 OUT := bin
 
 PLATFORMS := \
@@ -31,7 +37,7 @@ release:
 	done
 	@ls -la $(OUT)
 	@if [ -n "$(RELEASE_PRIVKEY)" ]; then \
-		./sign_release.sh $(RELEASE_PRIVKEY) $(OUT)/f0-deception-agent-*; \
+		RELEASE_VERSION="$(VERSION)" ./sign_release.sh $(RELEASE_PRIVKEY) $(OUT)/f0-deception-agent-*; \
 	fi
 
 clean:

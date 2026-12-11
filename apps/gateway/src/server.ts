@@ -1,7 +1,7 @@
 import { startHttpServer } from "./http.js";
-import { startDnsServer, extractTokenHints } from "./dns.js";
+import { startDnsServer } from "./dns.js";
 import { startSmtpServer } from "./smtp.js";
-import { extractTokenHints as extractHostHints } from "./http.js";
+import { tokenIdCandidates } from "./candidates.js";
 import { artifactResponder } from "./artifacts.js";
 import { parseTrustedProxies } from "./client-ip.js";
 import { matchEventToType } from "@f0/deception-tokens-core";
@@ -12,9 +12,18 @@ import {
   parseQueueMax,
   type ForwardEntry,
 } from "./forward-queue.js";
+import { runShutdown } from "./shutdown.js";
 import { startBeacon } from "./status-beacon.js";
+import { startupRefusal } from "./startup.js";
 import { createRequire } from "node:module";
 import type { GatewayStatusReport } from "@f0/deception-shared";
+
+// Before anything listens: a placeholder secret is refused, as the API refuses it.
+const refusal = startupRefusal(process.env);
+if (refusal) {
+  console.error(refusal);
+  process.exit(1);
+}
 
 const baseDomains = (process.env.F0_TOKEN_DOMAINS ?? "tokens.example.com")
   .split(",")
@@ -53,13 +62,14 @@ const statusBeacon = startBeacon({
 // On SIGTERM/SIGINT spend up to 5 s delivering what is queued (spec §4.7).
 // `once`: a second signal takes the default action and exits at once.
 async function shutdown(signal: string): Promise<void> {
-  await forwardQueue.flush(5_000);
-  const { queued } = forwardQueue.stats();
-  if (queued > 0) {
-    console.error(`gateway ${signal}: exiting with ${queued} incident forward(s) undelivered`);
-  }
-  statusBeacon.stop();
-  forwardQueue.stop();
+  await runShutdown(signal, {
+    listeners: { http: httpServer, dns: dnsSocket, smtp: smtpServer },
+    queue: forwardQueue,
+    stopBeacon: () => statusBeacon.stop(),
+    closeMs: 3_000,
+    flushMs: 5_000,
+    log: (m) => console.error(m),
+  });
   process.exit(0);
 }
 process.once("SIGTERM", () => void shutdown("SIGTERM"));
@@ -161,26 +171,12 @@ async function postStatus(report: GatewayStatusReport): Promise<number> {
 }
 
 function onEvent(event: Parameters<typeof matchEventToType>[0]): void {
-  // The token id can sit at any label depth under the base domain, or in
-  // the first path segment for apex-hosted artifacts (docs embed
-  // https://base.domain/<tokenId>/pixel.gif). Forward every plausible
-  // candidate; the API confirms against each token's actual type rules.
-  const candidates = new Set<string>();
-  if (event.kind === "dns") {
-    for (const c of extractTokenHints(event.dns?.queryName ?? "", baseDomains)) candidates.add(c);
-  } else if (event.kind === "http" && event.http) {
-    for (const c of extractHostHints(event.http.host, baseDomains)) candidates.add(c);
-    // Apex-hosted artifact: /<tokenId>/...
-    const firstSegment = event.http.path.split("?")[0]!.split("/").filter(Boolean)[0];
-    if (firstSegment && isOnBaseDomain(event.http.host)) candidates.add(firstSegment);
-  } else if (event.kind === "smtp") {
-    candidates.add(event.smtp?.to.split("@")[0] ?? "");
-  }
-  candidates.delete("");
+  // Every candidate has the shape of a token id (candidates.ts); the API
+  // confirms each against the token's own type rules.
   // One id per event, shared by its candidates: the API dedupes on
   // (tokenId, eventId), so a retried post never makes a second incident.
   let eventId: string | undefined;
-  for (const tokenId of candidates) {
+  for (const tokenId of tokenIdCandidates(event, baseDomains)) {
     const def = matchEventToType(event, tokenId);
     if (!def) continue;
     const match = def.matchTrigger(event, tokenId);
@@ -191,14 +187,10 @@ function onEvent(event: Parameters<typeof matchEventToType>[0]): void {
   }
 }
 
-function isOnBaseDomain(host: string): boolean {
-  return baseDomains.includes(host);
-}
-
 const httpPort = Number(process.env.F0_HTTP_PORT ?? 8080);
 const dnsPort = Number(process.env.F0_DNS_PORT ?? 5353);
 
-startHttpServer({
+const httpServer = startHttpServer({
   port: httpPort,
   baseDomains,
   trustedProxies,
@@ -206,7 +198,7 @@ startHttpServer({
   respond: artifactResponder({ gatewayOrigin, apiBaseUrl, apiInternalSecret, trustedProxies }),
 }).listen(httpPort, () => console.log(`gateway HTTP listening on :${httpPort}`));
 
-startDnsServer({
+const dnsSocket = startDnsServer({
   port: dnsPort,
   host: gatewayIp,
   baseDomains,
@@ -215,7 +207,7 @@ startDnsServer({
 console.log(`gateway DNS listening on udp/:${dnsPort}`);
 
 const smtpPort = Number(process.env.F0_SMTP_PORT ?? 2525);
-startSmtpServer({
+const smtpServer = startSmtpServer({
   port: smtpPort,
   mailDomains: (process.env.F0_MAIL_DOMAINS ?? baseDomains.join(","))
     .split(",")

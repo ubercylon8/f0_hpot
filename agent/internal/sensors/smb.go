@@ -56,7 +56,11 @@ func handleSMBConn(conn net.Conn, tokenID string, id Identity, report Reporter) 
 		return
 	}
 
-	isSMB2 := len(buf) >= 36 && binary.LittleEndian.Uint16(buf[4:6]) == 0x24
+	// The protocol id tells the versions apart. This used to test bytes 4-6
+	// for 36, the NEGOTIATE body's StructureSize; there an SMB2 header has
+	// its own StructureSize, 64, so every SMB2 client was taken for SMB1
+	// and dropped without a reply.
+	isSMB2 := string(buf[0:4]) == "\xfeSMB"
 	if isSMB2 {
 		detail["protocol"] = "SMB2"
 	} else {
@@ -112,15 +116,10 @@ func smbSessionLoop(t *smbTransport, tokenID string, id Identity, report Reporte
 		if command != 0x01 { // SMB2 SESSION_SETUP only
 			return
 		}
-		if len(buf) < 88 {
+		secBlob, ok := smb2SecurityBuffer(buf)
+		if !ok {
 			return
 		}
-		blobOff := int(binary.LittleEndian.Uint16(buf[78:80]))
-		blobLen := int(binary.LittleEndian.Uint16(buf[80:82]))
-		if blobOff <= 0 || blobOff+blobLen > len(buf) {
-			return
-		}
-		secBlob := buf[blobOff : blobOff+blobLen]
 
 		switch {
 		case IsNegotiate(secBlob):
@@ -166,6 +165,31 @@ func smbSessionLoop(t *smbTransport, tokenID string, id Identity, report Reporte
 			return
 		}
 	}
+}
+
+// Where an SMB2 SESSION_SETUP request (MS-SMB2 2.2.5) keeps its security
+// buffer: after the 64-byte header come StructureSize (2), Flags (1),
+// SecurityMode (1), Capabilities (4) and Channel (4), then the buffer's
+// offset and length, two bytes each. The offset counts from the start of
+// the header.
+const (
+	smb2SecBufOffsetAt = 76
+	smb2SecBufLengthAt = 78
+)
+
+// smb2SecurityBuffer returns the security buffer of an SMB2 SESSION_SETUP
+// request. ok is false when the message is too short to hold the fields,
+// or the range they give starts inside the header or leaves the message.
+func smb2SecurityBuffer(msg []byte) (blob []byte, ok bool) {
+	if len(msg) < smb2SecBufLengthAt+2 {
+		return nil, false
+	}
+	off := int(binary.LittleEndian.Uint16(msg[smb2SecBufOffsetAt:]))
+	n := int(binary.LittleEndian.Uint16(msg[smb2SecBufLengthAt:]))
+	if off < 64 || off+n > len(msg) {
+		return nil, false
+	}
+	return msg[off : off+n], true
 }
 
 // readNetBIOSMessage reads one NetBIOS-framed SMB message.

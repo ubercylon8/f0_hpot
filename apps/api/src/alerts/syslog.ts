@@ -1,6 +1,6 @@
 import dgram from "node:dgram";
-import { oneLine, rendering, summaryLine } from "./render.js";
-import type { AlertPayload, AlertSender } from "./types.js";
+import { oneLine, reportedByLine, reportingAgent, rendering, summaryLine } from "./render.js";
+import { SendError, type AlertPayload, type AlertSender } from "./types.js";
 
 const FACILITY_USER = 1; // RFC5424 facility 1 = user-level
 const SEVERITY_MAP: Record<string, number> = {
@@ -21,38 +21,54 @@ function sdValue(v: unknown): string {
 export const syslogSender: AlertSender = {
   async send(config, alert) {
     const host = config["host"];
-    if (typeof host !== "string") throw new Error("syslog config requires host");
+    if (typeof host !== "string") throw new SendError("syslog config requires host");
     const port = typeof config["port"] === "number" ? config["port"] : 514;
     const appName = typeof config["app_name"] === "string" ? config["app_name"] : "f0_deception";
 
     const pri = FACILITY_USER * 8 + (SEVERITY_MAP[alert.severity] ?? 4);
     const msgId = "canary";
     const message = rendering(() => {
-      const sd = `[f0_deception@61836 token_id="${alert.tokenId}" token_type="${alert.tokenType}" source_ip="${sdValue(alert.event.sourceIp ?? "-")}"]`;
+      const reporter = reportingAgent(alert);
+      const agent = reporter
+        ? ` agent_id="${sdValue(reporter.id)}" agent_hostname="${sdValue(reporter.hostname)}"`
+        : "";
+      const sd = `[f0_deception@61836 token_id="${alert.tokenId}" token_type="${alert.tokenType}" source_ip="${sdValue(alert.event.sourceIp ?? "-")}"${agent}]`;
+      const reportedBy = reportedByLine(alert);
       return (
         `<${pri}>1 ${new Date().toISOString()} ${appName} - ${msgId} ${sd} ` +
         (summaryLine(alert) ??
-          `Canarytoken ${alert.tokenType} (${alert.tokenId}) triggered from ${oneLine(alert.event.sourceIp)}`)
+          `Canarytoken ${alert.tokenType} (${alert.tokenId}) triggered from ${oneLine(alert.event.sourceIp)}` +
+            (reportedBy ? `; ${reportedBy}` : ""))
       );
     });
 
-    await new Promise<void>((resolve, reject) => {
-      const sock = dgram.createSocket("udp4");
-      const buf = Buffer.from(message, "utf8");
-      sock.send(buf, port, host, (err) => {
-        sock.close();
-        if (err) reject(err);
-        else resolve();
-      });
-      // UDP is fire-and-forget: settle after 2 s so the send never holds the channel's queue.
-      setTimeout(() => {
-        try {
-          sock.close();
-        } catch {
-          /* already closed */
-        }
-        resolve();
-      }, 2000).unref();
-    });
+    try {
+      await sendDatagram(message, host, port);
+    } catch (err) {
+      // dgram's text names the host and port; the syslog config has no URL.
+      throw new SendError(`syslog send failed: ${err instanceof Error ? err.message : String(err)}`, undefined, err);
+    }
   },
 };
+
+/** One UDP datagram; settles after 2 s at most. */
+function sendDatagram(message: string, host: string, port: number): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const sock = dgram.createSocket("udp4");
+    const buf = Buffer.from(message, "utf8");
+    sock.send(buf, port, host, (err) => {
+      sock.close();
+      if (err) reject(err);
+      else resolve();
+    });
+    // UDP is fire-and-forget: settle after 2 s so the send never holds the channel's queue.
+    setTimeout(() => {
+      try {
+        sock.close();
+      } catch {
+        /* already closed */
+      }
+      resolve();
+    }, 2000).unref();
+  });
+}

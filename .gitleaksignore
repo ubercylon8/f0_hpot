@@ -1,8 +1,8 @@
 # False positives of gitleaks' generic-api-key rule. Each line is one finding:
 # <commit>:<file>:<rule>:<line>. Nothing else is ignored.
 #
-# Both values are placeholder token ids. A token id is a public identifier (it
-# appears in URLs and DNS names), not a credential.
+# The first two groups are placeholder token ids. A token id is a public
+# identifier (it appears in URLs and DNS names), not a credential.
 
 # "abc234def567" — test fixture
 ea3f3eda990800e62e5c1218cf2209dbf6e8d27d:apps/api/src/alerts/render.test.ts:generic-api-key:16
@@ -12,7 +12,18 @@ ea3f3eda990800e62e5c1218cf2209dbf6e8d27d:apps/api/src/alerts/render.test.ts:gene
 ea3f3eda990800e62e5c1218cf2209dbf6e8d27d:apps/api/src/alerts/render.test.ts:generic-api-key:171
 8317b45a35a1b984118f9c3ebb4c355a16fb0f6e:apps/api/src/alerts/render.test.ts:generic-api-key:244
 8317b45a35a1b984118f9c3ebb4c355a16fb0f6e:packages/shared/src/index.test.ts:generic-api-key:39
+dce37b23b8ac96577ac8eade33dd7d802d67e6e2:apps/api/src/alerts/render.test.ts:generic-api-key:244
+dce37b23b8ac96577ac8eade33dd7d802d67e6e2:apps/api/src/alerts/render.test.ts:generic-api-key:254
+dce37b23b8ac96577ac8eade33dd7d802d67e6e2:apps/api/src/alerts/render.test.ts:generic-api-key:259
+ebfe4f95afe5e27520b967f1814386b0b21bac49:apps/api/src/vault.test.ts:generic-api-key:249
+ed590e94a5c6c6796dcf9502294f9f6a01e26c21:apps/api/src/alerts/render.test.ts:generic-api-key:330
 
 # "q7m3x9kd2wpa" — payload example in the alerting guide
 178b93a103040cdd232f32e4126210c0e292b36d:docs/ALERTING.md:generic-api-key:265
 178b93a103040cdd232f32e4126210c0e292b36d:docs/ALERTING.md:generic-api-key:279
+
+# Not values at all: the public alphabet token ids are drawn from, and the
+# names of configuration variables listed in tests.
+bc947435e67bafb1defba946eae3717afa221962:packages/shared/src/token.ts:generic-api-key:37
+9688f9faa4885fbd22b25d88eefba061f5d22b4f:apps/api/src/retention.test.ts:generic-api-key:42
+3ed85620609e82c7c3c0884ec4d71d2cc6fb488d:deploy/install-lib.test.mjs:generic-api-key:136

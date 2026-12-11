@@ -1,0 +1,454 @@
+// Copyright 2026 The f0_hpot Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package sensors
+
+import (
+	"encoding/binary"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io"
+	"log"
+	"os"
+	"path/filepath"
+	"runtime/debug"
+	"strings"
+	"testing"
+	"time"
+)
+
+// Fuzz targets over the parsers that read attacker bytes. Each target calls
+// the parser or handler directly, not through guardConn, so a panic reaches
+// the fuzzer. Reporters discard what they are given: a target fails only by
+// panicking or by not returning.
+//
+// CI runs every target for 10 seconds (.github/workflows/ci.yml);
+// TestEveryFuzzTargetRunsInCI keeps that list in step with this file.
+
+// fuzzInputDeadline is how long one input may take before the target
+// counts it as a handler that does not return.
+const fuzzInputDeadline = 5 * time.Second
+
+// discardTriggers is the reporter every target uses.
+func discardTriggers(Trigger) {}
+
+// quietLog silences the package's log output for the target's lifetime:
+// the handlers log every connection, which would bury the fuzzer's own
+// output and slow it down.
+func quietLog(f *testing.F) {
+	prev := log.Writer()
+	log.SetOutput(io.Discard)
+	f.Cleanup(func() { log.SetOutput(prev) })
+}
+
+// runToCompletion runs fn and fails the input if fn panics or does not
+// return within fuzzInputDeadline. The panic is re-raised as a failure
+// carrying the handler's own stack.
+func runToCompletion(t *testing.T, fn func()) {
+	t.Helper()
+	type outcome struct {
+		panicked bool
+		value    interface{}
+		stack    []byte
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		defer func() {
+			if v := recover(); v != nil {
+				done <- outcome{panicked: true, value: v, stack: debug.Stack()}
+				return
+			}
+			done <- outcome{}
+		}()
+		fn()
+	}()
+	select {
+	case o := <-done:
+		if o.panicked {
+			t.Fatalf("panic: %v\n%s", o.value, o.stack)
+		}
+	case <-time.After(fuzzInputDeadline):
+		t.Fatalf("handler did not return within %s", fuzzInputDeadline)
+	}
+}
+
+// derTLV renders one DER element, with a long-form length when needed.
+func derTLV(tag byte, content []byte) []byte {
+	n := len(content)
+	var out []byte
+	switch {
+	case n < 0x80:
+		out = []byte{tag, byte(n)}
+	case n <= 0xff:
+		out = []byte{tag, 0x81, byte(n)}
+	default:
+		out = []byte{tag, 0x82, byte(n >> 8), byte(n)}
+	}
+	return append(out, content...)
+}
+
+// spnegoNegTokenInit wraps an NTLM token in a GSS-API SPNEGO NegTokenInit
+// (RFC 4178) offering NTLMSSP, as SMB and CredSSP clients send it.
+func spnegoNegTokenInit(tok []byte) []byte {
+	spnegoOID := []byte{0x06, 0x06, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x02}
+	ntlmOID := []byte{0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x02, 0x0a}
+	mechTypes := derTLV(0xa0, derTLV(0x30, ntlmOID))
+	mechToken := derTLV(0xa2, derTLV(0x04, tok))
+	init := derTLV(0xa0, derTLV(0x30, append(mechTypes, mechToken...)))
+	return derTLV(0x60, append(spnegoOID, init...))
+}
+
+// spnegoNegTokenResp wraps an NTLM token in a SPNEGO NegTokenResp, the
+// shape a client's AUTHENTICATE arrives in.
+func spnegoNegTokenResp(tok []byte) []byte {
+	return derTLV(0xa1, derTLV(0x30, derTLV(0xa2, derTLV(0x04, tok))))
+}
+
+// ntlmAuthenticateMessage is an NTLM AUTHENTICATE (MS-NLMP 2.2.1.3): a
+// 64-byte fixed part of length/offset fields, then the payloads. Names are
+// UTF-16LE. The responses are plainly fake filler, not real hashes.
+func ntlmAuthenticateMessage(domain, user, host string, lm, nt []byte) []byte {
+	const fixed = 64
+	payloads := [][]byte{lm, nt, utf16Encode(domain), utf16Encode(user), utf16Encode(host)}
+	msg := append([]byte(nil), ntlmMagic...)
+	msg = binary.LittleEndian.AppendUint32(msg, ntlmTypeAuthenticate)
+	off := fixed
+	for _, p := range payloads {
+		msg = binary.LittleEndian.AppendUint16(msg, uint16(len(p)))
+		msg = binary.LittleEndian.AppendUint16(msg, uint16(len(p)))
+		msg = binary.LittleEndian.AppendUint32(msg, uint32(off))
+		off += len(p)
+	}
+	msg = append(msg, make([]byte, 8)...) // EncryptedRandomSessionKey: empty
+	msg = binary.LittleEndian.AppendUint32(msg, ntlmNegotiateUnicode|ntlmNegotiateNTLM)
+	for _, p := range payloads {
+		msg = append(msg, p...)
+	}
+	return msg
+}
+
+// ntlmv2Authenticate is an AUTHENTICATE carrying an NTLMv2-sized response.
+func ntlmv2Authenticate() []byte {
+	return ntlmAuthenticateMessage("CORP", "alice", "WS01",
+		make([]byte, 24), []byte(strings.Repeat("v2-response-filler-", 3)))
+}
+
+// ntlmv1Authenticate is an AUTHENTICATE with 24-byte responses, which
+// HashcatLine renders in the NTLMv1 layout.
+func ntlmv1Authenticate() []byte {
+	return ntlmAuthenticateMessage("CORP", "bob", "WS02",
+		[]byte(strings.Repeat("l", 24)), []byte(strings.Repeat("n", 24)))
+}
+
+// smb1Header is a 32-byte SMB1 header (MS-CIFS 2.2.3.1) for a request.
+func smb1Header(command byte, flags2 uint16) []byte {
+	h := make([]byte, 32)
+	copy(h[0:4], "\xffSMB")
+	h[4] = command
+	h[9] = 0x18 // Flags: CASE_INSENSITIVE | CANONICALIZED_PATHS
+	binary.LittleEndian.PutUint16(h[10:12], flags2)
+	binary.LittleEndian.PutUint16(h[26:28], 0xfeff) // PIDLow
+	binary.LittleEndian.PutUint16(h[30:32], 1)      // MID
+	return h
+}
+
+const (
+	smb1Flags2Unicode     = 0x8000
+	smb1Flags2Status32    = 0x4000
+	smb1Flags2ExtSecurity = 0x0800
+	smb1Flags2LongNames   = 0x0001
+)
+
+// smb1NegotiateRequest offers the dialect list TestSelectDialect uses.
+func smb1NegotiateRequest(flags2 uint16) []byte {
+	var dialects []byte
+	for _, d := range []string{
+		"PC NETWORK PROGRAM 1.0", "LANMAN1.0", "Windows for Workgroups 3.1a",
+		"LM1.2X002", "LANMAN2.1", "NT LM 0.12",
+	} {
+		dialects = append(dialects, 0x02)
+		dialects = append(dialects, d...)
+		dialects = append(dialects, 0)
+	}
+	msg := append(smb1Header(smb1CmdNegotiate, flags2), 0) // WordCount 0
+	msg = binary.LittleEndian.AppendUint16(msg, uint16(len(dialects)))
+	return append(msg, dialects...)
+}
+
+// smb1SessionSetupExtended is a Session Setup AndX request with extended
+// security (WordCount 12: the MS-SMB extended-security form of the MS-CIFS
+// SMB_COM_SESSION_SETUP_ANDX request).
+func smb1SessionSetupExtended(secBlob []byte) []byte {
+	msg := smb1Header(smb1CmdSessionSetup,
+		smb1Flags2Unicode|smb1Flags2Status32|smb1Flags2ExtSecurity|smb1Flags2LongNames)
+	msg = append(msg, 12)                               // WordCount
+	msg = append(msg, 0xff, 0x00, 0x00, 0x00)           // AndX: none
+	msg = binary.LittleEndian.AppendUint16(msg, 0xffff) // MaxBufferSize
+	msg = binary.LittleEndian.AppendUint16(msg, 2)      // MaxMpxCount
+	msg = binary.LittleEndian.AppendUint16(msg, 1)      // VcNumber
+	msg = binary.LittleEndian.AppendUint32(msg, 0)      // SessionKey
+	msg = binary.LittleEndian.AppendUint16(msg, uint16(len(secBlob)))
+	msg = binary.LittleEndian.AppendUint32(msg, 0)          // Reserved
+	msg = binary.LittleEndian.AppendUint32(msg, 0x800000d4) // Capabilities
+	msg = binary.LittleEndian.AppendUint16(msg, uint16(len(secBlob)))
+	return append(msg, secBlob...)
+}
+
+// smb1SessionSetupLegacy is a Session Setup AndX request without extended
+// security (WordCount 13, the MS-CIFS NT LM 0.12 form): ANSI and Unicode password
+// fields, then account, domain and native strings, all ASCII here.
+func smb1SessionSetupLegacy() []byte {
+	ansiPwd := []byte(strings.Repeat("a", 24))
+	uniPwd := []byte(strings.Repeat("u", 24))
+	data := append(append([]byte(nil), ansiPwd...), uniPwd...)
+	for _, s := range []string{"alice", "WORKGROUP", "Unix", "Samba"} {
+		data = append(data, s...)
+		data = append(data, 0)
+	}
+	msg := smb1Header(smb1CmdSessionSetup, smb1Flags2LongNames)
+	msg = append(msg, 13)                               // WordCount
+	msg = append(msg, 0xff, 0x00, 0x00, 0x00)           // AndX: none
+	msg = binary.LittleEndian.AppendUint16(msg, 0xffff) // MaxBufferSize
+	msg = binary.LittleEndian.AppendUint16(msg, 2)      // MaxMpxCount
+	msg = binary.LittleEndian.AppendUint16(msg, 1)      // VcNumber
+	msg = binary.LittleEndian.AppendUint32(msg, 0)      // SessionKey
+	msg = binary.LittleEndian.AppendUint16(msg, uint16(len(ansiPwd)))
+	msg = binary.LittleEndian.AppendUint16(msg, uint16(len(uniPwd)))
+	msg = binary.LittleEndian.AppendUint32(msg, 0)          // Reserved
+	msg = binary.LittleEndian.AppendUint32(msg, 0x000000d4) // Capabilities
+	msg = binary.LittleEndian.AppendUint16(msg, uint16(len(data)))
+	return append(msg, data...)
+}
+
+// rdpConnectionRequestNoCookie is an X.224 Connection Request with a
+// negotiation request and no routing cookie.
+func rdpConnectionRequestNoCookie(protocol byte) []byte {
+	x224 := []byte{0xe0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}
+	x224 = append(x224, 0x01, 0x00, 0x08, protocol, 0x00, 0x00, 0x00, 0x00)
+	return rdpTPKT(uint16(4+len(x224)), x224)
+}
+
+func concat(parts ...[]byte) []byte {
+	var out []byte
+	for _, p := range parts {
+		out = append(out, p...)
+	}
+	return out
+}
+
+func FuzzNTLMParse(f *testing.F) {
+	f.Add(ntlmNegotiateMessage())
+	f.Add(ntlmv2Authenticate())
+	f.Add(ntlmv1Authenticate())
+	f.Add(spnegoNegTokenInit(ntlmNegotiateMessage()))
+	f.Add(spnegoNegTokenResp(ntlmv2Authenticate()))
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		runToCompletion(t, func() {
+			IsNegotiate(data)
+			IsAuthenticate(data)
+			msg := findNTLMBlob(data)
+			if msg == nil {
+				return
+			}
+			if auth, err := ParseAuthenticate(msg); err == nil {
+				_ = HashcatLine(auth)
+			}
+		})
+	})
+}
+
+func FuzzSMBFraming(f *testing.F) {
+	quietLog(f)
+	negotiate := smb2NegotiateRequest()
+	setup := smb2SessionSetupRequest(ntlmNegotiateMessage())
+	f.Add(netbiosFrame(negotiate))
+	f.Add(setup) // direct TCP: no NetBIOS header
+	f.Add(concat(setup, negotiate))
+	f.Add(concat(netbiosFrame(negotiate), netbiosFrame(setup)))
+	f.Add(smb1NegotiateRequest(smb1Flags2ExtSecurity | smb1Flags2LongNames))
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		runToCompletion(t, func() {
+			_, _ = truncateToFirstMessage(data)
+
+			tr := newSMBTransport(newScriptConn(data))
+			if _, err := tr.readHead(); err != nil {
+				return
+			}
+			// Every successful read consumes input, so this ends when the
+			// script runs out.
+			for {
+				if _, err := tr.readMsg(); err != nil {
+					return
+				}
+			}
+		})
+	})
+}
+
+func FuzzSMB1Conn(f *testing.F) {
+	quietLog(f)
+	ext := smb1NegotiateRequest(smb1Flags2Unicode | smb1Flags2Status32 | smb1Flags2ExtSecurity | smb1Flags2LongNames)
+	legacy := smb1NegotiateRequest(smb1Flags2LongNames)
+	f.Add(netbiosFrame(ext))
+	f.Add(concat(
+		netbiosFrame(ext),
+		netbiosFrame(smb1SessionSetupExtended(spnegoNegTokenInit(ntlmNegotiateMessage()))),
+		netbiosFrame(smb1SessionSetupExtended(spnegoNegTokenResp(ntlmv2Authenticate()))),
+	))
+	f.Add(concat(netbiosFrame(legacy), netbiosFrame(smb1SessionSetupLegacy())))
+	f.Add(ext) // direct TCP
+
+	id := Resolve(map[string]interface{}{"agent_hostname": "fuzzhost"}, "smb")
+	f.Fuzz(func(t *testing.T, data []byte) {
+		runToCompletion(t, func() {
+			handleSMBConn(newScriptConn(data), "tok", id, discardTriggers)
+		})
+	})
+}
+
+func FuzzSMB2Conn(f *testing.F) {
+	quietLog(f)
+	negotiate := smb2NegotiateRequest()
+	f.Add(netbiosFrame(negotiate))
+	f.Add(concat(netbiosFrame(negotiate),
+		netbiosFrame(smb2SessionSetupRequest(ntlmNegotiateMessage()))))
+	f.Add(concat(netbiosFrame(negotiate),
+		netbiosFrame(smb2SessionSetupRequest(spnegoNegTokenInit(ntlmNegotiateMessage()))),
+		netbiosFrame(smb2SessionSetupRequest(spnegoNegTokenResp(ntlmv2Authenticate())))))
+	f.Add(negotiate) // direct TCP
+
+	id := Resolve(map[string]interface{}{"agent_hostname": "fuzzhost"}, "smb")
+	f.Fuzz(func(t *testing.T, data []byte) {
+		runToCompletion(t, func() {
+			handleSMBConn(newScriptConn(data), "tok", id, discardTriggers)
+		})
+	})
+}
+
+func FuzzRDPConn(f *testing.F) {
+	quietLog(f)
+	saved := rdpTLSPause
+	rdpTLSPause = 0
+	f.Cleanup(func() { rdpTLSPause = saved })
+
+	f.Add(rdpConnectionRequest(0x00))
+	f.Add(rdpConnectionRequest(0x02))
+	f.Add(rdpConnectionRequestNoCookie(0x01))
+	f.Add(rdpConnectionRequestNoCookie(0x03))
+	f.Add([]byte{0x03, 0x00, 0x00, 0x0b})
+
+	// One certificate for the whole run, as RDPSensor.Start makes one per
+	// sensor generation: an NLA request then reaches the TLS handshake.
+	id := Resolve(map[string]interface{}{"agent_hostname": "fuzzhost"}, "rdp")
+	cert := selfSignedCert(id)
+	if cert == nil {
+		f.Fatal("selfSignedCert returned nil")
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		runToCompletion(t, func() {
+			handleRDPConn(newScriptConn(data), "tok", id, cert, discardTriggers)
+		})
+	})
+}
+
+// ciFuzzStep returns the fuzz step of the agent job in ci.yml: the lines
+// from its name to the next step.
+func ciFuzzStep(t *testing.T) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", ".github", "workflows", "ci.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(string(raw), "\n")
+	const name = "- name: Fuzz the sensor parsers (10 s per target)"
+	for i, line := range lines {
+		if strings.TrimSpace(line) != name {
+			continue
+		}
+		indent := line[:len(line)-len(strings.TrimLeft(line, " "))]
+		end := i + 1
+		for end < len(lines) && !strings.HasPrefix(lines[end], indent+"- ") {
+			end++
+		}
+		return strings.Join(lines[i:end], "\n")
+	}
+	t.Fatalf("ci.yml has no step %q", name)
+	return ""
+}
+
+// ciFuzzTargets returns the names the step's `for target in …; do` loop runs.
+func ciFuzzTargets(t *testing.T, step string) map[string]bool {
+	t.Helper()
+	for _, line := range strings.Split(step, "\n") {
+		line = strings.TrimSpace(line)
+		rest, ok := strings.CutPrefix(line, "for target in ")
+		if !ok {
+			continue
+		}
+		list, _, ok := strings.Cut(rest, ";")
+		if !ok {
+			t.Fatalf("fuzz loop line has no ';': %q", line)
+		}
+		names := map[string]bool{}
+		for _, n := range strings.Fields(list) {
+			names[n] = true
+		}
+		return names
+	}
+	t.Fatalf("the fuzz step has no `for target in` loop:\n%s", step)
+	return nil
+}
+
+// fuzzTargetsInPackage returns every func Fuzz… declared in this package's
+// test files.
+func fuzzTargetsInPackage(t *testing.T) []string {
+	t.Helper()
+	files, err := filepath.Glob("*_test.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var targets []string
+	fset := token.NewFileSet()
+	for _, file := range files {
+		parsed, err := parser.ParseFile(fset, file, nil, parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, decl := range parsed.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if ok && fn.Recv == nil && strings.HasPrefix(fn.Name.Name, "Fuzz") {
+				targets = append(targets, fn.Name.Name)
+			}
+		}
+	}
+	return targets
+}
+
+func TestEveryFuzzTargetRunsInCI(t *testing.T) {
+	step := ciFuzzStep(t)
+	if !strings.Contains(step, "-fuzztime 10s") {
+		t.Errorf("the fuzz step does not run each target for 10s:\n%s", step)
+	}
+	inCI := ciFuzzTargets(t, step)
+	declared := fuzzTargetsInPackage(t)
+	if len(declared) == 0 {
+		t.Fatal("found no fuzz targets in this package")
+	}
+	inPackage := map[string]bool{}
+	for _, name := range declared {
+		inPackage[name] = true
+		if !inCI[name] {
+			t.Errorf("%s is not in the CI fuzz step", name)
+		}
+	}
+	// go test -fuzz with a pattern that matches nothing passes, so a stale
+	// name in CI would fuzz nothing without failing.
+	for name := range inCI {
+		if !inPackage[name] {
+			t.Errorf("the CI fuzz step names %s, which this package does not declare", name)
+		}
+	}
+}

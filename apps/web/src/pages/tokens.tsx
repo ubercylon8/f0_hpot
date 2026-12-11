@@ -5,7 +5,6 @@ import { toast } from "sonner";
 import {
   api,
   downloadFile,
-  fetchObjectUrl,
   type Incident,
   type TokenArtifact,
   type TokenDetail,
@@ -13,8 +12,10 @@ import {
   type TokenRow,
 } from "../api.js";
 import { usePoll } from "@/lib/use-poll";
+import { Can, useSession } from "@/lib/session";
 import { TOKEN_TYPES, tokenFields } from "@/lib/token-types";
 import { incidentSummary } from "@/lib/incident";
+import { InertText } from "@/lib/inert-text";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { CopyButton } from "@/components/CopyButton";
 import { SeverityBadge } from "@/components/SeverityBadge";
@@ -320,25 +321,12 @@ function CreateTokenDialog({
   );
 }
 
-/** Inline image for an auth-gated API path (plain <img src> sends no Bearer). */
+/**
+ * Inline image from the API. A plain <img> is enough: the browser sends the
+ * session cookie with it, so the console needs no blob: image source.
+ */
 function AuthImage({ path, alt }: { path: string; alt: string }) {
-  const [url, setUrl] = useState<string | null>(null);
-  useEffect(() => {
-    let objUrl: string | null = null;
-    let mounted = true;
-    fetchObjectUrl(path)
-      .then((u) => {
-        objUrl = u;
-        if (mounted) setUrl(u);
-      })
-      .catch(() => {});
-    return () => {
-      mounted = false;
-      if (objUrl) URL.revokeObjectURL(objUrl);
-    };
-  }, [path]);
-  if (!url) return null;
-  return <img src={url} alt={alt} className="max-h-32 rounded-md border border-border" />;
+  return <img src={`/api/v1${path}`} alt={alt} className="max-h-32 rounded-md border border-border" />;
 }
 
 function ImageUploadCard({ token, onUploaded }: { token: TokenDetail; onUploaded: () => void }) {
@@ -377,24 +365,26 @@ function ImageUploadCard({ token, onUploaded }: { token: TokenDetail; onUploaded
     <div className="space-y-2">
       <h3 className="text-xs font-medium uppercase tracking-wider text-faint">Custom image</h3>
       {hasImage && <AuthImage path={`/tokens/${token.id}/files/0`} alt="current bait" />}
-      <label className="inline-flex cursor-pointer items-center gap-2">
-        <input
-          type="file"
-          accept="image/png,image/jpeg,image/gif,image/webp,image/avif,image/bmp"
-          className="hidden"
-          disabled={busy}
-          onChange={(e) => {
-            const f = e.target.files?.[0];
-            if (f) void pick(f);
-            e.target.value = "";
-          }}
-        />
-        <span className="inline-flex h-8 items-center gap-2 rounded-md border border-border bg-raised px-3 text-xs text-foreground hover:bg-overlay">
-          <Upload className="h-3.5 w-3.5" />
-          {busy ? "uploading…" : hasImage ? "replace image" : "upload image"}
-        </span>
-        <span className="text-xs text-faint">raster only, ≤ 4 MiB</span>
-      </label>
+      <Can permission="tokens:write">
+        <label className="inline-flex cursor-pointer items-center gap-2">
+          <input
+            type="file"
+            accept="image/png,image/jpeg,image/gif,image/webp,image/avif,image/bmp"
+            className="hidden"
+            disabled={busy}
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) void pick(f);
+              e.target.value = "";
+            }}
+          />
+          <span className="inline-flex h-8 items-center gap-2 rounded-md border border-border bg-raised px-3 text-xs text-foreground hover:bg-overlay">
+            <Upload className="h-3.5 w-3.5" />
+            {busy ? "uploading…" : hasImage ? "replace image" : "upload image"}
+          </span>
+          <span className="text-xs text-faint">raster only, ≤ 4 MiB</span>
+        </label>
+      </Can>
     </div>
   );
 }
@@ -419,8 +409,12 @@ function TokenIncidents({ tokenId }: { tokenId: string }) {
         return (
           <div key={i.id} className="flex items-center gap-2.5 text-xs">
             <SeverityBadge severity={i.severity} />
-            <span className="min-w-0 flex-1 truncate">{label}</span>
-            <span className="font-mono text-muted">{sourceIp}</span>
+            <span className="min-w-0 flex-1 truncate">
+              <InertText value={label} />
+            </span>
+            <span className="font-mono text-muted">
+              <InertText value={sourceIp} />
+            </span>
             <span className="shrink-0 text-faint">{new Date(i.seenAt).toLocaleString()}</span>
           </div>
         );
@@ -480,35 +474,43 @@ function CloneStatusCard({ token, onRecloned }: { token: TokenDetail; onRecloned
           ) : (
             <Badge variant="default">not cloned</Badge>
           )}
-          <span className="min-w-0 flex-1 truncate font-mono text-muted">{target}</span>
+          <span className="min-w-0 flex-1 truncate font-mono text-muted">
+            <InertText value={target} />
+          </span>
           <CopyButton value={target} label="copy target url" />
         </div>
-        {error && <p className="text-danger">{error}</p>}
+        {error && (
+          <p className="text-danger">
+            <InertText value={error} />
+          </p>
+        )}
         {status !== "ok" && (
           <p className="text-faint">
             {"The gateway 404s /<id>/site until a clone succeeds."}
           </p>
         )}
-        <Button
-          size="sm"
-          variant="outline"
-          disabled={busy}
-          onClick={() => {
-            setBusy(true);
-            void api
-              .recloneToken(token.id)
-              .then(() => toast.success("page re-cloned — gateway serves the fresh copy"))
-              .catch((err: unknown) =>
-                toast.error(err instanceof Error ? err.message : String(err)),
-              )
-              .finally(() => {
-                setBusy(false);
-                onRecloned();
-              });
-          }}
-        >
-          {busy ? "re-cloning…" : "re-clone now"}
-        </Button>
+        <Can permission="tokens:write">
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={busy}
+            onClick={() => {
+              setBusy(true);
+              void api
+                .recloneToken(token.id)
+                .then(() => toast.success("page re-cloned — gateway serves the fresh copy"))
+                .catch((err: unknown) =>
+                  toast.error(err instanceof Error ? err.message : String(err)),
+                )
+                .finally(() => {
+                  setBusy(false);
+                  onRecloned();
+                });
+            }}
+          >
+            {busy ? "re-cloning…" : "re-clone now"}
+          </Button>
+        </Can>
       </div>
     </div>
   );
@@ -527,6 +529,7 @@ function TokenDrawer({
   const [memo, setMemo] = useState("");
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
+  const { can } = useSession();
 
   const refresh = () => {
     if (tokenId)
@@ -582,18 +585,21 @@ function TokenDrawer({
                     placeholder="memo — where is this planted?"
                     value={memo}
                     onChange={(e) => setMemo(e.target.value)}
+                    readOnly={!can("tokens:write")}
                     className="h-8 text-xs"
                   />
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={busy || memo === (detail.memo ?? "")}
-                    onClick={() =>
-                      void act(() => api.patchToken(detail.id, memo.trim() || null), "memo saved")
-                    }
-                  >
-                    save
-                  </Button>
+                  <Can permission="tokens:write">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={busy || memo === (detail.memo ?? "")}
+                      onClick={() =>
+                        void act(() => api.patchToken(detail.id, memo.trim() || null), "memo saved")
+                      }
+                    >
+                      save
+                    </Button>
+                  </Can>
                 </div>
                 <p className="text-xs text-muted">
                   created {new Date(detail.createdAt).toLocaleString()} · {detail.hitCount ?? 0} hit(s)
@@ -613,66 +619,68 @@ function TokenDrawer({
                 <ImageUploadCard token={detail} onUploaded={() => { refresh(); onChanged(); }} />
               )}
 
-              <Separator />
+              <Can permission="tokens:write">
+                <Separator />
 
-              <div className="space-y-2">
-                <h3 className="text-xs font-medium uppercase tracking-wider text-faint">Actions</h3>
-                <div className="flex flex-wrap gap-2">
-                  {detail.status === "active" && (
+                <div className="space-y-2">
+                  <h3 className="text-xs font-medium uppercase tracking-wider text-faint">Actions</h3>
+                  <div className="flex flex-wrap gap-2">
+                    {detail.status === "active" && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={busy}
+                        onClick={() => void act(() => api.setTokenStatus(detail.id, "paused"), "token paused")}
+                      >
+                        pause
+                      </Button>
+                    )}
+                    {detail.status === "paused" && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={busy}
+                        onClick={() => void act(() => api.setTokenStatus(detail.id, "active"), "token resumed")}
+                      >
+                        resume
+                      </Button>
+                    )}
+                    {detail.status !== "revoked" && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={busy}
+                        onClick={() => void act(() => api.deleteToken(detail.id), "token revoked (history kept)")}
+                      >
+                        revoke
+                      </Button>
+                    )}
+                  </div>
+                  {confirming ? (
+                    <ConfirmDelete
+                      token={detail}
+                      busy={busy}
+                      onCancel={() => setConfirming(false)}
+                      onConfirm={() =>
+                        void act(async () => {
+                          await api.deleteToken(detail.id, true);
+                          onClose();
+                        }, "token deleted with its history")
+                      }
+                    />
+                  ) : (
                     <Button
-                      variant="outline"
+                      variant="ghost"
                       size="sm"
-                      disabled={busy}
-                      onClick={() => void act(() => api.setTokenStatus(detail.id, "paused"), "token paused")}
+                      className="text-danger hover:text-danger"
+                      onClick={() => setConfirming(true)}
                     >
-                      pause
-                    </Button>
-                  )}
-                  {detail.status === "paused" && (
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      disabled={busy}
-                      onClick={() => void act(() => api.setTokenStatus(detail.id, "active"), "token resumed")}
-                    >
-                      resume
-                    </Button>
-                  )}
-                  {detail.status !== "revoked" && (
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      disabled={busy}
-                      onClick={() => void act(() => api.deleteToken(detail.id), "token revoked (history kept)")}
-                    >
-                      revoke
+                      <Trash2 className="h-3.5 w-3.5" />
+                      delete permanently…
                     </Button>
                   )}
                 </div>
-                {confirming ? (
-                  <ConfirmDelete
-                    token={detail}
-                    busy={busy}
-                    onCancel={() => setConfirming(false)}
-                    onConfirm={() =>
-                      void act(async () => {
-                        await api.deleteToken(detail.id, true);
-                        onClose();
-                      }, "token deleted with its history")
-                    }
-                  />
-                ) : (
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    className="text-danger hover:text-danger"
-                    onClick={() => setConfirming(true)}
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                    delete permanently…
-                  </Button>
-                )}
-              </div>
+              </Can>
 
               <Separator />
 
@@ -705,6 +713,8 @@ export function TokensPage() {
   const [checked, setChecked] = useState<ReadonlySet<string>>(new Set());
   const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
   const [bulkBusy, setBulkBusy] = useState(false);
+  const { can } = useSession();
+  const canWrite = can("tokens:write");
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -756,10 +766,12 @@ export function TokensPage() {
   return (
     <section className="space-y-4">
       <PageHeader title="Tokens" description="Create, plant, and manage canarytokens">
-        <Button onClick={() => setCreateOpen(true)}>
-          <Plus className="h-4 w-4" />
-          New token
-        </Button>
+        <Can permission="tokens:write">
+          <Button onClick={() => setCreateOpen(true)}>
+            <Plus className="h-4 w-4" />
+            New token
+          </Button>
+        </Can>
       </PageHeader>
       {error && <p className="text-sm text-danger">{error}</p>}
 
@@ -787,7 +799,7 @@ export function TokensPage() {
         </Select>
       </div>
 
-      {checked.size > 0 && (
+      {canWrite && checked.size > 0 && (
         <Card className="flex items-center gap-3 p-3">
           <span className="text-sm font-medium">{checked.size} selected</span>
           <Button
@@ -834,14 +846,16 @@ export function TokensPage() {
         <Table>
           <TableHeader>
             <TableRow>
-              <TableHead className="w-8">
-                <input
-                  type="checkbox"
-                  className="h-3.5 w-3.5 accent-accent"
-                  checked={allChecked}
-                  onChange={toggleAll}
-                />
-              </TableHead>
+              {canWrite && (
+                <TableHead className="w-8">
+                  <input
+                    type="checkbox"
+                    className="h-3.5 w-3.5 accent-accent"
+                    checked={allChecked}
+                    onChange={toggleAll}
+                  />
+                </TableHead>
+              )}
               <TableHead>Token ID</TableHead>
               <TableHead>Type</TableHead>
               <TableHead>Memo</TableHead>
@@ -853,19 +867,23 @@ export function TokensPage() {
           <TableBody>
             {filtered.map((t) => (
               <TableRow key={t.id} className="cursor-pointer" onClick={() => setSelected(t.id)}>
-                <TableCell onClick={(e) => e.stopPropagation()}>
-                  <input
-                    type="checkbox"
-                    className="h-3.5 w-3.5 accent-accent"
-                    checked={checked.has(t.id)}
-                    onChange={() => toggleOne(t.id)}
-                  />
-                </TableCell>
+                {canWrite && (
+                  <TableCell onClick={(e) => e.stopPropagation()}>
+                    <input
+                      type="checkbox"
+                      className="h-3.5 w-3.5 accent-accent"
+                      checked={checked.has(t.id)}
+                      onChange={() => toggleOne(t.id)}
+                    />
+                  </TableCell>
+                )}
                 <TableCell className="font-mono text-xs">{t.id}</TableCell>
                 <TableCell>
                   <Badge variant="outline">{t.type}</Badge>
                 </TableCell>
-                <TableCell className="max-w-56 truncate text-muted">{t.memo ?? "—"}</TableCell>
+                <TableCell className="max-w-56 truncate text-muted">
+                  <InertText value={t.memo ?? "—"} />
+                </TableCell>
                 <TableCell className={t.hitCount ? "font-medium text-accent" : "text-faint"}>
                   {t.hitCount ?? 0}
                 </TableCell>

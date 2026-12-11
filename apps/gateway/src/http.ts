@@ -2,6 +2,8 @@ import http from "node:http";
 import type net from "node:net";
 import type { TriggerEvent } from "@f0/deception-shared";
 import { resolveClient } from "./client-ip.js";
+import { cap, capHeaders, MAX_HEADER_BYTES } from "./event-caps.js";
+import { EVENT_CAPS } from "@f0/deception-shared";
 
 export interface HttpServerOptions {
   port: number;
@@ -17,6 +19,9 @@ export interface HttpServerOptions {
   respond(req: http.IncomingMessage, res: http.ServerResponse): Promise<boolean>;
 }
 
+/** How long the 431 for an over-long head may take to write before the connection is destroyed. */
+const REFUSAL_WRITE_TIMEOUT_MS = 1_000;
+
 /**
  * Catch-all HTTP listener for token trigger URLs. Every request under a
  * configured base domain is normalized into a TriggerEvent and then handed
@@ -25,7 +30,7 @@ export interface HttpServerOptions {
  * Hardening: strict size caps, trusts only F0_TRUSTED_PROXIES, no dynamic file access.
  */
 export function startHttpServer(opts: HttpServerOptions): http.Server {
-  const server = http.createServer(async (req, res) => {
+  const server = http.createServer({ maxHeaderSize: MAX_HEADER_BYTES }, async (req, res) => {
     const host = (req.headers.host ?? "").toLowerCase().split(":")[0] ?? "";
     const isOurs = opts.baseDomains.some(
       (d) => host === d || host.endsWith(`.${d}`),
@@ -52,12 +57,12 @@ export function startHttpServer(opts: HttpServerOptions): http.Server {
       sourcePort: forwarded ? undefined : req.socket.remotePort,
       http: {
         method: req.method ?? "?",
-        host,
-        path: (req.url ?? "/").slice(0, 2048),
-        userAgent: req.headers["user-agent"],
-        referer: req.headers.referer,
-        acceptLanguage: req.headers["accept-language"],
-        headers: req.headers as Record<string, string>,
+        host: host.slice(0, EVENT_CAPS.dnsName),
+        path: (req.url ?? "/").slice(0, EVENT_CAPS.path),
+        userAgent: cap(req.headers["user-agent"], EVENT_CAPS.headerValue),
+        referer: cap(req.headers.referer, EVENT_CAPS.headerValue),
+        acceptLanguage: cap(req.headers["accept-language"], EVENT_CAPS.headerValue),
+        headers: capHeaders(req.headers),
       },
     };
     opts.onEvent(event);
@@ -74,8 +79,24 @@ export function startHttpServer(opts: HttpServerOptions): http.Server {
     }
   });
 
-  server.maxHeadersCount = 32;
-  server.on("clientError", (_err, socket) => {
+  // No header-count limit here: Node refuses a request over `maxHeadersCount`
+  // as a header overflow (the 431 below), so the trigger would never become
+  // an event. MAX_HEADER_BYTES bounds the parser; `capHeaders` keeps 32.
+  server.maxHeadersCount = 0;
+  server.on("clientError", (err: NodeJS.ErrnoException, socket) => {
+    // A head over MAX_HEADER_BYTES is told so; any other malformed request
+    // is dropped without an answer.
+    // The connection is then closed from this side: a peer that keeps its
+    // side open would otherwise hold it until Node's header-timeout sweep.
+    if (err.code === "HPE_HEADER_OVERFLOW" && socket.writable) {
+      const stop = setTimeout(() => socket.destroy(), REFUSAL_WRITE_TIMEOUT_MS);
+      stop.unref();
+      socket.end("HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n", () => {
+        clearTimeout(stop);
+        socket.destroy();
+      });
+      return;
+    }
     socket.destroy();
   });
   return server;
