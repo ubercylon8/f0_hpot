@@ -84,6 +84,9 @@ jobs:
           RELEASE_ED25519_KEY: ${{ secrets.RELEASE_ED25519_KEY }}
           RELEASE_VERSION: ${{ github.ref_name }}
         run: |
+          # The key file is created 0600: no moment at which another user of
+          # the runner could read it.
+          umask 077
           echo "$RELEASE_ED25519_KEY" > release.key
           chmod 600 release.key
           ./sign_release.sh release.key bin/f0-deception-agent-*
