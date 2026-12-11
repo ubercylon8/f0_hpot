@@ -51,11 +51,14 @@ describe("artifact responder caches", () => {
       const res = { writeHead: () => res, end: () => res } as unknown as http.ServerResponse;
       await respond(req, res);
     };
-    for (let i = 0; i < 1200; i++) await hit(`t${i}`);
+    // Distinct ids in the id alphabet (it has no 0 or 1): the responder
+    // looks nothing else up.
+    const id = (i: number) => `t${[...String(i)].map((d) => "abcdefghjk"[Number(d)]).join("")}`;
+    for (let i = 0; i < 1200; i++) await hit(id(i));
     expect(lookups).toBe(1200);
-    await hit("t1199"); // still cached
+    await hit(id(1199)); // still cached
     expect(lookups).toBe(1200);
-    await hit("t0"); // evicted, fetched again
+    await hit(id(0)); // evicted, fetched again
     expect(lookups).toBe(1201);
   });
 });

@@ -3,6 +3,7 @@ import type net from "node:net";
 import { clientIp } from "./client-ip.js";
 import QRCode from "qrcode";
 import { BoundedCache } from "./bounded-cache.js";
+import { isTokenId } from "./candidates.js";
 
 const PIXEL_GIF = Buffer.from(
   "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7",
@@ -150,6 +151,10 @@ export function artifactResponder(opts: ArtifactResponderOptions) {
     if (segments.length < 2) return false;
 
     const [tokenId, action] = segments as [string, string];
+    // The first segment goes into an API path only when it has the shape of
+    // a token id. Anything else (`..`, an encoded dot, an over-long or
+    // upper-case label) is answered as an unknown token is, with no lookup.
+    const known = isTokenId(tokenId);
     const sourceIp = clientIp(req.socket.remoteAddress, req.headers["x-forwarded-for"], opts.trustedProxies);
 
     if (action === "pixel.gif") {
@@ -163,7 +168,7 @@ export function artifactResponder(opts: ArtifactResponderOptions) {
 
     if (action === "r") {
       // Redirect to the configured target; fall back to a neutral page.
-      const info = await lookupToken(tokenId);
+      const info = known ? await lookupToken(tokenId) : null;
       const target =
         info?.type === "fast_redirect" &&
         typeof info.config["target_url"] === "string"
@@ -208,6 +213,7 @@ export function artifactResponder(opts: ArtifactResponderOptions) {
 
     if (action === "site") {
       // Cloned page served from API storage; beacon inside triggers the hit.
+      if (!known) return false;
       return serveApiFile(
         res,
         `site:${tokenId}`,
@@ -217,6 +223,7 @@ export function artifactResponder(opts: ArtifactResponderOptions) {
 
     if (action === "image") {
       // Operator-uploaded custom image, served from API storage.
+      if (!known) return false;
       return serveApiFile(
         res,
         `img:${tokenId}`,
@@ -252,7 +259,6 @@ export function artifactResponder(opts: ArtifactResponderOptions) {
       return true;
     }
 
-    void tokenId;
     return false;
   };
 }

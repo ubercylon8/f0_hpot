@@ -1,7 +1,7 @@
 import { startHttpServer } from "./http.js";
-import { startDnsServer, extractTokenHints } from "./dns.js";
+import { startDnsServer } from "./dns.js";
 import { startSmtpServer } from "./smtp.js";
-import { extractTokenHints as extractHostHints } from "./http.js";
+import { tokenIdCandidates } from "./candidates.js";
 import { artifactResponder } from "./artifacts.js";
 import { parseTrustedProxies } from "./client-ip.js";
 import { matchEventToType } from "@f0/deception-tokens-core";
@@ -171,26 +171,12 @@ async function postStatus(report: GatewayStatusReport): Promise<number> {
 }
 
 function onEvent(event: Parameters<typeof matchEventToType>[0]): void {
-  // The token id can sit at any label depth under the base domain, or in
-  // the first path segment for apex-hosted artifacts (docs embed
-  // https://base.domain/<tokenId>/pixel.gif). Forward every plausible
-  // candidate; the API confirms against each token's actual type rules.
-  const candidates = new Set<string>();
-  if (event.kind === "dns") {
-    for (const c of extractTokenHints(event.dns?.queryName ?? "", baseDomains)) candidates.add(c);
-  } else if (event.kind === "http" && event.http) {
-    for (const c of extractHostHints(event.http.host, baseDomains)) candidates.add(c);
-    // Apex-hosted artifact: /<tokenId>/...
-    const firstSegment = event.http.path.split("?")[0]!.split("/").filter(Boolean)[0];
-    if (firstSegment && isOnBaseDomain(event.http.host)) candidates.add(firstSegment);
-  } else if (event.kind === "smtp") {
-    candidates.add(event.smtp?.to.split("@")[0] ?? "");
-  }
-  candidates.delete("");
+  // Every candidate has the shape of a token id (candidates.ts); the API
+  // confirms each against the token's own type rules.
   // One id per event, shared by its candidates: the API dedupes on
   // (tokenId, eventId), so a retried post never makes a second incident.
   let eventId: string | undefined;
-  for (const tokenId of candidates) {
+  for (const tokenId of tokenIdCandidates(event, baseDomains)) {
     const def = matchEventToType(event, tokenId);
     if (!def) continue;
     const match = def.matchTrigger(event, tokenId);
@@ -199,10 +185,6 @@ function onEvent(event: Parameters<typeof matchEventToType>[0]): void {
     // A refused entry is counted and logged by the queue; never throw here.
     forwardQueue.enqueue({ eventId, tokenId, severity: match.severity, event });
   }
-}
-
-function isOnBaseDomain(host: string): boolean {
-  return baseDomains.includes(host);
 }
 
 const httpPort = Number(process.env.F0_HTTP_PORT ?? 8080);
