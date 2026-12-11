@@ -205,14 +205,6 @@ func smb1SessionSetupLegacy() []byte {
 	return append(msg, data...)
 }
 
-// rdpConnectionRequestNoCookie is an X.224 Connection Request with a
-// negotiation request and no routing cookie.
-func rdpConnectionRequestNoCookie(protocol byte) []byte {
-	x224 := []byte{0xe0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}
-	x224 = append(x224, 0x01, 0x00, 0x08, protocol, 0x00, 0x00, 0x00, 0x00)
-	return rdpTPKT(uint16(4+len(x224)), x224)
-}
-
 func concat(parts ...[]byte) []byte {
 	var out []byte
 	for _, p := range parts {
@@ -350,10 +342,9 @@ func FuzzRDPConn(f *testing.F) {
 	rdpTLSPause = 0
 	f.Cleanup(func() { rdpTLSPause = saved })
 
-	f.Add(rdpConnectionRequest(0x00))
-	f.Add(rdpConnectionRequest(0x02))
-	f.Add(rdpConnectionRequestNoCookie(0x01))
-	f.Add(rdpConnectionRequestNoCookie(0x03))
+	for _, seed := range rdpFuzzSeeds() {
+		f.Add(seed)
+	}
 	f.Add([]byte{0x03, 0x00, 0x00, 0x0b})
 
 	// One certificate for the whole run, as RDPSensor.Start makes one per
@@ -367,6 +358,48 @@ func FuzzRDPConn(f *testing.F) {
 		runToCompletion(t, func() {
 			handleRDPConn(newScriptConn(data), "tok", id, cert, discardTriggers)
 		})
+	})
+}
+
+// rdpFuzzSeeds are Connection Requests in the standard layout: with and
+// without a cookie, a routing token or a negotiation request, each
+// protocol choice, and a correlation structure after the request.
+func rdpFuzzSeeds() [][]byte {
+	correlation := append(rdpNegReq(0x08, 0x3), 0x06, 0x00, 36, 0x00)
+	correlation = append(correlation, make([]byte, 32)...)
+	return [][]byte{
+		rdpCRBytes("alice", 0x0, true),
+		rdpCRBytes("alice", 0x2, true),
+		rdpCRBytes("alice", 0xb, true),
+		rdpCRBytes("", 0x1, true),
+		rdpCRBytes("", 0x3, true),
+		rdpCRBytes("alice", 0, false),
+		rdpCRWithVariablePart(append([]byte("Cookie: msts=3640205228.15629.0000\r\n"), rdpNegReq(0, 0x2)...)),
+		rdpCRWithVariablePart(append([]byte("Cookie: mstshash=alice\r\n"), correlation...)),
+	}
+}
+
+func FuzzRDPConnectionRequest(f *testing.F) {
+	for _, seed := range rdpFuzzSeeds() {
+		f.Add(seed)
+	}
+	f.Add(rdpCRWithVariablePart([]byte("Cookie: mstshash=alice")))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		req, ok := parseRDPConnectionRequest(data)
+		if !ok {
+			return
+		}
+		if len(req.CookieUser) > rdpMaxCookieUser {
+			t.Fatalf("CookieUser is %d bytes", len(req.CookieUser))
+		}
+		for i := 0; i < len(req.CookieUser); i++ {
+			if c := req.CookieUser[i]; c < 0x20 || c > 0x7e {
+				t.Fatalf("CookieUser byte %d is %#x", i, c)
+			}
+		}
+		if !req.HasNegReq && req.Protocols != 0 {
+			t.Fatalf("protocols %#x without a negotiation request", req.Protocols)
+		}
 	})
 }
 
