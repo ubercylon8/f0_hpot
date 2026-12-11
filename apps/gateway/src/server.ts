@@ -12,6 +12,9 @@ import {
   parseQueueMax,
   type ForwardEntry,
 } from "./forward-queue.js";
+import { startBeacon } from "./status-beacon.js";
+import { createRequire } from "node:module";
+import type { GatewayStatusReport } from "@f0/deception-shared";
 
 const baseDomains = (process.env.F0_TOKEN_DOMAINS ?? "tokens.example.com")
   .split(",")
@@ -29,6 +32,24 @@ const forwardQueue = new ForwardQueue({
   maxEntries: parseQueueMax(process.env.F0_GATEWAY_QUEUE_MAX),
 });
 
+// Version of this package, read once (a JSON require, not a file access path
+// derived from any input); the beacon sends it with every status report.
+const gatewayVersion = (() => {
+  try {
+    const v = (createRequire(import.meta.url)("../package.json") as { version?: unknown }).version;
+    return typeof v === "string" ? v.slice(0, 64) : "unknown";
+  } catch {
+    return "unknown";
+  }
+})();
+
+// Tells the API every 30 s that the gateway is alive (spec §4.7).
+const statusBeacon = startBeacon({
+  stats: () => forwardQueue.stats(),
+  post: postStatus,
+  version: gatewayVersion,
+});
+
 // On SIGTERM/SIGINT spend up to 5 s delivering what is queued (spec §4.7).
 // `once`: a second signal takes the default action and exits at once.
 async function shutdown(signal: string): Promise<void> {
@@ -37,6 +58,7 @@ async function shutdown(signal: string): Promise<void> {
   if (queued > 0) {
     console.error(`gateway ${signal}: exiting with ${queued} incident forward(s) undelivered`);
   }
+  statusBeacon.stop();
   forwardQueue.stop();
   process.exit(0);
 }
@@ -122,6 +144,20 @@ async function postIncident(
   }
   const retryAfterSec = parseRetryAfter(res.headers.get("retry-after"));
   return retryAfterSec === undefined ? { status } : { status, retryAfterSec };
+}
+
+async function postStatus(report: GatewayStatusReport): Promise<number> {
+  const res = await fetch(`${apiBaseUrl}/api/v1/internal/gateway-status`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      ...(apiInternalSecret ? { authorization: `Bearer ${apiInternalSecret}` } : {}),
+    },
+    body: JSON.stringify(report),
+    signal: AbortSignal.timeout(10_000),
+  });
+  await discardBody(res);
+  return res.status;
 }
 
 function onEvent(event: Parameters<typeof matchEventToType>[0]): void {

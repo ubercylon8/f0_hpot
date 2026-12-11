@@ -6,7 +6,7 @@ export interface StatusDeps {
   geoEnabled: boolean;
   /** Evaluated per request (open mode flips without a restart). */
   isOpenMode: () => boolean;
-  /** Evaluated per request: the outbox is read live, the gateway part is a source Task 14 replaces. */
+  /** Evaluated per request: the outbox is read live, the gateway part comes from the GatewayMonitor. */
   pipeline: () => PipelineStatus;
 }
 

@@ -5,10 +5,11 @@
 import { and, desc, eq, gte, inArray, isNull, min, sql } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
-import type { ChannelHealth, PipelineStatus } from "@f0/deception-shared";
+import { gatewayStatusReportSchema, type ChannelHealth, type PipelineStatus } from "@f0/deception-shared";
 import type { Db } from "../db/index.js";
 import { alertChannels, alertDeliveries, alerts } from "../db/schema.js";
 import type { DeliveryWorker } from "../alerts/worker.js";
+import type { GatewayMonitor } from "../alerts/gateway-monitor.js";
 
 const HOUR_MS = 3_600_000;
 
@@ -84,9 +85,19 @@ export function outboxStatus(db: Db, now: number): PipelineStatus["outbox"] {
 export function registerPipelineRoutes(
   app: FastifyInstance,
   db: Db,
-  deps: { worker: DeliveryWorker; now?: () => number },
+  deps: { worker: DeliveryWorker; gatewayMonitor: GatewayMonitor; now?: () => number },
 ): void {
   const now = deps.now ?? Date.now;
+
+  // Internal scope (auth.ts INTERNAL_ROUTES): the gateway's 30 s heartbeat.
+  app.post("/api/v1/internal/gateway-status", async (request, reply) => {
+    const parsed = gatewayStatusReportSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
+    }
+    deps.gatewayMonitor.report(parsed.data);
+    return reply.code(204).send();
+  });
 
   app.get("/api/v1/alert-channels/:id/deliveries", async (request, reply) => {
     const { id } = request.params as { id: string };

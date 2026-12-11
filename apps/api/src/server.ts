@@ -13,6 +13,7 @@ import { outboxStatus, registerPipelineRoutes } from "./routes/pipeline.js";
 import { registerCodeSignRoutes } from "./routes/codesign.js";
 import { registerEnrollmentRoutes } from "./routes/enrollment.js";
 import { ChannelHealth } from "./alerts/health.js";
+import { GatewayMonitor } from "./alerts/gateway-monitor.js";
 import { AlertPipeline } from "./alerts/pipeline.js";
 import { senders as defaultSenders } from "./alerts/senders.js";
 import { ThrottleStore } from "./alerts/throttle.js";
@@ -95,7 +96,23 @@ export function buildServer(
   const maxAgeHours = positiveIntEnv("F0_ALERT_MAX_AGE_HOURS", 24);
   const pipeline = new AlertPipeline(db, worker, throttle, { maxAgeHours, now, senders });
   const health = new ChannelHealth(db, { maxAgeHours, now });
-  worker.setHooks({ onTick: (t) => pipeline.sweep(t) });
+  const gatewayMonitor = new GatewayMonitor(db, { maxAgeHours, now, onAlert: () => worker.nudge() });
+  // The one onTick hook: the sweep and the gateway silence check are independent,
+  // so a throw from one must not skip the other.
+  worker.setHooks({
+    onTick: (t) => {
+      try {
+        pipeline.sweep(t);
+      } catch (err) {
+        app.log.error({ err }, "pipeline sweep failed");
+      }
+      try {
+        gatewayMonitor.check(t);
+      } catch (err) {
+        app.log.error({ err }, "gateway silence check failed");
+      }
+    },
+  });
   worker.setHooks({
     onResult: (channelId, ok, error) => health.onResult(channelId, ok, error),
     onDelivered: (deliveryId) => health.onDelivered(deliveryId),
@@ -114,7 +131,7 @@ export function buildServer(
     registerAuthRoutes(app, db, authCtx);
     registerTokenRoutes(app, db, pipeline, geo, now);
     registerAlertRoutes(app, db, pipeline, now);
-    registerPipelineRoutes(app, db, { worker, now });
+    registerPipelineRoutes(app, db, { worker, gatewayMonitor, now });
     registerAgentRoutes(app, db);
     registerReleaseRoutes(app, db);
     registerCodeSignRoutes(app, db);
@@ -125,8 +142,7 @@ export function buildServer(
       isOpenMode: () => isOpenMode(db, authCtx),
       pipeline: () => ({
         outbox: outboxStatus(db, now()),
-        // Placeholder until the gateway reports in (Task 14 swaps this source).
-        gateway: { state: "unknown", lastSeenAt: null, queued: 0, dropped: 0 },
+        gateway: gatewayMonitor.status(),
       }),
     });
   });

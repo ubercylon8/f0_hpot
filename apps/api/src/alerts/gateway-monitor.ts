@@ -1,0 +1,113 @@
+/*
+ * Copyright 2026 The f0_hpot Authors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+import type { GatewayStatusReport, PipelineStatus } from "@f0/deception-shared";
+import { eq } from "drizzle-orm";
+import type { Db } from "../db/index.js";
+import { pipelineState } from "../db/schema.js";
+import { raiseSystemAlert } from "./health.js";
+
+/** A gateway that has not reported for this long is silent (spec §4.7). */
+export const GATEWAY_SILENT_MS = 120_000;
+const KEY = "gateway";
+const SUBJECT = "gateway";
+
+interface GatewayState {
+  report: GatewayStatusReport;
+  /** Epoch ms the last report arrived. */
+  receivedAt: number;
+  silent: boolean;
+  /** Dropped events not yet named in a raised `gateway_dropped` alert. */
+  unreportedDropped?: number;
+}
+
+/**
+ * Watches the gateway's status reports (spec §4.7): raises a system alert when
+ * they stop, resume, or show dropped events. The state lives in
+ * `pipeline_state["gateway"]`, so it survives an API restart; each write and
+ * the alert it raises commit together.
+ */
+export class GatewayMonitor {
+  private readonly now: () => number;
+
+  constructor(
+    private readonly db: Db,
+    private readonly opts: { maxAgeHours: number; now?: () => number; onAlert?: () => void },
+  ) {
+    this.now = opts.now ?? Date.now;
+  }
+
+  private load(tx: Pick<Db, "select"> = this.db): GatewayState | null {
+    const row = tx.select({ value: pipelineState.value }).from(pipelineState).where(eq(pipelineState.key, KEY)).get();
+    const v = row?.value as GatewayState | null | undefined;
+    return v && typeof v === "object" && v.report ? v : null;
+  }
+
+  private store(tx: Pick<Db, "insert">, state: GatewayState, nowIso: string): void {
+    tx.insert(pipelineState)
+      .values({ key: KEY, value: state, updatedAt: nowIso })
+      .onConflictDoUpdate({ target: pipelineState.key, set: { value: state, updatedAt: nowIso } })
+      .run();
+  }
+
+  report(r: GatewayStatusReport): void {
+    const now = this.now();
+    const nowDate = new Date(now);
+    let raised = false;
+    this.db.transaction((tx) => {
+      const prev = this.load(tx);
+      const raise = (code: "gateway_recovered" | "gateway_dropped", severity: "low" | "high", message: string) => {
+        const id = raiseSystemAlert(tx, { code, subject: SUBJECT, severity, message }, nowDate, this.opts.maxAgeHours);
+        if (id !== null) raised = true;
+        return id !== null;
+      };
+      if (prev?.silent) raise("gateway_recovered", "low", "Gateway is reporting again.");
+
+      const grew = prev && prev.report.startedAt === r.startedAt ? r.dropped - prev.report.dropped : r.dropped;
+      let unreported = prev?.unreportedDropped ?? 0;
+      if (grew > 0) {
+        unreported += grew;
+        const n = unreported;
+        if (raise("gateway_dropped", "high", `Gateway dropped ${n} event(s) it could not forward.`)) unreported = 0;
+      }
+      this.store(tx, { report: r, receivedAt: now, silent: false, unreportedDropped: unreported }, nowDate.toISOString());
+    });
+    if (raised) this.opts.onAlert?.();
+  }
+
+  check(now: number): void {
+    let raised = false;
+    this.db.transaction((tx) => {
+      const prev = this.load(tx);
+      if (!prev || prev.silent || now - prev.receivedAt <= GATEWAY_SILENT_MS) return;
+      const nowDate = new Date(now);
+      const secs = Math.floor((now - prev.receivedAt) / 1000);
+      this.store(tx, { ...prev, silent: true }, nowDate.toISOString());
+      const id = raiseSystemAlert(
+        tx,
+        {
+          code: "gateway_silent",
+          subject: SUBJECT,
+          severity: "high",
+          message: `Gateway has not reported for ${secs} s. Tokens may be blind.`,
+        },
+        nowDate,
+        this.opts.maxAgeHours,
+      );
+      raised = id !== null;
+    });
+    if (raised) this.opts.onAlert?.();
+  }
+
+  status(): PipelineStatus["gateway"] {
+    const s = this.load();
+    if (!s) return { state: "unknown", lastSeenAt: null, queued: 0, dropped: 0 };
+    return {
+      state: s.silent ? "silent" : "ok",
+      lastSeenAt: new Date(s.receivedAt).toISOString(),
+      queued: s.report.queued,
+      dropped: s.report.dropped,
+    };
+  }
+}
