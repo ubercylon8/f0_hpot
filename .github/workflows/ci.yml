@@ -82,7 +82,7 @@ jobs:
       - name: Fuzz the sensor parsers (10 s per target)
         working-directory: agent
         run: |
-          for target in FuzzNTLMParse FuzzDER FuzzSMBFraming FuzzSMB1Conn FuzzSMB2Conn FuzzRDPConn FuzzRDPConnectionRequest FuzzTSRequest FuzzRDPCredSSP FuzzDecoyFiles; do
+          for target in FuzzNTLMParse FuzzDER FuzzSMBFraming FuzzSMB1Conn FuzzSMB2Conn FuzzRDPConn FuzzRDPConnectionRequest FuzzTSRequest FuzzRDPCredSSP FuzzDecoyFiles FuzzSSHForwardTarget; do
             go test ./internal/sensors -run '^$' -fuzz "^${target}\$" -fuzztime 10s
           done
 

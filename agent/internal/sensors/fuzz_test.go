@@ -18,6 +18,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/f0rt1ka/f0-deception-agent/internal/keystore"
 )
@@ -536,6 +537,29 @@ func FuzzDecoyFiles(f *testing.F) {
 			}
 			if got, ok := fs.Lookup(file.Name); !ok || got.Name != file.Name {
 				t.Fatalf("Lookup(%q) = %q, %v", file.Name, got.Name, ok)
+			}
+		}
+	})
+}
+
+// FuzzSSHForwardTarget reads a forwarding request's payload as each kind
+// that names a target; what is reported of it is short and clean.
+func FuzzSSHForwardTarget(f *testing.F) {
+	kinds := []string{"direct-tcpip", "tcpip-forward", "cancel-tcpip-forward", "streamlocal-forward@openssh.com", "tun@openssh.com"}
+	f.Add(uint8(0), directTCPIPPayload("192.0.2.10", 22))
+	f.Add(uint8(1), []byte{0, 0, 0, 9, '1', '2', '7', '.', '0', '.', '0', '.', '1', 0, 0, 0, 0})
+	f.Add(uint8(3), []byte{0, 0, 0, 4, '/', 't', 'm', 'p'})
+	f.Add(uint8(0), []byte{0xff, 0xff, 0xff, 0xff})
+	f.Fuzz(func(t *testing.T, k uint8, payload []byte) {
+		var target string
+		runToCompletion(t, func() { target = sshForwardTarget(kinds[int(k)%len(kinds)], payload) })
+		shown := reportText(target, sshMaxTarget)
+		if len(shown) > sshMaxTarget || !utf8.ValidString(shown) {
+			t.Fatalf("reported target %q", shown)
+		}
+		for _, r := range shown {
+			if r < 0x20 || (r >= 0x7f && r <= 0x9f) {
+				t.Fatalf("reported target %q holds %U", shown, r)
 			}
 		}
 	})

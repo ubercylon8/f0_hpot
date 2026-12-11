@@ -331,18 +331,18 @@ func TestCredSSPReportsNamesCappedAndClean(t *testing.T) {
 	if d["domain"] != "CO?RP" || d["host"] != "WS?01" {
 		t.Errorf("domain %q host %q", d["domain"], d["host"])
 	}
-	if u, _ := d["username"].(string); u != strings.Repeat("é", rdpMaxCookieUser/2) {
-		t.Errorf("username %q (%d bytes), want %d bytes of whole characters", u, len(u), rdpMaxCookieUser)
+	if u, _ := d["username"].(string); u != strings.Repeat("é", maxReportName/2) {
+		t.Errorf("username %q (%d bytes), want %d bytes of whole characters", u, len(u), maxReportName)
 	}
-	if rdpReportName("a\u0085b\x7fc") != "a?b?c" {
-		t.Errorf("C1 and DEL: %q", rdpReportName("a\u0085b\x7fc"))
+	if reportName("a\u0085b\x7fc") != "a?b?c" {
+		t.Errorf("C1 and DEL: %q", reportName("a\u0085b\x7fc"))
 	}
 	// Format characters: a right-to-left override, a zero-width space, a
 	// byte order mark.
-	if got := rdpReportName("adm\u202enim\u200bx\ufeffy"); got != "adm?nim?x?y" {
+	if got := reportName("adm\u202enim\u200bx\ufeffy"); got != "adm?nim?x?y" {
 		t.Errorf("format characters: %q", got)
 	}
-	if got := rdpReportName("José"); got != "José" {
+	if got := reportName("José"); got != "José" {
 		t.Errorf("a letter outside ASCII: %q", got)
 	}
 }

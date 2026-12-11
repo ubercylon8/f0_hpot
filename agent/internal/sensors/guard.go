@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"runtime/debug"
 	"sync"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -168,4 +169,28 @@ func truncateUTF8(s string, n int) string {
 		n--
 	}
 	return s[:n]
+}
+
+// maxReportName is the most bytes of a name a client sent (a user, a
+// domain, a host, a client version) that a report or a log line carries.
+const maxReportName = 64
+
+// reportName is a name a client sent as reports and log lines carry it:
+// reportText at most maxReportName bytes.
+func reportName(s string) string {
+	return reportText(s, maxReportName)
+}
+
+// reportText is text a client sent, cleaned for a report or a log line:
+// control characters (C0, DEL, C1) and Unicode format characters
+// (category Cf: bidirectional overrides, zero-width spaces, the byte
+// order mark) shown as '?', at most n bytes, cut on a character boundary.
+func reportText(s string, n int) string {
+	clean := []rune(s)
+	for i, r := range clean {
+		if r < 0x20 || (r >= 0x7f && r <= 0x9f) || unicode.Is(unicode.Cf, r) {
+			clean[i] = '?'
+		}
+	}
+	return truncateUTF8(string(clean), n)
 }

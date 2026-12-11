@@ -10,7 +10,6 @@ import (
 	"log"
 	"net"
 	"time"
-	"unicode"
 )
 
 // CredSSP/NLA credential capture on top of TLS (MS-CSSP):
@@ -231,7 +230,7 @@ func handleRDPCredSSP(tlsConn net.Conn, tokenID string, id Identity, report Repo
 			}
 			auth.Challenge = serverChallenge
 			line := HashcatLine(auth)
-			user, domain, host := rdpReportName(auth.Username), rdpReportName(auth.Domain), rdpReportName(auth.Host)
+			user, domain, host := reportName(auth.Username), reportName(auth.Domain), reportName(auth.Host)
 			log.Printf("[rdp] captured credentials user=%q domain=%q from %s",
 				user, domain, remoteIP(tlsConn))
 			report(Trigger{
@@ -265,21 +264,6 @@ func handleRDPCredSSP(tlsConn net.Conn, tokenID string, id Identity, report Repo
 // carries (RFC 4178 4.2.2).
 func spnegoContinue(ntlm []byte) []byte {
 	return negTokenResp(negStateField(negStateAcceptIncomplete), derTLV(0xa2, derTLV(0x04, ntlm)))
-}
-
-// rdpReportName is a name from an AUTHENTICATE as the report and the log
-// carry it: control characters (C0, DEL, C1) and Unicode format
-// characters (category Cf: bidirectional overrides, zero-width spaces, the
-// byte order mark) shown as '?', at most rdpMaxCookieUser bytes, cut on a
-// character boundary.
-func rdpReportName(s string) string {
-	clean := []rune(s)
-	for i, r := range clean {
-		if r < 0x20 || (r >= 0x7f && r <= 0x9f) || unicode.Is(unicode.Cf, r) {
-			clean[i] = '?'
-		}
-	}
-	return truncateUTF8(string(clean), rdpMaxCookieUser)
 }
 
 // upgradeRDPToTLS wraps an established RDP connection in TLS using the
