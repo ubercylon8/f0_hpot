@@ -89,6 +89,15 @@ export const reportedEventSchema = z
   })
   .passthrough();
 
+/**
+ * An incident id as a client may name one. The API makes them as `inc_`
+ * followed by base-36 time and random digits (`routes/tokens.ts`), always
+ * lowercase letters and digits; the cap leaves room above the 14 or so
+ * characters it produces.
+ */
+export const INCIDENT_ID_PATTERN = /^inc_[0-9a-z]{1,32}$/;
+export const incidentIdSchema = z.string().regex(INCIDENT_ID_PATTERN, "not a valid incident id");
+
 export const incidentSeveritySchema = z.enum(["low", "medium", "high"]);
 export type IncidentSeverity = z.infer<typeof incidentSeveritySchema>;
 

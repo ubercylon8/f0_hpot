@@ -18,7 +18,7 @@ let writeStatus: number;
 const open: http.Server[] = [];
 
 const incident = {
-  id: "inc1",
+  id: "inc_1",
   tokenId: "tok1",
   seenAt: new Date().toISOString(),
   acknowledged: false,
@@ -39,7 +39,7 @@ beforeEach(async () => {
     }
     if (auth !== `Bearer ${KEY}`) return json(401, {});
     if (req.method === "GET" && req.url === "/api/v1/tokens") return json(200, []);
-    if (req.method === "GET" && req.url?.startsWith("/api/v1/incidents/inc1")) return json(200, incident);
+    if (req.method === "GET" && req.url?.startsWith("/api/v1/incidents/inc_1")) return json(200, incident);
     if (req.method === "PATCH") return json(writeStatus, { error: "forbidden", permission: "incidents:triage" });
     json(404, {});
   });
@@ -154,7 +154,7 @@ describe("MCP over HTTP", () => {
 
   it("a tool result is what the API returned for that key", async () => {
     const { url } = await start();
-    const out = await callTool(url, KEY, "get_incident_detail", { incidentId: "inc1" });
+    const out = await callTool(url, KEY, "get_incident_detail", { incidentId: "inc_1" });
     expect(JSON.parse(out.text)).toEqual(incident);
     expect(out.text).not.toMatch(/"password"/);
   });
@@ -162,7 +162,7 @@ describe("MCP over HTTP", () => {
   it("the role of the key applies", async () => {
     writeStatus = 403;
     const { url } = await start();
-    const out = await callTool(url, KEY, "acknowledge_incident", { incidentId: "inc1" });
+    const out = await callTool(url, KEY, "acknowledge_incident", { incidentId: "inc_1" });
     expect(out.isError).toBe(true);
     expect(out.text).toContain("403");
     expect(out.text).not.toContain(KEY);

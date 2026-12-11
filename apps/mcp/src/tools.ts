@@ -8,9 +8,20 @@
  */
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { tokenTypeSchema } from "@f0/deception-shared";
+import { incidentIdSchema, tokenIdSchema, tokenTypeSchema } from "@f0/deception-shared";
 
 type Api = <T>(path: string, init?: RequestInit) => Promise<T>;
+
+/*
+ * Ids come from a model that reads attacker-written incident data, so an id
+ * must never choose the API route a tool calls: `x?hard=true` would turn a
+ * revoke into a hard delete, `../agents/<id>` a token revoke into an agent
+ * retirement. Two independent guards: each id argument is checked against
+ * the shared id schema before the handler runs (a refused id is a tool
+ * error and no request is made), and every value put into a path is
+ * percent-encoded.
+ */
+const seg = encodeURIComponent;
 
 function makeApi(apiBase: string, apiToken: string): Api {
   return async function api<T>(path: string, init?: RequestInit): Promise<T> {
@@ -77,11 +88,11 @@ s.tool(
 s.tool(
   "revoke_token",
   "Revoke a canarytoken (stops alerting; keeps history). Prefer revoking over deleting.",
-  { tokenId: z.string().describe("Token id") },
+  { tokenId: tokenIdSchema.describe("Token id") },
   async ({ tokenId }) => ({
     content: [{
       type: "text",
-      text: JSON.stringify(await api(`/tokens/${tokenId}`, { method: "DELETE" })),
+      text: JSON.stringify(await api(`/tokens/${seg(tokenId)}`, { method: "DELETE" })),
     }],
   }),
 );
@@ -97,7 +108,7 @@ s.tool(
     content: [{
       type: "text",
       text: JSON.stringify(
-        await api(`/incidents?limit=${limit}${unacknowledged_only ? "&acknowledged=false" : ""}`),
+        await api(`/incidents?limit=${seg(String(limit))}${unacknowledged_only ? "&acknowledged=false" : ""}`),
         null,
         2,
       ),
@@ -108,11 +119,11 @@ s.tool(
 s.tool(
   "get_incident_detail",
   "Full evidence for one incident: raw request/DNS data, source IP, geo, notes.",
-  { incidentId: z.string() },
+  { incidentId: incidentIdSchema.describe("Incident id (inc_…)") },
   async ({ incidentId }) => ({
     content: [{
       type: "text",
-      text: JSON.stringify(await api(`/incidents/${incidentId}`), null, 2),
+      text: JSON.stringify(await api(`/incidents/${seg(incidentId)}`), null, 2),
     }],
   }),
 );
@@ -120,11 +131,11 @@ s.tool(
 s.tool(
   "acknowledge_incident",
   "Mark an incident as acknowledged after triage.",
-  { incidentId: z.string() },
+  { incidentId: incidentIdSchema.describe("Incident id (inc_…)") },
   async ({ incidentId }) => ({
     content: [{
       type: "text",
-      text: JSON.stringify(await api(`/incidents/${incidentId}/ack`, { method: "PATCH" })),
+      text: JSON.stringify(await api(`/incidents/${seg(incidentId)}/ack`, { method: "PATCH" })),
     }],
   }),
 );
