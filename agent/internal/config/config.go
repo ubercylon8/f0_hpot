@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 
 	"gopkg.in/yaml.v3"
 )
@@ -66,6 +67,38 @@ func SpoolDir() (string, error) {
 		return "", err
 	}
 	return spool, nil
+}
+
+// KeysDir returns <state dir>/keys, creating it 0700 and restricting who
+// can read it. It holds the honeypots' host keys and certificates. A keys
+// path that is not a plain directory (a link to somewhere else, say) is
+// refused rather than followed.
+func KeysDir() (string, error) {
+	dir, err := openStateDir()
+	if err != nil {
+		return "", err
+	}
+	keys := filepath.Join(dir, "keys")
+	if err := os.MkdirAll(keys, 0o700); err != nil {
+		return "", err
+	}
+	fi, err := os.Lstat(keys)
+	if err != nil {
+		return "", err
+	}
+	if !fi.IsDir() || fi.Mode()&(fs.ModeSymlink|fs.ModeIrregular) != 0 {
+		return "", fmt.Errorf("the key directory %s is not a plain directory (mode %v)", keys, fi.Mode())
+	}
+	if runtime.GOOS != "windows" {
+		// MkdirAll leaves an existing directory's mode alone.
+		if err := os.Chmod(keys, 0o700); err != nil {
+			return "", err
+		}
+	}
+	if err := restrictDir(keys); err != nil {
+		return "", fmt.Errorf("cannot restrict access to the key directory %s: %w", keys, err)
+	}
+	return keys, nil
 }
 
 // Load reads persisted state; returns zero State if absent.

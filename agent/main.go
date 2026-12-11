@@ -19,6 +19,7 @@ import (
 	"github.com/f0rt1ka/f0-deception-agent/internal/api"
 	"github.com/f0rt1ka/f0-deception-agent/internal/config"
 	"github.com/f0rt1ka/f0-deception-agent/internal/deploy"
+	"github.com/f0rt1ka/f0-deception-agent/internal/keystore"
 	"github.com/f0rt1ka/f0-deception-agent/internal/sensors"
 	"github.com/f0rt1ka/f0-deception-agent/internal/spool"
 	"github.com/f0rt1ka/f0-deception-agent/internal/update"
@@ -167,6 +168,7 @@ func runAgent(ctx context.Context, state config.State) {
 	sensors.Register(sensors.RDPSensor{})
 	sensors.Register(sensors.PlantedCredentialSensor{})
 	sensors.Register(sensors.FileWatchSensor{})
+	openKeys()
 	defer sensors.StopAll()
 	update.SetVersion(version)
 
@@ -297,6 +299,19 @@ func openSpool() *spool.Spool {
 	// restart loop with every honeypot down.
 	log.Printf("spool: no usable directory (%v); triggers are held in memory only and lost on exit", terr)
 	return spool.Memory()
+}
+
+// openKeys points the sensors at the key directory under the state
+// directory, so a honeypot presents the same host key and certificate after
+// a restart. If that fails they keep the in-memory default: the sensors
+// still run, with keys that change when the process does.
+func openKeys() {
+	dir, err := config.KeysDir()
+	if err != nil {
+		log.Printf("keys: cannot use the state directory (%v); host keys and certificates last until this process exits", err)
+		return
+	}
+	sensors.SetKeyStore(keystore.Open(dir))
 }
 
 // releaseArtifactName is the manifest key for this platform's binary. It
