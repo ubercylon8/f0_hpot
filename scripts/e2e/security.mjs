@@ -9,10 +9,11 @@
  * with ssh and rdp sensors, and a local HTTP receiver that a webhook channel
  * (HMAC) and an Elasticsearch channel send to. No gateway: no check needs one.
  * The database, the agent's HOME (its key and spool) and every log live in
- * one temp directory. On exit (success, failure, an uncaught error, SIGINT
- * or SIGTERM) it kills every child it started, by PID, and removes that
- * directory. It never prints a secret it generated; where a diagnostic
- * needs one it prints its length.
+ * one temp directory. However it ends (success, failure, an uncaught error,
+ * SIGINT, SIGTERM, SIGHUP, or SIGKILL of the script) every child it started
+ * is killed, by PID or process group, and that directory removed: see
+ * stack.mjs for how, and what is not covered. It never prints a secret it
+ * generated; where a diagnostic needs one it prints its length.
  *
  * Network exposure while it runs, all on random free ports:
  *   - the API listens on all interfaces (0.0.0.0; the API has no bind setting);
@@ -22,6 +23,10 @@
  *   - the script's own traffic, the ssh client's and the browser's go to
  *     127.0.0.1 only.
  * Run it on a host whose firewall you trust, or in a container.
+ * Local exposure: the agent takes its enrollment token only on its command
+ * line (`--enroll <token>`), so local users who can list processes can read
+ * this run's token while the agent runs; it is random, made for this run and
+ * dies with the stack's temp database.
  *
  *   pnpm build && make -C agent build && node scripts/e2e/security.mjs
  *   node scripts/e2e/security.mjs 3 9     # only some checks (1-12; anything else exits 2)
@@ -41,16 +46,29 @@
  * code is 1 unless every check run passed.
  */
 import { spawn } from "node:child_process";
-import { createHmac, generateKeyPairSync, randomBytes, timingSafeEqual } from "node:crypto";
-import { chmodSync, createWriteStream, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createHmac, createPublicKey, generateKeyPairSync, randomBytes, timingSafeEqual, verify } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { pathToFileURL } from "node:url";
+import {
+  ROOT,
+  configure,
+  createStack,
+  exited,
+  freeTcpPort,
+  guard,
+  sleep,
+  stopChild,
+  waitExit,
+  waitUntil,
+} from "./stack.mjs";
 
 const STARTED = Date.now();
-const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+// What the API writes in front of a sealed value, from its own build (check 9).
+const { SEALED_PREFIX } = await import(pathToFileURL(join(ROOT, "apps/api/dist/sealing.js")).href);
 const API_JS = join(ROOT, "apps/api/dist/server.js");
 const MCP_JS = join(ROOT, "apps/mcp/dist/server.js");
 // `make -C agent build` writes bin/f0-deception-agent; `make release` the per-platform names.
@@ -134,109 +152,15 @@ const sayErr = (line) => console.error(redact(line));
 
 // ---------------------------------------------------------------- lifecycle
 
-const TMP = mkdtempSync(join(tmpdir(), "f0-security-"));
+configure({ printError: (err) => sayErr(err instanceof Error ? (err.stack ?? err.message) : String(err)) });
+const { dir: TMP, logs, startChild, readLog } = createStack("f0-security-");
 const DB_PATH = join(TMP, "f0.db");
 const AGENT_HOME = join(TMP, "agent-home");
 mkdirSync(AGENT_HOME);
-const children = new Set();
-const logs = new Map();
-
-function cleanup() {
-  for (const child of children) {
-    try {
-      process.kill(child.pid, "SIGKILL");
-    } catch {
-      // already gone
-    }
-  }
-  children.clear();
-  rmSync(TMP, { recursive: true, force: true });
-}
-process.on("exit", cleanup);
-process.on("SIGINT", () => process.exit(130));
-process.on("SIGTERM", () => process.exit(143));
-process.on("uncaughtException", (err) => {
-  sayErr(err instanceof Error ? (err.stack ?? err.message) : String(err));
-  process.exit(1);
-});
-process.on("unhandledRejection", (err) => {
-  sayErr(err instanceof Error ? (err.stack ?? err.message) : String(err));
-  process.exit(1);
-});
-
-/** Tracks `child` for the exit kill until it exits. */
-function track(child) {
-  children.add(child);
-  child.on("exit", () => children.delete(child));
-  return child;
-}
-
-/** Starts a child whose output goes to `<TMP>/<name>.log` (appended across restarts). */
-function startChild(name, cmd, argv, env) {
-  const path = join(TMP, `${name}.log`);
-  logs.set(name, path);
-  const out = createWriteStream(path, { flags: "a" });
-  const child = spawn(cmd, argv, { cwd: ROOT, env, stdio: ["ignore", "pipe", "pipe"] });
-  child.stdout.pipe(out, { end: false });
-  child.stderr.pipe(out, { end: false });
-  child.on("error", () => {}); // reported through the caller's own wait
-  return track(child);
-}
-
-const exited = (child) => child.exitCode !== null || child.signalCode !== null;
-
-/** Resolves with `{ code, signal }` once `child` has exited, or null after `ms`. */
-function waitExit(child, ms) {
-  return new Promise((done) => {
-    if (exited(child)) return done({ code: child.exitCode, signal: child.signalCode });
-    const timer = setTimeout(() => done(null), ms);
-    child.once("exit", (code, signal) => {
-      clearTimeout(timer);
-      done({ code, signal });
-    });
-  });
-}
-
-/** Sends `signal`, then SIGKILL if it has not exited after `graceMs`. */
-async function stopChild(child, signal = "SIGTERM", graceMs = 15_000) {
-  if (exited(child)) return;
-  child.kill(signal);
-  if (!(await waitExit(child, graceMs))) {
-    child.kill("SIGKILL");
-    await waitExit(child, 5_000);
-  }
-}
-
-const readLog = (name) => (logs.has(name) ? readFileSync(logs.get(name), "utf8") : "");
-
-function freeTcpPort() {
-  return new Promise((done, fail) => {
-    const srv = net.createServer();
-    srv.on("error", fail);
-    srv.listen(0, "127.0.0.1", () => {
-      const { port } = srv.address();
-      srv.close(() => done(port));
-    });
-  });
-}
-
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-/** Polls `probe` until it returns a truthy value; throws with the last detail after `ms`. */
-async function waitUntil(what, ms, probe, every = 500) {
-  const deadline = Date.now() + ms;
-  let last = "";
-  for (;;) {
-    try {
-      const v = await probe();
-      if (v) return v;
-    } catch (err) {
-      last = err instanceof Error ? err.message : String(err);
-    }
-    if (Date.now() > deadline) throw new Error(`${what}: not within ${ms / 1000} s${last ? ` (${last})` : ""}`);
-    await sleep(every);
-  }
-}
+const RELEASE_DIR = join(TMP, "release");
+mkdirSync(RELEASE_DIR);
+// A stand-in binary: enough for the API to sign a manifest over it (check 9).
+writeFileSync(join(RELEASE_DIR, "f0-deception-agent-linux-amd64"), randomBytes(4096));
 
 function assert(cond, message) {
   if (!cond) throw new Error(message);
@@ -262,6 +186,7 @@ const apiEnv = {
   F0_ADMIN_TOKEN: ADMIN,
   F0_ENROLLMENT_TOKEN: ENROLL,
   F0_MASTER_KEY: MASTER_KEY,
+  F0_AGENT_RELEASE_DIR: RELEASE_DIR,
   // Sensor config reaches the agent on its next heartbeat.
   F0_AGENT_POLL_INTERVAL: "2",
 };
@@ -403,6 +328,10 @@ const state = {
   agentProc: null,
   markerToken: null,
   codesignError: null,
+  releaseKey: null, // { id, publicKey } (raw Ed25519, base64)
+  codesignId: null,
+  webhookChannel: null,
+  esChannel: null,
 };
 
 function startAgent(withEnroll) {
@@ -429,7 +358,7 @@ async function setUp() {
     state.keys[role] = { id: k.id, key: k.key };
   }
   // Throttling off: every incident is sent at once, not folded into a digest.
-  await api("/api/v1/alert-channels", {
+  state.webhookChannel = await api("/api/v1/alert-channels", {
     method: "POST",
     body: {
       kind: "webhook",
@@ -438,7 +367,7 @@ async function setUp() {
       config: { url: `${RECEIVER}/hook`, secret: WEBHOOK_SECRET, signing: "hmac" },
     },
   });
-  await api("/api/v1/alert-channels", {
+  state.esChannel = await api("/api/v1/alert-channels", {
     method: "POST",
     body: {
       kind: "elasticsearch",
@@ -448,12 +377,13 @@ async function setUp() {
     },
   });
   // A release signing key and a code-signing certificate, so their secrets are in the database.
-  await api("/api/v1/release-keys", { method: "POST", body: { label: `security ${RUN}` } });
+  state.releaseKey = await api("/api/v1/release-keys", { method: "POST", body: { label: `security ${RUN}` } });
   const cert = await call("/api/v1/codesign-certs", {
     method: "POST",
     body: { label: `security ${RUN}`, generate: true, commonName: "f0 security check", passphrase: CODESIGN_PASSPHRASE },
   });
   if (cert.status !== 201) state.codesignError = `${cert.status} ${cert.text.slice(0, 200)}`;
+  else state.codesignId = cert.body.id;
   state.markerToken = (await api("/api/v1/tokens", { method: "POST", body: { type: "web_bug", memo: MARKER } })).id;
 
   const mcp = startChild("mcp", process.execPath, [MCP_JS], {
@@ -501,7 +431,7 @@ function sshLogin() {
   writeFileSync(askpass, `#!/bin/sh\n: > '${used}'\nprintf '%s\\n' "$F0_SECURITY_SSH_PASSWORD"\n`);
   chmodSync(askpass, 0o700);
   return new Promise((done, fail) => {
-    const child = track(
+    const child = guard(
       spawn(
         "ssh",
         [
@@ -589,14 +519,28 @@ async function sshPasswordCaptured() {
   const entry = captured.find((c) => c.name === "password");
   assert(entry, `the event has no captured password entry (captured: ${JSON.stringify(incident.event.captured)})`);
   assert(entry.length === PASSWORD.length, `captured length ${entry.length}, the password has ${PASSWORD.length}`);
+  assert(login.askpassRan, "ssh did not run SSH_ASKPASS: the password was never typed");
   const one = await call(`/api/v1/incidents/${incident.id}`);
   assert(one.status === 200, `GET the incident: ${one.status}`);
   assertNoPassword(one.text, "the incident read");
   const list = await call(`/api/v1/incidents?q=${SSH_USER}`);
+  assert(list.status === 200, `GET the incident list (?q=): ${list.status}`);
+  assert(
+    Array.isArray(list.body) && list.body.some((i) => i.id === incident.id),
+    `the ?q= list does not hold incident ${incident.id}: its absence of the password proves nothing`,
+  );
   assertNoPassword(list.text, "the incident list");
+  // A banner a real server would send: one protocol prefix, then the version.
+  const banner = await bannerOf(SSH_PORT);
+  const version = banner.startsWith("SSH-2.0-") ? banner.slice("SSH-2.0-".length) : null;
+  assert(
+    version && !version.startsWith("SSH-"),
+    `the sensor's banner is ${JSON.stringify(banner)}, not "SSH-2.0-" and a version: a scanner can tell it from a real server`,
+  );
   return (
-    `ssh (askpass ${login.askpassRan ? "used" : "NOT used"}, exit ${login.code ?? login.signal}) → incident ${incident.id}: ` +
-    `captured [password, ${entry.length} chars]; no password in the event, its read or the list`
+    `ssh (askpass used, exit ${login.code ?? login.signal}) → incident ${incident.id}: ` +
+    `captured [password, ${entry.length} chars]; no password in the event, its read or the ?q= list ` +
+    `(${list.body.length} incident(s), this one among them); banner ${JSON.stringify(banner)}`
   );
 }
 
@@ -622,20 +566,31 @@ async function alertBodies() {
   await waitUntil("the Elasticsearch document for the incident", 20_000, () =>
     esRequests().find((r) => r.json?.incident_id === incident.id),
   );
-  const all = [...webhookRequests(), ...esRequests()];
-  for (const r of all) {
+  // Every request the receiver got, whole: path, every header, the raw body.
+  for (const r of received) {
     for (const form of forms(PASSWORD)) {
       assert(!r.raw.includes(Buffer.from(form)), `a ${r.path} body holds the password`);
+      assert(!r.path.includes(form), `a request path (${r.path.slice(0, 20)}…) holds the password`);
+      for (const [name, value] of Object.entries(r.headers)) {
+        const values = Array.isArray(value) ? value : [String(value)];
+        assert(!values.some((v) => v.includes(form)), `the ${name} header of a ${r.path} request holds the password`);
+      }
     }
   }
-  assert(hook.json.event?.captured, "the webhook body has no captured list: not the split event");
+  const capturedEntry = (hook.json.event?.captured ?? []).find((c) => c?.name === "password");
+  assert(capturedEntry, `the webhook body has no captured password entry: not the split event (${JSON.stringify(hook.json.event?.captured)})`);
+  assert(
+    capturedEntry.length === PASSWORD.length,
+    `the webhook's captured password length is ${capturedEntry.length}, the password has ${PASSWORD.length}`,
+  );
   const hooks = webhookRequests();
   for (const r of hooks) {
     const v = signatureVerifies(r);
     assert(v.ok, `a webhook signature does not verify: ${v.why}`);
   }
   return (
-    `${hooks.length} webhook and ${esRequests().length} Elasticsearch bodies, none with the password; ` +
+    `${received.length} requests (${hooks.length} webhook, ${esRequests().length} Elasticsearch): no password in a path, ` +
+    `header or body; the webhook's captured entry is [password, ${capturedEntry.length} chars]; ` +
     `${hooks.length} of ${hooks.length} x-f0-signature-256 verify (HMAC-SHA256 over "<t>." + raw body)`
   );
 }
@@ -743,9 +698,16 @@ async function reportRefused() {
   const alert = await waitUntil("agent_report_refused at the receiver", 20_000, () =>
     webhookRequests().find((r) => r.json?.kind === "system" && r.json?.system?.code === "agent_report_refused"),
   );
+  // The alert must say who reported and against what, or an operator cannot act on it.
+  const message = String(alert.json.system?.message ?? "");
+  assert(
+    message.includes(second.id) && message.includes(hostname),
+    `the alert does not name the second agent (${second.id}, ${hostname}): ${JSON.stringify(alert.json.system).slice(0, 300)}`,
+  );
+  assert(message.includes(state.agent.sshToken), `the alert does not name the token ${state.agent.sshToken}: ${message.slice(0, 300)}`);
   return (
-    `422 token_not_assigned; incidents ${before} → ${after}; ` +
-    `agent_report_refused (${alert.json.severity}) reached the receiver`
+    `422 token_not_assigned; incidents ${before} → ${after}; agent_report_refused (${alert.json.severity}) ` +
+    `reached the receiver naming the second agent (${hostname}, ${second.id}) and the token`
   );
 }
 
@@ -809,12 +771,19 @@ async function attackerBytes() {
   assert(!exited(state.agentProc), `the agent exited (${state.agentProc.exitCode ?? state.agentProc.signalCode})`);
   process.kill(state.agentProc.pid, 0); // throws when the process is gone
   const banner = await bannerOf(SSH_PORT);
-  assert(banner.startsWith("SSH-2.0"), `the ssh port answered ${JSON.stringify(banner)}`);
+  assert(banner.startsWith("SSH-2.0-"), `the ssh port answered ${JSON.stringify(banner)}`);
+  // The header announces 11 bytes and 4 arrive: the handler's read of the
+  // rest ends at EOF and it closes the connection. No panic is expected,
+  // so none may be counted, and the sensor must still be serving.
   const rdp = row.sensors.find((s) => s.kind === "rdp");
+  assert(rdp, "the heartbeat reports no rdp sensor");
+  assert(rdp.state === "running", `the rdp sensor's state is ${JSON.stringify(rdp.state)}, not "running"`);
+  assert(rdp.panics === 0, `the rdp sensor counted ${JSON.stringify(rdp.panics)} panic(s); a short read is a clean close`);
+  assert(await tcpOpen(RDP_PORT), "the rdp port no longer accepts a connection");
   return (
     `sent 03 00 00 0b and closed; agent pid ${state.agentProc.pid} running, heartbeat ` +
     `${((Date.parse(row.lastSeenAt) - sentAt) / 1000).toFixed(1)} s later, ssh answers ${JSON.stringify(banner)}; ` +
-    `rdp sensor ${rdp?.state ?? "?"}, panics ${rdp?.panics ?? "?"}`
+    `rdp sensor running, 0 panics (a clean close), its port still accepts`
   );
 }
 
@@ -890,17 +859,109 @@ function scanDatabase() {
   const found = [];
   for (const f of files) for (const [what, n] of needles) if (f.bytes.includes(n)) found.push(`${what} in ${f.name}`);
   const marker = files.some((f) => f.bytes.includes(Buffer.from(MARKER)));
-  const sealed = files.reduce((sum, f) => sum + f.bytes.toString("latin1").split("f0enc:v1:").length - 1, 0);
-  return { files, found, marker, sealed, needles: needles.length };
+  return { files, found, marker, needles: needles.length };
 }
 
 const kib = (n) => `${(n / 1024).toFixed(0)} KiB`;
 
-/** 9. No secret is readable in the database files, while the API runs and after it stops. */
+/**
+ * Each stored secret, read from the stopped database (read-only): answers
+ * `[what, problem]` for every one that is missing or not sealed. The field
+ * of each is named, not the row: a sealed URL beside a plaintext secret in
+ * the same channel config must fail.
+ */
+function unsealedSecrets(incidentId) {
+  const db = new DatabaseSync(DB_PATH, { readOnly: true });
+  try {
+    const problems = [];
+    const expect = (what, value) => {
+      if (typeof value !== "string" || value === "") problems.push(`${what} is not stored`);
+      else if (!value.startsWith(SEALED_PREFIX)) problems.push(`${what} is not sealed`);
+    };
+    const channelField = (channel, label, field) => {
+      const row = db.prepare("SELECT config FROM alert_channels WHERE id = ?").get(channel.id);
+      const config = row ? JSON.parse(row.config) : {};
+      expect(`the ${label} channel's config.${field}`, config[field]);
+    };
+    channelField(state.webhookChannel, "webhook", "secret");
+    channelField(state.esChannel, "Elasticsearch", "password");
+    const key = db.prepare("SELECT private_key FROM release_keys WHERE id = ?").get(state.releaseKey.id);
+    expect("release_keys.private_key", key?.private_key);
+    const cert = db.prepare("SELECT pfx, passphrase FROM code_signing_certs WHERE id = ?").get(state.codesignId);
+    expect("code_signing_certs.pfx", cert?.pfx);
+    expect("code_signing_certs.passphrase", cert?.passphrase);
+    const vault = db
+      .prepare("SELECT value, sealed FROM incident_secrets WHERE incident_id = ? AND name = 'password'")
+      .get(incidentId);
+    expect("incident_secrets.value (the ssh password)", vault?.value);
+    if (vault && vault.sealed !== 1) problems.push("incident_secrets.sealed is not set for the ssh password");
+    return problems;
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Each plaintext, back through the product, so "sealed" is not "lost":
+ * the webhook secret signs the webhooks, the ssh password comes back from
+ * reveal, the Elasticsearch password is in the sender's Basic auth, the
+ * release key signs a manifest that verifies with its public key. The
+ * code-signing certificate has no round trip here (signing needs
+ * osslsigncode); its two columns are checked sealed only.
+ */
+async function roundTrips(incident) {
+  const hooks = webhookRequests();
+  assert(hooks.length > 0, "no webhook arrived: the webhook secret is not shown to be in use");
+  for (const r of hooks) {
+    const v = signatureVerifies(r);
+    assert(v.ok, `a webhook signature does not verify with the configured secret: ${v.why}`);
+  }
+  const revealed = await call(`/api/v1/incidents/${incident.id}/reveal`, { method: "POST" });
+  assert(revealed.status === 200 && revealed.body?.secrets?.password === PASSWORD, `reveal (admin): ${revealed.status}, not the password typed`);
+  const es = esRequests();
+  assert(es.length > 0, "no Elasticsearch request arrived: its password is not shown to be in use");
+  const expected = `elastic:${ES_PASSWORD}`;
+  for (const r of es) {
+    const auth = String(r.headers.authorization ?? "");
+    const decoded = auth.startsWith("Basic ") ? Buffer.from(auth.slice(6), "base64").toString("utf8") : null;
+    assert(decoded === expected, `an Elasticsearch request's authorization is not Basic for the configured user and password`);
+  }
+  const signed = await call("/api/v1/agent-releases/sign", { method: "POST", body: { keyId: state.releaseKey.id, version: `security-${RUN}` } });
+  assert(signed.status === 200, `signing a release with the stored key: ${signed.status} ${signed.text.slice(0, 200)}`);
+  const manifest = JSON.parse(readFileSync(join(RELEASE_DIR, "release-manifest.json"), "utf8"));
+  // The bytes the agent verifies (apps/api/src/release-signing.ts), rebuilt here: plain names need no escaping.
+  const inner = Object.keys(manifest.files)
+    .sort()
+    .map((n) => `${JSON.stringify(n)}:{"sha256":${JSON.stringify(manifest.files[n].sha256)},"size":${manifest.files[n].size}}`)
+    .join(",");
+  const canonical = `{"version":${JSON.stringify(manifest.version)},"files":{${inner}},"signature":""}`;
+  const publicKey = createPublicKey({
+    key: { kty: "OKP", crv: "Ed25519", x: Buffer.from(state.releaseKey.publicKey, "base64").toString("base64url") },
+    format: "jwk",
+  });
+  assert(
+    verify(null, Buffer.from(canonical), publicKey, Buffer.from(manifest.signature, "base64")),
+    "the manifest signed with the stored release key does not verify with its public key",
+  );
+  return `${hooks.length} webhook HMAC(s) verify, reveal returns the password, ${es.length} Elasticsearch Basic auth(s) decode to the configured pair, a manifest signed with the stored key verifies`;
+}
+
+/** 9. No secret is readable in the database files, while the API runs and after it stops; each is stored sealed and still works. */
 async function secretsAtRest() {
   assert(!state.codesignError, `the code-signing certificate could not be stored (${state.codesignError}): its passphrase is not in the database to look for`);
   await ensureApiRunning();
-  await sshIncident();
+  const { incident } = await sshIncident();
+  // Both channels have sent this incident before their secrets are said to work.
+  await waitUntil("the webhook alert for the incident", 20_000, () => webhookRequests().some((r) => r.json?.incidentId === incident.id));
+  await waitUntil("the Elasticsearch document for the incident", 20_000, () => esRequests().some((r) => r.json?.incident_id === incident.id));
+  // A failed round trip is reported with the sealed checks below, so a missing secret is named by both.
+  const problems = [];
+  let usable = "";
+  try {
+    usable = await roundTrips(incident);
+  } catch (err) {
+    problems.push(`in use: ${err instanceof Error ? err.message : String(err)}`);
+  }
   // Every secret above has been written; give a checkpoint the chance to run.
   await sleep(2_000);
   const live = scanDatabase();
@@ -909,12 +970,15 @@ async function secretsAtRest() {
   for (const [phase, scan] of [["while running", live], ["after stopping", stopped]]) {
     assert(scan.found.length === 0, `${phase}: ${scan.found.join("; ")}`);
     assert(scan.marker, `the control marker is not in the files ${phase}: the search reads the wrong files`);
-    assert(scan.sealed > 0, `no sealed value in the files ${phase}`);
   }
+  // The positive control, per secret: a plaintext not found must be a sealed one, not one never stored.
+  problems.unshift(...unsealedSecrets(incident.id).map((p) => `at rest: ${p}`));
+  assert(problems.length === 0, problems.join("; "));
   const sizes = (scan) => scan.files.map((f) => `${f.name} ${kib(f.bytes.length)}`).join(", ");
   return (
-    `${live.needles} forms of 5 secrets, none found; running: ${sizes(live)}; stopped: ${sizes(stopped)}; ` +
-    `control marker found, ${stopped.sealed} sealed values`
+    `${live.needles} forms of 5 secrets, none found; running: ${sizes(live)}; stopped: ${sizes(stopped)}; control marker found; ` +
+    `sealed ("${SEALED_PREFIX}"): webhook config.secret, Elasticsearch config.password, release_keys.private_key, ` +
+    `code_signing_certs.pfx and .passphrase, the incident's vault value; in use: ${usable}`
   );
 }
 
@@ -931,9 +995,10 @@ async function noStartWithoutKey() {
     throw new Error("the API was still running 20 s after starting without F0_MASTER_KEY");
   }
   const output = readLog("api-without-key");
-  const line = output.split("\n").find((l) => l.includes("F0_MASTER_KEY"));
+  // The start-up rule's own refusal (apps/api/src/sealing.ts), not any line naming the variable.
+  const line = output.split("\n").find((l) => l.includes("This database holds encrypted secrets but F0_MASTER_KEY is not set"));
   assert(result.code !== 0 && result.code !== null, `the API exited with ${result.code ?? result.signal}`);
-  assert(line, `no line names F0_MASTER_KEY in its output: ${output.trim().slice(0, 300)}`);
+  assert(line, `the API did not give the master-key refusal: ${output.trim().slice(0, 300)}`);
   return `exit ${result.code} after ${((Date.now() - startedAt) / 1000).toFixed(1)} s: "${line.trim().slice(0, 120)}"`;
 }
 
@@ -982,7 +1047,7 @@ async function consoleUnderCsp() {
   let csp = null;
   try {
     const ctx = await browser.newContext();
-    csp = await lib.builtConsoleUnderCsp(ctx, { onSpawn: track });
+    csp = await lib.builtConsoleUnderCsp(ctx);
     const page = await ctx.newPage();
     page.setDefaultTimeout(15_000);
     await page.goto(`${csp.origin}/`);
@@ -1024,7 +1089,7 @@ async function consoleUnderCsp() {
     if (csp.violations.length > 0) throw new Error(csp.violations.slice(0, 5).join(" | "));
     return (
       `${pages.length} pages, a token's detail, an incident's detail, the New token dialog and its toast: ` +
-      "0 violations (the controls saw img-src and inline-script violations first)"
+      "0 violations (the controls saw img-src and inline-script violations as events, and on the console, first)"
     );
   } finally {
     await browser.close().catch(() => {});

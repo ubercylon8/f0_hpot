@@ -9,6 +9,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 import { CONSOLE_CSP } from "../../deploy/install-lib.mjs";
+import { guard, killTree } from "./stack.mjs";
 
 export const CONSOLE = process.env.F0_E2E_CONSOLE ?? "http://localhost:5173";
 export const API = process.env.F0_E2E_API ?? "http://127.0.0.1:18443";
@@ -376,20 +377,21 @@ function newerThan(mtimeMs, dirs) {
  * document `ctx` loads from it, and collect every violation its pages
  * report. Answers `{ origin, violations, stop }`; call `stop()` when done.
  *
- * Before it answers, it proves it can see a violation of each kind that
- * matters: a control page under the same policy loads an off-origin image
- * and runs an inline script, and a violation of `img-src` and one of
- * `script-src` must both be recorded. The control's violations are then
- * dropped, so `violations` holds only what the caller's own pages report,
- * and an empty list means something. `ctx` must not be used for other
- * pages before this returns. Throws when there is no build, it is older
- * than the console's sources, or a control is not seen.
+ * Violations are seen on two channels: the page's `securitypolicyviolation`
+ * events and the browser console's CSP messages. Before it answers, it
+ * proves it can see each: a control page under the same policy loads an
+ * off-origin image and runs an inline script, and an `img-src` and a
+ * `script-src` event, and at least one console message, must all be
+ * recorded. The control's violations are then dropped, so `violations`
+ * holds only what the caller's own pages report, and an empty list means
+ * something. `ctx` must not be used for other pages before this returns.
+ * Throws when there is no build, it is older than the console's sources,
+ * or a control is not seen.
  *
- * `onSpawn(child)`, when given, is called with the preview server's
- * process as soon as it is started, so a caller that kills its children
- * by PID on exit can include it.
+ * The preview server is killed by `stop()`, and on any exit of this
+ * process, also one that skips the caller's `finally` (stack.mjs `guard`).
  */
-export async function builtConsoleUnderCsp(ctx, { onSpawn } = {}) {
+export async function builtConsoleUnderCsp(ctx) {
   const web = fileURLToPath(new URL("../../apps/web/", import.meta.url));
   const built = path.join(web, "dist/index.html");
   if (!existsSync(built)) throw new Error("no apps/web/dist: run pnpm --filter @f0/deception-web build");
@@ -403,10 +405,10 @@ export async function builtConsoleUnderCsp(ctx, { onSpawn } = {}) {
   const preview = spawn(
     process.execPath,
     [path.join(web, "node_modules/vite/bin/vite.js"), "preview", "--host", host, "--port", String(port), "--strictPort"],
-    { cwd: web, env: { ...process.env, F0_API_PORT: new URL(API).port }, stdio: "ignore" },
+    { cwd: web, env: { ...process.env, F0_API_PORT: new URL(API).port }, stdio: "ignore", detached: true },
   );
-  onSpawn?.(preview);
-  const stop = () => preview.kill();
+  guard(preview, { group: true });
+  const stop = () => killTree(preview);
   try {
     const origin = `${new URL(CONSOLE).protocol}//${new URL(CONSOLE).hostname}:${port}`;
     const deadline = Date.now() + 30_000;
@@ -448,12 +450,14 @@ export async function builtConsoleUnderCsp(ctx, { onSpawn } = {}) {
         script.textContent = "window.__cspControlRan = true;";
         document.body.append(script);
       });
-      const seen = (directive) => violations.some((v) => v.startsWith(directive));
+      // Event entries start with the directive; console entries with "console:".
+      const channels = ["img-src", "script-src", "console:"];
+      const seen = (prefix) => violations.some((v) => v.startsWith(prefix));
       const until = Date.now() + 10_000;
-      while (!(seen("img-src") && seen("script-src")) && Date.now() < until) await sleep(100);
-      for (const directive of ["img-src", "script-src"]) {
-        if (!seen(directive)) {
-          throw new Error(`the CSP control saw no ${directive} violation: the check cannot see one`);
+      while (!channels.every(seen) && Date.now() < until) await sleep(100);
+      for (const prefix of channels) {
+        if (!seen(prefix)) {
+          throw new Error(`the CSP control saw nothing on "${prefix}": the check cannot see such a violation`);
         }
       }
       if (await control.evaluate(() => window.__cspControlRan === true)) {

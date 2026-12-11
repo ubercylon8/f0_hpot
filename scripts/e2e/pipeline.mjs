@@ -7,8 +7,10 @@
  * Self-contained: it starts its own API, gateway and agent from the built
  * outputs on free ports, with a temp directory for the database and for the
  * agent's HOME, kills the API mid-flight where a check needs it, and kills
- * every child and removes the temp directory on exit (also on failure and
- * on Ctrl-C). No F0_E2E_KEY and no running stack are needed.
+ * every child and removes the temp directory however it ends: failure,
+ * SIGINT, SIGTERM, SIGHUP, an uncaught error, or SIGKILL of the script
+ * (stack.mjs says how and what is not covered). No F0_E2E_KEY and no
+ * running stack are needed.
  *
  * Network exposure: the spawned API, gateway (HTTP, DNS, SMTP) and the agent's
  * http_login sensor listen on all interfaces (0.0.0.0, or :port for the
@@ -22,17 +24,13 @@
  * Checks (spec §6 of the durable-alert-delivery design):
  *   1 console outage   2 channel outage   3 crash   4 burst   5 recovery storm
  */
-import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { createSocket } from "node:dgram";
-import { createWriteStream, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
+import { ROOT, createStack, freeTcpPort, freeUdpPort, sleep, stopChild, waitUntil } from "./stack.mjs";
 
-const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const API_JS = join(ROOT, "apps/api/dist/server.js");
 const GATEWAY_JS = join(ROOT, "apps/gateway/dist/server.js");
 // `make -C agent build` writes bin/f0-deception-agent; `make release` the per-platform names.
@@ -60,91 +58,8 @@ for (const [what, path] of [["API", API_JS], ["gateway", GATEWAY_JS], ["agent", 
 
 // ---------------------------------------------------------------- lifecycle
 
-const TMP = mkdtempSync(join(tmpdir(), "f0-pipeline-"));
-const children = new Set();
-const logs = new Map();
-
-function cleanup() {
-  for (const child of children) {
-    try {
-      child.kill("SIGKILL");
-    } catch {
-      // already gone
-    }
-  }
-  children.clear();
-  rmSync(TMP, { recursive: true, force: true });
-}
-process.on("exit", cleanup);
-process.on("SIGINT", () => process.exit(130));
-process.on("SIGTERM", () => process.exit(143));
-process.on("uncaughtException", (err) => {
-  console.error(err);
-  process.exit(1);
-});
-
-/** Starts a child whose output goes to `<TMP>/<name>.log` (appended across restarts). */
-function startChild(name, cmd, args, env) {
-  const path = join(TMP, `${name}.log`);
-  logs.set(name, path);
-  const out = createWriteStream(path, { flags: "a" });
-  const child = spawn(cmd, args, { cwd: ROOT, env, stdio: ["ignore", "pipe", "pipe"] });
-  child.stdout.pipe(out, { end: false });
-  child.stderr.pipe(out, { end: false });
-  children.add(child);
-  child.on("exit", () => children.delete(child));
-  return child;
-}
-
-function stopChild(child, signal = "SIGKILL") {
-  return new Promise((done) => {
-    if (child.exitCode !== null || child.signalCode !== null) return done();
-    child.once("exit", () => done());
-    child.kill(signal);
-  });
-}
-
-const readLog = (name) => (logs.has(name) ? readFileSync(logs.get(name), "utf8") : "");
-
-function freeTcpPort() {
-  return new Promise((done, fail) => {
-    const srv = net.createServer();
-    srv.on("error", fail);
-    srv.listen(0, "127.0.0.1", () => {
-      const { port } = srv.address();
-      srv.close(() => done(port));
-    });
-  });
-}
-
-function freeUdpPort() {
-  return new Promise((done, fail) => {
-    const sock = createSocket("udp4");
-    sock.on("error", fail);
-    sock.bind(0, "127.0.0.1", () => {
-      const { port } = sock.address();
-      sock.close(() => done(port));
-    });
-  });
-}
-
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-/** Polls `probe` until it returns a truthy value; throws with the last detail after `ms`. */
-async function waitUntil(what, ms, probe, every = 500) {
-  const deadline = Date.now() + ms;
-  let last = "";
-  for (;;) {
-    try {
-      const v = await probe();
-      if (v) return v;
-    } catch (err) {
-      last = err instanceof Error ? err.message : String(err);
-    }
-    if (Date.now() > deadline) throw new Error(`${what}: not within ${ms / 1000} s${last ? ` (${last})` : ""}`);
-    await sleep(every);
-  }
-}
+// Children and the temp directory go on any exit, also SIGKILL of this script (stack.mjs).
+const { dir: TMP, logs, startChild, readLog } = createStack("f0-pipeline-");
 
 // ---------------------------------------------------------------- the stack
 
@@ -590,7 +505,7 @@ try {
       s.on("error", () => done(false));
     }),
   );
-  console.log(`stack up: API :${API_PORT}, gateway :${GW_PORT}, agent ${agent.id} (http_login :${SENSOR_PORT})`);
+  console.log(`stack up: API :${API_PORT}, gateway :${GW_PORT}, agent ${agent.id} (http_login :${SENSOR_PORT}); temp directory ${TMP}`);
 } catch (err) {
   setupError = err instanceof Error ? err.message : String(err);
 }

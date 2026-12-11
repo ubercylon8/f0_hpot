@@ -13,6 +13,7 @@
  *   F0_E2E_KEY=f0k_... node scripts/e2e/settings-ui.mjs
  */
 import { spawn } from "node:child_process";
+import { guard, guardPath, killTree } from "./stack.mjs";
 import { openSync, rmSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -350,18 +351,26 @@ try {
 const API_B_PORT = 18444;
 const VITE_B_PORT = 5174;
 const procs = [];
+// Part B's database, removed on any exit of the suite (its logs are kept for diagnosis).
+for (const suffix of ["", "-wal", "-shm"]) guardPath(`/tmp/f0settings-${RUN}.db${suffix}`);
 
 /** Long-running child with output to a log file (execFile pipe buffers
  *  fill up with vite's startup chatter and stall the child). Uses a
  *  shell because pnpm/npx are shims, not real executables. */
 function spawnLogged(command, cwd, env, logPath) {
   const fd = openSync(logPath, "w");
-  const p = spawn(command, {
-    cwd,
-    env: { ...process.env, ...env },
-    stdio: ["ignore", fd, fd],
-    shell: true,
-  });
+  // A group of its own (the shell, pnpm or npx, and the server they start),
+  // guarded: killed on any exit of this suite, also one that skips the teardown.
+  const p = guard(
+    spawn(command, {
+      cwd,
+      env: { ...process.env, ...env },
+      stdio: ["ignore", fd, fd],
+      shell: true,
+      detached: true,
+    }),
+    { group: true },
+  );
   procs.push(p);
   return p;
 }
@@ -508,7 +517,7 @@ try {
     await browserB.close();
   }
 } finally {
-  for (const p of procs) p.kill();
+  for (const p of procs) killTree(p, "SIGTERM");
   rmSync(`/tmp/f0settings-${RUN}.db`, { force: true });
 }
 

@@ -22,6 +22,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import os from "node:os";
 import path from "node:path";
+import { guard, guardPath, killTree } from "./stack.mjs";
 import {
   CONSOLE,
   agentHeartbeat,
@@ -463,7 +464,7 @@ try {
     await page.waitForSelector("text=signed 3 binary(ies)", { timeout: 60_000 });
     // The PE must now carry an extractable Authenticode signature.
     const exe = path.join(RELEASE_DIR, "f0-deception-agent-windows-amd64.exe");
-    const sigDir = mkdtempSync(path.join(tmpdir(), "f0-sig-"));
+    const sigDir = guardPath(mkdtempSync(path.join(tmpdir(), "f0-sig-")));
     try {
       const out = path.join(sigDir, "sig.der");
       execFileSync("osslsigncode", ["extract-signature", "-in", exe, "-out", out]);
@@ -481,8 +482,9 @@ try {
   });
 
   await check("live agent deploys a token to disk via the console (full loop)", async () => {
-    const home = mkdtempSync(path.join(tmpdir(), "f0-agent-home-"));
-    const targetDir = `/tmp/f0deploy-${RUN}`;
+    // Removed on any exit of the suite, too (the home holds the agent's key).
+    const home = guardPath(mkdtempSync(path.join(tmpdir(), "f0-agent-home-")));
+    const targetDir = guardPath(`/tmp/f0deploy-${RUN}`);
     const bin = path.join(RELEASE_DIR, "f0-deception-agent");
     const api = process.env.F0_E2E_API ?? "http://127.0.0.1:18443";
     // a file-bearing token to deploy
@@ -497,10 +499,15 @@ try {
     const stale = (await apiJson("/api/v1/agents")).find((a) => a.hostname === host);
     if (stale) await apiJson(`/api/v1/agents/${stale.id}/reenroll`, { method: "POST" });
     // spawn the real agent binary in an isolated HOME
-    const child = spawn(bin, ["--server", api, "--enroll", ENROLL], {
-      env: { ...process.env, HOME: home },
-      stdio: ["ignore", "ignore", "ignore"],
-    });
+    // Guarded: killed on any exit of this suite, also one that skips the finally.
+    const child = guard(
+      spawn(bin, ["--server", api, "--enroll", ENROLL], {
+        env: { ...process.env, HOME: home },
+        stdio: ["ignore", "ignore", "ignore"],
+        detached: true,
+      }),
+      { group: true },
+    );
     let spawnError = null;
     child.on("error", (err) => (spawnError = err));
     try {
@@ -556,7 +563,7 @@ try {
       await apiJson(`/api/v1/agents/${agentRow.id}`, { method: "DELETE" });
       rmSync(targetDir, { recursive: true, force: true });
     } finally {
-      child.kill();
+      killTree(child, "SIGTERM");
       rmSync(home, { recursive: true, force: true });
     }
   });
