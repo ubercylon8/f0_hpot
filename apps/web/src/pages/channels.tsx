@@ -4,6 +4,7 @@ import { toast } from "sonner";
 import { tokenTypeSchema, type AlertChannelFilter } from "@f0/deception-shared";
 import { api, type AlertChannel, type ChannelDelivery } from "../api.js";
 import { usePoll } from "@/lib/use-poll";
+import { Can } from "@/lib/session";
 import { clockTime, formatDuration, timeAgo } from "@/lib/time";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { Badge } from "@/components/ui/badge";
@@ -400,9 +401,11 @@ function DeliveriesSheet({
                     </TableCell>
                     <TableCell>
                       {(d.status === "pending" || d.status === "dead") && (
-                        <Button variant="outline" size="sm" onClick={() => void retry(d.id)}>
-                          retry
-                        </Button>
+                        <Can permission="channels:write">
+                          <Button variant="outline" size="sm" onClick={() => void retry(d.id)}>
+                            retry
+                          </Button>
+                        </Can>
                       )}
                     </TableCell>
                   </TableRow>
@@ -501,12 +504,14 @@ function ChannelCard({
               <Badge variant="high">disabled by the old circuit breaker</Badge>
             )}
           </div>
-          <Switch
-            checked={channel.enabled}
-            disabled={busy !== null}
-            onCheckedChange={(v) => void toggle(v)}
-            title={channel.enabled ? "disable channel" : "enable channel"}
-          />
+          <Can permission="channels:write">
+            <Switch
+              checked={channel.enabled}
+              disabled={busy !== null}
+              onCheckedChange={(v) => void toggle(v)}
+              title={channel.enabled ? "disable channel" : "enable channel"}
+            />
+          </Can>
         </div>
         <div className="min-w-0">
           <p className="truncate font-mono text-xs text-muted">{endpointSummary(channel)}</p>
@@ -527,32 +532,36 @@ function ChannelCard({
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Button variant="outline" size="sm" disabled={busy !== null} onClick={() => void test()}>
-            <Send className="h-3.5 w-3.5" />
-            {busy === "test" ? "sending…" : "test"}
-          </Button>
-          <Button variant="ghost" size="sm" disabled={busy !== null} onClick={onEdit}>
-            edit
-          </Button>
+          <Can permission="channels:write">
+            <Button variant="outline" size="sm" disabled={busy !== null} onClick={() => void test()}>
+              <Send className="h-3.5 w-3.5" />
+              {busy === "test" ? "sending…" : "test"}
+            </Button>
+            <Button variant="ghost" size="sm" disabled={busy !== null} onClick={onEdit}>
+              edit
+            </Button>
+          </Can>
           <Button variant="ghost" size="sm" onClick={onDeliveries}>
             deliveries
           </Button>
-          {h.queued > 0 && (
-            <Button variant="outline" size="sm" disabled={busy !== null} onClick={() => void retryNow()}>
-              {busy === "retry" ? "retrying…" : "retry now"}
-            </Button>
-          )}
-          <ConfirmButton
-            label="delete"
-            disabled={busy !== null}
-            onConfirm={() =>
-              void api
-                .deleteChannel(channel.id)
-                .then(onChanged)
-                .then(() => toast.success("channel deleted"))
-                .catch((err: unknown) => toast.error(errText(err)))
-            }
-          />
+          <Can permission="channels:write">
+            {h.queued > 0 && (
+              <Button variant="outline" size="sm" disabled={busy !== null} onClick={() => void retryNow()}>
+                {busy === "retry" ? "retrying…" : "retry now"}
+              </Button>
+            )}
+            <ConfirmButton
+              label="delete"
+              disabled={busy !== null}
+              onConfirm={() =>
+                void api
+                  .deleteChannel(channel.id)
+                  .then(onChanged)
+                  .then(() => toast.success("channel deleted"))
+                  .catch((err: unknown) => toast.error(errText(err)))
+              }
+            />
+          </Can>
         </div>
       </CardContent>
     </Card>
@@ -569,10 +578,12 @@ export function ChannelsPage() {
   return (
     <section className="space-y-4">
       <PageHeader title="Alert Channels" description="Where incident alerts are delivered">
-        <Button onClick={() => setAddOpen(true)}>
-          <Plus className="h-4 w-4" />
-          Add channel
-        </Button>
+        <Can permission="channels:write">
+          <Button onClick={() => setAddOpen(true)}>
+            <Plus className="h-4 w-4" />
+            Add channel
+          </Button>
+        </Can>
       </PageHeader>
       {error && <p className="text-sm text-danger">{error}</p>}
       <div className="space-y-2">

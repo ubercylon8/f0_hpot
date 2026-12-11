@@ -3,6 +3,7 @@ import { DownloadCloud, Hammer, KeyRound, Plus, RefreshCw, ShieldCheck, Terminal
 import { toast } from "sonner";
 import { api, downloadFile, type AgentRow, type Capabilities, type CodeSignCertRow, type DeploymentRow, type EnrollmentTokenRow, type ReleaseKeyRow, type TokenRow } from "../api.js";
 import { usePoll } from "@/lib/use-poll";
+import { Can, useSession } from "@/lib/session";
 import { timeAgo } from "@/lib/time";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { CopyButton } from "@/components/CopyButton";
@@ -357,6 +358,7 @@ function SigningKeysCard() {
   const [version, setVersion] = useState("");
   const [busy, setBusy] = useState(false);
   const sel = useSelection();
+  const canWrite = useSession().can("releases:write");
 
   const reload = () => api.listReleaseKeys().then(setKeys).catch(() => setKeys([]));
   useEffect(() => {
@@ -406,7 +408,7 @@ function SigningKeysCard() {
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-3">
-        {sel.sel.size > 0 && (
+        {canWrite && sel.sel.size > 0 && (
           <SelectionBar
             count={sel.sel.size}
             label="delete keys"
@@ -426,84 +428,94 @@ function SigningKeysCard() {
             }}
           />
         )}
-        <label className="flex items-center gap-2 text-[11px] text-faint">
-          <input
-            type="checkbox"
-            className="h-3 w-3 accent-accent"
-            checked={(keys ?? []).length > 0 && (keys ?? []).every((k) => sel.sel.has(k.id))}
-            onChange={() => sel.toggleAll((keys ?? []).map((k) => k.id))}
-          />
-          select all
-        </label>
-        {(keys ?? []).map((k) => (
-          <div key={k.id} className="flex items-center gap-3 text-xs">
+        {canWrite && (
+          <label className="flex items-center gap-2 text-[11px] text-faint">
             <input
               type="checkbox"
               className="h-3 w-3 accent-accent"
-              checked={sel.sel.has(k.id)}
-              onChange={() => sel.toggle(k.id)}
+              checked={(keys ?? []).length > 0 && (keys ?? []).every((k) => sel.sel.has(k.id))}
+              onChange={() => sel.toggleAll((keys ?? []).map((k) => k.id))}
             />
+            select all
+          </label>
+        )}
+        {(keys ?? []).map((k) => (
+          <div key={k.id} className="flex items-center gap-3 text-xs">
+            {canWrite && (
+              <input
+                type="checkbox"
+                className="h-3 w-3 accent-accent"
+                checked={sel.sel.has(k.id)}
+                onChange={() => sel.toggle(k.id)}
+              />
+            )}
             <Badge variant="outline">{k.label}</Badge>
             <span className="font-mono text-faint">{k.id}</span>
             <span className="min-w-0 flex-1 truncate font-mono text-muted">{k.publicKey}</span>
             <CopyButton value={k.publicKey} label="copy embeddable public key" />
             <span className="shrink-0 text-faint">{new Date(k.createdAt).toLocaleDateString()}</span>
-            <ConfirmButton
-              label="delete"
-              title="delete key (deployed agents keep their embedded public key)"
-              onConfirm={() =>
-                void api
-                  .deleteReleaseKey(k.id)
-                  .then(() => {
-                    toast.success(`key "${k.label}" deleted`);
-                    void reload();
-                  })
-                  .catch((err: unknown) =>
-                    toast.error(err instanceof Error ? err.message : String(err)),
-                  )
-              }
-            />
+            <Can permission="releases:write">
+              <ConfirmButton
+                label="delete"
+                title="delete key (deployed agents keep their embedded public key)"
+                onConfirm={() =>
+                  void api
+                    .deleteReleaseKey(k.id)
+                    .then(() => {
+                      toast.success(`key "${k.label}" deleted`);
+                      void reload();
+                    })
+                    .catch((err: unknown) =>
+                      toast.error(err instanceof Error ? err.message : String(err)),
+                    )
+                }
+              />
+            </Can>
           </div>
         ))}
         {(keys ?? []).length === 0 && (
-          <p className="text-xs text-faint">No signing keys yet — generate one below.</p>
+          <p className="text-xs text-faint">
+            {canWrite ? "No signing keys yet — generate one below." : "No signing keys yet."}
+          </p>
         )}
-        <div className="flex flex-wrap items-center gap-2 pt-1">
-          <Input
-            placeholder="key label (e.g. prod-2026)"
-            value={label}
-            onChange={(e) => setLabel(e.target.value)}
-            className="h-8 w-52"
-          />
-          <Button size="sm" variant="outline" disabled={busy} onClick={() => void generate()}>
-            generate key
-          </Button>
-        </div>
-        {(keys ?? []).length > 0 && (
-          <div className="flex flex-wrap items-center gap-2 border-t border-border pt-3">
-            <Select value={signKey} onValueChange={setSignKey}>
-              <SelectTrigger className="h-8 w-52">
-                <SelectValue placeholder="sign with key…" />
-              </SelectTrigger>
-              <SelectContent>
-                {(keys ?? []).map((k) => (
-                  <SelectItem key={k.id} value={k.id}>
-                    {k.label} ({k.id})
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+        <Can permission="releases:write">
+          <div className="flex flex-wrap items-center gap-2 pt-1">
             <Input
-              placeholder="version (default: dev-<date>)"
-              value={version}
-              onChange={(e) => setVersion(e.target.value)}
+              placeholder="key label (e.g. prod-2026)"
+              value={label}
+              onChange={(e) => setLabel(e.target.value)}
               className="h-8 w-52"
             />
-            <Button size="sm" disabled={busy || !signKey} onClick={() => void sign()}>
-              sign release dir
+            <Button size="sm" variant="outline" disabled={busy} onClick={() => void generate()}>
+              generate key
             </Button>
           </div>
-        )}
+          {(keys ?? []).length > 0 && (
+            <div className="flex flex-wrap items-center gap-2 border-t border-border pt-3">
+              <Select value={signKey} onValueChange={setSignKey}>
+                <SelectTrigger className="h-8 w-52">
+                  <SelectValue placeholder="sign with key…" />
+                </SelectTrigger>
+                <SelectContent>
+                  {(keys ?? []).map((k) => (
+                    <SelectItem key={k.id} value={k.id}>
+                      {k.label} ({k.id})
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <Input
+                placeholder="version (default: dev-<date>)"
+                value={version}
+                onChange={(e) => setVersion(e.target.value)}
+                className="h-8 w-52"
+              />
+              <Button size="sm" disabled={busy || !signKey} onClick={() => void sign()}>
+                sign release dir
+              </Button>
+            </div>
+          )}
+        </Can>
       </CardContent>
     </Card>
   );
@@ -515,6 +527,7 @@ function ReleasesCard() {
   const [version, setVersion] = useState("v1.0.0");
   const [busy, setBusy] = useState(false);
   const sel = useSelection();
+  const canWrite = useSession().can("releases:write");
 
   const [caps, setCaps] = useState<Capabilities | null>(null);
 
@@ -573,31 +586,33 @@ function ReleasesCard() {
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-1.5">
-        <div className="flex flex-wrap items-center gap-2 pb-2">
-          <Input
-            placeholder="v1.0.0"
-            value={version}
-            onChange={(e) => setVersion(e.target.value)}
-            className="h-8 w-36 font-mono"
-          />
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={busy || !canBuild}
-            title={canBuild ? undefined : buildBlockedReason}
-            onClick={() => void build()}
-          >
-            <Hammer className="h-3.5 w-3.5" />
-            {busy ? "building…" : "build binaries"}
-          </Button>
-          {busy && (
-            <span className="text-xs text-faint">cross-compiling 5 platforms, ~1 min</span>
-          )}
-          {!canBuild && buildBlockedReason && (
-            <span className="text-xs text-faint">unavailable — {buildBlockedReason}</span>
-          )}
-        </div>
-        {sel.sel.size > 0 && (
+        <Can permission="releases:write">
+          <div className="flex flex-wrap items-center gap-2 pb-2">
+            <Input
+              placeholder="v1.0.0"
+              value={version}
+              onChange={(e) => setVersion(e.target.value)}
+              className="h-8 w-36 font-mono"
+            />
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={busy || !canBuild}
+              title={canBuild ? undefined : buildBlockedReason}
+              onClick={() => void build()}
+            >
+              <Hammer className="h-3.5 w-3.5" />
+              {busy ? "building…" : "build binaries"}
+            </Button>
+            {busy && (
+              <span className="text-xs text-faint">cross-compiling 5 platforms, ~1 min</span>
+            )}
+            {!canBuild && buildBlockedReason && (
+              <span className="text-xs text-faint">unavailable — {buildBlockedReason}</span>
+            )}
+          </div>
+        </Can>
+        {canWrite && sel.sel.size > 0 && (
           <SelectionBar
             count={sel.sel.size}
             label="delete files"
@@ -613,24 +628,28 @@ function ReleasesCard() {
           <p className="text-xs text-faint">No release binaries found.</p>
         ) : (
           <>
-            <label className="flex items-center gap-2 text-[11px] text-faint">
-              <input
-                type="checkbox"
-                className="h-3 w-3 accent-accent"
-                checked={files.every((f) => sel.sel.has(f.filename))}
-                onChange={() => sel.toggleAll(files.map((f) => f.filename))}
-              />
-              select all
-            </label>
+            {canWrite && (
+              <label className="flex items-center gap-2 text-[11px] text-faint">
+                <input
+                  type="checkbox"
+                  className="h-3 w-3 accent-accent"
+                  checked={files.every((f) => sel.sel.has(f.filename))}
+                  onChange={() => sel.toggleAll(files.map((f) => f.filename))}
+                />
+                select all
+              </label>
+            )}
             {files.map((f) => (
               <div key={f.filename} className="flex items-center justify-between text-sm">
                 <span className="flex items-center gap-2 font-mono text-xs">
-                  <input
-                    type="checkbox"
-                    className="h-3 w-3 accent-accent"
-                    checked={sel.sel.has(f.filename)}
-                    onChange={() => sel.toggle(f.filename)}
-                  />
+                  {canWrite && (
+                    <input
+                      type="checkbox"
+                      className="h-3 w-3 accent-accent"
+                      checked={sel.sel.has(f.filename)}
+                      onChange={() => sel.toggle(f.filename)}
+                    />
+                  )}
                   {f.filename}
                 </span>
                 <span className="flex items-center gap-2 text-xs text-muted">
@@ -648,21 +667,23 @@ function ReleasesCard() {
                   >
                     download
                   </Button>
-                  <ConfirmButton
-                    label="delete"
-                    title={`delete ${f.filename}`}
-                    onConfirm={() =>
-                      void api
-                        .deleteRelease(f.filename)
-                        .then(() => {
-                          toast.success(`deleted ${f.filename}`);
-                          void reload();
-                        })
-                        .catch((err: unknown) =>
-                          toast.error(err instanceof Error ? err.message : String(err)),
-                        )
-                    }
-                  />
+                  <Can permission="releases:write">
+                    <ConfirmButton
+                      label="delete"
+                      title={`delete ${f.filename}`}
+                      onConfirm={() =>
+                        void api
+                          .deleteRelease(f.filename)
+                          .then(() => {
+                            toast.success(`deleted ${f.filename}`);
+                            void reload();
+                          })
+                          .catch((err: unknown) =>
+                            toast.error(err instanceof Error ? err.message : String(err)),
+                          )
+                      }
+                    />
+                  </Can>
                 </span>
               </div>
             ))}
@@ -683,6 +704,7 @@ function CodeSigningCard() {
   const [upPass, setUpPass] = useState("");
   const [busy, setBusy] = useState(false);
   const sel = useSelection();
+  const canWrite = useSession().can("releases:write");
 
   const [caps, setCaps] = useState<Capabilities | null>(null);
   // Two different tools: signing a binary needs osslsigncode, while
@@ -756,7 +778,7 @@ function CodeSigningCard() {
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-3">
-        {sel.sel.size > 0 && (
+        {canWrite && sel.sel.size > 0 && (
           <SelectionBar
             count={sel.sel.size}
             label="delete certs"
@@ -776,23 +798,27 @@ function CodeSigningCard() {
             }}
           />
         )}
-        <label className="flex items-center gap-2 text-[11px] text-faint">
-          <input
-            type="checkbox"
-            className="h-3 w-3 accent-accent"
-            checked={(certs ?? []).length > 0 && (certs ?? []).every((c) => sel.sel.has(c.id))}
-            onChange={() => sel.toggleAll((certs ?? []).map((c) => c.id))}
-          />
-          select all
-        </label>
-        {(certs ?? []).map((c) => (
-          <div key={c.id} className="flex items-center gap-3 text-xs">
+        {canWrite && (
+          <label className="flex items-center gap-2 text-[11px] text-faint">
             <input
               type="checkbox"
               className="h-3 w-3 accent-accent"
-              checked={sel.sel.has(c.id)}
-              onChange={() => sel.toggle(c.id)}
+              checked={(certs ?? []).length > 0 && (certs ?? []).every((c) => sel.sel.has(c.id))}
+              onChange={() => sel.toggleAll((certs ?? []).map((c) => c.id))}
             />
+            select all
+          </label>
+        )}
+        {(certs ?? []).map((c) => (
+          <div key={c.id} className="flex items-center gap-3 text-xs">
+            {canWrite && (
+              <input
+                type="checkbox"
+                className="h-3 w-3 accent-accent"
+                checked={sel.sel.has(c.id)}
+                onChange={() => sel.toggle(c.id)}
+              />
+            )}
             <Badge variant="outline">{c.label}</Badge>
             <span className="min-w-0 flex-1 truncate text-muted" title={c.subject}>
               {c.subject}
@@ -800,101 +826,106 @@ function CodeSigningCard() {
             <span className="shrink-0 text-faint">
               expires {new Date(c.notAfter).toLocaleDateString()}
             </span>
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={busy || !canSign}
-              title={canSign ? undefined : signBlockedReason}
-              onClick={() => {
-                setBusy(true);
-                void api
-                  .codeSignRelease(c.id)
-                  .then((r) =>
-                    toast.success(
-                      `signed ${r.signed.length} binary(ies) with ${c.label}` +
-                        (r.skipped.length ? ` — skipped: ${r.skipped.join(", ")}` : ""),
-                    ),
-                  )
-                  .catch((err: unknown) =>
-                    toast.error(err instanceof Error ? err.message : String(err)),
-                  )
-                  .finally(() => setBusy(false));
-              }}
-            >
-              sign binaries
-            </Button>
-            <ConfirmButton
-              label="delete"
-              busy={busy}
-              onConfirm={() => void run(() => api.deleteCodeSignCert(c.id), `cert "${c.label}" deleted`)}
-            />
+            <Can permission="releases:write">
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={busy || !canSign}
+                title={canSign ? undefined : signBlockedReason}
+                onClick={() => {
+                  setBusy(true);
+                  void api
+                    .codeSignRelease(c.id)
+                    .then((r) =>
+                      toast.success(
+                        `signed ${r.signed.length} binary(ies) with ${c.label}` +
+                          (r.skipped.length ? ` — skipped: ${r.skipped.join(", ")}` : ""),
+                      ),
+                    )
+                    .catch((err: unknown) =>
+                      toast.error(err instanceof Error ? err.message : String(err)),
+                    )
+                    .finally(() => setBusy(false));
+                }}
+              >
+                sign binaries
+              </Button>
+              <ConfirmButton
+                label="delete"
+                busy={busy}
+                onConfirm={() => void run(() => api.deleteCodeSignCert(c.id), `cert "${c.label}" deleted`)}
+              />
+            </Can>
           </div>
         ))}
         {(certs ?? []).length === 0 && (
           <p className="text-xs text-faint">
-            No certificates yet — generate an org-local one below or upload an
-            existing .p12.
+            {canWrite
+              ? "No certificates yet — generate an org-local one below or upload an existing .p12."
+              : "No certificates yet."}
           </p>
         )}
-        <div className="space-y-2 border-t border-border pt-3">
-          <p className="text-[11px] font-medium uppercase tracking-wider text-faint">
-            generate self-signed (org-local)
-          </p>
-          <div className="flex flex-wrap gap-2">
-            <Input placeholder="label" value={label} onChange={(e) => setLabel(e.target.value)} className="h-8 w-36" />
-            <Input placeholder="common name (CN)" value={cn} onChange={(e) => setCn(e.target.value)} className="h-8 min-w-52 flex-1" />
-            <Input type="password" placeholder="passphrase" value={genPass} onChange={(e) => setGenPass(e.target.value)} className="h-8 w-36" />
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={busy || !canManageCerts || !label.trim() || !cn.trim() || genPass.length < 4}
-              title={canManageCerts ? undefined : certBlockedReason}
-              onClick={() =>
-                void run(async () => {
-                  await api.generateCodeSignCert(label.trim(), cn.trim(), genPass);
-                  setLabel("");
-                  setGenPass("");
-                }, `certificate "${label.trim()}" generated`)
-              }
-            >
-              generate
-            </Button>
+        <Can permission="releases:write">
+          <div className="space-y-2 border-t border-border pt-3">
+            <p className="text-[11px] font-medium uppercase tracking-wider text-faint">
+              generate self-signed (org-local)
+            </p>
+            <div className="flex flex-wrap gap-2">
+              <Input placeholder="label" value={label} onChange={(e) => setLabel(e.target.value)} className="h-8 w-36" />
+              <Input placeholder="common name (CN)" value={cn} onChange={(e) => setCn(e.target.value)} className="h-8 min-w-52 flex-1" />
+              <Input type="password" placeholder="passphrase" value={genPass} onChange={(e) => setGenPass(e.target.value)} className="h-8 w-36" />
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={busy || !canManageCerts || !label.trim() || !cn.trim() || genPass.length < 4}
+                title={canManageCerts ? undefined : certBlockedReason}
+                onClick={() =>
+                  void run(async () => {
+                    await api.generateCodeSignCert(label.trim(), cn.trim(), genPass);
+                    setLabel("");
+                    setGenPass("");
+                  }, `certificate "${label.trim()}" generated`)
+                }
+              >
+                generate
+              </Button>
+            </div>
           </div>
-        </div>
-        <div className="space-y-2 border-t border-border pt-3">
-          <p className="text-[11px] font-medium uppercase tracking-wider text-faint">
-            or upload .p12 / .pfx
-          </p>
-          <div className="flex flex-wrap items-center gap-2">
-            <Input placeholder="label" value={upLabel} onChange={(e) => setUpLabel(e.target.value)} className="h-8 w-36" />
-            <Input type="password" placeholder="passphrase" value={upPass} onChange={(e) => setUpPass(e.target.value)} className="h-8 w-36" />
-            {/* `cn` here is the Common Name state, not the class helper. */}
-            <label
-              className={
-                canManageCerts
-                  ? "inline-flex cursor-pointer items-center gap-2"
-                  : "inline-flex cursor-not-allowed items-center gap-2 opacity-50"
-              }
-              title={canManageCerts ? undefined : certBlockedReason}
-            >
-              <input
-                type="file"
-                accept=".p12,.pfx,application/x-pkcs12"
-                className="hidden"
-                disabled={busy || !canManageCerts}
-                onChange={(e) => {
-                  const f = e.target.files?.[0];
-                  if (f) upload(f);
-                  e.target.value = "";
-                }}
-              />
-              <span className="inline-flex h-8 items-center gap-2 rounded-md border border-border bg-raised px-3 text-xs text-foreground hover:bg-overlay">
-                <Upload className="h-3.5 w-3.5" />
-                choose .p12
-              </span>
-            </label>
+          <div className="space-y-2 border-t border-border pt-3">
+            <p className="text-[11px] font-medium uppercase tracking-wider text-faint">
+              or upload .p12 / .pfx
+            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <Input placeholder="label" value={upLabel} onChange={(e) => setUpLabel(e.target.value)} className="h-8 w-36" />
+              <Input type="password" placeholder="passphrase" value={upPass} onChange={(e) => setUpPass(e.target.value)} className="h-8 w-36" />
+              {/* `cn` here is the Common Name state, not the class helper. */}
+              <label
+                className={
+                  canManageCerts
+                    ? "inline-flex cursor-pointer items-center gap-2"
+                    : "inline-flex cursor-not-allowed items-center gap-2 opacity-50"
+                }
+                title={canManageCerts ? undefined : certBlockedReason}
+              >
+                <input
+                  type="file"
+                  accept=".p12,.pfx,application/x-pkcs12"
+                  className="hidden"
+                  disabled={busy || !canManageCerts}
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (f) upload(f);
+                    e.target.value = "";
+                  }}
+                />
+                <span className="inline-flex h-8 items-center gap-2 rounded-md border border-border bg-raised px-3 text-xs text-foreground hover:bg-overlay">
+                  <Upload className="h-3.5 w-3.5" />
+                  choose .p12
+                </span>
+              </label>
+            </div>
           </div>
-        </div>
+        </Can>
       </CardContent>
     </Card>
   );
@@ -1264,6 +1295,7 @@ function AgentDrawer({
   const [editingSensors, setEditingSensors] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
+  const { can } = useSession();
 
   useEffect(() => {
     setMemo(agent?.memo ?? "");
@@ -1307,16 +1339,19 @@ function AgentDrawer({
                     placeholder="e.g. dmz honeypot, rack 3"
                     value={memo}
                     onChange={(e) => setMemo(e.target.value)}
+                    readOnly={!can("agents:write")}
                     className="h-8"
                   />
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={busy || memo === (agent.memo ?? "")}
-                    onClick={() => void act(() => api.patchAgent(agent.id, memo.trim() || null), "memo saved")}
-                  >
-                    save
-                  </Button>
+                  <Can permission="agents:write">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={busy || memo === (agent.memo ?? "")}
+                      onClick={() => void act(() => api.patchAgent(agent.id, memo.trim() || null), "memo saved")}
+                    >
+                      save
+                    </Button>
+                  </Can>
                 </div>
               </div>
 
@@ -1325,13 +1360,15 @@ function AgentDrawer({
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
                   <h3 className="text-xs font-medium uppercase tracking-wider text-faint">Sensors</h3>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={() => setEditingSensors(!editingSensors)}
-                  >
-                    {editingSensors ? "close editor" : "edit sensors"}
-                  </Button>
+                  <Can permission="agents:write">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => setEditingSensors(!editingSensors)}
+                    >
+                      {editingSensors ? "close editor" : "edit sensors"}
+                    </Button>
+                  </Can>
                 </div>
                 {agent.sensors.map((s) => (
                   <div key={s.id} className="flex items-center gap-2.5 text-sm">
@@ -1347,7 +1384,7 @@ function AgentDrawer({
                 {agent.sensors.length === 0 && (
                   <p className="text-xs text-faint">No sensors configured.</p>
                 )}
-                {editingSensors && (
+                {editingSensors && can("agents:write") && (
                   <SensorEditor
                     agentId={agent.id}
                     initial={agent.sensors}
@@ -1359,63 +1396,65 @@ function AgentDrawer({
                 )}
               </div>
 
-              <Separator />
+              <Can permission="agents:write">
+                <Separator />
 
-              <DeployTokenSection agentId={agent.id} />
+                <DeployTokenSection agentId={agent.id} />
 
-              <Separator />
+                <Separator />
 
-              <div className="space-y-2">
-                <h3 className="text-xs font-medium uppercase tracking-wider text-faint">Danger zone</h3>
-                {confirming ? (
-                  <div className="space-y-3 rounded-md border border-danger/30 bg-danger-dim p-3">
-                    <p className="text-xs text-foreground">
-                      Retire <strong>{agent.hostname}</strong>? Its key stops working
-                      immediately and past incidents are kept.
-                    </p>
-                    {/* Retiring is server-side only. Saying so plainly beats
-                        letting an operator assume the host was cleaned up. */}
-                    <p className="text-xs text-muted">
-                      This does not uninstall anything. On its next heartbeat the agent
-                      learns it was retired and shuts its sensors down, but the service
-                      stays installed. To remove it, run on the host:
-                    </p>
-                    <code className="block rounded bg-overlay px-2 py-1 font-mono text-[11px] text-foreground">
-                      {agent.platform.startsWith("windows")
-                        ? "f0-deception-agent-windows-amd64.exe --uninstall"
-                        : "sudo f0-deception-agent --uninstall"}
-                    </code>
-                    <div className="flex gap-2">
-                      <Button
-                        variant="destructive"
-                        size="sm"
-                        disabled={busy}
-                        onClick={() =>
-                          void act(async () => {
-                            await api.deleteAgent(agent.id);
-                            onClose();
-                          }, "agent retired")
-                        }
-                      >
-                        {busy ? "retiring…" : "retire agent"}
-                      </Button>
-                      <Button variant="outline" size="sm" onClick={() => setConfirming(false)}>
-                        cancel
-                      </Button>
+                <div className="space-y-2">
+                  <h3 className="text-xs font-medium uppercase tracking-wider text-faint">Danger zone</h3>
+                  {confirming ? (
+                    <div className="space-y-3 rounded-md border border-danger/30 bg-danger-dim p-3">
+                      <p className="text-xs text-foreground">
+                        Retire <strong>{agent.hostname}</strong>? Its key stops working
+                        immediately and past incidents are kept.
+                      </p>
+                      {/* Retiring is server-side only. Saying so plainly beats
+                          letting an operator assume the host was cleaned up. */}
+                      <p className="text-xs text-muted">
+                        This does not uninstall anything. On its next heartbeat the agent
+                        learns it was retired and shuts its sensors down, but the service
+                        stays installed. To remove it, run on the host:
+                      </p>
+                      <code className="block rounded bg-overlay px-2 py-1 font-mono text-[11px] text-foreground">
+                        {agent.platform.startsWith("windows")
+                          ? "f0-deception-agent-windows-amd64.exe --uninstall"
+                          : "sudo f0-deception-agent --uninstall"}
+                      </code>
+                      <div className="flex gap-2">
+                        <Button
+                          variant="destructive"
+                          size="sm"
+                          disabled={busy}
+                          onClick={() =>
+                            void act(async () => {
+                              await api.deleteAgent(agent.id);
+                              onClose();
+                            }, "agent retired")
+                          }
+                        >
+                          {busy ? "retiring…" : "retire agent"}
+                        </Button>
+                        <Button variant="outline" size="sm" onClick={() => setConfirming(false)}>
+                          cancel
+                        </Button>
+                      </div>
                     </div>
-                  </div>
-                ) : (
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    className="text-danger hover:text-danger"
-                    onClick={() => setConfirming(true)}
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                    retire agent…
-                  </Button>
-                )}
-              </div>
+                  ) : (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="text-danger hover:text-danger"
+                      onClick={() => setConfirming(true)}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      retire agent…
+                    </Button>
+                  )}
+                </div>
+              </Can>
             </SheetBody>
           </>
         )}
@@ -1433,6 +1472,7 @@ export function AgentsPage() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const sel = useSelection();
   const [bulkBusy, setBulkBusy] = useState(false);
+  const canWrite = useSession().can("agents:write");
   const list = agents ?? [];
   const selected = list.find((a) => a.id === selectedId) ?? null;
 
@@ -1449,14 +1489,16 @@ export function AgentsPage() {
   return (
     <section className="space-y-4">
       <PageHeader title="Agents" description="Honeypot fleet, sensors, and releases">
-        <Button onClick={() => setAddOpen(true)}>
-          <Plus className="h-4 w-4" />
-          Add agent
-        </Button>
+        <Can permission="agents:write">
+          <Button onClick={() => setAddOpen(true)}>
+            <Plus className="h-4 w-4" />
+            Add agent
+          </Button>
+        </Can>
       </PageHeader>
       {error && <p className="text-sm text-danger">{error}</p>}
 
-      {sel.sel.size > 0 && (
+      {canWrite && sel.sel.size > 0 && (
         <SelectionBar
           count={sel.sel.size}
           label="retire permanently"
@@ -1472,14 +1514,16 @@ export function AgentsPage() {
         <Table>
           <TableHeader>
             <TableRow>
-              <TableHead className="w-8">
-                <input
-                  type="checkbox"
-                  className="h-3.5 w-3.5 accent-accent"
-                  checked={list.length > 0 && list.every((a) => sel.sel.has(a.id))}
-                  onChange={() => sel.toggleAll(list.map((a) => a.id))}
-                />
-              </TableHead>
+              {canWrite && (
+                <TableHead className="w-8">
+                  <input
+                    type="checkbox"
+                    className="h-3.5 w-3.5 accent-accent"
+                    checked={list.length > 0 && list.every((a) => sel.sel.has(a.id))}
+                    onChange={() => sel.toggleAll(list.map((a) => a.id))}
+                  />
+                </TableHead>
+              )}
               <TableHead>Hostname</TableHead>
               <TableHead>Memo</TableHead>
               <TableHead>Platform</TableHead>
@@ -1491,14 +1535,16 @@ export function AgentsPage() {
           <TableBody>
             {list.map((a) => (
               <TableRow key={a.id} className="cursor-pointer" onClick={() => setSelectedId(a.id)}>
-                <TableCell onClick={(e) => e.stopPropagation()}>
-                  <input
-                    type="checkbox"
-                    className="h-3.5 w-3.5 accent-accent"
-                    checked={sel.sel.has(a.id)}
-                    onChange={() => sel.toggle(a.id)}
-                  />
-                </TableCell>
+                {canWrite && (
+                  <TableCell onClick={(e) => e.stopPropagation()}>
+                    <input
+                      type="checkbox"
+                      className="h-3.5 w-3.5 accent-accent"
+                      checked={sel.sel.has(a.id)}
+                      onChange={() => sel.toggle(a.id)}
+                    />
+                  </TableCell>
+                )}
                 <TableCell className="font-medium">{a.hostname}</TableCell>
                 <TableCell className="max-w-40 truncate text-muted">{a.memo ?? "—"}</TableCell>
                 <TableCell className="text-muted">
@@ -1528,7 +1574,9 @@ export function AgentsPage() {
           <p className="p-5 text-sm text-faint">
             {loading && !agents
               ? "Loading agents…"
-              : "No agents enrolled — use Add agent to get an install one-liner."}
+              : canWrite
+                ? "No agents enrolled — use Add agent to get an install one-liner."
+                : "No agents enrolled."}
           </p>
         )}
       </Card>

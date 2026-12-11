@@ -37,13 +37,13 @@ async function api(path, init = {}, key = ADMIN) {
 
 const post = (path, body) => api(path, { method: "POST", body: JSON.stringify(body) });
 
-// 1. The console key the suites authenticate with. It must be a real key
-//    (not the admin env token) so the settings suite can assert it shows a
-//    last-used time.
+// 1. The console key the suites authenticate with: an admin key, since the
+//    suites drive every control. It must be a real key (not the admin env
+//    token) so the settings suite can assert it shows a last-used time.
 const existingKeys = await api("/api/v1/auth/keys");
 let consoleKey = null;
 if (!existingKeys.some((k) => k.label === "demo-console")) {
-  consoleKey = (await post("/api/v1/auth/keys", { label: "demo-console" })).key;
+  consoleKey = (await post("/api/v1/auth/keys", { label: "demo-console", role: "admin" })).key;
 }
 
 // 2. An agent for the dashboard/deployment checks.

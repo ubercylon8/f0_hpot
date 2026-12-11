@@ -114,7 +114,7 @@ try {
 }
 
 // ---------------------------------------------------------------- Part B
-// Fresh keyless API (no env tokens => open mode) + a vite proxy for it.
+// Fresh keyless API (no env tokens + F0_OPEN_MODE=1 => open mode) + a vite proxy for it.
 const API_B_PORT = 18444;
 const VITE_B_PORT = 5174;
 const procs = [];
@@ -142,6 +142,8 @@ spawnLogged(
     F0_DB_PATH: `/tmp/f0settings-${RUN}.db`,
     F0_API_PORT: String(API_B_PORT),
     F0_GATEWAY_ORIGIN: "http://localhost:18080",
+    // An API with no credentials refuses to start without it.
+    F0_OPEN_MODE: "1",
   },
   `/tmp/f0settings-apib-${RUN}.log`,
 );
