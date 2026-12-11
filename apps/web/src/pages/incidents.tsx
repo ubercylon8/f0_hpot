@@ -204,6 +204,12 @@ function revealFailure(err: unknown): { message: string; allExpired?: true } {
           "The server cannot read the stored value: check that the API runs with the master key (F0_MASTER_KEY) it was sealed with.",
       };
     }
+    if (err.status === 500 && err.code === "audit_unavailable") {
+      return {
+        message:
+          "Nothing was revealed: the reveal could not be recorded in the audit log. Check the API's log and its database, then try again.",
+      };
+    }
     if (err.status === 429) {
       return { message: "Too many reveals: at most 30 a minute. Wait a minute and try again." };
     }
@@ -400,7 +406,9 @@ function IncidentPanel({
         <NotesEditor incident={incident} onSaved={onSaved} />
       ) : (
         incident.notes && (
-          <p className="mt-2 whitespace-pre-wrap text-xs text-warning/80 wrap-anywhere">{incident.notes}</p>
+          <p className="mt-2 whitespace-pre-wrap text-xs text-warning/80 wrap-anywhere">
+            <InertText value={incident.notes} />
+          </p>
         )
       )}
     </>
@@ -567,7 +575,7 @@ export function IncidentsPage() {
       {sourceIp && (
         <div className="flex items-center gap-2">
           <Badge variant="accent" className="gap-1.5">
-            ip: {sourceIp}
+            ip: <InertText value={sourceIp} />
             <button
               className="cursor-pointer hover:text-foreground"
               title="clear IP filter"
@@ -657,7 +665,9 @@ export function IncidentsPage() {
                   </div>
                 )}
                 {i.notes && !isOpen && (
-                  <div className="mt-0.5 truncate text-xs text-warning/80">📝 {i.notes}</div>
+                  <div className="mt-0.5 truncate text-xs text-warning/80">
+                    📝 <InertText value={i.notes} />
+                  </div>
                 )}
                 {isOpen && (
                   <IncidentPanel
@@ -674,7 +684,12 @@ export function IncidentsPage() {
                 <TooltipTrigger asChild>
                   <span className="inline-block max-w-56 cursor-default truncate align-bottom font-mono">
                     <InertText value={sourceIp} />
-                    {geo && <span className="text-faint"> · {geo}</span>}
+                    {geo && (
+                      <span className="text-faint">
+                        {" "}
+                        · <InertText value={geo} />
+                      </span>
+                    )}
                   </span>
                 </TooltipTrigger>
                 <TooltipContent>{geoTitle(i)}</TooltipContent>

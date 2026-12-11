@@ -274,6 +274,9 @@ try {
     await dialog.locator(`code:has-text("${ENROLL}")`).waitFor();
     await dialog.locator(`code:has-text("--install")`).waitFor();
     await dialog.getByTitle("copy one-liner").waitFor();
+    // What happens to a host that is already enrolled: refused, not re-keyed.
+    await dialog.getByText("A host that is already enrolled is refused until you choose Allow re-enrollment in its drawer.").waitFor();
+    if ((await dialog.getByText(/re-keys/).count()) !== 0) throw new Error("the dialog still says a second run re-keys the agent");
     // create a managed per-install token: the one-liner adopts it
     await dialog.getByPlaceholder("label (e.g. dmz-host-01 install)").fill(`e2e-install-${RUN}`);
     await dialog.getByRole("button", { name: "create token" }).click();

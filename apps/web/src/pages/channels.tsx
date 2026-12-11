@@ -1,7 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Plus, Send } from "lucide-react";
 import { toast } from "sonner";
-import { MAX_CONFIG_URL_CHARS, tokenTypeSchema, type AlertChannelFilter } from "@f0/deception-shared";
+import {
+  CHANNEL_SECRET_REQUIRED,
+  MAX_CONFIG_URL_CHARS,
+  tokenTypeSchema,
+  type AlertChannelFilter,
+} from "@f0/deception-shared";
 import { api, ApiError, type AlertChannel, type ChannelDelivery } from "../api.js";
 import { usePoll } from "@/lib/use-poll";
 import { Can } from "@/lib/session";
@@ -158,6 +163,9 @@ function ChannelDialog({
   const [busy, setBusy] = useState(false);
   // The API's own words when it refuses the save (a 400).
   const [refused, setRefused] = useState<string | null>(null);
+  // The API's reason when an edit needs the stored secret typed again (the
+  // channel would send somewhere else, or would send the secret itself).
+  const [secretNeeded, setSecretNeeded] = useState<string | null>(null);
 
   const fields = KIND_FIELDS[kind] ?? [];
 
@@ -191,7 +199,10 @@ function ChannelDialog({
 
   // Label and routing start fresh each time the add dialog opens.
   useEffect(() => {
-    if (open) setRefused(null);
+    if (open) {
+      setRefused(null);
+      setSecretNeeded(null);
+    }
     if (open && !channel) {
       setLabel("");
       setMinSeverity("any");
@@ -234,6 +245,7 @@ function ChannelDialog({
     const filter = Object.keys(f).length > 0 ? f : null;
     setBusy(true);
     setRefused(null);
+    setSecretNeeded(null);
     try {
       if (channel) {
         await api.updateChannel(channel.id, {
@@ -251,7 +263,10 @@ function ChannelDialog({
       onSaved();
       onOpenChange(false);
     } catch (err) {
-      if (err instanceof ApiError && err.status === 400) setRefused(err.message);
+      if (err instanceof ApiError && err.status === 400 && err.code === CHANNEL_SECRET_REQUIRED) {
+        // Shown at the secret field, where the answer goes.
+        setSecretNeeded(err.message.replace(/^400: /, ""));
+      } else if (err instanceof ApiError && err.status === 400) setRefused(err.message);
       else toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
@@ -311,6 +326,11 @@ function ChannelDialog({
                 />
                 {f.hint && <p className="text-xs text-faint">{f.hint}</p>}
                 {tooLong && <p className="text-xs text-danger">{tooLong}</p>}
+                {f.secret && secretNeeded && !(values[f.key] ?? "").trim() && (
+                  <p role="alert" data-testid="channel-secret-required" className="text-xs text-danger">
+                    Not saved: <InertText value={secretNeeded} />.
+                  </p>
+                )}
               </div>
             );
           })}
@@ -610,7 +630,9 @@ function ChannelCard({
           </Can>
         </div>
         <div className="min-w-0">
-          <p className="truncate font-mono text-xs text-muted">{endpointSummary(channel)}</p>
+          <p className="truncate font-mono text-xs text-muted">
+            <InertText value={endpointSummary(channel)} />
+          </p>
           <p className="mt-0.5 text-xs text-muted">{receivesLine(channel)}</p>
           {signing && (
             <p className="mt-0.5 text-xs text-muted">

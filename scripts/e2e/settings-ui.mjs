@@ -7,8 +7,9 @@
  * Security card, and the standing plaintext banner (admin yes, viewer no).
  *
  * Part B (fresh keyless API on :18444 + vite on :5174): open-mode banner,
- * the first key closes open mode and signs the console in with it; then,
- * open mode again, a first key whose sign-in fails stays on screen.
+ * the first key closes open mode and signs the console in with it; that
+ * key, the last one, cannot be revoked (the console shows why); then, on a
+ * second fresh API, a first key whose sign-in fails stays on screen.
  *
  *   F0_E2E_KEY=f0k_... node scripts/e2e/settings-ui.mjs
  */
@@ -356,7 +357,11 @@ const procs = [];
 // Part B's database and logs: an unpredictable directory, removed on any exit
 // of the suite. The logs' last lines are printed first when a part B check fails.
 const PART_B_DIR = makeTempDir("f0-settings-");
-const PART_B_LOGS = { "part B API": path.join(PART_B_DIR, "api.log"), "part B console": path.join(PART_B_DIR, "vite.log") };
+const PART_B_LOGS = {
+  "part B API": path.join(PART_B_DIR, "api.log"),
+  "part B second API": path.join(PART_B_DIR, "api-2.log"),
+  "part B console": path.join(PART_B_DIR, "vite.log"),
+};
 const failuresBeforeB = failures;
 
 /** Long-running child with output to a log file (execFile pipe buffers
@@ -381,18 +386,38 @@ function spawnLogged(command, cwd, env, logPath) {
 }
 
 const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
-spawnLogged(
-  "npx tsx src/server.ts",
-  path.join(repoRoot, "apps/api"),
-  {
-    F0_DB_PATH: path.join(PART_B_DIR, "f0.db"),
-    F0_API_PORT: String(API_B_PORT),
-    F0_GATEWAY_ORIGIN: "http://localhost:18080",
-    // An API with no credentials refuses to start without it.
-    F0_OPEN_MODE: "1",
-  },
-  PART_B_LOGS["part B API"],
-);
+/** A keyless API on API_B_PORT with a database of its own: open mode until its first key. */
+function startApiB(dbName, log) {
+  return spawnLogged(
+    "npx tsx src/server.ts",
+    path.join(repoRoot, "apps/api"),
+    {
+      F0_DB_PATH: path.join(PART_B_DIR, dbName),
+      F0_API_PORT: String(API_B_PORT),
+      F0_GATEWAY_ORIGIN: "http://localhost:18080",
+      // An API with no credentials refuses to start without it.
+      F0_OPEN_MODE: "1",
+    },
+    log,
+  );
+}
+/** Whether anything answers on API_B_PORT. */
+const apiBAnswers = () => fetch(`http://127.0.0.1:${API_B_PORT}/api/v1/status`).then(() => true, () => false);
+/** Stops `child` (its whole group) and waits until API_B_PORT is free. */
+async function stopApiB(child) {
+  killTree(child, "SIGTERM");
+  if (!(await waitExit(child, 15_000))) {
+    killTree(child, "SIGKILL");
+    await waitExit(child, 5_000);
+  }
+  // The API is a grandchild of its group's leader: also wait until its port is closed.
+  for (const until = Date.now() + 10_000; Date.now() < until; ) {
+    if (!(await apiBAnswers())) return;
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  throw new Error(`port ${API_B_PORT} is still answering after the API was stopped`);
+}
+let apiB = startApiB("f0.db", PART_B_LOGS["part B API"]);
 spawnLogged(
   `pnpm dev --port ${VITE_B_PORT} --strictPort`,
   path.join(repoRoot, "apps/web"),
@@ -485,18 +510,38 @@ try {
       await keyRow(pageB, `first-${RUN}`).waitFor();
     });
 
-    await check("first key whose sign-in fails: the key stays on screen with the failure, then signs in", async () => {
+    await check("the last key cannot be revoked: the API answers 409, the console says what to do, open mode stays over", async () => {
       if (!firstKey) throw new Error("no key from the previous check");
-      // Back to open mode: remove the only key, with itself.
-      const keys = await (await fetch(`http://127.0.0.1:${API_B_PORT}/api/v1/auth/keys`, {
-        headers: { authorization: `Bearer ${firstKey}` },
-      })).json();
-      for (const k of keys) {
-        await fetch(`http://127.0.0.1:${API_B_PORT}/api/v1/auth/keys/${k.id}`, {
-          method: "DELETE",
-          headers: { authorization: `Bearer ${firstKey}` },
-        });
+      const keysUrl = `http://127.0.0.1:${API_B_PORT}/api/v1/auth/keys`;
+      const auth = { authorization: `Bearer ${firstKey}` };
+      const keys = await (await fetch(keysUrl, { headers: auth })).json();
+      if (keys.length !== 1) throw new Error(`expected the one key, got ${keys.length}`);
+      const res = await fetch(`${keysUrl}/${keys[0].id}`, { method: "DELETE", headers: auth });
+      const body = await res.json();
+      if (res.status !== 409 || body.error !== "last_admin_key") {
+        throw new Error(`answered ${res.status} ${JSON.stringify(body)}`);
       }
+      if (!/Create another admin key first, or set F0_ADMIN_TOKEN/.test(body.message)) {
+        throw new Error(`the message does not say what to do: ${body.message}`);
+      }
+      // The console shows that message, and the key is still there.
+      const row = keyRow(pageB, `first-${RUN}`);
+      await row.getByRole("button", { name: "revoke", exact: true }).click();
+      await row.getByRole("button", { name: "confirm revoke" }).click();
+      await pageB.getByText(body.message).waitFor();
+      await settle(pageB);
+      await keyRow(pageB, `first-${RUN}`).waitFor();
+      // Still closed: no key, no answer.
+      const anonymous = await fetch(keysUrl);
+      if (anonymous.status !== 401) throw new Error(`an anonymous caller got ${anonymous.status}, not 401`);
+    });
+
+    await check("first key whose sign-in fails: the key stays on screen with the failure, then signs in", async () => {
+      // Open mode again needs an API that has never had a key: a second
+      // one, on a database of its own, behind the same console.
+      await stopApiB(apiB);
+      apiB = startApiB("f0-second.db", PART_B_LOGS["part B second API"]);
+      await waitForHttp(`http://127.0.0.1:${API_B_PORT}/api/v1/status`);
       await pageB.goto(`${B}/settings`);
       await pageB.getByTestId("banner-open-mode").waitFor();
       await pageB.route("**/api/v1/auth/login", (route) => route.abort("failed"));
@@ -533,8 +578,7 @@ try {
   }
   // The API is a grandchild of its group's leader: also wait until its port is closed.
   for (const until = Date.now() + 10_000; Date.now() < until; ) {
-    const open = await fetch(`http://127.0.0.1:${API_B_PORT}/api/v1/status`).then(() => true, () => false);
-    if (!open) break;
+    if (!(await apiBAnswers())) break;
     await new Promise((r) => setTimeout(r, 250));
   }
   if (failures > failuresBeforeB) {

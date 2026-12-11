@@ -15,6 +15,7 @@ import { usePoll } from "@/lib/use-poll";
 import { Can, useSession } from "@/lib/session";
 import { TOKEN_TYPES, tokenFields } from "@/lib/token-types";
 import { incidentSummary } from "@/lib/incident";
+import { InertText } from "@/lib/inert-text";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { CopyButton } from "@/components/CopyButton";
 import { SeverityBadge } from "@/components/SeverityBadge";
@@ -408,8 +409,12 @@ function TokenIncidents({ tokenId }: { tokenId: string }) {
         return (
           <div key={i.id} className="flex items-center gap-2.5 text-xs">
             <SeverityBadge severity={i.severity} />
-            <span className="min-w-0 flex-1 truncate">{label}</span>
-            <span className="font-mono text-muted">{sourceIp}</span>
+            <span className="min-w-0 flex-1 truncate">
+              <InertText value={label} />
+            </span>
+            <span className="font-mono text-muted">
+              <InertText value={sourceIp} />
+            </span>
             <span className="shrink-0 text-faint">{new Date(i.seenAt).toLocaleString()}</span>
           </div>
         );
@@ -469,10 +474,16 @@ function CloneStatusCard({ token, onRecloned }: { token: TokenDetail; onRecloned
           ) : (
             <Badge variant="default">not cloned</Badge>
           )}
-          <span className="min-w-0 flex-1 truncate font-mono text-muted">{target}</span>
+          <span className="min-w-0 flex-1 truncate font-mono text-muted">
+            <InertText value={target} />
+          </span>
           <CopyButton value={target} label="copy target url" />
         </div>
-        {error && <p className="text-danger">{error}</p>}
+        {error && (
+          <p className="text-danger">
+            <InertText value={error} />
+          </p>
+        )}
         {status !== "ok" && (
           <p className="text-faint">
             {"The gateway 404s /<id>/site until a clone succeeds."}
@@ -870,7 +881,9 @@ export function TokensPage() {
                 <TableCell>
                   <Badge variant="outline">{t.type}</Badge>
                 </TableCell>
-                <TableCell className="max-w-56 truncate text-muted">{t.memo ?? "—"}</TableCell>
+                <TableCell className="max-w-56 truncate text-muted">
+                  <InertText value={t.memo ?? "—"} />
+                </TableCell>
                 <TableCell className={t.hitCount ? "font-medium text-accent" : "text-faint"}>
                   {t.hitCount ?? 0}
                 </TableCell>

@@ -158,6 +158,46 @@ try {
     const markers = await page.locator("svg circle title").count();
     if (markers === 0) throw new Error("no incident markers on the map");
   });
+  await check("outside text on the Dashboard is inert, and a source address is one value in its link", async () => {
+    // A source address is whatever the reporter sent: here it holds a
+    // right-to-left override and the characters that end a URL value.
+    const hostileIp = "198.51.100.77\u202E&type=dns#x";
+    const inertTok = await apiJson("/api/v1/tokens", {
+      method: "POST",
+      body: JSON.stringify({ type: "dns", memo: `e2e-dash-inert-${RUN}` }),
+    });
+    // Enough incidents for the address to be among the seven listed.
+    const before = await apiJson("/api/v1/stats");
+    const need = (before.topSourceIps[6]?.count ?? 0) + 1;
+    if (need > 40) throw new Error(`the seventh source address already has ${need - 1} incidents: too many to outnumber here`);
+    for (let i = 0; i < need; i++) {
+      await forwardIncident(inertTok.id, {
+        ...dnsEvent(inertTok.id, hostileIp),
+        dns: { queryName: `\u202Egnp.${inertTok.id}.tokens.example.com`, queryType: "A" },
+      });
+    }
+    await page.goto(CONSOLE);
+    const recent = page.locator("div.rounded-lg.border", { hasText: "Recent incidents" }).first();
+    // The override is shown as its code point, in the label and in the address.
+    await recent.getByText("U+202E").first().waitFor();
+    if ((await recent.getByText("U+202E").count()) < 2) throw new Error("the label or the address is not shown inert");
+    const top = page.locator("div.rounded-lg.border", { hasText: "Top source IPs" }).first();
+    const link = top.getByRole("link", { name: /198\.51\.100\.77/ });
+    await link.waitFor();
+    await link.getByText("U+202E").waitFor();
+    if ((await page.locator("body").innerText()).includes("\u202E")) throw new Error("a raw right-to-left override is on the page");
+    const href = await link.getAttribute("href");
+    if (href !== `/incidents?source_ip=${encodeURIComponent(hostileIp)}`) throw new Error(`the link is ${href}`);
+    await link.click();
+    await page.waitForSelector("text=Trigger events across tokens and sensors");
+    const url = new URL(page.url());
+    if (url.searchParams.get("source_ip") !== hostileIp) throw new Error(`source_ip is ${JSON.stringify(url.searchParams.get("source_ip"))}`);
+    if (url.searchParams.get("type") !== null || url.hash !== "") throw new Error(`the address became more than one value: ${page.url()}`);
+    const chip = page.locator("text=/^ip: /").first();
+    await chip.getByText("U+202E").waitFor();
+    // The filter is that address exactly: its incidents are the ones listed.
+    await page.getByText(`${inertTok.id}.tokens.example.com`).first().waitFor();
+  });
 } finally {
   await browser.close();
 }

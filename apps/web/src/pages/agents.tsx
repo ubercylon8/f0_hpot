@@ -5,7 +5,7 @@ import { toast } from "sonner";
 import { api, ApiError, downloadFile, type AgentRow, type Capabilities, type CodeSignCertRow, type DeploymentRow, type EnrollmentTokenRow, type ReleaseKeyRow, type SensorRow, type TokenRow } from "../api.js";
 import { usePoll } from "@/lib/use-poll";
 import { Can, useSession } from "@/lib/session";
-import { InertText } from "@/lib/inert-text";
+import { InertText, inertString } from "@/lib/inert-text";
 import { clockTime, localDateTime, timeAgo } from "@/lib/time";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { CopyButton } from "@/components/CopyButton";
@@ -564,8 +564,8 @@ function AddAgentDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (
 
           <p className="text-xs text-faint">
             The enrollment token authenticates the host once; the agent receives
-            its own key at enrollment. Re-running with the same hostname re-keys
-            the existing agent.
+            its own key at enrollment. A host that is already enrolled is refused
+            until you choose Allow re-enrollment in its drawer.
           </p>
         </div>
       </DialogContent>
@@ -1458,7 +1458,7 @@ function DeployTokenSection({ agentId }: { agentId: string }) {
           <SelectContent>
             {tokens.map((t) => (
               <SelectItem key={t.id} value={t.id}>
-                {t.type} · {t.memo ?? t.id}
+                {t.type} · <InertText value={t.memo ?? t.id} />
               </SelectItem>
             ))}
           </SelectContent>
@@ -1485,12 +1485,16 @@ function DeployTokenSection({ agentId }: { agentId: string }) {
               <Badge variant="outline" className="font-mono">
                 {d.kind}
               </Badge>
-              <span className="min-w-0 flex-1 truncate font-mono">{d.filename}</span>
-              <span className="max-w-40 truncate text-muted">{d.targetDir}</span>
+              <span className="min-w-0 flex-1 truncate font-mono">
+                <InertText value={d.filename} />
+              </span>
+              <span className="max-w-40 truncate text-muted">
+                <InertText value={d.targetDir} />
+              </span>
               {d.status === "done" ? (
                 <Badge variant="accent">done</Badge>
               ) : d.status === "failed" ? (
-                <Badge variant="high" title={d.error ?? ""}>
+                <Badge variant="high" title={inertString(d.error ?? "")}>
                   failed
                 </Badge>
               ) : (
@@ -1551,7 +1555,7 @@ function AgentDrawer({
                 <OnlineDot agent={agent} />
               </SheetTitle>
               <SheetDescription className="font-mono text-xs">
-                {agent.id} · {agent.platform} · v{agent.version} · last seen{" "}
+                {agent.id} · <InertText value={agent.platform} /> · v<InertText value={agent.version} /> · last seen{" "}
                 {agent.lastSeenAt ? timeAgo(agent.lastSeenAt) : "never"}
               </SheetDescription>
             </SheetHeader>
@@ -1788,9 +1792,11 @@ export function AgentsPage() {
                     </div>
                   )}
                 </TableCell>
-                <TableCell className="max-w-40 truncate text-muted">{a.memo ?? "—"}</TableCell>
+                <TableCell className="max-w-40 truncate text-muted">
+                  <InertText value={a.memo ?? "—"} />
+                </TableCell>
                 <TableCell className="text-muted">
-                  {a.platform} · v{a.version}
+                  <InertText value={a.platform} /> · v<InertText value={a.version} />
                 </TableCell>
                 <TableCell className="max-w-96">
                   <span className="flex flex-col gap-1">

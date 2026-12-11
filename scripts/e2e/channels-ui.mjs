@@ -23,6 +23,7 @@ import {
   SEEDED_CHANNELS,
   apiJson,
   builtConsoleUnderCsp,
+  createKey,
   driveChannelToFailing,
   ensureSeededChannels,
   gwFetch,
@@ -318,6 +319,76 @@ try {
     if (!created) throw new Error("channel not in list");
     if (created.config.secret !== "•••") {
       throw new Error(`secret not masked: ${JSON.stringify(created.config)}`);
+    }
+  });
+
+  await check("editing a webhook: a new URL needs the secret again (said at the secret field, nothing sent), the label alone does not", async () => {
+    const url = `http://127.0.0.1:${http.port}/webhook`;
+    const moved = `http://127.0.0.1:${http.port}/moved`;
+    const openEdit = async (text) => {
+      await card(page, text).getByRole("button", { name: "edit", exact: true }).click();
+      const d = page.getByRole("dialog", { name: "Edit alert channel" });
+      await d.waitFor();
+      return d;
+    };
+    // The label alone: saved, the stored secret untouched and not asked for.
+    let d = await openEdit(url);
+    if ((await field(d, 1).inputValue()) !== "") throw new Error("the secret field is not blank");
+    if ((await field(d, 1).getAttribute("placeholder")) !== "unchanged") throw new Error("the secret field is not marked unchanged");
+    await d.locator("#channel-label").fill("e2e Webhook renamed");
+    await d.getByRole("button", { name: "Save changes", exact: true }).click();
+    await page.waitForSelector("text=channel updated");
+    await settle(page);
+    await card(page, url).getByText("e2e Webhook renamed").waitFor();
+
+    // A new URL with the secret left blank: refused, and the reason is at the secret field.
+    d = await openEdit(url);
+    await field(d, 0).fill(moved);
+    await d.getByRole("button", { name: "Save changes", exact: true }).click();
+    const reason = d.getByTestId("channel-secret-required");
+    await reason.getByText("re-enter the secret when changing where the channel sends").waitFor();
+    const stored = (await apiJson("/api/v1/alert-channels")).find((c) => c.label === "e2e Webhook renamed");
+    if (stored?.config.url !== url) throw new Error(`the channel moved: ${stored?.config.url}`);
+    if (http.requests.some((r) => r.url === "/moved")) throw new Error("something was sent to the new URL");
+
+    // The secret typed again: saved, and the channel signs to the new URL with it.
+    await field(d, 1).fill(SECRET);
+    if ((await reason.count()) !== 0) throw new Error("the reason stays after the secret was typed");
+    await d.getByRole("button", { name: "Save changes", exact: true }).click();
+    await page.waitForSelector("text=channel updated");
+    await settle(page);
+    await card(page, moved).getByRole("button", { name: "test" }).click();
+    const [req] = await until(() => http.requests.filter((r) => r.url === "/moved"), "request to the new URL");
+    if (!validSignature(req.headers["x-f0-signature-256"], SECRET, req.body)) throw new Error("not signed with the re-entered secret");
+  });
+
+  await check("a viewer sees a channel's scheme, host and port and no more of its URL; an admin the whole URL", async () => {
+    const whole = `https://${SEEDED_CHANNELS.webhook}/services/T0/B0/xxx`;
+    await card(page, whole).waitFor();
+    const viewer = await createKey("viewer", `channels viewer ${Date.now().toString(36)}`);
+    const ctx = await signedInContext(browser, viewer.key);
+    try {
+      const v = await ctx.newPage();
+      v.setDefaultTimeout(10_000);
+      await v.goto(`${CONSOLE}/channels`);
+      const seeded = card(v, `https://${SEEDED_CHANNELS.webhook}/…`);
+      await seeded.waitFor();
+      const text = await v.locator("body").innerText();
+      for (const part of ["/services", "T0/B0", "/webhook", "/moved"]) {
+        if (text.includes(part)) throw new Error(`a viewer's Channels page shows ${part}`);
+      }
+      const listed = await (await ctx.request.get(`${CONSOLE}/api/v1/alert-channels`)).json();
+      const urls = listed.map((c) => c.config.url).filter((u) => typeof u === "string");
+      if (urls.length === 0) throw new Error("no channel with a URL in the viewer's list");
+      for (const u of urls) {
+        if (!/^https?:\/\/[^/]+\/…$/.test(u)) throw new Error(`a viewer's list holds ${u}`);
+      }
+      if ((await seeded.getByRole("button", { name: "edit", exact: true }).count()) !== 0) {
+        throw new Error("a viewer is offered edit");
+      }
+    } finally {
+      await ctx.close();
+      await apiJson(`/api/v1/auth/keys/${viewer.id}`, { method: "DELETE" }).catch(() => {});
     }
   });
 

@@ -27,6 +27,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { InertText, inertString } from "@/lib/inert-text";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
@@ -418,16 +419,16 @@ function AccessKeysCard() {
                     className={cn("text-xs", expired && "bg-danger-dim/40 text-muted")}
                   >
                     <TableCell>
-                      <span className="block max-w-56 truncate text-foreground" title={`${k.label} (${k.id})`}>
-                        {k.label}
+                      <span className="block max-w-56 truncate text-foreground" title={inertString(`${k.label} (${k.id})`)}>
+                        <InertText value={k.label} />
                       </span>
                     </TableCell>
                     <TableCell>
                       <Badge variant={k.role === "admin" ? "medium" : "outline"}>{k.role}</Badge>
                     </TableCell>
                     <TableCell>
-                      <span className="block max-w-40 truncate" title={k.createdBy ?? undefined}>
-                        {k.createdBy ?? "—"}
+                      <span className="block max-w-40 truncate" title={k.createdBy ? inertString(k.createdBy) : undefined}>
+                        <InertText value={k.createdBy ?? "—"} />
                       </span>
                     </TableCell>
                     <TableCell title={k.createdAt}>{timeAgo(k.createdAt)}</TableCell>

@@ -18,6 +18,7 @@ import { Activity, Crosshair, DownloadCloud, Server, ShieldAlert, ShieldCheck, S
 import { api, type AgentRow, type AlertChannel, type DashboardStats, type Incident, type ServerStatus, type TokenRow } from "../api.js";
 import { usePoll } from "@/lib/use-poll";
 import { incidentSummary } from "@/lib/incident";
+import { InertText } from "@/lib/inert-text";
 import { timeAgo } from "@/lib/time";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { SeverityBadge } from "@/components/SeverityBadge";
@@ -343,10 +344,10 @@ function BarList({
                   <span className={cn("truncate", mono && "font-mono")}>
                     {r.href ? (
                       <Link className="hover:text-accent hover:underline" to={r.href}>
-                        {r.label}
+                        <InertText value={r.label} />
                       </Link>
                     ) : (
-                      r.label
+                      <InertText value={r.label} />
                     )}
                   </span>
                   <span className="font-mono text-muted">{r.count}</span>
@@ -477,7 +478,7 @@ function GeoMapPanel({
           <div className="flex flex-wrap gap-x-4 gap-y-1 pt-1">
             {countries.slice(0, 5).map((c) => (
               <span key={c.country} className="font-mono text-xs text-muted">
-                {c.country} <span className="text-accent">{c.count}</span>
+                <InertText value={c.country} /> <span className="text-accent">{c.count}</span>
               </span>
             ))}
           </div>
@@ -513,8 +514,12 @@ function RecentIncidents({ incidents }: { incidents: Incident[] }) {
                   className="flex items-center gap-3 text-xs transition-colors hover:text-accent"
                 >
                   <SeverityBadge severity={i.severity} />
-                  <span className="min-w-0 flex-1 truncate">{label}</span>
-                  <span className="hidden font-mono text-muted sm:inline">{sourceIp}</span>
+                  <span className="min-w-0 flex-1 truncate">
+                    <InertText value={label} />
+                  </span>
+                  <span className="hidden font-mono text-muted sm:inline">
+                    <InertText value={sourceIp} />
+                  </span>
                   <span className="shrink-0 text-faint">{timeAgo(i.seenAt)}</span>
                 </Link>
               );
@@ -560,7 +565,7 @@ export function DashboardPage() {
     .filter((t) => (t.hitCount ?? 0) > 0)
     .sort((a, b) => (b.hitCount ?? 0) - (a.hitCount ?? 0))
     .slice(0, 6)
-    .map((t) => ({ label: `${t.id} · ${t.type}`, count: t.hitCount ?? 0, href: `/tokens?id=${t.id}` }));
+    .map((t) => ({ label: `${t.id} · ${t.type}`, count: t.hitCount ?? 0, href: `/tokens?id=${encodeURIComponent(t.id)}` }));
 
   return (
     <section className="space-y-4">
@@ -640,7 +645,8 @@ export function DashboardPage() {
               rows={stats.topSourceIps.slice(0, 7).map((s) => ({
                 label: s.ip,
                 count: s.count,
-                href: `/incidents?source_ip=${s.ip}`,
+                // An agent reports its own source address: it is text, not a URL part.
+                href: `/incidents?source_ip=${encodeURIComponent(s.ip)}`,
               }))}
               mono
             />
@@ -652,7 +658,7 @@ export function DashboardPage() {
               rows={stats.byType.slice(0, 7).map((t) => ({
                 label: t.type,
                 count: t.count,
-                href: `/incidents?type=${t.type}`,
+                href: `/incidents?type=${encodeURIComponent(t.type)}`,
               }))}
               mono
             />
