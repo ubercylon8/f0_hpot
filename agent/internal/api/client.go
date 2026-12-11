@@ -35,12 +35,17 @@ func New(serverURL, agentID, agentKey string) *Client {
 		ServerURL: serverURL,
 		AgentID:   agentID,
 		AgentKey:  agentKey,
-		// Never follow redirects: the agent key must go to the configured
-		// server only, and a redirect answer is a failure to classify.
-		http: &http.Client{
-			Timeout:       httpTimeout,
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		},
+		http:      newHTTPClient(),
+	}
+}
+
+// newHTTPClient never follows redirects: the agent key and the enrollment
+// token must go to the configured server only, and a redirect answer is a
+// failure to classify.
+func newHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout:       httpTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 }
 
@@ -58,12 +63,14 @@ func Enroll(serverURL, enrollmentToken, hostname, platform, version string) (age
 	}
 	req.Header.Set("content-type", "application/json")
 
-	client := &http.Client{Timeout: httpTimeout}
-	res, err := client.Do(req)
+	res, err := newHTTPClient().Do(req)
 	if err != nil {
 		return "", "", fmt.Errorf("enroll: %w", err)
 	}
 	defer res.Body.Close()
+	if res.StatusCode >= 300 && res.StatusCode < 400 {
+		return "", "", fmt.Errorf("enroll: server answered with a redirect (%d) to %q; set the server URL to the address that answers directly", res.StatusCode, res.Header.Get("Location"))
+	}
 
 	var out struct {
 		AgentID  string `json:"agent_id"`

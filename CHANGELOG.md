@@ -39,8 +39,11 @@ every alert is retried until it is delivered or expires. See
   gateway is exempt and each agent has its own bucket of 600 a minute.
 - The gateway records an IPv4-mapped IPv6 source (`::ffff:a.b.c.d`) as
   plain IPv4.
-- The agent no longer follows HTTP redirects on heartbeat or incident
-  report: its key goes to the configured console only.
+- The agent no longer follows HTTP redirects on enrollment, heartbeat or
+  incident report: its enrollment token and key go to the configured
+  console only. Enrolling against an address that redirects (for example
+  `http://` to `https://`) now fails with an error naming the redirect;
+  give the agent the address that answers directly.
 - Agent credentials are accepted only on `POST /api/v1/incidents`, no
   longer on the gateway status route.
 - `POST /api/v1/incidents` refuses (`400`) an event whose `sourceIp` is not
