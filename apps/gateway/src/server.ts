@@ -5,6 +5,13 @@ import { extractTokenHints as extractHostHints } from "./http.js";
 import { artifactResponder } from "./artifacts.js";
 import { parseTrustedProxies } from "./client-ip.js";
 import { matchEventToType } from "@f0/deception-tokens-core";
+import {
+  ForwardQueue,
+  classify,
+  newEventId,
+  parseQueueMax,
+  type ForwardEntry,
+} from "./forward-queue.js";
 
 const baseDomains = (process.env.F0_TOKEN_DOMAINS ?? "tokens.example.com")
   .split(",")
@@ -17,9 +24,75 @@ const apiBaseUrl = process.env.F0_API_BASE_URL ?? "http://127.0.0.1:8443";
 const apiInternalSecret = process.env.F0_INTERNAL_SECRET;
 const trustedProxies = parseTrustedProxies(process.env.F0_TRUSTED_PROXIES);
 
-async function forwardIncident(body: unknown): Promise<void> {
+const forwardQueue = new ForwardQueue({
+  post: postIncident,
+  maxEntries: parseQueueMax(process.env.F0_GATEWAY_QUEUE_MAX),
+});
+
+// On SIGTERM/SIGINT spend up to 5 s delivering what is queued (spec §4.7).
+// `once`: a second signal takes the default action and exits at once.
+async function shutdown(signal: string): Promise<void> {
+  await forwardQueue.flush(5_000);
+  const { queued } = forwardQueue.stats();
+  if (queued > 0) {
+    console.error(`gateway ${signal}: exiting with ${queued} incident forward(s) undelivered`);
+  }
+  forwardQueue.stop();
+  process.exit(0);
+}
+process.once("SIGTERM", () => void shutdown("SIGTERM"));
+process.once("SIGINT", () => void shutdown("SIGINT"));
+
+/** At most one log line per key per minute: a flood must not become a log flood. */
+const lastLogged = new Map<string, number>();
+function logAtMostPerMinute(key: string, message: string): void {
+  const now = Date.now();
+  if (now - (lastLogged.get(key) ?? -Infinity) < 60_000) return;
+  lastLogged.set(key, now);
+  console.error(message);
+}
+
+/** Integer seconds only; the HTTP-date form is ignored (the queue's own backoff applies). */
+function parseRetryAfter(raw: string | null): number | undefined {
+  if (raw === null || !/^\d{1,6}$/.test(raw.trim())) return undefined;
+  return Number(raw.trim());
+}
+
+/**
+ * Read and discard the API's answer (a small JSON document) so the keep-alive
+ * socket goes back to the pool; past 64 KiB, cancel instead of reading on.
+ */
+async function discardBody(res: Response): Promise<void> {
+  const reader = res.body?.getReader();
+  if (!reader) return;
+  let total = 0;
   try {
-    const res = await fetch(`${apiBaseUrl}/api/v1/incidents`, {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return;
+      total += value.byteLength;
+      if (total > 64 * 1024) {
+        await reader.cancel();
+        return;
+      }
+    }
+  } catch {
+    // Timed out or reset mid-body: the status is already known.
+  }
+}
+
+function describeFetchError(err: unknown): string {
+  if (!(err instanceof Error)) return String(err);
+  const code = (err.cause as { code?: unknown } | undefined)?.code;
+  return typeof code === "string" ? `${err.message} (${code})` : err.message;
+}
+
+async function postIncident(
+  entry: ForwardEntry,
+): Promise<{ status: number; retryAfterSec?: number }> {
+  let res: Response;
+  try {
+    res = await fetch(`${apiBaseUrl}/api/v1/incidents`, {
       method: "POST",
       headers: {
         "content-type": "application/json",
@@ -27,15 +100,28 @@ async function forwardIncident(body: unknown): Promise<void> {
           ? { authorization: `Bearer ${apiInternalSecret}` }
           : {}),
       },
-      body: JSON.stringify(body),
+      body: JSON.stringify(entry),
+      signal: AbortSignal.timeout(10_000),
     });
-    // 404 = forwarded candidate isn't a live token id: expected, benign.
-    if (!res.ok && res.status !== 404) {
-      console.error("incident forward failed:", res.status, await res.text());
-    }
   } catch (err) {
-    console.error("incident forward error:", err);
+    logAtMostPerMinute(
+      "error",
+      `incident forward error (will retry): ${describeFetchError(err)}`,
+    );
+    throw err;
   }
+  await discardBody(res);
+  const status = res.status;
+  // 404 = forwarded candidate isn't a live token id: expected, benign.
+  if (status !== 404 && (status < 200 || status >= 300)) {
+    const outcome = classify(status) === "done" ? "not retried" : "will retry";
+    logAtMostPerMinute(
+      `status:${status}`,
+      `incident forward failed: API answered ${status} (${outcome}), event ${entry.eventId}`,
+    );
+  }
+  const retryAfterSec = parseRetryAfter(res.headers.get("retry-after"));
+  return retryAfterSec === undefined ? { status } : { status, retryAfterSec };
 }
 
 function onEvent(event: Parameters<typeof matchEventToType>[0]): void {
@@ -55,12 +141,17 @@ function onEvent(event: Parameters<typeof matchEventToType>[0]): void {
     candidates.add(event.smtp?.to.split("@")[0] ?? "");
   }
   candidates.delete("");
+  // One id per event, shared by its candidates: the API dedupes on
+  // (tokenId, eventId), so a retried post never makes a second incident.
+  let eventId: string | undefined;
   for (const tokenId of candidates) {
     const def = matchEventToType(event, tokenId);
     if (!def) continue;
     const match = def.matchTrigger(event, tokenId);
     if (!match.matched) continue;
-    void forwardIncident({ tokenId, severity: match.severity, event });
+    eventId ??= newEventId();
+    // A refused entry is counted and logged by the queue; never throw here.
+    forwardQueue.enqueue({ eventId, tokenId, severity: match.severity, event });
   }
 }
 

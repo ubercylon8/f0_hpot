@@ -52,6 +52,7 @@ services:
       F0_HTTP_PORT: 80
       F0_DNS_PORT: 53
       F0_SMTP_PORT: ${F0_SMTP_PORT:-2525}
+      F0_GATEWAY_QUEUE_MAX: ${F0_GATEWAY_QUEUE_MAX:-}
     ports:
       # Attacker-facing reach-back — published on the chosen public IP.
       - "${GATEWAY_PUBLISH_IP:-0.0.0.0}:80:80"
