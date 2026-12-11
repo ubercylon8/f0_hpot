@@ -10,8 +10,14 @@
  * every child and removes the temp directory on exit (also on failure and
  * on Ctrl-C). No F0_E2E_KEY and no running stack are needed.
  *
+ * Network exposure: the spawned API, gateway (HTTP, DNS, SMTP) and the agent's
+ * http_login sensor listen on all interfaces (0.0.0.0, or :port for the
+ * sensor), on random free ports, for as long as the script runs. The script's
+ * own traffic, and the webhook sinks it opens, use 127.0.0.1 / localhost
+ * only. Run it on a host whose firewall you trust, or in a container.
+ *
  *   pnpm build && make -C agent build && node scripts/e2e/pipeline.mjs
- *   node scripts/e2e/pipeline.mjs 2 3     # only some checks
+ *   node scripts/e2e/pipeline.mjs 2 3     # only some checks (1-5; anything else exits 2)
  *
  * Checks (spec §6 of the durable-alert-delivery design):
  *   1 console outage   2 channel outage   3 crash   4 burst   5 recovery storm
@@ -35,7 +41,14 @@ const AGENT_BIN = [
   join(ROOT, `agent/bin/f0-deception-agent-${process.platform}-${process.arch === "x64" ? "amd64" : process.arch}`),
 ].find((p) => existsSync(p));
 
+const CHECK_NUMBERS = [1, 2, 3, 4, 5];
 const selected = new Set(process.argv.slice(2).map(Number));
+const unknown = process.argv.slice(2).filter((a) => !CHECK_NUMBERS.includes(Number(a)));
+if (unknown.length > 0) {
+  // A typo must not pass by running nothing.
+  console.error(`unknown check(s): ${unknown.join(" ")}; choose from ${CHECK_NUMBERS.join(" ")}`);
+  process.exit(2);
+}
 const wants = (n) => selected.size === 0 || selected.has(n);
 
 for (const [what, path] of [["API", API_JS], ["gateway", GATEWAY_JS], ["agent", AGENT_BIN]]) {
