@@ -2,10 +2,17 @@ import { createHash, randomBytes } from "node:crypto";
 import { and, asc, desc, eq, gt } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
-import { heartbeatSensorsSchema, MAX_AGENT_SENSORS, sensorKindSchema, type SensorRunState } from "@f0/deception-shared";
+import {
+  heartbeatSensorsSchema,
+  MAX_AGENT_SENSORS,
+  sensorConfigSchema,
+  sensorKindSchema,
+  TOKEN_ID_MAX_LENGTH,
+  type SensorRunState,
+} from "@f0/deception-shared";
 import { getTokenType } from "@f0/deception-tokens-core";
 import type { Db } from "../db/index.js";
-import { agentDeployments, agents, agentSensors, agentTokens, tokens, tokenFiles } from "../db/schema.js";
+import { agentDeployments, agents, agentSensors, agentTokens, tokens } from "../db/schema.js";
 import { newId, newTokenId } from "../ids.js";
 import { hashAgentKey, verifyAgentKey } from "../auth.js";
 import { findEnrollmentCredential, recordEnrollmentUse } from "../enrollment.js";
@@ -16,16 +23,49 @@ import { agentStatus, pollIntervalSeconds } from "../agent-status.js";
 import { hostLabel } from "../alerts/render.js";
 import { generateContextFor } from "./tokens.js";
 import { DEFAULT_LIMIT } from "../rate-limit.js";
+import { decoyBudget, decoyFilesError, deliverSensorConfig, plantableFile, stampModified } from "../decoy-files.js";
 
 const SENSOR_CONFIG_SCHEMA = z
   .array(
     z.object({
       kind: sensorKindSchema,
       enabled: z.boolean().default(true),
-      config: z.record(z.string(), z.unknown()).default({}),
+      // banner, share and files are checked wherever they appear; other
+      // keys are kept as sent (the console keeps keys it does not show).
+      config: sensorConfigSchema.default({}),
     }),
   )
   .max(MAX_AGENT_SENSORS);
+
+/** The most issues, and characters of each, a refused sensor save names. */
+const MAX_ISSUES = 3;
+const MAX_ISSUE_CHARS = 160;
+
+/**
+ * A refused sensor save's issues, each naming its field
+ * (`sensors.0.config.files.2.text: at most 8192 bytes of UTF-8`). A union
+ * of file shapes is described by the shape it came closest to. Cut short,
+ * so that a large value (an unknown key's name, which zod quotes) is not
+ * sent back.
+ */
+function describeIssues(issues: readonly z.core.$ZodIssue[]): string {
+  const flat: string[] = [];
+  const walk = (list: readonly z.core.$ZodIssue[], prefix: PropertyKey[]) => {
+    for (const issue of list) {
+      const path = [...prefix, ...issue.path];
+      if (issue.code === "invalid_union" && issue.errors.length > 0) {
+        const closest = issue.errors.reduce((a, b) => (b.length < a.length ? b : a));
+        walk(closest, path);
+        continue;
+      }
+      const line = `${path.map(String).join(".")}: ${issue.message}`;
+      flat.push(line.length > MAX_ISSUE_CHARS ? `${line.slice(0, MAX_ISSUE_CHARS)}…` : line);
+    }
+  };
+  walk(issues, []);
+  const more = flat.length - MAX_ISSUES;
+  return flat.slice(0, MAX_ISSUES).join("; ") + (more > 0 ? `; and ${more} more` : "");
+}
 
 /** A sensor named a token that can't receive its detections. */
 class SensorTokenError extends Error {}
@@ -331,7 +371,10 @@ export function registerAgentRoutes(
     });
 
     // Sensor configuration is fleet-managed via the console (DB-backed).
-    // The agent echoes each sensor's id back in its state reports.
+    // The agent echoes each sensor's id back in its state reports. A token
+    // file is delivered as its bytes (decoy-files.ts), within one budget
+    // for the whole heartbeat.
+    const budget = decoyBudget();
     const sensors = db
       .select({
         id: agentSensors.id,
@@ -341,7 +384,18 @@ export function registerAgentRoutes(
       })
       .from(agentSensors)
       .where(eq(agentSensors.agentId, agent.id))
-      .all();
+      .all()
+      .map((s) => ({
+        ...s,
+        config:
+          typeof s.config === "object" && s.config !== null && !Array.isArray(s.config)
+            ? deliverSensorConfig(db, s.config as Record<string, unknown>, {
+                agentId: agent.id,
+                budget,
+                log: (m) => request.log.warn(`agent ${agent.id} sensor ${s.id} (${s.kind}): ${m}`),
+              })
+            : s.config,
+      }));
 
     // One-shot token deployments pending for this agent.
     const deployments = db
@@ -458,8 +512,19 @@ export function registerAgentRoutes(
       .object({ sensors: SENSOR_CONFIG_SCHEMA })
       .safeParse(request.body);
     if (!parsed.success) {
-      return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
+      return reply.badRequest(describeIssues(parsed.error.issues));
     }
+    // Names and counts; never a file's content.
+    const files = parsed.data.sensors.flatMap((s) => s.config.files ?? []);
+    request.audit.detail = {
+      sensors: parsed.data.sensors.length,
+      kinds: parsed.data.sensors.map((s) => s.kind),
+      files: files.length,
+      token_files: files.filter((f) => "token_id" in f).length,
+    };
+    const stampAt = new Date(now());
+    // The token files of all the agent's sensors share one budget.
+    const budget = decoyBudget();
     try {
       db.transaction((tx) => {
         tx.delete(agentSensors).where(eq(agentSensors.agentId, id)).run();
@@ -467,6 +532,10 @@ export function registerAgentRoutes(
           const now = new Date().toISOString();
           const supplied = s.config["token_id"];
           let tokenId = typeof supplied === "string" ? supplied.trim() : "";
+          if (tokenId.length > TOKEN_ID_MAX_LENGTH) {
+            // Not echoed: it is no token id, and may be large.
+            throw new SensorTokenError(`sensor "${s.kind}": token_id is not a token id`);
+          }
           if (tokenId) {
             // An id that names nothing receivable is an operator typo, and one
             // that silently swallows every detection. Reject the whole save
@@ -498,13 +567,24 @@ export function registerAgentRoutes(
               })
               .run();
           }
+          const config: Record<string, unknown> = { ...s.config, token_id: tokenId };
+          const decoys = s.config.files;
+          if (decoys !== undefined) {
+            // Stored by reference (token_id); the bytes are read when a
+            // heartbeat delivers them. A token file's token is bound to the
+            // agent as a deployed token is.
+            const problem = decoyFilesError(tx, s.kind, decoys, budget);
+            if (problem !== null) throw new SensorTokenError(problem);
+            config["files"] = stampModified(decoys, tokenId, stampAt);
+            for (const f of decoys) if ("token_id" in f) bindToken(tx, id, f.token_id, now);
+          }
           tx.insert(agentSensors)
             .values({
               id: newId("sns"),
               agentId: id,
               kind: s.kind,
               enabled: s.enabled,
-              config: { ...s.config, token_id: tokenId },
+              config,
               createdAt: now,
             })
             .run();
@@ -612,18 +692,15 @@ interface DeploymentSpec {
 /**
  * Build the deployment payload for a token:
  * - file-bearing tokens (word/excel/pdf/qr/custom_image/sql_injection/
- *   cloned page) deploy their token_files idx 0 bytes;
+ *   cloned page, aws_keys, azure_config) deploy the file they plant
+ *   (plantableFile: the credentials of a cloud token, not its readme);
  * - everything else deploys a .url shortcut pointing at its trigger URL.
  */
 function buildDeployment(db: Db, tokenId: string, tokenType: string): DeploymentSpec | null {
   const sanitize = (f: string) =>
     f.replaceAll("\\", "_").replaceAll("/", "_").replaceAll('"', "_").replaceAll("..", "_");
 
-  const file = db
-    .select()
-    .from(tokenFiles)
-    .where(and(eq(tokenFiles.tokenId, tokenId), eq(tokenFiles.idx, 0)))
-    .get();
+  const file = plantableFile(db, tokenId, tokenType);
   if (file) {
     return { kind: "file", filename: sanitize(file.filename), payload: file.data, url: null };
   }

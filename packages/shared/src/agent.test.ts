@@ -109,15 +109,21 @@ describe("delivered decoy files", () => {
     expect(ok({ name: "a.txt", text: "x" })).toBe(false);
   });
 
+  it("names a token for data and for data only", () => {
+    expect(ok({ name: "a.txt", modified, text: "x", artifact_of: "abc23456" })).toBe(false);
+    expect(ok({ name: "a.docx", modified, data: "eA==" })).toBe(false);
+  });
+
   it("wants data in standard base64, at most 256 KiB decoded", () => {
-    expect(ok({ name: "a.bin", modified, data: "not base64!" })).toBe(false);
+    const art = { name: "a.bin", modified, artifact_of: "abc23456" };
+    expect(ok({ ...art, data: "not base64!" })).toBe(false);
     // n zero bytes in base64: "AAAA" per three, then the padded remainder.
     const zeros = (n: number) => "AAAA".repeat(Math.floor(n / 3)) + ["", "AA==", "AAA="][n % 3];
     const max = zeros(DECOY_FILE_LIMITS.maxArtifactBytes);
     const over = zeros(DECOY_FILE_LIMITS.maxArtifactBytes + 1);
-    expect(ok({ name: "a.bin", modified, data: zeros(3) + "=" })).toBe(false);
-    expect(ok({ name: "a.bin", modified, data: max })).toBe(true);
-    expect(ok({ name: "a.bin", modified, data: over })).toBe(false);
+    expect(ok({ ...art, data: zeros(3) + "=" })).toBe(false);
+    expect(ok({ ...art, data: max })).toBe(true);
+    expect(ok({ ...art, data: over })).toBe(false);
   });
 });
 

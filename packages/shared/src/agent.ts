@@ -187,9 +187,11 @@ const base64DecodedLength = (s: string) =>
   (s.length / 4) * 3 - (s.endsWith("==") ? 2 : s.endsWith("=") ? 1 : 0);
 
 /**
- * A decoy file as the agent receives it: a token's file is rendered to its
- * bytes (`data`) and names the token it belongs to (`artifact_of`, a token
- * id, which the agent checks as tokenIdSchema does).
+ * A decoy file as the agent receives it: inline `text`, or a token's file
+ * rendered to its bytes (`data`) together with the token it belongs to
+ * (`artifact_of`, a token id, which the agent checks as tokenIdSchema
+ * does). A file has exactly one of `text` and `artifact_of`: text names no
+ * token, and every token file names its own.
  */
 export const deliveredDecoyFileSchema = z
   .strictObject({
@@ -205,7 +207,8 @@ export const deliveredDecoyFileSchema = z
       .optional(),
     artifact_of: tokenIdSchema.optional(),
   })
-  .refine((f) => (f.text === undefined) !== (f.data === undefined), "exactly one of text and data");
+  .refine((f) => (f.text === undefined) !== (f.data === undefined), "exactly one of text and data")
+  .refine((f) => (f.text === undefined) !== (f.artifact_of === undefined), "exactly one of text and artifact_of");
 export type DeliveredDecoyFile = z.infer<typeof deliveredDecoyFileSchema>;
 
 /** An SMB share name: no `$` (administrative shares), no spaces. */

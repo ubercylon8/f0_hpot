@@ -166,3 +166,37 @@ describe("P3 matcher and config corrections", () => {
     expect(cfg["strip_assets"]).toBeUndefined();
   });
 });
+
+describe("the file a token plants", () => {
+  // What a host or a share is given of a token (a deployment, a decoy
+  // file): the file at plantFileIndex among those generate() returns.
+  const sample = (def: { generate: (ctx: never) => { file?: { filename: string } }[] }) =>
+    def.generate({
+      tokenId: "tok123",
+      baseDomain: "tokens.example.com",
+      gatewayOrigin: "https://tokens.example.com",
+      config: {},
+    } as never);
+
+  it("every type's plantFileIndex names a file generate() returns", () => {
+    for (const def of listTokenTypes()) {
+      const files = sample(def).filter((a) => a.file !== undefined);
+      if (files.length === 0) {
+        expect(def.plantFileIndex, def.id).toBeUndefined();
+        continue;
+      }
+      expect(files[def.plantFileIndex ?? 0], def.id).toBeDefined();
+    }
+  });
+
+  it("the cloud types plant their credentials", () => {
+    const planted = (id: string) => {
+      const def = getTokenType(id as Parameters<typeof getTokenType>[0])!;
+      const files = sample(def).filter((a) => a.file !== undefined);
+      return files[def.plantFileIndex ?? 0]?.file?.filename;
+    };
+    expect(planted("aws_keys")).toBe("credentials");
+    expect(planted("azure_config")).toBe(".env.azure");
+    expect(planted("word_doc")).toBe("quarterly_report.docx");
+  });
+});

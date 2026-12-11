@@ -50,6 +50,14 @@ export interface TokenTypeDefinition<C = Record<string, unknown>> {
   /** User-facing artifacts (URL to plant, file to download, ...). */
   generate(ctx: GenerateContext): TokenArtifactSpec[];
 
+  /**
+   * Which of the files generate() returns is the one to plant on a host or
+   * a share (a deployment, a decoy file), counted among the artifacts that
+   * carry a `file` (so the token's `token_files` index); 0 when absent.
+   * Absent on a type that returns no file.
+   */
+  plantFileIndex?: number;
+
   /** Decide whether an inbound trigger event belongs to this token. */
   matchTrigger(event: TriggerEvent, tokenId: string): MatchResult;
 }
