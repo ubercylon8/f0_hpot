@@ -102,9 +102,10 @@ func runAgent(ctx context.Context, state config.State) {
 		detail := t.Detail
 		detail["sensor"] = t.Sensor
 		sourceIP, _ := detail["source_ip"].(string)
-		err := client.ReportIncident(api.Incident{
+		res, err := client.ReportIncident(api.Incident{
 			TokenID:  t.TokenID,
 			Severity: t.Severity,
+			EventID:  api.NewEventID(),
 			Event: map[string]interface{}{
 				"kind":      "agent",
 				"tokenHint": t.TokenID,
@@ -115,6 +116,8 @@ func runAgent(ctx context.Context, state config.State) {
 		})
 		if err != nil {
 			log.Printf("report incident: %v", err)
+		} else if !res.Done {
+			log.Printf("report incident: not accepted (status %d)", res.Status)
 		}
 	}
 

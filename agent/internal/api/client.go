@@ -4,10 +4,19 @@ package api
 
 import (
 	"bytes"
+	"crypto/rand"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -26,7 +35,12 @@ func New(serverURL, agentID, agentKey string) *Client {
 		ServerURL: serverURL,
 		AgentID:   agentID,
 		AgentKey:  agentKey,
-		http:      &http.Client{Timeout: httpTimeout},
+		// Never follow redirects: the agent key must go to the configured
+		// server only, and a redirect answer is a failure to classify.
+		http: &http.Client{
+			Timeout:       httpTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
 	}
 }
 
@@ -146,31 +160,91 @@ var ErrRevoked = errors.New("agent revoked")
 
 // Incident is the reportable trigger event. It reuses the gateway's
 // incident ingestion endpoint so all detections flow through one pipeline.
+// EventID is a stable id for this trigger: the API dedupes on (tokenId,
+// eventId), so a retried report never raises a second alert.
 type Incident struct {
 	TokenID  string      `json:"tokenId"`
 	Severity string      `json:"severity"`
+	EventID  string      `json:"eventId,omitempty"`
 	Event    interface{} `json:"event"`
 }
 
-func (c *Client) ReportIncident(inc Incident) error {
+// ReportResult classifies the API's answer to a report. Done means the API
+// has the event or never will (do not retry); otherwise retry later.
+type ReportResult struct {
+	Done       bool
+	Status     int
+	RetryAfter time.Duration
+}
+
+const (
+	maxRetryAfter = 5 * time.Minute
+	maxDrainBytes = 4 << 10
+)
+
+// ReportIncident sends one incident. The error is non-nil only when no HTTP
+// response arrived. Done is true for 2xx and for 4xx other than 401, 403,
+// 408 and 429 (those may clear up; the rest are definitive rejections).
+func (c *Client) ReportIncident(inc Incident) (ReportResult, error) {
 	payload, err := json.Marshal(inc)
 	if err != nil {
-		return err
+		return ReportResult{}, err
 	}
 	req, err := http.NewRequest(http.MethodPost, c.ServerURL+"/api/v1/incidents", bytes.NewReader(payload))
 	if err != nil {
-		return err
+		return ReportResult{}, err
 	}
 	req.Header.Set("authorization", "Bearer "+c.AgentKey)
 	req.Header.Set("x-agent-id", c.AgentID)
 	req.Header.Set("content-type", "application/json")
 	res, err := c.http.Do(req)
 	if err != nil {
-		return err
+		return ReportResult{}, err
 	}
 	defer res.Body.Close()
-	if res.StatusCode >= 300 {
-		return fmt.Errorf("incident report failed (%d)", res.StatusCode)
+	// Drain a bounded amount so the connection can be reused.
+	_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, maxDrainBytes))
+
+	out := ReportResult{Status: res.StatusCode}
+	switch {
+	case res.StatusCode >= 200 && res.StatusCode < 300:
+		out.Done = true
+	case res.StatusCode >= 400 && res.StatusCode < 500:
+		switch res.StatusCode {
+		case 401, 403, 408, 429:
+		default:
+			out.Done = true
+		}
 	}
-	return nil
+	if secs, err := strconv.Atoi(strings.TrimSpace(res.Header.Get("Retry-After"))); err == nil && secs > 0 {
+		out.RetryAfter = maxRetryAfter
+		if secs < int(maxRetryAfter/time.Second) {
+			out.RetryAfter = time.Duration(secs) * time.Second
+		}
+	}
+	return out, nil
+}
+
+var (
+	fallbackCounter atomic.Uint64
+	fallbackLogOnce sync.Once
+)
+
+// NewEventID returns 32 lowercase hex characters from crypto/rand. If the
+// system RNG fails it falls back to a time-and-counter id (unique within
+// this process, not unpredictable) rather than panicking or returning "".
+func NewEventID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		fallbackLogOnce.Do(func() { log.Printf("event id: crypto/rand failed, using fallback ids: %v", err) })
+		return fallbackEventID()
+	}
+	return hex.EncodeToString(b[:])
+}
+
+func fallbackEventID() string {
+	var b [16]byte
+	binary.BigEndian.PutUint64(b[:8], uint64(time.Now().UnixNano()))
+	binary.BigEndian.PutUint64(b[8:], fallbackCounter.Add(1))
+	return hex.EncodeToString(b[:])
 }
