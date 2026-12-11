@@ -454,8 +454,11 @@ step can no longer throw out of the socket handler.
 **Security headers.** The API adds `x-content-type-options: nosniff`,
 `x-frame-options: DENY`, `referrer-policy: no-referrer` and
 `cache-control: no-store` to every `/api` response. The generated Caddyfile
-adds, for the console site: HSTS (one year), a content security policy that
-allows only same-origin scripts, styles, images, fonts and connections
+adds, for the console site: HSTS (one year, on the TLS site only), a content
+security policy that allows only same-origin scripts, fonts and connections,
+same-origin and inline styles (the console's component library injects
+`<style>` elements at run time and cannot use nonces), and same-origin,
+`data:` and `blob:` images and fonts as the bundle needs them
 (`frame-ancestors 'none'`, `base-uri 'self'`, `form-action 'self'`),
 `x-frame-options`, `nosniff`, `referrer-policy` and a `permissions-policy`
 that turns off what the console does not use. The console is checked against
@@ -673,3 +676,30 @@ Shapes used by more than one app are zod schemas in `packages/shared`.
 14. Alert channels may still send to private addresses.
 15. Container hardening ships only if exercised with Docker here.
 16. The audit log is not hash-chained and not forwarded.
+
+Calls made while planning (plan: `docs/superpowers/plans/2026-12-11-security-review-readiness.md`):
+
+17. The content security policy allows inline styles (see §4.9).
+18. The vault split applies to every ingested event's `detail`, not only an
+    agent's; the gateway sends none, so nothing changes for it.
+19. The captured fields are exactly `password` and `hashcat`. What an SSH
+    intruder types after signing in is not vaulted.
+20. The internal (gateway) routes refuse console keys and the admin token.
+21. An agent is answered `422` for any token it was not given, whether or
+    not that token exists, so the answer does not reveal which ids exist. A
+    token it was given and that has since been deleted answers `404` as
+    before.
+22. A refused enrollment does not use up a managed enrollment token.
+23. `GET /auth/keys` stays under `read`: every role can see key labels,
+    roles and expiry, never a key.
+24. A malformed heartbeat `sensors` list, or one over 64 entries, is refused.
+25. Update versions are dotted numbers with an optional `v`; a development
+    build never updates itself.
+26. SSH sensor timeouts: 30 seconds idle, 300 seconds in total.
+27. MCP over HTTP checks the caller's key against `/auth/me` on each request.
+28. Website clone connects to the address it checked, and also refuses
+    carrier-grade NAT, multicast and IPv4-mapped IPv6 addresses.
+29. The installer never adds a master key to an existing `.env`.
+30. Containers run as uid 1000; low ports are opened with a sysctl, since a
+    file capability cannot work together with `no-new-privileges`.
+31. A backfilled credential is dated by when its incident was received.
