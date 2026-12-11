@@ -139,6 +139,60 @@ test("the master key reaches the api service and not the gateway", { skip: needD
   }
 });
 
+test("every service drops all capabilities and forbids new privileges; only init-perms adds any", { skip: needDocker }, () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "compose-"));
+  const envFile = path.join(dir, ".env");
+  writeFileSync(
+    envFile,
+    ["F0_TOKEN_DOMAINS=tokens.example.com", "F0_INTERNAL_SECRET=x-fake", "F0_ADMIN_TOKEN=y-fake", "CONSOLE_DOMAIN=console.example.com", ""].join("\n"),
+  );
+  const r = spawnSync("docker", [
+    "compose", "-f", path.join(DEPLOY, "docker-compose.yml"), "--env-file", envFile, "config", "--format", "json",
+  ], { encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  const { services } = JSON.parse(r.stdout);
+  assert.deepEqual(Object.keys(services).sort(), ["api", "console", "gateway", "init-perms"]);
+  for (const [name, s] of Object.entries(services)) {
+    assert.deepEqual(s.cap_drop, ["ALL"], name);
+    assert.ok((s.security_opt ?? []).includes("no-new-privileges:true"), name);
+  }
+  for (const name of ["api", "gateway", "console"]) {
+    const s = services[name];
+    assert.equal(s.cap_add, undefined, name);
+    assert.equal(s.user, "1000:1000", name);
+  }
+  // Low ports without NET_BIND_SERVICE: the services that bind them lower the threshold in their own namespace.
+  for (const name of ["gateway", "console"]) {
+    assert.equal(services[name].sysctls?.["net.ipv4.ip_unprivileged_port_start"], "0", name);
+  }
+  const init = services["init-perms"];
+  assert.deepEqual([...init.cap_add].sort(), ["CHOWN", "DAC_READ_SEARCH"]);
+  assert.equal(init.user, "0:0");
+  assert.equal(init.network_mode, "none");
+  assert.equal(init.read_only, true);
+  assert.equal(init.restart, "no");
+  for (const name of ["api", "console"]) {
+    assert.equal(services[name].depends_on?.["init-perms"]?.condition, "service_completed_successfully", name);
+  }
+  // Every writable mount of a service is handed over by init-perms first.
+  const handed = new Set(init.volumes.map((v) => v.source));
+  for (const name of ["api", "console"]) {
+    for (const v of services[name].volumes) {
+      if (!v.read_only && v.type !== "tmpfs") assert.ok(handed.has(v.source), `${name}: ${v.source}`);
+    }
+  }
+});
+
+test("the final stage of every service image runs as a non-root user", () => {
+  const stages = readFileSync(path.join(ROOT, "Dockerfile"), "utf8").split(/^FROM /m).slice(1);
+  for (const target of ["api", "gateway", "web"]) {
+    const stage = stages.find((s) => new RegExp(`^\\S+ AS ${target}\\s*$`, "m").test(s.split("\n")[0]));
+    assert.ok(stage, target);
+    const users = [...stage.matchAll(/^USER\s+(\S+)/gm)].map((m) => m[1]);
+    assert.equal(users.at(-1), "1000:1000", target);
+  }
+});
+
 test("every variable of spec 4.12 is in AGENTS.md and deploy/.env.example", () => {
   const vars = [
     "F0_OPEN_MODE", "F0_MASTER_KEY", "F0_MASTER_KEY_FILE", "F0_MASTER_KEY_OLD",

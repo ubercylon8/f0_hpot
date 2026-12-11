@@ -12,13 +12,59 @@ x-env: &shared-env
   # the API/gateway then see the real client behind the proxy.
   F0_TRUSTED_PROXIES: ${F0_PROXY_IP:-172.28.0.10}
 
+# Every service runs as uid 1000 (the images' USER) with no capability, not
+# even in its bounding set, and with no-new-privileges. Low ports are bound
+# through the per-namespace ip_unprivileged_port_start sysctl: NET_BIND_SERVICE
+# would reach a non-root process only as a file capability, which
+# no-new-privileges switches off.
+x-unprivileged: &unprivileged
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+x-low-ports: &low-ports
+  net.ipv4.ip_unprivileged_port_start: "0"
+# The services that write to a volume start only after init-perms succeeded.
+x-after-init-perms: &after-init-perms
+  init-perms:
+    condition: service_completed_successfully
+
 services:
+  # One-shot: gives the volumes and host directories the services write to
+  # (and the imported certificates Caddy reads) to uid 1000, then exits 0.
+  # Needed once after an upgrade from images that ran as root; on every
+  # later start it finds nothing to change. Root, but with CHOWN and
+  # DAC_READ_SEARCH only (to list directories already closed to root), no
+  # network, a read-only root file system, and the API image it reuses.
+  init-perms:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+      target: api
+    user: "0:0"
+    <<: *unprivileged
+    cap_add: [CHOWN, DAC_READ_SEARCH]
+    network_mode: none
+    read_only: true
+    tmpfs:
+      - /tmp
+    restart: "no"
+    entrypoint: ["/usr/local/bin/f0-init-perms"]
+    command: ["/own/api-data", "/own/release-bin", "/own/certs", "/own/caddy-data", "/own/caddy-config"]
+    volumes:
+      - api-data:/own/api-data
+      - ./release-bin:/own/release-bin
+      - ./certs:/own/certs
+      - caddy-data:/own/caddy-data
+      - caddy-config:/own/caddy-config
+
   api:
     build:
       context: ..
       dockerfile: Dockerfile
       target: api
     restart: unless-stopped
+    user: "1000:1000"
+    <<: *unprivileged
+    depends_on: *after-init-perms
     environment:
       <<: *shared-env
       F0_API_PORT: 8443
@@ -58,6 +104,9 @@ services:
       dockerfile: Dockerfile
       target: gateway
     restart: unless-stopped
+    user: "1000:1000"
+    <<: *unprivileged
+    sysctls: *low-ports
     environment:
       <<: *shared-env
       F0_HTTP_PORT: 80
@@ -76,6 +125,10 @@ services:
       dockerfile: Dockerfile
       target: web
     restart: unless-stopped
+    user: "1000:1000"
+    <<: *unprivileged
+    sysctls: *low-ports
+    depends_on: *after-init-perms
     environment:
       API_ORIGIN: http://api:8443
       GATEWAY_ORIGIN: http://gateway:80

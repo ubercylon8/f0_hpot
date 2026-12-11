@@ -139,6 +139,28 @@ docker compose -f deploy/docker-compose.yml up -d --build
 removes the containers and the network only. After that, ordinary upgrades
 are `up -d --build` again.
 
+## Unprivileged services
+
+Every service runs as uid and gid 1000 (the user each image declares) and
+holds no capability, not even in its bounding set, with `no-new-privileges`
+set. The gateway and Caddy bind their low ports (80, 53, 443) through the
+`net.ipv4.ip_unprivileged_port_start` sysctl of their own network namespace.
+
+A one-shot service, `init-perms`, runs before the api and console: it gives
+the api's data volume, `deploy/release-bin`, `deploy/certs` and Caddy's data
+and config volumes to uid 1000, then exits. It runs as root with `CHOWN` and
+`DAC_READ_SEARCH` only, no network and a read-only root file system; it never
+follows a symbolic link, changes only what is not 1000's yet, and on every
+start after the first finds nothing to change. `docker compose ps -a` shows
+it as `exited (0)`: that is expected. If it cannot hand something over it
+exits non-zero, the api and console do not start, and
+`docker compose -f deploy/docker-compose.yml logs init-perms` names the path.
+
+**Upgrading from a version that ran as root:** the first start after the
+upgrade changes the owner of the data volume, Caddy's volumes,
+`deploy/release-bin` and `deploy/certs` on the host to uid 1000. Files put
+into those directories as root later are handed over at the next `up`.
+
 ## Operations
 
 ```sh

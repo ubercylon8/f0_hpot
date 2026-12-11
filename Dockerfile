@@ -32,6 +32,10 @@ ENV NODE_ENV=production
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/packages ./packages
 COPY --from=build /app/apps/api ./apps/api
+# Run by the one-shot init-perms service (compose), as root, to hand the
+# volumes of an install made when the services ran as root to uid 1000.
+COPY --chmod=0755 deploy/init-perms.sh /usr/local/bin/f0-init-perms
+USER 1000:1000
 EXPOSE 8443
 CMD ["node", "apps/api/dist/server.js"]
 
@@ -42,6 +46,8 @@ ENV NODE_ENV=production
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/packages ./packages
 COPY --from=build /app/apps/gateway ./apps/gateway
+# Low ports are bound through the ip_unprivileged_port_start sysctl (compose).
+USER 1000:1000
 EXPOSE 80 53/udp 2525
 CMD ["node", "apps/gateway/dist/server.js"]
 
@@ -50,5 +56,10 @@ FROM node:22-slim AS web-build
 WORKDIR /app
 COPY --from=build /app/apps/web/dist ./dist
 FROM caddy:2-alpine AS web
+# The base image gives the binary a file capability (cap_net_bind_service).
+# Removed: Caddy starts like every other service, as uid 1000 with no
+# capability at all, and binds its low ports through the sysctl in compose.
+RUN setcap -r /usr/bin/caddy
 COPY deploy/Caddyfile /etc/caddy/Caddyfile
 COPY --from=web-build /app/dist /srv/www
+USER 1000:1000

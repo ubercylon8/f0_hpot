@@ -196,7 +196,14 @@ meaning it imports only Node builtins, so it runs on a fresh clone with no
 6. **Launch & health checks** — `docker compose up -d --build`, then
    confirms the API answers through the console proxy, the gateway serves
    HTTP on the public IP, and the gateway's DNS actually answers
-   authoritatively for the token zone.
+   authoritatively for the token zone. Every service runs as uid 1000 and
+   holds no capabilities. A one-shot `init-perms` service runs first, gives
+   the data volume, Caddy's volumes, `deploy/release-bin` and
+   `deploy/certs` to uid 1000, and exits: `exited (0)` in
+   `docker compose ps -a` is expected. On the first start after upgrading
+   from a version that ran as root, this changes the owner of those
+   volumes and host directories to uid 1000 (see `deploy/README.md`,
+   "Unprivileged services").
 7. **Done** — prints the console URL, the one-time admin token, and a
    ready-to-paste command to install your first agent.
 

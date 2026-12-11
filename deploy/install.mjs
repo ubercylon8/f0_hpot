@@ -783,7 +783,14 @@ async function phaseDeploy() {
     info("--dry-run: skipping docker compose up. .env and Caddyfile are ready.");
     return;
   }
-  await compose(["up", "-d", "--build"], "docker compose up -d --build");
+  // init-perms runs first and exits 0 by design; the api and console start
+  // only once it has. If it fails, `up` fails and its log says why.
+  try {
+    await compose(["up", "-d", "--build"], "docker compose up -d --build");
+  } catch (err) {
+    info("if init-perms failed, `docker compose -f deploy/docker-compose.yml logs init-perms` says what it could not hand over.");
+    throw err;
+  }
 
   // API through the console proxy (private mode serves :8080 locally).
   {
