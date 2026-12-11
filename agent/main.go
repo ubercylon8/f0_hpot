@@ -27,6 +27,10 @@ import (
 
 var version = "0.1.0-dev"
 
+// processStart is when this process started: the decoy epoch when none is
+// stored (openKeys).
+var processStart = time.Now()
+
 // updateKeyLine is the --version fingerprint: "none" when no key is embedded,
 // "invalid" when the updater would refuse the embedded key.
 func updateKeyLine() string {
@@ -304,14 +308,19 @@ func openSpool() *spool.Spool {
 // openKeys points the sensors at the key directory under the state
 // directory, so a honeypot presents the same host key and certificate after
 // a restart. If that fails they keep the in-memory default: the sensors
-// still run, with keys that change when the process does.
+// still run, with keys that change when the process does. It also sets the
+// decoy epoch, stored in the same directory: the time this agent was first
+// set up, or this process's start when there is no directory.
 func openKeys() {
 	dir, err := config.KeysDir()
 	if err != nil {
 		log.Printf("keys: cannot use the state directory (%v); host keys and certificates last until this process exits", err)
+		sensors.SetDecoyEpoch(sensors.LoadDecoyEpoch(nil, processStart))
 		return
 	}
-	sensors.SetKeyStore(keystore.Open(dir))
+	ks := keystore.Open(dir)
+	sensors.SetKeyStore(ks)
+	sensors.SetDecoyEpoch(sensors.LoadDecoyEpoch(ks, processStart))
 }
 
 // releaseArtifactName is the manifest key for this platform's binary. It

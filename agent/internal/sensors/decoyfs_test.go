@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/f0rt1ka/f0-deception-agent/internal/keystore"
 )
 
 // captureLog collects the package's log output for the test.
@@ -40,7 +42,7 @@ func TestParseDecoyFilesKeepsTheGoodAndDropsTheRest(t *testing.T) {
 		textEntry("big.txt", strings.Repeat("b", maxDecoyInline+1)),
 		map[string]interface{}{
 			"name": "doc.docx", "data": base64.StdEncoding.EncodeToString([]byte{1, 2, 3}),
-			"artifact_of": "tok",
+			"artifact_of": "abc23456",
 		},
 		map[string]interface{}{"name": "both", "text": "x", "data": "eA=="},
 	))
@@ -51,7 +53,7 @@ func TestParseDecoyFilesKeepsTheGoodAndDropsTheRest(t *testing.T) {
 	if files[0].Name != "notes.txt" || string(files[0].Data) != "hello" || files[0].ArtifactOf != "" {
 		t.Errorf("Files()[0] = %+v", files[0])
 	}
-	if files[1].Name != "doc.docx" || files[1].ArtifactOf != "tok" || !bytes.Equal(files[1].Data, []byte{1, 2, 3}) {
+	if files[1].Name != "doc.docx" || files[1].ArtifactOf != "abc23456" || !bytes.Equal(files[1].Data, []byte{1, 2, 3}) {
 		t.Errorf("Files()[1] = %+v", files[1])
 	}
 	got, ok := fs.Lookup("Notes.TXT")
@@ -120,13 +122,18 @@ func TestParseDecoyFilesChecksTheOtherFields(t *testing.T) {
 		map[string]interface{}{"text": "no name"},
 		map[string]interface{}{"name": "long-ref.bin", "data": "eA==", "artifact_of": strings.Repeat("t", 65)},
 		map[string]interface{}{"name": "num-ref.bin", "data": "eA==", "artifact_of": 7},
+		map[string]interface{}{"name": "upper-ref.bin", "data": "eA==", "artifact_of": "Abc23456"},
+		map[string]interface{}{"name": "o-ref.bin", "data": "eA==", "artifact_of": "tok"},
+		map[string]interface{}{"name": "empty-ref.bin", "data": "eA==", "artifact_of": ""},
+		map[string]interface{}{"name": "max-ref.bin", "data": "eA==", "artifact_of": strings.Repeat("t", 64)},
+		textEntry("nul", "x"),
 		"not an object",
 	))
 	var names []string
 	for _, f := range fs.Files() {
 		names = append(names, f.Name)
 	}
-	want := []string{strings.Repeat("n", maxDecoyName), "inline.txt"}
+	want := []string{strings.Repeat("n", maxDecoyName), "inline.txt", "max-ref.bin"}
 	if strings.Join(names, ",") != strings.Join(want, ",") {
 		t.Errorf("kept %q, want %q", names, want)
 	}
@@ -190,23 +197,109 @@ func TestAMissingModifiedTimeIsStableAndNotNow(t *testing.T) {
 	given := parse("agent-a",
 		map[string]interface{}{"name": "set.txt", "text": "x", "modified": "2024-02-03T04:05:06+02:00"},
 		map[string]interface{}{"name": "bad.txt", "text": "x", "modified": "last tuesday"},
+		map[string]interface{}{"name": "old.txt", "text": "x", "modified": "1979-12-31T23:59:59Z"},
+		map[string]interface{}{"name": "late.txt", "text": "x", "modified": "2100-01-01T00:00:00Z"},
+		map[string]interface{}{"name": "first.txt", "text": "x", "modified": "1980-01-01T00:00:00Z"},
+		map[string]interface{}{"name": "last.txt", "text": "x", "modified": "2099-12-31T23:59:59Z"},
+		// 2099 in its own zone, 2100 in UTC: the UTC year counts.
+		map[string]interface{}{"name": "edge.txt", "text": "x", "modified": "2099-12-31T23:30:00-01:00"},
 	)
 	if want := time.Date(2024, 2, 3, 2, 5, 6, 0, time.UTC); !given[0].Modified.Equal(want) {
 		t.Errorf("set.txt: %v, want %v", given[0].Modified, want)
 	}
-	if given[1].Modified.After(base) {
-		t.Errorf("bad.txt: %v is after %v", given[1].Modified, base)
+	for _, f := range []DecoyFile{given[1], given[2], given[3], given[6]} {
+		if want := defaultDecoyModified("agent-a", f.Name); !f.Modified.Equal(want) {
+			t.Errorf("%s: %v, want the default %v", f.Name, f.Modified, want)
+		}
+	}
+	if want := time.Date(1980, 1, 1, 0, 0, 0, 0, time.UTC); !given[4].Modified.Equal(want) {
+		t.Errorf("first.txt: %v, want %v", given[4].Modified, want)
+	}
+	if want := time.Date(2099, 12, 31, 23, 59, 59, 0, time.UTC); !given[5].Modified.Equal(want) {
+		t.Errorf("last.txt: %v, want %v", given[5].Modified, want)
+	}
+}
+
+func TestSetDecoyEpochMovesTheDefaultTimes(t *testing.T) {
+	captureLog(t)
+	t.Cleanup(func() { SetDecoyEpoch(time.Time{}) })
+	parse := func() DecoyFile {
+		return ParseDecoyFiles(decoyConfig(textEntry("a.txt", "x"))).Files()[0]
+	}
+	before := parse().Modified
+	fixed := time.Date(2025, 6, 1, 0, 0, 0, 0, time.UTC)
+
+	epoch := time.Date(2031, 3, 14, 15, 9, 26, 0, time.UTC)
+	SetDecoyEpoch(epoch)
+	moved := parse().Modified
+	if got, want := moved.Sub(epoch), before.Sub(fixed); got != want {
+		t.Errorf("offset from the epoch is %v, was %v from the fixed one", got, want)
+	}
+	if moved.After(epoch) || moved.Before(epoch.AddDate(0, 0, -299)) {
+		t.Errorf("%v is not in the 300 days up to %v", moved, epoch)
+	}
+
+	SetDecoyEpoch(time.Time{})
+	if got := parse().Modified; !got.Equal(before) {
+		t.Errorf("the zero time did not restore the fixed epoch: %v, want %v", got, before)
+	}
+}
+
+func TestLoadDecoyEpoch(t *testing.T) {
+	logs := captureLog(t)
+	start := time.Date(2030, 1, 2, 3, 4, 5, 600, time.FixedZone("x", 3600))
+	ks := keystore.Open(t.TempDir())
+
+	first := LoadDecoyEpoch(ks, start)
+	if want := time.Date(2030, 1, 2, 2, 4, 5, 0, time.UTC); !first.Equal(want) {
+		t.Fatalf("first load: %v, want %v", first, want)
+	}
+	if again := LoadDecoyEpoch(ks, start.Add(48*time.Hour)); !again.Equal(first) {
+		t.Errorf("second load: %v, want the stored %v", again, first)
+	}
+	if logs.Len() != 0 {
+		t.Errorf("a good load logged: %s", logs)
+	}
+
+	// A value that does not parse, or names a year outside 1980 to 2099,
+	// falls back to the start time and is replaced by it.
+	for _, garbage := range []string{"not a time", "1970-01-01T00:00:00Z", ""} {
+		logs.Reset()
+		if err := ks.Replace(decoyEpochKey, []byte(garbage)); err != nil {
+			t.Fatal(err)
+		}
+		later := start.Add(time.Hour)
+		want := later.UTC().Truncate(time.Second)
+		if got := LoadDecoyEpoch(ks, later); !got.Equal(want) {
+			t.Errorf("%q: %v, want the start time %v", garbage, got, want)
+		}
+		if n := strings.Count(logs.String(), "\n"); n != 1 {
+			t.Errorf("%q: logged %d lines, want 1: %s", garbage, n, logs)
+		}
+		if got := LoadDecoyEpoch(ks, later.Add(time.Hour)); !got.Equal(want) {
+			t.Errorf("%q: the start time was not stored: %v, want %v", garbage, got, want)
+		}
+	}
+
+	logs.Reset()
+	if got, want := LoadDecoyEpoch(nil, start), start.UTC().Truncate(time.Second); !got.Equal(want) {
+		t.Errorf("no store: %v, want %v", got, want)
+	}
+	if n := strings.Count(logs.String(), "\n"); n != 1 {
+		t.Errorf("no store: logged %d lines, want 1: %s", n, logs)
 	}
 }
 
 func TestValidDecoyName(t *testing.T) {
 	for _, name := range []string{"", ".", "..", "a/b", "a\\b", "c:x", "a*", "a?", `a"b`, "a<b", "a>b", "a|b",
-		" a", "a ", "a.", "é.txt", "a\x00b", "a\x7fb", strings.Repeat("n", 65)} {
+		" a", "a ", "a.", "é.txt", "a\x00b", "a\x7fb", strings.Repeat("n", 65),
+		"con", "PRN", "Aux.txt", "nul.tar.gz", "com1", "COM9.log", "lpt1", "Lpt9.doc", "con .txt"} {
 		if validDecoyName(name) {
 			t.Errorf("validDecoyName(%q) = true", name)
 		}
 	}
-	for _, name := range []string{"Q3 forecast (final).docx", "a", ".profile", "a..b", strings.Repeat("n", 64)} {
+	for _, name := range []string{"Q3 forecast (final).docx", "a", ".profile", "a..b", strings.Repeat("n", 64),
+		"console.txt", "com10", "lpt0", "com", "nul_backup.txt", "acon.txt"} {
 		if !validDecoyName(name) {
 			t.Errorf("validDecoyName(%q) = false", name)
 		}

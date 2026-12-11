@@ -357,7 +357,7 @@ func FuzzRDPConn(f *testing.F) {
 
 func FuzzDecoyFiles(f *testing.F) {
 	quietLog(f)
-	f.Add([]byte(`{"agent_id":"a","files":[{"name":"notes.txt","text":"hello"},{"name":"doc.docx","data":"AQID","artifact_of":"tok","modified":"2025-01-02T03:04:05Z"}]}`))
+	f.Add([]byte(`{"agent_id":"a","files":[{"name":"notes.txt","text":"hello"},{"name":"doc.docx","data":"AQID","artifact_of":"abc23456","modified":"2025-01-02T03:04:05Z"}]}`))
 	f.Add([]byte(`{"files":[{"name":"NOTES.txt","text":"x"},{"name":"notes.TXT","text":"y"},{"name":"a/b","text":"z"},{"name":"both","text":"x","data":"eA=="}]}`))
 	f.Add([]byte(`{"files":"notes.txt"}`))
 	f.Add([]byte(`{"files":[1,2,null,{"name":5}]}`))

@@ -70,6 +70,24 @@ describe("decoy files", () => {
     expect(ok([file("n".repeat(64))])).toBe(true);
   });
 
+  it("refuses Windows device names, with or without an extension, in any case", () => {
+    for (const name of ["con", "PRN", "Aux.txt", "nul.tar.gz", "com1", "COM9.log", "lpt1", "Lpt9.doc", "con .txt"])
+      expect(ok([file(name)]), name).toBe(false);
+    for (const name of ["console.txt", "com10", "lpt0", "com", "nul_backup.txt", "acon.txt"])
+      expect(ok([file(name)]), name).toBe(true);
+  });
+
+  it("takes a modified time from 1980 to 2099 only", () => {
+    const at = (modified: string) => ok([{ name: "a.txt", text: "x", modified }]);
+    expect(at("1980-01-01T00:00:00Z")).toBe(true);
+    expect(at("2099-12-31T23:59:59Z")).toBe(true);
+    expect(at("1979-12-31T23:59:59Z")).toBe(false);
+    expect(at("2100-01-01T00:00:00Z")).toBe(false);
+    // The year is the UTC one, as the agent reads it.
+    expect(at("2100-01-01T00:30:00+01:00")).toBe(true);
+    expect(at("1980-01-01T00:30:00+01:00")).toBe(false);
+  });
+
   it("refuses two names that differ only in case", () =>
     expect(ok([file("Notes.txt"), file("notes.TXT")])).toBe(false));
 });
@@ -81,6 +99,11 @@ describe("delivered decoy files", () => {
   it("carries exactly one of text and data", () => {
     expect(ok({ name: "a.txt", modified, text: "x" })).toBe(true);
     expect(ok({ name: "a.docx", modified, data: "eA==", artifact_of: "abc23456" })).toBe(true);
+    expect(ok({ name: "a.docx", modified, data: "eA==", artifact_of: "Abc23456" })).toBe(false);
+    expect(ok({ name: "a.docx", modified, data: "eA==", artifact_of: "" })).toBe(false);
+    expect(ok({ name: "a.docx", modified, data: "eA==", artifact_of: "a".repeat(65) })).toBe(false);
+    expect(ok({ name: "a.txt", modified: "2100-01-01T00:00:00Z", text: "x" })).toBe(false);
+    expect(ok({ name: "nul", modified, text: "x" })).toBe(false);
     expect(ok({ name: "a.txt", modified, text: "x", data: "eA==" })).toBe(false);
     expect(ok({ name: "a.txt", modified })).toBe(false);
     expect(ok({ name: "a.txt", text: "x" })).toBe(false);

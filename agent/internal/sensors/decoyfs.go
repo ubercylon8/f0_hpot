@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -21,12 +22,45 @@ const (
 	maxDecoyInline   = 8 << 10
 	maxDecoyArtifact = 256 << 10
 	maxDecoyName     = 64
-	// maxDecoyRef bounds artifact_of, the id of the token a file belongs to.
-	maxDecoyRef = 64
+	// maxTokenID and tokenIDAlphabet are TOKEN_ID_MAX_LENGTH and
+	// TOKEN_ID_ALPHABET in packages/shared/src/token.ts: artifact_of is a
+	// token id.
+	maxTokenID      = 64
+	tokenIDAlphabet = "23456789abcdefghjkmnpqrstuvwxyz"
+	// A modified time is taken in these years (UTC) only, as
+	// decoyFileSchema takes it.
+	minDecoyYear = 1980
+	maxDecoyYear = 2099
 )
 
-// decoyEpoch is the newest time a file without a configured one is given.
-var decoyEpoch = time.Date(2025, 6, 1, 0, 0, 0, 0, time.UTC)
+// fixedDecoyEpoch is the decoy epoch until SetDecoyEpoch sets one. main
+// sets each agent's own, so the fixed one is for tests.
+var fixedDecoyEpoch = time.Date(2025, 6, 1, 0, 0, 0, 0, time.UTC)
+
+var (
+	decoyEpochMu sync.Mutex
+	decoyEpoch   = fixedDecoyEpoch
+)
+
+// SetDecoyEpoch sets the newest time a file without a configured one is
+// given: the files are dated in the 300 days up to it. A fixed epoch would
+// be the same for every deployment, so main sets the time the agent was
+// first set up (LoadDecoyEpoch). Call it before StartAll; the zero time
+// restores the fixed epoch.
+func SetDecoyEpoch(t time.Time) {
+	if t.IsZero() {
+		t = fixedDecoyEpoch
+	}
+	decoyEpochMu.Lock()
+	defer decoyEpochMu.Unlock()
+	decoyEpoch = t.UTC()
+}
+
+func currentDecoyEpoch() time.Time {
+	decoyEpochMu.Lock()
+	defer decoyEpochMu.Unlock()
+	return decoyEpoch
+}
 
 // A DecoyFile is one file as an intruder sees it. Its size is len(Data).
 type DecoyFile struct {
@@ -115,14 +149,14 @@ func parseDecoyFile(entry interface{}, agentID string) (DecoyFile, error) {
 
 	if ref, present := m["artifact_of"]; present {
 		s, ok := ref.(string)
-		if !ok || len(s) > maxDecoyRef {
-			return DecoyFile{}, fmt.Errorf("artifact_of is not a string of at most %d bytes", maxDecoyRef)
+		if !ok || !validTokenID(s) {
+			return DecoyFile{}, fmt.Errorf("artifact_of is not a token id")
 		}
 		file.ArtifactOf = s
 	}
 
 	if s, ok := m["modified"].(string); ok {
-		if t, err := time.Parse(time.RFC3339, s); err == nil {
+		if t, err := time.Parse(time.RFC3339, s); err == nil && decoyYear(t) {
 			file.Modified = t.UTC()
 		}
 	}
@@ -132,18 +166,49 @@ func parseDecoyFile(entry interface{}, agentID string) (DecoyFile, error) {
 	return file, nil
 }
 
-// defaultDecoyModified is a whole day in the 300 up to decoyEpoch, chosen
-// by the agent and the name: stable across restarts, different between
-// files and between agents, and never the current time.
+// decoyYear reports whether t falls in the years a modified time may name.
+func decoyYear(t time.Time) bool {
+	y := t.UTC().Year()
+	return y >= minDecoyYear && y <= maxDecoyYear
+}
+
+// defaultDecoyModified is a whole number of days, fewer than 300, before
+// the decoy epoch, chosen by the agent and the name: stable across
+// restarts, different between files and between agents, and never the
+// current time.
 func defaultDecoyModified(agentID, name string) time.Time {
 	sum := sha256.Sum256([]byte(agentID + "\x00" + name))
 	days := binary.BigEndian.Uint32(sum[:4]) % 300
-	return decoyEpoch.AddDate(0, 0, -int(days))
+	return currentDecoyEpoch().AddDate(0, 0, -int(days))
+}
+
+// validTokenID is the rule of tokenIdSchema.
+func validTokenID(id string) bool {
+	if len(id) == 0 || len(id) > maxTokenID {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		if strings.IndexByte(tokenIDAlphabet, id[i]) < 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// windowsDevices are the names Windows opens as a device whatever the
+// extension; a share or a shell that listed one would show what no real
+// Windows file system holds.
+var windowsDevices = map[string]bool{
+	"con": true, "prn": true, "aux": true, "nul": true,
+	"com1": true, "com2": true, "com3": true, "com4": true, "com5": true, "com6": true, "com7": true, "com8": true, "com9": true,
+	"lpt1": true, "lpt2": true, "lpt3": true, "lpt4": true, "lpt5": true, "lpt6": true, "lpt7": true, "lpt8": true, "lpt9": true,
 }
 
 // validDecoyName is the rule of decoyFileNameSchema: 1 to 64 printable ASCII
-// characters, none of \ / : * ? " < > |, no leading or trailing space and no
-// trailing dot (which also refuses "." and "..").
+// characters, none of \ / : * ? " < > |, no leading or trailing space, no
+// trailing dot (which also refuses "." and "..") and not a Windows device
+// name: the part before the first dot, trailing spaces dropped, in any
+// case.
 func validDecoyName(name string) bool {
 	if len(name) == 0 || len(name) > maxDecoyName {
 		return false
@@ -154,7 +219,11 @@ func validDecoyName(name string) bool {
 			return false
 		}
 	}
-	return name[0] != ' ' && name[len(name)-1] != ' ' && name[len(name)-1] != '.'
+	if name[0] == ' ' || name[len(name)-1] == ' ' || name[len(name)-1] == '.' {
+		return false
+	}
+	stem, _, _ := strings.Cut(name, ".")
+	return !windowsDevices[asciiLower(strings.TrimRight(stem, " "))]
 }
 
 // asciiLower lowercases A-Z only. strings.ToLower would fold some non-ASCII

@@ -107,9 +107,17 @@ export const DECOY_FILE_LIMITS = {
 const asciiFold = (s: string) => s.replace(/[A-Z]/g, (c) => c.toLowerCase());
 
 /**
+ * Windows device names: the part of a name before its first dot, trailing
+ * spaces dropped, in any case. Windows opens the device, whatever the
+ * extension, so no real share or disk holds such a file.
+ */
+const windowsDeviceName = /^(con|prn|aux|nul|com[1-9]|lpt[1-9]) *(\.|$)/i;
+
+/**
  * A name both an SMB client and a shell can show: printable ASCII, none of
- * the characters Windows refuses in a file name, not `.` or `..`, and no
- * leading or trailing space or trailing dot (Windows strips them).
+ * the characters Windows refuses in a file name, not `.` or `..`, no
+ * leading or trailing space or trailing dot (Windows strips them), and not
+ * a Windows device name.
  */
 export const decoyFileNameSchema = z
   .string()
@@ -119,7 +127,8 @@ export const decoyFileNameSchema = z
   )
   .refine((s) => !/[\\/:*?"<>|]/.test(s), 'none of \\ / : * ? " < > |')
   .refine((s) => !s.startsWith(" ") && !s.endsWith(" "), "no leading or trailing space")
-  .refine((s) => !s.endsWith("."), "no trailing dot, which also refuses . and ..");
+  .refine((s) => !s.endsWith("."), "no trailing dot, which also refuses . and ..")
+  .refine((s) => !windowsDeviceName.test(s), "not a Windows device name");
 export type DecoyFileName = z.infer<typeof decoyFileNameSchema>;
 
 // The package compiles against ES2022 alone; every runtime it runs in (Node,
@@ -128,13 +137,18 @@ declare const TextEncoder: new () => { encode(input: string): Uint8Array };
 const utf8Length = (s: string) => new TextEncoder().encode(s).length;
 
 /**
- * An RFC 3339 time, seconds included: zod alone also takes `T05:06Z`, which
- * the agent's parser (Go's time.RFC3339) refuses.
+ * An RFC 3339 time, seconds included (zod alone also takes `T05:06Z`, which
+ * the agent's parser, Go's time.RFC3339, refuses), in the years 1980 to 2099
+ * UTC, as the agent takes it.
  */
 const decoyTimeSchema = z
   .string()
   .datetime({ offset: true })
-  .regex(/T\d{2}:\d{2}:\d{2}/, "seconds included");
+  .regex(/T\d{2}:\d{2}:\d{2}/, "seconds included")
+  .refine((s) => {
+    const year = new Date(s).getUTCFullYear();
+    return year >= 1980 && year <= 2099;
+  }, "a year from 1980 to 2099");
 
 const inlineTextSchema = z
   .string()
@@ -174,7 +188,8 @@ const base64DecodedLength = (s: string) =>
 
 /**
  * A decoy file as the agent receives it: a token's file is rendered to its
- * bytes (`data`) and names the token it belongs to (`artifact_of`).
+ * bytes (`data`) and names the token it belongs to (`artifact_of`, a token
+ * id, which the agent checks as tokenIdSchema does).
  */
 export const deliveredDecoyFileSchema = z
   .strictObject({
@@ -188,7 +203,7 @@ export const deliveredDecoyFileSchema = z
         "at most 262144 bytes decoded",
       )
       .optional(),
-    artifact_of: z.string().max(64).optional(),
+    artifact_of: tokenIdSchema.optional(),
   })
   .refine((f) => (f.text === undefined) !== (f.data === undefined), "exactly one of text and data");
 export type DeliveredDecoyFile = z.infer<typeof deliveredDecoyFileSchema>;
