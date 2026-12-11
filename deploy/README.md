@@ -37,10 +37,23 @@ it offers `systemctl enable --now docker`.
 | GeoIP download | DB-IP city-lite (~62MB, optional, enables the world map) |
 | Binary build | cross-compile all 5 agent platforms with Go (optional) |
 
-Secrets (`F0_ADMIN_TOKEN`, `F0_INTERNAL_SECRET`, `F0_ENROLLMENT_TOKEN`)
+Secrets (`F0_ADMIN_TOKEN`, `F0_INTERNAL_SECRET`, `F0_ENROLLMENT_TOKEN`,
+and for a new install `F0_MASTER_KEY`)
 are generated for you and written to `deploy/.env` (mode 600). The admin
 token is shown **once** on the final card — the console runs in open mode
 until you create the first API key with it (Settings), so store it.
+
+`F0_MASTER_KEY` encrypts the secrets the API stores. The installer writes it
+once, for a new install, and never changes or adds one on an existing `.env`:
+a database sealed under a key that is then replaced cannot be read. An
+existing install without one is told so and stays unencrypted until you add
+one (see "Encrypting secrets at rest" in `CHANGELOG.md`). It is never printed.
+**Back the `.env` up separately from the database**: a backup that holds both
+protects nothing.
+
+The Caddyfile sends `Content-Security-Policy`, `X-Content-Type-Options`,
+`X-Frame-Options`, `Referrer-Policy` and `Permissions-Policy` for the console,
+and `Strict-Transport-Security` (one year) on the HTTPS site only.
 
 ## DNS records (the installer prints and verifies these)
 

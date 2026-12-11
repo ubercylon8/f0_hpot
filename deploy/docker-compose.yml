@@ -30,6 +30,15 @@ services:
       F0_ENROLLMENT_TOKEN: ${F0_ENROLLMENT_TOKEN:-}
       F0_GEOIP_DB: ${F0_GEOIP_DB:-}
       F0_AGENT_RELEASE_DIR: /release-bin
+      # Encryption of stored secrets, retention, and the opt-in switches.
+      F0_MASTER_KEY: ${F0_MASTER_KEY:-}
+      F0_MASTER_KEY_FILE: ${F0_MASTER_KEY_FILE:-}
+      F0_MASTER_KEY_OLD: ${F0_MASTER_KEY_OLD:-}
+      F0_OPEN_MODE: ${F0_OPEN_MODE:-}
+      F0_CREDENTIAL_RETENTION_DAYS: ${F0_CREDENTIAL_RETENTION_DAYS:-}
+      F0_INCIDENT_RETENTION_DAYS: ${F0_INCIDENT_RETENTION_DAYS:-}
+      F0_AUDIT_RETENTION_DAYS: ${F0_AUDIT_RETENTION_DAYS:-}
+      F0_CLONE_ALLOW_PRIVATE: ${F0_CLONE_ALLOW_PRIVATE:-}
     volumes:
       - api-data:/data
       # GeoIP .mmdb (optional, mounted read-only when present)

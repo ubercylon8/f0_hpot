@@ -25,6 +25,7 @@ import { createInterface } from "node:readline";
 import { randomBytes } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { consoleBlock, parseEnv, resolveSecrets } from "./install-lib.mjs";
 
 const DEPLOY_DIR = fileURLToPath(new URL(".", import.meta.url));
 const REPO_ROOT = path.resolve(DEPLOY_DIR, "..");
@@ -624,25 +625,14 @@ async function phaseQuestions() {
     : false;
 }
 
-function readExistingSecrets() {
-  const secrets = {};
-  if (existsSync(ENV_PATH) && !RECONFIGURE) {
-    const env = readFileSync(ENV_PATH, "utf8");
-    for (const key of ["F0_ADMIN_TOKEN", "F0_INTERNAL_SECRET", "F0_ENROLLMENT_TOKEN"]) {
-      const m = env.match(new RegExp(`^${key}=(.+)$`, "m"));
-      if (m) secrets[key] = m[1].trim();
-    }
-  }
-  for (const key of ["F0_ADMIN_TOKEN", "F0_INTERNAL_SECRET", "F0_ENROLLMENT_TOKEN"]) {
-    if (!secrets[key]) secrets[key] = randomBytes(24).toString("base64");
-  }
-  return secrets;
-}
-
 function phaseSecrets() {
   phase(3, "Secrets & configuration");
   const sp = spinner("generating configuration");
-  const secrets = readExistingSecrets();
+  // An existing .env is always read, --reconfigure included: its secrets and
+  // master key are kept, never regenerated (a replaced key makes the database
+  // unreadable).
+  const existing = existsSync(ENV_PATH) ? parseEnv(readFileSync(ENV_PATH, "utf8")) : null;
+  const { values: secrets, notes } = resolveSecrets(existing, (n) => randomBytes(n).toString("base64"));
   answers.secrets = secrets;
 
   const env = [
@@ -663,6 +653,9 @@ function phaseSecrets() {
     `F0_ADMIN_TOKEN=${secrets.F0_ADMIN_TOKEN}`,
     `F0_INTERNAL_SECRET=${secrets.F0_INTERNAL_SECRET}`,
     `F0_ENROLLMENT_TOKEN=${secrets.F0_ENROLLMENT_TOKEN}`,
+    ...(secrets.F0_MASTER_KEY ? [`F0_MASTER_KEY=${secrets.F0_MASTER_KEY}`] : []),
+    ...(secrets.F0_MASTER_KEY_FILE ? [`F0_MASTER_KEY_FILE=${secrets.F0_MASTER_KEY_FILE}`] : []),
+    ...(secrets.F0_MASTER_KEY_OLD ? [`F0_MASTER_KEY_OLD=${secrets.F0_MASTER_KEY_OLD}`] : []),
     "F0_MAX_ALERTS_PER_MINUTE=1",
     ...(answers.geoip ? ["F0_GEOIP_DB=/geoip/dbip-city-lite.mmdb"] : []),
     "",
@@ -670,6 +663,7 @@ function phaseSecrets() {
   writeFileSync(ENV_PATH, env, { mode: 0o600 });
   chmodSync(ENV_PATH, 0o600);
   sp.succeed(`.env written (${ENV_PATH}, mode 600)`);
+  for (const note of notes) info(note);
 
   renderCaddyfile();
 }
@@ -678,13 +672,6 @@ function renderCaddyfile() {
   const sp = spinner("rendering Caddyfile");
   const globalOpts =
     answers.acmeEmail ? `{\n\temail {$ACME_EMAIL}\n}\n\n` : "";
-  // Public console: the gateway owns host :80 (token reach-backs need raw
-  // source IPs), so HTTP-01 can never be answered — use TLS-ALPN-01 on :443.
-  const consoleBlock =
-    answers.consoleMode === "public"
-      ? `{$CONSOLE_DOMAIN} {\n\ttls {\n\t\tissuer acme {\n\t\t\temail {$ACME_EMAIL}\n\t\t\tdisable_http_challenge\n\t\t}\n\t}\n\tencode gzip\n\thandle /api/* {\n\t\treverse_proxy {$API_ORIGIN}\n\t}\n\thandle {\n\t\troot * /srv/www\n\t\ttry_files {path} /index.html\n\t\tfile_server\n\t}\n}`
-      : `:8080 {\n\tencode gzip\n\thandle /api/* {\n\t\treverse_proxy {$API_ORIGIN}\n\t}\n\thandle {\n\t\troot * /srv/www\n\t\ttry_files {path} /index.html\n\t\tfile_server\n\t}\n}`;
-
   let tokenBlock = "";
   if (answers.tlsMode === "import") {
     mkdirSync(path.join(DEPLOY_DIR, "certs"), { recursive: true });
@@ -700,7 +687,7 @@ function renderCaddyfile() {
     path.join(DEPLOY_DIR, "Caddyfile"),
     globalOpts +
       template
-        .replaceAll("{{CONSOLE_BLOCK}}", consoleBlock)
+        .replaceAll("{{CONSOLE_BLOCK}}", consoleBlock(answers.consoleMode))
         .replaceAll("{{TOKEN_BLOCK}}", tokenBlock),
   );
   sp.succeed(`Caddyfile rendered (console: ${answers.consoleMode}, tokens: ${answers.tlsMode})`);

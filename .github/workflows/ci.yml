@@ -43,6 +43,9 @@ jobs:
       - name: Test
         run: pnpm test
 
+      - name: Installer tests
+        run: node --test deploy/
+
   agent:
     name: Go agent — vet, test, build
     runs-on: ubuntu-latest
