@@ -1,6 +1,7 @@
 import Fastify from "fastify";
 import sensible from "@fastify/sensible";
 import rateLimit from "@fastify/rate-limit";
+import { retentionStatusSchema } from "@f0/deception-shared";
 import { createDb, migrate } from "./db/index.js";
 import { registerTokenRoutes } from "./routes/tokens.js";
 import { registerAlertRoutes } from "./routes/alerts.js";
@@ -28,6 +29,7 @@ import { initSealing } from "./sealing.js";
 import { SEALED_COLUMNS, sealAllPlaintext, scrubIfPending, scrubPending } from "./sealed-columns.js";
 import { createGeoLookup } from "./geoip.js";
 import { backfillVault } from "./vault.js";
+import { retentionConfig, RetentionSweep } from "./retention.js";
 import {
   AGENT_INCIDENT_LIMIT,
   DEFAULT_LIMIT,
@@ -47,6 +49,9 @@ export function buildServer(
   opts: { dbPath?: string; senders?: Record<string, AlertSender>; now?: () => number } = {},
 ) {
   const now = opts.now ?? Date.now;
+  // Refuses (StartupError) a retention that is not a whole number of days,
+  // before anything touches the database.
+  const retention = retentionStatusSchema.parse(retentionConfig(process.env));
   const dbPath = opts.dbPath ?? process.env.F0_DB_PATH ?? "./f0_deception.db";
   const db = createDb(dbPath);
   migrate(db);
@@ -139,9 +144,13 @@ export function buildServer(
   const pipeline = new AlertPipeline(db, worker, throttle, { maxAgeHours, now, senders, sealer });
   const health = new ChannelHealth(db, { maxAgeHours, now });
   const gatewayMonitor = new GatewayMonitor(db, { maxAgeHours, now, onAlert: () => worker.nudge() });
-  // The one onTick hook: the vault backfill, the sweep, the gateway check
-  // and the channel health check are independent, so a throw from one must
-  // not skip the others.
+  const retentionSweep = new RetentionSweep(db, retention, {
+    info: (m) => app.log.info(m),
+    error: (m) => app.log.error(m),
+  });
+  // The one onTick hook: the vault backfill, the retention sweep, the
+  // pipeline sweep, the gateway check and the channel health check are
+  // independent, so a throw from one must not skip the others.
   worker.setHooks({
     onTick: (t) => {
       try {
@@ -150,6 +159,13 @@ export function buildServer(
         backfillVault(db, sealer, undefined, { info: (m) => app.log.info(m), error: (m) => app.log.error(m) });
       } catch (err) {
         app.log.error({ err }, "vault backfill failed");
+      }
+      try {
+        // At most hourly (the first tick after a start runs it); after the
+        // backfill, so values it moves this tick are swept by their age.
+        retentionSweep.runIfDue(t);
+      } catch (err) {
+        app.log.error({ err }, "retention sweep failed");
       }
       try {
         pipeline.sweep(t);
@@ -199,6 +215,7 @@ export function buildServer(
       secretsAtRest: sealer.mode,
       envAdminLastUsedAt: () => envAdminLastUsedAt(db),
       secretsScrubPending: () => scrubPending(db),
+      retention,
       pipeline: () => ({
         outbox: outboxStatus(db, now()),
         gateway: gatewayMonitor.status(),

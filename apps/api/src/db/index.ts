@@ -46,17 +46,28 @@ export function scrubFreedPages(db: Db, log: { info(message: string): void }): S
   let result: Omit<ScrubResult, "ms">;
   try {
     client.exec("VACUUM");
-    const [checkpoint] = client.pragma("wal_checkpoint(TRUNCATE)") as { busy: number }[];
-    result =
-      checkpoint && checkpoint.busy === 0
-        ? { ok: true }
-        : { ok: false, reason: "the WAL checkpoint was blocked by another reader" };
+    result = truncateWal(db)
+      ? { ok: true }
+      : { ok: false, reason: "the WAL checkpoint was blocked by another reader" };
   } catch (err) {
     result = { ok: false, reason: err instanceof Error ? err.message : String(err) };
   }
   const ms = Math.round(performance.now() - started);
   log.info(`Database compaction ${result.ok ? "finished" : "did not finish"} after ${ms} ms.`);
   return { ...result, ms };
+}
+
+/**
+ * A truncating WAL checkpoint: every page in the WAL is copied into the
+ * database file and the WAL is emptied, so the old page images it held
+ * (deleted or replaced values among them) are gone from it. Run it outside
+ * any transaction. Returns false when a reader kept it from finishing
+ * (SQLITE_BUSY); throws what SQLite throws otherwise.
+ */
+export function truncateWal(db: Db): boolean {
+  const client = (db as unknown as { $client: Database.Database }).$client;
+  const [checkpoint] = client.pragma("wal_checkpoint(TRUNCATE)") as { busy: number }[];
+  return checkpoint !== undefined && checkpoint.busy === 0;
 }
 
 export function migrate(db: Db): void {
@@ -349,6 +360,9 @@ export function migrate(db: Db): void {
     );
     CREATE INDEX IF NOT EXISTS incident_secrets_created_idx ON incident_secrets (created_at);
   `);
+  // The retention sweep (retention.ts) and the incident detail route find an
+  // incident's alerts by it.
+  client.exec("CREATE INDEX IF NOT EXISTS alerts_incident_idx ON alerts (incident_id)");
 }
 
 /** Adds the column unless it exists; returns whether it added it. */

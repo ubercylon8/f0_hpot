@@ -132,19 +132,24 @@ export const alertChannels = sqliteTable("alert_channels", {
 });
 
 /**
- * Alert outbox: an alert is the thing to say (a full payload snapshot, so it
- * outlives its incident — no foreign keys); a delivery is saying it to one
- * channel. All timestamps are ISO-8601 strings and compare as text.
+ * Alert outbox: an alert is the thing to say (a full payload snapshot that
+ * needs no incident row — no foreign keys; the retention sweep deletes an
+ * incident's alerts with it); a delivery is saying it to one channel. All
+ * timestamps are ISO-8601 strings and compare as text.
  */
-export const alerts = sqliteTable("alerts", {
-  id: text("id").primaryKey(),
-  kind: text("kind").notNull(),
-  incidentId: text("incident_id"),
-  tokenId: text("token_id"),
-  severity: text("severity").notNull(),
-  payload: text("payload", { mode: "json" }).notNull(),
-  createdAt: text("created_at").notNull(),
-});
+export const alerts = sqliteTable(
+  "alerts",
+  {
+    id: text("id").primaryKey(),
+    kind: text("kind").notNull(),
+    incidentId: text("incident_id"),
+    tokenId: text("token_id"),
+    severity: text("severity").notNull(),
+    payload: text("payload", { mode: "json" }).notNull(),
+    createdAt: text("created_at").notNull(),
+  },
+  (t) => [index("alerts_incident_idx").on(t.incidentId)],
+);
 
 export const alertDeliveries = sqliteTable(
   "alert_deliveries",

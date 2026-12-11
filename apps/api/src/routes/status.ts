@@ -1,5 +1,5 @@
 import type { FastifyInstance } from "fastify";
-import { roleHas, type PipelineStatus, type SecretsAtRest } from "@f0/deception-shared";
+import { roleHas, type PipelineStatus, type RetentionStatus, type SecretsAtRest } from "@f0/deception-shared";
 import { capabilities } from "../capabilities.js";
 
 export interface StatusDeps {
@@ -14,6 +14,8 @@ export interface StatusDeps {
   envAdminLastUsedAt: () => string | null;
   /** Evaluated per request: a compaction is still owed after sealing (sealed-columns.ts). */
   secretsScrubPending: () => boolean;
+  /** Fixed at start (retention.ts); shown to every role. */
+  retention: RetentionStatus;
 }
 
 /**
@@ -43,6 +45,7 @@ export function registerStatusRoutes(app: FastifyInstance, deps: StatusDeps): vo
       // instead of letting the button fail with an opaque 400.
       capabilities: capabilities(),
       pipeline: deps.pipeline(),
+      retention: deps.retention,
     };
   });
 }
