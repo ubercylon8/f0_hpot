@@ -23,6 +23,9 @@ import type { AlertSender } from "./alerts/types.js";
 import { DeliveryWorker } from "./alerts/worker.js";
 import { assertStartable, buildAuthContext, isOpenMode, StartupError } from "./auth.js";
 import { collectRoutes, makeAuthHook } from "./route-access.js";
+import { envAdminLastUsedAt } from "./principal.js";
+import { initSealing } from "./sealing.js";
+import { SEALED_COLUMNS, sealAllPlaintext } from "./sealed-columns.js";
 import { createGeoLookup } from "./geoip.js";
 import {
   AGENT_INCIDENT_LIMIT,
@@ -49,6 +52,10 @@ export function buildServer(
   const authCtx = buildAuthContext();
   // Refuses (StartupError) to serve with no credentials unless F0_OPEN_MODE=1.
   assertStartable(db, authCtx);
+  // Refuses (StartupError) to start when the master key cannot open the
+  // stored secrets; with no key and nothing sealed, plaintext mode.
+  const sealer = initSealing(db, process.env, new Date(now()));
+  sealAllPlaintext(db, sealer, SEALED_COLUMNS, new Date(now()));
 
   const app = Fastify({
     logger: true,
@@ -97,6 +104,15 @@ export function buildServer(
         "you set F0_ADMIN_TOKEN or create a key via POST /api/v1/auth/keys.",
     );
     recordAudit(db, { actor: SYSTEM_ACTOR, action: "system.open_mode", outcome: "ok" }, new Date(now()));
+  }
+  if (sealer.mode === "plaintext") {
+    // initSealing has written the system.plaintext_mode audit row.
+    app.log.warn(
+      "SECRETS ARE STORED IN PLAINTEXT: F0_MASTER_KEY is not set. Signing keys, " +
+        "certificates, channel secrets and captured credentials are readable by " +
+        "anyone who reads the database. Set F0_MASTER_KEY or F0_MASTER_KEY_FILE " +
+        "(openssl rand -base64 32) to encrypt them at the next start.",
+    );
   }
 
   // Alert outbox: ingest enqueues inside its transaction, the worker delivers.
@@ -160,6 +176,8 @@ export function buildServer(
     registerStatusRoutes(app, {
       geoEnabled: geo.enabled,
       isOpenMode: () => isOpenMode(db, authCtx),
+      secretsAtRest: sealer.mode,
+      envAdminLastUsedAt: () => envAdminLastUsedAt(db),
       pipeline: () => ({
         outbox: outboxStatus(db, now()),
         gateway: gatewayMonitor.status(),
@@ -167,7 +185,7 @@ export function buildServer(
     });
   });
 
-  return { app, db, worker, pipeline, routes };
+  return { app, db, worker, pipeline, routes, sealer };
 }
 
 if (process.argv[1] && import.meta.url.endsWith(process.argv[1].split("/").pop()!)) {

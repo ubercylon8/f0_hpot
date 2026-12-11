@@ -280,6 +280,15 @@ export function migrate(db: Db): void {
   client.exec(
     "CREATE INDEX IF NOT EXISTS incidents_source_ip_idx ON incidents (source_ip)",
   );
+  // Data keys for sealed values (sealing.ts). `wrapped` is the data key
+  // under the master key, which never enters the database.
+  client.exec(`
+    CREATE TABLE IF NOT EXISTS data_keys (
+      id TEXT PRIMARY KEY,
+      wrapped TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+  `);
 }
 
 /** Adds the column unless it exists; returns whether it added it. */

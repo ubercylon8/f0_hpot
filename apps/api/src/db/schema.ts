@@ -346,3 +346,15 @@ export const auditLog = sqliteTable(
   },
   (t) => [index("audit_log_at_idx").on(t.at), index("audit_log_action_idx").on(t.action, t.id)],
 );
+
+/**
+ * Data keys for sealed values (sealing.ts). `wrapped` is
+ * `<nonce>:<ciphertext and tag>` (base64url): the 32-byte data key under the
+ * master key, AES-256-GCM, additional data `data_keys.wrapped:<id>`. The
+ * master key and the unwrapped data key are never stored.
+ */
+export const dataKeys = sqliteTable("data_keys", {
+  id: text("id").primaryKey(),
+  wrapped: text("wrapped").notNull(),
+  createdAt: text("created_at").notNull(),
+});

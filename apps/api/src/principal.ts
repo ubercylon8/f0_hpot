@@ -183,6 +183,16 @@ function noteEnvAdminUse(db: Db, now: number): void {
     .run();
 }
 
+/** When the environment admin token was last used (to the minute), or null if never. */
+export function envAdminLastUsedAt(db: Db): string | null {
+  const stored = db
+    .select({ value: pipelineState.value })
+    .from(pipelineState)
+    .where(eq(pipelineState.key, ENV_ADMIN_LAST_USED))
+    .get();
+  return typeof stored?.value === "string" ? stored.value : null;
+}
+
 function envAdminPrincipal(
   db: Db,
   now: number,
