@@ -213,7 +213,7 @@ throttled; each `(code, subject)` is raised at most once an hour.
 | `channel_recovered` | A failing channel delivers again | low |
 | `alerts_expired` | Deliveries passed `F0_ALERT_MAX_AGE_HOURS` undelivered | high |
 | `backlog_summary` | A recovering throttled channel had more than 20 queued (above) | highest in the backlog |
-| `gateway_silent` | A gateway that has reported before is quiet for 120 s | high |
+| `gateway_silent` | A gateway that has reported before is quiet for 120 s (counted from the API's start when that is later, so an API restart is no false alarm) | high |
 | `gateway_recovered` | A gateway announced as silent reports again | low |
 | `gateway_dropped` | A gateway report shows newly dropped events | high |
 

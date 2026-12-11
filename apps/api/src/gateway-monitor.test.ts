@@ -190,7 +190,7 @@ describe("GatewayMonitor", () => {
     expect(a[1]!.system.message).toContain("dropped 5 "); // 3 + 2
   });
 
-  it("remembers the gateway across an API restart", async () => {
+  it("remembers the gateway across an API restart, measuring silence from the restart", async () => {
     for (const v of ENV) delete process.env[v];
     const dir = mkdtempSync(join(tmpdir(), "gwmon-"));
     cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
@@ -206,14 +206,45 @@ describe("GatewayMonitor", () => {
     new GatewayMonitor(first.db, { maxAgeHours: 24, now: () => T0 }).report(rep());
     await first.app.close();
 
+    // The API was down for ten minutes; the gateway could not report to it.
+    const restart = T0 + 10 * 60_000;
     const db = createDb(dbPath);
     migrate(db);
-    const monitor = new GatewayMonitor(db, { maxAgeHours: 24 });
+    const clock = { t: restart };
+    const monitor = new GatewayMonitor(db, { maxAgeHours: 24, now: () => clock.t });
+    const codes = () =>
+      db
+        .select()
+        .from(alerts)
+        .where(eq(alerts.kind, "system"))
+        .all()
+        .map((r) => (r.payload as { system: { code: string; message: string } }).system);
     expect(monitor.status().state).toBe("ok");
-    monitor.check(T0 + 121_000);
-    const rows = db.select().from(alerts).where(eq(alerts.kind, "system")).all();
-    expect(rows.map((r) => (r.payload as { system: { code: string } }).system.code)).toEqual(["gateway_silent"]);
+    // No false alarm right after the restart: the gateway gets 120 s to report.
+    monitor.check(restart);
+    monitor.check(restart + 60_000);
+    monitor.check(restart + GATEWAY_SILENT_MS);
+    expect(codes()).toEqual([]);
+    expect(monitor.status().state).toBe("ok");
+    // A gateway that stays quiet is announced 120 s after the API came up.
+    monitor.check(restart + GATEWAY_SILENT_MS + 1_000);
+    expect(codes()).toEqual([
+      { code: "gateway_silent", subject: "gateway", message: "Gateway has not reported for 721 s. Tokens may be blind." },
+    ]);
     expect(db.select().from(alertChannels).all()).toHaveLength(1);
+  });
+
+  it("a gateway that reports after an API restart raises nothing", async () => {
+    const s = await setup();
+    s.monitor.report(rep());
+    const restart = T0 + 30 * 60_000;
+    s.clock.t = restart;
+    const monitor = new GatewayMonitor(s.db, { maxAgeHours: 24, now: () => s.clock.t });
+    monitor.check(restart + 1_000);
+    s.clock.t = restart + 30_000;
+    monitor.report(rep());
+    monitor.check(restart + GATEWAY_SILENT_MS + 1_000);
+    expect(s.systemAlerts()).toHaveLength(0);
   });
 
   it("status carries the gateway part", async () => {

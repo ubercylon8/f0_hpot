@@ -228,7 +228,7 @@ system alerts, except the channel it is about. It is never throttled, but each
 | `channel_recovered` | A `failing` channel delivers again | low |
 | `alerts_expired` | Deliveries reached `dead` in the last sweep | high |
 | `backlog_summary` | §4.3; exempt from the rules above | highest in the backlog |
-| `gateway_silent` | A gateway that has reported before is quiet for 120 s | high |
+| `gateway_silent` | A gateway that has reported before is quiet for 120 s, counted from the later of its last report and the API's start (amended during implementation; §4.7) | high |
 | `gateway_recovered` | It reports again | low |
 | `gateway_dropped` | A gateway report shows newly dropped events | high |
 
@@ -297,6 +297,11 @@ Every 30 s the gateway posts `{queued, oldestAgeSec, dropped, startedAt, version
 internal-scope route, `POST /api/v1/internal/gateway-status`. The API keeps the latest report
 and persists "has reported before" so `gateway_silent` survives an API restart. A gateway that
 has never reported shows as `unknown` and raises nothing.
+
+(Amended during implementation.) Silence is measured from the later of the last report received
+and the start of the API process. While the API is down the gateway cannot report to it, so
+measuring from the last report alone raised a false `gateway_silent` after every API downtime
+over 120 s. A gateway that is really dead is still announced 120 s after the API comes up.
 
 ### 4.8 Agent: on-disk spool
 

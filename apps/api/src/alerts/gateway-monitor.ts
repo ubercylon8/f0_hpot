@@ -33,15 +33,27 @@ interface GatewayState {
  * they stop, resume, or show dropped events. The state lives in
  * `pipeline_state["gateway"]`, so it survives an API restart; each write and
  * the alert it raises commit together.
+ *
+ * Silence is measured from the later of the last report and this process's
+ * start: while the API is down the gateway cannot report, so a restart gives
+ * it the full 120 s before it is called silent.
  */
 export class GatewayMonitor {
   private readonly now: () => number;
+  /** Epoch ms this API process started watching. */
+  private readonly startedAt: number;
 
   constructor(
     private readonly db: Db,
     private readonly opts: { maxAgeHours: number; now?: () => number; onAlert?: () => void },
   ) {
     this.now = opts.now ?? Date.now;
+    this.startedAt = this.now();
+  }
+
+  /** Whether the gateway has been quiet for longer than `GATEWAY_SILENT_MS` at `now`. */
+  private quiet(s: GatewayState, now: number): boolean {
+    return now - Math.max(s.receivedAt, this.startedAt) > GATEWAY_SILENT_MS;
   }
 
   private alerted(s: GatewayState): boolean {
@@ -94,12 +106,12 @@ export class GatewayMonitor {
    */
   check(now: number): void {
     const seen = this.load();
-    if (!seen || now - seen.receivedAt <= GATEWAY_SILENT_MS) return;
+    if (!seen || !this.quiet(seen, now)) return;
     if (seen.silent && this.alerted(seen)) return;
     let raised = false;
     this.db.transaction((tx) => {
       const prev = this.load(tx);
-      if (!prev || now - prev.receivedAt <= GATEWAY_SILENT_MS) return;
+      if (!prev || !this.quiet(prev, now)) return;
       if (prev.silent && this.alerted(prev)) return;
       const nowDate = new Date(now);
       const secs = Math.floor((now - prev.receivedAt) / 1000);
