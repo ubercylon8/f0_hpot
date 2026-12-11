@@ -1,4 +1,6 @@
-import Fastify from "fastify";
+import http from "node:http";
+import type { Socket } from "node:net";
+import Fastify, { type FastifyInstance } from "fastify";
 import sensible from "@fastify/sensible";
 import rateLimit from "@fastify/rate-limit";
 import { createDb, migrate } from "./db/index.js";
@@ -43,6 +45,44 @@ const SECURITY_HEADERS = {
   "cache-control": "no-store",
 } as const;
 
+/**
+ * Fastify's default client-error handler (fastify.js, defaultClientErrorHandler)
+ * with the security headers and `connection: close` added. Node calls it for
+ * a request it could not parse, before any request or reply exists, and the
+ * answer is written to the socket as raw bytes. Same status lines and fixed
+ * bodies as the default; nothing from the request is echoed. Same safety: a
+ * reset or destroyed socket is left alone, nothing is written to a socket
+ * that is not writable, and the socket is destroyed afterwards.
+ */
+function clientErrorHandler(this: FastifyInstance, err: Error & { code?: string }, socket: Socket): void {
+  if (err.code === "ECONNRESET" || socket.destroyed) return;
+  let status: 400 | 408 | 431;
+  let message: string;
+  if (err.code === "ERR_HTTP_REQUEST_TIMEOUT") {
+    status = 408;
+    message = "Client Timeout";
+  } else if (err.code === "HPE_HEADER_OVERFLOW") {
+    status = 431;
+    message = "Exceeded maximum allowed HTTP header size";
+  } else {
+    status = 400;
+    message = "Client Error";
+  }
+  const reason = http.STATUS_CODES[status] ?? "Error";
+  const body = `{"error":"${reason}","message":"${message}","statusCode":${status}}`;
+  this.log.trace({ err }, `client error ${status}`);
+  if (socket.writable) {
+    const headers = Object.entries(SECURITY_HEADERS)
+      .map(([name, value]) => `${name}: ${value}\r\n`)
+      .join("");
+    socket.write(
+      `HTTP/1.1 ${status} ${reason}\r\nContent-Length: ${Buffer.byteLength(body)}\r\n` +
+        `Content-Type: application/json\r\n${headers}Connection: close\r\n\r\n${body}`,
+    );
+  }
+  socket.destroy(err);
+}
+
 /** A positive integer from the environment, or `fallback` for anything else. */
 function positiveIntEnv(name: string, fallback: number): number {
   const raw = process.env[name]?.trim();
@@ -70,6 +110,7 @@ export function buildServer(
     bodyLimit: 1024 * 1024,
     // Name the proxy alone (never a network): see spec §4.2.
     trustProxy: parseTrustedProxies(process.env.F0_TRUSTED_PROXIES),
+    clientErrorHandler,
   });
   // Rule 2: seal what is still plaintext, before the server listens (ready()
   // runs onReady hooks first; a throw fails the start). Batches of
@@ -102,8 +143,17 @@ export function buildServer(
   app.server.prependListener("request", (_req, res) => {
     for (const [name, value] of Object.entries(SECURITY_HEADERS)) res.setHeader(name, value);
   });
+  // Once close() has begun (preClose runs first), every reply also asks for
+  // the connection to close: a keep-alive client whose request was in flight
+  // at the signal would otherwise keep its socket open, and server.close()
+  // would wait for it until the shutdown deadline (see shutdown.ts).
+  let closing = false;
+  app.addHook("preClose", async () => {
+    closing = true;
+  });
   app.addHook("onSend", async (_request, reply, payload) => {
     reply.headers(SECURITY_HEADERS);
+    if (closing) reply.header("connection", "close");
     return payload;
   });
   app.register(sensible);

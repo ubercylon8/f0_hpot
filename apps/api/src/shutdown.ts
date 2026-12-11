@@ -9,6 +9,9 @@ import type { Db } from "./db/index.js";
 /** The process exits this long after the first signal, finished or not (spec §4.9). */
 export const SHUTDOWN_TIMEOUT_MS = 10_000;
 
+/** While the server closes, idle keep-alive connections are closed this often. */
+export const IDLE_SWEEP_MS = 100;
+
 /** The better-sqlite3 connection under the drizzle handle (the `Db` type omits it). */
 export const sqliteOf = (db: Db): Database.Database => (db as unknown as { $client: Database.Database }).$client;
 
@@ -67,8 +70,10 @@ export function installShutdown(
     if (stopping) return;
     stopping = true;
     let timedOut = false;
+    let reaper: ReturnType<typeof setInterval> | undefined;
     const timer = setTimeout(() => {
       timedOut = true;
+      clearInterval(reaper);
       try {
         app.log.error(`shutdown (${signal}) did not finish within ${timeoutMs} ms; exiting`);
       } finally {
@@ -80,11 +85,27 @@ export function installShutdown(
     try {
       app.log.info(`${signal}: shutting down`);
       if (app.server.listening) {
+        // server.close() closes the connections idle at that moment, then
+        // waits for the rest. A keep-alive connection whose request finishes
+        // later becomes idle and would be waited for until the deadline, so
+        // idle connections are closed again every IDLE_SWEEP_MS until close()
+        // resolves (replies sent after the signal also carry
+        // `connection: close`, see buildServer).
+        reaper = setInterval(() => {
+          try {
+            app.server.closeIdleConnections();
+          } catch {
+            // the next sweep or the deadline deals with it
+          }
+        }, IDLE_SWEEP_MS);
+        reaper.unref();
         try {
           await app.close();
         } catch (err) {
           app.log.error({ err }, `shutdown (${signal}): closing the server failed`);
           code = 1;
+        } finally {
+          clearInterval(reaper);
         }
       }
       closeDatabase(db, app.log);
@@ -98,6 +119,7 @@ export function installShutdown(
         // nothing left to do
       }
     }
+    clearInterval(reaper);
     clearTimeout(timer);
     // Past the deadline exit(1) has been called already; never a second exit.
     if (!timedOut) exit(code);

@@ -4,7 +4,7 @@
  */
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
-import type { AddressInfo } from "node:net";
+import net, { type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -143,5 +143,54 @@ describe("security headers", () => {
     });
     expect(res.statusCode).toBe(400);
     expect(res.headers).toMatchObject(SECURITY_HEADERS);
+  });
+
+  /** Send `bytes` on a raw socket and return everything the server wrote before closing it. */
+  async function rawExchange(port: number, bytes: string): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const s = net.connect({ host: "127.0.0.1", port });
+      let out = "";
+      s.setEncoding("utf8");
+      s.on("data", (c: string) => (out += c));
+      s.on("close", () => resolve(out));
+      s.on("error", (err: NodeJS.ErrnoException) => (err.code === "ECONNRESET" || err.code === "EPIPE" ? resolve(out) : reject(err)));
+      s.write(bytes);
+    });
+  }
+
+  function parseRaw(raw: string) {
+    const [head = "", body = ""] = raw.split("\r\n\r\n");
+    const [statusLine = "", ...lines] = head.split("\r\n");
+    const headers: Record<string, string> = {};
+    for (const line of lines) {
+      const i = line.indexOf(":");
+      if (i > 0) headers[line.slice(0, i).trim().toLowerCase()] = line.slice(i + 1).trim();
+    }
+    return { statusLine, headers, body };
+  }
+
+  it.each([
+    [
+      "a request line that is not HTTP",
+      () => "NOT-HTTP marker-in-request\r\n\r\n",
+      "HTTP/1.1 400 Bad Request",
+      '{"error":"Bad Request","message":"Client Error","statusCode":400}',
+    ],
+    [
+      "a header block over the size limit",
+      () => `GET /api/v1/tokens HTTP/1.1\r\nHost: api.test\r\nx-marker-in-request: ${"h".repeat(64 * 1024)}\r\n\r\n`,
+      "HTTP/1.1 431 Request Header Fields Too Large",
+      '{"error":"Request Header Fields Too Large","message":"Exceeded maximum allowed HTTP header size","statusCode":431}',
+    ],
+  ])("a socket-level client error (%s) carries them", async (_n, request, statusLine, body) => {
+    const app = await setup("open");
+    await app.listen({ port: 0, host: "127.0.0.1" });
+    const { port } = app.server.address() as AddressInfo;
+    const res = parseRaw(await rawExchange(port, request()));
+    expect(res.statusLine).toBe(statusLine);
+    expect(res.headers).toMatchObject({ ...SECURITY_HEADERS, connection: "close", "content-type": "application/json" });
+    expect(res.headers["content-length"]).toBe(String(Buffer.byteLength(body)));
+    expect(res.body).toBe(body);
+    expect(res.body).not.toContain("marker-in-request");
   });
 });
