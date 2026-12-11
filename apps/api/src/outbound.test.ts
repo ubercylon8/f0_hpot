@@ -860,6 +860,62 @@ describe("credentials in an SMTP server's reply", () => {
     return (server.address() as AddressInfo).port;
   }
 
+  it("an AUTH argument quoted in pieces across a multi-line reply withholds the reply", async () => {
+    const user = "alerts-sender";
+    const pass = `pw-${randomBytes(12).toString("hex")}`;
+    const plain = Buffer.from(`\0${user}\0${pass}`).toString("base64");
+    const pieces = plain.match(/.{1,7}/g) ?? [];
+    const secrets = { secrets: [pass, Buffer.from(pass).toString("base64"), plain] };
+    // As nodemailer reports it: continuation lines joined with "\n".
+    const split = (prefix: (i: number) => string) =>
+      `Invalid login: 535-5.7.8 failed for\n${pieces.map((p, i) => `${prefix(i)}${p}`).join("\n")}\n535 5.7.8 end`;
+    expect(scrubbedReply(split(() => "535-"), "", secrets)).toBe(REPLY_WITHHELD);
+    expect(scrubbedReply(split(() => "535 "), "", secrets)).toBe(REPLY_WITHHELD);
+    // With an enhanced status code on every line, too.
+    expect(scrubbedReply(split(() => "535-5.7.8 "), "", secrets)).toBe(REPLY_WITHHELD);
+    // An ordinary multi-line refusal is still quoted.
+    const ordinary = "Invalid login: 535-5.7.8 Username and Password not accepted.\n535 5.7.8 Learn more at the help page";
+    expect(scrubbedReply(ordinary, "", secrets)).toBe(ordinary);
+
+    // And through the sender: the server quotes the argument seven characters a line.
+    const server = createTcpServer((socket) => {
+      let buffer = "";
+      socket.write("220 smtp.example.com ESMTP\r\n");
+      socket.on("data", (chunk: Buffer) => {
+        buffer += chunk.toString("latin1");
+        let at: number;
+        while ((at = buffer.indexOf("\r\n")) !== -1) {
+          const line = buffer.slice(0, at);
+          buffer = buffer.slice(at + 2);
+          if (/^EHLO/i.test(line)) socket.write("250-smtp.example.com\r\n250 AUTH PLAIN\r\n");
+          else if (/^AUTH PLAIN /i.test(line)) {
+            const arg = (line.slice(11).match(/.{1,7}/g) ?? []).map((p) => `535-${p}\r\n`).join("");
+            socket.write(`535-5.7.8 failed for\r\n${arg}535 5.7.8 end\r\n`);
+          } else if (/^QUIT/i.test(line)) socket.end("221 bye\r\n");
+          else socket.write("502 not here\r\n");
+        }
+      });
+      socket.on("error", () => undefined);
+    });
+    servers.push(server as unknown as Server);
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const port = (server.address() as AddressInfo).port;
+    const s = await setup({ sealed: true });
+    try {
+      const id = await s.channel(
+        "email",
+        { smtp_host: "127.0.0.1", smtp_port: port, smtp_user: user, smtp_pass: pass, from: "f0@example.com", to: "soc@example.com" },
+        "mail-split",
+      );
+      s.enqueue([id]);
+      await s.tickAfter(0);
+      const [attempt] = await s.deliveries(id);
+      expect(attempt?.lastError).toBe("email delivery failed: reply withheld");
+    } finally {
+      await s.app.close();
+    }
+  });
+
   for (const method of ["PLAIN", "LOGIN"] as const) {
     it(`AUTH ${method}: no form of the password reaches last_error`, async () => {
       const port = await echoingSmtp(method);

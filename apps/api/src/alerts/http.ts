@@ -222,7 +222,8 @@ function forms(values: readonly string[]): string[] {
  * decoded, in any case) by `[url]`, both before the text is cut. The whole
  * reply is withheld instead when a secret is shorter than MIN_SCRUB_CHARS,
  * or when a secret or a secret-bearing part of the URL, or a run of
- * PARTIAL_ECHO_CHARS of one, can still be found. Never throws: any
+ * PARTIAL_ECHO_CHARS of one, can still be found, in the text as cut or in
+ * a copy of it with SMTP line prefixes and all whitespace removed. Never throws: any
  * failure, and a URL past the caps, withholds the reply. `url` may be empty
  * for a sender that has none.
  */
@@ -256,13 +257,20 @@ function scrub(text: string, url: string, credentials: SentCredentials): string 
     out = out.replace(new RegExp(escape(part), "gi"), "[url]");
   }
   const quoted = out.slice(0, REPLY_QUOTE_CHARS);
-  const haystack = quoted.toLowerCase();
+  // Searched as quoted, and joined up: an SMTP server may quote an AUTH
+  // argument a few characters a line, each line led by its reply code (and
+  // an enhanced status code), which a reader can put back together.
+  const haystacks = [quoted, quoted.replace(SMTP_CONTINUATION, "").replace(/\s+/g, "")].map((h) => h.toLowerCase());
   for (const part of secret) {
     const p = part.toLowerCase();
     const run = Math.min(p.length, PARTIAL_ECHO_CHARS);
     for (let i = 0; i + run <= p.length; i += 1) {
-      if (haystack.includes(p.slice(i, i + run))) return REPLY_WITHHELD;
+      const piece = p.slice(i, i + run);
+      if (haystacks.some((h) => h.includes(piece))) return REPLY_WITHHELD;
     }
   }
   return quoted;
 }
+
+/** The start of an SMTP reply's next line: a newline, the code, a space or dash, maybe an enhanced status code. */
+const SMTP_CONTINUATION = /\r?\n\d{3}[ -](?:\d\.\d{1,3}\.\d{1,3}\s+)?/g;

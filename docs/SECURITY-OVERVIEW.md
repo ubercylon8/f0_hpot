@@ -602,7 +602,8 @@ website clones.
   value and password; an email channel's password, its base64 (AUTH
   LOGIN), the base64 of `\0user\0password` (AUTH PLAIN) and the base64 of
   the user name. The user name itself is not hidden. The reply is withheld
-  instead when a cut echo of a credential remains, or when the password is
+  instead when a cut echo of a credential remains (also one quoted a few
+  characters a line across an SMTP reply's lines), or when the password is
   shorter than four characters, too short to replace without shredding
   ordinary words. A webhook's failure never quotes the reply, so its
   secret and signature cannot reach it; a syslog channel gets no reply. The `channel_failing` alert
