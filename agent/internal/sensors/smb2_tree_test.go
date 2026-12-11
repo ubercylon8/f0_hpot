@@ -856,8 +856,7 @@ func TestSMBFileTimeAndDecoyIndex(t *testing.T) {
 	if got := smbFileTime(passwordsModified); got != binary.LittleEndian.Uint64(filetime(passwordsModified)) {
 		t.Errorf("smbFileTime and filetime disagree: %d", got)
 	}
-	a := Resolve(map[string]interface{}{"agent_hostname": "a", "agent_id": "agt_a"}, "smb")
-	b := Resolve(map[string]interface{}{"agent_hostname": "b", "agent_id": "agt_b"}, "smb")
+	a, b := seedOf(1), seedOf(2)
 	if decoyIndex(a, "x.txt") != decoyIndex(a, "x.txt") || decoyIndex(a, "x.txt") == decoyIndex(a, "y.txt") ||
 		decoyIndex(a, "x.txt") == decoyIndex(b, "x.txt") || decoyIndex(a, "x.txt") == 0 {
 		t.Error("decoyIndex is not stable per identity and name")

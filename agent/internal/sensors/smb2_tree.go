@@ -4,7 +4,6 @@
 package sensors
 
 import (
-	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
 	"log"
@@ -134,15 +133,6 @@ func smbFileTime(t time.Time) uint64 {
 		return 0
 	}
 	return uint64(secs)*10_000_000 + uint64(t.Nanosecond()/100)
-}
-
-// decoyIndex is a file's stable 64-bit id: the first 8 bytes of
-// sha256(id.GUID + name), little-endian.
-func decoyIndex(id Identity, name string) uint64 {
-	h := sha256.New()
-	h.Write(id.GUID[:])
-	h.Write([]byte(name))
-	return binary.LittleEndian.Uint64(h.Sum(nil)[:8])
 }
 
 // decodeUTF16 decodes little-endian UTF-16; an unpaired surrogate becomes
@@ -563,9 +553,9 @@ func (c *smb2Conn) refuseOn(req smb2Request, prev *smb2Result, tree *smb2Tree, a
 }
 
 // ioctl answers an IOCTL (MS-SMB2 2.2.31): CtlCode at 68, FileId at 72,
-// which names the open when it is one. FSCTL_VALIDATE_NEGOTIATE_INFO is
-// answered, DFS referrals on IPC$ are not found, and every other IOCTL is
-// refused.
+// which names the open when it is one. Every IOCTL is refused: DFS
+// referrals on IPC$ and FSCTL_VALIDATE_NEGOTIATE_INFO as a 2.1 server
+// refuses them, the rest with STATUS_ACCESS_DENIED and a report.
 func (c *smb2Conn) ioctl(req smb2Request, prev *smb2Result, tree *smb2Tree) smb2Result {
 	m := req.Msg
 	if len(m) < 88 {
@@ -574,10 +564,15 @@ func (c *smb2Conn) ioctl(req smb2Request, prev *smb2Result, tree *smb2Tree) smb2
 	code := binary.LittleEndian.Uint32(m[68:])
 	switch {
 	case code == smb2ValidateNegotiate:
-		return c.validateNegotiate(req)
+		// Only an SMB 3 server handles it (MS-SMB2 3.3.5.15.12); a 2.1
+		// server, Windows Server 2008 R2, answers STATUS_FILE_CLOSED. It
+		// is counted with the refused IOCTLs, and so reported only in the
+		// connection's refusals_truncated.
+		c.share.refusalsUnreported++
+		return smb2Result{Status: statusFileClosed}
 	case tree.ipc && (code == smb2DFSReferrals || code == smb2DFSReferralsEx):
-		// Not a DFS server: what Windows answers on IPC$ without DFS.
-		return smb2Result{Status: statusNotFound}
+		// What a server that is not DFS-capable answers.
+		return smb2Result{Status: statusFSDriverRequired}
 	}
 	file := ""
 	o, st := c.open(req, 72, prev)
@@ -639,30 +634,4 @@ func (c *smb2Conn) reportUnreported() {
 		},
 		SeenAt: time.Now().UTC(),
 	})
-}
-
-// validateNegotiate answers FSCTL_VALIDATE_NEGOTIATE_INFO
-// (MS-SMB2 2.2.32.6) with what NEGOTIATE said: no capabilities, the
-// server GUID, signing enabled, the dialect. FileId must be all ones
-// (MS-SMB2 3.3.5.15). The reply is unsigned, as nothing in a guest
-// session can be; it is not reported.
-func (c *smb2Conn) validateNegotiate(req smb2Request) smb2Result {
-	m := req.Msg
-	for _, b := range m[72:88] {
-		if b != 0xff {
-			return smb2Result{Status: statusInvalidParameter}
-		}
-	}
-	body := make([]byte, 48, 48+24)
-	binary.LittleEndian.PutUint16(body[0:], 49)
-	copy(body[4:8], m[68:72])  // CtlCode
-	copy(body[8:24], m[72:88]) // FileId
-	binary.LittleEndian.PutUint32(body[24:], smb2HeaderSize+48)
-	binary.LittleEndian.PutUint32(body[32:], smb2HeaderSize+48)
-	binary.LittleEndian.PutUint32(body[36:], 24)
-	out := make([]byte, 24)
-	copy(out[4:20], c.id.GUID[:])
-	binary.LittleEndian.PutUint16(out[20:], 0x0001) // SecurityMode: signing enabled
-	binary.LittleEndian.PutUint16(out[22:], c.dialect)
-	return smb2Result{Body: append(body, out...)}
 }

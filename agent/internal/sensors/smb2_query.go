@@ -22,7 +22,7 @@ const (
 	statusNoSuchFile       = 0xC000000F
 	statusInfoLengthMismat = 0xC0000004
 	statusInvalidInfoClass = 0xC0000003
-	statusNotFound         = 0xC0000225
+	statusFSDriverRequired = 0xC000019C
 
 	smb2MaxTransact = 65536 // the MaxTransactSize NEGOTIATE announces
 	smb2MaxPattern  = 510   // bytes of a QUERY_DIRECTORY pattern: 255 characters
@@ -99,9 +99,9 @@ func smbAllocation(size uint64) uint64 {
 // entryIndex is a listed entry's 64-bit file id.
 func (c *smb2Conn) entryIndex(e smbDirEntry) uint64 {
 	if e.name == "." {
-		return decoyIndex(c.id, "")
+		return decoyIndex(c.cfg.seed, "")
 	}
-	return decoyIndex(c.id, e.name)
+	return decoyIndex(c.cfg.seed, e.name)
 }
 
 // queryDirectory answers a QUERY_DIRECTORY (MS-SMB2 2.2.33, 2.2.34):
@@ -359,43 +359,45 @@ func foldASCII(r rune) rune {
 	return r
 }
 
-// The volume a share's files live on, derived from the identity so that
-// no two honeypots report the same disk.
+// The volume a share's files live on: its size, free space, serial and
+// creation time come from the sensor's seed (smbVolumeOf).
 const (
-	smbVolumeMinUnits    = 26214400 // 100 GiB in 4 KiB units
-	smbSectorsPerUnit    = 8
-	smbBytesPerSector    = 512
-	smbFSAttributes      = 0x00000007 // case-sensitive search, case preserved, Unicode on disk
-	smbFSMaxNameLength   = 255
-	smbDeviceDisk        = 7    // FILE_DEVICE_DISK
-	smbDeviceIsMounted   = 0x20 // FILE_DEVICE_IS_MOUNTED
-	smbAllInfoNameAt     = 100  // FileAllInformation's FileName
+	smbSectorsPerUnit  = smbAllocationQuantum / smbBytesPerSector
+	smbBytesPerSector  = 512
+	smbFSMaxNameLength = 255
+	smbDeviceDisk      = 7    // FILE_DEVICE_DISK
+	smbDeviceIsMounted = 0x20 // FILE_DEVICE_IS_MOUNTED
+	// smbFSAttributes are an NTFS volume's FileSystemAttributes as Windows
+	// Server 2008 R2 reports them (MS-FSCC 2.5.1): case-sensitive search
+	// 0x1, case-preserved names 0x2, Unicode on disk 0x4, persistent ACLs
+	// 0x8, file compression 0x10, volume quotas 0x20, sparse files 0x40,
+	// reparse points 0x80, object ids 0x10000, encryption 0x20000, named
+	// streams 0x40000, transactions 0x200000, hard links 0x400000 and
+	// extended attributes 0x800000.
+	smbFSAttributes      = 0x00E700FF
+	smbAllInfoNameAt     = 100 // FileAllInformation's FileName
 	smbFileAccessGranted = smbReadOnlyAccess
+	// smbStreamInfoSize is sizeof(FILE_STREAM_INFORMATION): 24 bytes, a
+	// one-character StreamName, aligned to 8.
+	smbStreamInfoSize = 32
 )
 
-// smbVolumeUnits is the volume's size and free space in 4 KiB units: 100
-// to 200 GiB, 20 to 69 per cent of it free.
-func smbVolumeUnits(id Identity) (total, free uint64) {
-	total = smbVolumeMinUnits + uint64(binary.LittleEndian.Uint32(id.GUID[8:12]))%smbVolumeMinUnits
-	free = total * (20 + uint64(id.GUID[12])%50) / 100
-	return total, free
-}
-
-// smbVolumeCreated is when the volume was formatted: one to three years
-// before the decoy epoch, stable per sensor, so before any file on it.
-func (c *smb2Conn) smbVolumeCreated() time.Time {
-	days := 365 + int(binary.LittleEndian.Uint16(c.id.GUID[13:15]))%730
-	return currentDecoyEpoch().AddDate(0, 0, -days)
-}
-
-// smbInfo is a QUERY_INFO answer: the data, and how much of it is the
-// fixed part a reply must hold whole. whole: the variable part is entries
-// that are returned whole or not at all.
+// smbInfo is a QUERY_INFO answer, per the class's MS-FSA routine: data,
+// and min, the smallest OutputBufferLength that is not
+// STATUS_INFO_LENGTH_MISMATCH. When the data does not fit, the reply is
+// STATUS_BUFFER_OVERFLOW with the fixed part and as much of the rest as
+// fits, in steps of unit bytes (2: whole characters, 1: bytes); unit 0:
+// the rest is entries returned whole, so none is. fail is the status the
+// class fails with once the size is right.
 type smbInfo struct {
-	data  []byte
-	fixed int
-	whole bool
+	data       []byte
+	min, fixed int
+	unit       int
+	fail       uint32
 }
+
+// fixedInfo is a class with no variable part.
+func fixedInfo(b []byte) smbInfo { return smbInfo{data: b, min: len(b), fixed: len(b)} }
 
 // queryInfo answers a QUERY_INFO (MS-SMB2 2.2.37, 2.2.38): InfoType at 66,
 // FileInfoClass at 67, OutputBufferLength at 68, FileId at 88. A buffer
@@ -436,18 +438,21 @@ func (c *smb2Conn) queryInfo(req smb2Request, prev *smb2Result) smb2Result {
 		res.Status = st
 		return res
 	}
-	if outLen == 0 || int(outLen) < info.fixed {
+	if outLen == 0 || int(outLen) < info.min {
 		res.Status = statusInfoLengthMismat
+		return res
+	}
+	if info.fail != 0 {
+		res.Status = info.fail
 		return res
 	}
 	data := info.data
 	if len(data) > int(outLen) {
 		res.Status = statusBufferOverflow
-		// Entries are returned whole or not at all; a name, as much of
-		// it as fits, whole characters only.
 		keep := 0
-		if !info.whole {
-			keep = info.fixed + (int(outLen)-info.fixed)&^1
+		if info.unit > 0 {
+			rest := int(outLen) - info.fixed
+			keep = info.fixed + rest - rest%info.unit
 		}
 		data = data[:keep]
 	}
@@ -480,9 +485,9 @@ func (c *smb2Conn) fileInfo(o *smb2Open, class byte) (smbInfo, uint32) {
 	if o.dir {
 		standard[21] = 1
 	}
-	internal := binary.LittleEndian.AppendUint64(nil, decoyIndex(c.id, o.file.Name))
+	internal := binary.LittleEndian.AppendUint64(nil, decoyIndex(c.cfg.seed, o.file.Name))
 
-	fixed := func(b []byte) (smbInfo, uint32) { return smbInfo{data: b, fixed: len(b)}, 0 }
+	fixed := func(b []byte) (smbInfo, uint32) { return fixedInfo(b), 0 }
 	switch class {
 	case 4: // FileBasicInformation
 		return fixed(basic)
@@ -499,20 +504,24 @@ func (c *smb2Conn) fileInfo(o *smb2Open, class byte) (smbInfo, uint32) {
 		b = binary.LittleEndian.AppendUint32(b, smbFileAccessGranted)
 		b = append(b, make([]byte, 16)...) // CurrentByteOffset, Mode, AlignmentRequirement
 		b = binary.LittleEndian.AppendUint32(b, uint32(len(name)))
-		return smbInfo{data: append(b, name...), fixed: smbAllInfoNameAt}, 0
+		// At least BlockAlign(100 + 2, 8) bytes (MS-FSA 2.1.5.12.3).
+		return smbInfo{data: append(b, name...), min: 104, fixed: smbAllInfoNameAt, unit: 2}, 0
 	case 21: // FileAlternateNameInformation: an NTFS volume without 8.3
-		// names, which is why listings carry no short names
-		return smbInfo{}, statusObjectNameNotFound
-	case 22: // FileStreamInformation: the unnamed data stream; a directory has none
+		// names, which is why listings carry no short names; the size is
+		// checked first (MS-FSA 2.1.5.12.4)
+		return smbInfo{min: 8, fail: statusObjectNameNotFound}, 0
+	case 22: // FileStreamInformation: the unnamed data stream; a directory
+		// has none. Below sizeof(FILE_STREAM_INFORMATION) the size is
+		// wrong whatever the streams (MS-FSA 2.1.5.12.29).
 		if o.dir {
-			return smbInfo{fixed: 24, whole: true}, 0
+			return smbInfo{min: smbStreamInfoSize}, 0
 		}
 		name := utf16Encode("::$DATA")
 		b := make([]byte, 24, 24+len(name))
 		binary.LittleEndian.PutUint32(b[4:], uint32(len(name)))
 		binary.LittleEndian.PutUint64(b[8:], size)
 		binary.LittleEndian.PutUint64(b[16:], alloc)
-		return smbInfo{data: append(b, name...), fixed: 24, whole: true}, 0
+		return smbInfo{data: append(b, name...), min: smbStreamInfoSize}, 0
 	case 34: // FileNetworkOpenInformation
 		b := append(append([]byte(nil), basic[:32]...), standard[:16]...)
 		b = binary.LittleEndian.AppendUint32(b, attrs)
@@ -525,13 +534,19 @@ func (c *smb2Conn) fileInfo(o *smb2Open, class byte) (smbInfo, uint32) {
 
 // fsInfo is a file system information class (MS-FSCC 2.5).
 func (c *smb2Conn) fsInfo(class byte) (smbInfo, uint32) {
-	total, free := smbVolumeUnits(c.id)
-	fixed := func(b []byte) (smbInfo, uint32) { return smbInfo{data: b, fixed: len(b)}, 0 }
+	vol := smbVolumeOf(c.cfg.seed)
+	total, free := vol.total, vol.free
+	fixed := func(b []byte) (smbInfo, uint32) { return fixedInfo(b), 0 }
 	switch class {
-	case 1: // FileFsVolumeInformation: no label
-		b := binary.LittleEndian.AppendUint64(nil, smbFileTime(c.smbVolumeCreated()))
-		b = append(b, c.id.GUID[4:8]...) // VolumeSerialNumber
-		return fixed(append(b, 0, 0, 0, 0, 0, 0))
+	case 1: // FileFsVolumeInformation, SupportsObjects; at least
+		// BlockAlign(18, 8) bytes, then the label's bytes that fit
+		// (MS-FSA 2.1.5.13.1)
+		label := utf16Encode(vol.label)
+		b := binary.LittleEndian.AppendUint64(nil, smbFileTime(vol.created))
+		b = binary.LittleEndian.AppendUint32(b, vol.serial)
+		b = binary.LittleEndian.AppendUint32(b, uint32(len(label)))
+		b = append(b, 1, 0) // SupportsObjects, Reserved
+		return smbInfo{data: append(b, label...), min: 24, fixed: len(b), unit: 1}, 0
 	case 3: // FileFsSizeInformation
 		b := binary.LittleEndian.AppendUint64(nil, total)
 		b = binary.LittleEndian.AppendUint64(b, free)
@@ -545,7 +560,9 @@ func (c *smb2Conn) fsInfo(class byte) (smbInfo, uint32) {
 		b := binary.LittleEndian.AppendUint32(nil, smbFSAttributes)
 		b = binary.LittleEndian.AppendUint32(b, smbFSMaxNameLength)
 		b = binary.LittleEndian.AppendUint32(b, uint32(len(name)))
-		return smbInfo{data: append(b, name...), fixed: 12}, 0
+		// The bytes of the name that fit, not whole characters
+		// (MS-FSA 2.1.5.13.5).
+		return smbInfo{data: append(b, name...), min: 12, fixed: 12, unit: 1}, 0
 	case 7: // FileFsFullSizeInformation
 		b := binary.LittleEndian.AppendUint64(nil, total)
 		b = binary.LittleEndian.AppendUint64(b, free)

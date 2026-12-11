@@ -7,6 +7,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -16,6 +18,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/f0rt1ka/f0-deception-agent/internal/keystore"
 )
 
 // smbFixtureHost is the host name the smbclient fixture is recorded under:
@@ -218,6 +222,69 @@ func TestSMBRealClientSmbclientBrowses(t *testing.T) {
 	}
 	if n := countEvents(run.triggers, "share_listed"); n != 1 {
 		t.Errorf("%d share_listed reports, want 1", n)
+	}
+}
+
+// TestSMBRealClientVolumeAcrossARestart asks smbclient for the volume's
+// serial, restarts the sensor on the same key store, and asks again: the
+// serial is the one the stored seed gives, both times.
+func TestSMBRealClientVolumeAcrossARestart(t *testing.T) {
+	bin, err := exec.LookPath("smbclient")
+	if err != nil {
+		t.Skip("smbclient is not installed")
+	}
+	dir := t.TempDir()
+	SetKeyStore(keystore.Open(dir))
+	t.Cleanup(func() { SetKeyStore(nil) })
+	port := freePort(t)
+	cfg := map[string]interface{}{"port": float64(port), "share": "Finance", "agent_id": "agt_test", "token_id": "tok",
+		"files": []interface{}{map[string]interface{}{"name": "notes.txt", "text": "hello from notes\n"}}}
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+
+	volume := func() string {
+		t.Helper()
+		ctx, cancel := context.WithCancel(context.Background())
+		var triggers triggerLog
+		done := make(chan error, 1)
+		go func() { done <- SMBSensor{}.Start(ctx, cfg, triggers.report) }()
+		defer func() { cancel(); <-done }()
+		waitFor(t, 10*time.Second, "the sensor to listen", func() bool {
+			c, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
+			if err == nil {
+				_ = c.Close()
+			}
+			return err == nil
+		})
+		cctx, ccancel := context.WithTimeout(ctx, 60*time.Second)
+		defer ccancel()
+		cmd := exec.CommandContext(cctx, bin, "//127.0.0.1/Finance", "-p", fmt.Sprint(port), "-U", "alice%x",
+			"-s", "/dev/null", "-c", "volume")
+		cmd.Env = clientEnv(t)
+		cmd.WaitDelay = 5 * time.Second
+		out, _ := cmd.CombinedOutput()
+		if testing.Verbose() {
+			t.Logf("client output:\n%s", lastLines(string(out), 10))
+		}
+		m := regexp.MustCompile(`serial number 0x([0-9a-f]+)`).FindStringSubmatch(string(out))
+		if m == nil {
+			t.Fatalf("no serial:\n%s", lastLines(string(out), 20))
+		}
+		return m[1]
+	}
+	first, second := volume(), volume()
+	raw, err := os.ReadFile(filepath.Join(dir, fmt.Sprintf("smb-%d.seed", port)))
+	if err != nil || len(raw) != smbSeedSize {
+		t.Fatalf("the stored seed: % x, %v", raw, err)
+	}
+	var seed [smbSeedSize]byte
+	copy(seed[:], raw)
+	want := fmt.Sprintf("%x", smbVolumeOf(seed).serial)
+	if first != want || second != want {
+		t.Errorf("serials %s then %s, want the seed's %s", first, second, want)
+	}
+	guid := smbServerGUID(seed)
+	if first == fmt.Sprintf("%x", binary.LittleEndian.Uint32(guid[4:8])) {
+		t.Error("the serial is GUID[4:8]")
 	}
 }
 

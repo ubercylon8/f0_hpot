@@ -98,7 +98,7 @@ func names25(t *testing.T, r []byte) []string {
 
 func listingShare() smbConfig {
 	data := make([]byte, 20000)
-	return smbConfig{Share: "Finance", FS: ParseDecoyFiles(map[string]interface{}{
+	return smbConfig{Share: "Finance", seed: listingSeed, FS: ParseDecoyFiles(map[string]interface{}{
 		"agent_id": "agt_test",
 		"files": []interface{}{
 			map[string]interface{}{"name": "notes.txt", "text": "hello notes"},
@@ -106,6 +106,9 @@ func listingShare() smbConfig {
 		},
 	})}
 }
+
+// listingSeed is listingShare's seed.
+var listingSeed = seedOf(5)
 
 func testIdentity() Identity {
 	return Resolve(map[string]interface{}{"agent_hostname": "testhost", "agent_id": "agt_test"}, "smb")
@@ -135,7 +138,7 @@ func TestSMB2ListingThenNoMoreFilesThenRestart(t *testing.T) {
 		t.Errorf("notes.txt: EndOfFile %d AllocationSize %d attributes %#x FileNameLength %d",
 			le64At(e, 40), le64At(e, 48), le32At(e, 56), le32At(e, 60))
 	}
-	if !bytes.Equal(e[104:122], utf16Encode("notes.txt")) || le64At(e, 96) != decoyIndex(testIdentity(), "notes.txt") {
+	if !bytes.Equal(e[104:122], utf16Encode("notes.txt")) || le64At(e, 96) != decoyIndex(listingSeed, "notes.txt") {
 		t.Errorf("notes.txt: name % x FileId %#x", e[104:122], le64At(e, 96))
 	}
 	if le32At(e, 0) != 128 || le32At(e, 4) != 0 || e[68] != 0 || !bytes.Equal(e[70:94], make([]byte, 24)) {
@@ -241,7 +244,7 @@ func TestSMB2ListingPatternsClassesAndBuffers(t *testing.T) {
 		if len(es) != 4 || entryName(t, es[2], lenAt, nameAt) != "notes.txt" {
 			t.Errorf("class %#x: %d entries", class, len(es))
 		}
-		if class == 0x26 && le64At(es[2], 72) != decoyIndex(testIdentity(), "notes.txt") {
+		if class == 0x26 && le64At(es[2], 72) != decoyIndex(listingSeed, "notes.txt") {
 			t.Errorf("class 0x26: FileId %#x", le64At(es[2], 72))
 		}
 	}
@@ -286,6 +289,16 @@ func TestSMB2ListingPatternsClassesAndBuffers(t *testing.T) {
 	}
 	if out := outputOf(t, r); len(out) != 108 || le32At(out, 60) != 18 || !bytes.Equal(out[104:108], utf16Encode("no")) {
 		t.Errorf("108 bytes: % x", out)
+	}
+	// An odd buffer: the name is cut on a character boundary, so 105
+	// bytes give the fixed part alone and 109 two characters.
+	for outLen, chars := range map[uint32]int{105: 0, 106: 1, 109: 2} {
+		r := list("notes.txt", 0x25, 0, outLen)
+		out := outputOf(t, r)
+		if status(r) != 0x80000005 || len(out) != 104+2*chars || le32At(out, 60) != 18 ||
+			!bytes.Equal(out[104:], utf16Encode("notes.txt")[:2*chars]) {
+			t.Errorf("%d bytes: %#x % x", outLen, status(r), out[100:])
+		}
 	}
 	if r := list("*", 0x25, 0, 65537); status(r) != 0xC000000D {
 		t.Errorf("65537 bytes: %#x", status(r))
@@ -372,7 +385,7 @@ func TestSMB2QueryInfo(t *testing.T) {
 	if len(o) != 100+20 || le32At(o, 96) != 20 || !bytes.Equal(o[100:], utf16Encode(`\notes.txt`)) {
 		t.Errorf("1/18: % x", o)
 	}
-	if le64At(o, 0+16) != smbFileTime(modified) || le64At(o, 48) != 11 || le64At(o, 64) != decoyIndex(id, "notes.txt") ||
+	if le64At(o, 0+16) != smbFileTime(modified) || le64At(o, 48) != 11 || le64At(o, 64) != decoyIndex(listingSeed, "notes.txt") ||
 		le32At(o, 76) != 0x001200A9 {
 		t.Errorf("1/18 fields: % x", o[:100])
 	}
@@ -382,7 +395,7 @@ func TestSMB2QueryInfo(t *testing.T) {
 	if o := out(q(fid, 1, 34, 1024)); len(o) != 56 || le64At(o, 40) != 11 || le32At(o, 48) != 0x20 {
 		t.Errorf("1/34: % x", o)
 	}
-	if o := out(q(fid, 1, 6, 1024)); len(o) != 8 || le64At(o, 0) != decoyIndex(id, "notes.txt") {
+	if o := out(q(fid, 1, 6, 1024)); len(o) != 8 || le64At(o, 0) != decoyIndex(listingSeed, "notes.txt") {
 		t.Errorf("1/6: % x", o)
 	}
 	if o := out(q(fid, 1, 7, 1024)); !bytes.Equal(o, []byte{0, 0, 0, 0}) {
@@ -400,44 +413,92 @@ func TestSMB2QueryInfo(t *testing.T) {
 	if r := q(root, 1, 22, 1024); status(r) != 0 || len(out(r)) != 0 {
 		t.Errorf("1/22 on the root: %#x", status(r))
 	}
-	if r := q(fid, 1, 22, 30); status(r) != 0x80000005 || len(out(r)) != 0 {
-		t.Errorf("1/22 in 30 bytes: %#x", status(r))
+	// Below sizeof(FILE_STREAM_INFORMATION), 32, the size is wrong
+	// whatever the streams (MS-FSA 2.1.5.12.29): a directory, which has
+	// none, too. From 32 bytes a directory's answer is empty, and a file's
+	// one stream, which needs 38, does not fit and is left out whole.
+	for _, c := range []struct {
+		fid    [16]byte
+		outLen uint32
+		want   uint32
+	}{{fid, 30, 0xC0000004}, {root, 30, 0xC0000004}, {root, 0, 0xC0000004}, {root, 31, 0xC0000004},
+		{root, 32, 0}, {fid, 32, 0x80000005}, {fid, 37, 0x80000005}} {
+		if r := q(c.fid, 1, 22, c.outLen); status(r) != c.want || status(r)&0xC0000000 != 0xC0000000 && len(out(r)) != 0 {
+			t.Errorf("1/22 in %d bytes: %#x, want %#x", c.outLen, status(r), c.want)
+		}
 	}
 
-	if o := out(q(root, 2, 5, 1024)); le32At(o, 0) != 7 || le32At(o, 4) != 255 || le32At(o, 8) != 8 || !bytes.Equal(o[12:], utf16Encode("NTFS")) {
+	if o := out(q(root, 2, 5, 1024)); le32At(o, 0) != 0x00E700FF || le32At(o, 4) != 255 || le32At(o, 8) != 8 || !bytes.Equal(o[12:], utf16Encode("NTFS")) {
 		t.Errorf("2/5: % x", o)
 	}
 	o3, o7 := out(q(root, 2, 3, 1024)), out(q(root, 2, 7, 1024))
 	total := le64At(o3, 0)
-	if want, _ := smbVolumeUnits(id); total != want {
-		t.Errorf("2/3 total %d, want the identity's %d", total, want)
+	vol := smbVolumeOf(listingSeed)
+	if total != vol.total || le64At(o3, 8) != vol.free {
+		t.Errorf("2/3 %d/%d, want the seed's %d/%d", total, le64At(o3, 8), vol.total, vol.free)
 	}
-	if len(o3) != 24 || total < 26214400 || total > 52428799 || le64At(o3, 8) >= total || le32At(o3, 16) != 8 || le32At(o3, 20) != 512 {
+	if len(o3) != 24 || le64At(o3, 8) >= total || le32At(o3, 16) != 8 || le32At(o3, 20) != 512 {
 		t.Errorf("2/3: % x", o3)
 	}
 	if len(o7) != 32 || le64At(o7, 0) != total || le64At(o7, 8) != le64At(o3, 8) || le64At(o7, 16) != le64At(o3, 8) ||
 		le32At(o7, 24) != 8 || le32At(o7, 28) != 512 {
 		t.Errorf("2/7: % x", o7)
 	}
-	other := Resolve(map[string]interface{}{"agent_hostname": "otherhost", "agent_id": "agt_other"}, "smb")
-	if a, _ := smbVolumeUnits(other); a == total {
-		t.Error("two identities report the same disk")
-	}
-	if o := out(q(root, 2, 1, 1024)); len(o) != 18 || le32At(o, 8) != binary.LittleEndian.Uint32(id.GUID[4:8]) || le32At(o, 12) != 0 {
+	// FileFsVolumeInformation: the seed's creation time and serial, no
+	// label, object ids supported; at least BlockAlign(18, 8) = 24 bytes
+	// asked (MS-FSA 2.1.5.13.1).
+	label := utf16Encode(vol.label)
+	o = out(q(root, 2, 1, 1024))
+	if len(o) != 18+len(label) || le64At(o, 0) != smbFileTime(vol.created) || le32At(o, 8) != vol.serial ||
+		le32At(o, 12) != uint32(len(label)) || o[16] != 1 || o[17] != 0 || !bytes.Equal(o[18:], label) {
 		t.Errorf("2/1: % x", o)
+	}
+	if le32At(o, 8) == binary.LittleEndian.Uint32(id.GUID[4:8]) {
+		t.Error("the serial is GUID[4:8]")
+	}
+	if r := q(root, 2, 1, 23); status(r) != 0xC0000004 {
+		t.Errorf("2/1 in 23 bytes: %#x", status(r))
+	}
+	// The label's bytes that fit, as the file system copies them
+	// (MS-FSA 2.1.5.13.1).
+	if r := q(root, 2, 1, 25); status(r) != 0x80000005 || !bytes.Equal(out(r), o[:25]) {
+		t.Errorf("2/1 in 25 bytes: %#x", status(r))
 	}
 	if o := out(q(root, 2, 4, 1024)); !bytes.Equal(o, []byte{7, 0, 0, 0, 0x20, 0, 0, 0}) {
 		t.Errorf("2/4: % x", o)
 	}
 
 	// 2/5 in 14 bytes: the fixed part and one character of the name.
+	fsHead := []byte{0xff, 0, 0xe7, 0, 0xff, 0, 0, 0, 8, 0, 0, 0}
 	r := q(root, 2, 5, 14)
-	if status(r) != 0x80000005 || !bytes.Equal(out(r), append([]byte{7, 0, 0, 0, 0xff, 0, 0, 0, 8, 0, 0, 0}, 'N', 0)) {
+	if status(r) != 0x80000005 || !bytes.Equal(out(r), append(fsHead, 'N', 0)) {
 		t.Errorf("2/5 in 14 bytes: %#x % x", status(r), r[64:])
 	}
-	// 1/18 in 101 bytes: the name's first byte would split a character.
-	if r := q(fid, 1, 18, 101); status(r) != 0x80000005 || len(out(r)) != 100 {
-		t.Errorf("1/18 in 101 bytes: %#x", status(r))
+	// 2/5 in 13 bytes: the bytes that fit, half a character too, as the
+	// file system copies them (MS-FSA 2.1.5.13.5).
+	if r := q(root, 2, 5, 13); status(r) != 0x80000005 || !bytes.Equal(out(r), append(fsHead, 'N')) {
+		t.Errorf("2/5 in 13 bytes: %#x % x", status(r), r[64:])
+	}
+	// FileAllInformation needs BlockAlign(100 + 2, 8) = 104 bytes
+	// (MS-FSA 2.1.5.12.3); its name is cut on a character boundary.
+	for outLen, want := range map[uint32]int{103: -1, 104: 104, 105: 104, 107: 106, 119: 118, 120: 120} {
+		r := q(fid, 1, 18, outLen)
+		switch {
+		case want < 0 && status(r) != 0xC0000004:
+			t.Errorf("1/18 in %d bytes: %#x", outLen, status(r))
+		case want == 120 && (status(r) != 0 || len(out(r)) != 120):
+			t.Errorf("1/18 in %d bytes: %#x", outLen, status(r))
+		case want > 0 && want < 120 && (status(r) != 0x80000005 || len(out(r)) != want || le32At(out(r), 96) != 20):
+			t.Errorf("1/18 in %d bytes: %#x, %d bytes", outLen, status(r), len(out(r)))
+		}
+	}
+	// FileAlternateNameInformation checks the size first
+	// (MS-FSA 2.1.5.12.4).
+	if r := q(fid, 1, 21, 7); status(r) != 0xC0000004 {
+		t.Errorf("1/21 in 7 bytes: %#x", status(r))
+	}
+	if r := q(fid, 1, 21, 8); status(r) != 0xC0000034 {
+		t.Errorf("1/21 in 8 bytes: %#x", status(r))
 	}
 
 	for _, c := range []struct {
@@ -446,7 +507,7 @@ func TestSMB2QueryInfo(t *testing.T) {
 		want            uint32
 	}{
 		{1, 99, 1024, 0xC0000003}, {2, 99, 1024, 0xC0000003}, {3, 0, 1024, 0xC00000BB}, {4, 0, 1024, 0xC00000BB},
-		{1, 5, 4, 0xC0000004}, {1, 18, 99, 0xC0000004}, {2, 7, 31, 0xC0000004}, {1, 5, 0, 0xC0000004},
+		{1, 5, 4, 0xC0000004}, {1, 18, 101, 0xC0000004}, {2, 7, 31, 0xC0000004}, {1, 5, 0, 0xC0000004},
 		{1, 5, 65537, 0xC000000D}, {9, 1, 1024, 0xC000000D},
 	} {
 		if r := q(fid, c.infoType, c.class, c.outLen); status(r) != c.want {
@@ -470,34 +531,34 @@ func TestSMB2QueryInfo(t *testing.T) {
 	}
 }
 
-func TestSMB2ValidateNegotiateEchoesTheNegotiation(t *testing.T) {
+// A server whose highest dialect is 2.1 does not know
+// FSCTL_VALIDATE_NEGOTIATE_INFO, which only SMB 3 servers handle
+// (MS-SMB2 3.3.5.15.12): Windows Server 2008 R2 answers STATUS_FILE_CLOSED.
+// It is counted with the refused IOCTLs, and reported with them only in
+// the connection's medium refusals_truncated. DFS referrals on IPC$ get
+// what a server that is not DFS-capable answers.
+func TestSMB2ValidateNegotiateIsUnknownToA21Server(t *testing.T) {
 	s := smbSession(t, listingShare())
 	tree := connectFinance(t, s)
-	id := testIdentity()
-	r := s.one(ioctlReq(5, tree, 0x00140204, allOnes))
-	if status(r) != 0 || le16At(r, 64) != 49 || le32At(r, 68) != 0x00140204 || !bytes.Equal(r[72:88], allOnes[:]) {
-		t.Fatalf("status %#x % x", status(r), r[64:])
+	for i, fid := range [][16]byte{allOnes, {}} {
+		r := s.one(ioctlReq(uint64(5+i), tree, 0x00140204, fid))
+		if status(r) != 0xC0000128 || le16At(r, 64) != 9 {
+			t.Errorf("VALIDATE_NEGOTIATE_INFO: %#x % x", status(r), r[64:])
+		}
 	}
-	if le32At(r, 88) != 112 || le32At(r, 92) != 0 || le32At(r, 96) != 112 || le32At(r, 100) != 24 || le32At(r, 104) != 0 {
-		t.Errorf("offsets % x", r[88:112])
-	}
-	if len(r) != 136 || !bytes.Equal(r[112:116], []byte{0, 0, 0, 0}) || !bytes.Equal(r[116:132], id.GUID[:]) ||
-		le16At(r, 132) != 1 || le16At(r, 134) != 0x0210 {
-		t.Errorf("output % x", r[112:])
-	}
-	var fid [16]byte
-	if r := s.one(ioctlReq(6, tree, 0x00140204, fid)); status(r) != 0xC000000D {
-		t.Errorf("with a FileId: %#x", status(r))
-	}
-	// DFS referrals on IPC$: not a DFS server.
 	ipc := le32At(s.one(treeConnectReq(7, `\\h\IPC$`)), 36)
 	for _, code := range []uint32{0x00060194, 0x000601B0} {
-		if r := s.one(ioctlReq(8, ipc, code, allOnes)); status(r) != 0xC0000225 {
+		if r := s.one(ioctlReq(8, ipc, code, allOnes)); status(r) != 0xC000019C {
 			t.Errorf("DFS %#x on IPC$: %#x", code, status(r))
 		}
 	}
 	if n := len(eventsOf(s.triggers.all(), "write_refused")); n != 0 {
 		t.Errorf("%d refusals reported", n)
+	}
+	s.close()
+	got := eventsOf(s.triggers.all(), "refusals_truncated")
+	if len(got) != 1 || got[0].Severity != "medium" || got[0].Detail["refusals"] != 2 {
+		t.Errorf("refusals_truncated %+v", got)
 	}
 }
 

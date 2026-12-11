@@ -25,8 +25,7 @@ func (SMBSensor) Start(ctx context.Context, cfg map[string]interface{}, report R
 	tokenID := str(cfg, "token_id", "")
 	// Resolved once and closed over, so the listener's shared handler
 	// type stays a plain func(net.Conn, string, Reporter).
-	id := Resolve(cfg, "smb")
-	smb := parseSMBConfig(cfg)
+	id, smb := smbSensorSetup(cfg, sensorKeys())
 	log.Printf("[smb] identity: persona=%s domain=%s computer=%s share=%q files=%d",
 		id.Persona.ID, id.NBDomain, id.NBComputer, smb.Share, smb.FS.Len())
 	handle := func(conn net.Conn, tokenID string, report Reporter) {
@@ -49,6 +48,9 @@ func (SMBSensor) Start(ctx context.Context, cfg map[string]interface{}, report R
 type smbConfig struct {
 	Share string // "" when none is configured: no session is admitted
 	FS    *DecoyFS
+	// seed is what the sensor's visible values derive from (smb_seed.go):
+	// smbSensorSetup sets it from the key store.
+	seed [smbSeedSize]byte
 }
 
 // smbShareName is the shape of a configurable share name: no "$" (an
