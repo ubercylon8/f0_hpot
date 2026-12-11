@@ -10,6 +10,7 @@ import { buildServer } from "./server.js";
 import { migrate } from "./db/index.js";
 import { alertDeliveries, alerts, incidents } from "./db/schema.js";
 import type { AlertPayload, AlertSender } from "./alerts/types.js";
+import { agentEvent, agentFixture } from "./test-helpers.js";
 
 const ENV = [
   "F0_ADMIN_TOKEN",
@@ -17,6 +18,7 @@ const ENV = [
   "F0_MAX_ALERTS_PER_MINUTE",
   "F0_MAX_ALERTS_PER_TOKEN_PER_MINUTE",
   "F0_ALERT_MAX_AGE_HOURS",
+  "F0_ENROLLMENT_TOKEN",
 ] as const;
 const saved: Record<string, string | undefined> = {};
 for (const v of ENV) saved[v] = process.env[v];
@@ -51,22 +53,11 @@ async function setup() {
     });
     return (res.json() as { id: string }).id;
   };
+  // An agent's report carries its own severity; the token must be assigned to it.
+  const agent = await agentFixture(app);
   const hit = async (tokenId: string, ip: string, severity: string) => {
-    const res = await app.inject({
-      method: "POST",
-      url: "/api/v1/incidents",
-      payload: {
-        tokenId,
-        severity,
-        event: {
-          kind: "agent",
-          tokenHint: tokenId,
-          timestamp: new Date().toISOString(),
-          sourceIp: ip,
-          detail: { sensor: "ssh", source_ip: ip },
-        },
-      },
-    });
+    await agent.assign(tokenId);
+    const res = await agent.report({ tokenId, severity, event: agentEvent(tokenId, {}, new Date().toISOString(), ip) });
     expect(res.statusCode).toBe(201);
   };
   const deliveriesTo = (channelId: string, kind?: string) =>

@@ -103,6 +103,31 @@ export function recordAudit(db: DbOrTx, e: AuditEvent, now: Date): void {
     .run();
 }
 
+/**
+ * Admits each key at most once per interval, so a refusal a caller can
+ * repeat at will writes one audit row per interval, not one per request.
+ * In memory: a restart may admit a key once more. Entries older than the
+ * interval are dropped once more than `pruneAt` are held.
+ */
+export class AuditThrottle {
+  private readonly last = new Map<string, number>();
+
+  constructor(
+    private readonly intervalMs: number,
+    private readonly pruneAt = 1024,
+  ) {}
+
+  admit(key: string, now: number): boolean {
+    const last = this.last.get(key);
+    if (last !== undefined && now - last < this.intervalMs) return false;
+    this.last.set(key, now);
+    if (this.last.size > this.pruneAt) {
+      for (const [k, at] of this.last) if (now - at >= this.intervalMs) this.last.delete(k);
+    }
+    return true;
+  }
+}
+
 /** Principals that act from the console: a key, the admin token, or open mode's anonymous. */
 function isConsole(p: Principal): boolean {
   return p.kind === "key" || p.kind === "env_admin" || p.kind === "anonymous";

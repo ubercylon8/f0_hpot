@@ -25,6 +25,11 @@ export const agentInfoSchema = z.object({
   version: z.string(),
   status: agentStatusSchema,
   lastSeenAt: z.string().datetime(),
+  /**
+   * Until when an enrollment under this hostname may replace the agent's key
+   * (POST /agents/:id/reenroll); null when that window is not open.
+   */
+  reenrollUntil: z.string().datetime().nullable().optional(),
   sensors: z.array(
     z.object({
       kind: sensorKindSchema,

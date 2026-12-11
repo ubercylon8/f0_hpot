@@ -43,6 +43,9 @@ export const incidents = sqliteTable(
     // the authoritative full record).
     sourceIp: text("source_ip"),
     geo: text("geo", { mode: "json" }),
+    // The agent that reported it; null for every other sender. No foreign
+    // key: revoking the agent keeps its incidents as they are.
+    agentId: text("agent_id"),
   },
   (t) => [
     index("incidents_token_idx").on(t.tokenId),
@@ -66,7 +69,27 @@ export const agents = sqliteTable("agents", {
   createdAt: text("created_at")
     .notNull()
     .$defaultFn(() => new Date().toISOString()),
+  // Until when (ISO time) an enrollment under this hostname may replace the
+  // key (POST /agents/:id/reenroll); null: it may not.
+  reenrollUntil: text("reenroll_until"),
 });
+
+/**
+ * The tokens an agent may report against. A row is added when a sensor
+ * naming the token is saved or a deployment of it is queued, and removed
+ * only with the agent (cascade).
+ */
+export const agentTokens = sqliteTable(
+  "agent_tokens",
+  {
+    agentId: text("agent_id")
+      .notNull()
+      .references(() => agents.id, { onDelete: "cascade" }),
+    tokenId: text("token_id").notNull(),
+    assignedAt: text("assigned_at").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.agentId, t.tokenId] })],
+);
 
 export const agentSensors = sqliteTable(
   "agent_sensors",

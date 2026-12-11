@@ -13,6 +13,7 @@ import { buildServer } from "./server.js";
 import type { Db } from "./db/index.js";
 import { alertChannels, alertDeliveries, alerts, alertThrottle, incidents, tokens } from "./db/schema.js";
 import type { AlertPayload, AlertSender } from "./alerts/types.js";
+import { agentFixture } from "./test-helpers.js";
 
 const ENV = [
   "F0_ADMIN_TOKEN",
@@ -20,6 +21,7 @@ const ENV = [
   "F0_MAX_ALERTS_PER_MINUTE",
   "F0_MAX_ALERTS_PER_TOKEN_PER_MINUTE",
   "F0_ALERT_MAX_AGE_HOURS",
+  "F0_ENROLLMENT_TOKEN",
 ] as const;
 const saved: Record<string, string | undefined> = {};
 for (const v of ENV) saved[v] = process.env[v];
@@ -45,6 +47,7 @@ function recorder(opts: { fail?: boolean; gate?: { url: string; wait: Promise<vo
   return { sender, calls };
 }
 
+/** An agent-reported detection, sent below by an enrolled agent the token is assigned to. */
 const agentEvent = (tokenId: string, ip = "203.0.113.9") => ({
   kind: "agent",
   tokenHint: tokenId,
@@ -90,8 +93,12 @@ async function setup(
     expect(res.statusCode).toBe(201);
     return (res.json() as { id: string }).id;
   };
-  const post = (body: Record<string, unknown>) =>
-    app.inject({ method: "POST", url: "/api/v1/incidents", payload: body });
+  // Agent reports are accepted only for a token the agent was given.
+  const agent = await agentFixture(app);
+  const post = async (body: { tokenId: string; severity?: string; eventId?: string; event: unknown }) => {
+    await agent.assign(body.tokenId);
+    return agent.report(body);
+  };
   const hit = async (tokenId: string, ip = "203.0.113.9", extra: Record<string, unknown> = {}) => {
     const res = await post({ tokenId, severity: "high", event: agentEvent(tokenId, ip), ...extra });
     expect(res.statusCode).toBe(201);

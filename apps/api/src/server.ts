@@ -203,7 +203,7 @@ export function buildServer(
     registerTokenRoutes(app, db, pipeline, geo, sealer, now);
     registerAlertRoutes(app, db, pipeline, sealer, now);
     registerPipelineRoutes(app, db, { worker, gatewayMonitor, now });
-    registerAgentRoutes(app, db);
+    registerAgentRoutes(app, db, now);
     registerReleaseRoutes(app, db, sealer);
     registerCodeSignRoutes(app, db, sealer);
     registerEnrollmentRoutes(app, db);

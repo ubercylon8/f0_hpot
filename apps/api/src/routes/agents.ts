@@ -1,14 +1,15 @@
 import { randomBytes } from "node:crypto";
-import { and, desc, eq } from "drizzle-orm";
+import { and, asc, desc, eq, gt, sql } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { getTokenType } from "@f0/deception-tokens-core";
 import type { Db } from "../db/index.js";
-import { agentDeployments, agents, agentSensors, tokens, tokenFiles } from "../db/schema.js";
+import { agentDeployments, agents, agentSensors, agentTokens, tokens, tokenFiles } from "../db/schema.js";
 import { newId, newTokenId } from "../ids.js";
 import { hashAgentKey, verifyAgentKey } from "../auth.js";
-import { consumeEnrollmentToken } from "../enrollment.js";
-import { secretEquals } from "../secret-compare.js";
+import { findEnrollmentCredential, recordEnrollmentUse } from "../enrollment.js";
+import { AuditThrottle, recordAudit } from "../audit.js";
+import type { DbOrTx } from "../alerts/outbox.js";
 import { agentStatus, pollIntervalSeconds } from "../agent-status.js";
 import { generateContextFor } from "./tokens.js";
 
@@ -23,7 +24,25 @@ const SENSOR_CONFIG_SCHEMA = z.array(
 /** A sensor named a token that can't receive its detections. */
 class SensorTokenError extends Error {}
 
-export function registerAgentRoutes(app: FastifyInstance, db: Db): void {
+/** How long POST /agents/:id/reenroll lets an enrollment replace the agent's key. */
+export const REENROLL_WINDOW_MS = 3_600_000;
+
+function hostnameEnrolledMessage(hostname: string): string {
+  return (
+    `An agent named ${hostname} is already enrolled. Ask an operator to choose ` +
+    `"Allow re-enrollment" for it in the console, then enroll again within one hour.`
+  );
+}
+
+type EnrollOutcome =
+  | { kind: "created"; agentId: string }
+  | { kind: "reenrolled"; agentId: string }
+  | { kind: "refused"; agentId: string };
+
+export function registerAgentRoutes(app: FastifyInstance, db: Db, now: () => number = Date.now): void {
+  // A refused enrollment writes one audit row per address and hostname a
+  // minute (the route's own limit is 10 a minute per address).
+  const enrollRefusals = new AuditThrottle(60_000);
   app.post(
     "/api/v1/agent/enroll",
     // Open: the enrollment token travels in the body and is checked below.
@@ -40,49 +59,107 @@ export function registerAgentRoutes(app: FastifyInstance, db: Db): void {
     if (!parsed.success) {
       return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
     }
-    const expected = process.env.F0_ENROLLMENT_TOKEN;
-    const presented = parsed.data.enrollment_token;
-    const valid =
-      (expected !== undefined && expected !== "" && secretEquals(presented, expected)) ||
-      consumeEnrollmentToken(db, presented);
-    if (!valid) {
+    const at = now();
+    const credential = findEnrollmentCredential(db, parsed.data.enrollment_token, at);
+    if (!credential) {
       return reply.unauthorized("invalid enrollment token");
     }
-
-    // Re-enrollment of the same host replaces its key.
-    const existing = db
-      .select()
-      .from(agents)
-      .where(eq(agents.hostname, parsed.data.hostname))
-      .get();
-
+    // Whoever holds an enrollment token; the agent is the target.
+    const actor = { kind: "anonymous" as const, id: credential.id, label: credential.label, role: null };
+    const atIso = new Date(at).toISOString();
+    const hostname = parsed.data.hostname;
     const rawKey = `fdk_${randomBytes(30).toString("base64url")}`;
-    if (existing) {
-      db.update(agents)
-        .set({
-          agentKeyHash: hashAgentKey(rawKey),
-          status: "online",
-          lastSeenAt: new Date().toISOString(),
-        })
-        .where(eq(agents.id, existing.id))
-        .run();
-      return reply.send({ agent_id: existing.id, agent_key: rawKey });
-    }
 
-    const id = `agt_${randomBytes(8).toString("hex")}`;
-    db.insert(agents)
-      .values({
-        id,
-        agentKeyHash: hashAgentKey(rawKey),
-        hostname: parsed.data.hostname,
-        platform: parsed.data.platform,
-        version: parsed.data.version,
-        status: "online",
-        lastSeenAt: new Date().toISOString(),
-        createdAt: new Date().toISOString(),
-      })
-      .run();
-    return reply.code(201).send({ agent_id: id, agent_key: rawKey });
+    // A hostname already enrolled (compared as Windows and DNS compare names:
+    // case and surrounding spaces aside) keeps its agent and key unless an
+    // operator opened its re-enrollment window. One transaction: the window
+    // is closed by the update that replaces the key, and that update counts
+    // only while the window is still open, so it admits one enrollment.
+    const outcome = db.transaction((tx): EnrollOutcome => {
+      const enrolled = tx
+        .select({ id: agents.id, reenrollUntil: agents.reenrollUntil })
+        .from(agents)
+        .where(sql`lower(trim(${agents.hostname})) = lower(trim(${hostname}))`)
+        .orderBy(asc(agents.createdAt), asc(agents.id))
+        .all();
+      let result: EnrollOutcome;
+      const first = enrolled[0];
+      if (first !== undefined) {
+        const open = enrolled.find((a) => a.reenrollUntil !== null && a.reenrollUntil > atIso);
+        if (!open) return { kind: "refused", agentId: first.id };
+        const replaced = tx
+          .update(agents)
+          .set({ agentKeyHash: hashAgentKey(rawKey), status: "online", lastSeenAt: atIso, reenrollUntil: null })
+          .where(and(eq(agents.id, open.id), gt(agents.reenrollUntil, atIso)))
+          .run();
+        if (replaced.changes === 0) return { kind: "refused", agentId: open.id };
+        result = { kind: "reenrolled", agentId: open.id };
+      } else {
+        const id = `agt_${randomBytes(8).toString("hex")}`;
+        tx.insert(agents)
+          .values({
+            id,
+            agentKeyHash: hashAgentKey(rawKey),
+            hostname,
+            platform: parsed.data.platform,
+            version: parsed.data.version,
+            status: "online",
+            lastSeenAt: atIso,
+            createdAt: atIso,
+          })
+          .run();
+        result = { kind: "created", agentId: id };
+      }
+      recordEnrollmentUse(tx, credential.id, at);
+      recordAudit(
+        tx,
+        {
+          actor,
+          action: "agent.enroll",
+          outcome: "ok",
+          target: { type: "agent", id: result.agentId },
+          sourceIp: request.ip,
+          detail: { reenrolled: result.kind === "reenrolled" },
+        },
+        new Date(at),
+      );
+      return result;
+    });
+
+    if (outcome.kind === "refused") {
+      if (enrollRefusals.admit(`${request.ip}\n${hostname.trim().toLowerCase()}`, at)) {
+        recordAudit(
+          db,
+          {
+            actor,
+            action: "agent.enroll_refused",
+            outcome: "denied",
+            target: { type: "agent", id: outcome.agentId },
+            sourceIp: request.ip,
+          },
+          new Date(at),
+        );
+      }
+      return reply.code(409).send({ error: "hostname_enrolled", message: hostnameEnrolledMessage(hostname) });
+    }
+    return reply
+      .code(outcome.kind === "created" ? 201 : 200)
+      .send({ agent_id: outcome.agentId, agent_key: rawKey });
+    },
+  );
+
+  // Let the next enrollment under this agent's hostname, within the hour,
+  // replace its key (a reinstalled host); the window closes when one does.
+  app.post(
+    "/api/v1/agents/:id/reenroll",
+    { config: { permission: "agents:write", audit: "agent.reenroll_open" } },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const reenrollUntil = new Date(now() + REENROLL_WINDOW_MS).toISOString();
+      const result = db.update(agents).set({ reenrollUntil }).where(eq(agents.id, id)).run();
+      if (result.changes === 0) return reply.notFound("agent not found");
+      request.audit.detail = { reenrollUntil };
+      return reply.send({ reenrollUntil });
     },
   );
 
@@ -214,13 +291,17 @@ export function registerAgentRoutes(app: FastifyInstance, db: Db): void {
         memo: agents.memo,
         status: agents.status,
         lastSeenAt: agents.lastSeenAt,
+        reenrollUntil: agents.reenrollUntil,
       })
       .from(agents)
       .all();
+    const nowIso = new Date(now()).toISOString();
     return rows.map((a) => ({
       ...a,
       // Derived, not the stored column: see agent-status.ts.
       status: agentStatus(a.lastSeenAt),
+      // Only a window still open: a passed one admits nothing.
+      reenrollUntil: a.reenrollUntil !== null && a.reenrollUntil > nowIso ? a.reenrollUntil : null,
       sensors: db
         .select()
         .from(agentSensors)
@@ -325,6 +406,7 @@ export function registerAgentRoutes(app: FastifyInstance, db: Db): void {
               createdAt: now,
             })
             .run();
+          bindToken(tx, id, tokenId, now);
         }
       });
     } catch (err) {
@@ -367,16 +449,20 @@ export function registerAgentRoutes(app: FastifyInstance, db: Db): void {
       return reply.badRequest("token has no deployable artifact (no file, no URL)");
     }
     const depId = newId("dep");
-    db.insert(agentDeployments)
-      .values({
-        id: depId,
-        agentId: id,
-        tokenId: token.id,
-        ...deployment,
-        targetDir: parsed.data.target_dir,
-        createdAt: new Date().toISOString(),
-      })
-      .run();
+    const createdAt = new Date().toISOString();
+    db.transaction((tx) => {
+      tx.insert(agentDeployments)
+        .values({
+          id: depId,
+          agentId: id,
+          tokenId: token.id,
+          ...deployment,
+          targetDir: parsed.data.target_dir,
+          createdAt,
+        })
+        .run();
+      bindToken(tx, id, token.id, createdAt);
+    });
     app.log.warn(
       `deployment ${depId} queued for agent ${id}: ${deployment.kind} ${deployment.filename} -> ${parsed.data.target_dir}`,
     );
@@ -404,6 +490,14 @@ export function registerAgentRoutes(app: FastifyInstance, db: Db): void {
       .limit(50)
       .all();
   });
+}
+
+/**
+ * Let the agent report against the token (POST /incidents). Kept when the
+ * sensor or deployment that bound it goes; removed only with the agent.
+ */
+function bindToken(tx: DbOrTx, agentId: string, tokenId: string, assignedAt: string): void {
+  tx.insert(agentTokens).values({ agentId, tokenId, assignedAt }).onConflictDoNothing().run();
 }
 
 interface DeploymentSpec {

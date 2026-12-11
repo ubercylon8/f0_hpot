@@ -59,7 +59,7 @@ export interface AgentFixture {
   agentKey: string;
   /** bearer + x-agent-id */
   headers: Record<string, string>;
-  /** PUT /agents/:id/sensors with one ssh sensor per token assigned so far. */
+  /** PUT /agents/:id/sensors with one ssh sensor per token assigned so far (a token already assigned is a no-op). */
   assign(tokenId: string): Promise<void>;
   /** A honeypot token minted by saving an ssh sensor with no token_id. */
   sensorToken(): Promise<string>;
@@ -122,6 +122,7 @@ export async function agentFixture(
     agentKey,
     headers,
     async assign(tokenId) {
+      if (assigned.includes(tokenId)) return;
       assigned.push(tokenId);
       await saveSensors(assignedConfigs());
     },

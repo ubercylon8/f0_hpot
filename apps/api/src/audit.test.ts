@@ -10,7 +10,7 @@ import type { FastifyInstance, FastifyRequest, LightMyRequestResponse } from "fa
 import { auditPageSchema } from "@f0/deception-shared";
 import { alertChannels, auditLog } from "./db/schema.js";
 import { buildServer } from "./server.js";
-import { agentEvent, bearer, makeKey } from "./test-helpers.js";
+import { bearer, makeKey } from "./test-helpers.js";
 
 const ENV = ["F0_ADMIN_TOKEN", "F0_INTERNAL_SECRET", "F0_OPEN_MODE"] as const;
 const saved: Record<string, string | undefined> = {};
@@ -75,6 +75,17 @@ async function setup(env: Env = { admin: true }, beforeReady?: (app: FastifyInst
   const rows = () => db.select().from(auditLog).orderBy(desc(auditLog.id)).all();
   const count = () => rows().length;
   return { app, db, routes, inject, get, post, rows, count };
+}
+
+/** A gateway event the web_bug token's own rule matches (only an agent's report skips the rule). */
+function pixelEvent(tokenId: string): Record<string, unknown> {
+  return {
+    kind: "http",
+    tokenHint: tokenId,
+    timestamp: new Date().toISOString(),
+    sourceIp: "198.51.100.7",
+    http: { method: "GET", host: `${tokenId}.tokens.example.com`, path: `/${tokenId}/pixel.gif` },
+  };
 }
 
 /** The `name=value` part of a response's Set-Cookie header. */
@@ -232,7 +243,7 @@ describe("what is recorded", () => {
     const k = makeKey(db, "operator");
     const tokenId = (await post("/api/v1/tokens", { type: "web_bug" }, bearer(k.key))).json<{ id: string }>().id;
 
-    const res = await post("/api/v1/incidents", { tokenId, event: agentEvent(tokenId) }, bearer(k.key));
+    const res = await post("/api/v1/incidents", { tokenId, event: pixelEvent(tokenId) }, bearer(k.key));
     expect(res.statusCode).toBe(201);
     expect(rows()[0]).toMatchObject({
       action: "incident.create",
@@ -243,12 +254,12 @@ describe("what is recorded", () => {
     });
 
     const before = count();
-    const gw = await post("/api/v1/incidents", { tokenId, event: agentEvent(tokenId) }, bearer(INTERNAL));
+    const gw = await post("/api/v1/incidents", { tokenId, event: pixelEvent(tokenId) }, bearer(INTERNAL));
     expect(gw.statusCode).toBe(201);
     expect(count()).toBe(before);
 
     const viewer = makeKey(db, "viewer");
-    expect((await post("/api/v1/incidents", { tokenId, event: agentEvent(tokenId) }, bearer(viewer.key))).statusCode).toBe(403);
+    expect((await post("/api/v1/incidents", { tokenId, event: pixelEvent(tokenId) }, bearer(viewer.key))).statusCode).toBe(403);
     expect(rows()[0]).toMatchObject({
       action: "auth.forbidden",
       outcome: "denied",
@@ -261,7 +272,7 @@ describe("what is recorded", () => {
     const { post, count } = await setup({ openMode: true });
     const tokenId = (await post("/api/v1/tokens", { type: "web_bug" })).json<{ id: string }>().id;
     const before = count();
-    expect((await post("/api/v1/incidents", { tokenId, event: agentEvent(tokenId) })).statusCode).toBe(201);
+    expect((await post("/api/v1/incidents", { tokenId, event: pixelEvent(tokenId) })).statusCode).toBe(201);
     expect(count()).toBe(before);
   });
 

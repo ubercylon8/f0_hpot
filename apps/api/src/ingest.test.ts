@@ -5,16 +5,18 @@
 import { describe, it, expect, afterEach } from "vitest";
 import { buildServer } from "./server.js";
 import { alertThrottle, incidents } from "./db/schema.js";
+import { agentFixture } from "./test-helpers.js";
 import {
   resolveEventTime,
   MAX_EVENT_AGE_MS,
   MAX_EVENT_SKEW_MS,
 } from "./ingest/event-time.js";
 
-const ENV = ["F0_ADMIN_TOKEN", "F0_INTERNAL_SECRET"] as const;
+const ENV = ["F0_ADMIN_TOKEN", "F0_INTERNAL_SECRET", "F0_ENROLLMENT_TOKEN"] as const;
 const saved: Record<string, string | undefined> = {};
 for (const v of ENV) saved[v] = process.env[v];
 
+/** An agent-reported detection, sent below by an enrolled agent the token is assigned to. */
 const agentEvent = (
   tokenId: string,
   timestamp = new Date().toISOString(),
@@ -40,6 +42,7 @@ describe("incident ingest identity and event time", () => {
     delete process.env["F0_INTERNAL_SECRET"];
     const { app } = buildServer({ dbPath: ":memory:" });
     await app.ready();
+    const agent = await agentFixture(app);
     const mk = async () => {
       const res = await app.inject({
         method: "POST",
@@ -49,8 +52,11 @@ describe("incident ingest identity and event time", () => {
       expect(res.statusCode).toBe(201);
       return (res.json() as { id: string }).id;
     };
-    const post = (body: unknown) =>
-      app.inject({ method: "POST", url: "/api/v1/incidents", payload: body as object });
+    // Agent reports are accepted only for a token the agent was given.
+    const post = async (body: { tokenId: string; severity?: string; eventId?: string; event: unknown }) => {
+      await agent.assign(body.tokenId);
+      return agent.report(body);
+    };
     const list = async () =>
       (await app.inject({ method: "GET", url: "/api/v1/incidents" })).json() as Array<
         Record<string, unknown>
@@ -182,12 +188,9 @@ describe("incident ingest event shape", () => {
     });
     expect(res.statusCode).toBe(201);
     const tokenId = (res.json() as { id: string }).id;
-    const post = (event: unknown) =>
-      app.inject({
-        method: "POST",
-        url: "/api/v1/incidents",
-        payload: { tokenId, severity: "high", event } as object,
-      });
+    const agent = await agentFixture(app);
+    await agent.assign(tokenId);
+    const post = (event: unknown) => agent.report({ tokenId, severity: "high", event });
     const count = () => db.select().from(incidents).all().length;
     return { app, db, tokenId, post, count };
   }

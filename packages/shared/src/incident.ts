@@ -100,6 +100,13 @@ export const incidentSchema = z.object({
   acknowledged: z.boolean(),
   event: triggerEventSchema,
   seenAt: z.string().datetime(),
+  /** The agent that reported it; null for the gateway's and a console key's events. */
+  agentId: z.string().nullable().optional(),
+  /**
+   * `GET /incidents/:id` only: the reporting agent while its record exists,
+   * null when there is none or it was revoked (agentId stays).
+   */
+  agent: z.object({ id: z.string(), hostname: z.string().nullable() }).nullable().optional(),
 });
 export type Incident = z.infer<typeof incidentSchema>;
 

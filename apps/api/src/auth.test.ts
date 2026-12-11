@@ -209,7 +209,9 @@ describe("API auth", () => {
           event: { kind: "agent", detail: { sensor: "ssh" } },
         },
       });
-      expect(inc.statusCode).toBe(404); // unknown token, but auth passed
+      // Auth passed; the token is not one this agent was given.
+      expect(inc.statusCode).toBe(422);
+      expect(inc.json()).toEqual({ error: "token_not_assigned" });
     } finally {
       delete process.env.F0_ENROLLMENT_TOKEN;
       await app.close();

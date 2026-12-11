@@ -82,8 +82,9 @@ of enrollment token work:
   just that install (`apps/api/src/enrollment.ts`).
 
 `POST /api/v1/agent/enroll` accepts either kind, checks it, and returns an
-`agent_id` plus a per-agent `agent_key` (re-enrolling the same hostname
-replaces its key rather than creating a duplicate row). The console's
+`agent_id` plus a per-agent `agent_key`. A hostname that is already
+enrolled is refused (`409`) until an operator chooses "Allow re-enrollment"
+for that agent; the next enrollment within one hour then replaces its key. The console's
 "add agent" screen renders this as a copyable one-liner using whichever
 token you generated, for example:
 
