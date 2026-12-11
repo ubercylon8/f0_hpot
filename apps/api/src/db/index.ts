@@ -368,6 +368,52 @@ export function migrate(db: Db): void {
   // retention sweep's "still being delivered" check joins on it; without it
   // each lookup scans alert_deliveries.
   client.exec("CREATE INDEX IF NOT EXISTS alert_deliveries_alert_idx ON alert_deliveries (alert_id)");
+  // The tokens an agent may report against (POST /incidents): bound when a
+  // sensor naming the token is saved or a deployment of it is queued, and
+  // never unbound except with the agent. The binding lookup is by both
+  // columns and the cascade by agent_id, which the primary key leads with.
+  client.exec(`
+    CREATE TABLE IF NOT EXISTS agent_tokens (
+      agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+      token_id TEXT NOT NULL,
+      assigned_at TEXT NOT NULL,
+      PRIMARY KEY (agent_id, token_id)
+    );
+  `);
+  // The agent that reported an incident; no foreign key, so revoking the
+  // agent neither deletes nor rewrites its incidents.
+  addColumnIfMissing(client, "incidents", "agent_id", "agent_id TEXT");
+  // Until when (ISO time) an enrollment under this agent's hostname may
+  // replace its key; null: it may not.
+  addColumnIfMissing(client, "agents", "reenroll_until", "reenroll_until TEXT");
+  bindExistingAgentTokens(client);
+  // Each sensor's state as its agent last reported it in a heartbeat
+  // (alerts/agent-monitor.ts): null until it reports.
+  addColumnIfMissing(client, "agent_sensors", "state", "state TEXT");
+  addColumnIfMissing(client, "agent_sensors", "state_error", "state_error TEXT");
+  addColumnIfMissing(client, "agent_sensors", "state_at", "state_at TEXT");
+  addColumnIfMissing(client, "agent_sensors", "panics", "panics INTEGER NOT NULL DEFAULT 0");
+}
+
+/**
+ * Bind what agents were given before agent_tokens existed: the token each
+ * sensor names, and the token of each deployment whose agent still exists
+ * (agent_deployments has no foreign key, so a revoked agent's rows remain).
+ * Runs at every start; INSERT OR IGNORE makes a second run add nothing.
+ */
+function bindExistingAgentTokens(client: Database.Database): void {
+  client.exec(`
+    INSERT OR IGNORE INTO agent_tokens (agent_id, token_id, assigned_at)
+      SELECT s.agent_id, json_extract(s.config, '$.token_id'), s.created_at
+      FROM agent_sensors s
+      WHERE (CASE WHEN json_valid(s.config) THEN json_type(s.config, '$.token_id') END) = 'text'
+        AND EXISTS (SELECT 1 FROM agents a WHERE a.id = s.agent_id);
+    INSERT OR IGNORE INTO agent_tokens (agent_id, token_id, assigned_at)
+      SELECT d.agent_id, d.token_id, min(d.created_at)
+      FROM agent_deployments d
+      WHERE EXISTS (SELECT 1 FROM agents a WHERE a.id = d.agent_id)
+      GROUP BY d.agent_id, d.token_id;
+  `);
 }
 
 /** Adds the column unless it exists; returns whether it added it. */

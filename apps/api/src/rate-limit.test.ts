@@ -94,13 +94,21 @@ describe("incident rate limits", () => {
     try {
       const { agent_id, agent_key } = await enroll(app);
       const headers = { authorization: `Bearer ${agent_key}`, "x-agent-id": agent_id };
+      // "nonexistent" was never assigned to this agent: each report is
+      // refused (422), and the refusals are audited once, not 600 times.
       for (let i = 0; i < 600; i++) {
         const res = await post(app, headers);
-        expect(res.statusCode).not.toBe(429);
+        expect(res.statusCode).toBe(422);
       }
       const over = await post(app, headers);
       expect(over.statusCode).toBe(429);
       expect(over.headers["retry-after"]).toBeDefined();
+      const audit = await app.inject({
+        method: "GET",
+        url: "/api/v1/audit?action=agent.report_refused",
+        headers: { authorization: `Bearer ${ADMIN}` },
+      });
+      expect(audit.json<{ entries: unknown[] }>().entries).toHaveLength(1);
 
       // The exhausted agent bucket does not consume the IP bucket.
       const status = await app.inject({

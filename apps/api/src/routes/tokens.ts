@@ -8,14 +8,26 @@ import {
   incidentSeveritySchema,
   eventIdSchema,
   reportedEventSchema,
+  TOKEN_ID_MAX_LENGTH,
   type IncidentSeverity,
 } from "@f0/deception-shared";
 import { getTokenType } from "@f0/deception-tokens-core";
 import type { Db } from "../db/index.js";
-import { tokens, incidents, tokenFiles, alertThrottle, alerts, alertDeliveries, alertChannels } from "../db/schema.js";
+import {
+  tokens,
+  incidents,
+  tokenFiles,
+  alertThrottle,
+  alerts,
+  alertDeliveries,
+  alertChannels,
+  agents,
+  agentTokens,
+} from "../db/schema.js";
 import { newId, newTokenId } from "../ids.js";
 import type { AlertPipeline } from "../alerts/pipeline.js";
-import { actorOf, recordAudit } from "../audit.js";
+import type { AgentMonitor } from "../alerts/agent-monitor.js";
+import { actorOf, RefusalAudit, recordAudit } from "../audit.js";
 import { resolveEventTime } from "../ingest/event-time.js";
 import { extractSourceIp, type GeoLookup } from "../geoip.js";
 import type { Sealer } from "../sealing.js";
@@ -29,6 +41,9 @@ import {
   storeSecrets,
   UnreadableSecretError,
 } from "../vault.js";
+
+/** The most a POST /api/v1/incidents body may hold, in bytes (128 KiB). */
+export const INCIDENT_BODY_LIMIT = 131_072;
 
 // Whitelist for custom_image uploads (no svg: script-bearing markup).
 const IMAGE_CONTENT_TYPES = new Set([
@@ -47,6 +62,7 @@ export function registerTokenRoutes(
   pipeline: AlertPipeline,
   geo: GeoLookup,
   sealer: Sealer,
+  monitor: AgentMonitor,
   now: () => number = Date.now,
 ): void {
   app.post("/api/v1/tokens", { config: { permission: "tokens:write", audit: "token.create" } }, async (request, reply) => {
@@ -434,6 +450,7 @@ export function registerTokenRoutes(
         sourceIp: incidents.sourceIp,
         geo: incidents.geo,
         notes: incidents.notes,
+        agentId: incidents.agentId,
       })
       .from(incidents)
       .innerJoin(tokens, eq(incidents.tokenId, tokens.id))
@@ -462,12 +479,20 @@ export function registerTokenRoutes(
         geo: incidents.geo,
         notes: incidents.notes,
         throttled: incidents.throttled,
+        agentId: incidents.agentId,
+        agentHostname: agents.hostname,
+        agentFound: agents.id,
       })
       .from(incidents)
       .innerJoin(tokens, eq(incidents.tokenId, tokens.id))
+      .leftJoin(agents, eq(agents.id, incidents.agentId))
       .where(eq(incidents.id, id))
       .get();
     if (!row) return reply.notFound("incident not found");
+    const { agentHostname, agentFound, ...incident } = row;
+    // The reporting agent while its record exists; the id alone stays on
+    // the incident after the agent is revoked.
+    const agent = agentFound !== null ? { id: agentFound, hostname: agentHostname } : null;
     // One entry per delivery of every alert about this incident (its own and
     // a digest naming it). Only these fields: never the stored payload.
     const deliveries = db
@@ -489,7 +514,7 @@ export function registerTokenRoutes(
       .orderBy(asc(alerts.createdAt), asc(alertDeliveries.createdAt), asc(alertDeliveries.id))
       .all()
       .map((d) => ({ ...d, channelLabel: d.channelLabel ?? d.channelKind }));
-    return { ...row, event: redactStored(row.event), alerts: deliveries };
+    return { ...incident, event: redactStored(incident.event), agent, alerts: deliveries };
   });
 
   // The one way a captured credential leaves the API (vault.ts). Limited
@@ -646,11 +671,25 @@ export function registerTokenRoutes(
     return rows.map((row) => ({ ...row, event: redactStored(row.event) }));
   });
 
-  app.post("/api/v1/incidents", { config: { scope: ["internal", "agent"], permission: "tokens:write" } }, async (request, reply) => {
-      // Internal endpoint used by the gateway.
+  // Which refused agent reports get an audit row (RefusalAudit): one a
+  // minute per agent and token id, five a minute per agent, the rest counted.
+  const reportRefusals = new RefusalAudit();
+  app.post(
+    "/api/v1/incidents",
+    {
+      // Fastify answers 413 from the content length (or once the body passes
+      // it) before the handler runs; no sender needs more (the agent spools
+      // at most 64 KiB an event, the gateway's events are smaller still).
+      bodyLimit: INCIDENT_BODY_LIMIT,
+      config: { scope: ["internal", "agent"], permission: "tokens:write" },
+    },
+    async (request, reply) => {
+      // The gateway's forwarded events, agents' reports, and a console
+      // key's (tokens:write) hand-made ones.
       const parsed = z
         .object({
-          tokenId: z.string().min(1),
+          // Longer is no token id: 400 for every caller, before any lookup.
+          tokenId: z.string().min(1).max(TOKEN_ID_MAX_LENGTH),
           severity: incidentSeveritySchema.default("medium"),
           eventId: eventIdSchema.optional(),
           // The fields senders read are checked for every event: a gateway
@@ -661,33 +700,69 @@ export function registerTokenRoutes(
       if (!parsed.success) {
         return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
       }
-      const token = db
-        .select()
-        .from(tokens)
-        .where(eq(tokens.id, parsed.data.tokenId))
-        .get();
+      const eventRecord = parsed.data.event as Record<string, unknown>;
+
+      // Only an agent's own credential takes the agent path: its severity
+      // stands and the token's trigger rules are not asked. It may report
+      // only against a token it was given, checked before the token is
+      // looked up, so its answers say nothing about which ids exist (a
+      // bound token since deleted is refused the same way) or which
+      // eventIds were seen. Any other caller's event is judged by the
+      // token's rules, whatever its detail says.
+      const principal = request.principal;
+      const agentId = principal?.kind === "agent" ? principal.id : null;
+      const token =
+        agentId !== null && !isTokenAssigned(db, agentId, parsed.data.tokenId)
+          ? undefined
+          : db.select().from(tokens).where(eq(tokens.id, parsed.data.tokenId)).get();
+      if (agentId !== null && !token) {
+        const at = now();
+        // Fixed-size keys: the agent id is ours, the token id at most
+        // TOKEN_ID_MAX_LENGTH characters.
+        const audit = reportRefusals.admit(agentId, `${agentId}\n${parsed.data.tokenId}`, at);
+        if (audit.write) {
+          recordAudit(
+            db,
+            {
+              actor: actorOf(principal),
+              action: "agent.report_refused",
+              outcome: "denied",
+              target: { type: "token", id: parsed.data.tokenId },
+              sourceIp: request.ip,
+              ...(audit.suppressed > 0 ? { detail: { suppressed: audit.suppressed } } : {}),
+            },
+            new Date(at),
+          );
+        }
+        // A system alert on every refusal, audited or not: the monitor
+        // bounds it (once an hour per agent host).
+        monitor.reportRefused({ id: agentId, hostname: principal?.label ?? agentId }, parsed.data.tokenId, at);
+        return reply.code(422).send({ error: "token_not_assigned" });
+      }
       if (!token || token.status !== "active") {
         return reply.notFound("no active token for this incident");
       }
 
-      // Agent-reported detections carry their own sensor identity and
-      // severity; gateway events must satisfy the token's type rules.
-      const eventRecord = parsed.data.event as Record<string, unknown>;
-      const detail = eventRecord["detail"] as Record<string, unknown> | undefined;
-      const agentReported =
-        typeof detail?.["sensor"] === "string" && detail["sensor"].length > 0;
-
       let severity: IncidentSeverity;
-      if (agentReported) {
+      if (agentId !== null) {
         severity = parsed.data.severity;
       } else {
         // The gateway forwards candidate events; the token's own type rules
         // are authoritative for whether this event is really a hit.
         const def = getTokenType(token.type as Parameters<typeof getTokenType>[0]);
-        const match = def?.matchTrigger(
-          parsed.data.event as never,
-          token.id,
-        );
+        let match: ReturnType<NonNullable<typeof def>["matchTrigger"]> | undefined;
+        try {
+          match = def?.matchTrigger(parsed.data.event as never, token.id);
+        } catch (err) {
+          // A rule that throws on this event has not matched it: answering
+          // 5xx would make the gateway retry the same event. The log names
+          // the rule and the error's class, never the event.
+          request.log.warn(
+            { tokenType: token.type, errorClass: err instanceof Error ? err.constructor.name : typeof err },
+            "token trigger rule failed on an event; treated as no match",
+          );
+          match = undefined;
+        }
         if (!def || !match?.matched) {
           return reply.notFound("event does not match this token's triggers");
         }
@@ -738,6 +813,9 @@ export function registerTokenRoutes(
             seenAt: eventTime,
             receivedAt: receivedAt.toISOString(),
             event: storedEvent,
+            // Names the host whose agent reported it: an event an agent
+            // made up must not pass for a gateway hit with those told.
+            ...(agentId !== null ? { agent: { id: agentId, hostname: principal?.label ?? agentId } } : {}),
           });
           tx.insert(incidents)
             .values({
@@ -751,6 +829,7 @@ export function registerTokenRoutes(
               sourceIp,
               geo: geoInfo,
               throttled,
+              agentId,
             })
             .run();
           storeSecrets(tx, sealer, incidentId, secrets, receivedAt.toISOString());
@@ -783,7 +862,18 @@ export function registerTokenRoutes(
       pipeline.afterCommit();
 
       return reply.code(201).send({ id: incidentId });
-  });
+    },
+  );
+}
+
+function isTokenAssigned(db: Db, agentId: string, tokenId: string): boolean {
+  return (
+    db
+      .select({ tokenId: agentTokens.tokenId })
+      .from(agentTokens)
+      .where(and(eq(agentTokens.agentId, agentId), eq(agentTokens.tokenId, tokenId)))
+      .get() !== undefined
+  );
 }
 
 function gatewayOriginFor(_tokenId: string): string {

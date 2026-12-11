@@ -12,6 +12,7 @@ import {
   auditActionSchema,
   auditQuerySchema,
   heartbeatSensorsSchema,
+  agentInfoSchema,
   systemAlertCodeSchema,
   type Role,
 } from "./index.js";
@@ -50,6 +51,28 @@ describe("vocabulary", () => {
     expect(heartbeatSensorsSchema.safeParse([{ ...one, state: "degraded" }]).success).toBe(false);
     expect(heartbeatSensorsSchema.safeParse(Array.from({ length: 65 }, () => one)).success).toBe(false);
     expect(heartbeatSensorsSchema.safeParse([{ ...one, error: "e".repeat(501) }]).success).toBe(false);
+  });
+
+  it("a listed sensor reads unknown until its agent reports, and takes the reported fields", () => {
+    const agent = {
+      id: "agt_1",
+      hostname: "host-a",
+      platform: "linux/amd64",
+      version: "0.1.0",
+      status: "online",
+      lastSeenAt: "2026-12-10T10:00:00.000Z",
+    };
+    const sensor = { kind: "ssh", enabled: true, config: {} };
+    expect(agentInfoSchema.parse({ ...agent, sensors: [sensor] }).sensors[0]).toEqual({
+      ...sensor,
+      state: "unknown",
+      stateError: null,
+      stateAt: null,
+      panics: 0,
+    });
+    const reported = { ...sensor, state: "failed", stateError: "bind", stateAt: agent.lastSeenAt, panics: 2 };
+    expect(agentInfoSchema.parse({ ...agent, sensors: [reported] }).sensors[0]).toEqual(reported);
+    expect(agentInfoSchema.safeParse({ ...agent, sensors: [{ ...sensor, state: "stopped" }] }).success).toBe(false);
   });
 
   it("knows the five agent alert codes", () => {

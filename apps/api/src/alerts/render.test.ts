@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderText, emailSender } from "./email.js";
 import { syslogSender } from "./syslog.js";
 import { elasticsearchSender, lokiSender } from "./siem.js";
-import { summaryLine } from "./render.js";
+import { reportedByLine, summaryLine } from "./render.js";
 import { webhookSender } from "./webhook.js";
 import { blocksQueue } from "./backoff.js";
 import { RenderError, type AlertPayload } from "./types.js";
@@ -210,6 +210,76 @@ describe("digest and system output", () => {
     const s = await es(system);
     expect(s).toMatchObject({ kind: "system", alert_id: "alr_1", system: system.system });
     expect(s).not.toHaveProperty("digest");
+  });
+});
+
+describe("an incident an agent reported names the host", () => {
+  const byAgent: AlertPayload = { ...incident, agent: { id: "agt_0a1b", hostname: "host-a" } };
+  const hostile: AlertPayload = {
+    ...incident,
+    agent: { id: "agt_0a1b", hostname: 'host-a\r\nSubject: forged" x=1]\u2028<13>1 more' },
+  };
+  const LINE = "Reported by agent host-a (agt_0a1b)";
+  const hook = (a: AlertPayload) => fetched((x) => webhookSender.send({ url: "http://hook" }, x), a);
+
+  it("reportedByLine names the host, and is null for an alert with no agent", () => {
+    expect(reportedByLine(byAgent)).toBe(LINE);
+    expect(reportedByLine(incident)).toBeNull();
+    expect(reportedByLine(hostile)).not.toMatch(/[\r\n\u2028]/);
+  });
+  it("the email text carries the line; the subject is unchanged", async () => {
+    const sent = await emailSent(byAgent);
+    // Right after the source address it vouches for.
+    const lines = renderText(incident).split("\n");
+    lines.splice(lines.indexOf("Source IP: 203.0.113.9") + 1, 0, LINE);
+    expect(sent.text).toBe(lines.join("\n"));
+    expect(sent.subject).toBe("[f0_deception] canary triggered: web_bug (abc234def567)");
+    const forged = await emailSent(hostile);
+    expect(forged.text.split("\n").filter((l) => l.startsWith("Subject"))).toEqual([]);
+    expect(forged.text.split("\n")).toHaveLength(renderText(incident).split("\n").length + 1);
+  });
+  it("syslog carries the agent as structured data and in the text", async () => {
+    const m = await syslogMessage(byAgent);
+    expect(m.replace(/ \S+Z f0_deception/, " <ts> f0_deception")).toBe(
+      '<12>1 <ts> f0_deception - canary [f0_deception@61836 token_id="abc234def567" token_type="web_bug" source_ip="203.0.113.9" agent_id="agt_0a1b" agent_hostname="host-a"] Canarytoken web_bug (abc234def567) triggered from 203.0.113.9; ' +
+        LINE,
+    );
+    const forged = await syslogMessage(hostile);
+    expect(forged).not.toMatch(/[\r\n\u2028]/);
+    // Shown as escapes (the SD value escapes each backslash again), never as a break.
+    expect(forged).toContain('agent_hostname="host-a\\\\u{000D}\\\\u{000A}Subject: forged\\" x=1\\]\\\\u{2028}<13>1 more"');
+  });
+  it("Loki and Elasticsearch carry the agent as fields", async () => {
+    const line = ((await loki(byAgent)) as { streams: { values: string[][] }[] }).streams[0]!.values[0]![1];
+    expect(line).toBe(
+      "canary_triggered token=abc234def567 type=web_bug severity=medium source=203.0.113.9 incident=inc_1 agent=host-a agent_id=agt_0a1b",
+    );
+    const forged = ((await loki(hostile)) as { streams: { values: string[][] }[] }).streams[0]!.values[0]![1] ?? "";
+    expect(forged).not.toMatch(/[\r\n\u2028]/);
+    expect(forged.split(" ").filter((f) => f.startsWith("x="))).toEqual([]);
+    expect(await es(byAgent)).toMatchObject({ agent_id: "agt_0a1b", agent_hostname: "host-a", token_id: "abc234def567" });
+    expect(await es(incident)).not.toHaveProperty("agent_id");
+  });
+  it("every channel shows an invisible or bidi character in the hostname as a visible escape", async () => {
+    const spoof: AlertPayload = { ...incident, agent: { id: "agt_0a1b", hostname: "host-a\u202e\u200e" } };
+    const label = "host-a\\u{202E}\\u{200E}";
+    const invisible = /[\u202e\u200e]/;
+    expect(reportedByLine(spoof)).toBe(`Reported by agent ${label} (agt_0a1b)`);
+    const mail = await emailSent(spoof);
+    expect(mail.text).toContain(`Reported by agent ${label} (agt_0a1b)`);
+    const m = await syslogMessage(spoof);
+    expect(m).not.toMatch(invisible);
+    expect(m).toContain('agent_hostname="host-a\\\\u{202E}\\\\u{200E}"'); // `\` escaped in an SD value
+    expect(m.endsWith(`; Reported by agent ${label} (agt_0a1b)`)).toBe(true);
+    const line = ((await loki(spoof)) as { streams: { values: string[][] }[] }).streams[0]!.values[0]![1] ?? "";
+    expect(line).not.toMatch(invisible);
+    expect(line).toContain(` agent=${label} agent_id=agt_0a1b`);
+    expect(await es(spoof)).toMatchObject({ agent_id: "agt_0a1b", agent_hostname: label });
+    expect(await hook(spoof)).toMatchObject({ agent: { id: "agt_0a1b", hostname: label } });
+  });
+  it("the webhook JSON carries the agent", async () => {
+    expect(await hook(byAgent)).toMatchObject({ agent: { id: "agt_0a1b", hostname: "host-a" } });
+    expect(await hook(incident)).not.toHaveProperty("agent");
   });
 });
 

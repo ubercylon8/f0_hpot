@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
+import type { DbOrTx } from "./alerts/outbox.js";
 import type { Db } from "./db/index.js";
 import { enrollmentTokens } from "./db/schema.js";
 import { hashAgentKey } from "./auth.js";
@@ -62,7 +63,7 @@ export function deleteEnrollmentToken(db: Db, id: string): boolean {
  * Non-consuming enrollment-credential check: the bootstrap
  * F0_ENROLLMENT_TOKEN (id "bootstrap") or a live managed f0et_ token.
  * Downloading a binary isn't enrolling, so `uses` stays untouched —
- * consumeEnrollmentToken records those at /agent/enroll.
+ * recordEnrollmentUse records those at /agent/enroll.
  */
 export function findEnrollmentCredential(
   db: Db,
@@ -88,20 +89,14 @@ export function findEnrollmentCredential(
 }
 
 /**
- * Validate a presented token against the managed set: must exist, be
- * unexpired — then record the use (uses + 1, last_used_at).
+ * Record a successful enrollment with managed token `id` (uses + 1,
+ * last_used_at). Called in the enrollment's own transaction, so a refused
+ * enrollment uses up nothing; the bootstrap token has no row.
  */
-export function consumeEnrollmentToken(db: Db, presented: string): boolean {
-  const row = db
-    .select()
-    .from(enrollmentTokens)
-    .where(eq(enrollmentTokens.tokenHash, hashAgentKey(presented)))
-    .get();
-  if (!row) return false;
-  if (row.expiresAt && row.expiresAt < new Date().toISOString()) return false;
+export function recordEnrollmentUse(db: DbOrTx, id: string, now: number): void {
+  if (id === "bootstrap") return;
   db.update(enrollmentTokens)
-    .set({ uses: row.uses + 1, lastUsedAt: new Date().toISOString() })
-    .where(eq(enrollmentTokens.id, row.id))
+    .set({ uses: sql`${enrollmentTokens.uses} + 1`, lastUsedAt: new Date(now).toISOString() })
+    .where(eq(enrollmentTokens.id, id))
     .run();
-  return true;
 }

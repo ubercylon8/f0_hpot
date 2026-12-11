@@ -1,5 +1,5 @@
 import nodemailer from "nodemailer";
-import { rendering, summaryLine } from "./render.js";
+import { reportedByLine, rendering, summaryLine } from "./render.js";
 import { SendError, type AlertPayload, type AlertSender } from "./types.js";
 
 interface EmailConfig {
@@ -80,6 +80,8 @@ export function renderText(alert: AlertPayload): string {
     `Seen at:  ${alert.seenAt}`,
     `Source IP: ${e.sourceIp}`,
   ];
+  const reportedBy = reportedByLine(alert);
+  if (reportedBy) lines.push(reportedBy);
   if (e.http) {
     lines.push(`HTTP: ${e.http.method} ${e.http.host}${e.http.path}`);
     if (e.http.userAgent) lines.push(`User-Agent: ${e.http.userAgent}`);

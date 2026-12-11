@@ -285,7 +285,11 @@ stateDiagram-v2
 **Enrolling.** The agent presents a bootstrap enrollment token — either the
 environment-configured one or a managed, hash-stored, optionally expiring token
 minted in the console — and receives an agent id and a long-lived agent key.
-Re-enrolling the same host replaces its key rather than creating a duplicate.
+An enrollment under a hostname that already has an agent record is refused
+(`409 hostname_enrolled`) unless an operator opened that agent's one-hour
+re-enrollment window (`POST /api/v1/agents/:id/reenroll`); inside it, one
+enrollment replaces the key and closes the window. A revoked agent's hostname
+is free again.
 
 Where that state lands is platform-specific, and both cases exist for a
 reason. On **Windows** it is machine-wide (`%PROGRAMDATA%\f0-deception`):

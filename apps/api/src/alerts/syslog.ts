@@ -1,5 +1,5 @@
 import dgram from "node:dgram";
-import { oneLine, rendering, summaryLine } from "./render.js";
+import { oneLine, reportedByLine, reportingAgent, rendering, summaryLine } from "./render.js";
 import { SendError, type AlertPayload, type AlertSender } from "./types.js";
 
 const FACILITY_USER = 1; // RFC5424 facility 1 = user-level
@@ -28,11 +28,17 @@ export const syslogSender: AlertSender = {
     const pri = FACILITY_USER * 8 + (SEVERITY_MAP[alert.severity] ?? 4);
     const msgId = "canary";
     const message = rendering(() => {
-      const sd = `[f0_deception@61836 token_id="${alert.tokenId}" token_type="${alert.tokenType}" source_ip="${sdValue(alert.event.sourceIp ?? "-")}"]`;
+      const reporter = reportingAgent(alert);
+      const agent = reporter
+        ? ` agent_id="${sdValue(reporter.id)}" agent_hostname="${sdValue(reporter.hostname)}"`
+        : "";
+      const sd = `[f0_deception@61836 token_id="${alert.tokenId}" token_type="${alert.tokenType}" source_ip="${sdValue(alert.event.sourceIp ?? "-")}"${agent}]`;
+      const reportedBy = reportedByLine(alert);
       return (
         `<${pri}>1 ${new Date().toISOString()} ${appName} - ${msgId} ${sd} ` +
         (summaryLine(alert) ??
-          `Canarytoken ${alert.tokenType} (${alert.tokenId}) triggered from ${oneLine(alert.event.sourceIp)}`)
+          `Canarytoken ${alert.tokenType} (${alert.tokenId}) triggered from ${oneLine(alert.event.sourceIp)}` +
+            (reportedBy ? `; ${reportedBy}` : ""))
       );
     });
 

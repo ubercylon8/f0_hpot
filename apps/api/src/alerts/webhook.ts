@@ -4,7 +4,7 @@
  */
 import { createHmac } from "node:crypto";
 import { discard, postToReceiver } from "./http.js";
-import { rendering } from "./render.js";
+import { rendering, reportingAgent } from "./render.js";
 import { SendError, type AlertPayload, type AlertSender } from "./types.js";
 
 /**
@@ -40,8 +40,10 @@ export const webhookSender: AlertSender = {
     if (typeof url !== "string" || !/^https?:\/\//.test(url)) {
       throw new SendError("webhook config requires an http(s) url");
     }
+    // The reporting agent's hostname goes out as a hostLabel, as on every channel.
+    const agent = reportingAgent(alert);
     // The exact bytes sent are the bytes signed.
-    const body = Buffer.from(rendering(() => JSON.stringify(alert)), "utf8");
+    const body = Buffer.from(rendering(() => JSON.stringify(agent ? { ...alert, agent } : alert)), "utf8");
     const secret = typeof config["secret"] === "string" && config["secret"] !== "" ? config["secret"] : undefined;
     const headers: Record<string, string> = { "content-type": "application/json" };
     if (secret !== undefined) {

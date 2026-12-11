@@ -276,7 +276,8 @@ describe("credentials and scopes", () => {
       severity: "high",
       event: agentEvent("unknowntoken"),
     });
-    expect(reported.statusCode).toBe(404);
+    // Admitted to the route; the token is not one this agent was given.
+    expect(reported.statusCode).toBe(422);
     const tokens = await app.inject({ method: "GET", url: "/api/v1/tokens", headers: agent.headers });
     expect(tokens.statusCode).toBe(401);
     const status = await app.inject({
