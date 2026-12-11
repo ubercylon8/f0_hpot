@@ -475,6 +475,11 @@ func TestShellSubstitutionsAnswerFromTheTable(t *testing.T) {
 		{script: "echo $((1 + 2 * 3)) $(( (1+2)*3 )) $((7 / 2)) $((-7 % 3)) $((2-5))", out: "7 9 3 -1 -3\n"},
 		{script: "N=5; echo $((N * 2)) $(($N+1)) $((UNSET + 1))", out: "10 6 1\n"},
 		{script: "echo $((9223372036854775807 + 1))", out: "-9223372036854775808\n"},
+		// Exponents, below the unary signs and right to left; past 64 bits
+		// a number wraps, as in bash.
+		{script: "echo $((2**10)) $((-2**2)) $((2**3**2)) $((2*3**2)) $((3**0)) $((2**64)) $((7**40))", out: "1024 4 512 18 1 0 -6212923193149656639\n"},
+		{script: "echo $((99999999999999999999)) $((18446744073709551615)); N=99999999999999999999; echo $((N+0))", out: "7766279631452241919 -1\n7766279631452241919\n"},
+		{script: "echo $((2**-1))", status: 1, err: "bash: line 1: 2**-1: exponent less than 0 (error token is \"1\")\n"},
 		// bash drops the rest of the line after an arithmetic error; the
 		// next line runs.
 		{script: "echo $((1/0)); echo next", status: 1, err: "bash: line 1: 1/0: division by 0 (error token is \"0\")\n"},
@@ -501,41 +506,27 @@ func TestShellSubstitutionsAnswerFromTheTable(t *testing.T) {
 	}
 }
 
-// The kernel, its build and the point release come from the seed: they
-// differ between honeypots, and uname, /proc/version, /etc/os-release and
-// the banner agree on them.
-func TestShellKernelComesFromTheSeed(t *testing.T) {
-	seen := map[string]bool{}
-	for i := 0; i < 12; i++ {
+// Every honeypot boots the one kernel, and uname, /proc/version,
+// /etc/os-release, /etc/issue and the banner agree on it.
+func TestShellKernelIsTheOne(t *testing.T) {
+	for i := 0; i < 4; i++ {
 		env := testShellEnv(t, "alice")
 		env.Seed[0] = byte(i)
-		k := env.kernel()
-		seen[k.release] = true
 		r, _, _, _ := runSplit(env, "uname -r; uname -v; cat /proc/version; grep PRETTY /etc/os-release; cat /etc/issue", "")
-		want := k.release + "\n" + k.build + "\nLinux version " + k.release + " (buildd@" + k.host + ") (x86_64-linux-gnu-gcc-13 (Ubuntu " + k.gcc +
-			", GNU ld (GNU Binutils for Ubuntu) 2.42) " + k.build + "\nPRETTY_NAME=\"" + k.distro() + "\"\n" + k.distro() + " \\n \\l\n\n"
+		want := "6.8.0-45-generic\n#45-Ubuntu SMP PREEMPT_DYNAMIC Fri Aug 30 12:02:04 UTC 2024\n" +
+			"Linux version 6.8.0-45-generic (buildd@lcy02-amd64-115) (x86_64-linux-gnu-gcc-13 (Ubuntu 13.2.0-23ubuntu4) 13.2.0, GNU ld (GNU Binutils for Ubuntu) 2.42) #45-Ubuntu SMP PREEMPT_DYNAMIC Fri Aug 30 12:02:04 UTC 2024\n" +
+			"PRETTY_NAME=\"Ubuntu 24.04.1 LTS\"\nUbuntu 24.04.1 LTS \\n \\l\n\n"
 		if r != want {
 			t.Errorf("seed %d:\n%s\nwant\n%s", i, r, want)
-		}
-		if k.built().After(env.boot()) {
-			t.Errorf("seed %d boots %s, built after the boot %v", i, k.release, env.boot())
 		}
 		env = testShellEnv(t, "alice")
 		env.Seed[0] = byte(i)
 		env.PTY = true
 		var out strings.Builder
 		runShellIO(env, "", strings.NewReader("exit\r"), &out, func(shellEvent) {})
-		if !strings.HasPrefix(out.String(), "Welcome to "+k.distro()+" (GNU/Linux "+k.release+" x86_64)\r\n") {
+		if !strings.HasPrefix(out.String(), "Welcome to Ubuntu 24.04.1 LTS (GNU/Linux 6.8.0-45-generic x86_64)\r\n") {
 			t.Errorf("seed %d banner %q", i, out.String()[:80])
 		}
-	}
-	if len(seen) < 4 {
-		t.Errorf("twelve honeypots boot %d kernels", len(seen))
-	}
-	// A host that booted before a kernel was built runs an older one.
-	early := kernelFor([32]byte{7}, time.Date(2024, 10, 1, 0, 0, 0, 0, time.UTC))
-	if early.built().After(time.Date(2024, 10, 1, 0, 0, 0, 0, time.UTC)) {
-		t.Errorf("booted on 2024-10-01 with %s", early.release)
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -87,6 +88,9 @@ type sshConfig struct {
 	Logins *shellLogins
 	// PIDs hands out the shell's process ids; serveSSH makes it.
 	PIDs *shellPIDs
+	// Lines limits the shell lines running at once across the sensor's
+	// sessions; serveSSH makes one of a quarter of the host's processors.
+	Lines *shellGate
 }
 
 // sshConnKey holds a connection's sshConn in its gliderlabs context.
@@ -199,6 +203,9 @@ func serveSSH(ctx context.Context, ln net.Listener, cfg sshConfig, report Report
 	tokenID := cfg.TokenID
 	if cfg.Logins == nil {
 		cfg.Logins = newShellLogins()
+	}
+	if cfg.Lines == nil {
+		cfg.Lines = newShellGate(runtime.NumCPU() / 4)
 	}
 	if cfg.PIDs == nil {
 		cfg.PIDs = newShellPIDs()

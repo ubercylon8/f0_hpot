@@ -97,6 +97,8 @@ type shellEnv struct {
 	// Ctx ends with the session: every pause returns, and no further
 	// command runs. nil: it does not end.
 	Ctx context.Context
+	// Gate is the sensor's limit on lines running at once; nil: none.
+	Gate *shellGate
 
 	started     time.Time // the session's start
 	command     string    // the command being run, as reported
@@ -128,6 +130,10 @@ type shellEnv struct {
 	nestName    string             // the child shell's name: bash, sh or dash
 	discard     bool               // an expansion failed: the rest of the line is dropped
 	heredocs    []shellHeredocBody // the bodies of the line's here-documents, not yet read
+	holding     bool               // the line holds a slot of Gate
+	work        int64              // bytes moved through pipes and substitutions (spend)
+	workLines   int                // lines run or read into here-documents
+	dropped     bool               // past the work budget: the session is closed
 }
 
 // shellPipeProc is a command of the pipeline being run, as ps shows it.
@@ -412,6 +418,7 @@ type shellSession struct {
 	seq         int
 	reported    int
 	cutCommands bool
+	dropSaid    bool // the work budget's session_truncated was sent
 	sudoReports int
 	pending     *shellEvent  // the command being run, until it is reported
 	queue       []shellEvent // the line's reports, sent when it ends
@@ -449,6 +456,9 @@ func runShellIO(env *shellEnv, script string, in io.Reader, out io.Writer, emit 
 	s.errw = s.out
 	if env.Stderr != nil && !env.PTY {
 		s.errw = &shellOutput{w: env.Stderr, budget: budget}
+	}
+	if in != nil {
+		in = gateReader{r: in, e: env}
 	}
 	s.in = newLineReader(in, s.out, env.PTY)
 	env.startProcesses()
@@ -534,8 +544,15 @@ func runShellIO(env *shellEnv, script string, in io.Reader, out io.Writer, emit 
 }
 
 // cut reports whether the session must end: its output reached the cap
-// (said once, then) or the client is gone.
+// (said once, then), it spent its work budget, or the client is gone.
 func (s *shellSession) cut() bool {
+	if s.env.dropped {
+		if !s.dropSaid {
+			s.dropSaid = true
+			s.emit(s.event("session_truncated", map[string]interface{}{"reason": "work"}))
+		}
+		return true
+	}
 	if s.out.budget.full {
 		s.emit(s.event("session_truncated", map[string]interface{}{"reason": "output"}))
 		return true
@@ -566,6 +583,11 @@ func (s *shellSession) runLine(line string) (status int, ran, end bool) {
 	// not run.
 	complete := s.readHeredocs(line)
 	bodies := slices.Clone(e.heredocs)
+	e.spendLine()
+	if !e.hold() {
+		complete = false
+	}
+	defer e.letGo()
 	e.discard = false
 	for _, item := range splitCommandList(line) {
 		raw := item.text
@@ -786,6 +808,7 @@ func (s *shellSession) readHeredocs(line string) bool {
 				break
 			}
 			lines++
+			e.spendLine()
 			l = truncateUTF8(l, shellMaxPipe-size-1)
 			size += len(l) + 1
 			body.WriteString(l)
@@ -818,18 +841,21 @@ func (e *shellEnv) wait(d time.Duration) {
 	e.delayLeft -= d
 	t := time.NewTimer(d)
 	defer t.Stop()
-	if e.Ctx == nil {
-		<-t.C
-		return
-	}
-	select {
-	case <-t.C:
-	case <-e.Ctx.Done():
-	}
+	e.idle(func() {
+		if e.Ctx == nil {
+			<-t.C
+			return
+		}
+		select {
+		case <-t.C:
+		case <-e.Ctx.Done():
+		}
+	})
 }
 
-// gone reports whether the session has ended (its client went away).
-func (e *shellEnv) gone() bool { return e.Ctx != nil && e.Ctx.Err() != nil }
+// gone reports whether the session has ended: its client went away, or it
+// spent its work budget.
+func (e *shellEnv) gone() bool { return e.dropped || e.Ctx != nil && e.Ctx.Err() != nil }
 
 // shellInputTap sees a session's input on its way to the shell; Task 11
 // records through it.
@@ -855,6 +881,7 @@ func runShell(s glssh.Session, cfg sshConfig, report Reporter) {
 	script := s.RawCommand()
 	env.Exec = script != ""
 	env.PIDs = cfg.PIDs
+	env.Gate = cfg.Lines
 	if isPty && cfg.Logins != nil {
 		at := env.Now().UTC()
 		prev := cfg.Logins.record(env.User, at, shellLastFrom(env.Seed, env.RemoteIP))
@@ -887,6 +914,14 @@ func runShell(s glssh.Session, cfg sshConfig, report Reporter) {
 			SeenAt:   time.Now().UTC(),
 		})
 	})
+	if env.dropped {
+		// Past its work budget: the connection drops, with no exit status.
+		if c := sshConnOf(s.Context()); c != nil && c.raw != nil {
+			_ = c.raw.Close()
+		}
+		_ = s.Close()
+		return
+	}
 	_ = s.Exit(status)
 }
 
@@ -940,9 +975,12 @@ func (l *shellLogins) end(user string, at time.Time, now func() time.Time) {
 // given and above what the host's own activity since boot would have
 // reached by now, so ids rise between logins as on a real host and none
 // repeats within a run. With a key store they also go on rising across a
-// restart: ids are reserved there in blocks of shellPIDBlock, one write
-// per block, and a restart starts above the block last reserved for the
-// same boot.
+// restart: when the ids reserved there run out, a new reservation is
+// written ahead of the last id by twice the ids handed out per second
+// (from shellPIDBlock to shellPIDMaxBlock), at most once a second and
+// never while the lock is held; a restart starts above the last
+// reservation for the same boot. Ids handed out past a reservation in the
+// second before the next write may repeat after a restart.
 type shellPIDs struct {
 	mu       sync.Mutex
 	boot     time.Time
@@ -950,28 +988,49 @@ type shellPIDs struct {
 	ks       KeyStore // nil: none, ids start again at a restart
 	name     string   // the reservation's name in ks
 	reserved int      // ids up to this are reserved in ks for boot
+	// What ks held at the start: the reservation's boot and top.
+	storedBoot int64
+	storedTop  int
+	writing    bool             // a write to ks is under way
+	wroteAt    time.Time        // when the last one began
+	wroteLast  int              // the last id then
+	clock      func() time.Time // time.Now; tests set it
 }
 
 // shellPIDMax is the kernel's pid_max on a 64-bit Ubuntu.
 const shellPIDMax = 4194304
 
-// shellPIDBlock is how many ids one write to the key store reserves.
-const shellPIDBlock = 4096
+// The ids one reservation covers, at least and at most.
+const (
+	shellPIDBlock    = 4096
+	shellPIDMaxBlock = 1 << 18
+)
 
-func newShellPIDs() *shellPIDs { return &shellPIDs{} }
+func newShellPIDs() *shellPIDs { return &shellPIDs{clock: time.Now} }
 
-// newStoredPIDs keeps its reservations in ks under name.
+// newStoredPIDs keeps its reservations in ks under name, reading the last
+// one now.
 func newStoredPIDs(ks KeyStore, name string) *shellPIDs {
-	return &shellPIDs{ks: ks, name: name}
+	p := &shellPIDs{ks: ks, name: name, clock: time.Now}
+	raw, _, err := ks.LoadOrCreate(name, func() ([]byte, error) { return []byte("0 0"), nil })
+	if err == nil {
+		var boot int64
+		var top int
+		if n, _ := fmt.Sscanf(string(raw), "%d %d", &boot, &top); n == 2 && top >= 0 && top <= shellPIDMax {
+			p.storedBoot, p.storedTop = boot, top
+		}
+	}
+	return p
 }
 
 // take answers the next id for e, gap ids after the last one.
 func (p *shellPIDs) take(e *shellEnv, gap int) int {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if boot := e.boot(); !boot.Equal(p.boot) {
 		p.boot, p.last, p.reserved = boot, 0, 0
-		p.last = p.stored()
+		if p.storedBoot == boot.Unix() {
+			p.last = p.storedTop
+		}
 	}
 	p.last = max(p.last, e.pidFloor())
 	p.last += max(gap, 1)
@@ -979,30 +1038,27 @@ func (p *shellPIDs) take(e *shellEnv, gap int) int {
 		p.last = 300 + gap // the kernel starts over above its own
 		p.reserved = 0
 	}
-	if p.ks != nil && p.last >= p.reserved {
-		p.reserved = p.last + shellPIDBlock
+	id := p.last
+	var write []byte
+	if now := p.clock(); p.ks != nil && !p.writing && p.last >= p.reserved && (p.wroteAt.IsZero() || now.Sub(p.wroteAt) >= time.Second) {
+		block := shellPIDBlock
+		if !p.wroteAt.IsZero() {
+			rate := float64(p.last-p.wroteLast) / now.Sub(p.wroteAt).Seconds()
+			block = int(min(max(2*rate, shellPIDBlock), shellPIDMaxBlock))
+		}
+		p.reserved = p.last + block
+		p.writing, p.wroteAt, p.wroteLast = true, now, p.last
+		write = []byte(fmt.Sprintf("%d %d", p.boot.Unix(), p.reserved))
+	}
+	p.mu.Unlock()
+	if write != nil {
 		// A failed write costs only the continuity across a restart.
-		_ = p.ks.Replace(p.name, []byte(fmt.Sprintf("%d %d", p.boot.Unix(), p.reserved)))
+		_ = p.ks.Replace(p.name, write)
+		p.mu.Lock()
+		p.writing = false
+		p.mu.Unlock()
 	}
-	return p.last
-}
-
-// stored is the top of the block reserved in the key store for the boot,
-// or 0: ids handed out before a restart are below it.
-func (p *shellPIDs) stored() int {
-	if p.ks == nil {
-		return 0
-	}
-	raw, _, err := p.ks.LoadOrCreate(p.name, func() ([]byte, error) { return []byte("0 0"), nil })
-	if err != nil {
-		return 0
-	}
-	var boot int64
-	var top int
-	if n, _ := fmt.Sscanf(string(raw), "%d %d", &boot, &top); n != 2 || boot != p.boot.Unix() || top < 0 || top > shellPIDMax {
-		return 0
-	}
-	return top
+	return id
 }
 
 // startProcesses gives the session its processes: sshd's privileged

@@ -68,9 +68,15 @@ func (p *shellPipeLines) ReadLine(string, bool) (string, error) {
 
 // shellPipeBuf is what one command of a pipeline printed for the next: at
 // most shellMaxPipe bytes, the rest dropped.
-type shellPipeBuf struct{ b []byte }
+type shellPipeBuf struct {
+	b    []byte
+	work *shellEnv // charged for every byte written (spend)
+}
 
 func (p *shellPipeBuf) Write(b []byte) (int, error) {
+	if p.work != nil {
+		p.work.spend(len(b))
+	}
 	if room := shellMaxPipe - len(p.b); room > 0 {
 		p.b = append(p.b, b[:min(len(b), room)]...)
 	}
@@ -142,7 +148,7 @@ func (s *shellSession) runPipeline(text string, stdin []byte, piped bool, out, e
 		var w io.Writer = out
 		var buf *shellPipeBuf
 		if i < len(stages)-1 {
-			buf = &shellPipeBuf{}
+			buf = &shellPipeBuf{work: e}
 			w = buf
 		}
 		ew := errw
@@ -182,9 +188,15 @@ func (s *shellSession) runList(body string, stdin []byte, piped bool, out, errw 
 
 // shellCapture keeps what a command substitution printed: at most
 // shellMaxLine bytes.
-type shellCapture struct{ b []byte }
+type shellCapture struct {
+	b    []byte
+	work *shellEnv // charged for every byte written (spend)
+}
 
 func (c *shellCapture) Write(p []byte) (int, error) {
+	if c.work != nil {
+		c.work.spend(len(p))
+	}
 	if room := shellMaxLine - len(c.b); room > 0 {
 		c.b = append(c.b, p[:min(len(p), room)]...)
 	}
@@ -219,7 +231,7 @@ func (e *shellEnv) substitute(text string) string {
 	if e.sess == nil {
 		return ""
 	}
-	c := &shellCapture{}
+	c := &shellCapture{work: e}
 	status, ran := e.nested(text, nil, false, &shellOutput{w: c, budget: e.sess.out.budget}, e.sess.errw)
 	if ran {
 		e.status = status

@@ -4,13 +4,12 @@
 package sensors
 
 import (
-	"strconv"
 	"strings"
 )
 
-// bash's $((...)) for what scripts use it for: + - * / %, unary + and -,
-// parentheses, decimal integers and the session's variables, in 64 bits
-// (wrapping, as bash's). Nothing else is worked out.
+// bash's $((...)) for what scripts use it for: + - * / % and **, unary +
+// and -, parentheses, decimal integers and the session's variables, in 64
+// bits (wrapping, as bash's). Nothing else is worked out.
 
 // shellMaxArith bounds an expression's bytes.
 const shellMaxArith = 128
@@ -68,9 +67,9 @@ func (a *shellArith) sum() int64 {
 	return v
 }
 
-// term is unary (('*'|'/'|'%') unary)*.
+// term is power (('*'|'/'|'%') power)*.
 func (a *shellArith) term() int64 {
-	v := a.unary()
+	v := a.power()
 	for a.err == "" {
 		a.skip()
 		if a.s == "" || strings.IndexByte("*/%", a.s[0]) < 0 {
@@ -80,7 +79,7 @@ func (a *shellArith) term() int64 {
 		a.s = a.s[1:]
 		a.skip()
 		at := a.s
-		w := a.unary()
+		w := a.power()
 		if a.err != "" {
 			return 0
 		}
@@ -101,6 +100,40 @@ func (a *shellArith) term() int64 {
 		}
 	}
 	return v
+}
+
+// power is unary ('**' power)?: right to left, below the unary signs, as
+// in bash (-2**2 is 4). A negative exponent is bash's error.
+func (a *shellArith) power() int64 {
+	v := a.unary()
+	a.skip()
+	if a.err != "" || !strings.HasPrefix(a.s, "**") {
+		return v
+	}
+	a.s = a.s[2:]
+	a.skip()
+	at := a.s
+	w := a.power()
+	if a.err != "" {
+		return 0
+	}
+	if w < 0 {
+		token := strings.TrimLeft(strings.TrimSpace(at[:len(at)-len(a.s)]), "+- \t")
+		if rest := strings.TrimSpace(a.s); rest != "" {
+			token = rest
+		}
+		a.fail("exponent less than 0", token)
+		return 0
+	}
+	// By squaring, wrapping in 64 bits.
+	r := int64(1)
+	for ; w > 0; w >>= 1 {
+		if w&1 == 1 {
+			r *= v
+		}
+		v *= v
+	}
+	return r
 }
 
 // unary is ('+'|'-') unary, or a primary.
@@ -149,9 +182,9 @@ func (a *shellArith) primary() int64 {
 		for j < len(a.s) && a.s[j] >= '0' && a.s[j] <= '9' {
 			j++
 		}
-		v, _ := strconv.ParseUint(a.s[:j], 10, 64) // past 64 bits: wraps as bash does, near enough
+		v := shellWrapDecimal(a.s[:j])
 		a.s = a.s[j:]
-		return int64(v)
+		return v
 	case c == '$' || c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z':
 		s := strings.TrimPrefix(a.s, "$")
 		j := 0
@@ -165,12 +198,28 @@ func (a *shellArith) primary() int64 {
 		name := s[:j]
 		a.s = s[j:]
 		value, _ := a.e.lookupVar(name)
-		v, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
-		if err != nil {
+		value = strings.TrimSpace(value)
+		neg := strings.HasPrefix(value, "-")
+		digits := strings.TrimLeft(value, "+-")
+		if digits == "" || strings.Trim(digits, "0123456789") != "" || len(value)-len(digits) > 1 {
 			return 0 // an unset or non-numeric variable is 0
+		}
+		v := shellWrapDecimal(digits)
+		if neg {
+			v = -v
 		}
 		return v
 	}
 	a.fail("syntax error: operand expected", strings.TrimSpace(a.s))
 	return 0
+}
+
+// shellWrapDecimal is a decimal number's value in 64 bits: past them it
+// wraps, as bash's arithmetic does.
+func shellWrapDecimal(digits string) int64 {
+	var v uint64
+	for i := 0; i < len(digits); i++ {
+		v = v*10 + uint64(digits[i]-'0')
+	}
+	return int64(v)
 }

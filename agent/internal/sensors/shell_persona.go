@@ -115,50 +115,17 @@ type shellKernel struct {
 	gcc     string // the compiler's Ubuntu version
 }
 
-// shellKernels are noble's generic kernels, from the 24.04.1 point release
-// on: the default banner's OpenSSH 9.6p1 is noble's, so the persona is
-// 24.04 throughout. One is chosen per honeypot (kernelFor).
-var shellKernels = []shellKernel{
-	{"24.04.1", "6.8.0-45-generic", "#45-Ubuntu SMP PREEMPT_DYNAMIC Fri Aug 30 12:02:04 UTC 2024", "lcy02-amd64-115", "13.2.0-23ubuntu4) 13.2.0"},
-	{"24.04.1", "6.8.0-48-generic", "#48-Ubuntu SMP PREEMPT_DYNAMIC Fri Sep 27 14:04:52 UTC 2024", "lcy02-amd64-040", "13.2.0-23ubuntu4) 13.2.0"},
-	{"24.04.1", "6.8.0-49-generic", "#49-Ubuntu SMP PREEMPT_DYNAMIC Mon Nov  4 02:06:24 UTC 2024", "lcy02-amd64-103", "13.2.0-23ubuntu4) 13.2.0"},
-	{"24.04.1", "6.8.0-51-generic", "#52-Ubuntu SMP PREEMPT_DYNAMIC Thu Dec  5 13:09:44 UTC 2024", "lcy02-amd64-099", "13.3.0-6ubuntu2~24.04) 13.3.0"},
-	{"24.04.1", "6.8.0-52-generic", "#53-Ubuntu SMP PREEMPT_DYNAMIC Sat Jan 11 00:06:25 UTC 2025", "lcy02-amd64-046", "13.3.0-6ubuntu2~24.04) 13.3.0"},
-	{"24.04.2", "6.8.0-55-generic", "#57-Ubuntu SMP PREEMPT_DYNAMIC Wed Feb 12 23:42:21 UTC 2025", "lcy02-amd64-112", "13.3.0-6ubuntu2~24.04) 13.3.0"},
-	{"24.04.2", "6.8.0-57-generic", "#59-Ubuntu SMP PREEMPT_DYNAMIC Sat Mar 15 17:40:59 UTC 2025", "lcy02-amd64-108", "13.3.0-6ubuntu2~24.04) 13.3.0"},
-	{"24.04.2", "6.8.0-60-generic", "#63-Ubuntu SMP PREEMPT_DYNAMIC Tue Apr 15 19:04:15 UTC 2025", "lcy02-amd64-098", "13.3.0-6ubuntu2~24.04) 13.3.0"},
-}
-
-// built is when the kernel was built, from uname -v.
-func (k shellKernel) built() time.Time {
-	i := strings.Index(k.build, "DYNAMIC ")
-	t, _ := time.Parse("Mon Jan _2 15:04:05 MST 2006", k.build[i+len("DYNAMIC "):])
-	return t
-}
+// shellTheKernel is the kernel the persona boots: Ubuntu 24.04.1's
+// 6.8.0-45, as the default banner's OpenSSH 9.6p1 is noble's. One for
+// every honeypot: a list to choose from by the seed would need build
+// strings checked against Ubuntu's archive.
+var shellTheKernel = shellKernel{"24.04.1", "6.8.0-45-generic", "#45-Ubuntu SMP PREEMPT_DYNAMIC Fri Aug 30 12:02:04 UTC 2024", "lcy02-amd64-115", "13.2.0-23ubuntu4) 13.2.0"}
 
 // distro is the release's name as the banner and /etc/issue give it.
 func (k shellKernel) distro() string { return "Ubuntu " + k.point + " LTS" }
 
-// kernelFor is the kernel a honeypot with seed boots: the seed's choice of
-// shellKernels, or, if that was built after boot, the newest one built
-// before it (the oldest if none was).
-func kernelFor(seed [32]byte, boot time.Time) shellKernel {
-	e := shellEnv{Seed: seed}
-	k := shellKernels[e.seedN("kernel", len(shellKernels))]
-	if !k.built().After(boot) {
-		return k
-	}
-	k = shellKernels[0]
-	for _, c := range shellKernels {
-		if !c.built().After(boot) {
-			k = c
-		}
-	}
-	return k
-}
-
 // kernel is the kernel the persona booted.
-func (e *shellEnv) kernel() shellKernel { return kernelFor(e.Seed, e.boot()) }
+func (e *shellEnv) kernel() shellKernel { return shellTheKernel }
 
 // osRelease is /etc/os-release, base-files 13ubuntu10's.
 func (e *shellEnv) osRelease() string {

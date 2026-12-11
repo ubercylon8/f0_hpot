@@ -198,18 +198,19 @@ func (f *floodReader) Read(p []byte) (int, error) {
 
 // A session flooded with lines that each add a variable, an alias, an
 // export and a history line, and pipe a file through four commands, holds
-// no more after 20000 lines than after 2000: every per-session store is
-// bounded, and the pipes' buffers are not kept.
+// no more at the end of its work budget (shellMaxWorkLines lines) than
+// after 400: every per-session store is bounded, and the pipes' buffers
+// are not kept.
 func TestShellHeapStaysFlatUnderAFlood(t *testing.T) {
 	env := testShellEnv(t, "alice")
-	f := &floodReader{n: 20000, at: 2000}
+	f := &floodReader{n: shellMaxWorkLines - 1, at: 400}
 	var events int
 	status := runShellIO(env, "", f, io.Discard, func(shellEvent) { events++ })
 	if f.heap[1] == 0 {
 		t.Fatalf("the session ended before the flood did (status %d)", status)
 	}
 	if grew := int64(f.heap[1]) - int64(f.heap[0]); grew > 1<<20 {
-		t.Errorf("the heap grew %d bytes from line 2000 to line 20000", grew)
+		t.Errorf("the heap grew %d bytes from line 400 to line %d", grew, f.n)
 	}
 	if len(env.vars) > shellMaxVars || len(env.aliases) > shellMaxVars || len(env.History) > shellMaxHistory {
 		t.Errorf("the session holds %d variables, %d aliases, %d history lines", len(env.vars), len(env.aliases), len(env.History))
