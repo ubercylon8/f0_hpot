@@ -193,7 +193,7 @@ export function stampModified(files: DecoyFile[], sensorTokenId: string, now: Da
 
 type PlannedFile =
   | { name: string; modified: string; text: string }
-  | { name: string; modified: string; tokenId: string; tokenType: string; rowId: string };
+  | { name: string; modified: string; tokenId: string; tokenType: string; rowId: string; size: number };
 
 /**
  * Which of a stored config's files the agent is given, taking each token
@@ -228,7 +228,15 @@ function planFiles(
     }
     const check = tokenFileCheck(db, f.token_id, budget);
     if ("reason" in check) undelivered.push({ name: f.name, reason: check.reason });
-    else planned.push({ name: f.name, modified, tokenId: f.token_id, tokenType: check.tokenType, rowId: check.rowId });
+    else
+      planned.push({
+        name: f.name,
+        modified,
+        tokenId: f.token_id,
+        tokenType: check.tokenType,
+        rowId: check.rowId,
+        size: check.size,
+      });
   });
   return { planned, undelivered };
 }
@@ -243,16 +251,20 @@ function planFiles(
  * saved), or an entry that is not a valid stored file. Every other key is
  * returned as stored. A token file whose hash is in `have` (the heartbeat's
  * decoy_have) goes without `data`; it still counts against the budget. With
- * no `have` (an agent that sends none) every token file has its data.
+ * no `have` (an agent that sends none, and so holds nothing) every token
+ * file has its data. With `have`, a file the agent does not hold also goes
+ * without `data` for now and is listed in `owed`: the heartbeat adds the
+ * bytes of those that fit in its answer (heartbeat-answer.ts).
  */
 export function deliverSensorConfig(
   db: Db,
   config: Record<string, unknown>,
   budget: DecoyBudget,
   have?: ReadonlySet<string>,
-): { config: Record<string, unknown>; undelivered: UndeliveredFile[] } {
+): { config: Record<string, unknown>; undelivered: UndeliveredFile[]; owed: OwedDecoyFile[] } {
   const plan = planFiles(db, config, budget);
-  if (plan === null) return { config, undelivered: [] };
+  const owed: OwedDecoyFile[] = [];
+  if (plan === null) return { config, undelivered: [], owed };
   const files: DeliveredDecoyFile[] = [];
   const undelivered = [...plan.undelivered];
   for (const p of plan.planned) {
@@ -261,8 +273,15 @@ export function deliverSensorConfig(
       continue;
     }
     const known = knownDecoyHash(p.tokenId, p.rowId);
-    if (known !== undefined && have?.has(known)) {
-      files.push({ name: p.name, modified: p.modified, artifact_of: p.tokenId, sha256: known });
+    if (known !== undefined && have !== undefined) {
+      const file: DeliveredDecoyFile = { name: p.name, modified: p.modified, artifact_of: p.tokenId, sha256: known };
+      files.push(file);
+      if (!have.has(known)) {
+        const { tokenId, tokenType } = p;
+        // Read only if it goes, in the same synchronous step, so still the
+        // row p.rowId.
+        owed.push({ file, length: 4 * Math.ceil(p.size / 3), load: () => plantableFile(db, tokenId, tokenType)?.data ?? null });
+      }
       continue;
     }
     // Read in the same synchronous step as its size, so it is still the
@@ -274,15 +293,24 @@ export function deliverSensorConfig(
     }
     const sha256 = known ?? createHash("sha256").update(Buffer.from(file.data, "base64")).digest("hex");
     decoyHashes.set(p.tokenId, { rowId: p.rowId, sha256 });
-    files.push({
-      name: p.name,
-      modified: p.modified,
-      artifact_of: p.tokenId,
-      sha256,
-      ...(have?.has(sha256) ? {} : { data: file.data }),
-    });
+    const delivered: DeliveredDecoyFile = { name: p.name, modified: p.modified, artifact_of: p.tokenId, sha256 };
+    files.push(delivered);
+    if (have === undefined) delivered.data = file.data;
+    else if (!have.has(sha256)) owed.push({ file: delivered, length: file.data.length, load: () => file.data });
   }
-  return { config: { ...config, files }, undelivered };
+  return { config: { ...config, files }, undelivered, owed };
+}
+
+/**
+ * A token file the agent does not hold, delivered for now with its sha256
+ * alone. `load` gives its bytes (base64, at most `length` characters) to set
+ * on `file` when they fit in the heartbeat's answer; one left without them
+ * is late, not undelivered: the agent asks again on its next heartbeat.
+ */
+export interface OwedDecoyFile {
+  file: DeliveredDecoyFile;
+  length: number;
+  load: () => string | null;
 }
 
 /** The files deliverSensorConfig would leave out, without reading any file's bytes. */

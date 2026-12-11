@@ -5,8 +5,14 @@ import { afterEach, describe, expect, it } from "vitest";
 import { and, desc, eq } from "drizzle-orm";
 import type { FastifyInstance, LightMyRequestResponse } from "fastify";
 import { AUDIT_DETAIL_MAX_BYTES } from "./audit.js";
-import { DECOY_FILE_LIMITS, deliveredDecoyFileSchema, sensorKindSchema, type UndeliveredFile } from "@f0/deception-shared";
-import { agentTokens, auditLog, tokenFiles, tokens } from "./db/schema.js";
+import {
+  DECOY_FILE_LIMITS,
+  MAX_HEARTBEAT_ANSWER_BYTES,
+  deliveredDecoyFileSchema,
+  sensorKindSchema,
+  type UndeliveredFile,
+} from "@f0/deception-shared";
+import { agentDeployments, agentTokens, auditLog, tokenFiles, tokens } from "./db/schema.js";
 import { newId, newTokenId } from "./ids.js";
 import { hasCachedDecoyHash, stampModified } from "./decoy-files.js";
 import { buildServer } from "./server.js";
@@ -646,6 +652,175 @@ describe("decoy files the agent holds", () => {
     const gone = await app.inject({ method: "DELETE", url: `/api/v1/tokens/${id}?hard=true`, headers: admin });
     expect(gone.statusCode).toBe(200);
     expect(hasCachedDecoyHash(id)).toBe(false);
+  });
+});
+
+describe("the heartbeat answer's bound", () => {
+  const BOUND = MAX_HEARTBEAT_ANSWER_BYTES;
+  const AGENT_READS = 8 * 1024 * 1024;
+  const MiB = 1024 * 1024;
+  interface Answer {
+    sensors: StoredSensor[];
+    deployments: { id: string; payload: string | null }[];
+  }
+
+  /**
+   * An agent of this version: it lists the hashes it holds, reports each
+   * deployment it got on the next beat, and keeps the bytes it was sent.
+   * Each beat's answer size goes into `sizes`.
+   */
+  function newAgent(beatWith: (extra: Record<string, unknown>) => Promise<LightMyRequestResponse>) {
+    const held = new Set<string>();
+    const got: string[] = [];
+    const sizes: number[] = [];
+    let results: { id: string; ok: boolean }[] = [];
+    const beat = async () => {
+      const res = await beatWith({ decoy_have: [...held], deployment_results: results });
+      expect(res.statusCode).toBe(200);
+      sizes.push(Buffer.byteLength(res.body));
+      const answer = res.json<Answer>();
+      for (const s of answer.sensors)
+        for (const f of s.config.files ?? []) {
+          if (typeof f["data"] === "string") {
+            expect(sha256Of(f["data"])).toBe(f["sha256"]);
+            held.add(String(f["sha256"]));
+          }
+        }
+      results = answer.deployments.map((d) => ({ id: d.id, ok: true }));
+      got.push(...answer.deployments.map((d) => d.id));
+      return answer;
+    };
+    const owed = (answer: Answer) =>
+      answer.sensors.flatMap((s) => s.config.files ?? []).filter((f) => typeof f["sha256"] === "string" && !held.has(String(f["sha256"])));
+    return { held, got, sizes, beat, owed };
+  }
+
+  it("delivers 20 pending image deployments over several beats, oldest first, each answer under the bound", async () => {
+    const { beatWith, image, deploy } = await setup();
+    const ids: string[] = [];
+    for (let i = 0; i < 20; i++) {
+      const res = await deploy(await image(MiB + i));
+      expect(res.statusCode).toBe(201);
+      ids.push(res.json<{ id: string }>().id);
+    }
+    const agent = newAgent(beatWith);
+    for (let i = 0; i < 12 && agent.got.length < 20; i++) await agent.beat();
+    expect(agent.got).toEqual(ids);
+    expect(new Set(agent.got).size).toBe(20);
+    for (const size of agent.sizes) expect(size).toBeLessThanOrEqual(BOUND);
+    // 1 MiB is 1.33 MiB of base64: four fit in 6 MiB.
+    expect(agent.sizes).toHaveLength(5);
+    // Delivered and reported: none comes again.
+    const after = await agent.beat();
+    expect(after.deployments).toEqual([]);
+  });
+
+  it("brings a restarted agent at the decoy budget with deployments pending up to date in three beats, each answer under the bound", async () => {
+    const { save, beatWith, image, deploy } = await setup();
+    const files = await Promise.all(Array.from({ length: 16 }, () => image(DECOY_FILE_LIMITS.maxArtifactBytes)));
+    expect(
+      (await save([{ kind: "smb", config: { files: files.map((token_id, i) => ({ name: `p${i}.png`, token_id })) } }])).statusCode,
+    ).toBe(200);
+    const ids: string[] = [];
+    for (let i = 0; i < 5; i++) ids.push((await deploy(await image(MiB))).json<{ id: string }>().id);
+
+    const agent = newAgent(beatWith); // a restart: it holds nothing
+    let answer = await agent.beat();
+    let beats = 1;
+    while ((agent.owed(answer).length > 0 || agent.got.length < ids.length) && beats < 10) {
+      answer = await agent.beat();
+      beats++;
+    }
+    expect(beats).toBeLessThanOrEqual(3);
+    expect(agent.held.size).toBe(16);
+    expect(agent.got).toEqual(ids);
+    for (const size of agent.sizes) expect(size).toBeLessThanOrEqual(BOUND);
+    // Every beat carried at least one file's bytes while any were owed.
+    expect(agent.sizes.length).toBeGreaterThan(1);
+    // Steady: small.
+    await agent.beat();
+    expect(agent.sizes.at(-1)).toBeLessThan(64 * 1024);
+  });
+
+  it("sends a file whose bytes do not fit with its sha256 alone, late and not undelivered, and at least one file's bytes a beat", async () => {
+    const { save, beatWith, stored, image, deploy } = await setup();
+    const files = await Promise.all(Array.from({ length: 4 }, () => image(DECOY_FILE_LIMITS.maxArtifactBytes)));
+    expect(
+      (await save([{ kind: "ssh", config: { files: files.map((token_id, i) => ({ name: `p${i}.png`, token_id })) } }])).statusCode,
+    ).toBe(200);
+    // 4 MiB of image, 5.33 MiB of base64: the bound leaves room for one file.
+    const big = (await deploy(await image(4 * MiB))).json<{ id: string }>().id;
+    const agent = newAgent(beatWith);
+    const first = await agent.beat();
+    expect(agent.got).toEqual([big]);
+    const sent = first.sensors[0]?.config.files ?? [];
+    expect(sent).toHaveLength(4);
+    expect(sent.filter((f) => "data" in f)).toHaveLength(1);
+    for (const f of sent) expect(deliveredDecoyFileSchema.safeParse(f).success).toBe(true);
+    expect((await stored())[0]?.undelivered).toEqual([]);
+    const second = await agent.beat();
+    expect(second.sensors[0]?.config.files?.filter((f) => "data" in f)).toHaveLength(3);
+    expect(agent.held.size).toBe(4);
+    for (const size of agent.sizes) expect(size).toBeLessThanOrEqual(BOUND);
+  });
+
+  it("gives an agent that sends no decoy_have every file's bytes on every beat, and its deployments one a beat", async () => {
+    const { save, beatWith, image, deploy, fileData } = await setup();
+    const files = await Promise.all(Array.from({ length: 16 }, () => image(DECOY_FILE_LIMITS.maxArtifactBytes)));
+    expect(
+      (await save([{ kind: "smb", config: { files: files.map((token_id, i) => ({ name: `p${i}.png`, token_id })) } }])).statusCode,
+    ).toBe(200);
+    const ids: string[] = [];
+    for (let i = 0; i < 3; i++) ids.push((await deploy(await image(MiB))).json<{ id: string }>().id);
+    const got: string[] = [];
+    let results: { id: string; ok: boolean }[] = [];
+    for (let i = 0; i < 4; i++) {
+      // An older agent: no decoy_have, and it reads an answer of any size.
+      const res = await beatWith({ deployment_results: results });
+      expect(res.statusCode).toBe(200);
+      const answer = res.json<Answer>();
+      const sent = answer.sensors[0]?.config.files ?? [];
+      expect(sent.map((f) => f["data"])).toEqual(files.map((id) => fileData(id, 0)));
+      // The files take 5.33 MiB of the bound: one deployment a beat.
+      expect(answer.deployments.length).toBe(i < 3 ? 1 : 0);
+      got.push(...answer.deployments.map((d) => d.id));
+      results = answer.deployments.map((d) => ({ id: d.id, ok: true }));
+    }
+    expect(got).toEqual(ids);
+  });
+
+  it("refuses to queue a deployment whose file alone is over the bound, and fails one already queued", async () => {
+    const { db, fixture, beatWith, image, deploy } = await setup();
+    const id = await image(1000);
+    // Over the bound in base64: a page cloned from a large site can be.
+    const over = Buffer.alloc(Math.ceil((BOUND * 3) / 4) + 3, 1).toString("base64");
+    db.update(tokenFiles).set({ data: over }).where(eq(tokenFiles.tokenId, id)).run();
+    const res = await deploy(id);
+    expect(res.statusCode).toBe(400);
+    expect(message(res)).toMatch(/too large to deploy/);
+    expect(res.body.length).toBeLessThan(1000);
+
+    // One queued before the check: failed, not sent, and the queue moves on.
+    db.insert(agentDeployments)
+      .values({
+        id: newId("dep"),
+        agentId: fixture.agentId,
+        tokenId: id,
+        kind: "file",
+        targetDir: "/srv/share",
+        filename: "page.html",
+        payload: over,
+        createdAt: new Date(0).toISOString(),
+      })
+      .run();
+    const small = (await deploy(await image(1000))).json<{ id: string }>().id;
+    const answer = await beatWith({ decoy_have: [] });
+    expect(answer.statusCode).toBe(200);
+    expect(Buffer.byteLength(answer.body)).toBeLessThan(AGENT_READS);
+    expect(answer.json<Answer>().deployments.map((d) => d.id)).toEqual([small]);
+    const failed = db.select().from(agentDeployments).where(eq(agentDeployments.status, "failed")).all();
+    expect(failed).toHaveLength(1);
+    expect(failed[0]?.error).toMatch(/too large/);
   });
 });
 

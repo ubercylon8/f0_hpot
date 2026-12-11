@@ -6,6 +6,7 @@ import { describe, it, expect } from "vitest";
 import {
   DECOY_FILE_LIMITS,
   MAX_DECOY_HAVE,
+  MAX_HEARTBEAT_ANSWER_BYTES,
   decoyFilesSchema,
   decoyHaveSchema,
   deliveredDecoyFileSchema,
@@ -28,6 +29,12 @@ describe("decoy files", () => {
       maxAgentArtifactBytes: 4194304,
     });
     expect(DECOY_FILE_LIMITS.maxAgentArtifactBytes).toBe(DECOY_FILE_LIMITS.maxFiles * DECOY_FILE_LIMITS.maxArtifactBytes);
+  });
+
+  it("bounds a heartbeat answer at 6 MiB, under the 8 MiB the agent reads, above the base64 of the agent's budget", () => {
+    expect(MAX_HEARTBEAT_ANSWER_BYTES).toBe(6 * 1024 * 1024);
+    expect(MAX_HEARTBEAT_ANSWER_BYTES).toBeLessThan(8 * 1024 * 1024);
+    expect(MAX_HEARTBEAT_ANSWER_BYTES).toBeGreaterThan((DECOY_FILE_LIMITS.maxAgentArtifactBytes * 4) / 3);
   });
 
   it("takes 16 files and refuses 17", () => {

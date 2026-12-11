@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { and, asc, desc, eq, gt, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, sql } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import {
@@ -7,6 +7,7 @@ import {
   decoyHaveSchema,
   heartbeatSensorsSchema,
   MAX_AGENT_SENSORS,
+  MAX_HEARTBEAT_ANSWER_BYTES,
   sensorConfigSchema,
   sensorKindSchema,
   TOKEN_ID_MAX_LENGTH,
@@ -29,10 +30,12 @@ import {
   decoyBudget,
   decoyFilesError,
   deliverSensorConfig,
+  type OwedDecoyFile,
   plantableFile,
   stampModified,
   undeliveredFiles,
 } from "../decoy-files.js";
+import { dataFieldSize, deploymentSize, packAnswer } from "../heartbeat-answer.js";
 
 const SENSOR_CONFIG_SCHEMA = z
   .array(
@@ -437,6 +440,7 @@ export function registerAgentRoutes(
     // The decoy files the agent holds go without their bytes.
     const have = body.data.decoy_have === undefined ? undefined : new Set(body.data.decoy_have);
     const left: string[] = [];
+    const owed: OwedDecoyFile[] = [];
     const sensors = db
       .select({
         id: agentSensors.id,
@@ -451,6 +455,7 @@ export function registerAgentRoutes(
       .map((s) => {
         if (!isConfigObject(s.config)) return s;
         const delivered = deliverSensorConfig(db, s.config, budget, have);
+        owed.push(...delivered.owed);
         for (const u of delivered.undelivered) left.push(`sensor ${s.id} (${s.kind}) file "${u.name}": ${u.reason}`);
         return { ...s, config: delivered.config };
       });
@@ -463,15 +468,16 @@ export function registerAgentRoutes(
       }
     }
 
-    // One-shot token deployments pending for this agent.
-    const deployments = db
+    // One-shot token deployments pending for this agent, oldest first, read
+    // without their payloads.
+    const pending = db
       .select({
         id: agentDeployments.id,
         kind: agentDeployments.kind,
         targetDir: agentDeployments.targetDir,
         filename: agentDeployments.filename,
-        payload: agentDeployments.payload,
         url: agentDeployments.url,
+        payloadLength: sql<number>`coalesce(length(${agentDeployments.payload}), 0)`,
       })
       .from(agentDeployments)
       .where(
@@ -480,11 +486,57 @@ export function registerAgentRoutes(
           eq(agentDeployments.status, "pending"),
         ),
       )
+      .orderBy(asc(agentDeployments.createdAt), sql`rowid`)
       .limit(20)
       .all();
+    // One queued before deployments were checked at creation may be too
+    // large for any answer the agent reads: failed, so the rest move on.
+    const deliverable = pending.filter((d) => {
+      if (d.payloadLength <= MAX_HEARTBEAT_ANSWER_BYTES) return true;
+      db.update(agentDeployments)
+        .set({
+          status: "failed",
+          error: `too large to deliver in a heartbeat: ${d.payloadLength} bytes of base64, over ${MAX_HEARTBEAT_ANSWER_BYTES}`,
+          completedAt: atIso,
+        })
+        .where(and(eq(agentDeployments.id, d.id), eq(agentDeployments.status, "pending")))
+        .run();
+      request.log.warn(`agent ${agent.id}: deployment ${d.id} failed: too large to deliver in a heartbeat`);
+      return false;
+    });
+
+    // Within MAX_HEARTBEAT_ANSWER_BYTES: the deployments, then the bytes of
+    // the decoy files the agent does not hold (heartbeat-answer.ts). The
+    // rest go on later beats; an owed file left without its bytes is late,
+    // not undelivered, and the agent asks for it again.
+    const pollSeconds = pollIntervalSeconds();
+    const base = Buffer.byteLength(JSON.stringify({ poll_interval_seconds: pollSeconds, sensors, deployments: [] }));
+    const fit = packAnswer(
+      base,
+      deliverable.map(({ payloadLength, ...meta }) => deploymentSize(meta, payloadLength)),
+      owed.map((o) => dataFieldSize(o.length)),
+      MAX_HEARTBEAT_ANSWER_BYTES,
+    );
+    for (const i of fit.owed) {
+      const o = owed[i];
+      const data = o?.load();
+      if (o && data) o.file.data = data;
+    }
+    const chosen = deliverable.slice(0, fit.deployments);
+    const payloads = new Map(
+      chosen.length === 0
+        ? []
+        : db
+            .select({ id: agentDeployments.id, payload: agentDeployments.payload })
+            .from(agentDeployments)
+            .where(inArray(agentDeployments.id, chosen.map((d) => d.id)))
+            .all()
+            .map((r) => [r.id, r.payload] as const),
+    );
+    const deployments = chosen.map(({ payloadLength: _, ...meta }) => ({ ...meta, payload: payloads.get(meta.id) ?? null }));
 
     return reply.send({
-      poll_interval_seconds: pollIntervalSeconds(),
+      poll_interval_seconds: pollSeconds,
       sensors,
       deployments,
     });
@@ -700,6 +752,14 @@ export function registerAgentRoutes(
     const deployment = buildDeployment(db, token.id, token.type);
     if (!deployment) {
       return reply.badRequest("token has no deployable artifact (no file, no URL)");
+    }
+    // A heartbeat answer carries at most MAX_HEARTBEAT_ANSWER_BYTES, and
+    // one deployment at least: a larger one could never reach the agent.
+    // Only a cloned page can be (5 MiB fetched, more once decoded as UTF-8).
+    if (deployment.payload !== null && deployment.payload.length > MAX_HEARTBEAT_ANSWER_BYTES) {
+      return reply.badRequest(
+        `token's file is too large to deploy: ${deployment.payload.length} bytes of base64, over the ${MAX_HEARTBEAT_ANSWER_BYTES} a heartbeat answer carries`,
+      );
     }
     const depId = newId("dep");
     const createdAt = new Date().toISOString();

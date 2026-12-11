@@ -128,6 +128,18 @@ export const DECOY_FILE_LIMITS = {
   maxAgentArtifactBytes: 4194304,
 } as const;
 
+/**
+ * The most bytes of JSON one heartbeat answer carries. The API adds pending
+ * deployments (oldest first) and then the decoy file bytes an agent does
+ * not hold (in sensor order) while they fit; the rest go on later beats.
+ * Over it only when one deployment alone is, or to send one owed file's
+ * bytes. Kept under the 8 MiB the agent reads of an answer
+ * (maxHeartbeatAnswer in agent/internal/api/client.go), which refuses
+ * anything larger. A deployment whose payload alone is over this bound is
+ * refused when it is queued.
+ */
+export const MAX_HEARTBEAT_ANSWER_BYTES = 6 * 1024 * 1024;
+
 /** The sensor kinds that serve decoy files (an SMB share, the SSH shell): the only ones that take `files` and `share`. */
 export const FILE_SERVING_SENSOR_KINDS = ["smb", "ssh"] as const satisfies readonly SensorKind[];
 
