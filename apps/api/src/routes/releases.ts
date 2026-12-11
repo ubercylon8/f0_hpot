@@ -173,7 +173,10 @@ export function registerReleaseRoutes(app: FastifyInstance, db: Db, sealer: Seal
     try {
       manifest = signReleaseDir(db, sealer, parsed.data.keyId, dir, version);
     } catch (err) {
-      if (err instanceof SealError) return reply.badRequest(SECRET_UNAVAILABLE);
+      if (err instanceof SealError) {
+        request.log.warn(err.message); // names table, column and row id, never a value
+        return reply.badRequest(SECRET_UNAVAILABLE);
+      }
       throw err;
     }
     if (!manifest) {

@@ -129,7 +129,11 @@ export class AlertPipeline {
     try {
       config = openChannelConfig(this.opts.sealer, channel.id, channel.config as Record<string, unknown>);
     } catch (err) {
-      if (err instanceof SealError) throw new Error(SECRET_UNAVAILABLE);
+      if (err instanceof SealError) {
+        // The SealError names table, column and row id, never a value.
+        console.warn(`channel test of ${channel.id} failed: ${err.message}`);
+        throw new Error(SECRET_UNAVAILABLE);
+      }
       throw err;
     }
     const nowIso = new Date(this.now()).toISOString();

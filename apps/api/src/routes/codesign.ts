@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyRequest } from "fastify";
 import { z } from "zod";
 import type { Db } from "../db/index.js";
 import { isStorableSecret, SECRET_UNAVAILABLE } from "../sealed-columns.js";
@@ -12,8 +12,14 @@ import {
   storeUploadedCodeSignCert,
 } from "../codesign.js";
 
-const errorText = (err: unknown) =>
-  err instanceof SealError ? SECRET_UNAVAILABLE : err instanceof Error ? err.message : String(err);
+/** The response text for `err`; a SealError is logged (it names table, column and row id) and answered generically. */
+function errorText(request: FastifyRequest, err: unknown): string {
+  if (err instanceof SealError) {
+    request.log.warn(err.message);
+    return SECRET_UNAVAILABLE;
+  }
+  return err instanceof Error ? err.message : String(err);
+}
 
 /**
  * Code-signing certificate management + Authenticode signing of the
@@ -45,7 +51,9 @@ export function registerCodeSignRoutes(app: FastifyInstance, db: Db, sealer: Sea
       return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
     }
     if (!isStorableSecret(parsed.data.passphrase)) {
-      return reply.badRequest("passphrase must not start with f0enc: or contain a line break");
+      return reply.badRequest(
+        "passphrase must not start with f0enc:, contain a line break or NUL, or start with a byte-order mark",
+      );
     }
     try {
       const view =
@@ -60,7 +68,7 @@ export function registerCodeSignRoutes(app: FastifyInstance, db: Db, sealer: Sea
       request.audit.detail = { label: view.label };
       return reply.code(201).send(view);
     } catch (err) {
-      return reply.badRequest(errorText(err));
+      return reply.badRequest(errorText(request, err));
     }
   });
 
@@ -91,7 +99,7 @@ export function registerCodeSignRoutes(app: FastifyInstance, db: Db, sealer: Sea
       );
       return reply.send({ ok: true, ...result });
     } catch (err) {
-      return reply.badRequest(errorText(err));
+      return reply.badRequest(errorText(request, err));
     }
   });
 }

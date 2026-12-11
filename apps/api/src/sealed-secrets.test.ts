@@ -151,6 +151,9 @@ async function createSecrets(app: FastifyInstance) {
   const S1 = secret("hook");
   const S2 = secret("smtp");
   const S3 = secret("es");
+  // URLs are bearer secrets too (incoming-webhook style); each is unique to the run.
+  const webhookUrl = `https://hooks.example.com/in/${randomBytes(9).toString("hex")}`;
+  const esUrl = `https://es.example.com/${randomBytes(9).toString("hex")}`;
   const key = await post(app, "/api/v1/release-keys", { label: "release" });
   expect(key.statusCode).toBe(201);
   const cert = await post(app, "/api/v1/codesign-certs", {
@@ -165,19 +168,21 @@ async function createSecrets(app: FastifyInstance) {
     expect(res.statusCode).toBe(201);
     return (res.json() as { id: string }).id;
   };
-  const webhook = await channel("webhook", { url: "https://hooks.example.com/in", secret: S1 });
+  const webhook = await channel("webhook", { url: webhookUrl, secret: S1 });
   const email = await channel("email", {
     smtp_host: "smtp.example.com",
     smtp_pass: S2,
     from: "f0@example.com",
     to: "soc@example.com",
   });
-  const es = await channel("elasticsearch", { url: "https://es.example.com", password: S3 });
+  const es = await channel("elasticsearch", { url: esUrl, password: S3 });
   return {
     P,
     S1,
     S2,
     S3,
+    webhookUrl,
+    esUrl,
     keyId: (key.json() as { id: string }).id,
     certId: (cert.json() as { id: string }).id,
     channels: { webhook, email, es },
@@ -247,11 +252,13 @@ describe("sealed signing keys, certificates and channel secrets", () => {
     expect(channelConfig(db, s.channels.webhook)["secret"]).toMatch(/^f0enc:v1:/);
     expect(channelConfig(db, s.channels.email)["smtp_pass"]).toMatch(/^f0enc:v1:/);
     expect(channelConfig(db, s.channels.es)["password"]).toMatch(/^f0enc:v1:/);
+    expect(channelConfig(db, s.channels.webhook)["url"]).toMatch(/^f0enc:v1:/);
+    expect(channelConfig(db, s.channels.es)["url"]).toMatch(/^f0enc:v1:/);
 
     const privateKey = sealer.open(key.privateKey, aadFor("release_keys", "private_key", s.keyId));
     const pfx = sealer.open(cert.pfx, aadFor("code_signing_certs", "pfx", s.certId));
     expect(sealer.open(cert.passphrase, aadFor("code_signing_certs", "passphrase", s.certId))).toBe(s.P);
-    const plaintexts = [s.P, s.S1, s.S2, s.S3, privateKey, pfx.slice(0, 64)];
+    const plaintexts = [s.P, s.S1, s.S2, s.S3, s.webhookUrl, s.esUrl, privateKey, pfx.slice(0, 64)];
 
     (db as unknown as { $client: { pragma(p: string): unknown } }).$client.pragma("wal_checkpoint(TRUNCATE)");
     const bytes = readFileSync(dbPath).toString("latin1");
@@ -277,17 +284,24 @@ describe("sealed signing keys, certificates and channel secrets", () => {
     await worker.tick();
     const byKind = Object.fromEntries(sent.map((x) => [x.kind, x.config]));
     expect(byKind["webhook"]?.["secret"]).toBe(s.S1);
+    expect(byKind["webhook"]?.["url"]).toBe(s.webhookUrl);
     expect(byKind["email"]?.["smtp_pass"]).toBe(s.S2);
     expect(byKind["elasticsearch"]?.["password"]).toBe(s.S3);
+    expect(byKind["elasticsearch"]?.["url"]).toBe(s.esUrl);
 
     // The test button opens it too.
     sent = [];
     const res = await post(app, `/api/v1/alert-channels/${s.channels.webhook}/test`, {});
     expect(res.statusCode).toBe(200);
     expect(sent[0]?.config["secret"]).toBe(s.S1);
+    expect(sent[0]?.config["url"]).toBe(s.webhookUrl);
+
+    // No url and no secret in any audit detail.
+    const audit = JSON.stringify(db.select().from(auditLog).all());
+    for (const v of [s.webhookUrl, s.esUrl, s.S1, s.S2, s.S3, s.P]) expect(audit.includes(v)).toBe(false);
   });
 
-  it("channel reads still mask, and an update with the mask keeps the secret", async () => {
+  it("channel reads still mask, show the url opened, and an update with the mask keeps the secret", async () => {
     const { app, db, sealer, worker } = await withKey();
     const s = await createSecrets(app);
     const list = (await app.inject({ method: "GET", url: "/api/v1/alert-channels" })).json() as {
@@ -298,6 +312,8 @@ describe("sealed signing keys, certificates and channel secrets", () => {
     expect(shown[s.channels.webhook]?.["secret"]).toBe(MASK);
     expect(shown[s.channels.email]?.["smtp_pass"]).toBe(MASK);
     expect(shown[s.channels.es]?.["password"]).toBe(MASK);
+    expect(shown[s.channels.webhook]?.["url"]).toBe(s.webhookUrl);
+    expect(shown[s.channels.es]?.["url"]).toBe(s.esUrl);
 
     const storedBefore = channelConfig(db, s.channels.webhook)["secret"];
     for (const kept of [MASK, "", undefined]) {
@@ -324,6 +340,9 @@ describe("sealed signing keys, certificates and channel secrets", () => {
     const stored = channelConfig(db, s.channels.webhook)["secret"] as string;
     expect(stored.startsWith(SEALED_PREFIX)).toBe(true);
     expect(sealer.open(stored, aadFor("alert_channels", "config.secret", s.channels.webhook))).toBe(S4);
+    // The new url is sealed too, and shown opened.
+    const url = channelConfig(db, s.channels.webhook)["url"] as string;
+    expect(sealer.open(url, aadFor("alert_channels", "config.url", s.channels.webhook))).toBe("https://hooks.example.com/moved");
   });
 
   it("an upgrade seals what was stored in plaintext", async () => {
@@ -395,44 +414,54 @@ describe("sealed signing keys, certificates and channel secrets", () => {
     expect(failed?.attempts).toBe(1);
     expect(failed?.lastError).toBe(UNAVAILABLE);
 
-    // The list still answers, with the row present and its secret masked.
+    // The list still answers: B is present with its secret unavailable, A as before.
     const list = await app.inject({ method: "GET", url: "/api/v1/alert-channels" });
     expect(list.statusCode).toBe(200);
-    const row = (list.json() as { id: string; config: Record<string, unknown> }[]).find((c) => c.id === b);
-    expect(row?.config["secret"]).toBe(MASK);
+    const rows = list.json() as { id: string; config: Record<string, unknown>; storedSecretError?: string }[];
+    const row = rows.find((c) => c.id === b);
+    expect(row?.config["secret"]).toBeNull();
+    expect(row?.config["url"]).toBe("https://hooks.example.com/in");
+    expect(row?.storedSecretError).toBe(UNAVAILABLE);
+    const rowA = rows.find((c) => c.id === a);
+    expect(rowA?.config["secret"]).toBe(MASK);
+    expect(rowA).not.toHaveProperty("storedSecretError");
 
     const test = await post(app, `/api/v1/alert-channels/${b}/test`, {});
     expect(test.statusCode).toBe(400);
     expect((test.json() as { message: string }).message).toBe(`test delivery failed: ${UNAVAILABLE}`);
   });
 
-  it("a sealed value that does not open is reported at start, not sealed again", async () => {
+  it("a sealed value read at start that does not open is reported, never sealed again", async () => {
     const { app, db, sealer } = await withKey();
     const s = await createSecrets(app);
-    // Swap values between rows: each still carries the prefix but no longer opens.
+    // The es channel: its url back in plaintext (as an older version stored it),
+    // and its password swapped for the webhook's sealed secret, which does not open here.
     const webhookSecret = channelConfig(db, s.channels.webhook)["secret"];
     db.update(alertChannels)
-      .set({ config: { ...channelConfig(db, s.channels.es), password: webhookSecret } })
+      .set({ config: { ...channelConfig(db, s.channels.es), url: s.esUrl, password: webhookSecret } })
       .where(eq(alertChannels.id, s.channels.es))
       .run();
+    // A certificate whose passphrase no longer opens: a sealed row the pass never reads.
     const cert = certRow(db, s.certId);
     db.update(codeSigningCerts).set({ passphrase: cert.pfx }).where(eq(codeSigningCerts.id, s.certId)).run();
-    const before = { es: channelConfig(db, s.channels.es), cert: certRow(db, s.certId) };
+    const certBefore = certRow(db, s.certId);
 
     const warnings: string[] = [];
-    const counts = sealAllPlaintext(db, sealer, SEALED_COLUMNS, new Date(), (m) => warnings.push(m));
-    expect(Object.values(counts).every((n) => n === 0)).toBe(true);
-    expect(channelConfig(db, s.channels.es)).toEqual(before.es);
-    expect(certRow(db, s.certId)).toEqual(before.cert);
-    expect(sealedAuditRows(db)).toHaveLength(0);
+    const counts = await sealAllPlaintext(db, sealer, SEALED_COLUMNS, new Date(), (m) => warnings.push(m));
+    expect(counts).toEqual({
+      "release_keys.private_key": 0,
+      "code_signing_certs.pfx": 0,
+      "code_signing_certs.passphrase": 0,
+      "alert_channels.config": 1,
+    });
+    const es = channelConfig(db, s.channels.es);
+    expect(sealer.open(es["url"] as string, aadFor("alert_channels", "config.url", s.channels.es))).toBe(s.esUrl);
+    expect(es["password"]).toBe(webhookSecret); // left as it is, not sealed a second time
+    expect(certRow(db, s.certId)).toEqual(certBefore);
 
-    expect(warnings).toHaveLength(2);
-    expect(warnings.find((w) => w.startsWith("code_signing_certs.passphrase: 1 "))).toContain(s.certId);
-    expect(warnings.find((w) => w.startsWith("alert_channels.config.password: 1 "))).toContain(s.channels.es);
-    for (const w of warnings) {
-      expect(w).not.toContain(SEALED_PREFIX);
-      for (const plaintext of [s.P, s.S1, s.S3]) expect(w).not.toContain(plaintext);
-    }
+    expect(warnings).toEqual([
+      `alert_channels.config.password: 1 sealed value(s) do not open and are left as they are (rows: ${s.channels.es}).`,
+    ]);
 
     // Lists still answer with the row present; its own use fails cleanly.
     const certs = await app.inject({ method: "GET", url: "/api/v1/codesign-certs" });
@@ -440,6 +469,27 @@ describe("sealed signing keys, certificates and channel secrets", () => {
     expect((certs.json() as { id: string }[]).map((c) => c.id)).toContain(s.certId);
     const rel = releaseDir();
     await expect(signReleaseBinaries(db, sealer, s.certId, rel)).rejects.toThrow();
+  });
+
+  it("a url that does not open degrades its own row in the list", async () => {
+    const { app, db } = await withKey();
+    const s = await createSecrets(app);
+    const esUrl = channelConfig(db, s.channels.es)["url"];
+    db.update(alertChannels)
+      .set({ config: { ...channelConfig(db, s.channels.webhook), url: esUrl } })
+      .where(eq(alertChannels.id, s.channels.webhook))
+      .run();
+    const res = await app.inject({ method: "GET", url: "/api/v1/alert-channels" });
+    expect(res.statusCode).toBe(200);
+    const rows = res.json() as { id: string; config: Record<string, unknown>; storedSecretError?: string }[];
+    const hook = rows.find((c) => c.id === s.channels.webhook);
+    expect(hook?.config["url"]).toBeNull();
+    expect(hook?.config["secret"]).toBe(MASK);
+    expect(hook?.storedSecretError).toBe(UNAVAILABLE);
+    const es = rows.find((c) => c.id === s.channels.es);
+    expect(es?.config["url"]).toBe(s.esUrl);
+    expect(es).not.toHaveProperty("storedSecretError");
+    expect(res.body.includes(SEALED_PREFIX)).toBe(false);
   });
 
   it("an unreadable signing key fails its own use, never a list", async () => {
@@ -553,40 +603,52 @@ describe("sealed signing keys, certificates and channel secrets", () => {
     expect(readdirSync(privateTmp).filter((n) => n.startsWith("f0-codesign-"))).toEqual([]);
   });
 
-  it("refuses a passphrase with a line break or the sealed prefix", async () => {
+  it("refuses a secret with a line break, NUL, leading BOM or the sealed prefix, and never echoes it", async () => {
     const { app, db } = await withKey();
-    const bad = [`a${secret("p")}\nb`, `a${secret("p")}\r`, `f0enc:${secret("p")}`, `${SEALED_PREFIX}x:y:z`];
-    for (const passphrase of bad) {
-      for (const body of [
-        { label: "c", generate: true, commonName: "Refused", passphrase },
-        { label: "c", pfx: "A".repeat(120), passphrase },
-      ]) {
-        const res = await post(app, "/api/v1/codesign-certs", body);
-        expect(res.statusCode).toBe(400);
-        expect((res.json() as { message: string }).message).toBe(
-          "passphrase must not start with f0enc: or contain a line break",
-        );
-        expect(res.body).not.toContain(passphrase.trim());
-      }
+    // Each bad value carries a random token, which no response may contain.
+    const bad = () => {
+      const t = secret("tok");
+      return { token: t, values: [`a${t}\nb`, `a${t}\r`, `a${t}\0b`, `\uFEFF${t}`, `f0enc:${t}`, `${SEALED_PREFIX}${t}:y:z`] };
+    };
+    const { token, values } = bad();
+    const PASS_REFUSED =
+      "passphrase must not start with f0enc:, contain a line break or NUL, or start with a byte-order mark";
+    const CHANNEL_REFUSED =
+      "a channel secret or url must not start with f0enc:, contain a line break or NUL, or start with a byte-order mark";
+    const refused = (res: { statusCode: number; body: string }, message: string) => {
+      expect(res.statusCode).toBe(400);
+      expect((JSON.parse(res.body) as { message: string }).message).toBe(message);
+      expect(res.body).not.toContain(token);
+    };
+
+    for (const passphrase of values) {
+      refused(await post(app, "/api/v1/codesign-certs", { label: "c", generate: true, commonName: "Refused", passphrase }), PASS_REFUSED);
+      refused(await post(app, "/api/v1/codesign-certs", { label: "c", pfx: "A".repeat(120), passphrase }), PASS_REFUSED);
     }
     expect(db.select().from(codeSigningCerts).all()).toEqual([]);
 
-    // Channel secrets, on create and on update.
-    for (const value of bad) {
-      const res = await post(app, "/api/v1/alert-channels", {
-        kind: "webhook",
-        label: "hook",
-        config: { url: "https://hooks.example.com/in", secret: value },
-      });
-      expect(res.statusCode).toBe(400);
-      const es = await post(app, "/api/v1/alert-channels", {
-        kind: "elasticsearch",
-        label: "es",
-        config: { url: "https://es.example.com", password: value },
-      });
-      expect(es.statusCode).toBe(400);
+    // Channel secrets and urls, on create.
+    for (const value of values) {
+      const hook = { url: "https://hooks.example.com/in", secret: value };
+      refused(await post(app, "/api/v1/alert-channels", { kind: "webhook", label: "hook", config: hook }), CHANNEL_REFUSED);
+      const es = { url: "https://es.example.com", password: value };
+      refused(await post(app, "/api/v1/alert-channels", { kind: "elasticsearch", label: "es", config: es }), CHANNEL_REFUSED);
     }
+    for (const url of [`https://hooks.example.com/${token}\n`, `https://hooks.example.com/${token}\0`]) {
+      refused(await post(app, "/api/v1/alert-channels", { kind: "webhook", label: "hook", config: { url } }), CHANNEL_REFUSED);
+    }
+    // The mask is not a secret: it could not be told from "keep what is stored".
+    const MASK_REFUSED = `a channel secret cannot be the mask ${MASK}`;
+    const maskCreate = await post(app, "/api/v1/alert-channels", {
+      kind: "webhook",
+      label: "hook",
+      config: { url: "https://hooks.example.com/in", secret: MASK },
+    });
+    expect(maskCreate.statusCode).toBe(400);
+    expect((maskCreate.json() as { message: string }).message).toBe(MASK_REFUSED);
     expect(db.select().from(alertChannels).all()).toEqual([]);
+
+    // On update: a new bad value is refused and the stored one kept.
     const ok = await post(app, "/api/v1/alert-channels", {
       kind: "email",
       label: "mail",
@@ -594,15 +656,30 @@ describe("sealed signing keys, certificates and channel secrets", () => {
     });
     const id = (ok.json() as { id: string }).id;
     const storedBefore = channelConfig(db, id)["smtp_pass"];
-    for (const value of bad) {
+    for (const value of values) {
       const res = await app.inject({
         method: "PATCH",
         url: `/api/v1/alert-channels/${id}`,
         payload: { config: { smtp_host: "smtp.example.com", smtp_pass: value, from: "f0@example.com", to: "soc@example.com" } },
       });
-      expect(res.statusCode).toBe(400);
+      refused(res, CHANNEL_REFUSED);
     }
     expect(channelConfig(db, id)["smtp_pass"]).toBe(storedBefore);
+
+    // The mask with nothing stored behind it is a new value, and refused; with a value stored, it keeps it.
+    const bare = (
+      (await post(app, "/api/v1/alert-channels", { kind: "webhook", label: "bare", config: { url: "https://hooks.example.com/in" } })).json() as {
+        id: string;
+      }
+    ).id;
+    const maskUpdate = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/alert-channels/${bare}`,
+      payload: { config: { url: "https://hooks.example.com/in", secret: MASK } },
+    });
+    expect(maskUpdate.statusCode).toBe(400);
+    expect((maskUpdate.json() as { message: string }).message).toBe(MASK_REFUSED);
+    expect(channelConfig(db, bare)).not.toHaveProperty("secret");
   });
 
   it("works in plaintext mode exactly as before", async () => {
@@ -616,6 +693,7 @@ describe("sealed signing keys, certificates and channel secrets", () => {
     expect(cert.passphrase).toBe(s.P);
     expect(cert.pfx.startsWith(SEALED_PREFIX)).toBe(false);
     expect(channelConfig(db, s.channels.webhook)["secret"]).toBe(s.S1);
+    expect(channelConfig(db, s.channels.webhook)["url"]).toBe(s.webhookUrl);
     expect(channelConfig(db, s.channels.email)["smtp_pass"]).toBe(s.S2);
     expect(channelConfig(db, s.channels.es)["password"]).toBe(s.S3);
 
@@ -629,13 +707,13 @@ describe("sealed signing keys, certificates and channel secrets", () => {
     }[];
     expect(list.find((c) => c.id === s.channels.webhook)?.config["secret"]).toBe(MASK);
 
-    expect(sealAllPlaintext(db, sealer, SEALED_COLUMNS, new Date())).toEqual({});
+    expect(await sealAllPlaintext(db, sealer, SEALED_COLUMNS, new Date())).toEqual({});
     expect(sealedAuditRows(db)).toEqual([]);
   });
 });
 
 describe("sealAllPlaintext records what was sealed", () => {
-  it("writes the counts so far when a later column throws", () => {
+  it("writes the counts so far when a later column throws", async () => {
     const db = createDb(":memory:");
     dbs.push(db);
     migrate(db);
@@ -647,12 +725,12 @@ describe("sealAllPlaintext records what was sealed", () => {
     const keyColumn = SEALED_COLUMNS.find((c) => c.name === "release_keys.private_key")!;
     const throwing: SealedColumn = {
       name: "throwing",
-      sealPlaintext() {
+      sealBatch() {
         throw new Error("boom");
       },
     };
 
-    expect(() => sealAllPlaintext(db, sealer, [keyColumn, throwing], new Date())).toThrow("boom");
+    await expect(sealAllPlaintext(db, sealer, [keyColumn, throwing], new Date())).rejects.toThrow("boom");
     // The first column's sealing committed, and is recorded.
     const stored = keyRow(db, "rkey_a").privateKey;
     expect(stored.startsWith(SEALED_PREFIX)).toBe(true);
@@ -661,5 +739,122 @@ describe("sealAllPlaintext records what was sealed", () => {
     expect(rows).toHaveLength(1);
     expect(rows[0]?.outcome).toBe("error");
     expect(rows[0]?.detail).toEqual({ "release_keys.private_key": 1 });
+  });
+});
+
+/** Close a started server and its database connection (the last one, so SQLite checkpoints). */
+async function stop(built: Built): Promise<void> {
+  const i = servers.indexOf(built.app);
+  if (i >= 0) servers.splice(i, 1);
+  await built.app.close();
+  (built.db as unknown as { $client: { close(): void } }).$client.close();
+}
+
+/** Which of `needles` (by label) occur in the database file or any of its sibling files. */
+function foundOnDisk(needles: Record<string, string>): string[] {
+  const files = readdirSync(dir).filter((n) => n.startsWith("api.db"));
+  const found = new Set<string>();
+  for (const name of files) {
+    const bytes = readFileSync(join(dir, name)).toString("latin1");
+    for (const [label, needle] of Object.entries(needles)) if (bytes.includes(needle)) found.add(`${label} in ${name}`);
+  }
+  return [...found].sort();
+}
+
+describe("after an upgrade", () => {
+  it("the database and its sibling files hold none of the old plaintext", async () => {
+    const plain = await start();
+    const s = await createSecrets(plain.app);
+    const oldKey = keyRow(plain.db, s.keyId).privateKey;
+    const oldPfx = certRow(plain.db, s.certId).pfx;
+    expect(oldKey.startsWith(SEALED_PREFIX)).toBe(false);
+    await stop(plain);
+
+    const keyed = await withKey();
+    expect(keyRow(keyed.db, s.keyId).privateKey.startsWith(SEALED_PREFIX)).toBe(true);
+    const needles = {
+      passphrase: s.P,
+      "channel secret": s.S1,
+      "private key": oldKey,
+      "pfx head": oldPfx.slice(0, 64),
+      "webhook url": s.webhookUrl,
+    };
+    // While the server runs, and once it has stopped.
+    expect(foundOnDisk(needles)).toEqual([]);
+    await stop(keyed);
+    expect(foundOnDisk(needles)).toEqual([]);
+  });
+});
+
+describe("the start-up pass is bounded", () => {
+  it("seals more than one batch, one transaction per batch, and a second pass does nothing", async () => {
+    const db = createDb(":memory:");
+    dbs.push(db);
+    migrate(db);
+    const real = initSealing(db, { F0_MASTER_KEY: masterKey() }, new Date());
+    const calls = { seal: 0, open: 0 };
+    const sealer: Sealer = {
+      mode: real.mode,
+      seal: (p, aad) => ((calls.seal += 1), real.seal(p, aad)),
+      open: (v, aad) => ((calls.open += 1), real.open(v, aad)),
+    };
+    const at = new Date().toISOString();
+    const KEYS = 1203;
+    const CHANNELS = 501;
+    db.transaction((tx) => {
+      for (let i = 0; i < KEYS; i++) {
+        const id = `rkey_${String(i).padStart(5, "0")}`;
+        tx.insert(releaseKeys).values({ id, label: id, publicKey: "x", privateKey: randomBytes(48).toString("base64"), createdAt: at }).run();
+      }
+      for (let i = 0; i < CHANNELS; i++) {
+        const id = `chan_${String(i).padStart(5, "0")}`;
+        tx.insert(alertChannels)
+          .values({ id, kind: "webhook", label: id, config: { url: `https://hooks.example.com/${id}`, secret: secret("hook") }, enabled: true, failureCount: 0, createdAt: at })
+          .run();
+      }
+    });
+
+    // Seals made inside each transaction, and whether the event loop ran between transactions.
+    const perTransaction: number[] = [];
+    let ticks = 0;
+    let tickedBetween = false;
+    const transaction = db.transaction.bind(db);
+    (db as { transaction: unknown }).transaction = (fn: Parameters<Db["transaction"]>[0]) => {
+      if (perTransaction.length > 0 && ticks > 0) tickedBetween = true;
+      const before = calls.seal;
+      const result = transaction(fn);
+      perTransaction.push(calls.seal - before);
+      return result;
+    };
+    const ticker = setInterval(() => (ticks += 1), 0);
+    let counts: Record<string, number>;
+    try {
+      counts = await sealAllPlaintext(db, sealer, SEALED_COLUMNS, new Date(), () => {});
+    } finally {
+      clearInterval(ticker);
+    }
+
+    expect(counts["release_keys.private_key"]).toBe(KEYS);
+    expect(counts["alert_channels.config"]).toBe(CHANNELS);
+    // Keys: 500, 500, 203; no certificates; channels (url and secret each): 500 rows, then 1.
+    expect(perTransaction).toEqual([500, 500, 203, 0, 0, 1000, 2]);
+    expect(tickedBetween).toBe(true);
+    for (const k of db.select().from(releaseKeys).all()) expect(k.privateKey.startsWith(SEALED_PREFIX)).toBe(true);
+    for (const c of db.select().from(alertChannels).all()) {
+      const config = c.config as Record<string, string>;
+      expect(config["secret"]?.startsWith(SEALED_PREFIX)).toBe(true);
+      expect(config["url"]?.startsWith(SEALED_PREFIX)).toBe(true);
+    }
+    expect(sealedAuditRows(db)).toHaveLength(1);
+
+    // A second start: nothing sealed, nothing opened, nothing recorded.
+    calls.seal = 0;
+    calls.open = 0;
+    perTransaction.length = 0;
+    const again = await sealAllPlaintext(db, sealer, SEALED_COLUMNS, new Date(), () => {});
+    expect(Object.values(again).every((n) => n === 0)).toBe(true);
+    expect(calls).toEqual({ seal: 0, open: 0 });
+    expect(perTransaction.every((n) => n === 0)).toBe(true);
+    expect(sealedAuditRows(db)).toHaveLength(1);
   });
 });

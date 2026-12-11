@@ -2,17 +2,18 @@
  * Copyright 2026 The f0_hpot Authors
  * SPDX-License-Identifier: Apache-2.0
  */
-import { eq } from "drizzle-orm";
+import { setImmediate as yieldToEventLoop } from "node:timers/promises";
+import { and, asc, eq, gt, sql, type SQL } from "drizzle-orm";
 import type { DbOrTx } from "./alerts/outbox.js";
 import { recordAudit, SYSTEM_ACTOR } from "./audit.js";
 import type { Db } from "./db/index.js";
-import { alertChannels, codeSigningCerts, releaseKeys } from "./db/schema.js";
+import { alertChannels } from "./db/schema.js";
 import { aadFor, SealError, SEALED_PREFIX, type Sealer } from "./sealing.js";
 
 /**
  * The stored columns that hold secrets (spec §4.4, "What is sealed"), and
  * start-up rule 2: with a master key, every value in them that is still
- * plaintext is sealed.
+ * plaintext is sealed, in bounded batches.
  */
 
 /** Where a stored value lives; never the value itself. */
@@ -22,16 +23,36 @@ export interface SealedValueRef {
   rowId: string;
 }
 
+/** The most rows one batch reads (and so seals) in one transaction. */
+export const SEAL_BATCH_ROWS = 500;
+
+export interface SealBatchResult {
+  /** Rows this batch read: at most the batch's `limit`. Fewer ends the column's pass. */
+  read: number;
+  /** Rows this batch changed. */
+  sealed: number;
+  /** The id of the last row read; the next batch reads after it. */
+  lastId: string | null;
+}
+
 export interface SealedColumn {
   /** The key this column's count has in sealAllPlaintext's result and audit row. */
   name: string;
   /**
-   * Seal this column's plaintext values through `tx`; returns the rows
-   * changed. A value that already carries SEALED_PREFIX is never sealed
-   * again: one that opens is left alone, one that does not is passed to
-   * `unreadable` and left as it is.
+   * One batch, run inside the transaction `tx`: read at most `limit` rows,
+   * in id order after `after`, that hold a value still to be sealed (chosen
+   * in SQL, so sealed rows are never read), and seal them. A value already
+   * carrying SEALED_PREFIX is never sealed again; one that is read and does
+   * not open is passed to `unreadable` (required: build entries with
+   * textColumn or alongside channelConfigColumn, which report) and left as
+   * it is.
    */
-  sealPlaintext(tx: DbOrTx, sealer: Sealer, unreadable: (ref: SealedValueRef) => void): number;
+  sealBatch(
+    tx: DbOrTx,
+    sealer: Sealer,
+    batch: { after: string | null; limit: number },
+    unreadable: (ref: SealedValueRef) => void,
+  ): SealBatchResult;
 }
 
 /**
@@ -42,49 +63,86 @@ export const SECRET_UNAVAILABLE = "stored secret could not be opened";
 
 /**
  * A secret an operator sends must not look sealed (it would be stored as
- * if it were) and must hold no line break (signing tools read the
- * passphrase file's first line).
+ * if it were), and must hold no line break or NUL and no leading
+ * byte-order mark: signing tools read the passphrase file's first line,
+ * stop at a NUL, and osslsigncode strips a leading BOM, so such a value
+ * would be silently shortened or altered.
  */
 export function isStorableSecret(value: string): boolean {
-  return !value.startsWith("f0enc:") && !/[\r\n]/.test(value);
+  return !value.startsWith("f0enc:") && !value.startsWith("﻿") && !/[\r\n\0]/.test(value);
 }
 
-// ---------------------------------------------------------------------------
-// Alert-channel configs: only the secret fields are sealed, one by one.
+/** SQL: whether `value` is a string still to be sealed (non-empty, without SEALED_PREFIX; case-sensitive). */
+const stillPlaintext = (value: SQL) =>
+  sql`(${value} <> '' AND substr(${value}, 1, ${SEALED_PREFIX.length}) <> ${SEALED_PREFIX})`;
 
+// ---------------------------------------------------------------------------
+// Alert-channel configs: only some fields are sealed, one by one.
+
+/** Sealed at rest, and masked in every response. */
 export const CHANNEL_SECRET_FIELDS = ["secret", "smtp_pass", "password"] as const;
+/** Sealed at rest (an incoming-webhook or credential-bearing URL is a bearer secret), but shown, opened. */
+export const CHANNEL_SHOWN_SEALED_FIELDS = ["url"] as const;
+/** Every field of a channel config that is sealed at rest. */
+export const CHANNEL_SEALED_FIELDS = [...CHANNEL_SECRET_FIELDS, ...CHANNEL_SHOWN_SEALED_FIELDS] as const;
 
 const channelAad = (channelId: string, field: string) => aadFor("alert_channels", `config.${field}`, channelId);
 
-/** `config` with `fn` applied to each secret field that is a non-empty string. */
-function mapSecretFields(
+/** `config` with `fn` applied to each sealed field that is a non-empty string. */
+function mapSealedFields(
   config: Record<string, unknown>,
   fn: (value: string, field: string) => string,
 ): Record<string, unknown> {
   const out: Record<string, unknown> = { ...config };
-  for (const field of CHANNEL_SECRET_FIELDS) {
+  for (const field of CHANNEL_SEALED_FIELDS) {
     const value = out[field];
     if (typeof value === "string" && value !== "") out[field] = fn(value, field);
   }
   return out;
 }
 
-/** A copy of `config` with each non-empty secret field sealed for channel `channelId`. */
+/** A copy of `config` with each non-empty sealed field (secrets and url) sealed for channel `channelId`. */
 export function sealChannelConfig(
   sealer: Sealer,
   channelId: string,
   config: Record<string, unknown>,
 ): Record<string, unknown> {
-  return mapSecretFields(config, (value, field) => sealer.seal(value, channelAad(channelId, field)));
+  return mapSealedFields(config, (value, field) => sealer.seal(value, channelAad(channelId, field)));
 }
 
-/** A copy of `config` with each secret field opened. Throws SealError when one does not open. */
+/** A copy of `config` with each sealed field opened. Throws SealError when one does not open. */
 export function openChannelConfig(
   sealer: Sealer,
   channelId: string,
   config: Record<string, unknown>,
 ): Record<string, unknown> {
-  return mapSecretFields(config, (value, field) => sealer.open(value, channelAad(channelId, field)));
+  return mapSealedFields(config, (value, field) => sealer.open(value, channelAad(channelId, field)));
+}
+
+/**
+ * `config` with each sealed field opened where it opens; a field that does
+ * not is set to null and named in `unreadable`. For readers that must not
+ * fail a whole list over one row.
+ */
+export function openChannelConfigLeniently(
+  sealer: Sealer,
+  channelId: string,
+  config: Record<string, unknown>,
+): { config: Record<string, unknown>; unreadable: SealError[] } {
+  const unreadable: SealError[] = [];
+  const out: Record<string, unknown> = { ...config };
+  for (const field of CHANNEL_SEALED_FIELDS) {
+    const value = out[field];
+    if (typeof value !== "string" || value === "") continue;
+    try {
+      out[field] = sealer.open(value, channelAad(channelId, field));
+    } catch (err) {
+      if (!(err instanceof SealError)) throw err;
+      out[field] = null;
+      unreadable.push(err);
+    }
+  }
+  return { config: out, unreadable };
 }
 
 // ---------------------------------------------------------------------------
@@ -101,41 +159,76 @@ function opens(sealer: Sealer, stored: string, aad: string): boolean {
   }
 }
 
-/** A text column sealed whole, with additional data `<table>.<column>:<row id>`. */
-function textColumn(spec: {
-  table: string;
-  column: string;
-  rows: (tx: DbOrTx) => { id: string; value: string }[];
-  write: (tx: DbOrTx, id: string, value: string) => void;
-}): SealedColumn {
+/**
+ * The entry for a TEXT column sealed whole, with additional data
+ * `<table>.<column>:<row id>`. `table`, `column` and `idColumn` are SQL
+ * names fixed in code. Each batch reads, through the primary key, only rows
+ * whose value is a non-empty string without SEALED_PREFIX, so it reads no
+ * sealed value and has none to report as unreadable. Reuse this for any
+ * column sealed whole; do not write a SealedColumn by hand.
+ */
+export function textColumn(table: string, column: string, idColumn = "id"): SealedColumn {
+  const t = sql.identifier(table);
+  const c = sql.identifier(column);
+  const id = sql.identifier(idColumn);
   return {
-    name: `${spec.table}.${spec.column}`,
-    sealPlaintext(tx, sealer, unreadable) {
+    name: `${table}.${column}`,
+    sealBatch(tx, sealer, { after, limit }) {
+      const rows = tx.all<{ id: string; value: string }>(sql`
+        SELECT ${id} AS id, ${c} AS value FROM ${t}
+        WHERE (${after} IS NULL OR ${id} > ${after}) AND ${stillPlaintext(sql`${c}`)}
+        ORDER BY ${id} LIMIT ${limit}`);
       let sealed = 0;
-      for (const { id, value } of spec.rows(tx)) {
-        const aad = aadFor(spec.table, spec.column, id);
-        if (value.startsWith(SEALED_PREFIX)) {
-          if (!opens(sealer, value, aad)) unreadable({ table: spec.table, column: spec.column, rowId: id });
-          continue;
-        }
-        spec.write(tx, id, sealer.seal(value, aad));
+      for (const row of rows) {
+        const value = sealer.seal(row.value, aadFor(table, column, row.id));
+        // Plaintext mode seals nothing; counting it would claim progress.
+        if (!value.startsWith(SEALED_PREFIX)) continue;
+        tx.run(sql`UPDATE ${t} SET ${c} = ${value} WHERE ${id} = ${row.id}`);
         sealed += 1;
       }
-      return sealed;
+      return { read: rows.length, sealed, lastId: rows.at(-1)?.id ?? null };
     },
   };
 }
 
-const channelConfigColumn: SealedColumn = {
+/** SQL: whether channel config field `field` is a string still to be sealed. */
+function channelFieldPlaintext(field: string): SQL {
+  const path = `$.${field}`;
+  return sql`(json_type(${alertChannels.config}, ${path}) = 'text' AND ${stillPlaintext(
+    sql`json_extract(${alertChannels.config}, ${path})`,
+  )})`;
+}
+
+/**
+ * `alert_channels.config`: each sealed field (CHANNEL_SEALED_FIELDS) is
+ * sealed through sealChannelConfig. Each batch reads only rows with at
+ * least one field still in plaintext; in those rows a field that is already
+ * sealed is checked, and reported when it does not open.
+ */
+export const channelConfigColumn: SealedColumn = {
   name: "alert_channels.config",
-  sealPlaintext(tx, sealer, unreadable) {
+  sealBatch(tx, sealer, { after, limit }, unreadable) {
+    const rows = tx
+      .select({ id: alertChannels.id, config: alertChannels.config })
+      .from(alertChannels)
+      .where(
+        and(
+          after === null ? undefined : gt(alertChannels.id, after),
+          sql`CASE WHEN json_valid(${alertChannels.config}) THEN (${sql.join(
+            CHANNEL_SEALED_FIELDS.map(channelFieldPlaintext),
+            sql` OR `,
+          )}) ELSE 0 END`,
+        ),
+      )
+      .orderBy(asc(alertChannels.id))
+      .limit(limit)
+      .all();
     let sealed = 0;
-    const rows = tx.select({ id: alertChannels.id, config: alertChannels.config }).from(alertChannels).all();
     for (const { id, config } of rows) {
       if (config === null || typeof config !== "object" || Array.isArray(config)) continue;
       const stored = config as Record<string, unknown>;
       const plaintext: Record<string, unknown> = {};
-      for (const field of CHANNEL_SECRET_FIELDS) {
+      for (const field of CHANNEL_SEALED_FIELDS) {
         const value = stored[field];
         if (typeof value !== "string" || value === "") continue;
         if (!value.startsWith(SEALED_PREFIX)) plaintext[field] = value;
@@ -143,38 +236,23 @@ const channelConfigColumn: SealedColumn = {
           unreadable({ table: "alert_channels", column: `config.${field}`, rowId: id });
         }
       }
-      if (Object.keys(plaintext).length === 0) continue;
       // Only the plaintext fields go through the sealer; sealed ones stay as stored.
-      const next = { ...stored, ...sealChannelConfig(sealer, id, plaintext) };
-      tx.update(alertChannels).set({ config: next }).where(eq(alertChannels.id, id)).run();
+      const fresh = sealChannelConfig(sealer, id, plaintext);
+      const values = Object.values(fresh);
+      // Plaintext mode seals nothing; counting it would claim progress.
+      if (values.length === 0 || !values.every((v) => typeof v === "string" && v.startsWith(SEALED_PREFIX))) continue;
+      tx.update(alertChannels).set({ config: { ...stored, ...fresh } }).where(eq(alertChannels.id, id)).run();
       sealed += 1;
     }
-    return sealed;
+    return { read: rows.length, sealed, lastId: rows.at(-1)?.id ?? null };
   },
 };
 
-/** Every sealed column. Task 7 adds the vault's. */
+/** Every sealed column. Task 7 adds the vault's (with textColumn). */
 export const SEALED_COLUMNS: SealedColumn[] = [
-  textColumn({
-    table: "release_keys",
-    column: "private_key",
-    rows: (tx) => tx.select({ id: releaseKeys.id, value: releaseKeys.privateKey }).from(releaseKeys).all(),
-    write: (tx, id, value) => tx.update(releaseKeys).set({ privateKey: value }).where(eq(releaseKeys.id, id)).run(),
-  }),
-  textColumn({
-    table: "code_signing_certs",
-    column: "pfx",
-    rows: (tx) => tx.select({ id: codeSigningCerts.id, value: codeSigningCerts.pfx }).from(codeSigningCerts).all(),
-    write: (tx, id, value) => tx.update(codeSigningCerts).set({ pfx: value }).where(eq(codeSigningCerts.id, id)).run(),
-  }),
-  textColumn({
-    table: "code_signing_certs",
-    column: "passphrase",
-    rows: (tx) =>
-      tx.select({ id: codeSigningCerts.id, value: codeSigningCerts.passphrase }).from(codeSigningCerts).all(),
-    write: (tx, id, value) =>
-      tx.update(codeSigningCerts).set({ passphrase: value }).where(eq(codeSigningCerts.id, id)).run(),
-  }),
+  textColumn("release_keys", "private_key"),
+  textColumn("code_signing_certs", "pfx"),
+  textColumn("code_signing_certs", "passphrase"),
   channelConfigColumn,
 ];
 
@@ -182,41 +260,57 @@ export const SEALED_COLUMNS: SealedColumn[] = [
 // Start-up rule 2
 
 /**
- * Seal what is still plaintext in each column, one transaction per column.
- * Does nothing in plaintext mode. Idempotent: a second run seals nothing
- * and writes no row.
+ * Seal what is still plaintext in each column, in batches of at most
+ * SEAL_BATCH_ROWS rows, one transaction per batch, yielding to the event
+ * loop between batches. A column's pass ends at the first batch that reads
+ * fewer rows than the limit (batches read in id order after the previous
+ * batch's last row, so each batch makes progress and the pass ends even if
+ * a row keeps failing to seal). Does nothing in plaintext mode. Idempotent:
+ * a second run reads no sealed value, seals nothing and writes no row.
  *
- * When any value was sealed, writes one `system.secrets_sealed` audit row
- * whose detail is the counts of the columns committed so far, also when a
- * later column throws (outcome `error`, and the error is rethrown), so what
- * was sealed is always recorded.
+ * When any value was sealed:
+ * - one `system.secrets_sealed` audit row records the counts of the batches
+ *   committed, also when a later batch or column throws (outcome `error`,
+ *   and the error is rethrown);
+ * - a truncating WAL checkpoint follows, so (with secure_delete on) the old
+ *   plaintext is in neither the database file nor its WAL.
  *
- * A stored value that carries the sealed prefix but does not open is left
- * as it is and reported through `warn`, one line per column naming the
- * table, column, count and row ids, never a value.
+ * A stored value read alongside that carries the sealed prefix but does
+ * not open is left as it is and reported through `warn`, one line per
+ * column naming the table, column, count and row ids, never a value.
  */
-export function sealAllPlaintext(
+export async function sealAllPlaintext(
   db: Db,
   sealer: Sealer,
   columns: SealedColumn[],
   now: Date,
   warn: (message: string) => void = (message) => console.warn(message),
-): Record<string, number> {
+): Promise<Record<string, number>> {
   if (sealer.mode === "plaintext") return {};
   const counts: Record<string, number> = {};
+  const anySealed = () => Object.values(counts).some((n) => n > 0);
   const record = (outcome: "ok" | "error") => {
-    if (!Object.values(counts).some((n) => n > 0)) return;
+    if (!anySealed()) return;
     recordAudit(db, { actor: SYSTEM_ACTOR, action: "system.secrets_sealed", outcome, detail: { ...counts } }, now);
   };
   try {
     for (const column of columns) {
       const unreadable = new Map<string, string[]>();
-      counts[column.name] = db.transaction((tx) =>
-        column.sealPlaintext(tx, sealer, ({ table, column: col, rowId }) => {
-          const where = `${table}.${col}`;
-          unreadable.set(where, [...(unreadable.get(where) ?? []), rowId]);
-        }),
-      );
+      const report = ({ table, column: col, rowId }: SealedValueRef) => {
+        const where = `${table}.${col}`;
+        unreadable.set(where, [...(unreadable.get(where) ?? []), rowId]);
+      };
+      let after: string | null = null;
+      for (;;) {
+        const batch: SealBatchResult = db.transaction((tx) =>
+          column.sealBatch(tx, sealer, { after, limit: SEAL_BATCH_ROWS }, report),
+        );
+        counts[column.name] = (counts[column.name] ?? 0) + batch.sealed;
+        if (batch.read < SEAL_BATCH_ROWS || batch.lastId === null) break;
+        if (after !== null && batch.lastId <= after) break; // no progress: never loop on the same rows
+        after = batch.lastId;
+        await yieldToEventLoop();
+      }
       for (const [where, ids] of unreadable) {
         warn(`${where}: ${ids.length} sealed value(s) do not open and are left as they are (rows: ${ids.join(", ")}).`);
       }
@@ -230,5 +324,11 @@ export function sealAllPlaintext(
     throw err;
   }
   record("ok");
+  if (anySealed()) {
+    const [result] = db.all<{ busy: number }>(sql`PRAGMA wal_checkpoint(TRUNCATE)`);
+    if (result && result.busy !== 0) {
+      warn("The WAL could not be checkpointed after sealing; old plaintext may remain in it until the next checkpoint.");
+    }
+  }
   return counts;
 }

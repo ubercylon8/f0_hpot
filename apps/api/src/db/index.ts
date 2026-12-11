@@ -11,6 +11,10 @@ export function createDb(path: string): Db {
   const sqlite = new Database(path);
   sqlite.pragma("journal_mode = WAL");
   sqlite.pragma("foreign_keys = ON");
+  // Overwrite deleted and replaced content with zeros, so a value replaced by
+  // its sealed form (or deleted) leaves no copy in free space, freed overflow
+  // pages or the WAL (see sealAllPlaintext's checkpoint).
+  sqlite.pragma("secure_delete = ON");
   return drizzle(sqlite, { schema });
 }
 

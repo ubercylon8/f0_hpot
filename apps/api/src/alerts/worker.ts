@@ -268,6 +268,8 @@ export class DeliveryWorker {
       config = openChannelConfig(this.opts.sealer, channel.id, channel.config as Record<string, unknown>);
     } catch (err) {
       if (!(err instanceof SealError)) throw err;
+      // The SealError names table, column and row id, never a value.
+      console.warn(`alert delivery to ${channel.id} failed: ${err.message}`);
       // This channel's attempt fails; the other channels in the tick go on.
       // Not blocking: the endpoint is not down, and a retry will not help either.
       this.recordFailure(channel, delivery, SECRET_UNAVAILABLE, false);

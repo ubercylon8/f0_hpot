@@ -62,9 +62,13 @@ export function buildServer(
     // Name the proxy alone (never a network): see spec §4.2.
     trustProxy: parseTrustedProxies(process.env.F0_TRUSTED_PROXIES),
   });
-  // Rule 2: seal what is still plaintext; a sealed value that does not open
-  // is logged (table, column, row id) and left as it is.
-  sealAllPlaintext(db, sealer, SEALED_COLUMNS, new Date(now()), (message) => app.log.warn(message));
+  // Rule 2: seal what is still plaintext, before the server listens (ready()
+  // runs onReady hooks first; a throw fails the start). Batches of
+  // SEAL_BATCH_ROWS rows yield to the event loop in between. A sealed value
+  // read alongside that does not open is logged (table, column, row id).
+  app.addHook("onReady", async () => {
+    await sealAllPlaintext(db, sealer, SEALED_COLUMNS, new Date(now()), (message) => app.log.warn(message));
+  });
   // Every route declares its access in `config` (route-access.ts); this
   // records them as they register, so it must precede every route.
   const routes = collectRoutes(app);

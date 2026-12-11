@@ -13,7 +13,7 @@ import type { FastifyInstance } from "fastify";
 import { StartupError } from "./auth.js";
 import { createDb, migrate, type Db } from "./db/index.js";
 import { aadFor, initSealing, loadMasterKeys, SealError, SEALED_PREFIX, type Sealer } from "./sealing.js";
-import { sealAllPlaintext, type SealedColumn } from "./sealed-columns.js";
+import { sealAllPlaintext, textColumn, type SealedColumn } from "./sealed-columns.js";
 import { buildServer } from "./server.js";
 import { bearer, makeKey } from "./test-helpers.js";
 
@@ -465,22 +465,8 @@ describe("start-up rules", () => {
 describe("sealAllPlaintext (rule 2)", () => {
   const TABLE = "fixture_secrets";
 
-  function fixtureColumn(): SealedColumn {
-    return {
-      name: "fixture",
-      sealPlaintext(tx, sealer) {
-        const rows = tx.all<{ id: string; value: string }>(
-          sql`SELECT id, value FROM fixture_secrets WHERE value NOT LIKE ${`${SEALED_PREFIX}%`}`,
-        );
-        for (const r of rows) {
-          tx.run(
-            sql`UPDATE fixture_secrets SET value = ${sealer.seal(r.value, aadFor(TABLE, "value", r.id))} WHERE id = ${r.id}`,
-          );
-        }
-        return rows.length;
-      },
-    };
-  }
+  const fixtureColumn = (): SealedColumn => textColumn(TABLE, "value");
+  const FIXTURE = `${TABLE}.value`;
 
   function seedFixture(db: Db): void {
     clientOf(db).exec(`CREATE TABLE ${TABLE} (id TEXT PRIMARY KEY, value TEXT NOT NULL)`);
@@ -494,41 +480,41 @@ describe("sealAllPlaintext (rule 2)", () => {
       detail: string;
     }[]).map((r) => JSON.parse(r.detail) as unknown);
 
-  it("seals what is plaintext, once", () => {
+  it("seals what is plaintext, once", async () => {
     const { db, sealer } = memorySealer({ F0_MASTER_KEY: key() });
     seedFixture(db);
-    expect(sealAllPlaintext(db, sealer, [fixtureColumn()], NOW)).toEqual({ fixture: 2 });
+    expect(await sealAllPlaintext(db, sealer, [fixtureColumn()], NOW)).toEqual({ [FIXTURE]: 2 });
     const after = values(db);
     for (const r of after) expect(r.value.startsWith(SEALED_PREFIX)).toBe(true);
     expect(after.map((r) => sealer.open(r.value, aadFor(TABLE, "value", r.id)))).toEqual(["one", "two"]);
-    expect(sealedRows(db)).toEqual([{ fixture: 2 }]);
+    expect(sealedRows(db)).toEqual([{ [FIXTURE]: 2 }]);
 
-    expect(sealAllPlaintext(db, sealer, [fixtureColumn()], NOW)).toEqual({ fixture: 0 });
+    expect(await sealAllPlaintext(db, sealer, [fixtureColumn()], NOW)).toEqual({ [FIXTURE]: 0 });
     expect(values(db)).toEqual(after);
     expect(sealedRows(db)).toHaveLength(1);
   });
 
-  it("does nothing in plaintext mode", () => {
+  it("does nothing in plaintext mode", async () => {
     const { db, sealer } = memorySealer({});
     expect(sealer.mode).toBe("plaintext");
     seedFixture(db);
     const before = values(db);
-    expect(sealAllPlaintext(db, sealer, [fixtureColumn()], NOW)).toEqual({});
+    expect(await sealAllPlaintext(db, sealer, [fixtureColumn()], NOW)).toEqual({});
     expect(values(db)).toEqual(before);
     expect(sealedRows(db)).toEqual([]);
   });
 
-  it("rolls back a column whose sealing fails", () => {
+  it("rolls back a column whose sealing fails", async () => {
     const { db, sealer } = memorySealer({ F0_MASTER_KEY: key() });
     seedFixture(db);
     const failing: SealedColumn = {
       name: "failing",
-      sealPlaintext(tx) {
+      sealBatch(tx) {
         tx.run(sql`UPDATE fixture_secrets SET value = 'clobbered'`);
         throw new Error("boom");
       },
     };
-    expect(() => sealAllPlaintext(db, sealer, [failing], NOW)).toThrow("boom");
+    await expect(sealAllPlaintext(db, sealer, [failing], NOW)).rejects.toThrow("boom");
     expect(values(db).map((r) => r.value)).toEqual(["one", "two"]);
   });
 });

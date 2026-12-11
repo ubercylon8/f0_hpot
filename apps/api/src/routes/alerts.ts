@@ -6,7 +6,14 @@ import { alertChannels, alertDeliveries, pipelineState } from "../db/schema.js";
 import { announcedFailureKey, channelStateKeys } from "../alerts/health.js";
 import { newId } from "../ids.js";
 import type { AlertPipeline } from "../alerts/pipeline.js";
-import { CHANNEL_SECRET_FIELDS, isStorableSecret, sealChannelConfig } from "../sealed-columns.js";
+import {
+  CHANNEL_SEALED_FIELDS,
+  CHANNEL_SECRET_FIELDS,
+  isStorableSecret,
+  openChannelConfigLeniently,
+  sealChannelConfig,
+  SECRET_UNAVAILABLE,
+} from "../sealed-columns.js";
 import type { Sealer } from "../sealing.js";
 import { channelHealth } from "./pipeline.js";
 import { alertChannelFilterSchema, alertChannelKindSchema } from "@f0/deception-shared";
@@ -51,20 +58,28 @@ const SECRET_KEY_RE = /pass|secret|token|key/i;
 /** Sentinel returned in place of a stored secret; never a real value. */
 export const SECRET_MASK = "•••";
 
-const REFUSED_SECRET = "a channel secret must not start with f0enc: or contain a line break";
-
-/** Whether every secret field of `config` outside `kept` may be stored. */
-function secretsStorable(config: Record<string, unknown>, kept: ReadonlySet<string> = new Set()): boolean {
-  return CHANNEL_SECRET_FIELDS.every((field) => {
-    const value = config[field];
-    return kept.has(field) || typeof value !== "string" || isStorableSecret(value);
-  });
-}
+const REFUSED_SECRET =
+  "a channel secret or url must not start with f0enc:, contain a line break or NUL, or start with a byte-order mark";
+const REFUSED_MASK = `a channel secret cannot be the mask ${SECRET_MASK}`;
 
 /**
- * Secrets are write-only, and a sealed field is masked like any other: this
- * never opens one, so a field that does not open cannot fail the list.
+ * Why `config` cannot be stored, or null. Fields in `kept` are the stored
+ * values being kept, not new ones, and are not checked. A new sealed field
+ * (secret or url) must pass isStorableSecret, and a new secret must not be
+ * the mask (it could not be told apart from "keep what is stored"). The
+ * message never holds the value.
  */
+function refusal(config: Record<string, unknown>, kept: ReadonlySet<string> = new Set()): string | null {
+  for (const field of CHANNEL_SEALED_FIELDS) {
+    const value = config[field];
+    if (kept.has(field) || typeof value !== "string") continue;
+    if (!isStorableSecret(value)) return REFUSED_SECRET;
+    if ((CHANNEL_SECRET_FIELDS as readonly string[]).includes(field) && value === SECRET_MASK) return REFUSED_MASK;
+  }
+  return null;
+}
+
+/** Secrets are write-only and shown as the mask; a sealed url is shown (the caller opens it). */
 function maskSecrets(config: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(
     Object.entries(config).map(([k, v]) => [
@@ -81,8 +96,18 @@ export function registerAlertRoutes(
   sealer: Sealer,
   now: () => number = Date.now,
 ): void {
-  app.get("/api/v1/alert-channels", { config: { permission: "read" } }, async () => {
-    // Secrets are write-only: the console never needs them back.
+  app.get("/api/v1/alert-channels", { config: { permission: "read" } }, async (request) => {
+    // Secrets are write-only: the console never needs them back. Sealed
+    // fields are opened one by one; one that does not open degrades its own
+    // row (null in place of the value, storedSecretError set), never the list.
+    const shown = (id: string, config: Record<string, unknown>) => {
+      const opened = openChannelConfigLeniently(sealer, id, config);
+      for (const err of opened.unreadable) request.log.warn(err.message);
+      return {
+        config: maskSecrets(opened.config),
+        ...(opened.unreadable.length > 0 ? { storedSecretError: SECRET_UNAVAILABLE } : {}),
+      };
+    };
     return db
       .select({
         id: alertChannels.id,
@@ -107,7 +132,7 @@ export function registerAlertRoutes(
         health: channelHealth(db, { id: c.id, failingSince, lastSuccessAt, lastError }),
         label: c.label ?? c.kind,
         filter: c.filter ?? null,
-        config: maskSecrets(c.config as Record<string, unknown>),
+        ...shown(c.id, c.config as Record<string, unknown>),
       }));
   });
 
@@ -130,8 +155,10 @@ export function registerAlertRoutes(
     if (!configResult.success) {
       return reply.badRequest(configResult.error.issues.map((i) => i.message).join("; "));
     }
+    // Checked on what was sent: the schema may normalise a value (it trims a url).
+    const refused = refusal(parsed.data.config);
+    if (refused) return reply.badRequest(refused);
     const config = configResult.data as Record<string, unknown>;
-    if (!secretsStorable(config)) return reply.badRequest(REFUSED_SECRET);
     const id = newId("chan");
     db.insert(alertChannels)
       .values({
@@ -232,14 +259,16 @@ export function registerAlertRoutes(
           kept.add(k);
         }
       }
-      // A masked or blank secret with nothing stored behind it is not a
-      // value — drop it rather than persisting the mask.
+      // A blank secret with nothing stored behind it is not a value — drop
+      // it. The mask with nothing stored behind it is left in, and refused
+      // below as a new value.
       for (const [k, v] of Object.entries(incoming)) {
-        if (SECRET_KEY_RE.test(k) && keptFromStore(k, v) && stored[k] === undefined) {
+        if (SECRET_KEY_RE.test(k) && keptFromStore(k, v) && v !== SECRET_MASK && stored[k] === undefined) {
           delete merged[k];
         }
       }
-      if (!secretsStorable(merged, kept)) return reply.badRequest(REFUSED_SECRET);
+      const refused = refusal(merged, kept);
+      if (refused) return reply.badRequest(refused);
       const schema = channelConfigSchemas[existing.kind];
       if (!schema) return reply.badRequest(`unsupported kind: ${existing.kind}`);
       const result = schema.safeParse(merged);
