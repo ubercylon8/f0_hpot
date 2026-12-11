@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { tokenStatusSchema, tokenTypeSchema } from "./token.js";
+import { TOKEN_ID_MAX_LENGTH, tokenStatusSchema, tokenTypeSchema } from "./token.js";
 
 export const triggerEventSchema = z.object({
   kind: z.enum(["http", "dns", "smtp"]),
@@ -111,7 +111,7 @@ export const incidentSchema = z.object({
 export type Incident = z.infer<typeof incidentSchema>;
 
 export const incidentCreateInputSchema = z.object({
-  tokenId: z.string().min(1),
+  tokenId: z.string().min(1).max(TOKEN_ID_MAX_LENGTH),
   severity: incidentSeveritySchema.default("medium"),
   event: triggerEventSchema,
 });

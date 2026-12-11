@@ -8,6 +8,7 @@ import {
   incidentSeveritySchema,
   eventIdSchema,
   reportedEventSchema,
+  TOKEN_ID_MAX_LENGTH,
   type IncidentSeverity,
 } from "@f0/deception-shared";
 import { getTokenType } from "@f0/deception-tokens-core";
@@ -25,7 +26,7 @@ import {
 } from "../db/schema.js";
 import { newId, newTokenId } from "../ids.js";
 import type { AlertPipeline } from "../alerts/pipeline.js";
-import { actorOf, AuditThrottle, recordAudit } from "../audit.js";
+import { actorOf, RefusalAudit, recordAudit } from "../audit.js";
 import { resolveEventTime } from "../ingest/event-time.js";
 import { extractSourceIp, type GeoLookup } from "../geoip.js";
 import type { Sealer } from "../sealing.js";
@@ -660,9 +661,9 @@ export function registerTokenRoutes(
     return rows.map((row) => ({ ...row, event: redactStored(row.event) }));
   });
 
-  // A refused agent report writes one audit row per agent and token a minute;
-  // the refusal itself is answered every time.
-  const reportRefusals = new AuditThrottle(60_000);
+  // Which refused agent reports get an audit row (RefusalAudit): one a
+  // minute per agent and token id, five a minute per agent, the rest counted.
+  const reportRefusals = new RefusalAudit();
   app.post(
     "/api/v1/incidents",
     {
@@ -677,7 +678,8 @@ export function registerTokenRoutes(
       // key's (tokens:write) hand-made ones.
       const parsed = z
         .object({
-          tokenId: z.string().min(1),
+          // Longer is no token id: 400 for every caller, before any lookup.
+          tokenId: z.string().min(1).max(TOKEN_ID_MAX_LENGTH),
           severity: incidentSeveritySchema.default("medium"),
           eventId: eventIdSchema.optional(),
           // The fields senders read are checked for every event: a gateway
@@ -705,16 +707,19 @@ export function registerTokenRoutes(
           : db.select().from(tokens).where(eq(tokens.id, parsed.data.tokenId)).get();
       if (agentId !== null && !token) {
         const at = now();
-        if (reportRefusals.admit(`${agentId}\n${parsed.data.tokenId}`, at)) {
+        // Fixed-size keys: the agent id is ours, the token id at most
+        // TOKEN_ID_MAX_LENGTH characters.
+        const audit = reportRefusals.admit(agentId, `${agentId}\n${parsed.data.tokenId}`, at);
+        if (audit.write) {
           recordAudit(
             db,
             {
               actor: actorOf(principal),
               action: "agent.report_refused",
               outcome: "denied",
-              // The id is the sender's: anything past a token id's length is not one.
-              target: { type: "token", id: parsed.data.tokenId.slice(0, 64) },
+              target: { type: "token", id: parsed.data.tokenId },
               sourceIp: request.ip,
+              ...(audit.suppressed > 0 ? { detail: { suppressed: audit.suppressed } } : {}),
             },
             new Date(at),
           );
@@ -732,10 +737,19 @@ export function registerTokenRoutes(
         // The gateway forwards candidate events; the token's own type rules
         // are authoritative for whether this event is really a hit.
         const def = getTokenType(token.type as Parameters<typeof getTokenType>[0]);
-        const match = def?.matchTrigger(
-          parsed.data.event as never,
-          token.id,
-        );
+        let match: ReturnType<NonNullable<typeof def>["matchTrigger"]> | undefined;
+        try {
+          match = def?.matchTrigger(parsed.data.event as never, token.id);
+        } catch (err) {
+          // A rule that throws on this event has not matched it: answering
+          // 5xx would make the gateway retry the same event. The log names
+          // the rule and the error's class, never the event.
+          request.log.warn(
+            { tokenType: token.type, errorClass: err instanceof Error ? err.constructor.name : typeof err },
+            "token trigger rule failed on an event; treated as no match",
+          );
+          match = undefined;
+        }
         if (!def || !match?.matched) {
           return reply.notFound("event does not match this token's triggers");
         }

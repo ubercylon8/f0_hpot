@@ -27,6 +27,12 @@ export type TokenType = z.infer<typeof tokenTypeSchema>;
 export const tokenStatusSchema = z.enum(["active", "paused", "revoked"]);
 export type TokenStatus = z.infer<typeof tokenStatusSchema>;
 
+/**
+ * The longest token id `POST /api/v1/incidents` takes (longer is 400). Ids
+ * are 12 characters of 23456789abcdefghjkmnpqrstuvwxyz, so nothing real is cut.
+ */
+export const TOKEN_ID_MAX_LENGTH = 64;
+
 export const tokenArtifactSchema = z.object({
   kind: z.enum(["url", "hostname", "file_download"]),
   label: z.string(),

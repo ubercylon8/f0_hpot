@@ -103,29 +103,91 @@ export function recordAudit(db: DbOrTx, e: AuditEvent, now: Date): void {
     .run();
 }
 
+/** The window of the refusal-audit rules below. */
+export const REFUSAL_AUDIT_INTERVAL_MS = 60_000;
+/** Refusal rows written a minute per agent (reports) or per source address (enrollments). */
+export const REFUSAL_AUDIT_ROWS_PER_MINUTE = 5;
+/** The most entries each of RefusalAudit's three stores holds; when one is full its oldest entry goes. */
+export const REFUSAL_AUDIT_MAX_KEYS = 4_096;
+
+/** What RefusalAudit decides for one refusal. */
+export type RefusalAuditDecision =
+  | { write: false }
+  /** `suppressed`: the group's refusals since its last written row that got none. */
+  | { write: true; suppressed: number };
+
 /**
- * Admits each key at most once per interval, so a refusal a caller can
- * repeat at will writes one audit row per interval, not one per request.
- * In memory: a restart may admit a key once more. Entries older than the
- * interval are dropped once more than `pruneAt` are held.
+ * Which refusals a caller can repeat at will get an audit row. A refusal is
+ * written at most once a minute per pair (an agent and a token id, or an
+ * address and a hostname) and at most REFUSAL_AUDIT_ROWS_PER_MINUTE times a
+ * minute per group (the agent, or the address). Every refusal that gets no
+ * row is counted, and the group's next row carries the count; a group that
+ * goes quiet keeps its count until its next refusal, whenever that is (no
+ * timer writes it). The refusal itself is always answered.
+ *
+ * In memory, per server: a restart may write a pair or a group once more.
+ * Callers build keys from fixed-size parts. Each store holds at most
+ * REFUSAL_AUDIT_MAX_KEYS entries (the oldest goes first, losing its state);
+ * the pair and window stores are kept in time order and drop expired
+ * entries on every call, so they are empty after a quiet minute.
  */
-export class AuditThrottle {
-  private readonly last = new Map<string, number>();
+export class RefusalAudit {
+  /** pair → when its last row was written. */
+  private readonly pairs = new Map<string, number>();
+  /** group → its current minute: when it began, rows written in it. */
+  private readonly windows = new Map<string, { start: number; written: number }>();
+  /** group → refusals since its last row that got none. */
+  private readonly unwritten = new Map<string, number>();
 
   constructor(
-    private readonly intervalMs: number,
-    private readonly pruneAt = 1024,
+    private readonly intervalMs = REFUSAL_AUDIT_INTERVAL_MS,
+    private readonly rowsPerWindow = REFUSAL_AUDIT_ROWS_PER_MINUTE,
+    private readonly maxKeys = REFUSAL_AUDIT_MAX_KEYS,
   ) {}
 
-  admit(key: string, now: number): boolean {
-    const last = this.last.get(key);
-    if (last !== undefined && now - last < this.intervalMs) return false;
-    this.last.set(key, now);
-    if (this.last.size > this.pruneAt) {
-      for (const [k, at] of this.last) if (now - at >= this.intervalMs) this.last.delete(k);
+  admit(group: string, pair: string, now: number): RefusalAuditDecision {
+    dropExpired(this.pairs, (at) => now - at >= this.intervalMs);
+    dropExpired(this.windows, (w) => now - w.start >= this.intervalMs);
+
+    const lastWritten = this.pairs.get(pair);
+    let window = this.windows.get(group);
+    if (window === undefined || now - window.start >= this.intervalMs) {
+      window = { start: now, written: 0 };
+      putNewest(this.windows, group, window, this.maxKeys);
     }
-    return true;
+    if ((lastWritten !== undefined && now - lastWritten < this.intervalMs) || window.written >= this.rowsPerWindow) {
+      putNewest(this.unwritten, group, (this.unwritten.get(group) ?? 0) + 1, this.maxKeys);
+      return { write: false };
+    }
+    window.written += 1;
+    putNewest(this.pairs, pair, now, this.maxKeys);
+    const suppressed = this.unwritten.get(group) ?? 0;
+    this.unwritten.delete(group);
+    return { write: true, suppressed };
   }
+
+  /** How many entries each store holds (tests). */
+  sizes(): { pairs: number; windows: number; unwritten: number } {
+    return { pairs: this.pairs.size, windows: this.windows.size, unwritten: this.unwritten.size };
+  }
+}
+
+/** Delete from the oldest end while `expired` holds (the map is in time order). */
+function dropExpired<V>(map: Map<string, V>, expired: (value: V) => boolean): void {
+  for (const [key, value] of map) {
+    if (!expired(value)) return;
+    map.delete(key);
+  }
+}
+
+/** Set `key` as the newest entry, first evicting the oldest when the map is full. */
+function putNewest<V>(map: Map<string, V>, key: string, value: V, max: number): void {
+  map.delete(key);
+  if (map.size >= max) {
+    const oldest = map.keys().next();
+    if (!oldest.done) map.delete(oldest.value);
+  }
+  map.set(key, value);
 }
 
 /** Principals that act from the console: a key, the admin token, or open mode's anonymous. */

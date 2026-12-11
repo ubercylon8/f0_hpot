@@ -1,5 +1,5 @@
-import { randomBytes } from "node:crypto";
-import { and, asc, desc, eq, gt, sql } from "drizzle-orm";
+import { createHash, randomBytes } from "node:crypto";
+import { and, asc, desc, eq, gt } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { getTokenType } from "@f0/deception-tokens-core";
@@ -8,7 +8,7 @@ import { agentDeployments, agents, agentSensors, agentTokens, tokens, tokenFiles
 import { newId, newTokenId } from "../ids.js";
 import { hashAgentKey, verifyAgentKey } from "../auth.js";
 import { findEnrollmentCredential, recordEnrollmentUse } from "../enrollment.js";
-import { AuditThrottle, recordAudit } from "../audit.js";
+import { RefusalAudit, recordAudit } from "../audit.js";
 import type { DbOrTx } from "../alerts/outbox.js";
 import { agentStatus, pollIntervalSeconds } from "../agent-status.js";
 import { generateContextFor } from "./tokens.js";
@@ -34,15 +34,49 @@ function hostnameEnrolledMessage(hostname: string): string {
   );
 }
 
+/** Surrounding ASCII spaces, which an enrollment hostname may carry and comparison ignores. */
+function trimAsciiSpaces(value: string): string {
+  return value.replace(/^ +| +$/g, "");
+}
+
+/**
+ * Whitespace or control characters inside a hostname (once its surrounding
+ * ASCII spaces are trimmed): no host is named so, and such a name could pass
+ * for another in the console. C0/C1 controls, every Unicode space and line
+ * separator, and the zero-width characters.
+ */
+const HOSTNAME_FORBIDDEN = /[\s\p{Cc}\p{Zs}\p{Zl}\p{Zp}\u180E\u200B-\u200D\u2060\uFEFF]/u;
+
+/**
+ * The form two enrollment hostnames are compared in: surrounding ASCII
+ * spaces trimmed, lowercased (Windows and DNS names are case-insensitive),
+ * one trailing dot dropped (`host-a.` is the fully qualified `host-a`).
+ * The refusal throttle keys on the same form.
+ */
+export function hostnameKey(hostname: string): string {
+  const name = trimAsciiSpaces(hostname).toLowerCase();
+  return name.endsWith(".") ? name.slice(0, -1) : name;
+}
+
+const enrollHostnameSchema = z
+  .string()
+  .min(1)
+  .max(255)
+  .refine((h) => !HOSTNAME_FORBIDDEN.test(trimAsciiSpaces(h)), {
+    message: "hostname must not contain whitespace or control characters",
+  })
+  .refine((h) => hostnameKey(h).length > 0, { message: "hostname must name a host" });
+
 type EnrollOutcome =
   | { kind: "created"; agentId: string }
   | { kind: "reenrolled"; agentId: string }
   | { kind: "refused"; agentId: string };
 
 export function registerAgentRoutes(app: FastifyInstance, db: Db, now: () => number = Date.now): void {
-  // A refused enrollment writes one audit row per address and hostname a
-  // minute (the route's own limit is 10 a minute per address).
-  const enrollRefusals = new AuditThrottle(60_000);
+  // Which refused enrollments get an audit row (RefusalAudit): one a minute
+  // per address and hostname, five a minute per address, the rest counted
+  // (on top of the route's own limit of 10 requests a minute per address).
+  const enrollRefusals = new RefusalAudit();
   app.post(
     "/api/v1/agent/enroll",
     // Open: the enrollment token travels in the body and is checked below.
@@ -51,7 +85,7 @@ export function registerAgentRoutes(app: FastifyInstance, db: Db, now: () => num
     const parsed = z
       .object({
         enrollment_token: z.string().min(1),
-        hostname: z.string().min(1).max(255),
+        hostname: enrollHostnameSchema,
         platform: z.string().min(1).max(64),
         version: z.string().max(32).default("0.0.0"),
       })
@@ -68,20 +102,23 @@ export function registerAgentRoutes(app: FastifyInstance, db: Db, now: () => num
     const actor = { kind: "anonymous" as const, id: credential.id, label: credential.label, role: null };
     const atIso = new Date(at).toISOString();
     const hostname = parsed.data.hostname;
+    const key = hostnameKey(hostname);
     const rawKey = `fdk_${randomBytes(30).toString("base64url")}`;
 
-    // A hostname already enrolled (compared as Windows and DNS compare names:
-    // case and surrounding spaces aside) keeps its agent and key unless an
-    // operator opened its re-enrollment window. One transaction: the window
-    // is closed by the update that replaces the key, and that update counts
-    // only while the window is still open, so it admits one enrollment.
+    // A hostname already enrolled (compared in hostnameKey's form) keeps
+    // its agent and key unless an operator opened its re-enrollment window.
+    // One transaction: the window is closed by the update that replaces the
+    // key, and that update counts only while the window is still open, so it
+    // admits one enrollment. The comparison runs here, not in SQL, so that it
+    // and the throttle key are one function (the fleet is read once per
+    // enrollment, which the route limits to 10 a minute per address).
     const outcome = db.transaction((tx): EnrollOutcome => {
       const enrolled = tx
-        .select({ id: agents.id, reenrollUntil: agents.reenrollUntil })
+        .select({ id: agents.id, hostname: agents.hostname, reenrollUntil: agents.reenrollUntil })
         .from(agents)
-        .where(sql`lower(trim(${agents.hostname})) = lower(trim(${hostname}))`)
         .orderBy(asc(agents.createdAt), asc(agents.id))
-        .all();
+        .all()
+        .filter((a) => hostnameKey(a.hostname) === key);
       let result: EnrollOutcome;
       const first = enrolled[0];
       if (first !== undefined) {
@@ -127,7 +164,10 @@ export function registerAgentRoutes(app: FastifyInstance, db: Db, now: () => num
     });
 
     if (outcome.kind === "refused") {
-      if (enrollRefusals.admit(`${request.ip}\n${hostname.trim().toLowerCase()}`, at)) {
+      // Fixed-size keys: the address, and a digest of the hostname's key.
+      const digest = createHash("sha256").update(key).digest("base64url");
+      const audit = enrollRefusals.admit(request.ip, `${request.ip}\n${digest}`, at);
+      if (audit.write) {
         recordAudit(
           db,
           {
@@ -136,6 +176,7 @@ export function registerAgentRoutes(app: FastifyInstance, db: Db, now: () => num
             outcome: "denied",
             target: { type: "agent", id: outcome.agentId },
             sourceIp: request.ip,
+            ...(audit.suppressed > 0 ? { detail: { suppressed: audit.suppressed } } : {}),
           },
           new Date(at),
         );

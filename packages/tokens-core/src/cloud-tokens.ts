@@ -4,7 +4,7 @@ import crypto from "node:crypto";
 const emptyAzConfig = z.object({});
 import { randomBytes } from "node:crypto";
 import type { TriggerEvent } from "@f0/deception-shared";
-import { eventMentionsToken } from "./network-tokens.js";
+import { eventMentionsToken, httpOf } from "./network-tokens.js";
 import type { TokenTypeDefinition, MatchResult } from "./types.js";
 
 /**
@@ -75,7 +75,7 @@ az ad sp create-for-rbac --name "f0-decoy-${ctx.tokenId}" \\
     ];
   },
   matchTrigger(event, tokenId): MatchResult {
-    const http = event.kind === "http" ? event.http : undefined;
+    const http = httpOf(event);
     if (!http || !eventMentionsToken(event, tokenId)) return { matched: false };
     if (!http.path.startsWith(`/${tokenId}/azure`)) return { matched: false };
     return { matched: true, severity: "high" };
@@ -138,7 +138,7 @@ ${credentialsFile}
     ];
   },
   matchTrigger(event, tokenId): MatchResult {
-    const http = event.kind === "http" ? event.http : undefined;
+    const http = httpOf(event);
     if (!http || !eventMentionsToken(event, tokenId)) return { matched: false };
     if (!http.path.startsWith(`/${tokenId}/aws`)) return { matched: false };
     return { matched: true, severity: "high" };

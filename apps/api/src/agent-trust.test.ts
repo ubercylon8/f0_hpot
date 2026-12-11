@@ -2,10 +2,12 @@
  * Copyright 2026 The f0_hpot Authors
  * SPDX-License-Identifier: Apache-2.0
  */
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { desc } from "drizzle-orm";
 import type { FastifyInstance, LightMyRequestResponse } from "fastify";
 import type Database from "better-sqlite3";
+import { getTokenType } from "@f0/deception-tokens-core";
+import { REFUSAL_AUDIT_MAX_KEYS, RefusalAudit } from "./audit.js";
 import { createDb, migrate, type Db } from "./db/index.js";
 import { auditLog } from "./db/schema.js";
 import { buildServer } from "./server.js";
@@ -24,6 +26,7 @@ const HOUR = 3_600_000;
 const open: FastifyInstance[] = [];
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   while (open.length > 0) await open.pop()?.close();
   for (const v of ENV) {
     if (saved[v] === undefined) delete process.env[v];
@@ -41,6 +44,15 @@ async function setup() {
   const clock = { t: Date.now() };
   const built = buildServer({ dbPath: ":memory:", now: () => clock.t });
   open.push(built.app);
+  // Every request logger's warn calls, for the tests that check what is logged.
+  const warnings: unknown[][] = [];
+  built.app.addHook("onRequest", async (req) => {
+    const warn = req.log.warn.bind(req.log);
+    req.log.warn = ((...args: unknown[]) => {
+      warnings.push(args);
+      return (warn as (...a: unknown[]) => void)(...args);
+    }) as typeof req.log.warn;
+  });
   await built.app.ready();
   const { app, db } = built;
   const admin = bearer(ADMIN);
@@ -64,10 +76,11 @@ async function setup() {
     (client(db).prepare(`SELECT count(*) AS n FROM ${table}`).get() as { n: number }).n;
   /** audit_log, newest first. */
   const auditRows = () => db.select().from(auditLog).orderBy(desc(auditLog.id)).all();
-  const enroll = (hostname: string, enrollmentToken: string = ENROLL) =>
+  const enroll = (hostname: string, enrollmentToken: string = ENROLL, remoteAddress = "127.0.0.1") =>
     app.inject({
       method: "POST",
       url: "/api/v1/agent/enroll",
+      remoteAddress,
       payload: { enrollment_token: enrollmentToken, hostname, platform: "linux/amd64" },
     });
   const heartbeat = (agentId: string, agentKey: string) =>
@@ -90,7 +103,7 @@ async function setup() {
       severity: string;
       agent_id: string | null;
     }[];
-  return { app, db, clock, admin, inject, post, get, count, auditRows, enroll, heartbeat, mkToken, agent, incidentRows };
+  return { app, db, clock, admin, warnings, inject, post, get, count, auditRows, enroll, heartbeat, mkToken, agent, incidentRows };
 }
 
 /** A gateway-style event that the web_bug token's own rule matches. */
@@ -212,11 +225,55 @@ describe("agent reports are bound to assigned tokens", () => {
       expect((await a.report({ tokenId: "unknowntoken", event: agentEvent("unknowntoken") })).statusCode).toBe(422);
     }
     expect(refused()).toHaveLength(1);
+    expect(refused()[0]?.detail).toBeNull();
+    // The next row says how many refusals got none since the last one.
     expect((await a.report({ tokenId: "othertoken", event: agentEvent("othertoken") })).statusCode).toBe(422);
     expect(refused()).toHaveLength(2);
+    expect(refused()[0]).toMatchObject({ targetId: "othertoken", detail: { suppressed: 4 } });
     s.clock.t += 60_000;
     expect((await a.report({ tokenId: "unknowntoken", event: agentEvent("unknowntoken") })).statusCode).toBe(422);
     expect(refused()).toHaveLength(3);
+    expect(refused()[0]?.detail).toBeNull();
+  });
+
+  it("writes at most five refusal rows a minute per agent, then the count of the rest", async () => {
+    const s = await setup();
+    const a = await s.agent("host-a");
+    const b = await s.agent("host-b");
+    const refusedBy = (agentId: string) =>
+      s.auditRows().filter((r) => r.action === "agent.report_refused" && r.actorId === agentId);
+    // 599 rotating ids: the route admits 600 reports a minute per agent
+    // (real time), and the 600th is sent in the next minute of the clock.
+    for (let i = 0; i < 599; i++) {
+      const tokenId = `rot${i}`;
+      expect((await a.report({ tokenId, event: agentEvent(tokenId) })).statusCode).toBe(422);
+    }
+    expect(refusedBy(a.agentId)).toHaveLength(5);
+    // Another agent has its own ceiling.
+    expect((await b.report({ tokenId: "rot0", event: agentEvent("rot0") })).statusCode).toBe(422);
+    expect(refusedBy(b.agentId)).toHaveLength(1);
+    expect(refusedBy(b.agentId)[0]?.detail).toBeNull();
+    s.clock.t += 60_000;
+    expect((await a.report({ tokenId: "next", event: agentEvent("next") })).statusCode).toBe(422);
+    expect(refusedBy(a.agentId)).toHaveLength(6);
+    expect(refusedBy(a.agentId)[0]).toMatchObject({ targetId: "next", detail: { suppressed: 594 } });
+  });
+
+  it("a token id over 64 characters is 400 for every caller and is not audited", async () => {
+    const s = await setup();
+    const a = await s.agent("host-a");
+    const operator = makeKey(s.db, "operator");
+    const long = "k".repeat(65);
+    const audit = s.count("audit_log");
+    const body = { tokenId: long, severity: "high", event: agentEvent(long) };
+    expect((await a.report(body)).statusCode).toBe(400);
+    for (const headers of [bearer(operator.key), bearer(INTERNAL)]) {
+      expect((await s.post("/api/v1/incidents", body, headers)).statusCode).toBe(400);
+    }
+    expect(s.count("audit_log")).toBe(audit);
+    // 64 is still an id the agent may be refused for.
+    const max = "k".repeat(64);
+    expect((await a.report({ tokenId: max, event: agentEvent(max) })).statusCode).toBe(422);
   });
 
   it("a token stays bound after its sensor is removed", async () => {
@@ -269,6 +326,42 @@ describe("agent reports are bound to assigned tokens", () => {
     const rows = s.incidentRows();
     expect(rows).toHaveLength(2);
     expect(rows.every((r) => r.severity === "medium" && r.agent_id === null)).toBe(true);
+  });
+
+  it("an event a token rule cannot read is 404 for the gateway and a console key", async () => {
+    const s = await setup();
+    const operator = makeKey(s.db, "operator");
+    for (const type of ["dns", "windows_folder", "email", "web_bug"]) {
+      const tokenId = await s.mkToken(type);
+      for (const event of [{ kind: "dns", dns: {} }, { kind: "http", http: {} }, { kind: "smtp", smtp: {} }]) {
+        for (const headers of [bearer(INTERNAL), bearer(operator.key)]) {
+          // No tokenHint: the rule has to read the part's fields (a hint alone matches a dns token).
+          const res = await s.post("/api/v1/incidents", { tokenId, event }, headers);
+          expect(res.statusCode, `${type} ${event.kind}`).toBe(404);
+        }
+      }
+    }
+    expect(s.count("incidents")).toBe(0);
+  });
+
+  it("a rule that throws is a non-match: 404, logged with the type and error class only", async () => {
+    const s = await setup();
+    const tokenId = await s.mkToken("web_bug");
+    const rule = getTokenType("web_bug");
+    if (!rule) throw new Error("web_bug is not registered");
+    vi.spyOn(rule, "matchTrigger").mockImplementation(() => {
+      throw new RangeError("rule failed");
+    });
+    const marker = "ua-marker-not-to-be-logged";
+    const event = { ...pixelEvent(tokenId), http: { ...(pixelEvent(tokenId)["http"] as object), userAgent: marker } };
+    const res = await s.post("/api/v1/incidents", { tokenId, event }, bearer(INTERNAL));
+    expect(res.statusCode).toBe(404);
+    expect(s.count("incidents")).toBe(0);
+    const logged = s.warnings.filter((w) => String(w[1]).includes("token trigger rule failed"));
+    expect(logged).toEqual([
+      [{ tokenType: "web_bug", errorClass: "RangeError" }, "token trigger rule failed on an event; treated as no match"],
+    ]);
+    expect(JSON.stringify(s.warnings)).not.toContain(marker);
   });
 
   it("an agent's report needs no detail.sensor and keeps its own severity", async () => {
@@ -351,6 +444,16 @@ describe("the upgrade fill", () => {
     const db = createDb(":memory:");
     migrate(db);
     const c = client(db);
+    // The schema before this change: the migration's additions are additive,
+    // so taking them away leaves exactly what an older database has.
+    c.exec("DROP TABLE agent_tokens");
+    c.exec("ALTER TABLE incidents DROP COLUMN agent_id");
+    c.exec("ALTER TABLE agents DROP COLUMN reenroll_until");
+    const columns = (table: string) => (c.pragma(`table_info(${table})`) as { name: string }[]).map((x) => x.name);
+    const tables = () => (c.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]).map((x) => x.name);
+    expect(tables()).not.toContain("agent_tokens");
+    expect(columns("incidents")).not.toContain("agent_id");
+    expect(columns("agents")).not.toContain("reenroll_until");
     const at = "2026-12-01T00:00:00.000Z";
     c.prepare("INSERT INTO agents (id, agent_key_hash, hostname, created_at) VALUES (?, 'h', ?, ?)").run("agt_a", "host-a", at);
     c.prepare("INSERT INTO agents (id, agent_key_hash, hostname, created_at) VALUES (?, 'h', ?, ?)").run("agt_b", "host-b", at);
@@ -358,15 +461,21 @@ describe("the upgrade fill", () => {
     sensor.run("sns_1", "agt_a", JSON.stringify({ token_id: "tokensensora" }), at);
     sensor.run("sns_2", "agt_a", JSON.stringify({ token_id: 42 }), at);
     sensor.run("sns_3", "agt_b", "{}", at);
+    sensor.run("sns_4", "agt_b", "not json {", at);
+    c.prepare("INSERT INTO tokens (id, type, created_at) VALUES ('tokensensora', 'honeypot', ?)").run(at);
+    c.prepare("INSERT INTO incidents (id, token_id, event, seen_at) VALUES ('inc_old', 'tokensensora', '{}', ?)").run(at);
     const deployment = c.prepare(
       "INSERT INTO agent_deployments (id, agent_id, token_id, kind, target_dir, filename, created_at) VALUES (?, ?, ?, 'shortcut', '/tmp', 'x.url', ?)",
     );
     deployment.run("dep_1", "agt_b", "tokendeployb", at);
     deployment.run("dep_2", "agt_b", "tokendeployb", at);
     deployment.run("dep_3", "agt_gone", "tokenorphan", at);
-    c.exec("DELETE FROM agent_tokens");
 
     migrate(db);
+    expect(columns("incidents")).toContain("agent_id");
+    expect(columns("agents")).toContain("reenroll_until");
+    expect(c.prepare("SELECT agent_id FROM incidents").all()).toEqual([{ agent_id: null }]);
+    expect(c.prepare("SELECT reenroll_until FROM agents").all()).toEqual([{ reenroll_until: null }, { reenroll_until: null }]);
     const rows = () =>
       c.prepare("SELECT agent_id, token_id, assigned_at FROM agent_tokens ORDER BY agent_id, token_id").all();
     expect(rows()).toEqual([
@@ -440,6 +549,49 @@ describe("enrollment cannot take over a host", () => {
     s.clock.t += 60_000;
     expect((await s.enroll("host-a")).statusCode).toBe(409);
     expect(refused()).toHaveLength(2);
+  });
+
+  it("writes at most five refusal rows a minute per address, then the count of the rest", async () => {
+    const s = await setup();
+    // Enrolled from one address; refused from another (each is limited to 10 a minute).
+    for (let i = 0; i < 7; i++) expect((await s.enroll(`host-${i}`, ENROLL, "192.0.2.1")).statusCode).toBe(201);
+    const refused = () => s.auditRows().filter((r) => r.action === "agent.enroll_refused");
+    for (let i = 0; i < 7; i++) expect((await s.enroll(`host-${i}`, ENROLL, "192.0.2.2")).statusCode).toBe(409);
+    expect(refused()).toHaveLength(5);
+    expect(refused().every((r) => r.sourceIp === "192.0.2.2" && r.detail === null)).toBe(true);
+    s.clock.t += 60_000;
+    expect((await s.enroll("host-0", ENROLL, "192.0.2.2")).statusCode).toBe(409);
+    expect(refused()).toHaveLength(6);
+    expect(refused()[0]?.detail).toEqual({ suppressed: 2 });
+  });
+
+  it("a hostname with whitespace or control characters inside is 400", async () => {
+    const s = await setup();
+    const bad = ["host\ta", "host a", "host\u00a0a", "host-a\n", "\nhost-a", "host\u200ba", "host\u2003a", "host\u0085a", "host\u0000a", "host\u2028a", "\t", ".", " . "];
+    // One address per attempt: the route admits 10 a minute per address.
+    for (const [i, name] of bad.entries()) {
+      const res = await s.enroll(name, ENROLL, `198.51.100.${i + 1}`);
+      expect(res.statusCode, JSON.stringify(name)).toBe(400);
+    }
+    expect(s.count("agents")).toBe(0);
+    // Left alone: surrounding ASCII spaces, underscores, non-ASCII letters.
+    for (const name of [" host-b ", "host_c", "hôte-d"]) {
+      expect((await s.enroll(name)).statusCode, name).toBe(201);
+    }
+  });
+
+  it("one trailing dot is ignored when comparing hostnames", async () => {
+    const s = await setup();
+    expect((await s.enroll("host-a")).statusCode).toBe(201);
+    const res = await s.enroll("Host-A.");
+    expect(res.statusCode).toBe(409);
+    expect(res.json<{ message: string }>().message).toContain("An agent named Host-A. is already enrolled.");
+    expect((await s.enroll("host-a..")).statusCode).toBe(201);
+    // Both spellings are one hostname to the refusal throttle.
+    const refused = () => s.auditRows().filter((r) => r.action === "agent.enroll_refused");
+    expect(refused()).toHaveLength(1);
+    expect((await s.enroll(" HOST-A ")).statusCode).toBe(409);
+    expect(refused()).toHaveLength(1);
   });
 
   it("after the window is opened, re-enrollment succeeds once", async () => {
@@ -530,5 +682,37 @@ describe("enrollment cannot take over a host", () => {
       outcome: "ok",
     });
     expect((await s.post("/api/v1/agents/agt_unknown/reenroll", {}, bearer(operator.key))).statusCode).toBe(404);
+  });
+});
+
+describe("the refusal audit limiter", () => {
+  it("keeps every store at or under its cap and empties after a quiet minute", () => {
+    const audit = new RefusalAudit(60_000, 5, 100);
+    for (let i = 0; i < 2_000; i++) audit.admit(`agent-${i}`, `agent-${i}\n${i}`, 1_000 + i);
+    const full = audit.sizes();
+    expect(full.pairs).toBeLessThanOrEqual(100);
+    expect(full.windows).toBeLessThanOrEqual(100);
+    expect(full.unwritten).toBeLessThanOrEqual(100);
+    audit.admit("late", "late\nx", 1_000 + 2_000 + 60_000);
+    expect(audit.sizes()).toMatchObject({ pairs: 1, windows: 1 });
+
+    const shared = new RefusalAudit();
+    for (let i = 0; i < 2_000; i++) shared.admit(`g${i % 7}`, `g${i % 7}\n${i}`, 5_000);
+    expect(shared.sizes().pairs).toBeLessThanOrEqual(REFUSAL_AUDIT_MAX_KEYS);
+    expect(shared.sizes().pairs).toBe(35);
+    shared.admit("g0", "g0\nlast", 5_000 + 60_000);
+    expect(shared.sizes()).toEqual({ pairs: 1, windows: 1, unwritten: 6 });
+  });
+
+  it("600 refusals with rotating ids in a minute write five, and the next row counts the rest", () => {
+    const audit = new RefusalAudit();
+    const written = [];
+    for (let i = 0; i < 600; i++) {
+      const d = audit.admit("agt_a", `agt_a\n${i}`, 10_000 + i);
+      if (d.write) written.push(d);
+    }
+    expect(written).toEqual(Array.from({ length: 5 }, () => ({ write: true, suppressed: 0 })));
+    expect(audit.admit("agt_b", "agt_b\n0", 10_600)).toEqual({ write: true, suppressed: 0 });
+    expect(audit.admit("agt_a", "agt_a\nnext", 10_000 + 60_000)).toEqual({ write: true, suppressed: 595 });
   });
 });
