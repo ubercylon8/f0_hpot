@@ -11,6 +11,7 @@ import {
   type Permission,
   type Role,
 } from "@f0/deception-shared";
+import { recordAudit } from "./audit.js";
 import { findAgentByKey, hashApiKey, isOpenMode, type AuthContext } from "./auth.js";
 import type { Db } from "./db/index.js";
 import { apiKeys, pipelineState } from "./db/schema.js";
@@ -82,22 +83,67 @@ const keyColumns = {
 };
 type KeyRow = { id: string; label: string; role: string; expiresAt: string | null };
 
+const EXPIRED_USE_INTERVAL_MS = 3_600_000;
+const EXPIRED_USE_PRUNE_AT = 1024;
+/** Per database: key id → when its last key.expired_use row was written. */
+const expiredUseNoted = new WeakMap<Db, Map<string, number>>();
+
+/**
+ * Write a key.expired_use row for a use of an expired key, at most once an
+ * hour per key (in memory: a restart may write one more).
+ */
+function noteExpiredUse(
+  db: Db,
+  key: { id: string; label: string; role: Role; expiresAt: string | null },
+  now: number,
+  sourceIp: string | null,
+): void {
+  let noted = expiredUseNoted.get(db);
+  if (!noted) {
+    noted = new Map();
+    expiredUseNoted.set(db, noted);
+  }
+  const last = noted.get(key.id);
+  if (last !== undefined && now - last < EXPIRED_USE_INTERVAL_MS) return;
+  recordAudit(
+    db,
+    {
+      actor: { kind: "key", id: key.id, label: key.label, role: key.role },
+      action: "key.expired_use",
+      outcome: "denied",
+      target: { type: "key", id: key.id },
+      sourceIp,
+      detail: { expiresAt: key.expiresAt },
+    },
+    new Date(now),
+  );
+  noted.set(key.id, now);
+  if (noted.size > EXPIRED_USE_PRUNE_AT) {
+    for (const [id, at] of noted) if (now - at >= EXPIRED_USE_INTERVAL_MS) noted.delete(id);
+  }
+}
+
 /**
  * The key a row describes, if it may act now: its role is known and its
  * expiry, when it has one, is still ahead. An expiry that does not parse
- * counts as passed. Records the use (last_used_at).
+ * counts as passed; a use of an expired key is audited (noteExpiredUse).
+ * Records the use (last_used_at).
  */
 function liveKey(
   db: Db,
   row: KeyRow | undefined,
   now: number,
+  sourceIp: string | null,
 ): { id: string; label: string; role: Role; expiresAt: string | null } | null {
   if (!row) return null;
   const role = roleSchema.safeParse(row.role);
   if (!role.success) return null;
   if (row.expiresAt !== null) {
     const expiresAt = Date.parse(row.expiresAt);
-    if (!Number.isFinite(expiresAt) || now >= expiresAt) return null;
+    if (!Number.isFinite(expiresAt) || now >= expiresAt) {
+      noteExpiredUse(db, { id: row.id, label: row.label, role: role.data, expiresAt: row.expiresAt }, now, sourceIp);
+      return null;
+    }
   }
   db.update(apiKeys)
     .set({ lastUsedAt: new Date(now).toISOString() })
@@ -107,10 +153,10 @@ function liveKey(
 }
 
 /** A stored console key, presented as a bearer. Null for anything else; an expired key is null like an unknown one. */
-function keyPrincipal(db: Db, value: string, now: number): Principal | null {
+function keyPrincipal(db: Db, value: string, now: number, sourceIp: string | null): Principal | null {
   if (!value.startsWith(KEY_PREFIX)) return null;
   const row = db.select(keyColumns).from(apiKeys).where(eq(apiKeys.keyHash, hashApiKey(value))).get();
-  const key = liveKey(db, row, now);
+  const key = liveKey(db, row, now, sourceIp);
   if (!key) return null;
   return consolePrincipal("key", key.id, key.label, key.role, { via: "bearer", keyExpiresAt: key.expiresAt });
 }
@@ -137,6 +183,16 @@ function noteEnvAdminUse(db: Db, now: number): void {
     .run();
 }
 
+/** When the environment admin token was last used (to the minute), or null if never. */
+export function envAdminLastUsedAt(db: Db): string | null {
+  const stored = db
+    .select({ value: pipelineState.value })
+    .from(pipelineState)
+    .where(eq(pipelineState.key, ENV_ADMIN_LAST_USED))
+    .get();
+  return typeof stored?.value === "string" ? stored.value : null;
+}
+
 function envAdminPrincipal(
   db: Db,
   now: number,
@@ -153,14 +209,14 @@ function envAdminPrincipal(
  * opened with. Null for no cookie, an unknown or expired session, or either
  * of those conditions failing.
  */
-function sessionPrincipal(db: Db, ctx: AuthContext, request: FastifyRequest, now: number): Principal | null {
+export function sessionPrincipal(db: Db, ctx: AuthContext, request: FastifyRequest, now: number): Principal | null {
   const value = parseCookies(request.headers.cookie)[SESSION_COOKIE];
   if (value === undefined) return null;
   const session = findSession(db, value, now);
   if (!session) return null;
   if (session.keyId !== null) {
     const row = db.select(keyColumns).from(apiKeys).where(eq(apiKeys.id, session.keyId)).get();
-    const key = liveKey(db, row, now);
+    const key = liveKey(db, row, now, request.ip);
     if (!key) return null;
     return consolePrincipal("key", key.id, key.label, key.role, {
       via: "session",
@@ -182,6 +238,7 @@ function sessionPrincipal(db: Db, ctx: AuthContext, request: FastifyRequest, now
  * The principal a bearer value names, first match wins: the admin token,
  * a console key, the internal secret, an agent key (only together with its
  * x-agent-id), an enrollment token. Null when it names none of them.
+ * `sourceIp` is recorded if the value is an expired key.
  */
 export function principalForBearer(
   db: Db,
@@ -189,11 +246,12 @@ export function principalForBearer(
   value: string,
   agentId: string | undefined,
   now: number,
+  sourceIp: string | null,
 ): Principal | null {
   if (ctx.adminToken && secretEquals(value, ctx.adminToken)) {
     return envAdminPrincipal(db, now, { via: "bearer" });
   }
-  const key = keyPrincipal(db, value, now);
+  const key = keyPrincipal(db, value, now, sourceIp);
   if (key) return key;
   if (ctx.internalSecret && secretEquals(value, ctx.internalSecret)) {
     return servicePrincipal("gateway", "gateway", "gateway");
@@ -240,7 +298,7 @@ export function resolvePrincipal(
     if (value !== undefined) {
       const header = request.headers["x-agent-id"];
       const agentId = typeof header === "string" && header.length > 0 ? header : undefined;
-      const principal = principalForBearer(db, ctx, value, agentId, now);
+      const principal = principalForBearer(db, ctx, value, agentId, now, request.ip);
       if (principal) return principal;
     }
   } else {

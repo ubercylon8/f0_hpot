@@ -86,6 +86,8 @@ F0_API_BASE_URL=http://127.0.0.1:18443 F0_HTTP_PORT=18080 F0_DNS_PORT=15353 npx 
 | `F0_ADMIN_TOKEN` | api | unset | console master key; bootstrap for `POST /api/v1/auth/keys` |
 | `F0_OPEN_MODE` | api | unset | `1` allows an API with no credentials to serve the console unauthenticated; without it such an API refuses to start |
 | `F0_INTERNAL_SECRET` | api, gateway | unset | gateway→API shared secret (incident forwarding, internal-config/page) |
+| `F0_MASTER_KEY` / `F0_MASTER_KEY_FILE` | api | unset | key-encryption key, 32 bytes base64 (or a file holding it); without one, secrets are stored in plaintext |
+| `F0_MASTER_KEY_OLD` | api | unset | previous key, for one rotation start |
 | `F0_ENROLLMENT_TOKEN` | api | unset (enroll disabled) | bootstrap token for agent enrollment |
 | `F0_AGENT_POLL_INTERVAL` | api | `60` | heartbeat interval (seconds) served to agents; an agent counts as offline after two missed beats. Set it short (e.g. `5`) for e2e stacks |
 | `F0_MCP_HTTP` / `F0_MCP_PORT` | mcp | stdio / `8444` | HTTP transport for MCP |

@@ -28,6 +28,8 @@ export function registerEnrollmentRoutes(app: FastifyInstance, db: Db): void {
       parsed.data.expires_in_hours,
     );
     app.log.warn(`enrollment token ${created.id} ("${created.label}") created`);
+    request.audit.target = { type: "enrollment_token", id: created.id };
+    request.audit.detail = { label: created.label, expiresAt: created.expiresAt };
     return reply.code(201).send(created);
   });
 

@@ -11,7 +11,52 @@ export function createDb(path: string): Db {
   const sqlite = new Database(path);
   sqlite.pragma("journal_mode = WAL");
   sqlite.pragma("foreign_keys = ON");
+  // Overwrite deleted and replaced content with zeros, so a value replaced by
+  // its sealed form (or deleted) leaves no copy in free space, freed overflow
+  // pages or the WAL (see sealAllPlaintext's checkpoint).
+  sqlite.pragma("secure_delete = ON");
   return drizzle(sqlite, { schema });
+}
+
+export interface ScrubResult {
+  /** VACUUM and a truncating WAL checkpoint both succeeded (a busy checkpoint is not success). */
+  ok: boolean;
+  /** Why it failed: SQLite's message, which names no stored value. */
+  reason?: string;
+  ms: number;
+}
+
+/**
+ * Rewrite the database so nothing that earlier writes freed or replaced is
+ * left in it: VACUUM (which drops free pages and the stale cells that page
+ * splits leave in pages still in use), then a truncating WAL checkpoint
+ * (which empties the WAL, old page images included). For any change that
+ * replaces values which must not stay on disk; secure_delete covers later
+ * writes, but not what an earlier connection without it left behind.
+ *
+ * It rewrites the whole file: it takes time in proportion to the database
+ * and transiently needs free disk of about twice its size (VACUUM's
+ * temporary copy, then the WAL holding every page). Logs one info line
+ * before and one after, with the duration. Never throws.
+ */
+export function scrubFreedPages(db: Db, log: { info(message: string): void }): ScrubResult {
+  const client = (db as unknown as { $client: Database.Database }).$client;
+  log.info("Compacting the database (VACUUM): this rewrites the whole file and can take a while on a large database.");
+  const started = performance.now();
+  let result: Omit<ScrubResult, "ms">;
+  try {
+    client.exec("VACUUM");
+    const [checkpoint] = client.pragma("wal_checkpoint(TRUNCATE)") as { busy: number }[];
+    result =
+      checkpoint && checkpoint.busy === 0
+        ? { ok: true }
+        : { ok: false, reason: "the WAL checkpoint was blocked by another reader" };
+  } catch (err) {
+    result = { ok: false, reason: err instanceof Error ? err.message : String(err) };
+  }
+  const ms = Math.round(performance.now() - started);
+  log.info(`Database compaction ${result.ok ? "finished" : "did not finish"} after ${ms} ms.`);
+  return { ...result, ms };
 }
 
 export function migrate(db: Db): void {
@@ -258,9 +303,37 @@ export function migrate(db: Db): void {
     CREATE INDEX IF NOT EXISTS sessions_expires_idx ON sessions (expires_at);
   `);
   addColumnIfMissing(client, "agents", "memo", "memo TEXT");
+  // Who did what (audit.ts): insert-only; detail is JSON and never a secret.
+  client.exec(`
+    CREATE TABLE IF NOT EXISTS audit_log (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      at TEXT NOT NULL,
+      actor_kind TEXT NOT NULL,
+      actor_id TEXT,
+      actor_label TEXT,
+      role TEXT,
+      action TEXT NOT NULL,
+      target_type TEXT,
+      target_id TEXT,
+      source_ip TEXT,
+      outcome TEXT NOT NULL,
+      detail TEXT
+    );
+    CREATE INDEX IF NOT EXISTS audit_log_at_idx ON audit_log (at);
+    CREATE INDEX IF NOT EXISTS audit_log_action_idx ON audit_log (action, id);
+  `);
   client.exec(
     "CREATE INDEX IF NOT EXISTS incidents_source_ip_idx ON incidents (source_ip)",
   );
+  // Data keys for sealed values (sealing.ts). `wrapped` is the data key
+  // under the master key, which never enters the database.
+  client.exec(`
+    CREATE TABLE IF NOT EXISTS data_keys (
+      id TEXT PRIMARY KEY,
+      wrapped TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+  `);
 }
 
 /** Adds the column unless it exists; returns whether it added it. */

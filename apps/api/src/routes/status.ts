@@ -1,5 +1,5 @@
 import type { FastifyInstance } from "fastify";
-import type { PipelineStatus } from "@f0/deception-shared";
+import { roleHas, type PipelineStatus, type SecretsAtRest } from "@f0/deception-shared";
 import { capabilities } from "../capabilities.js";
 
 export interface StatusDeps {
@@ -8,21 +8,41 @@ export interface StatusDeps {
   isOpenMode: () => boolean;
   /** Evaluated per request: the outbox is read live, the gateway part comes from the GatewayMonitor. */
   pipeline: () => PipelineStatus;
+  /** Fixed at start (sealing.ts). */
+  secretsAtRest: SecretsAtRest;
+  /** Evaluated per request: pipeline_state["env_admin:last_used"]. */
+  envAdminLastUsedAt: () => string | null;
+  /** Evaluated per request: a compaction is still owed after sealing (sealed-columns.ts). */
+  secretsScrubPending: () => boolean;
 }
 
 /**
  * Server/runtime status for the settings page. Needs `read`, like every
- * other console GET (route-access.ts).
+ * other console GET (route-access.ts). The security posture (open mode,
+ * secrets at rest, admin-token use) is shown only to a principal that may
+ * manage keys; every other field is the same for every role.
  */
 export function registerStatusRoutes(app: FastifyInstance, deps: StatusDeps): void {
-  app.get("/api/v1/status", { config: { permission: "read" } }, async () => ({
-    geoipEnabled: deps.geoEnabled,
-    authOpenMode: deps.isOpenMode(),
-    enrollmentConfigured: !!process.env.F0_ENROLLMENT_TOKEN,
-    alertThrottlePerMinute: Number(process.env.F0_MAX_ALERTS_PER_MINUTE ?? 1),
-    // Host-dependent console actions; the UI disables what cannot work here
-    // instead of letting the button fail with an opaque 400.
-    capabilities: capabilities(),
-    pipeline: deps.pipeline(),
-  }));
+  app.get("/api/v1/status", { config: { permission: "read" } }, async (request) => {
+    const role = request.principal?.role ?? null;
+    const security =
+      role !== null && roleHas(role, "keys:manage")
+        ? {
+            authOpenMode: deps.isOpenMode(),
+            secretsAtRest: deps.secretsAtRest,
+            envAdminLastUsedAt: deps.envAdminLastUsedAt(),
+            secretsScrubPending: deps.secretsScrubPending(),
+          }
+        : {};
+    return {
+      geoipEnabled: deps.geoEnabled,
+      ...security,
+      enrollmentConfigured: !!process.env.F0_ENROLLMENT_TOKEN,
+      alertThrottlePerMinute: Number(process.env.F0_MAX_ALERTS_PER_MINUTE ?? 1),
+      // Host-dependent console actions; the UI disables what cannot work here
+      // instead of letting the button fail with an opaque 400.
+      capabilities: capabilities(),
+      pipeline: deps.pipeline(),
+    };
+  });
 }

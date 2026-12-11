@@ -6,6 +6,8 @@ import type { IncidentSeverity, TriggerEvent } from "@f0/deception-shared";
 import { eq } from "drizzle-orm";
 import type { Db } from "../db/index.js";
 import { alertChannels, incidents, tokens } from "../db/schema.js";
+import { openChannelConfig, SECRET_UNAVAILABLE } from "../sealed-columns.js";
+import { SealError, type Sealer } from "../sealing.js";
 import { enqueueAlert, type DbOrTx } from "./outbox.js";
 import { channelsFor } from "./routing.js";
 import { senders as defaultSenders } from "./senders.js";
@@ -42,6 +44,8 @@ export class AlertPipeline {
       maxAgeHours: number;
       now?: () => number;
       senders?: Record<string, AlertSender>;
+      /** Opens the channel's secret fields for a test send. */
+      sealer: Sealer;
     },
   ) {
     this.now = opts.now ?? Date.now;
@@ -110,7 +114,7 @@ export class AlertPipeline {
   /**
    * Sends a sample alert to one channel now, outside the outbox: nothing is
    * recorded and the channel's health is untouched. Throws what the sender
-   * throws.
+   * throws, or an Error saying the stored secret could not be opened.
    */
   async testChannel(channelId: string): Promise<void> {
     const channel = this.db
@@ -121,8 +125,19 @@ export class AlertPipeline {
     if (!channel) throw new Error("channel not found");
     const sender = this.senders[channel.kind];
     if (!sender) throw new Error(`unknown channel kind: ${channel.kind}`);
+    let config: Record<string, unknown>;
+    try {
+      config = openChannelConfig(this.opts.sealer, channel.id, channel.config as Record<string, unknown>);
+    } catch (err) {
+      if (err instanceof SealError) {
+        // The SealError names table, column and row id, never a value.
+        console.warn(`channel test of ${channel.id} failed: ${err.message}`);
+        throw new Error(SECRET_UNAVAILABLE);
+      }
+      throw err;
+    }
     const nowIso = new Date(this.now()).toISOString();
-    await sender.send(channel.config as Record<string, unknown>, {
+    await sender.send(config, {
       alertId: "test",
       kind: "incident",
       receivedAt: nowIso,
