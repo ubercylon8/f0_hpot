@@ -181,6 +181,29 @@ function insertRawAlert(db: Db, tokenId: string, event: Record<string, unknown>,
 const sshEvent = (tokenId: string, password: string) =>
   agentEvent(tokenId, { event: "credential_attempt", user: "root", password });
 
+/** What the retention sweep does to an incident's entries when it deletes their values. */
+function markExpired(db: Db, incidentId: string, names: string[]): void {
+  const row = client(db).prepare("SELECT event FROM incidents WHERE id = ?").get(incidentId) as { event: string };
+  const event = JSON.parse(row.event) as { captured: { name: string; expired?: boolean }[] };
+  event.captured = event.captured.map((e) => (names.includes(e.name) ? { ...e, expired: true } : e));
+  client(db).prepare("UPDATE incidents SET event = ? WHERE id = ?").run(JSON.stringify(event), incidentId);
+}
+
+/** A JSON object nested `depth` levels deep. */
+function nested(depth: number): Record<string, unknown> {
+  const root: Record<string, unknown> = {};
+  let cur = root;
+  for (let i = 0; i < depth; i++) {
+    const next: Record<string, unknown> = {};
+    cur["n"] = next;
+    cur = next;
+  }
+  return root;
+}
+
+/** The backfill's progress as it stands once finished. */
+const BACKFILL_DONE = { version: 2, incidentsAfter: "", alertsAfter: "", errorsCleared: true, skipped: 0, done: true };
+
 /** What the backfill logs (the scrub's lines), kept off the console. */
 let logged: { info: string[]; error: string[] } = { info: [], error: [] };
 const log = { info: (m: string) => void logged.info.push(m), error: (m: string) => void logged.error.push(m) };
@@ -383,6 +406,23 @@ describe("ingest", () => {
     expect(allRows(b.db, "incident_secrets")).toHaveLength(1);
   });
 
+  it("a captured list the sender supplies is dropped: only the API says what was captured", async () => {
+    const b = await start();
+    const agent = await agentFixture(b.app, { admin });
+    const tokenId = await agent.sensorToken();
+    const res = await agent.report({
+      tokenId,
+      severity: "high",
+      event: { ...agentEvent(tokenId, { event: "command_execution", user: "root" }), captured: [{ name: "x", length: 5 }] },
+    });
+    expect(res.statusCode, res.body).toBe(201);
+    const id = (res.json() as { id: string }).id;
+    const [row] = allRows(b.db, "incidents") as { event: string }[];
+    expect(JSON.parse(row?.event ?? "null")).not.toHaveProperty("captured");
+    expect((await get(b.app, `/api/v1/incidents/${id}`)).json().event).not.toHaveProperty("captured");
+    expect((await reveal(b.app, id)).statusCode).toBe(404);
+  });
+
   it("a gateway event is stored as it was sent", async () => {
     const b = await start();
     const created = await b.app.inject({ method: "POST", url: "/api/v1/tokens", headers: admin, payload: { type: "web_bug" } });
@@ -453,13 +493,38 @@ describe("reveal", () => {
     expect(none.headers["cache-control"]).toBe("no-store");
   });
 
-  it("reveal answers 410 when the entries remain and no value does", async () => {
+  it("reveal answers 410 when every entry is marked expired, and only then", async () => {
     const b = await start();
     const { id } = await sshLogin(b);
     client(b.db).prepare("DELETE FROM incident_secrets").run();
+    // An entry with no value that retention did not mark is not "expired".
+    expect((await reveal(b.app, id)).statusCode).toBe(404);
+    markExpired(b.db, id, ["password"]);
     const res = await reveal(b.app, id);
     expect(res.statusCode).toBe(410);
     expect(res.json()).toEqual({ error: "expired" });
+  });
+
+  it("an empty captured password reveals as the empty string", async () => {
+    const b = await start();
+    const { id } = await sshLogin(b, "");
+    expect(allRows(b.db, "incident_secrets")).toEqual([]);
+    const res = await reveal(b.app, id);
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ secrets: { password: "" } });
+  });
+
+  it("an incident with one expired and one live entry reveals the live one and names the expired one", async () => {
+    const b = await start();
+    const hc = hashcatLine();
+    const { id, pw } = await sshLogin(b, newPw(), { hashcat: hc });
+    // What the retention sweep does to an expired value: delete it and mark its entry.
+    client(b.db).prepare("DELETE FROM incident_secrets WHERE incident_id = ? AND name = 'hashcat'").run(id);
+    markExpired(b.db, id, ["hashcat"]);
+    const res = await reveal(b.app, id);
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ secrets: { password: pw }, expired: ["hashcat"] });
+    expect(res.body).not.toContain(hc);
   });
 
   it("a value that does not open answers 500 and logs only where it is", async () => {
@@ -560,7 +625,7 @@ describe("alerts", () => {
   const backfillDone = (db: Db) =>
     client(db)
       .prepare("INSERT INTO pipeline_state (key, value, updated_at) VALUES ('vault:backfill', ?, ?)")
-      .run(JSON.stringify({ incidentsAfter: "", alertsAfter: "", done: true }), new Date().toISOString());
+      .run(JSON.stringify(BACKFILL_DONE), new Date().toISOString());
 
   it("an alert queued before the upgrade is sent without its credential", async () => {
     const b = await start();
@@ -722,7 +787,7 @@ describe("backfill", () => {
 
     // A further call changes nothing.
     const before = JSON.stringify([allRows(b.db, "incidents"), allRows(b.db, "alerts"), allRows(b.db, "incident_secrets")]);
-    expect(backfillVault(b.db, b.sealer, undefined, log)).toEqual({ incidents: 0, alerts: 0, done: true });
+    expect(backfillVault(b.db, b.sealer, undefined, log)).toEqual({ incidents: 0, alerts: 0, skipped: 0, done: true });
     expect(JSON.stringify([allRows(b.db, "incidents"), allRows(b.db, "alerts"), allRows(b.db, "incident_secrets")])).toBe(before);
   });
 
@@ -805,3 +870,190 @@ describe("backfill", () => {
     expect(secrets.every((s) => s.sealed === 0 && /^old-[0-9a-f]{12}$/.test(s.value))).toBe(true);
   });
 });
+
+describe("backfill edge cases", () => {
+  const nothing = () => "nomatch-" + randomBytes(4).toString("hex");
+  const search = async (b: Built, q: string) => {
+    const res = await get(b.app, `/api/v1/incidents?q=${encodeURIComponent(q)}`);
+    expect(res.statusCode).toBe(200);
+    return res.body;
+  };
+  const backfillState = (db: Db) =>
+    JSON.parse((client(db).prepare("SELECT value FROM pipeline_state WHERE key = 'vault:backfill'").get() as { value: string }).value) as Record<string, unknown>;
+
+  it("an event nested deeper than SQLite's JSON limit is rewritten by the backfill and never found by its password", async () => {
+    const b = await start();
+    const tokenId = insertToken(b.db);
+    const pw = newPw("zq");
+    const id = insertRawIncident(b.db, tokenId, { ...sshEvent(tokenId, pw), extra: nested(1100) });
+    expect(client(b.db).prepare("SELECT json_valid(event) AS v FROM incidents WHERE id = ?").get(id)).toEqual({ v: 0 });
+
+    const passes = backfillToDone(b);
+    expect(passes.reduce((n, p) => n + p.incidents, 0)).toBe(1);
+    expect(await search(b, pw)).toBe(await search(b, nothing()));
+    expect(JSON.stringify(allRows(b.db, "incidents"))).not.toContain(pw);
+    expect((await reveal(b.app, id)).json()).toEqual({ secrets: { password: pw } });
+  });
+
+  it("search never reads a stored password, whatever the backfill's state", async () => {
+    const b = await start();
+    backfillDoneState(b.db);
+    const tokenId = insertToken(b.db);
+    const pw = newPw("zq");
+    // Written by an older version after the backfill finished (a downgrade, then an upgrade).
+    insertRawIncident(b.db, tokenId, sshEvent(tokenId, pw));
+    expect(await search(b, pw)).toBe(await search(b, nothing()));
+    expect(await search(b, pw.slice(2))).toBe(await search(b, nothing()));
+  });
+
+  it("a row whose secret is already stored is rewritten and keeps the stored secret", async () => {
+    const b = await start();
+    const tokenId = insertToken(b.db);
+    const pw = newPw();
+    const kept = newPw("kept");
+    const id = insertRawIncident(b.db, tokenId, sshEvent(tokenId, pw));
+    client(b.db)
+      .prepare("INSERT INTO incident_secrets (id, incident_id, name, value, sealed, created_at) VALUES ('sec_kept', ?, 'password', ?, 0, ?)")
+      .run(id, kept, new Date().toISOString());
+    const other = newPw();
+    const otherId = insertRawIncident(b.db, tokenId, sshEvent(tokenId, other));
+
+    const passes = backfillToDone(b);
+    expect(passes.at(-1)?.done).toBe(true);
+    expect(passes.reduce((n, p) => n + p.skipped, 0)).toBe(0);
+    expect(JSON.stringify(allRows(b.db, "incidents"))).not.toContain(pw);
+    expect(JSON.stringify(allRows(b.db, "incidents"))).not.toContain(other);
+    const secrets = allRows(b.db, "incident_secrets") as { id: string; incident_id: string; value: string }[];
+    expect(secrets.filter((s) => s.incident_id === id)).toEqual([expect.objectContaining({ id: "sec_kept", value: kept })]);
+    expect(secrets.filter((s) => s.incident_id === otherId)).toEqual([expect.objectContaining({ value: other })]);
+    expect(logged.error).toEqual([]);
+  });
+
+  it("a row that fails is skipped, counted and logged once by id, and the backfill still finishes", async () => {
+    const b = await start();
+    const tokenId = insertToken(b.db);
+    const bad = newPw("bad");
+    const good = newPw("good");
+    const badId = insertRawIncident(b.db, tokenId, sshEvent(tokenId, bad));
+    const goodId = insertRawIncident(b.db, tokenId, sshEvent(tokenId, good));
+    // An alert payload that is not JSON at all: reported, never read as an event.
+    const brokenId = `alr_${randomBytes(6).toString("hex")}`;
+    client(b.db)
+      .prepare("INSERT INTO alerts (id, kind, incident_id, token_id, severity, payload, created_at) VALUES (?, 'incident', 'inc_gone', ?, 'high', ?, ?)")
+      .run(brokenId, tokenId, `{"event": {"detail": {"password": "${bad}"`, new Date().toISOString());
+    // One row's vault insert fails, with an error message that quotes the value.
+    client(b.db).exec(
+      `CREATE TRIGGER refuse_one BEFORE INSERT ON incident_secrets WHEN NEW.value = '${bad}' BEGIN SELECT RAISE(ABORT, 'refused ${bad}'); END`,
+    );
+
+    const passes = backfillToDone(b);
+    expect(passes.reduce((n, p) => n + p.skipped, 0)).toBe(2);
+    expect(backfillState(b.db)).toMatchObject({ done: true, skipped: 2 });
+    expect(logged.error.filter((l) => l.includes(badId))).toHaveLength(1);
+    expect(logged.error.filter((l) => l.includes(brokenId))).toHaveLength(1);
+    expect(JSON.stringify(logged)).not.toContain(bad);
+    // The other row went through; the failed one keeps its event and its value.
+    expect(JSON.stringify(allRows(b.db, "incidents"))).not.toContain(good);
+    expect((allRows(b.db, "incident_secrets") as { incident_id: string }[]).map((s) => s.incident_id)).toEqual([goodId]);
+    expect((await reveal(b.app, badId)).json()).toEqual({ secrets: { password: bad } });
+    // Done, and still no search finds the password the failed row holds.
+    expect(await search(b, bad)).toBe(await search(b, nothing()));
+    // A later call does not log the same rows again.
+    backfillVault(b.db, b.sealer, undefined, log);
+    expect(logged.error.filter((l) => l.includes(badId))).toHaveLength(1);
+  });
+
+  it("clears old receiver replies of Elasticsearch and Loki channels, once", async () => {
+    const b = await start();
+    const quoted = newPw("es");
+    const hookReply = newPw("hook");
+    const nowIso = new Date().toISOString();
+    const channel = (kind: string, lastError: string) => {
+      const id = `ch_${kind}_${randomBytes(3).toString("hex")}`;
+      client(b.db)
+        .prepare(
+          "INSERT INTO alert_channels (id, kind, config, enabled, failure_count, created_at, label, failing_since, last_error) VALUES (?, ?, '{}', 1, 4, ?, ?, ?, ?)",
+        )
+        .run(id, kind, nowIso, kind, nowIso, lastError);
+      return id;
+    };
+    const esReply = `elasticsearch responded 400: {"error":{"reason":"failed to parse field [event.detail.password] of type [long]: '${quoted}'"}}`;
+    const es = channel("elasticsearch", esReply);
+    const loki = channel("loki", `loki responded 400: entry rejected: ${quoted}`);
+    const hook = channel("webhook", `webhook responded 500: ${hookReply}`);
+
+    const alertId = insertRawAlert(b.db, "tokx", { kind: "http" });
+    const delivery = (channelId: string, status: string, lastError: string) =>
+      client(b.db)
+        .prepare(
+          "INSERT INTO alert_deliveries (id, alert_id, channel_id, status, attempts, next_attempt_at, expires_at, last_error, created_at, updated_at) VALUES (?, ?, ?, ?, 3, ?, ?, ?, ?, ?)",
+        )
+        .run(`dlv_${randomBytes(4).toString("hex")}`, alertId, channelId, status, nowIso, nowIso, lastError, nowIso, nowIso);
+    delivery(es, "dead", esReply);
+    delivery(loki, "pending", `loki responded 400: ${quoted}`);
+    delivery(hook, "dead", `webhook responded 500: ${hookReply}`);
+
+    const systemAlert = (subject: string, error: string) => {
+      const id = `alr_${randomBytes(6).toString("hex")}`;
+      const payload = {
+        kind: "system",
+        system: { code: "channel_failing", subject, message: `Alert channel "x" is failing: ${error}. 3 alert(s) queued.` },
+      };
+      client(b.db)
+        .prepare("INSERT INTO alerts (id, kind, severity, payload, created_at) VALUES (?, 'system', 'high', ?, ?)")
+        .run(id, JSON.stringify(payload), nowIso);
+      return id;
+    };
+    const aboutEs = systemAlert(es, esReply);
+    const aboutDeleted = systemAlert("ch_deleted", `elasticsearch responded 400: ${quoted}`);
+    const aboutHook = systemAlert(hook, `webhook responded 500: ${hookReply}`);
+
+    backfillToDone(b);
+
+    const channels = allRows(b.db, "alert_channels") as { id: string; last_error: string; failing_since: string; failure_count: number }[];
+    for (const id of [es, loki]) {
+      expect(channels.find((c) => c.id === id)).toMatchObject({ last_error: "cleared during upgrade", failing_since: nowIso, failure_count: 4 });
+    }
+    expect(channels.find((c) => c.id === hook)?.last_error).toContain(hookReply);
+    const deliveries = allRows(b.db, "alert_deliveries") as { channel_id: string; status: string; last_error: string }[];
+    expect(deliveries.find((d) => d.channel_id === es)).toMatchObject({ status: "dead", last_error: "cleared during upgrade" });
+    expect(deliveries.find((d) => d.channel_id === loki)).toMatchObject({ status: "pending", last_error: "cleared during upgrade" });
+    expect(deliveries.find((d) => d.channel_id === hook)?.last_error).toContain(hookReply);
+    const message = (id: string) =>
+      (JSON.parse((client(b.db).prepare("SELECT payload FROM alerts WHERE id = ?").get(id) as { payload: string }).payload) as {
+        system: { message: string };
+      }).system.message;
+    expect(message(aboutEs)).toBe('Alert channel "x" is failing: cleared during upgrade. 3 alert(s) queued.');
+    expect(message(aboutDeleted)).toBe('Alert channel "x" is failing: cleared during upgrade. 3 alert(s) queued.');
+    expect(message(aboutHook)).toContain(hookReply);
+    expect(JSON.stringify([allRows(b.db, "alert_channels"), allRows(b.db, "alert_deliveries"), allRows(b.db, "alerts")])).not.toContain(quoted);
+    // The rewrite owed a compaction, and the finishing pass ran it.
+    expect(logged.info.some((l) => /^Database compaction finished after \d+ ms\.$/.test(l))).toBe(true);
+
+    // Once: an error recorded after the upgrade is the operator's to read.
+    client(b.db).prepare("UPDATE alert_channels SET last_error = 'elasticsearch responded 503: later' WHERE id = ?").run(es);
+    backfillVault(b.db, b.sealer, undefined, log);
+    expect((allRows(b.db, "alert_channels") as { id: string; last_error: string }[]).find((c) => c.id === es)?.last_error).toBe(
+      "elasticsearch responded 503: later",
+    );
+  });
+
+  it("a database whose backfill finished under the earlier version is read again", async () => {
+    const b = await start();
+    client(b.db)
+      .prepare("INSERT INTO pipeline_state (key, value, updated_at) VALUES ('vault:backfill', ?, ?)")
+      .run(JSON.stringify({ incidentsAfter: "", alertsAfter: "", done: true }), new Date().toISOString());
+    const tokenId = insertToken(b.db);
+    const pw = newPw();
+    insertRawIncident(b.db, tokenId, { ...sshEvent(tokenId, pw), extra: nested(1100) });
+    backfillToDone(b);
+    expect(JSON.stringify(allRows(b.db, "incidents"))).not.toContain(pw);
+  });
+});
+
+/** Marks the backfill finished. */
+function backfillDoneState(db: Db): void {
+  client(db)
+    .prepare("INSERT INTO pipeline_state (key, value, updated_at) VALUES ('vault:backfill', ?, ?)")
+    .run(JSON.stringify(BACKFILL_DONE), new Date().toISOString());
+}

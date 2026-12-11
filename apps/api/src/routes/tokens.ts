@@ -412,7 +412,7 @@ export function registerTokenRoutes(
     if (query.severity) conditions.push(eq(incidents.severity, query.severity));
     if (query.type) conditions.push(eq(tokens.type, query.type));
     if (query.token_id) conditions.push(eq(incidents.tokenId, query.token_id));
-    if (query.q) conditions.push(like(searchableEvent(db), `%${query.q}%`));
+    if (query.q) conditions.push(like(searchableEvent(), `%${query.q}%`));
     let stmt = db
       .select({
         id: incidents.id,
@@ -521,7 +521,10 @@ export function registerTokenRoutes(
           return reply.code(410).send({ error: "expired" });
         case "ok":
           request.audit.detail = { names: Object.keys(result.secrets) };
-          return reply.send({ secrets: result.secrets });
+          // Entries whose value the retention sweep deleted are named apart.
+          return reply.send(
+            result.expired.length > 0 ? { secrets: result.secrets, expired: result.expired } : { secrets: result.secrets },
+          );
       }
     },
   );
@@ -708,8 +711,12 @@ export function registerTokenRoutes(
       const eventTime = resolveEventTime(eventRecord["timestamp"], receivedAt);
       // Captured credentials leave the event here, whoever sent it: the
       // incident row, its alert and every reader get the redacted event,
-      // and the values go to the vault in the same transaction.
-      const { event: storedEvent, secrets } = splitCaptured(eventRecord);
+      // and the values go to the vault in the same transaction. Only the API
+      // says what was captured: a `captured` list the sender supplied is
+      // dropped first (splitCaptured would merge it in).
+      const reported: Record<string, unknown> = { ...eventRecord };
+      delete reported["captured"];
+      const { event: storedEvent, secrets } = splitCaptured(reported);
       // One transaction: the incident, its secrets, the throttle decision
       // and its alert commit together or not at all.
       try {
