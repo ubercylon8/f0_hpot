@@ -43,10 +43,13 @@ export function presentedSecret(event: Rec): unknown {
  * (node:net isIP) of at most SOURCE_IP_MAX_LENGTH characters. Anything else
  * (a service name such as `AWS Internal` or `sts.amazonaws.com`, a host
  * name, a list, text with spaces) is null: the event's own text is never
- * taken as an address.
+ * taken as an address. Nor is an IPv6 literal with a zone id (`fe80::1%eth0`):
+ * isIP accepts any text after the `%` (`fe80::1%evil.example.com`), so text
+ * holding a `%` is refused before it is asked.
  */
 export function statedAddress(text: string | null | undefined): string | null {
   if (typeof text !== "string" || text.length === 0 || text.length > SOURCE_IP_MAX_LENGTH) return null;
+  if (text.includes("%")) return null;
   return isIP(text) === 0 ? null : text;
 }
 

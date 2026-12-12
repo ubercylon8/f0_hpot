@@ -14,6 +14,7 @@ import type { Db } from "./db/index.js";
 import { SEALED_PREFIX } from "./sealing.js";
 import { buildServer } from "./server.js";
 import { agentFixture, bearer, makeKey } from "./test-helpers.js";
+import { statedAddress } from "./cloud/ingest.js";
 import { redactStored, splitCaptured } from "./vault.js";
 
 /*
@@ -689,6 +690,57 @@ describe("ingest of a cloud event", () => {
     // The search does not find it by the secret either.
     const found = await s.app.inject({ method: "GET", url: `/api/v1/incidents?q=${presented.slice(0, 16)}`, headers: s.admin });
     expect(found.json()).toEqual([]);
+  });
+
+  it("the search never finds an older event by its secret header, in any letter case", async () => {
+    const s = await setup();
+    const id = await s.mkToken("aws_keys");
+    const presented: string[] = [];
+    let n = 0;
+    for (const name of ["x-api-key", "X-Api-Key", "X-API-KEY", "x-API-key"]) {
+      const value = randomBytes(32).toString("base64url");
+      presented.push(value);
+      const event = cloudEvent(id, "aws", { headers: { [name]: value, "x-other": `kept${n}` } });
+      s.client
+        .prepare("INSERT INTO incidents (id, token_id, severity, event, seen_at, received_at) VALUES (?, ?, 'low', ?, ?, ?)")
+        .run(`inc_case${n++}`, id, JSON.stringify(event), new Date().toISOString(), new Date().toISOString());
+    }
+    for (const value of presented) {
+      const found = await s.app.inject({ method: "GET", url: `/api/v1/incidents?q=${value.slice(0, 16)}`, headers: s.admin });
+      expect(found.statusCode).toBe(200);
+      expect(found.json()).toEqual([]);
+    }
+    // The other headers are still searched.
+    const kept = await s.app.inject({ method: "GET", url: "/api/v1/incidents?q=kept2", headers: s.admin });
+    expect((kept.json() as Incident[]).map((i) => i.id)).toEqual(["inc_case2"]);
+    // So is an event whose headers are not an object, or whose JSON SQLite cannot read.
+    s.client
+      .prepare("INSERT INTO incidents (id, token_id, severity, event, seen_at, received_at) VALUES (?, ?, 'low', ?, ?, ?)")
+      .run("inc_case_odd", id, JSON.stringify({ http: { headers: ["x-api-key", "oddvalue1"] } }), new Date().toISOString(), new Date().toISOString());
+    const odd = await s.app.inject({ method: "GET", url: "/api/v1/incidents?q=oddvalue1", headers: s.admin });
+    expect(odd.statusCode).toBe(200);
+    expect((odd.json() as Incident[]).map((i) => i.id)).toEqual(["inc_case_odd"]);
+  });
+});
+
+describe("statedAddress", () => {
+  it("takes an IP literal only: never a zone id, a name or a list", () => {
+    expect(statedAddress("203.0.113.10")).toBe("203.0.113.10");
+    expect(statedAddress("2001:db8::7")).toBe("2001:db8::7");
+    for (const text of ["fe80::1%evil.example.com", "fe80::1%eth0", "fe80::1%25eth0", "%", "AWS Internal", "", null, undefined]) {
+      expect(statedAddress(text), String(text)).toBeNull();
+    }
+  });
+
+  it("a key_used stating an IPv6 address with a zone id has no source", async () => {
+    const s = await setup();
+    const id = await s.mkToken("aws_keys");
+    const secret = await s.ingestSecret(id, "aws");
+    const fields = awsFields(awsRecord({ sourceIPAddress: "fe80::1%evil.example.com" }));
+    const inc = await s.incident(await s.post(id, cloudEvent(id, "aws", { fields, secret })));
+    expect(inc.severity).toBe("critical");
+    expect(inc.sourceIp).toBeNull();
+    expect(inc.event).not.toHaveProperty("sourceIp");
   });
 });
 

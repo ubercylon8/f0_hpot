@@ -307,12 +307,15 @@ function backfillState(db: DbOrTx): BackfillState {
  */
 export function searchableEvent(): SQL {
   // The discarded cloud secret too (splitCaptured), in an event stored before
-  // ingest dropped it; the header as the gateway names it (lower case).
-  const paths = [
-    ...[...CAPTURED_CREDENTIAL_FIELDS, ...DISCARDED_DETAIL_FIELDS].map((name) => sql`${`$.detail.${name}`}`),
-    sql`${`$.http.headers."${CLOUD_SECRET_HEADER}"`}`,
-  ];
-  return sql`(CASE WHEN json_valid(${incidents.event}) THEN json_remove(${incidents.event}, ${sql.join(paths, sql`, `)}) ELSE '' END)`;
+  // ingest dropped it: `detail.cloud_secret`, and every header named
+  // CLOUD_SECRET_HEADER in any letter case, as splitCaptured drops them. A
+  // JSON path names one key exactly, so the headers object is rebuilt
+  // without them (json() keeps the rebuilt object JSON, not text); headers
+  // that are not an object are left as they are.
+  const paths = [...CAPTURED_CREDENTIAL_FIELDS, ...DISCARDED_DETAIL_FIELDS].map((name) => sql`${`$.detail.${name}`}`);
+  const removed = sql`json_remove(${incidents.event}, ${sql.join(paths, sql`, `)})`;
+  const headers = sql`json((SELECT json_group_object(h.key, CASE WHEN h.type IN ('object', 'array') THEN json(h.value) ELSE h.value END) FROM json_each(${incidents.event}, '$.http.headers') AS h WHERE lower(h.key) <> ${CLOUD_SECRET_HEADER}))`;
+  return sql`(CASE WHEN json_valid(${incidents.event}) THEN (CASE WHEN json_type(${incidents.event}, '$.http.headers') = 'object' THEN json_set(${removed}, '$.http.headers', ${headers}) ELSE ${removed} END) ELSE '' END)`;
 }
 
 /** What an old receiver reply is replaced with. */
