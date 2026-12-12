@@ -299,8 +299,9 @@ back.
     token files it holds (`decoy_have`) and the console sends only the
     bytes it lacks. An older agent lists none: it is sent its token files
     without their bytes, and the Agents page shows each as not sent to the
-    agent, `agent_too_old`, until the agent is upgraded. Inline text files
-    reach it as before.
+    agent, `agent_too_old`, until the agent is upgraded. Such an agent
+    serves no decoy file at all: inline text is sent to it and ignored,
+    and the page does not mark those files.
 38. **The Go agent depends on `golang.org/x/crypto` v0.61.0** (was
     v0.31.0, which has a server-side denial-of-service advisory fixed in
     v0.35.0).

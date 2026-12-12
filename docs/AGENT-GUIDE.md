@@ -606,8 +606,10 @@ file: `artifact_of` is the token id, `data` the bytes in base64 and
 heartbeat lists the hashes of the token files the agent holds
 (`decoy_have`), and the console sends only the bytes it lacks. An agent
 of a release before decoy files lists none and is sent no token file's
-bytes (inline text still goes): the Agents page shows those files as not
-sent, `agent_too_old`, until the agent is upgraded. A file whose
+bytes: the Agents page shows those files as not sent, `agent_too_old`,
+until the agent is upgraded. Such an agent serves no decoy file at all
+(inline text is sent to it and ignored, and the page does not mark those
+files). A file whose
 token was deleted, is no longer active, has no file, is too large or is
 over the agent's 4 MiB is left out, and the Agents page shows it as "not
 sent to the agent" with the reason. The agent drops an entry that breaks a
