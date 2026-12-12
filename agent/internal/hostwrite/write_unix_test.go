@@ -6,6 +6,7 @@
 package hostwrite
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -374,5 +375,35 @@ func TestProbesDoNotBlockOnAFIFOSwappedIn(t *testing.T) {
 				t.Fatal("the probe blocked on the FIFO")
 			}
 		})
+	}
+}
+
+// A directory the agent may not look into: Gone answers a typed refusal,
+// not the system's text.
+func TestGoneRefusesTypedWhereItCannotLook(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root looks into any directory")
+	}
+	f := setup(t)
+	locked := f.path("locked")
+	if err := os.Mkdir(locked, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(locked, 0o700) })
+	for _, p := range []string{filepath.Join(locked, "x"), filepath.Join(locked, "sub", "x")} {
+		got, err := f.w.Gone(p)
+		if got {
+			t.Fatal("gone")
+		}
+		var r *Refusal
+		if !errors.As(err, &r) {
+			t.Fatalf("%s: %v (%T), want a refusal", p, err, err)
+		}
+		if strings.Contains(err.Error(), "permission denied") {
+			t.Fatalf("the system's text: %v", err)
+		}
 	}
 }

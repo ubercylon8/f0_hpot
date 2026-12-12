@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -142,5 +143,35 @@ func TestGoneSaysWhetherAnythingIsAtThePath(t *testing.T) {
 		if got, err := f.w.Gone(f.path("link")); got || err != nil {
 			t.Errorf("Gone(link) = %v, %v", got, err)
 		}
+	}
+}
+
+// Gone answers only for a path the writer may act on, and with a typed
+// refusal otherwise, never the system's own error.
+func TestGoneAnswersOnlyForAPathTheWriterMayActOn(t *testing.T) {
+	f := setup(t)
+	own := filepath.Join(f.keys, "x")
+	_, err := f.w.Gone(own)
+	refusal(t, err, "denied")
+	denied := "/etc/shadow"
+	if f.w.platform == "windows" {
+		denied = `C:\Windows\System32\config\SAM`
+	}
+	if _, err := f.w.Gone(denied); err == nil {
+		t.Fatalf("Gone answered for %s", denied)
+	} else {
+		var r *Refusal
+		if !errors.As(err, &r) {
+			t.Fatalf("%v (%T), want a refusal", err, err)
+		}
+	}
+	_, err = f.w.Gone("relative/x")
+	if !errors.As(err, new(*Refusal)) {
+		t.Fatalf("relative: %v (%T)", err, err)
+	}
+	// A link that resolves into a denied directory.
+	if os.Symlink(f.state, f.path("l")) == nil {
+		_, err := f.w.Gone(f.path("l", "x"))
+		refusal(t, err, "denied")
 	}
 }

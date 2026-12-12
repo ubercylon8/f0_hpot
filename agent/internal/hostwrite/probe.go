@@ -166,31 +166,55 @@ func notRecordedFile(t target) error {
 }
 
 // Gone says whether nothing at all is at path: no file, directory, link or
-// anything else, or no parent directory. It is one Lstat through the
+// anything else, or no parent directory. It answers only for a path the
+// writer may act on (the path rule, and the agent's own and the system's
+// directories, as given and once resolved), with one Lstat through the
 // directory walk that follows no link. A removal answered not_ours for a
 // path the agent no longer records can so be told apart from one whose
 // file was removed already (its answer lost in a crash, say): nothing is
-// there. An error says the path could not be looked at (a file or a link
-// on the way, a refusal of the system); it is never true then.
+// there. Otherwise the error is a *Refusal, never the system's own text:
+// the path's refusal, denied (a file, a link or a junction on the way) or
+// in_use (the system will not let the agent look); never true then.
 func (w *Writer) Gone(path string) (bool, error) {
+	if _, err := w.check(path); err != nil {
+		return false, err
+	}
 	t, err := w.lookup(path)
 	if err != nil {
-		return false, err
+		return false, cannotLook(path, err)
 	}
 	if t.parent == "" {
 		return true, nil
+	}
+	if _, err := w.check(t.key); err != nil {
+		return false, resolvesTo(t.key)
 	}
 	root, _, err := openDirNoFollow(t.parent)
 	if errors.Is(err, fs.ErrNotExist) {
 		return true, nil
 	}
 	if err != nil {
-		return false, err
+		return false, cannotLook(t.requested, err)
 	}
 	defer root.Close()
 	_, err = root.Lstat(t.base)
 	if errors.Is(err, fs.ErrNotExist) {
 		return true, nil
 	}
-	return false, err
+	if err != nil {
+		return false, cannotLook(t.requested, err)
+	}
+	return false, nil
+}
+
+// cannotLook is err as a *Refusal for p.
+func cannotLook(p string, err error) error {
+	var r *Refusal
+	if errors.As(err, &r) {
+		return r
+	}
+	if busy(err) {
+		return &Refusal{Reason: "in_use", Detail: p + " cannot be looked at: the system does not let the agent"}
+	}
+	return &Refusal{Reason: "denied", Detail: p + " cannot be looked at (a file, a link or a junction on the way, or the system refuses)"}
 }
