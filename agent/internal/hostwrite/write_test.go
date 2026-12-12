@@ -1193,3 +1193,26 @@ func TestStatusDoesNotWaitForAStuckWrite(t *testing.T) {
 		t.Fatalf("after the write: %+v", st)
 	}
 }
+
+// A file planted between the record and the exclusive create, and gone
+// again before the writer looks at the name, is still a refusal: the
+// create said something was there.
+func TestAPlantedFileGoneAgainIsStillNotOurs(t *testing.T) {
+	f := setup(t)
+	p := f.path("notes.txt")
+	replace(t, &hook, func(point, _, _ string) {
+		switch point {
+		case pointBeforeCreate:
+			writeFile(t, p, "planted")
+		case pointCreateRefused:
+			if err := os.Remove(p); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+	_, err := f.w.Create(p, []byte("x"), "deployment:t1")
+	refusal(t, err, "exists_not_ours")
+	if len(f.manifest(t)) != 0 {
+		t.Fatal("the entry was kept")
+	}
+}

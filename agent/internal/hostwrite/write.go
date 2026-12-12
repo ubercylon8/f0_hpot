@@ -113,6 +113,7 @@ const (
 	pointBeforeCreate   = "before-create"   // the entry is recorded; the exclusive create is next
 	pointBeforeRename   = "before-rename"   // a replacement is written and recorded; the rename is next
 	pointBeforeRemove   = "before-remove"   // the file was hashed; it is about to be moved aside
+	pointCreateRefused  = "create-refused"  // the exclusive create failed; the name is about to be looked at
 )
 
 // runtimeDenied is extraDenied for an operating system, an environment and
@@ -345,12 +346,17 @@ func (w *Writer) createNew(root *os.Root, parent os.FileInfo, t target, i int, d
 	hook(pointBeforeCreate, t.parent, t.base)
 	if err := writeNew(root, t.base, parent, data); err != nil {
 		undo()
-		// The exclusive create failed and something is at the name now:
-		// planted in the race. Linux says EEXIST; Windows may say "is a
-		// directory" or "access denied" instead, so the name is looked at
-		// rather than the error.
+		// The exclusive create failed because something was planted at the
+		// name in the race. "Exists" says so whatever is at the name now
+		// (the planted thing may be gone again); Windows may say "is a
+		// directory" or "access denied" instead, so then the name is
+		// looked at.
 		var ce *createError
 		if errors.As(err, &ce) {
+			hook(pointCreateRefused, t.parent, t.base)
+			if errors.Is(err, fs.ErrExist) {
+				return "", w.notOurs(t)
+			}
 			if _, lerr := root.Lstat(t.base); lerr == nil || !errors.Is(lerr, fs.ErrNotExist) {
 				return "", w.notOurs(t)
 			}
