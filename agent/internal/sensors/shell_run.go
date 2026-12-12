@@ -182,7 +182,10 @@ func (s *shellSession) runList(body string, stdin []byte, piped bool, out, errw 
 		if e.gone() || e.discard {
 			break
 		}
-		if script {
+		// So are the commands of bash -c's text, a substitution or a
+		// group once the report of the command that holds them was cut:
+		// what the cut hid is reported.
+		if script || e.reportCut && (e.nest == 1 || e.depth > 0) {
 			e.spendLine()
 			s.reportScriptCommand(item.text)
 		}

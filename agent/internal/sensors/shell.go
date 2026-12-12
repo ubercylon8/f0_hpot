@@ -137,6 +137,7 @@ type shellEnv struct {
 	nestName    string             // the child shell's name: bash, sh or dash
 	discard     bool               // an expansion failed: the rest of the line is dropped
 	scriptLines bool               // the child shell runs a script from standard input: its commands are reported
+	reportCut   bool               // a command of the line was cut when reported: the commands it runs are reported
 	heredocs    []shellHeredocBody // the bodies of the line's here-documents, not yet read
 	tmpCache    []string           // tmpDirs, for tmpBoot
 	tmpBoot     time.Time          // the boot tmpCache is for
@@ -647,6 +648,7 @@ func (s *shellSession) runLine(line string) (status int, ran, end bool) {
 			ev.Detail["unterminated"] = true
 		}
 		ev.raw, ev.item = raw, s.seq
+		e.reportCut = shellReportCut(raw)
 		s.pending = &ev
 		e.command = raw
 		if complete && !e.gone() && !e.discard && !(item.op == "&&" && status != 0 || item.op == "||" && status == 0) {
@@ -732,21 +734,40 @@ func (s *shellSession) report(ev shellEvent) {
 	}
 }
 
-// reportScriptCommand reports a command of a script a child shell runs
-// from its standard input, after the command that started it: as the
-// line's own commands are, with via naming the shell. Empty ones and
-// comments are not reported.
+// shellReportCut reports whether raw is cut when reported (cleaned, then
+// cut to shellMaxLine bytes).
+func shellReportCut(raw string) bool {
+	// Cleaning makes a byte at most three.
+	return 3*len(raw) > shellMaxLine && len(reportText(raw, 3*len(raw)+3)) > shellMaxLine
+}
+
+// reportScriptCommand reports a command a child shell runs (from a
+// script on its standard input, or from text whose report was cut), after
+// the command that started it: as the line's own commands are, with via
+// naming the shell, "substitution" or "group". Empty ones and comments are
+// not reported.
 func (s *shellSession) reportScriptCommand(text string) {
 	text = strings.TrimSpace(text)
 	if text == "" || strings.HasPrefix(text, "#") {
 		return
 	}
+	e := s.env
+	via := e.nestName
+	switch {
+	case e.nest == 0:
+		via = "group"
+	case via == "":
+		via = "substitution"
+	}
+	if shellReportCut(text) {
+		e.reportCut = true // what this one's cut hides is reported in turn
+	}
 	s.flush()
 	s.seq++
 	ev := s.event("command", map[string]interface{}{
 		"seq": s.seq,
-		"pty": s.env.PTY,
-		"via": s.env.nestName,
+		"pty": e.PTY,
+		"via": via,
 	})
 	ev.raw, ev.item = text, s.seq
 	s.report(ev)
