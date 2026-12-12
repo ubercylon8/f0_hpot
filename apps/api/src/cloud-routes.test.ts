@@ -331,7 +331,7 @@ describe("the cloud routes", () => {
     const azure = await s.mkToken("azure_config");
     const az = await s.module(azure);
     expect(az.statusCode).toBe(200);
-    const azSecret = new RegExp(`"${ORIGIN.replace(/[.\\/]/g, "\\$&")}/${azure}/azure/([A-Za-z0-9_-]{43})"`).exec(az.body)?.[1];
+    const azSecret = /^([A-Za-z0-9_-]{43})"/.exec(az.body.split(`"${ORIGIN}/${azure}/azure/`)[1] ?? "")?.[1];
     expect(azSecret).toBeDefined();
     expect(azSecret).not.toBe(ingest);
 
