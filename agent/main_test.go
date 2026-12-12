@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -928,5 +929,56 @@ func TestARemovalTheWriterRefusesIsReportedRefused(t *testing.T) {
 	}
 	if _, err := os.Lstat(p); err != nil {
 		t.Fatalf("the file went: %v", err)
+	}
+}
+
+// A removal the path rule refuses for its form (relative, a . or ..
+// component, a bad character; on Windows a network share or a device
+// path) is answered with that refusal and nothing is looked up by it: on
+// Windows a lookup of \\host\share\x would make the agent connect to the
+// host. A path the rule denies is compared with the sensors' paths as
+// written only, and the writer answers it not_ours without looking.
+func TestARemovalThePathRuleRefusesIsAnsweredWithoutTouchingIt(t *testing.T) {
+	f := newHostFixture(t)
+	var looked []string
+	record := func(p string) { looked = append(looked, p) }
+	prevEval, prevStat := hostEvalSymlinks, hostStat
+	hostEvalSymlinks = func(p string) (string, error) { record(p); return prevEval(p) }
+	hostStat = func(p string) (os.FileInfo, error) { record(p); return prevStat(p) }
+	t.Cleanup(func() { hostEvalSymlinks, hostStat = prevEval, prevStat })
+	watched := filepath.Join(f.dir, "watched.txt")
+	inUse := []api.SensorSpec{
+		{ID: "s1", Kind: "file_watch", Enabled: true, Config: map[string]interface{}{"path": watched}},
+		{ID: "s2", Kind: "planted_credential", Enabled: true, Config: map[string]interface{}{"path": filepath.Join(f.dir, "creds.txt")}},
+	}
+	for _, c := range []struct{ path, reason, mark string }{
+		{"zq7rel/x", "not_absolute", "zq7rel"},
+		{"/zq7dots/../x", "bad_segment", "zq7dots"},
+		{"/zq7bad/x\x01", "bad_character", "zq7bad"},
+		{"/etc/zq7denied/x", "denied", "zq7denied"},
+		// Cleaned, it is the watched file: still the rule's answer.
+		{f.dir + "/zq7up/../watched.txt", "bad_segment", "zq7up"},
+	} {
+		looked = nil
+		got := removeFiles([]api.Removal{{ID: "brc_9", Path: c.path}}, inUse, f.w)
+		if c.reason == "denied" {
+			// Never the agent's: the writer records no denied path.
+			if len(got) != 1 || got[0].Outcome != "not_ours" {
+				t.Errorf("%q: %+v; want not_ours", c.path, got)
+			}
+		} else if len(got) != 1 || got[0].Outcome != "refused" || !strings.Contains(got[0].Error, "path refused ("+c.reason+")") {
+			t.Errorf("%q: %+v; want refused (%s)", c.path, got, c.reason)
+		}
+		for _, p := range looked {
+			if strings.Contains(p, c.mark) {
+				t.Errorf("%q: looked up %q", c.path, p)
+			}
+		}
+	}
+	// An acceptable path is still compared through its links.
+	looked = nil
+	removeFiles([]api.Removal{{ID: "brc_10", Path: filepath.Join(f.dir, "other.txt")}}, inUse, f.w)
+	if !slices.ContainsFunc(looked, func(p string) bool { return strings.Contains(p, f.dir) }) {
+		t.Errorf("an acceptable path was not resolved: %q", looked)
 	}
 }

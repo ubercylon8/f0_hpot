@@ -438,7 +438,20 @@ func removeFiles(removals []api.Removal, inUse []api.SensorSpec, w *hostwrite.Wr
 	out := make([]api.RemovalResult, 0, len(removals))
 	for _, r := range removals {
 		res := api.RemovalResult{ID: r.ID}
-		if sensorUses(platform, inUse, r.Path) {
+		// The rule first: a path it refuses for its form (relative, . or
+		// .., a bad character, on Windows a network share or a device
+		// path) is answered with that refusal and never looked up (a
+		// lookup of \\host\share\x is a connection to the host). A path
+		// it denies is compared with the sensors' paths as written only;
+		// the writer refuses it.
+		_, ruleErr := hostwrite.CheckPath(platform, r.Path)
+		var refusal *hostwrite.Refusal
+		if ruleErr != nil && (!errors.As(ruleErr, &refusal) || refusal.Reason != "denied") {
+			res.Outcome, res.Error = "refused", ruleErr.Error()
+			out = append(out, res)
+			continue
+		}
+		if sensorUses(platform, inUse, r.Path, ruleErr == nil) {
 			res.Outcome, res.Error = "refused", r.Path+": a configured sensor still plants or watches it; nothing was removed"
 			out = append(out, res)
 			continue
@@ -472,17 +485,22 @@ func removeFiles(removals []api.Removal, inUse []api.SensorSpec, w *hostwrite.Wr
 // the parent's links resolved, in the path rule's normal form, and
 // case-folded where the file system ignores case), or when both exist and
 // are the same file. Taking two paths for one file when they are not only
-// refuses a removal.
-func sensorUses(platform string, specs []api.SensorSpec, path string) bool {
+// refuses a removal. path is looked up on the host (its parent's links,
+// the same-file test) only when lookUp is set: the caller sets it for a
+// path the rule accepts.
+func sensorUses(platform string, specs []api.SensorSpec, path string, lookUp bool) bool {
 	same := func(a, b string) bool {
-		forms := pathForms(platform, a)
-		for _, f := range pathForms(platform, b) {
+		forms := pathForms(platform, a, lookUp)
+		for _, f := range pathForms(platform, b, true) {
 			if slices.Contains(forms, f) {
 				return true
 			}
 		}
-		x, errA := os.Stat(a)
-		y, errB := os.Stat(b)
+		if !lookUp {
+			return false
+		}
+		x, errA := hostStat(a)
+		y, errB := hostStat(b)
 		return errA == nil && errB == nil && os.SameFile(x, y)
 	}
 	for _, s := range specs {
@@ -503,8 +521,9 @@ func sensorUses(platform string, specs []api.SensorSpec, path string) bool {
 // pathForms is p in the path rule's normal form as written and with its
 // parent directory's links resolved, folded on the platforms whose file
 // systems ignore case. A path the rule refuses (a file_watch path under
-// /etc, say) is compared cleaned instead.
-func pathForms(platform, p string) []string {
+// /etc, say) is compared cleaned instead. Without lookUp the host is not
+// asked: the form as written only.
+func pathForms(platform, p string, lookUp bool) []string {
 	var out []string
 	add := func(q string) {
 		n, err := hostwrite.CheckPath(platform, q)
@@ -522,11 +541,20 @@ func pathForms(platform, p string) []string {
 		}
 	}
 	add(p)
-	if dir, err := filepath.EvalSymlinks(filepath.Dir(p)); err == nil {
+	if !lookUp {
+		return out
+	}
+	if dir, err := hostEvalSymlinks(filepath.Dir(p)); err == nil {
 		add(filepath.Join(dir, filepath.Base(p)))
 	}
 	return out
 }
+
+// The lookups sensorUses makes on the host, which tests watch.
+var (
+	hostEvalSymlinks = filepath.EvalSymlinks
+	hostStat         = os.Stat
+)
 
 // releaseArtifactName is the manifest key for this platform's binary. It
 // must match what the release build produces — including the .exe suffix on
