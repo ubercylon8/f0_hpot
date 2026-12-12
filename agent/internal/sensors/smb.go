@@ -1,3 +1,6 @@
+// Copyright 2026 The f0_hpot Authors
+// SPDX-License-Identifier: Apache-2.0
+
 package sensors
 
 import (
