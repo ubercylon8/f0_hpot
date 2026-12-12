@@ -155,6 +155,7 @@ func TestPlantedCredentialReportsATamperOnceAndWatchesAgainWhenItIsUndone(t *tes
 			other := filepath.Join(f.dir, "other.txt")
 			oldFile(t, other, "someone else's\n")
 			otherBefore := stampOf(t, other)
+			readable := readsSeenHere(t, f)
 			done, triggers, rec := runPlanted(t, map[string]interface{}{"path": p, "content": "svc / x\n", "interval_seconds": float64(1)})
 			waitFor(t, 10*time.Second, "the file to be planted", func() bool { return len(f.manifest(t)) == 1 })
 			time.Sleep(300 * time.Millisecond) // into the watch
@@ -188,7 +189,7 @@ func TestPlantedCredentialReportsATamperOnceAndWatchesAgainWhenItIsUndone(t *tes
 				t.Fatalf("the link's target was touched: %+v -> %+v", otherBefore, after)
 			}
 			holds(t, other, "someone else's\n")
-			if !readsAreDetectable(f.w, p) {
+			if !readable {
 				return // the watch is back; reads are not visible on this file system
 			}
 			before := len(triggers())
@@ -208,6 +209,19 @@ func TestPlantedCredentialReportsATamperOnceAndWatchesAgainWhenItIsUndone(t *tes
 			stillRunning(t, done)
 		})
 	}
+}
+
+// readsSeenHere says whether a read moves a file's access time in f's
+// directory, probed on a file of its own (removed after), never on a
+// watched one: probing sets its times, a change the sensor would see.
+func readsSeenHere(t *testing.T, f *plantedFixture) bool {
+	t.Helper()
+	probe := plantFile(t, f, "probe.txt", "x")
+	seen := readsAreDetectable(f.w, probe)
+	if out, err := f.w.Remove(probe); err != nil || out != hostwrite.Removed {
+		t.Fatalf("removing the probe: %v %v", out, err)
+	}
+	return seen
 }
 
 // newTriggers is what was reported after the first n triggers.
@@ -231,18 +245,21 @@ func TestPlantedCredentialAChangeInPlaceIsOneIncidentWithTheRefusal(t *testing.T
 		name     string
 		putTimes bool
 		wantRead bool
+		sameSize bool // other bytes, as many: only the change time tells
 	}{
-		{"times as the change left them", false, true},
-		{"times put back after the change", true, false},
+		{"times as the change left them", false, true, false},
+		{"times put back after the change", true, false, false},
+		{"same size, times put back after the change", true, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := plantedSetup(t)
 			p := filepath.Join(f.dir, "creds.txt")
+			readable := readsSeenHere(t, f)
 			done, triggers, rec := runPlanted(t, map[string]interface{}{"path": p, "content": content, "interval_seconds": float64(1)})
 			waitFor(t, 10*time.Second, "the file to be planted", func() bool { return len(f.manifest(t)) == 1 })
 			time.Sleep(1500 * time.Millisecond) // into the watch
 
-			if tc.wantRead && readsAreDetectable(f.w, p) {
+			if tc.wantRead && readable {
 				n := len(triggers())
 				if _, err := os.ReadFile(p); err != nil {
 					t.Fatal(err)
@@ -264,11 +281,15 @@ func TestPlantedCredentialAChangeInPlaceIsOneIncidentWithTheRefusal(t *testing.T
 			atime, err := time.Parse(time.RFC3339Nano, atimeOf(fi))
 			must(t, err)
 			mtime := fi.ModTime()
-			h, err := os.OpenFile(p, os.O_WRONLY|os.O_APPEND, 0)
-			must(t, err)
-			_, err = h.WriteString("old, ask someone\n")
-			must(t, err)
-			must(t, h.Close())
+			if tc.sameSize {
+				must(t, os.WriteFile(p, []byte("svc / y\n"), 0o600)) // the same file, rewritten
+			} else {
+				h, err := os.OpenFile(p, os.O_WRONLY|os.O_APPEND, 0)
+				must(t, err)
+				_, err = h.WriteString("old, ask someone\n")
+				must(t, err)
+				must(t, h.Close())
+			}
 			if tc.putTimes {
 				must(t, os.Chtimes(p, atime, mtime))
 			}
@@ -305,6 +326,29 @@ func TestPlantedCredentialAChangeInPlaceIsOneIncidentWithTheRefusal(t *testing.T
 			stillRunning(t, done)
 		})
 	}
+}
+
+// A change of the file's metadata alone (its mode, here) moves only its
+// change time: a modification, not a read; its bytes are as planted, so
+// the sensor goes on running.
+func TestPlantedCredentialAMetadataChangeIsAModificationNotARead(t *testing.T) {
+	f := plantedSetup(t)
+	p := filepath.Join(f.dir, "creds.txt")
+	done, triggers, rec := runPlanted(t, map[string]interface{}{"path": p, "content": "svc / x\n", "interval_seconds": float64(1)})
+	waitFor(t, 10*time.Second, "the file to be planted", func() bool { return len(f.manifest(t)) == 1 })
+	time.Sleep(1500 * time.Millisecond)
+	n := len(triggers())
+	must(t, os.Chmod(p, 0o640))
+	waitFor(t, 10*time.Second, "the change to be reported", func() bool { return len(triggers()) > n })
+	time.Sleep(1500 * time.Millisecond)
+	got := newTriggers(triggers(), n)
+	if len(got) != 1 || got[0].Detail["access"] != "bait_file_modified" || got[0].Detail["refusal"] != nil {
+		t.Fatalf("a mode change reported %+v; want one bait_file_modified without a refusal", got)
+	}
+	if s := rec.snapshot(); s.State != stateRunning {
+		t.Fatalf("the sensor is %+v; want running", s)
+	}
+	stillRunning(t, done)
 }
 
 // A local user who flips the file every millisecond gets at most one

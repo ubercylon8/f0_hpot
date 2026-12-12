@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -225,11 +226,12 @@ func (PlantedCredentialSensor) Start(ctx context.Context, cfg map[string]interfa
 			continue // in use, or a transient error: the next tick looks again
 		}
 		if cur != baseline {
-			// mtime unchanged but the signature moved => the file was read,
-			// not written. Worth distinguishing: a read is the classic
-			// credential-harvesting signal, a write is tampering.
+			// Only the access time moved => the file was read, not written.
+			// Worth distinguishing: a read is the classic
+			// credential-harvesting signal, a write (or a change of its
+			// metadata, which moves the change time) is tampering.
 			access := "bait_file_read"
-			if mtimePart(cur) != mtimePart(baseline) {
+			if !onlyAccessMoved(baseline, cur) {
 				access = "bait_file_modified"
 			}
 			detail := map[string]interface{}{
@@ -326,7 +328,10 @@ func plant(ctx context.Context, w *hostwrite.Writer, path string, data []byte, o
 // only atime. (The sensor backdates atime when planting so the first read
 // registers even under relatime.) Where atime is unavailable — Windows, or a
 // noatime mount — atimeOf returns "" and this degrades to mtime-only. The
-// size is in it too, so a change whose times were put back still shows. The
+// size and the change time are in it too (st_ctime on unix, ChangeTime of
+// FILE_BASIC_INFO on Windows: set by the system only), so a rewrite whose
+// times were put back still shows, whatever its size. The sensor's own
+// SetTimes moves the change time too: it takes a new baseline after. The
 // file is described through the writer, which reads none of its bytes and
 // follows no link.
 func statSignature(w *hostwrite.Writer, path string) (string, error) {
@@ -334,7 +339,11 @@ func statSignature(w *hostwrite.Writer, path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return st.ModTime().UTC().Format(time.RFC3339Nano) + "|" + atimeOf(st) + "|" + strconv.FormatInt(st.Size(), 10), nil
+	ctime := ""
+	if c, ok := hostwrite.ChangeTime(st); ok {
+		ctime = c.UTC().Format(time.RFC3339Nano)
+	}
+	return st.ModTime().UTC().Format(time.RFC3339Nano) + "|" + atimeOf(st) + "|" + strconv.FormatInt(st.Size(), 10) + "|" + ctime, nil
 }
 
 func defaultBaitContent(label string) string {
@@ -362,6 +371,17 @@ func mtimePart(sig string) string {
 		return sig[:i]
 	}
 	return sig
+}
+
+// onlyAccessMoved says whether two signatures differ in their access time
+// (the second field) alone.
+func onlyAccessMoved(a, b string) bool {
+	x, y := strings.Split(a, "|"), strings.Split(b, "|")
+	if len(x) != len(y) || len(x) < 2 {
+		return false
+	}
+	x[1], y[1] = "", ""
+	return slices.Equal(x, y)
 }
 
 // armAtime pushes atime behind mtime so the next read is guaranteed to

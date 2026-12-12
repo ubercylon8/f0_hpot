@@ -51,6 +51,33 @@ func TestSetTimesAndStatOnARecordedFile(t *testing.T) {
 	}
 }
 
+// Stat gives the file's change time (ChangeTime) on every platform; it
+// moves when the file's metadata does (here, its times set).
+func TestStatGivesTheChangeTime(t *testing.T) {
+	f := setup(t)
+	p := f.path("c.txt")
+	mustCreate(t, f.w, p, "x", Created)
+	fi, err := f.w.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c0, ok := ChangeTime(fi)
+	if !ok || c0.IsZero() {
+		t.Fatalf("no change time in %T", fi.Sys())
+	}
+	time.Sleep(50 * time.Millisecond)
+	old := time.Now().Add(-48 * time.Hour)
+	if err := f.w.SetTimes(p, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err = f.w.Stat(p); err != nil {
+		t.Fatal(err)
+	}
+	if c1, ok := ChangeTime(fi); !ok || !c1.After(c0) {
+		t.Fatalf("change time %v -> %v (%v); want later", c0, c1, ok)
+	}
+}
+
 func TestSetTimesStatAndReadProbeRefuseWhatIsNotRecorded(t *testing.T) {
 	f := setup(t)
 	theirs := f.path("theirs.txt")

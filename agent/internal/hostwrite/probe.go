@@ -54,7 +54,8 @@ func (w *Writer) SetTimes(path string, atime, mtime time.Time) error {
 // size and mode, in the FileInfo os.Stat would give for it (Sys() included,
 // so the access time can be read). It reads none of the file's bytes, so it
 // does not move the access time itself. Refusals and a gone file as for
-// SetTimes; a changed file is described all the same.
+// SetTimes; a changed file is described all the same. Its change time,
+// which only the system sets, is given by ChangeTime.
 func (w *Writer) Stat(path string) (fs.FileInfo, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -67,7 +68,10 @@ func (w *Writer) Stat(path string) (fs.FileInfo, error) {
 	if busy(err) {
 		return nil, w.inUse(t, "read")
 	}
-	return fi, err
+	if err != nil {
+		return nil, err
+	}
+	return withChangeTime(f, fi), nil
 }
 
 // ReadProbe reads one byte of the file at path, which must be recorded,
