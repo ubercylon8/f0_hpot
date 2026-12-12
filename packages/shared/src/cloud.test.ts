@@ -88,6 +88,7 @@ describe("cloud constants", () => {
       "cloud_token_invalid",
       "cloud_not_armed",
       "cloud_token_in_use",
+      "cloud_token_planted",
       "token_inactive",
       "gateway_origin_not_https",
     ]);
