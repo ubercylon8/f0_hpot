@@ -63,7 +63,10 @@ export const HOST_WRITE_REFUSAL_WORDS: Readonly<Record<HostWriteRefusal, string>
  * it. Null otherwise: the text is then shown as it is.
  */
 export function writeRefusalIn(text: string): HostWriteRefusal | null {
-  const named = /path refused \(([a-z_]{1,40})\)/.exec(text)?.[1];
+  // At the start only (after the outcome the API puts before a removal's
+  // text, `refused: `): the writer's sentence begins so, and a reason named
+  // later in the agent's text (a path that spells one) is not its reason.
+  const named = /^(?:(?:refused|not_ours|changed): )?path refused \(([a-z_]{1,40})\)/.exec(text)?.[1];
   if (named !== undefined) {
     const parsed = hostWriteRefusalSchema.safeParse(named);
     if (parsed.success) return parsed.data;

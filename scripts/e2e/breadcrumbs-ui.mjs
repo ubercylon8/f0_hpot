@@ -15,8 +15,10 @@
  * sensor editor, which never shows a breadcrumb; the deployment form,
  * which starts empty and checks the host path rule; every text that comes
  * from an agent (host names, errors, notes, the host writer's error) shown
- * inert; and the built console under the deployment's
- * Content-Security-Policy.
+ * inert; the Breadcrumbs page, where an orphaned or abandoned breadcrumb
+ * is still found; an incident whose credential came from a breadcrumb,
+ * marked in the list and named in its detail; and the built console under
+ * the deployment's Content-Security-Policy.
  *
  * Needs the demo stack running and seeded (AGENTS.md, Commands):
  *
@@ -25,6 +27,8 @@
 import {
   API,
   CONSOLE,
+  KEY,
+  agentReport,
   apiJson,
   builtConsoleUnderCsp,
   count429,
@@ -201,6 +205,9 @@ function form(drawer) {
   };
 }
 
+/** Whether the plant button refuses a click: it is aria-disabled, never disabled, so it keeps focus. */
+const inactive = async (locator) => (await locator.getAttribute("aria-disabled")) === "true";
+
 /** Whether the element `locator` finds has focus. */
 const focused = (locator) => locator.evaluate((el) => el === document.activeElement);
 
@@ -257,12 +264,13 @@ try {
       const suggested = await f.path.inputValue();
       if (!suggested.includes("<user>")) throw new Error(`${p.kind}: the suggestion ${suggested} names no <user>`);
       await drawer.getByText("Replace <user> with the name of a user on this host.").waitFor();
-      if (!(await f.plant.isDisabled())) throw new Error(`${p.kind}: plant is enabled with <user> in the path`);
+      if (!(await inactive(f.plant))) throw new Error(`${p.kind}: plant is enabled with <user> in the path`);
       const path = suggested.replace("<user>", "alice");
       await f.path.fill(path);
       if (p.kind === "rdp_file") await drawer.getByText(/It carries no password, so an incident is tied to this breadcrumb by its user name only/).waitFor();
       await f.plant.click();
       await page.getByText("Breadcrumb stored: the agent plants it on its next heartbeat").first().waitFor();
+      if (!(await focusedSoon(f.plant))) throw new Error(`${p.kind}: focus left the plant button`);
       const r = crumbRow(drawer, path);
       await r.waitFor();
       await r.getByText("pending", { exact: true }).waitFor();
@@ -281,7 +289,7 @@ try {
     await f.target.selectOption(`${target.agentId}/${targetTokens.rdp}`);
     await f.path.fill("/etc/cron.d/backup");
     await drawer.getByText(/This location is never written/).waitFor();
-    if (!(await f.plant.isDisabled())) throw new Error("plant is enabled for a denied path");
+    if (!(await inactive(f.plant))) throw new Error("plant is enabled for a denied path");
     if ((await f.path.getAttribute("aria-invalid")) !== "true") throw new Error("the path is not marked invalid");
     await f.path.fill("notes/x.txt");
     await drawer.getByText(/The path must be absolute/).waitFor();
@@ -291,7 +299,7 @@ try {
     await f.username.fill("");
     await f.targetHost.fill("[2001:db8::1]");
     await drawer.getByText("An rdp target cannot be named by an IPv6 address: give a host name or an IPv4 address.").waitFor();
-    if (!(await f.plant.isDisabled())) throw new Error("plant is enabled for an IPv6 rdp target");
+    if (!(await inactive(f.plant))) throw new Error("plant is enabled for an IPv6 rdp target");
     const described = (await f.targetHost.getAttribute("aria-describedby")) ?? "";
     if (described === "") throw new Error("the target host field is not described by its issue");
     await f.targetHost.fill("");
@@ -323,8 +331,13 @@ try {
     if (!(await focused(f.username))) throw new Error("username_in_use: focus is not on the user name");
     await f.username.fill("");
 
-    // A target whose agent's host name cannot be written into a file.
+    // Each target option names its agent's short id beside the host name, as text.
     await f.kind.selectOption("credentials_note");
+    const optionText = await f.target.locator(`option[value="${hostile.agentId}/${hostileTokens.ssh}"]`).textContent();
+    if (!optionText?.includes(`(${hostile.agentId.slice(0, 12)})`)) throw new Error(`the option reads ${optionText}`);
+    if (!optionText.includes("<img/src=x/onerror=window.__pwned=1>")) throw new Error("the option does not show the host name as text");
+
+    // A target whose agent's host name cannot be written into a file.
     await f.target.selectOption(`${hostile.agentId}/${hostileTokens.ssh}`);
     await f.path.fill(`/home/alice/notes/e2e-${RUN}.txt`);
     await f.plant.click();
@@ -338,16 +351,42 @@ try {
     await crumbRow(drawer, `e2e-${RUN}.txt`).waitFor();
     await assertInert(page, drawer);
 
-    // A code the console does not know: shown as itself, its message as text.
+    // The API names the reason of a refused path (the form checks the same
+    // rule first, so the console gets the API's own answer, replayed).
+    const denied = await fetchPaced(`${API}/api/v1/agents/${planter.agentId}/breadcrumbs`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${KEY}` },
+      body: JSON.stringify({ kind: "credentials_note", path: "/etc/cron.d/e2e", target: { agentId: target.agentId, tokenId: targetTokens.ssh } }),
+    });
+    const deniedBody = await denied.json();
+    if (denied.status !== 400 || deniedBody.error !== "path_refused" || deniedBody.reason !== "denied") {
+      throw new Error(`a denied path answers ${denied.status} ${JSON.stringify(deniedBody)}`);
+    }
+
+    // Answers replayed to the console: path_refused, host_writes_unavailable
+    // (said once), and a code the console does not know (shown as itself, as text).
     const plantUrl = (url) => url.pathname === `/api/v1/agents/${planter.agentId}/breadcrumbs`;
+    let next = null;
     await page.route(plantUrl, (route) =>
-      route.request().method() === "POST"
-        ? route.fulfill({ status: 409, json: { error: "e2e_unknown_code", message: "<b>bold</b> refused" } })
-        : route.fallback(),
+      route.request().method() === "POST" && next !== null ? route.fulfill(next) : route.fallback(),
     );
     try {
       await f.path.fill(`/home/alice/notes/e2e-${RUN}-2.txt`);
       await f.targetHost.fill("srv03");
+      next = { status: 400, json: deniedBody };
+      await f.plant.click();
+      await drawer.getByRole("alert").filter({ hasText: /Not planted: This location is never written/ }).waitFor();
+      if (!(await focused(f.path))) throw new Error("path_refused: focus is not on the path");
+      next = {
+        status: 409,
+        json: { error: "host_writes_unavailable", message: `this agent's host writer reports "full": it plants nothing until that is resolved` },
+      };
+      await f.plant.click();
+      const writer = drawer.getByRole("alert").filter({ hasText: "host writer" });
+      await writer.waitFor();
+      const said = (await writer.textContent()) ?? "";
+      if (said.split("it plants nothing").length !== 2 || !said.includes('reports "full"')) throw new Error(`the refusal reads: ${said}`);
+      next = { status: 409, json: { error: "e2e_unknown_code", message: "<b>bold</b> refused" } };
       await f.plant.click();
       await drawer.getByRole("alert").filter({ hasText: "e2e_unknown_code: <b>bold</b> refused" }).waitFor();
       await assertInert(page, drawer);
@@ -359,7 +398,7 @@ try {
   await check("an agent without a host-write record cannot plant, and says why", async () => {
     const drawer = await openDrawer(page, OLD);
     await drawer.getByText(/this agent's release cannot plant breadcrumbs/).waitFor();
-    if (!(await form(drawer).plant.isDisabled())) throw new Error("plant is enabled");
+    if (!(await inactive(form(drawer).plant))) throw new Error("plant is enabled");
     await drawer.getByText("No breadcrumbs yet: plant one above.").waitFor();
   });
 
@@ -410,6 +449,10 @@ try {
     await assertInert(page, page.locator("table").first());
   });
 
+  // Run after another suite, the one-minute request budget every request
+  // from 127.0.0.1 shares can be spent: wait it out before each heavy check.
+  await waitForRateBudget();
+
   await check("Reveal shows the password in its dialog only, by keyboard, and forgets it on close", async () => {
     const listed = await listCrumbs(planter.agentId);
     const note = listed.find((c) => c.kind === "credentials_note");
@@ -426,14 +469,32 @@ try {
     const password = ((await value.textContent()) ?? "").trim();
     if (password.length < 12) throw new Error(`the dialog shows "${password.length}" characters`);
     if (!(await dialog.evaluate((el) => el.contains(document.activeElement)))) throw new Error("focus is not in the dialog");
+    // Not inside any live region: a screen reader does not read it out when it arrives.
+    const live = await value.evaluate((el) => {
+      for (let n = el; n !== null; n = n.parentElement) {
+        const role = n.getAttribute("role");
+        if (n.hasAttribute("aria-live") || role === "status" || role === "alert" || role === "log") return n.outerHTML.slice(0, 80);
+      }
+      return null;
+    });
+    if (live !== null) throw new Error(`the password is inside a live region: ${live}`);
     // Nowhere else: not the title, the address, storage, a toast, or any other answer the console got.
     if ((await keptValues(page)).some((v) => v.includes(password))) throw new Error("the password was kept outside the dialog");
     const toasts = (await page.locator("[data-sonner-toast]").allTextContents()).join(" ");
     if (toasts.includes(password)) throw new Error("a toast holds the password");
     const carrying = answers.filter((a) => a.body.includes(password)).map((a) => a.url);
     if (carrying.length > 0) throw new Error(`answers other than the reveal carry it: ${carrying.join(", ")}`);
+    // Copied, then closed: the console says the clipboard still holds it.
+    await page.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin: new URL(CONSOLE).origin });
+    await dialog.getByRole("button", { name: "copy", exact: true }).click();
+    await dialog.getByText("copied", { exact: true }).waitFor();
+    if ((await page.evaluate(() => navigator.clipboard.readText())) !== password) throw new Error("copy did not copy the password");
+    await dialog.getByRole("button", { name: "close and forget", exact: true }).focus();
     await page.keyboard.press("Escape");
     await dialog.waitFor({ state: "detached" });
+    await page.getByText("The copied value is still on your clipboard: forgetting it here does not clear the clipboard.", { exact: false }).first().waitFor();
+    if (((await page.locator("[data-sonner-toast]").allTextContents()).join(" ")).includes(password)) throw new Error("a toast holds the password");
+    await page.evaluate(() => navigator.clipboard.writeText(""));
     // The drawer is still open, focus is back on Reveal, and the password is gone from the page.
     await drawer.getByRole("heading", { name: "Breadcrumbs" }).waitFor();
     if (!(await focusedSoon(revealButton))) {
@@ -442,8 +503,41 @@ try {
     }
     const text = await page.evaluate(() => document.body.innerText);
     if (text.includes(password)) throw new Error("the password is on the page after the dialog closed");
+
+    // An answer that arrives after its dialog was closed is dropped: no dialog
+    // opens by itself, and the password is nowhere on the page.
+    const revealUrl = (url) => url.pathname === `/api/v1/breadcrumbs/${note.id}/reveal`;
+    // Held back before it reaches the API (a replayed request would lose the
+    // console's origin headers), so the answer arrives after the close.
+    await page.route(revealUrl, async (route) => {
+      await new Promise((r) => setTimeout(r, 1500));
+      await route.continue();
+    });
+    try {
+      const answered = page.waitForResponse((res) => revealUrl(new URL(res.url())));
+      await revealButton.click();
+      await dialog.getByText("revealing…").waitFor();
+      await page.keyboard.press("Escape");
+      await dialog.waitFor({ state: "detached" });
+      // Escape closed the reveal only: the drawer stays open, so the list that asked is still there to receive the answer.
+      await drawer.getByRole("heading", { name: "Breadcrumbs" }).waitFor();
+      const res = await answered;
+      const late = res.status() === 200 ? (await res.json()).password : null;
+      if (typeof late !== "string" || late.length < 12) throw new Error(`the slow reveal answered ${res.status()}, no password`);
+      await page.waitForTimeout(1000);
+      if ((await page.getByRole("dialog", { name: "Breadcrumb password" }).count()) !== 0) throw new Error("a late answer opened the dialog");
+      // (Checked second: an open dialog hides the drawer from role queries.)
+      if ((await drawer.count()) !== 1) throw new Error("the drawer closed: the late answer had no list to reach");
+      if ((await page.evaluate(() => document.body.innerText)).includes(late)) throw new Error("a late answer put the password on the page");
+    } finally {
+      await page.unroute(revealUrl);
+    }
     await page.keyboard.press("Escape");
   });
+
+  // Run after another suite, the one-minute request budget every request
+  // from 127.0.0.1 shares can be spent: wait it out before each heavy check.
+  await waitForRateBudget();
 
   await check("Retire says removal requested until the agent confirms, then retired; a refused removal can be abandoned; a paused token is named", async () => {
     const listed = await listCrumbs(planter.agentId);
@@ -462,6 +556,8 @@ try {
     await r.getByRole("button", { name: "confirm retire", exact: true }).click();
     await page.getByText("Removal requested: the agent removes the file on its next heartbeat").first().waitFor();
     await r.getByText("removal requested", { exact: true }).waitFor();
+    // Retire is gone from the row: focus is on what the row now says.
+    if (!(await focusedSoon(r.getByText("removal requested", { exact: true })))) throw new Error("focus did not return to the row after retire");
     await r.getByText(/it is not confirmed gone yet/).waitFor();
     if ((await r.getByText("retired", { exact: true }).count()) !== 0) throw new Error("retired before the agent confirmed");
     // The agent is sent the removal, and confirms it.
@@ -472,6 +568,12 @@ try {
     await drawer.getByTitle("refresh breadcrumbs").click();
     await r.getByText("retired", { exact: true }).waitFor();
     if ((await r.getByRole("button", { name: "Retire", exact: true }).count()) !== 0) throw new Error("a retired breadcrumb can be retired");
+    // A final breadcrumb is not called broken when its token is paused: nothing is watched any more.
+    await apiJson(`/api/v1/tokens/${ssh.tokenId}/status`, { method: "PATCH", body: JSON.stringify({ status: "paused" }) });
+    await drawer.getByTitle("refresh breadcrumbs").click();
+    await page.waitForTimeout(500);
+    if ((await r.getByText(/reads of this file are not being recorded/).count()) !== 0) throw new Error("a retired breadcrumb is marked broken");
+    await apiJson(`/api/v1/tokens/${ssh.tokenId}/status`, { method: "PATCH", body: JSON.stringify({ status: "active" }) });
     await page.keyboard.press("Escape");
 
     // A removal the agent refuses: "removal refused" with its reason, then abandoned.
@@ -502,6 +604,7 @@ try {
     await r.getByRole("button", { name: "confirm abandon", exact: true }).click();
     await page.getByText(/Abandoned: the file stays on the host/).first().waitFor();
     await r.getByText("abandoned", { exact: true }).waitFor();
+    if (!(await focusedSoon(r.getByText("abandoned", { exact: true })))) throw new Error("focus did not return to the row after abandon");
     // The API's note, naming why the file was left.
     await r.getByText(/was left on the host of agent .*its retirement was refused/).waitFor();
     for (const name of ["Retire", "Abandon…"]) {
@@ -585,7 +688,188 @@ try {
     if (!(await deploy.isDisabled())) throw new Error("deploy is enabled for a denied directory");
     await dir.fill("/home/alice/Documents");
     if ((await drawer.getByText(/This location is never written/).count()) !== 0) throw new Error("a home directory is refused");
+
+    // The API's limit, on the field and in the check.
+    if ((await dir.getAttribute("maxlength")) !== "200") throw new Error(`maxlength is ${await dir.getAttribute("maxlength")}`);
+    await dir.evaluate((el) => el.removeAttribute("maxlength"));
+    await dir.fill(`/home/alice/${"d".repeat(200)}`);
+    await drawer.getByText("The directory is longer than the 200 characters a deployment takes.").waitFor();
+    if (!(await deploy.isDisabled())) throw new Error("deploy is enabled for a directory over the limit");
+
+    // Two refusals the API answers, at the field in words: a directory over
+    // the limit (its own answer, replayed: the field stops it first) and a
+    // breadcrumb's file in the way.
+    const doc2 = await apiJson("/api/v1/tokens", { method: "POST", body: JSON.stringify({ type: "word_doc", memo: `e2e-crumb-deploy2-${RUN}` }) });
+    tokens.push(doc2.id);
+    const tooLong = await fetchPaced(`${API}/api/v1/agents/${planter.agentId}/deploy`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${KEY}` },
+      body: JSON.stringify({ token_id: doc2.id, target_dir: `/home/alice/${"d".repeat(200)}` }),
+    });
+    if (tooLong.status !== 400) throw new Error(`a long directory answers ${tooLong.status}`);
+    const tooLongBody = await tooLong.text();
+    const deployUrl = (url) => url.pathname === `/api/v1/agents/${planter.agentId}/deploy`;
+    let next = null;
+    await page.route(deployUrl, (route) => (next !== null ? route.fulfill(next) : route.fallback()));
+    try {
+      // The form chose an active token itself; the answers are replayed whichever it is.
+      const d = await openDrawer(page, PLANTER);
+      const field = d.getByLabel("Target directory", { exact: true });
+      await field.fill("/home/alice/Documents");
+      next = { status: 400, contentType: "application/json", body: tooLongBody };
+      await d.getByRole("button", { name: "deploy", exact: true }).click();
+      await d.getByRole("alert").filter({ hasText: "Not deployed: The directory is longer than the 200 characters a deployment takes." }).waitFor();
+      next = {
+        status: 409,
+        json: {
+          error: "breadcrumb_path",
+          message: "breadcrumb brc_e2e has its file at /home/alice/Documents/x.docx, which this deployment would write: retire or abandon the breadcrumb first, or deploy to another directory",
+        },
+      };
+      await d.getByRole("button", { name: "deploy", exact: true }).click();
+      await d.getByRole("alert").filter({ hasText: /Not deployed: A breadcrumb's file is at the path this deployment would write/ }).waitFor();
+      const toasts = (await page.locator("[data-sonner-toast]").allTextContents()).join(" ");
+      if (/Too big|breadcrumb_path|brc_e2e/.test(toasts)) throw new Error(`a deploy refusal went to a toast: ${toasts}`);
+    } finally {
+      await page.unroute(deployUrl);
+    }
     await page.keyboard.press("Escape");
+  });
+
+  await check("at 375 px wide, a breadcrumb's Retire is reachable without scrolling sideways", async () => {
+    const ctx = await signedInContext(browser);
+    watch429(ctx);
+    const p = await ctx.newPage();
+    p.setDefaultTimeout(15_000);
+    try {
+      await p.setViewportSize({ width: 375, height: 800 });
+      await p.goto(`${CONSOLE}/agents?agent=${planter.agentId}`);
+      const drawer = p.getByRole("dialog", { name: PLANTER });
+      const retireButton = drawer.getByTestId("breadcrumb-row").getByRole("button", { name: "Retire", exact: true }).first();
+      await retireButton.waitFor();
+      const box = await retireButton.boundingBox();
+      if (box === null || box.x < 0 || box.x + box.width > 375) throw new Error(`Retire is at ${JSON.stringify(box)}`);
+      const sideways = await drawer.evaluate((el) => {
+        const over = [];
+        for (const n of [el, ...el.querySelectorAll("*")]) {
+          // A field's own text scrolls inside it; that is not the page scrolling.
+          if (n.tagName === "INPUT" || n.tagName === "TEXTAREA") continue;
+          if (n.scrollWidth > n.clientWidth + 1 && getComputedStyle(n).overflowX !== "visible" && getComputedStyle(n).overflowX !== "hidden") {
+            over.push(`${n.tagName}.${String(n.className).slice(0, 40)} ${n.scrollWidth}>${n.clientWidth}`);
+          }
+        }
+        return over;
+      });
+      if (sideways.length > 0) throw new Error(`scrolls sideways: ${sideways.slice(0, 3).join(" | ")}`);
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  await waitForRateBudget();
+
+  await check("retiring an agent counts the breadcrumbs it would leave; the Breadcrumbs page still finds them, orphaned or abandoned, inert", async () => {
+    const DOOMED = uniqueHostname("e2e-crumb-doomed");
+    const doomed = await enrollAgent(DOOMED);
+    agents.push(doomed);
+    await setSensors(doomed.agentId, [{ kind: "ssh", enabled: true, config: {} }]);
+    await beat(doomed);
+    const plantOn = (agent, name) =>
+      apiJson(`/api/v1/agents/${agent.agentId}/breadcrumbs`, {
+        method: "POST",
+        body: JSON.stringify({ kind: "credentials_note", path: `/home/alice/notes/${name}-${RUN}.txt`, target: { agentId: target.agentId, tokenId: targetTokens.ssh } }),
+      });
+    await plantOn(doomed, "doomed");
+    // The hostile agent plants one too: its host name shows on the page, as text.
+    await beat(hostile);
+    await plantOn(hostile, "hostile");
+
+    // The fleet's bulk retire says so too, and is cancelled here.
+    await page.goto(`${CONSOLE}/agents`);
+    await row(page, PLANTER).locator("input[type=checkbox]").check();
+    await page.getByRole("button", { name: "retire permanently…" }).click();
+    await page.getByTestId("retire-agents-warning").getByText(/^\d+ breadcrumbs? not yet retired: their files stay on the host/).waitFor();
+    await page.getByRole("button", { name: "cancel", exact: true }).click();
+    await page.getByRole("button", { name: "clear", exact: true }).click();
+
+    const drawer = await openDrawer(page, DOOMED);
+    await drawer.getByRole("button", { name: "retire agent…" }).click();
+    await drawer
+      .getByTestId("retire-agent-breadcrumbs")
+      .getByText(/^1 breadcrumb not yet retired: their files stay on the host and can no longer be removed from the console/)
+      .waitFor();
+    await drawer.getByRole("button", { name: "retire agent", exact: true }).click();
+    await page.getByText("agent retired").first().waitFor();
+
+    await page.getByRole("link", { name: "Breadcrumbs" }).click();
+    await page.getByRole("heading", { name: "Breadcrumbs", level: 1 }).waitFor();
+    const state = page.getByLabel("State", { exact: true });
+    await state.selectOption("left");
+    const rows = page.getByTestId("breadcrumb-row");
+    const orphan = rows.filter({ hasText: `doomed-${RUN}` });
+    await orphan.getByText("orphaned", { exact: true }).waitFor();
+    await orphan.getByText(/stays on the host until it is removed there by hand/).waitFor();
+    const planted = orphan.getByTestId("breadcrumb-planter");
+    await planted.getByText(DOOMED).waitFor();
+    await planted.getByText(doomed.agentId, { exact: true }).waitFor();
+    await planted.getByText("(agent removed)").waitFor();
+    for (const name of ["Retire", "Abandon…"]) {
+      if ((await orphan.getByRole("button", { name, exact: true }).count()) !== 0) throw new Error(`an orphaned row offers ${name}`);
+    }
+    const abandoned = rows.filter({ hasText: "abandoned" }).first();
+    await abandoned.getByText(/the file was left on the host \(remove it there by hand\)/).waitFor();
+    const states = await rows.evaluateAll((els) => els.map((e) => e.querySelector("[id^=breadcrumb-state-]")?.textContent));
+    if (states.some((x) => x !== "orphaned" && x !== "abandoned")) throw new Error(`the filter shows ${states.join(", ")}`);
+
+    await state.selectOption("");
+    const hostileRow = rows.filter({ hasText: `hostile-${RUN}` });
+    await hostileRow.getByTestId("breadcrumb-planter").getByText("e2e-<img/src=x/onerror=window.__pwned=1>", { exact: false }).waitFor();
+    await hostileRow.getByRole("button", { name: "Retire", exact: true }).waitFor();
+    await assertInert(page, page.locator("table"));
+  });
+
+  await check("an incident whose credential came from a breadcrumb is marked in the list and names it in its detail, confirmed or likely, linked to its row", async () => {
+    const username = `e2ec${RUN}`;
+    const crumb = await apiJson(`/api/v1/agents/${planter.agentId}/breadcrumbs`, {
+      method: "POST",
+      body: JSON.stringify({ kind: "credentials_note", path: `/home/alice/notes/attr-${RUN}.txt`, username, target: { agentId: target.agentId, tokenId: targetTokens.ssh } }),
+    });
+    const { password } = await apiJson(`/api/v1/breadcrumbs/${crumb.id}/reveal`, { method: "POST" });
+    const attempt = (pw) => ({ sensor: "ssh", source_ip: "203.0.113.200", event: "credential_attempt", user: username, password: pw, auth: "password" });
+    await agentReport(target, targetTokens.ssh, attempt(password));
+    await agentReport(target, targetTokens.ssh, attempt(`wrong-${RUN}`));
+
+    await page.goto(`${CONSOLE}/incidents?q=${username}`);
+    const confirmed = page.getByTestId("breadcrumb-mark").and(page.locator('[data-confidence="confirmed"]'));
+    const likely = page.getByTestId("breadcrumb-mark").and(page.locator('[data-confidence="likely"]'));
+    await confirmed.getByText("breadcrumb: confirmed").waitFor();
+    await likely.getByText("breadcrumb: likely").waitFor();
+
+    await confirmed.click();
+    const block = page.getByTestId("incident-breadcrumb");
+    await block
+      .getByText(`Credential from breadcrumb credentials_note ${crumb.id} planted on ${PLANTER} (${planter.agentId}): the password matched.`)
+      .waitFor();
+    // The incident's own reveal: a copied value is said to stay on the clipboard once hidden.
+    const captured = page.getByTestId("incident-captured");
+    await captured.getByRole("button", { name: "Reveal", exact: true }).click();
+    await captured.getByRole("button", { name: "copy", exact: true }).first().click();
+    await captured.getByText("copied", { exact: true }).first().waitFor();
+    await captured.getByRole("button", { name: "Hide", exact: true }).click();
+    await page.getByText("The copied value is still on your clipboard", { exact: false }).first().waitFor();
+    await page.evaluate(() => navigator.clipboard.writeText(""));
+
+    await likely.click();
+    await block
+      .getByText(
+        `The user name of breadcrumb credentials_note ${crumb.id} (planted on ${PLANTER}, ${planter.agentId}) was tried: the password did not match the planted one.`,
+      )
+      .waitFor();
+    if ((await page.evaluate(() => document.body.innerText)).includes(password)) throw new Error("the page shows the breadcrumb's password");
+    await block.getByRole("link", { name: "show this breadcrumb" }).click();
+    await page.waitForURL(/\/breadcrumbs\?/);
+    const marked = page.locator('[data-testid="breadcrumb-row"][data-marked="true"]');
+    await marked.getByText(`attr-${RUN}`, { exact: false }).first().waitFor();
   });
 
   /** A fresh page signed in as `role`, on the planter's drawer. */

@@ -14,8 +14,11 @@ import { Button } from "@/components/ui/button";
  * Every reveal in the console shows its value through this (an incident's
  * captured values, a breadcrumb's password), so they behave alike. The
  * value is a prop only: it lives in the state of whoever revealed it.
+ * `onCopied` tells the caller the value went to the clipboard, which
+ * nothing here clears: the caller says so when it forgets the value
+ * (CLIPBOARD_STILL_HOLDS).
  */
-export function RevealedValue({ value }: { value: string }) {
+export function RevealedValue({ value, onCopied }: { value: string; onCopied?: () => void }) {
   const field = useRef<HTMLElement>(null);
   const [copy, setCopy] = useState<"idle" | "copied" | "selected">("idle");
   // A selection of the field copies what it shows, so a value with hidden
@@ -26,6 +29,7 @@ export function RevealedValue({ value }: { value: string }) {
     try {
       await navigator.clipboard.writeText(value);
       setCopy("copied");
+      onCopied?.();
     } catch {
       const el = field.current;
       const selection = window.getSelection();
@@ -65,3 +69,7 @@ export function RevealedValue({ value }: { value: string }) {
     </span>
   );
 }
+
+/** Said when a revealed value that was copied is forgotten: the console does not touch the clipboard. */
+export const CLIPBOARD_STILL_HOLDS =
+  "The copied value is still on your clipboard: forgetting it here does not clear the clipboard. Copy something else over it.";

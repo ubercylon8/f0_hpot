@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { useEffect, useId, useRef, useState } from "react";
+import { Link } from "react-router-dom";
 import { Eye, RefreshCw, Shuffle } from "lucide-react";
 import { toast } from "sonner";
 import {
@@ -9,6 +10,7 @@ import {
   BREADCRUMB_FILE_NAMES,
   BREADCRUMB_TARGET_KINDS,
   BREADCRUMB_USERNAME_PATTERN,
+  FINAL_BREADCRUMB_STATES,
   RETIRABLE_BREADCRUMB_STATES,
   breadcrumbKindSchema,
   breadcrumbTargetHostSchema,
@@ -22,7 +24,7 @@ import {
 } from "@f0/deception-shared";
 import { api, ApiError, ForbiddenError, type AgentRow, type Breadcrumb, type BreadcrumbPlant } from "../../api.js";
 import { useSession } from "@/lib/session";
-import { InertText } from "@/lib/inert-text";
+import { InertText, inertString } from "@/lib/inert-text";
 import { localDateTime, timeAgo } from "@/lib/time";
 import {
   CREATE_ONLY_HINT,
@@ -34,7 +36,7 @@ import {
 } from "@/lib/host-writes";
 import { ClampedText } from "@/components/ClampedText";
 import { ConfirmButton } from "@/components/ConfirmButton";
-import { RevealedValue } from "@/components/RevealedValue";
+import { CLIPBOARD_STILL_HOLDS, RevealedValue } from "@/components/RevealedValue";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -64,7 +66,7 @@ const KINDS: Readonly<Record<BreadcrumbKind, { label: string; note: string }>> =
 };
 
 /** Each state in words, and what it means for the file on the host. */
-const STATES: Readonly<Record<BreadcrumbState, { label: string; tone: string; note: string }>> = {
+export const STATES: Readonly<Record<BreadcrumbState, { label: string; tone: string; note: string }>> = {
   pending: { label: "pending", tone: "text-warning", note: "The agent plants it on its next heartbeat." },
   planted: { label: "planted", tone: "text-accent", note: "The agent wrote the file and watches it." },
   refused: { label: "refused", tone: "text-danger", note: "The agent could not plant or keep the file:" },
@@ -127,7 +129,7 @@ const REENROLL_OPEN =
   "This agent's re-enrollment window is open: whoever enrolls in it would receive the breadcrumb's file. Plant once the agent has re-enrolled or the window has closed.";
 
 const USERNAME_RULE =
-  "A user name is 3 to 32 of a-z, 0-9, '.', '_' and '-', starting with a letter or digit; leave it empty to have one drawn.";
+  "A user name is 3 to 32 of a-z, 0-9, '.', '_' and '-', starting with a letter or digit and not ending in a dot; leave it empty to have one drawn.";
 const TARGET_HOST_RULE = "Give a host name, an IPv4 address, or an IPv6 address in brackets; leave it empty for the target agent's host name.";
 
 /** The field a `<field>: <message>` sentence of the API names, and the message after it. */
@@ -174,10 +176,14 @@ const PLANT_REFUSALS: Readonly<Record<string, (e: ApiError, sent: BreadcrumbPlan
     field: "form",
     message: "This agent's release cannot plant breadcrumbs (it keeps no record of the files it writes): upgrade the agent.",
   }),
-  host_writes_unavailable: (e) => ({
-    field: "form",
-    message: `This agent's host writer is not ok, so it plants nothing until that is resolved (${e.detail}).`,
-  }),
+  host_writes_unavailable: (e) => {
+    // The API's sentence names the state the agent reported; say it once.
+    const state = /reports "([a-z_]{1,20})"/.exec(e.detail)?.[1];
+    return {
+      field: "form",
+      message: `This agent's host writer ${state !== undefined ? `reports "${state}"` : "is not ok"}: it plants nothing until that is resolved.`,
+    };
+  },
   target_invalid: (e) => ({ field: "target", message: `This target cannot take the breadcrumb: ${e.detail}.` }),
   username_in_use: () => ({
     field: "username",
@@ -355,7 +361,7 @@ export function BreadcrumbsSection({ agent, agents }: { agent: AgentRow; agents:
           {canPlant ? "No breadcrumbs yet: plant one above." : "This agent has planted no breadcrumbs."}
         </p>
       ) : rows !== null ? (
-        <BreadcrumbTable rows={rows} canRetire={canPlant} canReveal={canReveal} onChanged={() => void reload()} />
+        <BreadcrumbTable rows={rows} canRetire={canPlant} canReveal={canReveal} onChanged={reload} />
       ) : null}
     </div>
   );
@@ -384,6 +390,7 @@ function PlantForm({
   const [busy, setBusy] = useState(false);
   const [refusal, setRefusal] = useState<Refusal | null>(null);
   const focusNext = useRef<string | null>(null);
+  const plantButton = useRef<HTMLButtonElement>(null);
 
   // A refused plant moves focus to the field it names.
   useEffect(() => {
@@ -447,8 +454,10 @@ function PlantForm({
   };
   const invalid = (field: Field) => (refusal?.field === field ? true : undefined);
 
+  const inactive = busy || blocked !== null || issues.length > 0;
+
   async function plant() {
-    if (chosen === null) return;
+    if (chosen === null || inactive) return;
     setBusy(true);
     setRefusal(null);
     const body: BreadcrumbPlant = {
@@ -467,6 +476,9 @@ function PlantForm({
       setUsername("");
       setTargetHost("");
       onPlanted();
+      // The button stays focusable (aria-disabled, never disabled) so focus
+      // does not fall to the page while the plant is sent.
+      plantButton.current?.focus();
     } catch (err) {
       const r = plantRefusal(err, body);
       focusNext.current = r.field === "form" ? id("form") : id(r.field);
@@ -541,8 +553,9 @@ function PlantForm({
           <option value="">{options.length === 0 ? "no sensor of any agent can take this kind" : "choose a sensor…"}</option>
           {options.map((o) => (
             <option key={o.value} value={o.value} disabled={o.unusable !== null}>
-              {/* Option text is plain text: the agent's host name cannot be markup here. */}
-              {`${o.hostname} · ${o.kind} :${o.port}${o.unusable !== null ? ` (${o.unusable})` : ""}`}
+              {/* Option text is plain text: the agent's host name cannot be markup here. Hidden
+                  characters show as code points, and the short agent id tells look-alike names apart. */}
+              {`${inertString(o.hostname)} (${o.agentId.slice(0, 12)}) · ${o.kind} :${o.port}${o.unusable !== null ? ` (${o.unusable})` : ""}`}
             </option>
           ))}
         </select>
@@ -635,8 +648,10 @@ function PlantForm({
 
       <div className="flex flex-wrap items-center gap-2 pt-1">
         <Button
+          ref={plantButton}
           size="sm"
-          disabled={busy || blocked !== null || issues.length > 0}
+          aria-disabled={inactive ? true : undefined}
+          className={inactive ? "cursor-not-allowed opacity-50" : undefined}
           aria-describedby={blocked !== null ? id("blocked") : undefined}
           onClick={() => void plant()}
         >
@@ -654,16 +669,30 @@ function PlantForm({
   );
 }
 
-function BreadcrumbTable({
+/**
+ * Breadcrumbs as a table: an agent's (in its drawer) or the fleet's
+ * (`fleet`: the Breadcrumbs page, with the planting agent in each row and
+ * actions only where that agent still exists). Retire and Abandon give
+ * focus back to the row (its next action, else its state) once the list
+ * is read again; Reveal gives it back to its button when the dialog closes.
+ */
+export function BreadcrumbTable({
   rows,
   canRetire,
   canReveal,
   onChanged,
+  fleet,
+  focusId,
 }: {
   rows: Breadcrumb[];
   canRetire: boolean;
   canReveal: boolean;
-  onChanged: () => void;
+  /** Read the list again; resolves once it is read. */
+  onChanged: () => Promise<unknown>;
+  /** The fleet list: the agents that still exist, by id (actions are theirs only). */
+  fleet?: ReadonlyMap<string, AgentRow>;
+  /** The row a link pointed at: marked, and scrolled to. */
+  focusId?: string | null;
 }) {
   const [busy, setBusy] = useState<string | null>(null);
   // The note each abandon answered, by breadcrumb, while this list is shown.
@@ -674,22 +703,47 @@ function BreadcrumbTable({
     null,
   );
   const asked = useRef(0);
+  // Whether the open reveal's password went to the clipboard: said on close.
+  const copied = useRef(false);
   // The Reveal button that opened the dialog: focus goes back to it on close
   // (the dialog has no Radix trigger to give it back to).
   const opener = useRef<HTMLElement | null>(null);
+  // The row whose Retire or Abandon just settled: focus goes back to it.
+  // The control itself when it is still there (a refusal), else the row's
+  // state, which now says what happened.
+  const [refocus, setRefocus] = useState<{ id: string; control: string; tick: number } | null>(null);
+
+  useEffect(() => {
+    if (refocus === null) return;
+    const actions = document.getElementById(`breadcrumb-actions-${refocus.id}`);
+    const control = [...(actions?.querySelectorAll<HTMLButtonElement>("button") ?? [])].find(
+      (b) => b.textContent?.trim() === refocus.control,
+    );
+    (control ?? document.getElementById(`breadcrumb-state-${refocus.id}`))?.focus();
+  }, [refocus]);
+
+  useEffect(() => {
+    if (!focusId) return;
+    document.getElementById(`breadcrumb-${focusId}`)?.scrollIntoView({ block: "center" });
+  }, [focusId, rows.length]);
+
+  async function settle(crumb: Breadcrumb, control: string) {
+    setBusy(null);
+    await onChanged().catch(() => {});
+    setRefocus((cur) => ({ id: crumb.id, control, tick: (cur?.tick ?? 0) + 1 }));
+  }
 
   async function abandon(crumb: Breadcrumb) {
     setBusy(crumb.id);
     try {
       const { note } = await api.abandonBreadcrumb(crumb.id);
-      // The note quotes the refusal's text (the agent's): shown in the row, inert, never in a toast.
+      // The note is shown in the row, inert, never in a toast.
       setNotes((cur) => new Map(cur).set(crumb.id, note));
       toast.success("Abandoned: the file stays on the host, and the agent is no longer asked to remove it");
     } catch (err) {
       toast.error(retireFailure(err));
     } finally {
-      setBusy(null);
-      onChanged();
+      await settle(crumb, "Abandon…");
     }
   }
 
@@ -701,8 +755,7 @@ function BreadcrumbTable({
     } catch (err) {
       toast.error(retireFailure(err));
     } finally {
-      setBusy(null);
-      onChanged();
+      await settle(crumb, "Retire");
     }
   }
 
@@ -710,6 +763,7 @@ function BreadcrumbTable({
   // build runs twice): each reveal is one audited request.
   async function revealPassword(crumb: Breadcrumb, from: HTMLElement) {
     opener.current = from;
+    copied.current = false;
     const ticket = ++asked.current;
     setReveal({ crumb, password: null, failure: null });
     try {
@@ -724,16 +778,20 @@ function BreadcrumbTable({
   function closeReveal() {
     asked.current++;
     setReveal(null);
+    if (copied.current) {
+      copied.current = false;
+      toast.warning(CLIPBOARD_STILL_HOLDS);
+    }
   }
 
   return (
     <>
       <Table className="text-xs">
-        <caption className="sr-only">Breadcrumbs this agent planted</caption>
+        <caption className="sr-only">{fleet ? "Breadcrumbs of every agent" : "Breadcrumbs this agent planted"}</caption>
         <TableHeader>
           <TableRow>
             <TableHead className="px-2">Breadcrumb</TableHead>
-            <TableHead className="px-2">Target</TableHead>
+            {fleet && <TableHead className="px-2">Planted by</TableHead>}
             <TableHead className="px-2">State</TableHead>
             <TableHead className="px-2">
               <span className="sr-only">Actions</span>
@@ -741,24 +799,37 @@ function BreadcrumbTable({
           </TableRow>
         </TableHeader>
         <TableBody>
-          {rows.map((r) => (
-            <BreadcrumbRow
-              key={r.id}
-              crumb={r}
-              canRetire={canRetire}
-              canReveal={canReveal}
-              busy={busy === r.id}
-              onRetire={() => void retire(r)}
-              onAbandon={() => void abandon(r)}
-              abandonNote={notes.get(r.id) ?? null}
-              onReveal={(from) => void revealPassword(r, from)}
-            />
-          ))}
+          {rows.map((r) => {
+            // On the fleet list, a row whose agent is gone (orphaned) has no action.
+            const agentHere = fleet === undefined || fleet.has(r.agentId);
+            return (
+              <BreadcrumbRow
+                key={r.id}
+                crumb={r}
+                canRetire={canRetire && agentHere}
+                canReveal={canReveal}
+                busy={busy === r.id}
+                onRetire={() => void retire(r)}
+                onAbandon={() => void abandon(r)}
+                abandonNote={notes.get(r.id) ?? null}
+                onReveal={(from) => void revealPassword(r, from)}
+                planter={fleet === undefined ? undefined : { agent: fleet.get(r.agentId) ?? null }}
+                marked={focusId === r.id}
+              />
+            );
+          })}
         </TableBody>
       </Table>
       <Dialog open={reveal !== null} onOpenChange={(open) => !open && closeReveal()}>
         <DialogContent
           className="max-w-lg"
+          // Escape closes this dialog here too: while the drawer's own Escape
+          // listener is still attached (Radix moves it to the newest layer a
+          // render late), the drawer refuses that key for this dialog
+          // (agents.tsx), and with it Radix's own close of this one.
+          onKeyDown={(e) => {
+            if (e.key === "Escape") closeReveal();
+          }}
           onCloseAutoFocus={(e) => {
             e.preventDefault();
             opener.current?.focus();
@@ -775,15 +846,22 @@ function BreadcrumbTable({
                   password; each reveal is recorded in the audit log, with who revealed it and when.
                 </DialogDescription>
               </DialogHeader>
-              <div className="space-y-2 text-xs" aria-live="polite">
-                {reveal.password !== null ? (
-                  <RevealedValue value={reveal.password} />
-                ) : reveal.failure !== null ? (
-                  <p role="alert" className="text-danger">
-                    {reveal.failure}
-                  </p>
-                ) : (
-                  <p className="text-faint">revealing…</p>
+              <div className="space-y-2 text-xs">
+                {/* Announces progress and failure only: the password is never inside a live region,
+                    so a screen reader does not read it out when it arrives. */}
+                <div aria-live="polite" data-testid="reveal-status">
+                  {reveal.failure !== null ? (
+                    <p role="alert" className="text-danger">
+                      {reveal.failure}
+                    </p>
+                  ) : reveal.password === null ? (
+                    <p className="text-faint">revealing…</p>
+                  ) : (
+                    <p className="sr-only">The password is shown.</p>
+                  )}
+                </div>
+                {reveal.password !== null && (
+                  <RevealedValue value={reveal.password} onCopied={() => (copied.current = true)} />
                 )}
                 {reveal.crumb.kind === "rdp_file" && (
                   <p className="text-faint">The .rdp file itself does not hold this password; the planted user name does.</p>
@@ -811,6 +889,8 @@ function BreadcrumbRow({
   onAbandon,
   abandonNote,
   onReveal,
+  planter,
+  marked,
 }: {
   crumb: Breadcrumb;
   canRetire: boolean;
@@ -820,13 +900,45 @@ function BreadcrumbRow({
   onAbandon: () => void;
   abandonNote: string | null;
   onReveal: (from: HTMLElement) => void;
+  /** The fleet list: the planting agent while it exists, else null. */
+  planter?: { agent: AgentRow | null };
+  marked: boolean;
 }) {
   const state = STATES[crumb.state];
   const reason = crumb.stateError !== null ? writeRefusalIn(crumb.stateError) : null;
   const retirable = (RETIRABLE_BREADCRUMB_STATES as readonly BreadcrumbState[]).includes(crumb.state);
   const abandonable = (ABANDONABLE_BREADCRUMB_STATES as readonly BreadcrumbState[]).includes(crumb.state);
+  const final = (FINAL_BREADCRUMB_STATES as readonly BreadcrumbState[]).includes(crumb.state);
+  const target = (
+    <>
+      <div className="wrap-anywhere">
+        {crumb.target.hostname !== null ? (
+          <ClampedText value={crumb.target.hostname} />
+        ) : (
+          <span className="text-faint">an agent no longer enrolled</span>
+        )}{" "}
+        · {crumb.target.kind} :{crumb.target.port}
+      </div>
+      {crumb.target.host !== crumb.target.hostname && (
+        <div className="text-faint wrap-anywhere">
+          as <ClampedText value={crumb.target.host} className="font-mono" />
+        </div>
+      )}
+      {!crumb.target.present && (
+        <div>
+          <Badge variant="medium">absent</Badge>{" "}
+          <span className="text-faint">no sensor carries this target now: the credential leads nowhere</span>
+        </div>
+      )}
+    </>
+  );
   return (
-    <TableRow data-testid="breadcrumb-row" className="align-top hover:bg-transparent">
+    <TableRow
+      id={`breadcrumb-${crumb.id}`}
+      data-testid="breadcrumb-row"
+      data-marked={marked ? "true" : undefined}
+      className={`align-top hover:bg-transparent ${marked ? "bg-accent/10 outline outline-1 outline-accent" : ""}`}
+    >
       <TableCell className="max-w-48 space-y-0.5 px-2 align-top">
         <Badge variant="outline" className="font-mono text-[10px]">
           {crumb.kind}
@@ -837,30 +949,39 @@ function BreadcrumbRow({
         <div className="text-faint">
           user <InertText value={crumb.username} className="font-mono text-muted" />
         </div>
-      </TableCell>
-      <TableCell className="max-w-40 space-y-0.5 px-2 align-top">
-        <div className="wrap-anywhere">
-          {crumb.target.hostname !== null ? (
-            <ClampedText value={crumb.target.hostname} />
-          ) : (
-            <span className="text-faint">an agent no longer enrolled</span>
-          )}{" "}
-          · {crumb.target.kind} :{crumb.target.port}
+        {/* The target sits under the breadcrumb, not in a column of its own, so a row fits a
+            narrow screen without scrolling sideways. */}
+        <div className="space-y-0.5 pt-0.5" data-testid="breadcrumb-target">
+          <div className="text-faint">leads to</div>
+          {target}
         </div>
-        {crumb.target.host !== crumb.target.hostname && (
-          <div className="text-faint wrap-anywhere">
-            as <ClampedText value={crumb.target.host} className="font-mono" />
-          </div>
-        )}
-        {!crumb.target.present && (
-          <div>
-            <Badge variant="medium">absent</Badge>{" "}
-            <span className="text-faint">no sensor carries this target now: the credential leads nowhere</span>
-          </div>
-        )}
       </TableCell>
+      {planter && (
+        <TableCell className="max-w-40 space-y-0.5 px-2 align-top" data-testid="breadcrumb-planter">
+          <div className="wrap-anywhere">
+            {planter.agent !== null ? (
+              <Link
+                to={`/agents?agent=${encodeURIComponent(crumb.agentId)}`}
+                className="text-accent underline-offset-4 hover:underline"
+              >
+                <ClampedText value={crumb.hostname} />
+              </Link>
+            ) : (
+              <>
+                <ClampedText value={crumb.hostname} />
+                {crumb.state === "orphaned" && <span className="text-faint"> (agent removed)</span>}
+              </>
+            )}
+          </div>
+          <div className="font-mono text-faint wrap-anywhere">
+            <InertText value={crumb.agentId} />
+          </div>
+        </TableCell>
+      )}
       <TableCell className="max-w-56 space-y-0.5 px-2 align-top">
-        <div className={`font-medium ${state.tone}`}>{state.label}</div>
+        <div id={`breadcrumb-state-${crumb.id}`} tabIndex={-1} className={`font-medium ${state.tone}`}>
+          {state.label}
+        </div>
         <div className="text-faint">{state.note}</div>
         {crumb.stateError !== null && (crumb.state === "refused" || crumb.state === "retire_refused") && (
           <div className="space-y-0.5 text-danger/80">
@@ -868,7 +989,7 @@ function BreadcrumbRow({
             <ClampedText value={crumb.stateError} className="block" />
           </div>
         )}
-        {crumb.tokenStatus !== "active" && (
+        {crumb.tokenStatus !== "active" && !final && (
           <div className="text-warning">
             <span className="font-medium">broken:</span> reads of this file are not being recorded, because{" "}
             {TOKEN_STATUS[crumb.tokenStatus]}
@@ -888,7 +1009,7 @@ function BreadcrumbRow({
         </div>
       </TableCell>
       <TableCell className="px-2 align-top">
-        <div className="flex flex-col items-end gap-1">
+        <div id={`breadcrumb-actions-${crumb.id}`} className="flex flex-col items-end gap-1">
           {canReveal && (
             <Button variant="outline" size="sm" className="h-7 px-2" onClick={(e) => onReveal(e.currentTarget)}>
               <Eye className="h-3.5 w-3.5" />

@@ -19,6 +19,8 @@ import {
   type BreadcrumbAbandon,
   type BreadcrumbPlant,
   type BreadcrumbReveal,
+  type IncidentBreadcrumb,
+  incidentBreadcrumbSchema,
   type CapturedEntry,
   type ChannelHealth,
   type CredentialReveal,
@@ -178,6 +180,19 @@ export interface Incident {
   agentId?: IncidentShape["agentId"];
   /** GET /incidents/:id only: the reporting agent while it is enrolled, else null. */
   agent?: IncidentShape["agent"];
+  /**
+   * The breadcrumb the captured credential came from, as found at ingest;
+   * null or absent when none. Read it with `incidentBreadcrumbOf`, which
+   * drops a malformed one.
+   */
+  breadcrumb?: unknown;
+}
+
+/** An incident's breadcrumb link, checked against the shared schema; null when there is none or it does not fit. */
+export function incidentBreadcrumbOf(incident: Pick<Incident, "breadcrumb">): IncidentBreadcrumb | null {
+  if (incident.breadcrumb == null) return null;
+  const parsed = incidentBreadcrumbSchema.safeParse(incident.breadcrumb);
+  return parsed.success ? parsed.data : null;
 }
 
 export type { CapturedEntry };
@@ -226,7 +241,7 @@ export interface AgentRow {
   sensors: SensorRow[];
 }
 
-export type { Breadcrumb, BreadcrumbAbandon, BreadcrumbPlant, BreadcrumbReveal, HostWriteStatus };
+export type { Breadcrumb, BreadcrumbAbandon, BreadcrumbPlant, BreadcrumbReveal, HostWriteStatus, IncidentBreadcrumb };
 
 export interface AlertChannel {
   id: string;
@@ -351,6 +366,11 @@ export interface CodeSignCertRow {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  return (await (await response(path, init)).json()) as T;
+}
+
+/** `request`, with the answer's headers (a capped list's x-total-count). */
+async function response(path: string, init?: RequestInit): Promise<Response> {
   // No Authorization header: the session cookie (HttpOnly, Path=/api)
   // authenticates every same-origin request.
   const res = await fetch(`${BASE}${path}`, {
@@ -390,7 +410,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       typeof parsed.reason === "string" ? parsed.reason : null,
     );
   }
-  return (await res.json()) as T;
+  return res;
 }
 
 /**
@@ -558,6 +578,26 @@ export const api = {
     }),
   listAgentDeployments: (agentId: string) =>
     request<DeploymentRow[]>(`/agents/${agentId}/deployments`),
+  /**
+   * Every agent's breadcrumbs (or one agent's, some states), newest first,
+   * at most 500; `total` is how many match (null from an API that does not
+   * say), so a cut list can say so. Never a password.
+   */
+  listBreadcrumbs: async (filter: { agent?: string; states?: readonly string[] } = {}): Promise<{
+    rows: Breadcrumb[];
+    total: number | null;
+  }> => {
+    const query = new URLSearchParams();
+    if (filter.agent !== undefined) query.set("agent", filter.agent);
+    if (filter.states !== undefined && filter.states.length > 0) query.set("state", filter.states.join(","));
+    const qs = query.toString();
+    const res = await response(`/breadcrumbs${qs ? `?${qs}` : ""}`);
+    const total = res.headers.get("x-total-count");
+    return {
+      rows: parsedAnswer(breadcrumbListSchema, await res.json()),
+      total: total !== null && /^\d{1,9}$/.test(total) ? Number(total) : null,
+    };
+  },
   /** The breadcrumbs `agentId` planted, newest first; never a password. */
   listAgentBreadcrumbs: async (agentId: string): Promise<Breadcrumb[]> =>
     parsedAnswer(breadcrumbListSchema, await request<unknown>(`/agents/${encodeURIComponent(agentId)}/breadcrumbs`)),

@@ -48,8 +48,23 @@ import {
 } from "@/components/ui/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
-import { hostPlatformOf } from "@f0/deception-shared";
-import { CREATE_ONLY_HINT, HOST_WRITE_REFUSAL_WORDS, deployDirIssue, exampleDirectory, writeRefusalIn } from "@/lib/host-writes";
+import {
+  DEPLOY_TARGET_DIR_MAX,
+  FINAL_BREADCRUMB_STATES,
+  breadcrumbStateSchema,
+  hostPlatformOf,
+  type BreadcrumbState,
+  type HostPathRefusal,
+} from "@f0/deception-shared";
+import {
+  CREATE_ONLY_HINT,
+  HOST_PATH_REFUSAL_WORDS,
+  HOST_WRITE_REFUSAL_WORDS,
+  PLATFORM_UNKNOWN,
+  deployDirIssue,
+  exampleDirectory,
+  writeRefusalIn,
+} from "@/lib/host-writes";
 import { ClampedText } from "@/components/ClampedText";
 import { BreadcrumbsSection } from "./agents/breadcrumbs-section.js";
 import { SensorEditor } from "./agents/sensor-editor.js";
@@ -88,6 +103,7 @@ function SelectionBar({
   onClear,
   busy,
   twoStep = true,
+  warning,
 }: {
   count: number;
   label: string;
@@ -97,9 +113,16 @@ function SelectionBar({
   onClear: () => void;
   busy: boolean;
   twoStep?: boolean;
+  /** Said while the confirmation is shown. */
+  warning?: string;
 }) {
   return (
-    <div className="flex items-center gap-2 rounded-md border border-border bg-raised px-3 py-2 text-xs">
+    <div className="flex flex-wrap items-center gap-2 rounded-md border border-border bg-raised px-3 py-2 text-xs">
+      {confirm && warning !== undefined && (
+        <p role="status" className="w-full text-warning" data-testid="retire-agents-warning">
+          {warning}
+        </p>
+      )}
       <span className="font-medium">{count} selected</span>
       {confirm || !twoStep ? (
         <Button variant={twoStep ? "destructive" : "outline"} size="sm" disabled={busy} onClick={onDelete}>
@@ -127,6 +150,51 @@ function SelectionBar({
         clear
       </Button>
     </div>
+  );
+}
+
+/** The states whose file is (or may still be) on the host, with an agent asked to keep or remove it. */
+const LIVE_BREADCRUMB_STATES = breadcrumbStateSchema.options.filter(
+  (s) => !(FINAL_BREADCRUMB_STATES as readonly BreadcrumbState[]).includes(s),
+);
+
+type LiveCounts = { counts: Map<string, number>; cut: boolean } | null;
+
+/**
+ * How many breadcrumbs that are not final each of `agentIds` planted (one
+ * read), and whether the read was cut (the counts are then at least these).
+ * Null when it could not be read.
+ */
+async function liveBreadcrumbCounts(agentIds: readonly string[]): Promise<LiveCounts> {
+  try {
+    const only = agentIds.length === 1 ? agentIds[0] : undefined;
+    const { rows, total } = await api.listBreadcrumbs({
+      ...(only !== undefined ? { agent: only } : {}),
+      states: LIVE_BREADCRUMB_STATES,
+    });
+    const counts = new Map<string, number>();
+    for (const r of rows) if (agentIds.includes(r.agentId)) counts.set(r.agentId, (counts.get(r.agentId) ?? 0) + 1);
+    return { counts, cut: total !== null && total > rows.length };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * What retiring agents does to their breadcrumbs, in a sentence: their
+ * files stay on the hosts, and no agent (so not the console) can remove
+ * them once the agent is gone. `undefined` while counting.
+ */
+function orphanWarning(found: LiveCounts | undefined): string {
+  if (found === undefined) return "Counting the breadcrumbs this would leave on hosts…";
+  if (found === null) {
+    return "Retire its breadcrumbs first: once an agent is retired, no agent can remove their files, which stay on the host until they are removed there by hand.";
+  }
+  const n = [...found.counts.values()].reduce((a, b) => a + b, 0);
+  if (n === 0 && !found.cut) return "No breadcrumb is left behind: none is planted or pending.";
+  return (
+    `${found.cut ? "At least " : ""}${n} breadcrumb${n === 1 ? "" : "s"} not yet retired: their files stay on the host` +
+    " and can no longer be removed from the console once the agent is retired. Retire them first (Breadcrumbs, in the agent's drawer)."
   );
 }
 
@@ -1230,6 +1298,28 @@ function DeploymentLine({ d }: { d: DeploymentRow }) {
 }
 
 /**
+ * A deploy refusal that concerns the directory, in words for its field;
+ * null for any other (the token's), which a toast reports.
+ */
+function deployRefusal(err: unknown): string | null {
+  if (!(err instanceof ApiError)) return null;
+  if (err.code === "path_refused") {
+    const words = err.reason !== null && err.reason in HOST_PATH_REFUSAL_WORDS ? HOST_PATH_REFUSAL_WORDS[err.reason as HostPathRefusal] : null;
+    // "path refused (<reason>): <the rule's detail>": the reason is said in words.
+    return words !== null ? `${words} (${err.detail.replace(/^path refused \([a-z_]+\): /, "")})` : err.detail;
+  }
+  if (err.code === "platform_unknown") return PLATFORM_UNKNOWN;
+  if (err.code === "breadcrumb_path") {
+    // The API names the breadcrumb and its file.
+    return `A breadcrumb's file is at the path this deployment would write, and the agent never overwrites it: deploy to another directory, or retire that breadcrumb first (${err.detail}).`;
+  }
+  if (err.status === 400 && /too big|too_big|<=\s*\d+ characters/i.test(err.detail)) {
+    return `The directory is longer than the ${DEPLOY_TARGET_DIR_MAX} characters a deployment takes.`;
+  }
+  return null;
+}
+
+/**
  * Queue a token's file for the agent to write into a directory of its host.
  * No directory is filled in: the operator chooses one (the example in the
  * field is the agent's platform's), checked here with the API's own rule
@@ -1244,7 +1334,11 @@ function DeployTokenSection({ agent }: { agent: AgentRow }) {
   const [busy, setBusy] = useState(false);
   // The API's refusal of the directory, shown at the field.
   const [refused, setRefused] = useState<string | null>(null);
-  const dirIssue = deployDirIssue(agent.platform, targetDir.trim());
+  // The API's limit, counted as it counts (UTF-16 code units).
+  const dirIssue =
+    targetDir.trim().length > DEPLOY_TARGET_DIR_MAX
+      ? `The directory is longer than the ${DEPLOY_TARGET_DIR_MAX} characters a deployment takes.`
+      : deployDirIssue(agent.platform, targetDir.trim());
 
   const reload = () => api.listAgentDeployments(agentId).then(setDeployments).catch(() => {});
 
@@ -1280,8 +1374,9 @@ function DeployTokenSection({ agent }: { agent: AgentRow }) {
       toast.success(`deployment ${r.id} queued — agent picks it up on the next heartbeat`);
       void reload();
     } catch (err) {
-      if (err instanceof ApiError && (err.code === "path_refused" || err.code === "platform_unknown")) {
-        setRefused(err.detail);
+      const words = deployRefusal(err);
+      if (words !== null) {
+        setRefused(words);
       } else {
         toast.error(err instanceof Error ? err.message : String(err));
       }
@@ -1320,6 +1415,7 @@ function DeployTokenSection({ agent }: { agent: AgentRow }) {
             setRefused(null);
           }}
           aria-label="Target directory"
+          maxLength={DEPLOY_TARGET_DIR_MAX}
           aria-invalid={dirIssue !== null || refused !== null ? true : undefined}
           aria-describedby={`deploy-dir-hint-${agentId}${dirIssue !== null || refused !== null ? ` deploy-dir-issue-${agentId}` : ""}`}
           placeholder={exampleDirectory(hostPlatformOf(agent.platform))}
@@ -1411,6 +1507,18 @@ function AgentDrawer({
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   const { can } = useSession();
+  // The breadcrumbs retiring this agent would leave on its host: counted when the confirmation opens.
+  const [orphans, setOrphans] = useState<LiveCounts | undefined>(undefined);
+  const agentId = agent?.id ?? null;
+  useEffect(() => {
+    setOrphans(undefined);
+    if (!confirming || agentId === null) return;
+    let live = true;
+    void liveBreadcrumbCounts([agentId]).then((found) => live && setOrphans(found));
+    return () => {
+      live = false;
+    };
+  }, [confirming, agentId]);
 
   useEffect(() => {
     setMemo(agent?.memo ?? "");
@@ -1433,7 +1541,18 @@ function AgentDrawer({
 
   return (
     <Sheet open={agent !== null} onOpenChange={(o) => !o && onClose()}>
-      <SheetContent>
+      <SheetContent
+        onEscapeKeyDown={(e) => {
+          // An Escape pressed in a dialog opened from the drawer (a breadcrumb's
+          // reveal) closes that dialog only. Radix hands the key to the drawer
+          // too while the drawer still counts as the newest layer (it learns
+          // otherwise a render late), which closed both; that dialog closes
+          // itself on the key (breadcrumbs-section.tsx).
+          const from = e.target instanceof Element ? e.target.closest('[role="dialog"]') : null;
+          if (from !== null && !from.hasAttribute("data-agent-drawer")) e.preventDefault();
+        }}
+        data-agent-drawer=""
+      >
         {agent && (
           <>
             <SheetHeader>
@@ -1547,9 +1666,8 @@ function AgentDrawer({
                         Retire <strong><InertText value={agent.hostname} /></strong>? Its key stops working
                         immediately and past incidents are kept.
                       </p>
-                      <p className="text-xs text-muted">
-                        Retire its breadcrumbs first: once the agent is retired, no agent can remove their files,
-                        which stay on the host until they are removed there by hand.
+                      <p className="text-xs text-warning" data-testid="retire-agent-breadcrumbs">
+                        {orphanWarning(orphans)}
                       </p>
                       {/* Retiring is server-side only. Saying so plainly beats
                           letting an operator assume the host was cleaned up. */}
@@ -1614,6 +1732,16 @@ export function AgentsPage() {
   const [selectedId, setSelectedId] = useState<string | null>(() => searchParams.get("agent"));
   const sel = useSelection();
   const [bulkBusy, setBulkBusy] = useState(false);
+  const [bulkOrphans, setBulkOrphans] = useState<LiveCounts | undefined>(undefined);
+  useEffect(() => {
+    setBulkOrphans(undefined);
+    if (!sel.confirm) return;
+    let live = true;
+    void liveBreadcrumbCounts([...sel.sel]).then((found) => live && setBulkOrphans(found));
+    return () => {
+      live = false;
+    };
+  }, [sel.confirm, sel.sel]);
   const canWrite = useSession().can("agents:write");
   const list = agents ?? [];
   const selected = list.find((a) => a.id === selectedId) ?? null;
@@ -1649,6 +1777,7 @@ export function AgentsPage() {
           onDelete={() => void retireSelected()}
           onClear={sel.clear}
           busy={bulkBusy}
+          warning={orphanWarning(bulkOrphans)}
         />
       )}
 
