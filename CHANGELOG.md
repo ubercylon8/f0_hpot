@@ -22,14 +22,15 @@ becomes exactly one incident even when the console was unreachable, and
 every alert is retried until it is delivered or expires. See
 `docs/ALERTING.md` and the trigger flow in `ARCHITECTURE.md`.
 
-Honeypots that hold a real client: the `rdp` sensor reads the Connection
-Request that `mstsc` and FreeRDP send and captures their NLA logon; an
+Honeypots that hold a real client: the `rdp` sensor reads the standard
+Connection Request and captures a CredSSP (NLA) logon, exercised end to
+end with FreeRDP (`mstsc`'s path is covered by unit tests only); an
 `smb` sensor with a `share` admits a guest to a read-only share and
 reports what is listed, read and refused; the `ssh` sensor keeps its host
 keys, refuses public keys and forwarding, and gives the session an
 emulated Ubuntu shell that reports each command and runs none. Decoy files,
 inline text or a token's own file, can be put on the share and in the
-shell. No sensor runs a process or opens a connection. See
+shell. No sensor runs a process or opens an outbound connection. See
 `docs/AGENT-GUIDE.md` and the Known limits in `docs/SECURITY-OVERVIEW.md`.
 
 ### Upgrade notes
@@ -225,15 +226,25 @@ back.
     own: `route_unclassified`, `secret_unreadable` and `audit_unavailable`.
 29. **Upgrade the console before the agents.** An agent of this release
     refuses a heartbeat answer over 8 MiB, which only an older console
-    sends. This console puts at most 6 MiB in one answer and delivers the
-    rest of a backlog on later heartbeats; a cloned-page deployment too
+    sends. This console aims for at most 6 MiB in one answer and delivers
+    the rest of a backlog on later heartbeats; the first pending deployment
+    and the first missing decoy file always go, so one answer can be
+    larger, and it stays under the 8 MiB the agent accepts. A cloned-page
+    deployment too
     large for any answer is refused when it is queued, and one already
     queued is marked failed with the reason.
-30. **Every NTLM hash captured before this release fails to crack.** The
-    hashcat lines the `smb` and `rdp` sensors built had the NetNTLMv1
-    fields in the wrong order and put `DOMAIN\user` in the NetNTLMv2 user
-    field. Lines captured from now on crack with hashcat modes 5500
-    (NetNTLMv1) and 5600 (NetNTLMv2). Old captures cannot be repaired.
+30. **Some NTLM lines captured before this release do not crack as
+    stored.** The hashcat lines the `smb` and `rdp` sensors built put the
+    challenge before the responses in NetNTLMv1 lines (24-byte responses,
+    the SMB1 legacy path included), and, on the NTLMSSP path, put
+    `DOMAIN\user` in the user field whenever the client sent a domain. A NetNTLMv2 line whose client
+    sent no domain was already correct. Every old line holds all the
+    fields, so the rest can be corrected by hand: for NetNTLMv1 (hashcat
+    mode 5500) move the challenge after the NT response, giving
+    `user::domain:lm:nt:challenge`; for NetNTLMv2 (mode 5600) remove
+    `DOMAIN\` from the user field, giving
+    `user::domain:challenge:ntproofstr:blob`. Lines captured from now on
+    are in those forms.
 31. **The RDP sensor's incidents changed shape.** A sender that put the PDU
     type where the standard puts a length, the only layout the old sensor
     read, is no longer reported (`agent/scripts/rdp_credssp_test.py` now
@@ -264,8 +275,10 @@ back.
     not 1 to 200 printable ASCII characters, a `share` that is not 1 to 32
     letters, digits, `_` or `-` beginning with a letter or digit, and
     `files` or `share` on a sensor kind other than `smb` and `ssh`. A
-    sensor saved earlier with such a value keeps running: the agent sends
-    the default banner, ignores the share and logs why. A save from the
+    sensor saved earlier with such a banner keeps running (the agent sends
+    the default banner and logs why), but the next save of that agent's
+    sensor set is refused with `400` until the banner is corrected, since
+    the whole set is checked. A save from the
     console keeps the configuration keys its form does not show (a banner,
     a share or files set through the API).
 36. **Cloud token deployments write the credentials file.** Deploying an
@@ -477,11 +490,14 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   `docs/SECURITY-OVERVIEW.md` for what still differs.
 - An `smb` sensor with a share gives a connection 300 seconds in total and
   60 seconds between requests; one without a share keeps 60 and 5.
-- A heartbeat answer is at most 6 MiB (upgrade note 29); the agent keeps a
+- The console aims for at most 6 MiB per heartbeat answer (upgrade note
+  29); the agent keeps a
   sensor running as it is for up to 5 heartbeats while its new decoy files
   arrive, instead of restarting it once per file.
-- The agent runs on half the host's processors, at least two, unless
-  `GOMAXPROCS` is set in its environment.
+- The agent runs its Go code on at most half the host's processors, never
+  fewer than two (all of a two-processor host), unless `GOMAXPROCS` is set
+  in its environment; set it lower to give the agent less. It does not
+  bound memory.
 - **Open mode is a decision.** An API with no admin token, no internal
   secret and no key refuses to start unless `F0_OPEN_MODE=1`; the first
   key created in open mode must be an admin key.

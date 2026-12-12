@@ -438,9 +438,11 @@ history, and otherwise it has to be deleted in the database by hand.
   through a pipe, a here-string or a here-document: it is captured as
   `sudo_password` and replaced by `********` in the report of the command
   that delivered it, which is marked `masked: true`. A session reports the
-  first 9 passwords it is given, at a prompt or on a line; a password
-  delivered after those is masked all the same and the command is marked
-  `password_not_captured: true`. The same text in another command is not
+  first 9 passwords it is given, at a prompt or on a line, while it has
+  not used up its 64 reports (commands and passwords together); a password
+  delivered after the ninth is masked all the same and the command is
+  marked `password_not_captured: true`, and one whose report would be past
+  the 64th is not captured. The same text in another command is not
   masked. The `http_login` honeypot reports the password's length
   only.
 - What the gateway records about a request to a token: the path and query,
@@ -506,21 +508,43 @@ requests (`FuzzSSHForwardTarget`), the emulated shell's lines and its line
 reader (`FuzzShellLine`, `FuzzShellLineReader`) and the decoy files
 (`FuzzDecoyFiles`).
 
-**A sensor runs no process and opens no connection.** No sensor starts a
-process, dials out, resolves a name or executes what a client sends; the
-SSH honeypot's shell renders every answer in memory and refuses
+**A sensor runs no process and opens no outbound connection.** No sensor
+starts a process, dials out, resolves a name or executes what a client
+sends; the SSH honeypot's shell renders every answer in memory and refuses
 forwarding, agent forwarding, X11 and subsystems, and the SMB share is
-read-only, so neither is a stepping stone. Two checks enforce it. The
-Semgrep rules `sensors-no-exec-in-handler`,
-`sensors-no-outbound-connection` and `sensors-no-dot-import` over
-`agent/internal/sensors` (outside its tests), and `shell-no-host-access`
-over the shell's files (no file system, system call, network, host user,
-processor count or time zone), each tested by a fixture and a canary. And
-`TestSensorsRunNoProcessAndDialNothing` (`agent/internal/sensors/noexec_test.go`)
-parses the package's own source on every test run and fails on the same
-uses, aliases included. Real clients (`xfreerdp3`, `smbclient`, `ssh`) are
-started only by `_test.go` files and the e2e scripts. These are syntactic
-guards: a sensor's third-party libraries are not covered.
+read-only, so neither is a stepping stone. Two checks enforce it, over the
+non-test files of `agent/internal/sensors`:
+
+- The Semgrep rules, each tested by a fixture and a canary.
+  `sensors-no-exec-in-handler` refuses calls to `exec.Command`,
+  `exec.CommandContext`, `os.StartProcess`, `syscall.Exec` and
+  `syscall.ForkExec`. `sensors-no-outbound-connection` refuses every
+  `net.Dial*` and `net.Lookup*`, `tls.Dial`, `tls.DialWithDialer`, any
+  `DialContext` call, `http.Get`, `Head`, `Post`, `PostForm` and
+  `http.DefaultClient`, and a `net` or `http` dialer, resolver, client or
+  transport however it is made or held. `sensors-no-dot-import` refuses
+  dot-imports. `shell-no-host-access` refuses, in the shell's files, the
+  imports `os`, `path/filepath`, `io/ioutil`, `syscall`,
+  `golang.org/x/sys`, `net`, `os/user` and `runtime` (each with its
+  sub-packages) and the host's time zone.
+- `TestSensorsRunNoProcessAndDialNothing`
+  (`agent/internal/sensors/noexec_test.go`) parses the package's source on
+  every `go test`, resolving import aliases. It refuses importing
+  `os/exec` (so an `exec.Cmd` literal and `exec.Command` alike), `plugin`
+  and `net/http/httputil`; any name of package `syscall` except two
+  file-time types (so `syscall.StartProcess`, `Exec`, `ForkExec` and
+  `Syscall`); `os.StartProcess`; the same dial, lookup, client, dialer and
+  resolver names as Semgrep, and `ssh.Dial`; dot-imports; and, in the
+  shell's files, the same imports as `shell-no-host-access` and the
+  host's time zone.
+
+Neither check refuses `golang.org/x/sys/unix` or `golang.org/x/sys/windows`
+outside the shell's files (`unix.Exec`, `windows.CreateProcess`),
+a call made through reflection, code in another agent package that a
+sensor calls, or what a sensor's third-party libraries do: those remain a
+reviewer's obligation. Real clients
+(`xfreerdp3`, `smbclient`, `ssh`) are started only by `_test.go` files and
+the e2e scripts.
 
 **Updates only move forward.** An agent applies a signed update manifest
 only when the manifest's Ed25519 signature verifies against the public key
@@ -774,7 +798,8 @@ nobody assumes it is.
   that refuses guest logons (the default in current releases), or that
   requires signing (Windows 11 24H2), hands over its NTLM response, which
   is captured, and then refuses the share itself.
-- **SMB1 clients are captured and refused.** There is no share over SMB1.
+- **SMB1-only clients are captured and refused.** There is no share over
+  SMB1; a client that offers SMB2 as well is answered in SMB2.
 - **A token's file on a share or in the shell reports its own opening only
   from a machine that can reach the gateway** (or, for a cloud token, once
   the cloud wiring is done). The read itself is reported by the sensor
@@ -788,7 +813,10 @@ nobody assumes it is.
   deep, here-document bodies are not expanded, and arithmetic has no octal,
   hexadecimal, comparison, bitwise or assignment operators. Every write
   answers `Read-only file system`, even on `/dev/shm`, which `mount` shows
-  writable, and interpreters run nothing. Line editing has no kill ring, no
+  writable, and interpreters run nothing. A command's report holds its
+  first 512 bytes; the commands a cut one runs are reported on their own
+  (`via`), but the rest of its text (arguments, a here-document body no
+  shell runs) is not reported. Line editing has no kill ring, no
   Alt-word moves, no reverse search and no common-prefix completion. The
   persona is Ubuntu 24.04 only, and every honeypot shows the same kernel
   (6.8.0-45), whose build string was not checked against a primary source.
@@ -801,22 +829,28 @@ nobody assumes it is.
   `server-sig-algs`; it offers authentication methods as
   `password,publickey`. A banner that names another OpenSSH version still
   gets 9.6's lists, and the default banner has no distribution suffix.
+  How the server picks `diffie-hellman-group-exchange-sha256` moduli was
+  not compared: the library uses fixed groups, where `sshd` draws from
+  `/etc/ssh/moduli`.
 - **The RDP sensor was exercised end to end with FreeRDP (`xfreerdp3`)
   only.** `mstsc`, whose CredSSP starts in SPNEGO, is covered by unit
   tests only. It refuses TLS 1.0 and 1.1 and accepts TLS 1.3 whichever
   Windows version the persona claims.
-- **The RDP certificate differs from a Windows host's own in two ways.** It
-  was compared with one Windows host's Remote Desktop certificate: the
-  shape matches, but the sensor's is valid for six calendar months (181 to
-  184 days) where that host's was valid for exactly 183 days, and on a
-  `WORKGROUP` persona its CN is the short host name in lower case where
-  Windows uses the computer name in upper case. A domain-joined host's
-  certificate was not compared.
+- **The RDP certificate was compared with one Windows host's own.** Its
+  shape, its 183-day validity and, for a persona with no domain, its
+  upper-case NetBIOS computer name as CN match that host's. A
+  domain-joined host's certificate was not compared: for a persona with a
+  domain the CN is the host's DNS name, which is unverified.
 - **The honeypots' keys are files readable by the agent's account, not
   encrypted.** The SSH host keys, the RDP private key and the seeds the
   honeypots derive what they show from are in `<state dir>/keys/`, `0600`
   ([`docs/AGENT-GUIDE.md`](AGENT-GUIDE.md#keys-in-the-state-directory)).
   The key store was not exercised on Windows.
+- **Under attack the agent can use half the host's processors.** It runs
+  its Go code on at most half of them, never fewer than two, so all of a
+  two-processor host; the honeypots' sessions and the garbage collection
+  they cause can take that much. Its memory is not bounded by this. Set
+  `GOMAXPROCS` lower in the agent's environment to give it less.
 - **A last admin key that expires locks key management** until
   `F0_ADMIN_TOKEN` is set: only revoking it is refused.
 - **The console's content security policy allows inline styles**

@@ -316,7 +316,7 @@ render into the artifact's display label and are otherwise unused by
 
 A token that has a file to plant (a document, a cloud token's
 credentials) can also be served by an agent's honeypot: name it in the
-`files` of an `smb` sensor, which puts it on the share, or of an `ssh`
+`files` of an `smb` sensor with a `share`, which puts it on the share, or of an `ssh`
 sensor, which puts it in the emulated shell's home directory
 ([`docs/AGENT-GUIDE.md`](AGENT-GUIDE.md#decoy-files-files)). The file
 served is the one a deployment writes: for `aws_keys` and `azure_config`

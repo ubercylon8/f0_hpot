@@ -276,18 +276,23 @@ holds the sensor's [decoy files](#decoy-files-files). An `exec` request
 `whoami; ls` gives two. The command text, with a here-document's body
 after it, is cut to 512 bytes (`truncated: true` when cut). The lines of
 a script fed to `sh`, `bash` or `dash` on standard input are reported as
-commands too, each with `via` naming the shell. A session reports at most
-64 `command` and `sudo_password` incidents together, then one
+commands too, each with `via` naming the shell. When a command's report
+was cut, every command run inside it (by `bash -c`, `sh -c` or `dash -c`,
+in a command substitution or in a group) is also reported on its own,
+with `via` set to `bash`, `sh`, `dash`, `substitution` or `group`, so
+nothing the cut hid goes unreported. A session reports at most 64
+`command` and `sudo_password` incidents together, then one
 `session_truncated` (`reason: "commands"`); the shell goes on answering,
 unreported. The first 9 passwords a session is given are reported as
-`sudo_password`. A password a command hands to `sudo -S`, `passwd` or
-`chpasswd` through a pipe, a here-string or a here-document is replaced by
-`********` in that command's report, which then carries `masked: true`
-(and `password_not_captured: true` when the password was past the ninth
-and so not reported); the line's other commands and later lines are
-reported as typed. Any other command text is reported as typed: a
-password typed as an argument (`mysql -pX`) is in the incident as
-evidence, not in the vault.
+`sudo_password`, as long as the session has not used up its 64 reports: a
+password whose report would be past them is not captured. A password a
+command hands to `sudo -S`, `passwd` or `chpasswd` through a pipe, a
+here-string or a here-document is replaced by `********` in that
+command's report, which then carries `masked: true` (and
+`password_not_captured: true` when the password was past the ninth and so
+not reported); the line's other commands and later lines are reported as
+typed. Any other command text is reported as typed: a password typed as an
+argument (`mysql -pX`) is in the incident as evidence, not in the vault.
 
 **Limits.**
 
@@ -302,9 +307,12 @@ evidence, not in the vault.
   `sleep`, a name that does not resolve) add up to at most 30 seconds;
   after that they take no time.
 - A sensor runs at most a quarter of the host's processors' worth of shell
-  lines at once (at least one); the others wait. The agent as a whole uses
-  half the host's processors (at least two) unless `GOMAXPROCS` is set in
-  its environment, and logs which at start.
+  lines at once (at least one); the others wait.
+- The agent runs its Go code on at most half the host's processors, never
+  fewer than two (so on a two-processor host, all of it), and logs the
+  number at start. Under attack it can use that much; this does not bound
+  its memory. Set `GOMAXPROCS` lower in the agent's environment to give it
+  less; when `GOMAXPROCS` is set, the agent leaves it as it is.
 - A connection holds at most 10 sessions at once, as with OpenSSH's
   `MaxSessions`; one more is refused and reported once. Input a session
   has not read is kept up to 64 KiB; the rest is dropped.
@@ -392,15 +400,21 @@ sensor took, with the type byte where the length indicator belongs.
 
 **The answer.** Each request is reported as `connection_request`, with the
 protocols it offers (`requested_protocols`) and the one the sensor selects
-(`selected`). The sensor answers with one of three:
+(`selected`). To a request that carries an `RDP_NEG_REQ` the sensor
+answers with one of three:
 
 - an `RDP_NEG_RSP` selecting CredSSP (`selected: "credssp"`) when the
   client offers it;
 - an `RDP_NEG_RSP` selecting TLS (`selected: "tls"`) when it offers TLS
   and not CredSSP;
-- an `RDP_NEG_FAILURE` (`selected: "none"`) when it offers neither:
-  `SSL_REQUIRED_BY_SERVER`, or `SSL_CERT_NOT_ON_SERVER` when the sensor
-  has no certificate.
+- an `RDP_NEG_FAILURE` (`selected: "none"`) when it offers neither, with
+  the code `SSL_REQUIRED_BY_SERVER`.
+
+A sensor that could not make or load its certificate (its start then logs
+"no certificate … NLA credential capture disabled") selects nothing: it
+answers every request with an `RDP_NEG_REQ` with `RDP_NEG_FAILURE`, the
+code `SSL_CERT_NOT_ON_SERVER` when the request offers TLS or CredSSP and
+`SSL_REQUIRED_BY_SERVER` otherwise.
 
 A request without an `RDP_NEG_REQ` gets a bare Connection Confirm and is
 closed. The report is `medium` when a protocol is selected and `high`
@@ -423,16 +437,17 @@ the one a Windows host makes for Remote Desktop: subject and issuer are a
 CN alone, with no subject alternative name; it is signed SHA-256 with RSA
 and has a 16-byte serial and two extensions, both not critical, in this
 order: extended key usage `serverAuth`, then key usage `keyEncipherment`
-and `dataEncipherment`. The CN is the persona's host name: the short name
-in lower case for a `WORKGROUP` persona, the host's DNS name in the
-persona's domain otherwise. It is valid from 24 hours before it was made
-for six calendar months. The sensor checks it at each handshake and, in
-its last 7 days or when the host name changes, issues a new one for the
-same key, so a client that pinned the key sees no change. A stored value
-of another shape is replaced by a new key. When the key store cannot be
-read or written, the certificate is kept in memory until the agent
-restarts, and that is logged once. Two differences from a Windows host's
-own certificate remain
+and `dataEncipherment`. The CN is, for a persona with no domain
+(`WORKGROUP`), the computer name as NetBIOS has it: upper case, at most 15
+characters; for a persona with a domain, the host's DNS name in that
+domain. It is valid from 24 hours before it was made for exactly 183 days
+(15 811 200 seconds). The sensor checks it at each handshake and, in its
+last 7 days or when the host name changes, issues a new one for the same
+key, so a client that pinned the key sees no change. A stored value of
+another shape is replaced by a new key. When the key store cannot be read
+or written, the certificate is kept in memory until the agent restarts,
+and that is logged once. The certificate was compared with one Windows
+host's own; the domain-joined form was not compared
 ([`docs/SECURITY-OVERVIEW.md`](SECURITY-OVERVIEW.md#known-limits)).
 
 ### Server personas (`smb` and `rdp`)
@@ -534,7 +549,12 @@ A file saved without one is given one at the save: a time between 1 and
 about 181 days before it, derived from the sensor's token id and the file's name, so it
 stays the same for that sensor and differs between files and between
 sensors. The same file on an `smb` and an `ssh` sensor therefore has two
-dates unless you set `modified`.
+dates unless you set `modified`. This console sends every file with a
+`modified`. The agent's own default, a time in the 300 days before
+`decoy-epoch` chosen by `decoy-seed` and the file's name
+([Keys in the state directory](#keys-in-the-state-directory)), applies
+only to a file that reaches it without a usable `modified` (missing, not
+RFC 3339, or outside 1980 to 2099).
 
 **Delivery.** The console stores a token's file by reference and reads its
 bytes when a heartbeat delivers the sensor's configuration. The agent
@@ -601,7 +621,7 @@ to the console's credential vault at ingest; the incident keeps only
 |---|---|---|---|
 | `ssh` | `credential_attempt` | high | `user`, `password`, `auth` (`password`), `client_version` |
 | `ssh` | `publickey_attempt` | medium | `user`, `algorithm`, `fingerprint` (SHA-256), `client_version` |
-| `ssh` | `command` | high | `user`, `session`, `seq` (its number in the session), `pty`, `command` (at most 512 bytes); `truncated: true` when cut; `unterminated: true` when its here-document never ended; `via` (`sh`, `bash` or `dash`) for a line of a script a shell read; `file` and, for a token's file, `artifact_of` when the command read a decoy file; `masked: true` when a password was masked in it, `password_not_captured: true` when that password was not reported |
+| `ssh` | `command` | high | `user`, `session`, `seq` (its number in the session), `pty`, `command` (at most 512 bytes); `truncated: true` when cut; `unterminated: true` when its here-document never ended; `via` (`bash`, `sh`, `dash`, `substitution` or `group`) for a line of a script a shell read on standard input, or a command run inside a command whose report was cut; `file` and, for a token's file, `artifact_of` when the command read a decoy file; `masked: true` when a password was masked in it, `password_not_captured: true` when that password was not reported |
 | `ssh` | `sudo_password` | high | `user`, `session`, `password` (at most 128 bytes), `command`, `masked` as for `command` |
 | `ssh` | `session_truncated` | medium | `user`, `session`, `reason` (`commands`, `output` or `work`) |
 | `ssh` | `forward_refused` | high | `user`, `kind` (the channel or request type, `agent`, `x11`, `subsystem` or `session`), `target` (the address, socket path or subsystem, when there is one) |
@@ -653,10 +673,13 @@ before the new one binds them (`shutdownGrace` in
 routinely fail with "address already in use" as the old listener held the
 port a moment longer than the new one waited.
 
-A heartbeat answer carries at most 6 MiB of JSON: pending deployments
-first, oldest first, then the bytes of the decoy files the agent does not
-hold; what does not fit goes on later heartbeats. The agent refuses an
-answer over 8 MiB, which only an older console sends. While a sensor's new
+The console aims for at most 6 MiB of JSON in one heartbeat answer:
+pending deployments first, oldest first, then the bytes of the decoy files
+the agent does not hold; what does not fit goes on later heartbeats. The
+first pending deployment and the first missing file always go, so one
+answer can be larger than 6 MiB; it stays under the 8 MiB the agent
+accepts. The agent refuses an answer over 8 MiB, which only an older
+console sends. While a sensor's new
 files are still arriving, the agent keeps that sensor running as it is for
 up to 5 heartbeats, so open sessions are not cut once per file; any other
 change, and a stop, applies at once. A deployment whose file is too large
