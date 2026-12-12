@@ -28,7 +28,8 @@ import { DeliveryWorker } from "./alerts/worker.js";
 import { assertStartable, buildAuthContext, isOpenMode, StartupError } from "./auth.js";
 import { collectRoutes, makeAuthHook } from "./route-access.js";
 import { envAdminLastUsedAt } from "./principal.js";
-import { initSealing } from "./sealing.js";
+import { initSealing, loadMasterKeys } from "./sealing.js";
+import { loadBreadcrumbKey, rekeyBreadcrumbs } from "./breadcrumbs/keys.js";
 import { SEALED_COLUMNS, sealAllPlaintext, scrubIfPending, scrubPending } from "./sealed-columns.js";
 import { createGeoLookup } from "./geoip.js";
 import { closeDatabase, installShutdown } from "./shutdown.js";
@@ -119,6 +120,11 @@ export function buildServer(
   // Refuses (StartupError) to start when the master key cannot open the
   // stored secrets; with no key and nothing sealed, plaintext mode.
   const sealer = initSealing(db, process.env, new Date(now()));
+  // The key breadcrumb passwords are HMAC'd under for the lookup at ingest:
+  // derived from the master key, or, in plaintext mode, a random key kept in
+  // pipeline_state (breadcrumbs/keys.ts). A master key removed never gets
+  // here: initSealing has refused the start, and nothing was deleted.
+  const breadcrumbKey = loadBreadcrumbKey(db, loadMasterKeys(process.env).current, new Date(now()));
 
   const app = Fastify({
     logger: true,
@@ -127,6 +133,13 @@ export function buildServer(
     trustProxy: parseTrustedProxies(process.env.F0_TRUSTED_PROXIES),
     clientErrorHandler,
   });
+  // Before any route: breadcrumb passwords HMAC'd under another key (a
+  // master-key rotation, a plaintext install given a key) are HMAC'd again
+  // under this one, so a password planted before the change still matches.
+  // Batches of 500 rows, a transaction each; about 0.3 s for 10,000 rows.
+  // A row whose password does not open is kept as it is and named (by id)
+  // in a warning.
+  rekeyBreadcrumbs(db, sealer, breadcrumbKey, new Date(now()), { warn: (m) => app.log.warn(m) });
   // Rule 2: seal what is still plaintext, before the server listens (ready()
   // runs onReady hooks first; a throw fails the start). Batches of
   // SEAL_BATCH_ROWS rows yield to the event loop in between. A sealed value

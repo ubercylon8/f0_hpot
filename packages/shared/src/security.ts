@@ -84,6 +84,7 @@ export const auditActionSchema = z.enum([
   "system.plaintext_mode",
   "system.secrets_sealed",
   "system.master_key_rotated",
+  "system.breadcrumb_keys_rekeyed",
   "system.retention",
 ]);
 export type AuditAction = z.infer<typeof auditActionSchema>;

@@ -13,7 +13,7 @@ import { enqueueAlert } from "./alerts/outbox.js";
 import type { AlertPayload, AlertSender } from "./alerts/types.js";
 import { generateCodeSignCert, runTool, signMachO, signReleaseBinaries, signWindowsExe, storeUploadedCodeSignCert } from "./codesign.js";
 import { createDb, migrate, type Db } from "./db/index.js";
-import { alertChannels, alertDeliveries, auditLog, codeSigningCerts, pipelineState, releaseKeys } from "./db/schema.js";
+import { alertChannels, alertDeliveries, auditLog, breadcrumbs, codeSigningCerts, pipelineState, releaseKeys } from "./db/schema.js";
 import { canonicalManifestBytes, signManifestWithStoredKey } from "./release-signing.js";
 import {
   SCRUB_PENDING_KEY,
@@ -25,6 +25,8 @@ import {
 } from "./sealed-columns.js";
 import { aadFor, initSealing, SEALED_PREFIX, type Sealer } from "./sealing.js";
 import { buildServer, startServer } from "./server.js";
+import { loadBreadcrumbKey } from "./breadcrumbs/keys.js";
+import { breadcrumbPassword, insertBreadcrumb, type NewBreadcrumb } from "./breadcrumbs/store.js";
 import Database from "better-sqlite3";
 
 // ---------------------------------------------------------------------------
@@ -382,6 +384,7 @@ describe("sealed signing keys, certificates and channel secrets", () => {
       "code_signing_certs.passphrase": 1,
       "alert_channels.config": 3,
       "incident_secrets.value": 0,
+      "breadcrumbs.password": 0,
     });
 
     expect(signatureVerifies(db, sealer, s.keyId)).toBe(true);
@@ -464,6 +467,7 @@ describe("sealed signing keys, certificates and channel secrets", () => {
       "code_signing_certs.passphrase": 0,
       "alert_channels.config": 1,
       "incident_secrets.value": 0,
+      "breadcrumbs.password": 0,
     });
     const es = channelConfig(db, s.channels.es);
     expect(sealer.open(es["url"] as string, aadFor("alert_channels", "config.url", s.channels.es))).toBe(s.esUrl);
@@ -849,8 +853,9 @@ describe("the start-up pass is bounded", () => {
 
     expect(counts["release_keys.private_key"]).toBe(KEYS);
     expect(counts["alert_channels.config"]).toBe(CHANNELS);
-    // Keys: 500, 500, 203; no certificates; channels (url and secret each): 500 rows, then 1; no captured credentials.
-    expect(perTransaction).toEqual([500, 500, 203, 0, 0, 1000, 2, 0]);
+    // Keys: 500, 500, 203; no certificates; channels (url and secret each): 500 rows, then 1; no captured
+    // credentials; no breadcrumbs.
+    expect(perTransaction).toEqual([500, 500, 203, 0, 0, 1000, 2, 0, 0]);
     expect(tickedBetween).toBe(true);
     for (const k of db.select().from(releaseKeys).all()) expect(k.privateKey.startsWith(SEALED_PREFIX)).toBe(true);
     for (const c of db.select().from(alertChannels).all()) {
@@ -1113,5 +1118,51 @@ describe("the delivery worker", () => {
     expect(sealedWhenStarted).toBe(true);
     for (let i = 0; i < 50 && sent.length === 0; i++) await new Promise((r) => setTimeout(r, 50));
     expect(sent.map((x) => x.kind)).toEqual(["webhook"]);
+  });
+});
+
+describe("breadcrumb passwords", () => {
+  const crumb = (n: number): NewBreadcrumb => ({
+    agentId: "agt_a",
+    hostname: "ws01",
+    platform: "unix",
+    kind: "credentials_note",
+    path: `/home/alice/notes/hosts${n}.txt`,
+    tokenId: `reftoken${n}`,
+    targetAgentId: "agt_b",
+    targetTokenId: "targettokenb",
+    targetKind: "ssh",
+    targetHost: "srv02",
+    targetPort: 22,
+    targetShare: null,
+    username: `svc_sync${n}`,
+    domain: null,
+    seed: randomBytes(16).toString("hex"),
+  });
+  const stored = (db: Db, id: string) => db.select().from(breadcrumbs).where(eq(breadcrumbs.id, id)).get()!.password;
+
+  it("are sealed at rest: stored sealed under a master key, and sealed by the first start with one", async () => {
+    expect(SEALED_COLUMNS.map((c) => c.name)).toContain("breadcrumbs.password");
+
+    const plain = await start();
+    const P1 = secret("crumb");
+    const a = insertBreadcrumb(plain.db, plain.sealer, loadBreadcrumbKey(plain.db, null, new Date()), crumb(1), new Date(), () => P1);
+    expect(stored(plain.db, a.id)).toBe(P1);
+    await stop(plain);
+
+    const key = masterKey();
+    const keyed = await start(key);
+    expect(stored(keyed.db, a.id).startsWith(SEALED_PREFIX)).toBe(true);
+    expect(breadcrumbPassword(keyed.db, keyed.sealer, a.id)).toBe(P1);
+    expect(sealedAuditRows(keyed.db)[0]?.detail).toMatchObject({ "breadcrumbs.password": 1 });
+
+    const P2 = secret("crumb");
+    const bk = loadBreadcrumbKey(keyed.db, Buffer.from(key, "base64"), new Date());
+    const b = insertBreadcrumb(keyed.db, keyed.sealer, bk, crumb(2), new Date(), () => P2);
+    expect(stored(keyed.db, b.id).startsWith(SEALED_PREFIX)).toBe(true);
+    expect(stored(keyed.db, b.id)).not.toContain(P2);
+    expect(breadcrumbPassword(keyed.db, keyed.sealer, b.id)).toBe(P2);
+    await stop(keyed);
+    expect(foundOnDisk({ first: P1, second: P2 })).toEqual([]);
   });
 });

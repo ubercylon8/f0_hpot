@@ -432,3 +432,60 @@ export const incidentSecrets = sqliteTable(
   },
   (t) => [unique().on(t.incidentId, t.name), index("incident_secrets_created_idx").on(t.createdAt)],
 );
+
+/**
+ * Breadcrumbs (breadcrumbs/): a file planted on an enrolled host that names
+ * a honeypot and carries a credential made for that breadcrumb alone.
+ *
+ * `agent_id` and the target and token columns have no foreign key: a
+ * removed agent or token leaves its breadcrumbs in place, so a credential
+ * copied before the removal is still attributed.
+ *
+ * `password` is sealed (`breadcrumbs.password:<id>`, SEALED_COLUMNS) and is
+ * read only through breadcrumbs/store.ts. `password_hmac` is HMAC-SHA256 of
+ * the password under the key whose id is `hmac_key_id` (breadcrumbs/keys.ts);
+ * the index on it is unique, so two rows under one key never share a
+ * password. `username_folded` is the user name in ASCII lower case, checked
+ * against it here; one user name per target is the unique index on both.
+ */
+export const breadcrumbs = sqliteTable(
+  "breadcrumbs",
+  {
+    id: text("id").primaryKey(),
+    agentId: text("agent_id").notNull(),
+    hostname: text("hostname").notNull(),
+    platform: text("platform").notNull(),
+    kind: text("kind").notNull(),
+    path: text("path").notNull(),
+    tokenId: text("token_id").notNull(),
+    targetAgentId: text("target_agent_id").notNull(),
+    targetTokenId: text("target_token_id").notNull(),
+    targetKind: text("target_kind").notNull(),
+    targetHost: text("target_host").notNull(),
+    targetPort: integer("target_port").notNull(),
+    targetShare: text("target_share"),
+    username: text("username").notNull(),
+    usernameFolded: text("username_folded").notNull(),
+    domain: text("domain"),
+    password: text("password").notNull(),
+    passwordHmac: text("password_hmac").notNull(),
+    hmacKeyId: text("hmac_key_id").notNull(),
+    seed: text("seed").notNull(),
+    state: text("state").notNull().default("pending"),
+    stateError: text("state_error"),
+    stateAt: text("state_at"),
+    createdAt: text("created_at").notNull(),
+    retiredAt: text("retired_at"),
+  },
+  (t) => [
+    uniqueIndex("breadcrumbs_target_username_idx").on(t.targetTokenId, t.usernameFolded),
+    uniqueIndex("breadcrumbs_password_hmac_idx").on(t.passwordHmac),
+    index("breadcrumbs_agent_idx").on(t.agentId),
+    index("breadcrumbs_username_idx").on(t.usernameFolded),
+    check("breadcrumbs_username_folded", sql`${t.usernameFolded} = lower(${t.username})`),
+    check(
+      "breadcrumbs_password_hmac_hex",
+      sql`length(${t.passwordHmac}) = 64 AND ${t.passwordHmac} NOT GLOB '*[^0-9a-f]*'`,
+    ),
+  ],
+);

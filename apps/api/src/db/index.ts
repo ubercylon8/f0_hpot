@@ -401,6 +401,49 @@ export function migrate(db: Db): void {
   addColumnIfMissing(client, "agents", "host_writes", "host_writes TEXT");
   // The note of a done deployment (`already_present: …`); null otherwise.
   addColumnIfMissing(client, "agent_deployments", "note", "note TEXT");
+  // Breadcrumbs (breadcrumbs/, schema.ts). No foreign key: a removed agent
+  // or token leaves its breadcrumbs, which still attribute. The password is
+  // sealed (SEALED_COLUMNS); the unique index on its HMAC keeps two rows
+  // under one key from sharing a password and is what ingest looks up; the
+  // unique index on (target_token_id, username_folded) keeps one user name
+  // per target, with the fold checked against the user name (SQLite's
+  // lower() folds ASCII only, as the fold does).
+  client.exec(`
+    CREATE TABLE IF NOT EXISTS breadcrumbs (
+      id TEXT PRIMARY KEY,
+      agent_id TEXT NOT NULL,
+      hostname TEXT NOT NULL,
+      platform TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      path TEXT NOT NULL,
+      token_id TEXT NOT NULL,
+      target_agent_id TEXT NOT NULL,
+      target_token_id TEXT NOT NULL,
+      target_kind TEXT NOT NULL,
+      target_host TEXT NOT NULL,
+      target_port INTEGER NOT NULL,
+      target_share TEXT,
+      username TEXT NOT NULL,
+      username_folded TEXT NOT NULL,
+      domain TEXT,
+      password TEXT NOT NULL,
+      password_hmac TEXT NOT NULL,
+      hmac_key_id TEXT NOT NULL,
+      seed TEXT NOT NULL,
+      state TEXT NOT NULL DEFAULT 'pending',
+      state_error TEXT,
+      state_at TEXT,
+      created_at TEXT NOT NULL,
+      retired_at TEXT,
+      CONSTRAINT breadcrumbs_username_folded CHECK (username_folded = lower(username)),
+      CONSTRAINT breadcrumbs_password_hmac_hex
+        CHECK (length(password_hmac) = 64 AND password_hmac NOT GLOB '*[^0-9a-f]*')
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS breadcrumbs_target_username_idx ON breadcrumbs (target_token_id, username_folded);
+    CREATE UNIQUE INDEX IF NOT EXISTS breadcrumbs_password_hmac_idx ON breadcrumbs (password_hmac);
+    CREATE INDEX IF NOT EXISTS breadcrumbs_agent_idx ON breadcrumbs (agent_id);
+    CREATE INDEX IF NOT EXISTS breadcrumbs_username_idx ON breadcrumbs (username_folded);
+  `);
 }
 
 /**
