@@ -172,7 +172,8 @@ function ipv6Groups(addr: string): number[] | null {
 /**
  * The key the per-source cap counts under, from the client address the
  * listener resolved (client-ip.ts, trusted proxies included): an IPv4
- * address as it is (also when written IPv4-mapped), an IPv6 address by its
+ * address as it is (also when written IPv4-mapped or IPv4-compatible, in
+ * dotted or hex form), an IPv6 address by its
  * /48, anything else as given, cut to 64 characters. A /48, not a /64: one
  * routed /48 (a tunnel broker gives one away) holds 65 536 /64s, and 16 of
  * them would hold all MAX_CLOUD_BODIES_IN_FLIGHT slots at 4 each. The alert
@@ -181,10 +182,16 @@ function ipv6Groups(addr: string): number[] | null {
  */
 export function cloudSourceKey(address: string): string {
   const a = address.trim().toLowerCase();
-  const mapped = a.startsWith("::ffff:") ? a.slice(7) : a;
-  if (isIPv4(mapped)) return mapped;
+  if (isIPv4(a)) return a;
   const groups = ipv6Groups(a.split("%")[0] ?? "");
   if (groups === null) return a.slice(0, 64);
+  // An IPv4 address written as IPv6, in any spelling: IPv4-mapped
+  // (::ffff:0:0/96) or IPv4-compatible (::/96, but for 0.0.0.0/8, which
+  // holds ::1 and is no IPv4 source). Its key is the IPv4 address.
+  const [g0, g1, g2, g3, g4, g5, g6 = 0, g7 = 0] = groups;
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && (g5 === 0xffff || (g5 === 0 && g6 >= 0x100))) {
+    return `${g6 >> 8}.${g6 & 0xff}.${g7 >> 8}.${g7 & 0xff}`;
+  }
   return `${groups.slice(0, 3).map((g) => g.toString(16)).join(":")}::/48`;
 }
 

@@ -727,6 +727,16 @@ describe("the cloud paths over HTTP", () => {
     expect(cloudSourceKey("192.0.2.1")).not.toBe(cloudSourceKey("192.0.2.2"));
     expect(cloudSourceKey("::ffff:192.0.2.1")).toBe(cloudSourceKey("192.0.2.1"));
     expect(cloudSourceKey("::ffff:192.0.2.1")).toBe("192.0.2.1");
+    // Every spelling of an IPv4-mapped or IPv4-compatible address is its IPv4 address, not one ::/48 for them all.
+    expect(cloudSourceKey("::ffff:c000:204")).toBe("192.0.2.4");
+    expect(cloudSourceKey("::FFFF:C000:0204")).toBe("192.0.2.4");
+    expect(cloudSourceKey("0:0:0:0:0:ffff:c000:204")).toBe("192.0.2.4");
+    expect(cloudSourceKey("::192.0.2.4")).toBe("192.0.2.4");
+    expect(cloudSourceKey("::c000:204")).toBe("192.0.2.4");
+    expect(cloudSourceKey("::ffff:c000:205")).not.toBe(cloudSourceKey("::ffff:c000:204"));
+    expect(cloudSourceKey("::198.51.100.7")).toBe("198.51.100.7");
+    // ::1 and the rest of 0.0.0.0/8 are no IPv4 source: they stay IPv6.
+    expect(cloudSourceKey("::1")).toBe("0:0:0::/48");
 
     const s = await start({ trusted: true });
     const held: Exchange[] = [];
