@@ -742,6 +742,13 @@ describe("both modules", () => {
     }
   });
 
+  // `terraform validate` against each provider release (run by hand, 2026-12-12):
+  // before azurerm 4.11.0 the diagnostic setting's enabled_log requires a
+  // retention_policy block, which later releases dropped.
+  it("the Azure module asks for the first azurerm release that accepts it", () => {
+    expect(block(azure(), "terraform")).toMatch(/source  = "hashicorp\/azurerm"\n      version = ">= 4\.11"/);
+  });
+
   // Optional: `terraform fmt` reads the text without a provider, a state or a network.
   it.skipIf(!onPath("terraform"))("terraform fmt -check accepts both modules (skipped: terraform is not on PATH)", () => {
     const dir = mkdtempSync(join(tmpdir(), "cloud-modules-"));
