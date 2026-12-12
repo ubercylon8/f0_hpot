@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import type { IncidentBreadcrumb, IncidentSeverity, TriggerEvent } from "@f0/deception-shared";
-import { and, eq, gte, isNull, sql } from "drizzle-orm";
+import { isIP } from "node:net";
+import { and, eq, gte, sql } from "drizzle-orm";
 import type { Db } from "../db/index.js";
 import { alertChannels, incidents, tokens } from "../db/schema.js";
 import { openChannelConfig, SECRET_UNAVAILABLE } from "../sealed-columns.js";
@@ -85,48 +86,103 @@ export function breadcrumbAlertedRecently(tx: DbOrTx, tokenId: string, breadcrum
 }
 
 /**
- * The `key_used` incidents that alerted on `tokenId` from `sourceIp` (null:
- * no address stated, one source, "unknown") within BREADCRUMB_ALERT_WINDOW_MS
- * of `now` (at most one read). The severity and alerted terms are the
- * literal ones of incidents_critical_alerted_idx (a key_used is always
- * critical), and token, source and the range on received_at its columns,
- * so the index reaches only the critical incidents that alerted on this
- * token from this source in the hour, however many probes were recorded.
- * The outcome is checked on those rows; text SQLite cannot read as JSON is
- * none, never an error.
+ * The most `key_used` incidents on one token that are forced past the
+ * throttle in BREADCRUMB_ALERT_WINDOW_MS (an hour): 10. Past it, a use is
+ * the throttle's like any other hit, and the token's digest counts it with
+ * the number of sources. Anyone who holds the ingest secret can state any
+ * address, and a rotating IPv6 prefix gives a new one each time: without a
+ * ceiling every use would page, and write a throttle row of its own.
  */
-export function keyUsedAlertedQuery(tx: DbOrTx, tokenId: string, sourceIp: string | null, now: number) {
+export const KEY_USED_FORCED_PER_HOUR = 10;
+
+/** An IPv6 literal's eight groups, or null (an IPv4 tail is two groups). */
+function ipv6Groups(text: string): number[] | null {
+  let s = text.toLowerCase();
+  const extra: number[] = [];
+  const tail = /(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(s);
+  if (tail) {
+    const [a, b, c, d] = tail.slice(1).map(Number) as [number, number, number, number];
+    extra.push((a << 8) | b, (c << 8) | d);
+    s = s.slice(0, s.length - tail[0].length);
+    if (s.endsWith(":") && !s.endsWith("::")) s = s.slice(0, -1);
+  }
+  const halves = s.split("::");
+  if (halves.length > 2) return null;
+  const part = (h: string) => (h === "" ? [] : h.split(":").map((g) => (/^[0-9a-f]{1,4}$/.test(g) ? parseInt(g, 16) : NaN)));
+  const head = part(halves[0] ?? "");
+  const rest = [...(halves.length === 2 ? part(halves[1] ?? "") : []), ...extra];
+  const fill = 8 - head.length - rest.length;
+  if (halves.length === 1 ? fill !== 0 : fill < 1) return null;
+  const groups = [...head, ...Array<number>(Math.max(0, fill)).fill(0), ...rest];
+  return groups.length === 8 && groups.every((g) => Number.isInteger(g)) ? groups : null;
+}
+
+/**
+ * The source a `key_used` from `ip` counts as for the once-per-source rule:
+ * an IPv6 address's /64 (one host or network gets many addresses in one),
+ * an IPv4 address written as IPv6 (`::ffff:a.b.c.d`) its IPv4 address, any
+ * other text itself; null (no address stated) is one source, unknown.
+ */
+export function addressSource(ip: string | null): string | null {
+  if (ip === null || isIP(ip) !== 6) return ip;
+  const g = ipv6Groups(ip);
+  if (g === null) return ip;
+  if (g.slice(0, 5).every((x) => x === 0) && g[5] === 0xffff) {
+    const [hi = 0, lo = 0] = g.slice(6);
+    return `${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`;
+  }
+  return `${g
+    .slice(0, 4)
+    .map((x) => x.toString(16).padStart(4, "0"))
+    .join(":")}::/64`;
+}
+
+/**
+ * The `key_used` incidents that alerted on `tokenId` within
+ * BREADCRUMB_ALERT_WINDOW_MS of `now`, by received time (an event's own
+ * time can be days back): their source addresses, at most
+ * KEY_USED_FORCED_PER_HOUR. The severity and alerted terms are the literal
+ * ones of incidents_key_used_window_idx (a key_used is always critical), and
+ * token and the range on received_at its columns, so the index reaches only
+ * the critical incidents that alerted on this token in the hour, however
+ * many probes were recorded. The outcome is checked on those rows; text
+ * SQLite cannot read as JSON is none, never an error.
+ */
+export function keyUsedAlertedQuery(tx: DbOrTx, tokenId: string, now: number) {
   const since = new Date(now - BREADCRUMB_ALERT_WINDOW_MS).toISOString();
   return tx
-    .select({ id: incidents.id })
+    .select({ sourceIp: incidents.sourceIp })
     .from(incidents)
     .where(
       and(
         eq(incidents.tokenId, tokenId),
-        sourceIp === null ? isNull(incidents.sourceIp) : eq(incidents.sourceIp, sourceIp),
         gte(incidents.receivedAt, since),
         sql`${incidents.severity} = 'critical'`,
         sql`${incidents.throttled} = 0`,
         sql`(CASE WHEN json_valid(${incidents.event}) THEN json_extract(${incidents.event}, '$.detail.event') END) = 'key_used'`,
       ),
     )
-    .limit(1);
+    .limit(KEY_USED_FORCED_PER_HOUR);
 }
 
 /**
- * Whether a `key_used` alerted on `tokenId` from `sourceIp` within
- * BREADCRUMB_ALERT_WINDOW_MS. When none has, a new `key_used` alerts
- * whatever the throttle holds (ThrottleStore.decide, `force`): probes from
- * the internet, which need no secret, can fill a token's alert ceiling,
- * and a second real use of the key from a new address must still page, not
- * become a digest line. A repeated use from one address in the hour is the
- * throttle's like any other hit. A breadcrumb-linked `key_used` follows
- * this rule too (one cloud token, one breadcrumb: per token is per
- * breadcrumb). The alerts this adds are bounded by the uses of the key, which
- * only its holder can make: at most one per token, per source, per hour.
+ * Whether a `key_used` on `tokenId` from `sourceIp` is forced past the
+ * throttle (ThrottleStore.decide, `force`): while fewer than
+ * KEY_USED_FORCED_PER_HOUR key_used have alerted on the token in the hour,
+ * the first from each source (addressSource: an IPv6 /64, or unknown).
+ * Probes from the internet, which need no secret, can fill a token's alert
+ * ceiling; a second real use from a new address must still page, not
+ * become a digest line. A repeated use from one source in the hour, and any
+ * use past the ceiling, is the throttle's like any other hit (and, as there,
+ * makes no throttle row of its own above the token's ceiling). A
+ * breadcrumb-linked `key_used` follows this rule too (one cloud token, one
+ * breadcrumb: per token is per breadcrumb).
  */
-export function keyUsedAlertedRecently(tx: DbOrTx, tokenId: string, sourceIp: string | null, now: number): boolean {
-  return keyUsedAlertedQuery(tx, tokenId, sourceIp, now).get() !== undefined;
+export function keyUsedForced(tx: DbOrTx, tokenId: string, sourceIp: string | null, now: number): boolean {
+  const alerted = keyUsedAlertedQuery(tx, tokenId, now).all();
+  if (alerted.length >= KEY_USED_FORCED_PER_HOUR) return false;
+  const mine = addressSource(sourceIp);
+  return !alerted.some((r) => addressSource(r.sourceIp) === mine);
 }
 
 /**
@@ -172,7 +228,7 @@ export class AlertPipeline {
       now,
       force:
         (inc.breadcrumb?.match === "password" && !breadcrumbAlertedRecently(tx, inc.tokenId, inc.breadcrumb.id, now)) ||
-        (inc.keyUsed === true && !keyUsedAlertedRecently(tx, inc.tokenId, inc.sourceIp, now)),
+        (inc.keyUsed === true && keyUsedForced(tx, inc.tokenId, inc.sourceIp, now)),
     });
     const channelIds = channelsFor(
       tx,

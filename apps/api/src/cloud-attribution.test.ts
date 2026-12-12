@@ -20,7 +20,8 @@ import {
   type IncidentBreadcrumb,
 } from "@f0/deception-shared";
 import { renderText } from "./alerts/email.js";
-import { keyUsedAlertedQuery, keyUsedAlertedRecently, type AlertPipeline } from "./alerts/pipeline.js";
+import { addressSource, KEY_USED_FORCED_PER_HOUR, keyUsedAlertedQuery, keyUsedForced, type AlertPipeline } from "./alerts/pipeline.js";
+import { MAX_TRACKED_SOURCES } from "./alerts/throttle.js";
 import { elasticsearchSender, lokiSender } from "./alerts/siem.js";
 import { syslogSender } from "./alerts/syslog.js";
 import type { AlertPayload, AlertSender } from "./alerts/types.js";
@@ -35,7 +36,7 @@ import {
   type NewBreadcrumb,
 } from "./breadcrumbs/store.js";
 import { createDb, migrate, type Db } from "./db/index.js";
-import { alerts } from "./db/schema.js";
+import { alerts, alertThrottle } from "./db/schema.js";
 import { initSealing, type Sealer } from "./sealing.js";
 import { buildServer } from "./server.js";
 import { agentFixture, bearer, makeKey, type AgentFixture } from "./test-helpers.js";
@@ -715,7 +716,66 @@ describe("a key_used passes the throttle once per token and source an hour", () 
     expect((await s.incident(await used(s, cloud, ADDRESS_A))).throttled).toBe(false);
   });
 
-  it("the lookup: an alerted key_used on this token and source within the hour, and nothing else", async () => {
+  it(`at most ${10} key_used a token an hour are forced: 300 uses from 300 addresses give 10 alerts, the rest a digest`, async () => {
+    expect(KEY_USED_FORCED_PER_HOUR).toBe(10);
+    const s = await setup();
+    const cloud = await s.armed("aws");
+    const nets = ["192.0.2", "198.51.100", "203.0.113"];
+    const ids: string[] = [];
+    for (let i = 0; i < 300; i++) {
+      const res = await used(s, cloud, `${nets[i % 3]}.${Math.floor(i / 3) + 1}`);
+      expect(res.statusCode).toBe(201);
+      ids.push((res.json() as { id: string }).id);
+    }
+    const incidentAlerts = s.db.select().from(alerts).all().filter((x) => x.kind === "incident");
+    expect(incidentAlerts).toHaveLength(KEY_USED_FORCED_PER_HOUR);
+    expect(incidentAlerts.map((x) => x.incidentId).sort()).toEqual(ids.slice(0, KEY_USED_FORCED_PER_HOUR).sort());
+    // The throttle holds the token's row and one row per forced use, no more.
+    expect(s.db.select().from(alertThrottle).all()).toHaveLength(1 + KEY_USED_FORCED_PER_HOUR);
+    // The rest are counted in the token's digest, with how many sources sent them (counted up to MAX_TRACKED_SOURCES).
+    s.pipeline.sweep(Date.now() + 2 * 3_600_000);
+    const digests = s.db.select().from(alerts).all().filter((x) => x.kind === "digest").map((x) => x.payload as AlertPayload);
+    expect(digests).toHaveLength(1);
+    expect(digests[0]?.digest?.suppressedCount).toBe(300 - KEY_USED_FORCED_PER_HOUR);
+    expect(digests[0]?.digest?.sources?.distinct).toBe(Math.min(300 - KEY_USED_FORCED_PER_HOUR, MAX_TRACKED_SOURCES));
+    expect(digests[0]?.severity).toBe("critical");
+  }, 60_000);
+
+  it("two addresses in one IPv6 /64 are one source; another /64 is another", async () => {
+    const s = await setup();
+    const cloud = await s.armed("aws");
+    await probes(s, cloud.id, 30);
+    expect((await s.incident(await used(s, cloud, "2001:db8:1:2::10"))).throttled).toBe(false);
+    expect((await s.incident(await used(s, cloud, "2001:db8:1:2:ffff:ffff:ffff:1"))).throttled).toBe(true);
+    expect((await s.incident(await used(s, cloud, "2001:db8:1:3::10"))).throttled).toBe(false);
+  });
+
+  it("the eleventh use is the throttle's; an hour later it alerts again", async () => {
+    const s = await setup();
+    const cloud = await s.armed("aws");
+    for (let i = 1; i <= KEY_USED_FORCED_PER_HOUR; i++) {
+      expect((await s.incident(await used(s, cloud, `198.51.100.${i}`))).throttled).toBe(false);
+    }
+    expect((await s.incident(await used(s, cloud, "198.51.100.11"))).throttled).toBe(true);
+    s.clock.offset = 61 * 60_000;
+    expect((await s.incident(await used(s, cloud, "198.51.100.11"))).throttled).toBe(false);
+  });
+
+  it("addressSource folds an IPv6 address to its /64 and leaves the rest", () => {
+    expect(addressSource(null)).toBeNull();
+    expect(addressSource("203.0.113.10")).toBe("203.0.113.10");
+    expect(addressSource("2001:db8:1:2::10")).toBe("2001:0db8:0001:0002::/64");
+    expect(addressSource("2001:DB8:1:2:ffff:ffff:ffff:1")).toBe("2001:0db8:0001:0002::/64");
+    expect(addressSource("2001:db8::")).toBe("2001:0db8:0000:0000::/64");
+    expect(addressSource("::1")).toBe("0000:0000:0000:0000::/64");
+    // An IPv4 address written as IPv6 is the IPv4 address.
+    expect(addressSource("::ffff:192.0.2.7")).toBe("192.0.2.7");
+    expect(addressSource("::ffff:c000:207")).toBe("192.0.2.7");
+    // Text that is no address is its own source (never stored for a key_used: statedAddress refuses it).
+    expect(addressSource("AWS Internal")).toBe("AWS Internal");
+  });
+
+  it("the lookup: alerted key_used on this token within the hour, counted, and each one's source", async () => {
     const s = await setup();
     const now = Date.now();
     const insert = s.client.prepare(
@@ -737,21 +797,30 @@ describe("a key_used passes the throttle once per token and source an hour", () 
         o.ip === undefined ? ADDRESS_A : o.ip,
       );
     };
-    const recent = (ip: string | null) => s.db.transaction((tx) => keyUsedAlertedRecently(tx, tok, ip, now));
-    expect(recent(ADDRESS_A)).toBe(false);
+    const forced = (ip: string | null) => s.db.transaction((tx) => keyUsedForced(tx, tok, ip, now));
+    expect(forced(ADDRESS_A)).toBe(true);
     add({ throttled: true }); // suppressed: not alerted
     add({ agoMs: 2 * 3_600_000 }); // over an hour ago
     add({ token: other }); // another token
-    add({ ip: ADDRESS_B }); // another source
-    add({ ip: null }); // unknown source
     add({ event: "probe", severity: "low" }); // a probe
     add({ event: "probe" }); // not a key_used, whatever its severity
     add({ raw: "[".repeat(3000) + "]".repeat(3000) }); // JSON SQLite cannot read: never one, never an error
-    expect(recent(ADDRESS_A)).toBe(false);
-    expect(recent(null)).toBe(true);
-    expect(recent(ADDRESS_B)).toBe(true);
+    expect(forced(ADDRESS_A)).toBe(true);
+    add({ ip: ADDRESS_B });
+    add({ ip: null }); // unknown source
+    expect(forced(ADDRESS_A)).toBe(true);
+    expect(forced(null)).toBe(false);
+    expect(forced(ADDRESS_B)).toBe(false);
     add({});
-    expect(recent(ADDRESS_A)).toBe(true);
+    expect(forced(ADDRESS_A)).toBe(false);
+    add({ ip: "2001:db8:1:2::10" });
+    expect(forced("2001:db8:1:2:ffff::1")).toBe(false);
+    expect(forced("2001:db8:1:3::1")).toBe(true);
+    // Four counted so far; six more make the ceiling, and then no new source is forced.
+    for (let i = 1; i <= 5; i++) add({ ip: `198.51.100.${i}` });
+    expect(forced("198.51.100.99")).toBe(true);
+    add({ ip: "198.51.100.6" });
+    expect(forced("198.51.100.99")).toBe(false);
   });
 
   it("the lookup reads its index, and stays fast with 100,000 probes on the token", async () => {
@@ -759,26 +828,30 @@ describe("a key_used passes the throttle once per token and source an hour", () 
     const tok = (await s.armed("aws")).id;
     const now = Date.now();
     const insert = s.client.prepare(
-      "INSERT INTO incidents (id, token_id, severity, event, seen_at, received_at, throttled, source_ip) VALUES (?, ?, 'low', ?, ?, ?, ?, ?)",
+      "INSERT INTO incidents (id, token_id, severity, event, seen_at, received_at, throttled, source_ip) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     );
     const probe = JSON.stringify({ detail: { event: "probe" } });
+    const keyUsed = JSON.stringify({ detail: { event: "key_used" } });
     s.client.transaction(() => {
       for (let i = 0; i < 100_000; i++) {
         const at = new Date(now - i * 30).toISOString();
-        insert.run(`inc_p${i}`, tok, probe, at, at, i % 10 === 0 ? 0 : 1, ADDRESS_A);
+        insert.run(`inc_p${i}`, tok, "low", probe, at, at, i % 10 === 0 ? 0 : 1, ADDRESS_A);
+      }
+      // Alerted key_used older than the hour, many: the index reaches none of them.
+      for (let i = 0; i < 5_000; i++) {
+        const at = new Date(now - 2 * 3_600_000 - i * 1000).toISOString();
+        insert.run(`inc_o${i}`, tok, "critical", keyUsed, at, at, 0, `198.51.100.${(i % 250) + 1}`);
       }
     })();
-    for (const ip of [ADDRESS_A, null]) {
-      const plan = s.db.transaction((tx) => {
-        const q = keyUsedAlertedQuery(tx, tok, ip, now).toSQL();
-        return s.client.prepare(`EXPLAIN QUERY PLAN ${q.sql}`).all(...(q.params as unknown[])) as { detail: string }[];
-      });
-      const details = plan.map((p) => p.detail).join("\n");
-      expect(details).toMatch(/USING INDEX incidents_critical_alerted_idx \(token_id=\? AND source_ip(?:=\?| IS NULL| IS \?)? AND received_at>\?\)/);
-      expect(details).not.toMatch(/\bSCAN\b/);
-    }
+    const plan = s.db.transaction((tx) => {
+      const q = keyUsedAlertedQuery(tx, tok, now).toSQL();
+      return s.client.prepare(`EXPLAIN QUERY PLAN ${q.sql}`).all(...(q.params as unknown[])) as { detail: string }[];
+    });
+    const details = plan.map((p) => p.detail).join("\n");
+    expect(details).toContain("USING INDEX incidents_key_used_window_idx (token_id=? AND received_at>?)");
+    expect(details).not.toMatch(/\bSCAN\b/);
     const started = performance.now();
-    for (let i = 0; i < 200; i++) s.db.transaction((tx) => keyUsedAlertedRecently(tx, tok, ADDRESS_A, now));
+    for (let i = 0; i < 200; i++) s.db.transaction((tx) => keyUsedForced(tx, tok, ADDRESS_A, now));
     expect((performance.now() - started) / 200).toBeLessThan(5);
   }, 60_000);
 });

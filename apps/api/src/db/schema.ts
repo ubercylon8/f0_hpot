@@ -62,8 +62,8 @@ export const incidents = sqliteTable(
       .on(t.breadcrumbId, t.tokenId, t.throttled, t.receivedAt)
       .where(sql`${t.breadcrumbId} IS NOT NULL`),
     // keyUsedAlertedQuery (alerts/pipeline.ts): the critical incidents that alerted.
-    index("incidents_critical_alerted_idx")
-      .on(t.tokenId, t.sourceIp, t.receivedAt)
+    index("incidents_key_used_window_idx")
+      .on(t.tokenId, t.receivedAt)
       .where(sql`${t.severity} = 'critical' AND ${t.throttled} = 0`),
     index("incidents_seen_idx").on(t.seenAt),
     index("incidents_source_ip_idx").on(t.sourceIp),

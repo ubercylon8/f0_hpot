@@ -1008,7 +1008,7 @@ export function registerTokenRoutes(
             // made up must not pass for a gateway hit with those told.
             ...(agentId !== null ? { agent: { id: agentId, hostname: principal?.label ?? agentId } } : {}),
             ...(link !== null ? { breadcrumb: link } : {}),
-            // Past the throttle once per token and source an hour (alerts/pipeline.ts).
+            // Past the throttle once per token and source an hour, up to a ceiling (alerts/pipeline.ts).
             ...(keyUsed ? { keyUsed: true } : {}),
           });
           tx.insert(incidents)

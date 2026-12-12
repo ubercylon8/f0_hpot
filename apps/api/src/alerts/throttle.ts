@@ -41,7 +41,8 @@ export interface Hit {
   /**
    * Alert whatever the rows hold (counted as an alert on both): the first
    * proof of a breadcrumb's password on this token, and the first key_used
-   * per token and source, each in the hour (alerts/pipeline.ts).
+   * per token and source, up to a ceiling a token, each in the hour
+   * (alerts/pipeline.ts).
    */
   force?: boolean;
 }
