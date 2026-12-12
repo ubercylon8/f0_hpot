@@ -17,6 +17,7 @@ import { registerCodeSignRoutes } from "./routes/codesign.js";
 import { registerEnrollmentRoutes } from "./routes/enrollment.js";
 import { registerAuditRoutes } from "./routes/audit.js";
 import { registerBreadcrumbRoutes } from "./routes/breadcrumbs.js";
+import { registerCloudRoutes } from "./routes/cloud.js";
 import { recordAudit, registerAudit, SYSTEM_ACTOR } from "./audit.js";
 import { ChannelHealth } from "./alerts/health.js";
 import { GatewayMonitor } from "./alerts/gateway-monitor.js";
@@ -369,6 +370,7 @@ export function buildServer(
     registerEnrollmentRoutes(app, db);
     registerAuditRoutes(app, db);
     registerBreadcrumbRoutes(app, db, sealer, breadcrumbKey, now);
+    registerCloudRoutes(app, db, sealer, now);
     registerStatsRoutes(app, db);
     registerStatusRoutes(app, {
       geoEnabled: geo.enabled,

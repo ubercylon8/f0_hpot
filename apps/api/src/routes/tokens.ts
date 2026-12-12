@@ -10,10 +10,14 @@ import {
   reportedEventSchema,
   incidentBreadcrumbSchema,
   TOKEN_ID_MAX_LENGTH,
+  CLOUD_TOKEN_PROVIDER,
+  type CloudDecoyStatus,
   type IncidentBreadcrumb,
   type IncidentSeverity,
 } from "@f0/deception-shared";
-import { getTokenType } from "@f0/deception-tokens-core";
+import { getTokenType, isCloudTokenType } from "@f0/deception-tokens-core";
+import { cloudStatus, deleteCloudDecoy } from "../cloud/store.js";
+import type { DbOrTx } from "../alerts/outbox.js";
 import type { Db } from "../db/index.js";
 import {
   tokens,
@@ -199,6 +203,7 @@ export function registerTokenRoutes(
     const rows = db.select().from(tokens).orderBy(desc(tokens.createdAt)).all();
     return rows.map((row) => ({
       ...row,
+      cloud: cloudOf(db, row.id, row.type),
       hitCount: db
         .select({ count: sql<number>`count(*)` })
         .from(incidents)
@@ -234,7 +239,7 @@ export function registerTokenRoutes(
       .from(tokenFiles)
       .where(eq(tokenFiles.tokenId, id))
       .all();
-    return { ...row, hitCount, artifacts, files };
+    return { ...row, hitCount, artifacts, files, cloud: cloudOf(db, id, row.type) };
   });
 
   // Bulk revoke/hard-delete for the console's selection toolbar.
@@ -1005,8 +1010,28 @@ function hardDeleteToken(db: Db, id: string): void {
   db.delete(incidents).where(eq(incidents.tokenId, id)).run();
   db.delete(alertThrottle).where(eq(alertThrottle.tokenId, id)).run();
   db.delete(tokenFiles).where(eq(tokenFiles.tokenId, id)).run();
+  // A cloud decoy's secrets go with its token.
+  deleteCloudDecoy(db, id);
   db.delete(tokens).where(eq(tokens.id, id)).run();
   forgetDecoyHash(id);
+}
+
+/**
+ * A token's cloud decoy as its answers carry it: for the two cloud types its
+ * status (not armed until a module has been fetched or a key pasted back),
+ * null for every other type. No secret.
+ */
+function cloudOf(db: DbOrTx, id: string, type: string): CloudDecoyStatus | null {
+  if (!isCloudTokenType(type)) return null;
+  return (
+    cloudStatus(db, id) ?? {
+      provider: CLOUD_TOKEN_PROVIDER[type],
+      state: "not_armed",
+      keyId: null,
+      armedAt: null,
+      breadcrumbId: null,
+    }
+  );
 }
 
 export function generateContextFor(tokenId: string, config: Record<string, unknown>) {

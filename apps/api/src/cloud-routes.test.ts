@@ -1,0 +1,342 @@
+/*
+ * Copyright 2026 The f0_hpot Authors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+import { randomBytes } from "node:crypto";
+import { Writable } from "node:stream";
+import type Database from "better-sqlite3";
+import { desc, eq } from "drizzle-orm";
+import type { FastifyInstance, LightMyRequestResponse } from "fastify";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { cloudDecoyStatusSchema, tokenResponseSchema } from "@f0/deception-shared";
+import type { Db } from "./db/index.js";
+import { auditLog } from "./db/schema.js";
+import { SEALED_PREFIX } from "./sealing.js";
+import { buildServer } from "./server.js";
+import { bearer, makeKey } from "./test-helpers.js";
+import { REVEALS_PER_MINUTE } from "./vault.js";
+
+const ENV = ["F0_ADMIN_TOKEN", "F0_INTERNAL_SECRET", "F0_OPEN_MODE", "F0_MASTER_KEY", "F0_GATEWAY_ORIGIN", "F0_AGENT_RELEASE_DIR"] as const;
+const saved: Record<string, string | undefined> = {};
+for (const v of ENV) saved[v] = process.env[v];
+
+// Built at run time: the repository is scanned for secret-looking literals.
+const ADMIN = "a".repeat(24);
+const ORIGIN = "https://ingest.example.com";
+const B32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const draw = (alphabet: string, n: number) => [...randomBytes(n)].map((b) => alphabet[b % alphabet.length]).join("");
+const awsArm = () => ({ accessKeyId: "AK" + "IA" + draw(B32, 16), secretAccessKey: draw(B64, 40) });
+const guid = () => {
+  const h = randomBytes(16).toString("hex");
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-8${h.slice(17, 20)}-${h.slice(20, 32)}`;
+};
+const azureArm = () => ({ tenantId: guid(), clientId: guid(), clientSecret: draw(B64, 40) });
+
+const open: FastifyInstance[] = [];
+
+beforeEach(() => {
+  process.env.F0_ADMIN_TOKEN = ADMIN;
+  process.env.F0_MASTER_KEY = randomBytes(32).toString("base64");
+  process.env.F0_GATEWAY_ORIGIN = ORIGIN;
+  delete process.env.F0_INTERNAL_SECRET;
+  delete process.env.F0_OPEN_MODE;
+  delete process.env.F0_AGENT_RELEASE_DIR;
+});
+
+afterEach(async () => {
+  while (open.length > 0) await open.pop()?.close();
+  for (const v of ENV) {
+    if (saved[v] === undefined) delete process.env[v];
+    else process.env[v] = saved[v];
+  }
+});
+
+interface Stack {
+  app: FastifyInstance;
+  db: Db;
+  admin: Record<string, string>;
+  log: () => string;
+  mkToken(type: string): Promise<string>;
+  module(id: string, headers?: Record<string, string>): Promise<LightMyRequestResponse>;
+  arm(id: string, body: unknown, headers?: Record<string, string>): Promise<LightMyRequestResponse>;
+  credentials(id: string, headers?: Record<string, string>): Promise<LightMyRequestResponse>;
+  audits(action: string): { actorKind: string; targetType: string | null; targetId: string | null; outcome: string; detail: unknown }[];
+}
+
+async function setup(): Promise<Stack> {
+  let text = "";
+  const logStream = new Writable({
+    write(chunk, _enc, cb) {
+      text += String(chunk);
+      cb();
+    },
+  });
+  const built = buildServer({ dbPath: ":memory:", logStream });
+  open.push(built.app);
+  await built.app.ready();
+  const app = built.app;
+  const admin = bearer(ADMIN);
+  return {
+    app,
+    db: built.db,
+    admin,
+    log: () => text,
+    async mkToken(type) {
+      const res = await app.inject({ method: "POST", url: "/api/v1/tokens", headers: admin, payload: { type, memo: "m" } });
+      expect(res.statusCode, res.body).toBe(201);
+      return (res.json() as { id: string }).id;
+    },
+    module: (id, headers = admin) => app.inject({ method: "GET", url: `/api/v1/tokens/${id}/cloud/module`, headers }),
+    arm: (id, body, headers = admin) =>
+      app.inject({ method: "POST", url: `/api/v1/tokens/${id}/cloud/arm`, headers, payload: body as Record<string, unknown> }),
+    credentials: (id, headers = admin) => app.inject({ method: "GET", url: `/api/v1/tokens/${id}/cloud/credentials`, headers }),
+    audits: (action) =>
+      built.db
+        .select({
+          actorKind: auditLog.actorKind,
+          targetType: auditLog.targetType,
+          targetId: auditLog.targetId,
+          outcome: auditLog.outcome,
+          detail: auditLog.detail,
+        })
+        .from(auditLog)
+        .where(eq(auditLog.action, action))
+        .orderBy(desc(auditLog.id))
+        .all(),
+  };
+}
+
+const rawRow = (db: Db, tokenId: string) =>
+  (db as unknown as { $client: Database.Database }).$client.prepare("SELECT * FROM cloud_decoys WHERE token_id = ?").get(tokenId) as
+    | Record<string, string | null>
+    | undefined;
+
+/** The ingest secret the module carries: the value of the AWS connection's `value`. */
+const awsIngestOf = (module: string) => /\bvalue\s*=\s*"([A-Za-z0-9_-]+)"/.exec(module)?.[1];
+
+describe("the cloud routes", () => {
+  it("a viewer cannot fetch the module, arm or download", async () => {
+    const s = await setup();
+    const id = await s.mkToken("aws_keys");
+    const viewer = bearer(makeKey(s.db, "viewer").key);
+    for (const res of [await s.module(id, viewer), await s.arm(id, awsArm(), viewer), await s.credentials(id, viewer)]) {
+      expect(res.statusCode).toBe(403);
+      expect(res.body).not.toContain(ORIGIN);
+    }
+    expect(rawRow(s.db, id)).toBeUndefined();
+    // A viewer still reads the state.
+    const read = await s.app.inject({ method: "GET", url: `/api/v1/tokens/${id}`, headers: viewer });
+    expect(read.json()).toMatchObject({ cloud: { provider: "aws", state: "not_armed" } });
+  });
+
+  it("the module names the token's URL and secret; a second fetch gives the same text", async () => {
+    const s = await setup();
+    const id = await s.mkToken("aws_keys");
+    const first = await s.module(id);
+    expect(first.statusCode, first.body).toBe(200);
+    expect(first.headers["content-type"]).toMatch(/^text\/plain/);
+    expect(first.headers["cache-control"]).toBe("no-store");
+    expect(first.body).toContain(`"${ORIGIN}/${id}/aws"`);
+    const ingest = awsIngestOf(first.body);
+    expect(ingest).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    // Stored sealed: the secret is not in the row.
+    expect(rawRow(s.db, id)?.["ingest_secret"]?.startsWith(SEALED_PREFIX)).toBe(true);
+    expect(JSON.stringify(rawRow(s.db, id))).not.toContain(ingest!);
+
+    const second = await s.module(id);
+    expect(second.body).toBe(first.body);
+
+    const azure = await s.mkToken("azure_config");
+    const az = await s.module(azure);
+    expect(az.statusCode).toBe(200);
+    const azSecret = new RegExp(`"${ORIGIN}/${azure}/azure/([A-Za-z0-9_-]{43})"`).exec(az.body)?.[1];
+    expect(azSecret).toBeDefined();
+    expect(azSecret).not.toBe(ingest);
+
+    // Not a cloud token: refused, and nothing stored.
+    const pixel = await s.mkToken("web_bug");
+    const res = await s.module(pixel);
+    expect(res.statusCode).toBe(400);
+    expect(res.json()).toMatchObject({ error: "not_cloud_token" });
+    expect(rawRow(s.db, pixel)).toBeUndefined();
+    expect((await s.module("nosuchtoken2")).statusCode).toBe(404);
+    // Neither secret reached the log.
+    expect(s.log()).not.toContain(ingest!);
+    expect(s.log()).not.toContain(azSecret!);
+  });
+
+  it("arming stores the key and GET shows armed with the key id, never the secret", async () => {
+    const s = await setup();
+    const id = await s.mkToken("aws_keys");
+    const key = awsArm();
+    const res = await s.arm(id, key);
+    expect(res.statusCode, res.body).toBe(200);
+    const status = cloudDecoyStatusSchema.parse(res.json());
+    expect(status).toMatchObject({ provider: "aws", state: "armed", keyId: key.accessKeyId, breadcrumbId: null });
+    expect(res.body).not.toContain(key.secretAccessKey);
+    expect(rawRow(s.db, id)?.["key_secret"]?.startsWith(SEALED_PREFIX)).toBe(true);
+
+    const one = await s.app.inject({ method: "GET", url: `/api/v1/tokens/${id}`, headers: s.admin });
+    expect(tokenResponseSchema.parse(one.json()).cloud).toEqual(status);
+    expect(one.body).not.toContain(key.secretAccessKey);
+    const list = await s.app.inject({ method: "GET", url: "/api/v1/tokens", headers: s.admin });
+    const rows = list.json() as { id: string; cloud: unknown }[];
+    expect(rows.find((r) => r.id === id)?.cloud).toEqual(status);
+    expect(list.body).not.toContain(key.secretAccessKey);
+    // Another type has no cloud status.
+    const pixel = await s.mkToken("web_bug");
+    expect((await s.app.inject({ method: "GET", url: `/api/v1/tokens/${pixel}`, headers: s.admin })).json()).toMatchObject({ cloud: null });
+
+    // The credentials file carries the key.
+    const file = await s.credentials(id);
+    expect(file.statusCode).toBe(200);
+    expect(file.headers["cache-control"]).toBe("no-store");
+    expect(file.headers["content-disposition"]).toBe('attachment; filename="credentials"');
+    expect(file.body).toContain(`aws_access_key_id = ${key.accessKeyId}\n`);
+    expect(file.body).toContain(`aws_secret_access_key = ${key.secretAccessKey}\n`);
+
+    // A re-arm replaces the key.
+    const again = awsArm();
+    expect((await s.arm(id, again)).json()).toMatchObject({ state: "armed", keyId: again.accessKeyId });
+    const after = await s.credentials(id);
+    expect(after.body).toContain(again.secretAccessKey);
+    expect(after.body).not.toContain(key.secretAccessKey);
+
+    // Azure: the tenant, the client id and the secret.
+    const azure = await s.mkToken("azure_config");
+    const az = azureArm();
+    expect((await s.arm(azure, az)).json()).toMatchObject({ provider: "azure", state: "armed", keyId: az.clientId });
+    const env = await s.credentials(azure);
+    expect(env.body).toBe(`AZURE_TENANT_ID=${az.tenantId}\nAZURE_CLIENT_ID=${az.clientId}\nAZURE_CLIENT_SECRET=${az.clientSecret}\n`);
+    expect(s.log()).not.toContain(key.secretAccessKey);
+    expect(s.log()).not.toContain(az.clientSecret);
+  });
+
+  it("credentials before arming is 409 not_armed", async () => {
+    const s = await setup();
+    const id = await s.mkToken("aws_keys");
+    const before = await s.credentials(id);
+    expect(before.statusCode).toBe(409);
+    expect(before.json()).toEqual({
+      error: "not_armed",
+      message: "this cloud decoy is not armed: apply its module and paste the key back first",
+    });
+    expect((await s.module(id)).statusCode).toBe(200);
+    expect((await s.credentials(id)).statusCode).toBe(409);
+    const pixel = await s.mkToken("web_bug");
+    expect((await s.credentials(pixel)).json()).toMatchObject({ error: "not_cloud_token" });
+    expect((await s.arm(pixel, awsArm())).json()).toMatchObject({ error: "not_cloud_token" });
+  });
+
+  it("a malformed id is 400 invalid_key naming accessKeyId, without echoing it", async () => {
+    const s = await setup();
+    const id = await s.mkToken("aws_keys");
+    const good = awsArm();
+    const badId = "AK" + "IA" + draw(B32, 16).toLowerCase();
+    const res = await s.arm(id, { ...good, accessKeyId: badId });
+    expect(res.statusCode).toBe(400);
+    expect(res.json()).toEqual({
+      error: "invalid_key",
+      message: "accessKeyId: 20 characters, AKIA then 16 of A-Z and 2-7",
+    });
+    expect(res.body).not.toContain(badId);
+    expect(res.body).not.toContain(good.secretAccessKey);
+
+    const badSecret = draw(B64, 39);
+    const both = await s.arm(id, { accessKeyId: badId, secretAccessKey: badSecret });
+    expect(both.json()).toEqual({
+      error: "invalid_key",
+      message: "accessKeyId: 20 characters, AKIA then 16 of A-Z and 2-7; secretAccessKey: 40 characters of A-Z, a-z, 0-9, / and +",
+    });
+    expect(both.body).not.toContain(badSecret);
+    // An extra field is refused without naming it back; an Azure body on an AWS token too.
+    const extra = await s.arm(id, { ...good, note: "hello-there" });
+    expect(extra.json()).toEqual({ error: "invalid_key", message: "the body holds accessKeyId and secretAccessKey, nothing else" });
+    expect(extra.body).not.toContain("hello-there");
+    expect((await s.arm(id, azureArm())).json()).toMatchObject({ error: "invalid_key" });
+    const notObject = await s.arm(id, ["text"]);
+    expect(notObject.statusCode).toBe(400);
+    expect(notObject.json()).toEqual({ error: "invalid_key", message: "the body holds accessKeyId and secretAccessKey, nothing else" });
+
+    const azure = await s.mkToken("azure_config");
+    const az = azureArm();
+    const azBad = await s.arm(azure, { ...az, tenantId: "nope", clientSecret: "short" });
+    expect(azBad.json()).toEqual({
+      error: "invalid_key",
+      message:
+        "tenantId: a GUID (8-4-4-4-12 hexadecimal digits); clientSecret: 16 to 256 characters of A-Z, a-z, 0-9 and ~ . _ + / = -",
+    });
+    // Nothing was armed, and the audit rows record the refusal by its code alone.
+    expect(rawRow(s.db, id)?.["key_id"] ?? null).toBeNull();
+    for (const row of s.audits("token.cloud_arm")) {
+      expect(row.outcome).not.toBe("ok");
+      expect(row.detail).toMatchObject({ error: "invalid_key" });
+      expect(JSON.stringify(row.detail)).not.toContain(badId);
+      expect(JSON.stringify(row.detail)).not.toContain(badSecret);
+    }
+  });
+
+  it("deleting the token removes its row", async () => {
+    const s = await setup();
+    const soft = await s.mkToken("aws_keys");
+    const hard = await s.mkToken("aws_keys");
+    const bulk = await s.mkToken("azure_config");
+    for (const id of [soft, hard]) expect((await s.arm(id, awsArm())).statusCode).toBe(200);
+    expect((await s.arm(bulk, azureArm())).statusCode).toBe(200);
+    // A revoke keeps the token, and so its decoy.
+    expect((await s.app.inject({ method: "DELETE", url: `/api/v1/tokens/${soft}`, headers: s.admin })).statusCode).toBe(200);
+    expect(rawRow(s.db, soft)).toBeDefined();
+    expect((await s.app.inject({ method: "DELETE", url: `/api/v1/tokens/${hard}?hard=true`, headers: s.admin })).statusCode).toBe(200);
+    expect(rawRow(s.db, hard)).toBeUndefined();
+    const res = await s.app.inject({
+      method: "POST",
+      url: "/api/v1/tokens/bulk",
+      headers: s.admin,
+      payload: { ids: [bulk], action: "delete" },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(rawRow(s.db, bulk)).toBeUndefined();
+    expect(rawRow(s.db, soft)).toBeDefined();
+  });
+
+  it("the audit rows name the token and hold no secret", async () => {
+    const s = await setup();
+    const id = await s.mkToken("aws_keys");
+    const mod = await s.module(id);
+    const ingest = awsIngestOf(mod.body)!;
+    const key = awsArm();
+    await s.arm(id, key);
+    await s.credentials(id);
+    const expected = {
+      "token.cloud_module": { provider: "aws" },
+      "token.cloud_arm": { provider: "aws", keyId: key.accessKeyId },
+      "token.cloud_credentials": { provider: "aws", keyId: key.accessKeyId },
+    };
+    for (const [action, detail] of Object.entries(expected)) {
+      const rows = s.audits(action);
+      expect(rows, action).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ actorKind: "env_admin", targetType: "token", targetId: id, outcome: "ok", detail });
+    }
+    const all = JSON.stringify(
+      s.db.select().from(auditLog).all(),
+    );
+    for (const secret of [ingest, key.secretAccessKey]) {
+      expect(all).not.toContain(secret);
+      expect(s.log()).not.toContain(secret);
+    }
+  });
+
+  it("the module and credentials downloads share the reveal limit", async () => {
+    const s = await setup();
+    const id = await s.mkToken("aws_keys");
+    await s.arm(id, awsArm());
+    for (let i = 0; i < REVEALS_PER_MINUTE; i++) {
+      expect((i % 2 === 0 ? await s.module(id) : await s.credentials(id)).statusCode).toBe(200);
+    }
+    const limited = await s.credentials(id);
+    expect(limited.statusCode).toBe(429);
+    expect(limited.body).not.toContain("aws_secret_access_key");
+    expect((await s.module(id)).statusCode).toBe(429);
+  });
+});

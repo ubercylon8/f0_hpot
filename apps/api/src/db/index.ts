@@ -479,6 +479,24 @@ export function migrate(db: Db): void {
     CREATE INDEX IF NOT EXISTS incidents_breadcrumb_alerted_idx
       ON incidents (breadcrumb_id, token_id, throttled, received_at) WHERE breadcrumb_id IS NOT NULL;
   `);
+  // Cloud decoys (defined, read and written only in cloud/store.ts): per
+  // aws_keys or azure_config token, the secret its cloud presents with each
+  // event and the key pasted back after its module is applied, both sealed
+  // when a master key is set (SEALED_COLUMNS) and in clear otherwise. No
+  // foreign key: the token's hard delete removes the row in its transaction.
+  client.exec(`
+    CREATE TABLE IF NOT EXISTS cloud_decoys (
+      token_id TEXT PRIMARY KEY,
+      provider TEXT NOT NULL,
+      seed TEXT NOT NULL,
+      ingest_secret TEXT NOT NULL,
+      key_id TEXT,
+      key_secret TEXT,
+      tenant_id TEXT,
+      armed_at TEXT,
+      created_at TEXT NOT NULL
+    );
+  `);
 }
 
 /**
