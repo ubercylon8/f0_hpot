@@ -188,6 +188,9 @@ func (s *shellSession) runList(body string, stdin []byte, piped bool, out, errw 
 		if script || e.reportCut && (e.nest == 1 || e.depth > 0) {
 			e.spendLine()
 			s.reportScriptCommand(item.text)
+			if e.gone() {
+				break // past the session's reports or its work: not run
+			}
 		}
 		if item.op == "&&" && status != 0 || item.op == "||" && status == 0 {
 			continue
@@ -327,6 +330,7 @@ func (s *shellSession) redirect(rs []shellRedir, stdin []byte, piped bool, out, 
 			return nil, 1, false
 		}
 		if host, ok := shellDevTCP(r.target); ok && r.op != "dup" && r.op != "close" {
+			e.netTarget(r.target)
 			if shellIsIP(host) {
 				e.wait(shellNetDelay / 20)
 				fmt.Fprintf(fds[2], "%sconnect: Connection refused\n", e.errPrefix())

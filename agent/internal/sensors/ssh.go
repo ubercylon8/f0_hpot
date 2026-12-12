@@ -108,9 +108,12 @@ type sshConn struct {
 	refusals atomic.Int64
 	// sessions counts the connection's open session channels.
 	sessions atomic.Int64
-	// sessionsRefused records that a session over sshMaxSessions was
-	// reported.
+	// sessionsRefused records that a session over sshMaxSessions (or over
+	// sshMaxSensorSessions) was reported.
 	sessionsRefused atomic.Bool
+	// sensorSessions counts the open session channels of all the
+	// sensor's connections.
+	sensorSessions *atomic.Int64
 }
 
 func sshConnOf(sctx glssh.Context) *sshConn {
@@ -216,6 +219,7 @@ func serveSSH(ctx context.Context, ln net.Listener, cfg sshConfig, report Report
 		}
 	}
 
+	sensorSessions := new(atomic.Int64)
 	server := &glssh.Server{
 		Handler: func(session glssh.Session) {
 			guardSSH(session.Context(), func() { runShell(session, cfg, report) })
@@ -264,7 +268,7 @@ func serveSSH(ctx context.Context, ln net.Listener, cfg sshConfig, report Report
 			"default": func(glssh.Context, *glssh.Server, *gossh.Request) (bool, []byte) { return false, nil },
 		},
 		ConnCallback: func(sctx glssh.Context, conn net.Conn) net.Conn {
-			sctx.SetValue(sshConnKey{}, &sshConn{sensor: ctx, raw: conn, tokenID: tokenID, report: report})
+			sctx.SetValue(sshConnKey{}, &sshConn{sensor: ctx, raw: conn, tokenID: tokenID, report: report, sensorSessions: sensorSessions})
 			return conn
 		},
 		IdleTimeout: sshIdleTimeout,

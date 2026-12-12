@@ -35,6 +35,7 @@ func TestShellLinesRunOneAtATime(t *testing.T) {
 			defer wg.Done()
 			env := testShellEnv(t, "alice")
 			env.Gate = gate
+			env.reportCap = 1 << 20
 			var out strings.Builder
 			runShellIO(env, "", strings.NewReader(strings.Repeat(line, 50)), &out, func(shellEvent) {})
 			outs[i] = out.String()
@@ -112,6 +113,7 @@ func TestShellWorkBudgetEndsTheSession(t *testing.T) {
 	shortDelays(t, 0, 0, 0)
 	run := func(input string) (string, []shellEvent) {
 		env := testShellEnv(t, "alice")
+		env.reportCap = 1 << 20 // past the session's 64 reports
 		var out strings.Builder
 		var events []shellEvent
 		runShellIO(env, "", strings.NewReader(input), &out, func(e shellEvent) { events = append(events, e) })
@@ -160,7 +162,10 @@ func TestSSHWorkBudgetDropsTheConnection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	session.Stdin = strings.NewReader(strings.Repeat("true\n", shellMaxWorkLines+10))
+	// Its bytes: each line moves about a MiB through its pipes, so the
+	// budget ends the session before its 64 reports do.
+	heavy := "cat /proc/cpuinfo /proc/cpuinfo /proc/cpuinfo |" + strings.Repeat(" base64 |", 13) + " wc -c\n"
+	session.Stdin = strings.NewReader(strings.Repeat(heavy, shellMaxCommands-1))
 	err = session.Run("")
 	var missing *gossh.ExitMissingError
 	if err == nil || !errors.As(err, &missing) && !errors.Is(err, io.EOF) {

@@ -48,8 +48,17 @@ const (
 	// shellMaxHistory is how many lines `history` keeps, oldest dropped
 	// first; their numbers go on counting.
 	shellMaxHistory = 128
-	// shellMaxPassword is the most bytes of a sudo password reported.
-	shellMaxPassword = 128
+	// shellMaxPassword is the most bytes of a password reported: in a
+	// sudo_password event, and each of the values a command event's
+	// password field holds.
+	shellMaxPassword = shellMaxLine
+	// shellMaxPasswords is the most bytes of a command event's password
+	// field, its values and the newlines between them together.
+	shellMaxPasswords = 4 << 10
+	// shellMaxTargets is how many network targets a command event
+	// carries, and shellMaxTarget the bytes of each.
+	shellMaxTargets = 8
+	shellMaxTarget  = 256
 )
 
 // shellSudoDelay is how long sudo waits after a wrong password, as
@@ -137,6 +146,7 @@ type shellEnv struct {
 	nestName    string             // the child shell's name: bash, sh or dash
 	discard     bool               // an expansion failed: the rest of the line is dropped
 	scriptLines bool               // the child shell runs a script from standard input: its commands are reported
+	reportCap   int                // reports before the session ends; 0: shellMaxCommands (tests raise it)
 	reportCut   bool               // a command of the line was cut when reported: the commands it runs are reported
 	heredocs    []shellHeredocBody // the bodies of the line's here-documents, not yet read
 	tmpCache    []string           // tmpDirs, for tmpBoot
@@ -379,13 +389,6 @@ type shellEvent struct {
 	item int
 }
 
-// shellSecret is a password a command delivered, and whether it was
-// reported (the first shellMaxSudoReports are).
-type shellSecret struct {
-	pw       string
-	captured bool
-}
-
 // shellBudget is what a session may still write, its output and its
 // errors together.
 type shellBudget struct {
@@ -444,10 +447,11 @@ type shellSession struct {
 	cutCommands bool
 	dropSaid    bool // the work budget's session_truncated was sent
 	sudoReports int
-	pending     *shellEvent           // the command being run, until it is reported
-	queue       []shellEvent          // the line's reports, sent when it ends
-	secrets     map[int][]shellSecret // by a command's seq: the passwords it delivered, masked in it
-	topSeq      int                   // the seq of the line's command being run
+	pending     *shellEvent      // the command being run, until it is reported
+	queue       []shellEvent     // the line's reports, sent when it ends
+	secrets     map[int][]string // by a command's seq: the passwords it delivered, masked in it
+	targets     map[int][]string // by a command's seq: what its network commands connected to, as expanded
+	topSeq      int              // the seq of the line's command being run
 	// more reads the next line of a here-document: the script's, or the
 	// input's after a "> " prompt.
 	more func(prompt string) (string, error)
@@ -651,6 +655,9 @@ func (s *shellSession) runLine(line string) (status int, ran, end bool) {
 		e.reportCut = shellReportCut(raw)
 		s.pending = &ev
 		e.command = raw
+		if s.reported >= s.reportCap() {
+			s.flush() // past the session's reports: it ends, this one not run
+		}
 		if complete && !e.gone() && !e.discard && !(item.op == "&&" && status != 0 || item.op == "||" && status == 0) {
 			e.hasRead = false
 			status = s.runPipeline(item.text, nil, false, s.out, s.errw)
@@ -702,19 +709,19 @@ func (s *shellSession) flush() {
 func (s *shellSession) report(ev shellEvent) {
 	if ev.Event == "sudo_password" {
 		s.flush()
-		captured := s.sudoReports < shellMaxSudoReports
 		// A password a command delivered (a pipe, a here-string, a
 		// here-document) is masked in that command, and only there: the
-		// rest of the line and other lines are evidence. Past the ninth it
-		// is masked all the same, and not reported. One read at a prompt
-		// is in no command.
+		// rest of the line and other lines are evidence. The command's
+		// event carries it in its password field, so masking is never the
+		// only copy; past the ninth that is the only report of it. One
+		// read at a prompt is in no command.
 		if ev.onLine && ev.secret != "" {
-			s.addSecret(s.topSeq, ev.secret, captured)
+			s.addSecret(s.topSeq, ev.secret)
 			if s.seq != s.topSeq {
-				s.addSecret(s.seq, ev.secret, captured) // a line a child shell ran
+				s.addSecret(s.seq, ev.secret) // a line a child shell ran
 			}
 		}
-		if !captured {
+		if s.sudoReports >= shellMaxSudoReports {
 			return
 		}
 		s.sudoReports++
@@ -723,22 +730,34 @@ func (s *shellSession) report(ev shellEvent) {
 			ev.Detail[k] = v
 		}
 	}
-	if s.reported < shellMaxCommands {
+	if s.reported < s.reportCap() {
 		s.reported++
 		s.queue = append(s.queue, ev)
 		return
 	}
+	// Past them the session ends, as a dropped connection: nothing is
+	// answered that is not reported.
 	if !s.cutCommands {
 		s.cutCommands = true
-		s.queue = append(s.queue, s.event("session_truncated", map[string]interface{}{"reason": "commands"}))
+		s.queue = append(s.queue, s.event("session_truncated", map[string]interface{}{"reason": "reports"}))
+		s.dropSaid = true
+		s.env.dropped = true
 	}
+}
+
+// reportCap is how many reports the session sends before it ends.
+func (s *shellSession) reportCap() int {
+	if s.env.reportCap > 0 {
+		return s.env.reportCap
+	}
+	return shellMaxCommands
 }
 
 // shellReportCut reports whether raw is cut when reported (cleaned, then
 // cut to shellMaxLine bytes).
 func shellReportCut(raw string) bool {
-	// Cleaning makes a byte at most three.
-	return 3*len(raw) > shellMaxLine && len(reportText(raw, 3*len(raw)+3)) > shellMaxLine
+	// Cleaning never makes text longer.
+	return len(raw) > shellMaxLine && len(reportText(raw, shellMaxLine+1)) > shellMaxLine
 }
 
 // reportScriptCommand reports a command a child shell runs (from a
@@ -773,52 +792,102 @@ func (s *shellSession) reportScriptCommand(text string) {
 	s.report(ev)
 }
 
-// addSecret records that the command numbered seq delivered pw. There is
-// no bound but sudo's: a password left out would be left in the report.
-func (s *shellSession) addSecret(seq int, pw string, captured bool) {
+// addSecret records that the command numbered seq delivered pw, in the
+// order delivered. There is no bound but sudo's: a password left out
+// would be left in the report.
+func (s *shellSession) addSecret(seq int, pw string) {
 	if s.secrets == nil {
-		s.secrets = map[int][]shellSecret{}
+		s.secrets = map[int][]string{}
 	}
-	list := s.secrets[seq]
-	for _, sec := range list {
-		if sec.pw == pw {
-			return
-		}
+	if !slices.Contains(s.secrets[seq], pw) {
+		s.secrets[seq] = append(s.secrets[seq], pw)
 	}
-	list = append(list, shellSecret{pw, captured})
-	// Longest first: a password that holds another is masked whole.
-	sort.SliceStable(list, func(i, j int) bool { return len(list[i].pw) > len(list[j].pw) })
-	s.secrets[seq] = list
 }
 
-// flushLine sends the line's reports, each command with the passwords it
-// delivered masked (masked: true when that changed it, and
-// password_not_captured: true when one of them was past the ninth), cut
-// to shellMaxLine bytes (truncated: true when that cut it).
+// target records that a network command of the command being reported
+// (the last one numbered) connected to t, as expanded.
+func (s *shellSession) target(t string) {
+	if s.targets == nil {
+		s.targets = map[int][]string{}
+	}
+	if list := s.targets[s.seq]; len(list) < shellMaxTargets && !slices.Contains(list, t) {
+		s.targets[s.seq] = append(list, truncateUTF8(t, shellMaxPipe))
+	}
+}
+
+// flushLine sends the line's reports. In each, the passwords its command
+// delivered are masked, longest first so a password that holds another
+// is masked whole, in its command and its targets (masked: true when
+// that changed one); then each is cleaned and cut, the command to
+// shellMaxLine bytes (truncated: true when that cut it), each target to
+// shellMaxTarget. A command event whose text was masked carries the
+// values in its password field, newline between them (a password read
+// is a line, and holds none), each cut to shellMaxPassword bytes, at
+// most shellMaxPasswords bytes in all; passwords_left_out counts the
+// values that did not fit.
 func (s *shellSession) flushLine() {
 	s.flush()
 	for _, ev := range s.queue {
-		if ev.raw != "" || ev.Event == "command" {
-			text := ev.raw
-			for _, sec := range s.secrets[ev.item] {
-				if masked := strings.ReplaceAll(text, sec.pw, shellMask); masked != text {
+		if ev.raw == "" && ev.Event != "command" {
+			s.emit(ev)
+			continue
+		}
+		secrets := slices.Clone(s.secrets[ev.item])
+		sort.SliceStable(secrets, func(i, j int) bool { return len(secrets[i]) > len(secrets[j]) })
+		used := map[string]bool{}
+		mask := func(text string) string {
+			for _, pw := range secrets {
+				if masked := strings.ReplaceAll(text, pw, shellMask); masked != text {
 					text = masked
-					ev.Detail["masked"] = true
-					if !sec.captured {
-						ev.Detail["password_not_captured"] = true
-					}
+					used[pw] = true
 				}
 			}
-			clean := reportText(text, 3*len(text)+3)
-			ev.Detail["command"] = truncateUTF8(clean, shellMaxLine)
-			if len(clean) > shellMaxLine {
-				ev.Detail["truncated"] = true
+			return text
+		}
+		text := mask(ev.raw)
+		ev.Detail["command"] = reportText(text, shellMaxLine)
+		if len(reportText(text, shellMaxLine+1)) > shellMaxLine {
+			ev.Detail["truncated"] = true
+		}
+		if ev.Event == "command" {
+			if list := s.targets[ev.item]; len(list) > 0 {
+				shown := make([]string, len(list))
+				for i, t := range list {
+					shown[i] = reportText(mask(t), shellMaxTarget)
+				}
+				ev.Detail["targets"] = shown
+			}
+		}
+		if len(used) > 0 {
+			ev.Detail["masked"] = true
+			if ev.Event == "command" {
+				var b strings.Builder
+				left := 0
+				for _, pw := range s.secrets[ev.item] { // in the order delivered
+					if !used[pw] {
+						continue
+					}
+					v := truncateUTF8(pw, shellMaxPassword)
+					if b.Len() > 0 && b.Len()+1+len(v) > shellMaxPasswords || len(v) > shellMaxPasswords {
+						left++
+						continue
+					}
+					if b.Len() > 0 {
+						b.WriteByte('\n')
+					}
+					b.WriteString(v)
+				}
+				ev.Detail["password"] = b.String()
+				if left > 0 {
+					ev.Detail["passwords_left_out"] = left
+				}
 			}
 		}
 		s.emit(ev)
 	}
 	s.queue = s.queue[:0]
 	clear(s.secrets)
+	clear(s.targets)
 }
 
 // shellHeredoc is a here-document a line opens: its delimiter, and

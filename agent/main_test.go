@@ -449,15 +449,18 @@ func TestASteadyBeatComparesWithoutEncodingTheBytes(t *testing.T) {
 
 func TestAgentProcsIsHalfTheHostAtLeastTwo(t *testing.T) {
 	for _, c := range []struct {
-		cpus int
-		env  string
-		want int
+		cpus, current int
+		env           string
+		want          int
 	}{
-		{1, "", 2}, {2, "", 2}, {3, "", 2}, {4, "", 2}, {6, "", 3}, {24, "", 12}, {128, "", 64},
-		{24, "4", 0}, {1, "1", 0},
+		{2, 2, "", 2}, {3, 3, "", 2}, {4, 4, "", 2}, {6, 6, "", 3}, {24, 24, "", 12}, {128, 128, "", 64},
+		// Never more than the runtime's own: a one-processor host, a
+		// container limited to fewer processors than the host has.
+		{1, 1, "", 1}, {24, 1, "", 1}, {24, 4, "", 4}, {24, 16, "", 12},
+		{24, 24, "4", 0}, {1, 1, "1", 0},
 	} {
-		if got, why := agentProcs(c.cpus, c.env); got != c.want || why == "" {
-			t.Errorf("%d processors, GOMAXPROCS=%q: %d (%s), want %d", c.cpus, c.env, got, why, c.want)
+		if got, why := agentProcs(c.cpus, c.current, c.env); got != c.want || why == "" {
+			t.Errorf("%d processors, runtime %d, GOMAXPROCS=%q: %d (%s), want %d", c.cpus, c.current, c.env, got, why, c.want)
 		}
 	}
 }

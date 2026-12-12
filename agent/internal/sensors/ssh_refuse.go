@@ -31,6 +31,9 @@ const (
 	sshMaxEnvRequests = 16
 	// sshMaxTarget is the most bytes of a refused target reported.
 	sshMaxTarget = 300
+	// sshMaxSensorSessions is how many session channels one sensor holds
+	// open, its connections together.
+	sshMaxSensorSessions = 128
 	// sshMaxSessions is how many session channels one connection holds
 	// open at once, as OpenSSH's MaxSessions.
 	sshMaxSessions = 10
@@ -162,7 +165,10 @@ func sshForwardTarget(kind string, payload []byte) string {
 // sshSessionChannel serves a session as the library does, through a
 // filter on its requests (sshFilterSessionRequests) and with its input
 // bounded (sshBoundedChannel). A connection holds at most sshMaxSessions
-// sessions open; one more is refused, and reported once.
+// sessions open, and the sensor sshMaxSensorSessions; one more is
+// refused (prohibited past the connection's, as OpenSSH at MaxSessions;
+// resource shortage past the sensor's, as a server out of them), and
+// reported once a connection.
 func sshSessionChannel(srv *glssh.Server, conn *gossh.ServerConn, newChan gossh.NewChannel, ctx glssh.Context) {
 	c := sshConnOf(ctx)
 	if c != nil {
@@ -175,6 +181,17 @@ func sshSessionChannel(srv *glssh.Server, conn *gossh.ServerConn, newChan gossh.
 			return
 		}
 		defer c.sessions.Add(-1)
+		if c.sensorSessions != nil {
+			if c.sensorSessions.Add(1) > sshMaxSensorSessions {
+				c.sensorSessions.Add(-1)
+				if c.sessionsRefused.CompareAndSwap(false, true) {
+					guardSSH(ctx, func() { sshReportRefusal(ctx, "session", "") })
+				}
+				_ = newChan.Reject(gossh.ResourceShortage, "open failed")
+				return
+			}
+			defer c.sensorSessions.Add(-1)
+		}
 	}
 	fc := &sshFilteredChannel{NewChannel: newChan, ctx: ctx}
 	if c != nil {

@@ -105,6 +105,7 @@ func TestShellExecScriptIsBounded(t *testing.T) {
 		t.Errorf("%d events", n)
 	}
 	env := testShellEnv(t, "alice")
+	env.reportCap = 1 << 20 // past the session's 64 reports
 	out, _, _, _ := runSplit(env, strings.Repeat("true\n", shellMaxScriptLines-1)+"echo last\necho past", "")
 	if out != "last\n" {
 		t.Errorf("the script's last lines: %q", out)
@@ -120,8 +121,8 @@ func TestShellExecScriptIsBounded(t *testing.T) {
 
 // A password the command line delivers (a here-string, a here-document, a
 // pipeline) is masked in that line, and the line's events say masked:
-// true; it is in one sudo_password event's password field and nowhere else,
-// the log included.
+// true; it is in one sudo_password event's password field and in its
+// command event's, and nowhere else, the log included.
 func TestShellCapturedPasswordsAreMaskedOnTheirLine(t *testing.T) {
 	shortDelays(t, 0, 0, 30*time.Second)
 	logged := &lockedLog{}
@@ -165,7 +166,7 @@ func TestShellCapturedPasswordsAreMaskedOnTheirLine(t *testing.T) {
 		for _, tr := range all {
 			for k, v := range tr.Detail {
 				n := strings.Count(fmt.Sprint(v), c.pw)
-				if k == "password" && tr.Detail["event"] == "sudo_password" {
+				if k == "password" {
 					inPassword += n
 				} else {
 					elsewhere += n
@@ -178,7 +179,7 @@ func TestShellCapturedPasswordsAreMaskedOnTheirLine(t *testing.T) {
 				}
 			}
 		}
-		if inPassword != 1 || elsewhere != 0 {
+		if inPassword != 2 || elsewhere != 0 {
 			t.Errorf("%s: the password is in %d password fields and %d other places", c.script, inPassword, elsewhere)
 		}
 		if !shown {
@@ -239,8 +240,9 @@ func TestShellMaskingKeepsTheEvidence(t *testing.T) {
 			t.Errorf("masked after a typed password: %+v", e.Detail)
 		}
 	}
-	// Ten passwords piped: nine reported and masked; the tenth is masked
-	// and not reported, and its command says so.
+	// Ten passwords piped: nine reported as sudo_password events and
+	// masked; the tenth is masked, and is in its command event's password
+	// field only.
 	var script []string
 	for i := 1; i <= 10; i++ {
 		script = append(script, fmt.Sprintf("echo Pw%02d-tenth | sudo -S -k id", i))
@@ -256,7 +258,7 @@ func TestShellMaskingKeepsTheEvidence(t *testing.T) {
 	if len(reported) != 9 || reported[8] != "Pw09-tenth" || len(got) != 10 || got[8] != "echo ******** | sudo -S -k id" || got[9] != "echo ******** | sudo -S -k id" {
 		t.Errorf("passwords %q, commands %q", reported, got)
 	}
-	if last := events[len(events)-1]; last.Detail["masked"] != true || last.Detail["password_not_captured"] != true {
+	if last := events[len(events)-1]; last.Detail["masked"] != true || last.Detail["password"] != "Pw10-tenth" {
 		t.Errorf("the tenth: %+v", last.Detail)
 	}
 }
@@ -495,6 +497,7 @@ func TestShellSubstitutionsAnswerFromTheTable(t *testing.T) {
 	})
 	// What a substitution prints counts against the session's output.
 	env := testShellEnv(t, "alice")
+	env.reportCap = 1 << 20
 	var events []shellEvent
 	var out strings.Builder
 	runShellIO(env, strings.Repeat("echo $(cat /etc/passwd /etc/passwd /etc/passwd)\n", 200), strings.NewReader(""), &out, func(e shellEvent) { events = append(events, e) })

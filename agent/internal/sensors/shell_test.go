@@ -371,18 +371,18 @@ func TestShellSudoAsksThreeTimes(t *testing.T) {
 		t.Errorf("Ctrl-C: %q, %d, %+v", out.String(), status, events)
 	}
 
-	// A password is reported at most 128 bytes long, and a session reports
-	// at most shellMaxSudoReports of them.
+	// A password is reported at most shellMaxPassword bytes long, and a
+	// session reports at most shellMaxSudoReports of them.
 	env = testShellEnv(t, "alice")
 	env.PTY = true
-	in := strings.Repeat("sudo id\r"+strings.Repeat("p", 300)+"\rb\rc\r", 5)
+	in := strings.Repeat("sudo id\r"+strings.Repeat("p", 600)+"\rb\rc\r", 5)
 	events = nil
 	runShellIO(env, "", strings.NewReader(in), io.Discard, func(e shellEvent) { events = append(events, e) })
 	n := 0
 	for _, e := range events {
 		if e.Event == "sudo_password" {
 			n++
-			if pw, _ := e.Detail["password"].(string); len(pw) > 128 {
+			if pw, _ := e.Detail["password"].(string); len(pw) > shellMaxPassword {
 				t.Errorf("a %d-byte password reported", len(pw))
 			}
 		}
@@ -392,13 +392,15 @@ func TestShellSudoAsksThreeTimes(t *testing.T) {
 	}
 }
 
-func TestShellReportsAtMost64CommandsThenSaysSoOnce(t *testing.T) {
+// A session reports at most 64 commands, says so once, and ends as a
+// dropped connection: the 65th is not run.
+func TestShellReportsAtMost64CommandsThenEnds(t *testing.T) {
 	env := testShellEnv(t, "alice")
 	var out bytes.Buffer
 	var events []shellEvent
-	status := runShellIO(env, "", strings.NewReader(strings.Repeat("id\n", 70)), &out, func(e shellEvent) { events = append(events, e) })
-	if status != 0 {
-		t.Errorf("status %d", status)
+	runShellIO(env, "", strings.NewReader(strings.Repeat("id\n", 70)), &out, func(e shellEvent) { events = append(events, e) })
+	if !env.dropped {
+		t.Error("the session was not dropped")
 	}
 	if len(events) != shellMaxCommands+1 {
 		t.Fatalf("%d events", len(events))
@@ -409,11 +411,11 @@ func TestShellReportsAtMost64CommandsThenSaysSoOnce(t *testing.T) {
 		}
 	}
 	last := events[shellMaxCommands]
-	if last.Event != "session_truncated" || last.Detail["reason"] != "commands" || last.Detail["session"] != "0a1b2c3d" {
+	if last.Event != "session_truncated" || last.Detail["reason"] != "reports" || last.Detail["session"] != "0a1b2c3d" {
 		t.Errorf("last event %s %+v", last.Event, last.Detail)
 	}
-	if n := strings.Count(out.String(), "uid=1000(alice)"); n != 70 {
-		t.Errorf("%d id lines answered, want 70", n)
+	if n := strings.Count(out.String(), "uid=1000(alice)"); n != shellMaxCommands {
+		t.Errorf("%d id lines answered, want %d", n, shellMaxCommands)
 	}
 }
 

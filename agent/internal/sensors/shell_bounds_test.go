@@ -23,15 +23,15 @@ import (
 // history keeps the last shellMaxHistory lines, numbered as bash numbers
 // them: the first kept line keeps its number.
 func TestShellHistoryKeepsTheLast128Lines(t *testing.T) {
+	// A session ends at its 64th report, so the 200 lines before are
+	// there already, as the session would hold them.
 	env := testShellEnv(t, "alice")
-	var in strings.Builder
-	for i := 1; i <= 200; i++ {
-		fmt.Fprintf(&in, "echo %d\n", i)
+	for i := 200 - shellMaxHistory + 1; i <= 200; i++ {
+		env.History = append(env.History, fmt.Sprintf("echo %d", i))
 	}
-	in.WriteString("history\n")
-	out, _, _, _ := runSplit(env, "", in.String())
-	lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
-	hist := lines[200:]
+	env.historyBase = 200 - shellMaxHistory
+	out, _, _, _ := runSplit(env, "", "history\n")
+	hist := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
 	if len(hist) != shellMaxHistory || len(env.History) != shellMaxHistory {
 		t.Fatalf("history shows %d lines and holds %d, want %d", len(hist), len(env.History), shellMaxHistory)
 	}
@@ -203,6 +203,7 @@ func (f *floodReader) Read(p []byte) (int, error) {
 // are not kept.
 func TestShellHeapStaysFlatUnderAFlood(t *testing.T) {
 	env := testShellEnv(t, "alice")
+	env.reportCap = 1 << 20 // past the session's 64 reports, to reach its work budget
 	f := &floodReader{n: shellMaxWorkLines - 1, at: 400}
 	var events int
 	status := runShellIO(env, "", f, io.Discard, func(shellEvent) { events++ })
@@ -215,7 +216,7 @@ func TestShellHeapStaysFlatUnderAFlood(t *testing.T) {
 	if len(env.vars) > shellMaxVars || len(env.aliases) > shellMaxVars || len(env.History) > shellMaxHistory {
 		t.Errorf("the session holds %d variables, %d aliases, %d history lines", len(env.vars), len(env.aliases), len(env.History))
 	}
-	if events != shellMaxCommands+1 {
-		t.Errorf("%d events reported, want %d and one session_truncated", events, shellMaxCommands)
+	if events != 4*f.n { // four commands a line
+		t.Errorf("%d events reported, want %d", events, 4*f.n)
 	}
 }

@@ -67,6 +67,15 @@ func shellURL(raw string) (host string, port int, full string) {
 	return strings.ToLower(host), port, full
 }
 
+// netTarget records that a network command connected to t (a URL, a
+// host and port, a destination), as the shell expanded it: the command's
+// event carries it in targets, whatever its text shows.
+func (e *shellEnv) netTarget(t string) {
+	if e.sess != nil {
+		e.sess.target(t)
+	}
+}
+
 func (e *shellEnv) wget(args []string, x *shellIO) int {
 	quiet, output := false, ""
 	var urls []string
@@ -114,6 +123,7 @@ func (e *shellEnv) wget(args []string, x *shellIO) int {
 		return 1
 	}
 	for _, u := range urls {
+		e.netTarget(u)
 		host, port, full := shellURL(u)
 		if !quiet {
 			fmt.Fprintf(x.err, "--%s--  %s\n", e.now().Format("2006-01-02 15:04:05"), full)
@@ -178,6 +188,7 @@ func (e *shellEnv) curl(args []string, x *shellIO) int {
 	say := !silent || showErr
 	status := 0
 	for _, u := range urls {
+		e.netTarget(u)
 		host, port, _ := shellURL(u)
 		if shellIsIP(host) {
 			e.wait(shellNetDelay / 20)
@@ -217,6 +228,7 @@ func (e *shellEnv) nc(args []string, x *shellIO) int {
 		return 1
 	}
 	host, port := operands[0], operands[1]
+	e.netTarget(host + " " + port)
 	_, verbose := flags['v']
 	if shellIsIP(host) {
 		e.wait(shellNetDelay / 20)
@@ -253,6 +265,7 @@ func (e *shellEnv) ssh(args []string, x *shellIO) int {
 		return 255
 	}
 	host := operands[0]
+	e.netTarget(host)
 	if i := strings.LastIndexByte(host, '@'); i >= 0 {
 		host = host[i+1:]
 	}
@@ -275,6 +288,7 @@ func (e *shellEnv) scp(args []string, x *shellIO) int {
 		if !remote || strings.Contains(at, "/") {
 			continue
 		}
+		e.netTarget(op)
 		if i := strings.LastIndexByte(at, '@'); i >= 0 {
 			at = at[i+1:]
 		}
