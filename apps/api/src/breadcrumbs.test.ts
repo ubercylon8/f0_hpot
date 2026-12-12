@@ -1125,4 +1125,28 @@ describe("the whole-branch review", () => {
     await heartbeat(s.app, { ...s.a, agentKey });
     expect((await plant(s, sshPlant(s))).statusCode).toBe(201);
   });
+
+  it("an agent's list puts the breadcrumbs that are not final first and counts them all", async () => {
+    const s = await setup();
+    const live = await planted(s);
+    // 500 retired rows, newer than the live one: copies of it, written straight into the table.
+    const client = (s.db as unknown as { $client: { exec(sql: string): void; prepare(sql: string): { run(...a: unknown[]): unknown } } }).$client;
+    client.exec(`CREATE TEMP TABLE crumb_copy AS SELECT * FROM breadcrumbs WHERE id = '${live.id}'`);
+    const rename = client.prepare(
+      "UPDATE crumb_copy SET id = ?, state = 'retired', created_at = ?, password_hmac = lower(hex(randomblob(32)))",
+    );
+    const copy = client.prepare("INSERT INTO breadcrumbs SELECT * FROM crumb_copy");
+    const t0 = Date.parse(live.plantedAt);
+    for (let i = 0; i < 500; i++) {
+      rename.run(`brc_copy${i}`, new Date(t0 + (i + 1) * 1000).toISOString());
+      copy.run();
+    }
+    const res = await s.app.inject({ method: "GET", url: `/api/v1/agents/${s.a.agentId}/breadcrumbs`, headers: s.admin });
+    expect(res.statusCode).toBe(200);
+    const rows = breadcrumbListSchema.parse(res.json());
+    expect(rows).toHaveLength(500);
+    expect(rows[0]?.id).toBe(live.id);
+    expect(rows[1]?.id).toBe("brc_copy499");
+    expect(res.headers["x-total-count"]).toBe("501");
+  });
 });

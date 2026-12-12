@@ -375,10 +375,15 @@ export function getBreadcrumb(db: DbOrTx, id: string): BreadcrumbRecord | null {
   return db.select(RECORD_COLUMNS).from(breadcrumbs).where(eq(breadcrumbs.id, id)).get() ?? null;
 }
 
-/** Newest first, at most `limit` (1 to MAX_LIST_ROWS, default MAX_LIST_ROWS); every row, or one agent's, some states, some ids. */
+/**
+ * Newest first, at most `limit` (1 to MAX_LIST_ROWS, default MAX_LIST_ROWS);
+ * every row, or one agent's, some states, some ids. `liveFirst`: the rows
+ * not in a final state (FINAL_STATES) before the final ones, each newest
+ * first, so a cut list keeps every live row it can.
+ */
 export function listBreadcrumbs(
   db: DbOrTx,
-  opts: { agentId?: string; states?: readonly BreadcrumbState[]; ids?: readonly string[]; limit?: number } = {},
+  opts: { agentId?: string; states?: readonly BreadcrumbState[]; ids?: readonly string[]; limit?: number; liveFirst?: boolean } = {},
 ): BreadcrumbRecord[] {
   if (opts.ids !== undefined && opts.ids.length === 0) return [];
   const limit = Math.max(1, Math.min(MAX_LIST_ROWS, Math.floor(opts.limit ?? MAX_LIST_ROWS)));
@@ -392,7 +397,11 @@ export function listBreadcrumbs(
         opts.ids === undefined ? undefined : inArray(breadcrumbs.id, [...opts.ids]),
       ),
     )
-    .orderBy(desc(breadcrumbs.createdAt), desc(breadcrumbs.id))
+    .orderBy(
+      ...(opts.liveFirst === true ? [sql`${breadcrumbs.state} IN ('retired', 'orphaned', 'abandoned')`] : []),
+      desc(breadcrumbs.createdAt),
+      desc(breadcrumbs.id),
+    )
     .limit(limit)
     .all();
 }

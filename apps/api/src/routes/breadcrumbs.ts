@@ -404,8 +404,13 @@ export function registerBreadcrumbRoutes(
     },
   );
 
-  app.get("/api/v1/agents/:id/breadcrumbs", { config: { permission: "read" } }, async (request) => {
-    return toBreadcrumbRows(db, listBreadcrumbs(db, { agentId: idParam(request) }));
+  // The agent's breadcrumbs: those not in a final state first, then the
+  // final ones, each newest first, at most MAX_LIST_ROWS; x-total-count says
+  // how many the agent has, so a reader can tell a cut list from a whole one.
+  app.get("/api/v1/agents/:id/breadcrumbs", { config: { permission: "read" } }, async (request, reply) => {
+    const agentId = idParam(request);
+    reply.header("x-total-count", String(countBreadcrumbs(db, agentId)));
+    return toBreadcrumbRows(db, listBreadcrumbs(db, { agentId, liveFirst: true }));
   });
 
   app.get("/api/v1/breadcrumbs", { config: { permission: "read" } }, async (request, reply) => {
