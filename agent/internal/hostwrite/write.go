@@ -335,8 +335,13 @@ func (w *Writer) Owns(path string) bool {
 	}
 	i := w.find(t.key)
 	if i < 0 && t.parent != "" {
-		if fi, err := os.Lstat(filepath.Join(t.parent, t.base)); err == nil {
-			i = w.findSameFile(fi)
+		root, _, err := openDirNoFollow(t.parent)
+		if err != nil {
+			return false
+		}
+		defer root.Close()
+		if fi, err := root.Lstat(t.base); err == nil {
+			i = w.findFolded(root, t, fi)
 		}
 	}
 	return i >= 0 && w.entries[i].Kind == KindCreated
@@ -385,7 +390,7 @@ func (w *Writer) Create(path string, data []byte, origin string) (Outcome, error
 		return "", err
 	}
 	if i < 0 {
-		i = w.findSameFile(fi)
+		i = w.findFolded(root, t, fi)
 	}
 	if i >= 0 && w.entries[i].Kind == KindCreated {
 		return w.rewrite(root, parent, t, i, fi, data, origin)
@@ -552,7 +557,7 @@ func (w *Writer) Remove(path string) (RemoveOutcome, error) {
 	}
 	i := w.find(t.key)
 	if i < 0 && lerr == nil {
-		i = w.findSameFile(fi)
+		i = w.findFolded(root, t, fi)
 	}
 	if i < 0 {
 		return NotOurs, nil
@@ -824,6 +829,12 @@ func (w *Writer) makeParents(ancestor string, missing []string, dir string) erro
 	return makeDirs(root, ancestor, missing, homeInfo)
 }
 
+// missingDir is openDirNoFollow's refusal when a part of the directory is
+// not there: still the *Refusal, and fs.ErrNotExist to errors.Is.
+type missingDir struct{ *Refusal }
+
+func (m missingDir) Unwrap() []error { return []error{m.Refusal, fs.ErrNotExist} }
+
 // openDirNoFollow opens dir by walking down from its volume's root, one
 // component at a time: each must be a plain directory (not a link, not a
 // junction), the handle opened must be the directory that was looked at,
@@ -848,7 +859,11 @@ func openDirNoFollow(dir string) (*os.Root, os.FileInfo, error) {
 			r.Close()
 			return nil, nil, err
 		}
-		if err != nil || !plainDirectory(fi) {
+		if err != nil {
+			r.Close()
+			return nil, nil, missingDir{changed}
+		}
+		if !plainDirectory(fi) {
 			r.Close()
 			return nil, nil, changed
 		}
@@ -1093,13 +1108,46 @@ func (w *Writer) find(key string) int {
 	return slices.IndexFunc(w.entries, func(e Entry) bool { return e.Path == key })
 }
 
-// findSameFile is the entry whose file is fi under another spelling (the
-// case of a name on a file system that ignores case), or -1.
-func (w *Writer) findSameFile(fi os.FileInfo) int {
-	return slices.IndexFunc(w.entries, func(e Entry) bool {
-		other, err := os.Lstat(e.Path)
-		return err == nil && os.SameFile(other, fi)
-	})
+// findFolded is the entry for the file the walk found at t (fi, from
+// root.Lstat(t.base) on the directory held), recorded under another case
+// of the same name in the same directory: where the file system folds case
+// (macOS, Windows), and nowhere else. The candidates are chosen by name,
+// then each is looked up through root, never by its recorded path (which
+// would follow a link put in a parent since): it is the entry only when its
+// name in the held directory is the file fi describes.
+func (w *Writer) findFolded(root *os.Root, t target, fi os.FileInfo) int {
+	for _, i := range foldedCandidates(w.platform, w.entries, t.key) {
+		other, err := root.Lstat(baseOf(w.platform, w.entries[i].Path))
+		if err == nil && os.SameFile(other, fi) {
+			return i
+		}
+	}
+	return -1
+}
+
+// foldedCandidates are the entries whose path is key under the path rule's
+// folding, on a platform whose file systems fold case; none elsewhere.
+func foldedCandidates(platform string, entries []Entry, key string) []int {
+	if platform != "darwin" && platform != "windows" {
+		return nil
+	}
+	want := fold(key)
+	var out []int
+	for i, e := range entries {
+		if fold(e.Path) == want {
+			out = append(out, i)
+		}
+	}
+	return out
+}
+
+// baseOf is the last component of a recorded path of platform.
+func baseOf(platform, p string) string {
+	sep := "/"
+	if platform == "windows" {
+		sep = `\`
+	}
+	return p[strings.LastIndex(p, sep)+1:]
 }
 
 // roomForOne refuses a new entry at the cap, after dropping entries whose
@@ -1122,11 +1170,21 @@ func (w *Writer) roomForOne() error {
 // dropGone drops the entries whose file no longer exists; true if any.
 func (w *Writer) dropGone() bool {
 	n := len(w.entries)
-	w.entries = slices.DeleteFunc(w.entries, func(e Entry) bool {
-		_, err := os.Lstat(e.Path)
-		return errors.Is(err, fs.ErrNotExist)
-	})
+	w.entries = slices.DeleteFunc(w.entries, func(e Entry) bool { return gone(e.Path) })
 	return len(w.entries) != n
+}
+
+// gone says whether nothing is at the recorded path p, through the walk
+// that follows no link. A link or a junction on the way keeps the entry:
+// the file is not looked for through it.
+func gone(p string) bool {
+	root, _, err := openDirNoFollow(filepath.Dir(p))
+	if err != nil {
+		return errors.Is(err, fs.ErrNotExist)
+	}
+	defer root.Close()
+	_, err = root.Lstat(filepath.Base(p))
+	return errors.Is(err, fs.ErrNotExist)
 }
 
 // put records e at index i (appended when i < 0) and saves the manifest;

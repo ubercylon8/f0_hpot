@@ -133,7 +133,7 @@ func (w *Writer) openRecorded(path string) (*os.File, target, Entry, func(), err
 		return fail(err)
 	}
 	if i < 0 {
-		i = w.findSameFile(fi)
+		i = w.findFolded(root, t, fi)
 	}
 	if i < 0 {
 		root.Close()
