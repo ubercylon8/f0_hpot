@@ -75,8 +75,14 @@ export const BREADCRUMB_FILE_NAMES: Record<BreadcrumbKind, readonly string[]> = 
   rdp_file: ["jump", "servers", "remote", "admin", "prod", "lab", "office", "support", "dc", "terminal"],
   credentials_note: ["access", "logins", "passwords", "creds", "accounts", "servers", "todo", "it-notes", "handover", "pw"],
   script: ["check", "connect", "backup-check", "sync", "status", "nightly", "mount", "report", "health", "uptime-check"],
-  aws_profile: ["credentials.bak", "credentials.old", "credentials.backup", "credentials.prev", "credentials-old", "credentials.save"],
-  azure_profile: ["sp.json", "sp-old.json", "deploy-sp.json", "ci-sp.json", "app-creds.json", "service-principal.json"],
+  aws_profile: [
+    "credentials.bak", "credentials.old", "credentials.backup", "credentials.prev", "credentials-old", "credentials.save",
+    "credentials.orig", "credentials.1",
+  ],
+  // Each says its form (render-cloud.ts writes JSON in a .json file, .env lines in a .env one).
+  azure_profile: [
+    "sp.json", "sp-old.json", "deploy-sp.json", "ci-sp.json", "app-creds.json", "service-principal.json", "sp.env", "deploy.env",
+  ],
 };
 
 const EXTENSION: Record<BreadcrumbKind, Record<HostPlatform, string>> = {

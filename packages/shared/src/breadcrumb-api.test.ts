@@ -118,6 +118,8 @@ describe("the cloud breadcrumb kinds", () => {
       "credentials.prev",
       "credentials-old",
       "credentials.save",
+      "credentials.orig",
+      "credentials.1",
     ]);
     expect(BREADCRUMB_FILE_NAMES.azure_profile).toEqual([
       "sp.json",
@@ -126,6 +128,8 @@ describe("the cloud breadcrumb kinds", () => {
       "ci-sp.json",
       "app-creds.json",
       "service-principal.json",
+      "sp.env",
+      "deploy.env",
     ]);
   });
 
