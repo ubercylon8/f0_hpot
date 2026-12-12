@@ -17,15 +17,17 @@ import { createServer, pathSegment } from "./tools.js";
 let stub: http.Server;
 let apiBase: string;
 let requests: { method: string; url: string }[];
-/** What the stub answers every request with. */
+/** What the stub answers every request with, and the headers it adds. */
 let answer: string;
+let answerHeaders: Record<string, string>;
 
 beforeEach(async () => {
   requests = [];
   answer = "{}";
+  answerHeaders = {};
   stub = http.createServer((req, res) => {
     requests.push({ method: req.method ?? "", url: req.url ?? "" });
-    res.writeHead(200, { "content-type": "application/json" }).end(answer);
+    res.writeHead(200, { "content-type": "application/json", ...answerHeaders }).end(answer);
   });
   await new Promise<void>((r) => stub.listen(0, "127.0.0.1", r));
   apiBase = `http://127.0.0.1:${(stub.address() as AddressInfo).port}`;
@@ -122,19 +124,55 @@ describe("list_breadcrumbs", () => {
 
   it("list_breadcrumbs calls GET /api/v1/breadcrumbs and passes no field the schema does not name", async () => {
     answer = JSON.stringify([leaked]);
+    answerHeaders = { "x-total-count": "1" };
     const out = await call("list_breadcrumbs", {});
     expect(out.isError).toBe(false);
     expect(requests).toEqual([{ method: "GET", url: "/api/v1/breadcrumbs" }]);
-    expect(JSON.parse(out.text)).toEqual([row]);
+    expect(JSON.parse(out.text)).toEqual({ breadcrumbs: [row], total: 1, cut: false });
     for (const word of ["password", "content", "the whole file", "passwordHmac", "seed"]) expect(out.text).not.toContain(word);
   });
 
   it("asks for one agent's breadcrumbs with its id", async () => {
     answer = "[]";
+    answerHeaders = { "x-total-count": "0" };
     const out = await call("list_breadcrumbs", { agentId: AGENT });
     expect(out.isError).toBe(false);
     expect(requests).toEqual([{ method: "GET", url: `/api/v1/breadcrumbs?agent=${AGENT}` }]);
-    expect(JSON.parse(out.text)).toEqual([]);
+    expect(JSON.parse(out.text)).toEqual({ breadcrumbs: [], total: 0, cut: false });
+  });
+
+  it("filters by state, one or several, with the agent", async () => {
+    answer = "[]";
+    answerHeaders = { "x-total-count": "0" };
+    await call("list_breadcrumbs", { state: ["orphaned", "abandoned"] });
+    await call("list_breadcrumbs", { agentId: AGENT, state: ["retire_refused"] });
+    expect(requests).toEqual([
+      { method: "GET", url: "/api/v1/breadcrumbs?state=orphaned%2Cabandoned" },
+      { method: "GET", url: `/api/v1/breadcrumbs?agent=${AGENT}&state=retire_refused` },
+    ]);
+    for (const state of [["gone"], [], ["planted&agent=x"], "planted"]) {
+      requests = [];
+      const out = await call("list_breadcrumbs", { state });
+      expect(out.isError, JSON.stringify(state)).toBe(true);
+      expect(requests).toEqual([]);
+    }
+  });
+
+  it("says when the list was cut, and how many there are", async () => {
+    answer = JSON.stringify([row, row]);
+    answerHeaders = { "x-total-count": "567" };
+    const out = await call("list_breadcrumbs", {});
+    expect(out.isError).toBe(false);
+    const parsed = JSON.parse(out.text) as { breadcrumbs: unknown[]; total: number; cut: boolean; note?: string };
+    expect(parsed).toMatchObject({ total: 567, cut: true });
+    expect(parsed.breadcrumbs).toHaveLength(2);
+    expect(parsed.note).toMatch(/2 of 567, newest first.*state or agentId/);
+  });
+
+  it("an API that does not say how many there are is reported, not guessed", async () => {
+    answer = JSON.stringify([row]);
+    const out = await call("list_breadcrumbs", {});
+    expect(JSON.parse(out.text)).toMatchObject({ breadcrumbs: [row], total: null, cut: null });
   });
 
   it("list_breadcrumbs keeps a hostile agent id out of the path", async () => {
