@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -27,7 +26,9 @@ import (
 //
 // v1 uses polling (portable, no syscalls/ETW); atime depends on the
 // filesystem being mounted with relatime/strictatime — mtime catches
-// modification, ctime catches metadata tampering.
+// modification, ctime catches a change of the metadata (reported at
+// medium, as bait_file_metadata_changed, when the bytes are as planted and
+// neither mtime nor size moved; at high, as a modification, otherwise).
 type PlantedCredentialSensor struct{}
 
 func (PlantedCredentialSensor) Name() string { return "planted_credential" }
@@ -75,9 +76,10 @@ func (PlantedCredentialSensor) Start(ctx context.Context, cfg map[string]interfa
 		}
 	}
 
-	trigger := func(detail map[string]interface{}) {
-		report(Trigger{Sensor: "planted_credential", TokenID: tokenID, Severity: "high", Detail: detail, SeenAt: time.Now().UTC()})
+	triggerAt := func(severity string, detail map[string]interface{}) {
+		report(Trigger{Sensor: "planted_credential", TokenID: tokenID, Severity: severity, Detail: detail, SeenAt: time.Now().UTC()})
 	}
+	trigger := func(detail map[string]interface{}) { triggerAt("high", detail) }
 
 	// The watch has two states. Armed: the file is the one planted, and
 	// its signature is compared at every interval. Not armed: the file
@@ -228,10 +230,14 @@ func (PlantedCredentialSensor) Start(ctx context.Context, cfg map[string]interfa
 		if cur != baseline {
 			// Only the access time moved => the file was read, not written.
 			// Worth distinguishing: a read is the classic
-			// credential-harvesting signal, a write (or a change of its
-			// metadata, which moves the change time) is tampering.
+			// credential-harvesting signal, a write is tampering. A moved
+			// change time with the modification time and size as before is
+			// a change of the metadata only (mode, owner, ACL, attributes:
+			// management, backup and antivirus tools do this), once the
+			// bytes are found to be as planted below.
+			kind := changeKind(baseline, cur)
 			access := "bait_file_read"
-			if !onlyAccessMoved(baseline, cur) {
+			if kind != "read" {
 				access = "bait_file_modified"
 			}
 			detail := map[string]interface{}{
@@ -259,12 +265,26 @@ func (PlantedCredentialSensor) Start(ctx context.Context, cfg map[string]interfa
 				armed = false
 				continue
 			}
+			severity := "high"
+			if kind == "metadata" && armErr == nil {
+				// The bytes were hashed as planted (re-arming checks them),
+				// and neither the modification time nor the size moved: not
+				// a modification. Reported once, below a read or a write.
+				access, severity = "bait_file_metadata_changed", "medium"
+				detail = map[string]interface{}{
+					"event":  "bait_file_metadata_changed",
+					"label":  label,
+					"path":   path,
+					"before": baseline,
+					"after":  cur,
+				}
+			}
 			log.Printf("[planted_credential] %s %s (%s -> %s)", label, access, baseline, cur)
 			if s, err := statSignature(w, path); err == nil {
 				cur = s
 			}
 			baseline = cur
-			trigger(detail)
+			triggerAt(severity, detail)
 			if errors.Is(armErr, fs.ErrNotExist) {
 				gone(armErr)
 				return nil
@@ -373,15 +393,23 @@ func mtimePart(sig string) string {
 	return sig
 }
 
-// onlyAccessMoved says whether two signatures differ in their access time
-// (the second field) alone.
-func onlyAccessMoved(a, b string) bool {
+// changeKind says how two differing signatures (mtime|atime|size|ctime)
+// differ: "read" when the access time alone moved, "metadata" when the
+// change time moved and neither the modification time nor the size did
+// (the access time may have moved too), "modified" otherwise. Whether the
+// bytes are still as planted is for the caller to check.
+func changeKind(a, b string) string {
 	x, y := strings.Split(a, "|"), strings.Split(b, "|")
-	if len(x) != len(y) || len(x) < 2 {
-		return false
+	if len(x) != 4 || len(y) != 4 || x[0] != y[0] || x[2] != y[2] {
+		return "modified"
 	}
-	x[1], y[1] = "", ""
-	return slices.Equal(x, y)
+	if x[3] == y[3] {
+		if x[1] != y[1] {
+			return "read"
+		}
+		return "modified"
+	}
+	return "metadata"
 }
 
 // armAtime pushes atime behind mtime so the next read is guaranteed to

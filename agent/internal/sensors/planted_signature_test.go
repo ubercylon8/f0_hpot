@@ -190,3 +190,20 @@ func TestThePlantedHelpersActOnlyOnARecordedFile(t *testing.T) {
 		t.Fatalf("its times changed: %+v -> %+v", before, after)
 	}
 }
+func TestChangeKind(t *testing.T) {
+	for _, c := range []struct{ a, b, want string }{
+		{"m|a|8|c", "m|a2|8|c", "read"},
+		{"m|a|8|c", "m|a|8|c2", "metadata"},
+		{"m|a|8|c", "m|a2|8|c2", "metadata"},
+		{"m|a|8|c", "m2|a|8|c2", "modified"},
+		{"m|a|8|c", "m|a|9|c2", "modified"},
+		{"m|a|8|c", "m2|a|8|c", "modified"},
+		{"m||8|c", "m||8|c2", "metadata"}, // Windows, noatime: no access time
+		{"m||8|", "m2||8|", "modified"},   // no change time either
+		{"m|a|8", "m|a|8|c", "modified"},  // not a signature this sensor makes
+	} {
+		if got := changeKind(c.a, c.b); got != c.want {
+			t.Errorf("changeKind(%q, %q) = %q; want %q", c.a, c.b, got, c.want)
+		}
+	}
+}

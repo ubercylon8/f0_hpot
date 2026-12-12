@@ -328,27 +328,61 @@ func TestPlantedCredentialAChangeInPlaceIsOneIncidentWithTheRefusal(t *testing.T
 	}
 }
 
-// A change of the file's metadata alone (its mode, here) moves only its
-// change time: a modification, not a read; its bytes are as planted, so
-// the sensor goes on running.
-func TestPlantedCredentialAMetadataChangeIsAModificationNotARead(t *testing.T) {
-	f := plantedSetup(t)
-	p := filepath.Join(f.dir, "creds.txt")
-	done, triggers, rec := runPlanted(t, map[string]interface{}{"path": p, "content": "svc / x\n", "interval_seconds": float64(1)})
-	waitFor(t, 10*time.Second, "the file to be planted", func() bool { return len(f.manifest(t)) == 1 })
-	time.Sleep(1500 * time.Millisecond)
-	n := len(triggers())
-	must(t, os.Chmod(p, 0o640))
-	waitFor(t, 10*time.Second, "the change to be reported", func() bool { return len(triggers()) > n })
-	time.Sleep(1500 * time.Millisecond)
-	got := newTriggers(triggers(), n)
-	if len(got) != 1 || got[0].Detail["access"] != "bait_file_modified" || got[0].Detail["refusal"] != nil {
-		t.Fatalf("a mode change reported %+v; want one bait_file_modified without a refusal", got)
+// A change of the file's metadata alone (its mode, owner, ACL, extended
+// attributes: management, backup and antivirus tools do this) with its
+// bytes, modification time and size as planted is not a modification: it
+// is one bait_file_metadata_changed, at medium, below a modification or a
+// read, and the sensor takes a new baseline and keeps running. A read at
+// the same time does not make it a read. A moved modification time is a
+// modification even with the same bytes.
+func TestPlantedCredentialAMetadataChangeIsReportedBelowAModification(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		change func(t *testing.T, p string)
+		event  string
+		sev    string
+	}{
+		{"mode", func(t *testing.T, p string) { must(t, os.Chmod(p, 0o640)) }, "bait_file_metadata_changed", "medium"},
+		{"mode and a read", func(t *testing.T, p string) {
+			must(t, os.Chmod(p, 0o640))
+			_, err := os.ReadFile(p)
+			must(t, err)
+		}, "bait_file_metadata_changed", "medium"},
+		{"modification time, same bytes", func(t *testing.T, p string) {
+			st, err := os.Stat(p)
+			must(t, err)
+			must(t, os.Chtimes(p, time.Time{}, st.ModTime().Add(-time.Minute)))
+		}, "bait_file_touched", "high"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := plantedSetup(t)
+			if c.name == "mode and a read" && !readsSeenHere(t, f) {
+				t.Skip("reads do not move the access time here")
+			}
+			p := filepath.Join(f.dir, "creds.txt")
+			done, triggers, rec := runPlanted(t, map[string]interface{}{"path": p, "content": "svc / x\n", "interval_seconds": float64(1)})
+			waitFor(t, 10*time.Second, "the file to be planted", func() bool { return len(f.manifest(t)) == 1 })
+			time.Sleep(1500 * time.Millisecond)
+			n := len(triggers())
+			c.change(t, p)
+			waitFor(t, 10*time.Second, "the change to be reported", func() bool { return len(triggers()) > n })
+			time.Sleep(2500 * time.Millisecond)
+			got := newTriggers(triggers(), n)
+			if len(got) != 1 || got[0].Detail["event"] != c.event || got[0].Severity != c.sev || got[0].Detail["refusal"] != nil {
+				t.Fatalf("%s reported %+v; want one %s at %s without a refusal", c.name, got, c.event, c.sev)
+			}
+			if c.event == "bait_file_touched" && got[0].Detail["access"] != "bait_file_modified" {
+				t.Fatalf("access %v; want bait_file_modified", got[0].Detail["access"])
+			}
+			if c.event == "bait_file_metadata_changed" && (got[0].Detail["path"] != p || got[0].Detail["before"] == nil || got[0].Detail["after"] == nil) {
+				t.Fatalf("detail %+v", got[0].Detail)
+			}
+			if s := rec.snapshot(); s.State != stateRunning {
+				t.Fatalf("the sensor is %+v; want running", s)
+			}
+			stillRunning(t, done)
+		})
 	}
-	if s := rec.snapshot(); s.State != stateRunning {
-		t.Fatalf("the sensor is %+v; want running", s)
-	}
-	stillRunning(t, done)
 }
 
 // A local user who flips the file every millisecond gets at most one
