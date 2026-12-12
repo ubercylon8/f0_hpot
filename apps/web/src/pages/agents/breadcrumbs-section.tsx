@@ -273,9 +273,10 @@ function revealFailure(err: unknown): string {
   if (err instanceof ForbiddenError) return "Your role does not allow revealing breadcrumb passwords.";
   if (err instanceof ApiError) {
     // A cloud breadcrumb whose file was never written, ended: it no longer
-    // holds its cloud token (the API's CLOUD_REVEAL_RELEASED, routes/breadcrumbs.ts).
+    // holds its cloud token. The API's own message says so (CLOUD_REVEAL_RELEASED,
+    // routes/breadcrumbs.ts); the dialog shows it as sent, as text.
     if (err.status === 404 && err.detail.startsWith("this breadcrumb's file was never written")) {
-      return "Nothing to reveal: this breadcrumb's file was never written, so it no longer holds its cloud token's key.";
+      return `Nothing to reveal: ${err.detail}`;
     }
     // One whose cloud token was deleted: its key went with it (the API's CLOUD_REVEAL_GONE).
     if (err.status === 404 && err.detail.startsWith("the cloud token was deleted")) return "Nothing to reveal: this breadcrumb's cloud token was deleted, and its stored key with it.";
