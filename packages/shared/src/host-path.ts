@@ -357,14 +357,22 @@ export function checkHostPath(platform: HostPlatform, path: string): HostPathChe
   return { ok: true, path: (windows ? drive : "") + sep + parts.join(sep) };
 }
 
-// The form two paths are compared in to tell whether they name one file, as
-// the agent's pathForms (agent main.go) does: checkHostPath's normal form,
-// or, for an absolute path the rule refuses (a trailing separator, a `.` or
-// `..` component, a denied place), the path cleaned as Go's filepath.Clean
-// does (repeated separators, `.` and `..` resolved, no trailing separator),
-// with these same component rules; folded (foldHostPathName, then lower
-// case, which can only take more spellings for one file) on the platforms
-// whose file systems ignore case. Null for a path that is not absolute.
+// The form two paths are compared in to tell whether they name one file:
+// checkHostPath's normal form, or, for an absolute path the rule refuses (a
+// trailing separator, a `.` or `..` component, a denied place), the path
+// cleaned as Go's filepath.Clean does (repeated separators, `.` and `..`
+// resolved, no trailing separator), with these same component rules;
+// folded (foldHostPathName, then lower case) on the platforms whose file
+// systems ignore case. Null for a path that is not absolute, a Windows
+// network share (\\host\share) included.
+//
+// It is close to the agent's pathForms (agent main.go), not the same: the
+// agent lower-cases only (it does not fold ß, the ligatures or the other
+// HOST_PATH_FOLDS), cleans a network share instead of leaving it out, and
+// also compares the form with the parent's links resolved and, for a path
+// that exists, asks the host whether two paths are one file. Where they
+// differ the agent decides, on the host; a key here that takes two
+// spellings for one file only refuses more.
 export function hostPathKey(platform: HostPlatform, path: string): string | null {
   const windows = platform === "windows";
   const checked = checkHostPath(platform, path);

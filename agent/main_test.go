@@ -937,7 +937,7 @@ func TestARemovalTheWriterRefusesIsReportedRefused(t *testing.T) {
 // path) is answered with that refusal and nothing is looked up by it: on
 // Windows a lookup of \\host\share\x would make the agent connect to the
 // host. A path the rule denies is compared with the sensors' paths as
-// written only, and the writer answers it not_ours without looking.
+// written only, and the writer answers it not_ours.
 func TestARemovalThePathRuleRefusesIsAnsweredWithoutTouchingIt(t *testing.T) {
 	f := newHostFixture(t)
 	var looked []string

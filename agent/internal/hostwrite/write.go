@@ -550,8 +550,10 @@ func (w *Writer) rewrite(root *os.Root, parent os.FileInfo, t target, i int, fi 
 
 // usePresent handles a file the agent did not create: not recorded, or
 // recorded as present. It is used when it is a regular file with one link
-// holding exactly data; nothing is written to it, its times and owner
-// included.
+// holding exactly data; usePresent writes nothing to it, its times and owner
+// included. Once recorded, the sensor that watches it may set its times
+// through SetTimes (arming its access time; its modification time is kept),
+// never its bytes, mode or owner.
 func (w *Writer) usePresent(root *os.Root, t target, i int, fi os.FileInfo, data []byte, origin string) (Outcome, error) {
 	if !fi.Mode().IsRegular() || fi.Size() != int64(len(data)) {
 		return "", w.notOurs(t)
