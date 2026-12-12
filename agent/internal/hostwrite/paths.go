@@ -49,6 +49,8 @@ var unixSequences = []string{
 	".zlogin", ".zlogout", ".cshrc", ".tcshrc", ".login", ".logout", ".xinitrc", ".xsession", ".xsessionrc",
 	".xprofile", ".pam_environment", ".forward",
 	".config/autostart", ".config/systemd", ".config/environment.d", ".local/share/systemd",
+	".bash_aliases", ".bashrc.d", ".bash_completion", ".local/share/bash-completion", ".kshrc", ".config/fish",
+	".config/plasma-workspace", ".gitconfig", ".config/git", ".local/lib", ".local/bin", "bin",
 }
 
 func concat(a []string, b ...string) []string {
@@ -57,6 +59,14 @@ func concat(a []string, b ...string) []string {
 
 // Deny holds each platform's deny list. Darwin repeats every unix entry:
 // nothing is inherited.
+//
+// The lists are a best-effort floor: system directories, the agent's own, and
+// every start-up or PATH location known to run a file a user did not run
+// (shell start-up files, autostart, systemd and launchd, git's configuration,
+// Python's .pth files, bin directories at any depth). Windows' sequences also
+// carry the legacy link names every install has (`All Users` is
+// C:\ProgramData, a profile's `Start Menu` its AppData\…\Start Menu): the
+// rule cannot see where a link leads, so the name is refused.
 var Deny = map[string]DenyList{
 	"unix": {Prefixes: concat(unixPrefixes), Sequences: concat(unixSequences)},
 	"darwin": {
@@ -77,6 +87,16 @@ var Deny = map[string]DenyList{
 			"Documents/PowerShell",
 			".ssh/authorized_keys",
 			".ssh/config",
+			"AppData/Local/Microsoft/WindowsApps",
+			".gitconfig",
+			".config/git",
+			"Documents and Settings",
+			"All Users",
+			"Default User",
+			"Application Data",
+			"Local Settings",
+			"My Documents",
+			"Start Menu",
 		},
 	},
 }
@@ -93,15 +113,6 @@ var windowsDevices = func() map[string]bool {
 	}
 	return m
 }()
-
-// windowsJunctions are links every Windows install carries for old programs:
-// C:\Users\All Users is C:\ProgramData, a profile's Start Menu is its
-// AppData\Roaming\…\Start Menu, and so on. A component with one of these
-// names is refused, since the rule cannot see where it leads.
-var windowsJunctions = []string{
-	"documents and settings", "all users", "default user", "application data", "local settings", "my documents",
-	"start menu",
-}
 
 // On a Mac /etc, /var and /tmp are links to /private/etc, /private/var and
 // /private/tmp: a path is matched in both spellings.
@@ -326,14 +337,6 @@ func CheckPath(platform, p string) (string, error) {
 			return refuse("denied", "contains "+seq)
 		}
 	}
-	if windows {
-		for _, c := range parts {
-			if name := fold(c); contains(windowsJunctions, name) {
-				return refuse("denied", "contains the legacy link "+name)
-			}
-		}
-	}
-
 	sep := "/"
 	if windows {
 		sep = `\`

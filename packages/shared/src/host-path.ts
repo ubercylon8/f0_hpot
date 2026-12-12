@@ -51,12 +51,22 @@ const UNIX_SEQUENCES = [
   ".zlogin", ".zlogout", ".cshrc", ".tcshrc", ".login", ".logout", ".xinitrc", ".xsession", ".xsessionrc",
   ".xprofile", ".pam_environment", ".forward",
   ".config/autostart", ".config/systemd", ".config/environment.d", ".local/share/systemd",
+  ".bash_aliases", ".bashrc.d", ".bash_completion", ".local/share/bash-completion", ".kshrc", ".config/fish",
+  ".config/plasma-workspace", ".gitconfig", ".config/git", ".local/lib", ".local/bin", "bin",
 ] as const;
 
 // A prefix matches whole components from the root, a final `*` the rest of
 // its last component; a sequence matches the same components consecutively
 // anywhere. Sequences are written with `/` and match either separator on
 // Windows. Darwin repeats every unix entry: nothing is inherited.
+//
+// The lists are a best-effort floor: system directories, the agent's own, and
+// every start-up or PATH location known to run a file a user did not run
+// (shell start-up files, autostart, systemd and launchd, git's configuration,
+// Python's .pth files, bin directories at any depth). Windows' sequences also
+// carry the legacy link names every install has (`All Users` is
+// C:\ProgramData, a profile's `Start Menu` its AppData\…\Start Menu): the
+// rule cannot see where a link leads, so the name is refused.
 export const HOST_PATH_DENY: Record<HostPlatform, HostDenyList> = {
   unix: { prefixes: [...UNIX_PREFIXES], sequences: [...UNIX_SEQUENCES] },
   darwin: {
@@ -77,6 +87,16 @@ export const HOST_PATH_DENY: Record<HostPlatform, HostDenyList> = {
       "Documents/PowerShell",
       ".ssh/authorized_keys",
       ".ssh/config",
+      "AppData/Local/Microsoft/WindowsApps",
+      ".gitconfig",
+      ".config/git",
+      "Documents and Settings",
+      "All Users",
+      "Default User",
+      "Application Data",
+      "Local Settings",
+      "My Documents",
+      "Start Menu",
     ],
   },
 };
@@ -88,15 +108,6 @@ const WINDOWS_DEVICES: ReadonlySet<string> = new Set([
   "con", "prn", "aux", "nul", "conin$", "conout$", "clock$",
   ...["com", "lpt"].flatMap((d) => [..."0123456789\u00b9\u00b2\u00b3"].map((n) => d + n)),
 ]);
-
-// Links every Windows install carries for old programs: C:\Users\All Users is
-// C:\ProgramData, a profile's Start Menu is its AppData\Roaming\…\Start Menu,
-// and so on. A component with one of these names is refused, since the rule
-// cannot see where it leads.
-const WINDOWS_JUNCTIONS: readonly string[] = [
-  "documents and settings", "all users", "default user", "application data", "local settings", "my documents",
-  "start menu",
-];
 
 // On a Mac /etc, /var and /tmp are links to /private/etc, /private/var and
 // /private/tmp: a path is matched in both spellings.
@@ -312,12 +323,6 @@ export function checkHostPath(platform: HostPlatform, path: string): HostPathChe
   }
   for (const seq of deny.sequences) {
     if (matchesSequence(parts, components(seq, windows), key)) return refuse("denied", `contains ${seq}`);
-  }
-  if (windows) {
-    for (const p of parts) {
-      const name = fold(p);
-      if (WINDOWS_JUNCTIONS.includes(name)) return refuse("denied", `contains the legacy link ${name}`);
-    }
   }
 
   const sep = windows ? "\\" : "/";
