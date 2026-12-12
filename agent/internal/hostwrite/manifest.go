@@ -49,6 +49,14 @@ type Entry struct {
 	Created time.Time `json:"created"`
 	Origin  string    `json:"origin"` // "deployment:<id>", "sensor:planted_credential", "breadcrumb:<id>"
 	Kind    string    `json:"kind"`   // "created": the agent wrote it; "present": found with identical bytes, never written by the agent
+	// Leftover is a file the agent is about to make beside Path, recorded
+	// before it is made: a replacement's temporary file or a removal's
+	// aside, always Path + ".<8 hex>.tmp". LeftoverSHA256 is the hash of
+	// what the agent puts there. A crash can leave it: the next start
+	// removes it if it still holds exactly those bytes, and leaves it in
+	// place otherwise.
+	Leftover       string `json:"leftover,omitempty"`
+	LeftoverSHA256 string `json:"leftover_sha256,omitempty"`
 }
 
 type manifest struct {
@@ -124,12 +132,30 @@ func parseManifest(data []byte, platform string) ([]Entry, error) {
 		if e.Created.IsZero() {
 			return nil, fmt.Errorf("entry %d: no creation time", n)
 		}
+		if (e.Leftover != "" || e.LeftoverSHA256 != "") && (e.Kind != KindCreated || !leftoverOf(e.Path, e.Leftover) || !decoyhash.Valid(e.LeftoverSHA256)) {
+			return nil, fmt.Errorf("entry %d: the leftover is not a temporary file of the entry's own, with its hash", n)
+		}
 		if first, dup := seen[e.Path]; dup {
 			return nil, fmt.Errorf("entries %d and %d name the same path", first, n)
 		}
 		seen[e.Path] = n
 	}
 	return m.Entries, nil
+}
+
+// leftoverOf says whether leftover is a temporary name the agent gives a
+// file beside path: path + "." + 8 lowercase hex digits + ".tmp".
+func leftoverOf(path, leftover string) bool {
+	suffix, ok := strings.CutPrefix(leftover, path+".")
+	if !ok || len(suffix) != 12 || !strings.HasSuffix(suffix, ".tmp") {
+		return false
+	}
+	for _, c := range suffix[:8] {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // The fields a manifest and an entry may have, exactly as they are spelt:

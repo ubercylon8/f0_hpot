@@ -75,11 +75,21 @@ func TestACorruptManifestIsUnreadable(t *testing.T) {
 		"unknown entry field":  `{"version":1,"entries":[` + strings.Replace(entryJSON(abs, hash, KindCreated), `{`, `{"`+marker+`":1,`, 1) + `]}`,
 		"an object in a field": `{"version":1,"entries":[` + strings.Replace(entryJSON(abs, hash, KindCreated), `{`, `{"origin":{"`+marker+`":1},`, 1) + `]}`,
 		"trailing garbage":     valid + marker,
-		"trailing array":       valid + `[]`,
-		"trailing brace":       valid + `}`,
-		"two manifests":        valid + valid,
-		"an array at the top":  `[` + valid + `]`,
-		"a string at the top":  `"` + marker + `"`,
+		// A leftover is the entry's path and a temporary suffix, with the
+		// hash of what the agent made there; nothing else is removed at
+		// start.
+		"a leftover elsewhere":    `{"version":1,"entries":[` + strings.Replace(entryJSON(abs, hash, KindCreated), `{`, `{"leftover":"`+jsonPath(filepath.Join(filepath.Dir(abs), "other.1a2b3c4d.tmp"))+`","leftover_sha256":"`+hash+`",`, 1) + `]}`,
+		"a leftover not .tmp":     `{"version":1,"entries":[` + strings.Replace(entryJSON(abs, hash, KindCreated), `{`, `{"leftover":"`+jsonPath(abs+".1a2b3c4d")+`","leftover_sha256":"`+hash+`",`, 1) + `]}`,
+		"a leftover in upper hex": `{"version":1,"entries":[` + strings.Replace(entryJSON(abs, hash, KindCreated), `{`, `{"leftover":"`+jsonPath(abs+".1A2B3C4D.tmp")+`","leftover_sha256":"`+hash+`",`, 1) + `]}`,
+		"a leftover without hash": `{"version":1,"entries":[` + strings.Replace(entryJSON(abs, hash, KindCreated), `{`, `{"leftover":"`+jsonPath(abs+".1a2b3c4d.tmp")+`",`, 1) + `]}`,
+		"a hash without leftover": `{"version":1,"entries":[` + strings.Replace(entryJSON(abs, hash, KindCreated), `{`, `{"leftover_sha256":"`+hash+`",`, 1) + `]}`,
+		"a bad leftover hash":     `{"version":1,"entries":[` + strings.Replace(entryJSON(abs, hash, KindCreated), `{`, `{"leftover":"`+jsonPath(abs+".1a2b3c4d.tmp")+`","leftover_sha256":"`+marker+`",`, 1) + `]}`,
+		"a leftover of a present": `{"version":1,"entries":[` + strings.Replace(entryJSON(abs, hash, KindPresent), `{`, `{"leftover":"`+jsonPath(abs+".1a2b3c4d.tmp")+`","leftover_sha256":"`+hash+`",`, 1) + `]}`,
+		"trailing array":          valid + `[]`,
+		"trailing brace":          valid + `}`,
+		"two manifests":           valid + valid,
+		"an array at the top":     `[` + valid + `]`,
+		"a string at the top":     `"` + marker + `"`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := parseManifest([]byte(data), platform)
@@ -93,19 +103,25 @@ func TestACorruptManifestIsUnreadable(t *testing.T) {
 	}
 }
 
+// jsonPath is p as a JSON string's content.
+func jsonPath(p string) string { return strings.ReplaceAll(p, `\`, `\\`) }
+
 func TestEncodeManifestRoundTrips(t *testing.T) {
 	platform := PlatformOf(runtime.GOOS)
 	p := "/home/alice/notes.txt"
 	if platform == "windows" {
 		p = `C:\Users\alice\notes.txt`
 	}
-	in := []Entry{{Path: p, SHA256: decoyhash.Of([]byte("x")), Created: time.Date(2026, 12, 12, 1, 2, 3, 4, time.UTC), Origin: "breadcrumb:bc_1", Kind: KindPresent}}
+	in := []Entry{
+		{Path: p, SHA256: decoyhash.Of([]byte("x")), Created: time.Date(2026, 12, 12, 1, 2, 3, 4, time.UTC), Origin: "breadcrumb:bc_1", Kind: KindPresent},
+		{Path: p + "2", SHA256: decoyhash.Of([]byte("y")), Created: time.Date(2026, 12, 12, 1, 2, 3, 4, time.UTC), Origin: "deployment:d1", Kind: KindCreated, Leftover: p + "2.0a1b2c3d.tmp", LeftoverSHA256: decoyhash.Of([]byte("z"))},
+	}
 	data, err := encodeManifest(in)
 	if err != nil {
 		t.Fatal(err)
 	}
 	out, err := parseManifest(data, platform)
-	if err != nil || len(out) != 1 || out[0] != in[0] {
+	if err != nil || len(out) != 2 || out[0] != in[0] || out[1] != in[1] {
 		t.Fatalf("%+v %v", out, err)
 	}
 	empty, _ := encodeManifest(nil)

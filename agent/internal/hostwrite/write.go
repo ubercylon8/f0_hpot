@@ -114,6 +114,7 @@ const (
 	pointBeforeRename   = "before-rename"   // a replacement is written and recorded; the rename is next
 	pointBeforeRemove   = "before-remove"   // the file was hashed; it is about to be moved aside
 	pointCreateRefused  = "create-refused"  // the exclusive create failed; the name is about to be looked at
+	pointAsideMoved     = "aside-moved"     // a file being removed is moved aside; it is about to be checked and deleted
 )
 
 // runtimeDenied is extraDenied for an operating system, an environment and
@@ -238,12 +239,72 @@ func Open(store Store) *Writer {
 		log.Printf("host writes: %s", w.err)
 		return w
 	}
-	if w.dropGone() {
+	cleaned := w.removeLeftovers()
+	if w.dropGone() || cleaned {
 		if err := w.save(); err != nil {
 			log.Printf("host writes: dropping the entries of files that are gone: %v", err)
 		}
 	}
 	return w
+}
+
+// removeLeftovers removes what a crash left of a replacement or a removal:
+// the file at each recorded leftover name, when it is still a regular file
+// with one link holding exactly the bytes the agent put there. Anything
+// else at that name is left in place. Every leftover record is cleared.
+func (w *Writer) removeLeftovers() bool {
+	changed := false
+	for i := range w.entries {
+		e := &w.entries[i]
+		if e.Leftover == "" {
+			continue
+		}
+		if err := w.removeLeftover(*e); err != nil {
+			log.Printf("host writes: %s, left by an earlier run, is left in place: %v", e.Leftover, err)
+		}
+		e.Leftover, e.LeftoverSHA256 = "", ""
+		changed = true
+	}
+	return changed
+}
+
+var errNotLeftover = errors.New("it is not what the agent left there")
+
+func (w *Writer) removeLeftover(e Entry) error {
+	if _, err := w.check(e.Path); err != nil {
+		return err
+	}
+	root, _, err := openDirNoFollow(filepath.Dir(e.Path))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	name := filepath.Base(e.Leftover)
+	fi, err := root.Lstat(name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !fi.Mode().IsRegular() {
+		return errNotLeftover
+	}
+	sum, err := hashVerified(root, name, fi)
+	if errors.Is(err, errNotTheFile) || (err == nil && sum != e.LeftoverSHA256) {
+		return errNotLeftover
+	}
+	if err != nil {
+		return err
+	}
+	removed, err := removeVerified(root, name, fi, name+"."+randomHex()+".tmp")
+	if err == nil && !removed {
+		return errNotLeftover
+	}
+	return err
 }
 
 // Status is the writer's state: "full" while MaxEntries files are recorded.
@@ -390,16 +451,23 @@ func (w *Writer) rewrite(root *os.Root, parent os.FileInfo, t target, i int, fi 
 	if next == e.SHA256 {
 		return Unchanged, nil
 	}
-	tmp := t.base + "." + randomHex() + ".tmp"
+	// The temporary file is recorded before it is made, so a crash before
+	// the rename leaves a file the next start knows to remove. It is named
+	// from the recorded path (the same directory as t.base, perhaps
+	// spelt another way).
+	pending := e
+	pending.Leftover = e.Path + "." + randomHex() + ".tmp"
+	pending.LeftoverSHA256 = next
+	tmp := filepath.Base(pending.Leftover)
+	undo, err := w.put(i, pending)
+	if err != nil {
+		return "", err
+	}
 	if err := writeNew(root, tmp, parent, data); err != nil {
+		undo()
 		if busy(err) {
 			return "", w.inUse(t, "replaced") // the directory may not be written
 		}
-		return "", err
-	}
-	undo, err := w.put(i, Entry{Path: e.Path, SHA256: next, Created: time.Now().UTC(), Origin: origin, Kind: KindCreated})
-	if err != nil {
-		_ = root.Remove(tmp)
 		return "", err
 	}
 	hook(pointBeforeRename, t.parent, t.base)
@@ -410,6 +478,13 @@ func (w *Writer) rewrite(root *os.Root, parent os.FileInfo, t target, i int, fi 
 			return "", w.inUse(t, "replaced")
 		}
 		return "", err
+	}
+	// The file is replaced: the entry says so whether or not the manifest
+	// can be saved now. Unsaved, the next start finds the old hash and
+	// leaves the file alone (changed_since_written).
+	w.entries[i] = Entry{Path: e.Path, SHA256: next, Created: time.Now().UTC(), Origin: origin, Kind: KindCreated}
+	if err := w.save(); err != nil {
+		log.Printf("host writes: recording the replacement of %s: %v", e.Path, err)
 	}
 	return Replaced, nil
 }
@@ -508,8 +583,20 @@ func (w *Writer) Remove(path string) (RemoveOutcome, error) {
 	if sum != w.entries[i].SHA256 {
 		return Changed, nil
 	}
+	// The aside name is recorded before the file is moved there, so a
+	// crash before the delete leaves a file the next start knows to remove.
+	pending := w.entries[i]
+	pending.Leftover = pending.Path + "." + randomHex() + ".tmp"
+	pending.LeftoverSHA256 = pending.SHA256
+	undo, err := w.put(i, pending)
+	if err != nil {
+		return "", err
+	}
 	hook(pointBeforeRemove, t.parent, t.base)
-	removed, err := removeVerified(root, t.base, fi)
+	removed, err := removeVerified(root, t.base, fi, filepath.Base(pending.Leftover))
+	if !removed {
+		undo()
+	}
 	if isInUse(err) {
 		return "", w.inUse(t, "removed")
 	}
@@ -929,8 +1016,7 @@ func equalVerified(root *os.Root, name string, fi os.FileInfo, data []byte) (boo
 // it moves the name aside to a random name, checks that what moved is that
 // file, and deletes it; anything else is put back. false: something else
 // was there.
-func removeVerified(root *os.Root, name string, fi os.FileInfo) (bool, error) {
-	aside := name + "." + randomHex() + ".tmp"
+func removeVerified(root *os.Root, name string, fi os.FileInfo, aside string) (bool, error) {
 	if err := root.Rename(name, aside); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return false, nil
@@ -940,6 +1026,7 @@ func removeVerified(root *os.Root, name string, fi os.FileInfo) (bool, error) {
 		}
 		return false, err
 	}
+	hook(pointAsideMoved, "", aside)
 	moved, err := root.Lstat(aside)
 	if err == nil && moved.Mode().IsRegular() && os.SameFile(moved, fi) {
 		if err := root.Remove(aside); err != nil {

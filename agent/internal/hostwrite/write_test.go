@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -993,7 +994,9 @@ func TestACrashLeavesAStateTheNextRunHandles(t *testing.T) {
 		_, err = w.Create(q, []byte("payload"), "deployment:t1")
 		refusal(t, err, "exists_not_ours")
 	})
-	t.Run("replace recorded, not yet renamed", func(t *testing.T) {
+	t.Run("replace written, not yet renamed", func(t *testing.T) {
+		// The temporary file was recorded before it was made: the next
+		// start removes it, and the file is the agent's as before.
 		f := setup(t)
 		p := f.path("notes.txt")
 		mustCreate(t, f.w, p, "old", Created)
@@ -1004,13 +1007,87 @@ func TestACrashLeavesAStateTheNextRunHandles(t *testing.T) {
 		})
 		crash(t, f.w, p, "new")
 		hook = func(string, string, string) {}
+		if leftovers(t, p) != 1 {
+			t.Fatal("no temporary file to clean up")
+		}
 		w := f.open()
-		_, err := w.Create(p, []byte("new"), "deployment:t1")
-		refusal(t, err, "changed_since_written")
+		if n := leftovers(t, p); n != 0 {
+			t.Fatalf("%d temporary files left", n)
+		}
 		if readString(t, p) != "old" {
 			t.Fatal("the file was touched")
 		}
+		for _, e := range f.manifest(t) {
+			if e.Leftover != "" || e.LeftoverSHA256 != "" {
+				t.Fatalf("the leftover is still recorded: %+v", e)
+			}
+		}
+		mustCreate(t, w, p, "new", Replaced)
 	})
+	t.Run("removal moved aside, not yet deleted", func(t *testing.T) {
+		f := setup(t)
+		p := f.path("notes.txt")
+		mustCreate(t, f.w, p, "payload", Created)
+		replace(t, &hook, func(point, _, _ string) {
+			if point == pointAsideMoved {
+				panic("crash")
+			}
+		})
+		func() {
+			defer func() { _ = recover() }()
+			_, _ = f.w.Remove(p)
+		}()
+		hook = func(string, string, string) {}
+		if leftovers(t, p) != 1 {
+			t.Fatal("nothing was moved aside")
+		}
+		w := f.open()
+		if n := leftovers(t, p); n != 0 {
+			t.Fatalf("%d files left aside", n)
+		}
+		if _, err := os.Lstat(p); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatal("the file is back")
+		}
+		if len(f.manifest(t)) != 0 || w.Status().Entries != 0 {
+			t.Fatal("the entry was kept")
+		}
+	})
+	t.Run("a leftover that is no longer the agent's bytes", func(t *testing.T) {
+		// Whatever is at the recorded name and is not the bytes the agent
+		// wrote there is left in place; only the record is cleared.
+		f := setup(t)
+		p := f.path("notes.txt")
+		mustCreate(t, f.w, p, "old", Created)
+		replace(t, &hook, func(point, _, _ string) {
+			if point == pointBeforeRename {
+				panic("crash")
+			}
+		})
+		crash(t, f.w, p, "new")
+		hook = func(string, string, string) {}
+		tmp := f.manifest(t)[0].Leftover
+		if err := os.Remove(tmp); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, tmp, "someone else's")
+		f.open()
+		if readString(t, tmp) != "someone else's" {
+			t.Fatal("the file at the leftover's name was touched")
+		}
+		if e := f.manifest(t)[0]; e.Leftover != "" {
+			t.Fatalf("the leftover is still recorded: %+v", e)
+		}
+	})
+}
+
+// leftovers counts the temporary and aside files beside p.
+func leftovers(t *testing.T, p string) int {
+	t.Helper()
+	m, err := filepath.Glob(p + ".*.tmp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(m)
 }
 
 // Deployments and sensors share one writer: creates and removals from many
