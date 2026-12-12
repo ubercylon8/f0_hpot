@@ -4,7 +4,10 @@
  * Drives the real console (Playwright) through creation, per-type
  * configuration, and artifact download — from BOTH the create dialog and
  * the detail drawer — then fires the attacker-facing gateway URL and
- * confirms an incident was recorded (for HTTP-triggerable types).
+ * confirms an incident was recorded (for HTTP-triggerable types). A cloud
+ * decoy (aws_keys, azure_config) is also armed through its form, which
+ * must keep the pasted secret nowhere once it is sent, and its credentials
+ * file downloaded.
  *
  * Prerequisites: demo stack running (api + gateway + vite console) and a
  * console API key.
@@ -15,6 +18,7 @@
  * F0_E2E_API (http://127.0.0.1:18443), F0_E2E_GATEWAY
  * (http://localhost:18080), F0_E2E_CHROMIUM (/usr/bin/chromium).
  */
+import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import {
   CONSOLE,
@@ -22,6 +26,7 @@ import {
   gwFetch,
   launchBrowser,
   loginPage,
+  madeCloudKey,
   makeReporter,
   requireKey,
   settle,
@@ -39,7 +44,8 @@ function nameMatches(expected, actual) {
   return (
     expected === actual ||
     actual === expected.replace(/^\./, "") ||
-    actual === `${expected}.txt`
+    actual === `${expected}.txt` ||
+    actual === `${expected.replace(/^\./, "")}.txt`
   );
 }
 
@@ -81,8 +87,10 @@ const TYPES = [
   { id: "sql_injection", label: "SQL Injection Canary", filename: "e2e-rules.conf", serverKind: "apache", decoyPath: "/e2e-search.php", downloads: ["e2e-rules.conf"], trigger: (id) => [`/${id}/sqli`, 200] },
   { id: "sensitive_cmd", label: "Sensitive Command", cmdName: "cat /etc/shadow", downloads: [], trigger: (id) => [`/${id}/cmd/cat_etc_shadow`, 200, "root:"] },
   { id: "fast_redirect", label: "Fast Redirect", targetUrl: "https://example.com/landing", downloads: [], trigger: (id) => [`/${id}/r`, 302] },
-  { id: "aws_keys", label: "AWS Key Decoy", downloads: ["aws_decoy_readme.txt", "credentials"], trigger: (id) => [`/${id}/aws`, 200] },
-  { id: "azure_config", label: "Azure SP Decoy", downloads: ["azure_decoy_readme.txt", ".env.azure"], trigger: (id) => [`/${id}/azure`, 200] },
+  // A cloud decoy's only stored file is its readme: the module and the
+  // credentials file come from the cloud section (cloudCheck), not artifacts.
+  { id: "aws_keys", label: "AWS Key Decoy", downloads: ["aws_decoy_readme.txt"], cloud: "aws", trigger: (id) => [`/${id}/aws`, 200] },
+  { id: "azure_config", label: "Azure SP Decoy", downloads: ["azure_decoy_readme.txt"], cloud: "azure", trigger: (id) => [`/${id}/azure`, 200] },
   { id: "honeypot", label: "Honeypot Link", downloads: [] },
 ];
 
@@ -128,6 +136,66 @@ async function downloadAll(page, expected) {
   return got;
 }
 
+/**
+ * The cloud section of the drawer: the state line; the module, which this
+ * stack (an http gateway origin) refuses in words; the arm form, which
+ * empties its secret field when it is sent and keeps the secret nowhere
+ * after (not in a field, the page, the address, storage or any API answer
+ * but the credentials file's); focus on the state line; then the
+ * credentials file, which carries the key.
+ */
+async function cloudCheck(page, provider) {
+  const section = page.getByTestId("cloud-decoy");
+  const state = section.getByTestId("cloud-state");
+  await state.getByText("Not armed: apply the module and paste the key back. Until then nothing can use this decoy.").waitFor();
+  if ((await section.getByRole("button", { name: "Download credentials file" }).count()) !== 0) {
+    throw new Error("the credentials file is offered before arming");
+  }
+  await section.getByRole("button", { name: "Download Terraform module" }).click();
+  await section.getByRole("alert").filter({ hasText: "The module needs the gateway's public https origin" }).waitFor();
+
+  const key = madeCloudKey(provider);
+  const answers = [];
+  const onAnswer = async (res) => {
+    const url = new URL(res.url());
+    if (url.pathname.startsWith("/api/") && !url.pathname.endsWith("/cloud/credentials")) {
+      answers.push(await res.text().catch(() => ""));
+    }
+  };
+  page.on("response", onAnswer);
+  try {
+    for (const [label, value] of key.fields) await section.getByLabel(label, { exact: true }).fill(value);
+    const secretField = section.getByLabel(key.fields.at(-1)[0], { exact: true });
+    if ((await secretField.getAttribute("type")) !== "password") throw new Error("the secret field is not a password input");
+    await section.getByRole("button", { name: "Arm", exact: true }).click();
+    await state.getByText(`Armed with key ${key.keyId} since`).waitFor();
+    await section.getByTestId("cloud-result").getByText("Armed: the key is stored, and the state line names its key id.").waitFor();
+    if ((await secretField.inputValue()) !== "") throw new Error("the secret field still holds the secret");
+    const focused = await page.evaluate(() => document.activeElement?.getAttribute("data-testid"));
+    if (focused !== "cloud-state") throw new Error(`focus is on ${focused}, not the state line`);
+    const kept = await page.evaluate(() => {
+      const all = [document.documentElement.outerHTML, document.title, location.href];
+      for (const el of document.querySelectorAll("input, textarea")) all.push(el.value);
+      for (const store of [localStorage, sessionStorage]) {
+        for (let n = 0; n < store.length; n++) all.push(store.key(n) ?? "", store.getItem(store.key(n) ?? "") ?? "");
+      }
+      return all.join("\n");
+    });
+    if (kept.includes(key.pasted)) throw new Error("the secret is still in the page, a field, the address or storage");
+
+    const dl = page.waitForEvent("download", { timeout: 10_000 });
+    await section.getByRole("button", { name: "Download credentials file" }).click();
+    const file = await dl;
+    if (!nameMatches(key.file, file.suggestedFilename())) throw new Error(`credentials saved as ${file.suggestedFilename()}`);
+    const body = await readFile(await file.path(), "utf8");
+    if (!body.includes(key.keyId) || !body.includes(key.pasted)) throw new Error("the credentials file does not carry the armed key");
+    await section.getByTestId("cloud-result").getByText(/^Downloaded /).waitFor();
+    if (answers.some((a) => a.includes(key.pasted))) throw new Error("an API answer other than the credentials file carried the secret");
+  } finally {
+    page.off("response", onAnswer);
+  }
+}
+
 async function findTokenId(memo) {
   const rows = await apiJson("/api/v1/tokens");
   return rows.find((r) => r.memo === memo)?.id;
@@ -166,6 +234,17 @@ async function testType(page, t, clonePort) {
     }
     if (t.clone) {
       await page.waitForSelector("text=clone ok", { timeout: 10_000 });
+    }
+    if (t.cloud) {
+      // Reported on its own line as well as under the type.
+      const name = `arm form hides the secret after submit (${t.cloud})`;
+      try {
+        await cloudCheck(page, t.cloud);
+        report(name, true);
+      } catch (err) {
+        report(name, false, err instanceof Error ? err.message : String(err));
+        throw err;
+      }
     }
     await page.keyboard.press("Escape");
     await settle(page);
@@ -217,4 +296,4 @@ try {
   cloneSrv.close();
 }
 
-if (summarize("token types") > 0) process.exit(1);
+if (summarize("token types and cloud arm checks") > 0) process.exit(1);

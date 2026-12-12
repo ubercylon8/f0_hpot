@@ -128,13 +128,13 @@ export const kib = (n: number) => (n >= 1_048_576 ? `${n / 1_048_576} MiB` : `${
 /** What each reason the API gives for a file it did not send to the agent means. */
 export const UNDELIVERED_REASONS: Readonly<Record<UndeliveredReason, string>> = {
   token_missing: "its token no longer exists",
-  token_inactive: "its token is no longer active",
+  token_inactive: "its token is paused or revoked: only an active token's file is sent",
   no_file: "its token has no file to serve",
   too_large: `its token's file is over ${kib(DECOY_FILE_LIMITS.maxArtifactBytes)}`,
   over_budget: `this agent's token files are over ${kib(DECOY_FILE_LIMITS.maxAgentArtifactBytes)} together`,
   invalid: "the stored entry is not a valid file",
   agent_too_old: "this agent's release predates decoy files: upgrade the agent",
-  not_armed: "its cloud decoy is not armed",
+  not_armed: "its cloud decoy is not armed yet: the file is sent once the token is armed on the Tokens page",
 };
 
 /** A file the API does not send to the agent: its name as stored, and why. */

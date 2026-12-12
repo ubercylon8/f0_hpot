@@ -4,13 +4,23 @@
 import { DECOY_FILE_LIMITS, type DecoyFile } from "@f0/deception-shared";
 import type { TokenRow } from "../../api.js";
 import { InertText, inertString } from "@/lib/inert-text";
+import { cloudProviderOf } from "@/lib/cloud";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
-import { asciiFold, isTokenFile, kib, selectClass, utf8Bytes, type FieldKey, type UndeliveredNote } from "./sensor-form.js";
+import {
+  UNDELIVERED_REASONS,
+  asciiFold,
+  isTokenFile,
+  kib,
+  selectClass,
+  utf8Bytes,
+  type FieldKey,
+  type UndeliveredNote,
+} from "./sensor-form.js";
 
 /**
  * The decoy files of one sensor: a name, and inline text or a token's
@@ -64,7 +74,10 @@ export function DecoyFilesEditor({
         const text = token ? "" : typeof f.text === "string" ? f.text : "";
         const bytes = token ? 0 : utf8Bytes(text);
         const countId = fieldId(`file.${j}.count`);
-        const tokenListed = token && tokens?.some((t) => t.id === f.token_id);
+        const listed = token ? tokens?.find((t) => t.id === f.token_id) : undefined;
+        const tokenListed = listed !== undefined;
+        // A cloud decoy not armed yet is saved, and left out (not_armed) until it is armed.
+        const unarmedCloud = listed !== undefined && cloudProviderOf(listed.type) !== null && listed.cloud?.state !== "armed";
         const inThisFile = refusal !== null && refusal.field.startsWith(`file.${j}.`);
         const notSent = undelivered.get(asciiFold(f.name));
         return (
@@ -132,8 +145,14 @@ export function DecoyFilesEditor({
                 <p id={fieldId(`file.${j}.bound`)} className="text-[11px] text-faint">
                   {tokens !== null && tokens.length === 0
                     ? "No active token of a type with a file (a document, an image, cloud credentials…): create one on the Tokens page."
-                    : `The token's own file (at most ${kib(DECOY_FILE_LIMITS.maxArtifactBytes)}): its bytes are sent to this agent's sensor, and opening it triggers the token. A token that has no file yet is refused on save.`}
+                    : `The token's own file (at most ${kib(DECOY_FILE_LIMITS.maxArtifactBytes)}): its bytes are sent to this agent's sensor, and opening it triggers the token. A token that has no file yet is refused on save; a cloud decoy that is not armed is saved, and left out until it is armed.`}
                 </p>
+                {/* Said until the saved state says the same (a note of an earlier token may still show below). */}
+                {unarmedCloud && notSent?.why !== UNDELIVERED_REASONS.not_armed && (
+                  <p className="text-[11px] text-warning wrap-anywhere">
+                    This cloud decoy is not armed: the file is saved, but not sent to the agent until the token is armed on the Tokens page.
+                  </p>
+                )}
               </div>
             ) : (
               <div className="space-y-1">

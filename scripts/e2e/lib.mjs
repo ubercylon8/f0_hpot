@@ -3,6 +3,7 @@
  * incidents-ui.mjs). Run with the demo stack up and F0_E2E_KEY set.
  */
 import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { createServer } from "node:net";
 import path from "node:path";
@@ -584,4 +585,41 @@ export async function ensureSeededChannels(call) {
     await post("/api/v1/incidents", { tokenId: tok.id, event: httpEvent(tok.id, "203.0.113.50", "e2e-seed") });
     await driveChannelToFailing(mail.id, 60_000, call);
   }
+}
+
+const BASE32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+/**
+ * A key of the shape a cloud decoy's module outputs, made at run time
+ * (nothing that looks like a credential is stored in the repository):
+ * `fields` are the console's arm form labels with their values, `body` the
+ * API's arm body, `keyId` the id the state line names, `pasted` the secret,
+ * `file` the name the credentials file is saved under.
+ */
+export function madeCloudKey(provider) {
+  if (provider === "aws") {
+    const id = "AK" + "IA" + [...randomBytes(16)].map((b) => BASE32[b % 32]).join("");
+    const pasted = randomBytes(30).toString("base64"); // 40 of A-Z a-z 0-9 + /
+    return {
+      keyId: id,
+      pasted,
+      fields: [["Access key id", id], ["Secret access key", pasted]],
+      body: { accessKeyId: id, secretAccessKey: pasted },
+      file: "credentials",
+    };
+  }
+  const guid = () => {
+    const h = randomBytes(16).toString("hex");
+    return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-8${h.slice(17, 20)}-${h.slice(20, 32)}`;
+  };
+  const tenant = guid();
+  const client = guid();
+  const pasted = randomBytes(24).toString("base64url"); // 32 of A-Z a-z 0-9 - _
+  return {
+    keyId: client,
+    pasted,
+    fields: [["Tenant id", tenant], ["Client id", client], ["Client secret", pasted]],
+    body: { tenantId: tenant, clientId: client, clientSecret: pasted },
+    file: ".env",
+  };
 }

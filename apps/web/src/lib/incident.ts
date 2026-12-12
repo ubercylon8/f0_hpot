@@ -1,5 +1,6 @@
 import { capturedEntrySchema } from "@f0/deception-shared";
 import type { CapturedEntry, Incident } from "../api.js";
+import { cloudIncidentWords } from "./cloud.js";
 
 /**
  * What the incident's event says was captured (`event.captured`), entry by
@@ -86,6 +87,11 @@ export function incidentSummary(i: Incident): IncidentSummary {
   const sourceIp = i.sourceIp ?? i.event.sourceIp ?? str("source_ip") ?? "unknown";
   const captured = capturedEntries(i);
   const capturedAs = (name: string) => captured.find((e) => e.name === name);
+
+  // A cloud decoy's event (key_used or probe): its own words (lib/cloud.ts),
+  // decided by the token's type and the outcome together, never the detail alone.
+  const cloud = cloudIncidentWords(i);
+  if (cloud !== null) return { label: cloud.label, detail: cloud.facts.join(" · "), sourceIp: cloud.sourceIp };
 
   if (i.event.kind === "agent") {
     const sensor = str("sensor") ?? "agent";
@@ -175,6 +181,8 @@ export function incidentSummary(i: Incident): IncidentSummary {
       if (cv) extra = `client: ${cv}`;
     } else if (event === "bait_file_touched" || event === "watched_file_accessed") {
       label = `${sensor}: ${str("label") ?? str("path") ?? event} accessed`;
+    } else if (event === "bait_file_metadata_changed") {
+      label = `${sensor}: ${str("label") ?? str("path") ?? "a bait file"} metadata changed (content unchanged)`;
     } else if (event) {
       label = `${sensor}: ${event}`;
     } else {

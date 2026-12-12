@@ -38,6 +38,7 @@ import {
   fetchPaced,
   launchBrowser,
   loginPage,
+  madeCloudKey,
   makeReporter,
   requireKey,
   signedInContext,
@@ -825,6 +826,67 @@ try {
   });
 
   await waitForRateBudget();
+
+  await check("the cloud picker lists only an armed, unused token", async () => {
+    // Five cloud tokens: an AWS one not armed, one armed and free, one armed
+    // whose key a breadcrumb carries, one armed and paused; an Azure one armed.
+    const make = async (type, name) => {
+      const t = await apiJson("/api/v1/tokens", { method: "POST", body: JSON.stringify({ type, memo: `e2e-crumb-cloud-${name}-${RUN}` }) });
+      tokens.push(t.id);
+      return t.id;
+    };
+    const arm = (id, provider) => apiJson(`/api/v1/tokens/${id}/cloud/arm`, { method: "POST", body: JSON.stringify(madeCloudKey(provider).body) });
+    const unarmed = await make("aws_keys", "unarmed");
+    const free = await make("aws_keys", "free");
+    const used = await make("aws_keys", "used");
+    const paused = await make("aws_keys", "paused");
+    const azure = await make("azure_config", "azure");
+    for (const id of [free, used, paused]) await arm(id, "aws");
+    await arm(azure, "azure");
+    await apiJson(`/api/v1/tokens/${paused}/status`, { method: "PATCH", body: JSON.stringify({ status: "paused" }) });
+    await apiJson(`/api/v1/agents/${planter.agentId}/breadcrumbs`, {
+      method: "POST",
+      body: JSON.stringify({ kind: "aws_profile", path: `/home/alice/.aws/e2e-used-${RUN}`, cloudTokenId: used }),
+    });
+
+    const drawer = await openDrawer(page, PLANTER);
+    const f = form(drawer);
+    const picker = drawer.getByLabel("Cloud token", { exact: true });
+    const offered = () =>
+      picker.locator("option").evaluateAll((els) => els.map((e) => e.value).filter((v) => v !== ""));
+    const ours = (ids) => ids.filter((id) => [unarmed, free, used, paused, azure].includes(id));
+    await f.kind.selectOption("aws_profile");
+    await picker.locator(`option[value="${free}"]`).waitFor({ state: "attached" });
+    const aws = ours(await offered());
+    if (JSON.stringify(aws) !== JSON.stringify([free])) throw new Error(`an AWS credentials file offers ${aws.join(", ")}`);
+    if ((await drawer.getByLabel("Target honeypot", { exact: true }).count()) !== 0) throw new Error("a cloud kind still offers a honeypot");
+    // Its first suggested path is the file the AWS tools read; the help says a present one is never overwritten.
+    const suggested = await f.path.inputValue();
+    if (!suggested.endsWith("/.aws/credentials")) throw new Error(`the first suggestion is ${suggested}`);
+    await drawer.getByText(/refused, and nothing overwritten, where that file already exists/).waitFor();
+    // The profile default is refused before sending.
+    const profile = drawer.getByLabel("Profile name (optional)", { exact: true });
+    await profile.fill("default");
+    await drawer.getByText(/A decoy profile is never named default/).waitFor();
+    await profile.fill("");
+
+    await f.kind.selectOption("azure_profile");
+    await picker.locator(`option[value="${azure}"]`).waitFor({ state: "attached" });
+    const az = ours(await offered());
+    if (JSON.stringify(az) !== JSON.stringify([azure])) throw new Error(`an Azure file offers ${az.join(", ")}`);
+
+    // Planted from the form, the free token shows in its row, and is offered no more.
+    await f.kind.selectOption("aws_profile");
+    await picker.selectOption(free);
+    const path = `/home/alice/.aws/e2e-free-${RUN}`;
+    await f.path.fill(path);
+    await f.plant.click();
+    await page.getByText("Breadcrumb stored: the agent plants it on its next heartbeat").first().waitFor();
+    const r = crumbRow(drawer, path);
+    await r.getByTestId("breadcrumb-cloud").getByText(free).waitFor();
+    await r.getByText("pending", { exact: true }).waitFor();
+    await picker.locator(`option[value="${free}"]`).waitFor({ state: "detached" });
+  });
 
   await check("retiring an agent counts the breadcrumbs it would leave; the Breadcrumbs page still finds them, orphaned or abandoned, inert", async () => {
     const DOOMED = uniqueHostname("e2e-crumb-doomed");
