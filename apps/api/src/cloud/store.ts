@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import { randomBytes } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { sqliteTable, text } from "drizzle-orm/sqlite-core";
 import {
   awsArmSchema,
@@ -18,7 +18,8 @@ import {
 import { renderAwsCredentials, renderAzureCredentials, type CloudNames } from "@f0/deception-tokens-core";
 import type { DbOrTx } from "../alerts/outbox.js";
 import { cloudNames, newSeed } from "../breadcrumbs/wording.js";
-import { aadFor, type Sealer } from "../sealing.js";
+import { secretEquals } from "../secret-compare.js";
+import { aadFor, SealError, type Sealer } from "../sealing.js";
 
 /**
  * The cloud decoys: for each `aws_keys` or `azure_config` token, the secret
@@ -40,7 +41,12 @@ import { aadFor, type Sealer } from "../sealing.js";
  *   ingest secret; its one caller is the module download. cloudCredentialsFile
  *   opens the key and renders the credentials file; its callers are the
  *   credentials download, the decoy files and the breadcrumb plant. A test
- *   holds both to those callers.
+ *   holds both to those callers. cloudSecretVerdict opens the ingest secret
+ *   too, to compare a presented one with it in constant time, and returns
+ *   only the verdict; its one caller is ingest (routes/tokens.ts).
+ * - Ingest also keeps here the provider's identity of each verified event
+ *   (cloud_event_keys: a digest, no secret), so that a cloud's second
+ *   delivery of one event records nothing.
  * - Every check and the write it decides are synchronous, with no `await`
  *   between them.
  *
@@ -290,4 +296,85 @@ export function cloudCredentialsFile(
 /** Remove the token's decoy and both its secrets; run in the token's hard-delete transaction. */
 export function deleteCloudDecoy(tx: DbOrTx, tokenId: string): void {
   tx.delete(cloudDecoys).where(eq(cloudDecoys.tokenId, tokenId)).run();
+}
+
+// ---------------------------------------------------------------------------
+// Ingest (Task 5)
+
+/** Tokens whose ingest secret did not open, logged once each while the process runs. */
+const unreadableLogged = new Set<string>();
+const MAX_UNREADABLE_LOGGED = 1000;
+
+/**
+ * Whether the secret a cloud event presented is the token's ingest secret:
+ * `matched`, `wrong` (one was presented and it is not), or `absent` (none:
+ * `presented` is not a non-empty string). Compares inside the store; the
+ * token's secret never leaves it. One caller: ingest (routes/tokens.ts), and
+ * only for the gateway's own principal.
+ *
+ * secretEquals compares the SHA-256 digests of both sides, so the time does
+ * not depend on where they differ or on the stored secret's length. A token
+ * without a row (its module never fetched: no secret was drawn) and a row
+ * whose secret does not open are `wrong`, after the same comparison against
+ * a fresh random value, so neither answers faster than a real mismatch. The
+ * second is logged once per token, by its id, never a value.
+ */
+export function cloudSecretVerdict(
+  db: DbOrTx,
+  sealer: Sealer,
+  tokenId: string,
+  presented: unknown,
+  log: { warn(message: string): void } = console,
+): "matched" | "wrong" | "absent" {
+  if (typeof presented !== "string" || presented.length === 0) return "absent";
+  const row = db.select({ ingestSecret: cloudDecoys.ingestSecret }).from(cloudDecoys).where(eq(cloudDecoys.tokenId, tokenId)).get();
+  let stored: string | null = null;
+  if (row !== undefined) {
+    try {
+      stored = sealer.open(row.ingestSecret, ingestAad(tokenId));
+    } catch (err) {
+      if (!(err instanceof SealError)) throw err;
+      if (!unreadableLogged.has(tokenId)) {
+        if (unreadableLogged.size >= MAX_UNREADABLE_LOGGED) unreadableLogged.clear();
+        unreadableLogged.add(tokenId);
+        log.warn(`cloud decoy ${tokenId}: its ingest secret does not open; every secret presented for it is counted wrong`);
+      }
+    }
+  }
+  if (stored === null) {
+    secretEquals(presented, randomBytes(32).toString("base64url"));
+    return "wrong";
+  }
+  return secretEquals(presented, stored) ? "matched" : "wrong";
+}
+
+/**
+ * The verified cloud events recorded, by the provider's own identity of
+ * each (cloudEventIdentity in cloud/ingest.ts, a SHA-256 hex digest): one
+ * row per `key_used` incident that had one. No secret. The row goes with
+ * its incident (foreign key, ON DELETE CASCADE: retention, a token's hard
+ * delete); the unique index on (token_id, event_key) is the lookup.
+ */
+const cloudEventKeys = sqliteTable("cloud_event_keys", {
+  incidentId: text("incident_id").primaryKey(),
+  tokenId: text("token_id").notNull(),
+  eventKey: text("event_key").notNull(),
+});
+
+/**
+ * The incident already recorded for this verified event on this token, or
+ * null. Call it in the transaction that records the incident, before it.
+ */
+export function cloudEventRecorded(tx: DbOrTx, tokenId: string, eventKey: string): string | null {
+  const row = tx
+    .select({ incidentId: cloudEventKeys.incidentId })
+    .from(cloudEventKeys)
+    .where(and(eq(cloudEventKeys.tokenId, tokenId), eq(cloudEventKeys.eventKey, eventKey)))
+    .get();
+  return row?.incidentId ?? null;
+}
+
+/** Record a verified event's identity for its incident; in the incident's transaction, after the incident row. */
+export function recordCloudEvent(tx: DbOrTx, tokenId: string, eventKey: string, incidentId: string): void {
+  tx.insert(cloudEventKeys).values({ incidentId, tokenId, eventKey }).run();
 }

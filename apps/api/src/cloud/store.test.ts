@@ -22,6 +22,7 @@ import {
   armCloudDecoy,
   cloudCredentialsFile,
   cloudModuleInput,
+  cloudSecretVerdict,
   cloudStatus,
   cloudStatuses,
   deleteCloudDecoy,
@@ -249,6 +250,34 @@ describe("the cloud store", () => {
     expect(cloudCredentialsFile(db, sealer, tokenId(), {})).toBeNull();
   });
 
+  it("cloudSecretVerdict compares a presented secret with the token's, and says only matched, wrong or absent", () => {
+    const { db, sealer } = memory();
+    const id = tokenId();
+    const warned: string[] = [];
+    const log = { warn: (m: string) => warned.push(m) };
+    // No row: nothing was drawn, so nothing matches.
+    expect(cloudSecretVerdict(db, sealer, id, "x".repeat(43), log)).toBe("wrong");
+    ensureCloudDecoy(db, sealer, id, "aws", NOW);
+    const secret = cloudModuleInput(db, sealer, id)!.ingestSecret;
+    expect(cloudSecretVerdict(db, sealer, id, secret, log)).toBe("matched");
+    const flipped = (secret[5] === "A" ? "B" : "A");
+    expect(cloudSecretVerdict(db, sealer, id, secret.slice(0, 5) + flipped + secret.slice(6), log)).toBe("wrong");
+    expect(cloudSecretVerdict(db, sealer, id, secret + "x", log)).toBe("wrong");
+    expect(cloudSecretVerdict(db, sealer, id, secret.slice(0, -1), log)).toBe("wrong");
+    for (const none of [undefined, null, "", 0, 1, true, [secret], { secret }]) {
+      expect(cloudSecretVerdict(db, sealer, id, none, log)).toBe("absent");
+    }
+    // Another token's secret is wrong here.
+    const other = tokenId();
+    ensureCloudDecoy(db, sealer, other, "aws", NOW);
+    expect(cloudSecretVerdict(db, sealer, other, secret, log)).toBe("wrong");
+    // A stored secret that does not open: wrong, logged once by token id, no value.
+    clientOf(db).prepare("UPDATE cloud_decoys SET ingest_secret = (SELECT ingest_secret FROM cloud_decoys WHERE token_id = ?) WHERE token_id = ?").run(other, id);
+    expect(cloudSecretVerdict(db, sealer, id, secret, log)).toBe("wrong");
+    expect(cloudSecretVerdict(db, sealer, id, secret, log)).toBe("wrong");
+    expect(warned).toEqual([`cloud decoy ${id}: its ingest secret does not open; every secret presented for it is counted wrong`]);
+  });
+
   it("deleteCloudDecoy removes the row and its secrets", () => {
     const { db, sealer } = memory();
     const id = tokenId();
@@ -467,7 +496,7 @@ describe("the cloud secrets are reachable only through the store", () => {
     expect((db as unknown as { query: Record<string, unknown> }).query["cloudDecoys"]).toBeUndefined();
   });
 
-  it("cloudModuleInput and cloudCredentialsFile are called only from the files named", () => {
+  it("cloudModuleInput, cloudCredentialsFile and cloudSecretVerdict are called only from the files named", () => {
     const callers = (fn: string) =>
       apiSources()
         .filter(([rel, text]) => rel !== "cloud/store.ts" && new RegExp(`\\b${fn}\\b`).test(text))
@@ -478,6 +507,8 @@ describe("the cloud secrets are reachable only through the store", () => {
     // The credentials download opens the key; the decoy files and the
     // breadcrumb plant join it when they are built.
     expect(callers("cloudCredentialsFile")).toEqual(["routes/cloud.ts"]);
+    // Ingest alone compares a presented secret with the ingest secret.
+    expect(callers("cloudSecretVerdict")).toEqual(["routes/tokens.ts"]);
   });
 
   it.each([

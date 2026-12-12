@@ -497,6 +497,17 @@ export function migrate(db: Db): void {
       created_at TEXT NOT NULL
     );
   `);
+  // The provider's identity of each verified cloud event recorded (defined,
+  // read and written only in cloud/store.ts): a digest, no secret. It goes
+  // with its incident; the unique index is the duplicate lookup at ingest.
+  client.exec(`
+    CREATE TABLE IF NOT EXISTS cloud_event_keys (
+      incident_id TEXT PRIMARY KEY REFERENCES incidents(id) ON DELETE CASCADE,
+      token_id TEXT NOT NULL,
+      event_key TEXT NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS cloud_event_keys_token_key_idx ON cloud_event_keys (token_id, event_key);
+  `);
 }
 
 /**

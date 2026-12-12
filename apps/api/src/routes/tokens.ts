@@ -12,11 +12,20 @@ import {
   TOKEN_ID_MAX_LENGTH,
   CLOUD_TOKEN_PROVIDER,
   type CloudDecoyStatus,
+  type CloudSecretVerdict,
   type IncidentBreadcrumb,
   type IncidentSeverity,
 } from "@f0/deception-shared";
-import { getTokenType, isCloudTokenType } from "@f0/deception-tokens-core";
-import { cloudStatus, cloudStatuses, deleteCloudDecoy } from "../cloud/store.js";
+import { getTokenType, isCloudTokenType, type MatchContext } from "@f0/deception-tokens-core";
+import { agentCloudEvent, judgedCloudEvent, presentedSecret, type CloudJudgement } from "../cloud/ingest.js";
+import {
+  cloudEventRecorded,
+  cloudSecretVerdict,
+  cloudStatus,
+  cloudStatuses,
+  deleteCloudDecoy,
+  recordCloudEvent,
+} from "../cloud/store.js";
 import type { Db } from "../db/index.js";
 import {
   tokens,
@@ -794,6 +803,10 @@ export function registerTokenRoutes(
         return reply.notFound("no active token for this incident");
       }
 
+      // A cloud decoy's events: the token's provider, and (gateway and
+      // console callers) the API's judgement of the event.
+      const cloudProvider = isCloudTokenType(token.type) ? CLOUD_TOKEN_PROVIDER[token.type] : null;
+      let cloud: Omit<CloudJudgement, "armedKeyId"> | null = null;
       let severity: IncidentSeverity;
       if (agentId !== null) {
         // An agent key may report low, medium or high. Only the API raises
@@ -811,9 +824,21 @@ export function registerTokenRoutes(
         // The gateway forwards candidate events; the token's own type rules
         // are authoritative for whether this event is really a hit.
         const def = getTokenType(token.type as Parameters<typeof getTokenType>[0]);
+        // A cloud event's presented secret is checked for the gateway's own
+        // principal only (F0_INTERNAL_SECRET): a console key that read the
+        // module, an open-mode caller, could otherwise make a critical
+        // key_used by hand; theirs is not_checked, a probe. The compare runs
+        // inside the cloud store, and the rule sees only the verdict.
+        let verdict: CloudSecretVerdict = "not_checked";
+        if (cloudProvider !== null && principal?.kind === "gateway") {
+          verdict = cloudSecretVerdict(db, sealer, token.id, presentedSecret(eventRecord), {
+            warn: (m) => request.log.warn(m),
+          });
+        }
+        const ctx: MatchContext = verdict === "not_checked" ? {} : { cloudSecret: verdict };
         let match: ReturnType<NonNullable<typeof def>["matchTrigger"]> | undefined;
         try {
-          match = def?.matchTrigger(parsed.data.event as never, token.id);
+          match = def?.matchTrigger(parsed.data.event as never, token.id, ctx);
         } catch (err) {
           // A rule that throws on this event has not matched it: answering
           // 5xx would make the gateway retry the same event. The log names
@@ -828,6 +853,17 @@ export function registerTokenRoutes(
           return reply.notFound("event does not match this token's triggers");
         }
         severity = match.severity;
+        if (cloudProvider !== null) {
+          // Only a matched secret makes a key_used (the rule says so too).
+          const keyUsed = match.outcome === "key_used" && verdict === "matched";
+          if (!keyUsed && severity === "critical") severity = "low";
+          cloud = {
+            provider: cloudProvider,
+            outcome: keyUsed ? "key_used" : "probe",
+            verdict,
+            stated: keyUsed ? match.stated : undefined,
+          };
+        }
       }
 
       // Idempotency: a retried event (same eventId on the same token) answers
@@ -847,20 +883,47 @@ export function registerTokenRoutes(
       const incidentId = `inc_${Date.now().toString(36)}${Math.random()
         .toString(36)
         .slice(2, 8)}`;
-      // Extract + enrich the source IP once at ingest; the event JSON stays
-      // the authoritative full record.
-      const sourceIp = extractSourceIp(eventRecord) ?? null;
-      const geoInfo = sourceIp ? geo.lookup(sourceIp) : null;
       const receivedAt = new Date(now());
-      const eventTime = resolveEventTime(eventRecord["timestamp"], receivedAt);
+      let reported: Record<string, unknown> = { ...eventRecord };
+      delete reported["captured"];
+      // A cloud token's event carries the API's judgement (cloud/ingest.ts):
+      // the outcome and the verdict in `detail`, and on a key_used the
+      // cloud's own caller as the source and its time as the event's, the
+      // gateway's address kept as `detail.cloud.forwarder`, and the event's
+      // provider identity for the duplicate check below. An agent's event
+      // on a cloud token says only that no secret was checked.
+      let callerIp: string | null | undefined;
+      let eventKey: string | null = null;
+      let rawTime: unknown = eventRecord["timestamp"];
+      if (cloudProvider !== null) {
+        if (agentId !== null) {
+          reported = agentCloudEvent(reported, cloudProvider);
+        } else if (cloud !== null) {
+          // The armed key's id is no secret (the token's status shows it).
+          const armedKeyId = cloud.outcome === "key_used" ? (cloudStatus(db, token.id)?.keyId ?? null) : null;
+          const judged = judgedCloudEvent(reported, { ...cloud, armedKeyId });
+          reported = judged.event;
+          callerIp = judged.callerIp;
+          eventKey = judged.eventKey;
+          if (cloud.stated?.time) rawTime = cloud.stated.time;
+        }
+      }
+      // Within the trusted window (7 days back, 5 minutes ahead), else the
+      // ingest time: the cloud event's own time for a key_used.
+      const eventTime = resolveEventTime(rawTime, receivedAt);
       // Captured credentials leave the event here, whoever sent it: the
       // incident row, its alert and every reader get the redacted event,
       // and the values go to the vault in the same transaction. Only the API
       // says what was captured: a `captured` list the sender supplied is
-      // dropped first (splitCaptured would merge it in).
-      const reported: Record<string, unknown> = { ...eventRecord };
-      delete reported["captured"];
+      // dropped first (splitCaptured would merge it in). A presented cloud
+      // secret (`detail.cloud_secret`, the `x-api-key` header) is dropped
+      // here too, from every event, and stored nowhere.
       const { event: storedEvent, secrets } = splitCaptured(reported);
+      // Extract + enrich the source IP once at ingest; the event JSON stays
+      // the authoritative full record. A key_used's source is the caller its
+      // cloud event states, or unknown (null), never another field's hint.
+      const sourceIp = callerIp !== undefined ? callerIp : (extractSourceIp(storedEvent) ?? null);
+      const geoInfo = sourceIp ? geo.lookup(sourceIp) : null;
       // Which breadcrumb the captured credential came from (Plan call 9:
       // agent reports only; a console key could otherwise test passwords).
       // From the secrets in memory, before the transaction and outside it:
@@ -891,8 +954,19 @@ export function registerTokenRoutes(
       if (link?.match === "password") severity = "critical";
       // One transaction: the incident, its secrets, the throttle decision
       // and its alert commit together or not at all.
+      // A verified cloud event the cloud delivered before (the Azure alert
+      // posts each sign-in twice; a provider retries) answers as a duplicate
+      // and records nothing: checked and recorded in this transaction, by
+      // the provider's identity, for key_used events only, so a probe never
+      // collides with or suppresses one.
+      const recordedBefore = () => (eventKey === null ? null : cloudEventRecorded(db, token.id, eventKey));
+      const seen: { id: string | null } = { id: null };
       try {
         db.transaction((tx) => {
+          if (eventKey !== null) {
+            seen.id = cloudEventRecorded(tx, token.id, eventKey);
+            if (seen.id !== null) return;
+          }
           const { throttled } = pipeline.recordIncident(tx, {
             incidentId,
             tokenId: token.id,
@@ -924,6 +998,7 @@ export function registerTokenRoutes(
               breadcrumbId: link?.id ?? null,
             })
             .run();
+          if (eventKey !== null) recordCloudEvent(tx, token.id, eventKey, incidentId);
           storeSecrets(tx, sealer, incidentId, secrets, receivedAt.toISOString());
           // The gateway's and agents' reports are not audited one by one; a
           // console key's or the admin token's is, with the incident. (Open
@@ -947,10 +1022,11 @@ export function registerTokenRoutes(
       } catch (err) {
         // Two retries can race past the lookup; the unique index settles it
         // and the rollback takes the alert and throttle change with it.
-        const raced = findDuplicate();
-        if (raced) return reply.code(200).send({ id: raced.id, duplicate: true });
+        const raced = findDuplicate()?.id ?? recordedBefore();
+        if (raced) return reply.code(200).send({ id: raced, duplicate: true });
         throw err;
       }
+      if (seen.id !== null) return reply.code(200).send({ id: seen.id, duplicate: true });
       pipeline.afterCommit();
 
       return reply.code(201).send({ id: incidentId });
