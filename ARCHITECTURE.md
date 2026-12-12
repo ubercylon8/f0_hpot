@@ -9,9 +9,13 @@ Two halves feed one pipeline:
 
 - **Agentless canarytokens** reach back over the public internet. The artifact
   itself is the sensor; a public **gateway** catches the reach-back.
-- **Endpoint agents** run full-interaction honeypots (SSH, SMB, RDP, fake HTTP
-  login) and local detectors (planted credentials, file-access watches) on
-  hosts you control.
+- **Endpoint agents** run emulated honeypots (SSH with a shell, SMB with a
+  read-only share, RDP up to the NLA logon, fake HTTP login) and local
+  detectors (planted credentials, file-access watches) on hosts you control.
+  A honeypot holds a real client for as long as it can and reports each
+  step, but builds every answer in memory: it runs no process, opens no
+  connection and executes nothing a client sends (`AGENTS.md`, invariant
+  13).
 
 Both converge on the same incident record and the same alert fan-out, so
 triage does not care which half fired.
@@ -300,7 +304,11 @@ host. The console is the source of truth for what a host is running: an
 operator changes a honeypot's port in the UI and the change lands on the next
 beat, with no per-host redeploy. It also keeps the map of your detection layout
 in the console rather than in a file sitting on the box an intruder is standing
-on. One-shot token deployments ride the same channel — pending work goes out on
+on. Decoy files for a share or a shell ride the configuration: a token's file
+goes down by reference and the agent says which bytes it already holds. What a
+honeypot must present the same way across restarts (host keys, the RDP
+certificate, seeds) is the exception: it is made on the host and kept in the
+agent's state directory, never sent to the console. One-shot token deployments ride the same channel — pending work goes out on
 the next heartbeat, and results come back on a *later* one, never the same one.
 
 ### Who a request is, and what it may do
