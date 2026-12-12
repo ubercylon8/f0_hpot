@@ -217,9 +217,9 @@ a second delivery of a verified event records nothing, and the incident is
 linked by the token alone to the `aws_profile` or `azure_profile`
 breadcrumb that holds the key. The presented secret is dropped from every
 event, whatever its token or sender, and stored nowhere. A `key_used`
-from a source not yet heard in the hour alerts whatever the throttle
-holds, for at most 10 a token an hour; the rest are throttled and
-digested like any other hit.
+from a source no `key_used` alerted from on the token in the last hour
+alerts whatever the throttle holds, for at most 10 a token an hour; the
+rest are throttled and digested like any other hit.
 
 ### After the match
 
