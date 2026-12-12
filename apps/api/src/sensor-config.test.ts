@@ -64,6 +64,17 @@ async function setup() {
   const { app, db } = built;
   const admin = bearer(ADMIN);
   const fixture = await agentFixture(app, { admin });
+  // An agent of this release: it reports a host-write record on every beat
+  // (deployments go to no other), and its first beat lists the decoy files it
+  // holds (none).
+  const HOST_WRITES_OK = { state: "ok", entries: 0 };
+  const reportedHostWrites = await app.inject({
+    method: "POST",
+    url: "/api/v1/agent/heartbeat",
+    headers: bearer(fixture.agentKey),
+    payload: { agent_id: fixture.agentId, host_writes: HOST_WRITES_OK, decoy_have: [] },
+  });
+  expect(reportedHostWrites.statusCode).toBe(200);
 
   const save = (sensors: unknown[], agentId = fixture.agentId): Promise<LightMyRequestResponse> =>
     app.inject({ method: "PUT", url: `/api/v1/agents/${agentId}/sensors`, headers: admin, payload: { sensors } });
@@ -77,7 +88,7 @@ async function setup() {
       method: "POST",
       url: "/api/v1/agent/heartbeat",
       headers: bearer(fixture.agentKey),
-      payload: { agent_id: fixture.agentId },
+      payload: { agent_id: fixture.agentId, host_writes: HOST_WRITES_OK },
     });
   /** A heartbeat with more fields, `decoy_have` say. */
   const beatWith = (extra: Record<string, unknown>) =>
@@ -85,7 +96,7 @@ async function setup() {
       method: "POST",
       url: "/api/v1/agent/heartbeat",
       headers: bearer(fixture.agentKey),
-      payload: { agent_id: fixture.agentId, ...extra },
+      payload: { agent_id: fixture.agentId, host_writes: HOST_WRITES_OK, ...extra },
     });
   const beat = async () => {
     const res = await beatRaw();

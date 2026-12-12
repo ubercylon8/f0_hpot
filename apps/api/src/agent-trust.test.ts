@@ -310,6 +310,14 @@ describe("agent reports are bound to assigned tokens", () => {
     const a = await s.agent("host-a");
     const tokenId = await s.mkToken();
     expect((await a.report({ tokenId, severity: "high", event: agentEvent(tokenId) })).statusCode).toBe(422);
+    // A release with host-write records: deployments go to no other.
+    const beat = await s.app.inject({
+      method: "POST",
+      url: "/api/v1/agent/heartbeat",
+      headers: { ...bearer(a.agentKey), "x-agent-id": a.agentId },
+      payload: { agent_id: a.agentId, host_writes: { state: "ok", entries: 0 } },
+    });
+    expect(beat.statusCode).toBe(200);
     const dep = await s.post(`/api/v1/agents/${a.agentId}/deploy`, { token_id: tokenId, target_dir: "/tmp/bait" });
     expect(dep.statusCode).toBe(201);
     expect((await a.report({ tokenId, severity: "high", event: agentEvent(tokenId) })).statusCode).toBe(201);

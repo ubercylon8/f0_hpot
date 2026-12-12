@@ -28,7 +28,7 @@ import { agentDeployments, agents, agentSensors, agentTokens, tokens } from "../
 import { newId, newTokenId } from "../ids.js";
 import { hashAgentKey, verifyAgentKey } from "../auth.js";
 import { findEnrollmentCredential, recordEnrollmentUse } from "../enrollment.js";
-import { AUDIT_DETAIL_MAX_BYTES, RefusalAudit, recordAudit } from "../audit.js";
+import { AUDIT_DETAIL_MAX_BYTES, RefusalAudit, recordAudit, SYSTEM_ACTOR } from "../audit.js";
 import type { DbOrTx } from "../alerts/outbox.js";
 import { safeText, type AgentMonitor } from "../alerts/agent-monitor.js";
 import { agentStatus, pollIntervalSeconds } from "../agent-status.js";
@@ -273,6 +273,30 @@ function deploymentPathRefusal(platform: string, targetDir: string, filename: st
   const host = hostPlatformOf(platform);
   return hostPathRefusal(platform, host === null ? targetDir : joinHostPath(host, targetDir, filename));
 }
+
+/**
+ * Why an agent that has not reported a host-write record (a release before
+ * the create-only writer: its host_writes is null) is sent no deployment:
+ * that release writes a deployment's file over whatever is there, 0644, and
+ * creates its directory anywhere, 0755.
+ */
+const OLD_AGENT_DEPLOY =
+  "this agent has not reported a host-write record: it is of a release that writes a deployment's file over an " +
+  "existing one, readable by every user, and creates its directory anywhere";
+/**
+ * Why such an agent is sent no new or changed planted file: that release
+ * writes one only where nothing is, but creates its directories anywhere and
+ * follows a link at its path (a dangling link makes it create the target).
+ */
+const OLD_AGENT_PLANTED =
+  "this agent has not reported a host-write record: it is of a release that creates a planted file's directories " +
+  "anywhere and writes the file through a link at its path";
+
+/** The planted_credential fields that decide what file is written, compared to tell a saved sensor sent back from a new one. */
+const plantedIdentity = (config: unknown): string => {
+  const c = typeof config === "object" && config !== null ? (config as Record<string, unknown>) : {};
+  return JSON.stringify([c["path"] ?? null, c["content"] ?? null, c["label"] ?? null]);
+};
 
 /** The most characters of a deployment's note that are kept. */
 const DEPLOYMENT_NOTE_MAX_CHARS = 200;
@@ -695,6 +719,41 @@ export function registerAgentRoutes(
       }
     }
 
+    // An agent that reported no host-write record (a release before the
+    // create-only writer) is sent no deployment: those queued for it, before
+    // the API refused them, fail now, all at once, with one audit row.
+    if (body.data.host_writes === undefined) {
+      const queued = db
+        .select({ id: agentDeployments.id })
+        .from(agentDeployments)
+        .where(and(eq(agentDeployments.agentId, agent.id), eq(agentDeployments.status, "pending")))
+        .all()
+        .map((d) => d.id)
+        .sort();
+      if (queued.length > 0) {
+        db.transaction((tx) => {
+          const failed = tx
+            .update(agentDeployments)
+            .set({ status: "failed", error: `agent_too_old: ${OLD_AGENT_DEPLOY}; upgrade the agent, then deploy again`, completedAt: atIso })
+            .where(and(inArray(agentDeployments.id, queued), eq(agentDeployments.status, "pending")))
+            .run().changes;
+          if (failed === 0) return;
+          recordAudit(
+            tx,
+            {
+              actor: SYSTEM_ACTOR,
+              action: "agent.deploy",
+              outcome: "error",
+              target: { type: "agent", id: agent.id },
+              detail: { error: "agent_too_old", deployments: queued.slice(0, AUDIT_LISTED_BREADCRUMBS), failed },
+            },
+            new Date(at),
+          );
+        });
+        request.log.warn(`agent ${agent.id}: ${queued.length} deployment(s) failed: the agent reports no host-write record (agent_too_old)`);
+      }
+    }
+
     // One-shot token deployments pending for this agent, oldest first, read
     // without their payloads.
     const pending = db
@@ -947,6 +1006,32 @@ export function registerAgentRoutes(
         });
       }
     }
+    // An agent without a host-write record writes a planted_credential's file
+    // only where nothing is, but creates its directories anywhere and follows
+    // a link at its path: an enabled one is refused unless it is one already
+    // saved enabled with the same path, content and label (sent back as it
+    // is, as the console does), which is kept and still delivered. A disabled
+    // one is saved: that release runs no disabled sensor.
+    if (readHostWrites(agent.hostWrites) === null) {
+      const kept = new Set(
+        db
+          .select({ config: agentSensors.config })
+          .from(agentSensors)
+          .where(
+            and(eq(agentSensors.agentId, id), eq(agentSensors.kind, "planted_credential"), eq(agentSensors.enabled, true)),
+          )
+          .all()
+          .map((x) => plantedIdentity(x.config)),
+      );
+      for (const [i, s] of parsed.data.sensors.entries()) {
+        if (s.kind !== "planted_credential" || !s.enabled || kept.has(plantedIdentity(s.config))) continue;
+        request.audit.detail = { ...request.audit.detail, error: "agent_too_old", sensor: i };
+        return reply.code(409).send({
+          error: "agent_too_old",
+          message: `sensors.${i}: ${OLD_AGENT_PLANTED}; upgrade the agent before adding or changing a planted_credential sensor`,
+        });
+      }
+    }
     // The agent will not remove a breadcrumb's file while an enabled
     // planted_credential or file_watch sensor uses its path (or a file_watch
     // its directory), and a sensor's file there would collide with it: a
@@ -1056,7 +1141,11 @@ export function registerAgentRoutes(
     if (!parsed.success) {
       return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
     }
-    const agent = db.select({ id: agents.id, platform: agents.platform }).from(agents).where(eq(agents.id, id)).get();
+    const agent = db
+      .select({ id: agents.id, platform: agents.platform, hostWrites: agents.hostWrites })
+      .from(agents)
+      .where(eq(agents.id, id))
+      .get();
     if (!agent) {
       return reply.notFound("agent not found");
     }
@@ -1082,6 +1171,12 @@ export function registerAgentRoutes(
     if (refused !== null) {
       request.audit.detail = { error: refused.body.error, ...(refused.body.reason ? { reason: refused.body.reason } : {}) };
       return reply.code(refused.status).send(refused.body);
+    }
+    // An agent without a host-write record would overwrite a file at the
+    // path: nothing is queued for it.
+    if (readHostWrites(agent.hostWrites) === null) {
+      request.audit.detail = { error: "agent_too_old" };
+      return reply.code(409).send({ error: "agent_too_old", message: `${OLD_AGENT_DEPLOY}; upgrade the agent, then deploy` });
     }
     // Not over the file of a breadcrumb that is not final: the agent's
     // writer would replace it, and its sensor report the change.

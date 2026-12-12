@@ -648,6 +648,15 @@ describe("fleet + dashboard API", () => {
         agent_id: string;
         agent_key: string;
       };
+      // A release with host-write records: deployments go to no other.
+      const reported = { state: "ok", entries: 0 };
+      const first = await app.inject({
+        method: "POST",
+        url: "/api/v1/agent/heartbeat",
+        headers: { authorization: `Bearer ${agent_key}` },
+        payload: { agent_id, host_writes: reported },
+      });
+      expect(first.statusCode).toBe(200);
 
       // file-kind deployment (word_doc has token_files)
       const wordId = await createToken(app, "word_doc");
@@ -688,7 +697,7 @@ describe("fleet + dashboard API", () => {
           method: "POST",
           url: "/api/v1/agent/heartbeat",
           headers: { authorization: `Bearer ${agent_key}` },
-          payload: { agent_id, ...(results ? { deployment_results: results } : {}) },
+          payload: { agent_id, host_writes: reported, ...(results ? { deployment_results: results } : {}) },
         });
       let hbRes = await hb();
       expect(hbRes.statusCode).toBe(200);

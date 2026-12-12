@@ -47,7 +47,16 @@ async function setup() {
   await built.app.ready();
   const { app, db } = built;
   const admin = bearer(ADMIN);
-  const agent = (platform = "linux/amd64") => agentFixture(app, { admin, platform });
+  const HOST_WRITES_OK = { state: "ok", entries: 0 };
+  /** An agent of this release: it has reported a host-write record. `old`: one of a release before them. */
+  const agent = async (platform = "linux/amd64", opts: { old?: boolean } = {}) => {
+    const a = await agentFixture(app, { admin, platform });
+    if (!opts.old) {
+      const res = await beat(a, {});
+      expect(res.statusCode).toBe(200);
+    }
+    return a;
+  };
 
   const mkToken = async (type = "web_bug") => {
     const res = await app.inject({ method: "POST", url: "/api/v1/tokens", headers: admin, payload: { type, memo: "t" } });
@@ -68,13 +77,15 @@ async function setup() {
   };
   const save = (a: AgentFixture, sensors: unknown[]) =>
     app.inject({ method: "PUT", url: `/api/v1/agents/${a.agentId}/sensors`, headers: admin, payload: { sensors } });
-  const beat = (a: AgentFixture, extra: Record<string, unknown> = {}) =>
-    app.inject({
+  /** A heartbeat; it reports host_writes ok unless `extra` names host_writes (undefined: none, as an older release). */
+  function beat(a: AgentFixture, extra: Record<string, unknown> = {}) {
+    return app.inject({
       method: "POST",
       url: "/api/v1/agent/heartbeat",
       headers: bearer(a.agentKey),
-      payload: { agent_id: a.agentId, ...extra },
+      payload: { agent_id: a.agentId, ...("host_writes" in extra ? {} : { host_writes: HOST_WRITES_OK }), ...extra },
     });
+  }
   const listed = async (a: AgentFixture) => {
     const res = await app.inject({ method: "GET", url: "/api/v1/agents", headers: admin });
     expect(res.statusCode).toBe(200);
@@ -405,7 +416,10 @@ describe("re-enrollment", () => {
       });
     const first = await enroll("linux/amd64", "1.0.0");
     expect(first.statusCode).toBe(201);
-    const { agent_id: id } = first.json<{ agent_id: string }>();
+    const { agent_id: id, agent_key: firstKey } = first.json<{ agent_id: string; agent_key: string }>();
+    // A release with host-write records (deployments go to no other).
+    const reported = { state: "ok", entries: 0 };
+    await s.app.inject({ method: "POST", url: "/api/v1/agent/heartbeat", headers: bearer(firstKey), payload: { agent_id: id, host_writes: reported } });
     const token = await s.mkToken();
     const path = "/Users/alice/Library/LaunchAgents";
     const deploy = () =>
@@ -429,8 +443,14 @@ describe("re-enrollment", () => {
     expect(body(await deploy())).toMatchObject({ error: "path_refused", reason: "denied" });
     // The pending deployment queued under the Linux rules is failed at delivery.
     const key = again.json<{ agent_key: string }>().agent_key;
-    const beat = await s.app.inject({ method: "POST", url: "/api/v1/agent/heartbeat", headers: bearer(key), payload: { agent_id: id } });
+    const beat = await s.app.inject({
+      method: "POST",
+      url: "/api/v1/agent/heartbeat",
+      headers: bearer(key),
+      payload: { agent_id: id, host_writes: reported },
+    });
     expect(beat.json<{ deployments: unknown[] }>().deployments).toEqual([]);
+    expect((await s.deployments({ agentId: id } as AgentFixture))[0]?.error).toMatch(/^refused by the host path rules/);
     expect(s.lastAudit("agent.enroll")?.detail).toEqual({
       reenrolled: true,
       platform: { from: "linux/amd64", to: "darwin/arm64" },
@@ -451,7 +471,7 @@ describe("the host-write state", () => {
     const state = { state: "unreadable", entries: 3, error: "the manifest could not be read" };
     expect((await s.beat(a, { host_writes: state })).statusCode).toBe(200);
     expect((await s.listed(a)).hostWrites).toEqual(state);
-    expect((await s.beat(quiet)).statusCode).toBe(200);
+    expect((await s.beat(quiet, { host_writes: undefined })).statusCode).toBe(200);
     expect((await s.listed(quiet)).hostWrites).toBeNull();
     // Without an error, none is shown.
     await s.beat(a, { host_writes: { state: "ok", entries: 0 } });
@@ -463,13 +483,13 @@ describe("the host-write state", () => {
     const a = await s.agent();
     await s.beat(a, { host_writes: { state: "ok", entries: 2 } });
     expect((await s.listed(a)).hostWrites).toEqual({ state: "ok", entries: 2 });
-    await s.beat(a);
+    await s.beat(a, { host_writes: undefined });
     expect((await s.listed(a)).hostWrites).toBeNull();
   });
 
   it("refuses a heartbeat whose host-write state is malformed", async () => {
     const s = await setup();
-    const a = await s.agent();
+    const a = await s.agent(undefined, { old: true });
     const cases: [Record<string, unknown>, string][] = [
       [{ host_writes: { state: "ok", entries: HOST_WRITE_MAX_ENTRIES + 1 } }, "host_writes.entries"],
       [{ host_writes: { state: "ok", entries: -1 } }, "host_writes.entries"],
@@ -566,5 +586,109 @@ describe("the migration", () => {
     migrate(db);
     expect(c.prepare("SELECT host_writes FROM agents").get()).toEqual({ host_writes: '{"state":"ok","entries":1}' });
     expect(columns(c, "agents").filter((x) => x === "host_writes")).toHaveLength(1);
+  });
+});
+
+describe("an agent of a release before host-write records", () => {
+  // Such an agent writes a deployment over an existing file, 0644, creating its
+  // directory anywhere; a planted file it writes only where nothing is, but it
+  // creates its directories anywhere and follows a link at its path. The
+  // console sends it no deployment and no new or changed planted file.
+  const OK = { state: "ok", entries: 0 };
+
+  it("is refused a deployment, 409 agent_too_old, until it reports a host-write record", async () => {
+    const s = await setup();
+    const a = await s.agent(undefined, { old: true });
+    const token = await s.mkToken();
+    const res = await s.deploy(a, token, "/home/alice");
+    expect(res.statusCode).toBe(409);
+    expect(body(res)).toMatchObject({ error: "agent_too_old" });
+    expect(body(res).message).toBe(
+      "this agent has not reported a host-write record: it is of a release that writes a deployment's file over an " +
+        "existing one, readable by every user, and creates its directory anywhere; upgrade the agent, then deploy",
+    );
+    expect(await s.deployments(a)).toEqual([]);
+    expect(s.lastAudit("agent.deploy")).toMatchObject({ outcome: "error", detail: { error: "agent_too_old", status: 409 } });
+    expect((await s.beat(a, { host_writes: OK })).statusCode).toBe(200);
+    expect((await s.deploy(a, token, "/home/alice")).statusCode).toBe(201);
+  });
+
+  it("fails the deployments queued for it before the API was upgraded, with one audit row, and sends none", async () => {
+    const s = await setup();
+    const a = await s.agent(undefined, { old: true });
+    const token = await s.mkToken();
+    const queued = [s.queueDirectly(a, token, "/home/alice"), s.queueDirectly(a, token, "/home/bob")];
+    const res = await s.beat(a, { host_writes: undefined });
+    expect(res.statusCode).toBe(200);
+    expect(res.json<{ deployments: unknown[] }>().deployments).toEqual([]);
+    const rows = await s.deployments(a);
+    for (const id of queued) {
+      expect(rows.find((d) => d.id === id)).toMatchObject({
+        status: "failed",
+        error:
+          "agent_too_old: this agent has not reported a host-write record: it is of a release that writes a deployment's file " +
+          "over an existing one, readable by every user, and creates its directory anywhere; upgrade the agent, then deploy again",
+      });
+    }
+    const audits = () => s.db.select().from(auditLog).where(eq(auditLog.action, "agent.deploy")).all();
+    expect(audits()).toHaveLength(1);
+    expect(audits()[0]).toMatchObject({
+      actorKind: "system",
+      outcome: "error",
+      targetId: a.agentId,
+      detail: { error: "agent_too_old", deployments: [...queued].sort(), failed: 2 },
+    });
+    await s.beat(a, { host_writes: undefined });
+    expect(audits()).toHaveLength(1);
+    // Once upgraded, a deployment queued then is sent.
+    await s.beat(a, { host_writes: OK });
+    const later = s.queueDirectly(a, token, "/home/carol");
+    const sent = await s.beat(a, { host_writes: OK });
+    expect(sent.json<{ deployments: { id: string }[] }>().deployments.map((d) => d.id)).toEqual([later]);
+  });
+
+  it("is refused a new or changed planted_credential sensor; one saved before is kept and still delivered", async () => {
+    const s = await setup();
+    const a = await s.agent(undefined, { old: true });
+    const planted = { kind: "planted_credential", config: { path: "/home/alice/.aws/credentials", label: "aws" } };
+    const res = await s.save(a, [{ kind: "ssh", config: {} }, planted]);
+    expect(res.statusCode).toBe(409);
+    expect(body(res)).toMatchObject({ error: "agent_too_old" });
+    expect(body(res).message).toBe(
+      "sensors.1: this agent has not reported a host-write record: it is of a release that creates a planted file's " +
+        "directories anywhere and writes the file through a link at its path; upgrade the agent before adding or changing " +
+        "a planted_credential sensor",
+    );
+    // Reading sensors write nothing: a file_watch is saved.
+    expect((await s.save(a, [{ kind: "file_watch", config: { path: "/home/alice/.aws/credentials" } }])).statusCode).toBe(200);
+    // One saved by a release before this rule: written straight into the table.
+    s.db.insert(agentSensors)
+      .values({
+        id: newId("sns"),
+        agentId: a.agentId,
+        kind: "planted_credential",
+        enabled: true,
+        config: { path: "/home/alice/notes.txt", label: "notes" },
+        createdAt: new Date(Date.now() + 1000).toISOString(),
+      })
+      .run();
+    const delivered = await s.beat(a, { host_writes: undefined });
+    expect(delivered.json<{ sensors: { kind: string }[] }>().sensors.map((x) => x.kind)).toContain("planted_credential");
+    // The console sends it back unchanged with the rest: saved.
+    const before = (await s.listed(a)).sensors.map((x) => ({ kind: x.kind, config: x.config }));
+    expect((await s.save(a, [...before, { kind: "ssh", config: {} }])).statusCode).toBe(200);
+    // Changed (another path, another content or label): refused.
+    for (const change of [{ path: "/home/alice/notes2.txt" }, { content: "x" }, { label: "other" }]) {
+      const now = (await s.listed(a)).sensors.map((x) => ({ kind: x.kind, config: x.kind === "planted_credential" ? { ...x.config, ...change } : x.config }));
+      const refused = await s.save(a, now);
+      expect(refused.statusCode, JSON.stringify(change)).toBe(409);
+      expect(body(refused)).toMatchObject({ error: "agent_too_old" });
+    }
+    // Disabled, it is saved (that release runs no disabled sensor); enabling it is refused.
+    expect((await s.save(a, [{ ...planted, enabled: false }])).statusCode).toBe(200);
+    expect((await s.save(a, [{ ...planted, enabled: true }])).statusCode).toBe(409);
+    // Upgraded: saved.
+    await s.beat(a, { host_writes: OK });
+    expect((await s.save(a, [planted])).statusCode).toBe(200);
   });
 });
