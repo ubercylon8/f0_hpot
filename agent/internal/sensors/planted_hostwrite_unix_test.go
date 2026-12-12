@@ -210,6 +210,103 @@ func TestPlantedCredentialReportsATamperOnceAndWatchesAgainWhenItIsUndone(t *tes
 	}
 }
 
+// newTriggers is what was reported after the first n triggers.
+func newTriggers(all []Trigger, n int) []Trigger {
+	if n > len(all) {
+		return nil
+	}
+	return all[n:]
+}
+
+// A change to the bytes in place is checked through the writer at once:
+// it is one incident, bait_file_modified with the refusal
+// (changed_since_written) named, and the sensor shows failed with it. It
+// keeps looking and never writes the file back; with the planted bytes
+// back it runs and watches again. A read of the intact file is a read and
+// nothing more. The same holds when the times are put back after the
+// change, so that only the size tells it.
+func TestPlantedCredentialAChangeInPlaceIsOneIncidentWithTheRefusal(t *testing.T) {
+	const content = "svc / x\n"
+	for _, tc := range []struct {
+		name     string
+		putTimes bool
+		wantRead bool
+	}{
+		{"times as the change left them", false, true},
+		{"times put back after the change", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := plantedSetup(t)
+			p := filepath.Join(f.dir, "creds.txt")
+			done, triggers, rec := runPlanted(t, map[string]interface{}{"path": p, "content": content, "interval_seconds": float64(1)})
+			waitFor(t, 10*time.Second, "the file to be planted", func() bool { return len(f.manifest(t)) == 1 })
+			time.Sleep(1500 * time.Millisecond) // into the watch
+
+			if tc.wantRead && readsAreDetectable(f.w, p) {
+				n := len(triggers())
+				if _, err := os.ReadFile(p); err != nil {
+					t.Fatal(err)
+				}
+				waitFor(t, 10*time.Second, "the read to be reported", func() bool { return len(triggers()) > n })
+				time.Sleep(1500 * time.Millisecond) // one more look: nothing else
+				got := newTriggers(triggers(), n)
+				if len(got) != 1 || got[0].Detail["access"] != "bait_file_read" || got[0].Detail["refusal"] != nil {
+					t.Fatalf("a read of the intact file reported %+v; want one bait_file_read without a refusal", got)
+				}
+				if s := rec.snapshot(); s.State != stateRunning || s.Error != "" {
+					t.Fatalf("after a read the sensor is %+v; want running", s)
+				}
+			}
+
+			n := len(triggers())
+			fi, err := os.Stat(p)
+			must(t, err)
+			atime, err := time.Parse(time.RFC3339Nano, atimeOf(fi))
+			must(t, err)
+			mtime := fi.ModTime()
+			h, err := os.OpenFile(p, os.O_WRONLY|os.O_APPEND, 0)
+			must(t, err)
+			_, err = h.WriteString("old, ask someone\n")
+			must(t, err)
+			must(t, h.Close())
+			if tc.putTimes {
+				must(t, os.Chtimes(p, atime, mtime))
+			}
+			changed, err := os.ReadFile(p)
+			must(t, err)
+			if tc.putTimes {
+				must(t, os.Chtimes(p, atime, mtime)) // the read above moved it
+			}
+
+			waitFor(t, 10*time.Second, "the sensor to show changed_since_written", func() bool {
+				s := rec.snapshot()
+				return s.State == stateFailed && strings.Contains(s.Error, "changed_since_written")
+			})
+			time.Sleep(2200 * time.Millisecond) // two more looks
+			stillRunning(t, done)
+			got := newTriggers(triggers(), n)
+			if len(got) != 1 {
+				t.Fatalf("the change reported %d triggers %+v; want exactly one", len(got), got)
+			}
+			d := got[0].Detail
+			if d["event"] != "bait_file_touched" || d["access"] != "bait_file_modified" || d["refusal"] != "changed_since_written" || got[0].Severity != "high" {
+				t.Fatalf("trigger = %+v", got[0])
+			}
+			holds(t, p, string(changed)) // never written back
+
+			must(t, os.WriteFile(p, []byte(content), 0o600)) // the planted bytes back, same file
+			waitFor(t, 10*time.Second, "the sensor to run again", func() bool {
+				s := rec.snapshot()
+				return s.State == stateRunning && s.Error == ""
+			})
+			if n := len(newTriggers(triggers(), n)); n != 1 {
+				t.Fatalf("%d triggers after the bytes were put back; want still one", n)
+			}
+			stillRunning(t, done)
+		})
+	}
+}
+
 // A local user who flips the file every millisecond gets at most one
 // report per poll interval, and the sensor keeps going.
 func TestPlantedCredentialFlippedEveryMillisecondReportsAtMostOncePerInterval(t *testing.T) {

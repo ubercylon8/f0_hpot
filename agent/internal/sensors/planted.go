@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
+	"strconv"
 	"strings"
 	"time"
 
@@ -84,6 +85,18 @@ func (PlantedCredentialSensor) Start(ctx context.Context, cfg map[string]interfa
 			}
 		}
 	}
+	// tamper notes the refusal err (its reason, reason): on a change from
+	// intact, or to another reason, it is reported once, as detail with the
+	// refusal named; the sensor shows failed with it.
+	tamper := func(reason string, err error, detail map[string]interface{}) {
+		if reason != tampered {
+			tampered = reason
+			log.Printf("[planted_credential] %s is no longer the file planted (%s); the sensor looks again every %s", path, reason, interval)
+			detail["refusal"] = reason
+			trigger(detail)
+		}
+		fail(err.Error())
+	}
 	// gone reports err when it says the file is gone (the sensor then
 	// ends), and notes a tampering refusal; it says whether to end.
 	gone := func(err error) bool {
@@ -92,12 +105,7 @@ func (PlantedCredentialSensor) Start(ctx context.Context, cfg map[string]interfa
 			return true // bait gone; sensor stops (the console re-plants by saving)
 		}
 		if reason := tamperReason(err); reason != "" {
-			if reason != tampered {
-				tampered = reason
-				log.Printf("[planted_credential] %s is no longer the file planted (%s); the sensor looks again every %s", path, reason, interval)
-				trigger(map[string]interface{}{"event": "bait_file_touched", "access": "bait_file_modified", "label": label, "path": path, "refusal": reason})
-			}
-			fail(err.Error())
+			tamper(reason, err, map[string]interface{}{"event": "bait_file_touched", "access": "bait_file_modified", "label": label, "path": path})
 			return false
 		}
 		fail(fmt.Sprintf("cannot watch %s: %v", path, err))
@@ -205,27 +213,32 @@ func (PlantedCredentialSensor) Start(ctx context.Context, cfg map[string]interfa
 				"before": baseline,
 				"after":  cur,
 			}
-			log.Printf("[planted_credential] %s %s (%s -> %s)", label, access, baseline, cur)
-			// Re-arm: under relatime the kernel will not refresh atime
-			// again until it is older than mtime, so without this the
-			// sensor detects the first read and then goes blind for up to
-			// 24 hours.
-			var armErr error
-			if access == "bait_file_read" {
-				armErr = armAtime(w, path)
+			// Every change is checked through the writer at once: re-arming
+			// hashes the bytes on a handle checked to be the recorded file,
+			// and is needed anyway after a read (under relatime the kernel
+			// will not refresh atime again until it is older than mtime, so
+			// without it the sensor detects the first read and then goes
+			// blind for up to 24 hours). A file whose bytes or identity are
+			// no longer what was planted is one incident: this one, as
+			// modified, with the refusal named; the sensor then shows failed
+			// and looks again every interval.
+			armErr := armAtime(w, path)
+			if reason := tamperReason(armErr); reason != "" {
+				detail["access"] = "bait_file_modified"
+				log.Printf("[planted_credential] %s bait_file_modified (%s -> %s)", label, baseline, cur)
+				tamper(reason, armErr, detail)
+				armed = false
+				continue
 			}
+			log.Printf("[planted_credential] %s %s (%s -> %s)", label, access, baseline, cur)
 			if s, err := statSignature(w, path); err == nil {
 				cur = s
 			}
 			baseline = cur
 			trigger(detail)
-			// Re-arming checks the bytes: a file read and changed in place
-			// with its mtime put back is tampering.
-			if armErr != nil && (errors.Is(armErr, fs.ErrNotExist) || tamperReason(armErr) != "") {
-				if gone(armErr) {
-					return nil
-				}
-				armed = false
+			if errors.Is(armErr, fs.ErrNotExist) {
+				gone(armErr)
+				return nil
 			}
 		}
 	}
@@ -286,6 +299,7 @@ func plant(ctx context.Context, w *hostwrite.Writer, path string, data []byte, o
 // only atime. (The sensor backdates atime when planting so the first read
 // registers even under relatime.) Where atime is unavailable — Windows, or a
 // noatime mount — atimeOf returns "" and this degrades to mtime-only. The
+// size is in it too, so a change whose times were put back still shows. The
 // file is described through the writer, which reads none of its bytes and
 // follows no link.
 func statSignature(w *hostwrite.Writer, path string) (string, error) {
@@ -293,7 +307,7 @@ func statSignature(w *hostwrite.Writer, path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return st.ModTime().UTC().Format(time.RFC3339Nano) + "|" + atimeOf(st), nil
+	return st.ModTime().UTC().Format(time.RFC3339Nano) + "|" + atimeOf(st) + "|" + strconv.FormatInt(st.Size(), 10), nil
 }
 
 func defaultBaitContent(label string) string {

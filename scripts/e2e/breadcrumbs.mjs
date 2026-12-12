@@ -1003,25 +1003,7 @@ async function baitCheck(cat) {
   const summary =
     `cat: incident ${read.id} bait_file_touched bait_file_read on the breadcrumb's token ${crumb.tokenId}, lastAccessAt set; ` +
     `a line appended: incident ${modified.id} bait_file_modified; the file left as changed 8 s later; the breadcrumb is ${after.state}`;
-  if (after.state !== "refused") {
-    // What it takes: a second read, whose re-arm checks the bytes.
-    let then;
-    try {
-      const again = await runClient(cat, [crumb.path], clientEnv());
-      assert(again.code === 0, `the second cat ${why(again)}`);
-      const row = await crumbIn(crumb.id, ["refused"], 20_000);
-      then = `after a second cat it is refused (${clip(row.stateError ?? "", 80)})`;
-    } catch (err) {
-      then = `a second cat did not make it refused either (${clip(err instanceof Error ? err.message : String(err), 200)})`;
-    }
-    assert(readFileSync(crumb.path).equals(changed), "the changed file was written over after the second cat");
-    throw new KnownFailure(
-      `${summary}, not refused (stateError ${JSON.stringify(after.stateError)}); ${then}; the file is still as changed`,
-      "the planted_credential sensor reports an in-place change as bait_file_modified and keeps watching the new " +
-        "signature: it reports the refusal (changed_since_written) and fails only when a writer call re-checks the " +
-        "bytes (a later read's re-arm, or a restart of the agent's sensors), so the breadcrumb stays planted until then",
-    );
-  }
+  assert(after.state === "refused", `${summary}, not refused (stateError ${JSON.stringify(after.stateError)})`);
   assert(String(after.stateError).includes("changed_since_written"), `refused with ${JSON.stringify(clip(after.stateError ?? "", 200))}`);
   return `${summary} (${clip(after.stateError ?? "", 80)})`;
 }
