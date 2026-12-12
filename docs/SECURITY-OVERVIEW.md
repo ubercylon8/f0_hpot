@@ -297,10 +297,11 @@ administrators a standing warning in the console.
 | `alert_channels.config`, the fields `secret`, `smtp_pass`, `password` and `url` | Channel credentials, and the URL, which for an incoming webhook is itself a credential |
 | `incident_secrets.value` | Captured credentials ([below](#captured-credentials)) |
 | `breadcrumbs.password`, `breadcrumbs.content` | A breadcrumb's password and the file rendered for it, which holds the password ([Breadcrumbs](#breadcrumbs)) |
+| `cloud_decoys.ingest_secret`, `cloud_decoys.key_secret` | A cloud decoy's ingest secret, which its cloud presents with each event, and the secret of the key pasted back after its module was applied ([Cloud decoys](#cloud-decoys)) |
 
 In plaintext mode every value in this table is stored in clear: the
-signing keys, the channel credentials, the captured credentials, and
-every breadcrumb's password and file.
+signing keys, the channel credentials, the captured credentials, every
+breadcrumb's password and file, and every cloud decoy's two secrets.
 
 Access keys, agent keys, enrollment tokens and session ids are stored as
 SHA-256 hashes; the server never needs them back.
@@ -510,7 +511,11 @@ password (`breadcrumbs.content`), both sealed when a master key is set
 and in clear otherwise, and delivery sends those bytes and
 never renders again. An `.rdp` file carries no password: it names the
 target and the user name only. Among breadcrumbs that are not final, a
-target has each user name once.
+target has each user name once. Two more kinds, `aws_profile` and
+`azure_profile`, carry a cloud decoy's key instead, point at no honeypot,
+and are linked by the cloud's own report of the key's use, not by a
+password ([Cloud decoys](#cloud-decoys)); what follows is about the four
+sensor kinds unless it says otherwise.
 
 **Attribution.** At ingest, after the vault split and with the captured
 values still in memory, the API asks which breadcrumb a captured
@@ -544,14 +549,18 @@ or it could not be compared) and carried by every alert; it never holds a passwo
 HMAC. The first proof of a breadcrumb's password on a token in an hour
 alerts whatever the throttle holds; a user-name link is throttled like
 any other hit, so a spray of common names cannot page the operator with
-the planting host's name.
+the planting host's name. A cloud breadcrumb is never a candidate for
+any of the three: its row holds a generated password that appears in no
+file, and its profile name is no user name a honeypot is sent.
 
 **Who can read a breadcrumb's password.** In the console, only through
 `POST /api/v1/breadcrumbs/:id/reveal` (`credentials:reveal`), which is
 audited before the value is sent (`500 audit_unavailable` and nothing
 when it cannot be), answered with `cache-control: no-store`, and limited
 to 30 a minute per principal together with the incident reveal; like it,
-it asks for no re-authentication. No list,
+it asks for no re-authentication. For a cloud breadcrumb the reveal
+answers the cloud key's secret in the same field, read from the cloud
+decoy's sealed row. No list,
 plant answer, MCP tool or alert carries it. The breadcrumbs table is
 defined, read and written only in `apps/api/src/breadcrumbs/store.ts`; its
 readers return no password, HMAC, key id or file, except the reveal's
@@ -587,6 +596,174 @@ agent leaves its breadcrumbs `orphaned`: their files stay on the host, no
 agent can remove them, and they still attribute. Each breadcrumb reports
 reads of its file on a reference token of its own (type `honeypot`),
 bound to the planting agent.
+
+## Cloud decoys
+
+An `aws_keys` or `azure_config` token is a real key, made in the
+operator's own AWS account or Entra ID tenant, that may do nothing, and
+whose use the cloud itself reports. The product creates nothing in a
+cloud, holds no credential of the account or tenant, and makes no request
+to a cloud provider: it writes a Terraform module, the operator applies it
+with their own credentials, and pastes back the key it made. Until then
+the decoy is `not_armed` and has no key to plant
+(`apps/api/src/routes/cloud.ts`, `packages/tokens-core/src/cloud-modules.ts`).
+
+**Setting one up.**
+
+- `GET /api/v1/tokens/:id/cloud/module` answers the module (`main.tf`).
+  The first fetch draws the token's ingest secret (32 bytes from the
+  CSPRNG, base64url), which the module carries: AWS in the EventBridge
+  connection's `x-api-key` header, Azure as the last path segment of the
+  action group's webhook. It is refused `409 gateway_origin_not_https`
+  unless `F0_GATEWAY_ORIGIN` is a bare `https` origin, with no path, query
+  or credentials: EventBridge and Azure Monitor post to `https` only, and a
+  gateway behind a path prefix is not supported.
+- `POST /api/v1/tokens/:id/cloud/arm` stores the key the module output
+  (AWS access key id and secret; Azure tenant id, client id and client
+  secret). The key is checked by its shape alone (`400 invalid_key` names
+  the field and the shape, never the value); nothing contacts the
+  provider. Re-arming replaces the key, and is refused `409 key_in_use`
+  while a breadcrumb holds the token (One key, one place, below).
+- `GET /api/v1/tokens/:id/cloud/credentials` answers the armed key's
+  credentials file (`credentials`, `.env` or `azure-credentials.json`),
+  `409 not_armed` before arming.
+
+The two downloads carry a secret and need `credentials:reveal` and
+`tokens:write`; arming needs `tokens:write`. The downloads are answered
+with `cache-control: no-store`, are limited to 30 a minute per principal
+together with the reveals, and are audited before they are sent
+(`token.cloud_module`, `token.cloud_credentials`; `500 audit_unavailable`
+and nothing when the row cannot be written). Arming is audited as
+`token.cloud_arm` with the provider, the key id and whether it was a
+re-arm. No audit row holds a secret. A revoked token is refused all three
+(`409 token_inactive`); a paused one is not. A token's answers carry
+`cloud`: the provider, `not_armed` or `armed`, the key id, when it was
+armed and the breadcrumb that carries it, never a secret.
+
+**What each module makes.** AWS (provider 5.27 or later, the `aws`
+partition only): an IAM user whose one inline policy denies every action
+on every resource, its access key, and EventBridge rules in state
+`ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS` that match the user's
+CloudTrail events, by its ARN or its key id, in the module's region and,
+unless that is `us-east-1`, a second set in `us-east-1`, where CloudTrail
+records IAM calls and calls to STS's global endpoint; an API destination
+posts each match to `<gateway>/<token id>/aws` at most 5 times a second.
+It needs a CloudTrail trail that logs read and write management events in
+every region, global service events included. Azure (`azurerm` 4.11 or
+later, `azuread` 3.0 or later): an application and service principal with
+no role and no API permission and a client secret valid until 2099, a Log
+Analytics workspace that receives the tenant's service principal sign-in
+logs through a diagnostic setting, and a scheduled query alert, every five
+minutes, on sign-ins of that application, whose action group posts to
+`<gateway>/<token id>/azure/<ingest secret>`. It needs Entra ID P1 or P2,
+the Security Administrator role for the tenant's diagnostic setting, and
+Contributor on the subscription. Each module's header states what it
+reports, what it costs and what its state file holds.
+
+**What reaches the gateway.** The gateway reads a request body on these
+two paths alone ([Edge rules](#edge-rules-and-how-each-is-enforced)),
+takes a fixed list of fields from it, and forwards the presented secret
+in `detail.cloud_secret`, never in the path or the headers. Any path whose
+second segment is `aws` or `azure` is forwarded cut to its first two
+segments, so a mis-shaped URL does not put the secret in `http.path`.
+
+**What ingest decides.**
+
+- The secret is compared with the token's ingest secret inside
+  `apps/api/src/cloud/store.ts`, in constant time, and only for an event
+  posted by the gateway; for any other caller (a console key, an agent,
+  open mode) it is `not_checked`. A token whose module was never fetched
+  has no secret to match.
+- A matched secret makes the incident `critical`, `event: key_used`; any
+  other request on those paths is a `low` `probe` (`detail.secret` says
+  `absent`, `wrong` or `not_checked`). An agent's event on a cloud token is
+  never a `key_used`: it keeps the agent's severity, up to `high`.
+- `detail.cloud_secret`, and an `x-api-key` header in any letter case, are
+  dropped from every event, whatever its token or sender, before it is
+  stored: they are not vaulted, not listed in `captured`, and redacted in
+  an older stored event on read and in the search.
+- On a `key_used` the source is the caller's address the cloud event
+  states (CloudTrail `sourceIPAddress`, the sign-in's `IPAddress`) when it
+  is an IP literal with no zone id, and otherwise none; the gateway's
+  address is kept as `detail.cloud.forwarder`. The incident's time is the
+  event's own, within the window ingest trusts (7 days back, 5 minutes
+  ahead). `keyMatches` says whether the event named the armed key id;
+  `false` is the case of temporary credentials the key obtained
+  (`sts:GetSessionToken`), not of another key.
+- A verified event the cloud delivers again is recorded once: AWS by the
+  CloudTrail `eventID`, Azure by the sign-in's application id, time,
+  address and result (`200 duplicate`, `cloud_event_keys`, a SHA-256 of
+  those fields). A probe is never de-duplicated on these fields, and a
+  verified event without them is always recorded.
+- A probe's `detail.cloud` fields are what the sender wrote, never
+  established; only a `key_used` with `secret: matched` is the provider's
+  own event. The MCP server's instructions say so.
+
+**Alerts.** A `key_used` alerts whatever the throttle holds, once per
+source (an IPv6 address counts by its /64; an event with no stated
+address is one source) per hour, for at most
+`KEY_USED_FORCED_PER_HOUR` (10) per token in an hour, counted by when
+the uses were received. Past that, a use is throttled like any other hit
+and reported in the token's digest, whose top sources are ranked by
+severity before count (`apps/api/src/alerts/pipeline.ts`).
+
+**Cloud breadcrumbs.** An `aws_profile` or `azure_profile` breadcrumb
+plants an armed cloud token's credentials file on an enrolled host, as
+any breadcrumb's file is planted (create-only, through the host writer).
+The plant names the cloud token (`cloudTokenId`), which must be active
+(`400 cloud_token_invalid`) and armed (`409 cloud_not_armed`). The
+profile is never `default`, in any letter case, for any caller: an AWS or
+Azure command-line tool or SDK on that host would use it without being
+asked, and a real user's own calls would raise `key_used`. A file named
+`config` directly in a `.aws` directory is refused for every file the
+console writes, since a `credential_process` line there names a command
+the AWS tools run; the first path the console suggests is
+`~/.aws/credentials`, which is refused `exists_not_ours` (nothing written)
+where a file is already there. A `key_used` on a token a breadcrumb
+holds is linked to that breadcrumb (`match: key`, `proof: cloud_key`),
+in whatever state it is, and the alert names the planting host.
+
+**One key, one place.** A breadcrumb holds its cloud token from the
+plant on, and while it does, another plant on the token is refused
+`409 cloud_token_in_use` and re-arming it `409 key_in_use`. A breadcrumb
+whose file was written, or was delivered to the agent and never answered,
+holds its token for good, whatever state it ends in. One that reached a
+final state with its file never written (the agent refused it before
+writing, or it ended before it was sent) releases its token for a new
+plant on any agent: it is never linked to a use, and its reveal answers
+`404`. While a breadcrumb
+that is not retired, orphaned or abandoned carries a cloud token, the
+token's hard delete, alone or in bulk, is refused `409 cloud_token_planted`
+(deleting it would leave the key planted with nothing watching it); a
+soft revoke is allowed. A hard delete removes the decoy's row, and both
+secrets with it, in the same transaction.
+
+**Not deployed, served once armed.** Deploying a cloud token to an agent
+is refused `409 cloud_token_not_deployable`: a deployment's file is
+stored in clear, and a breadcrumb keeps the key sealed. A cloud token
+named as a decoy file on a share or in the shell is served as its
+credentials file once armed; until then it is left out as `not_armed`,
+when revoked or paused as `token_inactive`, and when its stored key does
+not open as `no_file`, with one warning per token in the API log.
+
+**Who can obtain a key.** The `cloud_decoys` table is defined, read and
+written only in `apps/api/src/cloud/store.ts`; its readers return no
+secret except three: the module download's (the ingest secret), the
+credentials file's (for the credentials download, the decoy files and the
+breadcrumb plant) and the breadcrumb reveal's (the key's secret). A
+fourth, ingest's comparison, opens the ingest secret and returns only the
+verdict. A test holds each of the four to its callers. Through those
+routes:
+
+- an analyst with `credentials:reveal` reads a cloud key through the
+  breadcrumb reveal, without `tokens:write`;
+- whoever has `agents:write` can obtain an armed key without
+  `credentials:reveal`, by naming the token as a decoy file on a share or
+  planting it on an agent they enrolled, and reading it from there.
+
+Using the key raises `key_used` either way. No MCP tool arms a decoy,
+fetches a module, downloads a credentials file or reveals a key;
+`list_tokens` shows the cloud status only.
 
 ## Agent trust
 
@@ -905,8 +1082,9 @@ agent has not reported a platform the rule knows.
 | Only a token id reaches the API from the gateway | Every candidate the gateway takes from a host name, the first path segment, a DNS name or an SMTP recipient is checked against the shared token id shape (`tokenIdSchema`: the id alphabet, at most 64 characters) before it is forwarded or placed in an API path (`apps/gateway/src/candidates.ts`). `..`, an encoded dot, an upper-case or over-long label is answered as an unknown token is, without a request to the API; of a DNS name with many labels only those with the id shape are forwarded |
 | A server error tells the caller nothing internal | The API answers every `5xx` with `{"error":"internal_error","message":"Internal server error","requestId":"<id>"}` and logs the error with that id; a database or library message never reaches the caller. A thrown value that is not an `Error` (`null`, a string, a plain object naming a status) is such a `500` too. `4xx` answers keep their own words. Three `500` answers are written on purpose and keep their code: `route_unclassified`, `secret_unreadable` and `audit_unavailable` |
 | Every input from an attacker is capped | The gateway cuts each event to `EVENT_CAPS` (`packages/shared/src/incident.ts`): each header value 1 024 characters, 32 headers, an SMTP sender and each recipient 320, a path 2 048, a DNS name 255, a subject 200 (`apps/gateway/src/event-caps.test.ts`). Its HTTP listener parses at most 16 KiB of a request's line plus header names and values (`MAX_HEADER_BYTES`, Node's `maxHeaderSize`, set explicitly) and answers a longer head `431` with no event. Separators and line ends are not counted, so the head on the wire can be several times 16 KiB (about 48 KB of one-character headers is served). The number of headers is not limited: Node refuses a request over a header-count limit outright, so the trigger would be lost; the event keeps the first 32. The API's `reportedEventSchema` refuses (`400`), from any sender, an event whose source address, HTTP path, host, user agent, referrer, language or headers, DNS name, or SMTP sender, recipient or subject exceeds those caps. Every other field, an agent's `detail` included, passes through as posted and is bounded only by the incident route's body limit of 128 KiB (`413` above it). The gateway's artifact caches hold 1 000 entries, oldest out |
+| The gateway reads a request body on two paths only | `/<id>/aws` and `/<id>/azure/<secret>`, a cloud decoy's provider posting an event (`apps/gateway/src/cloud-body.ts`); every other request's body is left unread. A body is held to 64 KiB (`CLOUD_BODY_LIMIT`: a larger `Content-Length` is answered `413` before a byte is read, a chunked body is cut at the cap and answered `413`), 10 seconds to arrive (`408`), and 64 bodies read at once across the process and 4 from one source, an IPv6 address counting by its /64 (`503`, the body unread). It is parsed only once whole, and only a fixed list of fields is taken from it, from own data properties, each cut to its cap (`CLOUD_FIELD_CAPS`; an Azure alert's first 16 conditions and 32 dimensions are looked at). A body refused or not JSON is still forwarded as an event that says so (`too_large`, `incomplete`, `not_json`). The presented secret (the `x-api-key` header, or the Azure path's last segment, at most 256 characters) is forwarded only in `detail.cloud_secret`, and the path is cut to `/<id>/<provider>`. A throw in this handler answers `400` and makes no event. `apps/gateway/src/cloud-body.test.ts`, with a seeded run of 12 000 random and mutated bodies against the schema |
 | A gateway compromise is not a console compromise | `F0_INTERNAL_SECRET` is admitted only on `POST /api/v1/incidents` and the gateway-only routes (`401` elsewhere). The gateway-only routes (`/api/v1/tokens/:id/internal-config`, `internal-page`, `internal-image` and `/api/v1/internal/gateway-status`) refuse console keys and the admin token (`403`); `POST /api/v1/incidents` also admits a console principal with `tokens:write` |
-| Rate limits | Per client address, per route group, a minute: see [Rate limits](#rate-limits) below. Reveal 30 a minute per principal; incident reports 600 a minute per agent (the gateway is exempt). Every limit per address counts a request before its credential is checked, so a refused request counts too. `429` with `Retry-After` |
+| Rate limits | Per client address, per route group, a minute: see [Rate limits](#rate-limits) below. Reveal 30 a minute per principal, the cloud decoys' module and credentials downloads counted with them; incident reports 600 a minute per agent (the gateway is exempt). Every limit per address counts a request before its credential is checked, so a refused request counts too. `429` with `Retry-After` |
 | Security headers | The API sets `x-content-type-options: nosniff`, `x-frame-options: DENY`, `referrer-policy: no-referrer` and `cache-control: no-store` on every response. The installer's Caddyfile sets, for the console, a content security policy (`default-src 'none'`; scripts, images, fonts and connections from the console's own origin; styles from its own origin and inline; `frame-ancestors 'none'`, `base-uri 'self'`, `form-action 'self'`), `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, a `Permissions-Policy` that turns off camera, microphone, geolocation, payment, USB and motion sensors, and, on the public HTTPS console only, `Strict-Transport-Security` for one year |
 | Clean shutdown | On `SIGTERM` or `SIGINT` the API stops accepting requests, lets those in flight finish for up to 10 seconds, stops the delivery worker, checkpoints and closes the database and exits 0; after 10 seconds it exits regardless. The gateway flushes its queue for up to 5 seconds and closes its listeners |
 | Proxy headers are believed only from the proxy | `X-Forwarded-For`, `-Proto` and `-Host` are read only when the TCP peer is in `F0_TRUSTED_PROXIES`; the compose file sets it to Caddy's fixed address alone |
@@ -956,7 +1134,8 @@ in a minute across all routes is therefore the sum of the budgets, not
 
 Not in that sum: incident reports an agent sends with its key are counted
 per agent (600 a minute each), the gateway's are not counted, and reveals
-are limited to 30 a minute per principal on top of the address's budget.
+(with the cloud decoys' two downloads) are limited to 30 a minute per
+principal on top of the address's budget.
 
 The heartbeat's 300 a minute is per source address, so every agent behind
 one address (a NAT, or a proxy without `F0_TRUSTED_PROXIES`) shares it: at
@@ -971,7 +1150,9 @@ minutes.
 ## Outbound requests
 
 The API sends requests to addresses an operator chose: alert channels and
-website clones.
+website clones. It sends none to a cloud provider: a cloud decoy's key is
+checked by its shape alone, and the cloud posts its events to the gateway
+([Cloud decoys](#cloud-decoys)).
 
 - **Alert channels.** Webhook, Elasticsearch and Loki senders do not follow
   redirects (a `3xx` is a failed delivery), give up after 10 seconds, and
@@ -1114,9 +1295,9 @@ nobody assumes it is.
 - **SMB1-only clients are captured and refused.** There is no share over
   SMB1; a client that offers SMB2 as well is answered in SMB2.
 - **A token's file on a share or in the shell reports its own opening only
-  from a machine that can reach the gateway** (or, for a cloud token, once
-  the cloud wiring is done). The read itself is reported by the sensor
-  either way.
+  from a machine that can reach the gateway.** A cloud token's file
+  reports nothing when it is opened: only its key's use, as its cloud
+  reports it. The read itself is reported by the sensor either way.
 - **The SSH shell is recognisable to someone who tries more than the
   common commands.** It answers bash's builtins and a set of common tools
   ([`docs/AGENT-GUIDE.md`](AGENT-GUIDE.md#the-ssh-sensor)); `lscpu`, `top`,
@@ -1350,6 +1531,46 @@ nobody assumes it is.
   rename, is not safe for two agents sharing one state directory, and a
   key made again after the store could not be used changes what clients
   see with only a log line.
+- **A cloud decoy sees only what its cloud reports.** The AWS module
+  reports management calls CloudTrail records in the module's region, and
+  IAM and global STS calls, which it records in `us-east-1`; not calls in
+  any other region, not data events (S3 object reads and writes, for
+  example), and nothing of a key that is only tested offline (a scanner
+  that checks its shape). Whether CloudTrail's record of a call AWS denied
+  reaches EventBridge, AWS's documentation does not say. The Azure module
+  reports sign-ins of the decoy application only, minutes after Entra ID
+  logs them, and a new diagnostic setting can take up to three days to
+  send its first logs.
+- **A cloud report can arrive late, or not at all.** The AWS module posts
+  at most 5 events a second; EventBridge keeps the rest and retries them,
+  with no dead-letter queue, and drops an event it could not deliver
+  within 24 hours. The Azure alert posts each sign-in twice by design (the
+  console records one incident), can miss rows when a run is delayed by
+  more than five minutes, and posts at most 6,000 sign-ins a run.
+- **A cloud decoy's ingest secret is readable outside the console.** The
+  module's Terraform state holds it with the key's secret, and on Azure
+  the action group's webhook address holds it, readable by anyone with
+  Reader on the module's resource group or above. Whoever holds it can
+  post events the console records as `key_used`, stating any address and
+  any time within the window ingest trusts; can spend the token's 10 forced alerts of an hour, so that a real
+  use is reported in a `critical` digest up to an hour later (its incident
+  is recorded `critical` at once); and can pre-empt a real event's record
+  by posting first a forged one with the same CloudTrail `eventID` or
+  sign-in fields. An ingest secret cannot be rotated: delete the token,
+  `terraform destroy` its module, and make a new one.
+- **Deleting a cloud token removes nothing in the cloud.** Run
+  `terraform destroy` with its module: the AWS access key has no end
+  date, and the Azure client secret is valid until 2099.
+- **The gateway's cloud body slots can be filled.** 16 sources holding 4
+  stalled bodies each take all 64, for up to 10 seconds at a time; the
+  cloud's posts are then answered `503` and depend on its own retries. A
+  gateway origin with a path prefix is not supported: a module needs a
+  bare `https` origin.
+- **A cloud token's hold can be released wrongly in two ways.** An agent
+  that reports a refusal it did not make releases the token of its own
+  breadcrumb, whose key it already received; and a report of a changed
+  file that arrives after a breadcrumb was released does not hold the
+  token again.
 - **CI runs the SSH real-client tests but not the `smbclient` or
   `xfreerdp3` ones** (those binaries are not installed there, so the
   recorded fixtures are replayed), and it runs no e2e suite.
@@ -1377,6 +1598,17 @@ that account); an agent not running as root; cloud-synced folders on
 Windows (OneDrive's); a full disk; NTLMv1 with extended session security
 from a real client; `net.exe` given a quoted password that starts with
 `-` or `?`; `mstsc` opening a planted `.rdp` file (FreeRDP did).
+For cloud decoys, nothing was applied to a live AWS account or Azure
+tenant. `terraform validate` passed on both modules at their lowest
+provider versions and the newest at the time (Terraform 1.17.3; aws
+6.75.0, azuread 3.10.0, azurerm 5.16.0); it checks no query and nothing
+the provider checks at apply. The provider events the tests post are
+written from the providers' documentation
+(`packages/shared/test-vectors/cloud-events`), not captured. Not
+exercised: whether Azure Resource Manager accepts the alert's query (the
+riskiest unknown); whether a call AWS denied reaches EventBridge; how a
+sign-in record that arrives late is dated and found; AWS GovCloud and
+China (not supported).
 
 ## How to verify
 
@@ -1431,6 +1663,14 @@ after the table names what has none. Run the API tests with
 | A breadcrumb's password is revealed only to `credentials:reveal`, and the audit row does not hold it | `apps/api/src/breadcrumbs.test.ts`: "reveal is for credentials:reveal and audited without the value" |
 | Only the breadcrumb store reaches a password, its HMAC or its key id | `apps/api/src/breadcrumbs/store.test.ts`: "the password, its HMAC and its key id are reachable only through the store" |
 | On a running stack with two agents: a breadcrumb's credential used with real `ssh`, `smbclient` and `xfreerdp3` is linked to it (critical on a password proof, `likely` by user name), deployments are create-only, retire removes only an unchanged file, a file already at the path is left as it is, and a viewer can list but not reveal | `node scripts/e2e/breadcrumbs.mjs` (self-contained; 11 checks; needs `ssh`, `smbclient` and `xfreerdp3`, and runs in a private network namespace, see `AGENTS.md`) |
+| A cloud key's use, posted by the gateway with the token's ingest secret, is a critical `key_used`; anything else on the path is a low probe, whoever else knows the secret | `apps/api/src/cloud-ingest.test.ts`: "the right secret: critical key_used, source the event's address, time the event's", "a wrong secret of the right length is a probe", "a console key that knows the secret gets a probe", "an agent bound to the token that sends the secret is never key_used and never critical" |
+| The presented cloud secret is stored nowhere | `cloud-ingest.test.ts`: "drops detail.cloud_secret and the x-api-key header in any case, lists neither, vaults neither", "the presented secret is nowhere after ingest" |
+| A cloud decoy's secrets are sealed and reachable only through its store, by the callers named | `apps/api/src/cloud/store.test.ts`: "the ingest secret and key secret are sealed with a master key and open again", "no other API source names cloud_decoys", "cloudModuleInput, cloudCredentialsFile, cloudKeySecretForReveal and cloudSecretVerdict are called only from the files named" |
+| A cloud decoy's downloads need `credentials:reveal` and `tokens:write` and are audited before they are sent | `apps/api/src/cloud-routes.test.ts`: "the two downloads need credentials:reveal as well as tokens:write; arming needs tokens:write", "a download whose audit row cannot be written sends nothing" |
+| The gateway's cloud body bounds hold, and the secret reaches no path or header | `apps/gateway/src/cloud-body.test.ts`: "a 65 KiB body is refused 413 and the event says too_large", "a body that stalls is answered 408 after the deadline", "the 65th body in flight is answered 503 at once", "one source cannot hold every slot: its fifth body is answered 503 and another source is read meanwhile", "the secret header and the path segment never reach the event", "random bodies never throw and always give a schema-valid event" |
+| A used cloud key names the breadcrumb that planted it; a burst of uses pages at most 10 times a token an hour | `apps/api/src/cloud-attribution.test.ts`: "a used key planted by a breadcrumb: critical, names the breadcrumb and host A; the alert says so", "at most 10 key_used a token an hour are forced: 300 uses from 300 addresses give 10 alerts, the rest a digest" |
+| A cloud key is planted in one place, never as `default`, never in `.aws/config`, and its token is not deleted while planted | `apps/api/src/cloud-breadcrumbs.test.ts`: "a second breadcrumb on one cloud token is refused, even after the first is retired", "a plant refused before any write frees its token once it ends: planted again on another agent, the token's from then", "a profile named default, in any letter case, is refused for either kind, saying why; a drawn one is never default", "the AWS config file is never planted (the host path rule); every file written is a credentials section [<name>]", "a bulk delete naming a token a live breadcrumb carries deletes nothing; a soft revoke is allowed" |
+| A cloud token is never deployed, and is served as a decoy file only once armed | `apps/api/src/sensor-config.test.ts`: "a cloud token is never deployed", "an unarmed one is left out as not_armed" |
 | The honeypots' bounds hold | `agent/internal/sensors/shell_round5_test.go`: `TestShellSessionEndsAtItsReportCap`, `TestShellPasswordFieldIsBounded`, `TestSSHSessionsAreCappedPerSensor`, `TestReportTextIsNeverLonger`; `shell_test.go`: `TestShellOutputIsCappedAt256KiB`; `shell_round3_test.go`: `TestShellWorkBudgetEndsTheSession`; `shell_round2_test.go`: `TestShellPausesStayWithinTheBudget`; `ssh_refuse_test.go`: `TestSSHSessionsAreCappedPerConnection`, `TestSSHRefusalReportsAreCappedPerConnection`; `smb2_session_test.go`: `TestSMB2CredentialReportsAreCappedPerConnection`; `smb2_tree_test.go`: `TestSMB2CompoundReadsShareOneReadsWorth`, `TestSMB2CompoundReadsHeapIsBounded`; `decoyfs_test.go`: `TestParseDecoyFilesStopsAtSixteen` |
 | A password piped to the shell's `sudo -S` goes to the vault and is masked in the command that delivered it | `agent/internal/sensors/shell_round2_test.go`: `TestShellCapturedPasswordsAreMaskedOnTheirLine`, `TestShellMaskingKeepsTheEvidence`; `shell_round5_test.go`: `TestShellMaskedValuesTravelInThePasswordField`; `shell_test.go`: `TestSSHSudoSPasswordIsNeitherACommandNorLogged` |
 | Every command the shell acts on is reported: 37 ways of hiding a `wget` (aliases, `sudo bash -c`, substitutions, variables, here-documents piped to a shell, `nohup`/`time`/`timeout`, bytes that are not UTF-8, an address hidden in a masked password, a host past the 256-byte cut of its target, a value masked that its report does not carry) each either put its address in some event or are not acted on (the 3 that reach the 64-report cap and the 2 ninth targets); a file read past the cap is not shown | `agent/internal/sensors/shell_round5_test.go`: `TestShellRoutesHideNoAddress`, `TestShellNetworkCommandsCarryTheirTargets`, `TestShellFileReadPastTheCapShowsNothing`; `shell_round4_test.go`: `TestShellCutLinesReportWhatTheyRun` |
@@ -1459,4 +1699,6 @@ after the table names what has none. Run the API tests with
   `:443` and `:8080` is checked only by validating the generated Caddy
   configuration), and the installer on a real host;
 - the upgrade itself: the background conversion and the compaction on a
-  large existing database.
+  large existing database;
+- a cloud decoy's module applied in a live AWS account or Azure tenant,
+  and an event a cloud sent ([Known limits](#known-limits)).
