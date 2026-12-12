@@ -75,7 +75,13 @@ focuses the search box).
   sensor editor (*save & deploy* lands on the next heartbeat), the
   breadcrumbs planted on the host ([Breadcrumbs](#breadcrumbs)), token
   deployments, retire, and a warning at the top while the agent cannot
-  write files (its host writes are not `ok`).
+  write files (its host writes are not `ok`) or has reported no host-write
+  record: "This agent has not reported a host-write record: it is of an
+  earlier release, or has not sent a heartbeat since it was enrolled.
+  Nothing new is written on it until it does." After enrolling an agent,
+  wait for its first heartbeat before deploying or planting on it (a
+  deployment, a new `planted_credential` sensor or a breadcrumb is refused
+  with `agent_too_old` until then).
   In the sensor editor an `smb` sensor takes a share name, and an `smb`
   or `ssh` sensor up to 16 decoy files (on the share, or in the SSH
   shell's home directory): each a name and either inline text or a
@@ -107,15 +113,18 @@ focuses the search box).
   several) counts the agent's breadcrumbs not yet retired: their files
   stay on the host, and once the agent is retired no agent can remove
   them, so retire them first and wait until they show `retired` (one
-  still `retiring` when the agent is retired becomes `orphaned`).
+  still `retiring` when the agent is retired becomes `orphaned`). Once
+  it is retired, the console says how many it left: "agent retired; <n>
+  breadcrumb file(s) left on its host: see Breadcrumbs".
   Uninstalling the agent on the host removes neither those files nor its
   state directory (`docs/AGENT-GUIDE.md`, "Retirement"). Release binaries and Ed25519 signing keys
   live here too.
 - **Breadcrumbs** – every agent's breadcrumbs, newest first, with the
   host each was planted on, filtered by state; **files left on hosts**
   shows the orphaned and abandoned ones, whose files stay on their hosts
-  for you to remove there. Retire, abandon and reveal are offered on rows
-  whose agent still exists, as in the agent's drawer. When more match than
+  for you to remove there. Reveal is offered on every row, orphaned ones
+  included; retire and abandon only on rows whose agent still exists, as
+  in the agent's drawer. When more match than
   the list holds, it says "the newest N of T". See
   [Breadcrumbs](#breadcrumbs).
 - **Alert Channels** – webhook / email / syslog / Elasticsearch / Loki.
@@ -273,10 +282,11 @@ Deployment tips:
   deployment at a path that already holds another file is refused and
   that file is left as it is. Files are written `0600`, and a missing
   directory is made only inside a home directory. The deployment form
-  starts with no directory; type one. An agent of an earlier release is
+  starts with no directory; type one. An agent with no host-write record
+  (an earlier release, or one not heard from since it was enrolled) is
   refused deployments and new or changed planted files (`agent_too_old`)
-  until it is upgraded: that release could overwrite files or make
-  directories anywhere. See `docs/AGENT-GUIDE.md`, "Files
+  until a heartbeat carries one: an earlier release could overwrite files
+  or make directories anywhere. See `docs/AGENT-GUIDE.md`, "Files
   the agent writes", for each refusal and what to do about it.
 
 ### Breadcrumbs
@@ -323,11 +333,15 @@ gets the file, and fill in **Breadcrumbs**:
 The API generates the password; nobody types it. **plant breadcrumb**
 stores it as pending, and the agent writes the file on its next
 heartbeat. A refusal is shown next to the field it concerns. Planting
-needs an agent of this release (an older one is refused as too old: upgrade
-it), and is refused while the agent's re-enrollment window is open.
+needs an agent that has reported a host-write record (one of an earlier
+release, or one not heard from since it was enrolled, is refused as
+`agent_too_old`: upgrade it, or wait for its first heartbeat), and is
+refused while the agent's re-enrollment window is open.
 
 **The list** shows each breadcrumb's kind, path, target, state and when
-its file was last read. A read of the file is an incident on the
+it was last touched (the newest incident on its token: a read, a change
+or a deletion). In the drawer, the breadcrumbs not yet retired come
+first; when an agent has more than the list holds, it says how many. A read of the file is an incident on the
 breadcrumb's own reference token, a `honeypot` token named
 `<host> · breadcrumb <kind>`; while that token is paused or revoked, reads
 are not recorded, and the list says so.
@@ -341,7 +355,7 @@ are not recorded, and the list says so.
 | retired | The agent confirmed the file removed, or nothing was there |
 | removal refused | The agent left the file in place (it changed, or it is not the agent's); the error says why |
 | orphaned | The planting agent was deleted: the file stays on its host and no agent can remove it |
-| abandoned | An operator gave up a refused removal: the file stays on the host |
+| abandoned | An operator gave up a removal that was refused (the file was left on the host) or never confirmed (it may still be there) |
 
 **Reveal** (analyst or admin) shows the password in a dialog, and it is
 gone when the dialog closes. A copied password stays on the clipboard:
@@ -353,7 +367,12 @@ to 30 a minute together with the incident reveal.
 breadcrumb shows "removal requested" until the agent confirms. The agent
 removes the file only if it created it and it is unchanged. When it
 refuses, **abandon** gives up: the file stays on the host, and the path
-and user name are free for another breadcrumb. Retired, orphaned and
+and user name are free for another breadcrumb. A removal requested and
+never confirmed can be abandoned too, and its confirmation says when to:
+"Do this only when the host is gone or its agent will never answer: an
+agent that is merely slow removes the file on its next heartbeat, and its
+answer is ignored once this is abandoned." The file may then still be on
+the host: remove it there by hand if it is. Retired, orphaned and
 abandoned breadcrumbs keep attributing: a credential used later still
 names them.
 
@@ -391,6 +410,45 @@ link is the `breadcrumb` object of the API's incident
 (`GET /api/v1/incidents` and `/incidents/:id`) and of
 `get_incident_detail`, and is in every alert
 ([`docs/ALERTING.md`](ALERTING.md#alert-payload)).
+
+#### After a critical incident
+
+**What it proves.** A *confirmed* link means a honeypot received the
+breadcrumb's password, typed over SSH or as an NTLM response it computes.
+The API generated that password for this breadcrumb alone; outside the
+console (and whoever revealed it), it exists only in the file on the
+planting host. So someone, or something, read that file on that host and
+used what was in it: treat the planting host, and the account the file
+sat in (its home directory, its owner), as compromised. The honeypot
+took the login and ran nothing: the SSH honeypot accepts any password
+into an emulated shell, whose commands are in the incidents it reports;
+the SMB honeypot refuses the logon or, with a share, serves its read-only
+decoy files; the RDP honeypot ends the logon. None of them gives access to
+anything real.
+
+**What to do.**
+
+- Start incident response on the planting host (the incident names it:
+  `planted on <host> (<agent id>)`). The incident's source address is
+  where the attempt reached the honeypot from, which may be another host
+  than the planting one.
+- Keep the breadcrumb while you investigate: retiring it removes the file
+  from the host, and with it the file's access times. Its other incidents
+  (a read, a change, a deletion) are on its own token.
+- Reveal the password only if you need it (to search logs for it, say):
+  every reveal is in the audit log.
+- Afterwards, retire it and plant a new one with a new user name.
+
+**A *likely* link** means only that the breadcrumb's user name was tried
+on the honeypot it names; nothing proves the password came from the file.
+It is a lead for the investigation, not proof. What the password check
+found says how far to take it: `the password did not match the planted
+one` (someone tried that name with another password), `no password was
+captured to check` (the honeypot captured no password: `http_login`, or
+an `.rdp` breadcrumb, which carries none), or `the password could not be
+checked against the planted one (treat as possibly the planted
+credential)`: handle that one as a confirmed link until you know
+otherwise.
 
 ## 5. Alerting
 

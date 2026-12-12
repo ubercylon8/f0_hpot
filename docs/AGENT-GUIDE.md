@@ -189,7 +189,7 @@ crashing the sensor.
 | `http_login` | `agent/internal/sensors/httplogin.go` | `port` (default `8081`), `app_name` (default `Router Admin`), `alert_on_get` (bool, default `false`) | Serves a fake login form; a `POST /login` always reports the attempt and returns 503. With `alert_on_get: true`, a plain page view alerts too — off by default so a scanner's GET doesn't also fire. |
 | `smb` | `agent/internal/sensors/smb.go`, `smb1.go`, `smb2*.go` | `port` (default `445`); `share`: a share name, 1 to 32 letters, digits, `_` or `-`, the first a letter or digit (default: none); `files`: the [decoy files](#decoy-files-files) on the share; the [persona](#server-personas-smb-and-rdp) keys | Captures the NTLM exchange of every logon. Without a `share` it then refuses the logon; with one it admits the client as a guest to a read-only share. See [The `smb` sensor](#the-smb-sensor). |
 | `rdp` | `agent/internal/sensors/rdp.go`, `rdp_cert.go`, `rdp_credssp.go` | `port` (default `3389`); the [persona](#server-personas-smb-and-rdp) keys | Reports each X.224 Connection Request, with the user name of its `mstshash` cookie, and captures the NTLM exchange of a client that uses CredSSP (NLA). No session is emulated after authentication. See [The `rdp` sensor](#the-rdp-sensor). |
-| `planted_credential` | `agent/internal/sensors/planted.go` | `path` (**required**), `label` (default: `path`), `content` (default: a canned bait file), `interval_seconds` (default `5`), `breadcrumb_id` (set by the console for a [breadcrumb](#breadcrumbs)'s file, never typed) | Plants the bait file through the [host writer](#files-the-agent-writes): created `0600` only where nothing is (a missing parent directory only inside a home), or used as it is when a file already there holds exactly `content`. Any other file at the path is refused (`exists_not_ours`) and left as it is; the refusal is the sensor's error and nothing is watched. Then polls the file's access/modification signature: a read reports `bait_file_touched` (`access: bait_file_read`), high. A file that is no longer the one planted (other bytes, a second link, a link or another kind of file in its place) is reported once as `bait_file_touched` with `access: bait_file_modified` and the writer's refusal (`changed_since_written`, `not_regular`, `exists_not_ours`) in `refusal`; the file is never written over, and the sensor shows failed until the file is as planted again. A deletion reports `bait_file_deleted` once and the sensor stops; saving the sensor set plants it again. Subject to limitation 1 above. |
+| `planted_credential` | `agent/internal/sensors/planted.go` | `path` (**required**), `label` (default: `path`), `content` (default: a canned bait file), `interval_seconds` (default `5`), `breadcrumb_id` (set by the console for a [breadcrumb](#breadcrumbs)'s file, never typed) | Plants the bait file through the [host writer](#files-the-agent-writes): created `0600` only where nothing is (a missing parent directory only inside a home), or used as it is when a file already there holds exactly `content`. Any other file at the path is refused (`exists_not_ours`) and left as it is; the refusal is the sensor's error and nothing is watched. Then polls the file's signature (its access, modification and change times and its size; the change time is the one only the system sets): a read, where the access time alone moved, reports `bait_file_touched` (`access: bait_file_read`), high; any other change, a rewrite of the same size with its times put back or a change of mode included, is a modification, checked through the writer. A file that is no longer the one planted (other bytes, a second link, a link or another kind of file in its place) is reported once as `bait_file_touched` with `access: bait_file_modified` and the writer's refusal (`changed_since_written`, `not_regular`, `exists_not_ours`) in `refusal`; the file is never written over, and the sensor shows failed until the file is as planted again. A deletion reports `bait_file_deleted` once, the sensor stops and shows failed (`<path> was deleted; the sensor stopped: save the sensors to plant it again`), and a breadcrumb's file is then shown `refused`; the agent does not plant it again by itself. Saving the sensors, or any sensor change (which restarts them all), plants it again and logs `<path> had been deleted; planted again`. A file deleted while the agent was stopped is planted again at its start the same way, with that log line and no incident; one changed while it was stopped makes the sensor fail with the writer's refusal, and no incident. Subject to limitation 1 above. |
 | `file_watch` | `agent/internal/sensors/filewatch.go` | `path` (**required**), `label` (default: `path`), `interval_seconds` (default `5`), `watch_atime` (bool, default `true`) | Watches an *existing* file you did not create (`/etc/shadow`, a browser cookie store, a KeePass database) for any change to its modification time, and — unless `watch_atime` is set to `false` — its access time. Same read-detection caveat as `planted_credential`. |
 
 The console checks `banner`, `share` and `files` when a sensor set is
@@ -475,7 +475,11 @@ sensor reads the client's next PDU and closes; nothing is captured. With
 CredSSP the sensor runs the NTLM exchange in the client's own wrapping,
 SPNEGO or bare, and asks a client that leads with another mechanism for
 NTLM. It reports the response as `credssp_credentials` with a hashcat line
-(to the credential vault), answers a logon failure to a client of CredSSP
+(to the credential vault) once it has sent its own challenge on that
+connection; an AUTHENTICATE that answers no challenge of the sensor's is
+reported with its names and no hashcat line, as the SMB sensor does. User
+and domain names outside the Basic Multilingual Plane are kept as sent,
+so a breadcrumb's right password still verifies. It answers a logon failure to a client of CredSSP
 version 3 or later, and closes. The exchange has at most three rounds and
 15 seconds.
 
@@ -678,13 +682,22 @@ the console sends is run. What the writer guarantees, and what it does
 not, is in
 [`docs/SECURITY-OVERVIEW.md`](SECURITY-OVERVIEW.md#what-the-console-can-make-an-agent-write).
 
-**An agent of an earlier release** has no host writer, and its heartbeat
-carries no `host_writes`. The console sends it no new deployment
-(`409 agent_too_old`; one queued before the console was upgraded fails at
-its next heartbeat, unsent) and refuses adding, changing or enabling a
-`planted_credential` sensor on it (`409 agent_too_old`). A planted file it
-already had keeps running as that release runs it until you upgrade the
-agent; its first heartbeat after the upgrade lifts the refusals.
+**An agent with no host-write record.** Every heartbeat of this release
+carries `host_writes`. Until the console has one from an agent, it writes
+nothing new on it: a deployment, adding, changing or enabling a
+`planted_credential` sensor, and planting a breadcrumb are refused with
+`409 agent_too_old`. That is an agent of an earlier release, which has no
+host writer, and also an agent just enrolled or re-enrolled that has not
+sent a heartbeat yet (a re-enrollment forgets the previous record): enroll
+the agent, wait for its first heartbeat (the drawer then drops the notice
+"This agent has not reported a host-write record: …"), then deploy or
+plant. At a heartbeat that carries no record, the agent is of an earlier
+release: a deployment queued for it before the console was upgraded fails
+then, unsent, and a breadcrumb not yet on the host (`pending` or
+`refused`) is refused with `agent_too_old`; a `planted` one stays
+planted. A planted file such an agent already had keeps running as that
+release runs it until you upgrade the agent; its first heartbeat after the
+upgrade lifts the refusals and delivers the breadcrumbs again.
 
 **Mode and owner.** A file is created `0600`. When the agent runs as root
 (the shipped systemd unit), the file is given the owner and group of the
@@ -715,8 +728,22 @@ the [key store](#keys-in-the-state-directory)) before it creates the
 file: its path, the SHA-256 of its bytes, when, why (`deployment:<id>`,
 `sensor:planted_credential` or `breadcrumb:<id>`), and whether the agent
 created it (`created`) or found it (`present`). It holds at most 256
-entries. The entry of a file that is gone is dropped at the agent's start,
-and when the manifest is full. Each heartbeat reports the writer's state,
+entries, in at most 1.5 MiB; a write that would take it over either is
+refused (`manifest_full`). The entry of a file that is gone is dropped at
+the agent's start, and when the manifest is full.
+
+**Entries set aside.** When a recorded file's path is now refused as
+`denied` (the deny lists grew in an upgrade, or the agent's `PATH` or own
+directories differ from an earlier run), its entry is set aside: kept and
+counted toward the 256, logged at each start with its path, and never
+read, changed or removed. The heartbeat's `ok` state then carries the note
+`<n> recorded file(s) in places now refused are set aside: …`. A sensor or
+breadcrumb on such a file fails `denied` (`… is now a refused location
+(…); the file this agent wrote there is left where it is and is no longer
+read, changed or removed`). The agent never drops such an entry, since
+the file may still be there and the entry is its only trace: its slot
+stays taken until the file and its entry are dealt with by hand on the
+host. Each heartbeat reports the writer's state,
 shown on the Agents page:
 
 | State | Meaning |
@@ -757,10 +784,10 @@ sensor's error, or the breadcrumb's state error:
 | `exists_not_ours` | A file the agent did not create is at the path, with other bytes; or a `present` file was to be replaced or removed | Delete the file on the host, or choose another path |
 | `changed_since_written` | A file the agent wrote has changed since | Nothing is written over it. Delete it on the host to have it written again |
 | `not_regular` | A file the agent wrote is no longer a regular file with one link | It is left as it is; look at it on the host |
-| `in_use` | Another program has the file open or locked, or access is denied (a read-only file) | Ask again once it is free |
+| `in_use` | Another program has the file open or locked, or access to it is denied | It is left as it is; ask again once it is free |
 | `parent_outside_home` | A missing directory is outside every home | Make the directory on the host, or choose a path in a home |
-| `denied` | The path is under a deny list, resolves into one on the host, passes through a link or junction the agent does not follow, or is in the agent's own or the system's directories | Choose another path |
-| `manifest_full` | 256 files are recorded | Retire breadcrumbs, or delete files on the host |
+| `denied` | The path is under a deny list, resolves into one on the host, passes through a link or junction the agent does not follow, is in the agent's own or the system's directories, or is in a directory on the agent's `PATH` (checked on the host only: the console cannot know it); or the file is a recorded one set aside | Choose another path |
+| `manifest_full` | 256 files are recorded, or the manifest would exceed 1.5 MiB | Retire breadcrumbs, or delete files on the host |
 | `manifest_unreadable` | The manifest cannot be read | See above |
 | `unavailable` | The agent has no usable state directory | Fix the state directory and restart the agent |
 | `empty`, `too_long`, `unc`, `bad_character`, `not_absolute`, `bad_segment`, `stream`, `trailing_dot_or_space`, `device_name`, `short_name` | The path itself is refused by the rule; the console refuses these before the agent sees them (`400 path_refused`) | Correct the path |
@@ -779,8 +806,12 @@ removes the file only when it created it, it is unchanged, and no enabled
 `planted_credential` or `file_watch` sensor uses it, and reports the
 outcome on its next heartbeat: `removed`, `missing` (the file is gone),
 `changed` (left as it is), `not_ours` (a file it did not create, or a
-`present` one: left in place) or `refused` (a sensor still uses it, or the
-writer could not decide; the error says why).
+`present` one: left in place) or `refused` (a sensor still uses it, the
+writer could not decide, or the path is refused; the error says why). The
+path rule runs first: a path refused for its form (relative, `.` or `..`,
+a bad character, on Windows a network share or a device path) is answered
+`refused` and never looked up on the host, and a path under a denied place
+is refused `denied` before anything is looked at.
 
 ### Breadcrumbs
 
@@ -788,8 +819,9 @@ A breadcrumb arrives as a `planted_credential` sensor beside the ones you
 configure, with its `content` rendered by the console, its `breadcrumb_id`,
 and its own reference token, and is planted and watched like any other.
 Breadcrumbs count toward the 64 sensors an agent runs. Planting one needs
-an agent of this release that reports its host writes as `ok`: an older
-agent is refused (`agent_too_old`), and one whose writer is not `ok` too
+an agent that has reported its host writes as `ok`: one with no record
+yet (an earlier release, or not heard from since it was enrolled) is
+refused (`agent_too_old`), and one whose writer is not `ok` too
 (`host_writes_unavailable`). Its file is never written over; a change to
 it is reported and leaves the breadcrumb `refused` with the reason.
 Retiring it removes the file only if it is unchanged; see
@@ -1162,8 +1194,9 @@ never a substitute for `--uninstall` run on the host itself.
 
 Retiring an agent removes none of the files it wrote. Its breadcrumbs
 become `orphaned`: their files stay on the host, no agent can remove them,
-and the console says how many, in the confirmation before and in the
-answer after; the Breadcrumbs page ("files left on hosts") and
+and the console says how many, in the confirmation before and, after
+the agent is retired, in its message (`agent retired; <n> breadcrumb
+file(s) left on its host: see Breadcrumbs`); the Breadcrumbs page ("files left on hosts") and
 `GET /api/v1/breadcrumbs?state=orphaned,abandoned` list their paths.
 Retire the breadcrumbs first and wait until they show `retired` (the
 agent removes each file at its next heartbeat; one still `retiring` when

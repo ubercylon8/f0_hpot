@@ -524,7 +524,8 @@ by what the client claims:
    `sudo`): one HMAC and one indexed lookup, against breadcrumbs in any
    state.
 2. An NTLM response (SMB, RDP): the breadcrumbs planted with the user name
-   the client sent, the target's first, at most 16; each one's password
+   the client sent, at most 16: those planted for this honeypot first,
+   then those not in a final state, then the newest; each one's password
    is opened inside the store and the response checked against it. When
    the name could be a breadcrumb's, exactly 16 checks are made, however
    many breadcrumbs have it.
@@ -578,7 +579,10 @@ what is planted on them, as with the hosts themselves.
 removes the file only when it created it and it is unchanged
 ([What the console can make an agent write](#what-the-console-can-make-an-agent-write)).
 A removal the agent refuses leaves the breadcrumb `retire_refused`, which
-an operator may abandon: the file stays on the host. Deleting the planting
+an operator may abandon: the file stays on the host. A `retiring` one may
+be abandoned too, for an agent that will never answer (a host that is
+gone): the file may still be on the host, and a removal result that comes
+later is ignored. Deleting the planting
 agent leaves its breadcrumbs `orphaned`: their files stay on the host, no
 agent can remove them, and they still attribute. Each breadcrumb reports
 reads of its file on a reference token of its own (type `honeypot`),
@@ -650,8 +654,8 @@ read-only, so neither is a stepping stone. Two checks enforce it, over the
 non-test files of `agent/internal/sensors`:
 
 - The Semgrep rules, each tested by a fixture and a canary. The first
-  three also cover the host writer and the deployments
-  (`agent/internal/hostwrite`, `agent/internal/deploy`).
+  three and `sensors-no-dynamic-dll` also cover the host writer and the
+  deployments (`agent/internal/hostwrite`, `agent/internal/deploy`).
   `sensors-no-exec-in-handler` refuses calls to `exec.Command`,
   `exec.CommandContext`, `os.StartProcess`, `syscall.Exec`,
   `syscall.ForkExec`, `syscall.StartProcess`, `syscall.CreateProcess`,
@@ -666,7 +670,12 @@ non-test files of `agent/internal/sensors`:
   datagram socket (`net.ListenPacket`, `net.ListenUDP`) or a datagram sent
   to an address of the caller's choosing (`WriteTo`, `WriteToUDP`,
   `WriteMsgUDP`, on anything). `sensors-no-dot-import` refuses
-  dot-imports. `shell-no-host-access` refuses, in the shell's files, the
+  dot-imports. `sensors-no-dynamic-dll` refuses loading a DLL by name or
+  taking a procedure from one (`NewLazyDLL`, `LoadDLL`, `MustLoadDLL`,
+  `LoadLibrary`, `LoadLibraryEx`, `GetProcAddress` of `windows` or
+  `syscall`, and any `NewProc`, `FindProc` or `MustFindProc`) but for the
+  one in use, kernel32's `ReOpenFile`: a function reached by name would
+  escape every other rule. `shell-no-host-access` refuses, in the shell's files, the
   imports `os`, `path/filepath`, `io/ioutil`, `syscall`,
   `golang.org/x/sys`, `net`, `os/user` and `runtime` (each with its
   sub-packages) and the host's time zone.
@@ -748,9 +757,13 @@ file of a token deployment (`POST /api/v1/agents/:id/deploy`), the
 none), and a breadcrumb's file as the API rendered it. On an agent of
 this release all three go through one writer, `agent/internal/hostwrite`.
 
-An agent of an earlier release has no such writer. The API knows it by
-its heartbeat, which carries no host-write record (`hostWrites` stays
-`null`; no version is read), and sends it nothing new to write:
+An agent of an earlier release has no such writer, and its heartbeat
+carries no host-write record (`hostWrites` stays `null`; no version is
+read). An agent enrolled or re-enrolled that has not sent a heartbeat
+since has none either (a re-enrollment forgets the previous one), and
+the API cannot tell the two apart: either way it sends the agent nothing
+new to write until a heartbeat carries a record. So enroll an agent and
+wait for its first heartbeat before deploying or planting on it.
 
 - a deployment is refused, `409 agent_too_old` after the path rules,
   because that release writes a deployment's file over an existing one,
@@ -764,7 +777,14 @@ its heartbeat, which carries no host-write record (`hostWrites` stays
   write over an existing file); one saved enabled before is still
   delivered and may be saved back unchanged, and a disabled one is saved,
   since that release runs no disabled sensor;
-- a breadcrumb is refused, `409 agent_too_old`.
+- a breadcrumb is refused, `409 agent_too_old`; at a heartbeat that
+  carries no record, a breadcrumb not yet on the host (`pending` or
+  `refused`) is refused with `agent_too_old` and not delivered, and a
+  `planted` one stays planted.
+
+Each `409` names both causes and what that release does with that kind of
+write; a refusal at a heartbeat with no record says the agent is of an
+earlier release.
 
 `file_watch` and the honeypot sensors are not affected. Once the agent is
 upgraded, its next heartbeat carries the record and nothing else is
@@ -797,10 +817,15 @@ The writer:
   its directory. On Windows its owner is the agent's account and it
   inherits the folder's permissions.
 - **Records each file before it creates it**, in a manifest in the key
-  store, `<state dir>/keys/host-writes.json` (`0600`, at most 256 entries).
-  At 256 the writer refuses (`manifest_full`); it never evicts the entry
-  of a file that still exists (entries of files that are gone are dropped
-  at start and when the manifest is full). A
+  store, `<state dir>/keys/host-writes.json` (`0600`, at most 256 entries
+  in at most 1.5 MiB, written without HTML escaping).
+  At 256, or when the manifest would not fit, the writer refuses
+  (`manifest_full`); it never evicts the entry of a file that still exists
+  (entries of files that are gone are dropped at start and when the
+  manifest is full). A recorded file whose place the rule now refuses as
+  `denied` is set aside: kept and counted, logged at each start, never
+  read, changed or removed, and a sensor or breadcrumb on it fails
+  `denied`. A
   manifest it cannot read refuses every write and removal
   (`manifest_unreadable`), and each heartbeat reports the writer's state
   (`host_writes`: `ok`, `full`, `unreadable` or `unavailable`). The
@@ -818,7 +843,10 @@ The writer:
 - **Removes only its own unchanged file**: it moves the file aside,
   checks that what moved is the file it hashed, and deletes it; otherwise
   it puts it back. A removal reports `removed`, `missing`, `changed`,
-  `not_ours` or `refused`.
+  `not_ours` or `refused`. The rule runs before anything is looked up: a
+  removal whose path is refused for its form (on Windows a network share
+  among them) is `refused` without a lookup, and one under a denied place
+  is refused `denied` before anything is looked at.
 - **Makes a missing parent directory only inside a home**: on Linux
   `/root`, `/home/<name>` and `/var/home/<name>`; on macOS
   `/Users/<name>` (not `/Users/Shared`) and `/var/root`; on Windows
@@ -832,15 +860,17 @@ The writer:
   it again after resolving the parent directory's links, and holds every
   directory from the volume's root down while it writes, each checked to
   be the plain directory it resolved. It also refuses, at run time, the
-  directory of its own executable, its state and key directories and, on
-  Windows, the system directories its environment names. On Windows a
+  directory of its own executable, its state and key directories, every
+  absolute directory on its own `PATH` (resolved through its links; the
+  console cannot know a host's `PATH`, so this check is the agent's
+  alone), and, on Windows, the system directories its environment names. On Windows a
   junction or a symbolic link on the way is refused, and so is any reparse
   point at the file's own path.
 
 **The deny lists** are written twice, `HOST_PATH_DENY` in
 `packages/shared/src/host-path.ts` and `Deny` in
 `agent/internal/hostwrite/paths.go`, and both are held to the deny lists
-and 427 vectors of `packages/shared/test-vectors/host-paths.json`. A
+and 443 vectors of `packages/shared/test-vectors/host-paths.json`. A
 prefix matches whole components from the root (a final `*` the rest of
 its last component); a sequence matches consecutive components anywhere.
 Both sides are folded on every platform (ASCII case, and a short table of
@@ -848,9 +878,9 @@ Unicode letters that fold to ASCII, such as `ß` and `ſ`):
 
 | Platform | Prefixes | Sequences, anywhere in the path |
 |---|---|---|
-| Linux | `/etc`, `/bin`, `/sbin`, `/usr`, `/boot`, `/lib*`, `/proc`, `/sys`, `/dev`, `/run`, `/var/run`, `/var/spool/cron`, `/var/spool/anacron`, `/var/spool/at`, `/opt/f0-deception` | `.f0-deception`; `bin`; `.ssh/authorized_keys`, `.ssh/authorized_keys2`, `.ssh/config`, `.ssh/rc`, `.ssh/environment`; the start-up files of bash, zsh, csh, tcsh, ksh and fish (`.bashrc`, `.profile`, `.zshrc` and the rest), `.login`, `.logout`, `.pam_environment`, `.forward`; X and desktop sessions (`.xinitrc`, `.xsession`, `.xsessionrc`, `.xprofile`, `.Xclients`, `.config/autostart`, `.config/autostart-scripts`, `.config/plasma-workspace`) and the configurations of i3, sway, Hyprland, awesome, Openbox, bspwm, Qtile, xmonad, river, labwc, niri, Fluxbox and herbstluftwm; `.config/systemd`, `.config/environment.d`, `.local/share/systemd`; `.gitconfig`, `.config/git`; `.local/lib`, `.local/bin` |
+| Linux | `/etc`, `/bin`, `/sbin`, `/usr`, `/boot`, `/lib*`, `/proc`, `/sys`, `/dev`, `/run`, `/var/run`, `/var/spool/cron`, `/var/spool/anacron`, `/var/spool/at`, `/opt/f0-deception`, `/var/lib/polkit-1` | `.f0-deception`; `bin`; `.ssh/authorized_keys`, `.ssh/authorized_keys2`, `.ssh/config`, `.ssh/rc`, `.ssh/environment`; the start-up files of bash, zsh, csh, tcsh, ksh and fish (`.bashrc`, `.profile`, `.zshrc` and the rest), `.login`, `.logout`, `.pam_environment`, `.forward`; X and desktop sessions (`.xinitrc`, `.xsession`, `.xsessionrc`, `.xprofile`, `.Xclients`, `.config/autostart`, `.config/autostart-scripts`, `.config/plasma-workspace`) and the configurations of i3, sway, Hyprland, awesome, Openbox, bspwm, Qtile, xmonad, river, labwc, niri, Fluxbox and herbstluftwm; `.config/systemd`, `.config/environment.d`, `.local/share/systemd`; `.gitconfig`, `.config/git`; `.local/lib`, `.local/bin` |
 | macOS | as Linux, and `/System`, `/Library`, `/private/etc`, `/private/var/run`, `/private/var/at` | as Linux, and `Library/LaunchAgents`, `Library/LaunchDaemons` |
-| Windows (any drive) | `C:\Windows`, `C:\Program Files*`, `C:\ProgramData\f0-deception`, `C:\ProgramData\ssh`, `C:\ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp` | `AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup`, `Start Menu`, `WindowsPowerShell`, `PowerShell`, `.ssh/authorized_keys`, `.ssh/config`, `AppData/Local/Microsoft/WindowsApps`, `.gitconfig`, `.config/git`, `.f0-deception`, `Word/STARTUP`, `Excel/XLSTART`, `Microsoft/Templates`, and the legacy link names `Documents and Settings`, `All Users`, `Default User`, `Application Data`, `Local Settings`, `My Documents` |
+| Windows (any drive) | `C:\Windows`, `C:\Program Files*`, `C:\ProgramData\f0-deception`, `C:\ProgramData\ssh`, `C:\ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp` | `AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup`, `Start Menu`, `WindowsPowerShell`, `PowerShell`, `.ssh/authorized_keys`, `.ssh/config`, `AppData/Local/Microsoft/WindowsApps`, `.gitconfig`, `.config/git`, `.f0-deception`, `Word/STARTUP`, `Excel/XLSTART`, `Microsoft/Templates`, `bin`, and the legacy link names `Documents and Settings`, `All Users`, `Default User`, `Application Data`, `Local Settings`, `My Documents` |
 
 The exact entries are in the shared file. Before any list, the rule
 refuses a path that is empty, longer than 400 characters, not absolute,
@@ -880,7 +910,7 @@ code computes at run time, the gateway's third-party dependencies, and the
 workspace packages it imports (`packages/shared`, `packages/tokens-core`)
 are not covered and remain a reviewer's obligation.
 
-`.semgrep.yml` holds seven more rules, blocking like the gateway's and
+`.semgrep.yml` holds eight more rules, blocking like the gateway's and
 tested the same way (a fixture and a canary each): `sensors-no-exec-in-handler`
 (no `exec.Command`, `exec.CommandContext`, `os.StartProcess`, or one of
 the process calls of `syscall`, `unix` and `windows` listed under
@@ -888,6 +918,8 @@ the process calls of `syscall`, `unix` and `windows` listed under
 `agent/internal/hostwrite` and `agent/internal/deploy`),
 `sensors-no-outbound-connection` (no dial, name lookup, or dialer,
 resolver, HTTP client or transport there), `sensors-no-dot-import`,
+`sensors-no-dynamic-dll` (no DLL loaded by name, no procedure taken from
+one but `ReOpenFile`, in the same three directories),
 `shell-no-host-access` (the SSH shell's files import no file system,
 system call, network, host user or `runtime` package and read no time
 zone; see [Agent trust](#agent-trust)), `no-string-sql-concat`
@@ -1234,8 +1266,24 @@ nobody assumes it is.
   and Windows logon, and cannot cover every program that reads a file it
   finds (a web server's root, a plugin directory, a language's start-up
   path): text the console writes can still be acted on by software
-  already on the host. Only the fold table is applied, so a compatibility
-  spelling (full-width letters) is another name to the rule.
+  already on the host. The agent's `PATH` is its own environment's, not
+  every user's or service's: a directory on another account's `PATH` is
+  not refused unless a list holds it. Only the fold table is applied, so a
+  compatibility spelling (full-width letters) is another name to the
+  rule.
+- **The console can learn whether a file exists on a host** at a path the
+  rule allows: a removal answers `missing` or `not_ours`, and a write over
+  a file with exactly the bytes asked for answers `already_present`,
+  which confirms its content; up to 64 removals a heartbeat. This is
+  accepted: the console already chooses where an agent writes and which
+  files it watches.
+- **Across an agent restart, a planted file is not watched.** One deleted
+  while the agent was stopped is planted again at its start, with a log
+  line and no incident; one changed while it was stopped makes its sensor
+  fail with the writer's refusal, and no incident.
+- **An entry set aside keeps its slot.** A recorded file whose place is
+  now denied stays in the manifest, counted toward the 256, until the
+  file and its entry are dealt with by hand on the host.
 - **The writer's checks race a local user in two places.** On Linux and
   macOS the create is exclusive and relative to a directory handle checked
   after resolving links; a rename of that verified directory by its owner

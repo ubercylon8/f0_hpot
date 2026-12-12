@@ -325,11 +325,16 @@ back.
     `planted_credential` sensor whose path holds another file (an earlier
     agent watched whatever was there) now fails with the same refusal and
     watches nothing.
-    **An agent of an earlier release is sent no deployment and no new
-    planted file.** The API takes an agent for one of an earlier release
-    when its last heartbeat carried no host-write record (`host_writes`;
-    `hostWrites` is `null` in `GET /api/v1/agents`); it reads no version.
-    For such an agent:
+    **An agent with no host-write record is sent no deployment and no new
+    planted file.** That is an agent whose last heartbeat carried no
+    host-write record (`host_writes`; `hostWrites` is `null` in
+    `GET /api/v1/agents`), an earlier release, and also an agent enrolled
+    or re-enrolled that has not sent a heartbeat since (a re-enrollment
+    forgets the previous record); the API reads no version and cannot
+    tell the two apart, and each `409` names both causes. **Enroll an
+    agent and wait for its first heartbeat before you deploy or plant on
+    it**; a script that deploys right after enrolling gets `409
+    agent_too_old`. For such an agent:
     - a deployment is refused with `409 agent_too_old`, after the path
       rules, and nothing is queued: that release writes a deployment's
       file over an existing one, readable by every user (`0644`), and
@@ -345,7 +350,12 @@ back.
       path. One saved enabled before may be saved back unchanged and is
       still delivered, and a disabled one is saved (that release runs no
       disabled sensor). `file_watch` and the honeypot sensors are not
-      affected.
+      affected;
+    - planting a breadcrumb is refused (note 45), and at a heartbeat with
+      no record a breadcrumb not yet on the host (`pending` or `refused`)
+      is refused with `agent_too_old` and not delivered, while a `planted`
+      one stays planted; they are delivered again once the agent reports
+      a record.
 
     Not closed: a `planted_credential` sensor saved before the upgrade
     keeps running on such an agent as that release runs it until the agent
@@ -411,8 +421,10 @@ back.
     `unackedBySeverity`, and `GET /api/v1/incidents?severity=critical`
     filters on it.
 45. **Breadcrumbs need agents of this release.** Planting on an agent that
-    reports no host-write state is refused with `409 agent_too_old`, and on
-    one whose host writes are not `ok` with `409 host_writes_unavailable`.
+    has reported no host-write record (an earlier release, or one not
+    heard from since it was enrolled) is refused with `409
+    agent_too_old`, and on one whose host writes are not `ok` with `409
+    host_writes_unavailable`.
 46. **The heartbeat carries `host_writes` and `removal_results`, its answer
     `removals`, and a deployment result a `note`.** A console of an earlier
     release drops these fields. Re-enrollment now takes the agent's
@@ -433,6 +445,17 @@ back.
     refused with `403 breadcrumbs_delivered`; an admin can open the
     window, or the breadcrumbs can be retired first. Scripts that reinstall
     agents with an operator key need an admin key for such agents.
+49. **The deny floor grew, and the agent's `PATH` is refused.** The lists
+    now hold `/var/lib/polkit-1` (Linux and macOS) and a `bin` directory at
+    any depth on Windows too, and the agent refuses, at run time only,
+    every absolute directory on its own `PATH`. A deployment, a
+    `planted_credential` sensor or a breadcrumb there is refused `denied`;
+    a saved sensor on such a path fails on the upgraded agent (a high
+    `sensor_failed`) until its path is changed. A file the agent recorded
+    there before is set aside: it stays where it is, counted toward the
+    256 entries, logged at each start, and never read, changed or removed
+    (the heartbeat's `ok` state carries a note). Deal with such a file and
+    its entry by hand on the host.
 
 #### Encrypting secrets at rest
 
@@ -638,7 +661,7 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   that match in `x-total-count`) and `GET /api/v1/agents/:id/breadcrumbs`
   list them (never a password);
   `POST /api/v1/breadcrumbs/:id/retire` asks the agent to remove the file,
-  `/abandon` gives up a refused removal, and `/reveal`
+  `/abandon` gives up a removal refused or never confirmed, and `/reveal`
   (`credentials:reveal`) returns the password, audited. States: `pending`,
   `planted`, `refused`, `retiring`, `retired`, `retire_refused`,
   `orphaned`, `abandoned`. The agent drawer on the Agents page plants,
@@ -673,7 +696,7 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   outcome of removals (`removal_results`).
 - **One host path rule** in TypeScript (`packages/shared/src/host-path.ts`)
   and Go (`agent/internal/hostwrite/paths.go`), held to the deny lists and
-  427 vectors of `packages/shared/test-vectors/host-paths.json`.
+  443 vectors of `packages/shared/test-vectors/host-paths.json`.
 - `TestConsoleReachableCodeWritesOnlyThroughTheHostWriter`, which reads the
   agent's console-reachable code on every test run; `FuzzParseManifest`,
   run in CI by a new step for agent parsers outside the sensors.
@@ -882,6 +905,46 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   `windows.ShellExecute`).
 - A digest names the last suppressed hit and its time, also when a hit
   was let through after it.
+- **A deleted bait leaves its sensor failed** (`<path> was deleted; the
+  sensor stopped: save the sensors to plant it again`), so a breadcrumb's
+  file deleted on the host shows `refused`, not `planted`. It is still
+  reported once (`bait_file_deleted`), and the agent does not plant it
+  again by itself: saving the sensors, or any sensor change, plants it
+  again and logs `<path> had been deleted; planted again`.
+- The planted sensor's signature includes the file's change time (set
+  only by the system), so a rewrite of the same size with its times put
+  back, and a change of mode, are modifications.
+- The manifest is written without HTML escaping and may take 1.5 MiB
+  (was 512 KiB), enough for 256 of the longest entries; a write that
+  would not fit is refused `manifest_full`.
+- A recorded file whose place the deny rule now refuses is set aside
+  (upgrade note 49) instead of making the manifest unreadable.
+- A removal is checked against the path rule before anything is looked
+  up: a path refused for its form is answered `refused` without a lookup,
+  and one under a denied place is refused `denied` (it was `not_ours`).
+- `agent_too_old` also covers an agent not heard from since it was
+  enrolled or re-enrolled (a re-enrollment forgets the previous host-write
+  record), for deployments, sensor saves and plants; each `409` names
+  both causes. A breadcrumb is no longer delivered to an agent whose
+  heartbeat carries no record (upgrade note 40).
+- A breadcrumb removal requested and never confirmed (`retiring`) can be
+  abandoned (`POST /api/v1/breadcrumbs/:id/abandon`, audit reason
+  `unconfirmed`); a removal result that comes later is ignored.
+- `GET /api/v1/agents/:id/breadcrumbs` lists the breadcrumbs not in a
+  final state first, then the final ones, each newest first, at most 500,
+  with the agent's total in `x-total-count`.
+- An NTLM response is checked against the breadcrumbs planted for this
+  honeypot first, then those not in a final state, then the newest, so
+  retired breadcrumbs sharing a user name cannot push a live one out of
+  the 16 candidates.
+- Console: the drawer says when an agent has reported no host-write
+  record and shows `agent_too_old` at the deploy and sensor forms; every
+  host-writer refusal is worded as the agent means it (`in_use`: "Another
+  program has the file open or locked, or access to it is denied"); the
+  abandon confirmation differs for a refused and an unconfirmed removal;
+  the Breadcrumbs page offers Reveal on every row, orphaned included;
+  retiring an agent says how many breadcrumb files it left; the list says
+  "last touched" (the newest incident on the breadcrumb's token).
 
 ### Removed
 
@@ -1002,6 +1065,16 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
 - Re-enrolling a reinstalled host kept the platform and version of its
   first enrollment; with host paths checked by platform, that would apply
   the old system's rule.
+- An NTLM user or domain name outside the Basic Multilingual Plane was
+  reported as two replacement characters, so a breadcrumb's right
+  password was not verified (critical became likely).
+- The `rdp` sensor reported a hashcat line for a CredSSP AUTHENTICATE that
+  answered no challenge of its own (an all-zero challenge nothing can
+  crack); the attempt is now reported with its names only.
+- On Windows a removal of a network-share path made the agent connect to
+  that host before any rule ran.
+- A re-enrollment kept the previous agent's host-write record, so a
+  breadcrumb could be planted before the new agent had reported one.
 
 ### Security
 
@@ -1057,6 +1130,11 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   mode); the table reachable only through its store; attribution
   only for agent reports and only by proof; a reveal needs
   `credentials:reveal` and is audited without the value.
+- **Agent guards:** the Semgrep rule `sensors-no-dynamic-dll` refuses
+  loading a DLL by name or taking a procedure from one in the sensors,
+  the host writer and the deployments (but kernel32's `ReOpenFile`); the
+  deny floor holds every directory on the agent's own `PATH` at run time,
+  `bin` on Windows and `/var/lib/polkit-1`.
 
 ## [0.1.0]
 
