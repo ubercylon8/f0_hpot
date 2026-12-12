@@ -75,6 +75,18 @@ function refuse(
   return reply.code(status).send({ error, message });
 }
 
+/**
+ * The 400 message of a plant the templates refuse: checkRenderInput's
+ * refusal, which starts with the field it names ("targetHost: ..."). When
+ * that field is the target host and none was given (`fromAgent`: the target
+ * agent's reported host name was used), it says to give one.
+ */
+export function renderRefusalMessage(refusal: string, fromAgent: boolean): string {
+  return fromAgent && refusal.startsWith("targetHost: ")
+    ? `${refusal}: the target agent's reported host name cannot be written into the file; give targetHost`
+    : refusal;
+}
+
 /** How many sensors the agent has saved. */
 const sensorsOf = (db: DbOrTx, agentId: string): number =>
   db.select({ n: count() }).from(agentSensors).where(eq(agentSensors.agentId, agentId)).get()?.n ?? 0;
@@ -316,9 +328,7 @@ export function registerBreadcrumbRoutes(
           request,
           400,
           "render_refused",
-          fromAgent && renderRefusal.startsWith("the target host")
-            ? `${renderRefusal}: the target agent's reported host name cannot be written into the file; give targetHost`
-            : renderRefusal,
+          renderRefusalMessage(renderRefusal, fromAgent),
         );
       }
 
