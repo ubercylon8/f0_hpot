@@ -519,6 +519,34 @@ describe("planting a cloud breadcrumb", () => {
     );
   });
 
+  it("a plant the API refused before sending it frees its token when it ends; one sent first holds it", async () => {
+    const s = await setup();
+    const refusal = { error: "cloud_token_in_use", message: CLOUD_PLANT_MESSAGES.cloud_token_in_use };
+    const abandon = (id: string) => inject(s, { method: "POST", url: `/api/v1/breadcrumbs/${id}/abandon`, headers: s.admin });
+    const end = async (id: string) => {
+      expect((await retire(s, id)).json()).toMatchObject({ state: "retiring" });
+      expect((await abandon(id)).statusCode).toBe(200);
+    };
+    // Never sent: the agent now reports no host-write record, so the API refuses it (agent_too_old).
+    const a = await armedToken(s, "aws");
+    const ra = await planted(s, cloudPlant(a.id));
+    const old = await heartbeat(s, s.a, { host_writes: undefined });
+    expect(old.sensors.map((x) => x.id)).not.toContain(ra.id);
+    expect(await one(s, ra.id)).toMatchObject({ state: "refused" });
+    await end(ra.id);
+    await heartbeat(s, s.a); // upgraded: a host-write record again, so it may plant
+    expect((await plant(s, cloudPlant(a.id))).statusCode).toBe(201);
+    // Sent first, then refused by the API: it may have been written, so it holds the token.
+    const b = await armedToken(s, "aws");
+    const rb = await planted(s, cloudPlant(b.id));
+    expect((await heartbeat(s, s.a)).sensors.map((x) => x.id)).toContain(rb.id);
+    await heartbeat(s, s.a, { host_writes: undefined });
+    expect(await one(s, rb.id)).toMatchObject({ state: "refused" });
+    await end(rb.id);
+    await heartbeat(s, s.a);
+    expect((await plant(s, cloudPlant(b.id))).json()).toEqual(refusal);
+  });
+
   it("two plants racing on one token: one wins", async () => {
     const s = await setup();
     const cloud = await armedToken(s, "aws");

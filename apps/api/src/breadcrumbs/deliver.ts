@@ -266,7 +266,13 @@ const agentActor = (agent: DeliveryAgent): AuditActor => ({
 function refuseDelivery(db: DbOrTx, throttle: BreadcrumbAuditThrottle, row: BreadcrumbRecord, reason: string, at: Date): void {
   if (row.state === "refused" && row.stateError === reason) return;
   db.transaction((tx) => {
-    const changed = setBreadcrumbState(tx, row.id, { state: "refused", error: reason, at }, { agentId: row.agentId, from: deliveredTo("refused") });
+    // The API's refusal: nothing was sent, so what is known of the write stays (store.ts, write_state).
+    const changed = setBreadcrumbState(
+      tx,
+      row.id,
+      { state: "refused", error: reason, at, by: "api" },
+      { agentId: row.agentId, from: deliveredTo("refused") },
+    );
     if (!changed) return;
     const extra = { by: "api", reason };
     const detail =

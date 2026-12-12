@@ -762,9 +762,10 @@ const releasedAtOnEnd = (at: string) =>
   sql`CASE WHEN ${CLOUD_KINDS_SQL} AND ${breadcrumbs.writeState} IN ('none', 'refused') THEN ${at} ELSE NULL END`;
 
 /**
- * Set a delivered breadcrumb's state as its agent reports it: `planted` or
- * `refused`, its error (null clears it; cut to MAX_STATE_ERROR) and
- * `state_at`. Only a row of `only.agentId` in one of `only.from` changes,
+ * Set a delivered breadcrumb's state as its agent reports it (or, `by`
+ * "api", as the API refuses to send it): `planted` or `refused`, its error
+ * (null clears it; cut to MAX_STATE_ERROR) and `state_at`, and from an
+ * agent's report what it says of the write (`write_state`). Only a row of `only.agentId` in one of `only.from` changes,
  * and each of `only.from` must be allowed to go to the new state
  * (BREADCRUMB_TRANSITIONS; a programming error throws). Returns whether a
  * row changed.
@@ -772,10 +773,14 @@ const releasedAtOnEnd = (at: string) =>
 export function setBreadcrumbState(
   db: DbOrTx,
   id: string,
-  change: { state: ReportedState; error?: string | null; at: Date },
+  change: { state: ReportedState; error?: string | null; at: Date; by?: "agent" | "api" },
   only: { agentId: string; from: readonly BreadcrumbState[] },
 ): boolean {
   assertTransitions(only.from, change.state);
+  // The API's own refusal (by "api": the row was not sent) says nothing of
+  // the write: write_state stays as it was, so a row never sent stays
+  // `none` and frees its cloud token when it ends.
+  const byApi = change.by === "api";
   // What the report says of the write (write_state, see the table): running
   // is a write; a refusal before any write is `refused`; any other failure
   // is no proof either way, `delivered`. Written, or a row from before
@@ -787,7 +792,11 @@ export function setBreadcrumbState(
       state: change.state,
       stateError: change.error == null ? null : change.error.slice(0, MAX_STATE_ERROR),
       stateAt: change.at.toISOString(),
-      writeState: sql`CASE WHEN ${breadcrumbs.writeState} IN ('none', 'delivered', 'refused') THEN ${told} ELSE ${breadcrumbs.writeState} END`,
+      ...(byApi
+        ? {}
+        : {
+            writeState: sql`CASE WHEN ${breadcrumbs.writeState} IN ('none', 'delivered', 'refused') THEN ${told} ELSE ${breadcrumbs.writeState} END`,
+          }),
     })
     .where(and(eq(breadcrumbs.id, id), eq(breadcrumbs.agentId, only.agentId), inArray(breadcrumbs.state, [...only.from])))
     .run();

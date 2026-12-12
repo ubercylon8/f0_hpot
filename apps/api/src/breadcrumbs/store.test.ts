@@ -493,6 +493,44 @@ describe("a cloud breadcrumb (aws_profile, azure_profile)", () => {
       taken(db, sealer, key, "cloudtokenc");
     });
 
+    it("a refusal by the API itself (nothing sent) leaves what is known of the write as it was", () => {
+      const { db, sealer, key } = memory();
+      const apiRefuses = (id: string) =>
+        setBreadcrumbState(
+          db,
+          id,
+          { state: "refused", error: "refused by the host path rules: under /etc", at: AT, by: "api" },
+          { agentId: "agt_a", from: store.DELIVERED_STATES.filter((f) => BREADCRUMB_TRANSITIONS[f].includes("refused")) },
+        );
+      // Never sent: still none, and it frees its token when it ends.
+      const a = plantOn(db, sealer, key, "cloudtokena");
+      expect(apiRefuses(a.id)).toBe(true);
+      expect(rowOf(db, a.id)).toMatchObject({ state: "refused", write_state: "none" });
+      endUnconfirmed(db, a.id);
+      expect(cloudTokenBacked(db, "cloudtokena")).toBe(false);
+      // Sent before: still delivered (it may have been written), held.
+      const b = plantOn(db, sealer, key, "cloudtokenb");
+      store.noteBreadcrumbsDelivered(db, [b.id]);
+      expect(apiRefuses(b.id)).toBe(true);
+      expect(rowOf(db, b.id).write_state).toBe("delivered");
+      endUnconfirmed(db, b.id);
+      taken(db, sealer, key, "cloudtokenb");
+      // Refused by the agent before a write, then by the API: still refused, free at its end.
+      const c = plantOn(db, sealer, key, "cloudtokenc");
+      store.noteBreadcrumbsDelivered(db, [c.id]);
+      report(db, c.id, NOT_OURS);
+      expect(apiRefuses(c.id)).toBe(true);
+      expect(rowOf(db, c.id).write_state).toBe("refused");
+      endUnconfirmed(db, c.id);
+      expect(cloudTokenBacked(db, "cloudtokenc")).toBe(false);
+      // Confirmed before: still written.
+      const d = plantOn(db, sealer, key, "cloudtokend");
+      store.noteBreadcrumbsDelivered(db, [d.id]);
+      report(db, d.id, null);
+      expect(apiRefuses(d.id)).toBe(true);
+      expect(rowOf(db, d.id).write_state).toBe("written");
+    });
+
     it("a sensor breadcrumb's row is never released", () => {
       const { db, sealer, key } = memory();
       const r = insertBreadcrumb(db, sealer, key, crumb(), AT, testPassword);
