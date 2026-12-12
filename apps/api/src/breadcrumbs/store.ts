@@ -557,8 +557,9 @@ export const MAX_PASSWORD_CANDIDATES = 16;
 
 /**
  * Breadcrumbs with this user name (folded) whose password can be checked
- * against a capture: under `key`, not marked unusable. Newest first, at
- * most `limit`, never more than MAX_PASSWORD_CANDIDATES.
+ * against a capture: under `key`, not marked unusable, not of a cloud kind
+ * (a cloud row's password is in no file: it would only take a slot).
+ * Newest first, at most `limit`, never more than MAX_PASSWORD_CANDIDATES.
  */
 export function passwordCandidatesByUsername(
   db: DbOrTx,
@@ -574,6 +575,7 @@ export function passwordCandidatesByUsername(
         eq(breadcrumbs.usernameFolded, foldUsername(username)),
         eq(breadcrumbs.hmacKeyId, key.id),
         isNull(breadcrumbs.passwordUnusable),
+        SENSOR_KINDS_SQL,
       ),
     )
     .orderBy(desc(breadcrumbs.createdAt), desc(breadcrumbs.id))
@@ -1247,7 +1249,8 @@ function openPadding(sealer: Sealer): void {
  * The breadcrumb whose password computes `capture`'s NTLM response, or
  * null. The candidates are the breadcrumbs with the capture's user name
  * (folded), under `key`, not marked unusable (a `password_unusable` row
- * never matches), in any state: those planted for `targetTokenId` first,
+ * never matches), not of a cloud kind (whose profile may share the name and
+ * whose password is in no file), in any state: those planted for `targetTokenId` first,
  * then those not in a final state (FINAL_STATES), so retired ones sharing
  * the name cannot push a live one out, then the newest; at most
  * MAX_PASSWORD_CANDIDATES. Each one's password is
@@ -1284,7 +1287,12 @@ export function findBreadcrumbByNtlmResponse<C extends { user: string }>(
     .select({ id: breadcrumbs.id, sealed: breadcrumbs.password })
     .from(breadcrumbs)
     .where(
-      and(eq(breadcrumbs.usernameFolded, folded), eq(breadcrumbs.hmacKeyId, key.id), isNull(breadcrumbs.passwordUnusable)),
+      and(
+        eq(breadcrumbs.usernameFolded, folded),
+        eq(breadcrumbs.hmacKeyId, key.id),
+        isNull(breadcrumbs.passwordUnusable),
+        SENSOR_KINDS_SQL,
+      ),
     )
     .orderBy(
       sql`${breadcrumbs.targetTokenId} = ${targetTokenId} DESC`,

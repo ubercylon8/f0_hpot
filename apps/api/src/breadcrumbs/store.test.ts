@@ -228,6 +228,7 @@ describe("a cloud breadcrumb (aws_profile, azure_profile)", () => {
       { targetAgentId: "agt_b" },
       { targetHost: "srv02" },
       { targetShare: "files" },
+      { domain: "CORP" },
       { targetKind: "azure" },
       { kind: "azure_profile" },
     ] as Partial<NewBreadcrumb>[]) {
@@ -238,6 +239,38 @@ describe("a cloud breadcrumb (aws_profile, azure_profile)", () => {
     // A sensor kind keeps its port rule.
     expect(() => insertBreadcrumb(db, sealer, key, crumb({ targetPort: 0 }), new Date(), testPassword)).toThrow(/port/);
     expect(count(db)).toBe(1);
+  });
+
+  it("cloud rows named like a captured user take no NTLM or candidate slot from a real breadcrumb", () => {
+    const { db, sealer, key } = memory();
+    const pw = testPassword();
+    const real = insertBreadcrumb(
+      db,
+      sealer,
+      key,
+      crumb({ username: "svc_files", targetKind: "smb", targetPort: 445, targetTokenId: "smbtokena" }),
+      new Date(Date.now() - 60_000),
+      () => pw,
+    );
+    // 16 newer cloud rows whose profile is the captured name.
+    for (let i = 0; i < MAX_PASSWORD_CANDIDATES; i++) {
+      insertBreadcrumb(db, sealer, key, cloudCrumb(`cloudtok${i}`, { username: "svc_files" }), new Date(), testPassword, file("x\n"));
+    }
+    expect(passwordCandidatesByUsername(db, key, "SVC_FILES").map((r) => r.id)).toEqual([real.id]);
+    // Captured on another honeypot (no row targets it), so only age orders the candidates.
+    const offered: string[] = [];
+    const found = store.findBreadcrumbByNtlmResponse(
+      db,
+      sealer,
+      key,
+      { user: "svc_files" },
+      "othertokenx",
+      (_c, candidate) => (offered.push(candidate), candidate === pw),
+      quiet.warn,
+    );
+    expect(found?.id).toBe(real.id);
+    // Still 16 verifications: the empty slots are padded, never filled by a cloud row.
+    expect(offered).toHaveLength(MAX_PASSWORD_CANDIDATES);
   });
 
   it("one cloud token backs one breadcrumb, in any state: cloudTokenBacked, and the index settles a race", () => {
