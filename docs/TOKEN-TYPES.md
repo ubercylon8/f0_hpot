@@ -303,9 +303,10 @@ render into the artifact's display label and are otherwise unused by
 ([`docs/USER-GUIDE.md`](USER-GUIDE.md#breadcrumbs)) creates a `honeypot`
 token named `<hostname> · breadcrumb <kind>` (config
 `sensor: planted_credential`), bound to the planting agent. The agent
-reports reads and changes of the planted file (`bait_file_touched`) and
-its deletion (`bait_file_deleted`) against it, and the newest such incident is the breadcrumb's "last
-read". While it is paused or revoked those reports are not recorded.
+reports reads and changes of the planted file (`bait_file_touched`), a
+change of its metadata alone (`bait_file_metadata_changed`, medium) and
+its deletion (`bait_file_deleted`) against it, and the newest such
+incident is the breadcrumb's "last touched". While it is paused or revoked those reports are not recorded.
 It does not carry the credential's use: that is an incident on the
 target honeypot's token, linked to the breadcrumb.
 

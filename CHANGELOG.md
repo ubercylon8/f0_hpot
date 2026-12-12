@@ -447,8 +447,10 @@ back.
     agents with an operator key need an admin key for such agents.
 49. **The deny floor grew, and the agent's `PATH` is refused.** The lists
     now hold `/var/lib/polkit-1` (Linux and macOS) and a `bin` directory at
-    any depth on Windows too, and the agent refuses, at run time only,
-    every absolute directory on its own `PATH`. A deployment, a
+    any depth on Windows too, and the agent refuses, at run time only, a
+    file directly in an absolute directory on its own `PATH` (not deeper:
+    the fixed lists refuse subtrees, a `PATH` directory only what is
+    directly in it). A deployment, a
     `planted_credential` sensor or a breadcrumb there is refused `denied`;
     a saved sensor on such a path fails on the upgraded agent (a high
     `sensor_failed`) until its path is changed. A file the agent recorded
@@ -913,7 +915,10 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   again and logs `<path> had been deleted; planted again`.
 - The planted sensor's signature includes the file's change time (set
   only by the system), so a rewrite of the same size with its times put
-  back, and a change of mode, are modifications.
+  back is a modification. A change of the metadata alone (mode, owner,
+  access list, attributes; the change time moved, the modification time,
+  size and bytes as planted) is a new event, `bait_file_metadata_changed`,
+  at medium: management, backup and antivirus tools usually cause it.
 - The manifest is written without HTML escaping and may take 1.5 MiB
   (was 512 KiB), enough for 256 of the longest entries; a write that
   would not fit is refused `manifest_full`.
@@ -1130,11 +1135,13 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   mode); the table reachable only through its store; attribution
   only for agent reports and only by proof; a reveal needs
   `credentials:reveal` and is audited without the value.
-- **Agent guards:** the Semgrep rule `sensors-no-dynamic-dll` refuses
-  loading a DLL by name or taking a procedure from one in the sensors,
-  the host writer and the deployments (but kernel32's `ReOpenFile`); the
-  deny floor holds every directory on the agent's own `PATH` at run time,
-  `bin` on Windows and `/var/lib/polkit-1`.
+- **Agent guards:** the Semgrep rule `sensors-no-dynamic-dll` refuses, in
+  the sensors, the host writer and the deployments, loading a DLL or
+  looking up a module by name, taking a procedure from one (called or as
+  a function value; kernel32's `ReOpenFile` alone allowed) and a raw
+  system call; the
+  deny floor refuses a file directly in a directory on the agent's own
+  `PATH` at run time, and `bin` on Windows and `/var/lib/polkit-1`.
 
 ## [0.1.0]
 

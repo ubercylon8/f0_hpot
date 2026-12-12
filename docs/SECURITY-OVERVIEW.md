@@ -671,11 +671,14 @@ non-test files of `agent/internal/sensors`:
   to an address of the caller's choosing (`WriteTo`, `WriteToUDP`,
   `WriteMsgUDP`, on anything). `sensors-no-dot-import` refuses
   dot-imports. `sensors-no-dynamic-dll` refuses loading a DLL by name or
-  taking a procedure from one (`NewLazyDLL`, `LoadDLL`, `MustLoadDLL`,
-  `LoadLibrary`, `LoadLibraryEx`, `GetProcAddress` of `windows` or
-  `syscall`, and any `NewProc`, `FindProc` or `MustFindProc`) but for the
-  one in use, kernel32's `ReOpenFile`: a function reached by name would
-  escape every other rule. `shell-no-host-access` refuses, in the shell's files, the
+  taking a procedure from one, called or held as a function value:
+  `NewLazyDLL`, `LoadDLL`, `MustLoadDLL`, `LoadLibrary`, `LoadLibraryEx`,
+  `GetProcAddress`, `GetProcAddressByOrdinal`, `GetModuleHandle`,
+  `GetModuleHandleEx`, any `NewProc`, `FindProc` or `MustFindProc` but
+  `NewProc("ReOpenFile")`, the one procedure in use (kernel32's), and the
+  raw system calls `syscall.Syscall`, `SyscallN`, `Syscall6` to
+  `Syscall18` and `RawSyscall(6)`: a function reached by name, or an
+  address called directly, would escape every other rule. `shell-no-host-access` refuses, in the shell's files, the
   imports `os`, `path/filepath`, `io/ioutil`, `syscall`,
   `golang.org/x/sys`, `net`, `os/user` and `runtime` (each with its
   sub-packages) and the host's time zone.
@@ -860,10 +863,13 @@ The writer:
   it again after resolving the parent directory's links, and holds every
   directory from the volume's root down while it writes, each checked to
   be the plain directory it resolved. It also refuses, at run time, the
-  directory of its own executable, its state and key directories, every
-  absolute directory on its own `PATH` (resolved through its links; the
-  console cannot know a host's `PATH`, so this check is the agent's
-  alone), and, on Windows, the system directories its environment names. On Windows a
+  directory of its own executable, its state and key directories, a file
+  directly in an absolute directory on its own `PATH` (that directory
+  alone, not what is under it, since `PATH` is searched by name in it
+  only; resolved through its links; the console cannot know a host's
+  `PATH`, so this check is the agent's alone), and, on Windows, the
+  system directories its environment names. The fixed lists refuse whole
+  subtrees. On Windows a
   junction or a symbolic link on the way is refused, and so is any reparse
   point at the file's own path.
 
@@ -918,8 +924,9 @@ the process calls of `syscall`, `unix` and `windows` listed under
 `agent/internal/hostwrite` and `agent/internal/deploy`),
 `sensors-no-outbound-connection` (no dial, name lookup, or dialer,
 resolver, HTTP client or transport there), `sensors-no-dot-import`,
-`sensors-no-dynamic-dll` (no DLL loaded by name, no procedure taken from
-one but `ReOpenFile`, in the same three directories),
+`sensors-no-dynamic-dll` (no DLL loaded or module looked up by name, no
+procedure taken from one but `ReOpenFile`, no raw system call, in the same
+three directories),
 `shell-no-host-access` (the SSH shell's files import no file system,
 system call, network, host user or `runtime` package and read no time
 zone; see [Agent trust](#agent-trust)), `no-string-sql-concat`
@@ -1268,7 +1275,8 @@ nobody assumes it is.
   path): text the console writes can still be acted on by software
   already on the host. The agent's `PATH` is its own environment's, not
   every user's or service's: a directory on another account's `PATH` is
-  not refused unless a list holds it. Only the fold table is applied, so a
+  not refused unless a list holds it, and a directory on the agent's
+  `PATH` refuses only a file placed directly in it. Only the fold table is applied, so a
   compatibility spelling (full-width letters) is another name to the
   rule.
 - **The console can learn whether a file exists on a host** at a path the

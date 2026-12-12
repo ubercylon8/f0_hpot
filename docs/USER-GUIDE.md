@@ -267,7 +267,7 @@ documents or shortened URLs.
 | http_login | 8080-ish | login POST creds (user + pass length) |
 | smb | 445 | negotiate probes, **NTLM user/domain/hash** (hashcat format, to the credential vault); with a `share`, a guest's listing and reads of the decoy files and every refused write |
 | rdp | 3389 | each connection request (`cookie_user`, the protocols offered), and the **NTLM user/domain/hash** of a CredSSP (NLA) logon (to the credential vault); exercised with FreeRDP, not `mstsc`. See `docs/AGENT-GUIDE.md`, "The `rdp` sensor" |
-| planted_credential | — | bait file reads/tampering/deletion |
+| planted_credential | — | bait file reads, changes of its metadata (`bait_file_metadata_changed`, medium), tampering, deletion |
 | file_watch | — | access/modification of real sensitive files |
 
 Deployment tips:
