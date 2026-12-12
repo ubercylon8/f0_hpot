@@ -132,7 +132,10 @@ the absence of any forwarded request at all.
 ### The agent branch
 
 An event posted with an agent's own key is an agent-reported detection and
-bypasses the type rules, keeping the severity the sensor assigned. This is not
+bypasses the type rules, keeping the severity the sensor assigned, up to
+`high`: a reported `critical` is recorded as `high`, because only the API
+raises an incident to `critical` and a key taken from one host must not
+give an event it made up the top level. This is not
 a shortcut: an SSH honeypot capturing a credential attempt or an SMB sensor
 capturing an NTLM exchange has no artifact URL for a token type's rules to
 match against. The sensor observed the interaction directly and is the only

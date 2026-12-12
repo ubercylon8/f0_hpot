@@ -7,6 +7,7 @@ import { usePoll } from "@/lib/use-poll";
 import { Can, useSession } from "@/lib/session";
 import { capturedEntries, capturedLine, geoLabel, geoTitle, incidentSummary } from "@/lib/incident";
 import { InertText, inertSegments, inertString } from "@/lib/inert-text";
+import { SEVERITIES_HIGHEST_FIRST } from "@/lib/severity";
 import { clockTimeSec, formatDuration } from "@/lib/time";
 import { TOKEN_TYPES } from "@/lib/token-types";
 import { PageHeader } from "@/components/layout/PageHeader";
@@ -542,9 +543,11 @@ export function IncidentsPage() {
           </SelectTrigger>
           <SelectContent>
             <SelectItem value="all">all severities</SelectItem>
-            <SelectItem value="high">high</SelectItem>
-            <SelectItem value="medium">medium</SelectItem>
-            <SelectItem value="low">low</SelectItem>
+            {SEVERITIES_HIGHEST_FIRST.map((s) => (
+              <SelectItem key={s} value={s}>
+                {s}
+              </SelectItem>
+            ))}
           </SelectContent>
         </Select>
         <Select value={type} onValueChange={setType}>

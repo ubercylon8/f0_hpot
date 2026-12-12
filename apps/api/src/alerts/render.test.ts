@@ -182,6 +182,32 @@ describe("incident output is unchanged", () => {
   });
 });
 
+describe("a critical alert", () => {
+  const critical: AlertPayload = { ...incident, severity: "critical" };
+  const pri = (m: string) => Number(/^<(\d+)>1 /.exec(m)?.[1]);
+  const hook = (a: AlertPayload) => fetched((x) => webhookSender.send({ url: "http://hook" }, x), a);
+
+  it("syslog sends critical as severity 1 (Alert), and high stays 2", async () => {
+    // PRI = facility (1, user-level) * 8 + severity.
+    expect(pri(await syslogMessage(critical))).toBe(1 * 8 + 1);
+    expect(pri(await syslogMessage({ ...incident, severity: "high" }))).toBe(1 * 8 + 2);
+    expect(pri(await syslogMessage({ ...incident, severity: "medium" }))).toBe(1 * 8 + 4);
+    expect(pri(await syslogMessage({ ...incident, severity: "low" }))).toBe(1 * 8 + 6);
+    expect(pri(await syslogMessage({ ...digest, severity: "critical" }))).toBe(9);
+  });
+
+  it("webhook, email and SIEM payloads carry critical", async () => {
+    expect(await hook(critical)).toMatchObject({ severity: "critical", alertId: "alr_1" });
+    const mail = await emailSent(critical);
+    expect(mail.text).toContain("Severity: critical");
+    expect((await emailSent({ ...digest, severity: "critical" })).text).toContain("Severity: critical");
+    expect(await es(critical)).toMatchObject({ severity: "critical" });
+    const b = (await loki(critical)) as { streams: { stream: Record<string, string>; values: string[][] }[] };
+    expect(b.streams[0]!.stream["severity"]).toBe("critical");
+    expect(b.streams[0]!.values[0]![1]).toContain(" severity=critical ");
+  });
+});
+
 describe("digest and system output", () => {
   it("email subject and first body line are the summary", async () => {
     const sent = await emailSent(digest);

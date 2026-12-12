@@ -2,7 +2,7 @@
  * Copyright 2026 The f0_hpot Authors
  * SPDX-License-Identifier: Apache-2.0
  */
-import type { IncidentSeverity } from "@f0/deception-shared";
+import { SEVERITY_RANK, type IncidentSeverity } from "@f0/deception-shared";
 import { and, eq, lte, or, sql } from "drizzle-orm";
 import { alertThrottle } from "../db/schema.js";
 import type { DbOrTx } from "./outbox.js";
@@ -54,8 +54,6 @@ export interface DigestSpec {
 }
 
 type Row = typeof alertThrottle.$inferSelect;
-
-const SEVERITY_RANK: Record<IncidentSeverity, number> = { low: 0, medium: 1, high: 2 };
 
 function moreSevere(a: IncidentSeverity, than: IncidentSeverity | null): boolean {
   return than === null || SEVERITY_RANK[a] > SEVERITY_RANK[than];

@@ -278,7 +278,8 @@ unconditionally, so no gateway HTTP/DNS/SMTP event can trip it — full
 stop. Its only purpose is to give an agent-run honeypot sensor (SSH, SMB,
 RDP, HTTP login, planted-credential, file-watch — see the agent's own
 sensor kinds) a managed, revocable token id to report detections against.
-Agent-reported incidents carry their own severity and bypass the type's
+Agent-reported incidents carry their own severity (`low`, `medium` or
+`high`; a reported `critical` is recorded as `high`) and bypass the type's
 `matchTrigger` entirely. Only a report made with an agent's own key is
 agent-reported, and an agent's report for a token it was not given (by one
 of its sensors or a deployment) is refused with `422`. A report made with

@@ -6,7 +6,7 @@ import type { AddressInfo } from "node:net";
 import { eq } from "drizzle-orm";
 import { dashboardStatsSchema, sensorKindSchema } from "@f0/deception-shared";
 import { buildServer } from "./server.js";
-import { enrollmentTokens } from "./db/schema.js";
+import { enrollmentTokens, incidents } from "./db/schema.js";
 
 const ENV_VARS = ["F0_ADMIN_TOKEN", "F0_INTERNAL_SECRET", "F0_ENROLLMENT_TOKEN"] as const;
 
@@ -151,14 +151,44 @@ describe("fleet + dashboard API", () => {
       expect(stats.incidents.total).toBe(1);
       expect(stats.incidents.unacked).toBe(1);
       expect(stats.incidents.last24h).toBe(1);
-      expect(stats.bySeverity).toEqual({ low: 0, medium: 1, high: 0 });
-      expect(stats.unackedBySeverity).toEqual({ low: 0, medium: 1, high: 0 });
+      expect(stats.bySeverity).toEqual({ low: 0, medium: 1, high: 0, critical: 0 });
+      expect(stats.unackedBySeverity).toEqual({ low: 0, medium: 1, high: 0, critical: 0 });
       expect(stats.deployments).toEqual({ pending: 0, failed: 0 });
       expect(stats.byType).toContainEqual({ type: "web_bug", count: 1 });
       expect(stats.timeline.length).toBe(30);
       expect(stats.timeline[29]?.count).toBe(1);
       expect(stats.topSourceIps).toContainEqual({ ip: "203.0.113.7", count: 1 });
       expect(stats.agents).toEqual({ total: 0, online: 0 });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("stats count critical, and the list filters on it", async () => {
+    delete process.env.F0_ADMIN_TOKEN;
+    delete process.env.F0_INTERNAL_SECRET;
+    const { app, db } = buildServer({ dbPath: ":memory:" });
+    await app.ready();
+    try {
+      const tokenId = await createToken(app);
+      const a = await forwardHit(app, tokenId);
+      const b = await forwardHit(app, tokenId);
+      await forwardHit(app, tokenId);
+      // No path sets critical yet (Task 10's attribution will): the rows
+      // are raised in the database, as that code will write them.
+      db.update(incidents).set({ severity: "critical" }).where(eq(incidents.id, a)).run();
+      db.update(incidents).set({ severity: "critical", acknowledged: true }).where(eq(incidents.id, b)).run();
+      const stats = dashboardStatsSchema.parse((await app.inject({ method: "GET", url: "/api/v1/stats" })).json());
+      expect(stats.bySeverity).toEqual({ low: 0, medium: 1, high: 0, critical: 2 });
+      expect(stats.unackedBySeverity).toEqual({ low: 0, medium: 1, high: 0, critical: 1 });
+      const listed = (await app.inject({ method: "GET", url: "/api/v1/incidents?severity=critical" })).json() as {
+        id: string;
+        severity: string;
+      }[];
+      expect(listed.map((i) => i.id).sort()).toEqual([a, b].sort());
+      expect(listed.every((i) => i.severity === "critical")).toBe(true);
+      const detail = (await app.inject({ method: "GET", url: `/api/v1/incidents/${a}` })).json() as { severity: string };
+      expect(detail.severity).toBe("critical");
     } finally {
       await app.close();
     }

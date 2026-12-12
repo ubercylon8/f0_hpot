@@ -250,7 +250,7 @@ try {
     await page.waitForSelector("text=channel added");
     const c = card(page, url);
     await c.locator("text=webhook · routed-pager").waitFor();
-    await c.locator("text=receives: high only · 1 token type · every incident").waitFor();
+    await c.locator("text=receives: high and above · 1 token type · every incident").waitFor();
     const made = (await apiJson("/api/v1/alert-channels")).find((x) => x.config.url === url);
     if (made?.throttle !== false || made.filter?.minSeverity !== "high") {
       throw new Error(`stored routing wrong: ${JSON.stringify(made)}`);

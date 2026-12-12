@@ -57,6 +57,9 @@ const IMAGE_CONTENT_TYPES = new Set([
   "image/x-icon",
 ]);
 
+/** Agents remembered as told that their `critical` was recorded as `high`. */
+const MAX_TOLD_CRITICAL = 4096;
+
 export function registerTokenRoutes(
   app: FastifyInstance,
   db: Db,
@@ -697,6 +700,10 @@ export function registerTokenRoutes(
   // Which refused agent reports get an audit row (RefusalAudit): one a
   // minute per agent and token id, five a minute per agent, the rest counted.
   const reportRefusals = new RefusalAudit();
+  // Agents already told, in the log, that their `critical` was recorded as
+  // `high`: one line per agent per process. Bounded: past the cap it starts
+  // over, and an agent may be named again.
+  const toldCritical = new Set<string>();
   app.post(
     "/api/v1/incidents",
     {
@@ -768,7 +775,17 @@ export function registerTokenRoutes(
 
       let severity: IncidentSeverity;
       if (agentId !== null) {
-        severity = parsed.data.severity;
+        // An agent key may report low, medium or high. Only the API raises
+        // an incident to critical, so a key taken from one host cannot give
+        // an event it made up the top level. A reported critical is
+        // recorded as high rather than refused: the agent drops a report
+        // the API answers with a 4xx, and the event would be lost.
+        severity = parsed.data.severity === "critical" ? "high" : parsed.data.severity;
+        if (parsed.data.severity === "critical" && !toldCritical.has(agentId)) {
+          if (toldCritical.size >= MAX_TOLD_CRITICAL) toldCritical.clear();
+          toldCritical.add(agentId);
+          app.log.warn(`agent ${agentId} reported severity critical; recorded as high`);
+        }
       } else {
         // The gateway forwards candidate events; the token's own type rules
         // are authoritative for whether this event is really a hit.

@@ -4,6 +4,8 @@
  */
 import type Database from "better-sqlite3";
 import {
+  incidentSeveritySchema,
+  SEVERITY_RANK,
   systemAlertCodeSchema,
   type IncidentSeverity,
   type SystemAlertCode,
@@ -27,7 +29,6 @@ export const BACKLOG_SUMMARY_THRESHOLD = 20;
 const SUMMARIZABLE = ["incident", "digest"] as const;
 /** Tokens named in a backlog summary, most collapsed alerts first; the rest are counted. */
 const SUMMARY_TOP_TOKENS = 5;
-const SEVERITY_RANK: Record<IncidentSeverity, number> = { low: 0, medium: 1, high: 2 };
 
 export interface SystemAlert {
   code: SystemAlertCode;
@@ -540,6 +541,8 @@ function systemEvent(nowIso: string): TriggerEvent {
   };
 }
 
+/** A stored alert's severity; a string no release wrote counts as `low`. */
 function asSeverity(s: string): IncidentSeverity {
-  return s === "high" || s === "medium" ? s : "low";
+  const parsed = incidentSeveritySchema.safeParse(s);
+  return parsed.success ? parsed.data : "low";
 }

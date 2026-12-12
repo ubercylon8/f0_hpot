@@ -54,9 +54,15 @@ Config shapes are enforced server-side by zod schemas
   [Webhook signatures](#webhook-signatures)
   (`apps/api/src/alerts/webhook.ts`).
 - **`syslog`** — `{ host, port?, app_name? }`. Sends one RFC 5424 message
-  over UDP per alert, default port `514`, severity mapped from the
-  incident's `low`/`medium`/`high` to syslog's informational/warning/critical
-  (`apps/api/src/alerts/syslog.ts`).
+  over UDP per alert, default port `514`, with the alert's severity mapped
+  to syslog's (`apps/api/src/alerts/syslog.ts`):
+
+  | Severity | Syslog severity | PRI (facility 1, user-level) |
+  |---|---|---|
+  | `critical` | 1, Alert | `<9>` |
+  | `high` | 2, Critical | `<10>` |
+  | `medium` | 4, Warning | `<12>` |
+  | `low` | 6, Informational | `<14>` |
 - **`elasticsearch`** — `{ url, index?, username?, password? }`. Indexes
   one document per alert at `<url>/<index>/_doc` (default index
   `f0_deception`), Basic auth if both `username` and `password` are set
@@ -205,7 +211,7 @@ the database per `(token, source IP)`, so it survives a restart
    they are counted.
 3. When a window closes with counted hits, one `digest` alert reports them
    (count, first and last time, the latest incident, the highest
-   severity), and the next window opens at the next length:
+   severity, `critical` included), and the next window opens at the next length:
    **60 s → 5 min → 15 min → 60 min**, then 60 min repeating. In these
    later windows every hit is counted for the digest.
 4. A window also closes once its pair has been quiet for 5 minutes, so the
@@ -213,7 +219,8 @@ the database per `(token, source IP)`, so it survives a restart
 5. A window that closes with nothing counted ends the run; the next hit
    starts over.
 6. A hit more severe than anything the pair has alerted on in the current
-   run alerts at once, whatever the window.
+   run alerts at once, whatever the window: a `critical` hit after `high`
+   ones is sent, never only counted.
 
 A persistent source therefore produces one alert, then digests at about
 +1, +6, +21 and +81 minutes, then hourly, and a last one about five
@@ -236,7 +243,11 @@ Each channel has a `label` (required when creating one), an optional
 - `filter` is `{ minSeverity?, tokenTypes?, tokenIds?, system? }`; an
   absent field matches everything. `minSeverity`, `tokenTypes` and
   `tokenIds` combine with AND and apply to incident and digest alerts (a
-  digest is matched on its token and its highest severity). `system`
+  digest is matched on its token and its highest severity). `minSeverity`
+  is a threshold, compared in the order `low` < `medium` < `high` <
+  `critical`: a channel set to `high` (saved before `critical` existed or
+  since) receives `critical` too, and one set to `critical` receives
+  nothing lower. `system`
   (default true) is the only field that applies to system alerts, so a
   pager set to `minSeverity: high` still hears that a channel recovered.
   `tokenIds` is API-only.
@@ -318,7 +329,7 @@ interface AlertPayload {
   kind: "incident" | "digest" | "system";
   tokenId: string;
   tokenType: string;
-  severity: "low" | "medium" | "high";
+  severity: "low" | "medium" | "high" | "critical";
   incidentId: string;
   seenAt: string;        // ISO 8601: when the event happened
   receivedAt: string;    // ISO 8601: when the API recorded it
@@ -332,6 +343,17 @@ interface AlertPayload {
                                              // agent-reported incident
 }
 ```
+
+**`severity`** is one of four values, lowest first `low`, `medium`,
+`high`, `critical`. Only the API sets `critical` (a credential it planted,
+used against a honeypot); no token type's rule returns it, and an agent
+that reports `critical` for its own event has it recorded as `high`. Each
+sender carries the string as it is: `severity` in the webhook JSON (a
+Slack- or Teams-compatible receiver gets the same JSON), the email text's
+`Severity: critical` line, the Elasticsearch document's `severity` field,
+and the Loki `severity` label and line; syslog maps it to severity 1 (the
+table above). A receiver that checks the field against the three older
+values must accept the fourth.
 
 **Captured credentials are never in a payload.** The honeypots capture an
 attempted password (`event.detail.password`, SSH) and NTLM responses

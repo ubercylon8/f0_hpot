@@ -56,7 +56,9 @@ focuses the search box).
 - **Incidents** – filter by severity, token type, ack state, or free-text
   search over the raw event. Select multiple unacknowledged incidents and
   **ack selected** in one shot; click a row for the raw event JSON and
-  triage notes. Severity colors: red = high, amber = medium, blue = low.
+  triage notes. Severity colors: solid red = critical (a planted
+  credential used against a honeypot; only the API sets it), red = high,
+  amber = medium, blue = low.
   An incident reported by an agent names the reporting host, with a link
   to it on the Agents page. A captured password or NTLM hash is not shown:
   the event says "password captured (N characters)", and an analyst or
@@ -266,7 +268,7 @@ Channel notes:
   `x-f0-signature-256` when it has a secret (`docs/ALERTING.md`, "Webhook
   signatures"); a webhook created before this signing existed sends the
   secret itself in `x-f0-signature` until switched
-- **syslog**: UDP RFC5424, severity-mapped (high→critical)
+- **syslog**: UDP RFC5424, severity-mapped (critical→alert, high→critical)
 - **elasticsearch**: indexes to `<url>/<index>/_doc`
 - **loki**: pushes log lines with labels `{app="f0_deception", severity=…}`
 

@@ -11,6 +11,7 @@ import { api, ApiError, type AlertChannel, type ChannelDelivery } from "../api.j
 import { usePoll } from "@/lib/use-poll";
 import { Can } from "@/lib/session";
 import { InertText, inertString } from "@/lib/inert-text";
+import { SEVERITY_THRESHOLDS, thresholdLine, type SeverityThreshold } from "@/lib/severity";
 import { clockTime, formatDuration, timeAgo } from "@/lib/time";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { Badge } from "@/components/ui/badge";
@@ -112,12 +113,7 @@ function webhookSigning(c: AlertChannel): "hmac" | "legacy" {
 }
 
 function receivesLine(c: AlertChannel): string {
-  const sev =
-    c.filter?.minSeverity === "high"
-      ? "high only"
-      : c.filter?.minSeverity === "medium"
-        ? "medium and above"
-        : "all severities";
+  const sev = thresholdLine(c.filter?.minSeverity);
   const n = c.filter?.tokenTypes?.length ?? 0;
   const types = n > 0 ? `${n} token type${n === 1 ? "" : "s"}` : "all token types";
   return `receives: ${sev} · ${types} · ${c.throttle ? "throttled" : "every incident"}`;
@@ -156,7 +152,7 @@ function ChannelDialog({
   const [kind, setKind] = useState("webhook");
   const [values, setValues] = useState<Record<string, string>>({});
   const [label, setLabel] = useState("");
-  const [minSeverity, setMinSeverity] = useState<"any" | "medium" | "high">("any");
+  const [minSeverity, setMinSeverity] = useState<"any" | SeverityThreshold>("any");
   const [tokenTypes, setTokenTypes] = useState<string[]>([]);
   const [system, setSystem] = useState(true);
   const [everyIncident, setEveryIncident] = useState(false);
@@ -186,7 +182,7 @@ function ChannelDialog({
       setValues(seeded);
       setLabel(channel.label);
       const ms = channel.filter?.minSeverity;
-      setMinSeverity(ms === "medium" || ms === "high" ? ms : "any");
+      setMinSeverity(ms === undefined || ms === "low" ? "any" : ms);
       setTokenTypes(channel.filter?.tokenTypes ?? []);
       setSystem(channel.filter?.system ?? true);
       setEveryIncident(!channel.throttle);
@@ -350,8 +346,11 @@ function ChannelDialog({
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="any">any</SelectItem>
-                <SelectItem value="medium">medium</SelectItem>
-                <SelectItem value="high">high</SelectItem>
+                {SEVERITY_THRESHOLDS.map((s) => (
+                  <SelectItem key={s} value={s}>
+                    {s}
+                  </SelectItem>
+                ))}
               </SelectContent>
             </Select>
           </div>

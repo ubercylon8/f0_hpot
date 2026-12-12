@@ -490,7 +490,8 @@ host enrolls as new.
 
 **Limits on what an agent sends.** `POST /api/v1/incidents` takes at most
 128 KiB, a token id of at most 64 characters, and a severity of `low`,
-`medium` or `high`. Within the body, only the fields listed under
+`medium` or `high` (a `critical` from an agent is recorded as `high` and
+logged once per agent: only the API raises an incident to `critical`). Within the body, only the fields listed under
 [Edge rules](#edge-rules-and-how-each-is-enforced) have caps of their own;
 an agent's `detail` is bounded by the 128 KiB alone. Each agent has its own limit of 600 reports a minute.
 

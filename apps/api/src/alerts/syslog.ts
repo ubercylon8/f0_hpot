@@ -1,12 +1,15 @@
 import dgram from "node:dgram";
 import { oneLine, reportedByLine, reportingAgent, rendering, summaryLine } from "./render.js";
+import type { IncidentSeverity } from "@f0/deception-shared";
 import { SendError, type AlertPayload, type AlertSender } from "./types.js";
 
 const FACILITY_USER = 1; // RFC5424 facility 1 = user-level
-const SEVERITY_MAP: Record<string, number> = {
+/** RFC 5424 severities. `high` keeps 2 so rules written for it keep their meaning. */
+const SEVERITY_MAP: Record<IncidentSeverity, number> = {
   low: 6, // informational
   medium: 4, // warning
   high: 2, // critical
+  critical: 1, // alert
 };
 
 /** RFC5424 PARAM-VALUE: no line breaks, and `"`, `\\` and `]` escaped. */

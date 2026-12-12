@@ -105,8 +105,20 @@ export const reportedEventSchema = z
 export const INCIDENT_ID_PATTERN = /^inc_[0-9a-z]{1,32}$/;
 export const incidentIdSchema = z.string().regex(INCIDENT_ID_PATTERN, "not a valid incident id");
 
-export const incidentSeveritySchema = z.enum(["low", "medium", "high"]);
+/**
+ * Incident severities, lowest first. `critical` is set only by the API
+ * itself (a planted credential used against a honeypot): an agent that
+ * reports it is recorded as `high`, and no token type's rule returns it.
+ */
+export const incidentSeveritySchema = z.enum(["low", "medium", "high", "critical"]);
 export type IncidentSeverity = z.infer<typeof incidentSeveritySchema>;
+
+/**
+ * The order of the severities, for every comparison (channel thresholds,
+ * throttle escalation, summaries). A record over the type: a level added to
+ * the enum and not ranked here fails to compile.
+ */
+export const SEVERITY_RANK: Record<IncidentSeverity, number> = { low: 0, medium: 1, high: 2, critical: 3 };
 
 export const incidentSchema = z.object({
   id: z.string(),

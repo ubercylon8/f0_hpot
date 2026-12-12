@@ -17,6 +17,7 @@ import {
   type DashboardStats,
   type DeliveryStatus,
   type Incident as IncidentShape,
+  type IncidentSeverity,
   type MeResponse,
   type PipelineStatus,
   type RetentionStatus,
@@ -132,7 +133,7 @@ export interface Incident {
   id: string;
   tokenId: string;
   tokenType?: string;
-  severity: "low" | "medium" | "high";
+  severity: IncidentSeverity;
   acknowledged: boolean;
   event: {
     kind: string;
@@ -230,7 +231,7 @@ export interface ChannelDelivery {
   id: string;
   alertId: string;
   kind: "incident" | "digest" | "system";
-  severity: "low" | "medium" | "high";
+  severity: IncidentSeverity;
   status: DeliveryStatus;
   attempts: number;
   lastError: string | null;
