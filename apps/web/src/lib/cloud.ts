@@ -68,7 +68,7 @@ export const CLOUD_REFUSAL_WORDS: Readonly<Record<CloudRefusal, string>> = {
     "This token is not a cloud decoy: only an AWS key decoy (aws_keys) or an Azure service principal decoy (azure_config) has a module, a key and a credentials file.",
   invalid_key: "The pasted key does not have the shape expected, and nothing was stored.",
   key_in_use:
-    "A breadcrumb carries this decoy's key (retired or not), so the key can never be replaced: to use another key, make a new cloud token and apply its module.",
+    "A breadcrumb carries this decoy's key, so the key cannot be replaced: to use another key, make a new cloud token and apply its module.",
   not_armed: "This cloud decoy is not armed yet: apply its module and paste the key back first. Nothing was downloaded.",
   cloud_token_not_deployable:
     "A cloud decoy is never deployed: a deployment would store its key in clear. Plant its key with an AWS or Azure profile breadcrumb, which keeps it sealed.",
@@ -76,7 +76,7 @@ export const CLOUD_REFUSAL_WORDS: Readonly<Record<CloudRefusal, string>> = {
     "This token cannot be planted here: choose an active cloud token of the breadcrumb's provider, an AWS key decoy for an AWS credentials file and an Azure one for an Azure file.",
   cloud_not_armed: "This cloud decoy is not armed: arm it on the Tokens page (apply its module and paste the key back), then plant it.",
   cloud_token_in_use:
-    "A breadcrumb already carries this cloud token's key (retired or not), and a key is planted in one place only: make a new cloud token for this breadcrumb.",
+    "A breadcrumb already carries this cloud token's key, and a key is planted in one place only: make a new cloud token for this breadcrumb.",
   cloud_token_planted:
     "A breadcrumb that is not retired carries this cloud token's key: retire the breadcrumb first, then delete the token. Nothing was deleted.",
   token_inactive: "This token is revoked: its cloud decoy can no longer be set up, armed or downloaded.",
@@ -244,7 +244,7 @@ export interface CloudTokenOption {
 /**
  * The cloud tokens a breadcrumb of `kind` can carry: of the kind's
  * provider, active, armed, and backing no breadcrumb (a key is planted in
- * one place only, ever). The API checks each again.
+ * one place only). The API checks each again.
  */
 export function cloudTokenOptions(tokens: readonly ListedToken[], kind: CloudBreadcrumbKind): CloudTokenOption[] {
   const provider = BREADCRUMB_CLOUD_PROVIDER[kind];

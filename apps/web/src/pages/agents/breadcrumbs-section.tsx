@@ -272,8 +272,12 @@ function plantRefusal(err: unknown, sent: BreadcrumbPlant): Refusal {
 function revealFailure(err: unknown): string {
   if (err instanceof ForbiddenError) return "Your role does not allow revealing breadcrumb passwords.";
   if (err instanceof ApiError) {
-    // A cloud breadcrumb whose cloud token was deleted: its key went with it
-    // (the API's CLOUD_REVEAL_GONE, routes/breadcrumbs.ts).
+    // A cloud breadcrumb whose file was never written, ended: it no longer
+    // holds its cloud token (the API's CLOUD_REVEAL_RELEASED, routes/breadcrumbs.ts).
+    if (err.status === 404 && err.detail.startsWith("this breadcrumb's file was never written")) {
+      return "Nothing to reveal: this breadcrumb's file was never written, so it no longer holds its cloud token's key.";
+    }
+    // One whose cloud token was deleted: its key went with it (the API's CLOUD_REVEAL_GONE).
     if (err.status === 404 && err.detail.startsWith("the cloud token was deleted")) return "Nothing to reveal: this breadcrumb's cloud token was deleted, and its stored key with it.";
     if (err.status === 404) return "This breadcrumb no longer exists.";
     if (err.status === 500 && err.code === "secret_unreadable") {
@@ -707,7 +711,7 @@ function PlantForm({
             ))}
           </select>
           <p className="text-faint">
-            Only an active, armed token whose key no breadcrumb carries is offered: a key is planted in one place only, ever.
+            Only an active, armed token whose key no breadcrumb carries is offered: a key is planted in one place only.
           </p>
           {fieldIssue("target", targetIssue)}
           {refusalNote("target")}
