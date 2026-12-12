@@ -1127,7 +1127,9 @@ function openPadding(sealer: Sealer): void {
  * null. The candidates are the breadcrumbs with the capture's user name
  * (folded), under `key`, not marked unusable (a `password_unusable` row
  * never matches), in any state: those planted for `targetTokenId` first,
- * then the newest; at most MAX_PASSWORD_CANDIDATES. Each one's password is
+ * then those not in a final state (FINAL_STATES), so retired ones sharing
+ * the name cannot push a live one out, then the newest; at most
+ * MAX_PASSWORD_CANDIDATES. Each one's password is
  * opened here and handed to `verify` (ntlm-verify.ts, verifyNtlmResponse),
  * and goes no further: the answer is a BreadcrumbRecord, without it.
  *
@@ -1163,7 +1165,12 @@ export function findBreadcrumbByNtlmResponse<C extends { user: string }>(
     .where(
       and(eq(breadcrumbs.usernameFolded, folded), eq(breadcrumbs.hmacKeyId, key.id), isNull(breadcrumbs.passwordUnusable)),
     )
-    .orderBy(sql`${breadcrumbs.targetTokenId} = ${targetTokenId} DESC`, desc(breadcrumbs.createdAt), desc(breadcrumbs.id))
+    .orderBy(
+      sql`${breadcrumbs.targetTokenId} = ${targetTokenId} DESC`,
+      sql`${breadcrumbs.state} IN ('retired', 'orphaned', 'abandoned')`,
+      desc(breadcrumbs.createdAt),
+      desc(breadcrumbs.id),
+    )
     .limit(MAX_PASSWORD_CANDIDATES)
     .all();
   let found: string | null = null;

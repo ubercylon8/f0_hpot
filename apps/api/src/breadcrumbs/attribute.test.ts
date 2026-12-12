@@ -150,6 +150,21 @@ describe("findBreadcrumbByNtlmResponse", () => {
     expect(findBreadcrumbByNtlmResponse(m.db, m.sealer, m.key, capture(v2Line(onTarget.pw, "shared")), "another", verifyNtlmResponse, quiet)).toBeNull();
   });
 
+  it("tries live breadcrumbs before final ones, so 17 newer retired ones sharing a name do not hide a live one", () => {
+    const m = memory();
+    const t0 = new Date("2026-01-01T00:00:00.000Z");
+    const live = plant(m, { username: "shared", targetTokenId: "livetarget" }, t0);
+    for (let i = 0; i < MAX_PASSWORD_CANDIDATES + 1; i++) {
+      const at = new Date(t0.getTime() + (i + 1) * 1000);
+      const old = plant(m, { username: "shared", targetTokenId: `gone${i}` }, at);
+      const removal = beginRetire(m.db, old.id, at, { agentId: "agt_a" });
+      expect(settleRemoval(m.db, "agt_a", removal!, { state: "retired", at })).toBe(old.id);
+    }
+    // Off every target: the live one, the oldest, is still among the 16 tried.
+    const found = findBreadcrumbByNtlmResponse(m.db, m.sealer, m.key, capture(v2Line(live.pw, "shared")), "another", verifyNtlmResponse, quiet);
+    expect(found?.id).toBe(live.id);
+  });
+
   it("matches a breadcrumb in any state, retired and abandoned included", () => {
     const m = memory();
     const retired = plant(m, { username: "svc_old", targetTokenId: "t1" });
