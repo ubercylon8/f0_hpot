@@ -159,6 +159,8 @@ beforeEach(() => {
   process.env.F0_INTERNAL_SECRET = GATEWAY;
   process.env.F0_MASTER_KEY = randomBytes(32).toString("base64");
   process.env.F0_GATEWAY_ORIGIN = "https://ingest.example.com";
+  // The origin's host is a token domain (routes/cloud.ts, gatewayOriginRefusal); the first one names tokens.
+  process.env.F0_TOKEN_DOMAINS = "tokens.example.com,ingest.example.com";
 });
 
 afterEach(async () => {
@@ -421,7 +423,9 @@ describe("a used cloud key names its breadcrumb", () => {
     expect(inc.breadcrumb).toMatchObject({ id: crumb.id, match: "key", proof: "cloud_key" });
     const text = renderText(s.alertsOf(inc.id)[0]!);
     expect(text).toContain(`Key from breadcrumb aws_profile ${crumb.id} planted on ws01`);
-    expect(text).not.toMatch(/not (?:our|the decoy's|this token's) key|another key/i);
+    // Said as the decoy's identity with another key id (alerts/render.ts CLOUD_KEY_MATCH_WORDS), never as another key.
+    expect(text).toContain("made as the decoy's identity with another key id (for example a temporary one)");
+    expect(text).not.toMatch(/not (?:our|the decoy's|this token's) key|another key(?! id)/i);
   });
 
   it("a key with no breadcrumb is key_used without a link", async () => {
