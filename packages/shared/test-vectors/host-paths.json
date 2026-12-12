@@ -62,6 +62,7 @@
         ".aws/config",
         ".aws/cli",
         ".azure/cliextensions",
+        ".azure/config",
         ".local/lib",
         ".local/bin",
         "bin",
@@ -151,6 +152,7 @@
         ".aws/config",
         ".aws/cli",
         ".azure/cliextensions",
+        ".azure/config",
         ".local/lib",
         ".local/bin",
         "bin",
@@ -195,6 +197,7 @@
         ".aws/config",
         ".aws/cli",
         ".azure/cliextensions",
+        ".azure/config",
         "Documents and Settings",
         "All Users",
         "Default User",
@@ -707,6 +710,18 @@
     {"platform":"darwin","path":"/Users/alice/.azure/cliextensions.bak","ok":true,"normalized":"/Users/alice/.azure/cliextensions.bak","note":"another name: not the extensions directory"},
     {"platform":"windows","path":"C:\\Users\\alice\\.aws\\client.txt","ok":true,"normalized":"C:\\Users\\alice\\.aws\\client.txt","note":"a neighbour of .aws/cli"},
     {"platform":"windows","path":"C:\\Users\\alice\\.azure\\sp.json","ok":true,"normalized":"C:\\Users\\alice\\.azure\\sp.json","note":"where an azure_profile breadcrumb is planted"},
-    {"platform":"windows","path":"C:\\Users\\alice\\.azure\\cliextensions.bak","ok":true,"normalized":"C:\\Users\\alice\\.azure\\cliextensions.bak","note":"another name: not the extensions directory"}
+    {"platform":"windows","path":"C:\\Users\\alice\\.azure\\cliextensions.bak","ok":true,"normalized":"C:\\Users\\alice\\.azure\\cliextensions.bak","note":"another name: not the extensions directory"},
+    {"platform":"unix","path":"/home/alice/.azure/config","ok":false,"reason":"denied","note":"its [extension] dev_sources names directories the Azure CLI loads extensions (Python) from"},
+    {"platform":"unix","path":"/home/alice/.AZURE/Config","ok":false,"reason":"denied","note":"folded, as every entry is"},
+    {"platform":"darwin","path":"/Users/alice/.azure/config","ok":false,"reason":"denied","note":"its [extension] dev_sources names directories the Azure CLI loads extensions (Python) from"},
+    {"platform":"darwin","path":"/Users/alice/.AZURE/Config","ok":false,"reason":"denied","note":"folded, as every entry is"},
+    {"platform":"windows","path":"C:\\Users\\alice\\.azure\\config","ok":false,"reason":"denied","note":"its [extension] dev_sources names directories the Azure CLI loads extensions (Python) from"},
+    {"platform":"windows","path":"C:\\Users\\alice\\.AZURE\\Config","ok":false,"reason":"denied","note":"folded, as every entry is"},
+    {"platform":"unix","path":"/home/alice/.azure/config.bak","ok":true,"normalized":"/home/alice/.azure/config.bak","note":"another name: not the Azure CLI's config"},
+    {"platform":"unix","path":"/home/alice/.azure/deploy.env","ok":true,"normalized":"/home/alice/.azure/deploy.env","note":"an azure_profile breadcrumb's .env form"},
+    {"platform":"darwin","path":"/Users/alice/.azure/config.bak","ok":true,"normalized":"/Users/alice/.azure/config.bak","note":"another name: not the Azure CLI's config"},
+    {"platform":"darwin","path":"/Users/alice/.azure/deploy.env","ok":true,"normalized":"/Users/alice/.azure/deploy.env","note":"an azure_profile breadcrumb's .env form"},
+    {"platform":"windows","path":"C:\\Users\\alice\\.azure\\config.bak","ok":true,"normalized":"C:\\Users\\alice\\.azure\\config.bak","note":"another name: not the Azure CLI's config"},
+    {"platform":"windows","path":"C:\\Users\\alice\\.azure\\deploy.env","ok":true,"normalized":"C:\\Users\\alice\\.azure\\deploy.env","note":"an azure_profile breadcrumb's .env form"}
   ]
 }

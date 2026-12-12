@@ -744,9 +744,11 @@ asked, and a real user's own calls would raise `key_used`. A file named
 `config` directly in a `.aws` directory is refused for every file the
 console writes, since a `credential_process` line there names a command
 the AWS tools run, and so is anything in `.aws/cli` (a `!` alias runs a
-shell command, and plugins load code) or `.azure/cliextensions` (Python
-the Azure CLI loads): each would run code or a command on the next call of
-that tool. A planted `aws_profile` file always carries a `region` line
+shell command, and plugins load code), `.azure/cliextensions` (Python
+the Azure CLI loads), or a file named `config` directly in a `.azure`
+directory (its `[extension] dev_sources` names more directories the Azure
+CLI loads extensions from): each would run code or a command on the next
+call of that tool. A planted `aws_profile` file always carries a `region` line
 naming the module's region, which steers a thief's calls into the region
 the module watches. The first path the console suggests is
 `~/.aws/credentials`, which is refused `exists_not_ours` (nothing written)
@@ -1110,9 +1112,9 @@ Unicode letters that fold to ASCII, such as `ß` and `ſ`):
 
 | Platform | Prefixes | Sequences, anywhere in the path |
 |---|---|---|
-| Linux | `/etc`, `/bin`, `/sbin`, `/usr`, `/boot`, `/lib*`, `/proc`, `/sys`, `/dev`, `/run`, `/var/run`, `/var/spool/cron`, `/var/spool/anacron`, `/var/spool/at`, `/opt/f0-deception`, `/var/lib/polkit-1` | `.f0-deception`; `bin`; `.ssh/authorized_keys`, `.ssh/authorized_keys2`, `.ssh/config`, `.ssh/rc`, `.ssh/environment`; the start-up files of bash, zsh, csh, tcsh, ksh and fish (`.bashrc`, `.profile`, `.zshrc` and the rest), `.login`, `.logout`, `.pam_environment`, `.forward`; X and desktop sessions (`.xinitrc`, `.xsession`, `.xsessionrc`, `.xprofile`, `.Xclients`, `.config/autostart`, `.config/autostart-scripts`, `.config/plasma-workspace`) and the configurations of i3, sway, Hyprland, awesome, Openbox, bspwm, Qtile, xmonad, river, labwc, niri, Fluxbox and herbstluftwm; `.config/systemd`, `.config/environment.d`, `.local/share/systemd`; `.gitconfig`, `.config/git`; `.aws/config` (a `credential_process` line names a command the AWS CLI and SDKs run), `.aws/cli` (a `!` alias runs a shell command; plugins load code) and `.azure/cliextensions` (the Azure CLI loads extensions from it as Python); `.local/lib`, `.local/bin` |
+| Linux | `/etc`, `/bin`, `/sbin`, `/usr`, `/boot`, `/lib*`, `/proc`, `/sys`, `/dev`, `/run`, `/var/run`, `/var/spool/cron`, `/var/spool/anacron`, `/var/spool/at`, `/opt/f0-deception`, `/var/lib/polkit-1` | `.f0-deception`; `bin`; `.ssh/authorized_keys`, `.ssh/authorized_keys2`, `.ssh/config`, `.ssh/rc`, `.ssh/environment`; the start-up files of bash, zsh, csh, tcsh, ksh and fish (`.bashrc`, `.profile`, `.zshrc` and the rest), `.login`, `.logout`, `.pam_environment`, `.forward`; X and desktop sessions (`.xinitrc`, `.xsession`, `.xsessionrc`, `.xprofile`, `.Xclients`, `.config/autostart`, `.config/autostart-scripts`, `.config/plasma-workspace`) and the configurations of i3, sway, Hyprland, awesome, Openbox, bspwm, Qtile, xmonad, river, labwc, niri, Fluxbox and herbstluftwm; `.config/systemd`, `.config/environment.d`, `.local/share/systemd`; `.gitconfig`, `.config/git`; `.aws/config` (a `credential_process` line names a command the AWS CLI and SDKs run), `.aws/cli` (a `!` alias runs a shell command; plugins load code), `.azure/cliextensions` (the Azure CLI loads extensions from it as Python) and `.azure/config` (its `dev_sources` names more such directories); `.local/lib`, `.local/bin` |
 | macOS | as Linux, and `/System`, `/Library`, `/private/etc`, `/private/var/run`, `/private/var/at` | as Linux, and `Library/LaunchAgents`, `Library/LaunchDaemons` |
-| Windows (any drive) | `C:\Windows`, `C:\Program Files*`, `C:\ProgramData\f0-deception`, `C:\ProgramData\ssh`, `C:\ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp` | `AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup`, `Start Menu`, `WindowsPowerShell`, `PowerShell`, `.ssh/authorized_keys`, `.ssh/config`, `AppData/Local/Microsoft/WindowsApps`, `.gitconfig`, `.config/git`, `.aws/config`, `.aws/cli`, `.azure/cliextensions`, `.f0-deception`, `Word/STARTUP`, `Excel/XLSTART`, `Microsoft/Templates`, `bin`, and the legacy link names `Documents and Settings`, `All Users`, `Default User`, `Application Data`, `Local Settings`, `My Documents` |
+| Windows (any drive) | `C:\Windows`, `C:\Program Files*`, `C:\ProgramData\f0-deception`, `C:\ProgramData\ssh`, `C:\ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp` | `AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup`, `Start Menu`, `WindowsPowerShell`, `PowerShell`, `.ssh/authorized_keys`, `.ssh/config`, `AppData/Local/Microsoft/WindowsApps`, `.gitconfig`, `.config/git`, `.aws/config`, `.aws/cli`, `.azure/cliextensions`, `.azure/config`, `.f0-deception`, `Word/STARTUP`, `Excel/XLSTART`, `Microsoft/Templates`, `bin`, and the legacy link names `Documents and Settings`, `All Users`, `Default User`, `Application Data`, `Local Settings`, `My Documents` |
 
 The exact entries are in the shared file. Before any list, the rule
 refuses a path that is empty, longer than 400 characters, not absolute,
