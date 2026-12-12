@@ -150,6 +150,8 @@ agents.push(old);
 // results carry agent text: a refusal and an "already present" note.
 const broken = await enrollAgent(BROKEN);
 agents.push(broken);
+// A record first: an agent that has reported none is sent no deployment (409 agent_too_old).
+await beat(broken);
 const doc = await apiJson("/api/v1/tokens", { method: "POST", body: JSON.stringify({ type: "word_doc", memo: `e2e-crumb-deploy-${RUN}` }) });
 tokens.push(doc.id);
 const deployTo = () =>
@@ -395,11 +397,29 @@ try {
     }
   });
 
-  await check("an agent without a host-write record cannot plant, and says why", async () => {
+  await check("an agent without a host-write record says so in the drawer, cannot plant, and a deploy's refusal shows at the form", async () => {
     const drawer = await openDrawer(page, OLD);
-    await drawer.getByText(/this agent's release cannot plant breadcrumbs/).waitFor();
+    const NO_RECORD = "This agent has not reported a host-write record: it is of an earlier release, or has not sent a heartbeat since it was enrolled. Nothing new is written on it until it does.";
+    const warning = drawer.getByTestId("host-writes-warning");
+    await warning.getByText(NO_RECORD, { exact: false }).waitFor();
+    if ((await warning.getAttribute("data-state")) !== "none") throw new Error("the drawer's notice is not the no-record one");
+    await drawer.getByText(`Planting is off. ${NO_RECORD}`).waitFor();
     if (!(await inactive(form(drawer).plant))) throw new Error("plant is enabled");
     await drawer.getByText("No breadcrumbs yet: plant one above.").waitFor();
+    // The API's 409 agent_too_old, at the deploy form (no stub: this agent
+    // has no record), with a token that is a file to deploy.
+    const deploySection = drawer
+      .locator("div.space-y-2")
+      .filter({ has: page.getByRole("heading", { name: "Deploy token to host" }) })
+      .last();
+    await deploySection.getByRole("combobox").click();
+    await page.getByRole("option", { name: new RegExp(`e2e-crumb-deploy-${RUN}`) }).click();
+    await drawer.getByLabel("Target directory", { exact: true }).fill("/home/alice/Documents");
+    await drawer.getByRole("button", { name: "deploy", exact: true }).click();
+    await drawer.getByRole("alert").filter({ hasText: `Not deployed: ${NO_RECORD}` }).waitFor();
+    const toasts = (await page.locator("[data-sonner-toast]").allTextContents()).join(" ");
+    if (/agent_too_old/.test(toasts)) throw new Error(`the refusal went to a toast: ${toasts}`);
+    await page.keyboard.press("Escape");
   });
 
   await check("agent text is shown inert and cut short: the host writer's error, deployment results, a breadcrumb's error", async () => {
@@ -596,13 +616,13 @@ try {
     const abandonButton = r.getByRole("button", { name: "Abandon…", exact: true });
     await abandonButton.click();
     const confirmGroup = r.getByRole("group", { name: "Confirm abandon" });
-    await confirmGroup.getByText(/The file stays on the host, and it still holds a credential that looks like it works/).waitFor();
+    await confirmGroup.getByText(/^The file was left on the host, and it still holds a credential that looks like it works/).waitFor();
     await page.keyboard.press("Enter"); // the focused cancel
     await confirmGroup.waitFor({ state: "detached" });
     if (!(await focusedSoon(abandonButton))) throw new Error("focus did not return to Abandon after cancel");
     await abandonButton.click();
     await r.getByRole("button", { name: "confirm abandon", exact: true }).click();
-    await page.getByText(/Abandoned: the file stays on the host/).first().waitFor();
+    await page.getByText(/Abandoned: the file was left on the host, and the agent is no longer asked to remove it/).first().waitFor();
     await r.getByText("abandoned", { exact: true }).waitFor();
     if (!(await focusedSoon(r.getByText("abandoned", { exact: true })))) throw new Error("focus did not return to the row after abandon");
     // The API's note, naming why the file was left.
@@ -611,16 +631,43 @@ try {
       if ((await r.getByRole("button", { name, exact: true }).count()) !== 0) throw new Error(`an abandoned breadcrumb offers ${name}`);
     }
     await page.keyboard.press("Escape");
+
+    // A removal never confirmed (the agent does not answer): Abandon is
+    // offered while it is requested, and says when it is the right thing.
+    const rdp = listed.find((c) => c.kind === "rdp_file");
+    if (!rdp) throw new Error("no rdp_file breadcrumb");
+    drawer = await openDrawer(page, PLANTER);
+    r = crumbRow(drawer, rdp.path);
+    await r.getByRole("button", { name: "Retire", exact: true }).click();
+    await r.getByRole("button", { name: "confirm retire", exact: true }).click();
+    await r.getByText("removal requested", { exact: true }).waitFor();
+    await r.getByRole("button", { name: "Abandon…", exact: true }).click();
+    const unconfirmed = r.getByTestId("abandon-confirm-text");
+    if ((await unconfirmed.getAttribute("data-from")) !== "retiring") throw new Error("the confirmation is not the one for a removal requested");
+    await unconfirmed.getByText(/^Do this only when the host is gone or its agent will never answer: an agent that is merely slow removes the file/).waitFor();
+    await unconfirmed.getByText(/its agent never confirmed the removal/).waitFor();
+    await r.getByRole("button", { name: "confirm abandon", exact: true }).click();
+    await page.getByText(/Abandoned: the file may still be on the host, since its agent never confirmed the removal/).first().waitFor();
+    await r.getByText("abandoned", { exact: true }).waitFor();
+    await r.getByText(/the file may still be on the host, since its agent never confirmed the removal/).first().waitFor();
+    // The API's note, with the code it gives such a removal, never a refusal it did not have.
+    await r.getByText(/may still be on the host of agent .*never confirmed its removal \(unconfirmed\)/).waitFor();
+    // An answer the agent sends later changes nothing.
+    const late = (await beat(planter)).removals?.find((x) => x.path === rdp.path);
+    if (late) await beat(planter, { removal_results: [{ id: late.id, outcome: "removed" }] });
+    await drawer.getByTitle("refresh breadcrumbs").click();
+    await page.waitForTimeout(500);
+    await r.getByText("abandoned", { exact: true }).waitFor();
+    await page.keyboard.press("Escape");
   });
 
-  await check("states in words: an orphaned breadcrumb cannot be retired from here; an absent target says so", async () => {
+  await check("states in words: an orphaned breadcrumb cannot be retired from here; an absent target says so; refusals as the agent means them; a cut list says what it holds", async () => {
     const crumbsUrl = (url) => url.pathname === `/api/v1/agents/${planter.agentId}/breadcrumbs`;
     await page.route(crumbsUrl, async (route) => {
       if (route.request().method() !== "GET") return route.fallback();
       const res = await route.fetch();
       const rows = await res.json();
       const first = rows[0];
-      rows.push({ ...first, id: "brc_e2eorphan", path: `/home/alice/notes/orphan-${RUN}.txt`, state: "orphaned", stateError: null });
       rows.push({
         ...first,
         id: "brc_e2eabsent",
@@ -629,7 +676,25 @@ try {
         stateError: null,
         target: { ...first.target, present: false },
       });
-      await route.fulfill({ response: res, json: rows });
+      rows.push({
+        ...first,
+        id: "brc_e2einuse",
+        path: `/home/alice/notes/inuse-${RUN}.txt`,
+        state: "retire_refused",
+        stateError: `refused: path refused (in_use): /home/alice/notes/inuse-${RUN}.txt was written by this agent but could not be removed now`,
+      });
+      rows.push({
+        ...first,
+        id: "brc_e2enewreason",
+        path: `/home/alice/notes/newreason-${RUN}.txt`,
+        state: "refused",
+        stateError: "path refused (newer_reason): a reason this console does not know",
+      });
+      // Last, as the API orders them: the final ones after every live one.
+      rows.push({ ...first, id: "brc_e2eorphan", path: `/home/alice/notes/orphan-${RUN}.txt`, state: "orphaned", stateError: null });
+      const headers = { ...res.headers(), "x-total-count": String(rows.length + 500) };
+      delete headers["content-length"];
+      await route.fulfill({ response: res, json: rows, headers });
     });
     try {
       const drawer = await openDrawer(page, PLANTER);
@@ -639,6 +704,15 @@ try {
       if ((await orphan.getByRole("button", { name: "Retire" }).count()) !== 0) throw new Error("an orphaned breadcrumb offers Retire");
       const absent = crumbRow(drawer, `absent-${RUN}`);
       await absent.getByText("absent", { exact: true }).waitFor();
+      await crumbRow(drawer, `inuse-${RUN}`)
+        .getByText("Another program has the file open or locked, or access to it is denied: it is left as it is; ask again once it is free.")
+        .waitFor();
+      const unknown = crumbRow(drawer, `newreason-${RUN}`);
+      await unknown.getByText("The agent refused it (newer_reason): see the agent's message below.").waitFor();
+      await unknown.getByText("a reason this console does not know", { exact: false }).waitFor();
+      const cut = drawer.getByTestId("agent-breadcrumbs-cut");
+      await cut.getByText(/of this agent's \d+ breadcrumbs are shown: every one not yet retired, then the newest retired, orphaned or abandoned ones/).waitFor();
+      await cut.getByRole("link", { name: "See them on the Breadcrumbs page" }).waitFor();
       await page.keyboard.press("Escape");
     } finally {
       await page.unroute(crumbsUrl);
@@ -788,7 +862,15 @@ try {
     await page.goto(`${CONSOLE}/agents`);
     await row(page, PLANTER).locator("input[type=checkbox]").check();
     await page.getByRole("button", { name: "retire permanently…" }).click();
-    await page.getByTestId("retire-agents-warning").getByText(/^\d+ breadcrumbs? not yet retired: their files stay on the host/).waitFor();
+    const counted = await fetchPaced(`${API}/api/v1/breadcrumbs?agent=${planter.agentId}&state=pending,planted,refused,retiring,retire_refused`, {
+      headers: { authorization: `Bearer ${KEY}` },
+    });
+    const live = counted.headers.get("x-total-count");
+    if (!counted.ok || live === null) throw new Error(`the live count answers ${counted.status}`);
+    await page
+      .getByTestId("retire-agents-warning")
+      .getByText(new RegExp(`^${live} breadcrumbs? not yet retired: their files stay on the host`))
+      .waitFor();
     await page.getByRole("button", { name: "cancel", exact: true }).click();
     await page.getByRole("button", { name: "clear", exact: true }).click();
 
@@ -799,7 +881,7 @@ try {
       .getByText(/^1 breadcrumb not yet retired: their files stay on the host and can no longer be removed from the console/)
       .waitFor();
     await drawer.getByRole("button", { name: "retire agent", exact: true }).click();
-    await page.getByText("agent retired").first().waitFor();
+    await page.getByText("agent retired; 1 breadcrumb file left on its host: see Breadcrumbs").first().waitFor();
 
     await page.getByRole("link", { name: "Breadcrumbs" }).click();
     await page.getByRole("heading", { name: "Breadcrumbs", level: 1 }).waitFor();
@@ -816,8 +898,8 @@ try {
     for (const name of ["Retire", "Abandon…"]) {
       if ((await orphan.getByRole("button", { name, exact: true }).count()) !== 0) throw new Error(`an orphaned row offers ${name}`);
     }
-    const abandoned = rows.filter({ hasText: "abandoned" }).first();
-    await abandoned.getByText(/the file was left on the host \(remove it there by hand\)/).waitFor();
+    await rows.filter({ hasText: /Its refused removal was given up/ }).first().getByText(/the file was left on the host \(remove it there by hand/).waitFor();
+    await rows.filter({ hasText: /before the agent confirmed it/ }).first().getByText(/the file may still be on the host/).waitFor();
     const states = await rows.evaluateAll((els) => els.map((e) => e.querySelector("[id^=breadcrumb-state-]")?.textContent));
     if (states.some((x) => x !== "orphaned" && x !== "abandoned")) throw new Error(`the filter shows ${states.join(", ")}`);
 
@@ -943,6 +1025,20 @@ try {
 } finally {
   await browser.close();
   if (csp) csp.stop();
+  // The incidents this suite raised (a captured breadcrumb password makes
+  // one critical) are acknowledged, so a suite run after it (dashboard-ui)
+  // finds no unacknowledged one of ours. Before the agents go: an
+  // incident names the agent that reported it.
+  await check("teardown acknowledges every incident this suite raised", async () => {
+    const ours = new Set(agents.map((a) => a.agentId));
+    const mine = (i) => ours.has(i.agentId) || tokens.includes(i.tokenId);
+    for (let round = 0; round < 5; round++) {
+      const open = (await apiJson("/api/v1/incidents?acknowledged=false&limit=500")).filter(mine);
+      if (open.length === 0) return;
+      await apiJson("/api/v1/incidents/bulk-ack", { method: "POST", body: JSON.stringify({ ids: open.map((i) => i.id) }) });
+    }
+    throw new Error("incidents of this suite are still unacknowledged");
+  });
   for (const a of agents) await apiJson(`/api/v1/agents/${a.agentId}`, { method: "DELETE" }).catch(() => {});
   for (const id of tokens) await apiJson(`/api/v1/tokens/${id}`, { method: "DELETE" }).catch(() => {});
   for (const id of keys) await apiJson(`/api/v1/auth/keys/${id}`, { method: "DELETE" }).catch(() => {});
