@@ -153,3 +153,32 @@ func through(d *net.Dialer) {}
 type listener struct {
 	ln net.Listener
 }
+
+// A Windows function reached by name from a DLL is beyond every rule above
+// (CreateProcessW, WinExec, connect): only the names in use are allowed.
+
+// ok: sensors-no-dynamic-dll
+var procReOpenFile = windows.NewLazySystemDLL("kernel32.dll").NewProc("ReOpenFile")
+
+// ruleid: sensors-no-dynamic-dll
+var procCreate = windows.NewLazySystemDLL("kernel32.dll").NewProc("CreateProcessW")
+
+// ruleid: sensors-no-dynamic-dll
+var lazy = windows.NewLazyDLL("user32.dll")
+
+// ruleid: sensors-no-dynamic-dll
+var lazySys = syscall.NewLazyDLL("ws2_32.dll")
+
+func loadByName(name string) {
+	// ruleid: sensors-no-dynamic-dll
+	d, _ := windows.LoadDLL("kernel32.dll")
+	// ruleid: sensors-no-dynamic-dll
+	_ = syscall.MustLoadDLL("kernel32.dll")
+	// ruleid: sensors-no-dynamic-dll
+	_, _ = d.FindProc(name)
+	// ruleid: sensors-no-dynamic-dll
+	_, _ = windows.LoadLibrary("shell32.dll")
+	sys := windows.NewLazySystemDLL("kernel32.dll")
+	// ruleid: sensors-no-dynamic-dll
+	_ = sys.NewProc(name)
+}

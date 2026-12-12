@@ -150,6 +150,13 @@ canary sensors-no-exec-in-handler agent/internal/hostwrite/__semgrep_canary.go a
   'package hostwrite\n\nimport "syscall"\n\nfunc canary() { _, _ = syscall.ForkExec("/bin/true", nil, nil) }\n'
 canary sensors-no-exec-in-handler agent/internal/deploy/__semgrep_canary.go agent/internal/deploy \
   'package deploy\n\nimport "golang.org/x/sys/unix"\n\nfunc canary() error { return unix.Exec("/bin/true", nil, nil) }\n'
+# A Windows function reached by name from a DLL: only the names in use.
+canary sensors-no-dynamic-dll agent/internal/hostwrite/__semgrep_canary.go agent/internal/hostwrite \
+  'package hostwrite\n\nimport "golang.org/x/sys/windows"\n\nvar canary = windows.NewLazySystemDLL("kernel32.dll").NewProc("WinExec")\n'
+canary sensors-no-dynamic-dll agent/internal/sensors/__semgrep_canary.go agent/internal/sensors \
+  'package sensors\n\nimport "syscall"\n\nvar canary = syscall.NewLazyDLL("ws2_32.dll")\n'
+canary sensors-no-dynamic-dll agent/internal/deploy/__semgrep_canary.go agent/internal/deploy \
+  'package deploy\n\nimport "golang.org/x/sys/windows"\n\nfunc canary() { _, _ = windows.LoadDLL("shell32.dll") }\n'
 canary shell-no-host-access agent/internal/sensors/shell_semgrep_canary.go agent/internal/sensors \
   'package sensors\n\nimport "golang.org/x/sys/unix"\n\nvar canary = unix.Getpid\n'
 canary shell-no-host-access agent/internal/sensors/shell_semgrep_canary.go agent/internal/sensors \
