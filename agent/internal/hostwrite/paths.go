@@ -50,7 +50,7 @@ var unixSequences = []string{
 	".xprofile", ".pam_environment", ".forward",
 	".config/autostart", ".config/systemd", ".config/environment.d", ".local/share/systemd",
 	".bash_aliases", ".bashrc.d", ".bash_completion", ".local/share/bash-completion", ".kshrc", ".config/fish",
-	".config/plasma-workspace", ".gitconfig", ".config/git", ".aws/config", ".local/lib", ".local/bin", "bin",
+	".config/plasma-workspace", ".gitconfig", ".config/git", ".aws/config", ".aws/cli", ".azure/cliextensions", ".local/lib", ".local/bin", "bin",
 	".Xclients", ".config/autostart-scripts", ".config/i3", ".i3", ".config/sway", ".config/hypr", ".config/awesome",
 	".config/openbox", ".config/bspwm", ".config/qtile", ".xmonad", ".config/xmonad", ".config/river", ".config/labwc",
 	".config/niri", ".fluxbox", ".config/herbstluftwm",
@@ -67,7 +67,9 @@ func concat(a []string, b ...string) []string {
 // every start-up location known to run a file a user did not run (shell
 // start-up files, autostart, systemd and launchd, polkit's local authority,
 // window managers' configurations, git's configuration, the AWS config file
-// (a credential_process line in it names a command the CLI and SDKs run),
+// (a credential_process line in it names a command the CLI and SDKs run) and
+// the AWS CLI's directory (a `!` alias runs a shell command; plugins load
+// code), the Azure CLI's extensions (Python it loads),
 // Python's .pth files,
 // bin directories at any depth on every platform, PowerShell profiles and
 // Office start-up folders wherever they are). The directories on a host's
@@ -101,6 +103,8 @@ var Deny = map[string]DenyList{
 			".gitconfig",
 			".config/git",
 			".aws/config",
+			".aws/cli",
+			".azure/cliextensions",
 			"Documents and Settings",
 			"All Users",
 			"Default User",
