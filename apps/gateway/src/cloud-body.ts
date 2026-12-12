@@ -49,9 +49,10 @@ export const CLOUD_BODY_DEADLINE_MS = 10_000;
 export const MAX_CLOUD_BODIES_IN_FLIGHT = 64;
 
 /**
- * Cloud bodies read at once from one source (an address, an IPv6 /64). One
- * more is answered 503 like the global cap, so a single sender holding
- * stalled bodies cannot take the slots a provider's events need.
+ * Cloud bodies read at once from one source (an IPv4 address, an IPv6 /48:
+ * cloudSourceKey). One more is answered 503 like the global cap, so a
+ * single sender holding stalled bodies cannot take the slots a provider's
+ * events need.
  */
 export const MAX_CLOUD_BODIES_PER_SOURCE = 4;
 
@@ -172,7 +173,11 @@ function ipv6Groups(addr: string): number[] | null {
  * The key the per-source cap counts under, from the client address the
  * listener resolved (client-ip.ts, trusted proxies included): an IPv4
  * address as it is (also when written IPv4-mapped), an IPv6 address by its
- * /64, anything else as given, cut to 64 characters.
+ * /48, anything else as given, cut to 64 characters. A /48, not a /64: one
+ * routed /48 (a tunnel broker gives one away) holds 65 536 /64s, and 16 of
+ * them would hold all MAX_CLOUD_BODIES_IN_FLIGHT slots at 4 each. The alert
+ * throttle's sources stay /64s (apps/api alerts/pipeline.ts): this cap is
+ * the only place an IPv6 sender is a /48.
  */
 export function cloudSourceKey(address: string): string {
   const a = address.trim().toLowerCase();
@@ -180,7 +185,7 @@ export function cloudSourceKey(address: string): string {
   if (isIPv4(mapped)) return mapped;
   const groups = ipv6Groups(a.split("%")[0] ?? "");
   if (groups === null) return a.slice(0, 64);
-  return `${groups.slice(0, 4).map((g) => g.toString(16)).join(":")}::/64`;
+  return `${groups.slice(0, 3).map((g) => g.toString(16)).join(":")}::/48`;
 }
 
 type Collected = { kind: "whole"; bytes: Buffer } | { kind: "too_large" } | { kind: "incomplete"; timedOut: boolean };

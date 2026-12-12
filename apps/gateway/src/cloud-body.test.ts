@@ -708,28 +708,35 @@ describe("the cloud paths over HTTP", () => {
     }
   });
 
-  it("an IPv6 /64 is one source", async () => {
+  it("an IPv6 /48 is one source for the in-flight cap (16 /64s of one sender cannot hold every slot)", async () => {
     expect(cloudSourceKey("2001:db8:1:2::a")).toBe(cloudSourceKey("2001:db8:1:2:ffff:ffff:ffff:ffff"));
+    // Two addresses in different /64s of one /48 share the cap.
+    expect(cloudSourceKey("2001:db8:1:2::1")).toBe(cloudSourceKey("2001:db8:1:3::1"));
+    expect(cloudSourceKey("2001:db8:1::1")).toBe(cloudSourceKey("2001:db8:1:ffff:ffff:ffff:ffff:ffff"));
+    expect(cloudSourceKey("2001:db8:1:2::1")).toBe("2001:db8:1::/48");
     expect(cloudSourceKey("2001:0db8:0001:0002:0000:0000:0000:000a")).toBe(cloudSourceKey("2001:db8:1:2::1"));
     expect(cloudSourceKey("2001:DB8:1:2::1")).toBe(cloudSourceKey("2001:db8:1:2::1"));
     expect(cloudSourceKey("2001:db8:1:2::1%eth0")).toBe(cloudSourceKey("2001:db8:1:2::1"));
     expect(cloudSourceKey("2001:db8:1:2::192.0.2.1")).toBe(cloudSourceKey("2001:db8:1:2::1"));
     expect(cloudSourceKey("::1")).toBe(cloudSourceKey("::2"));
-    expect(cloudSourceKey("2001:db8:1:3::1")).not.toBe(cloudSourceKey("2001:db8:1:2::1"));
-    expect(cloudSourceKey("2001:db8::1")).not.toBe(cloudSourceKey("2001:db8:0:1::1"));
+    // Different /48s do not.
+    expect(cloudSourceKey("2001:db8:2::1")).not.toBe(cloudSourceKey("2001:db8:1::1"));
+    expect(cloudSourceKey("2001:db8::1")).not.toBe(cloudSourceKey("2001:db8:1::1"));
+    expect(cloudSourceKey("2001:db9:1::1")).not.toBe(cloudSourceKey("2001:db8:1::1"));
     // IPv4, also when written as IPv4-mapped IPv6: one address, one source.
     expect(cloudSourceKey("192.0.2.1")).not.toBe(cloudSourceKey("192.0.2.2"));
     expect(cloudSourceKey("::ffff:192.0.2.1")).toBe(cloudSourceKey("192.0.2.1"));
+    expect(cloudSourceKey("::ffff:192.0.2.1")).toBe("192.0.2.1");
 
     const s = await start({ trusted: true });
     const held: Exchange[] = [];
     try {
-      for (const a of ["2001:db8:1:2::a", "2001:db8:1:2::b", "2001:db8:1:2:1::c", "2001:db8:1:2:ffff::d"]) held.push(stall(s.port, a));
+      for (const a of ["2001:db8:1:2::a", "2001:db8:1:3::b", "2001:db8:1:4:1::c", "2001:db8:1:ffff::d"]) held.push(stall(s.port, a));
       await vi.waitFor(() => expect(cloudBodiesInFlight()).toBe(4));
       expect(cloudBodySources()).toBe(1);
-      expect((await stall(s.port, "2001:db8:1:2:abcd::1").answer).status).toBe(503);
-      // The next /64 is another source.
-      held.push(stall(s.port, "2001:db8:1:3::1"));
+      expect((await stall(s.port, "2001:db8:1:abcd::1").answer).status).toBe(503);
+      // The next /48 is another source.
+      held.push(stall(s.port, "2001:db8:2::1"));
       await vi.waitFor(() => expect(cloudBodiesInFlight()).toBe(5));
       expect(cloudBodySources()).toBe(2);
     } finally {
