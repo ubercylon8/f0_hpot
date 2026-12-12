@@ -23,3 +23,6 @@ func ChangeTime(fi fs.FileInfo) (time.Time, bool) {
 }
 
 func withChangeTime(_ *os.File, fi fs.FileInfo) fs.FileInfo { return fi }
+
+// plainInfo is fi itself: only Windows wraps what Stat returns.
+func plainInfo(fi fs.FileInfo) fs.FileInfo { return fi }

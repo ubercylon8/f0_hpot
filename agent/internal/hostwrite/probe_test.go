@@ -39,7 +39,7 @@ func TestSetTimesAndStatOnARecordedFile(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !near(fi.ModTime(), mtime) || !fi.ModTime().Equal(byName.ModTime()) || !os.SameFile(fi, byName) {
+		if !near(fi.ModTime(), mtime) || !fi.ModTime().Equal(byName.ModTime()) || !os.SameFile(plainInfo(fi), byName) {
 			t.Fatalf("%s: mtime %v by the writer, %v by name; want %v", p, fi.ModTime(), byName.ModTime(), mtime)
 		}
 		if err := f.w.ReadProbe(p); err != nil {
