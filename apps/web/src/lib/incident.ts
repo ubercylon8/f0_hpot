@@ -48,8 +48,9 @@ const SESSION_TRUNCATED: Readonly<Record<string, string>> = {
 
 /**
  * The notes a shell report carries: its command cut short, a line left
- * open, the network targets it named (as expanded), the file it read,
- * and a password masked in its text (the value is held in the vault).
+ * open, the network targets it named (as expanded), the file it read (a
+ * report from an agent before file_read events), and a password masked in
+ * its text (the value is held in the vault).
  */
 function shellNotes(d: Record<string, unknown>, password: CapturedEntry | undefined): string[] {
   const notes: string[] = [];
@@ -107,8 +108,13 @@ export function incidentSummary(i: Incident): IncidentSummary {
       const cmd = str("command");
       extra = [cmd ? `command: ${cmd}` : "", ...shellNotes(d, undefined)].filter(Boolean).join(" · ");
     } else if (event === "file_read") {
-      label = `${sensor}: file read "${str("file") ?? "?"}" on ${str("share") ?? "?"}`;
-      extra = account();
+      // The share's name for the SMB sensor; the SSH shell has none. A
+      // token's file names its token.
+      const share = str("share");
+      const token = str("artifact_of");
+      label = `${sensor}: file read "${str("file") ?? "?"}"` + (share ? ` on ${share}` : "") + (token ? `, token ${token}` : "");
+      const user = str("user");
+      extra = account() || (user ? `by "${user}"` : "");
     } else if (event === "share_listed") {
       const files = d["files"];
       const n = Array.isArray(files) ? files.length : undefined;
@@ -157,7 +163,7 @@ export function incidentSummary(i: Incident): IncidentSummary {
         (selected && selected !== "none" ? `, ${selected} selected` : ", no protocol selected");
       const requested = d["requested_protocols"];
       if (Array.isArray(requested)) extra = `requested: ${requested.filter((x) => typeof x === "string").join(", ") || "none"}`;
-    } else if (event === "ntlm_credentials" || event === "credssp_credentials") {
+    } else if (event === "ntlm_credentials" || event === "credssp_credentials" || event === "legacy_credentials") {
       label = `${sensor}: CAPTURED credentials ${str("domain") ?? ""}\\${str("username") ?? "?"}`;
       const hash = capturedAs("hashcat");
       extra = hash ? capturedLine(hash) : "";

@@ -55,8 +55,14 @@ export const SENSOR_PERSONAS = [
   "samba-ubuntu-2204",
 ] as const;
 
-/** Sensor kinds whose advertised server identity is configurable. */
+/** Sensor kinds whose advertised server identity (persona, domain) is configurable. */
 export const IDENTITY_KINDS = new Set(["smb", "rdp"]);
+
+/**
+ * Sensor kinds that take a host name: the identity kinds, and the SSH
+ * sensor, whose shell shows it in its prompt, `hostname` and /etc/hostname.
+ */
+export const HOSTNAME_KINDS = new Set([...IDENTITY_KINDS, "ssh"]);
 
 export function fieldsFor(kind: string): readonly SensorField[] {
   const known = sensorKindSchema.safeParse(kind);
@@ -225,7 +231,8 @@ export interface Refusal {
 function shows(r: SensorRowState, key: string): boolean {
   if (key === "token_id") return true;
   if (key === "files") return FILE_KINDS.has(r.kind);
-  if (key === "persona" || key === "domain" || key === "hostname") return IDENTITY_KINDS.has(r.kind);
+  if (key === "persona" || key === "domain") return IDENTITY_KINDS.has(r.kind);
+  if (key === "hostname") return HOSTNAME_KINDS.has(r.kind);
   return (fieldsFor(r.kind) as readonly string[]).includes(key);
 }
 

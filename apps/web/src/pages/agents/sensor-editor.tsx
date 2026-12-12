@@ -13,6 +13,7 @@ import { Switch } from "@/components/ui/switch";
 import { DecoyFilesEditor } from "./decoy-files-editor.js";
 import {
   FILE_KINDS,
+  HOSTNAME_KINDS,
   IDENTITY_KINDS,
   NONE_UNDELIVERED,
   SENSOR_PERSONAS,
@@ -305,33 +306,37 @@ export function SensorEditor({
                 </span>
               </div>
             )}
-            {r.advanced && IDENTITY_KINDS.has(r.kind) && (
+            {r.advanced && HOSTNAME_KINDS.has(r.kind) && (
               <div className="flex flex-wrap items-center gap-2 pl-2 text-xs text-faint">
                 <span>advertises as</span>
-                <select
-                  id={fieldId(i, "persona")}
-                  aria-label={`sensor ${i + 1} persona`}
-                  aria-invalid={invalid(i, "persona")}
-                  aria-describedby={describedBy(i, "persona")}
-                  value={r.persona}
-                  onChange={(e) => update(i, { persona: e.target.value })}
-                  className={`${selectClass} h-7 w-48 text-xs`}
-                >
-                  <option value="">windows-server-2019 (default)</option>
-                  {SENSOR_PERSONAS.map((p) => (
-                    <option key={p} value={p}>{p}</option>
-                  ))}
-                </select>
-                <Input
-                  id={fieldId(i, "domain")}
-                  aria-label={`sensor ${i + 1} domain`}
-                  aria-invalid={invalid(i, "domain")}
-                  aria-describedby={describedBy(i, "domain")}
-                  placeholder="WORKGROUP"
-                  value={r.domain}
-                  onChange={(e) => update(i, { domain: e.target.value })}
-                  className="h-7 w-32 font-mono text-xs"
-                />
+                {IDENTITY_KINDS.has(r.kind) && (
+                  <>
+                    <select
+                      id={fieldId(i, "persona")}
+                      aria-label={`sensor ${i + 1} persona`}
+                      aria-invalid={invalid(i, "persona")}
+                      aria-describedby={describedBy(i, "persona")}
+                      value={r.persona}
+                      onChange={(e) => update(i, { persona: e.target.value })}
+                      className={`${selectClass} h-7 w-48 text-xs`}
+                    >
+                      <option value="">windows-server-2019 (default)</option>
+                      {SENSOR_PERSONAS.map((p) => (
+                        <option key={p} value={p}>{p}</option>
+                      ))}
+                    </select>
+                    <Input
+                      id={fieldId(i, "domain")}
+                      aria-label={`sensor ${i + 1} domain`}
+                      aria-invalid={invalid(i, "domain")}
+                      aria-describedby={describedBy(i, "domain")}
+                      placeholder="WORKGROUP"
+                      value={r.domain}
+                      onChange={(e) => update(i, { domain: e.target.value })}
+                      className="h-7 w-32 font-mono text-xs"
+                    />
+                  </>
+                )}
                 <Input
                   id={fieldId(i, "hostname")}
                   aria-label={`sensor ${i + 1} host name`}
@@ -342,7 +347,11 @@ export function SensorEditor({
                   onChange={(e) => update(i, { hostname: e.target.value })}
                   className="h-7 w-40 font-mono text-xs"
                 />
-                <span>set the domain to blend into a real AD estate</span>
+                <span>
+                  {IDENTITY_KINDS.has(r.kind)
+                    ? "set the domain to blend into a real AD estate"
+                    : "the host name the shell shows in its prompt"}
+                </span>
               </div>
             )}
             {FILE_KINDS.has(r.kind) && (
