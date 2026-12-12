@@ -299,6 +299,16 @@ row.
 render into the artifact's display label and are otherwise unused by
 `matchTrigger`.
 
+**Each breadcrumb gets its own.** Planting a breadcrumb
+([`docs/USER-GUIDE.md`](USER-GUIDE.md#breadcrumbs)) creates a `honeypot`
+token named `<hostname> · breadcrumb <kind>` (config
+`sensor: planted_credential`), bound to the planting agent. The agent
+reports reads and changes of the planted file (`bait_file_touched`) and
+its deletion (`bait_file_deleted`) against it, and the newest such incident is the breadcrumb's "last
+read". While it is paused or revoked those reports are not recorded.
+It does not carry the credential's use: that is an incident on the
+target honeypot's token, linked to the breadcrumb.
+
 > **One SSH session produces several incidents.** The SSH sensor reports
 > the login (`credential_attempt`, or `publickey_attempt` for a refused
 > key), then one `command` incident for each command run after it, plus

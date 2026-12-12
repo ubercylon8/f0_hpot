@@ -161,11 +161,13 @@ caller's role applies; it reads at most 1 MiB of a request and listens on
 `127.0.0.1` unless `F0_MCP_HOST` says otherwise. The transport is plain
 HTTP: on any other address, put TLS in front of it.
 
-Its eight tools list and create tokens, revoke a token (it stops
+Its nine tools list and create tokens, revoke a token (it stops
 detecting; its history is kept), list incidents, read one and
-acknowledge it, list agents and summarise the platform. None hard-deletes
+acknowledge it, list agents, list breadcrumbs (`list_breadcrumbs`: never
+a password or a planted file) and summarise the platform. None hard-deletes
 a token or an incident, retires an agent, changes a sensor or a channel,
-or reveals a captured credential. An id in a tool's arguments is checked
+plants, retires or reveals a breadcrumb, or reveals a captured
+credential. An id in a tool's arguments is checked
 against the shape the API gives ids and percent-encoded before any request
 is made, so it cannot point a tool at another route
 (`apps/mcp/src/tools.test.ts`). The key's role is the only other limit,
@@ -237,8 +239,14 @@ request can grow the table by more than that a row.
   a value) and whether the destination changed;
 - an incident posted by hand with a console key or the admin token;
 - an agent enrolled, an enrollment refused, an agent report refused;
+- a breadcrumb planted, retired, abandoned or its password revealed
+  (`breadcrumb.plant`, `.retire`, `.abandon`, `.reveal`; a reveal's row,
+  written first as for a credential reveal, never holds the password),
+  and each change of a breadcrumb's state that its agent reports
+  (`breadcrumb.state`, below);
 - start-up events: open mode in effect, plaintext mode in effect, secrets
-  sealed, master key rotated; and each retention run that deleted
+  sealed, master key rotated, breadcrumb passwords keyed again
+  (`system.breadcrumb_keys_rekeyed`); and each retention run that deleted
   anything.
 
 **Not recorded:** other reads; a request refused with `401` (no
@@ -253,7 +261,14 @@ the table: a refused agent report writes at most one row a minute per
 agent and token, and five a minute per agent; a refused enrollment at most
 one a minute per address and hostname, and five a minute per address. The
 next row written carries `suppressed: <n>`, the number of refusals that
-got none.
+got none. An agent drives a breadcrumb's state, so `breadcrumb.state` is
+bounded the same way: a change of state gets a row when none was written
+for that breadcrumb in the last minute, a change of its error text alone
+when none was in the last 10 minutes, and each row counts the changes it
+stands for (`suppressed`, `errorSuppressed`). A change held back is kept
+in memory and written later (by the next heartbeat, a timer, or a clean
+shutdown), so the last state reached is in the log unless the API is
+killed before then (`apps/api/src/breadcrumbs/deliver.ts`).
 
 `GET /api/v1/audit` (`audit:read`) returns rows newest first, 50 by
 default and at most 200 a page, paged with `before=<id>`, filtered by
@@ -281,9 +296,25 @@ administrators a standing warning in the console.
 | `code_signing_certs.pfx`, `.passphrase` | The Authenticode certificate and its passphrase |
 | `alert_channels.config`, the fields `secret`, `smtp_pass`, `password` and `url` | Channel credentials, and the URL, which for an incoming webhook is itself a credential |
 | `incident_secrets.value` | Captured credentials ([below](#captured-credentials)) |
+| `breadcrumbs.password`, `breadcrumbs.content` | A breadcrumb's password and the file rendered for it, which holds the password ([Breadcrumbs](#breadcrumbs)) |
 
 Access keys, agent keys, enrollment tokens and session ids are stored as
 SHA-256 hashes; the server never needs them back.
+
+A breadcrumb's password is also stored as an HMAC-SHA256, so that ingest
+can find the breadcrumb a captured password belongs to without opening
+every sealed one. With a master key, the HMAC key is derived from it
+(HKDF-SHA256) and never stored; in plaintext mode it is 32 random bytes in
+`pipeline_state` (`breadcrumbs:hmac_key`), deleted at the first start with
+a master key. At every start, rows HMAC'd under another key (after a
+rotation, or once a key is set) are opened and HMAC'd again, 500 a
+transaction, resumed by the next start if interrupted, and recorded as
+`system.breadcrumb_keys_rekeyed`; up to 10,000 rows a start are also
+checked, and one that no longer opens or matches is marked and named in
+a warning (`apps/api/src/breadcrumbs/store.ts`, `keys.ts`). Run one API
+process per database: a second process with another master key HMACs the
+rows again under its own key at its start, and the first then matches
+none of them (it logs a warning that says so).
 
 **Channel secrets are write-only and cannot be redirected.** No route
 returns a channel's `secret`, `smtp_pass` or `password`: they read `•••`.
@@ -456,6 +487,93 @@ history, and otherwise it has to be deleted in the database by hand.
 - The agent's on-disk spool, which holds each trigger unredacted until it
   is sent ([Agent trust](#agent-trust)).
 
+## Breadcrumbs
+
+A breadcrumb is a file planted on an enrolled host that names a honeypot
+and carries a credential made for that breadcrumb alone. Someone with
+`agents:write` plants one (`POST /api/v1/agents/:id/breadcrumbs`): one of
+four kinds (`ssh_config`, `rdp_file`, `credentials_note`, `script`), a
+path on the planting agent's host, and a target, which is a honeypot
+sensor of an enrolled agent named by the sensor's token id. The request
+has no password field: the API draws the password (`crypto.randomInt`;
+every password style carries at least 64 bits, which a test holds it to)
+and renders the file once, at plant time. The file is stored sealed with
+the password (`breadcrumbs.content`), and delivery sends those bytes and
+never renders again. An `.rdp` file carries no password: it names the
+target and the user name only. Among breadcrumbs that are not final, a
+target has each user name once.
+
+**Attribution.** At ingest, after the vault split and with the captured
+values still in memory, the API asks which breadcrumb a captured
+credential came from (`apps/api/src/breadcrumbs/attribute.ts`). It asks
+only for an event posted with an agent key: a console key or the gateway
+gets no attribution, so neither can use ingest to test a guess against
+the breadcrumbs' passwords. The link is by proof of the password, never
+by what the client claims:
+
+1. A clear-text password (an SSH login, a password given to the shell's
+   `sudo`): one HMAC and one indexed lookup, against breadcrumbs in any
+   state.
+2. An NTLM response (SMB, RDP): the breadcrumbs planted with the user name
+   the client sent, the target's first, at most 16; each one's password
+   is opened inside the store and the response checked against it. When
+   the name could be a breadcrumb's, exactly 16 checks are made, however
+   many breadcrumbs have it.
+3. Otherwise, a user name the client sent, on this incident's own token:
+   the breadcrumb planted for that target under that name, a `likely`
+   link.
+
+A proof (1 or 2) makes the incident `critical`, whichever honeypot it
+was used on (`onTarget` says whether it was the breadcrumb's target). A
+user name alone leaves the sensor's severity. The link is stored with
+the incident (`breadcrumb`: the breadcrumb's id, kind and planting host,
+`match`, `proof`, `confidence`, `ambiguous`, its state, `onTarget`, and
+for a user-name link `passwordCheck`: whether a captured password was
+compared with the breadcrumb's and did not match, nothing was captured,
+or it could not be compared) and carried by every alert; it never holds a password, a hash line or an
+HMAC. The first proof of a breadcrumb's password on a token in an hour
+alerts whatever the throttle holds; a user-name link is throttled like
+any other hit, so a spray of common names cannot page the operator with
+the planting host's name.
+
+**Who can read a breadcrumb's password.** In the console, only through
+`POST /api/v1/breadcrumbs/:id/reveal` (`credentials:reveal`), which is
+audited before the value is sent (`500 audit_unavailable` and nothing
+when it cannot be), answered with `cache-control: no-store`, and limited
+to 30 a minute per principal together with the incident reveal. No list,
+plant answer, MCP tool or alert carries it. The breadcrumbs table is
+defined, read and written only in `apps/api/src/breadcrumbs/store.ts`; its
+readers return no password, HMAC, key id or file, except the reveal's
+read and the heartbeat's delivery of an agent's own files, and a test
+holds those to their one caller each. On the host the file holds the
+password in clear, by design, and it travels to the planting agent in
+its heartbeat answers: whoever holds that agent's key receives it.
+Opening the re-enrollment window of an agent that is delivered
+breadcrumbs therefore needs `credentials:reveal` as well
+(`403 breadcrumbs_delivered` otherwise), and a plant is refused while a
+window is open (`409 reenroll_open`). What that does not cover:
+
+- After someone with `credentials:reveal` opens a window, whoever enrolls
+  first under that host name within the hour receives the files: anyone
+  holding an enrollment token.
+- Someone who re-enrolls an agent before anything is planted on it holds
+  its key, and receives what is planted on that agent later.
+- Someone with `agents:write` who can also enroll an agent can plant on
+  an agent of their own and read those files.
+
+Whoever can enroll or re-enroll agents is trusted with the content of
+what is planted on them, as with the hosts themselves.
+
+**Lifecycle.** Retiring a breadcrumb sends its agent a removal; the agent
+removes the file only when it created it and it is unchanged
+([What the console can make an agent write](#what-the-console-can-make-an-agent-write)).
+A removal the agent refuses leaves the breadcrumb `retire_refused`, which
+an operator may abandon: the file stays on the host. Deleting the planting
+agent leaves its breadcrumbs `orphaned`: their files stay on the host, no
+agent can remove them, and they still attribute. Each breadcrumb reports
+reads of its file on a reference token of its own (type `honeypot`),
+bound to the planting agent.
+
 ## Agent trust
 
 **Agent events are agent-only.** An event takes the agent path (the
@@ -521,10 +639,15 @@ forwarding, agent forwarding, X11 and subsystems, and the SMB share is
 read-only, so neither is a stepping stone. Two checks enforce it, over the
 non-test files of `agent/internal/sensors`:
 
-- The Semgrep rules, each tested by a fixture and a canary.
+- The Semgrep rules, each tested by a fixture and a canary. The first
+  three also cover the host writer and the deployments
+  (`agent/internal/hostwrite`, `agent/internal/deploy`).
   `sensors-no-exec-in-handler` refuses calls to `exec.Command`,
-  `exec.CommandContext`, `os.StartProcess`, `syscall.Exec` and
-  `syscall.ForkExec`. `sensors-no-outbound-connection` refuses every
+  `exec.CommandContext`, `os.StartProcess`, `syscall.Exec`,
+  `syscall.ForkExec`, `syscall.StartProcess`, `syscall.CreateProcess`,
+  `syscall.CreateProcessAsUser`, `unix.Exec`, `windows.CreateProcess`,
+  `windows.CreateProcessAsUser` and `windows.ShellExecute`.
+  `sensors-no-outbound-connection` refuses every
   `net.Dial*` and `net.Lookup*`, `tls.Dial`, `tls.DialWithDialer`, any
   `DialContext` call, `http.Get`, `Head`, `Post`, `PostForm` and
   `http.DefaultClient`, a `net` or `http` dialer, resolver, client or
@@ -552,8 +675,10 @@ non-test files of `agent/internal/sensors`:
   `golang.org/x/sys` only `unix` and `windows`, where Semgrep matches
   every sub-package) and the host's time zone.
 
-Neither check refuses `golang.org/x/sys/unix` or `golang.org/x/sys/windows`
-outside the shell's files (`unix.Exec`, `windows.CreateProcess`), the
+The Go test does not refuse `golang.org/x/sys/unix` or
+`golang.org/x/sys/windows` outside the shell's files, so only Semgrep's
+spelling of `unix.Exec` and `windows.CreateProcess` guards those. Neither
+check refuses the
 other datagram and packet calls (`net.ListenUnixgram`, `net.ListenIP`,
 `net.ListenMulticastUDP`, `net.FilePacketConn`, `WriteToUDPAddrPort`,
 `WriteMsgUDPAddrPort`), the sub-packages of `net/rpc`
@@ -605,6 +730,96 @@ longer writes the password to the agent log; it logs the username and the
 commands run. After a Windows agent has copied a per-user `agent.yaml`
 into the protected directory and read it back, it deletes the old copy.
 
+## What the console can make an agent write
+
+The console can make an agent write three things and nothing else: the
+file of a token deployment (`POST /api/v1/agents/:id/deploy`), the
+`content` of a `planted_credential` sensor (a canned text when it has
+none), and a breadcrumb's file as the API rendered it. All three go
+through one writer, `agent/internal/hostwrite`.
+`TestConsoleReachableCodeWritesOnlyThroughTheHostWriter`
+(`agent/writeguard_test.go`) reads the code the console's answers reach
+(the heartbeat client, the deployments, the sensors, the main loop) on
+every test run and fails on a file-system write there that does not go
+through it.
+
+**The console can run nothing.** No answer the console sends names a
+command, starts a process or sets an executable bit: the writer creates
+regular files with mode `0600` and directories with `0700`, and the
+Semgrep rule `sensors-no-exec-in-handler` refuses process calls in the
+writer and the deployments as in the sensors ([Agent trust](#agent-trust)).
+What the writer cannot rule out is software already on the host acting on
+a file it finds ([Known limits](#known-limits)).
+
+The writer:
+
+- **Creates a file only where nothing is.** The create is exclusive, so a
+  link at the name makes it fail rather than be followed. The file is
+  `0600`; when the agent runs as root it is given the owner and group of
+  its directory. On Windows its owner is the agent's account and it
+  inherits the folder's permissions.
+- **Records each file before it creates it**, in a manifest in the key
+  store, `<state dir>/keys/host-writes.json` (`0600`, at most 256 entries).
+  At 256 the writer refuses (`manifest_full`); it never drops an entry. A
+  manifest it cannot read refuses every write and removal
+  (`manifest_unreadable`), and each heartbeat reports the writer's state
+  (`host_writes`: `ok`, `full`, `unreadable` or `unavailable`). The
+  manifest's parser is fuzzed in CI (`FuzzParseManifest`).
+- **Never writes over a file it did not create.** A file found at the path
+  that holds exactly the bytes asked for is used, and recorded as
+  `present` (files an earlier release wrote are found so): it is never
+  overwritten or removed by the agent. Any other file is refused
+  (`exists_not_ours`) and left as it is.
+- **Writes again only over its own unchanged file**, by writing a new
+  file beside it and renaming it over the name, never by writing into the
+  existing file. A recorded file whose bytes changed is refused
+  (`changed_since_written`), and so is one that is no longer a regular
+  file with one link (`not_regular`).
+- **Removes only its own unchanged file**: it moves the file aside,
+  checks that what moved is the file it hashed, and deletes it; otherwise
+  it puts it back. A removal reports `removed`, `missing`, `changed`,
+  `not_ours` or `refused`.
+- **Makes a missing parent directory only inside a home**: on Linux
+  `/root`, `/home/<name>` and `/var/home/<name>`; on macOS
+  `/Users/<name>` (not `/Users/Shared`) and `/var/root`; on Windows
+  `<drive>:\Users\<name>` (not `Public`, `Default`, `Default User` or
+  `All Users`); and on every platform the agent's own home directory.
+  Anywhere else a missing directory is refused (`parent_outside_home`).
+- **Refuses every path under the deny lists.** The API checks the path
+  when a deployment is queued, a `planted_credential` sensor is saved or
+  a breadcrumb is planted, and again when a queued deployment is delivered (one queued before these rules is then
+  `failed`, `refused by the host path rules: <reason>`). The agent checks
+  it again after resolving the parent directory's links, and holds every
+  directory from the volume's root down while it writes, each checked to
+  be the plain directory it resolved. It also refuses, at run time, the
+  directory of its own executable, its state and key directories and, on
+  Windows, the system directories its environment names. On Windows a
+  junction or a symbolic link on the way is refused, and so is any reparse
+  point at the file's own path.
+
+**The deny lists** are written twice, `HOST_PATH_DENY` in
+`packages/shared/src/host-path.ts` and `Deny` in
+`agent/internal/hostwrite/paths.go`, and both are held to the deny lists
+and 427 vectors of `packages/shared/test-vectors/host-paths.json`. A
+prefix matches whole components from the root (a final `*` the rest of
+its last component); a sequence matches consecutive components anywhere.
+Both sides are folded on every platform (ASCII case, and a short table of
+Unicode letters that fold to ASCII, such as `ß` and `ſ`):
+
+| Platform | Prefixes | Sequences, anywhere in the path |
+|---|---|---|
+| Linux | `/etc`, `/bin`, `/sbin`, `/usr`, `/boot`, `/lib*`, `/proc`, `/sys`, `/dev`, `/run`, `/var/run`, `/var/spool/cron`, `/var/spool/anacron`, `/var/spool/at`, `/opt/f0-deception` | `.f0-deception`; `bin`; `.ssh/authorized_keys`, `.ssh/authorized_keys2`, `.ssh/config`, `.ssh/rc`, `.ssh/environment`; the start-up files of bash, zsh, csh, tcsh, ksh and fish (`.bashrc`, `.profile`, `.zshrc` and the rest), `.login`, `.logout`, `.pam_environment`, `.forward`; X and desktop sessions (`.xinitrc`, `.xsession`, `.xsessionrc`, `.xprofile`, `.Xclients`, `.config/autostart`, `.config/autostart-scripts`, `.config/plasma-workspace`) and the configurations of i3, sway, Hyprland, awesome, Openbox, bspwm, Qtile, xmonad, river, labwc, niri, Fluxbox and herbstluftwm; `.config/systemd`, `.config/environment.d`, `.local/share/systemd`; `.gitconfig`, `.config/git`; `.local/lib`, `.local/bin` |
+| macOS | as Linux, and `/System`, `/Library`, `/private/etc`, `/private/var/run`, `/private/var/at` | as Linux, and `Library/LaunchAgents`, `Library/LaunchDaemons` |
+| Windows (any drive) | `C:\Windows`, `C:\Program Files*`, `C:\ProgramData\f0-deception`, `C:\ProgramData\ssh`, `C:\ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp` | `AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup`, `Start Menu`, `WindowsPowerShell`, `PowerShell`, `.ssh/authorized_keys`, `.ssh/config`, `AppData/Local/Microsoft/WindowsApps`, `.gitconfig`, `.config/git`, `.f0-deception`, `Word/STARTUP`, `Excel/XLSTART`, `Microsoft/Templates`, and the legacy link names `Documents and Settings`, `All Users`, `Default User`, `Application Data`, `Local Settings`, `My Documents` |
+
+The exact entries are in the shared file. Before any list, the rule
+refuses a path that is empty, longer than 400 characters, not absolute,
+a UNC path, or that holds a control or other refused character, a `.` or
+`..` component, and on Windows an alternate data stream, a trailing dot or
+space, a device name or an 8.3 short name. The API answers a refused path
+`400 path_refused` with the reason, or `409 platform_unknown` when the
+agent has not reported a platform the rule knows.
+
 ## Edge rules and how each is enforced
 
 | Rule | Enforced by |
@@ -627,8 +842,10 @@ are not covered and remain a reviewer's obligation.
 
 `.semgrep.yml` holds seven more rules, blocking like the gateway's and
 tested the same way (a fixture and a canary each): `sensors-no-exec-in-handler`
-(no `exec.Command`, `exec.CommandContext`, `os.StartProcess`,
-`syscall.Exec` or `syscall.ForkExec` in `agent/internal/sensors`),
+(no `exec.Command`, `exec.CommandContext`, `os.StartProcess`, or one of
+the process calls of `syscall`, `unix` and `windows` listed under
+[Agent trust](#agent-trust), in `agent/internal/sensors`,
+`agent/internal/hostwrite` and `agent/internal/deploy`),
 `sensors-no-outbound-connection` (no dial, name lookup, or dialer,
 resolver, HTTP client or transport there), `sensors-no-dot-import`,
 `shell-no-host-access` (the SSH shell's files import no file system,
@@ -928,7 +1145,63 @@ nobody assumes it is.
   in the SSH shell**, each derived from its own sensor's token, unless its
   `modified` is set.
 - **Any configuration change restarts every sensor of the agent**, which
-  drops the sessions they hold.
+  drops the sessions they hold. Planting or retiring a breadcrumb is such
+  a change.
+- **The deny lists are a floor.** They cover system directories and the
+  start-up files of shells, desktop sessions, cron, systemd, launchd, SSH
+  and Windows logon, and cannot cover every program that reads a file it
+  finds (a web server's root, a plugin directory, a language's start-up
+  path): text the console writes can still be acted on by software
+  already on the host. Only the fold table is applied, so a compatibility
+  spelling (full-width letters) is another name to the rule.
+- **The writer's checks race a local user in two places.** On Linux and
+  macOS the create is exclusive and relative to a directory handle checked
+  after resolving links; a rename of that verified directory by its owner
+  afterwards is not prevented, and the file then lands where the directory
+  now is. A replace or a removal checks the file and then renames or
+  deletes it: in between, a writer of that directory can swap the name.
+- **On Windows the writer's steps were compiled, not run**: a file's owner
+  is the agent's account, with the folder's inherited permissions.
+- **The agent knows its files by path and content.** A file holding the
+  recorded bytes at a recorded path is taken as the agent's own, whoever
+  put it there. The manifest is a file readable by the agent's account,
+  neither signed nor encrypted.
+- **A file found with exactly the requested bytes is `present`**: the
+  agent uses it and never overwrites or removes it. To change or remove
+  it, delete it on the host once; the agent then creates and records its
+  own.
+- **A crash in the middle of a write can leave a part-written
+  `<path>.<8 hex>.tmp`** beside the file, which is not removed (the next
+  start removes one only when it holds exactly what was recorded). A
+  removal is refused while the manifest cannot be saved (a full disk),
+  since the removal is recorded first.
+- **A breadcrumb's password is in clear on its host and in heartbeat
+  answers**, by design: the file is meant to be found. Whoever holds the
+  planting agent's key receives it ([Breadcrumbs](#breadcrumbs)).
+- **An `.rdp` breadcrumb carries no password**, so its link is only
+  `likely`, by user name, and an intruder can avoid using that name. The
+  `http_login` honeypot reports the password's length only, so its links
+  are by user name too.
+- **Attribution of an NTLM capture depends on the planted password, a user
+  name the client sent and at most 16 candidates.** A breadcrumb's
+  password sent over SMB or RDP with another user name proves nothing;
+  over SSH the password alone is proof.
+- **A breadcrumb can be recognised.** The source is public: its layouts,
+  word lists, options and password styles can be matched as a set, a
+  password is always generator-shaped, and an `.rdp` file is ASCII where
+  `mstsc` saves UTF-16. Attribution does not depend on the disguise: an
+  intruder who uses the credential is attributed whether or not they
+  recognised it.
+- **Reads of a breadcrumb's file are not recorded while its reference
+  token is paused or revoked** (the agent's report answers `404`), and
+  raise `agent_report_refused` once the token is deleted for good; the
+  console shows the token's status beside the breadcrumb. Its credential
+  still attributes.
+- **An orphaned breadcrumb's file stays on its host**: no agent is left to
+  remove it.
+- **Run one API process per database.** A second process with another
+  master key keys the breadcrumbs' HMACs to itself at its start, and the
+  first then attributes none of them (it logs a warning).
 - **Inline decoy text and decoy token ids are readable by every role that
   can list agents.**
 - **The honeypots' key store** does not sync its directory after a
@@ -953,6 +1226,11 @@ query and information classes the share answers are written from the
 specification, and `FSCTL_VALIDATE_NEGOTIATE_INFO` is covered by a unit
 test only); a client that starts with Kerberos; any client other than
 `xfreerdp3`, `smbclient` and OpenSSH; the agent's key store on Windows.
+For host writes and breadcrumbs: the writer on Windows (junctions,
+cloud-synced folders such as OneDrive's, renames and inherited
+permissions) and on macOS (`/private` and APFS case folding); the writer
+running as the real root user (the change of owner is tested through a
+hook); a real full disk; NTLMv1 from a real client.
 
 ## How to verify
 
@@ -992,11 +1270,21 @@ after the table names what has none. Run the API tests with
 | An agent cannot report another agent's token | `apps/api/src/agent-trust.test.ts`: "an agent reporting another agent's token gets 422 and nothing is recorded"; `apps/api/src/agent-monitor.test.ts`: "a refused report raises agent_report_refused" |
 | Enrollment cannot take over a host | `agent-trust.test.ts`: "enrolling under an existing hostname is refused", "after the window is opened, re-enrollment succeeds once" |
 | Attacker bytes do not stop the agent | `agent/internal/sensors/rdp_test.go`: `TestRDPHeaderWithNothingAfterItDoesNotPanic`; `agent/internal/sensors/guard_test.go`: `TestPanickingHandlerClosesOneConnectionAndTheSensorKeepsAccepting` |
-| Every fuzz target runs in CI | `agent/internal/sensors/fuzz_test.go`: `TestEveryFuzzTargetRunsInCI`, and the step "Fuzz the sensor parsers (10 s per target)" in `.github/workflows/ci.yml` |
+| Every fuzz target runs in CI | `agent/internal/sensors/fuzz_test.go` and `agent/internal/hostwrite/fuzzci_test.go`: `TestEveryFuzzTargetRunsInCI`, and the steps "Fuzz the sensor parsers (10 s per target)" and "Fuzz the other agent parsers (10 s per target)" in `.github/workflows/ci.yml` |
 | The RDP sensor reads the standard Connection Request, no longer the old layout, and answers by what the client offers | `agent/internal/sensors/rdp_test.go`: `TestRDPParsesTheStandardLayout`, `TestRDPTheOldLayoutIsNoLongerAccepted`, `TestRDPAnswersByWhatTheClientOffers`; `rdp_credssp_test.go`: `TestRDPFixtureFromXfreerdp` (replays bytes recorded from `xfreerdp3`) |
 | The honeypots' keys are written `0600` and stay the same across restarts | `agent/internal/keystore/keystore_unix_test.go`: `TestValuesAreWritten0600`, `TestAFileWidenedTo0644IsNarrowedBeforeUse`; `agent/internal/sensors/ssh_keys_test.go`: `TestSSHHostKeysAreTheSameAfterARestart`; `rdp_cert_test.go`: `TestRDPCertificateSurvivesARestart` |
 | The SMB share is read-only | `agent/internal/sensors/smb2_tree_test.go`: `TestSMB2EveryWriteIsRefusedAndReported` |
 | No sensor executes what a client sends, starts a process or dials out | `agent/internal/sensors/shell_test.go`: `TestShellRunsNothingOnTheHost`; `noexec_test.go`: `TestSensorsRunNoProcessAndDialNothing`; `ssh_refuse_test.go`: `TestSSHForwardingIsRefusedAndReported`; the Semgrep rules `sensors-no-exec-in-handler`, `sensors-no-outbound-connection`, `sensors-no-dot-import` and `shell-no-host-access` (`sh scripts/ci/semgrep-test.sh`) |
+| Everything the console can make an agent write goes through the host writer | `agent/writeguard_test.go`: `TestConsoleReachableCodeWritesOnlyThroughTheHostWriter` |
+| The writer never writes over a file it did not create, never follows a link at the path, and checks the resolved parent against the rule again | `agent/internal/hostwrite/write_test.go`: `TestCreateRefusesAFileItDidNotCreate`, `TestCreateNeverFollowsALinkAtThePath`, `TestCreateResolvesTheParentAndRechecks` |
+| A manifest that cannot be read refuses every write; a lost one knows no file | `write_test.go`: `TestATruncatedManifestRefusesEveryWrite`, `TestALostManifestKnowsNothing` |
+| A deployment over a file the agent did not create is refused and the file is unchanged | `agent/internal/deploy/deploy_test.go`: `TestADeploymentOverAFileTheAgentDidNotCreateIsRefusedAndTheFileIsUnchanged` |
+| The API and the agent apply the same host path rule | the host path vectors in both suites: `packages/shared/src/host-path.test.ts`: "agrees with every vector"; `agent/internal/hostwrite/paths_test.go`: `TestCheckPathAgreesWithTheSharedVectors` |
+| A breadcrumb's password used against a honeypot makes a critical incident that names it, and its alert says so | `apps/api/src/attribution.test.ts`: "an SSH password from a breadcrumb: critical, names the breadcrumb and host A; the alert says so", "a verified NTLMv2 response is a password match" |
+| An NTLM capture is checked against a bounded number of breadcrumb passwords | `attribution.test.ts`: "verifies at most 16 candidates" |
+| A breadcrumb's password is revealed only to `credentials:reveal`, and the audit row does not hold it | `apps/api/src/breadcrumbs.test.ts`: "reveal is for credentials:reveal and audited without the value" |
+| Only the breadcrumb store reaches a password, its HMAC or its key id | `apps/api/src/breadcrumbs/store.test.ts`: "the password, its HMAC and its key id are reachable only through the store" |
+| On a running stack with two agents: a breadcrumb's credential used with real `ssh`, `smbclient` and `xfreerdp3` is linked to it (critical on a password proof, `likely` by user name), deployments are create-only, retire removes only an unchanged file, a file already at the path is left as it is, and a viewer can list but not reveal | `node scripts/e2e/breadcrumbs.mjs` (self-contained; 11 checks; needs `ssh`, `smbclient` and `xfreerdp3`, and runs in a private network namespace, see `AGENTS.md`) |
 | The honeypots' bounds hold | `agent/internal/sensors/shell_round5_test.go`: `TestShellSessionEndsAtItsReportCap`, `TestShellPasswordFieldIsBounded`, `TestSSHSessionsAreCappedPerSensor`, `TestReportTextIsNeverLonger`; `shell_test.go`: `TestShellOutputIsCappedAt256KiB`; `shell_round3_test.go`: `TestShellWorkBudgetEndsTheSession`; `shell_round2_test.go`: `TestShellPausesStayWithinTheBudget`; `ssh_refuse_test.go`: `TestSSHSessionsAreCappedPerConnection`, `TestSSHRefusalReportsAreCappedPerConnection`; `smb2_session_test.go`: `TestSMB2CredentialReportsAreCappedPerConnection`; `smb2_tree_test.go`: `TestSMB2CompoundReadsShareOneReadsWorth`, `TestSMB2CompoundReadsHeapIsBounded`; `decoyfs_test.go`: `TestParseDecoyFilesStopsAtSixteen` |
 | A password piped to the shell's `sudo -S` goes to the vault and is masked in the command that delivered it | `agent/internal/sensors/shell_round2_test.go`: `TestShellCapturedPasswordsAreMaskedOnTheirLine`, `TestShellMaskingKeepsTheEvidence`; `shell_round5_test.go`: `TestShellMaskedValuesTravelInThePasswordField`; `shell_test.go`: `TestSSHSudoSPasswordIsNeitherACommandNorLogged` |
 | Every command the shell acts on is reported: 37 ways of hiding a `wget` (aliases, `sudo bash -c`, substitutions, variables, here-documents piped to a shell, `nohup`/`time`/`timeout`, bytes that are not UTF-8, an address hidden in a masked password, a host past the 256-byte cut of its target, a value masked that its report does not carry) each either put its address in some event or are not acted on (the 3 that reach the 64-report cap and the 2 ninth targets); a file read past the cap is not shown | `agent/internal/sensors/shell_round5_test.go`: `TestShellRoutesHideNoAddress`, `TestShellNetworkCommandsCarryTheirTargets`, `TestShellFileReadPastTheCapShowsNothing`; `shell_round4_test.go`: `TestShellCutLinesReportWhatTheyRun` |

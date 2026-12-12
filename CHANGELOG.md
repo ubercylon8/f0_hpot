@@ -33,6 +33,16 @@ inline text or a token's own file, can be put on the share and in the
 shell. No sensor runs a process or opens an outbound connection. See
 `docs/AGENT-GUIDE.md` and the Known limits in `docs/SECURITY-OVERVIEW.md`.
 
+Breadcrumbs and create-only host writes: an agent plants a breadcrumb, a
+file that points at a honeypot and carries a credential made for it
+alone, and an incident in which that password is used is `critical` and
+names the host the breadcrumb was planted on. Everything the console can
+make an agent write (a deployment, a planted file, a breadcrumb) is created
+only where nothing is, recorded, and checked against deny lists at the API
+and again on the host; the console can make an agent run nothing. See
+`docs/SECURITY-OVERVIEW.md`, "Breadcrumbs" and "What the console can make
+an agent write", and `docs/AGENT-GUIDE.md`, "Files the agent writes".
+
 ### Upgrade notes
 
 Read these before upgrading; the first two concern data you cannot get
@@ -308,6 +318,63 @@ back.
 39. **A refused sensor-state report is not resent.** When the console
     answers a heartbeat's state report with `400`, the agent logs the
     message once and sends no state report until the states change.
+40. **Deployments and planted files are created only where nothing is.**
+    A deployment over an existing file used to overwrite it; it now fails
+    with `exists_not_ours` and the file is left as it is. A
+    `planted_credential` sensor whose path holds another file (an earlier
+    agent watched whatever was there) now fails with the same refusal and
+    watches nothing.
+41. **Files an agent wrote before this release keep working while their
+    bytes are what the console asks for.** An existing planted file with
+    exactly the sensor's content is used and watched as `present`, and a
+    deployment repeated over an identical file is `done` with the note
+    `already_present: …`, without writing. The agent never overwrites or
+    removes a `present` file: to give a planted file other content, to
+    plant a breadcrumb over it, or to deploy different bytes there, delete
+    the file on the host once; the agent then creates and records its own.
+42. **Paths under the deny lists are refused** when a deployment is
+    queued, a `planted_credential` sensor is saved or a breadcrumb is
+    planted (`400 path_refused` with the reason; `409 platform_unknown`
+    when the agent has reported no platform the rule knows), and when a
+    queued deployment is delivered (it fails with `refused by the host
+    path rules: <reason>`). The whole sensor set is checked at each save, so
+    a `planted_credential` sensor saved earlier with such a path blocks the
+    next save of that agent's sensors until its path is changed. The lists
+    are in `docs/SECURITY-OVERVIEW.md`, "What the console can make an
+    agent write".
+43. **Deployed files are now `0600`**, owned by the directory's owner when
+    the agent runs as root (they were `0644`, owned by the agent's
+    account), and a missing directory is made only inside a home
+    directory, `0700`; elsewhere the deployment fails with
+    `parent_outside_home` until the directory exists. The console's
+    deployment form no longer fills in a directory.
+44. **A new severity, `critical`, above `high`.** Only the API sets it, for
+    a breadcrumb's password used against a honeypot; an agent that reports
+    `critical` has it recorded as `high` (logged once per agent). A channel
+    filtered on `high` receives `critical` too. Anything that switches on
+    the severity string must accept a fourth value: the webhook JSON's
+    `severity`, the email's `Severity:` line, the Elasticsearch document's
+    `severity` field, the Loki `severity` label, and syslog, where
+    `critical` is severity 1 (`<9>`) and `high` stays 2 (`<10>`).
+    `GET /api/v1/stats` has a `critical` key in `bySeverity` and
+    `unackedBySeverity`, and `GET /api/v1/incidents?severity=critical`
+    filters on it.
+45. **Breadcrumbs need agents of this release.** Planting on an agent that
+    reports no host-write state is refused with `409 agent_too_old`, and on
+    one whose host writes are not `ok` with `409 host_writes_unavailable`.
+46. **The heartbeat carries `host_writes` and `removal_results`, its answer
+    `removals`, and a deployment result a `note`.** A console of an earlier
+    release drops these fields. Re-enrollment now takes the agent's
+    platform and version from the enrollment, so the host path rule of the
+    reinstalled system applies.
+47. **The first start migrates the database**: the `breadcrumbs` table,
+    the columns `agents.host_writes`, `agent_deployments.note`,
+    `incidents.breadcrumb`, `incidents.breadcrumb_id` and
+    `alert_throttle.last_suppressed_at`, and the index
+    `incidents_breadcrumb_alerted_idx`. Nothing is converted, and nothing
+    needs to be done. Run one API process per database: a second process
+    with another master key would key the breadcrumbs' password HMACs to
+    itself, and the first would attribute none of them.
 
 #### Encrypting secrets at rest
 
@@ -500,6 +567,52 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   line reader, and decoy files, run in CI with the others.
 - `scripts/e2e/honeypots.mjs` runs `xfreerdp3`, `smbclient` and OpenSSH
   against an enrolled agent and checks what the console records.
+- **Breadcrumbs.** `POST /api/v1/agents/:id/breadcrumbs` (`agents:write`)
+  plants one of four kinds (`ssh_config`, `rdp_file`, `credentials_note`,
+  `script`) on an agent's host, naming a honeypot sensor of any enrolled
+  agent by its token id. The API draws the user name (unless given) and
+  the password, renders the file once with wording that varies per
+  breadcrumb, and stores both sealed; the agent plants it as a
+  `planted_credential` file, and reads of it are incidents on a `honeypot`
+  token of its own. `GET /api/v1/breadcrumbs` and
+  `GET /api/v1/agents/:id/breadcrumbs` list them (never a password);
+  `POST /api/v1/breadcrumbs/:id/retire` asks the agent to remove the file,
+  `/abandon` gives up a refused removal, and `/reveal`
+  (`credentials:reveal`) returns the password, audited. States: `pending`,
+  `planted`, `refused`, `retiring`, `retired`, `retire_refused`,
+  `orphaned`, `abandoned`. The agent drawer on the Agents page plants,
+  lists, retires, abandons and reveals them; the MCP server lists them
+  (`list_breadcrumbs`, read-only). Audit actions `breadcrumb.plant`,
+  `breadcrumb.retire`, `breadcrumb.abandon`, `breadcrumb.reveal`,
+  `breadcrumb.state` and `system.breadcrumb_keys_rekeyed`.
+- **Attribution at ingest.** A credential an agent's honeypot captured is
+  linked to the breadcrumb it came from: by the HMAC of a clear-text
+  password, by verifying an NTLMv2 or NTLMv1 response against at most 16
+  candidates' passwords, or, as `likely`, by the user name on the
+  incident's own token. A password proof makes the incident `critical`.
+  The link is the incident's `breadcrumb` field (in the incident list and
+  detail and `get_incident_detail`) and is in every alert: the webhook's
+  `breadcrumb` object, syslog's `breadcrumb_id`, `breadcrumb_match`,
+  `breadcrumb_agent_id` and `breadcrumb_hostname` parameters, the
+  Elasticsearch document's `breadcrumb` and `message`, Loki's
+  `breadcrumb=` and `breadcrumb_match=`, and a line in the email and
+  syslog text.
+- **A `critical` severity** above `high` (upgrade note 44), with its own
+  colour in the console, counts on the dashboard and syslog severity 1.
+- **A host writer on the agent** (`agent/internal/hostwrite`) through
+  which every deployment, planted file and breadcrumb is written, with its
+  manifest `<state dir>/keys/host-writes.json`; the heartbeat reports its
+  state (`host_writes`, shown on the Agents page when not `ok`) and the
+  outcome of removals (`removal_results`).
+- **One host path rule** in TypeScript (`packages/shared/src/host-path.ts`)
+  and Go (`agent/internal/hostwrite/paths.go`), held to the deny lists and
+  427 vectors of `packages/shared/test-vectors/host-paths.json`.
+- `TestConsoleReachableCodeWritesOnlyThroughTheHostWriter`, which reads the
+  agent's console-reachable code on every test run; `FuzzParseManifest`,
+  run in CI by a new step for agent parsers outside the sensors.
+- `scripts/e2e/breadcrumbs.mjs` (two real agents, real `ssh`, `smbclient`
+  and `xfreerdp3`, 11 checks) and the UI suite
+  `scripts/e2e/breadcrumbs-ui.mjs`.
 
 ### Changed
 
@@ -669,6 +782,33 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   a second token.
 - The release workflow writes the signing key file with owner-only
   permissions.
+- **Deployments and planted files are create-only, `0600`, and recorded**
+  (upgrade notes 40 to 43). A planted file that is changed, replaced by a
+  link or given a second link is reported once as `bait_file_touched`
+  (`access: bait_file_modified`, with the refusal in `refusal`), never
+  written over, and watched again when it is as planted; the sensor shows
+  failed meanwhile.
+- A sensor save is refused when a `planted_credential` path is refused by
+  the host path rule (`400 path_refused`) or an enabled sensor would use
+  a live breadcrumb's file (`409 breadcrumb_path`); a deployment onto a
+  breadcrumb's file is refused the same way. Breadcrumbs count toward the
+  64 sensors of an agent.
+- Opening the re-enrollment window of an agent that is delivered
+  breadcrumbs needs `credentials:reveal` as well
+  (`403 breadcrumbs_delivered`), and a plant waits until the window
+  closes (`409 reenroll_open`). Re-enrollment takes the agent's platform
+  and version.
+- Deleting an agent leaves its breadcrumbs `orphaned`; the answer and the
+  audit row count them (`breadcrumbsOrphaned`).
+- The Semgrep rules `sensors-no-exec-in-handler`,
+  `sensors-no-outbound-connection` and `sensors-no-dot-import` also cover
+  `agent/internal/hostwrite` and `agent/internal/deploy`, and the first
+  refuses more process starts by name (`syscall.StartProcess`,
+  `syscall.CreateProcess`, `syscall.CreateProcessAsUser`, `unix.Exec`,
+  `windows.CreateProcess`, `windows.CreateProcessAsUser`,
+  `windows.ShellExecute`).
+- A digest names the last suppressed hit and its time, also when a hit
+  was let through after it.
 
 ### Removed
 
@@ -782,6 +922,12 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   it is bound to.
 - `deploy/.env.example` pointed `F0_GEOIP_DB` at `/data/…`; Compose
   mounts the database under `/geoip`.
+- A deployment could overwrite any file the agent's account could write,
+  `0644`, and make directories anywhere; the console's form defaulted to a
+  directory under `/tmp`. See upgrade notes 40 to 43.
+- Re-enrolling a reinstalled host kept the platform and version of its
+  first enrollment; with host paths checked by platform, that would apply
+  the old system's rule.
 
 ### Security
 
@@ -817,6 +963,17 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
 - **Release signing:** CI-built agents carry the update key; releases
   carry an SBOM and provenance. The release workflow has not yet been run
   with the real signing secret.
+- **Host writes:** the console can make an agent write a deployment's
+  file, a planted file's content and a breadcrumb's file, nothing else,
+  and can make it run nothing. Each is created only where nothing is,
+  `0600`, recorded, never over a file the agent did not create, never
+  under the deny lists, with parent directories only inside a home; a
+  removal deletes only a file that still matches its record. The deny
+  lists are a floor, not a proof (Known limits).
+- **Breadcrumbs:** passwords generated by the API and sealed with the
+  rendered file; the table reachable only through its store; attribution
+  only for agent reports and only by proof; a reveal needs
+  `credentials:reveal` and is audited without the value.
 
 ## [0.1.0]
 

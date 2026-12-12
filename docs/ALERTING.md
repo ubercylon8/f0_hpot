@@ -341,6 +341,8 @@ interface AlertPayload {
   system?: { code: string; message: string; subject?: string };
   agent?: { id: string; hostname: string };  // the reporting agent, for an
                                              // agent-reported incident
+  breadcrumb?: IncidentBreadcrumb | null;    // the breadcrumb a captured
+                                             // credential came from
 }
 ```
 
@@ -370,6 +372,25 @@ uses Reveal, which is audited. A receiver that read `detail.password` or
 and for incidents posted with a console key. A hostname is shown with
 unsafe characters escaped, as in system alerts. `email` and `syslog` add
 the line `Reported by agent <hostname> (<id>)`.
+
+**`breadcrumb`** names the breadcrumb a credential captured by an agent's
+honeypot came from (`incidentBreadcrumbSchema` in
+`packages/shared/src/incident.ts`): its `id` and `kind`, `plantedOn`
+(`{ agentId, hostname }` of the host it was planted on), `match`
+(`password` or `username`), `proof` (`password`, `ntlm` or `username`),
+`confidence` (`confirmed` or `likely`), `ambiguous`, its `state`,
+`onTarget` (whether the honeypot was the one the breadcrumb names), and,
+for a user-name link, `passwordCheck` (`no_match`, `nothing_captured` or
+`not_checkable`). A `password` match is `critical`. It never holds a
+password. `webhook` sends it as the `breadcrumb` object; `elasticsearch`
+adds `breadcrumb` and a `message` line; `loki` adds
+`breadcrumb=<id> breadcrumb_match=<match>` and the line; `syslog` adds the
+parameters `breadcrumb_id`, `breadcrumb_match`, `breadcrumb_agent_id` and
+`breadcrumb_hostname` and the line; `email` adds the line, for example
+`Credential from breadcrumb ssh_config <id> planted on ws01 (<agent id>);
+the password matched`. A breadcrumb's password proved on a token alerts
+the first time in an hour whatever the throttle holds; a user-name link is
+throttled like any other hit.
 
 The fields from earlier versions are present for every kind, so a receiver
 written against them still parses; `kind` tells the three apart. For a

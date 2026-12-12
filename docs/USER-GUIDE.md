@@ -67,7 +67,10 @@ focuses the search box).
   the incident shows them as expired.
 - **Agents** – fleet table (status, sensors, last seen). **Add agent**
   gives a copy-paste install one-liner. Click a row for the drawer: memo,
-  sensor editor (*save & deploy* lands on the next heartbeat), retire.
+  sensor editor (*save & deploy* lands on the next heartbeat), the
+  breadcrumbs planted on the host ([Breadcrumbs](#breadcrumbs)), token
+  deployments, retire, and a warning at the top while the agent cannot
+  write files (its host writes are not `ok`).
   In the sensor editor an `smb` sensor takes a share name, and an `smb`
   or `ssh` sensor up to 16 decoy files (on the share, or in the SSH
   shell's home directory): each a name and either inline text or a
@@ -244,6 +247,100 @@ Deployment tips:
   KeePass databases
 - For `planted_credential`, use believable names: `passwords.txt`,
   `.env.prod`, `servicenow_creds.txt` — content ships with plausible defaults
+- An agent never writes over a file it did not create: a planted file or a
+  deployment at a path that already holds another file is refused and
+  that file is left as it is. Files are written `0600`, and a missing
+  directory is made only inside a home directory. The deployment form
+  starts with no directory; type one. See `docs/AGENT-GUIDE.md`, "Files
+  the agent writes", for each refusal and what to do about it.
+
+### Breadcrumbs
+
+A breadcrumb is a file planted on a host that leads to one of your
+honeypots, with a user name and a password made for that breadcrumb
+alone. When the credential is used against a honeypot, the incident names
+the breadcrumb and the host it was planted on: the intruder was on that
+host and read that file.
+
+**Plant** (operator or admin): open the drawer of the agent whose host
+gets the file, and fill in **Breadcrumbs**:
+
+- **Kind**, and the honeypot sensors it can lead to:
+
+  | Kind | File | Targets |
+  |---|---|---|
+  | SSH client config (`ssh_config`) | An OpenSSH client configuration, with the user name, and the password in a comment | `ssh` |
+  | RDP connection file (`rdp_file`) | An `.rdp` file naming the host and the user name; it carries no password | `rdp` |
+  | Credentials note (`credentials_note`) | A text note with the host, the user name and the password | `ssh`, `rdp`, `smb`, `http_login` |
+  | Script (`script`) | A shell script (Linux, macOS) or PowerShell script (Windows) that connects with the user name and the password | `ssh`, `rdp`, `smb` |
+
+- **Target**: a honeypot sensor of any enrolled agent, of a kind the
+  breadcrumb leads to. A script to an `smb` target needs a sensor that
+  serves a share, and a Windows script one on port 445.
+- **Path**: suggested from the kind and the agent's platform, under the
+  home of a user you name in place of `<user>` (for example
+  `/home/<user>/notes/access.txt`, `C:\Users\<user>\Desktop\access.txt`);
+  **another name** draws another file name. Any path the host path rules
+  accept will do, and one already used by a breadcrumb, a sensor or a
+  deployment of this agent is refused.
+- **User name** (optional): drawn when empty; otherwise 3 to 32 of `a-z`,
+  `0-9`, `.`, `_` and `-`. A target has each user name once.
+- **Target host** (optional): the host name or bracketed IPv6 address the
+  file names; by default the target agent's host name. Set it when the
+  planting host reaches the honeypot by another name or address. An `rdp`
+  or `smb` target cannot be named by an IPv6 address.
+
+The API generates the password; nobody types it. **plant breadcrumb**
+stores it as pending, and the agent writes the file on its next
+heartbeat. A refusal is shown next to the field it concerns. Planting
+needs an agent of this release (an older one is refused as too old: upgrade
+it), and is refused while the agent's re-enrollment window is open.
+
+**The list** shows each breadcrumb's kind, path, target, state and when
+its file was last read. A read of the file is an incident on the
+breadcrumb's own reference token, a `honeypot` token named
+`<host> · breadcrumb <kind>`; while that token is paused or revoked, reads
+are not recorded, and the list says so.
+
+| State | Meaning |
+|---|---|
+| pending | Stored; the agent plants it on its next heartbeat |
+| planted | The agent wrote the file and watches it |
+| refused | The agent could not plant or keep the file (a file was already at the path, the file was changed, …); the error says why |
+| removal requested | Retired; the agent removes the file on its next heartbeat |
+| retired | The agent confirmed the file removed, or nothing was there |
+| removal refused | The agent left the file in place (it changed, or it is not the agent's); the error says why |
+| orphaned | The planting agent was deleted: the file stays on its host and no agent can remove it |
+| abandoned | An operator gave up a refused removal: the file stays on the host |
+
+**Reveal** (analyst or admin) shows the password in a dialog, and it is
+gone when the dialog closes. Every reveal is in the audit log (never the
+password), and reveals are limited to 30 a minute together with the
+incident reveal.
+
+**Retire** (operator or admin) asks the agent to remove the file: the
+breadcrumb shows "removal requested" until the agent confirms. The agent
+removes the file only if it created it and it is unchanged. When it
+refuses, **abandon** gives up: the file stays on the host, and the path
+and user name are free for another breadcrumb. Retired, orphaned and
+abandoned breadcrumbs keep attributing: a credential used later still
+names them.
+
+**What an incident shows.** When a breadcrumb's password is used against
+any honeypot (an SSH login, or an NTLM response over SMB or RDP that the
+password computes), the incident is **critical**. A user name alone (an
+`.rdp` breadcrumb, a wrong password, the `http_login` honeypot, which does
+not capture the password) makes a *likely* link and leaves the severity as
+the sensor set it; the link then says whether a captured password was
+checked against the planted one and did not match, none was captured, or
+it could not be checked (treat that as possibly the planted credential).
+The console's incident panel shows the severity; the link itself (which
+breadcrumb, planted on which host, matched by password or by user name,
+confirmed or likely) is in the API's incident
+(`breadcrumb` in `GET /api/v1/incidents/:id`), in the MCP tool
+`get_incident_detail`, and in every alert, for example `Credential from
+breadcrumb ssh_config <id> planted on ws01 (<agent id>); the password
+matched`.
 
 ## 5. Alerting
 
@@ -297,11 +394,13 @@ HTTP (`F0_MCP_HTTP=1`) every request must carry its own key as
 
 Tools available to the LLM: `list_tokens`, `create_token`, `revoke_token`,
 `list_incidents`, `get_incident_detail`, `acknowledge_incident`,
-`list_agents` and `get_platform_stats`. `revoke_token` stops a token from
-detecting anything (its incident history is kept); `create_token` can
-create any token type, a website clone included. No tool hard-deletes a
-token or an incident, retires an agent, changes a sensor or a channel, or
-reveals a captured credential, and an id the model passes is checked
+`list_agents`, `list_breadcrumbs` and `get_platform_stats`. `revoke_token`
+stops a token from detecting anything (its incident history is kept);
+`create_token` can create any token type, a website clone included;
+`list_breadcrumbs` lists breadcrumbs and their states, never a password. No
+tool hard-deletes a token or an incident, retires an agent, changes a
+sensor or a channel, plants, retires or reveals a breadcrumb, or reveals
+a captured credential, and an id the model passes is checked
 before any request is made, so it cannot point a tool at another route.
 
 The key's role is the only other limit on what the model can do, and the
