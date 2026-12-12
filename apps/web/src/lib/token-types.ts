@@ -15,6 +15,7 @@ export const TOKEN_TYPES = [
   { id: "fast_redirect", label: "Fast Redirect", hint: "capture + 302", fields: ["target_url"], group: "Network" },
   { id: "aws_keys", label: "AWS Key Decoy", hint: "decoy credentials + wiring", fields: [], group: "Cloud Decoys" },
   { id: "azure_config", label: "Azure SP Decoy", hint: "decoy client-id/secret", fields: [], group: "Cloud Decoys" },
+  { id: "ad_account", label: "AD Account", hint: "decoy Active Directory account", fields: [], group: "Agent" },
   { id: "honeypot", label: "Honeypot Link", hint: "reference token for agent sensors", fields: [], group: "Agent" },
 ] as const;
 

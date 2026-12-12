@@ -16,6 +16,7 @@ import {
 } from "./document-tokens.js";
 import { pdfDocToken, clonedWebsiteToken } from "./pdf-clone-tokens.js";
 import { awsKeysToken, azureConfigToken, honeypotToken } from "./cloud-tokens.js";
+import { adAccountToken } from "./directory-tokens.js";
 import type { TokenTypeDefinition, GenerateContext, TokenArtifactSpec, MatchContext, MatchResult } from "./types.js";
 
 export type {
@@ -42,6 +43,7 @@ const definitions: TokenTypeDefinition[] = [
   clonedWebsiteToken,
   awsKeysToken,
   azureConfigToken,
+  adAccountToken,
   honeypotToken,
 ];
 

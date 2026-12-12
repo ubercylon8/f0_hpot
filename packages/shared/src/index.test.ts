@@ -156,7 +156,7 @@ describe("id schemas", () => {
 
 describe("sensorKindSchema", () => {
   it("holds the kinds the agent runs, by the names it reports", () => {
-    expect(sensorKindSchema.options).toEqual(["ssh", "http_login", "smb", "rdp", "planted_credential", "file_watch"]);
+    expect(sensorKindSchema.options).toEqual(["ssh", "http_login", "smb", "rdp", "planted_credential", "file_watch", "winlog"]);
   });
 });
 

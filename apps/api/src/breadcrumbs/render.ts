@@ -72,6 +72,7 @@ const DEFAULT_PORT: Record<SensorKind, number> = {
   http_login: 80,
   planted_credential: 0,
   file_watch: 0,
+  winlog: 0,
 };
 
 /**
@@ -343,6 +344,7 @@ const KIND_WORDS: Record<SensorKind, readonly string[]> = {
   http_login: ["web", "portal", "admin page", "web login"],
   planted_credential: [""],
   file_watch: [""],
+  winlog: [""],
 };
 
 /** Where the target is, as its client takes it; `portShown` says whether the port is in it. */

@@ -35,6 +35,7 @@ export const SENSOR_FIELDS: Record<SensorKind, readonly SensorField[]> = {
   rdp: ["port"],
   planted_credential: ["path", "label"],
   file_watch: ["path", "label"],
+  winlog: [],
 };
 
 /**
