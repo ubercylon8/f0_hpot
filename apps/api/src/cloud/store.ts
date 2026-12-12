@@ -125,14 +125,15 @@ export function ensureCloudDecoy(db: DbOrTx, sealer: Sealer, tokenId: string, pr
 // ---------------------------------------------------------------------------
 // Reading (no secret)
 
-/** The token's decoy as the API answers it, or null when it has none yet. No secret. */
-export function cloudStatus(db: DbOrTx, tokenId: string): CloudDecoyStatus | null {
-  const row = db
-    .select({ provider: cloudDecoys.provider, keyId: cloudDecoys.keyId, armedAt: cloudDecoys.armedAt })
-    .from(cloudDecoys)
-    .where(eq(cloudDecoys.tokenId, tokenId))
-    .get();
-  if (row === undefined) return null;
+/** The columns a status is made of: no secret. */
+const STATUS_COLUMNS = {
+  tokenId: cloudDecoys.tokenId,
+  provider: cloudDecoys.provider,
+  keyId: cloudDecoys.keyId,
+  armedAt: cloudDecoys.armedAt,
+};
+
+function toStatus(row: { provider: string; keyId: string | null; armedAt: string | null }): CloudDecoyStatus {
   const armed = row.keyId !== null && row.armedAt !== null;
   return {
     provider: providerOf(row.provider),
@@ -142,6 +143,17 @@ export function cloudStatus(db: DbOrTx, tokenId: string): CloudDecoyStatus | nul
     // The breadcrumb that carries the key: none can yet (see cloudTokenBacked).
     breadcrumbId: null,
   };
+}
+
+/** The token's decoy as the API answers it, or null when it has none yet. No secret. */
+export function cloudStatus(db: DbOrTx, tokenId: string): CloudDecoyStatus | null {
+  const row = db.select(STATUS_COLUMNS).from(cloudDecoys).where(eq(cloudDecoys.tokenId, tokenId)).get();
+  return row === undefined ? null : toStatus(row);
+}
+
+/** Every decoy's status by token id, in one query (the token list). No secret. */
+export function cloudStatuses(db: DbOrTx): Map<string, CloudDecoyStatus> {
+  return new Map(db.select(STATUS_COLUMNS).from(cloudDecoys).all().map((row) => [row.tokenId, toStatus(row)]));
 }
 
 // ---------------------------------------------------------------------------

@@ -12,6 +12,7 @@ import { cloudDecoyStatusSchema, tokenResponseSchema } from "@f0/deception-share
 import type { Db } from "./db/index.js";
 import { auditLog } from "./db/schema.js";
 import { SEALED_PREFIX } from "./sealing.js";
+import { CLOUD_FORBIDDEN_MESSAGES } from "./routes/cloud.js";
 import { buildServer } from "./server.js";
 import { bearer, makeKey } from "./test-helpers.js";
 import { REVEALS_PER_MINUTE } from "./vault.js";
@@ -128,6 +129,147 @@ describe("the cloud routes", () => {
     // A viewer still reads the state.
     const read = await s.app.inject({ method: "GET", url: `/api/v1/tokens/${id}`, headers: viewer });
     expect(read.json()).toMatchObject({ cloud: { provider: "aws", state: "not_armed" } });
+  });
+
+  it("the two downloads need credentials:reveal as well as tokens:write; arming needs tokens:write", async () => {
+    const s = await setup();
+    const id = await s.mkToken("aws_keys");
+    const operator = bearer(makeKey(s.db, "operator").key);
+    const analyst = bearer(makeKey(s.db, "analyst").key);
+    const admin = bearer(makeKey(s.db, "admin").key);
+
+    // An operator (tokens:write) is refused both downloads by the missing credentials:reveal, before anything is made.
+    for (const res of [await s.module(id, operator), await s.credentials(id, operator)]) {
+      expect(res.statusCode).toBe(403);
+      expect(res.json()).toEqual({ error: "forbidden", permission: "credentials:reveal" });
+    }
+    expect(rawRow(s.db, id)).toBeUndefined();
+    // It may arm: pasting a key shows no secret.
+    const key = awsArm();
+    expect((await s.arm(id, key, operator)).statusCode).toBe(200);
+
+    // An analyst (credentials:reveal) is refused them by the missing tokens:write, and arming too.
+    const mod = await s.module(id, analyst);
+    expect(mod.statusCode).toBe(403);
+    expect(mod.json()).toEqual({
+      error: "forbidden",
+      permission: "tokens:write",
+      message: CLOUD_FORBIDDEN_MESSAGES.module,
+    });
+    const file = await s.credentials(id, analyst);
+    expect(file.statusCode).toBe(403);
+    expect(file.json()).toEqual({
+      error: "forbidden",
+      permission: "tokens:write",
+      message: CLOUD_FORBIDDEN_MESSAGES.credentials,
+    });
+    expect(file.body).not.toContain(key.secretAccessKey);
+    expect((await s.arm(id, awsArm(), analyst)).json()).toEqual({ error: "forbidden", permission: "tokens:write" });
+    expect(rawRow(s.db, id)?.["key_id"]).toBe(key.accessKeyId);
+
+    // Each refusal is an audit row of its own, denied.
+    expect(s.audits("token.cloud_module").map((r) => r.outcome)).toEqual(["denied", "denied"]);
+    expect(s.audits("token.cloud_credentials").map((r) => r.outcome)).toEqual(["denied", "denied"]);
+
+    // An admin key holds both.
+    expect((await s.module(id, admin)).statusCode).toBe(200);
+    expect((await s.credentials(id, admin)).body).toContain(key.secretAccessKey);
+  });
+
+  it("a revoked token is refused all three, 409 token_inactive; a paused one is not", async () => {
+    const s = await setup();
+    const revoked = await s.mkToken("aws_keys");
+    const paused = await s.mkToken("azure_config");
+    expect((await s.module(revoked)).statusCode).toBe(200);
+    expect((await s.arm(revoked, awsArm())).statusCode).toBe(200);
+    const status = (id: string, value: string) =>
+      s.app.inject({ method: "PATCH", url: `/api/v1/tokens/${id}/status`, headers: s.admin, payload: { status: value } });
+    expect((await status(revoked, "revoked")).statusCode).toBe(200);
+    expect((await status(paused, "paused")).statusCode).toBe(200);
+    const before = rawRow(s.db, revoked);
+    for (const res of [await s.module(revoked), await s.arm(revoked, awsArm()), await s.credentials(revoked)]) {
+      expect(res.statusCode).toBe(409);
+      expect(res.json()).toEqual({
+        error: "token_inactive",
+        message: "this token is revoked: its cloud decoy can no longer be set up, armed or downloaded",
+      });
+      expect(res.body).not.toContain("aws_secret_access_key");
+    }
+    expect(rawRow(s.db, revoked)).toEqual(before);
+    for (const row of s.audits("token.cloud_arm").slice(0, 1)) expect(row.detail).toMatchObject({ error: "token_inactive" });
+
+    expect((await s.module(paused)).statusCode).toBe(200);
+    expect((await s.arm(paused, azureArm())).statusCode).toBe(200);
+    expect((await s.credentials(paused)).statusCode).toBe(200);
+  });
+
+  it("a module needs the gateway's bare https origin: 409 gateway_origin_not_https names the setting, never credentials", async () => {
+    const s = await setup();
+    const id = await s.mkToken("aws_keys");
+    const pass = "pw" + randomBytes(6).toString("hex");
+    const cases: [string, string][] = [
+      ["http://127.0.0.1:8080", "http://127.0.0.1:8080"],
+      [`https://ops:${pass}@ingest.example.com`, "https://ingest.example.com with a path, query or credentials"],
+      ["https://ingest.example.com/hooks?x=1", "https://ingest.example.com with a path, query or credentials"],
+      ["ingest.example.com", "not a URL"],
+    ];
+    for (const [origin, shown] of cases) {
+      process.env.F0_GATEWAY_ORIGIN = origin;
+      const res = await s.module(id);
+      expect(res.statusCode, origin).toBe(409);
+      expect(res.json()).toEqual({
+        error: "gateway_origin_not_https",
+        message:
+          "the module needs the gateway's public https origin, which the cloud posts each event to: set F0_GATEWAY_ORIGIN " +
+          `on the API to it (https://<host>, no path, query or credentials); it is now ${shown}`,
+      });
+      expect(res.body).not.toContain(pass);
+      expect(res.body).not.toContain("hooks");
+    }
+    // Refused before the decoy is made, and audited by its code.
+    expect(rawRow(s.db, id)).toBeUndefined();
+    expect(s.audits("token.cloud_module")[0]).toMatchObject({ outcome: "error", detail: { provider: "aws", error: "gateway_origin_not_https" } });
+    expect(JSON.stringify(s.audits("token.cloud_module"))).not.toContain(pass);
+    expect(s.log()).not.toContain(pass);
+    process.env.F0_GATEWAY_ORIGIN = ORIGIN;
+    expect((await s.module(id)).statusCode).toBe(200);
+  });
+
+  it("a download whose audit row cannot be written sends nothing", async () => {
+    const s = await setup();
+    const id = await s.mkToken("aws_keys");
+    const key = awsArm();
+    expect((await s.arm(id, key)).statusCode).toBe(200);
+    // The audit log refuses the rows, as a full disk or a damaged table would.
+    (s.db as unknown as { $client: Database.Database }).$client.exec(
+      "CREATE TRIGGER audit_down BEFORE INSERT ON audit_log WHEN NEW.action IN ('token.cloud_module', 'token.cloud_credentials') " +
+        "BEGIN SELECT RAISE(ABORT, 'audit log is down'); END",
+    );
+    const mod = await s.module(id);
+    expect(mod.statusCode).toBe(500);
+    expect(mod.json()).toEqual({
+      error: "audit_unavailable",
+      message: "The download could not be recorded in the audit log, so no module was sent.",
+    });
+    expect(mod.headers["cache-control"]).toBe("no-store");
+    expect(mod.body).not.toContain(ORIGIN);
+    const file = await s.credentials(id);
+    expect(file.statusCode).toBe(500);
+    expect(file.json()).toEqual({
+      error: "audit_unavailable",
+      message: "The download could not be recorded in the audit log, so no credentials file was sent.",
+    });
+    expect(file.body).not.toContain(key.secretAccessKey);
+    expect(file.body).not.toContain(key.accessKeyId);
+    expect(s.log()).toContain("audit log write failed: no credentials file was sent");
+    expect(s.log()).not.toContain(key.secretAccessKey);
+
+    // With the log writable again both go through, each with one row.
+    (s.db as unknown as { $client: Database.Database }).$client.exec("DROP TRIGGER audit_down");
+    expect((await s.module(id)).statusCode).toBe(200);
+    expect((await s.credentials(id)).body).toContain(key.secretAccessKey);
+    expect(s.audits("token.cloud_module")).toHaveLength(1);
+    expect(s.audits("token.cloud_credentials")).toHaveLength(1);
   });
 
   it("the module names the token's URL and secret; a second fetch gives the same text", async () => {
@@ -265,11 +407,20 @@ describe("the cloud routes", () => {
     expect(azBad.json()).toEqual({
       error: "invalid_key",
       message:
-        "tenantId: a GUID (8-4-4-4-12 hexadecimal digits); clientSecret: 16 to 256 characters of A-Z, a-z, 0-9 and ~ . _ + / = -",
+        "tenantId: a UUID, 8-4-4-4-12 hexadecimal digits whose 13th digit is 1 to 8 and 17th is 8, 9, a or b " +
+        "(the nil and all-f UUIDs also pass); clientSecret: 16 to 256 characters of A-Z, a-z, 0-9 and ~ . _ + / = -",
     });
+    // The words and the check agree: an 8-4-4-4-12 id of no UUID version is refused; the nil UUID and an
+    // upper-case UUID pass.
+    const noVersion = await s.arm(azure, { ...az, clientId: "12345678-1234-1234-1234-123456789012" });
+    expect(noVersion.json()).toMatchObject({ error: "invalid_key", message: expect.stringMatching(/^clientId: a UUID, /) });
+    const badVariant = await s.arm(azure, { ...az, clientId: "12345678-1234-4234-c234-123456789012" });
+    expect(badVariant.json()).toMatchObject({ error: "invalid_key" });
+    expect((await s.arm(azure, { ...az, tenantId: "00000000-0000-0000-0000-000000000000" })).statusCode).toBe(200);
+    expect((await s.arm(azure, { ...az, clientId: az.clientId.toUpperCase() })).statusCode).toBe(200);
     // Nothing was armed, and the audit rows record the refusal by its code alone.
     expect(rawRow(s.db, id)?.["key_id"] ?? null).toBeNull();
-    for (const row of s.audits("token.cloud_arm")) {
+    for (const row of s.audits("token.cloud_arm").filter((r) => r.targetId === id)) {
       expect(row.outcome).not.toBe("ok");
       expect(row.detail).toMatchObject({ error: "invalid_key" });
       expect(JSON.stringify(row.detail)).not.toContain(badId);

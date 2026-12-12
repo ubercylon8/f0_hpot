@@ -14,6 +14,13 @@ import { SealError, type Sealer } from "../sealing.js";
 import { generateContextFor } from "./tokens.js";
 
 /**
+ * The refusals these routes answer that are not cloudRefusalSchema codes:
+ * `token_inactive` (the code decoy files use for a token that is not
+ * active, agent.ts) for a revoked token, and `gateway_origin_not_https`.
+ */
+type OtherRefusal = "token_inactive" | "gateway_origin_not_https";
+
+/**
  * The words of each refusal these routes answer (the Wording table's API
  * column). `invalid_key` names the field and its shape, never the value.
  */
@@ -21,7 +28,56 @@ export const CLOUD_REFUSAL_MESSAGES = {
   not_cloud_token: "this token is not a cloud decoy: only aws_keys and azure_config tokens have a module, a key and a credentials file",
   key_in_use: "a breadcrumb carries this decoy's key, so the key cannot be replaced: make a new cloud token for a new key",
   not_armed: "this cloud decoy is not armed: apply its module and paste the key back first",
-} as const satisfies Partial<Record<CloudRefusal, string>>;
+  token_inactive: "this token is revoked: its cloud decoy can no longer be set up, armed or downloaded",
+} as const satisfies Partial<Record<CloudRefusal | OtherRefusal, string>>;
+
+/**
+ * The 403 of a download asked for by a principal that may reveal
+ * credentials (the route's declared permission, checked by the auth hook)
+ * but lacks tokens:write. A principal without credentials:reveal gets the
+ * hook's own `{ error: "forbidden", permission: "credentials:reveal" }`.
+ */
+export const CLOUD_FORBIDDEN_MESSAGES = {
+  module:
+    "fetching a cloud decoy's module needs tokens:write as well as credentials:reveal: the module sets the decoy up " +
+    "and carries the secret its cloud presents with each event",
+  credentials: "downloading a cloud decoy's credentials file needs tokens:write as well as credentials:reveal: the file carries the key's secret",
+} as const;
+
+/**
+ * The 409 of a module asked for while the gateway's origin is not a bare
+ * https origin (EventBridge and Azure Monitor post only to https). It shows
+ * the origin's scheme and host alone: never a user name, password, path or
+ * query it may hold.
+ */
+export function gatewayOriginMessage(origin: string): string {
+  let now: string;
+  try {
+    const url = new URL(origin);
+    const extra = url.username !== "" || url.password !== "" || url.pathname !== "/" || url.search !== "" || url.hash !== "";
+    now = `${url.protocol}//${url.host}${extra ? " with a path, query or credentials" : ""}`;
+  } catch {
+    now = "not a URL";
+  }
+  return (
+    "the module needs the gateway's public https origin, which the cloud posts each event to: set F0_GATEWAY_ORIGIN " +
+    `on the API to it (https://<host>, no path, query or credentials); it is now ${now}`
+  );
+}
+
+/** A bare https origin, as the module renderers take it: no path, query, fragment or credentials. */
+function isHttpsOrigin(origin: string): boolean {
+  try {
+    const url = new URL(origin);
+    return url.protocol === "https:" && url.username === "" && url.password === "" && url.origin === origin;
+  } catch {
+    return false;
+  }
+}
+
+/** What azureArmSchema's `z.uuid()` takes (RFC 9562: a version and the variant), as Azure shows its ids. */
+const UUID_SHAPE =
+  "a UUID, 8-4-4-4-12 hexadecimal digits whose 13th digit is 1 to 8 and 17th is 8, 9, a or b (the nil and all-f UUIDs also pass)";
 
 /** The shape of each field of an arm body, in the order the body lists them. */
 const ARM_FIELD_SHAPES: Record<CloudProvider, readonly (readonly [string, string])[]> = {
@@ -30,8 +86,8 @@ const ARM_FIELD_SHAPES: Record<CloudProvider, readonly (readonly [string, string
     ["secretAccessKey", "40 characters of A-Z, a-z, 0-9, / and +"],
   ],
   azure: [
-    ["tenantId", "a GUID (8-4-4-4-12 hexadecimal digits)"],
-    ["clientId", "a GUID (8-4-4-4-12 hexadecimal digits)"],
+    ["tenantId", UUID_SHAPE],
+    ["clientId", UUID_SHAPE],
     ["clientSecret", "16 to 256 characters of A-Z, a-z, 0-9 and ~ . _ + / = -"],
   ],
 };
@@ -54,7 +110,7 @@ function invalidKeyMessage(provider: CloudProvider, issues: readonly { code: str
 const idParam = (request: FastifyRequest): string => (request.params as { id: string }).id;
 
 /** A refusal: `{ error, message }` with its status; the code is also in the audit row. */
-function refuse(reply: FastifyReply, request: FastifyRequest, status: number, error: CloudRefusal, message: string) {
+function refuse(reply: FastifyReply, request: FastifyRequest, status: number, error: CloudRefusal | OtherRefusal, message: string) {
   request.audit.detail = { ...request.audit.detail, error };
   return reply.code(status).send({ error, message });
 }
@@ -85,12 +141,18 @@ function recordFirst(request: FastifyRequest, reply: FastifyReply, what: string)
  * module, arming it with the key the module made, and that key's
  * credentials file.
  *
- * - Every route asks for `tokens:write` and writes its audit row (naming the
- *   token and the provider, never a secret).
- * - The two downloads carry a secret (the module the ingest secret, the
- *   file the key): they are limited per principal together with the
- *   reveals, never cached, and their audit row is written before they are
- *   sent.
+ * - Arming asks for `tokens:write`: pasting a key shows no secret. The two
+ *   downloads carry a secret (the module the ingest secret, the file the
+ *   key) and ask for `credentials:reveal`, like every route that shows one,
+ *   declared (the auth hook checks it first), and `tokens:write` as well,
+ *   checked here before anything else. They are limited per principal
+ *   together with the reveals, never cached, and their audit row is written
+ *   before they are sent.
+ * - Every route writes its audit row, naming the token and the provider,
+ *   never a secret.
+ * - A revoked token is refused (409 token_inactive): revoking ends its use.
+ *   A paused one is not: pausing stops recording its incidents until it is
+ *   resumed, and its decoy may be set up, armed and planted meanwhile.
  * - Arming checks the key by its shape alone: the API never contacts a
  *   cloud provider. The key is stored sealed when a master key is set, in
  *   clear otherwise (cloud/store.ts).
@@ -100,7 +162,11 @@ export function registerCloudRoutes(app: FastifyInstance, db: Db, sealer: Sealer
   /** The token, if it is a cloud decoy; otherwise the refusal has been sent and null is returned. */
   function cloudToken(request: FastifyRequest, reply: FastifyReply): { id: string; provider: CloudProvider; config: Record<string, unknown> } | null {
     const id = idParam(request);
-    const row = db.select({ type: tokens.type, config: tokens.config }).from(tokens).where(eq(tokens.id, id)).get();
+    const row = db
+      .select({ type: tokens.type, status: tokens.status, config: tokens.config })
+      .from(tokens)
+      .where(eq(tokens.id, id))
+      .get();
     if (!row) {
       void reply.notFound("token not found");
       return null;
@@ -111,7 +177,26 @@ export function registerCloudRoutes(app: FastifyInstance, db: Db, sealer: Sealer
     }
     const provider: CloudProvider = CLOUD_TOKEN_PROVIDER[row.type];
     request.audit.detail = { provider };
+    if (row.status === "revoked") {
+      void refuse(reply, request, 409, "token_inactive", CLOUD_REFUSAL_MESSAGES.token_inactive);
+      return null;
+    }
     return { id, provider, config: (row.config ?? {}) as Record<string, unknown> };
+  }
+
+  /**
+   * False when the principal lacks tokens:write (the 403 has been sent,
+   * audited as the auth hook's refusals are). The declared permission,
+   * credentials:reveal, was checked by the hook.
+   */
+  function mayWrite(request: FastifyRequest, reply: FastifyReply, message: string): boolean {
+    const principal = request.principal;
+    if (principal && !principal.permissions.includes("tokens:write")) {
+      request.refusal = { principal, reason: "permission", permission: "tokens:write" };
+      void reply.code(403).send({ error: "forbidden", permission: "tokens:write", message });
+      return false;
+    }
+    return true;
   }
 
   /** False when the principal is over the reveal limit (the 429 has been sent). */
@@ -135,13 +220,19 @@ export function registerCloudRoutes(app: FastifyInstance, db: Db, sealer: Sealer
   // secret), the same text on every fetch after.
   app.get(
     "/api/v1/tokens/:id/cloud/module",
-    { config: { permission: "tokens:write", audit: "token.cloud_module" } },
+    { config: { permission: "credentials:reveal", audit: "token.cloud_module" } },
     async (request, reply) => {
       reply.header("cache-control", "no-store");
       request.audit.target = { type: "token", id: idParam(request) };
+      if (!mayWrite(request, reply, CLOUD_FORBIDDEN_MESSAGES.module)) return reply;
       if (!(await withinLimit(request, reply))) return reply;
       const token = cloudToken(request, reply);
       if (token === null) return reply;
+      // Checked before the decoy is made: the renderers refuse any other origin.
+      const gatewayOrigin = generateContextFor(token.id, token.config).gatewayOrigin;
+      if (!isHttpsOrigin(gatewayOrigin)) {
+        return refuse(reply, request, 409, "gateway_origin_not_https", gatewayOriginMessage(gatewayOrigin));
+      }
       let input: ReturnType<typeof cloudModuleInput>;
       try {
         ensureCloudDecoy(db, sealer, token.id, token.provider, new Date(now()));
@@ -153,7 +244,7 @@ export function registerCloudRoutes(app: FastifyInstance, db: Db, sealer: Sealer
       if (input === null) throw new Error("unreachable: the cloud decoy just ensured is not there");
       const moduleInput = {
         tokenId: token.id,
-        gatewayOrigin: generateContextFor(token.id, token.config).gatewayOrigin,
+        gatewayOrigin,
         ingestSecret: input.ingestSecret,
         names: input.names,
       };
@@ -194,10 +285,11 @@ export function registerCloudRoutes(app: FastifyInstance, db: Db, sealer: Sealer
   // The armed key's credentials file.
   app.get(
     "/api/v1/tokens/:id/cloud/credentials",
-    { config: { permission: "tokens:write", audit: "token.cloud_credentials" } },
+    { config: { permission: "credentials:reveal", audit: "token.cloud_credentials" } },
     async (request, reply) => {
       reply.header("cache-control", "no-store");
       request.audit.target = { type: "token", id: idParam(request) };
+      if (!mayWrite(request, reply, CLOUD_FORBIDDEN_MESSAGES.credentials)) return reply;
       if (!(await withinLimit(request, reply))) return reply;
       const token = cloudToken(request, reply);
       if (token === null) return reply;

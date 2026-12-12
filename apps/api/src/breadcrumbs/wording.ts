@@ -344,72 +344,84 @@ export function generateUsername(seed: string, platform: HostPlatform): string {
  * decoy's own seed, so the same token always renders the same module, and
  * frozen like the lists above once a module has been applied: a change
  * renames what an operator's next `terraform apply` would make.
+ *
+ * The lists and shapes are exported so that a test can try every name they
+ * can make (store.test.ts): each identity against tokens-core's
+ * CLOUD_IDENTITY_PATTERN (3 to 41 letters, digits and hyphens: the module
+ * derives longer names from it), each profile against the breadcrumb user
+ * name schema, each region against CLOUD_REGION_PATTERN, and every word
+ * against FORBIDDEN_WORDS.
  */
+export const CLOUD_NAME_LISTS = {
+  /** What a machine identity is, as its name starts. */
+  prefixes: ["svc", "ci", "app", "sa", "ops", "build", "job", "etl", "data", "automation"],
+  /** What it serves. */
+  areas: [
+    "reports", "billing", "deploy", "backup", "analytics", "inventory", "payments", "orders", "search", "media",
+    "audit", "crm", "finance", "logs", "metrics", "assets", "catalog", "support", "mail", "payroll",
+    "invoices", "ledger", "storage", "archive",
+  ],
+  /** What it does there. */
+  tasks: [
+    "sync", "export", "import", "backup", "reader", "writer", "upload", "archive", "publisher", "worker",
+    "runner", "loader", "collector", "scheduler",
+  ],
+  /** The environment a profile is for. */
+  environments: ["prod", "production", "staging", "stage", "dev", "ops", "admin", "legacy", "shared"],
+  /** AWS regions an operator commonly works in. */
+  awsRegions: [
+    "us-east-1", "us-east-2", "us-west-1", "us-west-2", "ca-central-1", "eu-west-1", "eu-west-2", "eu-central-1",
+    "eu-north-1", "ap-southeast-1", "ap-southeast-2", "ap-northeast-1",
+  ],
+  /** Azure locations an operator commonly works in. */
+  azureLocations: [
+    "eastus", "eastus2", "westus2", "centralus", "canadacentral", "northeurope", "westeurope", "uksouth",
+    "germanywestcentral", "australiaeast", "southeastasia", "japaneast",
+  ],
+} as const satisfies Record<string, readonly string[]>;
 
-/** What a machine identity is, as its name starts. */
-const CLOUD_PREFIXES: readonly string[] = ["svc", "ci", "app", "sa", "ops", "build", "job", "etl", "data", "automation"];
+/** The words one draw takes, one from each of the first four lists. */
+export interface CloudWords {
+  prefix: string;
+  area: string;
+  task: string;
+  environment: string;
+}
 
-/** What it serves. */
-const CLOUD_AREAS: readonly string[] = [
-  "reports", "billing", "deploy", "backup", "analytics", "inventory", "payments", "orders", "search", "media",
-  "audit", "crm", "finance", "logs", "metrics", "assets", "catalog", "support", "mail", "payroll",
-  "invoices", "ledger", "storage", "archive",
+/** How an identity is made of the words: `svc-reports-sync`, `ci-deploy-backup`, `reports-sync`. Order is frozen. */
+export const CLOUD_IDENTITY_SHAPES: readonly ((w: CloudWords) => string)[] = [
+  (w) => `${w.prefix}-${w.area}-${w.task}`,
+  (w) => `${w.prefix}-${w.area}-${w.task}`,
+  (w) => `${w.area}-${w.task}`,
+  (w) => `${w.prefix}-${w.area}`,
+  (w) => `${w.area}-${w.task}-${w.environment}`,
 ];
 
-/** What it does there. */
-const CLOUD_TASKS: readonly string[] = [
-  "sync", "export", "import", "backup", "reader", "writer", "upload", "archive", "publisher", "worker",
-  "runner", "loader", "collector", "scheduler",
-];
-
-/** The environment a profile is for. */
-const CLOUD_ENVIRONMENTS: readonly string[] = ["prod", "production", "staging", "stage", "dev", "ops", "admin", "legacy", "shared"];
-
-/** AWS regions an operator commonly works in. */
-const AWS_REGIONS: readonly string[] = [
-  "us-east-1", "us-east-2", "us-west-1", "us-west-2", "ca-central-1", "eu-west-1", "eu-west-2", "eu-central-1",
-  "eu-north-1", "ap-southeast-1", "ap-southeast-2", "ap-northeast-1",
-];
-
-/** Azure locations an operator commonly works in. */
-const AZURE_LOCATIONS: readonly string[] = [
-  "eastus", "eastus2", "westus2", "centralus", "canadacentral", "northeurope", "westeurope", "uksouth",
-  "germanywestcentral", "australiaeast", "southeastasia", "japaneast",
+/** How a profile is made of the words: `reports`, `billing-prod`, `ci-deploy`. Order is frozen. */
+export const CLOUD_PROFILE_SHAPES: readonly ((w: CloudWords) => string)[] = [
+  (w) => w.area,
+  (w) => `${w.area}-${w.environment}`,
+  (w) => `${w.prefix}-${w.area}`,
+  (w) => `${w.area}-${w.task}`,
+  (w) => w.environment,
 ];
 
 /**
- * A cloud decoy's names, from its seed (16 random bytes, hex):
- * - `identity`, as a machine identity is named: `svc-reports-sync`,
- *   `ci-deploy-backup`, `app-billing-export`, `reports-sync`; lower-case
- *   letters and hyphens, at most 64 characters (an IAM user name's limit);
- * - `profile`, a credentials-file section that is also a breadcrumb's user
- *   name (breadcrumbUsernameSchema): `reports`, `billing-prod`,
- *   `ci-deploy`;
- * - `region`, an AWS region or an Azure location.
- * No list names this product (a test holds each to FORBIDDEN_WORDS).
+ * A cloud decoy's names, from its seed (16 random bytes, hex): `identity`,
+ * as a machine identity is named; `profile`, a credentials-file section
+ * that is also a breadcrumb's user name (breadcrumbUsernameSchema);
+ * `region`, an AWS region or an Azure location.
  */
 export function cloudNames(seed: string, provider: "aws" | "azure"): { identity: string; profile: string; region: string } {
   const c = chooser(seed, "cloud-names");
-  const prefix = c.pick(CLOUD_PREFIXES);
-  const area = c.pick(CLOUD_AREAS);
-  const task = c.pick(CLOUD_TASKS);
-  const environment = c.pick(CLOUD_ENVIRONMENTS);
-  const identityShapes: readonly (() => string)[] = [
-    () => `${prefix}-${area}-${task}`,
-    () => `${prefix}-${area}-${task}`,
-    () => `${area}-${task}`,
-    () => `${prefix}-${area}`,
-    () => `${area}-${task}-${environment}`,
-  ];
-  const profileShapes: readonly (() => string)[] = [
-    () => area,
-    () => `${area}-${environment}`,
-    () => `${prefix}-${area}`,
-    () => `${area}-${task}`,
-    () => environment,
-  ];
-  const identity = c.pick(identityShapes)().slice(0, 64);
-  const profile = c.pick(profileShapes)();
-  const region = c.pick(provider === "aws" ? AWS_REGIONS : AZURE_LOCATIONS);
+  const words: CloudWords = {
+    prefix: c.pick(CLOUD_NAME_LISTS.prefixes),
+    area: c.pick(CLOUD_NAME_LISTS.areas),
+    task: c.pick(CLOUD_NAME_LISTS.tasks),
+    environment: c.pick(CLOUD_NAME_LISTS.environments),
+  };
+  const identity = c.pick(CLOUD_IDENTITY_SHAPES)(words);
+  const profile = c.pick(CLOUD_PROFILE_SHAPES)(words);
+  const region = c.pick(provider === "aws" ? CLOUD_NAME_LISTS.awsRegions : CLOUD_NAME_LISTS.azureLocations);
   return { identity, profile, region };
 }

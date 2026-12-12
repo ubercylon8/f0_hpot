@@ -13,7 +13,7 @@ import { createDb, migrate, type Db } from "../db/index.js";
 import * as schema from "../db/schema.js";
 import { initSealing, SealError, SEALED_PREFIX, type Sealer } from "../sealing.js";
 import { buildServer } from "../server.js";
-import { agentFixture } from "../test-helpers.js";
+import { agentFixture, stripComments } from "../test-helpers.js";
 import { loadBreadcrumbKey, passwordHmac, type BreadcrumbKey } from "./keys.js";
 import * as store from "./store.js";
 import {
@@ -752,20 +752,29 @@ const GUARD_RULES: [string, RegExp][] = [
   ["a query builder on breadcrumbs", /\b(?:from|update|insert|delete|into|join|leftJoin|innerJoin|rightJoin|fullJoin)\s*\(\s*breadcrumbs\b/],
   [
     "SQL naming the table",
-    /\b(?:from|into|update|join|table)\s+(?:["'`[]?\w+["'`\]]?\s*\.\s*)?["'`[]?breadcrumbs\b/i,
+    /\b(?:from|into|update|join|table)(?:\s|\/\*[\s\S]*?\*\/)+(?:["'`[]?\w+["'`\]]?\s*\.\s*)?["'`[]?breadcrumbs\b/i,
   ],
   ["a secret column's additional data", /["'`]breadcrumbs["'`]\s*,\s*["'`](?:password|content)["'`]/],
 ];
 
-/** The rules a source breaks; block comments, whole-line comments and `allowed` lines are left out first. */
+/**
+ * The rules a source breaks, read two ways, `allowed` lines left out of
+ * each: with its comments blanked by a lexer that leaves string and template
+ * literals whole (stripComments: a comment marker in a string hides
+ * nothing), and with every block comment and whole-line comment removed
+ * (what a lexer misled by a regular expression literal could miss).
+ */
 function guardFindings(text: string, allowed: RegExp[] = []): string[] {
-  const code = text
-    .replace(/\/\*[\s\S]*?\*\//g, "")
-    .replace(/^\s*\/\/.*$/gm, "")
-    .split("\n")
-    .filter((line) => !allowed.some((re) => re.test(line)))
-    .join("\n");
-  return GUARD_RULES.filter(([, re]) => re.test(code)).map(([name]) => name);
+  const keep = (code: string) =>
+    code
+      .split("\n")
+      .filter((line) => !allowed.some((re) => re.test(line)))
+      .join("\n");
+  const readings = [
+    keep(stripComments(text)),
+    keep(text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "")),
+  ];
+  return GUARD_RULES.filter(([, re]) => readings.some((code) => re.test(code))).map(([name]) => name);
 }
 
 /** Every non-test API source, by its path under src. */
@@ -832,6 +841,11 @@ describe("the password, its HMAC and its key id are reachable only through the s
     ["a single-quoted name in SQL", "const rows = client.prepare(\"SELECT content FROM 'breadcrumbs'\").all();"],
     ["a schema-qualified name", 'const rows = client.prepare("SELECT password FROM main.breadcrumbs").all();'],
     ["a quoted schema-qualified name", 'db.run(sql`UPDATE "main"."breadcrumbs" SET state = ${s}`);'],
+    ["an SQL comment between the keyword and the name", 'const rows = client.prepare("select password from/**/breadcrumbs").all();'],
+    [
+      "code between a comment opener and closer held in strings",
+      'const a = "/*";\nconst rows = client.prepare("select password from breadcrumbs").all();\nconst b = "*/";',
+    ],
   ])("refuses %s", (_name, probe) => {
     expect(guardFindings(probe)).not.toEqual([]);
   });

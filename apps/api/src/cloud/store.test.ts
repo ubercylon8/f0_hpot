@@ -10,17 +10,20 @@ import type Database from "better-sqlite3";
 import { getTableName, is, Table } from "drizzle-orm";
 import { afterEach, describe, expect, it } from "vitest";
 import { breadcrumbUsernameSchema, cloudDecoyStatusSchema } from "@f0/deception-shared";
-import { cloudNames, FORBIDDEN_WORDS } from "../breadcrumbs/wording.js";
+import { CLOUD_IDENTITY_PATTERN, CLOUD_REGION_PATTERN } from "@f0/deception-tokens-core";
+import { CLOUD_IDENTITY_SHAPES, CLOUD_NAME_LISTS, CLOUD_PROFILE_SHAPES, cloudNames, FORBIDDEN_WORDS } from "../breadcrumbs/wording.js";
 import { createDb, migrate, type Db } from "../db/index.js";
 import * as schema from "../db/schema.js";
 import { SEALED_COLUMNS, sealAllPlaintext } from "../sealed-columns.js";
 import { initSealing, SealError, SEALED_PREFIX, type Sealer } from "../sealing.js";
+import { stripComments } from "../test-helpers.js";
 import * as store from "./store.js";
 import {
   armCloudDecoy,
   cloudCredentialsFile,
   cloudModuleInput,
   cloudStatus,
+  cloudStatuses,
   deleteCloudDecoy,
   ensureCloudDecoy,
 } from "./store.js";
@@ -172,6 +175,14 @@ describe("the cloud store", () => {
     expect(cloudStatus(db, id)).toMatchObject({ keyId: again.accessKeyId, armedAt: later.toISOString() });
     expect(cloudCredentialsFile(db, sealer, id, {})?.body).toContain(again.secretAccessKey);
     expect(cloudCredentialsFile(db, sealer, id, {})?.body).not.toContain(key.secretAccessKey);
+    // The list's one query gives each row's status, the same as one by one.
+    const other = tokenId();
+    ensureCloudDecoy(db, sealer, other, "azure", NOW);
+    const all = cloudStatuses(db);
+    expect([...all.keys()].sort()).toEqual([id, other].sort());
+    expect(all.get(id)).toEqual(cloudStatus(db, id));
+    expect(all.get(other)).toEqual(cloudStatus(db, other));
+    expect(JSON.stringify([...all.values()])).not.toContain(again.secretAccessKey);
   });
 
   it("arming checks the key's shape for the row's provider, and needs the row", () => {
@@ -262,29 +273,43 @@ describe("cloud names", () => {
     expect(() => cloudNames("not a seed", "aws")).toThrow();
   });
 
-  it("no word list names the product, and every name has the shape its consumer takes", () => {
-    for (const provider of ["aws", "azure"] as const) {
-      const words = { identity: new Set<string>(), profile: new Set<string>(), region: new Set<string>() };
-      for (const seed of seeds) {
-        const names = cloudNames(seed, provider);
-        for (const [part, value] of Object.entries(names) as [keyof typeof words, string][]) {
-          expect(value, `${provider} ${part}`).not.toMatch(FORBIDDEN_WORDS);
-          for (const w of value.split(/[-._]/)) words[part].add(w);
+  it("no word list names the product, and every name the lists can make has the shape its consumer takes", () => {
+    for (const list of Object.values(CLOUD_NAME_LISTS)) for (const w of list) expect(w).not.toMatch(FORBIDDEN_WORDS);
+    // Every combination of the four word lists, through every shape.
+    const identities = new Set<string>();
+    const profiles = new Set<string>();
+    for (const prefix of CLOUD_NAME_LISTS.prefixes) {
+      for (const area of CLOUD_NAME_LISTS.areas) {
+        for (const task of CLOUD_NAME_LISTS.tasks) {
+          for (const environment of CLOUD_NAME_LISTS.environments) {
+            const w = { prefix, area, task, environment };
+            for (const shape of CLOUD_IDENTITY_SHAPES) identities.add(shape(w));
+            for (const shape of CLOUD_PROFILE_SHAPES) profiles.add(shape(w));
+          }
         }
-        // An IAM user name and an Entra ID display name; a credentials-file
-        // section that is also a breadcrumb's user name; a region or location.
-        expect(names.identity).toMatch(/^[a-z][a-z-]{2,62}[a-z]$/);
-        expect(breadcrumbUsernameSchema.safeParse(names.profile).success, names.profile).toBe(true);
-        expect(names.region).toMatch(/^[a-z0-9-]{1,32}$/);
       }
-      // Every word each list holds is drawn within these seeds (each list is
-      // small), so the checks above cover every list, word by word.
-      for (const set of Object.values(words)) for (const w of set) expect(w).not.toMatch(FORBIDDEN_WORDS);
-      expect(words.region.size).toBeGreaterThan(5);
     }
-    // AWS regions and Azure locations are told apart by shape.
-    expect(cloudNames(seeds[1]!, "aws").region).toMatch(/^[a-z]{2}-[a-z]+-\d$/);
-    expect(cloudNames(seeds[1]!, "azure").region).toMatch(/^[a-z0-9]+$/);
+    const badIdentities = [...identities].filter((n) => !CLOUD_IDENTITY_PATTERN.test(n) || FORBIDDEN_WORDS.test(n));
+    expect(badIdentities).toEqual([]);
+    // A credentials-file section (renderAwsCredentials) and a breadcrumb's user name.
+    const badProfiles = [...profiles].filter(
+      (n) => !breadcrumbUsernameSchema.safeParse(n).success || !/^[A-Za-z0-9][A-Za-z0-9._@+-]{0,63}$/.test(n) || FORBIDDEN_WORDS.test(n),
+    );
+    expect(badProfiles).toEqual([]);
+    for (const region of [...CLOUD_NAME_LISTS.awsRegions, ...CLOUD_NAME_LISTS.azureLocations]) {
+      expect(region).toMatch(CLOUD_REGION_PATTERN);
+    }
+    // cloudNames gives only names from these lists and shapes, the region of its provider.
+    for (const seed of seeds.slice(0, 500)) {
+      for (const provider of ["aws", "azure"] as const) {
+        const names = cloudNames(seed, provider);
+        expect(identities.has(names.identity)).toBe(true);
+        expect(profiles.has(names.profile)).toBe(true);
+        expect((provider === "aws" ? CLOUD_NAME_LISTS.awsRegions : CLOUD_NAME_LISTS.azureLocations) as readonly string[]).toContain(
+          names.region,
+        );
+      }
+    }
   });
 });
 
@@ -370,20 +395,33 @@ const GUARD_RULES: [string, RegExp][] = [
   ['["cloud_decoys"]', /\[\s*["'`]cloud_?[dD]ecoys["'`]\s*\]/],
   ["a table definition", /\bsqliteTable\s*\(\s*["'`]cloud_decoys["'`]/],
   ["a query builder on the table", /\b(?:from|update|insert|delete|into|join|leftJoin|innerJoin|rightJoin|fullJoin)\s*\(\s*cloudDecoys\b/],
-  ["SQL naming the table", /\b(?:from|into|update|join|table)\s+(?:["'`[]?\w+["'`\]]?\s*\.\s*)?["'`[]?cloud_decoys\b/i],
+  [
+    "SQL naming the table",
+    /\b(?:from|into|update|join|table)(?:\s|\/\*[\s\S]*?\*\/)+(?:["'`[]?\w+["'`\]]?\s*\.\s*)?["'`[]?cloud_decoys\b/i,
+  ],
   ["a secret column's additional data", /["'`]cloud_decoys["'`]\s*,\s*["'`](?:ingest_secret|key_secret)["'`]/],
-  ["the table's name", /["'`]cloud_decoys["'`]/],
+  // The name is no English word: outside a comment and the allowed lines, no source has a reason to hold it.
+  ["the table's name", /\bcloud_decoys\b/i],
 ];
 
-/** The rules a source breaks; block comments, whole-line comments and `allowed` lines are left out first. */
+/**
+ * The rules a source breaks, read two ways, `allowed` lines left out of
+ * each: with its comments blanked by a lexer that leaves string and template
+ * literals whole (stripComments: a comment marker in a string hides
+ * nothing), and with every block comment and whole-line comment removed
+ * (what a lexer misled by a regular expression literal could miss).
+ */
 function guardFindings(text: string, allowed: RegExp[] = []): string[] {
-  const code = text
-    .replace(/\/\*[\s\S]*?\*\//g, "")
-    .replace(/^\s*\/\/.*$/gm, "")
-    .split("\n")
-    .filter((line) => !allowed.some((re) => re.test(line)))
-    .join("\n");
-  return GUARD_RULES.filter(([, re]) => re.test(code)).map(([name]) => name);
+  const keep = (code: string) =>
+    code
+      .split("\n")
+      .filter((line) => !allowed.some((re) => re.test(line)))
+      .join("\n");
+  const readings = [
+    keep(stripComments(text)),
+    keep(text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "")),
+  ];
+  return GUARD_RULES.filter(([, re]) => readings.some((code) => re.test(code))).map(([name]) => name);
 }
 
 /** Every non-test API source, by its path under src. */
@@ -452,12 +490,19 @@ describe("the cloud secrets are reachable only through the store", () => {
     ["opening the key directly", 'sealer.open(value, aadFor("cloud_decoys", "key_secret", id));'],
     ["a schema-qualified name", 'const rows = client.prepare("SELECT key_secret FROM main.cloud_decoys").all();'],
     ["the name as a string", 'const t = "cloud_decoys";'],
+    ["an SQL comment between the keyword and the name", 'const rows = client.prepare("select key_secret from/**/cloud_decoys").all();'],
+    [
+      "code between a comment opener and closer held in strings",
+      'const a = "/*";\nconst rows = client.prepare("select key_secret from cloud_decoys").all();\nconst b = "*/";',
+    ],
+    ["the name built in a template", "const rows = db.all(sql`SELECT key_secret FROM ${'main'}.cloud_decoys`);"],
   ])("refuses %s", (_name, probe) => {
     expect(guardFindings(probe)).not.toEqual([]);
   });
 
   it.each([
     ["the store's functions", 'import { cloudStatus } from "../cloud/store.js";\nconst s = cloudStatus(db, id);'],
+    ["a block comment that names the table", "/* Read from cloud_decoys by the store alone. */\nconst x = 1;"],
     ["a comment that names the table", "// The key is read from cloud_decoys by the store alone.\nconst x = 1;"],
   ])("lets %s through", (_name, text) => {
     expect(guardFindings(text)).toEqual([]);

@@ -106,9 +106,11 @@ const ACCESS_TABLE = [
   "POST /api/v1/tokens/:id/reclone tokens:write -",
   "GET /api/v1/tokens/:id/files/:idx read -",
   "POST /api/v1/tokens/:id/image tokens:write -",
-  "GET /api/v1/tokens/:id/cloud/module tokens:write -",
+  // The two cloud downloads carry a secret: declared credentials:reveal, and
+  // their handlers ask for tokens:write as well (cloud-routes.test.ts).
+  "GET /api/v1/tokens/:id/cloud/module credentials:reveal -",
   "POST /api/v1/tokens/:id/cloud/arm tokens:write -",
-  "GET /api/v1/tokens/:id/cloud/credentials tokens:write -",
+  "GET /api/v1/tokens/:id/cloud/credentials credentials:reveal -",
   "GET /api/v1/incidents read -",
   "GET /api/v1/incidents/:id read -",
   "POST /api/v1/incidents/:id/reveal credentials:reveal -",

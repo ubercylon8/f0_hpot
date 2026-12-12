@@ -16,8 +16,7 @@ import {
   type IncidentSeverity,
 } from "@f0/deception-shared";
 import { getTokenType, isCloudTokenType } from "@f0/deception-tokens-core";
-import { cloudStatus, deleteCloudDecoy } from "../cloud/store.js";
-import type { DbOrTx } from "../alerts/outbox.js";
+import { cloudStatus, cloudStatuses, deleteCloudDecoy } from "../cloud/store.js";
 import type { Db } from "../db/index.js";
 import {
   tokens,
@@ -201,9 +200,10 @@ export function registerTokenRoutes(
 
   app.get("/api/v1/tokens", { config: { permission: "read" } }, async () => {
     const rows = db.select().from(tokens).orderBy(desc(tokens.createdAt)).all();
+    const cloud = cloudStatuses(db);
     return rows.map((row) => ({
       ...row,
-      cloud: cloudOf(db, row.id, row.type),
+      cloud: cloudOf(row.type, cloud.get(row.id) ?? null),
       hitCount: db
         .select({ count: sql<number>`count(*)` })
         .from(incidents)
@@ -239,7 +239,7 @@ export function registerTokenRoutes(
       .from(tokenFiles)
       .where(eq(tokenFiles.tokenId, id))
       .all();
-    return { ...row, hitCount, artifacts, files, cloud: cloudOf(db, id, row.type) };
+    return { ...row, hitCount, artifacts, files, cloud: cloudOf(row.type, cloudStatus(db, id)) };
   });
 
   // Bulk revoke/hard-delete for the console's selection toolbar.
@@ -1018,20 +1018,12 @@ function hardDeleteToken(db: Db, id: string): void {
 
 /**
  * A token's cloud decoy as its answers carry it: for the two cloud types its
- * status (not armed until a module has been fetched or a key pasted back),
- * null for every other type. No secret.
+ * stored status (`stored`), or not armed when it has none yet (no module
+ * fetched, no key pasted back); null for every other type. No secret.
  */
-function cloudOf(db: DbOrTx, id: string, type: string): CloudDecoyStatus | null {
+function cloudOf(type: string, stored: CloudDecoyStatus | null): CloudDecoyStatus | null {
   if (!isCloudTokenType(type)) return null;
-  return (
-    cloudStatus(db, id) ?? {
-      provider: CLOUD_TOKEN_PROVIDER[type],
-      state: "not_armed",
-      keyId: null,
-      armedAt: null,
-      breadcrumbId: null,
-    }
-  );
+  return stored ?? { provider: CLOUD_TOKEN_PROVIDER[type], state: "not_armed", keyId: null, armedAt: null, breadcrumbId: null };
 }
 
 export function generateContextFor(tokenId: string, config: Record<string, unknown>) {
