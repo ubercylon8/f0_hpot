@@ -945,6 +945,12 @@ func hashVerified(root *os.Root, name string, fi os.FileInfo) (string, error) {
 		return "", err
 	}
 	defer f.Close()
+	return hashOpen(f)
+}
+
+// hashOpen is the hash of what f holds from where it is, "" when it is
+// over maxFileBytes.
+func hashOpen(f *os.File) (string, error) {
 	h := sha256.New()
 	n, err := io.Copy(h, io.LimitReader(f, maxFileBytes+1))
 	if busy(err) {

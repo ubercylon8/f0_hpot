@@ -305,3 +305,74 @@ func TestADirectoryNotTheAgentsOwnIsNotSetUp(t *testing.T) {
 	_, err := f.w.Create(f.path("docs", "notes.txt"), []byte("x"), "deployment:t1")
 	refusal(t, err, "denied")
 }
+
+// A link swapped in at a recorded path, before the look or between the look
+// and the open, never has its target's times changed, and is not read.
+func TestSetTimesNeverFollowsALinkSwappedIn(t *testing.T) {
+	for _, when := range []string{"before the look", "after the look"} {
+		t.Run(when, func(t *testing.T) {
+			f := setup(t)
+			p := f.path("notes.txt")
+			mustCreate(t, f.w, p, "x", Created)
+			target := f.path("target.txt")
+			writeFile(t, target, "x")
+			old := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+			if err := os.Chtimes(target, old, old); err != nil {
+				t.Fatal(err)
+			}
+			swap := func() {
+				if err := os.Remove(p); err != nil {
+					t.Fatal(err)
+				}
+				symlinkOrSkip(t, target, p)
+			}
+			if when == "before the look" {
+				swap()
+			} else {
+				replace(t, &hook, func(point, _, _ string) {
+					if point == pointAfterLstat {
+						hook = func(string, string, string) {}
+						swap()
+					}
+				})
+			}
+			err := f.w.SetTimes(p, time.Now(), time.Now())
+			refusal(t, err, "not_regular")
+			if fi, _ := os.Stat(target); !fi.ModTime().Equal(old) {
+				t.Fatal("the link's target was given new times")
+			}
+		})
+	}
+}
+
+// A FIFO swapped in between the look and the open does not block a probe.
+func TestProbesDoNotBlockOnAFIFOSwappedIn(t *testing.T) {
+	for name, probe := range map[string]func(w *Writer, p string) error{
+		"SetTimes":  func(w *Writer, p string) error { return w.SetTimes(p, time.Now(), time.Now()) },
+		"Stat":      func(w *Writer, p string) error { _, err := w.Stat(p); return err },
+		"ReadProbe": func(w *Writer, p string) error { return w.ReadProbe(p) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := setup(t)
+			p := f.path("notes.txt")
+			mustCreate(t, f.w, p, "x", Created)
+			replace(t, &hook, func(point, _, _ string) {
+				if point == pointAfterLstat {
+					hook = func(string, string, string) {}
+					if err := os.Remove(p); err != nil {
+						t.Fatal(err)
+					}
+					mkfifoOrSkip(t, p)
+				}
+			})
+			done := make(chan error, 1)
+			go func() { done <- probe(f.w, p) }()
+			select {
+			case err := <-done:
+				refusal(t, err, "not_regular")
+			case <-time.After(5 * time.Second):
+				t.Fatal("the probe blocked on the FIFO")
+			}
+		})
+	}
+}
