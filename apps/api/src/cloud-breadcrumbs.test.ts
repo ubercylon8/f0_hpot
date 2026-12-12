@@ -1,0 +1,537 @@
+/*
+ * Copyright 2026 The f0_hpot Authors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+import { randomBytes } from "node:crypto";
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { dirname, join, relative } from "node:path";
+import { Writable } from "node:stream";
+import { fileURLToPath } from "node:url";
+import type Database from "better-sqlite3";
+import { desc, eq } from "drizzle-orm";
+import type { FastifyInstance, InjectOptions, LightMyRequestResponse } from "fastify";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import {
+  breadcrumbListSchema,
+  breadcrumbSchema,
+  breadcrumbUsernameSchema,
+  cloudDecoyStatusSchema,
+  type Breadcrumb,
+} from "@f0/deception-shared";
+import type { Db } from "./db/index.js";
+import { auditLog } from "./db/schema.js";
+import { CLOUD_PLANT_MESSAGES, CLOUD_REVEAL_GONE } from "./routes/breadcrumbs.js";
+import { SEALED_PREFIX } from "./sealing.js";
+import { buildServer } from "./server.js";
+import { agentFixture, bearer, makeKey, type AgentFixture } from "./test-helpers.js";
+
+const ENV = [
+  "F0_ADMIN_TOKEN",
+  "F0_INTERNAL_SECRET",
+  "F0_OPEN_MODE",
+  "F0_ENROLLMENT_TOKEN",
+  "F0_MASTER_KEY",
+  "F0_AGENT_RELEASE_DIR",
+  "F0_GATEWAY_ORIGIN",
+] as const;
+const saved: Record<string, string | undefined> = {};
+for (const v of ENV) saved[v] = process.env[v];
+
+// Built at run time: the repository is scanned for secret-looking literals.
+const ADMIN = "a".repeat(24);
+const B32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const draw = (alphabet: string, n: number) => [...randomBytes(n)].map((b) => alphabet[b % alphabet.length]).join("");
+const awsArm = () => ({ accessKeyId: "AK" + "IA" + draw(B32, 16), secretAccessKey: draw(B64, 40) });
+const guid = () => {
+  const h = randomBytes(16).toString("hex");
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-8${h.slice(17, 20)}-${h.slice(20, 32)}`;
+};
+const azureArm = () => ({ tenantId: guid(), clientId: guid(), clientSecret: draw(B64, 40) });
+
+const open: FastifyInstance[] = [];
+
+beforeEach(() => {
+  process.env.F0_ADMIN_TOKEN = ADMIN;
+  process.env.F0_MASTER_KEY = randomBytes(32).toString("base64");
+  process.env.F0_GATEWAY_ORIGIN = "https://ingest.example.com";
+  delete process.env.F0_INTERNAL_SECRET;
+  delete process.env.F0_OPEN_MODE;
+  delete process.env.F0_AGENT_RELEASE_DIR;
+});
+
+afterEach(async () => {
+  while (open.length > 0) await open.pop()?.close();
+  for (const v of ENV) {
+    if (saved[v] === undefined) delete process.env[v];
+    else process.env[v] = saved[v];
+  }
+});
+
+const HOST_WRITES_OK = { state: "ok", entries: 0 };
+
+interface Stack {
+  app: FastifyInstance;
+  db: Db;
+  log: () => string;
+  admin: Record<string, string>;
+  /** linux, host writes ok. */
+  a: AgentFixture;
+  /** Every answer a test read, bodies as text, for the sweeps. */
+  seen: string[];
+}
+
+async function setup(): Promise<Stack> {
+  let text = "";
+  const logStream = new Writable({
+    write(chunk, _enc, cb) {
+      text += String(chunk);
+      cb();
+    },
+  });
+  const built = buildServer({ dbPath: ":memory:", logStream });
+  open.push(built.app);
+  await built.app.ready();
+  const admin = bearer(ADMIN);
+  const a = await agentFixture(built.app, { hostname: "ws01", admin });
+  const s: Stack = { app: built.app, db: built.db, log: () => text, admin, a, seen: [] };
+  await heartbeat(s, a);
+  return s;
+}
+
+async function inject(s: Stack, opts: InjectOptions): Promise<LightMyRequestResponse> {
+  const res = await s.app.inject(opts);
+  s.seen.push(res.body);
+  return res;
+}
+
+async function heartbeat(s: Stack, agent: AgentFixture, extra: Record<string, unknown> = {}) {
+  const res = await s.app.inject({
+    method: "POST",
+    url: "/api/v1/agent/heartbeat",
+    headers: bearer(agent.agentKey),
+    payload: { agent_id: agent.agentId, host_writes: HOST_WRITES_OK, ...extra },
+  });
+  expect(res.statusCode, res.body).toBe(200);
+  return { body: res.body, ...(res.json() as {
+    sensors: { id: string; kind: string; enabled: boolean; config: Record<string, unknown> }[];
+    removals: { id: string; path: string }[];
+  }) };
+}
+
+async function mkToken(s: Stack, type: string): Promise<string> {
+  const res = await inject(s, { method: "POST", url: "/api/v1/tokens", headers: s.admin, payload: { type, memo: "m" } });
+  expect(res.statusCode, res.body).toBe(201);
+  return (res.json() as { id: string }).id;
+}
+
+const arm = (s: Stack, id: string, body: unknown) =>
+  inject(s, { method: "POST", url: `/api/v1/tokens/${id}/cloud/arm`, headers: s.admin, payload: body as Record<string, unknown> });
+
+/** An armed aws_keys (or azure_config) token and its key. */
+async function armedToken(s: Stack, provider: "aws"): Promise<{ id: string; key: ReturnType<typeof awsArm>; secret: string; keyId: string }>;
+async function armedToken(s: Stack, provider: "azure"): Promise<{ id: string; key: ReturnType<typeof azureArm>; secret: string; keyId: string }>;
+async function armedToken(s: Stack, provider: "aws" | "azure") {
+  const id = await mkToken(s, provider === "aws" ? "aws_keys" : "azure_config");
+  const key = provider === "aws" ? awsArm() : azureArm();
+  const res = await arm(s, id, key);
+  expect(res.statusCode, res.body).toBe(200);
+  const secret = "secretAccessKey" in key ? key.secretAccessKey : key.clientSecret;
+  const keyId = "accessKeyId" in key ? key.accessKeyId : key.clientId;
+  return { id, key, secret, keyId };
+}
+
+const setStatus = (s: Stack, id: string, status: string) =>
+  inject(s, { method: "PATCH", url: `/api/v1/tokens/${id}/status`, headers: s.admin, payload: { status } });
+
+let n = 0;
+const cloudPlant = (cloudTokenId: string, over: Record<string, unknown> = {}) => ({
+  kind: "aws_profile",
+  path: `/home/alice/.aws/credentials.bak${++n}`,
+  cloudTokenId,
+  ...over,
+});
+
+function plant(s: Stack, body: Record<string, unknown>, headers: Record<string, string> = s.admin, agentId: string = s.a.agentId) {
+  return inject(s, { method: "POST", url: `/api/v1/agents/${agentId}/breadcrumbs`, headers, payload: body });
+}
+
+async function planted(s: Stack, body: Record<string, unknown>): Promise<Breadcrumb> {
+  const res = await plant(s, body);
+  expect(res.statusCode, res.body).toBe(201);
+  return breadcrumbSchema.parse(res.json());
+}
+
+async function list(s: Stack, headers: Record<string, string> = s.admin): Promise<Breadcrumb[]> {
+  const res = await inject(s, { method: "GET", url: "/api/v1/breadcrumbs", headers });
+  expect(res.statusCode).toBe(200);
+  return breadcrumbListSchema.parse(res.json());
+}
+
+async function one(s: Stack, id: string): Promise<Breadcrumb> {
+  const found = (await list(s)).find((r) => r.id === id);
+  if (!found) throw new Error(`breadcrumb ${id} not listed`);
+  return found;
+}
+
+const reveal = (s: Stack, id: string, headers: Record<string, string>) =>
+  inject(s, { method: "POST", url: `/api/v1/breadcrumbs/${id}/reveal`, headers });
+const retire = (s: Stack, id: string) => inject(s, { method: "POST", url: `/api/v1/breadcrumbs/${id}/retire`, headers: s.admin });
+
+const auditRows = (db: Db, action?: string) =>
+  db
+    .select()
+    .from(auditLog)
+    .where(action === undefined ? undefined : eq(auditLog.action, action))
+    .orderBy(desc(auditLog.id))
+    .all();
+
+const clientOf = (db: Db) => (db as unknown as { $client: Database.Database }).$client;
+const breadcrumbCount = (db: Db) => (clientOf(db).prepare("SELECT count(*) AS n FROM breadcrumbs").get() as { n: number }).n;
+const tokenCount = (db: Db) => (clientOf(db).prepare("SELECT count(*) AS n FROM tokens").get() as { n: number }).n;
+const rawContent = (db: Db, id: string) =>
+  (clientOf(db).prepare("SELECT content, password FROM breadcrumbs WHERE id = ?").get(id) as { content: string; password: string });
+
+async function cloudStatusOf(s: Stack, tokenId: string) {
+  const res = await inject(s, { method: "GET", url: `/api/v1/tokens/${tokenId}`, headers: s.admin });
+  expect(res.statusCode).toBe(200);
+  return cloudDecoyStatusSchema.parse((res.json() as { cloud: unknown }).cloud);
+}
+
+/** An INI section's `key = value` lines. */
+function iniSection(text: string, name: string): Map<string, string> | null {
+  let inside = false;
+  let found: Map<string, string> | null = null;
+  for (const line of text.split(/\r?\n/)) {
+    const head = /^\[([^\]]+)\]$/.exec(line.trim());
+    if (head) {
+      inside = head[1] === name;
+      if (inside) found = new Map();
+      continue;
+    }
+    const eq = line.indexOf("=");
+    if (inside && found && eq > 0) found.set(line.slice(0, eq).trim(), line.slice(eq + 1).trim());
+  }
+  return found;
+}
+
+describe("planting a cloud breadcrumb", () => {
+  it("plants an aws_profile for an armed token: pending, delivered as planted_credential 0600 content", async () => {
+    const s = await setup();
+    const cloud = await armedToken(s, "aws");
+    const row = await planted(s, cloudPlant(cloud.id));
+    expect(row).toMatchObject({
+      agentId: s.a.agentId,
+      hostname: "ws01",
+      kind: "aws_profile",
+      state: "pending",
+      target: null,
+      cloud: { tokenId: cloud.id, provider: "aws", status: "active", armed: true, keyId: cloud.keyId },
+      tokenStatus: "active",
+    });
+    // The profile is drawn (a breadcrumb user name); the breadcrumb has its own reference token.
+    expect(breadcrumbUsernameSchema.safeParse(row.username).success).toBe(true);
+    expect(row.tokenId).not.toBe(cloud.id);
+    expect(JSON.stringify(row)).not.toContain(cloud.secret);
+
+    // Delivered to its agent exactly as any breadcrumb: a planted_credential sensor with the
+    // stored file and nothing more. The agent's host writer creates every planted file 0600
+    // (agent/internal/hostwrite): no mode travels, so none can be asked for.
+    const beat = await heartbeat(s, s.a);
+    const sensor = beat.sensors.find((x) => x.id === row.id);
+    expect(sensor).toBeDefined();
+    expect(sensor).toMatchObject({ kind: "planted_credential", enabled: true });
+    expect(Object.keys(sensor!.config).sort()).toEqual(["breadcrumb_id", "content", "label", "path", "token_id"]);
+    expect(sensor!.config).toMatchObject({ path: row.path, token_id: row.tokenId, breadcrumb_id: row.id, label: row.path });
+    const section = iniSection(String(sensor!.config["content"]), row.username);
+    expect(section?.get("aws_access_key_id")).toBe(cloud.key.accessKeyId);
+    expect(section?.get("aws_secret_access_key")).toBe(cloud.key.secretAccessKey);
+    // Stored sealed: neither the file nor the key is in clear in the database.
+    const raw = rawContent(s.db, row.id);
+    expect(raw.content.startsWith(SEALED_PREFIX)).toBe(true);
+    expect(raw.content).not.toContain(cloud.secret);
+
+    // The agent's report moves it as any other.
+    await heartbeat(s, s.a, { sensors: [{ id: row.id, kind: "planted_credential", state: "running", panics: 0 }] });
+    expect(await one(s, row.id)).toMatchObject({ state: "planted" });
+
+    // The cloud token's status names the breadcrumb that carries its key, in the token and the list.
+    expect(await cloudStatusOf(s, cloud.id)).toMatchObject({ state: "armed", breadcrumbId: row.id });
+    const tokens = (await inject(s, { method: "GET", url: "/api/v1/tokens", headers: s.admin })).json() as { id: string; cloud: unknown }[];
+    expect(tokens.find((t) => t.id === cloud.id)?.cloud).toMatchObject({ breadcrumbId: row.id });
+
+    // An Azure one with a given profile: its form follows the file's name.
+    const az = await armedToken(s, "azure");
+    const azRow = await planted(s, cloudPlant(az.id, { kind: "azure_profile", path: "/home/alice/.azure/sp.json", profile: "deploy-ci" }));
+    expect(azRow).toMatchObject({ kind: "azure_profile", username: "deploy-ci", target: null, cloud: { provider: "azure", keyId: az.keyId } });
+    const azSensor = (await heartbeat(s, s.a)).sensors.find((x) => x.id === azRow.id);
+    expect(JSON.parse(String(azSensor?.config["content"]))).toMatchObject({
+      appId: az.key.clientId,
+      password: az.key.clientSecret,
+      tenant: az.key.tenantId,
+    });
+    expect(auditRows(s.db, "breadcrumb.plant")[0]).toMatchObject({
+      outcome: "ok",
+      targetType: "breadcrumb",
+      targetId: azRow.id,
+      detail: { agentId: s.a.agentId, kind: "azure_profile", path: "/home/alice/.azure/sp.json", cloudTokenId: az.id, profile: "deploy-ci" },
+    });
+  });
+
+  it("refuses an unarmed token (cloud_not_armed), an azure token for aws_profile (cloud_token_invalid), a paused token (cloud_token_invalid)", async () => {
+    const s = await setup();
+    const unarmed = await mkToken(s, "aws_keys");
+    // Set up (its module fetched: the decoy has its row) and not armed.
+    const fetched = await mkToken(s, "aws_keys");
+    expect((await inject(s, { method: "GET", url: `/api/v1/tokens/${fetched}/cloud/module`, headers: s.admin })).statusCode).toBe(200);
+    const azure = await armedToken(s, "azure");
+    const paused = await armedToken(s, "aws");
+    const revoked = await armedToken(s, "aws");
+    expect((await setStatus(s, paused.id, "paused")).statusCode).toBe(200);
+    expect((await setStatus(s, revoked.id, "revoked")).statusCode).toBe(200);
+    const other = await mkToken(s, "web_bug");
+    const before = { crumbs: breadcrumbCount(s.db), tokens: tokenCount(s.db) };
+    const cases: [Record<string, unknown>, number, string, string][] = [
+      [cloudPlant(unarmed), 409, "cloud_not_armed", CLOUD_PLANT_MESSAGES.cloud_not_armed],
+      [cloudPlant(fetched), 409, "cloud_not_armed", CLOUD_PLANT_MESSAGES.cloud_not_armed],
+      [cloudPlant(azure.id), 400, "cloud_token_invalid", CLOUD_PLANT_MESSAGES.cloud_token_invalid.provider("aws_profile", "azure_config")],
+      [cloudPlant(paused.id), 400, "cloud_token_invalid", CLOUD_PLANT_MESSAGES.cloud_token_invalid.inactive("paused")],
+      [cloudPlant(revoked.id), 400, "cloud_token_invalid", CLOUD_PLANT_MESSAGES.cloud_token_invalid.inactive("revoked")],
+      [cloudPlant(other), 400, "cloud_token_invalid", CLOUD_PLANT_MESSAGES.cloud_token_invalid.provider("aws_profile", "web_bug")],
+      [cloudPlant("abcdefghjkmn"), 400, "cloud_token_invalid", CLOUD_PLANT_MESSAGES.cloud_token_invalid.missing],
+    ];
+    for (const [body, status, error, message] of cases) {
+      const res = await plant(s, body);
+      expect(res.statusCode, res.body).toBe(status);
+      expect(res.json()).toEqual({ error, message });
+      expect(auditRows(s.db, "breadcrumb.plant")[0]).toMatchObject({ outcome: "error", detail: { error } });
+    }
+    // Nothing was stored: no breadcrumb, no reference token.
+    expect({ crumbs: breadcrumbCount(s.db), tokens: tokenCount(s.db) }).toEqual(before);
+    // The shapes are the plant schema's: a cloud kind takes no target, a sensor kind no cloud token.
+    for (const body of [
+      { kind: "aws_profile", path: "/home/alice/.aws/x", target: { agentId: s.a.agentId, tokenId: unarmed } },
+      { kind: "credentials_note", path: "/home/alice/notes/x.txt", cloudTokenId: unarmed },
+      { ...cloudPlant(azure.id), password: "Chosen-password-1" },
+    ]) {
+      const res = await plant(s, body);
+      expect(res.statusCode, res.body).toBe(400);
+      expect(res.json()).toMatchObject({ error: "invalid_request" });
+    }
+  });
+
+  it("the shared checks come first: an agent too old for a host-write record, a refused path, a path in use", async () => {
+    const s = await setup();
+    const cloud = await armedToken(s, "aws");
+    const old = await agentFixture(s.app, { hostname: "ws03", admin: s.admin });
+    const tooOld = await plant(s, cloudPlant(cloud.id), s.admin, old.agentId);
+    expect(tooOld.statusCode).toBe(409);
+    expect(tooOld.json()).toMatchObject({ error: "agent_too_old" });
+    const denied = await plant(s, cloudPlant(cloud.id, { path: "/etc/cron.d/aws" }));
+    expect(denied.statusCode).toBe(400);
+    expect(denied.json()).toMatchObject({ error: "path_refused" });
+    const row = await planted(s, cloudPlant(cloud.id));
+    // The path is checked before the token: a path in use is said first.
+    const other = await armedToken(s, "aws");
+    const same = await plant(s, cloudPlant(other.id, { path: row.path }));
+    expect(same.statusCode).toBe(409);
+    expect(same.json()).toMatchObject({ error: "path_in_use" });
+  });
+
+  it("a second breadcrumb on one cloud token is refused, even after the first is retired", async () => {
+    const s = await setup();
+    const cloud = await armedToken(s, "aws");
+    const first = await planted(s, cloudPlant(cloud.id));
+    const refusal = { error: "cloud_token_in_use", message: CLOUD_PLANT_MESSAGES.cloud_token_in_use };
+    const second = await plant(s, cloudPlant(cloud.id));
+    expect(second.statusCode).toBe(409);
+    expect(second.json()).toEqual(refusal);
+    // On another agent too.
+    const b = await agentFixture(s.app, { hostname: "ws02", admin: s.admin });
+    await heartbeat(s, b);
+    expect((await plant(s, cloudPlant(cloud.id), s.admin, b.agentId)).json()).toEqual(refusal);
+    // Retired: still the key's one place.
+    expect((await retire(s, first.id)).statusCode).toBe(200);
+    const [removal] = (await heartbeat(s, s.a)).removals;
+    await heartbeat(s, s.a, { removal_results: [{ id: removal!.id, outcome: "removed" }] });
+    expect(await one(s, first.id)).toMatchObject({ state: "retired" });
+    const after = await plant(s, cloudPlant(cloud.id));
+    expect(after.statusCode).toBe(409);
+    expect(after.json()).toEqual(refusal);
+    expect(breadcrumbCount(s.db)).toBe(1);
+    expect(await cloudStatusOf(s, cloud.id)).toMatchObject({ breadcrumbId: first.id });
+  });
+
+  it("two plants racing on one token: one wins", async () => {
+    const s = await setup();
+    const cloud = await armedToken(s, "aws");
+    const b = await agentFixture(s.app, { hostname: "ws02", admin: s.admin });
+    await heartbeat(s, b);
+    const results = await Promise.all([
+      plant(s, cloudPlant(cloud.id, { profile: "ops" })),
+      plant(s, cloudPlant(cloud.id, { profile: "ops" }), s.admin, b.agentId),
+      plant(s, cloudPlant(cloud.id)),
+    ]);
+    expect(results.map((r) => r.statusCode).sort()).toEqual([201, 409, 409]);
+    for (const r of results.filter((x) => x.statusCode === 409)) expect(r.json()).toMatchObject({ error: "cloud_token_in_use" });
+    expect(breadcrumbCount(s.db)).toBe(1);
+  });
+
+  it("re-arming a key a breadcrumb carries is refused", async () => {
+    const s = await setup();
+    const cloud = await armedToken(s, "aws");
+    const row = await planted(s, cloudPlant(cloud.id));
+    const before = await cloudStatusOf(s, cloud.id);
+    const res = await arm(s, cloud.id, awsArm());
+    expect(res.statusCode).toBe(409);
+    expect(res.json()).toMatchObject({ error: "key_in_use" });
+    expect(await cloudStatusOf(s, cloud.id)).toEqual(before);
+    // Retired, the key is still the one the planted file held: still refused.
+    await retire(s, row.id);
+    expect((await arm(s, cloud.id, awsArm())).json()).toMatchObject({ error: "key_in_use" });
+    const [removal] = (await heartbeat(s, s.a)).removals;
+    await heartbeat(s, s.a, { removal_results: [{ id: removal!.id, outcome: "removed" }] });
+    expect(await one(s, row.id)).toMatchObject({ state: "retired" });
+    expect((await arm(s, cloud.id, awsArm())).json()).toMatchObject({ error: "key_in_use" });
+    expect(await cloudStatusOf(s, cloud.id)).toEqual(before);
+    // A token no breadcrumb carries re-arms as before.
+    const free = await armedToken(s, "aws");
+    expect((await arm(s, free.id, awsArm())).statusCode).toBe(200);
+  });
+
+  it("the list shows target null and the cloud status; a deleted cloud token shows missing", async () => {
+    const s = await setup();
+    const cloud = await armedToken(s, "aws");
+    const row = await planted(s, cloudPlant(cloud.id));
+    const agentList = (await inject(s, { method: "GET", url: `/api/v1/agents/${s.a.agentId}/breadcrumbs`, headers: s.admin })).json();
+    expect(breadcrumbListSchema.parse(agentList)[0]).toMatchObject({ id: row.id, target: null, cloud: { status: "active", armed: true } });
+    expect((await setStatus(s, cloud.id, "paused")).statusCode).toBe(200);
+    expect((await one(s, row.id)).cloud).toMatchObject({ status: "paused", armed: true, keyId: cloud.keyId });
+    expect((await setStatus(s, cloud.id, "revoked")).statusCode).toBe(200);
+    expect((await one(s, row.id)).cloud).toMatchObject({ status: "revoked" });
+    // Deleting the token is allowed: its secrets go with it, and the breadcrumb says so.
+    const del = await inject(s, { method: "DELETE", url: `/api/v1/tokens/${cloud.id}?hard=true`, headers: s.admin });
+    expect(del.statusCode).toBe(200);
+    expect((await one(s, row.id)).cloud).toEqual({ tokenId: cloud.id, provider: "aws", status: "missing", armed: false, keyId: null });
+    // The breadcrumb itself is as it was: still delivered (its file is stored), retire still works.
+    expect((await heartbeat(s, s.a)).sensors.map((x) => x.id)).toContain(row.id);
+    const analyst = bearer(makeKey(s.db, "analyst").key);
+    const gone = await reveal(s, row.id, analyst);
+    expect(gone.statusCode).toBe(404);
+    expect(gone.json()).toEqual({ error: "not_found", message: CLOUD_REVEAL_GONE });
+    expect((await retire(s, row.id)).json()).toMatchObject({ state: "retiring" });
+    // A sensor breadcrumb's row is unchanged by this: cloud null, target set (breadcrumbs.test.ts covers it).
+  });
+
+  it("reveal gives the cloud secret to credentials:reveal only, audited", async () => {
+    const s = await setup();
+    for (const provider of ["aws", "azure"] as const) {
+      const cloud = provider === "aws" ? await armedToken(s, "aws") : await armedToken(s, "azure");
+      const row = await planted(
+        s,
+        cloudPlant(cloud.id, provider === "aws" ? {} : { kind: "azure_profile", path: `/home/alice/.azure/sp${++n}.json` }),
+      );
+      const analyst = bearer(makeKey(s.db, "analyst").key);
+      const res = await reveal(s, row.id, analyst);
+      expect(res.statusCode).toBe(200);
+      expect(res.headers["cache-control"]).toBe("no-store");
+      expect(res.json()).toEqual({ password: cloud.secret });
+      for (const role of ["operator", "viewer"] as const) {
+        const refused = await reveal(s, row.id, bearer(makeKey(s.db, role).key));
+        expect(refused.statusCode, role).toBe(403);
+        expect(refused.body).not.toContain(cloud.secret);
+      }
+      const audits = auditRows(s.db, "breadcrumb.reveal").filter((r) => r.targetId === row.id);
+      expect(audits.map((r) => r.outcome).sort()).toEqual(["denied", "denied", "ok"]);
+      expect(audits.find((r) => r.outcome === "ok")?.detail).toEqual({
+        kind: provider === "aws" ? "aws_profile" : "azure_profile",
+        agentId: s.a.agentId,
+        targetTokenId: cloud.id,
+        state: "pending",
+      });
+      expect(JSON.stringify(audits)).not.toContain(cloud.secret);
+      expect(s.log()).not.toContain(cloud.secret);
+    }
+  });
+
+  it("retire sends a removal as for any breadcrumb", async () => {
+    const s = await setup();
+    const cloud = await armedToken(s, "aws");
+    const row = await planted(s, cloudPlant(cloud.id));
+    const res = await retire(s, row.id);
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ state: "retiring", target: null, cloud: { tokenId: cloud.id } });
+    const answer = await heartbeat(s, s.a);
+    expect(answer.sensors.map((x) => x.id)).not.toContain(row.id);
+    expect(answer.removals).toEqual([{ id: expect.any(String), path: row.path }]);
+    await heartbeat(s, s.a, { removal_results: [{ id: answer.removals[0]!.id, outcome: "removed" }] });
+    expect(await one(s, row.id)).toMatchObject({ state: "retired" });
+    expect((await heartbeat(s, s.a)).removals).toEqual([]);
+  });
+
+  it("the secret key is in no log, audit row, error message or list answer: plant, list, deliver, retire, a refused plant", async () => {
+    const s = await setup();
+    const aws = await armedToken(s, "aws");
+    const az = await armedToken(s, "azure");
+    const secrets = [aws.secret, az.secret];
+    const b = await agentFixture(s.app, { hostname: "ws02", admin: s.admin });
+    await heartbeat(s, b);
+    const rows = [
+      await planted(s, cloudPlant(aws.id)),
+      await planted(s, cloudPlant(az.id, { kind: "azure_profile", path: "/home/alice/.azure/deploy.env" })),
+    ];
+    // Refused plants: in use, a refused path, a bad body naming the token.
+    await plant(s, cloudPlant(aws.id));
+    await plant(s, cloudPlant(az.id, { path: "/etc/passwd" }));
+    await plant(s, { kind: "aws_profile", path: "/home/alice/.aws/x", cloudTokenId: aws.id, target: {} });
+    await list(s);
+    await inject(s, { method: "GET", url: `/api/v1/agents/${s.a.agentId}/breadcrumbs`, headers: s.admin });
+    for (const url of ["/api/v1/agents", "/api/v1/tokens", `/api/v1/tokens/${aws.id}`, `/api/v1/tokens/${az.id}`, "/api/v1/audit"]) {
+      await inject(s, { method: "GET", url, headers: s.admin });
+    }
+    // Delivery: the planting agent's answer carries each file once, in its content; no other agent's does.
+    const mine = await heartbeat(s, s.a);
+    for (const [i, secret] of secrets.entries()) {
+      const sensor = mine.sensors.find((x) => x.id === rows[i]!.id);
+      expect(String(sensor?.config["content"])).toContain(secret);
+      expect(mine.body.split(secret).length - 1).toBe(1);
+    }
+    s.seen.push((await heartbeat(s, b)).body);
+    await heartbeat(s, s.a, { sensors: rows.map((r) => ({ id: r.id, kind: "planted_credential", state: "failed", panics: 0, error: "x" })) });
+    for (const r of rows) await retire(s, r.id);
+    const removals = (await heartbeat(s, s.a)).removals;
+    s.seen.push(JSON.stringify(removals));
+    await heartbeat(s, s.a, { removal_results: removals.map((r) => ({ id: r.id, outcome: "removed" })) });
+    await list(s);
+    const audit = JSON.stringify(auditRows(s.db));
+    for (const secret of secrets) {
+      for (const [i, body] of s.seen.entries()) expect(body.includes(secret), `answer ${i}`).toBe(false);
+      expect(audit.includes(secret)).toBe(false);
+      expect(s.log().includes(secret)).toBe(false);
+      for (const r of rows) expect(rawContent(s.db, r.id).content.includes(secret)).toBe(false);
+    }
+    expect(s.seen.length).toBeGreaterThan(15);
+  });
+
+  it("the caller-holding test still holds", () => {
+    const src = dirname(fileURLToPath(import.meta.url));
+    const sources: [string, string][] = [];
+    const walk = (d: string) => {
+      for (const name of readdirSync(d)) {
+        const p = join(d, name);
+        if (statSync(p).isDirectory()) walk(p);
+        else if (p.endsWith(".ts") && !p.endsWith(".test.ts")) sources.push([relative(src, p), readFileSync(p, "utf8")]);
+      }
+    };
+    walk(src);
+    const callers = (fn: string, home: string) =>
+      sources
+        .filter(([rel, text]) => rel !== home && new RegExp(`\\b${fn}\\b`).test(text))
+        .map(([rel]) => rel)
+        .sort();
+    expect(callers("breadcrumbFilesForAgent", "breadcrumbs/store.ts")).toEqual(["breadcrumbs/deliver.ts"]);
+    expect(callers("breadcrumbPassword", "breadcrumbs/store.ts")).toEqual(["routes/breadcrumbs.ts"]);
+    expect(callers("cloudKeySecretForReveal", "cloud/store.ts")).toEqual(["routes/breadcrumbs.ts"]);
+    expect(callers("cloudCredentialsFile", "cloud/store.ts")).toEqual(["decoy-files.ts", "routes/breadcrumbs.ts", "routes/cloud.ts"]);
+  });
+});

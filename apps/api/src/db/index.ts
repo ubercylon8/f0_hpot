@@ -461,6 +461,12 @@ export function migrate(db: Db): void {
   addColumnIfMissing(client, "breadcrumbs", "content", "content TEXT");
   addColumnIfMissing(client, "breadcrumbs", "template_version", "template_version INTEGER");
   addColumnIfMissing(client, "breadcrumbs", "removal_id", "removal_id TEXT");
+  // One cloud token backs one breadcrumb (aws_profile, azure_profile), ever:
+  // in every state, so a retired one's key is never planted again
+  // (breadcrumbs/store.ts, cloudTokenBacked).
+  client.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS breadcrumbs_cloud_token_idx ON breadcrumbs (target_token_id) WHERE kind IN ('aws_profile','azure_profile');
+  `);
   // The breadcrumb an agent-reported credential came from, copied at ingest
   // (JSON; null: none), and its id, indexed for the throttle's question
   // "was this breadcrumb's password already alerted on this token in the

@@ -3,32 +3,45 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import { and, count, eq, inArray } from "drizzle-orm";
-import type { FastifyInstance, FastifyReply } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import {
+  BREADCRUMB_CLOUD_PROVIDER,
   BREADCRUMB_TARGET_KINDS,
   BREADCRUMB_USERNAME_PATTERN,
+  breadcrumbCloudPlantSchema,
   breadcrumbSensorPlantSchema,
   breadcrumbStateSchema,
+  CLOUD_TOKEN_PROVIDER,
+  cloudBreadcrumbKindSchema,
   hostPlatformOf,
   joinHostPath,
   MAX_AGENT_SENSORS,
   removalResultSchema,
   smbShareNameSchema,
+  type BreadcrumbCloudPlant,
+  type BreadcrumbKind,
+  type CloudBreadcrumbKind,
+  type CloudRefusal,
+  type HostPlatform,
   type SensorKind,
 } from "@f0/deception-shared";
+import { isCloudTokenType } from "@f0/deception-tokens-core";
 import type { DbOrTx } from "../alerts/outbox.js";
 import { hostLabel } from "../alerts/render.js";
 import type { BreadcrumbKey } from "../breadcrumbs/keys.js";
 import { activeBreadcrumbCount, comparablePath, sensorUsesPath, toBreadcrumbRow, toBreadcrumbRows } from "../breadcrumbs/deliver.js";
 import { checkRenderInput, renderBreadcrumb, type RenderInput } from "../breadcrumbs/render.js";
+import { renderCloudBreadcrumb } from "../breadcrumbs/render-cloud.js";
 import {
   abandonBreadcrumb,
   ABANDONABLE_STATES,
   beginRetire,
+  BreadcrumbCloudTokenInUseError,
   BreadcrumbPasswordCollisionError,
   breadcrumbPassword,
   BreadcrumbUsernameInUseError,
+  cloudTokenBacked,
   countBreadcrumbs,
   getBreadcrumb,
   insertBreadcrumb,
@@ -38,7 +51,8 @@ import {
   type BreadcrumbState,
   type NewBreadcrumb,
 } from "../breadcrumbs/store.js";
-import { generatePassword, generateUsername, newSeed } from "../breadcrumbs/wording.js";
+import { cloudNames, generatePassword, generateUsername, newSeed } from "../breadcrumbs/wording.js";
+import { cloudCredentialsFile, cloudKeySecretForReveal, cloudStatus } from "../cloud/store.js";
 import type { Db } from "../db/index.js";
 import { agentDeployments, agents, agentSensors, tokens } from "../db/schema.js";
 import { newTokenId } from "../ids.js";
@@ -90,6 +104,30 @@ export function renderRefusalMessage(refusal: string, fromAgent: boolean): strin
     : refusal;
 }
 
+/** The token type whose key each cloud breadcrumb kind carries. */
+const CLOUD_TOKEN_TYPE: Record<CloudBreadcrumbKind, string> = { aws_profile: "aws_keys", azure_profile: "azure_config" };
+
+/**
+ * The words of each refusal of a cloud breadcrumb's plant (the Wording
+ * table's API column). Each states the cause the route found, and names no
+ * secret.
+ */
+export const CLOUD_PLANT_MESSAGES = {
+  cloud_token_invalid: {
+    missing: "no token has this id: a cloud breadcrumb carries the key of an aws_keys or azure_config token",
+    provider: (kind: CloudBreadcrumbKind, type: string) =>
+      `an ${kind} breadcrumb carries the key of an ${CLOUD_TOKEN_TYPE[kind]} token; this token is of type ${type}`,
+    inactive: (status: string) => `this cloud token is ${status}: only an active cloud token's key is planted`,
+  },
+  cloud_not_armed: "this cloud decoy is not armed: apply its module and paste the key back, then plant its key",
+  cloud_token_in_use:
+    "a breadcrumb already carries this cloud token's key (retired or not): a key is planted in one place only; " +
+    "make a new cloud token for another breadcrumb",
+} as const satisfies Partial<Record<CloudRefusal, unknown>>;
+
+/** The 404 of a cloud breadcrumb's reveal once its cloud token is deleted (its key with it). */
+export const CLOUD_REVEAL_GONE = "the cloud token and its key were deleted";
+
 /** How many sensors the agent has saved. */
 const sensorsOf = (db: DbOrTx, agentId: string): number =>
   db.select({ n: count() }).from(agentSensors).where(eq(agentSensors.agentId, agentId)).get()?.n ?? 0;
@@ -105,6 +143,15 @@ function refusalCode(stateError: string | null): string {
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
+/** The 409 sensor_cap message when the agent runs the 64 sensors it can (its own and its delivered breadcrumbs), or null. */
+function sensorCapMessage(db: DbOrTx, agentId: string): string | null {
+  const sensorCount = sensorsOf(db, agentId);
+  const crumbCount = activeBreadcrumbCount(db, agentId);
+  return sensorCount + crumbCount >= MAX_AGENT_SENSORS
+    ? `this agent runs ${sensorCount} sensors and ${crumbCount} breadcrumbs, the ${MAX_AGENT_SENSORS} it can: retire a breadcrumb or remove a sensor first`
+    : null;
+}
+
 /**
  * Plant, list, retire and reveal breadcrumbs.
  *
@@ -117,6 +164,10 @@ const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "obj
  *   need no quoting (checkRenderInput): a host name the agent reported is
  *   agent-controlled text and is refused, with a 400 asking for
  *   `targetHost`, when it is not a plain host name.
+ * - A cloud breadcrumb (aws_profile, azure_profile) carries an armed cloud
+ *   token's key instead (plantCloud): its file is that key's credentials
+ *   file, and its reveal answers the key's secret, with the same
+ *   permission, limit and audit. Retire, abandon and delivery are the same.
  */
 export function registerBreadcrumbRoutes(
   app: FastifyInstance,
@@ -125,15 +176,133 @@ export function registerBreadcrumbRoutes(
   key: BreadcrumbKey,
   now: () => number = Date.now,
 ): void {
+  /**
+   * A cloud breadcrumb's plant, once the checks every plant runs have passed
+   * (agent, re-enrollment window, platform, host-write record, path rule,
+   * path in use): the sensor cap, then the cloud token (400
+   * cloud_token_invalid: missing, of the other provider or not a cloud
+   * token, or not active; 409 cloud_not_armed; 409 cloud_token_in_use when a
+   * breadcrumb carries its key, in any state). The file is the armed key's,
+   * rendered by the cloud store and sealed with the breadcrumb; the row
+   * keeps the store's convention, with its own reference token bound to the
+   * planting agent as every breadcrumb has. Everything from the checks to
+   * the write runs with no `await`; the unique index settles a race with
+   * another process: the loser is cloud_token_in_use.
+   */
+  function plantCloud(
+    request: FastifyRequest,
+    reply: FastifyReply,
+    agent: { id: string; hostname: string },
+    platform: HostPlatform,
+    plant: BreadcrumbCloudPlant,
+  ) {
+    const capped = sensorCapMessage(db, agent.id);
+    if (capped !== null) return refuse(reply, request, 409, "sensor_cap", capped);
+    const provider = BREADCRUMB_CLOUD_PROVIDER[plant.kind];
+    if (provider === undefined) throw new Error("unreachable: a cloud kind names its provider");
+    const cloudTokenId = plant.cloudTokenId;
+    const invalid = (message: string) => refuse(reply, request, 400, "cloud_token_invalid", message);
+    const token = db.select({ type: tokens.type, status: tokens.status }).from(tokens).where(eq(tokens.id, cloudTokenId)).get();
+    if (!token) return invalid(CLOUD_PLANT_MESSAGES.cloud_token_invalid.missing);
+    if (!isCloudTokenType(token.type) || CLOUD_TOKEN_PROVIDER[token.type] !== provider) {
+      return invalid(CLOUD_PLANT_MESSAGES.cloud_token_invalid.provider(plant.kind, token.type));
+    }
+    if (token.status !== "active") return invalid(CLOUD_PLANT_MESSAGES.cloud_token_invalid.inactive(token.status));
+    if (cloudStatus(db, cloudTokenId)?.state !== "armed") {
+      return refuse(reply, request, 409, "cloud_not_armed", CLOUD_PLANT_MESSAGES.cloud_not_armed);
+    }
+    if (cloudTokenBacked(db, cloudTokenId)) {
+      return refuse(reply, request, 409, "cloud_token_in_use", CLOUD_PLANT_MESSAGES.cloud_token_in_use);
+    }
+
+    const seed = newSeed();
+    const profile = plant.profile ?? cloudNames(seed, provider).profile;
+    let text: string;
+    try {
+      text = renderCloudBreadcrumb({
+        kind: plant.kind,
+        platform,
+        seed,
+        profile,
+        path: plant.path,
+        file: (opts) => cloudCredentialsFile(db, sealer, cloudTokenId, opts),
+      });
+    } catch (err) {
+      if (!(err instanceof SealError)) throw err;
+      app.log.error({ token: cloudTokenId }, "a cloud decoy's stored key could not be opened");
+      return reply.code(500).send({ error: "secret_unreadable" });
+    }
+
+    const at = new Date(now());
+    const atIso = at.toISOString();
+    const host = hostLabel(agent.hostname);
+    let row;
+    try {
+      row = db.transaction((tx) => {
+        if (sensorCapMessage(tx, agent.id) !== null) return null;
+        const tokenId = newTokenId();
+        tx.insert(tokens)
+          .values({
+            id: tokenId,
+            type: "honeypot",
+            memo: `${host} · breadcrumb ${plant.kind}`,
+            status: "active",
+            config: { sensor: "planted_credential", host },
+            createdAt: atIso,
+          })
+          .run();
+        // The agent reports reads of the planted file against this token.
+        bindToken(tx, agent.id, tokenId, atIso);
+        const input: NewBreadcrumb = {
+          agentId: agent.id,
+          hostname: agent.hostname,
+          platform,
+          kind: plant.kind,
+          path: plant.path,
+          tokenId,
+          // The store's convention for a cloud breadcrumb: the cloud token is the target.
+          targetAgentId: "",
+          targetTokenId: cloudTokenId,
+          targetKind: provider,
+          targetHost: "",
+          targetPort: 0,
+          targetShare: null,
+          username: profile,
+          domain: null,
+          seed,
+        };
+        // The password is generated as for every breadcrumb and is in no file.
+        return insertBreadcrumb(tx, sealer, key, input, at, generatePassword, { version: RENDER_TEMPLATE_VERSION, render: () => text });
+      });
+    } catch (err) {
+      if (err instanceof BreadcrumbCloudTokenInUseError) {
+        return refuse(reply, request, 409, "cloud_token_in_use", CLOUD_PLANT_MESSAGES.cloud_token_in_use);
+      }
+      if (err instanceof BreadcrumbPasswordCollisionError) {
+        return refuse(reply, request, 409, "password_collision", "no unused password was drawn; try again");
+      }
+      throw err;
+    }
+    if (row === null) {
+      return refuse(reply, request, 409, "sensor_cap", `this agent already runs the ${MAX_AGENT_SENSORS} sensors it can`);
+    }
+    request.audit.target = { type: "breadcrumb", id: row.id };
+    request.audit.detail = { agentId: agent.id, kind: plant.kind, path: plant.path, cloudTokenId, profile };
+    return reply.code(201).send(toBreadcrumbRow(db, row));
+  }
+
   app.post(
     "/api/v1/agents/:id/breadcrumbs",
     { config: { permission: "agents:write", audit: "breadcrumb.plant" } },
     async (request, reply) => {
       const agentId = idParam(request);
       request.audit.target = { type: "agent", id: agentId };
-      // The sensor kinds only, for now: a cloud kind (aws_profile, azure_profile) is refused as invalid
-      // until its plant route lands (breadcrumbPlantSchema is the union of both).
-      const parsed = breadcrumbSensorPlantSchema.safeParse(request.body);
+      // A sensor breadcrumb or a cloud one (aws_profile, azure_profile), told
+      // apart by its kind; each is held to its own shape (breadcrumbPlantSchema
+      // is the union), so a refusal names the fields of the kind asked for.
+      const body: unknown = request.body;
+      const cloudKind = isRecord(body) && cloudBreadcrumbKindSchema.safeParse(body["kind"]).success;
+      const parsed = cloudKind ? breadcrumbCloudPlantSchema.safeParse(body) : breadcrumbSensorPlantSchema.safeParse(body);
       if (!parsed.success) {
         const issues = parsed.error.issues.slice(0, 3).map((i) => `${i.path.join(".") || "body"}: ${i.message}`);
         return refuse(reply, request, 400, "invalid_request", issues.join("; "));
@@ -223,6 +392,7 @@ export function registerBreadcrumbRoutes(
           "a breadcrumb, a sensor or a deployment of this agent already uses this path (a file_watch sensor its directory)",
         );
       }
+      if ("cloudTokenId" in plant) return plantCloud(request, reply, agent, platform, plant);
 
       // The target: a honeypot sensor of an enrolled agent, by its token.
       const targetAgent = db
@@ -272,17 +442,8 @@ export function registerBreadcrumbRoutes(
           : null;
 
       // The 64 sensors an agent runs: its own and its delivered breadcrumbs.
-      const sensorCount = sensorsOf(db, agent.id);
-      const crumbCount = activeBreadcrumbCount(db, agent.id);
-      if (sensorCount + crumbCount >= MAX_AGENT_SENSORS) {
-        return refuse(
-          reply,
-          request,
-          409,
-          "sensor_cap",
-          `this agent runs ${sensorCount} sensors and ${crumbCount} breadcrumbs, the ${MAX_AGENT_SENSORS} it can: retire a breadcrumb or remove a sensor first`,
-        );
-      }
+      const capped = sensorCapMessage(db, agent.id);
+      if (capped !== null) return refuse(reply, request, 409, "sensor_cap", capped);
 
       // The user name: given, or drawn from a fresh seed until one is free on the target.
       let seed = newSeed();
@@ -546,16 +707,21 @@ export function registerBreadcrumbRoutes(
       }
       const row = getBreadcrumb(db, id);
       if (!row) return reply.code(404).send({ error: "not_found", message: "breadcrumb not found" });
+      // A cloud breadcrumb's one credential is its cloud key's secret, held by
+      // the cloud store (its generated password is in no file).
+      const cloud = BREADCRUMB_CLOUD_PROVIDER[row.kind as BreadcrumbKind] !== undefined;
       let password: string | null;
       try {
-        password = breadcrumbPassword(db, sealer, id);
+        password = cloud ? cloudKeySecretForReveal(db, sealer, row.targetTokenId) : breadcrumbPassword(db, sealer, id);
       } catch (err) {
         if (!(err instanceof SealError)) throw err;
-        app.log.error({ breadcrumb: id }, "a breadcrumb's password could not be opened");
+        app.log.error({ breadcrumb: id }, cloud ? "a cloud breadcrumb's key could not be opened" : "a breadcrumb's password could not be opened");
         return reply.code(500).send({ error: "secret_unreadable" });
       }
-      if (password === null) return reply.code(404).send({ error: "not_found", message: "breadcrumb not found" });
       request.audit.detail = { kind: row.kind, agentId: row.agentId, targetTokenId: row.targetTokenId, state: row.state };
+      if (password === null) {
+        return reply.code(404).send({ error: "not_found", message: cloud ? CLOUD_REVEAL_GONE : "breadcrumb not found" });
+      }
       let recorded = false;
       try {
         recorded = request.recordAuditNow(200);

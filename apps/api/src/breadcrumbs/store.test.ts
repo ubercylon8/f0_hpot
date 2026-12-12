@@ -30,6 +30,9 @@ import {
   BreadcrumbPasswordCollisionError,
   breadcrumbPassword,
   BreadcrumbUsernameInUseError,
+  BreadcrumbCloudTokenInUseError,
+  cloudBreadcrumbIds,
+  cloudTokenBacked,
   countBreadcrumbs,
   findBreadcrumbByPassword,
   findBreadcrumbByTargetUser,
@@ -188,6 +191,93 @@ describe("storing a breadcrumb", () => {
       insertBreadcrumb(db, sealer, key, crumb({ username: good }), new Date(), testPassword);
     }
     expect(count(db)).toBe(3);
+  });
+});
+
+describe("a cloud breadcrumb (aws_profile, azure_profile)", () => {
+  /** The row convention: the cloud token is the target, no agent, host or port; the profile is the user name. */
+  const cloudCrumb = (cloudTokenId: string, over: Partial<NewBreadcrumb> = {}): NewBreadcrumb =>
+    crumb({
+      kind: "aws_profile",
+      path: `/home/alice/.aws/credentials.bak${seq}`,
+      targetAgentId: "",
+      targetTokenId: cloudTokenId,
+      targetKind: "aws",
+      targetHost: "",
+      targetPort: 0,
+      targetShare: null,
+      username: "ops",
+      domain: null,
+      ...over,
+    });
+  const file = (text: string) => ({ version: 1, render: () => text });
+
+  it("is stored by the row convention, its file sealed, its password generated and in no file", () => {
+    const { db, sealer, key } = memory();
+    const text = "[ops]\naws_access_key_id = x\n";
+    const pw = testPassword();
+    const row = insertBreadcrumb(db, sealer, key, cloudCrumb("cloudtokena"), new Date(), () => pw, file(text));
+    expect(row).toMatchObject({ kind: "aws_profile", targetTokenId: "cloudtokena", targetAgentId: "", targetHost: "", targetPort: 0, targetKind: "aws" });
+    expect(contentFor(db, sealer, "agt_a", row.id)).toBe(text);
+    expect(rowOf(db, row.id).content).not.toContain(text);
+    expect(breadcrumbPassword(db, sealer, row.id)).toBe(pw);
+    expect(text).not.toContain(pw);
+    // A cloud kind takes the convention and no other: a port, an agent, a host, a share or another provider is refused.
+    for (const bad of [
+      { targetPort: 22 },
+      { targetAgentId: "agt_b" },
+      { targetHost: "srv02" },
+      { targetShare: "files" },
+      { targetKind: "azure" },
+      { kind: "azure_profile" },
+    ] as Partial<NewBreadcrumb>[]) {
+      expect(() => insertBreadcrumb(db, sealer, key, cloudCrumb("cloudtokenb", bad), new Date(), testPassword, file(text)), JSON.stringify(bad)).toThrow(
+        /cloud breadcrumb/,
+      );
+    }
+    // A sensor kind keeps its port rule.
+    expect(() => insertBreadcrumb(db, sealer, key, crumb({ targetPort: 0 }), new Date(), testPassword)).toThrow(/port/);
+    expect(count(db)).toBe(1);
+  });
+
+  it("one cloud token backs one breadcrumb, in any state: cloudTokenBacked, and the index settles a race", () => {
+    const { db, sealer, key } = memory();
+    expect(cloudTokenBacked(db, "cloudtokena")).toBe(false);
+    const first = insertBreadcrumb(db, sealer, key, cloudCrumb("cloudtokena"), new Date(), testPassword, file("x\n"));
+    expect(cloudTokenBacked(db, "cloudtokena")).toBe(true);
+    expect(cloudTokenBacked(db, "cloudtokenb")).toBe(false);
+    // A sensor breadcrumb whose target token has the id is not a cloud one.
+    insertBreadcrumb(db, sealer, key, crumb({ targetTokenId: "cloudtokenb" }), new Date(), testPassword);
+    expect(cloudTokenBacked(db, "cloudtokenb")).toBe(false);
+    // The insert, past every check (a race), is refused by the index: another profile, or the same one.
+    for (const username of ["ops", "deploy"]) {
+      expect(() =>
+        insertBreadcrumb(db, sealer, key, cloudCrumb("cloudtokena", { username, agentId: "agt_c" }), new Date(), testPassword, file("y\n")),
+      ).toThrow(BreadcrumbCloudTokenInUseError);
+    }
+    // In every state, final ones too.
+    for (const state of BREADCRUMB_STATES) {
+      setRow(db, first.id, { state });
+      expect(cloudTokenBacked(db, "cloudtokena"), state).toBe(true);
+      expect(() =>
+        insertBreadcrumb(db, sealer, key, cloudCrumb("cloudtokena", { username: "deploy" }), new Date(), testPassword, file("y\n")),
+      ).toThrow(BreadcrumbCloudTokenInUseError);
+    }
+    // Whichever index SQLite names, a cloud insert refused on its target is the token in use:
+    // here only the user-name index holds (a live row of another kind on that target and name).
+    insertBreadcrumb(db, sealer, key, crumb({ targetTokenId: "cloudtokenc", username: "ops" }), new Date(), testPassword);
+    expect(() =>
+      insertBreadcrumb(db, sealer, key, cloudCrumb("cloudtokenc", { username: "ops" }), new Date(), testPassword, file("z\n")),
+    ).toThrow(BreadcrumbCloudTokenInUseError);
+    expect(cloudBreadcrumbIds(db)).toEqual(new Map([["cloudtokena", first.id]]));
+    expect(cloudBreadcrumbIds(db, ["cloudtokena", "cloudtokenb"])).toEqual(new Map([["cloudtokena", first.id]]));
+    expect(cloudBreadcrumbIds(db, [])).toEqual(new Map());
+    // A write around the code is refused too.
+    expect(() =>
+      clientOf(db)
+        .prepare("UPDATE breadcrumbs SET kind = 'azure_profile', target_token_id = 'cloudtokena' WHERE id != ?")
+        .run(first.id),
+    ).toThrow(/UNIQUE/);
   });
 });
 
@@ -648,6 +738,7 @@ describe("the table", () => {
       .sort();
     expect(indexes).toEqual([
       "breadcrumbs_agent_idx (agent_id)",
+      "breadcrumbs_cloud_token_idx unique (target_token_id)",
       "breadcrumbs_password_hmac_idx unique (password_hmac)",
       "breadcrumbs_target_username_live_idx unique (target_token_id, username_folded)",
       "breadcrumbs_username_idx (username_folded)",

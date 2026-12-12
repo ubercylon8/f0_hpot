@@ -6,10 +6,12 @@ import { and, asc, count, desc, eq, gt, inArray, isNotNull, isNull, lte, ne, not
 import { check, index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 import {
   ABANDONABLE_BREADCRUMB_STATES,
+  BREADCRUMB_CLOUD_PROVIDER,
   breadcrumbStateSchema,
   DELIVERED_BREADCRUMB_STATES,
   FINAL_BREADCRUMB_STATES,
   RETIRABLE_BREADCRUMB_STATES,
+  type BreadcrumbKind,
   type BreadcrumbState as SharedBreadcrumbState,
   type HostPlatform,
 } from "@f0/deception-shared";
@@ -92,6 +94,16 @@ import { BREADCRUMB_KEY_STATE, isMasterDerived, passwordHmac, type BreadcrumbKey
  * - `removal_id`: set each time the row becomes `retiring`; the removal the
  *   heartbeat sends carries it, and only a result naming it settles the row,
  *   so a result of an earlier attempt, repeated or replayed, changes nothing.
+ *
+ * A cloud breadcrumb (`aws_profile`, `azure_profile`) carries a cloud
+ * decoy's key and points at no sensor. Its row keeps the columns by a
+ * convention (no column added, no check loosened): `target_token_id` is the
+ * cloud token, `target_kind` its provider (`aws`, `azure`: not a sensor
+ * kind), `target_agent_id` and `target_host` empty, `target_port` 0,
+ * `target_share` null, `username` the profile. Its password is generated as
+ * for every row and is in no file, so no capture can match it. The unique
+ * index on `target_token_id` over the cloud kinds, in every state, keeps one
+ * cloud token to one breadcrumb, ever (cloudTokenBacked).
  */
 const breadcrumbs = sqliteTable(
   "breadcrumbs",
@@ -131,6 +143,7 @@ const breadcrumbs = sqliteTable(
       .on(t.targetTokenId, t.usernameFolded)
       .where(sql`state NOT IN ('retired', 'orphaned', 'abandoned')`),
     uniqueIndex("breadcrumbs_password_hmac_idx").on(t.passwordHmac),
+    uniqueIndex("breadcrumbs_cloud_token_idx").on(t.targetTokenId).where(sql`kind IN ('aws_profile','azure_profile')`),
     index("breadcrumbs_agent_idx").on(t.agentId),
     index("breadcrumbs_username_idx").on(t.usernameFolded),
     check(
@@ -246,6 +259,14 @@ export class BreadcrumbUsernameInUseError extends Error {
   }
 }
 
+/** A cloud breadcrumb for a cloud token that already backs one (in any state). */
+export class BreadcrumbCloudTokenInUseError extends Error {
+  constructor() {
+    super("a breadcrumb already carries this cloud token's key");
+    this.name = "BreadcrumbCloudTokenInUseError";
+  }
+}
+
 export class BreadcrumbPasswordCollisionError extends Error {
   constructor() {
     super(`each of ${PASSWORD_DRAWS} generated passwords is one another breadcrumb already holds`);
@@ -264,10 +285,25 @@ const isUniqueViolation = (err: unknown): err is Error =>
   err instanceof Error && (err as { code?: unknown }).code === "SQLITE_CONSTRAINT_UNIQUE";
 
 /** Which unique index a failed write hit, from SQLite's message (which names columns, never values). */
-function uniqueIndexHit(err: unknown): "password" | "username" | null {
+function uniqueIndexHit(err: unknown): "password" | "username" | "cloud_token" | null {
   if (!isUniqueViolation(err)) return null;
   if (err.message.includes("breadcrumbs.password_hmac")) return "password";
   if (err.message.includes("breadcrumbs.target_token_id, breadcrumbs.username_folded")) return "username";
+  if (/breadcrumbs\.target_token_id$/.test(err.message)) return "cloud_token";
+  return null;
+}
+
+/** The cloud kinds, as the index and the lookups name them (literal, so the partial index applies). */
+const CLOUD_KINDS_SQL = sql`kind IN ('aws_profile','azure_profile')`;
+
+/** The convention a cloud breadcrumb's row keeps (see the table), or why the input breaks it. */
+function cloudConventionRefusal(input: NewBreadcrumb): string | null {
+  const provider = BREADCRUMB_CLOUD_PROVIDER[input.kind as BreadcrumbKind];
+  if (provider === undefined) return null;
+  if (input.targetKind !== provider) return `its target kind is its provider, ${provider}`;
+  if (input.targetAgentId !== "" || input.targetHost !== "") return "it names no target agent or host";
+  if (input.targetPort !== 0) return "its target port is 0";
+  if (input.targetShare !== null || input.domain !== null) return "it has no share or domain";
   return null;
 }
 
@@ -297,7 +333,11 @@ export function insertBreadcrumb(
   if (!BREADCRUMB_USERNAME.test(input.username)) {
     throw new Error("a breadcrumb's user name is 3 to 32 of a-z, 0-9, '.', '_' and '-'");
   }
-  if (!Number.isInteger(input.targetPort) || input.targetPort < 1 || input.targetPort > 65535) {
+  const cloud = BREADCRUMB_CLOUD_PROVIDER[input.kind as BreadcrumbKind] !== undefined;
+  if (cloud) {
+    const refused = cloudConventionRefusal(input);
+    if (refused !== null) throw new Error(`a cloud breadcrumb's row: ${refused}`);
+  } else if (!Number.isInteger(input.targetPort) || input.targetPort < 1 || input.targetPort > 65535) {
     throw new Error("a breadcrumb's target port is from 1 to 65535");
   }
   const id = newId("brc");
@@ -355,6 +395,8 @@ export function insertBreadcrumb(
     } catch (err) {
       const hit = uniqueIndexHit(err);
       if (hit === "password") continue;
+      // A cloud token's one breadcrumb holds its target, whichever index SQLite checked first.
+      if (hit === "cloud_token" || (hit === "username" && cloud)) throw new BreadcrumbCloudTokenInUseError();
       if (hit === "username") throw new BreadcrumbUsernameInUseError();
       throw err;
     }
@@ -434,6 +476,38 @@ export function findBreadcrumbByTargetUser(db: DbOrTx, targetTokenId: string, us
       .where(and(eq(breadcrumbs.targetTokenId, targetTokenId), eq(breadcrumbs.usernameFolded, foldUsername(username))))
       .orderBy(sql`${breadcrumbs.state} IN ('retired', 'orphaned', 'abandoned')`, desc(breadcrumbs.createdAt), desc(breadcrumbs.id))
       .get() ?? null
+  );
+}
+
+/**
+ * Whether a cloud breadcrumb (in any state, final ones too) carries the key
+ * of cloud token `cloudTokenId`: then no other may, and its key may not be
+ * replaced (cloud/store.ts, armCloudDecoy). No secret.
+ */
+export function cloudTokenBacked(db: DbOrTx, cloudTokenId: string): boolean {
+  return (
+    db
+      .select({ id: breadcrumbs.id })
+      .from(breadcrumbs)
+      .where(and(eq(breadcrumbs.targetTokenId, cloudTokenId), CLOUD_KINDS_SQL))
+      .get() !== undefined
+  );
+}
+
+/**
+ * The breadcrumb that carries each cloud token's key, by cloud token id
+ * (one at most each: the index): those of `cloudTokenIds`, or every one
+ * when it is omitted. For the cloud decoy's status (`breadcrumbId`). No secret.
+ */
+export function cloudBreadcrumbIds(db: DbOrTx, cloudTokenIds?: readonly string[]): Map<string, string> {
+  if (cloudTokenIds !== undefined && cloudTokenIds.length === 0) return new Map();
+  return new Map(
+    db
+      .select({ tokenId: breadcrumbs.targetTokenId, id: breadcrumbs.id })
+      .from(breadcrumbs)
+      .where(and(CLOUD_KINDS_SQL, cloudTokenIds === undefined ? undefined : inArray(breadcrumbs.targetTokenId, [...cloudTokenIds])))
+      .all()
+      .map((r) => [r.tokenId, r.id] as const),
   );
 }
 

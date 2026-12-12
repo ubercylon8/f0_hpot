@@ -17,6 +17,7 @@ import {
 } from "@f0/deception-shared";
 import { renderAwsCredentials, renderAzureCredentials, type CloudNames } from "@f0/deception-tokens-core";
 import type { DbOrTx } from "../alerts/outbox.js";
+import { cloudBreadcrumbIds, cloudTokenBacked } from "../breadcrumbs/store.js";
 import { cloudNames, newSeed } from "../breadcrumbs/wording.js";
 import { secretEquals } from "../secret-compare.js";
 import { aadFor, SealError, type Sealer } from "../sealing.js";
@@ -37,11 +38,13 @@ import { aadFor, SealError, type Sealer } from "../sealing.js";
  *   renderers place in a header and a URL path segment).
  * - The key is checked by its shape alone (awsArmSchema, azureArmSchema):
  *   nothing here, or anywhere in the API, contacts a cloud provider.
- * - Every reader but two returns no secret. cloudModuleInput opens the
+ * - Every reader but three returns no secret. cloudModuleInput opens the
  *   ingest secret; its one caller is the module download. cloudCredentialsFile
  *   opens the key and renders the credentials file; its callers are the
- *   credentials download, the decoy files and the breadcrumb plant. A test
- *   holds both to those callers. cloudSecretVerdict opens the ingest secret
+ *   credentials download, the decoy files and the breadcrumb plant.
+ *   cloudKeySecretForReveal opens the key and returns its secret; its one
+ *   caller is the breadcrumb reveal. A test holds each to those callers.
+ *   cloudSecretVerdict opens the ingest secret
  *   too, to compare a presented one with it in constant time, and returns
  *   only the verdict; its one caller is ingest (routes/tokens.ts).
  * - Ingest also keeps here the provider's identity of each verified event
@@ -91,16 +94,6 @@ function providerOf(stored: string): CloudProvider {
   return parsed.data;
 }
 
-/**
- * Whether a breadcrumb carries this token's key, so that it may not be
- * replaced. No breadcrumb can carry a cloud key while the plant route
- * refuses the cloud kinds, so this is false until the breadcrumb store
- * answers it (its cloudTokenBacked takes this one's place).
- */
-function cloudTokenBacked(_db: DbOrTx, _tokenId: string): boolean {
-  return false;
-}
-
 // ---------------------------------------------------------------------------
 // Creating
 
@@ -139,27 +132,34 @@ const STATUS_COLUMNS = {
   armedAt: cloudDecoys.armedAt,
 };
 
-function toStatus(row: { provider: string; keyId: string | null; armedAt: string | null }): CloudDecoyStatus {
+function toStatus(row: { provider: string; keyId: string | null; armedAt: string | null }, breadcrumbId: string | null): CloudDecoyStatus {
   const armed = row.keyId !== null && row.armedAt !== null;
   return {
     provider: providerOf(row.provider),
     state: armed ? "armed" : "not_armed",
     keyId: armed ? row.keyId : null,
     armedAt: armed ? row.armedAt : null,
-    // The breadcrumb that carries the key: none can yet (see cloudTokenBacked).
-    breadcrumbId: null,
+    // The breadcrumb that carries the key (breadcrumbs/store.ts, in any state), if one does.
+    breadcrumbId,
   };
 }
 
 /** The token's decoy as the API answers it, or null when it has none yet. No secret. */
 export function cloudStatus(db: DbOrTx, tokenId: string): CloudDecoyStatus | null {
   const row = db.select(STATUS_COLUMNS).from(cloudDecoys).where(eq(cloudDecoys.tokenId, tokenId)).get();
-  return row === undefined ? null : toStatus(row);
+  return row === undefined ? null : toStatus(row, cloudBreadcrumbIds(db, [tokenId]).get(tokenId) ?? null);
 }
 
 /** Every decoy's status by token id, in one query (the token list). No secret. */
 export function cloudStatuses(db: DbOrTx): Map<string, CloudDecoyStatus> {
-  return new Map(db.select(STATUS_COLUMNS).from(cloudDecoys).all().map((row) => [row.tokenId, toStatus(row)]));
+  const carried = cloudBreadcrumbIds(db);
+  return new Map(
+    db
+      .select(STATUS_COLUMNS)
+      .from(cloudDecoys)
+      .all()
+      .map((row) => [row.tokenId, toStatus(row, carried.get(row.tokenId) ?? null)]),
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -168,8 +168,9 @@ export function cloudStatuses(db: DbOrTx): Map<string, CloudDecoyStatus> {
 /**
  * Store the key pasted back for the token's decoy, sealed, replacing any
  * key armed before: `armed`. `key_in_use` (nothing written) when a
- * breadcrumb carries the stored key. The key must have the shape of the
- * row's provider (checked again here); a key of another shape, or a token
+ * breadcrumb, in any state, carries the stored key (cloudTokenBacked). The
+ * key must have the shape of the row's provider (checked again here); a
+ * key of another shape, or a token
  * without a row (ensureCloudDecoy first), throws, naming no value.
  */
 export function armCloudDecoy(db: DbOrTx, sealer: Sealer, tokenId: string, key: AwsArm | AzureArm, now: Date): "armed" | "key_in_use" {
@@ -397,4 +398,25 @@ export function cloudFileVersion(db: DbOrTx, tokenId: string): string | null {
     .get();
   if (row === undefined || row.keyId === null || row.armedAt === null) return null;
   return `${row.armedAt} ${row.keyId}`;
+}
+
+// ---------------------------------------------------------------------------
+// The breadcrumb reveal (Task 7)
+
+/**
+ * The armed key's secret (the AWS secret access key, the Azure client
+ * secret), opened: what an `aws_profile` or `azure_profile` breadcrumb
+ * carries. Null when the token has no row (its token was deleted, its
+ * secrets with it) or is not armed. Throws SealError when the stored key
+ * does not open. One caller: the breadcrumb reveal (routes/breadcrumbs.ts),
+ * behind `credentials:reveal`, limited and audited there.
+ */
+export function cloudKeySecretForReveal(db: DbOrTx, sealer: Sealer, tokenId: string): string | null {
+  const row = db
+    .select({ keySecret: cloudDecoys.keySecret, armedAt: cloudDecoys.armedAt })
+    .from(cloudDecoys)
+    .where(eq(cloudDecoys.tokenId, tokenId))
+    .get();
+  if (row === undefined || row.keySecret === null || row.armedAt === null) return null;
+  return sealer.open(row.keySecret, keyAad(tokenId));
 }

@@ -22,6 +22,7 @@ import {
   armCloudDecoy,
   cloudCredentialsFile,
   cloudFileVersion,
+  cloudKeySecretForReveal,
   cloudModuleInput,
   cloudSecretVerdict,
   cloudStatus,
@@ -279,6 +280,27 @@ describe("the cloud store", () => {
     expect(warned).toEqual([`cloud decoy ${id}: its ingest secret does not open; every secret presented for it is counted wrong`]);
   });
 
+  it("cloudKeySecretForReveal opens the armed key's secret; null without a row or before arming; SealError when it does not open", () => {
+    const { db, sealer } = memory();
+    const aws = tokenId();
+    expect(cloudKeySecretForReveal(db, sealer, aws)).toBeNull();
+    ensureCloudDecoy(db, sealer, aws, "aws", NOW);
+    expect(cloudKeySecretForReveal(db, sealer, aws)).toBeNull();
+    const key = awsKey();
+    armCloudDecoy(db, sealer, aws, key, NOW);
+    expect(cloudKeySecretForReveal(db, sealer, aws)).toBe(key.secretAccessKey);
+    const azure = tokenId();
+    ensureCloudDecoy(db, sealer, azure, "azure", NOW);
+    const az = azureKey();
+    armCloudDecoy(db, sealer, azure, az, NOW);
+    expect(cloudKeySecretForReveal(db, sealer, azure)).toBe(az.clientSecret);
+    // Another row's sealed key does not open under this token's id.
+    clientOf(db).prepare("UPDATE cloud_decoys SET key_secret = ? WHERE token_id = ?").run(rowOf(db, aws)!["key_secret"], azure);
+    expect(() => cloudKeySecretForReveal(db, sealer, azure)).toThrow(SealError);
+    deleteCloudDecoy(db, aws);
+    expect(cloudKeySecretForReveal(db, sealer, aws)).toBeNull();
+  });
+
   it("deleteCloudDecoy removes the row and its secrets", () => {
     const { db, sealer } = memory();
     const id = tokenId();
@@ -529,7 +551,7 @@ describe("the cloud secrets are reachable only through the store", () => {
     expect((db as unknown as { query: Record<string, unknown> }).query["cloudDecoys"]).toBeUndefined();
   });
 
-  it("cloudModuleInput, cloudCredentialsFile and cloudSecretVerdict are called only from the files named", () => {
+  it("cloudModuleInput, cloudCredentialsFile, cloudKeySecretForReveal and cloudSecretVerdict are called only from the files named", () => {
     const callers = (fn: string) =>
       apiSources()
         .filter(([rel, text]) => rel !== "cloud/store.ts" && new RegExp(`\\b${fn}\\b`).test(text))
@@ -537,9 +559,10 @@ describe("the cloud secrets are reachable only through the store", () => {
         .sort();
     // The module download alone opens the ingest secret.
     expect(callers("cloudModuleInput")).toEqual(["routes/cloud.ts"]);
-    // The credentials download and the decoy files open the key; the
-    // breadcrumb plant joins them when it is built.
-    expect(callers("cloudCredentialsFile")).toEqual(["decoy-files.ts", "routes/cloud.ts"]);
+    // The credentials download, the decoy files and the breadcrumb plant open the key.
+    expect(callers("cloudCredentialsFile")).toEqual(["decoy-files.ts", "routes/breadcrumbs.ts", "routes/cloud.ts"]);
+    // The breadcrumb reveal alone answers the key's secret itself.
+    expect(callers("cloudKeySecretForReveal")).toEqual(["routes/breadcrumbs.ts"]);
     // Ingest alone compares a presented secret with the ingest secret.
     expect(callers("cloudSecretVerdict")).toEqual(["routes/tokens.ts"]);
   });

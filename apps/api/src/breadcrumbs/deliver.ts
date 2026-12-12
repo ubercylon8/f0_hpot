@@ -4,12 +4,14 @@
  */
 import { inArray, max } from "drizzle-orm";
 import {
+  BREADCRUMB_CLOUD_PROVIDER,
   hostPathDirKey,
   hostPathKey,
   MAX_REMOVALS,
   type Breadcrumb,
   type BreadcrumbKind,
   type BreadcrumbTokenStatus,
+  type CloudDecoyStatus,
   type HostPlatform,
   type RemovalResult,
   type SensorKind,
@@ -20,6 +22,7 @@ import { safeText } from "../alerts/agent-monitor.js";
 import { hostLabel } from "../alerts/render.js";
 import { recordAudit, SYSTEM_ACTOR, type AuditActor } from "../audit.js";
 import { agents, agentSensors, incidents, tokens } from "../db/schema.js";
+import { cloudStatuses } from "../cloud/store.js";
 import { hostPathRefusal } from "../routes/agents.js";
 import type { Sealer } from "../sealing.js";
 import {
@@ -464,24 +467,37 @@ export function sensorUsesPath(platform: HostPlatform, kind: string, sensorPath:
  * newest incident on the breadcrumb's own token; `tokenStatus`: that token's
  * status now (`missing` once hard-deleted), so a breadcrumb whose reads are
  * no longer recorded is shown as such.
+ *
+ * A cloud breadcrumb (aws_profile, azure_profile) points at no sensor:
+ * `target` is null, and `cloud` is the cloud token whose key it carries
+ * (the row's target token): its status now (`missing` once it is deleted,
+ * its secrets with it), and whether its decoy is armed, with which key id.
+ * Its other target columns are the store's convention, never shown.
  */
 export function toBreadcrumbRows(db: DbOrTx, rows: readonly BreadcrumbRecord[]): Breadcrumb[] {
   if (rows.length === 0) return [];
-  const targetAgents = [...new Set(rows.map((r) => r.targetAgentId))];
+  const cloudOf = (r: BreadcrumbRecord) => BREADCRUMB_CLOUD_PROVIDER[r.kind as BreadcrumbKind];
+  const sensorRows = rows.filter((r) => cloudOf(r) === undefined);
+  const cloudRows = rows.filter((r) => cloudOf(r) !== undefined);
+  const targetAgents = [...new Set(sensorRows.map((r) => r.targetAgentId))];
   const hostnames = new Map(
-    db
-      .select({ id: agents.id, hostname: agents.hostname })
-      .from(agents)
-      .where(inArray(agents.id, targetAgents))
-      .all()
-      .map((a) => [a.id, a.hostname] as const),
+    targetAgents.length === 0
+      ? []
+      : db
+          .select({ id: agents.id, hostname: agents.hostname })
+          .from(agents)
+          .where(inArray(agents.id, targetAgents))
+          .all()
+          .map((a) => [a.id, a.hostname] as const),
   );
   const carried = new Set<string>();
-  for (const s of db
-    .select({ agentId: agentSensors.agentId, config: agentSensors.config })
-    .from(agentSensors)
-    .where(inArray(agentSensors.agentId, targetAgents))
-    .all()) {
+  for (const s of targetAgents.length === 0
+    ? []
+    : db
+        .select({ agentId: agentSensors.agentId, config: agentSensors.config })
+        .from(agentSensors)
+        .where(inArray(agentSensors.agentId, targetAgents))
+        .all()) {
     const token = typeof s.config === "object" && s.config !== null ? (s.config as Record<string, unknown>)["token_id"] : undefined;
     if (typeof token === "string") carried.add(`${s.agentId}\n${token}`);
   }
@@ -498,10 +514,11 @@ export function toBreadcrumbRows(db: DbOrTx, rows: readonly BreadcrumbRecord[]):
     db
       .select({ id: tokens.id, status: tokens.status })
       .from(tokens)
-      .where(inArray(tokens.id, [...new Set(rows.map((r) => r.tokenId))]))
+      .where(inArray(tokens.id, [...new Set([...rows.map((r) => r.tokenId), ...cloudRows.map((r) => r.targetTokenId)])]))
       .all()
       .map((t) => [t.id, t.status] as const),
   );
+  const decoys = cloudRows.length > 0 ? cloudStatuses(db) : new Map<string, CloudDecoyStatus>();
   const statusOf = (tokenId: string): BreadcrumbTokenStatus => {
     const status = tokenStatus.get(tokenId);
     return status === "active" || status === "paused" || status === "revoked" ? status : "missing";
@@ -510,6 +527,27 @@ export function toBreadcrumbRows(db: DbOrTx, rows: readonly BreadcrumbRecord[]):
     if (v == null) return null;
     const t = Date.parse(v);
     return Number.isNaN(t) ? null : new Date(t).toISOString();
+  };
+  const targetOf = (r: BreadcrumbRecord): Breadcrumb["target"] =>
+    cloudOf(r) !== undefined
+      ? null
+      : {
+          agentId: r.targetAgentId,
+          hostname: hostnames.get(r.targetAgentId) ?? null,
+          tokenId: r.targetTokenId,
+          kind: r.targetKind as SensorKind,
+          host: r.targetHost,
+          port: r.targetPort,
+          present: carried.has(`${r.targetAgentId}\n${r.targetTokenId}`),
+        };
+  const cloudFor = (r: BreadcrumbRecord): Breadcrumb["cloud"] => {
+    const provider = cloudOf(r);
+    if (provider === undefined) return null;
+    const status = statusOf(r.targetTokenId);
+    // A deleted token's decoy went with it; a row left behind is not shown as armed.
+    const decoy = status === "missing" ? undefined : decoys.get(r.targetTokenId);
+    const armed = decoy?.state === "armed";
+    return { tokenId: r.targetTokenId, provider, status, armed, keyId: armed ? (decoy?.keyId ?? null) : null };
   };
   return rows.map((r) => ({
     id: r.id,
@@ -520,17 +558,8 @@ export function toBreadcrumbRows(db: DbOrTx, rows: readonly BreadcrumbRecord[]):
     tokenId: r.tokenId,
     tokenStatus: statusOf(r.tokenId),
     username: r.username,
-    target: {
-      agentId: r.targetAgentId,
-      hostname: hostnames.get(r.targetAgentId) ?? null,
-      tokenId: r.targetTokenId,
-      kind: r.targetKind as SensorKind,
-      host: r.targetHost,
-      port: r.targetPort,
-      present: carried.has(`${r.targetAgentId}\n${r.targetTokenId}`),
-    },
-    // Every stored breadcrumb is of a sensor kind until cloud kinds can be planted.
-    cloud: null,
+    target: targetOf(r),
+    cloud: cloudFor(r),
     state: r.state as BreadcrumbState,
     stateError: r.stateError,
     stateAt: iso(r.stateAt),
