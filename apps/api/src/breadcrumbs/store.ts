@@ -295,6 +295,13 @@ function uniqueIndexHit(err: unknown): "password" | "username" | "cloud_token" |
 
 /** The cloud kinds, as the index and the lookups name them (literal, so the partial index applies). */
 const CLOUD_KINDS_SQL = sql`kind IN ('aws_profile','azure_profile')`;
+/**
+ * Every kind but the cloud ones: the rows a captured credential or a user
+ * name may be compared with. A cloud row's password is in no file and its
+ * user name is a profile, so neither is evidence of anything; such a row is
+ * reached by its cloud token only (findCloudBreadcrumb).
+ */
+const SENSOR_KINDS_SQL = sql`kind NOT IN ('aws_profile','azure_profile')`;
 
 /** The convention a cloud breadcrumb's row keeps (see the table), or why the input breaks it. */
 function cloudConventionRefusal(input: NewBreadcrumb): string | null {
@@ -509,6 +516,17 @@ export function cloudBreadcrumbIds(db: DbOrTx, cloudTokenIds?: readonly string[]
       .all()
       .map((r) => [r.tokenId, r.id] as const),
   );
+}
+
+/**
+ * The cloud breadcrumb that carries cloud token `cloudTokenId`'s key, in any
+ * state (final ones too: the key was copied before the file went), or null.
+ * One at most (breadcrumbs_cloud_token_idx); a sensor breadcrumb is never
+ * returned, whatever its target. For attribution of a used cloud key at
+ * ingest (attribute.ts, attributeCloudKey). No secret.
+ */
+export function findCloudBreadcrumb(db: DbOrTx, cloudTokenId: string): BreadcrumbRecord | null {
+  return db.select(RECORD_COLUMNS).from(breadcrumbs).where(and(eq(breadcrumbs.targetTokenId, cloudTokenId), CLOUD_KINDS_SQL)).get() ?? null;
 }
 
 /**
@@ -802,15 +820,17 @@ function passwordLookup(db: DbOrTx, key: BreadcrumbKey, hmac: string) {
   return db
     .select(RECORD_COLUMNS)
     .from(breadcrumbs)
-    .where(and(eq(breadcrumbs.passwordHmac, hmac), eq(breadcrumbs.hmacKeyId, key.id), isNull(breadcrumbs.passwordUnusable)));
+    .where(
+      and(eq(breadcrumbs.passwordHmac, hmac), eq(breadcrumbs.hmacKeyId, key.id), isNull(breadcrumbs.passwordUnusable), SENSOR_KINDS_SQL),
+    );
 }
 
 /**
  * The SQL text and parameters of that query, as plain data, for a test
  * that asks SQLite for its plan: one equality on
  * `breadcrumbs_password_hmac_idx` (unique, so at most one row), then the
- * key id and the unusable mark, so a row under another key or marked
- * unusable never matches.
+ * key id, the unusable mark and the kind, so a row under another key,
+ * marked unusable, or of a cloud kind never matches.
  */
 export function passwordLookupSql(db: DbOrTx, key: BreadcrumbKey, hmac: string): { sql: string; params: unknown[] } {
   const q = passwordLookup(db, key, hmac).toSQL();
@@ -1190,13 +1210,14 @@ export function rekeyBreadcrumbs(
  * in the order findBreadcrumbByTargetUser picks from: the one in a state
  * that is not final first (there is at most one), then the newest final
  * ones; at most `limit` (1 to 16, default 2). Two rows mean the name alone
- * does not say which breadcrumb a capture came from.
+ * does not say which breadcrumb a capture came from. Never a cloud row: its
+ * target is a cloud token and its name a profile, which no honeypot asks for.
  */
 export function breadcrumbsByTargetUser(db: DbOrTx, targetTokenId: string, username: string, limit = 2): BreadcrumbRecord[] {
   return db
     .select(RECORD_COLUMNS)
     .from(breadcrumbs)
-    .where(and(eq(breadcrumbs.targetTokenId, targetTokenId), eq(breadcrumbs.usernameFolded, foldUsername(username))))
+    .where(and(eq(breadcrumbs.targetTokenId, targetTokenId), eq(breadcrumbs.usernameFolded, foldUsername(username)), SENSOR_KINDS_SQL))
     .orderBy(sql`${breadcrumbs.state} IN ('retired', 'orphaned', 'abandoned')`, desc(breadcrumbs.createdAt), desc(breadcrumbs.id))
     .limit(Math.max(1, Math.min(MAX_PASSWORD_CANDIDATES, Math.floor(limit))))
     .all();

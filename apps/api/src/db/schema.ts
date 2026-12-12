@@ -46,8 +46,8 @@ export const incidents = sqliteTable(
     // The agent that reported it; null for every other sender. No foreign
     // key: revoking the agent keeps its incidents as they are.
     agentId: text("agent_id"),
-    // The breadcrumb an agent-reported credential came from (Task 10,
-    // breadcrumbs/attribute.ts): JSON of an IncidentBreadcrumb, a copy
+    // The breadcrumb an agent-reported credential, or a used cloud key, came
+    // from (breadcrumbs/attribute.ts): JSON of an IncidentBreadcrumb, a copy
     // taken at ingest, parsed where it is read. Null: none. No foreign key:
     // the link outlives the breadcrumb's retirement or orphaning.
     breadcrumb: text("breadcrumb", { mode: "json" }).$type<IncidentBreadcrumb>(),
@@ -61,6 +61,10 @@ export const incidents = sqliteTable(
     index("incidents_breadcrumb_alerted_idx")
       .on(t.breadcrumbId, t.tokenId, t.throttled, t.receivedAt)
       .where(sql`${t.breadcrumbId} IS NOT NULL`),
+    // keyUsedAlertedQuery (alerts/pipeline.ts): the critical incidents that alerted.
+    index("incidents_critical_alerted_idx")
+      .on(t.tokenId, t.sourceIp, t.receivedAt)
+      .where(sql`${t.severity} = 'critical' AND ${t.throttled} = 0`),
     index("incidents_seen_idx").on(t.seenAt),
     index("incidents_source_ip_idx").on(t.sourceIp),
     uniqueIndex("incidents_event_idx")

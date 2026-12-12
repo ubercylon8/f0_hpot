@@ -485,6 +485,16 @@ export function migrate(db: Db): void {
     CREATE INDEX IF NOT EXISTS incidents_breadcrumb_alerted_idx
       ON incidents (breadcrumb_id, token_id, throttled, received_at) WHERE breadcrumb_id IS NOT NULL;
   `);
+  // The throttle's question "did a key_used alert on this token from this
+  // source in the last hour?" (alerts/pipeline.ts, keyUsedAlertedQuery):
+  // only the critical incidents that alerted, few whatever the probes, so
+  // the outcome is checked on the rows the index reaches. Plain columns
+  // only: an expression over the event's JSON would make a row SQLite
+  // cannot parse fail its insert.
+  client.exec(`
+    CREATE INDEX IF NOT EXISTS incidents_critical_alerted_idx
+      ON incidents (token_id, source_ip, received_at) WHERE severity = 'critical' AND throttled = 0;
+  `);
   // Cloud decoys (defined, read and written only in cloud/store.ts): per
   // aws_keys or azure_config token, the secret its cloud presents with each
   // event and the key pasted back after its module is applied, both sealed

@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import type { IncidentBreadcrumb, IncidentSeverity, TriggerEvent } from "@f0/deception-shared";
-import { and, eq, gte, sql } from "drizzle-orm";
+import { and, eq, gte, isNull, sql } from "drizzle-orm";
 import type { Db } from "../db/index.js";
 import { alertChannels, incidents, tokens } from "../db/schema.js";
 import { openChannelConfig, SECRET_UNAVAILABLE } from "../sealed-columns.js";
@@ -28,8 +28,14 @@ export interface IncidentAlert {
   event: Record<string, unknown>;
   /** The agent that reported the incident, when it came through the agent path. */
   agent?: { id: string; hostname: string };
-  /** The breadcrumb its captured credential came from (breadcrumbs/attribute.ts). */
+  /** The breadcrumb its captured credential, or its used cloud key, came from (breadcrumbs/attribute.ts). */
   breadcrumb?: IncidentBreadcrumb;
+  /**
+   * A cloud token's `key_used`: its cloud's own event, posted by the
+   * gateway with the token's ingest secret (routes/tokens.ts). Nothing else
+   * sets it.
+   */
+  keyUsed?: boolean;
 }
 
 /**
@@ -79,6 +85,51 @@ export function breadcrumbAlertedRecently(tx: DbOrTx, tokenId: string, breadcrum
 }
 
 /**
+ * The `key_used` incidents that alerted on `tokenId` from `sourceIp` (null:
+ * no address stated, one source, "unknown") within BREADCRUMB_ALERT_WINDOW_MS
+ * of `now` (at most one read). The severity and alerted terms are the
+ * literal ones of incidents_critical_alerted_idx (a key_used is always
+ * critical), and token, source and the range on received_at its columns,
+ * so the index reaches only the critical incidents that alerted on this
+ * token from this source in the hour, however many probes were recorded.
+ * The outcome is checked on those rows; text SQLite cannot read as JSON is
+ * none, never an error.
+ */
+export function keyUsedAlertedQuery(tx: DbOrTx, tokenId: string, sourceIp: string | null, now: number) {
+  const since = new Date(now - BREADCRUMB_ALERT_WINDOW_MS).toISOString();
+  return tx
+    .select({ id: incidents.id })
+    .from(incidents)
+    .where(
+      and(
+        eq(incidents.tokenId, tokenId),
+        sourceIp === null ? isNull(incidents.sourceIp) : eq(incidents.sourceIp, sourceIp),
+        gte(incidents.receivedAt, since),
+        sql`${incidents.severity} = 'critical'`,
+        sql`${incidents.throttled} = 0`,
+        sql`(CASE WHEN json_valid(${incidents.event}) THEN json_extract(${incidents.event}, '$.detail.event') END) = 'key_used'`,
+      ),
+    )
+    .limit(1);
+}
+
+/**
+ * Whether a `key_used` alerted on `tokenId` from `sourceIp` within
+ * BREADCRUMB_ALERT_WINDOW_MS. When none has, a new `key_used` alerts
+ * whatever the throttle holds (ThrottleStore.decide, `force`): probes from
+ * the internet, which need no secret, can fill a token's alert ceiling,
+ * and a second real use of the key from a new address must still page, not
+ * become a digest line. A repeated use from one address in the hour is the
+ * throttle's like any other hit. A breadcrumb-linked `key_used` follows
+ * this rule too (one cloud token, one breadcrumb: per token is per
+ * breadcrumb). The alerts this adds are bounded by the uses of the key, which
+ * only its holder can make: at most one per token, per source, per hour.
+ */
+export function keyUsedAlertedRecently(tx: DbOrTx, tokenId: string, sourceIp: string | null, now: number): boolean {
+  return keyUsedAlertedQuery(tx, tokenId, sourceIp, now).get() !== undefined;
+}
+
+/**
  * Turns incidents into alerts in the outbox (spec §4.3–4.4). Ingest calls
  * `recordIncident` inside its transaction, so the incident, the throttle
  * decision and the alert commit together; the delivery worker sends them.
@@ -119,7 +170,9 @@ export class AlertPipeline {
       severity: inc.severity,
       incidentId: inc.incidentId,
       now,
-      force: inc.breadcrumb?.match === "password" && !breadcrumbAlertedRecently(tx, inc.tokenId, inc.breadcrumb.id, now),
+      force:
+        (inc.breadcrumb?.match === "password" && !breadcrumbAlertedRecently(tx, inc.tokenId, inc.breadcrumb.id, now)) ||
+        (inc.keyUsed === true && !keyUsedAlertedRecently(tx, inc.tokenId, inc.sourceIp, now)),
     });
     const channelIds = channelsFor(
       tx,

@@ -50,7 +50,7 @@ import { extractSourceIp, type GeoLookup } from "../geoip.js";
 import type { Sealer } from "../sealing.js";
 import { revealLimiter } from "../reveal-limit.js";
 import { CloneRefusedError, guardedGet, type CloneRefusal } from "../net-guard.js";
-import { attribute, attributionDeps } from "../breadcrumbs/attribute.js";
+import { attribute, attributeCloudKey, attributionDeps } from "../breadcrumbs/attribute.js";
 import type { BreadcrumbKey } from "../breadcrumbs/keys.js";
 import {
   redactStored,
@@ -952,10 +952,18 @@ export function registerTokenRoutes(
       // password proof makes the incident critical, and the throttle sees
       // it so; a user-name link leaves the agent's severity. A failure is
       // logged without a value and the incident is recorded unattributed.
+      // A key_used (the gateway's own event with the token's ingest secret,
+      // and nothing else) is linked to the cloud breadcrumb that planted the
+      // key, if one did: by the token alone, one indexed read, no secret
+      // (attributeCloudKey). A probe never looks; neither path opens the
+      // other (an agent's event is never a key_used).
+      const keyUsed = cloud?.outcome === "key_used";
       const storedDetail = storedEvent["detail"];
       const link: IncidentBreadcrumb | null =
         agentId === null
-          ? null
+          ? keyUsed
+            ? attributeCloudKey(db, token.id, attributionDeps, { warn: (m) => request.log.warn(m) })
+            : null
           : attribute(
               db,
               sealer,
@@ -1000,6 +1008,8 @@ export function registerTokenRoutes(
             // made up must not pass for a gateway hit with those told.
             ...(agentId !== null ? { agent: { id: agentId, hostname: principal?.label ?? agentId } } : {}),
             ...(link !== null ? { breadcrumb: link } : {}),
+            // Past the throttle once per token and source an hour (alerts/pipeline.ts).
+            ...(keyUsed ? { keyUsed: true } : {}),
           });
           tx.insert(incidents)
             .values({

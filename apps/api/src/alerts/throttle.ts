@@ -40,7 +40,8 @@ export interface Hit {
   now: number;
   /**
    * Alert whatever the rows hold (counted as an alert on both): the first
-   * hit naming a breadcrumb on this token (alerts/pipeline.ts).
+   * proof of a breadcrumb's password on this token, and the first key_used
+   * per token and source, each in the hour (alerts/pipeline.ts).
    */
   force?: boolean;
 }
