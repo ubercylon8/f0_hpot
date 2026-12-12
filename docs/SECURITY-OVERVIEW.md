@@ -437,9 +437,13 @@ history, and otherwise it has to be deleted in the database by hand.
   is readable by every role that can read incidents. The one exception is
   a password a command line hands to `sudo -S`, `passwd` or `chpasswd`
   through a pipe, a here-string or a here-document: it is replaced by
-  `********` in the report of the command that delivered it (its text and
-  its `targets`), which is marked `masked: true` and carries the masked
-  values in its own `password` field, which goes to the vault. The first 9
+  `********` in the report of the command that delivered it (its text,
+  its `targets` and its `target_hosts`), which is marked `masked: true`
+  and carries the masked values in its own `password` field, which goes
+  to the vault. A value is masked only when that field carries it (each
+  value at most 512 bytes, 4 KiB together): one that does not fit is left
+  as typed, readable as the command is, and counted in
+  `passwords_left_out`. The agent's log masks them all. The first 9
   passwords of a session are also reported as `sudo_password`; one a
   command delivers after those is captured only through its command's
   `password`, and one typed at a prompt after those is not captured. A
@@ -522,8 +526,12 @@ non-test files of `agent/internal/sensors`:
   `syscall.ForkExec`. `sensors-no-outbound-connection` refuses every
   `net.Dial*` and `net.Lookup*`, `tls.Dial`, `tls.DialWithDialer`, any
   `DialContext` call, `http.Get`, `Head`, `Post`, `PostForm` and
-  `http.DefaultClient`, and a `net` or `http` dialer, resolver, client or
-  transport however it is made or held. `sensors-no-dot-import` refuses
+  `http.DefaultClient`, a `net` or `http` dialer, resolver, client or
+  transport however it is made or held, the packages that send for their
+  caller (`net/smtp`, `log/syslog`, `net/rpc`, `net/textproto`), and a
+  datagram socket (`net.ListenPacket`, `net.ListenUDP`) or a datagram sent
+  to an address of the caller's choosing (`WriteTo`, `WriteToUDP`,
+  `WriteMsgUDP`, on anything). `sensors-no-dot-import` refuses
   dot-imports. `shell-no-host-access` refuses, in the shell's files, the
   imports `os`, `path/filepath`, `io/ioutil`, `syscall`,
   `golang.org/x/sys`, `net`, `os/user` and `runtime` (each with its
@@ -535,7 +543,8 @@ non-test files of `agent/internal/sensors`:
   and `net/http/httputil`; any name of package `syscall` except two
   file-time types (so `syscall.StartProcess`, `Exec`, `ForkExec` and
   `Syscall`); `os.StartProcess`; the same dial, lookup, client, dialer and
-  resolver names as Semgrep, and `ssh.Dial`; dot-imports; and, in the
+  resolver names as Semgrep, and `ssh.Dial`; the same mail, syslog, RPC,
+  text-protocol and datagram names as Semgrep; dot-imports; and, in the
   shell's files, a subset of the imports `shell-no-host-access` matches
   (`os`, `path/filepath`, `io/ioutil`, `syscall`, `os/user`, `runtime`
   and its sub-packages, and of `net` only `net` and `net/http`, of
@@ -543,8 +552,11 @@ non-test files of `agent/internal/sensors`:
   every sub-package) and the host's time zone.
 
 Neither check refuses `golang.org/x/sys/unix` or `golang.org/x/sys/windows`
-outside the shell's files (`unix.Exec`, `windows.CreateProcess`),
-a call made through reflection, code in another agent package that a
+outside the shell's files (`unix.Exec`, `windows.CreateProcess`), the
+other datagram and packet calls (`net.ListenUnixgram`, `net.ListenIP`,
+`net.ListenMulticastUDP`, `net.FilePacketConn`, `WriteToUDPAddrPort`,
+`WriteMsgUDPAddrPort`), the sub-packages of `net/rpc`
+(`net/rpc/jsonrpc`), a call made through reflection, code in another agent package that a
 sensor calls, or what a sensor's third-party libraries do: those remain a
 reviewer's obligation. Real clients
 (`xfreerdp3`, `smbclient`, `ssh`) are started only by `_test.go` files and
@@ -822,10 +834,13 @@ nobody assumes it is.
   writes, is reported to its first 512 bytes; the commands a cut one runs
   are reported on their own (`via`), but the rest of its text (arguments,
   a here-document body no shell runs) is not. A session is dropped after
-  64 reports, which an intruder notices. Line editing has no kill ring, no
+  64 reports, which an intruder notices, and a command acts on at most 8
+  network targets. Line editing has no kill ring, no
   Alt-word moves, no reverse search and no common-prefix completion. The
   persona is Ubuntu 24.04 only, and every honeypot shows the same kernel
-  (6.8.0-45), whose build string was not checked against a primary source.
+  (6.8.0-45) and the same OpenSSH package revision (`9.6p1-3ubuntu13.5`,
+  in the default banner and in `ssh -V`); neither the kernel's build
+  string nor that package revision was checked against a primary source.
 - **The SSH sensor can be told from a stock OpenSSH 9.6 server** by the
   algorithms the SSH library does not implement: no post-quantum key
   exchange (`sntrup761x25519-sha512@openssh.com`), no
@@ -834,7 +849,7 @@ nobody assumes it is.
   `publickey-hostbound@openssh.com`, and no `ssh-dss` or webauthn type in
   `server-sig-algs`; it offers authentication methods as
   `password,publickey`. A banner that names another OpenSSH version still
-  gets 9.6's lists, and the default banner has no distribution suffix.
+  gets 9.6's lists.
   How the server picks `diffie-hellman-group-exchange-sha256` moduli was
   not compared: the library uses fixed groups, where `sshd` draws from
   `/etc/ssh/moduli`.
@@ -905,6 +920,23 @@ nobody assumes it is.
 - **Refusal-audit bounds are in memory.** More than a few thousand
   distinct source addresses in one minute can reset one address's ceiling,
   and a restart may write one more row per agent or address.
+- **Identity is configured per sensor.** With the defaults one host shows
+  Ubuntu 24.04 on SSH and Windows Server on SMB and RDP, and the Samba
+  persona is Ubuntu 22.04's.
+- **The same token file has different default dates on an SMB share and
+  in the SSH shell**, each derived from its own sensor's token, unless its
+  `modified` is set.
+- **Any configuration change restarts every sensor of the agent**, which
+  drops the sessions they hold.
+- **Inline decoy text and decoy token ids are readable by every role that
+  can list agents.**
+- **The honeypots' key store** does not sync its directory after a
+  rename, is not safe for two agents sharing one state directory, and a
+  key made again after the store could not be used changes what clients
+  see with only a log line.
+- **CI runs the SSH real-client tests but not the `smbclient` or
+  `xfreerdp3` ones** (those binaries are not installed there, so the
+  recorded fixtures are replayed), and it runs no e2e suite.
 - **A large fleet and a console outage.** An API outage longer than five
   minutes raises one `agent_silent` and later one `agent_recovered` per
   agent. This has not been exercised with thousands of agents.
@@ -964,9 +996,9 @@ after the table names what has none. Run the API tests with
 | The honeypots' keys are written `0600` and stay the same across restarts | `agent/internal/keystore/keystore_unix_test.go`: `TestValuesAreWritten0600`, `TestAFileWidenedTo0644IsNarrowedBeforeUse`; `agent/internal/sensors/ssh_keys_test.go`: `TestSSHHostKeysAreTheSameAfterARestart`; `rdp_cert_test.go`: `TestRDPCertificateSurvivesARestart` |
 | The SMB share is read-only | `agent/internal/sensors/smb2_tree_test.go`: `TestSMB2EveryWriteIsRefusedAndReported` |
 | No sensor executes what a client sends, starts a process or dials out | `agent/internal/sensors/shell_test.go`: `TestShellRunsNothingOnTheHost`; `noexec_test.go`: `TestSensorsRunNoProcessAndDialNothing`; `ssh_refuse_test.go`: `TestSSHForwardingIsRefusedAndReported`; the Semgrep rules `sensors-no-exec-in-handler`, `sensors-no-outbound-connection`, `sensors-no-dot-import` and `shell-no-host-access` (`sh scripts/ci/semgrep-test.sh`) |
-| The honeypots' bounds hold | `agent/internal/sensors/shell_round5_test.go`: `TestShellSessionEndsAtItsReportCap`, `TestShellPasswordFieldIsBounded`, `TestSSHSessionsAreCappedPerSensor`, `TestReportTextIsNeverLonger`; `shell_test.go`: `TestShellOutputIsCappedAt256KiB`; `shell_round3_test.go`: `TestShellWorkBudgetEndsTheSession`; `shell_round2_test.go`: `TestShellPausesStayWithinTheBudget`; `ssh_refuse_test.go`: `TestSSHSessionsAreCappedPerConnection`, `TestSSHRefusalReportsAreCappedPerConnection`; `smb2_session_test.go`: `TestSMB2CredentialReportsAreCappedPerConnection`; `decoyfs_test.go`: `TestParseDecoyFilesStopsAtSixteen` |
+| The honeypots' bounds hold | `agent/internal/sensors/shell_round5_test.go`: `TestShellSessionEndsAtItsReportCap`, `TestShellPasswordFieldIsBounded`, `TestSSHSessionsAreCappedPerSensor`, `TestReportTextIsNeverLonger`; `shell_test.go`: `TestShellOutputIsCappedAt256KiB`; `shell_round3_test.go`: `TestShellWorkBudgetEndsTheSession`; `shell_round2_test.go`: `TestShellPausesStayWithinTheBudget`; `ssh_refuse_test.go`: `TestSSHSessionsAreCappedPerConnection`, `TestSSHRefusalReportsAreCappedPerConnection`; `smb2_session_test.go`: `TestSMB2CredentialReportsAreCappedPerConnection`; `smb2_tree_test.go`: `TestSMB2CompoundReadsShareOneReadsWorth`, `TestSMB2CompoundReadsHeapIsBounded`; `decoyfs_test.go`: `TestParseDecoyFilesStopsAtSixteen` |
 | A password piped to the shell's `sudo -S` goes to the vault and is masked in the command that delivered it | `agent/internal/sensors/shell_round2_test.go`: `TestShellCapturedPasswordsAreMaskedOnTheirLine`, `TestShellMaskingKeepsTheEvidence`; `shell_round5_test.go`: `TestShellMaskedValuesTravelInThePasswordField`; `shell_test.go`: `TestSSHSudoSPasswordIsNeitherACommandNorLogged` |
-| Every command the shell acts on is reported: 30 ways of hiding a `wget` (aliases, `sudo bash -c`, substitutions, variables, here-documents piped to a shell, `nohup`/`time`/`timeout`, bytes that are not UTF-8, an address hidden in a masked password) each either put its address in some event or are not acted on (the 3 that reach the 64-report cap) | `agent/internal/sensors/shell_round5_test.go`: `TestShellRoutesHideNoAddress`, `TestShellNetworkCommandsCarryTheirTargets`; `shell_round4_test.go`: `TestShellCutLinesReportWhatTheyRun` |
+| Every command the shell acts on is reported: 37 ways of hiding a `wget` (aliases, `sudo bash -c`, substitutions, variables, here-documents piped to a shell, `nohup`/`time`/`timeout`, bytes that are not UTF-8, an address hidden in a masked password, a host past the 256-byte cut of its target, a value masked that its report does not carry) each either put its address in some event or are not acted on (the 3 that reach the 64-report cap and the 2 ninth targets); a file read past the cap is not shown | `agent/internal/sensors/shell_round5_test.go`: `TestShellRoutesHideNoAddress`, `TestShellNetworkCommandsCarryTheirTargets`, `TestShellFileReadPastTheCapShowsNothing`; `shell_round4_test.go`: `TestShellCutLinesReportWhatTheyRun` |
 | Three real clients against a running agent: `xfreerdp3` gives `cookie_user` and a CredSSP capture whose hash is only in the vault; `smbclient` lists the share, fetches a file and is refused a `put`, each reported; OpenSSH sees the same host key after the agent restarts, each command is reported and nothing is written on the host | `node scripts/e2e/honeypots.mjs` (self-contained; 3 of 3; needs `xfreerdp3`, `smbclient` and `ssh`, and runs in a private network namespace, see `AGENTS.md`). The Go tests `TestRDPRealClientXfreerdp`, `TestSMBRealClientSmbclient` and `TestSSHRealClientOpenSSH` run the same clients against a sensor when they are installed and are skipped otherwise |
 | An older signed manifest is not applied | `agent/internal/update/update_test.go`: `TestAnOlderSignedManifestIsNotApplied` |
 | Silence and sensor failures raise alerts | `agent-monitor.test.ts`: "raises agent_silent after 5 minutes without a heartbeat", "raises sensor_failed for a failed sensor and for a rise in panics" |

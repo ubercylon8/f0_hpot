@@ -178,7 +178,7 @@ crashing the sensor.
 
 | Kind | File | Config fields | Notes |
 |---|---|---|---|
-| `ssh` | `agent/internal/sensors/ssh.go`, `ssh_hostkeys.go`, `ssh_refuse.go`, `shell*.go` | `port` (default `2222`); `banner`: the identification line it sends (default `SSH-2.0-OpenSSH_9.6`); `hostname`: the shell's host name (default: the agent's host name); `files`: the [decoy files](#decoy-files-files) in the session's home directory | Accepts *any* password for *any* user — that's the point — refuses every public key, and gives the session an emulated shell that reports each command and runs none. See [The `ssh` sensor](#the-ssh-sensor). |
+| `ssh` | `agent/internal/sensors/ssh.go`, `ssh_hostkeys.go`, `ssh_refuse.go`, `shell*.go` | `port` (default `2222`); `banner`: the identification line it sends (default `SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5`, Ubuntu 24.04's OpenSSH package); `hostname`: the shell's host name (default: the agent's host name); `files`: the [decoy files](#decoy-files-files) in the session's home directory | Accepts *any* password for *any* user — that's the point — refuses every public key, and gives the session an emulated shell that reports each command and runs none. See [The `ssh` sensor](#the-ssh-sensor). |
 | `http_login` | `agent/internal/sensors/httplogin.go` | `port` (default `8081`), `app_name` (default `Router Admin`), `alert_on_get` (bool, default `false`) | Serves a fake login form; a `POST /login` always reports the attempt and returns 503. With `alert_on_get: true`, a plain page view alerts too — off by default so a scanner's GET doesn't also fire. |
 | `smb` | `agent/internal/sensors/smb.go`, `smb1.go`, `smb2*.go` | `port` (default `445`); `share`: a share name, 1 to 32 letters, digits, `_` or `-`, the first a letter or digit (default: none); `files`: the [decoy files](#decoy-files-files) on the share; the [persona](#server-personas-smb-and-rdp) keys | Captures the NTLM exchange of every logon. Without a `share` it then refuses the logon; with one it admits the client as a guest to a read-only share. See [The `smb` sensor](#the-smb-sensor). |
 | `rdp` | `agent/internal/sensors/rdp.go`, `rdp_cert.go`, `rdp_credssp.go` | `port` (default `3389`); the [persona](#server-personas-smb-and-rdp) keys | Reports each X.224 Connection Request, with the user name of its `mstshash` cookie, and captures the NTLM exchange of a client that uses CredSSP (NLA). No session is emulated after authentication. See [The `rdp` sensor](#the-rdp-sensor). |
@@ -204,12 +204,14 @@ listed in
 ### The `ssh` sensor
 
 **Banner.** `banner` is the identification line the sensor sends; the
-default is `SSH-2.0-OpenSSH_9.6`. A value without the `SSH-2.0-` prefix
+default is `SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5`, the line Ubuntu
+24.04's OpenSSH package sends (the shell's `ssh -V` names the same
+release). A value without the `SSH-2.0-` prefix
 gets it, and the prefix is never sent twice. The console refuses a
 `banner` that is not 1 to 200 printable ASCII characters. The agent checks
-it again: a value that holds a control character, is longer than 200 bytes
-or is empty is not one a client accepts, so the default is sent instead
-and the agent's log says why. A banner that names another OpenSSH version
+it again: a value that holds a control character or a byte outside
+US-ASCII, is longer than 200 bytes or is empty is not one the console
+takes, so the default is sent instead and the agent's log says why. A banner that names another OpenSSH version
 still gets OpenSSH 9.6's algorithm lists.
 
 **Host keys.** The sensor has three host keys, as a stock OpenSSH server
@@ -260,7 +262,10 @@ holds the sensor's [decoy files](#decoy-files-files). An `exec` request
   none: nothing changes.
 - `wget`, `curl`, `nc`, `ssh` and `scp` fail as on a host without a way
   out: the connection is refused, or the name does not resolve. Nothing
-  is looked up and nothing is dialled.
+  is looked up and nothing is dialled. `ssh -V` prints the version of
+  Ubuntu 24.04's client.
+- `ls` on a terminal quotes a name as GNU `ls` does (`'Q3 budget.xlsx'`);
+  written to a pipe it lists one name a line, unquoted.
 - Every write (`touch`, `mkdir`, `rm`, `mv`, `cp`, `chmod`, `chown`, a
   redirection into a file) fails with `Read-only file system`, and
   `mount` shows `/` mounted read-only. `python3` and `perl` run nothing:
@@ -270,7 +275,9 @@ holds the sensor's [decoy files](#decoy-files-files). An `exec` request
   common keys: Left, Right, Home, End, Backspace, Delete, Ctrl-A, -E, -B,
   -F, -U, -K, -W, -L, Up and Down over the session's last 128 lines, and
   Tab, which completes a word that has one candidate and lists up to 64 at
-  a second Tab.
+  a second Tab. A completed name is quoted as bash quotes it (a backslash
+  before a space and the other characters bash escapes), and a word with
+  an escaped space is one word.
 
 **Reports.** Each command is reported as one `command` incident: a line
 `whoami; ls` gives two. Before a text is reported, each control
@@ -288,13 +295,21 @@ substitution or in a group) is also reported on its own, with `via` set to
 (arguments, a here-document body no shell runs) is not reported. A
 command that connects somewhere (`wget`, `curl`, `nc`, `ssh`, `scp`, a
 redirection to `/dev/tcp` or `/dev/udp`) carries `targets`: the
-addresses as expanded, at most 8, each cut to 256 bytes.
+addresses as expanded, each cut to 256 bytes, and `target_hosts`: the
+host and port each names (`host:port`, at most 256 bytes), so a host past
+the cut of its target is still reported. A command acts on at most 8
+targets: a ninth is not fetched or connected to, and the command goes on
+as if it had failed. A decoy file a command reads (`cat`, `head`, `grep`
+and the other commands that read a file, or a redirection `< file`) is
+reported as `file_read`, once a session for each file, before the file
+is shown.
 
-A session sends at most 64 reports, `command` and `sudo_password`
-together. At the cap it sends one `session_truncated`
+A session sends at most 64 reports, `command`, `file_read` and
+`sudo_password` together. At the cap it sends one `session_truncated`
 (`reason: "reports"`) and the connection is dropped: the command that
-would have been the 65th is not acted on, so nothing the shell answers
-goes unreported.
+would have been the 65th is not acted on, and a file whose `file_read`
+would have been the 65th is not shown, so nothing the shell answers goes
+unreported.
 
 **Passwords.** A password given to `sudo`, `su`, `passwd` or `chpasswd`
 is reported as `sudo_password` (at most 512 bytes; at most 9 such reports
@@ -382,8 +397,10 @@ no share over SMB1. The session can:
 - list the root (`QUERY_DIRECTORY`; the first listing of a connection is
   reported as `share_listed` with the names it matched) and query a file's
   or the volume's information (`QUERY_INFO`);
-- read a file (`READ`, at most 64 KiB a request; the first read of each
-  file on a connection is reported as `file_read`), and close it;
+- read a file (`READ`, at most 64 KiB a request, and 64 KiB for all the
+  reads of one compound frame: a read past that is answered
+  `STATUS_INSUFFICIENT_RESOURCES`; the first read of each file on a
+  connection is reported as `file_read`), and close it;
 - disconnect, log off and echo.
 
 Everything that would change the share is refused with
@@ -570,7 +587,7 @@ does; the shell matches them exactly, as Linux does.
 
 **`modified`.** An RFC 3339 time with seconds, in the years 1980 to 2099.
 A file saved without one is given one at the save: a time between 1 and
-about 181 days before it, derived from the sensor's token id and the file's name, so it
+about 181 days before it, to any second of the day, derived from the sensor's token id and the file's name, so it
 stays the same for that sensor and differs between files and between
 sensors. The same file on an `smb` and an `ssh` sensor therefore has two
 dates unless you set `modified`. This console sends every file with a
@@ -587,15 +604,18 @@ receives `{ "name", "modified", "text" }` for inline text, and
 file: `artifact_of` is the token id, `data` the bytes in base64 and
 `sha256` their hash, which the agent checks before it serves them. Each
 heartbeat lists the hashes of the token files the agent holds
-(`decoy_have`), and the console sends only the bytes it lacks. A file whose
+(`decoy_have`), and the console sends only the bytes it lacks. An agent
+of a release before decoy files lists none and is sent no token file's
+bytes (inline text still goes): the Agents page shows those files as not
+sent, `agent_too_old`, until the agent is upgraded. A file whose
 token was deleted, is no longer active, has no file, is too large or is
 over the agent's 4 MiB is left out, and the Agents page shows it as "not
 sent to the agent" with the reason. The agent drops an entry that breaks a
 rule, logs why, and serves the rest.
 
 **Which token a read reports.** A file's token is not given to the agent:
-a read of the file is reported on the sensor's own token (`file_read`
-from the share, `command` from the shell), with `artifact_of` naming the
+a read of the file is reported on the sensor's own token as `file_read`,
+from the share and from the shell alike, with `artifact_of` naming the
 file's token. The file's own token fires when the file is opened as it
 was made to be (a document that fetches its remote image, credentials
 that are used), which needs the machine that opens it to reach the gateway
@@ -643,9 +663,10 @@ to the console's credential vault at ingest; the incident keeps only
 
 | Sensor | `event` | Severity | Other fields |
 |---|---|---|---|
-| `ssh` | `credential_attempt` | high | `user`, `password`, `auth` (`password`), `client_version` |
+| `ssh` | `credential_attempt` | high | `user`, `password` (at most 512 bytes), `password_len` (its length in bytes, when it was longer), `auth` (`password`), `client_version` |
 | `ssh` | `publickey_attempt` | medium | `user`, `algorithm`, `fingerprint` (SHA-256), `client_version` |
-| `ssh` | `command` | high | `user`, `session`, `seq` (its number in the session), `pty`, `command` (at most 512 bytes); `truncated: true` when cut; `unterminated: true` when its here-document never ended; `targets` (at most 8, 256 bytes each) when it connects somewhere; `via` (`bash`, `sh`, `dash`, `substitution` or `group`) for a line of a script a shell read on standard input, or a command run inside a command whose report was cut; `file` and, for a token's file, `artifact_of` when the command read a decoy file; `masked: true` when a password was masked in it, with the masked values in `password` (to the credential vault) and `passwords_left_out` when some did not fit |
+| `ssh` | `command` | high | `user`, `session`, `seq` (its number in the session), `pty`, `command` (at most 512 bytes); `truncated: true` when cut; `unterminated: true` when its here-document never ended; `targets` (at most 8, 256 bytes each) and `target_hosts` (`host:port`, 256 bytes each) when it connects somewhere; `via` (`bash`, `sh`, `dash`, `substitution` or `group`) for a line of a script a shell read on standard input, or a command run inside a command whose report was cut; `masked: true` when a password was masked in it, with the masked values in `password` (to the credential vault; a value is masked only when it is carried there, each at most 512 bytes and 4 KiB together) and `passwords_left_out`: how many it delivered that did not fit and are left as typed |
+| `ssh` | `file_read` | high | `user`, `session`, `seq` (the command that read it), `file`, `size`, `artifact_of` (a token's file); once a session for each file |
 | `ssh` | `sudo_password` | high | `user`, `session`, `password` (at most 512 bytes), `command`, `masked` as for `command` |
 | `ssh` | `session_truncated` | medium | `user`, `session`, `reason`: `reports` (64 reports sent; the connection is dropped), `work` (the connection is dropped) or `output` (the session ends with status 1) |
 | `ssh` | `forward_refused` | high | `user`, `kind` (the channel or request type, `agent`, `x11`, `subsystem` or `session`), `target` (the address, socket path or subsystem, when there is one) |

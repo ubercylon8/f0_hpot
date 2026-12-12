@@ -66,6 +66,16 @@ focuses the search box).
 - **Agents** – fleet table (status, sensors, last seen). **Add agent**
   gives a copy-paste install one-liner. Click a row for the drawer: memo,
   sensor editor (*save & deploy* lands on the next heartbeat), retire.
+  In the sensor editor an `smb` sensor takes a share name, and an `smb`
+  or `ssh` sensor up to 16 decoy files (on the share, or in the SSH
+  shell's home directory): each a name and either inline text or a
+  token's own file, chosen from the tokens that make one. A file the
+  console does not send to the agent is marked "not sent to the agent"
+  with the reason (its token was revoked, its file is too large, the
+  agent's release predates decoy files, and so on). An `ssh` sensor
+  takes a banner (empty for the default, Ubuntu 24.04's OpenSSH line)
+  and, under its token disclosure, the host name its shell shows; `smb`
+  and `rdp` sensors take a persona, a domain and a host name there.
   Each sensor shows its state as reported by the last heartbeat:
   "running", "failed" with the error text, or "unknown", and how many
   times it has panicked when that is above zero. To reinstall an agent on

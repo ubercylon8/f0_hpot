@@ -294,10 +294,13 @@ back.
     `aws_keys` or `azure_config` token to an agent wrote its readme; it now
     writes the credentials. Deploy such a token again to put the
     credentials on the host.
-37. **The heartbeat no longer resends decoy file bytes.** An agent lists
-    the hashes of the token files it holds (`decoy_have`) and the console
-    sends only the others. An older agent lists none and is sent every
-    file on every heartbeat, as before.
+37. **Decoy files reach only agents of this release or later; configure
+    `files` after upgrading the agent.** An agent lists the hashes of the
+    token files it holds (`decoy_have`) and the console sends only the
+    bytes it lacks. An older agent lists none: it is sent its token files
+    without their bytes, and the Agents page shows each as not sent to the
+    agent, `agent_too_old`, until the agent is upgraded. Inline text files
+    reach it as before.
 38. **The Go agent depends on `golang.org/x/crypto` v0.61.0** (was
     v0.31.0, which has a server-side denial-of-service advisory fixed in
     v0.35.0).
@@ -458,7 +461,9 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   common read-only tools over a file tree held in memory, network and
   write commands that fail as on an isolated read-only host, line editing,
   history and Tab completion on a terminal. Each command is reported as
-  `command`, with `targets` for a network command; passwords given to
+  `command`, with `targets` and `target_hosts` for a network command (at
+  most 8 targets acted on), and each decoy file it reads as `file_read`;
+  passwords given to
   `sudo`, `su`, `passwd` and `chpasswd` go to the vault as
   `sudo_password`, and those masked in a command in its `password`.
   Bounded per session (64 reports, then the connection is dropped;
@@ -474,6 +479,10 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   agent), with a name rule and a `modified` time. A read is reported on
   the sensor's token with `artifact_of`. The Agents page shows a file
   that was not sent to the agent and why.
+- **The sensor editor sets the honeypots' content.** On the Agents page an
+  `smb` sensor takes its share, an `smb` or `ssh` sensor its decoy files
+  (a name and inline text or a token's file), and an `ssh` sensor its
+  banner and the host name its shell shows.
 - **RDP NLA capture.** The `rdp` sensor answers by what the client
   offers (CredSSP, TLS, or a negotiation failure), presents a certificate
   of the shape a Windows host makes for itself, and captures a CredSSP
@@ -708,7 +717,50 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   doubled banner until they are upgraded.
 - An SSH banner holding a control character, longer than 200 bytes or
   empty made the sensor refuse every client while it reported `running`.
-  The sensor now sends the default banner and logs why.
+  The sensor now sends the default banner and logs why; so it does for a
+  banner holding a byte outside US-ASCII, which the console refuses.
+- The SSH sensor's default banner, `SSH-2.0-OpenSSH_9.6`, had no
+  distribution suffix, which no packaged server sends. It is now Ubuntu
+  24.04's, `SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5`, and the shell's
+  `ssh -V` names the same release.
+- An SSH `credential_attempt` carried the password at any length up to
+  the packet's; it is now cut to 512 bytes, with `password_len` giving
+  the length when it was longer.
+- The SSH shell connected (in emulation) to a ninth target of a network
+  command without reporting it; a command now acts on at most 8. A host
+  past the 256-byte cut of its target is reported in `target_hosts`.
+  A value was masked in a command even when the command's `password`
+  field could not carry it, so it was reported nowhere; it is now left
+  as typed and counted in `passwords_left_out`.
+- The SSH shell reported only the first decoy file a command read, and
+  none read through a redirection (`cmd < file`); each file read is now
+  reported as `file_read`, once a session, before it is shown, and a
+  read past the session's 64 reports is not shown.
+- The SSH shell's Tab completion left a space in a file name unquoted,
+  so the completed command named two files; it now quotes as bash does.
+  `ls` on a terminal quotes such names as GNU `ls` does, and written to a
+  pipe lists one name a line. `/etc/resolv.conf` exists.
+- An SMB2 client could make the share hold many file reads' worth of
+  bytes for one compound request, copied several times (128 sessions
+  held 129 MiB); a compound reply now holds at most one read's worth
+  (64 KiB), copied once (under 10 MiB for the same load), and a read
+  past it is answered `STATUS_INSUFFICIENT_RESOURCES`.
+- While a sensor's decoy files were still arriving, the agent held its
+  running configuration only until the next save: the hold matched the
+  sensor by its console id, which every save changes, so the sensor
+  restarted twice. It now matches by kind and port, and holds no sensor
+  that failed or moved to another port.
+- Listing agents read every decoy token's file length once per agent and
+  file, and a heartbeat twice per file: with 200 agents sharing 16
+  token files a listing took 6,602 queries. Each token is now looked up
+  once per listing or heartbeat without reading its content (218
+  queries).
+- A decoy file's default time of day was taken from 16 bits, so it fell
+  in the first 18 hours of the day; it now covers the whole day.
+- The console's sensor editor had no host name field for an SSH sensor;
+  an SMB1 `legacy_credentials` incident was shown without its captured
+  hash, and a `file_read` incident did not name its token (or, from the
+  SSH shell, said "on ?").
 - A deployment error longer than 500 bytes was refused by the API and
   resent by the agent until it restarted. The agent now cuts it to 500
   bytes.
