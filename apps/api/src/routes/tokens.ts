@@ -26,7 +26,7 @@ import {
   deleteCloudDecoy,
   recordCloudEvent,
 } from "../cloud/store.js";
-import { cloudTokensPlanted, noteBreadcrumbTriggered } from "../breadcrumbs/store.js";
+import { clearCloudBreadcrumbFiles, cloudTokensPlanted, noteBreadcrumbTriggered } from "../breadcrumbs/store.js";
 import type { Db } from "../db/index.js";
 import {
   tokens,
@@ -1120,8 +1120,10 @@ function hardDeleteToken(db: Db, id: string): void {
   db.delete(incidents).where(eq(incidents.tokenId, id)).run();
   db.delete(alertThrottle).where(eq(alertThrottle.tokenId, id)).run();
   db.delete(tokenFiles).where(eq(tokenFiles.tokenId, id)).run();
-  // A cloud decoy's secrets go with its token.
+  // A cloud decoy's secrets go with its token, and so does the key in the
+  // stored file of every (final) cloud breadcrumb that carried it.
   deleteCloudDecoy(db, id);
+  clearCloudBreadcrumbFiles(db, id);
   db.delete(tokens).where(eq(tokens.id, id)).run();
   forgetDecoyHash(id);
 }

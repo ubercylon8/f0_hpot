@@ -577,6 +577,21 @@ export function cloudTokensPlanted(db: DbOrTx, cloudTokenIds: readonly string[])
     .map((r) => r.tokenId);
 }
 
+/**
+ * A cloud token's hard delete: the rendered file (`content`, which holds its
+ * key) of every cloud breadcrumb whose target is `cloudTokenId` is cleared,
+ * so the key goes with the token. Run in the delete's transaction; the
+ * delete is refused while one of them is not final (cloudTokensPlanted), so
+ * none is delivered again. Returns how many rows were cleared.
+ */
+export function clearCloudBreadcrumbFiles(db: DbOrTx, cloudTokenId: string): number {
+  return db
+    .update(breadcrumbs)
+    .set({ content: null })
+    .where(and(eq(breadcrumbs.targetTokenId, cloudTokenId), CLOUD_KINDS_SQL, isNotNull(breadcrumbs.content)))
+    .run().changes;
+}
+
 /** Whether a breadcrumb that is not final holds this user name (folded) on `targetTokenId`. */
 export function usernameTaken(db: DbOrTx, targetTokenId: string, username: string): boolean {
   const found = findBreadcrumbByTargetUser(db, targetTokenId, username);

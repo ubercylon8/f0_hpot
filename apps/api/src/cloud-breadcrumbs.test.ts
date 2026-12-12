@@ -882,3 +882,44 @@ describe("one key, one place: a breadcrumb and a sensor's decoy file never carry
     );
   });
 });
+
+describe("a cloud token's hard delete takes its key out of every breadcrumb's stored file", () => {
+  for (const sealed of [true, false]) {
+    it(`the rendered file is cleared in the same transaction (${sealed ? "with" : "without"} a master key)`, async () => {
+      if (!sealed) delete process.env.F0_MASTER_KEY;
+      const s = await setup();
+      const cloud = await armedToken(s, "aws");
+      const row = await planted(s, cloudPlant(cloud.id));
+      const keep = await armedToken(s, "aws");
+      const other = await planted(s, cloudPlant(keep.id));
+      const raw = () => clientOf(s.db).prepare("SELECT * FROM breadcrumbs WHERE id = ?").get(row.id) as Record<string, unknown>;
+      await heartbeat(s, s.a);
+      await heartbeat(s, s.a, { sensors: [{ id: row.id, kind: "planted_credential", state: "running", panics: 0 }] });
+      await retire(s, row.id);
+      const [removal] = (await heartbeat(s, s.a)).removals;
+      await heartbeat(s, s.a, { removal_results: [{ id: removal!.id, outcome: "removed" }] });
+      expect(String(raw()["content"]).startsWith(SEALED_PREFIX)).toBe(sealed);
+      if (!sealed) expect(String(raw()["content"])).toContain(cloud.secret);
+      const del = await inject(s, { method: "DELETE", url: `/api/v1/tokens/${cloud.id}?hard=true`, headers: s.admin });
+      expect(del.statusCode, del.body).toBe(200);
+      const after = raw();
+      expect(after["content"]).toBeNull();
+      expect(after["state"]).toBe("retired");
+      expect(JSON.stringify(after)).not.toContain(cloud.secret);
+      expect(JSON.stringify(after)).not.toContain(cloud.keyId);
+      // The reveal says so, and another token's breadcrumb keeps its file.
+      const gone = await reveal(s, row.id, bearer(makeKey(s.db, "analyst").key));
+      expect(gone.json()).toEqual({ error: "not_found", message: CLOUD_REVEAL_GONE });
+      expect(rawContent(s.db, other.id).content).not.toBeNull();
+      // The bulk delete clears it too.
+      const third = await armedToken(s, "aws");
+      const r3 = await planted(s, cloudPlant(third.id));
+      await retire(s, r3.id);
+      const [rm3] = (await heartbeat(s, s.a)).removals;
+      await heartbeat(s, s.a, { removal_results: [{ id: rm3!.id, outcome: "removed" }] });
+      const bulk = await inject(s, { method: "POST", url: "/api/v1/tokens/bulk", headers: s.admin, payload: { action: "delete", ids: [third.id] } });
+      expect(bulk.statusCode, bulk.body).toBe(200);
+      expect(rawContent(s.db, r3.id).content).toBeNull();
+    });
+  }
+});
