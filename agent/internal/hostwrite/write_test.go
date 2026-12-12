@@ -1155,3 +1155,41 @@ func TestAFileInTheMiddleOfThePathIsRefusedTyped(t *testing.T) {
 	}
 	untouched(t, file, "x", before)
 }
+
+// Status answers while a write is stuck in the file system: the heartbeat
+// that reports it must not hang with the write.
+func TestStatusDoesNotWaitForAStuckWrite(t *testing.T) {
+	f := setup(t)
+	mustCreate(t, f.w, f.path("a"), "x", Created)
+	stuck, release := make(chan struct{}), make(chan struct{})
+	replace(t, &hook, func(point, _, _ string) {
+		if point == pointBeforeCreate {
+			close(stuck)
+			<-release
+		}
+	})
+	done := make(chan error, 1)
+	go func() {
+		_, err := f.w.Create(f.path("b"), []byte("y"), "deployment:t1")
+		done <- err
+	}()
+	<-stuck
+	got := make(chan Status, 1)
+	go func() { got <- f.w.Status() }()
+	select {
+	case st := <-got:
+		if st.State != "ok" || st.Entries < 1 {
+			t.Errorf("status %+v", st)
+		}
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("Status waited for the write")
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if st := f.w.Status(); st.Entries != 2 {
+		t.Fatalf("after the write: %+v", st)
+	}
+}

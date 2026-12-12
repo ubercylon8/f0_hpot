@@ -34,6 +34,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -174,12 +175,27 @@ type Writer struct {
 	ownDirs   []string // the key directory and the state directory
 	state     string   // "ok", "unreadable" or "unavailable"
 	err       string
+	// status is what Status answers: set under mu after every change, and
+	// read without mu, so a heartbeat never waits on a write stuck in the
+	// file system.
+	status atomic.Pointer[Status]
+}
+
+// publish sets the status from the writer's state. Called with mu held.
+func (w *Writer) publish() {
+	st := Status{State: w.state, Entries: len(w.entries), Error: w.err}
+	if st.State == "ok" && len(w.entries) >= MaxEntries {
+		st.State = "full"
+	}
+	w.status.Store(&st)
 }
 
 // Unavailable is a writer that refuses every write and removal: the agent
 // has no state directory to keep a manifest in.
 func Unavailable(reason string) *Writer {
-	return &Writer{platform: PlatformOf(runtime.GOOS), state: "unavailable", err: bound(reason)}
+	w := &Writer{platform: PlatformOf(runtime.GOOS), state: "unavailable", err: bound(reason)}
+	w.publish()
+	return w
 }
 
 // Open reads the manifest from store and returns a writer, never nil. An
@@ -192,6 +208,7 @@ func Open(store Store) *Writer {
 		return Unavailable("no key store")
 	}
 	w := &Writer{store: store, platform: PlatformOf(runtime.GOOS), state: "ok"}
+	defer w.publish()
 	if home, err := userHomeDir(); err == nil && filepath.IsAbs(home) {
 		if r, err := filepath.EvalSymlinks(home); err == nil {
 			home = r
@@ -229,14 +246,13 @@ func Open(store Store) *Writer {
 }
 
 // Status is the writer's state: "full" while MaxEntries files are recorded.
+// It does not wait for a write or a removal in progress: it answers the
+// state as it was after the last one.
 func (w *Writer) Status() Status {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	st := Status{State: w.state, Entries: len(w.entries), Error: w.err}
-	if st.State == "ok" && len(w.entries) >= MaxEntries {
-		st.State = "full"
+	if st := w.status.Load(); st != nil {
+		return *st
 	}
-	return st
+	return Status{State: "unavailable", Error: "the writer was not opened"}
 }
 
 // Owns says whether the file at path is one the agent created and has
@@ -268,6 +284,7 @@ func (w *Writer) Owns(path string) bool {
 func (w *Writer) Create(path string, data []byte, origin string) (Outcome, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	defer w.publish()
 	if r := w.refuseState(); r != nil {
 		return "", r
 	}
@@ -429,6 +446,7 @@ func (w *Writer) usePresent(root *os.Root, t target, i int, fi os.FileInfo, data
 func (w *Writer) Remove(path string) (RemoveOutcome, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	defer w.publish()
 	if r := w.refuseState(); r != nil {
 		return "", r
 	}
