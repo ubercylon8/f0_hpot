@@ -579,10 +579,12 @@ each file is one of:
 
 - `text` is the file's content, at most 8 192 bytes of UTF-8.
 - `token_id` names a token whose file is served: the file that token
-  plants, which for `aws_keys` and `azure_config` is the credentials file,
-  not the readme, and for the other file-bearing types their one file. It
-  must be an active token with a file of at most 256 KiB, or the save is
-  refused with `400` naming the sensor, the file and the token.
+  plants, which for `aws_keys` and `azure_config` is the armed key's
+  credentials file, not the readme, and for the other file-bearing types
+  their one file. It must be an active token with a file of at most
+  256 KiB, or the save is refused with `400` naming the sensor, the file
+  and the token. A cloud token that is not armed yet is accepted, and
+  left out until it is.
 - A file's size is its content's length; nothing else sets one.
 
 **Limits.** At most 16 files per sensor. A token's file is at most
@@ -624,7 +626,12 @@ until the agent is upgraded. Such an agent serves no decoy file at all
 files). A file whose
 token was deleted, is no longer active, has no file, is too large or is
 over the agent's 4 MiB is left out, and the Agents page shows it as "not
-sent to the agent" with the reason. The agent drops an entry that breaks a
+sent to the agent" with the reason; so is a cloud token's file until the
+token is armed (`not_armed`), and when its stored key does not open
+(`no_file`, with one warning in the API log per token). A cloud token's
+file is its credentials file as the download gives it: the default
+profile, with the `region` line, lines ending in LF. Re-arming the token
+changes the bytes, and the agent is sent the new ones. The agent drops an entry that breaks a
 rule, logs why, and serves the rest.
 
 **Which token a read reports.** A file's token is not given to the agent:
@@ -632,8 +639,9 @@ a read of the file is reported on the sensor's own token as `file_read`,
 from the share and from the shell alike, with `artifact_of` naming the
 file's token. The file's own token fires when the file is opened as it
 was made to be (a document that fetches its remote image, credentials
-that are used), which needs the machine that opens it to reach the gateway
-or the cloud wiring.
+that are used), which needs the machine that opens it to reach the
+gateway; a cloud token's key is reported only when it is used, by its
+cloud ([`docs/TOKEN-TYPES.md`](TOKEN-TYPES.md#cloud-decoys)).
 
 ## Keys in the state directory
 
@@ -794,7 +802,11 @@ sensor's error, or the breadcrumb's state error:
 
 **Deployments.** A deployment writes the token's file into the directory
 you give, which the console's form leaves empty and checks against the
-rule as you type. It is created only where nothing is: a deployment over
+rule as you type. A cloud token (`aws_keys`, `azure_config`) is never
+deployed (`409 cloud_token_not_deployable`): a deployment's file is stored
+in clear, so its key is planted by an `aws_profile` or `azure_profile`
+breadcrumb, which keeps it sealed; a cloud token deployment queued before
+the upgrade is still delivered as it was stored. It is created only where nothing is: a deployment over
 an existing file with other bytes fails with `exists_not_ours` and the
 file is left as it is. A deployment queued before an agent's rules
 applied is checked again when it is delivered, and fails with
@@ -826,6 +838,20 @@ refused (`agent_too_old`), and one whose writer is not `ok` too
 it is reported and leaves the breadcrumb `refused` with the reason.
 Retiring it removes the file only if it is unchanged; see
 [`docs/USER-GUIDE.md`](USER-GUIDE.md#breadcrumbs) for the console side.
+
+An `aws_profile` or `azure_profile` breadcrumb arrives the same way, its
+`content` an armed cloud token's credentials file under a profile of its
+own (never `default`), and points at no honeypot: a use of its key is
+reported by the cloud, on the cloud token, and linked to the breadcrumb
+([`docs/TOKEN-TYPES.md`](TOKEN-TYPES.md#cloud-decoys)). The agent writes
+and watches it like any other. A file named `config` directly in a `.aws`
+directory is refused `denied`, for a breadcrumb as for any file the
+console writes. When the agent refuses a cloud breadcrumb before writing
+anything (a file already at the path, a refused path, a full or
+unreadable manifest), the breadcrumb releases its cloud token once it
+reaches a final state (retired, orphaned or abandoned), for a plant on any
+agent; one whose file was written, or was sent and never answered, keeps
+it for good.
 
 ## Events the honeypots report
 
