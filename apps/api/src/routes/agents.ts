@@ -423,6 +423,8 @@ export function registerAgentRoutes(
         if (!open) return { kind: "refused", agentId: first.id };
         // The platform and version are the re-enrolling agent's: a host
         // reinstalled with another system gets that system's host path rules.
+        // The host-write record is the previous agent's: forgotten, so
+        // nothing is written for the new one until its heartbeat reports one.
         const replaced = tx
           .update(agents)
           .set({
@@ -432,6 +434,7 @@ export function registerAgentRoutes(
             status: "online",
             lastSeenAt: atIso,
             reenrollUntil: null,
+            hostWrites: null,
           })
           .where(and(eq(agents.id, open.id), gt(agents.reenrollUntil, atIso)))
           .run();

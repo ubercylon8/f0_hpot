@@ -1102,3 +1102,27 @@ describe("the console's review", () => {
     expect(res.json()).toMatchObject({ error: "path_refused", reason: "denied" });
   });
 });
+
+describe("the whole-branch review", () => {
+  it("a re-enrolment forgets the host-write record: a plant waits for the new agent's first report", async () => {
+    const s = await setup();
+    const opened = await s.app.inject({ method: "POST", url: `/api/v1/agents/${s.a.agentId}/reenroll`, headers: s.admin });
+    expect(opened.statusCode, opened.body).toBe(200);
+    const again = await s.app.inject({
+      method: "POST",
+      url: "/api/v1/agent/enroll",
+      payload: { enrollment_token: process.env.F0_ENROLLMENT_TOKEN, hostname: "ws01", platform: "linux/amd64" },
+    });
+    expect(again.statusCode, again.body).toBe(200);
+    const listedAgent = (await s.app.inject({ method: "GET", url: "/api/v1/agents", headers: s.admin }))
+      .json<{ id: string; hostWrites: unknown }[]>()
+      .find((x) => x.id === s.a.agentId);
+    expect(listedAgent?.hostWrites).toBeNull();
+    const refused = await plant(s, sshPlant(s));
+    expect(refused.statusCode).toBe(409);
+    expect(refused.json()).toMatchObject({ error: "agent_too_old" });
+    const agentKey = again.json<{ agent_key: string }>().agent_key;
+    await heartbeat(s.app, { ...s.a, agentKey });
+    expect((await plant(s, sshPlant(s))).statusCode).toBe(201);
+  });
+});
