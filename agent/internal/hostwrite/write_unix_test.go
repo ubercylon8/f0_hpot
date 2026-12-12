@@ -407,3 +407,49 @@ func TestGoneRefusesTypedWhereItCannotLook(t *testing.T) {
 		}
 	}
 }
+
+// The parent is checked again once resolved, against the agent's own and
+// the run-time denied directories too, not only the rule: a parent made a
+// link into one of them after the first checks (here, while the second
+// check runs) is refused, and nothing is written there.
+func TestAParentSwappedIntoAnAgentOnlyDirectoryAfterTheChecksIsRefused(t *testing.T) {
+	for _, into := range []string{"state", "exe"} {
+		t.Run(into, func(t *testing.T) {
+			f := setup(t)
+			exe := filepath.Join(f.tmp, "exe")
+			if err := os.Mkdir(exe, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			target := f.state
+			if into == "exe" {
+				target = exe
+			}
+			drop := f.path("drop")
+			if err := os.Mkdir(drop, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			calls, swapped := 0, false
+			replace(t, &extraDenied, func() []string {
+				calls++
+				if calls == 2 && !swapped {
+					swapped = true
+					if err := os.Rename(drop, drop+".old"); err != nil {
+						t.Error(err)
+					}
+					if err := os.Symlink(target, drop); err != nil {
+						t.Error(err)
+					}
+				}
+				return []string{exe}
+			})
+			_, err := f.w.Create(filepath.Join(drop, "x"), []byte("x"), "deployment:t1")
+			if !swapped {
+				t.Fatalf("the parent was not swapped (%d checks)", calls)
+			}
+			refusal(t, err, "denied")
+			if _, err := os.Lstat(filepath.Join(target, "x")); !os.IsNotExist(err) {
+				t.Fatalf("written into %s: %v", into, err)
+			}
+		})
+	}
+}
