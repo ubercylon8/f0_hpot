@@ -297,7 +297,8 @@ command that connects somewhere (`wget`, `curl`, `nc`, `ssh`, `scp`, a
 redirection to `/dev/tcp` or `/dev/udp`) carries `targets`: the
 addresses as expanded, each cut to 256 bytes, and `target_hosts`: the
 host and port each names (`host:port`, at most 256 bytes), so a host past
-the cut of its target is still reported. A command acts on at most 8
+the cut of its target is still reported (a host name of the full 253
+bytes with a port loses its last bytes to that 256). A command acts on at most 8
 targets: a ninth is not fetched or connected to, and the command goes on
 as if it had failed. A decoy file a command reads (`cat`, `head`, `grep`
 and the other commands that read a file, or a redirection `< file`) is
