@@ -13,7 +13,7 @@ import { enqueueAlert } from "./alerts/outbox.js";
 import type { AlertPayload, AlertSender } from "./alerts/types.js";
 import { generateCodeSignCert, runTool, signMachO, signReleaseBinaries, signWindowsExe, storeUploadedCodeSignCert } from "./codesign.js";
 import { createDb, migrate, type Db } from "./db/index.js";
-import { alertChannels, alertDeliveries, auditLog, breadcrumbs, codeSigningCerts, pipelineState, releaseKeys } from "./db/schema.js";
+import { alertChannels, alertDeliveries, auditLog, codeSigningCerts, pipelineState, releaseKeys } from "./db/schema.js";
 import { canonicalManifestBytes, signManifestWithStoredKey } from "./release-signing.js";
 import {
   SCRUB_PENDING_KEY,
@@ -1139,7 +1139,11 @@ describe("breadcrumb passwords", () => {
     domain: null,
     seed: randomBytes(16).toString("hex"),
   });
-  const stored = (db: Db, id: string) => db.select().from(breadcrumbs).where(eq(breadcrumbs.id, id)).get()!.password;
+  // The store does not export its table: the stored value is read through SQL.
+  const stored = (db: Db, id: string) =>
+    ((db as unknown as { $client: Database.Database }).$client.prepare("SELECT password FROM breadcrumbs WHERE id = ?").get(id) as {
+      password: string;
+    }).password;
 
   it("are sealed at rest: stored sealed under a master key, and sealed by the first start with one", async () => {
     expect(SEALED_COLUMNS.map((c) => c.name)).toContain("breadcrumbs.password");

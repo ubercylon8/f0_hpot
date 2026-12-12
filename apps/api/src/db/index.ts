@@ -401,13 +401,14 @@ export function migrate(db: Db): void {
   addColumnIfMissing(client, "agents", "host_writes", "host_writes TEXT");
   // The note of a done deployment (`already_present: …`); null otherwise.
   addColumnIfMissing(client, "agent_deployments", "note", "note TEXT");
-  // Breadcrumbs (breadcrumbs/, schema.ts). No foreign key: a removed agent
-  // or token leaves its breadcrumbs, which still attribute. The password is
-  // sealed (SEALED_COLUMNS); the unique index on its HMAC keeps two rows
-  // under one key from sharing a password and is what ingest looks up; the
-  // unique index on (target_token_id, username_folded) keeps one user name
-  // per target, with the fold checked against the user name (SQLite's
-  // lower() folds ASCII only, as the fold does).
+  // Breadcrumbs (defined, read and written only in breadcrumbs/store.ts).
+  // No foreign key: a removed agent or token leaves its breadcrumbs, which
+  // still attribute. The password is sealed
+  // (SEALED_COLUMNS); the unique index on its HMAC keeps two rows under one
+  // key from sharing a password and is what ingest looks up; the unique
+  // index on (target_token_id, username_folded) keeps one user name per
+  // target. User names are 3 to 32 of a-z 0-9 . _ - (so no case or
+  // non-ASCII variant of one can exist), and the fold equals the name.
   client.exec(`
     CREATE TABLE IF NOT EXISTS breadcrumbs (
       id TEXT PRIMARY KEY,
@@ -429,13 +430,15 @@ export function migrate(db: Db): void {
       password TEXT NOT NULL,
       password_hmac TEXT NOT NULL,
       hmac_key_id TEXT NOT NULL,
+      password_unusable TEXT,
       seed TEXT NOT NULL,
       state TEXT NOT NULL DEFAULT 'pending',
       state_error TEXT,
       state_at TEXT,
       created_at TEXT NOT NULL,
       retired_at TEXT,
-      CONSTRAINT breadcrumbs_username_folded CHECK (username_folded = lower(username)),
+      CONSTRAINT breadcrumbs_username
+        CHECK (length(username) BETWEEN 3 AND 32 AND username NOT GLOB '*[^a-z0-9._-]*' AND username_folded = username),
       CONSTRAINT breadcrumbs_password_hmac_hex
         CHECK (length(password_hmac) = 64 AND password_hmac NOT GLOB '*[^0-9a-f]*')
     );
@@ -444,6 +447,9 @@ export function migrate(db: Db): void {
     CREATE INDEX IF NOT EXISTS breadcrumbs_agent_idx ON breadcrumbs (agent_id);
     CREATE INDEX IF NOT EXISTS breadcrumbs_username_idx ON breadcrumbs (username_folded);
   `);
+  // A table made by an earlier build of this branch lacks it (and has the
+  // older user-name check; insertBreadcrumb applies the current rule).
+  addColumnIfMissing(client, "breadcrumbs", "password_unusable", "password_unusable TEXT");
 }
 
 /**

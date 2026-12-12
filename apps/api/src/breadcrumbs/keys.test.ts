@@ -5,31 +5,37 @@
 import { hkdfSync, randomBytes } from "node:crypto";
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { inspect } from "node:util";
-import { eq, sql } from "drizzle-orm";
+import Database from "better-sqlite3";
+import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { StartupError } from "../auth.js";
 import { createDb, migrate, type Db } from "../db/index.js";
-import { auditLog, breadcrumbs, pipelineState } from "../db/schema.js";
+import { auditLog, pipelineState } from "../db/schema.js";
 import { SEALED_COLUMNS, sealAllPlaintext, SCRUB_PENDING_KEY, scrubPending } from "../sealed-columns.js";
 import { aadFor, initSealing, SealError, SEALED_PREFIX, type Sealer } from "../sealing.js";
 import { buildServer } from "../server.js";
+import { BREADCRUMB_KEY_STATE, loadBreadcrumbKey, passwordHmac, type BreadcrumbKey } from "./keys.js";
 import {
-  BREADCRUMB_KEY_STATE,
-  loadBreadcrumbKey,
-  passwordHmac,
+  breadcrumbPassword,
+  findBreadcrumbByPassword,
+  insertBreadcrumb,
   REKEY_BATCH_ROWS,
+  REKEY_PROGRESS_STATE,
   rekeyBreadcrumbs,
-  type BreadcrumbKey,
-} from "./keys.js";
-import { breadcrumbPassword, findBreadcrumbByPassword, insertBreadcrumb, type NewBreadcrumb } from "./store.js";
+  VERIFY_CURSOR_STATE,
+  VERIFY_ROWS_PER_START,
+  type NewBreadcrumb,
+} from "./store.js";
 
 // Keys and passwords are made at run time: the repository is scanned for
 // secret-looking literals.
 const masterKey = () => randomBytes(32).toString("base64");
 const testPassword = () => `Pw-${randomBytes(12).toString("hex")}`;
 const silent = { warn: () => {} };
+const quiet = { warn: () => {} };
 
 const START_VARS = ["F0_MASTER_KEY", "F0_MASTER_KEY_FILE", "F0_MASTER_KEY_OLD", "F0_ADMIN_TOKEN", "F0_INTERNAL_SECRET"] as const;
 
@@ -45,9 +51,11 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
+const clientOf = (db: Db) => (db as unknown as { $client: Database.Database }).$client;
+
 function close(db: Db): void {
   open.delete(db);
-  (db as unknown as { $client: { close(): void } }).$client.close();
+  clientOf(db).close();
 }
 
 /** The database file `name` in the test's directory, migrated. */
@@ -101,11 +109,44 @@ function plant(db: Db, sealer: Sealer, key: BreadcrumbKey): { id: string; passwo
   return { id: row.id, password };
 }
 
-const rowOf = (db: Db, id: string) => db.select().from(breadcrumbs).where(eq(breadcrumbs.id, id)).get()!;
-const stateRow = (db: Db) => db.select().from(pipelineState).where(eq(pipelineState.key, BREADCRUMB_KEY_STATE)).get();
+/** A stored row as it is, secret columns included: tests only, through SQL (the store does not export its table). */
+interface RawRow {
+  id: string;
+  password: string;
+  password_hmac: string;
+  hmac_key_id: string;
+  password_unusable: string | null;
+  [column: string]: unknown;
+}
+const rowOf = (db: Db, id: string) => clientOf(db).prepare("SELECT * FROM breadcrumbs WHERE id = ?").get(id) as RawRow;
+const allRows = (db: Db) => clientOf(db).prepare("SELECT * FROM breadcrumbs ORDER BY id").all() as RawRow[];
+function setRow(db: Db, id: string, sets: Record<string, string | null>): void {
+  const assignments = Object.keys(sets).map((c) => `${c} = @${c}`).join(", ");
+  clientOf(db).prepare(`UPDATE breadcrumbs SET ${assignments} WHERE id = @id`).run({ ...sets, id });
+}
+const countUnder = (db: Db, keyId: string) =>
+  (clientOf(db).prepare("SELECT count(*) AS n FROM breadcrumbs WHERE hmac_key_id = ?").get(keyId) as { n: number }).n;
+
+const stateRow = (db: Db, key = BREADCRUMB_KEY_STATE) =>
+  db.select().from(pipelineState).where(eq(pipelineState.key, key)).get();
 const rekeyAudit = (db: Db) =>
   db.select().from(auditLog).where(eq(auditLog.action, "system.breadcrumb_keys_rekeyed")).all();
 const clearScrubPending = (db: Db) => db.delete(pipelineState).where(eq(pipelineState.key, SCRUB_PENDING_KEY)).run();
+
+/** A sealer that counts opens, and throws a plain Error at open number `failAt`. */
+function counting(sealer: Sealer, failAt = 0): Sealer & { opened: number } {
+  const out = {
+    mode: sealer.mode,
+    seal: sealer.seal,
+    opened: 0,
+    open(v: string, aad: string) {
+      out.opened += 1;
+      if (out.opened === failAt) throw new Error("interrupted");
+      return sealer.open(v, aad);
+    },
+  };
+  return out;
+}
 
 describe("the breadcrumb HMAC key", () => {
   it("plaintext mode makes one random key and keeps it", () => {
@@ -192,29 +233,37 @@ describe("rekeying at start", () => {
     const first = boot(db, { F0_MASTER_KEY: A });
     const { id, password } = plant(db, first.sealer, first.key);
     expect(rowOf(db, id).password.startsWith(SEALED_PREFIX)).toBe(true);
-    expect(rowOf(db, id).hmacKeyId).toBe(first.key.id);
+    expect(rowOf(db, id).hmac_key_id).toBe(first.key.id);
 
     db = reopen(db);
     const second = boot(db, { F0_MASTER_KEY: B, F0_MASTER_KEY_OLD: A });
     expect(second.key.id).not.toBe(first.key.id);
     // Until the rekey, the password does not match under the new key.
-    expect(findBreadcrumbByPassword(db, second.key, password)).toBeNull();
+    expect(findBreadcrumbByPassword(db, second.key, password, quiet)).toBeNull();
 
-    expect(rekeyBreadcrumbs(db, second.sealer, second.key, new Date(), silent)).toEqual({ rekeyed: 1, unreadable: [] });
+    expect(rekeyBreadcrumbs(db, second.sealer, second.key, new Date(), silent)).toEqual({
+      rekeyed: 1,
+      unreadable: [],
+      verified: 1,
+    });
     const row = rowOf(db, id);
-    expect(row.passwordHmac).toBe(passwordHmac(second.key, password));
-    expect(row.hmacKeyId).toBe(second.key.id);
-    expect(findBreadcrumbByPassword(db, second.key, password)?.id).toBe(id);
+    expect(row.password_hmac).toBe(passwordHmac(second.key, password));
+    expect(row.hmac_key_id).toBe(second.key.id);
+    expect(findBreadcrumbByPassword(db, second.key, password, quiet)?.id).toBe(id);
     const audit = rekeyAudit(db);
     expect(audit).toHaveLength(1);
     expect(audit[0]?.outcome).toBe("ok");
-    expect(audit[0]?.detail).toEqual({ rekeyed: 1, unreadable: 0 });
+    expect(audit[0]?.detail).toEqual({ rekeyed: 1, unreadable: 0, verified: 1 });
 
     // The rotation is finished: a start with B alone changes nothing.
     db = reopen(db);
     const third = boot(db, { F0_MASTER_KEY: B });
-    expect(rekeyBreadcrumbs(db, third.sealer, third.key, new Date(), silent)).toEqual({ rekeyed: 0, unreadable: [] });
-    expect(findBreadcrumbByPassword(db, third.key, password)?.id).toBe(id);
+    expect(rekeyBreadcrumbs(db, third.sealer, third.key, new Date(), silent)).toEqual({
+      rekeyed: 0,
+      unreadable: [],
+      verified: 1,
+    });
+    expect(findBreadcrumbByPassword(db, third.key, password, quiet)?.id).toBe(id);
     expect(rekeyAudit(db)).toHaveLength(1);
   });
 
@@ -233,36 +282,56 @@ describe("rekeying at start", () => {
     // The first data key and the sealing pass both owe a scrub; clear it to see the rekey set it.
     clearScrubPending(db);
 
-    expect(rekeyBreadcrumbs(db, keyed.sealer, keyed.key, new Date(), silent)).toEqual({ rekeyed: 1, unreadable: [] });
+    expect(rekeyBreadcrumbs(db, keyed.sealer, keyed.key, new Date(), silent)).toMatchObject({ rekeyed: 1, unreadable: [] });
     expect(stateRow(db)).toBeUndefined();
     expect(scrubPending(db)).toBe(true);
-    expect(rowOf(db, id).hmacKeyId).toBe(keyed.key.id);
-    expect(findBreadcrumbByPassword(db, keyed.key, password)?.id).toBe(id);
-    expect(rekeyAudit(db).map((r) => r.detail)).toEqual([{ rekeyed: 1, unreadable: 0 }]);
+    expect(rowOf(db, id).hmac_key_id).toBe(keyed.key.id);
+    expect(findBreadcrumbByPassword(db, keyed.key, password, quiet)?.id).toBe(id);
+    expect(rekeyAudit(db).map((r) => r.detail)).toEqual([{ rekeyed: 1, unreadable: 0, verified: 1 }]);
   });
 
-  it("a row that does not open keeps its key id and is named, not shown", () => {
+  it("drops the random key once a master key is set, even when a row is left behind", () => {
+    let db = openDb();
+    const plain = boot(db, {});
+    const good = plant(db, plain.sealer, plain.key);
+    const bad = plant(db, plain.sealer, plain.key);
+    // A damaged value: it looks sealed, and no data key opens it.
+    setRow(db, bad.id, { password: `${SEALED_PREFIX}dk_missing:AAAAAAAAAAAAAAAA:AAAAAAAAAAAAAAAAAAAAAA` });
+
+    db = reopen(db);
+    const keyed = boot(db, { F0_MASTER_KEY: masterKey() });
+    clearScrubPending(db);
+    const result = rekeyBreadcrumbs(db, keyed.sealer, keyed.key, new Date(), silent);
+    expect(result).toMatchObject({ rekeyed: 1, unreadable: [bad.id] });
+    expect(stateRow(db)).toBeUndefined();
+    expect(scrubPending(db)).toBe(true);
+    expect(findBreadcrumbByPassword(db, keyed.key, good.password, quiet)?.id).toBe(good.id);
+    expect(findBreadcrumbByPassword(db, keyed.key, bad.password, quiet)).toBeNull();
+    expect(rowOf(db, bad.id).hmac_key_id).toBe(plain.key.id);
+  });
+
+  it("a row that does not open keeps its key id, is marked, and is named, not shown", () => {
     const A = masterKey();
     let db = openDb();
     const first = boot(db, { F0_MASTER_KEY: A });
     const good = plant(db, first.sealer, first.key);
     const bad = plant(db, first.sealer, first.key);
     // The good row's sealed password, copied to the bad row: it does not open under the bad row's id.
-    db.update(breadcrumbs).set({ password: rowOf(db, good.id).password }).where(eq(breadcrumbs.id, bad.id)).run();
+    setRow(db, bad.id, { password: rowOf(db, good.id).password });
     const before = rowOf(db, bad.id);
 
     db = reopen(db);
     const second = boot(db, { F0_MASTER_KEY: masterKey(), F0_MASTER_KEY_OLD: A });
     const warnings: string[] = [];
     const result = rekeyBreadcrumbs(db, second.sealer, second.key, new Date(), { warn: (m) => warnings.push(m) });
-    expect(result).toEqual({ rekeyed: 1, unreadable: [bad.id] });
+    expect(result).toEqual({ rekeyed: 1, unreadable: [bad.id], verified: 1 });
     expect(warnings).toHaveLength(1);
-    expect(warnings[0]).toContain(bad.id);
+    expect(warnings[0]).toContain(`${bad.id} (does_not_open)`);
     for (const value of [
       bad.password,
       good.password,
       before.password,
-      before.passwordHmac,
+      before.password_hmac,
       passwordHmac(second.key, bad.password),
       second.key.key.toString("hex"),
       second.key.key.toString("base64"),
@@ -270,58 +339,152 @@ describe("rekeying at start", () => {
     ]) {
       expect(warnings[0]).not.toContain(value);
     }
-    // Kept as it was, under its old key: it never matches by password.
-    expect(rowOf(db, bad.id)).toEqual(before);
-    expect(findBreadcrumbByPassword(db, second.key, bad.password)).toBeNull();
-    expect(findBreadcrumbByPassword(db, second.key, good.password)?.id).toBe(good.id);
+    // Kept as it was, under its old key, and marked: it never matches by password.
+    expect(rowOf(db, bad.id)).toEqual({ ...before, password_unusable: "does_not_open" });
+    expect(findBreadcrumbByPassword(db, second.key, bad.password, quiet)).toBeNull();
+    expect(findBreadcrumbByPassword(db, second.key, good.password, quiet)?.id).toBe(good.id);
     expect(() => breadcrumbPassword(db, second.sealer, bad.id)).toThrow(SealError);
-    expect(rekeyAudit(db).map((r) => [r.outcome, r.detail])).toEqual([["error", { rekeyed: 1, unreadable: 1 }]]);
+    const audit = rekeyAudit(db);
+    expect(audit.map((r) => [r.outcome, r.detail])).toEqual([
+      ["error", { rekeyed: 1, unreadable: 1, verified: 1, rows: [bad.id] }],
+    ]);
+    expect(JSON.stringify(audit)).not.toContain(bad.password);
 
-    // The next start names it again and changes nothing.
+    // The next start names it again (warning and audit row) and changes nothing.
     const again: string[] = [];
     expect(rekeyBreadcrumbs(db, second.sealer, second.key, new Date(), { warn: (m) => again.push(m) })).toEqual({
       rekeyed: 0,
       unreadable: [bad.id],
+      verified: 1,
     });
     expect(again).toHaveLength(1);
-    expect(rowOf(db, bad.id)).toEqual(before);
+    expect(rowOf(db, bad.id)).toEqual({ ...before, password_unusable: "does_not_open" });
+    expect(rekeyAudit(db).map((r) => r.detail)).toEqual([
+      { rekeyed: 1, unreadable: 1, verified: 1, rows: [bad.id] },
+      { rekeyed: 0, unreadable: 1, verified: 1, rows: [bad.id] },
+    ]);
   });
 
-  it("a row whose password another breadcrumb already has under the new key is kept and named", () => {
+  it("a row whose password another breadcrumb already has under the new key is kept and marked", () => {
     const db = openDb();
     const { sealer, key } = boot(db, { F0_MASTER_KEY: masterKey() });
     const a = plant(db, sealer, key);
     const b = plant(db, sealer, key);
     // Only a damaged or hand-edited database gets here: b holds a's password, under another key id.
-    db.update(breadcrumbs)
-      .set({ password: sealer.seal(a.password, aadFor("breadcrumbs", "password", b.id)), hmacKeyId: "m:0000000000000000" })
-      .where(eq(breadcrumbs.id, b.id))
-      .run();
+    setRow(db, b.id, {
+      password: sealer.seal(a.password, aadFor("breadcrumbs", "password", b.id)),
+      hmac_key_id: "m:0000000000000000",
+    });
     const warnings: string[] = [];
-    expect(rekeyBreadcrumbs(db, sealer, key, new Date(), { warn: (m) => warnings.push(m) })).toEqual({
+    expect(rekeyBreadcrumbs(db, sealer, key, new Date(), { warn: (m) => warnings.push(m) })).toMatchObject({
       rekeyed: 0,
       unreadable: [b.id],
     });
-    expect(rowOf(db, b.id).hmacKeyId).toBe("m:0000000000000000");
-    expect(findBreadcrumbByPassword(db, key, a.password)?.id).toBe(a.id);
-    expect(warnings.join("\n")).toContain(b.id);
+    expect(rowOf(db, b.id)).toMatchObject({ hmac_key_id: "m:0000000000000000", password_unusable: "shared_password" });
+    expect(findBreadcrumbByPassword(db, key, a.password, quiet)?.id).toBe(a.id);
+    expect(warnings.join("\n")).toContain(`${b.id} (shared_password)`);
     expect(warnings.join("\n")).not.toContain(a.password);
   });
 
-  it("leaves rows under the current key alone", () => {
+  it("leaves rows under the current key alone, after checking them", () => {
     const db = openDb();
     const { sealer, key } = boot(db, { F0_MASTER_KEY: masterKey() });
     const { id } = plant(db, sealer, key);
     const before = rowOf(db, id);
-    let opened = 0;
-    const counting: Sealer = { mode: sealer.mode, seal: sealer.seal, open: (v, aad) => ((opened += 1), sealer.open(v, aad)) };
-    expect(rekeyBreadcrumbs(db, counting, key, new Date(), silent)).toEqual({ rekeyed: 0, unreadable: [] });
-    expect(opened).toBe(0);
+    const c = counting(sealer);
+    expect(rekeyBreadcrumbs(db, c, key, new Date(), silent)).toEqual({ rekeyed: 0, unreadable: [], verified: 1 });
+    expect(c.opened).toBe(1);
     expect(rowOf(db, id)).toEqual(before);
     expect(rekeyAudit(db)).toEqual([]);
   });
+});
 
-  it("10,000 rows: bounded batches, resumable after an interruption, and quick", () => {
+describe("checking rows under the current key", () => {
+  it("a sealed password that no longer opens under an unchanged key is found, marked and never matches", () => {
+    const db = openDb();
+    const { sealer, key } = boot(db, { F0_MASTER_KEY: masterKey() });
+    const a = plant(db, sealer, key);
+    const b = plant(db, sealer, key);
+    setRow(db, b.id, { password: rowOf(db, a.id).password });
+    // The HMAC still matches b's password: before the check, a lookup finds b.
+    expect(findBreadcrumbByPassword(db, key, b.password, quiet)?.id).toBe(b.id);
+
+    const warnings: string[] = [];
+    expect(rekeyBreadcrumbs(db, sealer, key, new Date(), { warn: (m) => warnings.push(m) })).toEqual({
+      rekeyed: 0,
+      unreadable: [b.id],
+      verified: 2,
+    });
+    expect(rowOf(db, b.id).password_unusable).toBe("does_not_open");
+    expect(findBreadcrumbByPassword(db, key, b.password, quiet)).toBeNull();
+    expect(warnings[0]).toContain(`${b.id} (does_not_open)`);
+    expect(rekeyAudit(db).map((r) => [r.outcome, r.detail])).toEqual([
+      ["error", { rekeyed: 0, unreadable: 1, verified: 2, rows: [b.id] }],
+    ]);
+  });
+
+  it("an HMAC that does not match its password is marked: a hand-set HMAC never makes a password match", () => {
+    const db = openDb();
+    const { sealer, key } = boot(db, { F0_MASTER_KEY: masterKey() });
+    const a = plant(db, sealer, key);
+    const chosen = testPassword();
+    setRow(db, a.id, { password_hmac: passwordHmac(key, chosen) });
+    expect(findBreadcrumbByPassword(db, key, chosen, quiet)?.id).toBe(a.id);
+
+    expect(rekeyBreadcrumbs(db, sealer, key, new Date(), silent)).toMatchObject({ unreadable: [a.id] });
+    expect(rowOf(db, a.id).password_unusable).toBe("hmac_mismatch");
+    expect(findBreadcrumbByPassword(db, key, chosen, quiet)).toBeNull();
+    expect(findBreadcrumbByPassword(db, key, a.password, quiet)).toBeNull();
+  });
+
+  it("a marked row that checks out again is cleared, and the change is audited", () => {
+    const db = openDb();
+    const { sealer, key } = boot(db, { F0_MASTER_KEY: masterKey() });
+    const a = plant(db, sealer, key);
+    setRow(db, a.id, { password_unusable: "does_not_open" });
+    expect(findBreadcrumbByPassword(db, key, a.password, quiet)).toBeNull();
+    expect(rekeyBreadcrumbs(db, sealer, key, new Date(), silent)).toEqual({ rekeyed: 0, unreadable: [], verified: 1 });
+    expect(rowOf(db, a.id).password_unusable).toBeNull();
+    expect(findBreadcrumbByPassword(db, key, a.password, quiet)?.id).toBe(a.id);
+    expect(rekeyAudit(db).map((r) => [r.outcome, r.detail])).toEqual([["ok", { rekeyed: 0, unreadable: 0, verified: 1 }]]);
+  });
+
+  it(`checks at most ${VERIFY_ROWS_PER_START} rows a start, in turn, so every row is checked across starts`, () => {
+    const db = openDb();
+    const { sealer, key } = boot(db, { F0_MASTER_KEY: masterKey() });
+    const ROWS = VERIFY_ROWS_PER_START + 600;
+    const ids: string[] = [];
+    db.transaction((tx) => {
+      for (let i = 0; i < ROWS; i++) ids.push(insertBreadcrumb(tx, sealer, key, crumb(), new Date(), testPassword).id);
+    });
+    ids.sort();
+
+    const c = counting(sealer);
+    expect(rekeyBreadcrumbs(db, c, key, new Date(), silent)).toEqual({
+      rekeyed: 0,
+      unreadable: [],
+      verified: VERIFY_ROWS_PER_START,
+    });
+    expect(c.opened).toBe(VERIFY_ROWS_PER_START);
+    expect(stateRow(db, VERIFY_CURSOR_STATE)?.value).toBe(ids[VERIFY_ROWS_PER_START - 1]);
+
+    // A row the first start already checked goes bad: the next start reaches it after the rows the first did not.
+    const early = ids[5]!;
+    setRow(db, early, { password: rowOf(db, ids[6]!).password });
+    const second = counting(sealer);
+    expect(rekeyBreadcrumbs(db, second, key, new Date(), silent)).toEqual({
+      rekeyed: 0,
+      unreadable: [early],
+      verified: VERIFY_ROWS_PER_START,
+    });
+    expect(second.opened).toBe(VERIFY_ROWS_PER_START);
+    // 600 rows after the cursor, then 9,400 from the start.
+    expect(stateRow(db, VERIFY_CURSOR_STATE)?.value).toBe(ids[VERIFY_ROWS_PER_START - 600 - 1]);
+  });
+});
+
+describe("a large rekey", () => {
+  it("10,000 rows: bounded batches, resumable after an interruption, audited at the next start, and quick", () => {
     const A = masterKey();
     let db = openDb();
     const first = boot(db, { F0_MASTER_KEY: A });
@@ -337,36 +500,28 @@ describe("rekeying at start", () => {
 
     db = reopen(db);
     const second = boot(db, { F0_MASTER_KEY: masterKey(), F0_MASTER_KEY_OLD: A });
-    const underNew = () =>
-      db.select({ n: sql<number>`count(*)` }).from(breadcrumbs).where(eq(breadcrumbs.hmacKeyId, second.key.id)).get()!.n;
 
-    // Interrupted while opening the 1,201st password: the two batches before it are committed.
-    let opened = 0;
-    const failing: Sealer = {
-      mode: second.sealer.mode,
-      seal: second.sealer.seal,
-      open: (v, aad) => {
-        opened += 1;
-        if (opened === 2 * REKEY_BATCH_ROWS + 201) throw new Error("interrupted");
-        return second.sealer.open(v, aad);
-      },
-    };
+    // Interrupted while opening the 1,201st password: the two batches before it are committed, with their count.
+    const failing = counting(second.sealer, 2 * REKEY_BATCH_ROWS + 201);
     expect(() => rekeyBreadcrumbs(db, failing, second.key, new Date(), silent)).toThrow("interrupted");
-    expect(underNew()).toBe(2 * REKEY_BATCH_ROWS);
+    expect(countUnder(db, second.key.id)).toBe(2 * REKEY_BATCH_ROWS);
+    expect(stateRow(db, REKEY_PROGRESS_STATE)?.value).toEqual({ rekeyed: 2 * REKEY_BATCH_ROWS });
+    expect(rekeyAudit(db)).toEqual([]);
 
-    // The next start finishes the rest, and only the rest.
+    // The next start finishes the rest, only the rest, and its audit row counts the interrupted run's batches.
     const started = performance.now();
     const result = rekeyBreadcrumbs(db, second.sealer, second.key, new Date(), silent);
     const ms = performance.now() - started;
-    expect(result).toEqual({ rekeyed: ROWS - 2 * REKEY_BATCH_ROWS, unreadable: [] });
-    expect(underNew()).toBe(ROWS);
-    for (const [id, password] of sample) expect(findBreadcrumbByPassword(db, second.key, password)?.id).toBe(id);
+    expect(result).toEqual({ rekeyed: ROWS - 2 * REKEY_BATCH_ROWS, unreadable: [], verified: ROWS });
+    expect(countUnder(db, second.key.id)).toBe(ROWS);
+    for (const [id, password] of sample) expect(findBreadcrumbByPassword(db, second.key, password, quiet)?.id).toBe(id);
     expect(rekeyAudit(db).map((r) => [r.outcome, r.detail])).toEqual([
-      ["error", { rekeyed: 2 * REKEY_BATCH_ROWS, unreadable: 0 }],
-      ["ok", { rekeyed: ROWS - 2 * REKEY_BATCH_ROWS, unreadable: 0 }],
+      ["ok", { rekeyed: ROWS, unreadable: 0, verified: ROWS, earlierRun: 2 * REKEY_BATCH_ROWS }],
     ]);
-    // Measured at about 0.3 s for 10,000 rows on a laptop; the bound is for slow CI runners.
+    expect(stateRow(db, REKEY_PROGRESS_STATE)).toBeUndefined();
+    // Measured at about 0.4 s (rekey and check) for 10,000 rows on a laptop; the bound is for slow CI runners.
     expect(ms).toBeLessThan(10_000);
+    expect(allRows(db).every((r) => r.password_unusable === null)).toBe(true);
   });
 });
 
@@ -394,7 +549,7 @@ describe("the server's start", () => {
 
   async function stop(built: Awaited<ReturnType<typeof start>>) {
     await built.app.close();
-    (built.db as unknown as { $client: { close(): void } }).$client.close();
+    clientOf(built.db).close();
   }
 
   it("rekeys before it serves, and a plaintext install's random key leaves the database file", async () => {
@@ -407,11 +562,11 @@ describe("the server's start", () => {
     const keyed = await start({ F0_MASTER_KEY: master });
     const key = loadBreadcrumbKey(keyed.db, Buffer.from(master, "base64"), new Date());
     const row = rowOf(keyed.db, id);
-    expect(row.hmacKeyId).toBe(key.id);
+    expect(row.hmac_key_id).toBe(key.id);
     expect(row.password.startsWith(SEALED_PREFIX)).toBe(true);
-    expect(findBreadcrumbByPassword(keyed.db, key, password)?.id).toBe(id);
+    expect(findBreadcrumbByPassword(keyed.db, key, password, quiet)?.id).toBe(id);
     expect(stateRow(keyed.db)).toBeUndefined();
-    expect(rekeyAudit(keyed.db).map((r) => r.detail)).toEqual([{ rekeyed: 1, unreadable: 0 }]);
+    expect(rekeyAudit(keyed.db).map((r) => r.detail)).toEqual([{ rekeyed: 1, unreadable: 0, verified: 1 }]);
     // The start-up scrub has run: neither the old key nor the plaintext password is left in the files.
     expect(scrubPending(keyed.db)).toBe(false);
     await stop(keyed);
@@ -420,6 +575,13 @@ describe("the server's start", () => {
       const bytes = readFileSync(join(dir, name)).toString("latin1");
       for (const needle of needles) expect(bytes.includes(needle)).toBe(false);
     }
+  });
+
+  it("reads the master keys once, for both the sealer and the breadcrumb key", () => {
+    const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "server.ts"), "utf8");
+    expect(source.match(/\bloadMasterKeys\(/g)).toHaveLength(1);
+    expect(source).toMatch(/initSealing\(db, process\.env, new Date\(now\(\)\), masterKeys\)/);
+    expect(source).toMatch(/loadBreadcrumbKey\(db, masterKeys\.current,/);
   });
 
   it("a master key removed: the API refuses to start and deletes nothing", async () => {
@@ -433,7 +595,7 @@ describe("the server's start", () => {
     expect(() => withEnv({}, () => buildServer({ dbPath: join(dir, "api.db") }))).toThrow(StartupError);
     expect(() => withEnv({}, () => buildServer({ dbPath: join(dir, "api.db") }))).toThrow(/F0_MASTER_KEY is not set/);
     const db = openDb();
-    expect(db.select().from(breadcrumbs).all()).toEqual([before]);
+    expect(allRows(db)).toEqual([before]);
     expect(stateRow(db)).toBeUndefined();
     expect(rekeyAudit(db)).toEqual([]);
   });

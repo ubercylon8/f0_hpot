@@ -235,8 +235,14 @@ function encryptedSealer(keys: ReadonlyMap<string, Buffer>, newestId: string): S
  *
  * Rule 2 (seal what is still plaintext) is sealAllPlaintext in sealed-columns.ts.
  */
-export function initSealing(db: Db, env: NodeJS.ProcessEnv, now: Date): Sealer {
-  const { current, old } = loadMasterKeys(env);
+export function initSealing(
+  db: Db,
+  env: NodeJS.ProcessEnv,
+  now: Date,
+  /** What loadMasterKeys(env) returns, for a caller that has read it already (server.ts reads it once). */
+  masterKeys: { current: Buffer | null; old: Buffer | null } = loadMasterKeys(env),
+): Sealer {
+  const { current, old } = masterKeys;
   const rows = db.select().from(dataKeys).orderBy(asc(dataKeys.createdAt), asc(dataKeys.id)).all();
 
   if (!current) {

@@ -29,7 +29,8 @@ import { assertStartable, buildAuthContext, isOpenMode, StartupError } from "./a
 import { collectRoutes, makeAuthHook } from "./route-access.js";
 import { envAdminLastUsedAt } from "./principal.js";
 import { initSealing, loadMasterKeys } from "./sealing.js";
-import { loadBreadcrumbKey, rekeyBreadcrumbs } from "./breadcrumbs/keys.js";
+import { loadBreadcrumbKey } from "./breadcrumbs/keys.js";
+import { rekeyBreadcrumbs } from "./breadcrumbs/store.js";
 import { SEALED_COLUMNS, sealAllPlaintext, scrubIfPending, scrubPending } from "./sealed-columns.js";
 import { createGeoLookup } from "./geoip.js";
 import { closeDatabase, installShutdown } from "./shutdown.js";
@@ -119,12 +120,15 @@ export function buildServer(
   assertStartable(db, authCtx);
   // Refuses (StartupError) to start when the master key cannot open the
   // stored secrets; with no key and nothing sealed, plaintext mode.
-  const sealer = initSealing(db, process.env, new Date(now()));
+  // The master keys are read once (a key file is not read twice) and go to
+  // both initSealing and the breadcrumb key.
+  const masterKeys = loadMasterKeys(process.env);
+  const sealer = initSealing(db, process.env, new Date(now()), masterKeys);
   // The key breadcrumb passwords are HMAC'd under for the lookup at ingest:
   // derived from the master key, or, in plaintext mode, a random key kept in
   // pipeline_state (breadcrumbs/keys.ts). A master key removed never gets
   // here: initSealing has refused the start, and nothing was deleted.
-  const breadcrumbKey = loadBreadcrumbKey(db, loadMasterKeys(process.env).current, new Date(now()));
+  const breadcrumbKey = loadBreadcrumbKey(db, masterKeys.current, new Date(now()));
 
   const app = Fastify({
     logger: true,
@@ -136,9 +140,12 @@ export function buildServer(
   // Before any route: breadcrumb passwords HMAC'd under another key (a
   // master-key rotation, a plaintext install given a key) are HMAC'd again
   // under this one, so a password planted before the change still matches.
-  // Batches of 500 rows, a transaction each; about 0.3 s for 10,000 rows.
-  // A row whose password does not open is kept as it is and named (by id)
-  // in a warning.
+  // Then rows under this key are checked (all up to 10,000, else 10,000 in
+  // turn per start): a sealed password that does not open or does not match
+  // its HMAC is marked and never matches. Batches of 500 rows, a
+  // transaction each; resumable. Measured: about 0.4 s to rekey and check
+  // 10,000 rows, about 0.06 s to check them. Marked rows are named (by id) in a
+  // warning and an audit row. One API process per database (store.ts).
   rekeyBreadcrumbs(db, sealer, breadcrumbKey, new Date(now()), { warn: (m) => app.log.warn(m) });
   // Rule 2: seal what is still plaintext, before the server listens (ready()
   // runs onReady hooks first; a throw fails the start). Batches of
