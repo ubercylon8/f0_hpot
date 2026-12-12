@@ -23,19 +23,24 @@ export const BREADCRUMB_TARGET_KINDS: Record<BreadcrumbKind, readonly SensorKind
   script: ["ssh", "rdp", "smb"],
 };
 
-/** A user name a breadcrumb carries: what Windows, OpenSSH and Samba all take as one name. */
-export const breadcrumbUsernameSchema = z.string().regex(/^[A-Za-z_][A-Za-z0-9_.-]{0,31}$/);
+/**
+ * A user name a breadcrumb carries: 3 to 32 of `a-z 0-9 . _ -`, the first a
+ * letter or digit. Lower case only, so the name an NTLM client sends (in any
+ * case) folds to it; within what Windows, OpenSSH and Samba all take as one
+ * name, and within the store's own rule.
+ */
+export const breadcrumbUsernameSchema = z.string().regex(/^[a-z0-9][a-z0-9._-]{2,31}$/);
 
 /**
- * The file names the console offers for each kind, three each, the first the
- * default. Ordinary names an administrator gives such a file; the operator
- * can type any other.
+ * The file names the console draws from for each kind (it picks one at
+ * random; the operator can type any other): ordinary names an administrator
+ * gives such a file, so that a planted file's name is not one of a few.
  */
-export const BREADCRUMB_FILE_NAMES: Record<BreadcrumbKind, readonly [string, string, string]> = {
-  ssh_config: ["config.old", "config.bak", "config.orig"],
-  rdp_file: ["jump", "servers", "remote"],
-  credentials_note: ["access", "logins", "passwords"],
-  script: ["check", "connect", "backup-check"],
+export const BREADCRUMB_FILE_NAMES: Record<BreadcrumbKind, readonly string[]> = {
+  ssh_config: ["config.old", "config.bak", "config.orig", "config.save", "config.prev", "config-old", "config.backup", "config.1"],
+  rdp_file: ["jump", "servers", "remote", "admin", "prod", "lab", "office", "support", "dc", "terminal"],
+  credentials_note: ["access", "logins", "passwords", "creds", "accounts", "servers", "todo", "it-notes", "handover", "pw"],
+  script: ["check", "connect", "backup-check", "sync", "status", "nightly", "mount", "report", "health", "uptime-check"],
 };
 
 const EXTENSION: Record<BreadcrumbKind, Record<HostPlatform, string>> = {
@@ -48,14 +53,15 @@ const EXTENSION: Record<BreadcrumbKind, Record<HostPlatform, string>> = {
 /**
  * Where a breadcrumb of `kind` would sit on a host of `platform`: a path
  * under the home of a user the console asks the operator to name, written
- * as the literal `<user>`. `choice` (0 to 2) picks the file name from
- * BREADCRUMB_FILE_NAMES. With `<user>` filled in, every suggestion passes
+ * as the literal `<user>`. `choice` picks the file name from
+ * BREADCRUMB_FILE_NAMES[kind] (an index, reduced modulo its length). With `<user>` filled in, every suggestion passes
  * checkHostPath (a test holds it to that). Unix scripts go to `~/scripts`,
  * not `~/bin`: a `bin` directory is on the deny list at any depth.
  */
 export function suggestBreadcrumbPath(platform: HostPlatform, kind: BreadcrumbKind, choice = 0): string {
   const names = BREADCRUMB_FILE_NAMES[kind];
-  const name = (names[Math.min(Math.max(Math.trunc(choice), 0), names.length - 1)] ?? names[0]) + EXTENSION[kind][platform];
+  const index = ((Math.trunc(choice) % names.length) + names.length) % names.length;
+  const name = (names[Number.isFinite(index) ? index : 0] ?? "config.old") + EXTENSION[kind][platform];
   if (platform === "windows") {
     const home = "C:\\Users\\<user>";
     switch (kind) {

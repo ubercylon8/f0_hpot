@@ -102,95 +102,121 @@ export function newSeed(): string {
  * - `.` and every non-ASCII character: kept out so that a password is one
  *   UTF-16 code unit per byte and nothing a keyboard layout or a client's
  *   encoding could change reaches the NTLM hash.
- * What remains: letters, digits and `! # % + = ? @ ^ _ -`. In addition the
- * first character is always a letter: a token that starts with `#` is a
- * comment in bash and PowerShell, `@` splats in PowerShell, `-` and `+` read
- * as options or numbers, and a token that starts with a digit can be a
- * numeric literal to PowerShell (`0x1F`, `1kb`), which it would rewrite.
+ * What remains: letters, digits and `! # % + = ? @ ^ _ -`, and any of them
+ * may come first. Where a leading character would be read (a token that
+ * starts with `#` is a comment in PowerShell, `@` splats, a digit can make a
+ * numeric literal such as `0x1F` or `1kb`, which PowerShell rewrites), the
+ * template quotes the password: render.ts single-quotes it in PowerShell
+ * whenever it does not start with a letter, and always in bash.
  */
 export const PASSWORD_SYMBOLS = "!#%+=?@^_-";
 const LOWER = "abcdefghijklmnopqrstuvwxyz";
 const UPPER = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 const DIGITS = "0123456789";
-const LETTERS = LOWER + UPPER;
-const ALNUM = LETTERS + DIGITS;
+const ALNUM = LOWER + UPPER + DIGITS;
 
 /** Strings no generated value may contain (case ignored); a draw that does is drawn again. */
 export const FORBIDDEN_WORDS = /f0|hpot|deception|canary|honeypot|decoy|breadcrumb/i;
 
 /**
- * A password style: for each length it can have, the set each position
- * draws from, and character classes of which at least one character must
- * appear. A draw picks the length, then each position uniformly from its set,
- * and is drawn again when a class is missing or FORBIDDEN_WORDS matches, so
- * every accepted string of a length is equally likely.
+ * A password style. `draw` gives one string of a length, uniformly among the
+ * `count(length)` strings the style can make at that length; drawPassword
+ * draws again while FORBIDDEN_WORDS matches.
  */
 export interface PasswordStyle {
   name: string;
   /** What it looks like, for the reader of the code. */
   looksLike: string;
+  /** How often generatePassword picks it, out of PASSWORD_STYLE_WEIGHT_TOTAL. */
+  weight: number;
   lengths: readonly number[];
-  position(length: number, index: number): string;
-  required: readonly string[];
+  draw(length: number): string;
+  count(length: number): bigint;
 }
+
+/** Strings of `length` characters from `set` holding at least one character of each class: inclusion and exclusion. */
+export function countWithClasses(set: string, required: readonly string[], length: number): bigint {
+  let total = 0n;
+  for (let mask = 0; mask < 1 << required.length; mask++) {
+    const excluded = required.filter((_, i) => (mask >> i) & 1).join("");
+    const size = BigInt([...set].filter((c) => !excluded.includes(c)).length);
+    const term = size ** BigInt(length);
+    total += mask.toString(2).replace(/0/g, "").length % 2 === 0 ? term : -term;
+  }
+  return total;
+}
+
+function uniformWithClasses(set: string, required: readonly string[], length: number): string {
+  for (;;) {
+    let out = "";
+    for (let i = 0; i < length; i++) out += set[randomInt(set.length)];
+    if (required.every((cls) => [...out].some((c) => cls.includes(c)))) return out;
+  }
+}
+
+const range = (from: number, to: number): number[] => Array.from({ length: to - from + 1 }, (_, i) => from + i);
 
 export const PASSWORD_STYLES: readonly PasswordStyle[] = [
   {
     name: "alnum",
-    looksLike: "pwgen -s, or a password manager with symbols off: 16 to 20 letters and digits",
-    lengths: [16, 18, 20],
-    position: (_length, i) => (i === 0 ? LETTERS : ALNUM),
-    required: [LOWER, UPPER, DIGITS],
+    looksLike: "pwgen -s, or a password manager with symbols off: 16 to 24 letters and digits",
+    weight: 9,
+    lengths: range(16, 24),
+    draw: (length) => uniformWithClasses(ALNUM, [LOWER, UPPER, DIGITS], length),
+    count: (length) => countWithClasses(ALNUM, [LOWER, UPPER, DIGITS], length),
   },
   {
     name: "symbols",
-    looksLike: "a password manager's default with symbols: 16 to 24 characters",
-    lengths: [16, 18, 20, 22, 24],
-    position: (_length, i) => (i === 0 ? LETTERS : ALNUM + PASSWORD_SYMBOLS),
-    required: [LOWER, UPPER, DIGITS, PASSWORD_SYMBOLS],
+    looksLike: "a password manager with symbols on: 16 to 26 characters",
+    weight: 9,
+    lengths: range(16, 26),
+    draw: (length) => uniformWithClasses(ALNUM + PASSWORD_SYMBOLS, [LOWER, UPPER, DIGITS, PASSWORD_SYMBOLS], length),
+    count: (length) => countWithClasses(ALNUM + PASSWORD_SYMBOLS, [LOWER, UPPER, DIGITS, PASSWORD_SYMBOLS], length),
   },
   {
+    // Three groups of six lower-case letters joined by hyphens, one of the
+    // 18 letters a capital and another a digit: the format browsers and
+    // phones suggest.
     name: "grouped",
-    looksLike: "three groups of six joined by hyphens, as browsers and phones suggest",
+    looksLike: "xxxxxx-xxxxxx-xxxxxx with one capital and one digit, as browsers and phones suggest",
+    weight: 2,
     lengths: [20],
-    position: (_length, i) => (i === 6 || i === 13 ? "-" : i === 0 ? LOWER : LOWER + DIGITS),
-    required: [DIGITS],
+    draw: () => {
+      const chars = Array.from({ length: 18 }, () => LOWER[randomInt(26)] ?? "a");
+      const upper = randomInt(18);
+      let digit = randomInt(17);
+      if (digit >= upper) digit++;
+      chars[upper] = UPPER[randomInt(26)] ?? "A";
+      chars[digit] = DIGITS[randomInt(10)] ?? "0";
+      return [chars.slice(0, 6), chars.slice(6, 12), chars.slice(12)].map((g) => g.join("")).join("-");
+    },
+    // The capital's slot, the digit's slot, the capital, the digit, the 16 other letters.
+    count: () => 18n * 17n * 26n * 10n * 26n ** 16n,
   },
 ];
 
-/** At most this fraction of draws is refused for FORBIDDEN_WORDS (bounded in passwordStyleBits). */
-const FORBIDDEN_FRACTION_BOUND = 0.05;
+export const PASSWORD_STYLE_WEIGHT_TOTAL = PASSWORD_STYLES.reduce((n, s) => n + s.weight, 0);
+
+/** At most this fraction of draws is refused for FORBIDDEN_WORDS (render.test.ts bounds it). */
+export const FORBIDDEN_FRACTION_BOUND = 0.05;
 
 /**
- * The entropy of a style in bits: log2 of the number of strings it can
- * produce at its shortest length (the length drawn adds none in this count),
- * counted by inclusion and exclusion over its required classes, less what
- * refusing FORBIDDEN_WORDS can take away (at most FORBIDDEN_FRACTION_BOUND
- * of the strings; render.test.ts checks the bound). Every accepted string of
- * a length is equally likely, so this is also its min-entropy.
+ * The entropy of a style in bits: log2 of the number of strings it makes at
+ * its least numerous length (the length drawn adds none in this count), less
+ * what refusing FORBIDDEN_WORDS can take away. Every accepted string of a
+ * length is equally likely, so this is also its min-entropy given the length.
  */
 export function passwordStyleBits(style: PasswordStyle): number {
   let least: bigint | null = null;
   for (const length of style.lengths) {
-    const classes = style.required;
-    let total = 0n;
-    for (let mask = 0; mask < 1 << classes.length; mask++) {
-      const excluded = classes.filter((_, i) => (mask >> i) & 1).join("");
-      let product = 1n;
-      for (let i = 0; i < length; i++) {
-        const set = [...style.position(length, i)].filter((c) => !excluded.includes(c));
-        product *= BigInt(set.length);
-      }
-      const bits = mask.toString(2).replace(/0/g, "").length;
-      total += bits % 2 === 0 ? product : -product;
-    }
-    if (least === null || total < least) least = total;
+    const n = style.count(length);
+    if (least === null || n < least) least = n;
   }
   if (least === null || least <= 0n) return 0;
   return log2BigInt(least) + Math.log2(1 - FORBIDDEN_FRACTION_BOUND);
 }
 
-function log2BigInt(n: bigint): number {
+export function log2BigInt(n: bigint): number {
   const s = n.toString(2);
   const head = Number.parseInt(s.slice(0, 53), 2);
   return Math.log2(head) + Math.max(0, s.length - 53);
@@ -199,26 +225,23 @@ function log2BigInt(n: bigint): number {
 export function drawPassword(style: PasswordStyle): string {
   const length = style.lengths[randomInt(style.lengths.length)] ?? style.lengths[0] ?? 16;
   for (;;) {
-    let out = "";
-    for (let i = 0; i < length; i++) {
-      const set = style.position(length, i);
-      out += set[randomInt(set.length)];
-    }
-    if (!style.required.every((cls) => [...out].some((c) => cls.includes(c)))) continue;
-    if (FORBIDDEN_WORDS.test(out)) continue;
-    return out;
+    const out = style.draw(length);
+    if (!FORBIDDEN_WORDS.test(out)) return out;
   }
 }
 
 /**
- * A fresh password from cryptographic randomness alone (never the seed): one
- * of PASSWORD_STYLES, chosen with randomInt, then drawn. 16 to 24 characters
- * of letters, digits and PASSWORD_SYMBOLS, the first a letter.
+ * A fresh password from cryptographic randomness alone (never the seed): a
+ * style picked by weight with randomInt, then drawn. 16 to 26 characters of
+ * letters, digits and PASSWORD_SYMBOLS.
  */
 export function generatePassword(): string {
-  const style = PASSWORD_STYLES[randomInt(PASSWORD_STYLES.length)];
-  if (!style) throw new Error("unreachable: no password style");
-  return drawPassword(style);
+  let pick = randomInt(PASSWORD_STYLE_WEIGHT_TOTAL);
+  for (const style of PASSWORD_STYLES) {
+    if (pick < style.weight) return drawPassword(style);
+    pick -= style.weight;
+  }
+  throw new Error("unreachable: no password style");
 }
 
 // ---------------------------------------------------------------- user names
