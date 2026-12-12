@@ -243,15 +243,19 @@ and audit of each step are in
 `<gateway>/<tokenId>/azure`, and a readme with the two steps. No config.
 The module (`main.tf`) and, once the token is armed, the credentials file
 are downloaded from the token's page, each with `credentials:reveal` and
-`tokens:write`. The module is refused while the gateway's origin
-(`F0_GATEWAY_ORIGIN`) is not a bare `https` origin: the cloud posts to
-`https` only.
+`tokens:write`. The module, and arming, are refused while the gateway's
+origin (`F0_GATEWAY_ORIGIN`) is not a bare `https` origin (`409
+gateway_origin_not_https`: the cloud posts to `https` only) or its host is
+not one of `F0_TOKEN_DOMAINS` (`409 gateway_origin_not_token_domain`: the
+gateway answers a cloud path only on a token domain, and the cloud would
+not retry, so every event would be lost).
 
 **Trigger:** the API decides from the token's ingest secret, a secret the
 module gives your cloud to present with each event. An event the gateway
 forwards from the token's address with that secret is `key_used`, severity
 **critical**, with the caller's address and the time the cloud event
-states. Any other request to the address (without the secret, with a
+states: your cloud's event, or a forgery by whoever holds that secret
+([who can](SECURITY-OVERVIEW.md#known-limits)). Any other request to the address (without the secret, with a
 wrong one, or from a console key or an agent, whatever it sends) is a
 `probe`, severity **low**, and its cloud fields are only what the sender
 wrote. A verified event your cloud delivers twice is recorded once.
@@ -261,8 +265,10 @@ enrolled host
 ([`docs/AGENT-GUIDE.md`](AGENT-GUIDE.md#breadcrumbs)), which links a use
 of the key to the host it was planted on, or as a decoy file on an `smb`
 or `ssh` sensor
-([`docs/AGENT-GUIDE.md`](AGENT-GUIDE.md#decoy-files-files)). A token's key
-is planted by one breadcrumb, for good once its file was written. A cloud
+([`docs/AGENT-GUIDE.md`](AGENT-GUIDE.md#decoy-files-files)), never both:
+a key served as a decoy file cannot be planted, and a key a breadcrumb
+holds cannot be served (`409 cloud_token_in_use`). A token's key is
+planted by one breadcrumb, for good once its file was written. A cloud
 token cannot be deployed (`409 cloud_token_not_deployable`): a
 deployment's file is stored in clear, where a breadcrumb keeps the key
 sealed.
@@ -276,13 +282,21 @@ sealed.
   path the console suggests for an `aws_profile` is `~/.aws/credentials`;
   where that file already exists, the plant is refused (`exists_not_ours`)
   and the file is left as it is.
-- `~/.aws/config` is never written, for any file the console writes: a
-  `credential_process` line there names a command the AWS tools run.
+- `~/.aws/config`, anything in `~/.aws/cli` and anything in
+  `~/.azure/cliextensions` are never written, for any file the console
+  writes: each runs code or a command on the next call of the tool (a
+  `credential_process` line, a `!` alias or a plugin, an extension).
+
+**Pausing or revoking it:** a cloud breadcrumb not yet planted is not
+delivered while its token is paused or revoked; a file already planted
+stays planted, and watched.
 
 **Deleting it:** run `terraform destroy` with the token's module as well;
 deleting the token removes nothing from your cloud. A token whose key a
 breadcrumb that is not retired, orphaned or abandoned carries cannot be
-hard-deleted (`409 cloud_token_planted`): retire the breadcrumb first.
+hard-deleted (`409 cloud_token_planted`): retire the breadcrumb first. A
+hard delete also clears the key from the stored files of the token's
+ended breadcrumbs.
 
 ### `aws_keys`
 
@@ -309,12 +323,17 @@ region; data events (S3 object reads and writes, for example) your trail
 does not log; a key that is only tested offline. Whether a call AWS denied
 reaches EventBridge, AWS's documentation does not say. Events over 5 a
 second arrive late: EventBridge retries them for up to 24 hours, then
-drops what it could not deliver.
+drops them; the module sets no dead-letter queue.
+
+**Who can read the secret:** besides the module's Terraform state,
+EventBridge keeps the ingest secret in a Secrets Manager secret in the
+account; anyone who can read it can post events the console records as
+`key_used`.
 
 **The file:** a `credentials` file in the AWS format, one section named
 after the profile, with the key and a `region` line naming the module's
-region. A breadcrumb's file has the region line or not, chosen by the
-breadcrumb's seed.
+region. Every file has the region line: it steers a thief's calls into
+the region the module watches.
 
 ### `azure_config`
 
@@ -334,7 +353,8 @@ later, with `ARM_SUBSCRIPTION_ID` set.
 **What it reports:** sign-ins of the decoy application, minutes after
 Entra ID logs them; a new diagnostic setting can take up to three days to
 send its first logs. The alert posts each sign-in twice by design; the
-console records one incident. **Not reported:** anything but this
+console records one incident when the alert carries the sign-in's time as
+a dimension (not exercised). **Not reported:** anything but this
 application's sign-ins; rows a run delayed by more than five minutes
 misses; sign-ins beyond 6,000 in one run.
 
@@ -421,7 +441,9 @@ sensor, which puts it in the emulated shell's home directory
 ([`docs/AGENT-GUIDE.md`](AGENT-GUIDE.md#decoy-files-files)). The file
 served is the one a deployment writes; for `aws_keys` and `azure_config`,
 which are never deployed, it is the armed key's credentials file, not the
-readme, and until the token is armed it is left out (`not_armed`). A read
+readme, and until the token is armed it is left out (`not_armed`). A
+sensor naming a cloud token that a breadcrumb holds is not saved (`409
+cloud_token_in_use`). A read
 of it on the honeypot is reported by the sensor, on the sensor's own
 token, with the file's token as `artifact_of`. The file's own token fires
 as it does anywhere else: a document when it is opened, which needs the
