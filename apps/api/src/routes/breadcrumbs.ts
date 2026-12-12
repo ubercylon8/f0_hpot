@@ -31,7 +31,7 @@ import type { DbOrTx } from "../alerts/outbox.js";
 import { hostLabel } from "../alerts/render.js";
 import type { BreadcrumbKey } from "../breadcrumbs/keys.js";
 import { activeBreadcrumbCount, comparablePath, sensorUsesPath, toBreadcrumbRow, toBreadcrumbRows } from "../breadcrumbs/deliver.js";
-import { checkRenderInput, renderBreadcrumb, type RenderInput } from "../breadcrumbs/render.js";
+import { checkRenderInput, isBreadcrumbTargetKind, renderBreadcrumb, type RenderInput } from "../breadcrumbs/render.js";
 import { renderCloudBreadcrumb } from "../breadcrumbs/render-cloud.js";
 import {
   abandonBreadcrumb,
@@ -251,22 +251,6 @@ export function registerBreadcrumbRoutes(
 
     const seed = newSeed();
     const profile = plant.profile ?? cloudNames(seed, provider).profile;
-    let text: string;
-    try {
-      text = renderCloudBreadcrumb({
-        kind: plant.kind,
-        platform,
-        seed,
-        profile,
-        path: plant.path,
-        file: (opts) => cloudCredentialsFile(db, sealer, cloudTokenId, opts),
-      });
-    } catch (err) {
-      if (!(err instanceof SealError)) throw err;
-      app.log.error({ token: cloudTokenId }, "a cloud decoy's stored key could not be opened");
-      return reply.code(500).send({ error: "secret_unreadable" });
-    }
-
     const at = new Date(now());
     const atIso = at.toISOString();
     const host = hostLabel(agent.hostname);
@@ -280,6 +264,17 @@ export function registerBreadcrumbRoutes(
         if (cloudTokenServed(tx, cloudTokenId)) return "served" as const;
         // A key a sensor's file carried to an agent, the file since gone or not.
         if (cloudKeyServed(tx, cloudTokenId)) return "key_served" as const;
+        // Rendered here, in the transaction that reserves the token, after its
+        // checks and before anything is written: the key is opened at the state
+        // the rows were checked in. A SealError leaves nothing written.
+        const text = renderCloudBreadcrumb({
+          kind: plant.kind,
+          platform,
+          seed,
+          profile,
+          path: plant.path,
+          file: (opts) => cloudCredentialsFile(tx, sealer, cloudTokenId, opts),
+        });
         const tokenId = newTokenId();
         tx.insert(tokens)
           .values({
@@ -315,6 +310,10 @@ export function registerBreadcrumbRoutes(
         return insertBreadcrumb(tx, sealer, key, input, at, generatePassword, { version: RENDER_TEMPLATE_VERSION, render: () => text });
       });
     } catch (err) {
+      if (err instanceof SealError) {
+        app.log.error({ token: cloudTokenId }, "a cloud decoy's stored key could not be opened");
+        return reply.code(500).send({ error: "secret_unreadable" });
+      }
       if (err instanceof BreadcrumbCloudTokenInUseError) {
         return refuse(reply, request, 409, "cloud_token_in_use", CLOUD_PLANT_MESSAGES.cloud_token_in_use);
       }
@@ -453,8 +452,8 @@ export function registerBreadcrumbRoutes(
       if (!targetAgent || !targetSensor) {
         return refuse(reply, request, 400, "target_invalid", "no sensor of the target agent carries this token");
       }
-      const targetKind = targetSensor.kind as SensorKind;
-      if (!BREADCRUMB_TARGET_KINDS[plant.kind].includes(targetKind)) {
+      const targetKind = targetSensor.kind;
+      if (!isBreadcrumbTargetKind(targetKind) || !BREADCRUMB_TARGET_KINDS[plant.kind].includes(targetKind)) {
         return refuse(
           reply,
           request,

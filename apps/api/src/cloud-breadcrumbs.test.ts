@@ -340,6 +340,21 @@ describe("planting a cloud breadcrumb", () => {
     }
   });
 
+  it("a stored key that does not open answers 500 secret_unreadable and leaves no token and no breadcrumb behind", async () => {
+    const s = await setup();
+    const t = await armedToken(s, "aws");
+    const sealed = clientOf(s.db).prepare("SELECT key_secret AS k FROM cloud_decoys WHERE token_id = ?").get(t.id) as { k: string };
+    expect(sealed.k.startsWith(SEALED_PREFIX)).toBe(true);
+    // The last character changed: well formed, but it does not open.
+    const flipped = sealed.k.slice(0, -1) + (sealed.k.endsWith("A") ? "B" : "A");
+    clientOf(s.db).prepare("UPDATE cloud_decoys SET key_secret = ? WHERE token_id = ?").run(flipped, t.id);
+    const before = { tokens: tokenCount(s.db), crumbs: breadcrumbCount(s.db) };
+    const res = await plant(s, cloudPlant(t.id));
+    expect(res.statusCode, res.body).toBe(500);
+    expect(res.json()).toEqual({ error: "secret_unreadable" });
+    expect({ tokens: tokenCount(s.db), crumbs: breadcrumbCount(s.db) }).toEqual(before);
+  });
+
   it("at the sensor cap a cloud plant is refused before its token is looked at", async () => {
     const s = await setup();
     const unarmed = await mkToken(s, "aws_keys");

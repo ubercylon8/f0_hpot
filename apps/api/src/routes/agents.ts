@@ -10,6 +10,7 @@ import {
   heartbeatSensorsSchema,
   hostPlatformOf,
   hostWriteStatusSchema,
+  isDirectoryTokenType,
   joinHostPath,
   MAX_AGENT_SENSORS,
   DEPLOY_TARGET_DIR_MAX,
@@ -19,9 +20,13 @@ import {
   sensorConfigSchema,
   sensorKindSchema,
   TOKEN_ID_MAX_LENGTH,
+  tokenIdSchema,
+  WINLOG_MAX_ACCOUNTS,
+  adAccountConfigSchema,
   type HostPathRefusal,
   type HostWriteStatus,
   type SensorRunState,
+  type WinlogAccount,
 } from "@f0/deception-shared";
 import { getTokenType, isCloudTokenType } from "@f0/deception-tokens-core";
 import type { Db } from "../db/index.js";
@@ -114,11 +119,16 @@ const SENSOR_CONFIG_SCHEMA = z
 function sensorSaveDetail(sensors: z.infer<typeof SENSOR_CONFIG_SCHEMA>): Record<string, unknown> {
   const files = sensors.flatMap((s) => s.config.files ?? []);
   const ids = [...new Set(files.flatMap((f) => ("token_id" in f ? [f.token_id] : [])))];
+  // A winlog sensor lists up to WINLOG_MAX_ACCOUNTS tokens: only how many.
+  const winlogTokens = sensors
+    .filter((s) => s.kind === "winlog")
+    .reduce((n, s) => n + (Array.isArray(s.config["tokens"]) ? Math.min(s.config["tokens"].length, WINLOG_MAX_ACCOUNTS) : 0), 0);
   const detail = {
     sensors: sensors.length,
     kinds: sensors.map((s) => s.kind),
     files: files.length,
     token_files: files.filter((f) => "token_id" in f).length,
+    ...(sensors.some((s) => s.kind === "winlog") ? { winlog_tokens: winlogTokens } : {}),
     token_ids: [] as string[],
   };
   const size = (omitted: number) =>
@@ -174,6 +184,19 @@ function describeIssues(issues: readonly z.core.$ZodIssue[]): string {
 class SensorTokenError extends Error {}
 /** A sensor's decoy file names a cloud token a breadcrumb holds: 409 cloud_token_in_use. */
 class SensorCloudTokenError extends Error {}
+/** A winlog sensor, or a token it lists or another sensor names, breaks a directory rule: 400 with its own code. */
+class WinlogRuleError extends Error {
+  constructor(
+    readonly code: "winlog_windows_only" | "winlog_token_invalid" | "winlog_one_per_agent",
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+/** What a winlog sensor's config must hold; a disabled one may list no token yet (or no `tokens` key at all). */
+const WINLOG_INPUT_ENABLED = z.object({ tokens: z.array(tokenIdSchema).min(1).max(WINLOG_MAX_ACCOUNTS) });
+const WINLOG_INPUT_DISABLED = z.object({ tokens: z.array(tokenIdSchema).max(WINLOG_MAX_ACCOUNTS).default([]) });
 
 /**
  * The 409 cloud_token_in_use of a sensor save whose decoy file names a
@@ -1065,6 +1088,44 @@ export function registerAgentRoutes(
         });
       }
     }
+    // A winlog sensor reads a domain controller's Security log through
+    // wevtapi.dll: an enabled one is for a Windows agent only (a disabled one
+    // runs nothing and is saved anywhere), lists the tokens it watches, and
+    // is the agent's only one (two subscriptions would report every event twice).
+    const winlogIndexes = parsed.data.sensors.flatMap((s, i) => (s.kind === "winlog" ? [i] : []));
+    if (winlogIndexes.length > 0) {
+      const refusedWinlog = (e: WinlogRuleError) => {
+        request.audit.detail = { ...request.audit.detail, error: e.code };
+        return reply.code(400).send({ error: e.code, message: e.message });
+      };
+      let enabledCount = 0;
+      for (const i of winlogIndexes) {
+        const s = parsed.data.sensors[i]!;
+        if (s.enabled) {
+          enabledCount += 1;
+          if (hostPlatformOf(agent.platform) !== "windows") {
+            return refusedWinlog(
+              new WinlogRuleError(
+                "winlog_windows_only",
+                `sensors.${i}: a winlog sensor reads the Windows Security log and runs on a Windows agent only; this agent runs ${agent.platform}. Save it disabled, or remove it`,
+              ),
+            );
+          }
+        }
+        const input = (s.enabled ? WINLOG_INPUT_ENABLED : WINLOG_INPUT_DISABLED).safeParse(s.config);
+        if (!input.success) {
+          return reply.badRequest(describeIssues(input.error.issues.map((x) => ({ ...x, path: ["sensors", i, "config", ...x.path] }))));
+        }
+      }
+      if (enabledCount > 1) {
+        return refusedWinlog(
+          new WinlogRuleError(
+            "winlog_one_per_agent",
+            "an agent runs one enabled winlog sensor: two subscriptions would report every event twice; list every token in one, or disable the other",
+          ),
+        );
+      }
+    }
     // An agent without a host-write record (of an earlier release, or not
     // heard from since it was enrolled: noHostWriteRecord) may be one that
     // writes a planted_credential's file only where nothing is, but creates
@@ -1137,6 +1198,14 @@ export function registerAgentRoutes(
             if (!target) {
               throw new SensorTokenError(`sensor "${s.kind}" names unknown token ${tokenId}`);
             }
+            // An ad_account token reports only through the winlog sensor's
+            // token list, never as another sensor's own token.
+            if (isDirectoryTokenType(target.type)) {
+              throw new WinlogRuleError(
+                "winlog_token_invalid",
+                `sensor "${s.kind}" names ad_account token ${tokenId} as its own token_id: an ad_account token is listed in a winlog sensor's tokens`,
+              );
+            }
             if (target.status !== "active") {
               throw new SensorTokenError(
                 `sensor "${s.kind}" names ${target.status} token ${tokenId} — detections would be dropped`,
@@ -1161,6 +1230,19 @@ export function registerAgentRoutes(
               .run();
           }
           const config: Record<string, unknown> = { ...s.config, token_id: tokenId };
+          let listed: string[] = [];
+          if (s.kind === "winlog") {
+            // The accounts are read from the tokens, never taken from the request.
+            const resolved = resolveWinlogAccounts(tx, WINLOG_INPUT_DISABLED.parse(s.config).tokens);
+            // The stored config is exactly { tokens, accounts, token_id }: any
+            // other key of the request is dropped (a console sends the stored
+            // config back with `accounts`, and the fleet saves sensors with a
+            // generic config), and `accounts` is always rebuilt from the tokens.
+            for (const key of Object.keys(config)) if (key !== "token_id") delete config[key];
+            config["tokens"] = resolved.tokens;
+            config["accounts"] = resolved.accounts;
+            listed = resolved.tokens;
+          }
           const decoys = s.config.files;
           if (decoys !== undefined) {
             // One key, one place: a cloud token a breadcrumb holds is no
@@ -1191,10 +1273,15 @@ export function registerAgentRoutes(
             })
             .run();
           bindToken(tx, id, tokenId, now);
+          for (const listedId of listed) bindToken(tx, id, listedId, now);
         }
       });
     } catch (err) {
       if (err instanceof SensorTokenError) return reply.badRequest(err.message);
+      if (err instanceof WinlogRuleError) {
+        request.audit.detail = { ...request.audit.detail, error: err.code };
+        return reply.code(400).send({ error: err.code, message: err.message });
+      }
       if (err instanceof SensorCloudTokenError) {
         request.audit.detail = { error: "cloud_token_in_use" };
         return reply.code(409).send({ error: "cloud_token_in_use", message: err.message });
@@ -1242,6 +1329,19 @@ export function registerAgentRoutes(
       return reply.badRequest(
         "honeypot tokens are not deployable files — reference this token from a sensor's token_id instead",
       );
+    }
+
+    // An ad_account token is an account the operator creates in the
+    // directory with its script; a winlog sensor watches it. Nothing of it
+    // is written to a host.
+    if (isDirectoryTokenType(token.type)) {
+      request.audit.detail = { error: "directory_token_not_deployable" };
+      return reply.code(400).send({
+        error: "directory_token_not_deployable",
+        message:
+          "an ad_account token is created in the directory by its script and watched by a winlog sensor: " +
+          "it is not deployed to a host",
+      });
     }
 
     const deployment = buildDeployment(db, token.id, token.type);
@@ -1343,6 +1443,33 @@ export function registerAgentRoutes(
  */
 export function bindToken(tx: DbOrTx, agentId: string, tokenId: string, assignedAt: string): void {
   tx.insert(agentTokens).values({ agentId, tokenId, assignedAt }).onConflictDoNothing().run();
+}
+
+/**
+ * The tokens a winlog sensor lists, each an active ad_account listed once,
+ * and the accounts their configs name (a computer's sAMAccountName carries
+ * the `$` the directory adds). Throws a WinlogRuleError naming the token.
+ */
+function resolveWinlogAccounts(tx: DbOrTx, ids: readonly string[]): { tokens: string[]; accounts: WinlogAccount[] } {
+  const seen = new Set<string>();
+  const accounts: WinlogAccount[] = [];
+  for (const tokenId of ids) {
+    const invalid = (why: string) => new WinlogRuleError("winlog_token_invalid", `winlog token ${tokenId}: ${why}`);
+    if (seen.has(tokenId)) throw invalid("it is listed twice");
+    seen.add(tokenId);
+    const row = tx.select().from(tokens).where(eq(tokens.id, tokenId)).get();
+    if (!row) throw invalid("no such token");
+    if (!isDirectoryTokenType(row.type)) throw invalid(`it is a ${row.type} token, and a winlog sensor lists ad_account tokens only`);
+    if (row.status !== "active") throw invalid(`it is ${row.status}, so its events would be dropped: make it active, or remove it from the list`);
+    const config = adAccountConfigSchema.safeParse(row.config);
+    if (!config.success) throw invalid("its config is not an account this sensor can watch");
+    accounts.push({
+      token_id: tokenId,
+      sam: config.data.kind === "computer" ? `${config.data.sam_account_name}$` : config.data.sam_account_name,
+      kind: config.data.kind,
+    });
+  }
+  return { tokens: [...ids], accounts };
 }
 
 /** The 409 of a deployment asked for a cloud token (aws_keys, azure_config). */
