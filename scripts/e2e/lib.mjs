@@ -41,28 +41,53 @@ export function makeReporter() {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+/** The longest one 429 is waited out: the API's windows are one minute. */
+const MAX_RETRY_AFTER_S = 65;
+
+/**
+ * `fetch(url, init)`, and when the API answers 429, wait out its
+ * `Retry-After` (at most MAX_RETRY_AFTER_S; `fallbackS` when absent) and
+ * send it again, at most twice. A third 429 is returned to the caller,
+ * which fails on it: a request the limit keeps refusing is not a pass.
+ */
+export async function fetchPaced(url, init = {}, fallbackS = 5) {
+  for (let attempt = 0; ; attempt++) {
+    const res = await fetch(url, init);
+    if (res.status !== 429 || attempt >= 2) return res;
+    const wait = Math.min(Number(res.headers.get("retry-after")) || fallbackS, MAX_RETRY_AFTER_S);
+    await sleep(wait * 1000 + 250);
+  }
+}
+
 /**
  * Every suite, and the console it drives through the dev proxy, reaches the
  * API from 127.0.0.1, so they all share one 300-a-minute rate-limit bucket
  * (fixed one-minute window). A suite's own call that is answered 429 waits
- * out `Retry-After` and is sent again, at most three times.
+ * out `Retry-After` and is sent again, at most twice (fetchPaced).
  */
 export async function apiJson(path, init = {}) {
-  for (let attempt = 0; ; attempt++) {
-    const res = await fetch(`${API}${path}`, {
-      ...init,
-      headers: {
-        ...(init.body ? { "content-type": "application/json" } : {}),
-        authorization: `Bearer ${KEY}`,
-      },
-    });
-    if (res.status === 429 && attempt < 3) {
-      await sleep((Number(res.headers.get("retry-after")) || 5) * 1000 + 250);
-      continue;
-    }
-    if (!res.ok) throw new Error(`${path}: ${res.status}`);
-    return res.json();
-  }
+  const res = await fetchPaced(`${API}${path}`, {
+    ...init,
+    headers: {
+      ...(init.body ? { "content-type": "application/json" } : {}),
+      authorization: `Bearer ${KEY}`,
+    },
+  });
+  if (!res.ok) throw new Error(`${path}: ${res.status}`);
+  return res.json();
+}
+
+/**
+ * Counts the API's 429 answers to the console in a browser context: a
+ * check that passes while the console was refused has not shown what it
+ * claims. Answers a function that returns the count so far.
+ */
+export function count429(context) {
+  let n = 0;
+  context.on("response", (res) => {
+    if (res.status() === 429 && new URL(res.url()).pathname.startsWith("/api/")) n++;
+  });
+  return () => n;
 }
 
 /**
@@ -252,26 +277,24 @@ export function uniqueHostname(base) {
  * Enroll an agent named `hostname` through the API, with the enrollment
  * token the console itself shows (GET /agent-bootstrap). Enrollment is
  * limited to 10 a minute per address: a 429 waits out Retry-After, at most
- * three times. Answers `{ agentId, agentKey, reenrolled }`; `reenrolled`
+ * twice (fetchPaced). Answers `{ agentId, agentKey, reenrolled }`; `reenrolled`
  * is true when the enrollment replaced an enrolled agent's key (200).
  */
 export async function enrollAgent(hostname) {
   const { enrollmentToken } = await apiJson("/api/v1/agent-bootstrap");
   if (!enrollmentToken) throw new Error("the API has no F0_ENROLLMENT_TOKEN");
-  for (let attempt = 0; ; attempt++) {
-    const res = await fetch(`${API}/api/v1/agent/enroll`, {
+  const res = await fetchPaced(
+    `${API}/api/v1/agent/enroll`,
+    {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ enrollment_token: enrollmentToken, hostname, platform: "linux/amd64", version: "1.4.2" }),
-    });
-    if (res.status === 429 && attempt < 3) {
-      await sleep((Number(res.headers.get("retry-after")) || 10) * 1000 + 250);
-      continue;
-    }
-    if (!res.ok) throw new Error(`enroll ${hostname}: ${res.status} ${await res.text()}`);
-    const body = await res.json();
-    return { agentId: body.agent_id, agentKey: body.agent_key, reenrolled: res.status === 200 };
-  }
+    },
+    10,
+  );
+  if (!res.ok) throw new Error(`enroll ${hostname}: ${res.status} ${await res.text()}`);
+  const body = await res.json();
+  return { agentId: body.agent_id, agentKey: body.agent_key, reenrolled: res.status === 200 };
 }
 
 /**

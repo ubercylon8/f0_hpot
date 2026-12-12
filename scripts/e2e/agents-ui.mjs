@@ -28,7 +28,9 @@ import {
   apiJson,
   assignSensor,
   builtConsoleUnderCsp,
+  count429,
   enrollAgent,
+  fetchPaced,
   launchBrowser,
   loginPage,
   makeReporter,
@@ -53,26 +55,42 @@ const { enrollmentToken: ENROLL } = await apiJson("/api/v1/agent-bootstrap");
 
 const SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
 
+// The API's 429 answers to the console, in every browser context the suite
+// signs in: a check during which the console was refused fails, whatever
+// it checks, rather than pass on a page that did not load as it should.
+const refused = [];
+const watch429 = (context) => refused.push(count429(context));
+const total429 = () => refused.reduce((sum, n) => sum + n(), 0);
+
 async function check(name, fn) {
+  const before = total429();
+  let failure = null;
   try {
     await fn();
-    report(name, true);
   } catch (err) {
-    report(name, false, err instanceof Error ? err.message : String(err));
+    failure = err instanceof Error ? err.message : String(err);
   }
+  const limited = total429() - before;
+  const note = limited > 0 ? `the API answered the console 429 (rate limit) ${limited} time(s) during this check` : "";
+  if (failure === null && limited === 0) report(name, true);
+  else report(name, false, [failure, note].filter(Boolean).join("; "));
 }
 
 async function seed() {
-  const res = await fetch(`${process.env.F0_E2E_API ?? "http://127.0.0.1:18443"}/api/v1/agent/enroll`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      enrollment_token: ENROLL,
-      hostname: HOST,
-      platform: "linux/amd64",
-      version: "1.4.2",
-    }),
-  });
+  const res = await fetchPaced(
+    `${process.env.F0_E2E_API ?? "http://127.0.0.1:18443"}/api/v1/agent/enroll`,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        enrollment_token: ENROLL,
+        hostname: HOST,
+        platform: "linux/amd64",
+        version: "1.4.2",
+      }),
+    },
+    10,
+  );
   if (!res.ok) throw new Error(`enroll failed: ${res.status}`);
   return res.json();
 }
@@ -117,6 +135,7 @@ const seeded = await seed();
 const states = await seedSensorStates();
 const browser = await launchBrowser();
 const page = await loginPage(browser);
+watch429(page.context());
 let csp = null;
 try {
   await page.goto(`${CONSOLE}/agents`);
@@ -262,6 +281,7 @@ try {
 
   await check("the built console under the deployment CSP: Agents and its drawer, no violation", async () => {
     const ctx = await signedInContext(browser);
+    watch429(ctx);
     csp = await builtConsoleUnderCsp(ctx);
     const p = await ctx.newPage();
     p.setDefaultTimeout(15_000);
@@ -317,15 +337,20 @@ try {
 
   await check("fleet bulk retire: select two agents and retire permanently", async () => {
     const mk = async (h) => {
-      const r = await fetch(`${process.env.F0_E2E_API ?? "http://127.0.0.1:18443"}/api/v1/agent/enroll`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          enrollment_token: ENROLL,
-          hostname: h,
-          platform: "linux/amd64",
-        }),
-      });
+      const r = await fetchPaced(
+        `${process.env.F0_E2E_API ?? "http://127.0.0.1:18443"}/api/v1/agent/enroll`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            enrollment_token: ENROLL,
+            hostname: h,
+            platform: "linux/amd64",
+          }),
+        },
+        10,
+      );
+      if (!r.ok) throw new Error(`enroll ${h}: ${r.status}`);
       return r.json();
     };
     const h1 = `e2e-bulk-a-${RUN}`;
@@ -345,6 +370,12 @@ try {
       if ((await row(page, h).count()) !== 0) throw new Error(`${h} still in table`);
     }
   });
+
+  // One run sends about 400 requests to the API's 300-a-minute bucket, the
+  // console's page loads most of them (each load of this page asks for the
+  // agents, the releases, the keys, the certificates and the status three
+  // times). Before each section, wait for the window to have room for it.
+  await waitForRateBudget();
 
   await check("drawer: memo edit saves and shows in the fleet table", async () => {
     await row(page, HOST).click();
@@ -563,6 +594,8 @@ try {
     await page.keyboard.press("Escape");
   });
 
+  await waitForRateBudget();
+
   await check("releases card lists all 5 platform binaries", async () => {
     for (const f of ["linux-amd64", "linux-arm64", "darwin-amd64", "darwin-arm64", "windows-amd64.exe"]) {
       await page.locator(`text=f0-deception-agent-${f}`).first().waitFor();
@@ -673,6 +706,8 @@ try {
     }
   });
 
+  await waitForRateBudget();
+
   await check("live agent deploys a token to disk via the console (full loop)", async () => {
     // Removed on any exit of the suite, too (the home holds the agent's key).
     const home = makeTempDir("f0-agent-home-");
@@ -769,6 +804,7 @@ try {
     const subject = `CN=e2e\u202Esubj-${RUN}`;
     const at = new Date().toISOString();
     const ctx = await signedInContext(browser);
+    watch429(ctx);
     try {
       const p = await ctx.newPage();
       p.setDefaultTimeout(10_000);
@@ -863,7 +899,7 @@ try {
     if ((await row(page, HOST).count()) !== 0) throw new Error("agent still in table");
     // Its key must be dead now: a retired agent is told so definitively (410
     // Gone, so it stops its sensors), not 401 as for a wrong key.
-    const hb = await fetch(`${process.env.F0_E2E_API ?? "http://127.0.0.1:18443"}/api/v1/agent/heartbeat`, {
+    const hb = await fetchPaced(`${process.env.F0_E2E_API ?? "http://127.0.0.1:18443"}/api/v1/agent/heartbeat`, {
       method: "POST",
       headers: { "content-type": "application/json", authorization: `Bearer ${seeded.agent_key}` },
       body: JSON.stringify({ agent_id: seeded.agent_id }),
