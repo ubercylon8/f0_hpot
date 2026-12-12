@@ -17,6 +17,10 @@ type Trigger struct {
 	Severity string // low | medium | high
 	Detail   map[string]interface{}
 	SeenAt   time.Time
+	// EventID is the incident's eventId. "" lets the spool draw one; a
+	// sensor that can name its event (a log record) sets it, so the same
+	// event reported again is a duplicate at the API.
+	EventID string
 }
 
 // Reporter delivers triggers to the console pipeline.

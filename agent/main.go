@@ -160,22 +160,7 @@ func runAgent(ctx context.Context, state config.State) {
 		}
 	}()
 
-	report := func(t sensors.Trigger) {
-		detail := t.Detail
-		detail["sensor"] = t.Sensor
-		sourceIP, _ := detail["source_ip"].(string)
-		sp.Put(api.Incident{
-			TokenID:  t.TokenID,
-			Severity: t.Severity,
-			Event: map[string]interface{}{
-				"kind":      "agent",
-				"tokenHint": t.TokenID,
-				"timestamp": t.SeenAt.Format(time.RFC3339),
-				"sourceIp":  sourceIP,
-				"detail":    detail,
-			},
-		})
-	}
+	report := func(t sensors.Trigger) { sp.Put(incidentFor(t)) }
 
 	sensors.Register(sensors.HTTPLoginSensor{})
 	sensors.Register(sensors.SSHSensor{})
@@ -183,6 +168,7 @@ func runAgent(ctx context.Context, state config.State) {
 	sensors.Register(sensors.RDPSensor{})
 	sensors.Register(sensors.PlantedCredentialSensor{})
 	sensors.Register(sensors.FileWatchSensor{})
+	sensors.Register(sensors.WinlogSensor{})
 	// Every file the console can make this agent write (a deployment, a
 	// planted file) goes through one writer, its manifest kept with the
 	// keys; removals too.
@@ -280,6 +266,30 @@ func runAgent(ctx context.Context, state config.State) {
 // fails the agent still runs, spooling to a fresh private directory under
 // the system temp dir instead (not resumed after a restart), and failing
 // that, or if access to that directory cannot be restricted, to memory.
+// incidentFor is the incident a sensor's trigger is spooled as. Its
+// eventId is the trigger's own when the sensor set one (the same event
+// reported again is then a duplicate at the API), else the spool draws one.
+func incidentFor(t sensors.Trigger) api.Incident {
+	detail := t.Detail
+	if detail == nil {
+		detail = map[string]interface{}{}
+	}
+	detail["sensor"] = t.Sensor
+	sourceIP, _ := detail["source_ip"].(string)
+	return api.Incident{
+		TokenID:  t.TokenID,
+		Severity: t.Severity,
+		EventID:  t.EventID,
+		Event: map[string]interface{}{
+			"kind":      "agent",
+			"tokenHint": t.TokenID,
+			"timestamp": t.SeenAt.Format(time.RFC3339),
+			"sourceIp":  sourceIP,
+			"detail":    detail,
+		},
+	}
+}
+
 func openSpool() *spool.Spool {
 	dir, err := config.SpoolDir()
 	if err == nil {

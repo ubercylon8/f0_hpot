@@ -100,7 +100,7 @@ jobs:
               echo "::warning::$2 ended at its deadline with no failing input; running it once more"
             done
           }
-          for target in FuzzNTLMParse FuzzDER FuzzSMBFraming FuzzSMB1Conn FuzzSMB2Conn FuzzSMB2Session FuzzRDPConn FuzzRDPConnectionRequest FuzzTSRequest FuzzRDPCredSSP FuzzDecoyFiles FuzzSSHForwardTarget FuzzShellLine FuzzShellLineReader; do
+          for target in FuzzNTLMParse FuzzDER FuzzSMBFraming FuzzSMB1Conn FuzzSMB2Conn FuzzSMB2Session FuzzRDPConn FuzzRDPConnectionRequest FuzzTSRequest FuzzRDPCredSSP FuzzDecoyFiles FuzzSSHForwardTarget FuzzShellLine FuzzShellLineReader FuzzWinlogEvent; do
             fuzz ./internal/sensors "$target"
           done
 
