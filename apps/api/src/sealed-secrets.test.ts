@@ -26,7 +26,7 @@ import {
 import { aadFor, initSealing, SEALED_PREFIX, type Sealer } from "./sealing.js";
 import { buildServer, startServer } from "./server.js";
 import { loadBreadcrumbKey } from "./breadcrumbs/keys.js";
-import { breadcrumbContentForAgent, breadcrumbPassword, insertBreadcrumb, type NewBreadcrumb } from "./breadcrumbs/store.js";
+import { breadcrumbFilesForAgent, breadcrumbPassword, insertBreadcrumb, type NewBreadcrumb } from "./breadcrumbs/store.js";
 import Database from "better-sqlite3";
 
 // ---------------------------------------------------------------------------
@@ -1189,7 +1189,7 @@ describe("breadcrumb passwords", () => {
     const keyed = await start(masterKey());
     expect(storedFile(keyed.db, a.id).startsWith(SEALED_PREFIX)).toBe(true);
     expect(storedFile(keyed.db, a.id)).not.toContain(P1);
-    expect(breadcrumbContentForAgent(keyed.db, keyed.sealer, "agt_a", a.id)).toContain(P1);
+    expect(breadcrumbFilesForAgent(keyed.db, keyed.sealer, "agt_a", ["pending"]).find((f) => f.row.id === a.id)?.file).toContain(P1);
     expect(sealedAuditRows(keyed.db)[0]?.detail).toMatchObject({ "breadcrumbs.password": 1, "breadcrumbs.content": 1 });
     await stop(keyed);
     expect(foundOnDisk({ first: P1 })).toEqual([]);

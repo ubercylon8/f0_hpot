@@ -5,8 +5,10 @@
 import { and, asc, count, desc, eq, gt, inArray, isNotNull, isNull, lte, ne, notInArray, sql } from "drizzle-orm";
 import { check, index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 import {
+  ABANDONABLE_BREADCRUMB_STATES,
   breadcrumbStateSchema,
   DELIVERED_BREADCRUMB_STATES,
+  FINAL_BREADCRUMB_STATES,
   RETIRABLE_BREADCRUMB_STATES,
   type BreadcrumbState as SharedBreadcrumbState,
   type HostPlatform,
@@ -31,16 +33,16 @@ import { BREADCRUMB_KEY_STATE, isMasterDerived, passwordHmac, type BreadcrumbKey
  *   key id or content, except two functions. breadcrumbPassword, the one
  *   function that opens a password; its callers: the reveal route, behind
  *   `credentials:reveal`, and (Task 10) the NTLM check at ingest, which
- *   compares and returns nothing. breadcrumbContentForAgent, which opens the
- *   rendered file (it holds the password for most kinds) for the agent that
- *   plants it and no other; its one caller is the heartbeat delivery
+ *   compares and returns nothing. breadcrumbFilesForAgent, which opens the
+ *   rendered files (they hold the password for most kinds) for the agent
+ *   that plants them and no other; its one caller is the heartbeat delivery
  *   (deliver.ts). A test holds both to those callers.
  * - The file is rendered once, when the breadcrumb is planted, and stored
  *   sealed with its template version: delivery never renders again, so a
  *   later change to a template or a word list cannot change the bytes of a
  *   planted file (the agent would refuse its own file as changed).
- * - State changes follow BREADCRUMB_TRANSITIONS, and each names the agent
- *   and the states it may start from.
+ * - Every state change takes the states it may start from from
+ *   BREADCRUMB_TRANSITIONS (statesInto) and names the agent.
  * - Two rows under one key never share a password: the HMAC's index is
  *   unique, and a draw that repeats a stored password is drawn again.
  * - At every start rekeyBreadcrumbs moves rows to the current HMAC key and
@@ -75,7 +77,9 @@ import { BREADCRUMB_KEY_STATE, isMasterDerived, passwordHmac, type BreadcrumbKey
  * - `username`: 3 to 32 of `a-z 0-9 . _ -`, checked here;
  *   `username_folded` equals it (it is the column the lookups and the
  *   per-target unique index use, and captured names are folded to ASCII
- *   lower case before they are compared with it).
+ *   lower case before they are compared with it). The index holds only rows
+ *   in a state that is not final (FINAL_STATES): a retired, orphaned or
+ *   abandoned breadcrumb's user name may be planted again on its target.
  * - `content`: the rendered file, sealed (`breadcrumbs.content:<id>`,
  *   SEALED_COLUMNS); null for a row stored before files were stored (such a
  *   row is never delivered). `template_version`: RENDER_TEMPLATE_VERSION of
@@ -118,7 +122,9 @@ const breadcrumbs = sqliteTable(
     removalId: text("removal_id"),
   },
   (t) => [
-    uniqueIndex("breadcrumbs_target_username_idx").on(t.targetTokenId, t.usernameFolded),
+    uniqueIndex("breadcrumbs_target_username_live_idx")
+      .on(t.targetTokenId, t.usernameFolded)
+      .where(sql`state NOT IN ('retired', 'orphaned', 'abandoned')`),
     uniqueIndex("breadcrumbs_password_hmac_idx").on(t.passwordHmac),
     index("breadcrumbs_agent_idx").on(t.agentId),
     index("breadcrumbs_username_idx").on(t.usernameFolded),
@@ -364,11 +370,12 @@ export function getBreadcrumb(db: DbOrTx, id: string): BreadcrumbRecord | null {
   return db.select(RECORD_COLUMNS).from(breadcrumbs).where(eq(breadcrumbs.id, id)).get() ?? null;
 }
 
-/** Newest first, at most `limit` (1 to MAX_LIST_ROWS, default MAX_LIST_ROWS); every row, or one agent's, or some states. */
+/** Newest first, at most `limit` (1 to MAX_LIST_ROWS, default MAX_LIST_ROWS); every row, or one agent's, some states, some ids. */
 export function listBreadcrumbs(
   db: DbOrTx,
-  opts: { agentId?: string; states?: readonly BreadcrumbState[]; limit?: number } = {},
+  opts: { agentId?: string; states?: readonly BreadcrumbState[]; ids?: readonly string[]; limit?: number } = {},
 ): BreadcrumbRecord[] {
+  if (opts.ids !== undefined && opts.ids.length === 0) return [];
   const limit = Math.max(1, Math.min(MAX_LIST_ROWS, Math.floor(opts.limit ?? MAX_LIST_ROWS)));
   return db
     .select(RECORD_COLUMNS)
@@ -377,6 +384,7 @@ export function listBreadcrumbs(
       and(
         opts.agentId === undefined ? undefined : eq(breadcrumbs.agentId, opts.agentId),
         opts.states === undefined ? undefined : inArray(breadcrumbs.state, [...opts.states]),
+        opts.ids === undefined ? undefined : inArray(breadcrumbs.id, [...opts.ids]),
       ),
     )
     .orderBy(desc(breadcrumbs.createdAt), desc(breadcrumbs.id))
@@ -394,15 +402,26 @@ export function countBreadcrumbs(db: DbOrTx, agentId: string, states?: readonly 
   return row?.n ?? 0;
 }
 
-/** The breadcrumb planted for `targetTokenId` under this user name (folded), whatever its state. */
+/**
+ * The breadcrumb planted for `targetTokenId` under this user name (folded):
+ * the one in a state that is not final (there is at most one), else the
+ * newest final one, else null.
+ */
 export function findBreadcrumbByTargetUser(db: DbOrTx, targetTokenId: string, username: string): BreadcrumbRecord | null {
   return (
     db
       .select(RECORD_COLUMNS)
       .from(breadcrumbs)
       .where(and(eq(breadcrumbs.targetTokenId, targetTokenId), eq(breadcrumbs.usernameFolded, foldUsername(username))))
+      .orderBy(sql`${breadcrumbs.state} IN ('retired', 'orphaned', 'abandoned')`, desc(breadcrumbs.createdAt), desc(breadcrumbs.id))
       .get() ?? null
   );
+}
+
+/** Whether a breadcrumb that is not final holds this user name (folded) on `targetTokenId`. */
+export function usernameTaken(db: DbOrTx, targetTokenId: string, username: string): boolean {
+  const found = findBreadcrumbByTargetUser(db, targetTokenId, username);
+  return found !== null && !FINAL_STATES.includes(found.state as BreadcrumbState);
 }
 
 /** The most rows passwordCandidatesByUsername returns: the NTLM verification bound per incident. */
@@ -441,10 +460,12 @@ export function passwordCandidatesByUsername(
 export const MAX_STATE_ERROR = 500;
 
 /**
- * The state changes a breadcrumb may make, from each state. `retiring` is
- * entered only through beginRetire (which sets the removal id) and
- * `orphaned` only through orphanBreadcrumbsOfAgent; `retired` and
- * `orphaned` are final.
+ * The state changes a breadcrumb may make, from each state: the one source
+ * every state-changing function here takes its from-states from
+ * (statesInto). `retiring` is entered only through beginRetire (which sets
+ * the removal id), `orphaned` only through orphanBreadcrumbsOfAgent and
+ * `abandoned` only through abandonBreadcrumb; `retired`, `orphaned` and
+ * `abandoned` are final.
  *
  * - pending, planted, refused: delivered to the planting agent as a planted
  *   file; the agent's report moves it between planted (`running`) and
@@ -453,21 +474,34 @@ export const MAX_STATE_ERROR = 500;
  * - retired (removed, or nothing there) and retire_refused (the agent left
  *   the file: changed, not its own, refused), from the removal's result.
  * - orphaned: the planting agent was removed; no agent can remove the file.
+ * - abandoned: an operator gave up a refused retirement; the file was left
+ *   on the host.
  */
 export const BREADCRUMB_TRANSITIONS: Readonly<Record<BreadcrumbState, readonly BreadcrumbState[]>> = {
   pending: ["planted", "refused", "retiring", "orphaned"],
   planted: ["refused", "retiring", "orphaned"],
   refused: ["planted", "refused", "retiring", "orphaned"],
   retiring: ["retired", "retire_refused", "orphaned"],
-  retire_refused: ["retiring", "orphaned"],
+  retire_refused: ["retiring", "orphaned", "abandoned"],
   retired: [],
   orphaned: [],
+  abandoned: [],
 };
+
+/** The states BREADCRUMB_TRANSITIONS lets a breadcrumb go to `to` from. */
+export function statesInto(to: BreadcrumbState): BreadcrumbState[] {
+  return BREADCRUMB_STATES.filter((from) => BREADCRUMB_TRANSITIONS[from].includes(to));
+}
+
+/** The states a breadcrumb never leaves (no transition out); its path and user name are free again. */
+export const FINAL_STATES: readonly BreadcrumbState[] = FINAL_BREADCRUMB_STATES;
 
 /** The states a breadcrumb is delivered to its agent in (as a planted file). */
 export const DELIVERED_STATES: readonly BreadcrumbState[] = DELIVERED_BREADCRUMB_STATES;
-/** The states an operator may retire a breadcrumb from. */
+/** The states an operator may retire a breadcrumb from (statesInto("retiring"); a test holds them equal). */
 export const RETIRABLE_STATES: readonly BreadcrumbState[] = RETIRABLE_BREADCRUMB_STATES;
+/** The states an operator may abandon a breadcrumb from (statesInto("abandoned")). */
+export const ABANDONABLE_STATES: readonly BreadcrumbState[] = ABANDONABLE_BREADCRUMB_STATES;
 
 /** A change setBreadcrumbState makes: the ones an agent's report causes. */
 export type ReportedState = "planted" | "refused";
@@ -516,7 +550,7 @@ export function beginRetire(db: DbOrTx, id: string, at: Date, only: { agentId: s
   const result = db
     .update(breadcrumbs)
     .set({ state: "retiring", stateError: null, stateAt: at.toISOString(), removalId })
-    .where(and(eq(breadcrumbs.id, id), eq(breadcrumbs.agentId, only.agentId), inArray(breadcrumbs.state, [...RETIRABLE_STATES])))
+    .where(and(eq(breadcrumbs.id, id), eq(breadcrumbs.agentId, only.agentId), inArray(breadcrumbs.state, statesInto("retiring"))))
     .run();
   return result.changes > 0 ? removalId : null;
 }
@@ -546,7 +580,10 @@ export function settleRemoval(
   removalId: string,
   change: { state: "retired" | "retire_refused"; error?: string | null; at: Date },
 ): string | null {
-  const mine = and(eq(breadcrumbs.agentId, agentId), eq(breadcrumbs.removalId, removalId), eq(breadcrumbs.state, "retiring"));
+  // A removal settles a `retiring` row only, into a state the table allows from there.
+  const from = statesInto(change.state).filter((s) => s === "retiring");
+  assertTransitions(from, change.state);
+  const mine = and(eq(breadcrumbs.agentId, agentId), eq(breadcrumbs.removalId, removalId), inArray(breadcrumbs.state, from));
   const row = db.select({ id: breadcrumbs.id }).from(breadcrumbs).where(mine).get();
   if (!row) return null;
   const at = change.at.toISOString();
@@ -563,55 +600,88 @@ export function settleRemoval(
   return result.changes > 0 ? row.id : null;
 }
 
-/** The paths of the agent's breadcrumbs that are not retired or orphaned (a new one may not take one of them). */
-export function pathsInUse(db: DbOrTx, agentId: string): string[] {
+/** The agent's breadcrumbs that are not final, by id and path (a new one, or a sensor, may not take one of their paths). */
+export function pathsInUse(db: DbOrTx, agentId: string): { id: string; path: string }[] {
   return db
-    .select({ path: breadcrumbs.path })
+    .select({ id: breadcrumbs.id, path: breadcrumbs.path })
     .from(breadcrumbs)
-    .where(and(eq(breadcrumbs.agentId, agentId), notInArray(breadcrumbs.state, NOT_ORPHANABLE)))
-    .all()
-    .map((r) => r.path);
+    .where(and(eq(breadcrumbs.agentId, agentId), notInArray(breadcrumbs.state, [...FINAL_STATES])))
+    .all();
 }
 
-const NOT_ORPHANABLE: BreadcrumbState[] = ["retired", "orphaned"];
-
 /**
- * Every breadcrumb planted by `agentId` and not retired becomes `orphaned`
- * (its agent is gone: no agent can remove its file any more); the rows stay
- * and still attribute. Returns their ids.
+ * Every breadcrumb planted by `agentId` in a state that may become
+ * `orphaned` becomes it (its agent is gone: no agent can remove its file any
+ * more); the rows stay and still attribute. Returns their ids.
  */
 export function orphanBreadcrumbsOfAgent(db: DbOrTx, agentId: string, at: Date): string[] {
+  const from = statesInto("orphaned");
   const ids = db
     .select({ id: breadcrumbs.id })
     .from(breadcrumbs)
-    .where(and(eq(breadcrumbs.agentId, agentId), notInArray(breadcrumbs.state, NOT_ORPHANABLE)))
+    .where(and(eq(breadcrumbs.agentId, agentId), inArray(breadcrumbs.state, from)))
     .all()
     .map((r) => r.id);
   if (ids.length === 0) return [];
   db.update(breadcrumbs)
     .set({ state: "orphaned", stateAt: at.toISOString() })
-    .where(and(inArray(breadcrumbs.id, ids), notInArray(breadcrumbs.state, NOT_ORPHANABLE)))
+    .where(and(inArray(breadcrumbs.id, ids), inArray(breadcrumbs.state, from)))
     .run();
   return ids;
+}
+
+/**
+ * The operator's abandon: a row of `only.agentId` whose retirement was
+ * refused (statesInto("abandoned")) becomes `abandoned`, final; its error
+ * (why the file was left) stays. Returns whether a row changed.
+ */
+export function abandonBreadcrumb(db: DbOrTx, id: string, at: Date, only: { agentId: string }): boolean {
+  const result = db
+    .update(breadcrumbs)
+    .set({ state: "abandoned", stateAt: at.toISOString() })
+    .where(and(eq(breadcrumbs.id, id), eq(breadcrumbs.agentId, only.agentId), inArray(breadcrumbs.state, statesInto("abandoned"))))
+    .run();
+  return result.changes > 0;
 }
 
 // ---------------------------------------------------------------------------
 // The file
 
+/** A breadcrumb with its rendered file: the file opened, null when none is stored, or the SealError it did not open with. */
+export interface BreadcrumbFile {
+  row: BreadcrumbRecord;
+  file: string | null | SealError;
+}
+
 /**
- * The rendered file of breadcrumb `id`, opened, for the agent that plants it:
- * null when the row is not `agentId`'s, or has no stored file. Throws
- * SealError when the stored file does not open. Its one caller is the
- * heartbeat delivery (deliver.ts); a test holds it to that.
+ * The agent's breadcrumbs in `states`, oldest first, each with its rendered
+ * file opened, in one query: only `agentId`'s rows. A file that does not
+ * open is given as its SealError, for the caller to refuse that one alone.
+ * Its one caller is the heartbeat delivery (deliver.ts); a test holds it to
+ * that.
  */
-export function breadcrumbContentForAgent(db: DbOrTx, sealer: Sealer, agentId: string, id: string): string | null {
-  const row = db
-    .select({ content: breadcrumbs.content })
+export function breadcrumbFilesForAgent(
+  db: DbOrTx,
+  sealer: Sealer,
+  agentId: string,
+  states: readonly BreadcrumbState[],
+): BreadcrumbFile[] {
+  if (states.length === 0) return [];
+  return db
+    .select({ ...RECORD_COLUMNS, content: breadcrumbs.content })
     .from(breadcrumbs)
-    .where(and(eq(breadcrumbs.id, id), eq(breadcrumbs.agentId, agentId)))
-    .get();
-  if (!row || row.content === null) return null;
-  return sealer.open(row.content, aadFor("breadcrumbs", "content", id));
+    .where(and(eq(breadcrumbs.agentId, agentId), inArray(breadcrumbs.state, [...states])))
+    .orderBy(asc(breadcrumbs.createdAt), asc(breadcrumbs.id))
+    .all()
+    .map(({ content, ...row }) => {
+      if (content === null) return { row, file: null };
+      try {
+        return { row, file: sealer.open(content, aadFor("breadcrumbs", "content", row.id)) };
+      } catch (err) {
+        if (err instanceof SealError) return { row, file: err };
+        throw err;
+      }
+    });
 }
 
 // ---------------------------------------------------------------------------

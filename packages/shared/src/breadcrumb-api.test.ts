@@ -3,7 +3,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import { describe, expect, it } from "vitest";
-import { breadcrumbPlantSchema, breadcrumbSchema, DELIVERED_BREADCRUMB_STATES, RETIRABLE_BREADCRUMB_STATES } from "./index.js";
+import {
+  ABANDONABLE_BREADCRUMB_STATES,
+  breadcrumbAbandonSchema,
+  breadcrumbPlantSchema,
+  breadcrumbSchema,
+  breadcrumbStateSchema,
+  DELIVERED_BREADCRUMB_STATES,
+  FINAL_BREADCRUMB_STATES,
+  RETIRABLE_BREADCRUMB_STATES,
+} from "./index.js";
 
 const body = (over: Record<string, unknown> = {}) => ({
   kind: "ssh_config",
@@ -45,6 +54,7 @@ describe("the breadcrumb row", () => {
       kind: "ssh_config",
       path: "/home/alice/.ssh/config.old",
       tokenId: "abcdefghjkmn",
+      tokenStatus: "revoked",
       username: "svc_backup",
       target: { agentId: "agt_b", hostname: null, tokenId: "abcdefghjkmn", kind: "ssh", host: "srv02", port: 2222, present: false },
       state: "planted",
@@ -56,10 +66,19 @@ describe("the breadcrumb row", () => {
       password: "x".repeat(16),
     };
     expect(breadcrumbSchema.parse(row)).not.toHaveProperty("password");
+    expect(breadcrumbSchema.parse(row).tokenStatus).toBe("revoked");
+    expect(breadcrumbSchema.safeParse({ ...row, tokenStatus: "gone" }).success).toBe(false);
+    expect(breadcrumbAbandonSchema.parse({ breadcrumb: { ...row, state: "abandoned" }, note: "left" }).breadcrumb.state).toBe("abandoned");
   });
 
   it("is delivered while pending, planted or refused; retired from those and retire_refused", () => {
     expect([...DELIVERED_BREADCRUMB_STATES]).toEqual(["pending", "planted", "refused"]);
     expect([...RETIRABLE_BREADCRUMB_STATES]).toEqual(["pending", "planted", "refused", "retire_refused"]);
+  });
+
+  it("ends in retired, orphaned or abandoned; abandoned only from a refused retirement", () => {
+    expect([...FINAL_BREADCRUMB_STATES]).toEqual(["retired", "orphaned", "abandoned"]);
+    expect([...ABANDONABLE_BREADCRUMB_STATES]).toEqual(["retire_refused"]);
+    expect(breadcrumbStateSchema.options).toContain("abandoned");
   });
 });

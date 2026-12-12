@@ -2,11 +2,16 @@
  * Copyright 2026 The f0_hpot Authors
  * SPDX-License-Identifier: Apache-2.0
  */
+import { posix, win32 } from "node:path";
 import { inArray, max } from "drizzle-orm";
 import {
+  checkHostPath,
+  foldHostPathName,
   MAX_REMOVALS,
   type Breadcrumb,
   type BreadcrumbKind,
+  type BreadcrumbTokenStatus,
+  type HostPlatform,
   type RemovalResult,
   type SensorKind,
   type SensorState,
@@ -15,15 +20,14 @@ import type { DbOrTx } from "../alerts/outbox.js";
 import { safeText } from "../alerts/agent-monitor.js";
 import { hostLabel } from "../alerts/render.js";
 import { recordAudit, SYSTEM_ACTOR, type AuditActor } from "../audit.js";
-import { agents, agentSensors, incidents } from "../db/schema.js";
+import { agents, agentSensors, incidents, tokens } from "../db/schema.js";
 import { hostPathRefusal } from "../routes/agents.js";
-import { SealError, type Sealer } from "../sealing.js";
+import type { Sealer } from "../sealing.js";
 import {
   BREADCRUMB_TRANSITIONS,
-  breadcrumbContentForAgent,
+  breadcrumbFilesForAgent,
   countBreadcrumbs,
   DELIVERED_STATES,
-  getBreadcrumb,
   listBreadcrumbs,
   listRemovals,
   MAX_STATE_ERROR,
@@ -47,7 +51,69 @@ import {
  *   error to the agent. Its text is cleaned of control and line-breaking
  *   characters (safeText) and cut before it is stored, and never written to
  *   a log or an audit row.
+ * - What an agent's reports can write to the audit log is bounded
+ *   (BreadcrumbAuditThrottle): a change of state at most once a minute per
+ *   breadcrumb, a change of the error text alone at most once in ten
+ *   minutes, each row counting the changes not written since the last.
  */
+
+/** How often a breadcrumb's change of state driven by its agent (or a refused delivery) is audited, at most. */
+export const STATE_AUDIT_INTERVAL_MS = 60_000;
+/** How often a change of a breadcrumb's error text alone is audited, at most. */
+export const ERROR_AUDIT_INTERVAL_MS = 10 * 60_000;
+/** The most breadcrumbs the throttle remembers; the oldest are forgotten first (and audited at their next change). */
+const MAX_THROTTLED = 10_000;
+
+/**
+ * Which of a breadcrumb's report-driven changes get an audit row: a change
+ * of state when none was written for it in the last STATE_AUDIT_INTERVAL_MS,
+ * a change of its error text alone when none was in the last
+ * ERROR_AUDIT_INTERVAL_MS. `suppressed` is how many changes of that sort
+ * were not written since the last row, for the row being written. In
+ * memory: a restart audits the next change of each.
+ */
+export class BreadcrumbAuditThrottle {
+  private readonly seen = new Map<string, { state: number | null; stateSkipped: number; error: number | null; errorSkipped: number }>();
+
+  private entry(id: string) {
+    let e = this.seen.get(id);
+    if (e === undefined) {
+      if (this.seen.size >= MAX_THROTTLED) {
+        const oldest = this.seen.keys().next();
+        if (!oldest.done) this.seen.delete(oldest.value);
+      }
+      e = { state: null, stateSkipped: 0, error: null, errorSkipped: 0 };
+      this.seen.set(id, e);
+    }
+    return e;
+  }
+
+  /** A change of state of breadcrumb `id` at `at`: whether to audit it, and the changes skipped before it. */
+  state(id: string, at: number): { write: boolean; suppressed: number } {
+    const e = this.entry(id);
+    if (e.state !== null && at - e.state < STATE_AUDIT_INTERVAL_MS) {
+      e.stateSkipped += 1;
+      return { write: false, suppressed: 0 };
+    }
+    const suppressed = e.stateSkipped;
+    e.state = at;
+    e.stateSkipped = 0;
+    return { write: true, suppressed };
+  }
+
+  /** A change of breadcrumb `id`'s error text alone at `at`. */
+  error(id: string, at: number): { write: boolean; suppressed: number } {
+    const e = this.entry(id);
+    if (e.error !== null && at - e.error < ERROR_AUDIT_INTERVAL_MS) {
+      e.errorSkipped += 1;
+      return { write: false, suppressed: 0 };
+    }
+    const suppressed = e.errorSkipped;
+    e.error = at;
+    e.errorSkipped = 0;
+    return { write: true, suppressed };
+  }
+}
 
 /** The agent as delivery and the state changes need it. */
 export interface DeliveryAgent {
@@ -75,59 +141,72 @@ const agentActor = (agent: DeliveryAgent): AuditActor => ({
   role: null,
 });
 
-/** Mark a delivered breadcrumb refused by the API itself (it cannot be delivered), once, with an audit row. */
-function refuseDelivery(db: DbOrTx, row: BreadcrumbRecord, reason: string, at: Date): void {
+/**
+ * Mark a delivered breadcrumb refused by the API itself (it cannot be
+ * delivered), with its audit row as the throttle allows, in one
+ * transaction: the state and its row are written together or not at all.
+ */
+function refuseDelivery(db: DbOrTx, throttle: BreadcrumbAuditThrottle, row: BreadcrumbRecord, reason: string, at: Date): void {
   if (row.state === "refused" && row.stateError === reason) return;
-  const changed = setBreadcrumbState(db, row.id, { state: "refused", error: reason, at }, { agentId: row.agentId, from: deliveredTo("refused") });
-  if (!changed) return;
-  recordAudit(
-    db,
-    {
-      actor: SYSTEM_ACTOR,
-      action: "breadcrumb.state",
-      outcome: "error",
-      target: { type: "breadcrumb", id: row.id },
-      detail: { from: row.state, to: "refused", by: "api", reason },
-    },
-    at,
-  );
+  db.transaction((tx) => {
+    const changed = setBreadcrumbState(tx, row.id, { state: "refused", error: reason, at }, { agentId: row.agentId, from: deliveredTo("refused") });
+    if (!changed) return;
+    const audit = row.state === "refused" ? throttle.error(row.id, at.getTime()) : throttle.state(row.id, at.getTime());
+    if (!audit.write) return;
+    recordAudit(
+      tx,
+      {
+        actor: SYSTEM_ACTOR,
+        action: "breadcrumb.state",
+        outcome: "error",
+        target: { type: "breadcrumb", id: row.id },
+        detail: {
+          from: row.state,
+          to: "refused",
+          by: "api",
+          reason,
+          ...(row.state === "refused" ? { errorChanged: true } : {}),
+          ...(audit.suppressed > 0 ? { suppressed: audit.suppressed } : {}),
+        },
+      },
+      at,
+    );
+  });
 }
 
 /**
- * The planted-file sensors of `agent`'s delivered breadcrumbs, oldest first.
- * Each path is checked again by the host path rules of the agent's platform
- * now (it may have been re-enrolled on another system); a refused path, a
- * row with no stored file or one whose file does not open is not delivered
- * and is marked refused with the reason. At most `limit`.
+ * The planted-file sensors of `agent`'s delivered breadcrumbs, oldest first,
+ * read with their files in one query. Each path is checked again by the
+ * host path rules of the agent's platform now (it may have been
+ * re-enrolled on another system); a refused path, a row with no stored file
+ * or one whose file does not open is not delivered and is marked refused
+ * with the reason. At most `limit`.
  */
 export function breadcrumbSensors(
   db: DbOrTx,
   sealer: Sealer,
+  throttle: BreadcrumbAuditThrottle,
   agent: DeliveryAgent,
   at: Date,
   limit: number,
 ): BreadcrumbSensor[] {
-  const rows = listBreadcrumbs(db, { agentId: agent.id, states: DELIVERED_STATES }).reverse();
   const out: BreadcrumbSensor[] = [];
-  for (const row of rows) {
+  for (const { row, file } of breadcrumbFilesForAgent(db, sealer, agent.id, DELIVERED_STATES)) {
     if (out.length >= limit) break;
     const refused = hostPathRefusal(agent.platform, row.path);
     if (refused !== null) {
-      refuseDelivery(db, row, `refused by the host path rules: ${refused.body.reason ?? refused.body.error}`, at);
+      refuseDelivery(db, throttle, row, `refused by the host path rules: ${refused.body.reason ?? refused.body.error}`, at);
       continue;
     }
-    let content: string | null;
-    try {
-      content = breadcrumbContentForAgent(db, sealer, agent.id, row.id);
-    } catch (err) {
-      if (!(err instanceof SealError)) throw err;
-      refuseDelivery(db, row, "the stored file does not open: retire this breadcrumb and plant a new one", at);
+    if (file === null) {
+      refuseDelivery(db, throttle, row, "no file is stored for this breadcrumb: retire it and plant a new one", at);
       continue;
     }
-    if (content === null) {
-      refuseDelivery(db, row, "no file is stored for this breadcrumb: retire it and plant a new one", at);
+    if (typeof file !== "string") {
+      refuseDelivery(db, throttle, row, "the stored file does not open: retire this breadcrumb and plant a new one", at);
       continue;
     }
+    const content = file;
     out.push({
       id: row.id,
       kind: "planted_credential",
@@ -153,17 +232,30 @@ const BREADCRUMB_ID = /^brc_[0-9a-z]{1,60}$/;
 /**
  * The states the agent reported for its breadcrumbs (ids `brc_…`): `running`
  * is planted, `failed` refused with the agent's error. Only the agent's own
- * rows in a delivered state change, and only when the state or the error
- * differs; each change has a `breadcrumb.state` audit row (from, to: never
- * the agent's text). Returns how many reports were ignored (another agent's
- * row, an unknown id, a row no longer delivered).
+ * rows in a delivered state change (read in one query), and only when the
+ * state or the error differs. A change has a `breadcrumb.state` audit row
+ * (from, to: never the agent's text) as the throttle allows: a change of
+ * state at most once a minute per breadcrumb, a change of the error text
+ * alone (`errorChanged`) at most once in ten minutes, with `suppressed`, the
+ * changes not written since. Returns how many reports were ignored (another
+ * agent's row, an unknown id, a row no longer delivered).
  */
-export function recordBreadcrumbStates(tx: DbOrTx, agent: DeliveryAgent, states: readonly SensorState[], at: Date): number {
+export function recordBreadcrumbStates(
+  tx: DbOrTx,
+  throttle: BreadcrumbAuditThrottle,
+  agent: DeliveryAgent,
+  states: readonly SensorState[],
+  at: Date,
+): number {
+  const reported = states.filter((s) => s.id.startsWith("brc_"));
+  const wanted = [...new Set(reported.map((s) => s.id).filter((id) => BREADCRUMB_ID.test(id)))];
+  const rows = new Map(
+    listBreadcrumbs(tx, { agentId: agent.id, states: DELIVERED_STATES, ids: wanted }).map((r) => [r.id, r] as const),
+  );
   let ignored = 0;
-  for (const s of states) {
-    if (!s.id.startsWith("brc_")) continue;
-    const row = BREADCRUMB_ID.test(s.id) ? getBreadcrumb(tx, s.id) : null;
-    if (!row || row.agentId !== agent.id || !DELIVERED_STATES.includes(row.state as BreadcrumbState)) {
+  for (const s of reported) {
+    const row = rows.get(s.id);
+    if (row === undefined) {
       ignored += 1;
       continue;
     }
@@ -171,6 +263,11 @@ export function recordBreadcrumbStates(tx: DbOrTx, agent: DeliveryAgent, states:
     const error = to === "planted" ? null : safeText(s.error ?? "", MAX_STATE_ERROR) || "the agent reported a failure";
     if (row.state === to && row.stateError === error) continue;
     if (!setBreadcrumbState(tx, row.id, { state: to, error, at }, { agentId: agent.id, from: deliveredTo(to) })) continue;
+    // A report naming one breadcrumb twice is taken as it changes it.
+    rows.set(row.id, { ...row, state: to, stateError: error });
+    const errorOnly = row.state === to;
+    const audit = errorOnly ? throttle.error(row.id, at.getTime()) : throttle.state(row.id, at.getTime());
+    if (!audit.write) continue;
     recordAudit(
       tx,
       {
@@ -178,7 +275,12 @@ export function recordBreadcrumbStates(tx: DbOrTx, agent: DeliveryAgent, states:
         action: "breadcrumb.state",
         outcome: to === "planted" ? "ok" : "error",
         target: { type: "breadcrumb", id: row.id },
-        detail: { from: row.state, to },
+        detail: {
+          from: row.state,
+          to,
+          ...(errorOnly ? { errorChanged: true } : {}),
+          ...(audit.suppressed > 0 ? { suppressed: audit.suppressed } : {}),
+        },
       },
       at,
     );
@@ -222,11 +324,37 @@ export function applyRemovalResults(tx: DbOrTx, agent: DeliveryAgent, results: r
   return ignored;
 }
 
+/** A path in the form two paths of one agent are compared in: the host path rule's normal form, case-folded off Unix. */
+export function comparablePath(platform: HostPlatform, path: string): string {
+  const checked = checkHostPath(platform, path);
+  const normal = checked.ok ? checked.path : path;
+  return platform === "unix" ? normal : foldHostPathName(normal);
+}
+
+/**
+ * Whether a sensor of `kind` whose config path is `sensorPath` uses the file
+ * at `filePath`, as the agent decides before it removes a file (agent
+ * main.go, sensorUses): a planted_credential or file_watch at the same
+ * path, or a file_watch on its directory. Such a sensor stops the agent
+ * from removing the file, and a breadcrumb planted there would collide.
+ */
+export function sensorUsesPath(platform: HostPlatform, kind: string, sensorPath: string, filePath: string): boolean {
+  if (kind !== "planted_credential" && kind !== "file_watch") return false;
+  const sensor = comparablePath(platform, sensorPath);
+  const file = comparablePath(platform, filePath);
+  if (sensor === file) return true;
+  if (kind !== "file_watch") return false;
+  const dir = (platform === "windows" ? win32 : posix).dirname(file);
+  return dir !== file && dir === sensor;
+}
+
 /**
  * Rows as the API shows them: no secret column. `target.present`: a sensor
  * of the target agent carries the target token now; `target.hostname`: the
  * target agent's host name now (null when it is gone); `lastAccessAt`: the
- * newest incident on the breadcrumb's own token.
+ * newest incident on the breadcrumb's own token; `tokenStatus`: that token's
+ * status now (`missing` once hard-deleted), so a breadcrumb whose reads are
+ * no longer recorded is shown as such.
  */
 export function toBreadcrumbRows(db: DbOrTx, rows: readonly BreadcrumbRecord[]): Breadcrumb[] {
   if (rows.length === 0) return [];
@@ -257,6 +385,18 @@ export function toBreadcrumbRows(db: DbOrTx, rows: readonly BreadcrumbRecord[]):
       .all()
       .map((r) => [r.tokenId, r.at] as const),
   );
+  const tokenStatus = new Map(
+    db
+      .select({ id: tokens.id, status: tokens.status })
+      .from(tokens)
+      .where(inArray(tokens.id, [...new Set(rows.map((r) => r.tokenId))]))
+      .all()
+      .map((t) => [t.id, t.status] as const),
+  );
+  const statusOf = (tokenId: string): BreadcrumbTokenStatus => {
+    const status = tokenStatus.get(tokenId);
+    return status === "active" || status === "paused" || status === "revoked" ? status : "missing";
+  };
   const iso = (v: string | null | undefined): string | null => {
     if (v == null) return null;
     const t = Date.parse(v);
@@ -269,6 +409,7 @@ export function toBreadcrumbRows(db: DbOrTx, rows: readonly BreadcrumbRecord[]):
     kind: r.kind as BreadcrumbKind,
     path: r.path,
     tokenId: r.tokenId,
+    tokenStatus: statusOf(r.tokenId),
     username: r.username,
     target: {
       agentId: r.targetAgentId,

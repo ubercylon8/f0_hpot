@@ -442,11 +442,15 @@ export function migrate(db: Db): void {
       CONSTRAINT breadcrumbs_password_hmac_hex
         CHECK (length(password_hmac) = 64 AND password_hmac NOT GLOB '*[^0-9a-f]*')
     );
-    CREATE UNIQUE INDEX IF NOT EXISTS breadcrumbs_target_username_idx ON breadcrumbs (target_token_id, username_folded);
+    DROP INDEX IF EXISTS breadcrumbs_target_username_idx;
+    CREATE UNIQUE INDEX IF NOT EXISTS breadcrumbs_target_username_live_idx ON breadcrumbs (target_token_id, username_folded) WHERE state NOT IN ('retired', 'orphaned', 'abandoned');
     CREATE UNIQUE INDEX IF NOT EXISTS breadcrumbs_password_hmac_idx ON breadcrumbs (password_hmac);
     CREATE INDEX IF NOT EXISTS breadcrumbs_agent_idx ON breadcrumbs (agent_id);
     CREATE INDEX IF NOT EXISTS breadcrumbs_username_idx ON breadcrumbs (username_folded);
   `);
+  // One user name per target among breadcrumbs that are not final
+  // (retired, orphaned, abandoned: their user names are free again). The
+  // index of earlier builds held every row; it is dropped above.
   // A table made by an earlier build of this branch lacks it (and has the
   // older user-name check; insertBreadcrumb applies the current rule).
   addColumnIfMissing(client, "breadcrumbs", "password_unusable", "password_unusable TEXT");

@@ -17,7 +17,11 @@ import { tokenIdSchema } from "./token.js";
  * it: its error), `retiring` (a removal was sent), `retired` (removed, or
  * nothing was there), `retire_refused` (the agent left the file: its error
  * says why), `orphaned` (the planting agent was removed: the file, if any,
- * stays on its host and no agent can remove it).
+ * stays on its host and no agent can remove it), `abandoned` (an operator
+ * gave up a refused retirement: the file was left on the host, and the
+ * breadcrumb's path and user name are free again).
+ *
+ * `retired`, `orphaned` and `abandoned` are final.
  */
 export const breadcrumbStateSchema = z.enum([
   "pending",
@@ -27,6 +31,7 @@ export const breadcrumbStateSchema = z.enum([
   "retired",
   "retire_refused",
   "orphaned",
+  "abandoned",
 ]);
 export type BreadcrumbState = z.infer<typeof breadcrumbStateSchema>;
 
@@ -40,6 +45,22 @@ export const RETIRABLE_BREADCRUMB_STATES = [
   "refused",
   "retire_refused",
 ] as const satisfies readonly BreadcrumbState[];
+
+/** The states a breadcrumb never leaves; its path and user name are free for another. */
+export const FINAL_BREADCRUMB_STATES = ["retired", "orphaned", "abandoned"] as const satisfies readonly BreadcrumbState[];
+
+/** The states an operator may abandon a breadcrumb from: its retirement was refused. */
+export const ABANDONABLE_BREADCRUMB_STATES = ["retire_refused"] as const satisfies readonly BreadcrumbState[];
+
+/**
+ * The status of a breadcrumb's own reference token now. Reads of the planted
+ * file are reported against it: when it is not `active` (paused or revoked:
+ * the API answers the agent's report 404; `missing`, hard-deleted: 422
+ * token_not_assigned) they are not recorded, and the breadcrumb is broken
+ * as a tripwire, though its credential still leads to the target sensor.
+ */
+export const breadcrumbTokenStatusSchema = z.enum(["active", "paused", "revoked", "missing"]);
+export type BreadcrumbTokenStatus = z.infer<typeof breadcrumbTokenStatusSchema>;
 
 /**
  * A breadcrumb's user name as the API stores it: 3 to 32 of a-z, 0-9, `.`,
@@ -85,6 +106,8 @@ export const breadcrumbSchema = z.object({
   path: z.string(),
   /** The breadcrumb's own reference token: its planted file's detections are incidents on it. */
   tokenId: z.string(),
+  /** That token's status now: anything but `active` means reads of the file are not recorded. */
+  tokenStatus: breadcrumbTokenStatusSchema,
   username: z.string(),
   target: z.object({
     agentId: z.string(),
@@ -109,6 +132,15 @@ export const breadcrumbSchema = z.object({
 export type Breadcrumb = z.infer<typeof breadcrumbSchema>;
 
 export const breadcrumbListSchema = z.array(breadcrumbSchema);
+
+/**
+ * POST /api/v1/breadcrumbs/:id/abandon (agents:write; no body), allowed from
+ * ABANDONABLE_BREADCRUMB_STATES only: the breadcrumb becomes `abandoned`,
+ * final, and `note` says that its file was left on the host and why (the
+ * refused retirement's error).
+ */
+export const breadcrumbAbandonSchema = z.object({ breadcrumb: breadcrumbSchema, note: z.string() });
+export type BreadcrumbAbandon = z.infer<typeof breadcrumbAbandonSchema>;
 
 /** POST /api/v1/breadcrumbs/:id/reveal: the password alone. */
 export const breadcrumbRevealSchema = z.strictObject({ password: z.string() });

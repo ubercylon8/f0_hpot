@@ -7,9 +7,16 @@ import { Writable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { desc, eq } from "drizzle-orm";
 import type { FastifyInstance, LightMyRequestResponse } from "fastify";
-import { breadcrumbListSchema, breadcrumbSchema, MAX_AGENT_SENSORS, type Breadcrumb } from "@f0/deception-shared";
+import {
+  breadcrumbAbandonSchema,
+  breadcrumbListSchema,
+  breadcrumbSchema,
+  MAX_AGENT_SENSORS,
+  type Breadcrumb,
+} from "@f0/deception-shared";
+import type Database from "better-sqlite3";
 import type { Db } from "./db/index.js";
-import { auditLog, tokens } from "./db/schema.js";
+import { agentDeployments, auditLog, tokens } from "./db/schema.js";
 import { buildServer } from "./server.js";
 import { agentFixture, bearer, makeKey, type AgentFixture } from "./test-helpers.js";
 import { REVEALS_PER_MINUTE } from "./vault.js";
@@ -83,7 +90,7 @@ async function saveSensors(app: FastifyInstance, admin: Record<string, string>, 
   return app.inject({ method: "PUT", url: `/api/v1/agents/${agentId}/sensors`, headers: admin, payload: { sensors } });
 }
 
-async function setup(): Promise<Stack> {
+async function setup(opts: { now?: () => number } = {}): Promise<Stack> {
   let text = "";
   const logStream = new Writable({
     write(chunk, _enc, cb) {
@@ -91,7 +98,7 @@ async function setup(): Promise<Stack> {
       cb();
     },
   });
-  const built = buildServer({ dbPath: ":memory:", logStream });
+  const built = buildServer({ dbPath: ":memory:", logStream, ...(opts.now ? { now: opts.now } : {}) });
   open.push(built.app);
   await built.app.ready();
   const admin = bearer(ADMIN);
@@ -356,10 +363,13 @@ describe("planting", () => {
 
 describe("states and removals", () => {
   it("records the state the agent reports", async () => {
-    const s = await setup();
+    let t = Date.parse("2026-12-12T10:00:00.000Z");
+    const s = await setup({ now: () => t });
     const row = await planted(s);
     await heartbeat(s.app, s.a, { sensors: [stateReport(row.id, "running")] });
     expect(await one(s, row.id)).toMatchObject({ state: "planted", stateError: null });
+    // A minute on (a change of state is audited at most once a minute).
+    t += 61_000;
     const error = "path refused (exists_not_ours): /home/alice/notes/x.txt exists and this agent did not create it";
     await heartbeat(s.app, s.a, { sensors: [stateReport(row.id, "failed", error)] });
     const refused = await one(s, row.id);
@@ -648,5 +658,302 @@ describe("an attacker's view", () => {
       await s.app.close();
       open.pop();
     }
+  });
+});
+
+describe("the first review", () => {
+  const enroll = (s: Stack, hostname: string) =>
+    s.app.inject({
+      method: "POST",
+      url: "/api/v1/agent/enroll",
+      payload: { enrollment_token: process.env.F0_ENROLLMENT_TOKEN, hostname, platform: "linux/amd64" },
+    });
+  const reenroll = (s: Stack, agentId: string, headers: Record<string, string>) =>
+    s.app.inject({ method: "POST", url: `/api/v1/agents/${agentId}/reenroll`, headers });
+  const beatAs = (s: Stack, agentId: string, agentKey: string) =>
+    s.app.inject({
+      method: "POST",
+      url: "/api/v1/agent/heartbeat",
+      headers: bearer(agentKey),
+      payload: { agent_id: agentId, host_writes: HOST_WRITES_OK },
+    });
+
+  it("an operator cannot take a planted password through a re-enrolment (the reviewer's chain)", async () => {
+    const s = await setup();
+    const row = await planted(s);
+    const password = await passwordOf(s, row.id);
+    const operator = bearer(makeKey(s.db, "operator").key);
+    // The chain: the enrolment token, the re-enrol window, an enrolment, a heartbeat.
+    const boot = await s.app.inject({ method: "GET", url: "/api/v1/agent-bootstrap", headers: operator });
+    expect(boot.statusCode).toBe(200);
+    const refused = await reenroll(s, s.a.agentId, operator);
+    expect(refused.statusCode).toBe(403);
+    expect(refused.json()).toMatchObject({ error: "breadcrumbs_delivered" });
+    expect(refused.json().message).toContain("credentials:reveal");
+    expect(refused.json().message).toContain("retire");
+    expect(auditRows(s.db, "agent.reenroll_open")[0]).toMatchObject({
+      outcome: "denied",
+      detail: { reason: "permission", permission: "credentials:reveal" },
+    });
+    const taken = await enroll(s, "ws01");
+    expect(taken.statusCode).toBe(409);
+    expect(taken.body).not.toContain(password);
+
+    // Someone who may reveal credentials may open it; the rows name what the new key receives.
+    const analystOperator = bearer(makeKey(s.db, "admin").key);
+    const opened = await reenroll(s, s.a.agentId, analystOperator);
+    expect(opened.statusCode).toBe(200);
+    expect(auditRows(s.db, "agent.reenroll_open")[0]).toMatchObject({
+      outcome: "ok",
+      detail: { breadcrumbs: [row.id], breadcrumbCount: 1 },
+    });
+    // While the window is open no breadcrumb is planted on the agent.
+    const during = await plant(s, sshPlant(s));
+    expect(during.statusCode).toBe(409);
+    expect(during.json()).toMatchObject({ error: "reenroll_open" });
+    const again = await enroll(s, "ws01");
+    expect(again.statusCode).toBe(200);
+    const { agent_id, agent_key } = again.json() as { agent_id: string; agent_key: string };
+    expect(agent_id).toBe(s.a.agentId);
+    expect(auditRows(s.db, "agent.enroll")[0]?.detail).toMatchObject({ reenrolled: true, breadcrumbs: [row.id], breadcrumbCount: 1 });
+    const beat = await beatAs(s, agent_id, agent_key);
+    expect(beat.body).toContain(password);
+
+    // An agent whose breadcrumbs are all retiring (no file is delivered) may be re-enrolled by an operator.
+    await retire(s, row.id);
+    const after = await reenroll(s, s.a.agentId, operator);
+    expect(after.statusCode).toBe(200);
+  });
+
+  it("a newly enrolled agent, or one enrolled again after its removal, receives no other agent's breadcrumb", async () => {
+    const s = await setup();
+    const row = await planted(s);
+    const password = await passwordOf(s, row.id);
+    const fresh = await enroll(s, "ws05");
+    expect(fresh.statusCode).toBe(201);
+    const f = fresh.json() as { agent_id: string; agent_key: string };
+    expect((await beatAs(s, f.agent_id, f.agent_key)).body).not.toContain(password);
+    // The same host name in another case or with spaces is the enrolled host: refused.
+    for (const name of ["WS01", " ws01 "]) expect((await enroll(s, name)).statusCode).toBe(409);
+    // Removed, then enrolled again: a new agent, and the breadcrumb is orphaned, never delivered.
+    expect((await s.app.inject({ method: "DELETE", url: `/api/v1/agents/${s.a.agentId}`, headers: s.admin })).statusCode).toBe(200);
+    const back = await enroll(s, "ws01");
+    expect(back.statusCode).toBe(201);
+    const k = back.json() as { agent_id: string; agent_key: string };
+    expect(k.agent_id).not.toBe(s.a.agentId);
+    const beat = await beatAs(s, k.agent_id, k.agent_key);
+    expect(beat.body).not.toContain(password);
+    expect(beat.body).not.toContain(row.id);
+  });
+
+  it("a compromised agent cannot flood the audit log (the reviewer's loop)", async () => {
+    let t = Date.parse("2026-12-12T10:00:00.000Z");
+    const s = await setup({ now: () => t });
+    const ids: string[] = [];
+    for (let i = 0; i < MAX_AGENT_SENSORS; i++) ids.push((await planted(s)).id);
+    const stateRows = () => auditRows(s.db, "breadcrumb.state");
+    const beat = async (state: "running" | "failed", error?: string) => {
+      await heartbeat(s.app, s.a, { sensors: ids.map((id) => stateReport(id, state, error)) });
+      t += 1000;
+    };
+    // Ten beats, the error text new each time (the reviewer's loop wrote 640
+    // rows): one row per breadcrumb for its change of state, one for the first
+    // change of its text alone; the row keeps the newest text.
+    for (let i = 0; i < 10; i++) await beat("failed", `no room ${i}`);
+    expect(stateRows()).toHaveLength(2 * MAX_AGENT_SENSORS);
+    expect(stateRows()[0]?.detail).toEqual({ from: "refused", to: "refused", errorChanged: true });
+    expect((await one(s, ids[0]!)).stateError).toBe("no room 9");
+    // Ten beats flapping within the minute: nothing more.
+    for (let i = 0; i < 10; i++) await beat(i % 2 === 0 ? "running" : "failed", "no room");
+    expect(stateRows()).toHaveLength(2 * MAX_AGENT_SENSORS);
+    expect((await one(s, ids[0]!)).state).toBe("refused");
+    // A minute on: one row each, counting the changes not written.
+    t += 61_000;
+    await beat("running");
+    expect(stateRows()).toHaveLength(3 * MAX_AGENT_SENSORS);
+    expect(stateRows()[0]?.detail).toEqual({ from: "refused", to: "planted", suppressed: 10 });
+    // A change of error text alone: written at most once per breadcrumb per 10 minutes.
+    t += 20 * 60_000;
+    await beat("failed", "a");
+    expect(stateRows()).toHaveLength(4 * MAX_AGENT_SENSORS);
+    t += 60_000;
+    await beat("failed", "b");
+    expect(stateRows()).toHaveLength(5 * MAX_AGENT_SENSORS);
+    expect(stateRows()[0]?.detail).toEqual({ from: "refused", to: "refused", errorChanged: true, suppressed: 8 });
+    t += 60_000;
+    await beat("failed", "c");
+    expect(stateRows()).toHaveLength(5 * MAX_AGENT_SENSORS);
+    expect((await one(s, ids[0]!)).stateError).toBe("c");
+    t += 10 * 60_000;
+    await beat("failed", "d");
+    expect(stateRows()).toHaveLength(6 * MAX_AGENT_SENSORS);
+    expect(stateRows()[0]?.detail).toEqual({ from: "refused", to: "refused", errorChanged: true, suppressed: 1 });
+    expect(JSON.stringify(stateRows())).not.toContain("no room");
+  });
+
+  it("an agent that keeps reporting a breadcrumb the API refuses to deliver writes a row a minute at most", async () => {
+    let t = Date.parse("2026-12-12T10:00:00.000Z");
+    const s = await setup({ now: () => t });
+    const row = await planted(s);
+    // Re-enrolled as Windows: the Unix path is refused at delivery.
+    expect((await reenroll(s, s.a.agentId, s.admin)).statusCode).toBe(200);
+    const win = await s.app.inject({
+      method: "POST",
+      url: "/api/v1/agent/enroll",
+      payload: { enrollment_token: process.env.F0_ENROLLMENT_TOKEN, hostname: "ws01", platform: "windows/amd64" },
+    });
+    const k = win.json() as { agent_id: string; agent_key: string };
+    const a = { ...s.a, agentKey: k.agent_key };
+    for (let i = 0; i < 10; i++) {
+      await heartbeat(s.app, a, { sensors: [stateReport(row.id, "running")] });
+      t += 1000;
+    }
+    expect(auditRows(s.db, "breadcrumb.state").length).toBeLessThanOrEqual(2);
+    expect((await one(s, row.id)).state).toBe("refused");
+  });
+
+  it("refusing a delivery writes the state and its audit row together, or neither", async () => {
+    let t = Date.parse("2026-12-12T10:00:00.000Z");
+    const s = await setup({ now: () => t });
+    const row = await planted(s);
+    await heartbeat(s.app, s.a, { sensors: [stateReport(row.id, "running")] });
+    // Past the minute in which a second change of state would not be audited.
+    t += 61_000;
+    const client = (s.db as unknown as { $client: Database.Database }).$client;
+    client.exec(
+      "CREATE TRIGGER no_state_audit BEFORE INSERT ON audit_log WHEN NEW.action = 'breadcrumb.state' BEGIN SELECT RAISE(ABORT, 'audit refused'); END",
+    );
+    await reenroll(s, s.a.agentId, s.admin);
+    const win = await s.app.inject({
+      method: "POST",
+      url: "/api/v1/agent/enroll",
+      payload: { enrollment_token: process.env.F0_ENROLLMENT_TOKEN, hostname: "ws01", platform: "windows/amd64" },
+    });
+    const k = win.json() as { agent_id: string; agent_key: string };
+    const res = await s.app.inject({
+      method: "POST",
+      url: "/api/v1/agent/heartbeat",
+      headers: bearer(k.agent_key),
+      payload: { agent_id: k.agent_id, host_writes: HOST_WRITES_OK },
+    });
+    expect(res.statusCode).toBe(500);
+    expect((await one(s, row.id)).state).toBe("planted");
+  });
+
+  it("a sensor save may not take a live breadcrumb's path, and a plant may not take a sensor's or a deployment's", async () => {
+    const s = await setup();
+    const row = await planted(s, { path: "/home/alice/notes/vpn.txt" });
+    const at = async (sensor: Record<string, unknown>) => saveSensors(s.app, s.admin, s.a.agentId, [sensor]);
+    for (const sensor of [
+      { kind: "planted_credential", enabled: true, config: { path: "/home/alice/notes/vpn.txt" } },
+      { kind: "file_watch", enabled: true, config: { path: "/home/alice//notes/vpn.txt" } },
+      { kind: "file_watch", enabled: true, config: { path: "/home/alice/notes" } },
+    ]) {
+      const res = await at(sensor);
+      expect(res.statusCode, JSON.stringify(sensor)).toBe(409);
+      expect(res.json()).toMatchObject({ error: "breadcrumb_path" });
+      expect(res.json().message).toContain(row.id);
+    }
+    expect((await at({ kind: "file_watch", enabled: true, config: { path: "/home/alice/other" } })).statusCode).toBe(200);
+    // The other way round.
+    expect((await at({ kind: "file_watch", enabled: true, config: { path: "/home/alice/watched" } })).statusCode).toBe(200);
+    for (const path of ["/home/alice/watched", "/home/alice/watched/keys.txt"]) {
+      const res = await plant(s, sshPlant(s, { path }));
+      expect(res.statusCode, path).toBe(409);
+      expect(res.json()).toMatchObject({ error: "path_in_use" });
+    }
+    s.db
+      .insert(agentDeployments)
+      .values({ id: "dep_x", agentId: s.a.agentId, tokenId: "tok_x", kind: "file", targetDir: "/home/alice/docs", filename: "q3.docx" })
+      .run();
+    const dep = await plant(s, sshPlant(s, { path: "/home/alice/docs/q3.docx" }));
+    expect(dep.statusCode).toBe(409);
+    expect(dep.json()).toMatchObject({ error: "path_in_use" });
+  });
+
+  it("abandons a refused retirement: the file is left, said so, and the path and user name are free", async () => {
+    const s = await setup();
+    const row = await planted(s, { username: "svc_report", path: "/home/alice/notes/db.txt" });
+    const abandon = (headers: Record<string, string> = s.admin) =>
+      s.app.inject({ method: "POST", url: `/api/v1/breadcrumbs/${row.id}/abandon`, headers });
+    const early = await abandon();
+    expect(early.statusCode).toBe(409);
+    expect(early.json()).toMatchObject({ error: "not_abandonable" });
+    await retire(s, row.id);
+    const [removal] = (await heartbeat(s.app, s.a)).removals;
+    await heartbeat(s.app, s.a, { removal_results: [{ id: removal!.id, outcome: "changed", error: "changed since it was written" }] });
+    expect((await abandon(bearer(makeKey(s.db, "viewer").key))).statusCode).toBe(403);
+    const res = await abandon(bearer(makeKey(s.db, "operator").key));
+    expect(res.statusCode, res.body).toBe(200);
+    const body = breadcrumbAbandonSchema.parse(res.json());
+    expect(body.breadcrumb.state).toBe("abandoned");
+    expect(body.note).toContain("left on the host");
+    expect(body.note).toContain("changed since it was written");
+    expect(auditRows(s.db, "breadcrumb.abandon")[0]).toMatchObject({
+      outcome: "ok",
+      targetId: row.id,
+      detail: { from: "retire_refused", path: row.path, note: body.note },
+    });
+    expect((await abandon()).json()).toMatchObject({ error: "not_abandonable" });
+    expect((await retire(s, row.id)).json()).toMatchObject({ error: "abandoned" });
+    // Final: not delivered, no removal; the path and the user name can be planted again.
+    const beat = await heartbeat(s.app, s.a);
+    expect(beat.sensors.map((x) => x.id)).not.toContain(row.id);
+    expect(beat.removals).toEqual([]);
+    expect((await plant(s, sshPlant(s, { username: "svc_report", path: "/home/alice/notes/db.txt" }))).statusCode).toBe(201);
+  });
+
+  it("the agent-removal audit row counts the orphans it does not list", async () => {
+    const s = await setup();
+    const ids: string[] = [];
+    for (let i = 0; i < MAX_AGENT_SENSORS; i++) ids.push((await planted(s)).id);
+    for (const id of ids.slice(0, 6)) await retire(s, id);
+    for (let i = 0; i < 6; i++) ids.push((await planted(s)).id);
+    const res = await s.app.inject({ method: "DELETE", url: `/api/v1/agents/${s.a.agentId}`, headers: s.admin });
+    expect(res.json()).toMatchObject({ breadcrumbsOrphaned: 70 });
+    const detail = auditRows(s.db, "agent.revoke")[0]?.detail as { breadcrumbs: string[]; breadcrumbsOrphaned: number; breadcrumbsNotListed: number };
+    expect(detail.breadcrumbs).toHaveLength(64);
+    expect(detail.breadcrumbsOrphaned).toBe(70);
+    expect(detail.breadcrumbsNotListed).toBe(6);
+  });
+
+  it("a heartbeat that delivers 64 breadcrumbs and takes 64 reports costs a bounded number of statements", async () => {
+    const s = await setup();
+    const ids: string[] = [];
+    for (let i = 0; i < MAX_AGENT_SENSORS; i++) ids.push((await planted(s)).id);
+    await heartbeat(s.app, s.a, { sensors: ids.map((id) => stateReport(id, "running")) });
+    const client = (s.db as unknown as { $client: Database.Database }).$client;
+    const prepare = client.prepare.bind(client);
+    let statements = 0;
+    client.prepare = ((source: string) => {
+      statements += 1;
+      return prepare(source);
+    }) as typeof client.prepare;
+    const started = performance.now();
+    const answer = await heartbeat(s.app, s.a, { sensors: ids.map((id) => stateReport(id, "running")) });
+    const ms = performance.now() - started;
+    client.prepare = prepare as typeof client.prepare;
+    expect(answer.sensors).toHaveLength(MAX_AGENT_SENSORS);
+    process.stderr.write(`heartbeat with 64 breadcrumbs: ${statements} statements, ${ms.toFixed(1)} ms\n`);
+    expect(statements).toBeLessThan(80);
+  });
+
+  it("a breadcrumb whose reference token is revoked or deleted is shown so, and its reads are not silently lost", async () => {
+    const s = await setup();
+    const row = await planted(s);
+    expect((await one(s, row.id)).tokenStatus).toBe("active");
+    const read = () =>
+      s.a.report({
+        tokenId: row.tokenId,
+        severity: "high",
+        event: { kind: "agent", tokenHint: row.tokenId, timestamp: new Date().toISOString(), sourceIp: "192.0.2.10", detail: { sensor: "planted_credential" } },
+      });
+    expect([200, 201]).toContain((await read()).statusCode);
+    expect((await s.app.inject({ method: "DELETE", url: `/api/v1/tokens/${row.tokenId}`, headers: s.admin })).statusCode).toBe(200);
+    expect((await one(s, row.id)).tokenStatus).toBe("revoked");
+    expect((await read()).statusCode).toBe(404);
+    expect((await s.app.inject({ method: "DELETE", url: `/api/v1/tokens/${row.tokenId}?hard=true`, headers: s.admin })).statusCode).toBe(200);
+    expect((await one(s, row.id)).tokenStatus).toBe("missing");
+    expect((await read()).statusCode).toBe(422);
   });
 });

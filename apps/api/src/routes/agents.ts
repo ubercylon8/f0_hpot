@@ -50,11 +50,33 @@ import type { Sealer } from "../sealing.js";
 import {
   activeBreadcrumbCount,
   applyRemovalResults,
+  BreadcrumbAuditThrottle,
   breadcrumbSensors,
   pendingRemovals,
   recordBreadcrumbStates,
+  sensorUsesPath,
 } from "../breadcrumbs/deliver.js";
-import { orphanBreadcrumbsOfAgent } from "../breadcrumbs/store.js";
+import { DELIVERED_STATES, listBreadcrumbs, orphanBreadcrumbsOfAgent, pathsInUse } from "../breadcrumbs/store.js";
+
+/** An audit row's account of breadcrumbs: the first AUDIT_LISTED_BREADCRUMBS ids, and the count. */
+const breadcrumbAuditDetail = (b: { ids: string[]; count: number }) => ({ breadcrumbs: b.ids, breadcrumbCount: b.count });
+
+/** For a re-enrollment's audit row: the breadcrumbs whose files the new key receives, when there are any. */
+function reenrolledBreadcrumbs(db: DbOrTx, agentId: string) {
+  const delivered = deliveredBreadcrumbs(db, agentId);
+  return delivered.count > 0 ? breadcrumbAuditDetail(delivered) : {};
+}
+
+/** The most breadcrumb ids an audit row lists; it also counts them all. */
+const AUDIT_LISTED_BREADCRUMBS = 64;
+
+/** The ids (newest first) and count of the agent's breadcrumbs whose files its heartbeat delivers. */
+function deliveredBreadcrumbs(db: DbOrTx, agentId: string): { ids: string[]; count: number } {
+  const count = activeBreadcrumbCount(db, agentId);
+  if (count === 0) return { ids: [], count };
+  const ids = listBreadcrumbs(db, { agentId, states: DELIVERED_STATES, limit: AUDIT_LISTED_BREADCRUMBS }).map((r) => r.id);
+  return { ids, count };
+}
 
 const SENSOR_CONFIG_SCHEMA = z
   .array(
@@ -301,6 +323,8 @@ export function registerAgentRoutes(
   // Per agent, the breadcrumbs its last heartbeat left out for the 64-sensor
   // cap, so each change is logged once.
   const lastOverCap = new Map<string, string>();
+  // Which report-driven breadcrumb changes get an audit row (deliver.ts).
+  const breadcrumbAudits = new BreadcrumbAuditThrottle();
 
   // Which refused enrollments get an audit row (RefusalAudit): one a minute
   // per address and hostname, five a minute per address, the rest counted
@@ -396,6 +420,8 @@ export function registerAgentRoutes(
           sourceIp: request.ip,
           detail: {
             reenrolled: result.kind === "reenrolled",
+            // The breadcrumb files the new key's heartbeat will receive.
+            ...(result.kind === "reenrolled" ? reenrolledBreadcrumbs(tx, result.agentId) : {}),
             // Both values are agent-chosen, at most 64 characters each.
             ...(result.kind === "reenrolled" && result.platformFrom !== parsed.data.platform
               ? { platform: { from: result.platformFrom, to: parsed.data.platform } }
@@ -439,15 +465,35 @@ export function registerAgentRoutes(
 
   // Let the next enrollment under this agent's hostname, within the hour,
   // replace its key (a reinstalled host); the window closes when one does.
+  //
+  // Whoever enrolls in the window holds the agent's key, and its heartbeat
+  // answer carries the files of the agent's delivered breadcrumbs, which
+  // hold their passwords: opening it for such an agent is a reveal, and
+  // asks for credentials:reveal as well. The audit row names those
+  // breadcrumbs; a plant waits until the window closes (routes/breadcrumbs.ts).
   app.post(
     "/api/v1/agents/:id/reenroll",
     { config: { permission: "agents:write", audit: "agent.reenroll_open" } },
     async (request, reply) => {
       const { id } = request.params as { id: string };
+      if (!db.select({ id: agents.id }).from(agents).where(eq(agents.id, id)).get()) return reply.notFound("agent not found");
+      const delivered = deliveredBreadcrumbs(db, id);
+      const principal = request.principal;
+      if (delivered.count > 0 && principal && !principal.permissions.includes("credentials:reveal")) {
+        // A permission refusal, audited as the auth hook's are (audit.ts: every 403 is one).
+        request.refusal = { principal, reason: "permission", permission: "credentials:reveal" };
+        return reply.code(403).send({
+          error: "breadcrumbs_delivered",
+          message:
+            `this agent is delivered ${delivered.count} breadcrumb file(s), which hold their passwords, and the key a ` +
+            "re-enrollment issues receives them: retire its breadcrumbs first, or ask someone who may reveal credentials " +
+            "(credentials:reveal) to allow the re-enrollment",
+        });
+      }
       const reenrollUntil = new Date(now() + REENROLL_WINDOW_MS).toISOString();
       const result = db.update(agents).set({ reenrollUntil }).where(eq(agents.id, id)).run();
       if (result.changes === 0) return reply.notFound("agent not found");
-      request.audit.detail = { reenrollUntil };
+      request.audit.detail = { reenrollUntil, ...(delivered.count > 0 ? breadcrumbAuditDetail(delivered) : {}) };
       return reply.send({ reenrollUntil });
     },
   );
@@ -560,7 +606,7 @@ export function registerAgentRoutes(
       if (reported !== undefined) {
         monitor.recordSensorStates(agent.id, agent.hostname, reported, at, tx);
         // Its breadcrumbs (ids brc_…): running is planted, failed refused.
-        ignoredReports += recordBreadcrumbStates(tx, agent, reported, new Date(at));
+        ignoredReports += recordBreadcrumbStates(tx, breadcrumbAudits, agent, reported, new Date(at));
       }
       // What became of the removals of earlier answers; only this agent's
       // retiring breadcrumbs, by the removal id each was sent with.
@@ -605,7 +651,7 @@ export function registerAgentRoutes(
     // the 64 an agent runs; a retiring one is not among them (the agent would
     // refuse to remove a file a sensor of the same answer plants): its
     // removal goes out instead.
-    const crumbs = breadcrumbSensors(db, sealer, agent, new Date(at), Number.MAX_SAFE_INTEGER);
+    const crumbs = breadcrumbSensors(db, sealer, breadcrumbAudits, agent, new Date(at), Number.MAX_SAFE_INTEGER);
     const room = Math.max(0, MAX_AGENT_SENSORS - sensors.length);
     const overCap = crumbs.slice(room).map((c) => c.id);
     const overKey = overCap.join(",");
@@ -814,7 +860,12 @@ export function registerAgentRoutes(
     const note =
       `${orphaned.length} breadcrumb(s) planted by this agent are now orphaned: their files stay on its host, ` +
       "and this console can no longer remove them; remove them on the host by hand (GET /api/v1/breadcrumbs lists their paths)";
-    request.audit.detail = { breadcrumbsOrphaned: orphaned.length, breadcrumbs: orphaned.slice(0, 64), note };
+    request.audit.detail = {
+      breadcrumbsOrphaned: orphaned.length,
+      breadcrumbs: orphaned.slice(0, AUDIT_LISTED_BREADCRUMBS),
+      breadcrumbsNotListed: Math.max(0, orphaned.length - AUDIT_LISTED_BREADCRUMBS),
+      note,
+    };
     return reply.send({ ok: true, breadcrumbsOrphaned: orphaned.length, note });
   });
 
@@ -873,6 +924,25 @@ export function registerAgentRoutes(
             "this planted_credential sensor writes its file there: change its path or remove it, then save again",
         });
       }
+    }
+    // The agent will not remove a breadcrumb's file while an enabled
+    // planted_credential or file_watch sensor uses its path (or a file_watch
+    // its directory), and a sensor's file there would collide with it: a
+    // breadcrumb that is not final keeps its path.
+    const host = hostPlatformOf(agent.platform);
+    const crumbPaths = host === null ? [] : pathsInUse(db, id);
+    for (const [i, s] of parsed.data.sensors.entries()) {
+      const path = s.config["path"];
+      if (host === null || !s.enabled || typeof path !== "string") continue;
+      const hit = crumbPaths.find((b) => sensorUsesPath(host, s.kind, path, b.path));
+      if (hit === undefined) continue;
+      request.audit.detail = { ...request.audit.detail, error: "breadcrumb_path", sensor: i, breadcrumb: hit.id };
+      return reply.code(409).send({
+        error: "breadcrumb_path",
+        message:
+          `sensors.${i}.config.path: breadcrumb ${hit.id} has its file at ${hit.path}, which this ${s.kind} sensor would ` +
+          "use: retire or abandon the breadcrumb first, or choose another path",
+      });
     }
     const stampAt = new Date(now());
     // The token files of all the agent's sensors share one budget.

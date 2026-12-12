@@ -65,6 +65,7 @@ export const auditActionSchema = z.enum([
   "agent.report_refused",
   "breadcrumb.plant",
   "breadcrumb.retire",
+  "breadcrumb.abandon",
   "breadcrumb.reveal",
   "breadcrumb.state",
   "enrollment_token.create",

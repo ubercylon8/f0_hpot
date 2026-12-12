@@ -17,9 +17,16 @@ import { agentFixture } from "../test-helpers.js";
 import { loadBreadcrumbKey, passwordHmac, type BreadcrumbKey } from "./keys.js";
 import * as store from "./store.js";
 import {
+  abandonBreadcrumb,
+  ABANDONABLE_STATES,
   beginRetire,
+  BREADCRUMB_STATES,
+  FINAL_STATES,
+  RETIRABLE_STATES,
+  statesInto,
+  usernameTaken,
   BREADCRUMB_TRANSITIONS,
-  breadcrumbContentForAgent,
+  breadcrumbFilesForAgent,
   BreadcrumbPasswordCollisionError,
   breadcrumbPassword,
   BreadcrumbUsernameInUseError,
@@ -45,6 +52,14 @@ import {
   type BreadcrumbRecord,
   type NewBreadcrumb,
 } from "./store.js";
+
+/** The opened file of breadcrumb `id` as breadcrumbFilesForAgent gives it to `agentId` (null: not given, or none stored); a SealError is thrown. */
+function contentFor(db: Db, sealer: Sealer, agentId: string, id: string): string | null {
+  const found = breadcrumbFilesForAgent(db, sealer, agentId, store.BREADCRUMB_STATES).find((f) => f.row.id === id);
+  if (found === undefined || found.file === null) return null;
+  if (typeof found.file !== "string") throw found.file;
+  return found.file;
+}
 
 const testPassword = () => `Pw-${randomBytes(12).toString("hex")}`;
 const masterKey = () => randomBytes(32).toString("base64");
@@ -373,15 +388,21 @@ describe("the migration from a table without stored files (4e57f48)", () => {
     const client = clientOf(db);
     // The table as 4e57f48 made it: none of the three columns.
     for (const c of ["content", "template_version", "removal_id"]) client.exec(`ALTER TABLE breadcrumbs DROP COLUMN ${c}`);
+    // And its user-name index over every row.
+    client.exec("DROP INDEX breadcrumbs_target_username_live_idx");
+    client.exec("CREATE UNIQUE INDEX breadcrumbs_target_username_idx ON breadcrumbs (target_token_id, username_folded)");
     const old = rowOf(db, r.id);
     expect(old).not.toHaveProperty("content");
     migrate(db);
     migrate(db);
     const cols = (client.prepare("PRAGMA table_info(breadcrumbs)").all() as { name: string }[]).map((c) => c.name);
     for (const c of ["content", "template_version", "removal_id"]) expect(cols.filter((n) => n === c)).toHaveLength(1);
+    const indexNames = (client.pragma("index_list(breadcrumbs)") as { name: string }[]).map((i) => i.name);
+    expect(indexNames).toContain("breadcrumbs_target_username_live_idx");
+    expect(indexNames).not.toContain("breadcrumbs_target_username_idx");
     expect(rowOf(db, r.id)).toEqual({ ...old, content: null, template_version: null, removal_id: null });
     // Such a row has no file to deliver, and its password still opens.
-    expect(breadcrumbContentForAgent(db, sealer, "agt_a", r.id)).toBeNull();
+    expect(contentFor(db, sealer, "agt_a", r.id)).toBeNull();
     expect(breadcrumbPassword(db, sealer, r.id)).toBe(pw);
     expect(listRemovals(db, "agt_a", 64)).toEqual([]);
   });
@@ -400,12 +421,12 @@ describe("the rendered file", () => {
     expect(raw.template_version).toBe(3);
     expect(r.templateVersion).toBe(3);
     expect(r).not.toHaveProperty("content");
-    expect(breadcrumbContentForAgent(db, sealer, "agt_a", r.id)).toBe(`Host srv02\n  User svc\n# ${pw}\n`);
-    expect(breadcrumbContentForAgent(db, sealer, "agt_b", r.id)).toBeNull();
-    expect(breadcrumbContentForAgent(db, sealer, "agt_a", "brc_unknown")).toBeNull();
+    expect(contentFor(db, sealer, "agt_a", r.id)).toBe(`Host srv02\n  User svc\n# ${pw}\n`);
+    expect(contentFor(db, sealer, "agt_b", r.id)).toBeNull();
+    expect(contentFor(db, sealer, "agt_a", "brc_unknown")).toBeNull();
     // A row stored without a file has none to deliver.
     const bare = insertBreadcrumb(db, sealer, key, crumb({ agentId: "agt_a" }), new Date(), testPassword);
-    expect(breadcrumbContentForAgent(db, sealer, "agt_a", bare.id)).toBeNull();
+    expect(contentFor(db, sealer, "agt_a", bare.id)).toBeNull();
   });
 
   it("is rendered with each drawn password, and a file that is empty, too large or looks sealed is refused", () => {
@@ -420,7 +441,7 @@ describe("the rendered file", () => {
       render: (p) => (seen.push(p), `pw ${p}\n`),
     });
     expect(seen).toEqual([taken, fresh]);
-    expect(breadcrumbContentForAgent(db, sealer, "agt_a", r.id)).toBe(`pw ${fresh}\n`);
+    expect(contentFor(db, sealer, "agt_a", r.id)).toBe(`pw ${fresh}\n`);
     const before = count(db);
     for (const render of [() => "", () => "x".repeat(8193), () => `${SEALED_PREFIX}abc`]) {
       expect(() => insertBreadcrumb(db, sealer, key, crumb(), new Date(), testPassword, { version: 1, render })).toThrow();
@@ -439,7 +460,7 @@ describe("the rendered file", () => {
     expect(result.contentUnreadable).toEqual([b.id]);
     expect(result.unreadable).toEqual([]);
     expect(warnings.join("\n")).toContain(b.id);
-    expect(() => breadcrumbContentForAgent(db, sealer, "agt_a", b.id)).toThrow(SealError);
+    expect(() => contentFor(db, sealer, "agt_a", b.id)).toThrow(SealError);
   });
 });
 
@@ -496,6 +517,63 @@ describe("reading and changing rows without the secret columns", () => {
     expect(getBreadcrumb(db, a1.id)?.state).toBe("pending");
   });
 
+  it("takes every function's from-states from the table: retire, settle, orphan and abandon act on those and no others", () => {
+    const { db, key, sealer } = memory();
+    const at = new Date(Date.UTC(2026, 11, 3));
+    expect([...RETIRABLE_STATES]).toEqual(statesInto("retiring"));
+    expect([...ABANDONABLE_STATES]).toEqual(statesInto("abandoned"));
+    expect([...FINAL_STATES]).toEqual(BREADCRUMB_STATES.filter((st) => BREADCRUMB_TRANSITIONS[st].length === 0));
+    // One row in each state, for each function; which rows changed is exactly statesInto(to).
+    const oneOfEach = (agentId: string) =>
+      Object.fromEntries(
+        BREADCRUMB_STATES.map((st) => {
+          const r = insertBreadcrumb(db, sealer, key, crumb({ agentId }), at, testPassword);
+          setRow(db, r.id, { state: st, removal_id: `rmv_${agentId}_${st}` });
+          return [st, r.id] as const;
+        }),
+      ) as Record<(typeof BREADCRUMB_STATES)[number], string>;
+    const changed = (rows: Record<string, string>, to: string) =>
+      Object.entries(rows)
+        .filter(([, id]) => getBreadcrumb(db, id)?.state === to)
+        .map(([st]) => st)
+        .filter((st) => st !== to)
+        .sort();
+    const retire = oneOfEach("agt_r");
+    for (const id of Object.values(retire)) beginRetire(db, id, at, { agentId: "agt_r" });
+    expect(changed(retire, "retiring")).toEqual(statesInto("retiring").filter((st) => st !== "retiring").sort());
+    const orphan = oneOfEach("agt_o");
+    orphanBreadcrumbsOfAgent(db, "agt_o", at);
+    expect(changed(orphan, "orphaned")).toEqual(statesInto("orphaned").sort());
+    expect(getBreadcrumb(db, orphan.abandoned)?.state).toBe("abandoned");
+    const abandon = oneOfEach("agt_x");
+    for (const id of Object.values(abandon)) abandonBreadcrumb(db, id, at, { agentId: "agt_x" });
+    expect(changed(abandon, "abandoned")).toEqual(["retire_refused"]);
+    expect(abandonBreadcrumb(db, abandon.retire_refused, at, { agentId: "agt_x" })).toBe(false);
+    const settle = oneOfEach("agt_s");
+    for (const st of BREADCRUMB_STATES) settleRemoval(db, "agt_s", `rmv_agt_s_${st}`, { state: "retired", at });
+    expect(changed(settle, "retired")).toEqual(["retiring"]);
+    // Final rows keep no path and no user name.
+    expect(pathsInUse(db, "agt_x").map((p) => p.id)).not.toContain(abandon.retired);
+    expect(pathsInUse(db, "agt_x").map((p) => p.id)).not.toContain(abandon.retire_refused);
+  });
+
+  it("frees a final breadcrumb's user name on its target; one that is not final keeps it", () => {
+    const { db, key, sealer } = memory();
+    const at = new Date();
+    const first = insertBreadcrumb(db, sealer, key, crumb({ username: "svc_again", targetTokenId: "targetfree" }), at, testPassword);
+    expect(usernameTaken(db, "targetfree", "svc_again")).toBe(true);
+    expect(() => insertBreadcrumb(db, sealer, key, crumb({ username: "svc_again", targetTokenId: "targetfree" }), at, testPassword)).toThrow(
+      BreadcrumbUsernameInUseError,
+    );
+    for (const st of ["retire_refused", "abandoned"]) setRow(db, first.id, { state: st });
+    expect(usernameTaken(db, "targetfree", "svc_again")).toBe(false);
+    const second = insertBreadcrumb(db, sealer, key, crumb({ username: "svc_again", targetTokenId: "targetfree" }), at, testPassword);
+    expect(findBreadcrumbByTargetUser(db, "targetfree", "svc_again")?.id).toBe(second.id);
+    expect(() => insertBreadcrumb(db, sealer, key, crumb({ username: "svc_again", targetTokenId: "targetfree" }), at, testPassword)).toThrow(
+      BreadcrumbUsernameInUseError,
+    );
+  });
+
   it("retires through a removal id: only that agent's result for that attempt settles it, once", () => {
     const { db, a1, a2 } = planted();
     const at = new Date(Date.UTC(2026, 11, 2));
@@ -519,7 +597,7 @@ describe("reading and changing rows without the secret columns", () => {
     expect(getBreadcrumb(db, a1.id)).toMatchObject({ state: "retired", stateError: null, retiredAt: at.toISOString() });
     expect(settleRemoval(db, "agt_a", second!, { state: "retire_refused", at })).toBeNull();
     expect(getBreadcrumb(db, a1.id)?.state).toBe("retired");
-    expect(pathsInUse(db, "agt_a")).toEqual([a2.path]);
+    expect(pathsInUse(db, "agt_a")).toEqual([{ id: a2.id, path: a2.path }]);
   });
 
   it("orphans by planting agent, sparing what is retired, and keeps the rows", () => {
@@ -569,7 +647,7 @@ describe("the table", () => {
     expect(indexes).toEqual([
       "breadcrumbs_agent_idx (agent_id)",
       "breadcrumbs_password_hmac_idx unique (password_hmac)",
-      "breadcrumbs_target_username_idx unique (target_token_id, username_folded)",
+      "breadcrumbs_target_username_live_idx unique (target_token_id, username_folded)",
       "breadcrumbs_username_idx (username_folded)",
     ]);
     expect(client.pragma("foreign_key_list(breadcrumbs)")).toEqual([]);
@@ -656,7 +734,7 @@ describe("the table", () => {
 const GUARD_ALLOWED_LINES: Record<string, RegExp[]> = {
   "db/index.ts": [
     /^\s*CREATE TABLE IF NOT EXISTS breadcrumbs \($/,
-    /^\s*CREATE (?:UNIQUE )?INDEX IF NOT EXISTS breadcrumbs_\w+ ON breadcrumbs \([\w, ]+\);$/,
+    /^\s*CREATE (?:UNIQUE )?INDEX IF NOT EXISTS breadcrumbs_\w+ ON breadcrumbs \([\w, ]+\)(?: WHERE state NOT IN \('retired', 'orphaned', 'abandoned'\))?;$/,
     /^\s*addColumnIfMissing\(client, "breadcrumbs", "\w+", "[\w ]+"\);$/,
   ],
   "sealed-columns.ts": [/^\s*textColumn\("breadcrumbs", "(?:password|content)"\),$/],
@@ -731,7 +809,7 @@ describe("the password, its HMAC and its key id are reachable only through the s
         .sort();
     // Task 10's NTLM check at ingest joins the first list when it lands.
     expect(callers("breadcrumbPassword")).toEqual(["routes/breadcrumbs.ts"]);
-    expect(callers("breadcrumbContentForAgent")).toEqual(["breadcrumbs/deliver.ts"]);
+    expect(callers("breadcrumbFilesForAgent")).toEqual(["breadcrumbs/deliver.ts"]);
   });
 
   it.each([

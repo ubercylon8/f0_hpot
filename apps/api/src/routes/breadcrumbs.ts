@@ -2,41 +2,42 @@
  * Copyright 2026 The f0_hpot Authors
  * SPDX-License-Identifier: Apache-2.0
  */
-import { and, count, eq } from "drizzle-orm";
+import { and, count, eq, inArray } from "drizzle-orm";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { z } from "zod";
 import {
   BREADCRUMB_TARGET_KINDS,
   BREADCRUMB_USERNAME_PATTERN,
   breadcrumbPlantSchema,
-  checkHostPath,
-  foldHostPathName,
   hostPlatformOf,
+  joinHostPath,
   MAX_AGENT_SENSORS,
   smbShareNameSchema,
-  type HostPlatform,
   type SensorKind,
 } from "@f0/deception-shared";
 import type { DbOrTx } from "../alerts/outbox.js";
 import { hostLabel } from "../alerts/render.js";
 import type { BreadcrumbKey } from "../breadcrumbs/keys.js";
-import { activeBreadcrumbCount, toBreadcrumbRow, toBreadcrumbRows } from "../breadcrumbs/deliver.js";
+import { activeBreadcrumbCount, comparablePath, sensorUsesPath, toBreadcrumbRow, toBreadcrumbRows } from "../breadcrumbs/deliver.js";
 import { checkRenderInput, renderBreadcrumb, type RenderInput } from "../breadcrumbs/render.js";
 import {
+  abandonBreadcrumb,
+  ABANDONABLE_STATES,
   beginRetire,
   BreadcrumbPasswordCollisionError,
   breadcrumbPassword,
   BreadcrumbUsernameInUseError,
-  findBreadcrumbByTargetUser,
   getBreadcrumb,
   insertBreadcrumb,
   listBreadcrumbs,
   pathsInUse,
+  usernameTaken,
+  type BreadcrumbState,
   type NewBreadcrumb,
 } from "../breadcrumbs/store.js";
 import { generatePassword, generateUsername, newSeed } from "../breadcrumbs/wording.js";
 import type { Db } from "../db/index.js";
-import { agents, agentSensors, tokens } from "../db/schema.js";
+import { agentDeployments, agents, agentSensors, tokens } from "../db/schema.js";
 import { newTokenId } from "../ids.js";
 import { revealLimiter } from "../reveal-limit.js";
 import { SealError, type Sealer } from "../sealing.js";
@@ -71,13 +72,6 @@ function refuse(
 ) {
   request.audit.detail = { ...request.audit.detail, error };
   return reply.code(status).send({ error, message });
-}
-
-/** A path in the form two paths of one agent are compared in: the rule's normal form, case-folded off Unix. */
-function comparablePath(platform: HostPlatform, path: string): string {
-  const checked = checkHostPath(platform, path);
-  const normal = checked.ok ? checked.path : path;
-  return platform === "unix" ? normal : foldHostPathName(normal);
 }
 
 /** How many sensors the agent has saved. */
@@ -120,11 +114,30 @@ export function registerBreadcrumbRoutes(
       const plant = parsed.data;
 
       const agent = db
-        .select({ id: agents.id, hostname: agents.hostname, platform: agents.platform, hostWrites: agents.hostWrites })
+        .select({
+          id: agents.id,
+          hostname: agents.hostname,
+          platform: agents.platform,
+          hostWrites: agents.hostWrites,
+          reenrollUntil: agents.reenrollUntil,
+        })
         .from(agents)
         .where(eq(agents.id, agentId))
         .get();
       if (!agent) return reply.notFound("agent not found");
+      // Whoever enrolls in an open re-enrollment window gets the agent's key
+      // and the files its heartbeat delivers: no breadcrumb is added then
+      // (opening the window is checked the same way, routes/agents.ts).
+      if (agent.reenrollUntil !== null && agent.reenrollUntil > new Date(now()).toISOString()) {
+        return refuse(
+          reply,
+          request,
+          409,
+          "reenroll_open",
+          `this agent's re-enrollment window is open until ${agent.reenrollUntil}: the key an enrollment issues would ` +
+            "receive this breadcrumb's file; plant once the agent has re-enrolled or the window has closed",
+        );
+      }
       const platform = hostPlatformOf(agent.platform);
       if (platform === null) {
         const refused = hostPathRefusal(agent.platform, plant.path);
@@ -154,15 +167,31 @@ export function registerBreadcrumbRoutes(
         request.audit.detail = { reason: pathRefused.body.reason ?? pathRefused.body.error };
         return refuse(reply, request, pathRefused.status, pathRefused.body.error, pathRefused.body.message);
       }
+      // Not where another breadcrumb of this agent (not final) is, where a
+      // sensor writes or watches the file or watches its directory (the agent
+      // would not remove the breadcrumb's file then), or where a deployment
+      // writes a file.
       const wanted = comparablePath(platform, plant.path);
-      const plantedPaths = db
-        .select({ kind: agentSensors.kind, config: agentSensors.config })
+      const sensorHit = db
+        .select({ kind: agentSensors.kind, enabled: agentSensors.enabled, config: agentSensors.config })
         .from(agentSensors)
-        .where(and(eq(agentSensors.agentId, agent.id), eq(agentSensors.kind, "planted_credential")))
+        .where(and(eq(agentSensors.agentId, agent.id), inArray(agentSensors.kind, ["planted_credential", "file_watch"])))
         .all()
-        .flatMap((s) => (isRecord(s.config) && typeof s.config["path"] === "string" ? [s.config["path"]] : []));
-      if ([...pathsInUse(db, agent.id), ...plantedPaths].some((p) => comparablePath(platform, p) === wanted)) {
-        return refuse(reply, request, 409, "path_in_use", "a breadcrumb or a planted file of this agent is already at this path");
+        .some((s) => s.enabled && isRecord(s.config) && typeof s.config["path"] === "string" && sensorUsesPath(platform, s.kind, s.config["path"], plant.path));
+      const deploymentHit = db
+        .select({ targetDir: agentDeployments.targetDir, filename: agentDeployments.filename })
+        .from(agentDeployments)
+        .where(and(eq(agentDeployments.agentId, agent.id), inArray(agentDeployments.status, ["pending", "done"])))
+        .all()
+        .some((d) => comparablePath(platform, joinHostPath(platform, d.targetDir, d.filename)) === wanted);
+      if (sensorHit || deploymentHit || pathsInUse(db, agent.id).some((b) => comparablePath(platform, b.path) === wanted)) {
+        return refuse(
+          reply,
+          request,
+          409,
+          "path_in_use",
+          "a breadcrumb, a sensor or a deployment of this agent already uses this path (a file_watch sensor its directory)",
+        );
       }
 
       // The target: a honeypot sensor of an enrolled agent, by its token.
@@ -229,14 +258,14 @@ export function registerBreadcrumbRoutes(
       let seed = newSeed();
       let username = plant.username;
       if (username !== undefined) {
-        if (findBreadcrumbByTargetUser(db, plant.target.tokenId, username)) {
+        if (usernameTaken(db, plant.target.tokenId, username)) {
           return refuse(reply, request, 409, "username_in_use", "this user name is already planted for this target");
         }
       } else {
         for (let i = 0; i < USERNAME_DRAWS && username === undefined; i++) {
           if (i > 0) seed = newSeed();
           const drawn = generateUsername(seed, platform);
-          if (BREADCRUMB_USERNAME_PATTERN.test(drawn) && !findBreadcrumbByTargetUser(db, plant.target.tokenId, drawn)) {
+          if (BREADCRUMB_USERNAME_PATTERN.test(drawn) && !usernameTaken(db, plant.target.tokenId, drawn)) {
             username = drawn;
           }
         }
@@ -384,6 +413,14 @@ export function registerBreadcrumbRoutes(
             "orphaned",
             "the agent that planted this breadcrumb was removed: no agent can remove its file, which stays on its host until it is removed there by hand",
           );
+        case "abandoned":
+          return refuse(
+            reply,
+            request,
+            409,
+            "abandoned",
+            "this breadcrumb was abandoned: its file was left on its host, and this console no longer asks the agent to remove it",
+          );
       }
       const removal = beginRetire(db, id, new Date(now()), { agentId: row.agentId });
       if (removal === null) {
@@ -392,6 +429,42 @@ export function registerBreadcrumbRoutes(
       const updated = getBreadcrumb(db, id);
       if (!updated) return reply.notFound("breadcrumb not found");
       return reply.send(toBreadcrumbRow(db, updated));
+    },
+  );
+
+  // Give up a refused retirement (the agent left the file: changed, not its
+  // own, refused): the breadcrumb is abandoned, final, and its path and user
+  // name are free again. The file stays on the host; the answer and the
+  // audit row say so, and why.
+  app.post(
+    "/api/v1/breadcrumbs/:id/abandon",
+    { config: { permission: "agents:write", audit: "breadcrumb.abandon" } },
+    async (request, reply) => {
+      const id = idParam(request);
+      request.audit.target = { type: "breadcrumb", id };
+      const row = getBreadcrumb(db, id);
+      if (!row) return reply.notFound("breadcrumb not found");
+      request.audit.detail = { from: row.state, agentId: row.agentId, path: row.path };
+      if (!ABANDONABLE_STATES.includes(row.state as BreadcrumbState)) {
+        return refuse(
+          reply,
+          request,
+          409,
+          "not_abandonable",
+          `only a breadcrumb whose retirement was refused (${ABANDONABLE_STATES.join(", ")}) can be abandoned; this one is ${row.state}`,
+        );
+      }
+      const why = row.stateError ?? "no reason was given";
+      const note =
+        `the file at ${row.path} was left on the host of agent ${row.agentId}: its retirement was refused (${why}); ` +
+        "remove it there by hand if it should go. The breadcrumb's path and user name are free again";
+      if (!abandonBreadcrumb(db, id, new Date(now()), { agentId: row.agentId })) {
+        return refuse(reply, request, 409, "state_changed", "this breadcrumb changed state meanwhile; read it again");
+      }
+      request.audit.detail = { ...request.audit.detail, note };
+      const updated = getBreadcrumb(db, id);
+      if (!updated) return reply.notFound("breadcrumb not found");
+      return reply.send({ breadcrumb: toBreadcrumbRow(db, updated), note });
     },
   );
 
