@@ -493,6 +493,17 @@ describe("planting a cloud breadcrumb", () => {
     const [removalE] = (await heartbeat(s, s.a)).removals;
     await heartbeat(s, s.a, { removal_results: [{ id: removalE!.id, outcome: "removed" }] });
     expect((await plant(s, cloudPlant(e.id))).json()).toEqual(refusal);
+    // A removal that found the file changed (left in place) proves it too, abandoned after.
+    const g = await armedToken(s, "aws");
+    const rg = await planted(s, cloudPlant(g.id));
+    await heartbeat(s, s.a);
+    await heartbeat(s, s.a, { sensors: [{ id: rg.id, kind: "planted_credential", state: "failed", panics: 0, error: notOurs }] });
+    await retire(s, rg.id);
+    const [removalG] = (await heartbeat(s, s.a)).removals;
+    await heartbeat(s, s.a, { removal_results: [{ id: removalG!.id, outcome: "changed", error: "the file has other bytes" }] });
+    expect(await one(s, rg.id)).toMatchObject({ state: "retire_refused" });
+    expect((await abandon(rg.id)).statusCode).toBe(200);
+    expect((await plant(s, cloudPlant(g.id))).json()).toEqual(refusal);
     // Refused before a write and retired with nothing there: free.
     const f = await armedToken(s, "aws");
     const rf = await planted(s, cloudPlant(f.id));
