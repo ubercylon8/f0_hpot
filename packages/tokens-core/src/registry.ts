@@ -16,12 +16,13 @@ import {
 } from "./document-tokens.js";
 import { pdfDocToken, clonedWebsiteToken } from "./pdf-clone-tokens.js";
 import { awsKeysToken, azureConfigToken, honeypotToken } from "./cloud-tokens.js";
-import type { TokenTypeDefinition, GenerateContext, TokenArtifactSpec, MatchResult } from "./types.js";
+import type { TokenTypeDefinition, GenerateContext, TokenArtifactSpec, MatchContext, MatchResult } from "./types.js";
 
 export type {
   TokenTypeDefinition,
   GenerateContext,
   TokenArtifactSpec,
+  MatchContext,
   MatchResult,
 };
 
@@ -66,14 +67,15 @@ export function registerTokenType(definition: TokenTypeDefinition): void {
 
 /**
  * Find the token definition whose trigger rules match this event for a given
- * tokenId. Returns the first matching definition.
+ * tokenId. Returns the first matching definition. `ctx` is the API's only.
  */
 export function matchEventToType(
   event: Parameters<TokenTypeDefinition["matchTrigger"]>[0],
   tokenId: string,
+  ctx?: MatchContext,
 ): TokenTypeDefinition | null {
   for (const def of definitions) {
-    if (def.matchTrigger(event, tokenId).matched) return def;
+    if (def.matchTrigger(event, tokenId, ctx).matched) return def;
   }
   return null;
 }
