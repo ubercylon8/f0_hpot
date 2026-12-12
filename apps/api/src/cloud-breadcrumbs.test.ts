@@ -24,6 +24,7 @@ import type { Db } from "./db/index.js";
 import { auditLog } from "./db/schema.js";
 import { CLOUD_PLANT_MESSAGES, CLOUD_REVEAL_GONE, CLOUD_REVEAL_RELEASED, cloudTokenServedMessage } from "./routes/breadcrumbs.js";
 import { cloudTokenCarriedMessage } from "./routes/agents.js";
+import { cloudTokenInactiveReason } from "./breadcrumbs/deliver.js";
 import { CLOUD_REFUSAL_MESSAGES } from "./routes/cloud.js";
 import { SEALED_PREFIX } from "./sealing.js";
 import { buildServer } from "./server.js";
@@ -922,4 +923,38 @@ describe("a cloud token's hard delete takes its key out of every breadcrumb's st
       expect(rawContent(s.db, r3.id).content).toBeNull();
     });
   }
+});
+
+describe("a cloud breadcrumb is not delivered while its cloud token is not active", () => {
+  it("paused or revoked: a pending one is refused by the API (said in the list), delivered again once active; a planted one stays", async () => {
+    const s = await setup();
+    const cloud = await armedToken(s, "aws");
+    const pending = await planted(s, cloudPlant(cloud.id));
+    const other = await armedToken(s, "aws");
+    const watched = await planted(s, cloudPlant(other.id));
+    await heartbeat(s, s.a);
+    await heartbeat(s, s.a, { sensors: [{ id: watched.id, kind: "planted_credential", state: "running", panics: 0 }] });
+    // pending was sent once above: make it a row never sent, as a fresh plant on a paused token would be.
+    clientOf(s.db).prepare("UPDATE breadcrumbs SET write_state = 'none' WHERE id = ?").run(pending.id);
+    for (const status of ["paused", "revoked"] as const) {
+      expect((await setStatus(s, cloud.id, status)).statusCode).toBe(200);
+      expect((await setStatus(s, other.id, status)).statusCode).toBe(200);
+      const beat = await heartbeat(s, s.a);
+      const sent = beat.sensors.map((x) => x.id);
+      expect(sent, status).not.toContain(pending.id);
+      expect(beat.body, status).not.toContain(cloud.secret);
+      // A file already planted stays planted, and watched.
+      expect(sent, status).toContain(watched.id);
+      expect(await one(s, watched.id), status).toMatchObject({ state: "planted" });
+      expect(await one(s, pending.id), status).toMatchObject({ state: "refused", stateError: cloudTokenInactiveReason(status) });
+      // Nothing was sent: what is known of the write is as it was.
+      expect(clientOf(s.db).prepare("SELECT write_state FROM breadcrumbs WHERE id = ?").get(pending.id)).toEqual({ write_state: "none" });
+    }
+    expect((await setStatus(s, cloud.id, "active")).statusCode).toBe(200);
+    const again = await heartbeat(s, s.a);
+    expect(again.sensors.map((x) => x.id)).toContain(pending.id);
+    expect(cloudTokenInactiveReason("paused")).toBe(
+      "its cloud token is paused: its key is not planted until the token is active again (a file already planted stays planted, and watched)",
+    );
+  });
 });

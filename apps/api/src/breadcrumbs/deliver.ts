@@ -289,6 +289,15 @@ function refuseDelivery(db: DbOrTx, throttle: BreadcrumbAuditThrottle, row: Brea
 }
 
 /**
+ * Why a cloud breadcrumb that is not planted yet is not delivered while its
+ * cloud token is `status` (not active): its key would be planted while the
+ * token's alerts are stopped.
+ */
+export function cloudTokenInactiveReason(status: string): string {
+  return `its cloud token is ${status}: its key is not planted until the token is active again (a file already planted stays planted, and watched)`;
+}
+
+/**
  * The planted-file sensors of `agent`'s delivered breadcrumbs, oldest first,
  * read with their files in one query. Each path is checked again by the
  * host path rules of the agent's platform now (it may have been
@@ -318,8 +327,31 @@ export function breadcrumbSensors(
     return [];
   }
   const out: BreadcrumbSensor[] = [];
-  for (const { row, file } of breadcrumbFilesForAgent(db, sealer, agent.id, DELIVERED_STATES)) {
+  const files = breadcrumbFilesForAgent(db, sealer, agent.id, DELIVERED_STATES);
+  // The status of each cloud breadcrumb's cloud token, in one query.
+  const cloudTargets = [...new Set(files.filter((f) => BREADCRUMB_CLOUD_PROVIDER[f.row.kind as BreadcrumbKind] !== undefined).map((f) => f.row.targetTokenId))];
+  const cloudStatus = new Map(
+    cloudTargets.length === 0
+      ? []
+      : db
+          .select({ id: tokens.id, status: tokens.status })
+          .from(tokens)
+          .where(inArray(tokens.id, cloudTargets))
+          .all()
+          .map((t) => [t.id, t.status] as const),
+  );
+  for (const { row, file } of files) {
     if (out.length >= limit) break;
+    // A cloud breadcrumb not planted yet waits while its cloud token is not
+    // active (refused by the API: nothing sent, write_state as it was); one
+    // planted stays delivered, its file being on the host and watched.
+    if (BREADCRUMB_CLOUD_PROVIDER[row.kind as BreadcrumbKind] !== undefined && row.state !== "planted") {
+      const status = cloudStatus.get(row.targetTokenId) ?? "deleted";
+      if (status !== "active") {
+        refuseDelivery(db, throttle, row, cloudTokenInactiveReason(status), at);
+        continue;
+      }
+    }
     const refused = hostPathRefusal(agent.platform, row.path);
     if (refused !== null) {
       refuseDelivery(db, throttle, row, `refused by the host path rules: ${refused.body.reason ?? refused.body.error}`, at);
