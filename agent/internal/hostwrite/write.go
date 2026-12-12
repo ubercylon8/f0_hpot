@@ -125,6 +125,8 @@ const (
 	pointCreateRefused  = "create-refused"  // the exclusive create failed; the name is about to be looked at
 	pointAsideMoved     = "aside-moved"     // a file being removed is moved aside; it is about to be checked and deleted
 	pointAfterMkdir     = "after-mkdir"     // a missing parent directory was made; it is about to be opened and set up
+	pointOpenDir        = "open-dir"        // a directory is about to be opened by the walk that follows no link (dir)
+	pointResolveDir     = "resolve-dir"     // a directory is about to be resolved through its links (dir)
 )
 
 // runtimeDenied is extraDenied for an operating system, an environment and
@@ -231,6 +233,7 @@ type Writer struct {
 	ownDirs   []string // the key directory and the state directory
 	state     string   // "ok", "unreadable" or "unavailable"
 	err       string
+	note      string // said in the status while ok: the entries set aside at the start
 	// status is what Status answers: set under mu after every change, and
 	// read without mu, so a heartbeat never waits on a write stuck in the
 	// file system.
@@ -240,6 +243,9 @@ type Writer struct {
 // publish sets the status from the writer's state. Called with mu held.
 func (w *Writer) publish() {
 	st := Status{State: w.state, Entries: len(w.entries), Error: w.err}
+	if st.State == "ok" && st.Error == "" {
+		st.Error = w.note
+	}
 	if st.State == "ok" && len(w.entries) >= MaxEntries {
 		st.State = "full"
 	}
@@ -293,6 +299,20 @@ func Open(store Store) *Writer {
 		log.Printf("host writes: %s", w.err)
 		return w
 	}
+	// An entry whose path the rule now refuses as denied (the lists grow
+	// between releases; PATH and the agent's own directories can differ
+	// between runs) is set aside: kept and counted, never dropped, and
+	// never acted on (check refuses it, before anything reaches the path).
+	aside := 0
+	for _, e := range w.entries {
+		if _, err := w.check(e.Path); err != nil {
+			aside++
+			log.Printf("host writes: %v", err)
+		}
+	}
+	if aside > 0 {
+		w.note = fmt.Sprintf("%d recorded file(s) in places now refused are set aside: left where they are and no longer acted on (see the agent's log)", aside)
+	}
 	cleaned := w.removeLeftovers()
 	if w.dropGone() || cleaned {
 		if err := w.save(); err != nil {
@@ -312,6 +332,9 @@ func (w *Writer) removeLeftovers() bool {
 		e := &w.entries[i]
 		if e.Leftover == "" {
 			continue
+		}
+		if _, err := w.check(e.Path); err != nil {
+			continue // set aside: its leftover is neither looked at nor forgotten
 		}
 		if err := w.removeLeftover(*e); err != nil {
 			log.Printf("host writes: %s, left by an earlier run, is left in place: %v", e.Leftover, err)
@@ -379,8 +402,14 @@ func (w *Writer) Owns(path string) bool {
 	if w.state != "ok" {
 		return false
 	}
+	if _, err := w.check(path); err != nil {
+		return false
+	}
 	t, err := w.lookup(path)
 	if err != nil {
+		return false
+	}
+	if _, err := w.check(t.key); err != nil {
 		return false
 	}
 	i := w.find(t.key)
@@ -592,8 +621,14 @@ func (w *Writer) Remove(path string) (RemoveOutcome, error) {
 	if r := w.refuseState(); r != nil {
 		return "", r
 	}
+	if _, err := w.check(path); err != nil {
+		return "", err
+	}
 	t, err := w.lookup(path)
 	if err != nil {
+		return "", err
+	}
+	if _, err := w.check(t.key); err != nil {
 		return "", err
 	}
 	var root *os.Root
@@ -754,8 +789,25 @@ func (w *Writer) lookup(path string) (target, error) {
 }
 
 // check is the rule and the agent's own directories: the normal form of p,
-// or a *Refusal.
+// or a *Refusal. A path refused as denied that the manifest records is set
+// aside: the refusal says so, and every operation that reaches a recorded
+// file checks first, so nothing reaches it.
 func (w *Writer) check(p string) (string, error) {
+	n, err := w.checkRule(p)
+	if err == nil {
+		return n, nil
+	}
+	var r *Refusal
+	if errors.As(err, &r) && r.Reason == "denied" {
+		if k, kerr := normalForm(w.platform, p); kerr == nil && w.find(k) >= 0 {
+			return "", &Refusal{Reason: "denied", Detail: k + " is now a refused location (" + r.Detail + "); the file this agent wrote there is left where it is and is no longer read, changed or removed"}
+		}
+	}
+	return "", err
+}
+
+// checkRule is check without the set-aside entries.
+func (w *Writer) checkRule(p string) (string, error) {
 	n, err := CheckPath(w.platform, p)
 	if err != nil {
 		return "", err
@@ -795,6 +847,7 @@ func (w *Writer) check(p string) (string, error) {
 // the answer is the typed refusal; a path that is really missing keeps its
 // error (fs.ErrNotExist), which callers read as "not there".
 func resolveDir(dir string) (string, error) {
+	hook(pointResolveDir, dir, "")
 	r, err := filepath.EvalSymlinks(dir)
 	if err == nil {
 		return r, nil
@@ -905,6 +958,7 @@ func (m missingDir) Unwrap() []error { return []error{m.Refusal, fs.ErrNotExist}
 // another name (reparseTagIsLink). A link swapped into any component after the parent was resolved is
 // refused, never followed. It returns the open directory and its Stat.
 func openDirNoFollow(dir string) (*os.Root, os.FileInfo, error) {
+	hook(pointOpenDir, dir, "")
 	changed := &Refusal{Reason: "denied", Detail: dir + " changed while it was opened, or a part of it is not a plain directory (a link, a junction or another reparse point the agent does not follow)"}
 	vol := filepath.VolumeName(dir)
 	r, err := os.OpenRoot(vol + string(filepath.Separator))
@@ -1233,7 +1287,12 @@ func (w *Writer) roomForOne() error {
 // dropGone drops the entries whose file no longer exists; true if any.
 func (w *Writer) dropGone() bool {
 	n := len(w.entries)
-	w.entries = slices.DeleteFunc(w.entries, func(e Entry) bool { return gone(e.Path) })
+	w.entries = slices.DeleteFunc(w.entries, func(e Entry) bool {
+		if _, err := w.check(e.Path); err != nil {
+			return false // set aside: never dropped, the record is the only trace
+		}
+		return gone(e.Path)
+	})
 	return len(w.entries) != n
 }
 

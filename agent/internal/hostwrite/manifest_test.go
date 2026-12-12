@@ -39,6 +39,12 @@ func TestACorruptManifestIsUnreadable(t *testing.T) {
 	if _, err := parseManifest([]byte(valid), platform); err != nil {
 		t.Fatalf("the valid manifest: %v", err)
 	}
+	// A path the rule denies (the deny lists grow between releases) is read:
+	// the writer sets the entry aside (TestARecordedPathNowDeniedIsSetAside).
+	denied := `{"version":1,"entries":[` + entryJSON(filepath.Join(filepath.Dir(abs), ".ssh", "authorized_keys"), hash, KindCreated) + "," + entryJSON(abs, hash, KindCreated) + `]}`
+	if e, err := parseManifest([]byte(denied), platform); err != nil || len(e) != 2 {
+		t.Fatalf("a manifest with a denied path: %d entries, %v", len(e), err)
+	}
 	for name, data := range map[string]string{
 		"truncated":       valid[:len(valid)/2],
 		"empty":           "",
@@ -52,7 +58,7 @@ func TestACorruptManifestIsUnreadable(t *testing.T) {
 		"unknown field":   `{"version":1,"entries":[],"` + marker + `":1}`,
 		"wrong type":      `{"version":"` + marker + `","entries":[]}`,
 		"relative path":   `{"version":1,"entries":[` + entryJSON(marker, hash, KindCreated) + `]}`,
-		"denied path":     `{"version":1,"entries":[` + entryJSON(filepath.Join(filepath.Dir(abs), ".ssh", "authorized_keys"), hash, KindCreated) + `]}`,
+		"unclean denied":  `{"version":1,"entries":[` + entryJSON(filepath.Dir(abs)+string(filepath.Separator)+string(filepath.Separator)+filepath.Join(".ssh", "authorized_keys"), hash, KindCreated) + `]}`,
 		"unclean path":    `{"version":1,"entries":[` + entryJSON(abs+string(filepath.Separator)+string(filepath.Separator)+"x", hash, KindCreated) + `]}`,
 		"bad hash":        `{"version":1,"entries":[` + entryJSON(abs, strings.ToUpper(hash), KindCreated) + `]}`,
 		"bad kind":        `{"version":1,"entries":[` + entryJSON(abs, hash, "adopted") + `]}`,

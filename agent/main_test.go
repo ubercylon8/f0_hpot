@@ -937,7 +937,7 @@ func TestARemovalTheWriterRefusesIsReportedRefused(t *testing.T) {
 // path) is answered with that refusal and nothing is looked up by it: on
 // Windows a lookup of \\host\share\x would make the agent connect to the
 // host. A path the rule denies is compared with the sensors' paths as
-// written only, and the writer answers it not_ours.
+// written only, and the writer refuses it before looking.
 func TestARemovalThePathRuleRefusesIsAnsweredWithoutTouchingIt(t *testing.T) {
 	f := newHostFixture(t)
 	var looked []string
@@ -961,12 +961,7 @@ func TestARemovalThePathRuleRefusesIsAnsweredWithoutTouchingIt(t *testing.T) {
 	} {
 		looked = nil
 		got := removeFiles([]api.Removal{{ID: "brc_9", Path: c.path}}, inUse, f.w)
-		if c.reason == "denied" {
-			// Never the agent's: the writer records no denied path.
-			if len(got) != 1 || got[0].Outcome != "not_ours" {
-				t.Errorf("%q: %+v; want not_ours", c.path, got)
-			}
-		} else if len(got) != 1 || got[0].Outcome != "refused" || !strings.Contains(got[0].Error, "path refused ("+c.reason+")") {
+		if len(got) != 1 || got[0].Outcome != "refused" || !strings.Contains(got[0].Error, "path refused ("+c.reason+")") {
 			t.Errorf("%q: %+v; want refused (%s)", c.path, got, c.reason)
 		}
 		for _, p := range looked {

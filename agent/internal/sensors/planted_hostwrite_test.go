@@ -294,3 +294,28 @@ func TestPlantedCredentialWithTheDefaultWriterPlantsNothing(t *testing.T) {
 		t.Fatalf("something was planted: %v", err)
 	}
 }
+
+// A planted file whose place is now refused (here its directory came onto
+// the agent's PATH) is set aside by the writer: the sensor fails with
+// denied, saying so, and the file is left where it is, untouched.
+func TestPlantedCredentialOnASetAsideFileFailsDenied(t *testing.T) {
+	f := plantedSetup(t)
+	p := filepath.Join(f.dir, "creds.txt")
+	if out, err := f.w.Create(p, []byte("svc / x\n"), "sensor:planted_credential"); err != nil || out != hostwrite.Created {
+		t.Fatalf("Create = %q, %v", out, err)
+	}
+	before := stampOf(t, p)
+	t.Setenv("PATH", f.dir)
+	done, triggers, _ := runPlanted(t, map[string]interface{}{"path": p, "content": "svc / x\n", "interval_seconds": float64(1)})
+	err := startErr(t, done) // runStart records it as the sensor's failure
+	if err == nil || !strings.Contains(err.Error(), "path refused (denied)") || !strings.Contains(err.Error(), "now a refused location") || !strings.Contains(err.Error(), "left where it is") {
+		t.Fatalf("Start = %v; want the set-aside refusal", err)
+	}
+	if got := triggers(); len(got) != 0 {
+		t.Fatalf("triggers %+v", got)
+	}
+	if after := stampOf(t, p); after != before {
+		t.Fatalf("the file's times moved: %+v -> %+v", before, after)
+	}
+	holds(t, p, "svc / x\n")
+}

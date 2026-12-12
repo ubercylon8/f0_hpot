@@ -105,8 +105,14 @@ func (w *Writer) openRecorded(path string) (*os.File, target, Entry, func(), err
 	if r := w.refuseState(); r != nil {
 		return fail(r)
 	}
+	if _, err := w.check(path); err != nil {
+		return fail(err)
+	}
 	t, err := w.lookup(path)
 	if err != nil {
+		return fail(err)
+	}
+	if _, err := w.check(t.key); err != nil {
 		return fail(err)
 	}
 	gone := &fs.PathError{Op: "lstat", Path: t.requested, Err: fs.ErrNotExist}

@@ -115,7 +115,10 @@ func parseManifest(data []byte, platform string) ([]Entry, error) {
 	seen := make(map[string]int, len(m.Entries))
 	for i, e := range m.Entries {
 		n := i + 1
-		normalized, err := CheckPath(platform, e.Path)
+		// A path the rule denies is read (the deny lists grow between
+		// releases): the writer sets the entry aside. Any other refusal of
+		// a recorded path is a corrupt manifest.
+		normalized, err := normalForm(platform, e.Path)
 		if err != nil {
 			var r *Refusal
 			if errors.As(err, &r) {

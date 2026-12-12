@@ -443,9 +443,7 @@ func removeFiles(removals []api.Removal, inUse []api.SensorSpec, w *hostwrite.Wr
 		// path) is answered with that refusal and never looked up (a
 		// lookup of \\host\share\x is a connection to the host). A path
 		// it denies is compared with the sensors' paths as written only;
-		// the writer records no such path and answers it not_ours (it
-		// looks at the local path to do so; a network share never gets
-		// this far).
+		// the writer refuses it (denied) before looking at it.
 		_, ruleErr := hostwrite.CheckPath(platform, r.Path)
 		var refusal *hostwrite.Refusal
 		if ruleErr != nil && (!errors.As(ruleErr, &refusal) || refusal.Reason != "denied") {
