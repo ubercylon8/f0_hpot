@@ -22,6 +22,9 @@ export const CLOUD_REFUSAL_MESSAGES = {
   key_in_use: "a breadcrumb carries this decoy's key, so the key cannot be replaced: make a new cloud token for a new key",
   not_armed: "this cloud decoy is not armed: apply its module and paste the key back first",
   token_inactive: "this token is revoked: its cloud decoy can no longer be set up, armed or downloaded",
+  cloud_token_planted:
+    "a breadcrumb that is not retired carries this cloud token's key: retire the breadcrumb first, then delete the token " +
+    "(deleting it now would leave the key planted with nothing watching it)",
 } as const satisfies Partial<Record<CloudRefusal, string>>;
 
 /**

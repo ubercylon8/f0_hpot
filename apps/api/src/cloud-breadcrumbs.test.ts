@@ -21,6 +21,7 @@ import {
 import type { Db } from "./db/index.js";
 import { auditLog } from "./db/schema.js";
 import { CLOUD_PLANT_MESSAGES, CLOUD_REVEAL_GONE } from "./routes/breadcrumbs.js";
+import { CLOUD_REFUSAL_MESSAGES } from "./routes/cloud.js";
 import { SEALED_PREFIX } from "./sealing.js";
 import { buildServer } from "./server.js";
 import { agentFixture, bearer, makeKey, type AgentFixture } from "./test-helpers.js";
@@ -409,18 +410,51 @@ describe("planting a cloud breadcrumb", () => {
     expect((await one(s, row.id)).cloud).toMatchObject({ status: "paused", armed: true, keyId: cloud.keyId });
     expect((await setStatus(s, cloud.id, "revoked")).statusCode).toBe(200);
     expect((await one(s, row.id)).cloud).toMatchObject({ status: "revoked" });
-    // Deleting the token is allowed: its secrets go with it, and the breadcrumb says so.
-    const del = await inject(s, { method: "DELETE", url: `/api/v1/tokens/${cloud.id}?hard=true`, headers: s.admin });
-    expect(del.statusCode).toBe(200);
+    // Deleting the token is refused while the breadcrumb is not final: its key would be planted and watched by nothing.
+    const del = () => inject(s, { method: "DELETE", url: `/api/v1/tokens/${cloud.id}?hard=true`, headers: s.admin });
+    const planted409 = { error: "cloud_token_planted", message: CLOUD_REFUSAL_MESSAGES.cloud_token_planted };
+    const pending = await del();
+    expect(pending.statusCode).toBe(409);
+    expect(pending.json()).toEqual(planted409);
+    expect(auditRows(s.db, "token.delete")[0]).toMatchObject({ outcome: "error", detail: { error: "cloud_token_planted" } });
+    expect((await retire(s, row.id)).json()).toMatchObject({ state: "retiring" });
+    expect((await del()).json()).toEqual(planted409);
+    expect(await cloudStatusOf(s, cloud.id)).toMatchObject({ state: "armed", breadcrumbId: row.id });
+    // Retired (final): the token may go, its secrets with it, and the breadcrumb says so.
+    const [removal] = (await heartbeat(s, s.a)).removals;
+    await heartbeat(s, s.a, { removal_results: [{ id: removal!.id, outcome: "removed" }] });
+    expect((await del()).statusCode).toBe(200);
     expect((await one(s, row.id)).cloud).toEqual({ tokenId: cloud.id, provider: "aws", status: "missing", armed: false, keyId: null });
-    // The breadcrumb itself is as it was: still delivered (its file is stored), retire still works.
-    expect((await heartbeat(s, s.a)).sensors.map((x) => x.id)).toContain(row.id);
     const analyst = bearer(makeKey(s.db, "analyst").key);
     const gone = await reveal(s, row.id, analyst);
     expect(gone.statusCode).toBe(404);
     expect(gone.json()).toEqual({ error: "not_found", message: CLOUD_REVEAL_GONE });
-    expect((await retire(s, row.id)).json()).toMatchObject({ state: "retiring" });
     // A sensor breadcrumb's row is unchanged by this: cloud null, target set (breadcrumbs.test.ts covers it).
+  });
+
+  it("a bulk delete naming a token a live breadcrumb carries deletes nothing; a soft revoke is allowed", async () => {
+    const s = await setup();
+    const cloud = await armedToken(s, "aws");
+    const free = await armedToken(s, "aws");
+    const other = await mkToken(s, "web_bug");
+    await planted(s, cloudPlant(cloud.id));
+    const bulk = await inject(s, {
+      method: "POST",
+      url: "/api/v1/tokens/bulk",
+      headers: s.admin,
+      payload: { ids: [other, cloud.id, free.id], action: "delete" },
+    });
+    expect(bulk.statusCode).toBe(409);
+    expect(bulk.json()).toMatchObject({ error: "cloud_token_planted" });
+    expect((bulk.json() as { message: string }).message).toContain(cloud.id);
+    const ids = ((await inject(s, { method: "GET", url: "/api/v1/tokens", headers: s.admin })).json() as { id: string }[]).map((t) => t.id);
+    for (const id of [other, cloud.id, free.id]) expect(ids).toContain(id);
+    // Revoking keeps the row and its secrets: allowed, the breadcrumb shows it.
+    expect((await inject(s, { method: "DELETE", url: `/api/v1/tokens/${cloud.id}`, headers: s.admin })).statusCode).toBe(200);
+    expect(await cloudStatusOf(s, cloud.id)).toMatchObject({ state: "armed" });
+    // Without it the bulk delete goes through.
+    const rest = await inject(s, { method: "POST", url: "/api/v1/tokens/bulk", headers: s.admin, payload: { ids: [other, free.id], action: "delete" } });
+    expect(rest.statusCode).toBe(200);
   });
 
   it("reveal gives the cloud secret to credentials:reveal only, audited", async () => {

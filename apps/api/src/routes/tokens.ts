@@ -26,6 +26,7 @@ import {
   deleteCloudDecoy,
   recordCloudEvent,
 } from "../cloud/store.js";
+import { cloudTokensPlanted } from "../breadcrumbs/store.js";
 import type { Db } from "../db/index.js";
 import {
   tokens,
@@ -39,6 +40,7 @@ import {
   agentTokens,
 } from "../db/schema.js";
 import { forgetDecoyHash } from "../decoy-files.js";
+import { CLOUD_REFUSAL_MESSAGES } from "./cloud.js";
 import { newId, newTokenId } from "../ids.js";
 import type { AlertPipeline } from "../alerts/pipeline.js";
 import type { AgentMonitor } from "../alerts/agent-monitor.js";
@@ -271,6 +273,17 @@ export function registerTokenRoutes(
         .run();
       return reply.send({ ok: true, updated: result.changes });
     }
+    // A cloud token whose key a breadcrumb that is not final carries is not
+    // deleted (retire the breadcrumb first); one such id refuses the whole
+    // request, so a selection is deleted whole or not at all.
+    const planted = cloudTokensPlanted(db, ids);
+    if (planted.length > 0) {
+      request.audit.detail = { error: "cloud_token_planted", tokens: planted.slice(0, 20) };
+      return reply.code(409).send({
+        error: "cloud_token_planted",
+        message: `${CLOUD_REFUSAL_MESSAGES.cloud_token_planted}; nothing was deleted (${planted.join(", ")})`,
+      });
+    }
     // Count rows that actually existed: reporting ids.length let the
     // console claim it deleted tokens that were already gone.
     const present = db
@@ -292,6 +305,13 @@ export function registerTokenRoutes(
     if (hard === "true") {
       if (!db.select({ id: tokens.id }).from(tokens).where(eq(tokens.id, id)).get()) {
         return reply.notFound("token not found");
+      }
+      // A cloud token whose key a breadcrumb that is not final carries stays
+      // (its key would be planted with nothing watching it): retire the
+      // breadcrumb first. One whose breadcrumbs are all final may go.
+      if (cloudTokensPlanted(db, [id]).length > 0) {
+        request.audit.detail = { error: "cloud_token_planted" };
+        return reply.code(409).send({ error: "cloud_token_planted", message: CLOUD_REFUSAL_MESSAGES.cloud_token_planted });
       }
       db.transaction((tx) => hardDeleteToken(tx as unknown as Db, id));
       return reply.send({ ok: true, deleted: "hard" });

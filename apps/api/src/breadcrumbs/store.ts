@@ -511,6 +511,23 @@ export function cloudBreadcrumbIds(db: DbOrTx, cloudTokenIds?: readonly string[]
   );
 }
 
+/**
+ * Which of `cloudTokenIds` a cloud breadcrumb that is not final (FINAL_STATES)
+ * carries: their key is planted, or may be, and only that breadcrumb's
+ * retirement takes it away; such a token may not be deleted. No secret.
+ */
+export function cloudTokensPlanted(db: DbOrTx, cloudTokenIds: readonly string[]): string[] {
+  if (cloudTokenIds.length === 0) return [];
+  return db
+    .select({ tokenId: breadcrumbs.targetTokenId })
+    .from(breadcrumbs)
+    .where(
+      and(CLOUD_KINDS_SQL, inArray(breadcrumbs.targetTokenId, [...cloudTokenIds]), notInArray(breadcrumbs.state, [...FINAL_STATES])),
+    )
+    .all()
+    .map((r) => r.tokenId);
+}
+
 /** Whether a breadcrumb that is not final holds this user name (folded) on `targetTokenId`. */
 export function usernameTaken(db: DbOrTx, targetTokenId: string, username: string): boolean {
   const found = findBreadcrumbByTargetUser(db, targetTokenId, username);
