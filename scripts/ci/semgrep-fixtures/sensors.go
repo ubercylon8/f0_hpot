@@ -181,4 +181,35 @@ func loadByName(name string) {
 	sys := windows.NewLazySystemDLL("kernel32.dll")
 	// ruleid: sensors-no-dynamic-dll
 	_ = sys.NewProc(name)
+	// A method value is the same lookup, called later.
+	// ruleid: sensors-no-dynamic-dll
+	f := sys.NewProc
+	_ = f("CreateProcessW")
+	// ruleid: sensors-no-dynamic-dll
+	byName := (*windows.DLL).FindProc
+	_, _ = byName(d, "WinExec")
+	// ruleid: sensors-no-dynamic-dll
+	_, _ = windows.GetProcAddressByOrdinal(windows.Handle(d.Handle), 1)
+	var h windows.Handle
+	// ruleid: sensors-no-dynamic-dll
+	_ = windows.GetModuleHandleEx(0, nil, &h)
+	// ruleid: sensors-no-dynamic-dll
+	_, _ = windows.GetProcAddress(h, "WinExec")
+	// ruleid: sensors-no-dynamic-dll
+	load := windows.LoadLibrary
+	_, _ = load("shell32.dll")
+	// ok: sensors-no-dynamic-dll
+	_ = procReOpenFile.Find()
+}
+
+// An address called directly: the system call takes any function there.
+func callAt(addr uintptr) {
+	// ruleid: sensors-no-dynamic-dll
+	_, _, _ = syscall.SyscallN(addr)
+	// ruleid: sensors-no-dynamic-dll
+	_, _, _ = syscall.Syscall6(addr, 0, 0, 0, 0, 0, 0, 0)
+	// ruleid: sensors-no-dynamic-dll
+	_, _, _ = syscall.Syscall(addr, 0, 0, 0, 0)
+	// ok: sensors-no-dynamic-dll
+	_, _, _ = procReOpenFile.Call(0, 0, 0, 0)
 }

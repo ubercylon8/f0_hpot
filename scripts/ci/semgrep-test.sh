@@ -157,6 +157,8 @@ canary sensors-no-dynamic-dll agent/internal/sensors/__semgrep_canary.go agent/i
   'package sensors\n\nimport "syscall"\n\nvar canary = syscall.NewLazyDLL("ws2_32.dll")\n'
 canary sensors-no-dynamic-dll agent/internal/deploy/__semgrep_canary.go agent/internal/deploy \
   'package deploy\n\nimport "golang.org/x/sys/windows"\n\nfunc canary() { _, _ = windows.LoadDLL("shell32.dll") }\n'
+canary sensors-no-dynamic-dll agent/internal/hostwrite/__semgrep_canary.go agent/internal/hostwrite \
+  'package hostwrite\n\nimport (\n\t"syscall"\n\n\t"golang.org/x/sys/windows"\n)\n\nfunc canary() {\n\tf := windows.NewLazySystemDLL("kernel32.dll").NewProc\n\t_, _, _ = syscall.SyscallN(f("WinExec").Addr())\n}\n'
 canary shell-no-host-access agent/internal/sensors/shell_semgrep_canary.go agent/internal/sensors \
   'package sensors\n\nimport "golang.org/x/sys/unix"\n\nvar canary = unix.Getpid\n'
 canary shell-no-host-access agent/internal/sensors/shell_semgrep_canary.go agent/internal/sensors \

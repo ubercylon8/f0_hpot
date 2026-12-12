@@ -195,24 +195,40 @@ rules:
         - "/agent/internal/deploy/**"
       exclude:
         - "*_test.go"
+    # Bare selectors: a function value (load := windows.LoadLibrary,
+    # f := d.NewProc, (*windows.DLL).FindProc) is the same lookup, called
+    # later. A raw system call on an address calls whatever is there; the
+    # one allowed procedure is called through its LazyProc (.Call).
     pattern-either:
-      - pattern: windows.NewLazyDLL(...)
-      - pattern: syscall.NewLazyDLL(...)
-      - pattern: windows.LoadDLL(...)
-      - pattern: syscall.LoadDLL(...)
-      - pattern: windows.MustLoadDLL(...)
-      - pattern: syscall.MustLoadDLL(...)
-      - pattern: windows.LoadLibrary(...)
-      - pattern: windows.LoadLibraryEx(...)
-      - pattern: syscall.LoadLibrary(...)
-      - pattern: windows.GetProcAddress(...)
-      - pattern: syscall.GetProcAddress(...)
+      - pattern: windows.NewLazyDLL
+      - pattern: syscall.NewLazyDLL
+      - pattern: windows.LoadDLL
+      - pattern: syscall.LoadDLL
+      - pattern: windows.MustLoadDLL
+      - pattern: syscall.MustLoadDLL
+      - pattern: windows.LoadLibrary
+      - pattern: windows.LoadLibraryEx
+      - pattern: syscall.LoadLibrary
+      - pattern: windows.GetProcAddress
+      - pattern: syscall.GetProcAddress
+      - pattern: windows.GetProcAddressByOrdinal
+      - pattern: windows.GetModuleHandle
+      - pattern: windows.GetModuleHandleEx
+      - pattern: syscall.SyscallN
+      - pattern: syscall.Syscall
+      - pattern: syscall.Syscall6
+      - pattern: syscall.Syscall9
+      - pattern: syscall.Syscall12
+      - pattern: syscall.Syscall15
+      - pattern: syscall.Syscall18
+      - pattern: syscall.RawSyscall
+      - pattern: syscall.RawSyscall6
       - patterns:
           - pattern-either:
-              - pattern: $D.NewProc(...)
-              - pattern: $D.FindProc(...)
-              - pattern: $D.MustFindProc(...)
-          - pattern-not: $D.NewProc("ReOpenFile")
+              - pattern: $D.NewProc
+              - pattern: $D.FindProc
+              - pattern: $D.MustFindProc
+          - pattern-not-inside: $D.NewProc("ReOpenFile")
 
   # The SSH shell answers from memory: it opens no file, makes no system
   # call, has no use for the network and reads nothing of the host it runs
