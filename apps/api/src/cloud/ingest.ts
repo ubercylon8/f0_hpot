@@ -80,14 +80,21 @@ function bodyStateOf(raw: unknown): CloudBodyState {
  * - Azure: one sign-in, named by the four dimensions the alert splits on,
  *   AppId, CreatedDateTime, IPAddress and ResultType; all four must be
  *   there. The alert posts each sign-in twice by design (overlapping runs).
- * - AWS: CloudTrail's `eventID` would name the call, but the gateway does
- *   not forward it (awsCloudFieldsSchema has no such field), so an AWS event
- *   has none, and a retried delivery is recorded again.
+ * - AWS: one API call, named by CloudTrail's `eventID` (`eventId`, which
+ *   the gateway forwards only whole). EventBridge retries a delivery.
  *
- * Without one the event is recorded, never dropped.
+ * The provider is part of what is hashed, so the two never share one.
+ * Without one (no body read, a field missing) the event is recorded, never
+ * dropped.
  */
 export function cloudEventIdentity(cloud: CloudEventDetail): string | null {
-  if (cloud.provider !== "azure" || cloud.body !== "read" || cloud.azure === undefined) return null;
+  if (cloud.body !== "read") return null;
+  if (cloud.provider === "aws") {
+    const eventId = cloud.aws?.eventId;
+    if (typeof eventId !== "string" || eventId.length === 0) return null;
+    return createHash("sha256").update(JSON.stringify(["aws", eventId]), "utf8").digest("hex");
+  }
+  if (cloud.azure === undefined) return null;
   const { appId, createdDateTime, ipAddress, resultType } = cloud.azure;
   const parts = [appId, createdDateTime, ipAddress, resultType];
   if (parts.some((p) => typeof p !== "string" || p.length === 0)) return null;

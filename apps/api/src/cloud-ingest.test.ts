@@ -2,13 +2,13 @@
  * Copyright 2026 The f0_hpot Authors
  * SPDX-License-Identifier: Apache-2.0
  */
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { Writable } from "node:stream";
 import type Database from "better-sqlite3";
 import type { FastifyInstance, LightMyRequestResponse } from "fastify";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { cloudEventDetailSchema, type CloudProvider } from "@f0/deception-shared";
+import { CLOUD_EVENT_ID_PATTERN, cloudEventDetailSchema, type CloudProvider } from "@f0/deception-shared";
 import type { AlertSender } from "./alerts/types.js";
 import type { Db } from "./db/index.js";
 import { SEALED_PREFIX } from "./sealing.js";
@@ -62,14 +62,18 @@ const AZURE_BODY = fixture("azure-log-alert-v2.json");
 type Rec = Record<string, unknown>;
 const obj = (v: unknown): Rec => v as Rec;
 
-/** The AWS fixture's CloudTrail record, its time moved into the last hour, with `over` applied. */
+/**
+ * The AWS fixture's CloudTrail record, its time moved into the last hour and
+ * a fresh `eventID` (each call is another API call), with `over` applied.
+ */
 function awsRecord(over: Rec = {}): Rec {
   const detail = structuredClone(obj(AWS_BODY["detail"]));
   detail["eventTime"] = new Date(Date.now() - 30 * 60_000).toISOString().replace(/\.\d{3}Z$/, "Z");
+  detail["eventID"] = randomUUID();
   return { ...detail, ...over };
 }
 
-/** The eight fields the gateway takes from a CloudTrail record (apps/gateway/src/cloud-body.ts). */
+/** The nine fields the gateway takes from a CloudTrail record (apps/gateway/src/cloud-body.ts). */
 function awsFields(record: Rec): Rec {
   const identity = obj(record["userIdentity"] ?? {});
   const out: Rec = {};
@@ -77,6 +81,7 @@ function awsFields(record: Rec): Rec {
     if (typeof record[k] === "string") out[k] = record[k];
   }
   if (typeof identity["accessKeyId"] === "string") out["accessKeyId"] = identity["accessKeyId"];
+  if (typeof record["eventID"] === "string" && CLOUD_EVENT_ID_PATTERN.test(record["eventID"])) out["eventId"] = record["eventID"];
   return out;
 }
 
@@ -753,14 +758,60 @@ describe("a verified cloud event is recorded once", () => {
       expect((await s.post(az, cloudEvent(az, "azure", { fields, secret: azSecret }))).statusCode).toBe(201);
     }
     expect(s.count(az)).toBe(4);
-    // The gateway forwards no CloudTrail event id: an AWS event is never de-duplicated on its fields.
+    // An AWS event without its CloudTrail eventID (or a body not read) is recorded each time.
     const aws = await s.mkToken("aws_keys");
     const awsSecret = await s.ingestSecret(aws, "aws");
     const fields = awsFields(awsRecord());
-    for (let i = 0; i < 2; i += 1) {
-      expect((await s.post(aws, cloudEvent(aws, "aws", { fields, secret: awsSecret }))).statusCode).toBe(201);
+    delete fields["eventId"];
+    for (const f of [fields, fields, null, null]) {
+      expect((await s.post(aws, cloudEvent(aws, "aws", { fields: f, secret: awsSecret }))).statusCode).toBe(201);
     }
-    expect(s.count(aws)).toBe(2);
+    expect(s.count(aws)).toBe(4);
+  });
+
+  it("the same verified CloudTrail event delivered twice records one incident", async () => {
+    const s = await setup();
+    const id = await s.mkToken("aws_keys");
+    const secret = await s.ingestSecret(id, "aws");
+    const fields = awsFields(awsRecord());
+    expect(fields["eventId"]).toMatch(CLOUD_EVENT_ID_PATTERN);
+    // EventBridge's retry: the same record, another delivery (the gateway gives it another event id).
+    const first = await s.post(id, cloudEvent(id, "aws", { fields, secret }));
+    expect(first.statusCode).toBe(201);
+    const again = await s.post(id, cloudEvent(id, "aws", { fields, secret }));
+    expect(again.statusCode).toBe(200);
+    expect(again.json()).toEqual({ id: (first.json() as { id: string }).id, duplicate: true });
+    expect(s.count(id)).toBe(1);
+    // Another call (another eventID, all else equal) is another incident.
+    expect((await s.post(id, cloudEvent(id, "aws", { fields: { ...fields, eventId: randomUUID() }, secret }))).statusCode).toBe(201);
+    // The same eventID on another token is that token's.
+    const other = await s.mkToken("aws_keys");
+    const otherSecret = await s.ingestSecret(other, "aws");
+    expect((await s.post(other, cloudEvent(other, "aws", { fields, secret: otherSecret }))).statusCode).toBe(201);
+    expect(s.count(id)).toBe(2);
+  });
+
+  it("a probe carrying a CloudTrail event's id records as a probe and does not stop the verified one", async () => {
+    const s = await setup();
+    const id = await s.mkToken("aws_keys");
+    const secret = await s.ingestSecret(id, "aws");
+    const fields = awsFields(awsRecord());
+    const wrong = randomBytes(32).toString("base64url");
+    const operator = bearer(makeKey(s.db, "operator").key);
+    // Before the real event: a wrong secret, none, and a console key that knows the secret.
+    for (const [presented, headers] of [[wrong, s.gateway], [undefined, s.gateway], [secret, operator]] as const) {
+      const probe = await s.incident(await s.post(id, cloudEvent(id, "aws", { fields, secret: presented }), headers));
+      expect(probe.severity).toBe("low");
+      expect(detailOf(probe)["event"]).toBe("probe");
+      expect(obj(cloudOf(probe)["aws"])["eventId"]).toBe(fields["eventId"]);
+    }
+    const verified = await s.incident(await s.post(id, cloudEvent(id, "aws", { fields, secret })));
+    expect(verified.severity).toBe("critical");
+    expect(detailOf(verified)["event"]).toBe("key_used");
+    // After it, a probe with the id is still recorded; the real event's second delivery is not.
+    expect((await s.post(id, cloudEvent(id, "aws", { fields, secret: wrong }))).statusCode).toBe(201);
+    expect((await s.post(id, cloudEvent(id, "aws", { fields, secret }))).statusCode).toBe(200);
+    expect(s.count(id)).toBe(5);
   });
 
   it("the gateway's retry of one event is still a duplicate by its event id", async () => {
