@@ -63,6 +63,11 @@ export const auditActionSchema = z.enum([
   "agent.enroll",
   "agent.enroll_refused",
   "agent.report_refused",
+  "breadcrumb.plant",
+  "breadcrumb.retire",
+  "breadcrumb.abandon",
+  "breadcrumb.reveal",
+  "breadcrumb.state",
   "enrollment_token.create",
   "enrollment_token.delete",
   "bootstrap_token.view",
@@ -84,6 +89,7 @@ export const auditActionSchema = z.enum([
   "system.plaintext_mode",
   "system.secrets_sealed",
   "system.master_key_rotated",
+  "system.breadcrumb_keys_rekeyed",
   "system.retention",
 ]);
 export type AuditAction = z.infer<typeof auditActionSchema>;

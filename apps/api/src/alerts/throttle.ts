@@ -2,7 +2,7 @@
  * Copyright 2026 The f0_hpot Authors
  * SPDX-License-Identifier: Apache-2.0
  */
-import type { IncidentSeverity } from "@f0/deception-shared";
+import { SEVERITY_RANK, type IncidentSeverity } from "@f0/deception-shared";
 import { and, eq, lte, or, sql } from "drizzle-orm";
 import { alertThrottle } from "../db/schema.js";
 import type { DbOrTx } from "./outbox.js";
@@ -38,6 +38,11 @@ export interface Hit {
   incidentId: string;
   /** Epoch milliseconds. */
   now: number;
+  /**
+   * Alert whatever the rows hold (counted as an alert on both): the first
+   * hit naming a breadcrumb on this token (alerts/pipeline.ts).
+   */
+  force?: boolean;
 }
 
 export interface DigestSpec {
@@ -54,8 +59,6 @@ export interface DigestSpec {
 }
 
 type Row = typeof alertThrottle.$inferSelect;
-
-const SEVERITY_RANK: Record<IncidentSeverity, number> = { low: 0, medium: 1, high: 2 };
 
 function moreSevere(a: IncidentSeverity, than: IncidentSeverity | null): boolean {
   return than === null || SEVERITY_RANK[a] > SEVERITY_RANK[than];
@@ -97,12 +100,12 @@ export class ThrottleStore {
   decide(tx: DbOrTx, hit: Hit): { alert: boolean } {
     const source = sourceKey(hit.sourceIp);
     const sourceRow = this.load(tx, hit.tokenId, source);
-    if (sourceRow && !this.allows(sourceRow, this.opts.maxPerMinute, hit.severity)) {
+    if (sourceRow && !hit.force && !this.allows(sourceRow, this.opts.maxPerMinute, hit.severity)) {
       this.suppress(tx, sourceRow, hit, null);
       return { alert: false };
     }
     const tokenRow = this.load(tx, hit.tokenId, TOKEN_ROW);
-    if (tokenRow && !this.allows(tokenRow, this.opts.maxPerTokenPerMinute, hit.severity)) {
+    if (tokenRow && !hit.force && !this.allows(tokenRow, this.opts.maxPerTokenPerMinute, hit.severity)) {
       // Above the ceiling: no per-source row, so the table stays bounded.
       this.suppress(tx, tokenRow, hit, source);
       return { alert: false };
@@ -148,7 +151,7 @@ export class ThrottleStore {
         sourceIp: tokenLevel || row.sourceIp === ABSENT ? null : row.sourceIp,
         suppressedCount: row.suppressed,
         firstAt: row.firstSuppressedAt ?? new Date(row.lastHitAt).toISOString(),
-        lastAt: new Date(row.lastHitAt).toISOString(),
+        lastAt: row.lastSuppressedAt ?? new Date(row.lastHitAt).toISOString(),
         lastIncidentId: row.lastIncidentId,
         severity: row.maxSeveritySuppressed ?? row.maxSeverityAlerted,
         ...(tokenLevel ? { sources: summariseSources(row.sources) } : {}),
@@ -162,6 +165,7 @@ export class ThrottleStore {
           suppressed: 0,
           maxSeveritySuppressed: null,
           firstSuppressedAt: null,
+          lastSuppressedAt: null,
           sources: null,
         })
         .where(key)
@@ -197,6 +201,7 @@ export class ThrottleStore {
         suppressed: row.suppressed + 1,
         maxSeveritySuppressed: maxSeverity(row.maxSeveritySuppressed, hit.severity),
         firstSuppressedAt: row.firstSuppressedAt ?? new Date(hit.now).toISOString(),
+        lastSuppressedAt: new Date(hit.now).toISOString(),
         lastHitAt: hit.now,
         lastIncidentId: hit.incidentId,
         sources,
@@ -205,7 +210,11 @@ export class ThrottleStore {
       .run();
   }
 
-  /** Counts an alert on `row`, or opens a first window for `source` when there is none. */
+  /**
+   * Counts an alert on `row`, or opens a first window for `source` when there
+   * is none. The hit postpones a quiet close (`lastHitAt`) but is not one the
+   * digest reports: `lastIncidentId` keeps naming the last suppressed hit.
+   */
   private recordAlert(tx: DbOrTx, row: Row | undefined, source: string, hit: Hit): void {
     if (!row) {
       tx.insert(alertThrottle)
@@ -228,7 +237,6 @@ export class ThrottleStore {
         alerted: row.alerted + 1,
         maxSeverityAlerted: maxSeverity(row.maxSeverityAlerted, hit.severity),
         lastHitAt: hit.now,
-        lastIncidentId: hit.incidentId,
       })
       .where(rowKey(row.tokenId, row.sourceIp))
       .run();

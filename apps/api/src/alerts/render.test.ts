@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderText, emailSender } from "./email.js";
 import { syslogSender } from "./syslog.js";
 import { elasticsearchSender, lokiSender } from "./siem.js";
-import { reportedByLine, summaryLine } from "./render.js";
+import { breadcrumbLine, reportedByLine, summaryLine } from "./render.js";
 import { webhookSender } from "./webhook.js";
 import { blocksQueue } from "./backoff.js";
 import { RenderError, type AlertPayload } from "./types.js";
@@ -182,6 +182,32 @@ describe("incident output is unchanged", () => {
   });
 });
 
+describe("a critical alert", () => {
+  const critical: AlertPayload = { ...incident, severity: "critical" };
+  const pri = (m: string) => Number(/^<(\d+)>1 /.exec(m)?.[1]);
+  const hook = (a: AlertPayload) => fetched((x) => webhookSender.send({ url: "http://hook" }, x), a);
+
+  it("syslog sends critical as severity 1 (Alert), and high stays 2", async () => {
+    // PRI = facility (1, user-level) * 8 + severity.
+    expect(pri(await syslogMessage(critical))).toBe(1 * 8 + 1);
+    expect(pri(await syslogMessage({ ...incident, severity: "high" }))).toBe(1 * 8 + 2);
+    expect(pri(await syslogMessage({ ...incident, severity: "medium" }))).toBe(1 * 8 + 4);
+    expect(pri(await syslogMessage({ ...incident, severity: "low" }))).toBe(1 * 8 + 6);
+    expect(pri(await syslogMessage({ ...digest, severity: "critical" }))).toBe(9);
+  });
+
+  it("webhook, email and SIEM payloads carry critical", async () => {
+    expect(await hook(critical)).toMatchObject({ severity: "critical", alertId: "alr_1" });
+    const mail = await emailSent(critical);
+    expect(mail.text).toContain("Severity: critical");
+    expect((await emailSent({ ...digest, severity: "critical" })).text).toContain("Severity: critical");
+    expect(await es(critical)).toMatchObject({ severity: "critical" });
+    const b = (await loki(critical)) as { streams: { stream: Record<string, string>; values: string[][] }[] };
+    expect(b.streams[0]!.stream["severity"]).toBe("critical");
+    expect(b.streams[0]!.values[0]![1]).toContain(" severity=critical ");
+  });
+});
+
 describe("digest and system output", () => {
   it("email subject and first body line are the summary", async () => {
     const sent = await emailSent(digest);
@@ -210,6 +236,99 @@ describe("digest and system output", () => {
     const s = await es(system);
     expect(s).toMatchObject({ kind: "system", alert_id: "alr_1", system: system.system });
     expect(s).not.toHaveProperty("digest");
+  });
+});
+
+describe("an incident whose credential came from a breadcrumb says where it was planted", () => {
+  const link = {
+    id: "brc_0a1b",
+    kind: "ssh_config",
+    plantedOn: { agentId: "agt_0a1b", hostname: "ws01" },
+    match: "password",
+    proof: "password",
+    confidence: "confirmed",
+    ambiguous: false,
+    state: "planted",
+    onTarget: true,
+  } as const;
+  const crumb: AlertPayload = { ...incident, severity: "critical", agent: { id: "agt_0c2d", hostname: "srv02" }, breadcrumb: link };
+  const hostile: AlertPayload = {
+    ...crumb,
+    breadcrumb: { ...link, plantedOn: { agentId: "agt_0a1b", hostname: 'ws01\r\nSubject: forged" x=1]\u2028\u202e' } },
+  };
+  const LINE = "Credential from breadcrumb ssh_config brc_0a1b planted on ws01 (agt_0a1b); the password matched";
+  const hook = (a: AlertPayload) => fetched((x) => webhookSender.send({ url: "http://hook" }, x), a);
+  const likelyLink = { ...link, match: "username", proof: "username", confidence: "likely", passwordCheck: "no_match" } as const;
+  const likely: AlertPayload = { ...crumb, severity: "high", breadcrumb: likelyLink };
+  const NAME = "The user name of breadcrumb ssh_config brc_0a1b (planted on ws01, agt_0a1b) was tried";
+  const LIKELY = `${NAME}; the password did not match the planted one`;
+  const UNCHECKED = `${NAME}; the password could not be checked against the planted one (treat as possibly the planted credential)`;
+
+  it("breadcrumbLine says which breadcrumb, where and by which proof; null without one", () => {
+    expect(breadcrumbLine(crumb)).toBe(LINE);
+    expect(breadcrumbLine(incident)).toBeNull();
+    expect(breadcrumbLine({ ...crumb, breadcrumb: null })).toBeNull();
+    expect(breadcrumbLine({ ...crumb, breadcrumb: { ...link, proof: "ntlm", onTarget: false, state: "retired" } })).toBe(
+      `${LINE} (NTLM response); used on another honeypot than its target; breadcrumb retired`,
+    );
+  });
+  it("a user name match says only what the password check did", () => {
+    expect(breadcrumbLine(likely)).toBe(LIKELY);
+    expect(breadcrumbLine({ ...likely, breadcrumb: { ...likelyLink, ambiguous: true, state: "abandoned" } })).toBe(
+      `${LIKELY}; more than one breadcrumb had that user name on this target: the live one, else the newest, is named; breadcrumb abandoned`,
+    );
+    expect(breadcrumbLine({ ...likely, breadcrumb: { ...likelyLink, passwordCheck: "nothing_captured" } })).toBe(
+      `${NAME}; no password was captured to check`,
+    );
+    expect(breadcrumbLine({ ...likely, breadcrumb: { ...likelyLink, passwordCheck: "not_checkable" } })).toBe(UNCHECKED);
+    // A link stored before the check was recorded: the weakest claim.
+    const { passwordCheck: _p, ...older } = likelyLink;
+    expect(breadcrumbLine({ ...likely, breadcrumb: older })).toBe(UNCHECKED);
+    // The event's captured list no longer decides it.
+    expect(breadcrumbLine({ ...likely, event: { ...likely.event, captured: [] } as AlertPayload["event"] })).toBe(LIKELY);
+  });
+  it("every channel's text says it so; the machine fields are those of any link", async () => {
+    const text = (await emailSent(likely)).text.split("\n");
+    expect(text[text.indexOf("Reported by agent srv02 (agt_0c2d)") + 1]).toBe(LIKELY);
+    const m = await syslogMessage(likely);
+    expect(m.endsWith(`; Reported by agent srv02 (agt_0c2d); ${LIKELY}`)).toBe(true);
+    expect(m).toContain('breadcrumb_id="brc_0a1b" breadcrumb_match="username" breadcrumb_agent_id="agt_0a1b" breadcrumb_hostname="ws01"');
+    const line = ((await loki(likely)) as { streams: { values: string[][] }[] }).streams[0]!.values[0]![1];
+    expect(line).toContain(" breadcrumb=brc_0a1b breadcrumb_match=username; " + LIKELY);
+    expect(await es(likely)).toMatchObject({ breadcrumb: likelyLink, message: LIKELY });
+    expect(await hook(likely)).toMatchObject({ breadcrumb: likelyLink });
+    for (const out of [(await emailSent(likely)).text, m, line, JSON.stringify(await es(likely))]) {
+      expect(out).not.toMatch(/credential from breadcrumb|the password matched|likely: the user name matched/i);
+    }
+    const unchecked: AlertPayload = { ...likely, breadcrumb: { ...likelyLink, passwordCheck: "not_checkable" } };
+    const uText = (await emailSent(unchecked)).text.split("\n");
+    expect(uText[uText.indexOf("Reported by agent srv02 (agt_0c2d)") + 1]).toBe(UNCHECKED);
+    expect((await syslogMessage(unchecked)).endsWith(`; ${UNCHECKED}`)).toBe(true);
+    expect(((await loki(unchecked)) as { streams: { values: string[][] }[] }).streams[0]!.values[0]![1]).toContain(`; ${UNCHECKED}`);
+    expect(await es(unchecked)).toMatchObject({ message: UNCHECKED, breadcrumb: { passwordCheck: "not_checkable" } });
+    expect(await hook(unchecked)).toMatchObject({ breadcrumb: { passwordCheck: "not_checkable" } });
+  });
+  it("email and syslog put it after the reporting agent; one line whatever the host name holds", async () => {
+    const text = (await emailSent(crumb)).text.split("\n");
+    expect(text[text.indexOf("Reported by agent srv02 (agt_0c2d)") + 1]).toBe(LINE);
+    const m = await syslogMessage(crumb);
+    expect(m.endsWith(`; Reported by agent srv02 (agt_0c2d); ${LINE}`)).toBe(true);
+    expect(m).toContain('breadcrumb_id="brc_0a1b" breadcrumb_match="password" breadcrumb_agent_id="agt_0a1b" breadcrumb_hostname="ws01"');
+    for (const out of [(await emailSent(hostile)).text, await syslogMessage(hostile), breadcrumbLine(hostile) ?? ""]) {
+      expect(out).not.toMatch(/[\r\u2028\u202e]/);
+      expect(out.split("\n").filter((l) => l.startsWith("Subject"))).toEqual([]);
+    }
+    expect(breadcrumbLine(hostile)).toContain("planted on ws01\\u{000D}\\u{000A}Subject");
+  });
+  it("Loki, Elasticsearch and the webhook carry it, the host as a label", async () => {
+    const line = ((await loki(crumb)) as { streams: { values: string[][] }[] }).streams[0]!.values[0]![1];
+    expect(line).toContain(" breadcrumb=brc_0a1b breadcrumb_match=password; " + LINE);
+    expect(await es(crumb)).toMatchObject({ breadcrumb: link, message: LINE });
+    expect(await hook(crumb)).toMatchObject({ breadcrumb: link });
+    const labelled = (await hook(hostile)) as { breadcrumb: { plantedOn: { hostname: string } } };
+    expect(labelled.breadcrumb.plantedOn.hostname).not.toMatch(/[\r\n\u2028\u202e]/);
+    expect(await es(incident)).not.toHaveProperty("breadcrumb");
+    expect(await hook(incident)).not.toHaveProperty("breadcrumb");
   });
 });
 

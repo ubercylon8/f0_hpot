@@ -2,9 +2,17 @@
  * Copyright 2026 The f0_hpot Authors
  * SPDX-License-Identifier: Apache-2.0
  */
+import { readdirSync, readFileSync } from "node:fs";
 import { describe, it, expect } from "vitest";
 import {
   DECOY_FILE_LIMITS,
+  HOST_WRITE_MAX_ENTRIES,
+  MAX_REMOVALS,
+  agentInfoSchema,
+  hostPathRefusalSchema,
+  hostWriteRefusalSchema,
+  hostWriteStatusSchema,
+  removalResultSchema,
   MAX_DECOY_HAVE,
   MAX_HEARTBEAT_ANSWER_BYTES,
   decoyFilesSchema,
@@ -233,4 +241,63 @@ describe("mergeSensorConfig", () => {
       port: 0,
       share: "Finance",
     }));
+});
+
+describe("host writes", () => {
+  it("bounds the writer's state as the agent reports it", () => {
+    const ok = (v: unknown) => hostWriteStatusSchema.safeParse(v).success;
+    expect(HOST_WRITE_MAX_ENTRIES).toBe(256);
+    expect(ok({ state: "ok", entries: 0 })).toBe(true);
+    expect(ok({ state: "unreadable", entries: 256, error: "e".repeat(500) })).toBe(true);
+    for (const state of ["ok", "full", "unreadable", "unavailable"]) expect(ok({ state, entries: 1 })).toBe(true);
+    expect(ok({ state: "broken", entries: 0 })).toBe(false);
+    expect(ok({ state: "ok", entries: 257 })).toBe(false);
+    expect(ok({ state: "ok", entries: -1 })).toBe(false);
+    expect(ok({ state: "ok", entries: 0.5 })).toBe(false);
+    expect(ok({ state: "ok" })).toBe(false);
+    expect(ok({ state: "ok", entries: 0, error: "e".repeat(501) })).toBe(false);
+  });
+
+  it("bounds a removal result", () => {
+    const ok = (v: unknown) => removalResultSchema.safeParse(v).success;
+    expect(MAX_REMOVALS).toBe(64);
+    for (const outcome of ["removed", "missing", "changed", "not_ours", "refused"]) {
+      expect(ok({ id: "brc_1", outcome })).toBe(true);
+    }
+    expect(ok({ id: "x".repeat(64), outcome: "removed", error: "e".repeat(500) })).toBe(true);
+    expect(ok({ id: "", outcome: "removed" })).toBe(false);
+    expect(ok({ id: "x".repeat(65), outcome: "removed" })).toBe(false);
+    expect(ok({ id: "x", outcome: "deleted" })).toBe(false);
+    expect(ok({ id: "x", outcome: "refused", error: "e".repeat(501) })).toBe(false);
+  });
+
+  it("lists every refusal reason the agent's writer gives, and no other", () => {
+    // The Go writer names each reason as a literal; this reads them from its
+    // source so that a reason added on one side only fails here.
+    const dir = new URL("../../../agent/internal/hostwrite/", import.meta.url);
+    const go = readdirSync(dir)
+      .filter((f) => f.endsWith(".go") && !f.endsWith("_test.go"))
+      .map((f) => readFileSync(new URL(f, dir), "utf8"))
+      .join("\n");
+    const found = new Set([...go.matchAll(/(?:Reason: *|refuse\()"([a-z_]+)"/g)].map((m) => m[1]));
+    expect([...found].sort()).toEqual([...hostWriteRefusalSchema.options].sort());
+    expect(hostWriteRefusalSchema.options).toContain("in_use");
+    for (const r of hostPathRefusalSchema.options) expect(hostWriteRefusalSchema.options).toContain(r);
+  });
+
+  it("a listed agent's host-write state is null until it reports one", () => {
+    const agent = {
+      id: "agt_1",
+      hostname: "host-a",
+      platform: "linux/amd64",
+      version: "0.1.0",
+      status: "online",
+      lastSeenAt: "2026-12-10T10:00:00.000Z",
+      sensors: [],
+    };
+    expect(agentInfoSchema.parse(agent).hostWrites).toBeNull();
+    const reported = { state: "full", entries: 256 };
+    expect(agentInfoSchema.parse({ ...agent, hostWrites: reported }).hostWrites).toEqual(reported);
+    expect(agentInfoSchema.safeParse({ ...agent, hostWrites: { state: "full" } }).success).toBe(false);
+  });
 });

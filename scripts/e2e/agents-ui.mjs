@@ -739,15 +739,20 @@ try {
     let spawnError = null;
     child.on("error", (err) => (spawnError = err));
     try {
-      // wait for the agent to appear in the fleet with this host's name
+      // Wait for the agent to appear in the fleet with this host's name and
+      // report its host-write record (its first heartbeat): the API sends
+      // no deployment to an agent that has reported none (409 agent_too_old).
       let agentRow;
-      for (let i = 0; i < 20; i++) {
+      for (let i = 0; i < 60; i++) {
         const agents = await apiJson("/api/v1/agents");
         agentRow = agents.find((a) => a.hostname === host);
-        if (agentRow) break;
+        if (agentRow?.hostWrites?.state === "ok") break;
         await new Promise((r) => setTimeout(r, 500));
       }
       if (!agentRow) throw new Error(spawnError ? `the agent did not start: ${spawnError.message}` : "live agent did not enroll");
+      if (agentRow.hostWrites?.state !== "ok") {
+        throw new Error(`live agent reported no ok host-write record within 30 s (${JSON.stringify(agentRow.hostWrites ?? null)})`);
+      }
 
       // drive the console: drawer -> deploy token to host
       await page.reload();
@@ -756,7 +761,8 @@ try {
       const drawer = page.getByRole("dialog");
       await drawer.getByRole("combobox").first().click();
       await page.getByRole("option", { name: new RegExp(`e2e-deploy-${RUN}`) }).click();
-      await drawer.getByPlaceholder("/tmp/f0-tokens").fill(targetDir);
+      // No directory is filled in for the operator (create-only host writes).
+      await drawer.getByLabel("Target directory", { exact: true }).fill(targetDir);
       await drawer.getByRole("button", { name: "deploy", exact: true }).click();
       await page.waitForSelector("text=queued");
 

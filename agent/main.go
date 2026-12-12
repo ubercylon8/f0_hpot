@@ -12,13 +12,17 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
+	"slices"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/f0rt1ka/f0-deception-agent/internal/api"
 	"github.com/f0rt1ka/f0-deception-agent/internal/config"
 	"github.com/f0rt1ka/f0-deception-agent/internal/deploy"
+	"github.com/f0rt1ka/f0-deception-agent/internal/hostwrite"
 	"github.com/f0rt1ka/f0-deception-agent/internal/keystore"
 	"github.com/f0rt1ka/f0-deception-agent/internal/sensors"
 	"github.com/f0rt1ka/f0-deception-agent/internal/spool"
@@ -179,7 +183,11 @@ func runAgent(ctx context.Context, state config.State) {
 	sensors.Register(sensors.RDPSensor{})
 	sensors.Register(sensors.PlantedCredentialSensor{})
 	sensors.Register(sensors.FileWatchSensor{})
-	openKeys()
+	// Every file the console can make this agent write (a deployment, a
+	// planted file) goes through one writer, its manifest kept with the
+	// keys; removals too.
+	work := &hostWork{hw: openHostWriter(openKeys())}
+	sensors.SetHostWriter(work.hw)
 	defer sensors.StopAll()
 	update.SetVersion(version)
 
@@ -194,33 +202,22 @@ func runAgent(ctx context.Context, state config.State) {
 	poll := 60 * time.Second
 	var currentSpecs []api.SensorSpec
 	var hold decoyHold
-	var pendingResults []api.DeploymentResult
 	for {
 		if ctx.Err() != nil {
 			log.Println("shutting down")
 			return
 		}
-		interval, specs, deployments, err := client.Heartbeat(pendingResults, toAPIStates(sensors.States()))
+		_, err := work.beat(client, toAPIStates(sensors.States()), func(ans api.HeartbeatAnswer) []api.SensorSpec {
+			if ans.Interval > 0 {
+				poll = time.Duration(ans.Interval) * time.Second
+			}
+			currentSpecs = syncSensors(currentSpecs, hold.set(currentSpecs, ans.Sensors, client.DecoysAwaited(), failedSensors(sensors.States())), state.AgentID, report)
+			return currentSpecs
+		})
 		switch {
 		case err == nil:
-			// Results we just sent are acked by the server; clear them.
-			pendingResults = nil
-			if interval > 0 {
-				poll = time.Duration(interval) * time.Second
-			}
-			currentSpecs = syncSensors(currentSpecs, hold.set(currentSpecs, specs, client.DecoysAwaited(), failedSensors(sensors.States())), state.AgentID, report)
-			// One-shot token deployments from the console: plant now,
-			// report outcomes on a later heartbeat.
-			if len(deployments) > 0 {
-				pendingResults = deploy.Execute(deployments)
-				ok := 0
-				for _, r := range pendingResults {
-					if r.OK {
-						ok++
-					}
-				}
-				log.Printf("executed %d deployment(s): %d ok, %d failed", len(deployments), ok, len(deployments)-ok)
-			}
+			// Done in beat: the results sent are cleared, the sensors
+			// synced, then the answer's deployments made and removals done.
 		case errors.Is(err, api.ErrRevoked):
 			// Retired from the console. Shut the honeypots down: leaving
 			// them listening would mean a host that looks defended while
@@ -322,20 +319,242 @@ func openSpool() *spool.Spool {
 // still run, with keys that change when the process does. It also sets the
 // decoy epoch, stored in the same directory: the time this agent was first
 // set up, or this process's start when there is no directory; and the decoy
-// seed, from which the files' default times are derived.
-func openKeys() {
+// seed, from which the files' default times are derived. It returns the key
+// directory, or why there is none.
+func openKeys() (string, error) {
 	dir, err := config.KeysDir()
 	if err != nil {
 		log.Printf("keys: cannot use the state directory (%v); host keys and certificates last until this process exits", err)
 		sensors.SetDecoyEpoch(sensors.LoadDecoyEpoch(nil, processStart))
 		sensors.SetDecoySeed(sensors.LoadDecoySeed(nil))
-		return
+		return "", err
 	}
 	ks := keystore.Open(dir)
 	sensors.SetKeyStore(ks)
 	sensors.SetDecoyEpoch(sensors.LoadDecoyEpoch(ks, processStart))
 	sensors.SetDecoySeed(sensors.LoadDecoySeed(ks))
+	return dir, nil
 }
+
+// openHostWriter opens the writer every file the console asks for goes
+// through, its manifest in the key directory dir. Without a key directory
+// (err) it refuses every write and removal, and each heartbeat says why. A
+// manifest that cannot be read is logged once by hostwrite.Open itself.
+func openHostWriter(dir string, err error) *hostwrite.Writer {
+	if err != nil {
+		w := hostwrite.Unavailable("the state directory is unusable: " + err.Error())
+		log.Printf("host writes: %s; every deployment, planted file and removal is refused", w.Status().Error)
+		return w
+	}
+	return hostwrite.Open(keystore.OpenSized(dir, hostwrite.MaxManifestBytes))
+}
+
+// heartbeater is the console as the loop talks to it: *api.Client.
+type heartbeater interface {
+	Heartbeat(api.HeartbeatReport) (api.HeartbeatAnswer, error)
+}
+
+// hostWork is what the agent owes the console for the host writes it asked
+// for: the results of the deployments and removals of the answers accepted
+// so far, sent with the next heartbeats until each is accepted, and the
+// writer's state, sent with every heartbeat. A heartbeat carries at most
+// api.MaxDeploymentResults deployment results and api.MaxRemovals removal
+// results (the console refuses a heartbeat with more); the rest wait for
+// the next.
+type hostWork struct {
+	hw       *hostwrite.Writer
+	results  []api.DeploymentResult
+	removals []api.RemovalResult
+}
+
+// beat sends one heartbeat. When the console accepts it, the results it
+// carried are dropped; apply then brings the sensors in line with the
+// answer (so a sensor watching a file about to be removed has stopped and
+// does not report its deletion) and returns the sensors now running. Then
+// the answer's deployments are made and its removals done, their results
+// kept for the next heartbeat. A removal of a file a sensor of the answer,
+// or one running, plants or watches is refused.
+func (h *hostWork) beat(c heartbeater, states []api.SensorState, apply func(api.HeartbeatAnswer) []api.SensorSpec) (api.HeartbeatAnswer, error) {
+	st := h.hw.Status()
+	results, restResults := split(h.results, api.MaxDeploymentResults)
+	removals, restRemovals := split(h.removals, api.MaxRemovals)
+	ans, err := c.Heartbeat(api.HeartbeatReport{Results: results, States: states, Removals: removals, HostWrites: &st})
+	if err != nil {
+		return ans, err
+	}
+	h.results, h.removals = restResults, restRemovals
+	inUse := ans.Sensors
+	if apply != nil {
+		inUse = append(slices.Clone(ans.Sensors), apply(ans)...)
+	}
+	// One-shot token deployments from the console: plant now, report
+	// outcomes on a later heartbeat.
+	if len(ans.Deployments) > 0 {
+		done := deploy.Execute(ans.Deployments, h.hw)
+		ok := 0
+		for _, r := range done {
+			if r.OK {
+				ok++
+			}
+		}
+		h.results = append(h.results, done...)
+		log.Printf("executed %d deployment(s): %d ok, %d failed", len(ans.Deployments), ok, len(ans.Deployments)-ok)
+	}
+	if len(ans.Removals) > 0 {
+		done := removeFiles(ans.Removals, inUse, h.hw)
+		counts := map[string]int{}
+		for _, r := range done {
+			counts[r.Outcome]++
+		}
+		h.removals = append(h.removals, done...)
+		log.Printf("removals: %d asked; removed %d, missing %d, changed %d, not ours %d, refused %d",
+			len(ans.Removals), counts["removed"], counts["missing"], counts["changed"], counts["not_ours"], counts["refused"])
+	}
+	return ans, nil
+}
+
+// split is the first n of s and a copy of the rest, each nil when empty.
+func split[T any](s []T, n int) (first, rest []T) {
+	if len(s) > n {
+		return s[:n], slices.Clone(s[n:])
+	}
+	if len(s) == 0 {
+		return nil, nil
+	}
+	return s, nil
+}
+
+// removeFiles asks w to remove each file. A file goes only when the agent
+// created it and it is unchanged, and no enabled sensor of inUse plants or
+// watches it; anything else is left as it is and the result says why.
+// Outcomes: removed; missing (the agent's file is gone, or nothing at all
+// is at a path it does not record: a removal done already whose result was
+// lost, in a crash or the restart after a self-update); changed; not_ours
+// (a file the agent did not create is there; a file found present answers
+// so too, with the writer's refusal saying it was left in place); refused
+// (a sensor still uses the file, or the writer could not decide: its text).
+func removeFiles(removals []api.Removal, inUse []api.SensorSpec, w *hostwrite.Writer) []api.RemovalResult {
+	platform := hostwrite.PlatformOf(runtime.GOOS)
+	out := make([]api.RemovalResult, 0, len(removals))
+	for _, r := range removals {
+		res := api.RemovalResult{ID: r.ID}
+		// The rule first: a path it refuses for its form (relative, . or
+		// .., a bad character, on Windows a network share or a device
+		// path) is answered with that refusal and never looked up (a
+		// lookup of \\host\share\x is a connection to the host). A path
+		// it denies is compared with the sensors' paths as written only;
+		// the writer refuses it (denied) before looking at it.
+		_, ruleErr := hostwrite.CheckPath(platform, r.Path)
+		var refusal *hostwrite.Refusal
+		if ruleErr != nil && (!errors.As(ruleErr, &refusal) || refusal.Reason != "denied") {
+			res.Outcome, res.Error = "refused", ruleErr.Error()
+			out = append(out, res)
+			continue
+		}
+		if sensorUses(platform, inUse, r.Path, ruleErr == nil) {
+			res.Outcome, res.Error = "refused", r.Path+": a configured sensor still plants or watches it; nothing was removed"
+			out = append(out, res)
+			continue
+		}
+		outcome, err := w.Remove(r.Path)
+		res.Outcome = string(outcome)
+		switch {
+		case err != nil && outcome == hostwrite.NotOurs:
+			res.Error = err.Error()
+		case err != nil:
+			res.Outcome, res.Error = "refused", err.Error()
+		case outcome == hostwrite.Changed:
+			res.Error = r.Path + " has changed since this agent wrote it; it is left as it is"
+		case outcome == hostwrite.NotOurs:
+			if gone, gerr := w.Gone(r.Path); gerr == nil && gone {
+				res.Outcome, res.Error = string(hostwrite.Missing), "nothing is at "+r.Path+" (removed already, or never there)"
+			} else {
+				res.Error = "this agent did not create a file at " + r.Path + "; nothing was removed"
+			}
+		}
+		out = append(out, res)
+	}
+	return out
+}
+
+// sensorUses says whether an enabled sensor of specs plants
+// (planted_credential) or watches (file_watch) the file at path, or watches
+// its directory (file_watch: removing a file changes its directory's
+// modification time, which that sensor would report as an access). Two
+// paths name one file when a form of each is the same (as written, or with
+// the parent's links resolved, in the path rule's normal form, and
+// case-folded where the file system ignores case), or when both exist and
+// are the same file. Taking two paths for one file when they are not only
+// refuses a removal. path is looked up on the host (its parent's links,
+// the same-file test) only when lookUp is set: the caller sets it for a
+// path the rule accepts.
+func sensorUses(platform string, specs []api.SensorSpec, path string, lookUp bool) bool {
+	same := func(a, b string) bool {
+		forms := pathForms(platform, a, lookUp)
+		for _, f := range pathForms(platform, b, true) {
+			if slices.Contains(forms, f) {
+				return true
+			}
+		}
+		if !lookUp {
+			return false
+		}
+		x, errA := hostStat(a)
+		y, errB := hostStat(b)
+		return errA == nil && errB == nil && os.SameFile(x, y)
+	}
+	for _, s := range specs {
+		if !s.Enabled || (s.Kind != "planted_credential" && s.Kind != "file_watch") {
+			continue
+		}
+		p, _ := s.Config["path"].(string)
+		if p == "" {
+			continue
+		}
+		if same(path, p) || (s.Kind == "file_watch" && same(filepath.Dir(path), p)) {
+			return true
+		}
+	}
+	return false
+}
+
+// pathForms is p in the path rule's normal form as written and with its
+// parent directory's links resolved, folded on the platforms whose file
+// systems ignore case. A path the rule refuses (a file_watch path under
+// /etc, say) is compared cleaned instead. Without lookUp the host is not
+// asked: the form as written only.
+func pathForms(platform, p string, lookUp bool) []string {
+	var out []string
+	add := func(q string) {
+		n, err := hostwrite.CheckPath(platform, q)
+		if err != nil {
+			if !filepath.IsAbs(q) {
+				return
+			}
+			n = filepath.Clean(q)
+		}
+		if platform != "unix" {
+			n = strings.ToLower(n)
+		}
+		if !slices.Contains(out, n) {
+			out = append(out, n)
+		}
+	}
+	add(p)
+	if !lookUp {
+		return out
+	}
+	if dir, err := hostEvalSymlinks(filepath.Dir(p)); err == nil {
+		add(filepath.Join(dir, filepath.Base(p)))
+	}
+	return out
+}
+
+// The lookups sensorUses makes on the host, which tests watch.
+var (
+	hostEvalSymlinks = filepath.EvalSymlinks
+	hostStat         = os.Stat
+)
 
 // releaseArtifactName is the manifest key for this platform's binary. It
 // must match what the release build produces — including the .exe suffix on

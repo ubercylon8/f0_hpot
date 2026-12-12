@@ -310,6 +310,14 @@ describe("agent reports are bound to assigned tokens", () => {
     const a = await s.agent("host-a");
     const tokenId = await s.mkToken();
     expect((await a.report({ tokenId, severity: "high", event: agentEvent(tokenId) })).statusCode).toBe(422);
+    // A release with host-write records: deployments go to no other.
+    const beat = await s.app.inject({
+      method: "POST",
+      url: "/api/v1/agent/heartbeat",
+      headers: { ...bearer(a.agentKey), "x-agent-id": a.agentId },
+      payload: { agent_id: a.agentId, host_writes: { state: "ok", entries: 0 } },
+    });
+    expect(beat.statusCode).toBe(200);
     const dep = await s.post(`/api/v1/agents/${a.agentId}/deploy`, { token_id: tokenId, target_dir: "/tmp/bait" });
     expect(dep.statusCode).toBe(201);
     expect((await a.report({ tokenId, severity: "high", event: agentEvent(tokenId) })).statusCode).toBe(201);
@@ -410,15 +418,19 @@ describe("agent reports are bound to assigned tokens", () => {
     expect((await a.report({ tokenId, severity: "high", event: agentEvent(tokenId, detail) })).statusCode).toBe(201);
   });
 
-  it("refuses a severity outside the known three", async () => {
+  it("refuses a severity it does not know, and records an agent's critical as high", async () => {
     const s = await setup();
     const a = await s.agent("host-a");
     const tokenId = await a.sensorToken();
-    for (const severity of ["critical", "HIGH", ""]) {
+    for (const severity of ["CRITICAL", "HIGH", "", "urgent"]) {
       const res = await a.report({ tokenId, severity, event: agentEvent(tokenId) });
       expect(res.statusCode, severity).toBe(400);
     }
     expect(s.count("incidents")).toBe(0);
+    // Only the API raises an incident to critical: an agent key cannot.
+    const res = await a.report({ tokenId, severity: "critical", event: agentEvent(tokenId) });
+    expect(res.statusCode).toBe(201);
+    expect(s.incidentRows()[0]).toMatchObject({ severity: "high", agent_id: a.agentId });
   });
 });
 

@@ -215,3 +215,40 @@ func TestMemoryStoreWritesNothing(t *testing.T) {
 		t.Fatalf("the memory store wrote %v", entries)
 	}
 }
+
+func TestOpenSizedUsesItsOwnLimit(t *testing.T) {
+	dir := t.TempDir()
+	s := OpenSized(dir, 100)
+	if err := s.Replace("small.json", bytes.Repeat([]byte("k"), 100)); err != nil {
+		t.Fatalf("100 bytes: %v", err)
+	}
+	if err := s.Replace("small.json", bytes.Repeat([]byte("k"), 101)); err == nil {
+		t.Fatal("101 bytes were stored")
+	}
+	if got, _, err := s.LoadOrCreate("small.json", nil); err != nil || len(got) != 100 {
+		t.Fatalf("reading back: %d bytes, %v", len(got), err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "big.json"), bytes.Repeat([]byte("k"), 101), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.LoadOrCreate("big.json", func() ([]byte, error) { return []byte("v"), nil }); err == nil {
+		t.Fatal("a stored value over the store's limit was read")
+	}
+	// A larger limit takes more than MaxValue; Open keeps MaxValue.
+	large := OpenSized(dir, 2*MaxValue)
+	if err := large.Replace("large.json", bytes.Repeat([]byte("k"), MaxValue+1)); err != nil {
+		t.Fatalf("over MaxValue in a larger store: %v", err)
+	}
+	if got, _, err := large.LoadOrCreate("large.json", nil); err != nil || len(got) != MaxValue+1 {
+		t.Fatalf("reading back: %d bytes, %v", len(got), err)
+	}
+	if _, _, err := Open(dir).LoadOrCreate("large.json", nil); err == nil {
+		t.Fatal("Open read a value over MaxValue")
+	}
+	if err := Open(dir).Replace("x.json", bytes.Repeat([]byte("k"), MaxValue+1)); err == nil {
+		t.Fatal("Open stored a value over MaxValue")
+	}
+	if Open(dir).Dir() != dir || Memory().Dir() != "" {
+		t.Fatal("Dir")
+	}
+}

@@ -18,8 +18,9 @@
  *   node scripts/e2e/honeypots.mjs 2 3    # only some checks (1-3; anything else exits 2)
  *
  * Checks (a check whose client is not on PATH prints SKIP and does not fail
- * the run; the last line is "<passed> of <run> passed, <skipped> skipped"
- * and the exit code is 1 when a check that ran failed):
+ * the run, unless F0_E2E_REQUIRE_CLIENTS=1 makes it a FAIL; the last line is
+ * "<passed> of <run> passed, <skipped> skipped" and the exit code is 1 when
+ * a check that ran failed, or when no check ran):
  *   1 xfreerdp3 +auth-only: the Connection Request's cookie and the CredSSP
  *     credentials are reported, the NTLM response only in the vault; the
  *     certificate's key is stored 0600
@@ -27,14 +28,15 @@
  *   3 OpenSSH: an exec of five commands, the agent restarted, the same host
  *     key trusted again; nothing written on this host
  *
- * Network isolation. Everything runs inside a private network namespace:
- * the script starts itself again under `unshare -rnu` (a user, network and
- * UTS namespace), brings `lo` up and names the namespace's host `ws01`,
+ * Network isolation (netns.mjs). Everything runs inside a private network namespace:
+ * the script starts itself again under `unshare -rnmu` (a user, network,
+ * mount and UTS namespace, with /run covered and names resolved from files
+ * only), brings `lo` up and names the namespace's host `ws01`,
  * because xfreerdp3 and smbclient write the system's host name into their
  * NTLM messages. The API and the sensors listen on all interfaces of that
  * namespace, which has only its own loopback: nothing outside it can reach
- * them, and they reach nothing outside it. It needs util-linux `unshare`,
- * iproute2 `ip`, `hostname` and unprivileged user namespaces. Where those
+ * them, and they reach nothing outside it. It needs util-linux `unshare`
+ * and `mount`, iproute2 `ip`, `hostname` and unprivileged user namespaces. Where those
  * are not available it refuses (exit 2) unless F0_E2E_ALLOW_HOST_NET=1 is
  * set (for a disposable CI runner): it then runs on the host's network, the
  * API and the sensors listening on all of its interfaces on random ports,
@@ -52,13 +54,13 @@
  * is printed as <repo> (an API log's stack traces name it) and is not
  * searched for in the logs; the incidents are searched as the API answers.
  */
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { accessSync, chmodSync, constants, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import net from "node:net";
-import { constants as osConstants, hostname, networkInterfaces, userInfo } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { MIN_NAME, enterPrivateNetns, foldAscii, missingClients, nameForms, namesToSearch, onPath, verdict } from "./netns.mjs";
 import { ROOT, configure, createStack, exited, freeTcpPort, guard, killTree, sleep, stopChild, waitUntil } from "./stack.mjs";
 
 const STARTED = Date.now();
@@ -96,143 +98,16 @@ for (const [what, path] of [["API", API_JS], ["agent", AGENT_BIN]]) {
   }
 }
 
-/** The first executable called `name` in PATH (then in `extra`), or null. */
-function onPath(name, extra = []) {
-  for (const dir of [...(process.env.PATH ?? "").split(":"), ...extra]) {
-    if (!dir) continue;
-    const p = join(dir, name);
-    try {
-      accessSync(p, constants.X_OK);
-      if (statSync(p).isFile()) return p;
-    } catch {
-      // not here
-    }
-  }
-  return null;
-}
-
 // ---------------------------------------------------------------- the namespace
 
-const SBIN = ["/usr/sbin", "/sbin", "/usr/bin", "/bin"];
-const INSIDE = process.env.F0_E2E_HONEYPOTS_NS === "1";
-const HOST_NET = process.env.F0_E2E_ALLOW_HOST_NET === "1";
+const { inside: INSIDE, outerNames } = await enterPrivateNetns({ script: fileURLToPath(import.meta.url), args, hostName: NS_HOST });
 
-/** This machine's host and login names, as seen outside the namespace. */
-function localNames() {
-  const names = [hostname(), process.env.USER, process.env.LOGNAME];
-  try {
-    names.push(userInfo().username);
-  } catch {
-    // no passwd entry
-  }
-  if (process.env.HOME) names.push(basename(process.env.HOME));
-  return names;
-}
-
-if (!INSIDE) {
-  const unshare = onPath("unshare", SBIN);
-  const sh = onPath("sh", SBIN);
-  const usable =
-    unshare && sh && spawnSync(unshare, ["-rnu", sh, "-c", ":"], { stdio: "ignore" }).status === 0 && onPath("ip", SBIN) && onPath("hostname", SBIN);
-  if (usable) {
-    // hostname and ip are looked up with the sbin directories added for them alone, so a
-    // PATH stripped of a client (to see its check skipped) still finds them.
-    const setUp = `P="$PATH:${SBIN.join(":")}"; PATH="$P" hostname ${NS_HOST} && PATH="$P" ip link set lo up && exec "$@"`;
-    const child = spawn(unshare, ["-rnu", sh, "-c", setUp, "sh", process.execPath, fileURLToPath(import.meta.url), ...args], {
-      stdio: "inherit",
-      env: {
-        ...process.env,
-        F0_E2E_HONEYPOTS_NS: "1",
-        F0_E2E_HONEYPOTS_NAMES: JSON.stringify(localNames()),
-        F0_E2E_HONEYPOTS_PARENT: String(process.pid),
-      },
-    });
-    for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => child.kill(signal));
-    child.on("exit", (code, signal) => process.exit(code ?? 128 + (osConstants.signals[signal] ?? 0)));
-    await new Promise(() => {}); // the child's exit ends this process
-  } else if (!HOST_NET) {
-    console.error(
-      "honeypots.mjs runs in a private network namespace (unshare -rnu) and cannot make one here " +
-        "(it needs unshare, ip, hostname and unprivileged user namespaces); " +
-        "set F0_E2E_ALLOW_HOST_NET=1 to run on this host's network instead (a disposable runner only)",
-    );
-    process.exit(2);
-  }
-}
-
-if (INSIDE) {
-  const others = Object.keys(networkInterfaces()).filter((n) => n !== "lo");
-  if (others.length > 0 || hostname() !== NS_HOST) {
-    console.error(`not isolated: interfaces besides lo: ${others.length}, host name is ${hostname() === NS_HOST ? "" : "not "}${NS_HOST}`);
-    process.exit(2);
-  }
-  // unshare and sh exec in place, so the process that started this one is
-  // this one's parent. Once it is gone (killed, even with SIGKILL, so its
-  // own hooks never ran) this one is reparented: it exits, and its exit hook
-  // stops the stack and removes the temp directory (stack.mjs).
-  const parent = Number(process.env.F0_E2E_HONEYPOTS_PARENT);
-  if (Number.isInteger(parent) && parent > 0) {
-    setInterval(() => {
-      if (process.ppid !== parent) {
-        console.error("the process that started this run is gone: stopping");
-        process.exit(1);
-      }
-    }, 500).unref();
-  }
-}
-
-/** Names shorter than this are not searched for (too likely to match by chance); how many is printed. */
-const MIN_NAME = 4;
 /**
  * The names the run's output must not hold, as given (base64 and hex
  * depend on case): at least MIN_NAME characters, not "root" or NS_HOST.
  * SHORT_NAMES counts those left out for their length.
  */
-const { NAMES, SHORT_NAMES } = (() => {
-  let outer = [];
-  try {
-    outer = JSON.parse(process.env.F0_E2E_HONEYPOTS_NAMES ?? "[]");
-  } catch {
-    // none passed
-  }
-  const names = [...outer, ...localNames()];
-  try {
-    const h = readFileSync("/etc/hostname", "utf8").trim();
-    names.push(h);
-  } catch {
-    // no such file
-  }
-  const all = [...new Set(names.flatMap((n) => (typeof n === "string" ? [n, n.split(".")[0]] : [])))].filter(
-    (n) => n !== "" && n.toLowerCase() !== "root" && n.toLowerCase() !== NS_HOST,
-  );
-  const folded = (list) => new Set(list.map((n) => n.toLowerCase())).size;
-  return { NAMES: all.filter((n) => n.length >= MIN_NAME), SHORT_NAMES: folded(all.filter((n) => n.length < MIN_NAME)) };
-})();
-
-/**
- * The byte forms a name is searched for. Each [needle, folded]: a folded
- * needle is lowercase and is looked for in the source with ASCII letters
- * lowercased (the name as text, in UTF-8 and UTF-16LE, and its hex); base64
- * is looked for as it is, from the name as given and in lowercase.
- */
-function nameForms(name) {
-  const lower = name.toLowerCase();
-  const forms = [
-    [Buffer.from(lower, "utf8"), true],
-    [Buffer.from(lower, "utf16le"), true],
-    [Buffer.from(Buffer.from(name).toString("hex")), true],
-    [Buffer.from(Buffer.from(lower).toString("hex")), true],
-  ];
-  for (const n of new Set([name, lower])) forms.push([Buffer.from(Buffer.from(n).toString("base64").replace(/=+$/, "")), false]);
-  return forms;
-}
-
-/** `buf` with ASCII capitals lowercased. */
-function foldAscii(buf) {
-  const out = Buffer.from(buf);
-  for (let i = 0; i < out.length; i++) if (out[i] >= 0x41 && out[i] <= 0x5a) out[i] += 0x20;
-  return out;
-}
+const { NAMES, SHORT_NAMES } = namesToSearch(outerNames, [NS_HOST]);
 
 // ---------------------------------------------------------------- secrets and output
 
@@ -691,8 +566,10 @@ let skipped = 0;
 for (const [n, name, client, fn] of toRun) {
   const bin = clientBin.get(n);
   if (!bin) {
-    say(`SKIP ${n} ${name}: ${client} is not installed`);
-    skipped++;
+    const missing = missingClients(n, name, [client]);
+    say(missing.line);
+    if (missing.fail) ran++;
+    else skipped++;
     continue;
   }
   ran++;
@@ -763,5 +640,6 @@ say(
     : `names: none of this machine's ${NAMES.length} host and login names (as text, UTF-16LE, hex or base64) in ${scanned}${shortNote}`,
 );
 say(`(${((Date.now() - STARTED) / 1000).toFixed(0)} s)`);
-say(`${passed} of ${ran} passed, ${skipped} skipped`);
-process.exit(passed === ran && leaks.length === 0 ? 0 : 1);
+const { line, code } = verdict({ passed, ran, skipped, clean: leaks.length === 0 });
+say(line);
+process.exit(code);

@@ -1,4 +1,16 @@
 import { z } from "zod";
+import type { IncidentSeverity } from "./incident.js";
+
+/**
+ * A count per severity. `satisfies` over the severity type: a level added to
+ * the enum and missing here fails to compile.
+ */
+const severityCountsSchema = z.object({
+  low: z.number(),
+  medium: z.number(),
+  high: z.number(),
+  critical: z.number(),
+} satisfies Record<IncidentSeverity, z.ZodNumber>);
 
 /**
  * Dashboard aggregate rollups (GET /api/v1/stats). Server-computed so the
@@ -24,17 +36,9 @@ export const dashboardStatsSchema = z.object({
   }),
   /** Daily incident counts, oldest first, zero-filled (30 entries). */
   timeline: z.array(z.object({ day: z.string(), count: z.number() })),
-  bySeverity: z.object({
-    low: z.number(),
-    medium: z.number(),
-    high: z.number(),
-  }),
+  bySeverity: severityCountsSchema,
   /** Unacknowledged incidents by severity — what triage should hit first. */
-  unackedBySeverity: z.object({
-    low: z.number(),
-    medium: z.number(),
-    high: z.number(),
-  }),
+  unackedBySeverity: severityCountsSchema,
   /** Remote token deployments by status (failed is all-time). */
   deployments: z.object({
     pending: z.number(),

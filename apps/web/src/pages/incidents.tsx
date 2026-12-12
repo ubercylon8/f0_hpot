@@ -1,15 +1,28 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { CheckCheck, Copy, Eye, EyeOff, Search, X } from "lucide-react";
+import { CheckCheck, Eye, EyeOff, Footprints, Search, X } from "lucide-react";
 import { toast } from "sonner";
-import { api, ApiError, ForbiddenError, type CapturedEntry, type Incident, type IncidentAlert } from "../api.js";
+import { incidentBreadcrumbSentence } from "@f0/deception-shared";
+import {
+  api,
+  ApiError,
+  ForbiddenError,
+  incidentBreadcrumbOf,
+  type CapturedEntry,
+  type Incident,
+  type IncidentAlert,
+  type IncidentBreadcrumb,
+} from "../api.js";
 import { usePoll } from "@/lib/use-poll";
 import { Can, useSession } from "@/lib/session";
 import { capturedEntries, capturedLine, geoLabel, geoTitle, incidentSummary } from "@/lib/incident";
-import { InertText, inertSegments, inertString } from "@/lib/inert-text";
+import { InertText, inertString } from "@/lib/inert-text";
+import { SEVERITIES_HIGHEST_FIRST } from "@/lib/severity";
 import { clockTimeSec, formatDuration } from "@/lib/time";
 import { TOKEN_TYPES } from "@/lib/token-types";
 import { PageHeader } from "@/components/layout/PageHeader";
+import { ClampedText } from "@/components/ClampedText";
+import { CLIPBOARD_STILL_HOLDS, RevealedValue } from "@/components/RevealedValue";
 import { SeverityBadge } from "@/components/SeverityBadge";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -218,62 +231,6 @@ function revealFailure(err: unknown): { message: string; allExpired?: true } {
 }
 
 /**
- * A revealed value: inert (invisible characters shown as code points), in
- * a monospace field, with a copy button. Copying uses the Clipboard API;
- * where that is unavailable the field is selected for a manual copy.
- */
-function RevealedValue({ value }: { value: string }) {
-  const field = useRef<HTMLElement>(null);
-  const [copy, setCopy] = useState<"idle" | "copied" | "selected">("idle");
-  // A selection of the field copies what it shows, so a value with hidden
-  // characters copies right only through the Clipboard API.
-  const hidden = inertSegments(value).some((s) => "codePoint" in s);
-
-  async function copyValue() {
-    try {
-      await navigator.clipboard.writeText(value);
-      setCopy("copied");
-    } catch {
-      const el = field.current;
-      const selection = window.getSelection();
-      if (el && selection) {
-        const range = document.createRange();
-        range.selectNodeContents(el);
-        selection.removeAllRanges();
-        selection.addRange(range);
-      }
-      setCopy("selected");
-    }
-  }
-
-  return (
-    <span className="flex min-w-0 max-w-full items-center gap-2">
-      {/* A long value wraps anywhere and scrolls inside the field. */}
-      <code
-        ref={field}
-        className="max-h-32 min-w-0 overflow-y-auto rounded border border-border bg-background px-2 py-1 font-mono text-xs text-foreground wrap-anywhere"
-      >
-        {value === "" ? <span className="text-faint">(empty)</span> : <InertText value={value} />}
-      </code>
-      <Button variant="ghost" size="sm" className="h-7 shrink-0 px-2" onClick={() => void copyValue()}>
-        <Copy className="h-3.5 w-3.5" />
-        copy
-      </Button>
-      {/* Always present, so a screen reader announces what lands in it. */}
-      <span role="status" aria-live="polite" className="shrink-0 text-faint">
-        {copy === "copied"
-          ? "copied"
-          : copy === "selected"
-            ? hidden
-              ? "selected: copying it by hand gives the code points as text"
-              : "selected: press Ctrl+C to copy"
-            : ""}
-      </span>
-    </span>
-  );
-}
-
-/**
  * What the incident captured, by entry name and length, and (with
  * `credentials:reveal`) the values on request. A revealed value lives in
  * this component's state only: never storage, the URL, the title, a toast
@@ -289,6 +246,22 @@ function CapturedBlock({ incident }: { incident: Incident }) {
   const [expiredNow, setExpiredNow] = useState<ReadonlySet<string>>(new Set());
   const [failure, setFailure] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // Whether a revealed value went to the clipboard: said when the values are
+  // forgotten (Hide, or the panel closing), as the breadcrumb reveal says it.
+  const copied = useRef(false);
+  useEffect(
+    () => () => {
+      if (copied.current) toast.warning(CLIPBOARD_STILL_HOLDS);
+    },
+    [],
+  );
+  function hide() {
+    setRevealed(null);
+    if (copied.current) {
+      copied.current = false;
+      toast.warning(CLIPBOARD_STILL_HOLDS);
+    }
+  }
 
   const isExpired = (e: CapturedEntry) => e.expired === true || expiredNow.has(e.name);
   const live = entries.filter((e) => !isExpired(e));
@@ -332,7 +305,7 @@ function CapturedBlock({ incident }: { incident: Incident }) {
               <span className="shrink-0"> captured ({e.length} character{e.length === 1 ? "" : "s"})</span>
             </span>
             {value !== undefined ? (
-              <RevealedValue value={value} />
+              <RevealedValue value={value} onCopied={() => (copied.current = true)} />
             ) : isExpired(e) ? (
               revealed ? (
                 <span className="flex min-w-0 max-w-full items-baseline gap-1 text-warning">
@@ -353,13 +326,13 @@ function CapturedBlock({ incident }: { incident: Incident }) {
           <span className="min-w-0 max-w-full truncate" title={inertString(name)}>
             <InertText value={name} />
           </span>
-          <RevealedValue value={revealed?.get(name) ?? ""} />
+          <RevealedValue value={revealed?.get(name) ?? ""} onCopied={() => (copied.current = true)} />
         </div>
       ))}
       {canReveal && (live.length > 0 || revealed) && (
         <div className="space-y-1 pt-1">
           {revealed ? (
-            <Button variant="outline" size="sm" onClick={() => setRevealed(null)}>
+            <Button variant="outline" size="sm" onClick={hide}>
               <EyeOff className="h-3.5 w-3.5" />
               Hide
             </Button>
@@ -383,6 +356,70 @@ function CapturedBlock({ incident }: { incident: Incident }) {
   );
 }
 
+/** How sure a breadcrumb link is, as a mark: distinct in word and tone. */
+const LINK_MARKS: Readonly<Record<IncidentBreadcrumb["confidence"], { label: string; variant: "critical" | "medium"; title: string }>> = {
+  confirmed: {
+    label: "breadcrumb: confirmed",
+    variant: "critical",
+    title: "The credential used is a breadcrumb's: its password matched",
+  },
+  likely: {
+    label: "breadcrumb: likely",
+    variant: "medium",
+    title: "A breadcrumb's user name was tried; its password was not shown to match",
+  },
+};
+
+/** The list's compact mark on an incident linked to a breadcrumb. */
+function BreadcrumbMark({ link }: { link: IncidentBreadcrumb }) {
+  const mark = LINK_MARKS[link.confidence];
+  return (
+    <Badge variant={mark.variant} title={mark.title} data-testid="breadcrumb-mark" data-confidence={link.confidence}>
+      <Footprints className="mr-1 h-3 w-3" aria-hidden="true" />
+      {mark.label}
+    </Badge>
+  );
+}
+
+/**
+ * Which breadcrumb the credential came from, in the words the alerts use
+ * (incidentBreadcrumbSentence, packages/shared): what, planted where, how
+ * it matched or what the password check found, and the breadcrumb's state
+ * then; a link to its row on the Breadcrumbs page. Never a password. The
+ * host name in it is the agent's: shown inert, cut short.
+ */
+function BreadcrumbBlock({ link }: { link: IncidentBreadcrumb }) {
+  const words = incidentBreadcrumbSentence(link);
+  const to = `/breadcrumbs?agent=${encodeURIComponent(link.plantedOn.agentId)}&breadcrumb=${encodeURIComponent(link.id)}`;
+  return (
+    <div
+      className="mt-3 min-w-0 space-y-1 text-xs text-muted"
+      data-testid="incident-breadcrumb"
+      onClick={(e) => e.stopPropagation()}
+    >
+      <div className="flex items-center gap-2">
+        <span className="text-[11px] font-medium uppercase tracking-wider text-faint">Breadcrumb</span>
+        <BreadcrumbMark link={link} />
+      </div>
+      <div className="text-foreground wrap-anywhere">
+        <ClampedText value={`${words.subject}: ${words.outcome}.`} className="block" />
+      </div>
+      {words.notes.length > 0 && (
+        <ul className="list-disc pl-4">
+          {words.notes.map((n) => (
+            <li key={n} className="wrap-anywhere">
+              <InertText value={n} />
+            </li>
+          ))}
+        </ul>
+      )}
+      <Link to={to} className="text-accent underline-offset-4 hover:underline">
+        show this breadcrumb
+      </Link>
+    </div>
+  );
+}
+
 /** The open panel of one incident. */
 function IncidentPanel({
   incident,
@@ -394,8 +431,10 @@ function IncidentPanel({
   onSaved: () => void;
 }) {
   const { detail, failed } = useIncidentDetail(incident.id);
+  const link = incidentBreadcrumbOf(detail ?? incident);
   return (
     <>
+      {link !== null && <BreadcrumbBlock link={link} />}
       {capturedEntries(incident).length > 0 && <CapturedBlock incident={incident} />}
       <ReporterLine incident={incident} detail={detail} />
       <pre className="mt-3 overflow-x-auto rounded-md border border-border bg-background p-3 font-mono text-xs text-muted">
@@ -542,9 +581,11 @@ export function IncidentsPage() {
           </SelectTrigger>
           <SelectContent>
             <SelectItem value="all">all severities</SelectItem>
-            <SelectItem value="high">high</SelectItem>
-            <SelectItem value="medium">medium</SelectItem>
-            <SelectItem value="low">low</SelectItem>
+            {SEVERITIES_HIGHEST_FIRST.map((s) => (
+              <SelectItem key={s} value={s}>
+                {s}
+              </SelectItem>
+            ))}
           </SelectContent>
         </Select>
         <Select value={type} onValueChange={setType}>
@@ -651,10 +692,14 @@ export function IncidentsPage() {
                 />
               )}
               <div className="min-w-0 flex-1 cursor-pointer" onClick={() => setExpanded(isOpen ? null : i.id)}>
-                <div className="flex items-center gap-3">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
                   <SeverityBadge severity={i.severity} />
                   <Badge variant="outline">{i.tokenType ?? "token"}</Badge>
                   <span className="font-mono text-xs text-faint">{i.tokenId}</span>
+                  {(() => {
+                    const link = incidentBreadcrumbOf(i);
+                    return link !== null ? <BreadcrumbMark link={link} /> : null;
+                  })()}
                 </div>
                 <div className="mt-1.5 truncate text-sm text-foreground">
                   <InertText value={label} />

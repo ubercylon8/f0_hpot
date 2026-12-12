@@ -48,6 +48,27 @@ import {
 } from "@/components/ui/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
+import {
+  DEPLOY_TARGET_DIR_MAX,
+  HOST_WRITE_MAX_ENTRIES,
+  FINAL_BREADCRUMB_STATES,
+  breadcrumbStateSchema,
+  hostPlatformOf,
+  type BreadcrumbState,
+  type HostPathRefusal,
+} from "@f0/deception-shared";
+import {
+  CREATE_ONLY_HINT,
+  HOST_PATH_REFUSAL_WORDS,
+  hostWriteRefusalWords,
+  NO_HOST_WRITE_RECORD,
+  PLATFORM_UNKNOWN,
+  deployDirIssue,
+  exampleDirectory,
+  writeRefusalIn,
+} from "@/lib/host-writes";
+import { ClampedText } from "@/components/ClampedText";
+import { BreadcrumbsSection } from "./agents/breadcrumbs-section.js";
 import { SensorEditor } from "./agents/sensor-editor.js";
 import { sensorSummary } from "./agents/sensor-form.js";
 
@@ -84,6 +105,7 @@ function SelectionBar({
   onClear,
   busy,
   twoStep = true,
+  warning,
 }: {
   count: number;
   label: string;
@@ -93,9 +115,16 @@ function SelectionBar({
   onClear: () => void;
   busy: boolean;
   twoStep?: boolean;
+  /** Said while the confirmation is shown. */
+  warning?: string;
 }) {
   return (
-    <div className="flex items-center gap-2 rounded-md border border-border bg-raised px-3 py-2 text-xs">
+    <div className="flex flex-wrap items-center gap-2 rounded-md border border-border bg-raised px-3 py-2 text-xs">
+      {confirm && warning !== undefined && (
+        <p role="status" className="w-full text-warning" data-testid="retire-agents-warning">
+          {warning}
+        </p>
+      )}
       <span className="font-medium">{count} selected</span>
       {confirm || !twoStep ? (
         <Button variant={twoStep ? "destructive" : "outline"} size="sm" disabled={busy} onClick={onDelete}>
@@ -124,6 +153,98 @@ function SelectionBar({
       </Button>
     </div>
   );
+}
+
+/** The states whose file is (or may still be) on the host, with an agent asked to keep or remove it. */
+const LIVE_BREADCRUMB_STATES = breadcrumbStateSchema.options.filter(
+  (s) => !(FINAL_BREADCRUMB_STATES as readonly BreadcrumbState[]).includes(s),
+);
+
+type LiveCounts = { counts: Map<string, number>; cut: boolean } | null;
+
+/**
+ * The most per-agent reads one count makes, and how many run at once: the
+ * console shares the API's per-address request budget with everything else
+ * it reads.
+ */
+const COUNT_READS_MAX = 20;
+const COUNT_READS_AT_ONCE = 5;
+
+/**
+ * How many breadcrumbs that are not final each of `agentIds` planted, and
+ * whether a count is only a lower bound (`cut`). Null when it could not be
+ * read.
+ *
+ * One fleet-wide read of the live states first: when it holds all of them
+ * (its x-total-count is no more than its rows) the counts are exact from it
+ * alone. Otherwise each agent's own x-total-count, with the same state
+ * filter, is exact: one read per agent, at most COUNT_READS_MAX; agents past
+ * that keep what the fleet-wide read found, a lower bound.
+ */
+async function liveBreadcrumbCounts(agentIds: readonly string[]): Promise<LiveCounts> {
+  try {
+    const counts = new Map<string, number>();
+    let fleetRows: readonly { agentId: string }[] = [];
+    if (agentIds.length > 1) {
+      const { rows, total } = await api.listBreadcrumbs({ states: LIVE_BREADCRUMB_STATES });
+      fleetRows = rows;
+      if (total !== null && total <= rows.length) {
+        for (const r of rows) if (agentIds.includes(r.agentId)) counts.set(r.agentId, (counts.get(r.agentId) ?? 0) + 1);
+        return { counts, cut: false };
+      }
+    }
+    const exact = agentIds.slice(0, COUNT_READS_MAX);
+    let cut = false;
+    for (let i = 0; i < exact.length; i += COUNT_READS_AT_ONCE) {
+      const batch = exact.slice(i, i + COUNT_READS_AT_ONCE);
+      const answers = await Promise.all(
+        batch.map((agent) => api.listBreadcrumbs({ agent, states: LIVE_BREADCRUMB_STATES })),
+      );
+      answers.forEach(({ rows, total }, j) => {
+        const agent = batch[j];
+        if (agent === undefined) return;
+        // Without the header, the rows are all that is known.
+        if (total === null) cut = true;
+        const n = total ?? rows.length;
+        if (n > 0) counts.set(agent, n);
+      });
+    }
+    const rest = new Set(agentIds.slice(COUNT_READS_MAX));
+    if (rest.size > 0) {
+      cut = true;
+      for (const r of fleetRows) if (rest.has(r.agentId)) counts.set(r.agentId, (counts.get(r.agentId) ?? 0) + 1);
+    }
+    return { counts, cut };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * What retiring agents does to their breadcrumbs, in a sentence: their
+ * files stay on the hosts, and no agent (so not the console) can remove
+ * them once the agent is gone. `undefined` while counting.
+ */
+function orphanWarning(found: LiveCounts | undefined): string {
+  if (found === undefined) return "Counting the breadcrumbs this would leave on hosts…";
+  if (found === null) {
+    return "Retire its breadcrumbs first: once an agent is retired, no agent can remove their files, which stay on the host until they are removed there by hand.";
+  }
+  const n = [...found.counts.values()].reduce((a, b) => a + b, 0);
+  if (n === 0 && !found.cut) return "No breadcrumb is left behind: none is planted or pending.";
+  return (
+    `${found.cut ? "At least " : ""}${n} breadcrumb${n === 1 ? "" : "s"} not yet retired: their files stay on the host` +
+    " and can no longer be removed from the console once the agent is retired. Retire them first (Breadcrumbs, in the agent's drawer)."
+  );
+}
+
+/**
+ * The toast for a retired agent: how many of its breadcrumbs it left on its
+ * host (orphaned), when any.
+ */
+function retiredWords(orphaned: number | null): string {
+  if (orphaned === null || orphaned === 0) return "agent retired";
+  return `agent retired; ${orphaned} breadcrumb file${orphaned === 1 ? "" : "s"} left on its host: see Breadcrumbs`;
 }
 
 /** Delete a list of ids with per-item delete calls; report the tally. */
@@ -280,11 +401,16 @@ function reenrollOpen(agent: AgentRow): agent is AgentRow & { reenrollUntil: str
 function ReenrollSection({ agent, onChanged }: { agent: AgentRow; onChanged: () => void }) {
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
+  // A refusal to show in the confirmation (breadcrumbs_delivered), in the API's words.
+  const [refusal, setRefusal] = useState<string | null>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
   const returnFocus = useRef(false);
 
-  useEffect(() => setConfirming(false), [agent.id]);
+  useEffect(() => {
+    setConfirming(false);
+    setRefusal(null);
+  }, [agent.id]);
 
   // Opening puts focus on cancel, the choice that changes nothing; closing
   // by cancel or by success gives it back to the trigger.
@@ -299,6 +425,7 @@ function ReenrollSection({ agent, onChanged }: { agent: AgentRow; onChanged: () 
   function close() {
     returnFocus.current = true;
     setConfirming(false);
+    setRefusal(null);
   }
 
   async function allow() {
@@ -309,7 +436,11 @@ function ReenrollSection({ agent, onChanged }: { agent: AgentRow; onChanged: () 
       close();
       onChanged();
     } catch (err) {
-      if (err instanceof ApiError && err.status === 404) {
+      if (err instanceof ApiError && err.code === "breadcrumbs_delivered") {
+        // The agent's heartbeat delivers breadcrumb files, which hold their
+        // passwords: opening the window needs credentials:reveal too.
+        setRefusal(`Not allowed: ${err.detail}.`);
+      } else if (err instanceof ApiError && err.status === 404) {
         // Retired from another session meanwhile: the reload drops it.
         toast.error("This agent was retired meanwhile: there is nothing to re-enroll.");
         setConfirming(false);
@@ -350,6 +481,11 @@ function ReenrollSection({ agent, onChanged }: { agent: AgentRow; onChanged: () 
             Do not use it for an enrollment request you did not expect: whoever enrolls under this name within the
             hour takes this agent over.
           </p>
+          {refusal !== null && (
+            <p role="alert" className="text-danger wrap-anywhere">
+              <InertText value={refusal} />
+            </p>
+          )}
           <div className="flex gap-2">
             <Button size="sm" disabled={busy} onClick={() => void allow()}>
               {busy ? "allowing…" : "confirm allow re-enrollment"}
@@ -1160,12 +1296,99 @@ function CodeSigningCard() {
   );
 }
 
-function DeployTokenSection({ agentId }: { agentId: string }) {
+/**
+ * One deployment: its file, its directory and what the agent reported. A
+ * failure shows the writer's reason in words (when its text names one) and
+ * the agent's own text; a success found already in place says so. Both
+ * texts are the agent's: shown inert, cut short with the rest on demand.
+ */
+function DeploymentLine({ d }: { d: DeploymentRow }) {
+  const reason = d.status === "failed" && d.error ? writeRefusalIn(d.error) : null;
+  const present = d.status === "done" && typeof d.note === "string" && d.note.startsWith("already_present");
+  return (
+    <div className="space-y-0.5 text-xs" data-testid="deployment-row">
+      <div className="flex items-center gap-2.5">
+        <Badge variant="outline" className="font-mono">
+          {d.kind}
+        </Badge>
+        <span className="min-w-0 flex-1 truncate font-mono">
+          <InertText value={d.filename} />
+        </span>
+        <span className="max-w-40 truncate text-muted" title={inertString(d.targetDir)}>
+          <InertText value={d.targetDir} />
+        </span>
+        {d.status === "done" ? (
+          <Badge variant="accent">{present ? "already present" : "done"}</Badge>
+        ) : d.status === "failed" ? (
+          <Badge variant="high">failed</Badge>
+        ) : (
+          <Badge variant="medium">pending</Badge>
+        )}
+      </div>
+      {d.status === "failed" && d.error && (
+        <div className="space-y-0.5 pl-1 text-danger/80">
+          {reason !== null && <div>{hostWriteRefusalWords(reason)}</div>}
+          <ClampedText value={d.error} className="block" />
+        </div>
+      )}
+      {d.status === "done" && d.note && (
+        <div className="space-y-0.5 pl-1 text-faint">
+          {present && (
+            <div>
+              The file was already there with exactly these bytes: nothing was written, and the agent never
+              overwrites or removes it.
+            </div>
+          )}
+          <ClampedText value={d.note} className="block" />
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
+ * A deploy refusal that concerns the directory, in words for its field;
+ * null for any other (the token's), which a toast reports.
+ */
+function deployRefusal(err: unknown): string | null {
+  if (!(err instanceof ApiError)) return null;
+  if (err.code === "path_refused") {
+    const words = err.reason !== null && err.reason in HOST_PATH_REFUSAL_WORDS ? HOST_PATH_REFUSAL_WORDS[err.reason as HostPathRefusal] : null;
+    // "path refused (<reason>): <the rule's detail>": the reason is said in words.
+    return words !== null ? `${words} (${err.detail.replace(/^path refused \([a-z_]+\): /, "")})` : err.detail;
+  }
+  if (err.code === "platform_unknown") return PLATFORM_UNKNOWN;
+  if (err.code === "agent_too_old") return NO_HOST_WRITE_RECORD;
+  if (err.code === "breadcrumb_path") {
+    // The API names the breadcrumb and its file.
+    return `A breadcrumb's file is at the path this deployment would write, and the agent never overwrites it: deploy to another directory, or retire that breadcrumb first (${err.detail}).`;
+  }
+  if (err.status === 400 && /too big|too_big|<=\s*\d+ characters/i.test(err.detail)) {
+    return `The directory is longer than the ${DEPLOY_TARGET_DIR_MAX} characters a deployment takes.`;
+  }
+  return null;
+}
+
+/**
+ * Queue a token's file for the agent to write into a directory of its host.
+ * No directory is filled in: the operator chooses one (the example in the
+ * field is the agent's platform's), checked here with the API's own rule
+ * (deployDirIssue) before it is sent.
+ */
+function DeployTokenSection({ agent }: { agent: AgentRow }) {
+  const agentId = agent.id;
   const [tokens, setTokens] = useState<TokenRow[]>([]);
   const [deployments, setDeployments] = useState<DeploymentRow[]>([]);
   const [tokenId, setTokenId] = useState("");
-  const [targetDir, setTargetDir] = useState("/tmp/f0-tokens");
+  const [targetDir, setTargetDir] = useState("");
   const [busy, setBusy] = useState(false);
+  // The API's refusal of the directory, shown at the field.
+  const [refused, setRefused] = useState<string | null>(null);
+  // The API's limit, counted as it counts (UTF-16 code units).
+  const dirIssue =
+    targetDir.trim().length > DEPLOY_TARGET_DIR_MAX
+      ? `The directory is longer than the ${DEPLOY_TARGET_DIR_MAX} characters a deployment takes.`
+      : deployDirIssue(agent.platform, targetDir.trim());
 
   const reload = () => api.listAgentDeployments(agentId).then(setDeployments).catch(() => {});
 
@@ -1193,14 +1416,20 @@ function DeployTokenSection({ agentId }: { agentId: string }) {
   }, [agentId]);
 
   async function deploy() {
-    if (!tokenId) return;
+    if (!tokenId || targetDir.trim() === "") return;
     setBusy(true);
+    setRefused(null);
     try {
-      const r = await api.deployToAgent(agentId, tokenId, targetDir.trim() || "/tmp/f0-tokens");
+      const r = await api.deployToAgent(agentId, tokenId, targetDir.trim());
       toast.success(`deployment ${r.id} queued — agent picks it up on the next heartbeat`);
       void reload();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
+      const words = deployRefusal(err);
+      if (words !== null) {
+        setRefused(words);
+      } else {
+        toast.error(err instanceof Error ? err.message : String(err));
+      }
     } finally {
       setBusy(false);
     }
@@ -1231,15 +1460,41 @@ function DeployTokenSection({ agentId }: { agentId: string }) {
         </Select>
         <Input
           value={targetDir}
-          onChange={(e) => setTargetDir(e.target.value)}
-          placeholder="/tmp/f0-tokens"
-          className="h-8 w-44 font-mono text-xs"
+          onChange={(e) => {
+            setTargetDir(e.target.value);
+            setRefused(null);
+          }}
+          aria-label="Target directory"
+          maxLength={DEPLOY_TARGET_DIR_MAX}
+          aria-invalid={dirIssue !== null || refused !== null ? true : undefined}
+          aria-describedby={`deploy-dir-hint-${agentId}${dirIssue !== null || refused !== null ? ` deploy-dir-issue-${agentId}` : ""}`}
+          placeholder={exampleDirectory(hostPlatformOf(agent.platform))}
+          spellCheck={false}
+          className="h-8 w-56 font-mono text-xs"
         />
-        <Button size="sm" disabled={busy || !tokenId} onClick={() => void deploy()}>
+        <Button
+          size="sm"
+          disabled={busy || !tokenId || targetDir.trim() === "" || dirIssue !== null}
+          onClick={() => void deploy()}
+        >
           <DownloadCloud className="h-3.5 w-3.5" />
           {busy ? "queuing…" : "deploy"}
         </Button>
       </div>
+      <p id={`deploy-dir-hint-${agentId}`} className="text-xs text-faint">
+        The directory the file is written into, on the host. {CREATE_ONLY_HINT}
+      </p>
+      {(dirIssue !== null || refused !== null) && (
+        <p id={`deploy-dir-issue-${agentId}`} role={refused !== null ? "alert" : undefined} className="text-xs text-danger wrap-anywhere">
+          {refused !== null ? (
+            <>
+              Not deployed: <InertText value={refused} />
+            </>
+          ) : (
+            dirIssue
+          )}
+        </p>
+      )}
       {deployments.length === 0 ? (
         <p className="text-xs text-faint">
           No deployments yet — artifacts land on the next heartbeat.
@@ -1247,26 +1502,7 @@ function DeployTokenSection({ agentId }: { agentId: string }) {
       ) : (
         <div className="space-y-1.5">
           {deployments.map((d) => (
-            <div key={d.id} className="flex items-center gap-2.5 text-xs">
-              <Badge variant="outline" className="font-mono">
-                {d.kind}
-              </Badge>
-              <span className="min-w-0 flex-1 truncate font-mono">
-                <InertText value={d.filename} />
-              </span>
-              <span className="max-w-40 truncate text-muted">
-                <InertText value={d.targetDir} />
-              </span>
-              {d.status === "done" ? (
-                <Badge variant="accent">done</Badge>
-              ) : d.status === "failed" ? (
-                <Badge variant="high" title={inertString(d.error ?? "")}>
-                  failed
-                </Badge>
-              ) : (
-                <Badge variant="medium">pending</Badge>
-              )}
-            </div>
+            <DeploymentLine key={d.id} d={d} />
           ))}
         </div>
       )}
@@ -1274,12 +1510,62 @@ function DeployTokenSection({ agentId }: { agentId: string }) {
   );
 }
 
+/** What a host writer that is not ok means, by its state. */
+const HOST_WRITES_WARNINGS: Readonly<Record<"full" | "unreadable" | "unavailable", string>> = {
+  full: `This agent's record of the files it wrote is full (${HOST_WRITE_MAX_ENTRIES} files): it writes no new file (deployment, breadcrumb) until breadcrumbs are retired or files it wrote are deleted on the host.`,
+  unreadable:
+    "This agent cannot read its record of the files it wrote: it writes and removes nothing until that is resolved on the host.",
+  unavailable: "This agent has no usable state directory: it writes no file on its host.",
+};
+
+/**
+ * One line at the top of the drawer while the agent's host writer is not ok,
+ * or while it has reported no host-write record at all.
+ */
+function HostWritesWarning({ agent }: { agent: AgentRow }) {
+  const hw = agent.hostWrites;
+  if (hw == null) {
+    return (
+      <div
+        role="status"
+        data-testid="host-writes-warning"
+        data-state="none"
+        className="rounded-md border border-warning/30 bg-warning-dim p-2.5 text-xs text-warning"
+      >
+        <p>
+          {NO_HOST_WRITE_RECORD} See the Agent Guide, &ldquo;Files the agent writes&rdquo;.
+        </p>
+      </div>
+    );
+  }
+  if (hw.state === "ok") return null;
+  return (
+    <div
+      role="status"
+      data-testid="host-writes-warning"
+      className="space-y-0.5 rounded-md border border-warning/30 bg-warning-dim p-2.5 text-xs text-warning"
+    >
+      <p>
+        {HOST_WRITES_WARNINGS[hw.state]} See the Agent Guide, &ldquo;Files the agent writes&rdquo;.
+      </p>
+      {hw.error && (
+        <p className="text-foreground/80">
+          The agent says: <ClampedText value={hw.error} />
+        </p>
+      )}
+    </div>
+  );
+}
+
 function AgentDrawer({
   agent,
+  agents,
   onClose,
   onChanged,
 }: {
   agent: AgentRow | null;
+  /** Every agent, for the breadcrumb form's targets. */
+  agents: AgentRow[];
   onClose: () => void;
   onChanged: () => void;
 }) {
@@ -1288,6 +1574,18 @@ function AgentDrawer({
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   const { can } = useSession();
+  // The breadcrumbs retiring this agent would leave on its host: counted when the confirmation opens.
+  const [orphans, setOrphans] = useState<LiveCounts | undefined>(undefined);
+  const agentId = agent?.id ?? null;
+  useEffect(() => {
+    setOrphans(undefined);
+    if (!confirming || agentId === null) return;
+    let live = true;
+    void liveBreadcrumbCounts([agentId]).then((found) => live && setOrphans(found));
+    return () => {
+      live = false;
+    };
+  }, [confirming, agentId]);
 
   useEffect(() => {
     setMemo(agent?.memo ?? "");
@@ -1295,11 +1593,12 @@ function AgentDrawer({
     setConfirming(false);
   }, [agent]);
 
+  /** Run `fn`; toast the string it answers, or else `done`. */
   async function act(fn: () => Promise<unknown>, done: string) {
     setBusy(true);
     try {
-      await fn();
-      toast.success(done);
+      const said = await fn();
+      toast.success(typeof said === "string" ? said : done);
       onChanged();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
@@ -1310,7 +1609,18 @@ function AgentDrawer({
 
   return (
     <Sheet open={agent !== null} onOpenChange={(o) => !o && onClose()}>
-      <SheetContent>
+      <SheetContent
+        onEscapeKeyDown={(e) => {
+          // An Escape pressed in a dialog opened from the drawer (a breadcrumb's
+          // reveal) closes that dialog only. Radix hands the key to the drawer
+          // too while the drawer still counts as the newest layer (it learns
+          // otherwise a render late), which closed both; that dialog closes
+          // itself on the key (breadcrumbs-section.tsx).
+          const from = e.target instanceof Element ? e.target.closest('[role="dialog"]') : null;
+          if (from !== null && !from.hasAttribute("data-agent-drawer")) e.preventDefault();
+        }}
+        data-agent-drawer=""
+      >
         {agent && (
           <>
             <SheetHeader>
@@ -1326,6 +1636,7 @@ function AgentDrawer({
               </SheetDescription>
             </SheetHeader>
             <SheetBody className="space-y-5">
+              <HostWritesWarning agent={agent} />
               <div className="space-y-1.5">
                 <Label>Memo</Label>
                 <div className="flex gap-2">
@@ -1400,8 +1711,15 @@ function AgentDrawer({
               <Can permission="agents:write">
                 <Separator />
 
-                <DeployTokenSection agentId={agent.id} />
+                <DeployTokenSection key={agent.id} agent={agent} />
+              </Can>
 
+              <Separator />
+
+              {/* Every role reads the list; planting, retiring and revealing are gated inside. */}
+              <BreadcrumbsSection key={agent.id} agent={agent} agents={agents} />
+
+              <Can permission="agents:write">
                 <Separator />
 
                 <ReenrollSection agent={agent} onChanged={onChanged} />
@@ -1415,6 +1733,9 @@ function AgentDrawer({
                       <p className="text-xs text-foreground wrap-anywhere">
                         Retire <strong><InertText value={agent.hostname} /></strong>? Its key stops working
                         immediately and past incidents are kept.
+                      </p>
+                      <p className="text-xs text-warning" data-testid="retire-agent-breadcrumbs">
+                        {orphanWarning(orphans)}
                       </p>
                       {/* Retiring is server-side only. Saying so plainly beats
                           letting an operator assume the host was cleaned up. */}
@@ -1435,8 +1756,9 @@ function AgentDrawer({
                           disabled={busy}
                           onClick={() =>
                             void act(async () => {
-                              await api.deleteAgent(agent.id);
+                              const { breadcrumbsOrphaned: n } = await api.deleteAgent(agent.id);
                               onClose();
+                              return retiredWords(n);
                             }, "agent retired")
                           }
                         >
@@ -1479,16 +1801,33 @@ export function AgentsPage() {
   const [selectedId, setSelectedId] = useState<string | null>(() => searchParams.get("agent"));
   const sel = useSelection();
   const [bulkBusy, setBulkBusy] = useState(false);
+  const [bulkOrphans, setBulkOrphans] = useState<LiveCounts | undefined>(undefined);
+  useEffect(() => {
+    setBulkOrphans(undefined);
+    if (!sel.confirm) return;
+    let live = true;
+    void liveBreadcrumbCounts([...sel.sel]).then((found) => live && setBulkOrphans(found));
+    return () => {
+      live = false;
+    };
+  }, [sel.confirm, sel.sel]);
   const canWrite = useSession().can("agents:write");
   const list = agents ?? [];
   const selected = list.find((a) => a.id === selectedId) ?? null;
 
   async function retireSelected() {
     setBulkBusy(true);
-    const r = await deleteMany([...sel.sel], (id) => api.deleteAgent(id));
+    let orphaned = 0;
+    const r = await deleteMany([...sel.sel], async (id) => {
+      orphaned += (await api.deleteAgent(id)).breadcrumbsOrphaned ?? 0;
+    });
     setBulkBusy(false);
-    if (r.failed > 0) toast.error(`${r.failed} agent(s) failed to retire`);
-    else toast.success(`${r.ok} agent(s) retired — sensors stop on next heartbeat; uninstall on the host`);
+    const left =
+      orphaned > 0
+        ? `; ${orphaned} breadcrumb file${orphaned === 1 ? "" : "s"} left on their hosts: see Breadcrumbs`
+        : "";
+    if (r.failed > 0) toast.error(`${r.failed} agent(s) failed to retire${left}`);
+    else toast.success(`${r.ok} agent(s) retired — sensors stop on next heartbeat; uninstall on the host${left}`);
     sel.clear();
     void reload();
   }
@@ -1514,6 +1853,7 @@ export function AgentsPage() {
           onDelete={() => void retireSelected()}
           onClear={sel.clear}
           busy={bulkBusy}
+          warning={orphanWarning(bulkOrphans)}
         />
       )}
 
@@ -1611,6 +1951,7 @@ export function AgentsPage() {
       <AddAgentDialog open={addOpen} onOpenChange={setAddOpen} />
       <AgentDrawer
         agent={selected}
+        agents={list}
         onClose={() => {
           setSelectedId(null);
           if (searchParams.has("agent")) {

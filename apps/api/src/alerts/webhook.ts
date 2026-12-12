@@ -4,7 +4,7 @@
  */
 import { createHmac } from "node:crypto";
 import { discard, postToReceiver } from "./http.js";
-import { rendering, reportingAgent } from "./render.js";
+import { alertBreadcrumb, rendering, reportingAgent } from "./render.js";
 import { SendError, type AlertPayload, type AlertSender } from "./types.js";
 
 /**
@@ -42,8 +42,13 @@ export const webhookSender: AlertSender = {
     }
     // The reporting agent's hostname goes out as a hostLabel, as on every channel.
     const agent = reportingAgent(alert);
+    // So does the planting host's name of a breadcrumb.
+    const breadcrumb = alertBreadcrumb(alert);
     // The exact bytes sent are the bytes signed.
-    const body = Buffer.from(rendering(() => JSON.stringify(agent ? { ...alert, agent } : alert)), "utf8");
+    const body = Buffer.from(
+      rendering(() => JSON.stringify({ ...alert, ...(agent ? { agent } : {}), ...(breadcrumb ? { breadcrumb } : {}) })),
+      "utf8",
+    );
     const secret = typeof config["secret"] === "string" && config["secret"] !== "" ? config["secret"] : undefined;
     const headers: Record<string, string> = { "content-type": "application/json" };
     if (secret !== undefined) {

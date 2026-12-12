@@ -346,3 +346,27 @@ func TestCredSSPReportsNamesCappedAndClean(t *testing.T) {
 		t.Errorf("a letter outside ASCII: %q", got)
 	}
 }
+
+// An AUTHENTICATE that comes before any challenge of the sensor's answers
+// none: the attempt is reported, user and domain, but without a cracking
+// line (its "challenge" would be zeros), as the SMB sensor does.
+func TestCredSSPReportsNoLineWithoutAChallengeOfItsOwn(t *testing.T) {
+	for _, spnego := range []bool{false, true} {
+		tok := ntlmv2Authenticate()
+		if spnego {
+			tok = spnegoNegTokenResp(tok)
+		}
+		_, got := runCredSSP(t, tsRequestWithPubKeyAuth(6, tok))
+		if len(got) != 1 {
+			t.Fatalf("spnego %v: %d triggers; want the attempt reported once", spnego, len(got))
+		}
+		if _, has := got[0].Detail["hashcat"]; has || got[0].Detail["username"] == nil {
+			t.Fatalf("spnego %v: detail %+v; want the user and no hashcat line", spnego, got[0].Detail)
+		}
+	}
+	// With a challenge of its own first, the line is there.
+	_, got := runCredSSP(t, credSSPConversation(6, false))
+	if len(got) != 1 || got[0].Detail["hashcat"] == nil {
+		t.Fatalf("after a challenge: %+v", got)
+	}
+}

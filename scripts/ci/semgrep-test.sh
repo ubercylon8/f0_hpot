@@ -13,7 +13,7 @@ set -eu
 
 fixtures=scripts/ci/semgrep-fixtures
 work=$(mktemp -d)
-canaries="apps/gateway/src/__semgrep_canary.ts apps/api/src/__semgrep_canary.ts agent/internal/sensors/__semgrep_canary.go agent/internal/sensors/shell_semgrep_canary.go"
+canaries="apps/gateway/src/__semgrep_canary.ts apps/api/src/__semgrep_canary.ts agent/internal/sensors/__semgrep_canary.go agent/internal/sensors/shell_semgrep_canary.go agent/internal/hostwrite/__semgrep_canary.go agent/internal/deploy/__semgrep_canary.go"
 
 cleanup() {
   # shellcheck disable=SC2086
@@ -124,8 +124,41 @@ canary sensors-no-outbound-connection agent/internal/sensors/__semgrep_canary.go
   'package sensors\n\nimport "net"\n\nfunc canary() { _, _ = net.ListenPacket("udp", "127.0.0.1:0") }\n'
 canary sensors-no-outbound-connection agent/internal/sensors/__semgrep_canary.go agent/internal/sensors \
   'package sensors\n\nimport "net"\n\nfunc canary(c *net.UDPConn, a *net.UDPAddr) { _, _ = c.WriteToUDP(nil, a) }\n'
+# The host writer and the deployments run nothing and dial nothing either.
+canary sensors-no-exec-in-handler agent/internal/hostwrite/__semgrep_canary.go agent/internal/hostwrite \
+  'package hostwrite\n\nimport "os/exec"\n\nfunc canary() error { return exec.Command("id").Run() }\n'
+canary sensors-no-outbound-connection agent/internal/hostwrite/__semgrep_canary.go agent/internal/hostwrite \
+  'package hostwrite\n\nimport "net"\n\nfunc canary() { _, _ = net.Dial("tcp", "127.0.0.1:1") }\n'
+canary sensors-no-exec-in-handler agent/internal/deploy/__semgrep_canary.go agent/internal/deploy \
+  'package deploy\n\nimport "os"\n\nfunc canary() { _, _ = os.StartProcess("/bin/true", nil, nil) }\n'
+canary sensors-no-outbound-connection agent/internal/deploy/__semgrep_canary.go agent/internal/deploy \
+  'package deploy\n\nimport "net/http"\n\nfunc canary() { _, _ = http.DefaultClient.Get("https://example.test/") }\n'
 canary sensors-no-dot-import agent/internal/sensors/__semgrep_canary.go agent/internal/sensors \
   'package sensors\n\nimport . "net"\n\nvar canary = ParseIP\n'
+# A dot-import would hide every call from the rules above, and the system
+# calls that start a process are refused by name, in the host writer and the
+# deployments as in the sensors.
+canary sensors-no-dot-import agent/internal/hostwrite/__semgrep_canary.go agent/internal/hostwrite \
+  'package hostwrite\n\nimport . "os/exec"\n\nfunc canary() error { return Command("id").Run() }\n'
+canary sensors-no-dot-import agent/internal/deploy/__semgrep_canary.go agent/internal/deploy \
+  'package deploy\n\nimport . "os/exec"\n\nfunc canary() error { return Command("id").Run() }\n'
+canary sensors-no-exec-in-handler agent/internal/hostwrite/__semgrep_canary.go agent/internal/hostwrite \
+  'package hostwrite\n\nimport "golang.org/x/sys/windows"\n\nfunc canary(n *uint16, si *windows.StartupInfo, pi *windows.ProcessInformation) error {\n\treturn windows.CreateProcess(nil, n, nil, nil, false, 0, nil, nil, si, pi)\n}\n'
+canary sensors-no-exec-in-handler agent/internal/deploy/__semgrep_canary.go agent/internal/deploy \
+  'package deploy\n\nimport "syscall"\n\nfunc canary() { _, _, _ = syscall.StartProcess("/bin/true", nil, nil) }\n'
+canary sensors-no-exec-in-handler agent/internal/hostwrite/__semgrep_canary.go agent/internal/hostwrite \
+  'package hostwrite\n\nimport "syscall"\n\nfunc canary() { _, _ = syscall.ForkExec("/bin/true", nil, nil) }\n'
+canary sensors-no-exec-in-handler agent/internal/deploy/__semgrep_canary.go agent/internal/deploy \
+  'package deploy\n\nimport "golang.org/x/sys/unix"\n\nfunc canary() error { return unix.Exec("/bin/true", nil, nil) }\n'
+# A Windows function reached by name from a DLL: only the names in use.
+canary sensors-no-dynamic-dll agent/internal/hostwrite/__semgrep_canary.go agent/internal/hostwrite \
+  'package hostwrite\n\nimport "golang.org/x/sys/windows"\n\nvar canary = windows.NewLazySystemDLL("kernel32.dll").NewProc("WinExec")\n'
+canary sensors-no-dynamic-dll agent/internal/sensors/__semgrep_canary.go agent/internal/sensors \
+  'package sensors\n\nimport "syscall"\n\nvar canary = syscall.NewLazyDLL("ws2_32.dll")\n'
+canary sensors-no-dynamic-dll agent/internal/deploy/__semgrep_canary.go agent/internal/deploy \
+  'package deploy\n\nimport "golang.org/x/sys/windows"\n\nfunc canary() { _, _ = windows.LoadDLL("shell32.dll") }\n'
+canary sensors-no-dynamic-dll agent/internal/hostwrite/__semgrep_canary.go agent/internal/hostwrite \
+  'package hostwrite\n\nimport (\n\t"syscall"\n\n\t"golang.org/x/sys/windows"\n)\n\nfunc canary() {\n\tf := windows.NewLazySystemDLL("kernel32.dll").NewProc\n\t_, _, _ = syscall.SyscallN(f("WinExec").Addr())\n}\n'
 canary shell-no-host-access agent/internal/sensors/shell_semgrep_canary.go agent/internal/sensors \
   'package sensors\n\nimport "golang.org/x/sys/unix"\n\nvar canary = unix.Getpid\n'
 canary shell-no-host-access agent/internal/sensors/shell_semgrep_canary.go agent/internal/sensors \

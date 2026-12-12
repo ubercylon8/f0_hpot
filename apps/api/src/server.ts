@@ -16,6 +16,7 @@ import { outboxStatus, registerPipelineRoutes } from "./routes/pipeline.js";
 import { registerCodeSignRoutes } from "./routes/codesign.js";
 import { registerEnrollmentRoutes } from "./routes/enrollment.js";
 import { registerAuditRoutes } from "./routes/audit.js";
+import { registerBreadcrumbRoutes } from "./routes/breadcrumbs.js";
 import { recordAudit, registerAudit, SYSTEM_ACTOR } from "./audit.js";
 import { ChannelHealth } from "./alerts/health.js";
 import { GatewayMonitor } from "./alerts/gateway-monitor.js";
@@ -28,7 +29,9 @@ import { DeliveryWorker } from "./alerts/worker.js";
 import { assertStartable, buildAuthContext, isOpenMode, StartupError } from "./auth.js";
 import { collectRoutes, makeAuthHook } from "./route-access.js";
 import { envAdminLastUsedAt } from "./principal.js";
-import { initSealing } from "./sealing.js";
+import { initSealing, loadMasterKeys } from "./sealing.js";
+import { loadBreadcrumbKey } from "./breadcrumbs/keys.js";
+import { rekeyBreadcrumbs } from "./breadcrumbs/store.js";
 import { SEALED_COLUMNS, sealAllPlaintext, scrubIfPending, scrubPending } from "./sealed-columns.js";
 import { createGeoLookup } from "./geoip.js";
 import { closeDatabase, installShutdown } from "./shutdown.js";
@@ -99,7 +102,13 @@ function positiveIntEnv(name: string, fallback: number): number {
 }
 
 export function buildServer(
-  opts: { dbPath?: string; senders?: Record<string, AlertSender>; now?: () => number } = {},
+  opts: {
+    dbPath?: string;
+    senders?: Record<string, AlertSender>;
+    now?: () => number;
+    /** Where the log goes instead of stdout (tests read it). */
+    logStream?: NodeJS.WritableStream;
+  } = {},
 ) {
   const now = opts.now ?? Date.now;
   // Refuses (StartupError) a token that is still the placeholder an example
@@ -118,15 +127,33 @@ export function buildServer(
   assertStartable(db, authCtx);
   // Refuses (StartupError) to start when the master key cannot open the
   // stored secrets; with no key and nothing sealed, plaintext mode.
-  const sealer = initSealing(db, process.env, new Date(now()));
+  // The master keys are read once (a key file is not read twice) and go to
+  // both initSealing and the breadcrumb key.
+  const masterKeys = loadMasterKeys(process.env);
+  const sealer = initSealing(db, process.env, new Date(now()), masterKeys);
+  // The key breadcrumb passwords are HMAC'd under for the lookup at ingest:
+  // derived from the master key, or, in plaintext mode, a random key kept in
+  // pipeline_state (breadcrumbs/keys.ts). A master key removed never gets
+  // here: initSealing has refused the start, and nothing was deleted.
+  const breadcrumbKey = loadBreadcrumbKey(db, masterKeys.current, new Date(now()));
 
   const app = Fastify({
-    logger: true,
+    logger: opts.logStream ? { stream: opts.logStream } : true,
     bodyLimit: 1024 * 1024,
     // Name the proxy alone (never a network): see spec §4.2.
     trustProxy: parseTrustedProxies(process.env.F0_TRUSTED_PROXIES),
     clientErrorHandler,
   });
+  // Before any route: breadcrumb passwords HMAC'd under another key (a
+  // master-key rotation, a plaintext install given a key) are HMAC'd again
+  // under this one, so a password planted before the change still matches.
+  // Then rows under this key are checked (all up to 10,000, else 10,000 in
+  // turn per start): a sealed password that does not open or does not match
+  // its HMAC is marked and never matches. Batches of 500 rows, a
+  // transaction each; resumable. Measured: about 0.4 s to rekey and check
+  // 10,000 rows, about 0.06 s to check them. Marked rows are named (by id) in a
+  // warning and an audit row. One API process per database (store.ts).
+  rekeyBreadcrumbs(db, sealer, breadcrumbKey, new Date(now()), { warn: (m) => app.log.warn(m) });
   // Rule 2: seal what is still plaintext, before the server listens (ready()
   // runs onReady hooks first; a throw fails the start). Batches of
   // SEAL_BATCH_ROWS rows yield to the event loop in between. A sealed value
@@ -333,14 +360,15 @@ export function buildServer(
 
   app.after(() => {
     registerAuthRoutes(app, db, authCtx, now);
-    registerTokenRoutes(app, db, pipeline, geo, sealer, agentMonitor, now);
+    registerTokenRoutes(app, db, pipeline, geo, sealer, agentMonitor, breadcrumbKey, now);
     registerAlertRoutes(app, db, pipeline, sealer, now);
     registerPipelineRoutes(app, db, { worker, gatewayMonitor, now });
-    registerAgentRoutes(app, db, agentMonitor, now);
+    registerAgentRoutes(app, db, agentMonitor, sealer, now);
     registerReleaseRoutes(app, db, sealer);
     registerCodeSignRoutes(app, db, sealer);
     registerEnrollmentRoutes(app, db);
     registerAuditRoutes(app, db);
+    registerBreadcrumbRoutes(app, db, sealer, breadcrumbKey, now);
     registerStatsRoutes(app, db);
     registerStatusRoutes(app, {
       geoEnabled: geo.enabled,

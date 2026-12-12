@@ -11,11 +11,11 @@ plus agent-deployed honeypots/sensors, web console, and MCP server.
 
 - `apps/api` — Fastify REST API + Drizzle ORM + SQLite (WAL). Source of truth for tokens, incidents, agents, alert channels, access keys and the audit log; seals stored secrets under the master key.
 - `apps/gateway` — public trigger catcher: HTTP catch-all (artifacts: pixel gifs, redirects) + authoritative DNS server (dns-packet/UDP).
-- `apps/web` — React 19 + Vite + Tailwind console, seven pages (Audit for admins only); signs in with a session cookie, never stores a key.
+- `apps/web` — React 19 + Vite + Tailwind console, eight pages (Audit for admins only); signs in with a session cookie, never stores a key.
 - `apps/mcp` — MCP server (stdio + streamable HTTP) for management/triage.
 - `packages/shared` — zod schemas; single source of truth for API validation and MCP tool definitions; a tokens-core test asserts its token-type enum matches the registry — see the note under invariant 3.
 - `packages/tokens-core` — token type registry. Each token type = `{configSchema, generate(), matchTrigger()}`.
-- `agent/` — Go agent (fork of achilles-agent skeleton): enroll → heartbeat → poll → execute sensors → report. `agent/internal/sensors` holds the honeypots and the SSH sensor's emulated shell (`shell*.go`); `agent/internal/keystore` the `0600` files of `<state dir>/keys/` (host keys, RDP certificate, seeds); `agent/internal/decoyhash` the rule for naming a decoy file's bytes (SHA-256, 64 lowercase hex, as the console's `decoySha256Schema`), used inside the agent by the API client's decoy cache and the sensors' file parser.
+- `agent/` — Go agent (fork of achilles-agent skeleton): enroll → heartbeat → poll → execute sensors → report. `agent/internal/sensors` holds the honeypots and the SSH sensor's emulated shell (`shell*.go`); `agent/internal/keystore` the `0600` files of `<state dir>/keys/` (host keys, RDP certificate, seeds); `agent/internal/decoyhash` the rule for naming a decoy file's bytes (SHA-256, 64 lowercase hex, as the console's `decoySha256Schema`), used inside the agent by the API client's decoy cache and the sensors' file parser; `agent/internal/hostwrite` the host writer, the one way the console's answers write a file on the host (create-only, recorded in `<state dir>/keys/host-writes.json`; invariant 14); `agent/internal/deploy` the token deployments, written through it.
 - `deploy/` — docker-compose + Caddy.
 
 ## Commands
@@ -26,8 +26,8 @@ pnpm build                   # turbo build all
 pnpm test                    # turbo test all
 pnpm typecheck               # tsc --noEmit everywhere
 pnpm dev                     # parallel dev servers
-pnpm e2e                     # the pipeline, security and honeypots checks first (self-contained, below), then
-                             # `pnpm e2e:ui`: the Playwright UI suites (7 pages + sign-in). A red UI
+pnpm e2e                     # the pipeline, security, honeypots and breadcrumbs checks first (self-contained, below), then
+                             # `pnpm e2e:ui`: the Playwright UI suites (every `scripts/e2e/*-ui.mjs`). A red UI
                              # suite cannot keep the pipeline checks from running. The UI
                              # part needs the demo stack running AND seeded:
                              #   F0_E2E_ADMIN=<F0_ADMIN_TOKEN> F0_E2E_ENROLL=<F0_ENROLLMENT_TOKEN> \
@@ -41,6 +41,8 @@ pnpm e2e                     # the pipeline, security and honeypots checks first
                              # API with a short F0_AGENT_POLL_INTERVAL (e.g. 5): sensor config
                              # reaches an agent on its next heartbeat, and the dashboard counts
                              # an agent offline only after two missed beats (its suite waits).
+                             # Run the stack without F0_MASTER_KEY (deploy/local-demo.env sets
+                             # none): settings-ui's plaintext-mode check fails on an encrypted one.
 node scripts/e2e/pipeline.mjs   # outage, crash and burst checks of the alert pipeline;
                              # self-contained (own API, gateway and agent on free ports,
                              # temp DB); needs `pnpm build` and `make -C agent build` first.
@@ -52,15 +54,31 @@ node scripts/e2e/security.mjs   # the release's security claims, 12 checks (docs
                              # alert receiver; also needs the ssh client and Chromium. Its API and
                              # sensors listen on all interfaces while it runs; the rest on 127.0.0.1
 node scripts/e2e/honeypots.mjs  # xfreerdp3, smbclient and OpenSSH against a real agent's rdp, smb and ssh
-                             # sensors, 3 checks (a client not on PATH is a SKIP); self-contained (own
-                             # API and agent, no gateway); needs `pnpm build` and `make -C agent build`.
-                             # Runs itself in a private network namespace (`unshare -rnu`) whose host
-                             # name it sets to ws01 (the clients write it into their NTLM messages);
-                             # needs util-linux unshare, iproute2 ip, hostname and unprivileged user
-                             # namespaces. Where those are missing it exits 2, and so does `pnpm e2e`,
-                             # unless F0_E2E_ALLOW_HOST_NET=1: that runs it on the host's network with
-                             # the API and sensors on all interfaces (disposable runners only), and the
-                             # runner must then be named ws01
+                             # sensors, 3 checks (a client not on PATH is a SKIP, a FAIL with
+                             # F0_E2E_REQUIRE_CLIENTS=1; a run in which no check ran exits non-zero);
+                             # self-contained (own API and agent, no gateway); needs `pnpm build` and
+                             # `make -C agent build`. Runs itself in a private user, network, mount and
+                             # UTS namespace (`unshare -rnmu`, scripts/e2e/netns.mjs) whose host name it
+                             # sets to ws01 (the clients write it into their NTLM messages); `/run` is
+                             # covered by an empty tmpfs and names resolve from files only (a
+                             # bind-mounted nsswitch.conf and /etc/hosts). Needs util-linux unshare and
+                             # mount, iproute2 ip, hostname, unprivileged user namespaces, and an
+                             # /etc/hosts and /etc/nsswitch.conf to cover. Where those are missing it
+                             # exits 2, and so does `pnpm e2e`, unless F0_E2E_ALLOW_HOST_NET=1: that
+                             # runs it on the host's network with the API and sensors on all interfaces
+                             # (disposable runners only), and the runner must then be named ws01
+node scripts/e2e/breadcrumbs.mjs  # two real agents (ws01 plants, srv02 runs ssh, smb and rdp sensors in a
+                             # second UTS namespace): breadcrumbs used with ssh, smbclient and xfreerdp3,
+                             # create-only deployments, retire, a tampered and a pre-existing file,
+                             # roles; 11 checks (`node scripts/e2e/breadcrumbs.mjs 1 4` runs some). Same
+                             # build, namespace and client rules as honeypots.mjs, also bash; it never
+                             # runs on the host's network (no F0_E2E_ALLOW_HOST_NET): without the
+                             # namespace it exits 2. It also fails when a sweep finds a password or
+                             # this machine's names in its output, logs or the agents' state directories
+node scripts/e2e/breadcrumbs-ui.mjs  # the agent drawer's breadcrumbs and the create-only changes, against
+                             # fake agents driven over HTTP; one of the UI suites (needs the demo stack
+                             # and F0_E2E_KEY, like the others). No CI job runs the e2e scripts; CI
+                             # runs only `node --test 'scripts/e2e/*.test.mjs'`
 
 # smoke run (local, no root ports); without a credential the API refuses to start
 # (F0_OPEN_MODE=1 instead serves it unauthenticated, local demo only):
@@ -84,10 +102,13 @@ F0_API_PORT=18443 npx vite   # in apps/web: console on http://localhost:5173; it
 7. TypeScript strict mode; `noUncheckedIndexedAccess` on — handle undefined explicitly.
 8. Apache-2.0; keep license headers on new source files.
 9. **Every API route declares its access** in its Fastify `config` — a `permission`, a non-console `scope` (`internal`, `agent`, `enrollment`), or both — or it answers `500 route_unclassified` to everyone and fails `authz.test.ts`. Such a route learns its caller only from `resolvePrincipal` (`apps/api/src/principal.ts`) and never checks a credential itself; one needing a permission other than `read` and no scope also names its `audit` action. The one exception is `scope: "open"`: its handler authenticates the caller itself (sign-in, sign-out, agent enrollment and heartbeat) and a comment where it is declared says so.
-10. Secrets in the database are sealed through `apps/api/src/sealing.ts`; a new secret column is added to `SEALED_COLUMNS` (`apps/api/src/sealed-columns.ts`). Hashed credentials (keys, session ids) stay hashed.
+10. Secrets in the database are sealed through `apps/api/src/sealing.ts`; a new secret column is added to `SEALED_COLUMNS` (`apps/api/src/sealed-columns.ts`), as `breadcrumbs.password` and `breadcrumbs.content` were. Hashed credentials (keys, session ids) stay hashed.
 11. A captured credential field is added to both lists: `CAPTURED_CREDENTIAL_FIELDS` in `packages/shared/src/security.ts` and `CapturedFields` in `agent/internal/sensors/captured.go`. Ingest moves those fields to the vault; nothing downstream may read them from an event.
-12. The agent event path (the sensor's own severity, no `matchTrigger`) is for agent principals only, and an agent reports only tokens bound to it (`agent_tokens`, filled when a sensor or deployment gives it one); anything else is `422 token_not_assigned`. A gateway or console event is always judged by the token's rules.
-13. **A sensor never runs a process, opens an outbound connection or executes what a client sends.** Every honeypot answer is built in memory; the SSH shell emulates commands and refuses forwarding, and the SMB share is read-only. Two guards cover the non-test files of `agent/internal/sensors`. The Semgrep rules: `sensors-no-exec-in-handler` refuses calls to `exec.Command`, `exec.CommandContext`, `os.StartProcess`, `syscall.Exec` and `syscall.ForkExec`; `sensors-no-outbound-connection` refuses `net.Dial*`, `net.Lookup*`, `tls.Dial*`, any `DialContext`, `http.Get`/`Head`/`Post`/`PostForm`/`DefaultClient`, a `net` or `http` dialer, resolver, client or transport however held, importing `net/smtp`, `log/syslog`, `net/rpc` or `net/textproto`, `net.ListenPacket`, `net.ListenUDP`, and a `WriteTo`, `WriteToUDP` or `WriteMsgUDP` call on anything; `sensors-no-dot-import`; and `shell-no-host-access`, which keeps `shell*.go` from importing `os`, `path/filepath`, `io/ioutil`, `syscall`, `golang.org/x/sys`, `net`, `os/user` or `runtime` and from the local time zone. `TestSensorsRunNoProcessAndDialNothing` (`noexec_test.go`) parses the package's source on every `go test`, resolving aliases, and also refuses importing `os/exec` (so an `exec.Cmd{}` literal), `plugin` and `net/http/httputil`, every `syscall` name but two file-time types (so `syscall.StartProcess`), and `ssh.Dial`, and the same mail, syslog, RPC, text-protocol and datagram names as Semgrep. Neither guard refuses `golang.org/x/sys/unix` or `/windows` outside the shell's files (`unix.Exec`, `windows.CreateProcess`), the other datagram and packet calls (`net.ListenUnixgram`, `net.ListenIP`, `net.ListenMulticastUDP`, `net.FilePacketConn`, `WriteToUDPAddrPort`, `WriteMsgUDPAddrPort`), the sub-packages of `net/rpc` (`net/rpc/jsonrpc`), reflection, code in another agent package a sensor calls, or a sensor's third-party libraries: like invariant 5's gaps, those are a reviewer's obligation. Real clients (`xfreerdp3`, `smbclient`, `ssh`) are run only from `_test.go` files and `scripts/e2e`.
+12. The agent event path (the sensor's own severity, no `matchTrigger`) is for agent principals only, and an agent reports only tokens bound to it (`agent_tokens`, filled when a sensor, a deployment or a breadcrumb gives it one); anything else is `422 token_not_assigned`. An agent's own severity stands from `low` to `high`: a reported `critical` is recorded as `high`, since only the API raises an incident to `critical` (invariant 16). A gateway or console event is always judged by the token's rules.
+13. **A sensor never runs a process, opens an outbound connection or executes what a client sends.** Every honeypot answer is built in memory; the SSH shell emulates commands and refuses forwarding, and the SMB share is read-only. Two guards cover the non-test files of `agent/internal/sensors`. The Semgrep rules, of which the first three and `sensors-no-dynamic-dll` also cover `agent/internal/hostwrite` and `agent/internal/deploy`: `sensors-no-exec-in-handler` refuses calls to `exec.Command`, `exec.CommandContext`, `os.StartProcess`, `syscall.Exec`, `syscall.ForkExec`, `syscall.StartProcess`, `syscall.CreateProcess`, `syscall.CreateProcessAsUser`, `unix.Exec`, `windows.CreateProcess`, `windows.CreateProcessAsUser` and `windows.ShellExecute`; `sensors-no-outbound-connection` refuses `net.Dial*`, `net.Lookup*`, `tls.Dial*`, any `DialContext`, `http.Get`/`Head`/`Post`/`PostForm`/`DefaultClient`, a `net` or `http` dialer, resolver, client or transport however held, importing `net/smtp`, `log/syslog`, `net/rpc` or `net/textproto`, `net.ListenPacket`, `net.ListenUDP`, and a `WriteTo`, `WriteToUDP` or `WriteMsgUDP` call on anything; `sensors-no-dot-import`; `sensors-no-dynamic-dll`, which refuses loading a DLL or looking up a module by name, taking a procedure from one, called or as a function value (`NewLazyDLL`, `LoadDLL`, `MustLoadDLL`, `LoadLibrary(Ex)`, `GetProcAddress(ByOrdinal)`, `GetModuleHandle(Ex)`, any `NewProc`, `FindProc` or `MustFindProc` but `NewProc("ReOpenFile")`), and the raw `syscall.Syscall*` and `RawSyscall*` calls; and `shell-no-host-access`, which keeps `shell*.go` from importing `os`, `path/filepath`, `io/ioutil`, `syscall`, `golang.org/x/sys`, `net`, `os/user` or `runtime` and from the local time zone. `TestSensorsRunNoProcessAndDialNothing` (`noexec_test.go`) parses the package's source on every `go test`, resolving aliases, and also refuses importing `os/exec` (so an `exec.Cmd{}` literal), `plugin` and `net/http/httputil`, every `syscall` name but two file-time types (so `syscall.StartProcess`), and `ssh.Dial`, and the same mail, syslog, RPC, text-protocol and datagram names as Semgrep. The Go test does not refuse `golang.org/x/sys/unix` or `/windows` outside the shell's files, so only Semgrep's spelling of `unix.Exec` and `windows.CreateProcess` guards those; neither guard refuses the other datagram and packet calls (`net.ListenUnixgram`, `net.ListenIP`, `net.ListenMulticastUDP`, `net.FilePacketConn`, `WriteToUDPAddrPort`, `WriteMsgUDPAddrPort`), the sub-packages of `net/rpc` (`net/rpc/jsonrpc`), reflection, code in another agent package a sensor calls, or a sensor's third-party libraries: like invariant 5's gaps, those are a reviewer's obligation. Real clients (`xfreerdp3`, `smbclient`, `ssh`) are run only from `_test.go` files and `scripts/e2e`.
+14. **The console writes on a host only through the host writer, create-only.** A deployment's file, a `planted_credential` sensor's file and a breadcrumb's file go through `agent/internal/hostwrite`: a file is created `0600` only where nothing is, recorded first in `<state dir>/keys/host-writes.json` (256 entries at most, refused at the cap, never evicted while its file exists), written again only over the agent's own unchanged file, and removed only when it still matches its record; a file the agent did not create is never written over (identical bytes: used as `present`, never overwritten or removed); a missing parent directory is made only inside a home. `TestConsoleReachableCodeWritesOnlyThroughTheHostWriter` (`agent/writeguard_test.go`) fails when the source files the console's answers reach (`internal/api`, `internal/deploy`, `internal/sensors`, `main.go`) call a listed file-writing function or import `io/ioutil` or `golang.org/x/sys` outside the places it allows: a syntactic guard, not a sandbox. It does not read the key store, spool, config or update packages, and does not see reflection, other packages or third-party code; those remain a reviewer's obligation. The host path rule is written twice, `packages/shared/src/host-path.ts` (`checkHostPath`, `HOST_PATH_DENY`, applied by the API when a path is saved and when a deployment is delivered) and `agent/internal/hostwrite/paths.go` (`CheckPath`, `Deny`, applied by the agent again after resolving links); both are held to `packages/shared/test-vectors/host-paths.json` (its deny lists, fold table and vectors) by `host-path.test.ts` and `TestCheckPathAgreesWithTheSharedVectors`, so a change on one side alone fails a suite. Refusal reasons and removal outcomes are spelled the same in Go, TypeScript (`hostWriteRefusalSchema`, `removalResultSchema`), the console and the documents. The deny lists are a floor, not a proof (`docs/SECURITY-OVERVIEW.md`, Known limits). An agent with no host-write record (an earlier release, which has no such writer, or one not heard from since it was enrolled or re-enrolled) is sent no new deployment, no added, changed or enabled `planted_credential` sensor and no new breadcrumb (`409 agent_too_old` in `apps/api/src/routes/agents.ts` and `routes/breadcrumbs.ts`); at a heartbeat with no record its queued deployments fail and its breadcrumbs not yet on the host are refused; a planted file saved before still reaches it. The agent also refuses, at run time only, a file directly in a directory on its own `PATH` (not that directory's subtree; the fixed lists refuse subtrees); a recorded file whose place is now denied is set aside (kept, counted, never acted on), not a corrupt manifest.
+15. **The `breadcrumbs` table is reachable only through `apps/api/src/breadcrumbs/store.ts`.** It is defined there and not exported, and a test holds every other API source to never naming it. Its readers return a `BreadcrumbRecord` (no password, HMAC, key id or file), except `breadcrumbPassword` (one caller: the reveal route, `credentials:reveal`) and `breadcrumbFilesForAgent` (one caller: the heartbeat delivery to the planting agent); `findBreadcrumbByPassword` and `findBreadcrumbByNtlmResponse` compare or open passwords inside the store and return only a record, and their one caller is `attribute.ts`. A test holds each of those to its caller. Passwords are generated by the API, never given, and a breadcrumb's file is rendered once at plant time and stored with the password, sealed when a master key is set and in clear otherwise (plaintext mode).
+16. **Attribution is by proof, for agent reports only.** `apps/api/src/breadcrumbs/attribute.ts` runs at ingest, after the vault split, only for an event posted with an agent key (a console key or the gateway gets none: it would be an oracle for breadcrumb passwords). A captured password's HMAC or a verified NTLM response (at most 16 candidates, chosen by the user name sent) is a `password` match and the only thing that makes an incident `critical`; a user name alone is a `likely` link on the incident's own token and leaves the severity. What the client claims only chooses candidates; the stored link never holds a password, a hash line or an HMAC.
 
 ## Env vars
 
@@ -145,7 +166,7 @@ F0_API_PORT=18443 npx vite   # in apps/web: console on http://localhost:5173; it
 - P3 ✅ word/excel/windows_folder/sql_injection (+ qr, email, sensitive_cmd)
 - P4 ✅ Go agent: enroll, fleet-managed sensors, SSH+HTTP honeypots,
   planted_credential/file_watch local sensors, installers, 5-platform release
-- P5 ✅ MCP server (8 tools, stdio+HTTP)
+- P5 ✅ MCP server (8 tools, stdio+HTTP; 9 with `list_breadcrumbs`)
 - P6 ✅ PDF/cloned-site tokens, SMB (NTLM capture) + RDP (CredSSP/NLA)
   honeypots, Elastic/Loki channels, AWS/Azure decoys, Ed25519 signed
   self-updates, CI (build/test/semgrep/gitleaks)
@@ -159,3 +180,9 @@ F0_API_PORT=18443 npx vite   # in apps/web: console on http://localhost:5173; it
   guest session on a read-only share; SSH with kept host keys and an emulated
   shell that runs nothing; decoy files on the share and in the shell; key store;
   no-process/no-dial guard (invariant 13); `scripts/e2e/honeypots.mjs`
+- Coverage, breadcrumbs ✅ create-only host writes with a manifest and a
+  shared host path rule (invariant 14); a `critical` severity; breadcrumbs
+  (four kinds, planted and retired from the agent drawer, password sealed
+  when a master key is set and in clear otherwise,
+  `list_breadcrumbs`) attributed by proof at ingest (invariants 15, 16);
+  `scripts/e2e/breadcrumbs.mjs`, `breadcrumbs-ui.mjs`

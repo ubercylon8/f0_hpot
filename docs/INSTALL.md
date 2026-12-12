@@ -105,6 +105,11 @@ curl -s -X PUT $F0/api/v1/agents/$AID/sensors -H 'content-type: application/json
 > paste its id. A supplied id must name an **active** token or the whole save
 > is rejected, which is deliberate: a sensor pointed at a revoked or
 > mistyped token would swallow every detection it makes.
+>
+> Honeypot sensors can be saved as soon as the agent is enrolled. A token
+> deployment, a `planted_credential` sensor or a breadcrumb waits for the
+> agent's first heartbeat, which carries its host-write record: before it
+> the API answers `409 agent_too_old`.
 
 ### 4. Fire a test attack
 
@@ -361,6 +366,9 @@ go build -ldflags "-X github.com/f0rt1ka/f0-deception-agent/internal/update.Upda
 
 Running agents fetch, verify, swap and restart themselves once per poll
 interval (default 60s — not hourly).
+
+Upgrade the console first, then the agents: see the CHANGELOG's upgrade
+notes 29 and 40 for what an agent not yet upgraded is refused meanwhile.
 
 An agent installs a release only when its version is higher than its own.
 `make release` takes the version from `git describe`, so build releases

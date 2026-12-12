@@ -51,7 +51,9 @@ back into the same state. It deliberately does **not** remove itself — a
 compromised console being able to erase agents and their evidence remotely
 would be worse than an idle process. Actually removing the agent from a
 host is a separate, local action: run the same binary with `--uninstall`
-(removes the systemd unit on Linux, or the Windows service via the SCM).
+(removes the systemd unit on Linux, the launchd agent on macOS, or the
+Windows service via the SCM). It removes only that: see
+[Retirement](#retirement) for what stays on the host.
 To bring a retired agent back into service, re-enroll it: `--server <url>
 --enroll <token>`.
 
@@ -147,8 +149,13 @@ This is what you see when you reinstall an agent on a host whose record is
 still in the console. To let it through:
 
 1. On the Agents page, click that host's row to open its drawer and choose
-   **Allow re-enrollment** there (the operator or admin role). The drawer
-   and the row show until when the window is open: one hour.
+   **Allow re-enrollment** there. It needs `agents:write`; when the agent
+   is delivered breadcrumbs (any `pending`, `planted` or `refused`), it
+   also needs `credentials:reveal`, since the new key receives their
+   files, which hold their passwords. Of the built-in roles only admin
+   holds both: an operator is refused with `403 breadcrumbs_delivered`
+   and must ask an admin, or retire the agent's breadcrumbs first. The
+   drawer and the row show until when the window is open: one hour.
 2. Run the enrollment one-liner on the host again within that hour.
 
 One enrollment in the window replaces the agent's key and closes the
@@ -182,7 +189,7 @@ crashing the sensor.
 | `http_login` | `agent/internal/sensors/httplogin.go` | `port` (default `8081`), `app_name` (default `Router Admin`), `alert_on_get` (bool, default `false`) | Serves a fake login form; a `POST /login` always reports the attempt and returns 503. With `alert_on_get: true`, a plain page view alerts too — off by default so a scanner's GET doesn't also fire. |
 | `smb` | `agent/internal/sensors/smb.go`, `smb1.go`, `smb2*.go` | `port` (default `445`); `share`: a share name, 1 to 32 letters, digits, `_` or `-`, the first a letter or digit (default: none); `files`: the [decoy files](#decoy-files-files) on the share; the [persona](#server-personas-smb-and-rdp) keys | Captures the NTLM exchange of every logon. Without a `share` it then refuses the logon; with one it admits the client as a guest to a read-only share. See [The `smb` sensor](#the-smb-sensor). |
 | `rdp` | `agent/internal/sensors/rdp.go`, `rdp_cert.go`, `rdp_credssp.go` | `port` (default `3389`); the [persona](#server-personas-smb-and-rdp) keys | Reports each X.224 Connection Request, with the user name of its `mstshash` cookie, and captures the NTLM exchange of a client that uses CredSSP (NLA). No session is emulated after authentication. See [The `rdp` sensor](#the-rdp-sensor). |
-| `planted_credential` | `agent/internal/sensors/planted.go` | `path` (**required**), `label` (default: `path`), `content` (default: a canned bait file), `interval_seconds` (default `5`) | Writes a bait file (creating parent directories as needed) if it doesn't already exist, then polls its access/modification signature. Any access — read or write — reports a high-severity trigger; a deletion reports once and the sensor stops (re-plant to resume). Subject to limitation 1 above. |
+| `planted_credential` | `agent/internal/sensors/planted.go` | `path` (**required**), `label` (default: `path`), `content` (default: a canned bait file), `interval_seconds` (default `5`), `breadcrumb_id` (set by the console for a [breadcrumb](#breadcrumbs)'s file, never typed) | Plants the bait file through the [host writer](#files-the-agent-writes): created `0600` only where nothing is (a missing parent directory only inside a home), or used as it is when a file already there holds exactly `content`. Any other file at the path is refused (`exists_not_ours`) and left as it is; the refusal is the sensor's error and nothing is watched. Then polls the file's signature (its access, modification and change times and its size; the change time is the one only the system sets): a read, where the access time alone moved, reports `bait_file_touched` (`access: bait_file_read`), high. A moved change time with the modification time and size as planted, and the bytes checked to be as planted, is a change of the metadata only (mode, owner, access list, attributes; management, backup and antivirus tools usually cause it): it reports `bait_file_metadata_changed`, medium, which the console shows by that name, and the sensor keeps watching. Different bytes, or a moved modification time, are a modification (a rewrite of the same size with its times put back included), checked through the writer. A file that is no longer the one planted (other bytes, a second link, a link or another kind of file in its place) is reported once as `bait_file_touched` with `access: bait_file_modified` and the writer's refusal (`changed_since_written`, `not_regular`, `exists_not_ours`) in `refusal`; the file is never written over, and the sensor shows failed until the file is as planted again. A deletion reports `bait_file_deleted` once, the sensor stops and shows failed (`<path> was deleted; the sensor stopped: save the sensors to plant it again`), and a breadcrumb's file is then shown `refused`; the agent does not plant it again by itself. Saving the sensors, or any sensor change (which restarts them all), plants it again and logs `<path> had been deleted; planted again`. A file deleted while the agent was stopped is planted again at its start the same way, with that log line and no incident; one changed while it was stopped makes the sensor fail with the writer's refusal, and no incident. Subject to limitation 1 above. |
 | `file_watch` | `agent/internal/sensors/filewatch.go` | `path` (**required**), `label` (default: `path`), `interval_seconds` (default `5`), `watch_atime` (bool, default `true`) | Watches an *existing* file you did not create (`/etc/shadow`, a browser cookie store, a KeePass database) for any change to its modification time, and — unless `watch_atime` is set to `false` — its access time. Same read-detection caveat as `planted_credential`. |
 
 The console checks `banner`, `share` and `files` when a sensor set is
@@ -468,7 +475,11 @@ sensor reads the client's next PDU and closes; nothing is captured. With
 CredSSP the sensor runs the NTLM exchange in the client's own wrapping,
 SPNEGO or bare, and asks a client that leads with another mechanism for
 NTLM. It reports the response as `credssp_credentials` with a hashcat line
-(to the credential vault), answers a logon failure to a client of CredSSP
+(to the credential vault) once it has sent its own challenge on that
+connection; an AUTHENTICATE that answers no challenge of the sensor's is
+reported with its names and no hashcat line, as the SMB sensor does. User
+and domain names outside the Basic Multilingual Plane are kept as sent,
+so a breadcrumb's right password still verifies. It answers a logon failure to a client of CredSSP
 version 3 or later, and closes. The exchange has at most three rounds and
 15 seconds.
 
@@ -647,6 +658,7 @@ do not survive a save:
 | `smb-<port>.seed` | 32 random bytes the `smb` sensor derives its server GUID, volume and file ids from |
 | `decoy-epoch` | The time this agent first set up the directory: default file dates and the shell persona's dates count back from it |
 | `decoy-seed` | 32 random bytes the default file dates are derived from |
+| `host-writes.json` | The host writer's record of the files the console made the agent write ([Files the agent writes](#files-the-agent-writes)) |
 
 The keys and seeds are not encrypted, and nothing in this directory is
 sent to the console. A sensor reads its files when it starts. Changing a
@@ -657,6 +669,163 @@ certificate sees a changed key, and every value derived from a seed or the
 epoch changes, which an intruder who came before can notice. When the
 directory cannot be used, the sensors run on values held in memory, which
 change at every start of the agent.
+
+## Files the agent writes
+
+The console can make the agent write three things: the file of a token
+deployment, the file of a `planted_credential` sensor, and a
+[breadcrumb](#breadcrumbs)'s file. Each goes through the host writer
+(`agent/internal/hostwrite`), which creates a file only where nothing is,
+records it, writes again only over its own unchanged file, and removes
+only its own unchanged file. None of them is made executable, and nothing
+the console sends is run. What the writer guarantees, and what it does
+not, is in
+[`docs/SECURITY-OVERVIEW.md`](SECURITY-OVERVIEW.md#what-the-console-can-make-an-agent-write).
+
+**An agent with no host-write record.** Every heartbeat of this release
+carries `host_writes`. Until the console has one from an agent, it writes
+nothing new on it: a deployment, adding, changing or enabling a
+`planted_credential` sensor, and planting a breadcrumb are refused with
+`409 agent_too_old`. That is an agent of an earlier release, which has no
+host writer, and also an agent just enrolled or re-enrolled that has not
+sent a heartbeat yet (a re-enrollment forgets the previous record): enroll
+the agent, wait for its first heartbeat (the drawer then drops the notice
+"This agent has not reported a host-write record: …"), then deploy or
+plant. At a heartbeat that carries no record, the agent is of an earlier
+release: a deployment queued for it before the console was upgraded fails
+then, unsent, and a breadcrumb not yet on the host (`pending` or
+`refused`) is refused with `agent_too_old`; a `planted` one stays
+planted. A planted file such an agent already had keeps running as that
+release runs it until you upgrade the agent; its first heartbeat after the
+upgrade lifts the refusals and delivers the breadcrumbs again.
+
+**Mode and owner.** A file is created `0600`. When the agent runs as root
+(the shipped systemd unit), the file is given the owner and group of the
+directory it is in, so a file in a user's home belongs to that user. On
+Windows the file's owner is the agent's account, and the file inherits
+the folder's permissions.
+
+**Directories.** A missing parent directory is made (`0700`, and given
+the home's owner when the agent runs as root) only inside a home
+directory: `/root`, `/home/<name>` and `/var/home/<name>` on Linux;
+`/Users/<name>` (not `/Users/Shared`) and `/var/root` on macOS;
+`<drive>:\Users\<name>` (not `Public`, `Default`, `Default User` or
+`All Users`) on Windows; and the agent's own home directory. Anywhere
+else the directory must already exist; otherwise the write is refused
+(`parent_outside_home`).
+
+**Paths.** The console and the agent refuse a path under the deny lists
+(system directories, the agent's own, and the start-up files of shells,
+desktop sessions, cron, systemd, launchd, SSH and Windows logon; the full
+table is in
+[`docs/SECURITY-OVERVIEW.md`](SECURITY-OVERVIEW.md#what-the-console-can-make-an-agent-write)).
+The agent checks again after resolving the parent directory's links, so a
+link that leads into a denied directory is refused too.
+
+**The manifest.** The writer records every file it writes in
+`<state dir>/keys/host-writes.json` (`0600`, kept like the other files of
+the [key store](#keys-in-the-state-directory)) before it creates the
+file: its path, the SHA-256 of its bytes, when, why (`deployment:<id>`,
+`sensor:planted_credential` or `breadcrumb:<id>`), and whether the agent
+created it (`created`) or found it (`present`). It holds at most 256
+entries, in at most 1.5 MiB; a write that would take it over either is
+refused (`manifest_full`). The entry of a file that is gone is dropped at
+the agent's start, and when the manifest is full.
+
+**Entries set aside.** When a recorded file's path is now refused as
+`denied` (the deny lists grew in an upgrade, or the agent's `PATH` or own
+directories differ from an earlier run), its entry is set aside: kept and
+counted toward the 256, logged at each start with its path, and never
+read, changed or removed. The heartbeat's `ok` state then carries the note
+`<n> recorded file(s) in places now refused are set aside: …`. A sensor or
+breadcrumb on such a file fails `denied` (`… is now a refused location
+(…); the file this agent wrote there is left where it is and is no longer
+read, changed or removed`). The agent never drops such an entry, since
+the file may still be there and the entry is its only trace: its slot
+stays taken until the file and its entry are dealt with by hand on the
+host. Each heartbeat reports the writer's state,
+shown on the Agents page:
+
+| State | Meaning |
+|---|---|
+| `ok` | Writes and removals are made as described here |
+| `full` | 256 files are recorded: every new file is refused (`manifest_full`) until one is retired or deleted on the host |
+| `unreadable` | The manifest cannot be read (a damaged or truncated file): every write and removal is refused (`manifest_unreadable`), and the error says why |
+| `unavailable` | The agent has no usable state directory: every write and removal is refused |
+
+To resolve `unreadable`: stop the agent, move `host-writes.json` aside
+(keep it, it lists the files the agent wrote), and start the agent. It
+starts with an empty manifest, and every file it recorded before is then
+unknown to it: one whose bytes are still what the console asks for is
+used as `present`, any other is refused as not its own
+(`exists_not_ours`), and a retirement leaves it on the host.
+
+**A file that is already there.** A file the agent did not write is never
+written over:
+
+- When its bytes are exactly what was asked for (a file an earlier release
+  wrote, or the same deployment again), it is used and recorded as
+  `present`: a planted file is watched, and a deployment is `done` with
+  the note `already_present: the file was there with these bytes; it was
+  not written`. The agent never overwrites or removes a `present` file. To
+  change its content (another `content`, a breadcrumb over it, a
+  different deployment), delete it on the host once: the agent then
+  creates and records its own.
+- When its bytes are anything else, the write is refused
+  (`exists_not_ours`) and the file is left as it is. Delete it on the host,
+  or choose another path.
+
+**Refusals.** A refused write or removal reports
+`path refused (<reason>): <detail>` as the deployment's error, the
+sensor's error, or the breadcrumb's state error:
+
+| Reason | Meaning | What to do |
+|---|---|---|
+| `exists_not_ours` | A file the agent did not create is at the path, with other bytes; or a `present` file was to be replaced or removed | Delete the file on the host, or choose another path |
+| `changed_since_written` | A file the agent wrote has changed since | Nothing is written over it. Delete it on the host to have it written again |
+| `not_regular` | A file the agent wrote is no longer a regular file with one link | It is left as it is; look at it on the host |
+| `in_use` | Another program has the file open or locked, or access to it is denied | It is left as it is; ask again once it is free |
+| `parent_outside_home` | A missing directory is outside every home | Make the directory on the host, or choose a path in a home |
+| `denied` | The path is under a deny list, resolves into one on the host, passes through a link or junction the agent does not follow, is in the agent's own or the system's directories, or is a file directly in a directory on the agent's `PATH` (not deeper; checked on the host only: the console cannot know it); or the file is a recorded one set aside | Choose another path |
+| `manifest_full` | 256 files are recorded, or the manifest would exceed 1.5 MiB | Retire breadcrumbs, or delete files on the host |
+| `manifest_unreadable` | The manifest cannot be read | See above |
+| `unavailable` | The agent has no usable state directory | Fix the state directory and restart the agent |
+| `empty`, `too_long`, `unc`, `bad_character`, `not_absolute`, `bad_segment`, `stream`, `trailing_dot_or_space`, `device_name`, `short_name` | The path itself is refused by the rule; the console refuses these before the agent sees them (`400 path_refused`) | Correct the path |
+
+**Deployments.** A deployment writes the token's file into the directory
+you give, which the console's form leaves empty and checks against the
+rule as you type. It is created only where nothing is: a deployment over
+an existing file with other bytes fails with `exists_not_ours` and the
+file is left as it is. A deployment queued before an agent's rules
+applied is checked again when it is delivered, and fails with
+`refused by the host path rules: <reason>` when the rule refuses it.
+
+**Removals.** Retiring a breadcrumb sends the agent a removal
+(`removals` in the heartbeat answer, at most 64 at once). The agent
+removes the file only when it created it, it is unchanged, and no enabled
+`planted_credential` or `file_watch` sensor uses it, and reports the
+outcome on its next heartbeat: `removed`, `missing` (the file is gone),
+`changed` (left as it is), `not_ours` (a file it did not create, or a
+`present` one: left in place) or `refused` (a sensor still uses it, the
+writer could not decide, or the path is refused; the error says why). The
+path rule runs first: a path refused for its form (relative, `.` or `..`,
+a bad character, on Windows a network share or a device path) is answered
+`refused` and never looked up on the host, and a path under a denied place
+is refused `denied` before anything is looked at.
+
+### Breadcrumbs
+
+A breadcrumb arrives as a `planted_credential` sensor beside the ones you
+configure, with its `content` rendered by the console, its `breadcrumb_id`,
+and its own reference token, and is planted and watched like any other.
+Breadcrumbs count toward the 64 sensors an agent runs. Planting one needs
+an agent that has reported its host writes as `ok`: one with no record
+yet (an earlier release, or not heard from since it was enrolled) is
+refused (`agent_too_old`), and one whose writer is not `ok` too
+(`host_writes_unavailable`). Its file is never written over; a change to
+it is reported and leaves the breadcrumb `refused` with the reason.
+Retiring it removes the file only if it is unchanged; see
+[`docs/USER-GUIDE.md`](USER-GUIDE.md#breadcrumbs) for the console side.
 
 ## Events the honeypots report
 
@@ -697,7 +866,11 @@ files or environment variables on the host. `PUT
 database; every subsequent `POST /api/v1/agent/heartbeat` response
 includes the current sensor list (kind, enabled, config) alongside the
 poll interval and any pending one-shot token deployments
-(`apps/api/src/routes/agents.ts`).
+(`apps/api/src/routes/agents.ts`), and the removals of retired
+breadcrumbs (`removals`). The heartbeat itself carries the host writer's
+state (`host_writes`) and what became of earlier removals
+(`removal_results`, at most 64); see
+[Files the agent writes](#files-the-agent-writes).
 
 The console admits 300 heartbeats a minute per source address. Agents
 behind one address (a NAT, or a proxy the API does not trust through
@@ -806,6 +979,18 @@ but whose answer was lost. Files are written to a temp file, synced and
 renamed, so a crash leaves either the whole file or a `*.tmp` that the
 next start removes. When the spool is read back, only regular files
 matching that exact name pattern are touched; symlinks are not followed.
+
+**Captured credentials are in the spool in clear.** Every trigger is
+written to the spool before it is sent, and a honeypot's report carries
+what it captured: an attempted password (`password`) or an NTLM response
+line (`hashcat`, the fields of `agent/internal/sensors/captured.go`). The
+console takes them out of the event only when it records the incident.
+A spool file is deleted once sent, but deleting it does not overwrite it:
+its bytes can remain in the file system's free blocks, where someone with
+root on the host can recover them, a breadcrumb's password used against
+this honeypot included. Treat a honeypot host's disk as holding captured
+credentials, and use full-disk encryption on it. Sealing the spool's
+entries is planned; there is no date.
 
 **Sending.** Oldest first, one at a time. A `Done` answer (2xx, or a
 definitive 4xx such as 400, 404, 413, 422) deletes the file. A `422` means
@@ -1006,6 +1191,32 @@ See limitation 2 above for the mechanism and the deliberate reasoning
 behind it, and [Trigger spool](#trigger-spool) for what happens to
 undelivered triggers. In short: retiring stops sensors and idles the process; it is
 never a substitute for `--uninstall` run on the host itself.
+
+Retiring an agent removes none of the files it wrote. Its breadcrumbs
+become `orphaned`: their files stay on the host, no agent can remove them,
+and the console says how many, in the confirmation before and, after
+the agent is retired, in its message (`agent retired; <n> breadcrumb
+file(s) left on its host: see Breadcrumbs`); the Breadcrumbs page ("files left on hosts") and
+`GET /api/v1/breadcrumbs?state=orphaned,abandoned` list their paths.
+Retire the breadcrumbs first and wait until they show `retired` (the
+agent removes each file at its next heartbeat; one still `retiring` when
+the agent is deleted becomes `orphaned`), or delete the files on the
+host; `host-writes.json` in the state directory lists every file the
+agent wrote.
+
+**Uninstalling leaves the state directory and the planted files.**
+`--uninstall` removes the systemd unit, the launchd agent or the Windows
+service, and no code of the agent removes its state directory:
+`/root/.f0-deception/` for the shipped systemd unit (`~/.f0-deception/`
+of the account running it on Linux and macOS), `%PROGRAMDATA%\f0-deception\`
+on Windows. It keeps the agent's key and enrollment (`agent.yaml`), the
+key store (`keys/`, with `host-writes.json` and the honeypots' host keys),
+and any spool file not yet sent, which can hold a captured password in
+clear ([Trigger spool](#trigger-spool)). They stay on the host until you
+delete the directory by hand after uninstalling. Neither does
+uninstalling remove a file the agent planted or deployed: retire the
+agent's breadcrumbs, wait until they show `retired`, then retire and
+uninstall the agent.
 
 **The old Windows state file.** Agents enrolled before the state directory
 moved to `%PROGRAMDATA%\f0-deception` kept their identity in the enrolling

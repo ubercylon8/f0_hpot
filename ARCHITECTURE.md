@@ -132,7 +132,10 @@ the absence of any forwarded request at all.
 ### The agent branch
 
 An event posted with an agent's own key is an agent-reported detection and
-bypasses the type rules, keeping the severity the sensor assigned. This is not
+bypasses the type rules, keeping the severity the sensor assigned, up to
+`high`: a reported `critical` is recorded as `high`, because only the API
+raises an incident to `critical` and a key taken from one host must not
+give an event it made up the top level. This is not
 a shortcut: an SSH honeypot capturing a credential attempt or an SMB sensor
 capturing an NTLM exchange has no artifact URL for a token type's rules to
 match against. The sensor observed the interaction directly and is the only
@@ -171,6 +174,21 @@ nothing changes for it, and one rule is easier to trust than two. The split
 reads only an object `detail`, so a report whose `detail` is anything else
 (an array, a string, `null`) is refused with `400` before anything is
 stored.
+
+**Then, for an agent's event only, attribution.** With the captured values
+still in memory and before the incident's transaction, ingest asks which
+breadcrumb they came from (`apps/api/src/breadcrumbs/attribute.ts`): a
+clear-text password by its HMAC (one indexed lookup), an NTLM response by
+checking it against the passwords of at most 16 breadcrumbs with the user
+name the client sent, and otherwise that user name on the incident's own
+token. A password proof makes the incident `critical`, and its first use on
+a token in an hour alerts whatever the throttle holds; a user name alone is
+a `likely` link and leaves the severity. The link is stored with the
+incident (`incidents.breadcrumb`) and goes into the alert payload; the
+values themselves go on to the vault as before. A console key or the
+gateway gets no attribution: otherwise anyone able to post an event could
+test guesses against the breadcrumbs' passwords and read the answer in the
+incident.
 
 ### After the match
 
@@ -444,11 +462,25 @@ enrolled into.
 
 **Active.** Each heartbeat reports the running version and each sensor's state
 (`running` or `failed`, with its error, and its panic count), and receives the
-poll interval, the sensor set, and any pending deployments. The agent restarts its
+poll interval, the sensor set (a breadcrumb arrives as one more
+`planted_credential` sensor), and any pending deployments and removals. The agent restarts its
 sensors only when the delivered set actually differs — and the comparison
 includes each sensor's *config*, not just its kind and enabled flag, because a
 port or path edit changes neither of those and would otherwise leave the host
 running yesterday's configuration while the console displayed today's.
+
+Every file the answer makes the agent write goes through one writer,
+`agent/internal/hostwrite`: created only where nothing is, recorded first in
+`<state dir>/keys/host-writes.json`, and removed (a retired breadcrumb's
+`removals`) only while it still matches its record. The heartbeat reports
+the writer's state (`host_writes`) and the removals' outcomes
+(`removal_results`). Create-only is the rule because the console is the
+remote side: a console that could overwrite or delete any file the agent's
+account can reach could replace a start-up file, and so run code on every
+host it manages. The paths are checked twice against one deny
+list, at the API when they are saved and at the agent after it resolves
+links, because only the API can refuse a path before anything is queued
+and only the agent can see where a path leads on the host.
 
 **Updating.** When `F0_UPDATE_MANIFEST_URL` is set, the agent fetches a release
 manifest, verifies an Ed25519 signature against a public key compiled into the
@@ -536,7 +568,9 @@ still reports against a managed token id, so honeypot detections stay attached
 to a revocable, alertable entity instead of becoming a second, parallel class
 of incident. The path is taken for an agent principal alone, and only for a
 token bound to that agent: if the event's content chose the path, any sender
-could choose its own severity.
+could choose its own severity. That severity stands from `low` to `high`; a
+reported `critical` is recorded as `high`, since only the API's own proof
+of a breadcrumb's password raises an incident to `critical`.
 
 **5. Sensor config is fleet-managed through `agent_sensors` and delivered by
 heartbeat.** Endpoint-local configuration would have to be reapplied host by
@@ -604,7 +638,8 @@ the reason, so that it is changed on purpose or not at all.
     Retrying a report that will never be accepted would block the spool.
 11. **Re-enrolling a hostname needs a one-hour window an operator opens.**
     Otherwise anyone holding an enrollment token could take over a host's
-    identity.
+    identity. For an agent delivered breadcrumbs, opening it also needs
+    `credentials:reveal`: the new key receives their files.
 12. **Existing webhooks stay on the legacy header until switched.**
     Switching silently would break every receiver that checks it.
 13. **Website clone blocks private addresses by default.** A clone is a
@@ -655,6 +690,20 @@ the reason, so that it is changed on purpose or not at all.
 31. **A backfilled credential is dated by when its incident was
     received**, so retention counts from the capture, not from the
     upgrade.
+32. **Host writes are create-only and recorded.** The agent never writes
+    over or removes a file it did not create; a file already holding the
+    requested bytes is used as it is. Otherwise a console key could
+    replace any file the agent's account can write.
+33. **A breadcrumb's password is generated by the API and never typed.**
+    Attribution rests on it being unique and unguessable; a password an
+    operator chose could be one an intruder already holds.
+34. **Attribution runs for agent reports only, and by proof.** A console
+    key that could post events would otherwise have an oracle for
+    breadcrumb passwords; a user name the client sends only chooses
+    candidates.
+35. **Re-enrolling an agent that is delivered breadcrumbs needs
+    `credentials:reveal`.** The key a re-enrollment issues receives the
+    breadcrumbs' files, which hold their passwords.
 
 ## Where to look
 
@@ -675,5 +724,7 @@ the reason, so that it is changed on purpose or not at all.
 | What is audited? | `apps/api/src/audit.ts` |
 | Which secrets are encrypted, and how? | `apps/api/src/sealing.ts`, `sealed-columns.ts` |
 | Where do captured credentials go? | `apps/api/src/vault.ts`, `retention.ts` |
+| Which breadcrumb did a credential come from? | `apps/api/src/breadcrumbs/attribute.ts`, `store.ts` |
+| What may the console make an agent write, and where? | `agent/internal/hostwrite/`, `packages/shared/src/host-path.ts` |
 | When is the operator told an agent went quiet? | `apps/api/src/alerts/agent-monitor.ts` |
 | What shapes cross app boundaries? | `packages/shared/src/` |

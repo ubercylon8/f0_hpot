@@ -12,6 +12,7 @@ import { DashboardPage } from "@/pages/dashboard";
 import { TokensPage } from "@/pages/tokens";
 import { IncidentsPage } from "@/pages/incidents";
 import { AgentsPage } from "@/pages/agents";
+import { BreadcrumbsPage } from "@/pages/breadcrumbs";
 import { ChannelsPage } from "@/pages/channels";
 import { SettingsPage } from "@/pages/settings";
 import { NewKeyRevealProvider } from "@/components/NewKeyReveal";
@@ -121,6 +122,7 @@ function Console({
               <Route path="tokens" element={<TokensPage />} />
               <Route path="incidents" element={<IncidentsPage />} />
               <Route path="agents" element={<AgentsPage />} />
+              <Route path="breadcrumbs" element={<BreadcrumbsPage />} />
               <Route path="channels" element={<ChannelsPage />} />
               <Route path="audit" element={<AuditPage />} />
               <Route path="settings" element={<SettingsPage />} />

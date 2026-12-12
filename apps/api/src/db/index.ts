@@ -396,6 +396,89 @@ export function migrate(db: Db): void {
   addColumnIfMissing(client, "agent_sensors", "state_error", "state_error TEXT");
   addColumnIfMissing(client, "agent_sensors", "state_at", "state_at TEXT");
   addColumnIfMissing(client, "agent_sensors", "panics", "panics INTEGER NOT NULL DEFAULT 0");
+  // The agent's host writer as its last heartbeat reported it; null until
+  // one does (and for a release before host-write records).
+  addColumnIfMissing(client, "agents", "host_writes", "host_writes TEXT");
+  // The note of a done deployment (`already_present: …`); null otherwise.
+  addColumnIfMissing(client, "agent_deployments", "note", "note TEXT");
+  // Breadcrumbs (defined, read and written only in breadcrumbs/store.ts).
+  // No foreign key: a removed agent or token leaves its breadcrumbs, which
+  // still attribute. The password is sealed
+  // (SEALED_COLUMNS); the unique index on its HMAC keeps two rows under one
+  // key from sharing a password and is what ingest looks up; the unique
+  // index on (target_token_id, username_folded) keeps one user name per
+  // target. User names are 3 to 32 of a-z 0-9 . _ - (so no case or
+  // non-ASCII variant of one can exist), and the fold equals the name.
+  client.exec(`
+    CREATE TABLE IF NOT EXISTS breadcrumbs (
+      id TEXT PRIMARY KEY,
+      agent_id TEXT NOT NULL,
+      hostname TEXT NOT NULL,
+      platform TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      path TEXT NOT NULL,
+      token_id TEXT NOT NULL,
+      target_agent_id TEXT NOT NULL,
+      target_token_id TEXT NOT NULL,
+      target_kind TEXT NOT NULL,
+      target_host TEXT NOT NULL,
+      target_port INTEGER NOT NULL,
+      target_share TEXT,
+      username TEXT NOT NULL,
+      username_folded TEXT NOT NULL,
+      domain TEXT,
+      password TEXT NOT NULL,
+      password_hmac TEXT NOT NULL,
+      hmac_key_id TEXT NOT NULL,
+      password_unusable TEXT,
+      seed TEXT NOT NULL,
+      state TEXT NOT NULL DEFAULT 'pending',
+      state_error TEXT,
+      state_at TEXT,
+      created_at TEXT NOT NULL,
+      retired_at TEXT,
+      CONSTRAINT breadcrumbs_username
+        CHECK (length(username) BETWEEN 3 AND 32 AND username NOT GLOB '*[^a-z0-9._-]*' AND username_folded = username),
+      CONSTRAINT breadcrumbs_password_hmac_hex
+        CHECK (length(password_hmac) = 64 AND password_hmac NOT GLOB '*[^0-9a-f]*')
+    );
+    DROP INDEX IF EXISTS breadcrumbs_target_username_idx;
+    CREATE UNIQUE INDEX IF NOT EXISTS breadcrumbs_target_username_live_idx ON breadcrumbs (target_token_id, username_folded) WHERE state NOT IN ('retired', 'orphaned', 'abandoned');
+    CREATE UNIQUE INDEX IF NOT EXISTS breadcrumbs_password_hmac_idx ON breadcrumbs (password_hmac);
+    CREATE INDEX IF NOT EXISTS breadcrumbs_agent_idx ON breadcrumbs (agent_id);
+    CREATE INDEX IF NOT EXISTS breadcrumbs_username_idx ON breadcrumbs (username_folded);
+  `);
+  // One user name per target among breadcrumbs that are not final
+  // (retired, orphaned, abandoned: their user names are free again). The
+  // index of earlier builds held every row; it is dropped above.
+  // A table made by an earlier build of this branch lacks it (and has the
+  // older user-name check; insertBreadcrumb applies the current rule).
+  addColumnIfMissing(client, "breadcrumbs", "password_unusable", "password_unusable TEXT");
+  // The file rendered at plant time, sealed (SEALED_COLUMNS), and the
+  // version of the templates it was rendered with: delivery sends these
+  // bytes and never renders again. Null in a row stored before (never
+  // delivered). The id of the removal a retire sent (breadcrumbs/store.ts).
+  addColumnIfMissing(client, "breadcrumbs", "content", "content TEXT");
+  addColumnIfMissing(client, "breadcrumbs", "template_version", "template_version INTEGER");
+  addColumnIfMissing(client, "breadcrumbs", "removal_id", "removal_id TEXT");
+  // The breadcrumb an agent-reported credential came from, copied at ingest
+  // (JSON; null: none), and its id, indexed for the throttle's question
+  // "was this breadcrumb's password already alerted on this token in the
+  // last hour?" (breadcrumbAlertedQuery). No foreign key: the link outlives
+  // the breadcrumb.
+  addColumnIfMissing(client, "incidents", "breadcrumb", "breadcrumb TEXT");
+  addColumnIfMissing(client, "incidents", "breadcrumb_id", "breadcrumb_id TEXT");
+  // The last suppressed hit's time, for the digest (alerts/throttle.ts);
+  // a row from before it falls back to last_hit_at.
+  addColumnIfMissing(client, "alert_throttle", "last_suppressed_at", "last_suppressed_at TEXT");
+  // The index has every term of that question but the match, so it reaches
+  // only the alerted rows of the hour, not every hit a spray linked. It
+  // replaces the first one, on breadcrumb_id alone, which nothing else read.
+  client.exec(`
+    DROP INDEX IF EXISTS incidents_breadcrumb_idx;
+    CREATE INDEX IF NOT EXISTS incidents_breadcrumb_alerted_idx
+      ON incidents (breadcrumb_id, token_id, throttled, received_at) WHERE breadcrumb_id IS NOT NULL;
+  `);
 }
 
 /**

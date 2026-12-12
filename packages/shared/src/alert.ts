@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import { z } from "zod";
-import { incidentSeveritySchema } from "./incident.js";
+import { incidentBreadcrumbSchema, incidentSeveritySchema } from "./incident.js";
 import { tokenTypeSchema } from "./token.js";
 
 export const eventIdSchema = z.string().regex(/^[a-z0-9]{16,64}$/);
@@ -93,6 +93,12 @@ export const alertPayloadSchema = z.object({
    * alerts stored before it existed.
    */
   agent: z.object({ id: z.string(), hostname: z.string() }).optional(),
+  /**
+   * An incident alert's breadcrumb (incidentBreadcrumbSchema): where the
+   * credential the honeypot captured was planted, and by which proof.
+   * Absent when there is none, and in alerts stored before it existed.
+   */
+  breadcrumb: incidentBreadcrumbSchema.nullable().optional(),
 });
 export type AlertPayload = z.infer<typeof alertPayloadSchema>;
 

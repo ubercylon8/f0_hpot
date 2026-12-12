@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import type Database from "better-sqlite3";
-import type { AlertChannelFilter, AlertKind, IncidentSeverity } from "@f0/deception-shared";
+import { SEVERITY_RANK, type AlertChannelFilter, type AlertKind, type IncidentSeverity } from "@f0/deception-shared";
 import { eq } from "drizzle-orm";
 import { alertChannels } from "../db/schema.js";
 import type { DbOrTx } from "./outbox.js";
@@ -16,13 +16,14 @@ export interface RoutedAlert {
   tokenId?: string;
 }
 
-const SEVERITY_RANK: Record<IncidentSeverity, number> = { low: 0, medium: 1, high: 2 };
-
 /**
  * Whether a channel's filter lets the alert through. A system alert is only
  * ever turned off by `system: false`. For incidents and digests
  * `minSeverity`, `tokenTypes` and `tokenIds` combine with AND; an absent
- * field, or an empty list, matches everything.
+ * field, or an empty list, matches everything. `minSeverity` is a threshold
+ * compared by rank, so a filter stored before `critical` existed (its levels
+ * are a subset) admits it: every channel that receives `high` receives
+ * `critical`.
  */
 export function matchesFilter(filter: AlertChannelFilter | null, a: RoutedAlert): boolean {
   if (!filter) return true;

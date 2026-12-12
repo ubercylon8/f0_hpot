@@ -22,6 +22,18 @@ describe("matchesFilter", () => {
     expect(matchesFilter({ minSeverity: "medium" }, inc)).toBe(true);
   });
 
+  it("minSeverity is a threshold: critical passes every one, and minSeverity critical refuses high", () => {
+    const crit = { ...inc, severity: "critical" } as const;
+    for (const min of ["low", "medium", "high", "critical"] as const) {
+      expect(matchesFilter({ minSeverity: min }, crit), min).toBe(true);
+    }
+    expect(matchesFilter({ minSeverity: "critical" }, { ...inc, severity: "high" })).toBe(false);
+    expect(matchesFilter({ minSeverity: "critical" }, { ...inc, kind: "digest", severity: "high" })).toBe(false);
+    expect(matchesFilter({ minSeverity: "critical" }, { ...inc, kind: "digest", severity: "critical" })).toBe(true);
+    // A system alert is not held back by a critical threshold.
+    expect(matchesFilter({ minSeverity: "critical" }, { kind: "system", severity: "low" })).toBe(true);
+  });
+
   it("tokenTypes and tokenIds combine with AND", () => {
     const f = { tokenTypes: ["dns" as const], tokenIds: ["abc"] };
     expect(matchesFilter(f, inc)).toBe(true);
@@ -101,6 +113,34 @@ describe("channelsFor and backfillLabels", () => {
     expect(
       channelsFor(db, { kind: "system", severity: "low" }, { throttleAllowed: true }).sort(),
     ).toEqual(["hi"]);
+  });
+
+  it("a stored high-and-above filter gets critical", () => {
+    // Rows as a release before critical wrote them: the filter JSON is
+    // stored as it was saved, and nothing rewrites it on upgrade.
+    add("any");
+    add("low", { filter: { minSeverity: "low" } });
+    add("med", { filter: { minSeverity: "medium" } });
+    add("hi", { filter: { minSeverity: "high" } });
+    add("hi-dns", { filter: { minSeverity: "high", tokenTypes: ["dns"] } });
+    add("hi-web", { filter: { minSeverity: "high", tokenTypes: ["web_bug"] } });
+    add("hi-every", { filter: { minSeverity: "high" }, throttle: false });
+    const high = { ...inc, severity: "high" } as const;
+    const critical = { ...inc, severity: "critical" } as const;
+    const gotHigh = channelsFor(db, high, { throttleAllowed: true }).sort();
+    expect(gotHigh).toEqual(["any", "hi", "hi-dns", "hi-every", "low", "med"]);
+    // Every channel that receives high receives critical: none is lost.
+    expect(channelsFor(db, critical, { throttleAllowed: true }).sort()).toEqual(gotHigh);
+    // And a throttled critical digest reaches the throttled ones of them.
+    expect(channelsFor(db, { ...critical, kind: "digest" }, { throttleAllowed: true }).sort()).toEqual(
+      gotHigh.filter((c) => c !== "hi-every"),
+    );
+  });
+
+  it("a channel set to critical hears only critical", () => {
+    add("crit", { filter: { minSeverity: "critical" } });
+    expect(channelsFor(db, { ...inc, severity: "high" }, { throttleAllowed: true })).toEqual([]);
+    expect(channelsFor(db, { ...inc, severity: "critical" }, { throttleAllowed: true })).toEqual(["crit"]);
   });
 
   it("backfills labels per kind in creation order", () => {

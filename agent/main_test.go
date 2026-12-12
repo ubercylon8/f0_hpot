@@ -7,11 +7,15 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -20,6 +24,7 @@ import (
 	"time"
 
 	"github.com/f0rt1ka/f0-deception-agent/internal/api"
+	"github.com/f0rt1ka/f0-deception-agent/internal/hostwrite"
 	"github.com/f0rt1ka/f0-deception-agent/internal/sensors"
 )
 
@@ -200,7 +205,7 @@ func beats(t *testing.T, c *api.Client, f *fakeDecoyAPI, current *[]api.SensorSp
 	t.Helper()
 	var hold decoyHold
 	for i := 0; i < n; i++ {
-		_, specs, _, err := c.Heartbeat(nil, nil)
+		specs, err := sensorsOf(c.Heartbeat(api.HeartbeatReport{}))
 		if err != nil {
 			t.Fatalf("beat %d: %v", i+1, err)
 		}
@@ -479,7 +484,7 @@ func TestASteadyBeatComparesWithoutEncodingTheBytes(t *testing.T) {
 	c := api.New(srv.URL, "agt_x", "k")
 	var current []api.SensorSpec
 	beats(t, c, f, &current, 2)
-	_, specs, _, err := c.Heartbeat(nil, nil)
+	specs, err := sensorsOf(c.Heartbeat(api.HeartbeatReport{}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -510,5 +515,465 @@ func TestAgentProcsIsHalfTheHostAtLeastTwo(t *testing.T) {
 		if got, why := agentProcs(c.cpus, c.current, c.env); got != c.want || why == "" {
 			t.Errorf("%d processors, runtime %d, GOMAXPROCS=%q: %d (%s), want %d", c.cpus, c.current, c.env, got, why, c.want)
 		}
+	}
+}
+
+// sensorsOf is the sensor configuration of a heartbeat's answer.
+func sensorsOf(a api.HeartbeatAnswer, err error) ([]api.SensorSpec, error) { return a.Sensors, err }
+
+// fakeConsole answers each heartbeat with the next of answers (an error
+// fails that heartbeat) and keeps every report.
+type fakeConsole struct {
+	answers []interface{} // api.HeartbeatAnswer or error
+	reports []api.HeartbeatReport
+}
+
+func (f *fakeConsole) Heartbeat(r api.HeartbeatReport) (api.HeartbeatAnswer, error) {
+	f.reports = append(f.reports, r)
+	if len(f.answers) == 0 {
+		return api.HeartbeatAnswer{}, nil
+	}
+	next := f.answers[0]
+	f.answers = f.answers[1:]
+	if err, ok := next.(error); ok {
+		return api.HeartbeatAnswer{}, err
+	}
+	return next.(api.HeartbeatAnswer), nil
+}
+
+// hostFixture is a host writer over a temporary state directory and an
+// existing directory beside it for files. Paths are resolved, as the
+// writer records them.
+type hostFixture struct {
+	keys, dir string
+	w         *hostwrite.Writer
+}
+
+func newHostFixture(t *testing.T) *hostFixture {
+	t.Helper()
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &hostFixture{keys: filepath.Join(tmp, "state", "keys"), dir: filepath.Join(tmp, "files")}
+	for _, d := range []string{f.keys, f.dir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.w = openHostWriter(f.keys, nil)
+	return f
+}
+
+// beatN runs n heartbeats against c as the main loop does.
+func beatN(t *testing.T, h *hostWork, c heartbeater, n int, apply func(api.HeartbeatAnswer) []api.SensorSpec) {
+	t.Helper()
+	for i := 0; i < n; i++ {
+		_, _ = h.beat(c, nil, apply)
+	}
+}
+
+// A removal is done once and its result sent with the next heartbeat, and
+// again only while no heartbeat is accepted; then never again. The
+// answer's sensors are applied before the file goes, so a sensor that
+// watched it has stopped. The writer's state goes with every heartbeat.
+func TestRemovalsAreAppliedAndReportedOnce(t *testing.T) {
+	f := newHostFixture(t)
+	p := filepath.Join(f.dir, "creds.txt")
+	if out, err := f.w.Create(p, []byte("bait"), "breadcrumb:brc_1"); err != nil || out != hostwrite.Created {
+		t.Fatalf("Create = %q, %v", out, err)
+	}
+	payload := base64.StdEncoding.EncodeToString([]byte("doc"))
+	c := &fakeConsole{answers: []interface{}{
+		api.HeartbeatAnswer{
+			Removals:    []api.Removal{{ID: "brc_1", Path: p}},
+			Deployments: []api.Deployment{{ID: "dep_1", Kind: "file", TargetDir: f.dir, Filename: "plan.docx", Payload: &payload}},
+		},
+		errors.New("the console is down"),
+	}}
+	h := &hostWork{hw: f.w}
+	applied := 0
+	beatN(t, h, c, 4, func(api.HeartbeatAnswer) []api.SensorSpec {
+		applied++
+		if applied == 1 {
+			if _, err := os.Lstat(p); err != nil {
+				t.Errorf("the file was removed before the sensors were applied: %v", err)
+			}
+		}
+		return nil
+	})
+	if _, err := os.Lstat(p); !os.IsNotExist(err) {
+		t.Fatalf("the file is still there: %v", err)
+	}
+	want := []api.RemovalResult{{ID: "brc_1", Outcome: "removed"}}
+	wantDep := []api.DeploymentResult{{ID: "dep_1", OK: true}}
+	for i, r := range c.reports {
+		var wr []api.RemovalResult
+		var wd []api.DeploymentResult
+		if i == 1 || i == 2 { // sent with beat 2, which failed, and again with beat 3
+			wr, wd = want, wantDep
+		}
+		if !reflect.DeepEqual(r.Removals, wr) || !reflect.DeepEqual(r.Results, wd) {
+			t.Fatalf("beat %d carried removals %+v, results %+v; want %+v, %+v", i+1, r.Removals, r.Results, wr, wd)
+		}
+		if r.HostWrites == nil || r.HostWrites.State != "ok" {
+			t.Fatalf("beat %d: host writes %+v", i+1, r.HostWrites)
+		}
+	}
+	// One file recorded at beat 1 (creds.txt); at beat 2 the deployment's.
+	if n := c.reports[0].HostWrites.Entries; n != 1 {
+		t.Fatalf("beat 1 reported %d entries; want 1", n)
+	}
+	if n := c.reports[3].HostWrites.Entries; n != 1 || !f.w.Owns(filepath.Join(f.dir, "plan.docx")) {
+		t.Fatalf("beat 4 reported %d entries; want the deployment's alone", n)
+	}
+}
+
+// A file found present (exactly the requested bytes, not created by the
+// agent) is never removed: the result is not_ours, with the writer's
+// refusal saying it was left in place.
+func TestARemovalOfAPresentFileIsLeftInPlace(t *testing.T) {
+	f := newHostFixture(t)
+	p := filepath.Join(f.dir, "notes.txt")
+	if err := os.WriteFile(p, []byte("same"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := f.w.Create(p, []byte("same"), "breadcrumb:brc_2"); err != nil || out != hostwrite.AlreadyPresent {
+		t.Fatalf("Create = %q, %v", out, err)
+	}
+	got := removeFiles([]api.Removal{{ID: "brc_2", Path: p}}, nil, f.w)
+	if len(got) != 1 || got[0].ID != "brc_2" || got[0].Outcome != "not_ours" ||
+		!strings.Contains(got[0].Error, "exists_not_ours") || !strings.Contains(got[0].Error, "left in place") {
+		t.Fatalf("results = %+v", got)
+	}
+	if b, err := os.ReadFile(p); err != nil || string(b) != "same" {
+		t.Fatalf("the file: %q, %v", b, err)
+	}
+}
+
+// dirStamp is what a write to a directory would move: its modification
+// time and what it holds.
+func dirStamp(t *testing.T, dir string) string {
+	t.Helper()
+	fi, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := fi.ModTime().String()
+	for _, e := range ents {
+		s += " " + e.Name()
+	}
+	return s
+}
+
+// A removal asked for a second time, for a file the agent never wrote, or
+// for a path where nothing is, answers without touching the disk beyond
+// one look: where nothing is, missing (the file went already: a result
+// lost in a crash or the restart after a self-update is answered again as
+// it would have been); where a file is that the agent did not write,
+// not_ours.
+func TestARemovalAskedTwiceOrNeverWrittenTouchesNothing(t *testing.T) {
+	f := newHostFixture(t)
+	ours := filepath.Join(f.dir, "ours.txt")
+	if _, err := f.w.Create(ours, []byte("bait"), "breadcrumb:brc_3"); err != nil {
+		t.Fatal(err)
+	}
+	theirs := filepath.Join(f.dir, "theirs.txt")
+	if err := os.WriteFile(theirs, []byte("bait"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-time.Hour).Truncate(time.Second)
+	if err := os.Chtimes(theirs, old, old); err != nil {
+		t.Fatal(err)
+	}
+	first := removeFiles([]api.Removal{{ID: "brc_3", Path: ours}}, nil, f.w)
+	if len(first) != 1 || first[0].Outcome != "removed" {
+		t.Fatalf("first = %+v", first)
+	}
+	before := dirStamp(t, f.dir)
+	nowhere := filepath.Join(f.dir, "missing-dir", "x.txt")
+	got := removeFiles([]api.Removal{
+		{ID: "brc_3", Path: ours},
+		{ID: "brc_4", Path: theirs},
+		{ID: "brc_5", Path: nowhere},
+	}, nil, f.w)
+	want := []string{"missing", "not_ours", "missing"}
+	for i, r := range got {
+		if r.Outcome != want[i] || r.Error == "" {
+			t.Fatalf("result %d = %+v; want %s with a reason", i, r, want[i])
+		}
+	}
+	if after := dirStamp(t, f.dir); after != before {
+		t.Fatalf("the directory changed: %q -> %q", before, after)
+	}
+	fi, err := os.Lstat(theirs)
+	if err != nil || !fi.ModTime().Equal(old) {
+		t.Fatalf("their file: %v, %v", fi, err)
+	}
+	if f.w.Status().Entries != 0 {
+		t.Fatalf("status %+v", f.w.Status())
+	}
+}
+
+// A file the agent wrote that has changed since is left, and the result
+// says why.
+func TestARemovalOfAChangedFileSaysItWasLeft(t *testing.T) {
+	f := newHostFixture(t)
+	p := filepath.Join(f.dir, "creds.txt")
+	if _, err := f.w.Create(p, []byte("bait"), "breadcrumb:brc_7"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte("edited on the host"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := removeFiles([]api.Removal{{ID: "brc_7", Path: p}}, nil, f.w)
+	if len(got) != 1 || got[0].Outcome != "changed" || got[0].Error != p+" has changed since this agent wrote it; it is left as it is" {
+		t.Fatalf("results = %+v", got)
+	}
+	if b, err := os.ReadFile(p); err != nil || string(b) != "edited on the host" {
+		t.Fatalf("the file: %q, %v", b, err)
+	}
+}
+
+// A removal of a file an enabled sensor of the answer (or one still
+// running) plants or watches is refused, and nothing is removed: removing
+// it would have the sensor plant it again, or report its deletion as an
+// intruder's. The path is compared in its normal form and with its
+// parent's links resolved, not as written.
+func TestARemovalOfAFileASensorStillUsesIsRefused(t *testing.T) {
+	f := newHostFixture(t)
+	p := filepath.Join(f.dir, "creds.txt")
+	link := filepath.Join(filepath.Dir(f.dir), "via-link")
+	if err := os.Symlink(f.dir, link); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	spec := func(kind, path string, enabled bool) []api.SensorSpec {
+		return []api.SensorSpec{{ID: "sns_1", Kind: kind, Enabled: enabled, Config: map[string]interface{}{"path": path}}}
+	}
+	doubled := filepath.Dir(p) + string(filepath.Separator) + string(filepath.Separator) + "creds.txt"
+	for _, tc := range []struct {
+		name    string
+		sensors []api.SensorSpec
+		refused bool
+		absent  bool // the file is gone: the paths alone must match
+	}{
+		{"absent, doubled separators", spec("planted_credential", doubled, true), true, true},
+		{"absent, through a linked parent", spec("planted_credential", filepath.Join(link, "creds.txt"), true), true, true},
+		// Removing a file changes its directory's mtime, which a file_watch
+		// on the directory would report as an access.
+		{"file_watch on its directory", spec("file_watch", f.dir, true), true, false},
+		{"file_watch on its directory, through a link", spec("file_watch", link, true), true, false},
+		{"absent, file_watch on its directory", spec("file_watch", f.dir+string(filepath.Separator)+string(filepath.Separator), true), true, true},
+		{"planted_credential at its directory", spec("planted_credential", f.dir, true), false, false},
+		{"file_watch on the directory above", spec("file_watch", filepath.Dir(f.dir), true), false, false},
+		{"planted, as written", spec("planted_credential", p, true), true, false},
+		{"planted, doubled separators", spec("planted_credential", doubled, true), true, false},
+		{"planted, through a linked parent", spec("planted_credential", filepath.Join(link, "creds.txt"), true), true, false},
+		{"file_watch", spec("file_watch", p, true), true, false},
+		{"disabled", spec("planted_credential", p, false), false, false},
+		{"another path", spec("planted_credential", filepath.Join(f.dir, "other.txt"), true), false, false},
+		{"another kind", spec("ssh", p, true), false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := f.w.Create(p, []byte("bait"), "breadcrumb:brc_8"); err != nil {
+				t.Fatal(err)
+			}
+			if tc.absent {
+				if err := os.Remove(p); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got := removeFiles([]api.Removal{{ID: "brc_8", Path: p}}, tc.sensors, f.w)
+			_, err := os.Lstat(p)
+			if tc.absent {
+				if len(got) != 1 || got[0].Outcome != "refused" || !strings.Contains(got[0].Error, "a configured sensor still plants or watches it") {
+					t.Fatalf("results = %+v", got)
+				}
+				return
+			}
+			if tc.refused {
+				if len(got) != 1 || got[0].Outcome != "refused" || !strings.Contains(got[0].Error, "a configured sensor still plants or watches it") {
+					t.Fatalf("results = %+v", got)
+				}
+				if err != nil || !f.w.Owns(p) {
+					t.Fatalf("the file or its record went: %v", err)
+				}
+			} else if len(got) != 1 || got[0].Outcome != "removed" || !os.IsNotExist(err) {
+				t.Fatalf("results = %+v, file %v", got, err)
+			}
+		})
+	}
+}
+
+// With the file and its directory gone, nothing can be resolved: the path
+// rule's normal form alone still tells that two spellings are one path.
+func TestARemovalIsComparedInTheNormalFormWhenNothingIsLeft(t *testing.T) {
+	f := newHostFixture(t)
+	sub := filepath.Join(f.dir, "sub")
+	if err := os.Mkdir(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(sub, "creds.txt")
+	if _, err := f.w.Create(p, []byte("bait"), "breadcrumb:brc_10"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(sub); err != nil {
+		t.Fatal(err)
+	}
+	sep := string(filepath.Separator)
+	doubled := sub + sep + sep + "creds.txt"
+	got := removeFiles([]api.Removal{{ID: "brc_10", Path: p}}, []api.SensorSpec{{ID: "sns_1", Kind: "planted_credential", Enabled: true, Config: map[string]interface{}{"path": doubled}}}, f.w)
+	if len(got) != 1 || got[0].Outcome != "refused" {
+		t.Fatalf("results = %+v", got)
+	}
+}
+
+// beat refuses a removal against the answer's sensors and against those
+// apply says are running (a sensor held on its old configuration).
+func TestBeatChecksRemovalsAgainstTheAnswerAndTheRunningSensors(t *testing.T) {
+	f := newHostFixture(t)
+	a, b := filepath.Join(f.dir, "a.txt"), filepath.Join(f.dir, "b.txt")
+	for _, p := range []string{a, b} {
+		if _, err := f.w.Create(p, []byte("bait"), "breadcrumb:brc_9"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	planted := func(p string) api.SensorSpec {
+		return api.SensorSpec{ID: "sns_" + filepath.Base(p), Kind: "planted_credential", Enabled: true, Config: map[string]interface{}{"path": p}}
+	}
+	c := &fakeConsole{answers: []interface{}{api.HeartbeatAnswer{
+		Sensors:  []api.SensorSpec{planted(a)},
+		Removals: []api.Removal{{ID: "brc_a", Path: a}, {ID: "brc_b", Path: b}},
+	}}}
+	h := &hostWork{hw: f.w}
+	beatN(t, h, c, 1, func(api.HeartbeatAnswer) []api.SensorSpec { return []api.SensorSpec{planted(b)} })
+	if len(h.removals) != 2 || h.removals[0].Outcome != "refused" || h.removals[1].Outcome != "refused" {
+		t.Fatalf("results = %+v", h.removals)
+	}
+}
+
+// The console takes at most 100 deployment results in one heartbeat and
+// refuses the whole heartbeat over that: more are carried to the next.
+func TestAtMost100DeploymentResultsGoInOneBeat(t *testing.T) {
+	f := newHostFixture(t)
+	h := &hostWork{hw: f.w}
+	for i := 0; i < 130; i++ {
+		h.results = append(h.results, api.DeploymentResult{ID: fmt.Sprintf("dep_%d", i), OK: true})
+	}
+	for i := 0; i < 70; i++ {
+		h.removals = append(h.removals, api.RemovalResult{ID: fmt.Sprintf("brc_%d", i), Outcome: "removed"})
+	}
+	c := &fakeConsole{answers: []interface{}{errors.New("down")}}
+	beatN(t, h, c, 4, nil)
+	counts := func(r api.HeartbeatReport) [2]int { return [2]int{len(r.Results), len(r.Removals)} }
+	want := [][2]int{{100, 64}, {100, 64}, {30, 6}, {0, 0}}
+	for i, r := range c.reports {
+		if got := counts(r); got != want[i] {
+			t.Fatalf("beat %d carried %v; want %v", i+1, got, want[i])
+		}
+	}
+	if c.reports[2].Results[0].ID != "dep_100" || c.reports[2].Removals[0].ID != "brc_64" {
+		t.Fatalf("beat 3 carried %s and %s; want the ones left out before", c.reports[2].Results[0].ID, c.reports[2].Removals[0].ID)
+	}
+}
+
+// An older console sends no removals: nothing is removed.
+func TestAnAnswerWithoutRemovalsRemovesNothing(t *testing.T) {
+	f := newHostFixture(t)
+	p := filepath.Join(f.dir, "creds.txt")
+	if _, err := f.w.Create(p, []byte("bait"), "sensor:planted_credential"); err != nil {
+		t.Fatal(err)
+	}
+	c := &fakeConsole{answers: []interface{}{api.HeartbeatAnswer{Interval: 60}}}
+	h := &hostWork{hw: f.w}
+	beatN(t, h, c, 2, nil)
+	if _, err := os.Lstat(p); err != nil {
+		t.Fatalf("the file went: %v", err)
+	}
+	for i, r := range c.reports {
+		if r.Removals != nil || r.Results != nil {
+			t.Fatalf("beat %d carried %+v", i+1, r)
+		}
+	}
+}
+
+// A removal the writer refuses (here: its manifest cannot be read) is
+// reported refused with the refusal's text, and the file stays; the state
+// says unreadable.
+func TestARemovalTheWriterRefusesIsReportedRefused(t *testing.T) {
+	f := newHostFixture(t)
+	p := filepath.Join(f.dir, "creds.txt")
+	if _, err := f.w.Create(p, []byte("bait"), "breadcrumb:brc_6"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.keys, hostwrite.ManifestName), []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	broken := openHostWriter(f.keys, nil)
+	for _, w := range []*hostwrite.Writer{broken, openHostWriter("", errors.New("no such directory"))} {
+		got := removeFiles([]api.Removal{{ID: "brc_6", Path: p}}, nil, w)
+		if len(got) != 1 || got[0].Outcome != "refused" || !strings.Contains(got[0].Error, "path refused (") {
+			t.Fatalf("results = %+v", got)
+		}
+	}
+	if st := broken.Status(); st.State != "unreadable" {
+		t.Fatalf("status %+v", st)
+	}
+	if st := openHostWriter("", errors.New("no such directory")).Status(); st.State != "unavailable" ||
+		!strings.Contains(st.Error, "the state directory is unusable: no such directory") {
+		t.Fatalf("status %+v", st)
+	}
+	if _, err := os.Lstat(p); err != nil {
+		t.Fatalf("the file went: %v", err)
+	}
+}
+
+// A removal the path rule refuses for its form (relative, a . or ..
+// component, a bad character; on Windows a network share or a device
+// path) is answered with that refusal and nothing is looked up by it: on
+// Windows a lookup of \\host\share\x would make the agent connect to the
+// host. A path the rule denies is compared with the sensors' paths as
+// written only, and the writer refuses it before looking.
+func TestARemovalThePathRuleRefusesIsAnsweredWithoutTouchingIt(t *testing.T) {
+	f := newHostFixture(t)
+	var looked []string
+	record := func(p string) { looked = append(looked, p) }
+	prevEval, prevStat := hostEvalSymlinks, hostStat
+	hostEvalSymlinks = func(p string) (string, error) { record(p); return prevEval(p) }
+	hostStat = func(p string) (os.FileInfo, error) { record(p); return prevStat(p) }
+	t.Cleanup(func() { hostEvalSymlinks, hostStat = prevEval, prevStat })
+	watched := filepath.Join(f.dir, "watched.txt")
+	inUse := []api.SensorSpec{
+		{ID: "s1", Kind: "file_watch", Enabled: true, Config: map[string]interface{}{"path": watched}},
+		{ID: "s2", Kind: "planted_credential", Enabled: true, Config: map[string]interface{}{"path": filepath.Join(f.dir, "creds.txt")}},
+	}
+	for _, c := range []struct{ path, reason, mark string }{
+		{"zq7rel/x", "not_absolute", "zq7rel"},
+		{"/zq7dots/../x", "bad_segment", "zq7dots"},
+		{"/zq7bad/x\x01", "bad_character", "zq7bad"},
+		{"/etc/zq7denied/x", "denied", "zq7denied"},
+		// Cleaned, it is the watched file: still the rule's answer.
+		{f.dir + "/zq7up/../watched.txt", "bad_segment", "zq7up"},
+	} {
+		looked = nil
+		got := removeFiles([]api.Removal{{ID: "brc_9", Path: c.path}}, inUse, f.w)
+		if len(got) != 1 || got[0].Outcome != "refused" || !strings.Contains(got[0].Error, "path refused ("+c.reason+")") {
+			t.Errorf("%q: %+v; want refused (%s)", c.path, got, c.reason)
+		}
+		for _, p := range looked {
+			if strings.Contains(p, c.mark) {
+				t.Errorf("%q: looked up %q", c.path, p)
+			}
+		}
+	}
+	// An acceptable path is still compared through its links.
+	looked = nil
+	removeFiles([]api.Removal{{ID: "brc_10", Path: filepath.Join(f.dir, "other.txt")}}, inUse, f.w)
+	if !slices.ContainsFunc(looked, func(p string) bool { return strings.Contains(p, f.dir) }) {
+		t.Errorf("an acceptable path was not resolved: %q", looked)
 	}
 }

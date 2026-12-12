@@ -278,7 +278,8 @@ unconditionally, so no gateway HTTP/DNS/SMTP event can trip it — full
 stop. Its only purpose is to give an agent-run honeypot sensor (SSH, SMB,
 RDP, HTTP login, planted-credential, file-watch — see the agent's own
 sensor kinds) a managed, revocable token id to report detections against.
-Agent-reported incidents carry their own severity and bypass the type's
+Agent-reported incidents carry their own severity (`low`, `medium` or
+`high`; a reported `critical` is recorded as `high`) and bypass the type's
 `matchTrigger` entirely. Only a report made with an agent's own key is
 agent-reported, and an agent's report for a token it was not given (by one
 of its sensors or a deployment) is refused with `422`. A report made with
@@ -297,6 +298,17 @@ row.
 **Config:** `sensor` (label) and `host` (label) — cosmetic only, they
 render into the artifact's display label and are otherwise unused by
 `matchTrigger`.
+
+**Each breadcrumb gets its own.** Planting a breadcrumb
+([`docs/USER-GUIDE.md`](USER-GUIDE.md#breadcrumbs)) creates a `honeypot`
+token named `<hostname> · breadcrumb <kind>` (config
+`sensor: planted_credential`), bound to the planting agent. The agent
+reports reads and changes of the planted file (`bait_file_touched`), a
+change of its metadata alone (`bait_file_metadata_changed`, medium) and
+its deletion (`bait_file_deleted`) against it, and the newest such
+incident is the breadcrumb's "last touched". While it is paused or revoked those reports are not recorded.
+It does not carry the credential's use: that is an incident on the
+target honeypot's token, linked to the breadcrumb.
 
 > **One SSH session produces several incidents.** The SSH sensor reports
 > the login (`credential_attempt`, or `publickey_attempt` for a refused

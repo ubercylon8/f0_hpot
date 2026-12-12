@@ -8,7 +8,9 @@ import {
   incidentSeveritySchema,
   eventIdSchema,
   reportedEventSchema,
+  incidentBreadcrumbSchema,
   TOKEN_ID_MAX_LENGTH,
+  type IncidentBreadcrumb,
   type IncidentSeverity,
 } from "@f0/deception-shared";
 import { getTokenType } from "@f0/deception-tokens-core";
@@ -32,11 +34,13 @@ import { actorOf, RefusalAudit, recordAudit } from "../audit.js";
 import { resolveEventTime } from "../ingest/event-time.js";
 import { extractSourceIp, type GeoLookup } from "../geoip.js";
 import type { Sealer } from "../sealing.js";
+import { revealLimiter } from "../reveal-limit.js";
 import { CloneRefusedError, guardedGet, type CloneRefusal } from "../net-guard.js";
+import { attribute, attributionDeps } from "../breadcrumbs/attribute.js";
+import type { BreadcrumbKey } from "../breadcrumbs/keys.js";
 import {
   redactStored,
   revealSecrets,
-  REVEALS_PER_MINUTE,
   searchableEvent,
   splitCaptured,
   storeSecrets,
@@ -57,6 +61,9 @@ const IMAGE_CONTENT_TYPES = new Set([
   "image/x-icon",
 ]);
 
+/** Agents remembered as told that their `critical` was recorded as `high`. */
+const MAX_TOLD_CRITICAL = 4096;
+
 export function registerTokenRoutes(
   app: FastifyInstance,
   db: Db,
@@ -64,6 +71,7 @@ export function registerTokenRoutes(
   geo: GeoLookup,
   sealer: Sealer,
   monitor: AgentMonitor,
+  breadcrumbKey: BreadcrumbKey,
   now: () => number = Date.now,
 ): void {
   app.post("/api/v1/tokens", { config: { permission: "tokens:write", audit: "token.create" } }, async (request, reply) => {
@@ -453,6 +461,7 @@ export function registerTokenRoutes(
         geo: incidents.geo,
         notes: incidents.notes,
         agentId: incidents.agentId,
+        breadcrumb: incidents.breadcrumb,
       })
       .from(incidents)
       .innerJoin(tokens, eq(incidents.tokenId, tokens.id))
@@ -462,7 +471,9 @@ export function registerTokenRoutes(
     if (conditions.length > 0) {
       stmt = stmt.where(and(...conditions));
     }
-    return stmt.all().map((row) => ({ ...row, event: redactStored(row.event) }));
+    return stmt
+      .all()
+      .map((row) => ({ ...row, event: redactStored(row.event), breadcrumb: storedBreadcrumb(row.breadcrumb, row.id, request.log) }));
   });
 
   app.get("/api/v1/incidents/:id", { config: { permission: "read" } }, async (request, reply) => {
@@ -482,6 +493,7 @@ export function registerTokenRoutes(
         notes: incidents.notes,
         throttled: incidents.throttled,
         agentId: incidents.agentId,
+        breadcrumb: incidents.breadcrumb,
         agentHostname: agents.hostname,
         agentFound: agents.id,
       })
@@ -516,7 +528,13 @@ export function registerTokenRoutes(
       .orderBy(asc(alerts.createdAt), asc(alertDeliveries.createdAt), asc(alertDeliveries.id))
       .all()
       .map((d) => ({ ...d, channelLabel: d.channelLabel ?? d.channelKind }));
-    return { ...incident, event: redactStored(incident.event), agent, alerts: deliveries };
+    return {
+      ...incident,
+      event: redactStored(incident.event),
+      breadcrumb: storedBreadcrumb(incident.breadcrumb, incident.id, request.log),
+      agent,
+      alerts: deliveries,
+    };
   });
 
   // The one way a captured credential leaves the API (vault.ts). Limited
@@ -524,11 +542,8 @@ export function registerTokenRoutes(
   // never cached, and neither the audit row nor any log line holds a value.
   // The audit row of a reveal is written before the values are sent, and a
   // failure to write it is a 500 that sends none.
-  const revealLimit = app.createRateLimit({
-    max: REVEALS_PER_MINUTE,
-    timeWindow: "1 minute",
-    keyGenerator: (req) => `reveal:${req.principal ? `${req.principal.kind}:${req.principal.id}` : req.ip}`,
-  });
+  // Shared with the breadcrumb reveal (reveal-limit.ts): one budget for all reveals.
+  const revealLimit = revealLimiter(app);
   app.post(
     "/api/v1/incidents/:id/reveal",
     { config: { permission: "credentials:reveal", audit: "credential.reveal" } },
@@ -691,12 +706,20 @@ export function registerTokenRoutes(
       .orderBy(desc(incidents.seenAt))
       .limit(200)
       .all();
-    return rows.map((row) => ({ ...row, event: redactStored(row.event) }));
+    return rows.map(({ breadcrumbId: _id, ...row }) => ({
+      ...row,
+      event: redactStored(row.event),
+      breadcrumb: storedBreadcrumb(row.breadcrumb, row.id, request.log),
+    }));
   });
 
   // Which refused agent reports get an audit row (RefusalAudit): one a
   // minute per agent and token id, five a minute per agent, the rest counted.
   const reportRefusals = new RefusalAudit();
+  // Agents already told, in the log, that their `critical` was recorded as
+  // `high`: one line per agent per process. Bounded: past the cap it starts
+  // over, and an agent may be named again.
+  const toldCritical = new Set<string>();
   app.post(
     "/api/v1/incidents",
     {
@@ -768,7 +791,17 @@ export function registerTokenRoutes(
 
       let severity: IncidentSeverity;
       if (agentId !== null) {
-        severity = parsed.data.severity;
+        // An agent key may report low, medium or high. Only the API raises
+        // an incident to critical, so a key taken from one host cannot give
+        // an event it made up the top level. A reported critical is
+        // recorded as high rather than refused: the agent drops a report
+        // the API answers with a 4xx, and the event would be lost.
+        severity = parsed.data.severity === "critical" ? "high" : parsed.data.severity;
+        if (parsed.data.severity === "critical" && !toldCritical.has(agentId)) {
+          if (toldCritical.size >= MAX_TOLD_CRITICAL) toldCritical.clear();
+          toldCritical.add(agentId);
+          app.log.warn(`agent ${agentId} reported severity critical; recorded as high`);
+        }
       } else {
         // The gateway forwards candidate events; the token's own type rules
         // are authoritative for whether this event is really a hit.
@@ -823,6 +856,34 @@ export function registerTokenRoutes(
       const reported: Record<string, unknown> = { ...eventRecord };
       delete reported["captured"];
       const { event: storedEvent, secrets } = splitCaptured(reported);
+      // Which breadcrumb the captured credential came from (Plan call 9:
+      // agent reports only; a console key could otherwise test passwords).
+      // From the secrets in memory, before the transaction and outside it:
+      // reads only, bounded per incident (breadcrumbs/attribute.ts), and
+      // after the duplicate check, so a repeated event does no work. A
+      // password proof makes the incident critical, and the throttle sees
+      // it so; a user-name link leaves the agent's severity. A failure is
+      // logged without a value and the incident is recorded unattributed.
+      const storedDetail = storedEvent["detail"];
+      const link: IncidentBreadcrumb | null =
+        agentId === null
+          ? null
+          : attribute(
+              db,
+              sealer,
+              breadcrumbKey,
+              {
+                tokenId: token.id,
+                detail:
+                  typeof storedDetail === "object" && storedDetail !== null && !Array.isArray(storedDetail)
+                    ? (storedDetail as Record<string, unknown>)
+                    : {},
+                secrets,
+              },
+              attributionDeps,
+              { warn: (m) => request.log.warn(m) },
+            );
+      if (link?.match === "password") severity = "critical";
       // One transaction: the incident, its secrets, the throttle decision
       // and its alert commit together or not at all.
       try {
@@ -839,6 +900,7 @@ export function registerTokenRoutes(
             // Names the host whose agent reported it: an event an agent
             // made up must not pass for a gateway hit with those told.
             ...(agentId !== null ? { agent: { id: agentId, hostname: principal?.label ?? agentId } } : {}),
+            ...(link !== null ? { breadcrumb: link } : {}),
           });
           tx.insert(incidents)
             .values({
@@ -853,6 +915,8 @@ export function registerTokenRoutes(
               geo: geoInfo,
               throttled,
               agentId,
+              breadcrumb: link,
+              breadcrumbId: link?.id ?? null,
             })
             .run();
           storeSecrets(tx, sealer, incidentId, secrets, receivedAt.toISOString());
@@ -887,6 +951,35 @@ export function registerTokenRoutes(
       return reply.code(201).send({ id: incidentId });
     },
   );
+}
+
+/** Incidents whose unreadable link was logged already (storedBreadcrumb). */
+const warnedLinks = new Set<string>();
+const MAX_WARNED_LINKS = 1000;
+
+/**
+ * An incident's stored breadcrumb link as the read shapes give it: checked
+ * against the shared schema (keys it does not name are dropped), null when
+ * there is none or the stored value is not one; that is logged with the
+ * incident's id and the checks that failed, once per incident while the
+ * process runs (list reads would repeat it on every page).
+ */
+function storedBreadcrumb(value: unknown, incidentId: string, log: { warn: (msg: string) => void }): IncidentBreadcrumb | null {
+  if (value === null || value === undefined) return null;
+  const parsed = incidentBreadcrumbSchema.safeParse(value);
+  if (parsed.success) return parsed.data;
+  // Where and which check, never a value: the link holds an agent's host name.
+  const reasons = parsed.error.issues
+    .slice(0, 3)
+    .map((i) => `${i.path.length > 0 ? i.path.join(".") : "link"}: ${i.code === "custom" ? i.message : i.code}`)
+    .join("; ");
+  if (!warnedLinks.has(incidentId)) {
+    // Bounded: past the cap it starts over, and an incident may be named again.
+    if (warnedLinks.size >= MAX_WARNED_LINKS) warnedLinks.clear();
+    warnedLinks.add(incidentId);
+    log.warn(`incident ${incidentId}: its stored breadcrumb link is not one (${reasons}); answered as none`);
+  }
+  return null;
 }
 
 function isTokenAssigned(db: Db, agentId: string, tokenId: string): boolean {

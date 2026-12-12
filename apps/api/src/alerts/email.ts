@@ -2,7 +2,7 @@ import nodemailer from "nodemailer";
 import type SMTPConnection from "nodemailer/lib/smtp-connection/index.js";
 import { scrubbedReply, type SentCredentials } from "./http.js";
 import { guardedSmtpSocket } from "./smtp-socket.js";
-import { oneLine, reportedByLine, rendering, summaryLine } from "./render.js";
+import { breadcrumbLine, oneLine, reportedByLine, rendering, summaryLine } from "./render.js";
 import { SendError, type AlertPayload, type AlertSender } from "./types.js";
 
 interface EmailConfig {
@@ -130,6 +130,8 @@ export function renderText(alert: AlertPayload): string {
   ];
   const reportedBy = reportedByLine(alert);
   if (reportedBy) lines.push(reportedBy);
+  const breadcrumb = breadcrumbLine(alert);
+  if (breadcrumb) lines.push(breadcrumb);
   if (e.http) {
     lines.push(`HTTP: ${oneLine(e.http.method)} ${oneLine(e.http.host)}${oneLine(e.http.path)}`);
     if (e.http.userAgent) lines.push(`User-Agent: ${oneLine(e.http.userAgent)}`);

@@ -2,7 +2,7 @@
  * Copyright 2026 The f0_hpot Authors
  * SPDX-License-Identifier: Apache-2.0
  */
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import { buildServer } from "./server.js";
 import { alertThrottle, incidents } from "./db/schema.js";
 import { agentFixture } from "./test-helpers.js";
@@ -244,6 +244,80 @@ describe("incident ingest event shape", () => {
       const rows = db.select().from(incidents).all();
       expect(rows.map((r) => r.sourceIp)).toEqual([null]);
       expect(db.select().from(alertThrottle).all().every((r) => r.sourceIp.length <= 64)).toBe(true);
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+describe("an agent cannot report critical", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    for (const v of ENV) {
+      if (saved[v] === undefined) delete process.env[v];
+      else process.env[v] = saved[v];
+    }
+  });
+
+  const pixelEvent = (tokenId: string) => ({
+    kind: "http",
+    tokenHint: tokenId,
+    timestamp: new Date().toISOString(),
+    sourceIp: "198.51.100.7",
+    http: { method: "GET", host: `${tokenId}.t.example.com`, path: `/${tokenId}/pixel.gif` },
+  });
+
+  it("records an agent's critical as high, logged once per agent", async () => {
+    delete process.env["F0_ADMIN_TOKEN"];
+    delete process.env["F0_INTERNAL_SECRET"];
+    const { app, db } = buildServer({ dbPath: ":memory:" });
+    await app.ready();
+    const warn = vi.spyOn(app.log, "warn");
+    try {
+      const a = await agentFixture(app, { hostname: "ws01" });
+      const b = await agentFixture(app, { hostname: "srv02" });
+      const ta = await a.sensorToken();
+      const tb = await b.sensorToken();
+      const ids: string[] = [];
+      for (const [agent, tokenId] of [[a, ta], [a, ta], [b, tb]] as const) {
+        const res = await agent.report({ tokenId, severity: "critical", event: agentEvent(tokenId) });
+        expect(res.statusCode).toBe(201);
+        ids.push((res.json() as { id: string }).id);
+      }
+      const rows = db.select({ id: incidents.id, severity: incidents.severity }).from(incidents).all();
+      expect(rows.map((r) => r.severity)).toEqual(["high", "high", "high"]);
+      expect(rows.map((r) => r.id).sort()).toEqual([...ids].sort());
+      const said = warn.mock.calls.map((c) => c.map(String).join(" ")).filter((m) => m.includes("reported severity critical"));
+      expect(said).toEqual([
+        `agent ${a.agentId} reported severity critical; recorded as high`,
+        `agent ${b.agentId} reported severity critical; recorded as high`,
+      ]);
+      // An agent's own lower levels stand, as before.
+      for (const severity of ["low", "medium", "high"]) {
+        const res = await a.report({ tokenId: ta, severity, event: agentEvent(ta) });
+        const id = (res.json() as { id: string }).id;
+        expect(db.select().from(incidents).all().find((r) => r.id === id)?.severity).toBe(severity);
+      }
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("a console caller's critical is not taken: the token's rule decides", async () => {
+    delete process.env["F0_ADMIN_TOKEN"];
+    delete process.env["F0_INTERNAL_SECRET"];
+    const { app, db } = buildServer({ dbPath: ":memory:" });
+    await app.ready();
+    try {
+      const made = await app.inject({ method: "POST", url: "/api/v1/tokens", payload: { type: "web_bug", memo: "t", config: {} } });
+      const tokenId = (made.json() as { id: string }).id;
+      const res = await app.inject({
+        method: "POST",
+        url: "/api/v1/incidents",
+        payload: { tokenId, severity: "critical", event: pixelEvent(tokenId) },
+      });
+      expect(res.statusCode).toBe(201);
+      expect(db.select().from(incidents).all().map((r) => r.severity)).toEqual(["medium"]);
     } finally {
       await app.close();
     }

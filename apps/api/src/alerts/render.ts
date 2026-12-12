@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import { createHash } from "node:crypto";
+import { incidentBreadcrumbSentence } from "@f0/deception-shared";
 import { RenderError, type AlertPayload } from "./types.js";
 
 /**
@@ -84,6 +85,32 @@ export function reportingAgent(alert: AlertPayload): { id: string; hostname: str
 export function reportedByLine(alert: AlertPayload): string | null {
   const agent = reportingAgent(alert);
   return agent ? oneLine(`Reported by agent ${agent.hostname} (${agent.id})`) : null;
+}
+
+/**
+ * An incident alert's breadcrumb as channels show it: the planting host's
+ * name as a `hostLabel`. Undefined when the alert names none.
+ */
+export function alertBreadcrumb(alert: AlertPayload): NonNullable<AlertPayload["breadcrumb"]> | undefined {
+  const b = alert.breadcrumb;
+  return b ? { ...b, plantedOn: { agentId: b.plantedOn.agentId, hostname: hostLabel(b.plantedOn.hostname) } } : undefined;
+}
+
+/**
+ * What the alert knows of a breadcrumb, in one line: the shared
+ * incidentBreadcrumbSentence (the console says it in the same words), its
+ * parts joined by "; ", the planting host's name as a `hostLabel`. A
+ * password proof: "Credential from breadcrumb <kind> <id> planted on
+ * <host> (<agent id>); the password matched"; a user name: "The user name
+ * of breadcrumb <kind> <id> (planted on <host>, <agent id>) was tried; "
+ * then what the password check did. `null` when the alert names no
+ * breadcrumb. Never a password: the payload holds none.
+ */
+export function breadcrumbLine(alert: AlertPayload): string | null {
+  const b = alertBreadcrumb(alert);
+  if (!b) return null;
+  const said = incidentBreadcrumbSentence(b);
+  return oneLine([said.subject, said.outcome, ...said.notes].join("; "));
 }
 
 /**

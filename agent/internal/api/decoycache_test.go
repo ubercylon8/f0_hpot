@@ -213,13 +213,13 @@ func TestHeartbeatSendsTheHashesItHolds(t *testing.T) {
 	reply, _ := json.Marshal(map[string]interface{}{"poll_interval_seconds": 60, "sensors": smbSpec(tokenFile("a.bin", b, true))})
 	srv, body := heartbeatRecorder(t, string(reply))
 	c := New(srv.URL, "a", "k")
-	if _, _, _, err := c.Heartbeat(nil, nil); err != nil {
+	if _, err := c.Heartbeat(HeartbeatReport{}); err != nil {
 		t.Fatal(err)
 	}
 	if got := string((*body)["decoy_have"]); got != `[]` {
 		t.Fatalf("first decoy_have = %s; want []", got)
 	}
-	if _, _, _, err := c.Heartbeat(nil, nil); err != nil {
+	if _, err := c.Heartbeat(HeartbeatReport{}); err != nil {
 		t.Fatal(err)
 	}
 	if got, want := string((*body)["decoy_have"]), `["`+hexSHA(b)+`"]`; got != want {
@@ -242,7 +242,7 @@ func TestHeartbeatRefusesAnAnswerOver8MiB(t *testing.T) {
 	t.Cleanup(srv.Close)
 	c := New(srv.URL, "a", "k")
 	for i := 0; i < 2; i++ {
-		if _, _, _, err := c.Heartbeat(nil, nil); !errors.Is(err, ErrHeartbeatTooLarge) {
+		if _, err := c.Heartbeat(HeartbeatReport{}); !errors.Is(err, ErrHeartbeatTooLarge) {
 			t.Fatalf("err = %v; want ErrHeartbeatTooLarge", err)
 		}
 	}
@@ -255,11 +255,11 @@ func TestHeartbeatRefusesAnAnswerOver8MiB(t *testing.T) {
 		t.Fatalf("logged %d times; want once: %q", n, logs.String())
 	}
 	big.Store(false)
-	if _, _, _, err := c.Heartbeat(nil, nil); err != nil {
+	if _, err := c.Heartbeat(HeartbeatReport{}); err != nil {
 		t.Fatal(err)
 	}
 	big.Store(true)
-	if _, _, _, err := c.Heartbeat(nil, nil); !errors.Is(err, ErrHeartbeatTooLarge) {
+	if _, err := c.Heartbeat(HeartbeatReport{}); !errors.Is(err, ErrHeartbeatTooLarge) {
 		t.Fatalf("err = %v", err)
 	}
 	if n := strings.Count(logs.String(), "over the"); n != 2 {
@@ -316,7 +316,7 @@ func TestHeartbeatHolds128FilesOf32KiB(t *testing.T) {
 	t.Cleanup(srv.Close)
 	c := New(srv.URL, "a", "k")
 	for beat := 1; beat <= 3; beat++ {
-		_, got, _, err := c.Heartbeat(nil, nil)
+		got, err := sensorsOf(c.Heartbeat(HeartbeatReport{}))
 		if err != nil {
 			t.Fatalf("beat %d: %v", beat, err)
 		}

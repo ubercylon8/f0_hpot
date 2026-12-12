@@ -1,6 +1,6 @@
 import { sqliteTable, text, integer, index, primaryKey, uniqueIndex, unique, check } from "drizzle-orm/sqlite-core";
 import { sql } from "drizzle-orm";
-import type { AlertChannelFilter, IncidentSeverity } from "@f0/deception-shared";
+import type { AlertChannelFilter, IncidentBreadcrumb, IncidentSeverity } from "@f0/deception-shared";
 
 export const tokens = sqliteTable(
   "tokens",
@@ -46,9 +46,21 @@ export const incidents = sqliteTable(
     // The agent that reported it; null for every other sender. No foreign
     // key: revoking the agent keeps its incidents as they are.
     agentId: text("agent_id"),
+    // The breadcrumb an agent-reported credential came from (Task 10,
+    // breadcrumbs/attribute.ts): JSON of an IncidentBreadcrumb, a copy
+    // taken at ingest, parsed where it is read. Null: none. No foreign key:
+    // the link outlives the breadcrumb's retirement or orphaning.
+    breadcrumb: text("breadcrumb", { mode: "json" }).$type<IncidentBreadcrumb>(),
+    // Its id alone, indexed: the throttle asks whether this breadcrumb was
+    // already alerted on this token (alerts/pipeline.ts).
+    breadcrumbId: text("breadcrumb_id"),
   },
   (t) => [
     index("incidents_token_idx").on(t.tokenId),
+    // breadcrumbAlertedQuery (alerts/pipeline.ts), the only reader of breadcrumb_id.
+    index("incidents_breadcrumb_alerted_idx")
+      .on(t.breadcrumbId, t.tokenId, t.throttled, t.receivedAt)
+      .where(sql`${t.breadcrumbId} IS NOT NULL`),
     index("incidents_seen_idx").on(t.seenAt),
     index("incidents_source_ip_idx").on(t.sourceIp),
     uniqueIndex("incidents_event_idx")
@@ -72,6 +84,12 @@ export const agents = sqliteTable("agents", {
   // Until when (ISO time) an enrollment under this hostname may replace the
   // key (POST /agents/:id/reenroll); null: it may not.
   reenrollUntil: text("reenroll_until"),
+  // The agent's host writer as its last heartbeat reported it: JSON text of
+  // a hostWriteStatusSchema value, its error cleaned and cut. Null: it has
+  // not reported one (a release before host-write records). Plain text, not
+  // a json column: it is parsed and checked where it is read, so a damaged
+  // value reads as null rather than failing the agent listing.
+  hostWrites: text("host_writes"),
 });
 
 /**
@@ -224,8 +242,13 @@ export const alertDeliveries = sqliteTable(
  * Alert throttle state (see alerts/throttle.ts), one row per (token, source)
  * with an open window. `source_ip` is "-" for an absent source and "*" for
  * the token-level row. `window_start` and `last_hit_at` are epoch
- * milliseconds; `window_len_s` is seconds; `first_suppressed_at` is ISO-8601.
- * `sources` (token-level row only) maps address → suppressed hit count.
+ * milliseconds; `window_len_s` is seconds; `first_suppressed_at` and
+ * `last_suppressed_at` are ISO-8601. `last_hit_at` is the last hit of any
+ * kind (the quiet close runs from it); `last_incident_id` and
+ * `last_suppressed_at` are the last suppressed hit's, which the digest
+ * names: a hit let through (escalated, or a breadcrumb's first proof)
+ * changes neither. `sources` (token-level row only) maps address →
+ * suppressed hit count.
  */
 export const alertThrottle = sqliteTable(
   "alert_throttle",
@@ -239,6 +262,7 @@ export const alertThrottle = sqliteTable(
     maxSeverityAlerted: text("max_severity_alerted").$type<IncidentSeverity>().notNull(),
     maxSeveritySuppressed: text("max_severity_suppressed").$type<IncidentSeverity>(),
     firstSuppressedAt: text("first_suppressed_at"),
+    lastSuppressedAt: text("last_suppressed_at"),
     lastHitAt: integer("last_hit_at").notNull(),
     lastIncidentId: text("last_incident_id").notNull(),
     sources: text("sources", { mode: "json" }).$type<Record<string, number>>(),
@@ -325,6 +349,10 @@ export const agentDeployments = sqliteTable(
     // pending -> done | failed (agent reports on a later heartbeat).
     status: text("status").notNull().default("pending"),
     error: text("error"),
+    // What the agent noted about a done deployment (`already_present: …`:
+    // the file was there with these bytes and was not written), cleaned and
+    // cut to 200 characters. Null otherwise.
+    note: text("note"),
     createdAt: text("created_at")
       .notNull()
       .$defaultFn(() => new Date().toISOString()),

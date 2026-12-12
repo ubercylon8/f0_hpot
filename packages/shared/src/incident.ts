@@ -1,5 +1,8 @@
 import { z } from "zod";
 import { TOKEN_ID_MAX_LENGTH, tokenStatusSchema, tokenTypeSchema } from "./token.js";
+import { breadcrumbKindSchema } from "./breadcrumb.js";
+import { breadcrumbStateSchema } from "./breadcrumb-api.js";
+import { capturedEntrySchema } from "./security.js";
 
 export const triggerEventSchema = z.object({
   kind: z.enum(["http", "dns", "smtp"]),
@@ -33,6 +36,27 @@ export const triggerEventSchema = z.object({
     .optional(),
 });
 export type TriggerEvent = z.infer<typeof triggerEventSchema>;
+
+/**
+ * An event an agent reported, as the API stores and returns it: what the
+ * agent sent (agent/main.go: `kind` "agent", the token id as `tokenHint`,
+ * its own time, the client's address, empty when it has none, and the
+ * sensor's `detail`), with the captured credentials moved to the vault and
+ * listed in `captured` (name and length only, apps/api/src/vault.ts). A
+ * read shape only: ingest checks a report with `reportedEventSchema` and
+ * no more. Fields it does not name are kept.
+ */
+export const agentEventSchema = z
+  .object({
+    kind: z.literal("agent"),
+    tokenHint: z.string(),
+    timestamp: z.string(),
+    sourceIp: z.string().optional(),
+    detail: z.record(z.string(), z.unknown()).optional(),
+    captured: z.array(capturedEntrySchema).optional(),
+  })
+  .passthrough();
+export type AgentEvent = z.infer<typeof agentEventSchema>;
 
 /**
  * The longest source address an incident may carry. The longest IPv6 text
@@ -105,8 +129,148 @@ export const reportedEventSchema = z
 export const INCIDENT_ID_PATTERN = /^inc_[0-9a-z]{1,32}$/;
 export const incidentIdSchema = z.string().regex(INCIDENT_ID_PATTERN, "not a valid incident id");
 
-export const incidentSeveritySchema = z.enum(["low", "medium", "high"]);
+/**
+ * Incident severities, lowest first. `critical` is set only by the API
+ * itself (a planted credential used against a honeypot): an agent that
+ * reports it is recorded as `high`, and no token type's rule returns it.
+ */
+export const incidentSeveritySchema = z.enum(["low", "medium", "high", "critical"]);
 export type IncidentSeverity = z.infer<typeof incidentSeveritySchema>;
+
+/**
+ * The order of the severities, for every comparison (channel thresholds,
+ * throttle escalation, summaries). A record over the type: a level added to
+ * the enum and not ranked here fails to compile.
+ */
+export const SEVERITY_RANK: Record<IncidentSeverity, number> = { low: 0, medium: 1, high: 2, critical: 3 };
+
+/**
+ * The breadcrumb an agent-reported credential came from, as the API found it
+ * at ingest (apps/api/src/breadcrumbs/attribute.ts) and stored with the
+ * incident: a copy, so it stays as it was when the breadcrumb is later
+ * retired, orphaned or abandoned. Never the password, its hash or the
+ * capture.
+ *
+ * `match` and `confidence` follow from `proof`: `incidentBreadcrumbLink`
+ * derives them, and is how the API makes every link; the schema refuses a
+ * stored link where they disagree.
+ *
+ * - `match`: what matched. `password`: the captured password is the
+ *   breadcrumb's, and the incident is `critical`. `username`: only the user
+ *   name the client sent, on the breadcrumb's own target; the severity is
+ *   the agent's.
+ * - `proof`: how. `password`: a clear-text password (SSH) equal to the
+ *   breadcrumb's; `ntlm`: an NTLM response (SMB, RDP) that the breadcrumb's
+ *   password computes; `username`: none, the name alone.
+ * - `confidence`: `confirmed` for a password proof, `likely` for a name.
+ * - `ambiguous`: a user-name link where more than one breadcrumb held the
+ *   name on this target (an older one retired or abandoned, and a newer
+ *   one): the one named is the live one, else the newest. Always false for
+ *   a password proof, which identifies exactly one breadcrumb.
+ * - `state`: the breadcrumb's state when the credential was used. A
+ *   retired, orphaned or abandoned breadcrumb is still named: its
+ *   credential was copied before.
+ * - `onTarget`: whether the honeypot the credential was used on is the one
+ *   the breadcrumb names.
+ * - `passwordCheck` (a user-name link only): what the password check did
+ *   against this breadcrumb. `no_match`: a captured password or NTLM
+ *   response was compared with its password and did not match.
+ *   `nothing_captured`: the event carried neither. `not_checkable`: one was
+ *   captured but could not be compared with this breadcrumb's password (the
+ *   NTLM line did not parse; the row is marked unusable, under a retired
+ *   HMAC key, or its sealed password would not open), so it may be the
+ *   planted credential. Absent from a link stored before it was recorded:
+ *   read it as `not_checkable`, the weakest claim.
+ */
+export const incidentBreadcrumbSchema = z
+  .object({
+    id: z.string(),
+    kind: breadcrumbKindSchema,
+    /** The agent the breadcrumb was planted by, and its host name then. */
+    plantedOn: z.object({ agentId: z.string(), hostname: z.string() }),
+    match: z.enum(["password", "username"]),
+    proof: z.enum(["password", "ntlm", "username"]),
+    confidence: z.enum(["confirmed", "likely"]),
+    ambiguous: z.boolean(),
+    state: breadcrumbStateSchema,
+    onTarget: z.boolean(),
+    passwordCheck: z.enum(["no_match", "nothing_captured", "not_checkable"]).optional(),
+  })
+  .refine(
+    (b) =>
+      b.match === "password"
+        ? b.proof !== "username" && b.confidence === "confirmed" && !b.ambiguous && b.passwordCheck === undefined
+        : b.proof === "username" && b.confidence === "likely" && b.onTarget,
+    "match, proof and confidence disagree",
+  );
+export type IncidentBreadcrumb = z.infer<typeof incidentBreadcrumbSchema>;
+
+/**
+ * A link from what was found: `match` and `confidence` derived from
+ * `proof` (a password or an NTLM response: `password`, `confirmed`; the
+ * name alone: `username`, `likely`); a password proof never ambiguous and
+ * without `passwordCheck` (it matched). Throws (ZodError) when the result
+ * is no link: a name alone off its target.
+ */
+export function incidentBreadcrumbLink(fields: Omit<IncidentBreadcrumb, "match" | "confidence">): IncidentBreadcrumb {
+  const byName = fields.proof === "username";
+  const { passwordCheck, ...rest } = fields;
+  return incidentBreadcrumbSchema.parse({
+    ...rest,
+    match: byName ? "username" : "password",
+    confidence: byName ? "likely" : "confirmed",
+    ambiguous: byName && fields.ambiguous,
+    ...(byName && passwordCheck !== undefined ? { passwordCheck } : {}),
+  });
+}
+
+/** A link said in words: `subject`, `outcome`, then each of `notes`, joined by "; " for one line. */
+export interface IncidentBreadcrumbSentence {
+  /**
+   * Which breadcrumb, where it was planted, and what was used: "Credential
+   * from breadcrumb <kind> <id> planted on <host> (<agent id>)" for a
+   * proof; "The user name of breadcrumb <kind> <id> (planted on <host>,
+   * <agent id>) was tried" for a name.
+   */
+  subject: string;
+  /** What the password check found, no more than it knows. */
+  outcome: string;
+  /** Further facts, each a clause: ambiguity, another honeypot, the state when not planted. */
+  notes: string[];
+}
+
+/**
+ * The words for an incident's breadcrumb link, shared by the API's alerts
+ * and the console. Plain strings, no markup; the values are used as given,
+ * so the caller makes them safe for where they go (the API passes the host
+ * name through its hostLabel first). A user-name link says what the
+ * password check did (`passwordCheck`; none recorded reads as could not be
+ * checked): never that a password was not the planted one unless it was
+ * compared with it.
+ */
+export function incidentBreadcrumbSentence(link: IncidentBreadcrumb): IncidentBreadcrumbSentence {
+  const notes: string[] = [];
+  let subject: string;
+  let outcome: string;
+  if (link.match === "password") {
+    subject = `Credential from breadcrumb ${link.kind} ${link.id} planted on ${link.plantedOn.hostname} (${link.plantedOn.agentId})`;
+    outcome = link.proof === "ntlm" ? "the password matched (NTLM response)" : "the password matched";
+  } else {
+    subject = `The user name of breadcrumb ${link.kind} ${link.id} (planted on ${link.plantedOn.hostname}, ${link.plantedOn.agentId}) was tried`;
+    outcome =
+      link.passwordCheck === "no_match"
+        ? "the password did not match the planted one"
+        : link.passwordCheck === "nothing_captured"
+          ? "no password was captured to check"
+          : "the password could not be checked against the planted one (treat as possibly the planted credential)";
+    if (link.ambiguous) {
+      notes.push("more than one breadcrumb had that user name on this target: the live one, else the newest, is named");
+    }
+  }
+  if (!link.onTarget) notes.push("used on another honeypot than its target");
+  if (link.state !== "planted") notes.push(`breadcrumb ${link.state}`);
+  return { subject, outcome, notes };
+}
 
 export const incidentSchema = z.object({
   id: z.string(),
@@ -114,7 +278,8 @@ export const incidentSchema = z.object({
   tokenType: tokenTypeSchema,
   severity: incidentSeveritySchema,
   acknowledged: z.boolean(),
-  event: triggerEventSchema,
+  /** The gateway's (or a console key's) event, or an agent's as stored. */
+  event: z.union([triggerEventSchema, agentEventSchema]),
   seenAt: z.string().datetime(),
   /** The agent that reported it; null for the gateway's and a console key's events. */
   agentId: z.string().nullable().optional(),
@@ -123,6 +288,8 @@ export const incidentSchema = z.object({
    * null when there is none or it was revoked (agentId stays).
    */
   agent: z.object({ id: z.string(), hostname: z.string().nullable() }).nullable().optional(),
+  /** The breadcrumb the credential came from; null when none; absent from an older API. */
+  breadcrumb: incidentBreadcrumbSchema.nullable().optional(),
 });
 export type Incident = z.infer<typeof incidentSchema>;
 

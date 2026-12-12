@@ -8,6 +8,11 @@ import {
   SOURCE_IP_MAX_LENGTH,
   tokenIdSchema,
   incidentIdSchema,
+  incidentSeveritySchema,
+  SEVERITY_RANK,
+  dashboardStatsSchema,
+  alertChannelFilterSchema,
+  alertPayloadSchema,
 } from "./index.js";
 
 describe("triggerEventSchema", () => {
@@ -152,5 +157,36 @@ describe("id schemas", () => {
 describe("sensorKindSchema", () => {
   it("holds the kinds the agent runs, by the names it reports", () => {
     expect(sensorKindSchema.options).toEqual(["ssh", "http_login", "smb", "rdp", "planted_credential", "file_watch"]);
+  });
+});
+
+describe("incident severities", () => {
+  it("takes critical", () => expect(incidentSeveritySchema.parse("critical")).toBe("critical"));
+
+  it("lists the four levels lowest first, and ranks them in that order", () => {
+    expect(incidentSeveritySchema.options).toEqual(["low", "medium", "high", "critical"]);
+    expect(SEVERITY_RANK).toEqual({ low: 0, medium: 1, high: 2, critical: 3 });
+    const ranks = incidentSeveritySchema.options.map((s) => SEVERITY_RANK[s]);
+    expect(ranks).toEqual([...ranks].sort((a, b) => a - b));
+  });
+
+  it("refuses a level it does not know, in any case", () => {
+    for (const s of ["CRITICAL", "Critical", "urgent", "", "info"]) {
+      expect(incidentSeveritySchema.safeParse(s).success, s).toBe(false);
+    }
+  });
+
+  it("a channel filter and an alert payload take critical", () => {
+    expect(alertChannelFilterSchema.parse({ minSeverity: "critical" })).toEqual({ minSeverity: "critical" });
+    expect(alertPayloadSchema.shape.severity.parse("critical")).toBe("critical");
+  });
+
+  it("the dashboard counts critical, in both severity rollups", () => {
+    expect(Object.keys(dashboardStatsSchema.shape.bySeverity.shape).sort()).toEqual(
+      [...incidentSeveritySchema.options].sort(),
+    );
+    expect(Object.keys(dashboardStatsSchema.shape.unackedBySeverity.shape).sort()).toEqual(
+      [...incidentSeveritySchema.options].sort(),
+    );
   });
 });

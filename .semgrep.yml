@@ -78,6 +78,8 @@ rules:
     paths:
       include:
         - "/agent/internal/sensors/**"
+        - "/agent/internal/hostwrite/**"
+        - "/agent/internal/deploy/**"
       exclude:
         - "*_test.go"
     pattern-either:
@@ -86,6 +88,13 @@ rules:
       - pattern: os.StartProcess(...)
       - pattern: syscall.Exec(...)
       - pattern: syscall.ForkExec(...)
+      - pattern: syscall.StartProcess(...)
+      - pattern: syscall.CreateProcess(...)
+      - pattern: syscall.CreateProcessAsUser(...)
+      - pattern: unix.Exec(...)
+      - pattern: windows.CreateProcess(...)
+      - pattern: windows.CreateProcessAsUser(...)
+      - pattern: windows.ShellExecute(...)
 
   - id: sensors-no-outbound-connection
     message: A sensor opens no connection for anyone — a honeypot must not be a way out.
@@ -94,6 +103,8 @@ rules:
     paths:
       include:
         - "/agent/internal/sensors/**"
+        - "/agent/internal/hostwrite/**"
+        - "/agent/internal/deploy/**"
       exclude:
         - "*_test.go"
     pattern-either:
@@ -162,9 +173,62 @@ rules:
     paths:
       include:
         - "/agent/internal/sensors/**"
+        - "/agent/internal/hostwrite/**"
+        - "/agent/internal/deploy/**"
       exclude:
         - "*_test.go"
     pattern: import . "$P"
+
+  # A Windows function reached by name from a DLL is out of the rules'
+  # sight (CreateProcessW, WinExec, connect): the sensors, the host writer
+  # and the deployments load no DLL by name, and take only the procedures
+  # in use from the system's own. In use: kernel32's ReOpenFile (the host
+  # writer's times, times_windows.go). A new one is added here by name.
+  - id: sensors-no-dynamic-dll
+    message: No DLL loaded by name, and only the procedures in use (ReOpenFile) taken from the system's own — a function reached by name escapes every other rule.
+    severity: WARNING
+    languages: [go]
+    paths:
+      include:
+        - "/agent/internal/sensors/**"
+        - "/agent/internal/hostwrite/**"
+        - "/agent/internal/deploy/**"
+      exclude:
+        - "*_test.go"
+    # Bare selectors: a function value (load := windows.LoadLibrary,
+    # f := d.NewProc, (*windows.DLL).FindProc) is the same lookup, called
+    # later. A raw system call on an address calls whatever is there; the
+    # one allowed procedure is called through its LazyProc (.Call).
+    pattern-either:
+      - pattern: windows.NewLazyDLL
+      - pattern: syscall.NewLazyDLL
+      - pattern: windows.LoadDLL
+      - pattern: syscall.LoadDLL
+      - pattern: windows.MustLoadDLL
+      - pattern: syscall.MustLoadDLL
+      - pattern: windows.LoadLibrary
+      - pattern: windows.LoadLibraryEx
+      - pattern: syscall.LoadLibrary
+      - pattern: windows.GetProcAddress
+      - pattern: syscall.GetProcAddress
+      - pattern: windows.GetProcAddressByOrdinal
+      - pattern: windows.GetModuleHandle
+      - pattern: windows.GetModuleHandleEx
+      - pattern: syscall.SyscallN
+      - pattern: syscall.Syscall
+      - pattern: syscall.Syscall6
+      - pattern: syscall.Syscall9
+      - pattern: syscall.Syscall12
+      - pattern: syscall.Syscall15
+      - pattern: syscall.Syscall18
+      - pattern: syscall.RawSyscall
+      - pattern: syscall.RawSyscall6
+      - patterns:
+          - pattern-either:
+              - pattern: $D.NewProc
+              - pattern: $D.FindProc
+              - pattern: $D.MustFindProc
+          - pattern-not-inside: $D.NewProc("ReOpenFile")
 
   # The SSH shell answers from memory: it opens no file, makes no system
   # call, has no use for the network and reads nothing of the host it runs

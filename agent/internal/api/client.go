@@ -21,6 +21,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/f0rt1ka/f0-deception-agent/internal/hostwrite"
 )
 
 const httpTimeout = 15 * time.Second
@@ -149,11 +151,52 @@ type Deployment struct {
 }
 
 // DeploymentResult reports the outcome of executing a Deployment; sent
-// on a later heartbeat (never in the same one it was received).
+// on a later heartbeat (never in the same one it was received). Note says
+// how a successful one was done when that is not plain (at most 200 bytes:
+// "already_present: …"); an older console drops it.
 type DeploymentResult struct {
 	ID    string `json:"id"`
 	OK    bool   `json:"ok"`
 	Error string `json:"error,omitempty"`
+	Note  string `json:"note,omitempty"`
+}
+
+// Removal is the console asking the agent to remove a file it wrote: the
+// file goes only when the agent created it and it is unchanged
+// (hostwrite.Writer.Remove).
+type Removal struct {
+	ID   string `json:"id"`
+	Path string `json:"path"`
+}
+
+// RemovalResult is what became of a Removal, sent on a later heartbeat.
+// Outcome is removed, missing, changed, not_ours or refused; Error is at
+// most 500 bytes.
+type RemovalResult struct {
+	ID      string `json:"id"`
+	Outcome string `json:"outcome"`
+	Error   string `json:"error,omitempty"`
+}
+
+// HeartbeatReport is what a heartbeat tells the console: the results of
+// the deployments and removals of an earlier answer, the sensors' states,
+// and the host writer's state (HostWrites, sent whenever it is set).
+type HeartbeatReport struct {
+	Results    []DeploymentResult
+	States     []SensorState
+	Removals   []RemovalResult
+	HostWrites *hostwrite.Status
+}
+
+// HeartbeatAnswer is what the console answered: the poll interval in
+// seconds (0: keep the current one), the sensor configuration, the
+// deployments to make and the files to remove (at most MaxRemovals; an
+// older console sends none).
+type HeartbeatAnswer struct {
+	Interval    int
+	Sensors     []SensorSpec
+	Deployments []Deployment
+	Removals    []Removal
 }
 
 // SensorState is how one running sensor is doing, as the heartbeat
@@ -178,16 +221,46 @@ const maxHeartbeatSensors = 64
 // the console takes for it.
 const maxHeartbeatAnswer = 8 << 20
 
-// Heartbeat reports liveness (plus any deployment results from previous
-// work, and the state of the running sensors) and returns current sensor
-// configuration and pending deployments.
-func (c *Client) Heartbeat(results []DeploymentResult, states []SensorState) (pollIntervalSeconds int, sensors []SensorSpec, deployments []Deployment, err error) {
+// MaxRemovals is the most removals read from one answer, and so the most
+// removal results one heartbeat carries: the console takes no more
+// (MAX_REMOVALS in packages/shared/src/agent.ts).
+const MaxRemovals = 64
+
+// MaxDeploymentResults is the most deployments read from one answer, and
+// the most deployment results one heartbeat carries: the console refuses a
+// heartbeat with more (its deployment_results schema), and the agent would
+// send it again on every beat. Deployments past it stay pending on the
+// console and come with a later answer.
+const MaxDeploymentResults = 100
+
+// maxRemovalID is the longest removal id the console takes back in a
+// result. A removal whose id is longer (or empty) is not acted on: its
+// result could not be delivered, and the console would refuse the whole
+// heartbeat that carried it.
+const maxRemovalID = 64
+
+// maxRemovalError is the longest result error the console takes.
+const maxRemovalError = 500
+
+// Heartbeat reports liveness (plus any deployment and removal results from
+// previous work, the state of the running sensors and the host writer's)
+// and returns the current sensor configuration, pending deployments and
+// removals. Every field it adds since the first release is one an older
+// console drops: it reads the body with a schema that strips unknown keys.
+func (c *Client) Heartbeat(r HeartbeatReport) (HeartbeatAnswer, error) {
+	results, states := r.Results, r.States
 	// Report the running version every beat. It used to be sent only at
 	// enrollment, so the console kept showing whatever version first
 	// enrolled — an upgraded fleet still looked unpatched.
 	body := map[string]interface{}{"agent_id": c.AgentID, "version": c.Version, "decoy_have": c.decoys.have()}
 	if len(results) > 0 {
 		body["deployment_results"] = results
+	}
+	if removals := boundRemovalResults(r.Removals); len(removals) > 0 {
+		body["removal_results"] = removals
+	}
+	if r.HostWrites != nil {
+		body["host_writes"] = r.HostWrites
 	}
 	// Only states the console can attribute: one without an id came from
 	// a console that assigns none. Sent to any console: an older one drops
@@ -223,7 +296,7 @@ func (c *Client) Heartbeat(results []DeploymentResult, states []SensorState) (po
 	payload, _ := json.Marshal(body)
 	req, err := http.NewRequest(http.MethodPost, c.ServerURL+"/api/v1/agent/heartbeat", bytes.NewReader(payload))
 	if err != nil {
-		return 0, nil, nil, err
+		return HeartbeatAnswer{}, err
 	}
 	req.Header.Set("authorization", "Bearer "+c.AgentKey)
 	req.Header.Set("x-agent-id", c.AgentID)
@@ -231,7 +304,7 @@ func (c *Client) Heartbeat(results []DeploymentResult, states []SensorState) (po
 
 	res, err := c.http.Do(req)
 	if err != nil {
-		return 0, nil, nil, fmt.Errorf("heartbeat: %w", err)
+		return HeartbeatAnswer{}, fmt.Errorf("heartbeat: %w", err)
 	}
 	defer res.Body.Close()
 
@@ -239,11 +312,12 @@ func (c *Client) Heartbeat(results []DeploymentResult, states []SensorState) (po
 		PollIntervalSeconds int          `json:"poll_interval_seconds"`
 		Sensors             []SensorSpec `json:"sensors"`
 		Deployments         []Deployment `json:"deployments"`
+		Removals            []Removal    `json:"removals"`
 		Message             string       `json:"message"`
 	}
 	raw, err := io.ReadAll(io.LimitReader(res.Body, maxHeartbeatAnswer+1))
 	if err != nil {
-		return 0, nil, nil, fmt.Errorf("heartbeat: %w", err)
+		return HeartbeatAnswer{}, fmt.Errorf("heartbeat: %w", err)
 	}
 	if len(raw) > maxHeartbeatAnswer {
 		if !c.tooLarge.Swap(true) {
@@ -255,7 +329,7 @@ func (c *Client) Heartbeat(results []DeploymentResult, states []SensorState) (po
 			}
 			log.Printf("[heartbeat] the console's answer (status %d, size %s) is over the %d-byte limit; refused until it is smaller", res.StatusCode, size, maxHeartbeatAnswer)
 		}
-		return 0, nil, nil, ErrHeartbeatTooLarge
+		return HeartbeatAnswer{}, ErrHeartbeatTooLarge
 	}
 	c.tooLarge.Store(false)
 	decodeErr := json.Unmarshal(raw, &out)
@@ -270,7 +344,7 @@ func (c *Client) Heartbeat(results []DeploymentResult, states []SensorState) (po
 		if changed {
 			log.Printf("[heartbeat] the console refused this heartbeat (400: %s)", msg)
 		}
-		return 0, nil, nil, fmt.Errorf("heartbeat failed (400): %s", msg)
+		return HeartbeatAnswer{}, fmt.Errorf("heartbeat failed (400): %s", msg)
 	}
 	if sentStates != nil {
 		switch res.StatusCode {
@@ -284,7 +358,7 @@ func (c *Client) Heartbeat(results []DeploymentResult, states []SensorState) (po
 			c.mu.Unlock()
 			msg := quoteMessage(out.Message)
 			log.Printf("[heartbeat] the console refused this sensor-state report (400: %s); it is not sent again until the states change", msg)
-			return 0, nil, nil, fmt.Errorf("%w (400): %s", ErrHeartbeatRefused, msg)
+			return HeartbeatAnswer{}, fmt.Errorf("%w (400): %s", ErrHeartbeatRefused, msg)
 		case http.StatusOK:
 			c.mu.Lock()
 			c.refusedStates = nil
@@ -292,23 +366,69 @@ func (c *Client) Heartbeat(results []DeploymentResult, states []SensorState) (po
 		}
 	}
 	if decodeErr != nil {
-		return 0, nil, nil, fmt.Errorf("heartbeat decode: %w", decodeErr)
+		return HeartbeatAnswer{}, fmt.Errorf("heartbeat decode: %w", decodeErr)
 	}
 	// 410 is the console saying this agent was retired — a definitive,
 	// non-transient answer the caller must not retry through.
 	if res.StatusCode == http.StatusGone {
-		return 0, nil, nil, fmt.Errorf("%w: %s", ErrRevoked, out.Message)
+		return HeartbeatAnswer{}, fmt.Errorf("%w: %s", ErrRevoked, out.Message)
 	}
 	if res.StatusCode == http.StatusUnauthorized {
-		return 0, nil, nil, fmt.Errorf("heartbeat rejected: %s", out.Message)
+		return HeartbeatAnswer{}, fmt.Errorf("heartbeat rejected: %s", out.Message)
 	}
 	if res.StatusCode != http.StatusOK {
-		return 0, nil, nil, fmt.Errorf("heartbeat failed (%d)", res.StatusCode)
+		return HeartbeatAnswer{}, fmt.Errorf("heartbeat failed (%d)", res.StatusCode)
 	}
 	c.mu.Lock()
 	c.lastRefusal = ""
 	c.mu.Unlock()
-	return out.PollIntervalSeconds, c.decoys.resolve(out.Sensors), out.Deployments, nil
+	return HeartbeatAnswer{
+		Interval:    out.PollIntervalSeconds,
+		Sensors:     c.decoys.resolve(out.Sensors),
+		Deployments: out.Deployments[:min(len(out.Deployments), MaxDeploymentResults)],
+		Removals:    readRemovals(out.Removals),
+	}, nil
+}
+
+// readRemovals is the removals of an answer the agent acts on: the first
+// MaxRemovals, less any whose id the console could not take back.
+func readRemovals(in []Removal) []Removal {
+	var out []Removal
+	for _, r := range in {
+		if len(out) == MaxRemovals {
+			break
+		}
+		if r.ID == "" || len(r.ID) > maxRemovalID {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+// boundRemovalResults is results as the console takes them: at most
+// MaxRemovals, each error cut to maxRemovalError bytes between two runes.
+func boundRemovalResults(in []RemovalResult) []RemovalResult {
+	if len(in) > MaxRemovals {
+		in = in[:MaxRemovals]
+	}
+	out := make([]RemovalResult, len(in))
+	for i, r := range in {
+		r.Error = cutUTF8(r.Error, maxRemovalError)
+		out[i] = r
+	}
+	return out
+}
+
+// cutUTF8 cuts s to at most n bytes without splitting a character.
+func cutUTF8(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 // DecoysAwaited is, by sensor id, how many decoy files the last

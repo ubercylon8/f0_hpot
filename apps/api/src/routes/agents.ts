@@ -3,14 +3,23 @@ import { and, asc, desc, eq, gt, inArray, sql } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import {
+  checkHostPath,
   FILE_SERVING_SENSOR_KINDS,
   decoyHaveSchema,
   heartbeatSensorsSchema,
+  hostPlatformOf,
+  hostWriteStatusSchema,
+  joinHostPath,
   MAX_AGENT_SENSORS,
+  DEPLOY_TARGET_DIR_MAX,
   MAX_HEARTBEAT_ANSWER_BYTES,
+  MAX_REMOVALS,
+  removalResultSchema,
   sensorConfigSchema,
   sensorKindSchema,
   TOKEN_ID_MAX_LENGTH,
+  type HostPathRefusal,
+  type HostWriteStatus,
   type SensorRunState,
 } from "@f0/deception-shared";
 import { getTokenType } from "@f0/deception-tokens-core";
@@ -19,9 +28,9 @@ import { agentDeployments, agents, agentSensors, agentTokens, tokens } from "../
 import { newId, newTokenId } from "../ids.js";
 import { hashAgentKey, verifyAgentKey } from "../auth.js";
 import { findEnrollmentCredential, recordEnrollmentUse } from "../enrollment.js";
-import { AUDIT_DETAIL_MAX_BYTES, RefusalAudit, recordAudit } from "../audit.js";
+import { AUDIT_DETAIL_MAX_BYTES, RefusalAudit, recordAudit, SYSTEM_ACTOR } from "../audit.js";
 import type { DbOrTx } from "../alerts/outbox.js";
-import type { AgentMonitor } from "../alerts/agent-monitor.js";
+import { safeText, type AgentMonitor } from "../alerts/agent-monitor.js";
 import { agentStatus, pollIntervalSeconds } from "../agent-status.js";
 import { hostLabel } from "../alerts/render.js";
 import { generateContextFor } from "./tokens.js";
@@ -38,6 +47,40 @@ import {
   undeliveredFiles,
 } from "../decoy-files.js";
 import { dataFieldSize, deploymentSize, packAnswer } from "../heartbeat-answer.js";
+import type { Sealer } from "../sealing.js";
+import {
+  activeBreadcrumbCount,
+  applyRemovalResults,
+  BreadcrumbAuditThrottle,
+  breadcrumbSensors,
+  comparablePath,
+  pendingRemovals,
+  recordBreadcrumbStates,
+  sensorUsesPath,
+  STATE_AUDIT_INTERVAL_MS,
+  writeOwedBreadcrumbAudits,
+} from "../breadcrumbs/deliver.js";
+import { DELIVERED_STATES, listBreadcrumbs, orphanBreadcrumbsOfAgent, pathsInUse } from "../breadcrumbs/store.js";
+
+/** An audit row's account of breadcrumbs: the first AUDIT_LISTED_BREADCRUMBS ids, and the count. */
+const breadcrumbAuditDetail = (b: { ids: string[]; count: number }) => ({ breadcrumbs: b.ids, breadcrumbCount: b.count });
+
+/** For a re-enrollment's audit row: the breadcrumbs whose files the new key receives, when there are any. */
+function reenrolledBreadcrumbs(db: DbOrTx, agentId: string) {
+  const delivered = deliveredBreadcrumbs(db, agentId);
+  return delivered.count > 0 ? breadcrumbAuditDetail(delivered) : {};
+}
+
+/** The most breadcrumb ids an audit row lists; it also counts them all. */
+const AUDIT_LISTED_BREADCRUMBS = 64;
+
+/** The ids (newest first) and count of the agent's breadcrumbs whose files its heartbeat delivers. */
+function deliveredBreadcrumbs(db: DbOrTx, agentId: string): { ids: string[]; count: number } {
+  const count = activeBreadcrumbCount(db, agentId);
+  if (count === 0) return { ids: [], count };
+  const ids = listBreadcrumbs(db, { agentId, states: DELIVERED_STATES, limit: AUDIT_LISTED_BREADCRUMBS }).map((r) => r.id);
+  return { ids, count };
+}
 
 const SENSOR_CONFIG_SCHEMA = z
   .array(
@@ -186,8 +229,131 @@ const enrollHostnameSchema = z
 
 type EnrollOutcome =
   | { kind: "created"; agentId: string }
-  | { kind: "reenrolled"; agentId: string }
+  | { kind: "reenrolled"; agentId: string; platformFrom: string }
   | { kind: "refused"; agentId: string };
+
+/** Why the console will not have an agent write at a path: the answer to send. */
+export interface HostPathRefusalAnswer {
+  status: 400 | 409;
+  body: { error: "path_refused" | "platform_unknown"; reason?: HostPathRefusal; message: string };
+}
+
+/**
+ * Whether the host path rules (packages/shared host-path.ts) refuse `path`
+ * on an agent that reports `platform` (`linux/amd64`, as it enrolled):
+ * `400 path_refused` with the rule's reason, or `409 platform_unknown` when
+ * the platform maps to no rule set, so no path can be checked for it. Null:
+ * the path may be asked for (the agent checks it again on the host). The
+ * message never repeats the path; the platform, which the agent chose, is
+ * quoted cleaned and cut.
+ */
+export function hostPathRefusal(platform: string, path: string): HostPathRefusalAnswer | null {
+  const host = hostPlatformOf(platform);
+  if (host === null) {
+    return {
+      status: 409,
+      body: {
+        error: "platform_unknown",
+        message:
+          `this agent reports its platform as ${JSON.stringify(safeText(platform, 64))}, which the host path rules do not cover ` +
+          "(windows, darwin, linux, freebsd, openbsd and netbsd are covered): no path can be checked for it, so the console has it write nothing",
+      },
+    };
+  }
+  const checked = checkHostPath(host, path);
+  if (checked.ok) return null;
+  return {
+    status: 400,
+    body: { error: "path_refused", reason: checked.reason, message: `path refused (${checked.reason}): ${checked.detail}` },
+  };
+}
+
+/** hostPathRefusal for the file a deployment writes: `filename` in `targetDir`. */
+function deploymentPathRefusal(platform: string, targetDir: string, filename: string): HostPathRefusalAnswer | null {
+  const host = hostPlatformOf(platform);
+  return hostPathRefusal(platform, host === null ? targetDir : joinHostPath(host, targetDir, filename));
+}
+
+/**
+ * What an earlier release (before the create-only writer) does with a
+ * deployment: writes its file over whatever is there, 0644, and creates its
+ * directory anywhere, 0755.
+ */
+const EARLIER_DEPLOY_WRITER =
+  "which writes a deployment's file over an existing one, readable by every user, and creates its directory anywhere";
+/**
+ * What it does with a planted file (a planted_credential sensor, so a
+ * breadcrumb): writes it only where nothing is, but creates its directories
+ * anywhere and follows a link at its path (a dangling link makes it create
+ * the target).
+ */
+export const EARLIER_PLANTED_WRITER =
+  "which creates a planted file's directories anywhere and writes the file through a link at its path";
+
+/**
+ * Why nothing is written for an agent whose host_writes is null, where no
+ * heartbeat is at hand: null is both an agent of an earlier release and one
+ * enrolled or re-enrolled that has not sent a heartbeat since, and the
+ * agent row does not tell them apart (enrolment sets last_seen_at too).
+ * `writer`: what the earlier release does with this kind of write; `then`:
+ * what the operator does.
+ */
+export function noHostWriteRecord(writer: string, then: string): string {
+  return (
+    `this agent has not reported a host-write record: it is of an earlier release (${writer}), ` +
+    `or it has not sent a heartbeat since it was enrolled; ${then}`
+  );
+}
+
+/** The same at a heartbeat that carries none: the agent is of an earlier release. */
+const heartbeatWithoutRecord = (writer: string, then: string) =>
+  `this agent's heartbeat carries no host-write record: it is of an earlier release (${writer}); ${then}`;
+
+/** The error of a deployment queued before the API refused them, failed at such a heartbeat. */
+const QUEUED_DEPLOYMENT_FAILED = `agent_too_old: ${heartbeatWithoutRecord(EARLIER_DEPLOY_WRITER, "upgrade the agent, then deploy again")}`;
+/**
+ * The error a breadcrumb not yet planted is refused with at such a
+ * heartbeat: none is delivered to it (deliver.ts, breadcrumbSensors).
+ */
+const OLD_AGENT_BREADCRUMB = `agent_too_old: ${heartbeatWithoutRecord(
+  EARLIER_PLANTED_WRITER,
+  "it is delivered once the agent is upgraded and reports one",
+)}`;
+
+/** The planted_credential fields that decide what file is written, compared to tell a saved sensor sent back from a new one. */
+const plantedIdentity = (config: unknown): string => {
+  const c = typeof config === "object" && config !== null ? (config as Record<string, unknown>) : {};
+  return JSON.stringify([c["path"] ?? null, c["content"] ?? null, c["label"] ?? null]);
+};
+
+/** The most characters of a deployment's note that are kept. */
+const DEPLOYMENT_NOTE_MAX_CHARS = 200;
+/** The most characters of the host writer's error text that are kept. */
+const HOST_WRITE_ERROR_MAX_CHARS = 500;
+
+/**
+ * The host-write state a heartbeat reported, as stored on the agent: its
+ * fields only, the error text cleaned (safeText) and cut. Null when the
+ * heartbeat carried none: an agent of a release before host-write records.
+ */
+function storedHostWrites(reported: HostWriteStatus | undefined): string | null {
+  if (reported === undefined) return null;
+  const error = reported.error === undefined ? "" : safeText(reported.error, HOST_WRITE_ERROR_MAX_CHARS);
+  return JSON.stringify({ state: reported.state, entries: reported.entries, ...(error ? { error } : {}) });
+}
+
+/** The stored host-write state, checked again; a value that is not one reads as null. */
+export function readHostWrites(stored: string | null): HostWriteStatus | null {
+  if (stored === null) return null;
+  let value: unknown;
+  try {
+    value = JSON.parse(stored);
+  } catch {
+    return null;
+  }
+  const parsed = hostWriteStatusSchema.safeParse(value);
+  return parsed.success ? parsed.data : null;
+}
 
 /** A sensor's stored state as the API reports it: `unknown` until its agent reports one. */
 function runState(state: string | null): SensorRunState {
@@ -198,6 +364,7 @@ export function registerAgentRoutes(
   app: FastifyInstance,
   db: Db,
   monitor: AgentMonitor,
+  sealer: Sealer,
   now: () => number = Date.now,
 ): void {
   // Per agent, the decoy files its last heartbeat left out (sensor, name,
@@ -209,6 +376,27 @@ export function registerAgentRoutes(
   // and the listing shows those files undelivered (agent_too_old). Kept in
   // memory: after a restart an agent shows it again from its next beat.
   const withoutDecoyHave = new Set<string>();
+  // Per agent, the breadcrumbs its last heartbeat left out for the 64-sensor
+  // cap, so each change is logged once.
+  const lastOverCap = new Map<string, string>();
+  // Which report-driven breadcrumb changes get an audit row (deliver.ts).
+  // A change it held back is written by the next heartbeat after its
+  // interval (any agent's), by this timer when no heartbeat comes, and at
+  // shutdown.
+  const breadcrumbAudits = new BreadcrumbAuditThrottle();
+  const writeOwed = (all: boolean) => {
+    try {
+      db.transaction((tx) => writeOwedBreadcrumbAudits(tx, breadcrumbAudits, new Date(now()), all));
+    } catch (err) {
+      app.log.error({ err }, "breadcrumb audit rows held back could not be written");
+    }
+  };
+  const owedTimer = setInterval(() => writeOwed(false), STATE_AUDIT_INTERVAL_MS);
+  owedTimer.unref();
+  app.addHook("onClose", async () => {
+    clearInterval(owedTimer);
+    writeOwed(true);
+  });
 
   // Which refused enrollments get an audit row (RefusalAudit): one a minute
   // per address and hostname, five a minute per address, the rest counted
@@ -251,7 +439,7 @@ export function registerAgentRoutes(
     // enrollment, which the route limits to 10 a minute per address).
     const outcome = db.transaction((tx): EnrollOutcome => {
       const enrolled = tx
-        .select({ id: agents.id, hostname: agents.hostname, reenrollUntil: agents.reenrollUntil })
+        .select({ id: agents.id, hostname: agents.hostname, platform: agents.platform, reenrollUntil: agents.reenrollUntil })
         .from(agents)
         .orderBy(asc(agents.createdAt), asc(agents.id))
         .all()
@@ -261,13 +449,25 @@ export function registerAgentRoutes(
       if (first !== undefined) {
         const open = enrolled.find((a) => a.reenrollUntil !== null && a.reenrollUntil > atIso);
         if (!open) return { kind: "refused", agentId: first.id };
+        // The platform and version are the re-enrolling agent's: a host
+        // reinstalled with another system gets that system's host path rules.
+        // The host-write record is the previous agent's: forgotten, so
+        // nothing is written for the new one until its heartbeat reports one.
         const replaced = tx
           .update(agents)
-          .set({ agentKeyHash: hashAgentKey(rawKey), status: "online", lastSeenAt: atIso, reenrollUntil: null })
+          .set({
+            agentKeyHash: hashAgentKey(rawKey),
+            platform: parsed.data.platform,
+            version: parsed.data.version,
+            status: "online",
+            lastSeenAt: atIso,
+            reenrollUntil: null,
+            hostWrites: null,
+          })
           .where(and(eq(agents.id, open.id), gt(agents.reenrollUntil, atIso)))
           .run();
         if (replaced.changes === 0) return { kind: "refused", agentId: open.id };
-        result = { kind: "reenrolled", agentId: open.id };
+        result = { kind: "reenrolled", agentId: open.id, platformFrom: open.platform };
       } else {
         const id = `agt_${randomBytes(8).toString("hex")}`;
         tx.insert(agents)
@@ -293,7 +493,15 @@ export function registerAgentRoutes(
           outcome: "ok",
           target: { type: "agent", id: result.agentId },
           sourceIp: request.ip,
-          detail: { reenrolled: result.kind === "reenrolled" },
+          detail: {
+            reenrolled: result.kind === "reenrolled",
+            // The breadcrumb files the new key's heartbeat will receive.
+            ...(result.kind === "reenrolled" ? reenrolledBreadcrumbs(tx, result.agentId) : {}),
+            // Both values are agent-chosen, at most 64 characters each.
+            ...(result.kind === "reenrolled" && result.platformFrom !== parsed.data.platform
+              ? { platform: { from: result.platformFrom, to: parsed.data.platform } }
+              : {}),
+          },
         },
         new Date(at),
       );
@@ -332,15 +540,35 @@ export function registerAgentRoutes(
 
   // Let the next enrollment under this agent's hostname, within the hour,
   // replace its key (a reinstalled host); the window closes when one does.
+  //
+  // Whoever enrolls in the window holds the agent's key, and its heartbeat
+  // answer carries the files of the agent's delivered breadcrumbs, which
+  // hold their passwords: opening it for such an agent is a reveal, and
+  // asks for credentials:reveal as well. The audit row names those
+  // breadcrumbs; a plant waits until the window closes (routes/breadcrumbs.ts).
   app.post(
     "/api/v1/agents/:id/reenroll",
     { config: { permission: "agents:write", audit: "agent.reenroll_open" } },
     async (request, reply) => {
       const { id } = request.params as { id: string };
+      if (!db.select({ id: agents.id }).from(agents).where(eq(agents.id, id)).get()) return reply.notFound("agent not found");
+      const delivered = deliveredBreadcrumbs(db, id);
+      const principal = request.principal;
+      if (delivered.count > 0 && principal && !principal.permissions.includes("credentials:reveal")) {
+        // A permission refusal, audited as the auth hook's are (audit.ts: every 403 is one).
+        request.refusal = { principal, reason: "permission", permission: "credentials:reveal" };
+        return reply.code(403).send({
+          error: "breadcrumbs_delivered",
+          message:
+            `this agent is delivered ${delivered.count} breadcrumb file(s), which hold their passwords, and the key a ` +
+            "re-enrollment issues receives them: retire its breadcrumbs first, or ask someone who may reveal credentials " +
+            "(credentials:reveal) to allow the re-enrollment",
+        });
+      }
       const reenrollUntil = new Date(now() + REENROLL_WINDOW_MS).toISOString();
       const result = db.update(agents).set({ reenrollUntil }).where(eq(agents.id, id)).run();
       if (result.changes === 0) return reply.notFound("agent not found");
-      request.audit.detail = { reenrollUntil };
+      request.audit.detail = { reenrollUntil, ...(delivered.count > 0 ? breadcrumbAuditDetail(delivered) : {}) };
       return reply.send({ reenrollUntil });
     },
   );
@@ -384,12 +612,18 @@ export function registerAgentRoutes(
               id: z.string().min(1),
               ok: z.boolean(),
               error: z.string().max(500).optional(),
+              // `already_present: …` from an agent with host-write records.
+              note: z.string().max(DEPLOYMENT_NOTE_MAX_CHARS).optional(),
             }),
           )
           .max(100)
           .optional(),
         sensors: heartbeatSensorsSchema.optional(),
         decoy_have: decoyHaveSchema.optional(),
+        // Sent by an agent with host-write records on every beat; an older
+        // release sends neither.
+        host_writes: hostWriteStatusSchema.optional(),
+        removal_results: z.array(removalResultSchema).max(MAX_REMOVALS).optional(),
       })
       .safeParse(request.body);
     if (!body.success) {
@@ -405,6 +639,7 @@ export function registerAgentRoutes(
     // (with the sensor_failed alerts it raises) commit together.
     const at = now();
     const atIso = new Date(at).toISOString();
+    let ignoredReports = 0;
     db.transaction((tx) => {
       tx.update(agents)
         .set({
@@ -414,6 +649,9 @@ export function registerAgentRoutes(
           // the moment an agent was upgraded, so the fleet list showed old
           // versions for hosts that were already patched.
           ...(body.data.version ? { version: body.data.version } : {}),
+          // Every beat replaces it: a beat without one (an agent downgraded
+          // to a release before host-write records) clears it to null.
+          hostWrites: storedHostWrites(body.data.host_writes),
         })
         .where(eq(agents.id, agent.id))
         .run();
@@ -425,6 +663,8 @@ export function registerAgentRoutes(
           .set({
             status: r.ok ? "done" : "failed",
             error: r.ok ? null : (r.error ?? "agent reported failure"),
+            // Kept for a success only (`already_present: …`); a failure's error says what happened.
+            note: r.ok && r.note !== undefined ? safeText(r.note, DEPLOYMENT_NOTE_MAX_CHARS) || null : null,
             completedAt: atIso,
           })
           .where(
@@ -440,8 +680,19 @@ export function registerAgentRoutes(
       // An absent list leaves the stored state alone.
       if (reported !== undefined) {
         monitor.recordSensorStates(agent.id, agent.hostname, reported, at, tx);
+        // Its breadcrumbs (ids brc_…): running is planted, failed refused.
+        ignoredReports += recordBreadcrumbStates(tx, breadcrumbAudits, agent, reported, new Date(at));
       }
+      // What became of the removals of earlier answers; only this agent's
+      // retiring breadcrumbs, by the removal id each was sent with.
+      ignoredReports += applyRemovalResults(tx, agent, body.data.removal_results ?? [], new Date(at));
+      // Breadcrumb audit rows held back whose interval has passed (any agent's).
+      writeOwedBreadcrumbAudits(tx, breadcrumbAudits, new Date(at));
     });
+    if (ignoredReports > 0) {
+      // A count only: the ids and texts are the agent's.
+      request.log.info(`agent ${agent.id}: ${ignoredReports} breadcrumb state or removal report(s) ignored (not its own, or not in a state they apply to)`);
+    }
 
     // Sensor configuration is fleet-managed via the console (DB-backed).
     // The agent echoes each sensor's id back in its state reports. A token
@@ -473,12 +724,74 @@ export function registerAgentRoutes(
         for (const u of delivered.undelivered) left.push(`sensor ${s.id} (${s.kind}) file "${u.name}": ${u.reason}`);
         return { ...s, config: delivered.config };
       });
+    // The agent's breadcrumbs follow its own sensors, as planted files, within
+    // the 64 an agent runs; a retiring one is not among them (the agent would
+    // refuse to remove a file a sensor of the same answer plants): its
+    // removal goes out instead. An agent that reported no host-write record
+    // is sent none: those not planted yet are refused (agent_too_old), the
+    // planted ones stay planted.
+    const crumbs = breadcrumbSensors(
+      db,
+      sealer,
+      breadcrumbAudits,
+      agent,
+      new Date(at),
+      Number.MAX_SAFE_INTEGER,
+      body.data.host_writes === undefined ? OLD_AGENT_BREADCRUMB : null,
+    );
+    const room = Math.max(0, MAX_AGENT_SENSORS - sensors.length);
+    const overCap = crumbs.slice(room).map((c) => c.id);
+    const overKey = overCap.join(",");
+    if (overKey !== (lastOverCap.get(agent.id) ?? "")) {
+      if (overCap.length === 0) lastOverCap.delete(agent.id);
+      else {
+        lastOverCap.set(agent.id, overKey);
+        request.log.warn(`agent ${agent.id}: breadcrumbs not delivered, over the ${MAX_AGENT_SENSORS} sensors an agent runs: ${overKey}`);
+      }
+    }
+    const delivered = [...sensors, ...crumbs.slice(0, room)];
+    const removals = pendingRemovals(db, agent.id);
     const leftKey = left.join("\n");
     if (leftKey !== (lastUndelivered.get(agent.id) ?? "")) {
       if (left.length === 0) lastUndelivered.delete(agent.id);
       else {
         lastUndelivered.set(agent.id, leftKey);
         request.log.warn(`agent ${agent.id}: decoy files not delivered: ${left.join("; ")}`);
+      }
+    }
+
+    // An agent that reported no host-write record (a release before the
+    // create-only writer) is sent no deployment: those queued for it, before
+    // the API refused them, fail now, all at once, with one audit row.
+    if (body.data.host_writes === undefined) {
+      const queued = db
+        .select({ id: agentDeployments.id })
+        .from(agentDeployments)
+        .where(and(eq(agentDeployments.agentId, agent.id), eq(agentDeployments.status, "pending")))
+        .all()
+        .map((d) => d.id)
+        .sort();
+      if (queued.length > 0) {
+        db.transaction((tx) => {
+          const failed = tx
+            .update(agentDeployments)
+            .set({ status: "failed", error: QUEUED_DEPLOYMENT_FAILED, completedAt: atIso })
+            .where(and(inArray(agentDeployments.id, queued), eq(agentDeployments.status, "pending")))
+            .run().changes;
+          if (failed === 0) return;
+          recordAudit(
+            tx,
+            {
+              actor: SYSTEM_ACTOR,
+              action: "agent.deploy",
+              outcome: "error",
+              target: { type: "agent", id: agent.id },
+              detail: { error: "agent_too_old", deployments: queued.slice(0, AUDIT_LISTED_BREADCRUMBS), failed },
+            },
+            new Date(at),
+          );
+        });
+        request.log.warn(`agent ${agent.id}: ${queued.length} deployment(s) failed: the agent reports no host-write record (agent_too_old)`);
       }
     }
 
@@ -504,9 +817,22 @@ export function registerAgentRoutes(
       .limit(20)
       .all();
     // One queued before deployments were checked at creation may be too
-    // large for any answer the agent reads: failed, so the rest move on.
+    // large for any answer the agent reads, or (queued before the host path
+    // rules) write where the rules refuse: failed, so the rest move on. The
+    // rules apply whatever the agent's release: one without host-write
+    // records would write the file without checking its path.
     const deliverable: typeof pending = [];
     for (const d of pending) {
+      const refused = deploymentPathRefusal(agent.platform, d.targetDir, d.filename);
+      if (refused !== null) {
+        const why = refused.body.reason ?? refused.body.error;
+        db.update(agentDeployments)
+          .set({ status: "failed", error: `refused by the host path rules: ${why}`, completedAt: atIso })
+          .where(and(eq(agentDeployments.id, d.id), eq(agentDeployments.status, "pending")))
+          .run();
+        request.log.warn(`agent ${agent.id}: deployment ${d.id} failed: refused by the host path rules: ${why}`);
+        continue;
+      }
       if ((d.payloadLength ?? 0) <= MAX_HEARTBEAT_ANSWER_BYTES) {
         deliverable.push(d);
         continue;
@@ -527,7 +853,9 @@ export function registerAgentRoutes(
     // rest go on later beats; an owed file left without its bytes is late,
     // not undelivered, and the agent asks for it again.
     const pollSeconds = pollIntervalSeconds();
-    const base = Buffer.byteLength(JSON.stringify({ poll_interval_seconds: pollSeconds, sensors, deployments: [] }));
+    const base = Buffer.byteLength(
+      JSON.stringify({ poll_interval_seconds: pollSeconds, sensors: delivered, deployments: [], removals }),
+    );
     const fit = packAnswer(
       base,
       deliverable.map(({ payloadLength, ...meta }, i) => deploymentSize(meta, payloadLength, i === 0)),
@@ -554,8 +882,9 @@ export function registerAgentRoutes(
 
     return reply.send({
       poll_interval_seconds: pollSeconds,
-      sensors,
+      sensors: delivered,
       deployments,
+      removals,
     });
   });
 
@@ -577,6 +906,7 @@ export function registerAgentRoutes(
         status: agents.status,
         lastSeenAt: agents.lastSeenAt,
         reenrollUntil: agents.reenrollUntil,
+        hostWrites: agents.hostWrites,
       })
       .from(agents)
       .all();
@@ -590,6 +920,7 @@ export function registerAgentRoutes(
       status: agentStatus(a.lastSeenAt),
       // Only a window still open: a passed one admits nothing.
       reenrollUntil: a.reenrollUntil !== null && a.reenrollUntil > nowIso ? a.reenrollUntil : null,
+      hostWrites: readHostWrites(a.hostWrites),
       sensors: (() => {
         // The same order and budget as a heartbeat, so `undelivered` is
         // what the agent's next heartbeat leaves out.
@@ -635,15 +966,29 @@ export function registerAgentRoutes(
     if (!db.select({ id: agents.id }).from(agents).where(eq(agents.id, id)).get()) {
       return reply.notFound("agent not found");
     }
-    db.transaction((tx) => {
+    const orphaned = db.transaction((tx) => {
       tx.delete(agentSensors).where(eq(agentSensors.agentId, id)).run();
       tx.delete(agents).where(eq(agents.id, id)).run();
       // No longer watched: what the monitor kept about it goes with it.
       monitor.forgetAgent(tx, id);
+      // Its breadcrumbs stay (they still attribute) and are orphaned: no
+      // agent is left to remove their files.
+      return orphanBreadcrumbsOfAgent(tx, id, new Date(now()));
     });
     lastUndelivered.delete(id);
     withoutDecoyHave.delete(id);
-    return reply.send({ ok: true });
+    lastOverCap.delete(id);
+    if (orphaned.length === 0) return reply.send({ ok: true });
+    const note =
+      `${orphaned.length} breadcrumb(s) planted by this agent are now orphaned: their files stay on its host, ` +
+      "and this console can no longer remove them; remove them on the host by hand (GET /api/v1/breadcrumbs lists their paths)";
+    request.audit.detail = {
+      breadcrumbsOrphaned: orphaned.length,
+      breadcrumbs: orphaned.slice(0, AUDIT_LISTED_BREADCRUMBS),
+      breadcrumbsNotListed: Math.max(0, orphaned.length - AUDIT_LISTED_BREADCRUMBS),
+      note,
+    };
+    return reply.send({ ok: true, breadcrumbsOrphaned: orphaned.length, note });
   });
 
   // Replace the sensor set for an agent.
@@ -666,6 +1011,92 @@ export function registerAgentRoutes(
       return reply.badRequest(describeIssues(parsed.error.issues));
     }
     request.audit.detail = sensorSaveDetail(parsed.data.sensors);
+    // Breadcrumbs are delivered beside the saved set and count toward its 64.
+    const crumbCount = activeBreadcrumbCount(db, id);
+    if (parsed.data.sensors.length + crumbCount > MAX_AGENT_SENSORS) {
+      return reply.badRequest(
+        `${parsed.data.sensors.length} sensors and ${crumbCount} breadcrumbs are over the ${MAX_AGENT_SENSORS} an agent runs; ` +
+          "retire breadcrumbs or remove sensors",
+      );
+    }
+    // A planted_credential sensor writes its file at config.path: the host
+    // path rules for the agent's platform must accept it. The whole set is
+    // checked, so an entry saved before the rules (the console sends it back
+    // with every save) is named with its reason rather than silently kept.
+    // file_watch paths are only read, and are not checked.
+    for (const [i, s] of parsed.data.sensors.entries()) {
+      if (s.kind !== "planted_credential") continue;
+      const path = s.config["path"];
+      if (typeof path !== "string") {
+        request.audit.detail = { ...request.audit.detail, path_refused: { sensor: i, reason: "not_a_string" } };
+        return reply.badRequest(
+          `sensors.${i}.config.path: a planted_credential sensor writes its file at this path, which must be given as a string`,
+        );
+      }
+      const refused = hostPathRefusal(agent.platform, path);
+      if (refused !== null) {
+        request.audit.detail = {
+          ...request.audit.detail,
+          path_refused: { sensor: i, reason: refused.body.reason ?? refused.body.error },
+        };
+        return reply.code(refused.status).send({
+          ...refused.body,
+          message:
+            `sensors.${i}.config.path: ${refused.body.message}; ` +
+            "this planted_credential sensor writes its file there: change its path or remove it, then save again",
+        });
+      }
+    }
+    // An agent without a host-write record (of an earlier release, or not
+    // heard from since it was enrolled: noHostWriteRecord) may be one that
+    // writes a planted_credential's file only where nothing is, but creates
+    // its directories anywhere and follows a link at its path: an enabled
+    // one is refused unless it is one already
+    // saved enabled with the same path, content and label (sent back as it
+    // is, as the console does), which is kept and still delivered. A disabled
+    // one is saved: that release runs no disabled sensor.
+    if (readHostWrites(agent.hostWrites) === null) {
+      const kept = new Set(
+        db
+          .select({ config: agentSensors.config })
+          .from(agentSensors)
+          .where(
+            and(eq(agentSensors.agentId, id), eq(agentSensors.kind, "planted_credential"), eq(agentSensors.enabled, true)),
+          )
+          .all()
+          .map((x) => plantedIdentity(x.config)),
+      );
+      for (const [i, s] of parsed.data.sensors.entries()) {
+        if (s.kind !== "planted_credential" || !s.enabled || kept.has(plantedIdentity(s.config))) continue;
+        request.audit.detail = { ...request.audit.detail, error: "agent_too_old", sensor: i };
+        return reply.code(409).send({
+          error: "agent_too_old",
+          message: `sensors.${i}: ${noHostWriteRecord(
+            EARLIER_PLANTED_WRITER,
+            "a new or changed planted_credential sensor is accepted once it reports one: upgrade it, or wait for its first heartbeat",
+          )}`,
+        });
+      }
+    }
+    // The agent will not remove a breadcrumb's file while an enabled
+    // planted_credential or file_watch sensor uses its path (or a file_watch
+    // its directory), and a sensor's file there would collide with it: a
+    // breadcrumb that is not final keeps its path.
+    const host = hostPlatformOf(agent.platform);
+    const crumbPaths = host === null ? [] : pathsInUse(db, id);
+    for (const [i, s] of parsed.data.sensors.entries()) {
+      const path = s.config["path"];
+      if (host === null || !s.enabled || typeof path !== "string") continue;
+      const hit = crumbPaths.find((b) => sensorUsesPath(host, s.kind, path, b.path));
+      if (hit === undefined) continue;
+      request.audit.detail = { ...request.audit.detail, error: "breadcrumb_path", sensor: i, breadcrumb: hit.id };
+      return reply.code(409).send({
+        error: "breadcrumb_path",
+        message:
+          `sensors.${i}.config.path: breadcrumb ${hit.id} has its file at ${hit.path}, which this ${s.kind} sensor would ` +
+          "use: retire or abandon the breadcrumb first, or choose another path",
+      });
+    }
     const stampAt = new Date(now());
     // The token files of all the agent's sensors share one budget.
     const budget = decoyBudget();
@@ -750,13 +1181,18 @@ export function registerAgentRoutes(
     const parsed = z
       .object({
         token_id: z.string().min(1),
-        target_dir: z.string().min(1).max(200),
+        target_dir: z.string().min(1).max(DEPLOY_TARGET_DIR_MAX),
       })
       .safeParse(request.body);
     if (!parsed.success) {
       return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
     }
-    if (!db.select({ id: agents.id }).from(agents).where(eq(agents.id, id)).get()) {
+    const agent = db
+      .select({ id: agents.id, platform: agents.platform, hostWrites: agents.hostWrites })
+      .from(agents)
+      .where(eq(agents.id, id))
+      .get();
+    if (!agent) {
       return reply.notFound("agent not found");
     }
     const token = db.select().from(tokens).where(eq(tokens.id, parsed.data.token_id)).get();
@@ -774,6 +1210,42 @@ export function registerAgentRoutes(
     const deployment = buildDeployment(db, token.id, token.type);
     if (!deployment) {
       return reply.badRequest("token has no deployable artifact (no file, no URL)");
+    }
+    // The file it writes, target_dir/filename, by the host path rules of
+    // the agent's platform; checked again when a heartbeat delivers it.
+    const refused = deploymentPathRefusal(agent.platform, parsed.data.target_dir, deployment.filename);
+    if (refused !== null) {
+      request.audit.detail = { error: refused.body.error, ...(refused.body.reason ? { reason: refused.body.reason } : {}) };
+      return reply.code(refused.status).send(refused.body);
+    }
+    // An agent without a host-write record (of an earlier release, or not
+    // heard from since it was enrolled) may be one that would overwrite a
+    // file at the path: nothing is queued for it.
+    if (readHostWrites(agent.hostWrites) === null) {
+      request.audit.detail = { error: "agent_too_old" };
+      return reply.code(409).send({
+        error: "agent_too_old",
+        message: noHostWriteRecord(
+          EARLIER_DEPLOY_WRITER,
+          "a deployment is accepted once it reports one: upgrade it, or wait for its first heartbeat",
+        ),
+      });
+    }
+    // Not over the file of a breadcrumb that is not final: the agent's
+    // writer would replace it, and its sensor report the change.
+    const platform = hostPlatformOf(agent.platform);
+    if (platform !== null) {
+      const written = comparablePath(platform, joinHostPath(platform, parsed.data.target_dir, deployment.filename));
+      const hit = pathsInUse(db, id).find((b) => comparablePath(platform, b.path) === written);
+      if (hit !== undefined) {
+        request.audit.detail = { error: "breadcrumb_path", breadcrumb: hit.id };
+        return reply.code(409).send({
+          error: "breadcrumb_path",
+          message:
+            `breadcrumb ${hit.id} has its file at ${hit.path}, which this deployment would write: ` +
+            "retire or abandon the breadcrumb first, or deploy to another directory",
+        });
+      }
     }
     // A heartbeat answer carries at most MAX_HEARTBEAT_ANSWER_BYTES, and
     // one deployment at least: a larger one could never reach the agent.
@@ -816,6 +1288,7 @@ export function registerAgentRoutes(
         url: agentDeployments.url,
         status: agentDeployments.status,
         error: agentDeployments.error,
+        note: agentDeployments.note,
         createdAt: agentDeployments.createdAt,
         completedAt: agentDeployments.completedAt,
       })
@@ -831,7 +1304,7 @@ export function registerAgentRoutes(
  * Let the agent report against the token (POST /incidents). Kept when the
  * sensor or deployment that bound it goes; removed only with the agent.
  */
-function bindToken(tx: DbOrTx, agentId: string, tokenId: string, assignedAt: string): void {
+export function bindToken(tx: DbOrTx, agentId: string, tokenId: string, assignedAt: string): void {
   tx.insert(agentTokens).values({ agentId, tokenId, assignedAt }).onConflictDoNothing().run();
 }
 

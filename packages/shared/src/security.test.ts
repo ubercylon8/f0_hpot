@@ -36,7 +36,7 @@ describe("vocabulary", () => {
   it("names the captured credential fields", () =>
     expect([...CAPTURED_CREDENTIAL_FIELDS]).toEqual(["password", "hashcat"]));
 
-  it("has 49 audit actions", () => expect(auditActionSchema.options).toHaveLength(49));
+  it("has 55 audit actions", () => expect(auditActionSchema.options).toHaveLength(55));
 
   it("requires a role when creating a key", () => {
     const p = (v: unknown) => accessKeyCreateInputSchema.safeParse(v).success;

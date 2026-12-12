@@ -3,6 +3,7 @@ import { NavLink, Outlet, useNavigate } from "react-router-dom";
 import {
   Bell,
   Crosshair,
+  Footprints,
   Keyboard,
   LayoutDashboard,
   LogOut,
@@ -34,6 +35,7 @@ const NAV: { to: string; label: string; icon: typeof Settings; end: boolean; per
   { to: "/tokens", label: "Tokens", icon: Crosshair, end: false },
   { to: "/incidents", label: "Incidents", icon: Siren, end: false },
   { to: "/agents", label: "Agents", icon: Server, end: false },
+  { to: "/breadcrumbs", label: "Breadcrumbs", icon: Footprints, end: false },
   { to: "/channels", label: "Alert Channels", icon: Bell, end: false },
   { to: "/audit", label: "Audit", icon: ScrollText, end: false, permission: "audit:read" },
   { to: "/settings", label: "Settings", icon: Settings, end: false },

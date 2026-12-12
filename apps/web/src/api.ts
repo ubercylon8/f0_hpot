@@ -4,6 +4,10 @@ const LEGACY_KEY_STORAGE = "f0_api_key";
 
 export type { DashboardStats } from "@f0/deception-shared";
 import {
+  breadcrumbAbandonSchema,
+  breadcrumbListSchema,
+  breadcrumbRevealSchema,
+  breadcrumbSchema,
   credentialRevealSchema,
   type AccessKeyCreateInput,
   type AccessKeyRow,
@@ -11,12 +15,20 @@ import {
   type AlertChannelFilter,
   type AuditPage,
   type AuditQuery,
+  type Breadcrumb,
+  type BreadcrumbAbandon,
+  type BreadcrumbPlant,
+  type BreadcrumbReveal,
+  type IncidentBreadcrumb,
+  incidentBreadcrumbSchema,
   type CapturedEntry,
   type ChannelHealth,
   type CredentialReveal,
   type DashboardStats,
   type DeliveryStatus,
+  type HostWriteStatus,
   type Incident as IncidentShape,
+  type IncidentSeverity,
   type MeResponse,
   type PipelineStatus,
   type RetentionStatus,
@@ -75,11 +87,17 @@ export class ApiError extends Error {
   readonly status: number;
   /** The `error` field of the body: `nothing_captured`, `Not Found`, …; null when absent. */
   readonly code: string | null;
-  constructor(status: number, message: string, code: string | null) {
+  /** The body's `reason` (a `path_refused`'s rule: `denied`, `too_long`, …); null when absent. */
+  readonly reason: string | null;
+  /** The body's `message` alone, without the status; the raw body when it had none. */
+  readonly detail: string;
+  constructor(status: number, message: string, code: string | null, reason: string | null = null) {
     super(`${status}: ${message}`);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
+    this.reason = reason;
+    this.detail = message;
   }
 }
 
@@ -132,7 +150,7 @@ export interface Incident {
   id: string;
   tokenId: string;
   tokenType?: string;
-  severity: "low" | "medium" | "high";
+  severity: IncidentSeverity;
   acknowledged: boolean;
   event: {
     kind: string;
@@ -162,6 +180,19 @@ export interface Incident {
   agentId?: IncidentShape["agentId"];
   /** GET /incidents/:id only: the reporting agent while it is enrolled, else null. */
   agent?: IncidentShape["agent"];
+  /**
+   * The breadcrumb the captured credential came from, as found at ingest;
+   * null or absent when none. Read it with `incidentBreadcrumbOf`, which
+   * drops a malformed one.
+   */
+  breadcrumb?: unknown;
+}
+
+/** An incident's breadcrumb link, checked against the shared schema; null when there is none or it does not fit. */
+export function incidentBreadcrumbOf(incident: Pick<Incident, "breadcrumb">): IncidentBreadcrumb | null {
+  if (incident.breadcrumb == null) return null;
+  const parsed = incidentBreadcrumbSchema.safeParse(incident.breadcrumb);
+  return parsed.success ? parsed.data : null;
 }
 
 export type { CapturedEntry };
@@ -201,8 +232,16 @@ export interface AgentRow {
   lastSeenAt: string | null;
   /** Until when an enrollment under this hostname may replace the agent's key; null when closed. */
   reenrollUntil: string | null;
+  /**
+   * The agent's host writer as its last heartbeat reported it; null: it has
+   * not reported one (a release before host-write records); absent from an
+   * older API. Its `error` is the agent's text.
+   */
+  hostWrites?: HostWriteStatus | null;
   sensors: SensorRow[];
 }
+
+export type { Breadcrumb, BreadcrumbAbandon, BreadcrumbPlant, BreadcrumbReveal, HostWriteStatus, IncidentBreadcrumb };
 
 export interface AlertChannel {
   id: string;
@@ -230,7 +269,7 @@ export interface ChannelDelivery {
   id: string;
   alertId: string;
   kind: "incident" | "digest" | "system";
-  severity: "low" | "medium" | "high";
+  severity: IncidentSeverity;
   status: DeliveryStatus;
   attempts: number;
   lastError: string | null;
@@ -309,7 +348,10 @@ export interface DeploymentRow {
   filename: string;
   url: string | null;
   status: "pending" | "done" | "failed";
+  /** A failure's text, as the agent sent it (`path refused (<reason>): …`). */
   error: string | null;
+  /** A success's note, as the agent sent it (`already_present: …`); absent from an older API. */
+  note?: string | null;
   createdAt: string;
   completedAt: string | null;
 }
@@ -324,6 +366,11 @@ export interface CodeSignCertRow {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  return (await (await response(path, init)).json()) as T;
+}
+
+/** `request`, with the answer's headers (a capped list's x-total-count). */
+async function response(path: string, init?: RequestInit): Promise<Response> {
   // No Authorization header: the session cookie (HttpOnly, Path=/api)
   // authenticates every same-origin request.
   const res = await fetch(`${BASE}${path}`, {
@@ -341,7 +388,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     // Fastify error bodies are JSON with a message field — surface that,
     // not the raw blob (e.g. channel test failures).
     let message = body;
-    let parsed: { message?: unknown; error?: unknown; permission?: unknown } = {};
+    let parsed: { message?: unknown; error?: unknown; permission?: unknown; reason?: unknown } = {};
     try {
       parsed = JSON.parse(body) as typeof parsed;
       if (typeof parsed.message === "string" && parsed.message) message = parsed.message;
@@ -356,9 +403,24 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
         "Request refused: it did not come from this console. Reload the page and try again.",
       );
     }
-    throw new ApiError(res.status, message, typeof parsed.error === "string" ? parsed.error : null);
+    throw new ApiError(
+      res.status,
+      message,
+      typeof parsed.error === "string" ? parsed.error : null,
+      typeof parsed.reason === "string" ? parsed.reason : null,
+    );
   }
-  return (await res.json()) as T;
+  return res;
+}
+
+/**
+ * `value` read with `schema`: keys the schema does not name are dropped. A
+ * value that does not fit throws, without quoting it.
+ */
+function parsedAnswer<T>(schema: { safeParse(v: unknown): { success: true; data: T } | { success: false } }, value: unknown): T {
+  const parsed = schema.safeParse(value);
+  if (!parsed.success) throw new Error("The server's answer was not understood.");
+  return parsed.data;
 }
 
 /**
@@ -508,7 +570,16 @@ export const api = {
     request<{ reenrollUntil: string }>(`/agents/${agentId}/reenroll`, { method: "POST" }),
   patchAgent: (id: string, memo: string | null) =>
     request(`/agents/${id}`, { method: "PATCH", body: JSON.stringify({ memo }) }),
-  deleteAgent: (id: string) => request(`/agents/${id}`, { method: "DELETE" }),
+  /**
+   * Retire an agent (agents:write). The answer says how many of its
+   * breadcrumbs were orphaned (their files stay on its host); a count that
+   * is missing or not a count reads as null.
+   */
+  deleteAgent: async (id: string): Promise<{ breadcrumbsOrphaned: number | null }> => {
+    const r = await request<unknown>(`/agents/${encodeURIComponent(id)}`, { method: "DELETE" });
+    const n = typeof r === "object" && r !== null ? (r as { breadcrumbsOrphaned?: unknown }).breadcrumbsOrphaned : undefined;
+    return { breadcrumbsOrphaned: typeof n === "number" && Number.isSafeInteger(n) && n >= 0 ? n : null };
+  },
   deployToAgent: (agentId: string, tokenId: string, targetDir: string) =>
     request<{ id: string }>(`/agents/${agentId}/deploy`, {
       method: "POST",
@@ -516,6 +587,81 @@ export const api = {
     }),
   listAgentDeployments: (agentId: string) =>
     request<DeploymentRow[]>(`/agents/${agentId}/deployments`),
+  /**
+   * Every agent's breadcrumbs (or one agent's, some states), newest first,
+   * at most 500; `total` is how many match (null from an API that does not
+   * say), so a cut list can say so. Never a password.
+   */
+  listBreadcrumbs: async (filter: { agent?: string; states?: readonly string[] } = {}): Promise<{
+    rows: Breadcrumb[];
+    total: number | null;
+  }> => {
+    const query = new URLSearchParams();
+    if (filter.agent !== undefined) query.set("agent", filter.agent);
+    if (filter.states !== undefined && filter.states.length > 0) query.set("state", filter.states.join(","));
+    const qs = query.toString();
+    const res = await response(`/breadcrumbs${qs ? `?${qs}` : ""}`);
+    const total = res.headers.get("x-total-count");
+    return {
+      rows: parsedAnswer(breadcrumbListSchema, await res.json()),
+      total: total !== null && /^\d{1,9}$/.test(total) ? Number(total) : null,
+    };
+  },
+  /**
+   * The breadcrumbs `agentId` planted, never a password: those not in a
+   * final state first, then the final ones, each newest first, at most 500;
+   * `total` is how many the agent has (`x-total-count`), null when the API
+   * did not say.
+   */
+  listAgentBreadcrumbs: async (agentId: string): Promise<{ rows: Breadcrumb[]; total: number | null }> => {
+    const res = await response(`/agents/${encodeURIComponent(agentId)}/breadcrumbs`);
+    const total = res.headers.get("x-total-count");
+    return {
+      rows: parsedAnswer(breadcrumbListSchema, await res.json()),
+      total: total !== null && /^\d{1,9}$/.test(total) ? Number(total) : null,
+    };
+  },
+  /**
+   * Plant a breadcrumb (agents:write). The API generates its password and
+   * answers the row without it. Throws ApiError naming the refusal in `code`
+   * (`path_refused` with `reason`, `target_invalid`, `username_in_use`, …).
+   */
+  plantBreadcrumb: async (agentId: string, body: BreadcrumbPlant): Promise<Breadcrumb> =>
+    parsedAnswer(
+      breadcrumbSchema,
+      await request<unknown>(`/agents/${encodeURIComponent(agentId)}/breadcrumbs`, {
+        method: "POST",
+        body: JSON.stringify(body),
+      }),
+    ),
+  /** Ask the planting agent to remove the file (on its next heartbeat): the row turns `retiring`. */
+  retireBreadcrumb: async (id: string): Promise<Breadcrumb> =>
+    parsedAnswer(
+      breadcrumbSchema,
+      await request<unknown>(`/breadcrumbs/${encodeURIComponent(id)}/retire`, { method: "POST" }),
+    ),
+  /**
+   * Give up a retirement that was refused or never confirmed (agents:write;
+   * from `retire_refused` or `retiring`): the breadcrumb turns `abandoned`,
+   * final; its file stays on the host, or may. `note` says so in the API's
+   * words, with the refusal's code (`unconfirmed` from `retiring`), never
+   * the agent's text: that stays in the breadcrumb's `stateError`.
+   */
+  abandonBreadcrumb: async (id: string): Promise<BreadcrumbAbandon> =>
+    parsedAnswer(
+      breadcrumbAbandonSchema,
+      await request<unknown>(`/breadcrumbs/${encodeURIComponent(id)}/abandon`, { method: "POST" }),
+    ),
+  /**
+   * A breadcrumb's password (credentials:reveal, audited, limited with the
+   * incident reveals). The caller holds it in component state only, as
+   * revealIncident's callers do.
+   */
+  revealBreadcrumb: async (id: string): Promise<BreadcrumbReveal> =>
+    parsedAnswer(
+      breadcrumbRevealSchema,
+      await request<unknown>(`/breadcrumbs/${encodeURIComponent(id)}/reveal`, { method: "POST" }),
+    ),
   listReleaseKeys: () => request<ReleaseKeyRow[]>("/release-keys"),
   createReleaseKey: (label: string) =>
     request<ReleaseKeyRow>("/release-keys", {

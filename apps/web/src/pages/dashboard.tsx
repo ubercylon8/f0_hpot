@@ -15,10 +15,12 @@ import {
   YAxis,
 } from "recharts";
 import { Activity, Crosshair, DownloadCloud, Server, ShieldAlert, ShieldCheck, Siren } from "lucide-react";
+import type { IncidentSeverity } from "@f0/deception-shared";
 import { api, type AgentRow, type AlertChannel, type DashboardStats, type Incident, type ServerStatus, type TokenRow } from "../api.js";
 import { usePoll } from "@/lib/use-poll";
 import { incidentSummary } from "@/lib/incident";
 import { InertText } from "@/lib/inert-text";
+import { SEVERITIES_HIGHEST_FIRST } from "@/lib/severity";
 import { timeAgo } from "@/lib/time";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { SeverityBadge } from "@/components/SeverityBadge";
@@ -28,11 +30,18 @@ import { cn } from "@/lib/utils";
 
 const ACCENT = "var(--color-accent)";
 const MUTED = "var(--color-faint)";
-const SEVERITY_FILL = {
+/**
+ * Each severity's chart colour; a record, so a new level must be given one.
+ * Critical and high share the danger tone (no new token): critical's slice
+ * and dot are ringed in the foreground colour to tell them apart.
+ */
+const SEVERITY_FILL: Record<IncidentSeverity, string> = {
+  critical: "var(--color-danger)",
   high: "var(--color-danger)",
   medium: "var(--color-warning)",
   low: "var(--color-info)",
-} as const;
+};
+const RINGED: ReadonlySet<IncidentSeverity> = new Set(["critical"]);
 
 function Kpi({
   label,
@@ -77,8 +86,9 @@ function Kpi({
   );
 }
 
-/** "Act now" strip: open auth, failing channels, offline agents,
- *  pending deployments, high-severity unacked. All-clear when quiet. */
+/** "Act now" strip: unacked critical first, then open auth, failing
+ *  channels, offline agents, pending deployments, high-severity unacked.
+ *  All-clear when quiet. */
 function AttentionCard({
   status,
   channels,
@@ -91,6 +101,13 @@ function AttentionCard({
   stats: DashboardStats;
 }) {
   const items: { text: string; to: string; tone: "danger" | "warn" }[] = [];
+  if (stats.unackedBySeverity.critical > 0) {
+    items.push({
+      text: `${stats.unackedBySeverity.critical} critical incident(s) unacknowledged`,
+      to: "/incidents?severity=critical",
+      tone: "danger",
+    });
+  }
   if (status.authOpenMode) {
     items.push({ text: "API is in open mode — no authentication", to: "/settings", tone: "danger" });
   }
@@ -250,7 +267,7 @@ function Timeline({ data }: { data: DashboardStats["timeline"] }) {
 }
 
 function SeverityDonut({ bySeverity }: { bySeverity: DashboardStats["bySeverity"] }) {
-  const rows = (["high", "medium", "low"] as const)
+  const rows = SEVERITIES_HIGHEST_FIRST
     .map((name) => ({ name, value: bySeverity[name] }))
     .filter((r) => r.value > 0);
   const total = rows.reduce((n, r) => n + r.value, 0);
@@ -276,7 +293,11 @@ function SeverityDonut({ bySeverity }: { bySeverity: DashboardStats["bySeverity"
                   strokeWidth={0}
                 >
                   {rows.map((r) => (
-                    <Cell key={r.name} fill={SEVERITY_FILL[r.name]} />
+                    <Cell
+                      key={r.name}
+                      fill={SEVERITY_FILL[r.name]}
+                      {...(RINGED.has(r.name) ? { stroke: "var(--color-foreground)", strokeWidth: 1.5 } : {})}
+                    />
                   ))}
                 </Pie>
                 <ChartTooltip
@@ -297,14 +318,17 @@ function SeverityDonut({ bySeverity }: { bySeverity: DashboardStats["bySeverity"
           </div>
         )}
         {total > 0 && (
-          <div className="mt-3 flex justify-center gap-4">
-            {(["high", "medium", "low"] as const).map((s) => (
+          <div className="mt-3 flex flex-wrap justify-center gap-x-4 gap-y-1">
+            {SEVERITIES_HIGHEST_FIRST.map((s) => (
               <Link
                 key={s}
                 to={`/incidents?severity=${s}`}
                 className="flex items-center gap-1.5 text-xs text-muted hover:text-accent"
               >
-                <span className="h-2 w-2 rounded-full" style={{ background: SEVERITY_FILL[s] }} />
+                <span
+                  className={cn("h-2 w-2 rounded-full", RINGED.has(s) && "ring-1 ring-foreground")}
+                  style={{ background: SEVERITY_FILL[s] }}
+                />
                 {s} {bySeverity[s]}
               </Link>
             ))}
@@ -584,9 +608,11 @@ export function DashboardPage() {
               label="Unacknowledged"
               value={stats.incidents.unacked}
               sub={
-                stats.unackedBySeverity.high > 0
-                  ? `${stats.unackedBySeverity.high} high severity`
-                  : "needs triage"
+                stats.unackedBySeverity.critical > 0
+                  ? `${stats.unackedBySeverity.critical} critical`
+                  : stats.unackedBySeverity.high > 0
+                    ? `${stats.unackedBySeverity.high} high severity`
+                    : "needs triage"
               }
               icon={ShieldAlert}
               alert={stats.incidents.unacked > 0}

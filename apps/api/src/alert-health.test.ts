@@ -387,6 +387,22 @@ describe("channel health", () => {
       expect(s.sentTo(URL_A).length).toBe(before + 1);
     }));
 
+  it("a backlog with a critical alert is summarized as critical, critical counted first", () =>
+    withServer(async (s) => {
+      await s.makeAFailing();
+      Array.from({ length: 25 }, (_, i) =>
+        s.enqueue([s.chA], i === 3 ? "critical" : i < 6 ? "high" : "medium", { tokenId: "tok_a" }),
+      );
+      await s.recoverA();
+      const before = s.sentTo(URL_A).length;
+      await s.tickAfter(0);
+      const next = s.sentTo(URL_A).slice(before);
+      expect(next).toHaveLength(1);
+      expect(next[0]?.payload.system?.code).toBe("backlog_summary");
+      expect(next[0]?.payload.severity).toBe("critical");
+      expect(next[0]?.payload.system?.message ?? "").toContain("(critical 1, high 5, medium 19)");
+    }));
+
   it("a summary names the top five tokens, counts digests once, and counts the rest", () =>
     withServer(async (s) => {
       await s.makeAFailing();

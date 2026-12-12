@@ -1,6 +1,6 @@
 import { and, desc, eq, gte, isNotNull, sql, type SQL } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
-import type { DashboardStats } from "@f0/deception-shared";
+import type { DashboardStats, IncidentSeverity } from "@f0/deception-shared";
 import type { Db } from "../db/index.js";
 import { agentDeployments, agents, incidents, tokens } from "../db/schema.js";
 import { isOnline } from "../agent-status.js";
@@ -54,22 +54,18 @@ export function registerStatsRoutes(app: FastifyInstance, db: Db): void {
       return { day, count: byDay.get(day) ?? 0 };
     });
 
-    const severityRows = db
-      .select({ severity: incidents.severity, count: sql<number>`count(*)` })
-      .from(incidents)
-      .groupBy(incidents.severity)
-      .all();
-    const sevCount = (s: string) =>
-      severityRows.find((r) => r.severity === s)?.count ?? 0;
-
-    const unackedSevRows = db
-      .select({ severity: incidents.severity, count: sql<number>`count(*)` })
-      .from(incidents)
-      .where(eq(incidents.acknowledged, false))
-      .groupBy(incidents.severity)
-      .all();
-    const unackedSevCount = (s: string) =>
-      unackedSevRows.find((r) => r.severity === s)?.count ?? 0;
+    // One count per severity, as a record over the type: a level added to
+    // the enum and not counted here fails to compile.
+    const bySeverity = (where?: SQL): Record<IncidentSeverity, number> => {
+      const rows = db
+        .select({ severity: incidents.severity, count: sql<number>`count(*)` })
+        .from(incidents)
+        .where(where)
+        .groupBy(incidents.severity)
+        .all();
+      const n = (s: IncidentSeverity) => rows.find((r) => r.severity === s)?.count ?? 0;
+      return { low: n("low"), medium: n("medium"), high: n("high"), critical: n("critical") };
+    };
 
     const deploymentRows = db
       .select({ status: agentDeployments.status, count: sql<number>`count(*)` })
@@ -139,16 +135,8 @@ export function registerStatsRoutes(app: FastifyInstance, db: Db): void {
       },
       agents: { total: agentRows.length, online },
       timeline,
-      bySeverity: {
-        low: sevCount("low"),
-        medium: sevCount("medium"),
-        high: sevCount("high"),
-      },
-      unackedBySeverity: {
-        low: unackedSevCount("low"),
-        medium: unackedSevCount("medium"),
-        high: unackedSevCount("high"),
-      },
+      bySeverity: bySeverity(),
+      unackedBySeverity: bySeverity(eq(incidents.acknowledged, false)),
       deployments: { pending: depCount("pending"), failed: depCount("failed") },
       byType,
       topSourceIps,

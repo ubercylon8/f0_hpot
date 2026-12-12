@@ -29,7 +29,9 @@ f0_hpot runs two halves into one pipeline:
   itself is the sensor, and a public gateway catches the reach-back.
 - **Endpoint agents** run emulated honeypots (SSH, SMB, RDP, fake HTTP
   login) and local detectors (planted credentials, file-access watches) on
-  hosts you control.
+  hosts you control. A breadcrumb, a file an agent plants on one host,
+  carries a credential made for it alone and points at a honeypot; when
+  that credential is used, the incident names the host it was taken from.
 
 Both converge on the same incident record and the same alert fan-out, so
 triage does not care which half fired. The gateway forwards *candidates*, never
@@ -37,7 +39,7 @@ verdicts: every gateway-forwarded event has to satisfy the token type's own
 match rules at the API before it becomes an incident, and the severity comes
 from that match. Agent detections take the other branch — a sensor that watched
 an SSH credential attempt has no artifact URL to match on, so it reports
-against a managed token id and carries its own severity; only an agent's own
+against a managed token id and carries its own severity, up to `high`; only an agent's own
 key takes that branch, and only for tokens that agent was given.
 [ARCHITECTURE.md](ARCHITECTURE.md) walks the whole flow and the invariants
 behind it.
@@ -58,8 +60,8 @@ protected, how, and what is not.
 |---|---|
 | `apps/gateway` | Public trigger catcher — HTTP catch-all, authoritative DNS, SMTP. The only thing that *should* face the internet, and the only component whose input is attacker-controlled. |
 | `apps/api` | Trigger authority and source of truth: tokens, incidents, agents, alert channels, access keys and roles, the audit log. Fastify + Drizzle + SQLite (WAL). |
-| `apps/web` | React 19 + Vite + Tailwind console: dashboard, tokens, incidents, agents, alert channels, audit, settings. |
-| `apps/mcp` | MCP server over stdio and streamable HTTP — 8 management and triage tools for an LLM client. |
+| `apps/web` | React 19 + Vite + Tailwind console: dashboard, tokens, incidents, agents, breadcrumbs, alert channels, audit, settings. |
+| `apps/mcp` | MCP server over stdio and streamable HTTP — 9 management and triage tools for an LLM client. |
 | `agent/` | Go endpoint agent: enroll, heartbeat, fleet-managed sensors. Runs as a systemd unit or a Windows SCM service, with Ed25519-signed self-update and a 5-platform cross-build. |
 | `packages/tokens-core` | The 16 token types, each a single `TokenTypeDefinition` pairing `generate()` with the `matchTrigger()` that detects it. |
 | `packages/shared` | zod schemas for shapes that cross app boundaries — validated against by the API and the console. |

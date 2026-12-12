@@ -23,7 +23,8 @@ import (
 	"sync"
 )
 
-// MaxValue bounds one stored value, read or written.
+// MaxValue bounds one stored value, read or written, in a store made by
+// Open or Memory.
 const MaxValue = 64 << 10
 
 // namePattern admits a plain file name: no separator, beginning and ending
@@ -53,15 +54,24 @@ type Store struct {
 	mu  sync.Mutex
 	dir string            // "" for a memory store
 	mem map[string][]byte // nil for a directory store
+	max int               // the largest value read or written, in bytes
 }
 
 // Open returns a store over dir, which must exist and be private to the
-// agent (config.KeysDir makes it so).
-func Open(dir string) *Store { return &Store{dir: dir} }
+// agent (config.KeysDir makes it so), holding values of at most MaxValue
+// bytes.
+func Open(dir string) *Store { return OpenSized(dir, MaxValue) }
+
+// OpenSized is Open with its own limit on a value's size, read or written.
+func OpenSized(dir string, maxValue int) *Store { return &Store{dir: dir, max: maxValue} }
 
 // Memory returns a store that keeps values in memory only: they last until
 // the process exits.
-func Memory() *Store { return &Store{mem: map[string][]byte{}} }
+func Memory() *Store { return &Store{mem: map[string][]byte{}, max: MaxValue} }
+
+// Dir is the directory the store keeps its values in; "" for a memory
+// store.
+func (s *Store) Dir() string { return s.dir }
 
 func checkName(name string) error {
 	stem, _, _ := strings.Cut(name, ".")
@@ -71,9 +81,9 @@ func checkName(name string) error {
 	return nil
 }
 
-func checkSize(name string, n int) error {
-	if n > MaxValue {
-		return fmt.Errorf("keys: %s: value of %d bytes is over the %d-byte limit", name, n, MaxValue)
+func (s *Store) checkSize(name string, n int) error {
+	if n > s.max {
+		return fmt.Errorf("keys: %s: value of %d bytes is over the %d-byte limit", name, n, s.max)
 	}
 	return nil
 }
@@ -138,7 +148,7 @@ func (s *Store) load(name string) ([]byte, error) {
 	if n := linkCount(fi); n > 1 {
 		return nil, fmt.Errorf("keys: %s has %d hard links", p, n)
 	}
-	if err := checkSize(name, int(min(fi.Size(), MaxValue+1))); err != nil {
+	if err := s.checkSize(name, int(min(fi.Size(), int64(s.max)+1))); err != nil {
 		return nil, err
 	}
 	f, err := os.Open(p)
@@ -156,11 +166,11 @@ func (s *Store) load(name string) ([]byte, error) {
 		}
 		log.Printf("keys: %s was readable by other accounts (mode %v); set back to 0600", p, perm)
 	}
-	data, err := io.ReadAll(io.LimitReader(f, MaxValue+1))
+	data, err := io.ReadAll(io.LimitReader(f, int64(s.max)+1))
 	if err != nil {
 		return nil, err
 	}
-	if err := checkSize(name, len(data)); err != nil {
+	if err := s.checkSize(name, len(data)); err != nil {
 		return nil, err
 	}
 	return data, nil
@@ -168,7 +178,7 @@ func (s *Store) load(name string) ([]byte, error) {
 
 // store writes data under name: to <name>.tmp, 0600, then renamed over it.
 func (s *Store) store(name string, data []byte) error {
-	if err := checkSize(name, len(data)); err != nil {
+	if err := s.checkSize(name, len(data)); err != nil {
 		return err
 	}
 	if s.mem != nil {

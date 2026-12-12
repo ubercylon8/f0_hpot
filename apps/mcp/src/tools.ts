@@ -8,9 +8,12 @@
  */
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { incidentIdSchema, tokenIdSchema, tokenTypeSchema } from "@f0/deception-shared";
+import { breadcrumbListSchema, breadcrumbStateSchema, incidentIdSchema, tokenIdSchema, tokenTypeSchema } from "@f0/deception-shared";
 
-type Api = <T>(path: string, init?: RequestInit) => Promise<T>;
+type Api = (<T>(path: string, init?: RequestInit) => Promise<T>) & {
+  /** A GET of a capped list, with the x-total-count the API sends (null when it sends none). */
+  listed: (path: string) => Promise<{ data: unknown; total: number | null }>;
+};
 
 /*
  * Ids come from a model that reads attacker-written incident data, so an id
@@ -33,7 +36,7 @@ export function pathSegment(value: string): string {
 const seg = pathSegment;
 
 function makeApi(apiBase: string, apiToken: string): Api {
-  return async function api<T>(path: string, init?: RequestInit): Promise<T> {
+  async function call(path: string, init?: RequestInit): Promise<{ data: unknown; headers: Headers }> {
     const res = await fetch(`${apiBase}/api/v1${path}`, {
       ...init,
       redirect: "manual",
@@ -46,8 +49,16 @@ function makeApi(apiBase: string, apiToken: string): Api {
     if (res.status >= 300 && res.status < 400) throw new Error(`API ${res.status}: redirect not followed`);
     const text = await res.text();
     if (!res.ok) throw new Error(`API ${res.status}: ${text.slice(0, 300)}`);
-    return (text ? JSON.parse(text) : {}) as T;
-  };
+    return { data: text ? (JSON.parse(text) as unknown) : {}, headers: res.headers };
+  }
+  const api = async <T,>(path: string, init?: RequestInit): Promise<T> => (await call(path, init)).data as T;
+  return Object.assign(api, {
+    listed: async (path: string) => {
+      const { data, headers } = await call(path);
+      const total = headers.get("x-total-count");
+      return { data, total: total !== null && /^\d{1,9}$/.test(total) ? Number(total) : null };
+    },
+  });
 }
 
 export function createServer(opts: { apiBase: string; apiToken: string }): McpServer {
@@ -56,7 +67,8 @@ export function createServer(opts: { apiBase: string; apiToken: string }): McpSe
     { instructions:
       "Management and triage tools for the f0_deception canarytoken/deception platform. " +
       "Use create_token to plant canaries, list_incidents/get_incident to triage alerts, " +
-      "list_agents for honeypot fleet status." },
+      "list_agents for honeypot fleet status, list_breadcrumbs for the decoy credentials planted on hosts " +
+      "(read only: planting, retiring and revealing a breadcrumb are the console's alone, and no tool returns its password)." },
   );
   registerTools(s, makeApi(opts.apiBase, opts.apiToken));
   return s;
@@ -156,6 +168,37 @@ s.tool(
   async () => ({
     content: [{ type: "text", text: JSON.stringify(await api("/agents"), null, 2) }],
   }),
+);
+
+// Read only, and deliberately the only breadcrumb tool: planting, retiring
+// and revealing stay in the console, where they are audited under a
+// person's role. The answer is parsed with the shared schema, so a field it
+// does not name (a password, a file) never reaches the model.
+s.tool(
+  "list_breadcrumbs",
+  "List breadcrumbs (planted decoy credentials) with their state, newest first; never their passwords. " +
+    "At most 500 are returned: `total` says how many match and `cut` whether some were left out (filter by state or agentId to see them).",
+  {
+    // The form enrollment makes (apps/api routes/agents.ts).
+    agentId: z.string().regex(/^agt_[0-9a-f]{16}$/, "not a valid agent id").optional()
+      .describe("Only the breadcrumbs this agent planted (agt_…)"),
+    // The states the API lists by (packages/shared breadcrumbStateSchema).
+    state: z.array(breadcrumbStateSchema).min(1).max(breadcrumbStateSchema.options.length).optional()
+      .describe("Only breadcrumbs in these states, e.g. [\"orphaned\", \"abandoned\"] for files left on hosts"),
+  },
+  async ({ agentId, state }) => {
+    const query = new URLSearchParams();
+    if (agentId !== undefined) query.set("agent", agentId);
+    if (state !== undefined) query.set("state", state.join(","));
+    const qs = query.toString();
+    const { data, total } = await api.listed(qs === "" ? "/breadcrumbs" : `/breadcrumbs?${qs}`);
+    const breadcrumbs = breadcrumbListSchema.parse(data);
+    const cut = total === null ? null : total > breadcrumbs.length;
+    const note = cut
+      ? `${breadcrumbs.length} of ${total}, newest first: the rest were left out; filter by state or agentId to see them`
+      : undefined;
+    return { content: [{ type: "text", text: JSON.stringify({ breadcrumbs, total, cut, ...(note ? { note } : {}) }) }] };
+  },
 );
 
 s.tool(

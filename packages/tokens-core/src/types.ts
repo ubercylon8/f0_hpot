@@ -1,5 +1,5 @@
 import type { ZodType } from "zod";
-import type { TriggerEvent } from "@f0/deception-shared";
+import type { IncidentSeverity, TriggerEvent } from "@f0/deception-shared";
 
 export interface TokenFileSpec {
   filename: string;
@@ -29,7 +29,8 @@ export type MatchResult =
   | { matched: false }
   | {
       matched: true;
-      severity: "low" | "medium" | "high";
+      /** The shared severity type; no shipped token type returns `critical`. */
+      severity: IncidentSeverity;
     };
 
 export interface TokenTypeDefinition<C = Record<string, unknown>> {

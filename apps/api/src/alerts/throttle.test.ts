@@ -145,6 +145,49 @@ describe("ThrottleStore", () => {
     expect(hit(7, "a", "low")).toBe(false);
   });
 
+  it("a critical hit escapes a throttle a high one set", () => {
+    expect(hit(0, "a", "high")).toBe(true);
+    expect(hit(1, "a", "high")).toBe(false);
+    expect(hit(2, "a", "critical")).toBe(true);
+    expect(hit(3, "a", "critical")).toBe(false);
+    expect(hit(4, "a", "high")).toBe(false);
+  });
+
+  it("a critical hit escapes a later window a run of high hits opened", () => {
+    expect(hit(0, "a", "high")).toBe(true);
+    expect(hit(1, "a", "high")).toBe(false);
+    expect(close(60)).toHaveLength(1);
+    expect(hit(61, "a", "high")).toBe(false);
+    expect(hit(62, "a", "critical")).toBe(true);
+    expect(hit(63, "a", "critical")).toBe(false);
+  });
+
+  it("a critical hit escapes the per-token ceiling", () => {
+    for (let i = 0; i < 10; i++) expect(hit(i, `203.0.113.${i + 1}`, "high")).toBe(true);
+    expect(hit(10, "203.0.113.50", "high")).toBe(false);
+    expect(hit(11, "203.0.113.51", "critical")).toBe(true);
+    expect(hit(12, "203.0.113.52", "critical")).toBe(false);
+  });
+
+  it("a digest of suppressed critical hits is critical", () => {
+    expect(hit(0, "a", "critical")).toBe(true);
+    hit(1, "a", "high");
+    hit(2, "a", "critical");
+    hit(3, "a", "low");
+    const [d] = close(60);
+    expect(d).toMatchObject({ severity: "critical", suppressedCount: 3 });
+  });
+
+  it("reads throttle rows stored before critical as before", () => {
+    // A row a release with three levels wrote: its strings are unchanged.
+    expect(hit(0, "a", "high")).toBe(true);
+    client.prepare("UPDATE alert_throttle SET max_severity_alerted = 'high', max_severity_suppressed = 'medium'").run();
+    expect(hit(1, "a", "high")).toBe(false);
+    expect(hit(2, "a", "critical")).toBe(true);
+    const [d] = close(60);
+    expect(d).toMatchObject({ severity: "high", suppressedCount: 1 });
+  });
+
   it("escalates in a later window too", () => {
     expect(hit(0, "a", "low")).toBe(true);
     expect(hit(10, "a", "low")).toBe(false);
@@ -256,6 +299,21 @@ describe("ThrottleStore", () => {
     hit(61, "a", "low");
     const [second] = close(360);
     expect(second).toMatchObject({ severity: "low", suppressedCount: 1, firstAt: iso(61) });
+  });
+
+  it("a hit let through (escalated or forced) leaves the digest's last suppressed incident and time", () => {
+    expect(hit(0, "a", "medium")).toBe(true);
+    expect(hit(1, "a", "medium")).toBe(false); // inc2: the last one suppressed
+    expect(hit(2, "a", "high")).toBe(true); // escalates
+    seq += 1;
+    expect(store.decide(db, { tokenId: "tok1", sourceIp: "a", severity: "medium", incidentId: `inc${seq}`, now: at(3), force: true }).alert).toBe(true);
+    const [d] = close(60);
+    expect(d).toMatchObject({ suppressedCount: 1, lastIncidentId: "inc2", firstAt: iso(1), lastAt: iso(1), severity: "medium" });
+    // The next window: suppressed, then let through; the digest names the suppressed one.
+    expect(hit(61, "a", "low")).toBe(false);
+    expect(hit(62, "a", "critical")).toBe(true);
+    const [next] = close(360);
+    expect(next).toMatchObject({ suppressedCount: 1, lastIncidentId: `inc${seq - 1}`, firstAt: iso(61), lastAt: iso(61) });
   });
 
   it("closes rows in token, then source order", () => {
