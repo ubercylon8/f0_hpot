@@ -1045,8 +1045,11 @@ func openVerified(root *os.Root, name string, fi os.FileInfo) (*os.File, error) 
 	f, err := root.OpenFile(name, openReadFlags, 0)
 	if err != nil {
 		// Swapped since it was looked at (gone, or a link that leads out
-		// of the directory): not the file.
-		if now, lerr := root.Lstat(name); lerr != nil || !os.SameFile(now, fi) {
+		// of the directory): not the file. The type is compared too: a
+		// file system that hands a removed file's inode number straight
+		// to the link that replaced it (ext4 does) makes SameFile true
+		// for the two.
+		if now, lerr := root.Lstat(name); lerr != nil || !now.Mode().IsRegular() || !os.SameFile(now, fi) {
 			return nil, errNotTheFile
 		}
 		if busy(err) {
