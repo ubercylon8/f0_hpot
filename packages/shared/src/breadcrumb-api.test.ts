@@ -242,3 +242,16 @@ describe("a cloud breadcrumb's profile", () => {
     );
   });
 });
+
+describe("the AWS config file", () => {
+  it("is offered by no suggestion and refused by the host path rule on every platform", () => {
+    for (const names of Object.values(BREADCRUMB_FILE_NAMES)) {
+      expect(names.map((n) => n.toLowerCase())).not.toContain("config");
+    }
+    for (const platform of hostPlatformSchema.options) {
+      const home = platform === "windows" ? "C:\\Users\\alice\\.aws\\" : platform === "darwin" ? "/Users/alice/.aws/" : "/home/alice/.aws/";
+      expect(checkHostPath(platform, `${home}config`), platform).toMatchObject({ ok: false, reason: "denied" });
+      expect(checkHostPath(platform, `${home}credentials`), platform).toMatchObject({ ok: true });
+    }
+  });
+});

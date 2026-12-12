@@ -345,20 +345,23 @@ describe("planting a cloud breadcrumb", () => {
     expect(breadcrumbCount(s.db)).toBe(0);
   });
 
-  it("a file named config is written with [profile <name>], every other name with [<name>]", async () => {
+  it("the AWS config file is never planted (the host path rule); every file written is a credentials section [<name>]", async () => {
     const s = await setup();
-    const files = new Map<string, string>();
-    for (const path of ["/home/alice/.aws/config", "/home/alice/.aws/credentials", "/home/alice/.aws/config.bak", "/home/alice/aws/config"]) {
-      const cloud = await armedToken(s, "aws");
-      const row = await planted(s, cloudPlant(cloud.id, { path, profile: "deploy-ci" }));
+    const cloud = await armedToken(s, "aws");
+    for (const path of ["/home/alice/.aws/config", "/home/alice/.AWS/Config"]) {
+      const res = await plant(s, cloudPlant(cloud.id, { path }));
+      expect(res.statusCode, path).toBe(400);
+      expect(res.json(), path).toMatchObject({ error: "path_refused" });
+    }
+    expect(breadcrumbCount(s.db)).toBe(0);
+    for (const path of ["/home/alice/.aws/credentials", "/home/alice/.aws/config.bak", "/home/alice/aws/config"]) {
+      const token = await armedToken(s, "aws");
+      const row = await planted(s, cloudPlant(token.id, { path, profile: "deploy-ci" }));
       const sensor = (await heartbeat(s, s.a)).sensors.find((x) => x.id === row.id);
       const text = String(sensor?.config["content"]);
-      files.set(path, text);
-      const header = path.endsWith("/config") ? "profile deploy-ci" : "deploy-ci";
-      expect(text.split("\n")[0], path).toBe(`[${header}]`);
-      expect(iniSection(text, header)?.get("aws_access_key_id"), path).toBe(cloud.key.accessKeyId);
+      expect(text.split("\n")[0], path).toBe("[deploy-ci]");
+      expect(iniSection(text, "deploy-ci")?.get("aws_access_key_id"), path).toBe(token.key.accessKeyId);
     }
-    expect(files.size).toBe(4);
   });
 
   it("the shared checks come first: an agent too old for a host-write record, a refused path, a path in use", async () => {

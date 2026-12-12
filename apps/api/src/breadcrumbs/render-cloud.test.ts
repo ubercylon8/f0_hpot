@@ -116,18 +116,18 @@ describe("renderCloudBreadcrumb", () => {
     ).toThrow();
   });
 
-  it("an aws_profile in a file named config has a [profile <name>] section, as the AWS config file wants", () => {
+  it("an aws_profile is a credentials-file section [<name>] whatever the file's name (the AWS config file is never written)", () => {
     const { file, values } = armed("aws");
     for (const platform of PLATFORMS) {
-      for (const [name, header] of [
-        ["config", "profile ops"],
-        ["CONFIG", "profile ops"],
-        ["credentials", "ops"],
-        ["config.bak", "ops"],
-        ["credentials.config", "ops"],
-        ["my-config", "ops"],
+      for (const [dir, name] of [
+        [".aws", "credentials"],
+        [".aws", "config.bak"],
+        [".aws", "credentials.config"],
+        [".aws", "my-config"],
+        ["aws-old", "config"],
       ] as const) {
-        const path = homeOf(platform, ".aws", name);
+        const header = "ops";
+        const path = homeOf(platform, dir, name);
         const text = renderCloudBreadcrumb({ kind: "aws_profile", platform, seed: seedOf(3), profile: "ops", path, file });
         const ini = parseIni(text);
         expect([...ini.keys()], path).toEqual([header]);

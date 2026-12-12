@@ -13,12 +13,11 @@ import { chooser } from "./wording.js";
  * cloud key's credentials file, rendered by the cloud store (cloud/store.ts,
  * which alone opens the key) in a form chosen here.
  *
- * - AWS: an INI section named after the profile with the key, and a
- *   `region` line or none, chosen by the breadcrumb's seed. In a file named
- *   `config` (any letter case: Windows does not tell them apart) the
- *   section is `[profile <name>]`, as the AWS config file names a profile
- *   other than `default` (the CLI ignores a bare `[name]` there); in any
- *   other file it is `[<name>]`, as in the credentials file.
+ * - AWS: an INI section `[<name>]` named after the profile with the key, as
+ *   in the credentials file, and a `region` line or none, chosen by the
+ *   breadcrumb's seed. The AWS config file (`.aws/config`) is never written:
+ *   the host path rule refuses it (a `credential_process` line there names
+ *   a command the CLI and SDKs run).
  * - Azure: the `.env` lines the SDKs read, or the JSON `az ad sp
  *   create-for-rbac` prints. The file's name decides when it says which
  *   (`.json`; `.env`, or a name that starts `.env`), so that no file's text
@@ -70,13 +69,7 @@ export function renderCloudBreadcrumb(i: CloudRenderInput): string {
       : { eol, form: cloudFormFor(i.path, i.seed) };
   const rendered = i.file(opts);
   if (rendered === null) throw new Error("cloud breadcrumb not rendered: the cloud decoy is not armed");
-  let body = rendered.body;
-  if (i.kind === "aws_profile" && baseName(i.path) === "config") {
-    // The store writes the credentials file's section; its first line, checked.
-    const head = `[${i.profile}]${eol}`;
-    if (!body.startsWith(head)) throw new Error("cloud breadcrumb not rendered: the AWS file does not start with its profile's section");
-    body = `[profile ${i.profile}]${eol}${body.slice(head.length)}`;
-  }
+  const body = rendered.body;
   if (Buffer.byteLength(body, "utf8") > BREADCRUMB_MAX_BYTES) throw new Error("cloud breadcrumb over its size limit");
   return body;
 }
