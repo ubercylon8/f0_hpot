@@ -116,6 +116,27 @@ describe("renderCloudBreadcrumb", () => {
     ).toThrow();
   });
 
+  it("an aws_profile in a file named config has a [profile <name>] section, as the AWS config file wants", () => {
+    const { file, values } = armed("aws");
+    for (const platform of PLATFORMS) {
+      for (const [name, header] of [
+        ["config", "profile ops"],
+        ["CONFIG", "profile ops"],
+        ["credentials", "ops"],
+        ["config.bak", "ops"],
+        ["credentials.config", "ops"],
+        ["my-config", "ops"],
+      ] as const) {
+        const path = homeOf(platform, ".aws", name);
+        const text = renderCloudBreadcrumb({ kind: "aws_profile", platform, seed: seedOf(3), profile: "ops", path, file });
+        const ini = parseIni(text);
+        expect([...ini.keys()], path).toEqual([header]);
+        expect(ini.get(header)?.get("aws_access_key_id")).toBe(values[0]);
+        expect(text.startsWith(`[${header}]${platform === "windows" ? "\r\n" : "\n"}`), path).toBe(true);
+      }
+    }
+  });
+
   it("an azure_profile json parses and env has three lines", () => {
     const { file, values } = armed("azure");
     const [tenantId, clientId, clientSecret] = values;

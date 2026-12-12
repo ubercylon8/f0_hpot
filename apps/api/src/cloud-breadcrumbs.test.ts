@@ -12,6 +12,7 @@ import { desc, eq } from "drizzle-orm";
 import type { FastifyInstance, InjectOptions, LightMyRequestResponse } from "fastify";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  MAX_AGENT_SENSORS,
   breadcrumbListSchema,
   breadcrumbSchema,
   breadcrumbUsernameSchema,
@@ -24,7 +25,7 @@ import { CLOUD_PLANT_MESSAGES, CLOUD_REVEAL_GONE } from "./routes/breadcrumbs.js
 import { CLOUD_REFUSAL_MESSAGES } from "./routes/cloud.js";
 import { SEALED_PREFIX } from "./sealing.js";
 import { buildServer } from "./server.js";
-import { agentFixture, bearer, makeKey, type AgentFixture } from "./test-helpers.js";
+import { agentEvent, agentFixture, bearer, makeKey, type AgentFixture } from "./test-helpers.js";
 
 const ENV = [
   "F0_ADMIN_TOKEN",
@@ -255,6 +256,13 @@ describe("planting a cloud breadcrumb", () => {
     // The agent's report moves it as any other.
     await heartbeat(s, s.a, { sensors: [{ id: row.id, kind: "planted_credential", state: "running", panics: 0 }] });
     expect(await one(s, row.id)).toMatchObject({ state: "planted" });
+    // Its reference token is bound to the planting agent: a read of the planted file is recorded.
+    const read = await s.a.report({
+      tokenId: row.tokenId,
+      severity: "high",
+      event: agentEvent(row.tokenId, { sensor: "planted_credential", event: "watched_file_accessed", path: row.path }),
+    });
+    expect(read.statusCode, read.body).toBe(201);
 
     // The cloud token's status names the breadcrumb that carries its key, in the token and the list.
     expect(await cloudStatusOf(s, cloud.id)).toMatchObject({ state: "armed", breadcrumbId: row.id });
@@ -319,6 +327,37 @@ describe("planting a cloud breadcrumb", () => {
       expect(res.statusCode, res.body).toBe(400);
       expect(res.json()).toMatchObject({ error: "invalid_request" });
     }
+  });
+
+  it("at the sensor cap a cloud plant is refused before its token is looked at", async () => {
+    const s = await setup();
+    const unarmed = await mkToken(s, "aws_keys");
+    const many = Array.from({ length: MAX_AGENT_SENSORS }, () => ({ kind: "http_login", enabled: true, config: {} }));
+    const saved = await inject(s, { method: "PUT", url: `/api/v1/agents/${s.a.agentId}/sensors`, headers: s.admin, payload: { sensors: many } });
+    expect(saved.statusCode, saved.body).toBe(200);
+    const res = await plant(s, cloudPlant(unarmed));
+    expect(res.statusCode).toBe(409);
+    expect(res.json()).toEqual({
+      error: "sensor_cap",
+      message: `this agent runs ${MAX_AGENT_SENSORS} sensors and 0 breadcrumbs, the ${MAX_AGENT_SENSORS} it can: retire a breadcrumb or remove a sensor first`,
+    });
+    expect(breadcrumbCount(s.db)).toBe(0);
+  });
+
+  it("a file named config is written with [profile <name>], every other name with [<name>]", async () => {
+    const s = await setup();
+    const files = new Map<string, string>();
+    for (const path of ["/home/alice/.aws/config", "/home/alice/.aws/credentials", "/home/alice/.aws/config.bak", "/home/alice/aws/config"]) {
+      const cloud = await armedToken(s, "aws");
+      const row = await planted(s, cloudPlant(cloud.id, { path, profile: "deploy-ci" }));
+      const sensor = (await heartbeat(s, s.a)).sensors.find((x) => x.id === row.id);
+      const text = String(sensor?.config["content"]);
+      files.set(path, text);
+      const header = path.endsWith("/config") ? "profile deploy-ci" : "deploy-ci";
+      expect(text.split("\n")[0], path).toBe(`[${header}]`);
+      expect(iniSection(text, header)?.get("aws_access_key_id"), path).toBe(cloud.key.accessKeyId);
+    }
+    expect(files.size).toBe(4);
   });
 
   it("the shared checks come first: an agent too old for a host-write record, a refused path, a path in use", async () => {
@@ -429,6 +468,10 @@ describe("planting a cloud breadcrumb", () => {
     const gone = await reveal(s, row.id, analyst);
     expect(gone.statusCode).toBe(404);
     expect(gone.json()).toEqual({ error: "not_found", message: CLOUD_REVEAL_GONE });
+    // Said as it is: the token and its stored key went; the breadcrumb was final first, and its state says which.
+    expect(CLOUD_REVEAL_GONE).toBe(
+      "the cloud token was deleted, and its stored key with it; this breadcrumb was retired, orphaned or abandoned first (see its state)",
+    );
     // A sensor breadcrumb's row is unchanged by this: cloud null, target set (breadcrumbs.test.ts covers it).
   });
 

@@ -125,8 +125,15 @@ export const CLOUD_PLANT_MESSAGES = {
     "make a new cloud token for another breadcrumb",
 } as const satisfies Partial<Record<CloudRefusal, unknown>>;
 
-/** The 404 of a cloud breadcrumb's reveal once its cloud token is deleted (its key with it). */
-export const CLOUD_REVEAL_GONE = "the cloud token and its key were deleted";
+/**
+ * The 404 of a cloud breadcrumb's reveal once its cloud token is deleted,
+ * its stored key with it. The delete is refused while a breadcrumb that is
+ * not final carries the token (cloud_token_planted), so this breadcrumb was
+ * retired, orphaned or abandoned before; its state says which (an orphaned
+ * one's file may still be on the host).
+ */
+export const CLOUD_REVEAL_GONE =
+  "the cloud token was deleted, and its stored key with it; this breadcrumb was retired, orphaned or abandoned first (see its state)";
 
 /** How many sensors the agent has saved. */
 const sensorsOf = (db: DbOrTx, agentId: string): number =>
