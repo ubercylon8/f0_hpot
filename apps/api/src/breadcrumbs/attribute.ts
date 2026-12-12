@@ -2,7 +2,7 @@
  * Copyright 2026 The f0_hpot Authors
  * SPDX-License-Identifier: Apache-2.0
  */
-import { breadcrumbKindSchema, breadcrumbStateSchema, type IncidentBreadcrumb } from "@f0/deception-shared";
+import { breadcrumbKindSchema, breadcrumbStateSchema, incidentBreadcrumbLink, type IncidentBreadcrumb } from "@f0/deception-shared";
 import type { DbOrTx } from "../alerts/outbox.js";
 import { parseHashcatLine, verifyNtlmResponse, type HashcatCapture } from "../ntlm-verify.js";
 import type { Sealer } from "../sealing.js";
@@ -118,20 +118,20 @@ function plantableName(detail: Record<string, unknown>, capture: HashcatCapture 
   return null;
 }
 
-/** A stored row as the incident's link; throws on a row whose kind or state is not one the API knows. */
+/**
+ * A stored row as the incident's link, made by the shared incidentBreadcrumbLink;
+ * throws on a row whose kind or state is not one the API knows, or a name alone off its target.
+ */
 function linkOf(row: BreadcrumbRecord, proof: IncidentBreadcrumb["proof"], tokenId: string, ambiguous: boolean): IncidentBreadcrumb {
-  const byName = proof === "username";
-  return {
+  return incidentBreadcrumbLink({
     id: row.id,
     kind: breadcrumbKindSchema.parse(row.kind),
     plantedOn: { agentId: row.agentId, hostname: row.hostname },
-    match: byName ? "username" : "password",
     proof,
-    confidence: byName ? "likely" : "confirmed",
-    ambiguous: byName && ambiguous,
+    ambiguous,
     state: breadcrumbStateSchema.parse(row.state),
     onTarget: row.targetTokenId === tokenId,
-  };
+  });
 }
 
 const errorClass = (err: unknown): string => {

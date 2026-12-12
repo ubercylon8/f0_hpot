@@ -30,13 +30,18 @@ import { BREADCRUMB_KEY_STATE, isMasterDerived, passwordHmac, type BreadcrumbKey
  * - The password is generated, never given: insertBreadcrumb takes the
  *   other fields and a generator, and draws the password itself.
  * - Every reader returns a BreadcrumbRecord, which has no password, HMAC,
- *   key id or content, except two functions. breadcrumbPassword, the one
- *   function that opens a password; its callers: the reveal route, behind
- *   `credentials:reveal`, and (Task 10) the NTLM check at ingest, which
- *   compares and returns nothing. breadcrumbFilesForAgent, which opens the
+ *   key id or content, except two functions. breadcrumbPassword, which
+ *   opens a password and returns it; its one caller is the reveal route,
+ *   behind `credentials:reveal`. breadcrumbFilesForAgent, which opens the
  *   rendered files (they hold the password for most kinds) for the agent
  *   that plants them and no other; its one caller is the heartbeat delivery
- *   (deliver.ts). A test holds both to those callers.
+ *   (deliver.ts). Two more open or compare a password and return only a
+ *   BreadcrumbRecord or null: findBreadcrumbByPassword compares the
+ *   password's HMAC, and findBreadcrumbByNtlmResponse opens up to 16
+ *   passwords itself, inside the function, to check an NTLM response
+ *   against them; their one caller is attribution at ingest (attribute.ts).
+ *   A test holds breadcrumbPassword, breadcrumbFilesForAgent and
+ *   findBreadcrumbByNtlmResponse to those callers.
  * - The file is rendered once, when the breadcrumb is planted, and stored
  *   sealed with its template version: delivery never renders again, so a
  *   later change to a template or a word list cannot change the bytes of a

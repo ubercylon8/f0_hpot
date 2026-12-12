@@ -15,12 +15,12 @@ import type { FastifyInstance, LightMyRequestResponse } from "fastify";
 import type Database from "better-sqlite3";
 import {
   breadcrumbSchema,
-  incidentBreadcrumbSchema,
+  incidentSchema,
   suggestBreadcrumbPath,
   type BreadcrumbKind,
   type IncidentBreadcrumb,
 } from "@f0/deception-shared";
-import type { Db } from "./db/index.js";
+import { createDb, migrate, type Db } from "./db/index.js";
 import { alerts, auditLog, incidents } from "./db/schema.js";
 import { buildServer } from "./server.js";
 import { agentFixture, agentEvent, bearer, makeKey, type AgentFixture } from "./test-helpers.js";
@@ -34,6 +34,7 @@ import { elasticsearchSender, lokiSender } from "./alerts/siem.js";
 import { webhookSender } from "./alerts/webhook.js";
 import type { AlertPayload, AlertSender } from "./alerts/types.js";
 import type { Sealer } from "./sealing.js";
+import { breadcrumbAlertedQuery, breadcrumbAlertedRecently, type AlertPipeline } from "./alerts/pipeline.js";
 
 // Attribution at ingest (Task 10): a credential captured by an agent's
 // honeypot is linked to the breadcrumb that carried it, through POST
@@ -94,8 +95,12 @@ interface Stack {
   bSsh: string;
   bSmb: string;
   bSmbNoShare: string;
+  bRdp: string;
   /** What the webhook channel was sent (when the worker ticks). */
   sent: AlertPayload[];
+  pipeline: AlertPipeline;
+  /** The server's clock: Date.now() plus `clock.offset` milliseconds. */
+  clock: { offset: number };
 }
 
 async function heartbeat(app: FastifyInstance, agent: AgentFixture): Promise<void> {
@@ -120,7 +125,7 @@ async function saveSensors(app: FastifyInstance, admin: Record<string, string>, 
   return (await sensorsOf(app, admin, agentId)).map((s) => s.config["token_id"] as string);
 }
 
-async function setup(opts: { dbPath?: string; enroll?: boolean } = {}): Promise<Stack> {
+async function setup(opts: { dbPath?: string } = {}): Promise<Stack> {
   let text = "";
   const logStream = new Writable({
     write(chunk, _enc, cb) {
@@ -134,7 +139,13 @@ async function setup(opts: { dbPath?: string; enroll?: boolean } = {}): Promise<
       sent.push(alert);
     },
   };
-  const built = buildServer({ dbPath: opts.dbPath ?? ":memory:", logStream, senders: { webhook: recorder } });
+  const clock = { offset: 0 };
+  const built = buildServer({
+    dbPath: opts.dbPath ?? ":memory:",
+    logStream,
+    senders: { webhook: recorder },
+    now: () => Date.now() + clock.offset,
+  });
   open.push(built.app);
   await built.app.ready();
   const admin = bearer(ADMIN);
@@ -148,10 +159,11 @@ async function setup(opts: { dbPath?: string; enroll?: boolean } = {}): Promise<
   const a = await agentFixture(built.app, { hostname: "ws01", admin });
   const b = await agentFixture(built.app, { hostname: "srv02", admin });
   await heartbeat(built.app, a);
-  const [bSsh, bSmb, bSmbNoShare] = await saveSensors(built.app, admin, b.agentId, [
+  const [bSsh, bSmb, bSmbNoShare, bRdp] = await saveSensors(built.app, admin, b.agentId, [
     { kind: "ssh", enabled: true, config: {} },
     { kind: "smb", enabled: true, config: { share: "files", port: 445, domain: "CORP" } },
     { kind: "smb", enabled: true, config: { port: 4450 } },
+    { kind: "rdp", enabled: true, config: {} },
   ]);
   return {
     app: built.app,
@@ -164,7 +176,10 @@ async function setup(opts: { dbPath?: string; enroll?: boolean } = {}): Promise<
     bSsh: bSsh!,
     bSmb: bSmb!,
     bSmbNoShare: bSmbNoShare!,
+    bRdp: bRdp!,
     sent,
+    pipeline: built.pipeline,
+    clock,
   };
 }
 
@@ -238,9 +253,8 @@ async function reported(agent: AgentFixture, tokenId: string, detail: Record<str
 }
 
 /**
- * An incident as GET /incidents/:id answers it, its link read with the
- * shared schema. (incidentSchema's event is a gateway event: an agent's,
- * kind `agent`, is not one, so the rest is read as it is.)
+ * An incident as GET /incidents/:id answers it, read with the shared
+ * incidentSchema (an agent's event and the link included).
  */
 interface Read {
   id: string;
@@ -252,7 +266,8 @@ interface Read {
 }
 function readIncident(body: unknown): Read {
   const raw = body as Read;
-  return { ...raw, breadcrumb: incidentBreadcrumbSchema.nullable().parse(raw.breadcrumb) };
+  const parsed = incidentSchema.parse(body);
+  return { ...raw, breadcrumb: parsed.breadcrumb ?? null };
 }
 async function incident(s: Stack, id: string, headers: Record<string, string> = s.admin): Promise<Read> {
   const res = await s.app.inject({ method: "GET", url: `/api/v1/incidents/${id}`, headers });
@@ -262,6 +277,19 @@ async function incident(s: Stack, id: string, headers: Record<string, string> = 
 
 const alertsOf = (db: Db, incidentId: string) =>
   db.select().from(alerts).where(eq(alerts.incidentId, incidentId)).all().map((r) => r.payload as AlertPayload);
+
+/** A well-formed link, for rows written by hand. */
+const LINK_SAMPLE: IncidentBreadcrumb = {
+  id: "brc_sample0000000000",
+  kind: "ssh_config",
+  plantedOn: { agentId: "agt_sample", hostname: "ws09" },
+  match: "password",
+  proof: "password",
+  confidence: "confirmed",
+  ambiguous: false,
+  state: "planted",
+  onTarget: true,
+};
 
 const hex = (b: Uint8Array) => Buffer.from(b).toString("hex");
 
@@ -409,7 +437,9 @@ describe("attribution at ingest", () => {
     const onTarget = await incident(s, await reported(s.b, s.bSmb, smbAttempt("svc_files", v2Line(wrong(), "svc_files"))));
     expect(onTarget.severity).toBe("high");
     expectLink(onTarget.breadcrumb, { id: crumb.id, match: "username", proof: "username", confidence: "likely", ambiguous: false, onTarget: true });
-    expect(renderText(alertsOf(s.db, onTarget.id)[0]!)).toContain("; likely: the user name matched on its target");
+    const said = renderText(alertsOf(s.db, onTarget.id)[0]!);
+    expect(said).toContain(`The user name of breadcrumb credentials_note ${crumb.id} (planted on ws01, ${s.a.agentId}) was tried; the password was not the planted one`);
+    expect(said).not.toContain("Credential from breadcrumb");
     const elsewhere = await incident(s, await reported(s.b, s.bSmbNoShare, smbAttempt("svc_files", v2Line(wrong(), "svc_files"))));
     expect(elsewhere.severity).toBe("high");
     expect(elsewhere.breadcrumb).toBeNull();
@@ -456,7 +486,7 @@ describe("attribution at ingest", () => {
 
     const byName = await incident(s, await reported(s.b, s.bSmb, smbAttempt("svc_ops", v2Line(wrong(), "svc_ops"))));
     expectLink(byName.breadcrumb, { id: fresh.id, match: "username", ambiguous: true, state: "pending" });
-    expect(renderText(alertsOf(s.db, byName.id)[0]!)).toContain("more than one breadcrumb had it there");
+    expect(renderText(alertsOf(s.db, byName.id)[0]!)).toContain("more than one breadcrumb had that user name on this target");
     // The abandoned one's password, still in its file on ws01, names it alone.
     const proved = await incident(s, await reported(s.b, s.bSmb, smbAttempt("svc_ops", v2Line(old.password, "svc_ops"))));
     expectLink(proved.breadcrumb, { id: old.id, match: "password", ambiguous: false, state: "abandoned" });
@@ -714,30 +744,221 @@ describe("the intruder and the insider", () => {
     expect(perReportMs).toBeLessThan(15);
   }, 60_000);
 
-  it("a throttled burst does not hide the first use of a breadcrumb's credential", async () => {
+  it("only a password proof goes through the throttle; a likely link is the throttle's, and the digest counts it", async () => {
     const s = await setup();
     const crumb = await plant(s, { kind: "ssh_config", target: { agentId: s.b.agentId, tokenId: s.bSsh } });
     const other = await plant(s, { target: { agentId: s.b.agentId, tokenId: s.bSsh } });
     // A burst from one source: the first alerts, the rest are throttled.
-    const burst: string[] = [];
-    for (let i = 0; i < 20; i++) burst.push(await reported(s.b, s.bSsh, sshAttempt(`guess${i}`, wrong())));
+    for (let i = 0; i < 20; i++) await reported(s.b, s.bSsh, sshAttempt(`guess${i}`, wrong()));
     expect(s.db.select().from(alerts).all()).toHaveLength(1);
-    // The first link to a breadcrumb alerts through it, at the agent's severity.
+    // A planted user name with a wrong password: linked, likely, and throttled
+    // like any other hit (a blind spray of common names must not page anyone
+    // with the planting host's name).
     const byName = await incident(s, await reported(s.b, s.bSsh, sshAttempt(crumb.username, wrong())));
-    expect(byName.throttled).toBe(false);
-    expect(alertsOf(s.db, byName.id)).toHaveLength(1);
-    // The next one to the same breadcrumb is the throttle's again.
-    const again = await incident(s, await reported(s.b, s.bSsh, sshAttempt(crumb.username, wrong())));
-    expect(again.throttled).toBe(true);
-    // Another breadcrumb's first link alerts too.
-    const second = await incident(s, await reported(s.b, s.bSsh, sshAttempt(other.username, wrong())));
-    expect(second.throttled).toBe(false);
-    // The password: critical, and through.
+    expectLink(byName.breadcrumb, { id: crumb.id, match: "username" });
+    expect(byName.throttled).toBe(true);
+    expect(alertsOf(s.db, byName.id)).toEqual([]);
+    // The password: critical, through (the throttle lets a more severe hit escalate).
     const proved = await incident(s, await reported(s.b, s.bSsh, sshAttempt(crumb.username, crumb.password)));
     expect(proved.severity).toBe("critical");
     expect(proved.throttled).toBe(false);
     expect(alertsOf(s.db, proved.id)[0]?.breadcrumb).toMatchObject({ id: crumb.id, match: "password" });
-    expect(s.db.select().from(alerts).all()).toHaveLength(4);
+    // The same breadcrumb's password again within the hour: the throttle's.
+    const again = await incident(s, await reported(s.b, s.bSsh, sshAttempt(crumb.username, crumb.password)));
+    expect(again.throttled).toBe(true);
+    const last = await reported(s.b, s.bSsh, sshAttempt("guess-last", wrong()));
+    // Another breadcrumb's password: a critical has alerted already, so only
+    // the first-proof rule lets it through.
+    const otherProved = await incident(s, await reported(s.b, s.bSsh, sshAttempt(other.username, other.password)));
+    expect(otherProved.severity).toBe("critical");
+    expect(otherProved.throttled).toBe(false);
+    expect(s.db.select().from(alerts).all()).toHaveLength(3);
+    // The digest: every throttled hit counted (the likely link and the
+    // repeated proof included), and its last incident is the last one
+    // suppressed, not the proof let through after it.
+    s.pipeline.sweep(Date.now() + s.clock.offset + 2 * 3_600_000);
+    const digests = s.db.select().from(alerts).all().filter((a) => a.kind === "digest").map((a) => a.payload as AlertPayload);
+    expect(digests).toHaveLength(1);
+    expect(digests[0]?.digest?.suppressedCount).toBe(19 + 1 + 1 + 1);
+    expect(digests[0]?.incidentId).toBe(last);
+    expect(digests[0]?.severity).toBe("critical");
+  });
+
+  it("the first-proof lookup: a password link alerted on this token within the hour, and nothing else", async () => {
+    const s = await setup();
+    const client = (s.db as unknown as { $client: Database.Database }).$client;
+    const now = Date.now();
+    const insert = client.prepare(
+      "INSERT INTO incidents (id, token_id, severity, event, seen_at, received_at, throttled, breadcrumb, breadcrumb_id) VALUES (?, ?, ?, '{}', ?, ?, ?, ?, ?)",
+    );
+    const link = (match: "password" | "username") =>
+      JSON.stringify({ id: "brc_x", match, proof: match, confidence: match === "password" ? "confirmed" : "likely" });
+    let n = 0;
+    const row = (o: { token?: string; throttled?: boolean; agoMs?: number; match?: "password" | "username"; crumb?: string }) => {
+      const at = new Date(now - (o.agoMs ?? 60_000)).toISOString();
+      insert.run(`inc_t${n++}`, o.token ?? s.bSsh, "critical", at, at, o.throttled ? 1 : 0, link(o.match ?? "password"), o.crumb ?? "brc_x");
+    };
+    const recent = () => s.db.transaction((tx) => breadcrumbAlertedRecently(tx, s.bSsh, "brc_x", now));
+    expect(recent()).toBe(false);
+    row({ throttled: true }); // throttled: not alerted
+    row({ agoMs: 2 * 3_600_000 }); // alerted, but over an hour ago
+    row({ token: s.bSmb }); // alerted, on another token
+    row({ match: "username" }); // alerted, a likely link
+    row({ crumb: "brc_y" }); // alerted, another breadcrumb
+    expect(recent()).toBe(false);
+    row({});
+    expect(recent()).toBe(true);
+  });
+
+  it("the first-proof lookup reads its index, and stays fast with 100,000 linked incidents", async () => {
+    const s = await setup();
+    const client = (s.db as unknown as { $client: Database.Database }).$client;
+    const now = Date.now();
+    const insert = client.prepare(
+      "INSERT INTO incidents (id, token_id, severity, event, seen_at, received_at, throttled, breadcrumb, breadcrumb_id) VALUES (?, ?, 'high', '{}', ?, ?, 1, ?, 'brc_spray')",
+    );
+    const linkJson = JSON.stringify({ id: "brc_spray", match: "username" });
+    client.transaction(() => {
+      for (let i = 0; i < 100_000; i++) {
+        const at = new Date(now - i * 500).toISOString();
+        insert.run(`inc_s${i}`, i % 2 === 0 ? s.bSsh : s.bSmb, at, at, linkJson);
+      }
+    })();
+    const plan = s.db.transaction((tx) => {
+      const q = breadcrumbAlertedQuery(tx, s.bSsh, "brc_spray", now).toSQL();
+      return client.prepare(`EXPLAIN QUERY PLAN ${q.sql}`).all(...(q.params as unknown[])) as { detail: string }[];
+    });
+    const details = plan.map((p) => p.detail).join("\n");
+    expect(details).toContain("USING INDEX incidents_breadcrumb_alerted_idx (breadcrumb_id=? AND token_id=? AND throttled=? AND received_at>?)");
+    expect(details).not.toMatch(/\bSCAN\b/);
+    const started = performance.now();
+    for (let i = 0; i < 200; i++) s.db.transaction((tx) => breadcrumbAlertedRecently(tx, s.bSsh, "brc_spray", now));
+    // Measured at a few microseconds; a scan of the 50,000 rows takes tens of milliseconds.
+    expect((performance.now() - started) / 200).toBeLessThan(5);
+  }, 60_000);
+
+  it("a console key or the gateway, posting a planted credential on a token whose rules match, learns nothing", async () => {
+    process.env.F0_INTERNAL_SECRET = "i".repeat(24);
+    const s = await setup();
+    const crumb = await plant(s, { kind: "ssh_config", target: { agentId: s.b.agentId, tokenId: s.bSsh } });
+    const smb = await plant(s, { target: { agentId: s.b.agentId, tokenId: s.bSmb }, username: "svc_files" });
+    const made = await s.app.inject({ method: "POST", url: "/api/v1/tokens", headers: s.admin, payload: { type: "web_bug", memo: "t", config: {} } });
+    expect(made.statusCode, made.body).toBe(201);
+    const bug = (made.json() as { id: string }).id;
+    const work = countWork();
+    const callers: [string, Record<string, string>][] = [
+      ["operator key", bearer(makeKey(s.db, "operator").key)],
+      ["admin token", s.admin],
+      ["gateway", bearer("i".repeat(24))],
+    ];
+    for (const [who, headers] of callers) {
+      for (const detail of [
+        { event: "credential_attempt", user: crumb.username, password: crumb.password },
+        smbAttempt("svc_files", v2Line(smb.password, "svc_files")),
+        { event: "credential_attempt", user: crumb.username, password: wrong() },
+      ]) {
+        const res = await s.app.inject({
+          method: "POST",
+          url: "/api/v1/incidents",
+          headers,
+          payload: {
+            tokenId: bug,
+            eventId: freshEventId(),
+            event: {
+              kind: "http",
+              tokenHint: bug,
+              timestamp: new Date().toISOString(),
+              sourceIp: "203.0.113.30",
+              http: { method: "GET", path: `/${bug}/pixel.gif`, host: "t.example.com", headers: {} },
+              detail,
+            },
+          },
+        });
+        expect(res.statusCode, `${who}: ${res.body}`).toBe(201);
+        const inc = await incident(s, (res.json() as { id: string }).id);
+        expect(inc.severity, who).toBe("medium");
+        expect(inc.breadcrumb, who).toBeNull();
+        expect(alertsOf(s.db, inc.id)[0]?.breadcrumb, who).toBeUndefined();
+      }
+    }
+    expect(work).toEqual({ hmac: 0, verify: 0 });
+  });
+
+  it("a stored SSH, RDP and SMB incident, linked, parse with the shared incidentSchema", async () => {
+    const s = await setup();
+    const ssh = await plant(s, { kind: "ssh_config", target: { agentId: s.b.agentId, tokenId: s.bSsh } });
+    const rdp = await plant(s, { kind: "rdp_file", target: { agentId: s.b.agentId, tokenId: s.bRdp } });
+    const smb = await plant(s, { target: { agentId: s.b.agentId, tokenId: s.bSmb }, username: "svc_files" });
+    const cases: [string, Record<string, unknown>, Partial<IncidentBreadcrumb>][] = [
+      ["ssh", { sensor: "ssh", ...sshAttempt(ssh.username, ssh.password), client_version: "SSH-2.0-OpenSSH_9.6" }, { id: ssh.id, proof: "password" }],
+      [
+        "rdp",
+        { sensor: "rdp", event: "credssp_credentials", username: rdp.username, domain: "WS01", host: "kali", hashcat: v2Line(rdp.password, rdp.username, "WS01") },
+        { id: rdp.id, proof: "ntlm" },
+      ],
+      ["smb", smbAttempt("svc_files", v2Line(wrong(), "svc_files")), { id: smb.id, proof: "username" }],
+    ];
+    const tokenOf: Record<string, string> = { ssh: s.bSsh, rdp: s.bRdp, smb: s.bSmb };
+    for (const [kind, detail, want] of cases) {
+      const res = await s.app.inject({ method: "GET", url: `/api/v1/incidents/${await reported(s.b, tokenOf[kind]!, detail, { ip: `198.51.100.${kind.length}` })}`, headers: s.admin });
+      const parsed = incidentSchema.parse(res.json());
+      expect(parsed.event, kind).toMatchObject({ kind: "agent", tokenHint: tokenOf[kind], detail: { sensor: kind } });
+      expect((parsed.event as { captured?: unknown }).captured, kind).toEqual([{ name: kind === "ssh" ? "password" : "hashcat", length: expect.any(Number) }]);
+      expectLink(parsed.breadcrumb, want);
+    }
+  });
+
+  it("a stored link that is no link is read as none, and the log names the incident and why", async () => {
+    const s = await setup();
+    const id = await reported(s.b, s.bSsh, sshAttempt("someone", wrong()));
+    const bad = { ...JSON.parse(JSON.stringify(LINK_SAMPLE)), proof: "username" };
+    (s.db as unknown as { $client: Database.Database }).$client
+      .prepare("UPDATE incidents SET breadcrumb = ?, breadcrumb_id = ? WHERE id = ?")
+      .run(JSON.stringify(bad), bad.id, id);
+    expect((await incident(s, id)).breadcrumb).toBeNull();
+    const list = await s.app.inject({ method: "GET", url: "/api/v1/incidents", headers: s.admin });
+    expect((list.json() as { id: string; breadcrumb: unknown }[]).find((r) => r.id === id)?.breadcrumb).toBeNull();
+    const byToken = await s.app.inject({ method: "GET", url: `/api/v1/tokens/${s.bSsh}/incidents`, headers: s.admin });
+    expect((byToken.json() as { id: string; breadcrumb: unknown }[]).find((r) => r.id === id)?.breadcrumb).toBeNull();
+    const lines = s.log().split("\n").filter((l) => l.includes(id) && l.includes("breadcrumb link"));
+    expect(lines.length).toBeGreaterThanOrEqual(3);
+    expect(lines[0]).toContain("match, proof and confidence disagree");
+    expect(s.log()).not.toContain("ws09");
+  });
+
+  it("the migration replaces the first breadcrumb index, and runs again unchanged", () => {
+    const db = createDb(":memory:");
+    migrate(db);
+    const client = (db as unknown as { $client: Database.Database }).$client;
+    const indexes = () =>
+      (client.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'incidents' AND name LIKE '%breadcrumb%'").all() as { name: string }[]).map(
+        (r) => r.name,
+      );
+    // A database migrated by the first version of the column.
+    client.exec("DROP INDEX incidents_breadcrumb_alerted_idx");
+    client.exec("CREATE INDEX incidents_breadcrumb_idx ON incidents (breadcrumb_id) WHERE breadcrumb_id IS NOT NULL");
+    migrate(db);
+    expect(indexes()).toEqual(["incidents_breadcrumb_alerted_idx"]);
+    migrate(db);
+    expect(indexes()).toEqual(["incidents_breadcrumb_alerted_idx"]);
+  });
+
+  it("a planted user name in a honeypot shell's other reports is not linked again", async () => {
+    const s = await setup();
+    const crumb = await plant(s, { kind: "ssh_config", target: { agentId: s.b.agentId, tokenId: s.bSsh } });
+    for (const detail of [
+      { event: "command", user: crumb.username, command: "id" },
+      { event: "file_read", user: crumb.username, file: "/etc/hostname" },
+      { event: "publickey_attempt", user: crumb.username, algorithm: "ssh-ed25519" },
+    ]) {
+      const inc = await incident(s, await reported(s.b, s.bSsh, detail));
+      expect(inc.breadcrumb, detail.event).toBeNull();
+    }
+    // An http_login form post is a credential attempt: no password is
+    // reported, so its link can only be likely, and says no password was checked.
+    const login = await incident(s, await reported(s.b, s.bSsh, { sensor: "http_login", method: "POST", path: "/login", username: crumb.username, password_len: 9 }, { ip: "198.51.100.20" }));
+    expectLink(login.breadcrumb, { id: crumb.id, match: "username" });
+    expect(renderText(alertsOf(s.db, login.id)[0]!)).toContain("was tried; no password was captured to check");
   });
 
   it("a compromised agent: refused on a token it was not given; no link it can make names another host", async () => {

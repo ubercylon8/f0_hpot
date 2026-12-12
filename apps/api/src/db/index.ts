@@ -463,13 +463,22 @@ export function migrate(db: Db): void {
   addColumnIfMissing(client, "breadcrumbs", "removal_id", "removal_id TEXT");
   // The breadcrumb an agent-reported credential came from, copied at ingest
   // (JSON; null: none), and its id, indexed for the throttle's question
-  // "was this breadcrumb already alerted on this token?". No foreign key:
-  // the link outlives the breadcrumb.
+  // "was this breadcrumb's password already alerted on this token in the
+  // last hour?" (breadcrumbAlertedQuery). No foreign key: the link outlives
+  // the breadcrumb.
   addColumnIfMissing(client, "incidents", "breadcrumb", "breadcrumb TEXT");
   addColumnIfMissing(client, "incidents", "breadcrumb_id", "breadcrumb_id TEXT");
-  client.exec(
-    "CREATE INDEX IF NOT EXISTS incidents_breadcrumb_idx ON incidents (breadcrumb_id) WHERE breadcrumb_id IS NOT NULL",
-  );
+  // The last suppressed hit's time, for the digest (alerts/throttle.ts);
+  // a row from before it falls back to last_hit_at.
+  addColumnIfMissing(client, "alert_throttle", "last_suppressed_at", "last_suppressed_at TEXT");
+  // The index has every term of that question but the match, so it reaches
+  // only the alerted rows of the hour, not every hit a spray linked. It
+  // replaces the first one, on breadcrumb_id alone, which nothing else read.
+  client.exec(`
+    DROP INDEX IF EXISTS incidents_breadcrumb_idx;
+    CREATE INDEX IF NOT EXISTS incidents_breadcrumb_alerted_idx
+      ON incidents (breadcrumb_id, token_id, throttled, received_at) WHERE breadcrumb_id IS NOT NULL;
+  `);
 }
 
 /**

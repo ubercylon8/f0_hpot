@@ -258,6 +258,14 @@ describe("an incident whose credential came from a breadcrumb says where it was 
   };
   const LINE = "Credential from breadcrumb ssh_config brc_0a1b planted on ws01 (agt_0a1b); the password matched";
   const hook = (a: AlertPayload) => fetched((x) => webhookSender.send({ url: "http://hook" }, x), a);
+  const likelyLink = { ...link, match: "username", proof: "username", confidence: "likely" } as const;
+  const likely: AlertPayload = {
+    ...crumb,
+    severity: "high",
+    breadcrumb: likelyLink,
+    event: { ...incident.event, captured: [{ name: "password", length: 12 }] } as AlertPayload["event"],
+  };
+  const LIKELY = "The user name of breadcrumb ssh_config brc_0a1b (planted on ws01, agt_0a1b) was tried; the password was not the planted one";
 
   it("breadcrumbLine says which breadcrumb, where and by which proof; null without one", () => {
     expect(breadcrumbLine(crumb)).toBe(LINE);
@@ -266,12 +274,37 @@ describe("an incident whose credential came from a breadcrumb says where it was 
     expect(breadcrumbLine({ ...crumb, breadcrumb: { ...link, proof: "ntlm", onTarget: false, state: "retired" } })).toBe(
       `${LINE} (NTLM response); used on another honeypot than its target; breadcrumb retired`,
     );
-    expect(
-      breadcrumbLine({ ...crumb, breadcrumb: { ...link, match: "username", proof: "username", confidence: "likely", ambiguous: true } }),
-    ).toBe(
-      "Credential from breadcrumb ssh_config brc_0a1b planted on ws01 (agt_0a1b); likely: the user name matched on its target " +
-        "(more than one breadcrumb had it there: the live one, else the newest, is named)",
+  });
+  it("a user name match says only what is known: the name was tried, the password was not the planted one", () => {
+    expect(breadcrumbLine(likely)).toBe(LIKELY);
+    expect(breadcrumbLine({ ...likely, breadcrumb: { ...likelyLink, ambiguous: true, state: "abandoned" } })).toBe(
+      `${LIKELY}; more than one breadcrumb had that user name on this target: the live one, else the newest, is named; breadcrumb abandoned`,
     );
+    // An NTLM response checked: the same.
+    expect(breadcrumbLine({ ...likely, event: { ...likely.event, captured: [{ name: "hashcat", length: 300 }] } as AlertPayload["event"] })).toBe(LIKELY);
+    // Nothing captured to check (an http_login form, an SMB capture it could not report).
+    const { captured: _c, ...rest } = likely.event as unknown as Record<string, unknown>;
+    const bare = rest as unknown as AlertPayload["event"];
+    expect(breadcrumbLine({ ...likely, event: bare })).toBe(
+      "The user name of breadcrumb ssh_config brc_0a1b (planted on ws01, agt_0a1b) was tried; no password was captured to check",
+    );
+    for (const line of [breadcrumbLine(likely), breadcrumbLine({ ...likely, event: bare })]) {
+      expect(line).not.toMatch(/credential from|matched|likely/i);
+    }
+  });
+  it("every channel's text says it so; the machine fields are those of any link", async () => {
+    const text = (await emailSent(likely)).text.split("\n");
+    expect(text[text.indexOf("Reported by agent srv02 (agt_0c2d)") + 1]).toBe(LIKELY);
+    const m = await syslogMessage(likely);
+    expect(m.endsWith(`; Reported by agent srv02 (agt_0c2d); ${LIKELY}`)).toBe(true);
+    expect(m).toContain('breadcrumb_id="brc_0a1b" breadcrumb_match="username" breadcrumb_agent_id="agt_0a1b" breadcrumb_hostname="ws01"');
+    const line = ((await loki(likely)) as { streams: { values: string[][] }[] }).streams[0]!.values[0]![1];
+    expect(line).toContain(" breadcrumb=brc_0a1b breadcrumb_match=username; " + LIKELY);
+    expect(await es(likely)).toMatchObject({ breadcrumb: likelyLink, message: LIKELY });
+    expect(await hook(likely)).toMatchObject({ breadcrumb: likelyLink });
+    for (const out of [(await emailSent(likely)).text, m, line, JSON.stringify(await es(likely))]) {
+      expect(out).not.toMatch(/credential from breadcrumb|the password matched|likely: the user name matched/i);
+    }
   });
   it("email and syslog put it after the reporting agent; one line whatever the host name holds", async () => {
     const text = (await emailSent(crumb)).text.split("\n");

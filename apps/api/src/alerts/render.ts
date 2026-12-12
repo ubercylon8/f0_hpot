@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import { createHash } from "node:crypto";
+import { CAPTURED_CREDENTIAL_FIELDS } from "@f0/deception-shared";
 import { RenderError, type AlertPayload } from "./types.js";
 
 /**
@@ -96,28 +97,40 @@ export function alertBreadcrumb(alert: AlertPayload): NonNullable<AlertPayload["
 }
 
 /**
- * "Credential from breadcrumb <kind> <id> planted on <host> (<agent id>)",
- * then what matched: "; the password matched" (with "(NTLM response)" when
- * that was the proof) or "; likely: the user name matched on its target"
- * (and, when another breadcrumb held the name there too, that the newest
- * live one is named); then, when they apply, that it was used on another
- * honeypot than its target and the breadcrumb's state when it is not
- * planted. `null` when the alert names no breadcrumb. One line; the host
- * name is a `hostLabel`. Never a password: the payload holds none.
+ * What the alert knows of a breadcrumb, in one line, saying no more than
+ * that. A password proof: "Credential from breadcrumb <kind> <id> planted
+ * on <host> (<agent id>); the password matched" (with "(NTLM response)"
+ * when that was the proof). A user name match says only that the name was
+ * tried: "The user name of breadcrumb <kind> <id> (planted on <host>,
+ * <agent id>) was tried", then "the password was not the planted one" when
+ * a password or an NTLM response was captured (and checked: the vault list
+ * `captured` is the API's own) or "no password was captured to check"; and,
+ * when another breadcrumb held the name on that target too, that the live
+ * one, else the newest, is named. Then, when they apply, that it was used
+ * on another honeypot than its target and the breadcrumb's state when it is
+ * not planted. `null` when the alert names no breadcrumb. The host name is
+ * a `hostLabel`. Never a password: the payload holds none.
  */
 export function breadcrumbLine(alert: AlertPayload): string | null {
   const b = alertBreadcrumb(alert);
   if (!b) return null;
-  const what =
-    b.match === "password"
-      ? `; the password matched${b.proof === "ntlm" ? " (NTLM response)" : ""}`
-      : `; likely: the user name matched on its target${
-          b.ambiguous ? " (more than one breadcrumb had it there: the live one, else the newest, is named)" : ""
-        }`;
   const where = b.onTarget ? "" : "; used on another honeypot than its target";
   const state = b.state === "planted" ? "" : `; breadcrumb ${b.state}`;
+  if (b.match === "password") {
+    const proof = b.proof === "ntlm" ? " (NTLM response)" : "";
+    return oneLine(
+      `Credential from breadcrumb ${b.kind} ${b.id} planted on ${b.plantedOn.hostname} (${b.plantedOn.agentId}); the password matched${proof}${where}${state}`,
+    );
+  }
+  // The vault's list (vault.ts) on the stored event; an agent's event is no TriggerEvent.
+  const list = (alert.event as unknown as Record<string, unknown>)["captured"];
+  const captured: unknown[] = Array.isArray(list) ? list : [];
+  const fields: readonly unknown[] = CAPTURED_CREDENTIAL_FIELDS;
+  const checked = captured.some((c) => typeof c === "object" && c !== null && fields.includes((c as { name?: unknown }).name));
+  const password = checked ? "the password was not the planted one" : "no password was captured to check";
+  const ambiguous = b.ambiguous ? "; more than one breadcrumb had that user name on this target: the live one, else the newest, is named" : "";
   return oneLine(
-    `Credential from breadcrumb ${b.kind} ${b.id} planted on ${b.plantedOn.hostname} (${b.plantedOn.agentId})${what}${where}${state}`,
+    `The user name of breadcrumb ${b.kind} ${b.id} (planted on ${b.plantedOn.hostname}, ${b.plantedOn.agentId}) was tried; ${password}${ambiguous}${where}${state}`,
   );
 }
 

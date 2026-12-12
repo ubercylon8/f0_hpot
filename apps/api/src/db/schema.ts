@@ -57,8 +57,9 @@ export const incidents = sqliteTable(
   },
   (t) => [
     index("incidents_token_idx").on(t.tokenId),
-    index("incidents_breadcrumb_idx")
-      .on(t.breadcrumbId)
+    // breadcrumbAlertedQuery (alerts/pipeline.ts), the only reader of breadcrumb_id.
+    index("incidents_breadcrumb_alerted_idx")
+      .on(t.breadcrumbId, t.tokenId, t.throttled, t.receivedAt)
       .where(sql`${t.breadcrumbId} IS NOT NULL`),
     index("incidents_seen_idx").on(t.seenAt),
     index("incidents_source_ip_idx").on(t.sourceIp),
@@ -241,8 +242,13 @@ export const alertDeliveries = sqliteTable(
  * Alert throttle state (see alerts/throttle.ts), one row per (token, source)
  * with an open window. `source_ip` is "-" for an absent source and "*" for
  * the token-level row. `window_start` and `last_hit_at` are epoch
- * milliseconds; `window_len_s` is seconds; `first_suppressed_at` is ISO-8601.
- * `sources` (token-level row only) maps address → suppressed hit count.
+ * milliseconds; `window_len_s` is seconds; `first_suppressed_at` and
+ * `last_suppressed_at` are ISO-8601. `last_hit_at` is the last hit of any
+ * kind (the quiet close runs from it); `last_incident_id` and
+ * `last_suppressed_at` are the last suppressed hit's, which the digest
+ * names: a hit let through (escalated, or a breadcrumb's first proof)
+ * changes neither. `sources` (token-level row only) maps address →
+ * suppressed hit count.
  */
 export const alertThrottle = sqliteTable(
   "alert_throttle",
@@ -256,6 +262,7 @@ export const alertThrottle = sqliteTable(
     maxSeverityAlerted: text("max_severity_alerted").$type<IncidentSeverity>().notNull(),
     maxSeveritySuppressed: text("max_severity_suppressed").$type<IncidentSeverity>(),
     firstSuppressedAt: text("first_suppressed_at"),
+    lastSuppressedAt: text("last_suppressed_at"),
     lastHitAt: integer("last_hit_at").notNull(),
     lastIncidentId: text("last_incident_id").notNull(),
     sources: text("sources", { mode: "json" }).$type<Record<string, number>>(),

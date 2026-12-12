@@ -473,7 +473,7 @@ export function registerTokenRoutes(
     }
     return stmt
       .all()
-      .map((row) => ({ ...row, event: redactStored(row.event), breadcrumb: storedBreadcrumb(row.breadcrumb) }));
+      .map((row) => ({ ...row, event: redactStored(row.event), breadcrumb: storedBreadcrumb(row.breadcrumb, row.id, request.log) }));
   });
 
   app.get("/api/v1/incidents/:id", { config: { permission: "read" } }, async (request, reply) => {
@@ -531,7 +531,7 @@ export function registerTokenRoutes(
     return {
       ...incident,
       event: redactStored(incident.event),
-      breadcrumb: storedBreadcrumb(incident.breadcrumb),
+      breadcrumb: storedBreadcrumb(incident.breadcrumb, incident.id, request.log),
       agent,
       alerts: deliveries,
     };
@@ -709,7 +709,7 @@ export function registerTokenRoutes(
     return rows.map(({ breadcrumbId: _id, ...row }) => ({
       ...row,
       event: redactStored(row.event),
-      breadcrumb: storedBreadcrumb(row.breadcrumb),
+      breadcrumb: storedBreadcrumb(row.breadcrumb, row.id, request.log),
     }));
   });
 
@@ -956,12 +956,20 @@ export function registerTokenRoutes(
 /**
  * An incident's stored breadcrumb link as the read shapes give it: checked
  * against the shared schema (keys it does not name are dropped), null when
- * there is none or the stored value is not one.
+ * there is none or the stored value is not one; that is logged with the
+ * incident's id and the checks that failed.
  */
-function storedBreadcrumb(value: unknown): IncidentBreadcrumb | null {
+function storedBreadcrumb(value: unknown, incidentId: string, log: { warn: (msg: string) => void }): IncidentBreadcrumb | null {
   if (value === null || value === undefined) return null;
   const parsed = incidentBreadcrumbSchema.safeParse(value);
-  return parsed.success ? parsed.data : null;
+  if (parsed.success) return parsed.data;
+  // Where and which check, never a value: the link holds an agent's host name.
+  const reasons = parsed.error.issues
+    .slice(0, 3)
+    .map((i) => `${i.path.length > 0 ? i.path.join(".") : "link"}: ${i.code === "custom" ? i.message : i.code}`)
+    .join("; ");
+  log.warn(`incident ${incidentId}: its stored breadcrumb link is not one (${reasons}); answered as none`);
+  return null;
 }
 
 function isTokenAssigned(db: Db, agentId: string, tokenId: string): boolean {

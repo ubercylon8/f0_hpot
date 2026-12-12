@@ -301,6 +301,21 @@ describe("ThrottleStore", () => {
     expect(second).toMatchObject({ severity: "low", suppressedCount: 1, firstAt: iso(61) });
   });
 
+  it("a hit let through (escalated or forced) leaves the digest's last suppressed incident and time", () => {
+    expect(hit(0, "a", "medium")).toBe(true);
+    expect(hit(1, "a", "medium")).toBe(false); // inc2: the last one suppressed
+    expect(hit(2, "a", "high")).toBe(true); // escalates
+    seq += 1;
+    expect(store.decide(db, { tokenId: "tok1", sourceIp: "a", severity: "medium", incidentId: `inc${seq}`, now: at(3), force: true }).alert).toBe(true);
+    const [d] = close(60);
+    expect(d).toMatchObject({ suppressedCount: 1, lastIncidentId: "inc2", firstAt: iso(1), lastAt: iso(1), severity: "medium" });
+    // The next window: suppressed, then let through; the digest names the suppressed one.
+    expect(hit(61, "a", "low")).toBe(false);
+    expect(hit(62, "a", "critical")).toBe(true);
+    const [next] = close(360);
+    expect(next).toMatchObject({ suppressedCount: 1, lastIncidentId: `inc${seq - 1}`, firstAt: iso(61), lastAt: iso(61) });
+  });
+
   it("closes rows in token, then source order", () => {
     hit(0, "b", "medium", "tok2");
     hit(1, "b", "medium", "tok2");

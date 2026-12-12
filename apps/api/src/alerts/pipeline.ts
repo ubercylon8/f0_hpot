@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import type { IncidentBreadcrumb, IncidentSeverity, TriggerEvent } from "@f0/deception-shared";
-import { and, eq, gte } from "drizzle-orm";
+import { and, eq, gte, sql } from "drizzle-orm";
 import type { Db } from "../db/index.js";
 import { alertChannels, incidents, tokens } from "../db/schema.js";
 import { openChannelConfig, SECRET_UNAVAILABLE } from "../sealed-columns.js";
@@ -33,10 +33,50 @@ export interface IncidentAlert {
 }
 
 /**
- * How long a breadcrumb, once alerted on a token, is left to the throttle
- * there: an hour, the throttle's longest window (WINDOW_STEPS_S).
+ * How long a breadcrumb's proved password, once alerted on a token, is left
+ * to the throttle there: an hour, the throttle's longest window (WINDOW_STEPS_S).
  */
 export const BREADCRUMB_ALERT_WINDOW_MS = 3_600_000;
+
+/**
+ * The incidents that alerted on `tokenId` within BREADCRUMB_ALERT_WINDOW_MS
+ * of `now` with breadcrumb `breadcrumbId`'s password proved (at most one
+ * read). The first three terms and the range on received_at are those of
+ * incidents_breadcrumb_alerted_idx; the match is checked on the rows the
+ * index reaches, which are alerted ones only, so as many as the throttle
+ * let through in that hour however many hits were suppressed.
+ */
+export function breadcrumbAlertedQuery(tx: DbOrTx, tokenId: string, breadcrumbId: string, now: number) {
+  const since = new Date(now - BREADCRUMB_ALERT_WINDOW_MS).toISOString();
+  return tx
+    .select({ id: incidents.id })
+    .from(incidents)
+    .where(
+      and(
+        eq(incidents.breadcrumbId, breadcrumbId),
+        eq(incidents.tokenId, tokenId),
+        eq(incidents.throttled, false),
+        gte(incidents.receivedAt, since),
+        sql`json_extract(${incidents.breadcrumb}, '$.match') = 'password'`,
+      ),
+    )
+    .limit(1);
+}
+
+/**
+ * Whether breadcrumb `breadcrumbId`'s password, proved on `tokenId`, has
+ * alerted there within BREADCRUMB_ALERT_WINDOW_MS. When it has not, a new
+ * proof alerts whatever the throttle holds (ThrottleStore.decide, `force`),
+ * so a burst already throttled on the token or its source does not hide the
+ * first use of a breadcrumb's password. Only a proof: a user name match
+ * (`likely`) is the throttle's like any other hit, since a blind spray of
+ * common names would otherwise page, naming the planting host. The alerts
+ * this adds are bounded by the breadcrumbs an operator planted, not by what
+ * a client sends: at most one per breadcrumb, per token, per hour.
+ */
+export function breadcrumbAlertedRecently(tx: DbOrTx, tokenId: string, breadcrumbId: string, now: number): boolean {
+  return breadcrumbAlertedQuery(tx, tokenId, breadcrumbId, now).get() !== undefined;
+}
 
 /**
  * Turns incidents into alerts in the outbox (spec §4.3–4.4). Ingest calls
@@ -79,7 +119,7 @@ export class AlertPipeline {
       severity: inc.severity,
       incidentId: inc.incidentId,
       now,
-      force: inc.breadcrumb !== undefined && this.breadcrumbIsNew(tx, inc.tokenId, inc.breadcrumb.id, now),
+      force: inc.breadcrumb?.match === "password" && !breadcrumbAlertedRecently(tx, inc.tokenId, inc.breadcrumb.id, now),
     });
     const channelIds = channelsFor(
       tx,
@@ -113,35 +153,6 @@ export class AlertPipeline {
       );
     }
     return { throttled: !alert };
-  }
-
-  /**
-   * Whether no incident naming breadcrumb `breadcrumbId` has alerted on
-   * `tokenId` within BREADCRUMB_ALERT_WINDOW_MS: then this one alerts
-   * whatever the throttle holds (ThrottleStore.decide, `force`), so a burst
-   * already throttled on the token or its source does not hide the first
-   * use of a breadcrumb's credential. One indexed lookup. The alerts this
-   * adds are bounded by the breadcrumbs an operator planted, not by what a
-   * client sends: at most one per breadcrumb, per token, per hour (a
-   * password match is also `critical`, which the throttle lets through
-   * once per window anyway).
-   */
-  private breadcrumbIsNew(tx: DbOrTx, tokenId: string, breadcrumbId: string, now: number): boolean {
-    const since = new Date(now - BREADCRUMB_ALERT_WINDOW_MS).toISOString();
-    const earlier = tx
-      .select({ id: incidents.id })
-      .from(incidents)
-      .where(
-        and(
-          eq(incidents.breadcrumbId, breadcrumbId),
-          eq(incidents.tokenId, tokenId),
-          eq(incidents.throttled, false),
-          gte(incidents.receivedAt, since),
-        ),
-      )
-      .limit(1)
-      .get();
-    return earlier === undefined;
   }
 
   /** Closes the throttle windows due at `now` and enqueues their digests. */

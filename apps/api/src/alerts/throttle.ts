@@ -151,7 +151,7 @@ export class ThrottleStore {
         sourceIp: tokenLevel || row.sourceIp === ABSENT ? null : row.sourceIp,
         suppressedCount: row.suppressed,
         firstAt: row.firstSuppressedAt ?? new Date(row.lastHitAt).toISOString(),
-        lastAt: new Date(row.lastHitAt).toISOString(),
+        lastAt: row.lastSuppressedAt ?? new Date(row.lastHitAt).toISOString(),
         lastIncidentId: row.lastIncidentId,
         severity: row.maxSeveritySuppressed ?? row.maxSeverityAlerted,
         ...(tokenLevel ? { sources: summariseSources(row.sources) } : {}),
@@ -165,6 +165,7 @@ export class ThrottleStore {
           suppressed: 0,
           maxSeveritySuppressed: null,
           firstSuppressedAt: null,
+          lastSuppressedAt: null,
           sources: null,
         })
         .where(key)
@@ -200,6 +201,7 @@ export class ThrottleStore {
         suppressed: row.suppressed + 1,
         maxSeveritySuppressed: maxSeverity(row.maxSeveritySuppressed, hit.severity),
         firstSuppressedAt: row.firstSuppressedAt ?? new Date(hit.now).toISOString(),
+        lastSuppressedAt: new Date(hit.now).toISOString(),
         lastHitAt: hit.now,
         lastIncidentId: hit.incidentId,
         sources,
@@ -208,7 +210,11 @@ export class ThrottleStore {
       .run();
   }
 
-  /** Counts an alert on `row`, or opens a first window for `source` when there is none. */
+  /**
+   * Counts an alert on `row`, or opens a first window for `source` when there
+   * is none. The hit postpones a quiet close (`lastHitAt`) but is not one the
+   * digest reports: `lastIncidentId` keeps naming the last suppressed hit.
+   */
   private recordAlert(tx: DbOrTx, row: Row | undefined, source: string, hit: Hit): void {
     if (!row) {
       tx.insert(alertThrottle)
@@ -231,7 +237,6 @@ export class ThrottleStore {
         alerted: row.alerted + 1,
         maxSeverityAlerted: maxSeverity(row.maxSeverityAlerted, hit.severity),
         lastHitAt: hit.now,
-        lastIncidentId: hit.incidentId,
       })
       .where(rowKey(row.tokenId, row.sourceIp))
       .run();
