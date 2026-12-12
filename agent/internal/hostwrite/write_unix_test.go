@@ -8,6 +8,7 @@ package hostwrite
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -152,5 +153,74 @@ func TestAFIFOAtThePathIsRefusedWithoutBlocking(t *testing.T) {
 	}
 	if fi, err := os.Lstat(r); err != nil || fi.Mode()&os.ModeNamedPipe == 0 {
 		t.Fatal("the FIFO went")
+	}
+}
+
+// A file of the agent's it may not read now, a file not its own it may not
+// read, and a directory it may not write: each is a typed refusal, the
+// file is untouched and stays recorded, and the same request succeeds once
+// access is back. The agent does not wait or retry.
+func TestAFileTheAgentMayNotReadOrMoveIsRefusedTyped(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads and moves whatever the mode says")
+	}
+	f := setup(t)
+	p := f.path("d", "ours.txt")
+	mustCreate(t, f.w, p, "payload", Created)
+	if err := os.Chmod(p, 0); err != nil {
+		t.Fatal(err)
+	}
+	_, err := f.w.Create(p, []byte("new"), "deployment:t1")
+	if r := refusal(t, err, "changed_since_written"); !strings.Contains(r.Detail, "could not be read") {
+		t.Fatalf("detail %q", r.Detail)
+	}
+	got, err := f.w.Remove(p)
+	if r := refusal(t, err, "changed_since_written"); got != "" || !strings.Contains(r.Detail, "could not be read") {
+		t.Fatalf("Remove = %q, detail %q", got, r.Detail)
+	}
+	if err := os.Chmod(p, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if readString(t, p) != "payload" || len(f.manifest(t)) != 1 {
+		t.Fatal("the file or its entry changed")
+	}
+
+	// The directory may not be written: no replace, no removal.
+	d := filepath.Dir(p)
+	if err := os.Chmod(d, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(d, 0o700) })
+	_, err = f.w.Create(p, []byte("new"), "deployment:t1")
+	if r := refusal(t, err, "changed_since_written"); !strings.Contains(r.Detail, "could not be replaced") {
+		t.Fatalf("detail %q", r.Detail)
+	}
+	_, err = f.w.Remove(p)
+	if r := refusal(t, err, "changed_since_written"); !strings.Contains(r.Detail, "could not be removed") {
+		t.Fatalf("detail %q", r.Detail)
+	}
+	if err := os.Chmod(d, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if names, _ := os.ReadDir(d); len(names) != 1 || readString(t, p) != "payload" {
+		t.Fatalf("left in the directory: %v", names)
+	}
+	if got, err := f.w.Remove(p); err != nil || got != Removed {
+		t.Fatalf("Remove with access back = %q, %v", got, err)
+	}
+
+	// A file not the agent's that it may not read is not used.
+	q := f.path("theirs.txt")
+	writeFile(t, q, "payload")
+	if err := os.Chmod(q, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(q, 0o600) })
+	_, err = f.w.Create(q, []byte("payload"), "deployment:t1")
+	if r := refusal(t, err, "exists_not_ours"); !strings.Contains(r.Detail, "could not be read") {
+		t.Fatalf("detail %q", r.Detail)
+	}
+	if len(f.manifest(t)) != 0 {
+		t.Fatal("recorded")
 	}
 }

@@ -17,6 +17,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/f0rt1ka/f0-deception-agent/internal/decoyhash"
+	"golang.org/x/sys/windows"
 )
 
 // junctionOrSkip makes link a junction to target (both inside the test's
@@ -63,13 +66,16 @@ func TestWindowsAJunctionInAMiddleDirectoryIsRefused(t *testing.T) {
 	for _, p := range []string{filepath.Join(j, "x"), filepath.Join(j, "sub", "x")} {
 		_, err := f.w.Create(p, []byte("x"), "deployment:t1")
 		r := refusal(t, err, "denied")
-		if !strings.Contains(r.Detail, "changed while it was opened") {
+		if !strings.Contains(r.Detail, "not a plain directory") {
 			t.Fatalf("%s: detail %q", p, r.Detail)
 		}
 	}
 	// With a directory still to be made below the junction: refused too.
-	if _, err := f.w.Create(filepath.Join(j, "new", "x"), []byte("x"), "deployment:t1"); err == nil {
-		t.Fatal("created through a junction")
+	_, err := f.w.Create(filepath.Join(j, "new", "x"), []byte("x"), "deployment:t1")
+	refusal(t, err, "denied")
+	// Removal and Owns through the junction: typed, and nothing is touched.
+	if _, err := f.w.Remove(filepath.Join(j, "sub", "x")); err != nil {
+		refusal(t, err, "denied")
 	}
 	if _, err := os.Lstat(filepath.Join(real, "new", "x")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("a file was made through the junction")
@@ -94,7 +100,7 @@ func TestWindowsAJunctionInAMiddleDirectoryIsRefused(t *testing.T) {
 			}
 		}
 	})
-	_, err := f.w.Create(filepath.Join(d, "x"), []byte("x"), "deployment:t1")
+	_, err = f.w.Create(filepath.Join(d, "x"), []byte("x"), "deployment:t1")
 	refusal(t, err, "denied")
 	emptyDir(t, real)
 }
@@ -222,5 +228,119 @@ func TestWindowsRemoval(t *testing.T) {
 	names, _ := os.ReadDir(f.home)
 	if len(names) != 2 {
 		t.Fatalf("left in the home: %v", names)
+	}
+}
+
+// A file another program holds open (here the test, without sharing
+// delete access, as most programs open files): the agent cannot replace or
+// remove it now, and says so with a typed refusal; it does not wait or
+// retry. Once it is closed the same requests succeed.
+func TestWindowsAFileHeldOpenIsRefusedTyped(t *testing.T) {
+	f := setup(t)
+	p := f.path("held.txt")
+	mustCreate(t, f.w, p, "old", Created)
+	h, err := os.Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.w.Create(p, []byte("new"), "deployment:t1")
+	r := refusal(t, err, "changed_since_written")
+	if !strings.Contains(r.Detail, "could not be replaced") {
+		t.Fatalf("detail %q", r.Detail)
+	}
+	got, err := f.w.Remove(p)
+	r = refusal(t, err, "changed_since_written")
+	if got != "" || !strings.Contains(r.Detail, "could not be removed") {
+		t.Fatalf("Remove = %q, detail %q", got, r.Detail)
+	}
+	if readString(t, p) != "old" {
+		t.Fatal("the held file changed")
+	}
+	if e := f.manifest(t); len(e) != 1 || e[0].SHA256 != decoyhash.Of([]byte("old")) {
+		t.Fatalf("manifest %+v", e)
+	}
+	if names, _ := os.ReadDir(f.home); len(names) != 1 {
+		t.Fatalf("left in the home: %v", names)
+	}
+	h.Close()
+	mustCreate(t, f.w, p, "new", Replaced)
+	if got, err := f.w.Remove(p); err != nil || got != Removed {
+		t.Fatalf("Remove after closing = %q, %v", got, err)
+	}
+}
+
+// lockExclusively opens p sharing nothing, as a program that locks a file
+// does; closed when the test ends.
+func lockExclusively(t *testing.T, p string) windows.Handle {
+	t.Helper()
+	name, err := windows.UTF16PtrFromString(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := windows.CreateFile(name, windows.GENERIC_READ, 0, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		t.Skipf("cannot open %s exclusively: %v", p, err)
+	}
+	t.Cleanup(func() { windows.CloseHandle(h) })
+	return h
+}
+
+func TestWindowsAFileLockedExclusivelyIsRefusedTyped(t *testing.T) {
+	f := setup(t)
+	ours := f.path("ours.txt")
+	mustCreate(t, f.w, ours, "payload", Created)
+	h := lockExclusively(t, ours)
+	_, err := f.w.Create(ours, []byte("new"), "deployment:t1")
+	refusal(t, err, "changed_since_written")
+	_, err = f.w.Remove(ours)
+	refusal(t, err, "changed_since_written")
+	windows.CloseHandle(h)
+	if readString(t, ours) != "payload" {
+		t.Fatal("the locked file changed")
+	}
+	// A file the agent did not create, locked: it cannot be shown to hold
+	// the bytes asked for, so it is not used.
+	theirs := f.path("theirs.txt")
+	writeFile(t, theirs, "payload")
+	lockExclusively(t, theirs)
+	_, err = f.w.Create(theirs, []byte("payload"), "deployment:t1")
+	refusal(t, err, "exists_not_ours")
+	if e := f.manifest(t); len(e) != 1 {
+		t.Fatalf("manifest %+v", e)
+	}
+}
+
+// A read-only file of the agent's: Windows may refuse to replace or delete
+// it. Either the request succeeds or it is refused typed, the file intact.
+func TestWindowsAReadOnlyFileIsRemovedOrRefusedTyped(t *testing.T) {
+	f := setup(t)
+	p := f.path("ro.txt")
+	mustCreate(t, f.w, p, "payload", Created)
+	if err := os.Chmod(p, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(p, 0o600) })
+	if got, err := f.w.Create(p, []byte("new"), "deployment:t1"); err != nil {
+		refusal(t, err, "changed_since_written")
+		if readString(t, p) != "payload" {
+			t.Fatal("a refused replace changed the file")
+		}
+	} else if got != Replaced {
+		t.Fatalf("Create = %q", got)
+	}
+	want := readString(t, p)
+	got, err := f.w.Remove(p)
+	if err != nil {
+		refusal(t, err, "changed_since_written")
+		if readString(t, p) != want {
+			t.Fatal("a refused removal changed the file")
+		}
+		if names, _ := os.ReadDir(f.home); len(names) != 1 {
+			t.Fatalf("left in the home: %v", names)
+		}
+		return
+	}
+	if got != Removed {
+		t.Fatalf("Remove = %q", got)
 	}
 }

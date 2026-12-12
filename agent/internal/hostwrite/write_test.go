@@ -1132,3 +1132,26 @@ func TestAFileSwappedForALinkBeforeTheReadIsRefused(t *testing.T) {
 		t.Fatalf("manifest %+v", e)
 	}
 }
+
+// A file where a directory should be, at any depth: a typed refusal for a
+// create, and for a removal or Owns nothing is touched.
+func TestAFileInTheMiddleOfThePathIsRefusedTyped(t *testing.T) {
+	f := setup(t)
+	file := f.path("file.txt")
+	before := writeFile(t, file, "x")
+	for _, p := range []string{filepath.Join(file, "x"), filepath.Join(file, "a", "x"), filepath.Join(file, "a", "b", "x")} {
+		_, err := f.w.Create(p, []byte("x"), "deployment:t1")
+		if r := refusal(t, err, "denied"); !strings.Contains(r.Detail, "not a plain directory") {
+			t.Fatalf("%s: detail %q", p, r.Detail)
+		}
+		if got, err := f.w.Remove(p); err != nil {
+			refusal(t, err, "denied")
+		} else if got != NotOurs {
+			t.Fatalf("Remove(%s) = %q", p, got)
+		}
+		if f.w.Owns(p) {
+			t.Fatal("owned")
+		}
+	}
+	untouched(t, file, "x", before)
+}

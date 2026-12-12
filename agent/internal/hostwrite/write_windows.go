@@ -6,6 +6,7 @@
 package hostwrite
 
 import (
+	"errors"
 	"io/fs"
 	"os"
 	"syscall"
@@ -82,4 +83,15 @@ func isReparsePoint(f *os.File) (bool, error) {
 		return false, err
 	}
 	return ti.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0, nil
+}
+
+// busy says whether err is a refusal by the system to open, read, move or
+// delete a file now: ERROR_ACCESS_DENIED (a read-only file, an access
+// list, a file being deleted), ERROR_SHARING_VIOLATION (another program
+// holds it open without sharing that access) or ERROR_LOCK_VIOLATION (a
+// locked byte range).
+func busy(err error) bool {
+	return err != nil && (errors.Is(err, fs.ErrPermission) ||
+		errors.Is(err, windows.ERROR_SHARING_VIOLATION) ||
+		errors.Is(err, windows.ERROR_LOCK_VIOLATION))
 }

@@ -293,6 +293,12 @@ func (w *Writer) Create(path string, data []byte, origin string) (Outcome, error
 		return w.createNew(root, parent, t, i, data, origin)
 	}
 	if err != nil {
+		if busy(err) {
+			if i >= 0 && w.entries[i].Kind == KindCreated {
+				return "", w.inUse(t, "read")
+			}
+			return "", w.notOursUnreadable(t)
+		}
 		return "", err
 	}
 	if i < 0 {
@@ -322,8 +328,15 @@ func (w *Writer) createNew(root *os.Root, parent os.FileInfo, t target, i int, d
 	hook(pointBeforeCreate, t.parent, t.base)
 	if err := writeNew(root, t.base, parent, data); err != nil {
 		undo()
-		if errors.Is(err, fs.ErrExist) {
-			return "", w.notOurs(t)
+		// The exclusive create failed and something is at the name now:
+		// planted in the race. Linux says EEXIST; Windows may say "is a
+		// directory" or "access denied" instead, so the name is looked at
+		// rather than the error.
+		var ce *createError
+		if errors.As(err, &ce) {
+			if _, lerr := root.Lstat(t.base); lerr == nil || !errors.Is(lerr, fs.ErrNotExist) {
+				return "", w.notOurs(t)
+			}
 		}
 		return "", err
 	}
@@ -341,6 +354,9 @@ func (w *Writer) rewrite(root *os.Root, parent os.FileInfo, t target, i int, fi 
 	if errors.Is(err, errNotTheFile) {
 		return "", w.notRegular(t)
 	}
+	if isInUse(err) {
+		return "", w.inUse(t, "read")
+	}
 	if err != nil {
 		return "", err
 	}
@@ -353,6 +369,9 @@ func (w *Writer) rewrite(root *os.Root, parent os.FileInfo, t target, i int, fi 
 	}
 	tmp := t.base + "." + randomHex() + ".tmp"
 	if err := writeNew(root, tmp, parent, data); err != nil {
+		if busy(err) {
+			return "", w.inUse(t, "replaced") // the directory may not be written
+		}
 		return "", err
 	}
 	undo, err := w.put(i, Entry{Path: e.Path, SHA256: next, Created: time.Now().UTC(), Origin: origin, Kind: KindCreated})
@@ -364,6 +383,9 @@ func (w *Writer) rewrite(root *os.Root, parent os.FileInfo, t target, i int, fi 
 	if err := root.Rename(tmp, t.base); err != nil {
 		_ = root.Remove(tmp)
 		undo()
+		if busy(err) {
+			return "", w.inUse(t, "replaced")
+		}
 		return "", err
 	}
 	return Replaced, nil
@@ -381,6 +403,9 @@ func (w *Writer) usePresent(root *os.Root, t target, i int, fi os.FileInfo, data
 	same, err := equalVerified(root, t.base, fi, data)
 	if errors.Is(err, errNotTheFile) || (err == nil && !same) {
 		return "", w.notOurs(t)
+	}
+	if isInUse(err) {
+		return "", w.notOursUnreadable(t)
 	}
 	if err != nil {
 		return "", err
@@ -437,6 +462,9 @@ func (w *Writer) Remove(path string) (RemoveOutcome, error) {
 		return Missing, nil
 	}
 	if lerr != nil {
+		if busy(lerr) {
+			return "", w.inUse(t, "read")
+		}
 		return "", lerr
 	}
 	if !fi.Mode().IsRegular() {
@@ -447,6 +475,9 @@ func (w *Writer) Remove(path string) (RemoveOutcome, error) {
 	if errors.Is(err, errNotTheFile) {
 		return Changed, nil
 	}
+	if isInUse(err) {
+		return "", w.inUse(t, "read")
+	}
 	if err != nil {
 		return "", err
 	}
@@ -455,6 +486,9 @@ func (w *Writer) Remove(path string) (RemoveOutcome, error) {
 	}
 	hook(pointBeforeRemove, t.parent, t.base)
 	removed, err := removeVerified(root, t.base, fi)
+	if isInUse(err) {
+		return "", w.inUse(t, "removed")
+	}
 	if err != nil {
 		return "", err
 	}
@@ -489,12 +523,15 @@ func (w *Writer) resolve(path string) (target, error) {
 		}
 		up := filepath.Dir(ancestor)
 		if !errors.Is(err, fs.ErrNotExist) || up == ancestor {
+			if part, ok := notPlainOnTheWay(ancestor); ok {
+				return target{}, &Refusal{Reason: "denied", Detail: dir + " cannot be resolved: " + part + " is not a plain directory (a junction or another reparse point the agent does not follow, or a file)"}
+			}
 			return target{}, err
 		}
 		missing = append([]string{filepath.Base(ancestor)}, missing...)
 		ancestor = up
 	}
-	resolved, err := filepath.EvalSymlinks(ancestor)
+	resolved, err := resolveDir(ancestor)
 	if err != nil {
 		return target{}, err
 	}
@@ -509,7 +546,7 @@ func (w *Writer) resolve(path string) (target, error) {
 			return target{}, err
 		}
 	}
-	parent, err := filepath.EvalSymlinks(dir)
+	parent, err := resolveDir(dir)
 	if err != nil {
 		return target{}, err
 	}
@@ -530,7 +567,7 @@ func (w *Writer) lookup(path string) (target, error) {
 		return target{}, err
 	}
 	dir, base := filepath.Dir(p), filepath.Base(p)
-	parent, err := filepath.EvalSymlinks(dir)
+	parent, err := resolveDir(dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return target{requested: p, base: base, key: p}, nil
 	}
@@ -568,6 +605,60 @@ func (w *Writer) check(p string) (string, error) {
 	return n, nil
 }
 
+// resolveDir is filepath.EvalSymlinks of an existing directory. Where it
+// fails because a part of the path is something it does not follow (on
+// Windows a junction or another reparse point that stands for another
+// name, which EvalSymlinks refuses with ERROR_PATH_NOT_FOUND), or a file,
+// the answer is the typed refusal; a path that is really missing keeps its
+// error (fs.ErrNotExist), which callers read as "not there".
+func resolveDir(dir string) (string, error) {
+	r, err := filepath.EvalSymlinks(dir)
+	if err == nil {
+		return r, nil
+	}
+	if part, ok := notPlainOnTheWay(dir); ok {
+		return "", &Refusal{Reason: "denied", Detail: dir + " cannot be resolved: " + part + " is not a plain directory (a junction or another reparse point the agent does not follow, or a file)"}
+	}
+	return "", err
+}
+
+// notPlainOnTheWay walks dir from its volume's root, each component looked
+// at from the handle of the one above it, and names the first that exists
+// and is neither a plain directory nor a symbolic link (a symbolic link is
+// EvalSymlinks' to follow). A component that is missing ends the walk:
+// false.
+func notPlainOnTheWay(dir string) (string, bool) {
+	vol := filepath.VolumeName(dir)
+	r, err := os.OpenRoot(vol + string(filepath.Separator))
+	if err != nil {
+		return "", false
+	}
+	defer func() { r.Close() }()
+	so := vol
+	for _, c := range strings.FieldsFunc(dir[len(vol):], func(c rune) bool { return c < 0x80 && os.IsPathSeparator(uint8(c)) }) {
+		so += string(filepath.Separator) + c
+		fi, err := r.Lstat(c)
+		if err != nil || fi.Mode()&fs.ModeSymlink != 0 {
+			return "", false
+		}
+		if !plainDirectory(fi) {
+			return so, true
+		}
+		sub, err := r.OpenRoot(c)
+		if err != nil {
+			return "", false
+		}
+		si, err := sub.Stat(".")
+		if err != nil || !os.SameFile(fi, si) || !heldDirectoryIsPlain(sub) {
+			sub.Close()
+			return so, true
+		}
+		r.Close()
+		r = sub
+	}
+	return "", false
+}
+
 func resolvesTo(p string) error {
 	return &Refusal{Reason: "denied", Detail: "resolves to " + p}
 }
@@ -603,15 +694,19 @@ func (w *Writer) makeParents(ancestor string, missing []string, dir string) erro
 	if !ok {
 		return &Refusal{Reason: "parent_outside_home", Detail: dir + " does not exist, and the agent makes a missing directory only inside a home directory: make it on the host, or choose a path in a home"}
 	}
-	root, homeInfo, err := openDirNoFollow(home)
+	hroot, homeInfo, err := openDirNoFollow(home)
+	if err != nil {
+		return err
+	}
+	hroot.Close()
+	// The directories are made in the ancestor, held by the same walk, so a
+	// link or junction anywhere above them is refused, not followed.
+	root, _, err := openDirNoFollow(ancestor)
 	if err != nil {
 		return err
 	}
 	defer root.Close()
-	rel, err := filepath.Rel(home, ancestor)
-	if err != nil {
-		return err
-	}
+	rel := "."
 	for _, name := range missing {
 		rel = filepath.Join(rel, name)
 		err := root.Mkdir(rel, 0o700)
@@ -660,7 +755,7 @@ func ownDirectory(root *os.Root, name string, home os.FileInfo) error {
 // another name (reparseTagIsLink). A link swapped into any component after the parent was resolved is
 // refused, never followed. It returns the open directory and its Stat.
 func openDirNoFollow(dir string) (*os.Root, os.FileInfo, error) {
-	changed := &Refusal{Reason: "denied", Detail: dir + " changed while it was opened (a part of it is not a plain directory)"}
+	changed := &Refusal{Reason: "denied", Detail: dir + " changed while it was opened, or a part of it is not a plain directory (a link, a junction or another reparse point the agent does not follow)"}
 	vol := filepath.VolumeName(dir)
 	r, err := os.OpenRoot(vol + string(filepath.Separator))
 	if err != nil {
@@ -702,7 +797,7 @@ func openDirNoFollow(dir string) (*os.Root, os.FileInfo, error) {
 func writeNew(root *os.Root, name string, dir os.FileInfo, data []byte) error {
 	f, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		return err
+		return &createError{err}
 	}
 	made, err := f.Stat()
 	if err == nil {
@@ -730,10 +825,6 @@ func writeNew(root *os.Root, name string, dir os.FileInfo, data []byte) error {
 			_ = root.Remove(name)
 		}
 	}
-	if errors.Is(err, fs.ErrExist) {
-		// Only the create may say the name exists.
-		err = fmt.Errorf("host writes: writing %s: %v", name, err)
-	}
 	return err
 }
 
@@ -746,6 +837,9 @@ func openVerified(root *os.Root, name string, fi os.FileInfo) (*os.File, error) 
 		// of the directory): not the file.
 		if now, lerr := root.Lstat(name); lerr != nil || !os.SameFile(now, fi) {
 			return nil, errNotTheFile
+		}
+		if busy(err) {
+			return nil, &inUseError{err}
 		}
 		return nil, err
 	}
@@ -777,6 +871,9 @@ func hashVerified(root *os.Root, name string, fi os.FileInfo) (string, error) {
 	defer f.Close()
 	h := sha256.New()
 	n, err := io.Copy(h, io.LimitReader(f, maxFileBytes+1))
+	if busy(err) {
+		return "", &inUseError{err} // a locked byte range
+	}
 	if err != nil {
 		return "", err
 	}
@@ -795,6 +892,9 @@ func equalVerified(root *os.Root, name string, fi os.FileInfo, data []byte) (boo
 	}
 	defer f.Close()
 	got, err := io.ReadAll(io.LimitReader(f, int64(len(data))+1))
+	if busy(err) {
+		return false, &inUseError{err}
+	}
 	if err != nil {
 		return false, err
 	}
@@ -811,12 +911,18 @@ func removeVerified(root *os.Root, name string, fi os.FileInfo) (bool, error) {
 		if errors.Is(err, fs.ErrNotExist) {
 			return false, nil
 		}
+		if busy(err) {
+			return false, &inUseError{err}
+		}
 		return false, err
 	}
 	moved, err := root.Lstat(aside)
 	if err == nil && moved.Mode().IsRegular() && os.SameFile(moved, fi) {
 		if err := root.Remove(aside); err != nil {
 			putBack(root, aside, name)
+			if busy(err) {
+				return false, &inUseError{err}
+			}
 			return false, err
 		}
 		return true, nil
@@ -864,6 +970,41 @@ func (w *Writer) notOurs(t target) error {
 
 func (w *Writer) notRegular(t target) error {
 	return &Refusal{Reason: "not_regular", Detail: t.requested + " was written by this agent but is no longer a regular file with one link; it is left as it is"}
+}
+
+// inUse: the agent's own file is there but cannot be read, replaced or
+// removed now. The writer does not wait or try again; the next request
+// does.
+func (w *Writer) inUse(t target, what string) error {
+	return &Refusal{Reason: "changed_since_written", Detail: t.requested + " was written by this agent but could not be " + what + " now (another program has it open or locked, or access to it is denied, as for a read-only file); it is left as it is and stays recorded: ask again once it is free"}
+}
+
+// notOursUnreadable: a file the agent did not create that it cannot read,
+// so it cannot be shown to hold exactly the bytes asked for.
+func (w *Writer) notOursUnreadable(t target) error {
+	r := w.notOurs(t).(*Refusal)
+	r.Detail += " (it could not be read: another program has it open or locked, or access to it is denied)"
+	return r
+}
+
+// createError is the failure of an exclusive create itself, as opposed to
+// a failure while the new file is written.
+type createError struct{ err error }
+
+func (e *createError) Error() string { return e.err.Error() }
+func (e *createError) Unwrap() error { return e.err }
+
+// inUseError is a failure to open, read, move or delete a file that is the
+// one looked at, because another program holds it or access is denied
+// (busy).
+type inUseError struct{ err error }
+
+func (e *inUseError) Error() string { return e.err.Error() }
+func (e *inUseError) Unwrap() error { return e.err }
+
+func isInUse(err error) bool {
+	var u *inUseError
+	return errors.As(err, &u)
 }
 
 func (w *Writer) find(key string) int {

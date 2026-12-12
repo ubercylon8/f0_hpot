@@ -59,3 +59,10 @@ func heldDirectoryIsPlain(*os.Root) bool { return true }
 
 // isReparsePoint: no reparse points off Windows.
 func isReparsePoint(*os.File) (bool, error) { return false, nil }
+
+// busy says whether err is a refusal by the system to open, read, move or
+// delete a file now: permission (a mode, or a directory the agent may not
+// write), or a file in use.
+func busy(err error) bool {
+	return err != nil && (errors.Is(err, fs.ErrPermission) || errors.Is(err, syscall.EBUSY) || errors.Is(err, syscall.ETXTBSY))
+}
