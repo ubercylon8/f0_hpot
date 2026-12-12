@@ -5,8 +5,8 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"fmt"
-	"strings"
 	"time"
+	"unicode/utf16"
 )
 
 // Minimal NTLMSSP message handling for credential capture.
@@ -165,17 +165,19 @@ func ParseAuthenticate(msg []byte) (*ntlmAuth, error) {
 	return auth, nil
 }
 
-// utf16ToString decodes little-endian UTF-16 without allocations gymnastics.
+// utf16ToString decodes little-endian UTF-16, surrogate pairs included: a
+// name the client sent with a character outside the BMP keeps it, so the
+// reported line verifies against the password it was made with. An
+// unpaired surrogate becomes U+FFFD.
 func utf16ToString(b []byte) string {
 	if len(b) < 2 || len(b)%2 != 0 {
 		return ""
 	}
-	var sb strings.Builder
-	for i := 0; i+1 < len(b); i += 2 {
-		r := rune(binary.LittleEndian.Uint16(b[i : i+2]))
-		sb.WriteRune(r)
+	u := make([]uint16, len(b)/2)
+	for i := range u {
+		u[i] = binary.LittleEndian.Uint16(b[2*i:])
 	}
-	return sb.String()
+	return string(utf16.Decode(u))
 }
 
 // NTLM AV pair IDs (MS-NLMP 2.2.2.1). The list used 1 for the NetBIOS
@@ -301,12 +303,10 @@ func BuildChallenge(id Identity) (msg []byte, challenge [8]byte, err error) {
 }
 
 func utf16Encode(s string) []byte {
-	out := make([]byte, 0, len(s)*2)
-	for _, r := range s {
-		if r > 0xFFFF {
-			continue // surrogate pairs unnecessary for decoy names
-		}
-		out = append(out, byte(r), byte(r>>8))
+	units := utf16.Encode([]rune(s))
+	out := make([]byte, 0, len(units)*2)
+	for _, u := range units {
+		out = append(out, byte(u), byte(u>>8))
 	}
 	return out
 }

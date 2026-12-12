@@ -316,6 +316,18 @@ describe("verifyNtlmResponse: lines made by real clients", () => {
     });
   }
 
+  // The agent's own line for a user and a domain both outside the BMP, as
+  // it decodes them from the AUTHENTICATE message (made and checked by
+  // TestANameOutsideTheBMPReachesTheLineWhole in
+  // agent/internal/sensors/ntlm_nonbmp_test.go).
+  it("the agent's line for a user and a domain outside the BMP", () => {
+    const capture = parsed(
+      `${deseretSmallH}lice::C${astral}RP:6b1f520e93c427a8:c4ca1537ce965562ca64a18f7aed5c8b:010100000000000000803ed5deb19d0121436587a9cbed0f0000000000000000`,
+    );
+    expect(verifyNtlmResponse(capture, twelve())).toBe(true);
+    expect(verifyNtlmResponse(capture, twelve() + "y")).toBe(false);
+  });
+
   it("a v2 line whose challenge was changed no longer verifies", () => {
     const first = realClients[0];
     if (first === undefined) throw new Error("no fixture");
