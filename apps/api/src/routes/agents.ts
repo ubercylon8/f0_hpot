@@ -1182,6 +1182,7 @@ export function registerAgentRoutes(
     try {
       db.transaction((tx) => {
         tx.delete(agentSensors).where(eq(agentSensors.agentId, id)).run();
+        const watched = new Set<string>();
         for (const s of parsed.data.sensors) {
           const now = new Date().toISOString();
           const supplied = s.config["token_id"];
@@ -1249,6 +1250,16 @@ export function registerAgentRoutes(
             // file here (checked in this transaction; the plant checks the
             // other way in its own: routes/breadcrumbs.ts).
             for (const f of decoys) {
+              if ("token_id" in f) {
+                const named = tx.select({ type: tokens.type }).from(tokens).where(eq(tokens.id, f.token_id)).get();
+                if (named !== undefined && isDirectoryTokenType(named.type)) {
+                  throw new WinlogRuleError(
+                    "winlog_token_invalid",
+                    `sensor "${s.kind}" file "${f.name}": ad_account token ${f.token_id} is an account in the directory, not a file: ` +
+                      "it is listed in a winlog sensor's tokens",
+                  );
+                }
+              }
               if ("token_id" in f && cloudTokenBacked(tx, f.token_id)) {
                 throw new SensorCloudTokenError(cloudTokenCarriedMessage(s.kind, f.name, f.token_id));
               }
@@ -1273,7 +1284,23 @@ export function registerAgentRoutes(
             })
             .run();
           bindToken(tx, id, tokenId, now);
-          for (const listedId of listed) bindToken(tx, id, listedId, now);
+          // A disabled winlog watches nothing: its tokens are not bound.
+          if (s.enabled) for (const listedId of listed) {
+            watched.add(listedId);
+            bindToken(tx, id, listedId, now);
+          }
+        }
+        // An ad_account token no enabled winlog sensor of this save lists is
+        // no longer this agent's to report on (other kinds' bindings stay).
+        const bound = tx
+          .select({ tokenId: agentTokens.tokenId })
+          .from(agentTokens)
+          .innerJoin(tokens, eq(tokens.id, agentTokens.tokenId))
+          .where(and(eq(agentTokens.agentId, id), eq(tokens.type, "ad_account")))
+          .all();
+        for (const b of bound) {
+          if (watched.has(b.tokenId)) continue;
+          tx.delete(agentTokens).where(and(eq(agentTokens.agentId, id), eq(agentTokens.tokenId, b.tokenId))).run();
         }
       });
     } catch (err) {

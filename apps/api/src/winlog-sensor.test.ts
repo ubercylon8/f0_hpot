@@ -358,3 +358,90 @@ describe("the renderer has nothing for a winlog target", () => {
     expect(() => renderBreadcrumb(input)).toThrow(/targetKind/);
   });
 });
+
+describe("binding follows the saved set", () => {
+  const report = (s: Stack, agent: AgentFixture, t: string) =>
+    agent.report({
+      tokenId: t,
+      severity: "critical",
+      eventId: randomBytes(8).toString("hex"),
+      event: agentEvent(t, { sensor: "winlog", event: "logon_succeeded" }),
+    });
+
+  it("a disabled winlog binds nothing", async () => {
+    const s = await setup();
+    const t = await mkAd(s);
+    expect((await save(s, s.linux, [winlog([t], false)])).statusCode).toBe(200);
+    expect((await report(s, s.linux, t)).statusCode).toBe(422);
+  });
+
+  it("bound while listed by an enabled winlog; unbound by a save that drops it, disables it or removes the sensor; others keep theirs", async () => {
+    const s = await setup();
+    const t = await mkAd(s);
+    const u = await mkAd(s, ADMINLIKE);
+    const other = await mkToken(s, "web_bug");
+    // The agent's binding of a non-ad_account token is left alone.
+    await s.win.assign(other);
+    expect((await save(s, s.win, [winlog([t, u]), { kind: "ssh", enabled: true, config: { token_id: other } }])).statusCode).toBe(200);
+    expect((await save(s, s.linux, [winlog([t], false)])).statusCode).toBe(200);
+    const ok = await report(s, s.win, t);
+    expect(ok.statusCode, ok.body).toBe(201);
+    expect(s.db.select().from(incidents).where(eq(incidents.tokenId, t)).all()[0]!.severity).toBe("high");
+
+    for (const sensors of [
+      () => [winlog([u]), { kind: "ssh", enabled: true, config: { token_id: other } }],
+      () => [winlog([t, u], false), { kind: "ssh", enabled: true, config: { token_id: other } }],
+      () => [{ kind: "ssh", enabled: true, config: { token_id: other } }],
+    ]) {
+      expect((await save(s, s.win, sensors())).statusCode).toBe(200);
+      expect((await report(s, s.win, t)).statusCode).toBe(422);
+      expect((await report(s, s.linux, t)).statusCode).toBe(422);
+      const kept = s.db
+        .select()
+        .from(agentTokens)
+        .where(and(eq(agentTokens.agentId, s.win.agentId), eq(agentTokens.tokenId, other)))
+        .get();
+      expect(kept).toBeDefined();
+      // Re-adding binds again.
+      expect((await save(s, s.win, [winlog([t, u]), { kind: "ssh", enabled: true, config: { token_id: other } }])).statusCode).toBe(200);
+      expect((await report(s, s.win, t)).statusCode).toBe(201);
+    }
+  });
+
+  it("a second agent listing the token keeps reporting when the first drops it", async () => {
+    const s = await setup();
+    const second = await agentFixture(s.app, { hostname: "dc02", platform: "windows/amd64", admin: s.admin });
+    const t = await mkAd(s);
+    expect((await save(s, s.win, [winlog([t])])).statusCode).toBe(200);
+    expect((await save(s, second, [winlog([t])])).statusCode).toBe(200);
+    expect((await save(s, s.win, [])).statusCode).toBe(200);
+    expect((await report(s, s.win, t)).statusCode).toBe(422);
+    expect((await report(s, second, t)).statusCode).toBe(201);
+  });
+});
+
+describe("more refusals", () => {
+  it("a decoy file of an smb or ssh sensor cannot name an ad_account token", async () => {
+    const s = await setup();
+    const t = await mkAd(s);
+    for (const kind of ["smb", "ssh"]) {
+      const res = await save(s, s.win, [{ kind, enabled: true, config: { files: [{ name: "run.ps1", token_id: t }] } }]);
+      expect(res.statusCode, kind).toBe(400);
+      expect(code(res), kind).toBe("winlog_token_invalid");
+      expect(message(res), kind).toContain(t);
+    }
+  });
+
+  it("re-sending a stored config whose listed token was paused since is refused, naming the token", async () => {
+    const s = await setup();
+    const t = await mkAd(s);
+    expect((await save(s, s.win, [winlog([t])])).statusCode).toBe(200);
+    const [stored1] = await stored(s, s.win);
+    await s.app.inject({ method: "PATCH", url: `/api/v1/tokens/${t}/status`, headers: s.admin, payload: { status: "paused" } });
+    const res = await save(s, s.win, [{ kind: "winlog", enabled: true, config: stored1!.config }]);
+    expect(res.statusCode).toBe(400);
+    expect(code(res)).toBe("winlog_token_invalid");
+    expect(message(res)).toContain(t);
+    expect(message(res)).toMatch(/paused/);
+  });
+});
