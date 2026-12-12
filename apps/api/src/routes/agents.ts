@@ -52,9 +52,12 @@ import {
   applyRemovalResults,
   BreadcrumbAuditThrottle,
   breadcrumbSensors,
+  comparablePath,
   pendingRemovals,
   recordBreadcrumbStates,
   sensorUsesPath,
+  STATE_AUDIT_INTERVAL_MS,
+  writeOwedBreadcrumbAudits,
 } from "../breadcrumbs/deliver.js";
 import { DELIVERED_STATES, listBreadcrumbs, orphanBreadcrumbsOfAgent, pathsInUse } from "../breadcrumbs/store.js";
 
@@ -324,7 +327,23 @@ export function registerAgentRoutes(
   // cap, so each change is logged once.
   const lastOverCap = new Map<string, string>();
   // Which report-driven breadcrumb changes get an audit row (deliver.ts).
+  // A change it held back is written by the next heartbeat after its
+  // interval (any agent's), by this timer when no heartbeat comes, and at
+  // shutdown.
   const breadcrumbAudits = new BreadcrumbAuditThrottle();
+  const writeOwed = (all: boolean) => {
+    try {
+      db.transaction((tx) => writeOwedBreadcrumbAudits(tx, breadcrumbAudits, new Date(now()), all));
+    } catch (err) {
+      app.log.error({ err }, "breadcrumb audit rows held back could not be written");
+    }
+  };
+  const owedTimer = setInterval(() => writeOwed(false), STATE_AUDIT_INTERVAL_MS);
+  owedTimer.unref();
+  app.addHook("onClose", async () => {
+    clearInterval(owedTimer);
+    writeOwed(true);
+  });
 
   // Which refused enrollments get an audit row (RefusalAudit): one a minute
   // per address and hostname, five a minute per address, the rest counted
@@ -611,6 +630,8 @@ export function registerAgentRoutes(
       // What became of the removals of earlier answers; only this agent's
       // retiring breadcrumbs, by the removal id each was sent with.
       ignoredReports += applyRemovalResults(tx, agent, body.data.removal_results ?? [], new Date(at));
+      // Breadcrumb audit rows held back whose interval has passed (any agent's).
+      writeOwedBreadcrumbAudits(tx, breadcrumbAudits, new Date(at));
     });
     if (ignoredReports > 0) {
       // A count only: the ids and texts are the agent's.
@@ -1060,6 +1081,22 @@ export function registerAgentRoutes(
     if (refused !== null) {
       request.audit.detail = { error: refused.body.error, ...(refused.body.reason ? { reason: refused.body.reason } : {}) };
       return reply.code(refused.status).send(refused.body);
+    }
+    // Not over the file of a breadcrumb that is not final: the agent's
+    // writer would replace it, and its sensor report the change.
+    const platform = hostPlatformOf(agent.platform);
+    if (platform !== null) {
+      const written = comparablePath(platform, joinHostPath(platform, parsed.data.target_dir, deployment.filename));
+      const hit = pathsInUse(db, id).find((b) => comparablePath(platform, b.path) === written);
+      if (hit !== undefined) {
+        request.audit.detail = { error: "breadcrumb_path", breadcrumb: hit.id };
+        return reply.code(409).send({
+          error: "breadcrumb_path",
+          message:
+            `breadcrumb ${hit.id} has its file at ${hit.path}, which this deployment would write: ` +
+            "retire or abandon the breadcrumb first, or deploy to another directory",
+        });
+      }
     }
     // A heartbeat answer carries at most MAX_HEARTBEAT_ANSWER_BYTES, and
     // one deployment at least: a larger one could never reach the agent.

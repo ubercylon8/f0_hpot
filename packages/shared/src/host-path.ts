@@ -354,6 +354,56 @@ export function checkHostPath(platform: HostPlatform, path: string): HostPathChe
   return { ok: true, path: (windows ? drive : "") + sep + parts.join(sep) };
 }
 
+// The form two paths are compared in to tell whether they name one file, as
+// the agent's pathForms (agent main.go) does: checkHostPath's normal form,
+// or, for an absolute path the rule refuses (a trailing separator, a `.` or
+// `..` component, a denied place), the path cleaned as Go's filepath.Clean
+// does (repeated separators, `.` and `..` resolved, no trailing separator),
+// with these same component rules; folded (foldHostPathName, then lower
+// case, which can only take more spellings for one file) on the platforms
+// whose file systems ignore case. Null for a path that is not absolute.
+export function hostPathKey(platform: HostPlatform, path: string): string | null {
+  const windows = platform === "windows";
+  const checked = checkHostPath(platform, path);
+  let normal: string;
+  if (checked.ok) {
+    normal = checked.path;
+  } else {
+    const isSep = (c: string | undefined) => c === "/" || (windows && c === "\\");
+    let drive = "";
+    let rest: string;
+    if (windows) {
+      const letter = path[0] ?? "";
+      const isLetter = (letter >= "A" && letter <= "Z") || (letter >= "a" && letter <= "z");
+      if (!isLetter || path[1] !== ":" || !isSep(path[2])) return null;
+      drive = letter.toUpperCase() + ":";
+      rest = path.slice(3);
+    } else {
+      if (path[0] !== "/") return null;
+      rest = path.slice(1);
+    }
+    const parts: string[] = [];
+    for (const part of components(rest, windows)) {
+      if (part === ".") continue;
+      if (part === "..") parts.pop();
+      else parts.push(part);
+    }
+    const sep = windows ? "\\" : "/";
+    normal = drive + sep + parts.join(sep);
+  }
+  return platform === "unix" ? normal : fold(normal).toLowerCase();
+}
+
+// hostPathKey of the directory the file at `path` is in (the root's is the root).
+export function hostPathDirKey(platform: HostPlatform, path: string): string | null {
+  const key = hostPathKey(platform, path);
+  if (key === null) return null;
+  const sep = platform === "windows" ? "\\" : "/";
+  const root = platform === "windows" ? 3 : 1;
+  const cut = key.lastIndexOf(sep);
+  return cut < root ? key.slice(0, root) : key.slice(0, cut);
+}
+
 // Joins a directory and a name as the agent's filepath.Join(dir, name) does,
 // so that the path checked here is the one the agent writes. Go then cleans
 // the result: repeated separators go (checkHostPath's components skip them

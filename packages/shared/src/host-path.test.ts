@@ -10,6 +10,8 @@ import {
   HOST_PATH_MAX_CHARS,
   foldHostPathName,
   checkHostPath,
+  hostPathDirKey,
+  hostPathKey,
   hostPathRefusalSchema,
   hostPlatformOf,
   hostPlatformSchema,
@@ -223,5 +225,49 @@ describe("joinHostPath", () => {
     expect(refusal("windows", "C:\\Users\\a\\.")).toBe("bad_segment");
     expect(refusal("unix", "/home/a/..")).toBe("bad_segment");
     expect(refusal("unix", "/")).toBe("ok");
+  });
+});
+
+describe("hostPathKey: two spellings of one file", () => {
+  // [platform, a, b, same file?]
+  const table: [HostPlatform, string, string, boolean][] = [
+    ["unix", "/home/alice/notes/vpn.txt", "/home/alice//notes/vpn.txt", true],
+    ["unix", "/home/alice/notes/vpn.txt", "/home/alice/./notes/vpn.txt", true],
+    ["unix", "/home/alice/notes/vpn.txt", "/home/alice/notes/../notes/vpn.txt", true],
+    ["unix", "/home/alice/notes", "/home/alice/notes/", true],
+    ["unix", "/home/alice/notes", "/home/alice/notes//", true],
+    ["unix", "/home/alice/notes", "/home/alice/notes/.", true],
+    ["unix", "/home/alice/notes/vpn.txt", "/home/Alice/notes/VPN.txt", false],
+    ["unix", "/etc/cron.d", "/etc//cron.d/", true],
+    ["darwin", "/Users/alice/notes/vpn.txt", "/Users/Alice/Notes//VPN.txt", true],
+    ["darwin", "/Users/alice/notes", "/users/ALICE/./notes/", true],
+    ["darwin", "/Users/alice/notes/vpn.txt", "/Users/alice/notes/vpn.txt2", false],
+    ["windows", "C:\\Users\\alice\\notes\\vpn.txt", "c:/users/ALICE/notes//vpn.txt", true],
+    ["windows", "C:\\Users\\alice\\notes\\vpn.txt", "C:\\Users\\alice\\.\\notes\\VPN.TXT", true],
+    ["windows", "C:\\Users\\alice\\notes", "c:\\users\\alice\\notes\\", true],
+    ["windows", "C:\\Users\\alice\\notes", "D:\\Users\\alice\\notes", false],
+  ];
+  it.each(table)("%s: %s and %s", (platform, a, b, same) => {
+    const ka = hostPathKey(platform, a);
+    const kb = hostPathKey(platform, b);
+    expect(ka).not.toBeNull();
+    expect(kb).not.toBeNull();
+    expect(ka === kb).toBe(same);
+  });
+
+  it("is the rule's normal form for a path the rule takes, and null for a relative one", () => {
+    expect(hostPathKey("unix", "/home/alice//x.txt")).toBe("/home/alice/x.txt");
+    expect(hostPathKey("windows", "c:/Users/x.txt")).toBe(foldHostPathName("C:\\Users\\x.txt"));
+    expect(hostPathKey("unix", "notes/x.txt")).toBeNull();
+    expect(hostPathKey("windows", "\\Users\\x.txt")).toBeNull();
+    expect(hostPathKey("unix", "/")).toBe("/");
+    expect(hostPathKey("unix", "/..")).toBe("/");
+  });
+
+  it("gives the directory a file is in, in the same form", () => {
+    expect(hostPathDirKey("unix", "/home/alice//notes/vpn.txt")).toBe(hostPathKey("unix", "/home/alice/notes/"));
+    expect(hostPathDirKey("windows", "C:\\a.txt")).toBe(hostPathKey("windows", "c:\\"));
+    expect(hostPathDirKey("unix", "/a.txt")).toBe("/");
+    expect(hostPathDirKey("unix", "x")).toBeNull();
   });
 });

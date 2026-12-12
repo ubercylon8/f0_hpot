@@ -2,11 +2,10 @@
  * Copyright 2026 The f0_hpot Authors
  * SPDX-License-Identifier: Apache-2.0
  */
-import { posix, win32 } from "node:path";
 import { inArray, max } from "drizzle-orm";
 import {
-  checkHostPath,
-  foldHostPathName,
+  hostPathDirKey,
+  hostPathKey,
   MAX_REMOVALS,
   type Breadcrumb,
   type BreadcrumbKind,
@@ -54,65 +53,179 @@ import {
  * - What an agent's reports can write to the audit log is bounded
  *   (BreadcrumbAuditThrottle): a change of state at most once a minute per
  *   breadcrumb, a change of the error text alone at most once in ten
- *   minutes, each row counting the changes not written since the last.
+ *   minutes. A change held back is written once its interval has passed
+ *   (writeOwedBreadcrumbAudits), so the last state reached is always in the
+ *   trail, and each row counts the changes it stands for.
+ * - Paths are compared in hostPathKey's form (packages/shared host-path.ts),
+ *   as the agent compares them before it removes a file.
  */
 
 /** How often a breadcrumb's change of state driven by its agent (or a refused delivery) is audited, at most. */
 export const STATE_AUDIT_INTERVAL_MS = 60_000;
 /** How often a change of a breadcrumb's error text alone is audited, at most. */
 export const ERROR_AUDIT_INTERVAL_MS = 10 * 60_000;
-/** The most breadcrumbs the throttle remembers; the oldest are forgotten first (and audited at their next change). */
+/** The most breadcrumbs the throttle remembers; one with nothing held back is forgotten first. */
 const MAX_THROTTLED = 10_000;
 
+type Detail = Record<string, unknown>;
+
+/** A change the throttle held back: the latest of its sort, and how many there were. */
+interface Held {
+  from: BreadcrumbState;
+  to: BreadcrumbState;
+  count: number;
+  actor: AuditActor;
+  extra: Detail;
+}
+
+interface ThrottleEntry {
+  stateAt: number | null;
+  errorAt: number | null;
+  heldState: Held | null;
+  heldError: Held | null;
+}
+
+/** An audit row the throttle owes: a held-back change whose interval has passed. */
+export interface OwedAuditRow {
+  id: string;
+  actor: AuditActor;
+  to: BreadcrumbState;
+  detail: Detail;
+}
+
+const plus = (key: string, n: number | undefined): Detail => (n !== undefined && n > 0 ? { [key]: n } : {});
+
 /**
- * Which of a breadcrumb's report-driven changes get an audit row: a change
- * of state when none was written for it in the last STATE_AUDIT_INTERVAL_MS,
- * a change of its error text alone when none was in the last
- * ERROR_AUDIT_INTERVAL_MS. `suppressed` is how many changes of that sort
- * were not written since the last row, for the row being written. In
- * memory: a restart audits the next change of each.
+ * Which of a breadcrumb's report-driven changes get an audit row now: a
+ * change of state when none was written for it in the last
+ * STATE_AUDIT_INTERVAL_MS, a change of its error text alone when none was in
+ * the last ERROR_AUDIT_INTERVAL_MS. A change it holds back is not dropped:
+ * the latest one of each sort is kept, and owed() gives its row once the
+ * interval has passed (written by the next heartbeat, of any agent, and by a
+ * timer), so the last state a breadcrumb reached is always in the audit
+ * trail. Each row counts the changes it stands for beyond itself
+ * (`suppressed`; `errorSuppressed`: changes of text a row of state
+ * supersedes). In memory: what is held when the process stops is lost.
  */
 export class BreadcrumbAuditThrottle {
-  private readonly seen = new Map<string, { state: number | null; stateSkipped: number; error: number | null; errorSkipped: number }>();
+  private readonly seen = new Map<string, ThrottleEntry>();
+  private readonly holding = new Set<string>();
+  private overflow: OwedAuditRow[] = [];
 
-  private entry(id: string) {
+  private entry(id: string): ThrottleEntry {
     let e = this.seen.get(id);
-    if (e === undefined) {
-      if (this.seen.size >= MAX_THROTTLED) {
-        const oldest = this.seen.keys().next();
-        if (!oldest.done) this.seen.delete(oldest.value);
+    if (e !== undefined) return e;
+    if (this.seen.size >= MAX_THROTTLED) {
+      // Forget one with nothing held back; failing that, owe the oldest's rows now.
+      let victim: string | undefined;
+      for (const key of this.seen.keys()) {
+        if (!this.holding.has(key)) {
+          victim = key;
+          break;
+        }
       }
-      e = { state: null, stateSkipped: 0, error: null, errorSkipped: 0 };
-      this.seen.set(id, e);
+      if (victim === undefined) {
+        victim = this.seen.keys().next().value as string;
+        this.overflow.push(...this.release(victim, Number.POSITIVE_INFINITY));
+      }
+      this.seen.delete(victim);
+      this.holding.delete(victim);
     }
+    e = { stateAt: null, errorAt: null, heldState: null, heldError: null };
+    this.seen.set(id, e);
     return e;
   }
 
-  /** A change of state of breadcrumb `id` at `at`: whether to audit it, and the changes skipped before it. */
-  state(id: string, at: number): { write: boolean; suppressed: number } {
+  /** A change of state: the detail of the row to write now, or null when it is held back. */
+  state(id: string, change: { from: BreadcrumbState; to: BreadcrumbState; actor: AuditActor; extra?: Detail }, at: number): Detail | null {
     const e = this.entry(id);
-    if (e.state !== null && at - e.state < STATE_AUDIT_INTERVAL_MS) {
-      e.stateSkipped += 1;
-      return { write: false, suppressed: 0 };
+    if (e.stateAt !== null && at - e.stateAt < STATE_AUDIT_INTERVAL_MS) {
+      e.heldState = { from: change.from, to: change.to, count: (e.heldState?.count ?? 0) + 1, actor: change.actor, extra: change.extra ?? {} };
+      this.holding.add(id);
+      return null;
     }
-    const suppressed = e.stateSkipped;
-    e.state = at;
-    e.stateSkipped = 0;
-    return { write: true, suppressed };
+    const detail = {
+      from: change.from,
+      to: change.to,
+      ...change.extra,
+      ...plus("suppressed", e.heldState?.count),
+      ...plus("errorSuppressed", e.heldError?.count),
+    };
+    e.stateAt = at;
+    e.heldState = null;
+    e.heldError = null;
+    this.holding.delete(id);
+    return detail;
   }
 
-  /** A change of breadcrumb `id`'s error text alone at `at`. */
-  error(id: string, at: number): { write: boolean; suppressed: number } {
+  /** A change of the error text alone, in `state`: the detail of the row to write now, or null when it is held back. */
+  error(id: string, change: { state: BreadcrumbState; actor: AuditActor; extra?: Detail }, at: number): Detail | null {
     const e = this.entry(id);
-    if (e.error !== null && at - e.error < ERROR_AUDIT_INTERVAL_MS) {
-      e.errorSkipped += 1;
-      return { write: false, suppressed: 0 };
+    if (e.errorAt !== null && at - e.errorAt < ERROR_AUDIT_INTERVAL_MS) {
+      e.heldError = { from: change.state, to: change.state, count: (e.heldError?.count ?? 0) + 1, actor: change.actor, extra: change.extra ?? {} };
+      this.holding.add(id);
+      return null;
     }
-    const suppressed = e.errorSkipped;
-    e.error = at;
-    e.errorSkipped = 0;
-    return { write: true, suppressed };
+    const detail = { from: change.state, to: change.state, ...change.extra, errorChanged: true, ...plus("suppressed", e.heldError?.count) };
+    e.errorAt = at;
+    e.heldError = null;
+    if (e.heldState === null) this.holding.delete(id);
+    return detail;
   }
+
+  /** The rows of breadcrumb `id`'s held-back changes whose interval has passed at `at`; they are no longer held. */
+  private release(id: string, at: number): OwedAuditRow[] {
+    const e = this.seen.get(id);
+    if (e === undefined) return [];
+    const out: OwedAuditRow[] = [];
+    const hs = e.heldState;
+    if (hs !== null && (e.stateAt === null || at - e.stateAt >= STATE_AUDIT_INTERVAL_MS)) {
+      out.push({
+        id,
+        actor: hs.actor,
+        to: hs.to,
+        detail: { from: hs.from, to: hs.to, ...hs.extra, ...plus("suppressed", hs.count - 1), ...plus("errorSuppressed", e.heldError?.count) },
+      });
+      e.stateAt = Number.isFinite(at) ? at : e.stateAt;
+      e.heldState = null;
+      e.heldError = null;
+    }
+    const he = e.heldError;
+    if (he !== null && (e.errorAt === null || at - e.errorAt >= ERROR_AUDIT_INTERVAL_MS)) {
+      out.push({ id, actor: he.actor, to: he.to, detail: { from: he.from, to: he.to, ...he.extra, errorChanged: true, ...plus("suppressed", he.count - 1) } });
+      e.errorAt = Number.isFinite(at) ? at : e.errorAt;
+      e.heldError = null;
+    }
+    if (e.heldState === null && e.heldError === null) this.holding.delete(id);
+    return out;
+  }
+
+  /** The rows owed at `at` (`Infinity`: every held-back change, as at shutdown); each is given once. */
+  owed(at: number): OwedAuditRow[] {
+    const out = this.overflow;
+    this.overflow = [];
+    for (const id of [...this.holding]) out.push(...this.release(id, at));
+    return out;
+  }
+}
+
+/** Write the audit rows the throttle owes at `at` (held-back changes past their interval). */
+export function writeOwedBreadcrumbAudits(db: DbOrTx, throttle: BreadcrumbAuditThrottle, at: Date, all = false): number {
+  const rows = throttle.owed(all ? Number.POSITIVE_INFINITY : at.getTime());
+  for (const r of rows) {
+    recordAudit(
+      db,
+      {
+        actor: r.actor,
+        action: "breadcrumb.state",
+        outcome: r.to === "planted" ? "ok" : "error",
+        target: { type: "breadcrumb", id: r.id },
+        detail: r.detail,
+      },
+      at,
+    );
+  }
+  return rows.length;
 }
 
 /** The agent as delivery and the state changes need it. */
@@ -151,24 +264,15 @@ function refuseDelivery(db: DbOrTx, throttle: BreadcrumbAuditThrottle, row: Brea
   db.transaction((tx) => {
     const changed = setBreadcrumbState(tx, row.id, { state: "refused", error: reason, at }, { agentId: row.agentId, from: deliveredTo("refused") });
     if (!changed) return;
-    const audit = row.state === "refused" ? throttle.error(row.id, at.getTime()) : throttle.state(row.id, at.getTime());
-    if (!audit.write) return;
+    const extra = { by: "api", reason };
+    const detail =
+      row.state === "refused"
+        ? throttle.error(row.id, { state: "refused", actor: SYSTEM_ACTOR, extra }, at.getTime())
+        : throttle.state(row.id, { from: row.state as BreadcrumbState, to: "refused", actor: SYSTEM_ACTOR, extra }, at.getTime());
+    if (detail === null) return;
     recordAudit(
       tx,
-      {
-        actor: SYSTEM_ACTOR,
-        action: "breadcrumb.state",
-        outcome: "error",
-        target: { type: "breadcrumb", id: row.id },
-        detail: {
-          from: row.state,
-          to: "refused",
-          by: "api",
-          reason,
-          ...(row.state === "refused" ? { errorChanged: true } : {}),
-          ...(audit.suppressed > 0 ? { suppressed: audit.suppressed } : {}),
-        },
-      },
+      { actor: SYSTEM_ACTOR, action: "breadcrumb.state", outcome: "error", target: { type: "breadcrumb", id: row.id }, detail },
       at,
     );
   });
@@ -265,23 +369,15 @@ export function recordBreadcrumbStates(
     if (!setBreadcrumbState(tx, row.id, { state: to, error, at }, { agentId: agent.id, from: deliveredTo(to) })) continue;
     // A report naming one breadcrumb twice is taken as it changes it.
     rows.set(row.id, { ...row, state: to, stateError: error });
-    const errorOnly = row.state === to;
-    const audit = errorOnly ? throttle.error(row.id, at.getTime()) : throttle.state(row.id, at.getTime());
-    if (!audit.write) continue;
+    const actor = agentActor(agent);
+    const detail =
+      row.state === to
+        ? throttle.error(row.id, { state: to, actor }, at.getTime())
+        : throttle.state(row.id, { from: row.state as BreadcrumbState, to, actor }, at.getTime());
+    if (detail === null) continue;
     recordAudit(
       tx,
-      {
-        actor: agentActor(agent),
-        action: "breadcrumb.state",
-        outcome: to === "planted" ? "ok" : "error",
-        target: { type: "breadcrumb", id: row.id },
-        detail: {
-          from: row.state,
-          to,
-          ...(errorOnly ? { errorChanged: true } : {}),
-          ...(audit.suppressed > 0 ? { suppressed: audit.suppressed } : {}),
-        },
-      },
+      { actor, action: "breadcrumb.state", outcome: to === "planted" ? "ok" : "error", target: { type: "breadcrumb", id: row.id }, detail },
       at,
     );
   }
@@ -324,11 +420,13 @@ export function applyRemovalResults(tx: DbOrTx, agent: DeliveryAgent, results: r
   return ignored;
 }
 
-/** A path in the form two paths of one agent are compared in: the host path rule's normal form, case-folded off Unix. */
+/**
+ * A path in the form two paths of one agent are compared in: hostPathKey
+ * (the host path rule's normal form, or the path cleaned; folded where the
+ * file system ignores case), or the path as written when it is not absolute.
+ */
 export function comparablePath(platform: HostPlatform, path: string): string {
-  const checked = checkHostPath(platform, path);
-  const normal = checked.ok ? checked.path : path;
-  return platform === "unix" ? normal : foldHostPathName(normal);
+  return hostPathKey(platform, path) ?? path;
 }
 
 /**
@@ -340,12 +438,10 @@ export function comparablePath(platform: HostPlatform, path: string): string {
  */
 export function sensorUsesPath(platform: HostPlatform, kind: string, sensorPath: string, filePath: string): boolean {
   if (kind !== "planted_credential" && kind !== "file_watch") return false;
-  const sensor = comparablePath(platform, sensorPath);
-  const file = comparablePath(platform, filePath);
-  if (sensor === file) return true;
-  if (kind !== "file_watch") return false;
-  const dir = (platform === "windows" ? win32 : posix).dirname(file);
-  return dir !== file && dir === sensor;
+  const sensor = hostPathKey(platform, sensorPath);
+  if (sensor === null) return false;
+  if (sensor === hostPathKey(platform, filePath)) return true;
+  return kind === "file_watch" && sensor === hostPathDirKey(platform, filePath);
 }
 
 /**

@@ -12,6 +12,7 @@ import {
   hostPlatformOf,
   joinHostPath,
   MAX_AGENT_SENSORS,
+  removalResultSchema,
   smbShareNameSchema,
   type SensorKind,
 } from "@f0/deception-shared";
@@ -77,6 +78,15 @@ function refuse(
 /** How many sensors the agent has saved. */
 const sensorsOf = (db: DbOrTx, agentId: string): number =>
   db.select({ n: count() }).from(agentSensors).where(eq(agentSensors.agentId, agentId)).get()?.n ?? 0;
+
+/** The removal outcomes that leave a breadcrumb retire_refused; stateError starts with one and ": ". */
+const REFUSAL_CODES: readonly string[] = removalResultSchema.shape.outcome.options.filter((o) => o !== "removed" && o !== "missing");
+
+/** The refusal code a retire_refused breadcrumb's error starts with, or `other`. */
+function refusalCode(stateError: string | null): string {
+  const code = stateError?.slice(0, Math.max(0, stateError.indexOf(": "))) ?? "";
+  return REFUSAL_CODES.includes(code) ? code : "other";
+}
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
@@ -454,14 +464,17 @@ export function registerBreadcrumbRoutes(
           `only a breadcrumb whose retirement was refused (${ABANDONABLE_STATES.join(", ")}) can be abandoned; this one is ${row.state}`,
         );
       }
-      const why = row.stateError ?? "no reason was given";
+      // The refusal's code (the removal outcome the agent reported), never
+      // its text: that is the agent's, and stays on the breadcrumb's row.
+      const reason = refusalCode(row.stateError);
       const note =
-        `the file at ${row.path} was left on the host of agent ${row.agentId}: its retirement was refused (${why}); ` +
-        "remove it there by hand if it should go. The breadcrumb's path and user name are free again";
+        `the file at ${row.path} was left on the host of agent ${row.agentId}: its retirement was refused (${reason}; ` +
+        "the agent's message is the breadcrumb's stateError); remove it there by hand if it should go. " +
+        "The breadcrumb's path and user name are free again";
       if (!abandonBreadcrumb(db, id, new Date(now()), { agentId: row.agentId })) {
         return refuse(reply, request, 409, "state_changed", "this breadcrumb changed state meanwhile; read it again");
       }
-      request.audit.detail = { ...request.audit.detail, note };
+      request.audit.detail = { ...request.audit.detail, reason, note };
       const updated = getBreadcrumb(db, id);
       if (!updated) return reply.notFound("breadcrumb not found");
       return reply.send({ breadcrumb: toBreadcrumbRow(db, updated), note });

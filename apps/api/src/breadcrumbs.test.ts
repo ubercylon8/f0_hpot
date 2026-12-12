@@ -771,7 +771,7 @@ describe("the first review", () => {
     t += 61_000;
     await beat("running");
     expect(stateRows()).toHaveLength(3 * MAX_AGENT_SENSORS);
-    expect(stateRows()[0]?.detail).toEqual({ from: "refused", to: "planted", suppressed: 10 });
+    expect(stateRows()[0]?.detail).toEqual({ from: "refused", to: "planted", suppressed: 10, errorSuppressed: 8 });
     // A change of error text alone: written at most once per breadcrumb per 10 minutes.
     t += 20 * 60_000;
     await beat("failed", "a");
@@ -779,7 +779,7 @@ describe("the first review", () => {
     t += 60_000;
     await beat("failed", "b");
     expect(stateRows()).toHaveLength(5 * MAX_AGENT_SENSORS);
-    expect(stateRows()[0]?.detail).toEqual({ from: "refused", to: "refused", errorChanged: true, suppressed: 8 });
+    expect(stateRows()[0]?.detail).toEqual({ from: "refused", to: "refused", errorChanged: true });
     t += 60_000;
     await beat("failed", "c");
     expect(stateRows()).toHaveLength(5 * MAX_AGENT_SENSORS);
@@ -888,11 +888,12 @@ describe("the first review", () => {
     const body = breadcrumbAbandonSchema.parse(res.json());
     expect(body.breadcrumb.state).toBe("abandoned");
     expect(body.note).toContain("left on the host");
-    expect(body.note).toContain("changed since it was written");
+    expect(body.note).toContain("(changed;");
+    expect(body.breadcrumb.stateError).toBe("changed: changed since it was written");
     expect(auditRows(s.db, "breadcrumb.abandon")[0]).toMatchObject({
       outcome: "ok",
       targetId: row.id,
-      detail: { from: "retire_refused", path: row.path, note: body.note },
+      detail: { from: "retire_refused", path: row.path, reason: "changed", note: body.note },
     });
     expect((await abandon()).json()).toMatchObject({ error: "not_abandonable" });
     expect((await retire(s, row.id)).json()).toMatchObject({ error: "abandoned" });
@@ -955,5 +956,116 @@ describe("the first review", () => {
     expect((await s.app.inject({ method: "DELETE", url: `/api/v1/tokens/${row.tokenId}?hard=true`, headers: s.admin })).statusCode).toBe(200);
     expect((await one(s, row.id)).tokenStatus).toBe("missing");
     expect((await read()).statusCode).toBe(422);
+  });
+});
+
+describe("the second review", () => {
+  const deploy = (s: Stack, tokenId: string, targetDir: string) =>
+    s.app.inject({ method: "POST", url: `/api/v1/agents/${s.a.agentId}/deploy`, headers: s.admin, payload: { token_id: tokenId, target_dir: targetDir } });
+  const webBug = async (s: Stack) => {
+    const res = await s.app.inject({ method: "POST", url: "/api/v1/tokens", headers: s.admin, payload: { type: "web_bug", memo: "deploy" } });
+    expect(res.statusCode).toBe(201);
+    return (res.json() as { id: string }).id;
+  };
+
+  it("a deployment may not write a live breadcrumb's file, and a plant may not take a deployment's path, however spelt", async () => {
+    const s = await setup();
+    const first = await webBug(s);
+    const row = await planted(s, { path: `/home/alice/drop/${first}.url` });
+    // ("/home/alice/./drop" is refused before this, by the host path rules.)
+    for (const dir of ["/home/alice/drop", "/home/alice/drop/", "/home/alice//drop", "/home/alice//drop//"]) {
+      const res = await deploy(s, first, dir);
+      expect(res.statusCode, dir).toBe(409);
+      expect(res.json()).toMatchObject({ error: "breadcrumb_path" });
+      expect(res.json().message).toContain(row.id);
+    }
+    expect(await heartbeat(s.app, s.a).then((a) => a.deployments)).toEqual([]);
+    // The other way round.
+    const second = await webBug(s);
+    expect((await deploy(s, second, "/home/alice/other")).statusCode).toBe(201);
+    for (const path of [`/home/alice/other/${second}.url`, `/home/alice//other/${second}.url`]) {
+      const res = await plant(s, sshPlant(s, { path }));
+      expect(res.statusCode, path).toBe(409);
+      expect(res.json()).toMatchObject({ error: "path_in_use" });
+    }
+  });
+
+  it("a sensor save sees a breadcrumb's path however it is spelt, on every platform", async () => {
+    const s = await setup();
+    await planted(s, { path: "/home/alice/notes/vpn.txt" });
+    for (const path of ["/home/alice/notes/", "/home/alice/notes//", "/home/alice/./notes", "/home/alice/notes/.", "/home/alice/x/../notes/vpn.txt"]) {
+      const res = await saveSensors(s.app, s.admin, s.a.agentId, [{ kind: "file_watch", enabled: true, config: { path } }]);
+      expect(res.statusCode, path).toBe(409);
+      expect(res.json()).toMatchObject({ error: "breadcrumb_path" });
+    }
+    // Case matters on Linux only.
+    expect((await saveSensors(s.app, s.admin, s.a.agentId, [{ kind: "file_watch", enabled: true, config: { path: "/home/Alice/notes" } }])).statusCode).toBe(200);
+    for (const [platform, hostname, path, spellings] of [
+      ["windows/amd64", "ws06", "C:\\Users\\alice\\notes\\vpn.txt", ["c:/users/ALICE/notes/", "C:\\Users\\alice\\.\\Notes", "c:\\users\\alice\\notes\\VPN.TXT"]],
+      ["darwin/arm64", "ws07", "/Users/alice/notes/vpn.txt", ["/users/ALICE/notes/", "/Users/alice/./Notes", "/Users/alice/notes//VPN.txt"]],
+    ] as const) {
+      const c = await agentFixture(s.app, { hostname, platform, admin: s.admin });
+      await heartbeat(s.app, c);
+      const res = await plant(s, sshPlant(s, { path }), s.admin, c.agentId);
+      expect(res.statusCode, res.body).toBe(201);
+      for (const spelt of spellings) {
+        const save = await saveSensors(s.app, s.admin, c.agentId, [{ kind: "file_watch", enabled: true, config: { path: spelt } }]);
+        expect(save.statusCode, `${platform} ${spelt}`).toBe(409);
+      }
+    }
+  });
+
+  it("a held-back change of state reaches the audit trail at the first beat after the interval", async () => {
+    let t = Date.parse("2026-12-12T10:00:00.000Z");
+    const s = await setup({ now: () => t });
+    const row = await planted(s);
+    const rows = () => auditRows(s.db, "breadcrumb.state").filter((r) => r.targetId === row.id);
+    await heartbeat(s.app, s.a, { sensors: [stateReport(row.id, "running")] });
+    t += 30_000;
+    await heartbeat(s.app, s.a, { sensors: [stateReport(row.id, "failed", "gone")] });
+    expect(rows()).toHaveLength(1);
+    t += 10_000;
+    await heartbeat(s.app, s.b);
+    expect(rows()).toHaveLength(1);
+    // Any heartbeat after the minute (here another agent's) writes it, as the reporting agent.
+    t += 10 * 60_000;
+    await heartbeat(s.app, s.b);
+    expect(rows()).toHaveLength(2);
+    expect(rows()[0]).toMatchObject({ actorKind: "agent", actorId: s.a.agentId, outcome: "error", detail: { from: "planted", to: "refused" } });
+    // Written once.
+    t += 10 * 60_000;
+    await heartbeat(s.app, s.b);
+    expect(rows()).toHaveLength(2);
+    // What is held when the server closes is written then.
+    t += 1000;
+    await heartbeat(s.app, s.a, { sensors: [stateReport(row.id, "running")] });
+    t += 1000;
+    await heartbeat(s.app, s.a, { sensors: [stateReport(row.id, "failed", "again")] });
+    expect(rows()).toHaveLength(3);
+    await s.app.close();
+    expect(rows()).toHaveLength(4);
+    expect(rows()[0]?.detail).toEqual({ from: "planted", to: "refused" });
+  });
+
+  it("the abandon audit row keeps the reason code, never the agent's text", async () => {
+    const s = await setup();
+    const abandonAfter = async (outcome: string, error: string) => {
+      const row = await planted(s);
+      await retire(s, row.id);
+      const removal = (await heartbeat(s.app, s.a)).removals.find((r) => r.path === row.path);
+      await heartbeat(s.app, s.a, { removal_results: [{ id: removal!.id, outcome, error }] });
+      const res = await s.app.inject({ method: "POST", url: `/api/v1/breadcrumbs/${row.id}/abandon`, headers: s.admin });
+      expect(res.statusCode).toBe(200);
+      return { row, res, audit: auditRows(s.db, "breadcrumb.abandon")[0] };
+    };
+    const hostile = "AGENT-TEXT changed by someone";
+    const { row, res, audit } = await abandonAfter("changed", hostile);
+    expect(audit?.detail).toMatchObject({ reason: "changed", path: row.path });
+    expect(JSON.stringify(audit)).not.toContain("AGENT-TEXT");
+    expect(res.json().note).not.toContain("AGENT-TEXT");
+    expect(res.json().breadcrumb.stateError).toContain("AGENT-TEXT");
+    for (const outcome of ["not_ours", "refused"]) {
+      expect((await abandonAfter(outcome, "x")).audit?.detail).toMatchObject({ reason: outcome });
+    }
   });
 });
