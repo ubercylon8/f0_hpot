@@ -260,7 +260,14 @@ back.
     the command as a list and the client's environment. New events:
     `publickey_attempt`, `sudo_password`, `forward_refused` and
     `session_truncated`; `credential_attempt` is unchanged. A filter or a
-    SIEM rule that matches `command_execution` needs the new name.
+    SIEM rule that matches `command_execution` needs the new name. Also
+    for rule writers: a `command` event can carry a captured `password`
+    (the values masked in its text, which the console moves to the vault,
+    so the incident shows only `captured`), `targets` (where a network
+    command connects, as expanded) and `via`; and after 64 reports a
+    session sends `session_truncated` with `reason: "reports"` and the
+    intruder is disconnected (the other reasons are `work`, also a
+    disconnection, and `output`).
 33. **New SMB events.** `tree_connect`, `share_listed`, `file_read`,
     `write_refused`, `credentials_truncated` and `refusals_truncated`. An
     `smb` sensor without `share` behaves as before: it captures the NTLM
@@ -451,14 +458,17 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   common read-only tools over a file tree held in memory, network and
   write commands that fail as on an isolated read-only host, line editing,
   history and Tab completion on a terminal. Each command is reported as
-  `command`; passwords given to `sudo`, `su`, `passwd` and `chpasswd` go
-  to the vault as `sudo_password`. Bounded per session (64 reports,
-  256 KiB of output, a work budget, 30 s of pauses) and per sensor (a
-  quarter of the host's processors for shell lines).
+  `command`, with `targets` for a network command; passwords given to
+  `sudo`, `su`, `passwd` and `chpasswd` go to the vault as
+  `sudo_password`, and those masked in a command in its `password`.
+  Bounded per session (64 reports, then the connection is dropped;
+  256 KiB of output; a work budget; 30 s of pauses) and per sensor (a
+  quarter of the host's processors for shell lines, 128 sessions).
 - **SSH public keys, forwarding and sessions.** A public key is reported
   (`publickey_attempt`, with its SHA-256 fingerprint) and refused;
   port, socket, agent and X11 forwarding and subsystems are refused and
-  reported (`forward_refused`); a connection holds at most 10 sessions.
+  reported (`forward_refused`); a connection holds at most 10 sessions,
+  a sensor 128.
 - **Decoy files (`files`)** on `smb` and `ssh` sensors: up to 16 per
   sensor, inline text (8 KiB) or a token's file (256 KiB, 4 MiB per
   agent), with a name rule and a `modified` time. A read is reported on
@@ -496,10 +506,11 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   29); the agent keeps a
   sensor running as it is for up to 5 heartbeats while its new decoy files
   arrive, instead of restarting it once per file.
-- The agent runs its Go code on at most half the host's processors, never
-  fewer than two (all of a two-processor host), unless `GOMAXPROCS` is set
-  in its environment; set it lower to give the agent less. It does not
-  bound memory.
+- The agent runs its Go code on at most half the host's processors, and on
+  at least two unless the Go runtime's own default is lower (a
+  one-processor host, a container's processor limit), unless `GOMAXPROCS`
+  is set in its environment; set it lower to give the agent less. It does
+  not bound memory.
 - **Open mode is a decision.** An API with no admin token, no internal
   secret and no key refuses to start unless `F0_OPEN_MODE=1`; the first
   key created in open mode must be an admin key.

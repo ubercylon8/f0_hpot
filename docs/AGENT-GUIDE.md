@@ -273,28 +273,44 @@ holds the sensor's [decoy files](#decoy-files-files). An `exec` request
   a second Tab.
 
 **Reports.** Each command is reported as one `command` incident: a line
-`whoami; ls` gives two. The command text, with a here-document's body
-after it, is cut to 512 bytes (`truncated: true` when cut). The lines of
-a script fed to `sh`, `bash` or `dash` on standard input are reported as
-commands too, each with `via` naming the shell. When a command's report
-was cut, every command run inside it (by `bash -c`, `sh -c` or `dash -c`,
-in a command substitution or in a group) is also reported on its own,
-with `via` set to `bash`, `sh`, `dash`, `substitution` or `group`: each
-command the cut hid is reported (within the session's 64 reports), and
-the rest of the cut text (arguments, a here-document body no shell runs)
-is not. A session reports at most 64
-`command` and `sudo_password` incidents together, then one
-`session_truncated` (`reason: "commands"`); the shell goes on answering,
-unreported. The first 9 passwords a session is given are reported as
-`sudo_password`, as long as the session has not used up its 64 reports: a
-password whose report would be past them is not captured. A password a
-command hands to `sudo -S`, `passwd` or `chpasswd` through a pipe, a
-here-string or a here-document is replaced by `********` in that
-command's report, which then carries `masked: true` (and
-`password_not_captured: true` when the password was past the ninth and so
-not reported); the line's other commands and later lines are reported as
-typed. Any other command text is reported as typed: a password typed as an
-argument (`mysql -pX`) is in the incident as evidence, not in the vault.
+`whoami; ls` gives two. Before a text is reported, each control
+character, Unicode format character and byte that is not part of a UTF-8
+character becomes one `?`, so a report is never longer than its text and
+a line (at most 512 bytes) is never cut. Two texts can still be longer
+than 512 bytes and are then cut, with `truncated: true`: a command with
+the body of its here-document after it, and a line of a script piped to a
+shell that was assembled from several writes. The lines of a script fed
+to `sh`, `bash` or `dash` on standard input are reported as commands, each
+with `via` naming the shell. When a command's report was cut, every
+command run inside it (by `bash -c`, `sh -c` or `dash -c`, in a command
+substitution or in a group) is also reported on its own, with `via` set to
+`bash`, `sh`, `dash`, `substitution` or `group`; the rest of the cut text
+(arguments, a here-document body no shell runs) is not reported. A
+command that connects somewhere (`wget`, `curl`, `nc`, `ssh`, `scp`, a
+redirection to `/dev/tcp` or `/dev/udp`) carries `targets`: the
+addresses as expanded, at most 8, each cut to 256 bytes.
+
+A session sends at most 64 reports, `command` and `sudo_password`
+together. At the cap it sends one `session_truncated`
+(`reason: "reports"`) and the connection is dropped: the command that
+would have been the 65th is not acted on, so nothing the shell answers
+goes unreported.
+
+**Passwords.** A password given to `sudo`, `su`, `passwd` or `chpasswd`
+is reported as `sudo_password` (at most 512 bytes; at most 9 such reports
+a session). A password a command hands to `sudo -S`, `passwd` or
+`chpasswd` through a pipe, a here-string or a here-document is replaced
+by `********` in that command's report and its `targets`, which then
+carry `masked: true`, and the values masked travel in the same
+`command` event's `password` field: one per line, each at most 512 bytes,
+at most 4 KiB in all, with `passwords_left_out` counting those that did
+not fit. The console moves `password` to the credential vault, so the
+`command` incident keeps only its length. A password a command delivered
+past the ninth is therefore still captured, in that command's event; one
+typed at a prompt past the ninth is not. The line's other
+commands and later lines are reported as typed, and so is any other
+command text: a password typed as an argument (`mysql -pX`) is in the
+incident as evidence, not in the vault.
 
 **Limits.**
 
@@ -310,20 +326,26 @@ argument (`mysql -pX`) is in the incident as evidence, not in the vault.
   after that they take no time.
 - A sensor runs at most a quarter of the host's processors' worth of shell
   lines at once (at least one); the others wait.
-- The agent runs its Go code on at most half the host's processors, never
-  fewer than two (so on a two-processor host, all of it), and logs the
-  number at start. Under attack it can use that much; this does not bound
+- The agent runs its Go code on at most half the host's processors, but
+  on at least two unless the Go runtime's own default is lower (a
+  one-processor host, or a container's processor limit), which it never
+  raises; so on a two-processor host it can use both. It logs the number
+  at start. Under attack it can use that much; this does not bound
   its memory. Set `GOMAXPROCS` lower in the agent's environment to give it
   less; when `GOMAXPROCS` is set, the agent leaves it as it is.
 - A connection holds at most 10 sessions at once, as with OpenSSH's
-  `MaxSessions`; one more is refused and reported once. Input a session
+  `MaxSessions`, and a sensor at most 128 across its connections; one more
+  is refused (past a sensor's, as a server out of resources refuses it)
+  and reported once a connection as `forward_refused` with
+  `kind: "session"`. Input a session
   has not read is kept up to 64 KiB; the rest is dropped.
 - Each connection gets 30 seconds idle and 300 seconds in total.
 
 **Refused and reported** (`forward_refused`): a `direct-tcpip` or any other
 channel that is not a session, `tcpip-forward`, `cancel-tcpip-forward`,
 `streamlocal-forward@openssh.com`, agent forwarding, X11 forwarding, every
-subsystem (`sftp` included) and an eleventh session. Each is refused as an
+subsystem (`sftp` included) and a session over the connection's 10 or the
+sensor's 128. Each is refused as an
 OpenSSH server that does not allow it refuses it. A connection reports at
 most 16 refusals; the rest are refused unreported.
 
@@ -623,9 +645,9 @@ to the console's credential vault at ingest; the incident keeps only
 |---|---|---|---|
 | `ssh` | `credential_attempt` | high | `user`, `password`, `auth` (`password`), `client_version` |
 | `ssh` | `publickey_attempt` | medium | `user`, `algorithm`, `fingerprint` (SHA-256), `client_version` |
-| `ssh` | `command` | high | `user`, `session`, `seq` (its number in the session), `pty`, `command` (at most 512 bytes); `truncated: true` when cut; `unterminated: true` when its here-document never ended; `via` (`bash`, `sh`, `dash`, `substitution` or `group`) for a line of a script a shell read on standard input, or a command run inside a command whose report was cut; `file` and, for a token's file, `artifact_of` when the command read a decoy file; `masked: true` when a password was masked in it, `password_not_captured: true` when that password was not reported |
-| `ssh` | `sudo_password` | high | `user`, `session`, `password` (at most 128 bytes), `command`, `masked` as for `command` |
-| `ssh` | `session_truncated` | medium | `user`, `session`, `reason` (`commands`, `output` or `work`) |
+| `ssh` | `command` | high | `user`, `session`, `seq` (its number in the session), `pty`, `command` (at most 512 bytes); `truncated: true` when cut; `unterminated: true` when its here-document never ended; `targets` (at most 8, 256 bytes each) when it connects somewhere; `via` (`bash`, `sh`, `dash`, `substitution` or `group`) for a line of a script a shell read on standard input, or a command run inside a command whose report was cut; `file` and, for a token's file, `artifact_of` when the command read a decoy file; `masked: true` when a password was masked in it, with the masked values in `password` (to the credential vault) and `passwords_left_out` when some did not fit |
+| `ssh` | `sudo_password` | high | `user`, `session`, `password` (at most 512 bytes), `command`, `masked` as for `command` |
+| `ssh` | `session_truncated` | medium | `user`, `session`, `reason`: `reports` (64 reports sent; the connection is dropped), `work` (the connection is dropped) or `output` (the session ends with status 1) |
 | `ssh` | `forward_refused` | high | `user`, `kind` (the channel or request type, `agent`, `x11`, `subsystem` or `session`), `target` (the address, socket path or subsystem, when there is one) |
 | `smb` | `probe` | medium | `bytes` |
 | `smb` | `negotiate` | high | `protocol` (`SMB1` or `SMB2`), `bytes` |

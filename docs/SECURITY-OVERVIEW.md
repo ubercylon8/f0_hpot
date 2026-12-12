@@ -357,8 +357,9 @@ re-encrypted. Then remove `F0_MASTER_KEY_OLD`.
 ## Captured credentials
 
 Two event-detail fields carry a captured credential: `password` (the SSH
-honeypot's attempted password, and a password given to `sudo`, `su`,
-`passwd` or `chpasswd` in its emulated shell) and `hashcat` (the NTLM
+honeypot's attempted password, a password given to `sudo`, `su`,
+`passwd` or `chpasswd` in its emulated shell, and the passwords masked in a
+shell `command` event, one per line) and `hashcat` (the NTLM
 response line the SMB, SMB1 and RDP honeypots build, which also carries
 legacy SMB1 password bytes). The list is kept in `packages/shared/src/security.ts` and in the
 agent's `agent/internal/sensors/captured.go`; an agent test fails when a
@@ -435,15 +436,15 @@ history, and otherwise it has to be deleted in the database by hand.
   credential typed as a command's argument (`mysql -pX`, `sshpass -p X`)
   is readable by every role that can read incidents. The one exception is
   a password a command line hands to `sudo -S`, `passwd` or `chpasswd`
-  through a pipe, a here-string or a here-document: it is captured as
-  `sudo_password` and replaced by `********` in the report of the command
-  that delivered it, which is marked `masked: true`. A session reports the
-  first 9 passwords it is given, at a prompt or on a line, while it has
-  not used up its 64 reports (commands and passwords together); a password
-  delivered after the ninth is masked all the same and the command is
-  marked `password_not_captured: true`, and one whose report would be past
-  the 64th is not captured. The same text in another command is not
-  masked. The `http_login` honeypot reports the password's length
+  through a pipe, a here-string or a here-document: it is replaced by
+  `********` in the report of the command that delivered it (its text and
+  its `targets`), which is marked `masked: true` and carries the masked
+  values in its own `password` field, which goes to the vault. The first 9
+  passwords of a session are also reported as `sudo_password`; one a
+  command delivers after those is captured only through its command's
+  `password`, and one typed at a prompt after those is not captured. A
+  session sends at most 64 reports and is then dropped, so no password is
+  acted on unreported. The same text in another command is not masked. The `http_login` honeypot reports the password's length
   only.
 - What the gateway records about a request to a token: the path and query,
   and up to 32 request headers (an `Authorization` or `Cookie` header a
@@ -816,10 +817,12 @@ nobody assumes it is.
   deep, here-document bodies are not expanded, and arithmetic has no octal,
   hexadecimal, comparison, bitwise or assignment operators. Every write
   answers `Read-only file system`, even on `/dev/shm`, which `mount` shows
-  writable, and interpreters run nothing. A command's report holds its
-  first 512 bytes; the commands a cut one runs are reported on their own
-  (`via`), but the rest of its text (arguments, a here-document body no
-  shell runs) is not reported. Line editing has no kill ring, no
+  writable, and interpreters run nothing. A command with its
+  here-document body, or a piped script line assembled from several
+  writes, is reported to its first 512 bytes; the commands a cut one runs
+  are reported on their own (`via`), but the rest of its text (arguments,
+  a here-document body no shell runs) is not. A session is dropped after
+  64 reports, which an intruder notices. Line editing has no kill ring, no
   Alt-word moves, no reverse search and no common-prefix completion. The
   persona is Ubuntu 24.04 only, and every honeypot shows the same kernel
   (6.8.0-45), whose build string was not checked against a primary source.
@@ -850,9 +853,10 @@ nobody assumes it is.
   ([`docs/AGENT-GUIDE.md`](AGENT-GUIDE.md#keys-in-the-state-directory)).
   The key store was not exercised on Windows.
 - **Under attack the agent can use half the host's processors.** It runs
-  its Go code on at most half of them, never fewer than two, so all of a
-  two-processor host; the honeypots' sessions and the garbage collection
-  they cause can take that much. Its memory is not bounded by this. Set
+  its Go code on at most half of them, and on at least two unless the Go
+  runtime's own default is lower (a one-processor host, a container's
+  processor limit), so both of a two-processor host; the honeypots'
+  sessions and the garbage collection they cause can take that much. Its memory is not bounded by this. Set
   `GOMAXPROCS` lower in the agent's environment to give it less.
 - **A last admin key that expires locks key management** until
   `F0_ADMIN_TOKEN` is set: only revoking it is refused.
@@ -960,8 +964,9 @@ after the table names what has none. Run the API tests with
 | The honeypots' keys are written `0600` and stay the same across restarts | `agent/internal/keystore/keystore_unix_test.go`: `TestValuesAreWritten0600`, `TestAFileWidenedTo0644IsNarrowedBeforeUse`; `agent/internal/sensors/ssh_keys_test.go`: `TestSSHHostKeysAreTheSameAfterARestart`; `rdp_cert_test.go`: `TestRDPCertificateSurvivesARestart` |
 | The SMB share is read-only | `agent/internal/sensors/smb2_tree_test.go`: `TestSMB2EveryWriteIsRefusedAndReported` |
 | No sensor executes what a client sends, starts a process or dials out | `agent/internal/sensors/shell_test.go`: `TestShellRunsNothingOnTheHost`; `noexec_test.go`: `TestSensorsRunNoProcessAndDialNothing`; `ssh_refuse_test.go`: `TestSSHForwardingIsRefusedAndReported`; the Semgrep rules `sensors-no-exec-in-handler`, `sensors-no-outbound-connection`, `sensors-no-dot-import` and `shell-no-host-access` (`sh scripts/ci/semgrep-test.sh`) |
-| The honeypots' bounds hold | `agent/internal/sensors/shell_test.go`: `TestShellReportsAtMost64CommandsThenSaysSoOnce`, `TestShellOutputIsCappedAt256KiB`; `shell_round3_test.go`: `TestShellWorkBudgetEndsTheSession`; `shell_round2_test.go`: `TestShellPausesStayWithinTheBudget`; `ssh_refuse_test.go`: `TestSSHSessionsAreCappedPerConnection`, `TestSSHRefusalReportsAreCappedPerConnection`; `smb2_session_test.go`: `TestSMB2CredentialReportsAreCappedPerConnection`; `decoyfs_test.go`: `TestParseDecoyFilesStopsAtSixteen` |
-| A password piped to the shell's `sudo -S` goes to the vault and is masked in the command that delivered it | `agent/internal/sensors/shell_round2_test.go`: `TestShellCapturedPasswordsAreMaskedOnTheirLine`, `TestShellMaskingKeepsTheEvidence`; `shell_test.go`: `TestSSHSudoSPasswordIsNeitherACommandNorLogged` |
+| The honeypots' bounds hold | `agent/internal/sensors/shell_round5_test.go`: `TestShellSessionEndsAtItsReportCap`, `TestShellPasswordFieldIsBounded`, `TestSSHSessionsAreCappedPerSensor`, `TestReportTextIsNeverLonger`; `shell_test.go`: `TestShellOutputIsCappedAt256KiB`; `shell_round3_test.go`: `TestShellWorkBudgetEndsTheSession`; `shell_round2_test.go`: `TestShellPausesStayWithinTheBudget`; `ssh_refuse_test.go`: `TestSSHSessionsAreCappedPerConnection`, `TestSSHRefusalReportsAreCappedPerConnection`; `smb2_session_test.go`: `TestSMB2CredentialReportsAreCappedPerConnection`; `decoyfs_test.go`: `TestParseDecoyFilesStopsAtSixteen` |
+| A password piped to the shell's `sudo -S` goes to the vault and is masked in the command that delivered it | `agent/internal/sensors/shell_round2_test.go`: `TestShellCapturedPasswordsAreMaskedOnTheirLine`, `TestShellMaskingKeepsTheEvidence`; `shell_round5_test.go`: `TestShellMaskedValuesTravelInThePasswordField`; `shell_test.go`: `TestSSHSudoSPasswordIsNeitherACommandNorLogged` |
+| Every command the shell acts on is reported: 30 ways of hiding a `wget` (aliases, `sudo bash -c`, substitutions, variables, here-documents piped to a shell, `nohup`/`time`/`timeout`, bytes that are not UTF-8, an address hidden in a masked password) each either put its address in some event or are not acted on (the 3 that reach the 64-report cap) | `agent/internal/sensors/shell_round5_test.go`: `TestShellRoutesHideNoAddress`, `TestShellNetworkCommandsCarryTheirTargets`; `shell_round4_test.go`: `TestShellCutLinesReportWhatTheyRun` |
 | Three real clients against a running agent: `xfreerdp3` gives `cookie_user` and a CredSSP capture whose hash is only in the vault; `smbclient` lists the share, fetches a file and is refused a `put`, each reported; OpenSSH sees the same host key after the agent restarts, each command is reported and nothing is written on the host | `node scripts/e2e/honeypots.mjs` (self-contained; 3 of 3; needs `xfreerdp3`, `smbclient` and `ssh`, and runs in a private network namespace, see `AGENTS.md`). The Go tests `TestRDPRealClientXfreerdp`, `TestSMBRealClientSmbclient` and `TestSSHRealClientOpenSSH` run the same clients against a sensor when they are installed and are skipped otherwise |
 | An older signed manifest is not applied | `agent/internal/update/update_test.go`: `TestAnOlderSignedManifestIsNotApplied` |
 | Silence and sensor failures raise alerts | `agent-monitor.test.ts`: "raises agent_silent after 5 minutes without a heartbeat", "raises sensor_failed for a failed sensor and for a rise in panics" |
