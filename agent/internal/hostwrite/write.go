@@ -100,8 +100,11 @@ var (
 	// may be made in.
 	userHomeDir = os.UserHomeDir
 	geteuid     = os.Geteuid
-	chownFile   = func(f *os.File, uid, gid int) error { return f.Chown(uid, gid) }
-	writeData   = func(f *os.File, data []byte) error { _, err := f.Write(data); return err }
+	// agentUID is the owner a directory the agent has just made must have
+	// before it is set up.
+	agentUID  = os.Geteuid
+	chownFile = func(f *os.File, uid, gid int) error { return f.Chown(uid, gid) }
+	writeData = func(f *os.File, data []byte) error { _, err := f.Write(data); return err }
 	// hook runs at the named points, between a check and the step that
 	// relies on it, so a test can race the writer there.
 	hook = func(point, dir, base string) {}
@@ -115,6 +118,7 @@ const (
 	pointBeforeRemove   = "before-remove"   // the file was hashed; it is about to be moved aside
 	pointCreateRefused  = "create-refused"  // the exclusive create failed; the name is about to be looked at
 	pointAsideMoved     = "aside-moved"     // a file being removed is moved aside; it is about to be checked and deleted
+	pointAfterMkdir     = "after-mkdir"     // a missing parent directory was made; it is about to be opened and set up
 )
 
 // runtimeDenied is extraDenied for an operating system, an environment and
@@ -817,46 +821,7 @@ func (w *Writer) makeParents(ancestor string, missing []string, dir string) erro
 		return err
 	}
 	defer root.Close()
-	rel := "."
-	for _, name := range missing {
-		rel = filepath.Join(rel, name)
-		err := root.Mkdir(rel, 0o700)
-		if errors.Is(err, fs.ErrExist) {
-			continue // made meanwhile: the final checks see what it is
-		}
-		if err != nil {
-			return err
-		}
-		if err := ownDirectory(root, rel, homeInfo); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// ownDirectory sets a directory just made to exactly 0700 (whatever the
-// umask) and to the home's owner when root, through a handle checked to be
-// that directory.
-func ownDirectory(root *os.Root, name string, home os.FileInfo) error {
-	fi, err := root.Lstat(name)
-	if err != nil {
-		return err
-	}
-	d, err := root.OpenFile(name, openReadFlags, 0)
-	if err != nil {
-		return err
-	}
-	defer d.Close()
-	di, err := d.Stat()
-	if err != nil || !plainDirectory(fi) || !os.SameFile(fi, di) {
-		return &Refusal{Reason: "denied", Detail: "a directory the agent made was replaced while it was set up"}
-	}
-	if runtime.GOOS != "windows" {
-		if err := d.Chmod(0o700); err != nil {
-			return err
-		}
-	}
-	return setOwner(d, home)
+	return makeDirs(root, ancestor, missing, homeInfo)
 }
 
 // openDirNoFollow opens dir by walking down from its volume's root, one

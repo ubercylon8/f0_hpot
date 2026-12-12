@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"syscall"
 	"unsafe"
 
@@ -94,4 +95,24 @@ func busy(err error) bool {
 	return err != nil && (errors.Is(err, fs.ErrPermission) ||
 		errors.Is(err, windows.ERROR_SHARING_VIOLATION) ||
 		errors.Is(err, windows.ERROR_LOCK_VIOLATION))
+}
+
+// makeDirs makes the missing directories one inside the other, in the
+// directory root holds (ancestor is its path, for the hook). On Windows the
+// agent sets no mode and no owner on a directory it makes (it inherits
+// the parent's ACL), so a directory put in its place in the race is given
+// nothing; the final checks see what it is.
+func makeDirs(root *os.Root, ancestor string, missing []string, _ os.FileInfo) error {
+	rel := "."
+	for _, name := range missing {
+		err := root.Mkdir(filepath.Join(rel, name), 0o700)
+		if err != nil && !errors.Is(err, fs.ErrExist) {
+			return err
+		}
+		if err == nil {
+			hook(pointAfterMkdir, filepath.Join(ancestor, rel), name)
+		}
+		rel = filepath.Join(rel, name)
+	}
+	return nil
 }

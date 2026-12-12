@@ -224,3 +224,84 @@ func TestAFileTheAgentMayNotReadOrMoveIsRefusedTyped(t *testing.T) {
 		t.Fatal("recorded")
 	}
 }
+
+// A directory renamed into the place of one the agent just made, between
+// the mkdir and the open, is not set up: not given 0700, not given an
+// owner. It is refused unless it is an empty directory of the agent's own,
+// which gives no one anything.
+func TestADirectorySwappedInAfterTheMkdirIsNotSetUp(t *testing.T) {
+	for name, swap := range map[string]func(t *testing.T, made string){
+		"a directory with something in it": func(t *testing.T, made string) {
+			other := made + "-other"
+			if err := os.Mkdir(other, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, filepath.Join(other, "keep"), "x")
+			if err := os.Rename(made, made+"-gone"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(other, made); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(made, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"a link to a directory": func(t *testing.T, made string) {
+			other := made + "-other"
+			if err := os.Mkdir(other, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(made, made+"-gone"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(other, made); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := setup(t)
+			var chowned []string
+			replace(t, &geteuid, func() int { return 0 })
+			replace(t, &chownFile, func(d *os.File, _, _ int) error {
+				chowned = append(chowned, d.Name())
+				return nil
+			})
+			made := f.path("docs")
+			replace(t, &hook, func(point, dir, base string) {
+				if point == pointAfterMkdir && filepath.Join(dir, base) == made {
+					swap(t, made)
+				}
+			})
+			_, err := f.w.Create(filepath.Join(made, "notes.txt"), []byte("x"), "deployment:t1")
+			refusal(t, err, "denied")
+			if len(chowned) != 0 {
+				t.Fatalf("chowned %v", chowned)
+			}
+			target := made
+			if fi, _ := os.Lstat(made); fi != nil && fi.Mode()&os.ModeSymlink != 0 {
+				target = made + "-other"
+			}
+			fi, err := os.Stat(target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if fi.Mode().Perm() != 0o755 {
+				t.Fatalf("the swapped-in directory is now %v", fi.Mode().Perm())
+			}
+			if len(f.manifest(t)) != 0 {
+				t.Fatal("recorded")
+			}
+		})
+	}
+}
+
+// A directory the agent made that is not the agent's own (another account
+// put one there in the race) is refused.
+func TestADirectoryNotTheAgentsOwnIsNotSetUp(t *testing.T) {
+	f := setup(t)
+	replace(t, &agentUID, func() int { return os.Geteuid() + 1 })
+	_, err := f.w.Create(f.path("docs", "notes.txt"), []byte("x"), "deployment:t1")
+	refusal(t, err, "denied")
+}
