@@ -365,6 +365,28 @@ describe("the two-process check inside transactions", () => {
   });
 });
 
+describe("the migration from a table without stored files (4e57f48)", () => {
+  it("adds content, template_version and removal_id, twice without harm, and keeps the rows as they were", () => {
+    const { db, sealer, key } = memory();
+    const pw = testPassword();
+    const r = insertBreadcrumb(db, sealer, key, crumb({ agentId: "agt_a" }), new Date(), () => pw);
+    const client = clientOf(db);
+    // The table as 4e57f48 made it: none of the three columns.
+    for (const c of ["content", "template_version", "removal_id"]) client.exec(`ALTER TABLE breadcrumbs DROP COLUMN ${c}`);
+    const old = rowOf(db, r.id);
+    expect(old).not.toHaveProperty("content");
+    migrate(db);
+    migrate(db);
+    const cols = (client.prepare("PRAGMA table_info(breadcrumbs)").all() as { name: string }[]).map((c) => c.name);
+    for (const c of ["content", "template_version", "removal_id"]) expect(cols.filter((n) => n === c)).toHaveLength(1);
+    expect(rowOf(db, r.id)).toEqual({ ...old, content: null, template_version: null, removal_id: null });
+    // Such a row has no file to deliver, and its password still opens.
+    expect(breadcrumbContentForAgent(db, sealer, "agt_a", r.id)).toBeNull();
+    expect(breadcrumbPassword(db, sealer, r.id)).toBe(pw);
+    expect(listRemovals(db, "agt_a", 64)).toEqual([]);
+  });
+});
+
 describe("the rendered file", () => {
   const renderer = (version = 1) => ({ version, render: (pw: string) => `Host srv02\n  User svc\n# ${pw}\n` });
 
