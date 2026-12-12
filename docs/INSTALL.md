@@ -136,7 +136,7 @@ Open the console → **Incidents** appear within seconds.
 | rdp honeypot | ✅ | reports each connection request and captures a CredSSP (NLA) logon; exercised with FreeRDP, not `mstsc` (`docs/AGENT-GUIDE.md`, "The `rdp` sensor") |
 | cloned_website | ✅ | clone any public page; a page on `localhost` or a private address is refused unless the API runs with `F0_CLONE_ALLOW_PRIVATE=1` |
 | pdf_doc | ✅ | generates fine |
-| aws_keys, azure_config | ❌ | the token and its readme are made, but its Terraform module is refused (`409 gateway_origin_not_https`): the cloud posts each event to the gateway's public `https` origin (`F0_GATEWAY_ORIGIN`), which `http://localhost:18080` is not. See `docs/TOKEN-TYPES.md`, "Cloud decoys" |
+| aws_keys, azure_config | ❌ | the token and its readme are made, but its Terraform module, and arming it, are refused (`409 gateway_origin_not_https`): the cloud posts each event to the gateway's public `https` origin (`F0_GATEWAY_ORIGIN`), which `http://localhost:18080` is not, and that origin's host must also be one of `F0_TOKEN_DOMAINS` (`409 gateway_origin_not_token_domain`). See `docs/TOKEN-TYPES.md`, "Cloud decoys" |
 | dns | ⚠️ | gateway listens on :15353/udp — test with `dig -p 15353 @127.0.0.1 <id>.tokens.example.com` |
 | email | ❌ | needs production MX |
 
@@ -302,7 +302,12 @@ child (gateway) answers instead.
 
 ### Production checklist
 
-- [ ] Set `F0_TOKEN_DOMAINS` and `F0_GATEWAY_ORIGIN` consistently
+- [ ] Set `F0_TOKEN_DOMAINS` and `F0_GATEWAY_ORIGIN` consistently. For
+  cloud decoys (`aws_keys`, `azure_config`), `F0_GATEWAY_ORIGIN` must be a
+  bare `https` origin (no path) whose host is one of `F0_TOKEN_DOMAINS`
+  exactly; otherwise their module and arming are refused `409`. The
+  installer sets `https://<token domain>`, or `http://` when
+  `TOKEN_TLS_MODE` is `http`.
 - [ ] Delegate the token zone as described above; verify it resolves
   (the installer's DNS phase does this against the parent's authoritative
   nameserver, so it doesn't need to wait for propagation)
