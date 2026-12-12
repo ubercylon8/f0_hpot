@@ -6,7 +6,9 @@ import { readFileSync } from "node:fs";
 import { describe, it, expect } from "vitest";
 import {
   HOST_PATH_DENY,
+  HOST_PATH_FOLDS,
   HOST_PATH_MAX_CHARS,
+  foldHostPathName,
   checkHostPath,
   hostPathRefusalSchema,
   hostPlatformOf,
@@ -26,11 +28,12 @@ interface Vector {
 }
 const table = JSON.parse(readFileSync(new URL("../test-vectors/host-paths.json", import.meta.url), "utf8")) as {
   deny: unknown;
+  folds: Record<string, string>;
   vectors: Vector[];
 };
 
-const folds = (p: HostPlatform) => p !== "unix";
 const slashes = (p: HostPlatform, s: string) => (p === "windows" ? s.split("\\").join("/") : s);
+const isAscii = (s: string) => [...s].every((c) => c.charCodeAt(0) < 0x80);
 
 describe("checkHostPath", () => {
   it("agrees with every vector", () => {
@@ -51,14 +54,40 @@ describe("checkHostPath", () => {
       const { prefixes, sequences } = HOST_PATH_DENY[platform];
       for (const entry of [...prefixes, ...sequences]) {
         const bare = entry.endsWith("*") ? entry.slice(0, -1) : entry;
-        const want = slashes(platform, folds(platform) ? bare.toLowerCase() : bare);
+        const want = slashes(platform, bare.toLowerCase());
         const hit = table.vectors.some((v) => {
           if (v.platform !== platform || v.reason !== "denied") return false;
-          const have = slashes(platform, folds(platform) ? v.path.toLowerCase() : v.path);
+          const have = slashes(platform, v.path.toLowerCase());
           return have.includes(want);
         });
         expect(hit, `${platform} ${entry}`).toBe(true);
       }
+    }
+  });
+
+  it("folds the way the table says", () => {
+    expect(HOST_PATH_FOLDS).toEqual(table.folds);
+    for (const [from, to] of Object.entries(table.folds)) expect(foldHostPathName(from), from).toBe(to);
+    expect(foldHostPathName("ABCXYZ\u00e9")).toBe("abcxyz\u00e9");
+  });
+
+  it("folds every code point that NFC or a case mapping turns into ASCII", () => {
+    // Deny entries are ASCII, so NFC (before comparing) and case folding matter only where they reach ASCII.
+    // Proven here against the runtime's own Unicode tables: one code point at a time, since NFC never drops a
+    // character and no composition yields ASCII.
+    const reached = new Set<string>();
+    for (let cp = 0x80; cp <= 0x10ffff; cp++) {
+      if (cp >= 0xd800 && cp <= 0xdfff) continue;
+      const c = String.fromCodePoint(cp);
+      for (const mapped of [c.normalize("NFC"), c.toLowerCase(), c.toUpperCase()]) {
+        if (!isAscii(mapped)) continue;
+        expect(HOST_PATH_FOLDS[c], `U+${cp.toString(16)} maps to ${JSON.stringify(mapped)}`).toBe(mapped.toLowerCase());
+        reached.add(c);
+      }
+    }
+    // The walk is not vacuous: these are reached through the runtime's tables, not through ours.
+    for (const c of ["\u00df", "\ufb00", "\ufb06", "\u212a", "\u017f", "\u0131", "\u037e", "\u1fef"]) {
+      expect(reached.has(c), c).toBe(true);
     }
   });
 

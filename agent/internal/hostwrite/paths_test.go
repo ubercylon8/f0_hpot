@@ -12,11 +12,14 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"unicode"
+	"unicode/utf8"
 )
 
 // The one table both rule implementations are held to: packages/shared/src/host-path.test.ts reads it too.
 type sharedTable struct {
 	Deny    map[string]DenyList `json:"deny"`
+	Folds   map[string]string   `json:"folds"`
 	Vectors []struct {
 		Platform   string `json:"platform"`
 		Path       string `json:"path"`
@@ -72,6 +75,45 @@ func TestDenyListsAreTheSharedTable(t *testing.T) {
 	table := readSharedTable(t)
 	if !reflect.DeepEqual(Deny, table.Deny) {
 		t.Fatalf("Deny differs from the shared table:\n got %#v\nwant %#v", Deny, table.Deny)
+	}
+}
+
+func TestFoldsAreTheSharedTable(t *testing.T) {
+	table := readSharedTable(t)
+	if !reflect.DeepEqual(Folds, table.Folds) {
+		t.Fatalf("Folds differs from the shared table:\n got %#v\nwant %#v", Folds, table.Folds)
+	}
+	for from, to := range table.Folds {
+		if got := fold(from); got != to {
+			t.Errorf("fold(%q) = %q, want %q", from, got, to)
+		}
+	}
+	if got := fold("ABCXYZ\u00e9"); got != "abcxyz\u00e9" {
+		t.Errorf("fold kept %q", got)
+	}
+}
+
+// Every rune whose case mapping or simple case folding (Go's own Unicode
+// tables) reaches an ASCII letter is in Folds. TypeScript checks the same
+// against its runtime's tables, NFC and the full upper-case mappings
+// included.
+func TestFoldsCoverGoCaseMappings(t *testing.T) {
+	ascii := func(r rune) bool { return r < utf8.RuneSelf }
+	for r := rune(0x80); r <= unicode.MaxRune; r++ {
+		if r >= 0xd800 && r <= 0xdfff {
+			continue
+		}
+		mapped := []rune{unicode.ToLower(r), unicode.ToUpper(r)}
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			mapped = append(mapped, f)
+		}
+		for _, m := range mapped {
+			if ascii(m) {
+				if want := string(unicode.ToLower(m)); Folds[string(r)] != want {
+					t.Errorf("U+%04X reaches %q; Folds has %q", r, want, Folds[string(r)])
+				}
+			}
+		}
 	}
 }
 

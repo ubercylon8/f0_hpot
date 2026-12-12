@@ -39,7 +39,7 @@ type DenyList struct{ Prefixes, Sequences []string }
 
 var unixPrefixes = []string{
 	"/etc", "/bin", "/sbin", "/usr", "/boot", "/lib*", "/proc", "/sys", "/dev", "/run", "/var/run",
-	"/var/spool/cron", "/var/spool/anacron", "/var/spool/at",
+	"/var/spool/cron", "/var/spool/anacron", "/var/spool/at", "/opt/f0-deception",
 }
 
 var unixSequences = []string{
@@ -51,6 +51,9 @@ var unixSequences = []string{
 	".config/autostart", ".config/systemd", ".config/environment.d", ".local/share/systemd",
 	".bash_aliases", ".bashrc.d", ".bash_completion", ".local/share/bash-completion", ".kshrc", ".config/fish",
 	".config/plasma-workspace", ".gitconfig", ".config/git", ".local/lib", ".local/bin", "bin",
+	".Xclients", ".config/autostart-scripts", ".config/i3", ".i3", ".config/sway", ".config/hypr", ".config/awesome",
+	".config/openbox", ".config/bspwm", ".config/qtile", ".xmonad", ".config/xmonad", ".config/river", ".config/labwc",
+	".config/niri", ".fluxbox", ".config/herbstluftwm",
 }
 
 func concat(a []string, b ...string) []string {
@@ -62,8 +65,11 @@ func concat(a []string, b ...string) []string {
 //
 // The lists are a best-effort floor: system directories, the agent's own, and
 // every start-up or PATH location known to run a file a user did not run
-// (shell start-up files, autostart, systemd and launchd, git's configuration,
-// Python's .pth files, bin directories at any depth). Windows' sequences also
+// (shell start-up files, autostart, systemd and launchd, window managers'
+// configurations, git's configuration, Python's .pth files, bin directories at
+// any depth, PowerShell profiles and Office start-up folders wherever they
+// are). Every comparison folds both sides (fold), on every platform: APFS and
+// NTFS ignore case, and so does an ext4 casefold directory. Windows' sequences also
 // carry the legacy link names every install has (`All Users` is
 // C:\ProgramData, a profile's `Start Menu` its AppData\…\Start Menu): the
 // rule cannot see where a link leads, so the name is refused.
@@ -83,8 +89,8 @@ var Deny = map[string]DenyList{
 		},
 		Sequences: []string{
 			"AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup",
-			"Documents/WindowsPowerShell",
-			"Documents/PowerShell",
+			"WindowsPowerShell",
+			"PowerShell",
 			".ssh/authorized_keys",
 			".ssh/config",
 			"AppData/Local/Microsoft/WindowsApps",
@@ -97,6 +103,10 @@ var Deny = map[string]DenyList{
 			"Local Settings",
 			"My Documents",
 			"Start Menu",
+			".f0-deception",
+			"Word/STARTUP",
+			"Excel/XLSTART",
+			"Microsoft/Templates",
 		},
 	},
 }
@@ -131,26 +141,52 @@ func badRune(r rune) bool {
 		r == 0xfffd // what a decoder makes of bytes that are not text (encoding/json's reading of a lone surrogate)
 }
 
-// foldRune folds a name the way a case-insensitive file system might: ASCII
-// case, and the letters that fold or upper-case onto ASCII (KELVIN SIGN to k
-// on APFS, LONG S to s, dotted and dotless I to i).
-func foldRune(r rune) rune {
-	switch {
-	case r >= 'A' && r <= 'Z':
-		return r + ('a' - 'A')
-	case r == 0x212a:
-		return 'k'
-	case r == 0x017f:
-		return 's'
-	case r == 0x0130, r == 0x0131:
-		return 'i'
-	}
-	return r
+// Folds is what a name folds to beyond ASCII case: every code point that full
+// case folding (APFS, an ext4 casefold directory), the NTFS upcase table or
+// NFC turns into ASCII. Deny entries and device names are ASCII (but for the
+// superscript digits, which nothing folds onto), so this is the whole of NFC
+// and case folding as far as a match can tell: NFC never drops a character
+// and no composition yields ASCII. One rune may fold to several. The same
+// table is HOST_PATH_FOLDS in packages/shared/src/host-path.ts.
+var Folds = map[string]string{
+	"\u00df": "ss", // LATIN SMALL LETTER SHARP S
+	"\u1e9e": "ss", // LATIN CAPITAL LETTER SHARP S
+	"\ufb00": "ff", // the Latin ligatures
+	"\ufb01": "fi",
+	"\ufb02": "fl",
+	"\ufb03": "ffi",
+	"\ufb04": "ffl",
+	"\ufb05": "st",
+	"\ufb06": "st",
+	"\u212a": "k", // KELVIN SIGN
+	"\u017f": "s", // LATIN SMALL LETTER LONG S
+	"\u0130": "i", // LATIN CAPITAL LETTER I WITH DOT ABOVE
+	"\u0131": "i", // LATIN SMALL LETTER DOTLESS I
+	"\u037e": ";", // GREEK QUESTION MARK (NFC)
+	"\u1fef": "`", // GREEK VARIA (NFC)
 }
 
-func fold(s string) string { return strings.Map(foldRune, s) }
-
-func same(s string) string { return s }
+// fold folds a name for comparison with a deny entry or a device name: ASCII
+// letters to lower case, Folds, everything else as it is.
+func fold(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch {
+		case r >= 'A' && r <= 'Z':
+			b.WriteRune(r + ('a' - 'A'))
+		case r >= utf8.RuneSelf:
+			if to, ok := Folds[string(r)]; ok {
+				b.WriteString(to)
+			} else {
+				b.WriteRune(r)
+			}
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
 
 // components splits on the platform's separators; empty components
 // (repeated separators) are dropped.
@@ -312,9 +348,6 @@ func CheckPath(platform, p string) (string, error) {
 	}
 
 	key := fold
-	if platform == "unix" {
-		key = same
-	}
 	forms := [][]string{parts}
 	if platform == "darwin" && len(parts) > 0 {
 		first := fold(parts[0])

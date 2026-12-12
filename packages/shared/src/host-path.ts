@@ -42,7 +42,7 @@ export interface HostDenyList {
 
 const UNIX_PREFIXES = [
   "/etc", "/bin", "/sbin", "/usr", "/boot", "/lib*", "/proc", "/sys", "/dev", "/run", "/var/run",
-  "/var/spool/cron", "/var/spool/anacron", "/var/spool/at",
+  "/var/spool/cron", "/var/spool/anacron", "/var/spool/at", "/opt/f0-deception",
 ] as const;
 const UNIX_SEQUENCES = [
   ".f0-deception",
@@ -53,6 +53,9 @@ const UNIX_SEQUENCES = [
   ".config/autostart", ".config/systemd", ".config/environment.d", ".local/share/systemd",
   ".bash_aliases", ".bashrc.d", ".bash_completion", ".local/share/bash-completion", ".kshrc", ".config/fish",
   ".config/plasma-workspace", ".gitconfig", ".config/git", ".local/lib", ".local/bin", "bin",
+  ".Xclients", ".config/autostart-scripts", ".config/i3", ".i3", ".config/sway", ".config/hypr", ".config/awesome",
+  ".config/openbox", ".config/bspwm", ".config/qtile", ".xmonad", ".config/xmonad", ".config/river", ".config/labwc",
+  ".config/niri", ".fluxbox", ".config/herbstluftwm",
 ] as const;
 
 // A prefix matches whole components from the root, a final `*` the rest of
@@ -62,8 +65,12 @@ const UNIX_SEQUENCES = [
 //
 // The lists are a best-effort floor: system directories, the agent's own, and
 // every start-up or PATH location known to run a file a user did not run
-// (shell start-up files, autostart, systemd and launchd, git's configuration,
-// Python's .pth files, bin directories at any depth). Windows' sequences also
+// (shell start-up files, autostart, systemd and launchd, window managers'
+// configurations, git's configuration, Python's .pth files, bin directories at
+// any depth, PowerShell profiles and Office start-up folders wherever they
+// are). Every comparison folds both sides (foldHostPathName), on every
+// platform: APFS and NTFS ignore case, and so does an ext4 casefold
+// directory. Windows' sequences also
 // carry the legacy link names every install has (`All Users` is
 // C:\ProgramData, a profile's `Start Menu` its AppData\…\Start Menu): the
 // rule cannot see where a link leads, so the name is refused.
@@ -83,8 +90,8 @@ export const HOST_PATH_DENY: Record<HostPlatform, HostDenyList> = {
     ],
     sequences: [
       "AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup",
-      "Documents/WindowsPowerShell",
-      "Documents/PowerShell",
+      "WindowsPowerShell",
+      "PowerShell",
       ".ssh/authorized_keys",
       ".ssh/config",
       "AppData/Local/Microsoft/WindowsApps",
@@ -97,6 +104,10 @@ export const HOST_PATH_DENY: Record<HostPlatform, HostDenyList> = {
       "Local Settings",
       "My Documents",
       "Start Menu",
+      ".f0-deception",
+      "Word/STARTUP",
+      "Excel/XLSTART",
+      "Microsoft/Templates",
     ],
   },
 };
@@ -128,30 +139,44 @@ function badCodePoint(cp: number): boolean {
   );
 }
 
-// Folds a name the way a case-insensitive file system might: ASCII case, and
-// the letters that fold or upper-case onto ASCII (KELVIN SIGN to k on APFS,
-// LONG S to s, dotted and dotless I to i).
-function foldCodePoint(c: string): string {
-  const cp = c.codePointAt(0) ?? 0;
-  if (cp >= 0x41 && cp <= 0x5a) return String.fromCharCode(cp + 0x20);
-  switch (cp) {
-    case 0x212a:
-      return "k";
-    case 0x017f:
-      return "s";
-    case 0x0130:
-    case 0x0131:
-      return "i";
-    default:
-      return c;
-  }
-}
+// What a name folds to beyond ASCII case: every code point that full case
+// folding (APFS, an ext4 casefold directory), the NTFS upcase table or NFC
+// turns into ASCII. Deny entries and device names are ASCII (but for the
+// superscript digits, which nothing folds onto), so this is the whole of NFC
+// and case folding as far as a match can tell: NFC never drops a character
+// and no composition yields ASCII. A test checks it against the runtime's
+// Unicode tables, one code point at a time.
+export const HOST_PATH_FOLDS: Readonly<Record<string, string>> = {
+  "\u00df": "ss", // LATIN SMALL LETTER SHARP S
+  "\u1e9e": "ss", // LATIN CAPITAL LETTER SHARP S
+  "\ufb00": "ff", // the Latin ligatures
+  "\ufb01": "fi",
+  "\ufb02": "fl",
+  "\ufb03": "ffi",
+  "\ufb04": "ffl",
+  "\ufb05": "st",
+  "\ufb06": "st",
+  "\u212a": "k", // KELVIN SIGN
+  "\u017f": "s", // LATIN SMALL LETTER LONG S
+  "\u0130": "i", // LATIN CAPITAL LETTER I WITH DOT ABOVE
+  "\u0131": "i", // LATIN SMALL LETTER DOTLESS I
+  "\u037e": ";", // GREEK QUESTION MARK (NFC)
+  "\u1fef": "`", // GREEK VARIA (NFC)
+};
 
-function fold(s: string): string {
+// Folds a name for comparison with a deny entry or a device name: ASCII
+// letters to lower case, HOST_PATH_FOLDS, everything else as it is.
+export function foldHostPathName(s: string): string {
   let out = "";
-  for (const c of s) out += foldCodePoint(c);
+  for (const c of s) {
+    const cp = c.codePointAt(0) ?? 0;
+    if (cp >= 0x41 && cp <= 0x5a) out += String.fromCharCode(cp + 0x20);
+    else out += HOST_PATH_FOLDS[c] ?? c;
+  }
   return out;
 }
+
+const fold = foldHostPathName;
 
 function hex(cp: number): string {
   return "U+" + cp.toString(16).toUpperCase().padStart(4, "0");
@@ -307,7 +332,7 @@ export function checkHostPath(platform: HostPlatform, path: string): HostPathChe
     }
   }
 
-  const key = platform === "unix" ? (s: string) => s : fold;
+  const key = fold;
   const forms: string[][] = [parts];
   if (platform === "darwin") {
     const first = fold(parts[0] ?? "");
