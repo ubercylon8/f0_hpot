@@ -72,6 +72,12 @@ export const agents = sqliteTable("agents", {
   // Until when (ISO time) an enrollment under this hostname may replace the
   // key (POST /agents/:id/reenroll); null: it may not.
   reenrollUntil: text("reenroll_until"),
+  // The agent's host writer as its last heartbeat reported it: JSON text of
+  // a hostWriteStatusSchema value, its error cleaned and cut. Null: it has
+  // not reported one (a release before host-write records). Plain text, not
+  // a json column: it is parsed and checked where it is read, so a damaged
+  // value reads as null rather than failing the agent listing.
+  hostWrites: text("host_writes"),
 });
 
 /**
@@ -325,6 +331,10 @@ export const agentDeployments = sqliteTable(
     // pending -> done | failed (agent reports on a later heartbeat).
     status: text("status").notNull().default("pending"),
     error: text("error"),
+    // What the agent noted about a done deployment (`already_present: …`:
+    // the file was there with these bytes and was not written), cleaned and
+    // cut to 200 characters. Null otherwise.
+    note: text("note"),
     createdAt: text("created_at")
       .notNull()
       .$defaultFn(() => new Date().toISOString()),

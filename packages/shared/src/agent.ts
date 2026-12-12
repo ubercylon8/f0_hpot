@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { tokenIdSchema } from "./token.js";
+import { hostPathRefusalSchema } from "./host-path.js";
 
 export const agentStatusSchema = z.enum([
   "online",
@@ -52,6 +53,56 @@ export type UndeliveredReason = z.infer<typeof undeliveredReasonSchema>;
 export const undeliveredFileSchema = z.object({ name: z.string(), reason: undeliveredReasonSchema });
 export type UndeliveredFile = z.infer<typeof undeliveredFileSchema>;
 
+/**
+ * The most files an agent's host writer records (its manifest). The agent
+ * enforces it (agent/internal/hostwrite: MaxEntries).
+ */
+export const HOST_WRITE_MAX_ENTRIES = 256;
+
+/**
+ * The agent's host writer as its heartbeat reports it (`host_writes`): `ok`;
+ * `full` while HOST_WRITE_MAX_ENTRIES files are recorded; `unreadable` when
+ * its manifest cannot be read (every write and removal is refused);
+ * `unavailable` when it has no usable state directory. `error` is the
+ * agent's own text: shown as text, never trusted.
+ */
+export const hostWriteStatusSchema = z.object({
+  state: z.enum(["ok", "full", "unreadable", "unavailable"]),
+  entries: z.number().int().min(0).max(HOST_WRITE_MAX_ENTRIES),
+  error: z.string().max(500).optional(),
+});
+export type HostWriteStatus = z.infer<typeof hostWriteStatusSchema>;
+
+/**
+ * Why the agent's host writer refused a write or a removal: a path the rule
+ * refuses (hostPathRefusalSchema; `denied` also for a path that resolves on
+ * the host under a denied directory), and the writer's own reasons. The agent
+ * reports one inside an error text (`path refused (<reason>): <detail>`).
+ */
+export const hostWriteRefusalSchema = z.enum([
+  ...hostPathRefusalSchema.options,
+  "exists_not_ours",
+  "changed_since_written",
+  "not_regular",
+  "in_use",
+  "parent_outside_home",
+  "manifest_full",
+  "manifest_unreadable",
+  "unavailable",
+]);
+export type HostWriteRefusal = z.infer<typeof hostWriteRefusalSchema>;
+
+/** What became of a removal the console asked for, as the agent reports it (`removal_results`). */
+export const removalResultSchema = z.object({
+  id: z.string().min(1).max(64),
+  outcome: z.enum(["removed", "missing", "changed", "not_ours", "refused"]),
+  error: z.string().max(500).optional(),
+});
+export type RemovalResult = z.infer<typeof removalResultSchema>;
+
+/** The most removals one heartbeat answer carries, and removal results one heartbeat reports. */
+export const MAX_REMOVALS = 64;
+
 export const agentInfoSchema = z.object({
   id: z.string(),
   hostname: z.string(),
@@ -64,6 +115,8 @@ export const agentInfoSchema = z.object({
    * (POST /agents/:id/reenroll); null when that window is not open.
    */
   reenrollUntil: z.string().datetime().nullable().optional(),
+  /** The agent's host writer as its last heartbeat reported it; null: it has not reported one (a release before host-write records). */
+  hostWrites: hostWriteStatusSchema.nullable().default(null),
   sensors: z.array(
     z.object({
       kind: sensorKindSchema,

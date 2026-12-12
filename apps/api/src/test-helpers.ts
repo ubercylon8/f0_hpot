@@ -75,11 +75,12 @@ export interface AgentFixture {
  * Enroll an agent through POST /api/v1/agent/enroll. Sets
  * F0_ENROLLMENT_TOKEN to a run-time value when it is unset (callers restore
  * their environment), and sends `opts.admin` headers on the console calls
- * it makes (sensor saves, agent listing).
+ * it makes (sensor saves, agent listing). The agent reports `opts.platform`
+ * (default `linux/amd64`).
  */
 export async function agentFixture(
   app: FastifyInstance,
-  opts: { hostname?: string; admin?: Record<string, string> } = {},
+  opts: { hostname?: string; platform?: string; admin?: Record<string, string> } = {},
 ): Promise<AgentFixture> {
   if (!process.env.F0_ENROLLMENT_TOKEN) {
     process.env.F0_ENROLLMENT_TOKEN = randomBytes(18).toString("hex");
@@ -91,7 +92,7 @@ export async function agentFixture(
     payload: {
       enrollment_token: process.env.F0_ENROLLMENT_TOKEN,
       hostname: opts.hostname ?? `host-${randomBytes(4).toString("hex")}`,
-      platform: "linux/amd64",
+      platform: opts.platform ?? "linux/amd64",
     },
   });
   if (enrolled.statusCode !== 200 && enrolled.statusCode !== 201) {

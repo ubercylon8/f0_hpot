@@ -3,14 +3,22 @@ import { and, asc, desc, eq, gt, inArray, sql } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import {
+  checkHostPath,
   FILE_SERVING_SENSOR_KINDS,
   decoyHaveSchema,
   heartbeatSensorsSchema,
+  hostPlatformOf,
+  hostWriteStatusSchema,
+  joinHostPath,
   MAX_AGENT_SENSORS,
   MAX_HEARTBEAT_ANSWER_BYTES,
+  MAX_REMOVALS,
+  removalResultSchema,
   sensorConfigSchema,
   sensorKindSchema,
   TOKEN_ID_MAX_LENGTH,
+  type HostPathRefusal,
+  type HostWriteStatus,
   type SensorRunState,
 } from "@f0/deception-shared";
 import { getTokenType } from "@f0/deception-tokens-core";
@@ -21,7 +29,7 @@ import { hashAgentKey, verifyAgentKey } from "../auth.js";
 import { findEnrollmentCredential, recordEnrollmentUse } from "../enrollment.js";
 import { AUDIT_DETAIL_MAX_BYTES, RefusalAudit, recordAudit } from "../audit.js";
 import type { DbOrTx } from "../alerts/outbox.js";
-import type { AgentMonitor } from "../alerts/agent-monitor.js";
+import { safeText, type AgentMonitor } from "../alerts/agent-monitor.js";
 import { agentStatus, pollIntervalSeconds } from "../agent-status.js";
 import { hostLabel } from "../alerts/render.js";
 import { generateContextFor } from "./tokens.js";
@@ -188,6 +196,77 @@ type EnrollOutcome =
   | { kind: "created"; agentId: string }
   | { kind: "reenrolled"; agentId: string }
   | { kind: "refused"; agentId: string };
+
+/** Why the console will not have an agent write at a path: the answer to send. */
+export interface HostPathRefusalAnswer {
+  status: 400 | 409;
+  body: { error: "path_refused" | "platform_unknown"; reason?: HostPathRefusal; message: string };
+}
+
+/**
+ * Whether the host path rules (packages/shared host-path.ts) refuse `path`
+ * on an agent that reports `platform` (`linux/amd64`, as it enrolled):
+ * `400 path_refused` with the rule's reason, or `409 platform_unknown` when
+ * the platform maps to no rule set, so no path can be checked for it. Null:
+ * the path may be asked for (the agent checks it again on the host). The
+ * message never repeats the path; the platform, which the agent chose, is
+ * quoted cleaned and cut.
+ */
+export function hostPathRefusal(platform: string, path: string): HostPathRefusalAnswer | null {
+  const host = hostPlatformOf(platform);
+  if (host === null) {
+    return {
+      status: 409,
+      body: {
+        error: "platform_unknown",
+        message:
+          `this agent reports its platform as ${JSON.stringify(safeText(platform, 64))}, which the host path rules do not cover ` +
+          "(windows, darwin, linux, freebsd, openbsd and netbsd are covered): no path can be checked for it, so the console has it write nothing",
+      },
+    };
+  }
+  const checked = checkHostPath(host, path);
+  if (checked.ok) return null;
+  return {
+    status: 400,
+    body: { error: "path_refused", reason: checked.reason, message: `path refused (${checked.reason}): ${checked.detail}` },
+  };
+}
+
+/** hostPathRefusal for the file a deployment writes: `filename` in `targetDir`. */
+function deploymentPathRefusal(platform: string, targetDir: string, filename: string): HostPathRefusalAnswer | null {
+  const host = hostPlatformOf(platform);
+  return hostPathRefusal(platform, host === null ? targetDir : joinHostPath(host, targetDir, filename));
+}
+
+/** The most characters of a deployment's note that are kept. */
+const DEPLOYMENT_NOTE_MAX_CHARS = 200;
+/** The most characters of the host writer's error text that are kept. */
+const HOST_WRITE_ERROR_MAX_CHARS = 500;
+
+/**
+ * The host-write state a heartbeat reported, as stored on the agent: its
+ * fields only, the error text cleaned (safeText) and cut. Null when the
+ * heartbeat carried none: an agent of a release before host-write records.
+ */
+function storedHostWrites(reported: HostWriteStatus | undefined): string | null {
+  if (reported === undefined) return null;
+  const error = reported.error === undefined ? "" : safeText(reported.error, HOST_WRITE_ERROR_MAX_CHARS);
+  return JSON.stringify({ state: reported.state, entries: reported.entries, ...(error ? { error } : {}) });
+}
+
+/** The stored host-write state, checked again; a value that is not one reads as null. */
+function readHostWrites(stored: string | null): HostWriteStatus | null {
+  if (stored === null) return null;
+  let value: unknown;
+  try {
+    value = JSON.parse(stored);
+  } catch {
+    return null;
+  }
+  const parsed = hostWriteStatusSchema.safeParse(value);
+  return parsed.success ? parsed.data : null;
+}
 
 /** A sensor's stored state as the API reports it: `unknown` until its agent reports one. */
 function runState(state: string | null): SensorRunState {
@@ -384,12 +463,18 @@ export function registerAgentRoutes(
               id: z.string().min(1),
               ok: z.boolean(),
               error: z.string().max(500).optional(),
+              // `already_present: …` from an agent with host-write records.
+              note: z.string().max(DEPLOYMENT_NOTE_MAX_CHARS).optional(),
             }),
           )
           .max(100)
           .optional(),
         sensors: heartbeatSensorsSchema.optional(),
         decoy_have: decoyHaveSchema.optional(),
+        // Sent by an agent with host-write records on every beat; an older
+        // release sends neither.
+        host_writes: hostWriteStatusSchema.optional(),
+        removal_results: z.array(removalResultSchema).max(MAX_REMOVALS).optional(),
       })
       .safeParse(request.body);
     if (!body.success) {
@@ -414,6 +499,9 @@ export function registerAgentRoutes(
           // the moment an agent was upgraded, so the fleet list showed old
           // versions for hosts that were already patched.
           ...(body.data.version ? { version: body.data.version } : {}),
+          // Every beat replaces it: a beat without one (an agent downgraded
+          // to a release before host-write records) clears it to null.
+          hostWrites: storedHostWrites(body.data.host_writes),
         })
         .where(eq(agents.id, agent.id))
         .run();
@@ -425,6 +513,8 @@ export function registerAgentRoutes(
           .set({
             status: r.ok ? "done" : "failed",
             error: r.ok ? null : (r.error ?? "agent reported failure"),
+            // Kept for a success only (`already_present: …`); a failure's error says what happened.
+            note: r.ok && r.note !== undefined ? safeText(r.note, DEPLOYMENT_NOTE_MAX_CHARS) || null : null,
             completedAt: atIso,
           })
           .where(
@@ -504,9 +594,22 @@ export function registerAgentRoutes(
       .limit(20)
       .all();
     // One queued before deployments were checked at creation may be too
-    // large for any answer the agent reads: failed, so the rest move on.
+    // large for any answer the agent reads, or (queued before the host path
+    // rules) write where the rules refuse: failed, so the rest move on. The
+    // rules apply whatever the agent's release: one without host-write
+    // records would write the file without checking its path.
     const deliverable: typeof pending = [];
     for (const d of pending) {
+      const refused = deploymentPathRefusal(agent.platform, d.targetDir, d.filename);
+      if (refused !== null) {
+        const why = refused.body.reason ?? refused.body.error;
+        db.update(agentDeployments)
+          .set({ status: "failed", error: `refused by the host path rules: ${why}`, completedAt: atIso })
+          .where(and(eq(agentDeployments.id, d.id), eq(agentDeployments.status, "pending")))
+          .run();
+        request.log.warn(`agent ${agent.id}: deployment ${d.id} failed: refused by the host path rules: ${why}`);
+        continue;
+      }
       if ((d.payloadLength ?? 0) <= MAX_HEARTBEAT_ANSWER_BYTES) {
         deliverable.push(d);
         continue;
@@ -577,6 +680,7 @@ export function registerAgentRoutes(
         status: agents.status,
         lastSeenAt: agents.lastSeenAt,
         reenrollUntil: agents.reenrollUntil,
+        hostWrites: agents.hostWrites,
       })
       .from(agents)
       .all();
@@ -590,6 +694,7 @@ export function registerAgentRoutes(
       status: agentStatus(a.lastSeenAt),
       // Only a window still open: a passed one admits nothing.
       reenrollUntil: a.reenrollUntil !== null && a.reenrollUntil > nowIso ? a.reenrollUntil : null,
+      hostWrites: readHostWrites(a.hostWrites),
       sensors: (() => {
         // The same order and budget as a heartbeat, so `undelivered` is
         // what the agent's next heartbeat leaves out.
@@ -666,6 +771,34 @@ export function registerAgentRoutes(
       return reply.badRequest(describeIssues(parsed.error.issues));
     }
     request.audit.detail = sensorSaveDetail(parsed.data.sensors);
+    // A planted_credential sensor writes its file at config.path: the host
+    // path rules for the agent's platform must accept it. The whole set is
+    // checked, so an entry saved before the rules (the console sends it back
+    // with every save) is named with its reason rather than silently kept.
+    // file_watch paths are only read, and are not checked.
+    for (const [i, s] of parsed.data.sensors.entries()) {
+      if (s.kind !== "planted_credential") continue;
+      const path = s.config["path"];
+      if (typeof path !== "string") {
+        request.audit.detail = { ...request.audit.detail, path_refused: { sensor: i, reason: "not_a_string" } };
+        return reply.badRequest(
+          `sensors.${i}.config.path: a planted_credential sensor writes its file at this path, which must be given as a string`,
+        );
+      }
+      const refused = hostPathRefusal(agent.platform, path);
+      if (refused !== null) {
+        request.audit.detail = {
+          ...request.audit.detail,
+          path_refused: { sensor: i, reason: refused.body.reason ?? refused.body.error },
+        };
+        return reply.code(refused.status).send({
+          ...refused.body,
+          message:
+            `sensors.${i}.config.path: ${refused.body.message}; ` +
+            "this planted_credential sensor writes its file there: change its path or remove it, then save again",
+        });
+      }
+    }
     const stampAt = new Date(now());
     // The token files of all the agent's sensors share one budget.
     const budget = decoyBudget();
@@ -756,7 +889,8 @@ export function registerAgentRoutes(
     if (!parsed.success) {
       return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
     }
-    if (!db.select({ id: agents.id }).from(agents).where(eq(agents.id, id)).get()) {
+    const agent = db.select({ id: agents.id, platform: agents.platform }).from(agents).where(eq(agents.id, id)).get();
+    if (!agent) {
       return reply.notFound("agent not found");
     }
     const token = db.select().from(tokens).where(eq(tokens.id, parsed.data.token_id)).get();
@@ -774,6 +908,13 @@ export function registerAgentRoutes(
     const deployment = buildDeployment(db, token.id, token.type);
     if (!deployment) {
       return reply.badRequest("token has no deployable artifact (no file, no URL)");
+    }
+    // The file it writes, target_dir/filename, by the host path rules of
+    // the agent's platform; checked again when a heartbeat delivers it.
+    const refused = deploymentPathRefusal(agent.platform, parsed.data.target_dir, deployment.filename);
+    if (refused !== null) {
+      request.audit.detail = { error: refused.body.error, ...(refused.body.reason ? { reason: refused.body.reason } : {}) };
+      return reply.code(refused.status).send(refused.body);
     }
     // A heartbeat answer carries at most MAX_HEARTBEAT_ANSWER_BYTES, and
     // one deployment at least: a larger one could never reach the agent.
@@ -816,6 +957,7 @@ export function registerAgentRoutes(
         url: agentDeployments.url,
         status: agentDeployments.status,
         error: agentDeployments.error,
+        note: agentDeployments.note,
         createdAt: agentDeployments.createdAt,
         completedAt: agentDeployments.completedAt,
       })

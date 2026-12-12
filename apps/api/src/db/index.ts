@@ -396,6 +396,11 @@ export function migrate(db: Db): void {
   addColumnIfMissing(client, "agent_sensors", "state_error", "state_error TEXT");
   addColumnIfMissing(client, "agent_sensors", "state_at", "state_at TEXT");
   addColumnIfMissing(client, "agent_sensors", "panics", "panics INTEGER NOT NULL DEFAULT 0");
+  // The agent's host writer as its last heartbeat reported it; null until
+  // one does (and for a release before host-write records).
+  addColumnIfMissing(client, "agents", "host_writes", "host_writes TEXT");
+  // The note of a done deployment (`already_present: …`); null otherwise.
+  addColumnIfMissing(client, "agent_deployments", "note", "note TEXT");
 }
 
 /**
