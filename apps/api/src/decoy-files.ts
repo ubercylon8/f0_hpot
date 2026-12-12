@@ -15,7 +15,7 @@ import { getTokenType, isCloudTokenType } from "@f0/deception-tokens-core";
 import type { DbOrTx } from "./alerts/outbox.js";
 import { cloudCredentialsFile, cloudFileVersion } from "./cloud/store.js";
 import type { Db } from "./db/index.js";
-import { tokenFiles, tokens } from "./db/schema.js";
+import { agentSensors, tokenFiles, tokens } from "./db/schema.js";
 import { SealError, type Sealer } from "./sealing.js";
 
 /**
@@ -328,6 +328,26 @@ export function decoyFilesError(
     return `sensor "${kind}" file "${f.name}": token ${f.token_id} ${problemText(check)}`;
   }
   return null;
+}
+
+/**
+ * Whether any agent's sensor config (enabled or not) names `tokenId` as a
+ * decoy file (`files[].token_id`). One key, one place: a cloud breadcrumb
+ * may not carry a token a sensor's file does (routes/breadcrumbs.ts). Run
+ * it in the transaction of the write it guards. A config SQLite cannot
+ * read as JSON names nothing.
+ */
+export function cloudTokenServed(tx: DbOrTx, tokenId: string): boolean {
+  return (
+    tx
+      .select({ id: agentSensors.id })
+      .from(agentSensors)
+      .where(
+        sql`json_valid(${agentSensors.config}) AND json_type(${agentSensors.config}, '$.files') = 'array' AND EXISTS (SELECT 1 FROM json_each(${agentSensors.config}, '$.files') AS f WHERE f.type = 'object' AND json_extract(f.value, '$.token_id') = ${tokenId})`,
+      )
+      .limit(1)
+      .get() !== undefined
+  );
 }
 
 /** An RFC 3339 time in whole seconds, as the agent and decoyFileSchema take it. */

@@ -62,7 +62,7 @@ import {
   STATE_AUDIT_INTERVAL_MS,
   writeOwedBreadcrumbAudits,
 } from "../breadcrumbs/deliver.js";
-import { DELIVERED_STATES, listBreadcrumbs, orphanBreadcrumbsOfAgent, pathsInUse } from "../breadcrumbs/store.js";
+import { cloudTokenBacked, DELIVERED_STATES, listBreadcrumbs, orphanBreadcrumbsOfAgent, pathsInUse } from "../breadcrumbs/store.js";
 
 /** An audit row's account of breadcrumbs: the first AUDIT_LISTED_BREADCRUMBS ids, and the count. */
 const breadcrumbAuditDetail = (b: { ids: string[]; count: number }) => ({ breadcrumbs: b.ids, breadcrumbCount: b.count });
@@ -172,6 +172,19 @@ function describeIssues(issues: readonly z.core.$ZodIssue[]): string {
 
 /** A sensor named a token that can't receive its detections. */
 class SensorTokenError extends Error {}
+/** A sensor's decoy file names a cloud token a breadcrumb holds: 409 cloud_token_in_use. */
+class SensorCloudTokenError extends Error {}
+
+/**
+ * The 409 cloud_token_in_use of a sensor save whose decoy file names a
+ * cloud token a breadcrumb holds (cloudTokenBacked): one key, one place.
+ */
+export function cloudTokenCarriedMessage(kind: string, name: string, tokenId: string): string {
+  return (
+    `sensor "${kind}" file "${name}": a breadcrumb already carries the key of cloud token ${tokenId} (planted now, or at some time ` +
+    "before): a key is planted in one place only; make a new cloud token for this file"
+  );
+}
 
 /** How long POST /agents/:id/reenroll lets an enrollment replace the agent's key. */
 export const REENROLL_WINDOW_MS = 3_600_000;
@@ -1150,6 +1163,14 @@ export function registerAgentRoutes(
           const config: Record<string, unknown> = { ...s.config, token_id: tokenId };
           const decoys = s.config.files;
           if (decoys !== undefined) {
+            // One key, one place: a cloud token a breadcrumb holds is no
+            // file here (checked in this transaction; the plant checks the
+            // other way in its own: routes/breadcrumbs.ts).
+            for (const f of decoys) {
+              if ("token_id" in f && cloudTokenBacked(tx, f.token_id)) {
+                throw new SensorCloudTokenError(cloudTokenCarriedMessage(s.kind, f.name, f.token_id));
+              }
+            }
             // Stored by reference (token_id); the bytes are read when a
             // heartbeat delivers them. A file's token is not bound to the
             // agent: a binding would let the agent raise incidents on it,
@@ -1174,6 +1195,10 @@ export function registerAgentRoutes(
       });
     } catch (err) {
       if (err instanceof SensorTokenError) return reply.badRequest(err.message);
+      if (err instanceof SensorCloudTokenError) {
+        request.audit.detail = { error: "cloud_token_in_use" };
+        return reply.code(409).send({ error: "cloud_token_in_use", message: err.message });
+      }
       throw err;
     }
     return reply.send({ ok: true });

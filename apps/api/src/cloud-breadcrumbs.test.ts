@@ -22,7 +22,8 @@ import {
 } from "@f0/deception-shared";
 import type { Db } from "./db/index.js";
 import { auditLog } from "./db/schema.js";
-import { CLOUD_PLANT_MESSAGES, CLOUD_REVEAL_GONE, CLOUD_REVEAL_RELEASED } from "./routes/breadcrumbs.js";
+import { CLOUD_PLANT_MESSAGES, CLOUD_REVEAL_GONE, CLOUD_REVEAL_RELEASED, cloudTokenServedMessage } from "./routes/breadcrumbs.js";
+import { cloudTokenCarriedMessage } from "./routes/agents.js";
 import { CLOUD_REFUSAL_MESSAGES } from "./routes/cloud.js";
 import { SEALED_PREFIX } from "./sealing.js";
 import { buildServer } from "./server.js";
@@ -798,5 +799,86 @@ describe("planting a cloud breadcrumb", () => {
     expect(callers("breadcrumbPassword", "breadcrumbs/store.ts")).toEqual(["routes/breadcrumbs.ts"]);
     expect(callers("cloudKeySecretForReveal", "cloud/store.ts")).toEqual(["routes/breadcrumbs.ts"]);
     expect(callers("cloudCredentialsFile", "cloud/store.ts")).toEqual(["decoy-files.ts", "routes/breadcrumbs.ts", "routes/cloud.ts"]);
+  });
+});
+
+describe("one key, one place: a breadcrumb and a sensor's decoy file never carry the same cloud token", () => {
+  const share = (s: Stack, tokenId: string, agent: AgentFixture = s.a, name = "credentials") =>
+    inject(s, {
+      method: "PUT",
+      url: `/api/v1/agents/${agent.agentId}/sensors`,
+      headers: s.admin,
+      payload: { sensors: [{ kind: "smb", config: { share: "Finance", files: [{ name, token_id: tokenId }] } }] },
+    });
+  const noSensors = (s: Stack, agent: AgentFixture = s.a) =>
+    inject(s, { method: "PUT", url: `/api/v1/agents/${agent.agentId}/sensors`, headers: s.admin, payload: { sensors: [] } });
+
+  it("a share may not serve a token a breadcrumb holds; a released breadcrumb holds none", async () => {
+    const s = await setup();
+    const cloud = await armedToken(s, "aws");
+    const crumb = await planted(s, cloudPlant(cloud.id));
+    const b = await agentFixture(s.app, { hostname: "ws02", admin: s.admin });
+    await heartbeat(s, b);
+    for (const agent of [s.a, b]) {
+      const res = await share(s, cloud.id, agent);
+      expect(res.statusCode, res.body).toBe(409);
+      expect(res.json()).toEqual({ error: "cloud_token_in_use", message: cloudTokenCarriedMessage("smb", "credentials", cloud.id) });
+      expect(res.body).not.toContain(cloud.secret);
+    }
+    // Nothing was saved: the share serves nothing.
+    const beat = await heartbeat(s, b);
+    expect(beat.sensors.find((x) => x.kind === "smb")).toBeUndefined();
+    // Released (refused before a write, then abandoned): the token is free for a share.
+    await heartbeat(s, s.a);
+    const notOurs = "path refused (exists_not_ours): a file is at the path that this agent did not create";
+    await heartbeat(s, s.a, { sensors: [{ id: crumb.id, kind: "planted_credential", state: "failed", panics: 0, error: notOurs }] });
+    await retire(s, crumb.id);
+    expect((await inject(s, { method: "POST", url: `/api/v1/breadcrumbs/${crumb.id}/abandon`, headers: s.admin })).statusCode).toBe(200);
+    expect((await share(s, cloud.id, b)).statusCode).toBe(200);
+  });
+
+  it("a plant may not carry a token any sensor's decoy file names; once the file is gone it may", async () => {
+    const s = await setup();
+    const cloud = await armedToken(s, "aws");
+    const b = await agentFixture(s.app, { hostname: "ws02", admin: s.admin });
+    await heartbeat(s, b);
+    expect((await share(s, cloud.id, b)).statusCode).toBe(200);
+    const res = await plant(s, cloudPlant(cloud.id));
+    expect(res.statusCode).toBe(409);
+    expect(res.json()).toEqual({ error: "cloud_token_in_use", message: cloudTokenServedMessage });
+    expect(breadcrumbCount(s.db)).toBe(0);
+    // Its own agent too.
+    expect((await plant(s, cloudPlant(cloud.id), s.admin, b.agentId)).statusCode).toBe(409);
+    // The sensor's file removed (another token's file in its place): the plant goes through, and the token is the breadcrumb's.
+    expect((await noSensors(s, b)).statusCode).toBe(200);
+    const other = await armedToken(s, "aws");
+    expect((await share(s, other.id, b)).statusCode).toBe(200);
+    expect((await plant(s, cloudPlant(cloud.id))).statusCode).toBe(201);
+    expect((await share(s, cloud.id, b)).statusCode).toBe(409);
+  });
+
+  it("racing a plant and a share save on one token: at most one wins, in either order", async () => {
+    for (const first of ["plant", "share"] as const) {
+      const s = await setup();
+      const cloud = await armedToken(s, "aws");
+      const b = await agentFixture(s.app, { hostname: "ws02", admin: s.admin });
+      await heartbeat(s, b);
+      const runs = [() => plant(s, cloudPlant(cloud.id)), () => share(s, cloud.id, b)];
+      const results = await Promise.all(first === "plant" ? runs.map((r) => r()) : [...runs].reverse().map((r) => r()));
+      const codes = results.map((r) => r.statusCode).sort();
+      expect(codes.filter((c) => c === 409), first).toHaveLength(1);
+      expect(codes.filter((c) => c === 200 || c === 201), first).toHaveLength(1);
+    }
+  });
+
+  it("the words say which side holds the key", () => {
+    expect(cloudTokenServedMessage).toBe(
+      "a sensor's decoy file (on a share or in a honeypot's files) already carries this cloud token's key: a key is planted in one place only; " +
+        "remove that file from its sensor, or make a new cloud token for this breadcrumb",
+    );
+    expect(cloudTokenCarriedMessage("smb", "credentials", "abcdefabcdef")).toBe(
+      'sensor "smb" file "credentials": a breadcrumb already carries the key of cloud token abcdefabcdef (planted now, or at some time ' +
+        "before): a key is planted in one place only; make a new cloud token for this file",
+    );
   });
 });

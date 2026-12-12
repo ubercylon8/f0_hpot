@@ -53,6 +53,7 @@ import {
 } from "../breadcrumbs/store.js";
 import { cloudNames, generatePassword, generateUsername, newSeed } from "../breadcrumbs/wording.js";
 import { cloudCredentialsFile, cloudKeySecretForReveal, cloudStatus } from "../cloud/store.js";
+import { cloudTokenServed } from "../decoy-files.js";
 import type { Db } from "../db/index.js";
 import { agentDeployments, agents, agentSensors, tokens } from "../db/schema.js";
 import { newTokenId } from "../ids.js";
@@ -124,6 +125,14 @@ export const CLOUD_PLANT_MESSAGES = {
     "a breadcrumb already carries this cloud token's key (planted now, or at some time before): a key is planted in one place only; " +
     "make a new cloud token for another host",
 } as const satisfies Partial<Record<CloudRefusal, unknown>>;
+
+/**
+ * The 409 cloud_token_in_use of a cloud plant whose token a sensor's decoy
+ * file names (decoy-files.ts, cloudTokenServed): one key, one place.
+ */
+export const cloudTokenServedMessage =
+  "a sensor's decoy file (on a share or in a honeypot's files) already carries this cloud token's key: a key is planted in one place only; " +
+  "remove that file from its sensor, or make a new cloud token for this breadcrumb";
 
 /**
  * The 404 of a cloud breadcrumb's reveal once its cloud token is deleted,
@@ -256,6 +265,10 @@ export function registerBreadcrumbRoutes(
     try {
       row = db.transaction((tx) => {
         if (sensorCapMessage(tx, agent.id) !== null) return null;
+        // A sensor's decoy file naming the token (one key, one place), in the
+        // transaction of the insert: a save committed by another process
+        // meanwhile is seen (the sensor save checks the other way in its own).
+        if (cloudTokenServed(tx, cloudTokenId)) return "served" as const;
         const tokenId = newTokenId();
         tx.insert(tokens)
           .values({
@@ -302,6 +315,7 @@ export function registerBreadcrumbRoutes(
     if (row === null) {
       return refuse(reply, request, 409, "sensor_cap", `this agent already runs the ${MAX_AGENT_SENSORS} sensors it can`);
     }
+    if (row === "served") return refuse(reply, request, 409, "cloud_token_in_use", cloudTokenServedMessage);
     request.audit.target = { type: "breadcrumb", id: row.id };
     request.audit.detail = { agentId: agent.id, kind: plant.kind, path: plant.path, cloudTokenId, profile };
     return reply.code(201).send(toBreadcrumbRow(db, row));
