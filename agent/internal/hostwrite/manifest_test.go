@@ -5,6 +5,7 @@ package hostwrite
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -200,8 +201,13 @@ func FuzzParseManifest(f *testing.F) {
 		`{"version":"1","entries":{}}`,
 		`{"version":1,"entries":[{"path":1,"sha256":[],"created":true,"origin":null,"kind":{}}]}`,
 		valid + `{}`,
+		strings.Replace(valid, "notes", "a&b<c>", 1),
 	} {
 		f.Add([]byte(seed))
+	}
+	// The largest manifest the writer can make (its paths are unix ones).
+	if worst, err := encodeManifest(worstEntries(MaxEntries)); err == nil {
+		f.Add(worst)
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
 		entries, err := parseManifest(data, platform)
@@ -226,4 +232,80 @@ func FuzzParseManifest(f *testing.F) {
 			}
 		}
 	})
+}
+
+// worstEntries is n entries as long as the manifest allows when encoded:
+// a 400-code-point path of characters outside the BMP (four bytes each,
+// the most any character the rule lets through takes in JSON), each with
+// a leftover beside it, an origin of 200 quotes (two bytes each once
+// escaped) and the longest time encoding/json writes.
+func worstEntries(n int) []Entry {
+	created := time.Date(9999, 12, 31, 23, 59, 59, 999_999_999, time.FixedZone("", -(23*3600+59*60)))
+	hash := decoyhash.Of([]byte("x"))
+	out := make([]Entry, n)
+	for i := range out {
+		p := "/" + fmt.Sprintf("%03d", i%1000) + strings.Repeat("\U0001D49C", MaxPathChars-4)
+		out[i] = Entry{Path: p, SHA256: hash, Created: created, Origin: strings.Repeat(`"`, maxOrigin), Kind: KindCreated,
+			Leftover: p + ".0123abcd.tmp", LeftoverSHA256: hash}
+	}
+	return out
+}
+
+// MaxEntries of the longest entries fit, with a fifth of the cap to
+// spare, and read back.
+func TestTheManifestHoldsMaxEntriesOfTheLongestEntriesWithRoomToSpare(t *testing.T) {
+	entries := worstEntries(MaxEntries)
+	for _, e := range entries[:1] {
+		if n, err := CheckPath("unix", e.Path); err != nil || n != e.Path {
+			t.Fatalf("premise: the path is not one the rule takes: %v", err)
+		}
+	}
+	data, err := encodeManifest(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("%d entries: %d bytes, the cap %d", MaxEntries, len(data), MaxManifestBytes)
+	if len(data) > MaxManifestBytes*4/5 {
+		t.Fatalf("%d bytes for %d entries: less than a fifth of the %d-byte cap to spare", len(data), MaxEntries, MaxManifestBytes)
+	}
+	got, err := parseManifest(data, "unix")
+	if err != nil || len(got) != MaxEntries {
+		t.Fatalf("read back %d entries: %v", len(got), err)
+	}
+}
+
+// & < > are written as they are, not as six-byte \u escapes.
+func TestTheManifestIsWrittenWithoutHTMLEscaping(t *testing.T) {
+	e := worstEntries(1)[0]
+	e.Path, e.Leftover, e.Origin = "/home/a&b<c>", "", "deployment:a&b"
+	e.LeftoverSHA256 = ""
+	data, err := encodeManifest([]Entry{e})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(data, []byte("/home/a&b<c>")) || bytes.Contains(data, []byte("\\u0026")) {
+		t.Fatalf("escaped: %s", data)
+	}
+	if _, err := parseManifest(data, "unix"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A manifest that would not fit is a typed refusal, manifest_full.
+func TestAManifestThatWouldNotFitIsManifestFull(t *testing.T) {
+	n := 2 * MaxManifestBytes / len(mustEncode(t, worstEntries(1)))
+	_, err := encodeManifest(worstEntries(n))
+	var r *Refusal
+	if !errors.As(err, &r) || r.Reason != "manifest_full" {
+		t.Fatalf("%d entries: %v (%T); want manifest_full", n, err, err)
+	}
+}
+
+func mustEncode(t *testing.T, entries []Entry) []byte {
+	t.Helper()
+	data, err := encodeManifest(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
 }

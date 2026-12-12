@@ -26,9 +26,15 @@ const (
 	// file is refused; nothing is ever evicted.
 	MaxEntries = 256
 	// MaxManifestBytes is the key store's limit for the manifest
-	// (keystore.OpenSized). 256 entries of a 400-character path fit with
-	// room to spare.
-	MaxManifestBytes = 512 << 10
+	// (keystore.OpenSized), and the reader's. The longest entry the
+	// manifest can hold is about 3,850 bytes once encoded (without HTML
+	// escaping): a path of 400 code points at four bytes each (a character
+	// outside the BMP; the rule refuses every character JSON writes in six),
+	// its leftover beside it, an origin of 200 quotes (two bytes each),
+	// the hashes and the longest time. MaxEntries of them are 986,393 bytes
+	// (TestTheManifestHoldsMaxEntriesOfTheLongestEntriesWithRoomToSpare):
+	// 1.5 MiB leaves over a third to spare.
+	MaxManifestBytes = 3 << 19
 )
 
 const (
@@ -273,12 +279,16 @@ func encodeManifest(entries []Entry) ([]byte, error) {
 	if entries == nil {
 		entries = []Entry{}
 	}
-	data, err := json.Marshal(manifest{Version: 1, Entries: entries})
-	if err != nil {
+	// Without HTML escaping: & < > would take six bytes each.
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(manifest{Version: 1, Entries: entries}); err != nil {
 		return nil, err
 	}
+	data := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
 	if len(data) > MaxManifestBytes {
-		return nil, fmt.Errorf("the manifest would be %d bytes, over the %d-byte limit", len(data), MaxManifestBytes)
+		return nil, &Refusal{Reason: "manifest_full", Detail: fmt.Sprintf("the record of the files this agent wrote would be %d bytes, over its %d-byte limit; retire or delete some", len(data), MaxManifestBytes)}
 	}
 	return data, nil
 }
