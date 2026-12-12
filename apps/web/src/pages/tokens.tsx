@@ -603,10 +603,14 @@ function CloudDecoySection({ token, onChanged }: { token: TokenDetail; onChanged
     } catch (err) {
       setResult({ ok: false, text: cloudFailureWords(err) });
       // A refused shape names its fields: focus the first one named, else the first field.
-      const named = err instanceof ApiError ? fields.find((f) => err.detail.includes(`${f.name}:`)) : undefined;
-      const field = (named ?? fields[0])?.name ?? null;
-      setRefusedField(field);
-      if (field !== null) document.getElementById(fieldId(field))?.focus();
+      // Only a refused shape (invalid_key) is a field's fault: its message names each field.
+      // Another refusal (the gateway origin, a key in use, a revoked token) marks no field.
+      if (err instanceof ApiError && err.code === "invalid_key") {
+        const named = fields.find((f) => err.detail.includes(`${f.name}:`));
+        const field = (named ?? fields[0])?.name ?? null;
+        setRefusedField(field);
+        if (field !== null) document.getElementById(fieldId(field))?.focus();
+      }
     } finally {
       setBusy(null);
     }

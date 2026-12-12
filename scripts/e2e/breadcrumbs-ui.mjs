@@ -835,19 +835,35 @@ try {
       tokens.push(t.id);
       return t.id;
     };
-    const arm = (id, provider) => apiJson(`/api/v1/tokens/${id}/cloud/arm`, { method: "POST", body: JSON.stringify(madeCloudKey(provider).body) });
+    /** Arms `id`; false when the stack's gateway origin is one the API refuses a cloud decoy (no https token domain). */
+    const arm = async (id, provider) => {
+      const res = await fetchPaced(`${API}/api/v1/tokens/${id}/cloud/arm`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${KEY}` },
+        body: JSON.stringify(madeCloudKey(provider).body),
+      });
+      if (res.ok) return true;
+      const body = await res.json().catch(() => ({}));
+      if (res.status === 409 && /^gateway_origin_not_/.test(body.error ?? "")) return false;
+      throw new Error(`arm ${id}: ${res.status} ${body.error ?? ""}`);
+    };
     const unarmed = await make("aws_keys", "unarmed");
     const free = await make("aws_keys", "free");
     const used = await make("aws_keys", "used");
     const paused = await make("aws_keys", "paused");
     const azure = await make("azure_config", "azure");
-    for (const id of [free, used, paused]) await arm(id, "aws");
-    await arm(azure, "azure");
-    await apiJson(`/api/v1/tokens/${paused}/status`, { method: "PATCH", body: JSON.stringify({ status: "paused" }) });
-    await apiJson(`/api/v1/agents/${planter.agentId}/breadcrumbs`, {
-      method: "POST",
-      body: JSON.stringify({ kind: "aws_profile", path: `/home/alice/.aws/e2e-used-${RUN}`, cloudTokenId: used }),
-    });
+    const armed = await arm(free, "aws");
+    if (armed) {
+      for (const id of [used, paused]) await arm(id, "aws");
+      await arm(azure, "azure");
+      await apiJson(`/api/v1/tokens/${paused}/status`, { method: "PATCH", body: JSON.stringify({ status: "paused" }) });
+      await apiJson(`/api/v1/agents/${planter.agentId}/breadcrumbs`, {
+        method: "POST",
+        body: JSON.stringify({ kind: "aws_profile", path: `/home/alice/.aws/e2e-used-${RUN}`, cloudTokenId: used }),
+      });
+    } else {
+      console.log("  note: the stack's gateway origin is no https token domain: no token can be armed, so the picker offers none");
+    }
 
     const drawer = await openDrawer(page, PLANTER);
     const f = form(drawer);
@@ -856,32 +872,30 @@ try {
       picker.locator("option").evaluateAll((els) => els.map((e) => e.value).filter((v) => v !== ""));
     const ours = (ids) => ids.filter((id) => [unarmed, free, used, paused, azure].includes(id));
     await f.kind.selectOption("aws_profile");
-    await picker.locator(`option[value="${free}"]`).waitFor({ state: "attached" });
+    if (armed) await picker.locator(`option[value="${free}"]`).waitFor({ state: "attached" });
+    else await picker.locator("option", { hasText: /^no armed AWS decoy token is free/ }).waitFor({ state: "attached" });
     const aws = ours(await offered());
-    if (JSON.stringify(aws) !== JSON.stringify([free])) throw new Error(`an AWS credentials file offers ${aws.join(", ")}`);
+    if (JSON.stringify(aws) !== JSON.stringify(armed ? [free] : [])) throw new Error(`an AWS credentials file offers ${aws.join(", ")}`);
     if ((await drawer.getByLabel("Target honeypot", { exact: true }).count()) !== 0) throw new Error("a cloud kind still offers a honeypot");
     // Its first suggested path is the file the AWS tools read; the help says a present one is never overwritten.
     const suggested = await f.path.inputValue();
     if (!suggested.endsWith("/.aws/credentials")) throw new Error(`the first suggestion is ${suggested}`);
     await drawer.getByText(/refused, and nothing overwritten, where that file already exists/).waitFor();
-    // The profile default is refused before sending.
-    const profile = drawer.getByLabel("Profile name (optional)", { exact: true });
     // The shared rule (cloudProfileSchema), in any letter case.
+    const profile = drawer.getByLabel("Profile name (optional)", { exact: true });
     for (const name of ["default", "Default"]) {
       await profile.fill(name);
       await drawer.getByText(/A decoy profile is never named default/).waitFor();
       if (!(await inactive(f.plant))) throw new Error(`plant is enabled for the profile ${name}`);
     }
-    await profile.fill("");
-
     // A profile name left over has no field in an Azure file: it is cleared, and blocks nothing.
-    await profile.fill("Default");
     await f.kind.selectOption("azure_profile");
     if ((await drawer.getByLabel("Profile name (optional)", { exact: true }).count()) !== 0) throw new Error("an Azure file offers a profile");
     if ((await drawer.getByText(/A decoy profile is never named default/).count()) !== 0) throw new Error("a hidden profile still blocks the plant");
-    await picker.locator(`option[value="${azure}"]`).waitFor({ state: "attached" });
+    if (armed) await picker.locator(`option[value="${azure}"]`).waitFor({ state: "attached" });
     const az = ours(await offered());
-    if (JSON.stringify(az) !== JSON.stringify([azure])) throw new Error(`an Azure file offers ${az.join(", ")}`);
+    if (JSON.stringify(az) !== JSON.stringify(armed ? [azure] : [])) throw new Error(`an Azure file offers ${az.join(", ")}`);
+    if (!armed) return;
 
     // Planted from the form, the free token shows in its row, and is offered no more.
     await f.kind.selectOption("aws_profile");
@@ -894,6 +908,16 @@ try {
     await r.getByTestId("breadcrumb-cloud").getByText(free).waitFor();
     await r.getByText("pending", { exact: true }).waitFor();
     await picker.locator(`option[value="${free}"]`).waitFor({ state: "detached" });
+
+    // Its cloud token paused before the agent's next heartbeat: the API holds the file back, and the row says why, as the API words it.
+    await apiJson(`/api/v1/tokens/${free}/status`, { method: "PATCH", body: JSON.stringify({ status: "paused" }) });
+    await beat(planter);
+    const held = await openDrawer(page, PLANTER);
+    const heldRow = crumbRow(held, path);
+    await heldRow.getByText("refused", { exact: true }).waitFor();
+    await heldRow.getByText("Not sent to the agent; the API held it back:").waitFor();
+    await heldRow.getByText(/^its cloud token is paused: its key is not planted until the token is active again/).waitFor();
+    await apiJson(`/api/v1/tokens/${free}/status`, { method: "PATCH", body: JSON.stringify({ status: "active" }) });
   });
 
   await check("retiring an agent counts the breadcrumbs it would leave; the Breadcrumbs page still finds them, orphaned or abandoned, inert", async () => {

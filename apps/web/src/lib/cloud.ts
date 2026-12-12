@@ -12,16 +12,18 @@
  *   "not stated", and `absent` / `not_checked` say what happened, not why.
  * - A probe's cloud fields are text whoever sent the request chose: they are
  *   said as claimed ("the request claims …"), never as established. Only a
- *   `key_used` (the token's own secret presented, through the gateway) reads
- *   its fields as the event's, and only on a cloud token.
+ *   `key_used` (the token's ingest secret presented, through the gateway)
+ *   reads its fields as the event's, and only on a cloud token: the
+ *   provider's event, or a forgery by whoever holds that secret.
  * - `keyMatches: false` is a call made as the decoy's identity with another
- *   key id (a temporary key from sts:GetSessionToken is one), never "not our
- *   key".
+ *   key id (for example a temporary one; on AWS, from sts:GetSessionToken),
+ *   never "not our key".
  * - Nothing here holds or shows a secret: the arm form's secret fields are
  *   emptied as they are read (takeArmBody).
  */
 import {
   BREADCRUMB_CLOUD_PROVIDER,
+  CLOUD_BODY_LIMIT,
   CLOUD_TOKEN_PROVIDER,
   cloudEventDetailSchema,
   cloudOutcomeSchema,
@@ -75,11 +77,13 @@ export const CLOUD_REFUSAL_WORDS: Readonly<Record<CloudRefusal, string>> = {
   cloud_token_invalid:
     "This token cannot be planted here: choose an active cloud token of the breadcrumb's provider, an AWS key decoy for an AWS credentials file and an Azure one for an Azure file.",
   cloud_not_armed: "This cloud decoy is not armed: arm it on the Tokens page (apply its module and paste the key back), then plant it.",
-  cloud_token_in_use:
-    "A breadcrumb already carries this cloud token's key, or carried it once its file was written, and a key is planted in one place only: make a new cloud token for this breadcrumb.",
+  // Two causes (a breadcrumb carries the key, or a sensor's decoy file serves it): the API's sentence says which.
+  cloud_token_in_use: "This cloud token's key is already in use elsewhere, and a key is planted in one place only.",
   cloud_token_planted:
     "A breadcrumb that is not retired, orphaned or abandoned carries this cloud token's key: retire it (or abandon its refused retirement) first, then delete the token. Nothing was deleted.",
   token_inactive: "This token is revoked: its cloud decoy can no longer be set up, armed or downloaded.",
+  gateway_origin_not_token_domain:
+    "The module and the key need a gateway origin on one of the token domains, the only names the gateway answers a cloud event on: set F0_GATEWAY_ORIGIN on the API to https:// and one of them.",
   gateway_origin_not_https:
     "The module needs the gateway's public https origin, which the cloud posts each event to: set F0_GATEWAY_ORIGIN on the API to https://<host> (no path, query or credentials).",
 };
@@ -94,6 +98,10 @@ export const CLOUD_REFUSAL_WORDS: Readonly<Record<CloudRefusal, string>> = {
 const API_PART: Readonly<Partial<Record<CloudRefusal, (sentence: string) => string | null>>> = {
   invalid_key: (s) => s,
   cloud_token_invalid: (s) => s,
+  // Which holds the key: a breadcrumb, or a sensor's decoy file (named, on a sensor save).
+  cloud_token_in_use: (s) => s,
+  // The token domains, and the origin's host now.
+  gateway_origin_not_token_domain: (s) => s,
   cloud_token_planted: (s) => {
     const ids = /\(([a-z0-9]+(?:, [a-z0-9]+)*)\)$/.exec(s)?.[1];
     return ids !== undefined ? `tokens ${ids}` : null;
@@ -130,17 +138,26 @@ export const CLOUD_SECRET_WORDS: Readonly<Record<CloudSecretVerdict, string>> = 
 export const CLOUD_BODY_WORDS: Readonly<Record<CloudBodyState, string>> = {
   read: "the body was read",
   none: "the request had no body",
-  too_large: "the body was over 64 KiB and was not read",
+  too_large: `the body was over ${CLOUD_BODY_LIMIT / 1024} KiB and was not read`,
   not_json: "the body was not a JSON object and was not read",
-  incomplete: "the body stopped or stalled before its end and was not read",
+  incomplete: "the body did not arrive whole in time, or was not read (the gateway was busy)",
 };
 
 /** Whether the key id the event stated is the armed key's (`detail.cloud.keyMatches`, a key_used only). */
 export const CLOUD_KEY_MATCH_WORDS = {
   true: "made with the armed key id",
-  false: "made as the decoy's identity with another key id (for example a temporary one from sts:GetSessionToken)",
+  // As the API's alert says it (alerts/render.ts).
+  false: "made as the decoy's identity with another key id (for example a temporary one)",
   null: "the event did not state a key",
 } as const;
+
+/** CLOUD_KEY_MATCH_WORDS for `provider`: on AWS, the temporary key's example names sts:GetSessionToken. */
+export function cloudKeyMatchWords(provider: CloudProvider, matches: boolean | null): string {
+  if (matches === false && provider === "aws") {
+    return "made as the decoy's identity with another key id (for example a temporary one from sts:GetSessionToken)";
+  }
+  return CLOUD_KEY_MATCH_WORDS[String(matches) as "true" | "false" | "null"];
+}
 
 /**
  * A cloud breadcrumb's cloud token, by its status now: what a use of the
@@ -362,7 +379,7 @@ export function cloudIncidentWords(i: {
     } else {
       label = provider === "aws" ? "AWS key used" : "Azure sign-in by the decoy app";
     }
-    if (cloud !== null && cloud.keyMatches !== undefined) facts.push(CLOUD_KEY_MATCH_WORDS[String(cloud.keyMatches) as "true" | "false" | "null"]);
+    if (cloud !== null && cloud.keyMatches !== undefined) facts.push(cloudKeyMatchWords(provider, cloud.keyMatches));
     if (aws?.errorCode !== undefined) facts.push(`error code ${aws.errorCode}`);
     if (azure?.resultType !== undefined) facts.push(`result code ${azure.resultType}`);
     // The user agent is the key holder's own text.

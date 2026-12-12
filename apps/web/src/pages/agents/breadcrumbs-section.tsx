@@ -40,6 +40,7 @@ import {
   hostWriteRefusalWords,
   NO_HOST_WRITE_RECORD,
   PLATFORM_UNKNOWN,
+  breadcrumbRefusedByApi,
   hostPathIssue,
   writeRefusalIn,
 } from "@/lib/host-writes";
@@ -126,7 +127,11 @@ const ABANDONED_FROM = {
     "Its removal was given up before the agent confirmed it: the file may still be on the host, since its agent never confirmed the removal (remove it there by hand if it is), and its path and user name are free again.",
 } as const satisfies Record<(typeof ABANDONABLE_BREADCRUMB_STATES)[number], string>;
 
+/** A delivery the API itself refused (a paused or revoked cloud token, the path rules): nothing reached the agent. */
+const REFUSED_BY_API_NOTE = "Not sent to the agent; the API held it back:";
+
 function stateNote(crumb: Breadcrumb): string {
+  if (crumb.state === "refused" && crumb.stateError !== null && breadcrumbRefusedByApi(crumb.stateError)) return REFUSED_BY_API_NOTE;
   if (crumb.state !== "abandoned") return STATES[crumb.state].note;
   return crumb.stateError !== null ? ABANDONED_FROM.retire_refused : ABANDONED_FROM.retiring;
 }
@@ -267,7 +272,8 @@ const PLANT_REFUSALS: Readonly<Record<string, (e: ApiError, sent: BreadcrumbPlan
   // A cloud breadcrumb's cloud token: the console's words (lib/cloud.ts), with the API's reason where it adds one.
   cloud_token_invalid: (e) => ({ field: "target", message: cloudRefusalWords("cloud_token_invalid", e.detail) }),
   cloud_not_armed: () => ({ field: "target", message: cloudRefusalWords("cloud_not_armed") }),
-  cloud_token_in_use: () => ({ field: "target", message: cloudRefusalWords("cloud_token_in_use") }),
+  // Which holds the key (a breadcrumb, or a sensor's decoy file) is in the API's sentence.
+  cloud_token_in_use: (e) => ({ field: "target", message: cloudRefusalWords("cloud_token_in_use", e.detail) }),
 };
 
 function plantRefusal(err: unknown, sent: BreadcrumbPlant): Refusal {

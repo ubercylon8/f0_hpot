@@ -136,23 +136,32 @@ async function downloadAll(page, expected) {
   return got;
 }
 
+/** The console's words for a gateway origin a cloud event cannot reach (lib/cloud.ts). */
+const ORIGIN_REFUSED = /The module needs the gateway's public https origin|need a gateway origin on one of the token domains/;
+
 /**
- * The cloud section of the drawer: the state line; the module, which this
- * stack (an http gateway origin) refuses in words; the arm form, which
- * empties its secret field when it is sent and keeps the secret nowhere
- * after (not in a field, the page, the address, storage or any API answer
- * but the credentials file's); focus on the state line; then the
- * credentials file, which carries the key.
+ * The cloud section of the drawer: the state line; the module, downloaded
+ * when the stack's gateway origin is an https token domain, else refused in
+ * words; the arm form, which empties its secret field when it is sent and
+ * keeps the secret nowhere after (not in a field, the page, the address,
+ * storage or any API answer but the credentials file's). On an origin the
+ * API refuses (the demo stack's http://localhost:18080), the arm is refused
+ * in the same words and nothing more can run: the check says so. Else the
+ * key is armed, focus moves to the state line, and the credentials file
+ * carries the key.
  */
 async function cloudCheck(page, provider) {
   const section = page.getByTestId("cloud-decoy");
   const state = section.getByTestId("cloud-state");
+  const result = section.getByTestId("cloud-result");
   await state.getByText("Not armed: apply the module and paste the key back. Until then nothing can use this decoy.").waitFor();
   if ((await section.getByRole("button", { name: "Download credentials file" }).count()) !== 0) {
     throw new Error("the credentials file is offered before arming");
   }
   await section.getByRole("button", { name: "Download Terraform module" }).click();
-  await section.getByRole("alert").filter({ hasText: "The module needs the gateway's public https origin" }).waitFor();
+  const moduleSaid = result.getByText(/^Downloaded main\.tf\.$/).or(result.getByRole("alert").filter({ hasText: ORIGIN_REFUSED }));
+  await moduleSaid.first().waitFor();
+  const originRefused = ORIGIN_REFUSED.test((await result.textContent()) ?? "");
 
   const key = madeCloudKey(provider);
   const answers = [];
@@ -162,26 +171,43 @@ async function cloudCheck(page, provider) {
       answers.push(await res.text().catch(() => ""));
     }
   };
-  page.on("response", onAnswer);
-  try {
-    for (const [label, value] of key.fields) await section.getByLabel(label, { exact: true }).fill(value);
-    const secretField = section.getByLabel(key.fields.at(-1)[0], { exact: true });
-    if ((await secretField.getAttribute("type")) !== "password") throw new Error("the secret field is not a password input");
-    await section.getByRole("button", { name: "Arm", exact: true }).click();
-    await state.getByText(`Armed with key ${key.keyId} since`).waitFor();
-    await section.getByTestId("cloud-result").getByText("Armed: the key is stored, and the state line names its key id.").waitFor();
-    if ((await secretField.inputValue()) !== "") throw new Error("the secret field still holds the secret");
-    const focused = await page.evaluate(() => document.activeElement?.getAttribute("data-testid"));
-    if (focused !== "cloud-state") throw new Error(`focus is on ${focused}, not the state line`);
-    const kept = await page.evaluate(() => {
+  /** Whether the secret is anywhere the page keeps: its markup, a field, the title, the address or storage. */
+  const kept = () =>
+    page.evaluate((secret) => {
       const all = [document.documentElement.outerHTML, document.title, location.href];
       for (const el of document.querySelectorAll("input, textarea")) all.push(el.value);
       for (const store of [localStorage, sessionStorage]) {
         for (let n = 0; n < store.length; n++) all.push(store.key(n) ?? "", store.getItem(store.key(n) ?? "") ?? "");
       }
-      return all.join("\n");
-    });
-    if (kept.includes(key.pasted)) throw new Error("the secret is still in the page, a field, the address or storage");
+      return all.join("\n").includes(secret);
+    }, key.pasted);
+  page.on("response", onAnswer);
+  try {
+    for (const [label, value] of key.fields) await section.getByLabel(label, { exact: true }).fill(value);
+    const secretField = section.getByLabel(key.fields.at(-1)[0], { exact: true });
+    if ((await secretField.getAttribute("type")) !== "password") throw new Error("the secret field is not a password input");
+    if ((await secretField.getAttribute("autocomplete")) !== "off") throw new Error("the secret field may be saved by the browser");
+    await section.getByRole("button", { name: "Arm", exact: true }).click();
+    if (originRefused) {
+      // The arm is refused in the module's words, marks no field, and keeps the secret nowhere.
+      await result.getByRole("alert").filter({ hasText: ORIGIN_REFUSED }).waitFor();
+      if ((await secretField.inputValue()) !== "") throw new Error("the secret field still holds the secret");
+      if ((await secretField.getAttribute("aria-invalid")) === "true") throw new Error("an origin refusal marks the secret field invalid");
+      if (await kept()) throw new Error("the secret is still in the page, a field, the address or storage");
+      await state.getByText(/^Not armed/).waitFor();
+      if ((await section.getByRole("button", { name: "Download credentials file" }).count()) !== 0) {
+        throw new Error("the credentials file is offered after a refused arm");
+      }
+      if (answers.some((a) => a.includes(key.pasted))) throw new Error("an API answer carried the secret");
+      console.log(`  note: ${provider}: the stack's gateway origin is no https token domain, so the armed path (credentials file) was not run`);
+      return;
+    }
+    await state.getByText(`Armed with key ${key.keyId} since`).waitFor();
+    await result.getByText("Armed: the key is stored, and the state line names its key id.").waitFor();
+    if ((await secretField.inputValue()) !== "") throw new Error("the secret field still holds the secret");
+    const focused = await page.evaluate(() => document.activeElement?.getAttribute("data-testid"));
+    if (focused !== "cloud-state") throw new Error(`focus is on ${focused}, not the state line`);
+    if (await kept()) throw new Error("the secret is still in the page, a field, the address or storage");
 
     const dl = page.waitForEvent("download", { timeout: 10_000 });
     await section.getByRole("button", { name: "Download credentials file" }).click();
@@ -189,7 +215,7 @@ async function cloudCheck(page, provider) {
     if (!nameMatches(key.file, file.suggestedFilename())) throw new Error(`credentials saved as ${file.suggestedFilename()}`);
     const body = await readFile(await file.path(), "utf8");
     if (!body.includes(key.keyId) || !body.includes(key.pasted)) throw new Error("the credentials file does not carry the armed key");
-    await section.getByTestId("cloud-result").getByText(/^Downloaded /).waitFor();
+    await result.getByText(/^Downloaded /).waitFor();
     if (answers.some((a) => a.includes(key.pasted))) throw new Error("an API answer other than the credentials file carried the secret");
   } finally {
     page.off("response", onAnswer);

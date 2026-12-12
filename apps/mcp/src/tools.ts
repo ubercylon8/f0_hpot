@@ -93,7 +93,8 @@ export function createServer(opts: { apiBase: string; apiToken: string }): McpSe
       "A cloud decoy (aws_keys, azure_config) is listed with its state and key id; arming it, its Terraform module and its " +
       "credentials file are the console's alone. " +
       "On a cloud token's incident, a probe's detail.cloud fields are what the sender claims, never established; " +
-      "only event: key_used with secret: matched on a cloud token (aws_keys, azure_config) is the provider's own event." },
+      "only event: key_used with secret: matched on a cloud token (aws_keys, azure_config) was presented with the token's ingest secret: " +
+      "the provider's event, or a forgery by whoever holds that secret." },
   );
   registerTools(s, makeApi(opts.apiBase, opts.apiToken));
   return s;

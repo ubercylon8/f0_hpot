@@ -267,7 +267,7 @@ describe("cloud decoys", () => {
     for (const word of ["e2e-key-secret", "e2e-ingest", "aws_iam_user", "keySecret", "ingestSecret", "module"]) expect(out.text).not.toContain(word);
   });
 
-  it("the server instructions say a probe's cloud fields are claimed, and only a matched key_used on a cloud token is the provider's own event", async () => {
+  it("the server instructions say a probe's cloud fields are claimed, and a matched key_used was presented with the ingest secret, not proved the provider's", async () => {
     const server = createServer({ apiBase, apiToken: "test-key" });
     const client = new Client({ name: "test", version: "0" });
     const [a, b] = InMemoryTransport.createLinkedPair();
@@ -275,7 +275,11 @@ describe("cloud decoys", () => {
     try {
       const text = client.getInstructions() ?? "";
       expect(text).toContain("a probe's detail.cloud fields are what the sender claims");
-      expect(text).toContain("only event: key_used with secret: matched on a cloud token (aws_keys, azure_config) is the provider's own event");
+      expect(text).toContain(
+        "only event: key_used with secret: matched on a cloud token (aws_keys, azure_config) was presented with the token's ingest secret: " +
+          "the provider's event, or a forgery by whoever holds that secret",
+      );
+      expect(text).not.toContain("provider's own event");
     } finally {
       await client.close();
       await server.close();

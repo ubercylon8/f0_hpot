@@ -3,6 +3,7 @@
 
 import { describe, expect, it } from "vitest";
 import {
+  CLOUD_BODY_LIMIT,
   breadcrumbTokenStatusSchema,
   cloudBodyStateSchema,
   cloudDecoyStateSchema,
@@ -21,6 +22,7 @@ import {
   CLOUD_TOKEN_STATUS_WORDS,
   CLOUD_USE_SEEN,
   cloudControls,
+  cloudKeyMatchWords,
   cloudFailureWords,
   cloudHeldLine,
   cloudRefusalWords,
@@ -87,10 +89,8 @@ describe("the word lists", () => {
 
   it("the words of a held token say what the API's do: carried now or once its file was written; retire, or abandon a refused retirement", () => {
     // routes/cloud.ts CLOUD_REFUSAL_MESSAGES and routes/breadcrumbs.ts CLOUD_PLANT_MESSAGES at HEAD.
-    for (const code of ["key_in_use", "cloud_token_in_use"] as const) {
-      expect(CLOUD_REFUSAL_WORDS[code], code).toContain("or carried it once its file was written");
-      expect(CLOUD_REFUSAL_WORDS[code], code).toContain("make a new cloud token");
-    }
+    expect(CLOUD_REFUSAL_WORDS.key_in_use).toContain("or carried it once its file was written");
+    expect(CLOUD_REFUSAL_WORDS.key_in_use).toContain("make a new cloud token");
     expect(CLOUD_REFUSAL_WORDS.cloud_token_planted).toContain("not retired, orphaned or abandoned");
     expect(CLOUD_REFUSAL_WORDS.cloud_token_planted).toContain("retire it (or abandon its refused retirement) first");
     expect(cloudHeldLine("brc_abc123")).toBe(
@@ -99,6 +99,39 @@ describe("the word lists", () => {
     for (const words of [...Object.values(CLOUD_REFUSAL_WORDS), cloudHeldLine("brc_abc123")]) {
       expect(words).not.toMatch(/retired or not|\bever\b|for ever/);
     }
+  });
+
+  it("cloud_token_in_use states no one cause: the API's sentence says which holds the key", () => {
+    // Two causes since 79142b0's round: a breadcrumb carries the key, or a sensor's decoy file serves it.
+    expect(CLOUD_REFUSAL_WORDS.cloud_token_in_use).not.toMatch(/breadcrumb|decoy file|sensor/i);
+    const byCrumb = "a breadcrumb already carries this cloud token's key (planted now, or at some time before): a key is planted in one place only; make a new cloud token for another host";
+    const byFile =
+      "a sensor's decoy file (on a share or in a honeypot's files) already carries this cloud token's key: a key is planted in one place only; remove that file from its sensor, or make a new cloud token for this breadcrumb";
+    for (const said of [byCrumb, byFile]) {
+      expect(cloudRefusalWords("cloud_token_in_use", said)).toBe(`${CLOUD_REFUSAL_WORDS.cloud_token_in_use.replace(/\.$/, "")} (${said}).`);
+    }
+    // A sensor save's own sentence names the sensor and the file.
+    const save = 'sensor "smb" file "plan.docx": a breadcrumb already carries the key of cloud token abcdefabcdef (planted now, or at some time before): a key is planted in one place only; make a new cloud token for this file';
+    expect(cloudRefusalWords("cloud_token_in_use", save)).toContain(save);
+  });
+
+  it("a gateway origin that is no token domain has words, with the API's sentence naming the domains", () => {
+    const said =
+      "the gateway answers a cloud event only on a token domain (F0_TOKEN_DOMAINS: tokens.example.com), and the origin the cloud would post to is https://gw.example.net: set F0_GATEWAY_ORIGIN on the API to https:// and one of them";
+    expect(CLOUD_REFUSAL_WORDS.gateway_origin_not_token_domain).toMatch(/token domain/);
+    expect(cloudRefusalWords("gateway_origin_not_token_domain", said)).toContain("F0_TOKEN_DOMAINS: tokens.example.com");
+  });
+
+  it("the body words take the cap from shared and name no cause the gateway does not know", () => {
+    expect(CLOUD_BODY_WORDS.too_large).toBe(`the body was over ${CLOUD_BODY_LIMIT / 1024} KiB and was not read`);
+    expect(CLOUD_BODY_WORDS.incomplete).toBe("the body did not arrive whole in time, or was not read (the gateway was busy)");
+  });
+
+  it("another key id is said as the API says it, with the STS example for AWS only", () => {
+    expect(cloudKeyMatchWords("azure", false)).toBe("made as the decoy's identity with another key id (for example a temporary one)");
+    expect(cloudKeyMatchWords("aws", false)).toBe("made as the decoy's identity with another key id (for example a temporary one from sts:GetSessionToken)");
+    expect(cloudKeyMatchWords("azure", true)).toBe(CLOUD_KEY_MATCH_WORDS.true);
+    expect(cloudKeyMatchWords("aws", null)).toBe(CLOUD_KEY_MATCH_WORDS.null);
   });
 
   it("where a use of the key is seen is said as it is, and a paused token records nothing then or later", () => {
@@ -120,9 +153,7 @@ describe("the word lists", () => {
     expect(CLOUD_SECRET_WORDS.absent).toBe("no secret was presented");
     expect(CLOUD_SECRET_WORDS.not_checked).toBe("not checked: only the gateway's own events are checked");
     expect(CLOUD_KEY_MATCH_WORDS.null).toBe("the event did not state a key");
-    expect(CLOUD_KEY_MATCH_WORDS.false).toBe(
-      "made as the decoy's identity with another key id (for example a temporary one from sts:GetSessionToken)",
-    );
+    expect(CLOUD_KEY_MATCH_WORDS.false).toBe("made as the decoy's identity with another key id (for example a temporary one)");
     expect(CLOUD_KEY_MATCH_WORDS.false).not.toMatch(/not (our|the decoy's|this) key|another key\b(?! id)/i);
   });
 

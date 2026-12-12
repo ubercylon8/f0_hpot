@@ -6,7 +6,7 @@
 
 import { describe, expect, it } from "vitest";
 import type { Incident } from "../api.js";
-import { CLOUD_KEY_MATCH_WORDS, CLOUD_SECRET_WORDS } from "./cloud.js";
+import { CLOUD_BODY_WORDS, CLOUD_KEY_MATCH_WORDS, CLOUD_SECRET_WORDS } from "./cloud.js";
 import { incidentSummary } from "./incident.js";
 
 const at = "2026-12-12T10:00:00.000Z";
@@ -58,7 +58,7 @@ describe("key_used", () => {
     expect(s.detail).toContain(CLOUD_KEY_MATCH_WORDS.true);
     expect(s.detail).toContain("error code AccessDenied");
     expect(s.detail).toContain("forwarded by 192.0.2.1");
-    // The provider's own event, proved by the secret: stated, not "claimed".
+    // Presented with the token's ingest secret: stated as the event says it, not "claimed".
     expect(s.detail).not.toMatch(/claim/);
   });
 
@@ -85,7 +85,7 @@ describe("key_used", () => {
     };
     const s = incidentSummary(incident("aws_keys", event));
     expect(s.label).toBe("AWS key used");
-    expect(s.detail).toContain("the body was over 64 KiB and was not read");
+    expect(s.detail).toContain(CLOUD_BODY_WORDS.too_large);
     expect(s.detail).toContain("the event did not state a key");
     expect(s.sourceIp).toBe("source not stated");
   });
@@ -111,6 +111,11 @@ describe("key_used", () => {
     expect(s.label).toBe("Azure sign-in by the decoy app to Microsoft Graph");
     expect(s.detail).toContain("result code 0");
     expect(s.sourceIp).toBe("198.51.100.7");
+    // Another key id on Azure: the API's words, no STS example.
+    const other = { ...event, detail: { ...event.detail, cloud: { ...(event.detail?.["cloud"] as object), keyMatches: false } } };
+    const o = incidentSummary(incident("azure_config", other, "198.51.100.7"));
+    expect(o.detail).toContain("made as the decoy's identity with another key id (for example a temporary one)");
+    expect(o.detail).not.toContain("sts:");
   });
 
   it("is said only for a cloud token: an agent or a console key that stores key_used elsewhere does not read as a used key", () => {
