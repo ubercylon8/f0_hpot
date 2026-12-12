@@ -360,7 +360,7 @@ export function buildServer(
 
   app.after(() => {
     registerAuthRoutes(app, db, authCtx, now);
-    registerTokenRoutes(app, db, pipeline, geo, sealer, agentMonitor, now);
+    registerTokenRoutes(app, db, pipeline, geo, sealer, agentMonitor, breadcrumbKey, now);
     registerAlertRoutes(app, db, pipeline, sealer, now);
     registerPipelineRoutes(app, db, { worker, gatewayMonitor, now });
     registerAgentRoutes(app, db, agentMonitor, sealer, now);

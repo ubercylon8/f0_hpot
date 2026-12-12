@@ -87,6 +87,41 @@ export function reportedByLine(alert: AlertPayload): string | null {
 }
 
 /**
+ * An incident alert's breadcrumb as channels show it: the planting host's
+ * name as a `hostLabel`. Undefined when the alert names none.
+ */
+export function alertBreadcrumb(alert: AlertPayload): NonNullable<AlertPayload["breadcrumb"]> | undefined {
+  const b = alert.breadcrumb;
+  return b ? { ...b, plantedOn: { agentId: b.plantedOn.agentId, hostname: hostLabel(b.plantedOn.hostname) } } : undefined;
+}
+
+/**
+ * "Credential from breadcrumb <kind> <id> planted on <host> (<agent id>)",
+ * then what matched: "; the password matched" (with "(NTLM response)" when
+ * that was the proof) or "; likely: the user name matched on its target"
+ * (and, when another breadcrumb held the name there too, that the newest
+ * live one is named); then, when they apply, that it was used on another
+ * honeypot than its target and the breadcrumb's state when it is not
+ * planted. `null` when the alert names no breadcrumb. One line; the host
+ * name is a `hostLabel`. Never a password: the payload holds none.
+ */
+export function breadcrumbLine(alert: AlertPayload): string | null {
+  const b = alertBreadcrumb(alert);
+  if (!b) return null;
+  const what =
+    b.match === "password"
+      ? `; the password matched${b.proof === "ntlm" ? " (NTLM response)" : ""}`
+      : `; likely: the user name matched on its target${
+          b.ambiguous ? " (more than one breadcrumb had it there: the live one, else the newest, is named)" : ""
+        }`;
+  const where = b.onTarget ? "" : "; used on another honeypot than its target";
+  const state = b.state === "planted" ? "" : `; breadcrumb ${b.state}`;
+  return oneLine(
+    `Credential from breadcrumb ${b.kind} ${b.id} planted on ${b.plantedOn.hostname} (${b.plantedOn.agentId})${what}${where}${state}`,
+  );
+}
+
+/**
  * The one-line wording of a digest or system alert, shared by every sender.
  * `null` for an incident: each sender keeps its own incident wording.
  *

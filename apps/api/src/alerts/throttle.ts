@@ -38,6 +38,11 @@ export interface Hit {
   incidentId: string;
   /** Epoch milliseconds. */
   now: number;
+  /**
+   * Alert whatever the rows hold (counted as an alert on both): the first
+   * hit naming a breadcrumb on this token (alerts/pipeline.ts).
+   */
+  force?: boolean;
 }
 
 export interface DigestSpec {
@@ -95,12 +100,12 @@ export class ThrottleStore {
   decide(tx: DbOrTx, hit: Hit): { alert: boolean } {
     const source = sourceKey(hit.sourceIp);
     const sourceRow = this.load(tx, hit.tokenId, source);
-    if (sourceRow && !this.allows(sourceRow, this.opts.maxPerMinute, hit.severity)) {
+    if (sourceRow && !hit.force && !this.allows(sourceRow, this.opts.maxPerMinute, hit.severity)) {
       this.suppress(tx, sourceRow, hit, null);
       return { alert: false };
     }
     const tokenRow = this.load(tx, hit.tokenId, TOKEN_ROW);
-    if (tokenRow && !this.allows(tokenRow, this.opts.maxPerTokenPerMinute, hit.severity)) {
+    if (tokenRow && !hit.force && !this.allows(tokenRow, this.opts.maxPerTokenPerMinute, hit.severity)) {
       // Above the ceiling: no per-source row, so the table stays bounded.
       this.suppress(tx, tokenRow, hit, source);
       return { alert: false };

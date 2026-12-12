@@ -461,6 +461,15 @@ export function migrate(db: Db): void {
   addColumnIfMissing(client, "breadcrumbs", "content", "content TEXT");
   addColumnIfMissing(client, "breadcrumbs", "template_version", "template_version INTEGER");
   addColumnIfMissing(client, "breadcrumbs", "removal_id", "removal_id TEXT");
+  // The breadcrumb an agent-reported credential came from, copied at ingest
+  // (JSON; null: none), and its id, indexed for the throttle's question
+  // "was this breadcrumb already alerted on this token?". No foreign key:
+  // the link outlives the breadcrumb.
+  addColumnIfMissing(client, "incidents", "breadcrumb", "breadcrumb TEXT");
+  addColumnIfMissing(client, "incidents", "breadcrumb_id", "breadcrumb_id TEXT");
+  client.exec(
+    "CREATE INDEX IF NOT EXISTS incidents_breadcrumb_idx ON incidents (breadcrumb_id) WHERE breadcrumb_id IS NOT NULL",
+  );
 }
 
 /**

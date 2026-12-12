@@ -8,7 +8,9 @@ import {
   incidentSeveritySchema,
   eventIdSchema,
   reportedEventSchema,
+  incidentBreadcrumbSchema,
   TOKEN_ID_MAX_LENGTH,
+  type IncidentBreadcrumb,
   type IncidentSeverity,
 } from "@f0/deception-shared";
 import { getTokenType } from "@f0/deception-tokens-core";
@@ -34,6 +36,8 @@ import { extractSourceIp, type GeoLookup } from "../geoip.js";
 import type { Sealer } from "../sealing.js";
 import { revealLimiter } from "../reveal-limit.js";
 import { CloneRefusedError, guardedGet, type CloneRefusal } from "../net-guard.js";
+import { attribute, attributionDeps } from "../breadcrumbs/attribute.js";
+import type { BreadcrumbKey } from "../breadcrumbs/keys.js";
 import {
   redactStored,
   revealSecrets,
@@ -67,6 +71,7 @@ export function registerTokenRoutes(
   geo: GeoLookup,
   sealer: Sealer,
   monitor: AgentMonitor,
+  breadcrumbKey: BreadcrumbKey,
   now: () => number = Date.now,
 ): void {
   app.post("/api/v1/tokens", { config: { permission: "tokens:write", audit: "token.create" } }, async (request, reply) => {
@@ -456,6 +461,7 @@ export function registerTokenRoutes(
         geo: incidents.geo,
         notes: incidents.notes,
         agentId: incidents.agentId,
+        breadcrumb: incidents.breadcrumb,
       })
       .from(incidents)
       .innerJoin(tokens, eq(incidents.tokenId, tokens.id))
@@ -465,7 +471,9 @@ export function registerTokenRoutes(
     if (conditions.length > 0) {
       stmt = stmt.where(and(...conditions));
     }
-    return stmt.all().map((row) => ({ ...row, event: redactStored(row.event) }));
+    return stmt
+      .all()
+      .map((row) => ({ ...row, event: redactStored(row.event), breadcrumb: storedBreadcrumb(row.breadcrumb) }));
   });
 
   app.get("/api/v1/incidents/:id", { config: { permission: "read" } }, async (request, reply) => {
@@ -485,6 +493,7 @@ export function registerTokenRoutes(
         notes: incidents.notes,
         throttled: incidents.throttled,
         agentId: incidents.agentId,
+        breadcrumb: incidents.breadcrumb,
         agentHostname: agents.hostname,
         agentFound: agents.id,
       })
@@ -519,7 +528,13 @@ export function registerTokenRoutes(
       .orderBy(asc(alerts.createdAt), asc(alertDeliveries.createdAt), asc(alertDeliveries.id))
       .all()
       .map((d) => ({ ...d, channelLabel: d.channelLabel ?? d.channelKind }));
-    return { ...incident, event: redactStored(incident.event), agent, alerts: deliveries };
+    return {
+      ...incident,
+      event: redactStored(incident.event),
+      breadcrumb: storedBreadcrumb(incident.breadcrumb),
+      agent,
+      alerts: deliveries,
+    };
   });
 
   // The one way a captured credential leaves the API (vault.ts). Limited
@@ -691,7 +706,11 @@ export function registerTokenRoutes(
       .orderBy(desc(incidents.seenAt))
       .limit(200)
       .all();
-    return rows.map((row) => ({ ...row, event: redactStored(row.event) }));
+    return rows.map(({ breadcrumbId: _id, ...row }) => ({
+      ...row,
+      event: redactStored(row.event),
+      breadcrumb: storedBreadcrumb(row.breadcrumb),
+    }));
   });
 
   // Which refused agent reports get an audit row (RefusalAudit): one a
@@ -837,6 +856,34 @@ export function registerTokenRoutes(
       const reported: Record<string, unknown> = { ...eventRecord };
       delete reported["captured"];
       const { event: storedEvent, secrets } = splitCaptured(reported);
+      // Which breadcrumb the captured credential came from (Plan call 9:
+      // agent reports only; a console key could otherwise test passwords).
+      // From the secrets in memory, before the transaction and outside it:
+      // reads only, bounded per incident (breadcrumbs/attribute.ts), and
+      // after the duplicate check, so a repeated event does no work. A
+      // password proof makes the incident critical, and the throttle sees
+      // it so; a user-name link leaves the agent's severity. A failure is
+      // logged without a value and the incident is recorded unattributed.
+      const storedDetail = storedEvent["detail"];
+      const link: IncidentBreadcrumb | null =
+        agentId === null
+          ? null
+          : attribute(
+              db,
+              sealer,
+              breadcrumbKey,
+              {
+                tokenId: token.id,
+                detail:
+                  typeof storedDetail === "object" && storedDetail !== null && !Array.isArray(storedDetail)
+                    ? (storedDetail as Record<string, unknown>)
+                    : {},
+                secrets,
+              },
+              attributionDeps,
+              { warn: (m) => request.log.warn(m) },
+            );
+      if (link?.match === "password") severity = "critical";
       // One transaction: the incident, its secrets, the throttle decision
       // and its alert commit together or not at all.
       try {
@@ -853,6 +900,7 @@ export function registerTokenRoutes(
             // Names the host whose agent reported it: an event an agent
             // made up must not pass for a gateway hit with those told.
             ...(agentId !== null ? { agent: { id: agentId, hostname: principal?.label ?? agentId } } : {}),
+            ...(link !== null ? { breadcrumb: link } : {}),
           });
           tx.insert(incidents)
             .values({
@@ -867,6 +915,8 @@ export function registerTokenRoutes(
               geo: geoInfo,
               throttled,
               agentId,
+              breadcrumb: link,
+              breadcrumbId: link?.id ?? null,
             })
             .run();
           storeSecrets(tx, sealer, incidentId, secrets, receivedAt.toISOString());
@@ -901,6 +951,17 @@ export function registerTokenRoutes(
       return reply.code(201).send({ id: incidentId });
     },
   );
+}
+
+/**
+ * An incident's stored breadcrumb link as the read shapes give it: checked
+ * against the shared schema (keys it does not name are dropped), null when
+ * there is none or the stored value is not one.
+ */
+function storedBreadcrumb(value: unknown): IncidentBreadcrumb | null {
+  if (value === null || value === undefined) return null;
+  const parsed = incidentBreadcrumbSchema.safeParse(value);
+  return parsed.success ? parsed.data : null;
 }
 
 function isTokenAssigned(db: Db, agentId: string, tokenId: string): boolean {

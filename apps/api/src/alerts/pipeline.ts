@@ -2,8 +2,8 @@
  * Copyright 2026 The f0_hpot Authors
  * SPDX-License-Identifier: Apache-2.0
  */
-import type { IncidentSeverity, TriggerEvent } from "@f0/deception-shared";
-import { eq } from "drizzle-orm";
+import type { IncidentBreadcrumb, IncidentSeverity, TriggerEvent } from "@f0/deception-shared";
+import { and, eq, gte } from "drizzle-orm";
 import type { Db } from "../db/index.js";
 import { alertChannels, incidents, tokens } from "../db/schema.js";
 import { openChannelConfig, SECRET_UNAVAILABLE } from "../sealed-columns.js";
@@ -28,7 +28,15 @@ export interface IncidentAlert {
   event: Record<string, unknown>;
   /** The agent that reported the incident, when it came through the agent path. */
   agent?: { id: string; hostname: string };
+  /** The breadcrumb its captured credential came from (breadcrumbs/attribute.ts). */
+  breadcrumb?: IncidentBreadcrumb;
 }
+
+/**
+ * How long a breadcrumb, once alerted on a token, is left to the throttle
+ * there: an hour, the throttle's longest window (WINDOW_STEPS_S).
+ */
+export const BREADCRUMB_ALERT_WINDOW_MS = 3_600_000;
 
 /**
  * Turns incidents into alerts in the outbox (spec §4.3–4.4). Ingest calls
@@ -71,6 +79,7 @@ export class AlertPipeline {
       severity: inc.severity,
       incidentId: inc.incidentId,
       now,
+      force: inc.breadcrumb !== undefined && this.breadcrumbIsNew(tx, inc.tokenId, inc.breadcrumb.id, now),
     });
     const channelIds = channelsFor(
       tx,
@@ -95,6 +104,7 @@ export class AlertPipeline {
             receivedAt: inc.receivedAt,
             event: inc.event as TriggerEvent,
             ...(inc.agent ? { agent: inc.agent } : {}),
+            ...(inc.breadcrumb ? { breadcrumb: inc.breadcrumb } : {}),
           },
         },
         channelIds,
@@ -103,6 +113,35 @@ export class AlertPipeline {
       );
     }
     return { throttled: !alert };
+  }
+
+  /**
+   * Whether no incident naming breadcrumb `breadcrumbId` has alerted on
+   * `tokenId` within BREADCRUMB_ALERT_WINDOW_MS: then this one alerts
+   * whatever the throttle holds (ThrottleStore.decide, `force`), so a burst
+   * already throttled on the token or its source does not hide the first
+   * use of a breadcrumb's credential. One indexed lookup. The alerts this
+   * adds are bounded by the breadcrumbs an operator planted, not by what a
+   * client sends: at most one per breadcrumb, per token, per hour (a
+   * password match is also `critical`, which the throttle lets through
+   * once per window anyway).
+   */
+  private breadcrumbIsNew(tx: DbOrTx, tokenId: string, breadcrumbId: string, now: number): boolean {
+    const since = new Date(now - BREADCRUMB_ALERT_WINDOW_MS).toISOString();
+    const earlier = tx
+      .select({ id: incidents.id })
+      .from(incidents)
+      .where(
+        and(
+          eq(incidents.breadcrumbId, breadcrumbId),
+          eq(incidents.tokenId, tokenId),
+          eq(incidents.throttled, false),
+          gte(incidents.receivedAt, since),
+        ),
+      )
+      .limit(1)
+      .get();
+    return earlier === undefined;
   }
 
   /** Closes the throttle windows due at `now` and enqueues their digests. */

@@ -1,5 +1,7 @@
 import { z } from "zod";
 import { TOKEN_ID_MAX_LENGTH, tokenStatusSchema, tokenTypeSchema } from "./token.js";
+import { breadcrumbKindSchema } from "./breadcrumb.js";
+import { breadcrumbStateSchema } from "./breadcrumb-api.js";
 
 export const triggerEventSchema = z.object({
   kind: z.enum(["http", "dns", "smtp"]),
@@ -120,6 +122,53 @@ export type IncidentSeverity = z.infer<typeof incidentSeveritySchema>;
  */
 export const SEVERITY_RANK: Record<IncidentSeverity, number> = { low: 0, medium: 1, high: 2, critical: 3 };
 
+/**
+ * The breadcrumb an agent-reported credential came from, as the API found it
+ * at ingest (apps/api/src/breadcrumbs/attribute.ts) and stored with the
+ * incident: a copy, so it stays as it was when the breadcrumb is later
+ * retired, orphaned or abandoned. Never the password, its hash or the
+ * capture.
+ *
+ * - `match`: what matched. `password`: the captured password is the
+ *   breadcrumb's, and the incident is `critical`. `username`: only the user
+ *   name the client sent, on the breadcrumb's own target; the severity is
+ *   the agent's.
+ * - `proof`: how. `password`: a clear-text password (SSH) equal to the
+ *   breadcrumb's; `ntlm`: an NTLM response (SMB, RDP) that the breadcrumb's
+ *   password computes; `username`: none, the name alone.
+ * - `confidence`: `confirmed` for a password proof, `likely` for a name.
+ * - `ambiguous`: a user-name link where more than one breadcrumb held the
+ *   name on this target (an older one retired or abandoned, and a newer
+ *   one): the one named is the live one, else the newest. Always false for
+ *   a password proof, which identifies exactly one breadcrumb.
+ * - `state`: the breadcrumb's state when the credential was used. A
+ *   retired, orphaned or abandoned breadcrumb is still named: its
+ *   credential was copied before.
+ * - `onTarget`: whether the honeypot the credential was used on is the one
+ *   the breadcrumb names.
+ */
+export const incidentBreadcrumbSchema = z
+  .object({
+    id: z.string(),
+    kind: breadcrumbKindSchema,
+    /** The agent the breadcrumb was planted by, and its host name then. */
+    plantedOn: z.object({ agentId: z.string(), hostname: z.string() }),
+    match: z.enum(["password", "username"]),
+    proof: z.enum(["password", "ntlm", "username"]),
+    confidence: z.enum(["confirmed", "likely"]),
+    ambiguous: z.boolean(),
+    state: breadcrumbStateSchema,
+    onTarget: z.boolean(),
+  })
+  .refine(
+    (b) =>
+      b.match === "password"
+        ? b.proof !== "username" && b.confidence === "confirmed" && !b.ambiguous
+        : b.proof === "username" && b.confidence === "likely" && b.onTarget,
+    "match, proof and confidence disagree",
+  );
+export type IncidentBreadcrumb = z.infer<typeof incidentBreadcrumbSchema>;
+
 export const incidentSchema = z.object({
   id: z.string(),
   tokenId: z.string(),
@@ -135,6 +184,8 @@ export const incidentSchema = z.object({
    * null when there is none or it was revoked (agentId stays).
    */
   agent: z.object({ id: z.string(), hostname: z.string().nullable() }).nullable().optional(),
+  /** The breadcrumb the credential came from; null when none; absent from an older API. */
+  breadcrumb: incidentBreadcrumbSchema.nullable().optional(),
 });
 export type Incident = z.infer<typeof incidentSchema>;
 

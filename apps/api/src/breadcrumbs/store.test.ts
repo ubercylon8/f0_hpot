@@ -807,9 +807,11 @@ describe("the password, its HMAC and its key id are reachable only through the s
         .filter(([rel, text]) => rel !== "breadcrumbs/store.ts" && new RegExp(`\\b${fn}\\b`).test(text))
         .map(([rel]) => rel)
         .sort();
-    // Task 10's NTLM check at ingest joins the first list when it lands.
     expect(callers("breadcrumbPassword")).toEqual(["routes/breadcrumbs.ts"]);
     expect(callers("breadcrumbFilesForAgent")).toEqual(["breadcrumbs/deliver.ts"]);
+    // The NTLM check at ingest opens candidates inside the store and gets a
+    // record back; its one caller is attribution.
+    expect(callers("findBreadcrumbByNtlmResponse")).toEqual(["breadcrumbs/attribute.ts"]);
   });
 
   it.each([

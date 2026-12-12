@@ -1,5 +1,5 @@
 import dgram from "node:dgram";
-import { oneLine, reportedByLine, reportingAgent, rendering, summaryLine } from "./render.js";
+import { alertBreadcrumb, breadcrumbLine, oneLine, reportedByLine, reportingAgent, rendering, summaryLine } from "./render.js";
 import type { IncidentSeverity } from "@f0/deception-shared";
 import { SendError, type AlertPayload, type AlertSender } from "./types.js";
 
@@ -35,13 +35,20 @@ export const syslogSender: AlertSender = {
       const agent = reporter
         ? ` agent_id="${sdValue(reporter.id)}" agent_hostname="${sdValue(reporter.hostname)}"`
         : "";
-      const sd = `[f0_deception@61836 token_id="${alert.tokenId}" token_type="${alert.tokenType}" source_ip="${sdValue(alert.event.sourceIp ?? "-")}"${agent}]`;
+      const crumb = alertBreadcrumb(alert);
+      const planted = crumb
+        ? ` breadcrumb_id="${sdValue(crumb.id)}" breadcrumb_match="${sdValue(crumb.match)}"` +
+          ` breadcrumb_agent_id="${sdValue(crumb.plantedOn.agentId)}" breadcrumb_hostname="${sdValue(crumb.plantedOn.hostname)}"`
+        : "";
+      const sd = `[f0_deception@61836 token_id="${alert.tokenId}" token_type="${alert.tokenType}" source_ip="${sdValue(alert.event.sourceIp ?? "-")}"${agent}${planted}]`;
       const reportedBy = reportedByLine(alert);
+      const breadcrumb = breadcrumbLine(alert);
       return (
         `<${pri}>1 ${new Date().toISOString()} ${appName} - ${msgId} ${sd} ` +
         (summaryLine(alert) ??
           `Canarytoken ${alert.tokenType} (${alert.tokenId}) triggered from ${oneLine(alert.event.sourceIp)}` +
-            (reportedBy ? `; ${reportedBy}` : ""))
+            (reportedBy ? `; ${reportedBy}` : "") +
+            (breadcrumb ? `; ${breadcrumb}` : ""))
       );
     });
 

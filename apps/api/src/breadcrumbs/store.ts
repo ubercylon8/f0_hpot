@@ -1095,9 +1095,22 @@ export function breadcrumbsByTargetUser(db: DbOrTx, targetTokenId: string, usern
 /**
  * What the NTLM check is given for a slot no candidate fills, or whose
  * sealed password does not open: a verification is still run on it, and its
- * answer is never taken. Any value of a candidate's length does.
+ * answer is never taken. Any value of a candidate's length does. For a slot
+ * no row fills it is also opened, sealed as a row's password is (under a
+ * row id no breadcrumb has), so that an empty slot costs what a full one
+ * does: per sealer, made once.
  */
 const PADDING_CANDIDATE = "p".repeat(24);
+const PADDING_ROW = "brc_padding";
+const sealedPadding = new WeakMap<Sealer, string>();
+function openPadding(sealer: Sealer): void {
+  let sealed = sealedPadding.get(sealer);
+  if (sealed === undefined) {
+    sealed = sealer.seal(PADDING_CANDIDATE, aadFor("breadcrumbs", "password", PADDING_ROW));
+    sealedPadding.set(sealer, sealed);
+  }
+  sealer.open(sealed, aadFor("breadcrumbs", "password", PADDING_ROW));
+}
 
 /**
  * The breadcrumb whose password computes `capture`'s NTLM response, or
@@ -1109,13 +1122,14 @@ const PADDING_CANDIDATE = "p".repeat(24);
  * and goes no further: the answer is a BreadcrumbRecord, without it.
  *
  * Constant in shape: when the user name could be a breadcrumb's
- * (BREADCRUMB_USERNAME, folded), `verify` runs exactly
- * MAX_PASSWORD_CANDIDATES times, on PADDING_CANDIDATE for the slots no
- * candidate fills and for a password that does not open, and runs on after
- * a match; so the time it takes does not say how many breadcrumbs hold the
- * name. A name no breadcrumb can hold runs nothing. A password that does
- * not open is named to `warn` by row id (no value) and skipped; another
- * error throws.
+ * (BREADCRUMB_USERNAME, folded), MAX_PASSWORD_CANDIDATES slots are opened
+ * and verified, a slot no candidate fills on PADDING_CANDIDATE (opened
+ * too), a password that does not open on it as well, and the loop runs on
+ * after a match; so the time it takes says little of whether, or how many,
+ * breadcrumbs hold the name (measured: about 0.30 ms against 0.29 ms; what
+ * is left is reading up to 16 index entries). A name no breadcrumb can hold
+ * runs nothing. A password that does not open is named to `warn` by row id
+ * (no value) and skipped; another error throws.
  */
 export function findBreadcrumbByNtlmResponse<C extends { user: string }>(
   db: DbOrTx,
@@ -1128,8 +1142,10 @@ export function findBreadcrumbByNtlmResponse<C extends { user: string }>(
 ): BreadcrumbRecord | null {
   const folded = foldUsername(capture.user);
   if (!BREADCRUMB_USERNAME.test(folded)) return null;
+  // Two columns: what a row costs to read does not grow with the record;
+  // the matching one is read whole after the loop.
   const rows = db
-    .select({ ...RECORD_COLUMNS, sealed: breadcrumbs.password })
+    .select({ id: breadcrumbs.id, sealed: breadcrumbs.password })
     .from(breadcrumbs)
     .where(
       and(eq(breadcrumbs.usernameFolded, folded), eq(breadcrumbs.hmacKeyId, key.id), isNull(breadcrumbs.passwordUnusable)),
@@ -1137,11 +1153,13 @@ export function findBreadcrumbByNtlmResponse<C extends { user: string }>(
     .orderBy(sql`${breadcrumbs.targetTokenId} = ${targetTokenId} DESC`, desc(breadcrumbs.createdAt), desc(breadcrumbs.id))
     .limit(MAX_PASSWORD_CANDIDATES)
     .all();
-  let found: BreadcrumbRecord | null = null;
+  let found: string | null = null;
   for (let slot = 0; slot < MAX_PASSWORD_CANDIDATES; slot++) {
     const row = rows[slot];
     let candidate: string | null = null;
-    if (row !== undefined) {
+    if (row === undefined) {
+      openPadding(sealer);
+    } else {
       try {
         candidate = sealer.open(row.sealed, aadFor("breadcrumbs", "password", row.id));
       } catch (err) {
@@ -1150,10 +1168,7 @@ export function findBreadcrumbByNtlmResponse<C extends { user: string }>(
       }
     }
     const verified = verify(capture, candidate ?? PADDING_CANDIDATE);
-    if (verified && candidate !== null && row !== undefined && found === null) {
-      const { sealed: _sealed, ...record } = row;
-      found = record;
-    }
+    if (verified && candidate !== null && row !== undefined && found === null) found = row.id;
   }
-  return found;
+  return found === null ? null : getBreadcrumb(db, found);
 }

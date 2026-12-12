@@ -1,6 +1,6 @@
 import { sqliteTable, text, integer, index, primaryKey, uniqueIndex, unique, check } from "drizzle-orm/sqlite-core";
 import { sql } from "drizzle-orm";
-import type { AlertChannelFilter, IncidentSeverity } from "@f0/deception-shared";
+import type { AlertChannelFilter, IncidentBreadcrumb, IncidentSeverity } from "@f0/deception-shared";
 
 export const tokens = sqliteTable(
   "tokens",
@@ -46,9 +46,20 @@ export const incidents = sqliteTable(
     // The agent that reported it; null for every other sender. No foreign
     // key: revoking the agent keeps its incidents as they are.
     agentId: text("agent_id"),
+    // The breadcrumb an agent-reported credential came from (Task 10,
+    // breadcrumbs/attribute.ts): JSON of an IncidentBreadcrumb, a copy
+    // taken at ingest, parsed where it is read. Null: none. No foreign key:
+    // the link outlives the breadcrumb's retirement or orphaning.
+    breadcrumb: text("breadcrumb", { mode: "json" }).$type<IncidentBreadcrumb>(),
+    // Its id alone, indexed: the throttle asks whether this breadcrumb was
+    // already alerted on this token (alerts/pipeline.ts).
+    breadcrumbId: text("breadcrumb_id"),
   },
   (t) => [
     index("incidents_token_idx").on(t.tokenId),
+    index("incidents_breadcrumb_idx")
+      .on(t.breadcrumbId)
+      .where(sql`${t.breadcrumbId} IS NOT NULL`),
     index("incidents_seen_idx").on(t.seenAt),
     index("incidents_source_ip_idx").on(t.sourceIp),
     uniqueIndex("incidents_event_idx")

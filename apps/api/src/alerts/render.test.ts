@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderText, emailSender } from "./email.js";
 import { syslogSender } from "./syslog.js";
 import { elasticsearchSender, lokiSender } from "./siem.js";
-import { reportedByLine, summaryLine } from "./render.js";
+import { breadcrumbLine, reportedByLine, summaryLine } from "./render.js";
 import { webhookSender } from "./webhook.js";
 import { blocksQueue } from "./backoff.js";
 import { RenderError, type AlertPayload } from "./types.js";
@@ -236,6 +236,64 @@ describe("digest and system output", () => {
     const s = await es(system);
     expect(s).toMatchObject({ kind: "system", alert_id: "alr_1", system: system.system });
     expect(s).not.toHaveProperty("digest");
+  });
+});
+
+describe("an incident whose credential came from a breadcrumb says where it was planted", () => {
+  const link = {
+    id: "brc_0a1b",
+    kind: "ssh_config",
+    plantedOn: { agentId: "agt_0a1b", hostname: "ws01" },
+    match: "password",
+    proof: "password",
+    confidence: "confirmed",
+    ambiguous: false,
+    state: "planted",
+    onTarget: true,
+  } as const;
+  const crumb: AlertPayload = { ...incident, severity: "critical", agent: { id: "agt_0c2d", hostname: "srv02" }, breadcrumb: link };
+  const hostile: AlertPayload = {
+    ...crumb,
+    breadcrumb: { ...link, plantedOn: { agentId: "agt_0a1b", hostname: 'ws01\r\nSubject: forged" x=1]\u2028\u202e' } },
+  };
+  const LINE = "Credential from breadcrumb ssh_config brc_0a1b planted on ws01 (agt_0a1b); the password matched";
+  const hook = (a: AlertPayload) => fetched((x) => webhookSender.send({ url: "http://hook" }, x), a);
+
+  it("breadcrumbLine says which breadcrumb, where and by which proof; null without one", () => {
+    expect(breadcrumbLine(crumb)).toBe(LINE);
+    expect(breadcrumbLine(incident)).toBeNull();
+    expect(breadcrumbLine({ ...crumb, breadcrumb: null })).toBeNull();
+    expect(breadcrumbLine({ ...crumb, breadcrumb: { ...link, proof: "ntlm", onTarget: false, state: "retired" } })).toBe(
+      `${LINE} (NTLM response); used on another honeypot than its target; breadcrumb retired`,
+    );
+    expect(
+      breadcrumbLine({ ...crumb, breadcrumb: { ...link, match: "username", proof: "username", confidence: "likely", ambiguous: true } }),
+    ).toBe(
+      "Credential from breadcrumb ssh_config brc_0a1b planted on ws01 (agt_0a1b); likely: the user name matched on its target " +
+        "(more than one breadcrumb had it there: the live one, else the newest, is named)",
+    );
+  });
+  it("email and syslog put it after the reporting agent; one line whatever the host name holds", async () => {
+    const text = (await emailSent(crumb)).text.split("\n");
+    expect(text[text.indexOf("Reported by agent srv02 (agt_0c2d)") + 1]).toBe(LINE);
+    const m = await syslogMessage(crumb);
+    expect(m.endsWith(`; Reported by agent srv02 (agt_0c2d); ${LINE}`)).toBe(true);
+    expect(m).toContain('breadcrumb_id="brc_0a1b" breadcrumb_match="password" breadcrumb_agent_id="agt_0a1b" breadcrumb_hostname="ws01"');
+    for (const out of [(await emailSent(hostile)).text, await syslogMessage(hostile), breadcrumbLine(hostile) ?? ""]) {
+      expect(out).not.toMatch(/[\r\u2028\u202e]/);
+      expect(out.split("\n").filter((l) => l.startsWith("Subject"))).toEqual([]);
+    }
+    expect(breadcrumbLine(hostile)).toContain("planted on ws01\\u{000D}\\u{000A}Subject");
+  });
+  it("Loki, Elasticsearch and the webhook carry it, the host as a label", async () => {
+    const line = ((await loki(crumb)) as { streams: { values: string[][] }[] }).streams[0]!.values[0]![1];
+    expect(line).toContain(" breadcrumb=brc_0a1b breadcrumb_match=password; " + LINE);
+    expect(await es(crumb)).toMatchObject({ breadcrumb: link, message: LINE });
+    expect(await hook(crumb)).toMatchObject({ breadcrumb: link });
+    const labelled = (await hook(hostile)) as { breadcrumb: { plantedOn: { hostname: string } } };
+    expect(labelled.breadcrumb.plantedOn.hostname).not.toMatch(/[\r\n\u2028\u202e]/);
+    expect(await es(incident)).not.toHaveProperty("breadcrumb");
+    expect(await hook(incident)).not.toHaveProperty("breadcrumb");
   });
 });
 
