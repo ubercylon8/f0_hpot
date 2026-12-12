@@ -144,16 +144,21 @@ func guardSSH(sctx glssh.Context, fn func()) {
 const sshProtocolPrefix = "SSH-2.0-"
 
 // defaultSSHBanner is the identification line sent when none is
-// configured, or when the configured one cannot be sent.
-const defaultSSHBanner = "SSH-2.0-OpenSSH_9.6"
+// configured, or when the configured one cannot be sent: the line Ubuntu
+// 24.04's OpenSSH package sends, as the shell's persona is that server
+// (its ssh -V names the same package). The package suffix is written
+// from memory, not checked against the archive.
+const defaultSSHBanner = "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5"
 
 // maxSSHBanner is the longest configured banner taken. RFC 4253 allows an
 // identification line of 255 bytes with its line ending.
 const maxSSHBanner = 200
 
 // sshBanner answers the banner to send: the configured one, or the default
-// when the configured one holds a control byte (below 0x20, or 0x7f), is
-// over maxSSHBanner bytes, or has nothing in it after the protocol prefix.
+// when the configured one holds a control byte (below 0x20, or 0x7f) or a
+// byte of 0x80 or more (RFC 4253 asks for printable US-ASCII, and the
+// console refuses the rest), is over maxSSHBanner bytes, or has nothing
+// in it after the protocol prefix.
 // Such a line is not one a client accepts as an identification line, so the
 // sensor would listen, report "running" and complete no handshake. The
 // reason is logged here, once for each start of the sensor.
@@ -168,6 +173,9 @@ func sshBanner(configured string) string {
 		for i := 0; i < len(configured); i++ {
 			if b := configured[i]; b < 0x20 || b == 0x7f {
 				reason = fmt.Sprintf("holds the control byte 0x%02x", b)
+				break
+			} else if b >= 0x80 {
+				reason = fmt.Sprintf("holds the byte 0x%02x, not US-ASCII", b)
 				break
 			}
 		}
@@ -290,16 +298,21 @@ func serveSSH(ctx context.Context, ln net.Listener, cfg sshConfig, report Report
 // recordSSHPassword reports one password attempt. The trigger carries the
 // password: the console seals it and shows it only to those allowed to
 // reveal it. The agent's own log, a plain file on this host, gets its
-// length only.
+// length only. A password over shellMaxPassword bytes is cut there, as the
+// shell cuts one, its length in password_len: a report over the spool's
+// 64 KiB would be dropped whole.
 func recordSSHPassword(user, password string, remote net.Addr, clientVersion, tokenID string, report Reporter) {
 	user = reportName(user)
 	detail := map[string]interface{}{
 		"event":          "credential_attempt",
 		"user":           user,
-		"password":       password,
+		"password":       truncateUTF8(password, shellMaxPassword),
 		"source_ip":      addrIP(remote),
 		"auth":           "password",
 		"client_version": reportName(clientVersion),
+	}
+	if len(password) > shellMaxPassword {
+		detail["password_len"] = len(password)
 	}
 	log.Printf("[ssh] cred attempt user=%q pass_len=%d from %s", user, len(password), remote)
 	report(Trigger{
