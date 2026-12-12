@@ -30,6 +30,7 @@ import {
   decoyBudget,
   decoyFilesError,
   deliverSensorConfig,
+  type DecoyMemo,
   type OwedDecoyFile,
   plantableFile,
   stampModified,
@@ -203,6 +204,11 @@ export function registerAgentRoutes(
   // reason), so each change is logged once rather than at every beat. An
   // agent whose files all go out has no entry.
   const lastUndelivered = new Map<string, string>();
+  // The agents whose last heartbeat listed no decoy_have: of a release
+  // before decoy files by hash, they are sent token files without bytes,
+  // and the listing shows those files undelivered (agent_too_old). Kept in
+  // memory: after a restart an agent shows it again from its next beat.
+  const withoutDecoyHave = new Set<string>();
 
   // Which refused enrollments get an audit row (RefusalAudit): one a minute
   // per address and hostname, five a minute per address, the rest counted
@@ -445,6 +451,8 @@ export function registerAgentRoutes(
     const budget = decoyBudget();
     // The decoy files the agent holds go without their bytes.
     const have = body.data.decoy_have === undefined ? undefined : new Set(body.data.decoy_have);
+    if (have === undefined) withoutDecoyHave.add(agent.id);
+    else withoutDecoyHave.delete(agent.id);
     const left: string[] = [];
     const owed: OwedDecoyFile[] = [];
     const sensors = db
@@ -573,6 +581,9 @@ export function registerAgentRoutes(
       .from(agents)
       .all();
     const nowIso = new Date(now()).toISOString();
+    // Each token's facts once for the whole listing, however many agents
+    // serve its file; each agent's budget is its own.
+    const memo: DecoyMemo = new Map();
     return rows.map((a) => ({
       ...a,
       // Derived, not the stored column: see agent-status.ts.
@@ -582,7 +593,8 @@ export function registerAgentRoutes(
       sensors: (() => {
         // The same order and budget as a heartbeat, so `undelivered` is
         // what the agent's next heartbeat leaves out.
-        const budget = decoyBudget();
+        const budget = decoyBudget(memo);
+        const tooOld = withoutDecoyHave.has(a.id);
         return db
           .select()
           .from(agentSensors)
@@ -592,7 +604,7 @@ export function registerAgentRoutes(
           .map((s) => ({
             ...s,
             state: runState(s.state),
-            undelivered: isConfigObject(s.config) ? undeliveredFiles(db, s.config, budget) : [],
+            undelivered: isConfigObject(s.config) ? undeliveredFiles(db, s.config, budget, tooOld) : [],
           }));
       })(),
     }));
@@ -630,6 +642,7 @@ export function registerAgentRoutes(
       monitor.forgetAgent(tx, id);
     });
     lastUndelivered.delete(id);
+    withoutDecoyHave.delete(id);
     return reply.send({ ok: true });
   });
 

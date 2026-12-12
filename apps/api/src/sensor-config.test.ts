@@ -335,6 +335,21 @@ describe("what is stored", () => {
     expect(kept[0]?.modified).toBe("2020-01-02T03:04:05Z");
   });
 
+  it("takes the time of day from 32 bits of the hash: any second of the day, not only the first 65,536", () => {
+    const now = new Date("2026-06-15T12:00:00.000Z");
+    const late: number[] = [];
+    for (let i = 0; i < 64; i++) {
+      const name = `f${i}.txt`;
+      const sum = createHash("sha256").update(`tok\0${name}`).digest();
+      const days = 1 + (sum.readUInt32BE(0) % 180);
+      const seconds = sum.readUInt32BE(4) % 86_400;
+      const want = new Date(now.getTime() - days * DAY - seconds * 1000).toISOString().replace(/\.000Z$/, "Z");
+      expect(stampModified([{ name, text: "x" }], "tok", now)[0]?.modified).toBe(want);
+      if (seconds > 65_535) late.push(seconds);
+    }
+    expect(late.length).toBeGreaterThan(0);
+  });
+
   it("records counts, not content, in the audit row", async () => {
     const { db, save, mkToken } = await setup();
     const doc = await mkToken("word_doc");
@@ -390,7 +405,7 @@ describe("what is stored", () => {
 
 describe("delivery to the agent", () => {
   it("delivers a token's file in the heartbeat", async () => {
-    const { save, beat, beatRaw, mkToken, fileData } = await setup();
+    const { save, beatWith, beatRaw, mkToken, fileData } = await setup();
     const doc = await mkToken("word_doc");
     const res = await save([
       {
@@ -399,7 +414,7 @@ describe("delivery to the agent", () => {
       },
     ]);
     expect(res.statusCode).toBe(200);
-    const config = (await beat()).sensors[0]!.config;
+    const config = (await beatWith({ decoy_have: [] })).json<{ sensors: StoredSensor[] }>().sensors[0]!.config;
     expect(config["share"]).toBe("Finance");
     expect(config.files).toEqual([
       {
@@ -421,10 +436,10 @@ describe("delivery to the agent", () => {
   });
 
   it("delivers the credentials file of an aws_keys token, not the readme", async () => {
-    const { save, beat, mkToken } = await setup();
+    const { save, beatWith, mkToken } = await setup();
     const aws = await mkToken("aws_keys");
     expect((await save([{ kind: "ssh", config: { files: [{ name: "credentials", token_id: aws }] } }])).statusCode).toBe(200);
-    const [file] = (await beat()).sensors[0]?.config.files ?? [];
+    const [file] = (await beatWith({ decoy_have: [] })).json<{ sensors: StoredSensor[] }>().sensors[0]?.config.files ?? [];
     expect(Buffer.from(String(file?.["data"]), "base64").toString()).toMatch(/^\[default\]\naws_access_key_id = /);
   });
 
@@ -473,11 +488,11 @@ describe("delivery to the agent", () => {
 
 describe("files left out", () => {
   it("delivers an image uploaded as unpadded base64 padded, with the same bytes", async () => {
-    const { save, beat, image } = await setup();
+    const { save, beatWith, image } = await setup();
     const bytes = randomBytes(1000); // 1000 = 3 x 333 + 1: two padding characters
     const id = await image(bytes.length, undefined, bytes, (b) => b.toString("base64").replace(/=+$/, ""));
     expect((await save([{ kind: "smb", config: { files: [{ name: "p.png", token_id: id }] } }])).statusCode).toBe(200);
-    const data = String((await beat()).sensors[0]?.config.files?.[0]?.["data"]);
+    const data = String((await beatWith({ decoy_have: [] })).json<{ sensors: StoredSensor[] }>().sensors[0]?.config.files?.[0]?.["data"]);
     expect(data).toBe(bytes.toString("base64"));
     expect(data.endsWith("==")).toBe(true);
     expect(Buffer.from(data, "base64").equals(bytes)).toBe(true);
@@ -518,7 +533,7 @@ describe("files left out", () => {
   });
 
   it("leaves out the same files on every beat, in the order the sensors were saved", async () => {
-    const { save, beat, stored, image } = await setup();
+    const { save, beatWith, stored, image } = await setup();
     const per = DECOY_FILE_LIMITS.maxArtifactBytes;
     // 17 sensors of one file each: once every image is at the limit, the last saved is over the budget.
     const ids = await Promise.all(Array.from({ length: 17 }, () => image(1024)));
@@ -527,7 +542,10 @@ describe("files left out", () => {
     for (const id of ids) await image(per, id);
 
     const leftOut = async () =>
-      (await beat()).sensors.filter((s) => (s.config.files ?? []).length === 0).map((s) => s.config["port"]);
+      (await beatWith({ decoy_have: [] }))
+        .json<{ sensors: StoredSensor[] }>()
+        .sensors.filter((s) => (s.config.files ?? []).length === 0)
+        .map((s) => s.config["port"]);
     const first = await leftOut();
     expect(first).toEqual([2216]);
     for (let i = 0; i < 3; i++) expect(await leftOut()).toEqual(first);
@@ -575,17 +593,22 @@ describe("decoy files the agent holds", () => {
     expect(heldAgain).not.toHaveProperty("data");
   });
 
-  it("sends the data to an agent that sends no decoy_have, on every beat", async () => {
-    const { save, beat, beatWith, image, fileData } = await setup();
+  it("sends an agent that sends no decoy_have its token files without data, listed undelivered as agent_too_old", async () => {
+    const { save, beat, beatWith, stored, image, fileData, warnings } = await setup();
     const id = await image(3000);
-    expect((await save([{ kind: "ssh", config: { files: [{ name: "p.png", token_id: id }] } }])).statusCode).toBe(200);
+    const files = [{ name: "p.png", token_id: id }, { name: "n.txt", text: "hi" }];
+    expect((await save([{ kind: "ssh", config: { files } }])).statusCode).toBe(200);
     const sha256 = sha256Of(fileData(id, 0));
-    expect(filesOf(await beatWith({ decoy_have: [sha256] }))[0]).not.toHaveProperty("data");
     for (let i = 0; i < 3; i++) {
-      const [f] = (await beat()).sensors[0]?.config.files ?? [];
-      expect(f?.["data"]).toBe(fileData(id, 0));
-      expect(f?.["sha256"]).toBe(sha256);
+      const [f, text] = (await beat()).sensors[0]?.config.files ?? [];
+      expect(f).toEqual({ name: "p.png", modified: expect.any(String), artifact_of: id, sha256 });
+      expect(text).toEqual({ name: "n.txt", modified: expect.any(String), text: "hi" });
     }
+    expect((await stored())[0]?.undelivered).toEqual([{ name: "p.png", reason: "agent_too_old" }]);
+    expect(warnings.filter((w) => w.includes('file "p.png": agent_too_old'))).toHaveLength(1);
+    // The same agent upgraded: it lists what it holds, and is sent the rest.
+    expect(filesOf(await beatWith({ decoy_have: [] }))[0]?.["data"]).toBe(fileData(id, 0));
+    expect((await stored())[0]?.undelivered).toEqual([]);
   });
 
   it("ignores hashes it does not deliver, and leaves the budget and undelivered as they were", async () => {
@@ -789,29 +812,24 @@ describe("the heartbeat answer's bound", () => {
     for (const size of agent.sizes) expect(size).toBeLessThanOrEqual(BOUND);
   });
 
-  it("gives an agent that sends no decoy_have every file's bytes on every beat, and its deployments one a beat", async () => {
-    const { save, beatWith, image, deploy, fileData } = await setup();
+  it("sends an agent that sends no decoy_have no file's bytes, so they hold back none of its deployments", async () => {
+    const { save, beatWith, image, deploy, stored } = await setup();
     const files = await Promise.all(Array.from({ length: 16 }, () => image(DECOY_FILE_LIMITS.maxArtifactBytes)));
     expect(
       (await save([{ kind: "smb", config: { files: files.map((token_id, i) => ({ name: `p${i}.png`, token_id })) } }])).statusCode,
     ).toBe(200);
     const ids: string[] = [];
     for (let i = 0; i < 3; i++) ids.push((await deploy(await image(MiB))).json<{ id: string }>().id);
-    const got: string[] = [];
-    let results: { id: string; ok: boolean }[] = [];
-    for (let i = 0; i < 4; i++) {
-      // An older agent: no decoy_have, and it reads an answer of any size.
-      const res = await beatWith({ deployment_results: results });
-      expect(res.statusCode).toBe(200);
-      const answer = res.json<Answer>();
-      const sent = answer.sensors[0]?.config.files ?? [];
-      expect(sent.map((f) => f["data"])).toEqual(files.map((id) => fileData(id, 0)));
-      // The files take 5.33 MiB of the bound: one deployment a beat.
-      expect(answer.deployments.length).toBe(i < 3 ? 1 : 0);
-      got.push(...answer.deployments.map((d) => d.id));
-      results = answer.deployments.map((d) => ({ id: d.id, ok: true }));
-    }
-    expect(got).toEqual(ids);
+    // An older agent: no decoy_have.
+    const res = await beatWith({});
+    expect(res.statusCode).toBe(200);
+    const answer = res.json<Answer>();
+    const sent = answer.sensors[0]?.config.files ?? [];
+    expect(sent).toHaveLength(16);
+    for (const f of sent) expect(f).not.toHaveProperty("data");
+    expect(answer.deployments.map((d) => d.id)).toEqual(ids);
+    expect(Buffer.byteLength(res.body)).toBeLessThanOrEqual(BOUND);
+    expect((await stored())[0]?.undelivered).toEqual(files.map((_, i) => ({ name: `p${i}.png`, reason: "agent_too_old" })));
   });
 
   it("keeps the worst answer under the 8 MiB the agent reads: the largest deployment, a large configuration and one owed file", async () => {

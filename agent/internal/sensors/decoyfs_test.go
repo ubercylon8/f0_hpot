@@ -440,3 +440,31 @@ func TestParseDecoyFilesChecksTheSHA256(t *testing.T) {
 		t.Errorf("the log quotes a file's content: %q", logs.String())
 	}
 }
+
+// The API stamps a time on each file it delivers (stampModified in
+// apps/api/src/decoy-files.ts): the agent shows that time, to the second,
+// so both sides give a file the same time. This one is the API's stamp for
+// f0.txt of sensor token "tok" saved at 2026-06-15T12:00:00Z, the time of
+// day past the 65,535 seconds a 16-bit offset reached; the agent's own
+// default, for a file with none, also reaches any second of the day.
+func TestDecoyModifiedTimeIsTheAPIsAndAnySecondOfTheDay(t *testing.T) {
+	captureLog(t)
+	const stamped = "2026-01-28T16:31:09Z"
+	got := ParseDecoyFiles(map[string]interface{}{"files": []interface{}{
+		map[string]interface{}{"name": "f0.txt", "text": "x", "modified": stamped},
+	}}).Files()
+	if len(got) != 1 || got[0].Modified.Format(time.RFC3339) != stamped {
+		t.Fatalf("delivered %s, shown %v", stamped, got)
+	}
+	epoch := currentDecoyEpoch()
+	late := 0
+	for i := 0; i < 64; i++ {
+		back := epoch.Sub(defaultDecoyModified(fmt.Sprintf("f%d.txt", i)))
+		if s := int(back/time.Second) % 86400; s > 65535 {
+			late++
+		}
+	}
+	if late == 0 {
+		t.Error("no default time of day past 65,535 seconds in 64 files")
+	}
+}
