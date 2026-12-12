@@ -25,5 +25,6 @@ ed590e94a5c6c6796dcf9502294f9f6a01e26c21:apps/api/src/alerts/render.test.ts:gene
 # Not values at all: the public alphabet token ids are drawn from, and the
 # names of configuration variables listed in tests.
 bc947435e67bafb1defba946eae3717afa221962:packages/shared/src/token.ts:generic-api-key:37
+6ce9301d0b376c3815bf179b6295c1687942f40a:agent/internal/sensors/decoyfs.go:generic-api-key:29
 9688f9faa4885fbd22b25d88eefba061f5d22b4f:apps/api/src/retention.test.ts:generic-api-key:42
 3ed85620609e82c7c3c0884ec4d71d2cc6fb488d:deploy/install-lib.test.mjs:generic-api-key:136
