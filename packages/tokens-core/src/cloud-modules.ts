@@ -129,6 +129,15 @@ function refList(indent: string, refs: readonly string[]): string {
   return `[\n${refs.map((r) => `${indent}  ${r},`).join("\n")}\n${indent}]`;
 }
 
+/**
+ * The most events a second an AWS module's API destination posts to the
+ * gateway (its `invocation_rate_limit_per_second`; EventBridge's default is
+ * 300). Above it EventBridge queues the events and retries them; it does
+ * not drop them. It bounds what one stolen key can make the gateway and
+ * the API take in.
+ */
+export const AWS_INVOCATION_RATE_LIMIT = 5;
+
 /** Where IAM calls, and STS calls to its global endpoint, are logged. */
 const GLOBAL_EVENTS_REGION = "us-east-1";
 
@@ -158,6 +167,7 @@ ${attrs("  ", [
   ["name", hcl(i.names.identity)],
   ["invocation_endpoint", hcl(`${i.gatewayOrigin}/${i.tokenId}/aws`)],
   ["http_method", '"POST"'],
+  ["invocation_rate_limit_per_second", String(AWS_INVOCATION_RATE_LIMIT)],
   ["connection_arn", `aws_cloudwatch_event_connection.${label}.arn`],
 ])}
 }
@@ -279,6 +289,10 @@ ${regions}
 #   does not say whether such a record is delivered to EventBridge.
 # - Read-only management events can be many. The rules see them all and
 #   forward only this user's.
+# - At most ${AWS_INVOCATION_RATE_LIMIT} events a second are posted to the address below (the
+#   API destination's invocation_rate_limit_per_second), so a burst of calls
+#   with the key cannot flood it. EventBridge keeps the rest and retries
+#   them (by default for up to 24 hours): they arrive late, not never.
 #
 # What it holds:
 # - The Terraform state file holds both secrets: the access key's secret, and

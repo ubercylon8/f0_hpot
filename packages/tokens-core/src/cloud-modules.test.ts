@@ -363,6 +363,9 @@ describe("the AWS module", () => {
 
       const destination = block(m, `resource "aws_cloudwatch_event_api_destination" "${label}"`);
       expect(destination, label).toMatch(/http_method\s+= "POST"/);
+      // At most 5 events a second reach the gateway; EventBridge holds and retries the rest.
+      expect(destination, label).toMatch(/^ {2}invocation_rate_limit_per_second\s+= 5$/m);
+      expect(m).toContain("# - At most 5 events a second are posted to the address below");
       expect(destination, label).toMatch(new RegExp(`connection_arn\\s+= aws_cloudwatch_event_connection\\.${label}\\.arn`));
 
       const target = block(m, `resource "aws_cloudwatch_event_target" "${label}"`);
@@ -577,10 +580,11 @@ describe("both modules", () => {
       const connection = block(a, `resource "aws_cloudwatch_event_connection" "${label}"`);
       expect(connection).toMatch(new RegExp(`^ {6}value = "${ingestProof}"$`, "m"));
       const destination = block(a, `resource "aws_cloudwatch_event_api_destination" "${label}"`);
-      expect(destination).toContain(`invocation_endpoint = "${gatewayOrigin}/${cloudId}/aws"`);
+      // Aligned with the block's longest name (terraform fmt), so any run of spaces before the `=`.
+      expect(/^ {2}invocation_endpoint +(= ".*")$/m.exec(destination)?.[1]).toBe(`= "${gatewayOrigin}/${cloudId}/aws"`);
       // The address is one HCL string literal, read back whole: written unquoted, it would not lex as one.
       const lexed = lexHcl(destination);
-      expect(lexed.skeleton).toMatch(/^ {2}invocation_endpoint = ""$/m);
+      expect(lexed.skeleton).toMatch(/^ {2}invocation_endpoint += ""$/m);
       expect(lexed.strings).toContain(`${gatewayOrigin}/${cloudId}/aws`);
     }
 
