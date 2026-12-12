@@ -445,3 +445,28 @@ describe("more refusals", () => {
     expect(message(res)).toMatch(/paused/);
   });
 });
+
+describe("two listed accounts with one name", () => {
+  it("are refused, naming both tokens and the name (case folded, computer with its $)", async () => {
+    const s = await setup();
+    const cases: [Record<string, unknown>, Record<string, unknown>, string][] = [
+      [{ ...ADMINLIKE, sam_account_name: "svc_sql" }, { ...ADMINLIKE, sam_account_name: "SVC_SQL" }, "svc_sql"],
+      [ADMINLIKE, ADMINLIKE, "adm-helpdesk"],
+      [COMPUTER, { ...COMPUTER, sam_account_name: "ws-old01" }, "WS-OLD01$"],
+    ];
+    for (const [one, two, name] of cases) {
+      const a = await mkAd(s, one);
+      const b = await mkAd(s, two);
+      const res = await save(s, s.win, [winlog([a, b])]);
+      expect(res.statusCode, name).toBe(400);
+      expect(code(res), name).toBe("winlog_token_invalid");
+      expect(message(res), name).toContain(a);
+      expect(message(res), name).toContain(b);
+      expect(message(res).toLowerCase(), name).toContain(name.toLowerCase());
+    }
+    // A computer and a user of the same base name differ (the computer's has the $).
+    const u = await mkAd(s, { ...ADMINLIKE, sam_account_name: "ws-old01" });
+    const c = await mkAd(s, COMPUTER);
+    expect((await save(s, s.win, [winlog([u, c])])).statusCode).toBe(200);
+  });
+});

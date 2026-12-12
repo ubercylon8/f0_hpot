@@ -1479,6 +1479,7 @@ export function bindToken(tx: DbOrTx, agentId: string, tokenId: string, assigned
  */
 function resolveWinlogAccounts(tx: DbOrTx, ids: readonly string[]): { tokens: string[]; accounts: WinlogAccount[] } {
   const seen = new Set<string>();
+  const byName = new Map<string, { tokenId: string; sam: string }>();
   const accounts: WinlogAccount[] = [];
   for (const tokenId of ids) {
     const invalid = (why: string) => new WinlogRuleError("winlog_token_invalid", `winlog token ${tokenId}: ${why}`);
@@ -1490,11 +1491,17 @@ function resolveWinlogAccounts(tx: DbOrTx, ids: readonly string[]): { tokens: st
     if (row.status !== "active") throw invalid(`it is ${row.status}, so its events would be dropped: make it active, or remove it from the list`);
     const config = adAccountConfigSchema.safeParse(row.config);
     if (!config.success) throw invalid("its config is not an account this sensor can watch");
-    accounts.push({
-      token_id: tokenId,
-      sam: config.data.kind === "computer" ? `${config.data.sam_account_name}$` : config.data.sam_account_name,
-      kind: config.data.kind,
-    });
+    const sam = config.data.kind === "computer" ? `${config.data.sam_account_name}$` : config.data.sam_account_name;
+    // The agent matches names ignoring ASCII case and refuses a list where two are one.
+    const same = byName.get(sam.toLowerCase());
+    if (same !== undefined) {
+      throw new WinlogRuleError(
+        "winlog_token_invalid",
+        `winlog tokens ${same.tokenId} and ${tokenId} name the same account (${sam}, case ignored): list one of them`,
+      );
+    }
+    byName.set(sam.toLowerCase(), { tokenId, sam });
+    accounts.push({ token_id: tokenId, sam, kind: config.data.kind });
   }
   return { tokens: [...ids], accounts };
 }
