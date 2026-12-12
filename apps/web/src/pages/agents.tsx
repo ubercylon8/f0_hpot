@@ -48,6 +48,10 @@ import {
 } from "@/components/ui/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
+import { hostPlatformOf } from "@f0/deception-shared";
+import { CREATE_ONLY_HINT, HOST_WRITE_REFUSAL_WORDS, deployDirIssue, exampleDirectory, writeRefusalIn } from "@/lib/host-writes";
+import { ClampedText } from "@/components/ClampedText";
+import { BreadcrumbsSection } from "./agents/breadcrumbs-section.js";
 import { SensorEditor } from "./agents/sensor-editor.js";
 import { sensorSummary } from "./agents/sensor-form.js";
 
@@ -280,11 +284,16 @@ function reenrollOpen(agent: AgentRow): agent is AgentRow & { reenrollUntil: str
 function ReenrollSection({ agent, onChanged }: { agent: AgentRow; onChanged: () => void }) {
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
+  // A refusal to show in the confirmation (breadcrumbs_delivered), in the API's words.
+  const [refusal, setRefusal] = useState<string | null>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
   const returnFocus = useRef(false);
 
-  useEffect(() => setConfirming(false), [agent.id]);
+  useEffect(() => {
+    setConfirming(false);
+    setRefusal(null);
+  }, [agent.id]);
 
   // Opening puts focus on cancel, the choice that changes nothing; closing
   // by cancel or by success gives it back to the trigger.
@@ -299,6 +308,7 @@ function ReenrollSection({ agent, onChanged }: { agent: AgentRow; onChanged: () 
   function close() {
     returnFocus.current = true;
     setConfirming(false);
+    setRefusal(null);
   }
 
   async function allow() {
@@ -309,7 +319,11 @@ function ReenrollSection({ agent, onChanged }: { agent: AgentRow; onChanged: () 
       close();
       onChanged();
     } catch (err) {
-      if (err instanceof ApiError && err.status === 404) {
+      if (err instanceof ApiError && err.code === "breadcrumbs_delivered") {
+        // The agent's heartbeat delivers breadcrumb files, which hold their
+        // passwords: opening the window needs credentials:reveal too.
+        setRefusal(`Not allowed: ${err.detail}.`);
+      } else if (err instanceof ApiError && err.status === 404) {
         // Retired from another session meanwhile: the reload drops it.
         toast.error("This agent was retired meanwhile: there is nothing to re-enroll.");
         setConfirming(false);
@@ -350,6 +364,11 @@ function ReenrollSection({ agent, onChanged }: { agent: AgentRow; onChanged: () 
             Do not use it for an enrollment request you did not expect: whoever enrolls under this name within the
             hour takes this agent over.
           </p>
+          {refusal !== null && (
+            <p role="alert" className="text-danger wrap-anywhere">
+              <InertText value={refusal} />
+            </p>
+          )}
           <div className="flex gap-2">
             <Button size="sm" disabled={busy} onClick={() => void allow()}>
               {busy ? "allowing…" : "confirm allow re-enrollment"}
@@ -1160,12 +1179,72 @@ function CodeSigningCard() {
   );
 }
 
-function DeployTokenSection({ agentId }: { agentId: string }) {
+/**
+ * One deployment: its file, its directory and what the agent reported. A
+ * failure shows the writer's reason in words (when its text names one) and
+ * the agent's own text; a success found already in place says so. Both
+ * texts are the agent's: shown inert, cut short with the rest on demand.
+ */
+function DeploymentLine({ d }: { d: DeploymentRow }) {
+  const reason = d.status === "failed" && d.error ? writeRefusalIn(d.error) : null;
+  const present = d.status === "done" && typeof d.note === "string" && d.note.startsWith("already_present");
+  return (
+    <div className="space-y-0.5 text-xs" data-testid="deployment-row">
+      <div className="flex items-center gap-2.5">
+        <Badge variant="outline" className="font-mono">
+          {d.kind}
+        </Badge>
+        <span className="min-w-0 flex-1 truncate font-mono">
+          <InertText value={d.filename} />
+        </span>
+        <span className="max-w-40 truncate text-muted" title={inertString(d.targetDir)}>
+          <InertText value={d.targetDir} />
+        </span>
+        {d.status === "done" ? (
+          <Badge variant="accent">{present ? "already present" : "done"}</Badge>
+        ) : d.status === "failed" ? (
+          <Badge variant="high">failed</Badge>
+        ) : (
+          <Badge variant="medium">pending</Badge>
+        )}
+      </div>
+      {d.status === "failed" && d.error && (
+        <div className="space-y-0.5 pl-1 text-danger/80">
+          {reason !== null && <div>{HOST_WRITE_REFUSAL_WORDS[reason]}</div>}
+          <ClampedText value={d.error} className="block" />
+        </div>
+      )}
+      {d.status === "done" && d.note && (
+        <div className="space-y-0.5 pl-1 text-faint">
+          {present && (
+            <div>
+              The file was already there with exactly these bytes: nothing was written, and the agent never
+              overwrites or removes it.
+            </div>
+          )}
+          <ClampedText value={d.note} className="block" />
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Queue a token's file for the agent to write into a directory of its host.
+ * No directory is filled in: the operator chooses one (the example in the
+ * field is the agent's platform's), checked here with the API's own rule
+ * (deployDirIssue) before it is sent.
+ */
+function DeployTokenSection({ agent }: { agent: AgentRow }) {
+  const agentId = agent.id;
   const [tokens, setTokens] = useState<TokenRow[]>([]);
   const [deployments, setDeployments] = useState<DeploymentRow[]>([]);
   const [tokenId, setTokenId] = useState("");
-  const [targetDir, setTargetDir] = useState("/tmp/f0-tokens");
+  const [targetDir, setTargetDir] = useState("");
   const [busy, setBusy] = useState(false);
+  // The API's refusal of the directory, shown at the field.
+  const [refused, setRefused] = useState<string | null>(null);
+  const dirIssue = deployDirIssue(agent.platform, targetDir.trim());
 
   const reload = () => api.listAgentDeployments(agentId).then(setDeployments).catch(() => {});
 
@@ -1193,14 +1272,19 @@ function DeployTokenSection({ agentId }: { agentId: string }) {
   }, [agentId]);
 
   async function deploy() {
-    if (!tokenId) return;
+    if (!tokenId || targetDir.trim() === "") return;
     setBusy(true);
+    setRefused(null);
     try {
-      const r = await api.deployToAgent(agentId, tokenId, targetDir.trim() || "/tmp/f0-tokens");
+      const r = await api.deployToAgent(agentId, tokenId, targetDir.trim());
       toast.success(`deployment ${r.id} queued — agent picks it up on the next heartbeat`);
       void reload();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
+      if (err instanceof ApiError && (err.code === "path_refused" || err.code === "platform_unknown")) {
+        setRefused(err.detail);
+      } else {
+        toast.error(err instanceof Error ? err.message : String(err));
+      }
     } finally {
       setBusy(false);
     }
@@ -1231,15 +1315,40 @@ function DeployTokenSection({ agentId }: { agentId: string }) {
         </Select>
         <Input
           value={targetDir}
-          onChange={(e) => setTargetDir(e.target.value)}
-          placeholder="/tmp/f0-tokens"
-          className="h-8 w-44 font-mono text-xs"
+          onChange={(e) => {
+            setTargetDir(e.target.value);
+            setRefused(null);
+          }}
+          aria-label="Target directory"
+          aria-invalid={dirIssue !== null || refused !== null ? true : undefined}
+          aria-describedby={`deploy-dir-hint-${agentId}${dirIssue !== null || refused !== null ? ` deploy-dir-issue-${agentId}` : ""}`}
+          placeholder={exampleDirectory(hostPlatformOf(agent.platform))}
+          spellCheck={false}
+          className="h-8 w-56 font-mono text-xs"
         />
-        <Button size="sm" disabled={busy || !tokenId} onClick={() => void deploy()}>
+        <Button
+          size="sm"
+          disabled={busy || !tokenId || targetDir.trim() === "" || dirIssue !== null}
+          onClick={() => void deploy()}
+        >
           <DownloadCloud className="h-3.5 w-3.5" />
           {busy ? "queuing…" : "deploy"}
         </Button>
       </div>
+      <p id={`deploy-dir-hint-${agentId}`} className="text-xs text-faint">
+        The directory the file is written into, on the host. {CREATE_ONLY_HINT}
+      </p>
+      {(dirIssue !== null || refused !== null) && (
+        <p id={`deploy-dir-issue-${agentId}`} role={refused !== null ? "alert" : undefined} className="text-xs text-danger wrap-anywhere">
+          {refused !== null ? (
+            <>
+              Not deployed: <InertText value={refused} />
+            </>
+          ) : (
+            dirIssue
+          )}
+        </p>
+      )}
       {deployments.length === 0 ? (
         <p className="text-xs text-faint">
           No deployments yet — artifacts land on the next heartbeat.
@@ -1247,26 +1356,7 @@ function DeployTokenSection({ agentId }: { agentId: string }) {
       ) : (
         <div className="space-y-1.5">
           {deployments.map((d) => (
-            <div key={d.id} className="flex items-center gap-2.5 text-xs">
-              <Badge variant="outline" className="font-mono">
-                {d.kind}
-              </Badge>
-              <span className="min-w-0 flex-1 truncate font-mono">
-                <InertText value={d.filename} />
-              </span>
-              <span className="max-w-40 truncate text-muted">
-                <InertText value={d.targetDir} />
-              </span>
-              {d.status === "done" ? (
-                <Badge variant="accent">done</Badge>
-              ) : d.status === "failed" ? (
-                <Badge variant="high" title={inertString(d.error ?? "")}>
-                  failed
-                </Badge>
-              ) : (
-                <Badge variant="medium">pending</Badge>
-              )}
-            </div>
+            <DeploymentLine key={d.id} d={d} />
           ))}
         </div>
       )}
@@ -1274,12 +1364,45 @@ function DeployTokenSection({ agentId }: { agentId: string }) {
   );
 }
 
+/** What a host writer that is not ok means, by its state. */
+const HOST_WRITES_WARNINGS: Readonly<Record<"full" | "unreadable" | "unavailable", string>> = {
+  full: "This agent's record of the files it wrote is full: it writes no new file (deployment, breadcrumb) until breadcrumbs are retired or planted files removed.",
+  unreadable:
+    "This agent cannot read its record of the files it wrote: it writes and removes nothing until that is resolved on the host.",
+  unavailable: "This agent has no usable state directory: it writes no file on its host.",
+};
+
+/** One line at the top of the drawer while the agent's host writer is not ok. */
+function HostWritesWarning({ agent }: { agent: AgentRow }) {
+  const hw = agent.hostWrites;
+  if (!hw || hw.state === "ok") return null;
+  return (
+    <div
+      role="status"
+      data-testid="host-writes-warning"
+      className="space-y-0.5 rounded-md border border-warning/30 bg-warning-dim p-2.5 text-xs text-warning"
+    >
+      <p>
+        {HOST_WRITES_WARNINGS[hw.state]} See the Agent Guide, &ldquo;Files the agent writes&rdquo;.
+      </p>
+      {hw.error && (
+        <p className="text-foreground/80">
+          The agent says: <ClampedText value={hw.error} />
+        </p>
+      )}
+    </div>
+  );
+}
+
 function AgentDrawer({
   agent,
+  agents,
   onClose,
   onChanged,
 }: {
   agent: AgentRow | null;
+  /** Every agent, for the breadcrumb form's targets. */
+  agents: AgentRow[];
   onClose: () => void;
   onChanged: () => void;
 }) {
@@ -1326,6 +1449,7 @@ function AgentDrawer({
               </SheetDescription>
             </SheetHeader>
             <SheetBody className="space-y-5">
+              <HostWritesWarning agent={agent} />
               <div className="space-y-1.5">
                 <Label>Memo</Label>
                 <div className="flex gap-2">
@@ -1400,8 +1524,15 @@ function AgentDrawer({
               <Can permission="agents:write">
                 <Separator />
 
-                <DeployTokenSection agentId={agent.id} />
+                <DeployTokenSection key={agent.id} agent={agent} />
+              </Can>
 
+              <Separator />
+
+              {/* Every role reads the list; planting, retiring and revealing are gated inside. */}
+              <BreadcrumbsSection key={agent.id} agent={agent} agents={agents} />
+
+              <Can permission="agents:write">
                 <Separator />
 
                 <ReenrollSection agent={agent} onChanged={onChanged} />
@@ -1415,6 +1546,10 @@ function AgentDrawer({
                       <p className="text-xs text-foreground wrap-anywhere">
                         Retire <strong><InertText value={agent.hostname} /></strong>? Its key stops working
                         immediately and past incidents are kept.
+                      </p>
+                      <p className="text-xs text-muted">
+                        Retire its breadcrumbs first: once the agent is retired, no agent can remove their files,
+                        which stay on the host until they are removed there by hand.
                       </p>
                       {/* Retiring is server-side only. Saying so plainly beats
                           letting an operator assume the host was cleaned up. */}
@@ -1611,6 +1746,7 @@ export function AgentsPage() {
       <AddAgentDialog open={addOpen} onOpenChange={setAddOpen} />
       <AgentDrawer
         agent={selected}
+        agents={list}
         onClose={() => {
           setSelectedId(null);
           if (searchParams.has("agent")) {

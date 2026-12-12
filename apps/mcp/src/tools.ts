@@ -8,7 +8,7 @@
  */
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { incidentIdSchema, tokenIdSchema, tokenTypeSchema } from "@f0/deception-shared";
+import { breadcrumbListSchema, incidentIdSchema, tokenIdSchema, tokenTypeSchema } from "@f0/deception-shared";
 
 type Api = <T>(path: string, init?: RequestInit) => Promise<T>;
 
@@ -56,7 +56,8 @@ export function createServer(opts: { apiBase: string; apiToken: string }): McpSe
     { instructions:
       "Management and triage tools for the f0_deception canarytoken/deception platform. " +
       "Use create_token to plant canaries, list_incidents/get_incident to triage alerts, " +
-      "list_agents for honeypot fleet status." },
+      "list_agents for honeypot fleet status, list_breadcrumbs for the decoy credentials planted on hosts " +
+      "(read only: planting, retiring and revealing a breadcrumb are the console's alone, and no tool returns its password)." },
   );
   registerTools(s, makeApi(opts.apiBase, opts.apiToken));
   return s;
@@ -156,6 +157,24 @@ s.tool(
   async () => ({
     content: [{ type: "text", text: JSON.stringify(await api("/agents"), null, 2) }],
   }),
+);
+
+// Read only, and deliberately the only breadcrumb tool: planting, retiring
+// and revealing stay in the console, where they are audited under a
+// person's role. The answer is parsed with the shared schema, so a field it
+// does not name (a password, a file) never reaches the model.
+s.tool(
+  "list_breadcrumbs",
+  "List breadcrumbs (planted decoy credentials) with their state; never their passwords.",
+  {
+    // The form enrollment makes (apps/api routes/agents.ts).
+    agentId: z.string().regex(/^agt_[0-9a-f]{16}$/, "not a valid agent id").optional()
+      .describe("Only the breadcrumbs this agent planted (agt_…)"),
+  },
+  async ({ agentId }) => {
+    const answer = await api<unknown>(agentId === undefined ? "/breadcrumbs" : `/breadcrumbs?agent=${seg(agentId)}`);
+    return { content: [{ type: "text", text: JSON.stringify(breadcrumbListSchema.parse(answer)) }] };
+  },
 );
 
 s.tool(

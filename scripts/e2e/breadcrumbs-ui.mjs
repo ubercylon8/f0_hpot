@@ -1,0 +1,667 @@
+/*
+ * Copyright 2026 The f0_hpot Authors
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * f0_hpot e2e: the breadcrumbs of the agent drawer, and the changes the
+ * create-only host writes brought to it.
+ *
+ * Covers: planting each kind of breadcrumb through the drawer, against
+ * fake agents driven through the API with plain HTTP (enroll, heartbeat
+ * with a host-write record, state reports and removal results, as the Go
+ * agent sends them); the refusals, each next to the field it concerns,
+ * checked in the form and answered by the API; Reveal, whose password is
+ * shown only in its dialog and is gone when it closes; Retire, which says
+ * "removal requested" until the agent confirms; what each role sees; the
+ * sensor editor, which never shows a breadcrumb; the deployment form,
+ * which starts empty and checks the host path rule; every text that comes
+ * from an agent (host names, errors, notes, the host writer's error) shown
+ * inert; and the built console under the deployment's
+ * Content-Security-Policy.
+ *
+ * Needs the demo stack running and seeded (AGENTS.md, Commands):
+ *
+ *   F0_E2E_KEY=f0k_... node scripts/e2e/breadcrumbs-ui.mjs
+ */
+import {
+  API,
+  CONSOLE,
+  apiJson,
+  builtConsoleUnderCsp,
+  count429,
+  createKey,
+  enrollAgent,
+  fetchPaced,
+  launchBrowser,
+  loginPage,
+  makeReporter,
+  requireKey,
+  signedInContext,
+  uniqueHostname,
+  waitForRateBudget,
+} from "./lib.mjs";
+
+requireKey();
+await waitForRateBudget();
+const { report, summarize } = makeReporter();
+
+const RUN = Date.now().toString(36);
+
+// The API's 429 answers to the console: a check during which the console
+// was refused fails, whatever it checks (as in agents-ui.mjs).
+const refused = [];
+const watch429 = (context) => refused.push(count429(context));
+const total429 = () => refused.reduce((sum, n) => sum + n(), 0);
+
+async function check(name, fn) {
+  const before = total429();
+  let failure = null;
+  try {
+    await fn();
+  } catch (err) {
+    failure = err instanceof Error ? err.message : String(err);
+  }
+  const limited = total429() - before;
+  const note = limited > 0 ? `the API answered the console 429 (rate limit) ${limited} time(s) during this check` : "";
+  if (failure === null && limited === 0) report(name, true);
+  else report(name, false, [failure, note].filter(Boolean).join("; "));
+}
+
+// ---------------------------------------------------------------------------
+// Fake agents, through the API.
+
+const PLANTER = uniqueHostname("e2e-crumb-ws");
+const TARGET = uniqueHostname("e2e-crumb-srv");
+// A host name with markup in it: shown as text, and refused by the API as
+// a target host to write into a file.
+const HOSTILE_HOST = uniqueHostname("e2e-<img/src=x/onerror=window.__pwned=1>");
+const OLD = uniqueHostname("e2e-crumb-old");
+const BROKEN = uniqueHostname("e2e-crumb-broken");
+
+/** Agent text with markup, a quote that would close an attribute, and length enough to be cut short. */
+const HOSTILE = `<img src=x onerror="window.__pwned=1"> "><script>window.__pwned=1</script> ${RUN} ${"z".repeat(140)}`;
+
+const HOST_WRITES_OK = { state: "ok", entries: 0 };
+
+function agentHeaders(agent) {
+  return { "content-type": "application/json", authorization: `Bearer ${agent.agentKey}`, "x-agent-id": agent.agentId };
+}
+
+/**
+ * A heartbeat as an agent with host-write records sends it: every beat
+ * carries `host_writes` (a beat without it clears the record to null).
+ */
+async function beat(agent, extra = {}, hostWrites = HOST_WRITES_OK) {
+  const res = await fetchPaced(`${API}/api/v1/agent/heartbeat`, {
+    method: "POST",
+    headers: agentHeaders(agent),
+    body: JSON.stringify({ agent_id: agent.agentId, ...(hostWrites ? { host_writes: hostWrites } : {}), ...extra }),
+  });
+  if (!res.ok) throw new Error(`heartbeat: ${res.status} ${await res.text()}`);
+  return res.json();
+}
+
+async function agentRow(agentId) {
+  const a = (await apiJson("/api/v1/agents")).find((x) => x.id === agentId);
+  if (!a) throw new Error(`agent ${agentId} not listed`);
+  return a;
+}
+
+async function setSensors(agentId, sensors) {
+  await apiJson(`/api/v1/agents/${agentId}/sensors`, { method: "PUT", body: JSON.stringify({ sensors }) });
+  const tokenOf = {};
+  for (const s of (await agentRow(agentId)).sensors) tokenOf[s.kind] = s.config.token_id;
+  return tokenOf;
+}
+
+const listCrumbs = (agentId) => apiJson(`/api/v1/agents/${agentId}/breadcrumbs`);
+
+const agents = [];
+const tokens = [];
+const keys = [];
+
+const planter = await enrollAgent(PLANTER);
+agents.push(planter);
+await setSensors(planter.agentId, [{ kind: "ssh", enabled: true, config: {} }]);
+await beat(planter);
+
+const target = await enrollAgent(TARGET);
+agents.push(target);
+const targetTokens = await setSensors(target.agentId, [
+  { kind: "ssh", enabled: true, config: {} },
+  { kind: "rdp", enabled: true, config: {} },
+  { kind: "smb", enabled: true, config: { share: "files", port: 445 } },
+  { kind: "http_login", enabled: true, config: {} },
+]);
+await beat(target);
+
+const hostile = await enrollAgent(HOSTILE_HOST);
+agents.push(hostile);
+const hostileTokens = await setSensors(hostile.agentId, [{ kind: "ssh", enabled: true, config: {} }]);
+
+// Enrolled, no heartbeat: no host-write record (a release before them).
+const old = await enrollAgent(OLD);
+agents.push(old);
+
+// A host writer that cannot read its manifest, and two deployments whose
+// results carry agent text: a refusal and an "already present" note.
+const broken = await enrollAgent(BROKEN);
+agents.push(broken);
+const doc = await apiJson("/api/v1/tokens", { method: "POST", body: JSON.stringify({ type: "word_doc", memo: `e2e-crumb-deploy-${RUN}` }) });
+tokens.push(doc.id);
+const deployTo = () =>
+  apiJson(`/api/v1/agents/${broken.agentId}/deploy`, {
+    method: "POST",
+    body: JSON.stringify({ token_id: doc.id, target_dir: "/home/alice/Documents" }),
+  });
+const failedDeploy = await deployTo();
+const presentDeploy = await deployTo();
+await beat(
+  broken,
+  {
+    deployment_results: [
+      { id: failedDeploy.id, ok: false, error: `path refused (exists_not_ours): ${HOSTILE}` },
+      { id: presentDeploy.id, ok: true, note: `already_present: <b>e2e-note-${RUN}</b>` },
+    ],
+  },
+  { state: "unreadable", entries: 0, error: HOSTILE },
+);
+
+// ---------------------------------------------------------------------------
+// The console.
+
+const PLANTS = [
+  { kind: "ssh_config", target: "ssh" },
+  { kind: "rdp_file", target: "rdp" },
+  { kind: "credentials_note", target: "http_login" },
+  { kind: "script", target: "smb" },
+];
+
+const row = (page, text) => page.locator("tr", { hasText: text }).first();
+
+/** The Agents page with `host`'s drawer open: answers the drawer. */
+async function openDrawer(page, host) {
+  await page.goto(`${CONSOLE}/agents`);
+  await row(page, host).click();
+  const drawer = page.getByRole("dialog", { name: host });
+  await drawer.getByRole("heading", { name: "Breadcrumbs" }).waitFor();
+  return drawer;
+}
+
+const crumbRow = (drawer, text) => drawer.getByTestId("breadcrumb-row").filter({ hasText: text }).first();
+
+/** The form's controls in `drawer`. */
+function form(drawer) {
+  return {
+    kind: drawer.getByLabel("Kind", { exact: true }),
+    target: drawer.getByLabel("Target honeypot", { exact: true }),
+    path: drawer.getByLabel("Path on this host", { exact: true }),
+    username: drawer.getByLabel("User name (optional)", { exact: true }),
+    targetHost: drawer.getByLabel("Target host (optional)", { exact: true }),
+    plant: drawer.getByRole("button", { name: "plant breadcrumb", exact: true }),
+  };
+}
+
+/** Whether the element `locator` finds has focus. */
+const focused = (locator) => locator.evaluate((el) => el === document.activeElement);
+
+/** Whether the element `locator` finds has focus within `ms` (a closing dialog gives it back a tick later). */
+async function focusedSoon(locator, ms = 2000) {
+  const until = Date.now() + ms;
+  for (;;) {
+    if (await focused(locator)) return true;
+    if (Date.now() > until) return false;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+}
+
+/** The page's title, address and storage, where a revealed value must never be. */
+function keptValues(p) {
+  return p.evaluate(() => {
+    const all = [document.title, location.href];
+    for (const store of [localStorage, sessionStorage]) {
+      for (let n = 0; n < store.length; n++) {
+        const k = store.key(n);
+        if (k !== null) all.push(k, store.getItem(k) ?? "");
+      }
+    }
+    return all;
+  });
+}
+
+/** Nothing of an agent's markup became an element or ran. */
+async function assertInert(page, where) {
+  const elements = await where.locator("img, script, b").count();
+  if (elements !== 0) throw new Error(`${elements} element(s) made from agent text`);
+  if (await page.evaluate(() => window.__pwned === 1)) throw new Error("agent text ran as script");
+}
+
+const browser = await launchBrowser();
+const page = await loginPage(browser);
+watch429(page.context());
+// Every API answer the console receives, but the reveal's: none may carry a password.
+const answers = [];
+page.on("response", async (res) => {
+  const url = new URL(res.url());
+  if (!url.pathname.startsWith("/api/") || url.pathname.endsWith("/reveal")) return;
+  answers.push({ url: url.pathname, body: await res.text().catch(() => "") });
+});
+let csp = null;
+try {
+  await check("each kind of breadcrumb is planted from the drawer and listed pending", async () => {
+    const drawer = await openDrawer(page, PLANTER);
+    const f = form(drawer);
+    for (const p of PLANTS) {
+      await f.kind.selectOption(p.kind);
+      await f.target.selectOption(`${target.agentId}/${targetTokens[p.target]}`);
+      // The path is suggested under <user>, which the operator must name.
+      const suggested = await f.path.inputValue();
+      if (!suggested.includes("<user>")) throw new Error(`${p.kind}: the suggestion ${suggested} names no <user>`);
+      await drawer.getByText("Replace <user> with the name of a user on this host.").waitFor();
+      if (!(await f.plant.isDisabled())) throw new Error(`${p.kind}: plant is enabled with <user> in the path`);
+      const path = suggested.replace("<user>", "alice");
+      await f.path.fill(path);
+      if (p.kind === "rdp_file") await drawer.getByText(/It carries no password, so an incident is tied to this breadcrumb by its user name only/).waitFor();
+      await f.plant.click();
+      await page.getByText("Breadcrumb stored: the agent plants it on its next heartbeat").first().waitFor();
+      const r = crumbRow(drawer, path);
+      await r.waitFor();
+      await r.getByText("pending", { exact: true }).waitFor();
+    }
+    const listed = await listCrumbs(planter.agentId);
+    const kinds = listed.map((c) => `${c.kind}>${c.target.kind}`).sort();
+    const want = PLANTS.map((p) => `${p.kind}>${p.target}`).sort();
+    if (JSON.stringify(kinds) !== JSON.stringify(want)) throw new Error(`the API lists ${kinds.join(", ")}`);
+    if (listed.some((c) => c.state !== "pending")) throw new Error("a new breadcrumb is not pending");
+  });
+
+  await check("the form refuses, before sending, a path the host rule refuses, <user>, a bad user name, an IPv6 rdp target", async () => {
+    const drawer = await openDrawer(page, PLANTER);
+    const f = form(drawer);
+    await f.kind.selectOption("rdp_file");
+    await f.target.selectOption(`${target.agentId}/${targetTokens.rdp}`);
+    await f.path.fill("/etc/cron.d/backup");
+    await drawer.getByText(/This location is never written/).waitFor();
+    if (!(await f.plant.isDisabled())) throw new Error("plant is enabled for a denied path");
+    if ((await f.path.getAttribute("aria-invalid")) !== "true") throw new Error("the path is not marked invalid");
+    await f.path.fill("notes/x.txt");
+    await drawer.getByText(/The path must be absolute/).waitFor();
+    await f.path.fill(`/home/alice/Documents/e2e-${RUN}.rdp`);
+    await f.username.fill("AB");
+    await drawer.getByText(/A user name is 3 to 32 of a-z/).waitFor();
+    await f.username.fill("");
+    await f.targetHost.fill("[2001:db8::1]");
+    await drawer.getByText("An rdp target cannot be named by an IPv6 address: give a host name or an IPv4 address.").waitFor();
+    if (!(await f.plant.isDisabled())) throw new Error("plant is enabled for an IPv6 rdp target");
+    const described = (await f.targetHost.getAttribute("aria-describedby")) ?? "";
+    if (described === "") throw new Error("the target host field is not described by its issue");
+    await f.targetHost.fill("");
+  });
+
+  await check("the API's refusals show at the field they concern, focused, in words", async () => {
+    const drawer = await openDrawer(page, PLANTER);
+    const f = form(drawer);
+    const listed = await listCrumbs(planter.agentId);
+    const note = listed.find((c) => c.kind === "credentials_note");
+    const ssh = listed.find((c) => c.kind === "ssh_config");
+    if (!note || !ssh) throw new Error("the planted breadcrumbs are not listed");
+
+    // A path this agent already uses.
+    await f.kind.selectOption("credentials_note");
+    await f.target.selectOption(`${target.agentId}/${targetTokens.ssh}`);
+    await f.path.fill(note.path);
+    await f.plant.click();
+    await drawer.getByRole("alert").filter({ hasText: "already uses this path: choose another name" }).waitFor();
+    if (!(await focused(f.path))) throw new Error("path_in_use: focus is not on the path");
+
+    // A user name already planted for this target.
+    await f.kind.selectOption("ssh_config");
+    await f.target.selectOption(`${target.agentId}/${targetTokens.ssh}`);
+    await f.path.fill(`/home/alice/.ssh/config.e2e-${RUN}`);
+    await f.username.fill(ssh.username);
+    await f.plant.click();
+    await drawer.getByRole("alert").filter({ hasText: "This user name is already planted for this target" }).waitFor();
+    if (!(await focused(f.username))) throw new Error("username_in_use: focus is not on the user name");
+    await f.username.fill("");
+
+    // A target whose agent's host name cannot be written into a file.
+    await f.kind.selectOption("credentials_note");
+    await f.target.selectOption(`${hostile.agentId}/${hostileTokens.ssh}`);
+    await f.path.fill(`/home/alice/notes/e2e-${RUN}.txt`);
+    await f.plant.click();
+    await drawer
+      .getByRole("alert")
+      .filter({ hasText: "The target agent's host name cannot be written into the file: enter a target host." })
+      .waitFor();
+    if (!(await focused(f.targetHost))) throw new Error("render_refused: focus is not on the target host");
+    await f.targetHost.fill("srv03");
+    await f.plant.click();
+    await crumbRow(drawer, `e2e-${RUN}.txt`).waitFor();
+    await assertInert(page, drawer);
+
+    // A code the console does not know: shown as itself, its message as text.
+    const plantUrl = (url) => url.pathname === `/api/v1/agents/${planter.agentId}/breadcrumbs`;
+    await page.route(plantUrl, (route) =>
+      route.request().method() === "POST"
+        ? route.fulfill({ status: 409, json: { error: "e2e_unknown_code", message: "<b>bold</b> refused" } })
+        : route.fallback(),
+    );
+    try {
+      await f.path.fill(`/home/alice/notes/e2e-${RUN}-2.txt`);
+      await f.targetHost.fill("srv03");
+      await f.plant.click();
+      await drawer.getByRole("alert").filter({ hasText: "e2e_unknown_code: <b>bold</b> refused" }).waitFor();
+      await assertInert(page, drawer);
+    } finally {
+      await page.unroute(plantUrl);
+    }
+  });
+
+  await check("an agent without a host-write record cannot plant, and says why", async () => {
+    const drawer = await openDrawer(page, OLD);
+    await drawer.getByText(/this agent's release cannot plant breadcrumbs/).waitFor();
+    if (!(await form(drawer).plant.isDisabled())) throw new Error("plant is enabled");
+    await drawer.getByText("No breadcrumbs yet: plant one above.").waitFor();
+  });
+
+  await check("agent text is shown inert and cut short: the host writer's error, deployment results, a breadcrumb's error", async () => {
+    // A breadcrumb the agent could not plant, with an error of its own.
+    const listed = await listCrumbs(planter.agentId);
+    const script = listed.find((c) => c.kind === "script");
+    const rdp = listed.find((c) => c.kind === "rdp_file");
+    if (!script || !rdp) throw new Error("the planted breadcrumbs are not listed");
+    await beat(planter, {
+      sensors: [
+        { id: script.id, kind: "planted_credential", state: "failed", error: `path refused (exists_not_ours): ${HOSTILE}`, panics: 0 },
+        { id: rdp.id, kind: "planted_credential", state: "running", panics: 0 },
+      ],
+    });
+
+    let drawer = await openDrawer(page, PLANTER);
+    const refusedRow = crumbRow(drawer, script.path);
+    await refusedRow.getByText("refused", { exact: true }).waitFor();
+    await refusedRow.getByText(/A file this agent did not create is at this path/).waitFor();
+    await refusedRow.getByText(HOSTILE, { exact: false }).waitFor();
+    const more = refusedRow.getByRole("button", { name: "show all" });
+    if ((await more.getAttribute("aria-expanded")) !== "false") throw new Error("a long error is not cut short");
+    await more.click();
+    await refusedRow.getByRole("button", { name: "show less" }).waitFor();
+    await crumbRow(drawer, rdp.path).getByText("planted", { exact: true }).waitFor();
+    await assertInert(page, drawer);
+    await page.keyboard.press("Escape");
+
+    drawer = await openDrawer(page, BROKEN);
+    const warning = drawer.getByTestId("host-writes-warning");
+    await warning.getByText(/cannot read its record of the files it wrote/).waitFor();
+    await warning.getByText(/Files the agent writes/).waitFor();
+    await warning.getByText(HOSTILE, { exact: false }).waitFor();
+    const failed = drawer.getByTestId("deployment-row").filter({ hasText: "failed" });
+    await failed.getByText(/A file this agent did not create is at this path/).waitFor();
+    await failed.getByText(HOSTILE, { exact: false }).waitFor();
+    const present = drawer.getByTestId("deployment-row").filter({ hasText: "already present" });
+    await present.getByText(`already_present: <b>e2e-note-${RUN}</b>`).waitFor();
+    await present.getByText(/nothing was written, and the agent never overwrites or removes it/).waitFor();
+    await drawer.getByText(/host writer reports "unreadable"/).waitFor();
+    await assertInert(page, drawer);
+    await page.keyboard.press("Escape");
+
+    // The hostile host name, as a row of the fleet and as a target.
+    const hostileRow = row(page, "e2e-<img/src=x/onerror=window.__pwned=1>");
+    await hostileRow.waitFor();
+    await assertInert(page, page.locator("table").first());
+  });
+
+  await check("Reveal shows the password in its dialog only, by keyboard, and forgets it on close", async () => {
+    const listed = await listCrumbs(planter.agentId);
+    const note = listed.find((c) => c.kind === "credentials_note");
+    if (!note) throw new Error("no credentials_note breadcrumb");
+    const drawer = await openDrawer(page, PLANTER);
+    const r = crumbRow(drawer, note.path);
+    const revealButton = r.getByRole("button", { name: "Reveal", exact: true });
+    await revealButton.focus();
+    await page.keyboard.press("Enter");
+    const dialog = page.getByRole("dialog", { name: "Breadcrumb password" });
+    await dialog.getByText(/recorded in the audit log/).waitFor();
+    const value = dialog.locator("code");
+    await value.waitFor();
+    const password = ((await value.textContent()) ?? "").trim();
+    if (password.length < 12) throw new Error(`the dialog shows "${password.length}" characters`);
+    if (!(await dialog.evaluate((el) => el.contains(document.activeElement)))) throw new Error("focus is not in the dialog");
+    // Nowhere else: not the title, the address, storage, a toast, or any other answer the console got.
+    if ((await keptValues(page)).some((v) => v.includes(password))) throw new Error("the password was kept outside the dialog");
+    const toasts = (await page.locator("[data-sonner-toast]").allTextContents()).join(" ");
+    if (toasts.includes(password)) throw new Error("a toast holds the password");
+    const carrying = answers.filter((a) => a.body.includes(password)).map((a) => a.url);
+    if (carrying.length > 0) throw new Error(`answers other than the reveal carry it: ${carrying.join(", ")}`);
+    await page.keyboard.press("Escape");
+    await dialog.waitFor({ state: "detached" });
+    // The drawer is still open, focus is back on Reveal, and the password is gone from the page.
+    await drawer.getByRole("heading", { name: "Breadcrumbs" }).waitFor();
+    if (!(await focusedSoon(revealButton))) {
+      const at = await page.evaluate(() => `${document.activeElement?.tagName} ${document.activeElement?.textContent?.slice(0, 40)}`);
+      throw new Error(`focus did not return to Reveal (it is on ${at})`);
+    }
+    const text = await page.evaluate(() => document.body.innerText);
+    if (text.includes(password)) throw new Error("the password is on the page after the dialog closed");
+    await page.keyboard.press("Escape");
+  });
+
+  await check("Retire says removal requested until the agent confirms, then retired; a refused removal can be abandoned; a paused token is named", async () => {
+    const listed = await listCrumbs(planter.agentId);
+    const ssh = listed.find((c) => c.kind === "ssh_config");
+    if (!ssh) throw new Error("no ssh_config breadcrumb");
+    let drawer = await openDrawer(page, PLANTER);
+    let r = crumbRow(drawer, ssh.path);
+    // Its token paused: reads of the file are not recorded, and the row says so.
+    await apiJson(`/api/v1/tokens/${ssh.tokenId}/status`, { method: "PATCH", body: JSON.stringify({ status: "paused" }) });
+    await drawer.getByTitle("refresh breadcrumbs").click();
+    await r.getByText(/reads of this file are not being recorded, because its token is paused: resume the token/).waitFor();
+    await apiJson(`/api/v1/tokens/${ssh.tokenId}/status`, { method: "PATCH", body: JSON.stringify({ status: "active" }) });
+    await drawer.getByTitle("refresh breadcrumbs").click();
+    await r.getByText(/reads of this file are not being recorded/).waitFor({ state: "detached" });
+    await r.getByRole("button", { name: "Retire", exact: true }).click();
+    await r.getByRole("button", { name: "confirm retire", exact: true }).click();
+    await page.getByText("Removal requested: the agent removes the file on its next heartbeat").first().waitFor();
+    await r.getByText("removal requested", { exact: true }).waitFor();
+    await r.getByText(/it is not confirmed gone yet/).waitFor();
+    if ((await r.getByText("retired", { exact: true }).count()) !== 0) throw new Error("retired before the agent confirmed");
+    // The agent is sent the removal, and confirms it.
+    const answer = await beat(planter);
+    const removal = (answer.removals ?? []).find((x) => x.path === ssh.path);
+    if (!removal) throw new Error("the heartbeat carries no removal of the file");
+    await beat(planter, { removal_results: [{ id: removal.id, outcome: "removed" }] });
+    await drawer.getByTitle("refresh breadcrumbs").click();
+    await r.getByText("retired", { exact: true }).waitFor();
+    if ((await r.getByRole("button", { name: "Retire", exact: true }).count()) !== 0) throw new Error("a retired breadcrumb can be retired");
+    await page.keyboard.press("Escape");
+
+    // A removal the agent refuses: "removal refused" with its reason, then abandoned.
+    const script = listed.find((c) => c.kind === "script");
+    if (!script) throw new Error("no script breadcrumb");
+    drawer = await openDrawer(page, PLANTER);
+    r = crumbRow(drawer, script.path);
+    await r.getByRole("button", { name: "Retire", exact: true }).click();
+    await r.getByRole("button", { name: "confirm retire", exact: true }).click();
+    await r.getByText("removal requested", { exact: true }).waitFor();
+    const second = (await beat(planter)).removals?.find((x) => x.path === script.path);
+    if (!second) throw new Error("the heartbeat carries no removal of the script");
+    await beat(planter, {
+      removal_results: [{ id: second.id, outcome: "not_ours", error: `path refused (exists_not_ours): ${script.path} was found present; left in place` }],
+    });
+    await drawer.getByTitle("refresh breadcrumbs").click();
+    await r.getByText("removal refused", { exact: true }).waitFor();
+    await r.getByText(/A file this agent did not create is at this path/).waitFor();
+    // The confirmation says what stays behind; cancel gives focus back.
+    const abandonButton = r.getByRole("button", { name: "Abandon…", exact: true });
+    await abandonButton.click();
+    const confirmGroup = r.getByRole("group", { name: "Confirm abandon" });
+    await confirmGroup.getByText(/The file stays on the host, and it still holds a credential that looks like it works/).waitFor();
+    await page.keyboard.press("Enter"); // the focused cancel
+    await confirmGroup.waitFor({ state: "detached" });
+    if (!(await focusedSoon(abandonButton))) throw new Error("focus did not return to Abandon after cancel");
+    await abandonButton.click();
+    await r.getByRole("button", { name: "confirm abandon", exact: true }).click();
+    await page.getByText(/Abandoned: the file stays on the host/).first().waitFor();
+    await r.getByText("abandoned", { exact: true }).waitFor();
+    // The API's note, naming why the file was left.
+    await r.getByText(/was left on the host of agent .*its retirement was refused/).waitFor();
+    for (const name of ["Retire", "Abandon…"]) {
+      if ((await r.getByRole("button", { name, exact: true }).count()) !== 0) throw new Error(`an abandoned breadcrumb offers ${name}`);
+    }
+    await page.keyboard.press("Escape");
+  });
+
+  await check("states in words: an orphaned breadcrumb cannot be retired from here; an absent target says so", async () => {
+    const crumbsUrl = (url) => url.pathname === `/api/v1/agents/${planter.agentId}/breadcrumbs`;
+    await page.route(crumbsUrl, async (route) => {
+      if (route.request().method() !== "GET") return route.fallback();
+      const res = await route.fetch();
+      const rows = await res.json();
+      const first = rows[0];
+      rows.push({ ...first, id: "brc_e2eorphan", path: `/home/alice/notes/orphan-${RUN}.txt`, state: "orphaned", stateError: null });
+      rows.push({
+        ...first,
+        id: "brc_e2eabsent",
+        path: `/home/alice/notes/absent-${RUN}.txt`,
+        state: "planted",
+        stateError: null,
+        target: { ...first.target, present: false },
+      });
+      await route.fulfill({ response: res, json: rows });
+    });
+    try {
+      const drawer = await openDrawer(page, PLANTER);
+      const orphan = crumbRow(drawer, `orphan-${RUN}`);
+      await orphan.getByText("orphaned", { exact: true }).waitFor();
+      await orphan.getByText(/the console cannot remove its file/).waitFor();
+      if ((await orphan.getByRole("button", { name: "Retire" }).count()) !== 0) throw new Error("an orphaned breadcrumb offers Retire");
+      const absent = crumbRow(drawer, `absent-${RUN}`);
+      await absent.getByText("absent", { exact: true }).waitFor();
+      await page.keyboard.press("Escape");
+    } finally {
+      await page.unroute(crumbsUrl);
+    }
+  });
+
+  await waitForRateBudget();
+
+  await check("the sensor editor does not show breadcrumbs", async () => {
+    const drawer = await openDrawer(page, PLANTER);
+    const crumbs = await listCrumbs(planter.agentId);
+    const sensors = (await agentRow(planter.agentId)).sensors;
+    if (sensors.some((s) => crumbs.some((c) => c.id === s.id))) throw new Error("GET /agents lists a breadcrumb as a sensor");
+    await drawer.getByRole("button", { name: "edit sensors" }).click();
+    const kinds = drawer.getByLabel(/^sensor \d+ kind$/);
+    await kinds.first().waitFor();
+    const n = await kinds.count();
+    if (n !== sensors.length) throw new Error(`the editor shows ${n} sensors, GET /agents ${sensors.length}`);
+    const values = await drawer.locator("input").evaluateAll((els) => els.map((e) => e.value));
+    for (const c of crumbs) if (values.includes(c.path)) throw new Error("a breadcrumb's path is in the editor");
+    // A sensor may not use a live breadcrumb's file: the refusal sits at its path, focused.
+    const live = crumbs.find((c) => c.kind === "credentials_note");
+    if (!live) throw new Error("no live breadcrumb");
+    await drawer.getByRole("button", { name: "+ add sensor" }).click();
+    const added = `sensor ${sensors.length + 1}`;
+    await drawer.getByLabel(`${added} kind`, { exact: true }).selectOption("planted_credential");
+    const pathField = drawer.getByLabel(`${added} path`, { exact: true });
+    await pathField.fill(live.path);
+    await drawer.getByRole("button", { name: "save & deploy" }).click();
+    await drawer.getByRole("alert").filter({ hasText: "retire or abandon the breadcrumb first" }).waitFor();
+    if (!(await focusedSoon(pathField))) throw new Error("breadcrumb_path: focus is not on the sensor's path");
+    if ((await agentRow(planter.agentId)).sensors.length !== sensors.length) throw new Error("the sensor was saved");
+    await drawer.getByRole("button", { name: "close editor" }).click();
+    await page.keyboard.press("Escape");
+  });
+
+  await check("the deployment form starts empty, says what a write does, and checks the host path rule", async () => {
+    const drawer = await openDrawer(page, PLANTER);
+    const dir = drawer.getByLabel("Target directory", { exact: true });
+    if ((await dir.inputValue()) !== "") throw new Error("the directory is filled in");
+    if ((await dir.getAttribute("placeholder")) !== "/home/<user>/Documents") throw new Error("not a linux example");
+    await drawer.getByText(/never overwrites a file that exists; it creates directories only inside a home directory, and writes files with mode 0600/).first().waitFor();
+    const deploy = drawer.getByRole("button", { name: "deploy", exact: true });
+    if (!(await deploy.isDisabled())) throw new Error("deploy is enabled with no directory");
+    await dir.fill("/etc/f0");
+    await drawer.getByText(/This location is never written/).waitFor();
+    if (!(await deploy.isDisabled())) throw new Error("deploy is enabled for a denied directory");
+    await dir.fill("/home/alice/Documents");
+    if ((await drawer.getByText(/This location is never written/).count()) !== 0) throw new Error("a home directory is refused");
+    await page.keyboard.press("Escape");
+  });
+
+  /** A fresh page signed in as `role`, on the planter's drawer. */
+  async function drawerAs(role) {
+    const k = await createKey(role, `e2e-crumb-${role}-${RUN}`);
+    keys.push(k.id);
+    const p = await loginPage(browser, k.key);
+    watch429(p.context());
+    const drawer = await openDrawer(p, PLANTER);
+    await drawer.getByTestId("breadcrumb-row").first().waitFor().catch(async (err) => {
+      throw new Error(`${err.message}; the drawer reads: ${(await drawer.textContent())?.slice(0, 400)}`);
+    });
+    const count = async (name) => drawer.getByRole("button", { name, exact: true }).count();
+    return { p, plant: await count("plant breadcrumb"), reveal: await count("Reveal"), retire: await count("Retire") };
+  }
+
+  // Each role signs in and loads the page: the suite has used much of the
+  // one-minute budget every request from 127.0.0.1 shares.
+  await waitForRateBudget();
+
+  await check("a viewer sees the breadcrumbs, and no plant, retire or reveal", async () => {
+    const v = await drawerAs("viewer");
+    try {
+      if (v.plant + v.reveal + v.retire !== 0) throw new Error(`plant ${v.plant}, reveal ${v.reveal}, retire ${v.retire}`);
+    } finally {
+      await v.p.context().close();
+    }
+  });
+
+  await check("an analyst may reveal but not plant or retire; an operator plants and retires but does not reveal, nor open re-enrollment over breadcrumbs", async () => {
+    const a = await drawerAs("analyst");
+    try {
+      if (a.reveal === 0 || a.plant !== 0 || a.retire !== 0) throw new Error(`analyst: plant ${a.plant}, reveal ${a.reveal}, retire ${a.retire}`);
+    } finally {
+      await a.p.context().close();
+    }
+    const o = await drawerAs("operator");
+    try {
+      if (o.reveal !== 0 || o.plant !== 1 || o.retire === 0) throw new Error(`operator: plant ${o.plant}, reveal ${o.reveal}, retire ${o.retire}`);
+      // Opening the re-enrollment window would hand the breadcrumb files to a
+      // new key: an operator, who may not reveal credentials, is told why not.
+      const drawer = o.p.getByRole("dialog", { name: PLANTER });
+      await drawer.getByRole("button", { name: "Allow re-enrollment", exact: true }).click();
+      await drawer.getByRole("button", { name: "confirm allow re-enrollment", exact: true }).click();
+      await drawer.getByRole("alert").filter({ hasText: /^Not allowed: this agent is delivered \d+ breadcrumb file\(s\)/ }).waitFor();
+      if ((await agentRow(planter.agentId)).reenrollUntil !== null) throw new Error("the window opened");
+    } finally {
+      await o.p.context().close();
+    }
+  });
+
+  await waitForRateBudget();
+
+  await check("the built console under the deployment CSP: breadcrumbs and a reveal, no violation", async () => {
+    const ctx = await signedInContext(browser);
+    watch429(ctx);
+    csp = await builtConsoleUnderCsp(ctx);
+    const p = await ctx.newPage();
+    p.setDefaultTimeout(15_000);
+    await p.goto(`${csp.origin}/agents`);
+    await row(p, PLANTER).click();
+    const drawer = p.getByRole("dialog", { name: PLANTER });
+    const first = drawer.getByTestId("breadcrumb-row").first();
+    await first.waitFor();
+    await first.getByRole("button", { name: "Reveal", exact: true }).click();
+    await p.getByRole("dialog", { name: "Breadcrumb password" }).locator("code").waitFor();
+    await p.waitForTimeout(1000);
+    await ctx.close();
+    if (csp.violations.length > 0) throw new Error(csp.violations.slice(0, 5).join(" | "));
+  });
+} finally {
+  await browser.close();
+  if (csp) csp.stop();
+  for (const a of agents) await apiJson(`/api/v1/agents/${a.agentId}`, { method: "DELETE" }).catch(() => {});
+  for (const id of tokens) await apiJson(`/api/v1/tokens/${id}`, { method: "DELETE" }).catch(() => {});
+  for (const id of keys) await apiJson(`/api/v1/auth/keys/${id}`, { method: "DELETE" }).catch(() => {});
+}
+
+process.exit(summarize("breadcrumbs checks") > 0 ? 1 : 0);

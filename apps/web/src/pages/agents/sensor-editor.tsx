@@ -149,9 +149,11 @@ export function SensorEditor({
       toast.success("Sensor config deployed — agent picks it up on next heartbeat");
       onDone();
     } catch (err) {
-      if (err instanceof ApiError && err.status === 400) {
-        // The API's sentence, without the "400: " the client puts before it.
-        const placed = placeRefusal(err.message.replace(/^400: /, ""), rows);
+      // 409 breadcrumb_path: a sensor would use a live breadcrumb's file; the
+      // API names the sensor's path field, as a 400 names its field.
+      if (err instanceof ApiError && (err.status === 400 || (err.status === 409 && err.code === "breadcrumb_path"))) {
+        // The API's sentence, without the "<status>: " the client puts before it.
+        const placed = placeRefusal(err.detail, rows);
         const disclosed = ["token_id", "persona", "domain", "hostname"];
         if (placed.row !== null && placed.field !== null && disclosed.includes(placed.field)) {
           setRows(rows.map((r, j) => (j === placed.row ? { ...r, advanced: true } : r)));

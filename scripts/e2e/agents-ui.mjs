@@ -756,7 +756,8 @@ try {
       const drawer = page.getByRole("dialog");
       await drawer.getByRole("combobox").first().click();
       await page.getByRole("option", { name: new RegExp(`e2e-deploy-${RUN}`) }).click();
-      await drawer.getByPlaceholder("/tmp/f0-tokens").fill(targetDir);
+      // No directory is filled in for the operator (create-only host writes).
+      await drawer.getByLabel("Target directory", { exact: true }).fill(targetDir);
       await drawer.getByRole("button", { name: "deploy", exact: true }).click();
       await page.waitForSelector("text=queued");
 

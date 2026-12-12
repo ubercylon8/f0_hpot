@@ -4,6 +4,10 @@ const LEGACY_KEY_STORAGE = "f0_api_key";
 
 export type { DashboardStats } from "@f0/deception-shared";
 import {
+  breadcrumbAbandonSchema,
+  breadcrumbListSchema,
+  breadcrumbRevealSchema,
+  breadcrumbSchema,
   credentialRevealSchema,
   type AccessKeyCreateInput,
   type AccessKeyRow,
@@ -11,11 +15,16 @@ import {
   type AlertChannelFilter,
   type AuditPage,
   type AuditQuery,
+  type Breadcrumb,
+  type BreadcrumbAbandon,
+  type BreadcrumbPlant,
+  type BreadcrumbReveal,
   type CapturedEntry,
   type ChannelHealth,
   type CredentialReveal,
   type DashboardStats,
   type DeliveryStatus,
+  type HostWriteStatus,
   type Incident as IncidentShape,
   type IncidentSeverity,
   type MeResponse,
@@ -76,11 +85,17 @@ export class ApiError extends Error {
   readonly status: number;
   /** The `error` field of the body: `nothing_captured`, `Not Found`, …; null when absent. */
   readonly code: string | null;
-  constructor(status: number, message: string, code: string | null) {
+  /** The body's `reason` (a `path_refused`'s rule: `denied`, `too_long`, …); null when absent. */
+  readonly reason: string | null;
+  /** The body's `message` alone, without the status; the raw body when it had none. */
+  readonly detail: string;
+  constructor(status: number, message: string, code: string | null, reason: string | null = null) {
     super(`${status}: ${message}`);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
+    this.reason = reason;
+    this.detail = message;
   }
 }
 
@@ -202,8 +217,16 @@ export interface AgentRow {
   lastSeenAt: string | null;
   /** Until when an enrollment under this hostname may replace the agent's key; null when closed. */
   reenrollUntil: string | null;
+  /**
+   * The agent's host writer as its last heartbeat reported it; null: it has
+   * not reported one (a release before host-write records); absent from an
+   * older API. Its `error` is the agent's text.
+   */
+  hostWrites?: HostWriteStatus | null;
   sensors: SensorRow[];
 }
+
+export type { Breadcrumb, BreadcrumbAbandon, BreadcrumbPlant, BreadcrumbReveal, HostWriteStatus };
 
 export interface AlertChannel {
   id: string;
@@ -310,7 +333,10 @@ export interface DeploymentRow {
   filename: string;
   url: string | null;
   status: "pending" | "done" | "failed";
+  /** A failure's text, as the agent sent it (`path refused (<reason>): …`). */
   error: string | null;
+  /** A success's note, as the agent sent it (`already_present: …`); absent from an older API. */
+  note?: string | null;
   createdAt: string;
   completedAt: string | null;
 }
@@ -342,7 +368,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     // Fastify error bodies are JSON with a message field — surface that,
     // not the raw blob (e.g. channel test failures).
     let message = body;
-    let parsed: { message?: unknown; error?: unknown; permission?: unknown } = {};
+    let parsed: { message?: unknown; error?: unknown; permission?: unknown; reason?: unknown } = {};
     try {
       parsed = JSON.parse(body) as typeof parsed;
       if (typeof parsed.message === "string" && parsed.message) message = parsed.message;
@@ -357,9 +383,24 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
         "Request refused: it did not come from this console. Reload the page and try again.",
       );
     }
-    throw new ApiError(res.status, message, typeof parsed.error === "string" ? parsed.error : null);
+    throw new ApiError(
+      res.status,
+      message,
+      typeof parsed.error === "string" ? parsed.error : null,
+      typeof parsed.reason === "string" ? parsed.reason : null,
+    );
   }
   return (await res.json()) as T;
+}
+
+/**
+ * `value` read with `schema`: keys the schema does not name are dropped. A
+ * value that does not fit throws, without quoting it.
+ */
+function parsedAnswer<T>(schema: { safeParse(v: unknown): { success: true; data: T } | { success: false } }, value: unknown): T {
+  const parsed = schema.safeParse(value);
+  if (!parsed.success) throw new Error("The server's answer was not understood.");
+  return parsed.data;
 }
 
 /**
@@ -517,6 +558,48 @@ export const api = {
     }),
   listAgentDeployments: (agentId: string) =>
     request<DeploymentRow[]>(`/agents/${agentId}/deployments`),
+  /** The breadcrumbs `agentId` planted, newest first; never a password. */
+  listAgentBreadcrumbs: async (agentId: string): Promise<Breadcrumb[]> =>
+    parsedAnswer(breadcrumbListSchema, await request<unknown>(`/agents/${encodeURIComponent(agentId)}/breadcrumbs`)),
+  /**
+   * Plant a breadcrumb (agents:write). The API generates its password and
+   * answers the row without it. Throws ApiError naming the refusal in `code`
+   * (`path_refused` with `reason`, `target_invalid`, `username_in_use`, …).
+   */
+  plantBreadcrumb: async (agentId: string, body: BreadcrumbPlant): Promise<Breadcrumb> =>
+    parsedAnswer(
+      breadcrumbSchema,
+      await request<unknown>(`/agents/${encodeURIComponent(agentId)}/breadcrumbs`, {
+        method: "POST",
+        body: JSON.stringify(body),
+      }),
+    ),
+  /** Ask the planting agent to remove the file (on its next heartbeat): the row turns `retiring`. */
+  retireBreadcrumb: async (id: string): Promise<Breadcrumb> =>
+    parsedAnswer(
+      breadcrumbSchema,
+      await request<unknown>(`/breadcrumbs/${encodeURIComponent(id)}/retire`, { method: "POST" }),
+    ),
+  /**
+   * Give up a refused retirement (agents:write): the breadcrumb turns
+   * `abandoned`, final; its file stays on the host. `note` says so, in the
+   * API's words with the refusal's text (the agent's).
+   */
+  abandonBreadcrumb: async (id: string): Promise<BreadcrumbAbandon> =>
+    parsedAnswer(
+      breadcrumbAbandonSchema,
+      await request<unknown>(`/breadcrumbs/${encodeURIComponent(id)}/abandon`, { method: "POST" }),
+    ),
+  /**
+   * A breadcrumb's password (credentials:reveal, audited, limited with the
+   * incident reveals). The caller holds it in component state only, as
+   * revealIncident's callers do.
+   */
+  revealBreadcrumb: async (id: string): Promise<BreadcrumbReveal> =>
+    parsedAnswer(
+      breadcrumbRevealSchema,
+      await request<unknown>(`/breadcrumbs/${encodeURIComponent(id)}/reveal`, { method: "POST" }),
+    ),
   listReleaseKeys: () => request<ReleaseKeyRow[]>("/release-keys"),
   createReleaseKey: (label: string) =>
     request<ReleaseKeyRow>("/release-keys", {

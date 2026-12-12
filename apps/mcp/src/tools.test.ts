@@ -17,12 +17,15 @@ import { createServer, pathSegment } from "./tools.js";
 let stub: http.Server;
 let apiBase: string;
 let requests: { method: string; url: string }[];
+/** What the stub answers every request with. */
+let answer: string;
 
 beforeEach(async () => {
   requests = [];
+  answer = "{}";
   stub = http.createServer((req, res) => {
     requests.push({ method: req.method ?? "", url: req.url ?? "" });
-    res.writeHead(200, { "content-type": "application/json" }).end("{}");
+    res.writeHead(200, { "content-type": "application/json" }).end(answer);
   });
   await new Promise<void>((r) => stub.listen(0, "127.0.0.1", r));
   apiBase = `http://127.0.0.1:${(stub.address() as AddressInfo).port}`;
@@ -90,6 +93,79 @@ describe("ids in tool arguments", () => {
     expect(out.text).toMatch(/not a valid token id/);
     const inc = await call("acknowledge_incident", { incidentId: "../agents/agt_x" });
     expect(inc.text).toMatch(/not a valid incident id/);
+  });
+});
+
+describe("list_breadcrumbs", () => {
+  const AGENT = "agt_0123456789abcdef";
+  const at = "2026-12-12T10:00:00.000Z";
+  // A breadcrumb as the API lists it, plus what a list must never carry:
+  // were the API ever to send a password or a file, the tool drops it.
+  const row = {
+    id: "brc_abc123",
+    agentId: AGENT,
+    hostname: "ws01",
+    kind: "credentials_note",
+    path: "/home/alice/notes/access.txt",
+    tokenId: "abcdefabcdef",
+    tokenStatus: "active",
+    username: "svc_backup",
+    target: { agentId: "agt_fedcba9876543210", hostname: "srv02", tokenId: "ghjkmnpqrstu", kind: "ssh", host: "srv02", port: 2222, present: true },
+    state: "planted",
+    stateError: null,
+    stateAt: at,
+    plantedAt: at,
+    retiredAt: null,
+    lastAccessAt: null,
+  };
+  const leaked = { ...row, password: "x", content: "the whole file", passwordHmac: "h", seed: "s" };
+
+  it("list_breadcrumbs calls GET /api/v1/breadcrumbs and passes no field the schema does not name", async () => {
+    answer = JSON.stringify([leaked]);
+    const out = await call("list_breadcrumbs", {});
+    expect(out.isError).toBe(false);
+    expect(requests).toEqual([{ method: "GET", url: "/api/v1/breadcrumbs" }]);
+    expect(JSON.parse(out.text)).toEqual([row]);
+    for (const word of ["password", "content", "the whole file", "passwordHmac", "seed"]) expect(out.text).not.toContain(word);
+  });
+
+  it("asks for one agent's breadcrumbs with its id", async () => {
+    answer = "[]";
+    const out = await call("list_breadcrumbs", { agentId: AGENT });
+    expect(out.isError).toBe(false);
+    expect(requests).toEqual([{ method: "GET", url: `/api/v1/breadcrumbs?agent=${AGENT}` }]);
+    expect(JSON.parse(out.text)).toEqual([]);
+  });
+
+  it("list_breadcrumbs keeps a hostile agent id out of the path", async () => {
+    for (const agentId of [...HOSTILE, "agt_0123456789ABCDEF", "agt_0123456789abcdef&agent=x", `${AGENT}/../tokens`]) {
+      requests = [];
+      const out = await call("list_breadcrumbs", { agentId });
+      expect(out.isError, agentId.slice(0, 40)).toBe(true);
+      expect(requests).toEqual([]);
+    }
+  });
+
+  it("an answer that is not a list of breadcrumbs is an error, not passed on", async () => {
+    answer = JSON.stringify([{ password: "x" }]);
+    const out = await call("list_breadcrumbs", {});
+    expect(out.isError).toBe(true);
+    expect(out.text).not.toContain('"x"');
+  });
+
+  it("there is no tool to plant, retire or reveal a breadcrumb", async () => {
+    const server = createServer({ apiBase, apiToken: "test-key" });
+    const client = new Client({ name: "test", version: "0" });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(a), client.connect(b)]);
+    try {
+      const names = (await client.listTools()).tools.map((t) => t.name);
+      expect(names).toContain("list_breadcrumbs");
+      expect(names.filter((n) => /breadcrumb/.test(n))).toEqual(["list_breadcrumbs"]);
+    } finally {
+      await client.close();
+      await server.close();
+    }
   });
 });
 
