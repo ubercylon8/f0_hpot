@@ -12,10 +12,12 @@ package hostwrite
 
 import (
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/f0rt1ka/f0-deception-agent/internal/decoyhash"
@@ -244,12 +246,12 @@ func TestWindowsAFileHeldOpenIsRefusedTyped(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = f.w.Create(p, []byte("new"), "deployment:t1")
-	r := refusal(t, err, "changed_since_written")
+	r := refusal(t, err, "in_use")
 	if !strings.Contains(r.Detail, "could not be replaced") {
 		t.Fatalf("detail %q", r.Detail)
 	}
 	got, err := f.w.Remove(p)
-	r = refusal(t, err, "changed_since_written")
+	r = refusal(t, err, "in_use")
 	if got != "" || !strings.Contains(r.Detail, "could not be removed") {
 		t.Fatalf("Remove = %q, detail %q", got, r.Detail)
 	}
@@ -269,9 +271,11 @@ func TestWindowsAFileHeldOpenIsRefusedTyped(t *testing.T) {
 	}
 }
 
-// lockExclusively opens p sharing nothing, as a program that locks a file
-// does; closed when the test ends.
-func lockExclusively(t *testing.T, p string) windows.Handle {
+// lockExclusively opens p sharing nothing, as a program that holds a file
+// exclusively does. release closes the handle once (closing a handle value
+// twice could close an unrelated handle that reused it); the test's end
+// releases it too.
+func lockExclusively(t *testing.T, p string) (release func()) {
 	t.Helper()
 	name, err := windows.UTF16PtrFromString(p)
 	if err != nil {
@@ -281,30 +285,136 @@ func lockExclusively(t *testing.T, p string) windows.Handle {
 	if err != nil {
 		t.Skipf("cannot open %s exclusively: %v", p, err)
 	}
-	t.Cleanup(func() { windows.CloseHandle(h) })
-	return h
+	var once sync.Once
+	release = func() { once.Do(func() { windows.CloseHandle(h) }) }
+	t.Cleanup(release)
+	return release
+}
+
+// lockRange takes an exclusive byte-range lock on the whole of p through a
+// handle that shares reading: another reader may open the file, but a read
+// fails with ERROR_LOCK_VIOLATION.
+func lockRange(t *testing.T, p string) (release func()) {
+	t.Helper()
+	name, err := windows.UTF16PtrFromString(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := windows.CreateFile(name, windows.GENERIC_READ, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		t.Skipf("cannot open %s: %v", p, err)
+	}
+	ol := new(windows.Overlapped)
+	if err := windows.LockFileEx(h, windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, ^uint32(0), ^uint32(0), ol); err != nil {
+		windows.CloseHandle(h)
+		t.Skipf("cannot lock %s: %v", p, err)
+	}
+	var once sync.Once
+	release = func() { once.Do(func() { windows.CloseHandle(h) }) }
+	t.Cleanup(release)
+	return release
+}
+
+// excluded reports, and logs, whether the test's own reader is shut out of
+// p: the premise of a locked-file test.
+func excluded(t *testing.T, p string) bool {
+	t.Helper()
+	probe, err := os.Open(p)
+	if err != nil {
+		t.Logf("a reader cannot open %s: %v", filepath.Base(p), err)
+		return true
+	}
+	defer probe.Close()
+	_, err = probe.Read(make([]byte, 1))
+	t.Logf("a reader opened %s; a read gives %v", filepath.Base(p), err)
+	return err != nil && !errors.Is(err, io.EOF)
+}
+
+// describe logs what Create or Remove answered and what is on disk.
+func describe(t *testing.T, f *fixture, what string, outcome any, err error, p string) {
+	t.Helper()
+	var r *Refusal
+	reason := ""
+	if errors.As(err, &r) {
+		reason = r.Reason
+	}
+	fi, lerr := os.Lstat(p)
+	size := int64(-1)
+	if lerr == nil {
+		size = fi.Size()
+	}
+	t.Logf("%s(%s) = %q, err %v (reason %q); on disk: size %d (%v); manifest %+v", what, filepath.Base(p), outcome, err, reason, size, lerr, f.manifest(t))
 }
 
 func TestWindowsAFileLockedExclusivelyIsRefusedTyped(t *testing.T) {
 	f := setup(t)
 	ours := f.path("ours.txt")
 	mustCreate(t, f.w, ours, "payload", Created)
-	h := lockExclusively(t, ours)
-	_, err := f.w.Create(ours, []byte("new"), "deployment:t1")
-	refusal(t, err, "changed_since_written")
-	_, err = f.w.Remove(ours)
-	refusal(t, err, "changed_since_written")
-	windows.CloseHandle(h)
+	release := lockExclusively(t, ours)
+	if !excluded(t, ours) {
+		t.Fatal("the test's premise does not hold: a handle opened with share mode 0 does not shut out a reader on this machine")
+	}
+	got, err := f.w.Create(ours, []byte("new"), "deployment:t1")
+	describe(t, f, "Create", got, err, ours)
+	if r := refusal(t, err, "in_use"); !strings.Contains(r.Detail, "could not be read") {
+		t.Fatalf("detail %q", r.Detail)
+	}
+	rgot, err := f.w.Remove(ours)
+	describe(t, f, "Remove", rgot, err, ours)
+	refusal(t, err, "in_use")
+	release()
 	if readString(t, ours) != "payload" {
 		t.Fatal("the locked file changed")
 	}
-	// A file the agent did not create, locked: it cannot be shown to hold
-	// the bytes asked for, so it is not used.
+	// A file the agent did not create, held exclusively: it cannot be
+	// shown to hold the bytes asked for, so it is not used.
 	theirs := f.path("theirs.txt")
 	writeFile(t, theirs, "payload")
-	lockExclusively(t, theirs)
-	_, err = f.w.Create(theirs, []byte("payload"), "deployment:t1")
+	release = lockExclusively(t, theirs)
+	if !excluded(t, theirs) {
+		t.Fatal("the test's premise does not hold: a handle opened with share mode 0 does not shut out a reader on this machine")
+	}
+	got, err = f.w.Create(theirs, []byte("payload"), "deployment:t1")
+	describe(t, f, "Create", got, err, theirs)
+	if r := refusal(t, err, "exists_not_ours"); !strings.Contains(r.Detail, "could not be read") {
+		t.Fatalf("detail %q", r.Detail)
+	}
+	release()
+	if e := f.manifest(t); len(e) != 1 {
+		t.Fatalf("manifest %+v", e)
+	}
+}
+
+// A byte-range lock: the file opens, but reading it fails. The agent's own
+// file is in_use; a file not its own is not used.
+func TestWindowsALockedRangeIsRefusedTyped(t *testing.T) {
+	f := setup(t)
+	ours := f.path("ours.txt")
+	mustCreate(t, f.w, ours, "payload", Created)
+	release := lockRange(t, ours)
+	if !excluded(t, ours) {
+		t.Fatal("the test's premise does not hold: an exclusive byte-range lock does not stop a read")
+	}
+	got, err := f.w.Create(ours, []byte("new"), "deployment:t1")
+	describe(t, f, "Create", got, err, ours)
+	refusal(t, err, "in_use")
+	rgot, err := f.w.Remove(ours)
+	describe(t, f, "Remove", rgot, err, ours)
+	refusal(t, err, "in_use")
+	release()
+	if readString(t, ours) != "payload" {
+		t.Fatal("the locked file changed")
+	}
+	theirs := f.path("theirs.txt")
+	writeFile(t, theirs, "payload")
+	release = lockRange(t, theirs)
+	if !excluded(t, theirs) {
+		t.Fatal("the test's premise does not hold: an exclusive byte-range lock does not stop a read")
+	}
+	got, err = f.w.Create(theirs, []byte("payload"), "deployment:t1")
+	describe(t, f, "Create", got, err, theirs)
 	refusal(t, err, "exists_not_ours")
+	release()
 	if e := f.manifest(t); len(e) != 1 {
 		t.Fatalf("manifest %+v", e)
 	}
@@ -321,7 +431,7 @@ func TestWindowsAReadOnlyFileIsRemovedOrRefusedTyped(t *testing.T) {
 	}
 	t.Cleanup(func() { os.Chmod(p, 0o600) })
 	if got, err := f.w.Create(p, []byte("new"), "deployment:t1"); err != nil {
-		refusal(t, err, "changed_since_written")
+		refusal(t, err, "in_use")
 		if readString(t, p) != "payload" {
 			t.Fatal("a refused replace changed the file")
 		}
@@ -331,7 +441,7 @@ func TestWindowsAReadOnlyFileIsRemovedOrRefusedTyped(t *testing.T) {
 	want := readString(t, p)
 	got, err := f.w.Remove(p)
 	if err != nil {
-		refusal(t, err, "changed_since_written")
+		refusal(t, err, "in_use")
 		if readString(t, p) != want {
 			t.Fatal("a refused removal changed the file")
 		}

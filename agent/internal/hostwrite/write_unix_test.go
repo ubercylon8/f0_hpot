@@ -171,11 +171,11 @@ func TestAFileTheAgentMayNotReadOrMoveIsRefusedTyped(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err := f.w.Create(p, []byte("new"), "deployment:t1")
-	if r := refusal(t, err, "changed_since_written"); !strings.Contains(r.Detail, "could not be read") {
+	if r := refusal(t, err, "in_use"); !strings.Contains(r.Detail, "could not be read") {
 		t.Fatalf("detail %q", r.Detail)
 	}
 	got, err := f.w.Remove(p)
-	if r := refusal(t, err, "changed_since_written"); got != "" || !strings.Contains(r.Detail, "could not be read") {
+	if r := refusal(t, err, "in_use"); got != "" || !strings.Contains(r.Detail, "could not be read") {
 		t.Fatalf("Remove = %q, detail %q", got, r.Detail)
 	}
 	if err := os.Chmod(p, 0o600); err != nil {
@@ -192,11 +192,11 @@ func TestAFileTheAgentMayNotReadOrMoveIsRefusedTyped(t *testing.T) {
 	}
 	t.Cleanup(func() { os.Chmod(d, 0o700) })
 	_, err = f.w.Create(p, []byte("new"), "deployment:t1")
-	if r := refusal(t, err, "changed_since_written"); !strings.Contains(r.Detail, "could not be replaced") {
+	if r := refusal(t, err, "in_use"); !strings.Contains(r.Detail, "could not be replaced") {
 		t.Fatalf("detail %q", r.Detail)
 	}
 	_, err = f.w.Remove(p)
-	if r := refusal(t, err, "changed_since_written"); !strings.Contains(r.Detail, "could not be removed") {
+	if r := refusal(t, err, "in_use"); !strings.Contains(r.Detail, "could not be removed") {
 		t.Fatalf("detail %q", r.Detail)
 	}
 	if err := os.Chmod(d, 0o700); err != nil {

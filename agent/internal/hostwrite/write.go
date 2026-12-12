@@ -972,11 +972,11 @@ func (w *Writer) notRegular(t target) error {
 	return &Refusal{Reason: "not_regular", Detail: t.requested + " was written by this agent but is no longer a regular file with one link; it is left as it is"}
 }
 
-// inUse: the agent's own file is there but cannot be read, replaced or
-// removed now. The writer does not wait or try again; the next request
+// inUse (reason in_use): the agent's own file is there but cannot be
+// read, replaced or removed now. The writer does not wait or try again; the next request
 // does.
 func (w *Writer) inUse(t target, what string) error {
-	return &Refusal{Reason: "changed_since_written", Detail: t.requested + " was written by this agent but could not be " + what + " now (another program has it open or locked, or access to it is denied, as for a read-only file); it is left as it is and stays recorded: ask again once it is free"}
+	return &Refusal{Reason: "in_use", Detail: t.requested + " was written by this agent but could not be " + what + " now (another program has it open or locked, or access to it is denied, as for a read-only file); it is left as it is and stays recorded: ask again once it is free"}
 }
 
 // notOursUnreadable: a file the agent did not create that it cannot read,
