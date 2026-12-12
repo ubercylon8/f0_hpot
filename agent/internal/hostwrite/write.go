@@ -98,9 +98,12 @@ var (
 		return runtimeDenied(runtime.GOOS, os.Getenv, exe)
 	}
 	// pathDenied names the directories on the agent's PATH, refused at run
-	// time on every platform: a file created there is a program that a user
-	// or a service (root, SYSTEM) runs by its name. The console cannot know
-	// a host's PATH, so the shared rule does not hold them.
+	// time on every platform: a file created directly in one is a program
+	// or a library that a user or a service (root, SYSTEM) runs by its name.
+	// PATH is searched in each directory itself, not below it, so only a
+	// file directly in one is refused (a stray / or C:\ on PATH, or a home,
+	// does not refuse everything under it). The console cannot know a
+	// host's PATH, so the shared rule does not hold them.
 	pathDenied = func() []string { return pathDirs(runtime.GOOS, os.Getenv("PATH")) }
 	// userHomeDir is the agent process's home, a place parent directories
 	// may be made in.
@@ -832,8 +835,8 @@ func (w *Writer) checkRule(p string) (string, error) {
 			forms = append(forms, r)
 		}
 		for _, form := range forms {
-			if deniedBy(w.platform, n, form) {
-				return "", &Refusal{Reason: "denied", Detail: "under " + d + ", a directory on the agent's PATH: a program put there runs when a user or a service calls it by name"}
+			if directlyIn(w.platform, n, form) {
+				return "", &Refusal{Reason: "denied", Detail: "directly in " + d + ", a directory on the agent's PATH: a program or library put there runs when a user or a service calls it by name"}
 			}
 		}
 	}

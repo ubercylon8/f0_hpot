@@ -1347,3 +1347,44 @@ func TestAPlantedFileGoneAgainIsStillNotOurs(t *testing.T) {
 		t.Fatal("the entry was kept")
 	}
 }
+
+// A directory on PATH is searched for a program or a DLL by name, itself
+// only: it refuses a file directly in it, not below it. A stray / or C:\
+// on PATH, or a home, does not refuse everything under it.
+func TestDirectlyIn(t *testing.T) {
+	for _, c := range []struct {
+		platform, path, dir string
+		want                bool
+	}{
+		{"unix", "/x", "/", true},
+		{"unix", "/home/alice/x", "/", false},
+		{"unix", "/home/alice/x", "/home/alice", true},
+		{"unix", "/home/alice/Documents/x", "/home/alice", false},
+		{"unix", "/home/alice/x", "/home/Alice", false},
+		{"darwin", "/Users/alice/x", "/users/ALICE", true},
+		{"windows", `C:\x.exe`, `C:\`, true},
+		{"windows", `C:\Users\alice\x.exe`, `C:\`, false},
+		{"windows", `C:\Tools\a.dll`, `c:\tools`, true},
+		{"windows", `C:\Tools\a.dll`, `C:/Tools`, true},
+		{"windows", `D:\Tools\a.dll`, `C:\Tools`, false},
+		{"windows", `C:\Tools\sub\a.dll`, `C:\Tools`, false},
+		{"windows", `C:\Tools`, `C:\Tools`, false},
+	} {
+		if got := directlyIn(c.platform, c.path, c.dir); got != c.want {
+			t.Errorf("%s: directlyIn(%q, %q) = %v; want %v", c.platform, c.path, c.dir, got, c.want)
+		}
+	}
+}
+
+// With the home (or the root) on PATH, a file directly in it is refused,
+// and one in a directory below it is not.
+func TestAHomeOnPathRefusesOnlyFilesDirectlyInIt(t *testing.T) {
+	f := setup(t)
+	replace(t, &pathDenied, func() []string { return []string{f.home, "/"} })
+	_, err := f.w.Create(f.path("x.txt"), []byte("x"), "deployment:t1")
+	r := refusal(t, err, "denied")
+	if !strings.Contains(r.Detail, "PATH") {
+		t.Errorf("detail %q", r.Detail)
+	}
+	mustCreate(t, f.w, f.path("Documents", "x.txt"), "x", Created)
+}

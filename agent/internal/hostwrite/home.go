@@ -83,6 +83,29 @@ func splitVolume(p string, windows bool) (string, []string) {
 	return "", append([]string{}, components(p[1:], false)...)
 }
 
+// directlyIn says whether path names an entry directly in dir (dir is its
+// parent), component by component: the same volume on Windows, both sides
+// folded on darwin and windows. A directory on PATH is searched by name
+// itself only, so this, not within, is how one is denied.
+func directlyIn(platform, path, dir string) bool {
+	windows := platform == "windows"
+	key := func(s string) string { return s }
+	if platform != "unix" {
+		key = fold
+	}
+	pdrive, pparts := splitVolume(path, windows)
+	ddrive, dparts := splitVolume(dir, windows)
+	if pparts == nil || dparts == nil || len(pparts) != len(dparts)+1 || pdrive != ddrive {
+		return false
+	}
+	for i, d := range dparts {
+		if key(pparts[i]) != key(d) {
+			return false
+		}
+	}
+	return true
+}
+
 // within says whether path is prefix or below it, component by component.
 // Unix compares exactly unless foldAll is set; darwin and windows fold both
 // sides. With foldAll a Windows prefix matches on every drive, as the deny
