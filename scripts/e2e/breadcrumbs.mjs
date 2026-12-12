@@ -29,8 +29,9 @@
  *   node scripts/e2e/breadcrumbs.mjs 1 4     # only some checks (1-11; anything else exits 2)
  *
  * Checks (a check whose client is not on PATH prints SKIP and does not fail
- * the run; the last line is "<passed> of <run> passed, <skipped> skipped"
- * and the exit code is 1 when a check that ran failed):
+ * the run, unless F0_E2E_REQUIRE_CLIENTS=1 makes it a FAIL; the last line is
+ * "<passed> of <run> passed, <skipped> skipped" and the exit code is 1 when
+ * a check that ran failed, a sweep found something, or no check ran):
  *   1 ssh_config: planted 0600 with the user and the password; real
  *     `ssh -F <the file> <its Host alias>`: B's credential_attempt is
  *     critical, linked to the breadcrumb (password proof, planted on ws01);
@@ -51,8 +52,10 @@
  *     its smbclient is an ntlm proof, critical
  *   8 a wrong password with a planted user name is likely, not critical; a
  *     stranger's name and password are linked to nothing
- *   9 cat of a planted file is a bait read on its own token; a change to
- *     it is a modification, the breadcrumb refused, the change left as it is
+ *   9 cat of a planted file is one bait read on its own token; a line
+ *     appended is one modification naming changed_since_written, the
+ *     breadcrumb refused, the change left as it is; the planted bytes put
+ *     back, it is planted again with no new incident
  *  10 a file already at the path: the agent refuses (exists_not_ours), its
  *     bytes and mtime unchanged
  *  11 a viewer key lists breadcrumbs but cannot plant, retire, abandon or
@@ -63,17 +66,22 @@
  *     for any not revealed yet) and every password typed in a check, in
  *     clear, UTF-16LE, hex and base64 (at each of the three byte
  *     alignments), in every API answer read (reveals aside), the API's and
- *     both agents' logs, every request the receiver got, and this output;
+ *     both agents' logs, every file of both agents' state directories
+ *     (keys, manifest, spool), every request the receiver got, this output
+ *     and every text given to be printed before its redaction (a password
+ *     field's value is redacted from all output, as is every secret known);
+ *     a control first finds them in the planted files, which hold them;
  *   - names: this machine's host and login names (as seen before entering
  *     the namespace) as honeypots.mjs searches for them, in the incidents
  *     of the run, the logs, both agents' state directories, the clients'
  *     output and this output. Every line printed has them masked as well.
  *
- * Network isolation: as honeypots.mjs (netns.mjs). Everything listens on the
- * namespace's loopback, which nothing outside can reach. Where no namespace
- * can be made it exits 2 unless F0_E2E_ALLOW_HOST_NET=1 (a disposable
- * runner only): it then runs on the host's network, B is started under
- * `unshare -ru` for its host name, and the runner must be named ws01.
+ * Isolation: as honeypots.mjs (netns.mjs): a private user, network, mount
+ * and UTS namespace, /run covered, names resolved from files only.
+ * Everything listens on the namespace's loopback, which nothing outside can
+ * reach. Where no namespace can be made it exits 2, F0_E2E_ALLOW_HOST_NET=1
+ * or not: agent B needs a UTS namespace of its own, and the runner would
+ * have to be named as agent A.
  */
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -93,7 +101,7 @@ import http from "node:http";
 import net from "node:net";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { MIN_NAME, SBIN, enterPrivateNetns, foldAscii, nameForms, namesToSearch, onPath } from "./netns.mjs";
+import { MIN_NAME, SBIN, enterPrivateNetns, foldAscii, missingClients, nameForms, namesToSearch, onPath, verdict } from "./netns.mjs";
 import { ROOT, configure, createStack, exited, freeTcpPort, guard, killTree, sleep, waitUntil } from "./stack.mjs";
 
 const STARTED = Date.now();
@@ -143,7 +151,15 @@ for (const [what, path] of [["API", API_JS], ["agent", AGENT_BIN]]) {
 
 // ---------------------------------------------------------------- the namespace
 
-const { inside: INSIDE, outerNames } = await enterPrivateNetns({ script: fileURLToPath(import.meta.url), args, hostName: NS_HOST });
+// Agent B needs a UTS namespace of its own and the runner would have to be
+// named as agent A: this script never runs on the host's network.
+const { outerNames } = await enterPrivateNetns({
+  script: fileURLToPath(import.meta.url),
+  args,
+  hostName: NS_HOST,
+  otherHostNames: [B_HOST],
+  allowHostNet: false,
+});
 const { NAMES, SHORT_NAMES } = namesToSearch(outerNames, [NS_HOST, B_HOST]);
 
 // ---------------------------------------------------------------- secrets and output
@@ -171,48 +187,59 @@ const addPassword = (p) => {
 };
 
 /**
- * `text` without the run's secrets (as text, base64 and hex), with the
- * checkout's own path as <repo> and this machine's names masked.
+ * `text` without the run's secrets (as text, base64 and hex; a password
+ * also in every form the sweep looks for, passwordForms), without the value
+ * of any "password" field, with the checkout's own path as <repo> and this
+ * machine's names masked.
  */
 function redact(text) {
   let out = String(text).split(ROOT).join("<repo>");
+  // A password field's value, whoever's it is (an answer that should not have held one, say).
+  out = out.replace(/("password"\s*:\s*)"(?:[^"\\]|\\.)*"/gi, '$1"<redacted>"');
   // Longest first, so a secret that holds another is replaced whole.
   for (const secret of [...SECRETS].sort((a, b) => b.length - a.length)) {
-    for (const form of [secret, Buffer.from(secret).toString("base64").replace(/=+$/, ""), Buffer.from(secret).toString("hex")]) {
-      out = out.split(form).join(`<redacted, ${secret.length} chars>`);
-    }
+    const forms = [secret, Buffer.from(secret).toString("base64").replace(/=+$/, ""), Buffer.from(secret).toString("hex")];
+    if (PASSWORDS.has(secret)) forms.push(...passwordForms(secret).map((f) => f.toString("latin1")));
+    for (const form of forms) out = out.split(form).join(`<redacted, ${secret.length} chars>`);
   }
   for (const name of NAMES) out = out.replace(new RegExp(name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi"), "<local name>");
   return out;
 }
-const clip = (text, n = 300) => redact(text).slice(0, n);
+/**
+ * What was given to be printed, before redaction: every line say() and
+ * sayErr() print, and the text each clip() in them was cut from. The
+ * password sweep searches it, so a password that redaction hid from the
+ * output (an unrevealed one in a password field, say) still fails the run.
+ */
+const unredacted = [];
+/** clip()'s cuts not yet printed: cut -> the text it was cut from (a message is built whether or not it is printed). */
+const cutFrom = new Map();
+/** At most `n` characters of `text` for a message, redacted before it is cut (a cut secret would escape redact). */
+const clip = (text, n = 300) => {
+  const cut = redact(text).slice(0, n);
+  if (cut.length >= 8 && cutFrom.size < 10_000) cutFrom.set(cut, String(text));
+  return cut;
+};
 /** Everything printed, for the sweeps. */
 const printed = [];
-const say = (line) => {
-  const text = redact(line);
+function emit(line, write) {
+  const raw = String(line);
+  unredacted.push(raw);
+  for (const [cut, source] of cutFrom) {
+    if (raw.includes(cut)) {
+      unredacted.push(source);
+      cutFrom.delete(cut);
+    }
+  }
+  const text = redact(raw);
   printed.push(text);
-  console.log(text);
-};
-const sayErr = (line) => {
-  const text = redact(line);
-  printed.push(text);
-  console.error(text);
-};
+  write(text);
+}
+const say = (line) => emit(line, (t) => console.log(t));
+const sayErr = (line) => emit(line, (t) => console.error(t));
 
 function assert(cond, message) {
   if (!cond) throw new Error(message);
-}
-
-/**
- * A check that found a defect in what it checks, already reported: printed
- * as KNOWN, not counted as passed, and not failing the run. Once the defect
- * is gone the check passes and says the mark can go.
- */
-class KnownFailure extends Error {
-  constructor(message, reason) {
-    super(message);
-    this.reason = reason;
-  }
 }
 
 // ---------------------------------------------------------------- the stack
@@ -346,6 +373,8 @@ const state = {
   channel: null,
   /** Every breadcrumb planted: id -> row as planted. */
   crumbs: new Map(),
+  /** The breadcrumbs the agent reported planted (their files hold their passwords). */
+  planted: new Set(),
   /** Breadcrumb id -> its revealed password. */
   revealed: new Map(),
 };
@@ -356,8 +385,8 @@ function startAgentA() {
 }
 
 /**
- * Agent B: in a UTS namespace of its own named srv02 (`unshare -u`; `-ru`
- * on the host's network, where this process may not make one alone).
+ * Agent B: in a UTS namespace of its own named srv02 (`unshare -u`, inside
+ * the run's user namespace).
  * unshare and sh exec in place, so the process started is the agent.
  */
 function startAgentB() {
@@ -368,7 +397,7 @@ function startAgentB() {
   return startChild(
     "agent-b",
     unshare,
-    [INSIDE ? "-u" : "-ru", sh, "-c", `"$0" ${B_HOST} && exec "$@"`, hostnameBin, AGENT_BIN, "--server", API, "--enroll", ENROLL],
+    ["-u", sh, "-c", `"$0" ${B_HOST} && exec "$@"`, hostnameBin, AGENT_BIN, "--server", API, "--enroll", ENROLL],
     { ...baseEnv, HOME: B_HOME },
   );
 }
@@ -481,7 +510,9 @@ async function plant(kind, path, target) {
 /** Plants and waits until the agent runs it; answers the row. */
 async function plantAndWait(kind, path, target) {
   const row = await plant(kind, path, target);
-  return crumbIn(row.id, ["planted"]);
+  const planted = await crumbIn(row.id, ["planted"]);
+  state.planted.add(row.id);
+  return planted;
 }
 
 /** The breadcrumb's password, by the admin's reveal (it joins the redaction set first). */
@@ -879,7 +910,7 @@ async function rdpCheck(bin) {
     throw new Error(`${err.message}; xfreerdp3 ${why(opened)}`);
   });
   assert(likely.severity !== "critical", "a user name alone made the incident critical");
-  assertLink(likely, { id: rdp.id, kind: "rdp_file", match: "username", proof: "username", confidence: "likely", onTarget: true }, ".rdp");
+  assertLink(likely, { id: rdp.id, kind: "rdp_file", match: "username", proof: "username", confidence: "likely", onTarget: true, passwordCheck: "no_match" }, ".rdp");
 
   const note = await plantAndWait("credentials_note", join(A_HOME, "notes", "servers.txt"), "rdp");
   const password = await reveal(note.id);
@@ -899,7 +930,7 @@ async function rdpCheck(bin) {
   assertLink(confirmed, { id: note.id, kind: "credentials_note", match: "password", proof: "ntlm", confidence: "confirmed", onTarget: true }, "rdp note");
   return (
     `${rel(rdp.path)} mode 600, full address and user, no password; xfreerdp3 <it> with a guessed password: incident ` +
-    `${likely.id} ${likely.severity}, match username, proof username, likely; ${rel(note.path)} read by hand, xfreerdp3 ` +
+    `${likely.id} ${likely.severity}, match username, proof username, likely, passwordCheck no_match; ${rel(note.path)} read by hand, xfreerdp3 ` +
     `/u /p: incident ${confirmed.id} critical, match password, proof ntlm, plantedOn ${NS_HOST}`
   );
 }
@@ -943,7 +974,7 @@ async function wrongPasswordCheck(bin) {
     throw new Error(`${err.message}; ssh ${why(run)}`);
   });
   assert(likely.severity !== "critical", "a wrong password with the planted name is critical");
-  assertLink(likely, { id: crumb.id, match: "username", proof: "username", confidence: "likely", onTarget: true }, "wrong password");
+  assertLink(likely, { id: crumb.id, match: "username", proof: "username", confidence: "likely", onTarget: true, passwordCheck: "no_match" }, "wrong password");
 
   const stranger = `ops${RUN}`;
   const theirs = addPassword(alnum(18));
@@ -960,52 +991,77 @@ async function wrongPasswordCheck(bin) {
   assert(none.breadcrumb === null || none.breadcrumb === undefined, `the stranger's attempt is linked: ${clip(JSON.stringify(none.breadcrumb))}`);
   assert(none.severity !== "critical", "the stranger's attempt is critical");
   return (
-    `${crumb.username} with a wrong password: incident ${likely.id} ${likely.severity}, match username, likely; ` +
+    `${crumb.username} with a wrong password: incident ${likely.id} ${likely.severity}, match username, likely, passwordCheck no_match; ` +
     `${stranger} with a password of theirs: incident ${none.id} ${none.severity}, breadcrumb ${JSON.stringify(none.breadcrumb ?? null)}`
   );
 }
 
-/** 9. cat of a planted file: a bait read on its own token; a change: a modification, refused, left as changed. */
+/**
+ * 9. cat of a planted file: one bait read on its own token. A line
+ * appended: one modification naming changed_since_written, the breadcrumb
+ * refused, the change left. The planted bytes put back: planted again, and
+ * no new incident.
+ */
 async function baitCheck(cat) {
   const crumb = await plantAndWait("credentials_note", join(A_HOME, "notes", "todo.txt"), "smb");
   await reveal(crumb.id);
-  // Not read before cat (a read by this script would be one too): its mode only.
+  // Not read before cat (a read by this script would be one too): stat only.
   assert(mode(crumb.path) === 0o600, `${rel(crumb.path)} is not mode 600`);
-  // The sensor arms the file when it starts; give it an interval (5 s) to have done so.
-  await sleep(6_000);
-  let before = await ids(crumb.tokenId);
+  // Armed: the sensor puts the access time behind the modification time, so
+  // that the next read moves it (relatime). Seen twice a second apart, so
+  // its start-up probe (arm, read, arm again) is over.
+  const armed = () => {
+    const st = statSync(crumb.path, { bigint: true });
+    return st.atimeNs < st.mtimeNs;
+  };
+  await waitUntil("the planted file armed", 30_000, async () => {
+    if (!armed()) return false;
+    await sleep(1_000);
+    return armed();
+  });
+  const touches = async (since) =>
+    (await incidentsOf(crumb.tokenId)).filter((i) => !since.has(i.id) && eventOf(i) === "bait_file_touched");
+  const beforeCat = await ids(crumb.tokenId);
   const run = await runClient(cat, [crumb.path], clientEnv());
   assert(run.code === 0 && run.stdout.includes(crumb.username), `cat ${why(run)}`);
-  const read = await newIncident(
-    "the bait read",
-    crumb.tokenId,
-    before,
-    (i) => eventOf(i) === "bait_file_touched" && i.event.detail.access === "bait_file_read",
-  );
+  const original = Buffer.from(run.stdout, "utf8");
+  const read = await newIncident("the bait read", crumb.tokenId, beforeCat, (i) => eventOf(i) === "bait_file_touched");
+  assert(read.event.detail.access === "bait_file_read", `the cat was reported as ${read.event.detail.access}`);
   assert(read.event.detail.path === crumb.path, `the bait read names ${clip(read.event.detail.path)}`);
-  const listed = await crumbNow(crumb.id);
-  assert(listed.lastAccessAt !== null, "the breadcrumb shows no last access after the read");
+  assert((await crumbNow(crumb.id)).lastAccessAt !== null, "the breadcrumb shows no last access after the read");
+  // One interval more: still the one read.
+  await sleep(6_000);
+  const reads = await touches(beforeCat);
+  assert(reads.length === 1, `the cat gave ${reads.length} incidents: ${reads.map((i) => i.event.detail.access).join(", ")}`);
 
-  before = await ids(crumb.tokenId);
-  const line = `old, ask ${RUN}\n`;
-  appendFileSync(crumb.path, line);
-  const changed = readFileSync(crumb.path);
-  const modified = await newIncident(
-    "the modification",
-    crumb.tokenId,
-    before,
-    (i) => eventOf(i) === "bait_file_touched" && i.event.detail.access === "bait_file_modified",
+  const beforeAppend = await ids(crumb.tokenId);
+  const changed = Buffer.concat([original, Buffer.from(`old, ask ${RUN}\n`)]);
+  appendFileSync(crumb.path, changed.subarray(original.length));
+  const refused = await crumbIn(crumb.id, ["refused"], 30_000);
+  assert(String(refused.stateError).includes("changed_since_written"), `refused with ${JSON.stringify(clip(refused.stateError ?? "", 200))}`);
+  // One interval more: still one incident for the change.
+  await sleep(6_000);
+  const changes = await touches(beforeAppend);
+  assert(
+    changes.length === 1 && changes[0].event.detail.access === "bait_file_modified" && changes[0].event.detail.refusal === "changed_since_written",
+    `the append gave ${changes.length} incident(s): ${clip(JSON.stringify(changes.map((i) => [i.event.detail.access, i.event.detail.refusal ?? null])))}`,
   );
-  // The agent never writes the file back: two heartbeats and a sensor interval later it is as changed.
-  await sleep(8_000);
   assert(readFileSync(crumb.path).equals(changed), "the changed file was written over");
-  const after = await crumbNow(crumb.id);
-  const summary =
-    `cat: incident ${read.id} bait_file_touched bait_file_read on the breadcrumb's token ${crumb.tokenId}, lastAccessAt set; ` +
-    `a line appended: incident ${modified.id} bait_file_modified; the file left as changed 8 s later; the breadcrumb is ${after.state}`;
-  assert(after.state === "refused", `${summary}, not refused (stateError ${JSON.stringify(after.stateError)})`);
-  assert(String(after.stateError).includes("changed_since_written"), `refused with ${JSON.stringify(clip(after.stateError ?? "", 200))}`);
-  return `${summary} (${clip(after.stateError ?? "", 80)})`;
+  assert((await crumbNow(crumb.id)).state === "refused", "the breadcrumb left refused while the file was changed");
+
+  // The planted bytes back: the sensor watches again, and says nothing of it.
+  const beforeRestore = await ids(crumb.tokenId);
+  writeFileSync(crumb.path, original);
+  await crumbIn(crumb.id, ["planted"], 30_000);
+  await sleep(6_000);
+  const after = await touches(beforeRestore);
+  assert(after.length === 0, `putting the bytes back gave ${after.length} incident(s): ${clip(JSON.stringify(after.map((i) => i.event.detail.access)))}`);
+  assert((await crumbNow(crumb.id)).state === "planted", "the breadcrumb did not stay planted once the bytes were back");
+  return (
+    `armed (atime behind mtime), cat: one incident ${read.id} bait_file_read on the breadcrumb's token, lastAccessAt set; ` +
+    `a line appended: one incident ${changes[0].id} bait_file_modified, refusal changed_since_written; breadcrumb refused ` +
+    `(${clip(refused.stateError ?? "", 60)}…), the file left as changed; the planted bytes put back: planted again, no new incident`
+  );
 }
 
 /** 10. A file already at the path: refused exists_not_ours by the agent; bytes and mtime unchanged. */
@@ -1040,6 +1096,29 @@ async function existingFileCheck() {
   );
 }
 
+/** Field names a breadcrumb row must never have. */
+const SECRET_FIELD = /^(password|passwordhmac|hmac|content|file|seed|key|keyid|sealed|secret)$/i;
+
+/** Every breadcrumb row (an object with id, kind, username and target) in every API answer the run read. */
+function breadcrumbRows() {
+  const out = [];
+  const walk = (v) => {
+    if (Array.isArray(v)) v.forEach(walk);
+    else if (v && typeof v === "object") {
+      if (typeof v.id === "string" && v.id.startsWith("brc_") && "username" in v && "target" in v) out.push(v);
+      Object.values(v).forEach(walk);
+    }
+  };
+  for (const text of apiReads) {
+    try {
+      walk(JSON.parse(text));
+    } catch {
+      // not JSON
+    }
+  }
+  return out;
+}
+
 /** 11. A viewer lists but cannot plant, retire, abandon or reveal; the admin's reveal equals the file and is audited without it. */
 async function accessCheck() {
   const crumb = await smbNoteCrumb();
@@ -1048,7 +1127,15 @@ async function accessCheck() {
   assert(list.status === 200 && Array.isArray(list.body) && list.body.some((c) => c.id === crumb.id), `the viewer's list: ${list.status}`);
   const all = await call("/api/v1/breadcrumbs", { key: viewer });
   assert(all.status === 200 && Array.isArray(all.body), `the viewer's /breadcrumbs: ${all.status}`);
-  for (const k of ["password", "content", "file", "hmac"]) assert(!(k in (list.body[0] ?? {})), `a listed breadcrumb has a ${k} field`);
+  // Every breadcrumb row any answer of the run has held (lists, plants, retires, abandons; the viewer's and the admin's).
+  await api("/api/v1/breadcrumbs");
+  await api(`/api/v1/agents/${state.a.id}/breadcrumbs`);
+  const crumbRows = breadcrumbRows();
+  assert(crumbRows.length > 0, "no breadcrumb row was read");
+  for (const row of crumbRows) {
+    const bad = Object.keys(row).filter((k) => SECRET_FIELD.test(k));
+    assert(bad.length === 0, `a breadcrumb row (${row.id}) has the field(s) ${bad.join(", ")}`);
+  }
   const refusals = [];
   const tries = [
     ["plant", `/api/v1/agents/${state.a.id}/breadcrumbs`, { kind: "credentials_note", path: join(A_HOME, "notes", "viewer.txt"), target: { agentId: state.b.id, tokenId: state.b.tokens.smb } }],
@@ -1079,7 +1166,8 @@ async function accessCheck() {
   const text = JSON.stringify(rows);
   for (const form of passwordForms(password)) assert(!text.includes(form), "an audit row holds the password");
   return (
-    `viewer: lists (${list.body.length} on A), no password field; plant, retire, abandon and reveal 403; ` +
+    `viewer: lists (${list.body.length} on A); none of the ${crumbRows.length} breadcrumb rows the run read has a secret field; ` +
+    `the viewer's plant, retire, abandon and reveal 403; ` +
     `admin reveal equals the password in ${rel(crumb.path)}; ${rows.length - rowsBefore} new breadcrumb.reveal audit row, without it`
   );
 }
@@ -1119,7 +1207,7 @@ function filesUnder(dir) {
 // ---------------------------------------------------------------- run
 
 say(
-  `breadcrumb checks: ${INSIDE ? `namespace (host ${NS_HOST}, loopback only)` : "HOST NETWORK (F0_E2E_ALLOW_HOST_NET=1)"}; ` +
+  `breadcrumb checks: namespace (host ${NS_HOST}, loopback only, /run covered, names from files); ` +
     `API :${API_PORT}, B (${B_HOST}) ssh :${SSH_PORT} smb :${SMB_PORT} rdp :${RDP_PORT}; temp directory ${TMP}`,
 );
 
@@ -1139,12 +1227,13 @@ try {
 let passed = 0;
 let ran = 0;
 let skipped = 0;
-const known = [];
 for (const [n, name, , fn] of toRun) {
   const missing = clientBins.get(n).filter(([, bin]) => !bin).map(([c]) => c);
   if (missing.length > 0) {
-    say(`SKIP ${n} ${name}: ${missing.join(", ")} not installed`);
-    skipped++;
+    const verdictOf = missingClients(n, name, missing);
+    say(verdictOf.line);
+    if (verdictOf.fail) ran++;
+    else skipped++;
     continue;
   }
   ran++;
@@ -1158,12 +1247,7 @@ for (const [n, name, , fn] of toRun) {
     say(`PASS ${n} ${name} — ${await fn(bin)} (${((Date.now() - t0) / 1000).toFixed(0)} s)`);
     passed++;
   } catch (err) {
-    if (err instanceof KnownFailure) {
-      say(`KNOWN ${n} ${name} — ${err.message}; known failure: ${err.reason}`);
-      known.push(n);
-    } else {
-      say(`FAIL ${n} ${name} — ${err instanceof Error ? err.message : String(err)}`);
-    }
+    say(`FAIL ${n} ${name} — ${err instanceof Error ? err.message : String(err)}`);
   }
 }
 
@@ -1187,38 +1271,53 @@ if (!setupError && state.a) {
     sweepFailures.push(`the final reads failed (${clip(err instanceof Error ? err.message : String(err))})`);
   }
 }
-// A control: the search finds the passwords where they are known to be, in the files planted on A.
-if (state.crumbs.size > 0 && PASSWORDS.size > 0) {
-  let onDisk = [];
-  try {
-    onDisk = filesUnder(A_HOME).filter(([p]) => [...state.crumbs.values()].some((c) => c.path === p));
-  } catch {
-    // reported below as found in none
-  }
-  const found = [...PASSWORDS].filter((p) => onDisk.some(([, bytes]) => passwordForms(p).some((f) => bytes.includes(f)))).length;
-  if (onDisk.length > 0 && found === 0) sweepFailures.push(`the search found no password in the ${onDisk.length} breadcrumb files on A, which hold them`);
-  else say(`passwords: the search finds ${found} of them in the ${onDisk.length} breadcrumb files still on A (they hold them by design)`);
+/** How many of the run's passwords `source` holds, in any form passwordForms knows. */
+const passwordsIn = (source) => {
+  const raw = Buffer.isBuffer(source) ? source : Buffer.from(source, "utf8");
+  return [...PASSWORDS].filter((p) => passwordForms(p).some((f) => raw.includes(f))).length;
+};
+// A control: the search finds the passwords where they are known to be, in
+// the files the agent planted (breadcrumbs that reached `planted`; a refused
+// one's path holds someone else's file).
+const plantedFiles = [...state.planted].map((id) => state.crumbs.get(id)?.path).filter((p) => p && existsSync(p));
+if (plantedFiles.length > 0 && PASSWORDS.size > 0) {
+  const found = passwordsIn(Buffer.concat(plantedFiles.map((p) => readFileSync(p))));
+  if (found === 0) sweepFailures.push(`the search found no password in the ${plantedFiles.length} planted breadcrumb files on A, which hold them`);
+  else say(`passwords: the search finds ${found} of them in the ${plantedFiles.length} planted breadcrumb files still on A (they hold them by design)`);
+} else {
+  say("passwords: no planted breadcrumb file is left on A: the search's control (finding them where they are) was not run");
 }
 const sources = [
   ["the API answers", apiReads.join("\n")],
   ["the webhook requests", Buffer.concat(received.flatMap((r) => [Buffer.from(`${r.path}\n${JSON.stringify(r.headers)}\n`), r.raw]))],
   ["the printed output", printed.join("\n")],
+  ["the text given to be printed, before redaction", unredacted.join("\n")],
 ];
 for (const logName of logs.keys()) sources.push([`the ${logName} log`, readLog(logName)]);
+// Both agents' state directories (keys, manifest, spool), file by file.
+const stateFiles = [];
+for (const [who, home] of [["A", A_HOME], ["B", B_HOME]]) {
+  try {
+    for (const [p, bytes] of filesUnder(join(home, ".f0-deception"))) stateFiles.push([`agent ${who}'s ${p.slice(home.length + 1)}`, bytes]);
+  } catch (err) {
+    if (err?.code !== "ENOENT") sweepFailures.push(`agent ${who}'s state directory could not be read (${err?.code ?? err})`);
+  }
+}
+sources.push(...stateFiles);
+say(`state directories at the end: ${stateFiles.map(([where, bytes]) => `${where} (${bytes.length} B)`).join(", ") || "none"}`);
 for (const [where, source] of sources) {
-  const raw = Buffer.isBuffer(source) ? source : Buffer.from(source, "utf8");
-  let n = 0;
-  for (const p of PASSWORDS) if (passwordForms(p).some((f) => raw.includes(f))) n++;
+  const n = passwordsIn(source);
   if (n > 0) sweepFailures.push(`${n} password(s) in ${where}`);
 }
 say(
   sweepFailures.length > 0
     ? `FAIL passwords — ${sweepFailures.join("; ")}`
     : `passwords: none of the run's ${PASSWORDS.size} passwords (clear, UTF-16LE, hex, base64 at 3 alignments) in ` +
-        `${apiReads.length} API answers, ${received.length} webhook requests, the logs of ${[...logs.keys()].join(", ")}, or this output`,
+        `${apiReads.length} API answers, ${received.length} webhook requests, the logs of ${[...logs.keys()].join(", ")}, ` +
+        `the ${stateFiles.length} files of both agents' state directories, or this output`,
 );
 
-if (passed + known.length < ran) {
+if (passed < ran) {
   for (const logName of logs.keys()) sayErr(`\n--- last lines of ${logName} log ---\n${lastLines(readLog(logName), 15)}`);
 }
 
@@ -1258,7 +1357,7 @@ say(
     : `names: none of this machine's ${NAMES.length} host and login names (as text, UTF-16LE, hex or base64) in the incidents, ` +
         `the logs, both agents' state directories, client output and this output${shortNote}`,
 );
-if (known.length > 0) say(`known failures (reported, not counted as passed): ${known.join(", ")}`);
 say(`(${((Date.now() - STARTED) / 1000).toFixed(0)} s)`);
-say(`${passed} of ${ran} passed, ${skipped} skipped${known.length > 0 ? `, ${known.length} known failure(s)` : ""}`);
-process.exit(passed + known.length === ran && leaks.length === 0 && sweepFailures.length === 0 ? 0 : 1);
+const { line: lastLine, code } = verdict({ passed, ran, skipped, clean: leaks.length === 0 && sweepFailures.length === 0 });
+say(lastLine);
+process.exit(code);

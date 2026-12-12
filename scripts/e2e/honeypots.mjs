@@ -18,8 +18,9 @@
  *   node scripts/e2e/honeypots.mjs 2 3    # only some checks (1-3; anything else exits 2)
  *
  * Checks (a check whose client is not on PATH prints SKIP and does not fail
- * the run; the last line is "<passed> of <run> passed, <skipped> skipped"
- * and the exit code is 1 when a check that ran failed):
+ * the run, unless F0_E2E_REQUIRE_CLIENTS=1 makes it a FAIL; the last line is
+ * "<passed> of <run> passed, <skipped> skipped" and the exit code is 1 when
+ * a check that ran failed, or when no check ran):
  *   1 xfreerdp3 +auth-only: the Connection Request's cookie and the CredSSP
  *     credentials are reported, the NTLM response only in the vault; the
  *     certificate's key is stored 0600
@@ -28,13 +29,14 @@
  *     key trusted again; nothing written on this host
  *
  * Network isolation (netns.mjs). Everything runs inside a private network namespace:
- * the script starts itself again under `unshare -rnu` (a user, network and
- * UTS namespace), brings `lo` up and names the namespace's host `ws01`,
+ * the script starts itself again under `unshare -rnmu` (a user, network,
+ * mount and UTS namespace, with /run covered and names resolved from files
+ * only), brings `lo` up and names the namespace's host `ws01`,
  * because xfreerdp3 and smbclient write the system's host name into their
  * NTLM messages. The API and the sensors listen on all interfaces of that
  * namespace, which has only its own loopback: nothing outside it can reach
- * them, and they reach nothing outside it. It needs util-linux `unshare`,
- * iproute2 `ip`, `hostname` and unprivileged user namespaces. Where those
+ * them, and they reach nothing outside it. It needs util-linux `unshare`
+ * and `mount`, iproute2 `ip`, `hostname` and unprivileged user namespaces. Where those
  * are not available it refuses (exit 2) unless F0_E2E_ALLOW_HOST_NET=1 is
  * set (for a disposable CI runner): it then runs on the host's network, the
  * API and the sensors listening on all of its interfaces on random ports,
@@ -58,7 +60,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, 
 import net from "node:net";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { MIN_NAME, enterPrivateNetns, foldAscii, nameForms, namesToSearch, onPath } from "./netns.mjs";
+import { MIN_NAME, enterPrivateNetns, foldAscii, missingClients, nameForms, namesToSearch, onPath, verdict } from "./netns.mjs";
 import { ROOT, configure, createStack, exited, freeTcpPort, guard, killTree, sleep, stopChild, waitUntil } from "./stack.mjs";
 
 const STARTED = Date.now();
@@ -564,8 +566,10 @@ let skipped = 0;
 for (const [n, name, client, fn] of toRun) {
   const bin = clientBin.get(n);
   if (!bin) {
-    say(`SKIP ${n} ${name}: ${client} is not installed`);
-    skipped++;
+    const missing = missingClients(n, name, [client]);
+    say(missing.line);
+    if (missing.fail) ran++;
+    else skipped++;
     continue;
   }
   ran++;
@@ -636,5 +640,6 @@ say(
     : `names: none of this machine's ${NAMES.length} host and login names (as text, UTF-16LE, hex or base64) in ${scanned}${shortNote}`,
 );
 say(`(${((Date.now() - STARTED) / 1000).toFixed(0)} s)`);
-say(`${passed} of ${ran} passed, ${skipped} skipped`);
-process.exit(passed === ran && leaks.length === 0 ? 0 : 1);
+const { line, code } = verdict({ passed, ran, skipped, clean: leaks.length === 0 });
+say(line);
+process.exit(code);
