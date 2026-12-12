@@ -2,7 +2,7 @@
  * Copyright 2026 The f0_hpot Authors
  * SPDX-License-Identifier: Apache-2.0
  */
-import { randomBytes, randomUUID } from "node:crypto";
+import { randomBytes, randomInt, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import dgram from "node:dgram";
 import { Writable } from "node:stream";
@@ -71,7 +71,7 @@ const ADDRESS_A = "203.0.113.10";
 const ADDRESS_B = "203.0.113.20";
 const B32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-const draw = (alphabet: string, n: number) => [...randomBytes(n)].map((b) => alphabet[b % alphabet.length]).join("");
+const draw = (alphabet: string, n: number) => Array.from({ length: n }, () => alphabet[randomInt(alphabet.length)]).join("");
 const awsArm = () => ({ accessKeyId: "AK" + "IA" + draw(B32, 16), secretAccessKey: draw(B64, 40) });
 const guid = () => {
   const h = randomBytes(16).toString("hex");

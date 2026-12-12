@@ -2,7 +2,7 @@
  * Copyright 2026 The f0_hpot Authors
  * SPDX-License-Identifier: Apache-2.0
  */
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomInt } from "node:crypto";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -34,7 +34,7 @@ import {
 // Keys are built at run time: the repository is scanned for secret-looking literals.
 const B32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-const draw = (alphabet: string, n: number) => [...randomBytes(n)].map((b) => alphabet[b % alphabet.length]).join("");
+const draw = (alphabet: string, n: number) => Array.from({ length: n }, () => alphabet[randomInt(alphabet.length)]).join("");
 const awsKey = () => ({ accessKeyId: "AK" + "IA" + draw(B32, 16), secretAccessKey: draw(B64, 40) });
 const guid = () => {
   const h = randomBytes(16).toString("hex");
@@ -511,7 +511,7 @@ const GUARD_RULES: [string, RegExp][] = [
   ["a query builder on the table", /\b(?:from|update|insert|delete|into|join|leftJoin|innerJoin|rightJoin|fullJoin)\s*\(\s*cloudDecoys\b/],
   [
     "SQL naming the table",
-    /\b(?:from|into|update|join|table)(?:\s|\/\*[\s\S]*?\*\/)+(?:["'`[]?\w+["'`\]]?\s*\.\s*)?["'`[]?cloud_decoys\b/i,
+    /\b(?:from|into|update|join|table)(?:\s|\/\*(?:[^*]|\*(?!\/))*\*\/)+(?:["'`[]?\w+["'`\]]?\s*\.\s*)?["'`[]?cloud_decoys\b/i,
   ],
   ["a secret column's additional data", /["'`]cloud_decoys["'`]\s*,\s*["'`](?:ingest_secret|key_secret)["'`]/],
   // The name is no English word: outside a comment and the allowed lines, no source has a reason to hold it.

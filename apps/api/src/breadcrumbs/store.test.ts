@@ -1167,7 +1167,7 @@ const GUARD_RULES: [string, RegExp][] = [
   ["a query builder on breadcrumbs", /\b(?:from|update|insert|delete|into|join|leftJoin|innerJoin|rightJoin|fullJoin)\s*\(\s*breadcrumbs\b/],
   [
     "SQL naming the table",
-    /\b(?:from|into|update|join|table)(?:\s|\/\*[\s\S]*?\*\/)+(?:["'`[]?\w+["'`\]]?\s*\.\s*)?["'`[]?breadcrumbs\b/i,
+    /\b(?:from|into|update|join|table)(?:\s|\/\*(?:[^*]|\*(?!\/))*\*\/)+(?:["'`[]?\w+["'`\]]?\s*\.\s*)?["'`[]?breadcrumbs\b/i,
   ],
   ["a secret column's additional data", /["'`]breadcrumbs["'`]\s*,\s*["'`](?:password|content)["'`]/],
 ];

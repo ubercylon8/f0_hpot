@@ -1,6 +1,6 @@
 // Copyright 2026 The f0_hpot Authors
 // SPDX-License-Identifier: Apache-2.0
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomInt } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { and, desc, eq } from "drizzle-orm";
 import type Database from "better-sqlite3";
@@ -905,7 +905,7 @@ describe("the heartbeat answer's bound", () => {
 // Keys are built at run time: the repository is scanned for secret-looking literals.
 const B32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-const draw = (alphabet: string, n: number) => [...randomBytes(n)].map((b) => alphabet[b % alphabet.length]).join("");
+const draw = (alphabet: string, n: number) => Array.from({ length: n }, () => alphabet[randomInt(alphabet.length)]).join("");
 const awsArm = () => ({ accessKeyId: "AK" + "IA" + draw(B32, 16), secretAccessKey: draw(B64, 40) });
 const guid = () => {
   const h = randomBytes(16).toString("hex");
