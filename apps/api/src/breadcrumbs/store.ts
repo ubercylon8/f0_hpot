@@ -283,7 +283,7 @@ export class BreadcrumbUsernameInUseError extends Error {
   }
 }
 
-/** A cloud breadcrumb for a cloud token that already backs one (in any state). */
+/** A cloud breadcrumb for a cloud token another holds (in any state; one released, its file never written, holds none). */
 export class BreadcrumbCloudTokenInUseError extends Error {
   constructor() {
     super("a breadcrumb already carries this cloud token's key");

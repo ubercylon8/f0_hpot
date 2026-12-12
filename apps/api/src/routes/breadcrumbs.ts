@@ -121,8 +121,8 @@ export const CLOUD_PLANT_MESSAGES = {
   },
   cloud_not_armed: "this cloud decoy is not armed: apply its module and paste the key back, then plant its key",
   cloud_token_in_use:
-    "a breadcrumb already carries this cloud token's key (retired or not): a key is planted in one place only; " +
-    "make a new cloud token for another breadcrumb",
+    "a breadcrumb already carries this cloud token's key (planted now, or at some time before): a key is planted in one place only; " +
+    "make a new cloud token for another host",
 } as const satisfies Partial<Record<CloudRefusal, unknown>>;
 
 /**

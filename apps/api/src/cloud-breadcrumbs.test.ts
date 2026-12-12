@@ -547,6 +547,22 @@ describe("planting a cloud breadcrumb", () => {
     expect((await plant(s, cloudPlant(b.id))).json()).toEqual(refusal);
   });
 
+  it("the refusals about a token a breadcrumb holds say what the code does", () => {
+    // Held by a breadcrumb planted now or before (one whose file was never written lets it go when it ends).
+    expect(CLOUD_PLANT_MESSAGES.cloud_token_in_use).toBe(
+      "a breadcrumb already carries this cloud token's key (planted now, or at some time before): a key is planted in one place only; " +
+        "make a new cloud token for another host",
+    );
+    expect(CLOUD_REFUSAL_MESSAGES.key_in_use).toBe(
+      "a breadcrumb carries this decoy's key (planted now, or at some time before), so the key cannot be replaced: make a new cloud token for a new key",
+    );
+    // Delete is refused while the breadcrumb is in any state but a final one.
+    expect(CLOUD_REFUSAL_MESSAGES.cloud_token_planted).toBe(
+      "a breadcrumb that is not retired, orphaned or abandoned carries this cloud token's key: retire it (or abandon its refused retirement) " +
+        "first, then delete the token (deleting it now would leave the key planted with nothing watching it)",
+    );
+  });
+
   it("two plants racing on one token: one wins", async () => {
     const s = await setup();
     const cloud = await armedToken(s, "aws");
