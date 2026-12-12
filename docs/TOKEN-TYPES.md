@@ -228,7 +228,11 @@ its module is applied.** An `aws_keys` or `azure_config` token is set up in
 two steps from its page: download its Terraform module and apply it, with
 your own credentials, in the AWS account or Entra ID tenant to watch; then
 paste back the key the module output. Until then the token is `not_armed`:
-it has no key to plant or download, and nothing to report. The platform
+it has no key to plant or download (the credentials download answers
+`409 not_armed`), and nothing to report. Once the key is pasted back it is
+`armed`, with the key id and when. A key of the wrong shape is refused
+`400 invalid_key`, which names the field and the shape it needs, never the
+value. The platform
 creates nothing in your cloud, holds no credential of it, and makes no
 request to a cloud provider: the key is checked by its shape alone, and
 your cloud posts each use of it to the gateway. The permissions, refusals
@@ -297,8 +301,10 @@ are not supported).
 or not, in the module's region; IAM calls and calls to STS's global
 endpoint, which CloudTrail records in `us-east-1` (the module adds rules
 there when its region is another); and calls made with temporary
-credentials the key obtained from `sts:GetSessionToken`, whose key id is
-another (`keyMatches: false`). **Not reported:** calls in any other
+credentials the key obtained from `sts:GetSessionToken`. `keyMatches` says
+whether the event named the armed key id: `false` for such temporary
+credentials, whose key id is another, and `null` when the event did not
+state a key. **Not reported:** calls in any other
 region; data events (S3 object reads and writes, for example) your trail
 does not log; a key that is only tested offline. Whether a call AWS denied
 reaches EventBridge, AWS's documentation does not say. Events over 5 a
