@@ -162,13 +162,18 @@ export function plantableFile(
   return { filename: row.filename, contentType: row.contentType, data: Buffer.from(row.data, "base64").toString("base64") };
 }
 
+/** Cloud tokens whose key did not open, said once each while the process runs (bounded). */
+const unopenedLogged = new Set<string>();
+const MAX_UNOPENED_LOGGED = 1000;
+
 /**
  * The bytes (standard padded base64) of the file a token plants as a decoy
  * file: a cloud token's armed credentials file, rendered from the sealed
  * store with its default profile (and, for AWS, the region line its module
  * watches); any other token's plantableFile. null when there is none, or
- * when a cloud token's key does not open (SealError): the file is left out,
- * and no secret is named anywhere.
+ * when a cloud token's key does not open (SealError): the file is left out
+ * (`no_file`), and one warning names the token, once per token while the
+ * process runs, never a secret or a sealed value.
  */
 function fileToPlant(db: DbOrTx, sealer: Sealer, tokenId: string, tokenType: string): string | null {
   if (!isCloudTokenType(tokenType)) return plantableFile(db, tokenId, tokenType)?.data ?? null;
@@ -176,8 +181,14 @@ function fileToPlant(db: DbOrTx, sealer: Sealer, tokenId: string, tokenType: str
     const file = cloudCredentialsFile(db, sealer, tokenId, {});
     return file === null ? null : Buffer.from(file.body, "utf8").toString("base64");
   } catch (err) {
-    if (err instanceof SealError) return null;
-    throw err;
+    if (!(err instanceof SealError)) throw err;
+    if (!unopenedLogged.has(tokenId)) {
+      if (unopenedLogged.size >= MAX_UNOPENED_LOGGED) unopenedLogged.clear();
+      unopenedLogged.add(tokenId);
+      // To the console, as the cloud store's own line for an ingest secret that does not open.
+      console.warn(`cloud token ${tokenId}: its cloud key does not open; check the data key`);
+    }
+    return null;
   }
 }
 

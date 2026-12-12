@@ -503,6 +503,10 @@ export function migrate(db: Db): void {
       created_at TEXT NOT NULL
     );
   `);
+  // A random value drawn at each arming (no secret, nothing derived from
+  // one): the credentials file's version changes with every arming, even two
+  // in one millisecond with one key id (cloud/store.ts, cloudFileVersion).
+  addColumnIfMissing(client, "cloud_decoys", "arm_nonce", "arm_nonce TEXT");
   // The provider's identity of each verified cloud event recorded (defined,
   // read and written only in cloud/store.ts): a digest, no secret. It goes
   // with its incident; the unique index is the duplicate lookup at ingest.

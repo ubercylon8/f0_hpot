@@ -312,7 +312,7 @@ describe("the cloud store", () => {
     expect(cloudModuleInput(db, sealer, id)).toBeNull();
   });
 
-  it("cloudFileVersion is the arming's time and key id: no secret, null until armed, new at each arming", () => {
+  it("cloudFileVersion is new at each arming: no secret, null until armed", () => {
     const { db, sealer } = memory();
     const id = tokenId();
     expect(cloudFileVersion(db, id)).toBeNull();
@@ -321,7 +321,7 @@ describe("the cloud store", () => {
     const key = awsKey();
     armCloudDecoy(db, sealer, id, key, NOW);
     const first = cloudFileVersion(db, id);
-    expect(first).toBe(`${NOW.toISOString()} ${key.accessKeyId}`);
+    expect(first).toMatch(new RegExp(`^${NOW.toISOString()} ${key.accessKeyId} [0-9a-f]{32}$`));
     // Another key armed in the same millisecond, and the same key armed again later: each a new version.
     const again = awsKey();
     armCloudDecoy(db, sealer, id, again, NOW);
@@ -338,10 +338,32 @@ describe("the cloud store", () => {
     ensureCloudDecoy(db, sealer, azure, "azure", NOW);
     const az = azureKey();
     armCloudDecoy(db, sealer, azure, az, NOW);
-    expect(cloudFileVersion(db, azure)).toBe(`${NOW.toISOString()} ${az.clientId}`);
+    expect(cloudFileVersion(db, azure)).toMatch(new RegExp(`^${NOW.toISOString()} ${az.clientId} [0-9a-f]{32}$`));
     expect(cloudFileVersion(db, azure)).not.toContain(az.clientSecret);
     db.transaction((tx) => deleteCloudDecoy(tx, azure));
     expect(cloudFileVersion(db, azure)).toBeNull();
+  });
+
+  it("two armings at the same time with the same key id and another secret are two versions", () => {
+    const { db, sealer } = memory();
+    const id = tokenId();
+    ensureCloudDecoy(db, sealer, id, "aws", NOW);
+    const key = awsKey();
+    const versions = new Set<string | null>();
+    for (let i = 0; i < 5; i++) {
+      armCloudDecoy(db, sealer, id, { ...key, secretAccessKey: awsKey().secretAccessKey }, NOW);
+      expect(rowOf(db, id)?.["armed_at"]).toBe(NOW.toISOString());
+      versions.add(cloudFileVersion(db, id));
+    }
+    expect(versions.size).toBe(5);
+    // The nonce is drawn, never derived from the secret: the same secret again is a new version too.
+    armCloudDecoy(db, sealer, id, key, NOW);
+    const a = cloudFileVersion(db, id);
+    armCloudDecoy(db, sealer, id, key, NOW);
+    expect(cloudFileVersion(db, id)).not.toBe(a);
+    // A row armed before the nonce existed keeps the version it had.
+    clientOf(db).prepare("UPDATE cloud_decoys SET arm_nonce = NULL WHERE token_id = ?").run(id);
+    expect(cloudFileVersion(db, id)).toBe(`${NOW.toISOString()} ${key.accessKeyId}`);
   });
 });
 
@@ -443,6 +465,7 @@ describe("the migration", () => {
       "tenant_id",
       "armed_at",
       "created_at",
+      "arm_nonce",
     ]);
     expect(c.pragma("foreign_key_list(cloud_decoys)")).toEqual([]);
     const sealer = initSealing(db, { F0_MASTER_KEY: masterKey() }, NOW);
@@ -467,7 +490,10 @@ describe("the migration", () => {
 
 /** Sources that may name the table, and only on these lines: the migration's DDL, the sealing list. */
 const GUARD_ALLOWED_LINES: Record<string, RegExp[]> = {
-  "db/index.ts": [/^\s*CREATE TABLE IF NOT EXISTS cloud_decoys \($/],
+  "db/index.ts": [
+    /^\s*CREATE TABLE IF NOT EXISTS cloud_decoys \($/,
+    /^\s*addColumnIfMissing\(client, "cloud_decoys", "arm_nonce", "arm_nonce TEXT"\);$/,
+  ],
   "sealed-columns.ts": [/^\s*textColumn\("cloud_decoys", "(?:ingest_secret|key_secret)", "token_id"\),$/],
 };
 const GUARD_EXEMPT = new Set(["cloud/store.ts"]);
@@ -563,6 +589,8 @@ describe("the cloud secrets are reachable only through the store", () => {
     expect(callers("cloudCredentialsFile")).toEqual(["decoy-files.ts", "routes/breadcrumbs.ts", "routes/cloud.ts"]);
     // The breadcrumb reveal alone answers the key's secret itself.
     expect(callers("cloudKeySecretForReveal")).toEqual(["routes/breadcrumbs.ts"]);
+    // The heartbeat alone reaches the opened key through deliverSensorConfig's owed files (owed[].load()).
+    expect(callers("deliverSensorConfig").filter((rel) => rel !== "decoy-files.ts")).toEqual(["routes/agents.ts"]);
     // Ingest alone compares a presented secret with the ingest secret.
     expect(callers("cloudSecretVerdict")).toEqual(["routes/tokens.ts"]);
   });

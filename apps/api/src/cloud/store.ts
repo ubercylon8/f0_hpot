@@ -71,6 +71,9 @@ import { aadFor, SealError, type Sealer } from "../sealing.js";
  * - `key_id`: the armed key's id (AWS access key id, Azure client id), shown
  *   in the token's status; `key_secret`, sealed; `tenant_id` (Azure only);
  *   `armed_at`. All four null until the decoy is armed.
+ * - `arm_nonce`: 16 random bytes, hex, drawn at each arming (never from the
+ *   key): part of the credentials file's version (cloudFileVersion). Null
+ *   in a row armed before it existed.
  */
 const cloudDecoys = sqliteTable("cloud_decoys", {
   tokenId: text("token_id").primaryKey(),
@@ -82,6 +85,7 @@ const cloudDecoys = sqliteTable("cloud_decoys", {
   tenantId: text("tenant_id"),
   armedAt: text("armed_at"),
   createdAt: text("created_at").notNull(),
+  armNonce: text("arm_nonce"),
 });
 
 const ingestAad = (tokenId: string) => aadFor("cloud_decoys", "ingest_secret", tokenId);
@@ -193,6 +197,7 @@ export function armCloudDecoy(db: DbOrTx, sealer: Sealer, tokenId: string, key: 
       keySecret: sealer.seal(fields.secret, keyAad(tokenId)),
       tenantId: fields.tenantId,
       armedAt: now.toISOString(),
+      armNonce: randomBytes(16).toString("hex"),
     })
     .where(eq(cloudDecoys.tokenId, tokenId))
     .run();
@@ -384,20 +389,23 @@ export function recordCloudEvent(tx: DbOrTx, tokenId: string, eventKey: string, 
 // Decoy files (Task 6)
 
 /**
- * The version of the token's credentials file: the time it was armed and
- * the armed key's id (`<armed_at> <key id>`), or null when the token has
- * no row or is not armed. It names no secret; each arming gives a new one.
+ * The version of the token's credentials file: the time it was armed, the
+ * armed key's id and the arming's random nonce (`<armed_at> <key id>
+ * <nonce>`; a row armed before the nonce existed has none), or null when
+ * the token has no row or is not armed. It names no secret and is derived
+ * from none; each arming gives a new one, even two in one millisecond with
+ * one key id.
  * The decoy files key the hash they keep for the file by it (decoy-files.ts),
  * so a re-armed key is measured and served again.
  */
 export function cloudFileVersion(db: DbOrTx, tokenId: string): string | null {
   const row = db
-    .select({ keyId: cloudDecoys.keyId, armedAt: cloudDecoys.armedAt })
+    .select({ keyId: cloudDecoys.keyId, armedAt: cloudDecoys.armedAt, armNonce: cloudDecoys.armNonce })
     .from(cloudDecoys)
     .where(eq(cloudDecoys.tokenId, tokenId))
     .get();
   if (row === undefined || row.keyId === null || row.armedAt === null) return null;
-  return `${row.armedAt} ${row.keyId}`;
+  return row.armNonce === null ? `${row.armedAt} ${row.keyId}` : `${row.armedAt} ${row.keyId} ${row.armNonce}`;
 }
 
 // ---------------------------------------------------------------------------

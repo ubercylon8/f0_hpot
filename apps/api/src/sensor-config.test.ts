@@ -1,7 +1,7 @@
 // Copyright 2026 The f0_hpot Authors
 // SPDX-License-Identifier: Apache-2.0
 import { createHash, randomBytes } from "node:crypto";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { and, desc, eq } from "drizzle-orm";
 import type Database from "better-sqlite3";
 import type { FastifyInstance, LightMyRequestResponse } from "fastify";
@@ -1055,6 +1055,55 @@ describe("cloud tokens as decoy files", () => {
     expect(warnings.join("\n")).not.toContain(key.secretAccessKey);
   });
 
+  it("a key that does not open is said once per token, by its id, with no secret", async () => {
+    const { db, save, beatWith, mkToken, arm, stored } = await cloudSetup();
+    const aws = await mkToken("aws_keys");
+    const key = awsArm();
+    await arm(aws, key);
+    expect((await save([{ kind: "smb", config: { files: [{ name: "credentials", token_id: aws }] } }])).statusCode).toBe(200);
+    const client = (db as unknown as { $client: Database.Database }).$client;
+    const sealed = (client.prepare("SELECT key_secret FROM cloud_decoys WHERE token_id = ?").get(aws) as { key_secret: string }).key_secret;
+    client.prepare("UPDATE cloud_decoys SET key_secret = ? WHERE token_id = ?").run(`${SEALED_PREFIX}nokey:AAAA:AAAA`, aws);
+    forgetDecoyHash(aws);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      for (let i = 0; i < 3; i++) {
+        expect((await beatWith({ decoy_have: [] })).statusCode).toBe(200);
+        forgetDecoyHash(aws);
+      }
+      expect((await stored())[0]?.undelivered).toEqual([{ name: "credentials", reason: "no_file" }]);
+      const lines = warn.mock.calls.map((c) => c.map(String).join(" ")).filter((l) => l.includes(aws));
+      expect(lines).toEqual([`cloud token ${aws}: its cloud key does not open; check the data key`]);
+      const all = warn.mock.calls.map((c) => c.map(String).join(" ")).join("\n");
+      expect(all).not.toContain(key.secretAccessKey);
+      expect(all).not.toContain(sealed);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("re-armed in the same millisecond with the same key id, the bytes served match their sha256", async () => {
+    const { db, save, beatWith, mkToken, arm, filesOf } = await cloudSetup();
+    const aws = await mkToken("aws_keys");
+    const first = awsArm();
+    await arm(aws, first);
+    expect((await save([{ kind: "smb", config: { files: [{ name: "credentials", token_id: aws }] } }])).statusCode).toBe(200);
+    const [one] = filesOf(await beatWith({ decoy_have: [] }));
+    expect(one?.["sha256"]).toBe(sha256Of(String(one?.["data"])));
+    const client = (db as unknown as { $client: Database.Database }).$client;
+    const armedAt = (client.prepare("SELECT armed_at FROM cloud_decoys WHERE token_id = ?").get(aws) as { armed_at: string }).armed_at;
+    // The same key id with another secret, armed at the same instant (the time set back to the first arming's).
+    const second = { accessKeyId: first.accessKeyId, secretAccessKey: awsArm().secretAccessKey };
+    await arm(aws, second);
+    client.prepare("UPDATE cloud_decoys SET armed_at = ? WHERE token_id = ?").run(armedAt, aws);
+    const [two] = filesOf(await beatWith({ decoy_have: [] }));
+    const body = Buffer.from(String(two?.["data"]), "base64").toString();
+    expect(body).toContain(second.secretAccessKey);
+    expect(body).not.toContain(first.secretAccessKey);
+    expect(two?.["sha256"]).toBe(sha256Of(String(two?.["data"])));
+    expect(two?.["sha256"]).not.toBe(one?.["sha256"]);
+  });
+
   it("a revoked or paused armed token is left out as token_inactive", async () => {
     const { db, save, beatWith, mkToken, arm, filesOf, stored, revoke } = await cloudSetup();
     const revoked = await mkToken("aws_keys");
@@ -1114,6 +1163,21 @@ describe("deployment", () => {
     ] as const) {
       expect(buildDeployment(db, id, type)).toBeNull();
     }
+
+    // Revoked or paused, still this refusal (never the generic one for a token that is not active), and nothing written.
+    const revoked = await mkToken("aws_keys");
+    const paused = await mkToken("azure_config");
+    await arm(revoked, awsArm());
+    await arm(paused, azureArm());
+    db.update(tokens).set({ status: "revoked" }).where(eq(tokens.id, revoked)).run();
+    db.update(tokens).set({ status: "paused" }).where(eq(tokens.id, paused)).run();
+    for (const id of [revoked, paused]) {
+      const res = await deploy(id);
+      expect(res.statusCode, id).toBe(409);
+      expect(res.json()).toEqual(NOT_DEPLOYABLE);
+    }
+    expect(db.select().from(agentDeployments).all()).toEqual([]);
+    expect(db.select().from(agentTokens).where(eq(agentTokens.agentId, fixture.agentId)).all()).toEqual([]);
 
     // Every other type still deploys.
     const res = await deploy(await mkToken("word_doc"));
