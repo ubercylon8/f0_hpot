@@ -28,3 +28,12 @@ bc947435e67bafb1defba946eae3717afa221962:packages/shared/src/token.ts:generic-ap
 6ce9301d0b376c3815bf179b6295c1687942f40a:agent/internal/sensors/decoyfs.go:generic-api-key:29
 9688f9faa4885fbd22b25d88eefba061f5d22b4f:apps/api/src/retention.test.ts:generic-api-key:42
 3ed85620609e82c7c3c0884ec4d71d2cc6fb488d:deploy/install-lib.test.mjs:generic-api-key:136
+
+# "AKIAEXAMPLEEXAMPLE23" — a made-up AWS key id in a console unit test
+# (aws-access-token rule), replaced in the next commit by AKIAIOSFODNN7EXAMPLE.
+96e35d080597b3869fda6d00ef0c09dc8b727bdd:apps/web/src/lib/cloud.test.ts:aws-access-token:33
+96e35d080597b3869fda6d00ef0c09dc8b727bdd:apps/web/src/lib/cloud.test.ts:aws-access-token:109
+96e35d080597b3869fda6d00ef0c09dc8b727bdd:apps/web/src/lib/cloud.test.ts:aws-access-token:166
+96e35d080597b3869fda6d00ef0c09dc8b727bdd:apps/web/src/lib/cloud.test.ts:aws-access-token:168
+96e35d080597b3869fda6d00ef0c09dc8b727bdd:apps/web/src/lib/cloud.test.ts:aws-access-token:173
+96e35d080597b3869fda6d00ef0c09dc8b727bdd:apps/web/src/lib/cloud.test.ts:aws-access-token:212

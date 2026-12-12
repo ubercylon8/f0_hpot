@@ -30,7 +30,7 @@ import {
 const armed: CloudDecoyStatus = {
   provider: "aws",
   state: "armed",
-  keyId: "AKIAEXAMPLEEXAMPLE23",
+  keyId: "AKIAIOSFODNN7EXAMPLE",
   armedAt: "2026-12-12T10:00:00.000Z",
   breadcrumbId: null,
 };
@@ -106,7 +106,7 @@ describe("the word lists", () => {
 describe("the state line", () => {
   it("says the table's words, with the key id and time when armed", () => {
     expect(cloudStateLine(notArmed)).toBe("Not armed: apply the module and paste the key back. Until then nothing can use this decoy.");
-    expect(cloudStateLine(armed, () => "Dec 12, 2026, 10:00 AM")).toBe("Armed with key AKIAEXAMPLEEXAMPLE23 since Dec 12, 2026, 10:00 AM.");
+    expect(cloudStateLine(armed, () => "Dec 12, 2026, 10:00 AM")).toBe("Armed with key AKIAIOSFODNN7EXAMPLE since Dec 12, 2026, 10:00 AM.");
     expect(cloudStateLine({ ...armed, keyId: null, armedAt: null }, () => "x")).toBe("Armed with key not stated since a time not stated.");
   });
 });
@@ -163,14 +163,14 @@ describe("takeArmBody", () => {
   }
 
   it("reads the AWS fields, trimmed, and empties the secret field at once", () => {
-    const f = fields({ accessKeyId: " AKIAEXAMPLEEXAMPLE23\n", secretAccessKey: "pasted-value-of-forty-characters-xxxxxxx\n" });
+    const f = fields({ accessKeyId: " AKIAIOSFODNN7EXAMPLE\n", secretAccessKey: "pasted-value-of-forty-characters-xxxxxxx\n" });
     expect(takeArmBody("aws", f.get)).toEqual({
-      accessKeyId: "AKIAEXAMPLEEXAMPLE23",
+      accessKeyId: "AKIAIOSFODNN7EXAMPLE",
       secretAccessKey: "pasted-value-of-forty-characters-xxxxxxx",
     });
     expect(f.inputs.get("secretAccessKey")?.value).toBe("");
     // The key id is no secret: it stays, so a refused shape can be corrected.
-    expect(f.inputs.get("accessKeyId")?.value).toBe(" AKIAEXAMPLEEXAMPLE23\n");
+    expect(f.inputs.get("accessKeyId")?.value).toBe(" AKIAIOSFODNN7EXAMPLE\n");
   });
 
   it("reads the Azure fields and empties the client secret", () => {
@@ -209,7 +209,7 @@ describe("cloudTokenOptions: the breadcrumb form's cloud tokens", () => {
   it("lists only an armed, active token of the kind's provider that backs no breadcrumb", () => {
     expect(cloudTokenOptions(tokens, "aws_profile").map((o) => o.id)).toEqual(["armedfree222"]);
     expect(cloudTokenOptions(tokens, "azure_profile").map((o) => o.id)).toEqual(["azurearmed22"]);
-    expect(cloudTokenOptions(tokens, "aws_profile")[0]?.keyId).toBe("AKIAEXAMPLEEXAMPLE23");
+    expect(cloudTokenOptions(tokens, "aws_profile")[0]?.keyId).toBe("AKIAIOSFODNN7EXAMPLE");
   });
 });
 
