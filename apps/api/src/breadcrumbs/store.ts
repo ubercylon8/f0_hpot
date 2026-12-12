@@ -1071,3 +1071,89 @@ export function rekeyBreadcrumbs(
   });
   return { rekeyed, unreadable, verified, ...(contentUnreadable.length > 0 ? { contentUnreadable } : {}) };
 }
+
+// ---------------------------------------------------------------------------
+// Attribution at ingest (Task 10; its one caller is breadcrumbs/attribute.ts)
+
+/**
+ * The breadcrumbs planted for `targetTokenId` under this user name (folded),
+ * in the order findBreadcrumbByTargetUser picks from: the one in a state
+ * that is not final first (there is at most one), then the newest final
+ * ones; at most `limit` (1 to 16, default 2). Two rows mean the name alone
+ * does not say which breadcrumb a capture came from.
+ */
+export function breadcrumbsByTargetUser(db: DbOrTx, targetTokenId: string, username: string, limit = 2): BreadcrumbRecord[] {
+  return db
+    .select(RECORD_COLUMNS)
+    .from(breadcrumbs)
+    .where(and(eq(breadcrumbs.targetTokenId, targetTokenId), eq(breadcrumbs.usernameFolded, foldUsername(username))))
+    .orderBy(sql`${breadcrumbs.state} IN ('retired', 'orphaned', 'abandoned')`, desc(breadcrumbs.createdAt), desc(breadcrumbs.id))
+    .limit(Math.max(1, Math.min(MAX_PASSWORD_CANDIDATES, Math.floor(limit))))
+    .all();
+}
+
+/**
+ * What the NTLM check is given for a slot no candidate fills, or whose
+ * sealed password does not open: a verification is still run on it, and its
+ * answer is never taken. Any value of a candidate's length does.
+ */
+const PADDING_CANDIDATE = "p".repeat(24);
+
+/**
+ * The breadcrumb whose password computes `capture`'s NTLM response, or
+ * null. The candidates are the breadcrumbs with the capture's user name
+ * (folded), under `key`, not marked unusable (a `password_unusable` row
+ * never matches), in any state: those planted for `targetTokenId` first,
+ * then the newest; at most MAX_PASSWORD_CANDIDATES. Each one's password is
+ * opened here and handed to `verify` (ntlm-verify.ts, verifyNtlmResponse),
+ * and goes no further: the answer is a BreadcrumbRecord, without it.
+ *
+ * Constant in shape: when the user name could be a breadcrumb's
+ * (BREADCRUMB_USERNAME, folded), `verify` runs exactly
+ * MAX_PASSWORD_CANDIDATES times, on PADDING_CANDIDATE for the slots no
+ * candidate fills and for a password that does not open, and runs on after
+ * a match; so the time it takes does not say how many breadcrumbs hold the
+ * name. A name no breadcrumb can hold runs nothing. A password that does
+ * not open is named to `warn` by row id (no value) and skipped; another
+ * error throws.
+ */
+export function findBreadcrumbByNtlmResponse<C extends { user: string }>(
+  db: DbOrTx,
+  sealer: Sealer,
+  key: BreadcrumbKey,
+  capture: C,
+  targetTokenId: string,
+  verify: (capture: C, password: string) => boolean,
+  warn: (message: string) => void,
+): BreadcrumbRecord | null {
+  const folded = foldUsername(capture.user);
+  if (!BREADCRUMB_USERNAME.test(folded)) return null;
+  const rows = db
+    .select({ ...RECORD_COLUMNS, sealed: breadcrumbs.password })
+    .from(breadcrumbs)
+    .where(
+      and(eq(breadcrumbs.usernameFolded, folded), eq(breadcrumbs.hmacKeyId, key.id), isNull(breadcrumbs.passwordUnusable)),
+    )
+    .orderBy(sql`${breadcrumbs.targetTokenId} = ${targetTokenId} DESC`, desc(breadcrumbs.createdAt), desc(breadcrumbs.id))
+    .limit(MAX_PASSWORD_CANDIDATES)
+    .all();
+  let found: BreadcrumbRecord | null = null;
+  for (let slot = 0; slot < MAX_PASSWORD_CANDIDATES; slot++) {
+    const row = rows[slot];
+    let candidate: string | null = null;
+    if (row !== undefined) {
+      try {
+        candidate = sealer.open(row.sealed, aadFor("breadcrumbs", "password", row.id));
+      } catch (err) {
+        if (!(err instanceof SealError)) throw err;
+        warn(`breadcrumb ${row.id}: its sealed password does not open; left out of an NTLM check`);
+      }
+    }
+    const verified = verify(capture, candidate ?? PADDING_CANDIDATE);
+    if (verified && candidate !== null && row !== undefined && found === null) {
+      const { sealed: _sealed, ...record } = row;
+      found = record;
+    }
+  }
+  return found;
+}
