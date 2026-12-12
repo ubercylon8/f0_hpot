@@ -41,6 +41,18 @@ export const triggerEventSchema = z.object({
 export type TriggerEvent = z.infer<typeof triggerEventSchema>;
 
 /**
+ * A gateway's or a console key's event as the API stores and returns it:
+ * the reported event, whose `sourceIp` may be absent. A cloud decoy's
+ * `key_used` whose event stated no usable caller address is stored without
+ * one (apps/api/src/cloud/ingest.ts; the gateway's own address is then in
+ * `detail.cloud.forwarder`): a reader says "source not stated", never a
+ * guess. A read shape only: ingest still asks a reported event for its
+ * source address (`triggerEventSchema`).
+ */
+export const storedTriggerEventSchema = triggerEventSchema.extend({ sourceIp: z.string().optional() });
+export type StoredTriggerEvent = z.infer<typeof storedTriggerEventSchema>;
+
+/**
  * An event an agent reported, as the API stores and returns it: what the
  * agent sent (agent/main.go: `kind` "agent", the token id as `tokenHint`,
  * its own time, the client's address, empty when it has none, and the
@@ -301,8 +313,8 @@ export const incidentSchema = z.object({
   tokenType: tokenTypeSchema,
   severity: incidentSeveritySchema,
   acknowledged: z.boolean(),
-  /** The gateway's (or a console key's) event, or an agent's as stored. */
-  event: z.union([triggerEventSchema, agentEventSchema]),
+  /** The gateway's (or a console key's) event, or an agent's, as stored: a key_used may state no source address. */
+  event: z.union([storedTriggerEventSchema, agentEventSchema]),
   seenAt: z.string().datetime(),
   /** The agent that reported it; null for the gateway's and a console key's events. */
   agentId: z.string().nullable().optional(),
