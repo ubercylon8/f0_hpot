@@ -298,6 +298,10 @@ administrators a standing warning in the console.
 | `incident_secrets.value` | Captured credentials ([below](#captured-credentials)) |
 | `breadcrumbs.password`, `breadcrumbs.content` | A breadcrumb's password and the file rendered for it, which holds the password ([Breadcrumbs](#breadcrumbs)) |
 
+In plaintext mode every value in this table is stored in clear: the
+signing keys, the channel credentials, the captured credentials, and
+every breadcrumb's password and file.
+
 Access keys, agent keys, enrollment tokens and session ids are stored as
 SHA-256 hashes; the server never needs them back.
 
@@ -412,7 +416,10 @@ recorded answers `500 audit_unavailable` and returns nothing. It is
 limited to 30 a minute per principal, and answered with
 `cache-control: no-store`. It answers `410` once the values have expired;
 a partial answer names the expired entries. No MCP tool reveals a
-credential. The console shows a value only while the incident panel is
+credential. No reveal, of a captured credential or of a breadcrumb's
+password, asks the caller to authenticate again: the permission, the
+shared rate limit and the audit row written first are the controls. A
+step-up for reveals is planned, without a date. The console shows a value only while the incident panel is
 open and never writes it to browser storage.
 
 **Retention.** An hourly sweep, first run right after start, deletes:
@@ -498,8 +505,9 @@ path on the planting agent's host, and a target, which is a honeypot
 sensor of an enrolled agent named by the sensor's token id. The request
 has no password field: the API draws the password (`crypto.randomInt`;
 every password style carries at least 64 bits, which a test holds it to)
-and renders the file once, at plant time. The file is stored sealed with
-the password (`breadcrumbs.content`), and delivery sends those bytes and
+and renders the file once, at plant time. The file is stored with the
+password (`breadcrumbs.content`), both sealed when a master key is set
+and in clear otherwise, and delivery sends those bytes and
 never renders again. An `.rdp` file carries no password: it names the
 target and the user name only. Among breadcrumbs that are not final, a
 target has each user name once.
@@ -541,7 +549,8 @@ the planting host's name.
 `POST /api/v1/breadcrumbs/:id/reveal` (`credentials:reveal`), which is
 audited before the value is sent (`500 audit_unavailable` and nothing
 when it cannot be), answered with `cache-control: no-store`, and limited
-to 30 a minute per principal together with the incident reveal. No list,
+to 30 a minute per principal together with the incident reveal; like it,
+it asks for no re-authentication. No list,
 plant answer, MCP tool or alert carries it. The breadcrumbs table is
 defined, read and written only in `apps/api/src/breadcrumbs/store.ts`; its
 readers return no password, HMAC, key id or file, except the reveal's
@@ -736,13 +745,28 @@ into the protected directory and read it back, it deletes the old copy.
 The console can make an agent write three things and nothing else: the
 file of a token deployment (`POST /api/v1/agents/:id/deploy`), the
 `content` of a `planted_credential` sensor (a canned text when it has
-none), and a breadcrumb's file as the API rendered it. All three go
-through one writer, `agent/internal/hostwrite`.
+none), and a breadcrumb's file as the API rendered it. On an agent of
+this release all three go through one writer, `agent/internal/hostwrite`.
+An agent of an earlier release has no such writer and reports no
+host-write state; the API refuses breadcrumbs for it (`409
+agent_too_old`) but still delivers it deployments and `planted_credential`
+sensors, which it writes as before: a deployment over an existing file
+overwrites it, `0644`, making missing directories anywhere; a planted
+file only where nothing is, making missing directories anywhere and
+following a link at the path. Upgrade the API, then the agents, and
+deploy nothing and add no planted file on an agent until it runs this
+release ([Known limits](#known-limits)).
 `TestConsoleReachableCodeWritesOnlyThroughTheHostWriter`
-(`agent/writeguard_test.go`) reads the code the console's answers reach
-(the heartbeat client, the deployments, the sensors, the main loop) on
-every test run and fails on a file-system write there that does not go
-through it.
+(`agent/writeguard_test.go`) reads the source files of the code the
+console's answers reach (the heartbeat client, the deployments, the
+sensors, the main loop) on every test run and fails when one of them
+calls a listed function that writes, moves, removes or changes a file
+(`os.WriteFile`, `os.Rename`, `syscall.Unlink` and the like) or imports
+`io/ioutil` or `golang.org/x/sys`, outside the places allowed. It is a
+syntactic guard, not a sandbox: it does not read the key store, the
+spool, the state directory's code (`internal/config`) or the
+self-update, and it does not see a call made through reflection, through
+another package, or in third-party code.
 
 **The console can run nothing.** No answer the console sends names a
 command, starts a process or sets an executable bit: the writer creates
@@ -761,7 +785,9 @@ The writer:
   inherits the folder's permissions.
 - **Records each file before it creates it**, in a manifest in the key
   store, `<state dir>/keys/host-writes.json` (`0600`, at most 256 entries).
-  At 256 the writer refuses (`manifest_full`); it never drops an entry. A
+  At 256 the writer refuses (`manifest_full`); it never evicts the entry
+  of a file that still exists (entries of files that are gone are dropped
+  at start and when the manifest is full). A
   manifest it cannot read refuses every write and removal
   (`manifest_unreadable`), and each heartbeat reports the writer's state
   (`host_writes`: `ok`, `full`, `unreadable` or `unavailable`). The
@@ -1117,16 +1143,41 @@ nobody assumes it is.
   (`password`) or NTLM response line (`hashcat`) in clear
   (`agent/internal/sensors/captured.go`): the console's vault split
   happens only at ingest. The file is deleted once the console has
-  answered for it (or after 7 days unsent), but deleting does not
-  overwrite it, and its bytes can stay in the file system's free blocks.
-  Someone with root on a honeypot host can therefore recover the
-  credentials captured there, a breadcrumb's password that was used
-  against it included. Until the spool's entries are sealed (planned, not
-  scheduled): treat a honeypot host's disk as holding captured
-  credentials, and use full-disk encryption on it. A breadcrumb's password
-  is made for that breadcrumb alone and opens no real account, and
-  retiring the breadcrumb does not remove a use already written to a
-  honeypot host's disk.
+  answered for it, or, unsent, once it is 7 days old, which the agent
+  checks only while it runs (when it opens the spool and every hour).
+  Deleting does not overwrite a file, and its bytes can stay in the file
+  system's free blocks. Someone with root on a honeypot host can
+  therefore recover the credentials captured there, a breadcrumb's
+  password that was used against it included. Until the spool's entries
+  are sealed (planned, not scheduled): treat a honeypot host's disk as
+  holding captured credentials, and use full-disk encryption on it. The
+  API creates no account with a breadcrumb's password, and retiring the
+  breadcrumb does not remove a use already written to a honeypot host's
+  disk.
+- **Uninstalling an agent leaves its state directory.** `--uninstall`
+  removes the systemd unit, the launchd agent or the Windows service, and
+  no code of the agent removes the state directory
+  (`/root/.f0-deception/` for the shipped systemd unit, `~/.f0-deception/`
+  of the agent's account on Linux and macOS,
+  `%PROGRAMDATA%\f0-deception\` on Windows). The agent's key, the
+  manifest `host-writes.json`, the honeypots' host keys and every spool
+  file not yet sent (captured passwords in clear) stay on the host until
+  someone deletes the directory: delete it by hand after uninstalling.
+  Uninstalling removes no planted or deployed file either: retire the
+  agent's breadcrumbs and wait until they show `retired` first.
+- **Create-only holds only on agents of this release.** An earlier agent
+  that is still enrolled is delivered deployments and planted files and
+  writes them as it always did, overwriting a deployment's existing file
+  and making directories anywhere ([What the console can make an agent
+  write](#what-the-console-can-make-an-agent-write)).
+- **A breadcrumb can point at a real account.** The API creates no
+  account, and a generated password of at least 64 bits will not match a
+  real one by chance; but the operator chooses the user name, which can
+  be a real account's, and the target host, which the API accepts as any
+  host name. A file that names a real host and account sends whoever
+  uses it there: the attempts reach the real account (and can lock it
+  out) and make no incident. Choose a user name that is no real account
+  and a target host that is the honeypot.
 - **The SSH library's own goroutines are outside the sensor's panic
   guard.** A panic there would stop the agent.
 - **Self-update compares with the running version only.** An agent

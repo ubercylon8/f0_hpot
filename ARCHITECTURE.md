@@ -638,7 +638,8 @@ the reason, so that it is changed on purpose or not at all.
     Retrying a report that will never be accepted would block the spool.
 11. **Re-enrolling a hostname needs a one-hour window an operator opens.**
     Otherwise anyone holding an enrollment token could take over a host's
-    identity.
+    identity. For an agent delivered breadcrumbs, opening it also needs
+    `credentials:reveal`: the new key receives their files.
 12. **Existing webhooks stay on the legacy header until switched.**
     Switching silently would break every receiver that checks it.
 13. **Website clone blocks private addresses by default.** A clone is a

@@ -92,7 +92,11 @@ focuses the search box).
   a host that is still listed, open its drawer and choose **Allow
   re-enrollment** first: the confirmation explains that the host may then
   enroll again within one hour, and the drawer and the row show until
-  when. Without it the new
+  when. When the agent has breadcrumbs pending, planted or refused, allowing it
+  also needs `credentials:reveal` (the admin role; the new key receives
+  their files and passwords): an operator is refused with
+  `breadcrumbs_delivered` and must ask an admin or retire them first.
+  Without it the new
   enrollment is refused (see `docs/AGENT-GUIDE.md`, "Enrolling a host that
   is already enrolled").
   Retiring is server-side dormancy, not uninstall: the agent's key stops
@@ -102,7 +106,10 @@ focuses the search box).
   `--uninstall` there yourself. The retire confirmation (one agent or
   several) counts the agent's breadcrumbs not yet retired: their files
   stay on the host, and once the agent is retired no agent can remove
-  them, so retire them first. Release binaries and Ed25519 signing keys
+  them, so retire them first and wait until they show `retired` (one
+  still `retiring` when the agent is retired becomes `orphaned`).
+  Uninstalling the agent on the host removes neither those files nor its
+  state directory (`docs/AGENT-GUIDE.md`, "Retirement"). Release binaries and Ed25519 signing keys
   live here too.
 - **Breadcrumbs** – every agent's breadcrumbs, newest first, with the
   host each was planted on, filtered by state; **files left on hosts**
@@ -299,11 +306,16 @@ gets the file, and fill in **Breadcrumbs**:
   accept will do, and one already used by a breadcrumb, a sensor or a
   deployment of this agent is refused.
 - **User name** (optional): drawn when empty; otherwise 3 to 32 of `a-z`,
-  `0-9`, `.`, `_` and `-`. A target has each user name once.
+  `0-9`, `.`, `_` and `-`. A target has each user name once. Choose a name
+  that is no real account's: the API creates no account with it, and the
+  file's credential is tried wherever the file points.
 - **Target host** (optional): the host name or bracketed IPv6 address the
   file names; by default the target agent's host name. Set it when the
-  planting host reaches the honeypot by another name or address. An `rdp`
-  or `smb` target cannot be named by an IPv6 address.
+  planting host reaches the honeypot by another name or address, and only
+  to a name or address of the honeypot: the API accepts any host name, and
+  a file naming a real host sends its attempts there (possibly locking a
+  real account out of it) and makes no incident. An `rdp` or `smb` target
+  cannot be named by an IPv6 address.
 
 The API generates the password; nobody types it. **plant breadcrumb**
 stores it as pending, and the agent writes the file on its next

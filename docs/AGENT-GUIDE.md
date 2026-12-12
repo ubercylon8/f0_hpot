@@ -51,7 +51,9 @@ back into the same state. It deliberately does **not** remove itself — a
 compromised console being able to erase agents and their evidence remotely
 would be worse than an idle process. Actually removing the agent from a
 host is a separate, local action: run the same binary with `--uninstall`
-(removes the systemd unit on Linux, or the Windows service via the SCM).
+(removes the systemd unit on Linux, the launchd agent on macOS, or the
+Windows service via the SCM). It removes only that: see
+[Retirement](#retirement) for what stays on the host.
 To bring a retired agent back into service, re-enroll it: `--server <url>
 --enroll <token>`.
 
@@ -147,8 +149,13 @@ This is what you see when you reinstall an agent on a host whose record is
 still in the console. To let it through:
 
 1. On the Agents page, click that host's row to open its drawer and choose
-   **Allow re-enrollment** there (the operator or admin role). The drawer
-   and the row show until when the window is open: one hour.
+   **Allow re-enrollment** there. It needs `agents:write`; when the agent
+   is delivered breadcrumbs (any `pending`, `planted` or `refused`), it
+   also needs `credentials:reveal`, since the new key receives their
+   files, which hold their passwords. Of the built-in roles only admin
+   holds both: an operator is refused with `403 breadcrumbs_delivered`
+   and must ask an admin, or retire the agent's breadcrumbs first. The
+   drawer and the row show until when the window is open: one hour.
 2. Run the enrollment one-liner on the host again within that hour.
 
 One enrollment in the window replaces the agent's key and closes the
@@ -1149,9 +1156,26 @@ Retiring an agent removes none of the files it wrote. Its breadcrumbs
 become `orphaned`: their files stay on the host, no agent can remove them,
 and the console says how many, in the confirmation before and in the
 answer after; the Breadcrumbs page ("files left on hosts") and
-`GET /api/v1/breadcrumbs?state=orphaned,abandoned` list their paths. Retire the breadcrumbs first to have the agent remove their
-files, or delete them on the host; `host-writes.json` in the state
-directory lists every file the agent wrote.
+`GET /api/v1/breadcrumbs?state=orphaned,abandoned` list their paths.
+Retire the breadcrumbs first and wait until they show `retired` (the
+agent removes each file at its next heartbeat; one still `retiring` when
+the agent is deleted becomes `orphaned`), or delete the files on the
+host; `host-writes.json` in the state directory lists every file the
+agent wrote.
+
+**Uninstalling leaves the state directory and the planted files.**
+`--uninstall` removes the systemd unit, the launchd agent or the Windows
+service, and no code of the agent removes its state directory:
+`/root/.f0-deception/` for the shipped systemd unit (`~/.f0-deception/`
+of the account running it on Linux and macOS), `%PROGRAMDATA%\f0-deception\`
+on Windows. It keeps the agent's key and enrollment (`agent.yaml`), the
+key store (`keys/`, with `host-writes.json` and the honeypots' host keys),
+and any spool file not yet sent, which can hold a captured password in
+clear ([Trigger spool](#trigger-spool)). They stay on the host until you
+delete the directory by hand after uninstalling. Neither does
+uninstalling remove a file the agent planted or deployed: retire the
+agent's breadcrumbs, wait until they show `retired`, then retire and
+uninstall the agent.
 
 **The old Windows state file.** Agents enrolled before the state directory
 moved to `%PROGRAMDATA%\f0-deception` kept their identity in the enrolling
