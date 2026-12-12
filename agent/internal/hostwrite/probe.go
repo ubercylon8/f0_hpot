@@ -186,6 +186,8 @@ func notRecordedFile(t target) error {
 // the path's refusal, denied (a file, a link or a junction on the way) or
 // in_use (the system will not let the agent look); never true then.
 func (w *Writer) Gone(path string) (bool, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	if _, err := w.check(path); err != nil {
 		return false, err
 	}

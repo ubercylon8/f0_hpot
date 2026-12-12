@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -318,4 +319,38 @@ func TestPlantedCredentialOnASetAsideFileFailsDenied(t *testing.T) {
 		t.Fatalf("the file's times moved: %+v -> %+v", before, after)
 	}
 	holds(t, p, "svc / x\n")
+}
+
+// Several planted sensors start at once (StartAll starts them all) while
+// the heartbeat removes files through the same writer, some in a refused
+// place: nothing races (run with -race), and every bait is planted.
+func TestPlantedSensorsStartTogetherWhileRemovalsRun(t *testing.T) {
+	f := plantedSetup(t)
+	refused := filepath.Join(f.dir, "refused")
+	t.Setenv("PATH", refused)
+	var paths []string
+	for i := range 4 {
+		p := filepath.Join(f.dir, "creds"+strconv.Itoa(i)+".txt")
+		paths = append(paths, p)
+		runPlanted(t, map[string]interface{}{"path": p, "content": "svc / x\n", "interval_seconds": float64(1)})
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := range 40 {
+			_, _ = f.w.Remove(filepath.Join(f.dir, "other"+strconv.Itoa(i%3)+".txt"))
+			_, _ = f.w.Gone(filepath.Join(refused, "x"+strconv.Itoa(i)+".txt"))
+			_ = f.w.Status()
+		}
+	}()
+	wg.Wait()
+	waitFor(t, 10*time.Second, "every bait to be planted", func() bool {
+		for _, p := range paths {
+			if _, err := os.Lstat(p); err != nil {
+				return false
+			}
+		}
+		return true
+	})
 }
