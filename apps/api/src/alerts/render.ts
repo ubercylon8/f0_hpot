@@ -3,7 +3,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import { createHash } from "node:crypto";
-import { incidentBreadcrumbSentence } from "@f0/deception-shared";
+import {
+  CLOUD_TOKEN_PROVIDER,
+  cloudEventDetailSchema,
+  cloudOutcomeSchema,
+  cloudSecretVerdictSchema,
+  incidentBreadcrumbSentence,
+} from "@f0/deception-shared";
 import { RenderError, type AlertPayload } from "./types.js";
 
 /**
@@ -111,6 +117,74 @@ export function breadcrumbLine(alert: AlertPayload): string | null {
   if (!b) return null;
   const said = incidentBreadcrumbSentence(b);
   return oneLine([said.subject, said.outcome, ...said.notes].join("; "));
+}
+
+/**
+ * What a key_used's `detail.cloud.keyMatches` says, in the console's words
+ * (apps/web/src/lib/cloud.ts): another key id is a call made as the
+ * decoy's identity, never "not our key".
+ */
+export const CLOUD_KEY_MATCH_WORDS = {
+  true: "made with the armed key id",
+  false: "made as the decoy's identity with another key id (for example a temporary one)",
+  null: "the event did not state a key",
+} as const;
+
+/** The longest cloud line, in code points; its parts are capped already (CLOUD_FIELD_CAPS). */
+export const CLOUD_LINE_MAX_CHARS = 600;
+
+/**
+ * What a cloud token's event was, in one line without its "Cloud event: "
+ * head, or null for any other token or an agent's report. A `key_used`
+ * (outcome key_used and the token's secret matched) says the call
+ * (`eventName` on `eventSource`, or the Azure resource signed in to), the
+ * caller address the event stated (the stored event's, or "not stated")
+ * and what its key id was. Only stored fields that pass the shared schema
+ * (each capped) are said; a body that was not read says no call. A probe
+ * says nothing of its cloud fields: whoever sent it chose them. One line,
+ * at most CLOUD_LINE_MAX_CHARS.
+ */
+export function cloudSummary(alert: AlertPayload): string | null {
+  const provider = (CLOUD_TOKEN_PROVIDER as Record<string, "aws" | "azure" | undefined>)[alert.tokenType];
+  const e = alert.event as { kind?: unknown; sourceIp?: unknown; detail?: unknown };
+  if (provider === undefined || e.kind === "agent") return null;
+  const d = (e.detail !== null && typeof e.detail === "object" ? e.detail : {}) as Record<string, unknown>;
+  const outcome = cloudOutcomeSchema.safeParse(d["event"]);
+  if (!outcome.success) return null;
+  const verdict = cloudSecretVerdictSchema.safeParse(d["secret"]);
+  const P = provider === "aws" ? "AWS" : "Azure";
+  let line: string;
+  if (outcome.data === "key_used" && verdict.success && verdict.data === "matched") {
+    const parsed = cloudEventDetailSchema.safeParse(d["cloud"]);
+    const cloud = parsed.success && parsed.data.provider === provider ? parsed.data : null;
+    const read = cloud !== null && cloud.body === "read";
+    const call =
+      provider === "aws"
+        ? `AWS key used: ${(read && cloud.aws?.eventName) || "a call not stated"} on ${(read && cloud.aws?.eventSource) || "a service not stated"}`
+        : `Azure sign-in by the decoy app to ${(read && cloud.azure?.resourceDisplayName) || "a resource not stated"}`;
+    const caller = typeof e.sourceIp === "string" && e.sourceIp !== "" ? e.sourceIp : "not stated";
+    const key = cloud?.keyMatches !== undefined ? `; ${CLOUD_KEY_MATCH_WORDS[String(cloud.keyMatches) as "true" | "false" | "null"]}` : "";
+    line = `${call}; caller ${caller}${key}`;
+  } else {
+    line = `a probe of the ${P} decoy URL: no use of the key is established (what the request carries is its claim, not shown here)`;
+  }
+  return Array.from(oneLine(line)).slice(0, CLOUD_LINE_MAX_CHARS - "Cloud event: ".length).join("");
+}
+
+/** cloudSummary as a text channel's line: "Cloud event: …", or null. */
+export function cloudLine(alert: AlertPayload): string | null {
+  const summary = cloudSummary(alert);
+  return summary === null ? null : `Cloud event: ${summary}`;
+}
+
+/**
+ * An incident's source address as text channels say it (oneLine), or null
+ * when the event stated none (a cloud key_used's may not): the channel then
+ * says "not stated", never "undefined".
+ */
+export function sourceText(alert: AlertPayload): string | null {
+  const ip = (alert.event as { sourceIp?: unknown }).sourceIp;
+  return ip === undefined || ip === null || ip === "" ? null : oneLine(ip);
 }
 
 /**

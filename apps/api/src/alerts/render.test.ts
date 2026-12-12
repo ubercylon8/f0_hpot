@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderText, emailSender } from "./email.js";
 import { syslogSender } from "./syslog.js";
 import { elasticsearchSender, lokiSender } from "./siem.js";
-import { breadcrumbLine, reportedByLine, summaryLine } from "./render.js";
+import { breadcrumbLine, CLOUD_KEY_MATCH_WORDS, cloudLine, reportedByLine, summaryLine } from "./render.js";
 import { webhookSender } from "./webhook.js";
 import { blocksQueue } from "./backoff.js";
 import { RenderError, type AlertPayload } from "./types.js";
@@ -513,5 +513,122 @@ describe("hostile or malformed stored events", () => {
       expect(blocksQueue(err), kind).toBe(false);
     }
     vi.unstubAllGlobals();
+  });
+});
+
+describe("a cloud token's event says what happened, and an address it did not state is said so", () => {
+  const cloudBase = { ...base, tokenId: "abc234def567", tokenType: "aws_keys", severity: "critical" as const };
+  const awsEvent = (detail: Record<string, unknown>, sourceIp?: string) =>
+    ({
+      kind: "http",
+      tokenHint: "abc234def567",
+      timestamp: "2026-12-10T12:04:59.000Z",
+      ...(sourceIp !== undefined ? { sourceIp } : {}),
+      http: { method: "POST", host: "abc234def567.t.example.com", path: "/abc234def567/aws", userAgent: "Amazon/EventBridge/ApiDestinations" },
+      detail,
+    }) as unknown as AlertPayload["event"];
+  const fields = { eventName: "ListBuckets", eventSource: "s3.amazonaws.com", sourceIPAddress: "198.51.100.7", accessKeyId: "AK" + "IAEXAMPLEEXAMPLE00" };
+  const used = (keyMatches: boolean | null | undefined, sourceIp?: string, aws: Record<string, unknown> = fields): AlertPayload => ({
+    ...cloudBase,
+    kind: "incident",
+    event: awsEvent(
+      { event: "key_used", secret: "matched", cloud: { provider: "aws", body: "read", aws, ...(keyMatches !== undefined ? { keyMatches } : {}), forwarder: "192.0.2.1" } },
+      sourceIp,
+    ),
+  });
+  const LINE =
+    "Cloud event: AWS key used: ListBuckets on s3.amazonaws.com; caller 198.51.100.7; made as the decoy's identity with another key id (for example a temporary one)";
+
+  it("the words of keyMatches", () => {
+    expect(CLOUD_KEY_MATCH_WORDS).toEqual({
+      true: "made with the armed key id",
+      false: "made as the decoy's identity with another key id (for example a temporary one)",
+      null: "the event did not state a key",
+    });
+  });
+
+  it("a key_used: the outcome, the call, the stated caller and the key id's words", () => {
+    expect(cloudLine(used(false, "198.51.100.7"))).toBe(LINE);
+    expect(cloudLine(used(true, "198.51.100.7"))).toBe(
+      "Cloud event: AWS key used: ListBuckets on s3.amazonaws.com; caller 198.51.100.7; made with the armed key id",
+    );
+    // No address stated, no key stated, no call stated.
+    expect(cloudLine(used(null, undefined, {}))).toBe(
+      "Cloud event: AWS key used: a call not stated on a service not stated; caller not stated; the event did not state a key",
+    );
+    // The body was not read: no call, and nothing of the body said.
+    const unread: AlertPayload = { ...cloudBase, kind: "incident", event: awsEvent({ event: "key_used", secret: "matched", cloud: { provider: "aws", body: "too_large", aws: fields } }) };
+    expect(cloudLine(unread)).toBe("Cloud event: AWS key used: a call not stated on a service not stated; caller not stated");
+    // Azure: the resource signed in to.
+    const azure: AlertPayload = {
+      ...cloudBase,
+      tokenType: "azure_config",
+      kind: "incident",
+      event: awsEvent(
+        { event: "key_used", secret: "matched", cloud: { provider: "azure", body: "read", azure: { resourceDisplayName: "Microsoft Graph", appId: "x" }, keyMatches: true } },
+        "198.51.100.8",
+      ),
+    };
+    expect(cloudLine(azure)).toBe("Cloud event: Azure sign-in by the decoy app to Microsoft Graph; caller 198.51.100.8; made with the armed key id");
+  });
+
+  it("a probe states nothing of its cloud fields; other events and other tokens get no line", () => {
+    const probe: AlertPayload = {
+      ...cloudBase,
+      severity: "low",
+      kind: "incident",
+      event: awsEvent({ event: "probe", secret: "absent", cloud: { provider: "aws", body: "read", aws: { ...fields, eventName: "PutUserPolicy" } } }, "203.0.113.50"),
+    };
+    const line = cloudLine(probe);
+    expect(line).toBe("Cloud event: a probe of the AWS decoy URL: no use of the key is established (what the request carries is its claim, not shown here)");
+    for (const v of Object.values(fields)) expect(line).not.toContain(v);
+    expect(line).not.toContain("PutUserPolicy");
+    // key_used without the matched verdict is no key_used.
+    const unmatched = used(true, "198.51.100.7");
+    (unmatched.event.detail as Record<string, unknown>)["secret"] = "wrong";
+    expect(cloudLine(unmatched)).toMatch(/^Cloud event: a probe of the AWS decoy URL/);
+    expect(cloudLine(incident)).toBeNull();
+    // An agent's report on a cloud token: its detail is the agent's.
+    expect(cloudLine({ ...used(true, "198.51.100.7"), event: { ...used(true, "198.51.100.7").event, kind: "agent" } as unknown as AlertPayload["event"] })).toBeNull();
+    // A detail that is not the stored shape (a field over its cap): no fields said.
+    const odd = used(true, "198.51.100.7", { eventName: "x".repeat(200) });
+    expect(cloudLine(odd)).toBe("Cloud event: AWS key used: a call not stated on a service not stated; caller 198.51.100.7");
+  });
+
+  it("inert: one line, whatever the fields hold, and bounded", () => {
+    const hostile = used(true, "198.51.100.7", { eventName: "List\r\nSubject: x\u2028y", eventSource: "s3\u0000.amazonaws.com" });
+    const line = cloudLine(hostile) ?? "";
+    expect(line).not.toMatch(/[\r\n\u0000\u2028]/);
+    expect(line).toContain("List  Subject: x y on s3 .amazonaws.com");
+    const long = used(false, "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff", { eventName: "n".repeat(128), eventSource: "s".repeat(128) });
+    expect(Array.from(cloudLine(long) ?? "").length).toBeLessThanOrEqual(600);
+    // A stored event is only as well-formed as what was stored: the line stays bounded whatever its address holds.
+    const huge = cloudLine(used(true, "9".repeat(5000))) ?? "";
+    expect(Array.from(huge)).toHaveLength(600);
+    expect(huge.startsWith("Cloud event: AWS key used: ListBuckets on s3.amazonaws.com; caller 999")).toBe(true);
+  });
+
+  it("every text channel says it, and a missing address reads not stated, never undefined", async () => {
+    const none = used(true);
+    const text = (await emailSent(none)).text;
+    expect(text).toContain("\nSource IP: not stated\n");
+    expect(text).toContain("\nCloud event: AWS key used: ListBuckets on s3.amazonaws.com; caller not stated; made with the armed key id");
+    const m = await syslogMessage(none);
+    expect(m).toContain('source_ip="-"');
+    expect(m).toContain("triggered from a source not stated; Cloud event: AWS key used: ListBuckets on s3.amazonaws.com; caller not stated;");
+    const line = ((await loki(none)) as { streams: { values: string[][] }[] }).streams[0]!.values[0]![1];
+    expect(line).toContain(" source=not_stated ");
+    expect(line).toContain("; Cloud event: AWS key used: ListBuckets on s3.amazonaws.com; caller not stated; made with the armed key id");
+    for (const out of [text, m, line]) expect(out).not.toContain("undefined");
+    // The JSON channels carry the stored event, its detail with it, and leave out an address it has none of.
+    const doc = (await es(none)) as Record<string, unknown>;
+    expect(doc).not.toHaveProperty("source_ip");
+    expect(doc["cloud_summary"]).toBe("AWS key used: ListBuckets on s3.amazonaws.com; caller not stated; made with the armed key id");
+    expect(JSON.stringify(doc)).not.toContain("undefined");
+    const hook = await fetched((x) => webhookSender.send({ url: "http://hook" }, x), none);
+    expect(JSON.stringify(hook)).not.toContain("undefined");
+    expect((hook as { event: Record<string, unknown> }).event).not.toHaveProperty("sourceIp");
+    // A web_bug incident's output is as it was.
+    expect(renderText(incident)).not.toContain("Cloud event");
   });
 });
