@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/f0rt1ka/f0-deception-agent/internal/hostwrite"
 	"github.com/f0rt1ka/f0-deception-agent/internal/keystore"
 )
 
@@ -44,6 +45,32 @@ func sensorKeys() KeyStore {
 	keysMu.Lock()
 	defer keysMu.Unlock()
 	return keys
+}
+
+// noHostWriter is the host writer until main sets one: it refuses every
+// write, so no test or fuzz target plants a file on the host.
+func noHostWriter() *hostwrite.Writer { return hostwrite.Unavailable("no state directory") }
+
+// hostWrites is the writer every file a sensor plants goes through.
+var hostWrites = noHostWriter()
+
+// SetHostWriter sets the writer sensors plant their files through: the
+// agent's one writer over the manifest in its key directory. Call it before
+// StartAll; nil restores the default, which refuses every write
+// (hostwrite.Unavailable("no state directory")).
+func SetHostWriter(w *hostwrite.Writer) {
+	if w == nil {
+		w = noHostWriter()
+	}
+	keysMu.Lock()
+	defer keysMu.Unlock()
+	hostWrites = w
+}
+
+func hostWriter() *hostwrite.Writer {
+	keysMu.Lock()
+	defer keysMu.Unlock()
+	return hostWrites
 }
 
 // sensorKeyName names a sensor's key by kind and port ("rdp-3389.pem"), not

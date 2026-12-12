@@ -15,6 +15,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/f0rt1ka/f0-deception-agent/internal/hostwrite"
 )
 
 // heartbeatRecorder answers every heartbeat with reply and keeps the last
@@ -43,7 +45,7 @@ func TestHeartbeatSendsSensorStates(t *testing.T) {
 		{ID: "sns_1", Kind: "ssh", State: "failed", Error: "boom", Panics: 2},
 		{Kind: "rdp_banner", State: "running"}, // no id: delivered by an older console
 	}
-	if _, _, _, err := c.Heartbeat(nil, states); err != nil {
+	if _, err := c.Heartbeat(HeartbeatReport{States: states}); err != nil {
 		t.Fatal(err)
 	}
 	var got []map[string]interface{}
@@ -56,7 +58,7 @@ func TestHeartbeatSendsSensorStates(t *testing.T) {
 	}
 
 	// A running sensor carries no "error" key at all.
-	if _, _, _, err := c.Heartbeat(nil, []SensorState{{ID: "sns_2", Kind: "ssh", State: "running"}}); err != nil {
+	if _, err := c.Heartbeat(HeartbeatReport{States: []SensorState{{ID: "sns_2", Kind: "ssh", State: "running"}}}); err != nil {
 		t.Fatal(err)
 	}
 	if string((*body)["sensors"]) != `[{"id":"sns_2","kind":"ssh","state":"running","panics":0}]` {
@@ -65,7 +67,7 @@ func TestHeartbeatSendsSensorStates(t *testing.T) {
 
 	// With no state left to send, the key is absent.
 	for _, none := range [][]SensorState{nil, {{Kind: "ssh", State: "running"}}} {
-		if _, _, _, err := c.Heartbeat(nil, none); err != nil {
+		if _, err := c.Heartbeat(HeartbeatReport{States: none}); err != nil {
 			t.Fatal(err)
 		}
 		if _, ok := (*body)["sensors"]; ok {
@@ -82,7 +84,7 @@ func TestHeartbeatSendsAtMost64SensorStates(t *testing.T) {
 	for i := range states {
 		states[i] = SensorState{ID: fmt.Sprintf("sns_%d", i), Kind: "ssh", State: "running"}
 	}
-	if _, _, _, err := New(srv.URL, "a", "k").Heartbeat(nil, states); err != nil {
+	if _, err := New(srv.URL, "a", "k").Heartbeat(HeartbeatReport{States: states}); err != nil {
 		t.Fatal(err)
 	}
 	var got []SensorState
@@ -98,7 +100,7 @@ func TestHeartbeatReadsSensorIDs(t *testing.T) {
 	srv, _ := heartbeatRecorder(t, `{"poll_interval_seconds":60,"sensors":[`+
 		`{"id":"sns_1","kind":"ssh","enabled":true,"config":{"port":2222}},`+
 		`{"id":"sns_2","kind":"rdp_banner","enabled":false,"config":{}}]}`)
-	_, specs, _, err := New(srv.URL, "a", "k").Heartbeat(nil, nil)
+	specs, err := sensorsOf(New(srv.URL, "a", "k").Heartbeat(HeartbeatReport{}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +133,7 @@ func TestHeartbeatSaysHowManySensorStatesItLeftOut(t *testing.T) {
 	beat := func(n int) string {
 		t.Helper()
 		buf.Reset()
-		if _, _, _, err := c.Heartbeat(nil, states(n)); err != nil {
+		if _, err := c.Heartbeat(HeartbeatReport{States: states(n)}); err != nil {
 			t.Fatal(err)
 		}
 		return buf.String()
@@ -204,7 +206,7 @@ func TestARefusedSensorStateReportIsNotSentAgainUntilItChanges(t *testing.T) {
 	statesA := []SensorState{{ID: "sns_1", Kind: "ssh", State: "running"}}
 	statesB := []SensorState{{ID: "sns_1", Kind: "ssh", State: "running", Panics: 1}}
 
-	if _, _, _, err := c.Heartbeat(nil, statesA); !errors.Is(err, ErrHeartbeatRefused) {
+	if _, err := c.Heartbeat(HeartbeatReport{States: statesA}); !errors.Is(err, ErrHeartbeatRefused) {
 		t.Fatalf("beat 1: err = %v; want ErrHeartbeatRefused", err)
 	}
 	if _, ok := (*bodies)[0]["sensors"]; !ok {
@@ -214,7 +216,7 @@ func TestARefusedSensorStateReportIsNotSentAgainUntilItChanges(t *testing.T) {
 		t.Fatalf("the log does not quote the console: %q", logs.String())
 	}
 	for beat := 2; beat <= 3; beat++ {
-		_, specs, _, err := c.Heartbeat(nil, statesA)
+		specs, err := sensorsOf(c.Heartbeat(HeartbeatReport{States: statesA}))
 		if err != nil {
 			t.Fatalf("beat %d: %v", beat, err)
 		}
@@ -229,7 +231,7 @@ func TestARefusedSensorStateReportIsNotSentAgainUntilItChanges(t *testing.T) {
 		t.Fatalf("logged the refusal %d times; want once: %q", n, logs.String())
 	}
 
-	if _, _, _, err := c.Heartbeat(nil, statesB); !errors.Is(err, ErrHeartbeatRefused) {
+	if _, err := c.Heartbeat(HeartbeatReport{States: statesB}); !errors.Is(err, ErrHeartbeatRefused) {
 		t.Fatalf("beat 4: err = %v; want ErrHeartbeatRefused", err)
 	}
 	if _, ok := (*bodies)[3]["sensors"]; !ok {
@@ -248,17 +250,17 @@ func TestAnAcceptedReportClearsTheRefusal(t *testing.T) {
 	statesA := []SensorState{{ID: "sns_1", Kind: "ssh", State: "running"}}
 	statesB := []SensorState{{ID: "sns_1", Kind: "ssh", State: "failed", Error: "boom"}}
 
-	if _, _, _, err := c.Heartbeat(nil, statesA); !errors.Is(err, ErrHeartbeatRefused) {
+	if _, err := c.Heartbeat(HeartbeatReport{States: statesA}); !errors.Is(err, ErrHeartbeatRefused) {
 		t.Fatalf("A: err = %v; want ErrHeartbeatRefused", err)
 	}
 	refuseA = false
-	if _, _, _, err := c.Heartbeat(nil, statesB); err != nil {
+	if _, err := c.Heartbeat(HeartbeatReport{States: statesB}); err != nil {
 		t.Fatalf("B: %v", err)
 	}
 	if _, ok := (*bodies)[1]["sensors"]; !ok {
 		t.Fatal("B was not sent")
 	}
-	if _, _, _, err := c.Heartbeat(nil, statesA); err != nil {
+	if _, err := c.Heartbeat(HeartbeatReport{States: statesA}); err != nil {
 		t.Fatalf("A again: %v", err)
 	}
 	if _, ok := (*bodies)[2]["sensors"]; !ok {
@@ -276,7 +278,7 @@ func TestA400WithoutSensorStatesIsAPlainFailure(t *testing.T) {
 	t.Cleanup(srv.Close)
 	c := New(srv.URL, "a", "k")
 	for i := 0; i < 2; i++ {
-		_, _, _, err := c.Heartbeat(nil, nil)
+		_, err := c.Heartbeat(HeartbeatReport{})
 		if err == nil || errors.Is(err, ErrHeartbeatRefused) {
 			t.Fatalf("err = %v; want a plain failure", err)
 		}
@@ -300,7 +302,7 @@ func TestTheRefusalQuotesAtMost200BytesOfTheMessage(t *testing.T) {
 		_, _ = w.Write([]byte(`{"message":"` + long + `"}`))
 	}))
 	t.Cleanup(srv.Close)
-	_, _, _, err := New(srv.URL, "a", "k").Heartbeat(nil, []SensorState{{ID: "sns_1", Kind: "ssh", State: "running"}})
+	_, err := New(srv.URL, "a", "k").Heartbeat(HeartbeatReport{States: []SensorState{{ID: "sns_1", Kind: "ssh", State: "running"}}})
 	if !errors.Is(err, ErrHeartbeatRefused) {
 		t.Fatalf("err = %v", err)
 	}
@@ -326,7 +328,7 @@ func TestA400ThatDoesNotNameTheStatesDoesNotRefuseThem(t *testing.T) {
 	c := New(srv.URL, "a", "k")
 	states := []SensorState{{ID: "sns_1", Kind: "ssh", State: "running"}}
 	for i := 0; i < 3; i++ {
-		_, _, _, err := c.Heartbeat(nil, states)
+		_, err := c.Heartbeat(HeartbeatReport{States: states})
 		if err == nil || errors.Is(err, ErrHeartbeatRefused) {
 			t.Fatalf("beat %d: err = %v; want a plain failure", i+1, err)
 		}
@@ -371,7 +373,7 @@ func TestWhich400sRefuseTheStates(t *testing.T) {
 			}))
 			t.Cleanup(srv.Close)
 			c := New(srv.URL, "a", "k")
-			_, _, _, err := c.Heartbeat(nil, []SensorState{{ID: "sns_1", Kind: "ssh", State: "running"}})
+			_, err := c.Heartbeat(HeartbeatReport{States: []SensorState{{ID: "sns_1", Kind: "ssh", State: "running"}}})
 			if errors.Is(err, ErrHeartbeatRefused) != tc.refused {
 				t.Fatalf("err = %v; want refused %v", err, tc.refused)
 			}
@@ -385,5 +387,113 @@ func TestWhich400sRefuseTheStates(t *testing.T) {
 				t.Fatalf("the log quotes more than 200 bytes of the message")
 			}
 		})
+	}
+}
+
+// sensorsOf is the sensor configuration of a heartbeat's answer.
+func sensorsOf(a HeartbeatAnswer, err error) ([]SensorSpec, error) { return a.Sensors, err }
+
+// The results of the removals of an earlier answer and the host writer's
+// state ride the heartbeat; with nothing to report there is no
+// removal_results key, and host_writes goes whenever it is set.
+func TestHeartbeatSendsRemovalResultsAndHostWrites(t *testing.T) {
+	srv, body := heartbeatRecorder(t, `{"poll_interval_seconds":60}`)
+	c := New(srv.URL, "a", "k")
+	results := []RemovalResult{
+		{ID: "brc_1", Outcome: "removed"},
+		{ID: "brc_2", Outcome: "not_ours", Error: "path refused (exists_not_ours): /home/u/notes.txt was present before the agent was asked to write it; left in place"},
+	}
+	if _, err := c.Heartbeat(HeartbeatReport{Removals: results, HostWrites: &hostwrite.Status{State: "ok", Entries: 3}}); err != nil {
+		t.Fatal(err)
+	}
+	var got []RemovalResult
+	if err := json.Unmarshal((*body)["removal_results"], &got); err != nil {
+		t.Fatalf("removal_results: %v (body %s)", err, (*body)["removal_results"])
+	}
+	if !reflect.DeepEqual(got, results) {
+		t.Fatalf("removal_results = %+v, want %+v", got, results)
+	}
+	if !strings.Contains(string((*body)["removal_results"]), `{"id":"brc_1","outcome":"removed"}`) {
+		t.Fatalf("a result without an error carries no error key: %s", (*body)["removal_results"])
+	}
+	if got := string((*body)["host_writes"]); got != `{"state":"ok","entries":3}` {
+		t.Fatalf("host_writes = %s", got)
+	}
+
+	if _, err := c.Heartbeat(HeartbeatReport{HostWrites: &hostwrite.Status{State: "unreadable", Entries: 0, Error: "the manifest cannot be read"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := (*body)["removal_results"]; ok {
+		t.Fatalf("no result to send, yet removal_results = %s", (*body)["removal_results"])
+	}
+	if got := string((*body)["host_writes"]); got != `{"state":"unreadable","entries":0,"error":"the manifest cannot be read"}` {
+		t.Fatalf("host_writes = %s", got)
+	}
+
+	if _, err := c.Heartbeat(HeartbeatReport{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := (*body)["host_writes"]; ok {
+		t.Fatal("host_writes sent though none was given")
+	}
+}
+
+// What a heartbeat carries of the removal results is what the console
+// takes: at most 64, each error at most 500 bytes, cut between two runes.
+func TestHeartbeatBoundsTheRemovalResults(t *testing.T) {
+	srv, body := heartbeatRecorder(t, `{"poll_interval_seconds":60}`)
+	results := make([]RemovalResult, 70)
+	for i := range results {
+		results[i] = RemovalResult{ID: fmt.Sprintf("brc_%d", i), Outcome: "refused", Error: strings.Repeat("a", 499) + "é" + strings.Repeat("b", 100)}
+	}
+	if _, err := New(srv.URL, "a", "k").Heartbeat(HeartbeatReport{Removals: results}); err != nil {
+		t.Fatal(err)
+	}
+	var got []RemovalResult
+	if err := json.Unmarshal((*body)["removal_results"], &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != MaxRemovals || got[0].ID != "brc_0" || got[63].ID != "brc_63" {
+		t.Fatalf("sent %d results; want the first %d", len(got), MaxRemovals)
+	}
+	for _, r := range got {
+		if r.Error != strings.Repeat("a", 499) {
+			t.Fatalf("error of %d bytes; want it cut before the rune that straddles 500", len(r.Error))
+		}
+	}
+	if len(results[0].Error) != 601 {
+		t.Fatal("the caller's results were changed")
+	}
+}
+
+// At most 64 removals are read from an answer and the rest ignored, as is
+// a removal whose id the console could not take back in a result. An
+// answer without removals (an older console) has none.
+func TestHeartbeatReadsAtMost64Removals(t *testing.T) {
+	var removals []Removal
+	removals = append(removals, Removal{ID: "", Path: "/home/u/empty-id"}, Removal{ID: strings.Repeat("x", 65), Path: "/home/u/long-id"})
+	for i := 0; i < 70; i++ {
+		removals = append(removals, Removal{ID: fmt.Sprintf("brc_%d", i), Path: fmt.Sprintf("/home/u/f%d", i)})
+	}
+	reply, _ := json.Marshal(map[string]interface{}{"poll_interval_seconds": 60, "removals": removals})
+	srv, _ := heartbeatRecorder(t, string(reply))
+	ans, err := New(srv.URL, "a", "k").Heartbeat(HeartbeatReport{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(ans.Removals, removals[2:2+MaxRemovals]) {
+		t.Fatalf("read %d removals (%+v ...); want the 64 with an id the console takes", len(ans.Removals), ans.Removals[:1])
+	}
+	if ans.Interval != 60 {
+		t.Fatalf("interval = %d", ans.Interval)
+	}
+
+	old, _ := heartbeatRecorder(t, `{"poll_interval_seconds":30,"sensors":[],"deployments":[]}`)
+	ans, err = New(old.URL, "a", "k").Heartbeat(HeartbeatReport{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ans.Removals != nil || ans.Interval != 30 {
+		t.Fatalf("an answer without removals gave %+v", ans)
 	}
 }

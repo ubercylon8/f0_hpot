@@ -4,14 +4,22 @@ import (
 	"context"
 	"log"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/f0rt1ka/f0-deception-agent/internal/hostwrite"
 )
 
 // PlantedCredentialSensor drops a bait credentials file (e.g. a fake
 // "passwords.txt" or .env) on disk and polls its atime/mtime. Any access
 // is reported as a high-severity hit.
+//
+// The file is planted through the host writer (hostwrite.Writer.Create):
+// created 0600 only where nothing is, or over the sensor's own unchanged
+// file, and recorded in the manifest. A file the agent did not create is
+// watched only when it holds exactly the content (already_present, as an
+// earlier release left it); any other is refused, and the refusal is the
+// sensor's error: nothing is armed or watched.
 //
 // v1 uses polling (portable, no syscalls/ETW); atime depends on the
 // filesystem being mounted with relatime/strictatime — mtime catches
@@ -30,13 +38,15 @@ func (PlantedCredentialSensor) Start(ctx context.Context, cfg map[string]interfa
 	interval := time.Duration(intVal(cfg, "interval_seconds", 5)) * time.Second
 
 	content := str(cfg, "content", defaultBaitContent(label))
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
+	origin := "sensor:planted_credential"
+	if id, ok := cfg["breadcrumb_id"].(string); ok && id != "" {
+		origin = "breadcrumb:" + id
 	}
-	if _, err := os.Stat(path); os.IsNotExist(err) {
-		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
-			return err
-		}
+	outcome, err := hostWriter().Create(path, []byte(content), origin)
+	if err != nil {
+		return err // the sensor fails with it (logged by its runner), and the heartbeat says so
+	}
+	if outcome == hostwrite.Created {
 		// Backdate mtime so relatime mounts (the Linux default) will
 		// update atime on the very next read: relatime refreshes atime
 		// only when it is older than mtime.
@@ -47,10 +57,11 @@ func (PlantedCredentialSensor) Start(ctx context.Context, cfg map[string]interfa
 		log.Printf("[planted_credential] planted bait at %s", path)
 	}
 
-	// Arm the trap even when the file already existed — a bait file we did
-	// not create (or one left over from a previous run) has whatever atime
-	// it happens to have, and relatime only refreshes atime when it is
-	// older than mtime. Without this the sensor silently never fires.
+	// Arm the trap even when the file already existed (unchanged since a
+	// previous run, or present with exactly these bytes): it has whatever
+	// atime it happens to have, and relatime only refreshes atime when it
+	// is older than mtime. Without this the sensor silently never fires.
+	// Arming moves the access time only; no byte is written.
 	armAtime(path)
 
 	// Ask the filesystem whether it will actually report reads, rather than

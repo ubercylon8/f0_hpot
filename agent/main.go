@@ -19,6 +19,7 @@ import (
 	"github.com/f0rt1ka/f0-deception-agent/internal/api"
 	"github.com/f0rt1ka/f0-deception-agent/internal/config"
 	"github.com/f0rt1ka/f0-deception-agent/internal/deploy"
+	"github.com/f0rt1ka/f0-deception-agent/internal/hostwrite"
 	"github.com/f0rt1ka/f0-deception-agent/internal/keystore"
 	"github.com/f0rt1ka/f0-deception-agent/internal/sensors"
 	"github.com/f0rt1ka/f0-deception-agent/internal/spool"
@@ -179,7 +180,11 @@ func runAgent(ctx context.Context, state config.State) {
 	sensors.Register(sensors.RDPSensor{})
 	sensors.Register(sensors.PlantedCredentialSensor{})
 	sensors.Register(sensors.FileWatchSensor{})
-	openKeys()
+	// Every file the console can make this agent write (a deployment, a
+	// planted file) goes through one writer, its manifest kept with the
+	// keys; removals too.
+	work := &hostWork{hw: openHostWriter(openKeys())}
+	sensors.SetHostWriter(work.hw)
 	defer sensors.StopAll()
 	update.SetVersion(version)
 
@@ -194,33 +199,21 @@ func runAgent(ctx context.Context, state config.State) {
 	poll := 60 * time.Second
 	var currentSpecs []api.SensorSpec
 	var hold decoyHold
-	var pendingResults []api.DeploymentResult
 	for {
 		if ctx.Err() != nil {
 			log.Println("shutting down")
 			return
 		}
-		interval, specs, deployments, err := client.Heartbeat(pendingResults, toAPIStates(sensors.States()))
+		_, err := work.beat(client, toAPIStates(sensors.States()), func(ans api.HeartbeatAnswer) {
+			if ans.Interval > 0 {
+				poll = time.Duration(ans.Interval) * time.Second
+			}
+			currentSpecs = syncSensors(currentSpecs, hold.set(currentSpecs, ans.Sensors, client.DecoysAwaited(), failedSensors(sensors.States())), state.AgentID, report)
+		})
 		switch {
 		case err == nil:
-			// Results we just sent are acked by the server; clear them.
-			pendingResults = nil
-			if interval > 0 {
-				poll = time.Duration(interval) * time.Second
-			}
-			currentSpecs = syncSensors(currentSpecs, hold.set(currentSpecs, specs, client.DecoysAwaited(), failedSensors(sensors.States())), state.AgentID, report)
-			// One-shot token deployments from the console: plant now,
-			// report outcomes on a later heartbeat.
-			if len(deployments) > 0 {
-				pendingResults = deploy.Execute(deployments)
-				ok := 0
-				for _, r := range pendingResults {
-					if r.OK {
-						ok++
-					}
-				}
-				log.Printf("executed %d deployment(s): %d ok, %d failed", len(deployments), ok, len(deployments)-ok)
-			}
+			// Done in beat: the results sent are cleared, the sensors
+			// synced, then the answer's deployments made and removals done.
 		case errors.Is(err, api.ErrRevoked):
 			// Retired from the console. Shut the honeypots down: leaving
 			// them listening would mean a host that looks defended while
@@ -322,19 +315,114 @@ func openSpool() *spool.Spool {
 // still run, with keys that change when the process does. It also sets the
 // decoy epoch, stored in the same directory: the time this agent was first
 // set up, or this process's start when there is no directory; and the decoy
-// seed, from which the files' default times are derived.
-func openKeys() {
+// seed, from which the files' default times are derived. It returns the key
+// directory, or why there is none.
+func openKeys() (string, error) {
 	dir, err := config.KeysDir()
 	if err != nil {
 		log.Printf("keys: cannot use the state directory (%v); host keys and certificates last until this process exits", err)
 		sensors.SetDecoyEpoch(sensors.LoadDecoyEpoch(nil, processStart))
 		sensors.SetDecoySeed(sensors.LoadDecoySeed(nil))
-		return
+		return "", err
 	}
 	ks := keystore.Open(dir)
 	sensors.SetKeyStore(ks)
 	sensors.SetDecoyEpoch(sensors.LoadDecoyEpoch(ks, processStart))
 	sensors.SetDecoySeed(sensors.LoadDecoySeed(ks))
+	return dir, nil
+}
+
+// openHostWriter opens the writer every file the console asks for goes
+// through, its manifest in the key directory dir. Without a key directory
+// (err) it refuses every write and removal, and each heartbeat says why. A
+// manifest that cannot be read is logged once by hostwrite.Open itself.
+func openHostWriter(dir string, err error) *hostwrite.Writer {
+	if err != nil {
+		w := hostwrite.Unavailable("the state directory is unusable: " + err.Error())
+		log.Printf("host writes: %s; every deployment, planted file and removal is refused", w.Status().Error)
+		return w
+	}
+	return hostwrite.Open(keystore.OpenSized(dir, hostwrite.MaxManifestBytes))
+}
+
+// heartbeater is the console as the loop talks to it: *api.Client.
+type heartbeater interface {
+	Heartbeat(api.HeartbeatReport) (api.HeartbeatAnswer, error)
+}
+
+// hostWork is what the agent owes the console for the host writes it asked
+// for: the results of the last accepted answer's deployments and removals,
+// sent with every heartbeat until one is accepted, and the writer's state,
+// sent with every heartbeat. An answer holds at most api.MaxRemovals
+// removals, so a heartbeat carries at most that many removal results.
+type hostWork struct {
+	hw       *hostwrite.Writer
+	results  []api.DeploymentResult
+	removals []api.RemovalResult
+}
+
+// beat sends one heartbeat. When the console accepts it, the results it
+// carried are cleared; apply then brings the sensors in line with the
+// answer (so a sensor watching a file about to be removed has stopped and
+// does not report its deletion), and the answer's deployments are made and
+// its removals done, their results kept for the next heartbeat.
+func (h *hostWork) beat(c heartbeater, states []api.SensorState, apply func(api.HeartbeatAnswer)) (api.HeartbeatAnswer, error) {
+	st := h.hw.Status()
+	ans, err := c.Heartbeat(api.HeartbeatReport{Results: h.results, States: states, Removals: h.removals, HostWrites: &st})
+	if err != nil {
+		return ans, err
+	}
+	h.results, h.removals = nil, nil
+	if apply != nil {
+		apply(ans)
+	}
+	// One-shot token deployments from the console: plant now, report
+	// outcomes on a later heartbeat.
+	if len(ans.Deployments) > 0 {
+		h.results = deploy.Execute(ans.Deployments, h.hw)
+		ok := 0
+		for _, r := range h.results {
+			if r.OK {
+				ok++
+			}
+		}
+		log.Printf("executed %d deployment(s): %d ok, %d failed", len(ans.Deployments), ok, len(ans.Deployments)-ok)
+	}
+	if len(ans.Removals) > 0 {
+		h.removals = removeFiles(ans.Removals, h.hw)
+		counts := map[string]int{}
+		for _, r := range h.removals {
+			counts[r.Outcome]++
+		}
+		log.Printf("removals: %d asked; removed %d, missing %d, changed %d, not ours %d, refused %d",
+			len(ans.Removals), counts["removed"], counts["missing"], counts["changed"], counts["not_ours"], counts["refused"])
+	}
+	return ans, nil
+}
+
+// removeFiles asks w to remove each file. A file goes only when the agent
+// created it and it is unchanged; anything else is left as it is and the
+// result says why. Outcomes: removed, missing, changed, not_ours (a file
+// found present answers so too, with the writer's refusal saying it was
+// left in place) and refused (the writer could not decide: its text).
+func removeFiles(removals []api.Removal, w *hostwrite.Writer) []api.RemovalResult {
+	out := make([]api.RemovalResult, 0, len(removals))
+	for _, r := range removals {
+		outcome, err := w.Remove(r.Path)
+		res := api.RemovalResult{ID: r.ID, Outcome: string(outcome)}
+		switch {
+		case err != nil && outcome == hostwrite.NotOurs:
+			res.Error = err.Error()
+		case err != nil:
+			res.Outcome, res.Error = "refused", err.Error()
+		case outcome == hostwrite.Changed:
+			res.Error = r.Path + " has changed since this agent wrote it; it is left as it is"
+		case outcome == hostwrite.NotOurs:
+			res.Error = "this agent did not create a file at " + r.Path + "; nothing was removed"
+		}
+		out = append(out, res)
+	}
+	return out
 }
 
 // releaseArtifactName is the manifest key for this platform's binary. It
