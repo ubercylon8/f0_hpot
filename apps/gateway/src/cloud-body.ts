@@ -6,6 +6,7 @@ import type http from "node:http";
 import { isIPv4, isIPv6 } from "node:net";
 import {
   CLOUD_BODY_LIMIT,
+  CLOUD_EVENT_ID_PATTERN,
   CLOUD_FIELD_CAPS,
   CLOUD_SECRET_MAX,
   type AwsCloudFields,
@@ -310,12 +311,15 @@ const { short, name, text: long, userAgent } = CLOUD_FIELD_CAPS;
  * The AWS fields, from an EventBridge "AWS API Call via CloudTrail" event:
  * its `detail` (the CloudTrail record) only, and `detail.userIdentity`'s
  * `accessKeyId`. Each a string, cut to its cap; anything else is left out.
+ * `detail.eventID` (as `eventId`, which the API records a verified event
+ * once by) is taken only whole, when it has CLOUD_EVENT_ID_PATTERN's shape:
+ * a cut id could name another event.
  */
 export function extractAws(json: unknown): AwsCloudFields {
   const out: AwsCloudFields = {};
   const detail = own(json, "detail");
   if (!isPlainRecord(detail)) return out;
-  const put = (field: Exclude<keyof AwsCloudFields, "accessKeyId">, cap: number): void => {
+  const put = (field: Exclude<keyof AwsCloudFields, "accessKeyId" | "eventId">, cap: number): void => {
     const v = text(own(detail, field), cap);
     if (v !== undefined) out[field] = v;
   };
@@ -326,6 +330,8 @@ export function extractAws(json: unknown): AwsCloudFields {
   put("awsRegion", short);
   put("eventTime", short);
   put("errorCode", name);
+  const eventId = own(detail, "eventID");
+  if (typeof eventId === "string" && CLOUD_EVENT_ID_PATTERN.test(eventId)) out.eventId = eventId;
   const identity = own(detail, "userIdentity");
   if (isPlainRecord(identity)) {
     const keyId = text(own(identity, "accessKeyId"), short);

@@ -266,7 +266,7 @@ describe("cloudPath", () => {
 });
 
 describe("extraction", () => {
-  it("takes the eight AWS fields from the envelope's detail only", () => {
+  it("takes the nine AWS fields from the envelope's detail only", () => {
     expect(extractAws(aws())).toEqual({
       eventName: "GetCallerIdentity",
       eventSource: "sts.amazonaws.com",
@@ -275,6 +275,7 @@ describe("extraction", () => {
       awsRegion: "us-east-1",
       eventTime: "2023-07-19T21:17:28Z",
       accessKeyId: "AKIAIOSFODNN7EXAMPLE",
+      eventId: "e755e09c-42f9-4c5c-9064-EXAMPLE228c7",
     });
     const withError = aws();
     withError["detail"].errorCode = "AccessDenied";
@@ -282,6 +283,31 @@ describe("extraction", () => {
     // A bare CloudTrail record (no envelope) states nothing.
     expect(extractAws(aws()["detail"])).toEqual({});
     for (const v of [null, 1, "x", [], [aws()], { detail: [] }, { detail: "x" }]) expect(extractAws(v)).toEqual({});
+  });
+
+  it("takes eventID only as an id: a string of the shape CLOUD_EVENT_ID_PATTERN names, never cut", () => {
+    const withId = (v: unknown) => {
+      const a = aws();
+      a["detail"].eventID = v;
+      return extractAws(a);
+    };
+    expect(withId("6a7e8feb-b491-4cf7-a9f1-bf3703467718").eventId).toBe("6a7e8feb-b491-4cf7-a9f1-bf3703467718");
+    expect(withId("A".repeat(64)).eventId).toBe("A".repeat(64));
+    // Too long is left out, not cut: a cut id could name another event. So is any other shape or type.
+    for (const v of ["A".repeat(65), "", "id with space", "id\nx", "a.b", "é", 7, null, ["x"], { id: "x" }, true]) {
+      const f = withId(v);
+      expect(f, String(v)).not.toHaveProperty("eventId");
+      expect(awsCloudFieldsSchema.safeParse(f).success).toBe(true);
+      // The other fields are still taken.
+      expect(f.eventName).toBe("GetCallerIdentity");
+    }
+    // Other spellings are not the field.
+    for (const k of ["eventId", "EventID", "eventid"]) {
+      const a = aws();
+      delete a["detail"].eventID;
+      a["detail"][k] = "6a7e8feb-b491-4cf7-a9f1-bf3703467718";
+      expect(extractAws(a), k).not.toHaveProperty("eventId");
+    }
   });
 
   it("takes the Azure dimensions by name, case-insensitive, first wins, and the essentials", () => {
@@ -344,8 +370,10 @@ describe("extraction", () => {
     const a = aws();
     for (const k of ["eventName", "eventSource", "sourceIPAddress", "userAgent", "awsRegion", "eventTime", "errorCode"]) a["detail"][k] = long(1024);
     a["detail"].userIdentity.accessKeyId = long(64);
+    a["detail"].eventID = long(64);
     const fa = extractAws(a);
     expect(awsCloudFieldsSchema.safeParse(fa).success).toBe(true);
+    expect(fa).not.toHaveProperty("eventId");
     expect(fa.eventName).toHaveLength(CLOUD_FIELD_CAPS.name);
     expect(fa.userAgent).toHaveLength(CLOUD_FIELD_CAPS.userAgent);
     expect(fa.accessKeyId).toHaveLength(CLOUD_FIELD_CAPS.short);
@@ -361,7 +389,7 @@ describe("extraction", () => {
 });
 
 describe("the cloud paths over HTTP", () => {
-  it("an AWS fixture becomes detail.cloud with the eight fields and the header's secret", async () => {
+  it("an AWS fixture becomes detail.cloud with the nine fields and the header's secret", async () => {
     const s = await start();
     try {
       const proof = makeProof();
@@ -388,6 +416,7 @@ describe("the cloud paths over HTTP", () => {
             eventTime: "2023-07-19T21:17:28Z",
             errorCode: "AccessDenied",
             accessKeyId: "AKIAIOSFODNN7EXAMPLE",
+            eventId: "e755e09c-42f9-4c5c-9064-EXAMPLE228c7",
           },
         },
         cloud_secret: proof,
@@ -810,6 +839,7 @@ describe("the cloud paths over HTTP", () => {
 
     // Inherited properties are never read, even from a polluted prototype.
     Object.defineProperty(Object.prototype, "eventName", { value: "inherited", configurable: true, enumerable: false });
+    Object.defineProperty(Object.prototype, "eventID", { value: "inherited-id", configurable: true, enumerable: false });
     Object.defineProperty(Object.prototype, "essentials", { value: { alertRule: "inherited" }, configurable: true });
     try {
       expect(extractAws({ detail: {} })).toEqual({});
@@ -817,6 +847,7 @@ describe("the cloud paths over HTTP", () => {
       expect(extractAzure({ data: {} })).toEqual({});
     } finally {
       delete (Object.prototype as Record<string, unknown>)["eventName"];
+      delete (Object.prototype as Record<string, unknown>)["eventID"];
       delete (Object.prototype as Record<string, unknown>)["essentials"];
     }
     // The result holds the fixed fields only, as own data properties of a plain object.
@@ -980,7 +1011,7 @@ function prng(seed: number): () => number {
 }
 
 const VOCAB = [
-  "detail", "userIdentity", "accessKeyId", "eventName", "eventSource", "sourceIPAddress", "userAgent", "awsRegion",
+  "detail", "userIdentity", "accessKeyId", "eventID", "eventName", "eventSource", "sourceIPAddress", "userAgent", "awsRegion",
   "eventTime", "errorCode", "data", "essentials", "alertContext", "condition", "allOf", "dimensions", "name", "value",
   "AppId", "appid", "IPAddress", "ResultType", "ResourceDisplayName", "CreatedDateTime", "alertId", "alertRule",
   "severity", "signalType", "monitorCondition", "firedDateTime", "__proto__", "constructor", "prototype", "toString",
