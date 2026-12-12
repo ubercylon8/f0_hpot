@@ -29,10 +29,11 @@ exists. The rules are cheap to state and expensive to rediscover.
 ```mermaid
 flowchart TD
     A[Attacker touches an artifact<br/>pixel · DNS name · document · link] --> B
+    CL[Attacker uses a cloud decoy's key<br/>the operator's CloudTrail + EventBridge<br/>or Azure Monitor alert posts the event<br/>with the token's ingest secret] --> B
 
     subgraph GW["apps/gateway — public, parses hostile input by design"]
         B[HTTP · authoritative DNS · SMTP catch-all]
-        B --> C[lowercase hostname<br/>extract every candidate token id<br/>any label depth, or first path segment]
+        B --> C[lowercase hostname<br/>extract every candidate token id<br/>any label depth, or first path segment<br/>on a cloud decoy's path only: a bounded body,<br/>fixed fields, the presented secret]
         C --> Q[bounded in-memory forward queue<br/>retries until the API answers]
     end
 
@@ -50,10 +51,10 @@ flowchart TD
         T1 -->|yes| G[trust the sensor's own severity<br/>bypass type rules]
         D -->|no| T2{token exists<br/>and active?}
         T2 -->|no| E
-        T2 -->|yes| H[run the token's own matchTrigger]
+        T2 -->|yes| H[run the token's own matchTrigger<br/>a cloud token's presented secret is first<br/>compared in the cloud store, for the gateway only]
         H -->|no match| E
         H -->|match| I[severity from the match]
-        G --> V[captured credentials move to the vault<br/>event keeps their names and lengths]
+        G --> V[captured credentials move to the vault<br/>event keeps their names and lengths<br/>a presented cloud secret is dropped]
         I --> V
         V --> J[(one transaction: incident and vault rows,<br/>throttle decision, alert enqueued<br/>SQLite WAL)]
     end
@@ -80,6 +81,11 @@ Normalising that input is all the gateway does:
   authoritative for the token domain and answers a fixed A record; anything
   outside its domains is `REFUSED`, because it is not a resolver.
 - **SMTP** — the local part of each accepted `RCPT TO` on a mail domain.
+- **Cloud** — on `/<id>/aws` and `/<id>/azure/<secret>`, where a cloud
+  decoy's provider posts an event, the gateway also reads the request body,
+  the one place it does, and takes a fixed list of fields from it. The
+  secret the provider presents goes in `detail.cloud_secret`; the gateway
+  holds no secret and cannot check it.
 
 Nothing in that list is a decision about whether an event *is* a trigger. The
 gateway holds no database. It does not know which ids exist, which are active,
@@ -190,6 +196,31 @@ gateway gets no attribution: otherwise anyone able to post an event could
 test guesses against the breadcrumbs' passwords and read the answer in the
 incident.
 
+### A cloud decoy is proved by its own secret
+
+An `aws_keys` or `azure_config` token is a real key in the operator's own
+cloud, made by a Terraform module the API writes and the operator applies;
+the cloud reports each use of the key to the gateway, presenting the
+token's ingest secret (`packages/tokens-core/src/cloud-modules.ts`). The
+API never contacts a cloud provider, and holds no credential of the
+account or tenant.
+
+At ingest, for a cloud token's event posted by the gateway's own principal,
+the presented secret is compared with the token's inside
+`apps/api/src/cloud/store.ts`, in constant time, and the token's
+`matchTrigger` sees only the verdict: `matched` is a `key_used`,
+`critical`; anything else is a `low` probe. For any other caller (a console
+key, an agent) the secret is not checked, so knowing it cannot make a
+`critical`: the gateway is the way the cloud posts. A `key_used` takes the
+caller's address and time from the cloud event (`apps/api/src/cloud/ingest.ts`),
+a second delivery of a verified event records nothing, and the incident is
+linked by the token alone to the `aws_profile` or `azure_profile`
+breadcrumb that holds the key. The presented secret is dropped from every
+event, whatever its token or sender, and stored nowhere. A `key_used`
+from a source not yet heard in the hour alerts whatever the throttle
+holds, for at most 10 a token an hour; the rest are throttled and
+digested like any other hit.
+
 ### After the match
 
 The incident is written to SQLite (WAL) with the full event JSON as the
@@ -275,6 +306,12 @@ input came from something that already authenticated.
 
 In `apps/gateway/src` the Semgrep rules `gateway-no-dangerous-import`, `gateway-no-eval` and `gateway-no-process-escape` (`.semgrep.yml`, `scripts/ci/semgrep-test.sh`) forbid importing or requiring `child_process`, `fs` (and any sub-path), `worker_threads`, `vm`, `cluster`, `sqlite`, `inspector` and `repl` (including through `createRequire(...)("fs")`), `eval`/`Function`, string timers, and `process.binding`/`dlopen`/`mainModule`/`_linkedBinding`; CI runs their fixtures through `semgrep --test` and a canary proves that a violation in the real directory fails the scan. They are a syntactic guard, not a sandbox: a computed or obfuscated module name, third-party packages the gateway depends on, and code in the workspace packages it imports (`packages/shared`, `packages/tokens-core`) are not covered and remain a reviewer's obligation.
 Size caps are not a lint: the gateway cuts every field of an event to `EVENT_CAPS` before forwarding (tested in `apps/gateway/src/event-caps.test.ts` and the HTTP test that checks a hostile request against the schema), and the API's `reportedEventSchema` refuses an event whose source IP, HTTP path, host, user agent, referer, accept-language or headers (value length and count), DNS query name, or SMTP from, to or subject is over its cap, or whose `detail` is not an object; every other field passes through, bounded only by the 128 KiB body limit of `POST /api/v1/incidents`.
+The gateway reads a request body in one place, `apps/gateway/src/cloud-body.ts`,
+for a cloud decoy's provider: at most 64 KiB, 10 seconds to arrive, 64 bodies
+at once and 4 from one source, parsed only once whole, a fixed list of fields
+taken from it and each cut to its cap; any path whose second segment is `aws`
+or `azure` is forwarded cut to those two segments, so the secret in an Azure
+path never reaches `http.path`.
 `apps/gateway/src/artifacts.ts` imports no filesystem or path module at all,
 and nothing in the gateway spawns a process.
 
@@ -569,8 +606,9 @@ to a revocable, alertable entity instead of becoming a second, parallel class
 of incident. The path is taken for an agent principal alone, and only for a
 token bound to that agent: if the event's content chose the path, any sender
 could choose its own severity. That severity stands from `low` to `high`; a
-reported `critical` is recorded as `high`, since only the API's own proof
-of a breadcrumb's password raises an incident to `critical`.
+reported `critical` is recorded as `high`, since only the API's own two
+proofs raise an incident to `critical`: a breadcrumb's password, and a
+cloud token's secret on the gateway's event.
 
 **5. Sensor config is fleet-managed through `agent_sensors` and delivered by
 heartbeat.** Endpoint-local configuration would have to be reapplied host by
@@ -704,6 +742,28 @@ the reason, so that it is changed on purpose or not at all.
 35. **Re-enrolling an agent that is delivered breadcrumbs needs
     `credentials:reveal`.** The key a re-enrollment issues receives the
     breadcrumbs' files, which hold their passwords.
+36. **A cloud decoy is made by the operator's own Terraform, not by the
+    product.** The API holds no credential of a cloud account and calls no
+    provider; it checks a pasted key by its shape alone.
+37. **A cloud token's secret is checked for the gateway's events only.**
+    A console key or an agent that learned the secret must not be able to
+    make a `critical`.
+38. **A cloud token is never deployed.** A deployment's file is stored in
+    clear; a breadcrumb keeps the key sealed.
+39. **A cloud decoy's profile is never `default`.** An AWS or Azure tool
+    on the host would use it without being asked, and a real user's own
+    calls would raise false alerts.
+40. **A cloud token is planted in one place, held for good once its file
+    may have been written.** The incident's link names one host; a key on
+    a second host would be one the link does not name. A plant refused
+    before any write releases its token, since replacing a token means a
+    new `terraform apply`.
+41. **A `key_used` pages once per source an hour, at most 10 a token.** A
+    flood of probes must not turn a second real use into a digest line,
+    and a holder of the ingest secret must not page without end.
+42. **Downloading a cloud decoy's module or credentials needs
+    `credentials:reveal` as well as `tokens:write`.** Each carries a
+    secret, and every route that shows one asks for that permission.
 
 ## Where to look
 
@@ -726,5 +786,8 @@ the reason, so that it is changed on purpose or not at all.
 | Where do captured credentials go? | `apps/api/src/vault.ts`, `retention.ts` |
 | Which breadcrumb did a credential come from? | `apps/api/src/breadcrumbs/attribute.ts`, `store.ts` |
 | What may the console make an agent write, and where? | `agent/internal/hostwrite/`, `packages/shared/src/host-path.ts` |
+| What does a cloud decoy's module make, and what does it report? | `packages/tokens-core/src/cloud-modules.ts`, `cloud-tokens.ts` |
+| How does a cloud's event become a `key_used`? | `apps/gateway/src/cloud-body.ts`, then `apps/api/src/cloud/store.ts` (`cloudSecretVerdict`), `cloud/ingest.ts`, `routes/tokens.ts` |
+| How is a cloud decoy set up and armed? | `apps/api/src/routes/cloud.ts`, `cloud/store.ts` |
 | When is the operator told an agent went quiet? | `apps/api/src/alerts/agent-monitor.ts` |
 | What shapes cross app boundaries? | `packages/shared/src/` |
