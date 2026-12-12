@@ -6,8 +6,12 @@
 package hostwrite
 
 import (
+	"io/fs"
 	"os"
 	"syscall"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 const openReadFlags = os.O_RDONLY
@@ -29,3 +33,53 @@ func linkCount(f *os.File, _ os.FileInfo) (uint64, error) {
 // setOwner changes nothing on Windows: the file inherits its directory's
 // access list, which is what makes it the user's.
 func setOwner(*os.File, os.FileInfo) error { return nil }
+
+// plainDirectory says whether fi, from an Lstat, may be a directory on the
+// walk: Go reports a reparse point whose tag stands for another name (a
+// junction, a symbolic link) as not a directory, and a directory with any
+// other tag (a cloud-file placeholder folder) as a directory that is also
+// ModeIrregular. The tag itself is then read from the handle
+// (heldDirectoryIsPlain).
+func plainDirectory(fi fs.FileInfo) bool {
+	return fi.IsDir() && fi.Mode().Type()&^fs.ModeIrregular == fs.ModeDir
+}
+
+// fileAttributeTagInfo is FILE_ATTRIBUTE_TAG_INFO.
+type fileAttributeTagInfo struct {
+	FileAttributes uint32
+	ReparseTag     uint32
+}
+
+// attributesOf reads the attributes and reparse tag of an open handle.
+func attributesOf(h windows.Handle) (fileAttributeTagInfo, error) {
+	var ti fileAttributeTagInfo
+	err := windows.GetFileInformationByHandleEx(h, windows.FileAttributeTagInfo, (*byte)(unsafe.Pointer(&ti)), uint32(unsafe.Sizeof(ti)))
+	return ti, err
+}
+
+// heldDirectoryIsPlain reads the reparse tag of the directory r holds,
+// through a handle on that directory (not by its name): it must be a
+// directory, and a reparse point only with a tag that does not stand for
+// another name.
+func heldDirectoryIsPlain(r *os.Root) bool {
+	f, err := r.Open(".")
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	ti, err := attributesOf(windows.Handle(f.Fd()))
+	if err != nil || ti.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+		return false
+	}
+	return ti.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT == 0 || !reparseTagIsLink(ti.ReparseTag)
+}
+
+// isReparsePoint says whether the open file is a reparse point of any
+// kind: at the final path the writer refuses every one.
+func isReparsePoint(f *os.File) (bool, error) {
+	ti, err := attributesOf(windows.Handle(f.Fd()))
+	if err != nil {
+		return false, err
+	}
+	return ti.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0, nil
+}

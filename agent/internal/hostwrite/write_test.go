@@ -960,6 +960,9 @@ func TestACrashLeavesAStateTheNextRunHandles(t *testing.T) {
 		p := f.path("notes.txt")
 		replace(t, &writeData, func(file *os.File, data []byte) error {
 			file.Write(data[:3])
+			// A crash closes every handle; this one is closed after the
+			// test (Windows cannot delete the temp directory otherwise).
+			t.Cleanup(func() { file.Close() })
 			panic("crash")
 		})
 		crash(t, f.w, p, "payload")

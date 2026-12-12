@@ -7,6 +7,7 @@ package hostwrite
 
 import (
 	"errors"
+	"io/fs"
 	"os"
 	"syscall"
 )
@@ -48,3 +49,13 @@ func setOwner(f *os.File, dir os.FileInfo) error {
 	}
 	return chownFile(f, uid, gid)
 }
+
+// plainDirectory says whether fi, from an Lstat, is a directory and not a
+// link to one.
+func plainDirectory(fi fs.FileInfo) bool { return fi.Mode().Type() == fs.ModeDir }
+
+// heldDirectoryIsPlain: no reparse points off Windows.
+func heldDirectoryIsPlain(*os.Root) bool { return true }
+
+// isReparsePoint: no reparse points off Windows.
+func isReparsePoint(*os.File) (bool, error) { return false, nil }

@@ -653,15 +653,11 @@ func ownDirectory(root *os.Root, name string, home os.FileInfo) error {
 	return setOwner(d, home)
 }
 
-// plainDirectory says whether fi, from an Lstat, is a directory and not a
-// link to one. On Windows Go reports a junction, and any other reparse
-// point (a cloud-file placeholder folder too), as ModeIrregular.
-func plainDirectory(fi fs.FileInfo) bool { return fi.Mode().Type() == fs.ModeDir }
-
 // openDirNoFollow opens dir by walking down from its volume's root, one
 // component at a time: each must be a plain directory (not a link, not a
-// junction), and the handle opened must be the directory that was looked
-// at. A link swapped into any component after the parent was resolved is
+// junction), the handle opened must be the directory that was looked at,
+// and, on Windows, the reparse tag read from that handle must not stand for
+// another name (reparseTagIsLink). A link swapped into any component after the parent was resolved is
 // refused, never followed. It returns the open directory and its Stat.
 func openDirNoFollow(dir string) (*os.Root, os.FileInfo, error) {
 	changed := &Refusal{Reason: "denied", Detail: dir + " changed while it was opened (a part of it is not a plain directory)"}
@@ -691,7 +687,7 @@ func openDirNoFollow(dir string) (*os.Root, os.FileInfo, error) {
 			return nil, nil, changed
 		}
 		si, err := sub.Stat(".")
-		if err != nil || !os.SameFile(fi, si) {
+		if err != nil || !os.SameFile(fi, si) || !heldDirectoryIsPlain(sub) {
 			sub.Close()
 			return nil, nil, changed
 		}
@@ -759,6 +755,12 @@ func openVerified(root *os.Root, name string, fi os.FileInfo) (*os.File, error) 
 		return nil, errNotTheFile
 	}
 	if n, err := linkCount(f, ofi); err != nil || n != 1 {
+		f.Close()
+		return nil, errNotTheFile
+	}
+	// A reparse point at the name itself is never the file, whatever its
+	// tag (Windows; nothing is one elsewhere).
+	if rp, err := isReparsePoint(f); err != nil || rp {
 		f.Close()
 		return nil, errNotTheFile
 	}
