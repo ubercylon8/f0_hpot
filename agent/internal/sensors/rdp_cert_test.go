@@ -81,8 +81,8 @@ func TestRDPCertificateIsReissuedForANewHostNameWithTheSameKey(t *testing.T) {
 	before, keyBefore := mustRDPCertificate(t, ks, rdpTestIdentity("fs-win-02"), now)
 	renamed := rdpTestIdentity("fs-win-03")
 	after, keyAfter := mustRDPCertificate(t, ks, renamed, now.Add(time.Minute))
-	if after.Subject.CommonName != renamed.DNSHostname {
-		t.Fatalf("CN = %q, want %q", after.Subject.CommonName, renamed.DNSHostname)
+	if after.Subject.CommonName != rdpCertName(renamed) {
+		t.Fatalf("CN = %q, want %q", after.Subject.CommonName, rdpCertName(renamed))
 	}
 	if !keyBefore.Equal(keyAfter) {
 		t.Fatal("the key changed with the host name")
@@ -221,12 +221,12 @@ func TestRDPCertificateLooksLikeTheHostsOwn(t *testing.T) {
 			t.Errorf("serial % x: want 16 bytes, top bit clear", serial)
 		}
 	}
-	want := "CN=" + id.DNSHostname
+	want := "CN=" + rdpCertName(id)
 	if a.Subject.String() != want || a.Issuer.String() != want {
 		t.Errorf("subject %q issuer %q, want %q", a.Subject, a.Issuer, want)
 	}
-	if !a.NotBefore.Equal(now.Add(-24*time.Hour)) || !a.NotAfter.Equal(a.NotBefore.AddDate(0, 6, 0)) {
-		t.Errorf("valid %v to %v; want from %v for six months", a.NotBefore, a.NotAfter, now.Add(-24*time.Hour))
+	if !a.NotBefore.Equal(now.Add(-24*time.Hour)) || a.NotAfter.Sub(a.NotBefore) != 15811200*time.Second {
+		t.Errorf("valid %v to %v; want from %v for 183 days, 15,811,200 seconds", a.NotBefore, a.NotAfter, now.Add(-24*time.Hour))
 	}
 	if key.N.BitLen() != 2048 || a.SignatureAlgorithm != x509.SHA256WithRSA {
 		t.Errorf("RSA-%d, %v", key.N.BitLen(), a.SignatureAlgorithm)
@@ -284,7 +284,7 @@ func TestRDPCertificateFallsBackToMemoryWhenTheStoreFails(t *testing.T) {
 	now := time.Now()
 	first, key := mustRDPCertificate(t, failingStore{}, id, now)
 	_, again := mustRDPCertificate(t, failingStore{}, id, now.Add(time.Minute))
-	if first.Subject.CommonName != id.DNSHostname {
+	if first.Subject.CommonName != rdpCertName(id) {
 		t.Errorf("CN = %q", first.Subject.CommonName)
 	}
 	if !key.Equal(again) {
@@ -304,7 +304,7 @@ func TestRDPCertificateIsServedWhenAReissueCannotBeStored(t *testing.T) {
 	ro := readOnlyStore{raw}
 	renamed := rdpTestIdentity("fs-win-03")
 	cert, roKey := mustRDPCertificate(t, ro, renamed, time.Now())
-	if cert.Subject.CommonName != renamed.DNSHostname || !key.Equal(roKey) {
+	if cert.Subject.CommonName != rdpCertName(renamed) || !key.Equal(roKey) {
 		t.Fatalf("CN %q, same key %v", cert.Subject.CommonName, key.Equal(roKey))
 	}
 }
@@ -419,5 +419,120 @@ func TestRDPCertificateKeepsItsKeyWhenTheStoreFailsAtAHandshake(t *testing.T) {
 	}
 	if again := handshakeRDPCert(t, c); !bytes.Equal(again.Raw, served.Raw) {
 		t.Fatal("the next handshake reissued again")
+	}
+}
+
+// Not in a domain, a Windows host names its RDP certificate with its
+// computer name as NetBIOS has it: upper case, at most 15 characters. In
+// a domain the CN is the DNS host name, as before.
+func TestRDPCertificateNameIsTheComputerNameOutsideADomain(t *testing.T) {
+	for _, c := range []struct {
+		cfg  map[string]interface{}
+		want string
+	}{
+		{map[string]interface{}{"agent_hostname": "fs-win-02"}, "FS-WIN-02"},
+		{map[string]interface{}{"agent_hostname": "fileserver-windows-02.example.internal"}, "FILESERVER-WIND"},
+		{map[string]interface{}{"agent_hostname": "fs-win-02", "domain": "WORKGROUP"}, "FS-WIN-02"},
+		{map[string]interface{}{"agent_hostname": "fs-win-02", "domain": "CORP"}, rdpTestIdentity("fs-win-02").DNSHostname},
+	} {
+		id := Resolve(c.cfg, "rdp")
+		cert, _ := mustRDPCertificate(t, keystore.Memory(), id, time.Now())
+		if cert.Subject.String() != "CN="+c.want || cert.Issuer.String() != "CN="+c.want {
+			t.Errorf("%v: subject %q issuer %q, want CN=%s", c.cfg, cert.Subject, cert.Issuer, c.want)
+		}
+	}
+	if got := rdpTestIdentity("fs-win-02").DNSHostname; !strings.Contains(got, ".") || strings.ToLower(got) != got {
+		t.Errorf("the domain form changed: %q", got)
+	}
+}
+
+// legacyRDPCertPEM is a pair as the sensor stored it before the validity
+// was 183 days and the workgroup CN the NetBIOS name: six calendar months,
+// the DNS host name as CN.
+func legacyRDPCertPEM(t *testing.T, id Identity, now time.Time) []byte {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	notBefore := now.Add(-24 * time.Hour)
+	tmpl := x509.Certificate{
+		SerialNumber: big.NewInt(0x4000_0001), Subject: pkix.Name{CommonName: id.DNSHostname},
+		NotBefore: notBefore, NotAfter: notBefore.AddDate(0, 6, 0),
+		ExtraExtensions: rdpCertExtensions, SignatureAlgorithm: x509.SHA256WithRSA,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkcs8, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8})
+	return append(out, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})...)
+}
+
+// A certificate stored before the upgrade is served as it is, its
+// validity and its name, until its own last week, at a start and at each
+// handshake: a client that pinned it sees no change. Then it is reissued
+// for the same key under the new rule.
+func TestRDPCertificateStoredBeforeTheUpgradeIsKeptUntilItsRenewal(t *testing.T) {
+	for _, cfg := range []map[string]interface{}{
+		{"agent_hostname": "fs-win-02"},                   // workgroup: the name changes at renewal
+		{"agent_hostname": "fs-win-02", "domain": "CORP"}, // domain: only the validity
+	} {
+		id := Resolve(cfg, "rdp")
+		made := time.Date(2026, 1, 10, 12, 0, 0, 0, time.UTC) // Jan 9 to Jul 9: 181 days
+		ks := keystore.Memory()
+		if err := ks.Replace(rdpTestCertName, legacyRDPCertPEM(t, id, made)); err != nil {
+			t.Fatal(err)
+		}
+		legacy := storedRDPCertificate(t, ks)
+		if days := legacy.NotAfter.Sub(legacy.NotBefore) / (24 * time.Hour); days == 183 {
+			t.Fatalf("the legacy certificate is %d days: pick another date", days)
+		}
+
+		// At a start after the upgrade, and a week and a day before its end.
+		for _, at := range []time.Time{made.Add(time.Hour), legacy.NotAfter.Add(-8 * 24 * time.Hour)} {
+			if cert, _ := mustRDPCertificate(t, ks, id, at); !bytes.Equal(cert.Raw, legacy.Raw) {
+				t.Fatalf("%v: reissued at %v (CN %q)", cfg, at, cert.Subject.CommonName)
+			}
+		}
+		// At each handshake.
+		var mu sync.Mutex
+		clock := made.Add(30 * 24 * time.Hour)
+		now := func() time.Time { mu.Lock(); defer mu.Unlock(); return clock }
+		c, err := newRDPCert(ks, rdpTestCertName, id, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if served := handshakeRDPCert(t, c); !bytes.Equal(served.Raw, legacy.Raw) {
+			t.Fatalf("%v: a handshake served another certificate", cfg)
+		}
+		// In its last week: the same key, 183 days, the name the rule gives.
+		mu.Lock()
+		clock = legacy.NotAfter.Add(-6 * 24 * time.Hour)
+		mu.Unlock()
+		served := handshakeRDPCert(t, c)
+		if !served.PublicKey.(*rsa.PublicKey).Equal(legacy.PublicKey) || served.NotAfter.Sub(served.NotBefore) != rdpCertValidity ||
+			served.Subject.CommonName != rdpCertName(id) {
+			t.Fatalf("%v: renewed as CN %q, %v, same key %v", cfg, served.Subject.CommonName, served.NotAfter.Sub(served.NotBefore),
+				served.PublicKey.(*rsa.PublicKey).Equal(legacy.PublicKey))
+		}
+		if stored := storedRDPCertificate(t, ks); !bytes.Equal(stored.Raw, served.Raw) {
+			t.Fatalf("%v: the renewed certificate was not stored", cfg)
+		}
+	}
+	// A rename is still a rename: the old rule's name for another host is
+	// reissued at once, for the same key.
+	ks := keystore.Memory()
+	old := Resolve(map[string]interface{}{"agent_hostname": "fs-win-02"}, "rdp")
+	if err := ks.Replace(rdpTestCertName, legacyRDPCertPEM(t, old, time.Now())); err != nil {
+		t.Fatal(err)
+	}
+	renamed := Resolve(map[string]interface{}{"agent_hostname": "fs-win-03"}, "rdp")
+	if cert, _ := mustRDPCertificate(t, ks, renamed, time.Now()); cert.Subject.CommonName != "FS-WIN-03" {
+		t.Errorf("renamed: CN %q", cert.Subject.CommonName)
 	}
 }

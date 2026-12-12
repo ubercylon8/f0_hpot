@@ -22,15 +22,32 @@ import (
 )
 
 // The RDP certificate has the shape of the one a Windows host makes for
-// itself: valid from a day before it was made for six calendar months,
-// and reissued for the same key in its last week, so a client that pinned
-// the key sees no change.
+// itself: valid from a day before it was made for exactly 183 days
+// (15,811,200 seconds, as a Windows host's own), and reissued for the
+// same key in its last week, so a client that pinned the key sees no
+// change.
+//
+// A certificate stored before the validity was 183 days (six calendar
+// months, 181 to 184 days) is served as it is until its own last week:
+// renewal looks at its NotAfter alone, so an upgrade changes nothing a
+// client that pinned it would see.
 const (
-	rdpCertMonths   = 6
+	rdpCertValidity = 183 * 24 * time.Hour
 	rdpCertBackdate = 24 * time.Hour
 	rdpCertRenewal  = 7 * 24 * time.Hour
 	rdpCertKeyBits  = 2048
 )
+
+// rdpCertName is the CN a Windows host gives its own RDP certificate. Not
+// in a domain (the workgroup), the computer name as NetBIOS has it: upper
+// case, at most 15 characters. In a domain, the host's DNS name.
+func rdpCertName(id Identity) string {
+	if id.NBDomain == "WORKGROUP" && id.NBComputer != "" {
+		return id.NBComputer
+	}
+	// Not compared with a domain-joined Windows host's certificate.
+	return id.DNSHostname
+}
 
 // The two extensions of a Windows RDP certificate, in its order and both
 // not critical: extended key usage serverAuth, then key usage
@@ -108,9 +125,13 @@ func rdpCertificateFrom(ks KeyStore, name string, id Identity, now time.Time) (*
 }
 
 // rdpCertDue reports whether cert must be reissued: it names another host,
-// or it has less than a week left (or none).
+// or it has less than a week left (or none). The name a certificate
+// stored before rdpCertName had (the DNS host name, lower case, for a
+// host not in a domain) is this host's too: such a certificate is kept
+// until its last week, and then reissued under rdpCertName.
 func rdpCertDue(cert *x509.Certificate, id Identity, now time.Time) bool {
-	return cert.Subject.CommonName != id.DNSHostname || cert.NotAfter.Sub(now) < rdpCertRenewal
+	cn := cert.Subject.CommonName
+	return cn != rdpCertName(id) && cn != id.DNSHostname || cert.NotAfter.Sub(now) < rdpCertRenewal
 }
 
 // rdpReplaceCert issues a certificate for key (a new key when nil) and
@@ -133,8 +154,8 @@ func rdpReplaceCert(ks KeyStore, name string, key *rsa.PrivateKey, id Identity, 
 
 // newRDPCertPEM issues a self-signed certificate for key, making an
 // RSA-2048 key when key is nil, and renders both as PEM. The certificate
-// is a Windows host's own: subject and issuer the host name as CN alone,
-// no subject alternative name, no basic constraints.
+// is a Windows host's own: subject and issuer rdpCertName as CN alone, no
+// subject alternative name, no basic constraints.
 func newRDPCertPEM(key *rsa.PrivateKey, id Identity, now time.Time) ([]byte, error) {
 	if key == nil {
 		var err error
@@ -149,9 +170,9 @@ func newRDPCertPEM(key *rsa.PrivateKey, id Identity, now time.Time) ([]byte, err
 	notBefore := now.Add(-rdpCertBackdate)
 	tmpl := x509.Certificate{
 		SerialNumber:       serial,
-		Subject:            pkix.Name{CommonName: id.DNSHostname},
+		Subject:            pkix.Name{CommonName: rdpCertName(id)},
 		NotBefore:          notBefore,
-		NotAfter:           notBefore.AddDate(0, rdpCertMonths, 0),
+		NotAfter:           notBefore.Add(rdpCertValidity),
 		ExtraExtensions:    rdpCertExtensions,
 		SignatureAlgorithm: x509.SHA256WithRSA,
 	}
