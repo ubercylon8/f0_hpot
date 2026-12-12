@@ -21,6 +21,7 @@ export const TEMP_PREFIXES = [
   "f0-sig-", // agents-ui.mjs: an extracted Authenticode signature
   "f0-settings-", // settings-ui.mjs: part B's database and logs
   "f0-breadcrumbs-", // breadcrumbs.mjs
+  "f0-cloud-", // cloud.mjs
 ];
 
 const CONTROL = /[\x00-\x1f\x7f]/;

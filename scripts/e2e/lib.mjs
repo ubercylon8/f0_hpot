@@ -5,6 +5,7 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, readdirSync, statSync } from "node:fs";
+import http from "node:http";
 import { createServer } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -109,6 +110,49 @@ export async function waitForRateBudget(min = 200) {
 
 export async function gwFetch(path, redirect = "manual") {
   return fetch(`${GATEWAY}${path}`, { redirect });
+}
+
+/**
+ * POST `body` to a cloud path of the gateway (`/<id>/aws`,
+ * `/<id>/azure/<secret>`), the way a provider's event pipeline does: an
+ * object is sent as JSON, a string or Buffer as it is, with its
+ * Content-Length; `headers` are added (`x-api-key`, a user agent). Over
+ * node:http, because fetch cannot set `Host`, which is `host` (a base domain
+ * the gateway serves), and so that the answer to a body the gateway refuses
+ * unread (413, 503) is read even though it closes the connection before
+ * taking the rest. Options: `gateway` (its origin, GATEWAY by default),
+ * `host`, `timeoutMs`. Answers `{ status, text }`; throws when no answer came.
+ */
+export function postCloudEvent(path, body, headers = {}, { gateway = GATEWAY, host = "tokens.example.com", timeoutMs = 15_000 } = {}) {
+  const bytes = Buffer.isBuffer(body) ? body : Buffer.from(typeof body === "string" ? body : JSON.stringify(body));
+  const origin = new URL(gateway);
+  return new Promise((resolve, reject) => {
+    let answered = false;
+    const req = http.request(
+      {
+        host: origin.hostname,
+        port: origin.port || 80,
+        method: "POST",
+        path,
+        agent: false,
+        headers: { "content-type": "application/json", ...headers, host, "content-length": String(bytes.length) },
+      },
+      (res) => {
+        answered = true;
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        const done = () => resolve({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString("utf8") });
+        res.on("end", done);
+        res.on("error", done);
+      },
+    );
+    req.setTimeout(timeoutMs, () => req.destroy(new Error(`no answer from the gateway within ${timeoutMs / 1000} s`)));
+    // A refused body's connection is closed under the write: only an error before any answer counts.
+    req.on("error", (err) => {
+      if (!answered) reject(err);
+    });
+    req.end(bytes);
+  });
 }
 
 /** Incident appears within ~3s (gateway forwards asynchronously). */

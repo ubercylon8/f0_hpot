@@ -75,6 +75,7 @@ node scripts/e2e/breadcrumbs.mjs  # two real agents (ws01 plants, srv02 runs ssh
                              # runs on the host's network (no F0_E2E_ALLOW_HOST_NET): without the
                              # namespace it exits 2. It also fails when a sweep finds a password or
                              # this machine's names in its output, logs or the agents' state directories
+node scripts/e2e/cloud.mjs   # cloud decoys end to end, 7 checks (`pnpm e2e:cloud`; same build and namespace rules as breadcrumbs.mjs): provider fixtures posted to the real gateway, a real agent plants the keys; no cloud account, no Terraform
 node scripts/e2e/breadcrumbs-ui.mjs  # the agent drawer's breadcrumbs and the create-only changes, against
                              # fake agents driven over HTTP; one of the UI suites (needs the demo stack
                              # and F0_E2E_KEY, like the others). No CI job runs the e2e scripts; CI
