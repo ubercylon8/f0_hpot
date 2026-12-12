@@ -191,7 +191,10 @@ export type CloudDecoyStatus = z.infer<typeof cloudDecoyStatusSchema>;
  * retire it first). Module, arm and credentials
  * (409): `token_inactive` (the token is revoked; the code decoy files use
  * for a token that is not active), `gateway_origin_not_https` (the module
- * needs the gateway's public https origin, F0_GATEWAY_ORIGIN).
+ * needs the gateway's public https origin, F0_GATEWAY_ORIGIN). Module and
+ * arm (409): `gateway_origin_not_token_domain` (that origin's host is not
+ * one of the token domains, F0_TOKEN_DOMAINS, the only hosts the gateway
+ * answers a cloud event on: an event posted to any other is lost).
  */
 export const cloudRefusalSchema = z.enum([
   "not_cloud_token",
@@ -205,6 +208,7 @@ export const cloudRefusalSchema = z.enum([
   "cloud_token_planted",
   "token_inactive",
   "gateway_origin_not_https",
+  "gateway_origin_not_token_domain",
 ]);
 export type CloudRefusal = z.infer<typeof cloudRefusalSchema>;
 

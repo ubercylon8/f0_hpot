@@ -8,7 +8,7 @@ import type Database from "better-sqlite3";
 import { desc, eq } from "drizzle-orm";
 import type { FastifyInstance, LightMyRequestResponse } from "fastify";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { cloudDecoyStatusSchema, tokenResponseSchema } from "@f0/deception-shared";
+import { cloudDecoyStatusSchema, cloudRefusalSchema, tokenResponseSchema } from "@f0/deception-shared";
 import type { Db } from "./db/index.js";
 import { auditLog } from "./db/schema.js";
 import { SEALED_PREFIX } from "./sealing.js";
@@ -40,6 +40,8 @@ beforeEach(() => {
   process.env.F0_ADMIN_TOKEN = ADMIN;
   process.env.F0_MASTER_KEY = randomBytes(32).toString("base64");
   process.env.F0_GATEWAY_ORIGIN = ORIGIN;
+  // The origin's host is a token domain (routes/cloud.ts, gatewayOriginRefusal); the first one names tokens.
+  process.env.F0_TOKEN_DOMAINS = "tokens.example.com,ingest.example.com";
   delete process.env.F0_INTERNAL_SECRET;
   delete process.env.F0_OPEN_MODE;
   delete process.env.F0_AGENT_RELEASE_DIR;
@@ -233,6 +235,43 @@ describe("the cloud routes", () => {
     expect(s.log()).not.toContain(pass);
     process.env.F0_GATEWAY_ORIGIN = ORIGIN;
     expect((await s.module(id)).statusCode).toBe(200);
+  });
+
+  it("a module and an arm need the gateway origin's host to be a token domain: 409 gateway_origin_not_token_domain", async () => {
+    const s = await setup();
+    const id = await s.mkToken("aws_keys");
+    const az = await s.mkToken("azure_config");
+    // The hosts the gateway answers but never as a cloud path: a name below a token domain (its first label is
+    // taken for a token id), and a name that is no token domain at all (421).
+    for (const host of ["gw.tokens.example.com", "canary.example.net"]) {
+      process.env.F0_GATEWAY_ORIGIN = `https://${host}`;
+      const message =
+        `the gateway answers a cloud event only on a token domain (F0_TOKEN_DOMAINS: tokens.example.com, ingest.example.com), ` +
+        `and the origin the cloud would post to is https://${host}: set F0_GATEWAY_ORIGIN on the API to https:// and one of them`;
+      for (const res of [await s.module(id), await s.arm(id, awsArm()), await s.module(az)]) {
+        expect(res.statusCode, host).toBe(409);
+        expect(res.json()).toEqual({ error: "gateway_origin_not_token_domain", message });
+      }
+      expect(rawRow(s.db, id)).toBeUndefined();
+    }
+    expect(s.audits("token.cloud_module")[0]).toMatchObject({ outcome: "error", detail: { error: "gateway_origin_not_token_domain" } });
+    expect(s.audits("token.cloud_arm")[0]).toMatchObject({ outcome: "error", detail: { error: "gateway_origin_not_token_domain" } });
+    // The domains' case and the origin's port do not matter; the bare token domain itself is a cloud path's host.
+    process.env.F0_TOKEN_DOMAINS = " Tokens.Example.com , INGEST.example.com";
+    for (const origin of ["https://ingest.example.com", "https://tokens.example.com:8443", "https://tokens.example.com"]) {
+      process.env.F0_GATEWAY_ORIGIN = origin;
+      expect((await s.module(id)).statusCode, origin).toBe(200);
+    }
+    // Without F0_TOKEN_DOMAINS the API's domain is tokens.example.com, as the gateway's is.
+    delete process.env.F0_TOKEN_DOMAINS;
+    process.env.F0_GATEWAY_ORIGIN = "https://ingest.example.com";
+    expect((await s.module(id)).json()).toMatchObject({ error: "gateway_origin_not_token_domain" });
+    process.env.F0_GATEWAY_ORIGIN = "https://tokens.example.com";
+    expect((await s.arm(id, awsArm())).statusCode).toBe(200);
+    // An origin that is not https is still said so first.
+    process.env.F0_GATEWAY_ORIGIN = "http://tokens.example.com";
+    expect((await s.module(id)).json()).toMatchObject({ error: "gateway_origin_not_https" });
+    expect(cloudRefusalSchema.options).toContain("gateway_origin_not_token_domain");
   });
 
   it("a download whose audit row cannot be written sends nothing", async () => {

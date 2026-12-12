@@ -159,6 +159,8 @@ beforeEach(() => {
   process.env.F0_INTERNAL_SECRET = GATEWAY;
   process.env.F0_MASTER_KEY = randomBytes(32).toString("base64");
   process.env.F0_GATEWAY_ORIGIN = ORIGIN;
+  // The origin's host is a token domain (routes/cloud.ts, gatewayOriginRefusal); the first one names tokens.
+  process.env.F0_TOKEN_DOMAINS = "tokens.example.com,ingest.example.com";
   delete process.env.F0_OPEN_MODE;
   delete process.env.F0_AGENT_RELEASE_DIR;
   delete process.env.F0_ENROLLMENT_TOKEN;

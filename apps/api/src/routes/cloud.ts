@@ -62,6 +62,47 @@ export function gatewayOriginMessage(origin: string): string {
   );
 }
 
+/**
+ * The token domains as the API and the gateway read F0_TOKEN_DOMAINS
+ * (apps/gateway/src/server.ts): comma-separated, trimmed, lower case;
+ * tokens.example.com when it is not set.
+ */
+export function tokenDomains(): string[] {
+  return (process.env.F0_TOKEN_DOMAINS ?? "tokens.example.com")
+    .split(",")
+    .map((d) => d.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+/**
+ * The 409 gateway_origin_not_token_domain of a module or an arm: the
+ * gateway answers a cloud path only on a host that is exactly a token
+ * domain (a name below one is taken for a token id, any other is answered
+ * 421), and the cloud retries neither answer, so every event would be
+ * lost. Names the domains and the origin's host alone (the origin is a
+ * bare https origin by then).
+ */
+export function gatewayOriginDomainMessage(origin: string, domains: readonly string[]): string {
+  return (
+    `the gateway answers a cloud event only on a token domain (F0_TOKEN_DOMAINS: ${domains.join(", ")}), ` +
+    `and the origin the cloud would post to is https://${new URL(origin).host}: set F0_GATEWAY_ORIGIN on the API to https:// and one of them`
+  );
+}
+
+/**
+ * Why the configured gateway origin cannot take a cloud event, or null:
+ * not a bare https origin, or its host (any case, any port) not one of the
+ * token domains.
+ */
+function gatewayOriginRefusal(origin: string): { error: "gateway_origin_not_https" | "gateway_origin_not_token_domain"; message: string } | null {
+  if (!isHttpsOrigin(origin)) return { error: "gateway_origin_not_https", message: gatewayOriginMessage(origin) };
+  const domains = tokenDomains();
+  if (!domains.includes(new URL(origin).hostname)) {
+    return { error: "gateway_origin_not_token_domain", message: gatewayOriginDomainMessage(origin, domains) };
+  }
+  return null;
+}
+
 /** A bare https origin, as the module renderers take it: no path, query, fragment or credentials. */
 function isHttpsOrigin(origin: string): boolean {
   try {
@@ -227,9 +268,8 @@ export function registerCloudRoutes(app: FastifyInstance, db: Db, sealer: Sealer
       if (token === null) return reply;
       // Checked before the decoy is made: the renderers refuse any other origin.
       const gatewayOrigin = generateContextFor(token.id, token.config).gatewayOrigin;
-      if (!isHttpsOrigin(gatewayOrigin)) {
-        return refuse(reply, request, 409, "gateway_origin_not_https", gatewayOriginMessage(gatewayOrigin));
-      }
+      const originRefused = gatewayOriginRefusal(gatewayOrigin);
+      if (originRefused !== null) return refuse(reply, request, 409, originRefused.error, originRefused.message);
       let input: ReturnType<typeof cloudModuleInput>;
       try {
         ensureCloudDecoy(db, sealer, token.id, token.provider, new Date(now()));
@@ -262,6 +302,9 @@ export function registerCloudRoutes(app: FastifyInstance, db: Db, sealer: Sealer
       request.audit.target = { type: "token", id: idParam(request) };
       const token = cloudToken(request, reply);
       if (token === null) return reply;
+      // A key armed for an origin the gateway never answers as a cloud path would be watched by nothing.
+      const originRefused = gatewayOriginRefusal(generateContextFor(token.id, token.config).gatewayOrigin);
+      if (originRefused !== null) return refuse(reply, request, 409, originRefused.error, originRefused.message);
       const parsed = token.provider === "aws" ? awsArmSchema.safeParse(request.body) : azureArmSchema.safeParse(request.body);
       if (!parsed.success) {
         return refuse(reply, request, 400, "invalid_key", invalidKeyMessage(token.provider, parsed.error.issues));

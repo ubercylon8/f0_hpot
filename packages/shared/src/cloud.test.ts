@@ -92,6 +92,7 @@ describe("cloud constants", () => {
       "cloud_token_planted",
       "token_inactive",
       "gateway_origin_not_https",
+      "gateway_origin_not_token_domain",
     ]);
   });
 });
