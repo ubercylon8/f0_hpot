@@ -31,8 +31,11 @@ type winlogEvent struct {
 	EventID  int
 	RecordID uint64
 	Time     time.Time
-	Computer string
-	Data     winlogData
+	// SystemTime is TimeCreated@SystemTime as logged; Time is zero when it
+	// is not an RFC 3339 time.
+	SystemTime string
+	Computer   string
+	Data       winlogData
 }
 
 // winlogData holds the EventData fields the sensor reads; the others are
@@ -49,6 +52,7 @@ type winlogData struct {
 	IpPort               string
 	LogonType            string
 	WorkstationName      string
+	Workstation          string // 4776's
 }
 
 // field returns the field named name and its bit in a set of fields, or
@@ -77,6 +81,8 @@ func (d *winlogData) field(name string) (*string, uint16) {
 		return &d.LogonType, 1 << 9
 	case "WorkstationName":
 		return &d.WorkstationName, 1 << 10
+	case "Workstation":
+		return &d.Workstation, 1 << 11
 	}
 	return nil, 0
 }
@@ -87,8 +93,9 @@ func (d *winlogData) field(name string) (*string, uint16) {
 // bytes. Unknown elements are ignored. It is false for anything else: more
 // than winevt.MaxEventXML bytes, XML that does not parse (a DOCTYPE, an
 // entity it does not know, a truncated document), a root that is not an
-// Event of the event namespace, or an event without its id, record id or
-// time.
+// Event of the event namespace, or an event without its id or record id.
+// An event whose time is missing or not an RFC 3339 time is read with a
+// zero Time (SystemTime keeps what was logged).
 func parseWinlogEvent(raw []byte) (winlogEvent, bool) {
 	if len(raw) > winevt.MaxEventXML {
 		return winlogEvent{}, false
@@ -117,7 +124,6 @@ func parseWinlogSafe(raw []byte) (winlogEvent, bool) {
 		section           string // the child of Event being read
 		eventID, recordID string
 		systemTime        string
-		haveTime          bool
 		text              winlogText
 		seen              uint16 // the Data fields read
 	)
@@ -165,7 +171,7 @@ func parseWinlogSafe(raw []byte) (winlogEvent, bool) {
 				case section == "System" && t.Name.Local == "TimeCreated":
 					for _, a := range t.Attr {
 						if a.Name.Space == "" && a.Name.Local == "SystemTime" {
-							systemTime, haveTime = a.Value, true
+							systemTime = a.Value
 						}
 					}
 				case section == "EventData" && t.Name.Local == "Data":
@@ -202,7 +208,7 @@ func parseWinlogSafe(raw []byte) (winlogEvent, bool) {
 			return ev, false
 		}
 	}
-	if !rooted || !closed || !haveTime {
+	if !rooted || !closed {
 		return ev, false
 	}
 	id, err := strconv.ParseUint(strings.TrimSpace(eventID), 10, 16)
@@ -213,11 +219,11 @@ func parseWinlogSafe(raw []byte) (winlogEvent, bool) {
 	if err != nil {
 		return ev, false
 	}
-	at, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(systemTime))
-	if err != nil {
-		return ev, false
+	ev.EventID, ev.RecordID = int(id), rec
+	ev.SystemTime = truncateUTF8(strings.TrimSpace(systemTime), maxWinlogField)
+	if at, err := time.Parse(time.RFC3339Nano, ev.SystemTime); err == nil {
+		ev.Time = at.UTC()
 	}
-	ev.EventID, ev.RecordID, ev.Time = int(id), rec, at.UTC()
 	return ev, true
 }
 

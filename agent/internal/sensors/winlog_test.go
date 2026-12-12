@@ -4,12 +4,17 @@
 package sensors
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"io"
 	"log"
+	"os"
+	"path/filepath"
 	"reflect"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -161,8 +166,7 @@ func TestWinlogAcceptance7(t *testing.T) {
 	wantDetail(t, logon, map[string]interface{}{
 		"event": "logon_succeeded", "event_id": 4624, "record_id": uint64(100601),
 		"account": "adm_helpdesk", "account_as_typed": "adm_helpdesk",
-		"source_ip": "203.0.113.5", "source_port": 49800,
-		"workstation": "WS-EXT09", "logon_type": 3,
+		"source_ip": "203.0.113.5", "source_port": 49800, "logon_type": 3,
 		"computer": "dc01.corp.example.test",
 	})
 	if logon.TokenID != "admnwk45" || logon.Severity != "high" {
@@ -207,6 +211,13 @@ func TestWinlogMapsEveryRowOfTheTable(t *testing.T) {
 		{"4771", f("4771.xml"), "preauth_failed", "medium", "admnwk45"},
 		{"4625", f("4625.xml"), "logon_failed", "medium", "admnwk45"},
 		{"4624", f("4624-decoy.xml"), "logon_succeeded", "high", "admnwk45"},
+		{"4624 NTLM", f("4624-ntlm.xml"), "logon_succeeded", "high", "asrepzz7"},
+		{"4769 version 2", f("4769-v2.xml"), "service_ticket_requested", "high", "kerbaa23"},
+		{"4776", f("4776-ok.xml"), "ntlm_validation_succeeded", "high", "admnwk45"},
+		{"4776 status 0", withData(t, f("4776-ok.xml"), "Status", "0"), "ntlm_validation_succeeded", "high", "admnwk45"},
+		{"4776 failed", f("4776-failed.xml"), "ntlm_validation_failed", "medium", "admnwk45"},
+		{"4776 status unreadable", withData(t, f("4776-ok.xml"), "Status", "zero"), "ntlm_validation_failed", "medium", "admnwk45"},
+		{"4776 no status", withData(t, f("4776-ok.xml"), "Status", ""), "ntlm_validation_failed", "medium", "admnwk45"},
 	}
 	for _, c := range cases {
 		tr, ok := winlogMap(t, m, c.raw)
@@ -216,6 +227,55 @@ func TestWinlogMapsEveryRowOfTheTable(t *testing.T) {
 		}
 		if tr.Detail["event"] != c.event || tr.Severity != c.severity || tr.TokenID != c.token {
 			t.Errorf("%s: %v %s %s, want %s %s %s", c.name, tr.Detail["event"], tr.Severity, tr.TokenID, c.event, c.severity, c.token)
+		}
+	}
+
+	unreadable, _ := winlogMap(t, m, withData(t, k4768, "Status", "zero"))
+	if unreadable.Detail["failure_code"] != "zero" {
+		t.Errorf("4768 with an unreadable status: %v", unreadable.Detail)
+	}
+	ntlm, _ := winlogMap(t, m, f("4776-failed.xml"))
+	wantDetail(t, ntlm, map[string]interface{}{
+		"event": "ntlm_validation_failed", "event_id": 4776, "record_id": uint64(100801),
+		"account": "adm_helpdesk", "account_as_typed": "adm_helpdesk",
+		"workstation": "WS-EXT10", "failure_code": "0xc000006a",
+		"computer": "dc01.corp.example.test",
+	})
+	ntlmOK, _ := winlogMap(t, m, f("4776-ok.xml"))
+	wantDetail(t, ntlmOK, map[string]interface{}{
+		"event": "ntlm_validation_succeeded", "event_id": 4776, "record_id": uint64(100802),
+		"account": "adm_helpdesk", "account_as_typed": "adm_helpdesk",
+		"workstation": "WS-EXT10",
+		"computer":    "dc01.corp.example.test",
+	})
+	ntlmBad, _ := winlogMap(t, m, withData(t, f("4776-ok.xml"), "Status", "zero"))
+	if ntlmBad.Detail["failure_code"] != "zero" {
+		t.Errorf("4776 with an unreadable status: %v", ntlmBad.Detail)
+	}
+	v2, _ := winlogMap(t, m, f("4769-v2.xml"))
+	wantDetail(t, v2, map[string]interface{}{
+		"event": "service_ticket_requested", "event_id": 4769, "record_id": uint64(100302),
+		"account": "svc_sql", "account_as_typed": "svc_sql", "requester": "user01@CORP.EXAMPLE.TEST",
+		"source_ip": "192.0.2.21", "source_port": 50211,
+		"etype": "0x12", "weak_etype": false,
+		"computer": "dc01.corp.example.test",
+	})
+	ntlmLogon, _ := winlogMap(t, m, f("4624-ntlm.xml"))
+	wantDetail(t, ntlmLogon, map[string]interface{}{
+		"event": "logon_succeeded", "event_id": 4624, "record_id": uint64(100603),
+		"account": "svc_backup", "account_as_typed": "svc_backup",
+		"workstation": "WS-EXT09", "logon_type": 3,
+		"computer": "dc01.corp.example.test",
+	})
+
+	// SubStatus is reported for 4625 alone.
+	withSub := func(raw []byte) []byte {
+		return []byte(strings.Replace(string(raw), "</EventData>", `<Data Name="SubStatus">0xc000006a</Data></EventData>`, 1))
+	}
+	for _, name := range []string{"4768-failed.xml", "4771.xml", "4776-failed.xml", "4624-decoy.xml"} {
+		tr, _ := winlogMap(t, m, withSub(f(name)))
+		if v, has := tr.Detail["failure_sub_code"]; has {
+			t.Errorf("%s: failure_sub_code %v", name, v)
 		}
 	}
 
@@ -254,6 +314,26 @@ func TestWinlogMapsEveryRowOfTheTable(t *testing.T) {
 	unread := []byte(strings.Replace(string(f("4624-decoy.xml")), "<EventID>4624<", "<EventID>4634<", 1))
 	if tr, ok := winlogMap(t, m, unread); ok {
 		t.Errorf("4634 reported: %v", tr.Detail)
+	}
+}
+
+func TestWinlogWeakEncryptionTypes(t *testing.T) {
+	m := winlogTestMatcher(t)
+	k := winlogFixture(t, "4769-rc4.xml")
+	for etype, weak := range map[string]bool{
+		"0x1": true, "0x3": true, "0x17": true, "0x18": true, "23": true,
+		"0x11": false, "0x12": false, "0x2": false, "0x0": false, "0xffffffff": false,
+	} {
+		tr, ok := winlogMap(t, m, withData(t, k, "TicketEncryptionType", etype))
+		if !ok || tr.Detail["weak_etype"] != weak || tr.Detail["etype"] != etype {
+			t.Errorf("%s: %v", etype, tr.Detail)
+		}
+	}
+	for _, etype := range []string{"-", "", "RC4"} {
+		tr, _ := winlogMap(t, m, withData(t, k, "TicketEncryptionType", etype))
+		if v, has := tr.Detail["weak_etype"]; has {
+			t.Errorf("%q: weak_etype %v", etype, v)
+		}
 	}
 }
 
@@ -388,6 +468,16 @@ func TestWinlogEventIDIsStablePerRecord(t *testing.T) {
 	if d.EventID == a.EventID {
 		t.Error("two domain controllers share an event id")
 	}
+	// A rebuilt controller, or a recreated log, starts its record ids
+	// again: the same record id at another time is another event.
+	e, _ := winlogMap(t, m, []byte(strings.Replace(string(raw), "2026-12-12T10:19:00.0000000Z", "2027-03-01T08:00:00.0000000Z", 1)))
+	if e.EventID == a.EventID {
+		t.Error("one record id at two times shares an event id")
+	}
+	sum := sha256.Sum256([]byte("dc01.corp.example.test|100601|4624|2026-12-12T10:19:00.0000000Z"))
+	if want := hex.EncodeToString(sum[:])[:32]; a.EventID != want {
+		t.Errorf("event id %s, want %s", a.EventID, want)
+	}
 }
 
 func TestWinlogConfigErrors(t *testing.T) {
@@ -473,7 +563,7 @@ func TestWinlogSubscribesByEventIDOnly(t *testing.T) {
 	if got.Channel != "Security" {
 		t.Errorf("channel %q", got.Channel)
 	}
-	if want := "*[System[(EventID=4768 or EventID=4769 or EventID=4771 or EventID=4625 or EventID=4624)]]"; got.Query != want {
+	if want := "*[System[(EventID=4768 or EventID=4769 or EventID=4771 or EventID=4625 or EventID=4624 or EventID=4776)]]"; got.Query != want {
 		t.Errorf("query %q", got.Query)
 	}
 	for _, sam := range []string{"svc", "adm", "WS-", "CORP"} {
@@ -509,41 +599,115 @@ func TestWinlogRunsThroughTheSource(t *testing.T) {
 	}
 }
 
-func TestWinlogRateLimit(t *testing.T) {
+func TestWinlogRateLimitCountsTheEventsOwnSecond(t *testing.T) {
+	agent := time.Date(2026, 12, 13, 9, 0, 0, 0, time.UTC)
+	event := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+
+	// A backlog spread over ten seconds, replayed in one instant.
 	var l winlogLimiter
-	t0 := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	for i := 0; i < 100; i++ {
+		if !l.allow(event.Add(time.Duration(i/10)*time.Second+time.Duration(i%10)*time.Millisecond), agent, 4624) {
+			t.Fatalf("event %d refused", i)
+		}
+	}
+	if _, _, ok := l.take(agent.Add(time.Hour), true); ok {
+		t.Error("a summary with nothing dropped")
+	}
+
+	// A thousand in one second of the log: 20, and the rest counted.
+	l = winlogLimiter{}
 	allowed := 0
 	for i := 0; i < 1000; i++ {
-		if l.allow(t0, 4624+i%2*145) { // 4624 and 4769
+		if l.allow(event.Add(time.Duration(i)*time.Microsecond), agent, 4624+i%2*145) { // 4624 and 4769
 			allowed++
 		}
 	}
 	if allowed != 20 {
-		t.Fatalf("%d allowed in one instant, want 20", allowed)
+		t.Fatalf("%d allowed in one second, want 20", allowed)
 	}
-	if _, _, ok := l.take(t0.Add(999*time.Millisecond), false); ok {
-		t.Error("the window was closed before a second")
+	if _, _, ok := l.take(agent.Add(999*time.Millisecond), false); ok {
+		t.Error("the summary was closed before a second of the agent's clock")
 	}
-	count, ids, ok := l.take(t0.Add(time.Second), false)
+	count, ids, ok := l.take(agent.Add(time.Second), false)
 	if !ok || count != 980 || !reflect.DeepEqual(ids, []int{4624, 4769}) {
 		t.Errorf("take: %d %v %v", count, ids, ok)
 	}
-	if _, _, ok := l.take(t0.Add(2*time.Second), true); ok {
+	if _, _, ok := l.take(agent.Add(2*time.Second), true); ok {
 		t.Error("a second summary with nothing dropped")
 	}
-	// The window slides: 20 at t, none more until t+1s, then 20 again.
-	if l.allow(t0.Add(500*time.Millisecond), 4624) {
-		t.Error("allowed within the second")
+}
+
+func TestWinlogRateLimitBoundary(t *testing.T) {
+	agent := time.Date(2026, 12, 13, 9, 0, 0, 0, time.UTC)
+	s := time.Date(2026, 12, 12, 10, 0, 7, 0, time.UTC)
+	var l winlogLimiter
+	for i := 0; i < 19; i++ {
+		l.allow(s, agent, 4624)
 	}
-	l.take(t0.Add(5*time.Second), true)
-	n := 0
-	for i := 0; i < 100; i++ {
-		if l.allow(t0.Add(time.Second+time.Duration(i)*10*time.Millisecond), 4624) {
-			n++
+	if !l.allow(s.Add(999*time.Millisecond), agent, 4624) {
+		t.Error("the 20th event of a second was refused")
+	}
+	if l.allow(s.Add(time.Second-time.Nanosecond), agent, 4624) {
+		t.Error("the 21st event of a second was allowed")
+	}
+	if !l.allow(s.Add(time.Second), agent, 4624) {
+		t.Error("the first event of the next second was refused")
+	}
+	if count, _, ok := l.take(agent, true); !ok || count != 1 {
+		t.Errorf("dropped %d", count)
+	}
+
+	// An event without a time counts in the agent's own second.
+	l = winlogLimiter{}
+	for i := 0; i < 20; i++ {
+		if !l.allow(time.Time{}, agent.Add(time.Duration(i)*time.Millisecond), 4624) {
+			t.Fatalf("event %d without a time refused", i)
 		}
 	}
-	if n != 20 {
-		t.Errorf("%d allowed in the next second, want 20", n)
+	if l.allow(time.Time{}, agent.Add(999*time.Millisecond), 4624) {
+		t.Error("the 21st event without a time in one agent second was allowed")
+	}
+	if !l.allow(time.Time{}, agent.Add(time.Second), 4624) {
+		t.Error("an event without a time in the next agent second was refused")
+	}
+}
+
+func TestWinlogReplaysABacklogInFull(t *testing.T) {
+	withMemoryKeys(t)
+	clock := &fakeWinlogClock{t: time.Date(2026, 12, 13, 9, 0, 0, 0, time.UTC)}
+	var reports triggerLog
+	decoy := winlogFixture(t, "4624-decoy.xml")
+	err := runWinlog(t, clock, nil, reports.report, func(o winevt.Options, handle func([]byte)) error {
+		for i := 0; i < 100; i++ {
+			at := time.Date(2026, 12, 12, 10, 19, i/10, (i%10)*1e6, time.UTC).Format(time.RFC3339Nano)
+			ev := strings.Replace(string(decoy), "2026-12-12T10:19:00.0000000Z", at, 1)
+			handle(withRecordID(t, []byte(ev), strconv.Itoa(300000+i)))
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := len(winlogEvents(&reports, "logon_succeeded")); n != 100 {
+		t.Errorf("%d of 100 reported", n)
+	}
+	if sums := winlogEvents(&reports, "events_truncated"); len(sums) != 0 {
+		t.Errorf("summaries %v", sums)
+	}
+}
+
+func TestWinlogAnEventWithoutATimeIsSeenNow(t *testing.T) {
+	withMemoryKeys(t)
+	clock := &fakeWinlogClock{t: time.Date(2026, 12, 13, 9, 0, 0, 0, time.UTC)}
+	var reports triggerLog
+	raw := bytes.Replace(winlogFixture(t, "4624-decoy.xml"), []byte("2026-12-12T10:19:00.0000000Z"), []byte("yesterday"), 1)
+	_ = runWinlog(t, clock, nil, reports.report, func(o winevt.Options, handle func([]byte)) error {
+		handle(raw)
+		return nil
+	})
+	got := reports.all()
+	if len(got) != 1 || !got[0].SeenAt.Equal(clock.now()) || len(got[0].EventID) != 32 {
+		t.Errorf("reports %+v", got)
 	}
 }
 
@@ -802,5 +966,44 @@ func TestWinlogSurvivesAPanicInHandle(t *testing.T) {
 	})
 	if err != nil || calls != 2 || rec.snapshot().Panics != 1 {
 		t.Errorf("err %v, calls %d, state %+v", err, calls, rec.snapshot())
+	}
+}
+
+// The query's event ids and the events the sensor names are the shared
+// lists (packages/shared/src/directory.ts).
+func TestWinlogAgreesWithTheSharedLists(t *testing.T) {
+	src, err := os.ReadFile(filepath.Join("..", "..", "..", "packages", "shared", "src", "directory.ts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := regexp.MustCompile(`WINLOG_EVENT_IDS = \[([0-9, ]+)\]`).FindSubmatch(src)
+	if ids == nil {
+		t.Fatal("no WINLOG_EVENT_IDS")
+	}
+	var terms []string
+	for _, id := range strings.Split(string(ids[1]), ",") {
+		terms = append(terms, "EventID="+strings.TrimSpace(id))
+	}
+	if want := "*[System[(" + strings.Join(terms, " or ") + ")]]"; winlogQuery != want {
+		t.Errorf("query %s\nwant  %s", winlogQuery, want)
+	}
+
+	block := regexp.MustCompile(`(?s)WINLOG_EVENTS = \[(.*?)\] as const`).FindSubmatch(src)
+	if block == nil {
+		t.Fatal("no WINLOG_EVENTS")
+	}
+	shared := map[string]bool{}
+	for _, m := range regexp.MustCompile(`"([a-z_]+)"`).FindAllSubmatch(block[1], -1) {
+		shared[string(m[1])] = true
+	}
+	named := map[string]bool{"events_truncated": true, "bookmark_lost": true}
+	m := winlogTestMatcher(t)
+	for _, name := range winlogFixtureNames(t) {
+		if tr, ok := winlogMap(t, m, winlogFixture(t, name)); ok {
+			named[tr.Detail["event"].(string)] = true
+		}
+	}
+	if !reflect.DeepEqual(named, shared) {
+		t.Errorf("the sensor names %v\nthe shared list %v", named, shared)
 	}
 }

@@ -78,8 +78,12 @@ export const adAccountConfigSchema = z
   });
 export type AdAccountConfig = z.infer<typeof adAccountConfigSchema>;
 
-/** The Windows Security events the `winlog` sensor subscribes to. */
-export const WINLOG_EVENT_IDS = [4768, 4769, 4771, 4625, 4624] as const;
+/**
+ * The Windows Security events the `winlog` sensor subscribes to. 4776 is a
+ * domain controller's NTLM credential validation: an NTLM logon to a member
+ * server with a decoy's name leaves only that event on the controller.
+ */
+export const WINLOG_EVENT_IDS = [4768, 4769, 4771, 4625, 4624, 4776] as const;
 export const WINLOG_MAX_ACCOUNTS = 64;
 
 export const winlogAccountSchema = z.object({
@@ -112,6 +116,8 @@ export const WINLOG_EVENTS = [
   "logon_succeeded",
   "events_truncated",
   "bookmark_lost",
+  "ntlm_validation_succeeded",
+  "ntlm_validation_failed",
 ] as const;
 export type WinlogEvent = (typeof WINLOG_EVENTS)[number];
 

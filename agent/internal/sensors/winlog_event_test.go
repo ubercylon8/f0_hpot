@@ -86,6 +86,10 @@ func TestWinlogParsesEveryFixture(t *testing.T) {
 		"4625-control.xml":    {4625, 100503, "adm_helpdesk"},
 		"4624-decoy.xml":      {4624, 100601, "adm_helpdesk"},
 		"4624-other.xml":      {4624, 100602, "user01"},
+		"4624-ntlm.xml":       {4624, 100603, "svc_backup"},
+		"4769-v2.xml":         {4769, 100302, "user01@CORP.EXAMPLE.TEST"},
+		"4776-failed.xml":     {4776, 100801, "adm_helpdesk"},
+		"4776-ok.xml":         {4776, 100802, "adm_helpdesk"},
 	}
 	names := winlogFixtureNames(t)
 	if len(names) != len(want) {
@@ -116,6 +120,10 @@ func TestWinlogParsesEveryFixture(t *testing.T) {
 		ev.Data.IpAddress != "::ffff:192.0.2.10" || ev.Data.IpPort != "50123" || ev.Data.ServiceName != "krbtgt" {
 		t.Errorf("4768 data %+v", ev.Data)
 	}
+	ev, _ = parseWinlogEvent(winlogFixture(t, "4776-failed.xml"))
+	if ev.Data.Workstation != "WS-EXT10" || ev.Data.Status != "0xc000006a" || ev.SystemTime != "2026-12-12T10:21:00.0000000Z" {
+		t.Errorf("4776 data %+v, time %q", ev.Data, ev.SystemTime)
+	}
 	ev, _ = parseWinlogEvent(winlogFixture(t, "4625.xml"))
 	if ev.Data.Status != "0xc000006d" || ev.Data.SubStatus != "0xc000006a" || ev.Data.LogonType != "3" || ev.Data.WorkstationName != "WS-EXT07" {
 		t.Errorf("4625 data %+v", ev.Data)
@@ -135,8 +143,6 @@ func TestWinlogParseRefusesWhatIsNotAnEvent(t *testing.T) {
 		"two roots":        append(append([]byte{}, good...), good...),
 		"no record id":     bytes.Replace(good, []byte("EventRecordID>"), []byte("RecordNumber>"), 2),
 		"bad record id":    withRecordID(t, good, "12x"),
-		"no time":          bytes.Replace(good, []byte("SystemTime="), []byte("SysTime="), 1),
-		"bad time":         bytes.Replace(good, []byte("2026-12-12T10:19:00.0000000Z"), []byte("yesterday"), 1),
 		"bad event id":     bytes.Replace(good, []byte("<EventID>4624"), []byte("<EventID>99999"), 1),
 		"unknown entity":   withData(t, good, "TargetUserName", "adm&nbsp;helpdesk"),
 		"utf-16 declared":  append([]byte(`<?xml version="1.0" encoding="UTF-16"?>`), good...),
@@ -146,6 +152,58 @@ func TestWinlogParseRefusesWhatIsNotAnEvent(t *testing.T) {
 	for name, raw := range cases {
 		if _, ok := parseWinlogEvent(raw); ok {
 			t.Errorf("%s: parsed", name)
+		}
+	}
+}
+
+func TestWinlogParseKeepsAnEventWhoseTimeIsUnreadable(t *testing.T) {
+	good := winlogFixture(t, "4624-decoy.xml")
+	for name, c := range map[string]struct {
+		raw  []byte
+		want string
+	}{
+		"no time":  {bytes.Replace(good, []byte("SystemTime="), []byte("SysTime="), 1), ""},
+		"bad time": {bytes.Replace(good, []byte("2026-12-12T10:19:00.0000000Z"), []byte("yesterday"), 1), "yesterday"},
+	} {
+		ev, ok := parseWinlogEvent(c.raw)
+		if !ok {
+			t.Errorf("%s: not parsed", name)
+			continue
+		}
+		if !ev.Time.IsZero() || ev.SystemTime != c.want || ev.RecordID != 100601 {
+			t.Errorf("%s: time %v, SystemTime %q, record %d", name, ev.Time, ev.SystemTime, ev.RecordID)
+		}
+	}
+}
+
+func TestWinlogParseReadsATimeWithAnOffsetInUTC(t *testing.T) {
+	raw := bytes.Replace(winlogFixture(t, "4624-decoy.xml"), []byte("2026-12-12T10:19:00.0000000Z"), []byte("2026-12-12T12:19:00+02:00"), 1)
+	ev, ok := parseWinlogEvent(raw)
+	if !ok || ev.Time.Location() != time.UTC || !ev.Time.Equal(time.Date(2026, 12, 12, 10, 19, 0, 0, time.UTC)) {
+		t.Errorf("time %v", ev.Time)
+	}
+}
+
+func TestWinlogParseReadsEveryFieldOnce(t *testing.T) {
+	// Each field the sensor reads is kept apart from the others, even in an
+	// event that carries all of them.
+	var data strings.Builder
+	names := []string{"TargetUserName", "TargetDomainName", "ServiceName", "Status", "SubStatus", "PreAuthType",
+		"TicketEncryptionType", "IpAddress", "IpPort", "LogonType", "WorkstationName", "Workstation"}
+	for _, n := range names {
+		data.WriteString(`<Data Name="` + n + `">v-` + n + `</Data>`)
+	}
+	raw := bytes.Replace(winlogFixture(t, "4776-ok.xml"), []byte("<EventData>"), []byte("<EventData>"+data.String()), 1)
+	ev, ok := parseWinlogEvent(raw)
+	if !ok {
+		t.Fatal("not parsed")
+	}
+	d := ev.Data
+	got := []string{d.TargetUserName, d.TargetDomainName, d.ServiceName, d.Status, d.SubStatus, d.PreAuthType,
+		d.TicketEncryptionType, d.IpAddress, d.IpPort, d.LogonType, d.WorkstationName, d.Workstation}
+	for i, n := range names {
+		if got[i] != "v-"+n {
+			t.Errorf("%s read as %q", n, got[i])
 		}
 	}
 }

@@ -19,8 +19,9 @@ import (
 
 // WinlogSensor watches the Security event log of a domain controller for
 // events naming a decoy Active Directory account (an ad_account token): a
-// ticket requested for it or by it, a failed or successful logon as it.
-// It subscribes to five event ids; account names are matched here, never
+// ticket requested for it or by it, a failed or successful logon as it,
+// its NTLM credentials validated. It subscribes to six event ids; account
+// names are matched here, never
 // put in the query. It reads the log through internal/winevt, runs nothing
 // and connects nowhere.
 type WinlogSensor struct {
@@ -37,10 +38,10 @@ func (WinlogSensor) Name() string { return "winlog" }
 
 const (
 	// winlogQuery selects the events the sensor reads, by id alone.
-	winlogQuery = "*[System[(EventID=4768 or EventID=4769 or EventID=4771 or EventID=4625 or EventID=4624)]]"
+	winlogQuery = "*[System[(EventID=4768 or EventID=4769 or EventID=4771 or EventID=4625 or EventID=4624 or EventID=4776)]]"
 	// winlogBookmarkKey names the stored bookmark in the key store.
 	winlogBookmarkKey = "winlog-bookmark"
-	// winlogMaxPerSecond is the most reports in any one second.
+	// winlogMaxPerSecond is the most reports per second of the log.
 	winlogMaxPerSecond = 20
 	// winlogUnsupported is Start's error where there is no event log.
 	winlogUnsupported = "winlog runs on Windows only"
@@ -146,8 +147,15 @@ func (w *winlogRun) handle(raw []byte) {
 			return
 		}
 		t, ok := w.conf.Match.trigger(&ev)
-		if !ok || !w.limit.allow(w.now(), ev.EventID) {
+		if !ok {
 			return
+		}
+		now := w.now()
+		if !w.limit.allow(ev.Time, now, ev.EventID) {
+			return
+		}
+		if t.SeenAt.IsZero() {
+			t.SeenAt = now.UTC()
 		}
 		w.report(t)
 	})
@@ -248,32 +256,38 @@ func (w *winlogRun) lost() {
 	})
 }
 
-// winlogLimiter allows at most winlogMaxPerSecond reports in any one
-// second and counts what it refuses. Its clock is given, so tests do not
-// sleep.
+// winlogLimiter allows at most winlogMaxPerSecond reports per second of
+// the log: the window is the event's own second (SystemTime), so a backlog
+// replayed after a restart is reported as it was spread when it was
+// logged. An event without a readable time counts in the agent's current
+// second. Events arrive in log order, so one window is kept: an event of
+// another second opens a new one. What it refuses is counted, and the
+// agent's clock decides when that count is sent: a second after the first
+// refusal. The clocks are given, so tests do not sleep.
 type winlogLimiter struct {
 	mu        sync.Mutex
-	sent      [winlogMaxPerSecond]time.Time // the latest reports' times, a ring
-	next, n   int
+	window    int64 // the second being counted, in Unix seconds
+	inWindow  int   // reports allowed in it
+	opened    bool
 	dropped   int
-	dropStart time.Time
-	ids       []int // distinct event ids among the dropped, at most 5
+	dropStart time.Time // the agent's time of the first refusal
+	ids       []int     // distinct event ids among the dropped, at most 5
 }
 
-// allow says whether a report may go at now; when not, it is counted.
-func (l *winlogLimiter) allow(now time.Time, eventID int) bool {
+// allow says whether the report of an event logged at eventTime (zero
+// when unknown) may go; when not, it is counted. now is the agent's time.
+func (l *winlogLimiter) allow(eventTime, now time.Time, eventID int) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.n < len(l.sent) {
-		l.sent[l.next] = now
-		l.next = (l.next + 1) % len(l.sent)
-		l.n++
-		return true
+	at := eventTime
+	if at.IsZero() {
+		at = now
 	}
-	// The oldest of the last winlogMaxPerSecond reports.
-	if d := now.Sub(l.sent[l.next]); d >= time.Second || d < 0 {
-		l.sent[l.next] = now
-		l.next = (l.next + 1) % len(l.sent)
+	if second := at.Unix(); !l.opened || second != l.window {
+		l.window, l.inWindow, l.opened = second, 0, true
+	}
+	if l.inWindow < winlogMaxPerSecond {
+		l.inWindow++
 		return true
 	}
 	if l.dropped == 0 {
@@ -290,8 +304,9 @@ func (l *winlogLimiter) allow(now time.Time, eventID int) bool {
 	return false
 }
 
-// take returns what was dropped in a window that began a second or more
-// before now (any, when final), and starts counting afresh.
+// take returns what was dropped, once a second of the agent's clock has
+// passed since the first refusal (at once, when final), and starts
+// counting afresh.
 func (l *winlogLimiter) take(now time.Time, final bool) (count int, ids []int, ok bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()

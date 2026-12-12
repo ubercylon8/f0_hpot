@@ -242,13 +242,15 @@ func hasMarkupDeclaration(raw []byte) bool {
 }
 
 // winlogNamedField is the field of an event that names the decoy: the
-// service for a service ticket, the account otherwise. ok is false for an
+// service for a service ticket, the account otherwise (for 4776, the
+// account whose NTLM credentials a domain controller validated: an NTLM
+// logon to a member server leaves only that event on the controller). ok is false for an
 // event the sensor does not read.
 func winlogNamedField(ev *winlogEvent) (string, bool) {
 	switch ev.EventID {
 	case 4769:
 		return ev.Data.ServiceName, true
-	case 4768, 4771, 4625, 4624:
+	case 4768, 4771, 4625, 4624, 4776:
 		return ev.Data.TargetUserName, true
 	}
 	return "", false
@@ -284,6 +286,9 @@ func (m *winlogMatcher) trigger(ev *winlogEvent) (Trigger, bool) {
 	}
 	if ev.EventID == 4769 && winlogPresent(d.TargetUserName) {
 		detail["requester"] = reportName(d.TargetUserName)
+	}
+	if ev.EventID == 4776 && winlogPresent(d.Workstation) {
+		detail["workstation"] = reportName(d.Workstation)
 	}
 	if ev.EventID == 4625 || ev.EventID == 4624 {
 		if winlogPresent(d.WorkstationName) {
@@ -339,6 +344,11 @@ func winlogClassify(ev *winlogEvent) (event, severity string) {
 		return "preauth_failed", "medium"
 	case 4625:
 		return "logon_failed", "medium"
+	case 4776:
+		if status, ok := parseWinlogCode(ev.Data.Status); ok && status == 0 {
+			return "ntlm_validation_succeeded", "high"
+		}
+		return "ntlm_validation_failed", "medium"
 	default: // 4624
 		return "logon_succeeded", "high"
 	}
@@ -374,14 +384,11 @@ func winlogFailure(s string) bool {
 }
 
 // winlogSourceIP is the client address of an IpAddress field: an IP
-// literal, an IPv4 address mapped in IPv6 given as IPv4, no zone. "-", ""
-// and anything else are no address: the key is left out, never "-".
+// literal, an IPv4 address mapped in IPv6 (::ffff:192.0.2.1, in either
+// case) given as IPv4, no zone. "-", "" and anything else are no address:
+// the key is left out, never "-".
 func winlogSourceIP(s string) (string, bool) {
-	s = strings.TrimSpace(s)
-	if len(s) > 7 && strings.EqualFold(s[:7], "::ffff:") && strings.IndexByte(s[7:], ':') < 0 {
-		s = s[7:]
-	}
-	addr, err := netip.ParseAddr(s)
+	addr, err := netip.ParseAddr(strings.TrimSpace(s))
 	if err != nil {
 		return "", false
 	}
@@ -390,9 +397,11 @@ func winlogSourceIP(s string) (string, bool) {
 
 // winlogEventID is a report's event id: the same for every report of one
 // record of one domain controller, so a report sent again after a crash is
-// a duplicate at the API. sha-256 of computer|record_id|event_id, the
-// first 32 hex characters.
+// a duplicate at the API. The time is part of it because a rebuilt
+// controller, or a recreated log, numbers its records from the start
+// again. sha-256 of computer|record_id|event_id|SystemTime (as logged),
+// the first 32 hex characters.
 func winlogEventID(ev *winlogEvent) string {
-	sum := sha256.Sum256([]byte(ev.Computer + "|" + strconv.FormatUint(ev.RecordID, 10) + "|" + strconv.Itoa(ev.EventID)))
+	sum := sha256.Sum256([]byte(ev.Computer + "|" + strconv.FormatUint(ev.RecordID, 10) + "|" + strconv.Itoa(ev.EventID) + "|" + ev.SystemTime))
 	return hex.EncodeToString(sum[:])[:32]
 }

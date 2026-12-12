@@ -262,10 +262,6 @@ func runAgent(ctx context.Context, state config.State) {
 	}
 }
 
-// openSpool opens the trigger spool under the state directory. If that
-// fails the agent still runs, spooling to a fresh private directory under
-// the system temp dir instead (not resumed after a restart), and failing
-// that, or if access to that directory cannot be restricted, to memory.
 // incidentFor is the incident a sensor's trigger is spooled as. Its
 // eventId is the trigger's own when the sensor set one (the same event
 // reported again is then a duplicate at the API), else the spool draws one.
@@ -290,6 +286,10 @@ func incidentFor(t sensors.Trigger) api.Incident {
 	}
 }
 
+// openSpool opens the trigger spool under the state directory. If that
+// fails the agent still runs, spooling to a fresh private directory under
+// the system temp dir instead (not resumed after a restart), and failing
+// that, or if access to that directory cannot be restricted, to memory.
 func openSpool() *spool.Spool {
 	dir, err := config.SpoolDir()
 	if err == nil {

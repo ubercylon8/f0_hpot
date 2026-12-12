@@ -15,6 +15,7 @@ import {
   winlogConfigInputSchema,
   winlogConfigStoredSchema,
   WINLOG_EVENT_IDS,
+  WINLOG_EVENTS,
   WINLOG_MAX_ACCOUNTS,
 } from "./index.js";
 
@@ -93,8 +94,23 @@ describe("adAccountConfigSchema", () => {
 
 describe("winlog shapes", () => {
   it("lists the event ids and the account cap", () => {
-    expect(WINLOG_EVENT_IDS).toEqual([4768, 4769, 4771, 4625, 4624]);
+    expect(WINLOG_EVENT_IDS).toEqual([4768, 4769, 4771, 4625, 4624, 4776]);
     expect(WINLOG_MAX_ACCOUNTS).toBe(64);
+  });
+  it("names every event the sensor reports, the NTLM validations last", () => {
+    expect(WINLOG_EVENTS).toEqual([
+      "asrep_roast",
+      "tgt_requested",
+      "tgt_request_failed",
+      "service_ticket_requested",
+      "preauth_failed",
+      "logon_failed",
+      "logon_succeeded",
+      "events_truncated",
+      "bookmark_lost",
+      "ntlm_validation_succeeded",
+      "ntlm_validation_failed",
+    ]);
   });
   it("takes 1 to 64 token ids as input and refuses the rest", () => {
     expect(winlogConfigInputSchema.safeParse({ tokens: ["abc23"] }).success).toBe(true);

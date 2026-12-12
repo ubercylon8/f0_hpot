@@ -992,6 +992,19 @@ func FuzzWinlogEvent(f *testing.F) {
 		}
 		f.Add(b)
 	}
+	// A decoy's name the parser reads but the filter cannot read as it is
+	// written: a character reference, a comment inside it, and carriage
+	// returns (the parser reads CR LF as one LF, so the 256-byte cut falls
+	// later) before a domain prefix. Each makes the filter fall back to
+	// the parser; without the fallback the assertion below fails here.
+	decoy := winlogFixture(f, "4625.xml")
+	for _, name := range []string{
+		"adm&#95;helpdesk",
+		"adm_<!---->helpdesk",
+		strings.Repeat("\r\n", 200) + "\\adm_helpdesk",
+	} {
+		f.Add(withData(f, decoy, "TargetUserName", name))
+	}
 	f.Fuzz(func(t *testing.T, raw []byte) {
 		var (
 			ev               winlogEvent
@@ -1010,8 +1023,8 @@ func FuzzWinlogEvent(f *testing.F) {
 			return
 		}
 		d := ev.Data
-		for _, v := range []string{ev.Computer, d.TargetUserName, d.TargetDomainName, d.ServiceName, d.Status, d.SubStatus,
-			d.PreAuthType, d.TicketEncryptionType, d.IpAddress, d.IpPort, d.LogonType, d.WorkstationName} {
+		for _, v := range []string{ev.Computer, ev.SystemTime, d.TargetUserName, d.TargetDomainName, d.ServiceName, d.Status, d.SubStatus,
+			d.PreAuthType, d.TicketEncryptionType, d.IpAddress, d.IpPort, d.LogonType, d.WorkstationName, d.Workstation} {
 			if len(v) > maxWinlogField {
 				t.Fatalf("a value of %d bytes was kept", len(v))
 			}
