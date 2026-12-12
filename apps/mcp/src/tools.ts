@@ -91,7 +91,9 @@ export function createServer(opts: { apiBase: string; apiToken: string }): McpSe
       "list_agents for honeypot fleet status, list_breadcrumbs for the decoy credentials planted on hosts " +
       "(read only: planting, retiring and revealing a breadcrumb are the console's alone, and no tool returns its password). " +
       "A cloud decoy (aws_keys, azure_config) is listed with its state and key id; arming it, its Terraform module and its " +
-      "credentials file are the console's alone." },
+      "credentials file are the console's alone. " +
+      "On a cloud token's incident, a probe's detail.cloud fields are what the sender claims, never established; " +
+      "only event: key_used with secret: matched on a cloud token (aws_keys, azure_config) is the provider's own event." },
   );
   registerTools(s, makeApi(opts.apiBase, opts.apiToken));
   return s;

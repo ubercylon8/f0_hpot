@@ -866,11 +866,19 @@ try {
     await drawer.getByText(/refused, and nothing overwritten, where that file already exists/).waitFor();
     // The profile default is refused before sending.
     const profile = drawer.getByLabel("Profile name (optional)", { exact: true });
-    await profile.fill("default");
-    await drawer.getByText(/A decoy profile is never named default/).waitFor();
+    // The shared rule (cloudProfileSchema), in any letter case.
+    for (const name of ["default", "Default"]) {
+      await profile.fill(name);
+      await drawer.getByText(/A decoy profile is never named default/).waitFor();
+      if (!(await inactive(f.plant))) throw new Error(`plant is enabled for the profile ${name}`);
+    }
     await profile.fill("");
 
+    // A profile name left over has no field in an Azure file: it is cleared, and blocks nothing.
+    await profile.fill("Default");
     await f.kind.selectOption("azure_profile");
+    if ((await drawer.getByLabel("Profile name (optional)", { exact: true }).count()) !== 0) throw new Error("an Azure file offers a profile");
+    if ((await drawer.getByText(/A decoy profile is never named default/).count()) !== 0) throw new Error("a hidden profile still blocks the plant");
     await picker.locator(`option[value="${azure}"]`).waitFor({ state: "attached" });
     const az = ours(await offered());
     if (JSON.stringify(az) !== JSON.stringify([azure])) throw new Error(`an Azure file offers ${az.join(", ")}`);

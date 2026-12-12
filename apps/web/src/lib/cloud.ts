@@ -68,7 +68,7 @@ export const CLOUD_REFUSAL_WORDS: Readonly<Record<CloudRefusal, string>> = {
     "This token is not a cloud decoy: only an AWS key decoy (aws_keys) or an Azure service principal decoy (azure_config) has a module, a key and a credentials file.",
   invalid_key: "The pasted key does not have the shape expected, and nothing was stored.",
   key_in_use:
-    "A breadcrumb carries this decoy's key, so the key cannot be replaced: to use another key, make a new cloud token and apply its module.",
+    "A breadcrumb carries this decoy's key, or carried it once its file was written, so the key cannot be replaced: to use another key, make a new cloud token and apply its module.",
   not_armed: "This cloud decoy is not armed yet: apply its module and paste the key back first. Nothing was downloaded.",
   cloud_token_not_deployable:
     "A cloud decoy is never deployed: a deployment would store its key in clear. Plant its key with an AWS or Azure profile breadcrumb, which keeps it sealed.",
@@ -76,9 +76,9 @@ export const CLOUD_REFUSAL_WORDS: Readonly<Record<CloudRefusal, string>> = {
     "This token cannot be planted here: choose an active cloud token of the breadcrumb's provider, an AWS key decoy for an AWS credentials file and an Azure one for an Azure file.",
   cloud_not_armed: "This cloud decoy is not armed: arm it on the Tokens page (apply its module and paste the key back), then plant it.",
   cloud_token_in_use:
-    "A breadcrumb already carries this cloud token's key, and a key is planted in one place only: make a new cloud token for this breadcrumb.",
+    "A breadcrumb already carries this cloud token's key, or carried it once its file was written, and a key is planted in one place only: make a new cloud token for this breadcrumb.",
   cloud_token_planted:
-    "A breadcrumb that is not retired carries this cloud token's key: retire the breadcrumb first, then delete the token. Nothing was deleted.",
+    "A breadcrumb that is not retired, orphaned or abandoned carries this cloud token's key: retire it (or abandon its refused retirement) first, then delete the token. Nothing was deleted.",
   token_inactive: "This token is revoked: its cloud decoy can no longer be set up, armed or downloaded.",
   gateway_origin_not_https:
     "The module needs the gateway's public https origin, which the cloud posts each event to: set F0_GATEWAY_ORIGIN on the API to https://<host> (no path, query or credentials).",
@@ -148,10 +148,24 @@ export const CLOUD_KEY_MATCH_WORDS = {
  */
 export const CLOUD_TOKEN_STATUS_WORDS: Readonly<Record<BreadcrumbTokenStatus, string>> = {
   active: "a use of the key is recorded",
-  paused: "the cloud token is paused: a use of the key is not recorded until it is resumed",
+  paused: "the cloud token is paused: a use of the key while it is paused is not recorded, then or later",
   revoked: "the cloud token is revoked: a use of the key is not recorded",
   missing: "the cloud token was deleted, and its stored key with it: a use of the key is not recorded",
 };
+
+/**
+ * What of a key's use the cloud reports, by provider, as the token types
+ * say it (packages/tokens-core/src/cloud-tokens.ts).
+ */
+export const CLOUD_USE_SEEN: Readonly<Record<CloudProvider, string>> = {
+  aws: "A management call made with the key in the module's region (and IAM and global STS calls, which CloudTrail records in us-east-1) is sent by your account's CloudTrail and EventBridge, and names this breadcrumb; calls in other regions are not.",
+  azure: "A sign-in with the decoy application's secret, as Entra ID logs it (Entra ID P1 or P2 needed), is sent by an Azure Monitor alert minutes later, and names this breadcrumb.",
+};
+
+/** The token page's line for a key a breadcrumb holds (the status's breadcrumbId). */
+export function cloudHeldLine(breadcrumbId: string): string {
+  return `Breadcrumb ${breadcrumbId} carries this key, or carried it once its file was written: the key cannot be replaced.`;
+}
 
 /** How to get the key the module made, by provider: the module's own outputs. */
 export const CLOUD_MODULE_STEPS: Readonly<Record<CloudProvider, string>> = {
@@ -272,10 +286,12 @@ export function cloudFailureWords(err: unknown): string {
     return (err.permission !== null ? FORBIDDEN_WORDS[err.permission] : undefined) ?? "Your role does not allow this.";
   }
   if (err instanceof ApiError) {
-    if (err.status === 429) {
-      // 30: REVEALS_PER_MINUTE of apps/api/src/vault.ts, which the shared package does not export.
+    if (err.status === 429 && err.code === "rate_limited") {
+      // The cloud routes' own limit. 30: REVEALS_PER_MINUTE of apps/api/src/vault.ts, which the shared package does not export.
       return "Too many downloads: at most 30 a minute, together with incident and breadcrumb reveals. Wait a minute and try again.";
     }
+    // Any other 429 (the API's request limit): as the API says it.
+    if (err.status === 429) return `Too many requests: ${err.detail !== "" ? err.detail : "wait a minute and try again"}`;
     if (err.code === "audit_unavailable") {
       return "Nothing was downloaded: the download could not be recorded in the audit log. Check the API's log and its database, then try again.";
     }
@@ -295,6 +311,12 @@ export interface CloudIncidentWords {
   facts: string[];
   sourceIp: string;
 }
+
+/**
+ * A value a sender wrote, quoted as JSON: its separators (" · ", commas)
+ * and quotes stay inside the quotes, so it cannot read as a fact beside it.
+ */
+const quoted = (v: string): string => JSON.stringify(v);
 
 /** A source a key_used did not state (its stored event has no address). */
 export const SOURCE_NOT_STATED = "source not stated";
@@ -343,7 +365,8 @@ export function cloudIncidentWords(i: {
     if (cloud !== null && cloud.keyMatches !== undefined) facts.push(CLOUD_KEY_MATCH_WORDS[String(cloud.keyMatches) as "true" | "false" | "null"]);
     if (aws?.errorCode !== undefined) facts.push(`error code ${aws.errorCode}`);
     if (azure?.resultType !== undefined) facts.push(`result code ${azure.resultType}`);
-    if (aws?.userAgent !== undefined) facts.push(`user agent ${aws.userAgent}`);
+    // The user agent is the key holder's own text.
+    if (aws?.userAgent !== undefined) facts.push(`user agent ${quoted(aws.userAgent)}`);
     if (cloud !== null && cloud.body !== "read") facts.push(CLOUD_BODY_WORDS[cloud.body]);
     if (cloud?.forwarder !== undefined) facts.push(`forwarded by ${cloud.forwarder}`);
     // The caller the event stated, or none: never a hint from elsewhere in the detail.
@@ -354,24 +377,32 @@ export function cloudIncidentWords(i: {
   if (cloud !== null && cloud.body !== "read") facts.push(CLOUD_BODY_WORDS[cloud.body]);
   if (aws !== undefined) {
     const call = aws.eventName !== undefined || aws.eventSource !== undefined || aws.awsRegion !== undefined
-      ? [`${aws.eventName ?? "a call not stated"} on ${aws.eventSource ?? "a service not stated"} in ${aws.awsRegion ?? "a region not stated"}`]
+      ? [
+          `${aws.eventName !== undefined ? quoted(aws.eventName) : "a call not stated"} on ${
+            aws.eventSource !== undefined ? quoted(aws.eventSource) : "a service not stated"
+          } in ${aws.awsRegion !== undefined ? quoted(aws.awsRegion) : "a region not stated"}`,
+        ]
       : [];
     const parts = [
       ...call,
-      aws.sourceIPAddress !== undefined ? `from ${aws.sourceIPAddress}` : "",
-      aws.accessKeyId !== undefined ? `key ${aws.accessKeyId}` : "",
-      aws.errorCode !== undefined ? `error code ${aws.errorCode}` : "",
+      aws.sourceIPAddress !== undefined ? `from ${quoted(aws.sourceIPAddress)}` : "",
+      aws.accessKeyId !== undefined ? `key ${quoted(aws.accessKeyId)}` : "",
+      aws.errorCode !== undefined ? `error code ${quoted(aws.errorCode)}` : "",
     ].filter(Boolean);
     if (parts.length > 0) facts.push(`the request claims: ${parts.join(", ")}`);
   }
   if (azure !== undefined) {
     const signIn = azure.appId !== undefined || azure.resourceDisplayName !== undefined
-      ? [`a sign-in by app ${azure.appId ?? "not stated"} to ${azure.resourceDisplayName ?? "a resource not stated"}`]
+      ? [
+          `a sign-in by app ${azure.appId !== undefined ? quoted(azure.appId) : "not stated"} to ${
+            azure.resourceDisplayName !== undefined ? quoted(azure.resourceDisplayName) : "a resource not stated"
+          }`,
+        ]
       : [];
     const parts = [
       ...signIn,
-      azure.ipAddress !== undefined ? `from ${azure.ipAddress}` : "",
-      azure.resultType !== undefined ? `result code ${azure.resultType}` : "",
+      azure.ipAddress !== undefined ? `from ${quoted(azure.ipAddress)}` : "",
+      azure.resultType !== undefined ? `result code ${quoted(azure.resultType)}` : "",
     ].filter(Boolean);
     if (parts.length > 0) facts.push(`the request claims: ${parts.join(", ")}`);
   }

@@ -149,13 +149,13 @@ describe("probe", () => {
     expect(s.sourceIp).toBe("198.51.100.9");
     expect(s.detail).toContain(CLOUD_SECRET_WORDS.absent);
     expect(s.detail).toContain(
-      "the request claims: GetCallerIdentity on sts.amazonaws.com in us-east-1, from 203.0.113.10, key AKIAIOSFODNN7EXAMPLE, error code AccessDenied",
+      'the request claims: "GetCallerIdentity" on "sts.amazonaws.com" in "us-east-1", from "203.0.113.10", key "AKIAIOSFODNN7EXAMPLE", error code "AccessDenied"',
     );
-    // Every field it shows is inside the claim.
+    // Every field it shows is inside the claim, quoted.
     const claim = s.detail.slice(s.detail.indexOf("the request claims"));
     for (const v of Object.values(CALL).filter((v) => v !== CALL.userAgent)) {
       expect(s.detail.indexOf(v), v).toBeGreaterThanOrEqual(s.detail.indexOf("the request claims"));
-      expect(claim).toContain(v);
+      expect(claim).toContain(JSON.stringify(v));
     }
     expect(s.label).not.toMatch(/used|sign-in/);
   });
@@ -174,12 +174,30 @@ describe("probe", () => {
     const s = incidentSummary(incident("azure_config", azure, "198.51.100.9"));
     expect(s.label).toBe("Probe of the Azure decoy URL");
     expect(s.detail).toContain(CLOUD_SECRET_WORDS.wrong);
-    expect(s.detail).toContain("the request claims: a sign-in by app app-claimed to Claimed Resource, from 203.0.113.5, result code 0");
+    expect(s.detail).toContain('the request claims: a sign-in by app "app-claimed" to "Claimed Resource", from "203.0.113.5", result code "0"');
     const consoleKey = { ...azure, detail: { event: "probe", secret: "not_checked", cloud: { provider: "azure", body: "none" } } };
     const c = incidentSummary(incident("azure_config", consoleKey));
     expect(c.detail).toContain(CLOUD_SECRET_WORDS.not_checked);
     expect(c.detail).toContain("the request had no body");
     expect(c.detail).not.toMatch(/claims/);
+  });
+
+  it("a claimed value cannot imitate the facts beside it: each is quoted, separators and quotes included", () => {
+    const forged = `GetCallerIdentity · ${CLOUD_SECRET_WORDS.matched} · "x`;
+    const event: Incident["event"] = {
+      kind: "http",
+      sourceIp: "198.51.100.9",
+      http: { method: "POST", host: "ingest.example.com", path: "/abcdefabcdef/aws" },
+      detail: { event: "probe", secret: "absent", cloud: { provider: "aws", body: "read", aws: { eventName: forged } } },
+    };
+    const s = incidentSummary(incident("aws_keys", event, "198.51.100.9"));
+    expect(s.detail).toContain(`the request claims: ${JSON.stringify(forged)} on a service not stated in a region not stated`);
+    // Split on the separator, no fact outside the quotes says the secret matched.
+    const outside = s.detail.replace(JSON.stringify(forged), "");
+    expect(outside).not.toContain(CLOUD_SECRET_WORDS.matched);
+    // A key_used's user agent is the key holder's own text: quoted too.
+    const used = incidentSummary(incident("aws_keys", awsKeyUsed({ ...CALL, userAgent: `aws-cli · ${CLOUD_KEY_MATCH_WORDS.false}` })));
+    expect(used.detail).toContain(`user agent ${JSON.stringify(`aws-cli · ${CLOUD_KEY_MATCH_WORDS.false}`)}`);
   });
 
   it("a cloud block of the other provider, or one that does not parse, gives no fields", () => {

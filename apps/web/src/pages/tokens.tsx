@@ -23,6 +23,7 @@ import {
   PROVIDER_WORDS,
   cloudControls,
   cloudFailureWords,
+  cloudHeldLine,
   cloudProviderOf,
   cloudRefusalWords,
   cloudStateLine,
@@ -558,12 +559,15 @@ function CloudDecoySection({ token, onChanged }: { token: TokenDetail; onChanged
   const [busy, setBusy] = useState<"module" | "arm" | "credentials" | null>(null);
   // What the last action did: words only, never a value it carried.
   const [result, setResult] = useState<{ ok: boolean; text: string } | null>(null);
+  // The arm field a refusal named: marked invalid and described by the result.
+  const [refusedField, setRefusedField] = useState<string | null>(null);
   const stateLine = useRef<HTMLParagraphElement>(null);
   if (provider === null) return null;
   const status = token.cloud ?? { provider, state: "not_armed" as const, keyId: null, armedAt: null, breadcrumbId: null };
   const controls = cloudControls(can, token.status, status);
   const fields = ARM_FIELDS[provider];
   const fieldId = (name: string) => `${base}-${name}`;
+  const resultId = `${base}-result`;
 
   async function download(which: "module" | "credentials") {
     setBusy(which);
@@ -589,6 +593,7 @@ function CloudDecoySection({ token, onChanged }: { token: TokenDetail; onChanged
     });
     setBusy("arm");
     setResult(null);
+    setRefusedField(null);
     try {
       await api.armCloudToken(token.id, body);
       form.reset();
@@ -599,7 +604,9 @@ function CloudDecoySection({ token, onChanged }: { token: TokenDetail; onChanged
       setResult({ ok: false, text: cloudFailureWords(err) });
       // A refused shape names its fields: focus the first one named, else the first field.
       const named = err instanceof ApiError ? fields.find((f) => err.detail.includes(`${f.name}:`)) : undefined;
-      document.getElementById(fieldId((named ?? fields[0])?.name ?? ""))?.focus();
+      const field = (named ?? fields[0])?.name ?? null;
+      setRefusedField(field);
+      if (field !== null) document.getElementById(fieldId(field))?.focus();
     } finally {
       setBusy(null);
     }
@@ -613,9 +620,7 @@ function CloudDecoySection({ token, onChanged }: { token: TokenDetail; onChanged
           {cloudStateLine(status)}
         </p>
         {status.breadcrumbId !== null && (
-          <p className="text-faint">
-            Breadcrumb <span className="font-mono">{status.breadcrumbId}</span> carries this key.
-          </p>
+          <p className="text-faint wrap-anywhere">{cloudHeldLine(status.breadcrumbId)}</p>
         )}
         {controls.notes.map((n) => (
           <p key={n} className="text-faint">
@@ -640,9 +645,14 @@ function CloudDecoySection({ token, onChanged }: { token: TokenDetail; onChanged
                   id={fieldId(f.name)}
                   name={f.name}
                   type={f.secret ? "password" : "text"}
-                  autoComplete={f.secret ? "new-password" : "off"}
+                  autoComplete="off"
                   spellCheck={false}
                   required
+                  aria-invalid={refusedField === f.name ? true : undefined}
+                  aria-describedby={refusedField === f.name ? resultId : undefined}
+                  onChange={() => {
+                    if (refusedField === f.name) setRefusedField(null);
+                  }}
                   className="h-8 font-mono text-xs"
                 />
               </div>
@@ -661,7 +671,7 @@ function CloudDecoySection({ token, onChanged }: { token: TokenDetail; onChanged
             {busy === "credentials" ? "downloading…" : "Download credentials file"}
           </Button>
         )}
-        <div aria-live="polite" data-testid="cloud-result">
+        <div id={resultId} aria-live="polite" data-testid="cloud-result">
           {result !== null &&
             (result.ok ? (
               <p className="text-accent">{result.text}</p>

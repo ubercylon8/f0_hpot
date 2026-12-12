@@ -19,8 +19,10 @@ import {
   CLOUD_SECRET_WORDS,
   CLOUD_STATE_WORDS,
   CLOUD_TOKEN_STATUS_WORDS,
+  CLOUD_USE_SEEN,
   cloudControls,
   cloudFailureWords,
+  cloudHeldLine,
   cloudRefusalWords,
   cloudStateLine,
   cloudTokenOptions,
@@ -70,7 +72,7 @@ describe("the word lists", () => {
     );
     // A bulk delete names the token ids it refused; a single delete names none.
     expect(cloudRefusalWords("cloud_token_planted", "a breadcrumb … it); nothing was deleted (abcdefabcdef, ghjkmnpqrstu)")).toBe(
-      "A breadcrumb that is not retired carries this cloud token's key: retire the breadcrumb first, then delete the token. Nothing was deleted (tokens abcdefabcdef, ghjkmnpqrstu).",
+      `${CLOUD_REFUSAL_WORDS.cloud_token_planted.replace(/\.$/, "")} (tokens abcdefabcdef, ghjkmnpqrstu).`,
     );
     expect(cloudRefusalWords("cloud_token_planted", "a breadcrumb … (deleting it now would leave the key planted with nothing watching it)")).toBe(
       CLOUD_REFUSAL_WORDS.cloud_token_planted,
@@ -81,6 +83,32 @@ describe("the word lists", () => {
     );
     // Elsewhere the words stand alone.
     expect(cloudRefusalWords("key_in_use", "anything")).toBe(CLOUD_REFUSAL_WORDS.key_in_use);
+  });
+
+  it("the words of a held token say what the API's do: carried now or once its file was written; retire, or abandon a refused retirement", () => {
+    // routes/cloud.ts CLOUD_REFUSAL_MESSAGES and routes/breadcrumbs.ts CLOUD_PLANT_MESSAGES at HEAD.
+    for (const code of ["key_in_use", "cloud_token_in_use"] as const) {
+      expect(CLOUD_REFUSAL_WORDS[code], code).toContain("or carried it once its file was written");
+      expect(CLOUD_REFUSAL_WORDS[code], code).toContain("make a new cloud token");
+    }
+    expect(CLOUD_REFUSAL_WORDS.cloud_token_planted).toContain("not retired, orphaned or abandoned");
+    expect(CLOUD_REFUSAL_WORDS.cloud_token_planted).toContain("retire it (or abandon its refused retirement) first");
+    expect(cloudHeldLine("brc_abc123")).toBe(
+      "Breadcrumb brc_abc123 carries this key, or carried it once its file was written: the key cannot be replaced.",
+    );
+    for (const words of [...Object.values(CLOUD_REFUSAL_WORDS), cloudHeldLine("brc_abc123")]) {
+      expect(words).not.toMatch(/retired or not|\bever\b|for ever/);
+    }
+  });
+
+  it("where a use of the key is seen is said as it is, and a paused token records nothing then or later", () => {
+    expect(CLOUD_USE_SEEN.aws).toMatch(/CloudTrail/);
+    expect(CLOUD_USE_SEEN.aws).toMatch(/module's region/);
+    expect(CLOUD_USE_SEEN.aws).toMatch(/us-east-1/);
+    expect(CLOUD_USE_SEEN.azure).toMatch(/sign-in/);
+    expect(CLOUD_USE_SEEN.azure).toMatch(/Entra ID P1 or P2/);
+    expect(CLOUD_TOKEN_STATUS_WORDS.paused).not.toMatch(/until it is resumed/);
+    expect(CLOUD_TOKEN_STATUS_WORDS.paused).toMatch(/while it is paused is not recorded, then or later/);
   });
 
   it("every verdict and body state has words", () => {
@@ -229,6 +257,10 @@ describe("cloudFailureWords", () => {
     expect(cloudFailureWords(new ApiError(409, "x", "not_armed"))).toBe(CLOUD_REFUSAL_WORDS.not_armed);
     expect(cloudFailureWords(new ApiError(409, "<b>x</b>", "e2e_unknown"))).toBe("The API refused this (e2e_unknown): <b>x</b>");
     expect(cloudFailureWords(new ApiError(429, "", "rate_limited"))).toMatch(/at most 30 a minute/);
+    // Another 429 (the API's request limit) is said as the API says it, without the reveal limit's number.
+    const other = cloudFailureWords(new ApiError(429, "Rate limit exceeded, retry in 1 minute", "Too Many Requests"));
+    expect(other).not.toMatch(/30/);
+    expect(other).toContain("Rate limit exceeded, retry in 1 minute");
     expect(cloudFailureWords(new ApiError(500, "", "audit_unavailable"))).toMatch(/^Nothing was downloaded/);
   });
 });

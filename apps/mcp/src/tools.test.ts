@@ -256,6 +256,32 @@ describe("cloud decoys", () => {
     for (const word of ["e2e-key-secret", "e2e-ingest", "keySecret", "ingestSecret"]) expect(out.text).not.toContain(word);
   });
 
+  it("create_token's answer gives a cloud decoy's status only: a key, a secret or a module in it does not come out", async () => {
+    answer = JSON.stringify({
+      ...tokenRow,
+      cloud: { ...status, keySecret: "e2e-key-secret", ingestSecret: "e2e-ingest", module: "resource \"aws_iam_user\" {}" },
+    });
+    const out = await call("create_token", { type: "aws_keys", memo: "e2e" });
+    expect(out.isError).toBe(false);
+    expect(JSON.parse(out.text)).toEqual({ ...tokenRow, cloud: status });
+    for (const word of ["e2e-key-secret", "e2e-ingest", "aws_iam_user", "keySecret", "ingestSecret", "module"]) expect(out.text).not.toContain(word);
+  });
+
+  it("the server instructions say a probe's cloud fields are claimed, and only a matched key_used on a cloud token is the provider's own event", async () => {
+    const server = createServer({ apiBase, apiToken: "test-key" });
+    const client = new Client({ name: "test", version: "0" });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(a), client.connect(b)]);
+    try {
+      const text = client.getInstructions() ?? "";
+      expect(text).toContain("a probe's detail.cloud fields are what the sender claims");
+      expect(text).toContain("only event: key_used with secret: matched on a cloud token (aws_keys, azure_config) is the provider's own event");
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
   it("no tool arms a cloud decoy, fetches its module, downloads its credentials or reveals its key", async () => {
     const server = createServer({ apiBase, apiToken: "test-key" });
     const client = new Client({ name: "test", version: "0" });

@@ -14,9 +14,11 @@ import {
   MAX_AGENT_SENSORS,
   RETIRABLE_BREADCRUMB_STATES,
   BREADCRUMB_CLOUD_PROVIDER,
+  CLOUD_PROFILE_NOT_DEFAULT,
   breadcrumbKindSchema,
   breadcrumbTargetHostSchema,
   breadcrumbUsernameSchema,
+  cloudProfileSchema,
   hostPlatformOf,
   isCloudBreadcrumbKind,
   suggestBreadcrumbPath,
@@ -31,7 +33,7 @@ import { api, ApiError, ForbiddenError, type AgentRow, type Breadcrumb, type Tok
 import { useSession } from "@/lib/session";
 import { InertText, inertString } from "@/lib/inert-text";
 import { localDateTime, timeAgo } from "@/lib/time";
-import { CLOUD_TOKEN_STATUS_WORDS, PROVIDER_WORDS, cloudRefusalWords, cloudTokenOptions } from "@/lib/cloud";
+import { CLOUD_TOKEN_STATUS_WORDS, CLOUD_USE_SEEN, PROVIDER_WORDS, cloudRefusalWords, cloudTokenOptions } from "@/lib/cloud";
 import {
   CREATE_ONLY_HINT,
   HOST_PATH_REFUSAL_WORDS,
@@ -73,12 +75,12 @@ const KINDS: Readonly<Record<BreadcrumbKind, { label: string; note: string }>> =
   aws_profile: {
     label: "AWS credentials file",
     note:
-      "An AWS credentials file carrying an armed AWS key decoy's access key under a profile. It names no honeypot: a use of the key is reported by your AWS account and names this breadcrumb.",
+      `An AWS credentials file carrying an armed AWS key decoy's access key under a profile. It names no honeypot. ${CLOUD_USE_SEEN.aws}`,
   },
   azure_profile: {
     label: "Azure service principal file",
     note:
-      "A service principal file (JSON, or .env lines, as its name says) carrying an armed Azure decoy's client secret. It names no honeypot: a sign-in with it is reported by your Azure tenant and names this breadcrumb.",
+      `A service principal file (JSON, or .env lines, as its name says) carrying an armed Azure decoy's client secret. It names no honeypot. ${CLOUD_USE_SEEN.azure}`,
   },
 };
 
@@ -174,8 +176,15 @@ const USERNAME_RULE =
 const TARGET_HOST_RULE = "Give a host name, an IPv4 address, or an IPv6 address in brackets; leave it empty for the target agent's host name.";
 const PROFILE_RULE =
   "A profile name is 3 to 32 of a-z, 0-9, '.', '_' and '-', starting with a letter or digit and not ending in a dot; leave it empty to have one drawn.";
-const PROFILE_NOT_DEFAULT =
-  "A decoy profile is never named default: an AWS CLI or SDK on that host would use it without being asked, and its own calls would read as the key used.";
+/** The shared rule's reason (cloudProfileSchema), as a sentence. */
+const PROFILE_NOT_DEFAULT = `${CLOUD_PROFILE_NOT_DEFAULT.charAt(0).toUpperCase()}${CLOUD_PROFILE_NOT_DEFAULT.slice(1)}.`;
+
+/** Why a profile name is refused, by the shared rule (cloudProfileSchema): never default, else a user name's shape. */
+function profileIssue(profile: string): string | null {
+  const parsed = cloudProfileSchema.safeParse(profile);
+  if (!parsed.success) return parsed.error.issues[0]?.message === CLOUD_PROFILE_NOT_DEFAULT ? PROFILE_NOT_DEFAULT : PROFILE_RULE;
+  return BREADCRUMB_USERNAME_PATTERN.test(profile) ? null : PROFILE_RULE;
+}
 /** The help under the path of an AWS credentials file: its first suggestion is the file the tools read. */
 const AWS_PATH_HINT =
   "The first name offered, credentials, is the file the AWS CLI and SDKs read: the plant is refused, and nothing overwritten, where that file already exists.";
@@ -197,7 +206,11 @@ const PLANT_REFUSALS: Readonly<Record<string, (e: ApiError, sent: BreadcrumbPlan
   invalid_request: (e, sent) => {
     const first = namedField(e.detail.split("; ")[0] ?? "");
     const words: Partial<Record<Field, string>> = {
-      username: isCloudBreadcrumbKind(sent.kind) ? PROFILE_RULE : USERNAME_RULE,
+      username: !isCloudBreadcrumbKind(sent.kind)
+        ? USERNAME_RULE
+        : e.detail.includes(CLOUD_PROFILE_NOT_DEFAULT)
+          ? PROFILE_NOT_DEFAULT
+          : PROFILE_RULE,
       targetHost: TARGET_HOST_RULE,
       path: "The path is too long or empty.",
     };
@@ -480,7 +493,8 @@ function PlantForm({
   const [targetHost, setTargetHost] = useState("");
   // A cloud breadcrumb's: the cloud token whose key it carries, and its profile name.
   const [cloudToken, setCloudToken] = useState("");
-  const [tokens, setTokens] = useState<TokenRow[] | null>(null);
+  // null while loading; "unreadable" when the list could not be read.
+  const [tokens, setTokens] = useState<TokenRow[] | "unreadable" | null>(null);
   const [busy, setBusy] = useState(false);
   const [refusal, setRefusal] = useState<Refusal | null>(null);
   const focusNext = useRef<string | null>(null);
@@ -491,7 +505,7 @@ function PlantForm({
     api
       .listTokens()
       .then(setTokens)
-      .catch(() => setTokens([]));
+      .catch(() => setTokens("unreadable"));
   useEffect(() => {
     void readTokens();
   }, []);
@@ -508,7 +522,7 @@ function PlantForm({
   const provider = cloudKind !== null ? BREADCRUMB_CLOUD_PROVIDER[cloudKind] : undefined;
   const options = targetOptions(agents, kind);
   const chosen = options.find((o) => o.value === target) ?? null;
-  const cloudOptions = cloudKind !== null && tokens !== null ? cloudTokenOptions(tokens, cloudKind) : [];
+  const cloudOptions = cloudKind !== null && Array.isArray(tokens) ? cloudTokenOptions(tokens, cloudKind) : [];
   const chosenCloud = cloudOptions.find((o) => o.id === cloudToken) ?? null;
 
   /** A suggested path follows the kind and the name choice; a typed one stays. */
@@ -524,6 +538,11 @@ function PlantForm({
     setKind(next);
     if (chosen !== null && !(BREADCRUMB_TARGET_KINDS[next] as readonly string[]).includes(chosen.kind)) setTarget("");
     if (BREADCRUMB_CLOUD_PROVIDER[next] !== provider) setCloudToken("");
+    // A user name or target host left from another kind may have no field to fix it in this one.
+    if (isCloudBreadcrumbKind(next) !== (cloudKind !== null) || next === "azure_profile") {
+      setUsername("");
+      setTargetHost("");
+    }
     setRefusal(null);
   }
 
@@ -541,14 +560,12 @@ function PlantForm({
           : null;
   const pathIssue = path === "" ? "Enter a path." : hostPathIssue(agent.platform, path);
   const usernameIssue =
-    username === ""
+    username === "" || cloudKind === "azure_profile"
       ? null
-      : !(breadcrumbUsernameSchema.safeParse(username).success && BREADCRUMB_USERNAME_PATTERN.test(username))
-        ? cloudKind !== null
-          ? PROFILE_RULE
-          : USERNAME_RULE
-        : cloudKind === "aws_profile" && username === "default"
-          ? PROFILE_NOT_DEFAULT
+      : cloudKind === "aws_profile"
+        ? profileIssue(username)
+        : !(breadcrumbUsernameSchema.safeParse(username).success && BREADCRUMB_USERNAME_PATTERN.test(username))
+          ? USERNAME_RULE
           : null;
   const targetHostIssue =
     cloudKind !== null || targetHost === ""
@@ -700,7 +717,9 @@ function PlantForm({
             <option value="">
               {tokens === null
                 ? "loading tokens…"
-                : cloudOptions.length === 0
+                : tokens === "unreadable"
+                  ? "the token list could not be read: reload the page to try again"
+                  : cloudOptions.length === 0
                   ? `no armed ${PROVIDER_WORDS[provider]} decoy token is free: arm one, or make a new one, on the Tokens page`
                   : `choose an armed ${PROVIDER_WORDS[provider]} decoy token…`}
             </option>
