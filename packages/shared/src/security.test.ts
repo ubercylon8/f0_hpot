@@ -72,10 +72,21 @@ describe("vocabulary", () => {
       stateError: null,
       stateAt: null,
       panics: 0,
+      undelivered: [],
     });
-    const reported = { ...sensor, state: "failed", stateError: "bind", stateAt: agent.lastSeenAt, panics: 2 };
+    const reported = {
+      ...sensor,
+      state: "failed",
+      stateError: "bind",
+      stateAt: agent.lastSeenAt,
+      panics: 2,
+      undelivered: [{ name: "a.docx", reason: "over_budget" }],
+    };
     expect(agentInfoSchema.parse({ ...agent, sensors: [reported] }).sensors[0]).toEqual(reported);
     expect(agentInfoSchema.safeParse({ ...agent, sensors: [{ ...sensor, state: "stopped" }] }).success).toBe(false);
+    expect(
+      agentInfoSchema.safeParse({ ...agent, sensors: [{ ...sensor, undelivered: [{ name: "a", reason: "lost" }] }] }).success,
+    ).toBe(false);
   });
 
   it("knows the five agent alert codes", () => {

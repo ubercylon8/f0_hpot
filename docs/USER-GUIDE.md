@@ -66,6 +66,16 @@ focuses the search box).
 - **Agents** – fleet table (status, sensors, last seen). **Add agent**
   gives a copy-paste install one-liner. Click a row for the drawer: memo,
   sensor editor (*save & deploy* lands on the next heartbeat), retire.
+  In the sensor editor an `smb` sensor takes a share name, and an `smb`
+  or `ssh` sensor up to 16 decoy files (on the share, or in the SSH
+  shell's home directory): each a name and either inline text or a
+  token's own file, chosen from the tokens that make one. A file the
+  console does not send to the agent is marked "not sent to the agent"
+  with the reason (its token was revoked, its file is too large, the
+  agent's release predates decoy files, and so on). An `ssh` sensor
+  takes a banner (empty for the default, Ubuntu 24.04's OpenSSH line)
+  and, under its token disclosure, the host name its shell shows; `smb`
+  and `rdp` sensors take a persona, a domain and a host name there.
   Each sensor shows its state as reported by the last heartbeat:
   "running", "failed" with the error text, or "unknown", and how many
   times it has panicked when that is above zero. To reinstall an agent on
@@ -217,10 +227,10 @@ documents or shortened URLs.
 
 | Sensor | Port | What it captures |
 |---|---|---|
-| ssh | 22-ish | usernames, passwords (to the credential vault), post-login commands |
+| ssh | 22-ish | usernames, passwords (to the credential vault), public keys offered (refused), each command typed in an emulated shell that runs nothing, passwords given to `sudo` and the like (to the vault), refused forwarding |
 | http_login | 8080-ish | login POST creds (user + pass length) |
-| smb | 445 | negotiate probes, **NTLM user/domain/hash** (hashcat format, to the credential vault) |
-| rdp | 3389 | **not yet reported for standard RDP clients** (`mstsc`, FreeRDP, common scanners): see `docs/AGENT-GUIDE.md`, the `rdp` row. Do not rely on it in this release |
+| smb | 445 | negotiate probes, **NTLM user/domain/hash** (hashcat format, to the credential vault); with a `share`, a guest's listing and reads of the decoy files and every refused write |
+| rdp | 3389 | each connection request (`cookie_user`, the protocols offered), and the **NTLM user/domain/hash** of a CredSSP (NLA) logon (to the credential vault); exercised with FreeRDP, not `mstsc`. See `docs/AGENT-GUIDE.md`, "The `rdp` sensor" |
 | planted_credential | — | bait file reads/tampering/deletion |
 | file_watch | — | access/modification of real sensitive files |
 

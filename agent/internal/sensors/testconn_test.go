@@ -5,6 +5,7 @@ package sensors
 
 import (
 	"context"
+	"flag"
 	"io"
 	"net"
 	"sync"
@@ -86,6 +87,46 @@ func (c *scriptConn) RemoteAddr() net.Addr {
 func (c *scriptConn) SetDeadline(time.Time) error      { return nil }
 func (c *scriptConn) SetReadDeadline(time.Time) error  { return nil }
 func (c *scriptConn) SetWriteDeadline(time.Time) error { return nil }
+
+// updateFixtures makes the real-client tests rewrite their testdata from
+// what the client sent.
+var updateFixtures = flag.Bool("update-fixtures", false, "rewrite testdata from the real clients")
+
+// teeRecordCap bounds what a teeConn keeps of what it read.
+const teeRecordCap = 1 << 20
+
+// teeConn is a net.Conn that keeps a copy of everything Read returned, up
+// to 1 MiB, so a test can save what a real client sent.
+type teeConn struct {
+	net.Conn
+	mu       sync.Mutex
+	recorded []byte
+}
+
+func newTeeConn(c net.Conn) *teeConn { return &teeConn{Conn: c} }
+
+func (c *teeConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.mu.Lock()
+		if room := teeRecordCap - len(c.recorded); room > 0 {
+			keep := p[:n]
+			if len(keep) > room {
+				keep = keep[:room]
+			}
+			c.recorded = append(c.recorded, keep...)
+		}
+		c.mu.Unlock()
+	}
+	return n, err
+}
+
+// Recorded returns a copy of what Read returned, up to 1 MiB.
+func (c *teeConn) Recorded() []byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]byte(nil), c.recorded...)
+}
 
 // triggerLog collects what a handler reports.
 type triggerLog struct {

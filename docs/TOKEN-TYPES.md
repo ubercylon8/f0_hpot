@@ -246,7 +246,8 @@ ingest URL once the decoy key is used. Severity: **high**.
 
 **Plant it:** as an IAM user with *no* permissions attached — any use of it
 is inherently suspicious. Drop the `credentials` file where a compromised
-host or repo scan would find it.
+host or repo scan would find it. Deploying the token to an agent writes the
+`credentials` file, not the readme.
 
 ### `azure_config`
 
@@ -262,7 +263,8 @@ once the decoy secret is used to sign in. Severity: **high**.
 
 **Plant it:** same idea as `aws_keys` — a service principal with no role
 assignments, credentials planted somewhere a lateral-movement attempt would
-look.
+look. Deploying the token to an agent writes the credentials file
+(`.env.azure`), not the readme.
 
 ---
 
@@ -296,13 +298,33 @@ row.
 render into the artifact's display label and are otherwise unused by
 `matchTrigger`.
 
-> **One SSH session can legitimately produce two incidents.** The SSH
-> sensor deliberately reports a **credential attempt** (the password
-> captured at auth time) and, separately, a **command execution** (what the
-> attacker ran after logging in) as two distinct incidents against the
-> same honeypot token — they're labeled by their `event` field and are
-> separate evidence, not a duplicate-alert bug. Expect that shape from any
-> honeypot type that captures both a login and post-login activity.
+> **One SSH session produces several incidents.** The SSH sensor reports
+> the login (`credential_attempt`, or `publickey_attempt` for a refused
+> key), then one `command` incident for each command run after it, plus
+> `sudo_password` for a password given to `sudo`, `su`, `passwd` or
+> `chpasswd`, and `forward_refused` for a refused forwarding request, all
+> against the same honeypot token and told apart by their `event` field.
+> They are separate evidence, not duplicate alerts; an alert channel's
+> throttle (per token and source IP) can report a burst of them as a
+> digest. The SMB
+> and RDP sensors do the same for their own steps
+> ([`docs/AGENT-GUIDE.md`](AGENT-GUIDE.md#events-the-honeypots-report)).
+
+---
+
+## On a honeypot
+
+A token that has a file to plant (a document, a cloud token's
+credentials) can also be served by an agent's honeypot: name it in the
+`files` of an `smb` sensor with a `share`, which puts it on the share, or of an `ssh`
+sensor, which puts it in the emulated shell's home directory
+([`docs/AGENT-GUIDE.md`](AGENT-GUIDE.md#decoy-files-files)). The file
+served is the one a deployment writes: for `aws_keys` and `azure_config`
+the credentials, not the readme. A read of it on the honeypot is reported
+by the sensor, on the sensor's own token, with the file's token as
+`artifact_of`. The file's own token fires as it does anywhere else, when
+the file is opened or the credentials are used, which needs the machine
+that opens it to reach the gateway, or the cloud wiring above.
 
 ---
 

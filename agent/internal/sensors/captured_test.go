@@ -60,6 +60,15 @@ func TestSSHPasswordIsNotLogged(t *testing.T) {
 // no credential.
 var notCredentials = map[string]string{
 	"password_len": "the length of the HTTP login form's password, not the password",
+	// A count on an SSH command event: masked passwords that did not fit
+	// in its password field.
+	"passwords_left_out": "a count of the masked passwords a command event's password field could not hold",
+	// The SSH shell's tables of commands and options (shell_*.go) are map
+	// literals: their keys name commands, not event details.
+	"passwd":     "the passwd command, in the SSH shell's command table",
+	"chpasswd":   "the chpasswd command, in the SSH shell's command table",
+	"hash":       "bash's hash builtin, in the SSH shell's table of builtins",
+	"--password": "a wget option the SSH shell skips over with its value",
 }
 
 var credentialKey = regexp.MustCompile(`(?i)pass|secret|hash|cred|ntlm|key|token`)

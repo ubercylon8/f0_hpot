@@ -28,10 +28,61 @@ export interface IncidentSummary {
   sourceIp: string;
 }
 
+/** How a command the SSH shell reports came to run (`via`), as the label says it. */
+const SHELL_VIA: Readonly<Record<string, string>> = {
+  bash: "via bash -c",
+  sh: "via sh -c",
+  dash: "via dash -c",
+  substitution: "in a command substitution",
+  group: "in a group or subshell",
+};
+
+/** Why the SSH shell stopped reporting a session (`reason` of session_truncated). */
+const SESSION_TRUNCATED: Readonly<Record<string, string>> = {
+  reports: "64 reports reached, the connection was dropped",
+  work: "its work budget was spent, the connection was dropped",
+  output: "256 KiB of output reached, the rest is not reported",
+  // The name before the agent counted every report, not only commands.
+  commands: "64 reports reached, the connection was dropped",
+};
+
+/**
+ * The notes a shell report carries: its command cut short, a line left
+ * open, the network targets it named (as expanded), the file it read (a
+ * report from an agent before file_read events), and a password masked in
+ * its text (the value is held in the vault).
+ */
+function shellNotes(d: Record<string, unknown>, password: CapturedEntry | undefined): string[] {
+  const notes: string[] = [];
+  if (d["truncated"] === true) notes.push("command cut short");
+  if (d["unterminated"] === true) notes.push("the line was left open (a quote or here-document not closed)");
+  const targets = d["targets"];
+  if (Array.isArray(targets)) {
+    const shown = targets.filter((t): t is string => typeof t === "string");
+    if (shown.length > 0) notes.push(`targets: ${shown.join(", ")}`);
+  }
+  if (typeof d["file"] === "string") notes.push(`read "${d["file"]}"`);
+  if (d["masked"] === true) {
+    notes.push(`part of it is masked: the value is held in the vault${password ? ` (${capturedLine(password)})` : ""}`);
+  }
+  const left = d["passwords_left_out"];
+  if (typeof left === "number" && left > 0) notes.push(`${left} more masked password${left === 1 ? " was" : "s were"} not kept: over what one report carries`);
+  return notes;
+}
+
 /** Human one-liner for an incident, shared by the incidents and tokens pages. */
 export function incidentSummary(i: Incident): IncidentSummary {
   const d = (i.event.detail ?? {}) as Record<string, unknown>;
   const str = (k: string) => (typeof d[k] === "string" ? (d[k] as string) : undefined);
+  const num = (k: string) => (typeof d[k] === "number" && Number.isFinite(d[k]) ? (d[k] as number) : undefined);
+  const plural = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;
+  /** The account an SMB event names: DOMAIN\user, or user. */
+  const account = () => {
+    const user = str("username");
+    if (!user) return "";
+    const domain = str("domain");
+    return `by ${domain ? `${domain}\\` : ""}${user}`;
+  };
   const sourceIp = i.sourceIp ?? i.event.sourceIp ?? str("source_ip") ?? "unknown";
   const captured = capturedEntries(i);
   const capturedAs = (name: string) => captured.find((e) => e.name === name);
@@ -41,20 +92,87 @@ export function incidentSummary(i: Incident): IncidentSummary {
     const event = str("event");
     let label: string;
     let extra = "";
-    if (event === "ntlm_credentials" || event === "credssp_credentials") {
+    // Decided by the event's own name first: a command event can carry a
+    // captured password (masked in its text) and is still a command.
+    if (event === "command" || event === "command_execution" || (event === undefined && d["command"] !== undefined)) {
+      const cmd = d["command"];
+      const via = str("via");
+      label =
+        `${sensor}: command run by "${str("user") ?? "?"}"` +
+        (via ? ` (${SHELL_VIA[via] ?? `via ${via}`})` : "") +
+        `: ${Array.isArray(cmd) ? cmd.join(" ") : String(cmd ?? "")}`;
+      extra = shellNotes(d, capturedAs("password")).join(" · ");
+    } else if (event === "sudo_password") {
+      const pw = capturedAs("password");
+      label = `${sensor}: sudo credential attempt user="${str("user") ?? "?"}"` + (pw ? ` · ${capturedLine(pw)}` : "");
+      const cmd = str("command");
+      extra = [cmd ? `command: ${cmd}` : "", ...shellNotes(d, undefined)].filter(Boolean).join(" · ");
+    } else if (event === "file_read") {
+      // The share's name for the SMB sensor; the SSH shell has none. A
+      // token's file names its token.
+      const share = str("share");
+      const token = str("artifact_of");
+      label = `${sensor}: file read "${str("file") ?? "?"}"` + (share ? ` on ${share}` : "") + (token ? `, token ${token}` : "");
+      const user = str("user");
+      extra = account() || (user ? `by "${user}"` : "");
+    } else if (event === "share_listed") {
+      const files = d["files"];
+      const n = Array.isArray(files) ? files.length : undefined;
+      label = `${sensor}: share ${str("share") ?? "?"} listed` + (n === undefined ? "" : ` (${plural(n, "file")})`);
+      extra = account();
+    } else if (event === "write_refused") {
+      const file = str("file");
+      label = `${sensor}: ${str("operation") ?? "write"} refused` + (file ? ` on "${file}"` : "") + ` in share ${str("share") ?? "?"}`;
+      extra = account();
+    } else if (event === "tree_connect") {
+      label = `${sensor}: share ${str("share") ?? "?"} ${d["granted"] === true ? "connected" : "refused"}`;
+      extra = account();
+    } else if (event === "credentials_truncated") {
+      const n = num("count");
+      label = `${sensor}: ${n === undefined ? "further" : n} more credential attempt${n === 1 ? " on this connection was" : "s on this connection were"} not reported`;
+    } else if (event === "refusals_truncated") {
+      const refusals = num("refusals") ?? 0;
+      const trees = num("tree_connects") ?? 0;
+      const parts = [refusals > 0 ? plural(refusals, "refused request") : "", trees > 0 ? plural(trees, "share connection") : ""].filter(Boolean);
+      const one = refusals + trees === 1;
+      label = `${sensor}: ${parts.length > 0 ? parts.join(" and ") : "further requests"} on this connection ${one ? "was" : "were"} not reported`;
+    } else if (event === "forward_refused" && str("kind") === "session") {
+      label = `${sensor}: a further session channel refused: the connection has as many as the sensor allows`;
+      const user = str("user");
+      if (user) extra = `user "${user}"`;
+    } else if (event === "forward_refused") {
+      const target = str("target");
+      label = `${sensor}: ${str("kind") ?? "forwarding"} request refused` + (target ? `, target "${target}"` : "");
+      const user = str("user");
+      if (user) extra = `user "${user}"`;
+    } else if (event === "publickey_attempt") {
+      label = `${sensor}: public key offered by "${str("user") ?? "?"}"`;
+      extra = [str("algorithm"), str("fingerprint")].filter(Boolean).join(" ");
+    } else if (event === "session_truncated") {
+      const reason = str("reason");
+      const why = reason === undefined ? undefined : SESSION_TRUNCATED[reason];
+      label =
+        `${sensor}: session of "${str("user") ?? "?"}" cut short` +
+        (why ? `: ${why}` : reason ? `: ${reason}` : "");
+    } else if (event === "connection_request") {
+      const cookieUser = str("cookie_user");
+      const selected = str("selected");
+      label =
+        `${sensor}: connection request` +
+        (cookieUser ? ` with cookie user "${cookieUser}"` : "") +
+        (selected && selected !== "none" ? `, ${selected} selected` : ", no protocol selected");
+      const requested = d["requested_protocols"];
+      if (Array.isArray(requested)) extra = `requested: ${requested.filter((x) => typeof x === "string").join(", ") || "none"}`;
+    } else if (event === "ntlm_credentials" || event === "credssp_credentials" || event === "legacy_credentials") {
       label = `${sensor}: CAPTURED credentials ${str("domain") ?? ""}\\${str("username") ?? "?"}`;
       const hash = capturedAs("hashcat");
       extra = hash ? capturedLine(hash) : "";
-    } else if (event === "credential_attempt" || capturedAs("password") !== undefined) {
+    } else if (event === "credential_attempt" || (event === undefined && capturedAs("password") !== undefined)) {
       const pw = capturedAs("password");
       label = `${sensor}: credential attempt user="${str("user") ?? str("username") ?? "?"}"` +
         (pw ? ` · ${capturedLine(pw)}` : "");
       const cv = str("client_version");
       if (cv) extra = `client: ${cv}`;
-    } else if (event === "command_execution" || d["command"] !== undefined) {
-      const cmd = d["command"];
-      label = `${sensor}: command executed by "${str("user") ?? "?"}": ` +
-        (Array.isArray(cmd) ? cmd.join(" ") : String(cmd ?? ""));
     } else if (event === "bait_file_touched" || event === "watched_file_accessed") {
       label = `${sensor}: ${str("label") ?? str("path") ?? event} accessed`;
     } else if (event) {

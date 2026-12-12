@@ -22,6 +22,8 @@ export const azureConfigToken: TokenTypeDefinition = {
     "Decoy Azure client-id/secret pair plus wiring instructions so sign-ins with it trigger an alert.",
   group: "cloud",
   configSchema: emptyAzConfig,
+  // The .env file; index 0 is the operator's readme.
+  plantFileIndex: 1,
   generate(ctx) {
     const clientId = crypto.randomUUID();
     const secret = base64url(randomBytes(24)) + "~"; // ~ suffix mimics real secrets
@@ -98,6 +100,8 @@ export const awsKeysToken: TokenTypeDefinition = {
     "Decoy AWS credentials plus a Terraform snippet wiring your CloudTrail to this platform so key use triggers an alert.",
   group: "cloud",
   configSchema: z.object({}),
+  // The credentials file; index 0 is the operator's readme.
+  plantFileIndex: 1,
   generate(ctx) {
     const accessKeyId = `AKIA${base32(randomBytes(8)).slice(0, 16).toUpperCase()}`;
     const secretAccessKey = randomBytes(30).toString("base64").replace(/[^A-Za-z0-9+/]/g, "").slice(0, 40);

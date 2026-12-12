@@ -1,0 +1,127 @@
+// Copyright 2026 The f0_hpot Authors
+// SPDX-License-Identifier: Apache-2.0
+import { randomBytes } from "node:crypto";
+import { afterEach, describe, expect, it } from "vitest";
+import type { FastifyInstance } from "fastify";
+import type Database from "better-sqlite3";
+import { eq } from "drizzle-orm";
+import { agentSensors, agents } from "./db/schema.js";
+import { newId } from "./ids.js";
+import { buildServer } from "./server.js";
+import { agentFixture, bearer } from "./test-helpers.js";
+
+// What GET /agents and a heartbeat cost in queries when many agents share
+// the same decoy token files: each token is looked up once per listing or
+// heartbeat, and no file's content is read to measure it.
+
+const ENV = ["F0_ADMIN_TOKEN", "F0_INTERNAL_SECRET", "F0_ENROLLMENT_TOKEN", "F0_OPEN_MODE"] as const;
+const saved: Record<string, string | undefined> = {};
+for (const v of ENV) saved[v] = process.env[v];
+const ADMIN = "a".repeat(24);
+const open: FastifyInstance[] = [];
+
+afterEach(async () => {
+  while (open.length > 0) await open.pop()?.close();
+  for (const v of ENV) {
+    if (saved[v] === undefined) delete process.env[v];
+    else process.env[v] = saved[v];
+  }
+});
+
+const AGENTS = 200;
+const FILES = 16;
+
+describe("decoy token files shared by many agents", () => {
+  it("are looked up once a token per listing and heartbeat, without reading their content", async () => {
+    process.env.F0_ADMIN_TOKEN = ADMIN;
+    process.env.F0_INTERNAL_SECRET = "i".repeat(24);
+    process.env.F0_ENROLLMENT_TOKEN = "e".repeat(24);
+    delete process.env.F0_OPEN_MODE;
+    const { app, db } = buildServer({ dbPath: ":memory:" });
+    open.push(app);
+    await app.ready();
+    const admin = bearer(ADMIN);
+
+    const tokens: string[] = [];
+    for (let i = 0; i < FILES; i++) {
+      const made = await app.inject({ method: "POST", url: "/api/v1/tokens", headers: admin, payload: { type: "custom_image", memo: "t" } });
+      expect(made.statusCode).toBe(201);
+      const id = made.json<{ id: string }>().id;
+      const res = await app.inject({
+        method: "POST",
+        url: `/api/v1/tokens/${id}/image`,
+        headers: admin,
+        payload: { data: randomBytes(64 << 10).toString("base64"), contentType: "image/png", filename: "p.png" },
+      });
+      expect(res.statusCode).toBe(200);
+      tokens.push(id);
+    }
+    const files = tokens.map((token_id, i) => ({ name: `p${i}.png`, token_id }));
+    // One agent enrolled and saved as the console does; the others (the
+    // enrollment rate limit would refuse them) as copies of its rows.
+    const agent = await agentFixture(app, { admin });
+    const res = await app.inject({
+      method: "PUT",
+      url: `/api/v1/agents/${agent.agentId}/sensors`,
+      headers: admin,
+      payload: { sensors: [{ kind: "smb", enabled: true, config: { share: "Finance", files } }] },
+    });
+    expect(res.statusCode).toBe(200);
+    const row = db.select().from(agents).where(eq(agents.id, agent.agentId)).get()!;
+    const sensor = db.select().from(agentSensors).where(eq(agentSensors.agentId, agent.agentId)).get()!;
+    for (let i = 1; i < AGENTS; i++) {
+      const id = newId("agt");
+      db.insert(agents).values({ ...row, id, hostname: `host-${i}` }).run();
+      db.insert(agentSensors).values({ ...sensor, id: newId("sns"), agentId: id }).run();
+    }
+
+    // Every statement run, as prepared: drizzle prepares each query it runs.
+    const client = (db as unknown as { $client: Database.Database }).$client;
+    const prepare = client.prepare.bind(client);
+    let statements: string[] = [];
+    client.prepare = ((sql: string) => {
+      statements.push(sql);
+      return prepare(sql);
+    }) as typeof client.prepare;
+    /** Statements that read a token file's content (not only its length or id). */
+    const readsContent = () =>
+      statements.filter((s) => s.includes('"token_files"') && /"data"/.test(s.replace(/octet_length\(("token_files"\.)?"data"\)/g, "")));
+
+    const list = async () => {
+      statements = [];
+      const res = await app.inject({ method: "GET", url: "/api/v1/agents", headers: admin });
+      expect(res.statusCode).toBe(200);
+      const listed = res.json<{ sensors: { undelivered: unknown[] }[] }[]>();
+      expect(listed).toHaveLength(AGENTS);
+      for (const a of listed) expect(a.sensors[0]?.undelivered).toEqual([]);
+      return statements.length;
+    };
+    // The first listing after a start measures each file once; the rest
+    // read no content at all.
+    await list();
+    const listing = await list();
+    // The agents, then each agent's sensors, then one lookup a token.
+    expect(listing).toBeLessThanOrEqual(1 + AGENTS + 2 * FILES);
+    expect(readsContent()).toEqual([]);
+
+    // A heartbeat from an agent that holds every file: one lookup a token,
+    // no content read.
+    const beat = async (have: string[]) => {
+      statements = [];
+      const res = await app.inject({
+        method: "POST",
+        url: "/api/v1/agent/heartbeat",
+        headers: bearer(agent.agentKey),
+        payload: { agent_id: agent.agentId, decoy_have: have },
+      });
+      expect(res.statusCode).toBe(200);
+      return res.json<{ sensors: { config: { files: { sha256: string; data?: string }[] } }[] }>().sensors[0]!.config.files;
+    };
+    const first = await beat([]);
+    const have = first.map((f) => f.sha256);
+    const steady = await beat(have);
+    expect(steady.every((f) => f.data === undefined)).toBe(true);
+    expect(readsContent()).toEqual([]);
+    expect(statements.filter((s) => /"token_files"/.test(s)).length).toBeLessThanOrEqual(FILES);
+  }, 120_000);
+});

@@ -9,8 +9,37 @@ package sensors
 
 import (
 	"context"
+	"crypto/tls"
+	"net"
+	"net/http"
+	"os"
 	"os/exec"
+	"syscall"
+	"time"
 )
+
+// ruleid: sensors-no-outbound-connection
+import "net/smtp"
+
+// ruleid: sensors-no-outbound-connection
+import "log/syslog"
+
+// ruleid: sensors-no-outbound-connection
+import "net/rpc"
+
+// ruleid: sensors-no-outbound-connection
+import "net/textproto"
+
+// ok: sensors-no-outbound-connection
+import "net/netip"
+
+// ruleid: sensors-no-dot-import
+import . "strings"
+
+// ok: sensors-no-dot-import
+import _ "embed"
+
+var _ = HasPrefix
 
 func handle(ctx context.Context, name string) {
 	// ruleid: sensors-no-exec-in-handler
@@ -18,9 +47,94 @@ func handle(ctx context.Context, name string) {
 	// ruleid: sensors-no-exec-in-handler
 	cmd := exec.CommandContext(ctx, name)
 	_ = cmd
+	// ruleid: sensors-no-exec-in-handler
+	_, _ = os.StartProcess(name, []string{name}, &os.ProcAttr{})
+	// ruleid: sensors-no-exec-in-handler
+	_ = syscall.Exec(name, []string{name}, nil)
+	// ruleid: sensors-no-exec-in-handler
+	_, _ = syscall.ForkExec(name, []string{name}, nil)
 
 	// ok: sensors-no-exec-in-handler
 	_, _ = exec.LookPath(name)
 	// ok: sensors-no-exec-in-handler
 	_ = command(name)
+}
+
+// A dialer as a parameter is refused too.
+// ruleid: sensors-no-outbound-connection
+func connect(ctx context.Context, d *net.Dialer, target string) {
+	// ruleid: sensors-no-outbound-connection
+	_, _ = net.Dial("tcp", target)
+	// ruleid: sensors-no-outbound-connection
+	_, _ = net.DialTimeout("tcp", target, time.Second)
+	// ruleid: sensors-no-outbound-connection
+	_, _ = net.DialTCP("tcp", nil, &net.TCPAddr{})
+	// ruleid: sensors-no-outbound-connection
+	_, _ = net.DialUDP("udp", nil, &net.UDPAddr{})
+	// ruleid: sensors-no-outbound-connection
+	_, _ = tls.Dial("tcp", target, &tls.Config{})
+	// ruleid: sensors-no-outbound-connection
+	_, _ = d.DialContext(ctx, "tcp", target)
+	// ruleid: sensors-no-outbound-connection
+	_, _ = http.Get("https://" + target)
+	// ruleid: sensors-no-outbound-connection
+	_, _ = http.Post("https://"+target, "text/plain", nil)
+	// ruleid: sensors-no-outbound-connection
+	_, _ = http.DefaultClient.Do(&http.Request{})
+	// ruleid: sensors-no-outbound-connection
+	_, _ = net.DialIP("ip4:1", nil, nil)
+	// ruleid: sensors-no-outbound-connection
+	_, _ = net.LookupHost(target)
+	// ruleid: sensors-no-outbound-connection
+	lookup := net.LookupIP
+	_ = lookup
+	// ruleid: sensors-no-outbound-connection
+	_, _ = net.DefaultResolver.LookupHost(ctx, target)
+	// ruleid: sensors-no-outbound-connection
+	_, _ = http.Head("https://" + target)
+	// ruleid: sensors-no-outbound-connection
+	_ = &net.Resolver{PreferGo: true}
+	// ruleid: sensors-no-outbound-connection
+	_ = new(net.Dialer)
+	// ruleid: sensors-no-outbound-connection
+	_ = http.Client{}
+	// ruleid: sensors-no-outbound-connection
+	var t *http.Transport
+	_ = t
+	// ruleid: sensors-no-outbound-connection
+	_ = http.DefaultTransport
+
+	// ruleid: sensors-no-outbound-connection
+	pc, _ := net.ListenPacket("udp", target)
+	// ruleid: sensors-no-outbound-connection
+	u, _ := net.ListenUDP("udp", &net.UDPAddr{})
+	// ruleid: sensors-no-outbound-connection
+	_, _ = pc.WriteTo(nil, &net.UDPAddr{})
+	// ruleid: sensors-no-outbound-connection
+	_, _ = u.WriteToUDP(nil, &net.UDPAddr{})
+	// ruleid: sensors-no-outbound-connection
+	_, _, _ = u.WriteMsgUDP(nil, nil, &net.UDPAddr{})
+
+	// ok: sensors-no-outbound-connection
+	_, _ = u.Write(nil)
+	// ok: sensors-no-outbound-connection
+	_, _ = net.Listen("tcp", target)
+	// ok: sensors-no-outbound-connection
+	_ = net.ParseIP(target)
+	// ok: sensors-no-outbound-connection
+	_ = http.Server{}
+}
+
+// ruleid: sensors-no-outbound-connection
+type proxy struct {
+	name   string
+	client *http.Client
+}
+
+// ruleid: sensors-no-outbound-connection
+func through(d *net.Dialer) {}
+
+// ok: sensors-no-outbound-connection
+type listener struct {
+	ln net.Listener
 }

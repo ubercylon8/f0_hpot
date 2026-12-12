@@ -19,12 +19,17 @@ import (
 	"github.com/f0rt1ka/f0-deception-agent/internal/api"
 	"github.com/f0rt1ka/f0-deception-agent/internal/config"
 	"github.com/f0rt1ka/f0-deception-agent/internal/deploy"
+	"github.com/f0rt1ka/f0-deception-agent/internal/keystore"
 	"github.com/f0rt1ka/f0-deception-agent/internal/sensors"
 	"github.com/f0rt1ka/f0-deception-agent/internal/spool"
 	"github.com/f0rt1ka/f0-deception-agent/internal/update"
 )
 
 var version = "0.1.0-dev"
+
+// processStart is when this process started: the decoy epoch when none is
+// stored (openKeys).
+var processStart = time.Now()
 
 // updateKeyLine is the --version fingerprint: "none" when no key is embedded,
 // "invalid" when the updater would refuse the embedded key.
@@ -59,6 +64,13 @@ func main() {
 		}
 		log.Println("service removed")
 		return
+	}
+
+	if procs, why := agentProcs(runtime.NumCPU(), runtime.GOMAXPROCS(0), os.Getenv("GOMAXPROCS")); procs > 0 {
+		runtime.GOMAXPROCS(procs)
+		log.Printf("using %d of %d processors (%s)", procs, runtime.NumCPU(), why)
+	} else {
+		log.Printf("using %d of %d processors (%s)", runtime.GOMAXPROCS(0), runtime.NumCPU(), why)
 	}
 
 	state, err := config.Load()
@@ -167,6 +179,7 @@ func runAgent(ctx context.Context, state config.State) {
 	sensors.Register(sensors.RDPSensor{})
 	sensors.Register(sensors.PlantedCredentialSensor{})
 	sensors.Register(sensors.FileWatchSensor{})
+	openKeys()
 	defer sensors.StopAll()
 	update.SetVersion(version)
 
@@ -180,6 +193,7 @@ func runAgent(ctx context.Context, state config.State) {
 
 	poll := 60 * time.Second
 	var currentSpecs []api.SensorSpec
+	var hold decoyHold
 	var pendingResults []api.DeploymentResult
 	for {
 		if ctx.Err() != nil {
@@ -194,7 +208,7 @@ func runAgent(ctx context.Context, state config.State) {
 			if interval > 0 {
 				poll = time.Duration(interval) * time.Second
 			}
-			currentSpecs = syncSensors(currentSpecs, specs, state.AgentID, report)
+			currentSpecs = syncSensors(currentSpecs, hold.set(currentSpecs, specs, client.DecoysAwaited(), failedSensors(sensors.States())), state.AgentID, report)
 			// One-shot token deployments from the console: plant now,
 			// report outcomes on a later heartbeat.
 			if len(deployments) > 0 {
@@ -241,6 +255,9 @@ func runAgent(ctx context.Context, state config.State) {
 					sp.Prune()
 				}
 			}
+		case errors.Is(err, api.ErrHeartbeatTooLarge):
+			// The client said so when it started; said on every beat it
+			// would bury the rest of the log.
 		default:
 			log.Printf("heartbeat failed, retrying in %s: %v", poll, err)
 		}
@@ -299,6 +316,27 @@ func openSpool() *spool.Spool {
 	return spool.Memory()
 }
 
+// openKeys points the sensors at the key directory under the state
+// directory, so a honeypot presents the same host key and certificate after
+// a restart. If that fails they keep the in-memory default: the sensors
+// still run, with keys that change when the process does. It also sets the
+// decoy epoch, stored in the same directory: the time this agent was first
+// set up, or this process's start when there is no directory; and the decoy
+// seed, from which the files' default times are derived.
+func openKeys() {
+	dir, err := config.KeysDir()
+	if err != nil {
+		log.Printf("keys: cannot use the state directory (%v); host keys and certificates last until this process exits", err)
+		sensors.SetDecoyEpoch(sensors.LoadDecoyEpoch(nil, processStart))
+		sensors.SetDecoySeed(sensors.LoadDecoySeed(nil))
+		return
+	}
+	ks := keystore.Open(dir)
+	sensors.SetKeyStore(ks)
+	sensors.SetDecoyEpoch(sensors.LoadDecoyEpoch(ks, processStart))
+	sensors.SetDecoySeed(sensors.LoadDecoySeed(ks))
+}
+
 // releaseArtifactName is the manifest key for this platform's binary. It
 // must match what the release build produces — including the .exe suffix on
 // Windows, whose absence meant the Windows manifest entry was never
@@ -324,6 +362,109 @@ func syncSensors(current, delivered []api.SensorSpec, agentID string, report sen
 		sensors.StartAll(toSensors(delivered, agentID, hostname), report)
 	}
 	return delivered
+}
+
+// comparableConfig is cfg as specsEqual compares it: a token file that
+// carries its sha256 without its data. The hash names the bytes, and the
+// bytes may or may not have come with the heartbeat, so they are not
+// compared (nor encoded on every beat). cfg is not changed.
+func comparableConfig(cfg map[string]interface{}) map[string]interface{} {
+	entries, ok := cfg["files"].([]interface{})
+	if !ok {
+		return cfg
+	}
+	files := make([]interface{}, len(entries))
+	for i, e := range entries {
+		files[i] = e
+		m, ok := e.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if _, hashed := m["sha256"]; !hashed {
+			continue
+		}
+		f := make(map[string]interface{}, len(m))
+		for k, v := range m {
+			if k != "data" {
+				f[k] = v
+			}
+		}
+		files[i] = f
+	}
+	out := make(map[string]interface{}, len(cfg))
+	for k, v := range cfg {
+		out[k] = v
+	}
+	out["files"] = files
+	return out
+}
+
+// maxDecoyHold is how many heartbeats a running sensor is kept while its
+// new configuration's decoy files are still arriving.
+const maxDecoyHold = 5
+
+// decoyHold keeps a running sensor's configuration while the delivered one
+// waits for decoy file bytes, which the console sends over several
+// heartbeats when they do not fit in one answer. Restarting as each file
+// arrives would drop every open session once per file; instead a sensor
+// takes its new configuration when its files are complete, or after
+// maxDecoyHold heartbeats with what has arrived. Only a sensor whose files
+// are awaited is held: any other change (another sensor added, removed,
+// disabled or reconfigured) applies at once, and so does disabling or
+// removing the held sensor itself: a hold never delays a stop. A delivered
+// sensor is matched with the running one by kind and port, as its key
+// files are named: a save in the console stores every sensor again under
+// new ids. A sensor not running, failed, or on another port applies at
+// once.
+type decoyHold struct{ beats map[string]int }
+
+// holdKey is what the hold matches a sensor by: its kind and port.
+func holdKey(s api.SensorSpec) string {
+	return fmt.Sprintf("%s:%v", s.Kind, s.Config["port"])
+}
+
+// set returns the sensor set to run: delivered, with each held sensor's
+// running configuration (under its delivered id) in place of its delivered
+// one. awaited is, by delivered sensor id, how many of its files are still
+// arriving; failed holds the ids of running sensors that failed.
+func (h *decoyHold) set(current, delivered []api.SensorSpec, awaited map[string]int, failed map[string]bool) []api.SensorSpec {
+	running := make(map[string]api.SensorSpec, len(current))
+	for _, s := range current {
+		if s.Enabled && !failed[s.ID] {
+			running[holdKey(s)] = s
+		}
+	}
+	next := map[string]int{}
+	out := make([]api.SensorSpec, len(delivered))
+	for i, d := range delivered {
+		out[i] = d
+		key := holdKey(d)
+		cur, isRunning := running[key]
+		n := awaited[d.ID]
+		if d.ID == "" || !d.Enabled || n == 0 || !isRunning || h.beats[key] >= maxDecoyHold ||
+			specsEqual([]api.SensorSpec{cur}, []api.SensorSpec{d}) {
+			continue
+		}
+		if h.beats[key] == 0 {
+			log.Printf("[decoys] sensor %s: %d file(s) still arriving; it keeps running as it is for up to %d heartbeats", d.ID, n, maxDecoyHold)
+		}
+		next[key] = h.beats[key] + 1
+		out[i] = cur
+		out[i].ID = d.ID
+	}
+	h.beats = next
+	return out
+}
+
+// failedSensors is the ids of the sensors that failed, from their states.
+func failedSensors(states []sensors.SensorState) map[string]bool {
+	out := map[string]bool{}
+	for _, s := range states {
+		if s.State == "failed" {
+			out[s.ID] = true
+		}
+	}
+	return out
 }
 
 // toAPIStates converts the sensors' states into their wire form.
@@ -369,11 +510,27 @@ func specsEqual(a, b []api.SensorSpec) bool {
 		// JSON-encode for a stable deep compare: config comes off the wire as
 		// map[string]interface{}, and Go's map iteration order is randomised,
 		// so encoding/json's sorted keys give a canonical form.
-		ja, errA := json.Marshal(a[i].Config)
-		jb, errB := json.Marshal(b[i].Config)
+		ja, errA := json.Marshal(comparableConfig(a[i].Config))
+		jb, errB := json.Marshal(comparableConfig(b[i].Config))
 		if errA != nil || errB != nil || !bytes.Equal(ja, jb) {
 			return false
 		}
 	}
 	return true
+}
+
+// agentProcs is how many processors the agent runs on: half the host's,
+// at least two, so the sensors' sessions and the garbage collector that
+// follows them leave the rest of the host free; never more than current,
+// the runtime's own choice (one on a one-processor host, a container's
+// CPU limit). 0 when GOMAXPROCS is set in the environment: the runtime has
+// taken it, and it is left as it is. why says which.
+func agentProcs(cpus, current int, env string) (int, string) {
+	if env != "" {
+		return 0, "GOMAXPROCS is set"
+	}
+	if half := max(2, cpus/2); half < current {
+		return half, "half the host's, at least two"
+	}
+	return current, "the runtime's own, at most half the host's"
 }

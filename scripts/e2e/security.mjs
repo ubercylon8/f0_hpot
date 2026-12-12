@@ -8,7 +8,7 @@
  * F0_MASTER_KEY), an MCP server over HTTP, a real agent built from agent/
  * with ssh and rdp sensors, and a local HTTP receiver that a webhook channel
  * (HMAC) and an Elasticsearch channel send to. No gateway: no check needs one.
- * The database, the agent's HOME (its key and spool) and every log live in
+ * The database, the agent's HOME (its key, spool and sensor keys) and every log live in
  * one temp directory. However it ends (success, failure, an uncaught error,
  * SIGINT, SIGTERM, SIGHUP, or SIGKILL of the script) every child it started
  * is killed, by PID or process group, and that directory removed: see

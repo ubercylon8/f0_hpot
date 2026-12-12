@@ -15,7 +15,7 @@ plus agent-deployed honeypots/sensors, web console, and MCP server.
 - `apps/mcp` — MCP server (stdio + streamable HTTP) for management/triage.
 - `packages/shared` — zod schemas; single source of truth for API validation and MCP tool definitions; a tokens-core test asserts its token-type enum matches the registry — see the note under invariant 3.
 - `packages/tokens-core` — token type registry. Each token type = `{configSchema, generate(), matchTrigger()}`.
-- `agent/` — Go agent (fork of achilles-agent skeleton): enroll → heartbeat → poll → execute sensors → report.
+- `agent/` — Go agent (fork of achilles-agent skeleton): enroll → heartbeat → poll → execute sensors → report. `agent/internal/sensors` holds the honeypots and the SSH sensor's emulated shell (`shell*.go`); `agent/internal/keystore` the `0600` files of `<state dir>/keys/` (host keys, RDP certificate, seeds); `agent/internal/decoyhash` the rule for naming a decoy file's bytes (SHA-256, 64 lowercase hex, as the console's `decoySha256Schema`), used inside the agent by the API client's decoy cache and the sensors' file parser.
 - `deploy/` — docker-compose + Caddy.
 
 ## Commands
@@ -26,7 +26,7 @@ pnpm build                   # turbo build all
 pnpm test                    # turbo test all
 pnpm typecheck               # tsc --noEmit everywhere
 pnpm dev                     # parallel dev servers
-pnpm e2e                     # the pipeline and security checks first (self-contained, below), then
+pnpm e2e                     # the pipeline, security and honeypots checks first (self-contained, below), then
                              # `pnpm e2e:ui`: the Playwright UI suites (7 pages + sign-in). A red UI
                              # suite cannot keep the pipeline checks from running. The UI
                              # part needs the demo stack running AND seeded:
@@ -51,6 +51,16 @@ node scripts/e2e/security.mjs   # the release's security claims, 12 checks (docs
                              # run-time F0_MASTER_KEY, MCP over HTTP, a real agent (ssh, rdp), a local
                              # alert receiver; also needs the ssh client and Chromium. Its API and
                              # sensors listen on all interfaces while it runs; the rest on 127.0.0.1
+node scripts/e2e/honeypots.mjs  # xfreerdp3, smbclient and OpenSSH against a real agent's rdp, smb and ssh
+                             # sensors, 3 checks (a client not on PATH is a SKIP); self-contained (own
+                             # API and agent, no gateway); needs `pnpm build` and `make -C agent build`.
+                             # Runs itself in a private network namespace (`unshare -rnu`) whose host
+                             # name it sets to ws01 (the clients write it into their NTLM messages);
+                             # needs util-linux unshare, iproute2 ip, hostname and unprivileged user
+                             # namespaces. Where those are missing it exits 2, and so does `pnpm e2e`,
+                             # unless F0_E2E_ALLOW_HOST_NET=1: that runs it on the host's network with
+                             # the API and sensors on all interfaces (disposable runners only), and the
+                             # runner must then be named ws01
 
 # smoke run (local, no root ports); without a credential the API refuses to start
 # (F0_OPEN_MODE=1 instead serves it unauthenticated, local demo only):
@@ -67,7 +77,7 @@ F0_API_PORT=18443 npx vite   # in apps/web: console on http://localhost:5173; it
 
 1. **Token IDs are lowercase-only** (`23456789abcdefghjkmnpqrstuvwxyz`). Hostnames/DNS are case-insensitive and get lowercased at the gateway; an uppercase ID would never match.
 2. **Token id may sit at ANY label depth** under the base domain (`sub.<id>.tokens.example.com`). The gateway forwards every label that has the shape of a token id (`tokenIdSchema`, checked in `apps/gateway/src/candidates.ts` before any forward or API lookup; anything else never reaches the API); the API drops ids that aren't live tokens (404 is benign in gateway logs).
-3. All cross-app data shapes should live in `packages/shared` zod schemas — never redefine them locally. `apps/mcp` derives its token-type enum from `tokenTypeSchema`; it still hand-declares a few inline response shapes, which are read-only and local to one tool.
+3. All cross-app data shapes should live in `packages/shared` zod schemas — never redefine them locally (the sensor configuration's `sensorConfigSchema`, `decoyFileSchema` and `deliveredDecoyFileSchema` in `packages/shared/src/agent.ts` are examples; the Go agent checks the same rules again on what it receives). `apps/mcp` derives its token-type enum from `tokenTypeSchema`; it still hand-declares a few inline response shapes, which are read-only and local to one tool.
 4. New token types = one file in `packages/tokens-core/src/` implementing `TokenTypeDefinition` + registration. Trigger rules in `matchTrigger` must mirror artifact paths served by the gateway's `artifactResponder`.
 5. The gateway parses attacker-controlled input by definition: cap sizes, never shell out, no dynamic path→filesystem mapping. In `apps/gateway/src` the Semgrep rules `gateway-no-dangerous-import`, `gateway-no-eval` and `gateway-no-process-escape` forbid importing or requiring `child_process`, `fs` (and any sub-path), `worker_threads`, `vm`, `cluster`, `sqlite`, `inspector` and `repl` (including through `createRequire(...)("fs")`), `eval`/`Function`, string timers, and `process.binding`/`dlopen`/`mainModule`/`_linkedBinding`; CI runs their fixtures through `semgrep --test` and a canary proves that a violation in the real directory fails the scan. They are a syntactic guard, not a sandbox: a computed or obfuscated module name, third-party packages the gateway depends on, and code in the workspace packages it imports (`packages/shared`, `packages/tokens-core`) are not covered and remain a reviewer's obligation. Size caps are not a lint: the gateway cuts every field of an event to `EVENT_CAPS` before forwarding (tested in `apps/gateway/src/event-caps.test.ts` and the HTTP test that checks a hostile request against the schema), and the API's `reportedEventSchema` refuses an event whose source IP, HTTP path, host, user agent, referer, accept-language or headers (value length and count), DNS query name, or SMTP from, to or subject is over its cap, or whose `detail` is not an object; every other field passes through, bounded only by the 128 KiB body limit of `POST /api/v1/incidents`. See `ARCHITECTURE.md` (Components).
 6. No secrets in code; config via env (`F0_*`). `.env.example` documents each var, and holds no credential: the three tokens are empty there, and the API, the gateway and the MCP server refuse to start with one that begins `change-me`.
@@ -77,6 +87,7 @@ F0_API_PORT=18443 npx vite   # in apps/web: console on http://localhost:5173; it
 10. Secrets in the database are sealed through `apps/api/src/sealing.ts`; a new secret column is added to `SEALED_COLUMNS` (`apps/api/src/sealed-columns.ts`). Hashed credentials (keys, session ids) stay hashed.
 11. A captured credential field is added to both lists: `CAPTURED_CREDENTIAL_FIELDS` in `packages/shared/src/security.ts` and `CapturedFields` in `agent/internal/sensors/captured.go`. Ingest moves those fields to the vault; nothing downstream may read them from an event.
 12. The agent event path (the sensor's own severity, no `matchTrigger`) is for agent principals only, and an agent reports only tokens bound to it (`agent_tokens`, filled when a sensor or deployment gives it one); anything else is `422 token_not_assigned`. A gateway or console event is always judged by the token's rules.
+13. **A sensor never runs a process, opens an outbound connection or executes what a client sends.** Every honeypot answer is built in memory; the SSH shell emulates commands and refuses forwarding, and the SMB share is read-only. Two guards cover the non-test files of `agent/internal/sensors`. The Semgrep rules: `sensors-no-exec-in-handler` refuses calls to `exec.Command`, `exec.CommandContext`, `os.StartProcess`, `syscall.Exec` and `syscall.ForkExec`; `sensors-no-outbound-connection` refuses `net.Dial*`, `net.Lookup*`, `tls.Dial*`, any `DialContext`, `http.Get`/`Head`/`Post`/`PostForm`/`DefaultClient`, a `net` or `http` dialer, resolver, client or transport however held, importing `net/smtp`, `log/syslog`, `net/rpc` or `net/textproto`, `net.ListenPacket`, `net.ListenUDP`, and a `WriteTo`, `WriteToUDP` or `WriteMsgUDP` call on anything; `sensors-no-dot-import`; and `shell-no-host-access`, which keeps `shell*.go` from importing `os`, `path/filepath`, `io/ioutil`, `syscall`, `golang.org/x/sys`, `net`, `os/user` or `runtime` and from the local time zone. `TestSensorsRunNoProcessAndDialNothing` (`noexec_test.go`) parses the package's source on every `go test`, resolving aliases, and also refuses importing `os/exec` (so an `exec.Cmd{}` literal), `plugin` and `net/http/httputil`, every `syscall` name but two file-time types (so `syscall.StartProcess`), and `ssh.Dial`, and the same mail, syslog, RPC, text-protocol and datagram names as Semgrep. Neither guard refuses `golang.org/x/sys/unix` or `/windows` outside the shell's files (`unix.Exec`, `windows.CreateProcess`), the other datagram and packet calls (`net.ListenUnixgram`, `net.ListenIP`, `net.ListenMulticastUDP`, `net.FilePacketConn`, `WriteToUDPAddrPort`, `WriteMsgUDPAddrPort`), the sub-packages of `net/rpc` (`net/rpc/jsonrpc`), reflection, code in another agent package a sensor calls, or a sensor's third-party libraries: like invariant 5's gaps, those are a reviewer's obligation. Real clients (`xfreerdp3`, `smbclient`, `ssh`) are run only from `_test.go` files and `scripts/e2e`.
 
 ## Env vars
 
@@ -144,3 +155,7 @@ F0_API_PORT=18443 npx vite   # in apps/web: console on http://localhost:5173; it
   credential vault + retention, agent token binding + re-enrollment window,
   tamper alerts, gateway caps + Semgrep gate, outbound guard, webhook HMAC,
   unprivileged containers, release SBOM + provenance (`docs/SECURITY-OVERVIEW.md`)
+- Coverage, honeypots ✅ RDP reads standard clients and captures NLA; SMB 2.1
+  guest session on a read-only share; SSH with kept host keys and an emulated
+  shell that runs nothing; decoy files on the share and in the shell; key store;
+  no-process/no-dial guard (invariant 13); `scripts/e2e/honeypots.mjs`

@@ -9,7 +9,9 @@ import (
 	"log"
 	"net/http"
 	"runtime/debug"
+	"strings"
 	"sync"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -168,4 +170,38 @@ func truncateUTF8(s string, n int) string {
 		n--
 	}
 	return s[:n]
+}
+
+// maxReportName is the most bytes of a name a client sent (a user, a
+// domain, a host, a client version) that a report or a log line carries.
+const maxReportName = 64
+
+// reportName is a name a client sent as reports and log lines carry it:
+// reportText at most maxReportName bytes.
+func reportName(s string) string {
+	return reportText(s, maxReportName)
+}
+
+// reportText is text a client sent, cleaned for a report or a log line:
+// control characters (C0, DEL, C1), Unicode format characters (category
+// Cf: bidirectional overrides, zero-width spaces, the byte order mark) and
+// each byte that is not part of a UTF-8 character shown as one '?', at
+// most n bytes, cut on a character boundary. The cleaned text is never
+// longer than s: what fits in n bytes before is not cut after.
+func reportText(s string, n int) string {
+	var b strings.Builder
+	b.Grow(min(len(s), n))
+	for i := 0; i < len(s) && b.Len() < n; {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		i += size
+		if r == utf8.RuneError && size <= 1 || r < 0x20 || (r >= 0x7f && r <= 0x9f) || unicode.Is(unicode.Cf, r) {
+			b.WriteByte('?')
+			continue
+		}
+		if b.Len()+size > n {
+			break
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }

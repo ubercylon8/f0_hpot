@@ -48,8 +48,9 @@ func freePort(t *testing.T) int {
 func TestStartAllReleasesPortsBeforeRestart(t *testing.T) {
 	var started atomic.Int32
 	name := "test_port_sensor"
-	Register(portSensor{name: name, started: &started})
-	t.Cleanup(StopAll)
+	// registerFunc, not Register: it removes the sensor when the test
+	// ends, so the test also passes under -count=N.
+	registerFunc(t, name, portSensor{name: name, started: &started}.Start)
 
 	port := freePort(t)
 	spec := []SensorSpec{{Kind: name, Enabled: true, Config: map[string]interface{}{"port": port}}}

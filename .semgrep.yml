@@ -68,6 +68,9 @@ rules:
       - pattern: process.mainModule
       - pattern: process._linkedBinding(...)
 
+  # The real-client tests start a client and dial the sensor; they are left
+  # out. The package's own test TestSensorsRunNoProcessAndDialNothing reads
+  # the same code on every `go test`.
   - id: sensors-no-exec-in-handler
     message: Sensor handlers must not shell out — parse protocols in-process.
     severity: WARNING
@@ -75,9 +78,119 @@ rules:
     paths:
       include:
         - "/agent/internal/sensors/**"
+      exclude:
+        - "*_test.go"
     pattern-either:
       - pattern: exec.Command(...)
       - pattern: exec.CommandContext(...)
+      - pattern: os.StartProcess(...)
+      - pattern: syscall.Exec(...)
+      - pattern: syscall.ForkExec(...)
+
+  - id: sensors-no-outbound-connection
+    message: A sensor opens no connection for anyone — a honeypot must not be a way out.
+    severity: WARNING
+    languages: [go]
+    paths:
+      include:
+        - "/agent/internal/sensors/**"
+      exclude:
+        - "*_test.go"
+    pattern-either:
+      - pattern: tls.Dial(...)
+      - pattern: tls.DialWithDialer(...)
+      - pattern: $D.DialContext(...)
+      - pattern: http.DefaultClient.$M(...)
+      - pattern: net.DefaultResolver
+      - pattern: http.DefaultTransport
+      # Packages that send for their caller: mail, a syslog server, an RPC
+      # or text protocol client.
+      - pattern: import "net/smtp"
+      - pattern: import "log/syslog"
+      - pattern: import "net/rpc"
+      - pattern: import "net/textproto"
+      # A datagram socket, and a datagram sent to an address of the
+      # caller's choosing: no sensor listens on UDP.
+      - pattern: net.ListenPacket(...)
+      - pattern: net.ListenUDP(...)
+      - pattern: $C.WriteTo(...)
+      - pattern: $C.WriteToUDP(...)
+      - pattern: $C.WriteMsgUDP(...)
+      # Every net.Dial* and net.Lookup*, called or taken as a value, and
+      # http's own client calls.
+      - patterns:
+          - pattern: net.$F
+          - metavariable-regex:
+              metavariable: $F
+              regex: ^(Dial|Lookup)
+      - patterns:
+          - pattern: http.$F(...)
+          - metavariable-regex:
+              metavariable: $F
+              regex: ^(Get|Head|Post|PostForm)$
+      # A dialer, resolver or client, however it is made or held: a literal,
+      # new, a variable, a field or a parameter.
+      - patterns:
+          - pattern-either:
+              - pattern: net.$T{...}
+              - pattern: http.$T{...}
+              - pattern: new(net.$T)
+              - pattern: new(http.$T)
+              - pattern: var $V net.$T
+              - pattern: var $V *net.$T
+              - pattern: var $V http.$T
+              - pattern: var $V *http.$T
+              - pattern: |
+                  type $S struct { ...; $F net.$T; ... }
+              - pattern: |
+                  type $S struct { ...; $F *net.$T; ... }
+              - pattern: |
+                  type $S struct { ...; $F http.$T; ... }
+              - pattern: |
+                  type $S struct { ...; $F *http.$T; ... }
+              - pattern: func $N(..., $A *net.$T, ...)
+              - pattern: func $N(..., $A *http.$T, ...)
+          - metavariable-regex:
+              metavariable: $T
+              regex: ^(Dialer|Resolver|Client|Transport)$
+
+  # A dot-import would let any of the names above be called unqualified.
+  - id: sensors-no-dot-import
+    message: A sensor names every package it calls — no dot-imports.
+    severity: WARNING
+    languages: [go]
+    paths:
+      include:
+        - "/agent/internal/sensors/**"
+      exclude:
+        - "*_test.go"
+    pattern: import . "$P"
+
+  # The SSH shell answers from memory: it opens no file, makes no system
+  # call, has no use for the network and reads nothing of the host it runs
+  # on (its users, CPUs, system or time zone). Semgrep matches an import of
+  # a package's sub-packages too ("net" covers "net/http").
+  - id: shell-no-host-access
+    message: The SSH shell answers from memory — it may not use the file system, system calls, the network or anything of the host it runs on.
+    severity: WARNING
+    languages: [go]
+    paths:
+      include:
+        - "/agent/internal/sensors/shell*.go"
+      exclude:
+        - "*_test.go"
+    pattern-either:
+      - pattern: import "os"
+      - pattern: import "path/filepath"
+      - pattern: import "io/ioutil"
+      - pattern: import "syscall"
+      - pattern: import "golang.org/x/sys"
+      - pattern: import "net"
+      - pattern: import "os/user"
+      - pattern: import "runtime"
+      - pattern: time.Local
+      - pattern: time.LoadLocation(...)
+      - pattern: $T.Local()
 
   # --- Credential hygiene ---
 

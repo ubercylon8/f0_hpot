@@ -1,19 +1,24 @@
+// Copyright 2026 The f0_hpot Authors
+// SPDX-License-Identifier: Apache-2.0
+
 package sensors
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"fmt"
-	"io"
 	"log"
 	"net"
+	"regexp"
 	"time"
 )
 
-// SMBSensor: protocol-aware low-interaction SMB honeypot on :445.
-// Parses the NetBIOS session header + SMB negotiate request, replies with a
-// minimal SMB2 negotiate response advertising NTLM so scanners proceed to
-// session setup, then closes. Full NTLM credential capture is future work.
+// SMBSensor: protocol-aware low-interaction SMB honeypot on :445. It
+// answers SMB1 and SMB2 negotiation, runs one NTLM exchange through
+// SESSION_SETUP and reports the credentials. Without a share it then
+// refuses the logon; with one it admits the client as a guest, for the
+// share the later commands serve (smb2.go).
 type SMBSensor struct{}
 
 func (SMBSensor) Name() string { return "smb" }
@@ -21,17 +26,143 @@ func (SMBSensor) Name() string { return "smb" }
 func (SMBSensor) Start(ctx context.Context, cfg map[string]interface{}, report Reporter) error {
 	port := intVal(cfg, "port", 445)
 	tokenID := str(cfg, "token_id", "")
-	// Resolved once and closed over, so serveTCPSensor's shared handler
+	// Resolved once and closed over, so the listener's shared handler
 	// type stays a plain func(net.Conn, string, Reporter).
-	id := Resolve(cfg, "smb")
-	log.Printf("[smb] identity: persona=%s domain=%s computer=%s", id.Persona.ID, id.NBDomain, id.NBComputer)
+	id, smb := smbSensorSetup(cfg, sensorKeys())
+	log.Printf("[smb] identity: persona=%s domain=%s computer=%s share=%q files=%d",
+		id.Persona.ID, id.NBDomain, id.NBComputer, smb.Share, smb.FS.Len())
 	handle := func(conn net.Conn, tokenID string, report Reporter) {
-		handleSMBConn(conn, tokenID, id, report)
+		handleSMBConn(conn, tokenID, id, smb, report)
 	}
-	return serveTCPSensor(ctx, "smb", port, tokenID, handle, report)
+	total := connTotal
+	if smb.Share != "" {
+		total = smbShareConnTotal
+	}
+	var lc net.ListenConfig
+	ln, err := lc.Listen(ctx, "tcp", fmt.Sprintf(":%d", port))
+	if err != nil {
+		return err
+	}
+	log.Printf("[smb] listening on :%d", port)
+	return serveListenerFor(ctx, "smb", ln, tokenID, total, handle, report)
 }
 
-func handleSMBConn(conn net.Conn, tokenID string, id Identity, report Reporter) {
+// smbConfig is what an SMB sensor serves beyond the logon.
+type smbConfig struct {
+	Share string // "" when none is configured: no session is admitted
+	FS    *DecoyFS
+	// seed is what the sensor's visible values derive from (smb_seed.go):
+	// smbSensorSetup sets it from the key store.
+	seed [smbSeedSize]byte
+}
+
+// smbShareName is the shape of a configurable share name: no "$" (an
+// administrative or IPC share), no path separator, no space.
+var smbShareName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$`)
+
+// parseSMBConfig reads cfg["share"] and the decoy files. A share name of
+// any other shape is logged and ignored, which leaves the sensor without a
+// share.
+func parseSMBConfig(cfg map[string]interface{}) smbConfig {
+	out := smbConfig{FS: ParseDecoyFiles(cfg)}
+	raw, present := cfg["share"]
+	if !present {
+		return out
+	}
+	share, _ := raw.(string)
+	if !smbShareName.MatchString(share) {
+		log.Printf("[smb] share name %q ignored: it must match %s", truncateUTF8(fmt.Sprint(raw), 80), smbShareName)
+		return out
+	}
+	out.Share = share
+	return out
+}
+
+// smbShareConnTotal is a connection's total when a share is configured; 60 s
+// (connTotal) without. A browse that is cut after 60 seconds tells the
+// intruder more than it protects.
+var smbShareConnTotal = 300 * time.Second
+
+// smbIdle is the read deadline for each message after the first when a
+// share is configured; smbIdleNoShare without one, as before there was a
+// share to browse.
+var (
+	smbIdle        = 60 * time.Second
+	smbIdleNoShare = 5 * time.Second
+)
+
+// idle is how long the sensor waits for a connection's next message.
+func (c smbConfig) idle() time.Duration {
+	if c.Share != "" {
+		return smbIdle
+	}
+	return smbIdleNoShare
+}
+
+// smbNewID returns 8 random non-zero bytes as a session (or file) id;
+// tests make it a counter.
+var smbNewID = func() uint64 {
+	var b [8]byte
+	for {
+		_, _ = rand.Read(b[:]) // it does not fail: since Go 1.24 it would crash instead
+		ok := true
+		for _, c := range b {
+			ok = ok && c != 0
+		}
+		id := binary.LittleEndian.Uint64(b[:])
+		if ok && id != ^uint64(0) {
+			return id
+		}
+	}
+}
+
+// smbMaxCredentialReports is the most credential reports one connection
+// makes. Further logons are answered as before and only counted: a client
+// that repeats SESSION_SETUP cannot flood the spool.
+const smbMaxCredentialReports = 3
+
+// smbCredentials counts a connection's credential reports.
+type smbCredentials struct {
+	reported, unreported int
+	truncatedReported    bool
+}
+
+// reportTruncated reports, once, how many credential attempts the
+// connection did not report, when there were any. Every SMB path calls it
+// as the connection ends.
+func (s *smbCredentials) reportTruncated(report Reporter, tokenID, ip string) {
+	if s.unreported == 0 || s.truncatedReported {
+		return
+	}
+	s.truncatedReported = true
+	report(Trigger{
+		Sensor:   "smb",
+		TokenID:  tokenID,
+		Severity: "medium",
+		Detail: map[string]interface{}{
+			"event":     "credentials_truncated",
+			"count":     s.unreported,
+			"source_ip": ip,
+		},
+		SeenAt: time.Now().UTC(),
+	})
+}
+
+// take is true while the connection may report one more; otherwise it
+// counts the one not reported.
+func (s *smbCredentials) take() bool {
+	if s.reported < smbMaxCredentialReports {
+		s.reported++
+		return true
+	}
+	s.unreported++
+	return false
+}
+
+// smbMaxFrame is the largest SMB message (NetBIOS frame) the sensor reads.
+const smbMaxFrame = 128 << 10
+
+func handleSMBConn(conn net.Conn, tokenID string, id Identity, cfg smbConfig, report Reporter) {
 	defer conn.Close()
 	t := newSMBTransport(conn)
 	buf, err := t.readHead()
@@ -68,25 +199,6 @@ func handleSMBConn(conn net.Conn, tokenID string, id Identity, report Reporter) 
 	}
 	detail["event"] = "negotiate"
 	log.Printf("[smb] %s negotiate from %s", detail["protocol"], detail["source_ip"])
-
-	if !isSMB2 {
-		// SMB1 path: negotiate + session loop with its own framing.
-		report(Trigger{
-			Sensor:   "smb",
-			TokenID:  tokenID,
-			Severity: "high",
-			Detail:   detail,
-			SeenAt:   time.Now().UTC(),
-		})
-		handleSMB1(t, buf, tokenID, id, report)
-		return
-	}
-
-	resp := buildSMB2NegotiateResponse(id)
-	if err := t.writeMsg(resp); err != nil {
-		return
-	}
-
 	report(Trigger{
 		Sensor:   "smb",
 		TokenID:  tokenID,
@@ -95,76 +207,12 @@ func handleSMBConn(conn net.Conn, tokenID string, id Identity, report Reporter) 
 		SeenAt:   time.Now().UTC(),
 	})
 
-	smbSessionLoop(t, tokenID, id, report)
-}
-
-// smbSessionLoop handles SESSION_SETUP exchanges after negotiation,
-// running one NTLM challenge round and capturing whatever credentials
-// the client volunteers.
-func smbSessionLoop(t *smbTransport, tokenID string, id Identity, report Reporter) {
-	// The server challenge is issued with the CHALLENGE message and needed
-	// again when the AUTHENTICATE arrives a round trip later. Without it the
-	// hashcat line carries a zeroed challenge and cannot be cracked.
-	var serverChallenge [8]byte
-	for i := 0; i < 4; i++ { // bounded: at most a few round trips
-		buf, err := t.readMsg()
-		if err != nil || len(buf) < 64 {
-			return
-		}
-		command := binary.LittleEndian.Uint16(buf[12:14])
-		sessionID := binary.LittleEndian.Uint64(buf[40:48])
-		if command != 0x01 { // SMB2 SESSION_SETUP only
-			return
-		}
-		secBlob, ok := smb2SecurityBuffer(buf)
-		if !ok {
-			return
-		}
-
-		switch {
-		case IsNegotiate(secBlob):
-			challengeMsg, chal, err := BuildChallenge(id)
-			if err != nil {
-				return
-			}
-			serverChallenge = chal
-			reply := buildSMB2StatusReply(0xC0000016, sessionID|1, challengeMsg) // MORE_PROCESSING_REQUIRED
-			if err := t.writeMsg(reply); err != nil {
-				return
-			}
-
-		case IsAuthenticate(secBlob):
-			msg := findNTLMBlob(secBlob)
-			auth, err := ParseAuthenticate(msg)
-			if err != nil {
-				log.Printf("[smb] auth parse failed from %s: %v", remoteIP(t.conn), err)
-				return
-			}
-			auth.Challenge = serverChallenge
-			line := HashcatLine(auth)
-			log.Printf("[smb] captured credentials user=%q domain=%q host=%q from %s",
-				auth.Username, auth.Domain, auth.Host, remoteIP(t.conn))
-			report(Trigger{
-				Sensor:   "smb",
-				TokenID:  tokenID,
-				Severity: "high",
-				Detail: map[string]interface{}{
-					"event":     "ntlm_credentials",
-					"source_ip": remoteIP(t.conn),
-					"username":  auth.Username,
-					"domain":    auth.Domain,
-					"host":      auth.Host,
-					"hashcat":   line,
-				},
-				SeenAt: time.Now().UTC(),
-			})
-			fail := buildSMB2StatusReply(0xC000006D, sessionID|1, nil) // LOGON_FAILURE
-			_ = t.writeMsg(fail)
-			return
-		default:
-			return
-		}
+	if !isSMB2 {
+		// SMB1 path: negotiate + session loop with its own framing.
+		handleSMB1(t, buf, tokenID, id, cfg, report)
+		return
 	}
+	serveSMB2(newSMB2Conn(t, tokenID, id, cfg, report), buf)
 }
 
 // Where an SMB2 SESSION_SETUP request (MS-SMB2 2.2.5) keeps its security
@@ -191,95 +239,3 @@ func smb2SecurityBuffer(msg []byte) (blob []byte, ok bool) {
 	}
 	return msg[off : off+n], true
 }
-
-// readNetBIOSMessage reads one NetBIOS-framed SMB message.
-func readNetBIOSMessage(conn net.Conn) ([]byte, error) {
-	nb := make([]byte, 4)
-	if _, err := io.ReadFull(conn, nb); err != nil {
-		return nil, err
-	}
-	length := int(nb[1])<<16 | int(nb[2])<<8 | int(nb[3])
-	if length <= 0 || length > 16*1024 {
-		return nil, fmt.Errorf("bad NetBIOS length %d", length)
-	}
-	buf := make([]byte, length)
-	if _, err := io.ReadFull(conn, buf); err != nil {
-		return nil, err
-	}
-	return buf, nil
-}
-
-func writeNetBIOS(conn net.Conn, msg []byte) error {
-	conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-	totalLen := len(msg)
-	hdr := []byte{0x00, byte(totalLen >> 16), byte(totalLen >> 8), byte(totalLen)}
-	_, err := conn.Write(append(hdr, msg...))
-	return err
-}
-
-// buildSMB2StatusReply constructs a bare SMB2 reply with a status and an
-// optional security blob (used for session setup flows).
-func buildSMB2StatusReply(status uint32, sessionID uint64, blob []byte) []byte {
-	const secOffset = 72
-	out := make([]byte, 64)
-	copy(out[0:4], "\xfeSMB")
-	binary.LittleEndian.PutUint16(out[4:6], 64)
-	binary.LittleEndian.PutUint32(out[8:12], status)
-	binary.LittleEndian.PutUint16(out[12:14], 0x01) // SESSION_SETUP
-
-	body := make([]byte, 8)
-	binary.LittleEndian.PutUint16(body[0:2], 9) // StructureSize
-	if blob != nil {
-		binary.LittleEndian.PutUint16(body[4:6], secOffset)
-		binary.LittleEndian.PutUint16(body[6:8], uint16(len(blob)))
-	}
-	out = append(out, body...)
-	binary.LittleEndian.PutUint64(out[40:48], sessionID)
-	out = append(out, blob...)
-	return out
-}
-
-// buildSMB2NegotiateResponse returns header(64) + fixed body(64) + SPNEGO/NTLM
-// token, per MS-SMB2 2.2.4. Enough for scanners to attempt session setup.
-func buildSMB2NegotiateResponse(id Identity) []byte {
-	hdr := make([]byte, 64)
-	copy(hdr[0:4], "\xfeSMB")
-	hdr[4] = 64   // StructureSize
-	hdr[6] = 0x01 // Flags: SERVER_TO_REDIR
-
-	body := make([]byte, 64)
-	binary.LittleEndian.PutUint16(body[0:2], 65) // StructureSize
-	// MS-SMB2 2.2.4: 0x0002 is SMB2_NEGOTIATE_SIGNING_REQUIRED (0x0001 is
-	// SMB2_NEGOTIATE_SIGNING_ENABLED). The comment here used to say
-	// "signing disabled", the opposite of what the value means.
-	binary.LittleEndian.PutUint16(body[2:4], 0x02)   // SecurityMode: signing required
-	binary.LittleEndian.PutUint16(body[4:6], 0x0202) // Dialect 2.0.2
-	// ServerGuid: previously never written, so every deployment shipped the
-	// same 16 zero bytes. No real server does.
-	copy(body[8:24], id.GUID[:])
-	binary.LittleEndian.PutUint32(body[24:28], 0x00000001) // Capabilities: DFS
-	binary.LittleEndian.PutUint32(body[28:32], 8192)       // MaxTransactionSize
-	binary.LittleEndian.PutUint32(body[32:36], 65536)      // MaxReadSize
-	binary.LittleEndian.PutUint32(body[36:40], 65536)      // MaxWriteSize
-	copy(body[40:48], filetimeNow())
-	binary.LittleEndian.PutUint16(body[48:50], 128) // SecurityBufferOffset
-
-	token := ntlmSpnegoPlaceholder()
-	binary.LittleEndian.PutUint16(body[50:52], uint16(len(token)))
-
-	out := append(hdr, body...)
-	return append(out, token...)
-}
-
-// ntlmSpnegoPlaceholder: minimal SPNEGO response advertising NTLMSSP.
-func ntlmSpnegoPlaceholder() []byte {
-	inner := []byte{
-		0xa0, 0x03, 0x02, 0x01, 0x00, // negResult: accept-completed
-		0xa1, 0x0c, 0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x02, 0x0a, // NTLM OID
-		0xa2, 0x06, 0x04, 0x04, 'N', 'T', 'L', 'M', // mech token
-	}
-	body := append([]byte{0x30, byte(len(inner))}, inner...)
-	return append([]byte{0xa1, byte(len(body))}, body...)
-}
-
-var _ = fmt.Sprintf

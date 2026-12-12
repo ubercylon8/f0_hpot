@@ -198,7 +198,8 @@ func TestSSHDropsASilentConnection(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	ln := listenLoopback(t)
-	go func() { _ = serveSSH(ctx, ln, "", "OpenSSH_9.6", func(Trigger) {}) }()
+	signers := sshTestSigners(t)
+	go func() { _ = serveSSH(ctx, ln, sshConfig{Banner: "OpenSSH_9.6", Signers: signers}, func(Trigger) {}) }()
 
 	c := dial(t, ln.Addr().String())
 	_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))

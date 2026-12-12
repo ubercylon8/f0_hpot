@@ -24,6 +24,7 @@ import {
   agents,
   agentTokens,
 } from "../db/schema.js";
+import { forgetDecoyHash } from "../decoy-files.js";
 import { newId, newTokenId } from "../ids.js";
 import type { AlertPipeline } from "../alerts/pipeline.js";
 import type { AgentMonitor } from "../alerts/agent-monitor.js";
@@ -392,6 +393,7 @@ export function registerTokenRoutes(
       db.delete(tokenFiles)
         .where(and(eq(tokenFiles.tokenId, id), eq(tokenFiles.idx, 0)))
         .run();
+      forgetDecoyHash(id);
       db.insert(tokenFiles)
         .values({
           id: newId("file"),
@@ -911,6 +913,7 @@ function hardDeleteToken(db: Db, id: string): void {
   db.delete(alertThrottle).where(eq(alertThrottle.tokenId, id)).run();
   db.delete(tokenFiles).where(eq(tokenFiles.tokenId, id)).run();
   db.delete(tokens).where(eq(tokens.id, id)).run();
+  forgetDecoyHash(id);
 }
 
 export function generateContextFor(tokenId: string, config: Record<string, unknown>) {
@@ -998,6 +1001,7 @@ function storeClonedPage(
   db.delete(tokenFiles)
     .where(and(eq(tokenFiles.tokenId, tokenId), eq(tokenFiles.idx, 0)))
     .run();
+  forgetDecoyHash(tokenId);
   db.insert(tokenFiles)
     .values({
       id: newId("file"),

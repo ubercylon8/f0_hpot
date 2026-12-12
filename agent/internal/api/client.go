@@ -13,11 +13,14 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const httpTimeout = 15 * time.Second
@@ -31,6 +34,23 @@ type Client struct {
 	// How many sensor states the last heartbeat left out (over
 	// maxHeartbeatSensors); the count is logged when it changes.
 	statesLeftOut atomic.Int64
+
+	mu sync.Mutex
+	// refusedStates is the JSON of the sensor states the console last
+	// answered 400 to. A heartbeat whose states encode the same goes
+	// without them, so a console that cannot take the report still
+	// delivers configuration; nil once a report is accepted.
+	refusedStates []byte
+	// lastRefusal is the message of the last 400 not attributed to the
+	// states, logged when it changes; "" once a heartbeat succeeds.
+	lastRefusal string
+
+	// decoys holds the bytes of the token files the sensors serve; each
+	// heartbeat lists their hashes, and the console leaves those bytes out.
+	decoys decoyCache
+	// tooLarge is whether the last answer was over maxHeartbeatAnswer;
+	// that is logged when it starts.
+	tooLarge atomic.Bool
 }
 
 func New(serverURL, agentID, agentKey string) *Client {
@@ -80,7 +100,7 @@ func Enroll(serverURL, enrollmentToken, hostname, platform, version string) (age
 		AgentKey string `json:"agent_key"`
 		Error    string `json:"message"`
 	}
-	decodeErr := json.NewDecoder(res.Body).Decode(&out)
+	decodeErr := json.NewDecoder(io.LimitReader(res.Body, maxEnrollAnswer)).Decode(&out)
 	if res.StatusCode == http.StatusConflict {
 		msg := out.Error
 		if msg == "" {
@@ -96,6 +116,10 @@ func Enroll(serverURL, enrollmentToken, hostname, platform, version string) (age
 	}
 	return out.AgentID, out.AgentKey, nil
 }
+
+// maxEnrollAnswer is the most of an enrollment answer read: an id, a key
+// and a message.
+const maxEnrollAnswer = 1 << 20
 
 // EnrollRefusedError is the console declining to enroll this host (409),
 // typically because the hostname is already enrolled and re-enrollment has
@@ -146,6 +170,14 @@ type SensorState struct {
 // heartbeat; it refuses the whole heartbeat over that.
 const maxHeartbeatSensors = 64
 
+// maxHeartbeatAnswer is the largest heartbeat answer read. The console
+// bounds its answers at MAX_HEARTBEAT_ANSWER_BYTES (6 MiB, in
+// packages/shared/src/agent.ts), going over only by one deployment that is
+// alone over it (refused when queued if its payload is) or by one decoy
+// file's bytes; the rest of the sensor configuration is within the 1 MiB
+// the console takes for it.
+const maxHeartbeatAnswer = 8 << 20
+
 // Heartbeat reports liveness (plus any deployment results from previous
 // work, and the state of the running sensors) and returns current sensor
 // configuration and pending deployments.
@@ -153,7 +185,7 @@ func (c *Client) Heartbeat(results []DeploymentResult, states []SensorState) (po
 	// Report the running version every beat. It used to be sent only at
 	// enrollment, so the console kept showing whatever version first
 	// enrolled — an upgraded fleet still looked unpatched.
-	body := map[string]interface{}{"agent_id": c.AgentID, "version": c.Version}
+	body := map[string]interface{}{"agent_id": c.AgentID, "version": c.Version, "decoy_have": c.decoys.have()}
 	if len(results) > 0 {
 		body["deployment_results"] = results
 	}
@@ -177,8 +209,16 @@ func (c *Client) Heartbeat(results []DeploymentResult, states []SensorState) (po
 	if prev := c.statesLeftOut.Swap(int64(leftOut)); leftOut > 0 && prev != int64(leftOut) {
 		log.Printf("[heartbeat] %d sensor state(s) not reported: a heartbeat carries at most %d", leftOut, maxHeartbeatSensors)
 	}
+	var sentStates []byte
 	if len(withID) > 0 {
-		body["sensors"] = withID
+		encoded, _ := json.Marshal(withID)
+		c.mu.Lock()
+		refused := bytes.Equal(encoded, c.refusedStates)
+		c.mu.Unlock()
+		if !refused {
+			sentStates = encoded
+			body["sensors"] = json.RawMessage(encoded)
+		}
 	}
 	payload, _ := json.Marshal(body)
 	req, err := http.NewRequest(http.MethodPost, c.ServerURL+"/api/v1/agent/heartbeat", bytes.NewReader(payload))
@@ -201,8 +241,58 @@ func (c *Client) Heartbeat(results []DeploymentResult, states []SensorState) (po
 		Deployments         []Deployment `json:"deployments"`
 		Message             string       `json:"message"`
 	}
-	if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
-		return 0, nil, nil, fmt.Errorf("heartbeat decode: %w", err)
+	raw, err := io.ReadAll(io.LimitReader(res.Body, maxHeartbeatAnswer+1))
+	if err != nil {
+		return 0, nil, nil, fmt.Errorf("heartbeat: %w", err)
+	}
+	if len(raw) > maxHeartbeatAnswer {
+		if !c.tooLarge.Swap(true) {
+			// Its size is known when the console declared it; otherwise
+			// only that it is over the limit, which is where reading stopped.
+			size := fmt.Sprintf("more than %d bytes", maxHeartbeatAnswer)
+			if res.ContentLength > maxHeartbeatAnswer {
+				size = fmt.Sprintf("%d bytes", res.ContentLength)
+			}
+			log.Printf("[heartbeat] the console's answer (status %d, size %s) is over the %d-byte limit; refused until it is smaller", res.StatusCode, size, maxHeartbeatAnswer)
+		}
+		return 0, nil, nil, ErrHeartbeatTooLarge
+	}
+	c.tooLarge.Store(false)
+	decodeErr := json.Unmarshal(raw, &out)
+	if res.StatusCode == http.StatusBadRequest && (sentStates == nil || !blamesTheStates(out.Message)) {
+		// Not the states' fault: sent again with the next heartbeat, and
+		// the refusal said once while it lasts.
+		msg := quoteMessage(out.Message)
+		c.mu.Lock()
+		changed := c.lastRefusal != msg
+		c.lastRefusal = msg
+		c.mu.Unlock()
+		if changed {
+			log.Printf("[heartbeat] the console refused this heartbeat (400: %s)", msg)
+		}
+		return 0, nil, nil, fmt.Errorf("heartbeat failed (400): %s", msg)
+	}
+	if sentStates != nil {
+		switch res.StatusCode {
+		case http.StatusBadRequest:
+			// The console refused the report, and with it the whole
+			// heartbeat. Sending it again would refuse every heartbeat
+			// until the states change: the agent would get no
+			// configuration and look offline.
+			c.mu.Lock()
+			c.refusedStates = sentStates
+			c.mu.Unlock()
+			msg := quoteMessage(out.Message)
+			log.Printf("[heartbeat] the console refused this sensor-state report (400: %s); it is not sent again until the states change", msg)
+			return 0, nil, nil, fmt.Errorf("%w (400): %s", ErrHeartbeatRefused, msg)
+		case http.StatusOK:
+			c.mu.Lock()
+			c.refusedStates = nil
+			c.mu.Unlock()
+		}
+	}
+	if decodeErr != nil {
+		return 0, nil, nil, fmt.Errorf("heartbeat decode: %w", decodeErr)
 	}
 	// 410 is the console saying this agent was retired — a definitive,
 	// non-transient answer the caller must not retry through.
@@ -215,7 +305,72 @@ func (c *Client) Heartbeat(results []DeploymentResult, states []SensorState) (po
 	if res.StatusCode != http.StatusOK {
 		return 0, nil, nil, fmt.Errorf("heartbeat failed (%d)", res.StatusCode)
 	}
-	return out.PollIntervalSeconds, out.Sensors, out.Deployments, nil
+	c.mu.Lock()
+	c.lastRefusal = ""
+	c.mu.Unlock()
+	return out.PollIntervalSeconds, c.decoys.resolve(out.Sensors), out.Deployments, nil
+}
+
+// DecoysAwaited is, by sensor id, how many decoy files the last
+// heartbeat's configuration left out because their bytes are not held yet:
+// the console sends them on a later heartbeat, as its answer's bound
+// allows. Sensors with none are not listed.
+func (c *Client) DecoysAwaited() map[string]int { return c.decoys.awaitedFiles() }
+
+// blamesTheStates reports whether a 400 to a heartbeat that carried sensor
+// states is taken as refusing them. The console names each issue's field
+// (`sensors.0.kind: …`, issues separated by "; "): then the states are
+// blamed only if a field is under sensors. A message in any other form (a
+// console older than field names, no message, a malformed body) blames
+// them, as before field names: the next heartbeat goes without them, so a
+// report the console refuses never keeps the configuration from arriving.
+func blamesTheStates(msg string) bool {
+	if msg == "" {
+		return true
+	}
+	for _, issue := range strings.Split(msg, "; ") {
+		path, _, ok := strings.Cut(issue, ": ")
+		if !ok || !fieldPath.MatchString(path) {
+			return true
+		}
+		if path == "sensors" || strings.HasPrefix(path, "sensors.") {
+			return true
+		}
+	}
+	return false
+}
+
+// fieldPath is a field as the console names it: dotted names and indexes.
+var fieldPath = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)*$`)
+
+// ErrHeartbeatTooLarge means the console's answer was over 8 MiB and was
+// not read past that. The client logs it when it starts, not on every
+// heartbeat.
+var ErrHeartbeatTooLarge = errors.New("heartbeat answer over 8 MiB")
+
+// ErrHeartbeatRefused means the console answered 400 to a heartbeat that
+// carried sensor states. The next heartbeat goes without those states.
+var ErrHeartbeatRefused = errors.New("heartbeat refused")
+
+// maxQuotedMessage is how much of the console's message the log quotes.
+const maxQuotedMessage = 200
+
+// quoteMessage cuts the console's message to maxQuotedMessage bytes, at a
+// character boundary, on one line.
+func quoteMessage(msg string) string {
+	if len(msg) > maxQuotedMessage {
+		cut := maxQuotedMessage
+		for cut > 0 && !utf8.RuneStart(msg[cut]) {
+			cut--
+		}
+		msg = msg[:cut]
+	}
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, msg)
 }
 
 // ErrRevoked means the console no longer knows this agent: it was retired

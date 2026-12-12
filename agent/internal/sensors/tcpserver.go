@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"strconv"
+	"sync"
 	"time"
 )
 
@@ -42,8 +44,37 @@ func serveListener(
 	handle func(conn net.Conn, tokenID string, report Reporter),
 	report Reporter,
 ) error {
+	return serveListenerFor(ctx, name, ln, tokenID, connTotal, handle, report)
+}
+
+// serveListenerFor is serveListener with total in place of connTotal: how
+// long one connection may last, however active it is. It keeps the
+// connections it has accepted and closes them all when it returns, so a
+// new sensor set does not leave an intruder in a session with the old
+// configuration.
+func serveListenerFor(
+	ctx context.Context,
+	name string,
+	ln net.Listener,
+	tokenID string,
+	total time.Duration,
+	handle func(conn net.Conn, tokenID string, report Reporter),
+	report Reporter,
+) error {
 	limited := limitListener(ln, maxSensorConns)
 	defer limited.Close()
+
+	var (
+		connsMu sync.Mutex
+		conns   = map[net.Conn]struct{}{}
+	)
+	defer func() {
+		connsMu.Lock()
+		defer connsMu.Unlock()
+		for c := range conns {
+			_ = c.Close()
+		}
+	}()
 
 	// Unblock Accept on cancellation, including one waiting for a slot.
 	go func() {
@@ -60,9 +91,17 @@ func serveListener(
 			}
 			return fmt.Errorf("accept: %w", err)
 		}
-		conn = capConn(conn, time.Now().Add(connTotal))
+		conn = capConn(conn, time.Now().Add(total))
+		connsMu.Lock()
+		conns[conn] = struct{}{}
+		connsMu.Unlock()
 		go func() {
-			defer conn.Close()
+			defer func() {
+				connsMu.Lock()
+				delete(conns, conn)
+				connsMu.Unlock()
+				conn.Close()
+			}()
 			guardConn(ctx, name, func() { handle(conn, tokenID, report) })
 		}()
 	}
@@ -90,4 +129,20 @@ func addrIP(a net.Addr) string {
 		return a.String()
 	}
 	return host
+}
+
+// addrPort is the port of a net.Addr; 0 when it has none.
+func addrPort(a net.Addr) int {
+	if a == nil {
+		return 0
+	}
+	_, port, err := net.SplitHostPort(a.String())
+	if err != nil {
+		return 0
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil {
+		return 0
+	}
+	return n
 }

@@ -22,6 +22,17 @@ becomes exactly one incident even when the console was unreachable, and
 every alert is retried until it is delivered or expires. See
 `docs/ALERTING.md` and the trigger flow in `ARCHITECTURE.md`.
 
+Honeypots that hold a real client: the `rdp` sensor reads the standard
+Connection Request and captures a CredSSP (NLA) logon, exercised end to
+end with FreeRDP (`mstsc`'s path is covered by unit tests only); an
+`smb` sensor with a `share` admits a guest to a read-only share and
+reports what is listed, read and refused; the `ssh` sensor keeps its host
+keys, refuses public keys and forwarding, and gives the session an
+emulated Ubuntu shell that reports each command and runs none. Decoy files,
+inline text or a token's own file, can be put on the share and in the
+shell. No sensor runs a process or opens an outbound connection. See
+`docs/AGENT-GUIDE.md` and the Known limits in `docs/SECURITY-OVERVIEW.md`.
+
 ### Upgrade notes
 
 Read these before upgrading; the first two concern data you cannot get
@@ -213,6 +224,90 @@ back.
     So is the answer to anything thrown that is not an error object (`null`,
     a string, a plain object naming a status). `4xx` answers are unchanged. Three `500` answers keep a code of their
     own: `route_unclassified`, `secret_unreadable` and `audit_unavailable`.
+29. **Upgrade the console before the agents.** An agent of this release
+    refuses a heartbeat answer over 8 MiB, which only an older console
+    sends. This console aims for at most 6 MiB in one answer and delivers
+    the rest of a backlog on later heartbeats; the first pending deployment
+    and the first missing decoy file always go, so one answer can be
+    larger, and it stays under the 8 MiB the agent accepts. A cloned-page
+    deployment too
+    large for any answer is refused when it is queued, and one already
+    queued is marked failed with the reason.
+30. **Some NTLM lines captured before this release do not crack as
+    stored.** The hashcat lines the `smb` and `rdp` sensors built put the
+    challenge before the responses in NetNTLMv1 lines (24-byte responses,
+    the SMB1 legacy path included), and, on the NTLMSSP path, put
+    `DOMAIN\user` in the user field whenever the client sent a domain. A NetNTLMv2 line whose client
+    sent no domain was already correct. Every old line holds all the
+    fields except a NetNTLMv1 line whose LM response was empty, which
+    cannot be corrected (this release emits no line in that case); the
+    rest can be corrected by hand: for NetNTLMv1 (hashcat
+    mode 5500) move the challenge after the NT response, giving
+    `user::domain:lm:nt:challenge`; for NetNTLMv2 (mode 5600) remove
+    `DOMAIN\` from the user field, giving
+    `user::domain:challenge:ntproofstr:blob`. Lines captured from now on
+    are in those forms.
+31. **The RDP sensor's incidents changed shape.** A sender that put the PDU
+    type where the standard puts a length, the only layout the old sensor
+    read, is no longer reported (`agent/scripts/rdp_credssp_test.py` now
+    sends the standard layout). A connection is reported as
+    `connection_request` with `cookie_user`, `requested_protocols` and
+    `selected`, in place of `cookie_hint` and `requested_security`, and an
+    NLA logon as `credssp_credentials`.
+32. **The SSH sensor reports one incident per command.** `command`
+    incidents, one per command with the text as a string of at most 512
+    bytes, replace the one `command_execution` per session, which carried
+    the command as a list and the client's environment. New events:
+    `publickey_attempt`, `sudo_password`, `forward_refused` and
+    `session_truncated`; `credential_attempt` is unchanged. A filter or a
+    SIEM rule that matches `command_execution` needs the new name. Also
+    for rule writers: a `command` event can carry a captured `password`
+    (the values masked in its text, which the console moves to the vault,
+    so the incident shows only `captured`), `targets` (where a network
+    command connects, as expanded) and `via`; and after 64 reports a
+    session sends `session_truncated` with `reason: "reports"` and the
+    intruder is disconnected (the other reasons are `work`, also a
+    disconnection, and `output`).
+33. **New SMB events.** `tree_connect`, `share_listed`, `file_read`,
+    `write_refused`, `credentials_truncated` and `refusals_truncated`. An
+    `smb` sensor without `share` behaves as before: it captures the NTLM
+    exchange and refuses the logon.
+34. **Honeypot keys are kept, so clients see one last change.** The SSH
+    host keys (now three: RSA, ECDSA and Ed25519) and the RDP certificate
+    were made again at every start; they are now kept in
+    `<state dir>/keys/`, made once at the first start after the upgrade. A
+    client that saw an older key sees a changed one once. Back up that
+    directory with the state directory; see `docs/AGENT-GUIDE.md`, "Keys
+    in the state directory".
+35. **The console checks sensor configuration.**
+    `PUT /api/v1/agents/:id/sensors` refuses with `400` a `banner` that is
+    not 1 to 200 printable ASCII characters, a `share` that is not 1 to 32
+    letters, digits, `_` or `-` beginning with a letter or digit, and
+    `files` or `share` on a sensor kind other than `smb` and `ssh`. A
+    sensor saved earlier with such a banner keeps running (the agent sends
+    the default banner and logs why), but the next save of that agent's
+    sensor set is refused with `400` until the banner is corrected, since
+    the whole set is checked. A save from the
+    console keeps the configuration keys its form does not show (a banner,
+    a share or files set through the API).
+36. **Cloud token deployments write the credentials file.** Deploying an
+    `aws_keys` or `azure_config` token to an agent wrote its readme; it now
+    writes the credentials. Deploy such a token again to put the
+    credentials on the host.
+37. **Decoy files reach only agents of this release or later; configure
+    `files` after upgrading the agent.** An agent lists the hashes of the
+    token files it holds (`decoy_have`) and the console sends only the
+    bytes it lacks. An older agent lists none: it is sent its token files
+    without their bytes, and the Agents page shows each as not sent to the
+    agent, `agent_too_old`, until the agent is upgraded. Such an agent
+    serves no decoy file at all: inline text is sent to it and ignored,
+    and the page does not mark those files.
+38. **The Go agent depends on `golang.org/x/crypto` v0.61.0** (was
+    v0.31.0, which has a server-side denial-of-service advisory fixed in
+    v0.35.0).
+39. **A refused sensor-state report is not resent.** When the console
+    answers a heartbeat's state report with `400`, the agent logs the
+    message once and sends no state report until the states change.
 
 #### Encrypting secrets at rest
 
@@ -357,9 +452,75 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
 - A channel's `health` carries `lastErrorClass` (`HTTP <status>`,
   `timeout`, `connection refused`, `TLS error`, `refused redirect`,
   `other`).
+- **An SMB share.** An `smb` sensor with `share` set admits any client
+  that completes NTLM as a guest (SMB 2.1 or 2.0.2) to a read-only share
+  holding its decoy files, and reports `tree_connect`, `share_listed`,
+  `file_read` and every attempt to write (`write_refused`). Up to 3
+  credential reports, 16 refusals and 16 tree connects per connection;
+  the rest are counted in one report.
+- **An emulated shell on the SSH sensor.** Bash's grammar and builtins, the
+  common read-only tools over a file tree held in memory, network and
+  write commands that fail as on an isolated read-only host, line editing,
+  history and Tab completion on a terminal. Each command is reported as
+  `command`, with `targets` and `target_hosts` for a network command (at
+  most 8 targets acted on), and each decoy file it reads as `file_read`;
+  passwords given to
+  `sudo`, `su`, `passwd` and `chpasswd` go to the vault as
+  `sudo_password`, and those masked in a command in its `password`.
+  Bounded per session (64 reports, then the connection is dropped;
+  256 KiB of output; a work budget; 30 s of pauses) and per sensor (a
+  quarter of the host's processors for shell lines, 128 sessions).
+- **SSH public keys, forwarding and sessions.** A public key is reported
+  (`publickey_attempt`, with its SHA-256 fingerprint) and refused;
+  port, socket, agent and X11 forwarding and subsystems are refused and
+  reported (`forward_refused`); a connection holds at most 10 sessions,
+  a sensor 128.
+- **Decoy files (`files`)** on `smb` and `ssh` sensors: up to 16 per
+  sensor, inline text (8 KiB) or a token's file (256 KiB, 4 MiB per
+  agent), with a name rule and a `modified` time. A read is reported on
+  the sensor's token with `artifact_of`. The Agents page shows a file
+  that was not sent to the agent and why.
+- **The sensor editor sets the honeypots' content.** On the Agents page an
+  `smb` sensor takes its share, an `smb` or `ssh` sensor its decoy files
+  (a name and inline text or a token's file), and an `ssh` sensor its
+  banner and the host name its shell shows.
+- **RDP NLA capture.** The `rdp` sensor answers by what the client
+  offers (CredSSP, TLS, or a negotiation failure), presents a certificate
+  of the shape a Windows host makes for itself, and captures a CredSSP
+  client's NTLM response as `credssp_credentials`.
+- **A key store** (`agent/internal/keystore`): `<state dir>/keys/` holds
+  the SSH host keys, the RDP certificate and the honeypots' seeds, `0600`.
+- Semgrep rules `sensors-no-outbound-connection`,
+  `sensors-no-dot-import` and `shell-no-host-access`, each with a fixture
+  and a canary, and `TestSensorsRunNoProcessAndDialNothing`, which parses
+  the sensors' source on every test run: no sensor starts a process,
+  dials or resolves a name.
+- Fuzz targets for DER, SMB2 sessions, the RDP Connection Request,
+  TSRequest and CredSSP, SSH forwarding requests, the shell's lines and
+  line reader, and decoy files, run in CI with the others.
+- `scripts/e2e/honeypots.mjs` runs `xfreerdp3`, `smbclient` and OpenSSH
+  against an enrolled agent and checks what the console records.
 
 ### Changed
 
+- **The honeypots look like the host they claim to be.** The SSH sensor
+  offers OpenSSH 9.6's host key types and algorithm order as far as its
+  library allows; the SMB sensor takes its server GUID, volume, file ids
+  and dates, and the SSH shell what differs between honeypots, from a
+  per-sensor seed in the key store, not from anything a client can see;
+  the RDP certificate has the shape of a Windows host's own. See the Known limits in
+  `docs/SECURITY-OVERVIEW.md` for what still differs.
+- An `smb` sensor with a share gives a connection 300 seconds in total and
+  60 seconds between requests; one without a share keeps 60 and 5.
+- The console aims for at most 6 MiB per heartbeat answer (upgrade note
+  29); the agent keeps a
+  sensor running as it is for up to 5 heartbeats while its new decoy files
+  arrive, instead of restarting it once per file.
+- The agent runs its Go code on at most half the host's processors, and on
+  at least two unless the Go runtime's own default is lower (a
+  one-processor host, a container's processor limit), unless `GOMAXPROCS`
+  is set in its environment; set it lower to give the agent less. It does
+  not bound memory.
 - **Open mode is a decision.** An API with no admin token, no internal
   secret and no key refuses to start unless `F0_OPEN_MODE=1`; the first
   key created in open mode must be an admin key.
@@ -518,6 +679,18 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
 
 ### Fixed
 
+- **The `rdp` sensor did not report standard RDP clients.** It read the
+  first byte of the X.224 Connection Request as the PDU type, where
+  `mstsc`, FreeRDP and the common scanners send a length, so their
+  connections were dropped unreported. It now parses the request as the
+  standard gives it (upgrade note 31).
+- NTLM hashcat lines from the `smb` and `rdp` sensors did not crack
+  (upgrade note 30).
+- The SMB2 negotiate response wrote its security buffer's offset and
+  length eight bytes early; the SMB1 legacy negotiate response left out
+  the domain and computer names; the NTLM challenge set neither target
+  type flag. All three now follow the specification.
+- The SPNEGO tokens of the `smb` and `rdp` sensors are valid DER.
 - An SMTP server offering only a sign-in method the API does not support
   (XOAUTH2) stopped the API, and the pending delivery stopped it again
   after each restart. It is now a failed delivery. An email session also
@@ -545,7 +718,50 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   doubled banner until they are upgraded.
 - An SSH banner holding a control character, longer than 200 bytes or
   empty made the sensor refuse every client while it reported `running`.
-  The sensor now sends the default banner and logs why.
+  The sensor now sends the default banner and logs why; so it does for a
+  banner holding a byte outside US-ASCII, which the console refuses.
+- The SSH sensor's default banner, `SSH-2.0-OpenSSH_9.6`, had no
+  distribution suffix, which no packaged server sends. It is now Ubuntu
+  24.04's, `SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5`, and the shell's
+  `ssh -V` names the same release.
+- An SSH `credential_attempt` carried the password at any length up to
+  the packet's; it is now cut to 512 bytes, with `password_len` giving
+  the length when it was longer.
+- The SSH shell connected (in emulation) to a ninth target of a network
+  command without reporting it; a command now acts on at most 8. A host
+  past the 256-byte cut of its target is reported in `target_hosts`.
+  A value was masked in a command even when the command's `password`
+  field could not carry it, so it was reported nowhere; it is now left
+  as typed and counted in `passwords_left_out`.
+- The SSH shell reported only the first decoy file a command read, and
+  none read through a redirection (`cmd < file`); each file read is now
+  reported as `file_read`, once a session, before it is shown, and a
+  read past the session's 64 reports is not shown.
+- The SSH shell's Tab completion left a space in a file name unquoted,
+  so the completed command named two files; it now quotes as bash does.
+  `ls` on a terminal quotes such names as GNU `ls` does, and written to a
+  pipe lists one name a line. `/etc/resolv.conf` exists.
+- An SMB2 client could make the share hold many file reads' worth of
+  bytes for one compound request, copied several times (128 sessions
+  held 129 MiB); a compound reply now holds at most one read's worth
+  (64 KiB), copied once (under 10 MiB for the same load), and a read
+  past it is answered `STATUS_INSUFFICIENT_RESOURCES`.
+- While a sensor's decoy files were still arriving, the agent held its
+  running configuration only until the next save: the hold matched the
+  sensor by its console id, which every save changes, so the sensor
+  restarted twice. It now matches by kind and port, and holds no sensor
+  that failed or moved to another port.
+- Listing agents read every decoy token's file length once per agent and
+  file, and a heartbeat twice per file: with 200 agents sharing 16
+  token files a listing took 6,602 queries. Each token is now looked up
+  once per listing or heartbeat without reading its content (218
+  queries).
+- A decoy file's default time of day was taken from 16 bits, so it fell
+  in the first 18 hours of the day; it now covers the whole day.
+- The console's sensor editor had no host name field for an SSH sensor;
+  an SMB1 `legacy_credentials` incident was shown without its captured
+  hash, and a `file_read` incident did not name its token (or, from the
+  SSH shell, said "on ?").
 - A deployment error longer than 500 bytes was refused by the API and
   resent by the agent until it restarted. The agent now cuts it to 500
   bytes.
@@ -567,14 +783,6 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
 - `deploy/.env.example` pointed `F0_GEOIP_DB` at `/data/…`; Compose
   mounts the database under `/geoip`.
 
-### Known issues
-
-- **The `rdp` sensor does not report connections from standard RDP
-  clients** (`mstsc`, FreeRDP, the common scanners): it reads the first
-  byte of the X.224 connection request as the PDU type, where those
-  clients send the length first. Do not rely on it to see RDP connection
-  attempts in this release; see the `rdp` row in `docs/AGENT-GUIDE.md`.
-
 ### Security
 
 - **Access control:** every route is classified and enforced by role; the
@@ -594,10 +802,12 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   an object, which would keep its credential fields, is refused with `400`.
 - **Agents:** reports bound to their own tokens, enrollment cannot replace
   an enrolled host, parsers fuzzed in CI, connections capped, updates
-  forward-only.
+  forward-only. No sensor runs a process, opens an outbound connection or executes
+  what a client sends (Semgrep rules and a test that parses the source);
+  the SSH shell answers from memory and the SMB share is read-only.
 - **Gateway:** Semgrep rules that can actually fail now guard the gateway
   (`gateway-no-dangerous-import`, `gateway-no-eval`,
-  `gateway-no-process-escape`); all seven of the project's rules are
+  `gateway-no-process-escape`); all ten of the project's rules are
   proven by a fixture and a canary each in CI. Only id-shaped candidates
   reach the API.
 - **Channels:** a stored secret is write-only and stays with its

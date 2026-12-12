@@ -187,6 +187,8 @@ export interface SensorRow extends SensorRunReport {
   kind: string;
   enabled: boolean;
   config: Record<string, unknown>;
+  /** The configured decoy files the agent is not being given, and why (absent from an older API). */
+  undelivered?: AgentInfo["sensors"][number]["undelivered"];
 }
 
 export interface AgentRow {

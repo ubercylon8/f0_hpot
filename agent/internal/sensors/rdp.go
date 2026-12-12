@@ -1,8 +1,11 @@
+// Copyright 2026 The f0_hpot Authors
+// SPDX-License-Identifier: Apache-2.0
+
 package sensors
 
 import (
+	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/binary"
 	"io"
 	"log"
@@ -10,11 +13,11 @@ import (
 	"time"
 )
 
-// RDPSensor: low-interaction RDP honeypot on :3389. Parses the X.224
-// connection request (which leaks client version/requested protocols and,
-// in some clients, the username via cookie routing tokens), replies with
-// connection confirm, then records the attempt. Full TLS/NLA credential
-// capture is future work.
+// RDPSensor: low-interaction RDP honeypot on :3389. It parses the X.224
+// Connection Request (which carries the protocols the client offers and,
+// from mstsc and most tools, the user name in the mstshash cookie),
+// answers with a Connection Confirm that selects CredSSP or TLS when it
+// can, and on CredSSP captures the NTLM exchange (rdp_credssp.go).
 type RDPSensor struct{}
 
 func (RDPSensor) Name() string { return "rdp" }
@@ -24,16 +27,14 @@ func (RDPSensor) Start(ctx context.Context, cfg map[string]interface{}, report R
 	tokenID := str(cfg, "token_id", "")
 	id := Resolve(cfg, "rdp")
 	log.Printf("[rdp] identity: persona=%s computer=%s cn=%s", id.Persona.ID, id.NBComputer, id.DNSHostname)
-	// One RSA-2048 keygen per sensor generation, not per connection. NLA is
-	// the default for mstsc and for essentially every RDP scanner, so
-	// generating here would put ~100ms of CPU on the critical path of every
-	// connection — a port sweep against unbounded per-connection goroutines
-	// saturates a vCPU and can blow the TLS handshake deadline, losing the
-	// credential capture the sensor exists for. Still per-identity, still no
-	// shared mutable package state.
-	cert := selfSignedCert(id)
-	if cert == nil {
-		log.Printf("[rdp] certificate generation failed; NLA credential capture disabled")
+	// The key and certificate are loaded once per sensor generation, never
+	// per connection: an RSA-2048 keygen costs ~100ms, and NLA is the
+	// common path. They live in the state directory, so the sensor
+	// presents the same certificate across restarts, as a real host does.
+	cert, err := newRDPCert(sensorKeys(), sensorKeyName("rdp", port, "pem"), id, time.Now)
+	if err != nil {
+		log.Printf("[rdp] no certificate (%v); NLA credential capture disabled", err)
+		cert = nil
 	}
 	handle := func(conn net.Conn, tokenID string, report Reporter) {
 		handleRDPConn(conn, tokenID, id, cert, report)
@@ -48,7 +49,160 @@ const rdpMaxPDU = 1024
 // before starting TLS; tests shorten it.
 var rdpTLSPause = 200 * time.Millisecond
 
-func handleRDPConn(conn net.Conn, tokenID string, id Identity, cert *tls.Certificate, report Reporter) {
+// rdpAfterTLS sees each connection once TLS is up, before the sensor reads
+// from it; tests record through it.
+var rdpAfterTLS = func(c net.Conn) net.Conn { return c }
+
+// Protocol bits of RDP_NEG_REQ.requestedProtocols (MS-RDPBCGR 2.2.1.1.1)
+// and RDP_NEG_RSP.selectedProtocol (MS-RDPBCGR 2.2.1.2.1), failure codes
+// of RDP_NEG_FAILURE (MS-RDPBCGR 2.2.1.2.2), and the cap on a reported
+// cookie user name.
+const (
+	rdpProtocolSSL      = 0x1
+	rdpProtocolHybrid   = 0x2
+	rdpProtocolRDSTLS   = 0x4
+	rdpProtocolHybridEx = 0x8
+	rdpProtocolRDSAAD   = 0x10
+
+	rdpFailSSLRequiredByServer = 0x00000001
+	rdpFailSSLCertNotOnServer  = 0x00000003
+
+	rdpMaxCookieUser = 64
+)
+
+// rdpProtocolNames names each requestedProtocols bit, in bit order, as
+// requested_protocols reports it.
+var rdpProtocolNames = []struct {
+	bit  uint32
+	name string
+}{
+	{rdpProtocolSSL, "tls"},
+	{rdpProtocolHybrid, "credssp"},
+	{rdpProtocolRDSTLS, "rdstls"},
+	{rdpProtocolHybridEx, "credssp_ex"},
+	{rdpProtocolRDSAAD, "rdsaad"},
+}
+
+// rdpCR is what the sensor keeps of an X.224 Connection Request.
+type rdpCR struct {
+	CookieUser   string // from mstshash; at most 64 bytes, bytes outside 0x20–0x7e shown as '?'; "" when absent
+	RoutingToken bool   // a "Cookie: msts=" line was present; its value is not kept
+	SrcRef       [2]byte
+	HasNegReq    bool
+	Protocols    uint32
+}
+
+var (
+	rdpCookiePrefix  = []byte("Cookie: ")
+	rdpMstshash      = []byte("Cookie: mstshash=")
+	rdpRoutingPrefix = []byte("Cookie: msts=")
+	rdpCRLF          = []byte("\r\n")
+)
+
+// parseRDPConnectionRequest reads a whole TPKT-framed X.224 Connection
+// Request (MS-RDPBCGR 2.2.1.1):
+//
+//	0  TPKT: 03 00, then the PDU's length, big-endian
+//	4  LI: the length of the X.224 part after this byte
+//	5  code: 0xE0 in the high nibble
+//	6  DST-REF, 8 SRC-REF, 10 class
+//	11 variable part: an optional cookie line, an optional RDP_NEG_REQ,
+//	   then an optional correlation structure, which is ignored
+//
+// It is false for anything that is not one.
+func parseRDPConnectionRequest(pdu []byte) (rdpCR, bool) {
+	var req rdpCR
+	if len(pdu) < 11 || pdu[0] != 3 {
+		return req, false
+	}
+	length := int(binary.BigEndian.Uint16(pdu[2:4]))
+	if length != len(pdu) || length < 11 || length > rdpMaxPDU {
+		return req, false
+	}
+	li := int(pdu[4])
+	if li < 6 || li+5 > len(pdu) {
+		return req, false
+	}
+	if pdu[5]&0xf0 != 0xe0 {
+		return req, false
+	}
+	copy(req.SrcRef[:], pdu[8:10])
+
+	rest := pdu[11 : 5+li]
+	if bytes.HasPrefix(rest, rdpCookiePrefix) {
+		end := bytes.Index(rest, rdpCRLF)
+		if end < 0 {
+			return req, false
+		}
+		line := rest[:end]
+		switch {
+		case bytes.HasPrefix(line, rdpMstshash):
+			req.CookieUser = rdpPrintable(line[len(rdpMstshash):], rdpMaxCookieUser)
+		case bytes.HasPrefix(line, rdpRoutingPrefix):
+			req.RoutingToken = true
+		}
+		rest = rest[end+len(rdpCRLF):]
+	}
+	if len(rest) >= 8 && rest[0] == 0x01 && rest[2] == 0x08 && rest[3] == 0x00 {
+		req.HasNegReq = true
+		req.Protocols = binary.LittleEndian.Uint32(rest[4:8])
+	}
+	return req, true
+}
+
+// rdpPrintable is at most max bytes of b with every byte outside
+// 0x20–0x7e replaced by '?'.
+func rdpPrintable(b []byte, max int) string {
+	if len(b) > max {
+		b = b[:max]
+	}
+	out := make([]byte, len(b))
+	for i, c := range b {
+		if c < 0x20 || c > 0x7e {
+			c = '?'
+		}
+		out[i] = c
+	}
+	return string(out)
+}
+
+// rdpSelect picks the protocol the Connection Confirm selects, or the
+// failure it reports when none can be: CredSSP over TLS, then TLS; both
+// need the certificate. PROTOCOL_HYBRID_EX is never selected.
+func rdpSelect(req rdpCR, haveCert bool) (selected uint32, failure uint32) {
+	switch {
+	case !haveCert && req.Protocols&(rdpProtocolSSL|rdpProtocolHybrid) != 0:
+		return 0, rdpFailSSLCertNotOnServer
+	case req.Protocols&rdpProtocolHybrid != 0:
+		return rdpProtocolHybrid, 0
+	case req.Protocols&rdpProtocolSSL != 0:
+		return rdpProtocolSSL, 0
+	default:
+		return 0, rdpFailSSLRequiredByServer
+	}
+}
+
+// rdpConnectionConfirm is the X.224 Connection Confirm answering req
+// (MS-RDPBCGR 2.2.1.2): DST-REF echoes the client's SRC-REF, the
+// server's SRC-REF is 12 34. A request with an RDP_NEG_REQ gets an
+// RDP_NEG_RSP for the selected protocol or, with none selected, an
+// RDP_NEG_FAILURE; one without gets the bare confirm.
+func rdpConnectionConfirm(req rdpCR, selected, failure uint32) []byte {
+	if !req.HasNegReq {
+		return []byte{0x03, 0x00, 0x00, 0x0b, 0x06, 0xd0, req.SrcRef[0], req.SrcRef[1], 0x12, 0x34, 0x00}
+	}
+	cc := []byte{0x03, 0x00, 0x00, 0x13, 0x0e, 0xd0, req.SrcRef[0], req.SrcRef[1], 0x12, 0x34, 0x00}
+	if selected != 0 {
+		// RDP_NEG_RSP. The flags are what Windows Server 2016 and later
+		// send; a client ignores bits it does not know.
+		cc = append(cc, 0x02, 0x1f, 0x08, 0x00)
+		return binary.LittleEndian.AppendUint32(cc, selected)
+	}
+	cc = append(cc, 0x03, 0x00, 0x08, 0x00) // RDP_NEG_FAILURE
+	return binary.LittleEndian.AppendUint32(cc, failure)
+}
+
+func handleRDPConn(conn net.Conn, tokenID string, id Identity, cert *rdpCert, report Reporter) {
 	defer conn.Close()
 	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 
@@ -65,95 +219,82 @@ func handleRDPConn(conn net.Conn, tokenID string, id Identity, cert *tls.Certifi
 	if length < 11 || length > rdpMaxPDU {
 		return
 	}
-	x224 := make([]byte, length-4)
-	if _, err := io.ReadFull(conn, x224); err != nil {
+	pdu := make([]byte, length)
+	copy(pdu, tpkt)
+	if _, err := io.ReadFull(conn, pdu[4:]); err != nil {
 		return
 	}
-	if x224[0] != 0xe0 { // Connection Request PDU type
+	req, ok := parseRDPConnectionRequest(pdu)
+	if !ok {
 		return
 	}
 
+	selected, failure := rdpSelect(req, cert != nil)
+	requested := []string{}
+	for _, p := range rdpProtocolNames {
+		if req.Protocols&p.bit != 0 {
+			requested = append(requested, p.name)
+		}
+	}
 	detail := map[string]interface{}{
-		"event":     "connection_request",
-		"source_ip": remoteIP(conn),
+		"event":               "connection_request",
+		"source_ip":           remoteIP(conn),
+		"requested_protocols": requested,
+		"selected":            "none",
 	}
-	// Requested-protocols NEG_REQ: scan for the [0x01,0x00,0x08,proto,4×rsvd]
-	// sequence anywhere in the payload (position varies when a cookie or
-	// routing token precedes it).
-	for i := 0; i+8 <= len(x224); i++ {
-		if x224[i] == 0x01 && x224[i+1] == 0x00 && x224[i+2] == 0x08 {
-			switch x224[i+3] & 0x03 {
-			case 0x01:
-				detail["requested_security"] = "tls"
-			case 0x02:
-				detail["requested_security"] = "credssp(nla)"
-			case 0x03:
-				detail["requested_security"] = "tls+credssp"
-			}
-			break
-		}
+	if req.CookieUser != "" {
+		detail["cookie_user"] = req.CookieUser
 	}
-	// Cookie/routing token often contains the *username*: "Cookie: mstshash=USER"
-	if idx := indexOf(x224, []byte("mstsha")); idx >= 0 {
-		end := idx + 64
-		if end > len(x224) {
-			end = len(x224)
-		}
-		detail["cookie_hint"] = string(x224[idx:end])
+	if req.RoutingToken {
+		detail["routing_cookie"] = true
 	}
-
-	log.Printf("[rdp] conn request from %s (%v)", detail["source_ip"], detail["requested_security"])
-
-	// X.224 Connection Confirm. When the client requested CredSSP/NLA we
-	// must answer with an RDP_NEG_RSP selecting PROTOCOL_HYBRID (2) —
-	// real mstsc aborts if the server doesn't echo a protocol selection.
-	// Clients that requested plain TLS get a bare CC (they'll start TLS
-	// without NLA and we won't capture creds there).
-	requested, _ := detail["requested_security"].(string)
-	var ccf []byte
-	switch requested {
-	case "credssp(nla)":
-		// TPKT(4) LI(1) type d0 dst(2) src(2) class(1) + RDP_NEG_RSP(8):
-		// type 02 flags 00 length 0008 selectedProtocol PROTOCOL_HYBRID
-		ccf = []byte{3, 0, 0, 0x13, 0x0e, 0xd0, 0, 0, 0, 0, 0,
-			0x02, 0x00, 0x08, 0x00, 0x02, 0, 0, 0}
-	case "tls":
-		ccf = []byte{3, 0, 0, 0x13, 0x0e, 0xd0, 0, 0, 0, 0, 0,
-			0x02, 0x00, 0x08, 0x00, 0x01, 0, 0, 0} // PROTOCOL_TLS
-	default:
-		ccf = []byte{3, 0, 0, 11, 0xd0, 0, 0, 0, 0, 0, 0}
+	// A client that offers no NLA is the rarer one, so it is high.
+	severity := "high"
+	switch selected {
+	case rdpProtocolHybrid:
+		detail["selected"] = "credssp"
+		severity = "medium"
+	case rdpProtocolSSL:
+		detail["selected"] = "tls"
+		severity = "medium"
 	}
-	conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-	_, _ = conn.Write(ccf)
-	time.Sleep(rdpTLSPause)
-
-	// NLA/CredSSP: upgrade to TLS and capture the NTLM exchange. The
-	// credential capture is the incident worth having, so only fall back to
-	// reporting the bare connection when that path is not taken.
-	if requested == "credssp(nla)" || requested == "tls+credssp" {
-		tlsConn := upgradeRDPToTLS(conn, cert)
-		if tlsConn != nil {
-			report(Trigger{
-				Sensor:   "rdp",
-				TokenID:  tokenID,
-				Severity: "medium",
-				Detail:   detail,
-				SeenAt:   time.Now().UTC(),
-			})
-			handleRDPCredSSP(tlsConn, tokenID, id, report)
-			return
-		}
-	}
-
-	// One incident per connection. This used to fire twice with identical
-	// detail — medium then high — inflating incident counts for a single
-	// probe. A client that never offers NLA is the more interesting case,
-	// so it keeps the high severity.
+	log.Printf("[rdp] connection request from %s user=%q requested=%v selected=%v",
+		detail["source_ip"], req.CookieUser, requested, detail["selected"])
 	report(Trigger{
 		Sensor:   "rdp",
 		TokenID:  tokenID,
-		Severity: "high",
+		Severity: severity,
 		Detail:   detail,
 		SeenAt:   time.Now().UTC(),
 	})
+
+	conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	if _, err := conn.Write(rdpConnectionConfirm(req, selected, failure)); err != nil {
+		return
+	}
+	if !req.HasNegReq || selected == 0 {
+		return
+	}
+
+	time.Sleep(rdpTLSPause)
+	tlsConn := upgradeRDPToTLS(conn, cert)
+	if tlsConn == nil {
+		return
+	}
+	tlsConn = rdpAfterTLS(tlsConn)
+	if selected == rdpProtocolHybrid {
+		handleRDPCredSSP(tlsConn, tokenID, id, report)
+		return
+	}
+	// TLS alone carries no credential the sensor can take: read at most
+	// the client's next PDU, so it sees a server that listened, and close.
+	defer tlsConn.Close()
+	tlsConn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	hdr := make([]byte, 4)
+	if _, err := io.ReadFull(tlsConn, hdr); err != nil || hdr[0] != 3 {
+		return
+	}
+	if n := int(binary.BigEndian.Uint16(hdr[2:4])); n > 4 && n <= rdpMaxPDU {
+		_, _ = io.CopyN(io.Discard, tlsConn, int64(n-4))
+	}
 }

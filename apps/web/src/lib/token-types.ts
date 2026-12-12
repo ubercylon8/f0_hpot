@@ -23,3 +23,23 @@ export type TokenField = "target_url" | "decoy_path" | "server_kind" | "cmd_name
 export function tokenFields(type: string): readonly TokenField[] {
   return TOKEN_TYPES.find((t) => t.id === type)?.fields ?? [];
 }
+
+/**
+ * The types whose token has a file the API stores (token_files): the ones
+ * a decoy file can serve. Mirrors tokens-core (each type's `file`
+ * artifacts, the PNG a qr_code renders, a custom_image's upload, a
+ * cloned_website's page). A type missing here is not offered; one listed
+ * whose token has no file is refused by the API on save, with a message.
+ */
+export const FILE_TOKEN_TYPES: ReadonlySet<string> = new Set([
+  "word_doc",
+  "excel_doc",
+  "pdf_doc",
+  "qr_code",
+  "windows_folder",
+  "sql_injection",
+  "aws_keys",
+  "azure_config",
+  "custom_image",
+  "cloned_website",
+]);

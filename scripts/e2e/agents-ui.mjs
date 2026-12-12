@@ -28,7 +28,9 @@ import {
   apiJson,
   assignSensor,
   builtConsoleUnderCsp,
+  count429,
   enrollAgent,
+  fetchPaced,
   launchBrowser,
   loginPage,
   makeReporter,
@@ -53,26 +55,42 @@ const { enrollmentToken: ENROLL } = await apiJson("/api/v1/agent-bootstrap");
 
 const SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
 
+// The API's 429 answers to the console, in every browser context the suite
+// signs in: a check during which the console was refused fails, whatever
+// it checks, rather than pass on a page that did not load as it should.
+const refused = [];
+const watch429 = (context) => refused.push(count429(context));
+const total429 = () => refused.reduce((sum, n) => sum + n(), 0);
+
 async function check(name, fn) {
+  const before = total429();
+  let failure = null;
   try {
     await fn();
-    report(name, true);
   } catch (err) {
-    report(name, false, err instanceof Error ? err.message : String(err));
+    failure = err instanceof Error ? err.message : String(err);
   }
+  const limited = total429() - before;
+  const note = limited > 0 ? `the API answered the console 429 (rate limit) ${limited} time(s) during this check` : "";
+  if (failure === null && limited === 0) report(name, true);
+  else report(name, false, [failure, note].filter(Boolean).join("; "));
 }
 
 async function seed() {
-  const res = await fetch(`${process.env.F0_E2E_API ?? "http://127.0.0.1:18443"}/api/v1/agent/enroll`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      enrollment_token: ENROLL,
-      hostname: HOST,
-      platform: "linux/amd64",
-      version: "1.4.2",
-    }),
-  });
+  const res = await fetchPaced(
+    `${process.env.F0_E2E_API ?? "http://127.0.0.1:18443"}/api/v1/agent/enroll`,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        enrollment_token: ENROLL,
+        hostname: HOST,
+        platform: "linux/amd64",
+        version: "1.4.2",
+      }),
+    },
+    10,
+  );
   if (!res.ok) throw new Error(`enroll failed: ${res.status}`);
   return res.json();
 }
@@ -106,10 +124,18 @@ async function seedSensorStates() {
   return { reporting, silent };
 }
 
+// The sensor editor's agents: one whose sensors carry keys the form does
+// not show, one whose share and files are set through the form.
+const KEEP_HOST = uniqueHostname("e2e-keep");
+const SHARE_HOST = uniqueHostname("e2e-share");
+const extraAgents = [];
+const extraTokens = [];
+
 const seeded = await seed();
 const states = await seedSensorStates();
 const browser = await launchBrowser();
 const page = await loginPage(browser);
+watch429(page.context());
 let csp = null;
 try {
   await page.goto(`${CONSOLE}/agents`);
@@ -255,6 +281,7 @@ try {
 
   await check("the built console under the deployment CSP: Agents and its drawer, no violation", async () => {
     const ctx = await signedInContext(browser);
+    watch429(ctx);
     csp = await builtConsoleUnderCsp(ctx);
     const p = await ctx.newPage();
     p.setDefaultTimeout(15_000);
@@ -310,15 +337,20 @@ try {
 
   await check("fleet bulk retire: select two agents and retire permanently", async () => {
     const mk = async (h) => {
-      const r = await fetch(`${process.env.F0_E2E_API ?? "http://127.0.0.1:18443"}/api/v1/agent/enroll`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          enrollment_token: ENROLL,
-          hostname: h,
-          platform: "linux/amd64",
-        }),
-      });
+      const r = await fetchPaced(
+        `${process.env.F0_E2E_API ?? "http://127.0.0.1:18443"}/api/v1/agent/enroll`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            enrollment_token: ENROLL,
+            hostname: h,
+            platform: "linux/amd64",
+          }),
+        },
+        10,
+      );
+      if (!r.ok) throw new Error(`enroll ${h}: ${r.status}`);
       return r.json();
     };
     const h1 = `e2e-bulk-a-${RUN}`;
@@ -338,6 +370,12 @@ try {
       if ((await row(page, h).count()) !== 0) throw new Error(`${h} still in table`);
     }
   });
+
+  // One run sends about 400 requests to the API's 300-a-minute bucket, the
+  // console's page loads most of them (each load of this page asks for the
+  // agents, the releases, the keys, the certificates and the status three
+  // times). Before each section, wait for the window to have room for it.
+  await waitForRateBudget();
 
   await check("drawer: memo edit saves and shows in the fleet table", async () => {
     await row(page, HOST).click();
@@ -372,6 +410,191 @@ try {
     }
     await page.keyboard.press("Escape");
   });
+
+  // The editor saves back what it does not show: a banner, an http_login
+  // sensor's content and options, a key set through the API.
+  await check("the sensor editor keeps keys it does not show", async () => {
+    const agent = await enrollAgent(KEEP_HOST);
+    extraAgents.push(agent);
+    await apiJson(`/api/v1/agents/${agent.agentId}/sensors`, {
+      method: "PUT",
+      body: JSON.stringify({
+        sensors: [
+          { kind: "ssh", enabled: true, config: { port: 12201, banner: "SSH-2.0-OpenSSH_9.6p1" } },
+          {
+            kind: "http_login",
+            enabled: true,
+            config: { port: 12202, alert_on_get: true, app_name: "Intranet", content: "<p>sign in</p>", e2e_unknown: RUN },
+          },
+        ],
+      }),
+    });
+    await page.reload();
+    await row(page, KEEP_HOST).click();
+    const drawer = page.getByRole("dialog");
+    await drawer.getByRole("button", { name: "edit sensors" }).click();
+    // Rows are in the saved order: ssh first.
+    if ((await drawer.getByRole("combobox", { name: "sensor 1 kind" }).inputValue()) !== "ssh") throw new Error("first row is not ssh");
+    // The banner shows, and a bad one blocks the save until corrected.
+    const banner = drawer.getByRole("textbox", { name: "sensor 1 banner", exact: true });
+    if ((await banner.inputValue()) !== "SSH-2.0-OpenSSH_9.6p1") throw new Error("the stored banner is not shown");
+    await banner.fill("SSH-2.0-é");
+    await drawer.getByText("banner must be 1 to 200 printable ASCII characters", { exact: true }).waitFor();
+    if (!(await drawer.getByRole("button", { name: "save & deploy" }).isDisabled())) throw new Error("save is enabled with a bad banner");
+    await banner.fill("SSH-2.0-OpenSSH_9.6p1");
+    await drawer.getByRole("textbox", { name: "sensor 1 port", exact: true }).fill("12203");
+    await drawer.getByRole("button", { name: "save & deploy" }).click();
+    await page.waitForSelector("text=Sensor config deployed");
+    await page.keyboard.press("Escape");
+    const saved = (await apiJson("/api/v1/agents")).find((a) => a.id === agent.agentId);
+    const ssh = saved?.sensors.find((x) => x.kind === "ssh")?.config;
+    const http = saved?.sensors.find((x) => x.kind === "http_login")?.config;
+    if (ssh?.port !== 12203) throw new Error(`ssh port is ${ssh?.port}`);
+    if (ssh?.banner !== "SSH-2.0-OpenSSH_9.6p1") throw new Error(`banner is ${JSON.stringify(ssh?.banner)}`);
+    for (const [key, want] of [["alert_on_get", true], ["app_name", "Intranet"], ["content", "<p>sign in</p>"], ["e2e_unknown", RUN], ["port", 12202]]) {
+      if (http?.[key] !== want) throw new Error(`http_login ${key} is ${JSON.stringify(http?.[key])}`);
+    }
+  });
+
+  await check("the sensor editor sets a share and its files", async () => {
+    const agent = await enrollAgent(SHARE_HOST);
+    extraAgents.push(agent);
+    await page.reload();
+    await row(page, SHARE_HOST).click();
+    const drawer = page.getByRole("dialog");
+    await drawer.getByRole("button", { name: "edit sensors" }).click();
+    await drawer.getByRole("button", { name: "+ add sensor" }).click();
+    // A kind without a share or files shows no file editor.
+    if ((await drawer.getByRole("button", { name: "+ add file" }).count()) !== 0) throw new Error("http_login shows the file editor");
+    await drawer.getByRole("combobox", { name: "sensor 1 kind" }).selectOption("smb");
+    await drawer.getByRole("button", { name: "+ add file" }).click();
+    await drawer.getByText("1 of 16 files").waitFor();
+    await drawer.getByRole("textbox", { name: "file 1 name" }).fill("notes.txt");
+    await drawer.getByRole("textbox", { name: "file 1 text" }).fill("Q3 numbers: é\n");
+    // Counted in UTF-8 bytes: é is two.
+    await drawer.getByText("15 of 8192 bytes (UTF-8)").waitFor();
+    // Files without a share: said, not refused.
+    await drawer.getByText("no share name: the files are not served and logons are refused").waitFor();
+    await drawer.getByRole("textbox", { name: "sensor 1 share name", exact: true }).fill("Finance");
+    await drawer.getByText("no share name").waitFor({ state: "detached" });
+    await drawer.getByRole("button", { name: "save & deploy" }).click();
+    await page.waitForSelector("text=Sensor config deployed");
+    await page.keyboard.press("Escape");
+    const saved = (await apiJson("/api/v1/agents")).find((a) => a.id === agent.agentId);
+    const smb = saved?.sensors.find((x) => x.kind === "smb")?.config;
+    if (smb?.share !== "Finance") throw new Error(`share is ${JSON.stringify(smb?.share)}`);
+    const file = smb?.files?.[0];
+    if (file?.name !== "notes.txt" || file?.text !== "Q3 numbers: é\n") throw new Error(`files are ${JSON.stringify(smb?.files)}`);
+    if (typeof file.modified !== "string") throw new Error("the file has no modified time");
+  });
+
+  await check("a seventeenth file cannot be added, and a bad name blocks the save", async () => {
+    await page.reload();
+    await row(page, SHARE_HOST).click();
+    const drawer = page.getByRole("dialog");
+    await drawer.getByRole("button", { name: "edit sensors" }).click();
+    // The saved file loads back into the editor.
+    if ((await drawer.getByRole("textbox", { name: "file 1 name" }).inputValue()) !== "notes.txt") throw new Error("the saved file did not load");
+    const add = drawer.getByRole("button", { name: "+ add file" });
+    for (let n = 2; n <= 16; n++) {
+      await add.click();
+      await drawer.getByRole("textbox", { name: `file ${n} name` }).fill(`f${n}.txt`);
+    }
+    await drawer.getByText("16 of 16 files").waitFor();
+    if (!(await add.isDisabled())) throw new Error("+ add file is enabled at 16 files");
+    const save = drawer.getByRole("button", { name: "save & deploy" });
+    if (await save.isDisabled()) throw new Error("save is disabled with 16 good files");
+    const name = drawer.getByRole("textbox", { name: "file 2 name" });
+    await name.fill("a/b");
+    await drawer.getByText('file 2, name: none of \\ / : * ? " < > |', { exact: true }).waitFor();
+    if ((await name.getAttribute("aria-invalid")) !== "true") throw new Error("the name is not marked invalid");
+    const describedBy = (await name.getAttribute("aria-describedby")) ?? "";
+    const described = await page.evaluate(
+      (ids) => ids.split(" ").map((id) => document.getElementById(id)?.textContent ?? "").join(" "),
+      describedBy,
+    );
+    if (!described.includes("none of")) throw new Error(`the name is described by "${described}"`);
+    if (!(await save.isDisabled())) throw new Error("save is enabled with a bad name");
+    // Why the save is blocked is said below it, reachable by keyboard, and leads to the field.
+    const why = drawer.getByRole("button", { name: /^sensor 1 \(smb\): file 2, name: none of/ });
+    await why.focus();
+    await page.keyboard.press("Enter");
+    if (!(await name.evaluate((el) => el === document.activeElement))) throw new Error("the blocked-save note does not lead to the field");
+    // Removing a file asks nothing: it is undone by not saving. Its button names the file.
+    await drawer.getByRole("button", { name: "remove file a/b", exact: true }).click();
+    if (await save.isDisabled()) throw new Error("save stays disabled once the bad file is removed");
+    if (await add.isDisabled()) throw new Error("+ add file stays disabled at 15 files");
+    await drawer.getByRole("button", { name: "close editor" }).click();
+    await page.keyboard.press("Escape");
+    const smb = (await apiJson("/api/v1/agents")).find((a) => a.hostname === SHARE_HOST)?.sensors[0]?.config;
+    if (smb?.files?.length !== 1) throw new Error("closing the editor saved its files");
+  });
+
+  await check("a refused save shows the API's message at the field it names, and focuses it", async () => {
+    await page.reload();
+    await row(page, SHARE_HOST).click();
+    const drawer = page.getByRole("dialog");
+    await drawer.getByRole("button", { name: "edit sensors" }).click();
+    const sensorsUrl = (url) => /^\/api\/v1\/agents\/[^/]+\/sensors$/.test(url.pathname);
+    // A message as the API words a refused field, by its path.
+    let message = "sensors.0.config.files.0.text: at most 8192 bytes of UTF-8";
+    await page.route(sensorsUrl, (route) =>
+      route.request().method() === "PUT"
+        ? route.fulfill({ status: 400, json: { statusCode: 400, error: "Bad Request", message } })
+        : route.continue(),
+    );
+    try {
+      await drawer.getByRole("button", { name: "save & deploy" }).click();
+      await drawer.getByRole("alert").filter({ hasText: "at most 8192 bytes of UTF-8" }).waitFor();
+      const focused = await page.evaluate(() => document.activeElement?.getAttribute("aria-label") ?? "");
+      if (focused !== "file 1 text") throw new Error(`focus is on "${focused}"`);
+      // Shown next to the file it names, not elsewhere.
+      const fileBlock = drawer.getByRole("textbox", { name: "file 1 text" }).locator("xpath=../..");
+      if ((await fileBlock.getByRole("alert").count()) !== 1) throw new Error("the message is not beside the file");
+      // A key the form does not show is named, and said not to be editable here.
+      message = "sensors.0.config.content: Invalid input: expected string, received number";
+      await drawer.getByRole("button", { name: "save & deploy" }).click();
+      await drawer.getByRole("alert").filter({ hasText: "The key content is not editable here" }).waitFor();
+    } finally {
+      await page.unroute(sensorsUrl);
+      await drawer.getByRole("button", { name: "close editor" }).click().catch(() => {});
+      await page.keyboard.press("Escape");
+    }
+  });
+
+  await check("a file's token is chosen from the token list, and a file not sent says why", async () => {
+    const memo = `e2e-decoy-${RUN}`;
+    const tok = await apiJson("/api/v1/tokens", { method: "POST", body: JSON.stringify({ type: "word_doc", memo }) });
+    extraTokens.push(tok.id);
+    await page.reload();
+    await row(page, SHARE_HOST).click();
+    const drawer = page.getByRole("dialog");
+    await drawer.getByRole("button", { name: "edit sensors" }).click();
+    await drawer.getByRole("button", { name: "+ add file" }).click();
+    await drawer.getByRole("textbox", { name: "file 2 name" }).fill("plan.docx");
+    await drawer.getByRole("combobox", { name: "file 2 source" }).selectOption("token");
+    await drawer.getByText("its bytes are sent to this agent's sensor", { exact: false }).waitFor();
+    // Until a token is chosen, the row says so and nothing saves.
+    await drawer.getByText("file 2: choose a token", { exact: true }).waitFor();
+    await drawer.getByRole("combobox", { name: "file 2 token" }).click();
+    await page.getByRole("option", { name: `word_doc · ${memo}` }).click();
+    await drawer.getByText("file 2: choose a token", { exact: true }).waitFor({ state: "detached" });
+    await drawer.getByRole("button", { name: "save & deploy" }).click();
+    await page.waitForSelector("text=Sensor config deployed");
+    await page.keyboard.press("Escape");
+    const smb = (await apiJson("/api/v1/agents")).find((a) => a.hostname === SHARE_HOST)?.sensors[0]?.config;
+    if (smb?.files?.[1]?.token_id !== tok.id) throw new Error(`files are ${JSON.stringify(smb?.files)}`);
+    // Revoked, the token's file is no longer sent: the editor says so beside it.
+    await apiJson(`/api/v1/tokens/${tok.id}/status`, { method: "PATCH", body: JSON.stringify({ status: "revoked" }) });
+    await page.reload();
+    await row(page, SHARE_HOST).click();
+    await drawer.getByRole("button", { name: "edit sensors" }).click();
+    await drawer.getByText("not sent to the agent: its token is no longer active").waitFor();
+    await drawer.getByRole("button", { name: "close editor" }).click();
+    await page.keyboard.press("Escape");
+  });
+
+  await waitForRateBudget();
 
   await check("releases card lists all 5 platform binaries", async () => {
     for (const f of ["linux-amd64", "linux-arm64", "darwin-amd64", "darwin-arm64", "windows-amd64.exe"]) {
@@ -483,6 +706,8 @@ try {
     }
   });
 
+  await waitForRateBudget();
+
   await check("live agent deploys a token to disk via the console (full loop)", async () => {
     // Removed on any exit of the suite, too (the home holds the agent's key).
     const home = makeTempDir("f0-agent-home-");
@@ -579,6 +804,7 @@ try {
     const subject = `CN=e2e\u202Esubj-${RUN}`;
     const at = new Date().toISOString();
     const ctx = await signedInContext(browser);
+    watch429(ctx);
     try {
       const p = await ctx.newPage();
       p.setDefaultTimeout(10_000);
@@ -673,7 +899,7 @@ try {
     if ((await row(page, HOST).count()) !== 0) throw new Error("agent still in table");
     // Its key must be dead now: a retired agent is told so definitively (410
     // Gone, so it stops its sensors), not 401 as for a wrong key.
-    const hb = await fetch(`${process.env.F0_E2E_API ?? "http://127.0.0.1:18443"}/api/v1/agent/heartbeat`, {
+    const hb = await fetchPaced(`${process.env.F0_E2E_API ?? "http://127.0.0.1:18443"}/api/v1/agent/heartbeat`, {
       method: "POST",
       headers: { "content-type": "application/json", authorization: `Bearer ${seeded.agent_key}` },
       body: JSON.stringify({ agent_id: seeded.agent_id }),
@@ -683,8 +909,11 @@ try {
 } finally {
   await browser.close();
   if (csp) csp.stop();
-  for (const a of [states.reporting, states.silent]) {
+  for (const a of [states.reporting, states.silent, ...extraAgents]) {
     await apiJson(`/api/v1/agents/${a.agentId}`, { method: "DELETE" }).catch(() => {});
+  }
+  for (const id of extraTokens) {
+    await apiJson(`/api/v1/tokens/${id}`, { method: "DELETE" }).catch(() => {});
   }
 }
 

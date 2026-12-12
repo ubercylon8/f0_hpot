@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import { sensorKindSchema, type SensorKind } from "@f0/deception-shared";
 import { DownloadCloud, Hammer, KeyRound, Plus, RefreshCw, RotateCcw, ShieldCheck, Terminal, Trash2, Upload } from "lucide-react";
 import { toast } from "sonner";
 import { api, ApiError, downloadFile, type AgentRow, type Capabilities, type CodeSignCertRow, type DeploymentRow, type EnrollmentTokenRow, type ReleaseKeyRow, type SensorRow, type TokenRow } from "../api.js";
@@ -39,7 +38,6 @@ import {
   SheetTitle,
 } from "@/components/ui/sheet";
 import { Separator } from "@/components/ui/separator";
-import { Switch } from "@/components/ui/switch";
 import {
   Table,
   TableBody,
@@ -50,6 +48,8 @@ import {
 } from "@/components/ui/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
+import { SensorEditor } from "./agents/sensor-editor.js";
+import { sensorSummary } from "./agents/sensor-form.js";
 
 /** Checkbox selection state shared by the four removable lists on this page. */
 function useSelection() {
@@ -1160,249 +1160,6 @@ function CodeSigningCard() {
   );
 }
 
-// token_id is deliberately absent here: every sensor needs one, and the API
-// provisions it when a row arrives without one. It lives behind the per-row
-// "token:" disclosure for the case where several sensors should share a token.
-// The kinds are the shared list (what the API accepts and the agent runs);
-// a kind added there and not here fails the build.
-type SensorField = "port" | "path" | "label";
-const SENSOR_FIELDS: Record<SensorKind, readonly SensorField[]> = {
-  ssh: ["port"],
-  http_login: ["port"],
-  smb: ["port"],
-  rdp: ["port"],
-  planted_credential: ["path", "label"],
-  file_watch: ["path", "label"],
-};
-
-// Server personas the agent ships (agent/internal/sensors/persona.go is the
-// authority). An id the agent does not know falls back to its default and is
-// logged, so a stale entry here costs a missing menu option, never a dead
-// sensor. Deliberately not shared via packages/shared: a list that degrades
-// when it drifts beats one that lies.
-const SENSOR_PERSONAS = [
-  "windows-server-2019",
-  "windows-server-2022",
-  "windows-11",
-  "samba-ubuntu-2204",
-] as const;
-
-/** Sensor kinds whose advertised server identity is configurable. */
-const IDENTITY_KINDS = new Set(["smb", "rdp"]);
-
-function fieldsFor(kind: string): readonly SensorField[] {
-  const known = sensorKindSchema.safeParse(kind);
-  return known.success ? SENSOR_FIELDS[known.data] : ["port"];
-}
-
-/** Render a sensor's config for the read-only list. */
-function sensorSummary(config: Record<string, unknown>): string {
-  const bits: string[] = [];
-  if (config["port"] !== undefined && config["port"] !== null) bits.push(`port ${String(config["port"])}`);
-  if (config["path"]) bits.push(String(config["path"]));
-  if (config["label"]) bits.push(`“${String(config["label"])}”`);
-  return bits.join(" · ");
-}
-
-interface SensorRowState {
-  kind: string;
-  enabled: boolean;
-  port: string;
-  path: string;
-  label: string;
-  token_id: string;
-  persona: string;
-  domain: string;
-  hostname: string;
-  /** UI-only: whether this row's token override is expanded. */
-  advanced: boolean;
-}
-
-const selectClass =
-  "h-8 rounded-md border border-border bg-raised px-2 text-sm text-foreground focus-visible:outline-2 focus-visible:outline-accent";
-
-function SensorEditor({
-  agentId,
-  initial,
-  onDone,
-}: {
-  agentId: string;
-  initial: { kind: string; enabled: boolean; config: Record<string, unknown> }[];
-  onDone: () => void;
-}) {
-  const [rows, setRows] = useState<SensorRowState[]>(
-    initial.map((s) => ({
-      kind: s.kind,
-      enabled: s.enabled,
-      port: String(s.config["port"] ?? ""),
-      path: String(s.config["path"] ?? ""),
-      label: String(s.config["label"] ?? ""),
-      token_id: String(s.config["token_id"] ?? ""),
-      persona: String(s.config["persona"] ?? ""),
-      domain: String(s.config["domain"] ?? ""),
-      hostname: String(s.config["hostname"] ?? ""),
-      advanced: false,
-    })),
-  );
-  const [busy, setBusy] = useState(false);
-
-  function update(i: number, patch: Partial<SensorRowState>) {
-    setRows(rows.map((r, j) => (j === i ? { ...r, ...patch } : r)));
-  }
-
-  async function save() {
-    setBusy(true);
-    try {
-      await api.setAgentSensors(
-        agentId,
-        rows.map((r) => ({
-          kind: r.kind,
-          enabled: r.enabled,
-          config: {
-            port: r.port ? Number(r.port) : undefined,
-            path: r.path || undefined,
-            label: r.label || undefined,
-            token_id: r.token_id || undefined,
-            persona: r.persona || undefined,
-            domain: r.domain || undefined,
-            hostname: r.hostname || undefined,
-          },
-        })),
-      );
-      toast.success("Sensor config deployed — agent picks it up on next heartbeat");
-      onDone();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
-    <div className="space-y-2 rounded-md border border-border bg-background p-3">
-      {rows.map((r, i) => (
-        <div key={i} className="space-y-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <select value={r.kind} onChange={(e) => update(i, { kind: e.target.value })} className={`${selectClass} w-40`}>
-              {sensorKindSchema.options.map((k) => (
-                <option key={k}>{k}</option>
-              ))}
-            </select>
-            {fieldsFor(r.kind).includes("port") && (
-              <Input placeholder="port" value={r.port} onChange={(e) => update(i, { port: e.target.value })} className="h-8 w-20" />
-            )}
-            {fieldsFor(r.kind).includes("path") && (
-              <Input placeholder="/absolute/path" value={r.path} onChange={(e) => update(i, { path: e.target.value })} className="h-8 min-w-36 flex-1" />
-            )}
-            {fieldsFor(r.kind).includes("label") && (
-              <Input placeholder="label" value={r.label} onChange={(e) => update(i, { label: e.target.value })} className="h-8 w-28" />
-            )}
-            <div className="flex items-center gap-1.5">
-              <Switch checked={r.enabled} onCheckedChange={(v) => update(i, { enabled: v })} />
-            </div>
-            <Button
-              variant="ghost"
-              size="sm"
-              className="font-mono text-xs text-faint"
-              aria-expanded={r.advanced}
-              onClick={() => update(i, { advanced: !r.advanced })}
-            >
-              {r.advanced ? "▾" : "▸"} token: {r.token_id || "auto"}
-            </Button>
-            <Button variant="ghost" size="sm" className="text-danger hover:text-danger" onClick={() => setRows(rows.filter((_, j) => j !== i))}>
-              remove
-            </Button>
-          </div>
-          {r.advanced && (
-            <div className="flex flex-wrap items-center gap-2 pl-2 text-xs text-faint">
-              <span>reports to</span>
-              <Input
-                placeholder="auto"
-                value={r.token_id}
-                onChange={(e) => update(i, { token_id: e.target.value })}
-                className="h-7 w-40 font-mono text-xs"
-              />
-              <span>
-                {r.token_id
-                  ? "existing token — several sensors may share one"
-                  : "a honeypot token is created for this sensor on save"}
-              </span>
-            </div>
-          )}
-          {r.advanced && IDENTITY_KINDS.has(r.kind) && (
-            <div className="flex flex-wrap items-center gap-2 pl-2 text-xs text-faint">
-              <span>advertises as</span>
-              <select
-                value={r.persona}
-                onChange={(e) => update(i, { persona: e.target.value })}
-                className={`${selectClass} h-7 w-48 text-xs`}
-              >
-                <option value="">windows-server-2019 (default)</option>
-                {SENSOR_PERSONAS.map((p) => (
-                  <option key={p} value={p}>{p}</option>
-                ))}
-              </select>
-              <Input
-                placeholder="WORKGROUP"
-                value={r.domain}
-                onChange={(e) => update(i, { domain: e.target.value })}
-                className="h-7 w-32 font-mono text-xs"
-              />
-              <Input
-                placeholder="(agent hostname)"
-                value={r.hostname}
-                onChange={(e) => update(i, { hostname: e.target.value })}
-                className="h-7 w-40 font-mono text-xs"
-              />
-              <span>set the domain to blend into a real AD estate</span>
-            </div>
-          )}
-        </div>
-      ))}
-      <div className="flex gap-2 pt-1">
-        <Button
-          variant="outline"
-          size="sm"
-          onClick={() =>
-            setRows([
-              ...rows,
-              {
-                kind: "http_login",
-                enabled: true,
-                port: "",
-                path: "",
-                label: "",
-                token_id: "",
-                persona: "",
-                domain: "",
-                hostname: "",
-                advanced: false,
-              },
-            ])
-          }
-        >
-          + add sensor
-        </Button>
-        {rows.length === 0 ? (
-          // Saving an empty set replaces the agent's whole sensor config,
-          // silently disabling every honeypot on that host. Make it a
-          // deliberate act rather than a stray click.
-          <ConfirmButton
-            label="remove all sensors"
-            confirmLabel="confirm — disables every sensor on this agent"
-            busy={busy}
-            onConfirm={() => void save()}
-          />
-        ) : (
-          <Button size="sm" disabled={busy} onClick={() => void save()}>
-            {busy ? "deploying…" : "save & deploy"}
-          </Button>
-        )}
-      </div>
-    </div>
-  );
-}
-
 function DeployTokenSection({ agentId }: { agentId: string }) {
   const [tokens, setTokens] = useState<TokenRow[]>([]);
   const [deployments, setDeployments] = useState<DeploymentRow[]>([]);
@@ -1613,7 +1370,9 @@ function AgentDrawer({
                       <Badge variant={s.enabled ? "accent" : "default"} className="font-mono">
                         {s.kind}
                       </Badge>
-                      <span className="truncate text-xs text-faint">{sensorSummary(s.config)}</span>
+                      <span className="truncate text-xs text-faint">
+                        <InertText value={sensorSummary(s.config)} />
+                      </span>
                       <span className="ml-auto shrink-0 font-mono text-xs text-faint">
                         → {String(s.config["token_id"] ?? "no token")}
                       </span>

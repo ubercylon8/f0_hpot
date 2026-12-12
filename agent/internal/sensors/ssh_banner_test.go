@@ -14,6 +14,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // firstSSHLine starts the ssh sensor with cfg (plus a free port) and answers
@@ -51,7 +52,7 @@ func TestSSHBannerHasOneProtocolPrefix(t *testing.T) {
 		cfg  map[string]interface{}
 		want string
 	}{
-		{"default", map[string]interface{}{}, "SSH-2.0-OpenSSH_9.6\r\n"},
+		{"default", map[string]interface{}{}, "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5\r\n"},
 		{"configured as the documented full line", map[string]interface{}{"banner": "SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.10"}, "SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.10\r\n"},
 		{"configured as the software version only", map[string]interface{}{"banner": "OpenSSH_7.4"}, "SSH-2.0-OpenSSH_7.4\r\n"},
 	}
@@ -68,7 +69,7 @@ func TestSSHBannerHasOneProtocolPrefix(t *testing.T) {
 // control byte, too long, nothing in it) used to leave a sensor that
 // reported "running" and answered no client. The default goes out instead.
 func TestSSHBannerFallsBackToTheDefault(t *testing.T) {
-	const fallback = "SSH-2.0-OpenSSH_9.6\r\n"
+	const fallback = "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5\r\n"
 	cases := []struct{ name, banner string }{
 		{"a newline", "SSH-2.0-OpenSSH_9.6\nSSH-2.0-second"},
 		{"a carriage return", "OpenSSH_9.6\r"},
@@ -76,6 +77,8 @@ func TestSSHBannerFallsBackToTheDefault(t *testing.T) {
 		{"a tab", "OpenSSH\t9.6"},
 		{"DEL", "OpenSSH_9.6\x7f"},
 		{"201 bytes", "SSH-2.0-" + strings.Repeat("a", 193)},
+		{"a byte of 0x80 or more (UTF-8)", "SSH-2.0-OpenSSH_9.6 Ubuntu-é"},
+		{"a byte that is not UTF-8", "SSH-2.0-OpenSSH_9.6\xff"},
 		{"only spaces", "    "},
 		{"the prefix and nothing else", "SSH-2.0-"},
 		{"the prefix and spaces", "SSH-2.0-  "},
@@ -142,5 +145,34 @@ func TestSSHBannerChoiceSaysWhyOnce(t *testing.T) {
 	// The line is a log line: the refused bytes are quoted, never written raw.
 	if strings.ContainsRune(lines[0], 0x01) {
 		t.Fatalf("the control byte reached the log: %q", lines[0])
+	}
+}
+
+// The shell's ssh -V names the package the default banner names.
+func TestSSHDefaultBannerMatchesTheShellsClient(t *testing.T) {
+	if !strings.HasPrefix(shellSSHVersion, sshServerVersion(defaultSSHBanner)+", ") {
+		t.Errorf("banner %q, ssh -V %q", defaultSSHBanner, shellSSHVersion)
+	}
+}
+
+// A login's password is reported whole up to 512 bytes, as the shell
+// reports one; a longer one is cut there, its length in password_len (a
+// report over 64 KiB would be dropped whole by the spool).
+func TestSSHPasswordIsCappedInItsReport(t *testing.T) {
+	addr := &net.TCPAddr{IP: net.ParseIP("192.0.2.9"), Port: 40000}
+	for _, c := range []struct {
+		password string
+		want     int
+	}{{"hunter2", 0}, {strings.Repeat("p", 512), 0}, {strings.Repeat("p", 70000), 70000}, {strings.Repeat("p", 511) + "é", 513}} {
+		var got []Trigger
+		recordSSHPassword("root", c.password, addr, "SSH-2.0-OpenSSH_9.6", "tok", func(tr Trigger) { got = append(got, tr) })
+		pw, _ := got[0].Detail["password"].(string)
+		n, has := got[0].Detail["password_len"]
+		switch {
+		case c.want == 0 && (pw != c.password || has):
+			t.Errorf("%d bytes: reported %d bytes, password_len %v", len(c.password), len(pw), n)
+		case c.want != 0 && (len(pw) > shellMaxPassword || !strings.HasPrefix(c.password, pw) || !utf8.ValidString(pw) || n != c.want):
+			t.Errorf("%d bytes: reported %d bytes, password_len %v", len(c.password), len(pw), n)
+		}
 	}
 }

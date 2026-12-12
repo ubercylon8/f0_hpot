@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/f0rt1ka/f0-deception-agent/internal/keystore"
 )
 
 // Every shipped persona must be internally consistent. The defect this
@@ -128,25 +130,13 @@ func TestUnknownPersonaFallsBackToDefault(t *testing.T) {
 	}
 }
 
-// The GUID must be stable for a given agent and sensor, differ between
-// sensors, and never be all-zero — it shipped as 16 zero bytes.
-func TestServerGUIDIsStableUniqueAndNonZero(t *testing.T) {
-	cfg := map[string]interface{}{"agent_id": "agt_1234567890abcdef"}
-	a := Resolve(cfg, "smb")
-	b := Resolve(cfg, "smb")
-	c := Resolve(cfg, "rdp")
-	if a.GUID == ([16]byte{}) {
-		t.Fatal("GUID is all zero")
-	}
-	if a.GUID != b.GUID {
-		t.Error("GUID is not stable across resolutions")
-	}
-	if a.GUID == c.GUID {
-		t.Error("smb and rdp produced the same GUID")
-	}
-	d := Resolve(map[string]interface{}{"agent_id": "agt_différent"}, "smb")
-	if a.GUID == d.GUID {
-		t.Error("different agents produced the same GUID")
+// Nothing a client sees hangs on the agent id, which the console, logs
+// and API show: the SMB GUID comes from the sensor's seed (smbSensorSetup).
+func TestResolveTakesNothingFromTheAgentID(t *testing.T) {
+	a := Resolve(map[string]interface{}{"agent_id": "agt_1234567890abcdef"}, "smb")
+	b := Resolve(map[string]interface{}{"agent_id": "agt_other"}, "smb")
+	if a != b || a.GUID != ([16]byte{}) {
+		t.Errorf("%+v and %+v", a, b)
 	}
 }
 
@@ -158,12 +148,12 @@ func smb1TestRequest() []byte { return make([]byte, 40) }
 // Both negotiate responses shipped a 16-byte all-zero ServerGuid. No real
 // server sends one, so it was a hard fingerprint on every deployment.
 func TestNegotiateResponsesCarryANonZeroServerGUID(t *testing.T) {
-	id := Resolve(map[string]interface{}{"agent_id": "agt_test", "agent_hostname": "h"}, "smb")
+	id, _ := smbSensorSetup(map[string]interface{}{"agent_id": "agt_test", "agent_hostname": "h"}, keystore.Memory())
 	if id.GUID == ([16]byte{}) {
-		t.Fatal("resolved identity has a zero GUID")
+		t.Fatal("the SMB sensor's identity has a zero GUID")
 	}
 
-	smb2 := buildSMB2NegotiateResponse(id)
+	smb2 := smb2Response(smb2Request{}, smb2Result{Body: smb2NegotiateBody(id, 0x0210)}, 0)
 	// MS-SMB2 2.2.4: ServerGuid occupies body bytes 8..24, and the body
 	// begins after the 64-byte header.
 	if got := smb2[64+8 : 64+24]; bytes.Equal(got, make([]byte, 16)) {
@@ -187,7 +177,7 @@ func TestNegotiateResponsesCarryANonZeroServerGUID(t *testing.T) {
 // that fingerprint.
 func TestNegotiateResponseSystemTimeIsPlausible(t *testing.T) {
 	id := Resolve(map[string]interface{}{"agent_id": "agt_test", "agent_hostname": "h"}, "smb")
-	smb2 := buildSMB2NegotiateResponse(id)
+	smb2 := smb2Response(smb2Request{}, smb2Result{Body: smb2NegotiateBody(id, 0x0210)}, 0)
 	// MS-SMB2 2.2.4: SystemTime occupies body bytes 40..48, and the body
 	// begins after the 64-byte header.
 	ticks := binary.LittleEndian.Uint64(smb2[64+40 : 64+48])
@@ -219,9 +209,9 @@ func TestRDPCertificateCommonNameMatchesTheIdentity(t *testing.T) {
 	id := Resolve(map[string]interface{}{
 		"agent_hostname": "fs-win-02", "domain": "CONTOSO", "persona": "windows-server-2019",
 	}, "rdp")
-	cert := selfSignedCert(id)
-	if cert == nil || len(cert.Certificate) == 0 {
-		t.Fatal("selfSignedCert returned nothing")
+	cert, err := rdpCertificate(keystore.Memory(), "rdp-3389.pem", id, time.Now())
+	if err != nil || len(cert.Certificate) == 0 {
+		t.Fatalf("rdpCertificate returned nothing: %v", err)
 	}
 	parsed, err := x509.ParseCertificate(cert.Certificate[0])
 	if err != nil {
@@ -232,5 +222,44 @@ func TestRDPCertificateCommonNameMatchesTheIdentity(t *testing.T) {
 	}
 	if strings.Contains(strings.ToUpper(parsed.Subject.CommonName), "FORT") {
 		t.Error("certificate still carries the old constant")
+	}
+}
+
+// Configuration names are bounded before any of them reaches a 16-bit AV
+// pair length or a DER length: NetBIOS names to 15 characters, DNS names to
+// 253 and each DNS label to 63.
+func TestResolveCapsTheNamesItDerives(t *testing.T) {
+	long := strings.Repeat("a", 300)
+	for _, cfg := range []map[string]interface{}{
+		{"agent_hostname": long + ".example.test", "domain": strings.Repeat("b", 300)},
+		{"hostname": strings.Repeat("ü", 400), "domain": strings.Repeat("c.", 200) + strings.Repeat("d", 100)},
+		{"agent_hostname": strings.Repeat("h", 70), "domain": strings.Repeat("e", 1<<20)},
+	} {
+		id := Resolve(cfg, "smb")
+		for _, nb := range []string{id.NBDomain, id.NBComputer} {
+			if n := len([]rune(nb)); n == 0 || n > 15 {
+				t.Errorf("NetBIOS name of %d characters", n)
+			}
+		}
+		for _, dns := range []string{id.DNSDomain, id.DNSHostname} {
+			if len(dns) > 253 {
+				t.Errorf("DNS name of %d bytes", len(dns))
+			}
+			for _, label := range strings.Split(dns, ".") {
+				if len(label) > 63 {
+					t.Errorf("DNS label of %d bytes in %q", len(label), dns)
+				}
+			}
+		}
+		if id.DNSHostname == "" {
+			t.Error("empty DNS host name")
+		}
+		msg, _, err := BuildChallenge(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(findNTLMBlob(spnegoChallenge(msg)), msg) {
+			t.Error("the challenge did not fit a SPNEGO token")
+		}
 	}
 }
