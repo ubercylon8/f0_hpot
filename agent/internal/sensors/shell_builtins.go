@@ -302,8 +302,10 @@ func (e *shellEnv) exit(args []string, x *shellIO) int {
 		if err != nil {
 			fmt.Fprintf(x.err, "%sexit: %s: numeric argument required\n", e.errPrefix(), args[0])
 			status = 2
-		} else {
-			status = int(uint8(n))
+		} else if m := n & 0xff; m >= 0 && m <= 255 {
+			// n mod 256, as bash does; the bounds are stated for the
+			// reader and for static analysis.
+			status = int(m)
 		}
 	}
 	e.exitReq, e.exitStatus = true, status
