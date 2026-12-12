@@ -88,6 +88,13 @@ rules:
       - pattern: os.StartProcess(...)
       - pattern: syscall.Exec(...)
       - pattern: syscall.ForkExec(...)
+      - pattern: syscall.StartProcess(...)
+      - pattern: syscall.CreateProcess(...)
+      - pattern: syscall.CreateProcessAsUser(...)
+      - pattern: unix.Exec(...)
+      - pattern: windows.CreateProcess(...)
+      - pattern: windows.CreateProcessAsUser(...)
+      - pattern: windows.ShellExecute(...)
 
   - id: sensors-no-outbound-connection
     message: A sensor opens no connection for anyone — a honeypot must not be a way out.
@@ -166,6 +173,8 @@ rules:
     paths:
       include:
         - "/agent/internal/sensors/**"
+        - "/agent/internal/hostwrite/**"
+        - "/agent/internal/deploy/**"
       exclude:
         - "*_test.go"
     pattern: import . "$P"

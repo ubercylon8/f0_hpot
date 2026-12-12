@@ -16,6 +16,9 @@ import (
 	"os/exec"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
+	"golang.org/x/sys/windows"
 )
 
 // ruleid: sensors-no-outbound-connection
@@ -53,6 +56,18 @@ func handle(ctx context.Context, name string) {
 	_ = syscall.Exec(name, []string{name}, nil)
 	// ruleid: sensors-no-exec-in-handler
 	_, _ = syscall.ForkExec(name, []string{name}, nil)
+	// ruleid: sensors-no-exec-in-handler
+	_, _, _ = syscall.StartProcess(name, []string{name}, nil)
+	// ruleid: sensors-no-exec-in-handler
+	_ = syscall.CreateProcess(nil, nil, nil, nil, false, 0, nil, nil, nil, nil)
+	// ruleid: sensors-no-exec-in-handler
+	_ = unix.Exec(name, []string{name}, nil)
+	// ruleid: sensors-no-exec-in-handler
+	_ = windows.CreateProcess(nil, nil, nil, nil, false, 0, nil, nil, nil, nil)
+	// ruleid: sensors-no-exec-in-handler
+	_ = windows.CreateProcessAsUser(0, nil, nil, nil, nil, false, 0, nil, nil, nil, nil)
+	// ruleid: sensors-no-exec-in-handler
+	_ = windows.ShellExecute(0, nil, nil, nil, nil, 0)
 
 	// ok: sensors-no-exec-in-handler
 	_, _ = exec.LookPath(name)

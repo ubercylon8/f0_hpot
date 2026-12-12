@@ -135,6 +135,21 @@ canary sensors-no-outbound-connection agent/internal/deploy/__semgrep_canary.go 
   'package deploy\n\nimport "net/http"\n\nfunc canary() { _, _ = http.DefaultClient.Get("https://example.test/") }\n'
 canary sensors-no-dot-import agent/internal/sensors/__semgrep_canary.go agent/internal/sensors \
   'package sensors\n\nimport . "net"\n\nvar canary = ParseIP\n'
+# A dot-import would hide every call from the rules above, and the system
+# calls that start a process are refused by name, in the host writer and the
+# deployments as in the sensors.
+canary sensors-no-dot-import agent/internal/hostwrite/__semgrep_canary.go agent/internal/hostwrite \
+  'package hostwrite\n\nimport . "os/exec"\n\nfunc canary() error { return Command("id").Run() }\n'
+canary sensors-no-dot-import agent/internal/deploy/__semgrep_canary.go agent/internal/deploy \
+  'package deploy\n\nimport . "os/exec"\n\nfunc canary() error { return Command("id").Run() }\n'
+canary sensors-no-exec-in-handler agent/internal/hostwrite/__semgrep_canary.go agent/internal/hostwrite \
+  'package hostwrite\n\nimport "golang.org/x/sys/windows"\n\nfunc canary(n *uint16, si *windows.StartupInfo, pi *windows.ProcessInformation) error {\n\treturn windows.CreateProcess(nil, n, nil, nil, false, 0, nil, nil, si, pi)\n}\n'
+canary sensors-no-exec-in-handler agent/internal/deploy/__semgrep_canary.go agent/internal/deploy \
+  'package deploy\n\nimport "syscall"\n\nfunc canary() { _, _, _ = syscall.StartProcess("/bin/true", nil, nil) }\n'
+canary sensors-no-exec-in-handler agent/internal/hostwrite/__semgrep_canary.go agent/internal/hostwrite \
+  'package hostwrite\n\nimport "syscall"\n\nfunc canary() { _, _ = syscall.ForkExec("/bin/true", nil, nil) }\n'
+canary sensors-no-exec-in-handler agent/internal/deploy/__semgrep_canary.go agent/internal/deploy \
+  'package deploy\n\nimport "golang.org/x/sys/unix"\n\nfunc canary() error { return unix.Exec("/bin/true", nil, nil) }\n'
 canary shell-no-host-access agent/internal/sensors/shell_semgrep_canary.go agent/internal/sensors \
   'package sensors\n\nimport "golang.org/x/sys/unix"\n\nvar canary = unix.Getpid\n'
 canary shell-no-host-access agent/internal/sensors/shell_semgrep_canary.go agent/internal/sensors \
