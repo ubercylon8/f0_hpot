@@ -196,6 +196,8 @@ const httpServer = startHttpServer({
   trustedProxies,
   onEvent,
   respond: artifactResponder({ gatewayOrigin, apiBaseUrl, apiInternalSecret, trustedProxies }),
+  // Nothing of the request or the error is logged: a cloud request carries its secret.
+  onHandlerError: () => logAtMostPerMinute("http-handler", "http: a cloud request could not be handled (answered 400, no event)"),
 }).listen(httpPort, () => console.log(`gateway HTTP listening on :${httpPort}`));
 
 const dnsSocket = startDnsServer({

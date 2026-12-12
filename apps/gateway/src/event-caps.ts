@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import type http from "node:http";
-import { EVENT_CAPS } from "@f0/deception-shared";
+import { CLOUD_SECRET_HEADER, EVENT_CAPS } from "@f0/deception-shared";
 
 /**
  * Node's `maxHeaderSize` for the HTTP listener: the most bytes of request
@@ -24,14 +24,16 @@ export function cap(value: string | undefined, max: number): string | undefined 
  * Request headers as the API's schema wants them: the first 32, one string
  * each (array values joined with ", "), each cut to 1 024 characters. The
  * gateway must do this itself: the API refuses an over-cap event outright
- * and the forward queue treats that refusal as final.
+ * and the forward queue treats that refusal as final. The cloud secret's
+ * header (`x-api-key`) is never one of them, on any path: on the AWS cloud
+ * path it travels only as `detail.cloud_secret` (cloud-body.ts).
  */
 export function capHeaders(headers: http.IncomingHttpHeaders): Record<string, string> {
   const out: Record<string, string> = {};
   let count = 0;
   for (const [name, value] of Object.entries(headers)) {
     if (count >= EVENT_CAPS.headers) break;
-    if (value === undefined) continue;
+    if (value === undefined || name === CLOUD_SECRET_HEADER) continue;
     const joined = Array.isArray(value) ? value.join(", ") : value;
     out[name] = joined.slice(0, EVENT_CAPS.headerValue);
     count += 1;

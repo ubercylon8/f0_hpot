@@ -3,7 +3,8 @@ import type net from "node:net";
 import type { TriggerEvent } from "@f0/deception-shared";
 import { resolveClient } from "./client-ip.js";
 import { cap, capHeaders, MAX_HEADER_BYTES } from "./event-caps.js";
-import { EVENT_CAPS } from "@f0/deception-shared";
+import { CLOUD_SECRET_HEADER, EVENT_CAPS } from "@f0/deception-shared";
+import { cloudDetail, cloudPath, readCloudBody, type CloudPath } from "./cloud-body.js";
 
 export interface HttpServerOptions {
   port: number;
@@ -17,10 +18,49 @@ export interface HttpServerOptions {
    * Return false if the request should be answered with a generic 404.
    */
   respond(req: http.IncomingMessage, res: http.ServerResponse): Promise<boolean>;
+  /**
+   * Called when a cloud request's handling threw (it was answered 400 and
+   * made no event). Given nothing of the request or the error, so that no
+   * part of either, a presented secret included, can reach a log line.
+   */
+  onHandlerError?(): void;
 }
 
-/** How long the 431 for an over-long head may take to write before the connection is destroyed. */
+/** How long a refusal (431, or a cloud body's 400, 408, 413 or 503) may take to write before the connection is destroyed. */
 const REFUSAL_WRITE_TIMEOUT_MS = 1_000;
+
+const REFUSAL_TEXT: Record<400 | 408 | 413 | 503, string> = {
+  400: "bad request",
+  408: "request timeout",
+  413: "payload too large",
+  503: "service unavailable",
+};
+
+/**
+ * Answers `status` and closes the connection once the answer is written
+ * (or after REFUSAL_WRITE_TIMEOUT_MS if the peer does not take it), so an
+ * unread or partly read body is never read on or kept.
+ */
+function refuse(req: http.IncomingMessage, res: http.ServerResponse, status: keyof typeof REFUSAL_TEXT): void {
+  const socket = req.socket;
+  const stop = setTimeout(() => socket.destroy(), REFUSAL_WRITE_TIMEOUT_MS);
+  stop.unref?.();
+  const text = REFUSAL_TEXT[status];
+  res.writeHead(status, {
+    "content-type": "text/plain",
+    "content-length": String(Buffer.byteLength(text)),
+    connection: "close",
+  });
+  res.end(text, () => {
+    clearTimeout(stop);
+    socket.destroy();
+  });
+}
+
+/** A header's one value: repeated values joined, as Node does for unknown names. */
+function headerText(v: string | string[] | undefined): string | undefined {
+  return Array.isArray(v) ? v.join(", ") : v;
+}
 
 /**
  * Catch-all HTTP listener for token trigger URLs. Every request under a
@@ -65,8 +105,21 @@ export function startHttpServer(opts: HttpServerOptions): http.Server {
         headers: capHeaders(req.headers),
       },
     };
-    opts.onEvent(event);
 
+    // The two cloud paths are the only ones whose body is read; their
+    // event waits for it. Everything else is as before: no body, the event
+    // first, then the artifact.
+    const cloud = cloudPath(req.url ?? "/");
+    if (cloud) {
+      await serveCloud(req, res, cloud, event);
+      return;
+    }
+
+    opts.onEvent(event);
+    await serveArtifact(req, res);
+  });
+
+  async function serveArtifact(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     let served = false;
     try {
       served = await opts.respond(req, res);
@@ -77,7 +130,42 @@ export function startHttpServer(opts: HttpServerOptions): http.Server {
       res.writeHead(404, { "content-type": "text/plain" });
       res.end("not found");
     }
-  });
+  }
+
+  /**
+   * A cloud path: read the body (bounded, cloud-body.ts), then forward the
+   * event with the secret taken out of the path and headers and put in
+   * `detail.cloud_secret` alone. A refused body (413, 408, 503) is still an
+   * event, sent once the answer is written. A throw anywhere here answers
+   * 400 and makes no event.
+   */
+  async function serveCloud(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    cloud: CloudPath,
+    event: TriggerEvent,
+  ): Promise<void> {
+    try {
+      const body = await readCloudBody(req);
+      const presented = cloud.provider === "aws" ? headerText(req.headers[CLOUD_SECRET_HEADER]) : cloud.pathSecret;
+      const cloudEvent: TriggerEvent = {
+        ...event,
+        http: { ...event.http!, path: cloud.path },
+        detail: cloudDetail(cloud.provider, body, presented),
+      };
+      if (body.refusal !== undefined) {
+        if (!res.writableEnded) refuse(req, res, body.refusal);
+        opts.onEvent(cloudEvent);
+        return;
+      }
+      opts.onEvent(cloudEvent);
+      await serveArtifact(req, res);
+    } catch {
+      opts.onHandlerError?.();
+      if (!res.headersSent) refuse(req, res, 400);
+      else req.socket.destroy();
+    }
+  }
 
   // No header-count limit here: Node refuses a request over `maxHeadersCount`
   // as a header overflow (the 431 below), so the trigger would never become
