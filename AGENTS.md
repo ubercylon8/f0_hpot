@@ -180,6 +180,7 @@ F0_API_PORT=18443 npx vite   # in apps/web: console on http://localhost:5173; it
   no-process/no-dial guard (invariant 13); `scripts/e2e/honeypots.mjs`
 - Coverage, breadcrumbs ✅ create-only host writes with a manifest and a
   shared host path rule (invariant 14); a `critical` severity; breadcrumbs
-  (four kinds, planted and retired from the agent drawer, password sealed,
+  (four kinds, planted and retired from the agent drawer, password sealed
+  when a master key is set and in clear otherwise,
   `list_breadcrumbs`) attributed by proof at ingest (invariants 15, 16);
   `scripts/e2e/breadcrumbs.mjs`, `breadcrumbs-ui.mjs`

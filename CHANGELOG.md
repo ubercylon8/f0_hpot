@@ -242,7 +242,8 @@ back.
     larger, and it stays under the 8 MiB the agent accepts. A cloned-page
     deployment too
     large for any answer is refused when it is queued, and one already
-    queued is marked failed with the reason.
+    queued is marked failed with the reason. What an agent not yet
+    upgraded is refused meanwhile, and for how long, is in note 40.
 30. **Some NTLM lines captured before this release do not crack as
     stored.** The hashcat lines the `smb` and `rdp` sensors built put the
     challenge before the responses in NetNTLMv1 lines (24-byte responses,
@@ -352,31 +353,22 @@ back.
     deployments and planted files are accepted with nothing else to do;
     deploy again what failed.
 
-    **Upgrade order.** An API of an earlier release accepts a heartbeat of
-    this release and drops the fields it does not know (note 46). An agent
-    of this release refuses a heartbeat answer over 8 MiB, which only an
-    earlier console sends (note 29), and applies nothing from it until it
-    is smaller. So, by how your agents are upgraded:
-    - **Self-update** (`F0_UPDATE_MANIFEST_URL`; the manifest is served by
-      a server of your own, not by the console, `docs/INSTALL.md`). Agents
-      first avoids any refusal: publish this release's manifest, wait
-      until every agent shows this version on the Agents page, then
-      upgrade the API; an agent to which the earlier console would send an
-      answer over 8 MiB (a large backlog of deployments or decoy files)
-      applies nothing until the API is upgraded. The API first works too:
-      publish the manifest at once, and each agent, which checks for an
-      update once per heartbeat cycle (`F0_AGENT_POLL_INTERVAL`, 60
-      seconds by default), is refused as above until its first heartbeat
-      after the update, about one interval; its deployments still queued
-      when the API was upgraded fail at the heartbeat before it updates.
-    - **Reinstalling** with the console's install line, whose binary comes
-      from the console's release directory (`F0_AGENT_RELEASE_DIR`,
-      `GET /api/v1/agent-releases/:file`). Upgrade the API, put this
-      release's binaries there, and reinstall each agent (a host still
-      enrolled needs a re-enrollment window, `docs/AGENT-GUIDE.md`,
-      "Enrolling a host that is already enrolled"). Until an agent is
-      reinstalled it is refused as above: queue nothing for it, and expect
-      its queued deployments to fail at its next heartbeat.
+    **Upgrade order.** Upgrade the console first, then the agents. Until
+    an agent runs this release it is refused new deployments and adding,
+    changing or enabling a `planted_credential` sensor (`409
+    agent_too_old`); deployments queued for it before the console was
+    upgraded fail at its next heartbeat and are never sent: deploy them
+    again once the agent is upgraded. This lasts, for an agent that
+    updates itself (`F0_UPDATE_MANIFEST_URL`), about one poll interval
+    (`F0_AGENT_POLL_INTERVAL`, 60 seconds by default) after this release
+    is in its manifest, since it checks once per heartbeat cycle; for an
+    agent reinstalled with the console's install line (its binary from
+    `F0_AGENT_RELEASE_DIR`, a host still enrolled needing a re-enrollment
+    window), until it is reinstalled. Upgrading the agents first also
+    works and avoids these refusals (an earlier console drops the
+    heartbeat fields it does not know, note 46), except that an agent of
+    this release applies nothing from an earlier console's heartbeat
+    answer over 8 MiB until the console is upgraded (note 29).
 41. **Files an agent wrote before this release keep working while their
     bytes are what the console asks for.** An existing planted file with
     exactly the sensor's content is used and watched as `present`, and a

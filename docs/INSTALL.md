@@ -362,6 +362,9 @@ go build -ldflags "-X github.com/f0rt1ka/f0-deception-agent/internal/update.Upda
 Running agents fetch, verify, swap and restart themselves once per poll
 interval (default 60s — not hourly).
 
+Upgrade the console first, then the agents: see the CHANGELOG's upgrade
+notes 29 and 40 for what an agent not yet upgraded is refused meanwhile.
+
 An agent installs a release only when its version is higher than its own.
 `make release` takes the version from `git describe`, so build releases
 from a tag such as `v1.4.0`: a build from a commit between tags
