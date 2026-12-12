@@ -135,7 +135,7 @@ func TestShellCommands(t *testing.T) {
 		{"alice", "ls -la", has("drwxr-x--- 2 alice alice 4096 ", " .\n", "drwxr-xr-x 3 root  root  4096 ", " ..\n", " .bashrc\n"), 0},
 		{"alice", "ls /", exact("bin\nboot\ndev\netc\nhome\nlib\nlib64\nmedia\nmnt\nopt\nproc\nroot\nrun\nsbin\nsrv\nsys\ntmp\nusr\nvar\n"), 0},
 		{"alice", "ls -l /", has("lrwxrwxrwx  1 root root    7 ", " bin -> usr/bin\n", " etc\n"), 0},
-		{"alice", "ls /etc", exact("hostname\nhosts\nissue\nlsb-release\nos-release\npasswd\nshadow\n"), 0},
+		{"alice", "ls /etc", exact("hostname\nhosts\nissue\nlsb-release\nos-release\npasswd\nresolv.conf\nshadow\n"), 0},
 		{"alice", "ls /home", exact("alice\n"), 0},
 		{"root", "ls /home", exact(""), 0},
 		{"root", "ls", exact("notes.txt\nreport.docx\n"), 0},
@@ -143,7 +143,7 @@ func TestShellCommands(t *testing.T) {
 		{"alice", "ls /root", exact("ls: cannot open directory '/root': Permission denied\n"), 2},
 		{"alice", "ls /nope", exact("ls: cannot access '/nope': No such file or directory\n"), 2},
 		{"alice", "ls /etc/hostname notes.txt", exact("/etc/hostname\nnotes.txt\n"), 0},
-		{"alice", "ls /etc /home", exact("/etc:\nhostname\nhosts\nissue\nlsb-release\nos-release\npasswd\nshadow\n\n/home:\nalice\n"), 0},
+		{"alice", "ls /etc /home", exact("/etc:\nhostname\nhosts\nissue\nlsb-release\nos-release\npasswd\nresolv.conf\nshadow\n\n/home:\nalice\n"), 0},
 		{"alice", "ls *", exact("notes.txt\nreport.docx\n"), 0},
 		{"alice", "ls '*'", exact("ls: cannot access '*': No such file or directory\n"), 2},
 		{"alice", "cat *.txt", exact("secret notes\n"), 0},
@@ -214,30 +214,44 @@ func TestShellCommands(t *testing.T) {
 	}
 }
 
-// The events of an exec: one command each, in order, numbered, with the
-// file cat read.
+// The events of an exec: one command each, in order, numbered; after a
+// command that read configured files, one file_read for each, the first
+// time the session reads it (as the SMB sensor reports a file once a
+// connection), naming the command and, for a token's file, the token.
 func TestShellReportsEachCommand(t *testing.T) {
 	env := testShellEnv(t, "alice")
-	_, status, events := execShell(env, "whoami; cat notes.txt report.docx; ls\ncat report.docx")
-	if status != 0 || len(events) != 4 {
+	_, status, events := execShell(env, "whoami; cat notes.txt report.docx; ls\ncat report.docx; head -n 1 notes.txt")
+	if status != 0 || len(events) != 7 {
 		t.Fatalf("status %d, events %+v", status, events)
 	}
-	want := []string{"whoami", "cat notes.txt report.docx", "ls", "cat report.docx"}
+	want := []string{"whoami", "cat notes.txt report.docx", "", "", "ls", "cat report.docx", "head -n 1 notes.txt"}
+	seq := 0
 	for i, e := range events {
 		d := e.Detail
-		if e.Event != "command" || d["command"] != want[i] || d["seq"] != i+1 || d["user"] != "alice" ||
+		if want[i] == "" {
+			continue
+		}
+		seq++
+		if e.Event != "command" || d["command"] != want[i] || d["seq"] != seq || d["user"] != "alice" ||
 			d["session"] != "0a1b2c3d" || d["pty"] != false || d["source_ip"] != "192.0.2.7" {
 			t.Errorf("event %d: %s %+v", i, e.Event, d)
 		}
+		if _, ok := d["file"]; ok {
+			t.Errorf("a command event names a file: %+v", d)
+		}
 	}
-	if events[1].Detail["file"] != "notes.txt" || events[1].Detail["artifact_of"] != nil {
-		t.Errorf("cat notes.txt: %+v", events[1].Detail)
-	}
-	if events[3].Detail["file"] != "report.docx" || events[3].Detail["artifact_of"] != "abc23456" {
-		t.Errorf("cat report.docx: %+v", events[3].Detail)
-	}
-	if _, ok := events[0].Detail["file"]; ok {
-		t.Errorf("whoami names a file: %+v", events[0].Detail)
+	for i, w := range []struct {
+		file, artifact string
+		size           int
+	}{{"notes.txt", "", 13}, {"report.docx", "abc23456", 3}} {
+		d := events[2+i].Detail
+		if events[2+i].Event != "file_read" || d["file"] != w.file || d["size"] != w.size || d["seq"] != 2 ||
+			d["user"] != "alice" || d["session"] != "0a1b2c3d" || d["source_ip"] != "192.0.2.7" {
+			t.Errorf("read %d: %s %+v", i, events[2+i].Event, d)
+		}
+		if a, ok := d["artifact_of"]; w.artifact == "" && ok || w.artifact != "" && a != w.artifact {
+			t.Errorf("read %d: artifact_of %v", i, a)
+		}
 	}
 	// A session id is made when none is given: 8 hex characters.
 	env = testShellEnv(t, "alice")
@@ -596,8 +610,8 @@ func TestSSHExecWithoutAPTYAnswersAndReportsEveryCommand(t *testing.T) { // Revi
 			t.Errorf("trigger %d: %+v", i, tr)
 		}
 	}
-	if cmds[2].Detail["file"] != "notes.txt" {
-		t.Errorf("cat notes.txt: %+v", cmds[2].Detail)
+	if reads := commandEvents(triggers, "file_read"); len(reads) != 1 || reads[0].Detail["file"] != "notes.txt" || reads[0].Detail["seq"] != 3 || reads[0].Severity != "high" {
+		t.Errorf("cat notes.txt: %+v", reads)
 	}
 	if n := len(commandEvents(triggers, "command_execution")); n != 0 {
 		t.Errorf("%d command_execution triggers", n)

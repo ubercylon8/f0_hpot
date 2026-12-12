@@ -68,12 +68,15 @@ func shellURL(raw string) (host string, port int, full string) {
 }
 
 // netTarget records that a network command connected to t (a URL, a
-// host and port, a destination), as the shell expanded it: the command's
-// event carries it in targets, whatever its text shows.
-func (e *shellEnv) netTarget(t string) {
+// host and port, a destination), as the shell expanded it, naming host
+// and port: the command's event carries it in targets and the host in
+// target_hosts, whatever its text shows. It answers false past the
+// command's shellMaxTargets targets: then the command does not act on t.
+func (e *shellEnv) netTarget(t, host, port string) bool {
 	if e.sess != nil {
-		e.sess.target(t)
+		return e.sess.target(t, host, port)
 	}
+	return true
 }
 
 func (e *shellEnv) wget(args []string, x *shellIO) int {
@@ -123,8 +126,10 @@ func (e *shellEnv) wget(args []string, x *shellIO) int {
 		return 1
 	}
 	for _, u := range urls {
-		e.netTarget(u)
 		host, port, full := shellURL(u)
+		if !e.netTarget(u, host, strconv.Itoa(port)) {
+			continue
+		}
 		if !quiet {
 			fmt.Fprintf(x.err, "--%s--  %s\n", e.now().Format("2006-01-02 15:04:05"), full)
 		}
@@ -188,8 +193,10 @@ func (e *shellEnv) curl(args []string, x *shellIO) int {
 	say := !silent || showErr
 	status := 0
 	for _, u := range urls {
-		e.netTarget(u)
 		host, port, _ := shellURL(u)
+		if !e.netTarget(u, host, strconv.Itoa(port)) {
+			continue
+		}
 		if shellIsIP(host) {
 			e.wait(shellNetDelay / 20)
 			if say {
@@ -228,7 +235,9 @@ func (e *shellEnv) nc(args []string, x *shellIO) int {
 		return 1
 	}
 	host, port := operands[0], operands[1]
-	e.netTarget(host + " " + port)
+	if !e.netTarget(host+" "+port, strings.ToLower(host), port) {
+		return 1
+	}
 	_, verbose := flags['v']
 	if shellIsIP(host) {
 		e.wait(shellNetDelay / 20)
@@ -258,20 +267,30 @@ func (e *shellEnv) sshTo(host string, port int) string {
 	return fmt.Sprintf("ssh: Could not resolve hostname %s: Temporary failure in name resolution\n", host)
 }
 
+// shellSSHVersion is what the persona's ssh -V says: Ubuntu 24.04's
+// OpenSSH package, the version the default banner names.
+const shellSSHVersion = "OpenSSH_9.6p1 Ubuntu-3ubuntu13.5, OpenSSL 3.0.13 30 Jan 2024"
+
 func (e *shellEnv) ssh(args []string, x *shellIO) int {
 	flags, operands := shellOptions(args, "BbcDEeFIiJLlmOoPpQRSWw")
+	if _, version := flags['V']; version {
+		fmt.Fprintln(x.err, shellSSHVersion)
+		return 0
+	}
 	if len(operands) == 0 {
 		fmt.Fprint(x.err, "usage: ssh [-46AaCfGgKkMNnqsTtVvXxYy] [-B bind_interface] [-b bind_address]\n           [-c cipher_spec] [-D [bind_address:]port] [-E log_file]\n           [-e escape_char] [-F configfile] [-I pkcs11] [-i identity_file]\n           [-J destination] [-L address] [-l login_name] [-m mac_spec]\n           [-O ctl_cmd] [-o option] [-P tag] [-p port] [-R address]\n           [-S ctl_path] [-W host:port] [-w local_tun[:remote_tun]]\n           destination [command [argument ...]]\n       ssh [-Q query_option]\n")
 		return 255
 	}
 	host := operands[0]
-	e.netTarget(host)
 	if i := strings.LastIndexByte(host, '@'); i >= 0 {
 		host = host[i+1:]
 	}
 	port := 22
 	if p, err := strconv.Atoi(flags['p']); err == nil {
 		port = p
+	}
+	if !e.netTarget(operands[0], strings.ToLower(host), strconv.Itoa(port)) {
+		return 255
 	}
 	fmt.Fprint(x.err, e.sshTo(strings.ToLower(host), port))
 	return 255
@@ -288,13 +307,15 @@ func (e *shellEnv) scp(args []string, x *shellIO) int {
 		if !remote || strings.Contains(at, "/") {
 			continue
 		}
-		e.netTarget(op)
 		if i := strings.LastIndexByte(at, '@'); i >= 0 {
 			at = at[i+1:]
 		}
 		port := 22
 		if p, err := strconv.Atoi(flags['P']); err == nil {
 			port = p
+		}
+		if !e.netTarget(op, strings.ToLower(at), strconv.Itoa(port)) {
+			return 255
 		}
 		fmt.Fprint(x.err, e.sshTo(strings.ToLower(at), port)+"scp: Connection closed\n")
 		return 255

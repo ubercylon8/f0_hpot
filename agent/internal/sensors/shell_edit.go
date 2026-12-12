@@ -277,23 +277,27 @@ func (ed *lineEditor) escape(seq string) {
 // completeWord is Tab: the word before the cursor completed when one
 // candidate matches it (a directory gains "/", anything else a space),
 // the bell on none or several, and the candidates listed when a second
-// Tab finds several.
+// Tab finds several. The word is read as bash reads it, a character
+// after a backslash part of it, and a name is inserted quoted as bash
+// quotes it (shellCompletionQuote): a word typed some other way gets the
+// bell.
 func (ed *lineEditor) completeWord(again bool) {
 	if ed.l.complete == nil {
 		ed.out("\a")
 		return
 	}
 	start := ed.cur
-	for start > 0 && strings.IndexByte(" \t;|&<>()", ed.line[start-1]) < 0 {
+	for start > 0 && (strings.IndexByte(" \t;|&<>()", ed.line[start-1]) < 0 || shellEscaped(ed.line[:start-1])) {
 		start--
 	}
 	before := strings.TrimRight(string(ed.line[:start]), " \t")
 	command := before == "" || strings.IndexByte(";|&(", before[len(before)-1]) >= 0
-	word := string(ed.line[start:ed.cur])
+	typed := string(ed.line[start:ed.cur])
+	word := shellUnbackslash(typed)
 	cands := ed.l.complete(word, command)
 	switch {
-	case len(cands) == 1 && strings.HasPrefix(cands[0], word):
-		add := cands[0][len(word):]
+	case len(cands) == 1 && strings.HasPrefix(cands[0], word) && shellCompletionQuote(word) == typed:
+		add := shellCompletionQuote(cands[0])[len(typed):]
 		if !strings.HasSuffix(cands[0], "/") {
 			add += " "
 		}
@@ -308,6 +312,47 @@ func (ed *lineEditor) completeWord(again bool) {
 	default:
 		ed.out("\a")
 	}
+}
+
+// shellEscaped reports whether the character after b is escaped: b ends
+// in an odd run of backslashes.
+func shellEscaped(b []byte) bool {
+	n := 0
+	for n < len(b) && b[len(b)-1-n] == '\\' {
+		n++
+	}
+	return n%2 == 1
+}
+
+// shellUnbackslash is word with each backslash dropped and the character
+// after it kept.
+func shellUnbackslash(word string) string {
+	if !strings.Contains(word, "\\") {
+		return word
+	}
+	var b strings.Builder
+	for i := 0; i < len(word); i++ {
+		if word[i] == '\\' && i+1 < len(word) {
+			i++
+		}
+		b.WriteByte(word[i])
+	}
+	return b.String()
+}
+
+// shellCompletionQuote quotes a completed name as bash does
+// (sh_backslash_quote): a backslash before each character the shell would
+// read otherwise. A leading "~" is left for tilde expansion, as bash
+// leaves the one the word was typed with.
+func shellCompletionQuote(name string) string {
+	var b strings.Builder
+	for i := 0; i < len(name); i++ {
+		if strings.IndexByte(" \t\n!\"$&'()*,;<=>?[\\]^`{|}", name[i]) >= 0 {
+			b.WriteByte('\\')
+		}
+		b.WriteByte(name[i])
+	}
+	return b.String()
 }
 
 // list shows candidates (sorted) as readline does: below the line, in

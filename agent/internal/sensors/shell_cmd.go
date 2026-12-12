@@ -466,10 +466,59 @@ func shellCollateNext(s string, i *int) (byte, bool) {
 // shellLsFlags are the ls options the shell reads.
 type shellLsFlags struct {
 	long, all, almost, one, columns, self, classify bool
+	quote                                           bool // names are quoted as GNU ls quotes them on a terminal
+}
+
+// onTerminal reports whether out is the session's terminal: a command
+// writing there with a PTY writes to a terminal, not a pipe or a file.
+func (e *shellEnv) onTerminal(out io.Writer) bool {
+	if !e.PTY {
+		return false
+	}
+	return e.sess == nil || out == io.Writer(e.sess.out)
+}
+
+// shellLsQuote quotes name as GNU ls does on a terminal (its default
+// quoting style there, shell-escape): as it is when the shell would read
+// it as it is, otherwise in single quotes, or double quotes when it holds
+// a single quote and nothing double quotes would change; a single quote
+// in single quotes is written '\”. A control character is shown as "?".
+func shellLsQuote(name string) string {
+	need, single, special := false, false, false
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		switch {
+		case c < 0x20 || c == 0x7f:
+			need = true
+		case c == '\'':
+			need, single = true, true
+		case strings.IndexByte(" !\"$&()*;<=>?[\\^`|", c) >= 0:
+			need = true
+			special = special || strings.IndexByte("\"$\\`!", c) >= 0
+		case (c == '#' || c == '~') && i == 0:
+			need = true
+		case (c == '{' || c == '}') && len(name) == 1:
+			need = true
+		}
+	}
+	if !need {
+		return name
+	}
+	shown := []byte(name)
+	for i, c := range shown {
+		if c < 0x20 || c == 0x7f {
+			shown[i] = '?'
+		}
+	}
+	if single && !special {
+		return "\"" + string(shown) + "\""
+	}
+	return "'" + strings.ReplaceAll(string(shown), "'", `'\''`) + "'"
 }
 
 func (e *shellEnv) ls(args []string, x *shellIO) int {
-	f := shellLsFlags{one: !e.PTY}
+	term := e.onTerminal(x.out)
+	f := shellLsFlags{one: !term, quote: term}
 	var operands []string
 	for _, a := range args {
 		if strings.HasPrefix(a, "-") && len(a) > 1 && !strings.HasPrefix(a, "--") {
@@ -594,6 +643,27 @@ func (e *shellEnv) lsWrite(out io.Writer, nodes []shellNode, f shellLsFlags, tot
 		}
 		return ""
 	}
+	quote := func(name string) string {
+		if f.quote {
+			return shellLsQuote(name)
+		}
+		return name
+	}
+	// When a name is quoted the others are shown a space in, so the
+	// names line up past the quote (not one a line).
+	indent := ""
+	for _, n := range nodes {
+		if q := quote(n.name); q != n.name && (q[0] == '\'' || q[0] == '"') && (f.long || !f.one) {
+			indent = " "
+			break
+		}
+	}
+	show := func(n shellNode) string {
+		if q := quote(n.name); q != n.name {
+			return q
+		}
+		return indent + n.name
+	}
 	if f.long {
 		var blocks, wLinks, wOwner, wGroup, wSize int
 		for _, n := range nodes {
@@ -614,9 +684,9 @@ func (e *shellEnv) lsWrite(out io.Writer, nodes []shellNode, f shellLsFlags, tot
 			if age := now.Sub(n.mod); age > 182*24*time.Hour || age < -time.Hour {
 				when = n.mod.UTC().Format("Jan _2  2006")
 			}
-			name := n.name + suffix(n)
+			name := show(n) + suffix(n)
 			if n.target != "" {
-				name += " -> " + n.target
+				name += " -> " + quote(n.target)
 			}
 			fmt.Fprintf(out, "%s %*d %-*s %-*s %*d %s %s\n", n.mode, wLinks, n.links, wOwner, n.owner, wGroup, n.group, wSize, n.size, when, name)
 		}
@@ -624,7 +694,7 @@ func (e *shellEnv) lsWrite(out io.Writer, nodes []shellNode, f shellLsFlags, tot
 	}
 	names := make([]string, len(nodes))
 	for i, n := range nodes {
-		names[i] = n.name + suffix(n)
+		names[i] = show(n) + suffix(n)
 	}
 	if f.one {
 		for _, n := range names {
@@ -713,8 +783,8 @@ func (e *shellEnv) cat(args []string, x *shellIO) int {
 			status = 1
 		default:
 			_, _ = x.out.Write(data)
-			if isDecoy && !e.hasRead {
-				e.read, e.hasRead = decoy, true
+			if isDecoy {
+				e.readDecoy(decoy, len(data))
 			}
 		}
 	}

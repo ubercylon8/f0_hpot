@@ -166,7 +166,7 @@ func editLine(t *testing.T, input string, noEcho bool) (string, string) {
 	l := newLineReader(strings.NewReader(input), &echo, true)
 	l.history = func() []string { return []string{"ls -l", "whoami"} }
 	l.complete = func(word string, command bool) []string {
-		pool := []string{"notes.txt", "Documents/", "new/"}
+		pool := []string{"notes.txt", "Documents/", "new/", "Q3 budget.xlsx", "a$b(1)&c"}
 		if command {
 			pool = []string{"wget", "who", "whoami"}
 		}
@@ -221,6 +221,9 @@ func TestLineEditorKeys(t *testing.T) {
 		{"Tab: none", "zzz\t\r", "zzz", "zzz\a\r\n"},
 		{"Tab: several, then a list", "wh\t\t\r", "wh", "wh\a\r\nwho     whoami\r\n$ wh\r\n"},
 		{"Tab after a pipe is a command", "id | wg\t\r", "id | wget ", ""},
+		{"Tab: a name with a space, quoted as bash quotes it", "cat Q\t\r", `cat Q3\ budget.xlsx `, `cat Q3\ budget.xlsx ` + "\r\n"},
+		{"Tab after an escaped space", `cat Q3\ b` + "\t\r", `cat Q3\ budget.xlsx `, ""},
+		{"Tab: the characters bash escapes", "cat a\t\r", `cat a\$b\(1\)\&c `, ""},
 		{"Ctrl-R", "a\x12\r", "a", "a\a\r\n"},
 		{"a character of two bytes in the middle", "ab\x1b[D\xc3\xa9\r", "aéb", "ab\béb\b\r\n"},
 		{"backspace over it", "aéb\x1b[D\x7f\r", "ab", ""},

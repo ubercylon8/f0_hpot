@@ -60,8 +60,8 @@ func (e *shellEnv) inputs(tool string, files []string, x *shellIO) ([]shellInput
 			ok = false
 		default:
 			out = append(out, shellInput{f, data})
-			if isDecoy && !e.hasRead {
-				e.read, e.hasRead = decoy, true
+			if isDecoy {
+				e.readDecoy(decoy, len(data))
 			}
 		}
 	}

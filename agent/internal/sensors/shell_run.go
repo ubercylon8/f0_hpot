@@ -330,7 +330,13 @@ func (s *shellSession) redirect(rs []shellRedir, stdin []byte, piped bool, out, 
 			return nil, 1, false
 		}
 		if host, ok := shellDevTCP(r.target); ok && r.op != "dup" && r.op != "close" {
-			e.netTarget(r.target)
+			port := ""
+			if _, rest, _ := strings.Cut(r.target[len("/dev/tcp/"):], "/"); rest != "" {
+				port, _, _ = strings.Cut(rest, "/")
+			}
+			if !e.netTarget(r.target, strings.ToLower(host), port) {
+				return nil, 1, false // past the command's targets: not acted on
+			}
 			if shellIsIP(host) {
 				e.wait(shellNetDelay / 20)
 				fmt.Fprintf(fds[2], "%sconnect: Connection refused\n", e.errPrefix())

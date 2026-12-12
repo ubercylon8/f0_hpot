@@ -18,8 +18,10 @@ import (
 // load) comes from the seed, and what moves (load, CPU time) from the seed
 // and the time.
 
-// The persona the shell answers as. Ubuntu 24.04 ships OpenSSH 9.6, the
-// default banner's version.
+// The persona the shell answers as. Ubuntu 24.04 ships OpenSSH 9.6p1,
+// the default banner's version, packaged as 1:9.6p1-3ubuntu13.5 (the
+// banner's "Ubuntu-3ubuntu13.5" and ssh -V's; the suffix is written from
+// memory, not checked against the archive).
 // The kernel and point release vary between honeypots (shellKernels).
 const (
 	shellArch    = "x86_64"
@@ -116,7 +118,8 @@ type shellKernel struct {
 }
 
 // shellTheKernel is the kernel the persona boots: Ubuntu 24.04.1's
-// 6.8.0-45, as the default banner's OpenSSH 9.6p1 is noble's. One for
+// 6.8.0-45, of the period of the default banner's OpenSSH package
+// (9.6p1 Ubuntu-3ubuntu13.5, noble's). One for
 // every honeypot: a list to choose from by the seed would need build
 // strings checked against Ubuntu's archive.
 var shellTheKernel = shellKernel{"24.04.1", "6.8.0-45-generic", "#45-Ubuntu SMP PREEMPT_DYNAMIC Fri Aug 30 12:02:04 UTC 2024", "lcy02-amd64-115", "13.2.0-23ubuntu4) 13.2.0"}
@@ -149,7 +152,34 @@ LOGO=ubuntu-logo
 `
 
 // shellEtcFiles are the files of /etc the shell has.
-var shellEtcFiles = []string{"hostname", "hosts", "issue", "lsb-release", "os-release", "passwd", "shadow"}
+var shellEtcFiles = []string{"hostname", "hosts", "issue", "lsb-release", "os-release", "passwd", "resolv.conf", "shadow"}
+
+// shellResolvConf is /etc/resolv.conf as systemd-resolved writes its stub
+// file on a server with no search domains.
+const shellResolvConf = `# This is /run/systemd/resolve/stub-resolv.conf managed by man:systemd-resolved(8).
+# Do not edit.
+#
+# This file might be symlinked as /etc/resolv.conf. If you're looking at
+# /etc/resolv.conf and seeing this text, you have followed the symlink.
+#
+# This is a dynamic resolv.conf file for connecting local clients to the
+# internal DNS stub resolver of systemd-resolved. This file lists all
+# configured search domains.
+#
+# Run "resolvectl status" to see details about the uplink DNS servers
+# currently in use.
+#
+# Third party programs should typically not access this file directly, but only
+# through the symlink at /etc/resolv.conf. To manage man:resolv.conf(5) in a
+# different way, replace this symlink by a static file or a different symlink.
+#
+# See man:systemd-resolved.service(8) for details about the supported modes of
+# operation for /etc/resolv.conf.
+
+nameserver 127.0.0.53
+options edns0 trust-ad
+search .
+`
 
 // shellVarDirs are the entries of /var.
 var shellVarDirs = []struct {
@@ -349,6 +379,8 @@ func (e *shellEnv) etcFile(name string) ([]byte, bool) {
 			"::1     ip6-localhost ip6-loopback\nfe00::0 ip6-localnet\nff00::0 ip6-mcastprefix\nff02::1 ip6-allnodes\nff02::2 ip6-allrouters\n", e.Host)
 	case "os-release":
 		b.WriteString(e.osRelease())
+	case "resolv.conf":
+		b.WriteString(shellResolvConf)
 	case "issue":
 		b.WriteString(e.kernel().distro() + " \\n \\l\n\n")
 	case "lsb-release":

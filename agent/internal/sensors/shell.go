@@ -55,8 +55,9 @@ const (
 	// shellMaxPasswords is the most bytes of a command event's password
 	// field, its values and the newlines between them together.
 	shellMaxPasswords = 4 << 10
-	// shellMaxTargets is how many network targets a command event
-	// carries, and shellMaxTarget the bytes of each.
+	// shellMaxTargets is how many network targets a command acts on and
+	// its event carries, and shellMaxTarget the bytes of each as shown,
+	// and of the host and port it names.
 	shellMaxTargets = 8
 	shellMaxTarget  = 256
 )
@@ -137,8 +138,6 @@ type shellEnv struct {
 	installAt   time.Time
 	exitReq     bool // exit or logout ran
 	exitStatus  int
-	read        DecoyFile // the configured file cat read, if hasRead
-	hasRead     bool
 	depth       int                // the groups the command being run is in
 	delayLeft   time.Duration      // what the session may still pause (shellDelayBudget)
 	sess        *shellSession      // the session running: substitutions and bash -c run through it
@@ -384,6 +383,9 @@ type shellEvent struct {
 	// pipe, a here-string or a here-document): that line is masked.
 	onLine bool
 	secret string // the password whole, as the line holds it
+	// logged is the command as the sensor's log shows it: cleaned, cut,
+	// and every password the command delivered masked, carried or not.
+	logged string
 	// item is the seq of the command whose text the event carries: the
 	// passwords that command delivered are masked in it.
 	item int
@@ -447,11 +449,12 @@ type shellSession struct {
 	cutCommands bool
 	dropSaid    bool // the work budget's session_truncated was sent
 	sudoReports int
-	pending     *shellEvent      // the command being run, until it is reported
-	queue       []shellEvent     // the line's reports, sent when it ends
-	secrets     map[int][]string // by a command's seq: the passwords it delivered, masked in it
-	targets     map[int][]string // by a command's seq: what its network commands connected to, as expanded
-	topSeq      int              // the seq of the line's command being run
+	pending     *shellEvent           // the command being run, until it is reported
+	queue       []shellEvent          // the line's reports, sent when it ends
+	secrets     map[int][]string      // by a command's seq: the passwords it delivered, masked in it
+	targets     map[int][]shellTarget // by a command's seq: what its network commands connected to
+	topSeq      int                   // the seq of the line's command being run
+	filesRead   map[string]bool       // the configured files the session read, by name: each reported once
 	// more reads the next line of a here-document: the script's, or the
 	// input's after a "> " prompt.
 	more func(prompt string) (string, error)
@@ -659,15 +662,8 @@ func (s *shellSession) runLine(line string) (status int, ran, end bool) {
 			s.flush() // past the session's reports: it ends, this one not run
 		}
 		if complete && !e.gone() && !e.discard && !(item.op == "&&" && status != 0 || item.op == "||" && status == 0) {
-			e.hasRead = false
 			status = s.runPipeline(item.text, nil, false, s.out, s.errw)
 			e.status, ran = status, true
-			if e.hasRead && s.pending != nil {
-				s.pending.Detail["file"] = e.read.Name
-				if e.read.ArtifactOf != "" {
-					s.pending.Detail["artifact_of"] = e.read.ArtifactOf
-				}
-			}
 		}
 		s.flush()
 		if s.cut() {
@@ -792,6 +788,38 @@ func (s *shellSession) reportScriptCommand(text string) {
 	s.report(ev)
 }
 
+// fileRead reports that the command being run read the configured file
+// f (size bytes), after the command's own report: once a session, as the
+// SMB sensor reports a file once a connection. The file a token planted
+// names the token in artifact_of.
+func (s *shellSession) fileRead(f DecoyFile, size int) {
+	if s.filesRead[f.Name] {
+		return
+	}
+	if s.filesRead == nil {
+		s.filesRead = map[string]bool{}
+	}
+	s.filesRead[f.Name] = true
+	s.flush()
+	ev := s.event("file_read", map[string]interface{}{
+		"file": f.Name,
+		"size": size,
+		"seq":  s.seq,
+	})
+	if f.ArtifactOf != "" {
+		ev.Detail["artifact_of"] = f.ArtifactOf
+	}
+	s.report(ev)
+}
+
+// readDecoy records that the command being run read the configured file
+// f: see fileRead.
+func (e *shellEnv) readDecoy(f DecoyFile, size int) {
+	if e.sess != nil {
+		e.sess.fileRead(f, size)
+	}
+}
+
 // addSecret records that the command numbered seq delivered pw, in the
 // order delivered. There is no bound but sudo's: a password left out
 // would be left in the report.
@@ -804,90 +832,171 @@ func (s *shellSession) addSecret(seq int, pw string) {
 	}
 }
 
+// shellTarget is a target a network command connected to: as the shell
+// expanded it, held at shellMaxTarget+shellMaxPassword bytes (so masking
+// sees a whole password before the shown cut), and the host and port it
+// names ("host:port", "[v6]:port"), held at shellMaxTarget bytes.
+type shellTarget struct{ raw, host string }
+
 // target records that a network command of the command being reported
-// (the last one numbered) connected to t, as expanded.
-func (s *shellSession) target(t string) {
+// (the last one numbered) connected to t, as expanded, naming host and
+// port; it answers false when the command already has shellMaxTargets
+// others: then the command does not act on t.
+func (s *shellSession) target(t, host, port string) bool {
 	if s.targets == nil {
-		s.targets = map[int][]string{}
+		s.targets = map[int][]shellTarget{}
 	}
-	if list := s.targets[s.seq]; len(list) < shellMaxTargets && !slices.Contains(list, t) {
-		s.targets[s.seq] = append(list, truncateUTF8(t, shellMaxPipe))
+	raw := truncateUTF8(t, shellMaxTarget+shellMaxPassword)
+	list := s.targets[s.seq]
+	for _, have := range list {
+		if have.raw == raw {
+			return true
+		}
 	}
+	if len(list) >= shellMaxTargets {
+		return false
+	}
+	port = truncateUTF8(port, 16)
+	host = truncateUTF8(host, shellMaxTarget-len(port)-3)
+	hp := host + ":" + port
+	if strings.Contains(host, ":") {
+		hp = "[" + host + "]:" + port
+	}
+	s.targets[s.seq] = append(list, shellTarget{raw: raw, host: hp})
+	return true
 }
 
 // flushLine sends the line's reports. In each, the passwords its command
 // delivered are masked, longest first so a password that holds another
 // is masked whole, in its command and its targets (masked: true when
 // that changed one); then each is cleaned and cut, the command to
-// shellMaxLine bytes (truncated: true when that cut it), each target to
-// shellMaxTarget. A command event whose text was masked carries the
-// values in its password field, newline between them (a password read
-// is a line, and holds none), each cut to shellMaxPassword bytes, at
-// most shellMaxPasswords bytes in all; passwords_left_out counts the
-// values that did not fit.
+// shellMaxLine bytes (truncated: true when that cut it), each target and
+// its host to shellMaxTarget. A command event whose text was masked
+// carries the values in its password field, newline between them (a
+// password read is a line, and holds none), each cut to shellMaxPassword
+// bytes, at most shellMaxPasswords bytes in all. A value is masked only
+// if it is carried there: one that does not fit is left as typed, and
+// passwords_left_out counts them.
 func (s *shellSession) flushLine() {
 	s.flush()
+	carried := map[int][]string{} // by item: the values masked, in the order delivered
 	for _, ev := range s.queue {
 		if ev.raw == "" && ev.Event != "command" {
 			s.emit(ev)
 			continue
 		}
-		secrets := slices.Clone(s.secrets[ev.item])
-		sort.SliceStable(secrets, func(i, j int) bool { return len(secrets[i]) > len(secrets[j]) })
-		used := map[string]bool{}
+		targets := s.targets[ev.item]
+		if ev.Event != "command" {
+			targets = nil
+		}
+		values, known := carried[ev.item]
+		left := 0
+		if !known {
+			values, left = s.carried(ev.item, ev.raw, targets)
+			carried[ev.item] = values
+		}
 		mask := func(text string) string {
-			for _, pw := range secrets {
-				if masked := strings.ReplaceAll(text, pw, shellMask); masked != text {
-					text = masked
-					used[pw] = true
-				}
-			}
-			return text
+			return shellMaskValues(text, values)
 		}
 		text := mask(ev.raw)
 		ev.Detail["command"] = reportText(text, shellMaxLine)
+		ev.logged = reportText(shellMaskValues(ev.raw, s.secrets[ev.item]), shellMaxLine)
 		if len(reportText(text, shellMaxLine+1)) > shellMaxLine {
 			ev.Detail["truncated"] = true
 		}
-		if ev.Event == "command" {
-			if list := s.targets[ev.item]; len(list) > 0 {
-				shown := make([]string, len(list))
-				for i, t := range list {
-					shown[i] = reportText(mask(t), shellMaxTarget)
-				}
-				ev.Detail["targets"] = shown
+		masked := text != ev.raw
+		if len(targets) > 0 {
+			shown := make([]string, len(targets))
+			hosts := make([]string, len(targets))
+			for i, t := range targets {
+				shown[i] = reportText(mask(t.raw), shellMaxTarget)
+				hosts[i] = reportText(mask(t.host), shellMaxTarget)
+				masked = masked || shown[i] != reportText(t.raw, shellMaxTarget) || hosts[i] != reportText(t.host, shellMaxTarget)
 			}
+			ev.Detail["targets"] = shown
+			ev.Detail["target_hosts"] = hosts
 		}
-		if len(used) > 0 {
+		if masked {
 			ev.Detail["masked"] = true
-			if ev.Event == "command" {
-				var b strings.Builder
-				left := 0
-				for _, pw := range s.secrets[ev.item] { // in the order delivered
-					if !used[pw] {
-						continue
-					}
-					v := truncateUTF8(pw, shellMaxPassword)
-					if b.Len() > 0 && b.Len()+1+len(v) > shellMaxPasswords || len(v) > shellMaxPasswords {
-						left++
-						continue
-					}
-					if b.Len() > 0 {
-						b.WriteByte('\n')
-					}
-					b.WriteString(v)
+		}
+		if ev.Event == "command" && len(values) > 0 {
+			var b strings.Builder
+			for _, v := range values {
+				if b.Len() > 0 {
+					b.WriteByte('\n')
 				}
-				ev.Detail["password"] = b.String()
-				if left > 0 {
-					ev.Detail["passwords_left_out"] = left
-				}
+				b.WriteString(truncateUTF8(v, shellMaxPassword))
 			}
+			ev.Detail["password"] = b.String()
+		}
+		if ev.Event == "command" && left > 0 {
+			ev.Detail["passwords_left_out"] = left
 		}
 		s.emit(ev)
 	}
 	s.queue = s.queue[:0]
 	clear(s.secrets)
 	clear(s.targets)
+}
+
+// carried answers the passwords the command numbered item delivered that
+// its report masks, in the order delivered: those its text or its targets
+// show (masked longest first, so one inside another that is masked is
+// not), as many as its password field holds (each cut to
+// shellMaxPassword bytes, a newline between them, at most
+// shellMaxPasswords bytes); and how many it shows that did not fit.
+func (s *shellSession) carried(item int, raw string, targets []shellTarget) ([]string, int) {
+	secrets := s.secrets[item]
+	if len(secrets) == 0 {
+		return nil, 0
+	}
+	byLength := slices.Clone(secrets)
+	sort.SliceStable(byLength, func(i, j int) bool { return len(byLength[i]) > len(byLength[j]) })
+	shown := map[string]bool{}
+	see := func(text string) {
+		for _, pw := range byLength {
+			if masked := strings.ReplaceAll(text, pw, shellMask); masked != text {
+				text = masked
+				shown[pw] = true
+			}
+		}
+	}
+	see(raw)
+	for _, t := range targets {
+		see(t.raw)
+		see(t.host)
+	}
+	var values []string
+	size, left := 0, 0
+	for _, pw := range secrets { // in the order delivered
+		if !shown[pw] {
+			continue
+		}
+		n := len(truncateUTF8(pw, shellMaxPassword))
+		if len(values) > 0 {
+			n++
+		}
+		if size+n > shellMaxPasswords {
+			left++
+			continue
+		}
+		size += n
+		values = append(values, pw)
+	}
+	return values, left
+}
+
+// shellMaskValues masks each of values in text, longest first.
+func shellMaskValues(text string, values []string) string {
+	if len(values) == 0 {
+		return text
+	}
+	byLength := slices.Clone(values)
+	sort.SliceStable(byLength, func(i, j int) bool { return len(byLength[i]) > len(byLength[j]) })
+	for _, pw := range byLength {
+		text = strings.ReplaceAll(text, pw, shellMask)
+	}
+	return text
 }
 
 // shellHeredoc is a here-document a line opens: its delimiter, and
@@ -1101,8 +1210,10 @@ func runShell(s glssh.Session, cfg sshConfig, report Reporter) {
 		case "sudo_password":
 			pw, _ := ev.Detail["password"].(string)
 			log.Printf("[ssh] sudo password user=%q pass_len=%d from %s", login, len(pw), env.RemoteIP)
+		case "file_read":
+			log.Printf("[ssh] file read file=%q user=%q seq=%v from %s", ev.Detail["file"], login, ev.Detail["seq"], env.RemoteIP)
 		default:
-			log.Printf("[ssh] command user=%q seq=%v %q from %s", login, ev.Detail["seq"], ev.Detail["command"], env.RemoteIP)
+			log.Printf("[ssh] command user=%q seq=%v %q from %s", login, ev.Detail["seq"], ev.logged, env.RemoteIP)
 		}
 		report(Trigger{
 			Sensor:   "ssh",
