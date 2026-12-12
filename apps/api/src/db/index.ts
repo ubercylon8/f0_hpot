@@ -488,6 +488,10 @@ export function migrate(db: Db): void {
   // The last suppressed hit's time, for the digest (alerts/throttle.ts);
   // a row from before it falls back to last_hit_at.
   addColumnIfMissing(client, "alert_throttle", "last_suppressed_at", "last_suppressed_at TEXT");
+  // The most severe suppressed hit of each source a token-level row counts
+  // (alerts/throttle.ts): the digest's top sources are ranked by it first.
+  // Null on a row from before: its sources rank by count, as they did.
+  addColumnIfMissing(client, "alert_throttle", "source_severity", "source_severity TEXT");
   // The index has every term of that question but the match, so it reaches
   // only the alerted rows of the hour, not every hit a spray linked. It
   // replaces the first one, on breadcrumb_id alone, which nothing else read.

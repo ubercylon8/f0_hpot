@@ -252,7 +252,8 @@ export const alertDeliveries = sqliteTable(
  * `last_suppressed_at` are the last suppressed hit's, which the digest
  * names: a hit let through (escalated, or a breadcrumb's first proof)
  * changes neither. `sources` (token-level row only) maps address →
- * suppressed hit count.
+ * suppressed hit count, and `source_severity` address → the most severe of
+ * those hits (the digest ranks its top sources by it first).
  */
 export const alertThrottle = sqliteTable(
   "alert_throttle",
@@ -270,6 +271,7 @@ export const alertThrottle = sqliteTable(
     lastHitAt: integer("last_hit_at").notNull(),
     lastIncidentId: text("last_incident_id").notNull(),
     sources: text("sources", { mode: "json" }).$type<Record<string, number>>(),
+    sourceSeverity: text("source_severity", { mode: "json" }).$type<Record<string, IncidentSeverity>>(),
   },
   (t) => [
     primaryKey({ columns: [t.tokenId, t.sourceIp] }),

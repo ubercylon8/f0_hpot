@@ -87,12 +87,25 @@ function compare(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+/** A source's rank by its most severe suppressed hit; -1 when none is recorded (a row from before). */
+function sourceRank(severity: Record<string, IncidentSeverity> | null, ip: string): number {
+  const s = severity?.[ip];
+  return s === undefined ? -1 : SEVERITY_RANK[s];
+}
+
+/**
+ * The token-level digest's sources: how many, and the top TOP_SOURCES by
+ * their most severe suppressed hit, then by count, then by address. One
+ * suppressed key_used is named before hundreds of probes from a few loud
+ * sources.
+ */
 function summariseSources(
   sources: Record<string, number> | null,
+  severity: Record<string, IncidentSeverity> | null,
 ): NonNullable<DigestSpec["sources"]> {
-  const entries = Object.entries(sources ?? {}).map(([ip, count]) => ({ ip, count }));
-  entries.sort((x, y) => y.count - x.count || compare(x.ip, y.ip));
-  return { distinct: entries.length, top: entries.slice(0, TOP_SOURCES) };
+  const entries = Object.entries(sources ?? {}).map(([ip, count]) => ({ ip, count, rank: sourceRank(severity, ip) }));
+  entries.sort((x, y) => y.rank - x.rank || y.count - x.count || compare(x.ip, y.ip));
+  return { distinct: entries.length, top: entries.slice(0, TOP_SOURCES).map(({ ip, count }) => ({ ip, count })) };
 }
 
 export class ThrottleStore {
@@ -156,7 +169,7 @@ export class ThrottleStore {
         lastAt: row.lastSuppressedAt ?? new Date(row.lastHitAt).toISOString(),
         lastIncidentId: row.lastIncidentId,
         severity: row.maxSeveritySuppressed ?? row.maxSeverityAlerted,
-        ...(tokenLevel ? { sources: summariseSources(row.sources) } : {}),
+        ...(tokenLevel ? { sources: summariseSources(row.sources, row.sourceSeverity) } : {}),
       });
       // max_severity_alerted is kept: escalation is judged over the whole run.
       tx.update(alertThrottle)
@@ -169,6 +182,7 @@ export class ThrottleStore {
           firstSuppressedAt: null,
           lastSuppressedAt: null,
           sources: null,
+          sourceSeverity: null,
         })
         .where(key)
         .run();
@@ -188,15 +202,42 @@ export class ThrottleStore {
     );
   }
 
-  /** Counts a suppressed hit; on the token-level row also counts it against `source`. */
+  /**
+   * Counts a suppressed hit; on the token-level row also counts it against
+   * `source`, with the most severe hit of each source. At
+   * MAX_TRACKED_SOURCES a new source is not tracked, unless its hit is more
+   * severe than the least severe tracked one: then that one (fewest hits,
+   * then the last address) gives up its place, so a key_used is never lost
+   * among probes from many addresses.
+   */
   private suppress(tx: DbOrTx, row: Row, hit: Hit, source: string | null): void {
     let sources = row.sources;
+    let sourceSeverity = row.sourceSeverity;
     if (source !== null) {
       const counts = new Map(Object.entries(sources ?? {}));
+      const severity = new Map(Object.entries(sourceSeverity ?? {}));
       const seen = counts.get(source);
-      if (seen !== undefined) counts.set(source, seen + 1);
-      else if (counts.size < MAX_TRACKED_SOURCES) counts.set(source, 1);
+      let track = seen !== undefined || counts.size < MAX_TRACKED_SOURCES;
+      if (!track) {
+        let least: { ip: string; rank: number; count: number } | null = null;
+        for (const [ip, count] of counts) {
+          const rank = sourceRank(sourceSeverity, ip);
+          if (least === null || rank < least.rank || (rank === least.rank && (count < least.count || (count === least.count && ip > least.ip)))) {
+            least = { ip, rank, count };
+          }
+        }
+        if (least !== null && SEVERITY_RANK[hit.severity] > least.rank) {
+          counts.delete(least.ip);
+          severity.delete(least.ip);
+          track = true;
+        }
+      }
+      if (track) {
+        counts.set(source, (seen ?? 0) + 1);
+        severity.set(source, maxSeverity(severity.get(source) ?? null, hit.severity));
+      }
       sources = Object.fromEntries(counts);
+      sourceSeverity = Object.fromEntries(severity);
     }
     tx.update(alertThrottle)
       .set({
@@ -207,6 +248,7 @@ export class ThrottleStore {
         lastHitAt: hit.now,
         lastIncidentId: hit.incidentId,
         sources,
+        sourceSeverity,
       })
       .where(rowKey(row.tokenId, row.sourceIp))
       .run();

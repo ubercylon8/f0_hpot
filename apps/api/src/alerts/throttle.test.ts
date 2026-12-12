@@ -289,6 +289,55 @@ describe("ThrottleStore", () => {
     expect(d?.sources?.top[0]).toEqual({ ip: "s0000", count: 2 });
   });
 
+  it("ranks the top sources by their most severe hit first, then by count", () => {
+    store = makeStore(1, 1);
+    // The token's one alert is critical: a later critical hit does not escalate past the ceiling.
+    expect(store.decide(db, { tokenId: "tok1", sourceIp: "x", severity: "critical", incidentId: "inc0", now: at(0), force: true }).alert).toBe(true);
+    let t = 1;
+    // 450 low hits from five loud sources, then one critical from another, then a medium from a sixth.
+    for (const ip of ["l1", "l2", "l3", "l4", "l5"]) for (let i = 0; i < 90; i++) expect(hit((t++) * 0.1, ip, "low")).toBe(false);
+    expect(hit(50, "quiet", "critical")).toBe(false);
+    expect(hit(50.5, "quiet", "low")).toBe(false); // its most severe hit ranks it, not its last
+    expect(hit(51, "m", "medium")).toBe(false);
+    const [d] = close(60);
+    expect(d?.severity).toBe("critical");
+    expect(d?.sources).toEqual({
+      distinct: 7,
+      top: [
+        { ip: "quiet", count: 2 },
+        { ip: "m", count: 1 },
+        { ip: "l1", count: 90 },
+        { ip: "l2", count: 90 },
+        { ip: "l3", count: 90 },
+      ],
+    });
+    // The next window starts with nothing counted or ranked.
+    expect(client.prepare("SELECT sources, source_severity FROM alert_throttle WHERE source_ip = '*'").get()).toEqual({
+      sources: null,
+      source_severity: null,
+    });
+    expect(hit(61, "l1", "low")).toBe(false);
+    expect(close(61 + 300)[0]?.sources).toEqual({ distinct: 1, top: [{ ip: "l1", count: 1 }] });
+  });
+
+  it("a source more severe than the least of MAX_TRACKED_SOURCES full ones takes its place", () => {
+    store = makeStore(1, 1);
+    store.decide(db, { tokenId: "tok1", sourceIp: "x", severity: "critical", incidentId: "inc0", now: at(0), force: true });
+    for (let i = 0; i < MAX_TRACKED_SOURCES; i++) hit(1 + i * 0.1, `s${String(i).padStart(4, "0")}`, "low");
+    hit(30, "s0000", "low"); // s0000 counts 2: not the one given up
+    hit(40, "late", "low"); // as severe as the least: not tracked
+    hit(41, "key", "critical"); // more severe: tracked, in place of the least-counted, last-named low one
+    hit(42, "key", "critical");
+    const [d] = close(60);
+    expect(d?.suppressedCount).toBe(MAX_TRACKED_SOURCES + 4);
+    expect(d?.sources?.distinct).toBe(MAX_TRACKED_SOURCES);
+    expect(d?.sources?.top.slice(0, 2)).toEqual([
+      { ip: "key", count: 2 },
+      { ip: "s0000", count: 2 },
+    ]);
+    expect(d?.sources?.top.map((x) => x.ip)).not.toContain("late");
+  });
+
   it("reports the most severe suppressed hit and resets it after a close", () => {
     expect(hit(0, "a", "high")).toBe(true);
     hit(1, "a", "low");

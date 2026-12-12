@@ -768,6 +768,29 @@ describe("a key_used passes the throttle once per token and source an hour", () 
     expect(digests[0]?.severity).toBe("critical");
   }, 60_000);
 
+  it("a key_used past the ceiling, among 450 probes from 5 loud sources, is named among the digest's top sources", async () => {
+    const s = await setup();
+    const cloud = await s.armed("aws");
+    for (let i = 1; i <= KEY_USED_FORCED_PER_HOUR; i++) {
+      expect((await s.incident(await used(s, cloud, `198.51.100.${i}`))).throttled).toBe(false);
+    }
+    const loud = ["203.0.113.1", "203.0.113.2", "203.0.113.3", "203.0.113.4", "203.0.113.5"];
+    for (const ip of loud) {
+      for (let i = 0; i < 90; i++) {
+        const res = await s.post(cloud.id, cloudEvent(cloud.id, "aws", { sourceIp: ip }));
+        expect(res.statusCode).toBe(201);
+      }
+    }
+    const late = await s.incident(await used(s, cloud, "192.0.2.77"));
+    expect(late.throttled).toBe(true);
+    s.pipeline.sweep(Date.now() + 2 * 3_600_000);
+    const digests = s.db.select().from(alerts).all().filter((x) => x.kind === "digest").map((x) => x.payload as AlertPayload);
+    const tokenDigest = digests.find((d) => d.digest?.sources !== undefined);
+    expect(tokenDigest?.severity).toBe("critical");
+    expect(tokenDigest?.digest?.suppressedCount).toBe(451);
+    expect(tokenDigest?.digest?.sources?.top[0]).toEqual({ ip: "192.0.2.77", count: 1 });
+  }, 60_000);
+
   it("two addresses in one IPv6 /64 are one source; another /64 is another", async () => {
     const s = await setup();
     const cloud = await s.armed("aws");
