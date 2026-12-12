@@ -193,14 +193,18 @@ function dateRef(c: Chooser): string {
 
 // ---------------------------------------------------------------- ssh_config
 
-/** Options that change nothing about what ssh runs or where it reads: all at most 16 characters. */
+/**
+ * Options that change nothing about what ssh runs, reads or forwards: all at
+ * most 16 characters. No forwarding option appears at all, not even set to
+ * no (a test holds every kind to that).
+ */
 const SSH_OPTIONS: readonly string[] = [
   "Compression yes",
-  "ForwardAgent no",
-  "ForwardX11 no",
   "TCPKeepAlive yes",
   "LogLevel ERROR",
   "CheckHostIP no",
+  "BatchMode no",
+  "ConnectTimeout 5",
 ];
 
 function sshConfig(input: RenderInput, t: Target): string[] {
@@ -275,16 +279,24 @@ function sshConfig(input: RenderInput, t: Target): string[] {
 
 // ---------------------------------------------------------------- rdp_file
 
-/** Option lines an administrator or a script puts in an `.rdp` file, with the values they take. */
+/**
+ * Option lines an administrator or a script puts in an `.rdp` file, with the
+ * values they take. Nothing that shares a resource of whoever opens the file
+ * (drives, clipboard, printers, smart cards, ports, devices, microphone,
+ * camera, location, security keys) is ever on: those mstsc shares by default
+ * (clipboard, printers, smart cards) are always written off, the others only
+ * ever off.
+ */
+const RDP_ALWAYS_OFF: readonly string[] = ["redirectclipboard:i:0", "redirectprinters:i:0", "redirectsmartcards:i:0"];
 const RDP_OPTIONS: readonly (readonly [string, readonly number[]])[] = [
   ["prompt for credentials", [0, 1]],
   ["administrative session", [0, 1]],
   ["screen mode id", [1, 2]],
   ["use multimon", [0, 1]],
   ["authentication level", [0, 2]],
-  ["redirectclipboard", [0, 1]],
-  ["redirectprinters", [0, 1]],
-  ["redirectdrives", [0, 1]],
+  ["redirectdrives", [0]],
+  ["redirectcomports", [0]],
+  ["audiocapturemode", [0]],
   ["audiomode", [0, 2]],
   ["smart sizing", [0, 1]],
   ["autoreconnection enabled", [1]],
@@ -303,9 +315,10 @@ function rdpFile(input: RenderInput, t: Target): string[] {
   const c = chooser(input.seed, "rdp_file");
   const full = `full address:s:${t.hostPort}`;
   const user = `username:s:${input.domain === null ? "" : `${input.domain}\\`}${input.username}`;
-  const options = shuffle(c, RDP_OPTIONS)
-    .slice(0, c.int(1, 6))
-    .map(([name, values]) => [`${name}:i:${c.pick(values)}`]);
+  const picked = shuffle(c, RDP_OPTIONS)
+    .slice(0, c.int(0, 5))
+    .map(([name, values]) => `${name}:i:${c.pick(values)}`);
+  const options: string[][] = shuffle(c, [...RDP_ALWAYS_OFF, ...picked]).map((l) => [l]);
   if (chance(c, 1)) {
     const [w, h] = c.pick(RESOLUTIONS);
     options.splice(c.int(0, options.length), 0, [`desktopwidth:i:${w}`, `desktopheight:i:${h}`]);
@@ -497,7 +510,8 @@ function bashScript(input: RenderInput, t: Target): string[] {
       const pw = vars ? `/p:"$${pwVar}"` : `/p:'${p}'`;
       const account = [`/u:${shellWord(u)}`];
       if (input.domain !== null) account.push(`/d:${shellWord(input.domain)}`);
-      const flags = shuffle(c, chance(c, 2) ? ["/cert:ignore", "+auth-only"] : ["/cert:ignore"]);
+      // FreeRDP shares the clipboard unless told not to; it shares no drive, card or device unless asked.
+      const flags = shuffle(c, chance(c, 2) ? ["/cert:ignore", "+auth-only", "-clipboard"] : ["/cert:ignore", "-clipboard"]);
       lines.push(`xfreerdp ${v} ${account.join(" ")} ${pw} ${flags.join(" ")}`);
       break;
     }

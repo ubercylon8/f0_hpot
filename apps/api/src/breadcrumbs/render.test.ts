@@ -428,8 +428,10 @@ function xfreerdpRead(argv: string[]): Read {
     } else if (a.startsWith("/u:")) read.user = a.slice(3);
     else if (a.startsWith("/d:")) read.domain = a.slice(3);
     else if (a.startsWith("/p:")) read.password = a.slice(3);
-    else expect(a).toMatch(/^(\/cert:ignore|\+auth-only)$/);
+    else expect(a).toMatch(/^(\/cert:ignore|\+auth-only|-clipboard)$/);
   }
+  // FreeRDP shares the clipboard unless told not to; nothing else is shared by default.
+  expect(argv).toContain("-clipboard");
   return read;
 }
 
@@ -516,7 +518,8 @@ function powershellTokens(line: string): string[] {
 function powershellRead(text: string, input: RenderInput): Read {
   const lines = linesOf(text);
   expect(text).not.toMatch(/[$`"]/);
-  expect(text).not.toMatch(/Remove-|Invoke-|Start-BitsTransfer|\bdel\b|\/delete|\/add\b|Set-StrictMode/i);
+  // The password is random text (it can hold "del"): look at the rest.
+  expect(text.split(input.password).join(" ")).not.toMatch(/Remove-|Invoke-|Start-BitsTransfer|\bdel\b|\/delete|\/add\b|Set-StrictMode/i);
   const code = lines.filter((l) => !l.startsWith("#")).map(powershellTokens);
   const splitAccount = (acct: string) => {
     const slash = acct.indexOf("\\");
@@ -867,6 +870,36 @@ describe("what varies per breadcrumb (2,000 renders each)", () => {
     expect(orders.size).toBeGreaterThanOrEqual(12);
   });
 
+  it("an .rdp file shares nothing of whoever opens it: every redirection is off", () => {
+    const redirection = /^(redirect\w*|drivestoredirect|devicestoredirect|camerastoredirect|usbdevicestoredirect|audiocapturemode|storedirect\w*)$/;
+    // mstsc shares these unless the file says otherwise, so the file always does.
+    const defaultOn = ["redirectclipboard", "redirectprinters", "redirectsmartcards"];
+    for (const { text } of many("rdp_file", "windows", "rdp")) {
+      const f = rdpFields(text);
+      for (const [name, v] of f) if (redirection.test(name)) expect(v, `${name}`).toEqual({ type: "i", value: "0" });
+      for (const name of defaultOn) expect(f.get(name), name).toEqual({ type: "i", value: "0" });
+    }
+  });
+
+  it("no client is told to share or forward anything", () => {
+    const forwarding =
+      /ForwardAgent|ForwardX11|LocalForward|RemoteForward|DynamicForward|SendEnv|SetEnv|PermitLocalCommand|\/drive|\/drives|\+clipboard|\/clipboard|\/smartcard|\/microphone|\/mic\b|\/usb|\/serial|\/parallel|\/printer|\/a:|home-drive|\/redirect|\/sound:sys:/i;
+    // ssh's forwarding flags, by case, on an ssh command line: -A agent, -X and -Y X11, -L -R -D -W ports.
+    const sshFlags = /\s-[AXYLRDW]\b/;
+    for (const kind of KINDS) {
+      for (const platform of PLATFORMS) {
+        for (const targetKind of BREADCRUMB_TARGET_KINDS[kind]) {
+          for (const { input, text } of many(kind, platform, targetKind).slice(0, kind === "ssh_config" || kind === "script" ? 2000 : 200)) {
+            // The password is random text: it is not an option to anything.
+            const rest = text.split(input.password).join(" ");
+            expect(rest).not.toMatch(forwarding);
+            for (const line of linesOf(rest).filter((l) => /^(sshpass .* )?ssh /.test(l))) expect(line).not.toMatch(sshFlags);
+          }
+        }
+      }
+    }
+  });
+
   it("an rdp_file's lines and their order vary; a resolution comes as a real pair", () => {
     const orders = new Set<string>();
     const pairs = new Set(["1280x720", "1280x800", "1366x768", "1440x900", "1600x900", "1680x1050", "1920x1080", "1920x1200", "2560x1440"]);
@@ -898,16 +931,17 @@ describe("what a breadcrumb never says or does", () => {
   });
 
   it("an ssh_config runs nothing and points only into the user's own ~/.ssh", () => {
-    const allowed = new Set(["hostname", "user", "port", "compression", "forwardagent", "forwardx11", "tcpkeepalive", "loglevel", "checkhostip", "identityfile"]);
+    const allowed = new Set(["hostname", "user", "port", "compression", "tcpkeepalive", "loglevel", "checkhostip", "identityfile", "batchmode", "connecttimeout"]);
     for (const platform of PLATFORMS) {
       for (let i = 0; i < 200; i++) {
         const input = inputFor("ssh_config", platform, i);
         const text = renderBreadcrumb(input);
-        expect(text).not.toMatch(/ProxyCommand|LocalCommand|PermitLocalCommand|Match|Include|ProxyJump|RemoteCommand|KnownHostsCommand/i);
+        expect(text.split(input.password).join(" ")).not.toMatch(
+          /ProxyCommand|LocalCommand|PermitLocalCommand|Match|Include|ProxyJump|RemoteCommand|KnownHostsCommand/i,
+        );
         for (const [pattern, block] of sshBlocks(text)) {
           for (const [k, v] of block) {
             expect(allowed.has(k), k).toBe(true);
-            if (k === "forwardagent" || k === "forwardx11") expect(v).toBe("no");
             if (k === "identityfile") expect(v).toMatch(/^~\/\.ssh\/[A-Za-z0-9_-][A-Za-z0-9._-]*$/);
             if (pattern === "*") expect(["hostname", "user", "port", "identityfile"]).not.toContain(k);
           }
@@ -924,7 +958,9 @@ describe("what a breadcrumb never says or does", () => {
   it("a script does nothing but connect to its target", () => {
     for (const platform of PLATFORMS) {
       for (let i = 0; i < 64; i++) {
-        const text = renderBreadcrumb(inputFor("script", platform, i));
+        const input = inputFor("script", platform, i);
+        // The password is random text (it can hold "rm"): look at the rest.
+        const text = renderBreadcrumb(input).split(input.password).join(" ");
         expect(text).not.toMatch(/[`]|\$\(|>|\brm\b|\bcurl\b|\bwget\b|\bscp\b|\brsync\b|\bsudo\b|\beval\b/);
         if (platform === "windows") expect(linesOf(text).filter((l) => l.includes("cmdkey")).every((l) => l.startsWith("#"))).toBe(true);
       }
@@ -1033,12 +1069,12 @@ describe("what a breadcrumb never says or does", () => {
 });
 
 const PINNED: string[] = [
-  "ssh_config/unix/ssh c067f44e430cfea1",
-  "ssh_config/darwin/ssh c067f44e430cfea1",
-  "ssh_config/windows/ssh 0b7ab652c3a1b84d",
-  "rdp_file/unix/rdp cd9f16be8a1176cc",
-  "rdp_file/darwin/rdp cd9f16be8a1176cc",
-  "rdp_file/windows/rdp cd9f16be8a1176cc",
+  "ssh_config/unix/ssh 849cd5a2e446c31a",
+  "ssh_config/darwin/ssh 849cd5a2e446c31a",
+  "ssh_config/windows/ssh 37bb060b88600349",
+  "rdp_file/unix/rdp 656ec669742c1520",
+  "rdp_file/darwin/rdp 656ec669742c1520",
+  "rdp_file/windows/rdp 656ec669742c1520",
   "credentials_note/unix/ssh a0799ad09ad5e581",
   "credentials_note/unix/rdp 68394460c923a9be",
   "credentials_note/unix/smb 2fe45d1436d4e37e",
@@ -1052,10 +1088,10 @@ const PINNED: string[] = [
   "credentials_note/windows/smb d43dbd6cbe13c499",
   "credentials_note/windows/http_login 466cb3210e186302",
   "script/unix/ssh 74e2450edab662fa",
-  "script/unix/rdp 9894b67790f8fc61",
+  "script/unix/rdp 5b6fece99538696b",
   "script/unix/smb 54f6b6d8aca9fa02",
   "script/darwin/ssh 74e2450edab662fa",
-  "script/darwin/rdp 9894b67790f8fc61",
+  "script/darwin/rdp 5b6fece99538696b",
   "script/darwin/smb 54f6b6d8aca9fa02",
   "script/windows/ssh 53252ea7232b3105",
   "script/windows/rdp af66a30bc3c127cf",
@@ -1189,6 +1225,9 @@ describe("generated values", () => {
     expect(breadcrumbUsernameSchema.safeParse("Admin").success).toBe(false);
     expect(breadcrumbUsernameSchema.safeParse("ab").success).toBe(false);
     expect(breadcrumbUsernameSchema.safeParse("_svc").success).toBe(false);
+    expect(breadcrumbUsernameSchema.safeParse("john.").success).toBe(false); // Windows refuses a trailing dot
+    expect(breadcrumbUsernameSchema.safeParse("john.smith").success).toBe(true);
+    expect(breadcrumbUsernameSchema.safeParse("x".repeat(32)).success).toBe(true);
   });
 
   it("a seed chooses the same way every time, uniformly, and a fresh one is 16 random bytes", () => {

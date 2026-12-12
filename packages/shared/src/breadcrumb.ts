@@ -25,11 +25,12 @@ export const BREADCRUMB_TARGET_KINDS: Record<BreadcrumbKind, readonly SensorKind
 
 /**
  * A user name a breadcrumb carries: 3 to 32 of `a-z 0-9 . _ -`, the first a
- * letter or digit. Lower case only, so the name an NTLM client sends (in any
- * case) folds to it; within what Windows, OpenSSH and Samba all take as one
- * name, and within the store's own rule.
+ * letter or digit, the last not a dot (Windows refuses one). Lower case only,
+ * so the name an NTLM client sends (in any case) folds to it; within what
+ * Windows, OpenSSH and Samba all take as one name, and within the store's
+ * own rule.
  */
-export const breadcrumbUsernameSchema = z.string().regex(/^[a-z0-9][a-z0-9._-]{2,31}$/);
+export const breadcrumbUsernameSchema = z.string().regex(/^[a-z0-9][a-z0-9._-]{1,30}[a-z0-9_-]$/);
 
 /**
  * The file names the console draws from for each kind (it picks one at
