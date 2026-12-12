@@ -13,13 +13,19 @@ import { hashEquals } from "./secret-compare.js";
  * functions recompute the response and compare. No I/O, no dependency.
  *
  * Cost of one verification, the line being at most MAX_HASHCAT_LINE
- * characters and the password at most MAX_NTLM_PASSWORD:
+ * characters, each name at most MAX_NTLM_NAME and the password at most
+ * MAX_NTLM_PASSWORD:
  * - v2: one MD4 over at most 512 bytes; per spelling of the upper-cased
- *   user name (one, or two when the tables below disagree on it) one
- *   HMAC-MD5 over at most 34 KB of UTF-16LE name and one over the
- *   challenge and blob (at most 8.5 KB);
- * - v1: one MD4, at most one MD5 of 16 bytes, three DES blocks.
+ *   user name (one, or two when the tables below disagree on it) the
+ *   upper-casing of at most 512 code units, one HMAC-MD5 over at most 2 KB
+ *   of UTF-16LE names and one over the challenge and blob (at most 8.5 KB);
+ *   about 60 µs at worst, 1 ms for 16 candidates (Node 26, a laptop);
+ * - v1: one MD4, at most one MD5 of 16 bytes, three DES blocks; about 25 µs.
  * A line over MAX_HASHCAT_LINE is refused before any of it is read.
+ *
+ * A candidate shorter than MIN_NTLM_PASSWORD never verifies, the empty
+ * password included: a weak planted value must not turn guesses into
+ * matches.
  *
  * Nothing here logs or throws with a password, a hash or a response in the
  * message: parsing returns null and verification false.
@@ -30,6 +36,15 @@ export const MAX_HASHCAT_LINE = 17_000;
 
 /** The longest password verified, in UTF-16 code units (Windows' own limit). */
 export const MAX_NTLM_PASSWORD = 256;
+
+/** The shortest candidate password verified, in UTF-16 code units. */
+export const MIN_NTLM_PASSWORD = 12;
+
+/**
+ * The longest user or domain name accepted, in UTF-16 code units. The agent
+ * writes no line with a name over 256 bytes of UTF-8.
+ */
+export const MAX_NTLM_NAME = 512;
 
 export type HashcatCapture =
   | { version: 2; user: string; domain: string; serverChallenge: Buffer; proof: Buffer; blob: Buffer }
@@ -135,6 +150,15 @@ const sambaLeaves = (unit: number): boolean => SAMBA_LEAVES.some(([lo, hi]) => u
  * a character outside the BMP is never upper-cased (Windows and Samba
  * alike), nor is one whose upper case is longer ("ß"). With `samba`, the
  * letters of SAMBA_LEAVES stay too.
+ *
+ * JavaScript has only the full case mapping. Where it gives two units and
+ * Unicode's simple mapping one, the letter is left as it is here: the small
+ * Greek letters with ypogegrammeni (U+1F80-U+1F87, U+1F90-U+1F97,
+ * U+1FA0-U+1FA7, U+1FB3, U+1FC3, U+1FF3; "ᾳ" is "ΑΙ" in full, "ᾼ" in
+ * simple). Samba leaves them too (smbclient, measured with "ᾳ"), so its
+ * responses verify; a client whose table applies the simple mapping (newer
+ * Windows may) computes over "ᾼ", and a user name holding one of these
+ * letters may then not match.
  */
 function upperUnits(s: string, samba: boolean): string {
   let out = "";
@@ -176,7 +200,8 @@ const CONTROL = /[\u0000-\u001f\u007f]/;
  * - v1: `user::domain:<LM response 48 hex>:<NT response 48 hex>:<challenge 16 hex>`
  *   (the agent's order, not hashcat's).
  * Hex is lowercase, as the agent writes it. The user is not empty; neither
- * name holds a control character (the agent writes no line for one). Any
+ * name is over MAX_NTLM_NAME code units or holds a control character (the
+ * agent writes no line for either). Any
  * other input, a line over MAX_HASHCAT_LINE included, is null. Never throws.
  */
 export function parseHashcatLine(line: string): HashcatCapture | null {
@@ -186,7 +211,8 @@ export function parseHashcatLine(line: string): HashcatCapture | null {
   const [user, separator, domain, first, second, third] = fields;
   if (user === undefined || separator !== "" || domain === undefined) return null;
   if (first === undefined || second === undefined || third === undefined) return null;
-  if (user.length === 0 || CONTROL.test(user) || CONTROL.test(domain)) return null;
+  if (user.length === 0 || user.length > MAX_NTLM_NAME || domain.length > MAX_NTLM_NAME) return null;
+  if (CONTROL.test(user) || CONTROL.test(domain)) return null;
   if (!HEX.test(first) || !HEX.test(second) || !HEX.test(third)) return null;
   const bytes = (h: string) => Buffer.from(h, "hex");
   if (first.length === 16 && second.length === 32 && third.length >= 56) {
@@ -274,18 +300,28 @@ function verifyV2(c: Extract<HashcatCapture, { version: 2 }>, password: string):
   return match;
 }
 
+/**
+ * The NTLMv1 response (24 bytes) of `password` to `serverChallenge`: DES of
+ * the challenge under each 7-byte third of NTOWFv1 ‖ 00×5. With extended
+ * session security (the client puts its own 8-byte challenge in the LM
+ * field, zeros after it) the challenge is MD5(server challenge ‖ client
+ * challenge)[0..8]. A computation only, with no minimum length: deciding
+ * whether a capture proves a candidate is verifyNtlmResponse's. Throws when
+ * the runtime has no des-ede3-ecb.
+ */
+export function ntlmV1Response(password: string, serverChallenge: Buffer, lmResponse: Buffer): Buffer {
+  const ess = lmResponse.length === 24 && lmResponse.subarray(8, 24).every((byte) => byte === 0);
+  const challenge = ess
+    ? createHash("md5").update(serverChallenge).update(lmResponse.subarray(0, 8)).digest().subarray(0, 8)
+    : serverChallenge;
+  const k21 = Buffer.concat([ntowfV1(password), Buffer.alloc(5)]);
+  return Buffer.concat([0, 7, 14].map((at) => desBlock(k21.subarray(at, at + 7), challenge)));
+}
+
 function verifyV1(c: Extract<HashcatCapture, { version: 1 }>, password: string): boolean {
   if (!isBuffer(c.lmResponse, 24) || !isBuffer(c.ntResponse, 24) || !isBuffer(c.serverChallenge, 8)) return false;
-  // Extended session security: the client puts its own 8-byte challenge in
-  // the LM field and zeros after it, and the response is to
-  // MD5(server challenge ‖ client challenge)[0..8].
-  const ess = c.lmResponse.subarray(8, 24).every((byte) => byte === 0);
   try {
-    const challenge = ess
-      ? createHash("md5").update(c.serverChallenge).update(c.lmResponse.subarray(0, 8)).digest().subarray(0, 8)
-      : c.serverChallenge;
-    const k21 = Buffer.concat([ntowfV1(password), Buffer.alloc(5)]);
-    const expected = Buffer.concat([0, 7, 14].map((at) => desBlock(k21.subarray(at, at + 7), challenge)));
+    const expected = ntlmV1Response(password, c.serverChallenge, c.lmResponse);
     return hashEquals(expected.toString("hex"), c.ntResponse.toString("hex"));
   } catch {
     return unavailable("v1");
@@ -298,14 +334,16 @@ function verifyV1(c: Extract<HashcatCapture, { version: 1 }>, password: string):
  * the challenge (or the ESS challenge) under NTOWFv1. The user and domain
  * are the line's: they are what the client computed with. Compared in
  * constant time (hashEquals) on digests of fixed length. A capture of the
- * wrong shape, or a password that is not a string or is over
+ * wrong shape, or a password that is not a string, is shorter than
+ * MIN_NTLM_PASSWORD (the empty one included) or longer than
  * MAX_NTLM_PASSWORD, is false. Never throws.
  */
 export function verifyNtlmResponse(capture: HashcatCapture, password: string): boolean {
-  if (typeof password !== "string" || password.length > MAX_NTLM_PASSWORD) return false;
+  if (typeof password !== "string") return false;
+  if (password.length < MIN_NTLM_PASSWORD || password.length > MAX_NTLM_PASSWORD) return false;
   if (typeof capture !== "object" || capture === null) return false;
   if (typeof capture.user !== "string" || typeof capture.domain !== "string" || capture.user.length === 0) return false;
-  if (capture.user.length + capture.domain.length > MAX_HASHCAT_LINE) return false;
+  if (capture.user.length > MAX_NTLM_NAME || capture.domain.length > MAX_NTLM_NAME) return false;
   if (capture.version === 2) return verifyV2(capture, password);
   if (capture.version === 1) return verifyV1(capture, password);
   return false;
