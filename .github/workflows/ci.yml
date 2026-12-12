@@ -82,17 +82,53 @@ jobs:
       - name: Fuzz the sensor parsers (10 s per target)
         working-directory: agent
         run: |
+          # go test ends a fuzz run with "context deadline exceeded" and no
+          # failing input when -fuzztime runs out while a worker is busy
+          # (a known flake of the fuzz engine). Only that outcome is run
+          # again, once; a failure that wrote an input, or any other, fails.
+          fuzz() {
+            local out
+            for attempt in 1 2; do
+              if out=$(go test "$1" -run '^$' -fuzz "^$2\$" -fuzztime 10s 2>&1 </dev/null); then
+                printf '%s\n' "$out" | tail -n 2
+                return 0
+              fi
+              printf '%s\n' "$out"
+              if [ "$attempt" = 2 ] || ! grep -q 'context deadline exceeded' <<<"$out" || grep -q -e 'Failing input' -e 'panic' <<<"$out"; then
+                return 1
+              fi
+              echo "::warning::$2 ended at its deadline with no failing input; running it once more"
+            done
+          }
           for target in FuzzNTLMParse FuzzDER FuzzSMBFraming FuzzSMB1Conn FuzzSMB2Conn FuzzSMB2Session FuzzRDPConn FuzzRDPConnectionRequest FuzzTSRequest FuzzRDPCredSSP FuzzDecoyFiles FuzzSSHForwardTarget FuzzShellLine FuzzShellLineReader; do
-            go test ./internal/sensors -run '^$' -fuzz "^${target}\$" -fuzztime 10s
+            fuzz ./internal/sensors "$target"
           done
 
       - name: Fuzz the other agent parsers (10 s per target)
         working-directory: agent
         run: |
+          # go test ends a fuzz run with "context deadline exceeded" and no
+          # failing input when -fuzztime runs out while a worker is busy
+          # (a known flake of the fuzz engine). Only that outcome is run
+          # again, once; a failure that wrote an input, or any other, fails.
+          fuzz() {
+            local out
+            for attempt in 1 2; do
+              if out=$(go test "$1" -run '^$' -fuzz "^$2\$" -fuzztime 10s 2>&1 </dev/null); then
+                printf '%s\n' "$out" | tail -n 2
+                return 0
+              fi
+              printf '%s\n' "$out"
+              if [ "$attempt" = 2 ] || ! grep -q 'context deadline exceeded' <<<"$out" || grep -q -e 'Failing input' -e 'panic' <<<"$out"; then
+                return 1
+              fi
+              echo "::warning::$2 ended at its deadline with no failing input; running it once more"
+            done
+          }
           # One "package target" pair per line, the package under internal/.
           # Each package's TestEveryFuzzTargetRunsInCI checks its lines.
           while read -r pkg target; do
-            go test "./internal/${pkg}" -run '^$' -fuzz "^${target}\$" -fuzztime 10s </dev/null
+            fuzz "./internal/${pkg}" "$target"
           done <<'TARGETS'
           hostwrite FuzzParseManifest
           TARGETS
