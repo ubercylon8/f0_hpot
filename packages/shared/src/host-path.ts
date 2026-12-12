@@ -1,0 +1,333 @@
+/*
+ * Copyright 2026 The f0_hpot Authors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+import { z } from "zod";
+
+// Which host paths the console may cause an agent to write. The same rule is
+// written in Go (agent/internal/hostwrite/paths.go); both are held to the deny
+// lists and vectors in packages/shared/test-vectors/host-paths.json, so a change
+// here without the same change there fails a test on one side.
+//
+// The rule is lexical: it sees the text of the path, never the host. A link in
+// a parent directory (a symbolic link, a junction, a mount) is the agent's to
+// resolve and check again before it writes. The path is attacker-shaped, so it
+// is walked character by character and component by component (no regular
+// expression), and no refusal's detail repeats any of its text.
+
+export const HOST_PATH_MAX_CHARS = 400; // Unicode code points: [...p].length
+
+export const hostPlatformSchema = z.enum(["unix", "darwin", "windows"]);
+export type HostPlatform = z.infer<typeof hostPlatformSchema>;
+
+export const hostPathRefusalSchema = z.enum([
+  "empty",
+  "too_long",
+  "unc",
+  "bad_character",
+  "not_absolute",
+  "bad_segment",
+  "stream",
+  "trailing_dot_or_space",
+  "device_name",
+  "short_name",
+  "denied",
+]);
+export type HostPathRefusal = z.infer<typeof hostPathRefusalSchema>;
+
+export interface HostDenyList {
+  prefixes: readonly string[];
+  sequences: readonly string[];
+}
+
+const UNIX_PREFIXES = [
+  "/etc", "/bin", "/sbin", "/usr", "/boot", "/lib*", "/proc", "/sys", "/dev", "/run", "/var/run",
+  "/var/spool/cron", "/var/spool/anacron", "/var/spool/at",
+] as const;
+const UNIX_SEQUENCES = [
+  ".f0-deception",
+  ".ssh/authorized_keys", ".ssh/authorized_keys2", ".ssh/config", ".ssh/rc", ".ssh/environment",
+  ".bashrc", ".bash_profile", ".bash_login", ".bash_logout", ".profile", ".zshrc", ".zshenv", ".zprofile",
+  ".zlogin", ".zlogout", ".cshrc", ".tcshrc", ".login", ".logout", ".xinitrc", ".xsession", ".xsessionrc",
+  ".xprofile", ".pam_environment", ".forward",
+  ".config/autostart", ".config/systemd", ".config/environment.d", ".local/share/systemd",
+] as const;
+
+// A prefix matches whole components from the root, a final `*` the rest of
+// its last component; a sequence matches the same components consecutively
+// anywhere. Sequences are written with `/` and match either separator on
+// Windows. Darwin repeats every unix entry: nothing is inherited.
+export const HOST_PATH_DENY: Record<HostPlatform, HostDenyList> = {
+  unix: { prefixes: [...UNIX_PREFIXES], sequences: [...UNIX_SEQUENCES] },
+  darwin: {
+    prefixes: [...UNIX_PREFIXES, "/System", "/Library", "/private/etc", "/private/var/run", "/private/var/at"],
+    sequences: [...UNIX_SEQUENCES, "Library/LaunchAgents", "Library/LaunchDaemons"],
+  },
+  windows: {
+    prefixes: [
+      "C:\\Windows",
+      "C:\\Program Files*",
+      "C:\\ProgramData\\f0-deception",
+      "C:\\ProgramData\\ssh",
+      "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\StartUp",
+    ],
+    sequences: [
+      "AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup",
+      "Documents/WindowsPowerShell",
+      "Documents/PowerShell",
+      ".ssh/authorized_keys",
+      ".ssh/config",
+    ],
+  },
+};
+
+// Reserved device names: the stem before the first dot, trailing spaces
+// dropped, folded. COM0, LPT0 and the superscript digits ¹ ² ³ are reserved
+// on current Windows too.
+const WINDOWS_DEVICES: ReadonlySet<string> = new Set([
+  "con", "prn", "aux", "nul", "conin$", "conout$", "clock$",
+  ...["com", "lpt"].flatMap((d) => [..."0123456789\u00b9\u00b2\u00b3"].map((n) => d + n)),
+]);
+
+// Links every Windows install carries for old programs: C:\Users\All Users is
+// C:\ProgramData, a profile's Start Menu is its AppData\Roaming\…\Start Menu,
+// and so on. A component with one of these names is refused, since the rule
+// cannot see where it leads.
+const WINDOWS_JUNCTIONS: readonly string[] = [
+  "documents and settings", "all users", "default user", "application data", "local settings", "my documents",
+  "start menu",
+];
+
+// On a Mac /etc, /var and /tmp are links to /private/etc, /private/var and
+// /private/tmp: a path is matched in both spellings.
+const DARWIN_PRIVATE: readonly string[] = ["etc", "var", "tmp"];
+
+const WINDOWS_BAD_CHARACTERS = "<>\"|?*";
+
+function badCodePoint(cp: number): boolean {
+  return (
+    cp <= 0x1f ||
+    (cp >= 0x7f && cp <= 0x9f) || // DEL and the C1 controls
+    (cp >= 0xd800 && cp <= 0xdfff) || // a lone surrogate
+    (cp >= 0x200b && cp <= 0x200f) || // zero-width characters and direction marks
+    (cp >= 0x2028 && cp <= 0x202e) || // line and paragraph separators, direction embeddings and overrides
+    (cp >= 0x2060 && cp <= 0x206f) || // invisible operators, direction isolates
+    cp === 0xfeff || // zero-width no-break space
+    cp === 0xfffd // what a decoder makes of bytes that are not text (Go's reading of a lone surrogate)
+  );
+}
+
+// Folds a name the way a case-insensitive file system might: ASCII case, and
+// the letters that fold or upper-case onto ASCII (KELVIN SIGN to k on APFS,
+// LONG S to s, dotted and dotless I to i).
+function foldCodePoint(c: string): string {
+  const cp = c.codePointAt(0) ?? 0;
+  if (cp >= 0x41 && cp <= 0x5a) return String.fromCharCode(cp + 0x20);
+  switch (cp) {
+    case 0x212a:
+      return "k";
+    case 0x017f:
+      return "s";
+    case 0x0130:
+    case 0x0131:
+      return "i";
+    default:
+      return c;
+  }
+}
+
+function fold(s: string): string {
+  let out = "";
+  for (const c of s) out += foldCodePoint(c);
+  return out;
+}
+
+function hex(cp: number): string {
+  return "U+" + cp.toString(16).toUpperCase().padStart(4, "0");
+}
+
+// Splits on the platform's separators; empty components (repeated separators) are dropped.
+function components(s: string, windows: boolean): string[] {
+  const out: string[] = [];
+  let cur = "";
+  for (const c of s) {
+    if (c === "/" || (windows && c === "\\")) {
+      if (cur !== "") out.push(cur);
+      cur = "";
+    } else {
+      cur += c;
+    }
+  }
+  if (cur !== "") out.push(cur);
+  return out;
+}
+
+// A deny entry's components below the root (a Windows prefix's drive is dropped: any drive matches).
+function entryComponents(entry: string, windows: boolean): string[] {
+  const parts = components(entry, windows);
+  const first = parts[0];
+  if (windows && first !== undefined && first.length === 2 && first[1] === ":") return parts.slice(1);
+  return parts;
+}
+
+function matchesPrefix(path: readonly string[], prefix: readonly string[], key: (s: string) => string): boolean {
+  if (prefix.length === 0 || path.length < prefix.length) return false;
+  for (let i = 0; i < prefix.length; i++) {
+    const want = key(prefix[i] ?? "");
+    const have = key(path[i] ?? "");
+    if (i === prefix.length - 1 && want.endsWith("*")) {
+      if (!have.startsWith(want.slice(0, -1))) return false;
+    } else if (have !== want) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function matchesSequence(path: readonly string[], seq: readonly string[], key: (s: string) => string): boolean {
+  if (seq.length === 0) return false;
+  for (let start = 0; start + seq.length <= path.length; start++) {
+    let all = true;
+    for (let j = 0; j < seq.length && all; j++) all = key(path[start + j] ?? "") === key(seq[j] ?? "");
+    if (all) return true;
+  }
+  return false;
+}
+
+export function hostPlatformOf(agentPlatform: string): HostPlatform | null {
+  const slash = agentPlatform.indexOf("/");
+  if (slash <= 0 || slash === agentPlatform.length - 1) return null;
+  switch (agentPlatform.slice(0, slash)) {
+    case "windows":
+      return "windows";
+    case "darwin":
+      return "darwin";
+    case "linux":
+    case "freebsd":
+    case "openbsd":
+    case "netbsd":
+      return "unix";
+    default:
+      return null;
+  }
+}
+
+export type HostPathCheck = { ok: true; path: string } | { ok: false; reason: HostPathRefusal; detail: string };
+
+function refuse(reason: HostPathRefusal, detail: string): HostPathCheck {
+  return { ok: false, reason, detail };
+}
+
+export function checkHostPath(platform: HostPlatform, path: string): HostPathCheck {
+  if (platform !== "unix" && platform !== "darwin" && platform !== "windows") {
+    return refuse("denied", "unknown platform");
+  }
+  const windows = platform === "windows";
+  const isSep = (c: string | undefined) => c === "/" || (windows && c === "\\");
+
+  if (path.length === 0) return refuse("empty", "the path is empty");
+  const chars = [...path];
+  if (chars.length > HOST_PATH_MAX_CHARS) {
+    return refuse("too_long", `${chars.length} characters, at most ${HOST_PATH_MAX_CHARS}`);
+  }
+  if (windows && isSep(chars[0]) && isSep(chars[1])) {
+    return refuse("unc", "two leading separators (a network share or a device path)");
+  }
+  for (let i = 0; i < chars.length; i++) {
+    const c = chars[i] ?? "";
+    const cp = c.codePointAt(0) ?? 0;
+    if (badCodePoint(cp) || (windows && WINDOWS_BAD_CHARACTERS.includes(c))) {
+      return refuse("bad_character", `character ${i + 1} is ${hex(cp)}`);
+    }
+  }
+
+  let drive = "";
+  let rest: string;
+  if (windows) {
+    const letter = chars[0] ?? "";
+    const isLetter = (letter >= "A" && letter <= "Z") || (letter >= "a" && letter <= "z");
+    if (!isLetter || chars[1] !== ":" || !isSep(chars[2])) {
+      return refuse("not_absolute", "the path does not start with a drive letter, a colon and a separator");
+    }
+    drive = letter.toUpperCase() + ":";
+    rest = chars.slice(3).join("");
+  } else {
+    if (chars[0] !== "/") return refuse("not_absolute", "the path does not start with /");
+    rest = chars.slice(1).join("");
+  }
+
+  if (isSep(chars[chars.length - 1])) return refuse("bad_segment", "a trailing separator");
+  const parts = components(rest, windows);
+  for (let i = 0; i < parts.length; i++) {
+    if (parts[i] === "." || parts[i] === "..") return refuse("bad_segment", `component ${i + 1} is . or ..`);
+  }
+
+  if (windows) {
+    // Each check runs over every component before the next one starts.
+    for (let i = 0; i < parts.length; i++) {
+      if ((parts[i] ?? "").includes(":")) {
+        return refuse("stream", `component ${i + 1} has a colon (an alternate data stream)`);
+      }
+    }
+    for (let i = 0; i < parts.length; i++) {
+      const p = parts[i] ?? "";
+      if (p.endsWith(".") || p.endsWith(" ")) {
+        return refuse("trailing_dot_or_space", `component ${i + 1} ends with a dot or a space`);
+      }
+    }
+    for (let i = 0; i < parts.length; i++) {
+      const p = parts[i] ?? "";
+      const dot = p.indexOf(".");
+      let stem = dot < 0 ? p : p.slice(0, dot);
+      while (stem.endsWith(" ")) stem = stem.slice(0, -1);
+      const device = fold(stem);
+      if (WINDOWS_DEVICES.has(device)) {
+        return refuse("device_name", `component ${i + 1} names the device ${device}`);
+      }
+    }
+    for (let i = 0; i < parts.length; i++) {
+      const p = parts[i] ?? "";
+      for (let j = 0; j + 1 < p.length; j++) {
+        const next = p[j + 1] ?? "";
+        if (p[j] === "~" && next >= "0" && next <= "9") {
+          return refuse("short_name", `component ${i + 1} looks like a short (8.3) name`);
+        }
+      }
+    }
+  }
+
+  const key = platform === "unix" ? (s: string) => s : fold;
+  const forms: string[][] = [parts];
+  if (platform === "darwin") {
+    const first = fold(parts[0] ?? "");
+    const second = fold(parts[1] ?? "");
+    if (first === "private" && DARWIN_PRIVATE.includes(second)) forms.push(parts.slice(1));
+    else if (DARWIN_PRIVATE.includes(first)) forms.push(["private", ...parts]);
+  }
+  const deny = HOST_PATH_DENY[platform];
+  for (const form of forms) {
+    for (const prefix of deny.prefixes) {
+      if (matchesPrefix(form, entryComponents(prefix, windows), key)) return refuse("denied", `under ${prefix}`);
+    }
+  }
+  for (const seq of deny.sequences) {
+    if (matchesSequence(parts, components(seq, windows), key)) return refuse("denied", `contains ${seq}`);
+  }
+  if (windows) {
+    for (const p of parts) {
+      const name = fold(p);
+      if (WINDOWS_JUNCTIONS.includes(name)) return refuse("denied", `contains the legacy link ${name}`);
+    }
+  }
+
+  const sep = windows ? "\\" : "/";
+  return { ok: true, path: (windows ? drive : "") + sep + parts.join(sep) };
+}
+
+// Joins a directory and a name with one separator; the directory's trailing separators are dropped.
+export function joinHostPath(platform: HostPlatform, dir: string, name: string): string {
+  const windows = platform === "windows";
+  let end = dir.length;
+  while (end > 0 && (dir[end - 1] === "/" || (windows && dir[end - 1] === "\\"))) end--;
+  return dir.slice(0, end) + (windows ? "\\" : "/") + name;
+}

@@ -1,0 +1,136 @@
+/*
+ * Copyright 2026 The f0_hpot Authors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+import { readFileSync } from "node:fs";
+import { describe, it, expect } from "vitest";
+import {
+  HOST_PATH_DENY,
+  HOST_PATH_MAX_CHARS,
+  checkHostPath,
+  hostPathRefusalSchema,
+  hostPlatformOf,
+  hostPlatformSchema,
+  joinHostPath,
+  type HostPlatform,
+} from "./index.js";
+
+// The one table both rule implementations are held to: agent/internal/hostwrite/paths_test.go reads it too.
+interface Vector {
+  platform: HostPlatform;
+  path: string;
+  ok: boolean;
+  reason?: string;
+  normalized?: string;
+  note?: string;
+}
+const table = JSON.parse(readFileSync(new URL("../test-vectors/host-paths.json", import.meta.url), "utf8")) as {
+  deny: unknown;
+  vectors: Vector[];
+};
+
+const folds = (p: HostPlatform) => p !== "unix";
+const slashes = (p: HostPlatform, s: string) => (p === "windows" ? s.split("\\").join("/") : s);
+
+describe("checkHostPath", () => {
+  it("agrees with every vector", () => {
+    expect(table.vectors.length).toBeGreaterThan(200);
+    for (const v of table.vectors) {
+      const r = checkHostPath(v.platform, v.path);
+      const label = `${v.platform} ${JSON.stringify(v.path)}`;
+      expect(r.ok, label).toBe(v.ok);
+      if (!r.ok) expect(r.reason, label).toBe(v.reason);
+      if (r.ok && v.normalized !== undefined) expect(r.path, label).toBe(v.normalized);
+    }
+  });
+
+  it("its deny lists are the table's", () => expect(HOST_PATH_DENY).toEqual(table.deny));
+
+  it("every deny entry is refused by at least one vector", () => {
+    for (const platform of hostPlatformSchema.options) {
+      const { prefixes, sequences } = HOST_PATH_DENY[platform];
+      for (const entry of [...prefixes, ...sequences]) {
+        const bare = entry.endsWith("*") ? entry.slice(0, -1) : entry;
+        const want = slashes(platform, folds(platform) ? bare.toLowerCase() : bare);
+        const hit = table.vectors.some((v) => {
+          if (v.platform !== platform || v.reason !== "denied") return false;
+          const have = slashes(platform, folds(platform) ? v.path.toLowerCase() : v.path);
+          return have.includes(want);
+        });
+        expect(hit, `${platform} ${entry}`).toBe(true);
+      }
+    }
+  });
+
+  it("every refusal has a vector on every platform it applies to", () => {
+    const windowsOnly = new Set(["unc", "stream", "trailing_dot_or_space", "device_name", "short_name"]);
+    for (const platform of hostPlatformSchema.options) {
+      for (const reason of hostPathRefusalSchema.options) {
+        if (reason === "too_long") continue; // built below, not stored
+        if (platform !== "windows" && windowsOnly.has(reason)) continue;
+        const hit = table.vectors.some((v) => v.platform === platform && v.reason === reason);
+        expect(hit, `${platform} ${reason}`).toBe(true);
+      }
+    }
+  });
+
+  it("counts code points: 400 pass, 401 do not", () => {
+    expect(HOST_PATH_MAX_CHARS).toBe(400);
+    const head = "/home/a/";
+    const fill = (n: number) => head + "\u{1F600}".repeat(n - head.length);
+    expect(checkHostPath("unix", fill(400)).ok).toBe(true);
+    expect(checkHostPath("unix", fill(401))).toMatchObject({ ok: false, reason: "too_long" });
+    const win = (n: number) => "C:\\a\\" + "\u{1F600}".repeat(n - 5);
+    expect(checkHostPath("windows", win(400)).ok).toBe(true);
+    expect(checkHostPath("windows", win(401))).toMatchObject({ ok: false, reason: "too_long" });
+  });
+
+  it("checks the length before anything else", () => {
+    expect(checkHostPath("windows", "\\\\" + "a".repeat(HOST_PATH_MAX_CHARS))).toMatchObject({ reason: "too_long" });
+  });
+
+  it("names no attacker-supplied text in a refusal's detail", () => {
+    const hostile = "\u202eEVIL\n";
+    for (const [platform, path] of [
+      ["unix", `/home/alice/${hostile}`],
+      ["windows", `C:\\Users\\${hostile.trim()}:x`],
+      ["windows", `C:\\Users\\EVIL~1`],
+      ["unix", `/etc/EVIL`],
+    ] as const) {
+      const r = checkHostPath(platform, path);
+      expect(r.ok).toBe(false);
+      if (!r.ok) expect(r.detail).not.toContain("EVIL");
+    }
+  });
+
+  it("refuses a platform it does not know", () => {
+    expect(checkHostPath("plan9" as HostPlatform, "/x")).toMatchObject({ ok: false, reason: "denied" });
+  });
+});
+
+describe("hostPlatformOf", () => {
+  it("names the platform of an agent", () => {
+    expect(hostPlatformOf("linux/amd64")).toBe("unix");
+    expect(hostPlatformOf("darwin/arm64")).toBe("darwin");
+    expect(hostPlatformOf("windows/amd64")).toBe("windows");
+    expect(hostPlatformOf("freebsd/amd64")).toBe("unix");
+    expect(hostPlatformOf("openbsd/arm64")).toBe("unix");
+    expect(hostPlatformOf("netbsd/386")).toBe("unix");
+    expect(hostPlatformOf("unknown")).toBeNull();
+    expect(hostPlatformOf("")).toBeNull();
+    expect(hostPlatformOf("linux")).toBeNull();
+    expect(hostPlatformOf("Windows/amd64")).toBeNull();
+    expect(hostPlatformOf("plan9/amd64")).toBeNull();
+  });
+});
+
+describe("joinHostPath", () => {
+  it("joins a directory and a name", () => {
+    expect(joinHostPath("unix", "/home/a/", "n")).toBe("/home/a/n");
+    expect(joinHostPath("unix", "/home/a", "n")).toBe("/home/a/n");
+    expect(joinHostPath("darwin", "/Users/a//", "n")).toBe("/Users/a/n");
+    expect(joinHostPath("windows", "C:\\Users\\a\\", "n")).toBe("C:\\Users\\a\\n");
+    expect(joinHostPath("windows", "C:/Users/a/", "n")).toBe("C:/Users/a\\n");
+    expect(joinHostPath("unix", "/home/a\\", "n")).toBe("/home/a\\/n");
+  });
+});
