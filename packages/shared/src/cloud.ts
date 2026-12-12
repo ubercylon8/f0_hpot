@@ -76,6 +76,14 @@ const short = z.string().max(CLOUD_FIELD_CAPS.short).optional();
 const name = z.string().max(CLOUD_FIELD_CAPS.name).optional();
 const text = z.string().max(CLOUD_FIELD_CAPS.text).optional();
 
+/**
+ * A CloudTrail record's `eventID` as the gateway forwards it: a UUID in AWS's
+ * records, accepted as 1 to 64 letters, digits and hyphens (the documented
+ * examples hold upper-case letters). The gateway leaves out an id of any
+ * other shape rather than cut it: a cut id could name another event.
+ */
+export const CLOUD_EVENT_ID_PATTERN = /^[A-Za-z0-9-]{1,64}$/;
+
 /** The fields taken from an AWS CloudTrail event (EventBridge's `detail`), each optional and capped. */
 export const awsCloudFieldsSchema = z.strictObject({
   eventName: name,
@@ -87,6 +95,8 @@ export const awsCloudFieldsSchema = z.strictObject({
   errorCode: name,
   /** `userIdentity.accessKeyId`. */
   accessKeyId: short,
+  /** `eventID`: names the call; the API records a verified event once by it. */
+  eventId: z.string().max(CLOUD_FIELD_CAPS.short).regex(CLOUD_EVENT_ID_PATTERN).optional(),
 });
 export type AwsCloudFields = z.infer<typeof awsCloudFieldsSchema>;
 

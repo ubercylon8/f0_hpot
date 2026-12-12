@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 import {
   awsArmSchema,
   awsCloudFieldsSchema,
+  CLOUD_EVENT_ID_PATTERN,
   azureArmSchema,
   azureCloudFieldsSchema,
   CLOUD_AUDIT_ACTIONS,
@@ -139,6 +140,7 @@ describe("cloudEventDetailSchema", () => {
     eventTime: CLOUD_FIELD_CAPS.short,
     errorCode: CLOUD_FIELD_CAPS.name,
     accessKeyId: CLOUD_FIELD_CAPS.short,
+    eventId: CLOUD_FIELD_CAPS.short,
   } as const;
   const AZURE_CAPS = {
     appId: CLOUD_FIELD_CAPS.short,
@@ -171,6 +173,19 @@ describe("cloudEventDetailSchema", () => {
     for (const keyMatches of [true, false, null, undefined]) {
       expect(cloudEventDetailSchema.safeParse({ provider: "azure", body: "too_large", keyMatches }).success).toBe(true);
     }
+  });
+
+  it("an AWS event id is a CloudTrail eventID: 1 to 64 letters, digits and hyphens", () => {
+    const base = { provider: "aws", body: "read" } as const;
+    for (const ok of ["e755e09c-42f9-4c5c-9064-EXAMPLE228c7", "6a7e8feb-b491-4cf7-a9f1-bf3703467718", "a", "A-".repeat(32)]) {
+      expect(CLOUD_EVENT_ID_PATTERN.test(ok), ok).toBe(true);
+      expect(cloudEventDetailSchema.safeParse({ ...base, aws: { eventId: ok } }).success, ok).toBe(true);
+    }
+    for (const bad of ["", "a".repeat(65), "e755e09c 42f9", "e755e09c_42f9", "id\n", "id/x", "{}", "é", "a.b"]) {
+      expect(CLOUD_EVENT_ID_PATTERN.test(bad), bad).toBe(false);
+      expect(cloudEventDetailSchema.safeParse({ ...base, aws: { eventId: bad } }).success, bad).toBe(false);
+    }
+    expect(cloudEventDetailSchema.safeParse({ ...base, aws: { eventId: 7 } }).success).toBe(false);
   });
 
   it("cloudEventDetailSchema refuses a field over its cap and an unknown key", () => {
