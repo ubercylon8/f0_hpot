@@ -52,3 +52,12 @@ func ChangeTime(fi fs.FileInfo) (time.Time, bool) {
 	}
 	return time.Time{}, false
 }
+
+// plainInfo is fi as the os package made it: SameFile knows only its own
+// FileInfo, not one that carries a change time.
+func plainInfo(fi fs.FileInfo) fs.FileInfo {
+	if c, ok := fi.(changeInfo); ok {
+		return c.FileInfo
+	}
+	return fi
+}
