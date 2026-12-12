@@ -26,7 +26,10 @@ import { parseTrustedProxies } from "./client-ip.js";
 import {
   CLOUD_BODY_DEADLINE_MS,
   MAX_CLOUD_BODIES_IN_FLIGHT,
+  MAX_CLOUD_BODIES_PER_SOURCE,
   cloudBodiesInFlight,
+  cloudBodySources,
+  cloudSourceKey,
   cloudDetail,
   cloudPath,
   extractAws,
@@ -61,9 +64,15 @@ interface Running {
   close(): Promise<void>;
 }
 
-async function start(onEvent?: (e: TriggerEvent) => void): Promise<Running> {
+/**
+ * `trusted: true` makes 127.0.0.1 a trusted proxy, so a test can speak for
+ * several client addresses through X-Forwarded-For (the listener's own
+ * resolution, client-ip.ts).
+ */
+async function start(opts: { onEvent?: (e: TriggerEvent) => void; trusted?: boolean } = {}): Promise<Running> {
+  const onEvent = opts.onEvent;
   const events: TriggerEvent[] = [];
-  const trustedProxies = parseTrustedProxies(undefined);
+  const trustedProxies = parseTrustedProxies(opts.trusted ? "127.0.0.1" : undefined);
   const server = startHttpServer({
     port: 0,
     baseDomains: [BASE],
@@ -187,6 +196,12 @@ async function until(cond: () => boolean): Promise<void> {
 
 async function settled(): Promise<void> {
   await vi.waitFor(() => expect(cloudBodiesInFlight()).toBe(0));
+  expect(cloudBodySources()).toBe(0);
+}
+
+/** A stalled cloud POST (100 bytes declared, one sent) from `source`, through the trusted proxy. */
+function stall(port: number, source: string, path = `/${ID}/aws`, hold = false): Exchange {
+  return open(port, head("POST", path, { "Content-Length": 100, "X-Forwarded-For": source }) + "{", { hold });
 }
 
 function detailOf(e: TriggerEvent | undefined): Record<string, unknown> {
@@ -582,17 +597,19 @@ describe("the cloud paths over HTTP", () => {
 
   it("the 65th body in flight is answered 503 at once", async () => {
     expect(MAX_CLOUD_BODIES_IN_FLIGHT).toBe(64);
-    const s = await start();
+    const s = await start({ trusted: true });
     const stalled: Exchange[] = [];
     try {
+      // 16 sources, each at its own cap of 4: 64 in all.
       for (let i = 0; i < MAX_CLOUD_BODIES_IN_FLIGHT; i++) {
-        stalled.push(open(s.port, head("POST", `/${ID}/aws`, { "Content-Length": 100 }) + "{"));
+        stalled.push(stall(s.port, `192.0.2.${1 + (i % 16)}`));
       }
       await vi.waitFor(() => expect(cloudBodiesInFlight()).toBe(MAX_CLOUD_BODIES_IN_FLIGHT));
-      // 136 more, 200 in all: each refused at once, with nothing read.
+      expect(cloudBodySources()).toBe(16);
+      // 136 more from new sources, 200 in all: each refused at once, with nothing read.
       const t0 = Date.now();
       const late = Array.from({ length: 136 }, (_, i) =>
-        open(s.port, head("POST", i % 2 ? `/${ID}/aws` : `/${ID}/azure/abc`, { "Content-Length": 100 }) + "{", { hold: true }),
+        stall(s.port, `198.51.100.${1 + i}`, i % 2 ? `/${ID}/aws` : `/${ID}/azure/abc`, true),
       );
       const refused = await Promise.all(late.map((ex) => ex.answer));
       expect(Date.now() - t0).toBeLessThan(CLOUD_BODY_DEADLINE_MS / 2);
@@ -620,6 +637,138 @@ describe("the cloud paths over HTTP", () => {
     } finally {
       await again.close();
     }
+  });
+
+  it("one source cannot hold every slot: its fifth body is answered 503 and another source is read meanwhile", async () => {
+    expect(MAX_CLOUD_BODIES_PER_SOURCE).toBe(4);
+    const s = await start({ trusted: true });
+    const mine: Exchange[] = [];
+    try {
+      // One host re-opening 64 stalled POSTs: 4 are read, 60 refused at once.
+      for (let i = 0; i < 4; i++) mine.push(stall(s.port, "203.0.113.5"));
+      await vi.waitFor(() => expect(cloudBodiesInFlight()).toBe(4));
+      const refused = Array.from({ length: 60 }, (_, i) => stall(s.port, "203.0.113.5", i % 2 ? `/${ID}/aws` : `/${ID}/azure/abc`, true));
+      const answers = await Promise.all(refused.map((ex) => ex.answer));
+      for (const a of answers) expect(a.status).toBe(503);
+      await vi.waitFor(() => expect(refused.filter((ex) => !ex.peerClosed())).toHaveLength(0));
+      for (const ex of refused) ex.socket.destroy();
+      expect(cloudBodiesInFlight()).toBe(4);
+      expect(cloudBodySources()).toBe(1);
+      await vi.waitFor(() => expect(s.events).toHaveLength(60));
+      for (const e of s.events) {
+        expectValid(e);
+        expect(e.sourceIp).toBe("203.0.113.5");
+        expect((detailOf(e)["cloud"] as { body: string }).body).toBe("incomplete");
+      }
+      // Meanwhile a provider's event from another address is read.
+      const other = open(
+        s.port,
+        Buffer.concat([
+          Buffer.from(head("POST", `/${ID}/aws`, { "Content-Length": Buffer.byteLength(JSON.stringify(aws())), "X-Forwarded-For": "203.0.113.6" })),
+          Buffer.from(JSON.stringify(aws())),
+        ]),
+      );
+      expect((await other.answer).status).toBe(200);
+      await vi.waitFor(() => expect(s.events).toHaveLength(61));
+      expect(detailOf(s.events[60])["cloud"]).toMatchObject({ provider: "aws", body: "read" });
+    } finally {
+      for (const ex of mine) ex.socket.destroy();
+      await settled();
+      await s.close();
+    }
+  });
+
+  it("an IPv6 /64 is one source", async () => {
+    expect(cloudSourceKey("2001:db8:1:2::a")).toBe(cloudSourceKey("2001:db8:1:2:ffff:ffff:ffff:ffff"));
+    expect(cloudSourceKey("2001:0db8:0001:0002:0000:0000:0000:000a")).toBe(cloudSourceKey("2001:db8:1:2::1"));
+    expect(cloudSourceKey("2001:DB8:1:2::1")).toBe(cloudSourceKey("2001:db8:1:2::1"));
+    expect(cloudSourceKey("2001:db8:1:2::1%eth0")).toBe(cloudSourceKey("2001:db8:1:2::1"));
+    expect(cloudSourceKey("2001:db8:1:2::192.0.2.1")).toBe(cloudSourceKey("2001:db8:1:2::1"));
+    expect(cloudSourceKey("::1")).toBe(cloudSourceKey("::2"));
+    expect(cloudSourceKey("2001:db8:1:3::1")).not.toBe(cloudSourceKey("2001:db8:1:2::1"));
+    expect(cloudSourceKey("2001:db8::1")).not.toBe(cloudSourceKey("2001:db8:0:1::1"));
+    // IPv4, also when written as IPv4-mapped IPv6: one address, one source.
+    expect(cloudSourceKey("192.0.2.1")).not.toBe(cloudSourceKey("192.0.2.2"));
+    expect(cloudSourceKey("::ffff:192.0.2.1")).toBe(cloudSourceKey("192.0.2.1"));
+
+    const s = await start({ trusted: true });
+    const held: Exchange[] = [];
+    try {
+      for (const a of ["2001:db8:1:2::a", "2001:db8:1:2::b", "2001:db8:1:2:1::c", "2001:db8:1:2:ffff::d"]) held.push(stall(s.port, a));
+      await vi.waitFor(() => expect(cloudBodiesInFlight()).toBe(4));
+      expect(cloudBodySources()).toBe(1);
+      expect((await stall(s.port, "2001:db8:1:2:abcd::1").answer).status).toBe(503);
+      // The next /64 is another source.
+      held.push(stall(s.port, "2001:db8:1:3::1"));
+      await vi.waitFor(() => expect(cloudBodiesInFlight()).toBe(5));
+      expect(cloudBodySources()).toBe(2);
+    } finally {
+      for (const ex of held) ex.socket.destroy();
+      await settled();
+      await s.close();
+    }
+  });
+
+  it("the source table is empty after 1 000 aborted bodies from 50 sources", { timeout: 60_000 }, async () => {
+    const s = await start({ trusted: true });
+    try {
+      for (let round = 0; round < 20; round++) {
+        const batch = Array.from({ length: 50 }, (_, i) =>
+          stall(s.port, i % 5 === 0 ? `2001:db8:${i}::${round + 1}` : `192.0.2.${1 + i}`, i % 2 ? `/${ID}/aws` : `/${ID}/azure/abc`),
+        );
+        await vi.waitFor(() => expect(cloudBodiesInFlight()).toBe(50));
+        // Half reset, half closed with a FIN.
+        batch.forEach((ex, i) => (i % 2 ? ex.socket.destroy() : ex.socket.end()));
+        await vi.waitFor(() => expect(cloudBodiesInFlight()).toBe(0));
+        expect(cloudBodySources()).toBe(0);
+        for (const ex of batch) ex.socket.destroy();
+      }
+      await vi.waitFor(() => expect(s.events).toHaveLength(1_000));
+      for (const e of s.events) expect((detailOf(e)["cloud"] as { body: string }).body).toBe("incomplete");
+    } finally {
+      await s.close();
+    }
+    await settled();
+  });
+
+  it("a client that closes its side mid-body (a FIN, no reset) frees its slot at once", async () => {
+    // A request stream that only closes (destroyed without an error: no
+    // `end`, no `error`) frees its slot too, with no timer advanced. Over
+    // the wire a FIN mid-body also brings `aborted` and `error` (Node 26),
+    // so only this case shows the `close` listener is needed.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const stream = new Readable({ read() {} });
+      stream.push("{");
+      const reading = readCloudBody(Object.assign(stream, { method: "POST", headers: {} }) as unknown as http.IncomingMessage, "192.0.2.77");
+      await until(() => cloudBodiesInFlight() === 1);
+      expect(cloudBodySources()).toBe(1);
+      stream.destroy();
+      expect(await reading).toEqual({ state: "incomplete" });
+      expect(cloudBodiesInFlight()).toBe(0);
+      expect(cloudBodySources()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    const s = await start();
+    try {
+      // Fake timers: the deadline cannot be what frees the slot.
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const ex = open(s.port, head("POST", `/${ID}/azure/abc`, { "Content-Length": 100 }) + '{"data":', { hold: true });
+      await until(() => cloudBodiesInFlight() === 1);
+      ex.socket.end();
+      await until(() => cloudBodiesInFlight() === 0);
+      expect(cloudBodySources()).toBe(0);
+      vi.useRealTimers();
+      await vi.waitFor(() => expect(s.events).toHaveLength(1));
+      expect(detailOf(s.events[0])).toEqual({ cloud: { provider: "azure", body: "incomplete" }, cloud_secret: "abc" });
+      ex.socket.destroy();
+    } finally {
+      vi.useRealTimers();
+      await s.close();
+    }
+    await settled();
   });
 
   it("nested, __proto__ and constructor keys are ignored", async () => {
@@ -708,6 +857,70 @@ describe("the cloud paths over HTTP", () => {
     expect(pulled).toBe(0);
   });
 
+  it("a secret in another shape of a cloud path is never forwarded, and no body is read", async () => {
+    const s = await start();
+    try {
+      const proof = makeProof();
+      // [request path, what the client gets today, the forwarded path]
+      const cases: [string, number, string][] = [
+        [`/${ID}/azure/${proof}/x`, 200, `/${ID}/azure`],
+        [`/${ID}/azure/x/${proof}?q=${proof}`, 200, `/${ID}/azure`],
+        [`/${ID}/aws/${proof}`, 200, `/${ID}/aws`],
+        [`//${ID}/aws//${proof}/`, 200, `/${ID}/aws`],
+        // Not an id: answered as today; the cut is the same.
+        [`/NOT-AN-ID/azure/${proof}`, 200, `/NOT-AN-ID/azure`],
+      ];
+      for (const [path, status] of cases) {
+        const a = await post(s.port, path, JSON.stringify(azure()), { [CLOUD_SECRET_HEADER]: proof });
+        expect(a.status, path).toBe(status);
+        expect(a.body, path).not.toContain(proof);
+      }
+      // An absolute-form request line: answered as today (no cloud path), and cut the same.
+      const abs = await post(s.port, `http://${BASE}/${ID}/azure/${proof}/x`, "{}");
+      expect(abs.status).toBe(404);
+      await vi.waitFor(() => expect(s.events).toHaveLength(cases.length + 1));
+      expect(s.events.map((e) => e.http?.path)).toEqual([...cases.map((c) => c[2]), `/${ID}/azure`]);
+      for (const e of s.events) {
+        expect(JSON.stringify(e)).not.toContain(proof);
+        expect(e.detail).toBeUndefined();
+      }
+      expect(cloudBodiesInFlight()).toBe(0);
+    } finally {
+      await s.close();
+    }
+  });
+
+  it("a host label naming one token and a cloud path naming another: the secret is cut and not forwarded", async () => {
+    const A = "a2b3c4d5e6f7";
+    const s = await start();
+    try {
+      const proof = makeProof();
+      const a = await open(
+        s.port,
+        `POST /${ID}/azure/${proof} HTTP/1.1\r\nHost: ${A}.${BASE}\r\nContent-Length: 2\r\n\r\n{}`,
+      ).answer;
+      expect(a.status).toBe(200);
+      const b = await open(s.port, `POST /${ID}/aws HTTP/1.1\r\nHost: ${A}.${BASE}\r\n${CLOUD_SECRET_HEADER}: ${proof}\r\nContent-Length: 2\r\n\r\n{}`).answer;
+      expect(b.status).toBe(200);
+      // The same path on a host naming its own token is a cloud request.
+      const c = await open(s.port, `POST /${ID}/azure/${proof} HTTP/1.1\r\nHost: ${ID}.${BASE}\r\nContent-Length: 2\r\n\r\n{}`).answer;
+      expect(c.status).toBe(200);
+      await vi.waitFor(() => expect(s.events).toHaveLength(3));
+      // The event is for the host's token (the path's id is a candidate only on the base domain itself).
+      expect(s.events[0]!.tokenHint).toBe(A);
+      expect(s.events[0]!.http?.path).toBe(`/${ID}/azure`);
+      expect(s.events[1]!.http?.path).toBe(`/${ID}/aws`);
+      for (const e of s.events.slice(0, 2)) {
+        expect(JSON.stringify(e)).not.toContain(proof);
+        expect(e.detail).toBeUndefined();
+      }
+      expect(detailOf(s.events[2])).toEqual({ cloud: { provider: "azure", body: "read", azure: {} }, cloud_secret: proof });
+    } finally {
+      await s.close();
+    }
+    await settled();
+  });
+
   it("any other path still reads no body", async () => {
     const s = await start();
     try {
@@ -718,7 +931,8 @@ describe("the cloud paths over HTTP", () => {
       await vi.waitFor(() => expect(s.events).toHaveLength(2));
       expect(s.events[0]!.detail).toBeUndefined();
       expect(s.events[1]!.detail).toBeUndefined();
-      expect(s.events[1]!.http?.path).toBe(`/${ID}/aws/extra`);
+      // Cut after the provider segment (fix round 1), but no body is read.
+      expect(s.events[1]!.http?.path).toBe(`/${ID}/aws`);
       expect(cloudBodiesInFlight()).toBe(0);
     } finally {
       await s.close();
@@ -727,11 +941,13 @@ describe("the cloud paths over HTTP", () => {
 
   it("a throw in the cloud handler answers 400, makes no event, and the gateway keeps serving", async () => {
     let throwOnce = true;
-    const s = await start((e) => {
-      if (throwOnce && e.detail !== undefined) {
-        throwOnce = false;
-        throw new Error("boom");
-      }
+    const s = await start({
+      onEvent: (e) => {
+        if (throwOnce && e.detail !== undefined) {
+          throwOnce = false;
+          throw new Error("boom");
+        }
+      },
     });
     try {
       expect((await post(s.port, `/${ID}/aws`, JSON.stringify(aws()))).status).toBe(400);

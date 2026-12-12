@@ -4,7 +4,7 @@ import type { TriggerEvent } from "@f0/deception-shared";
 import { resolveClient } from "./client-ip.js";
 import { cap, capHeaders, MAX_HEADER_BYTES } from "./event-caps.js";
 import { CLOUD_SECRET_HEADER, EVENT_CAPS } from "@f0/deception-shared";
-import { cloudDetail, cloudPath, readCloudBody, type CloudPath } from "./cloud-body.js";
+import { cloudDetail, cloudPath, cloudPathPrefix, cloudSourceKey, readCloudBody, type CloudPath } from "./cloud-body.js";
 
 export interface HttpServerOptions {
   port: number;
@@ -87,10 +87,13 @@ export function startHttpServer(opts: HttpServerOptions): http.Server {
       req.headers["x-forwarded-for"],
       opts.trustedProxies,
     );
+    const hostLabels = extractTokenHints(host, opts.baseDomains);
+    // Under a cloud provider segment (`/<first>/aws`, `/<first>/azure`),
+    // nothing that follows is forwarded, whatever the shape.
+    const cloudPrefix = cloudPathPrefix(req.url ?? "/");
     const event: TriggerEvent = {
       kind: "http",
-      tokenHint:
-        extractTokenHints(host, opts.baseDomains)[0] ?? "",
+      tokenHint: hostLabels[0] ?? "",
       timestamp: new Date().toISOString(),
       sourceIp,
       // The peer's port belongs to the proxy when the address was forwarded.
@@ -98,7 +101,7 @@ export function startHttpServer(opts: HttpServerOptions): http.Server {
       http: {
         method: req.method ?? "?",
         host: host.slice(0, EVENT_CAPS.dnsName),
-        path: (req.url ?? "/").slice(0, EVENT_CAPS.path),
+        path: (cloudPrefix?.path ?? req.url ?? "/").slice(0, EVENT_CAPS.path),
         userAgent: cap(req.headers["user-agent"], EVENT_CAPS.headerValue),
         referer: cap(req.headers.referer, EVENT_CAPS.headerValue),
         acceptLanguage: cap(req.headers["accept-language"], EVENT_CAPS.headerValue),
@@ -108,10 +111,13 @@ export function startHttpServer(opts: HttpServerOptions): http.Server {
 
     // The two cloud paths are the only ones whose body is read; their
     // event waits for it. Everything else is as before: no body, the event
-    // first, then the artifact.
+    // first, then the artifact. A cloud path is one only when its token id
+    // is one the event can be for (a request to a base domain itself, or a
+    // host label naming the same id): an event on another host's token
+    // gets no body and no presented secret.
     const cloud = cloudPath(req.url ?? "/");
-    if (cloud) {
-      await serveCloud(req, res, cloud, event);
+    if (cloud && (opts.baseDomains.includes(host) || hostLabels.includes(cloud.tokenId))) {
+      await serveCloud(req, res, cloud, event, cloudSourceKey(sourceIp));
       return;
     }
 
@@ -144,9 +150,10 @@ export function startHttpServer(opts: HttpServerOptions): http.Server {
     res: http.ServerResponse,
     cloud: CloudPath,
     event: TriggerEvent,
+    sourceKey: string,
   ): Promise<void> {
     try {
-      const body = await readCloudBody(req);
+      const body = await readCloudBody(req, sourceKey);
       const presented = cloud.provider === "aws" ? headerText(req.headers[CLOUD_SECRET_HEADER]) : cloud.pathSecret;
       const cloudEvent: TriggerEvent = {
         ...event,

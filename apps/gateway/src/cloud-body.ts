@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import type http from "node:http";
+import { isIPv4, isIPv6 } from "node:net";
 import {
   CLOUD_BODY_LIMIT,
   CLOUD_FIELD_CAPS,
@@ -42,6 +43,13 @@ export const CLOUD_BODY_DEADLINE_MS = 10_000;
 /** Cloud bodies read at once, across the process. One more is answered 503, `incomplete`, unread. */
 export const MAX_CLOUD_BODIES_IN_FLIGHT = 64;
 
+/**
+ * Cloud bodies read at once from one source (an address, an IPv6 /64). One
+ * more is answered 503 like the global cap, so a single sender holding
+ * stalled bodies cannot take the slots a provider's events need.
+ */
+export const MAX_CLOUD_BODIES_PER_SOURCE = 4;
+
 /** At most this many `allOf` entries, and this many dimensions in all, are looked at in an Azure alert. */
 const AZURE_MAX_CONDITIONS = 16;
 const AZURE_MAX_DIMENSIONS = 32;
@@ -53,6 +61,28 @@ export interface CloudPath {
   pathSecret: string | null;
   /** `/<id>/<provider>`: what the event's `http.path` becomes (no secret, no query). */
   path: string;
+}
+
+/**
+ * Any path whose second segment is `aws` or `azure`, whatever follows (an
+ * absolute-form request line is read from its path): the path cut to its
+ * first two segments, `/<first>/<provider>`; else null. The listener
+ * forwards this in place of the request's path, so nothing after a cloud
+ * path's provider segment (a secret in a shape the provider never sends,
+ * a query) is ever forwarded. Empty segments are skipped, as everywhere.
+ */
+export function cloudPathPrefix(rawUrl: string): { provider: CloudProvider; path: string } | null {
+  let pathPart = rawUrl;
+  if (!pathPart.startsWith("/")) {
+    const m = /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*/i.exec(pathPart);
+    if (m === null) return null;
+    pathPart = pathPart.slice(m[0].length);
+  }
+  const q = pathPart.search(/[?#]/);
+  const segments = (q < 0 ? pathPart : pathPart.slice(0, q)).split("/").filter((s) => s !== "");
+  const [first, provider] = segments;
+  if (first === undefined || (provider !== "aws" && provider !== "azure")) return null;
+  return { provider, path: `/${first}/${provider}` };
 }
 
 /**
@@ -90,10 +120,62 @@ export interface CloudBodyRead {
 }
 
 let inFlight = 0;
+/** Bodies being read now, per source key. An entry is removed when it reaches 0, so it holds at most MAX_CLOUD_BODIES_IN_FLIGHT entries. */
+const perSource = new Map<string, number>();
 
 /** Bodies being read now (for tests and the in-flight cap). */
 export function cloudBodiesInFlight(): number {
   return inFlight;
+}
+
+/** Sources with a body being read now (for tests). */
+export function cloudBodySources(): number {
+  return perSource.size;
+}
+
+/** Eight 16-bit groups of a valid IPv6 address (no zone), or null. */
+function ipv6Groups(addr: string): number[] | null {
+  if (!isIPv6(addr)) return null;
+  let text = addr;
+  const tail: number[] = [];
+  const lastColon = text.lastIndexOf(":");
+  const last = text.slice(lastColon + 1);
+  if (last.includes(".")) {
+    // An embedded IPv4 tail (`::ffff:192.0.2.1`, `64:ff9b::192.0.2.1`): two groups.
+    if (!isIPv4(last)) return null;
+    const [a, b, c, d] = last.split(".").map(Number) as [number, number, number, number];
+    tail.push((a << 8) | b, (c << 8) | d);
+    text = text.slice(0, lastColon + 1);
+    if (!text.endsWith("::")) text = text.slice(0, -1);
+  }
+  const parse = (part: string): number[] => (part === "" ? [] : part.split(":").map((g) => parseInt(g, 16)));
+  const gap = text.indexOf("::");
+  let groups: number[];
+  if (gap < 0) {
+    groups = [...parse(text), ...tail];
+  } else {
+    const head = parse(text.slice(0, gap));
+    const rest = parse(text.slice(gap + 2));
+    const zeros = 8 - head.length - rest.length - tail.length;
+    if (zeros < 0) return null;
+    groups = [...head, ...new Array<number>(zeros).fill(0), ...rest, ...tail];
+  }
+  return groups.length === 8 && groups.every((g) => Number.isInteger(g) && g >= 0 && g <= 0xffff) ? groups : null;
+}
+
+/**
+ * The key the per-source cap counts under, from the client address the
+ * listener resolved (client-ip.ts, trusted proxies included): an IPv4
+ * address as it is (also when written IPv4-mapped), an IPv6 address by its
+ * /64, anything else as given, cut to 64 characters.
+ */
+export function cloudSourceKey(address: string): string {
+  const a = address.trim().toLowerCase();
+  const mapped = a.startsWith("::ffff:") ? a.slice(7) : a;
+  if (isIPv4(mapped)) return mapped;
+  const groups = ipv6Groups(a.split("%")[0] ?? "");
+  if (groups === null) return a.slice(0, 64);
+  return `${groups.slice(0, 4).map((g) => g.toString(16)).join(":")}::/64`;
 }
 
 type Collected = { kind: "whole"; bytes: Buffer } | { kind: "too_large" } | { kind: "incomplete"; timedOut: boolean };
@@ -147,9 +229,11 @@ function collect(req: http.IncomingMessage): Promise<Collected> {
 /**
  * A cloud path's body. Only a POST is read; any other method is `none`. A
  * declared length over the cap is `too_large` before a byte is read; with
- * MAX_CLOUD_BODIES_IN_FLIGHT already being read, `incomplete` unread.
+ * MAX_CLOUD_BODIES_IN_FLIGHT already being read, or
+ * MAX_CLOUD_BODIES_PER_SOURCE from `sourceKey` (cloudSourceKey), `incomplete`
+ * unread.
  */
-export async function readCloudBody(req: http.IncomingMessage): Promise<CloudBodyRead> {
+export async function readCloudBody(req: http.IncomingMessage, sourceKey?: string): Promise<CloudBodyRead> {
   if (req.method !== "POST") return { state: "none" };
   const declared = req.headers["content-length"];
   if (declared !== undefined) {
@@ -159,12 +243,20 @@ export async function readCloudBody(req: http.IncomingMessage): Promise<CloudBod
     if (!(n <= CLOUD_BODY_LIMIT)) return { state: "too_large", refusal: 413 };
   }
   if (inFlight >= MAX_CLOUD_BODIES_IN_FLIGHT) return { state: "incomplete", refusal: 503 };
+  const fromSource = sourceKey === undefined ? 0 : (perSource.get(sourceKey) ?? 0);
+  if (fromSource >= MAX_CLOUD_BODIES_PER_SOURCE) return { state: "incomplete", refusal: 503 };
   inFlight += 1;
+  if (sourceKey !== undefined) perSource.set(sourceKey, fromSource + 1);
   let got: Collected;
   try {
     got = await collect(req);
   } finally {
     inFlight -= 1;
+    if (sourceKey !== undefined) {
+      const left = (perSource.get(sourceKey) ?? 1) - 1;
+      if (left <= 0) perSource.delete(sourceKey);
+      else perSource.set(sourceKey, left);
+    }
   }
   if (got.kind === "too_large") return { state: "too_large", refusal: 413 };
   if (got.kind === "incomplete") return got.timedOut ? { state: "incomplete", refusal: 408 } : { state: "incomplete" };
