@@ -46,6 +46,15 @@ import {
   undeliveredFiles,
 } from "../decoy-files.js";
 import { dataFieldSize, deploymentSize, packAnswer } from "../heartbeat-answer.js";
+import type { Sealer } from "../sealing.js";
+import {
+  activeBreadcrumbCount,
+  applyRemovalResults,
+  breadcrumbSensors,
+  pendingRemovals,
+  recordBreadcrumbStates,
+} from "../breadcrumbs/deliver.js";
+import { orphanBreadcrumbsOfAgent } from "../breadcrumbs/store.js";
 
 const SENSOR_CONFIG_SCHEMA = z
   .array(
@@ -256,7 +265,7 @@ function storedHostWrites(reported: HostWriteStatus | undefined): string | null 
 }
 
 /** The stored host-write state, checked again; a value that is not one reads as null. */
-function readHostWrites(stored: string | null): HostWriteStatus | null {
+export function readHostWrites(stored: string | null): HostWriteStatus | null {
   if (stored === null) return null;
   let value: unknown;
   try {
@@ -277,6 +286,7 @@ export function registerAgentRoutes(
   app: FastifyInstance,
   db: Db,
   monitor: AgentMonitor,
+  sealer: Sealer,
   now: () => number = Date.now,
 ): void {
   // Per agent, the decoy files its last heartbeat left out (sensor, name,
@@ -288,6 +298,9 @@ export function registerAgentRoutes(
   // and the listing shows those files undelivered (agent_too_old). Kept in
   // memory: after a restart an agent shows it again from its next beat.
   const withoutDecoyHave = new Set<string>();
+  // Per agent, the breadcrumbs its last heartbeat left out for the 64-sensor
+  // cap, so each change is logged once.
+  const lastOverCap = new Map<string, string>();
 
   // Which refused enrollments get an audit row (RefusalAudit): one a minute
   // per address and hostname, five a minute per address, the rest counted
@@ -505,6 +518,7 @@ export function registerAgentRoutes(
     // (with the sensor_failed alerts it raises) commit together.
     const at = now();
     const atIso = new Date(at).toISOString();
+    let ignoredReports = 0;
     db.transaction((tx) => {
       tx.update(agents)
         .set({
@@ -545,8 +559,17 @@ export function registerAgentRoutes(
       // An absent list leaves the stored state alone.
       if (reported !== undefined) {
         monitor.recordSensorStates(agent.id, agent.hostname, reported, at, tx);
+        // Its breadcrumbs (ids brc_…): running is planted, failed refused.
+        ignoredReports += recordBreadcrumbStates(tx, agent, reported, new Date(at));
       }
+      // What became of the removals of earlier answers; only this agent's
+      // retiring breadcrumbs, by the removal id each was sent with.
+      ignoredReports += applyRemovalResults(tx, agent, body.data.removal_results ?? [], new Date(at));
     });
+    if (ignoredReports > 0) {
+      // A count only: the ids and texts are the agent's.
+      request.log.info(`agent ${agent.id}: ${ignoredReports} breadcrumb state or removal report(s) ignored (not its own, or not in a state they apply to)`);
+    }
 
     // Sensor configuration is fleet-managed via the console (DB-backed).
     // The agent echoes each sensor's id back in its state reports. A token
@@ -578,6 +601,23 @@ export function registerAgentRoutes(
         for (const u of delivered.undelivered) left.push(`sensor ${s.id} (${s.kind}) file "${u.name}": ${u.reason}`);
         return { ...s, config: delivered.config };
       });
+    // The agent's breadcrumbs follow its own sensors, as planted files, within
+    // the 64 an agent runs; a retiring one is not among them (the agent would
+    // refuse to remove a file a sensor of the same answer plants): its
+    // removal goes out instead.
+    const crumbs = breadcrumbSensors(db, sealer, agent, new Date(at), Number.MAX_SAFE_INTEGER);
+    const room = Math.max(0, MAX_AGENT_SENSORS - sensors.length);
+    const overCap = crumbs.slice(room).map((c) => c.id);
+    const overKey = overCap.join(",");
+    if (overKey !== (lastOverCap.get(agent.id) ?? "")) {
+      if (overCap.length === 0) lastOverCap.delete(agent.id);
+      else {
+        lastOverCap.set(agent.id, overKey);
+        request.log.warn(`agent ${agent.id}: breadcrumbs not delivered, over the ${MAX_AGENT_SENSORS} sensors an agent runs: ${overKey}`);
+      }
+    }
+    const delivered = [...sensors, ...crumbs.slice(0, room)];
+    const removals = pendingRemovals(db, agent.id);
     const leftKey = left.join("\n");
     if (leftKey !== (lastUndelivered.get(agent.id) ?? "")) {
       if (left.length === 0) lastUndelivered.delete(agent.id);
@@ -645,7 +685,9 @@ export function registerAgentRoutes(
     // rest go on later beats; an owed file left without its bytes is late,
     // not undelivered, and the agent asks for it again.
     const pollSeconds = pollIntervalSeconds();
-    const base = Buffer.byteLength(JSON.stringify({ poll_interval_seconds: pollSeconds, sensors, deployments: [] }));
+    const base = Buffer.byteLength(
+      JSON.stringify({ poll_interval_seconds: pollSeconds, sensors: delivered, deployments: [], removals }),
+    );
     const fit = packAnswer(
       base,
       deliverable.map(({ payloadLength, ...meta }, i) => deploymentSize(meta, payloadLength, i === 0)),
@@ -672,8 +714,9 @@ export function registerAgentRoutes(
 
     return reply.send({
       poll_interval_seconds: pollSeconds,
-      sensors,
+      sensors: delivered,
       deployments,
+      removals,
     });
   });
 
@@ -755,15 +798,24 @@ export function registerAgentRoutes(
     if (!db.select({ id: agents.id }).from(agents).where(eq(agents.id, id)).get()) {
       return reply.notFound("agent not found");
     }
-    db.transaction((tx) => {
+    const orphaned = db.transaction((tx) => {
       tx.delete(agentSensors).where(eq(agentSensors.agentId, id)).run();
       tx.delete(agents).where(eq(agents.id, id)).run();
       // No longer watched: what the monitor kept about it goes with it.
       monitor.forgetAgent(tx, id);
+      // Its breadcrumbs stay (they still attribute) and are orphaned: no
+      // agent is left to remove their files.
+      return orphanBreadcrumbsOfAgent(tx, id, new Date(now()));
     });
     lastUndelivered.delete(id);
     withoutDecoyHave.delete(id);
-    return reply.send({ ok: true });
+    lastOverCap.delete(id);
+    if (orphaned.length === 0) return reply.send({ ok: true });
+    const note =
+      `${orphaned.length} breadcrumb(s) planted by this agent are now orphaned: their files stay on its host, ` +
+      "and this console can no longer remove them; remove them on the host by hand (GET /api/v1/breadcrumbs lists their paths)";
+    request.audit.detail = { breadcrumbsOrphaned: orphaned.length, breadcrumbs: orphaned.slice(0, 64), note };
+    return reply.send({ ok: true, breadcrumbsOrphaned: orphaned.length, note });
   });
 
   // Replace the sensor set for an agent.
@@ -786,6 +838,14 @@ export function registerAgentRoutes(
       return reply.badRequest(describeIssues(parsed.error.issues));
     }
     request.audit.detail = sensorSaveDetail(parsed.data.sensors);
+    // Breadcrumbs are delivered beside the saved set and count toward its 64.
+    const crumbCount = activeBreadcrumbCount(db, id);
+    if (parsed.data.sensors.length + crumbCount > MAX_AGENT_SENSORS) {
+      return reply.badRequest(
+        `${parsed.data.sensors.length} sensors and ${crumbCount} breadcrumbs are over the ${MAX_AGENT_SENSORS} an agent runs; ` +
+          "retire breadcrumbs or remove sensors",
+      );
+    }
     // A planted_credential sensor writes its file at config.path: the host
     // path rules for the agent's platform must accept it. The whole set is
     // checked, so an entry saved before the rules (the console sends it back
@@ -988,7 +1048,7 @@ export function registerAgentRoutes(
  * Let the agent report against the token (POST /incidents). Kept when the
  * sensor or deployment that bound it goes; removed only with the agent.
  */
-function bindToken(tx: DbOrTx, agentId: string, tokenId: string, assignedAt: string): void {
+export function bindToken(tx: DbOrTx, agentId: string, tokenId: string, assignedAt: string): void {
   tx.insert(agentTokens).values({ agentId, tokenId, assignedAt }).onConflictDoNothing().run();
 }
 

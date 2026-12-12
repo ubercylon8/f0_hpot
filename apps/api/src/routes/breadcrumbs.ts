@@ -1,0 +1,442 @@
+/*
+ * Copyright 2026 The f0_hpot Authors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+import { and, count, eq } from "drizzle-orm";
+import type { FastifyInstance, FastifyReply } from "fastify";
+import { z } from "zod";
+import {
+  BREADCRUMB_TARGET_KINDS,
+  BREADCRUMB_USERNAME_PATTERN,
+  breadcrumbPlantSchema,
+  checkHostPath,
+  foldHostPathName,
+  hostPlatformOf,
+  MAX_AGENT_SENSORS,
+  smbShareNameSchema,
+  type HostPlatform,
+  type SensorKind,
+} from "@f0/deception-shared";
+import type { DbOrTx } from "../alerts/outbox.js";
+import { hostLabel } from "../alerts/render.js";
+import type { BreadcrumbKey } from "../breadcrumbs/keys.js";
+import { activeBreadcrumbCount, toBreadcrumbRow, toBreadcrumbRows } from "../breadcrumbs/deliver.js";
+import { checkRenderInput, renderBreadcrumb, type RenderInput } from "../breadcrumbs/render.js";
+import {
+  beginRetire,
+  BreadcrumbPasswordCollisionError,
+  breadcrumbPassword,
+  BreadcrumbUsernameInUseError,
+  findBreadcrumbByTargetUser,
+  getBreadcrumb,
+  insertBreadcrumb,
+  listBreadcrumbs,
+  pathsInUse,
+  type NewBreadcrumb,
+} from "../breadcrumbs/store.js";
+import { generatePassword, generateUsername, newSeed } from "../breadcrumbs/wording.js";
+import type { Db } from "../db/index.js";
+import { agents, agentSensors, tokens } from "../db/schema.js";
+import { newTokenId } from "../ids.js";
+import { revealLimiter } from "../reveal-limit.js";
+import { SealError, type Sealer } from "../sealing.js";
+import { bindToken, hostPathRefusal, readHostWrites } from "./agents.js";
+
+/**
+ * The version of the templates (render.ts, wording.ts) a breadcrumb is
+ * rendered with, stored with its file. The file is rendered once, here, and
+ * delivered as stored: a later template change cannot alter the bytes of a
+ * planted breadcrumb. Raise it when the templates change.
+ */
+export const RENDER_TEMPLATE_VERSION = 1;
+
+/** The port each honeypot sensor listens on when its config names none (the agent's defaults, agent/internal/sensors). */
+const AGENT_DEFAULT_PORT: Partial<Record<SensorKind, number>> = { ssh: 2222, rdp: 3389, smb: 445, http_login: 8081 };
+
+/** How many passwords are drawn for one the templates take (all are, unless the generator and the templates disagree). */
+const PASSWORD_TRIES = 8;
+
+/** How many generated user names are tried before a plant asks for one. */
+const USERNAME_DRAWS = 8;
+
+const idParam = (request: { params: unknown }): string => (request.params as { id: string }).id;
+
+/** A refusal: `{ error, message }` with its status; the code is also in the audit row. */
+function refuse(
+  reply: FastifyReply,
+  request: { audit: { detail?: Record<string, unknown> } },
+  status: number,
+  error: string,
+  message: string,
+) {
+  request.audit.detail = { ...request.audit.detail, error };
+  return reply.code(status).send({ error, message });
+}
+
+/** A path in the form two paths of one agent are compared in: the rule's normal form, case-folded off Unix. */
+function comparablePath(platform: HostPlatform, path: string): string {
+  const checked = checkHostPath(platform, path);
+  const normal = checked.ok ? checked.path : path;
+  return platform === "unix" ? normal : foldHostPathName(normal);
+}
+
+/** How many sensors the agent has saved. */
+const sensorsOf = (db: DbOrTx, agentId: string): number =>
+  db.select({ n: count() }).from(agentSensors).where(eq(agentSensors.agentId, agentId)).get()?.n ?? 0;
+
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+
+/**
+ * Plant, list, retire and reveal breadcrumbs.
+ *
+ * - The password is generated here and never accepted; after the plant it
+ *   leaves the API only through the reveal (credentials:reveal, audited
+ *   before it is sent, limited with the incident reveals) and, inside the
+ *   rendered file, through the heartbeat to the planting agent alone.
+ * - Lists and single reads carry no password, file, HMAC or key id.
+ * - A breadcrumb's file is rendered once, here, from values each checked to
+ *   need no quoting (checkRenderInput): a host name the agent reported is
+ *   agent-controlled text and is refused, with a 400 asking for
+ *   `targetHost`, when it is not a plain host name.
+ */
+export function registerBreadcrumbRoutes(
+  app: FastifyInstance,
+  db: Db,
+  sealer: Sealer,
+  key: BreadcrumbKey,
+  now: () => number = Date.now,
+): void {
+  app.post(
+    "/api/v1/agents/:id/breadcrumbs",
+    { config: { permission: "agents:write", audit: "breadcrumb.plant" } },
+    async (request, reply) => {
+      const agentId = idParam(request);
+      request.audit.target = { type: "agent", id: agentId };
+      const parsed = breadcrumbPlantSchema.safeParse(request.body);
+      if (!parsed.success) {
+        const issues = parsed.error.issues.slice(0, 3).map((i) => `${i.path.join(".") || "body"}: ${i.message}`);
+        return refuse(reply, request, 400, "invalid_request", issues.join("; "));
+      }
+      const plant = parsed.data;
+
+      const agent = db
+        .select({ id: agents.id, hostname: agents.hostname, platform: agents.platform, hostWrites: agents.hostWrites })
+        .from(agents)
+        .where(eq(agents.id, agentId))
+        .get();
+      if (!agent) return reply.notFound("agent not found");
+      const platform = hostPlatformOf(agent.platform);
+      if (platform === null) {
+        const refused = hostPathRefusal(agent.platform, plant.path);
+        return refuse(reply, request, 409, "platform_unknown", refused?.body.message ?? "this agent's platform is not covered");
+      }
+      const hostWrites = readHostWrites(agent.hostWrites);
+      if (hostWrites === null) {
+        return refuse(
+          reply,
+          request,
+          409,
+          "agent_too_old",
+          "this agent has not reported a host-write record: it is of a release that cannot plant a file create-only; upgrade it",
+        );
+      }
+      if (hostWrites.state !== "ok") {
+        return refuse(
+          reply,
+          request,
+          409,
+          "host_writes_unavailable",
+          `this agent's host writer reports "${hostWrites.state}": it plants nothing until that is resolved`,
+        );
+      }
+      const pathRefused = hostPathRefusal(agent.platform, plant.path);
+      if (pathRefused !== null) {
+        request.audit.detail = { reason: pathRefused.body.reason ?? pathRefused.body.error };
+        return refuse(reply, request, pathRefused.status, pathRefused.body.error, pathRefused.body.message);
+      }
+      const wanted = comparablePath(platform, plant.path);
+      const plantedPaths = db
+        .select({ kind: agentSensors.kind, config: agentSensors.config })
+        .from(agentSensors)
+        .where(and(eq(agentSensors.agentId, agent.id), eq(agentSensors.kind, "planted_credential")))
+        .all()
+        .flatMap((s) => (isRecord(s.config) && typeof s.config["path"] === "string" ? [s.config["path"]] : []));
+      if ([...pathsInUse(db, agent.id), ...plantedPaths].some((p) => comparablePath(platform, p) === wanted)) {
+        return refuse(reply, request, 409, "path_in_use", "a breadcrumb or a planted file of this agent is already at this path");
+      }
+
+      // The target: a honeypot sensor of an enrolled agent, by its token.
+      const targetAgent = db
+        .select({ id: agents.id, hostname: agents.hostname })
+        .from(agents)
+        .where(eq(agents.id, plant.target.agentId))
+        .get();
+      const targetSensor = targetAgent
+        ? db
+            .select({ kind: agentSensors.kind, enabled: agentSensors.enabled, config: agentSensors.config })
+            .from(agentSensors)
+            .where(eq(agentSensors.agentId, targetAgent.id))
+            .all()
+            .find((s) => isRecord(s.config) && s.config["token_id"] === plant.target.tokenId)
+        : undefined;
+      if (!targetAgent || !targetSensor) {
+        return refuse(reply, request, 400, "target_invalid", "no sensor of the target agent carries this token");
+      }
+      const targetKind = targetSensor.kind as SensorKind;
+      if (!BREADCRUMB_TARGET_KINDS[plant.kind].includes(targetKind)) {
+        return refuse(
+          reply,
+          request,
+          400,
+          "target_invalid",
+          `a ${plant.kind} breadcrumb cannot point at a ${targetKind} sensor (it can at: ${BREADCRUMB_TARGET_KINDS[plant.kind].join(", ")})`,
+        );
+      }
+      if (!targetSensor.enabled) {
+        return refuse(reply, request, 400, "target_invalid", "the target sensor is disabled: nothing would answer the credential");
+      }
+      const config = isRecord(targetSensor.config) ? targetSensor.config : {};
+      const share =
+        targetKind === "smb" && smbShareNameSchema.safeParse(config["share"]).success ? (config["share"] as string) : null;
+      if (plant.kind === "script" && targetKind === "smb" && share === null) {
+        return refuse(reply, request, 400, "target_invalid", "a script for an smb sensor needs the sensor to serve a share");
+      }
+      const rawPort = config["port"];
+      const port = typeof rawPort === "number" ? Math.trunc(rawPort) : (AGENT_DEFAULT_PORT[targetKind] ?? 0);
+      if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        return refuse(reply, request, 400, "target_invalid", "the target sensor's port is not 1 to 65535");
+      }
+      const rawDomain = typeof config["domain"] === "string" ? config["domain"].trim() : "";
+      const domain =
+        (targetKind === "smb" || targetKind === "rdp") && rawDomain !== "" && rawDomain.toUpperCase() !== "WORKGROUP"
+          ? rawDomain
+          : null;
+
+      // The 64 sensors an agent runs: its own and its delivered breadcrumbs.
+      const sensorCount = sensorsOf(db, agent.id);
+      const crumbCount = activeBreadcrumbCount(db, agent.id);
+      if (sensorCount + crumbCount >= MAX_AGENT_SENSORS) {
+        return refuse(
+          reply,
+          request,
+          409,
+          "sensor_cap",
+          `this agent runs ${sensorCount} sensors and ${crumbCount} breadcrumbs, the ${MAX_AGENT_SENSORS} it can: retire a breadcrumb or remove a sensor first`,
+        );
+      }
+
+      // The user name: given, or drawn from a fresh seed until one is free on the target.
+      let seed = newSeed();
+      let username = plant.username;
+      if (username !== undefined) {
+        if (findBreadcrumbByTargetUser(db, plant.target.tokenId, username)) {
+          return refuse(reply, request, 409, "username_in_use", "this user name is already planted for this target");
+        }
+      } else {
+        for (let i = 0; i < USERNAME_DRAWS && username === undefined; i++) {
+          if (i > 0) seed = newSeed();
+          const drawn = generateUsername(seed, platform);
+          if (BREADCRUMB_USERNAME_PATTERN.test(drawn) && !findBreadcrumbByTargetUser(db, plant.target.tokenId, drawn)) {
+            username = drawn;
+          }
+        }
+        if (username === undefined) {
+          return refuse(reply, request, 409, "username_in_use", "no free user name was drawn for this target: give one");
+        }
+      }
+
+      const fromAgent = plant.targetHost === undefined;
+      const targetHost = plant.targetHost ?? targetAgent.hostname;
+      const renderInput: Omit<RenderInput, "password"> = {
+        kind: plant.kind,
+        platform,
+        seed,
+        username,
+        domain,
+        targetHost,
+        targetPort: port,
+        targetKind,
+        targetShare: share,
+      };
+      // Every value is checked now, with passwords of the generated kind, so
+      // nothing can fail later while a heartbeat is being built. The password
+      // stored is one the templates take (drawn again if not, a few times).
+      const usablePassword = (): { password: string | null; refusal: string | null } => {
+        let refusal: string | null = null;
+        for (let i = 0; i < PASSWORD_TRIES; i++) {
+          const password = generatePassword();
+          refusal = checkRenderInput({ ...renderInput, password });
+          if (refusal === null) return { password, refusal };
+        }
+        return { password: null, refusal };
+      };
+      const renderRefusal = usablePassword().refusal;
+      if (renderRefusal !== null) {
+        return refuse(
+          reply,
+          request,
+          400,
+          "render_refused",
+          fromAgent && renderRefusal.startsWith("the target host")
+            ? `${renderRefusal}: the target agent's reported host name cannot be written into the file; give targetHost`
+            : renderRefusal,
+        );
+      }
+
+      const at = new Date(now());
+      const atIso = at.toISOString();
+      const host = hostLabel(agent.hostname);
+      let row;
+      try {
+        row = db.transaction((tx) => {
+          // Checked again inside the write: nothing may have changed, but the
+          // cap is the agent's to keep.
+          if (sensorsOf(tx, agent.id) + activeBreadcrumbCount(tx, agent.id) >= MAX_AGENT_SENSORS) {
+            return null;
+          }
+          const tokenId = newTokenId();
+          tx.insert(tokens)
+            .values({
+              id: tokenId,
+              type: "honeypot",
+              memo: `${host} · breadcrumb ${plant.kind}`,
+              status: "active",
+              config: { sensor: "planted_credential", host },
+              createdAt: atIso,
+            })
+            .run();
+          // The agent reports reads of the planted file against this token.
+          bindToken(tx, agent.id, tokenId, atIso);
+          const input: NewBreadcrumb = {
+            agentId: agent.id,
+            hostname: agent.hostname,
+            platform,
+            kind: plant.kind,
+            path: plant.path,
+            tokenId,
+            targetAgentId: targetAgent.id,
+            targetTokenId: plant.target.tokenId,
+            targetKind,
+            targetHost,
+            targetPort: port,
+            targetShare: share,
+            username: username as string,
+            domain,
+            seed,
+          };
+          const generate = () => {
+            const drawn = usablePassword().password;
+            if (drawn === null) throw new Error("the generator made no password the templates take");
+            return drawn;
+          };
+          return insertBreadcrumb(tx, sealer, key, input, at, generate, {
+            version: RENDER_TEMPLATE_VERSION,
+            render: (password) => renderBreadcrumb({ ...renderInput, password }),
+          });
+        });
+      } catch (err) {
+        if (err instanceof BreadcrumbUsernameInUseError) {
+          return refuse(reply, request, 409, "username_in_use", "this user name is already planted for this target");
+        }
+        if (err instanceof BreadcrumbPasswordCollisionError) {
+          return refuse(reply, request, 409, "password_collision", "no unused password was drawn; try again");
+        }
+        throw err;
+      }
+      if (row === null) {
+        return refuse(reply, request, 409, "sensor_cap", `this agent already runs the ${MAX_AGENT_SENSORS} sensors it can`);
+      }
+      request.audit.target = { type: "breadcrumb", id: row.id };
+      request.audit.detail = { agentId: agent.id, kind: plant.kind, path: plant.path, targetTokenId: plant.target.tokenId, username };
+      return reply.code(201).send(toBreadcrumbRow(db, row));
+    },
+  );
+
+  app.get("/api/v1/agents/:id/breadcrumbs", { config: { permission: "read" } }, async (request) => {
+    return toBreadcrumbRows(db, listBreadcrumbs(db, { agentId: idParam(request) }));
+  });
+
+  app.get("/api/v1/breadcrumbs", { config: { permission: "read" } }, async (request, reply) => {
+    const query = z.object({ agent: z.string().min(1).max(64).optional() }).safeParse(request.query);
+    if (!query.success) return reply.badRequest("agent: an agent id");
+    return toBreadcrumbRows(db, listBreadcrumbs(db, query.data.agent === undefined ? {} : { agentId: query.data.agent }));
+  });
+
+  app.post(
+    "/api/v1/breadcrumbs/:id/retire",
+    { config: { permission: "agents:write", audit: "breadcrumb.retire" } },
+    async (request, reply) => {
+      const id = idParam(request);
+      const row = getBreadcrumb(db, id);
+      if (!row) return reply.notFound("breadcrumb not found");
+      request.audit.detail = { from: row.state, agentId: row.agentId, path: row.path };
+      switch (row.state) {
+        case "retiring":
+          // Asked already: the removal is on its way.
+          return reply.send(toBreadcrumbRow(db, row));
+        case "retired":
+          return refuse(reply, request, 409, "already_retired", "this breadcrumb is retired already");
+        case "orphaned":
+          return refuse(
+            reply,
+            request,
+            409,
+            "orphaned",
+            "the agent that planted this breadcrumb was removed: no agent can remove its file, which stays on its host until it is removed there by hand",
+          );
+      }
+      const removal = beginRetire(db, id, new Date(now()), { agentId: row.agentId });
+      if (removal === null) {
+        return refuse(reply, request, 409, "state_changed", "this breadcrumb changed state meanwhile; read it again");
+      }
+      const updated = getBreadcrumb(db, id);
+      if (!updated) return reply.notFound("breadcrumb not found");
+      return reply.send(toBreadcrumbRow(db, updated));
+    },
+  );
+
+  // The one way a breadcrumb's password leaves the API on its own, as the
+  // incident reveal does (routes/tokens.ts): credentials:reveal, limited per
+  // principal together with the incident reveals, never cached, and the
+  // audit row (without the value) written before the value is sent; a
+  // reveal that cannot be recorded sends none.
+  app.post(
+    "/api/v1/breadcrumbs/:id/reveal",
+    { config: { permission: "credentials:reveal", audit: "breadcrumb.reveal" } },
+    async (request, reply) => {
+      reply.header("cache-control", "no-store");
+      const id = idParam(request);
+      request.audit.target = { type: "breadcrumb", id };
+      const limit = await revealLimiter(app)(request);
+      if (!limit.isAllowed && limit.isExceeded) {
+        reply.header("retry-after", String(limit.ttlInSeconds));
+        return reply.code(429).send({ error: "rate_limited" });
+      }
+      const row = getBreadcrumb(db, id);
+      if (!row) return reply.code(404).send({ error: "not_found", message: "breadcrumb not found" });
+      let password: string | null;
+      try {
+        password = breadcrumbPassword(db, sealer, id);
+      } catch (err) {
+        if (!(err instanceof SealError)) throw err;
+        app.log.error({ breadcrumb: id }, "a breadcrumb's password could not be opened");
+        return reply.code(500).send({ error: "secret_unreadable" });
+      }
+      if (password === null) return reply.code(404).send({ error: "not_found", message: "breadcrumb not found" });
+      request.audit.detail = { kind: row.kind, agentId: row.agentId, targetTokenId: row.targetTokenId, state: row.state };
+      let recorded = false;
+      try {
+        recorded = request.recordAuditNow(200);
+      } catch (err) {
+        request.log.error({ err, route: request.routeOptions.url ?? null }, "audit log write failed: nothing was revealed");
+      }
+      if (!recorded) {
+        return reply.code(500).send({
+          error: "audit_unavailable",
+          message: "The reveal could not be recorded in the audit log, so nothing was revealed.",
+        });
+      }
+      return reply.send({ password });
+    },
+  );
+}

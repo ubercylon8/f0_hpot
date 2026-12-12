@@ -4,7 +4,13 @@
  */
 import { and, asc, count, desc, eq, gt, inArray, isNotNull, isNull, lte, ne, notInArray, sql } from "drizzle-orm";
 import { check, index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
-import type { HostPlatform } from "@f0/deception-shared";
+import {
+  breadcrumbStateSchema,
+  DELIVERED_BREADCRUMB_STATES,
+  RETIRABLE_BREADCRUMB_STATES,
+  type BreadcrumbState as SharedBreadcrumbState,
+  type HostPlatform,
+} from "@f0/deception-shared";
 import type { DbOrTx } from "../alerts/outbox.js";
 import { recordAudit, SYSTEM_ACTOR } from "../audit.js";
 import type { Db } from "../db/index.js";
@@ -21,11 +27,20 @@ import { BREADCRUMB_KEY_STATE, isMasterDerived, passwordHmac, type BreadcrumbKey
  *
  * - The password is generated, never given: insertBreadcrumb takes the
  *   other fields and a generator, and draws the password itself.
- * - Every reader returns a BreadcrumbRecord, which has no password, HMAC
- *   or key id, except breadcrumbPassword, the one function that opens a
- *   password. Its callers: the reveal route, behind `credentials:reveal`;
- *   the delivery of the breadcrumb's content to the agent that plants it;
- *   the NTLM check at ingest, which compares and returns nothing.
+ * - Every reader returns a BreadcrumbRecord, which has no password, HMAC,
+ *   key id or content, except two functions. breadcrumbPassword, the one
+ *   function that opens a password; its callers: the reveal route, behind
+ *   `credentials:reveal`, and (Task 10) the NTLM check at ingest, which
+ *   compares and returns nothing. breadcrumbContentForAgent, which opens the
+ *   rendered file (it holds the password for most kinds) for the agent that
+ *   plants it and no other; its one caller is the heartbeat delivery
+ *   (deliver.ts). A test holds both to those callers.
+ * - The file is rendered once, when the breadcrumb is planted, and stored
+ *   sealed with its template version: delivery never renders again, so a
+ *   later change to a template or a word list cannot change the bytes of a
+ *   planted file (the agent would refuse its own file as changed).
+ * - State changes follow BREADCRUMB_TRANSITIONS, and each names the agent
+ *   and the states it may start from.
  * - Two rows under one key never share a password: the HMAC's index is
  *   unique, and a draw that repeats a stored password is drawn again.
  * - At every start rekeyBreadcrumbs moves rows to the current HMAC key and
@@ -61,6 +76,13 @@ import { BREADCRUMB_KEY_STATE, isMasterDerived, passwordHmac, type BreadcrumbKey
  *   `username_folded` equals it (it is the column the lookups and the
  *   per-target unique index use, and captured names are folded to ASCII
  *   lower case before they are compared with it).
+ * - `content`: the rendered file, sealed (`breadcrumbs.content:<id>`,
+ *   SEALED_COLUMNS); null for a row stored before files were stored (such a
+ *   row is never delivered). `template_version`: RENDER_TEMPLATE_VERSION of
+ *   the renderer that made it.
+ * - `removal_id`: set each time the row becomes `retiring`; the removal the
+ *   heartbeat sends carries it, and only a result naming it settles the row,
+ *   so a result of an earlier attempt, repeated or replayed, changes nothing.
  */
 const breadcrumbs = sqliteTable(
   "breadcrumbs",
@@ -91,6 +113,9 @@ const breadcrumbs = sqliteTable(
     stateAt: text("state_at"),
     createdAt: text("created_at").notNull(),
     retiredAt: text("retired_at"),
+    content: text("content"),
+    templateVersion: integer("template_version"),
+    removalId: text("removal_id"),
   },
   (t) => [
     uniqueIndex("breadcrumbs_target_username_idx").on(t.targetTokenId, t.usernameFolded),
@@ -108,16 +133,8 @@ const breadcrumbs = sqliteTable(
   ],
 );
 
-export const BREADCRUMB_STATES = [
-  "pending",
-  "planted",
-  "refused",
-  "retiring",
-  "retired",
-  "retire_refused",
-  "orphaned",
-] as const;
-export type BreadcrumbState = (typeof BREADCRUMB_STATES)[number];
+export const BREADCRUMB_STATES = breadcrumbStateSchema.options;
+export type BreadcrumbState = SharedBreadcrumbState;
 
 /** Why a row's password is unusable for a match (`password_unusable`). */
 export type UnusableReason =
@@ -129,7 +146,7 @@ export type UnusableReason =
   | "shared_password";
 
 /** A breadcrumb as every reader but breadcrumbPassword sees it: no password, HMAC or key id. */
-export type BreadcrumbRecord = Omit<typeof breadcrumbs.$inferSelect, "password" | "passwordHmac" | "hmacKeyId">;
+export type BreadcrumbRecord = Omit<typeof breadcrumbs.$inferSelect, "password" | "passwordHmac" | "hmacKeyId" | "content">;
 
 /** The columns of a BreadcrumbRecord; adding a secret column here is a type error. */
 const RECORD_COLUMNS = {
@@ -156,6 +173,8 @@ const RECORD_COLUMNS = {
   stateAt: breadcrumbs.stateAt,
   createdAt: breadcrumbs.createdAt,
   retiredAt: breadcrumbs.retiredAt,
+  templateVersion: breadcrumbs.templateVersion,
+  removalId: breadcrumbs.removalId,
 } satisfies { [K in keyof BreadcrumbRecord]: (typeof breadcrumbs)[K] };
 
 // ---------------------------------------------------------------------------
@@ -186,6 +205,18 @@ export interface NewBreadcrumb {
 
 /** Draws a fresh password from cryptographic randomness. */
 export type PasswordGenerator = () => string;
+
+/**
+ * Renders the breadcrumb's file once its password is drawn (render.ts); the
+ * file is stored sealed with `version`, and never rendered again.
+ */
+export interface BreadcrumbRenderer {
+  version: number;
+  render(password: string): string;
+}
+
+/** The most bytes of UTF-8 a stored file may hold (render.ts: BREADCRUMB_MAX_BYTES). */
+export const MAX_CONTENT_BYTES = 8192;
 
 /** Draws per insert: the first, and at most three more while the draw repeats a stored password. */
 export const PASSWORD_DRAWS = 4;
@@ -231,11 +262,13 @@ function uniqueIndexHit(err: unknown): "password" | "username" | null {
 
 /**
  * Store a new breadcrumb, state `pending`, with a password drawn from
- * `generate`, sealed, and HMAC'd under `key`. A draw that another row
- * already holds is drawn again, PASSWORD_DRAWS times in all, then
- * BreadcrumbPasswordCollisionError. The same user name already planted for
- * the same target is BreadcrumbUsernameInUseError. Nothing is stored when it
- * throws. Run it inside the caller's transaction when other rows go with it.
+ * `generate`, sealed, and HMAC'd under `key`, and, given a `renderer`, the
+ * file it renders with that password, sealed, with the renderer's version.
+ * A draw that another row already holds is drawn again, PASSWORD_DRAWS times
+ * in all, then BreadcrumbPasswordCollisionError. The same user name already
+ * planted for the same target is BreadcrumbUsernameInUseError. Nothing is
+ * stored when it throws. Run it inside the caller's transaction when other
+ * rows go with it.
  */
 export function insertBreadcrumb(
   db: DbOrTx,
@@ -244,7 +277,11 @@ export function insertBreadcrumb(
   input: NewBreadcrumb,
   now: Date,
   generate: PasswordGenerator,
+  renderer?: BreadcrumbRenderer,
 ): BreadcrumbRecord {
+  if (renderer !== undefined && (!Number.isSafeInteger(renderer.version) || renderer.version < 1)) {
+    throw new Error("a breadcrumb's template version is a positive integer");
+  }
   if (!SEED.test(input.seed)) throw new Error("a breadcrumb's seed is 32 lower-case hex characters");
   if (!BREADCRUMB_USERNAME.test(input.username)) {
     throw new Error("a breadcrumb's user name is 3 to 32 of a-z, 0-9, '.', '_' and '-'");
@@ -281,12 +318,27 @@ export function insertBreadcrumb(
     if (typeof password !== "string" || !PLAUSIBLE_PASSWORD.test(password) || password.startsWith(SEALED_PREFIX.slice(0, 6))) {
       throw new Error("the generated password is not 12 to 128 printable ASCII characters without a space, or looks sealed");
     }
+    let content: string | null = null;
+    if (renderer !== undefined) {
+      const rendered: unknown = renderer.render(password);
+      if (
+        typeof rendered !== "string" ||
+        rendered.length === 0 ||
+        Buffer.byteLength(rendered, "utf8") > MAX_CONTENT_BYTES ||
+        rendered.startsWith(SEALED_PREFIX.slice(0, 6))
+      ) {
+        throw new Error(`the rendered file is not 1 to ${MAX_CONTENT_BYTES} bytes, or looks sealed`);
+      }
+      content = sealer.seal(rendered, aadFor("breadcrumbs", "content", id));
+    }
     try {
       db.insert(breadcrumbs)
         .values({
           ...row,
           password: sealer.seal(password, aadFor("breadcrumbs", "password", id)),
           passwordHmac: passwordHmac(key, password),
+          content,
+          templateVersion: renderer?.version ?? null,
         })
         .run();
     } catch (err) {
@@ -389,17 +441,114 @@ export function passwordCandidatesByUsername(
 export const MAX_STATE_ERROR = 500;
 
 /**
- * Set a breadcrumb's state, its error (null clears it; cut to
- * MAX_STATE_ERROR) and `state_at`; `retired` also sets `retired_at`. With
- * `only.agentId`, only a row of that agent changes; with `only.from`, only
- * a row in one of those states. Returns whether a row changed.
+ * The state changes a breadcrumb may make, from each state. `retiring` is
+ * entered only through beginRetire (which sets the removal id) and
+ * `orphaned` only through orphanBreadcrumbsOfAgent; `retired` and
+ * `orphaned` are final.
+ *
+ * - pending, planted, refused: delivered to the planting agent as a planted
+ *   file; the agent's report moves it between planted (`running`) and
+ *   refused (`failed`, with the agent's error).
+ * - retiring: no longer delivered; a removal goes out with its removal id.
+ * - retired (removed, or nothing there) and retire_refused (the agent left
+ *   the file: changed, not its own, refused), from the removal's result.
+ * - orphaned: the planting agent was removed; no agent can remove the file.
+ */
+export const BREADCRUMB_TRANSITIONS: Readonly<Record<BreadcrumbState, readonly BreadcrumbState[]>> = {
+  pending: ["planted", "refused", "retiring", "orphaned"],
+  planted: ["refused", "retiring", "orphaned"],
+  refused: ["planted", "refused", "retiring", "orphaned"],
+  retiring: ["retired", "retire_refused", "orphaned"],
+  retire_refused: ["retiring", "orphaned"],
+  retired: [],
+  orphaned: [],
+};
+
+/** The states a breadcrumb is delivered to its agent in (as a planted file). */
+export const DELIVERED_STATES: readonly BreadcrumbState[] = DELIVERED_BREADCRUMB_STATES;
+/** The states an operator may retire a breadcrumb from. */
+export const RETIRABLE_STATES: readonly BreadcrumbState[] = RETIRABLE_BREADCRUMB_STATES;
+
+/** A change setBreadcrumbState makes: the ones an agent's report causes. */
+export type ReportedState = "planted" | "refused";
+
+function assertTransitions(from: readonly BreadcrumbState[], to: BreadcrumbState): void {
+  if (from.length === 0) throw new Error("a state change names the states it may start from");
+  for (const f of from) {
+    if (!BREADCRUMB_TRANSITIONS[f].includes(to)) throw new Error(`a breadcrumb does not go from ${f} to ${to}`);
+  }
+}
+
+/**
+ * Set a delivered breadcrumb's state as its agent reports it: `planted` or
+ * `refused`, its error (null clears it; cut to MAX_STATE_ERROR) and
+ * `state_at`. Only a row of `only.agentId` in one of `only.from` changes,
+ * and each of `only.from` must be allowed to go to the new state
+ * (BREADCRUMB_TRANSITIONS; a programming error throws). Returns whether a
+ * row changed.
  */
 export function setBreadcrumbState(
   db: DbOrTx,
   id: string,
-  change: { state: BreadcrumbState; error?: string | null; at: Date },
-  only: { agentId?: string; from?: readonly BreadcrumbState[] } = {},
+  change: { state: ReportedState; error?: string | null; at: Date },
+  only: { agentId: string; from: readonly BreadcrumbState[] },
 ): boolean {
+  assertTransitions(only.from, change.state);
+  const result = db
+    .update(breadcrumbs)
+    .set({
+      state: change.state,
+      stateError: change.error == null ? null : change.error.slice(0, MAX_STATE_ERROR),
+      stateAt: change.at.toISOString(),
+    })
+    .where(and(eq(breadcrumbs.id, id), eq(breadcrumbs.agentId, only.agentId), inArray(breadcrumbs.state, [...only.from])))
+    .run();
+  return result.changes > 0;
+}
+
+/**
+ * The operator's retire: a row of `only.agentId` in a RETIRABLE_STATES state
+ * becomes `retiring`, with a new removal id and no error. Returns the
+ * removal id, or null when no row changed.
+ */
+export function beginRetire(db: DbOrTx, id: string, at: Date, only: { agentId: string }): string | null {
+  const removalId = newId("rmv");
+  const result = db
+    .update(breadcrumbs)
+    .set({ state: "retiring", stateError: null, stateAt: at.toISOString(), removalId })
+    .where(and(eq(breadcrumbs.id, id), eq(breadcrumbs.agentId, only.agentId), inArray(breadcrumbs.state, [...RETIRABLE_STATES])))
+    .run();
+  return result.changes > 0 ? removalId : null;
+}
+
+/** The removals owed to an agent: its `retiring` rows, longest waiting first, at most `limit`. */
+export function listRemovals(db: DbOrTx, agentId: string, limit: number): { id: string; breadcrumbId: string; path: string }[] {
+  return db
+    .select({ id: breadcrumbs.removalId, breadcrumbId: breadcrumbs.id, path: breadcrumbs.path })
+    .from(breadcrumbs)
+    .where(and(eq(breadcrumbs.agentId, agentId), eq(breadcrumbs.state, "retiring"), isNotNull(breadcrumbs.removalId)))
+    .orderBy(asc(breadcrumbs.stateAt), asc(breadcrumbs.id))
+    .limit(Math.max(0, Math.floor(limit)))
+    .all()
+    .flatMap((r) => (r.id === null ? [] : [{ id: r.id, breadcrumbId: r.breadcrumbId, path: r.path }]));
+}
+
+/**
+ * A removal's result: the `retiring` row of `agentId` whose removal id is
+ * `removalId` becomes `retired` (with `retired_at`) or `retire_refused`
+ * (with the error). Anything else (another agent's removal, an earlier
+ * attempt's id, a row already settled) changes nothing. Returns the
+ * breadcrumb's id, or null when no row changed.
+ */
+export function settleRemoval(
+  db: DbOrTx,
+  agentId: string,
+  removalId: string,
+  change: { state: "retired" | "retire_refused"; error?: string | null; at: Date },
+): string | null {
+  const mine = and(eq(breadcrumbs.agentId, agentId), eq(breadcrumbs.removalId, removalId), eq(breadcrumbs.state, "retiring"));
+  const row = db.select({ id: breadcrumbs.id }).from(breadcrumbs).where(mine).get();
+  if (!row) return null;
   const at = change.at.toISOString();
   const result = db
     .update(breadcrumbs)
@@ -409,75 +558,114 @@ export function setBreadcrumbState(
       stateAt: at,
       ...(change.state === "retired" ? { retiredAt: at } : {}),
     })
-    .where(
-      and(
-        eq(breadcrumbs.id, id),
-        only.agentId === undefined ? undefined : eq(breadcrumbs.agentId, only.agentId),
-        only.from === undefined ? undefined : inArray(breadcrumbs.state, [...only.from]),
-      ),
-    )
+    .where(and(eq(breadcrumbs.id, row.id), mine))
     .run();
-  return result.changes > 0;
+  return result.changes > 0 ? row.id : null;
+}
+
+/** The paths of the agent's breadcrumbs that are not retired or orphaned (a new one may not take one of them). */
+export function pathsInUse(db: DbOrTx, agentId: string): string[] {
+  return db
+    .select({ path: breadcrumbs.path })
+    .from(breadcrumbs)
+    .where(and(eq(breadcrumbs.agentId, agentId), notInArray(breadcrumbs.state, NOT_ORPHANABLE)))
+    .all()
+    .map((r) => r.path);
 }
 
 const NOT_ORPHANABLE: BreadcrumbState[] = ["retired", "orphaned"];
 
-/** Every breadcrumb planted by `agentId` and not retired becomes `orphaned`; the rows stay. Returns how many. */
-export function orphanBreadcrumbsOfAgent(db: DbOrTx, agentId: string, at: Date): number {
-  return db
-    .update(breadcrumbs)
-    .set({ state: "orphaned", stateAt: at.toISOString() })
+/**
+ * Every breadcrumb planted by `agentId` and not retired becomes `orphaned`
+ * (its agent is gone: no agent can remove its file any more); the rows stay
+ * and still attribute. Returns their ids.
+ */
+export function orphanBreadcrumbsOfAgent(db: DbOrTx, agentId: string, at: Date): string[] {
+  const ids = db
+    .select({ id: breadcrumbs.id })
+    .from(breadcrumbs)
     .where(and(eq(breadcrumbs.agentId, agentId), notInArray(breadcrumbs.state, NOT_ORPHANABLE)))
-    .run().changes;
+    .all()
+    .map((r) => r.id);
+  if (ids.length === 0) return [];
+  db.update(breadcrumbs)
+    .set({ state: "orphaned", stateAt: at.toISOString() })
+    .where(and(inArray(breadcrumbs.id, ids), notInArray(breadcrumbs.state, NOT_ORPHANABLE)))
+    .run();
+  return ids;
 }
 
-/** Every breadcrumb aimed at `targetTokenId` and not retired becomes `orphaned`; the rows stay. Returns how many. */
-export function orphanBreadcrumbsOfTarget(db: DbOrTx, targetTokenId: string, at: Date): number {
-  return db
-    .update(breadcrumbs)
-    .set({ state: "orphaned", stateAt: at.toISOString() })
-    .where(and(eq(breadcrumbs.targetTokenId, targetTokenId), notInArray(breadcrumbs.state, NOT_ORPHANABLE)))
-    .run().changes;
+// ---------------------------------------------------------------------------
+// The file
+
+/**
+ * The rendered file of breadcrumb `id`, opened, for the agent that plants it:
+ * null when the row is not `agentId`'s, or has no stored file. Throws
+ * SealError when the stored file does not open. Its one caller is the
+ * heartbeat delivery (deliver.ts); a test holds it to that.
+ */
+export function breadcrumbContentForAgent(db: DbOrTx, sealer: Sealer, agentId: string, id: string): string | null {
+  const row = db
+    .select({ content: breadcrumbs.content })
+    .from(breadcrumbs)
+    .where(and(eq(breadcrumbs.id, id), eq(breadcrumbs.agentId, agentId)))
+    .get();
+  if (!row || row.content === null) return null;
+  return sealer.open(row.content, aadFor("breadcrumbs", "content", id));
 }
 
 // ---------------------------------------------------------------------------
 // The password
 
-/**
- * The query findBreadcrumbByPassword runs: one equality on
- * `breadcrumbs_password_hmac_idx` (unique, so at most one row), then the
- * key id and the unusable mark, so a row under another key or marked
- * unusable never matches.
- */
-export function passwordLookup(db: DbOrTx, key: BreadcrumbKey, hmac: string) {
+/** The query findBreadcrumbByPassword runs; not exported (a builder would hand out the table). */
+function passwordLookup(db: DbOrTx, key: BreadcrumbKey, hmac: string) {
   return db
     .select(RECORD_COLUMNS)
     .from(breadcrumbs)
     .where(and(eq(breadcrumbs.passwordHmac, hmac), eq(breadcrumbs.hmacKeyId, key.id), isNull(breadcrumbs.passwordUnusable)));
 }
 
+/**
+ * The SQL text and parameters of that query, as plain data, for a test
+ * that asks SQLite for its plan: one equality on
+ * `breadcrumbs_password_hmac_idx` (unique, so at most one row), then the
+ * key id and the unusable mark, so a row under another key or marked
+ * unusable never matches.
+ */
+export function passwordLookupSql(db: DbOrTx, key: BreadcrumbKey, hmac: string): { sql: string; params: unknown[] } {
+  const q = passwordLookup(db, key, hmac).toSQL();
+  return { sql: q.sql, params: [...q.params] };
+}
+
 /** How often findBreadcrumbByPassword checks for rows under another key than its own. */
 export const KEY_DRIFT_CHECK_MS = 60_000;
-const driftChecks = new WeakMap<object, { at: number; keyId: string; warned: boolean }>();
+/**
+ * Per key id, per process: when the check last ran and whether it found
+ * rows under another key. Keyed on the key id, not the handle: every
+ * transaction is a new handle, and a cache per handle would scan and warn
+ * on every lookup made in one. At most a few entries (one key per process).
+ */
+const driftChecks = new Map<string, { at: number; warned: boolean }>();
+const MAX_DRIFT_ENTRIES = 16;
 
 /**
- * At most once per KEY_DRIFT_CHECK_MS per database handle: whether a row
- * that could match is under another key id than `key`'s, which happens
- * only when another API process with another master key has rekeyed the
- * rows. One warning when that starts; another only after it stopped and
- * started again. The check reads the table without an index: about
- * 0.4 ms for 10,000 rows, once a minute.
+ * At most once per KEY_DRIFT_CHECK_MS per key id in this process, whatever
+ * handle is passed: whether a row that could match is under another key id
+ * than `key`'s, which happens only when another API process with another
+ * master key has rekeyed the rows. One warning when that starts; another
+ * only after it stopped and started again. The check reads the table
+ * without an index: about 0.4 ms for 10,000 rows, once a minute.
  */
 function checkKeyDrift(db: DbOrTx, key: BreadcrumbKey, now: number, warn: (m: string) => void): void {
-  const last = driftChecks.get(db);
-  if (last && last.keyId === key.id && now >= last.at && now - last.at < KEY_DRIFT_CHECK_MS) return;
+  const last = driftChecks.get(key.id);
+  if (last && now >= last.at && now - last.at < KEY_DRIFT_CHECK_MS) return;
   const other = db
     .select({ id: breadcrumbs.id })
     .from(breadcrumbs)
     .where(and(ne(breadcrumbs.hmacKeyId, key.id), isNull(breadcrumbs.passwordUnusable)))
     .limit(1)
     .get();
-  const warned = last !== undefined && last.keyId === key.id && last.warned;
+  const warned = last !== undefined && last.warned;
   if (other && !warned) {
     warn(
       `Breadcrumb passwords in this database are HMAC'd under a key this API process does not hold (row ${other.id}, ` +
@@ -485,7 +673,8 @@ function checkKeyDrift(db: DbOrTx, key: BreadcrumbKey, now: number, warn: (m: st
         "captured password in this process. Run one API process per database.",
     );
   }
-  driftChecks.set(db, { at: now, keyId: key.id, warned: other !== undefined });
+  if (!driftChecks.has(key.id) && driftChecks.size >= MAX_DRIFT_ENTRIES) driftChecks.clear();
+  driftChecks.set(key.id, { at: now, warned: other !== undefined });
 }
 
 export interface PasswordLookupOptions {
@@ -543,6 +732,7 @@ interface StoredRow {
   password: string;
   passwordHmac: string;
   passwordUnusable: string | null;
+  content: string | null;
 }
 
 const STORED_COLUMNS = {
@@ -550,7 +740,20 @@ const STORED_COLUMNS = {
   password: breadcrumbs.password,
   passwordHmac: breadcrumbs.passwordHmac,
   passwordUnusable: breadcrumbs.passwordUnusable,
+  content: breadcrumbs.content,
 };
+
+/** Whether a row's stored file, when it has one, opens. */
+function contentOpens(sealer: Sealer, row: StoredRow): boolean {
+  if (row.content === null) return true;
+  try {
+    sealer.open(row.content, aadFor("breadcrumbs", "content", row.id));
+    return true;
+  } catch (err) {
+    if (err instanceof SealError) return false;
+    throw err;
+  }
+}
 
 function openStored(sealer: Sealer, row: StoredRow): string | null {
   try {
@@ -591,6 +794,8 @@ export interface RekeyResult {
   unreadable: string[];
   /** Rows under the current key this run checked. */
   verified: number;
+  /** Rows checked this run whose stored file does not open (never delivered), by id; absent when there are none. */
+  contentUnreadable?: string[];
 }
 
 /**
@@ -610,7 +815,9 @@ export interface RekeyResult {
  *    when there are at most VERIFY_ROWS_PER_START, otherwise that many per
  *    start in turn from VERIFY_CURSOR_STATE. One that does not open is
  *    marked `does_not_open`, one whose HMAC differs `hmac_mismatch`; a
- *    marked row that passes again is cleared. Measured: about 0.06 s for
+ *    marked row that passes again is cleared. The stored file is opened
+ *    too: one that does not open is named (the delivery leaves it out and
+ *    shows the breadcrumb refused). Measured: about 0.06 s for
  *    10,000 rows, the most one start does (0.4 s to rekey and check them).
  * 3. With a master-derived key, the plaintext-mode random key is deleted
  *    from `pipeline_state` if it is there (nothing needs it: a rekey opens
@@ -687,6 +894,7 @@ export function rekeyBreadcrumbs(
   let start: string | null = cursor;
   let upTo: string | null = null;
   let wrapped = cursor === null;
+  const contentUnreadable: string[] = [];
   while (verified < budget) {
     const limit = Math.min(REKEY_BATCH_ROWS, budget - verified);
     const from: string | null = start;
@@ -710,6 +918,7 @@ export function rekeyBreadcrumbs(
         const reason: UnusableReason | null =
           password === null ? "does_not_open" : passwordHmac(key, password) !== row.passwordHmac ? "hmac_mismatch" : null;
         if (mark(tx, row, reason)) marksChanged += 1;
+        if (!contentOpens(sealer, row)) contentUnreadable.push(row.id);
       }
       return { read: rows.length, lastId: rows.at(-1)?.id ?? null };
     });
@@ -758,27 +967,37 @@ export function rekeyBreadcrumbs(
         `password until the cause is dealt with (rows: ${named.join(", ")}${more}).`,
     );
   }
+  if (contentUnreadable.length > 0) {
+    const more = contentUnreadable.length > NAMED_IDS ? ` and ${contentUnreadable.length - NAMED_IDS} more` : "";
+    log.warn(
+      `${contentUnreadable.length} breadcrumb file(s) stored sealed do not open: they are not delivered, and each shows ` +
+        `refused until it is retired (rows: ${contentUnreadable.slice(0, NAMED_IDS).join(", ")}${more}).`,
+    );
+  }
   db.transaction((tx) => {
     const all = progressCount(readState(tx, REKEY_PROGRESS_STATE));
-    if (all === 0 && !dropped && marked.length === 0 && marksChanged === 0) return;
+    if (all === 0 && !dropped && marked.length === 0 && marksChanged === 0 && contentUnreadable.length === 0) return;
     const earlier = all - rekeyed;
     recordAudit(
       tx,
       {
         actor: SYSTEM_ACTOR,
         action: "system.breadcrumb_keys_rekeyed",
-        outcome: marked.length > 0 ? "error" : "ok",
+        outcome: marked.length > 0 || contentUnreadable.length > 0 ? "error" : "ok",
         detail: {
           rekeyed: all,
           unreadable: marked.length,
           verified,
           ...(earlier > 0 ? { earlierRun: earlier } : {}),
           ...(marked.length > 0 ? { rows: unreadable.slice(0, NAMED_IDS) } : {}),
+          ...(contentUnreadable.length > 0
+            ? { contentUnreadable: contentUnreadable.length, contentRows: contentUnreadable.slice(0, NAMED_IDS) }
+            : {}),
         },
       },
       now,
     );
     tx.delete(pipelineState).where(eq(pipelineState.key, REKEY_PROGRESS_STATE)).run();
   });
-  return { rekeyed, unreadable, verified };
+  return { rekeyed, unreadable, verified, ...(contentUnreadable.length > 0 ? { contentUnreadable } : {}) };
 }

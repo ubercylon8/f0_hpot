@@ -32,11 +32,11 @@ import { actorOf, RefusalAudit, recordAudit } from "../audit.js";
 import { resolveEventTime } from "../ingest/event-time.js";
 import { extractSourceIp, type GeoLookup } from "../geoip.js";
 import type { Sealer } from "../sealing.js";
+import { revealLimiter } from "../reveal-limit.js";
 import { CloneRefusedError, guardedGet, type CloneRefusal } from "../net-guard.js";
 import {
   redactStored,
   revealSecrets,
-  REVEALS_PER_MINUTE,
   searchableEvent,
   splitCaptured,
   storeSecrets,
@@ -527,11 +527,8 @@ export function registerTokenRoutes(
   // never cached, and neither the audit row nor any log line holds a value.
   // The audit row of a reveal is written before the values are sent, and a
   // failure to write it is a 500 that sends none.
-  const revealLimit = app.createRateLimit({
-    max: REVEALS_PER_MINUTE,
-    timeWindow: "1 minute",
-    keyGenerator: (req) => `reveal:${req.principal ? `${req.principal.kind}:${req.principal.id}` : req.ip}`,
-  });
+  // Shared with the breadcrumb reveal (reveal-limit.ts): one budget for all reveals.
+  const revealLimit = revealLimiter(app);
   app.post(
     "/api/v1/incidents/:id/reveal",
     { config: { permission: "credentials:reveal", audit: "credential.reveal" } },

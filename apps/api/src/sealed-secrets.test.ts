@@ -26,7 +26,7 @@ import {
 import { aadFor, initSealing, SEALED_PREFIX, type Sealer } from "./sealing.js";
 import { buildServer, startServer } from "./server.js";
 import { loadBreadcrumbKey } from "./breadcrumbs/keys.js";
-import { breadcrumbPassword, insertBreadcrumb, type NewBreadcrumb } from "./breadcrumbs/store.js";
+import { breadcrumbContentForAgent, breadcrumbPassword, insertBreadcrumb, type NewBreadcrumb } from "./breadcrumbs/store.js";
 import Database from "better-sqlite3";
 
 // ---------------------------------------------------------------------------
@@ -385,6 +385,7 @@ describe("sealed signing keys, certificates and channel secrets", () => {
       "alert_channels.config": 3,
       "incident_secrets.value": 0,
       "breadcrumbs.password": 0,
+      "breadcrumbs.content": 0,
     });
 
     expect(signatureVerifies(db, sealer, s.keyId)).toBe(true);
@@ -468,6 +469,7 @@ describe("sealed signing keys, certificates and channel secrets", () => {
       "alert_channels.config": 1,
       "incident_secrets.value": 0,
       "breadcrumbs.password": 0,
+      "breadcrumbs.content": 0,
     });
     const es = channelConfig(db, s.channels.es);
     expect(sealer.open(es["url"] as string, aadFor("alert_channels", "config.url", s.channels.es))).toBe(s.esUrl);
@@ -854,8 +856,8 @@ describe("the start-up pass is bounded", () => {
     expect(counts["release_keys.private_key"]).toBe(KEYS);
     expect(counts["alert_channels.config"]).toBe(CHANNELS);
     // Keys: 500, 500, 203; no certificates; channels (url and secret each): 500 rows, then 1; no captured
-    // credentials; no breadcrumbs.
-    expect(perTransaction).toEqual([500, 500, 203, 0, 0, 1000, 2, 0, 0]);
+    // credentials; no breadcrumb passwords or files.
+    expect(perTransaction).toEqual([500, 500, 203, 0, 0, 1000, 2, 0, 0, 0]);
     expect(tickedBetween).toBe(true);
     for (const k of db.select().from(releaseKeys).all()) expect(k.privateKey.startsWith(SEALED_PREFIX)).toBe(true);
     for (const c of db.select().from(alertChannels).all()) {
@@ -1147,6 +1149,7 @@ describe("breadcrumb passwords", () => {
 
   it("are sealed at rest: stored sealed under a master key, and sealed by the first start with one", async () => {
     expect(SEALED_COLUMNS.map((c) => c.name)).toContain("breadcrumbs.password");
+    expect(SEALED_COLUMNS.map((c) => c.name)).toContain("breadcrumbs.content");
 
     const plain = await start();
     const P1 = secret("crumb");
@@ -1168,5 +1171,27 @@ describe("breadcrumb passwords", () => {
     expect(breadcrumbPassword(keyed.db, keyed.sealer, b.id)).toBe(P2);
     await stop(keyed);
     expect(foundOnDisk({ first: P1, second: P2 })).toEqual([]);
+  });
+
+  it("their rendered files are sealed at rest too, and sealed by the first start with a key", async () => {
+    expect(SEALED_COLUMNS.map((c) => c.name)).toContain("breadcrumbs.content");
+    const storedFile = (db: Db, id: string) =>
+      ((db as unknown as { $client: Database.Database }).$client.prepare("SELECT content FROM breadcrumbs WHERE id = ?").get(id) as {
+        content: string;
+      }).content;
+    const plain = await start();
+    const P1 = secret("crumb");
+    const file = (p: string) => ({ version: 1, render: () => `host srv02\nuser svc_sync1\npass ${p}\n` });
+    const a = insertBreadcrumb(plain.db, plain.sealer, loadBreadcrumbKey(plain.db, null, new Date()), crumb(1), new Date(), () => P1, file(P1));
+    expect(storedFile(plain.db, a.id)).toContain(P1);
+    await stop(plain);
+
+    const keyed = await start(masterKey());
+    expect(storedFile(keyed.db, a.id).startsWith(SEALED_PREFIX)).toBe(true);
+    expect(storedFile(keyed.db, a.id)).not.toContain(P1);
+    expect(breadcrumbContentForAgent(keyed.db, keyed.sealer, "agt_a", a.id)).toContain(P1);
+    expect(sealedAuditRows(keyed.db)[0]?.detail).toMatchObject({ "breadcrumbs.password": 1, "breadcrumbs.content": 1 });
+    await stop(keyed);
+    expect(foundOnDisk({ first: P1 })).toEqual([]);
   });
 });

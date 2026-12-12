@@ -450,6 +450,13 @@ export function migrate(db: Db): void {
   // A table made by an earlier build of this branch lacks it (and has the
   // older user-name check; insertBreadcrumb applies the current rule).
   addColumnIfMissing(client, "breadcrumbs", "password_unusable", "password_unusable TEXT");
+  // The file rendered at plant time, sealed (SEALED_COLUMNS), and the
+  // version of the templates it was rendered with: delivery sends these
+  // bytes and never renders again. Null in a row stored before (never
+  // delivered). The id of the removal a retire sent (breadcrumbs/store.ts).
+  addColumnIfMissing(client, "breadcrumbs", "content", "content TEXT");
+  addColumnIfMissing(client, "breadcrumbs", "template_version", "template_version INTEGER");
+  addColumnIfMissing(client, "breadcrumbs", "removal_id", "removal_id TEXT");
 }
 
 /**

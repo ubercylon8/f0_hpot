@@ -16,6 +16,7 @@ import { outboxStatus, registerPipelineRoutes } from "./routes/pipeline.js";
 import { registerCodeSignRoutes } from "./routes/codesign.js";
 import { registerEnrollmentRoutes } from "./routes/enrollment.js";
 import { registerAuditRoutes } from "./routes/audit.js";
+import { registerBreadcrumbRoutes } from "./routes/breadcrumbs.js";
 import { recordAudit, registerAudit, SYSTEM_ACTOR } from "./audit.js";
 import { ChannelHealth } from "./alerts/health.js";
 import { GatewayMonitor } from "./alerts/gateway-monitor.js";
@@ -101,7 +102,13 @@ function positiveIntEnv(name: string, fallback: number): number {
 }
 
 export function buildServer(
-  opts: { dbPath?: string; senders?: Record<string, AlertSender>; now?: () => number } = {},
+  opts: {
+    dbPath?: string;
+    senders?: Record<string, AlertSender>;
+    now?: () => number;
+    /** Where the log goes instead of stdout (tests read it). */
+    logStream?: NodeJS.WritableStream;
+  } = {},
 ) {
   const now = opts.now ?? Date.now;
   // Refuses (StartupError) a token that is still the placeholder an example
@@ -131,7 +138,7 @@ export function buildServer(
   const breadcrumbKey = loadBreadcrumbKey(db, masterKeys.current, new Date(now()));
 
   const app = Fastify({
-    logger: true,
+    logger: opts.logStream ? { stream: opts.logStream } : true,
     bodyLimit: 1024 * 1024,
     // Name the proxy alone (never a network): see spec §4.2.
     trustProxy: parseTrustedProxies(process.env.F0_TRUSTED_PROXIES),
@@ -356,11 +363,12 @@ export function buildServer(
     registerTokenRoutes(app, db, pipeline, geo, sealer, agentMonitor, now);
     registerAlertRoutes(app, db, pipeline, sealer, now);
     registerPipelineRoutes(app, db, { worker, gatewayMonitor, now });
-    registerAgentRoutes(app, db, agentMonitor, now);
+    registerAgentRoutes(app, db, agentMonitor, sealer, now);
     registerReleaseRoutes(app, db, sealer);
     registerCodeSignRoutes(app, db, sealer);
     registerEnrollmentRoutes(app, db);
     registerAuditRoutes(app, db);
+    registerBreadcrumbRoutes(app, db, sealer, breadcrumbKey, now);
     registerStatsRoutes(app, db);
     registerStatusRoutes(app, {
       geoEnabled: geo.enabled,

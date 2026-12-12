@@ -1,0 +1,115 @@
+/*
+ * Copyright 2026 The f0_hpot Authors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+import { z } from "zod";
+import { sensorKindSchema } from "./agent.js";
+import { breadcrumbKindSchema, breadcrumbUsernameSchema } from "./breadcrumb.js";
+import { HOST_PATH_MAX_CHARS } from "./host-path.js";
+import { tokenIdSchema } from "./token.js";
+
+/**
+ * The breadcrumb routes' request and answer shapes (apps/api
+ * routes/breadcrumbs.ts), for the console and MCP.
+ *
+ * States: `pending` (stored, not yet reported by the agent), `planted` (the
+ * agent runs its planted file), `refused` (the agent could not plant or keep
+ * it: its error), `retiring` (a removal was sent), `retired` (removed, or
+ * nothing was there), `retire_refused` (the agent left the file: its error
+ * says why), `orphaned` (the planting agent was removed: the file, if any,
+ * stays on its host and no agent can remove it).
+ */
+export const breadcrumbStateSchema = z.enum([
+  "pending",
+  "planted",
+  "refused",
+  "retiring",
+  "retired",
+  "retire_refused",
+  "orphaned",
+]);
+export type BreadcrumbState = z.infer<typeof breadcrumbStateSchema>;
+
+/** The states a breadcrumb is delivered to its agent in; they count toward the agent's 64 sensors. */
+export const DELIVERED_BREADCRUMB_STATES = ["pending", "planted", "refused"] as const satisfies readonly BreadcrumbState[];
+
+/** The states an operator may retire a breadcrumb from. */
+export const RETIRABLE_BREADCRUMB_STATES = [
+  "pending",
+  "planted",
+  "refused",
+  "retire_refused",
+] as const satisfies readonly BreadcrumbState[];
+
+/**
+ * A breadcrumb's user name as the API stores it: 3 to 32 of a-z, 0-9, `.`,
+ * `_` and `-` (ASCII only, so no case or Unicode variant of a name can be
+ * planted twice on one target). The plant request holds a given name to
+ * this and to breadcrumbUsernameSchema both.
+ */
+export const BREADCRUMB_USERNAME_PATTERN = /^[a-z0-9._-]{3,32}$/;
+
+/** A host name or a bracketed IPv6 address, as a breadcrumb names its target. */
+export const breadcrumbTargetHostSchema = z
+  .string()
+  .max(253)
+  .regex(/^(?:[A-Za-z0-9-]{1,63}\.)*[A-Za-z0-9-]{1,63}$|^\[[0-9A-Fa-f:.]{2,45}\]$/, "a host name or a bracketed IPv6 address");
+
+/**
+ * POST /api/v1/agents/:id/breadcrumbs. There is no password field: the API
+ * generates it. `target` is a honeypot sensor of an enrolled agent, by its
+ * token id. `username` defaults to a generated one; `targetHost` to the
+ * target agent's host name.
+ */
+export const breadcrumbPlantSchema = z.strictObject({
+  kind: breadcrumbKindSchema,
+  path: z.string().min(1).max(4 * HOST_PATH_MAX_CHARS),
+  target: z.strictObject({ agentId: z.string().min(1).max(64), tokenId: tokenIdSchema }),
+  username: breadcrumbUsernameSchema
+    .refine((u) => BREADCRUMB_USERNAME_PATTERN.test(u), "3 to 32 of a-z, 0-9, '.', '_' and '-'")
+    .optional(),
+  targetHost: breadcrumbTargetHostSchema.optional(),
+});
+export type BreadcrumbPlant = z.infer<typeof breadcrumbPlantSchema>;
+
+/**
+ * A breadcrumb as the API lists it: never its password, file, HMAC or key.
+ * z.object: keys a later API adds are dropped when parsed.
+ */
+export const breadcrumbSchema = z.object({
+  id: z.string(),
+  /** The planting agent, and its host name when the breadcrumb was planted. */
+  agentId: z.string(),
+  hostname: z.string(),
+  kind: breadcrumbKindSchema,
+  path: z.string(),
+  /** The breadcrumb's own reference token: its planted file's detections are incidents on it. */
+  tokenId: z.string(),
+  username: z.string(),
+  target: z.object({
+    agentId: z.string(),
+    /** The target agent's host name now; null when that agent is gone. */
+    hostname: z.string().nullable(),
+    tokenId: z.string(),
+    kind: sensorKindSchema,
+    host: z.string(),
+    port: z.number().int(),
+    /** Whether a sensor of the target agent carries the target token now. */
+    present: z.boolean(),
+  }),
+  state: breadcrumbStateSchema,
+  /** The agent's error (refused, retire_refused) as it sent it, cleaned of control characters: text, never markup. */
+  stateError: z.string().nullable(),
+  stateAt: z.string().datetime().nullable(),
+  plantedAt: z.string().datetime(),
+  retiredAt: z.string().datetime().nullable(),
+  /** The newest incident on the breadcrumb's own token (its file was read or touched). */
+  lastAccessAt: z.string().datetime().nullable(),
+});
+export type Breadcrumb = z.infer<typeof breadcrumbSchema>;
+
+export const breadcrumbListSchema = z.array(breadcrumbSchema);
+
+/** POST /api/v1/breadcrumbs/:id/reveal: the password alone. */
+export const breadcrumbRevealSchema = z.strictObject({ password: z.string() });
+export type BreadcrumbReveal = z.infer<typeof breadcrumbRevealSchema>;

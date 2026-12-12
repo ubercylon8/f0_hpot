@@ -7,7 +7,7 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
-import { getTableName, is, Table } from "drizzle-orm";
+import { Column, getTableName, is, SQL, Table } from "drizzle-orm";
 import { afterEach, describe, expect, it } from "vitest";
 import { createDb, migrate, type Db } from "../db/index.js";
 import * as schema from "../db/schema.js";
@@ -17,6 +17,9 @@ import { agentFixture } from "../test-helpers.js";
 import { loadBreadcrumbKey, passwordHmac, type BreadcrumbKey } from "./keys.js";
 import * as store from "./store.js";
 import {
+  beginRetire,
+  BREADCRUMB_TRANSITIONS,
+  breadcrumbContentForAgent,
   BreadcrumbPasswordCollisionError,
   breadcrumbPassword,
   BreadcrumbUsernameInUseError,
@@ -30,13 +33,15 @@ import {
   listBreadcrumbs,
   MAX_PASSWORD_CANDIDATES,
   MAX_STATE_ERROR,
+  listRemovals,
   orphanBreadcrumbsOfAgent,
-  orphanBreadcrumbsOfTarget,
   PASSWORD_DRAWS,
   passwordCandidatesByUsername,
-  passwordLookup,
+  passwordLookupSql,
+  pathsInUse,
   rekeyBreadcrumbs,
   setBreadcrumbState,
+  settleRemoval,
   type BreadcrumbRecord,
   type NewBreadcrumb,
 } from "./store.js";
@@ -249,7 +254,7 @@ describe("finding a breadcrumb by password", () => {
     const { db, sealer, key } = memory();
     for (let i = 0; i < 50; i++) insertBreadcrumb(db, sealer, key, crumb(), new Date(), testPassword);
     clientOf(db).exec("ANALYZE");
-    const query = passwordLookup(db, key, passwordHmac(key, testPassword())).toSQL();
+    const query = passwordLookupSql(db, key, passwordHmac(key, testPassword()));
     const plan = clientOf(db)
       .prepare(`EXPLAIN QUERY PLAN ${query.sql}`)
       .all(...(query.params as unknown[])) as { detail: string }[];
@@ -320,6 +325,102 @@ describe("finding a breadcrumb by password", () => {
   });
 });
 
+describe("what the store exports", () => {
+  it("exports no query builder, table or column: the lookup's SQL only as plain data", () => {
+    const { db, key } = memory();
+    const isBuilder = (v: unknown) =>
+      typeof v === "object" && v !== null && (typeof (v as { toSQL?: unknown }).toSQL === "function" || "config" in v);
+    for (const [name, value] of Object.entries(store)) {
+      expect(is(value, Table), name).toBe(false);
+      expect(is(value, Column), name).toBe(false);
+      expect(is(value, SQL), name).toBe(false);
+      expect(isBuilder(value), name).toBe(false);
+    }
+    expect(Object.keys(store)).not.toContain("passwordLookup");
+    const q = passwordLookupSql(db, key, "0".repeat(64));
+    expect(Object.keys(q).sort()).toEqual(["params", "sql"]);
+    expect(typeof q.sql).toBe("string");
+    expect(isBuilder(q)).toBe(false);
+  });
+});
+
+describe("the two-process check inside transactions", () => {
+  it("scans and warns at most once a minute per key, whatever handle each lookup is given", () => {
+    const { db, sealer, key } = memory();
+    insertBreadcrumb(db, sealer, key, crumb(), new Date(), testPassword);
+    const mine = loadBreadcrumbKey(db, randomBytes(32), new Date());
+    let t = 5_000_000;
+    const warnings: string[] = [];
+    const opts = { warn: (m: string) => warnings.push(m), now: () => t };
+    for (let i = 0; i < 200; i++) {
+      // Every transaction hands the callback a new handle.
+      db.transaction((tx) => findBreadcrumbByPassword(tx, mine, testPassword(), opts));
+      t += 10;
+    }
+    expect(warnings).toHaveLength(1);
+    t += KEY_DRIFT_CHECK_MS;
+    db.transaction((tx) => findBreadcrumbByPassword(tx, mine, testPassword(), opts));
+    findBreadcrumbByPassword(db, mine, testPassword(), opts);
+    expect(warnings).toHaveLength(1); // still so: said once
+  });
+});
+
+describe("the rendered file", () => {
+  const renderer = (version = 1) => ({ version, render: (pw: string) => `Host srv02\n  User svc\n# ${pw}\n` });
+
+  it("is stored sealed with its template version, and opened only for the agent that plants it", () => {
+    const { db, sealer, key } = memory();
+    const pw = testPassword();
+    const r = insertBreadcrumb(db, sealer, key, crumb({ agentId: "agt_a" }), new Date(), () => pw, renderer(3));
+    const raw = rowOf(db, r.id) as RawRow & { content: string; template_version: number };
+    expect(raw.content.startsWith(SEALED_PREFIX)).toBe(true);
+    expect(raw.content).not.toContain(pw);
+    expect(raw.template_version).toBe(3);
+    expect(r.templateVersion).toBe(3);
+    expect(r).not.toHaveProperty("content");
+    expect(breadcrumbContentForAgent(db, sealer, "agt_a", r.id)).toBe(`Host srv02\n  User svc\n# ${pw}\n`);
+    expect(breadcrumbContentForAgent(db, sealer, "agt_b", r.id)).toBeNull();
+    expect(breadcrumbContentForAgent(db, sealer, "agt_a", "brc_unknown")).toBeNull();
+    // A row stored without a file has none to deliver.
+    const bare = insertBreadcrumb(db, sealer, key, crumb({ agentId: "agt_a" }), new Date(), testPassword);
+    expect(breadcrumbContentForAgent(db, sealer, "agt_a", bare.id)).toBeNull();
+  });
+
+  it("is rendered with each drawn password, and a file that is empty, too large or looks sealed is refused", () => {
+    const { db, sealer, key } = memory();
+    const taken = testPassword();
+    insertBreadcrumb(db, sealer, key, crumb(), new Date(), () => taken);
+    const fresh = testPassword();
+    const seen: string[] = [];
+    const { generate } = drawing([taken, fresh]);
+    const r = insertBreadcrumb(db, sealer, key, crumb({ agentId: "agt_a" }), new Date(), generate, {
+      version: 1,
+      render: (p) => (seen.push(p), `pw ${p}\n`),
+    });
+    expect(seen).toEqual([taken, fresh]);
+    expect(breadcrumbContentForAgent(db, sealer, "agt_a", r.id)).toBe(`pw ${fresh}\n`);
+    const before = count(db);
+    for (const render of [() => "", () => "x".repeat(8193), () => `${SEALED_PREFIX}abc`]) {
+      expect(() => insertBreadcrumb(db, sealer, key, crumb(), new Date(), testPassword, { version: 1, render })).toThrow();
+    }
+    expect(() => insertBreadcrumb(db, sealer, key, crumb(), new Date(), testPassword, { version: 0, render: () => "x" })).toThrow();
+    expect(count(db)).toBe(before);
+  });
+
+  it("a stored file that does not open is named at start, in a warning and the audit row", () => {
+    const { db, sealer, key } = memory();
+    const a = insertBreadcrumb(db, sealer, key, crumb({ agentId: "agt_a" }), new Date(), testPassword, renderer());
+    const b = insertBreadcrumb(db, sealer, key, crumb({ agentId: "agt_a" }), new Date(), testPassword, renderer());
+    setRow(db, b.id, { content: (rowOf(db, a.id) as RawRow & { content: string }).content });
+    const warnings: string[] = [];
+    const result = rekeyBreadcrumbs(db, sealer, key, new Date(), { warn: (m) => warnings.push(m) });
+    expect(result.contentUnreadable).toEqual([b.id]);
+    expect(result.unreadable).toEqual([]);
+    expect(warnings.join("\n")).toContain(b.id);
+    expect(() => breadcrumbContentForAgent(db, sealer, "agt_a", b.id)).toThrow(SealError);
+  });
+});
+
 describe("reading and changing rows without the secret columns", () => {
   function planted() {
     const { db, sealer, key } = memory();
@@ -344,31 +445,71 @@ describe("reading and changing rows without the secret columns", () => {
     expectNoSecrets([getBreadcrumb(db, a1.id), ...listBreadcrumbs(db)]);
   });
 
-  it("sets a state with its error and time; retired sets retiredAt; the agent and from-state guards hold", () => {
+  it("sets a reported state with its error and time; the agent and from-state guards hold", () => {
     const { db, a1, c1 } = planted();
     const at = new Date(Date.UTC(2026, 11, 2));
-    expect(setBreadcrumbState(db, a1.id, { state: "refused", error: "e".repeat(MAX_STATE_ERROR + 50), at })).toBe(true);
+    expect(setBreadcrumbState(db, a1.id, { state: "refused", error: "e".repeat(MAX_STATE_ERROR + 50), at }, { agentId: "agt_a", from: ["pending"] })).toBe(true);
     expect(getBreadcrumb(db, a1.id)).toMatchObject({ state: "refused", stateError: "e".repeat(MAX_STATE_ERROR), stateAt: at.toISOString() });
     // Another agent's report does not move it; nor does a change from a state it is not in.
-    expect(setBreadcrumbState(db, a1.id, { state: "planted", at }, { agentId: "agt_c" })).toBe(false);
-    expect(setBreadcrumbState(db, a1.id, { state: "retired", at }, { from: ["retiring"] })).toBe(false);
+    expect(setBreadcrumbState(db, a1.id, { state: "planted", at }, { agentId: "agt_c", from: ["refused"] })).toBe(false);
+    expect(setBreadcrumbState(db, a1.id, { state: "planted", at }, { agentId: "agt_a", from: ["pending"] })).toBe(false);
     expect(setBreadcrumbState(db, a1.id, { state: "planted", error: null, at }, { agentId: "agt_a", from: ["pending", "refused"] })).toBe(true);
     expect(getBreadcrumb(db, a1.id)).toMatchObject({ state: "planted", stateError: null, retiredAt: null });
-    expect(setBreadcrumbState(db, a1.id, { state: "retired", at })).toBe(true);
-    expect(getBreadcrumb(db, a1.id)?.retiredAt).toBe(at.toISOString());
     expect(getBreadcrumb(db, c1.id)?.state).toBe("pending");
   });
 
-  it("orphans by planting agent or by target, sparing what is retired, and keeps the rows", () => {
+  it("allows only the transitions of its table, and every change names its agent and its from-states", () => {
+    const { db, a1 } = planted();
+    const at = new Date();
+    expect(BREADCRUMB_TRANSITIONS.retired).toEqual([]);
+    expect(BREADCRUMB_TRANSITIONS.orphaned).toEqual([]);
+    // A change the table does not allow is a programming error, refused before any write.
+    expect(() => setBreadcrumbState(db, a1.id, { state: "planted", at }, { agentId: "agt_a", from: ["retired"] })).toThrow(/retired to planted/);
+    expect(() => setBreadcrumbState(db, a1.id, { state: "refused", at }, { agentId: "agt_a", from: ["retiring"] })).toThrow();
+    expect(() => setBreadcrumbState(db, a1.id, { state: "planted", at }, { agentId: "agt_a", from: [] })).toThrow();
+    // States the route cannot set directly: retiring goes through beginRetire, retired through settleRemoval.
+    expect(() =>
+      setBreadcrumbState(db, a1.id, { state: "retired" as "planted", at }, { agentId: "agt_a", from: ["pending"] }),
+    ).toThrow();
+    expect(getBreadcrumb(db, a1.id)?.state).toBe("pending");
+  });
+
+  it("retires through a removal id: only that agent's result for that attempt settles it, once", () => {
+    const { db, a1, a2 } = planted();
+    const at = new Date(Date.UTC(2026, 11, 2));
+    expect(beginRetire(db, a1.id, at, { agentId: "agt_c" })).toBeNull();
+    const first = beginRetire(db, a1.id, at, { agentId: "agt_a" });
+    expect(first).toMatch(/^rmv_/);
+    expect(beginRetire(db, a1.id, at, { agentId: "agt_a" })).toBeNull(); // retiring already
+    expect(listRemovals(db, "agt_a", 64)).toEqual([{ id: first, breadcrumbId: a1.id, path: a1.path }]);
+    expect(listRemovals(db, "agt_c", 64)).toEqual([]);
+    // Another agent naming the id, or a made-up id, settles nothing.
+    expect(settleRemoval(db, "agt_c", first!, { state: "retired", at })).toBeNull();
+    expect(settleRemoval(db, "agt_a", "rmv_forged", { state: "retired", at })).toBeNull();
+    expect(settleRemoval(db, "agt_a", first!, { state: "retire_refused", error: "not_ours: left in place", at })).toBe(a1.id);
+    expect(getBreadcrumb(db, a1.id)).toMatchObject({ state: "retire_refused", stateError: "not_ours: left in place", retiredAt: null });
+    // Retired again: a new id; the first attempt's result, repeated, changes nothing.
+    const second = beginRetire(db, a1.id, at, { agentId: "agt_a" });
+    expect(second).not.toBe(first);
+    expect(settleRemoval(db, "agt_a", first!, { state: "retired", at })).toBeNull();
+    expect(getBreadcrumb(db, a1.id)?.state).toBe("retiring");
+    expect(settleRemoval(db, "agt_a", second!, { state: "retired", at })).toBe(a1.id);
+    expect(getBreadcrumb(db, a1.id)).toMatchObject({ state: "retired", stateError: null, retiredAt: at.toISOString() });
+    expect(settleRemoval(db, "agt_a", second!, { state: "retire_refused", at })).toBeNull();
+    expect(getBreadcrumb(db, a1.id)?.state).toBe("retired");
+    expect(pathsInUse(db, "agt_a")).toEqual([a2.path]);
+  });
+
+  it("orphans by planting agent, sparing what is retired, and keeps the rows", () => {
     const { db, a1, a2, c1 } = planted();
     const at = new Date();
-    setBreadcrumbState(db, a1.id, { state: "retired", at });
-    expect(orphanBreadcrumbsOfAgent(db, "agt_a", at)).toBe(1);
+    const removal = beginRetire(db, a1.id, at, { agentId: "agt_a" });
+    settleRemoval(db, "agt_a", removal!, { state: "retired", at });
+    expect(orphanBreadcrumbsOfAgent(db, "agt_a", at)).toEqual([a2.id]);
     expect(getBreadcrumb(db, a1.id)?.state).toBe("retired");
     expect(getBreadcrumb(db, a2.id)?.state).toBe("orphaned");
-    expect(orphanBreadcrumbsOfTarget(db, "tgt1", at)).toBe(1);
-    expect(getBreadcrumb(db, c1.id)?.state).toBe("orphaned");
-    expect(orphanBreadcrumbsOfAgent(db, "agt_a", at)).toBe(0);
+    expect(getBreadcrumb(db, c1.id)?.state).toBe("pending");
+    expect(orphanBreadcrumbsOfAgent(db, "agt_a", at)).toEqual([]);
     expect(count(db)).toBe(3);
   });
 
@@ -437,7 +578,7 @@ describe("the table", () => {
     expect((db as unknown as { query: Record<string, unknown> }).query["breadcrumbs"]).toBeUndefined();
   });
 
-  it("removing the planting agent, the target agent or the tokens a breadcrumb names leaves the breadcrumb", async () => {
+  it("removing the planting agent orphans the breadcrumb; the target agent or the tokens it names leave it as it is", async () => {
     const saved = process.env.F0_ENROLLMENT_TOKEN;
     const { app, db, sealer } = buildServer({ dbPath: ":memory:" });
     try {
@@ -456,15 +597,19 @@ describe("the table", () => {
         testPassword,
       );
       const before = rowOf(db, id);
+      // The planting agent's removal orphans it (Task 9): the row stays, its state says so.
+      expect((await app.inject({ method: "DELETE", url: `/api/v1/agents/${planter.agentId}` })).statusCode).toBe(200);
+      const orphaned = rowOf(db, id);
+      expect(orphaned).toEqual({ ...before, state: "orphaned", state_at: orphaned["state_at"] });
+      expect(typeof orphaned["state_at"]).toBe("string");
       for (const url of [
-        `/api/v1/agents/${planter.agentId}`,
         `/api/v1/agents/${target.agentId}`,
         `/api/v1/tokens/${targetToken}?hard=true`,
         `/api/v1/tokens/${refToken}?hard=true`,
       ]) {
         expect((await app.inject({ method: "DELETE", url })).statusCode).toBe(200);
       }
-      expect(rowOf(db, id)).toEqual(before);
+      expect(rowOf(db, id)).toEqual(orphaned);
     } finally {
       await app.close();
       if (saved === undefined) delete process.env.F0_ENROLLMENT_TOKEN;
@@ -475,9 +620,26 @@ describe("the table", () => {
 
 // ---------------------------------------------------------------------------
 // The guard: no API source but the store names the table.
+//
+// A guard against accidents, not a sandbox: it reads source text for the
+// ways a change would ordinarily reach the table, and a name built from
+// string parts (or any other indirection) defeats it, as it defeats any such
+// pattern. Review covers what it cannot see, as for the Semgrep rules
+// AGENTS.md describes.
 
-/** Sources that may name the table: the store, the migration (its DDL), and the sealing pass's column list. */
-const GUARD_ALLOWED = new Set(["breadcrumbs/store.ts", "db/index.ts", "sealed-columns.ts"]);
+/**
+ * Sources that may name the table, and only on these lines: the migration's
+ * DDL, and the sealing pass's column list. The store itself is exempt.
+ */
+const GUARD_ALLOWED_LINES: Record<string, RegExp[]> = {
+  "db/index.ts": [
+    /^\s*CREATE TABLE IF NOT EXISTS breadcrumbs \($/,
+    /^\s*CREATE (?:UNIQUE )?INDEX IF NOT EXISTS breadcrumbs_\w+ ON breadcrumbs \([\w, ]+\);$/,
+    /^\s*addColumnIfMissing\(client, "breadcrumbs", "\w+", "[\w ]+"\);$/,
+  ],
+  "sealed-columns.ts": [/^\s*textColumn\("breadcrumbs", "(?:password|content)"\),$/],
+};
+const GUARD_EXEMPT = new Set(["breadcrumbs/store.ts"]);
 
 const GUARD_RULES: [string, RegExp][] = [
   ["imports breadcrumbs from the schema", /\bimport\b[^;]*?\{[^}]*\bbreadcrumbs\b[^}]*\}[^;]*?\bfrom\s*["'`][^"'`]*schema(?:\.[jt]s)?["'`]/],
@@ -486,34 +648,68 @@ const GUARD_RULES: [string, RegExp][] = [
   ['["breadcrumbs"]', /\[\s*["'`]breadcrumbs["'`]\s*\]/],
   ["a breadcrumbs table definition", /\bsqliteTable\s*\(\s*["'`]breadcrumbs["'`]/],
   ["a query builder on breadcrumbs", /\b(?:from|update|insert|delete|into|join|leftJoin|innerJoin|rightJoin|fullJoin)\s*\(\s*breadcrumbs\b/],
-  ["SQL naming the table", /\b(?:from|into|update|join|table)\s+["`[]?breadcrumbs\b/i],
-  ["the password's additional data", /["'`]breadcrumbs["'`]\s*,\s*["'`]password["'`]/],
+  [
+    "SQL naming the table",
+    /\b(?:from|into|update|join|table)\s+(?:["'`[]?\w+["'`\]]?\s*\.\s*)?["'`[]?breadcrumbs\b/i,
+  ],
+  ["a secret column's additional data", /["'`]breadcrumbs["'`]\s*,\s*["'`](?:password|content)["'`]/],
 ];
 
-/** The rules a source breaks; block comments and whole-line comments are left out first. */
-function guardFindings(text: string): string[] {
-  const code = text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+/** The rules a source breaks; block comments, whole-line comments and `allowed` lines are left out first. */
+function guardFindings(text: string, allowed: RegExp[] = []): string[] {
+  const code = text
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/^\s*\/\/.*$/gm, "")
+    .split("\n")
+    .filter((line) => !allowed.some((re) => re.test(line)))
+    .join("\n");
   return GUARD_RULES.filter(([, re]) => re.test(code)).map(([name]) => name);
+}
+
+/** Every non-test API source, by its path under src. */
+function apiSources(): [string, string][] {
+  const src = join(dirname(fileURLToPath(import.meta.url)), "..");
+  const out: [string, string][] = [];
+  const walk = (d: string) => {
+    for (const name of readdirSync(d)) {
+      const p = join(d, name);
+      if (statSync(p).isDirectory()) walk(p);
+      else if (p.endsWith(".ts") && !p.endsWith(".test.ts")) out.push([relative(src, p), readFileSync(p, "utf8")]);
+    }
+  };
+  walk(src);
+  return out;
 }
 
 describe("the password, its HMAC and its key id are reachable only through the store", () => {
   it("no other non-test API source names the table", () => {
-    const src = join(dirname(fileURLToPath(import.meta.url)), "..");
     const offenders: string[] = [];
-    const walk = (d: string) => {
-      for (const name of readdirSync(d)) {
-        const p = join(d, name);
-        if (statSync(p).isDirectory()) walk(p);
-        else if (p.endsWith(".ts") && !p.endsWith(".test.ts")) {
-          const rel = relative(src, p);
-          if (GUARD_ALLOWED.has(rel)) continue;
-          const found = guardFindings(readFileSync(p, "utf8"));
-          if (found.length > 0) offenders.push(`${rel}: ${found.join(", ")}`);
-        }
-      }
-    };
-    walk(src);
+    for (const [rel, text] of apiSources()) {
+      if (GUARD_EXEMPT.has(rel)) continue;
+      const found = guardFindings(text, GUARD_ALLOWED_LINES[rel]);
+      if (found.length > 0) offenders.push(`${rel}: ${found.join(", ")}`);
+    }
     expect(offenders).toEqual([]);
+  });
+
+  it("the migration and the sealing list are allowed their own lines only", () => {
+    const ddl = GUARD_ALLOWED_LINES["db/index.ts"];
+    expect(guardFindings('    CREATE TABLE IF NOT EXISTS breadcrumbs (\n      id TEXT PRIMARY KEY', ddl)).toEqual([]);
+    expect(guardFindings('  client.prepare("SELECT password FROM breadcrumbs").all();', ddl)).not.toEqual([]);
+    const sealing = GUARD_ALLOWED_LINES["sealed-columns.ts"];
+    expect(guardFindings('  textColumn("breadcrumbs", "content"),', sealing)).toEqual([]);
+    expect(guardFindings('  sealer.open(v, aadFor("breadcrumbs", "content", id));', sealing)).not.toEqual([]);
+  });
+
+  it("opens the password in the reveal route alone, and the file in the heartbeat delivery alone", () => {
+    const callers = (fn: string) =>
+      apiSources()
+        .filter(([rel, text]) => rel !== "breadcrumbs/store.ts" && new RegExp(`\\b${fn}\\b`).test(text))
+        .map(([rel]) => rel)
+        .sort();
+    // Task 10's NTLM check at ingest joins the first list when it lands.
+    expect(callers("breadcrumbPassword")).toEqual(["routes/breadcrumbs.ts"]);
+    expect(callers("breadcrumbContentForAgent")).toEqual(["breadcrumbs/deliver.ts"]);
   });
 
   it.each([
@@ -528,6 +724,10 @@ describe("the password, its HMAC and its key id are reachable only through the s
     ["an insert with a chosen password", 'db.insert(breadcrumbs).values({ id, password: "chosen", passwordHmac: mac }).run();'],
     ["a second definition of the table", 'const t = sqliteTable("breadcrumbs", { password: text("password") });'],
     ["opening the password directly", 'sealer.open(value, aadFor("breadcrumbs", "password", id));'],
+    ["opening the file directly", "sealer.open(value, aadFor('breadcrumbs', 'content', id));"],
+    ["a single-quoted name in SQL", "const rows = client.prepare(\"SELECT content FROM 'breadcrumbs'\").all();"],
+    ["a schema-qualified name", 'const rows = client.prepare("SELECT password FROM main.breadcrumbs").all();'],
+    ["a quoted schema-qualified name", 'db.run(sql`UPDATE "main"."breadcrumbs" SET state = ${s}`);'],
   ])("refuses %s", (_name, probe) => {
     expect(guardFindings(probe)).not.toEqual([]);
   });
