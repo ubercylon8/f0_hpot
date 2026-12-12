@@ -9,7 +9,10 @@
  * built agent, with its HOME in the run's temp directory, and gives the
  * agent an rdp, an smb and an ssh sensor. No gateway, no MCP, no browser.
  * However it ends, every child it started is killed and the temp directory
- * removed (stack.mjs). It never prints a secret it generated.
+ * removed (stack.mjs); the run inside the namespace also stops when the
+ * process that started it is gone. An API request that takes over 15 s
+ * fails, and so does a run that takes over 10 minutes. It never prints a
+ * secret it generated.
  *
  *   pnpm build && make -C agent build && node scripts/e2e/honeypots.mjs
  *   node scripts/e2e/honeypots.mjs 2 3    # only some checks (1-3; anything else exits 2)
@@ -41,7 +44,10 @@
  * Names. The incidents of the run's tokens, the logs of the API and the
  * agent, the clients' output and every line this script prints are searched
  * for this machine's host name and login name (as seen before entering the
- * namespace); any one found fails the run. The name itself is never printed.
+ * namespace), as do the files of the agent's state directory (keys, spool):
+ * as text, in UTF-16LE, in hex and in base64. Any one found fails the run; a
+ * name under 4 characters is not searched for, and the run says how many
+ * were left out. The name itself is never printed.
  * The checkout's own path, which holds the login name of whoever cloned it,
  * is printed as <repo> (an API log's stack traces name it) and is not
  * searched for in the logs; the incidents are searched as the API answers.
@@ -53,7 +59,7 @@ import net from "node:net";
 import { constants as osConstants, hostname, networkInterfaces, userInfo } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { ROOT, configure, createStack, exited, freeTcpPort, guard, killTree, stopChild, waitUntil } from "./stack.mjs";
+import { ROOT, configure, createStack, exited, freeTcpPort, guard, killTree, sleep, stopChild, waitUntil } from "./stack.mjs";
 
 const STARTED = Date.now();
 const API_JS = join(ROOT, "apps/api/dist/server.js");
@@ -134,7 +140,12 @@ if (!INSIDE) {
     const setUp = `P="$PATH:${SBIN.join(":")}"; PATH="$P" hostname ${NS_HOST} && PATH="$P" ip link set lo up && exec "$@"`;
     const child = spawn(unshare, ["-rnu", sh, "-c", setUp, "sh", process.execPath, fileURLToPath(import.meta.url), ...args], {
       stdio: "inherit",
-      env: { ...process.env, F0_E2E_HONEYPOTS_NS: "1", F0_E2E_HONEYPOTS_NAMES: JSON.stringify(localNames()) },
+      env: {
+        ...process.env,
+        F0_E2E_HONEYPOTS_NS: "1",
+        F0_E2E_HONEYPOTS_NAMES: JSON.stringify(localNames()),
+        F0_E2E_HONEYPOTS_PARENT: String(process.pid),
+      },
     });
     for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => child.kill(signal));
     child.on("exit", (code, signal) => process.exit(code ?? 128 + (osConstants.signals[signal] ?? 0)));
@@ -155,10 +166,29 @@ if (INSIDE) {
     console.error(`not isolated: interfaces besides lo: ${others.length}, host name is ${hostname() === NS_HOST ? "" : "not "}${NS_HOST}`);
     process.exit(2);
   }
+  // unshare and sh exec in place, so the process that started this one is
+  // this one's parent. Once it is gone (killed, even with SIGKILL, so its
+  // own hooks never ran) this one is reparented: it exits, and its exit hook
+  // stops the stack and removes the temp directory (stack.mjs).
+  const parent = Number(process.env.F0_E2E_HONEYPOTS_PARENT);
+  if (Number.isInteger(parent) && parent > 0) {
+    setInterval(() => {
+      if (process.ppid !== parent) {
+        console.error("the process that started this run is gone: stopping");
+        process.exit(1);
+      }
+    }, 500).unref();
+  }
 }
 
-/** The names the run's output must not hold: at least 3 characters, not "root". */
-const NAMES = (() => {
+/** Names shorter than this are not searched for (too likely to match by chance); how many is printed. */
+const MIN_NAME = 4;
+/**
+ * The names the run's output must not hold, as given (base64 and hex
+ * depend on case): at least MIN_NAME characters, not "root" or NS_HOST.
+ * SHORT_NAMES counts those left out for their length.
+ */
+const { NAMES, SHORT_NAMES } = (() => {
   let outer = [];
   try {
     outer = JSON.parse(process.env.F0_E2E_HONEYPOTS_NAMES ?? "[]");
@@ -172,9 +202,37 @@ const NAMES = (() => {
   } catch {
     // no such file
   }
-  const all = names.flatMap((n) => (typeof n === "string" ? [n, n.split(".")[0]] : []));
-  return [...new Set(all.map((n) => n.toLowerCase()))].filter((n) => n.length >= 3 && n !== "root" && n !== NS_HOST);
+  const all = [...new Set(names.flatMap((n) => (typeof n === "string" ? [n, n.split(".")[0]] : [])))].filter(
+    (n) => n !== "" && n.toLowerCase() !== "root" && n.toLowerCase() !== NS_HOST,
+  );
+  const folded = (list) => new Set(list.map((n) => n.toLowerCase())).size;
+  return { NAMES: all.filter((n) => n.length >= MIN_NAME), SHORT_NAMES: folded(all.filter((n) => n.length < MIN_NAME)) };
 })();
+
+/**
+ * The byte forms a name is searched for. Each [needle, folded]: a folded
+ * needle is lowercase and is looked for in the source with ASCII letters
+ * lowercased (the name as text, in UTF-8 and UTF-16LE, and its hex); base64
+ * is looked for as it is, from the name as given and in lowercase.
+ */
+function nameForms(name) {
+  const lower = name.toLowerCase();
+  const forms = [
+    [Buffer.from(lower, "utf8"), true],
+    [Buffer.from(lower, "utf16le"), true],
+    [Buffer.from(Buffer.from(name).toString("hex")), true],
+    [Buffer.from(Buffer.from(lower).toString("hex")), true],
+  ];
+  for (const n of new Set([name, lower])) forms.push([Buffer.from(Buffer.from(n).toString("base64").replace(/=+$/, "")), false]);
+  return forms;
+}
+
+/** `buf` with ASCII capitals lowercased. */
+function foldAscii(buf) {
+  const out = Buffer.from(buf);
+  for (let i = 0; i < out.length; i++) if (out[i] >= 0x41 && out[i] <= 0x5a) out[i] += 0x20;
+  return out;
+}
 
 // ---------------------------------------------------------------- secrets and output
 
@@ -223,6 +281,16 @@ function assert(cond, message) {
 // ---------------------------------------------------------------- the stack
 
 configure({ printError: (err) => sayErr(err instanceof Error ? (err.stack ?? err.message) : String(err)) });
+/**
+ * The whole run's deadline (the clients' own timeouts and every wait fit in
+ * it many times over): past it the run fails, and the exit hook stops the
+ * stack.
+ */
+const RUN_DEADLINE_MS = 10 * 60_000;
+setTimeout(() => {
+  sayErr(`FAIL the run did not finish within ${RUN_DEADLINE_MS / 60_000} minutes`);
+  process.exit(1);
+}, RUN_DEADLINE_MS).unref();
 // The security script's prefix: temp-paths.mjs allows only the listed prefixes, and
 // a prefix of this script's own is a change there.
 const { dir: TMP, logs, startChild, readLog } = createStack("f0-security-");
@@ -239,12 +307,16 @@ const API = `http://127.0.0.1:${API_PORT}`;
 // A clean environment: nothing from the caller's shell (F0_* or otherwise) leaks in.
 const baseEnv = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: TMP, LANG: "C.UTF-8" };
 
+/** How long one API request may take, its body included. */
+const API_TIMEOUT_MS = 15_000;
+
 /** One API request with the admin token; answers the parsed body or throws naming the status. */
 async function api(path, { method = "GET", body } = {}) {
   const res = await fetch(`${API}${path}`, {
     method,
     headers: { authorization: `Bearer ${ADMIN}`, ...(body === undefined ? {} : { "content-type": "application/json" }) },
     body: body === undefined ? undefined : JSON.stringify(body),
+    signal: AbortSignal.timeout(API_TIMEOUT_MS),
   });
   const text = await res.text();
   if (res.status < 200 || res.status >= 300) throw new Error(`${method} ${path}: ${res.status} ${clip(text)}`);
@@ -309,7 +381,8 @@ async function setUp() {
   });
   await waitUntil("API up", 30_000, async () => {
     if (exited(apiProc)) throw new Error(`the API exited (${apiProc.exitCode ?? apiProc.signalCode})`);
-    return (await fetch(`${API}/api/v1/status`, { headers: { authorization: `Bearer ${ADMIN}` } })).status === 200;
+    const res = await fetch(`${API}/api/v1/status`, { headers: { authorization: `Bearer ${ADMIN}` }, signal: AbortSignal.timeout(5_000) });
+    return res.status === 200;
   }, 200);
   state.word = (await api("/api/v1/tokens", { method: "POST", body: { type: "word_doc", memo: `honeypots ${RUN}` } })).id;
 
@@ -514,28 +587,34 @@ async function sshCheck(bin) {
       { ...clientEnv(), SSH_ASKPASS: askpass, SSH_ASKPASS_REQUIRE: "force", F0_HONEYPOTS_SSH_PASSWORD: SSH_PASSWORD },
       60_000,
     );
-  /** The commands of each session, by seq, once `count` sessions have reported all five. */
+  /** The reported commands of each session, by seq. */
+  const commandsBySession = async () => {
+    const bySession = new Map();
+    for (const i of await incidentsOf("ssh")) {
+      if (eventOf(i) !== "command") continue;
+      const d = i.event.detail;
+      if (!bySession.has(d.session)) bySession.set(d.session, []);
+      bySession.get(d.session).push(d);
+    }
+    return [...bySession.values()].map((cmds) => cmds.sort((a, b) => a.seq - b.seq).map((d) => d.command));
+  };
+  /** commandsBySession, once `count` sessions have reported at least five commands each. */
   const sessions = (count) =>
     waitUntil(`${count} ssh session(s) reported`, 30_000, async () => {
-      const bySession = new Map();
-      for (const i of await incidentsOf("ssh")) {
-        if (eventOf(i) !== "command") continue;
-        const d = i.event.detail;
-        if (!bySession.has(d.session)) bySession.set(d.session, []);
-        bySession.get(d.session).push(d);
-      }
-      const list = [...bySession.values()].map((cmds) => cmds.sort((a, b) => a.seq - b.seq).map((d) => d.command));
+      const list = await commandsBySession();
       return list.length === count && list.every((l) => l.length >= commands.length) ? list : null;
     });
+  // The path is not in the shell's tree: touch fails as on a host without that directory.
+  const touchRefusal = `touch: cannot touch '${marker}': No such file or directory`;
   const checkRun = (run, which) => {
     const why = `${which} run: ssh exit ${run.code ?? run.signal}\nstdout:\n${clip(lastLines(run.stdout), 1500)}\nstderr:\n${clip(lastLines(run.stderr), 1500)}`;
-    // 255 is ssh's own failure; anything else is the remote status (touch's 1).
-    assert(run.code !== 255 && run.code !== null, why);
+    // The remote status is the line's last command's: touch's 1 (255 would be ssh's own failure).
+    assert(run.code === 1, `${which} run exited ${run.code ?? run.signal}, not 1 (touch's status); ${why}`);
     for (const want of ["alice", "notes.txt", NOTES_TEXT.trim()]) assert(run.stdout.includes(want), `${which} run printed no ${JSON.stringify(want)}; ${why}`);
     // sudo has no terminal to ask on in an exec without one: it says so and asks nothing, as sudo does.
     assert(run.stderr.includes("sudo: a terminal is required to read the password"), `${which} run: sudo -l did not refuse for want of a terminal; ${why}`);
-    assert(run.stderr.includes("touch: cannot touch"), `${which} run: touch was not refused; ${why}`);
-    return run.stderr.split("\n").find((l) => l.startsWith("touch:")) ?? "";
+    assert(run.stderr.split("\n").includes(touchRefusal), `${which} run: touch did not say ${JSON.stringify(touchRefusal)}; ${why}`);
+    return touchRefusal;
   };
 
   const first = await login("accept-new");
@@ -556,10 +635,16 @@ async function sshCheck(bin) {
   checkRun(second, "second (StrictHostKeyChecking=yes)");
   assert(readFileSync(known, "utf8") === savedKey, "known_hosts changed on the second run");
 
-  const list = await sessions(2);
-  for (const [n, cmds] of list.entries()) {
-    assert(JSON.stringify(cmds) === JSON.stringify(commands), `session ${n + 1} reported ${JSON.stringify(cmds)}, want ${JSON.stringify(commands)}`);
-  }
+  const exactly = (list, when) => {
+    assert(list.length === 2, `${when}: ${list.length} sessions reported commands, want 2`);
+    for (const [n, cmds] of list.entries()) {
+      assert(JSON.stringify(cmds) === JSON.stringify(commands), `${when}: session ${n + 1} reported ${JSON.stringify(cmds)}, want ${JSON.stringify(commands)}`);
+    }
+  };
+  exactly(await sessions(2), "at first");
+  // A late extra event must fail too: read them all again a second later.
+  await sleep(1_000);
+  exactly(await commandsBySession(), "a second later");
   const all = await incidentsOf("ssh");
   assert(!all.some((i) => eventOf(i) === "sudo_password"), "a sudo_password was reported though sudo asked for none");
   assert(!JSON.stringify(all).includes(SSH_PASSWORD), "an ssh incident holds the login password");
@@ -627,33 +712,56 @@ if (passed < ran) {
   for (const logName of logs.keys()) sayErr(`\n--- last lines of ${logName} log ---\n${lastLines(readLog(logName), 15)}`);
 }
 
-// The name check: the run's incidents, its logs, the clients' output and everything printed.
-let leaks = [];
+/** Every regular file under `dir` (no symbolic link followed): [path, bytes], at most 16 MiB each. */
+function filesUnder(dir) {
+  const out = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const p = join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...filesUnder(p));
+    else if (entry.isFile()) out.push([p, readFileSync(p).subarray(0, 16 << 20)]);
+  }
+  return out;
+}
+
+// The name check: the run's incidents, its logs, the agent's state directory
+// (keys, spool), the clients' output and everything printed.
+const leaks = [];
 if (NAMES.length > 0) {
   const sources = [["the printed output", printed.join("\n")], ["the clients' output", clientOutput.join("\n")]];
   // A log is printed through redact(): the checkout's path in it is not this run's to report.
   for (const logName of logs.keys()) sources.push([`the ${logName} log`, redact(readLog(logName))]);
+  try {
+    for (const [p, bytes] of filesUnder(AGENT_HOME)) sources.push([`the agent's ${p.slice(AGENT_HOME.length + 1)}`, bytes]);
+  } catch (err) {
+    sayErr(`the agent's home could not be read for the name check: ${err instanceof Error ? err.message : String(err)}`);
+    leaks.push("the agent's home (unread)");
+  }
   if (!setupError && state.agentId) {
     for (const kind of ["rdp", "smb", "ssh"]) {
       try {
         sources.push([`the ${kind} incidents`, JSON.stringify(await incidentsOf(kind))]);
       } catch (err) {
-        sources.push([`the ${kind} incidents`, ""]);
         sayErr(`the ${kind} incidents could not be read for the name check: ${err instanceof Error ? err.message : String(err)}`);
         leaks.push(`the ${kind} incidents (unread)`);
       }
     }
   }
-  for (const [where, text] of sources) {
-    const lower = text.toLowerCase();
-    for (const name of NAMES) if (lower.includes(name)) leaks.push(`${where} (a name of ${name.length} chars)`);
+  const forms = NAMES.map((n) => [n.length, nameForms(n)]);
+  for (const [where, source] of sources) {
+    const raw = Buffer.isBuffer(source) ? source : Buffer.from(source, "utf8");
+    const folded = foldAscii(raw);
+    for (const [length, list] of forms) {
+      if (list.some(([needle, fold]) => (fold ? folded : raw).includes(needle))) leaks.push(`${where} (a name of ${length} chars)`);
+    }
   }
 }
-console.log(
+const scanned = "the incidents, logs, the agent's state directory, client output and this output";
+const shortNote = SHORT_NAMES > 0 ? `; ${SHORT_NAMES} name(s) under ${MIN_NAME} chars not searched for` : "";
+say(
   leaks.length > 0
-    ? `FAIL names — this machine's host or login name is in ${leaks.join("; ")}`
-    : `names: none of this machine's ${NAMES.length} host and login names in the incidents, logs, client output or this output`,
+    ? `FAIL names — this machine's host or login name is in ${leaks.join("; ")}${shortNote}`
+    : `names: none of this machine's ${NAMES.length} host and login names (as text, UTF-16LE, hex or base64) in ${scanned}${shortNote}`,
 );
-console.log(`(${((Date.now() - STARTED) / 1000).toFixed(0)} s)`);
-console.log(`${passed} of ${ran} passed, ${skipped} skipped`);
+say(`(${((Date.now() - STARTED) / 1000).toFixed(0)} s)`);
+say(`${passed} of ${ran} passed, ${skipped} skipped`);
 process.exit(passed === ran && leaks.length === 0 ? 0 : 1);
