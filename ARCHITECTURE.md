@@ -316,9 +316,9 @@ The gateway reads a request body in one place, `apps/gateway/src/cloud-body.ts`,
 for a cloud decoy's provider: at most 256 KiB (EventBridge's largest event,
 so a thief cannot strip their event's facts by padding it), 10 seconds to
 arrive, 64 bodies at once (at most 16 MiB held) and 4 from one source (an
-IPv6 sender by its /48; the alert throttle's sources stay /64), parsed only
-once whole, a fixed list of fields
-taken from it and each cut to its cap; any path whose second segment is `aws`
+IPv6 sender by its /48, where a `key_used`'s alert counts one by its /64),
+parsed only once whole, a fixed list of fields taken from it and each cut to
+its cap; any path whose second segment is `aws`
 or `azure` is forwarded cut to those two segments, so the secret in an Azure
 path never reaches `http.path`.
 `apps/gateway/src/artifacts.ts` imports no filesystem or path module at all,
