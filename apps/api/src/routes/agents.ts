@@ -194,7 +194,7 @@ const enrollHostnameSchema = z
 
 type EnrollOutcome =
   | { kind: "created"; agentId: string }
-  | { kind: "reenrolled"; agentId: string }
+  | { kind: "reenrolled"; agentId: string; platformFrom: string }
   | { kind: "refused"; agentId: string };
 
 /** Why the console will not have an agent write at a path: the answer to send. */
@@ -330,7 +330,7 @@ export function registerAgentRoutes(
     // enrollment, which the route limits to 10 a minute per address).
     const outcome = db.transaction((tx): EnrollOutcome => {
       const enrolled = tx
-        .select({ id: agents.id, hostname: agents.hostname, reenrollUntil: agents.reenrollUntil })
+        .select({ id: agents.id, hostname: agents.hostname, platform: agents.platform, reenrollUntil: agents.reenrollUntil })
         .from(agents)
         .orderBy(asc(agents.createdAt), asc(agents.id))
         .all()
@@ -340,13 +340,22 @@ export function registerAgentRoutes(
       if (first !== undefined) {
         const open = enrolled.find((a) => a.reenrollUntil !== null && a.reenrollUntil > atIso);
         if (!open) return { kind: "refused", agentId: first.id };
+        // The platform and version are the re-enrolling agent's: a host
+        // reinstalled with another system gets that system's host path rules.
         const replaced = tx
           .update(agents)
-          .set({ agentKeyHash: hashAgentKey(rawKey), status: "online", lastSeenAt: atIso, reenrollUntil: null })
+          .set({
+            agentKeyHash: hashAgentKey(rawKey),
+            platform: parsed.data.platform,
+            version: parsed.data.version,
+            status: "online",
+            lastSeenAt: atIso,
+            reenrollUntil: null,
+          })
           .where(and(eq(agents.id, open.id), gt(agents.reenrollUntil, atIso)))
           .run();
         if (replaced.changes === 0) return { kind: "refused", agentId: open.id };
-        result = { kind: "reenrolled", agentId: open.id };
+        result = { kind: "reenrolled", agentId: open.id, platformFrom: open.platform };
       } else {
         const id = `agt_${randomBytes(8).toString("hex")}`;
         tx.insert(agents)
@@ -372,7 +381,13 @@ export function registerAgentRoutes(
           outcome: "ok",
           target: { type: "agent", id: result.agentId },
           sourceIp: request.ip,
-          detail: { reenrolled: result.kind === "reenrolled" },
+          detail: {
+            reenrolled: result.kind === "reenrolled",
+            // Both values are agent-chosen, at most 64 characters each.
+            ...(result.kind === "reenrolled" && result.platformFrom !== parsed.data.platform
+              ? { platform: { from: result.platformFrom, to: parsed.data.platform } }
+              : {}),
+          },
         },
         new Date(at),
       );

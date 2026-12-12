@@ -162,4 +162,66 @@ describe("joinHostPath", () => {
     expect(joinHostPath("windows", "C:/Users/a/", "n")).toBe("C:/Users/a\\n");
     expect(joinHostPath("unix", "/home/a\\", "n")).toBe("/home/a\\/n");
   });
+
+  // What the agent's filepath.Join(dir, name) makes, before its Clean
+  // (which drops repeated separators, as checkHostPath's components do, and
+  // resolves . and .., which checkHostPath refuses). From Go's source:
+  // path/filepath join on Windows (path_windows.go) and on Unix.
+  it("joins as the agent's filepath.Join does, so that a path both read the same way is checked", () => {
+    const cases: [HostPlatform, string, string, string][] = [
+      // A bare drive: Go writes no separator after a colon, so `C:n` is
+      // relative to drive C's current directory.
+      ["windows", "C:", "n", "C:n"],
+      ["windows", "c:", "n", "c:n"],
+      // A drive's root is absolute.
+      ["windows", "C:\\", "n", "C:\\n"],
+      ["windows", "C:/", "n", "C:\\n"],
+      ["windows", "C:\\\\", "n", "C:\\n"],
+      // A colon ending another component: Go writes no separator either.
+      ["windows", "C:\\Users\\a:", "n", "C:\\Users\\a:n"],
+      // Mixed separators, trailing separators.
+      ["windows", "C:\\Users/a\\/", "n", "C:\\Users/a\\n"],
+      // Only separators; empty.
+      ["windows", "\\", "n", "\\n"],
+      ["windows", "\\\\\\", "n", "\\n"],
+      ["windows", "", "n", "n"],
+      ["unix", "", "n", "n"],
+      ["unix", "/", "n", "/n"],
+      ["unix", "///", "n", "/n"],
+      ["darwin", "", "n", "n"],
+      // A share's root (UNC).
+      ["windows", "\\\\srv02\\share", "n", "\\\\srv02\\share\\n"],
+      ["windows", "//srv02/share/", "n", "//srv02/share\\n"],
+      // A name with leading separators (never sent: the API's file names
+      // have none) is joined without them, as Clean would collapse them.
+      ["windows", "C:\\Users\\a", "\\n", "C:\\Users\\a\\n"],
+      ["windows", "C:", "\\n", "C:\\n"],
+      ["unix", "/home/a", "//n", "/home/a/n"],
+    ];
+    for (const [platform, dir, name, joined] of cases) {
+      expect(joinHostPath(platform, dir, name), `${platform} ${dir} ${name}`).toBe(joined);
+    }
+  });
+
+  it("refuses every odd directory whose join the agent would read differently or not as absolute", () => {
+    const refusal = (platform: HostPlatform, dir: string) => {
+      const r = checkHostPath(platform, joinHostPath(platform, dir, "n"));
+      return r.ok ? "ok" : r.reason;
+    };
+    expect(refusal("windows", "C:")).toBe("not_absolute");
+    expect(refusal("windows", "c:")).toBe("not_absolute");
+    expect(refusal("windows", "C:\\")).toBe("ok");
+    expect(refusal("windows", "C:\\Users\\a:")).toBe("stream");
+    expect(refusal("windows", "\\")).toBe("not_absolute");
+    expect(refusal("windows", "\\\\\\")).toBe("not_absolute");
+    expect(refusal("windows", "")).toBe("not_absolute");
+    expect(refusal("unix", "")).toBe("not_absolute");
+    expect(refusal("darwin", "")).toBe("not_absolute");
+    expect(refusal("windows", "\\\\srv02\\share")).toBe("unc");
+    expect(refusal("windows", "//srv02/share/")).toBe("unc");
+    expect(refusal("windows", "\\\\?\\C:\\Users")).toBe("unc");
+    expect(refusal("windows", "C:\\Users\\a\\.")).toBe("bad_segment");
+    expect(refusal("unix", "/home/a/..")).toBe("bad_segment");
+    expect(refusal("unix", "/")).toBe("ok");
+  });
 });

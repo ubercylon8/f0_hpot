@@ -354,10 +354,26 @@ export function checkHostPath(platform: HostPlatform, path: string): HostPathChe
   return { ok: true, path: (windows ? drive : "") + sep + parts.join(sep) };
 }
 
-// Joins a directory and a name with one separator; the directory's trailing separators are dropped.
+// Joins a directory and a name as the agent's filepath.Join(dir, name) does,
+// so that the path checked here is the one the agent writes. Go then cleans
+// the result: repeated separators go (checkHostPath's components skip them
+// too) and . and .. are resolved (checkHostPath refuses them), so where the
+// two could still differ this side refuses. As Go does:
+// - an empty directory gives the name alone (relative: refused);
+// - on Windows, a directory ending in a colon (a bare drive, `C:`) is joined
+//   with no separator: `C:name` is relative to drive C's current directory,
+//   refused as not absolute; a drive's root (`C:\`) is absolute;
+// - otherwise one separator, the directory's trailing separators and the
+//   name's leading ones dropped (Clean collapses them).
 export function joinHostPath(platform: HostPlatform, dir: string, name: string): string {
   const windows = platform === "windows";
+  const isSep = (c: string | undefined) => c === "/" || (windows && c === "\\");
+  if (dir === "") return name;
   let end = dir.length;
-  while (end > 0 && (dir[end - 1] === "/" || (windows && dir[end - 1] === "\\"))) end--;
-  return dir.slice(0, end) + (windows ? "\\" : "/") + name;
+  while (end > 0 && isSep(dir[end - 1])) end--;
+  const head = dir.slice(0, end);
+  if (windows && end === dir.length && head.endsWith(":")) return head + name;
+  let start = 0;
+  while (start < name.length && isSep(name[start])) start++;
+  return head + (windows ? "\\" : "/") + name.slice(start);
 }

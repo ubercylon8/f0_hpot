@@ -222,6 +222,42 @@ describe("deployments", () => {
     expect(again.json<{ deployments: { id: string }[] }>().deployments.map((d) => d.id)).toEqual([good]);
   });
 
+  it("checks a pending deployment's directory joined with its file name at delivery", async () => {
+    const s = await setup();
+    const a = await s.agent();
+    const token = await s.mkToken();
+    const keys = s.queueDirectly(a, token, "/home/alice/.ssh", "authorized_keys");
+    const beside = s.queueDirectly(a, token, "/home/alice/.ssh", "notes.url");
+    const res = await s.beat(a);
+    expect(res.json<{ deployments: { id: string }[] }>().deployments.map((d) => d.id)).toEqual([beside]);
+    expect((await s.deployments(a)).find((d) => d.id === keys)).toMatchObject({
+      status: "failed",
+      error: "refused by the host path rules: denied",
+    });
+  });
+
+  it("refuses a Windows deployment to a bare drive, which the agent would join relative to that drive", async () => {
+    const s = await setup();
+    const a = await s.agent("windows/amd64");
+    const token = await s.mkToken();
+    for (const dir of ["C:", "c:", "D:"]) {
+      const res = await s.deploy(a, token, dir);
+      expect(res.statusCode, dir).toBe(400);
+      expect(body(res), dir).toMatchObject({ error: "path_refused", reason: "not_absolute" });
+    }
+    expect(body(await s.deploy(a, token, "\\\\srv02\\share"))).toMatchObject({ reason: "unc" });
+    expect(await s.deployments(a)).toEqual([]);
+    // A drive's root is absolute.
+    expect((await s.deploy(a, token, "D:\\")).statusCode).toBe(201);
+    // Queued before the rules: refused at delivery the same way.
+    const bare = s.queueDirectly(a, token, "C:");
+    await s.beat(a);
+    expect((await s.deployments(a)).find((d) => d.id === bare)).toMatchObject({
+      status: "failed",
+      error: "refused by the host path rules: not_absolute",
+    });
+  });
+
   it("fails a pending deployment of an agent whose platform no rule covers", async () => {
     const s = await setup();
     const a = await s.agent("plan9/386");
@@ -292,6 +328,19 @@ describe("planted_credential paths", () => {
     expect(ok.statusCode).toBe(200);
   });
 
+  it("checks a disabled planted_credential sensor too", async () => {
+    const s = await setup();
+    const a = await s.agent();
+    const res = await s.save(a, [
+      { kind: "ssh", config: {} },
+      { kind: "planted_credential", enabled: false, config: { path: "/etc/x" } },
+    ]);
+    expect(res.statusCode).toBe(400);
+    expect(body(res)).toMatchObject({ error: "path_refused", reason: "denied" });
+    expect(body(res).message).toMatch(/^sensors\.1\.config\.path: /);
+    expect((await s.listed(a)).sensors).toEqual([]);
+  });
+
   it("refuses a planted_credential sensor without a path, or with a path that is not a string", async () => {
     const s = await setup();
     const a = await s.agent();
@@ -342,6 +391,55 @@ describe("planted_credential paths", () => {
     // Fixing that entry (or dropping it) lets the save through.
     const fixed = resent.map((x, i) => (i === 1 ? { ...x, config: { ...x.config, path: "/home/alice/.aws/credentials" } } : x));
     expect((await s.save(a, fixed)).statusCode).toBe(200);
+  });
+});
+
+describe("re-enrollment", () => {
+  it("takes the platform and version of the re-enrolling agent, so its rules apply, and audits a platform change", async () => {
+    const s = await setup();
+    const enroll = (platform: string, version: string) =>
+      s.app.inject({
+        method: "POST",
+        url: "/api/v1/agent/enroll",
+        payload: { enrollment_token: process.env.F0_ENROLLMENT_TOKEN, hostname: "ws01", platform, version },
+      });
+    const first = await enroll("linux/amd64", "1.0.0");
+    expect(first.statusCode).toBe(201);
+    const { agent_id: id } = first.json<{ agent_id: string }>();
+    const token = await s.mkToken();
+    const path = "/Users/alice/Library/LaunchAgents";
+    const deploy = () =>
+      s.app.inject({
+        method: "POST",
+        url: `/api/v1/agents/${id}/deploy`,
+        headers: s.admin,
+        payload: { token_id: token, target_dir: path },
+      });
+    // Not denied by the Linux rules.
+    expect((await deploy()).statusCode).toBe(201);
+
+    expect((await s.app.inject({ method: "POST", url: `/api/v1/agents/${id}/reenroll`, headers: s.admin })).statusCode).toBe(200);
+    const again = await enroll("darwin/arm64", "1.1.0");
+    expect(again.statusCode).toBe(200);
+    expect(again.json<{ agent_id: string }>().agent_id).toBe(id);
+    const listed = (await s.app.inject({ method: "GET", url: "/api/v1/agents", headers: s.admin }))
+      .json<{ id: string; platform: string; version: string }[]>()
+      .find((x) => x.id === id);
+    expect(listed).toMatchObject({ platform: "darwin/arm64", version: "1.1.0" });
+    expect(body(await deploy())).toMatchObject({ error: "path_refused", reason: "denied" });
+    // The pending deployment queued under the Linux rules is failed at delivery.
+    const key = again.json<{ agent_key: string }>().agent_key;
+    const beat = await s.app.inject({ method: "POST", url: "/api/v1/agent/heartbeat", headers: bearer(key), payload: { agent_id: id } });
+    expect(beat.json<{ deployments: unknown[] }>().deployments).toEqual([]);
+    expect(s.lastAudit("agent.enroll")?.detail).toEqual({
+      reenrolled: true,
+      platform: { from: "linux/amd64", to: "darwin/arm64" },
+    });
+
+    // The same platform again: no change recorded.
+    await s.app.inject({ method: "POST", url: `/api/v1/agents/${id}/reenroll`, headers: s.admin });
+    expect((await enroll("darwin/arm64", "1.2.0")).statusCode).toBe(200);
+    expect(s.lastAudit("agent.enroll")?.detail).toEqual({ reenrolled: true });
   });
 });
 
