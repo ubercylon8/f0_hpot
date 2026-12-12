@@ -462,6 +462,27 @@ describe("a cloud breadcrumb (aws_profile, azure_profile)", () => {
       expect(store.preWriteRefusal(null)).toBe(false);
     });
 
+    it("preWriteRefusal: a text as long as the agent's cut may have lost its words of a write, so it proves no refusal", () => {
+      // The agent cuts a state error to 500 bytes (agent/internal/sensors/guard.go, maxStateError = 500, truncateUTF8),
+      // backing off up to 3 bytes so as not to split a character: 497 bytes or more may have been cut.
+      expect(store.AGENT_STATE_ERROR_MAX_BYTES).toBe(500);
+      const head = "path refused (denied): ";
+      const longPath = `/home/alice/${"d".repeat(600)}/credentials`;
+      const full = `${head}${longPath} is now a refused location (under /etc); the file this agent wrote there is left where it is`;
+      const cut = Buffer.from(full).subarray(0, 500).toString();
+      expect(cut).not.toMatch(/this agent wrote/);
+      expect(store.preWriteRefusal(cut)).toBe(false);
+      const pad = (bytes: number) => `${head}/home/alice/.aws/${"x".repeat(bytes - Buffer.byteLength(head) - 17)}`;
+      expect(Buffer.byteLength(pad(496))).toBe(496);
+      expect(store.preWriteRefusal(pad(496))).toBe(true);
+      expect(store.preWriteRefusal(pad(497))).toBe(false);
+      expect(store.preWriteRefusal(pad(500))).toBe(false);
+      // Counted in bytes: 165 three-byte characters are 495 bytes.
+      const wide = `${head}${"é".repeat(1)}${"€".repeat(158)}`;
+      expect(Buffer.byteLength(wide)).toBe(23 + 2 + 474);
+      expect(store.preWriteRefusal(wide)).toBe(false);
+    });
+
     it("a removal that found the file, or a trigger from it, proves the write", () => {
       const { db, sealer, key } = memory();
       // removed: the agent took away the file it wrote.

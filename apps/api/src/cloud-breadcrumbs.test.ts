@@ -958,3 +958,19 @@ describe("a cloud breadcrumb is not delivered while its cloud token is not activ
     );
   });
 });
+
+describe("a refusal the agent may have cut proves nothing", () => {
+  it("is judged as the agent sent it, before it is trimmed: 500 bytes ending in spaces is a cut text", async () => {
+    const s = await setup();
+    const cloud = await armedToken(s, "aws");
+    const row = await planted(s, cloudPlant(cloud.id));
+    await heartbeat(s, s.a);
+    const head = "path refused (denied): /home/alice/";
+    // The agent's cut (500 bytes, agent/internal/sensors/guard.go maxStateError) fell in "... this agent wrote".
+    const sent = `${head}${"d".repeat(500 - head.length - 4)}    `;
+    expect(Buffer.byteLength(sent)).toBe(500);
+    await heartbeat(s, s.a, { sensors: [{ id: row.id, kind: "planted_credential", state: "failed", panics: 0, error: sent }] });
+    expect(await one(s, row.id)).toMatchObject({ state: "refused", stateError: sent.trim() });
+    expect(clientOf(s.db).prepare("SELECT write_state FROM breadcrumbs WHERE id = ?").get(row.id)).toEqual({ write_state: "delivered" });
+  });
+});

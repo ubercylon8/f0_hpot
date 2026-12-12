@@ -430,7 +430,11 @@ export function recordBreadcrumbStates(
     const to = s.state === "running" ? "planted" : "refused";
     const error = to === "planted" ? null : safeText(s.error ?? "", MAX_STATE_ERROR) || "the agent reported a failure";
     if (row.state === to && row.stateError === error) continue;
-    if (!setBreadcrumbState(tx, row.id, { state: to, error, at }, { agentId: agent.id, from: deliveredTo(to) })) continue;
+    // What it says of the write is read from the text as the agent sent it:
+    // safeText can shorten one the agent cut (a trailing space trimmed).
+    if (!setBreadcrumbState(tx, row.id, { state: to, error, at, agentText: s.error ?? null }, { agentId: agent.id, from: deliveredTo(to) })) {
+      continue;
+    }
     // A report naming one breadcrumb twice is taken as it changes it.
     rows.set(row.id, { ...row, state: to, stateError: error });
     const actor = agentActor(agent);

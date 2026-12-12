@@ -716,16 +716,28 @@ const PRE_WRITE_REASONS = new Set([
 ]);
 
 /**
- * Whether an agent's failure text is its host writer refusing a plant
- * before any write: `path refused (<reason>): <detail>` from the start,
- * the reason one of PRE_WRITE_REASONS, and no word in the detail of a file
- * the agent wrote (a refused location can be one it wrote to before). Any
- * other text (a panic, a watch that failed, a file deleted or changed) is no
- * such proof. A tampered file the agent reports as exists_not_ours also
- * sends an event on the reference token (noteBreadcrumbTriggered).
+ * The agent cuts a sensor's state error to 500 bytes (maxStateError in
+ * agent/internal/sensors/guard.go), backing off up to 3 bytes so as not to
+ * split a character (truncateUTF8): a text of AGENT_STATE_ERROR_MAX_BYTES
+ * less 3 bytes or more may have been cut.
+ */
+export const AGENT_STATE_ERROR_MAX_BYTES = 500;
+
+/**
+ * Whether an agent's failure text, as the agent sent it, is its host writer
+ * refusing a plant before any write: `path refused (<reason>): <detail>`
+ * from the start, the reason one of PRE_WRITE_REASONS, and no word in the
+ * detail of a file the agent wrote (a refused location can be one it wrote
+ * to before). A text the agent may have cut (AGENT_STATE_ERROR_MAX_BYTES)
+ * may have lost those words, so it is no such proof (conservative: the
+ * write is taken as possible). Any other text (a panic, a watch that
+ * failed, a file deleted or changed) is no such proof either. A tampered
+ * file the agent reports as exists_not_ours also sends an event on the
+ * reference token (noteBreadcrumbTriggered).
  */
 export function preWriteRefusal(text: string | null): boolean {
   if (text === null) return false;
+  if (Buffer.byteLength(text, "utf8") >= AGENT_STATE_ERROR_MAX_BYTES - 3) return false;
   const m = /^path refused \(([a-z_]+)\): /.exec(text);
   if (m === null || !PRE_WRITE_REASONS.has(m[1] ?? "")) return false;
   return !/written by this agent|this agent wrote/.test(text);
@@ -780,7 +792,9 @@ const releasedAtOnEnd = (at: string) =>
  * Set a delivered breadcrumb's state as its agent reports it (or, `by`
  * "api", as the API refuses to send it): `planted` or `refused`, its error
  * (null clears it; cut to MAX_STATE_ERROR) and `state_at`, and from an
- * agent's report what it says of the write (`write_state`). Only a row of `only.agentId` in one of `only.from` changes,
+ * agent's report what it says of the write (`write_state`; read from
+ * `agentText`, the agent's text before it was made safe and cut, when
+ * given, else from `error`). Only a row of `only.agentId` in one of `only.from` changes,
  * and each of `only.from` must be allowed to go to the new state
  * (BREADCRUMB_TRANSITIONS; a programming error throws). Returns whether a
  * row changed.
@@ -788,7 +802,7 @@ const releasedAtOnEnd = (at: string) =>
 export function setBreadcrumbState(
   db: DbOrTx,
   id: string,
-  change: { state: ReportedState; error?: string | null; at: Date; by?: "agent" | "api" },
+  change: { state: ReportedState; error?: string | null; at: Date; by?: "agent" | "api"; agentText?: string | null },
   only: { agentId: string; from: readonly BreadcrumbState[] },
 ): boolean {
   assertTransitions(only.from, change.state);
@@ -800,7 +814,9 @@ export function setBreadcrumbState(
   // is a write; a refusal before any write is `refused`; any other failure
   // is no proof either way, `delivered`. Written, or a row from before
   // (null), stays so.
-  const told = change.state === "planted" ? "written" : preWriteRefusal(change.error ?? null) ? "refused" : "delivered";
+  const told = change.state === "planted" ? "written" : preWriteRefusal(change.agentText !== undefined ? change.agentText : (change.error ?? null))
+        ? "refused"
+        : "delivered";
   const result = db
     .update(breadcrumbs)
     .set({
