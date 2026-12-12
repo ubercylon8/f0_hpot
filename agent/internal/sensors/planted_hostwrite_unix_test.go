@@ -335,7 +335,8 @@ func TestPlantedCredentialFlippedEveryMillisecondReportsAtMostOncePerInterval(t 
 func TestPlantedCredentialDeletedIsReportedOnceAndNotPlantedAgain(t *testing.T) {
 	f := plantedSetup(t)
 	p := filepath.Join(f.dir, "creds.txt")
-	done, triggers, _ := runPlanted(t, map[string]interface{}{"path": p, "content": "svc / x\n", "interval_seconds": float64(1)})
+	cfg := map[string]interface{}{"path": p, "content": "svc / x\n", "interval_seconds": float64(1)}
+	done, triggers, rec := runPlanted(t, cfg)
 	waitFor(t, 10*time.Second, "the file to be planted", func() bool { return len(f.manifest(t)) == 1 })
 	time.Sleep(300 * time.Millisecond)
 	must(t, os.Remove(p))
@@ -346,10 +347,65 @@ func TestPlantedCredentialDeletedIsReportedOnceAndNotPlantedAgain(t *testing.T) 
 	if len(got) != 1 || got[0].Detail["event"] != "bait_file_deleted" {
 		t.Fatalf("triggers = %+v; want one bait_file_deleted", got)
 	}
+	// Nothing watches it now, and the state says so (the console shows the
+	// breadcrumb refused), with what to do.
+	if s := rec.snapshot(); s.State != stateFailed || !strings.Contains(s.Error, p+" was deleted") || !strings.Contains(s.Error, "save the sensors to plant it again") {
+		t.Fatalf("after the deletion the sensor is %+v; want failed, naming the deletion and what to do", s)
+	}
 	time.Sleep(1500 * time.Millisecond)
 	if _, err := os.Lstat(p); !os.IsNotExist(err) {
 		t.Fatalf("the file is back: %v", err)
 	}
+}
+
+// A sensor started again after its bait was deleted (the sensors saved,
+// or any of them changed: every sensor restarts) plants it again, says so
+// in the log, and shows running once it is planted.
+func TestPlantedCredentialStartedAgainAfterADeletionPlantsItAgainAndSaysSo(t *testing.T) {
+	f := plantedSetup(t)
+	p := filepath.Join(f.dir, "creds.txt")
+	cfg := map[string]interface{}{"path": p, "content": "svc / x\n", "interval_seconds": float64(1)}
+	done, _, _ := runPlanted(t, cfg)
+	waitFor(t, 10*time.Second, "the file to be planted", func() bool { return len(f.manifest(t)) == 1 })
+	time.Sleep(300 * time.Millisecond)
+	must(t, os.Remove(p))
+	if err := startErr(t, done); err != nil {
+		t.Fatal(err)
+	}
+	logs := plantedLog(t)
+	_, triggers, rec := runPlanted(t, cfg)
+	waitFor(t, 10*time.Second, "the file to be planted again", func() bool { _, err := os.Lstat(p); return err == nil })
+	holds(t, p, "svc / x\n")
+	waitFor(t, 10*time.Second, "the sensor to run", func() bool { return rec.snapshot().State == stateRunning })
+	if n := strings.Count(logs.String(), p+" had been deleted; planted again"); n != 1 {
+		t.Fatalf("%d log lines say it was planted again; want one; log:\n%s", n, logs.String())
+	}
+	if got := triggers(); len(got) != 0 {
+		t.Fatalf("planting it again reported %+v", got)
+	}
+}
+
+// The same tamper after the file was put back is a new change: reported,
+// and shown, again.
+func TestPlantedCredentialTheSameTamperAfterARestoreIsReportedAgain(t *testing.T) {
+	f := plantedSetup(t)
+	p := filepath.Join(f.dir, "creds.txt")
+	done, triggers, rec := runPlanted(t, map[string]interface{}{"path": p, "content": "svc / x\n", "interval_seconds": float64(1)})
+	waitFor(t, 10*time.Second, "the file to be planted", func() bool { return len(f.manifest(t)) == 1 })
+	time.Sleep(300 * time.Millisecond)
+	for round := 1; round <= 2; round++ {
+		must(t, os.Link(p, p+".2"))
+		waitFor(t, 10*time.Second, "the sensor to show the refusal", func() bool {
+			s := rec.snapshot()
+			return s.State == stateFailed && strings.Contains(s.Error, "not_regular")
+		})
+		if n := len(tamperTriggers(triggers())); n != round {
+			t.Fatalf("round %d: %d tamper triggers; want %d", round, n, round)
+		}
+		must(t, os.Remove(p+".2"))
+		waitFor(t, 10*time.Second, "the sensor to run again", func() bool { return rec.snapshot().State == stateRunning })
+	}
+	stillRunning(t, done)
 }
 
 func must(t *testing.T, err error) {

@@ -46,6 +46,20 @@ func (PlantedCredentialSensor) Start(ctx context.Context, cfg map[string]interfa
 		origin = "breadcrumb:" + id
 	}
 	w := hostWriter()
+	rec := recordFrom(ctx)
+	// A file the agent planted and that is gone now was deleted (reported
+	// then, and the sensor stopped): starting again (the sensors saved, or
+	// any of them changed, which restarts them all) plants it again. That
+	// is said in the log, and the sensor shows failed until it is planted.
+	replant := false
+	if w.Owns(path) {
+		if g, err := w.Gone(path); err == nil && g {
+			replant = true
+			if rec != nil {
+				rec.fail(path + " was deleted; planting it again")
+			}
+		}
+	}
 	outcome, err := plant(ctx, w, path, []byte(content), origin, interval)
 	if err != nil {
 		return err // the sensor fails with it (logged by its runner), and the heartbeat says so
@@ -53,11 +67,16 @@ func (PlantedCredentialSensor) Start(ctx context.Context, cfg map[string]interfa
 	if outcome == "" {
 		return nil // stopped while waiting for the file to be free
 	}
+	if replant && outcome == hostwrite.Created {
+		log.Printf("[planted_credential] %s had been deleted; planted again (the sensors were started again)", path)
+		if rec != nil {
+			rec.resume()
+		}
+	}
 
 	trigger := func(detail map[string]interface{}) {
 		report(Trigger{Sensor: "planted_credential", TokenID: tokenID, Severity: "high", Detail: detail, SeenAt: time.Now().UTC()})
 	}
-	rec := recordFrom(ctx)
 
 	// The watch has two states. Armed: the file is the one planted, and
 	// its signature is compared at every interval. Not armed: the file
@@ -101,8 +120,16 @@ func (PlantedCredentialSensor) Start(ctx context.Context, cfg map[string]interfa
 	// ends), and notes a tampering refusal; it says whether to end.
 	gone := func(err error) bool {
 		if errors.Is(err, fs.ErrNotExist) {
+			// Bait gone: reported once, and the sensor stops. A deleted bait
+			// is evidence and is not planted again by the sensor; nothing
+			// watches the path now, and the state says so (the console
+			// shows the breadcrumb refused) until the sensors are saved.
 			trigger(map[string]interface{}{"event": "bait_file_deleted", "label": label, "path": path})
-			return true // bait gone; sensor stops (the console re-plants by saving)
+			msg := path + " was deleted; the sensor stopped: save the sensors to plant it again"
+			log.Printf("[planted_credential] %s", msg)
+			failedWith = ""
+			fail(msg)
+			return true
 		}
 		if reason := tamperReason(err); reason != "" {
 			tamper(reason, err, map[string]interface{}{"event": "bait_file_touched", "access": "bait_file_modified", "label": label, "path": path})
