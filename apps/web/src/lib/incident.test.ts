@@ -1,0 +1,231 @@
+// Copyright 2026 The f0_hpot Authors
+// SPDX-License-Identifier: Apache-2.0
+
+// The console's first label tests: the cloud decoy outcomes (key_used,
+// probe) and the bait file whose metadata changed.
+
+import { describe, expect, it } from "vitest";
+import type { Incident } from "../api.js";
+import { CLOUD_BODY_WORDS, CLOUD_KEY_MATCH_WORDS, CLOUD_SECRET_WORDS } from "./cloud.js";
+import { incidentSummary } from "./incident.js";
+
+const at = "2026-12-12T10:00:00.000Z";
+
+function incident(tokenType: string, event: Incident["event"], sourceIp: string | null = null): Incident {
+  return {
+    id: "inc_abc123",
+    tokenId: "abcdefabcdef",
+    tokenType,
+    severity: "critical",
+    acknowledged: false,
+    event,
+    seenAt: at,
+    receivedAt: at,
+    sourceIp,
+  };
+}
+
+/** The gateway's event on the AWS path, as the API stores a verified one (cloud/ingest.ts). */
+function awsKeyUsed(fields: Record<string, unknown>, extra: Record<string, unknown> = {}, sourceIp?: string): Incident["event"] {
+  return {
+    kind: "http",
+    ...(sourceIp !== undefined ? { sourceIp } : {}),
+    http: { method: "POST", host: "ingest.example.com", path: "/abcdefabcdef/aws" },
+    detail: {
+      event: "key_used",
+      secret: "matched",
+      cloud: { provider: "aws", body: "read", aws: fields, keyMatches: true, forwarder: "192.0.2.1", ...extra },
+    },
+  };
+}
+
+const CALL = {
+  eventName: "GetCallerIdentity",
+  eventSource: "sts.amazonaws.com",
+  awsRegion: "us-east-1",
+  sourceIPAddress: "203.0.113.10",
+  accessKeyId: "AKIAIOSFODNN7EXAMPLE",
+  errorCode: "AccessDenied",
+  userAgent: "aws-cli/2.15.0",
+};
+
+describe("key_used", () => {
+  it("an AWS key used names the call, the service and the region, with the source the event stated", () => {
+    const s = incidentSummary(incident("aws_keys", awsKeyUsed(CALL, {}, "203.0.113.10"), "203.0.113.10"));
+    expect(s.label).toBe("AWS key used: GetCallerIdentity on sts.amazonaws.com in us-east-1");
+    expect(s.sourceIp).toBe("203.0.113.10");
+    expect(s.detail).toContain(CLOUD_SECRET_WORDS.matched);
+    expect(s.detail).toContain(CLOUD_KEY_MATCH_WORDS.true);
+    expect(s.detail).toContain("error code AccessDenied");
+    expect(s.detail).toContain("forwarded by 192.0.2.1");
+    // Presented with the token's ingest secret: stated as the event says it, not "claimed".
+    expect(s.detail).not.toMatch(/claim/);
+  });
+
+  it("a key_used whose event stated no usable source reads source not stated, never a hint from the detail", () => {
+    const event = awsKeyUsed(CALL);
+    (event.detail as Record<string, unknown>)["source_ip"] = "198.51.100.66";
+    const s = incidentSummary(incident("aws_keys", event, null));
+    expect(s.sourceIp).toBe("source not stated");
+  });
+
+  it("another key id is said as made with another key id, never as not our key", () => {
+    const s = incidentSummary(incident("aws_keys", awsKeyUsed({ ...CALL, accessKeyId: "ASIAIOSFODNN7EXAMPLE" }, { keyMatches: false })));
+    expect(s.detail).toContain(
+      "made as the decoy's identity with another key id (for example a temporary one from sts:GetSessionToken)",
+    );
+    expect(s.detail).not.toMatch(/not (our|the decoy's|this) key/i);
+  });
+
+  it("an unread body says so, and a missing key reads as not stated", () => {
+    const event: Incident["event"] = {
+      kind: "http",
+      http: { method: "POST", host: "ingest.example.com", path: "/abcdefabcdef/aws" },
+      detail: { event: "key_used", secret: "matched", cloud: { provider: "aws", body: "too_large", keyMatches: null, forwarder: "192.0.2.1" } },
+    };
+    const s = incidentSummary(incident("aws_keys", event));
+    expect(s.label).toBe("AWS key used");
+    expect(s.detail).toContain(CLOUD_BODY_WORDS.too_large);
+    expect(s.detail).toContain("the event did not state a key");
+    expect(s.sourceIp).toBe("source not stated");
+  });
+
+  it("an Azure sign-in names the resource", () => {
+    const event: Incident["event"] = {
+      kind: "http",
+      sourceIp: "198.51.100.7",
+      http: { method: "POST", host: "ingest.example.com", path: "/abcdefabcdef/azure" },
+      detail: {
+        event: "key_used",
+        secret: "matched",
+        cloud: {
+          provider: "azure",
+          body: "read",
+          azure: { appId: "11111111-1111-4111-8111-111111111111", ipAddress: "198.51.100.7", resultType: "0", resourceDisplayName: "Microsoft Graph" },
+          keyMatches: true,
+          forwarder: "192.0.2.1",
+        },
+      },
+    };
+    const s = incidentSummary(incident("azure_config", event, "198.51.100.7"));
+    expect(s.label).toBe("Azure sign-in by the decoy app to Microsoft Graph");
+    expect(s.detail).toContain("result code 0");
+    expect(s.sourceIp).toBe("198.51.100.7");
+    // Another key id on Azure: the API's words, no STS example.
+    const other = { ...event, detail: { ...event.detail, cloud: { ...(event.detail?.["cloud"] as object), keyMatches: false } } };
+    const o = incidentSummary(incident("azure_config", other, "198.51.100.7"));
+    expect(o.detail).toContain("made as the decoy's identity with another key id (for example a temporary one)");
+    expect(o.detail).not.toContain("sts:");
+  });
+
+  it("is said only for a cloud token: an agent or a console key that stores key_used elsewhere does not read as a used key", () => {
+    const claimed = { event: "key_used", secret: "matched", cloud: { provider: "aws", body: "read", aws: CALL, keyMatches: true } };
+    // An agent's event on a token of another type.
+    const agent = incidentSummary(
+      incident("honeypot", { kind: "agent", sourceIp: "198.51.100.9", detail: { sensor: "ssh", ...claimed } }),
+    );
+    expect(agent.label).not.toMatch(/AWS|Azure|key used|sign-in/i);
+    // A console key's HTTP event on a web bug.
+    const web = incidentSummary(
+      incident("web_bug", { kind: "http", sourceIp: "198.51.100.9", http: { method: "GET", host: "x.example.com", path: "/p" }, detail: claimed }),
+    );
+    expect(web.label).toBe("GET x.example.com/p");
+    // An agent's event on a cloud token (the API records it as a probe, not_checked): still the agent's.
+    const onCloud = incidentSummary(
+      incident("aws_keys", { kind: "agent", sourceIp: "198.51.100.9", detail: { sensor: "planted_credential", ...claimed } }),
+    );
+    expect(onCloud.label).not.toMatch(/AWS key used/);
+    // An outcome of key_used without the matched verdict is no proven use.
+    const unproven = { ...awsKeyUsed(CALL), detail: { ...claimed, secret: "wrong" } };
+    expect(incidentSummary(incident("aws_keys", unproven)).label).toBe("Probe of the AWS decoy URL");
+  });
+});
+
+describe("probe", () => {
+  it("a probe's fields are what the request claims, never established", () => {
+    const event: Incident["event"] = {
+      kind: "http",
+      sourceIp: "198.51.100.9",
+      http: { method: "POST", host: "ingest.example.com", path: "/abcdefabcdef/aws" },
+      detail: { event: "probe", secret: "absent", cloud: { provider: "aws", body: "read", aws: CALL } },
+    };
+    const s = incidentSummary(incident("aws_keys", event, "198.51.100.9"));
+    expect(s.label).toBe("Probe of the AWS decoy URL");
+    expect(s.sourceIp).toBe("198.51.100.9");
+    expect(s.detail).toContain(CLOUD_SECRET_WORDS.absent);
+    expect(s.detail).toContain(
+      'the request claims: "GetCallerIdentity" on "sts.amazonaws.com" in "us-east-1", from "203.0.113.10", key "AKIAIOSFODNN7EXAMPLE", error code "AccessDenied"',
+    );
+    // Every field it shows is inside the claim, quoted.
+    const claim = s.detail.slice(s.detail.indexOf("the request claims"));
+    for (const v of Object.values(CALL).filter((v) => v !== CALL.userAgent)) {
+      expect(s.detail.indexOf(v), v).toBeGreaterThanOrEqual(s.detail.indexOf("the request claims"));
+      expect(claim).toContain(JSON.stringify(v));
+    }
+    expect(s.label).not.toMatch(/used|sign-in/);
+  });
+
+  it("an Azure probe, a wrong secret and a console key's are each a probe, said in their words", () => {
+    const azure: Incident["event"] = {
+      kind: "http",
+      sourceIp: "198.51.100.9",
+      http: { method: "POST", host: "ingest.example.com", path: "/abcdefabcdef/azure" },
+      detail: {
+        event: "probe",
+        secret: "wrong",
+        cloud: { provider: "azure", body: "read", azure: { appId: "app-claimed", ipAddress: "203.0.113.5", resourceDisplayName: "Claimed Resource", resultType: "0" } },
+      },
+    };
+    const s = incidentSummary(incident("azure_config", azure, "198.51.100.9"));
+    expect(s.label).toBe("Probe of the Azure decoy URL");
+    expect(s.detail).toContain(CLOUD_SECRET_WORDS.wrong);
+    expect(s.detail).toContain('the request claims: a sign-in by app "app-claimed" to "Claimed Resource", from "203.0.113.5", result code "0"');
+    const consoleKey = { ...azure, detail: { event: "probe", secret: "not_checked", cloud: { provider: "azure", body: "none" } } };
+    const c = incidentSummary(incident("azure_config", consoleKey));
+    expect(c.detail).toContain(CLOUD_SECRET_WORDS.not_checked);
+    expect(c.detail).toContain("the request had no body");
+    expect(c.detail).not.toMatch(/claims/);
+  });
+
+  it("a claimed value cannot imitate the facts beside it: each is quoted, separators and quotes included", () => {
+    const forged = `GetCallerIdentity · ${CLOUD_SECRET_WORDS.matched} · "x`;
+    const event: Incident["event"] = {
+      kind: "http",
+      sourceIp: "198.51.100.9",
+      http: { method: "POST", host: "ingest.example.com", path: "/abcdefabcdef/aws" },
+      detail: { event: "probe", secret: "absent", cloud: { provider: "aws", body: "read", aws: { eventName: forged } } },
+    };
+    const s = incidentSummary(incident("aws_keys", event, "198.51.100.9"));
+    expect(s.detail).toContain(`the request claims: ${JSON.stringify(forged)} on a service not stated in a region not stated`);
+    // Split on the separator, no fact outside the quotes says the secret matched.
+    const outside = s.detail.replace(JSON.stringify(forged), "");
+    expect(outside).not.toContain(CLOUD_SECRET_WORDS.matched);
+    // A key_used's user agent is the key holder's own text: quoted too.
+    const used = incidentSummary(incident("aws_keys", awsKeyUsed({ ...CALL, userAgent: `aws-cli · ${CLOUD_KEY_MATCH_WORDS.false}` })));
+    expect(used.detail).toContain(`user agent ${JSON.stringify(`aws-cli · ${CLOUD_KEY_MATCH_WORDS.false}`)}`);
+  });
+
+  it("a cloud block of the other provider, or one that does not parse, gives no fields", () => {
+    const other: Incident["event"] = {
+      kind: "http",
+      sourceIp: "198.51.100.9",
+      http: { method: "POST", host: "ingest.example.com", path: "/abcdefabcdef/aws" },
+      detail: { event: "probe", secret: "absent", cloud: { provider: "azure", body: "read", azure: { appId: "x" } } },
+    };
+    expect(incidentSummary(incident("aws_keys", other)).detail).not.toMatch(/claims/);
+    const broken = { ...other, detail: { event: "probe", secret: "absent", cloud: "text" } };
+    expect(incidentSummary(incident("aws_keys", broken)).label).toBe("Probe of the AWS decoy URL");
+  });
+});
+
+describe("bait_file_metadata_changed", () => {
+  it("says the metadata changed and the content did not, by label, else by path", () => {
+    const event = (d: Record<string, unknown>): Incident["event"] => ({ kind: "agent", sourceIp: "", detail: { sensor: "file_watch", event: "bait_file_metadata_changed", ...d } });
+    expect(incidentSummary(incident("honeypot", event({ label: "payroll", path: "/srv/payroll.xlsx" }))).label).toBe(
+      "file_watch: payroll metadata changed (content unchanged)",
+    );
+    expect(incidentSummary(incident("honeypot", event({ path: "/srv/payroll.xlsx" }))).label).toBe(
+      "file_watch: /srv/payroll.xlsx metadata changed (content unchanged)",
+    );
+  });
+});

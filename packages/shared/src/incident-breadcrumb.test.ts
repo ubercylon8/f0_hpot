@@ -192,3 +192,81 @@ describe("incidentBreadcrumbSentence", () => {
     expect(s.subject).toContain("planted on <b>x</b> (agt_1)");
   });
 });
+
+describe("a cloud key link", () => {
+  const key = {
+    ...confirmed,
+    kind: "aws_profile",
+    match: "key",
+    proof: "cloud_key",
+  } as const;
+
+  it("a key link is confirmed, never ambiguous, on target", () => {
+    expect(incidentBreadcrumbSchema.parse(key)).toEqual(key);
+    expect(incidentBreadcrumbSchema.safeParse({ ...key, kind: "azure_profile", state: "retired" }).success).toBe(true);
+    for (const b of [
+      { ...key, confidence: "likely" },
+      { ...key, ambiguous: true },
+      { ...key, onTarget: false },
+      { ...key, passwordCheck: "no_match" },
+      // Only a cloud breadcrumb carries a cloud key, and a cloud breadcrumb is linked only by its key.
+      { ...key, kind: "ssh_config" },
+      { ...confirmed, kind: "aws_profile" },
+      { ...likely, kind: "azure_profile" },
+    ]) {
+      expect(incidentBreadcrumbSchema.safeParse(b).success, JSON.stringify(b)).toBe(false);
+    }
+    const { match: _m, confidence: _c, ...fields } = key;
+    expect(incidentBreadcrumbLink(fields)).toEqual(key);
+    // Derived, whatever was given: confirmed, not ambiguous, no password check.
+    expect(incidentBreadcrumbLink({ ...fields, ambiguous: true, passwordCheck: "no_match" })).toEqual(key);
+    expect(() => incidentBreadcrumbLink({ ...fields, onTarget: false })).toThrow();
+  });
+
+  it("match key with proof password is refused", () => {
+    for (const proof of ["password", "ntlm", "username"]) {
+      expect(incidentBreadcrumbSchema.safeParse({ ...key, proof }).success, proof).toBe(false);
+    }
+    for (const match of ["password", "username"]) {
+      expect(incidentBreadcrumbSchema.safeParse({ ...key, match }).success, match).toBe(false);
+    }
+  });
+
+  it("the sentence for a key link names the provider and never a secret", () => {
+    expect(incidentBreadcrumbSentence(key)).toEqual({
+      subject: "Key from breadcrumb aws_profile brc_0123456789abcdef planted on ws01 (agt_0123456789abcdef)",
+      outcome: "the cloud key was used (AWS)",
+      notes: [],
+    });
+    expect(incidentBreadcrumbSentence({ ...key, kind: "azure_profile" }).outcome).toBe("the cloud key was used (Azure)");
+    expect(incidentBreadcrumbSentence({ ...key, state: "retired" }).notes).toEqual(["breadcrumb retired"]);
+    // The link has no field that could hold a secret, and the schema drops any it is given.
+    const parsed = incidentBreadcrumbSchema.parse({ ...key, secretAccessKey: "s".repeat(40), cloud_secret: "t" });
+    const words = JSON.stringify(incidentBreadcrumbSentence(parsed));
+    expect(words).not.toContain("s".repeat(40));
+    expect(words).not.toMatch(/secret|password/i);
+  });
+
+  it("is carried by the incident and the alert", () => {
+    const incident = {
+      id: "inc_2",
+      tokenId: "abcdefghjkmn",
+      tokenType: "aws_keys",
+      severity: "critical",
+      acknowledged: false,
+      event: {
+        kind: "http",
+        tokenHint: "abcdefghjkmn",
+        timestamp: "2026-12-12T00:00:00.000Z",
+        sourceIp: "203.0.113.10",
+        detail: { event: "key_used", secret: "matched", cloud: { provider: "aws", body: "read", forwarder: "192.0.2.1" } },
+      },
+      seenAt: "2026-12-12T00:00:00.000Z",
+      breadcrumb: key,
+    };
+    const parsed = incidentSchema.parse(incident);
+    expect(parsed.breadcrumb).toEqual(key);
+    // The gateway event's detail is kept, not dropped.
+    expect(parsed.event).toHaveProperty("detail", incident.event.detail);
+  });
+});

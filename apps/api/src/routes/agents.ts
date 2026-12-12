@@ -4,6 +4,7 @@ import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import {
   checkHostPath,
+  cloudRefusalSchema,
   FILE_SERVING_SENSOR_KINDS,
   decoyHaveSchema,
   heartbeatSensorsSchema,
@@ -22,7 +23,7 @@ import {
   type HostWriteStatus,
   type SensorRunState,
 } from "@f0/deception-shared";
-import { getTokenType } from "@f0/deception-tokens-core";
+import { getTokenType, isCloudTokenType } from "@f0/deception-tokens-core";
 import type { Db } from "../db/index.js";
 import { agentDeployments, agents, agentSensors, agentTokens, tokens } from "../db/schema.js";
 import { newId, newTokenId } from "../ids.js";
@@ -54,13 +55,14 @@ import {
   BreadcrumbAuditThrottle,
   breadcrumbSensors,
   comparablePath,
+  markBreadcrumbsDelivered,
   pendingRemovals,
   recordBreadcrumbStates,
   sensorUsesPath,
   STATE_AUDIT_INTERVAL_MS,
   writeOwedBreadcrumbAudits,
 } from "../breadcrumbs/deliver.js";
-import { DELIVERED_STATES, listBreadcrumbs, orphanBreadcrumbsOfAgent, pathsInUse } from "../breadcrumbs/store.js";
+import { cloudTokenBacked, DELIVERED_STATES, listBreadcrumbs, orphanBreadcrumbsOfAgent, pathsInUse } from "../breadcrumbs/store.js";
 
 /** An audit row's account of breadcrumbs: the first AUDIT_LISTED_BREADCRUMBS ids, and the count. */
 const breadcrumbAuditDetail = (b: { ids: string[]; count: number }) => ({ breadcrumbs: b.ids, breadcrumbCount: b.count });
@@ -170,6 +172,19 @@ function describeIssues(issues: readonly z.core.$ZodIssue[]): string {
 
 /** A sensor named a token that can't receive its detections. */
 class SensorTokenError extends Error {}
+/** A sensor's decoy file names a cloud token a breadcrumb holds: 409 cloud_token_in_use. */
+class SensorCloudTokenError extends Error {}
+
+/**
+ * The 409 cloud_token_in_use of a sensor save whose decoy file names a
+ * cloud token a breadcrumb holds (cloudTokenBacked): one key, one place.
+ */
+export function cloudTokenCarriedMessage(kind: string, name: string, tokenId: string): string {
+  return (
+    `sensor "${kind}" file "${name}": a breadcrumb already carries the key of cloud token ${tokenId} (planted now, or at some time ` +
+    "before): a key is planted in one place only; make a new cloud token for this file"
+  );
+}
 
 /** How long POST /agents/:id/reenroll lets an enrollment replace the agent's key. */
 export const REENROLL_WINDOW_MS = 3_600_000;
@@ -719,7 +734,7 @@ export function registerAgentRoutes(
       .all()
       .map((s) => {
         if (!isConfigObject(s.config)) return s;
-        const delivered = deliverSensorConfig(db, s.config, budget, have);
+        const delivered = deliverSensorConfig(db, sealer, s.config, budget, have);
         owed.push(...delivered.owed);
         for (const u of delivered.undelivered) left.push(`sensor ${s.id} (${s.kind}) file "${u.name}": ${u.reason}`);
         return { ...s, config: delivered.config };
@@ -750,6 +765,9 @@ export function registerAgentRoutes(
       }
     }
     const delivered = [...sensors, ...crumbs.slice(0, room)];
+    // Recorded before the answer goes: a cloud breadcrumb sent and never
+    // answered holds its token (breadcrumbs/store.ts, write_state).
+    markBreadcrumbsDelivered(db, crumbs.slice(0, room).map((c) => c.id));
     const removals = pendingRemovals(db, agent.id);
     const leftKey = left.join("\n");
     if (leftKey !== (lastUndelivered.get(agent.id) ?? "")) {
@@ -935,7 +953,7 @@ export function registerAgentRoutes(
           .map((s) => ({
             ...s,
             state: runState(s.state),
-            undelivered: isConfigObject(s.config) ? undeliveredFiles(db, s.config, budget, tooOld) : [],
+            undelivered: isConfigObject(s.config) ? undeliveredFiles(db, sealer, s.config, budget, tooOld) : [],
           }));
       })(),
     }));
@@ -1145,12 +1163,20 @@ export function registerAgentRoutes(
           const config: Record<string, unknown> = { ...s.config, token_id: tokenId };
           const decoys = s.config.files;
           if (decoys !== undefined) {
+            // One key, one place: a cloud token a breadcrumb holds is no
+            // file here (checked in this transaction; the plant checks the
+            // other way in its own: routes/breadcrumbs.ts).
+            for (const f of decoys) {
+              if ("token_id" in f && cloudTokenBacked(tx, f.token_id)) {
+                throw new SensorCloudTokenError(cloudTokenCarriedMessage(s.kind, f.name, f.token_id));
+              }
+            }
             // Stored by reference (token_id); the bytes are read when a
             // heartbeat delivers them. A file's token is not bound to the
             // agent: a binding would let the agent raise incidents on it,
             // and the agent reports a read on the sensor's own token, with
             // artifact_of in the detail.
-            const problem = decoyFilesError(tx, s.kind, decoys, budget);
+            const problem = decoyFilesError(tx, sealer, s.kind, decoys, budget);
             if (problem !== null) throw new SensorTokenError(problem);
             config["files"] = stampModified(decoys, tokenId, stampAt);
           }
@@ -1169,6 +1195,10 @@ export function registerAgentRoutes(
       });
     } catch (err) {
       if (err instanceof SensorTokenError) return reply.badRequest(err.message);
+      if (err instanceof SensorCloudTokenError) {
+        request.audit.detail = { error: "cloud_token_in_use" };
+        return reply.code(409).send({ error: "cloud_token_in_use", message: err.message });
+      }
       throw err;
     }
     return reply.send({ ok: true });
@@ -1197,6 +1227,13 @@ export function registerAgentRoutes(
     }
     const token = db.select().from(tokens).where(eq(tokens.id, parsed.data.token_id)).get();
     if (!token) return reply.notFound("token not found");
+    // A cloud token's file carries its key's secret, which the cloud store
+    // keeps sealed; a deployment's payload is stored in clear (in whatever
+    // state the token is, armed or not).
+    if (isCloudTokenType(token.type)) {
+      request.audit.detail = { error: CLOUD_NOT_DEPLOYABLE.error };
+      return reply.code(409).send(CLOUD_NOT_DEPLOYABLE);
+    }
     if (token.status !== "active") return reply.badRequest("token is not active");
     // A honeypot token's artifact is the reference string "token_id=<id>",
     // meaningful only to a sensor config. Deploying it planted a nonsense
@@ -1308,6 +1345,14 @@ export function bindToken(tx: DbOrTx, agentId: string, tokenId: string, assigned
   tx.insert(agentTokens).values({ agentId, tokenId, assignedAt }).onConflictDoNothing().run();
 }
 
+/** The 409 of a deployment asked for a cloud token (aws_keys, azure_config). */
+const CLOUD_NOT_DEPLOYABLE = {
+  error: cloudRefusalSchema.enum.cloud_token_not_deployable,
+  message:
+    "a cloud token's key is planted by an aws_profile or azure_profile breadcrumb, which keeps it sealed; " +
+    "a deployment would store it in clear",
+} as const;
+
 interface DeploymentSpec {
   kind: "file" | "shortcut";
   filename: string;
@@ -1317,12 +1362,14 @@ interface DeploymentSpec {
 
 /**
  * Build the deployment payload for a token:
+ * - a cloud token (aws_keys, azure_config) has none: its key is planted by
+ *   a breadcrumb, which keeps it sealed (null, never a shortcut instead);
  * - file-bearing tokens (word/excel/pdf/qr/custom_image/sql_injection/
- *   cloned page, aws_keys, azure_config) deploy the file they plant
- *   (plantableFile: the credentials of a cloud token, not its readme);
+ *   cloned page) deploy the file they plant (plantableFile);
  * - everything else deploys a .url shortcut pointing at its trigger URL.
  */
-function buildDeployment(db: Db, tokenId: string, tokenType: string): DeploymentSpec | null {
+export function buildDeployment(db: Db, tokenId: string, tokenType: string): DeploymentSpec | null {
+  if (isCloudTokenType(tokenType)) return null;
   const sanitize = (f: string) =>
     f.replaceAll("\\", "_").replaceAll("/", "_").replaceAll('"', "_").replaceAll("..", "_");
 

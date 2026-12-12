@@ -10,10 +10,23 @@ import {
   reportedEventSchema,
   incidentBreadcrumbSchema,
   TOKEN_ID_MAX_LENGTH,
+  CLOUD_TOKEN_PROVIDER,
+  type CloudDecoyStatus,
+  type CloudSecretVerdict,
   type IncidentBreadcrumb,
   type IncidentSeverity,
 } from "@f0/deception-shared";
-import { getTokenType } from "@f0/deception-tokens-core";
+import { getTokenType, isCloudTokenType, type MatchContext } from "@f0/deception-tokens-core";
+import { agentCloudEvent, judgedCloudEvent, presentedSecret, type CloudJudgement } from "../cloud/ingest.js";
+import {
+  cloudEventRecorded,
+  cloudSecretVerdict,
+  cloudStatus,
+  cloudStatuses,
+  deleteCloudDecoy,
+  recordCloudEvent,
+} from "../cloud/store.js";
+import { clearCloudBreadcrumbFiles, cloudTokensPlanted, noteBreadcrumbTriggered } from "../breadcrumbs/store.js";
 import type { Db } from "../db/index.js";
 import {
   tokens,
@@ -27,6 +40,7 @@ import {
   agentTokens,
 } from "../db/schema.js";
 import { forgetDecoyHash } from "../decoy-files.js";
+import { CLOUD_REFUSAL_MESSAGES } from "./cloud.js";
 import { newId, newTokenId } from "../ids.js";
 import type { AlertPipeline } from "../alerts/pipeline.js";
 import type { AgentMonitor } from "../alerts/agent-monitor.js";
@@ -36,7 +50,7 @@ import { extractSourceIp, type GeoLookup } from "../geoip.js";
 import type { Sealer } from "../sealing.js";
 import { revealLimiter } from "../reveal-limit.js";
 import { CloneRefusedError, guardedGet, type CloneRefusal } from "../net-guard.js";
-import { attribute, attributionDeps } from "../breadcrumbs/attribute.js";
+import { attribute, attributeCloudKey, attributionDeps } from "../breadcrumbs/attribute.js";
 import type { BreadcrumbKey } from "../breadcrumbs/keys.js";
 import {
   redactStored,
@@ -197,8 +211,10 @@ export function registerTokenRoutes(
 
   app.get("/api/v1/tokens", { config: { permission: "read" } }, async () => {
     const rows = db.select().from(tokens).orderBy(desc(tokens.createdAt)).all();
+    const cloud = cloudStatuses(db);
     return rows.map((row) => ({
       ...row,
+      cloud: cloudOf(row.type, cloud.get(row.id) ?? null),
       hitCount: db
         .select({ count: sql<number>`count(*)` })
         .from(incidents)
@@ -234,7 +250,7 @@ export function registerTokenRoutes(
       .from(tokenFiles)
       .where(eq(tokenFiles.tokenId, id))
       .all();
-    return { ...row, hitCount, artifacts, files };
+    return { ...row, hitCount, artifacts, files, cloud: cloudOf(row.type, cloudStatus(db, id)) };
   });
 
   // Bulk revoke/hard-delete for the console's selection toolbar.
@@ -257,6 +273,17 @@ export function registerTokenRoutes(
         .run();
       return reply.send({ ok: true, updated: result.changes });
     }
+    // A cloud token whose key a breadcrumb that is not final carries is not
+    // deleted (retire the breadcrumb first); one such id refuses the whole
+    // request, so a selection is deleted whole or not at all.
+    const planted = cloudTokensPlanted(db, ids);
+    if (planted.length > 0) {
+      request.audit.detail = { error: "cloud_token_planted", tokens: planted.slice(0, 20) };
+      return reply.code(409).send({
+        error: "cloud_token_planted",
+        message: `${CLOUD_REFUSAL_MESSAGES.cloud_token_planted}; nothing was deleted (${planted.join(", ")})`,
+      });
+    }
     // Count rows that actually existed: reporting ids.length let the
     // console claim it deleted tokens that were already gone.
     const present = db
@@ -278,6 +305,13 @@ export function registerTokenRoutes(
     if (hard === "true") {
       if (!db.select({ id: tokens.id }).from(tokens).where(eq(tokens.id, id)).get()) {
         return reply.notFound("token not found");
+      }
+      // A cloud token whose key a breadcrumb that is not final carries stays
+      // (its key would be planted with nothing watching it): retire the
+      // breadcrumb first. One whose breadcrumbs are all final may go.
+      if (cloudTokensPlanted(db, [id]).length > 0) {
+        request.audit.detail = { error: "cloud_token_planted" };
+        return reply.code(409).send({ error: "cloud_token_planted", message: CLOUD_REFUSAL_MESSAGES.cloud_token_planted });
       }
       db.transaction((tx) => hardDeleteToken(tx as unknown as Db, id));
       return reply.send({ ok: true, deleted: "hard" });
@@ -789,6 +823,10 @@ export function registerTokenRoutes(
         return reply.notFound("no active token for this incident");
       }
 
+      // A cloud decoy's events: the token's provider, and (gateway and
+      // console callers) the API's judgement of the event.
+      const cloudProvider = isCloudTokenType(token.type) ? CLOUD_TOKEN_PROVIDER[token.type] : null;
+      let cloud: Omit<CloudJudgement, "armedKeyId"> | null = null;
       let severity: IncidentSeverity;
       if (agentId !== null) {
         // An agent key may report low, medium or high. Only the API raises
@@ -806,9 +844,21 @@ export function registerTokenRoutes(
         // The gateway forwards candidate events; the token's own type rules
         // are authoritative for whether this event is really a hit.
         const def = getTokenType(token.type as Parameters<typeof getTokenType>[0]);
+        // A cloud event's presented secret is checked for the gateway's own
+        // principal only (F0_INTERNAL_SECRET): a console key that read the
+        // module, an open-mode caller, could otherwise make a critical
+        // key_used by hand; theirs is not_checked, a probe. The compare runs
+        // inside the cloud store, and the rule sees only the verdict.
+        let verdict: CloudSecretVerdict = "not_checked";
+        if (cloudProvider !== null && principal?.kind === "gateway") {
+          verdict = cloudSecretVerdict(db, sealer, token.id, presentedSecret(eventRecord), {
+            warn: (m) => request.log.warn(m),
+          });
+        }
+        const ctx: MatchContext = verdict === "not_checked" ? {} : { cloudSecret: verdict };
         let match: ReturnType<NonNullable<typeof def>["matchTrigger"]> | undefined;
         try {
-          match = def?.matchTrigger(parsed.data.event as never, token.id);
+          match = def?.matchTrigger(parsed.data.event as never, token.id, ctx);
         } catch (err) {
           // A rule that throws on this event has not matched it: answering
           // 5xx would make the gateway retry the same event. The log names
@@ -823,6 +873,17 @@ export function registerTokenRoutes(
           return reply.notFound("event does not match this token's triggers");
         }
         severity = match.severity;
+        if (cloudProvider !== null) {
+          // Only a matched secret makes a key_used (the rule says so too).
+          const keyUsed = match.outcome === "key_used" && verdict === "matched";
+          if (!keyUsed && severity === "critical") severity = "low";
+          cloud = {
+            provider: cloudProvider,
+            outcome: keyUsed ? "key_used" : "probe",
+            verdict,
+            stated: keyUsed ? match.stated : undefined,
+          };
+        }
       }
 
       // Idempotency: a retried event (same eventId on the same token) answers
@@ -842,20 +903,47 @@ export function registerTokenRoutes(
       const incidentId = `inc_${Date.now().toString(36)}${Math.random()
         .toString(36)
         .slice(2, 8)}`;
-      // Extract + enrich the source IP once at ingest; the event JSON stays
-      // the authoritative full record.
-      const sourceIp = extractSourceIp(eventRecord) ?? null;
-      const geoInfo = sourceIp ? geo.lookup(sourceIp) : null;
       const receivedAt = new Date(now());
-      const eventTime = resolveEventTime(eventRecord["timestamp"], receivedAt);
+      let reported: Record<string, unknown> = { ...eventRecord };
+      delete reported["captured"];
+      // A cloud token's event carries the API's judgement (cloud/ingest.ts):
+      // the outcome and the verdict in `detail`, and on a key_used the
+      // cloud's own caller as the source and its time as the event's, the
+      // gateway's address kept as `detail.cloud.forwarder`, and the event's
+      // provider identity for the duplicate check below. An agent's event
+      // on a cloud token says only that no secret was checked.
+      let callerIp: string | null | undefined;
+      let eventKey: string | null = null;
+      let rawTime: unknown = eventRecord["timestamp"];
+      if (cloudProvider !== null) {
+        if (agentId !== null) {
+          reported = agentCloudEvent(reported, cloudProvider);
+        } else if (cloud !== null) {
+          // The armed key's id is no secret (the token's status shows it).
+          const armedKeyId = cloud.outcome === "key_used" ? (cloudStatus(db, token.id)?.keyId ?? null) : null;
+          const judged = judgedCloudEvent(reported, { ...cloud, armedKeyId });
+          reported = judged.event;
+          callerIp = judged.callerIp;
+          eventKey = judged.eventKey;
+          if (cloud.stated?.time) rawTime = cloud.stated.time;
+        }
+      }
+      // Within the trusted window (7 days back, 5 minutes ahead), else the
+      // ingest time: the cloud event's own time for a key_used.
+      const eventTime = resolveEventTime(rawTime, receivedAt);
       // Captured credentials leave the event here, whoever sent it: the
       // incident row, its alert and every reader get the redacted event,
       // and the values go to the vault in the same transaction. Only the API
       // says what was captured: a `captured` list the sender supplied is
-      // dropped first (splitCaptured would merge it in).
-      const reported: Record<string, unknown> = { ...eventRecord };
-      delete reported["captured"];
+      // dropped first (splitCaptured would merge it in). A presented cloud
+      // secret (`detail.cloud_secret`, the `x-api-key` header) is dropped
+      // here too, from every event, and stored nowhere.
       const { event: storedEvent, secrets } = splitCaptured(reported);
+      // Extract + enrich the source IP once at ingest; the event JSON stays
+      // the authoritative full record. A key_used's source is the caller its
+      // cloud event states, or unknown (null), never another field's hint.
+      const sourceIp = callerIp !== undefined ? callerIp : (extractSourceIp(storedEvent) ?? null);
+      const geoInfo = sourceIp ? geo.lookup(sourceIp) : null;
       // Which breadcrumb the captured credential came from (Plan call 9:
       // agent reports only; a console key could otherwise test passwords).
       // From the secrets in memory, before the transaction and outside it:
@@ -864,10 +952,18 @@ export function registerTokenRoutes(
       // password proof makes the incident critical, and the throttle sees
       // it so; a user-name link leaves the agent's severity. A failure is
       // logged without a value and the incident is recorded unattributed.
+      // A key_used (the gateway's own event with the token's ingest secret,
+      // and nothing else) is linked to the cloud breadcrumb that planted the
+      // key, if one did: by the token alone, one indexed read, no secret
+      // (attributeCloudKey). A probe never looks; neither path opens the
+      // other (an agent's event is never a key_used).
+      const keyUsed = cloud?.outcome === "key_used";
       const storedDetail = storedEvent["detail"];
       const link: IncidentBreadcrumb | null =
         agentId === null
-          ? null
+          ? keyUsed
+            ? attributeCloudKey(db, token.id, attributionDeps, { warn: (m) => request.log.warn(m) })
+            : null
           : attribute(
               db,
               sealer,
@@ -886,8 +982,19 @@ export function registerTokenRoutes(
       if (link?.match === "password") severity = "critical";
       // One transaction: the incident, its secrets, the throttle decision
       // and its alert commit together or not at all.
+      // A verified cloud event the cloud delivered before (the Azure alert
+      // posts each sign-in twice; a provider retries) answers as a duplicate
+      // and records nothing: checked and recorded in this transaction, by
+      // the provider's identity, for key_used events only, so a probe never
+      // collides with or suppresses one.
+      const recordedBefore = () => (eventKey === null ? null : cloudEventRecorded(db, token.id, eventKey));
+      const seen: { id: string | null } = { id: null };
       try {
         db.transaction((tx) => {
+          if (eventKey !== null) {
+            seen.id = cloudEventRecorded(tx, token.id, eventKey);
+            if (seen.id !== null) return;
+          }
           const { throttled } = pipeline.recordIncident(tx, {
             incidentId,
             tokenId: token.id,
@@ -901,7 +1008,13 @@ export function registerTokenRoutes(
             // made up must not pass for a gateway hit with those told.
             ...(agentId !== null ? { agent: { id: agentId, hostname: principal?.label ?? agentId } } : {}),
             ...(link !== null ? { breadcrumb: link } : {}),
+            // Past the throttle once per token and source an hour, up to a ceiling (alerts/pipeline.ts).
+            ...(keyUsed ? { keyUsed: true } : {}),
           });
+          // An agent's event on a cloud breadcrumb's reference token: its
+          // sensor watches only a file it planted, so the file was written,
+          // and the cloud token stays held (breadcrumbs/store.ts, write_state).
+          if (agentId !== null) noteBreadcrumbTriggered(tx, token.id, agentId);
           tx.insert(incidents)
             .values({
               id: incidentId,
@@ -919,6 +1032,7 @@ export function registerTokenRoutes(
               breadcrumbId: link?.id ?? null,
             })
             .run();
+          if (eventKey !== null) recordCloudEvent(tx, token.id, eventKey, incidentId);
           storeSecrets(tx, sealer, incidentId, secrets, receivedAt.toISOString());
           // The gateway's and agents' reports are not audited one by one; a
           // console key's or the admin token's is, with the incident. (Open
@@ -942,10 +1056,11 @@ export function registerTokenRoutes(
       } catch (err) {
         // Two retries can race past the lookup; the unique index settles it
         // and the rollback takes the alert and throttle change with it.
-        const raced = findDuplicate();
-        if (raced) return reply.code(200).send({ id: raced.id, duplicate: true });
+        const raced = findDuplicate()?.id ?? recordedBefore();
+        if (raced) return reply.code(200).send({ id: raced, duplicate: true });
         throw err;
       }
+      if (seen.id !== null) return reply.code(200).send({ id: seen.id, duplicate: true });
       pipeline.afterCommit();
 
       return reply.code(201).send({ id: incidentId });
@@ -1005,8 +1120,22 @@ function hardDeleteToken(db: Db, id: string): void {
   db.delete(incidents).where(eq(incidents.tokenId, id)).run();
   db.delete(alertThrottle).where(eq(alertThrottle.tokenId, id)).run();
   db.delete(tokenFiles).where(eq(tokenFiles.tokenId, id)).run();
+  // A cloud decoy's secrets go with its token, and so does the key in the
+  // stored file of every (final) cloud breadcrumb that carried it.
+  deleteCloudDecoy(db, id);
+  clearCloudBreadcrumbFiles(db, id);
   db.delete(tokens).where(eq(tokens.id, id)).run();
   forgetDecoyHash(id);
+}
+
+/**
+ * A token's cloud decoy as its answers carry it: for the two cloud types its
+ * stored status (`stored`), or not armed when it has none yet (no module
+ * fetched, no key pasted back); null for every other type. No secret.
+ */
+function cloudOf(type: string, stored: CloudDecoyStatus | null): CloudDecoyStatus | null {
+  if (!isCloudTokenType(type)) return null;
+  return stored ?? { provider: CLOUD_TOKEN_PROVIDER[type], state: "not_armed", keyId: null, armedAt: null, breadcrumbId: null };
 }
 
 export function generateContextFor(tokenId: string, config: Record<string, unknown>) {

@@ -13,7 +13,7 @@ import { createDb, migrate, type Db } from "../db/index.js";
 import * as schema from "../db/schema.js";
 import { initSealing, SealError, SEALED_PREFIX, type Sealer } from "../sealing.js";
 import { buildServer } from "../server.js";
-import { agentFixture } from "../test-helpers.js";
+import { agentFixture, stripComments } from "../test-helpers.js";
 import { loadBreadcrumbKey, passwordHmac, type BreadcrumbKey } from "./keys.js";
 import * as store from "./store.js";
 import {
@@ -30,6 +30,9 @@ import {
   BreadcrumbPasswordCollisionError,
   breadcrumbPassword,
   BreadcrumbUsernameInUseError,
+  BreadcrumbCloudTokenInUseError,
+  cloudBreadcrumbIds,
+  cloudTokenBacked,
   countBreadcrumbs,
   findBreadcrumbByPassword,
   findBreadcrumbByTargetUser,
@@ -188,6 +191,375 @@ describe("storing a breadcrumb", () => {
       insertBreadcrumb(db, sealer, key, crumb({ username: good }), new Date(), testPassword);
     }
     expect(count(db)).toBe(3);
+  });
+});
+
+describe("a cloud breadcrumb (aws_profile, azure_profile)", () => {
+  /** The row convention: the cloud token is the target, no agent, host or port; the profile is the user name. */
+  const cloudCrumb = (cloudTokenId: string, over: Partial<NewBreadcrumb> = {}): NewBreadcrumb =>
+    crumb({
+      kind: "aws_profile",
+      path: `/home/alice/.aws/credentials.bak${seq}`,
+      targetAgentId: "",
+      targetTokenId: cloudTokenId,
+      targetKind: "aws",
+      targetHost: "",
+      targetPort: 0,
+      targetShare: null,
+      username: "ops",
+      domain: null,
+      ...over,
+    });
+  const file = (text: string) => ({ version: 1, render: () => text });
+
+  it("is stored by the row convention, its file sealed, its password generated and in no file", () => {
+    const { db, sealer, key } = memory();
+    const text = "[ops]\naws_access_key_id = x\n";
+    const pw = testPassword();
+    const row = insertBreadcrumb(db, sealer, key, cloudCrumb("cloudtokena"), new Date(), () => pw, file(text));
+    expect(row).toMatchObject({ kind: "aws_profile", targetTokenId: "cloudtokena", targetAgentId: "", targetHost: "", targetPort: 0, targetKind: "aws" });
+    expect(contentFor(db, sealer, "agt_a", row.id)).toBe(text);
+    expect(rowOf(db, row.id).content).not.toContain(text);
+    expect(breadcrumbPassword(db, sealer, row.id)).toBe(pw);
+    expect(text).not.toContain(pw);
+    // A cloud kind takes the convention and no other: a port, an agent, a host, a share or another provider is refused.
+    for (const bad of [
+      { targetPort: 22 },
+      { targetAgentId: "agt_b" },
+      { targetHost: "srv02" },
+      { targetShare: "files" },
+      { domain: "CORP" },
+      { targetKind: "azure" },
+      { kind: "azure_profile" },
+    ] as Partial<NewBreadcrumb>[]) {
+      expect(() => insertBreadcrumb(db, sealer, key, cloudCrumb("cloudtokenb", bad), new Date(), testPassword, file(text)), JSON.stringify(bad)).toThrow(
+        /cloud breadcrumb/,
+      );
+    }
+    // A sensor kind keeps its port rule.
+    expect(() => insertBreadcrumb(db, sealer, key, crumb({ targetPort: 0 }), new Date(), testPassword)).toThrow(/port/);
+    expect(count(db)).toBe(1);
+  });
+
+  it("cloud rows named like a captured user take no NTLM or candidate slot from a real breadcrumb", () => {
+    const { db, sealer, key } = memory();
+    const pw = testPassword();
+    const real = insertBreadcrumb(
+      db,
+      sealer,
+      key,
+      crumb({ username: "svc_files", targetKind: "smb", targetPort: 445, targetTokenId: "smbtokena" }),
+      new Date(Date.now() - 60_000),
+      () => pw,
+    );
+    // 16 newer cloud rows whose profile is the captured name.
+    for (let i = 0; i < MAX_PASSWORD_CANDIDATES; i++) {
+      insertBreadcrumb(db, sealer, key, cloudCrumb(`cloudtok${i}`, { username: "svc_files" }), new Date(), testPassword, file("x\n"));
+    }
+    expect(passwordCandidatesByUsername(db, key, "SVC_FILES").map((r) => r.id)).toEqual([real.id]);
+    // Captured on another honeypot (no row targets it), so only age orders the candidates.
+    const offered: string[] = [];
+    const found = store.findBreadcrumbByNtlmResponse(
+      db,
+      sealer,
+      key,
+      { user: "svc_files" },
+      "othertokenx",
+      (_c, candidate) => (offered.push(candidate), candidate === pw),
+      quiet.warn,
+    );
+    expect(found?.id).toBe(real.id);
+    // Still 16 verifications: the empty slots are padded, never filled by a cloud row.
+    expect(offered).toHaveLength(MAX_PASSWORD_CANDIDATES);
+  });
+
+  it("one cloud token backs one breadcrumb, in any state: cloudTokenBacked, and the index settles a race", () => {
+    const { db, sealer, key } = memory();
+    expect(cloudTokenBacked(db, "cloudtokena")).toBe(false);
+    const first = insertBreadcrumb(db, sealer, key, cloudCrumb("cloudtokena"), new Date(), testPassword, file("x\n"));
+    expect(cloudTokenBacked(db, "cloudtokena")).toBe(true);
+    expect(cloudTokenBacked(db, "cloudtokenb")).toBe(false);
+    // A sensor breadcrumb whose target token has the id is not a cloud one.
+    insertBreadcrumb(db, sealer, key, crumb({ targetTokenId: "cloudtokenb" }), new Date(), testPassword);
+    expect(cloudTokenBacked(db, "cloudtokenb")).toBe(false);
+    // The insert, past every check (a race), is refused by the index: another profile, or the same one.
+    for (const username of ["ops", "deploy"]) {
+      expect(() =>
+        insertBreadcrumb(db, sealer, key, cloudCrumb("cloudtokena", { username, agentId: "agt_c" }), new Date(), testPassword, file("y\n")),
+      ).toThrow(BreadcrumbCloudTokenInUseError);
+    }
+    // In every state, final ones too.
+    for (const state of BREADCRUMB_STATES) {
+      setRow(db, first.id, { state });
+      expect(cloudTokenBacked(db, "cloudtokena"), state).toBe(true);
+      expect(() =>
+        insertBreadcrumb(db, sealer, key, cloudCrumb("cloudtokena", { username: "deploy" }), new Date(), testPassword, file("y\n")),
+      ).toThrow(BreadcrumbCloudTokenInUseError);
+    }
+    // Whichever index SQLite names, a cloud insert refused on its target is the token in use:
+    // here only the user-name index holds (a live row of another kind on that target and name).
+    insertBreadcrumb(db, sealer, key, crumb({ targetTokenId: "cloudtokenc", username: "ops" }), new Date(), testPassword);
+    expect(() =>
+      insertBreadcrumb(db, sealer, key, cloudCrumb("cloudtokenc", { username: "ops" }), new Date(), testPassword, file("z\n")),
+    ).toThrow(BreadcrumbCloudTokenInUseError);
+    expect(cloudBreadcrumbIds(db)).toEqual(new Map([["cloudtokena", first.id]]));
+    expect(cloudBreadcrumbIds(db, ["cloudtokena", "cloudtokenb"])).toEqual(new Map([["cloudtokena", first.id]]));
+    expect(cloudBreadcrumbIds(db, [])).toEqual(new Map());
+    // A write around the code is refused too.
+    expect(() =>
+      clientOf(db)
+        .prepare("UPDATE breadcrumbs SET kind = 'azure_profile', target_token_id = 'cloudtokena' WHERE id != ?")
+        .run(first.id),
+    ).toThrow(/UNIQUE/);
+  });
+
+  describe("its cloud token is held while its file was ever written, or may have been", () => {
+    const AT = new Date("2026-12-12T10:00:00.000Z");
+    // The agent's text for a plant its host writer refused before writing (hostwrite.Refusal.Error()).
+    const NOT_OURS =
+      "path refused (exists_not_ours): a file is at /home/alice/.aws/credentials that this agent did not create; it is used only while its bytes are exactly what was asked for";
+    const plantOn = (db: Db, sealer: Sealer, key: BreadcrumbKey, token: string, agentId = "agt_a") =>
+      insertBreadcrumb(db, sealer, key, cloudCrumb(token, { agentId }), AT, testPassword, file("[ops]\n"));
+    const report = (db: Db, id: string, error: string | null, agentId = "agt_a") => {
+      const to = error === null ? "planted" : "refused";
+      const from = store.DELIVERED_STATES.filter((f) => BREADCRUMB_TRANSITIONS[f].includes(to));
+      return setBreadcrumbState(db, id, { state: to, error, at: AT }, { agentId, from });
+    };
+    /** Retire, then abandon a retirement never confirmed. */
+    const endUnconfirmed = (db: Db, id: string, agentId = "agt_a") => {
+      expect(beginRetire(db, id, AT, { agentId })).not.toBeNull();
+      expect(abandonBreadcrumb(db, id, AT, { agentId })).toBe(true);
+    };
+    const taken = (db: Db, sealer: Sealer, key: BreadcrumbKey, token: string) => {
+      expect(cloudTokenBacked(db, token)).toBe(true);
+      expect(() => plantOn(db, sealer, key, token, "agt_b")).toThrow(BreadcrumbCloudTokenInUseError);
+    };
+
+    it("refused by the agent before any write, then ended: the token is free, on any agent; the new row is the token's", () => {
+      const { db, sealer, key } = memory();
+      const first = plantOn(db, sealer, key, "cloudtokena");
+      expect(rowOf(db, first.id)).toMatchObject({ write_state: "none", released_at: null });
+      store.noteBreadcrumbsDelivered(db, [first.id]);
+      expect(rowOf(db, first.id).write_state).toBe("delivered");
+      expect(report(db, first.id, NOT_OURS)).toBe(true);
+      expect(rowOf(db, first.id).write_state).toBe("refused");
+      // While it is live the token stays reserved: retiring too.
+      taken(db, sealer, key, "cloudtokena");
+      expect(beginRetire(db, first.id, AT, { agentId: "agt_a" })).not.toBeNull();
+      taken(db, sealer, key, "cloudtokena");
+      expect(abandonBreadcrumb(db, first.id, AT, { agentId: "agt_a" })).toBe(true);
+      expect(rowOf(db, first.id)).toMatchObject({ state: "abandoned", released_at: AT.toISOString() });
+      expect(cloudTokenBacked(db, "cloudtokena")).toBe(false);
+      // A released row carried no key: nothing is linked to it, and the token's status names none.
+      expect(store.findCloudBreadcrumb(db, "cloudtokena")).toBeNull();
+      expect(cloudBreadcrumbIds(db, ["cloudtokena"])).toEqual(new Map());
+      const second = plantOn(db, sealer, key, "cloudtokena", "agt_b");
+      taken(db, sealer, key, "cloudtokena");
+      expect(store.findCloudBreadcrumb(db, "cloudtokena")?.id).toBe(second.id);
+      expect(cloudBreadcrumbIds(db)).toEqual(new Map([["cloudtokena", second.id]]));
+      expect(cloudBreadcrumbIds(db, ["cloudtokena"])).toEqual(new Map([["cloudtokena", second.id]]));
+      // Both are listed, each as it is.
+      const listed = listBreadcrumbs(db).filter((r) => r.targetTokenId === "cloudtokena");
+      expect(listed.map((r) => [r.id, r.state, r.releasedAt]).sort()).toEqual(
+        [
+          [first.id, "abandoned", AT.toISOString()],
+          [second.id, "pending", null],
+        ].sort(),
+      );
+      // A proof of a write that comes late is kept, and frees nothing back: the release stands.
+      expect(store.noteBreadcrumbTriggered(db, first.tokenId, "agt_a")).toBe(1);
+      expect(rowOf(db, first.id)).toMatchObject({ write_state: "written", released_at: AT.toISOString() });
+      expect(store.findCloudBreadcrumb(db, "cloudtokena")?.id).toBe(second.id);
+    });
+
+    it("never delivered, then orphaned or retired with nothing there: free", () => {
+      const { db, sealer, key } = memory();
+      const a = plantOn(db, sealer, key, "cloudtokena");
+      expect(orphanBreadcrumbsOfAgent(db, "agt_a", AT)).toEqual([a.id]);
+      expect(cloudTokenBacked(db, "cloudtokena")).toBe(false);
+      const b = plantOn(db, sealer, key, "cloudtokenb");
+      const removal = beginRetire(db, b.id, AT, { agentId: "agt_a" });
+      expect(settleRemoval(db, "agt_a", removal!, { state: "retired", at: AT })).toBe(b.id);
+      expect(cloudTokenBacked(db, "cloudtokenb")).toBe(false);
+    });
+
+    it("once written, held for ever: confirmed, then refused, retired, abandoned", () => {
+      const { db, sealer, key } = memory();
+      const r = plantOn(db, sealer, key, "cloudtokena");
+      store.noteBreadcrumbsDelivered(db, [r.id]);
+      expect(report(db, r.id, null)).toBe(true);
+      expect(rowOf(db, r.id).write_state).toBe("written");
+      // A later start refused (the file was replaced): the write happened all the same.
+      expect(report(db, r.id, NOT_OURS)).toBe(true);
+      expect(rowOf(db, r.id).write_state).toBe("written");
+      const removal = beginRetire(db, r.id, AT, { agentId: "agt_a" });
+      expect(settleRemoval(db, "agt_a", removal!, { state: "retired", at: AT })).toBe(r.id);
+      expect(rowOf(db, r.id).released_at).toBeNull();
+      taken(db, sealer, key, "cloudtokena");
+    });
+
+    it("a lost confirmation counts as a write: delivered, neither confirmed nor refused, then ended", () => {
+      const { db, sealer, key } = memory();
+      const r = plantOn(db, sealer, key, "cloudtokena");
+      store.noteBreadcrumbsDelivered(db, [r.id]);
+      endUnconfirmed(db, r.id);
+      expect(rowOf(db, r.id)).toMatchObject({ state: "abandoned", write_state: "delivered", released_at: null });
+      taken(db, sealer, key, "cloudtokena");
+      const o = plantOn(db, sealer, key, "cloudtokenb");
+      store.noteBreadcrumbsDelivered(db, [o.id]);
+      orphanBreadcrumbsOfAgent(db, "agt_a", AT);
+      taken(db, sealer, key, "cloudtokenb");
+    });
+
+    it("a failure that says the file was written, or is no refusal of the host writer, proves no refusal", () => {
+      const written = [
+        "path refused (changed_since_written): /home/alice/.aws/credentials was written by this agent and has changed since; it is left as it is",
+        "path refused (not_regular): /home/alice/.aws/credentials was written by this agent but is no longer a regular file with one link",
+        "path refused (in_use): /home/alice/.aws/credentials was written by this agent but could not be read now (the sensor tries again every 5s)",
+        "path refused (denied): /home/alice/.aws is now a refused location (under /etc); the file this agent wrote there is left where it is",
+        "cannot watch /home/alice/.aws/credentials: permission denied",
+        "/home/alice/.aws/credentials was deleted; the sensor stopped: save the sensors to plant it again",
+        "panic: runtime error",
+        "the agent reported a failure",
+      ];
+      for (const error of written) {
+        const { db, sealer, key } = memory();
+        const r = plantOn(db, sealer, key, "cloudtokena");
+        store.noteBreadcrumbsDelivered(db, [r.id]);
+        report(db, r.id, error);
+        expect(rowOf(db, r.id).write_state, error).toBe("delivered");
+        endUnconfirmed(db, r.id);
+        expect(cloudTokenBacked(db, "cloudtokena"), error).toBe(true);
+      }
+      // A refusal before the write followed by another failure: the last word is not a refusal.
+      const { db, sealer, key } = memory();
+      const r = plantOn(db, sealer, key, "cloudtokena");
+      store.noteBreadcrumbsDelivered(db, [r.id]);
+      report(db, r.id, NOT_OURS);
+      report(db, r.id, "panic: runtime error");
+      endUnconfirmed(db, r.id);
+      taken(db, sealer, key, "cloudtokena");
+    });
+
+    it("preWriteRefusal: the host writer's refusals that come before any write, and nothing else", () => {
+      for (const reason of ["exists_not_ours", "denied", "parent_outside_home", "not_absolute", "manifest_full", "unavailable", "bad_segment"]) {
+        expect(store.preWriteRefusal(`path refused (${reason}): /home/alice/.aws/credentials is refused`), reason).toBe(true);
+      }
+      expect(store.preWriteRefusal(NOT_OURS)).toBe(true);
+      for (const text of [
+        "path refused (changed_since_written): x",
+        "path refused (not_regular): x",
+        "path refused (in_use): x",
+        "path refused (denied): /a is now a refused location (x); the file this agent wrote there is left where it is",
+        "path refused (exists_not_ours): x was written by this agent",
+        " path refused (denied): x",
+        "path refused (DENIED): x",
+        "error: path refused (denied): x",
+        "",
+      ]) {
+        expect(store.preWriteRefusal(text), text).toBe(false);
+      }
+      expect(store.preWriteRefusal(null)).toBe(false);
+    });
+
+    it("preWriteRefusal: a text as long as the agent's cut may have lost its words of a write, so it proves no refusal", () => {
+      // The agent cuts a state error to 500 bytes (agent/internal/sensors/guard.go, maxStateError = 500, truncateUTF8),
+      // backing off up to 3 bytes so as not to split a character: 497 bytes or more may have been cut.
+      expect(store.AGENT_STATE_ERROR_MAX_BYTES).toBe(500);
+      const head = "path refused (denied): ";
+      const longPath = `/home/alice/${"d".repeat(600)}/credentials`;
+      const full = `${head}${longPath} is now a refused location (under /etc); the file this agent wrote there is left where it is`;
+      const cut = Buffer.from(full).subarray(0, 500).toString();
+      expect(cut).not.toMatch(/this agent wrote/);
+      expect(store.preWriteRefusal(cut)).toBe(false);
+      const pad = (bytes: number) => `${head}/home/alice/.aws/${"x".repeat(bytes - Buffer.byteLength(head) - 17)}`;
+      expect(Buffer.byteLength(pad(496))).toBe(496);
+      expect(store.preWriteRefusal(pad(496))).toBe(true);
+      expect(store.preWriteRefusal(pad(497))).toBe(false);
+      expect(store.preWriteRefusal(pad(500))).toBe(false);
+      // Counted in bytes: 165 three-byte characters are 495 bytes.
+      const wide = `${head}${"é".repeat(1)}${"€".repeat(158)}`;
+      expect(Buffer.byteLength(wide)).toBe(23 + 2 + 474);
+      expect(store.preWriteRefusal(wide)).toBe(false);
+    });
+
+    it("a removal that found the file, or a trigger from it, proves the write", () => {
+      const { db, sealer, key } = memory();
+      // removed: the agent took away the file it wrote.
+      const a = plantOn(db, sealer, key, "cloudtokena");
+      store.noteBreadcrumbsDelivered(db, [a.id]);
+      report(db, a.id, NOT_OURS);
+      const ra = beginRetire(db, a.id, AT, { agentId: "agt_a" });
+      expect(settleRemoval(db, "agt_a", ra!, { state: "retired", at: AT, wrote: true })).toBe(a.id);
+      expect(rowOf(db, a.id).write_state).toBe("written");
+      taken(db, sealer, key, "cloudtokena");
+      // changed: it was there and changed; abandoned after.
+      const b = plantOn(db, sealer, key, "cloudtokenb");
+      store.noteBreadcrumbsDelivered(db, [b.id]);
+      report(db, b.id, NOT_OURS);
+      const rb = beginRetire(db, b.id, AT, { agentId: "agt_a" });
+      expect(settleRemoval(db, "agt_a", rb!, { state: "retire_refused", error: "changed: x", at: AT, wrote: true })).toBe(b.id);
+      expect(abandonBreadcrumb(db, b.id, AT, { agentId: "agt_a" })).toBe(true);
+      taken(db, sealer, key, "cloudtokenb");
+      // A trigger on its reference token from its agent; another agent's is nothing.
+      const c = plantOn(db, sealer, key, "cloudtokenc");
+      store.noteBreadcrumbsDelivered(db, [c.id]);
+      report(db, c.id, NOT_OURS);
+      expect(store.noteBreadcrumbTriggered(db, c.tokenId, "agt_b")).toBe(0);
+      expect(store.noteBreadcrumbTriggered(db, "othertoken", "agt_a")).toBe(0);
+      expect(rowOf(db, c.id).write_state).toBe("refused");
+      expect(store.noteBreadcrumbTriggered(db, c.tokenId, "agt_a")).toBe(1);
+      expect(store.noteBreadcrumbTriggered(db, c.tokenId, "agt_a")).toBe(0); // once
+      endUnconfirmed(db, c.id);
+      taken(db, sealer, key, "cloudtokenc");
+    });
+
+    it("a refusal by the API itself (nothing sent) leaves what is known of the write as it was", () => {
+      const { db, sealer, key } = memory();
+      const apiRefuses = (id: string) =>
+        setBreadcrumbState(
+          db,
+          id,
+          { state: "refused", error: "refused by the host path rules: under /etc", at: AT, by: "api" },
+          { agentId: "agt_a", from: store.DELIVERED_STATES.filter((f) => BREADCRUMB_TRANSITIONS[f].includes("refused")) },
+        );
+      // Never sent: still none, and it frees its token when it ends.
+      const a = plantOn(db, sealer, key, "cloudtokena");
+      expect(apiRefuses(a.id)).toBe(true);
+      expect(rowOf(db, a.id)).toMatchObject({ state: "refused", write_state: "none" });
+      endUnconfirmed(db, a.id);
+      expect(cloudTokenBacked(db, "cloudtokena")).toBe(false);
+      // Sent before: still delivered (it may have been written), held.
+      const b = plantOn(db, sealer, key, "cloudtokenb");
+      store.noteBreadcrumbsDelivered(db, [b.id]);
+      expect(apiRefuses(b.id)).toBe(true);
+      expect(rowOf(db, b.id).write_state).toBe("delivered");
+      endUnconfirmed(db, b.id);
+      taken(db, sealer, key, "cloudtokenb");
+      // Refused by the agent before a write, then by the API: still refused, free at its end.
+      const c = plantOn(db, sealer, key, "cloudtokenc");
+      store.noteBreadcrumbsDelivered(db, [c.id]);
+      report(db, c.id, NOT_OURS);
+      expect(apiRefuses(c.id)).toBe(true);
+      expect(rowOf(db, c.id).write_state).toBe("refused");
+      endUnconfirmed(db, c.id);
+      expect(cloudTokenBacked(db, "cloudtokenc")).toBe(false);
+      // Confirmed before: still written.
+      const d = plantOn(db, sealer, key, "cloudtokend");
+      store.noteBreadcrumbsDelivered(db, [d.id]);
+      report(db, d.id, null);
+      expect(apiRefuses(d.id)).toBe(true);
+      expect(rowOf(db, d.id).write_state).toBe("written");
+    });
+
+    it("a sensor breadcrumb's row is never released", () => {
+      const { db, sealer, key } = memory();
+      const r = insertBreadcrumb(db, sealer, key, crumb(), AT, testPassword);
+      store.noteBreadcrumbsDelivered(db, [r.id]);
+      report(db, r.id, NOT_OURS);
+      endUnconfirmed(db, r.id);
+      expect(rowOf(db, r.id).released_at).toBeNull();
+    });
   });
 });
 
@@ -405,6 +777,47 @@ describe("the migration from a table without stored files (4e57f48)", () => {
     expect(contentFor(db, sealer, "agt_a", r.id)).toBeNull();
     expect(breadcrumbPassword(db, sealer, r.id)).toBe(pw);
     expect(listRemovals(db, "agt_a", 64)).toEqual([]);
+  });
+});
+
+describe("the migration to a cloud token's release (write_state, released_at)", () => {
+  it("adds both columns and the new index, twice without harm; a row from before counts as written", () => {
+    const { db, sealer, key } = memory();
+    const at = new Date("2026-12-12T10:00:00.000Z");
+    const cloud = (token: string) =>
+      crumb({ kind: "aws_profile", targetAgentId: "", targetTokenId: token, targetKind: "aws", targetHost: "", targetPort: 0, username: "ops" });
+    const r = insertBreadcrumb(db, sealer, key, cloud("cloudtokena"), at, testPassword, { version: 1, render: () => "[ops]\n" });
+    const client = clientOf(db);
+    // The table as the build before made it: neither column, and the index over every cloud row.
+    client.exec("DROP INDEX breadcrumbs_cloud_token_reserved_idx");
+    client.exec("DROP INDEX breadcrumbs_token_idx");
+    for (const c of ["write_state", "released_at"]) client.exec(`ALTER TABLE breadcrumbs DROP COLUMN ${c}`);
+    client.exec("CREATE UNIQUE INDEX breadcrumbs_cloud_token_idx ON breadcrumbs (target_token_id) WHERE kind IN ('aws_profile','azure_profile')");
+    const old = rowOf(db, r.id);
+    expect(old).not.toHaveProperty("write_state");
+    migrate(db);
+    migrate(db);
+    const cols = (client.prepare("PRAGMA table_info(breadcrumbs)").all() as { name: string }[]).map((c) => c.name);
+    for (const c of ["write_state", "released_at"]) expect(cols.filter((n) => n === c)).toHaveLength(1);
+    const indexNames = (client.pragma("index_list(breadcrumbs)") as { name: string }[]).map((i) => i.name);
+    expect(indexNames).toContain("breadcrumbs_cloud_token_reserved_idx");
+    expect(indexNames).toContain("breadcrumbs_token_idx");
+    expect(indexNames).not.toContain("breadcrumbs_cloud_token_idx");
+    expect(rowOf(db, r.id)).toEqual({ ...old, write_state: null, released_at: null });
+    // Whatever its agent says now, an older row is held as written: refused, retired, abandoned, still the token's.
+    setBreadcrumbState(
+      db,
+      r.id,
+      { state: "refused", error: "path refused (exists_not_ours): x", at },
+      { agentId: "agt_a", from: store.DELIVERED_STATES },
+    );
+    expect(beginRetire(db, r.id, at, { agentId: "agt_a" })).not.toBeNull();
+    expect(abandonBreadcrumb(db, r.id, at, { agentId: "agt_a" })).toBe(true);
+    expect(rowOf(db, r.id)).toMatchObject({ write_state: null, released_at: null });
+    expect(cloudTokenBacked(db, "cloudtokena")).toBe(true);
+    expect(() =>
+      insertBreadcrumb(db, sealer, key, cloud("cloudtokena"), at, testPassword, { version: 1, render: () => "[ops]\n" }),
+    ).toThrow(BreadcrumbCloudTokenInUseError);
   });
 });
 
@@ -648,8 +1061,10 @@ describe("the table", () => {
       .sort();
     expect(indexes).toEqual([
       "breadcrumbs_agent_idx (agent_id)",
+      "breadcrumbs_cloud_token_reserved_idx unique (target_token_id)",
       "breadcrumbs_password_hmac_idx unique (password_hmac)",
       "breadcrumbs_target_username_live_idx unique (target_token_id, username_folded)",
+      "breadcrumbs_token_idx (token_id)",
       "breadcrumbs_username_idx (username_folded)",
     ]);
     expect(client.pragma("foreign_key_list(breadcrumbs)")).toEqual([]);
@@ -752,20 +1167,29 @@ const GUARD_RULES: [string, RegExp][] = [
   ["a query builder on breadcrumbs", /\b(?:from|update|insert|delete|into|join|leftJoin|innerJoin|rightJoin|fullJoin)\s*\(\s*breadcrumbs\b/],
   [
     "SQL naming the table",
-    /\b(?:from|into|update|join|table)\s+(?:["'`[]?\w+["'`\]]?\s*\.\s*)?["'`[]?breadcrumbs\b/i,
+    /\b(?:from|into|update|join|table)(?:\s|\/\*(?:[^*]|\*(?!\/))*\*\/)+(?:["'`[]?\w+["'`\]]?\s*\.\s*)?["'`[]?breadcrumbs\b/i,
   ],
   ["a secret column's additional data", /["'`]breadcrumbs["'`]\s*,\s*["'`](?:password|content)["'`]/],
 ];
 
-/** The rules a source breaks; block comments, whole-line comments and `allowed` lines are left out first. */
+/**
+ * The rules a source breaks, read two ways, `allowed` lines left out of
+ * each: with its comments blanked by a lexer that leaves string and template
+ * literals whole (stripComments: a comment marker in a string hides
+ * nothing), and with every block comment and whole-line comment removed
+ * (what a lexer misled by a regular expression literal could miss).
+ */
 function guardFindings(text: string, allowed: RegExp[] = []): string[] {
-  const code = text
-    .replace(/\/\*[\s\S]*?\*\//g, "")
-    .replace(/^\s*\/\/.*$/gm, "")
-    .split("\n")
-    .filter((line) => !allowed.some((re) => re.test(line)))
-    .join("\n");
-  return GUARD_RULES.filter(([, re]) => re.test(code)).map(([name]) => name);
+  const keep = (code: string) =>
+    code
+      .split("\n")
+      .filter((line) => !allowed.some((re) => re.test(line)))
+      .join("\n");
+  const readings = [
+    keep(stripComments(text)),
+    keep(text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "")),
+  ];
+  return GUARD_RULES.filter(([, re]) => readings.some((code) => re.test(code))).map(([name]) => name);
 }
 
 /** Every non-test API source, by its path under src. */
@@ -832,6 +1256,11 @@ describe("the password, its HMAC and its key id are reachable only through the s
     ["a single-quoted name in SQL", "const rows = client.prepare(\"SELECT content FROM 'breadcrumbs'\").all();"],
     ["a schema-qualified name", 'const rows = client.prepare("SELECT password FROM main.breadcrumbs").all();'],
     ["a quoted schema-qualified name", 'db.run(sql`UPDATE "main"."breadcrumbs" SET state = ${s}`);'],
+    ["an SQL comment between the keyword and the name", 'const rows = client.prepare("select password from/**/breadcrumbs").all();'],
+    [
+      "code between a comment opener and closer held in strings",
+      'const a = "/*";\nconst rows = client.prepare("select password from breadcrumbs").all();\nconst b = "*/";',
+    ],
   ])("refuses %s", (_name, probe) => {
     expect(guardFindings(probe)).not.toEqual([]);
   });

@@ -233,7 +233,28 @@ caps immediate alerts for one token across all its sources. Hits beyond
 it are counted on one token-level row and reported by one digest that
 names the number of distinct sources and the top five. This bounds both
 the alert rate and the table when a DNS token is hit from spoofed
-addresses. Severity escalation still applies above the ceiling.
+addresses. Severity escalation still applies above the ceiling. The
+token-level digest ranks its top five sources by their most severe
+counted hit first, then by count, so one counted `critical` is named
+before hundreds of probes from a few loud sources; past 200 tracked
+sources a more severe hit takes the place of the least severe one.
+
+**Hits that alert whatever the throttle holds.**
+
+- A breadcrumb's password proved on a token alerts the first time in an
+  hour (see [`breadcrumb`](#alert-payload)).
+- A cloud decoy's `key_used` (`aws_keys`, `azure_config`) alerts once per
+  source per hour, for at most `KEY_USED_FORCED_PER_HOUR` (10) a token in
+  an hour, counted by when the uses were received
+  (`apps/api/src/alerts/pipeline.ts`, `keyUsedForced`). An IPv6 source
+  counts by its /64 here, and an event that stated no address is one
+  source. A repeated use from one source in the hour, and any use past
+  the 10, is throttled like any other hit and reported in a digest.
+  Whoever holds the token's ingest secret (see
+  [`docs/SECURITY-OVERVIEW.md`](SECURITY-OVERVIEW.md#known-limits)) can
+  post forged uses and spend the 10, so that a real use after them is
+  reported in a `critical` digest, up to an hour later; its incident is
+  recorded `critical` at once.
 
 ## Routing: filter and every-incident mode
 
@@ -333,7 +354,8 @@ interface AlertPayload {
   incidentId: string;
   seenAt: string;        // ISO 8601: when the event happened
   receivedAt: string;    // ISO 8601: when the API recorded it
-  event: TriggerEvent;   // kind, tokenHint, timestamp, sourceIp, plus an
+  event: TriggerEvent;   // kind, tokenHint, timestamp, sourceIp (absent when
+                         // a cloud event stated none), plus an
                          // http/dns/smtp block or an agent's detail, and
                          // captured?: { name: string; length: number; expired?: boolean }[]
   digest?: { suppressedCount: number; firstAt: string; lastAt: string;
@@ -347,9 +369,11 @@ interface AlertPayload {
 ```
 
 **`severity`** is one of four values, lowest first `low`, `medium`,
-`high`, `critical`. Only the API sets `critical` (a credential it planted,
-used against a honeypot); no token type's rule returns it, and an agent
-that reports `critical` for its own event has it recorded as `high`. Each
+`high`, `critical`. Only the API's two proofs make an incident
+`critical`: a credential it planted, used against a honeypot, and a cloud
+decoy's `key_used`, which the cloud token's rule returns only when the API
+found the token's ingest secret in the gateway's event. An agent that
+reports `critical` for its own event has it recorded as `high`. Each
 sender carries the string as it is: `severity` in the webhook JSON (a
 Slack- or Teams-compatible receiver gets the same JSON), the email text's
 `Severity: critical` line, the Elasticsearch document's `severity` field,
@@ -374,14 +398,18 @@ unsafe characters escaped, as in system alerts. `email` and `syslog` add
 the line `Reported by agent <hostname> (<id>)`.
 
 **`breadcrumb`** names the breadcrumb a credential captured by an agent's
-honeypot came from (`incidentBreadcrumbSchema` in
+honeypot came from, or the cloud breadcrumb whose key a `key_used` used
+(`incidentBreadcrumbSchema` in
 `packages/shared/src/incident.ts`): its `id` and `kind`, `plantedOn`
 (`{ agentId, hostname }` of the host it was planted on), `match`
-(`password` or `username`), `proof` (`password`, `ntlm` or `username`),
-`confidence` (`confirmed` or `likely`), `ambiguous`, its `state`,
+(`password`, `username` or `key`), `proof` (`password`, `ntlm`,
+`username` or `cloud_key`), `confidence` (`confirmed` or `likely`),
+`ambiguous`, its `state`,
 `onTarget` (whether the honeypot was the one the breadcrumb names), and,
 for a user-name link, `passwordCheck` (`no_match`, `nothing_captured` or
-`not_checkable`). A `password` match is `critical`. It never holds a
+`not_checkable`). A `password` or `key` match is `critical`; a `key`
+match is always `confirmed`, on an `aws_profile` or `azure_profile`
+breadcrumb. It never holds a
 password. The line the text channels carry is the shared
 `incidentBreadcrumbSentence` (`packages/shared/src/incident.ts`), its
 parts joined by `; `:
@@ -389,6 +417,8 @@ parts joined by `; `:
 - `password`: `Credential from breadcrumb <kind> <id> planted on <host>
   (<agent id>); the password matched`, with `(NTLM response)` after
   `matched` for an NTLM proof;
+- `key`: `Key from breadcrumb <kind> <id> planted on <host> (<agent id>);
+  the cloud key was used (AWS)`, or `(Azure)`;
 - `username`: `The user name of breadcrumb <kind> <id> (planted on <host>,
   <agent id>) was tried; ` then, by `passwordCheck`: `no_match`, `the
   password did not match the planted one`; `nothing_captured`, `no
@@ -407,7 +437,34 @@ parameters `breadcrumb_id`, `breadcrumb_match`, `breadcrumb_agent_id` and
 `Credential from breadcrumb ssh_config <id> planted on ws01 (<agent id>);
 the password matched`. A breadcrumb's password proved on a token alerts
 the first time in an hour whatever the throttle holds; a user-name link is
-throttled like any other hit.
+throttled like any other hit; a `key` link follows the `key_used` rule
+([Throttle and digests](#throttle-and-digests)).
+
+**A cloud token's incident** (`aws_keys`, `azure_config`, not an agent's
+report) carries one more line in `email`, `syslog` and `loki`, and the
+field `cloud_summary` (the same text without its head) in the
+`elasticsearch` document; `webhook` has the event itself
+(`apps/api/src/alerts/render.ts`, `cloudSummary`, at most 600
+characters):
+
+- a `key_used`: `Cloud event: AWS key used: <eventName> on <eventSource>;
+  caller <address>; <key id words>`, or for Azure `Cloud event: Azure
+  sign-in by the decoy app to <resource>; caller <address>; <key id
+  words>`. A field the event did not state reads `a call not stated`, `a
+  service not stated`, `a resource not stated`, and the caller `not
+  stated`. The key id words are `made with the armed key id`, `made as the
+  decoy's identity with another key id (for example a temporary one)`, or
+  `the event did not state a key`;
+- a probe: `Cloud event: a probe of the AWS decoy URL: no use of the key
+  is established (what the request carries is its claim, not shown
+  here)` (or `Azure`), with nothing taken from what the request carried.
+
+**A missing source address** (a cloud `key_used` may state none) reads
+`Source IP: not stated` in `email`, `triggered from a source not stated`
+in `syslog` (whose structured data keeps `source_ip="-"`), and
+`source=not_stated` in `loki`; `webhook` and `elasticsearch` leave
+`sourceIp` and `source_ip` out. A per-source digest's line says `from an
+unknown source`. Digests carry no `Cloud event` line.
 
 The fields from earlier versions are present for every kind, so a receiver
 written against them still parses; `kind` tells the three apart. For a

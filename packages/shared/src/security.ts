@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import { z } from "zod";
+import { CLOUD_AUDIT_ACTIONS } from "./cloud.js";
 
 export const roleSchema = z.enum(["viewer", "analyst", "operator", "admin"]);
 export type Role = z.infer<typeof roleSchema>;
@@ -91,6 +92,7 @@ export const auditActionSchema = z.enum([
   "system.master_key_rotated",
   "system.breadcrumb_keys_rekeyed",
   "system.retention",
+  ...CLOUD_AUDIT_ACTIONS,
 ]);
 export type AuditAction = z.infer<typeof auditActionSchema>;
 

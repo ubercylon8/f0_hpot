@@ -5,6 +5,7 @@
 import { describe, expect, it } from "vitest";
 import type { TriggerEvent } from "@f0/deception-shared";
 import { listTokenTypes } from "./registry.js";
+import type { TokenTypeDefinition } from "./types.js";
 import { dnsNameOf, eventMentionsToken, httpOf, smtpToOf } from "./network-tokens.js";
 
 const TOKEN = "abcdefghjkmn";
@@ -39,6 +40,51 @@ describe("token rules on events with missing fields", () => {
       result = def.matchTrigger(event as unknown as TriggerEvent, TOKEN);
     }).not.toThrow();
     expect(result?.matched).toBe(false);
+  });
+
+  it.each(cases)("$type: $name with a matched cloud secret does not throw and does not match", ({ def, event }) => {
+    let result: ReturnType<typeof def.matchTrigger> | undefined;
+    expect(() => {
+      result = def.matchTrigger(event as unknown as TriggerEvent, TOKEN, { cloudSecret: "matched" });
+    }).not.toThrow();
+    expect(result?.matched).toBe(false);
+  });
+
+  it("a cloud event whose detail is not what the gateway writes states nothing and does not throw", () => {
+    const byId = new Map(listTokenTypes().map((d) => [d.id, d]));
+    const details: unknown[] = [
+      null,
+      "x",
+      42,
+      [],
+      { cloud: null },
+      { cloud: "x" },
+      { cloud: [] },
+      { cloud: { provider: "aws" } },
+      { cloud: { provider: "aws", body: "read", aws: null } },
+      { cloud: { provider: "aws", body: "read", aws: { sourceIPAddress: 7 } } },
+      { cloud: { provider: "azure", body: "read", azure: { ipAddress: ["198.51.100.1"] } } },
+      JSON.parse('{"cloud": {"provider": "aws", "body": "read", "__proto__": {"aws": {"sourceIPAddress": "203.0.113.1"}}}}'),
+      Object.create({ cloud: { provider: "aws", body: "read", aws: { sourceIPAddress: "203.0.113.1" } } }),
+    ];
+    for (const [type, path] of [
+      ["aws_keys", `/${TOKEN}/aws`],
+      ["azure_config", `/${TOKEN}/azure`],
+    ] as const) {
+      for (const detail of details) {
+        const event = { kind: "http", tokenHint: TOKEN, http: { host: "tokens.example.com", path }, detail };
+        let result: ReturnType<TokenTypeDefinition["matchTrigger"]> | undefined;
+        expect(() => {
+          result = byId.get(type)?.matchTrigger(event as unknown as TriggerEvent, TOKEN, { cloudSecret: "matched" });
+        }, `${type} ${JSON.stringify(detail)}`).not.toThrow();
+        expect(result, `${type} ${JSON.stringify(detail)}`).toEqual({
+          matched: true,
+          severity: "critical",
+          outcome: "key_used",
+          stated: { sourceIp: null, time: null, keyId: null },
+        });
+      }
+    }
   });
 
   it("a hint alone does not make a pixel rule match a pathless http event", () => {

@@ -148,3 +148,76 @@ export async function agentFixture(
     },
   };
 }
+
+/**
+ * TypeScript source with its comments blanked (each comment character
+ * replaced by a space, line breaks kept, so line-based filters still line
+ * up), for the guard tests that read sources. A comment marker inside a
+ * string or template literal is text, not a comment, so a `/*` in one
+ * string and a `*\/` in a later one cannot hide the code between them, and
+ * a `/**\/` inside an SQL string stays in it. A lexer, not a parser: it does
+ * not know regular expression literals, so a quote or comment marker inside
+ * one can mislead it; quoted strings end at a line break, which bounds that
+ * to the line. The guards also read the text with every block comment
+ * removed, as before, and refuse what either reading shows.
+ */
+export function stripComments(text: string): string {
+  let out = "";
+  // The state of each open template literal: the `${` depth of its
+  // innermost substitution (0: in the template's text).
+  const templates: number[] = [];
+  let i = 0;
+  const blank = (s: string) => s.replace(/[^\n]/g, " ");
+  while (i < text.length) {
+    const ch = text[i]!;
+    const next = text[i + 1];
+    const inTemplateText = templates.length > 0 && templates[templates.length - 1] === 0;
+    if (inTemplateText) {
+      if (ch === "\\") {
+        out += text.slice(i, i + 2);
+        i += 2;
+      } else if (ch === "`") {
+        templates.pop();
+        out += ch;
+        i += 1;
+      } else if (ch === "$" && next === "{") {
+        templates[templates.length - 1] = 1;
+        out += "${";
+        i += 2;
+      } else {
+        out += ch;
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      const end = text.indexOf("\n", i);
+      const stop = end === -1 ? text.length : end;
+      out += blank(text.slice(i, stop));
+      i = stop;
+    } else if (ch === "/" && next === "*") {
+      const end = text.indexOf("*/", i + 2);
+      const stop = end === -1 ? text.length : end + 2;
+      out += blank(text.slice(i, stop));
+      i = stop;
+    } else if (ch === '"' || ch === "'") {
+      let j = i + 1;
+      while (j < text.length && text[j] !== ch && text[j] !== "\n") j += text[j] === "\\" ? 2 : 1;
+      out += text.slice(i, j + 1);
+      i = j + 1;
+    } else if (ch === "`") {
+      templates.push(0);
+      out += ch;
+      i += 1;
+    } else {
+      if (templates.length > 0) {
+        const depth = templates[templates.length - 1]!;
+        if (ch === "{") templates[templates.length - 1] = depth + 1;
+        else if (ch === "}") templates[templates.length - 1] = depth - 1;
+      }
+      out += ch;
+      i += 1;
+    }
+  }
+  return out;
+}

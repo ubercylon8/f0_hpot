@@ -19,7 +19,7 @@ import {
   type UndeliveredReason,
   undeliveredReasonSchema,
 } from "@f0/deception-shared";
-import { api, type TokenRow } from "../../api.js";
+import { api, ApiError, type TokenRow } from "../../api.js";
 import { FILE_TOKEN_TYPES } from "@/lib/token-types";
 
 // token_id is deliberately absent here: every sensor needs one, and the API
@@ -128,12 +128,13 @@ export const kib = (n: number) => (n >= 1_048_576 ? `${n / 1_048_576} MiB` : `${
 /** What each reason the API gives for a file it did not send to the agent means. */
 export const UNDELIVERED_REASONS: Readonly<Record<UndeliveredReason, string>> = {
   token_missing: "its token no longer exists",
-  token_inactive: "its token is no longer active",
+  token_inactive: "its token is paused or revoked: only an active token's file is sent",
   no_file: "its token has no file to serve",
   too_large: `its token's file is over ${kib(DECOY_FILE_LIMITS.maxArtifactBytes)}`,
   over_budget: `this agent's token files are over ${kib(DECOY_FILE_LIMITS.maxAgentArtifactBytes)} together`,
   invalid: "the stored entry is not a valid file",
   agent_too_old: "this agent's release predates decoy files: upgrade the agent",
+  not_armed: "its cloud decoy is not armed yet: the file is sent once the token is armed on the Tokens page",
 };
 
 /** A file the API does not send to the agent: its name as stored, and why. */
@@ -234,6 +235,19 @@ function shows(r: SensorRowState, key: string): boolean {
   if (key === "persona" || key === "domain") return IDENTITY_KINDS.has(r.kind);
   if (key === "hostname") return HOSTNAME_KINDS.has(r.kind);
   return (fieldsFor(r.kind) as readonly string[]).includes(key);
+}
+
+/**
+ * Whether a refused sensor save is placed on the field it names
+ * (placeRefusal): a 400, or a 409 whose sentence names its sensor and file
+ * the same way (breadcrumb_path; cloud_token_in_use, a decoy file naming a
+ * cloud token a breadcrumb holds).
+ */
+export function placedSaveRefusal(err: unknown): err is ApiError {
+  return (
+    err instanceof ApiError &&
+    (err.status === 400 || (err.status === 409 && (err.code === "breadcrumb_path" || err.code === "cloud_token_in_use")))
+  );
 }
 
 /**

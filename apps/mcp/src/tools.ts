@@ -8,7 +8,14 @@
  */
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { breadcrumbListSchema, breadcrumbStateSchema, incidentIdSchema, tokenIdSchema, tokenTypeSchema } from "@f0/deception-shared";
+import {
+  breadcrumbListSchema,
+  breadcrumbStateSchema,
+  cloudDecoyStatusSchema,
+  incidentIdSchema,
+  tokenIdSchema,
+  tokenTypeSchema,
+} from "@f0/deception-shared";
 
 type Api = (<T>(path: string, init?: RequestInit) => Promise<T>) & {
   /** A GET of a capped list, with the x-total-count the API sends (null when it sends none). */
@@ -61,6 +68,20 @@ function makeApi(apiBase: string, apiToken: string): Api {
   });
 }
 
+/**
+ * A token answer with its `cloud` read as the shared status (state, key id,
+ * time, breadcrumb), every other key of it dropped, or null: a cloud
+ * decoy's status reaches the model, never a value a later API might add
+ * beside it. MCP has no tool that arms a decoy, fetches its module,
+ * downloads its credentials or reveals its key (secrets would pass through
+ * a model's context).
+ */
+function cloudStatusOnly(token: unknown): unknown {
+  if (typeof token !== "object" || token === null || Array.isArray(token) || !Object.hasOwn(token, "cloud")) return token;
+  const parsed = cloudDecoyStatusSchema.safeParse((token as { cloud: unknown }).cloud);
+  return { ...token, cloud: parsed.success ? parsed.data : null };
+}
+
 export function createServer(opts: { apiBase: string; apiToken: string }): McpServer {
   const s = new McpServer(
     { name: "f0-deception", version: "0.1.0" },
@@ -68,7 +89,12 @@ export function createServer(opts: { apiBase: string; apiToken: string }): McpSe
       "Management and triage tools for the f0_deception canarytoken/deception platform. " +
       "Use create_token to plant canaries, list_incidents/get_incident to triage alerts, " +
       "list_agents for honeypot fleet status, list_breadcrumbs for the decoy credentials planted on hosts " +
-      "(read only: planting, retiring and revealing a breadcrumb are the console's alone, and no tool returns its password)." },
+      "(read only: planting, retiring and revealing a breadcrumb are the console's alone, and no tool returns its password). " +
+      "A cloud decoy (aws_keys, azure_config) is listed with its state and key id; arming it, its Terraform module and its " +
+      "credentials file are the console's alone. " +
+      "On a cloud token's incident, a probe's detail.cloud fields are what the sender claims, never established; " +
+      "only event: key_used with secret: matched on a cloud token (aws_keys, azure_config) was presented with the token's ingest secret: " +
+      "the provider's event, or a forgery by whoever holds that secret." },
   );
   registerTools(s, makeApi(opts.apiBase, opts.apiToken));
   return s;
@@ -93,17 +119,20 @@ s.tool(
       method: "POST",
       body: JSON.stringify({ type, memo, config: config ?? {} }),
     });
-    return { content: [{ type: "text", text: JSON.stringify(out, null, 2) }] };
+    return { content: [{ type: "text", text: JSON.stringify(cloudStatusOnly(out), null, 2) }] };
   },
 );
 
 s.tool(
   "list_tokens",
-  "List all canarytokens with status.",
+  "List all canarytokens with status; a cloud decoy (aws_keys, azure_config) with its state and key id, never a secret.",
   {},
-  async () => ({
-    content: [{ type: "text", text: JSON.stringify(await api("/tokens"), null, 2) }],
-  }),
+  async () => {
+    const rows = await api<unknown>("/tokens");
+    return {
+      content: [{ type: "text", text: JSON.stringify(Array.isArray(rows) ? rows.map(cloudStatusOnly) : rows, null, 2) }],
+    };
+  },
 );
 
 s.tool(

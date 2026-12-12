@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { cloudDecoyStatusSchema } from "./cloud.js";
 
 /**
  * Token types supported by f0_deception.
@@ -51,3 +52,9 @@ export const tokenArtifactSchema = z.object({
   value: z.string(),
 });
 export type TokenArtifact = z.infer<typeof tokenArtifactSchema>;
+
+/**
+ * A token answer's `cloud`: the decoy of an `aws_keys` or `azure_config`
+ * token (never a secret), null for any other type, absent from an older API.
+ */
+export const tokenCloudSchema = cloudDecoyStatusSchema.nullable().optional();

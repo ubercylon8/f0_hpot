@@ -589,9 +589,41 @@ try {
     await page.reload();
     await row(page, SHARE_HOST).click();
     await drawer.getByRole("button", { name: "edit sensors" }).click();
-    await drawer.getByText("not sent to the agent: its token is no longer active").waitFor();
+    await drawer.getByText("not sent to the agent: its token is paused or revoked: only an active token's file is sent").waitFor();
     await drawer.getByRole("button", { name: "close editor" }).click();
     await page.keyboard.press("Escape");
+  });
+
+  await check("a cloud decoy not armed is saved as a file's token, and the editor says it is not sent until armed", async () => {
+    const memo = `e2e-decoy-cloud-${RUN}`;
+    const tok = await apiJson("/api/v1/tokens", { method: "POST", body: JSON.stringify({ type: "aws_keys", memo }) });
+    extraTokens.push(tok.id);
+    await page.reload();
+    await row(page, SHARE_HOST).click();
+    const drawer = page.getByRole("dialog");
+    try {
+      await drawer.getByRole("button", { name: "edit sensors" }).click();
+      // File 2's token was revoked by the check before, which a save refuses: it takes the cloud token instead.
+      await drawer.getByRole("combobox", { name: "file 2 token" }).click();
+      await page.getByRole("option", { name: `aws_keys · ${memo}` }).click();
+      await drawer.getByText("This cloud decoy is not armed: the file is saved, but not sent to the agent until the token is armed on the Tokens page.").waitFor();
+      await drawer.getByRole("button", { name: "save & deploy" }).click();
+      await page.waitForSelector("text=Sensor config deployed");
+      await page.keyboard.press("Escape");
+      const smb = (await apiJson("/api/v1/agents")).find((a) => a.hostname === SHARE_HOST)?.sensors[0]?.config;
+      if (smb?.files?.[1]?.token_id !== tok.id) throw new Error(`files are ${JSON.stringify(smb?.files)}`);
+      await page.reload();
+      await row(page, SHARE_HOST).click();
+      await drawer.getByRole("button", { name: "edit sensors" }).click();
+      await drawer
+        .getByText("not sent to the agent: its cloud decoy is not armed yet: the file is sent once the token is armed on the Tokens page")
+        .waitFor();
+      // The saved state says it: the hint is not said twice.
+      if ((await drawer.getByText("This cloud decoy is not armed: the file is saved").count()) !== 0) throw new Error("the hint and the note both show");
+    } finally {
+      await drawer.getByRole("button", { name: "close editor" }).click({ timeout: 2000 }).catch(() => {});
+      await page.keyboard.press("Escape");
+    }
   });
 
   await waitForRateBudget();

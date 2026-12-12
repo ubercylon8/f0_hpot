@@ -46,8 +46,8 @@ export const incidents = sqliteTable(
     // The agent that reported it; null for every other sender. No foreign
     // key: revoking the agent keeps its incidents as they are.
     agentId: text("agent_id"),
-    // The breadcrumb an agent-reported credential came from (Task 10,
-    // breadcrumbs/attribute.ts): JSON of an IncidentBreadcrumb, a copy
+    // The breadcrumb an agent-reported credential, or a used cloud key, came
+    // from (breadcrumbs/attribute.ts): JSON of an IncidentBreadcrumb, a copy
     // taken at ingest, parsed where it is read. Null: none. No foreign key:
     // the link outlives the breadcrumb's retirement or orphaning.
     breadcrumb: text("breadcrumb", { mode: "json" }).$type<IncidentBreadcrumb>(),
@@ -61,6 +61,10 @@ export const incidents = sqliteTable(
     index("incidents_breadcrumb_alerted_idx")
       .on(t.breadcrumbId, t.tokenId, t.throttled, t.receivedAt)
       .where(sql`${t.breadcrumbId} IS NOT NULL`),
+    // keyUsedAlertedQuery (alerts/pipeline.ts): the critical incidents that alerted.
+    index("incidents_key_used_window_idx")
+      .on(t.tokenId, t.receivedAt)
+      .where(sql`${t.severity} = 'critical' AND ${t.throttled} = 0`),
     index("incidents_seen_idx").on(t.seenAt),
     index("incidents_source_ip_idx").on(t.sourceIp),
     uniqueIndex("incidents_event_idx")
@@ -248,7 +252,8 @@ export const alertDeliveries = sqliteTable(
  * `last_suppressed_at` are the last suppressed hit's, which the digest
  * names: a hit let through (escalated, or a breadcrumb's first proof)
  * changes neither. `sources` (token-level row only) maps address →
- * suppressed hit count.
+ * suppressed hit count, and `source_severity` address → the most severe of
+ * those hits (the digest ranks its top sources by it first).
  */
 export const alertThrottle = sqliteTable(
   "alert_throttle",
@@ -266,6 +271,7 @@ export const alertThrottle = sqliteTable(
     lastHitAt: integer("last_hit_at").notNull(),
     lastIncidentId: text("last_incident_id").notNull(),
     sources: text("sources", { mode: "json" }).$type<Record<string, number>>(),
+    sourceSeverity: text("source_severity", { mode: "json" }).$type<Record<string, IncidentSeverity>>(),
   },
   (t) => [
     primaryKey({ columns: [t.tokenId, t.sourceIp] }),

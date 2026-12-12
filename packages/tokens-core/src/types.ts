@@ -1,5 +1,5 @@
 import type { ZodType } from "zod";
-import type { IncidentSeverity, TriggerEvent } from "@f0/deception-shared";
+import type { CloudOutcome, CloudSecretVerdict, IncidentSeverity, TriggerEvent } from "@f0/deception-shared";
 
 export interface TokenFileSpec {
   filename: string;
@@ -25,12 +25,30 @@ export interface GenerateContext {
   config: Record<string, unknown>;
 }
 
+/**
+ * What the API knows about an event that a gateway rule cannot: given only
+ * by the API. `cloudSecret` is its verdict on the secret a cloud event
+ * presented, compared in the API's cloud store (tokens-core never holds a
+ * token's secret); absent reads as "not_checked".
+ */
+export interface MatchContext {
+  cloudSecret?: CloudSecretVerdict;
+}
+
 export type MatchResult =
   | { matched: false }
   | {
       matched: true;
-      /** The shared severity type; no shipped token type returns `critical`. */
+      /**
+       * The shared severity type. `aws_keys` and `azure_config` return
+       * `critical` only when `ctx.cloudSecret === "matched"`, which only the
+       * API gives.
+       */
       severity: IncidentSeverity;
+      /** The event's own name for what happened, written to detail.event by the API. */
+      outcome?: CloudOutcome;
+      /** Facts the event states about itself, used only by a rule that authenticated it. */
+      stated?: { sourceIp: string | null; time: string | null; keyId: string | null };
     };
 
 export interface TokenTypeDefinition<C = Record<string, unknown>> {
@@ -59,6 +77,9 @@ export interface TokenTypeDefinition<C = Record<string, unknown>> {
    */
   plantFileIndex?: number;
 
-  /** Decide whether an inbound trigger event belongs to this token. */
-  matchTrigger(event: TriggerEvent, tokenId: string): MatchResult;
+  /**
+   * Decide whether an inbound trigger event belongs to this token. `ctx` is
+   * the API's (the gateway gives none).
+   */
+  matchTrigger(event: TriggerEvent, tokenId: string, ctx?: MatchContext): MatchResult;
 }

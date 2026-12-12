@@ -2,7 +2,7 @@ import nodemailer from "nodemailer";
 import type SMTPConnection from "nodemailer/lib/smtp-connection/index.js";
 import { scrubbedReply, type SentCredentials } from "./http.js";
 import { guardedSmtpSocket } from "./smtp-socket.js";
-import { breadcrumbLine, oneLine, reportedByLine, rendering, summaryLine } from "./render.js";
+import { breadcrumbLine, cloudLine, oneLine, reportedByLine, rendering, sourceText, summaryLine } from "./render.js";
 import { SendError, type AlertPayload, type AlertSender } from "./types.js";
 
 interface EmailConfig {
@@ -126,8 +126,10 @@ export function renderText(alert: AlertPayload): string {
     `Token:   ${alert.tokenType} (${alert.tokenId})`,
     `Severity: ${alert.severity}`,
     `Seen at:  ${alert.seenAt}`,
-    `Source IP: ${oneLine(e.sourceIp)}`,
+    `Source IP: ${sourceText(alert) ?? "not stated"}`,
   ];
+  const cloud = cloudLine(alert);
+  if (cloud) lines.push(cloud);
   const reportedBy = reportedByLine(alert);
   if (reportedBy) lines.push(reportedBy);
   const breadcrumb = breadcrumbLine(alert);

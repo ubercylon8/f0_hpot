@@ -8,6 +8,7 @@ import {
   breadcrumbListSchema,
   breadcrumbRevealSchema,
   breadcrumbSchema,
+  cloudDecoyStatusSchema,
   credentialRevealSchema,
   type AccessKeyCreateInput,
   type AccessKeyRow,
@@ -19,6 +20,7 @@ import {
   type BreadcrumbAbandon,
   type BreadcrumbPlant,
   type BreadcrumbReveal,
+  type CloudDecoyStatus,
   type IncidentBreadcrumb,
   incidentBreadcrumbSchema,
   type CapturedEntry,
@@ -124,6 +126,11 @@ export interface TokenRow {
   config: Record<string, unknown>;
   createdAt: string;
   hitCount?: number;
+  /**
+   * A cloud token's decoy (aws_keys, azure_config): its state and key id,
+   * never a secret; null for another type, absent from an older API.
+   */
+  cloud?: CloudDecoyStatus | null;
 }
 
 export interface TokenFileRow {
@@ -476,6 +483,35 @@ export async function downloadFile(path: string, filename: string): Promise<void
   URL.revokeObjectURL(url);
 }
 
+/** The file name of an attachment as the API names it, when it is a plain one. */
+function attachmentName(disposition: string | null): string | null {
+  const m = disposition !== null ? /filename="([A-Za-z0-9._-]{1,64})"/.exec(disposition) : null;
+  return m?.[1] ?? null;
+}
+
+/**
+ * A cloud decoy's Terraform module (`module`, main.tf) or its armed key's
+ * credentials file (`credentials`): each carries a secret, so the API asks
+ * for tokens:write and credentials:reveal, audits it, and marks it
+ * no-store. Fetched with `cache: "no-store"` and saved through an object
+ * URL that is revoked at once: nothing of it is shown, kept in a
+ * component's state, put in an address or logged. Answers the name it was
+ * saved under. Throws ApiError (409 `not_armed`, `token_inactive`,
+ * `gateway_origin_not_https`; 429; 500 `audit_unavailable`) or
+ * ForbiddenError, as every request does.
+ */
+export async function downloadCloudFile(tokenId: string, which: "module" | "credentials"): Promise<string> {
+  const res = await response(`/tokens/${encodeURIComponent(tokenId)}/cloud/${which}`, { cache: "no-store" });
+  const name = attachmentName(res.headers.get("content-disposition")) ?? (which === "module" ? "main.tf" : "credentials");
+  const url = URL.createObjectURL(await res.blob());
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name;
+  a.click();
+  URL.revokeObjectURL(url);
+  return name;
+}
+
 export const api = {
   getMe: () => request<MeResponse>("/auth/me"),
   listTokens: () => request<TokenRow[]>("/tokens"),
@@ -501,6 +537,17 @@ export const api = {
       body: JSON.stringify({ ids, action }),
     }),
   recloneToken: (id: string) => request(`/tokens/${id}/reclone`, { method: "POST" }),
+  /**
+   * Arm a cloud decoy with the key its module made (tokens:write). The body
+   * is sent once and kept nowhere; the answer is the decoy's status, never a
+   * secret. Throws ApiError: 400 `invalid_key` (its message names each field
+   * and its shape, never the value), 409 `key_in_use`, `token_inactive`.
+   */
+  armCloudToken: async (id: string, body: Record<string, string>): Promise<CloudDecoyStatus> =>
+    parsedAnswer(
+      cloudDecoyStatusSchema,
+      await request<unknown>(`/tokens/${encodeURIComponent(id)}/cloud/arm`, { method: "POST", body: JSON.stringify(body) }),
+    ),
   uploadTokenImage: (id: string, image: { data: string; contentType: string; filename?: string }) =>
     request(`/tokens/${id}/image`, { method: "POST", body: JSON.stringify(image) }),
   listIncidents: (params: Record<string, string | undefined> = {}) => {

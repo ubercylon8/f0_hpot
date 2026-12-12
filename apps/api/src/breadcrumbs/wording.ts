@@ -34,6 +34,11 @@ export interface Chooser {
   int(min: number, max: number): number;
 }
 
+/** Throws unless `seed` is a breadcrumb's seed (32 lower-case hex characters). */
+export function assertSeed(seed: string): void {
+  if (!SEED.test(seed)) throw new Error("a breadcrumb's seed is 32 lower-case hex characters");
+}
+
 /**
  * Seeded choices: a stream of HMAC-SHA256(seed, `${purpose}/${counter}`)
  * blocks read four bytes at a time, each draw rejection-sampled so that every
@@ -42,7 +47,7 @@ export interface Chooser {
  * they were.
  */
 export function chooser(seed: string, purpose: string): Chooser {
-  if (!SEED.test(seed)) throw new Error("a breadcrumb's seed is 32 lower-case hex characters");
+  assertSeed(seed);
   const key = Buffer.from(seed, "hex");
   let counter = 0;
   let block = Buffer.alloc(0);
@@ -333,4 +338,95 @@ export function generateUsername(seed: string, platform: HostPlatform): string {
         ];
   const shape = c.pick(shapes);
   return shape().slice(0, 32);
+}
+
+// ---------------------------------------------------------------- cloud names
+
+/*
+ * The names a cloud decoy is given in the operator's cloud (cloud/store.ts):
+ * the IAM user or Entra ID application (`identity`), the credentials file's
+ * profile, and the region or location its module watches. Drawn from the
+ * decoy's own seed, so the same token always renders the same module, and
+ * frozen like the lists above once a module has been applied: a change
+ * renames what an operator's next `terraform apply` would make.
+ *
+ * The lists and shapes are exported so that a test can try every name they
+ * can make (store.test.ts): each identity against tokens-core's
+ * CLOUD_IDENTITY_PATTERN (3 to 41 letters, digits and hyphens: the module
+ * derives longer names from it), each profile against the breadcrumb user
+ * name schema, each region against CLOUD_REGION_PATTERN, and every word
+ * against FORBIDDEN_WORDS.
+ */
+export const CLOUD_NAME_LISTS = {
+  /** What a machine identity is, as its name starts. */
+  prefixes: ["svc", "ci", "app", "sa", "ops", "build", "job", "etl", "data", "automation"],
+  /** What it serves. */
+  areas: [
+    "reports", "billing", "deploy", "backup", "analytics", "inventory", "payments", "orders", "search", "media",
+    "audit", "crm", "finance", "logs", "metrics", "assets", "catalog", "support", "mail", "payroll",
+    "invoices", "ledger", "storage", "archive",
+  ],
+  /** What it does there. */
+  tasks: [
+    "sync", "export", "import", "backup", "reader", "writer", "upload", "archive", "publisher", "worker",
+    "runner", "loader", "collector", "scheduler",
+  ],
+  /** The environment a profile is for. */
+  environments: ["prod", "production", "staging", "stage", "dev", "ops", "admin", "legacy", "shared"],
+  /** AWS regions an operator commonly works in. */
+  awsRegions: [
+    "us-east-1", "us-east-2", "us-west-1", "us-west-2", "ca-central-1", "eu-west-1", "eu-west-2", "eu-central-1",
+    "eu-north-1", "ap-southeast-1", "ap-southeast-2", "ap-northeast-1",
+  ],
+  /** Azure locations an operator commonly works in. */
+  azureLocations: [
+    "eastus", "eastus2", "westus2", "centralus", "canadacentral", "northeurope", "westeurope", "uksouth",
+    "germanywestcentral", "australiaeast", "southeastasia", "japaneast",
+  ],
+} as const satisfies Record<string, readonly string[]>;
+
+/** The words one draw takes, one from each of the first four lists. */
+export interface CloudWords {
+  prefix: string;
+  area: string;
+  task: string;
+  environment: string;
+}
+
+/** How an identity is made of the words: `svc-reports-sync`, `ci-deploy-backup`, `reports-sync`. Order is frozen. */
+export const CLOUD_IDENTITY_SHAPES: readonly ((w: CloudWords) => string)[] = [
+  (w) => `${w.prefix}-${w.area}-${w.task}`,
+  (w) => `${w.prefix}-${w.area}-${w.task}`,
+  (w) => `${w.area}-${w.task}`,
+  (w) => `${w.prefix}-${w.area}`,
+  (w) => `${w.area}-${w.task}-${w.environment}`,
+];
+
+/** How a profile is made of the words: `reports`, `billing-prod`, `ci-deploy`. Order is frozen. */
+export const CLOUD_PROFILE_SHAPES: readonly ((w: CloudWords) => string)[] = [
+  (w) => w.area,
+  (w) => `${w.area}-${w.environment}`,
+  (w) => `${w.prefix}-${w.area}`,
+  (w) => `${w.area}-${w.task}`,
+  (w) => w.environment,
+];
+
+/**
+ * A cloud decoy's names, from its seed (16 random bytes, hex): `identity`,
+ * as a machine identity is named; `profile`, a credentials-file section
+ * that is also a breadcrumb's user name (breadcrumbUsernameSchema);
+ * `region`, an AWS region or an Azure location.
+ */
+export function cloudNames(seed: string, provider: "aws" | "azure"): { identity: string; profile: string; region: string } {
+  const c = chooser(seed, "cloud-names");
+  const words: CloudWords = {
+    prefix: c.pick(CLOUD_NAME_LISTS.prefixes),
+    area: c.pick(CLOUD_NAME_LISTS.areas),
+    task: c.pick(CLOUD_NAME_LISTS.tasks),
+    environment: c.pick(CLOUD_NAME_LISTS.environments),
+  };
+  const identity = c.pick(CLOUD_IDENTITY_SHAPES)(words);
+  const profile = c.pick(CLOUD_PROFILE_SHAPES)(words);
+  const region = c.pick(provider === "aws" ? CLOUD_NAME_LISTS.awsRegions : CLOUD_NAME_LISTS.azureLocations);
+  return { identity, profile, region };
 }

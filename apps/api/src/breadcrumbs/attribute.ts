@@ -13,6 +13,7 @@ import {
   breadcrumbsByTargetUser,
   findBreadcrumbByNtlmResponse,
   findBreadcrumbByPassword,
+  findCloudBreadcrumb,
   foldUsername,
   MAX_PASSWORD_CANDIDATES,
   type BreadcrumbRecord,
@@ -63,6 +64,8 @@ export interface AttributionDeps {
   hmac: (key: BreadcrumbKey, password: string) => string;
   /** Whether a capture is a response computed with a password; default verifyNtlmResponse. */
   verify: (c: HashcatCapture, password: string) => boolean;
+  /** The breadcrumb carrying a cloud token's key; default findCloudBreadcrumb. */
+  findCloud: (db: DbOrTx, cloudTokenId: string) => BreadcrumbRecord | null;
 }
 
 /**
@@ -220,6 +223,49 @@ export function attribute(
     return linkOf(first, "username", input.tokenId, rows.length > 1, passwordCheck);
   } catch (err) {
     warn(`breadcrumb attribution failed at its ${step} step (${errorClass(err)}); the incident is recorded without a breadcrumb`);
+    return null;
+  }
+}
+
+/**
+ * The breadcrumb that carried a used cloud key: for a `key_used` incident on
+ * cloud token `cloudTokenId` (an `aws_keys` or `azure_config` token), the
+ * one cloud breadcrumb (`aws_profile`, `azure_profile`) that planted its
+ * key, in any state, as a link with `match: "key"`, `proof: "cloud_key"`;
+ * null when no breadcrumb carries it.
+ *
+ * POST /api/v1/incidents (routes/tokens.ts) calls it for a `key_used` only,
+ * which only the gateway's own principal presenting the token's ingest
+ * secret produces: never for a probe, a console key's event or an agent's.
+ * So it answers no question a caller without that secret can ask, and what
+ * it answers depends on the token alone, not on anything else the event
+ * says (the key id it names included: a temporary key of the decoy's
+ * identity is still the decoy's). One indexed read; no secret is read.
+ *
+ * Never throws: a failure is logged by its error's class, never with a
+ * value, and gives null (the incident is recorded without a breadcrumb).
+ */
+export function attributeCloudKey(
+  db: DbOrTx,
+  cloudTokenId: string,
+  deps: Partial<AttributionDeps> = {},
+  log: { warn(message: string): void } = console,
+): IncidentBreadcrumb | null {
+  try {
+    const row = (deps.findCloud ?? findCloudBreadcrumb)(db, cloudTokenId);
+    if (row === null) return null;
+    // A cloud breadcrumb names no sensor: the key is used where it leads, the cloud.
+    return incidentBreadcrumbLink({
+      id: row.id,
+      kind: breadcrumbKindSchema.parse(row.kind),
+      plantedOn: { agentId: row.agentId, hostname: row.hostname },
+      proof: "cloud_key",
+      ambiguous: false,
+      state: breadcrumbStateSchema.parse(row.state),
+      onTarget: true,
+    });
+  } catch (err) {
+    log.warn(`cloud key attribution failed (${errorClass(err)}); the incident is recorded without a breadcrumb`);
     return null;
   }
 }

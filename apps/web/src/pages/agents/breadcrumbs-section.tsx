@@ -13,26 +13,34 @@ import {
   FINAL_BREADCRUMB_STATES,
   MAX_AGENT_SENSORS,
   RETIRABLE_BREADCRUMB_STATES,
+  BREADCRUMB_CLOUD_PROVIDER,
+  CLOUD_PROFILE_NOT_DEFAULT,
   breadcrumbKindSchema,
   breadcrumbTargetHostSchema,
   breadcrumbUsernameSchema,
+  cloudProfileSchema,
   hostPlatformOf,
+  isCloudBreadcrumbKind,
   suggestBreadcrumbPath,
   type BreadcrumbKind,
+  type BreadcrumbPlant,
   type BreadcrumbState,
+  type SensorBreadcrumbKind,
   type BreadcrumbTokenStatus,
   type HostPathRefusal,
 } from "@f0/deception-shared";
-import { api, ApiError, ForbiddenError, type AgentRow, type Breadcrumb, type BreadcrumbPlant } from "../../api.js";
+import { api, ApiError, ForbiddenError, type AgentRow, type Breadcrumb, type TokenRow } from "../../api.js";
 import { useSession } from "@/lib/session";
 import { InertText, inertString } from "@/lib/inert-text";
 import { localDateTime, timeAgo } from "@/lib/time";
+import { CLOUD_TOKEN_STATUS_WORDS, CLOUD_USE_SEEN, PROVIDER_WORDS, cloudRefusalWords, cloudTokenOptions } from "@/lib/cloud";
 import {
   CREATE_ONLY_HINT,
   HOST_PATH_REFUSAL_WORDS,
   hostWriteRefusalWords,
   NO_HOST_WRITE_RECORD,
   PLATFORM_UNKNOWN,
+  breadcrumbRefusedByApi,
   hostPathIssue,
   writeRefusalIn,
 } from "@/lib/host-writes";
@@ -64,6 +72,16 @@ const KINDS: Readonly<Record<BreadcrumbKind, { label: string; note: string }>> =
   script: {
     label: "Script",
     note: "A shell or PowerShell script that connects to an ssh, rdp or smb honeypot with a user name and a password.",
+  },
+  aws_profile: {
+    label: "AWS credentials file",
+    note:
+      `An AWS credentials file carrying an armed AWS key decoy's access key under a profile. It names no honeypot. ${CLOUD_USE_SEEN.aws}`,
+  },
+  azure_profile: {
+    label: "Azure service principal file",
+    note:
+      `A service principal file (JSON, or .env lines, as its name says) carrying an armed Azure decoy's client secret. It names no honeypot. ${CLOUD_USE_SEEN.azure}`,
   },
 };
 
@@ -109,7 +127,11 @@ const ABANDONED_FROM = {
     "Its removal was given up before the agent confirmed it: the file may still be on the host, since its agent never confirmed the removal (remove it there by hand if it is), and its path and user name are free again.",
 } as const satisfies Record<(typeof ABANDONABLE_BREADCRUMB_STATES)[number], string>;
 
+/** A delivery the API itself refused (a paused or revoked cloud token, the path rules): nothing reached the agent. */
+const REFUSED_BY_API_NOTE = "Not sent to the agent; the API held it back:";
+
 function stateNote(crumb: Breadcrumb): string {
+  if (crumb.state === "refused" && crumb.stateError !== null && breadcrumbRefusedByApi(crumb.stateError)) return REFUSED_BY_API_NOTE;
   if (crumb.state !== "abandoned") return STATES[crumb.state].note;
   return crumb.stateError !== null ? ABANDONED_FROM.retire_refused : ABANDONED_FROM.retiring;
 }
@@ -146,6 +168,9 @@ const API_FIELDS: Readonly<Record<string, Field>> = {
   domain: "target",
   username: "username",
   targetHost: "targetHost",
+  // A cloud breadcrumb's: its cloud token sits where the target does, its profile where the user name does.
+  cloudTokenId: "target",
+  profile: "username",
 };
 
 const REENROLL_OPEN =
@@ -154,6 +179,20 @@ const REENROLL_OPEN =
 const USERNAME_RULE =
   "A user name is 3 to 32 of a-z, 0-9, '.', '_' and '-', starting with a letter or digit and not ending in a dot; leave it empty to have one drawn.";
 const TARGET_HOST_RULE = "Give a host name, an IPv4 address, or an IPv6 address in brackets; leave it empty for the target agent's host name.";
+const PROFILE_RULE =
+  "A profile name is 3 to 32 of a-z, 0-9, '.', '_' and '-', starting with a letter or digit and not ending in a dot; leave it empty to have one drawn.";
+/** The shared rule's reason (cloudProfileSchema), as a sentence. */
+const PROFILE_NOT_DEFAULT = `${CLOUD_PROFILE_NOT_DEFAULT.charAt(0).toUpperCase()}${CLOUD_PROFILE_NOT_DEFAULT.slice(1)}.`;
+
+/** Why a profile name is refused, by the shared rule (cloudProfileSchema): never default, else a user name's shape. */
+function profileIssue(profile: string): string | null {
+  const parsed = cloudProfileSchema.safeParse(profile);
+  if (!parsed.success) return parsed.error.issues[0]?.message === CLOUD_PROFILE_NOT_DEFAULT ? PROFILE_NOT_DEFAULT : PROFILE_RULE;
+  return BREADCRUMB_USERNAME_PATTERN.test(profile) ? null : PROFILE_RULE;
+}
+/** The help under the path of an AWS credentials file: its first suggestion is the file the tools read. */
+const AWS_PATH_HINT =
+  "The first name offered, credentials, is the file the AWS CLI and SDKs read: the plant is refused, and nothing overwritten, where that file already exists.";
 
 /** The field a `<field>: <message>` sentence of the API names, and the message after it. */
 function namedField(sentence: string): { field: Field; rest: string } {
@@ -169,10 +208,14 @@ function namedField(sentence: string): { field: Field; rest: string } {
  * API's message, as text.
  */
 const PLANT_REFUSALS: Readonly<Record<string, (e: ApiError, sent: BreadcrumbPlant) => Refusal>> = {
-  invalid_request: (e) => {
+  invalid_request: (e, sent) => {
     const first = namedField(e.detail.split("; ")[0] ?? "");
     const words: Partial<Record<Field, string>> = {
-      username: USERNAME_RULE,
+      username: !isCloudBreadcrumbKind(sent.kind)
+        ? USERNAME_RULE
+        : e.detail.includes(CLOUD_PROFILE_NOT_DEFAULT)
+          ? PROFILE_NOT_DEFAULT
+          : PROFILE_RULE,
       targetHost: TARGET_HOST_RULE,
       path: "The path is too long or empty.",
     };
@@ -213,7 +256,7 @@ const PLANT_REFUSALS: Readonly<Record<string, (e: ApiError, sent: BreadcrumbPlan
     const named = namedField(e.detail);
     // No target host was given: the one refused is the target agent's own
     // host name, as it reported it.
-    if (named.field === "targetHost" && sent.targetHost === undefined) {
+    if (named.field === "targetHost" && !("targetHost" in sent && sent.targetHost !== undefined)) {
       return {
         field: "targetHost",
         message: "The target agent's host name cannot be written into the file: enter a target host.",
@@ -226,6 +269,11 @@ const PLANT_REFUSALS: Readonly<Record<string, (e: ApiError, sent: BreadcrumbPlan
     message: `This agent already runs the ${MAX_AGENT_SENSORS} sensors and breadcrumbs it can: retire a breadcrumb or remove a sensor first.`,
   }),
   password_collision: () => ({ field: "form", message: "No unused password was drawn this time: plant again." }),
+  // A cloud breadcrumb's cloud token: the console's words (lib/cloud.ts), with the API's reason where it adds one.
+  cloud_token_invalid: (e) => ({ field: "target", message: cloudRefusalWords("cloud_token_invalid", e.detail) }),
+  cloud_not_armed: () => ({ field: "target", message: cloudRefusalWords("cloud_not_armed") }),
+  // Which holds the key (a breadcrumb, or a sensor's decoy file) is in the API's sentence.
+  cloud_token_in_use: (e) => ({ field: "target", message: cloudRefusalWords("cloud_token_in_use", e.detail) }),
 };
 
 function plantRefusal(err: unknown, sent: BreadcrumbPlant): Refusal {
@@ -243,6 +291,14 @@ function plantRefusal(err: unknown, sent: BreadcrumbPlant): Refusal {
 function revealFailure(err: unknown): string {
   if (err instanceof ForbiddenError) return "Your role does not allow revealing breadcrumb passwords.";
   if (err instanceof ApiError) {
+    // A cloud breadcrumb whose file was never written, ended: it no longer
+    // holds its cloud token. The API's own message says so (CLOUD_REVEAL_RELEASED,
+    // routes/breadcrumbs.ts); the dialog shows it as sent, as text.
+    if (err.status === 404 && err.detail.startsWith("this breadcrumb's file was never written")) {
+      return `Nothing to reveal: ${err.detail}`;
+    }
+    // One whose cloud token was deleted: its key went with it (the API's CLOUD_REVEAL_GONE).
+    if (err.status === 404 && err.detail.startsWith("the cloud token was deleted")) return "Nothing to reveal: this breadcrumb's cloud token was deleted, and its stored key with it.";
     if (err.status === 404) return "This breadcrumb no longer exists.";
     if (err.status === 500 && err.code === "secret_unreadable") {
       return "The server cannot read the stored password: check that the API runs with the master key (F0_MASTER_KEY) it was sealed with.";
@@ -441,10 +497,24 @@ function PlantForm({
   const [path, setPath] = useState(() => suggest("credentials_note", choice));
   const [username, setUsername] = useState("");
   const [targetHost, setTargetHost] = useState("");
+  // A cloud breadcrumb's: the cloud token whose key it carries, and its profile name.
+  const [cloudToken, setCloudToken] = useState("");
+  // null while loading; "unreadable" when the list could not be read.
+  const [tokens, setTokens] = useState<TokenRow[] | "unreadable" | null>(null);
   const [busy, setBusy] = useState(false);
   const [refusal, setRefusal] = useState<Refusal | null>(null);
   const focusNext = useRef<string | null>(null);
   const plantButton = useRef<HTMLButtonElement>(null);
+
+  // The cloud tokens a cloud kind offers (GET /tokens: each with its decoy's state).
+  const readTokens = () =>
+    api
+      .listTokens()
+      .then(setTokens)
+      .catch(() => setTokens("unreadable"));
+  useEffect(() => {
+    void readTokens();
+  }, []);
 
   // A refused plant moves focus to the field it names.
   useEffect(() => {
@@ -453,8 +523,13 @@ function PlantForm({
     if (next) document.getElementById(next)?.focus();
   }, [refusal]);
 
+  const cloudKind = isCloudBreadcrumbKind(kind) ? kind : null;
+  const sensorKind: SensorBreadcrumbKind | null = isCloudBreadcrumbKind(kind) ? null : kind;
+  const provider = cloudKind !== null ? BREADCRUMB_CLOUD_PROVIDER[cloudKind] : undefined;
   const options = targetOptions(agents, kind);
   const chosen = options.find((o) => o.value === target) ?? null;
+  const cloudOptions = cloudKind !== null && Array.isArray(tokens) ? cloudTokenOptions(tokens, cloudKind) : [];
+  const chosenCloud = cloudOptions.find((o) => o.id === cloudToken) ?? null;
 
   /** A suggested path follows the kind and the name choice; a typed one stays. */
   function resuggest(nextKind: BreadcrumbKind, nextChoice: number) {
@@ -463,9 +538,17 @@ function PlantForm({
   }
 
   function changeKind(next: BreadcrumbKind) {
-    resuggest(next, choice);
+    // A cloud kind starts at its first name: for an AWS credentials file,
+    // the file the tools read.
+    resuggest(next, isCloudBreadcrumbKind(next) ? 0 : choice);
     setKind(next);
     if (chosen !== null && !(BREADCRUMB_TARGET_KINDS[next] as readonly string[]).includes(chosen.kind)) setTarget("");
+    if (BREADCRUMB_CLOUD_PROVIDER[next] !== provider) setCloudToken("");
+    // A user name or target host left from another kind may have no field to fix it in this one.
+    if (isCloudBreadcrumbKind(next) !== (cloudKind !== null) || next === "azure_profile") {
+      setUsername("");
+      setTargetHost("");
+    }
     setRefusal(null);
   }
 
@@ -483,18 +566,31 @@ function PlantForm({
           : null;
   const pathIssue = path === "" ? "Enter a path." : hostPathIssue(agent.platform, path);
   const usernameIssue =
-    username !== "" && !(breadcrumbUsernameSchema.safeParse(username).success && BREADCRUMB_USERNAME_PATTERN.test(username))
-      ? USERNAME_RULE
-      : null;
+    username === "" || cloudKind === "azure_profile"
+      ? null
+      : cloudKind === "aws_profile"
+        ? profileIssue(username)
+        : !(breadcrumbUsernameSchema.safeParse(username).success && BREADCRUMB_USERNAME_PATTERN.test(username))
+          ? USERNAME_RULE
+          : null;
   const targetHostIssue =
-    targetHost === ""
+    cloudKind !== null || targetHost === ""
       ? null
       : !breadcrumbTargetHostSchema.safeParse(targetHost).success
         ? TARGET_HOST_RULE
         : targetHost.startsWith("[") && (chosen?.kind === "rdp" || chosen?.kind === "smb")
           ? `An ${chosen.kind} target cannot be named by an IPv6 address: give a host name or an IPv4 address.`
           : null;
-  const targetIssue = chosen === null ? "Choose the honeypot the credential leads to." : chosen.unusable !== null ? `That sensor is ${chosen.unusable}.` : null;
+  const targetIssue =
+    cloudKind !== null
+      ? chosenCloud === null
+        ? `Choose the armed ${provider !== undefined ? PROVIDER_WORDS[provider] : ""} decoy token whose key the file carries.`
+        : null
+      : chosen === null
+        ? "Choose the honeypot the credential leads to."
+        : chosen.unusable !== null
+          ? `That sensor is ${chosen.unusable}.`
+          : null;
   const issues = [targetIssue, pathIssue, usernameIssue, targetHostIssue].filter((x): x is string => x !== null);
 
   const describedBy = (field: Field, ...more: string[]): string | undefined => {
@@ -511,24 +607,41 @@ function PlantForm({
   const inactive = busy || blocked !== null || issues.length > 0;
 
   async function plant() {
-    if (chosen === null || inactive) return;
+    if (inactive) return;
+    let body: BreadcrumbPlant;
+    if (cloudKind !== null) {
+      if (chosenCloud === null) return;
+      body = {
+        kind: cloudKind,
+        path,
+        cloudTokenId: chosenCloud.id,
+        ...(cloudKind === "aws_profile" && username !== "" ? { profile: username } : {}),
+      };
+    } else {
+      if (chosen === null || sensorKind === null) return;
+      body = {
+        kind: sensorKind,
+        path,
+        target: { agentId: chosen.agentId, tokenId: chosen.tokenId },
+        ...(username !== "" ? { username } : {}),
+        ...(targetHost !== "" ? { targetHost } : {}),
+      };
+    }
     setBusy(true);
     setRefusal(null);
-    const body: BreadcrumbPlant = {
-      kind,
-      path,
-      target: { agentId: chosen.agentId, tokenId: chosen.tokenId },
-      ...(username !== "" ? { username } : {}),
-      ...(targetHost !== "" ? { targetHost } : {}),
-    };
     try {
       await api.plantBreadcrumb(agent.id, body);
       toast.success("Breadcrumb stored: the agent plants it on its next heartbeat");
-      const next = randomChoice();
+      const next = cloudKind !== null ? choice + 1 : randomChoice();
       setChoice(next);
       setPath(suggest(kind, next));
       setUsername("");
       setTargetHost("");
+      // A cloud token's key is planted in one place only: it is no longer offered.
+      if (cloudKind !== null) {
+        setCloudToken("");
+        void readTokens();
+      }
       onPlanted();
       // The button stays focusable (aria-disabled, never disabled) so focus
       // does not fall to the page while the plant is sent.
@@ -537,6 +650,8 @@ function PlantForm({
       const r = plantRefusal(err, body);
       focusNext.current = r.field === "form" ? id("form") : id(r.field);
       setRefusal(r);
+      // A refused cloud token may have changed meanwhile (armed, planted elsewhere): read the list again.
+      if (cloudKind !== null) void readTokens();
     } finally {
       setBusy(false);
     }
@@ -547,7 +662,7 @@ function PlantForm({
     issue ? (
       <p
         id={`${id(field)}-issue`}
-        className={field === "target" && target === "" ? "text-faint" : "text-danger wrap-anywhere"}
+        className={field === "target" && (cloudKind !== null ? cloudToken === "" : target === "") ? "text-faint" : "text-danger wrap-anywhere"}
       >
         {issue}
       </p>
@@ -589,33 +704,73 @@ function PlantForm({
         {refusalNote("kind")}
       </div>
 
-      <div className="space-y-1">
-        <label htmlFor={id("target")} className="font-medium text-muted">
-          Target honeypot
-        </label>
-        <select
-          id={id("target")}
-          value={target}
-          aria-describedby={describedBy("target")}
-          aria-invalid={invalid("target")}
-          onChange={(e) => {
-            setTarget(e.target.value);
-            setRefusal(null);
-          }}
-          className={`${selectClass} w-full`}
-        >
-          <option value="">{options.length === 0 ? "no sensor of any agent can take this kind" : "choose a sensor…"}</option>
-          {options.map((o) => (
-            <option key={o.value} value={o.value} disabled={o.unusable !== null}>
-              {/* Option text is plain text: the agent's host name cannot be markup here. Hidden
-                  characters show as code points, and the short agent id tells look-alike names apart. */}
-              {`${inertString(o.hostname)} (${o.agentId.slice(0, 12)}) · ${o.kind} :${o.port}${o.unusable !== null ? ` (${o.unusable})` : ""}`}
+      {cloudKind !== null && provider !== undefined ? (
+        <div className="space-y-1">
+          <label htmlFor={id("target")} className="font-medium text-muted">
+            Cloud token
+          </label>
+          <select
+            id={id("target")}
+            value={cloudToken}
+            aria-describedby={describedBy("target")}
+            aria-invalid={invalid("target")}
+            onChange={(e) => {
+              setCloudToken(e.target.value);
+              setRefusal(null);
+            }}
+            className={`${selectClass} w-full`}
+          >
+            <option value="">
+              {tokens === null
+                ? "loading tokens…"
+                : tokens === "unreadable"
+                  ? "the token list could not be read: reload the page to try again"
+                  : cloudOptions.length === 0
+                  ? `no armed ${PROVIDER_WORDS[provider]} decoy token is free: arm one, or make a new one, on the Tokens page`
+                  : `choose an armed ${PROVIDER_WORDS[provider]} decoy token…`}
             </option>
-          ))}
-        </select>
-        {fieldIssue("target", targetIssue)}
-        {refusalNote("target")}
-      </div>
+            {cloudOptions.map((o) => (
+              <option key={o.id} value={o.id}>
+                {/* Option text is plain text; a memo is the operator's, shown with hidden characters as code points. */}
+                {`${o.id} · key ${o.keyId ?? "not stated"}${o.memo !== null && o.memo !== "" ? ` · ${inertString(o.memo)}` : ""}`}
+              </option>
+            ))}
+          </select>
+          <p className="text-faint">
+            Only an active, armed token whose key no breadcrumb carries is offered: a key is planted in one place only.
+          </p>
+          {fieldIssue("target", targetIssue)}
+          {refusalNote("target")}
+        </div>
+      ) : (
+        <div className="space-y-1">
+          <label htmlFor={id("target")} className="font-medium text-muted">
+            Target honeypot
+          </label>
+          <select
+            id={id("target")}
+            value={target}
+            aria-describedby={describedBy("target")}
+            aria-invalid={invalid("target")}
+            onChange={(e) => {
+              setTarget(e.target.value);
+              setRefusal(null);
+            }}
+            className={`${selectClass} w-full`}
+          >
+            <option value="">{options.length === 0 ? "no sensor of any agent can take this kind" : "choose a sensor…"}</option>
+            {options.map((o) => (
+              <option key={o.value} value={o.value} disabled={o.unusable !== null}>
+                {/* Option text is plain text: the agent's host name cannot be markup here. Hidden
+                    characters show as code points, and the short agent id tells look-alike names apart. */}
+                {`${inertString(o.hostname)} (${o.agentId.slice(0, 12)}) · ${o.kind} :${o.port}${o.unusable !== null ? ` (${o.unusable})` : ""}`}
+              </option>
+            ))}
+          </select>
+          {fieldIssue("target", targetIssue)}
+          {refusalNote("target")}
+        </div>
+      )}
 
       <div className="space-y-1">
         <label htmlFor={id("path")} className="font-medium text-muted">
@@ -650,15 +805,61 @@ function PlantForm({
         </div>
         <p id={id("path-hint")} className="text-faint">
           Replace &lt;user&gt; with a user of this host; the file lands in that user&apos;s home. {CREATE_ONLY_HINT}
+          {kind === "aws_profile" && ` ${AWS_PATH_HINT}`}
         </p>
         {fieldIssue("path", pathIssue)}
         {refusalNote("path")}
       </div>
 
-      <div className="grid gap-2 sm:grid-cols-2">
+      {cloudKind === null ? (
+        <div className="grid gap-2 sm:grid-cols-2">
+          <div className="space-y-1">
+            <label htmlFor={id("username")} className="font-medium text-muted">
+              User name (optional)
+            </label>
+            <Input
+              id={id("username")}
+              value={username}
+              spellCheck={false}
+              autoComplete="off"
+              placeholder="drawn when empty"
+              aria-describedby={describedBy("username")}
+              aria-invalid={usernameIssue !== null || invalid("username") ? true : undefined}
+              onChange={(e) => {
+                setUsername(e.target.value);
+                setRefusal(null);
+              }}
+              className="h-8 font-mono text-xs"
+            />
+            {fieldIssue("username", usernameIssue)}
+            {refusalNote("username")}
+          </div>
+          <div className="space-y-1">
+            <label htmlFor={id("targetHost")} className="font-medium text-muted">
+              Target host (optional)
+            </label>
+            <Input
+              id={id("targetHost")}
+              value={targetHost}
+              spellCheck={false}
+              autoComplete="off"
+              placeholder="the target agent's host name"
+              aria-describedby={describedBy("targetHost")}
+              aria-invalid={targetHostIssue !== null || invalid("targetHost") ? true : undefined}
+              onChange={(e) => {
+                setTargetHost(e.target.value);
+                setRefusal(null);
+              }}
+              className="h-8 font-mono text-xs"
+            />
+            {fieldIssue("targetHost", targetHostIssue)}
+            {refusalNote("targetHost")}
+          </div>
+        </div>
+      ) : cloudKind === "aws_profile" ? (
         <div className="space-y-1">
           <label htmlFor={id("username")} className="font-medium text-muted">
-            User name (optional)
+            Profile name (optional)
           </label>
           <Input
             id={id("username")}
@@ -677,28 +878,9 @@ function PlantForm({
           {fieldIssue("username", usernameIssue)}
           {refusalNote("username")}
         </div>
-        <div className="space-y-1">
-          <label htmlFor={id("targetHost")} className="font-medium text-muted">
-            Target host (optional)
-          </label>
-          <Input
-            id={id("targetHost")}
-            value={targetHost}
-            spellCheck={false}
-            autoComplete="off"
-            placeholder="the target agent's host name"
-            aria-describedby={describedBy("targetHost")}
-            aria-invalid={targetHostIssue !== null || invalid("targetHost") ? true : undefined}
-            onChange={(e) => {
-              setTargetHost(e.target.value);
-              setRefusal(null);
-            }}
-            className="h-8 font-mono text-xs"
-          />
-          {fieldIssue("targetHost", targetHostIssue)}
-          {refusalNote("targetHost")}
-        </div>
-      </div>
+      ) : (
+        refusalNote("username")
+      )}
 
       <div className="flex flex-wrap items-center gap-2 pt-1">
         <Button
@@ -711,7 +893,11 @@ function PlantForm({
         >
           {busy ? "planting…" : "plant breadcrumb"}
         </Button>
-        <span className="text-faint">The API generates the password; Reveal shows it later.</span>
+        <span className="text-faint">
+          {cloudKind !== null
+            ? "The API writes the armed key into the file; Reveal shows its secret later."
+            : "The API generates the password; Reveal shows it later."}
+        </span>
       </div>
       {blocked !== null && (
         <p id={id("blocked")} className="text-warning wrap-anywhere">
@@ -897,11 +1083,22 @@ export function BreadcrumbTable({
           {reveal && (
             <>
               <DialogHeader>
-                <DialogTitle>Breadcrumb password</DialogTitle>
+                <DialogTitle>{reveal.crumb.cloud !== null ? "Breadcrumb key secret" : "Breadcrumb password"}</DialogTitle>
                 <DialogDescription className="wrap-anywhere text-xs">
-                  {KINDS[reveal.crumb.kind].label} for user <InertText value={reveal.crumb.username} className="font-mono" />{" "}
-                  at <InertText value={reveal.crumb.path} className="font-mono" />. Closing this dialog forgets the
-                  password; each reveal is recorded in the audit log, with who revealed it and when.
+                  {reveal.crumb.cloud !== null ? (
+                    <>
+                      {KINDS[reveal.crumb.kind].label} at <InertText value={reveal.crumb.path} className="font-mono" />: the
+                      secret of key <InertText value={reveal.crumb.cloud.keyId ?? "not stated"} className="font-mono" />, the one
+                      credential the file carries. Closing this dialog forgets it; each reveal is recorded in the audit log, with
+                      who revealed it and when.
+                    </>
+                  ) : (
+                    <>
+                      {KINDS[reveal.crumb.kind].label} for user <InertText value={reveal.crumb.username} className="font-mono" />{" "}
+                      at <InertText value={reveal.crumb.path} className="font-mono" />. Closing this dialog forgets the
+                      password; each reveal is recorded in the audit log, with who revealed it and when.
+                    </>
+                  )}
                 </DialogDescription>
               </DialogHeader>
               <div className="space-y-2 text-xs">
@@ -915,7 +1112,7 @@ export function BreadcrumbTable({
                   ) : reveal.password === null ? (
                     <p className="text-faint">revealing…</p>
                   ) : (
-                    <p className="sr-only">The password is shown.</p>
+                    <p className="sr-only">{reveal.crumb.cloud !== null ? "The key secret is shown." : "The password is shown."}</p>
                   )}
                 </div>
                 {reveal.password !== null && (
@@ -970,22 +1167,42 @@ function BreadcrumbRow({
   const retirable = (RETIRABLE_BREADCRUMB_STATES as readonly BreadcrumbState[]).includes(crumb.state);
   const abandonable = (ABANDONABLE_BREADCRUMB_STATES as readonly BreadcrumbState[]).includes(crumb.state);
   const final = (FINAL_BREADCRUMB_STATES as readonly BreadcrumbState[]).includes(crumb.state);
-  const target = (
+  const t = crumb.target;
+  const c = crumb.cloud;
+  const target = c !== null ? (
+    // A cloud breadcrumb leads to no honeypot: its cloud token, the key it carries and that token's status.
+    <div className="space-y-0.5" data-testid="breadcrumb-cloud" data-status={c.status}>
+      <div className="wrap-anywhere">
+        {PROVIDER_WORDS[c.provider]} decoy token <span className="font-mono">{c.tokenId}</span>
+      </div>
+      <div className="text-faint wrap-anywhere">
+        key{" "}
+        {c.keyId !== null ? <InertText value={c.keyId} className="font-mono text-muted" /> : c.armed ? "not stated" : "none: not armed"}
+      </div>
+      <div>
+        status{" "}
+        <Badge variant={c.status === "active" ? "accent" : c.status === "paused" ? "medium" : "high"}>{c.status}</Badge>
+        {c.status !== "active" && <span className="text-faint"> {CLOUD_TOKEN_STATUS_WORDS[c.status]}</span>}
+      </div>
+    </div>
+  ) : t === null ? (
+    <span className="text-faint">no honeypot</span>
+  ) : (
     <>
       <div className="wrap-anywhere">
-        {crumb.target.hostname !== null ? (
-          <ClampedText value={crumb.target.hostname} />
+        {t.hostname !== null ? (
+          <ClampedText value={t.hostname} />
         ) : (
           <span className="text-faint">an agent no longer enrolled</span>
         )}{" "}
-        · {crumb.target.kind} :{crumb.target.port}
+        · {t.kind} :{t.port}
       </div>
-      {crumb.target.host !== crumb.target.hostname && (
+      {t.host !== t.hostname && (
         <div className="text-faint wrap-anywhere">
-          as <ClampedText value={crumb.target.host} className="font-mono" />
+          as <ClampedText value={t.host} className="font-mono" />
         </div>
       )}
-      {!crumb.target.present && (
+      {!t.present && (
         <div>
           <Badge variant="medium">absent</Badge>{" "}
           <span className="text-faint">no sensor carries this target now: the credential leads nowhere</span>
@@ -1008,7 +1225,7 @@ function BreadcrumbRow({
           <ClampedText value={crumb.path} />
         </div>
         <div className="text-faint">
-          user <InertText value={crumb.username} className="font-mono text-muted" />
+          {crumb.cloud !== null ? "profile" : "user"} <InertText value={crumb.username} className="font-mono text-muted" />
         </div>
         {/* The target sits under the breadcrumb, not in a column of its own, so a row fits a
             narrow screen without scrolling sideways. */}

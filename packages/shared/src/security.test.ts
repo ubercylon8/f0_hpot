@@ -11,6 +11,7 @@ import {
   accessKeyCreateInputSchema,
   auditActionSchema,
   auditQuerySchema,
+  CLOUD_AUDIT_ACTIONS,
   heartbeatSensorsSchema,
   agentInfoSchema,
   systemAlertCodeSchema,
@@ -36,7 +37,14 @@ describe("vocabulary", () => {
   it("names the captured credential fields", () =>
     expect([...CAPTURED_CREDENTIAL_FIELDS]).toEqual(["password", "hashcat"]));
 
-  it("has 55 audit actions", () => expect(auditActionSchema.options).toHaveLength(55));
+  it("has 58 audit actions", () => expect(auditActionSchema.options).toHaveLength(58));
+
+  it("the three cloud audit actions are listed", () => {
+    for (const action of ["token.cloud_module", "token.cloud_arm", "token.cloud_credentials"]) {
+      expect(auditActionSchema.options, action).toContain(action);
+    }
+    for (const action of CLOUD_AUDIT_ACTIONS) expect(auditActionSchema.safeParse(action).success, action).toBe(true);
+  });
 
   it("requires a role when creating a key", () => {
     const p = (v: unknown) => accessKeyCreateInputSchema.safeParse(v).success;

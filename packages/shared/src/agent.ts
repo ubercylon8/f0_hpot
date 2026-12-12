@@ -34,9 +34,10 @@ export type SensorRunState = z.infer<typeof sensorRunStateSchema>;
  * gone or no longer active, has no file to plant, its file is over
  * DECOY_FILE_LIMITS.maxArtifactBytes or past the agent's
  * maxAgentArtifactBytes (files are counted in the order the sensors were
- * saved), the stored entry is not a valid file, or (a token's file) the
+ * saved), the stored entry is not a valid file, (a token's file) the
  * agent is of a release before decoy files: its heartbeat lists no
- * `decoy_have`.
+ * `decoy_have`, or (a cloud token's file) the cloud decoy is not armed: it
+ * has no key to put in the file yet.
  */
 export const undeliveredReasonSchema = z.enum([
   "token_missing",
@@ -46,6 +47,7 @@ export const undeliveredReasonSchema = z.enum([
   "over_budget",
   "invalid",
   "agent_too_old",
+  "not_armed",
 ]);
 export type UndeliveredReason = z.infer<typeof undeliveredReasonSchema>;
 

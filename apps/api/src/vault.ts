@@ -4,7 +4,13 @@
  */
 import { and, asc, eq, gt, inArray, isNotNull, ne, notInArray, sql, type SQL } from "drizzle-orm";
 import { z } from "zod";
-import { CAPTURED_CREDENTIAL_FIELDS, capturedEntrySchema, type CapturedEntry } from "@f0/deception-shared";
+import {
+  CAPTURED_CREDENTIAL_FIELDS,
+  CLOUD_SECRET_HEADER,
+  capturedEntrySchema,
+  DISCARDED_DETAIL_FIELDS,
+  type CapturedEntry,
+} from "@f0/deception-shared";
 import type { DbOrTx } from "./alerts/outbox.js";
 import type { Db } from "./db/index.js";
 import { alertChannels, alertDeliveries, alerts, incidents, incidentSecrets, pipelineState } from "./db/schema.js";
@@ -56,6 +62,14 @@ const capturedListSchema = z.array(capturedEntrySchema);
  * a `detail` that is not a plain object stays where it is. An event with no
  * listed field and no `captured` comes back equal to its input, so the
  * function is safe to apply twice.
+ *
+ * It also discards, from every event whatever its token or sender, the
+ * presented cloud secret: every DISCARDED_DETAIL_FIELDS key of a plain
+ * object `detail` (`cloud_secret`), and every `http.headers` entry named
+ * CLOUD_SECRET_HEADER in any case. They are neither listed in `captured`
+ * nor returned as secrets: a right secret kept in the vault would be a
+ * second copy of the token's own, and a value dropped cannot be revealed.
+ * Readers (redactStored) therefore hide them in events stored before.
  */
 export function splitCaptured(event: Record<string, unknown>): { event: Record<string, unknown>; secrets: Secret[] } {
   const out: Record<string, unknown> = { ...event };
@@ -65,10 +79,24 @@ export function splitCaptured(event: Record<string, unknown>): { event: Record<s
     if (sent.success) for (const entry of sent.data) entries.set(entry.name, entry);
     delete out["captured"];
   }
+  const http = out["http"];
+  if (isPlainObject(http) && isPlainObject(http["headers"])) {
+    const headers = http["headers"];
+    const named = Object.keys(headers).filter((name) => name.toLowerCase() === CLOUD_SECRET_HEADER);
+    if (named.length > 0) {
+      const kept: Record<string, unknown> = { ...headers };
+      for (const name of named) delete kept[name];
+      out["http"] = { ...http, headers: kept };
+    }
+  }
   const secrets: Secret[] = [];
   const detail = out["detail"];
-  if (isPlainObject(detail) && CAPTURED_CREDENTIAL_FIELDS.some((name) => Object.hasOwn(detail, name))) {
+  if (
+    isPlainObject(detail) &&
+    [...CAPTURED_CREDENTIAL_FIELDS, ...DISCARDED_DETAIL_FIELDS].some((name) => Object.hasOwn(detail, name))
+  ) {
     const rest: Record<string, unknown> = { ...detail };
+    for (const name of DISCARDED_DETAIL_FIELDS) delete rest[name];
     for (const name of CAPTURED_CREDENTIAL_FIELDS) {
       if (!Object.hasOwn(rest, name)) continue;
       const value = rest[name];
@@ -278,8 +306,16 @@ function backfillState(db: DbOrTx): BackfillState {
  * searched as empty text.
  */
 export function searchableEvent(): SQL {
-  const paths = CAPTURED_CREDENTIAL_FIELDS.map((name) => sql`${`$.detail.${name}`}`);
-  return sql`(CASE WHEN json_valid(${incidents.event}) THEN json_remove(${incidents.event}, ${sql.join(paths, sql`, `)}) ELSE '' END)`;
+  // The discarded cloud secret too (splitCaptured), in an event stored before
+  // ingest dropped it: `detail.cloud_secret`, and every header named
+  // CLOUD_SECRET_HEADER in any letter case, as splitCaptured drops them. A
+  // JSON path names one key exactly, so the headers object is rebuilt
+  // without them (json() keeps the rebuilt object JSON, not text); headers
+  // that are not an object are left as they are.
+  const paths = [...CAPTURED_CREDENTIAL_FIELDS, ...DISCARDED_DETAIL_FIELDS].map((name) => sql`${`$.detail.${name}`}`);
+  const removed = sql`json_remove(${incidents.event}, ${sql.join(paths, sql`, `)})`;
+  const headers = sql`json((SELECT json_group_object(h.key, CASE WHEN h.type IN ('object', 'array') THEN json(h.value) ELSE h.value END) FROM json_each(${incidents.event}, '$.http.headers') AS h WHERE lower(h.key) <> ${CLOUD_SECRET_HEADER}))`;
+  return sql`(CASE WHEN json_valid(${incidents.event}) THEN (CASE WHEN json_type(${incidents.event}, '$.http.headers') = 'object' THEN json_set(${removed}, '$.http.headers', ${headers}) ELSE ${removed} END) ELSE '' END)`;
 }
 
 /** What an old receiver reply is replaced with. */

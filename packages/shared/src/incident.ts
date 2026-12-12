@@ -1,7 +1,8 @@
 import { z } from "zod";
-import { TOKEN_ID_MAX_LENGTH, tokenStatusSchema, tokenTypeSchema } from "./token.js";
-import { breadcrumbKindSchema } from "./breadcrumb.js";
+import { TOKEN_ID_MAX_LENGTH, tokenCloudSchema, tokenStatusSchema, tokenTypeSchema } from "./token.js";
+import { BREADCRUMB_CLOUD_PROVIDER, breadcrumbKindSchema, isCloudBreadcrumbKind } from "./breadcrumb.js";
 import { breadcrumbStateSchema } from "./breadcrumb-api.js";
+import { SOURCE_IP_MAX_LENGTH, type CloudProvider } from "./cloud.js";
 import { capturedEntrySchema } from "./security.js";
 
 export const triggerEventSchema = z.object({
@@ -34,8 +35,22 @@ export const triggerEventSchema = z.object({
       subject: z.string().optional(),
     })
     .optional(),
+  /** What the API recorded beside the event (a cloud event's `cloud`, `event` and `secret`). */
+  detail: z.record(z.string(), z.unknown()).optional(),
 });
 export type TriggerEvent = z.infer<typeof triggerEventSchema>;
+
+/**
+ * A gateway's or a console key's event as the API stores and returns it:
+ * the reported event, whose `sourceIp` may be absent. A cloud decoy's
+ * `key_used` whose event stated no usable caller address is stored without
+ * one (apps/api/src/cloud/ingest.ts; the gateway's own address is then in
+ * `detail.cloud.forwarder`): a reader says "source not stated", never a
+ * guess. A read shape only: ingest still asks a reported event for its
+ * source address (`triggerEventSchema`).
+ */
+export const storedTriggerEventSchema = triggerEventSchema.extend({ sourceIp: z.string().optional() });
+export type StoredTriggerEvent = z.infer<typeof storedTriggerEventSchema>;
 
 /**
  * An event an agent reported, as the API stores and returns it: what the
@@ -58,11 +73,8 @@ export const agentEventSchema = z
   .passthrough();
 export type AgentEvent = z.infer<typeof agentEventSchema>;
 
-/**
- * The longest source address an incident may carry. The longest IPv6 text
- * form is 45 characters; the rest leaves room for a zone (`%eth0`).
- */
-export const SOURCE_IP_MAX_LENGTH = 64;
+// SOURCE_IP_MAX_LENGTH, the longest source address an incident may carry,
+// is defined in cloud.ts (a module with no imports, which every other can use).
 
 /** Caps on the attacker-controlled fields of an event, in characters (headers: entries). */
 export const EVENT_CAPS = {
@@ -131,8 +143,11 @@ export const incidentIdSchema = z.string().regex(INCIDENT_ID_PATTERN, "not a val
 
 /**
  * Incident severities, lowest first. `critical` is set only by the API
- * itself (a planted credential used against a honeypot): an agent that
- * reports it is recorded as `high`, and no token type's rule returns it.
+ * itself, in two ways: a breadcrumb's planted credential proved used against
+ * a honeypot (an agent's report), and a cloud decoy's key used (`key_used`:
+ * a gateway event whose presented secret matched the token's). An agent that
+ * reports `critical` is recorded as `high`, and no token type's rule returns
+ * it from an event alone.
  */
 export const incidentSeveritySchema = z.enum(["low", "medium", "high", "critical"]);
 export type IncidentSeverity = z.infer<typeof incidentSeveritySchema>;
@@ -158,11 +173,14 @@ export const SEVERITY_RANK: Record<IncidentSeverity, number> = { low: 0, medium:
  * - `match`: what matched. `password`: the captured password is the
  *   breadcrumb's, and the incident is `critical`. `username`: only the user
  *   name the client sent, on the breadcrumb's own target; the severity is
- *   the agent's.
+ *   the agent's. `key`: the cloud key a cloud breadcrumb (`aws_profile`,
+ *   `azure_profile`) carries was used, and the incident is `critical`; only
+ *   a cloud breadcrumb has this match, and it has no other.
  * - `proof`: how. `password`: a clear-text password (SSH) equal to the
  *   breadcrumb's; `ntlm`: an NTLM response (SMB, RDP) that the breadcrumb's
- *   password computes; `username`: none, the name alone.
- * - `confidence`: `confirmed` for a password proof, `likely` for a name.
+ *   password computes; `username`: none, the name alone; `cloud_key`: the
+ *   cloud's own event, posted with the decoy token's secret.
+ * - `confidence`: `confirmed` for a password or key proof, `likely` for a name.
  * - `ambiguous`: a user-name link where more than one breadcrumb held the
  *   name on this target (an older one retired or abandoned, and a newer
  *   one): the one named is the live one, else the newest. Always false for
@@ -171,7 +189,8 @@ export const SEVERITY_RANK: Record<IncidentSeverity, number> = { low: 0, medium:
  *   retired, orphaned or abandoned breadcrumb is still named: its
  *   credential was copied before.
  * - `onTarget`: whether the honeypot the credential was used on is the one
- *   the breadcrumb names.
+ *   the breadcrumb names. Always true for a key link: the key is used where
+ *   it leads, the cloud.
  * - `passwordCheck` (a user-name link only): what the password check did
  *   against this breadcrumb. `no_match`: a captured password or NTLM
  *   response was compared with its password and did not match.
@@ -188,8 +207,8 @@ export const incidentBreadcrumbSchema = z
     kind: breadcrumbKindSchema,
     /** The agent the breadcrumb was planted by, and its host name then. */
     plantedOn: z.object({ agentId: z.string(), hostname: z.string() }),
-    match: z.enum(["password", "username"]),
-    proof: z.enum(["password", "ntlm", "username"]),
+    match: z.enum(["password", "username", "key"]),
+    proof: z.enum(["password", "ntlm", "username", "cloud_key"]),
     confidence: z.enum(["confirmed", "likely"]),
     ambiguous: z.boolean(),
     state: breadcrumbStateSchema,
@@ -198,39 +217,50 @@ export const incidentBreadcrumbSchema = z
   })
   .refine(
     (b) =>
-      b.match === "password"
-        ? b.proof !== "username" && b.confidence === "confirmed" && !b.ambiguous && b.passwordCheck === undefined
-        : b.proof === "username" && b.confidence === "likely" && b.onTarget,
+      // A key link and a cloud breadcrumb go together, and match key goes with proof cloud_key only.
+      (b.match === "key") === isCloudBreadcrumbKind(b.kind) &&
+      (b.match === "key") === (b.proof === "cloud_key") &&
+      (b.match === "key"
+        ? b.confidence === "confirmed" && !b.ambiguous && b.onTarget && b.passwordCheck === undefined
+        : b.match === "password"
+          ? b.proof !== "username" && b.confidence === "confirmed" && !b.ambiguous && b.passwordCheck === undefined
+          : b.proof === "username" && b.confidence === "likely" && b.onTarget),
     "match, proof and confidence disagree",
   );
 export type IncidentBreadcrumb = z.infer<typeof incidentBreadcrumbSchema>;
 
 /**
  * A link from what was found: `match` and `confidence` derived from
- * `proof` (a password or an NTLM response: `password`, `confirmed`; the
- * name alone: `username`, `likely`); a password proof never ambiguous and
- * without `passwordCheck` (it matched). Throws (ZodError) when the result
- * is no link: a name alone off its target.
+ * `proof` (a password or an NTLM response: `password`, `confirmed`; a
+ * cloud key: `key`, `confirmed`; the name alone: `username`, `likely`); a
+ * password or key proof never ambiguous and without `passwordCheck` (it
+ * matched). Throws (ZodError) when the result is no link: a name alone off
+ * its target, a key link off its target or on a sensor breadcrumb, or a
+ * cloud breadcrumb linked by anything but its key.
  */
 export function incidentBreadcrumbLink(fields: Omit<IncidentBreadcrumb, "match" | "confidence">): IncidentBreadcrumb {
   const byName = fields.proof === "username";
+  const byKey = fields.proof === "cloud_key";
   const { passwordCheck, ...rest } = fields;
   return incidentBreadcrumbSchema.parse({
     ...rest,
-    match: byName ? "username" : "password",
+    match: byName ? "username" : byKey ? "key" : "password",
     confidence: byName ? "likely" : "confirmed",
     ambiguous: byName && fields.ambiguous,
     ...(byName && passwordCheck !== undefined ? { passwordCheck } : {}),
   });
 }
 
+const PROVIDER_WORDS: Record<CloudProvider, string> = { aws: "AWS", azure: "Azure" };
+
 /** A link said in words: `subject`, `outcome`, then each of `notes`, joined by "; " for one line. */
 export interface IncidentBreadcrumbSentence {
   /**
    * Which breadcrumb, where it was planted, and what was used: "Credential
    * from breadcrumb <kind> <id> planted on <host> (<agent id>)" for a
-   * proof; "The user name of breadcrumb <kind> <id> (planted on <host>,
-   * <agent id>) was tried" for a name.
+   * proof; "Key from breadcrumb <kind> <id> planted on <host> (<agent id>)"
+   * for a cloud key; "The user name of breadcrumb <kind> <id> (planted on
+   * <host>, <agent id>) was tried" for a name.
    */
   subject: string;
   /** What the password check found, no more than it knows. */
@@ -252,7 +282,12 @@ export function incidentBreadcrumbSentence(link: IncidentBreadcrumb): IncidentBr
   const notes: string[] = [];
   let subject: string;
   let outcome: string;
-  if (link.match === "password") {
+  if (link.match === "key") {
+    // The schema holds a key link to a cloud kind; the provider is the kind's.
+    const provider = BREADCRUMB_CLOUD_PROVIDER[link.kind];
+    subject = `Key from breadcrumb ${link.kind} ${link.id} planted on ${link.plantedOn.hostname} (${link.plantedOn.agentId})`;
+    outcome = provider === undefined ? "the cloud key was used" : `the cloud key was used (${PROVIDER_WORDS[provider]})`;
+  } else if (link.match === "password") {
     subject = `Credential from breadcrumb ${link.kind} ${link.id} planted on ${link.plantedOn.hostname} (${link.plantedOn.agentId})`;
     outcome = link.proof === "ntlm" ? "the password matched (NTLM response)" : "the password matched";
   } else {
@@ -278,8 +313,8 @@ export const incidentSchema = z.object({
   tokenType: tokenTypeSchema,
   severity: incidentSeveritySchema,
   acknowledged: z.boolean(),
-  /** The gateway's (or a console key's) event, or an agent's as stored. */
-  event: z.union([triggerEventSchema, agentEventSchema]),
+  /** The gateway's (or a console key's) event, or an agent's, as stored: a key_used may state no source address. */
+  event: z.union([storedTriggerEventSchema, agentEventSchema]),
   seenAt: z.string().datetime(),
   /** The agent that reported it; null for the gateway's and a console key's events. */
   agentId: z.string().nullable().optional(),
@@ -314,6 +349,8 @@ export const tokenResponseSchema = z.object({
   ),
   createdAt: z.string().datetime(),
   hitCount: z.number().int().nonnegative(),
+  /** A cloud token's decoy (aws_keys, azure_config); null for another type; absent from an older API. */
+  cloud: tokenCloudSchema,
 });
 export type TokenResponse = z.infer<typeof tokenResponseSchema>;
 

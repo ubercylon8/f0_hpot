@@ -21,6 +21,7 @@ import {
   fieldsFor,
   loadedFiles,
   placeRefusal,
+  placedSaveRefusal,
   rowIssue,
   selectClass,
   undeliveredFiles,
@@ -160,7 +161,8 @@ export function SensorEditor({
         const message = `${NO_HOST_WRITE_RECORD} A planted_credential sensor is not added or changed until it does.`;
         focusNext.current = row !== null ? fieldId(row, "path") : refusalId;
         setRefusal({ row, field: row !== null ? "path" : null, message });
-      } else if (err instanceof ApiError && (err.status === 400 || (err.status === 409 && err.code === "breadcrumb_path"))) {
+      } else if (placedSaveRefusal(err)) {
+        // 400, 409 breadcrumb_path, 409 cloud_token_in_use: each names its sensor (and file).
         // The API's sentence, without the "<status>: " the client puts before it.
         const placed = placeRefusal(err.detail, rows);
         const disclosed = ["token_id", "persona", "domain", "hostname"];

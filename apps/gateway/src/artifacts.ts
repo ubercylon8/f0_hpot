@@ -74,7 +74,7 @@ interface CachedPage {
  * Serves token artifacts for matched requests. Mirrors the trigger rules in
  * tokens-core: `/tok/pixel.gif`, `/tok/image` (custom image), `/tok/r`
  * (redirect), `/tok/qr`, `/tok/cmd/:name`, `/tok/sqli`, `/tok/site`
- * (cloned page).
+ * (cloned page), `/tok/aws` and `/tok/azure[/<secret>]` (cloud events).
  */
 export function artifactResponder(opts: ArtifactResponderOptions) {
   const configCache = new BoundedCache<CachedConfig>();
@@ -231,14 +231,11 @@ export function artifactResponder(opts: ArtifactResponderOptions) {
       );
     }
 
-    if (action === "azure") {
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end('{"accepted":true}');
-      return true;
-    }
-
-    if (action === "aws") {
-      // CloudTrail/EventBridge forwarder target: accept anything.
+    if (action === "aws" || action === "azure") {
+      // The cloud paths (an EventBridge API destination, an Azure Monitor
+      // action group webhook): accept anything. The body was read, or
+      // refused with 413, 408 or 503, by the HTTP listener before this
+      // (cloud-body.ts); the secret is never echoed.
       res.writeHead(200, { "content-type": "application/json" });
       res.end('{"accepted":true}');
       return true;

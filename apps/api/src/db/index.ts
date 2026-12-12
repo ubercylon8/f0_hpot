@@ -461,6 +461,23 @@ export function migrate(db: Db): void {
   addColumnIfMissing(client, "breadcrumbs", "content", "content TEXT");
   addColumnIfMissing(client, "breadcrumbs", "template_version", "template_version INTEGER");
   addColumnIfMissing(client, "breadcrumbs", "removal_id", "removal_id TEXT");
+  // What is known of a planted file's write, and when a cloud row whose
+  // file was never written let its token go (breadcrumbs/store.ts, the
+  // table). A row from before has neither: null is taken as written, and
+  // such a row holds its token for ever, as it did.
+  addColumnIfMissing(client, "breadcrumbs", "write_state", "write_state TEXT");
+  addColumnIfMissing(client, "breadcrumbs", "released_at", "released_at TEXT");
+  // One cloud token is held by one breadcrumb (aws_profile, azure_profile):
+  // in every state, so a retired one's key is never planted again, except
+  // a row released (its file was never written) (breadcrumbs/store.ts,
+  // cloudTokenBacked). It replaces the index over every cloud row. The
+  // reference token's index serves an agent's event on it
+  // (noteBreadcrumbTriggered).
+  client.exec(`
+    DROP INDEX IF EXISTS breadcrumbs_cloud_token_idx;
+    CREATE UNIQUE INDEX IF NOT EXISTS breadcrumbs_cloud_token_reserved_idx ON breadcrumbs (target_token_id) WHERE kind IN ('aws_profile','azure_profile') AND released_at IS NULL;
+    CREATE INDEX IF NOT EXISTS breadcrumbs_token_idx ON breadcrumbs (token_id);
+  `);
   // The breadcrumb an agent-reported credential came from, copied at ingest
   // (JSON; null: none), and its id, indexed for the throttle's question
   // "was this breadcrumb's password already alerted on this token in the
@@ -471,6 +488,10 @@ export function migrate(db: Db): void {
   // The last suppressed hit's time, for the digest (alerts/throttle.ts);
   // a row from before it falls back to last_hit_at.
   addColumnIfMissing(client, "alert_throttle", "last_suppressed_at", "last_suppressed_at TEXT");
+  // The most severe suppressed hit of each source a token-level row counts
+  // (alerts/throttle.ts): the digest's top sources are ranked by it first.
+  // Null on a row from before: its sources rank by count, as they did.
+  addColumnIfMissing(client, "alert_throttle", "source_severity", "source_severity TEXT");
   // The index has every term of that question but the match, so it reaches
   // only the alerted rows of the hour, not every hit a spray linked. It
   // replaces the first one, on breadcrumb_id alone, which nothing else read.
@@ -478,6 +499,55 @@ export function migrate(db: Db): void {
     DROP INDEX IF EXISTS incidents_breadcrumb_idx;
     CREATE INDEX IF NOT EXISTS incidents_breadcrumb_alerted_idx
       ON incidents (breadcrumb_id, token_id, throttled, received_at) WHERE breadcrumb_id IS NOT NULL;
+  `);
+  // The throttle's question "which key_used alerted on this token in the
+  // last hour, and from where?" (alerts/pipeline.ts, keyUsedAlertedQuery):
+  // only the critical incidents that alerted, few whatever the probes, so
+  // the outcome is checked on the rows the index reaches. Plain columns
+  // only: an expression over the event's JSON would make a row SQLite
+  // cannot parse fail its insert. It replaces a first one that had the
+  // source as a column (the rule now counts every source on the token).
+  client.exec(`
+    DROP INDEX IF EXISTS incidents_critical_alerted_idx;
+    CREATE INDEX IF NOT EXISTS incidents_key_used_window_idx
+      ON incidents (token_id, received_at) WHERE severity = 'critical' AND throttled = 0;
+  `);
+  // Cloud decoys (defined, read and written only in cloud/store.ts): per
+  // aws_keys or azure_config token, the secret its cloud presents with each
+  // event and the key pasted back after its module is applied, both sealed
+  // when a master key is set (SEALED_COLUMNS) and in clear otherwise. No
+  // foreign key: the token's hard delete removes the row in its transaction.
+  client.exec(`
+    CREATE TABLE IF NOT EXISTS cloud_decoys (
+      token_id TEXT PRIMARY KEY,
+      provider TEXT NOT NULL,
+      seed TEXT NOT NULL,
+      ingest_secret TEXT NOT NULL,
+      key_id TEXT,
+      key_secret TEXT,
+      tenant_id TEXT,
+      armed_at TEXT,
+      created_at TEXT NOT NULL
+    );
+  `);
+  // A random value drawn at each arming (no secret, nothing derived from
+  // one): the credentials file's version changes with every arming, even two
+  // in one millisecond with one key id (cloud/store.ts, cloudFileVersion).
+  addColumnIfMissing(client, "cloud_decoys", "arm_nonce", "arm_nonce TEXT");
+  // The arm nonce of the key a sensor's decoy file last carried to an agent
+  // (no secret): that key is held from every breadcrumb (cloud/store.ts,
+  // cloudKeyServed). Null in a row from before it: never served.
+  addColumnIfMissing(client, "cloud_decoys", "served_nonce", "served_nonce TEXT");
+  // The provider's identity of each verified cloud event recorded (defined,
+  // read and written only in cloud/store.ts): a digest, no secret. It goes
+  // with its incident; the unique index is the duplicate lookup at ingest.
+  client.exec(`
+    CREATE TABLE IF NOT EXISTS cloud_event_keys (
+      incident_id TEXT PRIMARY KEY REFERENCES incidents(id) ON DELETE CASCADE,
+      token_id TEXT NOT NULL,
+      event_key TEXT NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS cloud_event_keys_token_key_idx ON cloud_event_keys (token_id, event_key);
   `);
 }
 

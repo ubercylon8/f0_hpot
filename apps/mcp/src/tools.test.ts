@@ -113,6 +113,7 @@ describe("list_breadcrumbs", () => {
     tokenStatus: "active",
     username: "svc_backup",
     target: { agentId: "agt_fedcba9876543210", hostname: "srv02", tokenId: "ghjkmnpqrstu", kind: "ssh", host: "srv02", port: 2222, present: true },
+    cloud: null,
     state: "planted",
     stateError: null,
     stateAt: at,
@@ -191,6 +192,25 @@ describe("list_breadcrumbs", () => {
     expect(out.text).not.toContain('"x"');
   });
 
+  it("list_breadcrumbs parses a cloud row", async () => {
+    // A cloud breadcrumb (aws_profile): no honeypot, its cloud token's status and key id; never its key's secret.
+    const cloudRow = {
+      ...row,
+      id: "brc_cloud1",
+      kind: "aws_profile",
+      path: "/home/alice/.aws/credentials",
+      username: "reports",
+      target: null,
+      cloud: { tokenId: "ghjkmnpqrstu", provider: "aws", status: "missing", armed: false, keyId: null },
+    };
+    answer = JSON.stringify([{ ...cloudRow, cloud: { ...cloudRow.cloud, keySecret: "e2e-key-secret", ingestSecret: "e2e-ingest" } }]);
+    answerHeaders = { "x-total-count": "1" };
+    const out = await call("list_breadcrumbs", {});
+    expect(out.isError).toBe(false);
+    expect(JSON.parse(out.text)).toEqual({ breadcrumbs: [cloudRow], total: 1, cut: false });
+    for (const word of ["e2e-key-secret", "e2e-ingest", "keySecret", "ingestSecret"]) expect(out.text).not.toContain(word);
+  });
+
   it("there is no tool to plant, retire or reveal a breadcrumb", async () => {
     const server = createServer({ apiBase, apiToken: "test-key" });
     const client = new Client({ name: "test", version: "0" });
@@ -216,5 +236,75 @@ describe("pathSegment", () => {
     expect(pathSegment("a/b?c#d")).toBe("a%2Fb%3Fc%23d");
     expect(pathSegment("...")).toBe("...");
     expect(pathSegment("inc_abc123")).toBe("inc_abc123");
+  });
+});
+
+describe("cloud decoys", () => {
+  const status = { provider: "aws", state: "armed", keyId: "AKIAIOSFODNN7EXAMPLE", armedAt: "2026-12-12T10:00:00.000Z", breadcrumbId: null };
+  const tokenRow = { id: "abcdefabcdef", type: "aws_keys", memo: null, status: "active", config: {}, createdAt: "2026-12-12T10:00:00.000Z", hitCount: 0 };
+
+  it("list_tokens gives a cloud token's status only, and null for another type", async () => {
+    answer = JSON.stringify([
+      { ...tokenRow, cloud: { ...status, keySecret: "e2e-key-secret", ingestSecret: "e2e-ingest" } },
+      { ...tokenRow, id: "ghjkmnpqrstu", type: "web_bug", cloud: null },
+      { ...tokenRow, id: "mnpqrstuvwxy", type: "azure_config", cloud: "not a status" },
+    ]);
+    const out = await call("list_tokens", {});
+    expect(out.isError).toBe(false);
+    const rows = JSON.parse(out.text) as { id: string; cloud: unknown }[];
+    expect(rows.map((r) => r.cloud)).toEqual([status, null, null]);
+    for (const word of ["e2e-key-secret", "e2e-ingest", "keySecret", "ingestSecret"]) expect(out.text).not.toContain(word);
+  });
+
+  it("create_token's answer gives a cloud decoy's status only: a key, a secret or a module in it does not come out", async () => {
+    answer = JSON.stringify({
+      ...tokenRow,
+      cloud: { ...status, keySecret: "e2e-key-secret", ingestSecret: "e2e-ingest", module: "resource \"aws_iam_user\" {}" },
+    });
+    const out = await call("create_token", { type: "aws_keys", memo: "e2e" });
+    expect(out.isError).toBe(false);
+    expect(JSON.parse(out.text)).toEqual({ ...tokenRow, cloud: status });
+    for (const word of ["e2e-key-secret", "e2e-ingest", "aws_iam_user", "keySecret", "ingestSecret", "module"]) expect(out.text).not.toContain(word);
+  });
+
+  it("the server instructions say a probe's cloud fields are claimed, and a matched key_used was presented with the ingest secret, not proved the provider's", async () => {
+    const server = createServer({ apiBase, apiToken: "test-key" });
+    const client = new Client({ name: "test", version: "0" });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(a), client.connect(b)]);
+    try {
+      const text = client.getInstructions() ?? "";
+      expect(text).toContain("a probe's detail.cloud fields are what the sender claims");
+      expect(text).toContain(
+        "only event: key_used with secret: matched on a cloud token (aws_keys, azure_config) was presented with the token's ingest secret: " +
+          "the provider's event, or a forgery by whoever holds that secret",
+      );
+      expect(text).not.toContain("provider's own event");
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it("no tool arms a cloud decoy, fetches its module, downloads its credentials or reveals its key", async () => {
+    const server = createServer({ apiBase, apiToken: "test-key" });
+    const client = new Client({ name: "test", version: "0" });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(a), client.connect(b)]);
+    try {
+      const tools = (await client.listTools()).tools;
+      for (const t of tools) {
+        expect(t.name).not.toMatch(/arm|module|credential|reveal|cloud|secret/i);
+      }
+    } finally {
+      await client.close();
+      await server.close();
+    }
+    // And no tool reaches a cloud route, whatever it is asked.
+    for (const name of ["list_tokens", "list_incidents", "list_agents", "get_platform_stats", "list_breadcrumbs"]) {
+      answer = "[]";
+      await call(name, {});
+    }
+    expect(requests.some((r) => /\/cloud\/|\/reveal/.test(r.url))).toBe(false);
   });
 });

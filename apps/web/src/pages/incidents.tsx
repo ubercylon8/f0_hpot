@@ -16,6 +16,7 @@ import {
 import { usePoll } from "@/lib/use-poll";
 import { Can, useSession } from "@/lib/session";
 import { capturedEntries, capturedLine, geoLabel, geoTitle, incidentSummary } from "@/lib/incident";
+import { cloudIncidentWords, type CloudIncidentWords } from "@/lib/cloud";
 import { InertText, inertString } from "@/lib/inert-text";
 import { SEVERITIES_HIGHEST_FIRST } from "@/lib/severity";
 import { clockTimeSec, formatDuration } from "@/lib/time";
@@ -420,6 +421,32 @@ function BreadcrumbBlock({ link }: { link: IncidentBreadcrumb }) {
   );
 }
 
+/**
+ * A cloud decoy's event, one fact a line (lib/cloud.ts): the secret's
+ * verdict, the key, the body, and for a probe what the request claims.
+ * Every value is text a request carried: shown inert.
+ */
+function CloudEventBlock({ words }: { words: CloudIncidentWords }) {
+  return (
+    <div className="mt-3 min-w-0 space-y-1 text-xs text-muted" data-testid="incident-cloud" onClick={(e) => e.stopPropagation()}>
+      <span className="text-[11px] font-medium uppercase tracking-wider text-faint">Cloud event</span>
+      <div className="text-foreground wrap-anywhere">
+        <InertText value={words.label} />
+      </div>
+      <ul className="list-disc pl-4">
+        {words.facts.map((f) => (
+          <li key={f} className="wrap-anywhere">
+            <InertText value={f} />
+          </li>
+        ))}
+        <li className="wrap-anywhere">
+          source <InertText value={words.sourceIp} className="font-mono" />
+        </li>
+      </ul>
+    </div>
+  );
+}
+
 /** The open panel of one incident. */
 function IncidentPanel({
   incident,
@@ -432,8 +459,10 @@ function IncidentPanel({
 }) {
   const { detail, failed } = useIncidentDetail(incident.id);
   const link = incidentBreadcrumbOf(detail ?? incident);
+  const cloud = cloudIncidentWords(incident);
   return (
     <>
+      {cloud !== null && <CloudEventBlock words={cloud} />}
       {link !== null && <BreadcrumbBlock link={link} />}
       {capturedEntries(incident).length > 0 && <CapturedBlock incident={incident} />}
       <ReporterLine incident={incident} detail={detail} />

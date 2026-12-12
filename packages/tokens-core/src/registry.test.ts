@@ -189,14 +189,169 @@ describe("the file a token plants", () => {
     }
   });
 
-  it("the cloud types plant their credentials", () => {
-    const planted = (id: string) => {
-      const def = getTokenType(id as Parameters<typeof getTokenType>[0])!;
+  it("the cloud types plant nothing", () => {
+    // Their only file is the operator's readme: the key exists once the
+    // operator applies the module and pastes it back, and the API renders
+    // the credentials file from its sealed store, never from generate().
+    for (const id of ["aws_keys", "azure_config"] as const) {
+      const def = getTokenType(id)!;
+      expect(def.plantFileIndex, id).toBeUndefined();
       const files = sample(def).filter((a) => a.file !== undefined);
-      return files[def.plantFileIndex ?? 0]?.file?.filename;
-    };
-    expect(planted("aws_keys")).toBe("credentials");
-    expect(planted("azure_config")).toBe(".env.azure");
-    expect(planted("word_doc")).toBe("quarterly_report.docx");
+      expect(files.map((f) => f.file?.filename), id).toEqual([`${id === "aws_keys" ? "aws" : "azure"}_decoy_readme.txt`]);
+    }
+    const word = getTokenType("word_doc")!;
+    expect(sample(word).filter((a) => a.file !== undefined)[word.plantFileIndex ?? 0]?.file?.filename).toBe(
+      "quarterly_report.docx",
+    );
+  });
+});
+
+describe("the cloud token types", () => {
+  const ID = "abcdefghjkmn";
+  const ctx = {
+    tokenId: ID,
+    baseDomain: "tokens.example.com",
+    gatewayOrigin: "https://tokens.example.com",
+    config: {},
+  };
+  // A cloud event as the gateway forwards it: the path after its rewrite,
+  // the fields it took from the body, the provider's own claims.
+  const cloudEvent = (path: string, cloud?: unknown): TriggerEvent =>
+    ({
+      kind: "http",
+      tokenHint: ID,
+      timestamp: "2026-12-12T10:00:05.000Z",
+      sourceIp: "198.51.100.20",
+      http: { method: "POST", host: "tokens.example.com", path },
+      ...(cloud === undefined ? {} : { detail: { cloud } }),
+    }) as TriggerEvent;
+  const awsCloud = {
+    provider: "aws",
+    body: "read",
+    aws: {
+      eventName: "GetCallerIdentity",
+      eventSource: "sts.amazonaws.com",
+      sourceIPAddress: "203.0.113.10",
+      eventTime: "2026-12-12T10:00:00Z",
+      accessKeyId: ["AKIA", "IOSFODNN7EXAMPLE"].join(""),
+    },
+  };
+  const azureCloud = {
+    provider: "azure",
+    body: "read",
+    azure: {
+      appId: "00000000-0000-0000-0000-000000000000",
+      ipAddress: "198.51.100.7",
+      resultType: "0",
+      createdDateTime: "2026-12-12T09:58:00Z",
+      firedDateTime: "2026-12-12T10:03:00Z",
+    },
+  };
+  const aws = getTokenType("aws_keys")!;
+  const azure = getTokenType("azure_config")!;
+  const nothingStated = { sourceIp: null, time: null, keyId: null };
+
+  it("matched gives critical key_used with what the event states", () => {
+    expect(aws.matchTrigger(cloudEvent(`/${ID}/aws`, awsCloud), ID, { cloudSecret: "matched" })).toEqual({
+      matched: true,
+      severity: "critical",
+      outcome: "key_used",
+      stated: { sourceIp: "203.0.113.10", time: "2026-12-12T10:00:00Z", keyId: awsCloud.aws.accessKeyId },
+    });
+    expect(azure.matchTrigger(cloudEvent(`/${ID}/azure`, azureCloud), ID, { cloudSecret: "matched" })).toEqual({
+      matched: true,
+      severity: "critical",
+      outcome: "key_used",
+      stated: { sourceIp: "198.51.100.7", time: "2026-12-12T09:58:00Z", keyId: azureCloud.azure.appId },
+    });
+
+    // A body the gateway could not read, a detail the schema refuses, or the
+    // other provider's fields: still key_used, with nothing stated.
+    const unreadable = [
+      undefined,
+      { provider: "aws", body: "too_large" },
+      { ...awsCloud, aws: { ...awsCloud.aws, sourceIPAddress: "x".repeat(65) } },
+      { ...awsCloud, extra: 1 },
+      { ...awsCloud, provider: "azure" },
+      azureCloud,
+      "not an object",
+      null,
+    ];
+    for (const cloud of unreadable) {
+      const m = aws.matchTrigger(cloudEvent(`/${ID}/aws`, cloud), ID, { cloudSecret: "matched" });
+      expect(m, JSON.stringify(cloud)).toEqual({
+        matched: true,
+        severity: "critical",
+        outcome: "key_used",
+        stated: nothingStated,
+      });
+    }
+    const m = azure.matchTrigger(cloudEvent(`/${ID}/azure`, awsCloud), ID, { cloudSecret: "matched" });
+    expect(m).toEqual({ matched: true, severity: "critical", outcome: "key_used", stated: nothingStated });
+  });
+
+  it("without a context it is a low probe", () => {
+    const probe = { matched: true, severity: "low", outcome: "probe" };
+    for (const [def, path, cloud] of [
+      [aws, `/${ID}/aws`, awsCloud],
+      [azure, `/${ID}/azure`, azureCloud],
+    ] as const) {
+      expect(def.matchTrigger(cloudEvent(path, cloud), ID)).toEqual(probe);
+      for (const cloudSecret of ["wrong", "absent", "not_checked"] as const) {
+        expect(def.matchTrigger(cloudEvent(path, cloud), ID, { cloudSecret }), cloudSecret).toEqual(probe);
+      }
+      expect(def.matchTrigger(cloudEvent(path, cloud), ID, {})).toEqual(probe);
+      // Below the cloud path, or with a query, is the same path.
+      expect(def.matchTrigger(cloudEvent(`${path}/more`), ID)).toEqual(probe);
+      expect(def.matchTrigger(cloudEvent(`${path}?x=1`), ID)).toEqual(probe);
+    }
+
+    // Anything else is not this token's.
+    for (const path of [`/${ID}/awsx`, `/${ID}/azure`, `/${ID}`, `/other/aws`, "/aws", `/x/${ID}/aws`]) {
+      expect(aws.matchTrigger(cloudEvent(path), ID, { cloudSecret: "matched" }).matched, path).toBe(false);
+    }
+    for (const path of [`/${ID}/azurex`, `/${ID}/aws`, `/${ID}`]) {
+      expect(azure.matchTrigger(cloudEvent(path), ID, { cloudSecret: "matched" }).matched, path).toBe(false);
+    }
+    expect(aws.matchTrigger(cloudEvent(`/${ID}/aws`), "zz2345", { cloudSecret: "matched" }).matched).toBe(false);
+    // The gateway, which gives no context, sees only probes.
+    expect(matchEventToType(cloudEvent(`/${ID}/aws`, awsCloud), ID)?.id).toBe("aws_keys");
+  });
+
+  it("generate is deterministic and holds no secret", () => {
+    for (const [def, provider] of [
+      [aws, "aws"],
+      [azure, "azure"],
+    ] as const) {
+      const first = def.generate(ctx);
+      expect(def.generate(ctx)).toEqual(first);
+      expect(first).toHaveLength(2);
+      expect(first[0]).toEqual({ kind: "url", label: "Ingest endpoint", value: `https://tokens.example.com/${ID}/${provider}` });
+      const readme = first[1]!;
+      expect(readme.kind).toBe("file_download");
+      expect(readme.value).toBe(`/api/v1/tokens/${ID}/files/0`);
+      const text = Buffer.from(readme.file!.bodyBase64, "base64").toString("utf8");
+      // It describes the two steps, and names the address without a secret.
+      expect(text).toMatch(/^1\. /m);
+      expect(text).toMatch(/^2\. /m);
+      expect(text).toContain("terraform apply");
+      expect(text).toContain(`https://tokens.example.com/${ID}/${provider}`);
+      expect(text).not.toContain(`/${ID}/${provider}/`);
+      // It says what is needed and what is, and is not, reported.
+      const claims =
+        provider === "aws"
+          ? [/read-only or\s+not/, /us-east-1/, /GetSessionToken/, /any other region/, /data events/, /provider 5\.27/, /aws partition/]
+          : [/P1 or P2/, /Security\s+Administrator/, /every\s+service principal sign-in of the tenant/, /billed per GB/, /three\s+days/, /Reader/, /one incident per sign-in/];
+      // Deleting the token leaves the cloud side in place: the readme says to destroy it.
+      claims.push(/terraform destroy/, /answers as unknown/);
+      for (const claim of claims) expect(text, `${provider} ${claim}`).toMatch(claim);
+      // No key material of any shape: no key id, no secret, no credentials file.
+      const bodiless = first.map((a) => (a.file ? { ...a, file: { ...a.file, bodyBase64: "" } } : a));
+      const all = JSON.stringify(bodiless) + text;
+      expect(all).not.toMatch(/AKIA[A-Z2-7]{16}/);
+      expect(all).not.toMatch(/[A-Za-z0-9/+]{40}/);
+      expect(all).not.toMatch(/aws_secret_access_key|AZURE_CLIENT_SECRET|client_secret\s*=/);
+      expect(all).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/);
+    }
   });
 });

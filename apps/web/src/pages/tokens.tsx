@@ -1,9 +1,11 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
 import { useSearchParams } from "react-router-dom";
 import { FileDown, Globe, Link2, Plus, Search, Trash2, Upload } from "lucide-react";
 import { toast } from "sonner";
 import {
   api,
+  ApiError,
+  downloadCloudFile,
   downloadFile,
   type Incident,
   type TokenArtifact,
@@ -15,6 +17,18 @@ import { usePoll } from "@/lib/use-poll";
 import { Can, useSession } from "@/lib/session";
 import { TOKEN_TYPES, tokenFields } from "@/lib/token-types";
 import { incidentSummary } from "@/lib/incident";
+import {
+  ARM_FIELDS,
+  CLOUD_MODULE_STEPS,
+  PROVIDER_WORDS,
+  cloudControls,
+  cloudFailureWords,
+  cloudHeldLine,
+  cloudProviderOf,
+  cloudRefusalWords,
+  cloudStateLine,
+  takeArmBody,
+} from "@/lib/cloud";
 import { InertText } from "@/lib/inert-text";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { CopyButton } from "@/components/CopyButton";
@@ -516,6 +530,166 @@ function CloneStatusCard({ token, onRecloned }: { token: TokenDetail; onRecloned
   );
 }
 
+/**
+ * A token action's failure in words: a cloud refusal (a delete refused
+ * while a breadcrumb carries the token's key) in the console's words, any
+ * other as the API said it.
+ */
+function tokenActionFailure(err: unknown): string {
+  if (err instanceof ApiError && err.code === "cloud_token_planted") return cloudRefusalWords(err.code, err.detail);
+  return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * A cloud decoy (aws_keys, azure_config): its state for every role; for
+ * tokens:write, the module download, the arm form and, once armed, the
+ * credentials download (the two downloads also need credentials:reveal).
+ *
+ * Nothing secret is shown or kept: a download goes straight to a file; the
+ * arm form's secret field is uncontrolled and emptied as it is read, before
+ * the request is sent (takeArmBody), so the secret is in no state, URL,
+ * toast or log, and the form is reset once the key is stored. The result
+ * of each action is said in a live region; after an arming, focus moves to
+ * the state line, after a refusal to the field it names.
+ */
+function CloudDecoySection({ token, onChanged }: { token: TokenDetail; onChanged: () => void }) {
+  const { can } = useSession();
+  const base = useId();
+  const provider = cloudProviderOf(token.type);
+  const [busy, setBusy] = useState<"module" | "arm" | "credentials" | null>(null);
+  // What the last action did: words only, never a value it carried.
+  const [result, setResult] = useState<{ ok: boolean; text: string } | null>(null);
+  // The arm field a refusal named: marked invalid and described by the result.
+  const [refusedField, setRefusedField] = useState<string | null>(null);
+  const stateLine = useRef<HTMLParagraphElement>(null);
+  if (provider === null) return null;
+  const status = token.cloud ?? { provider, state: "not_armed" as const, keyId: null, armedAt: null, breadcrumbId: null };
+  const controls = cloudControls(can, token.status, status);
+  const fields = ARM_FIELDS[provider];
+  const fieldId = (name: string) => `${base}-${name}`;
+  const resultId = `${base}-result`;
+
+  async function download(which: "module" | "credentials") {
+    setBusy(which);
+    setResult(null);
+    try {
+      const name = await downloadCloudFile(token.id, which);
+      setResult({ ok: true, text: `Downloaded ${name}.` });
+    } catch (err) {
+      setResult({ ok: false, text: cloudFailureWords(err) });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function arm(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    if (busy !== null || provider === null) return;
+    const form = e.currentTarget;
+    // Read, and the secret field emptied, before anything is sent.
+    const body = takeArmBody(provider, (name) => {
+      const el = form.elements.namedItem(name);
+      return el instanceof HTMLInputElement ? el : null;
+    });
+    setBusy("arm");
+    setResult(null);
+    setRefusedField(null);
+    try {
+      await api.armCloudToken(token.id, body);
+      form.reset();
+      setResult({ ok: true, text: "Armed: the key is stored, and the state line names its key id." });
+      onChanged();
+      stateLine.current?.focus();
+    } catch (err) {
+      setResult({ ok: false, text: cloudFailureWords(err) });
+      // A refused shape names its fields: focus the first one named, else the first field.
+      // Only a refused shape (invalid_key) is a field's fault: its message names each field.
+      // Another refusal (the gateway origin, a key in use, a revoked token) marks no field.
+      if (err instanceof ApiError && err.code === "invalid_key") {
+        const named = fields.find((f) => err.detail.includes(`${f.name}:`));
+        const field = (named ?? fields[0])?.name ?? null;
+        setRefusedField(field);
+        if (field !== null) document.getElementById(fieldId(field))?.focus();
+      }
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  return (
+    <div className="space-y-2" data-testid="cloud-decoy">
+      <h3 className="text-xs font-medium uppercase tracking-wider text-faint">{PROVIDER_WORDS[provider]} cloud decoy</h3>
+      <div className="space-y-3 rounded-md border border-border bg-background p-3 text-xs">
+        <p ref={stateLine} tabIndex={-1} data-testid="cloud-state" className={status.state === "armed" ? "text-accent" : "text-warning"}>
+          {cloudStateLine(status)}
+        </p>
+        {status.breadcrumbId !== null && (
+          <p className="text-faint wrap-anywhere">{cloudHeldLine(status.breadcrumbId)}</p>
+        )}
+        {controls.notes.map((n) => (
+          <p key={n} className="text-faint">
+            {n}
+          </p>
+        ))}
+        {controls.module && (
+          <div className="space-y-1">
+            <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => void download("module")}>
+              <FileDown className="h-3.5 w-3.5" />
+              {busy === "module" ? "downloading…" : "Download Terraform module"}
+            </Button>
+            <p className="text-faint">{CLOUD_MODULE_STEPS[provider]}</p>
+          </div>
+        )}
+        {controls.arm && (
+          <form onSubmit={(e) => void arm(e)} className="space-y-2" aria-label={`Arm the ${PROVIDER_WORDS[provider]} decoy`} autoComplete="off">
+            {fields.map((f) => (
+              <div key={f.name} className="space-y-1">
+                <Label htmlFor={fieldId(f.name)}>{f.label}</Label>
+                <Input
+                  id={fieldId(f.name)}
+                  name={f.name}
+                  type={f.secret ? "password" : "text"}
+                  autoComplete="off"
+                  spellCheck={false}
+                  required
+                  aria-invalid={refusedField === f.name ? true : undefined}
+                  aria-describedby={refusedField === f.name ? resultId : undefined}
+                  onChange={() => {
+                    if (refusedField === f.name) setRefusedField(null);
+                  }}
+                  className="h-8 font-mono text-xs"
+                />
+              </div>
+            ))}
+            <div className="flex flex-wrap items-center gap-2">
+              <Button type="submit" size="sm" disabled={busy !== null}>
+                {busy === "arm" ? "arming…" : status.state === "armed" ? "Re-arm with this key" : "Arm"}
+              </Button>
+              <span className="text-faint">The key is checked by its shape only: nothing contacts your cloud.</span>
+            </div>
+          </form>
+        )}
+        {controls.credentials && (
+          <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => void download("credentials")}>
+            <FileDown className="h-3.5 w-3.5" />
+            {busy === "credentials" ? "downloading…" : "Download credentials file"}
+          </Button>
+        )}
+        <div id={resultId} aria-live="polite" data-testid="cloud-result">
+          {result !== null &&
+            (result.ok ? (
+              <p className="text-accent">{result.text}</p>
+            ) : (
+              <p role="alert" className="text-danger wrap-anywhere">
+                <InertText value={result.text} />
+              </p>
+            ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function TokenDrawer({
   tokenId,
   onClose,
@@ -558,7 +732,7 @@ function TokenDrawer({
       refresh();
       onChanged();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
+      toast.error(tokenActionFailure(err));
     } finally {
       setBusy(false);
     }
@@ -617,6 +791,10 @@ function TokenDrawer({
 
               {detail.type === "custom_image" && (
                 <ImageUploadCard token={detail} onUploaded={() => { refresh(); onChanged(); }} />
+              )}
+
+              {cloudProviderOf(detail.type) !== null && (
+                <CloudDecoySection token={detail} onChanged={() => { refresh(); onChanged(); }} />
               )}
 
               <Can permission="tokens:write">
@@ -757,7 +935,7 @@ export function TokensPage() {
       setConfirmBulkDelete(false);
       void reload();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
+      toast.error(tokenActionFailure(err));
     } finally {
       setBulkBusy(false);
     }

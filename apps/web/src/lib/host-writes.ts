@@ -35,7 +35,7 @@ export const HOST_PATH_REFUSAL_WORDS: Readonly<Record<HostPathRefusal, string>> 
   device_name: "A component is a reserved Windows device name (CON, NUL, COM1, …): rename it.",
   short_name: "A component looks like a short 8.3 name (such as PROGRA~1): write the full name.",
   denied:
-    "This location is never written: system directories, shell and session start-up files, bin directories and the agent's own files are refused. Choose a place under a user's home.",
+    "This location is never written: system directories, shell and session start-up files, bin directories, configuration a tool runs code from (such as .ssh/config, .gitconfig, .aws/config, .aws/cli, .azure/config and .azure/cliextensions) and the agent's own files are refused. Choose a place under a user's home.",
 };
 
 /**
@@ -48,7 +48,7 @@ export const HOST_PATH_REFUSAL_WORDS: Readonly<Record<HostPathRefusal, string>> 
 export const HOST_WRITE_REFUSAL_WORDS: Readonly<Partial<Record<HostWriteRefusal, string>>> = {
   ...HOST_PATH_REFUSAL_WORDS,
   denied:
-    "The agent will not write or look at this path: it is on a deny list (system, start-up or bin directories, a directory on the host's program search path, the agent's own files), resolves into one on the host, passes through a link or junction the agent does not follow, or the system does not let the agent look at it. Choose another path.",
+    "The agent will not write or look at this path: it is on a deny list (system, start-up or bin directories, a directory on the host's program search path, configuration a tool runs code from such as .ssh/config, .gitconfig, .aws/config, .aws/cli, .azure/config and .azure/cliextensions, the agent's own files), resolves into one on the host, passes through a link or junction the agent does not follow, or the system does not let the agent look at it. Choose another path.",
   exists_not_ours:
     "A file this agent did not create is at this path: the agent never overwrites or removes it. Delete it on the host, or choose another path.",
   changed_since_written:
@@ -91,6 +91,18 @@ export function writeRefusalIn(text: string): string | null {
   if (text.startsWith("not_ours:")) return "exists_not_ours";
   if (text.startsWith("changed:")) return "changed_since_written";
   return null;
+}
+
+/**
+ * Whether a refused breadcrumb's text is the API's own refusal of its
+ * delivery (breadcrumbs/deliver.ts: nothing was sent to the agent), not
+ * the agent's: a paused or revoked cloud token, the host path rules, a
+ * stored file missing or unreadable.
+ */
+export function breadcrumbRefusedByApi(text: string): boolean {
+  return /^(its cloud token is [a-z]+: |refused by the host path rules: |no file is stored for this breadcrumb|the stored file does not open)/.test(
+    text,
+  );
 }
 
 /** The literal a suggested path holds where the operator names a user. */

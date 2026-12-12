@@ -293,6 +293,12 @@ export const SEALED_COLUMNS: SealedColumn[] = [
   // The rendered file, which holds the password for most kinds; rendered by
   // the API, never with the sealed prefix (breadcrumbs/store.ts refuses one).
   textColumn("breadcrumbs", "content"),
+  // A cloud decoy's ingest secret, drawn by the API, and the key secret an
+  // operator pastes back, shape-checked (base64url, or the providers'
+  // alphabets, so never the sealed prefix); null until armed, which no
+  // batch reads (cloud/store.ts). The row id is the token id.
+  textColumn("cloud_decoys", "ingest_secret", "token_id"),
+  textColumn("cloud_decoys", "key_secret", "token_id"),
 ];
 
 // ---------------------------------------------------------------------------

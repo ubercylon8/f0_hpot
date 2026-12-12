@@ -1,172 +1,206 @@
 import { z } from "zod";
-import crypto from "node:crypto";
-
-const emptyAzConfig = z.object({});
-import { randomBytes } from "node:crypto";
-import type { TriggerEvent } from "@f0/deception-shared";
+import { cloudEventDetailSchema, type CloudProvider, type TriggerEvent } from "@f0/deception-shared";
 import { eventMentionsToken, httpOf } from "./network-tokens.js";
-import type { TokenTypeDefinition, MatchResult } from "./types.js";
+import type { GenerateContext, MatchContext, MatchResult, TokenArtifactSpec, TokenTypeDefinition } from "./types.js";
 
-/**
- * Azure service principal decoy.
+/*
+ * The two cloud decoys. Each is a real identity with no permission in the
+ * operator's own cloud, made in two steps: the operator applies the
+ * Terraform module the API renders for the token (cloud-modules.ts, with the
+ * token's ingest secret and names, which tokens-core never holds), then
+ * pastes the key it outputs back. generate() returns only what holds no
+ * secret: the ingest address and a readme of the two steps. It draws no
+ * random value, because the API runs it again on every read of the token.
  *
- * Self-hosted reality: detection of secret use requires the operator's
- * tenant to stream Sign-in/Audit logs to this platform (Azure Monitor ->
- * Event Grid / Logic App -> ingest endpoint). We generate the decoy
- * credential material and the wiring instructions.
+ * The cloud's own pipeline posts each use of the key to `/<id>/aws` or
+ * `/<id>/azure` (after the gateway's rewrite, which takes the Azure secret
+ * out of the path). Whether the secret it presented is the token's is the
+ * API's verdict (`ctx.cloudSecret`): only `matched` makes the event a
+ * `critical` `key_used`, with the facts the event states; anything else on
+ * the path is a `low` `probe`.
  */
-export const azureConfigToken: TokenTypeDefinition = {
-  id: "azure_config",
-  label: "Azure Service Principal Decoy",
-  description:
-    "Decoy Azure client-id/secret pair plus wiring instructions so sign-ins with it trigger an alert.",
-  group: "cloud",
-  configSchema: emptyAzConfig,
-  // The .env file; index 0 is the operator's readme.
-  plantFileIndex: 1,
-  generate(ctx) {
-    const clientId = crypto.randomUUID();
-    const secret = base64url(randomBytes(24)) + "~"; // ~ suffix mimics real secrets
-    const tenantHint = "REPLACE-WITH-TENANT-ID";
-    const ingestUrl = `${ctx.gatewayOrigin}/${ctx.tokenId}/azure`;
 
-    const envFile =
-      `AZURE_TENANT_ID=${tenantHint}\n` +
-      `AZURE_CLIENT_ID=${clientId}\n` +
-      `AZURE_CLIENT_SECRET=${secret}\n`;
-    const readme = `# Azure Service Principal Decoy
+const NOTHING_STATED = { sourceIp: null, time: null, keyId: null } as const;
 
-1. Create a service principal with client-id ${clientId}
-   and the secret below, with NO roles (any use is suspicious).
-2. Stream its sign-in logs to this platform:
-   - Azure Monitor -> Diagnostic setting on the tenant:
-     route SignInLogs to Event Grid / Logic App
-   - POST matching events to: ${ingestUrl}
-     (any HTTP request to that path records a high-severity incident)
-3. Plant the env file where an attacker will find it.
+/** What a cloud event says of itself (`detail.cloud`, the gateway's fields), or nothing when the detail is not that. */
+function statedBy(event: TriggerEvent, provider: CloudProvider): NonNullable<Extract<MatchResult, { matched: true }>["stated"]> {
+  const detail: unknown = (event as { detail?: unknown }).detail;
+  if (typeof detail !== "object" || detail === null || !Object.hasOwn(detail, "cloud")) return { ...NOTHING_STATED };
+  const parsed = cloudEventDetailSchema.safeParse((detail as Record<string, unknown>)["cloud"]);
+  if (!parsed.success || parsed.data.provider !== provider) return { ...NOTHING_STATED };
+  if (provider === "aws") {
+    const f = parsed.data.aws;
+    return { sourceIp: f?.sourceIPAddress ?? null, time: f?.eventTime ?? null, keyId: f?.accessKeyId ?? null };
+  }
+  const f = parsed.data.azure;
+  return { sourceIp: f?.ipAddress ?? null, time: f?.createdDateTime ?? null, keyId: f?.appId ?? null };
+}
 
-## .env file
-${envFile}
+function matchCloud(provider: CloudProvider, event: TriggerEvent, tokenId: string, ctx: MatchContext | undefined): MatchResult {
+  const http = httpOf(event);
+  if (!http || !eventMentionsToken(event, tokenId)) return { matched: false };
+  const path = http.path.split("?")[0]!;
+  const base = `/${tokenId}/${provider}`;
+  if (path !== base && !path.startsWith(`${base}/`)) return { matched: false };
+  if (ctx?.cloudSecret !== "matched") return { matched: true, severity: "low", outcome: "probe" };
+  return { matched: true, severity: "critical", outcome: "key_used", stated: statedBy(event, provider) };
+}
 
-## az cli equivalent for creating the SP
-az ad sp create-for-rbac --name "f0-decoy-${ctx.tokenId}" \\
-  --years 1 --skip-assignment  # then rotate-in the secret below
-`;
-    return [
-      { kind: "url", label: "Ingest endpoint", value: ingestUrl },
-      {
-        kind: "file_download",
-        label: "azure_decoy_readme.txt",
-        value: `/api/v1/tokens/${ctx.tokenId}/files/0`,
-        file: {
-          filename: "azure_decoy_readme.txt",
-          contentType: "text/plain",
-          bodyBase64: Buffer.from(readme).toString("base64"),
-        },
-      },
-      {
-        kind: "file_download",
-        label: ".env (plant me)",
-        value: `/api/v1/tokens/${ctx.tokenId}/files/1`,
-        file: {
-          filename: ".env.azure",
-          contentType: "text/plain",
-          bodyBase64: Buffer.from(envFile).toString("base64"),
-        },
-      },
-    ];
-  },
-  matchTrigger(event, tokenId): MatchResult {
-    const http = httpOf(event);
-    if (!http || !eventMentionsToken(event, tokenId)) return { matched: false };
-    if (!http.path.startsWith(`/${tokenId}/azure`)) return { matched: false };
-    return { matched: true, severity: "high" };
-  },
-};
-
-
-function base64url(buf: Buffer): string {
-  return buf.toString("base64url");
+function cloudArtifacts(ctx: GenerateContext, provider: CloudProvider, readme: string): TokenArtifactSpec[] {
+  const filename = `${provider}_decoy_readme.txt`;
+  return [
+    { kind: "url", label: "Ingest endpoint", value: `${ctx.gatewayOrigin}/${ctx.tokenId}/${provider}` },
+    {
+      kind: "file_download",
+      label: filename,
+      value: `/api/v1/tokens/${ctx.tokenId}/files/0`,
+      file: { filename, contentType: "text/plain", bodyBase64: Buffer.from(readme).toString("base64") },
+    },
+  ];
 }
 
 /**
- * AWS key decoy. See the self-hosted note: detection of use requires the
- * operator's CloudTrail wired to /<tokenId>/aws.
+ * AWS key decoy: an IAM user that may do nothing. Every management call the
+ * user makes in the module's region, and its IAM and global-endpoint STS
+ * calls (recorded in us-east-1), is recorded by the account's CloudTrail and
+ * sent by an EventBridge rule to `/<id>/aws`, with the token's secret in
+ * `x-api-key` (what is not reported: cloud-modules.ts).
  */
 export const awsKeysToken: TokenTypeDefinition = {
   id: "aws_keys",
   label: "AWS Key Decoy",
   description:
-    "Decoy AWS credentials plus a Terraform snippet wiring your CloudTrail to this platform so key use triggers an alert.",
+    "A real IAM user with no permission, made by a Terraform module you apply in your own AWS account. Each management call made with its key, read-only or not, in the module's region (and IAM and global STS calls, which CloudTrail records in us-east-1) is sent by your account's CloudTrail and EventBridge to this platform. Calls in other regions, and data events your trail does not log, are not.",
   group: "cloud",
   configSchema: z.object({}),
-  // The credentials file; index 0 is the operator's readme.
-  plantFileIndex: 1,
   generate(ctx) {
-    const accessKeyId = `AKIA${base32(randomBytes(8)).slice(0, 16).toUpperCase()}`;
-    const secretAccessKey = randomBytes(30).toString("base64").replace(/[^A-Za-z0-9+/]/g, "").slice(0, 40);
     const ingestUrl = `${ctx.gatewayOrigin}/${ctx.tokenId}/aws`;
-    const credentialsFile =
-      `[default]\naws_access_key_id = ${accessKeyId}\naws_secret_access_key = ${secretAccessKey}\n`;
-    const readme = `# AWS Key Decoy — ${accessKeyId}
+    const readme = `AWS key decoy: token ${ctx.tokenId}
 
-1. Create an IAM user with ONLY this access key and no permissions.
-2. Wire CloudTrail -> EventBridge -> ${ingestUrl}
-3. Plant the credentials file.
+This token becomes a real IAM user with no permission in your own AWS
+account. Setting it up takes two steps.
 
-## credentials file
-${credentialsFile}
+1. Download this token's Terraform module from the console and apply it in
+   the AWS account and region to watch:
+     terraform init
+     terraform apply
+   It creates the user, a policy that denies every action, an access key,
+   and EventBridge rules that send each call the user makes to
+     ${ingestUrl}
+   It needs a CloudTrail trail with logging on (a multi-Region trail that
+   logs read and write management events and global service events), and
+   the Terraform AWS provider 5.27 or later. It supports the aws partition
+   only: GovCloud and China have no us-east-1.
+
+   What is reported: every management call made with the key, read-only or
+   not, in the module's region; IAM calls and calls to STS's global endpoint,
+   which CloudTrail records in us-east-1 (the module adds a second rule there
+   when its region is another); and calls made with temporary credentials
+   the key gets from sts:GetSessionToken, which no policy can deny.
+   What is not: calls in any other region, and data events (S3 object reads
+   and writes, for example) of any type your trail does not log.
+
+2. Paste the access key back into the console:
+     terraform output access_key_id
+     terraform output -raw secret_access_key
+   Until then the decoy is not armed: the console has no key to plant or
+   to download.
+
+Once it is armed, download the credentials file, or plant it on an enrolled
+host as an aws_profile breadcrumb. A call made with the key, reported by the
+EventBridge rule, is recorded as a critical key_used incident. Any other
+request to the address above is recorded as a low probe.
+
+The Terraform state file holds the access key's secret and the secret the
+EventBridge connection presents: keep it where you keep other secrets.
+
+When you delete this token, run terraform destroy with the module too.
+Deleting the token removes nothing from your account: the IAM user and its
+access key (which has no end date) would outlive it, and EventBridge would
+keep posting events that this platform answers as unknown.
 `;
-    return [
-      { kind: "url", label: "Ingest endpoint", value: ingestUrl },
-      {
-        kind: "file_download",
-        label: "aws_decoy_readme.txt",
-        value: `/api/v1/tokens/${ctx.tokenId}/files/0`,
-        file: {
-          filename: "aws_decoy_readme.txt",
-          contentType: "text/plain",
-          bodyBase64: Buffer.from(readme).toString("base64"),
-        },
-      },
-      {
-        kind: "file_download",
-        label: "credentials (plant me)",
-        value: `/api/v1/tokens/${ctx.tokenId}/files/1`,
-        file: {
-          filename: "credentials",
-          contentType: "text/plain",
-          bodyBase64: Buffer.from(credentialsFile).toString("base64"),
-        },
-      },
-    ];
+    return cloudArtifacts(ctx, "aws", readme);
   },
-  matchTrigger(event, tokenId): MatchResult {
-    const http = httpOf(event);
-    if (!http || !eventMentionsToken(event, tokenId)) return { matched: false };
-    if (!http.path.startsWith(`/${tokenId}/aws`)) return { matched: false };
-    return { matched: true, severity: "high" };
+  matchTrigger(event, tokenId, ctx): MatchResult {
+    return matchCloud("aws", event, tokenId, ctx);
   },
 };
 
-function base32(buf: Buffer): string {
-  const alphabet = "abcdefghijklmnopqrstuvwxyz234567";
-  let bits = 0;
-  let value = 0;
-  let out = "";
-  for (const byte of buf) {
-    value = (value << 8) | byte;
-    bits += 8;
-    while (bits >= 5) {
-      out += alphabet[(value >>> (bits - 5)) & 31];
-      bits -= 5;
-    }
-  }
-  return out;
-}
+/**
+ * Azure service principal decoy: an Entra ID application with no role and
+ * no API permission. Each sign-in with its secret reaches a Log Analytics
+ * workspace, and a scheduled query alert posts it to `/<id>/azure/<secret>`
+ * (a webhook sets no header, so the secret is the last path segment).
+ */
+export const azureConfigToken: TokenTypeDefinition = {
+  id: "azure_config",
+  label: "Azure Service Principal Decoy",
+  description:
+    "A real Entra ID service principal with no role and no API permission, made by a Terraform module you apply in your own tenant (Entra ID P1 or P2 needed). Each sign-in with its secret is sent by an Azure Monitor alert to this platform, minutes after Entra ID logs it.",
+  group: "cloud",
+  configSchema: z.object({}),
+  generate(ctx) {
+    const ingestUrl = `${ctx.gatewayOrigin}/${ctx.tokenId}/azure`;
+    const readme = `Azure service principal decoy: token ${ctx.tokenId}
 
+This token becomes a real Entra ID application and service principal, with
+no role and no API permission, in your own tenant. Setting it up takes two
+steps.
 
-// node:crypto randomUUID re-exported for clarity
+1. Download this token's Terraform module from the console and apply it in
+   the tenant and subscription to watch:
+     terraform init
+     terraform apply
+   It creates the application, its service principal and a client secret,
+   sends the tenant's service principal sign-in logs to a Log Analytics
+   workspace, and adds an alert whose action group posts each sign-in with
+   that secret to an address under
+     ${ingestUrl}
+   The module holds the full address: its last path segment is a secret.
+
+   It needs a Microsoft Entra ID P1 or P2 licence, at least the Security
+   Administrator role in Entra ID for the tenant's diagnostic setting, and
+   Contributor on the subscription. The diagnostic setting sends every
+   service principal sign-in of the tenant, not only this one's, to a
+   workspace billed per GB; a workspace transformation can drop the others,
+   and the module does not make one. Its first logs can take up to three
+   days; after that a sign-in is reported minutes after Entra ID logs it,
+   however late its record arrives. The alert normally posts each sign-in
+   twice (its runs overlap so that a delayed run loses nothing); the
+   console records one incident per sign-in.
+
+   Anyone with Reader on the module's resource group, or on the
+   subscription above it, can read the address with its secret and post
+   events the console takes for uses of the key: apply it where only the
+   people who may see this decoy hold Reader.
+
+2. Paste the service principal back into the console:
+     terraform output tenant_id
+     terraform output client_id
+     terraform output -raw client_secret
+   Until then the decoy is not armed: the console has no secret to plant or
+   to download.
+
+Once it is armed, download the credentials file, or plant it on an enrolled
+host as an azure_profile breadcrumb. A sign-in with the client secret,
+reported by the alert, is recorded as a critical key_used incident. Any other
+request to the address above is recorded as a low probe.
+
+The Terraform state file holds the client secret and the webhook address:
+keep it where you keep other secrets.
+
+When you delete this token, run terraform destroy with the module too.
+Deleting the token removes nothing from your tenant: the application and
+its client secret (valid until 2099) would outlive it, and the alert would
+keep posting events that this platform answers as unknown.
+`;
+    return cloudArtifacts(ctx, "azure", readme);
+  },
+  matchTrigger(event, tokenId, ctx): MatchResult {
+    return matchCloud("azure", event, tokenId, ctx);
+  },
+};
+
 
 /**
  * Honeypot placeholder token: the managed token a sensor references so
