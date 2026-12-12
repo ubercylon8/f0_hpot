@@ -718,8 +718,9 @@ severity before count (`apps/api/src/alerts/pipeline.ts`).
 **Cloud breadcrumbs.** An `aws_profile` or `azure_profile` breadcrumb
 plants an armed cloud token's credentials file on an enrolled host, as
 any breadcrumb's file is planted (create-only, through the host writer).
-The plant names the cloud token (`cloudTokenId`), which must be active
-(`400 cloud_token_invalid`) and armed (`409 cloud_not_armed`). The
+The plant names the cloud token (`cloudTokenId`), which must exist, be of
+the kind's provider and be active (`400 cloud_token_invalid`), and be
+armed (`409 cloud_not_armed`). The
 profile is never `default`, in any letter case, for any caller: an AWS or
 Azure command-line tool or SDK on that host would use it without being
 asked, and a real user's own calls would raise `key_used`. A file named
