@@ -58,7 +58,8 @@ focuses the search box).
   search over the raw event. Select multiple unacknowledged incidents and
   **ack selected** in one shot; click a row for the raw event JSON and
   triage notes. Severity colors: solid red = critical (a planted
-  credential used against a honeypot; only the API sets it), red = high,
+  credential used against a honeypot, or a cloud decoy's key used; only
+  the API sets it), red = high,
   amber = medium, blue = low. An incident linked to a breadcrumb carries
   a mark, "breadcrumb: confirmed" or "breadcrumb: likely", and its detail
   says which breadcrumb ([What an incident shows](#breadcrumbs)).
@@ -236,9 +237,18 @@ an alias/bookmark/tool shortcut — if someone runs "the wrong" command from a
 planted doc, you'll know.
 
 ### AWS key decoy / Azure service principal decoy
-Generates believable credentials + instructions wiring YOUR cloud tenant's
-audit logs to this platform's ingest URL. Without cloud wiring they are inert
-decorations — do the one-time wiring step in the readme.
+A real key in your own AWS account or Entra ID tenant that may do nothing,
+and whose use your cloud reports. On the token's page, **Download
+Terraform module**, apply it with your own credentials, then paste the key
+it output and **Arm**; **Download credentials file** then gives the
+armed key's file. Until it is armed the token has no key and reports
+nothing. A use of the key is a **critical** incident; any other request to
+the token's address is a **low** probe. Plant the key as an AWS or Azure
+breadcrumb ([Breadcrumbs](#breadcrumbs)) or serve it as a decoy file on a
+honeypot, never both. The platform creates nothing in your cloud: run
+`terraform destroy` with the module when you delete the token. What each
+module makes, needs, reports and costs is in
+[`docs/TOKEN-TYPES.md`](TOKEN-TYPES.md#cloud-decoys).
 
 ### Honeypot link
 Reference token for agent-side sensors — it plants nothing and can never be
@@ -295,7 +305,10 @@ A breadcrumb is a file planted on a host that leads to one of your
 honeypots, with a user name and a password made for that breadcrumb
 alone. When the credential is used against a honeypot, the incident names
 the breadcrumb and the host it was planted on: the intruder was on that
-host and read that file.
+host and read that file. A cloud breadcrumb (an AWS credentials file, an
+Azure service principal file) carries an armed cloud decoy's key instead,
+and names no honeypot: when the key is used, the cloud reports it and the
+incident names the breadcrumb and its host the same way.
 
 **Plant** (operator or admin): open the drawer of the agent whose host
 gets the file, and fill in **Breadcrumbs**:
@@ -308,10 +321,19 @@ gets the file, and fill in **Breadcrumbs**:
   | RDP connection file (`rdp_file`) | An `.rdp` file naming the host and the user name; it carries no password | `rdp` |
   | Credentials note (`credentials_note`) | A text note with the host, the user name and the password | `ssh`, `rdp`, `smb`, `http_login` |
   | Script (`script`) | A shell script (Linux, macOS) or PowerShell script (Windows) that connects with the user name and the password | `ssh`, `rdp`, `smb` |
+  | AWS credentials file (`aws_profile`) | An AWS `credentials` file with an armed AWS key decoy's key under a profile, and a `region` line | none: a cloud token |
+  | Azure service principal file (`azure_profile`) | An armed Azure decoy's tenant id, client id and client secret, as `.env` lines or JSON (by the file's name, otherwise drawn) | none: a cloud token |
 
 - **Target**: a honeypot sensor of any enrolled agent, of a kind the
   breadcrumb leads to. A script to an `smb` target needs a sensor that
-  serves a share, and a Windows script one on port 445.
+  serves a share, and a Windows script one on port 445. A cloud breadcrumb
+  takes a **Cloud token** instead: an active, armed cloud decoy whose key
+  no other breadcrumb carries and no sensor serves as a decoy file (a key
+  is planted in one place only; otherwise `409 cloud_token_in_use`). Its
+  optional profile name (AWS) is drawn when empty and is never
+  `default`, which the host's own AWS tools would use without being
+  asked. A cloud breadcrumb is not sent to the agent while its token is
+  paused or revoked.
 - **Path**: suggested from the kind and the agent's platform, under the
   home of a user you name in place of `<user>` (for example
   `/home/<user>/notes/access.txt`, `C:\Users\<user>\Desktop\access.txt`);
@@ -379,7 +401,9 @@ names them.
 **What an incident shows.** When a breadcrumb's password is used against
 any honeypot (an SSH login, or an NTLM response over SMB or RDP that the
 password computes), the incident is **critical** and the link is
-*confirmed*. A user name alone (an `.rdp` breadcrumb, a wrong password,
+*confirmed*. When a cloud breadcrumb's key is used, the incident is on the
+cloud token, **critical**, and its link to the breadcrumb is *confirmed*
+too, whatever state the breadcrumb is in. A user name alone (an `.rdp` breadcrumb, a wrong password,
 the `http_login` honeypot, which does not capture the password) makes a
 *likely* link on the honeypot the breadcrumb names, and leaves the
 severity as the sensor set it.
@@ -392,6 +416,8 @@ on the Breadcrumbs page:
 - confirmed: `Credential from breadcrumb <kind> <id> planted on <host>
   (<agent id>): the password matched` (`the password matched (NTLM
   response)` for SMB and RDP);
+- confirmed, a cloud key: `Key from breadcrumb <kind> <id> planted on
+  <host> (<agent id>): the cloud key was used (AWS)` (or `(Azure)`);
 - likely: `The user name of breadcrumb <kind> <id> (planted on <host>,
   <agent id>) was tried: ` and then what the password check found:
   - `the password did not match the planted one`: a captured password or
@@ -413,7 +439,7 @@ link is the `breadcrumb` object of the API's incident
 
 #### After a critical incident
 
-**What it proves.** A *confirmed* link means a honeypot received the
+**What it proves.** A *confirmed* password link means a honeypot received the
 breadcrumb's password, typed over SSH or as an NTLM response it computes.
 The API generated that password for this breadcrumb alone; outside the
 console (and whoever revealed it), it exists only in the file on the
