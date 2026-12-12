@@ -87,7 +87,7 @@ const AWS_BODY = fixture("aws-cloudtrail-api-call.json");
 const AZURE_BODY = fixture("azure-log-alert-v2.json");
 
 /** The fields the gateway forwards from the AWS fixture's record: a fresh eventID, its time in the last hour, `over` applied. */
-function awsFields(over: { sourceIPAddress?: string; accessKeyId?: string } = {}): Rec {
+function awsFields(over: { sourceIPAddress?: string; accessKeyId?: string; eventTime?: string } = {}): Rec {
   const record = obj(AWS_BODY["detail"]);
   const identity = obj(record["userIdentity"] ?? {});
   const out: Rec = {};
@@ -101,6 +101,7 @@ function awsFields(over: { sourceIPAddress?: string; accessKeyId?: string } = {}
   if (typeof identity["accessKeyId"] === "string") out["accessKeyId"] = identity["accessKeyId"];
   if (over.sourceIPAddress !== undefined) out["sourceIPAddress"] = over.sourceIPAddress;
   if (over.accessKeyId !== undefined) out["accessKeyId"] = over.accessKeyId;
+  if (over.eventTime !== undefined) out["eventTime"] = over.eventTime;
   return out;
 }
 
@@ -685,6 +686,20 @@ describe("a key_used passes the throttle once per token and source an hour", () 
     expect(second.throttled).toBe(true);
     // A stated address is another source.
     expect((await s.incident(await used(s, cloud, ADDRESS_A))).throttled).toBe(false);
+  });
+
+  it("the hour runs from when a use was received, not from the time its event states", async () => {
+    const s = await setup();
+    const cloud = await s.armed("aws");
+    await probes(s, cloud.id, 30);
+    // CloudTrail can deliver late: both events state a time six days back.
+    const old = new Date(Date.now() - 6 * 24 * 3_600_000).toISOString().replace(/\.\d{3}Z$/, "Z");
+    const late = () =>
+      s.post(cloud.id, cloudEvent(cloud.id, "aws", { fields: awsFields({ sourceIPAddress: ADDRESS_A, eventTime: old }), secret: cloud.ingest }));
+    const first = await s.incident(await late());
+    expect(first.throttled).toBe(false);
+    expect(Date.now() - Date.parse((first as unknown as { seenAt: string }).seenAt)).toBeGreaterThan(5 * 24 * 3_600_000);
+    expect((await s.incident(await late())).throttled).toBe(true);
   });
 
   it("an hour later the same source passes again", async () => {
