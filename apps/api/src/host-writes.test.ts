@@ -604,8 +604,10 @@ describe("an agent of a release before host-write records", () => {
     expect(res.statusCode).toBe(409);
     expect(body(res)).toMatchObject({ error: "agent_too_old" });
     expect(body(res).message).toBe(
-      "this agent has not reported a host-write record: it is of a release that writes a deployment's file over an " +
-        "existing one, readable by every user, and creates its directory anywhere; upgrade the agent, then deploy",
+      "this agent has not reported a host-write record: it is of an earlier release (which writes a " +
+        "deployment's file over an existing one, readable by every user, and creates its directory anywhere), " +
+        "or it has not sent a heartbeat since it was enrolled; a deployment is accepted once it reports one: " +
+        "upgrade it, or wait for its first heartbeat",
     );
     expect(await s.deployments(a)).toEqual([]);
     expect(s.lastAudit("agent.deploy")).toMatchObject({ outcome: "error", detail: { error: "agent_too_old", status: 409 } });
@@ -626,8 +628,9 @@ describe("an agent of a release before host-write records", () => {
       expect(rows.find((d) => d.id === id)).toMatchObject({
         status: "failed",
         error:
-          "agent_too_old: this agent has not reported a host-write record: it is of a release that writes a deployment's file " +
-          "over an existing one, readable by every user, and creates its directory anywhere; upgrade the agent, then deploy again",
+          "agent_too_old: this agent's heartbeat carries no host-write record: it is of an earlier release " +
+          "(which writes a deployment's file over an existing one, readable by every user, and creates its " +
+          "directory anywhere); upgrade the agent, then deploy again",
       });
     }
     const audits = () => s.db.select().from(auditLog).where(eq(auditLog.action, "agent.deploy")).all();
@@ -655,9 +658,10 @@ describe("an agent of a release before host-write records", () => {
     expect(res.statusCode).toBe(409);
     expect(body(res)).toMatchObject({ error: "agent_too_old" });
     expect(body(res).message).toBe(
-      "sensors.1: this agent has not reported a host-write record: it is of a release that creates a planted file's " +
-        "directories anywhere and writes the file through a link at its path; upgrade the agent before adding or changing " +
-        "a planted_credential sensor",
+      "sensors.1: this agent has not reported a host-write record: it is of an earlier release (which " +
+        "creates a planted file's directories anywhere and writes the file through a link at its path), or it " +
+        "has not sent a heartbeat since it was enrolled; a new or changed planted_credential sensor is " +
+        "accepted once it reports one: upgrade it, or wait for its first heartbeat",
     );
     // Reading sensors write nothing: a file_watch is saved.
     expect((await s.save(a, [{ kind: "file_watch", config: { path: "/home/alice/.aws/credentials" } }])).statusCode).toBe(200);

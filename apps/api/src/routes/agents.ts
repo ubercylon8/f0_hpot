@@ -275,27 +275,50 @@ function deploymentPathRefusal(platform: string, targetDir: string, filename: st
 }
 
 /**
- * Why an agent that has not reported a host-write record (a release before
- * the create-only writer: its host_writes is null) is sent no deployment:
- * that release writes a deployment's file over whatever is there, 0644, and
- * creates its directory anywhere, 0755.
+ * What an earlier release (before the create-only writer) does with a
+ * deployment: writes its file over whatever is there, 0644, and creates its
+ * directory anywhere, 0755.
  */
-const OLD_AGENT_DEPLOY =
-  "this agent has not reported a host-write record: it is of a release that writes a deployment's file over an " +
-  "existing one, readable by every user, and creates its directory anywhere";
+const EARLIER_DEPLOY_WRITER =
+  "which writes a deployment's file over an existing one, readable by every user, and creates its directory anywhere";
 /**
- * Why such an agent is sent no new or changed planted file: that release
- * writes one only where nothing is, but creates its directories anywhere and
- * follows a link at its path (a dangling link makes it create the target).
+ * What it does with a planted file (a planted_credential sensor, so a
+ * breadcrumb): writes it only where nothing is, but creates its directories
+ * anywhere and follows a link at its path (a dangling link makes it create
+ * the target).
  */
-const OLD_AGENT_PLANTED =
-  "this agent has not reported a host-write record: it is of a release that creates a planted file's directories " +
-  "anywhere and writes the file through a link at its path";
+export const EARLIER_PLANTED_WRITER =
+  "which creates a planted file's directories anywhere and writes the file through a link at its path";
+
 /**
- * The error a breadcrumb not yet planted is refused with at the heartbeat
- * of such an agent: none is delivered to it (deliver.ts, breadcrumbSensors).
+ * Why nothing is written for an agent whose host_writes is null, where no
+ * heartbeat is at hand: null is both an agent of an earlier release and one
+ * enrolled or re-enrolled that has not sent a heartbeat since, and the
+ * agent row does not tell them apart (enrolment sets last_seen_at too).
+ * `writer`: what the earlier release does with this kind of write; `then`:
+ * what the operator does.
  */
-const OLD_AGENT_BREADCRUMB = `agent_too_old: ${OLD_AGENT_PLANTED}; it is delivered once the agent is upgraded and reports one`;
+export function noHostWriteRecord(writer: string, then: string): string {
+  return (
+    `this agent has not reported a host-write record: it is of an earlier release (${writer}), ` +
+    `or it has not sent a heartbeat since it was enrolled; ${then}`
+  );
+}
+
+/** The same at a heartbeat that carries none: the agent is of an earlier release. */
+const heartbeatWithoutRecord = (writer: string, then: string) =>
+  `this agent's heartbeat carries no host-write record: it is of an earlier release (${writer}); ${then}`;
+
+/** The error of a deployment queued before the API refused them, failed at such a heartbeat. */
+const QUEUED_DEPLOYMENT_FAILED = `agent_too_old: ${heartbeatWithoutRecord(EARLIER_DEPLOY_WRITER, "upgrade the agent, then deploy again")}`;
+/**
+ * The error a breadcrumb not yet planted is refused with at such a
+ * heartbeat: none is delivered to it (deliver.ts, breadcrumbSensors).
+ */
+const OLD_AGENT_BREADCRUMB = `agent_too_old: ${heartbeatWithoutRecord(
+  EARLIER_PLANTED_WRITER,
+  "it is delivered once the agent is upgraded and reports one",
+)}`;
 
 /** The planted_credential fields that decide what file is written, compared to tell a saved sensor sent back from a new one. */
 const plantedIdentity = (config: unknown): string => {
@@ -752,7 +775,7 @@ export function registerAgentRoutes(
         db.transaction((tx) => {
           const failed = tx
             .update(agentDeployments)
-            .set({ status: "failed", error: `agent_too_old: ${OLD_AGENT_DEPLOY}; upgrade the agent, then deploy again`, completedAt: atIso })
+            .set({ status: "failed", error: QUEUED_DEPLOYMENT_FAILED, completedAt: atIso })
             .where(and(inArray(agentDeployments.id, queued), eq(agentDeployments.status, "pending")))
             .run().changes;
           if (failed === 0) return;
@@ -1024,9 +1047,11 @@ export function registerAgentRoutes(
         });
       }
     }
-    // An agent without a host-write record writes a planted_credential's file
-    // only where nothing is, but creates its directories anywhere and follows
-    // a link at its path: an enabled one is refused unless it is one already
+    // An agent without a host-write record (of an earlier release, or not
+    // heard from since it was enrolled: noHostWriteRecord) may be one that
+    // writes a planted_credential's file only where nothing is, but creates
+    // its directories anywhere and follows a link at its path: an enabled
+    // one is refused unless it is one already
     // saved enabled with the same path, content and label (sent back as it
     // is, as the console does), which is kept and still delivered. A disabled
     // one is saved: that release runs no disabled sensor.
@@ -1046,7 +1071,10 @@ export function registerAgentRoutes(
         request.audit.detail = { ...request.audit.detail, error: "agent_too_old", sensor: i };
         return reply.code(409).send({
           error: "agent_too_old",
-          message: `sensors.${i}: ${OLD_AGENT_PLANTED}; upgrade the agent before adding or changing a planted_credential sensor`,
+          message: `sensors.${i}: ${noHostWriteRecord(
+            EARLIER_PLANTED_WRITER,
+            "a new or changed planted_credential sensor is accepted once it reports one: upgrade it, or wait for its first heartbeat",
+          )}`,
         });
       }
     }
@@ -1190,11 +1218,18 @@ export function registerAgentRoutes(
       request.audit.detail = { error: refused.body.error, ...(refused.body.reason ? { reason: refused.body.reason } : {}) };
       return reply.code(refused.status).send(refused.body);
     }
-    // An agent without a host-write record would overwrite a file at the
-    // path: nothing is queued for it.
+    // An agent without a host-write record (of an earlier release, or not
+    // heard from since it was enrolled) may be one that would overwrite a
+    // file at the path: nothing is queued for it.
     if (readHostWrites(agent.hostWrites) === null) {
       request.audit.detail = { error: "agent_too_old" };
-      return reply.code(409).send({ error: "agent_too_old", message: `${OLD_AGENT_DEPLOY}; upgrade the agent, then deploy` });
+      return reply.code(409).send({
+        error: "agent_too_old",
+        message: noHostWriteRecord(
+          EARLIER_DEPLOY_WRITER,
+          "a deployment is accepted once it reports one: upgrade it, or wait for its first heartbeat",
+        ),
+      });
     }
     // Not over the file of a breadcrumb that is not final: the agent's
     // writer would replace it, and its sensor report the change.

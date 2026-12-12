@@ -1121,6 +1121,13 @@ describe("the whole-branch review", () => {
     const refused = await plant(s, sshPlant(s));
     expect(refused.statusCode).toBe(409);
     expect(refused.json()).toMatchObject({ error: "agent_too_old" });
+    // Not heard from since it was re-enrolled: the message names both causes.
+    expect(refused.json().message).toBe(
+      "this agent has not reported a host-write record: it is of an earlier release (which creates a " +
+        "planted file's directories anywhere and writes the file through a link at its path), or it has not " +
+        "sent a heartbeat since it was enrolled; a breadcrumb is accepted once it reports one: upgrade it, or " +
+        "wait for its first heartbeat",
+    );
     const agentKey = again.json<{ agent_key: string }>().agent_key;
     await heartbeat(s.app, { ...s.a, agentKey });
     expect((await plant(s, sshPlant(s))).statusCode).toBe(201);
@@ -1151,9 +1158,9 @@ describe("the whole-branch review", () => {
   });
 
   const TOO_OLD =
-    "agent_too_old: this agent has not reported a host-write record: it is of a release that creates a planted " +
-    "file's directories anywhere and writes the file through a link at its path; it is delivered once the agent " +
-    "is upgraded and reports one";
+    "agent_too_old: this agent's heartbeat carries no host-write record: it is of an earlier release " +
+    "(which creates a planted file's directories anywhere and writes the file through a link at its " +
+    "path); it is delivered once the agent is upgraded and reports one";
   const oldBeat = (s: Stack, extra: Record<string, unknown> = {}) => heartbeat(s.app, s.a, { host_writes: undefined, ...extra });
   const crumbIds = (beat: { sensors: { id: string }[] }) => beat.sensors.map((x) => x.id).filter((id) => id.startsWith("brc_"));
 

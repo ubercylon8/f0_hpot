@@ -44,7 +44,7 @@ import { agentDeployments, agents, agentSensors, tokens } from "../db/schema.js"
 import { newTokenId } from "../ids.js";
 import { revealLimiter } from "../reveal-limit.js";
 import { SealError, type Sealer } from "../sealing.js";
-import { bindToken, hostPathRefusal, readHostWrites } from "./agents.js";
+import { bindToken, EARLIER_PLANTED_WRITER, hostPathRefusal, noHostWriteRecord, readHostWrites } from "./agents.js";
 
 /**
  * The version of the templates (render.ts, wording.ts) a breadcrumb is
@@ -175,7 +175,10 @@ export function registerBreadcrumbRoutes(
           request,
           409,
           "agent_too_old",
-          "this agent has not reported a host-write record: it is of a release that cannot plant a file create-only; upgrade it",
+          noHostWriteRecord(
+            EARLIER_PLANTED_WRITER,
+            "a breadcrumb is accepted once it reports one: upgrade it, or wait for its first heartbeat",
+          ),
         );
       }
       if (hostWrites.state !== "ok") {
