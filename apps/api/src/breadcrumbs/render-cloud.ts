@@ -6,7 +6,7 @@ import type { CloudBreadcrumbKind, HostPlatform } from "@f0/deception-shared";
 import type { CloudCredentialsOptions } from "../cloud/store.js";
 import { BREADCRUMB_MAX_BYTES } from "./render.js";
 import { BREADCRUMB_USERNAME } from "./store.js";
-import { chooser } from "./wording.js";
+import { assertSeed, chooser } from "./wording.js";
 
 /**
  * The file an `aws_profile` or `azure_profile` breadcrumb plants: the armed
@@ -14,8 +14,8 @@ import { chooser } from "./wording.js";
  * which alone opens the key) in a form chosen here.
  *
  * - AWS: an INI section `[<name>]` named after the profile with the key, as
- *   in the credentials file, and a `region` line or none, chosen by the
- *   breadcrumb's seed. The AWS config file (`.aws/config`) is never written:
+ *   in the credentials file, and always a `region` line (files differ by
+ *   their profile and file names, not by this line). The AWS config file (`.aws/config`) is never written:
  *   the host path rule refuses it (a `credential_process` line there names
  *   a command the CLI and SDKs run).
  * - Azure: the `.env` lines the SDKs read, or the JSON `az ad sp
@@ -60,12 +60,13 @@ export function cloudFormFor(path: string, seed: string): "env" | "json" {
  * the key is not armed (`file` gives null), or on a file over the limit.
  */
 export function renderCloudBreadcrumb(i: CloudRenderInput): string {
-  const c = chooser(i.seed, "cloud-file");
+  // The seed chooses an Azure file's form; one that is no seed is refused for either kind.
+  assertSeed(i.seed);
   if (!BREADCRUMB_USERNAME.test(i.profile)) throw new Error("cloud breadcrumb not rendered: the profile is not a breadcrumb user name");
   const eol = i.platform === "windows" ? "\r\n" : "\n";
   const opts: CloudCredentialsOptions & { eol: "\n" | "\r\n" } =
     i.kind === "aws_profile"
-      ? { eol, profile: i.profile, region: c.pick([true, false]) }
+      ? { eol, profile: i.profile, region: true }
       : { eol, form: cloudFormFor(i.path, i.seed) };
   const rendered = i.file(opts);
   if (rendered === null) throw new Error("cloud breadcrumb not rendered: the cloud decoy is not armed");

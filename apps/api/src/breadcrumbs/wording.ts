@@ -34,6 +34,11 @@ export interface Chooser {
   int(min: number, max: number): number;
 }
 
+/** Throws unless `seed` is a breadcrumb's seed (32 lower-case hex characters). */
+export function assertSeed(seed: string): void {
+  if (!SEED.test(seed)) throw new Error("a breadcrumb's seed is 32 lower-case hex characters");
+}
+
 /**
  * Seeded choices: a stream of HMAC-SHA256(seed, `${purpose}/${counter}`)
  * blocks read four bytes at a time, each draw rejection-sampled so that every
@@ -42,7 +47,7 @@ export interface Chooser {
  * they were.
  */
 export function chooser(seed: string, purpose: string): Chooser {
-  if (!SEED.test(seed)) throw new Error("a breadcrumb's seed is 32 lower-case hex characters");
+  assertSeed(seed);
   const key = Buffer.from(seed, "hex");
   let counter = 0;
   let block = Buffer.alloc(0);

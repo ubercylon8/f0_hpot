@@ -100,11 +100,9 @@ describe("renderCloudBreadcrumb", () => {
         const section = ini.get(profile)!;
         expect(section.get("aws_access_key_id")).toBe(accessKeyId);
         expect(section.get("aws_secret_access_key")).toBe(secretAccessKey);
-        const region = section.get("region");
-        if (region !== undefined) expect(region).toMatch(/^[a-z]{2}-[a-z]+-\d$/);
-        expect([...section.keys()].sort()).toEqual(
-          ["aws_access_key_id", "aws_secret_access_key", ...(region === undefined ? [] : ["region"])].sort(),
-        );
+        // Every planted file carries the region line.
+        expect(section.get("region")).toMatch(/^[a-z]{2}-[a-z]+-\d$/);
+        expect([...section.keys()].sort()).toEqual(["aws_access_key_id", "aws_secret_access_key", "region"]);
       }
     }
     // A profile the section cannot hold, or a seed that is not one, is refused.
@@ -178,7 +176,7 @@ describe("renderCloudBreadcrumb", () => {
     expect(cloudFormFor("/home/alice/.azure/creds", seedOf(7))).toBe(cloudFormFor("/home/alice/.azure/creds", seedOf(7)));
   });
 
-  it("two seeds give different files (profile, region line or form)", () => {
+  it("two seeds give different files (profile or form; every AWS file has its region line)", () => {
     const aws = armed("aws");
     const awsFiles = new Set<string>();
     const regionLines = new Set<boolean>();
@@ -196,7 +194,7 @@ describe("renderCloudBreadcrumb", () => {
       regionLines.add(/^region = /m.test(text));
     }
     expect(awsFiles.size).toBeGreaterThan(20);
-    expect([...regionLines].sort()).toEqual([false, true]);
+    expect([...regionLines]).toEqual([true]);
     // The same seed and profile give the same bytes: the file is rendered once and stored.
     const again = (seed: string) =>
       renderCloudBreadcrumb({ kind: "aws_profile", platform: "unix", seed, profile: "ops", path: "/home/alice/.aws/c", file: aws.file });
