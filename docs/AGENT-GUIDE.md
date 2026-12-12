@@ -2,8 +2,9 @@
 
 `agent/` is a Go binary that enrolls with the console, sends a periodic
 heartbeat, and runs whatever sensors the console has configured for it. This
-guide covers enrollment, the sensor kinds, how configuration reaches a
-running agent, sensor state and the alerts it raises, the on-disk trigger
+guide covers enrollment, the sensor kinds and the events they report, the
+decoy files a honeypot serves, the keys it keeps, how configuration reaches
+a running agent, sensor state and the alerts it raises, the on-disk trigger
 spool, self-update, and retirement — including three limitations you
 should know about before you rely on any of this in production.
 
@@ -177,12 +178,262 @@ crashing the sensor.
 
 | Kind | File | Config fields | Notes |
 |---|---|---|---|
-| `ssh` | `agent/internal/sensors/ssh.go` | `port` (default `2222`), `banner`: the identification line it sends (default `SSH-2.0-OpenSSH_9.6`; a value without the `SSH-2.0-` prefix gets it, and the prefix is never sent twice; a value that holds a control character, is longer than 200 bytes or is empty is not one a client accepts, so the default is sent instead and the agent's log says why) | Accepts *any* password for *any* user — that's the point — and captures the attempted credentials plus, on interactive login, the command and environment. The password goes to the console's credential vault; the agent log records the username, the password's length and the commands, never the password. Each connection gets 30 seconds idle and 300 seconds in total. |
+| `ssh` | `agent/internal/sensors/ssh.go`, `ssh_hostkeys.go`, `ssh_refuse.go`, `shell*.go` | `port` (default `2222`); `banner`: the identification line it sends (default `SSH-2.0-OpenSSH_9.6`); `hostname`: the shell's host name (default: the agent's host name); `files`: the [decoy files](#decoy-files-files) in the session's home directory | Accepts *any* password for *any* user — that's the point — refuses every public key, and gives the session an emulated shell that reports each command and runs none. See [The `ssh` sensor](#the-ssh-sensor). |
 | `http_login` | `agent/internal/sensors/httplogin.go` | `port` (default `8081`), `app_name` (default `Router Admin`), `alert_on_get` (bool, default `false`) | Serves a fake login form; a `POST /login` always reports the attempt and returns 503. With `alert_on_get: true`, a plain page view alerts too — off by default so a scanner's GET doesn't also fire. |
-| `smb` | `agent/internal/sensors/smb.go`, `smb1.go` | `port` (default `445`) | Answers SMB2 and SMB1 negotiation (a non-SMB payload is reported as a probe, a negotiation as an incident of its own), then runs one NTLM challenge round in session setup and refuses the logon. A client that authenticates with NTLM (SMB2, or SMB1 with extended security) is captured as username, domain, workstation and its NTLM response as a hashcat line scored against the challenge the sensor issued; an SMB1 client using legacy security is captured as username, domain and the password bytes it sent. The hashcat line goes to the console's credential vault. Not captured: Kerberos, and anything after the logon (shares and files are not emulated). |
-| `rdp` | `agent/internal/sensors/rdp.go`, `rdp_credssp.go` | `port` (default `3389`) | **Known issue: connections from standard RDP clients are not reported yet.** The handler reads the first byte after the TPKT header as the X.224 PDU type (`0xe0`), where a conforming client (`mstsc`, FreeRDP, the common scanners) sends the length indicator first and the type second. Such a connection is closed without an incident, so nothing below happens for it. A sender that puts `0xe0` first is reported as a `connection_request` with its source address and the security it asked for, and answered with a connection confirm; if it asked for NLA it is taken into TLS with a self-signed certificate made when the sensor starts, and its CredSSP NTLM exchange is captured (username, domain, workstation and the NTLM response as a hashcat line, to the credential vault). The username from a `mstshash` cookie is not reported. No session is emulated after authentication. Until this is fixed, do not rely on the `rdp` sensor to see RDP connection attempts; the `smb` and `ssh` sensors are not affected. |
+| `smb` | `agent/internal/sensors/smb.go`, `smb1.go`, `smb2*.go` | `port` (default `445`); `share`: a share name, 1 to 32 letters, digits, `_` or `-`, the first a letter or digit (default: none); `files`: the [decoy files](#decoy-files-files) on the share; the [persona](#server-personas-smb-and-rdp) keys | Captures the NTLM exchange of every logon. Without a `share` it then refuses the logon; with one it admits the client as a guest to a read-only share. See [The `smb` sensor](#the-smb-sensor). |
+| `rdp` | `agent/internal/sensors/rdp.go`, `rdp_cert.go`, `rdp_credssp.go` | `port` (default `3389`); the [persona](#server-personas-smb-and-rdp) keys | Reports each X.224 Connection Request, with the user name of its `mstshash` cookie, and captures the NTLM exchange of a client that uses CredSSP (NLA). No session is emulated after authentication. See [The `rdp` sensor](#the-rdp-sensor). |
 | `planted_credential` | `agent/internal/sensors/planted.go` | `path` (**required**), `label` (default: `path`), `content` (default: a canned bait file), `interval_seconds` (default `5`) | Writes a bait file (creating parent directories as needed) if it doesn't already exist, then polls its access/modification signature. Any access — read or write — reports a high-severity trigger; a deletion reports once and the sensor stops (re-plant to resume). Subject to limitation 1 above. |
 | `file_watch` | `agent/internal/sensors/filewatch.go` | `path` (**required**), `label` (default: `path`), `interval_seconds` (default `5`), `watch_atime` (bool, default `true`) | Watches an *existing* file you did not create (`/etc/shadow`, a browser cookie store, a KeePass database) for any change to its modification time, and — unless `watch_atime` is set to `false` — its access time. Same read-detection caveat as `planted_credential`. |
+
+The console checks `banner`, `share` and `files` when a sensor set is
+saved (`PUT /api/v1/agents/:id/sensors`, `sensorConfigSchema` in
+`packages/shared/src/agent.ts`) and refuses the save with `400` naming the
+field. `share` and `files` are taken only on `smb` and `ssh` sensors; a
+`share` on an `ssh` sensor has no effect. The agent checks each of them
+again, with a log line for each it does not take: a `banner` it cannot
+send is replaced by the default, a `share` of another shape is ignored
+(which leaves the sensor without a share), and a file that breaks a rule
+is dropped.
+
+No honeypot runs a process, opens an outbound connection or executes what
+a client sends: every answer is built in the agent's memory from the
+sensor's configuration, its persona and a per-sensor seed. The guards are
+listed in
+[`docs/SECURITY-OVERVIEW.md`](SECURITY-OVERVIEW.md#agent-trust).
+
+### The `ssh` sensor
+
+**Banner.** `banner` is the identification line the sensor sends; the
+default is `SSH-2.0-OpenSSH_9.6`. A value without the `SSH-2.0-` prefix
+gets it, and the prefix is never sent twice. The console refuses a
+`banner` that is not 1 to 200 printable ASCII characters. The agent checks
+it again: a value that holds a control character, is longer than 200 bytes
+or is empty is not one a client accepts, so the default is sent instead
+and the agent's log says why. A banner that names another OpenSSH version
+still gets OpenSSH 9.6's algorithm lists.
+
+**Host keys.** The sensor has three host keys, as a stock OpenSSH server
+has: RSA-3072, ECDSA P-256 and Ed25519. It offers them in OpenSSH's order
+(`rsa-sha2-512`, `rsa-sha2-256`, `ecdsa-sha2-nistp256`, `ssh-ed25519`) and
+never signs with `ssh-rsa`. Each key is made at the sensor's first start
+and kept in the agent's [key store](#keys-in-the-state-directory), so a
+client sees the same keys after a restart. When the key store cannot be
+read or written, the sensor runs on keys held in memory until the agent
+restarts, and logs that once. The key exchange, cipher and MAC lists are
+OpenSSH 9.6's, without the algorithms the SSH library does not implement
+([`docs/SECURITY-OVERVIEW.md`](SECURITY-OVERVIEW.md#known-limits)).
+
+**Authentication.** Any password for any user is accepted and reported as
+`credential_attempt`; the password goes to the console's credential vault,
+and the agent's log records its length only. Every public key a client
+offers is refused and reported as `publickey_attempt`, with the key's type
+and SHA-256 fingerprint; the key itself is not reported. A connection ends
+at its sixth failed authentication attempt, as with OpenSSH's
+`MaxAuthTries`.
+
+**The shell.** An accepted session gets an emulated shell of an Ubuntu
+24.04 server. On a terminal it shows a login banner and the prompt
+`<user>@<host>:<dir>$ ` (`#` for `root`); without one it shows neither and
+echoes nothing. `<user>` is the login name (one that is not a valid Linux
+user name shows as `admin`). `<host>` is the first label of `hostname`, in
+lower case, or `ubuntu` when that is not a valid host name label. The home
+directory is `/root` for `root` and `/home/<user>` for anyone else, and it
+holds the sensor's [decoy files](#decoy-files-files). An `exec` request
+(`ssh host 'cmd'`) gets the same answers as the shell.
+
+- The line is parsed as bash parses it: `;`, `&&`, `||`, pipes, groups,
+  redirections, quotes, variables, aliases, here-documents and
+  here-strings, command substitution one level deep and integer
+  arithmetic (`$((…))`).
+- These commands are answered: the common bash builtins (`cd`, `pwd`,
+  `echo`, `printf`, `export`, `unset`, `alias`, `type`, `which`,
+  `history`, `test`, `read`, `set`, `declare`, `exit`, `logout` and
+  others); `whoami`, `id`, `hostname`, `uname`, `ps`, `w`, `who`, `last`,
+  `env`, `date`, `uptime`, `nproc`, `free`, `df`, `ip`, `mount`,
+  `findmnt`, `dmesg`, `sleep`; `ls`, `cat`, `grep`, `egrep`, `fgrep`,
+  `head`, `tail`, `wc`, `cut`, `sort`, `uniq`, `awk`, `tee`, `base64`,
+  `xargs` over a read-only tree held in memory, which includes the
+  persona's files under `/etc` and `/proc`; `crontab`, `apt`, `apt-get`,
+  `dpkg`, `python3`, `perl`, `sh`, `bash`, `dash`.
+- `sudo`, `su`, `passwd` and `chpasswd` take passwords as the real tools
+  do, report each as `sudo_password` (to the credential vault), and accept
+  none: nothing changes.
+- `wget`, `curl`, `nc`, `ssh` and `scp` fail as on a host without a way
+  out: the connection is refused, or the name does not resolve. Nothing
+  is looked up and nothing is dialled.
+- Every write (`touch`, `mkdir`, `rm`, `mv`, `cp`, `chmod`, `chown`, a
+  redirection into a file) fails with `Read-only file system`, and
+  `mount` shows `/` mounted read-only. `python3` and `perl` run nothing:
+  they print their version when asked for it, and otherwise nothing.
+- Any other command answers `<name>: command not found`.
+- On a terminal the line can be edited as in bash's readline for the
+  common keys: Left, Right, Home, End, Backspace, Delete, Ctrl-A, -E, -B,
+  -F, -U, -K, -W, -L, Up and Down over the session's last 128 lines, and
+  Tab, which completes a word that has one candidate and lists up to 64 at
+  a second Tab.
+
+**Reports.** Each command is reported as one `command` incident: a line
+`whoami; ls` gives two. The command text, with a here-document's body
+after it, is cut to 512 bytes (`truncated: true` when cut). The lines of
+a script fed to `sh`, `bash` or `dash` on standard input are reported as
+commands too, each with `via` naming the shell. A session reports at most
+64 `command` and `sudo_password` incidents together, then one
+`session_truncated` (`reason: "commands"`); the shell goes on answering,
+unreported. The first 9 passwords a session is given are reported as
+`sudo_password`. A password a command hands to `sudo -S`, `passwd` or
+`chpasswd` through a pipe, a here-string or a here-document is replaced by
+`********` in that command's report, which then carries `masked: true`
+(and `password_not_captured: true` when the password was past the ninth
+and so not reported); the line's other commands and later lines are
+reported as typed. Any other command text is reported as typed: a
+password typed as an argument (`mysql -pX`) is in the incident as
+evidence, not in the vault.
+
+**Limits.**
+
+- A line is at most 512 bytes; one line runs at most 16 commands; an
+  `exec` request is cut to 64 KiB and 256 lines.
+- A session writes at most 256 KiB to the client, then reports
+  `session_truncated` (`reason: "output"`) and ends with status 1.
+- A session may pass at most 32 MiB through its pipes and substitutions
+  and run at most 4 096 lines; past either it reports
+  `session_truncated` (`reason: "work"`) and the connection is closed.
+- The pauses a session's commands make (`sudo` after a wrong password,
+  `sleep`, a name that does not resolve) add up to at most 30 seconds;
+  after that they take no time.
+- A sensor runs at most a quarter of the host's processors' worth of shell
+  lines at once (at least one); the others wait. The agent as a whole uses
+  half the host's processors (at least two) unless `GOMAXPROCS` is set in
+  its environment, and logs which at start.
+- A connection holds at most 10 sessions at once, as with OpenSSH's
+  `MaxSessions`; one more is refused and reported once. Input a session
+  has not read is kept up to 64 KiB; the rest is dropped.
+- Each connection gets 30 seconds idle and 300 seconds in total.
+
+**Refused and reported** (`forward_refused`): a `direct-tcpip` or any other
+channel that is not a session, `tcpip-forward`, `cancel-tcpip-forward`,
+`streamlocal-forward@openssh.com`, agent forwarding, X11 forwarding, every
+subsystem (`sftp` included) and an eleventh session. Each is refused as an
+OpenSSH server that does not allow it refuses it. A connection reports at
+most 16 refusals; the rest are refused unreported.
+
+### The `smb` sensor
+
+**Negotiation and capture.** The sensor answers SMB1 and SMB2 negotiation.
+A payload that is not SMB is reported as `probe`, each negotiation as
+`negotiate`. SMB2 is spoken at dialect 2.1 or 2.0.2, the highest the
+client offers, with signing enabled but not required and no encryption.
+Session setup runs one NTLM exchange, bare or in SPNEGO; a client that
+leads with another mechanism is asked for NTLM. The response is reported
+as `ntlm_credentials` with a hashcat line scored against the challenge the
+sensor issued (hashcat mode 5500 for NTLMv1, 5600 for NTLMv2), which goes
+to the credential vault. An SMB1 client using legacy security is reported
+as `legacy_credentials`, its password bytes as a mode 5500 line. A
+connection reports at most 3 credential attempts; further ones are
+answered and counted in one `credentials_truncated`. Kerberos is not
+captured.
+
+**Without `share`** the logon is refused (`STATUS_LOGON_FAILURE`), as
+before this release. The connection gets 60 seconds in total and 5 seconds
+for each message after the first.
+
+**With `share`** the logon is admitted as a guest session (an anonymous
+logon as a null session), over SMB2 only. An SMB1 negotiation that also
+offers SMB2 is then answered in SMB2, so a client with SMB1 enabled still
+reaches the share. An SMB1-only client is captured and refused; there is
+no share over SMB1. The session can:
+
+- connect to `IPC$` and to the configured share (`tree_connect`, with
+  `granted: false` and `STATUS_BAD_NETWORK_NAME` for any other name, such
+  as `C$` or `ADMIN$`);
+- open the share's root, or one of its files for reading;
+- list the root (`QUERY_DIRECTORY`; the first listing of a connection is
+  reported as `share_listed` with the names it matched) and query a file's
+  or the volume's information (`QUERY_INFO`);
+- read a file (`READ`, at most 64 KiB a request; the first read of each
+  file on a connection is reported as `file_read`), and close it;
+- disconnect, log off and echo.
+
+Everything that would change the share is refused with
+`STATUS_ACCESS_DENIED` and reported as `write_refused`, naming the
+operation: a `CREATE` that asks for any write access, any disposition
+other than opening an existing file, or delete on close (`create`); a pipe
+opened on `IPC$` (`pipe`); `WRITE` (`write`); `SET_INFO`, which renames,
+deletes and sets attributes (`set_info`); `LOCK` (`lock`); `FLUSH`
+(`flush`); and any `IOCTL` (`ioctl`, with its `code`). Two IOCTLs are
+not reported as `write_refused`: `FSCTL_VALIDATE_NEGOTIATE_INFO` is
+answered as a 2.1 server answers it (`STATUS_FILE_CLOSED`) and counted in
+`refusals_truncated`, and a DFS referral request on `IPC$` is answered as
+a server without DFS answers it. `CHANGE_NOTIFY` and `OPLOCK_BREAK` are answered as not supported.
+Nothing a client sends is stored or served back.
+
+A connection reports at most 16 `tree_connect` and 16 `write_refused`
+incidents; the rest are counted in one `refusals_truncated` when it ends.
+It holds at most 8 tree connects and 16 open files, takes at most 16
+commands in a compound frame, 128 KiB in a frame and 4 096 commands in all,
+and gets 300 seconds in total and 60 seconds for each message after the
+first. The server GUID, the volume's label, serial number, sizes and
+creation time, and the file ids are derived from a seed kept in the
+[key store](#keys-in-the-state-directory), so they hold across restarts
+and differ between sensors.
+
+### The `rdp` sensor
+
+**The request.** The sensor reads one X.224 Connection Request as
+MS-RDPBCGR gives it: the TPKT header, the length indicator, the CR code,
+the source reference, then an optional cookie line and an optional
+`RDP_NEG_REQ`. The cookie line is `Cookie: mstshash=<name>`, whose name is
+reported as `cookie_user` (its first 64 bytes, each byte outside printable
+ASCII shown as `?`), or a routing token, `Cookie: msts=…`, reported as
+`routing_cookie: true` without its value. The PDU is at most 1 024 bytes
+and must arrive within 5 seconds. Anything that is not such a request is
+closed without a report; that includes the layout earlier versions of the
+sensor took, with the type byte where the length indicator belongs.
+
+**The answer.** Each request is reported as `connection_request`, with the
+protocols it offers (`requested_protocols`) and the one the sensor selects
+(`selected`). The sensor answers with one of three:
+
+- an `RDP_NEG_RSP` selecting CredSSP (`selected: "credssp"`) when the
+  client offers it;
+- an `RDP_NEG_RSP` selecting TLS (`selected: "tls"`) when it offers TLS
+  and not CredSSP;
+- an `RDP_NEG_FAILURE` (`selected: "none"`) when it offers neither:
+  `SSL_REQUIRED_BY_SERVER`, or `SSL_CERT_NOT_ON_SERVER` when the sensor
+  has no certificate.
+
+A request without an `RDP_NEG_REQ` gets a bare Connection Confirm and is
+closed. The report is `medium` when a protocol is selected and `high`
+otherwise.
+
+**After the answer.** With CredSSP or TLS selected the connection is taken
+into TLS (1.2 or 1.3) with the sensor's certificate. With TLS alone the
+sensor reads the client's next PDU and closes; nothing is captured. With
+CredSSP the sensor runs the NTLM exchange in the client's own wrapping,
+SPNEGO or bare, and asks a client that leads with another mechanism for
+NTLM. It reports the response as `credssp_credentials` with a hashcat line
+(to the credential vault), answers a logon failure to a client of CredSSP
+version 3 or later, and closes. The exchange has at most three rounds and
+15 seconds.
+
+**The certificate.** The sensor makes an RSA-2048 key and a self-signed
+certificate at its first start and keeps both in the
+[key store](#keys-in-the-state-directory). The certificate has the shape of
+the one a Windows host makes for Remote Desktop: subject and issuer are a
+CN alone, with no subject alternative name; it is signed SHA-256 with RSA
+and has a 16-byte serial and two extensions, both not critical, in this
+order: extended key usage `serverAuth`, then key usage `keyEncipherment`
+and `dataEncipherment`. The CN is the persona's host name: the short name
+in lower case for a `WORKGROUP` persona, the host's DNS name in the
+persona's domain otherwise. It is valid from 24 hours before it was made
+for six calendar months. The sensor checks it at each handshake and, in
+its last 7 days or when the host name changes, issues a new one for the
+same key, so a client that pinned the key sees no change. A stored value
+of another shape is replaced by a new key. When the key store cannot be
+read or written, the certificate is kept in memory until the agent
+restarts, and that is logged once. Two differences from a Windows host's
+own certificate remain
+([`docs/SECURITY-OVERVIEW.md`](SECURITY-OVERVIEW.md#known-limits)).
 
 ### Server personas (`smb` and `rdp`)
 
@@ -224,27 +475,151 @@ from legacy clients that still speak it.
 
 ### Known protocol gaps
 
-Three defects in the SMB and NTLM wire encodings are known and deliberately
-deferred, not overlooked. All three predate the persona work. They are
-recorded here because a honeypot whose whole premise is "no wire field may
-lie about another" should not keep its own known lies in a private file.
+Defects in the SMB and NTLM wire encodings that are known and deliberately
+deferred are recorded here, because a honeypot whose whole premise is "no
+wire field may lie about another" should not keep its own known lies in a
+private file.
 
-- **SMB2 negotiate response field layout is off by eight bytes.**
-  `buildSMB2NegotiateResponse` (`agent/internal/sensors/smb.go`) writes
-  `SecurityBufferOffset`/`SecurityBufferLength` at body offsets 48 and 50,
-  where MS-SMB2 2.2.4 places `ServerStartTime`; the real fields at 56 and 58
-  are left zero. A conformant client therefore sees no security buffer.
-  Capture still works, because clients send their own NTLM NEGOTIATE
-  regardless of what the negotiate response advertises.
-- **The SMB1 legacy negotiate response omits `DomainName`.** The spec
-  (MS-CIFS 2.2.4.52.2) puts a null-terminated `DomainName` after the
-  challenge key; `agent/internal/sensors/smb1.go` sends only the key. If it
-  is added it should carry the identity's NetBIOS domain (`id.NBDomain`),
-  not a constant.
-- **The NTLM CHALLENGE sets neither `TARGET_TYPE_DOMAIN` nor
-  `TARGET_TYPE_SERVER`.** Real servers set one of the two to describe what
-  `TargetName` holds; `BuildChallenge` (`agent/internal/sensors/ntlm.go`)
-  sets neither.
+The three listed in the previous release are closed: the SMB2 negotiate
+response puts its security buffer where MS-SMB2 places it
+(`TestSMB2NegotiateSelects21AndPutsTheSecurityBufferAt128`), the SMB1
+legacy negotiate response carries the domain and computer names after the
+challenge (`TestSMB1LegacyNegotiateResponseHasTheNTLMLayout`), and the
+NTLM CHALLENGE sets `TARGET_TYPE_DOMAIN` or `TARGET_TYPE_SERVER`
+(`TestChallengeFlagsAreTheOnesClientsRequire`).
+
+One is open:
+
+- **The SMB1 extended-security negotiate response sets `ChallengeLength`
+  to the length of its security blob**, where MS-CIFS wants zero
+  (`buildSMB1NegotiateResponse`, `agent/internal/sensors/smb1.go`).
+
+## Decoy files (`files`)
+
+An `smb` sensor serves its files in the root of its share, an `ssh` sensor
+in the home directory of each session. Both read them with the same code
+(`agent/internal/sensors/decoyfs.go`), so the same entry gives the same
+name, bytes and date in either place. No other sensor kind takes `files`.
+
+**The two forms.** In the sensor's configuration, as the console saves it,
+each file is one of:
+
+```text
+{ "name": "notes.txt", "text": "the file's content", "modified": "2026-03-02T09:14:07Z" }
+{ "name": "Q3-forecast.docx", "token_id": "<token id>" }
+```
+
+- `text` is the file's content, at most 8 192 bytes of UTF-8.
+- `token_id` names a token whose file is served: the file that token
+  plants, which for `aws_keys` and `azure_config` is the credentials file,
+  not the readme, and for the other file-bearing types their one file. It
+  must be an active token with a file of at most 256 KiB, or the save is
+  refused with `400` naming the sensor, the file and the token.
+- A file's size is its content's length; nothing else sets one.
+
+**Limits.** At most 16 files per sensor. A token's file is at most
+256 KiB, and the token files of one agent's sensors together at most
+4 MiB, counted in the order the sensors were saved.
+
+**Names.** 1 to 64 printable ASCII characters, none of
+`\ / : * ? " < > |`, no leading or trailing space, no trailing dot (which
+also refuses `.` and `..`), and not a Windows device name (`CON`, `PRN`,
+`AUX`, `NUL`, `COM1` to `COM9`, `LPT1` to `LPT9`, with any extension, in
+any case). Two files of one sensor may not have names that differ only in
+ASCII case. The share looks names up ignoring ASCII case, as an SMB server
+does; the shell matches them exactly, as Linux does.
+
+**`modified`.** An RFC 3339 time with seconds, in the years 1980 to 2099.
+A file saved without one is given one at the save: a time between 1 and
+about 181 days before it, derived from the sensor's token id and the file's name, so it
+stays the same for that sensor and differs between files and between
+sensors. The same file on an `smb` and an `ssh` sensor therefore has two
+dates unless you set `modified`.
+
+**Delivery.** The console stores a token's file by reference and reads its
+bytes when a heartbeat delivers the sensor's configuration. The agent
+receives `{ "name", "modified", "text" }` for inline text, and
+`{ "name", "modified", "artifact_of", "sha256", "data" }` for a token's
+file: `artifact_of` is the token id, `data` the bytes in base64 and
+`sha256` their hash, which the agent checks before it serves them. Each
+heartbeat lists the hashes of the token files the agent holds
+(`decoy_have`), and the console sends only the bytes it lacks. A file whose
+token was deleted, is no longer active, has no file, is too large or is
+over the agent's 4 MiB is left out, and the Agents page shows it as "not
+sent to the agent" with the reason. The agent drops an entry that breaks a
+rule, logs why, and serves the rest.
+
+**Which token a read reports.** A file's token is not given to the agent:
+a read of the file is reported on the sensor's own token (`file_read`
+from the share, `command` from the shell), with `artifact_of` naming the
+file's token. The file's own token fires when the file is opened as it
+was made to be (a document that fetches its remote image, credentials
+that are used), which needs the machine that opens it to reach the gateway
+or the cloud wiring.
+
+## Keys in the state directory
+
+The honeypots keep what they must present the same way across restarts in
+`<state dir>/keys/`: `~/.f0-deception/keys/` of the agent's account on
+Linux and macOS (`/root/.f0-deception/keys/` under the shipped systemd
+unit), `%PROGRAMDATA%\f0-deception\keys\` on Windows. The agent creates the
+directory `0700` and refuses one that is a symbolic link; on Windows it
+gets the state directory's access list. Each value is one file, written
+`0600` through a temp file and a rename; a file found readable by other
+accounts is set back to `0600`, and one with a second hard link is refused
+(Linux and macOS).
+Files are named by sensor kind and port, because the console's sensor ids
+do not survive a save:
+
+| File | Holds |
+|---|---|
+| `rdp-<port>.pem` | The `rdp` sensor's RSA-2048 key and certificate, as PEM |
+| `ssh-<port>-rsa.key`, `ssh-<port>-ecdsa.key`, `ssh-<port>.key` | The `ssh` sensor's RSA-3072, ECDSA P-256 and Ed25519 host keys, each one PKCS#8 PEM block |
+| `ssh-<port>.seed` | 32 random bytes the `ssh` sensor's shell derives what differs between honeypots from |
+| `ssh-<port>.pids` | The highest process id the shell has reserved and the persona's boot it belongs to, so the ids a session sees do not start again after a restart |
+| `smb-<port>.seed` | 32 random bytes the `smb` sensor derives its server GUID, volume and file ids from |
+| `decoy-epoch` | The time this agent first set up the directory: default file dates and the shell persona's dates count back from it |
+| `decoy-seed` | 32 random bytes the default file dates are derived from |
+
+The keys and seeds are not encrypted, and nothing in this directory is
+sent to the console. A sensor reads its files when it starts. Changing a
+sensor's port gives it new files, and so a new key; the old port's files
+stay until you delete them. Deleting a file makes a new value at the
+sensor's next start: a client that pinned the old SSH host key or RDP
+certificate sees a changed key, and every value derived from a seed or the
+epoch changes, which an intruder who came before can notice. When the
+directory cannot be used, the sensors run on values held in memory, which
+change at every start of the agent.
+
+## Events the honeypots report
+
+Every report carries `event` and `source_ip`. `password` and `hashcat` go
+to the console's credential vault at ingest; the incident keeps only
+`captured: [{ name, length }]`.
+
+| Sensor | `event` | Severity | Other fields |
+|---|---|---|---|
+| `ssh` | `credential_attempt` | high | `user`, `password`, `auth` (`password`), `client_version` |
+| `ssh` | `publickey_attempt` | medium | `user`, `algorithm`, `fingerprint` (SHA-256), `client_version` |
+| `ssh` | `command` | high | `user`, `session`, `seq` (its number in the session), `pty`, `command` (at most 512 bytes); `truncated: true` when cut; `unterminated: true` when its here-document never ended; `via` (`sh`, `bash` or `dash`) for a line of a script a shell read; `file` and, for a token's file, `artifact_of` when the command read a decoy file; `masked: true` when a password was masked in it, `password_not_captured: true` when that password was not reported |
+| `ssh` | `sudo_password` | high | `user`, `session`, `password` (at most 128 bytes), `command`, `masked` as for `command` |
+| `ssh` | `session_truncated` | medium | `user`, `session`, `reason` (`commands`, `output` or `work`) |
+| `ssh` | `forward_refused` | high | `user`, `kind` (the channel or request type, `agent`, `x11`, `subsystem` or `session`), `target` (the address, socket path or subsystem, when there is one) |
+| `smb` | `probe` | medium | `bytes` |
+| `smb` | `negotiate` | high | `protocol` (`SMB1` or `SMB2`), `bytes` |
+| `smb` | `ntlm_credentials` | high | `username`, `domain`, `host`, `hashcat` (when the response is a hash); `protocol: "SMB1"` on SMB1 |
+| `smb` | `legacy_credentials` | high | `protocol` (`SMB1-legacy`), `username`, `domain`, `hashcat` |
+| `smb` | `credentials_truncated` | medium | `count`: the credential attempts not reported |
+| `smb` | `tree_connect` | medium | `share`, `granted`, `username`, `domain` |
+| `smb` | `share_listed` | medium | `share`, `files`, `pattern` (when not `*`), `username`, `domain` |
+| `smb` | `file_read` | high | `share`, `file`, `size`, `artifact_of` (a token's file), `username`, `domain` |
+| `smb` | `write_refused` | high | `operation`, `share`, `file`, `code` (an IOCTL's), `username`, `domain` |
+| `smb` | `refusals_truncated` | medium | `refusals`, `tree_connects`: the ones not reported |
+| `rdp` | `connection_request` | medium when a protocol is selected, high otherwise | `requested_protocols` (`tls`, `credssp`, `rdstls`, `credssp_ex`, `rdsaad`), `selected` (`credssp`, `tls` or `none`), `cookie_user` (when the request has a `mstshash` cookie), `routing_cookie: true` (when it has a routing token) |
+| `rdp` | `credssp_credentials` | high | `username`, `domain`, `host`, `hashcat` |
+
+The `http_login`, `planted_credential` and `file_watch` sensors report as
+described in the table of [Sensor kinds](#sensor-kinds).
 
 ## Configuration delivery and generation restarts
 
@@ -278,6 +653,19 @@ before the new one binds them (`shutdownGrace` in
 routinely fail with "address already in use" as the old listener held the
 port a moment longer than the new one waited.
 
+A heartbeat answer carries at most 6 MiB of JSON: pending deployments
+first, oldest first, then the bytes of the decoy files the agent does not
+hold; what does not fit goes on later heartbeats. The agent refuses an
+answer over 8 MiB, which only an older console sends. While a sensor's new
+files are still arriving, the agent keeps that sensor running as it is for
+up to 5 heartbeats, so open sessions are not cut once per file; any other
+change, and a stop, applies at once. A deployment whose file is too large
+for any answer is refused when it is queued.
+
+When the console refuses a heartbeat's sensor-state report with `400`, the
+agent logs the console's message once and sends no state report again
+until the states change.
+
 ## Sensor state and alerts
 
 Each heartbeat reports, for every sensor the agent runs, its state —
@@ -296,7 +684,9 @@ The honeypots are built to survive hostile input: every connection handler
 and every sensor's start runs under a panic guard, so a panic is logged
 with its stack, counted, and closes only that connection. Each TCP
 honeypot serves at most 128 connections at once and gives each 60 seconds
-in total; the HTTP login honeypot reads at most 64 KiB of a form.
+in total, except the `ssh` sensor (30 seconds idle, 300 in total) and an
+`smb` sensor with a share (300 seconds in total); the HTTP login honeypot
+reads at most 64 KiB of a form.
 
 The console raises five system alerts about the fleet, through the alert
 channels ([`docs/ALERTING.md`](ALERTING.md#system-alerts)):
@@ -425,12 +815,14 @@ Triggers in that queue are lost if the agent stops, and the agent logs how
 many when it does.
 
 **It holds captured credentials in clear.** The spool stores what the
-sensors capture: `ssh` keeps attempted usernames and plaintext passwords,
-`smb` keeps NTLM responses as hashcat lines, `http_login` keeps
-usernames. The console moves those credentials into its encrypted vault
-when it receives them; the spool, until then, does not. It sits in the
-same directory as the agent key. Treat the state directory, and any backup
-of it, as you would the key.
+sensors capture: `ssh` keeps attempted usernames, plaintext passwords
+(those of `sudo`, `su`, `passwd` and `chpasswd` included) and the commands
+typed, `smb` and `rdp` keep NTLM responses as hashcat lines, `http_login`
+keeps usernames. The console moves those credentials into its encrypted
+vault when it receives them; the spool, until then, does not. It sits in
+the same directory as the agent key and the honeypots' own keys
+([Keys in the state directory](#keys-in-the-state-directory)). Treat the
+state directory, and any backup of it, as you would the key.
 
 **Windows access list.** `mkdir` modes mean nothing on Windows: a
 directory under `%PROGRAMDATA%` normally inherits an access list that lets
