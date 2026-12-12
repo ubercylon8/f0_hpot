@@ -181,6 +181,7 @@ func handleRDPCredSSP(tlsConn net.Conn, tokenID string, id Identity, report Repo
 	// Held across CredSSP round trips: the AUTHENTICATE must be scored
 	// against the challenge we issued, or the hashcat line is worthless.
 	var serverChallenge [8]byte
+	challenged := false
 	// Once the sensor has selected NTLMSSP in its own reply, later SPNEGO
 	// replies carry no supportedMech: only the first reply does (RFC 4178
 	// 4.2.2).
@@ -210,7 +211,7 @@ func handleRDPCredSSP(tlsConn net.Conn, tokenID string, id Identity, report Repo
 			if err != nil {
 				return
 			}
-			serverChallenge = chal
+			serverChallenge, challenged = chal, true
 			reply := chalMsg
 			switch {
 			case wrapped && mechSelected:
@@ -229,7 +230,12 @@ func handleRDPCredSSP(tlsConn net.Conn, tokenID string, id Identity, report Repo
 				return
 			}
 			auth.Challenge = serverChallenge
-			line := reportableHashcatLine(auth)
+			line := ""
+			if challenged {
+				// Without a challenge of ours the responses answer nothing
+				// hashcat can be given (as the SMB sensor has it).
+				line = reportableHashcatLine(auth)
+			}
 			user, domain, host := reportName(auth.Username), reportName(auth.Domain), reportName(auth.Host)
 			log.Printf("[rdp] captured credentials user=%q domain=%q from %s",
 				user, domain, remoteIP(tlsConn))
