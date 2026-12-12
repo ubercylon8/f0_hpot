@@ -1069,3 +1069,36 @@ describe("the second review", () => {
     }
   });
 });
+
+describe("the console's review", () => {
+  const listed = (s: Stack, query: string) => s.app.inject({ method: "GET", url: `/api/v1/breadcrumbs${query}`, headers: s.admin });
+
+  it("the list filters by state and says how many there are, beyond the rows it sends", async () => {
+    const s = await setup();
+    const first = await planted(s);
+    const second = await planted(s);
+    await retire(s, first.id);
+    const all = await listed(s, "");
+    expect(all.headers["x-total-count"]).toBe("2");
+    const retiring = await listed(s, "?state=retiring");
+    expect(retiring.statusCode).toBe(200);
+    expect(breadcrumbListSchema.parse(retiring.json()).map((r) => r.id)).toEqual([first.id]);
+    expect(retiring.headers["x-total-count"]).toBe("1");
+    const either = await listed(s, `?state=pending,retiring&agent=${s.a.agentId}`);
+    expect(breadcrumbListSchema.parse(either.json()).map((r) => r.id).sort()).toEqual([first.id, second.id].sort());
+    expect(either.headers["x-total-count"]).toBe("2");
+    const none = await listed(s, `?state=orphaned&agent=${s.b.agentId}`);
+    expect(none.json()).toEqual([]);
+    expect(none.headers["x-total-count"]).toBe("0");
+    for (const bad of ["?state=gone", "?state=", "?state=pending,,retired", `?state=${"pending,".repeat(20)}pending`]) {
+      expect((await listed(s, bad)).statusCode, bad).toBe(400);
+    }
+  });
+
+  it("a refused path names its reason, as the deploy route does", async () => {
+    const s = await setup();
+    const res = await plant(s, sshPlant(s, { path: "/etc/cron.d/notes.txt" }));
+    expect(res.statusCode).toBe(400);
+    expect(res.json()).toMatchObject({ error: "path_refused", reason: "denied" });
+  });
+});

@@ -9,6 +9,7 @@ import {
   BREADCRUMB_TARGET_KINDS,
   BREADCRUMB_USERNAME_PATTERN,
   breadcrumbPlantSchema,
+  breadcrumbStateSchema,
   hostPlatformOf,
   joinHostPath,
   MAX_AGENT_SENSORS,
@@ -28,6 +29,7 @@ import {
   BreadcrumbPasswordCollisionError,
   breadcrumbPassword,
   BreadcrumbUsernameInUseError,
+  countBreadcrumbs,
   getBreadcrumb,
   insertBreadcrumb,
   listBreadcrumbs,
@@ -70,9 +72,10 @@ function refuse(
   status: number,
   error: string,
   message: string,
+  reason?: string,
 ) {
   request.audit.detail = { ...request.audit.detail, error };
-  return reply.code(status).send({ error, message });
+  return reply.code(status).send({ error, message, ...(reason === undefined ? {} : { reason }) });
 }
 
 /**
@@ -187,7 +190,7 @@ export function registerBreadcrumbRoutes(
       const pathRefused = hostPathRefusal(agent.platform, plant.path);
       if (pathRefused !== null) {
         request.audit.detail = { reason: pathRefused.body.reason ?? pathRefused.body.error };
-        return refuse(reply, request, pathRefused.status, pathRefused.body.error, pathRefused.body.message);
+        return refuse(reply, request, pathRefused.status, pathRefused.body.error, pathRefused.body.message, pathRefused.body.reason);
       }
       // Not where another breadcrumb of this agent (not final) is, where a
       // sensor writes or watches the file or watches its directory (the agent
@@ -406,9 +409,24 @@ export function registerBreadcrumbRoutes(
   });
 
   app.get("/api/v1/breadcrumbs", { config: { permission: "read" } }, async (request, reply) => {
-    const query = z.object({ agent: z.string().min(1).max(64).optional() }).safeParse(request.query);
-    if (!query.success) return reply.badRequest("agent: an agent id");
-    return toBreadcrumbRows(db, listBreadcrumbs(db, query.data.agent === undefined ? {} : { agentId: query.data.agent }));
+    // `state`: one state or several, comma-separated. The answer holds at
+    // most MAX_LIST_ROWS rows, newest first; x-total-count says how many
+    // match, so a reader can tell a cut list from a whole one.
+    const query = z
+      .object({
+        agent: z.string().min(1).max(64).optional(),
+        state: z
+          .string()
+          .max(200)
+          .transform((v) => v.split(","))
+          .pipe(z.array(breadcrumbStateSchema).min(1).max(breadcrumbStateSchema.options.length))
+          .optional(),
+      })
+      .safeParse(request.query);
+    if (!query.success) return reply.badRequest(`agent: an agent id; state: one or more of ${breadcrumbStateSchema.options.join(", ")}, comma-separated`);
+    const { agent, state } = query.data;
+    reply.header("x-total-count", String(countBreadcrumbs(db, agent, state)));
+    return toBreadcrumbRows(db, listBreadcrumbs(db, { ...(agent === undefined ? {} : { agentId: agent }), ...(state === undefined ? {} : { states: state }) }));
   });
 
   app.post(

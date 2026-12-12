@@ -196,6 +196,9 @@ export const DECOY_FILE_LIMITS = {
  */
 export const MAX_HEARTBEAT_ANSWER_BYTES = 6 * 1024 * 1024;
 
+/** The longest directory a deployment (POST /api/v1/agents/:id/deploy, `target_dir`) names, in UTF-16 code units (zod's length). */
+export const DEPLOY_TARGET_DIR_MAX = 200;
+
 /** The sensor kinds that serve decoy files (an SMB share, the SSH shell): the only ones that take `files` and `share`. */
 export const FILE_SERVING_SENSOR_KINDS = ["smb", "ssh"] as const satisfies readonly SensorKind[];
 

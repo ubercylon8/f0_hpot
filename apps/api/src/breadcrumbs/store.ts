@@ -397,12 +397,17 @@ export function listBreadcrumbs(
     .all();
 }
 
-/** How many of the agent's breadcrumbs are in `states` (all states when omitted). */
-export function countBreadcrumbs(db: DbOrTx, agentId: string, states?: readonly BreadcrumbState[]): number {
+/** How many of the agent's breadcrumbs (every agent's when `agentId` is undefined) are in `states` (all states when omitted). */
+export function countBreadcrumbs(db: DbOrTx, agentId: string | undefined, states?: readonly BreadcrumbState[]): number {
   const row = db
     .select({ n: count() })
     .from(breadcrumbs)
-    .where(and(eq(breadcrumbs.agentId, agentId), states === undefined ? undefined : inArray(breadcrumbs.state, [...states])))
+    .where(
+      and(
+        agentId === undefined ? undefined : eq(breadcrumbs.agentId, agentId),
+        states === undefined ? undefined : inArray(breadcrumbs.state, [...states]),
+      ),
+    )
     .get();
   return row?.n ?? 0;
 }
@@ -1134,7 +1139,9 @@ function openPadding(sealer: Sealer): void {
  * breadcrumbs hold the name (measured: about 0.30 ms against 0.29 ms; what
  * is left is reading up to 16 index entries). A name no breadcrumb can hold
  * runs nothing. A password that does not open is named to `warn` by row id
- * (no value) and skipped; another error throws.
+ * (no value) and skipped; another error throws. The id of every row whose
+ * password was opened and verified is added to `checked`, when given: the
+ * rows the response was compared with.
  */
 export function findBreadcrumbByNtlmResponse<C extends { user: string }>(
   db: DbOrTx,
@@ -1144,6 +1151,7 @@ export function findBreadcrumbByNtlmResponse<C extends { user: string }>(
   targetTokenId: string,
   verify: (capture: C, password: string) => boolean,
   warn: (message: string) => void,
+  checked?: Set<string>,
 ): BreadcrumbRecord | null {
   const folded = foldUsername(capture.user);
   if (!BREADCRUMB_USERNAME.test(folded)) return null;
@@ -1173,7 +1181,23 @@ export function findBreadcrumbByNtlmResponse<C extends { user: string }>(
       }
     }
     const verified = verify(capture, candidate ?? PADDING_CANDIDATE);
+    if (candidate !== null && row !== undefined) checked?.add(row.id);
     if (verified && candidate !== null && row !== undefined && found === null) found = row.id;
   }
   return found === null ? null : getBreadcrumb(db, found);
+}
+
+/**
+ * Whether breadcrumb `id`'s password was compared by findBreadcrumbByPassword
+ * under `key`: its HMAC is under that key and it is not marked unusable.
+ * Says nothing of the password; for attribution's account of its check.
+ */
+export function breadcrumbPasswordComparable(db: DbOrTx, key: BreadcrumbKey, id: string): boolean {
+  return (
+    db
+      .select({ id: breadcrumbs.id })
+      .from(breadcrumbs)
+      .where(and(eq(breadcrumbs.id, id), eq(breadcrumbs.hmacKeyId, key.id), isNull(breadcrumbs.passwordUnusable)))
+      .get() !== undefined
+  );
 }

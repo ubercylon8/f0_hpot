@@ -11,6 +11,7 @@ import {
   hostWriteStatusSchema,
   joinHostPath,
   MAX_AGENT_SENSORS,
+  DEPLOY_TARGET_DIR_MAX,
   MAX_HEARTBEAT_ANSWER_BYTES,
   MAX_REMOVALS,
   removalResultSchema,
@@ -1049,7 +1050,7 @@ export function registerAgentRoutes(
     const parsed = z
       .object({
         token_id: z.string().min(1),
-        target_dir: z.string().min(1).max(200),
+        target_dir: z.string().min(1).max(DEPLOY_TARGET_DIR_MAX),
       })
       .safeParse(request.body);
     if (!parsed.success) {
