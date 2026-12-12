@@ -273,7 +273,10 @@ Deployment tips:
   deployment at a path that already holds another file is refused and
   that file is left as it is. Files are written `0600`, and a missing
   directory is made only inside a home directory. The deployment form
-  starts with no directory; type one. See `docs/AGENT-GUIDE.md`, "Files
+  starts with no directory; type one. An agent of an earlier release is
+  refused deployments and new or changed planted files (`agent_too_old`)
+  until it is upgraded: that release could overwrite files or make
+  directories anywhere. See `docs/AGENT-GUIDE.md`, "Files
   the agent writes", for each refusal and what to do about it.
 
 ### Breadcrumbs

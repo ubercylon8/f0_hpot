@@ -747,15 +747,28 @@ file of a token deployment (`POST /api/v1/agents/:id/deploy`), the
 `content` of a `planted_credential` sensor (a canned text when it has
 none), and a breadcrumb's file as the API rendered it. On an agent of
 this release all three go through one writer, `agent/internal/hostwrite`.
-An agent of an earlier release has no such writer and reports no
-host-write state; the API refuses breadcrumbs for it (`409
-agent_too_old`) but still delivers it deployments and `planted_credential`
-sensors, which it writes as before: a deployment over an existing file
-overwrites it, `0644`, making missing directories anywhere; a planted
-file only where nothing is, making missing directories anywhere and
-following a link at the path. Upgrade the API, then the agents, and
-deploy nothing and add no planted file on an agent until it runs this
-release ([Known limits](#known-limits)).
+
+An agent of an earlier release has no such writer. The API knows it by
+its heartbeat, which carries no host-write record (`hostWrites` stays
+`null`; no version is read), and sends it nothing new to write:
+
+- a deployment is refused, `409 agent_too_old` after the path rules,
+  because that release writes a deployment's file over an existing one,
+  readable by every user (`0644`), and makes its directory anywhere; a
+  deployment queued before the API was upgraded fails at the agent's next
+  heartbeat and is never sent (one audit row, `agent.deploy`, outcome
+  `error`, by the system);
+- adding, changing or enabling a `planted_credential` sensor is refused,
+  `409 agent_too_old`, because that release makes a planted file's
+  directories anywhere and writes through a link at its path (it does not
+  write over an existing file); one saved enabled before is still
+  delivered and may be saved back unchanged, and a disabled one is saved,
+  since that release runs no disabled sensor;
+- a breadcrumb is refused, `409 agent_too_old`.
+
+`file_watch` and the honeypot sensors are not affected. Once the agent is
+upgraded, its next heartbeat carries the record and nothing else is
+needed. What stays open is in [Known limits](#known-limits).
 `TestConsoleReachableCodeWritesOnlyThroughTheHostWriter`
 (`agent/writeguard_test.go`) reads the source files of the code the
 console's answers reach (the heartbeat client, the deployments, the
@@ -1165,11 +1178,13 @@ nobody assumes it is.
   someone deletes the directory: delete it by hand after uninstalling.
   Uninstalling removes no planted or deployed file either: retire the
   agent's breadcrumbs and wait until they show `retired` first.
-- **Create-only holds only on agents of this release.** An earlier agent
-  that is still enrolled is delivered deployments and planted files and
-  writes them as it always did, overwriting a deployment's existing file
-  and making directories anywhere ([What the console can make an agent
-  write](#what-the-console-can-make-an-agent-write)).
+- **A planted file saved before the upgrade still runs on an agent of an
+  earlier release** as that release runs it, making its directories
+  anywhere and writing through a link at its path, until the agent is
+  upgraded. The API refuses only new, changed or enabled planted files
+  and new deployments for such an agent ([What the console can make an
+  agent write](#what-the-console-can-make-an-agent-write)); upgrade order
+  and its effects are in the CHANGELOG's upgrade note 40.
 - **A breadcrumb can point at a real account.** The API creates no
   account, and a generated password of at least 64 bits will not match a
   real one by chance; but the operator chooses the user name, which can

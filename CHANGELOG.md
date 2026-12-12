@@ -324,19 +324,59 @@ back.
     `planted_credential` sensor whose path holds another file (an earlier
     agent watched whatever was there) now fails with the same refusal and
     watches nothing.
-    **This holds only on agents of this release.** An agent of an earlier
-    release reports no host-write state (`hostWrites` is `null` in
-    `GET /api/v1/agents`, and the drawer shows no warning for it), and
-    this console still queues and delivers deployments to it and saves and
-    delivers its `planted_credential` sensors. Such an agent writes as it
-    always did: a deployment overwrites a file at its path, is written
-    `0644`, and makes its missing directories anywhere (`0755`); a planted
-    file is written only where nothing is, but its missing directories are
-    made anywhere, and a link at the path is followed. Only breadcrumbs are
-    refused for it (note 45). Upgrade in this order: the API, then every
-    agent (self-update or reinstall); until an agent's version is this
-    release, queue no deployment for it and add or change no
-    `planted_credential` sensor on it.
+    **An agent of an earlier release is sent no deployment and no new
+    planted file.** The API takes an agent for one of an earlier release
+    when its last heartbeat carried no host-write record (`host_writes`;
+    `hostWrites` is `null` in `GET /api/v1/agents`); it reads no version.
+    For such an agent:
+    - a deployment is refused with `409 agent_too_old`, after the path
+      rules, and nothing is queued: that release writes a deployment's
+      file over an existing one, readable by every user (`0644`), and
+      makes its directory anywhere (`0755`);
+    - a deployment queued before the API was upgraded is never sent: at
+      the agent's next heartbeat every pending one fails with
+      `agent_too_old: …`, recorded in one audit row (`agent.deploy`,
+      outcome `error`, by the system) and one warning in the API log;
+    - saving its sensors is refused with `409 agent_too_old` when it adds,
+      changes (path, content or label) or enables a `planted_credential`
+      sensor: that release writes a planted file only where nothing is,
+      but makes its directories anywhere and writes through a link at the
+      path. One saved enabled before may be saved back unchanged and is
+      still delivered, and a disabled one is saved (that release runs no
+      disabled sensor). `file_watch` and the honeypot sensors are not
+      affected.
+
+    Not closed: a `planted_credential` sensor saved before the upgrade
+    keeps running on such an agent as that release runs it until the agent
+    is upgraded. Once it is, its next heartbeat carries the record, and
+    deployments and planted files are accepted with nothing else to do;
+    deploy again what failed.
+
+    **Upgrade order.** An API of an earlier release accepts a heartbeat of
+    this release and drops the fields it does not know (note 46). An agent
+    of this release refuses a heartbeat answer over 8 MiB, which only an
+    earlier console sends (note 29), and applies nothing from it until it
+    is smaller. So, by how your agents are upgraded:
+    - **Self-update** (`F0_UPDATE_MANIFEST_URL`; the manifest is served by
+      a server of your own, not by the console, `docs/INSTALL.md`). Agents
+      first avoids any refusal: publish this release's manifest, wait
+      until every agent shows this version on the Agents page, then
+      upgrade the API; an agent to which the earlier console would send an
+      answer over 8 MiB (a large backlog of deployments or decoy files)
+      applies nothing until the API is upgraded. The API first works too:
+      publish the manifest at once, and each agent, which checks for an
+      update once per heartbeat cycle (`F0_AGENT_POLL_INTERVAL`, 60
+      seconds by default), is refused as above until its first heartbeat
+      after the update, about one interval; its deployments still queued
+      when the API was upgraded fail at the heartbeat before it updates.
+    - **Reinstalling** with the console's install line, whose binary comes
+      from the console's release directory (`F0_AGENT_RELEASE_DIR`,
+      `GET /api/v1/agent-releases/:file`). Upgrade the API, put this
+      release's binaries there, and reinstall each agent (a host still
+      enrolled needs a re-enrollment window, `docs/AGENT-GUIDE.md`,
+      "Enrolling a host that is already enrolled"). Until an agent is
+      reinstalled it is refused as above: queue nothing for it, and expect
+      its queued deployments to fail at its next heartbeat.
 41. **Files an agent wrote before this release keep working while their
     bytes are what the console asks for.** An existing planted file with
     exactly the sensor's content is used and watched as `present`, and a
@@ -825,7 +865,10 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   link or given a second link is reported once as `bait_file_touched`
   (`access: bait_file_modified`, with the refusal in `refusal`), never
   written over, and watched again when it is as planted; the sensor shows
-  failed meanwhile.
+  failed meanwhile. An agent whose heartbeat carries no host-write record
+  (an earlier release) is sent no new deployment and no added, changed or
+  enabled `planted_credential` sensor (`409 agent_too_old`), and
+  deployments queued for it fail at its next heartbeat (upgrade note 40).
 - A sensor save is refused when a `planted_credential` path is refused by
   the host path rule (`400 path_refused`) or an enabled sensor would use
   a live breadcrumb's file (`409 breadcrumb_path`); a deployment onto a
@@ -962,7 +1005,8 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   mounts the database under `/geoip`.
 - A deployment could overwrite any file the agent's account could write,
   `0644`, and make directories anywhere; the console's form defaulted to a
-  directory under `/tmp`. See upgrade notes 40 to 43.
+  directory under `/tmp`. See upgrade notes 40 to 43. An agent of an
+  earlier release, which still does that, is now sent no deployment.
 - Re-enrolling a reinstalled host kept the platform and version of its
   first enrollment; with host paths checked by platform, that would apply
   the old system's rule.
@@ -1006,8 +1050,12 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   and can make it run nothing. Each is created only where nothing is,
   `0600`, recorded, never over a file the agent did not create, never
   under the deny lists, with parent directories only inside a home; a
-  removal deletes only a file that still matches its record. The deny
-  lists are a floor, not a proof (Known limits).
+  removal deletes only a file that still matches its record, on agents of
+  this release; an agent of an earlier release is sent no new deployment
+  and no new, changed or enabled planted file, though one planted before
+  keeps running there as that release runs it until it is upgraded
+  (upgrade note 40). The deny lists are a floor, not a proof (Known
+  limits).
 - **The agent's spool** (unchanged, now stated): every trigger is written
   to disk before it is sent, a captured password or NTLM response in
   clear, and a deleted spool file's bytes can stay in free blocks; treat

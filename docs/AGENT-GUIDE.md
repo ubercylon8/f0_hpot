@@ -678,6 +678,14 @@ the console sends is run. What the writer guarantees, and what it does
 not, is in
 [`docs/SECURITY-OVERVIEW.md`](SECURITY-OVERVIEW.md#what-the-console-can-make-an-agent-write).
 
+**An agent of an earlier release** has no host writer, and its heartbeat
+carries no `host_writes`. The console sends it no new deployment
+(`409 agent_too_old`; one queued before the console was upgraded fails at
+its next heartbeat, unsent) and refuses adding, changing or enabling a
+`planted_credential` sensor on it (`409 agent_too_old`). A planted file it
+already had keeps running as that release runs it until you upgrade the
+agent; its first heartbeat after the upgrade lifts the refusals.
+
 **Mode and owner.** A file is created `0600`. When the agent runs as root
 (the shipped systemd unit), the file is given the owner and group of the
 directory it is in, so a file in a user's home belongs to that user. On
