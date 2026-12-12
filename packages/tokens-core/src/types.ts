@@ -1,5 +1,5 @@
 import type { ZodType } from "zod";
-import type { CloudSecretVerdict, IncidentSeverity, TriggerEvent } from "@f0/deception-shared";
+import type { CloudOutcome, CloudSecretVerdict, IncidentSeverity, TriggerEvent } from "@f0/deception-shared";
 
 export interface TokenFileSpec {
   filename: string;
@@ -46,7 +46,7 @@ export type MatchResult =
        */
       severity: IncidentSeverity;
       /** The event's own name for what happened, written to detail.event by the API. */
-      outcome?: string;
+      outcome?: CloudOutcome;
       /** Facts the event states about itself, used only by a rule that authenticated it. */
       stated?: { sourceIp: string | null; time: string | null; keyId: string | null };
     };

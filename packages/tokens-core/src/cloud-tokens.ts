@@ -60,15 +60,17 @@ function cloudArtifacts(ctx: GenerateContext, provider: CloudProvider, readme: s
 }
 
 /**
- * AWS key decoy: an IAM user that may do nothing. Every call made with its
- * access key is recorded by the account's CloudTrail and sent by an
- * EventBridge rule to `/<id>/aws`, with the token's secret in `x-api-key`.
+ * AWS key decoy: an IAM user that may do nothing. Every management call the
+ * user makes in the module's region, and its IAM and global-endpoint STS
+ * calls (recorded in us-east-1), is recorded by the account's CloudTrail and
+ * sent by an EventBridge rule to `/<id>/aws`, with the token's secret in
+ * `x-api-key` (what is not reported: cloud-modules.ts).
  */
 export const awsKeysToken: TokenTypeDefinition = {
   id: "aws_keys",
   label: "AWS Key Decoy",
   description:
-    "A real IAM user with no permission, made by a Terraform module you apply in your own AWS account. Each call made with its key is sent by your account's CloudTrail and EventBridge to this platform.",
+    "A real IAM user with no permission, made by a Terraform module you apply in your own AWS account. Each management call made with its key, read-only or not, in the module's region (and IAM and global STS calls, which CloudTrail records in us-east-1) is sent by your account's CloudTrail and EventBridge to this platform. Calls in other regions, and data events your trail does not log, are not.",
   group: "cloud",
   configSchema: z.object({}),
   generate(ctx) {
@@ -83,9 +85,19 @@ account. Setting it up takes two steps.
      terraform init
      terraform apply
    It creates the user, a policy that denies every action, an access key,
-   and an EventBridge rule that sends each call made with that key to
+   and EventBridge rules that send each call the user makes to
      ${ingestUrl}
-   It needs a CloudTrail trail that logs management events in that region.
+   It needs a CloudTrail trail with logging on (a multi-Region trail that
+   logs read and write management events and global service events), and
+   the Terraform AWS provider 5.27 or later.
+
+   What is reported: every management call made with the key, read-only or
+   not, in the module's region; IAM calls and calls to STS's global endpoint,
+   which CloudTrail records in us-east-1 (the module adds a second rule there
+   when its region is another); and calls made with temporary credentials
+   the key gets from sts:GetSessionToken, which no policy can deny.
+   What is not: calls in any other region, and data events (S3 object reads
+   and writes, for example) of any type your trail does not log.
 
 2. Paste the access key back into the console:
      terraform output access_key_id
@@ -118,7 +130,7 @@ export const azureConfigToken: TokenTypeDefinition = {
   id: "azure_config",
   label: "Azure Service Principal Decoy",
   description:
-    "A real Entra ID service principal with no role and no API permission, made by a Terraform module you apply in your own tenant. Each sign-in with its secret is sent by an Azure Monitor alert to this platform.",
+    "A real Entra ID service principal with no role and no API permission, made by a Terraform module you apply in your own tenant (Entra ID P1 or P2 needed). Each sign-in with its secret is sent by an Azure Monitor alert to this platform, minutes after Entra ID logs it.",
   group: "cloud",
   configSchema: z.object({}),
   generate(ctx) {
@@ -139,7 +151,20 @@ steps.
    that secret to an address under
      ${ingestUrl}
    The module holds the full address: its last path segment is a secret.
-   Service principal sign-in logs need a Microsoft Entra ID P1 or P2 licence.
+
+   It needs a Microsoft Entra ID P1 or P2 licence, at least the Security
+   Administrator role in Entra ID for the tenant's diagnostic setting, and
+   Contributor on the subscription. The diagnostic setting sends every
+   service principal sign-in of the tenant, not only this one's, to a
+   workspace billed per GB; a workspace transformation can drop the others,
+   and the module does not make one. Its first logs can take up to three
+   days; after that a sign-in is reported minutes after Entra ID logs it,
+   however late its record arrives, and may be reported twice.
+
+   Anyone with Reader on the module's resource group, or on the
+   subscription above it, can read the address with its secret and post
+   events the console takes for uses of the key: apply it where only the
+   people who may see this decoy hold Reader.
 
 2. Paste the service principal back into the console:
      terraform output tenant_id

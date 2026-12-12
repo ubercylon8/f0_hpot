@@ -3,11 +3,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  CLOUD_IDENTITY_PATTERN,
+  CLOUD_REGION_PATTERN,
+  hclString,
   isCloudTokenType,
   renderAwsCredentials,
   renderAwsModule,
@@ -176,6 +179,95 @@ function block(src: string, header: string): string {
 
 const count = (text: string, needle: string) => text.split(needle).length - 1;
 
+/* ---------------------------------------------------------------------------
+ * The value of a `jsonencode(...)` argument, read as data: objects, lists,
+ * quoted strings, and references looked up in `refs` (an unknown reference
+ * is an error). Enough for the event patterns and policies the modules write.
+ * ------------------------------------------------------------------------- */
+function hclValue(src: string, refs: Record<string, string>): unknown {
+  let i = 0;
+  const skip = () => {
+    while (i < src.length && /[\s,]/.test(src[i]!)) i++;
+  };
+  const value = (): unknown => {
+    skip();
+    const c = src[i];
+    if (c === "{") {
+      i++;
+      const out: Record<string, unknown> = {};
+      for (;;) {
+        skip();
+        if (src[i] === "}") {
+          i++;
+          return out;
+        }
+        const key = value();
+        if (typeof key !== "string") throw new Error(`bad key at ${i}`);
+        skip();
+        if (src[i] !== "=") throw new Error(`expected = at ${i}`);
+        i++;
+        out[key] = value();
+      }
+    }
+    if (c === "[") {
+      i++;
+      const out: unknown[] = [];
+      for (;;) {
+        skip();
+        if (src[i] === "]") {
+          i++;
+          return out;
+        }
+        out.push(value());
+      }
+    }
+    if (c === '"') {
+      const end = src.indexOf('"', i + 1);
+      const s = src.slice(i + 1, end);
+      if (s.includes("\\") || s.includes("${")) throw new Error("escape or interpolation in a pattern string");
+      i = end + 1;
+      return s;
+    }
+    const word = /^[A-Za-z_][A-Za-z0-9_.-]*/.exec(src.slice(i))?.[0];
+    if (word === undefined) throw new Error(`unexpected ${c} at ${i}`);
+    i += word.length;
+    // A bare word is an object key unless it is a reference.
+    if (word.includes(".")) {
+      const r = refs[word];
+      if (r === undefined) throw new Error(`unknown reference ${word}`);
+      return r;
+    }
+    return word;
+  };
+  return value();
+}
+
+/** The argument of `<attribute> = jsonencode(` in a block, as data. */
+function jsonencoded(blockText: string, attribute: string, refs: Record<string, string>): unknown {
+  const at = blockText.indexOf(`${attribute} = jsonencode(`);
+  if (at < 0) throw new Error(`no ${attribute}`);
+  return hclValue(blockText.slice(at + `${attribute} = jsonencode(`.length), refs);
+}
+
+/** EventBridge's matching, for the operators the module uses: exact values in arrays, nested objects, `$or`. */
+function patternMatches(pattern: unknown, event: unknown): boolean {
+  if (Array.isArray(pattern)) {
+    const values = Array.isArray(event) ? event : [event];
+    return values.some((v) => pattern.includes(v));
+  }
+  if (typeof pattern !== "object" || pattern === null) throw new Error("bad pattern");
+  return Object.entries(pattern).every(([k, p]) => {
+    if (k === "$or") return (p as unknown[]).some((sub) => patternMatches(sub, event));
+    const e = typeof event === "object" && event !== null ? (event as Record<string, unknown>)[k] : undefined;
+    return e !== undefined && patternMatches(p, e);
+  });
+}
+
+// AWS's documented example of an "AWS API Call via CloudTrail" event (sts:GetCallerIdentity, read-only).
+const cloudTrailEvent = JSON.parse(
+  readFileSync(new URL("../../shared/test-vectors/cloud-events/aws-cloudtrail-api-call.json", import.meta.url), "utf8"),
+) as { detail: { userIdentity: { arn: string; accessKeyId: string; userName: string } } };
+
 function onPath(cmd: string): boolean {
   return (process.env["PATH"] ?? "").split(delimiter).some((d) => d !== "" && existsSync(join(d, cmd)));
 }
@@ -197,12 +289,34 @@ describe("the AWS module", () => {
     expect(count(m, '"Allow"')).toBe(2);
     expect(count(trust, '"Allow"')).toBe(1);
     expect(count(invoke, '"Allow"')).toBe(1);
-    expect(trust).toMatch(/Action\s+= "sts:AssumeRole"/);
-    expect(trust).toMatch(/Service = "events\.amazonaws\.com"/);
-    expect(count(invoke, "Action")).toBe(1);
-    expect(invoke).toMatch(/Action\s+= "events:InvokeApiDestination"$/m);
-    expect(invoke).toMatch(/Resource = aws_cloudwatch_event_api_destination\.main\.arn$/m);
     expect(count(m, "Effect")).toBe(3);
+    const refs = {
+      "data.aws_caller_identity.current.account_id": "ACCOUNT",
+      "aws_cloudwatch_event_rule.main.arn": "RULE-MAIN",
+      "aws_cloudwatch_event_rule.global.arn": "RULE-GLOBAL",
+      "aws_cloudwatch_event_api_destination.main.arn": "DEST-MAIN",
+      "aws_cloudwatch_event_api_destination.global.arn": "DEST-GLOBAL",
+    };
+    // The events service may take the role only for this account's two rules (confused deputy).
+    expect(jsonencoded(trust, "assume_role_policy", refs)).toEqual({
+      Version: "2012-10-17",
+      Statement: [
+        {
+          Effect: "Allow",
+          Principal: { Service: "events.amazonaws.com" },
+          Action: "sts:AssumeRole",
+          Condition: {
+            StringEquals: { "aws:SourceAccount": "ACCOUNT" },
+            ArnLike: { "aws:SourceArn": ["RULE-MAIN", "RULE-GLOBAL"] },
+          },
+        },
+      ],
+    });
+    expect(jsonencoded(invoke, "policy", refs)).toEqual({
+      Version: "2012-10-17",
+      Statement: [{ Effect: "Allow", Action: "events:InvokeApiDestination", Resource: ["DEST-MAIN", "DEST-GLOBAL"] }],
+    });
+    expect(count(m, 'data "aws_caller_identity" "current" {}')).toBe(1);
 
     // Nothing else can give the user or the role a permission.
     for (const grant of [
@@ -231,33 +345,121 @@ describe("the AWS module", () => {
     }
     expect(block(m, 'resource "aws_iam_user" "main"')).toContain('name = "svc-reports-sync"');
     expect(m).toContain('provider "aws" {\n  region = "eu-west-1"\n}');
+    expect(m).toContain('provider "aws" {\n  alias  = "us_east_1"\n  region = "us-east-1"\n}');
+    // The `state` argument of aws_cloudwatch_event_rule arrived in the AWS provider 5.27.0.
+    expect(block(m, "terraform")).toMatch(/version = ">= 5\.27"/);
 
-    const rule = block(m, 'resource "aws_cloudwatch_event_rule" "main"');
-    expect(rule).toContain('"detail-type" = ["AWS API Call via CloudTrail"]');
-    expect(rule).toMatch(/accessKeyId = \[aws_iam_access_key\.main\.id\]/);
+    // The same delivery in the module's region ("main") and in us-east-1 ("global").
+    for (const label of ["main", "global"]) {
+      const viaUsEast1 = label === "global";
+      const rule = block(m, `resource "aws_cloudwatch_event_rule" "${label}"`);
+      // Read-only management events reach a rule only in this state.
+      expect(rule, label).toMatch(/^ {2}state\s+= "ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS"$/m);
+      expect(rule, label).not.toMatch(/is_enabled/);
 
-    const connection = block(m, 'resource "aws_cloudwatch_event_connection" "main"');
-    expect(connection).toMatch(/authorization_type = "API_KEY"/);
-    expect(connection).toMatch(/key\s+= "x-api-key"/);
+      const connection = block(m, `resource "aws_cloudwatch_event_connection" "${label}"`);
+      expect(connection, label).toMatch(/authorization_type = "API_KEY"/);
+      expect(connection, label).toMatch(/key\s+= "x-api-key"/);
 
-    const destination = block(m, 'resource "aws_cloudwatch_event_api_destination" "main"');
-    expect(destination).toMatch(/http_method\s+= "POST"/);
-    expect(destination).toMatch(/connection_arn\s+= aws_cloudwatch_event_connection\.main\.arn/);
+      const destination = block(m, `resource "aws_cloudwatch_event_api_destination" "${label}"`);
+      expect(destination, label).toMatch(/http_method\s+= "POST"/);
+      expect(destination, label).toMatch(new RegExp(`connection_arn\\s+= aws_cloudwatch_event_connection\\.${label}\\.arn`));
 
-    const target = block(m, 'resource "aws_cloudwatch_event_target" "main"');
-    expect(target).toMatch(/rule\s+= aws_cloudwatch_event_rule\.main\.name/);
-    expect(target).toMatch(/arn\s+= aws_cloudwatch_event_api_destination\.main\.arn/);
-    expect(target).toMatch(/role_arn = aws_iam_role\.events\.arn/);
+      const target = block(m, `resource "aws_cloudwatch_event_target" "${label}"`);
+      expect(target, label).toMatch(new RegExp(`rule\\s+= aws_cloudwatch_event_rule\\.${label}\\.name`));
+      expect(target, label).toMatch(new RegExp(`arn\\s+= aws_cloudwatch_event_api_destination\\.${label}\\.arn`));
+      expect(target, label).toMatch(/role_arn = aws_iam_role\.events\.arn/);
+
+      for (const b of [rule, connection, destination, target]) {
+        if (viaUsEast1) expect(b, label).toMatch(/^ {2}provider\s+= aws\.us_east_1$/m);
+        else expect(b, label).not.toContain("provider");
+      }
+    }
 
     expect(block(m, 'output "access_key_id"')).not.toContain("sensitive");
     expect(block(m, 'output "secret_access_key"')).toMatch(/sensitive = true/);
     expect(block(m, 'output "secret_access_key"')).toMatch(/value\s+= aws_iam_access_key\.main\.secret/);
 
-    // The header comment states what the module assumes and what its state holds.
+    // The header comment states what the module needs, reports and misses, and what its state holds.
     const header = m.split("\n").filter((l) => l.startsWith("#")).join("\n");
-    expect(header).toMatch(/CloudTrail trail/);
-    expect(header).toMatch(/its own region only/);
-    expect(header).toMatch(/state file holds both secrets/);
+    for (const claim of [
+      /CloudTrail trail/,
+      /ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS/,
+      /AWS provider 5\.27/,
+      /us-east-1/,
+      /global endpoint/,
+      /GetSessionToken/,
+      /data events/,
+      /any other region is not reported/,
+      /state file holds both secrets/,
+    ]) {
+      expect(header).toMatch(claim);
+    }
+  });
+
+  it("in us-east-1 the AWS module needs no second delivery", () => {
+    const m = renderAwsModule({
+      tokenId: cloudId,
+      gatewayOrigin,
+      ingestSecret: ingestProof,
+      names: { ...awsNames, region: "us-east-1" },
+    });
+    expect(m).not.toContain('"global"');
+    expect(m).not.toContain("alias");
+    expect(m).not.toContain("aws.us_east_1");
+    expect(count(m, ingestProof)).toBe(1);
+    const refs = {
+      "data.aws_caller_identity.current.account_id": "ACCOUNT",
+      "aws_cloudwatch_event_rule.main.arn": "RULE-MAIN",
+      "aws_cloudwatch_event_api_destination.main.arn": "DEST-MAIN",
+    };
+    const trust = jsonencoded(block(m, 'resource "aws_iam_role" "events"'), "assume_role_policy", refs) as {
+      Statement: { Condition: unknown }[];
+    };
+    expect(trust.Statement[0]?.Condition).toEqual({
+      StringEquals: { "aws:SourceAccount": "ACCOUNT" },
+      ArnLike: { "aws:SourceArn": ["RULE-MAIN"] },
+    });
+    const invoke = jsonencoded(block(m, 'resource "aws_iam_role_policy" "events"'), "policy", refs) as {
+      Statement: { Resource: unknown }[];
+    };
+    expect(invoke.Statement[0]?.Resource).toEqual(["DEST-MAIN"]);
+    expect(block(m, 'resource "aws_cloudwatch_event_rule" "main"')).toMatch(
+      /state\s+= "ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS"/,
+    );
+  });
+
+  it("the event pattern matches the user's calls by ARN or by key id, and nobody else's", () => {
+    const { arn, accessKeyId } = cloudTrailEvent.detail.userIdentity;
+    const m = aws();
+    for (const label of ["main", "global"]) {
+      const pattern = jsonencoded(block(m, `resource "aws_cloudwatch_event_rule" "${label}"`), "event_pattern", {
+        "aws_iam_user.main.arn": arn,
+        "aws_iam_access_key.main.id": accessKeyId,
+      });
+      const withIdentity = (userIdentity: Record<string, unknown>) => ({
+        ...cloudTrailEvent,
+        detail: { ...cloudTrailEvent.detail, userIdentity },
+      });
+      const user = cloudTrailEvent.detail.userIdentity;
+      // AWS's own example event (a read-only call) is matched.
+      expect(patternMatches(pattern, cloudTrailEvent), label).toBe(true);
+      // Temporary credentials from sts:GetSessionToken, which no policy can deny: another key id, the same user.
+      const temporaryKey = ["ASIA", accessKeyId.slice(4)].join("");
+      expect(patternMatches(pattern, withIdentity({ ...user, accessKeyId: temporaryKey })), label).toBe(true);
+      // CloudTrail may leave accessKeyId out or empty: the ARN still matches.
+      const { accessKeyId: _dropped, ...noKey } = user;
+      expect(patternMatches(pattern, withIdentity(noKey)), label).toBe(true);
+      expect(patternMatches(pattern, withIdentity({ ...user, accessKeyId: "" })), label).toBe(true);
+      // And the key id alone matches when the ARN is not the user's (or absent).
+      const { arn: _gone, ...noArn } = user;
+      expect(patternMatches(pattern, withIdentity(noArn)), label).toBe(true);
+      // Another user, with another key, is not matched.
+      const other = { ...user, arn: arn.replace(/user\/.*$/, "user/someone-else"), accessKeyId: temporaryKey.replace("ASIA", "AKIA").replace(/.$/, "Z") };
+      expect(patternMatches(pattern, withIdentity(other)), label).toBe(false);
+      // Nor is an event of another kind from the same user.
+      expect(patternMatches(pattern, { ...cloudTrailEvent, "detail-type": "AWS Console Sign In via CloudTrail" }), label).toBe(false);
+    }
   });
 });
 
@@ -309,16 +511,45 @@ describe("the Azure module", () => {
 
     const alert = block(m, 'resource "azurerm_monitor_scheduled_query_rules_alert_v2" "main"');
     const { strings } = lexHcl(alert);
+    // Rows ingested in the last ten minutes, of sign-ins up to two days old: a late record is still seen.
     expect(strings).toContain(
-      'AADServicePrincipalSignInLogs | where AppId == "${azuread_application.main.client_id}" | project TimeGenerated, AppId, IPAddress, ResultType, ResourceDisplayName, CreatedDateTime = tostring(CreatedDateTime)',
+      'AADServicePrincipalSignInLogs | where TimeGenerated > ago(2d) | where ingestion_time() > ago(10m) | where AppId == "${azuread_application.main.client_id}" | project AppId, IPAddress, ResultType, ResourceDisplayName, CreatedDateTime = tostring(CreatedDateTime)',
     );
     const dimensions = [...alert.matchAll(/^\s+name\s+= "([A-Za-z]+)"$/gm)].map((d) => d[1]);
+    // Five string columns: the documented limit is six per rule, string or numeric only.
     expect(dimensions).toEqual(["AppId", "IPAddress", "ResultType", "ResourceDisplayName", "CreatedDateTime"]);
-    expect(alert).toMatch(/auto_mitigation_enabled = false/);
+    expect(alert).toMatch(/auto_mitigation_enabled\s+= false/);
     expect(alert).toMatch(/window_duration\s+= "PT5M"/);
     expect(alert).toMatch(/evaluation_frequency\s+= "PT5M"/);
+    // P2D is the longest query time range a log search alert takes.
+    expect(alert).toMatch(/query_time_range_override = "P2D"/);
+    // Counting violations needs a datetime column, which the query no longer returns.
+    expect(alert).not.toContain("failing_periods");
     expect(alert).toMatch(/scopes\s+= \[azurerm_log_analytics_workspace\.main\.id\]/);
     expect(alert).toMatch(/action_groups = \[azurerm_monitor_action_group\.main\.id\]/);
+
+    // A fixed, far end date: Microsoft Graph's default is two years.
+    expect(block(m, 'resource "azuread_application_password" "main"')).toMatch(
+      /^ {2}end_date\s+= "2099-12-31T23:59:59Z"$/m,
+    );
+
+    const header = m.split("\n").filter((l) => l.startsWith("#")).join("\n");
+    for (const claim of [
+      /P1 or P2/,
+      /Security Administrator/,
+      /every service principal sign-in of the\s+#?\s*tenant/,
+      /per GB/,
+      /transformation/,
+      /five diagnostic settings/,
+      /up to three days/,
+      /two days/,
+      /posted twice/,
+      /Reader/,
+      /2099/,
+      /state file holds both secrets/,
+    ]) {
+      expect(header).toMatch(claim);
+    }
 
     expect(block(m, 'output "client_secret"')).toMatch(/sensitive = true/);
     expect(block(m, 'output "client_secret"')).toMatch(/value\s+= azuread_application_password\.main\.value/);
@@ -330,12 +561,15 @@ describe("the Azure module", () => {
 describe("both modules", () => {
   it("the modules name the ingest URL and the secret where the provider sends them, and nowhere else", () => {
     const a = aws();
-    expect(count(a, ingestProof)).toBe(1);
-    expect(count(a, cloudId)).toBe(1);
-    const connection = block(a, 'resource "aws_cloudwatch_event_connection" "main"');
-    expect(connection).toMatch(new RegExp(`^ {6}value = "${ingestProof}"$`, "m"));
-    const destination = block(a, 'resource "aws_cloudwatch_event_api_destination" "main"');
-    expect(destination).toContain(`invocation_endpoint = "${gatewayOrigin}/${cloudId}/aws"`);
+    // Once per delivery: in the module's region and in us-east-1.
+    expect(count(a, ingestProof)).toBe(2);
+    expect(count(a, cloudId)).toBe(2);
+    for (const label of ["main", "global"]) {
+      const connection = block(a, `resource "aws_cloudwatch_event_connection" "${label}"`);
+      expect(connection).toMatch(new RegExp(`^ {6}value = "${ingestProof}"$`, "m"));
+      const destination = block(a, `resource "aws_cloudwatch_event_api_destination" "${label}"`);
+      expect(destination).toContain(`invocation_endpoint = "${gatewayOrigin}/${cloudId}/aws"`);
+    }
 
     const z = azure();
     expect(count(z, ingestProof)).toBe(1);
@@ -375,34 +609,98 @@ describe("both modules", () => {
     );
   });
 
-  it("a hostile value cannot leave its HCL string", () => {
-    const hostile = [
-      '"\n}\nresource "aws_iam_user_policy_attachment" "x" {\n  policy_arn = "arn:aws:iam::aws:policy/AdministratorAccess',
-      "${file(\"/etc/passwd\")}",
-      "%{ if true }x%{ endif }",
-      "$${already}",
-      "back\\slash\\\" and \\n",
-      "tab\there\rcr\u0000nul\u001bescape sep",
-      "# not a comment // nor this /* nor this */",
-      "<<EOF\nheredoc\nEOF",
-    ];
-    const benignAws = lexHcl(aws());
-    const benignAzure = lexHcl(azure());
+  const hostile = [
+    '"\n}\nresource "aws_iam_user_policy_attachment" "x" {\n  policy_arn = "arn:aws:iam::aws:policy/AdministratorAccess',
+    "${file(\"/etc/passwd\")}",
+    "%{ if true }x%{ endif }",
+    "$${already}",
+    "back\\slash\\\" and \\n",
+    "tab\there\rcr\u0000nul\u001bescape sep",
+    "# not a comment // nor this /* nor this */",
+    "<<EOF\nheredoc\nEOF",
+    "line sep par",
+  ];
+
+  it("a hostile value is refused, and could not leave its HCL string if it were placed", () => {
+    const base = { tokenId: cloudId, gatewayOrigin, ingestSecret: ingestProof, names: awsNames };
     for (const h of hostile) {
-      const names: CloudNames = { identity: h, profile: h, region: h };
-      const inputs = { tokenId: cloudId, gatewayOrigin: `${gatewayOrigin}/${h}`, ingestSecret: ingestProof, names };
-      const a = lexHcl(renderAwsModule(inputs));
-      const z = lexHcl(renderAzureModule(inputs));
-      // The structure outside strings, and every interpolation, are those of the benign module.
-      expect(a.skeleton, h).toBe(benignAws.skeleton);
-      expect(a.interpolations, h).toEqual(benignAws.interpolations);
-      expect(z.skeleton, h).toBe(benignAzure.skeleton);
-      expect(z.interpolations, h).toEqual(benignAzure.interpolations);
-      // And the value reads back whole where it was put.
-      expect(a.strings, h).toContain(h);
-      expect(a.strings, h).toContain(`${gatewayOrigin}/${h}/${cloudId}/aws`);
-      expect(z.strings, h).toContain(h);
-      expect(z.strings, h).toContain(`${gatewayOrigin}/${h}/${cloudId}/azure/${ingestProof}`);
+      for (const render of [renderAwsModule, renderAzureModule]) {
+        expect(() => render({ ...base, names: { ...awsNames, identity: h } }), h).toThrow(/identity/);
+        expect(() => render({ ...base, names: { ...awsNames, region: h } }), h).toThrow(/region/);
+        expect(() => render({ ...base, gatewayOrigin: `${gatewayOrigin}/${h}` }), h).toThrow(/gateway origin/);
+      }
+      // Every value is checked before it is placed; the quoting is the second guard, tested alone.
+      const lexed = lexHcl(`name = ${hclString(h)}\n`);
+      expect(lexed.skeleton, h).toBe("name = \"\"\n");
+      expect(lexed.interpolations, h).toEqual([]);
+      expect(lexed.strings, h).toEqual([h]);
+    }
+    // A lone surrogate is written as an escape too, so the text stays valid UTF-8.
+    expect(hclString("a\ud800b")).toBe('"a\\ud800b"');
+  });
+
+  it("an identity name fits every name derived from it, in both clouds", () => {
+    const base = { tokenId: cloudId, gatewayOrigin, ingestSecret: ingestProof };
+    for (const identity of ["", "ab", "-abc", "abc_d", "a.b.c", "a b c", "svc/reports", "é-svc", "a".repeat(42)]) {
+      for (const render of [renderAwsModule, renderAzureModule]) {
+        expect(() => render({ ...base, names: { ...awsNames, identity } }), JSON.stringify(identity)).toThrow(/identity/);
+      }
+    }
+    for (const identity of ["abc", "A1-", "9-to-5", "a".repeat(41), `svc-${"x".repeat(37)}`]) {
+      expect(identity).toMatch(CLOUD_IDENTITY_PATTERN);
+      const a = renderAwsModule({ ...base, names: { ...awsNames, identity } });
+      // IAM user, role and inline policy names, and EventBridge connection, destination and rule names (both regions).
+      const awsNamesUsed = [...a.matchAll(/^ {2}name\s+= "([^"]*)"$/gm)].map((x) => x[1]!);
+      expect(awsNamesUsed).toHaveLength(10);
+      for (const nm of awsNamesUsed) expect(nm, nm).toMatch(/^[A-Za-z0-9._-]{1,64}$/);
+
+      const z = renderAzureModule({ ...base, names: { ...azureNames, identity } });
+      // A Log Analytics workspace: 4-63 alphanumerics and hyphens, starting and ending alphanumeric.
+      const workspace = /azurerm_log_analytics_workspace" "main" \{\n {2}name\s+= "([^"]*)"/.exec(z)?.[1];
+      expect(workspace).toMatch(/^[A-Za-z0-9][A-Za-z0-9-]{2,61}[A-Za-z0-9]$/);
+      const azureNamesUsed = [...z.matchAll(/^ {2}(?:display_)?name\s+= "([^"]*)"$/gm)].map((x) => x[1]!);
+      expect(azureNamesUsed).toHaveLength(6);
+      for (const nm of azureNamesUsed) expect(nm, nm).toMatch(/^[A-Za-z0-9-]{1,90}$/);
+      expect(/short_name\s+= "([^"]*)"/.exec(z)?.[1]).toMatch(/^[A-Za-z0-9-]{1,12}$/);
+    }
+  });
+
+  it("refuses a region that is not a plain region name", () => {
+    const base = { tokenId: cloudId, gatewayOrigin, ingestSecret: ingestProof };
+    for (const region of ["", "e", "EU-WEST-1", "eu west 1", "eu_west_1", "-eu", "1eu", "a".repeat(33)]) {
+      for (const render of [renderAwsModule, renderAzureModule]) {
+        expect(() => render({ ...base, names: { ...awsNames, region } }), JSON.stringify(region)).toThrow(/region/);
+      }
+    }
+    for (const region of ["us-east-1", "ap-southeast-2", "westeurope", "germanywestcentral"]) {
+      expect(region).toMatch(CLOUD_REGION_PATTERN);
+    }
+  });
+
+  it("refuses a gateway origin that is not a bare https origin", () => {
+    const base = { tokenId: cloudId, ingestSecret: ingestProof, names: awsNames };
+    for (const origin of [
+      "",
+      "tokens.example.com",
+      "http://tokens.example.com",
+      "ftp://tokens.example.com",
+      "https://tokens.example.com/",
+      "https://tokens.example.com/base",
+      "https://tokens.example.com?x=1",
+      "https://tokens.example.com#x",
+      "https://user@tokens.example.com",
+      "https://user:pw@tokens.example.com",
+      "HTTPS://TOKENS.EXAMPLE.COM",
+      "https://tokens.example.com ",
+      "https://",
+    ]) {
+      for (const render of [renderAwsModule, renderAzureModule]) {
+        expect(() => render({ ...base, gatewayOrigin: origin }), JSON.stringify(origin)).toThrow(/gateway origin/);
+      }
+    }
+    for (const origin of ["https://tokens.example.com", "https://tokens.example.com:8443", "https://192.0.2.10"]) {
+      expect(renderAwsModule({ ...base, gatewayOrigin: origin })).toContain(`"${origin}/${cloudId}/aws"`);
+      expect(renderAzureModule({ ...base, gatewayOrigin: origin })).toContain(`"${origin}/${cloudId}/azure/${ingestProof}"`);
     }
   });
 

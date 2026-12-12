@@ -337,6 +337,12 @@ describe("the cloud token types", () => {
       expect(text).toContain("terraform apply");
       expect(text).toContain(`https://tokens.example.com/${ID}/${provider}`);
       expect(text).not.toContain(`/${ID}/${provider}/`);
+      // It says what is needed and what is, and is not, reported.
+      const claims =
+        provider === "aws"
+          ? [/read-only or\s+not/, /us-east-1/, /GetSessionToken/, /any other region/, /data events/, /provider 5\.27/]
+          : [/P1 or P2/, /Security\s+Administrator/, /every\s+service principal sign-in of the tenant/, /billed per GB/, /three\s+days/, /Reader/];
+      for (const claim of claims) expect(text, `${provider} ${claim}`).toMatch(claim);
       // No key material of any shape: no key id, no secret, no credentials file.
       const bodiless = first.map((a) => (a.file ? { ...a, file: { ...a.file, bodyBase64: "" } } : a));
       const all = JSON.stringify(bodiless) + text;
