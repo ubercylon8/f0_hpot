@@ -29,6 +29,7 @@ import (
 	"io/fs"
 	"log"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -96,6 +97,11 @@ var (
 		}
 		return runtimeDenied(runtime.GOOS, os.Getenv, exe)
 	}
+	// pathDenied names the directories on the agent's PATH, refused at run
+	// time on every platform: a file created there is a program that a user
+	// or a service (root, SYSTEM) runs by its name. The console cannot know
+	// a host's PATH, so the shared rule does not hold them.
+	pathDenied = func() []string { return pathDirs(runtime.GOOS, os.Getenv("PATH")) }
 	// userHomeDir is the agent process's home, a place parent directories
 	// may be made in.
 	userHomeDir = os.UserHomeDir
@@ -155,6 +161,50 @@ func runtimeDenied(goos string, getenv func(string) string, exe string) []string
 		for _, sub := range []string{`f0-deception`, `ssh`, `Microsoft\Windows\Start Menu\Programs\StartUp`} {
 			add(strings.TrimRight(pd, `\`) + `\` + sub)
 		}
+	}
+	return out
+}
+
+// pathDirs is the absolute directories of a PATH value on goos, each once:
+// an empty or relative entry (one the system would look up from the
+// current directory, which the agent never writes by) is left out, as is a
+// network share on Windows (the rule refuses those paths anyway). On
+// Windows an entry may be quoted, and a trailing separator is dropped but
+// for a drive's root; elsewhere the entry is kept as written and, when it
+// differs, in its cleaned form too. The writer resolves each through its
+// links as it does the other run-time denials.
+func pathDirs(goos, value string) []string {
+	var out []string
+	add := func(p string) {
+		if p != "" && !contains(out, p) {
+			out = append(out, p)
+		}
+	}
+	if goos == "windows" {
+		for _, e := range strings.Split(value, ";") {
+			e = strings.TrimSpace(strings.Trim(e, `"`))
+			if len(e) < 3 || !(e[0] >= 'A' && e[0] <= 'Z' || e[0] >= 'a' && e[0] <= 'z') || e[1] != ':' || (e[2] != '\\' && e[2] != '/') {
+				continue
+			}
+			if t := strings.TrimRight(e, `\/`); len(t) > 2 {
+				e = t
+			} else {
+				e = e[:2] + `\`
+			}
+			add(e)
+		}
+		return out
+	}
+	for _, e := range strings.Split(value, ":") {
+		if !strings.HasPrefix(e, "/") {
+			continue
+		}
+		t := strings.TrimRight(e, "/")
+		if t == "" {
+			t = "/"
+		}
+		add(t)
+		add(path.Clean(e))
 	}
 	return out
 }
@@ -719,6 +769,17 @@ func (w *Writer) check(p string) (string, error) {
 		for _, form := range forms {
 			if deniedBy(w.platform, n, form) {
 				return "", &Refusal{Reason: "denied", Detail: "under " + d + ", one of the agent's own or the system's directories on this host"}
+			}
+		}
+	}
+	for _, d := range pathDenied() {
+		forms := []string{d}
+		if r, err := filepath.EvalSymlinks(d); err == nil && r != d {
+			forms = append(forms, r)
+		}
+		for _, form := range forms {
+			if deniedBy(w.platform, n, form) {
+				return "", &Refusal{Reason: "denied", Detail: "under " + d + ", a directory on the agent's PATH: a program put there runs when a user or a service calls it by name"}
 			}
 		}
 	}

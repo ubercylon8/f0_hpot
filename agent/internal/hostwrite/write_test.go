@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -44,6 +45,7 @@ func setup(t *testing.T) *fixture {
 		}
 	}
 	replace(t, &extraDenied, func() []string { return nil })
+	replace(t, &pathDenied, func() []string { return nil })
 	replace(t, &userHomeDir, func() (string, error) { return f.home, nil })
 	f.w = f.open()
 	return f
@@ -652,6 +654,58 @@ func TestRuntimeDeniedDirectories(t *testing.T) {
 	// On Windows the prefixes match on any drive.
 	if !deniedBy("windows", `C:\Win\system32\x`, `D:\Win`) || deniedBy("windows", `C:\Window\x`, `D:\Win`) {
 		t.Fatal("drive-independent matching")
+	}
+}
+
+// Every directory on the agent's PATH is refused, on every platform: a
+// file created there is a program a user or a service (running as root or
+// SYSTEM) runs by name. An entry named through a link refuses its real
+// path; the refusal says it is the PATH.
+func TestADirectoryOnTheAgentsPathIsRefused(t *testing.T) {
+	f := setup(t)
+	real := f.path("tools", "cmds")
+	if err := os.MkdirAll(real, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := f.path("cmds-link")
+	symlinkOrSkip(t, real, link)
+	other := f.path("tools", "other")
+	if err := os.MkdirAll(other, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sep := string(os.PathListSeparator)
+	t.Setenv("PATH", "relative"+sep+sep+link+sep+filepath.Join(f.home, "tools", "x")+string(filepath.Separator)+".."+string(filepath.Separator)+"other")
+	replace(t, &pathDenied, func() []string { return pathDirs(runtime.GOOS, os.Getenv("PATH")) })
+	for _, p := range []string{filepath.Join(real, "x"), filepath.Join(link, "y"), filepath.Join(other, "z")} {
+		_, err := f.w.Create(p, []byte("x"), "deployment:t1")
+		r := refusal(t, err, "denied")
+		if !strings.Contains(r.Detail, "PATH") {
+			t.Errorf("%s: detail %q does not say it is the PATH", p, r.Detail)
+		}
+	}
+	// A directory beside them is not refused.
+	if _, err := f.w.Create(f.path("tools", "x.txt"), []byte("x"), "deployment:t1"); err != nil {
+		t.Fatal(err)
+	}
+	if names, _ := os.ReadDir(real); len(names) != 0 {
+		t.Fatalf("written: %v", names)
+	}
+}
+
+func TestPathDirs(t *testing.T) {
+	for _, c := range []struct {
+		goos, env string
+		want      []string
+	}{
+		{"linux", "/usr/local/bin::rel/bin:/home/a/.local/share/../bin:/opt/tool/bin/:.", []string{"/usr/local/bin", "/home/a/.local/share/../bin", "/home/a/.local/bin", "/opt/tool/bin"}},
+		{"darwin", "/opt/homebrew/bin:/usr/bin", []string{"/opt/homebrew/bin", "/usr/bin"}},
+		{"windows", `C:\Tools\bin;;relative\dir;"D:\Quoted Dir\x";\\server\share\bin;E:\Go\bin\;F:;G:\`, []string{`C:\Tools\bin`, `D:\Quoted Dir\x`, `E:\Go\bin`, `G:\`}},
+		{"linux", "", nil},
+	} {
+		got := pathDirs(c.goos, c.env)
+		if !slices.Equal(got, c.want) {
+			t.Errorf("%s %q: %q; want %q", c.goos, c.env, got, c.want)
+		}
 	}
 }
 

@@ -42,7 +42,7 @@ export interface HostDenyList {
 
 const UNIX_PREFIXES = [
   "/etc", "/bin", "/sbin", "/usr", "/boot", "/lib*", "/proc", "/sys", "/dev", "/run", "/var/run",
-  "/var/spool/cron", "/var/spool/anacron", "/var/spool/at", "/opt/f0-deception",
+  "/var/spool/cron", "/var/spool/anacron", "/var/spool/at", "/opt/f0-deception", "/var/lib/polkit-1",
 ] as const;
 const UNIX_SEQUENCES = [
   ".f0-deception",
@@ -64,11 +64,13 @@ const UNIX_SEQUENCES = [
 // Windows. Darwin repeats every unix entry: nothing is inherited.
 //
 // The lists are a best-effort floor: system directories, the agent's own, and
-// every start-up or PATH location known to run a file a user did not run
-// (shell start-up files, autostart, systemd and launchd, window managers'
-// configurations, git's configuration, Python's .pth files, bin directories at
-// any depth, PowerShell profiles and Office start-up folders wherever they
-// are). Every comparison folds both sides (foldHostPathName), on every
+// every start-up location known to run a file a user did not run (shell
+// start-up files, autostart, systemd and launchd, polkit's local authority,
+// window managers' configurations, git's configuration, Python's .pth files,
+// bin directories at any depth on every platform, PowerShell profiles and
+// Office start-up folders wherever they are). The directories on a host's
+// PATH are not in them (the console cannot know them): the agent's writer
+// refuses those at run time. Every comparison folds both sides (foldHostPathName), on every
 // platform: APFS and NTFS ignore case, and so does an ext4 casefold
 // directory. Windows' sequences also
 // carry the legacy link names every install has (`All Users` is
@@ -108,6 +110,7 @@ export const HOST_PATH_DENY: Record<HostPlatform, HostDenyList> = {
       "Word/STARTUP",
       "Excel/XLSTART",
       "Microsoft/Templates",
+      "bin",
     ],
   },
 };

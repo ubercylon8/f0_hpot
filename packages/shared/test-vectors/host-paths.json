@@ -16,7 +16,8 @@
         "/var/spool/cron",
         "/var/spool/anacron",
         "/var/spool/at",
-        "/opt/f0-deception"
+        "/opt/f0-deception",
+        "/var/lib/polkit-1"
       ],
       "sequences": [
         ".f0-deception",
@@ -97,6 +98,7 @@
         "/var/spool/anacron",
         "/var/spool/at",
         "/opt/f0-deception",
+        "/var/lib/polkit-1",
         "/System",
         "/Library",
         "/private/etc",
@@ -194,7 +196,8 @@
         ".f0-deception",
         "Word/STARTUP",
         "Excel/XLSTART",
-        "Microsoft/Templates"
+        "Microsoft/Templates",
+        "bin"
       ]
     }
   },
@@ -642,6 +645,22 @@
     {"platform":"windows","path":"C:\\Users\\alice\\.f0-deception","ok":false,"reason":"denied"},
     {"platform":"windows","path":"C:\\Users\\alice\\Word\\STARTUP","ok":false,"reason":"denied"},
     {"platform":"windows","path":"C:\\Users\\alice\\Excel\\XLSTART","ok":false,"reason":"denied"},
-    {"platform":"windows","path":"C:\\Users\\alice\\Microsoft\\Templates","ok":false,"reason":"denied"}
+    {"platform":"windows","path":"C:\\Users\\alice\\Microsoft\\Templates","ok":false,"reason":"denied"},
+    {"platform":"windows","path":"C:\\Users\\alice\\bin\\x.exe","ok":false,"reason":"denied","note":"bin is denied at any depth, as on unix: a PATH directory runs what is put there"},
+    {"platform":"windows","path":"C:\\tools\\BIN\\x.exe","ok":false,"reason":"denied","note":"folded"},
+    {"platform":"windows","path":"D:\\bin","ok":false,"reason":"denied"},
+    {"platform":"windows","path":"C:\\Users\\alice\\Documents\\bin.txt","ok":true,"normalized":"C:\\Users\\alice\\Documents\\bin.txt","note":"bin.txt is not bin"},
+    {"platform":"windows","path":"C:\\Users\\alice\\binaries\\x.exe","ok":true,"normalized":"C:\\Users\\alice\\binaries\\x.exe","note":"binaries is not bin"},
+    {"platform":"windows","path":"C:\\Users\\alice\\sbin\\x","ok":true,"normalized":"C:\\Users\\alice\\sbin\\x","note":"sbin is not bin"},
+    {"platform":"unix","path":"/var/lib/polkit-1/localauthority/50-local.d/x.pkla","ok":false,"reason":"denied","note":"polkit's local authority grants root actions"},
+    {"platform":"unix","path":"/var/lib/polkit-1","ok":false,"reason":"denied"},
+    {"platform":"unix","path":"/VAR/LIB/POLKIT-1/x","ok":false,"reason":"denied","note":"folded"},
+    {"platform":"unix","path":"/etc/polkit-1/rules.d/50-x.rules","ok":false,"reason":"denied","note":"under /etc already"},
+    {"platform":"unix","path":"/var/lib/polkit-10/x","ok":true,"normalized":"/var/lib/polkit-10/x","note":"polkit-10 is not polkit-1"},
+    {"platform":"unix","path":"/var/lib/polkit/x","ok":true,"normalized":"/var/lib/polkit/x"},
+    {"platform":"unix","path":"/srv/var/lib/polkit-1/x","ok":true,"normalized":"/srv/var/lib/polkit-1/x","note":"a prefix, from the root only"},
+    {"platform":"darwin","path":"/var/lib/polkit-1/x","ok":false,"reason":"denied"},
+    {"platform":"darwin","path":"/private/var/lib/polkit-1/x","ok":false,"reason":"denied","note":"/var is /private/var"},
+    {"platform":"darwin","path":"/var/lib/polkit-10/x","ok":true,"normalized":"/var/lib/polkit-10/x"}
   ]
 }

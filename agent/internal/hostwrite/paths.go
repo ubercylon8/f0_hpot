@@ -39,7 +39,7 @@ type DenyList struct{ Prefixes, Sequences []string }
 
 var unixPrefixes = []string{
 	"/etc", "/bin", "/sbin", "/usr", "/boot", "/lib*", "/proc", "/sys", "/dev", "/run", "/var/run",
-	"/var/spool/cron", "/var/spool/anacron", "/var/spool/at", "/opt/f0-deception",
+	"/var/spool/cron", "/var/spool/anacron", "/var/spool/at", "/opt/f0-deception", "/var/lib/polkit-1",
 }
 
 var unixSequences = []string{
@@ -64,11 +64,13 @@ func concat(a []string, b ...string) []string {
 // nothing is inherited.
 //
 // The lists are a best-effort floor: system directories, the agent's own, and
-// every start-up or PATH location known to run a file a user did not run
-// (shell start-up files, autostart, systemd and launchd, window managers'
-// configurations, git's configuration, Python's .pth files, bin directories at
-// any depth, PowerShell profiles and Office start-up folders wherever they
-// are). Every comparison folds both sides (fold), on every platform: APFS and
+// every start-up location known to run a file a user did not run (shell
+// start-up files, autostart, systemd and launchd, polkit's local authority,
+// window managers' configurations, git's configuration, Python's .pth files,
+// bin directories at any depth on every platform, PowerShell profiles and
+// Office start-up folders wherever they are). The directories on a host's
+// PATH are not in them (the console cannot know them): the writer refuses
+// those at run time, with the agent's own directories. Every comparison folds both sides (fold), on every platform: APFS and
 // NTFS ignore case, and so does an ext4 casefold directory. Windows' sequences also
 // carry the legacy link names every install has (`All Users` is
 // C:\ProgramData, a profile's `Start Menu` its AppData\…\Start Menu): the
@@ -107,6 +109,7 @@ var Deny = map[string]DenyList{
 			"Word/STARTUP",
 			"Excel/XLSTART",
 			"Microsoft/Templates",
+			"bin",
 		},
 	},
 }
