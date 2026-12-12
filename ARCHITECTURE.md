@@ -14,7 +14,7 @@ Two halves feed one pipeline:
   detectors (planted credentials, file-access watches) on hosts you control.
   A honeypot holds a real client for as long as it can and reports each
   step, but builds every answer in memory: it runs no process, opens no
-  connection and executes nothing a client sends (`AGENTS.md`, invariant
+  outbound connection and executes nothing a client sends (`AGENTS.md`, invariant
   13).
 
 Both converge on the same incident record and the same alert fan-out, so
@@ -528,7 +528,7 @@ source, as a syntactic guard with the limits listed under
 
 **4. Agent-reported incidents bypass type rules and carry their own severity —
 and only an agent's own key makes an incident agent-reported.** An agent's
-event is a full-interaction detection: a credential attempt against an SSH
+event is a detection only the sensor saw whole: a credential attempt against an SSH
 honeypot, an NTLM exchange with an SMB sensor, a read of a planted credential
 file. There is no artifact URL for a token type's `matchTrigger` to inspect,
 and the sensor is the only component that saw enough to grade the event. It

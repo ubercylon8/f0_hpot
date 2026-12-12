@@ -115,9 +115,10 @@ ssh -p 12222 admin@127.0.0.1          # any password → captured
 # HTTP login honeypot
 curl -s "http://127.0.0.1:18081/?user=admin&pass=hunter2"
 
-# SMB: use any scanner against 127.0.0.1:1445
-# RDP (:13389): standard clients and scanners are not reported in this
-# release (docs/AGENT-GUIDE.md, the `rdp` row)
+# SMB: any scanner, or smbclient against 127.0.0.1:1445
+smbclient -L //127.0.0.1 -p 1445 -U alice%x
+# RDP: a standard client; FreeRDP's NLA logon is captured
+xfreerdp3 /v:127.0.0.1:13389 /u:alice /p:x /cert:ignore +auth-only
 ```
 
 Open the console → **Incidents** appear within seconds.
@@ -127,7 +128,7 @@ Open the console → **Incidents** appear within seconds.
 | Token | Works locally? | Notes |
 |---|---|---|
 | http_login, ssh, smb honeypots | ✅ | fully functional on high ports |
-| rdp honeypot | ⚠️ | listens, but does not yet report connections from standard RDP clients (`docs/AGENT-GUIDE.md`, the `rdp` row) |
+| rdp honeypot | ✅ | reports each connection request and captures a CredSSP (NLA) logon; exercised with FreeRDP, not `mstsc` (`docs/AGENT-GUIDE.md`, "The `rdp` sensor") |
 | cloned_website | ✅ | clone any public page; a page on `localhost` or a private address is refused unless the API runs with `F0_CLONE_ALLOW_PRIVATE=1` |
 | pdf_doc, aws_keys, azure_config | ✅ | decoys generate fine; cloud detection needs cloud wiring |
 | dns | ⚠️ | gateway listens on :15353/udp — test with `dig -p 15353 @127.0.0.1 <id>.tokens.example.com` |

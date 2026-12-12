@@ -1,7 +1,7 @@
 # f0_hpot
 
 **Self-hosted deception platform.** Plant canarytokens that phone home when
-touched, and run full-interaction honeypots on your endpoints — without
+touched, and run emulated honeypots on your endpoints — without
 sending a single detection to someone else's cloud.
 
 [![CI](https://github.com/ubercylon8/f0_hpot/actions/workflows/ci.yml/badge.svg)](https://github.com/ubercylon8/f0_hpot/actions/workflows/ci.yml)
@@ -27,7 +27,7 @@ f0_hpot runs two halves into one pipeline:
 
 - **Agentless canarytokens** reach back over the public internet. The artifact
   itself is the sensor, and a public gateway catches the reach-back.
-- **Endpoint agents** run full-interaction honeypots (SSH, SMB, RDP, fake HTTP
+- **Endpoint agents** run emulated honeypots (SSH, SMB, RDP, fake HTTP
   login) and local detectors (planted credentials, file-access watches) on
   hosts you control.
 

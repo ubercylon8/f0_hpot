@@ -29,8 +29,8 @@ cd agent && make build            # or `make release` for 5-platform cross-build
 # security lint (blocking in CI):
 semgrep scan --config .semgrep.yml
 
-# e2e: pipeline.mjs, security.mjs and honeypots.mjs start their own stack (need pnpm build, make -C agent build, ssh, Playwright's Chromium;
-#   honeypots.mjs also xfreerdp3 and smbclient, and runs in a private network namespace: see AGENTS.md);
+# e2e: pipeline.mjs, security.mjs and honeypots.mjs start their own stack (need pnpm build, make -C agent build; security.mjs also ssh
+#   and Playwright's Chromium; honeypots.mjs no browser, but xfreerdp3, smbclient, ssh and a private network namespace: see AGENTS.md);
 pnpm e2e                          # then the console suites (demo stack + F0_E2E_KEY); one suite: node scripts/e2e/tokens-ui.mjs
 ```
 

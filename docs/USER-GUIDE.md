@@ -217,10 +217,10 @@ documents or shortened URLs.
 
 | Sensor | Port | What it captures |
 |---|---|---|
-| ssh | 22-ish | usernames, passwords (to the credential vault), post-login commands |
+| ssh | 22-ish | usernames, passwords (to the credential vault), public keys offered (refused), each command typed in an emulated shell that runs nothing, passwords given to `sudo` and the like (to the vault), refused forwarding |
 | http_login | 8080-ish | login POST creds (user + pass length) |
-| smb | 445 | negotiate probes, **NTLM user/domain/hash** (hashcat format, to the credential vault) |
-| rdp | 3389 | **not yet reported for standard RDP clients** (`mstsc`, FreeRDP, common scanners): see `docs/AGENT-GUIDE.md`, the `rdp` row. Do not rely on it in this release |
+| smb | 445 | negotiate probes, **NTLM user/domain/hash** (hashcat format, to the credential vault); with a `share`, a guest's listing and reads of the decoy files and every refused write |
+| rdp | 3389 | each connection request (`cookie_user`, the protocols offered), and the **NTLM user/domain/hash** of a CredSSP (NLA) logon (to the credential vault); exercised with FreeRDP, not `mstsc`. See `docs/AGENT-GUIDE.md`, "The `rdp` sensor" |
 | planted_credential | — | bait file reads/tampering/deletion |
 | file_watch | — | access/modification of real sensitive files |
 
