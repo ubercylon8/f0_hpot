@@ -89,7 +89,8 @@ account. Setting it up takes two steps.
      ${ingestUrl}
    It needs a CloudTrail trail with logging on (a multi-Region trail that
    logs read and write management events and global service events), and
-   the Terraform AWS provider 5.27 or later.
+   the Terraform AWS provider 5.27 or later. It supports the aws partition
+   only: GovCloud and China have no us-east-1.
 
    What is reported: every management call made with the key, read-only or
    not, in the module's region; IAM calls and calls to STS's global endpoint,
@@ -112,6 +113,11 @@ request to the address above is recorded as a low probe.
 
 The Terraform state file holds the access key's secret and the secret the
 EventBridge connection presents: keep it where you keep other secrets.
+
+When you delete this token, run terraform destroy with the module too.
+Deleting the token removes nothing from your account: the IAM user and its
+access key (which has no end date) would outlive it, and EventBridge would
+keep posting events that this platform answers as unknown.
 `;
     return cloudArtifacts(ctx, "aws", readme);
   },
@@ -159,7 +165,9 @@ steps.
    workspace billed per GB; a workspace transformation can drop the others,
    and the module does not make one. Its first logs can take up to three
    days; after that a sign-in is reported minutes after Entra ID logs it,
-   however late its record arrives, and may be reported twice.
+   however late its record arrives. The alert normally posts each sign-in
+   twice (its runs overlap so that a delayed run loses nothing); the
+   console records one incident per sign-in.
 
    Anyone with Reader on the module's resource group, or on the
    subscription above it, can read the address with its secret and post
@@ -180,6 +188,11 @@ request to the address above is recorded as a low probe.
 
 The Terraform state file holds the client secret and the webhook address:
 keep it where you keep other secrets.
+
+When you delete this token, run terraform destroy with the module too.
+Deleting the token removes nothing from your tenant: the application and
+its client secret (valid until 2099) would outlive it, and the alert would
+keep posting events that this platform answers as unknown.
 `;
     return cloudArtifacts(ctx, "azure", readme);
   },

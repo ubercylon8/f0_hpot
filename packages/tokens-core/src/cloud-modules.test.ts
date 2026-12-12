@@ -391,7 +391,10 @@ describe("the AWS module", () => {
       /GetSessionToken/,
       /data events/,
       /any other region is not reported/,
+      /aws partition only/,
       /state file holds both secrets/,
+      /terraform destroy/,
+      /answers as unknown/,
     ]) {
       expect(header).toMatch(claim);
     }
@@ -543,10 +546,16 @@ describe("the Azure module", () => {
       /five diagnostic settings/,
       /up to three days/,
       /two days/,
-      /posted twice/,
+      /normally posted twice/,
+      /delayed by up to five minutes loses nothing/,
+      /one incident per sign-in/,
+      /delayed by more than five\s+#?\s*minutes can miss rows/,
+      /6,000 alerts per evaluation/,
       /Reader/,
       /2099/,
       /state file holds both secrets/,
+      /terraform destroy/,
+      /answers as unknown/,
     ]) {
       expect(header).toMatch(claim);
     }
@@ -569,6 +578,10 @@ describe("both modules", () => {
       expect(connection).toMatch(new RegExp(`^ {6}value = "${ingestProof}"$`, "m"));
       const destination = block(a, `resource "aws_cloudwatch_event_api_destination" "${label}"`);
       expect(destination).toContain(`invocation_endpoint = "${gatewayOrigin}/${cloudId}/aws"`);
+      // The address is one HCL string literal, read back whole: written unquoted, it would not lex as one.
+      const lexed = lexHcl(destination);
+      expect(lexed.skeleton).toMatch(/^ {2}invocation_endpoint = ""$/m);
+      expect(lexed.strings).toContain(`${gatewayOrigin}/${cloudId}/aws`);
     }
 
     const z = azure();
@@ -576,6 +589,9 @@ describe("both modules", () => {
     expect(count(z, cloudId)).toBe(1);
     const group = block(z, 'resource "azurerm_monitor_action_group" "main"');
     expect(group).toContain(`service_uri             = "${gatewayOrigin}/${cloudId}/azure/${ingestProof}"`);
+    const lexed = lexHcl(group);
+    expect(lexed.skeleton).toMatch(/^ {4}service_uri {13}= ""$/m);
+    expect(lexed.strings).toContain(`${gatewayOrigin}/${cloudId}/azure/${ingestProof}`);
   });
 
   it("no attribute value names the product", () => {
@@ -693,11 +709,21 @@ describe("both modules", () => {
       "HTTPS://TOKENS.EXAMPLE.COM",
       "https://tokens.example.com ",
       "https://",
+      // A URL host may hold these; an HCL string must not see them unquoted, and the host check refuses them first.
+      "https://a${b}c",
+      'https://a"b',
+      "https://a%{b}c",
+      "https://tok{ens}.example.com",
+      "https://tokens.example.com:",
+      "https://[2001:db8::1]",
     ]) {
       for (const render of [renderAwsModule, renderAzureModule]) {
         expect(() => render({ ...base, gatewayOrigin: origin }), JSON.stringify(origin)).toThrow(/gateway origin/);
       }
     }
+    // Behind the check, the quoting alone keeps such a host literal.
+    expect(hclString("https://a${b}c/abcdefghjkmn/aws")).toBe('"https://a$${b}c/abcdefghjkmn/aws"');
+    expect(hclString('https://a"b/abcdefghjkmn/aws')).toBe('"https://a\\"b/abcdefghjkmn/aws"');
     for (const origin of ["https://tokens.example.com", "https://tokens.example.com:8443", "https://192.0.2.10"]) {
       expect(renderAwsModule({ ...base, gatewayOrigin: origin })).toContain(`"${origin}/${cloudId}/aws"`);
       expect(renderAzureModule({ ...base, gatewayOrigin: origin })).toContain(`"${origin}/${cloudId}/azure/${ingestProof}"`);

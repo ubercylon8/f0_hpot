@@ -80,6 +80,13 @@ export const CLOUD_IDENTITY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9-]{2,40}$/;
 /** An AWS region (`eu-west-1`) or an Azure location (`westeurope`). */
 export const CLOUD_REGION_PATTERN = /^[a-z][a-z0-9-]{1,31}$/;
 
+/**
+ * A host name or IPv4 address, lower-case as the URL parser writes it, with
+ * an optional port. Narrower than what a URL host may hold (`$ { } "`): the
+ * origin goes into an HCL string, and the quoting stays behind this check.
+ */
+const ORIGIN_HOST = /^[a-z0-9.-]+(?::[0-9]{1,5})?$/;
+
 /** A bare `https:` origin: no path, query, fragment or credentials, written as the URL parser writes it. */
 function isHttpsOrigin(origin: string): boolean {
   let url: URL;
@@ -88,7 +95,13 @@ function isHttpsOrigin(origin: string): boolean {
   } catch {
     return false;
   }
-  return url.protocol === "https:" && url.username === "" && url.password === "" && url.origin === origin;
+  return (
+    url.protocol === "https:" &&
+    url.username === "" &&
+    url.password === "" &&
+    ORIGIN_HOST.test(url.host) &&
+    url.origin === origin
+  );
 }
 
 function checkModuleInput(i: CloudModuleInput): void {
@@ -241,6 +254,8 @@ export function renderAwsModule(i: CloudModuleInput): string {
 #   terraform output -raw secret_access_key
 #
 # What it needs:
+# - The aws partition only: GovCloud (aws-us-gov) and China (aws-cn) have no
+#   us-east-1, and this module does not support them.
 # - A CloudTrail trail with logging on: EventBridge receives "AWS API Call via
 #   CloudTrail" events only while a trail logs. Use a multi-Region trail that
 #   logs read and write management events and includes global service
@@ -269,6 +284,10 @@ ${regions}
 # - The Terraform state file holds both secrets: the access key's secret, and
 #   the secret the EventBridge connection presents to the address below. Keep
 #   the state where you keep other secrets.
+# - Deleting the token in the console removes nothing here: run
+#   terraform destroy as well. Otherwise the user and its access key (which
+#   has no end date) outlive the token, and EventBridge keeps posting events
+#   the console answers as unknown.
 
 terraform {
   required_providers {
@@ -477,9 +496,14 @@ export function renderAzureModule(i: CloudModuleInput): string {
 # - Every five minutes the alert reads the rows the workspace ingested in the
 #   last ten minutes, of sign-ins up to two days old. Azure Monitor replaces
 #   a time more than two days before receipt with the time of receipt, so a
-#   sign-in is reported however late its record arrives. Because the runs
-#   overlap, one sign-in can be posted twice; the alert does not resolve
-#   itself (auto-mitigation is off).
+#   sign-in is reported however late its record arrives.
+# - A sign-in is normally posted twice: consecutive runs overlap by design,
+#   so that a run delayed by up to five minutes loses nothing. The console
+#   records one incident per sign-in. A run delayed by more than five
+#   minutes can miss rows.
+# - The alert is stateless (auto-mitigation is off: it does not resolve
+#   itself), and a stateless rule fires at most 6,000 alerts per evaluation:
+#   sign-ins beyond that in one run are not posted.
 # - The client secret is valid until 2099: Microsoft Graph's default is two
 #   years, and Microsoft's documentation does not say that a sign-in with an
 #   expired secret reaches this log. If the tenant's app management policy
@@ -493,6 +517,10 @@ export function renderAzureModule(i: CloudModuleInput): string {
 #   key. Apply it where only the people who may see this decoy hold Reader.
 # - The Terraform state file holds both secrets: the client secret, and the
 #   webhook address. Keep the state where you keep other secrets.
+# - Deleting the token in the console removes nothing here: run
+#   terraform destroy as well. Otherwise the application and its client
+#   secret (valid until 2099) outlive the token, and the alert keeps posting
+#   events the console answers as unknown.
 
 terraform {
   required_providers {

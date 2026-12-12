@@ -340,8 +340,10 @@ describe("the cloud token types", () => {
       // It says what is needed and what is, and is not, reported.
       const claims =
         provider === "aws"
-          ? [/read-only or\s+not/, /us-east-1/, /GetSessionToken/, /any other region/, /data events/, /provider 5\.27/]
-          : [/P1 or P2/, /Security\s+Administrator/, /every\s+service principal sign-in of the tenant/, /billed per GB/, /three\s+days/, /Reader/];
+          ? [/read-only or\s+not/, /us-east-1/, /GetSessionToken/, /any other region/, /data events/, /provider 5\.27/, /aws partition/]
+          : [/P1 or P2/, /Security\s+Administrator/, /every\s+service principal sign-in of the tenant/, /billed per GB/, /three\s+days/, /Reader/, /one incident per sign-in/];
+      // Deleting the token leaves the cloud side in place: the readme says to destroy it.
+      claims.push(/terraform destroy/, /answers as unknown/);
       for (const claim of claims) expect(text, `${provider} ${claim}`).toMatch(claim);
       // No key material of any shape: no key id, no secret, no credentials file.
       const bodiless = first.map((a) => (a.file ? { ...a, file: { ...a.file, bodyBase64: "" } } : a));
