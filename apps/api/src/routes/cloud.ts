@@ -14,13 +14,6 @@ import { SealError, type Sealer } from "../sealing.js";
 import { generateContextFor } from "./tokens.js";
 
 /**
- * The refusals these routes answer that are not cloudRefusalSchema codes:
- * `token_inactive` (the code decoy files use for a token that is not
- * active, agent.ts) for a revoked token, and `gateway_origin_not_https`.
- */
-type OtherRefusal = "token_inactive" | "gateway_origin_not_https";
-
-/**
  * The words of each refusal these routes answer (the Wording table's API
  * column). `invalid_key` names the field and its shape, never the value.
  */
@@ -29,7 +22,7 @@ export const CLOUD_REFUSAL_MESSAGES = {
   key_in_use: "a breadcrumb carries this decoy's key, so the key cannot be replaced: make a new cloud token for a new key",
   not_armed: "this cloud decoy is not armed: apply its module and paste the key back first",
   token_inactive: "this token is revoked: its cloud decoy can no longer be set up, armed or downloaded",
-} as const satisfies Partial<Record<CloudRefusal | OtherRefusal, string>>;
+} as const satisfies Partial<Record<CloudRefusal, string>>;
 
 /**
  * The 403 of a download asked for by a principal that may reveal
@@ -110,7 +103,7 @@ function invalidKeyMessage(provider: CloudProvider, issues: readonly { code: str
 const idParam = (request: FastifyRequest): string => (request.params as { id: string }).id;
 
 /** A refusal: `{ error, message }` with its status; the code is also in the audit row. */
-function refuse(reply: FastifyReply, request: FastifyRequest, status: number, error: CloudRefusal | OtherRefusal, message: string) {
+function refuse(reply: FastifyReply, request: FastifyRequest, status: number, error: CloudRefusal, message: string) {
   request.audit.detail = { ...request.audit.detail, error };
   return reply.code(status).send({ error, message });
 }

@@ -171,7 +171,10 @@ export type CloudDecoyStatus = z.infer<typeof cloudDecoyStatusSchema>;
  * `invalid_key`, `key_in_use` (re-arming a key a breadcrumb carries),
  * `not_armed` (credentials asked for before arming). A deployment (409):
  * `cloud_token_not_deployable`. A breadcrumb plant: `cloud_token_invalid`,
- * `cloud_not_armed`, `cloud_token_in_use`.
+ * `cloud_not_armed`, `cloud_token_in_use`. Module, arm and credentials
+ * (409): `token_inactive` (the token is revoked; the code decoy files use
+ * for a token that is not active), `gateway_origin_not_https` (the module
+ * needs the gateway's public https origin, F0_GATEWAY_ORIGIN).
  */
 export const cloudRefusalSchema = z.enum([
   "not_cloud_token",
@@ -182,6 +185,8 @@ export const cloudRefusalSchema = z.enum([
   "cloud_token_invalid",
   "cloud_not_armed",
   "cloud_token_in_use",
+  "token_inactive",
+  "gateway_origin_not_https",
 ]);
 export type CloudRefusal = z.infer<typeof cloudRefusalSchema>;
 
