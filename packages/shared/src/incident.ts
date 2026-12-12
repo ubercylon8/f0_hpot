@@ -2,6 +2,7 @@ import { z } from "zod";
 import { TOKEN_ID_MAX_LENGTH, tokenStatusSchema, tokenTypeSchema } from "./token.js";
 import { breadcrumbKindSchema } from "./breadcrumb.js";
 import { breadcrumbStateSchema } from "./breadcrumb-api.js";
+import { capturedEntrySchema } from "./security.js";
 
 export const triggerEventSchema = z.object({
   kind: z.enum(["http", "dns", "smtp"]),
@@ -35,6 +36,27 @@ export const triggerEventSchema = z.object({
     .optional(),
 });
 export type TriggerEvent = z.infer<typeof triggerEventSchema>;
+
+/**
+ * An event an agent reported, as the API stores and returns it: what the
+ * agent sent (agent/main.go: `kind` "agent", the token id as `tokenHint`,
+ * its own time, the client's address, empty when it has none, and the
+ * sensor's `detail`), with the captured credentials moved to the vault and
+ * listed in `captured` (name and length only, apps/api/src/vault.ts). A
+ * read shape only: ingest checks a report with `reportedEventSchema` and
+ * no more. Fields it does not name are kept.
+ */
+export const agentEventSchema = z
+  .object({
+    kind: z.literal("agent"),
+    tokenHint: z.string(),
+    timestamp: z.string(),
+    sourceIp: z.string().optional(),
+    detail: z.record(z.string(), z.unknown()).optional(),
+    captured: z.array(capturedEntrySchema).optional(),
+  })
+  .passthrough();
+export type AgentEvent = z.infer<typeof agentEventSchema>;
 
 /**
  * The longest source address an incident may carry. The longest IPv6 text
@@ -129,6 +151,10 @@ export const SEVERITY_RANK: Record<IncidentSeverity, number> = { low: 0, medium:
  * retired, orphaned or abandoned. Never the password, its hash or the
  * capture.
  *
+ * `match` and `confidence` follow from `proof`: `incidentBreadcrumbLink`
+ * derives them, and is how the API makes every link; the schema refuses a
+ * stored link where they disagree.
+ *
  * - `match`: what matched. `password`: the captured password is the
  *   breadcrumb's, and the incident is `critical`. `username`: only the user
  *   name the client sent, on the breadcrumb's own target; the severity is
@@ -169,13 +195,30 @@ export const incidentBreadcrumbSchema = z
   );
 export type IncidentBreadcrumb = z.infer<typeof incidentBreadcrumbSchema>;
 
+/**
+ * A link from what was found: `match` and `confidence` derived from
+ * `proof` (a password or an NTLM response: `password`, `confirmed`; the
+ * name alone: `username`, `likely`), and a password proof never ambiguous.
+ * Throws (ZodError) when the result is no link: a name alone off its target.
+ */
+export function incidentBreadcrumbLink(fields: Omit<IncidentBreadcrumb, "match" | "confidence">): IncidentBreadcrumb {
+  const byName = fields.proof === "username";
+  return incidentBreadcrumbSchema.parse({
+    ...fields,
+    match: byName ? "username" : "password",
+    confidence: byName ? "likely" : "confirmed",
+    ambiguous: byName && fields.ambiguous,
+  });
+}
+
 export const incidentSchema = z.object({
   id: z.string(),
   tokenId: z.string(),
   tokenType: tokenTypeSchema,
   severity: incidentSeveritySchema,
   acknowledged: z.boolean(),
-  event: triggerEventSchema,
+  /** The gateway's (or a console key's) event, or an agent's as stored. */
+  event: z.union([triggerEventSchema, agentEventSchema]),
   seenAt: z.string().datetime(),
   /** The agent that reported it; null for the gateway's and a console key's events. */
   agentId: z.string().nullable().optional(),
