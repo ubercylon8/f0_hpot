@@ -112,6 +112,7 @@ describe("the cloud breadcrumb kinds", () => {
       expect(BREADCRUMB_TARGET_KINDS[kind].length > 0, kind).toBe(!isCloudBreadcrumbKind(kind));
     }
     expect(BREADCRUMB_FILE_NAMES.aws_profile).toEqual([
+      "credentials",
       "credentials.bak",
       "credentials.old",
       "credentials.backup",
@@ -171,9 +172,17 @@ describe("the cloud breadcrumb kinds", () => {
         }
       }
     }
-    expect(suggestBreadcrumbPath("unix", "aws_profile")).toBe("/home/<user>/.aws/credentials.bak");
+    // The first AWS suggestion is the file the CLI and SDKs read (the host
+    // writer is create-only: where one exists, the plant is refused).
+    const canonical = { unix: "/home/<user>/.aws/credentials", darwin: "/Users/<user>/.aws/credentials", windows: "C:\\Users\\<user>\\.aws\\credentials" };
+    for (const platform of hostPlatformSchema.options) {
+      expect(suggestBreadcrumbPath(platform, "aws_profile")).toBe(canonical[platform]);
+      const filled = canonical[platform].replace("<user>", "alice");
+      expect(checkHostPath(platform, filled), filled).toEqual({ ok: true, path: filled });
+    }
+    expect(suggestBreadcrumbPath("unix", "aws_profile", 1)).toBe("/home/<user>/.aws/credentials.bak");
     expect(suggestBreadcrumbPath("darwin", "azure_profile")).toBe("/Users/<user>/.azure/sp.json");
-    expect(suggestBreadcrumbPath("windows", "aws_profile", 1)).toBe("C:\\Users\\<user>\\.aws\\credentials.old");
+    expect(suggestBreadcrumbPath("windows", "aws_profile", 2)).toBe("C:\\Users\\<user>\\.aws\\credentials.old");
     expect(suggestBreadcrumbPath("windows", "azure_profile")).toBe("C:\\Users\\<user>\\.azure\\sp.json");
   });
 

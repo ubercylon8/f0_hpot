@@ -75,8 +75,11 @@ export const BREADCRUMB_FILE_NAMES: Record<BreadcrumbKind, readonly string[]> = 
   rdp_file: ["jump", "servers", "remote", "admin", "prod", "lab", "office", "support", "dc", "terminal"],
   credentials_note: ["access", "logins", "passwords", "creds", "accounts", "servers", "todo", "it-notes", "handover", "pw"],
   script: ["check", "connect", "backup-check", "sync", "status", "nightly", "mount", "report", "health", "uptime-check"],
+  // The file the AWS CLI and SDKs read comes first: a tool or a stealer
+  // reads that fixed path. The host writer only creates, so on a host that
+  // has one the plant is refused and nothing is overwritten.
   aws_profile: [
-    "credentials.bak", "credentials.old", "credentials.backup", "credentials.prev", "credentials-old", "credentials.save",
+    "credentials", "credentials.bak", "credentials.old", "credentials.backup", "credentials.prev", "credentials-old", "credentials.save",
     "credentials.orig", "credentials.1",
   ],
   // Each says its form (render-cloud.ts writes JSON in a .json file, .env lines in a .env one).
