@@ -1149,4 +1149,71 @@ describe("the whole-branch review", () => {
     expect(rows[1]?.id).toBe("brc_copy499");
     expect(res.headers["x-total-count"]).toBe("501");
   });
+
+  const TOO_OLD =
+    "agent_too_old: this agent has not reported a host-write record: it is of a release that creates a planted " +
+    "file's directories anywhere and writes the file through a link at its path; it is delivered once the agent " +
+    "is upgraded and reports one";
+  const oldBeat = (s: Stack, extra: Record<string, unknown> = {}) => heartbeat(s.app, s.a, { host_writes: undefined, ...extra });
+  const crumbIds = (beat: { sensors: { id: string }[] }) => beat.sensors.map((x) => x.id).filter((id) => id.startsWith("brc_"));
+
+  it("an agent without a host-write record is delivered no breadcrumb: pending ones are refused, planted ones stay, and later beats change nothing", async () => {
+    const s = await setup();
+    const kept = await planted(s);
+    const waiting = await planted(s);
+    const failed = await planted(s);
+    await heartbeat(s.app, s.a, { sensors: [stateReport(kept.id, "running"), stateReport(failed.id, "failed", "no room")] });
+    expect((await one(s, kept.id)).state).toBe("planted");
+    expect((await one(s, failed.id)).state).toBe("refused");
+    expect((await one(s, waiting.id)).state).toBe("pending");
+
+    expect(crumbIds(await oldBeat(s))).toEqual([]);
+    expect(await one(s, kept.id)).toMatchObject({ state: "planted", stateError: null });
+    expect(await one(s, waiting.id)).toMatchObject({ state: "refused", stateError: TOO_OLD });
+    expect(await one(s, failed.id)).toMatchObject({ state: "refused", stateError: TOO_OLD });
+    expect(auditRows(s.db, "breadcrumb.state").find((r) => r.targetId === waiting.id)).toMatchObject({
+      actorKind: "system",
+      outcome: "error",
+      detail: { from: "pending", to: "refused", by: "api", reason: TOO_OLD },
+    });
+    // Two more beats: nothing is rewritten, and no audit row is added.
+    const rows = auditRows(s.db).length;
+    const at = async () => Promise.all([kept, waiting, failed].map(async (c) => (await one(s, c.id)).stateAt));
+    const before = await at();
+    for (let i = 0; i < 2; i++) expect(crumbIds(await oldBeat(s))).toEqual([]);
+    expect(await at()).toEqual(before);
+    expect(auditRows(s.db).length).toBe(rows);
+    // Upgraded: every one of them is delivered again.
+    expect(crumbIds(await heartbeat(s.app, s.a)).sort()).toEqual([kept.id, waiting.id, failed.id].sort());
+  });
+
+  it("abandons a retirement the agent never answers: the file may still be on the host, and a late result changes nothing", async () => {
+    const s = await setup();
+    const row = await planted(s, { username: "svc_stuck", path: "/home/alice/notes/stuck.txt" });
+    await heartbeat(s.app, s.a, { sensors: [stateReport(row.id, "running")] });
+    expect((await retire(s, row.id)).statusCode).toBe(200);
+    const [removal] = (await heartbeat(s.app, s.a)).removals;
+    expect(removal?.path).toBe(row.path);
+    await oldBeat(s);
+    expect((await one(s, row.id)).state).toBe("retiring");
+    const res = await s.app.inject({ method: "POST", url: `/api/v1/breadcrumbs/${row.id}/abandon`, headers: s.admin });
+    expect(res.statusCode, res.body).toBe(200);
+    const body = breadcrumbAbandonSchema.parse(res.json());
+    expect(body.breadcrumb.state).toBe("abandoned");
+    expect(body.note).toBe(
+      `the file at ${row.path} may still be on the host of agent ${s.a.agentId}: its agent never confirmed its removal ` +
+        "(unconfirmed); remove it there by hand if it should go. The breadcrumb's path and user name are free again",
+    );
+    expect(auditRows(s.db, "breadcrumb.abandon")[0]).toMatchObject({
+      outcome: "ok",
+      targetId: row.id,
+      detail: { from: "retiring", path: row.path, reason: "unconfirmed", note: body.note },
+    });
+    // The removal is no longer sent; its late result is ignored without error.
+    const late = await heartbeat(s.app, s.a, { removal_results: [{ id: removal!.id, outcome: "removed" }] });
+    expect(late.removals).toEqual([]);
+    expect(await one(s, row.id)).toMatchObject({ state: "abandoned" });
+    // Final: the path and the user name can be planted again.
+    expect((await plant(s, sshPlant(s, { username: "svc_stuck", path: "/home/alice/notes/stuck.txt" }))).statusCode).toBe(201);
+  });
 });

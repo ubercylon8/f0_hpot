@@ -76,9 +76,9 @@ describe("the breadcrumb row", () => {
     expect([...RETIRABLE_BREADCRUMB_STATES]).toEqual(["pending", "planted", "refused", "retire_refused"]);
   });
 
-  it("ends in retired, orphaned or abandoned; abandoned only from a refused retirement", () => {
+  it("ends in retired, orphaned or abandoned; abandoned only from a retirement refused or not confirmed", () => {
     expect([...FINAL_BREADCRUMB_STATES]).toEqual(["retired", "orphaned", "abandoned"]);
-    expect([...ABANDONABLE_BREADCRUMB_STATES]).toEqual(["retire_refused"]);
+    expect([...ABANDONABLE_BREADCRUMB_STATES]).toEqual(["retiring", "retire_refused"]);
     expect(breadcrumbStateSchema.options).toContain("abandoned");
   });
 });

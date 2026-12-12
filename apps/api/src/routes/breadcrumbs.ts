@@ -476,9 +476,12 @@ export function registerBreadcrumbRoutes(
   );
 
   // Give up a refused retirement (the agent left the file: changed, not its
-  // own, refused): the breadcrumb is abandoned, final, and its path and user
-  // name are free again. The file stays on the host; the answer and the
-  // audit row say so, and why.
+  // own, refused) or one never confirmed (retiring: an agent that does not
+  // answer, an older release or a host that is gone): the breadcrumb is
+  // abandoned, final, and its path and user name are free again. The file
+  // stays on the host, or may; the answer and the audit row say so, and why.
+  // A removal result that comes later names a row no longer retiring and is
+  // ignored (applyRemovalResults).
   app.post(
     "/api/v1/breadcrumbs/:id/abandon",
     { config: { permission: "agents:write", audit: "breadcrumb.abandon" } },
@@ -494,16 +497,21 @@ export function registerBreadcrumbRoutes(
           request,
           409,
           "not_abandonable",
-          `only a breadcrumb whose retirement was refused (${ABANDONABLE_STATES.join(", ")}) can be abandoned; this one is ${row.state}`,
+          `only a breadcrumb whose retirement was refused or is not confirmed (${ABANDONABLE_STATES.join(", ")}) can be ` +
+            `abandoned; this one is ${row.state}`,
         );
       }
       // The refusal's code (the removal outcome the agent reported), never
       // its text: that is the agent's, and stays on the breadcrumb's row.
-      const reason = refusalCode(row.stateError);
+      // From retiring there is none: `unconfirmed`.
+      const reason = row.state === "retiring" ? "unconfirmed" : refusalCode(row.stateError);
       const note =
-        `the file at ${row.path} was left on the host of agent ${row.agentId}: its retirement was refused (${reason}; ` +
-        "the agent's message is the breadcrumb's stateError); remove it there by hand if it should go. " +
-        "The breadcrumb's path and user name are free again";
+        row.state === "retiring"
+          ? `the file at ${row.path} may still be on the host of agent ${row.agentId}: its agent never confirmed its ` +
+            "removal (unconfirmed); remove it there by hand if it should go. The breadcrumb's path and user name are free again"
+          : `the file at ${row.path} was left on the host of agent ${row.agentId}: its retirement was refused (${reason}; ` +
+            "the agent's message is the breadcrumb's stateError); remove it there by hand if it should go. " +
+            "The breadcrumb's path and user name are free again";
       if (!abandonBreadcrumb(db, id, new Date(now()), { agentId: row.agentId })) {
         return refuse(reply, request, 409, "state_changed", "this breadcrumb changed state meanwhile; read it again");
       }

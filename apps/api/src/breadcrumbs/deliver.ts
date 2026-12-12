@@ -285,6 +285,12 @@ function refuseDelivery(db: DbOrTx, throttle: BreadcrumbAuditThrottle, row: Brea
  * re-enrolled on another system); a refused path, a row with no stored file
  * or one whose file does not open is not delivered and is marked refused
  * with the reason. At most `limit`.
+ *
+ * `withheld`: why none is delivered to this agent (one that has not
+ * reported a host-write record). Then nothing is delivered and no file is
+ * opened: a `pending` or `refused` row is marked refused with that reason (a
+ * row already refused with it is left as it is: no write, no audit row); a
+ * `planted` one stays planted, its file being on the host already.
  */
 export function breadcrumbSensors(
   db: DbOrTx,
@@ -293,7 +299,14 @@ export function breadcrumbSensors(
   agent: DeliveryAgent,
   at: Date,
   limit: number,
+  withheld: string | null = null,
 ): BreadcrumbSensor[] {
+  if (withheld !== null) {
+    for (const row of listBreadcrumbs(db, { agentId: agent.id, states: ["pending", "refused"] })) {
+      refuseDelivery(db, throttle, row, withheld, at);
+    }
+    return [];
+  }
   const out: BreadcrumbSensor[] = [];
   for (const { row, file } of breadcrumbFilesForAgent(db, sealer, agent.id, DELIVERED_STATES)) {
     if (out.length >= limit) break;

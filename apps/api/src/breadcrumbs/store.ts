@@ -493,14 +493,14 @@ export const MAX_STATE_ERROR = 500;
  * - retired (removed, or nothing there) and retire_refused (the agent left
  *   the file: changed, not its own, refused), from the removal's result.
  * - orphaned: the planting agent was removed; no agent can remove the file.
- * - abandoned: an operator gave up a refused retirement; the file was left
- *   on the host.
+ * - abandoned: an operator gave up a refused retirement (the file was left
+ *   on the host) or one never confirmed (it may still be there).
  */
 export const BREADCRUMB_TRANSITIONS: Readonly<Record<BreadcrumbState, readonly BreadcrumbState[]>> = {
   pending: ["planted", "refused", "retiring", "orphaned"],
   planted: ["refused", "retiring", "orphaned"],
   refused: ["planted", "refused", "retiring", "orphaned"],
-  retiring: ["retired", "retire_refused", "orphaned"],
+  retiring: ["retired", "retire_refused", "orphaned", "abandoned"],
   retire_refused: ["retiring", "orphaned", "abandoned"],
   retired: [],
   orphaned: [],

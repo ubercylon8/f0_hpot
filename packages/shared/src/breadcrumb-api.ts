@@ -49,8 +49,12 @@ export const RETIRABLE_BREADCRUMB_STATES = [
 /** The states a breadcrumb never leaves; its path and user name are free for another. */
 export const FINAL_BREADCRUMB_STATES = ["retired", "orphaned", "abandoned"] as const satisfies readonly BreadcrumbState[];
 
-/** The states an operator may abandon a breadcrumb from: its retirement was refused. */
-export const ABANDONABLE_BREADCRUMB_STATES = ["retire_refused"] as const satisfies readonly BreadcrumbState[];
+/**
+ * The states an operator may abandon a breadcrumb from: its retirement was
+ * refused, or is not confirmed (`retiring`: an agent that never answers, an
+ * older release or a host that is gone, would keep it there for ever).
+ */
+export const ABANDONABLE_BREADCRUMB_STATES = ["retiring", "retire_refused"] as const satisfies readonly BreadcrumbState[];
 
 /**
  * The status of a breadcrumb's own reference token now. Reads of the planted
@@ -137,7 +141,8 @@ export const breadcrumbListSchema = z.array(breadcrumbSchema);
  * POST /api/v1/breadcrumbs/:id/abandon (agents:write; no body), allowed from
  * ABANDONABLE_BREADCRUMB_STATES only: the breadcrumb becomes `abandoned`,
  * final, and `note` says that its file was left on the host and why (the
- * refused retirement's error).
+ * refused retirement's error), or, from `retiring`, that it may still be
+ * there (its removal was never confirmed).
  */
 export const breadcrumbAbandonSchema = z.object({ breadcrumb: breadcrumbSchema, note: z.string() });
 export type BreadcrumbAbandon = z.infer<typeof breadcrumbAbandonSchema>;

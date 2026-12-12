@@ -547,14 +547,16 @@ describe("reading and changing rows without the secret columns", () => {
     expect(getBreadcrumb(db, orphan.abandoned)?.state).toBe("abandoned");
     const abandon = oneOfEach("agt_x");
     for (const id of Object.values(abandon)) abandonBreadcrumb(db, id, at, { agentId: "agt_x" });
-    expect(changed(abandon, "abandoned")).toEqual(["retire_refused"]);
+    expect(changed(abandon, "abandoned")).toEqual(["retire_refused", "retiring"]);
     expect(abandonBreadcrumb(db, abandon.retire_refused, at, { agentId: "agt_x" })).toBe(false);
+    expect(abandonBreadcrumb(db, abandon.retiring, at, { agentId: "agt_x" })).toBe(false);
     const settle = oneOfEach("agt_s");
     for (const st of BREADCRUMB_STATES) settleRemoval(db, "agt_s", `rmv_agt_s_${st}`, { state: "retired", at });
     expect(changed(settle, "retired")).toEqual(["retiring"]);
     // Final rows keep no path and no user name.
     expect(pathsInUse(db, "agt_x").map((p) => p.id)).not.toContain(abandon.retired);
     expect(pathsInUse(db, "agt_x").map((p) => p.id)).not.toContain(abandon.retire_refused);
+    expect(pathsInUse(db, "agt_x").map((p) => p.id)).not.toContain(abandon.retiring);
   });
 
   it("frees a final breadcrumb's user name on its target; one that is not final keeps it", () => {

@@ -291,6 +291,11 @@ const OLD_AGENT_DEPLOY =
 const OLD_AGENT_PLANTED =
   "this agent has not reported a host-write record: it is of a release that creates a planted file's directories " +
   "anywhere and writes the file through a link at its path";
+/**
+ * The error a breadcrumb not yet planted is refused with at the heartbeat
+ * of such an agent: none is delivered to it (deliver.ts, breadcrumbSensors).
+ */
+const OLD_AGENT_BREADCRUMB = `agent_too_old: ${OLD_AGENT_PLANTED}; it is delivered once the agent is upgraded and reports one`;
 
 /** The planted_credential fields that decide what file is written, compared to tell a saved sensor sent back from a new one. */
 const plantedIdentity = (config: unknown): string => {
@@ -699,8 +704,18 @@ export function registerAgentRoutes(
     // The agent's breadcrumbs follow its own sensors, as planted files, within
     // the 64 an agent runs; a retiring one is not among them (the agent would
     // refuse to remove a file a sensor of the same answer plants): its
-    // removal goes out instead.
-    const crumbs = breadcrumbSensors(db, sealer, breadcrumbAudits, agent, new Date(at), Number.MAX_SAFE_INTEGER);
+    // removal goes out instead. An agent that reported no host-write record
+    // is sent none: those not planted yet are refused (agent_too_old), the
+    // planted ones stay planted.
+    const crumbs = breadcrumbSensors(
+      db,
+      sealer,
+      breadcrumbAudits,
+      agent,
+      new Date(at),
+      Number.MAX_SAFE_INTEGER,
+      body.data.host_writes === undefined ? OLD_AGENT_BREADCRUMB : null,
+    );
     const room = Math.max(0, MAX_AGENT_SENSORS - sensors.length);
     const overCap = crumbs.slice(room).map((c) => c.id);
     const overKey = overCap.join(",");
