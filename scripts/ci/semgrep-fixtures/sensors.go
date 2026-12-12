@@ -18,6 +18,21 @@ import (
 	"time"
 )
 
+// ruleid: sensors-no-outbound-connection
+import "net/smtp"
+
+// ruleid: sensors-no-outbound-connection
+import "log/syslog"
+
+// ruleid: sensors-no-outbound-connection
+import "net/rpc"
+
+// ruleid: sensors-no-outbound-connection
+import "net/textproto"
+
+// ok: sensors-no-outbound-connection
+import "net/netip"
+
 // ruleid: sensors-no-dot-import
 import . "strings"
 
@@ -89,6 +104,19 @@ func connect(ctx context.Context, d *net.Dialer, target string) {
 	// ruleid: sensors-no-outbound-connection
 	_ = http.DefaultTransport
 
+	// ruleid: sensors-no-outbound-connection
+	pc, _ := net.ListenPacket("udp", target)
+	// ruleid: sensors-no-outbound-connection
+	u, _ := net.ListenUDP("udp", &net.UDPAddr{})
+	// ruleid: sensors-no-outbound-connection
+	_, _ = pc.WriteTo(nil, &net.UDPAddr{})
+	// ruleid: sensors-no-outbound-connection
+	_, _ = u.WriteToUDP(nil, &net.UDPAddr{})
+	// ruleid: sensors-no-outbound-connection
+	_, _, _ = u.WriteMsgUDP(nil, nil, &net.UDPAddr{})
+
+	// ok: sensors-no-outbound-connection
+	_, _ = u.Write(nil)
 	// ok: sensors-no-outbound-connection
 	_, _ = net.Listen("tcp", target)
 	// ok: sensors-no-outbound-connection

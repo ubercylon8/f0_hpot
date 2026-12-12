@@ -25,6 +25,10 @@ var noexecImports = map[string]string{
 	"os/exec":           "runs processes",
 	"plugin":            "loads code",
 	"net/http/httputil": "holds a reverse proxy",
+	"net/smtp":          "sends mail",
+	"log/syslog":        "dials a syslog server",
+	"net/rpc":           "dials an RPC server",
+	"net/textproto":     "dials a text protocol server",
 }
 
 // noexecSyscallTypes are the only names of package syscall the code may
@@ -43,7 +47,14 @@ var noexecSelectors = map[string]bool{
 	"net.Dialer": true, "net.Resolver": true, "net.DefaultResolver": true,
 	"gossh.Dial": true, "ssh.Dial": true,
 	"os.StartProcess": true,
+	// A datagram socket sends to any address it is given: no sensor
+	// listens on UDP.
+	"net.ListenPacket": true, "net.ListenUDP": true,
 }
+
+// noexecMethods may not be called on anything: each sends a datagram to
+// an address of the caller's choosing.
+var noexecMethods = map[string]bool{"WriteTo": true, "WriteToUDP": true, "WriteMsgUDP": true}
 
 // noexecPrefixes are the families of functions that may not be called.
 var noexecPrefixes = []string{"net.Dial", "net.Lookup"}
@@ -177,6 +188,9 @@ func noexecFile(fset *token.FileSet, fname string, file *ast.File) []noexecFindi
 			if n.Sel.Name == "DialContext" {
 				add(n, "calls a DialContext")
 			}
+			if noexecMethods[n.Sel.Name] {
+				add(n, "calls a %s", n.Sel.Name)
+			}
 			if shell && noexecShellSelectors[q] {
 				add(n, "the shell uses %s", q)
 			}
@@ -202,8 +216,17 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"net/smtp" // want: sends mail
+	"log/syslog" // want: dials a syslog server
+	"net/rpc" // want: a client dials
+	"net/textproto" // want: dials
 	. "strings" // want: a dot-import hides what is called
 )
+
+var _ = smtp.SendMail
+var _ = syslog.Dial
+var _ = rpc.Dial
+var _ = textproto.Dial
 
 var _ = HasPrefix
 var dialer net.Dialer   // want
@@ -220,6 +243,13 @@ func canary(ctx context.Context) {
 	_, _ = net.DialIP("ip4:1", nil, nil) // want
 	_, _ = net.Dial("tcp", "198.51.100.7:1") // want
 	_ = new(net.Dialer) // want
+	pc, _ := net.ListenPacket("udp", "127.0.0.1:0") // want
+	_, _ = net.ListenUDP("udp", nil) // want
+	_, _ = pc.WriteTo(nil, nil) // want
+	var u *net.UDPConn
+	_, _ = u.WriteToUDP(nil, nil) // want
+	_, _, _ = u.WriteMsgUDP(nil, nil, nil) // want
+	_, _ = u.Write(nil)
 }
 `,
 		// A shell file answers from memory: no network, no system calls.

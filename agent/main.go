@@ -208,7 +208,7 @@ func runAgent(ctx context.Context, state config.State) {
 			if interval > 0 {
 				poll = time.Duration(interval) * time.Second
 			}
-			currentSpecs = syncSensors(currentSpecs, hold.set(currentSpecs, specs, client.DecoysAwaited()), state.AgentID, report)
+			currentSpecs = syncSensors(currentSpecs, hold.set(currentSpecs, specs, client.DecoysAwaited(), failedSensors(sensors.States())), state.AgentID, report)
 			// One-shot token deployments from the console: plant now,
 			// report outcomes on a later heartbeat.
 			if len(deployments) > 0 {
@@ -411,37 +411,59 @@ const maxDecoyHold = 5
 // maxDecoyHold heartbeats with what has arrived. Only a sensor whose files
 // are awaited is held: any other change (another sensor added, removed,
 // disabled or reconfigured) applies at once, and so does disabling or
-// removing the held sensor itself: a hold never delays a stop. A sensor
-// not running, or without an id to match it by, applies at once.
+// removing the held sensor itself: a hold never delays a stop. A delivered
+// sensor is matched with the running one by kind and port, as its key
+// files are named: a save in the console stores every sensor again under
+// new ids. A sensor not running, failed, or on another port applies at
+// once.
 type decoyHold struct{ beats map[string]int }
 
+// holdKey is what the hold matches a sensor by: its kind and port.
+func holdKey(s api.SensorSpec) string {
+	return fmt.Sprintf("%s:%v", s.Kind, s.Config["port"])
+}
+
 // set returns the sensor set to run: delivered, with each held sensor's
-// running configuration in place of its delivered one. awaited is, by
-// sensor id, how many of its files are still arriving.
-func (h *decoyHold) set(current, delivered []api.SensorSpec, awaited map[string]int) []api.SensorSpec {
+// running configuration (under its delivered id) in place of its delivered
+// one. awaited is, by delivered sensor id, how many of its files are still
+// arriving; failed holds the ids of running sensors that failed.
+func (h *decoyHold) set(current, delivered []api.SensorSpec, awaited map[string]int, failed map[string]bool) []api.SensorSpec {
 	running := make(map[string]api.SensorSpec, len(current))
 	for _, s := range current {
-		if s.ID != "" {
-			running[s.ID] = s
+		if s.Enabled && !failed[s.ID] {
+			running[holdKey(s)] = s
 		}
 	}
 	next := map[string]int{}
 	out := make([]api.SensorSpec, len(delivered))
 	for i, d := range delivered {
 		out[i] = d
-		cur, isRunning := running[d.ID]
+		key := holdKey(d)
+		cur, isRunning := running[key]
 		n := awaited[d.ID]
-		if d.ID == "" || !d.Enabled || n == 0 || !isRunning || h.beats[d.ID] >= maxDecoyHold ||
+		if d.ID == "" || !d.Enabled || n == 0 || !isRunning || h.beats[key] >= maxDecoyHold ||
 			specsEqual([]api.SensorSpec{cur}, []api.SensorSpec{d}) {
 			continue
 		}
-		if h.beats[d.ID] == 0 {
+		if h.beats[key] == 0 {
 			log.Printf("[decoys] sensor %s: %d file(s) still arriving; it keeps running as it is for up to %d heartbeats", d.ID, n, maxDecoyHold)
 		}
-		next[d.ID] = h.beats[d.ID] + 1
+		next[key] = h.beats[key] + 1
 		out[i] = cur
+		out[i].ID = d.ID
 	}
 	h.beats = next
+	return out
+}
+
+// failedSensors is the ids of the sensors that failed, from their states.
+func failedSensors(states []sensors.SensorState) map[string]bool {
+	out := map[string]bool{}
+	for _, s := range states {
+		if s.State == "failed" {
+			out[s.ID] = true
+		}
+	}
 	return out
 }
 

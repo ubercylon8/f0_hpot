@@ -118,6 +118,12 @@ canary sensors-no-outbound-connection agent/internal/sensors/__semgrep_canary.go
   'package sensors\n\nimport "net"\n\nfunc canary() { _, _ = net.LookupHost("example.test") }\n'
 canary sensors-no-outbound-connection agent/internal/sensors/__semgrep_canary.go agent/internal/sensors \
   'package sensors\n\nimport "net"\n\nvar canary = &net.Resolver{PreferGo: true}\n'
+canary sensors-no-outbound-connection agent/internal/sensors/__semgrep_canary.go agent/internal/sensors \
+  'package sensors\n\nimport "net/smtp"\n\nvar canary = smtp.SendMail\n'
+canary sensors-no-outbound-connection agent/internal/sensors/__semgrep_canary.go agent/internal/sensors \
+  'package sensors\n\nimport "net"\n\nfunc canary() { _, _ = net.ListenPacket("udp", "127.0.0.1:0") }\n'
+canary sensors-no-outbound-connection agent/internal/sensors/__semgrep_canary.go agent/internal/sensors \
+  'package sensors\n\nimport "net"\n\nfunc canary(c *net.UDPConn, a *net.UDPAddr) { _, _ = c.WriteToUDP(nil, a) }\n'
 canary sensors-no-dot-import agent/internal/sensors/__semgrep_canary.go agent/internal/sensors \
   'package sensors\n\nimport . "net"\n\nvar canary = ParseIP\n'
 canary shell-no-host-access agent/internal/sensors/shell_semgrep_canary.go agent/internal/sensors \

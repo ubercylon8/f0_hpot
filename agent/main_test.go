@@ -204,7 +204,7 @@ func beats(t *testing.T, c *api.Client, f *fakeDecoyAPI, current *[]api.SensorSp
 		if err != nil {
 			t.Fatalf("beat %d: %v", i+1, err)
 		}
-		applied := hold.set(*current, specs, c.DecoysAwaited())
+		applied := hold.set(*current, specs, c.DecoysAwaited(), nil)
 		if !specsEqual(*current, applied) {
 			restarts++
 		}
@@ -373,7 +373,7 @@ func TestDecoyHoldHoldsOnlyTheSensorAwaitingFiles(t *testing.T) {
 	awaiting := map[string]int{"sns_smb": 1}
 	var h decoyHold
 
-	if got := h.set(nil, []api.SensorSpec{smb("a"), ssh(22, true)}, awaiting); !reflect.DeepEqual(got, []api.SensorSpec{smb("a"), ssh(22, true)}) {
+	if got := h.set(nil, []api.SensorSpec{smb("a"), ssh(22, true)}, awaiting, nil); !reflect.DeepEqual(got, []api.SensorSpec{smb("a"), ssh(22, true)}) {
 		t.Fatalf("a first start was held: %+v", got)
 	}
 	current := []api.SensorSpec{smb("a"), ssh(22, true), rdp}
@@ -383,35 +383,83 @@ func TestDecoyHoldHoldsOnlyTheSensorAwaitingFiles(t *testing.T) {
 	delivered := []api.SensorSpec{smb("a", "c"), ssh(2222, true)}
 	want := []api.SensorSpec{smb("a"), ssh(2222, true)}
 	for beat := 1; beat <= maxDecoyHold; beat++ {
-		if got := h.set(current, delivered, awaiting); !reflect.DeepEqual(got, want) {
+		if got := h.set(current, delivered, awaiting, nil); !reflect.DeepEqual(got, want) {
 			t.Fatalf("beat %d: %+v; want %+v", beat, got, want)
 		}
 		current = want
 	}
 	// Five beats held: it takes what has arrived.
-	if got := h.set(current, delivered, awaiting); !reflect.DeepEqual(got, delivered) {
+	if got := h.set(current, delivered, awaiting, nil); !reflect.DeepEqual(got, delivered) {
 		t.Fatalf("held past %d beats: %+v", maxDecoyHold, got)
 	}
 	current = delivered
 
 	// Disabling the other sensor while the SMB one awaits again: applied.
 	delivered = []api.SensorSpec{smb("a", "c", "d"), ssh(2222, false)}
-	if got := h.set(current, delivered, awaiting); !reflect.DeepEqual(got, []api.SensorSpec{smb("a", "c"), ssh(2222, false)}) {
+	if got := h.set(current, delivered, awaiting, nil); !reflect.DeepEqual(got, []api.SensorSpec{smb("a", "c"), ssh(2222, false)}) {
 		t.Fatalf("got %+v", got)
 	}
 	// Disabling or removing the sensor that awaits files: at once.
 	current = []api.SensorSpec{smb("a", "c"), ssh(2222, false)}
 	off := smb("a", "c", "d")
 	off.Enabled = false
-	if got := h.set(current, []api.SensorSpec{off, ssh(2222, false)}, awaiting); !reflect.DeepEqual(got, []api.SensorSpec{off, ssh(2222, false)}) {
+	if got := h.set(current, []api.SensorSpec{off, ssh(2222, false)}, awaiting, nil); !reflect.DeepEqual(got, []api.SensorSpec{off, ssh(2222, false)}) {
 		t.Fatalf("a disabled sensor was held: %+v", got)
 	}
-	if got := h.set(current, []api.SensorSpec{ssh(2222, false)}, awaiting); !reflect.DeepEqual(got, []api.SensorSpec{ssh(2222, false)}) {
+	if got := h.set(current, []api.SensorSpec{ssh(2222, false)}, awaiting, nil); !reflect.DeepEqual(got, []api.SensorSpec{ssh(2222, false)}) {
 		t.Fatalf("a removed sensor was held: %+v", got)
 	}
 	// Nothing awaited: all of it at once.
-	if got := h.set(current, delivered, nil); !reflect.DeepEqual(got, delivered) {
+	if got := h.set(current, delivered, nil, nil); !reflect.DeepEqual(got, delivered) {
 		t.Fatalf("got %+v", got)
+	}
+}
+
+// A save in the console stores every sensor again under new ids, so the
+// hold matches a delivered sensor with the running one by kind and port
+// (as its key files are named), whatever their ids: the running sensor
+// keeps its configuration, under the delivered id, until its files are
+// complete. One whose port changed, or that failed, is not held.
+func TestDecoyHoldMatchesByKindAndPort(t *testing.T) {
+	spec := func(id, kind string, port float64, files ...string) api.SensorSpec {
+		var list []interface{}
+		for _, f := range files {
+			list = append(list, map[string]interface{}{"name": f, "text": "x"})
+		}
+		return api.SensorSpec{ID: id, Kind: kind, Enabled: true, Config: map[string]interface{}{"port": port, "files": list}}
+	}
+	var h decoyHold
+	current := []api.SensorSpec{spec("sns_1", "smb", 445, "a"), spec("sns_2", "ssh", 2222, "a")}
+	for beat, ids := range [][2]string{{"sns_3", "sns_4"}, {"sns_5", "sns_6"}, {"sns_7", "sns_8"}} {
+		delivered := []api.SensorSpec{spec(ids[0], "smb", 445, "a", "b"), spec(ids[1], "ssh", 2222, "a")}
+		awaiting := map[string]int{ids[0]: 1}
+		held := spec(ids[0], "smb", 445, "a")
+		want := []api.SensorSpec{held, delivered[1]}
+		got := h.set(current, delivered, awaiting, nil)
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("beat %d: %+v; want %+v", beat+1, got, want)
+		}
+		if !specsEqual(current, got) {
+			t.Fatalf("beat %d: the held set restarts the sensors", beat+1)
+		}
+		current = got
+	}
+	// Its files complete: the delivered configuration.
+	done := []api.SensorSpec{spec("sns_9", "smb", 445, "a", "b"), spec("sns_10", "ssh", 2222, "a")}
+	if got := h.set(current, done, nil, nil); !reflect.DeepEqual(got, done) {
+		t.Fatalf("complete: %+v", got)
+	}
+
+	// A new port is a new sensor: not held.
+	current = []api.SensorSpec{spec("sns_1", "smb", 445, "a")}
+	moved := []api.SensorSpec{spec("sns_2", "smb", 1445, "a", "b")}
+	if got := h.set(current, moved, map[string]int{"sns_2": 1}, nil); !reflect.DeepEqual(got, moved) {
+		t.Fatalf("a moved sensor was held: %+v", got)
+	}
+	// A failed sensor is not held: what has arrived beats nothing running.
+	next := []api.SensorSpec{spec("sns_3", "smb", 445, "a", "b")}
+	if got := h.set(current, next, map[string]int{"sns_3": 1}, map[string]bool{"sns_1": true}); !reflect.DeepEqual(got, next) {
+		t.Fatalf("a failed sensor was held: %+v", got)
 	}
 }
 

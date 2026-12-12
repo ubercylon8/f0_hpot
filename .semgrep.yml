@@ -103,6 +103,19 @@ rules:
       - pattern: http.DefaultClient.$M(...)
       - pattern: net.DefaultResolver
       - pattern: http.DefaultTransport
+      # Packages that send for their caller: mail, a syslog server, an RPC
+      # or text protocol client.
+      - pattern: import "net/smtp"
+      - pattern: import "log/syslog"
+      - pattern: import "net/rpc"
+      - pattern: import "net/textproto"
+      # A datagram socket, and a datagram sent to an address of the
+      # caller's choosing: no sensor listens on UDP.
+      - pattern: net.ListenPacket(...)
+      - pattern: net.ListenUDP(...)
+      - pattern: $C.WriteTo(...)
+      - pattern: $C.WriteToUDP(...)
+      - pattern: $C.WriteMsgUDP(...)
       # Every net.Dial* and net.Lookup*, called or taken as a value, and
       # http's own client calls.
       - patterns:
