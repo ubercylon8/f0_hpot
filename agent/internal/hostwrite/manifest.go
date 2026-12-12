@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
 	"strings"
 	"time"
 	"unicode"
@@ -76,6 +77,9 @@ func parseManifest(data []byte, platform string) ([]Entry, error) {
 	if len(data) > MaxManifestBytes {
 		return nil, fmt.Errorf("%d bytes, over the %d-byte limit", len(data), MaxManifestBytes)
 	}
+	if err := strictFields(data); err != nil {
+		return nil, err
+	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	var m manifest
@@ -126,6 +130,97 @@ func parseManifest(data []byte, platform string) ([]Entry, error) {
 		seen[e.Path] = n
 	}
 	return m.Entries, nil
+}
+
+// The fields a manifest and an entry may have, exactly as they are spelt:
+// from the json tags, so a field added to Entry is allowed with it.
+var (
+	manifestFields = jsonFields(manifest{})
+	entryFields    = jsonFields(Entry{})
+)
+
+func jsonFields(v any) map[string]bool {
+	t := reflect.TypeOf(v)
+	fields := make(map[string]bool, t.NumField())
+	for i := range t.NumField() {
+		name, _, _ := strings.Cut(t.Field(i).Tag.Get("json"), ",")
+		fields[name] = true
+	}
+	return fields
+}
+
+// strictFields reads data token by token before it is decoded, and refuses
+// what encoding/json lets through: a field named twice in one object (it
+// keeps the last), a field in another case than its own (it matches case
+// loosely), a field that is not the manifest's at any level, and anything
+// after the value. A manifest that could be read two ways is not read.
+func strictFields(data []byte) error {
+	type frame struct {
+		object  bool
+		allowed map[string]bool // an object's fields; nil: none
+		seen    map[string]bool
+		wantKey bool
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	var stack []*frame
+	done := false // the top-level value is complete
+	for {
+		tok, err := dec.Token()
+		if errors.Is(err, io.EOF) && done {
+			return nil
+		}
+		if err != nil {
+			return describeJSONError(err)
+		}
+		if done {
+			return errors.New("not JSON: something follows the value")
+		}
+		var top *frame
+		if len(stack) > 0 {
+			top = stack[len(stack)-1]
+		}
+		if top != nil && top.object && top.wantKey {
+			if d, ok := tok.(json.Delim); ok && d == '}' {
+				stack = stack[:len(stack)-1]
+			} else {
+				key, _ := tok.(string)
+				if !top.allowed[key] {
+					return fmt.Errorf("a field that is not part of the manifest, or not in its own case (byte %d)", dec.InputOffset())
+				}
+				if top.seen[key] {
+					return fmt.Errorf("a field named twice in one object (byte %d)", dec.InputOffset())
+				}
+				top.seen[key] = true
+				top.wantKey = false
+				continue
+			}
+		} else {
+			switch tok {
+			case json.Delim('{'):
+				var allowed map[string]bool
+				switch {
+				case len(stack) == 0:
+					allowed = manifestFields
+				case len(stack) == 2 && !top.object && stack[0].object:
+					allowed = entryFields // an object in the top object's array
+				}
+				stack = append(stack, &frame{object: true, allowed: allowed, seen: map[string]bool{}, wantKey: true})
+				continue
+			case json.Delim('['):
+				stack = append(stack, &frame{})
+				continue
+			case json.Delim(']'):
+				stack = stack[:len(stack)-1]
+			}
+		}
+		// A value is complete: a scalar, or an object or array just closed.
+		if len(stack) == 0 {
+			done = true
+		} else if parent := stack[len(stack)-1]; parent.object {
+			parent.wantKey = true
+		}
+	}
 }
 
 // describeJSONError says what kind of JSON error err is and where, without

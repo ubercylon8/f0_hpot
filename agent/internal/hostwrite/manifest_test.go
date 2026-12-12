@@ -60,6 +60,26 @@ func TestACorruptManifestIsUnreadable(t *testing.T) {
 		"duplicate path":  `{"version":1,"entries":[` + entryJSON(abs, hash, KindCreated) + "," + entryJSON(abs, hash, KindPresent) + `]}`,
 		"257 entries":     `{"version":1,"entries":[` + strings.Join(many, ",") + `]}`,
 		"over the size":   `{"version":1,"entries":[]}` + strings.Repeat(" ", MaxManifestBytes),
+		// A field named twice, or in another case, is refused at every
+		// level: encoding/json would keep the last one, or match the case
+		// loosely, and a manifest read two ways is not read at all.
+		"entries twice":        `{"version":1,"entries":[` + entryJSON(abs, hash, KindCreated) + `],"entries":[]}`,
+		"version twice":        `{"version":1,"version":1,"entries":[]}`,
+		"kind twice":           `{"version":1,"entries":[` + strings.Replace(entryJSON(abs, hash, KindCreated), `{`, `{"kind":"present",`, 1) + `]}`,
+		"path twice":           `{"version":1,"entries":[` + strings.Replace(entryJSON(abs, hash, KindCreated), `{`, `{"path":"/home/alice/`+marker+`2",`, 1) + `]}`,
+		"an escaped twin":      `{"version":1,"vers\u0069on":1,"entries":[]}`,
+		"VERSION":              `{"VERSION":1,"entries":[]}`,
+		"Entries":              `{"version":1,"Entries":[]}`,
+		"an entry's Kind":      `{"version":1,"entries":[` + strings.Replace(entryJSON(abs, hash, KindCreated), `"kind"`, `"Kind"`, 1) + `]}`,
+		"an entry's SHA256":    `{"version":1,"entries":[` + strings.Replace(entryJSON(abs, hash, KindCreated), `"sha256"`, `"SHA256"`, 1) + `]}`,
+		"unknown entry field":  `{"version":1,"entries":[` + strings.Replace(entryJSON(abs, hash, KindCreated), `{`, `{"`+marker+`":1,`, 1) + `]}`,
+		"an object in a field": `{"version":1,"entries":[` + strings.Replace(entryJSON(abs, hash, KindCreated), `{`, `{"origin":{"`+marker+`":1},`, 1) + `]}`,
+		"trailing garbage":     valid + marker,
+		"trailing array":       valid + `[]`,
+		"trailing brace":       valid + `}`,
+		"two manifests":        valid + valid,
+		"an array at the top":  `[` + valid + `]`,
+		"a string at the top":  `"` + marker + `"`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := parseManifest([]byte(data), platform)
@@ -140,4 +160,54 @@ func TestAManifestThatIsALinkIsUnreadable(t *testing.T) {
 			}
 		})
 	}
+}
+
+// FuzzParseManifest: whatever the file holds, the parser returns, and a
+// manifest it accepts is one it writes back the same way.
+func FuzzParseManifest(f *testing.F) {
+	platform := PlatformOf(runtime.GOOS)
+	abs := "/home/alice/notes.txt"
+	if platform == "windows" {
+		abs = `C:\Users\alice\notes.txt`
+	}
+	hash := decoyhash.Of([]byte("x"))
+	e := entryJSON(abs, hash, KindCreated)
+	valid := `{"version":1,"entries":[` + e + `]}`
+	for _, seed := range []string{
+		valid,
+		`{"version":1,"entries":[]}`,
+		valid[:len(valid)/2],
+		`{"version":1,"entries":[` + strings.Repeat(e+",", 300) + e + `]}`,
+		`{"version":1,"entries":[` + e + `],"entries":[]}`,
+		`{"version":1,"entries":[` + strings.Replace(e, `{`, `{"kind":"present",`, 1) + `]}`,
+		`{"VERSION":1,"entries":[]}`,
+		`{"version":"1","entries":{}}`,
+		`{"version":1,"entries":[{"path":1,"sha256":[],"created":true,"origin":null,"kind":{}}]}`,
+		valid + `{}`,
+	} {
+		f.Add([]byte(seed))
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		entries, err := parseManifest(data, platform)
+		if err != nil {
+			return
+		}
+		again, err := encodeManifest(entries)
+		if err != nil {
+			t.Fatalf("an accepted manifest does not encode: %v", err)
+		}
+		back, err := parseManifest(again, platform)
+		if err != nil || len(back) != len(entries) {
+			t.Fatalf("an accepted manifest does not read back: %v", err)
+		}
+		for i := range back {
+			if !back[i].Created.Equal(entries[i].Created) {
+				t.Fatalf("entry %d: the time changed", i+1)
+			}
+			back[i].Created, entries[i].Created = time.Time{}, time.Time{}
+			if back[i] != entries[i] {
+				t.Fatalf("entry %d changed: %+v, %+v", i+1, back[i], entries[i])
+			}
+		}
+	})
 }
