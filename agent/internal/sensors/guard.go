@@ -55,6 +55,15 @@ func (r *runRecord) fail(msg string) {
 	r.state.Error = truncateUTF8(msg, maxStateError)
 }
 
+// resume marks the sensor running again after a failure it got over
+// while it kept going (a planted file that was in use, say).
+func (r *runRecord) resume() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.state.State = stateRunning
+	r.state.Error = ""
+}
+
 func (r *runRecord) setID(id string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

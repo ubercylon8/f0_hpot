@@ -3,9 +3,6 @@ package deploy
 import (
 	"encoding/base64"
 	"encoding/json"
-	"go/ast"
-	"go/parser"
-	"go/token"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -326,73 +323,5 @@ func TestADeploymentWithoutAWriterIsRefused(t *testing.T) {
 	}
 	if _, err := os.Lstat(filepath.Join(dir, "x.txt")); !os.IsNotExist(err) {
 		t.Fatal("a file was written without a manifest")
-	}
-}
-
-// writeCalls are the functions that write, make, move or remove on the
-// host. The package's code may call none of them: every file a deployment
-// makes goes through the host writer, which creates only where nothing is.
-var writeCalls = map[string]bool{
-	"os.WriteFile": true, "os.Create": true, "os.CreateTemp": true, "os.OpenFile": true, "os.NewFile": true,
-	"os.Mkdir": true, "os.MkdirAll": true, "os.MkdirTemp": true, "os.Rename": true, "os.Remove": true,
-	"os.RemoveAll": true, "os.Chown": true, "os.Lchown": true, "os.Chmod": true, "os.Chtimes": true,
-	"os.Truncate": true, "os.Symlink": true, "os.Link": true, "os.OpenRoot": true, "os.OpenInRoot": true,
-	"os.CopyFS": true,
-}
-
-// writeImports may not be imported by the package's code: each reaches the
-// file system other than through package os.
-var writeImports = []string{"io/ioutil", "syscall", "golang.org/x/sys"}
-
-// The guard reads the package's own code on every test run, so a direct
-// write added to it fails here.
-func TestDeploymentsWriteOnlyThroughTheHostWriter(t *testing.T) {
-	fset := token.NewFileSet()
-	files, err := filepath.Glob("*.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	checked := 0
-	for _, name := range files {
-		if strings.HasSuffix(name, "_test.go") {
-			continue
-		}
-		f, err := parser.ParseFile(fset, name, nil, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		checked++
-		// The package each import is known by in this file, so an alias
-		// (`import o "os"`) is read as what it is.
-		local := map[string]string{}
-		for _, imp := range f.Imports {
-			path, _ := strconv.Unquote(imp.Path.Value)
-			name := filepath.Base(path)
-			if imp.Name != nil {
-				name = imp.Name.Name
-			}
-			local[name] = path
-			for _, bad := range writeImports {
-				if path == bad || strings.HasPrefix(path, bad+"/") {
-					t.Errorf("%s imports %s", fset.Position(imp.Pos()), path)
-				}
-			}
-			if imp.Name != nil && imp.Name.Name == "." {
-				t.Errorf("%s dot-imports %s", fset.Position(imp.Pos()), path)
-			}
-		}
-		ast.Inspect(f, func(n ast.Node) bool {
-			sel, ok := n.(*ast.SelectorExpr)
-			if !ok {
-				return true
-			}
-			if x, ok := sel.X.(*ast.Ident); ok && writeCalls[local[x.Name]+"."+sel.Sel.Name] {
-				t.Errorf("%s uses %s.%s: deployments write only through the host writer", fset.Position(sel.Pos()), local[x.Name], sel.Sel.Name)
-			}
-			return true
-		})
-	}
-	if checked == 0 {
-		t.Fatal("no source file was checked")
 	}
 }

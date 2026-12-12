@@ -497,3 +497,22 @@ func TestHeartbeatReadsAtMost64Removals(t *testing.T) {
 		t.Fatalf("an answer without removals gave %+v", ans)
 	}
 }
+
+// At most 100 deployments are read from an answer: the console takes at
+// most 100 results in a heartbeat, and refuses the whole heartbeat over
+// that. The rest stay pending on the console and come with a later answer.
+func TestHeartbeatReadsAtMost100Deployments(t *testing.T) {
+	var deployments []Deployment
+	for i := 0; i < 150; i++ {
+		deployments = append(deployments, Deployment{ID: fmt.Sprintf("dep_%d", i), Kind: "shortcut", TargetDir: "/home/u", Filename: fmt.Sprintf("f%d.url", i)})
+	}
+	reply, _ := json.Marshal(map[string]interface{}{"poll_interval_seconds": 60, "deployments": deployments})
+	srv, _ := heartbeatRecorder(t, string(reply))
+	ans, err := New(srv.URL, "a", "k").Heartbeat(HeartbeatReport{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ans.Deployments) != MaxDeploymentResults || ans.Deployments[99].ID != "dep_99" {
+		t.Fatalf("read %d deployments; want the first %d", len(ans.Deployments), MaxDeploymentResults)
+	}
+}

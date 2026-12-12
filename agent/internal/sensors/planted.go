@@ -2,8 +2,10 @@ package sensors
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"io/fs"
 	"log"
-	"os"
 	"strings"
 	"time"
 
@@ -42,16 +44,50 @@ func (PlantedCredentialSensor) Start(ctx context.Context, cfg map[string]interfa
 	if id, ok := cfg["breadcrumb_id"].(string); ok && id != "" {
 		origin = "breadcrumb:" + id
 	}
-	outcome, err := hostWriter().Create(path, []byte(content), origin)
+	w := hostWriter()
+	outcome, err := plant(ctx, w, path, []byte(content), origin, interval)
 	if err != nil {
 		return err // the sensor fails with it (logged by its runner), and the heartbeat says so
 	}
+	if outcome == "" {
+		return nil // stopped while waiting for the file to be free
+	}
+
+	trigger := func(detail map[string]interface{}) {
+		report(Trigger{Sensor: "planted_credential", TokenID: tokenID, Severity: "high", Detail: detail, SeenAt: time.Now().UTC()})
+	}
+	// lost says whether err means the planted file is no longer there as
+	// planted, and if so reports it, once: the sensor then ends with what
+	// lost returns. A file that is gone is bait_file_deleted. A file the
+	// writer no longer recognises as the one it recorded (a link or a FIFO
+	// swapped in: not_regular; other bytes: changed_since_written; no longer
+	// recorded: exists_not_ours) is bait_file_touched, modified, with the
+	// refusal named, and the sensor ends with the refusal as its error:
+	// nothing else is reached by that name. Anything else (in_use, an I/O
+	// error) is not: the caller goes on.
+	lost := func(err error) (bool, error) {
+		if errors.Is(err, fs.ErrNotExist) {
+			trigger(map[string]interface{}{"event": "bait_file_deleted", "label": label, "path": path})
+			return true, nil // bait gone; sensor stops (operator should re-plant)
+		}
+		var r *hostwrite.Refusal
+		if errors.As(err, &r) && (r.Reason == "not_regular" || r.Reason == "changed_since_written" || r.Reason == "exists_not_ours") {
+			log.Printf("[planted_credential] %s is no longer the file planted (%s)", path, r.Reason)
+			trigger(map[string]interface{}{"event": "bait_file_touched", "access": "bait_file_modified", "label": label, "path": path, "refusal": r.Reason})
+			return true, err
+		}
+		return false, nil
+	}
+
 	if outcome == hostwrite.Created {
 		// Backdate mtime so relatime mounts (the Linux default) will
 		// update atime on the very next read: relatime refreshes atime
 		// only when it is older than mtime.
 		old := time.Now().Add(-48 * time.Hour)
-		if err := os.Chtimes(path, old, old); err != nil {
+		if err := w.SetTimes(path, old, old); err != nil {
+			if stop, ret := lost(err); stop {
+				return ret
+			}
 			log.Printf("[planted_credential] WARNING: cannot backdate %s (%v)", path, err)
 		}
 		log.Printf("[planted_credential] planted bait at %s", path)
@@ -62,24 +98,35 @@ func (PlantedCredentialSensor) Start(ctx context.Context, cfg map[string]interfa
 	// atime it happens to have, and relatime only refreshes atime when it
 	// is older than mtime. Without this the sensor silently never fires.
 	// Arming moves the access time only; no byte is written.
-	armAtime(path)
+	if err := armAtime(w, path); err != nil {
+		if stop, ret := lost(err); stop {
+			return ret
+		}
+	}
 
 	// Ask the filesystem whether it will actually report reads, rather than
 	// assuming. This catches noatime mounts on Linux and the NTFS
 	// last-access updates that Windows disables by default — cases where
 	// the sensor still detects writes and deletions but is blind to the
 	// read it exists to catch. Probing beats guessing from GOOS.
-	if !readsAreDetectable(path) {
+	if !readsAreDetectable(w, path) {
 		log.Printf("[planted_credential] WARNING: reads of %s cannot be detected on this "+
 			"filesystem (atime is not updated on read) — writes and deletion still alert. "+
 			"On Windows: fsutil behavior set disablelastaccess 0. On Linux: check for a "+
 			"noatime mount.", path)
 	}
 	// The probe read the file itself, so re-arm before taking the baseline.
-	armAtime(path)
+	if err := armAtime(w, path); err != nil {
+		if stop, ret := lost(err); stop {
+			return ret
+		}
+	}
 
-	baseline, err := statSignature(path)
+	baseline, err := statSignature(w, path)
 	if err != nil {
+		if stop, ret := lost(err); stop {
+			return ret
+		}
 		return err
 	}
 
@@ -91,19 +138,12 @@ func (PlantedCredentialSensor) Start(ctx context.Context, cfg map[string]interfa
 			return nil
 		case <-ticker.C:
 		}
-		cur, err := statSignature(path)
+		cur, err := statSignature(w, path)
 		if err != nil {
-			if os.IsNotExist(err) {
-				report(Trigger{
-					Sensor:   "planted_credential",
-					TokenID:  tokenID,
-					Severity: "high",
-					Detail:   map[string]interface{}{"event": "bait_file_deleted", "label": label, "path": path},
-					SeenAt:   time.Now().UTC(),
-				})
-				return nil // bait gone; sensor stops (operator should re-plant)
+			if stop, ret := lost(err); stop {
+				return ret
 			}
-			continue
+			continue // in use, or a transient error: the next tick looks again
 		}
 		if cur != baseline {
 			// mtime unchanged but the signature moved => the file was read,
@@ -126,20 +166,60 @@ func (PlantedCredentialSensor) Start(ctx context.Context, cfg map[string]interfa
 			// again until it is older than mtime, so without this the
 			// sensor detects the first read and then goes blind for up to
 			// 24 hours.
+			var armErr error
 			if access == "bait_file_read" {
-				armAtime(path)
+				armErr = armAtime(w, path)
 			}
-			if s, err := statSignature(path); err == nil {
+			if s, err := statSignature(w, path); err == nil {
 				cur = s
 			}
 			baseline = cur
-			report(Trigger{
-				Sensor:   "planted_credential",
-				TokenID:  tokenID,
-				Severity: "high",
-				Detail:   detail,
-				SeenAt:   time.Now().UTC(),
-			})
+			trigger(detail)
+			// Re-arming checks the bytes: a file read and changed in place
+			// with its mtime put back ends the watch as modified.
+			if armErr != nil {
+				if stop, ret := lost(armErr); stop {
+					return ret
+				}
+			}
+		}
+	}
+}
+
+// plant creates the bait file through w. A file the agent planted that
+// cannot be read or replaced now (in_use: another program holds it, or its
+// access is denied) is tried again every interval (at least a second)
+// until it can be, or the sensor is stopped (then the outcome is ""):
+// meanwhile the sensor's state is failed with the writer's text, set and
+// logged when the text changes, not on every try; once planted it is
+// running again. Any other refusal is returned.
+func plant(ctx context.Context, w *hostwrite.Writer, path string, data []byte, origin string, every time.Duration) (hostwrite.Outcome, error) {
+	every = max(every, time.Second)
+	rec := recordFrom(ctx)
+	waiting := ""
+	for {
+		outcome, err := w.Create(path, data, origin)
+		var r *hostwrite.Refusal
+		if err == nil || !errors.As(err, &r) || r.Reason != "in_use" {
+			if err == nil && waiting != "" {
+				log.Printf("[planted_credential] %s can be used again; the sensor runs", path)
+				if rec != nil {
+					rec.resume()
+				}
+			}
+			return outcome, err
+		}
+		if msg := fmt.Sprintf("%v (the sensor tries again every %s)", err, every); msg != waiting {
+			waiting = msg
+			log.Printf("[planted_credential] %s", msg)
+			if rec != nil {
+				rec.fail(msg)
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return "", nil
+		case <-time.After(every):
 		}
 	}
 }
@@ -148,9 +228,11 @@ func (PlantedCredentialSensor) Start(ctx context.Context, cfg map[string]interfa
 // of a planted credential is to catch someone *reading* it, and a read moves
 // only atime. (The sensor backdates atime when planting so the first read
 // registers even under relatime.) Where atime is unavailable — Windows, or a
-// noatime mount — atimeOf returns "" and this degrades to mtime-only.
-func statSignature(path string) (string, error) {
-	st, err := os.Stat(path)
+// noatime mount — atimeOf returns "" and this degrades to mtime-only. The
+// file is described through the writer, which reads none of its bytes and
+// follows no link.
+func statSignature(w *hostwrite.Writer, path string) (string, error) {
+	st, err := w.Stat(path)
 	if err != nil {
 		return "", err
 	}
@@ -187,39 +269,40 @@ func mtimePart(sig string) string {
 // armAtime pushes atime behind mtime so the next read is guaranteed to
 // move it, which is what relatime keys off. mtime is preserved exactly:
 // changing it would look like tampering and would flip the sensor's
-// read-vs-modified classification.
-func armAtime(path string) {
-	st, err := os.Stat(path)
+// read-vs-modified classification. The times are set through the writer,
+// on a handle checked to be the recorded file with its recorded bytes.
+func armAtime(w *hostwrite.Writer, path string) error {
+	st, err := w.Stat(path)
 	if err != nil {
-		return
+		return err
 	}
 	mtime := st.ModTime()
-	if err := os.Chtimes(path, mtime.Add(-1*time.Hour), mtime); err != nil {
+	if err := w.SetTimes(path, mtime.Add(-1*time.Hour), mtime); err != nil {
 		// Worth shouting about: an unarmed trap looks identical to a quiet
 		// one. A read-only mount (or over-tight service hardening) silently
 		// turns this sensor into decoration.
 		log.Printf("[planted_credential] WARNING: cannot arm %s (%v) — reads of this bait will NOT be detected", path, err)
+		return err
 	}
+	return nil
 }
 
 // readsAreDetectable reports whether reading the file moves its access
-// time on this filesystem. It arms the file, reads it, and looks: an
-// empirical answer, valid on any platform and any mount option.
-func readsAreDetectable(path string) bool {
-	armAtime(path)
-	before, err := statSignature(path)
+// time on this filesystem. It arms the file, reads one byte of it through
+// the writer, and looks: an empirical answer, valid on any platform and any
+// mount option.
+func readsAreDetectable(w *hostwrite.Writer, path string) bool {
+	if armAtime(w, path) != nil {
+		return false
+	}
+	before, err := statSignature(w, path)
 	if err != nil {
 		return false
 	}
-	f, err := os.Open(path)
-	if err != nil {
+	if w.ReadProbe(path) != nil {
 		return false
 	}
-	buf := make([]byte, 1)
-	_, _ = f.Read(buf)
-	_ = f.Close()
-
-	after, err := statSignature(path)
+	after, err := statSignature(w, path)
 	if err != nil {
 		return false
 	}

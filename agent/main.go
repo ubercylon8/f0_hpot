@@ -12,7 +12,10 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
+	"slices"
+	"strings"
 	"syscall"
 	"time"
 
@@ -204,11 +207,12 @@ func runAgent(ctx context.Context, state config.State) {
 			log.Println("shutting down")
 			return
 		}
-		_, err := work.beat(client, toAPIStates(sensors.States()), func(ans api.HeartbeatAnswer) {
+		_, err := work.beat(client, toAPIStates(sensors.States()), func(ans api.HeartbeatAnswer) []api.SensorSpec {
 			if ans.Interval > 0 {
 				poll = time.Duration(ans.Interval) * time.Second
 			}
 			currentSpecs = syncSensors(currentSpecs, hold.set(currentSpecs, ans.Sensors, client.DecoysAwaited(), failedSensors(sensors.States())), state.AgentID, report)
+			return currentSpecs
 		})
 		switch {
 		case err == nil:
@@ -351,10 +355,12 @@ type heartbeater interface {
 }
 
 // hostWork is what the agent owes the console for the host writes it asked
-// for: the results of the last accepted answer's deployments and removals,
-// sent with every heartbeat until one is accepted, and the writer's state,
-// sent with every heartbeat. An answer holds at most api.MaxRemovals
-// removals, so a heartbeat carries at most that many removal results.
+// for: the results of the deployments and removals of the answers accepted
+// so far, sent with the next heartbeats until each is accepted, and the
+// writer's state, sent with every heartbeat. A heartbeat carries at most
+// api.MaxDeploymentResults deployment results and api.MaxRemovals removal
+// results (the console refuses a heartbeat with more); the rest wait for
+// the next.
 type hostWork struct {
 	hw       *hostwrite.Writer
 	results  []api.DeploymentResult
@@ -362,54 +368,83 @@ type hostWork struct {
 }
 
 // beat sends one heartbeat. When the console accepts it, the results it
-// carried are cleared; apply then brings the sensors in line with the
+// carried are dropped; apply then brings the sensors in line with the
 // answer (so a sensor watching a file about to be removed has stopped and
-// does not report its deletion), and the answer's deployments are made and
-// its removals done, their results kept for the next heartbeat.
-func (h *hostWork) beat(c heartbeater, states []api.SensorState, apply func(api.HeartbeatAnswer)) (api.HeartbeatAnswer, error) {
+// does not report its deletion) and returns the sensors now running. Then
+// the answer's deployments are made and its removals done, their results
+// kept for the next heartbeat. A removal of a file a sensor of the answer,
+// or one running, plants or watches is refused.
+func (h *hostWork) beat(c heartbeater, states []api.SensorState, apply func(api.HeartbeatAnswer) []api.SensorSpec) (api.HeartbeatAnswer, error) {
 	st := h.hw.Status()
-	ans, err := c.Heartbeat(api.HeartbeatReport{Results: h.results, States: states, Removals: h.removals, HostWrites: &st})
+	results, restResults := split(h.results, api.MaxDeploymentResults)
+	removals, restRemovals := split(h.removals, api.MaxRemovals)
+	ans, err := c.Heartbeat(api.HeartbeatReport{Results: results, States: states, Removals: removals, HostWrites: &st})
 	if err != nil {
 		return ans, err
 	}
-	h.results, h.removals = nil, nil
+	h.results, h.removals = restResults, restRemovals
+	inUse := ans.Sensors
 	if apply != nil {
-		apply(ans)
+		inUse = append(slices.Clone(ans.Sensors), apply(ans)...)
 	}
 	// One-shot token deployments from the console: plant now, report
 	// outcomes on a later heartbeat.
 	if len(ans.Deployments) > 0 {
-		h.results = deploy.Execute(ans.Deployments, h.hw)
+		done := deploy.Execute(ans.Deployments, h.hw)
 		ok := 0
-		for _, r := range h.results {
+		for _, r := range done {
 			if r.OK {
 				ok++
 			}
 		}
+		h.results = append(h.results, done...)
 		log.Printf("executed %d deployment(s): %d ok, %d failed", len(ans.Deployments), ok, len(ans.Deployments)-ok)
 	}
 	if len(ans.Removals) > 0 {
-		h.removals = removeFiles(ans.Removals, h.hw)
+		done := removeFiles(ans.Removals, inUse, h.hw)
 		counts := map[string]int{}
-		for _, r := range h.removals {
+		for _, r := range done {
 			counts[r.Outcome]++
 		}
+		h.removals = append(h.removals, done...)
 		log.Printf("removals: %d asked; removed %d, missing %d, changed %d, not ours %d, refused %d",
 			len(ans.Removals), counts["removed"], counts["missing"], counts["changed"], counts["not_ours"], counts["refused"])
 	}
 	return ans, nil
 }
 
+// split is the first n of s and a copy of the rest, each nil when empty.
+func split[T any](s []T, n int) (first, rest []T) {
+	if len(s) > n {
+		return s[:n], slices.Clone(s[n:])
+	}
+	if len(s) == 0 {
+		return nil, nil
+	}
+	return s, nil
+}
+
 // removeFiles asks w to remove each file. A file goes only when the agent
-// created it and it is unchanged; anything else is left as it is and the
-// result says why. Outcomes: removed, missing, changed, not_ours (a file
-// found present answers so too, with the writer's refusal saying it was
-// left in place) and refused (the writer could not decide: its text).
-func removeFiles(removals []api.Removal, w *hostwrite.Writer) []api.RemovalResult {
+// created it and it is unchanged, and no enabled sensor of inUse plants or
+// watches it; anything else is left as it is and the result says why.
+// Outcomes: removed; missing (the agent's file is gone, or nothing at all
+// is at a path it does not record: a removal done already whose result was
+// lost, in a crash or the restart after a self-update); changed; not_ours
+// (a file the agent did not create is there; a file found present answers
+// so too, with the writer's refusal saying it was left in place); refused
+// (a sensor still uses the file, or the writer could not decide: its text).
+func removeFiles(removals []api.Removal, inUse []api.SensorSpec, w *hostwrite.Writer) []api.RemovalResult {
+	platform := hostwrite.PlatformOf(runtime.GOOS)
 	out := make([]api.RemovalResult, 0, len(removals))
 	for _, r := range removals {
+		res := api.RemovalResult{ID: r.ID}
+		if sensorUses(platform, inUse, r.Path) {
+			res.Outcome, res.Error = "refused", r.Path+": a configured sensor still plants or watches it; nothing was removed"
+			out = append(out, res)
+			continue
+		}
 		outcome, err := w.Remove(r.Path)
-		res := api.RemovalResult{ID: r.ID, Outcome: string(outcome)}
+		res.Outcome = string(outcome)
 		switch {
 		case err != nil && outcome == hostwrite.NotOurs:
 			res.Error = err.Error()
@@ -418,9 +453,74 @@ func removeFiles(removals []api.Removal, w *hostwrite.Writer) []api.RemovalResul
 		case outcome == hostwrite.Changed:
 			res.Error = r.Path + " has changed since this agent wrote it; it is left as it is"
 		case outcome == hostwrite.NotOurs:
-			res.Error = "this agent did not create a file at " + r.Path + "; nothing was removed"
+			if gone, gerr := w.Gone(r.Path); gerr == nil && gone {
+				res.Outcome, res.Error = string(hostwrite.Missing), "nothing is at "+r.Path+" (removed already, or never there)"
+			} else {
+				res.Error = "this agent did not create a file at " + r.Path + "; nothing was removed"
+			}
 		}
 		out = append(out, res)
+	}
+	return out
+}
+
+// sensorUses says whether an enabled sensor of specs plants (planted_credential)
+// or watches (file_watch) the file at path. Two paths name one file when a
+// form of each is the same (as written, or with the parent's links
+// resolved, in the path rule's normal form, and case-folded where the file
+// system ignores case), or when both exist and are the same file. Taking
+// two paths for one file when they are not only refuses a removal.
+func sensorUses(platform string, specs []api.SensorSpec, path string) bool {
+	var forms []string
+	for _, s := range specs {
+		if !s.Enabled || (s.Kind != "planted_credential" && s.Kind != "file_watch") {
+			continue
+		}
+		p, _ := s.Config["path"].(string)
+		if p == "" {
+			continue
+		}
+		if forms == nil {
+			forms = pathForms(platform, path)
+		}
+		for _, f := range pathForms(platform, p) {
+			if slices.Contains(forms, f) {
+				return true
+			}
+		}
+		a, errA := os.Stat(path)
+		b, errB := os.Stat(p)
+		if errA == nil && errB == nil && os.SameFile(a, b) {
+			return true
+		}
+	}
+	return false
+}
+
+// pathForms is p in the path rule's normal form as written and with its
+// parent directory's links resolved, folded on the platforms whose file
+// systems ignore case. A path the rule refuses (a file_watch path under
+// /etc, say) is compared cleaned instead.
+func pathForms(platform, p string) []string {
+	var out []string
+	add := func(q string) {
+		n, err := hostwrite.CheckPath(platform, q)
+		if err != nil {
+			if !filepath.IsAbs(q) {
+				return
+			}
+			n = filepath.Clean(q)
+		}
+		if platform != "unix" {
+			n = strings.ToLower(n)
+		}
+		if !slices.Contains(out, n) {
+			out = append(out, n)
+		}
+	}
+	add(p)
+	if dir, err := filepath.EvalSymlinks(filepath.Dir(p)); err == nil {
+		add(filepath.Join(dir, filepath.Base(p)))
 	}
 	return out
 }

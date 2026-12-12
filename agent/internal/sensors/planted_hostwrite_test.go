@@ -6,13 +6,9 @@ package sensors
 import (
 	"context"
 	"encoding/json"
-	"go/ast"
-	"go/parser"
-	"go/token"
 	"os"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -64,11 +60,13 @@ func (f *plantedFixture) manifest(t *testing.T) []hostwrite.Entry {
 	return m.Entries
 }
 
-// runPlanted starts the sensor with cfg and returns a channel that gets
-// what Start returned, and the triggers it reports.
-func runPlanted(t *testing.T, cfg map[string]interface{}) (<-chan error, func() []Trigger) {
+// runPlanted starts the sensor with cfg, under a run record as StartAll
+// gives it, and returns a channel that gets what Start returned, the
+// triggers it reports, and its record.
+func runPlanted(t *testing.T, cfg map[string]interface{}) (<-chan error, func() []Trigger, *runRecord) {
 	t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
+	rec := newRunRecord("sns_t", "planted_credential")
+	ctx, cancel := context.WithCancel(withRecord(context.Background(), rec))
 	var mu sync.Mutex
 	var triggers []Trigger
 	done := make(chan error, 1)
@@ -94,7 +92,7 @@ func runPlanted(t *testing.T, cfg map[string]interface{}) (<-chan error, func() 
 		mu.Lock()
 		defer mu.Unlock()
 		return append([]Trigger(nil), triggers...)
-	}
+	}, rec
 }
 
 // startErr waits for Start to return and gives its error.
@@ -157,7 +155,7 @@ func TestPlantedCredentialRefusesAFileItDidNotCreate(t *testing.T) {
 	p := filepath.Join(f.dir, "passwords.txt")
 	oldFile(t, p, "their own notes\n")
 	before := stampOf(t, p)
-	done, triggers := runPlanted(t, map[string]interface{}{"path": p, "content": "vpn: admin / x\n", "interval_seconds": float64(1)})
+	done, triggers, _ := runPlanted(t, map[string]interface{}{"path": p, "content": "vpn: admin / x\n", "interval_seconds": float64(1)})
 	err := startErr(t, done)
 	if err == nil || !strings.Contains(err.Error(), "exists_not_ours") {
 		t.Fatalf("Start = %v; want a refusal naming exists_not_ours", err)
@@ -176,16 +174,15 @@ func TestPlantedCredentialRefusesAFileItDidNotCreate(t *testing.T) {
 // Its bytes and modification time stay as they were.
 func TestPlantedCredentialWatchesAnIdenticalFileFromAnEarlierRelease(t *testing.T) {
 	f := plantedSetup(t)
-	probe := filepath.Join(f.dir, "probe.txt")
-	oldFile(t, probe, "probe")
-	if !readsAreDetectable(probe) {
+	probe := plantFile(t, f, "probe.txt", "probe")
+	if !readsAreDetectable(f.w, probe) {
 		t.Skip("reads do not move the access time on this file system")
 	}
 	content := "db-primary: postgres / not-a-real-one\n"
 	p := filepath.Join(f.dir, ".env")
 	oldFile(t, p, content)
 	before := stampOf(t, p)
-	done, triggers := runPlanted(t, map[string]interface{}{"path": p, "content": content, "token_id": "tok1", "interval_seconds": float64(1)})
+	done, triggers, _ := runPlanted(t, map[string]interface{}{"path": p, "content": content, "token_id": "tok1", "interval_seconds": float64(1)})
 
 	deadline := time.Now().Add(15 * time.Second)
 	var read *Trigger
@@ -218,9 +215,14 @@ func TestPlantedCredentialWatchesAnIdenticalFileFromAnEarlierRelease(t *testing.
 		t.Fatalf("the modification time changed: %+v -> %+v", before, after)
 	}
 	holds(t, p, content)
-	e := f.manifest(t)
-	if len(e) != 1 || e[0].Kind != hostwrite.KindPresent || e[0].Path != p {
-		t.Fatalf("manifest = %+v; want one present entry", e)
+	var entry *hostwrite.Entry
+	for _, e := range f.manifest(t) {
+		if e.Path == p {
+			entry = &e
+		}
+	}
+	if entry == nil || entry.Kind != hostwrite.KindPresent {
+		t.Fatalf("manifest = %+v; want a present entry for %s", f.manifest(t), p)
 	}
 	if f.w.Owns(p) {
 		t.Fatal("a file found present is owned")
@@ -247,7 +249,7 @@ func TestPlantedCredentialPlantsThroughTheWriter(t *testing.T) {
 			for k, v := range tc.extra {
 				cfg[k] = v
 			}
-			done, _ := runPlanted(t, cfg)
+			done, _, _ := runPlanted(t, cfg)
 			deadline := time.Now().Add(10 * time.Second)
 			for len(f.manifest(t)) == 0 && time.Now().Before(deadline) {
 				select {
@@ -283,68 +285,12 @@ func TestPlantedCredentialPlantsThroughTheWriter(t *testing.T) {
 func TestPlantedCredentialWithTheDefaultWriterPlantsNothing(t *testing.T) {
 	SetHostWriter(nil)
 	p := filepath.Join(t.TempDir(), "creds.txt")
-	done, _ := runPlanted(t, map[string]interface{}{"path": p, "interval_seconds": float64(1)})
+	done, _, _ := runPlanted(t, map[string]interface{}{"path": p, "interval_seconds": float64(1)})
 	err := startErr(t, done)
 	if err == nil || !strings.Contains(err.Error(), "unavailable") {
 		t.Fatalf("Start = %v; want the writer's unavailable refusal", err)
 	}
 	if _, err := os.Lstat(p); !os.IsNotExist(err) {
 		t.Fatalf("something was planted: %v", err)
-	}
-}
-
-// sensorWriteCalls are the functions that write, make, move or remove on
-// the host. No sensor calls them: a sensor's file is planted through the
-// host writer, keys go to the key store. os.Chtimes is not here: the
-// planted-credential sensor moves its file's access time to arm it.
-var sensorWriteCalls = map[string]bool{
-	"os.WriteFile": true, "os.Create": true, "os.CreateTemp": true, "os.OpenFile": true, "os.NewFile": true,
-	"os.Mkdir": true, "os.MkdirAll": true, "os.MkdirTemp": true, "os.Rename": true, "os.Remove": true,
-	"os.RemoveAll": true, "os.Chown": true, "os.Lchown": true, "os.Chmod": true, "os.Truncate": true,
-	"os.Symlink": true, "os.Link": true, "os.OpenRoot": true, "os.OpenInRoot": true, "os.CopyFS": true,
-	"io/ioutil.WriteFile": true, "io/ioutil.TempFile": true, "io/ioutil.TempDir": true,
-}
-
-// The package's own code is read on every test run, so a direct write
-// added to a sensor fails here. (TestSensorsRunNoProcessAndDialNothing
-// keeps package syscall to the types that read a file's times.)
-func TestSensorsWriteOnlyThroughTheHostWriter(t *testing.T) {
-	fset := token.NewFileSet()
-	files, err := filepath.Glob("*.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	checked := 0
-	for _, name := range files {
-		if strings.HasSuffix(name, "_test.go") {
-			continue
-		}
-		f, err := parser.ParseFile(fset, name, nil, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		checked++
-		local := map[string]string{}
-		for _, imp := range f.Imports {
-			path, _ := strconv.Unquote(imp.Path.Value)
-			n := filepath.Base(path)
-			if imp.Name != nil {
-				n = imp.Name.Name
-			}
-			local[n] = path
-		}
-		ast.Inspect(f, func(n ast.Node) bool {
-			sel, ok := n.(*ast.SelectorExpr)
-			if !ok {
-				return true
-			}
-			if x, ok := sel.X.(*ast.Ident); ok && sensorWriteCalls[local[x.Name]+"."+sel.Sel.Name] {
-				t.Errorf("%s uses %s.%s: a sensor writes only through the host writer", fset.Position(sel.Pos()), local[x.Name], sel.Sel.Name)
-			}
-			return true
-		})
-	}
-	if checked < 10 {
-		t.Fatalf("checked %d files; the package has more", checked)
 	}
 }

@@ -226,6 +226,13 @@ const maxHeartbeatAnswer = 8 << 20
 // (MAX_REMOVALS in packages/shared/src/agent.ts).
 const MaxRemovals = 64
 
+// MaxDeploymentResults is the most deployments read from one answer, and
+// the most deployment results one heartbeat carries: the console refuses a
+// heartbeat with more (its deployment_results schema), and the agent would
+// send it again on every beat. Deployments past it stay pending on the
+// console and come with a later answer.
+const MaxDeploymentResults = 100
+
 // maxRemovalID is the longest removal id the console takes back in a
 // result. A removal whose id is longer (or empty) is not acted on: its
 // result could not be delivered, and the console would refuse the whole
@@ -378,7 +385,7 @@ func (c *Client) Heartbeat(r HeartbeatReport) (HeartbeatAnswer, error) {
 	return HeartbeatAnswer{
 		Interval:    out.PollIntervalSeconds,
 		Sensors:     c.decoys.resolve(out.Sensors),
-		Deployments: out.Deployments,
+		Deployments: out.Deployments[:min(len(out.Deployments), MaxDeploymentResults)],
 		Removals:    readRemovals(out.Removals),
 	}, nil
 }
