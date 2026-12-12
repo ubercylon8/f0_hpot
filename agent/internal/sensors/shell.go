@@ -33,11 +33,14 @@ import (
 // rendered here.
 
 const (
-	shellMaxLine      = 512       // bytes of one line, and of a reported command
-	shellMaxCommands  = 64        // reports per session (command and sudo_password together)
-	shellMaxOutput    = 256 << 10 // bytes written to the client per session
-	shellMaxPerLine   = 16        // commands split from one line
-	shellMaxSudoTries = 3
+	shellMaxLine     = 512       // bytes of one line, and of a reported command
+	shellMaxCommands = 64        // reports per session (command and sudo_password together)
+	shellMaxOutput   = 256 << 10 // bytes written to the client per session
+	shellMaxPerLine  = 16        // commands split from one line
+	// shellMaxScriptItems bounds the commands of a script a child shell
+	// reads from its standard input: a here-document's lines' worth.
+	shellMaxScriptItems = shellMaxHeredocLines * shellMaxPerLine
+	shellMaxSudoTries   = 3
 	// shellMaxSudoReports is how many sudo passwords one session reports:
 	// three runs of sudo. Each is a captured credential; past these, sudo
 	// still asks and still refuses.
@@ -133,7 +136,10 @@ type shellEnv struct {
 	nest        int                // 1 inside a substitution or bash -c
 	nestName    string             // the child shell's name: bash, sh or dash
 	discard     bool               // an expansion failed: the rest of the line is dropped
+	scriptLines bool               // the child shell runs a script from standard input: its commands are reported
 	heredocs    []shellHeredocBody // the bodies of the line's here-documents, not yet read
+	tmpCache    []string           // tmpDirs, for tmpBoot
+	tmpBoot     time.Time          // the boot tmpCache is for
 	holding     bool               // the line holds a slot of Gate
 	work        int64              // bytes moved through pipes and substitutions (spend)
 	workLines   int                // lines run or read into here-documents
@@ -210,10 +216,13 @@ func shellTerm(term string) string {
 
 // seedN is a number below n that this honeypot always gives for label.
 func (e *shellEnv) seedN(label string, n int) int {
-	h := sha256.New()
-	h.Write(e.Seed[:])
-	h.Write([]byte(label))
-	return int(binary.BigEndian.Uint32(h.Sum(nil)) % uint32(n))
+	// The seed and the label hashed from a buffer on the stack: this runs
+	// for most numbers the shell prints.
+	var buf [160]byte
+	b := append(buf[:0], e.Seed[:]...)
+	b = append(b, label...)
+	sum := sha256.Sum256(b)
+	return int(binary.BigEndian.Uint32(sum[:]) % uint32(n))
 }
 
 // now is the session's clock.
@@ -364,6 +373,16 @@ type shellEvent struct {
 	// pipe, a here-string or a here-document): that line is masked.
 	onLine bool
 	secret string // the password whole, as the line holds it
+	// item is the seq of the command whose text the event carries: the
+	// passwords that command delivered are masked in it.
+	item int
+}
+
+// shellSecret is a password a command delivered, and whether it was
+// reported (the first shellMaxSudoReports are).
+type shellSecret struct {
+	pw       string
+	captured bool
 }
 
 // shellBudget is what a session may still write, its output and its
@@ -424,9 +443,10 @@ type shellSession struct {
 	cutCommands bool
 	dropSaid    bool // the work budget's session_truncated was sent
 	sudoReports int
-	pending     *shellEvent  // the command being run, until it is reported
-	queue       []shellEvent // the line's reports, sent when it ends
-	secrets     []string     // the passwords the line delivered and reported: masked in its commands
+	pending     *shellEvent           // the command being run, until it is reported
+	queue       []shellEvent          // the line's reports, sent when it ends
+	secrets     map[int][]shellSecret // by a command's seq: the passwords it delivered, masked in it
+	topSeq      int                   // the seq of the line's command being run
 	// more reads the next line of a here-document: the script's, or the
 	// input's after a "> " prompt.
 	more func(prompt string) (string, error)
@@ -603,18 +623,30 @@ func (s *shellSession) runLine(line string) (status int, ran, end bool) {
 	e.discard = false
 	for _, item := range splitCommandList(line) {
 		raw := item.text
+		unterminated := false
 		for range shellHeredocs(item.text) {
 			if len(bodies) > 0 {
-				raw += "\n" + bodies[0].body + bodies[0].delim
+				// The delimiter only when it was read: a body cut short
+				// must not look whole.
+				raw += "\n" + bodies[0].body
+				if bodies[0].ended {
+					raw += bodies[0].delim
+				} else {
+					unterminated = true
+				}
 				bodies = bodies[1:]
 			}
 		}
 		s.seq++
+		s.topSeq = s.seq
 		ev := s.event("command", map[string]interface{}{
 			"seq": s.seq,
 			"pty": e.PTY,
 		})
-		ev.raw = raw
+		if unterminated {
+			ev.Detail["unterminated"] = true
+		}
+		ev.raw, ev.item = raw, s.seq
 		s.pending = &ev
 		e.command = raw
 		if complete && !e.gone() && !e.discard && !(item.op == "&&" && status != 0 || item.op == "||" && status == 0) {
@@ -668,18 +700,23 @@ func (s *shellSession) flush() {
 func (s *shellSession) report(ev shellEvent) {
 	if ev.Event == "sudo_password" {
 		s.flush()
-		if s.sudoReports >= shellMaxSudoReports {
+		captured := s.sudoReports < shellMaxSudoReports
+		// A password a command delivered (a pipe, a here-string, a
+		// here-document) is masked in that command, and only there: the
+		// rest of the line and other lines are evidence. Past the ninth it
+		// is masked all the same, and not reported. One read at a prompt
+		// is in no command.
+		if ev.onLine && ev.secret != "" {
+			s.addSecret(s.topSeq, ev.secret, captured)
+			if s.seq != s.topSeq {
+				s.addSecret(s.seq, ev.secret, captured) // a line a child shell ran
+			}
+		}
+		if !captured {
 			return
 		}
 		s.sudoReports++
-		// A password the line itself delivered is masked in that line's
-		// commands, and only there: in another line the same text is
-		// evidence. One read at a prompt is on no line.
-		if pw := ev.secret; ev.onLine && pw != "" && !slices.Contains(s.secrets, pw) {
-			s.secrets = append(s.secrets, pw)
-			// Longest first: a password that holds another is masked whole.
-			sort.SliceStable(s.secrets, func(i, j int) bool { return len(s.secrets[i]) > len(s.secrets[j]) })
-		}
+		ev.item = s.topSeq
 		for k, v := range s.event("", map[string]interface{}{}).Detail {
 			ev.Detail[k] = v
 		}
@@ -695,31 +732,72 @@ func (s *shellSession) report(ev shellEvent) {
 	}
 }
 
-// flushLine sends the line's reports, each command with the passwords the
-// line delivered masked (and masked: true when that changed it), then cut
-// to shellMaxLine bytes.
+// reportScriptCommand reports a command of a script a child shell runs
+// from its standard input, after the command that started it: as the
+// line's own commands are, with via naming the shell. Empty ones and
+// comments are not reported.
+func (s *shellSession) reportScriptCommand(text string) {
+	text = strings.TrimSpace(text)
+	if text == "" || strings.HasPrefix(text, "#") {
+		return
+	}
+	s.flush()
+	s.seq++
+	ev := s.event("command", map[string]interface{}{
+		"seq": s.seq,
+		"pty": s.env.PTY,
+		"via": s.env.nestName,
+	})
+	ev.raw, ev.item = text, s.seq
+	s.report(ev)
+}
+
+// addSecret records that the command numbered seq delivered pw. There is
+// no bound but sudo's: a password left out would be left in the report.
+func (s *shellSession) addSecret(seq int, pw string, captured bool) {
+	if s.secrets == nil {
+		s.secrets = map[int][]shellSecret{}
+	}
+	list := s.secrets[seq]
+	for _, sec := range list {
+		if sec.pw == pw {
+			return
+		}
+	}
+	list = append(list, shellSecret{pw, captured})
+	// Longest first: a password that holds another is masked whole.
+	sort.SliceStable(list, func(i, j int) bool { return len(list[i].pw) > len(list[j].pw) })
+	s.secrets[seq] = list
+}
+
+// flushLine sends the line's reports, each command with the passwords it
+// delivered masked (masked: true when that changed it, and
+// password_not_captured: true when one of them was past the ninth), cut
+// to shellMaxLine bytes (truncated: true when that cut it).
 func (s *shellSession) flushLine() {
 	s.flush()
 	for _, ev := range s.queue {
 		if ev.raw != "" || ev.Event == "command" {
-			text := s.mask(ev.raw)
-			if text != ev.raw {
-				ev.Detail["masked"] = true
+			text := ev.raw
+			for _, sec := range s.secrets[ev.item] {
+				if masked := strings.ReplaceAll(text, sec.pw, shellMask); masked != text {
+					text = masked
+					ev.Detail["masked"] = true
+					if !sec.captured {
+						ev.Detail["password_not_captured"] = true
+					}
+				}
 			}
-			ev.Detail["command"] = reportText(text, shellMaxLine)
+			clean := reportText(text, 3*len(text)+3)
+			ev.Detail["command"] = truncateUTF8(clean, shellMaxLine)
+			if len(clean) > shellMaxLine {
+				ev.Detail["truncated"] = true
+			}
 		}
 		s.emit(ev)
 	}
 	s.queue = s.queue[:0]
-	s.secrets = s.secrets[:0]
-}
-
-// mask is text with each password the line delivered replaced.
-func (s *shellSession) mask(text string) string {
-	for _, pw := range s.secrets {
-		text = strings.ReplaceAll(text, pw, shellMask)
-	}
-	return text
+	clear(s.secrets)
 }
 
 // shellHeredoc is a here-document a line opens: its delimiter, and
@@ -732,6 +810,7 @@ type shellHeredoc struct {
 // shellHeredocBody is a here-document's body, read after its line.
 type shellHeredocBody struct {
 	delim, body string
+	ended       bool // its delimiter was read
 }
 
 // shellMaxHeredocs bounds the here-documents of one line, and
@@ -799,13 +878,14 @@ func (s *shellSession) readHeredocs(line string) bool {
 	lines, size := 0, 0
 	for _, d := range shellHeredocs(line) {
 		var body strings.Builder
+		ended := false
 		for {
 			if lines >= shellMaxHeredocLines || size >= shellMaxPipe {
 				break
 			}
 			l, err := s.more("> ")
 			if errors.Is(err, errShellInterrupt) || e.gone() {
-				e.heredocs = append(e.heredocs, shellHeredocBody{d.delim, body.String()})
+				e.heredocs = append(e.heredocs, shellHeredocBody{delim: d.delim, body: body.String()})
 				return false
 			}
 			if err != nil {
@@ -817,6 +897,7 @@ func (s *shellSession) readHeredocs(line string) bool {
 				l = strings.TrimLeft(l, "\t")
 			}
 			if l == d.delim {
+				ended = true
 				break
 			}
 			lines++
@@ -826,7 +907,7 @@ func (s *shellSession) readHeredocs(line string) bool {
 			body.WriteString(l)
 			body.WriteByte('\n')
 		}
-		e.heredocs = append(e.heredocs, shellHeredocBody{d.delim, body.String()})
+		e.heredocs = append(e.heredocs, shellHeredocBody{delim: d.delim, body: body.String(), ended: ended})
 	}
 	return true
 }

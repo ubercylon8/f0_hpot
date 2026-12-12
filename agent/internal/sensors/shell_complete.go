@@ -19,7 +19,7 @@ func (e *shellEnv) completions(word string, command bool) []string {
 	seen := map[string]bool{}
 	var out []string
 	add := func(c string) {
-		if !seen[c] && len(out) < shellCompleteMax {
+		if !seen[c] {
 			seen[c] = true
 			out = append(out, c)
 		}

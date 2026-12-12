@@ -99,6 +99,11 @@ func shellWordStart(line string, i int) bool {
 // '&', '&&', '||' and newlines outside quotes and groups. Each command is
 // trimmed, empty ones dropped, and at most shellMaxPerLine kept.
 func splitCommandList(line string) []shellListItem {
+	return splitCommandListMax(line, shellMaxPerLine)
+}
+
+// splitCommandListMax is splitCommandList keeping at most most.
+func splitCommandListMax(line string, most int) []shellListItem {
 	var out []shellListItem
 	start, op := 0, ""
 	add := func(end int, next string) {
@@ -108,7 +113,7 @@ func splitCommandList(line string) []shellListItem {
 		op = next
 	}
 	shellScan(line, func(i int) (int, bool) {
-		if len(out) >= shellMaxPerLine {
+		if len(out) >= most {
 			return 0, true
 		}
 		c := line[i]
@@ -126,7 +131,7 @@ func splitCommandList(line string) []shellListItem {
 		}
 		return 0, false
 	})
-	if len(out) < shellMaxPerLine && start < len(line) {
+	if len(out) < most && start < len(line) {
 		add(len(line), "")
 	}
 	return out

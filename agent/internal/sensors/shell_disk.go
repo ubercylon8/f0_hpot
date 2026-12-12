@@ -74,6 +74,11 @@ func (e *shellEnv) sh(name string, args []string, x *shellIO) int {
 		return 2
 	}
 	if x.piped {
+		// A script on standard input (a here-document, a pipe): each of
+		// its commands is reported as the shell runs it.
+		prev := e.scriptLines
+		e.scriptLines = true
+		defer func() { e.scriptLines = prev }()
 		status, _ := e.nestedAs(name, string(x.stdin), &shellIO{in: x.in, out: x.out, err: x.err, emit: x.emit})
 		return status
 	}

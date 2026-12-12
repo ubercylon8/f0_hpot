@@ -60,6 +60,9 @@ func TestSSHPasswordIsNotLogged(t *testing.T) {
 // no credential.
 var notCredentials = map[string]string{
 	"password_len": "the length of the HTTP login form's password, not the password",
+	// A flag on an SSH command event: a password it delivered past the
+	// ninth was masked and not reported.
+	"password_not_captured": "a flag, true when a password the command delivered was masked and not reported",
 	// The SSH shell's tables of commands and options (shell_*.go) are map
 	// literals: their keys name commands, not event details.
 	"passwd":     "the passwd command, in the SSH shell's command table",

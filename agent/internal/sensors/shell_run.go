@@ -170,9 +170,21 @@ func (s *shellSession) runPipeline(text string, stdin []byte, piped bool, out, e
 func (s *shellSession) runList(body string, stdin []byte, piped bool, out, errw io.Writer) int {
 	e := s.env
 	status := e.status
-	for _, item := range splitCommandList(body) {
+	// A script a child shell reads from its standard input runs as the
+	// session's lines do: each line's commands, each reported, each line
+	// charged to the session's work.
+	script := e.scriptLines && e.nest == 1 && e.depth == 0
+	items := splitCommandList(body)
+	if script {
+		items = splitCommandListMax(body, shellMaxScriptItems)
+	}
+	for _, item := range items {
 		if e.gone() || e.discard {
 			break
+		}
+		if script {
+			e.spendLine()
+			s.reportScriptCommand(item.text)
 		}
 		if item.op == "&&" && status != 0 || item.op == "||" && status == 0 {
 			continue

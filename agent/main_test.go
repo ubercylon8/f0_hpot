@@ -446,3 +446,18 @@ func TestASteadyBeatComparesWithoutEncodingTheBytes(t *testing.T) {
 		t.Fatalf("comparing a steady beat allocated %d bytes; the files hold 4 MiB", n)
 	}
 }
+
+func TestAgentProcsIsHalfTheHostAtLeastTwo(t *testing.T) {
+	for _, c := range []struct {
+		cpus int
+		env  string
+		want int
+	}{
+		{1, "", 2}, {2, "", 2}, {3, "", 2}, {4, "", 2}, {6, "", 3}, {24, "", 12}, {128, "", 64},
+		{24, "4", 0}, {1, "1", 0},
+	} {
+		if got, why := agentProcs(c.cpus, c.env); got != c.want || why == "" {
+			t.Errorf("%d processors, GOMAXPROCS=%q: %d (%s), want %d", c.cpus, c.env, got, why, c.want)
+		}
+	}
+}

@@ -174,6 +174,14 @@ var shellPrivateTmp = map[string]string{
 // tmpDirs are /tmp's directories: snapd's, and one for each service with
 // a private /tmp, named for the boot.
 func (e *shellEnv) tmpDirs() []string {
+	// The same for the whole boot: worked out once a session.
+	if boot := e.boot(); e.tmpCache == nil || !e.tmpBoot.Equal(boot) {
+		e.tmpCache, e.tmpBoot = e.workTmpDirs(), boot
+	}
+	return e.tmpCache
+}
+
+func (e *shellEnv) workTmpDirs() []string {
 	procs, _ := e.hostProcs()
 	bootID := fmt.Sprintf("%08x%08x%08x%08x", e.seedN("boot-id/0/"+e.boot().String(), 1<<30), e.seedN("boot-id/1/"+e.boot().String(), 1<<30),
 		e.seedN("boot-id/2/"+e.boot().String(), 1<<30), e.seedN("boot-id/3/"+e.boot().String(), 1<<30))
@@ -192,6 +200,9 @@ func (e *shellEnv) tmpDirs() []string {
 			suffix[i] = letters[e.seedN(fmt.Sprintf("tmp/%s/%d/%s", unit, i, e.boot()), len(letters))]
 		}
 		dirs = append(dirs, "systemd-private-"+bootID+"-"+unit+".service-"+string(suffix))
+	}
+	if dirs == nil {
+		dirs = []string{}
 	}
 	return dirs
 }

@@ -5,6 +5,7 @@ package sensors
 
 import (
 	"bytes"
+	"fmt"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -18,8 +19,9 @@ import (
 // Ctrl-P, Ctrl-N) browse the session's history (the line being typed is
 // kept while browsing; an edit to a recalled line is lost when another is
 // recalled); Ctrl-L clears the screen; Tab completes a word with one
-// candidate, rings the bell on none or several, and lists up to
-// shellMaxListed of several on a second Tab; Ctrl-R rings the bell.
+// candidate, rings the bell on none or several, and on a second Tab lists
+// the first shellMaxListed of several, sorted, and how many more there
+// are; Ctrl-R rings the bell.
 //
 // The screen is redrawn with backspaces, the characters after the cursor
 // and spaces over what was removed, as readline does on a terminal
@@ -45,12 +47,13 @@ type lineEditor struct {
 }
 
 // shellMaxListed bounds the candidates a second Tab lists, and
-// shellMaxListing the bytes of the list.
+// shellMaxListing the bytes of the list. The candidates come from the
+// command table, the builtins, the session's aliases and one directory
+// of the tree: all of them bounded.
 const (
-	shellMaxListed   = 64
-	shellMaxListing  = 8 << 10
-	shellMaxKeyEcho  = shellMaxListing + 4*shellMaxLine + 16
-	shellCompleteMax = 4096 // candidates looked at, at most
+	shellMaxListed  = 64
+	shellMaxListing = 8 << 10
+	shellMaxKeyEcho = shellMaxListing + 4*shellMaxLine + 16
 )
 
 // lineEditCheck, when set (by tests), is called after every key.
@@ -307,9 +310,11 @@ func (ed *lineEditor) completeWord(again bool) {
 	}
 }
 
-// list shows candidates as readline does: below the line, in columns down
-// the terminal's width, by their last path element; then the prompt and
-// the line again.
+// list shows candidates (sorted) as readline does: below the line, in
+// columns down the terminal's width, by their last path element; then the
+// prompt and the line again. Past shellMaxListed, the first are shown and
+// a line says how many more there are, where bash would ask whether to
+// display them all.
 func (ed *lineEditor) list(cands []string) {
 	cols := 80
 	if ed.l.width != nil {
@@ -341,6 +346,9 @@ func (ed *lineEditor) list(cands []string) {
 			}
 		}
 		b.WriteString("\r\n")
+	}
+	if more := len(cands) - len(names); more > 0 {
+		fmt.Fprintf(&b, "(%d more)\r\n", more)
 	}
 	ed.redraw(truncateUTF8(b.String(), shellMaxListing))
 }

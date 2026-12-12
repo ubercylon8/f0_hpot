@@ -66,6 +66,13 @@ func main() {
 		return
 	}
 
+	if procs, why := agentProcs(runtime.NumCPU(), os.Getenv("GOMAXPROCS")); procs > 0 {
+		runtime.GOMAXPROCS(procs)
+		log.Printf("using %d of %d processors (%s)", procs, runtime.NumCPU(), why)
+	} else {
+		log.Printf("using %d of %d processors (%s)", runtime.GOMAXPROCS(0), runtime.NumCPU(), why)
+	}
+
 	state, err := config.Load()
 	if err != nil {
 		log.Fatalf("load state: %v", err)
@@ -488,4 +495,16 @@ func specsEqual(a, b []api.SensorSpec) bool {
 		}
 	}
 	return true
+}
+
+// agentProcs is how many processors the agent runs on: half the host's,
+// at least two, so the sensors' sessions and the garbage collector that
+// follows them leave the rest of the host free. 0 when GOMAXPROCS is set
+// in the environment: the runtime has taken it, and it is left as it is.
+// why says which.
+func agentProcs(cpus int, env string) (int, string) {
+	if env != "" {
+		return 0, "GOMAXPROCS is set"
+	}
+	return max(2, cpus/2), "half the host's, at least two"
 }

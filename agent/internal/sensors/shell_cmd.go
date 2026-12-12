@@ -429,23 +429,38 @@ func (e *shellEnv) uname(args []string, x *shellIO) int {
 // shellCollate is the order ls sorts names in under en_US.UTF-8: letters
 // and digits only, case ignored, then the bytes.
 func shellCollate(a, b string) bool {
-	key := func(s string) string {
-		var k []byte
-		for i := 0; i < len(s); i++ {
-			c := s[i]
-			switch {
-			case c >= 'A' && c <= 'Z':
-				k = append(k, c+'a'-'A')
-			case c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c >= 0x80:
-				k = append(k, c)
-			}
+	// The keys are compared as they are read, with no copy made: sort
+	// calls this for every pair it compares.
+	i, j := 0, 0
+	for {
+		ca, oka := shellCollateNext(a, &i)
+		cb, okb := shellCollateNext(b, &j)
+		switch {
+		case !oka && !okb:
+			return a < b
+		case !oka || !okb:
+			return !oka
+		case ca != cb:
+			return ca < cb
 		}
-		return string(k)
 	}
-	if ka, kb := key(a), key(b); ka != kb {
-		return ka < kb
+}
+
+// shellCollateNext answers the next byte of s's key from *i on, and moves
+// *i past it: letters lowered, digits and bytes from 0x80 as they are,
+// anything else skipped. false: the key has ended.
+func shellCollateNext(s string, i *int) (byte, bool) {
+	for *i < len(s) {
+		c := s[*i]
+		*i++
+		switch {
+		case c >= 'A' && c <= 'Z':
+			return c + 'a' - 'A', true
+		case c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c >= 0x80:
+			return c, true
+		}
 	}
-	return a < b
+	return 0, false
 }
 
 // shellLsFlags are the ls options the shell reads.
