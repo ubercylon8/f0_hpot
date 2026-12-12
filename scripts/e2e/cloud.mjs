@@ -11,7 +11,8 @@
  * Self-contained, like breadcrumbs.mjs: it starts the built API (an admin
  * token, an enrollment token, a master key and F0_INTERNAL_SECRET made for
  * the run, F0_AGENT_POLL_INTERVAL=2, F0_GATEWAY_ORIGIN
- * https://tokens.example.test), the built gateway (base domain
+ * https://tokens.example.test and F0_TOKEN_DOMAINS tokens.example.test, which
+ * must agree, F0_MAX_ALERTS_PER_TOKEN_PER_MINUTE=2), the built gateway (base domain
  * tokens.example.test, HTTP, DNS and SMTP on free high ports), a webhook
  * receiver on 127.0.0.1 with a throttled webhook channel sending to it, and
  * one built agent A (host ws01, the namespace's own name; HOME <tmp>/a-home)
@@ -31,17 +32,22 @@
  * Checks (the last line is "<passed> of <run> passed, 0 skipped"; the exit
  * code is 1 when a check failed, a sweep found something or no check ran):
  *   1 AWS: an aws_keys token, its module (x-api-key and the URL in it), armed
- *     with a made key; an aws_profile at ~/.aws/config is refused (400
- *     path_refused, nothing written) and profile `default` is refused (400);
- *     one planted at ~/.aws/credentials, 0600, read with a small INI reader;
+ *     with a made key; an aws_profile at ~/.aws/config or ~/.aws/cli/alias
+ *     is refused (400 path_refused, nothing written) and profile `default`
+ *     is refused (400 invalid_request); one planted at ~/.aws/credentials,
+ *     0600, read with a small INI reader (the key and a region line);
  *     the fixture posted without the header first (a probe), then with it: a
  *     critical key_used from 203.0.113.10, linked to the breadcrumb planted
  *     on ws01, the webhook alert carrying the same link; the same verified
- *     event again records nothing (CloudTrail eventID)
+ *     event again records nothing (CloudTrail eventID); a call whose
+ *     sourceIPAddress is a service name has no source, and its alert says
+ *     no "undefined"
  *   2 the same body without the header: a low probe from 127.0.0.1, no link;
  *     with a wrong secret of the right length: a low probe, secret wrong
- *   3 the gateway's limits: a 65 KiB body is 413 and its probe says
- *     too_large; four stalled bodies from one source and the fifth is 503
+ *   3 the gateway's limits: a body one byte over CLOUD_BODY_LIMIT (256 KiB)
+ *     is 413 and its probe says too_large; a 200 KiB body with the secret is
+ *     read whole, a key_used from its stated address (padding strips no
+ *     fact); four stalled bodies from one source and the fifth is 503
  *     (incomplete), and once they go a body is read again; a path below the
  *     Azure secret (`/<id>/azure/<secret>/x`) is answered as before and its
  *     event's path is cut to /<id>/azure, the secret nowhere in it
@@ -53,13 +59,19 @@
  *   5 one key, one place: deleting the AWS token while its breadcrumb is
  *     planted is 409 cloud_token_planted; both breadcrumbs retired, their
  *     files removed; a new aws_profile on the AWS token is refused
- *     cloud_token_in_use (its file was written); a breadcrumb the agent
- *     refused before writing (exists_not_ours, the file there left as it
- *     was), once ended, frees its token: the same token is planted again
+ *     cloud_token_in_use (its file was written), and so is a share serving
+ *     it as a decoy file; a key a share serves is not planted either
+ *     (cloud_token_in_use); a breadcrumb the agent refused before writing
+ *     (exists_not_ours, the file there left as it was), once ended, frees
+ *     its token: the same token is planted again; a cloud token whose
+ *     breadcrumb is retired is hard deleted, its breadcrumb showing the
+ *     token missing (the sweep reads that its stored file is gone)
  *   7 the throttle: thirteen verified uses on one token (twelve sources, the
  *     first one twice) page ten times: the first use from each of the first
  *     ten sources; the repeat and the eleventh and twelfth sources are
- *     throttled (KEY_USED_FORCED_PER_HOUR, apps/api/src/alerts/pipeline.ts)
+ *     throttled (KEY_USED_FORCED_PER_HOUR, apps/api/src/alerts/pipeline.ts);
+ *     the ordinary throttle alone would page twice (the run's per-token
+ *     ceiling), so the ten come from the key_used rule
  *   6 the sweep (run last; it stops the stack): each ingest secret is posted
  *     in a header, as a path segment and percent-encoded; then no ingest
  *     secret and no key secret (clear, UTF-16LE, hex, base64 at 3
@@ -70,8 +82,13 @@
  *     SQLite database, WAL and shared-memory files read once the API has
  *     stopped. A key secret is expected in exactly two places: its planted
  *     file and the `sensors[n].config.content` of its breadcrumb's
- *     planted_credential sensor in the agent's heartbeat answers; a control
- *     finds it there, and every other part of those answers is searched
+ *     planted_credential sensor in the agent's heartbeat answers (and a
+ *     decoy file a share serves for its token, check 5); a control finds it
+ *     there, and every other part of those answers is searched. A's state
+ *     directory must hold keys/host-writes.json (else the search looks at
+ *     nothing); no webhook request says "undefined"; the hard-deleted
+ *     token's breadcrumb has no stored content in the database (node:sqlite,
+ *     read-only), a kept one has (the control)
  * Every line printed has this machine's host and login names masked, and a
  * name check fails the run when one is in the output, the logs, the agent's
  * state directory or the incidents.
@@ -90,6 +107,8 @@ import http from "node:http";
 import net from "node:net";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { DatabaseSync } from "node:sqlite";
+import { CLOUD_BODY_LIMIT } from "../../packages/shared/dist/cloud.js";
 import { madeCloudKey, postCloudEvent } from "./lib.mjs";
 import { MIN_NAME, enterPrivateNetns, foldAscii, nameForms, namesToSearch, verdict } from "./netns.mjs";
 import { ROOT, configure, createStack, exited, freeTcpPort, freeUdpPort, sleep, stopChild, waitUntil } from "./stack.mjs";
@@ -108,12 +127,16 @@ const NS_HOST = "ws01";
 /** The gateway's base domain, and the https origin the modules name. */
 const BASE_DOMAIN = "tokens.example.test";
 const ORIGIN = `https://${BASE_DOMAIN}`;
+/** The API's ordinary per-token alert ceiling for the run (F0_MAX_ALERTS_PER_TOKEN_PER_MINUTE), below the key_used rule's 10. */
+const ORDINARY_TOKEN_CEILING = 2;
+/** The key_used rule's ceiling (KEY_USED_FORCED_PER_HOUR, apps/api/src/alerts/pipeline.ts). */
+const KEY_USED_FORCED_PER_HOUR = 10;
 
 // The order they run in: the sweep last, since it stops the stack.
 const CHECKS = [
   [1, "AWS: a planted profile's key used, linked, alerted, recorded once", awsCheck],
   [2, "the same body without the secret, or with a wrong one: a probe", probeCheck],
-  [3, "the gateway's limits: 65 KiB, five stalled bodies, a path below the secret", limitsCheck],
+  [3, "the gateway's limits: one byte over 256 KiB, 200 KiB read, five stalled bodies, a path below the secret", limitsCheck],
   [4, "Azure: a planted profile's key used, linked, recorded once", azureCheck],
   [5, "one key, one place: delete refused, retire, in use, a refused plant frees its token", onePlaceCheck],
   [7, "thirteen uses from twelve sources page ten times", throttleCheck],
@@ -226,7 +249,7 @@ const A_HOME = join(TMP, "a-home");
 mkdirSync(A_HOME);
 const A_STATE = join(A_HOME, ".f0-deception");
 
-const [API_PORT, HTTP_PORT, SMTP_PORT, DNS_PORT] = await Promise.all([freeTcpPort(), freeTcpPort(), freeTcpPort(), freeUdpPort()]);
+const [API_PORT, HTTP_PORT, SMTP_PORT, SHARE_PORT, DNS_PORT] = await Promise.all([freeTcpPort(), freeTcpPort(), freeTcpPort(), freeTcpPort(), freeUdpPort()]);
 const API = `http://127.0.0.1:${API_PORT}`;
 const GATEWAY = `http://127.0.0.1:${HTTP_PORT}`;
 const baseEnv = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: TMP, LANG: "C.UTF-8" };
@@ -354,6 +377,9 @@ async function setUp() {
     F0_GATEWAY_ORIGIN: ORIGIN,
     // Breadcrumbs reach the agent on its next heartbeat.
     F0_AGENT_POLL_INTERVAL: "2",
+    // The ordinary throttle alone pages twice a token a minute: check 7's ten
+    // alerts come only from the key_used rule (alerts/pipeline.ts keyUsedForced).
+    F0_MAX_ALERTS_PER_TOKEN_PER_MINUTE: String(ORDINARY_TOKEN_CEILING),
   });
   await waitUntil("API up", 30_000, async () => {
     if (exited(state.apiProc)) throw new Error(`the API exited (${state.apiProc.exitCode ?? state.apiProc.signalCode})`);
@@ -625,6 +651,8 @@ function assertAwsFile(path, profile, decoy) {
   assert(section, `${rel(path)} has no [${profile}] section (it has ${[...ini.keys()].map((s) => `[${s}]`).join(", ")})`);
   assert(section.aws_access_key_id === decoy.key.keyId, `[${profile}] names key id ${clip(section.aws_access_key_id ?? "none")}, not the armed one`);
   assert(section.aws_secret_access_key === decoy.key.pasted, `[${profile}]'s aws_secret_access_key is not the armed key's secret`);
+  // Every planted profile names its region: one without would stand out.
+  assert(/^[a-z]{2}(-[a-z]+)+-\d+$/.test(section.region ?? ""), `[${profile}] has region ${JSON.stringify(section.region ?? null)}`);
   return ini;
 }
 
@@ -641,16 +669,23 @@ async function awsCheck() {
   const configPath = join(A_HOME, ".aws", "config");
   const config = await plantCall("aws_profile", configPath, decoy);
   assert(config.status === 400 && config.body?.error === "path_refused", `a plant at .aws/config: ${config.status} ${clip(config.text)}`);
+  // Nor anything in ~/.aws/cli (its aliases run commands).
+  const aliasPath = join(A_HOME, ".aws", "cli", "alias");
+  const alias = await plantCall("aws_profile", aliasPath, decoy);
+  assert(alias.status === 400 && alias.body?.error === "path_refused", `a plant at .aws/cli/alias: ${alias.status} ${clip(alias.text)}`);
   // A decoy profile is never `default`.
   const bakPath = join(A_HOME, ".aws", "credentials.bak");
   const named = await plantCall("aws_profile", bakPath, decoy, "default");
-  assert(named.status === 400 && /default/.test(named.body?.message ?? ""), `profile default: ${named.status} ${clip(named.text)}`);
+  assert(
+    named.status === 400 && named.body?.error === "invalid_request" && /default/.test(named.body?.message ?? ""),
+    `profile default: ${named.status} ${clip(named.text)}`,
+  );
   assert((await listed()) === before, "a refused plant was listed");
 
   const crumb = await awsCrumb();
   assert(crumb.hostname === NS_HOST && crumb.cloud?.provider === "aws" && crumb.cloud?.keyId === decoy.key.keyId, `the breadcrumb: ${clip(JSON.stringify(crumb))}`);
   assertAwsFile(crumb.path, crumb.username, decoy);
-  assert(!existsSync(configPath) && !existsSync(bakPath), "a file was written at a refused plant's path");
+  assert(![configPath, aliasPath, bakPath].some((p) => existsSync(p)), "a file was written at a refused plant's path");
 
   // A probe with the event's id first: it must not keep the verified event out.
   const path = `/${decoy.id}/aws`;
@@ -684,10 +719,22 @@ async function awsCheck() {
   assert(!rows.some((i) => uaOf(i) === again.ua), "the repeated verified event made a second incident");
   const sameId = rows.filter((i) => detailOf(i).event === "key_used" && detailOf(i).cloud?.aws?.eventId === body.detail.eventID);
   assert(sameId.length === 1, `${sameId.length} key_used incidents carry the event's id`);
+
+  // A call the event names no address for (a service's): the source is not stated, never the text.
+  const internal = await post(path, awsEvent(decoy, { eventId: randomUUID(), sourceIp: "AWS Internal" }), { "x-api-key": decoy.ingest });
+  const unstated = await incidentOf(decoy.id, internal.ua, "the key_used with no stated address");
+  assert(detailOf(unstated).event === "key_used" && unstated.severity === "critical", `the call with no address: ${detailOf(unstated).event} ${unstated.severity}`);
+  assert(unstated.sourceIp === null && unstated.event.sourceIp === undefined, `its source is ${JSON.stringify(unstated.sourceIp)} (event ${JSON.stringify(unstated.event.sourceIp)})`);
+  const unstatedHook = await alertFor(unstated.id, "the webhook alert for the key_used with no address");
+  assert(!unstatedHook.raw.toString("utf8").includes("undefined"), "the alert of a call with no stated address says undefined");
+  // The event's own text stays in its detail as a fact; the alert's address field is left out, never that text.
+  assert(unstatedHook.json.sourceIp === undefined || unstatedHook.json.sourceIp === null, `the alert's sourceIp is ${JSON.stringify(unstatedHook.json.sourceIp)}`);
   return (
-    `.aws/config: 400 path_refused; profile default: 400; ${rel(crumb.path)} mode 600, [${crumb.username}] holds the armed key; ` +
+    `.aws/config and .aws/cli/alias: 400 path_refused; profile default: 400 invalid_request; ${rel(crumb.path)} mode 600, ` +
+    `[${crumb.username}] holds the armed key and a region; ` +
     `probe first: low; with x-api-key: incident ${incident.id} critical key_used from 203.0.113.10, keyMatches, linked to ` +
-    `${crumb.id} (aws_profile, key, cloud_key, planted on ${NS_HOST}); the alert carries the same link; the same eventID again: no new incident`
+    `${crumb.id} (aws_profile, key, cloud_key, planted on ${NS_HOST}); the alert carries the same link; the same eventID again: no new incident; ` +
+    `sourceIPAddress "AWS Internal": key_used with no source, its alert without "undefined"`
   );
 }
 
@@ -721,27 +768,46 @@ function stalledPost(path, ua, length = 2_000) {
   });
 }
 
-/** 3. 65 KiB: 413, too_large; four stalled bodies and the fifth is 503; a path below the Azure secret is cut. */
+/** 3. One byte over the cap: 413, too_large; 200 KiB is read; four stalled bodies and the fifth is 503; a path below the Azure secret is cut. */
 async function limitsCheck() {
   const decoy = await awsDecoy();
   const path = `/${decoy.id}/aws`;
-  const big = await post(path, Buffer.alloc(65 * 1024, 0x20));
-  assert(big.status === 413, `a 65 KiB body was answered ${big.status}`);
-  const tooLarge = await incidentOf(decoy.id, big.ua, "the 65 KiB body's probe");
-  assertProbe(tooLarge, "absent", "65 KiB");
-  assert(detailOf(tooLarge).cloud?.body === "too_large", `the 65 KiB body's event says body ${detailOf(tooLarge).cloud?.body}`);
+  const big = await post(path, Buffer.alloc(CLOUD_BODY_LIMIT + 1, 0x20));
+  assert(big.status === 413, `a body of ${CLOUD_BODY_LIMIT} + 1 bytes was answered ${big.status}`);
+  const tooLarge = await incidentOf(decoy.id, big.ua, "the over-cap body's probe");
+  assertProbe(tooLarge, "absent", "over the cap");
+  assert(detailOf(tooLarge).cloud?.body === "too_large", `the over-cap body's event says body ${detailOf(tooLarge).cloud?.body}`);
+
+  // A thief who pads the event of their own call cannot strip its facts: 200 KiB is read whole.
+  const padded = awsEvent(decoy, { eventId: randomUUID(), sourceIp: "203.0.113.77" });
+  const size = Buffer.byteLength(JSON.stringify(padded));
+  padded.detail.requestParameters = { filler: "x".repeat(200 * 1024 - size - 40) };
+  const paddedBytes = Buffer.byteLength(JSON.stringify(padded));
+  assert(paddedBytes > 199 * 1024 && paddedBytes <= 200 * 1024, `the padded body is ${paddedBytes} bytes`);
+  const heavy = await post(path, padded, { "x-api-key": decoy.ingest });
+  assert(heavy.status === 200, `a 200 KiB body was answered ${heavy.status}`);
+  const heavyIncident = await incidentOf(decoy.id, heavy.ua, "the 200 KiB body's key_used");
+  assertKeyUsed(heavyIncident, decoy, "203.0.113.77", "200 KiB");
+  assert(JSON.stringify(heavyIncident).length < 16 * 1024, "the padding was kept in the incident");
 
   // Four bodies held open from one source take its slots: the fifth is turned away unread.
+  // Until the four are held a fifth is read (and answered 200): tried again until 503 or the deadline.
   const sockets = [];
   let fifth;
+  let tries = 0;
   try {
     for (let i = 0; i < 4; i++) sockets.push(await stalledPost(path, nextUa()));
-    await sleep(500);
-    fifth = await post(path, awsEvent(decoy, { eventId: randomUUID() }));
+    const deadline = Date.now() + 10_000;
+    for (;;) {
+      tries++;
+      fifth = await post(path, awsEvent(decoy, { eventId: randomUUID() }));
+      if (fifth.status === 503 || Date.now() > deadline) break;
+      await sleep(200);
+    }
   } finally {
     for (const s of sockets) s.destroy();
   }
-  assert(fifth.status === 503, `the fifth body from one source was answered ${fifth.status}, not 503`);
+  assert(fifth.status === 503, `the fifth body from one source was answered ${fifth.status}, not 503, after ${tries} tries`);
   const turnedAway = await incidentOf(decoy.id, fifth.ua, "the fifth body's probe");
   assert(detailOf(turnedAway).cloud?.body === "incomplete", `the fifth body's event says body ${detailOf(turnedAway).cloud?.body}`);
   await sleep(500);
@@ -759,7 +825,8 @@ async function limitsCheck() {
   assert(cut.event.http?.path === `/${azure.id}/azure`, `its stored path is ${clip(cut.event.http?.path ?? "")}`);
   assert(!JSON.stringify(cut).includes(azure.ingest), "the event of a path below the secret holds the secret");
   return (
-    `65 KiB: 413, incident ${tooLarge.id} probe, body too_large; four stalled bodies held, the fifth 503 (body incomplete), ` +
+    `${CLOUD_BODY_LIMIT} + 1 bytes: 413, incident ${tooLarge.id} probe, body too_large; ${paddedBytes} bytes with the secret: ` +
+    `key_used from 203.0.113.77, the padding not kept; four stalled bodies held, the fifth 503 (try ${tries}, body incomplete), ` +
     `a body after them 200 and read; /<id>/azure/<secret>/x: 200, a probe whose path is /<id>/azure, the secret nowhere in it`
   );
 }
@@ -804,7 +871,15 @@ async function azureCheck() {
   );
 }
 
-/** 5. Delete refused while planted; retire; a written file holds its token; a refused one frees it. */
+/** Saves agent A's sensors as one disabled smb share serving `decoy`'s credentials file: the API's answer. */
+async function saveShare(decoy) {
+  return call(`/api/v1/agents/${state.a.id}/sensors`, {
+    method: "PUT",
+    body: { sensors: [{ kind: "smb", enabled: false, config: { port: SHARE_PORT, share: "Finance", files: [{ name: "aws-keys.csv", token_id: decoy.id }] } }] },
+  });
+}
+
+/** 5. Delete refused while planted; retire; a written file holds its token; a share and a breadcrumb never share a key; a refused one frees it; a delete clears. */
 async function onePlaceCheck() {
   const aws = await awsDecoy();
   const awsBc = await awsCrumb();
@@ -825,6 +900,16 @@ async function onePlaceCheck() {
   // Its file was written: the key may have been copied, so the token stays held.
   const held = await plantCall("aws_profile", join(A_HOME, ".aws", "credentials.bak"), aws);
   assert(held.status === 409 && held.body?.error === "cloud_token_in_use", `a second plant of the retired key: ${held.status} ${clip(held.text)}`);
+  // Nor served as a share's decoy file.
+  const shared = await saveShare(aws);
+  assert(shared.status === 409 && shared.body?.error === "cloud_token_in_use", `a share serving the held key: ${shared.status} ${clip(shared.text)}`);
+  // A key a share serves is not planted.
+  const served = await makeDecoy("aws", "served");
+  const serving = await saveShare(served);
+  assert(serving.status === 200, `a share serving a new key: ${serving.status} ${clip(serving.text)}`);
+  const plantServed = await plantCall("aws_profile", join(A_HOME, ".aws", "credentials.backup"), served);
+  assert(plantServed.status === 409 && plantServed.body?.error === "cloud_token_in_use", `a plant of a served key: ${plantServed.status} ${clip(plantServed.text)}`);
+  await api(`/api/v1/agents/${state.a.id}/sensors`, { method: "PUT", body: { sensors: [] } });
 
   // Refused before it was written: once ended, its token is free.
   const fresh = await makeDecoy("aws", "refused first");
@@ -847,14 +932,34 @@ async function onePlaceCheck() {
   assert(theirsAfter.bytes.equals(theirsBefore.bytes) && theirsAfter.mtimeNs === theirsBefore.mtimeNs && mode(theirs) === 0o644, "their file changed");
   const again = await plantAndWait("aws_profile", join(A_HOME, ".aws", "credentials.prev"), fresh);
   assertAwsFile(again.path, again.username, fresh);
+
+  // A cloud token whose breadcrumbs are all final may be deleted; its key leaves their stored files (read in the sweep).
+  const gone = await makeDecoy("aws", "deleted");
+  const goneCrumb = await plantAndWait("aws_profile", join(A_HOME, ".aws", "credentials.save"), gone);
+  await api(`/api/v1/breadcrumbs/${goneCrumb.id}/retire`, { method: "POST" });
+  assert((await crumbIn(goneCrumb.id, ["retired", "retire_refused"])).state === "retired", "the breadcrumb of the token to delete was not retired");
+  const deleted = await api(`/api/v1/tokens/${gone.id}?hard=true`, { method: "DELETE" });
+  assert(deleted.deleted === "hard", `the hard delete answered ${clip(JSON.stringify(deleted))}`);
+  assert((await call(`/api/v1/tokens/${gone.id}`)).status === 404, "the deleted token is still there");
+  const orphan = await crumbNow(goneCrumb.id);
+  assert(orphan.cloud?.status === "missing", `the breadcrumb of the deleted token shows its token ${orphan.cloud?.status}`);
+  state.deletedToken = gone.id;
+  state.contentCleared = goneCrumb.id;
+  state.contentKept = awsBc.id;
   return (
     `hard delete of the planted AWS token: 409 cloud_token_planted, the token kept; both retired, their files gone; ` +
-    `the retired key planted again: 409 cloud_token_in_use; a new key over their file: refused exists_not_ours, ` +
-    `then ${ended.state}, their file unchanged; the same key at ${rel(again.path)}: planted, it holds the key`
+    `the retired key planted again: 409 cloud_token_in_use, served by a share: 409 cloud_token_in_use; a key a share serves ` +
+    `planted: 409 cloud_token_in_use; a new key over their file: refused exists_not_ours, ` +
+    `then ${ended.state}, their file unchanged; the same key at ${rel(again.path)}: planted, it holds the key; ` +
+    `a token whose breadcrumb is retired: hard deleted, its breadcrumb's cloud token missing`
   );
 }
 
-/** 7. Thirteen verified uses, twelve sources: ten alerts, one per source, up to the ceiling. */
+/**
+ * 7. Thirteen verified uses, twelve sources: ten alerts, one per source, up
+ * to the key_used rule's ceiling. The ordinary throttle alone would let
+ * ORDINARY_TOKEN_CEILING through (the API runs with it).
+ */
 async function throttleCheck() {
   const decoy = await makeDecoy("aws", "throttle");
   const sources = Array.from({ length: 12 }, (_, i) => `203.0.113.${101 + i}`);
@@ -876,12 +981,15 @@ async function throttleCheck() {
   }
   const alertedIds = new Set(made.filter((i) => !i.throttled).map((i) => i.id));
   const alerts = () => received.filter((r) => r.json?.kind === "incident" && r.json?.tokenId === decoy.id);
-  await waitUntil("ten webhook alerts", 20_000, () => alerts().length >= 10);
+  await waitUntil("ten webhook alerts", 20_000, () => alerts().length >= KEY_USED_FORCED_PER_HOUR);
   await sleep(3_000);
   const got = alerts();
-  assert(got.length === 10, `${got.length} webhook alerts for the token, not 10`);
+  assert(got.length === KEY_USED_FORCED_PER_HOUR, `${got.length} webhook alerts for the token, not ${KEY_USED_FORCED_PER_HOUR}`);
   assert(got.every((r) => alertedIds.has(r.json.incidentId)), "an alert names an incident marked throttled");
-  return `13 key_used (sources .101-.112, .101 twice): ${alertedIds.size} alerted, one per source; the repeat and the 11th and 12th sources throttled; 10 webhook alerts`;
+  return (
+    `13 key_used (sources .101-.112, .101 twice): ${alertedIds.size} alerted, one per source, with the ordinary ceiling at ` +
+    `${ORDINARY_TOKEN_CEILING} a token a minute; the repeat and the 11th and 12th sources throttled; ${got.length} webhook alerts`
+  );
 }
 
 // ---------------------------------------------------------------- the sweep
@@ -908,8 +1016,10 @@ const holds = (source, forms) => {
 };
 
 /**
- * An agent answer with each cloud breadcrumb's planted_credential content
- * taken out: `{ rest, contents: [{ crumbId, content }] }`; `rest` is the
+ * An agent answer with the places a cloud key is expected taken out: each
+ * cloud breadcrumb's planted_credential content (`contents: [{ crumbId,
+ * content }]`) and each decoy file a sensor serves for a cloud token of the
+ * run (`served: [{ tokenId, content }]`, check 5's share); `rest` is the
  * answer's text without them (the raw text when it is not JSON).
  */
 function splitExpected(body) {
@@ -920,6 +1030,7 @@ function splitExpected(body) {
     return { rest: body, contents: [] };
   }
   const contents = [];
+  const served = [];
   if (json && Array.isArray(json.sensors)) {
     for (const s of json.sensors) {
       const id = s?.config?.breadcrumb_id;
@@ -927,9 +1038,14 @@ function splitExpected(body) {
         contents.push({ crumbId: id, content: s.config.content });
         s.config.content = "<expected>";
       }
+      for (const f of Array.isArray(s?.config?.files) ? s.config.files : []) {
+        if (typeof f?.artifact_of !== "string" || !state.decoys.has(f.artifact_of)) continue;
+        served.push({ tokenId: f.artifact_of, content: Buffer.concat([Buffer.from(f.text ?? ""), Buffer.from(f.data ?? "", "base64")]) });
+        f.text = f.data = "<expected>";
+      }
     }
   }
-  return { rest: Buffer.from(JSON.stringify(json)), contents };
+  return { rest: Buffer.from(JSON.stringify(json)), contents, served };
 }
 
 /** 6. Each ingest secret in its three forms; then every place is searched, the database once the API has stopped. */
@@ -954,7 +1070,7 @@ async function sweepCheck() {
   for (const path of ["/api/v1/incidents?limit=500", "/api/v1/incidents?limit=50", "/api/v1/breadcrumbs", "/api/v1/agents", "/api/v1/tokens", "/api/v1/alert-channels"]) {
     await api(path);
   }
-  for (const id of state.decoys.keys()) await api(`/api/v1/tokens/${id}`);
+  for (const id of state.decoys.keys()) if (id !== state.deletedToken) await api(`/api/v1/tokens/${id}`);
   const all = await api("/api/v1/incidents?limit=500");
   for (const i of all) await api(`/api/v1/incidents/${i.id}`);
   let audits = 0;
@@ -985,9 +1101,17 @@ async function sweepCheck() {
   // The agent's answers: a key secret only in its own breadcrumb's content.
   const answersRest = [];
   let carried = 0;
+  let servedFiles = 0;
   for (const t of agentTraffic) {
-    const { rest, contents } = splitExpected(t.body);
+    const { rest, contents, served } = splitExpected(t.body);
     answersRest.push(rest);
+    for (const { tokenId, content } of served) {
+      servedFiles++;
+      const own = state.decoys.get(tokenId).key.pasted;
+      for (const s of secrets) {
+        if (s.secret !== own && holds(content, s.forms)) failures.push(`a decoy file of token ${tokenId} holds ${s.what} not its own`);
+      }
+    }
     for (const { crumbId, content } of contents) {
       const own = state.crumbs.get(crumbId).keySecret;
       if (holds(content, secretForms(own))) carried++;
@@ -1009,10 +1133,32 @@ async function sweepCheck() {
   ];
   for (const logName of logs.keys()) sources.push([`the ${logName} log`, readLog(logName)]);
   const stateFiles = existsSync(A_STATE) ? filesUnder(A_STATE) : [];
+  // A wrong path would make this part of the search pass on nothing.
+  if (!stateFiles.some(([p]) => p.endsWith(join("keys", "host-writes.json")))) {
+    failures.push(`A's state directory ${rel(A_STATE)} holds ${stateFiles.length} files and no keys/host-writes.json: the search is not looking at it`);
+  }
   for (const [p, bytes] of stateFiles) sources.push([`agent A's ${p.slice(A_HOME.length + 1)}`, bytes]);
   for (const p of dbFiles) sources.push([`the database file ${p.slice(TMP.length + 1)}`, readFileSync(p)]);
   for (const [where, source] of sources) {
     for (const s of secrets) if (holds(source, s.forms)) failures.push(`${s.what} in ${where}`);
+  }
+  const undefinedHooks = received.filter((r) => r.raw.toString("utf8").includes("undefined")).length;
+  if (undefinedHooks > 0) failures.push(`${undefinedHooks} webhook request(s) say "undefined"`);
+
+  // A hard-deleted cloud token's breadcrumbs keep no file (check 5); another retired one still does (the control).
+  let contentNote = "no cloud token was hard deleted (check 5 did not run)";
+  if (state.contentCleared) {
+    const db = new DatabaseSync(DB_PATH, { readOnly: true });
+    try {
+      const contentOf = (id) => db.prepare("SELECT content FROM breadcrumbs WHERE id = ?").get(id)?.content;
+      const cleared = contentOf(state.contentCleared);
+      const kept = contentOf(state.contentKept);
+      if (cleared !== null) failures.push(`the deleted token's breadcrumb ${state.contentCleared} still has stored content`);
+      if (typeof kept !== "string" || kept.length === 0) failures.push(`the control breadcrumb ${state.contentKept} has no stored content: the read proves nothing`);
+      contentNote = `the deleted token's breadcrumb has no stored content (null), a retired one of a kept token still has its sealed file`;
+    } finally {
+      db.close();
+    }
   }
   assert(failures.length === 0, [...new Set(failures)].join("; "));
   return (
@@ -1021,7 +1167,8 @@ async function sweepCheck() {
     `${received.length} webhook requests, the logs of ${[...logs.keys()].join(", ")}, the ${stateFiles.length} files of A's state directory, ` +
     `${agentTraffic.length} agent requests, this output, or ${dbFiles.map((p) => p.slice(TMP.length + 1)).join(", ")} read after the API stopped; ` +
     `each key secret is where it is expected and nowhere else: its planted file (${plantedNow.length} still on A hold ${keysInFiles}) and ` +
-    `sensors[n].config.content of its breadcrumb in the agent's heartbeat answers (${carried} times); each ingest secret is found in its module`
+    `sensors[n].config.content of its breadcrumb in the agent's heartbeat answers (${carried} times), or a decoy file a share serves for ` +
+    `its token (${servedFiles} delivered); each ingest secret is found in its module; no webhook says "undefined"; ${contentNote}`
   );
 }
 
