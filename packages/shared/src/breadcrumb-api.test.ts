@@ -5,6 +5,8 @@
 import { describe, expect, it } from "vitest";
 import {
   ABANDONABLE_BREADCRUMB_STATES,
+  CLOUD_PROFILE_NOT_DEFAULT,
+  cloudProfileSchema,
   BREADCRUMB_CLOUD_PROVIDER,
   BREADCRUMB_FILE_NAMES,
   BREADCRUMB_TARGET_KINDS,
@@ -214,5 +216,29 @@ describe("the cloud breadcrumb kinds", () => {
     expect(breadcrumbSchema.safeParse({ ...row, cloud: { ...row.cloud, status: "gone" } }).success).toBe(false);
     // A sensor kind's row has no cloud.
     expect(breadcrumbSchema.parse({ ...row, kind: "ssh_config", cloud: null }).cloud).toBeNull();
+  });
+});
+
+describe("a cloud breadcrumb's profile", () => {
+  it("is never default, in any letter case, for either cloud kind, and says why", () => {
+    for (const kind of ["aws_profile", "azure_profile"] as const) {
+      for (const profile of ["default", "DEFAULT", "Default", "dEfAuLt"]) {
+        const parsed = breadcrumbPlantSchema.safeParse({ kind, path: "/home/alice/.aws/credentials", cloudTokenId: "abcdefabcdef", profile });
+        expect(parsed.success, `${kind} ${profile}`).toBe(false);
+        expect(parsed.error?.issues.map((i) => i.message), `${kind} ${profile}`).toContain(CLOUD_PROFILE_NOT_DEFAULT);
+      }
+      for (const profile of ["default-prod", "defaults", "prod-default", "ops"]) {
+        expect(breadcrumbPlantSchema.safeParse({ kind, path: "/home/alice/.aws/credentials", cloudTokenId: "abcdefabcdef", profile }).success, profile).toBe(true);
+      }
+    }
+    // Every other rule of a profile still holds, with its own words.
+    const upper = cloudProfileSchema.safeParse("Ops");
+    expect(upper.success).toBe(false);
+    expect(upper.error?.issues.map((i) => i.message)).not.toContain(CLOUD_PROFILE_NOT_DEFAULT);
+    expect(cloudProfileSchema.safeParse("x").success).toBe(false);
+    expect(CLOUD_PROFILE_NOT_DEFAULT).toBe(
+      "a decoy profile is never named default: an AWS or Azure CLI or SDK on that host would use it without being asked, " +
+        "and a real user's own calls would raise false alerts",
+    );
   });
 });

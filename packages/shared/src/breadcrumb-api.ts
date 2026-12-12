@@ -7,6 +7,7 @@ import { sensorKindSchema } from "./agent.js";
 import {
   breadcrumbKindSchema,
   breadcrumbUsernameSchema,
+  cloudProfileSchema,
   cloudBreadcrumbKindSchema,
   sensorBreadcrumbKindSchema,
 } from "./breadcrumb.js";
@@ -109,13 +110,14 @@ export type BreadcrumbSensorPlant = z.infer<typeof breadcrumbSensorPlantSchema>;
  * A breadcrumb that carries a cloud decoy's key (`aws_profile`,
  * `azure_profile`): no target, no password field. `cloudTokenId` is an armed
  * `aws_keys` or `azure_config` token that backs no other breadcrumb;
- * `profile`, the profile name in the file, defaults to a generated one.
+ * `profile`, the profile name in the file (never `default`: cloudProfileSchema),
+ * defaults to a generated one.
  */
 export const breadcrumbCloudPlantSchema = z.strictObject({
   kind: cloudBreadcrumbKindSchema,
   path: plantPath,
   cloudTokenId: tokenIdSchema,
-  profile: breadcrumbUsernameSchema.optional(),
+  profile: cloudProfileSchema.optional(),
 });
 export type BreadcrumbCloudPlant = z.infer<typeof breadcrumbCloudPlantSchema>;
 

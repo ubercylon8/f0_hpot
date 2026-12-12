@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import type Database from "better-sqlite3";
 import { getTableName, is, Table } from "drizzle-orm";
 import { afterEach, describe, expect, it } from "vitest";
-import { breadcrumbUsernameSchema, cloudDecoyStatusSchema } from "@f0/deception-shared";
+import { breadcrumbUsernameSchema, cloudDecoyStatusSchema, cloudProfileSchema } from "@f0/deception-shared";
 import { CLOUD_IDENTITY_PATTERN, CLOUD_REGION_PATTERN } from "@f0/deception-tokens-core";
 import { CLOUD_IDENTITY_SHAPES, CLOUD_NAME_LISTS, CLOUD_PROFILE_SHAPES, cloudNames, FORBIDDEN_WORDS } from "../breadcrumbs/wording.js";
 import { createDb, migrate, type Db } from "../db/index.js";
@@ -402,6 +402,8 @@ describe("cloud names", () => {
       (n) => !breadcrumbUsernameSchema.safeParse(n).success || !/^[A-Za-z0-9][A-Za-z0-9._@+-]{0,63}$/.test(n) || FORBIDDEN_WORDS.test(n),
     );
     expect(badProfiles).toEqual([]);
+    // Never default (an operator's own CLI would use it silently): the profile schema refuses it too.
+    expect([...profiles].filter((n) => n.toLowerCase() === "default" || !cloudProfileSchema.safeParse(n).success)).toEqual([]);
     for (const region of [...CLOUD_NAME_LISTS.awsRegions, ...CLOUD_NAME_LISTS.azureLocations]) {
       expect(region).toMatch(CLOUD_REGION_PATTERN);
     }

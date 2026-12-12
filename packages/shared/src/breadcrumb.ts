@@ -65,6 +65,26 @@ export function isCloudBreadcrumbKind(kind: BreadcrumbKind): kind is CloudBreadc
  */
 export const breadcrumbUsernameSchema = z.string().regex(/^[a-z0-9][a-z0-9._-]{1,30}[a-z0-9_-]$/);
 
+/** Why a cloud breadcrumb's profile is never `default` (cloudProfileSchema). */
+export const CLOUD_PROFILE_NOT_DEFAULT =
+  "a decoy profile is never named default: an AWS or Azure CLI or SDK on that host would use it without being asked, " +
+  "and a real user's own calls would raise false alerts";
+
+/**
+ * The profile a cloud breadcrumb (`aws_profile`, `azure_profile`) names in
+ * its file: a breadcrumb user name (breadcrumbUsernameSchema) that is not
+ * `default` in any letter case (CLOUD_PROFILE_NOT_DEFAULT, said first).
+ * The console, the API and every other caller parse it here.
+ */
+export const cloudProfileSchema = z.string().superRefine((profile, ctx) => {
+  if (profile.toLowerCase() === "default") {
+    ctx.addIssue({ code: "custom", message: CLOUD_PROFILE_NOT_DEFAULT });
+    return;
+  }
+  const parsed = breadcrumbUsernameSchema.safeParse(profile);
+  for (const issue of parsed.error?.issues ?? []) ctx.addIssue({ code: "custom", message: issue.message });
+});
+
 /**
  * The file names the console draws from for each kind (it picks one at
  * random; the operator can type any other): ordinary names an administrator

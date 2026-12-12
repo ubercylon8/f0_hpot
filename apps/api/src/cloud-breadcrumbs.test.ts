@@ -12,6 +12,7 @@ import { desc, eq } from "drizzle-orm";
 import type { FastifyInstance, InjectOptions, LightMyRequestResponse } from "fastify";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  CLOUD_PROFILE_NOT_DEFAULT,
   MAX_AGENT_SENSORS,
   breadcrumbListSchema,
   breadcrumbSchema,
@@ -561,6 +562,29 @@ describe("planting a cloud breadcrumb", () => {
       "a breadcrumb that is not retired, orphaned or abandoned carries this cloud token's key: retire it (or abandon its refused retirement) " +
         "first, then delete the token (deleting it now would leave the key planted with nothing watching it)",
     );
+  });
+
+  it("a profile named default, in any letter case, is refused for either kind, saying why; a drawn one is never default", async () => {
+    const s = await setup();
+    for (const provider of ["aws", "azure"] as const) {
+      const cloud = provider === "aws" ? await armedToken(s, "aws") : await armedToken(s, "azure");
+      const kind = provider === "aws" ? {} : { kind: "azure_profile", path: `/home/alice/.azure/sp${++n}.json` };
+      const before = breadcrumbCount(s.db);
+      for (const profile of ["default", "DEFAULT"]) {
+        const res = await plant(s, cloudPlant(cloud.id, { ...kind, profile }));
+        expect(res.statusCode, profile).toBe(400);
+        expect(res.json(), profile).toEqual({ error: "invalid_request", message: `profile: ${CLOUD_PROFILE_NOT_DEFAULT}` });
+      }
+      expect(breadcrumbCount(s.db)).toBe(before);
+      const drawn = await planted(s, cloudPlant(cloud.id, kind));
+      expect(drawn.username.toLowerCase()).not.toBe("default");
+    }
+    // The credentials file the console downloads is written with the drawn profile, never default.
+    const cloud = await armedToken(s, "aws");
+    const file = await inject(s, { method: "GET", url: `/api/v1/tokens/${cloud.id}/cloud/credentials`, headers: s.admin });
+    expect(file.statusCode).toBe(200);
+    expect(file.body).toMatch(/^\[[a-z0-9._-]+\]$/m);
+    expect(file.body).not.toMatch(/^\[default\]$/im);
   });
 
   it("two plants racing on one token: one wins", async () => {
