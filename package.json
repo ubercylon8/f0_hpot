@@ -18,7 +18,7 @@
     "lint": "turbo run lint",
     "typecheck": "turbo run typecheck",
     "test": "turbo run test",
-    "e2e": "node scripts/e2e/pipeline.mjs && node scripts/e2e/security.mjs && pnpm run e2e:ui",
+    "e2e": "node scripts/e2e/pipeline.mjs && node scripts/e2e/security.mjs && node scripts/e2e/honeypots.mjs && pnpm run e2e:ui",
     "e2e:ui": "node scripts/e2e/run-ui.mjs"
   },
   "devDependencies": {
