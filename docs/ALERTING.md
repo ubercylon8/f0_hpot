@@ -382,7 +382,24 @@ honeypot came from (`incidentBreadcrumbSchema` in
 `onTarget` (whether the honeypot was the one the breadcrumb names), and,
 for a user-name link, `passwordCheck` (`no_match`, `nothing_captured` or
 `not_checkable`). A `password` match is `critical`. It never holds a
-password. `webhook` sends it as the `breadcrumb` object; `elasticsearch`
+password. The line the text channels carry is the shared
+`incidentBreadcrumbSentence` (`packages/shared/src/incident.ts`), its
+parts joined by `; `:
+
+- `password`: `Credential from breadcrumb <kind> <id> planted on <host>
+  (<agent id>); the password matched`, with `(NTLM response)` after
+  `matched` for an NTLM proof;
+- `username`: `The user name of breadcrumb <kind> <id> (planted on <host>,
+  <agent id>) was tried; ` then, by `passwordCheck`: `no_match`, `the
+  password did not match the planted one`; `nothing_captured`, `no
+  password was captured to check`; `not_checkable` (or absent, in a link
+  stored before the field existed), `the password could not be checked
+  against the planted one (treat as possibly the planted credential)`;
+- then, when they apply: `used on another honeypot than its target`,
+  `breadcrumb <state>` when it is not `planted`, and for an ambiguous
+  user-name link `more than one breadcrumb had that user name on this
+  target: the live one, else the newest, is named`.
+ `webhook` sends it as the `breadcrumb` object; `elasticsearch`
 adds `breadcrumb` and a `message` line; `loki` adds
 `breadcrumb=<id> breadcrumb_match=<match>` and the line; `syslog` adds the
 parameters `breadcrumb_id`, `breadcrumb_match`, `breadcrumb_agent_id` and

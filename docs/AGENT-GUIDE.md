@@ -933,6 +933,18 @@ renamed, so a crash leaves either the whole file or a `*.tmp` that the
 next start removes. When the spool is read back, only regular files
 matching that exact name pattern are touched; symlinks are not followed.
 
+**Captured credentials are in the spool in clear.** Every trigger is
+written to the spool before it is sent, and a honeypot's report carries
+what it captured: an attempted password (`password`) or an NTLM response
+line (`hashcat`, the fields of `agent/internal/sensors/captured.go`). The
+console takes them out of the event only when it records the incident.
+A spool file is deleted once sent, but deleting it does not overwrite it:
+its bytes can remain in the file system's free blocks, where someone with
+root on the host can recover them, a breadcrumb's password used against
+this honeypot included. Treat a honeypot host's disk as holding captured
+credentials, and use full-disk encryption on it. Sealing the spool's
+entries is planned; there is no date.
+
 **Sending.** Oldest first, one at a time. A `Done` answer (2xx, or a
 definitive 4xx such as 400, 404, 413, 422) deletes the file. A `422` means
 the console refused the report because its token was not given to this
@@ -1135,8 +1147,9 @@ never a substitute for `--uninstall` run on the host itself.
 
 Retiring an agent removes none of the files it wrote. Its breadcrumbs
 become `orphaned`: their files stay on the host, no agent can remove them,
-and the console's answer says how many (`GET /api/v1/breadcrumbs` lists
-their paths). Retire the breadcrumbs first to have the agent remove their
+and the console says how many, in the confirmation before and in the
+answer after; the Breadcrumbs page ("files left on hosts") and
+`GET /api/v1/breadcrumbs?state=orphaned,abandoned` list their paths. Retire the breadcrumbs first to have the agent remove their
 files, or delete them on the host; `host-writes.json` in the state
 directory lists every file the agent wrote.
 

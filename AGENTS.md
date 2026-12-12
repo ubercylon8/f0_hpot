@@ -11,7 +11,7 @@ plus agent-deployed honeypots/sensors, web console, and MCP server.
 
 - `apps/api` — Fastify REST API + Drizzle ORM + SQLite (WAL). Source of truth for tokens, incidents, agents, alert channels, access keys and the audit log; seals stored secrets under the master key.
 - `apps/gateway` — public trigger catcher: HTTP catch-all (artifacts: pixel gifs, redirects) + authoritative DNS server (dns-packet/UDP).
-- `apps/web` — React 19 + Vite + Tailwind console, seven pages (Audit for admins only); signs in with a session cookie, never stores a key.
+- `apps/web` — React 19 + Vite + Tailwind console, eight pages (Audit for admins only); signs in with a session cookie, never stores a key.
 - `apps/mcp` — MCP server (stdio + streamable HTTP) for management/triage.
 - `packages/shared` — zod schemas; single source of truth for API validation and MCP tool definitions; a tokens-core test asserts its token-type enum matches the registry — see the note under invariant 3.
 - `packages/tokens-core` — token type registry. Each token type = `{configSchema, generate(), matchTrigger()}`.
@@ -27,7 +27,7 @@ pnpm test                    # turbo test all
 pnpm typecheck               # tsc --noEmit everywhere
 pnpm dev                     # parallel dev servers
 pnpm e2e                     # the pipeline, security, honeypots and breadcrumbs checks first (self-contained, below), then
-                             # `pnpm e2e:ui`: the Playwright UI suites (7 pages + sign-in). A red UI
+                             # `pnpm e2e:ui`: the Playwright UI suites (every `scripts/e2e/*-ui.mjs`). A red UI
                              # suite cannot keep the pipeline checks from running. The UI
                              # part needs the demo stack running AND seeded:
                              #   F0_E2E_ADMIN=<F0_ADMIN_TOKEN> F0_E2E_ENROLL=<F0_ENROLLMENT_TOKEN> \
@@ -52,21 +52,27 @@ node scripts/e2e/security.mjs   # the release's security claims, 12 checks (docs
                              # alert receiver; also needs the ssh client and Chromium. Its API and
                              # sensors listen on all interfaces while it runs; the rest on 127.0.0.1
 node scripts/e2e/honeypots.mjs  # xfreerdp3, smbclient and OpenSSH against a real agent's rdp, smb and ssh
-                             # sensors, 3 checks (a client not on PATH is a SKIP); self-contained (own
-                             # API and agent, no gateway); needs `pnpm build` and `make -C agent build`.
-                             # Runs itself in a private network namespace (`unshare -rnu`) whose host
-                             # name it sets to ws01 (the clients write it into their NTLM messages);
-                             # needs util-linux unshare, iproute2 ip, hostname and unprivileged user
-                             # namespaces. Where those are missing it exits 2, and so does `pnpm e2e`,
-                             # unless F0_E2E_ALLOW_HOST_NET=1: that runs it on the host's network with
-                             # the API and sensors on all interfaces (disposable runners only), and the
-                             # runner must then be named ws01
+                             # sensors, 3 checks (a client not on PATH is a SKIP, a FAIL with
+                             # F0_E2E_REQUIRE_CLIENTS=1; a run in which no check ran exits non-zero);
+                             # self-contained (own API and agent, no gateway); needs `pnpm build` and
+                             # `make -C agent build`. Runs itself in a private user, network, mount and
+                             # UTS namespace (`unshare -rnmu`, scripts/e2e/netns.mjs) whose host name it
+                             # sets to ws01 (the clients write it into their NTLM messages); `/run` is
+                             # covered by an empty tmpfs and names resolve from files only (a
+                             # bind-mounted nsswitch.conf and /etc/hosts). Needs util-linux unshare and
+                             # mount, iproute2 ip, hostname, unprivileged user namespaces, and an
+                             # /etc/hosts and /etc/nsswitch.conf to cover. Where those are missing it
+                             # exits 2, and so does `pnpm e2e`, unless F0_E2E_ALLOW_HOST_NET=1: that
+                             # runs it on the host's network with the API and sensors on all interfaces
+                             # (disposable runners only), and the runner must then be named ws01
 node scripts/e2e/breadcrumbs.mjs  # two real agents (ws01 plants, srv02 runs ssh, smb and rdp sensors in a
                              # second UTS namespace): breadcrumbs used with ssh, smbclient and xfreerdp3,
-                             # create-only deployments, retire, a file already at the path, roles; 11
-                             # checks (a client not on PATH is a SKIP; `node scripts/e2e/breadcrumbs.mjs 1 4`
-                             # runs some). Self-contained, same build and namespace needs as honeypots.mjs
-                             # (scripts/e2e/netns.mjs), also bash
+                             # create-only deployments, retire, a tampered and a pre-existing file,
+                             # roles; 11 checks (`node scripts/e2e/breadcrumbs.mjs 1 4` runs some). Same
+                             # build, namespace and client rules as honeypots.mjs, also bash; it never
+                             # runs on the host's network (no F0_E2E_ALLOW_HOST_NET): without the
+                             # namespace it exits 2. It also fails when a sweep finds a password or
+                             # this machine's names in its output, logs or the agents' state directories
 node scripts/e2e/breadcrumbs-ui.mjs  # the agent drawer's breadcrumbs and the create-only changes, against
                              # fake agents driven over HTTP; one of the UI suites (needs the demo stack
                              # and F0_E2E_KEY, like the others). No CI job runs the e2e scripts; CI

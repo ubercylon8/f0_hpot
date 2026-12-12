@@ -40,9 +40,10 @@ allow are hidden or disabled, and an action refused by the API shows
 | `operator` | as viewer, plus acknowledge and annotate incidents, manage tokens, agents and alert channels; cannot reveal credentials |
 | `admin` | everything, including access keys, releases and signing keys, and the audit log |
 
-The console has a sidebar with seven pages (Audit appears for
+The console has a sidebar with eight pages (Audit appears for
 administrators only); press `?` anywhere for keyboard shortcuts (`1–6`
-jump between the pages from Dashboard to Settings, skipping Audit; `/`
+jump to Dashboard, Tokens, Incidents, Agents, Alert Channels and
+Settings, skipping Breadcrumbs and Audit; `/`
 focuses the search box).
 
 - **Dashboard** – posture at a glance: unacknowledged/24h/7d counters,
@@ -58,13 +59,17 @@ focuses the search box).
   **ack selected** in one shot; click a row for the raw event JSON and
   triage notes. Severity colors: solid red = critical (a planted
   credential used against a honeypot; only the API sets it), red = high,
-  amber = medium, blue = low.
+  amber = medium, blue = low. An incident linked to a breadcrumb carries
+  a mark, "breadcrumb: confirmed" or "breadcrumb: likely", and its detail
+  says which breadcrumb ([What an incident shows](#breadcrumbs)).
   An incident reported by an agent names the reporting host, with a link
   to it on the Agents page. A captured password or NTLM hash is not shown:
   the event says "password captured (N characters)", and an analyst or
   admin can press **Reveal** to see the value. Every reveal is recorded in
-  the audit log. Values are deleted after 30 days by default; after that
-  the incident shows them as expired.
+  the audit log. Copying a revealed value puts it on your clipboard, and
+  the console does not clear it: when the value is hidden, it says the
+  clipboard still holds it. Values are deleted after 30 days by default;
+  after that the incident shows them as expired.
 - **Agents** – fleet table (status, sensors, last seen). **Add agent**
   gives a copy-paste install one-liner. Click a row for the drawer: memo,
   sensor editor (*save & deploy* lands on the next heartbeat), the
@@ -94,8 +99,18 @@ focuses the search box).
   working immediately (its past incidents are kept), and on its next
   heartbeat it learns it was retired and shuts its sensors down — but the
   service stays installed on the host until you run its binary with
-  `--uninstall` there yourself. Release binaries and Ed25519 signing keys
+  `--uninstall` there yourself. The retire confirmation (one agent or
+  several) counts the agent's breadcrumbs not yet retired: their files
+  stay on the host, and once the agent is retired no agent can remove
+  them, so retire them first. Release binaries and Ed25519 signing keys
   live here too.
+- **Breadcrumbs** – every agent's breadcrumbs, newest first, with the
+  host each was planted on, filtered by state; **files left on hosts**
+  shows the orphaned and abandoned ones, whose files stay on their hosts
+  for you to remove there. Retire, abandon and reveal are offered on rows
+  whose agent still exists, as in the agent's drawer. When more match than
+  the list holds, it says "the newest N of T". See
+  [Breadcrumbs](#breadcrumbs).
 - **Alert Channels** – webhook / email / syslog / Elasticsearch / Loki.
   Every channel has **edit**, a **test** button, and an enable switch
   (disabling resets the failure counter); failing channels show a failure
@@ -314,9 +329,10 @@ are not recorded, and the list says so.
 | abandoned | An operator gave up a refused removal: the file stays on the host |
 
 **Reveal** (analyst or admin) shows the password in a dialog, and it is
-gone when the dialog closes. Every reveal is in the audit log (never the
-password), and reveals are limited to 30 a minute together with the
-incident reveal.
+gone when the dialog closes. A copied password stays on the clipboard:
+closing the dialog says so, and the console does not clear it. Every
+reveal is in the audit log (never the password), and reveals are limited
+to 30 a minute together with the incident reveal.
 
 **Retire** (operator or admin) asks the agent to remove the file: the
 breadcrumb shows "removal requested" until the agent confirms. The agent
@@ -328,19 +344,38 @@ names them.
 
 **What an incident shows.** When a breadcrumb's password is used against
 any honeypot (an SSH login, or an NTLM response over SMB or RDP that the
-password computes), the incident is **critical**. A user name alone (an
-`.rdp` breadcrumb, a wrong password, the `http_login` honeypot, which does
-not capture the password) makes a *likely* link and leaves the severity as
-the sensor set it; the link then says whether a captured password was
-checked against the planted one and did not match, none was captured, or
-it could not be checked (treat that as possibly the planted credential).
-The console's incident panel shows the severity; the link itself (which
-breadcrumb, planted on which host, matched by password or by user name,
-confirmed or likely) is in the API's incident
-(`breadcrumb` in `GET /api/v1/incidents/:id`), in the MCP tool
-`get_incident_detail`, and in every alert, for example `Credential from
-breadcrumb ssh_config <id> planted on ws01 (<agent id>); the password
-matched`.
+password computes), the incident is **critical** and the link is
+*confirmed*. A user name alone (an `.rdp` breadcrumb, a wrong password,
+the `http_login` honeypot, which does not capture the password) makes a
+*likely* link on the honeypot the breadcrumb names, and leaves the
+severity as the sensor set it.
+
+In the Incidents list a linked incident carries a mark, "breadcrumb:
+confirmed" or "breadcrumb: likely". Its detail says the link in the words
+the alerts use, followed by **show this breadcrumb**, which opens its row
+on the Breadcrumbs page:
+
+- confirmed: `Credential from breadcrumb <kind> <id> planted on <host>
+  (<agent id>): the password matched` (`the password matched (NTLM
+  response)` for SMB and RDP);
+- likely: `The user name of breadcrumb <kind> <id> (planted on <host>,
+  <agent id>) was tried: ` and then what the password check found:
+  - `the password did not match the planted one`: a captured password or
+    NTLM response was compared with the breadcrumb's and did not match;
+  - `no password was captured to check`: the event carried none;
+  - `the password could not be checked against the planted one (treat as
+    possibly the planted credential)`: one was captured but could not be
+    compared (it did not parse, or the breadcrumb's stored password cannot
+    be used). Treat it as the planted credential until you know otherwise.
+
+Notes follow when they apply: the credential was used on another honeypot
+than the breadcrumb's target, the breadcrumb is no longer `planted` (it
+still attributes when retired, orphaned or abandoned), or, for a likely
+link, more than one breadcrumb had that user name on the target. The same
+link is the `breadcrumb` object of the API's incident
+(`GET /api/v1/incidents` and `/incidents/:id`) and of
+`get_incident_detail`, and is in every alert
+([`docs/ALERTING.md`](ALERTING.md#alert-payload)).
 
 ## 5. Alerting
 
@@ -397,7 +432,11 @@ Tools available to the LLM: `list_tokens`, `create_token`, `revoke_token`,
 `list_agents`, `list_breadcrumbs` and `get_platform_stats`. `revoke_token`
 stops a token from detecting anything (its incident history is kept);
 `create_token` can create any token type, a website clone included;
-`list_breadcrumbs` lists breadcrumbs and their states, never a password. No
+`list_breadcrumbs` lists breadcrumbs and their states, never a password,
+optionally for one agent (`agentId`) or some states (`state`, e.g.
+`["orphaned", "abandoned"]` for files left on hosts), and answers
+`{ breadcrumbs, total, cut, note? }`: at most 500, newest first, `cut`
+saying whether some were left out. No
 tool hard-deletes a token or an incident, retires an agent, changes a
 sensor or a channel, plants, retires or reveals a breadcrumb, or reveals
 a captured credential, and an id the model passes is checked

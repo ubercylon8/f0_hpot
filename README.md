@@ -60,7 +60,7 @@ protected, how, and what is not.
 |---|---|
 | `apps/gateway` | Public trigger catcher — HTTP catch-all, authoritative DNS, SMTP. The only thing that *should* face the internet, and the only component whose input is attacker-controlled. |
 | `apps/api` | Trigger authority and source of truth: tokens, incidents, agents, alert channels, access keys and roles, the audit log. Fastify + Drizzle + SQLite (WAL). |
-| `apps/web` | React 19 + Vite + Tailwind console: dashboard, tokens, incidents, agents, alert channels, audit, settings. |
+| `apps/web` | React 19 + Vite + Tailwind console: dashboard, tokens, incidents, agents, breadcrumbs, alert channels, audit, settings. |
 | `apps/mcp` | MCP server over stdio and streamable HTTP — 9 management and triage tools for an LLM client. |
 | `agent/` | Go endpoint agent: enroll, heartbeat, fleet-managed sensors. Runs as a systemd unit or a Windows SCM service, with Ed25519-signed self-update and a 5-platform cross-build. |
 | `packages/tokens-core` | The 16 token types, each a single `TokenTypeDefinition` pairing `generate()` with the `matchTrigger()` that detects it. |

@@ -485,7 +485,8 @@ history, and otherwise it has to be deleted in the database by hand.
   and up to 32 request headers (an `Authorization` or `Cookie` header a
   client sends to a token URL included), each cut to 1 024 characters.
 - The agent's on-disk spool, which holds each trigger unredacted until it
-  is sent ([Agent trust](#agent-trust)).
+  is sent, and whose deleted files can stay in the disk's free blocks
+  ([Known limits](#known-limits)).
 
 ## Breadcrumbs
 
@@ -1108,9 +1109,24 @@ nobody assumes it is.
   key-creation route has no limit of its own beyond the general one.
 - **Incident searches are logged.** The `?q=` text of an incident search
   appears in the API's request log (it is the operator's own input).
-- **The agent's spool holds unredacted triggers**, credentials an attacker
-  typed included, until they are sent. It is limited to the agent's
-  account and is not encrypted.
+- **A honeypot host's disk holds the credentials its honeypots
+  captured.** Before it sends a trigger, the agent writes the whole
+  report to its spool (`<state dir>/spool/`, a file `0600` written to a
+  temporary file, synced and renamed; `agent/internal/spool/spool.go`),
+  on every trigger, and the report carries a captured password
+  (`password`) or NTLM response line (`hashcat`) in clear
+  (`agent/internal/sensors/captured.go`): the console's vault split
+  happens only at ingest. The file is deleted once the console has
+  answered for it (or after 7 days unsent), but deleting does not
+  overwrite it, and its bytes can stay in the file system's free blocks.
+  Someone with root on a honeypot host can therefore recover the
+  credentials captured there, a breadcrumb's password that was used
+  against it included. Until the spool's entries are sealed (planned, not
+  scheduled): treat a honeypot host's disk as holding captured
+  credentials, and use full-disk encryption on it. A breadcrumb's password
+  is made for that breadcrumb alone and opens no real account, and
+  retiring the breadcrumb does not remove a use already written to a
+  honeypot host's disk.
 - **The SSH library's own goroutines are outside the sensor's panic
   guard.** A panic there would stop the agent.
 - **Self-update compares with the running version only.** An agent
@@ -1160,8 +1176,10 @@ nobody assumes it is.
   afterwards is not prevented, and the file then lands where the directory
   now is. A replace or a removal checks the file and then renames or
   deletes it: in between, a writer of that directory can swap the name.
-- **On Windows the writer's steps were compiled, not run**: a file's owner
-  is the agent's account, with the folder's inherited permissions.
+- **On Windows a file's owner is the agent's account**, with the folder's
+  inherited permissions. The writer's Go tests have run on Windows as a
+  test binary (no enrolled agent); an agent writing through it there has
+  not.
 - **The agent knows its files by path and content.** A file holding the
   recorded bytes at a recorded path is taken as the agent's own, whoever
   put it there. The manifest is a file readable by the agent's account,
@@ -1198,7 +1216,9 @@ nobody assumes it is.
   console shows the token's status beside the breadcrumb. Its credential
   still attributes.
 - **An orphaned breadcrumb's file stays on its host**: no agent is left to
-  remove it.
+  remove it. The console's Breadcrumbs page lists these, and abandoned
+  ones, as files left on hosts, and the confirmation to retire an agent
+  counts the breadcrumbs it would leave.
 - **Run one API process per database.** A second process with another
   master key keys the breadcrumbs' HMACs to itself at its start, and the
   first then attributes none of them (it logs a warning).
@@ -1226,11 +1246,15 @@ query and information classes the share answers are written from the
 specification, and `FSCTL_VALIDATE_NEGOTIATE_INFO` is covered by a unit
 test only); a client that starts with Kerberos; any client other than
 `xfreerdp3`, `smbclient` and OpenSSH; the agent's key store on Windows.
-For host writes and breadcrumbs: the writer on Windows (junctions,
-cloud-synced folders such as OneDrive's, renames and inherited
-permissions) and on macOS (`/private` and APFS case folding); the writer
-running as the real root user (the change of owner is tested through a
-hook); a real full disk; NTLMv1 from a real client.
+For host writes and breadcrumbs: the writer's Go test suite ran on an
+isolated Windows machine as a test binary (140 passed, 1 skipped), with
+no enrolled agent. Not exercised: macOS (`/private` and APFS case
+folding); an agent running as root writing into another account's home
+(the `/home/<name>` and `/root` branches, and the change of owner to
+that account); an agent not running as root; cloud-synced folders on
+Windows (OneDrive's); a full disk; NTLMv1 with extended session security
+from a real client; `net.exe` given a quoted password that starts with
+`-` or `?`; `mstsc` opening a planted `.rdp` file (FreeRDP did).
 
 ## How to verify
 
