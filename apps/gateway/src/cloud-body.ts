@@ -41,7 +41,11 @@ import { isTokenId } from "./candidates.js";
 /** How long a cloud body may take to arrive, from the first byte read. Past it: 408, `incomplete`. */
 export const CLOUD_BODY_DEADLINE_MS = 10_000;
 
-/** Cloud bodies read at once, across the process. One more is answered 503, `incomplete`, unread. */
+/**
+ * Cloud bodies read at once, across the process. One more is answered 503,
+ * `incomplete`, unread. With CLOUD_BODY_LIMIT (256 KiB) each, the bodies
+ * held at once take at most 16 MiB.
+ */
 export const MAX_CLOUD_BODIES_IN_FLIGHT = 64;
 
 /**

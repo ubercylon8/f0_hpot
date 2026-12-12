@@ -35,8 +35,13 @@ export const CLOUD_TOKEN_PROVIDER = { aws_keys: "aws", azure_config: "azure" } a
 >;
 export type CloudTokenType = keyof typeof CLOUD_TOKEN_PROVIDER;
 
-/** The most bytes of a cloud event body the gateway reads (64 KiB); a longer one is refused. */
-export const CLOUD_BODY_LIMIT = 64 * 1024;
+/**
+ * The most bytes of a cloud event body the gateway reads (256 KiB); a
+ * longer one is refused. It is EventBridge's own largest event, so no
+ * genuine AWS event is over it: a thief cannot strip their event's facts
+ * (caller, time, key id, eventID) by making their call's record larger.
+ */
+export const CLOUD_BODY_LIMIT = 256 * 1024;
 
 /** AWS: the header the EventBridge connection sends the token's secret in (API key authorization). */
 export const CLOUD_SECRET_HEADER = "x-api-key";

@@ -499,17 +499,18 @@ describe("the cloud paths over HTTP", () => {
     await settled();
   });
 
-  it("a 65 KiB body is refused 413 and the event says too_large", async () => {
+  it("a body of 256 KiB + 1 byte is refused 413 and the event says too_large", async () => {
+    expect(CLOUD_BODY_LIMIT).toBe(256 * 1024);
     const s = await start();
     try {
-      const a = await post(s.port, `/${ID}/aws`, "x".repeat(65 * 1024), { [CLOUD_SECRET_HEADER]: "abc" });
+      const a = await post(s.port, `/${ID}/aws`, "x".repeat(CLOUD_BODY_LIMIT + 1), { [CLOUD_SECRET_HEADER]: "abc" });
       expect(a.status).toBe(413);
       expect(a.head.toLowerCase()).toContain("connection: close");
       await vi.waitFor(() => expect(s.events).toHaveLength(1));
       expectValid(s.events[0]);
       expect(detailOf(s.events[0])).toEqual({ cloud: { provider: "aws", body: "too_large" }, cloud_secret: "abc" });
 
-      // A Content-Length of 65 537 is answered before any byte of the body is sent.
+      // A Content-Length of 262 145 is answered before any byte of the body is sent.
       const ex = open(s.port, head("POST", `/${ID}/azure/abc`, { "Content-Length": CLOUD_BODY_LIMIT + 1 }), { hold: true });
       const early = await ex.answer;
       expect(early.status).toBe(413);
@@ -814,7 +815,7 @@ describe("the cloud paths over HTTP", () => {
       expect(a.status).toBe(200);
       const z = await post(s.port, `/${ID}/azure/abc`, hostile.replace('"detail"', '"other"'));
       expect(z.status).toBe(200);
-      // A body nested as deep as 64 KiB allows: parsed or refused, never thrown, and nothing taken.
+      // A body nested as deep as CLOUD_BODY_LIMIT (256 KiB) allows: parsed or refused, never thrown, and nothing taken.
       const depth = (CLOUD_BODY_LIMIT - 2) >> 1;
       const arrays = "[".repeat(depth) + "]".repeat(depth);
       const levels = Math.floor((CLOUD_BODY_LIMIT - 2) / 11);
@@ -1022,8 +1023,8 @@ function fuzzInputs(seed: number, count: number, mutated: number): Buffer[] {
   const rnd = prng(seed);
   const int = (n: number) => Math.floor(rnd() * n);
   const pick = <T,>(xs: readonly T[]): T => xs[int(xs.length)]!;
-  const MAX = 70 * 1024;
-  /** Mostly short, sometimes up to 70 KiB. */
+  const MAX = 260 * 1024;
+  /** Mostly short, sometimes up to 260 KiB (past CLOUD_BODY_LIMIT). */
   const size = () => Math.floor(MAX * rnd() ** 4);
   const str = (): string => {
     switch (int(6)) {

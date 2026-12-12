@@ -73,7 +73,8 @@ describe("cloud constants", () => {
       expect(tokenTypeSchema.options).toContain(type);
       expect(cloudProviderSchema.options).toContain(provider);
     }
-    expect(CLOUD_BODY_LIMIT).toBe(64 * 1024);
+    // EventBridge's own largest event: no genuine AWS event is over it.
+    expect(CLOUD_BODY_LIMIT).toBe(256 * 1024);
     expect(CLOUD_SECRET_HEADER).toBe("x-api-key");
     expect(CLOUD_SECRET_MAX).toBe(256);
     expect(CLOUD_FIELD_CAPS).toEqual({ short: 64, name: 128, text: 256, userAgent: 1024 });
