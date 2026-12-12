@@ -132,9 +132,10 @@ function refList(indent: string, refs: readonly string[]): string {
 /**
  * The most events a second an AWS module's API destination posts to the
  * gateway (its `invocation_rate_limit_per_second`; EventBridge's default is
- * 300). Above it EventBridge queues the events and retries them; it does
- * not drop them. It bounds what one stolen key can make the gateway and
- * the API take in.
+ * 300). Above it EventBridge queues the events and retries them for up
+ * to 24 hours (its default retry policy), then drops them: the module sets
+ * no dead-letter queue. It bounds what one stolen key can make the gateway
+ * and the API take in.
  */
 export const AWS_INVOCATION_RATE_LIMIT = 5;
 
@@ -291,13 +292,16 @@ ${regions}
 #   forward only this user's.
 # - At most ${AWS_INVOCATION_RATE_LIMIT} events a second are posted to the address below (the
 #   API destination's invocation_rate_limit_per_second), so a burst of calls
-#   with the key cannot flood it. EventBridge keeps the rest and retries
-#   them (by default for up to 24 hours): they arrive late, not never.
+#   with the key cannot flood it. EventBridge queues the rest and retries
+#   them for up to 24 hours, then drops them: there is no dead-letter queue.
 #
 # What it holds:
 # - The Terraform state file holds both secrets: the access key's secret, and
 #   the secret the EventBridge connection presents to the address below. Keep
 #   the state where you keep other secrets.
+# - EventBridge keeps the connection's API key (the ingest secret) in a
+#   Secrets Manager secret in this account: anyone who can read that secret
+#   can forge a key_used, as anyone who has the state can.
 # - Deleting the token in the console removes nothing here: run
 #   terraform destroy as well. Otherwise the user and its access key (which
 #   has no end date) outlive the token, and EventBridge keeps posting events

@@ -363,12 +363,25 @@ describe("the AWS module", () => {
 
       const destination = block(m, `resource "aws_cloudwatch_event_api_destination" "${label}"`);
       expect(destination, label).toMatch(/http_method\s+= "POST"/);
-      // At most 5 events a second reach the gateway; EventBridge holds and retries the rest.
+      // At most 5 events a second reach the gateway; EventBridge retries the rest for up to 24 hours, then drops
+      // them: the target has no dead-letter queue.
       expect(destination, label).toMatch(/^ {2}invocation_rate_limit_per_second\s+= 5$/m);
       expect(m).toContain("# - At most 5 events a second are posted to the address below");
+      expect(m).toContain(
+        "#   with the key cannot flood it. EventBridge queues the rest and retries\n" +
+          "#   them for up to 24 hours, then drops them: there is no dead-letter queue.",
+      );
+      expect(m).not.toMatch(/late, not never|does not drop/);
+      // Where the ingest secret is held besides the state.
+      expect(m).toContain(
+        "# - EventBridge keeps the connection's API key (the ingest secret) in a\n" +
+          "#   Secrets Manager secret in this account: anyone who can read that secret\n" +
+          "#   can forge a key_used, as anyone who has the state can.",
+      );
       expect(destination, label).toMatch(new RegExp(`connection_arn\\s+= aws_cloudwatch_event_connection\\.${label}\\.arn`));
 
       const target = block(m, `resource "aws_cloudwatch_event_target" "${label}"`);
+      expect(target, label).not.toMatch(/dead_letter_config/);
       expect(target, label).toMatch(new RegExp(`rule\\s+= aws_cloudwatch_event_rule\\.${label}\\.name`));
       expect(target, label).toMatch(new RegExp(`arn\\s+= aws_cloudwatch_event_api_destination\\.${label}\\.arn`));
       expect(target, label).toMatch(/role_arn = aws_iam_role\.events\.arn/);
