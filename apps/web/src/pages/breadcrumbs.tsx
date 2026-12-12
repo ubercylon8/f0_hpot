@@ -28,9 +28,11 @@ function statesOf(param: string | null): readonly BreadcrumbState[] | undefined 
 /**
  * Every agent's breadcrumbs, newest first: where an orphaned breadcrumb
  * (its agent removed) or an abandoned one (its removal given up) can still
- * be found, with the host its file stays on. Read-only apart from the
- * drawer's own actions (Retire, Abandon, Reveal), offered for rows whose
- * agent still exists. `?agent=` narrows to one agent, `?state=` to a state,
+ * be found, with the host its file stays on, or may. Read-only apart from
+ * the drawer's own actions: Reveal is offered on every row, orphaned ones
+ * included (the password stays in the vault); Retire and Abandon need the
+ * agent, and are offered only while it exists. `?agent=` narrows to one
+ * agent, `?state=` to a state,
  * `?breadcrumb=` marks one row (an incident's link).
  */
 export function BreadcrumbsPage() {

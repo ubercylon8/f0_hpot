@@ -570,7 +570,16 @@ export const api = {
     request<{ reenrollUntil: string }>(`/agents/${agentId}/reenroll`, { method: "POST" }),
   patchAgent: (id: string, memo: string | null) =>
     request(`/agents/${id}`, { method: "PATCH", body: JSON.stringify({ memo }) }),
-  deleteAgent: (id: string) => request(`/agents/${id}`, { method: "DELETE" }),
+  /**
+   * Retire an agent (agents:write). The answer says how many of its
+   * breadcrumbs were orphaned (their files stay on its host); a count that
+   * is missing or not a count reads as null.
+   */
+  deleteAgent: async (id: string): Promise<{ breadcrumbsOrphaned: number | null }> => {
+    const r = await request<unknown>(`/agents/${encodeURIComponent(id)}`, { method: "DELETE" });
+    const n = typeof r === "object" && r !== null ? (r as { breadcrumbsOrphaned?: unknown }).breadcrumbsOrphaned : undefined;
+    return { breadcrumbsOrphaned: typeof n === "number" && Number.isSafeInteger(n) && n >= 0 ? n : null };
+  },
   deployToAgent: (agentId: string, tokenId: string, targetDir: string) =>
     request<{ id: string }>(`/agents/${agentId}/deploy`, {
       method: "POST",
@@ -598,9 +607,20 @@ export const api = {
       total: total !== null && /^\d{1,9}$/.test(total) ? Number(total) : null,
     };
   },
-  /** The breadcrumbs `agentId` planted, newest first; never a password. */
-  listAgentBreadcrumbs: async (agentId: string): Promise<Breadcrumb[]> =>
-    parsedAnswer(breadcrumbListSchema, await request<unknown>(`/agents/${encodeURIComponent(agentId)}/breadcrumbs`)),
+  /**
+   * The breadcrumbs `agentId` planted, never a password: those not in a
+   * final state first, then the final ones, each newest first, at most 500;
+   * `total` is how many the agent has (`x-total-count`), null when the API
+   * did not say.
+   */
+  listAgentBreadcrumbs: async (agentId: string): Promise<{ rows: Breadcrumb[]; total: number | null }> => {
+    const res = await response(`/agents/${encodeURIComponent(agentId)}/breadcrumbs`);
+    const total = res.headers.get("x-total-count");
+    return {
+      rows: parsedAnswer(breadcrumbListSchema, await res.json()),
+      total: total !== null && /^\d{1,9}$/.test(total) ? Number(total) : null,
+    };
+  },
   /**
    * Plant a breadcrumb (agents:write). The API generates its password and
    * answers the row without it. Throws ApiError naming the refusal in `code`
@@ -621,9 +641,11 @@ export const api = {
       await request<unknown>(`/breadcrumbs/${encodeURIComponent(id)}/retire`, { method: "POST" }),
     ),
   /**
-   * Give up a refused retirement (agents:write): the breadcrumb turns
-   * `abandoned`, final; its file stays on the host. `note` says so, in the
-   * API's words with the refusal's text (the agent's).
+   * Give up a retirement that was refused or never confirmed (agents:write;
+   * from `retire_refused` or `retiring`): the breadcrumb turns `abandoned`,
+   * final; its file stays on the host, or may. `note` says so in the API's
+   * words, with the refusal's code (`unconfirmed` from `retiring`), never
+   * the agent's text: that stays in the breadcrumb's `stateError`.
    */
   abandonBreadcrumb: async (id: string): Promise<BreadcrumbAbandon> =>
     parsedAnswer(

@@ -11,6 +11,7 @@ import {
   BREADCRUMB_TARGET_KINDS,
   BREADCRUMB_USERNAME_PATTERN,
   FINAL_BREADCRUMB_STATES,
+  MAX_AGENT_SENSORS,
   RETIRABLE_BREADCRUMB_STATES,
   breadcrumbKindSchema,
   breadcrumbTargetHostSchema,
@@ -29,7 +30,8 @@ import { localDateTime, timeAgo } from "@/lib/time";
 import {
   CREATE_ONLY_HINT,
   HOST_PATH_REFUSAL_WORDS,
-  HOST_WRITE_REFUSAL_WORDS,
+  hostWriteRefusalWords,
+  NO_HOST_WRITE_RECORD,
   PLATFORM_UNKNOWN,
   hostPathIssue,
   writeRefusalIn,
@@ -68,7 +70,11 @@ const KINDS: Readonly<Record<BreadcrumbKind, { label: string; note: string }>> =
 /** Each state in words, and what it means for the file on the host. */
 export const STATES: Readonly<Record<BreadcrumbState, { label: string; tone: string; note: string }>> = {
   pending: { label: "pending", tone: "text-warning", note: "The agent plants it on its next heartbeat." },
-  planted: { label: "planted", tone: "text-accent", note: "The agent wrote the file and watches it." },
+  planted: {
+    label: "planted",
+    tone: "text-accent",
+    note: "The file is on the host (written by the agent, or already there with exactly its bytes) and the agent watches it.",
+  },
   refused: { label: "refused", tone: "text-danger", note: "The agent could not plant or keep the file:" },
   retiring: {
     label: "removal requested",
@@ -87,9 +93,26 @@ export const STATES: Readonly<Record<BreadcrumbState, { label: string; tone: str
     label: "abandoned",
     tone: "text-faint",
     note:
-      "Its refused removal was given up: the file was left on the host (remove it there by hand), and its path and user name are free again.",
+      "Its removal was given up: the file was left on the host, or may still be there if its agent never confirmed the removal. Remove it there by hand if it should go; its path and user name are free again.",
   },
 };
+
+/**
+ * What an abandoned breadcrumb left behind, by the state it was abandoned
+ * from. A refused removal keeps the agent's error (stateError); a removal
+ * never confirmed (retiring) has none, as `retiring` clears it.
+ */
+const ABANDONED_FROM = {
+  retire_refused:
+    "Its refused removal was given up: the file was left on the host (remove it there by hand if it should go), and its path and user name are free again.",
+  retiring:
+    "Its removal was given up before the agent confirmed it: the file may still be on the host, since its agent never confirmed the removal (remove it there by hand if it is), and its path and user name are free again.",
+} as const satisfies Record<(typeof ABANDONABLE_BREADCRUMB_STATES)[number], string>;
+
+function stateNote(crumb: Breadcrumb): string {
+  if (crumb.state !== "abandoned") return STATES[crumb.state].note;
+  return crumb.stateError !== null ? ABANDONED_FROM.retire_refused : ABANDONED_FROM.retiring;
+}
 
 /**
  * A breadcrumb whose reference token is not active is broken as a tripwire:
@@ -172,10 +195,7 @@ const PLANT_REFUSALS: Readonly<Record<string, (e: ApiError, sent: BreadcrumbPlan
   }),
   reenroll_open: () => ({ field: "form", message: REENROLL_OPEN }),
   platform_unknown: () => ({ field: "form", message: PLATFORM_UNKNOWN }),
-  agent_too_old: () => ({
-    field: "form",
-    message: "This agent's release cannot plant breadcrumbs (it keeps no record of the files it writes): upgrade the agent.",
-  }),
+  agent_too_old: () => ({ field: "form", message: NO_HOST_WRITE_RECORD }),
   host_writes_unavailable: (e) => {
     // The API's sentence names the state the agent reported; say it once.
     const state = /reports "([a-z_]{1,20})"/.exec(e.detail)?.[1];
@@ -203,7 +223,7 @@ const PLANT_REFUSALS: Readonly<Record<string, (e: ApiError, sent: BreadcrumbPlan
   },
   sensor_cap: () => ({
     field: "form",
-    message: "This agent already runs the 64 sensors and breadcrumbs it can: retire a breadcrumb or remove a sensor first.",
+    message: `This agent already runs the ${MAX_AGENT_SENSORS} sensors and breadcrumbs it can: retire a breadcrumb or remove a sensor first.`,
   }),
   password_collision: () => ({ field: "form", message: "No unused password was drawn this time: plant again." }),
 };
@@ -231,6 +251,7 @@ function revealFailure(err: unknown): string {
       return "Nothing was revealed: the reveal could not be recorded in the audit log. Check the API's log and its database, then try again.";
     }
     if (err.status === 429) {
+      // 30: REVEALS_PER_MINUTE of apps/api/src/vault.ts, which the shared package does not export.
       return "Too many reveals: at most 30 a minute, incident and breadcrumb reveals together. Wait a minute and try again.";
     }
   }
@@ -244,7 +265,9 @@ function retireFailure(err: unknown): string {
     if (err.code === "orphaned") return STATES.orphaned.note;
     if (err.code === "already_retired") return "This breadcrumb is retired already.";
     if (err.code === "abandoned") return STATES.abandoned.note;
-    if (err.code === "not_abandonable") return "Only a breadcrumb whose removal was refused can be abandoned.";
+    if (err.code === "not_abandonable") {
+      return "Only a breadcrumb whose removal was refused, or was requested and never confirmed, can be abandoned.";
+    }
     if (err.code === "state_changed") return "This breadcrumb changed meanwhile: the list is read again.";
     if (err.status === 404) return "This breadcrumb no longer exists.";
     return err.code !== null ? `${err.code}: ${err.detail}` : err.message;
@@ -311,12 +334,14 @@ export function BreadcrumbsSection({ agent, agents }: { agent: AgentRow; agents:
   const platform = hostPlatformOf(agent.platform);
 
   const [rows, setRows] = useState<Breadcrumb[] | null>(null);
+  const [total, setTotal] = useState<number | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const reload = () =>
     api
       .listAgentBreadcrumbs(agent.id)
       .then((r) => {
-        setRows(r);
+        setRows(r.rows);
+        setTotal(r.total);
         setLoadError(null);
       })
       .catch((err: unknown) => setLoadError(err instanceof Error ? err.message : String(err)));
@@ -361,9 +386,38 @@ export function BreadcrumbsSection({ agent, agents }: { agent: AgentRow; agents:
           {canPlant ? "No breadcrumbs yet: plant one above." : "This agent has planted no breadcrumbs."}
         </p>
       ) : rows !== null ? (
-        <BreadcrumbTable rows={rows} canRetire={canPlant} canReveal={canReveal} onChanged={reload} />
+        <>
+          <CutNotice agentId={agent.id} rows={rows} total={total} />
+          <BreadcrumbTable rows={rows} canRetire={canPlant} canReveal={canReveal} onChanged={reload} />
+        </>
       ) : null}
     </div>
+  );
+}
+
+/**
+ * When the agent's list is cut (more breadcrumbs than it carries), what it
+ * holds: the API puts every breadcrumb not in a final state first, so when
+ * the last row shown is final, every live one is shown and only older
+ * retired, orphaned or abandoned ones are left out.
+ */
+function CutNotice({ agentId, rows, total }: { agentId: string; rows: readonly Breadcrumb[]; total: number | null }) {
+  if (total === null || total <= rows.length) return null;
+  const last = rows[rows.length - 1];
+  const allLiveShown = last !== undefined && (FINAL_BREADCRUMB_STATES as readonly BreadcrumbState[]).includes(last.state);
+  return (
+    <p role="status" data-testid="agent-breadcrumbs-cut" className="text-xs text-faint">
+      {allLiveShown
+        ? `${rows.length} of this agent's ${total} breadcrumbs are shown: every one not yet retired, then the newest retired, orphaned or abandoned ones. `
+        : `${rows.length} of this agent's ${total} breadcrumbs are shown, all of them not yet retired, newest first: older ones not yet retired are left out too. `}
+      <Link
+        to={`/breadcrumbs?agent=${encodeURIComponent(agentId)}`}
+        className="text-accent underline-offset-4 hover:underline"
+      >
+        See them on the Breadcrumbs page
+      </Link>
+      .
+    </p>
   );
 }
 
@@ -423,7 +477,7 @@ function PlantForm({
       : reenrolling
         ? REENROLL_OPEN
         : agent.hostWrites == null
-        ? "Planting is off: this agent's release cannot plant breadcrumbs (it reports no record of the files it writes); upgrade the agent."
+        ? `Planting is off. ${NO_HOST_WRITE_RECORD}`
         : agent.hostWrites.state !== "ok"
           ? `Planting is off: this agent's host writer reports "${agent.hostWrites.state}", and it plants nothing until that is resolved.`
           : null;
@@ -739,7 +793,11 @@ export function BreadcrumbTable({
       const { note } = await api.abandonBreadcrumb(crumb.id);
       // The note is shown in the row, inert, never in a toast.
       setNotes((cur) => new Map(cur).set(crumb.id, note));
-      toast.success("Abandoned: the file stays on the host, and the agent is no longer asked to remove it");
+      toast.success(
+        crumb.state === "retiring"
+          ? "Abandoned: the file may still be on the host, since its agent never confirmed the removal; an answer it sends later is ignored"
+          : "Abandoned: the file was left on the host, and the agent is no longer asked to remove it",
+      );
     } catch (err) {
       toast.error(retireFailure(err));
     } finally {
@@ -864,7 +922,10 @@ export function BreadcrumbTable({
                   <RevealedValue value={reveal.password} onCopied={() => (copied.current = true)} />
                 )}
                 {reveal.crumb.kind === "rdp_file" && (
-                  <p className="text-faint">The .rdp file itself does not hold this password; the planted user name does.</p>
+                  <p className="text-faint">
+                    The .rdp file holds no password, only the user name: this password is the breadcrumb&apos;s, and a
+                    login that uses the planted user name is what ties an incident to this file.
+                  </p>
                 )}
               </div>
               <div className="flex justify-end">
@@ -982,10 +1043,10 @@ function BreadcrumbRow({
         <div id={`breadcrumb-state-${crumb.id}`} tabIndex={-1} className={`font-medium ${state.tone}`}>
           {state.label}
         </div>
-        <div className="text-faint">{state.note}</div>
+        <div className="text-faint">{stateNote(crumb)}</div>
         {crumb.stateError !== null && (crumb.state === "refused" || crumb.state === "retire_refused") && (
           <div className="space-y-0.5 text-danger/80">
-            {reason !== null && <div>{HOST_WRITE_REFUSAL_WORDS[reason]}</div>}
+            {reason !== null && <div>{hostWriteRefusalWords(reason)}</div>}
             <ClampedText value={crumb.stateError} className="block" />
           </div>
         )}
@@ -1002,9 +1063,11 @@ function BreadcrumbRow({
         )}
         <div className="text-faint">
           {crumb.lastAccessAt !== null ? (
-            <span title={localDateTime(crumb.lastAccessAt)}>last read {timeAgo(crumb.lastAccessAt)}</span>
+            <span title={`${localDateTime(crumb.lastAccessAt)}: the newest incident on its token (a read, a change or a deletion)`}>
+              last touched {timeAgo(crumb.lastAccessAt)}
+            </span>
           ) : (
-            "never read"
+            "never touched"
           )}
         </div>
       </TableCell>
@@ -1025,7 +1088,9 @@ function BreadcrumbRow({
               onConfirm={onRetire}
             />
           )}
-          {canRetire && abandonable && <AbandonControl busy={busy} onAbandon={onAbandon} />}
+          {canRetire && abandonable && (
+            <AbandonControl from={crumb.state === "retiring" ? "retiring" : "retire_refused"} busy={busy} onAbandon={onAbandon} />
+          )}
         </div>
       </TableCell>
     </TableRow>
@@ -1033,12 +1098,33 @@ function BreadcrumbRow({
 }
 
 /**
- * Abandon, behind a confirmation that says what it leaves behind: the file
- * stays on the host with a credential that still looks like it works.
+ * What the abandon confirmation says, by the state it is abandoned from: a
+ * refused removal left the file on the host; a removal never confirmed may
+ * have, and is the right thing to give up only when the agent will never
+ * answer (a slow one removes the file on its next heartbeat).
+ */
+const ABANDON_CONFIRM = {
+  retire_refused:
+    "The file was left on the host, and it still holds a credential that looks like it works. The agent is no longer asked to remove it: remove it on the host by hand.",
+  retiring:
+    "Do this only when the host is gone or its agent will never answer: an agent that is merely slow removes the file on its next heartbeat, and its answer is ignored once this is abandoned. The file may still be on the host, with a credential that looks like it works: its agent never confirmed the removal. Remove it there by hand if it is.",
+} as const satisfies Record<(typeof ABANDONABLE_BREADCRUMB_STATES)[number], string>;
+
+/**
+ * Abandon, behind a confirmation that says what it leaves behind (or may):
+ * a file on the host with a credential that still looks like it works.
  * Focus moves to cancel, the choice that changes nothing, and back to the
  * trigger on cancel (as Allow re-enrollment does).
  */
-function AbandonControl({ busy, onAbandon }: { busy: boolean; onAbandon: () => void }) {
+function AbandonControl({
+  from,
+  busy,
+  onAbandon,
+}: {
+  from: keyof typeof ABANDON_CONFIRM;
+  busy: boolean;
+  onAbandon: () => void;
+}) {
   const [confirming, setConfirming] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
@@ -1071,9 +1157,8 @@ function AbandonControl({ busy, onAbandon }: { busy: boolean; onAbandon: () => v
       aria-label="Confirm abandon"
       className="w-52 space-y-2 rounded-md border border-danger/30 bg-danger-dim p-2 text-left text-xs"
     >
-      <p className="text-foreground">
-        The file stays on the host, and it still holds a credential that looks like it works. The agent is no longer
-        asked to remove it: remove it on the host by hand.
+      <p className="text-foreground" data-testid="abandon-confirm-text" data-from={from}>
+        {ABANDON_CONFIRM[from]}
       </p>
       <div className="flex gap-2">
         <Button

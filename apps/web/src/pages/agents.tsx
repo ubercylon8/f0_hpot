@@ -50,6 +50,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { cn } from "@/lib/utils";
 import {
   DEPLOY_TARGET_DIR_MAX,
+  HOST_WRITE_MAX_ENTRIES,
   FINAL_BREADCRUMB_STATES,
   breadcrumbStateSchema,
   hostPlatformOf,
@@ -59,7 +60,8 @@ import {
 import {
   CREATE_ONLY_HINT,
   HOST_PATH_REFUSAL_WORDS,
-  HOST_WRITE_REFUSAL_WORDS,
+  hostWriteRefusalWords,
+  NO_HOST_WRITE_RECORD,
   PLATFORM_UNKNOWN,
   deployDirIssue,
   exampleDirectory,
@@ -161,20 +163,58 @@ const LIVE_BREADCRUMB_STATES = breadcrumbStateSchema.options.filter(
 type LiveCounts = { counts: Map<string, number>; cut: boolean } | null;
 
 /**
- * How many breadcrumbs that are not final each of `agentIds` planted (one
- * read), and whether the read was cut (the counts are then at least these).
- * Null when it could not be read.
+ * The most per-agent reads one count makes, and how many run at once: the
+ * console shares the API's per-address request budget with everything else
+ * it reads.
+ */
+const COUNT_READS_MAX = 20;
+const COUNT_READS_AT_ONCE = 5;
+
+/**
+ * How many breadcrumbs that are not final each of `agentIds` planted, and
+ * whether a count is only a lower bound (`cut`). Null when it could not be
+ * read.
+ *
+ * One fleet-wide read of the live states first: when it holds all of them
+ * (its x-total-count is no more than its rows) the counts are exact from it
+ * alone. Otherwise each agent's own x-total-count, with the same state
+ * filter, is exact: one read per agent, at most COUNT_READS_MAX; agents past
+ * that keep what the fleet-wide read found, a lower bound.
  */
 async function liveBreadcrumbCounts(agentIds: readonly string[]): Promise<LiveCounts> {
   try {
-    const only = agentIds.length === 1 ? agentIds[0] : undefined;
-    const { rows, total } = await api.listBreadcrumbs({
-      ...(only !== undefined ? { agent: only } : {}),
-      states: LIVE_BREADCRUMB_STATES,
-    });
     const counts = new Map<string, number>();
-    for (const r of rows) if (agentIds.includes(r.agentId)) counts.set(r.agentId, (counts.get(r.agentId) ?? 0) + 1);
-    return { counts, cut: total !== null && total > rows.length };
+    let fleetRows: readonly { agentId: string }[] = [];
+    if (agentIds.length > 1) {
+      const { rows, total } = await api.listBreadcrumbs({ states: LIVE_BREADCRUMB_STATES });
+      fleetRows = rows;
+      if (total !== null && total <= rows.length) {
+        for (const r of rows) if (agentIds.includes(r.agentId)) counts.set(r.agentId, (counts.get(r.agentId) ?? 0) + 1);
+        return { counts, cut: false };
+      }
+    }
+    const exact = agentIds.slice(0, COUNT_READS_MAX);
+    let cut = false;
+    for (let i = 0; i < exact.length; i += COUNT_READS_AT_ONCE) {
+      const batch = exact.slice(i, i + COUNT_READS_AT_ONCE);
+      const answers = await Promise.all(
+        batch.map((agent) => api.listBreadcrumbs({ agent, states: LIVE_BREADCRUMB_STATES })),
+      );
+      answers.forEach(({ rows, total }, j) => {
+        const agent = batch[j];
+        if (agent === undefined) return;
+        // Without the header, the rows are all that is known.
+        if (total === null) cut = true;
+        const n = total ?? rows.length;
+        if (n > 0) counts.set(agent, n);
+      });
+    }
+    const rest = new Set(agentIds.slice(COUNT_READS_MAX));
+    if (rest.size > 0) {
+      cut = true;
+      for (const r of fleetRows) if (rest.has(r.agentId)) counts.set(r.agentId, (counts.get(r.agentId) ?? 0) + 1);
+    }
+    return { counts, cut };
   } catch {
     return null;
   }
@@ -196,6 +236,15 @@ function orphanWarning(found: LiveCounts | undefined): string {
     `${found.cut ? "At least " : ""}${n} breadcrumb${n === 1 ? "" : "s"} not yet retired: their files stay on the host` +
     " and can no longer be removed from the console once the agent is retired. Retire them first (Breadcrumbs, in the agent's drawer)."
   );
+}
+
+/**
+ * The toast for a retired agent: how many of its breadcrumbs it left on its
+ * host (orphaned), when any.
+ */
+function retiredWords(orphaned: number | null): string {
+  if (orphaned === null || orphaned === 0) return "agent retired";
+  return `agent retired; ${orphaned} breadcrumb file${orphaned === 1 ? "" : "s"} left on its host: see Breadcrumbs`;
 }
 
 /** Delete a list of ids with per-item delete calls; report the tally. */
@@ -1278,7 +1327,7 @@ function DeploymentLine({ d }: { d: DeploymentRow }) {
       </div>
       {d.status === "failed" && d.error && (
         <div className="space-y-0.5 pl-1 text-danger/80">
-          {reason !== null && <div>{HOST_WRITE_REFUSAL_WORDS[reason]}</div>}
+          {reason !== null && <div>{hostWriteRefusalWords(reason)}</div>}
           <ClampedText value={d.error} className="block" />
         </div>
       )}
@@ -1309,6 +1358,7 @@ function deployRefusal(err: unknown): string | null {
     return words !== null ? `${words} (${err.detail.replace(/^path refused \([a-z_]+\): /, "")})` : err.detail;
   }
   if (err.code === "platform_unknown") return PLATFORM_UNKNOWN;
+  if (err.code === "agent_too_old") return NO_HOST_WRITE_RECORD;
   if (err.code === "breadcrumb_path") {
     // The API names the breadcrumb and its file.
     return `A breadcrumb's file is at the path this deployment would write, and the agent never overwrites it: deploy to another directory, or retire that breadcrumb first (${err.detail}).`;
@@ -1462,16 +1512,33 @@ function DeployTokenSection({ agent }: { agent: AgentRow }) {
 
 /** What a host writer that is not ok means, by its state. */
 const HOST_WRITES_WARNINGS: Readonly<Record<"full" | "unreadable" | "unavailable", string>> = {
-  full: "This agent's record of the files it wrote is full: it writes no new file (deployment, breadcrumb) until breadcrumbs are retired or planted files removed.",
+  full: `This agent's record of the files it wrote is full (${HOST_WRITE_MAX_ENTRIES} files): it writes no new file (deployment, breadcrumb) until breadcrumbs are retired or files it wrote are deleted on the host.`,
   unreadable:
     "This agent cannot read its record of the files it wrote: it writes and removes nothing until that is resolved on the host.",
   unavailable: "This agent has no usable state directory: it writes no file on its host.",
 };
 
-/** One line at the top of the drawer while the agent's host writer is not ok. */
+/**
+ * One line at the top of the drawer while the agent's host writer is not ok,
+ * or while it has reported no host-write record at all.
+ */
 function HostWritesWarning({ agent }: { agent: AgentRow }) {
   const hw = agent.hostWrites;
-  if (!hw || hw.state === "ok") return null;
+  if (hw == null) {
+    return (
+      <div
+        role="status"
+        data-testid="host-writes-warning"
+        data-state="none"
+        className="rounded-md border border-warning/30 bg-warning-dim p-2.5 text-xs text-warning"
+      >
+        <p>
+          {NO_HOST_WRITE_RECORD} See the Agent Guide, &ldquo;Files the agent writes&rdquo;.
+        </p>
+      </div>
+    );
+  }
+  if (hw.state === "ok") return null;
   return (
     <div
       role="status"
@@ -1526,11 +1593,12 @@ function AgentDrawer({
     setConfirming(false);
   }, [agent]);
 
+  /** Run `fn`; toast the string it answers, or else `done`. */
   async function act(fn: () => Promise<unknown>, done: string) {
     setBusy(true);
     try {
-      await fn();
-      toast.success(done);
+      const said = await fn();
+      toast.success(typeof said === "string" ? said : done);
       onChanged();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
@@ -1688,8 +1756,9 @@ function AgentDrawer({
                           disabled={busy}
                           onClick={() =>
                             void act(async () => {
-                              await api.deleteAgent(agent.id);
+                              const { breadcrumbsOrphaned: n } = await api.deleteAgent(agent.id);
                               onClose();
+                              return retiredWords(n);
                             }, "agent retired")
                           }
                         >
@@ -1748,10 +1817,17 @@ export function AgentsPage() {
 
   async function retireSelected() {
     setBulkBusy(true);
-    const r = await deleteMany([...sel.sel], (id) => api.deleteAgent(id));
+    let orphaned = 0;
+    const r = await deleteMany([...sel.sel], async (id) => {
+      orphaned += (await api.deleteAgent(id)).breadcrumbsOrphaned ?? 0;
+    });
     setBulkBusy(false);
-    if (r.failed > 0) toast.error(`${r.failed} agent(s) failed to retire`);
-    else toast.success(`${r.ok} agent(s) retired — sensors stop on next heartbeat; uninstall on the host`);
+    const left =
+      orphaned > 0
+        ? `; ${orphaned} breadcrumb file${orphaned === 1 ? "" : "s"} left on their hosts: see Breadcrumbs`
+        : "";
+    if (r.failed > 0) toast.error(`${r.failed} agent(s) failed to retire${left}`);
+    else toast.success(`${r.ok} agent(s) retired — sensors stop on next heartbeat; uninstall on the host${left}`);
     sel.clear();
     void reload();
   }

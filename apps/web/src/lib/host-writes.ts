@@ -11,9 +11,10 @@
  * checks again on the host.
  */
 import {
+  HOST_PATH_MAX_CHARS,
+  HOST_WRITE_MAX_ENTRIES,
   checkHostPath,
   hostPlatformOf,
-  hostWriteRefusalSchema,
   joinHostPath,
   type HostPathRefusal,
   type HostPlatform,
@@ -23,7 +24,7 @@ import {
 /** Why the host path rule refuses a path, by its reason. */
 export const HOST_PATH_REFUSAL_WORDS: Readonly<Record<HostPathRefusal, string>> = {
   empty: "Enter a path.",
-  too_long: "The path is longer than the 400 characters a host path may have.",
+  too_long: `The path is longer than the ${HOST_PATH_MAX_CHARS} characters a host path may have.`,
   unc: "A network share or device path cannot be written: start with a drive letter.",
   bad_character:
     "The path holds a character no file name may have here (a control or invisible character, or on Windows one of < > \" | ? *).",
@@ -37,24 +38,41 @@ export const HOST_PATH_REFUSAL_WORDS: Readonly<Record<HostPathRefusal, string>> 
     "This location is never written: system directories, shell and session start-up files, bin directories and the agent's own files are refused. Choose a place under a user's home.",
 };
 
-/** Why the agent's host writer refused a write or a removal, by its reason. */
-export const HOST_WRITE_REFUSAL_WORDS: Readonly<Record<HostWriteRefusal, string>> = {
+/**
+ * Why the agent's host writer refused a write or a removal, by its reason:
+ * what the agent means by it (agent/internal/hostwrite; the Agent Guide's
+ * "Files the agent writes", Refusals) and what to do. Partial: a reason a
+ * newer agent or a newer shared enum adds reads as `hostWriteRefusalWords`
+ * says, never blank.
+ */
+export const HOST_WRITE_REFUSAL_WORDS: Readonly<Partial<Record<HostWriteRefusal, string>>> = {
   ...HOST_PATH_REFUSAL_WORDS,
   denied:
-    "The path is on the deny list, or resolves on the host (through a link) to a place that is: choose a place under a user's home.",
+    "The agent will not write or look at this path: it is on a deny list (system, start-up or bin directories, a directory on the host's program search path, the agent's own files), resolves into one on the host, passes through a link or junction the agent does not follow, or the system does not let the agent look at it. Choose another path.",
   exists_not_ours:
     "A file this agent did not create is at this path: the agent never overwrites or removes it. Delete it on the host, or choose another path.",
-  changed_since_written: "The file changed after the agent wrote it, so the agent leaves it in place: remove it on the host.",
-  not_regular: "Something other than a regular file (a link, a directory) is at this path: the agent leaves it alone.",
-  in_use: "A sensor of this agent still uses this file, so it was not removed.",
+  changed_since_written:
+    "The file the agent wrote has changed since: nothing is written over it and the agent does not remove it. Delete it on the host to have it written again.",
+  not_regular:
+    "The file the agent wrote is no longer a regular file with one link (a link, a directory or a second hard link is in its place): it is left as it is; look at it on the host.",
+  in_use:
+    "Another program has the file open or locked, or access to it is denied: it is left as it is; ask again once it is free.",
   parent_outside_home:
-    "The directory does not exist and is outside a home directory, where the agent creates none: create it on the host or choose another place.",
-  manifest_full:
-    "The agent's record of the files it wrote is full (256): retire breadcrumbs or remove planted files before writing more.",
+    "The directory does not exist and is outside every home directory, where the agent creates none: make it on the host, or choose a path in a home.",
+  manifest_full: `The agent's record of the files it wrote is full (${HOST_WRITE_MAX_ENTRIES} files): retire breadcrumbs, or delete files it wrote on the host, before it writes more.`,
   manifest_unreadable:
     "The agent cannot read its record of the files it wrote, so it writes and removes nothing: see the Agent Guide, \"Files the agent writes\".",
-  unavailable: "The agent has no usable state directory, so it writes nothing.",
+  unavailable:
+    "The agent has no usable state directory, so it writes and removes nothing: fix the state directory on the host and restart the agent.",
 };
+
+/** The words for a host writer's reason; one the console does not know is named as it is. */
+export function hostWriteRefusalWords(reason: string): string {
+  return (
+    (HOST_WRITE_REFUSAL_WORDS as Readonly<Record<string, string | undefined>>)[reason] ??
+    `The agent refused it (${reason}): see the agent's message below.`
+  );
+}
 
 /**
  * The reason inside an agent's error text, when it names one the console
@@ -62,15 +80,14 @@ export const HOST_WRITE_REFUSAL_WORDS: Readonly<Record<HostWriteRefusal, string>
  * result's outcome prefix (`not_ours: …`, `changed: …`) as the API stores
  * it. Null otherwise: the text is then shown as it is.
  */
-export function writeRefusalIn(text: string): HostWriteRefusal | null {
+export function writeRefusalIn(text: string): string | null {
   // At the start only (after the outcome the API puts before a removal's
   // text, `refused: `): the writer's sentence begins so, and a reason named
   // later in the agent's text (a path that spells one) is not its reason.
   const named = /^(?:(?:refused|not_ours|changed): )?path refused \(([a-z_]{1,40})\)/.exec(text)?.[1];
-  if (named !== undefined) {
-    const parsed = hostWriteRefusalSchema.safeParse(named);
-    if (parsed.success) return parsed.data;
-  }
+  // A reason the shared enum does not name yet (a newer agent's) is kept:
+  // hostWriteRefusalWords names it as it is.
+  if (named !== undefined) return named;
   if (text.startsWith("not_ours:")) return "exists_not_ours";
   if (text.startsWith("changed:")) return "changed_since_written";
   return null;
@@ -120,6 +137,15 @@ export function deployDirIssue(agentPlatform: string, dir: string): string | nul
   if (platform === null) return PLATFORM_UNKNOWN;
   return hostPathIssue(agentPlatform, joinHostPath(platform, dir, "file"));
 }
+
+/**
+ * An agent that has reported no host-write record (`hostWrites` null): a
+ * release before the create-only writer, or one enrolled (or re-enrolled)
+ * that has not sent a heartbeat yet. The API sends it no deployment, no new
+ * planted file and no breadcrumb, and refuses them with `409 agent_too_old`.
+ */
+export const NO_HOST_WRITE_RECORD =
+  "This agent has not reported a host-write record: it is of an earlier release, or has not sent a heartbeat since it was enrolled. Nothing new is written on it until it does.";
 
 export const PLATFORM_UNKNOWN =
   "This agent reports a platform the host path rules do not cover, so the console has it write nothing.";

@@ -6,6 +6,7 @@ import { mergeSensorConfig, sensorKindSchema } from "@f0/deception-shared";
 import { toast } from "sonner";
 import { api, ApiError } from "../../api.js";
 import { InertText } from "@/lib/inert-text";
+import { NO_HOST_WRITE_RECORD } from "@/lib/host-writes";
 import { ConfirmButton } from "@/components/ConfirmButton";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -151,7 +152,15 @@ export function SensorEditor({
     } catch (err) {
       // 409 breadcrumb_path: a sensor would use a live breadcrumb's file; the
       // API names the sensor's path field, as a 400 names its field.
-      if (err instanceof ApiError && (err.status === 400 || (err.status === 409 && err.code === "breadcrumb_path"))) {
+      if (err instanceof ApiError && err.status === 409 && err.code === "agent_too_old") {
+        // "sensors.<i>: …": a planted_credential sensor added or changed on
+        // an agent that has reported no host-write record. Said at its path.
+        const i = /^sensors\.(\d+):/.exec(err.detail)?.[1];
+        const row = i !== undefined && rows[Number(i)] !== undefined ? Number(i) : null;
+        const message = `${NO_HOST_WRITE_RECORD} A planted_credential sensor is not added or changed until it does.`;
+        focusNext.current = row !== null ? fieldId(row, "path") : refusalId;
+        setRefusal({ row, field: row !== null ? "path" : null, message });
+      } else if (err instanceof ApiError && (err.status === 400 || (err.status === 409 && err.code === "breadcrumb_path"))) {
         // The API's sentence, without the "<status>: " the client puts before it.
         const placed = placeRefusal(err.detail, rows);
         const disclosed = ["token_id", "persona", "domain", "hostname"];
