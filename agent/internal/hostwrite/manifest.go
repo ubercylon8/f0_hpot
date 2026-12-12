@@ -1,0 +1,163 @@
+// Copyright 2026 The f0_hpot Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package hostwrite
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/f0rt1ka/f0-deception-agent/internal/decoyhash"
+)
+
+const (
+	// ManifestName is the manifest's name in the key store (<state dir>/keys,
+	// beside the host keys).
+	ManifestName = "host-writes.json"
+	// MaxEntries is the most files the manifest records. At the cap a new
+	// file is refused; nothing is ever evicted.
+	MaxEntries = 256
+	// MaxManifestBytes is the key store's limit for the manifest
+	// (keystore.OpenSized). 256 entries of a 400-character path fit with
+	// room to spare.
+	MaxManifestBytes = 512 << 10
+)
+
+const (
+	// KindCreated is a file the agent wrote.
+	KindCreated = "created"
+	// KindPresent is a file found at the path with exactly the bytes asked
+	// for: the agent never wrote it, and never overwrites or removes it.
+	KindPresent = "present"
+)
+
+// maxOrigin bounds an entry's origin, in bytes.
+const maxOrigin = 200
+
+// Entry is one file in the manifest.
+type Entry struct {
+	Path    string    `json:"path"`
+	SHA256  string    `json:"sha256"` // decoyhash form: 64 lowercase hex
+	Created time.Time `json:"created"`
+	Origin  string    `json:"origin"` // "deployment:<id>", "sensor:planted_credential", "breadcrumb:<id>"
+	Kind    string    `json:"kind"`   // "created": the agent wrote it; "present": found with identical bytes, never written by the agent
+}
+
+type manifest struct {
+	Version int     `json:"version"`
+	Entries []Entry `json:"entries"`
+}
+
+// validOrigin: non-empty, at most maxOrigin bytes of UTF-8 without control
+// characters.
+func validOrigin(s string) bool {
+	if s == "" || len(s) > maxOrigin || !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if unicode.IsControl(r) || badRune(r) {
+			return false
+		}
+	}
+	return true
+}
+
+// parseManifest reads the manifest. An error names what is wrong by
+// position and field, never by the file's content: it goes to the log and
+// to the console.
+func parseManifest(data []byte, platform string) ([]Entry, error) {
+	if len(data) > MaxManifestBytes {
+		return nil, fmt.Errorf("%d bytes, over the %d-byte limit", len(data), MaxManifestBytes)
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	var m manifest
+	if err := dec.Decode(&m); err != nil {
+		return nil, describeJSONError(err)
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, errors.New("not JSON: something follows the value")
+	}
+	if m.Version != 1 {
+		return nil, fmt.Errorf("version %d, not 1", m.Version)
+	}
+	if m.Entries == nil {
+		return nil, errors.New("no entries list")
+	}
+	if len(m.Entries) > MaxEntries {
+		return nil, fmt.Errorf("%d entries, more than %d", len(m.Entries), MaxEntries)
+	}
+	seen := make(map[string]int, len(m.Entries))
+	for i, e := range m.Entries {
+		n := i + 1
+		normalized, err := CheckPath(platform, e.Path)
+		if err != nil {
+			var r *Refusal
+			if errors.As(err, &r) {
+				return nil, fmt.Errorf("entry %d: the path is not valid (%s)", n, r.Reason)
+			}
+			return nil, fmt.Errorf("entry %d: the path is not valid", n)
+		}
+		if normalized != e.Path {
+			return nil, fmt.Errorf("entry %d: the path is not in its normal form", n)
+		}
+		if !decoyhash.Valid(e.SHA256) {
+			return nil, fmt.Errorf("entry %d: the hash is not 64 lowercase hex characters", n)
+		}
+		if e.Kind != KindCreated && e.Kind != KindPresent {
+			return nil, fmt.Errorf("entry %d: the kind is neither %q nor %q", n, KindCreated, KindPresent)
+		}
+		if !validOrigin(e.Origin) {
+			return nil, fmt.Errorf("entry %d: the origin is not valid", n)
+		}
+		if e.Created.IsZero() {
+			return nil, fmt.Errorf("entry %d: no creation time", n)
+		}
+		if first, dup := seen[e.Path]; dup {
+			return nil, fmt.Errorf("entries %d and %d name the same path", first, n)
+		}
+		seen[e.Path] = n
+	}
+	return m.Entries, nil
+}
+
+// describeJSONError says what kind of JSON error err is and where, without
+// the bytes it found there.
+func describeJSONError(err error) error {
+	var syntax *json.SyntaxError
+	var typ *json.UnmarshalTypeError
+	switch {
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return errors.New("not JSON: the file ends before the value does (truncated?)")
+	case errors.As(err, &syntax):
+		return fmt.Errorf("not JSON: a syntax error at byte %d", syntax.Offset)
+	case errors.As(err, &typ):
+		return fmt.Errorf("a value of the wrong type at %q (byte %d)", typ.Field, typ.Offset)
+	case strings.HasPrefix(err.Error(), "json: unknown field"):
+		return errors.New("a field that is not part of the manifest")
+	default:
+		return errors.New("not a manifest")
+	}
+}
+
+// encodeManifest is the manifest's bytes. entries is never written as null.
+func encodeManifest(entries []Entry) ([]byte, error) {
+	if entries == nil {
+		entries = []Entry{}
+	}
+	data, err := json.Marshal(manifest{Version: 1, Entries: entries})
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > MaxManifestBytes {
+		return nil, fmt.Errorf("the manifest would be %d bytes, over the %d-byte limit", len(data), MaxManifestBytes)
+	}
+	return data, nil
+}

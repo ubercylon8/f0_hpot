@@ -78,6 +78,8 @@ rules:
     paths:
       include:
         - "/agent/internal/sensors/**"
+        - "/agent/internal/hostwrite/**"
+        - "/agent/internal/deploy/**"
       exclude:
         - "*_test.go"
     pattern-either:
@@ -94,6 +96,8 @@ rules:
     paths:
       include:
         - "/agent/internal/sensors/**"
+        - "/agent/internal/hostwrite/**"
+        - "/agent/internal/deploy/**"
       exclude:
         - "*_test.go"
     pattern-either:

@@ -1,0 +1,156 @@
+// Copyright 2026 The f0_hpot Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//go:build !windows
+
+package hostwrite
+
+import (
+	"os"
+	"path/filepath"
+	"syscall"
+	"testing"
+	"time"
+)
+
+func TestFilesAre0600AndDirectories0700UnderAnyUmask(t *testing.T) {
+	f := setup(t)
+	old := syscall.Umask(0)
+	defer syscall.Umask(old)
+	p := f.path("a", "notes.txt")
+	mustCreate(t, f.w, p, "one", Created)
+	mustCreate(t, f.w, p, "two", Replaced)
+	for path, want := range map[string]os.FileMode{p: 0o600, f.path("a"): 0o700, filepath.Join(f.keys, ManifestName): 0o600} {
+		fi, err := os.Lstat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != want {
+			t.Errorf("%s: mode %v, want %v", path, fi.Mode().Perm(), want)
+		}
+	}
+}
+
+func TestTheOwnerIsTheDirectorysWhenRoot(t *testing.T) {
+	f := setup(t)
+	type call struct{ uid, gid int }
+	var calls []call
+	replace(t, &geteuid, func() int { return 0 })
+	replace(t, &chownFile, func(_ *os.File, uid, gid int) error {
+		calls = append(calls, call{uid, gid})
+		return nil
+	})
+	dir := f.path("docs")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fi, _ := os.Lstat(dir)
+	uid, gid, ok := ownerOf(fi)
+	if !ok {
+		t.Fatal("no owner")
+	}
+	mustCreate(t, f.w, filepath.Join(dir, "a"), "x", Created)
+	if len(calls) != 1 || calls[0] != (call{uid, gid}) {
+		t.Fatalf("chown calls %v, want one with %d:%d", calls, uid, gid)
+	}
+	// A replace's new file is given the same owner.
+	calls = nil
+	mustCreate(t, f.w, filepath.Join(dir, "a"), "y", Replaced)
+	if len(calls) != 1 || calls[0] != (call{uid, gid}) {
+		t.Fatalf("replace: chown calls %v", calls)
+	}
+	// Each directory made is given the home's owner, then the file.
+	calls = nil
+	hi, _ := os.Lstat(f.home)
+	huid, hgid, _ := ownerOf(hi)
+	mustCreate(t, f.w, f.path("n1", "n2", "a"), "x", Created)
+	if len(calls) != 3 || calls[0] != (call{huid, hgid}) || calls[1] != (call{huid, hgid}) {
+		t.Fatalf("new directories: chown calls %v", calls)
+	}
+	// Not root: no owner change.
+	calls = nil
+	geteuid = func() int { return 1000 }
+	mustCreate(t, f.w, f.path("b"), "x", Created)
+	if len(calls) != 0 {
+		t.Fatalf("chown as a user: %v", calls)
+	}
+	// An identical file found there is not chowned either.
+	geteuid = func() int { return 0 }
+	writeFile(t, f.path("c"), "x")
+	mustCreate(t, f.w, f.path("c"), "x", AlreadyPresent)
+	if len(calls) != 0 {
+		t.Fatalf("chown of a present file: %v", calls)
+	}
+}
+
+func mkfifoOrSkip(t *testing.T, p string) {
+	t.Helper()
+	if err := syscall.Mkfifo(p, 0o600); err != nil {
+		t.Skipf("no FIFO here: %v", err)
+	}
+}
+
+// A FIFO at the path, or swapped in between the look and the read, is
+// refused without the writer blocking on it.
+func TestAFIFOAtThePathIsRefusedWithoutBlocking(t *testing.T) {
+	f := setup(t)
+	p := f.path("fifo")
+	mkfifoOrSkip(t, p)
+	done := make(chan error, 1)
+	go func() { _, err := f.w.Create(p, []byte("x"), "deployment:t1"); done <- err }()
+	select {
+	case err := <-done:
+		refusal(t, err, "exists_not_ours")
+	case <-time.After(10 * time.Second):
+		t.Fatal("blocked on a FIFO")
+	}
+
+	// A regular file that becomes a FIFO between the Lstat and the open.
+	q := f.path("same")
+	writeFile(t, q, "x")
+	replace(t, &hook, func(point, dir, base string) {
+		if point == pointAfterLstat {
+			os.Remove(filepath.Join(dir, base))
+			if err := syscall.Mkfifo(filepath.Join(dir, base), 0o600); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	go func() { _, err := f.w.Create(q, []byte("x"), "deployment:t1"); done <- err }()
+	select {
+	case err := <-done:
+		refusal(t, err, "exists_not_ours")
+	case <-time.After(10 * time.Second):
+		t.Fatal("blocked on a FIFO swapped in")
+	}
+
+	// One of the agent's own files swapped for a FIFO before a removal.
+	r := f.path("ours")
+	hook = func(string, string, string) {}
+	mustCreate(t, f.w, r, "x", Created)
+	hook = func(point, dir, base string) {
+		if point == pointAfterLstat {
+			os.Remove(filepath.Join(dir, base))
+			if err := syscall.Mkfifo(filepath.Join(dir, base), 0o600); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	type result struct {
+		got RemoveOutcome
+		err error
+	}
+	rdone := make(chan result, 1)
+	go func() { got, err := f.w.Remove(r); rdone <- result{got, err} }()
+	select {
+	case res := <-rdone:
+		if res.err != nil || res.got != Changed {
+			t.Fatalf("Remove = %q, %v", res.got, res.err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Remove blocked on a FIFO")
+	}
+	if fi, err := os.Lstat(r); err != nil || fi.Mode()&os.ModeNamedPipe == 0 {
+		t.Fatal("the FIFO went")
+	}
+}

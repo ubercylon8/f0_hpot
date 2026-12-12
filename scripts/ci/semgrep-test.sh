@@ -13,7 +13,7 @@ set -eu
 
 fixtures=scripts/ci/semgrep-fixtures
 work=$(mktemp -d)
-canaries="apps/gateway/src/__semgrep_canary.ts apps/api/src/__semgrep_canary.ts agent/internal/sensors/__semgrep_canary.go agent/internal/sensors/shell_semgrep_canary.go"
+canaries="apps/gateway/src/__semgrep_canary.ts apps/api/src/__semgrep_canary.ts agent/internal/sensors/__semgrep_canary.go agent/internal/sensors/shell_semgrep_canary.go agent/internal/hostwrite/__semgrep_canary.go agent/internal/deploy/__semgrep_canary.go"
 
 cleanup() {
   # shellcheck disable=SC2086
@@ -124,6 +124,15 @@ canary sensors-no-outbound-connection agent/internal/sensors/__semgrep_canary.go
   'package sensors\n\nimport "net"\n\nfunc canary() { _, _ = net.ListenPacket("udp", "127.0.0.1:0") }\n'
 canary sensors-no-outbound-connection agent/internal/sensors/__semgrep_canary.go agent/internal/sensors \
   'package sensors\n\nimport "net"\n\nfunc canary(c *net.UDPConn, a *net.UDPAddr) { _, _ = c.WriteToUDP(nil, a) }\n'
+# The host writer and the deployments run nothing and dial nothing either.
+canary sensors-no-exec-in-handler agent/internal/hostwrite/__semgrep_canary.go agent/internal/hostwrite \
+  'package hostwrite\n\nimport "os/exec"\n\nfunc canary() error { return exec.Command("id").Run() }\n'
+canary sensors-no-outbound-connection agent/internal/hostwrite/__semgrep_canary.go agent/internal/hostwrite \
+  'package hostwrite\n\nimport "net"\n\nfunc canary() { _, _ = net.Dial("tcp", "127.0.0.1:1") }\n'
+canary sensors-no-exec-in-handler agent/internal/deploy/__semgrep_canary.go agent/internal/deploy \
+  'package deploy\n\nimport "os"\n\nfunc canary() { _, _ = os.StartProcess("/bin/true", nil, nil) }\n'
+canary sensors-no-outbound-connection agent/internal/deploy/__semgrep_canary.go agent/internal/deploy \
+  'package deploy\n\nimport "net/http"\n\nfunc canary() { _, _ = http.DefaultClient.Get("https://example.test/") }\n'
 canary sensors-no-dot-import agent/internal/sensors/__semgrep_canary.go agent/internal/sensors \
   'package sensors\n\nimport . "net"\n\nvar canary = ParseIP\n'
 canary shell-no-host-access agent/internal/sensors/shell_semgrep_canary.go agent/internal/sensors \

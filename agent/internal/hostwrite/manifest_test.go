@@ -1,0 +1,143 @@
+// Copyright 2026 The f0_hpot Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package hostwrite
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/f0rt1ka/f0-deception-agent/internal/decoyhash"
+)
+
+// marker is text placed in every corrupt manifest: no error may repeat it.
+const marker = "zq7marker"
+
+func entryJSON(path, hash, kind string) string {
+	return fmt.Sprintf(`{"path":%q,"sha256":%q,"created":"2026-12-12T00:00:00Z","origin":"deployment:%s","kind":%q}`, path, hash, marker, kind)
+}
+
+func TestACorruptManifestIsUnreadable(t *testing.T) {
+	platform := PlatformOf(runtime.GOOS)
+	abs := "/home/alice/" + marker
+	if platform == "windows" {
+		abs = `C:\Users\alice\` + marker
+	}
+	hash := decoyhash.Of([]byte("x"))
+	many := make([]string, MaxEntries+1)
+	for i := range many {
+		many[i] = entryJSON(fmt.Sprintf("%s%d", abs, i), hash, KindCreated)
+	}
+	valid := `{"version":1,"entries":[` + entryJSON(abs, hash, KindCreated) + `]}`
+	if _, err := parseManifest([]byte(valid), platform); err != nil {
+		t.Fatalf("the valid manifest: %v", err)
+	}
+	for name, data := range map[string]string{
+		"truncated":       valid[:len(valid)/2],
+		"empty":           "",
+		"not JSON":        marker,
+		"a bad character": `{"version":1,"entries":[]}` + "\x00" + marker,
+		"trailing value":  valid + ` {"` + marker + `":1}`,
+		"version 2":       `{"version":2,"entries":[]}`,
+		"no version":      `{"entries":[]}`,
+		"no entries":      `{"version":1}`,
+		"null entries":    `{"version":1,"entries":null}`,
+		"unknown field":   `{"version":1,"entries":[],"` + marker + `":1}`,
+		"wrong type":      `{"version":"` + marker + `","entries":[]}`,
+		"relative path":   `{"version":1,"entries":[` + entryJSON(marker, hash, KindCreated) + `]}`,
+		"denied path":     `{"version":1,"entries":[` + entryJSON(filepath.Join(filepath.Dir(abs), ".ssh", "authorized_keys"), hash, KindCreated) + `]}`,
+		"unclean path":    `{"version":1,"entries":[` + entryJSON(abs+string(filepath.Separator)+string(filepath.Separator)+"x", hash, KindCreated) + `]}`,
+		"bad hash":        `{"version":1,"entries":[` + entryJSON(abs, strings.ToUpper(hash), KindCreated) + `]}`,
+		"bad kind":        `{"version":1,"entries":[` + entryJSON(abs, hash, "adopted") + `]}`,
+		"bad origin":      `{"version":1,"entries":[` + strings.Replace(entryJSON(abs, hash, KindCreated), "deployment:", "\\u0007", 1) + `]}`,
+		"no time":         `{"version":1,"entries":[` + strings.Replace(entryJSON(abs, hash, KindCreated), `"created":"2026-12-12T00:00:00Z",`, "", 1) + `]}`,
+		"duplicate path":  `{"version":1,"entries":[` + entryJSON(abs, hash, KindCreated) + "," + entryJSON(abs, hash, KindPresent) + `]}`,
+		"257 entries":     `{"version":1,"entries":[` + strings.Join(many, ",") + `]}`,
+		"over the size":   `{"version":1,"entries":[]}` + strings.Repeat(" ", MaxManifestBytes),
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := parseManifest([]byte(data), platform)
+			if err == nil {
+				t.Fatal("parsed")
+			}
+			if strings.Contains(err.Error(), marker) || strings.Contains(err.Error(), "alice") {
+				t.Fatalf("the error repeats the content: %v", err)
+			}
+		})
+	}
+}
+
+func TestEncodeManifestRoundTrips(t *testing.T) {
+	platform := PlatformOf(runtime.GOOS)
+	p := "/home/alice/notes.txt"
+	if platform == "windows" {
+		p = `C:\Users\alice\notes.txt`
+	}
+	in := []Entry{{Path: p, SHA256: decoyhash.Of([]byte("x")), Created: time.Date(2026, 12, 12, 1, 2, 3, 4, time.UTC), Origin: "breadcrumb:bc_1", Kind: KindPresent}}
+	data, err := encodeManifest(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := parseManifest(data, platform)
+	if err != nil || len(out) != 1 || out[0] != in[0] {
+		t.Fatalf("%+v %v", out, err)
+	}
+	empty, _ := encodeManifest(nil)
+	if !bytes.Equal(empty, []byte(`{"version":1,"entries":[]}`)) {
+		t.Fatalf("%s", empty)
+	}
+}
+
+// The manifest is read through the key store: a link, a hard link or a file
+// over the limit at its name is unreadable, and left alone.
+func TestAManifestThatIsALinkIsUnreadable(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		make func(t *testing.T, f *fixture, mp string)
+	}{
+		{"symlink", func(t *testing.T, f *fixture, mp string) {
+			target := filepath.Join(f.tmp, "elsewhere.json")
+			os.WriteFile(target, []byte(`{"version":1,"entries":[]}`), 0o600)
+			symlinkOrSkip(t, target, mp)
+		}},
+		{"hard link", func(t *testing.T, f *fixture, mp string) {
+			target := filepath.Join(f.tmp, "elsewhere.json")
+			os.WriteFile(target, []byte(`{"version":1,"entries":[]}`), 0o600)
+			if runtime.GOOS == "windows" {
+				t.Skip("the key store does not count hard links on Windows")
+			}
+			if err := os.Link(target, mp); err != nil {
+				t.Skipf("no hard links: %v", err)
+			}
+		}},
+		{"over the limit", func(t *testing.T, f *fixture, mp string) {
+			os.WriteFile(mp, bytes.Repeat([]byte(" "), MaxManifestBytes+1), 0o600)
+		}},
+		{"a directory", func(t *testing.T, f *fixture, mp string) {
+			os.Mkdir(mp, 0o700)
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := setup(t)
+			mp := filepath.Join(f.keys, ManifestName)
+			c.make(t, f, mp)
+			before, _ := os.Lstat(mp)
+			w := f.open()
+			if st := w.Status(); st.State != "unreadable" {
+				t.Fatalf("status %+v", st)
+			}
+			_, err := w.Create(f.path("x"), []byte("x"), "deployment:t1")
+			refusal(t, err, "manifest_unreadable")
+			after, _ := os.Lstat(mp)
+			if !os.SameFile(before, after) || before.Size() != after.Size() {
+				t.Fatal("the manifest was replaced")
+			}
+		})
+	}
+}

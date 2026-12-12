@@ -1,0 +1,956 @@
+// Copyright 2026 The f0_hpot Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package hostwrite
+
+// The writer: every file the console can cause the agent to write goes
+// through it. It creates a file only where nothing is, records each file it
+// creates in a manifest kept in the key store, writes again only over a file
+// whose bytes are still what it recorded, and removes only such a file.
+//
+// The paths come from the console and the directories may belong to anyone
+// on the host, so the writer assumes a local user races it: it resolves the
+// parent directory, checks the resolved path against the rule again, then
+// holds every directory from the volume's root down, each checked to be the
+// plain directory it looked at, and does everything else relative to the
+// last one (os.Root). A file is created exclusively (O_EXCL: a link at the
+// name fails the create rather than being followed), read back only through
+// a handle that is the file it looked at, replaced by renaming a new file
+// over the name (never by writing into an existing file), and removed by
+// moving it aside first and checking that what moved is the file it hashed.
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"log"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"github.com/f0rt1ka/f0-deception-agent/internal/decoyhash"
+)
+
+// Status is the writer's state as the heartbeat reports it.
+type Status struct {
+	State   string `json:"state"` // "ok" | "full" | "unreadable" | "unavailable"
+	Entries int    `json:"entries"`
+	Error   string `json:"error,omitempty"` // at most 500 bytes
+}
+
+// Store keeps the manifest: *keystore.Store, opened with
+// keystore.OpenSized(keysDir, MaxManifestBytes). When it also has a Dir()
+// (the key directory), that directory and the one above it (the state
+// directory) are refused as places to write.
+type Store interface {
+	LoadOrCreate(name string, create func() ([]byte, error)) ([]byte, bool, error)
+	Replace(name string, data []byte) error
+}
+
+// Outcome is what Create did.
+type Outcome string
+
+const (
+	Created        Outcome = "created"         // nothing was at the path; the file was made and recorded
+	Unchanged      Outcome = "unchanged"       // the agent's own file already holds these bytes
+	Replaced       Outcome = "replaced"        // the agent's own, unchanged file now holds the new bytes
+	AlreadyPresent Outcome = "already_present" // a file the agent did not write holds exactly these bytes; nothing was written
+)
+
+// RemoveOutcome is what Remove did.
+type RemoveOutcome string
+
+const (
+	Removed RemoveOutcome = "removed"  // the agent's own, unchanged file was deleted
+	Missing RemoveOutcome = "missing"  // the agent's file is no longer there
+	Changed RemoveOutcome = "changed"  // the agent's file changed (bytes, links, kind): left as it is
+	NotOurs RemoveOutcome = "not_ours" // the agent did not create a file at the path
+)
+
+const (
+	maxStatusError = 500
+	// maxFileBytes bounds a file the writer writes or reads back. A
+	// heartbeat answer, which carries the bytes, is at most 8 MiB.
+	maxFileBytes = 64 << 20
+)
+
+// Package variables that tests replace.
+var (
+	// extraDenied names directories refused at run time, beside the rule's
+	// table: the directory of the agent's executable and, on Windows, the
+	// system's own directories where the environment puts them.
+	extraDenied = func() []string {
+		exe, err := os.Executable()
+		if err != nil {
+			exe = ""
+		}
+		return runtimeDenied(runtime.GOOS, os.Getenv, exe)
+	}
+	// userHomeDir is the agent process's home, a place parent directories
+	// may be made in.
+	userHomeDir = os.UserHomeDir
+	geteuid     = os.Geteuid
+	chownFile   = func(f *os.File, uid, gid int) error { return f.Chown(uid, gid) }
+	writeData   = func(f *os.File, data []byte) error { _, err := f.Write(data); return err }
+	// hook runs at the named points, between a check and the step that
+	// relies on it, so a test can race the writer there.
+	hook = func(point, dir, base string) {}
+)
+
+const (
+	pointParentResolved = "parent-resolved" // the parent is resolved and checked; nothing is open
+	pointAfterLstat     = "after-lstat"     // the name was looked at; it is about to be opened and read
+	pointBeforeCreate   = "before-create"   // the entry is recorded; the exclusive create is next
+	pointBeforeRename   = "before-rename"   // a replacement is written and recorded; the rename is next
+	pointBeforeRemove   = "before-remove"   // the file was hashed; it is about to be moved aside
+)
+
+// runtimeDenied is extraDenied for an operating system, an environment and
+// an executable path. The Windows variables are read as the system set
+// them: the table names C:\Windows and C:\Program Files*, but a host may
+// keep them elsewhere, and %ProgramData% too.
+func runtimeDenied(goos string, getenv func(string) string, exe string) []string {
+	var out []string
+	add := func(p string) {
+		if p != "" && !contains(out, p) {
+			out = append(out, p)
+		}
+	}
+	if goos != "windows" {
+		if exe != "" {
+			add(filepath.Dir(exe))
+		}
+		return out
+	}
+	trim := func(s string) string {
+		s = strings.TrimRight(s, `\/`)
+		if len(s) == 2 && s[1] == ':' {
+			return s + `\`
+		}
+		return s
+	}
+	if i := strings.LastIndexAny(exe, `\/`); i >= 0 {
+		add(trim(exe[:i]))
+	}
+	for _, v := range []string{"SystemRoot", "windir", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"} {
+		add(trim(getenv(v)))
+	}
+	if pd := trim(getenv("ProgramData")); pd != "" {
+		for _, sub := range []string{`f0-deception`, `ssh`, `Microsoft\Windows\Start Menu\Programs\StartUp`} {
+			add(strings.TrimRight(pd, `\`) + `\` + sub)
+		}
+	}
+	return out
+}
+
+// deniedBy says whether path is prefix or below it: every platform folds
+// case, and on Windows any drive matches, as for the table's prefixes.
+func deniedBy(platform, path, prefix string) bool { return within(platform, path, prefix, true) }
+
+var errNoManifest = errors.New("no manifest")
+
+// errNotTheFile: what was opened is not what was looked at (swapped
+// between the two), or it has more than one link.
+var errNotTheFile = errors.New("not the file that was looked at")
+
+// Writer creates, replaces and removes the files the console asks for. It
+// is safe for concurrent use; the agent opens one and shares it, since two
+// writers over one store would each overwrite the other's manifest.
+type Writer struct {
+	mu        sync.Mutex
+	store     Store
+	entries   []Entry
+	platform  string
+	agentHome string   // resolved
+	ownDirs   []string // the key directory and the state directory
+	state     string   // "ok", "unreadable" or "unavailable"
+	err       string
+}
+
+// Unavailable is a writer that refuses every write and removal: the agent
+// has no state directory to keep a manifest in.
+func Unavailable(reason string) *Writer {
+	return &Writer{platform: PlatformOf(runtime.GOOS), state: "unavailable", err: bound(reason)}
+}
+
+// Open reads the manifest from store and returns a writer, never nil. An
+// absent manifest is an empty one. One that cannot be read makes the writer
+// refuse every write and removal (manifest_unreadable) until the operator
+// moves it aside: it is never rewritten. Entries whose file is gone are
+// dropped.
+func Open(store Store) *Writer {
+	if store == nil {
+		return Unavailable("no key store")
+	}
+	w := &Writer{store: store, platform: PlatformOf(runtime.GOOS), state: "ok"}
+	if home, err := userHomeDir(); err == nil && filepath.IsAbs(home) {
+		if r, err := filepath.EvalSymlinks(home); err == nil {
+			home = r
+		}
+		w.agentHome = filepath.Clean(home)
+	}
+	where := ManifestName
+	if d, ok := store.(interface{ Dir() string }); ok && d.Dir() != "" {
+		keys, err := filepath.Abs(d.Dir())
+		if err != nil {
+			keys = filepath.Clean(d.Dir())
+		}
+		w.ownDirs = []string{keys, filepath.Dir(keys)}
+		where = filepath.Join(keys, ManifestName)
+	}
+	data, _, err := store.LoadOrCreate(ManifestName, func() ([]byte, error) { return nil, errNoManifest })
+	if err == nil {
+		w.entries, err = parseManifest(data, w.platform)
+	} else if errors.Is(err, errNoManifest) {
+		err = nil
+	}
+	if err != nil {
+		w.entries = nil
+		w.state = "unreadable"
+		w.err = bound(fmt.Sprintf("the manifest %s cannot be read (%v); every deployment, planted file and removal is refused until it is moved aside", where, err))
+		log.Printf("host writes: %s", w.err)
+		return w
+	}
+	if w.dropGone() {
+		if err := w.save(); err != nil {
+			log.Printf("host writes: dropping the entries of files that are gone: %v", err)
+		}
+	}
+	return w
+}
+
+// Status is the writer's state: "full" while MaxEntries files are recorded.
+func (w *Writer) Status() Status {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	st := Status{State: w.state, Entries: len(w.entries), Error: w.err}
+	if st.State == "ok" && len(w.entries) >= MaxEntries {
+		st.State = "full"
+	}
+	return st
+}
+
+// Owns says whether the file at path is one the agent created and has
+// recorded (a file found present is not).
+func (w *Writer) Owns(path string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.state != "ok" {
+		return false
+	}
+	t, err := w.lookup(path)
+	if err != nil {
+		return false
+	}
+	i := w.find(t.key)
+	if i < 0 && t.parent != "" {
+		if fi, err := os.Lstat(filepath.Join(t.parent, t.base)); err == nil {
+			i = w.findSameFile(fi)
+		}
+	}
+	return i >= 0 && w.entries[i].Kind == KindCreated
+}
+
+// Create writes data at path, only where nothing is or over the agent's own
+// unchanged file; a file the agent did not write is used only when its
+// bytes are exactly data (already_present), and is never written. origin
+// names what asked ("deployment:<id>", "sensor:planted_credential",
+// "breadcrumb:<id>"). A refusal is a *Refusal.
+func (w *Writer) Create(path string, data []byte, origin string) (Outcome, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if r := w.refuseState(); r != nil {
+		return "", r
+	}
+	if !validOrigin(origin) {
+		return "", errors.New("host writes: the origin is empty, too long or not text")
+	}
+	if len(data) > maxFileBytes {
+		return "", fmt.Errorf("host writes: %d bytes, over the %d-byte limit", len(data), maxFileBytes)
+	}
+	t, err := w.resolve(path)
+	if err != nil {
+		return "", err
+	}
+	hook(pointParentResolved, t.parent, t.base)
+	root, parent, err := openDirNoFollow(t.parent)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+	i := w.find(t.key)
+	fi, err := root.Lstat(t.base)
+	if errors.Is(err, fs.ErrNotExist) {
+		return w.createNew(root, parent, t, i, data, origin)
+	}
+	if err != nil {
+		return "", err
+	}
+	if i < 0 {
+		i = w.findSameFile(fi)
+	}
+	if i >= 0 && w.entries[i].Kind == KindCreated {
+		return w.rewrite(root, parent, t, i, fi, data, origin)
+	}
+	return w.usePresent(root, t, i, fi, data, origin)
+}
+
+// createNew records the file, then creates it exclusively. Recording
+// first means a crash leaves an entry whose file is missing (dropped at the
+// next start) or holds part of the bytes (changed_since_written: never
+// written over or removed), never a file the agent wrote and does not know.
+func (w *Writer) createNew(root *os.Root, parent os.FileInfo, t target, i int, data []byte, origin string) (Outcome, error) {
+	if i < 0 {
+		if err := w.roomForOne(); err != nil {
+			return "", err
+		}
+	}
+	// An entry for this path whose file is gone is stale: it is replaced.
+	undo, err := w.put(i, Entry{Path: t.key, SHA256: decoyhash.Of(data), Created: time.Now().UTC(), Origin: origin, Kind: KindCreated})
+	if err != nil {
+		return "", err
+	}
+	hook(pointBeforeCreate, t.parent, t.base)
+	if err := writeNew(root, t.base, parent, data); err != nil {
+		undo()
+		if errors.Is(err, fs.ErrExist) {
+			return "", w.notOurs(t)
+		}
+		return "", err
+	}
+	return Created, nil
+}
+
+// rewrite handles a path the agent created and recorded.
+func (w *Writer) rewrite(root *os.Root, parent os.FileInfo, t target, i int, fi os.FileInfo, data []byte, origin string) (Outcome, error) {
+	e := w.entries[i]
+	if !fi.Mode().IsRegular() {
+		return "", w.notRegular(t)
+	}
+	hook(pointAfterLstat, t.parent, t.base)
+	sum, err := hashVerified(root, t.base, fi)
+	if errors.Is(err, errNotTheFile) {
+		return "", w.notRegular(t)
+	}
+	if err != nil {
+		return "", err
+	}
+	if sum != e.SHA256 {
+		return "", &Refusal{Reason: "changed_since_written", Detail: t.requested + " was written by this agent and has changed since; it is left as it is: delete it on the host to have it written again"}
+	}
+	next := decoyhash.Of(data)
+	if next == e.SHA256 {
+		return Unchanged, nil
+	}
+	tmp := t.base + "." + randomHex() + ".tmp"
+	if err := writeNew(root, tmp, parent, data); err != nil {
+		return "", err
+	}
+	undo, err := w.put(i, Entry{Path: e.Path, SHA256: next, Created: time.Now().UTC(), Origin: origin, Kind: KindCreated})
+	if err != nil {
+		_ = root.Remove(tmp)
+		return "", err
+	}
+	hook(pointBeforeRename, t.parent, t.base)
+	if err := root.Rename(tmp, t.base); err != nil {
+		_ = root.Remove(tmp)
+		undo()
+		return "", err
+	}
+	return Replaced, nil
+}
+
+// usePresent handles a file the agent did not create: not recorded, or
+// recorded as present. It is used when it is a regular file with one link
+// holding exactly data; nothing is written to it, its times and owner
+// included.
+func (w *Writer) usePresent(root *os.Root, t target, i int, fi os.FileInfo, data []byte, origin string) (Outcome, error) {
+	if !fi.Mode().IsRegular() || fi.Size() != int64(len(data)) {
+		return "", w.notOurs(t)
+	}
+	hook(pointAfterLstat, t.parent, t.base)
+	same, err := equalVerified(root, t.base, fi, data)
+	if errors.Is(err, errNotTheFile) || (err == nil && !same) {
+		return "", w.notOurs(t)
+	}
+	if err != nil {
+		return "", err
+	}
+	if i >= 0 {
+		return AlreadyPresent, nil
+	}
+	if err := w.roomForOne(); err != nil {
+		return "", err
+	}
+	if _, err := w.put(-1, Entry{Path: t.key, SHA256: decoyhash.Of(data), Created: time.Now().UTC(), Origin: origin, Kind: KindPresent}); err != nil {
+		return "", err
+	}
+	return AlreadyPresent, nil
+}
+
+// Remove deletes the file at path when the agent created it and it is
+// unchanged: a regular file with one link whose bytes are the ones
+// recorded. A file found present is left in place, with a *Refusal
+// exists_not_ours saying so.
+func (w *Writer) Remove(path string) (RemoveOutcome, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if r := w.refuseState(); r != nil {
+		return "", r
+	}
+	t, err := w.lookup(path)
+	if err != nil {
+		return "", err
+	}
+	var root *os.Root
+	var fi os.FileInfo
+	lerr := fs.ErrNotExist // the parent is gone, so is the file
+	if t.parent != "" {
+		root, _, err = openDirNoFollow(t.parent)
+		if err != nil {
+			return "", err
+		}
+		defer root.Close()
+		fi, lerr = root.Lstat(t.base)
+	}
+	i := w.find(t.key)
+	if i < 0 && lerr == nil {
+		i = w.findSameFile(fi)
+	}
+	if i < 0 {
+		return NotOurs, nil
+	}
+	if w.entries[i].Kind == KindPresent {
+		return NotOurs, &Refusal{Reason: "exists_not_ours", Detail: t.requested + " was present before the agent was asked to write it; left in place"}
+	}
+	if errors.Is(lerr, fs.ErrNotExist) {
+		w.drop(i)
+		return Missing, nil
+	}
+	if lerr != nil {
+		return "", lerr
+	}
+	if !fi.Mode().IsRegular() {
+		return Changed, nil
+	}
+	hook(pointAfterLstat, t.parent, t.base)
+	sum, err := hashVerified(root, t.base, fi)
+	if errors.Is(err, errNotTheFile) {
+		return Changed, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if sum != w.entries[i].SHA256 {
+		return Changed, nil
+	}
+	hook(pointBeforeRemove, t.parent, t.base)
+	removed, err := removeVerified(root, t.base, fi)
+	if err != nil {
+		return "", err
+	}
+	if !removed {
+		return Changed, nil
+	}
+	w.drop(i)
+	return Removed, nil
+}
+
+// target is a path the writer acts on.
+type target struct {
+	requested string // the path asked for, in its normal form: the one a message names
+	parent    string // the parent directory, links resolved; "" when it does not exist (lookup only)
+	base      string // the file's name
+	key       string // the path recorded: the resolved parent and the name, in normal form
+}
+
+// resolve checks path, makes its missing parent directories (inside a home
+// only), resolves the parent and checks the resolved path again.
+func (w *Writer) resolve(path string) (target, error) {
+	p, err := w.check(path)
+	if err != nil {
+		return target{}, err
+	}
+	dir, base := filepath.Dir(p), filepath.Base(p)
+	ancestor, missing := dir, []string(nil)
+	for {
+		_, err := os.Lstat(ancestor)
+		if err == nil {
+			break
+		}
+		up := filepath.Dir(ancestor)
+		if !errors.Is(err, fs.ErrNotExist) || up == ancestor {
+			return target{}, err
+		}
+		missing = append([]string{filepath.Base(ancestor)}, missing...)
+		ancestor = up
+	}
+	resolved, err := filepath.EvalSymlinks(ancestor)
+	if err != nil {
+		return target{}, err
+	}
+	// The whole path as it will be once the directories are made: checked
+	// before any is made, so none is made in a denied place.
+	full := filepath.Join(append(append([]string{resolved}, missing...), base)...)
+	if _, err := w.check(full); err != nil {
+		return target{}, resolvesTo(full)
+	}
+	if len(missing) > 0 {
+		if err := w.makeParents(resolved, missing, dir); err != nil {
+			return target{}, err
+		}
+	}
+	parent, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return target{}, err
+	}
+	key, err := w.check(filepath.Join(parent, base))
+	if err != nil {
+		return target{}, resolvesTo(filepath.Join(parent, base))
+	}
+	return target{requested: p, parent: parent, base: base, key: key}, nil
+}
+
+// lookup finds the recorded form of path for a removal or Owns: it makes
+// nothing, and a path the rule now denies (a deny list that grew in an
+// upgrade, say) is still looked up, since only a file the agent recorded is
+// ever removed.
+func (w *Writer) lookup(path string) (target, error) {
+	p, err := normalForm(w.platform, path)
+	if err != nil {
+		return target{}, err
+	}
+	dir, base := filepath.Dir(p), filepath.Base(p)
+	parent, err := filepath.EvalSymlinks(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return target{requested: p, base: base, key: p}, nil
+	}
+	if err != nil {
+		return target{}, err
+	}
+	key, err := normalForm(w.platform, filepath.Join(parent, base))
+	if err != nil {
+		return target{}, resolvesTo(filepath.Join(parent, base))
+	}
+	return target{requested: p, parent: parent, base: base, key: key}, nil
+}
+
+// check is the rule and the agent's own directories: the normal form of p,
+// or a *Refusal.
+func (w *Writer) check(p string) (string, error) {
+	n, err := CheckPath(w.platform, p)
+	if err != nil {
+		return "", err
+	}
+	for _, d := range append(extraDenied(), w.ownDirs...) {
+		if d == "" {
+			continue
+		}
+		forms := []string{d}
+		if r, err := filepath.EvalSymlinks(d); err == nil && r != d {
+			forms = append(forms, r)
+		}
+		for _, form := range forms {
+			if deniedBy(w.platform, n, form) {
+				return "", &Refusal{Reason: "denied", Detail: "under " + d + ", one of the agent's own or the system's directories on this host"}
+			}
+		}
+	}
+	return n, nil
+}
+
+func resolvesTo(p string) error {
+	return &Refusal{Reason: "denied", Detail: "resolves to " + p}
+}
+
+// normalForm is CheckPath's normal form of p, also for a path that is
+// well-formed but denied.
+func normalForm(platform, p string) (string, error) {
+	n, err := CheckPath(platform, p)
+	if err == nil {
+		return n, nil
+	}
+	var r *Refusal
+	if !errors.As(err, &r) || r.Reason != "denied" || (platform != "unix" && platform != "darwin" && platform != "windows") {
+		return "", err
+	}
+	windows := platform == "windows"
+	drive, parts := splitVolume(p, windows)
+	if parts == nil {
+		return "", err
+	}
+	sep := "/"
+	if windows {
+		sep = `\`
+	}
+	return drive + sep + strings.Join(parts, sep), nil
+}
+
+// makeParents makes the missing directories below ancestor (resolved),
+// 0700, each given the home's owner when the agent runs as root. Only
+// inside a home directory: anywhere else the operator makes them.
+func (w *Writer) makeParents(ancestor string, missing []string, dir string) error {
+	home, ok := homeOf(w.platform, ancestor, w.agentHome)
+	if !ok {
+		return &Refusal{Reason: "parent_outside_home", Detail: dir + " does not exist, and the agent makes a missing directory only inside a home directory: make it on the host, or choose a path in a home"}
+	}
+	root, homeInfo, err := openDirNoFollow(home)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	rel, err := filepath.Rel(home, ancestor)
+	if err != nil {
+		return err
+	}
+	for _, name := range missing {
+		rel = filepath.Join(rel, name)
+		err := root.Mkdir(rel, 0o700)
+		if errors.Is(err, fs.ErrExist) {
+			continue // made meanwhile: the final checks see what it is
+		}
+		if err != nil {
+			return err
+		}
+		if err := ownDirectory(root, rel, homeInfo); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ownDirectory sets a directory just made to exactly 0700 (whatever the
+// umask) and to the home's owner when root, through a handle checked to be
+// that directory.
+func ownDirectory(root *os.Root, name string, home os.FileInfo) error {
+	fi, err := root.Lstat(name)
+	if err != nil {
+		return err
+	}
+	d, err := root.OpenFile(name, openReadFlags, 0)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	di, err := d.Stat()
+	if err != nil || !plainDirectory(fi) || !os.SameFile(fi, di) {
+		return &Refusal{Reason: "denied", Detail: "a directory the agent made was replaced while it was set up"}
+	}
+	if runtime.GOOS != "windows" {
+		if err := d.Chmod(0o700); err != nil {
+			return err
+		}
+	}
+	return setOwner(d, home)
+}
+
+// plainDirectory says whether fi, from an Lstat, is a directory and not a
+// link to one. On Windows Go reports a junction, and any other reparse
+// point (a cloud-file placeholder folder too), as ModeIrregular.
+func plainDirectory(fi fs.FileInfo) bool { return fi.Mode().Type() == fs.ModeDir }
+
+// openDirNoFollow opens dir by walking down from its volume's root, one
+// component at a time: each must be a plain directory (not a link, not a
+// junction), and the handle opened must be the directory that was looked
+// at. A link swapped into any component after the parent was resolved is
+// refused, never followed. It returns the open directory and its Stat.
+func openDirNoFollow(dir string) (*os.Root, os.FileInfo, error) {
+	changed := &Refusal{Reason: "denied", Detail: dir + " changed while it was opened (a part of it is not a plain directory)"}
+	vol := filepath.VolumeName(dir)
+	r, err := os.OpenRoot(vol + string(filepath.Separator))
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := r.Stat(".")
+	if err != nil {
+		r.Close()
+		return nil, nil, err
+	}
+	for _, c := range strings.FieldsFunc(dir[len(vol):], func(c rune) bool { return c < 0x80 && os.IsPathSeparator(uint8(c)) }) {
+		fi, err := r.Lstat(c)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			r.Close()
+			return nil, nil, err
+		}
+		if err != nil || !plainDirectory(fi) {
+			r.Close()
+			return nil, nil, changed
+		}
+		sub, err := r.OpenRoot(c)
+		r.Close()
+		if err != nil {
+			return nil, nil, changed
+		}
+		si, err := sub.Stat(".")
+		if err != nil || !os.SameFile(fi, si) {
+			sub.Close()
+			return nil, nil, changed
+		}
+		r, info = sub, si
+	}
+	return r, info, nil
+}
+
+// writeNew creates name exclusively in root, 0600, owned as its directory
+// when root, writes data and syncs it. On any failure after the create the
+// file is emptied and removed (if it is still the one made).
+func writeNew(root *os.Root, name string, dir os.FileInfo, data []byte) error {
+	f, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	made, err := f.Stat()
+	if err == nil {
+		// The create mode passed through the umask; this makes it exactly
+		// 0600.
+		err = f.Chmod(0o600)
+	}
+	if err == nil {
+		err = setOwner(f, dir)
+	}
+	if err == nil {
+		err = writeData(f, data)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if err != nil {
+		_ = f.Truncate(0)
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil && made != nil {
+		if now, lerr := root.Lstat(name); lerr == nil && os.SameFile(now, made) {
+			_ = root.Remove(name)
+		}
+	}
+	if errors.Is(err, fs.ErrExist) {
+		// Only the create may say the name exists.
+		err = fmt.Errorf("host writes: writing %s: %v", name, err)
+	}
+	return err
+}
+
+// openVerified opens name for reading: it must be the regular file fi
+// describes, with one link; errNotTheFile otherwise.
+func openVerified(root *os.Root, name string, fi os.FileInfo) (*os.File, error) {
+	f, err := root.OpenFile(name, openReadFlags, 0)
+	if err != nil {
+		// Swapped since it was looked at (gone, or a link that leads out
+		// of the directory): not the file.
+		if now, lerr := root.Lstat(name); lerr != nil || !os.SameFile(now, fi) {
+			return nil, errNotTheFile
+		}
+		return nil, err
+	}
+	ofi, err := f.Stat()
+	if err != nil || !ofi.Mode().IsRegular() || !os.SameFile(fi, ofi) {
+		f.Close()
+		return nil, errNotTheFile
+	}
+	if n, err := linkCount(f, ofi); err != nil || n != 1 {
+		f.Close()
+		return nil, errNotTheFile
+	}
+	return f, nil
+}
+
+// hashVerified is the decoyhash of the file at name, read through a
+// verified handle; a file over maxFileBytes hashes to "" (matches nothing).
+func hashVerified(root *os.Root, name string, fi os.FileInfo) (string, error) {
+	f, err := openVerified(root, name, fi)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(f, maxFileBytes+1))
+	if err != nil {
+		return "", err
+	}
+	if n > maxFileBytes {
+		return "", nil
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// equalVerified says whether the file at name holds exactly data, reading
+// at most len(data)+1 bytes through a verified handle.
+func equalVerified(root *os.Root, name string, fi os.FileInfo, data []byte) (bool, error) {
+	f, err := openVerified(root, name, fi)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	got, err := io.ReadAll(io.LimitReader(f, int64(len(data))+1))
+	if err != nil {
+		return false, err
+	}
+	return string(got) == string(data), nil
+}
+
+// removeVerified deletes name only if it is still the file fi describes:
+// it moves the name aside to a random name, checks that what moved is that
+// file, and deletes it; anything else is put back. false: something else
+// was there.
+func removeVerified(root *os.Root, name string, fi os.FileInfo) (bool, error) {
+	aside := name + "." + randomHex() + ".tmp"
+	if err := root.Rename(name, aside); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	moved, err := root.Lstat(aside)
+	if err == nil && moved.Mode().IsRegular() && os.SameFile(moved, fi) {
+		if err := root.Remove(aside); err != nil {
+			putBack(root, aside, name)
+			return false, err
+		}
+		return true, nil
+	}
+	putBack(root, aside, name)
+	return false, nil
+}
+
+// putBack returns what removeVerified moved aside to its name without
+// replacing anything that has appeared there since: a hard link, which
+// fails if the name exists; for a directory, which cannot be linked, a
+// rename when the name is still free.
+func putBack(root *os.Root, aside, name string) {
+	if err := root.Link(aside, name); err == nil {
+		_ = root.Remove(aside)
+		return
+	}
+	if _, err := root.Lstat(name); errors.Is(err, fs.ErrNotExist) {
+		if err := root.Rename(aside, name); err == nil {
+			return
+		}
+	}
+	log.Printf("host writes: something replaced %s while it was being removed; it was left as %s", name, aside)
+}
+
+func randomHex() string {
+	var b [4]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+func (w *Writer) refuseState() *Refusal {
+	switch w.state {
+	case "unavailable":
+		return &Refusal{Reason: "unavailable", Detail: "host writes are unavailable: " + w.err}
+	case "unreadable":
+		return &Refusal{Reason: "manifest_unreadable", Detail: w.err}
+	}
+	return nil
+}
+
+func (w *Writer) notOurs(t target) error {
+	return &Refusal{Reason: "exists_not_ours", Detail: "a file is at " + t.requested + " that this agent did not create; it is used only while its bytes are exactly what was asked for, and is never overwritten or removed by the agent: delete it on the host or choose another path"}
+}
+
+func (w *Writer) notRegular(t target) error {
+	return &Refusal{Reason: "not_regular", Detail: t.requested + " was written by this agent but is no longer a regular file with one link; it is left as it is"}
+}
+
+func (w *Writer) find(key string) int {
+	return slices.IndexFunc(w.entries, func(e Entry) bool { return e.Path == key })
+}
+
+// findSameFile is the entry whose file is fi under another spelling (the
+// case of a name on a file system that ignores case), or -1.
+func (w *Writer) findSameFile(fi os.FileInfo) int {
+	return slices.IndexFunc(w.entries, func(e Entry) bool {
+		other, err := os.Lstat(e.Path)
+		return err == nil && os.SameFile(other, fi)
+	})
+}
+
+// roomForOne refuses a new entry at the cap, after dropping entries whose
+// file is gone. Nothing is evicted.
+func (w *Writer) roomForOne() error {
+	if len(w.entries) < MaxEntries {
+		return nil
+	}
+	if w.dropGone() {
+		if err := w.save(); err != nil {
+			log.Printf("host writes: dropping the entries of files that are gone: %v", err)
+		}
+	}
+	if len(w.entries) < MaxEntries {
+		return nil
+	}
+	return &Refusal{Reason: "manifest_full", Detail: fmt.Sprintf("%d files written by this agent are recorded; retire or delete some", MaxEntries)}
+}
+
+// dropGone drops the entries whose file no longer exists; true if any.
+func (w *Writer) dropGone() bool {
+	n := len(w.entries)
+	w.entries = slices.DeleteFunc(w.entries, func(e Entry) bool {
+		_, err := os.Lstat(e.Path)
+		return errors.Is(err, fs.ErrNotExist)
+	})
+	return len(w.entries) != n
+}
+
+// put records e at index i (appended when i < 0) and saves the manifest;
+// on failure nothing changes. undo restores the entries as they were.
+func (w *Writer) put(i int, e Entry) (undo func(), err error) {
+	before := slices.Clone(w.entries)
+	if i < 0 {
+		w.entries = append(w.entries, e)
+	} else {
+		w.entries[i] = e
+	}
+	if err := w.save(); err != nil {
+		w.entries = before
+		return nil, fmt.Errorf("host writes: recording %s: %w", e.Path, err)
+	}
+	return func() {
+		w.entries = before
+		if err := w.save(); err != nil {
+			log.Printf("host writes: taking back the entry of %s: %v", e.Path, err)
+		}
+	}, nil
+}
+
+// drop forgets entry i. If the manifest cannot be saved the entry stays on
+// disk, for a file that is gone: the next start drops it.
+func (w *Writer) drop(i int) {
+	path := w.entries[i].Path
+	w.entries = slices.Delete(w.entries, i, i+1)
+	if err := w.save(); err != nil {
+		log.Printf("host writes: dropping the entry of %s: %v", path, err)
+	}
+}
+
+func (w *Writer) save() error {
+	data, err := encodeManifest(w.entries)
+	if err != nil {
+		return err
+	}
+	return w.store.Replace(ManifestName, data)
+}
+
+// bound cuts s to at most maxStatusError bytes, between two runes.
+func bound(s string) string {
+	if len(s) <= maxStatusError {
+		return s
+	}
+	cut := maxStatusError
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
