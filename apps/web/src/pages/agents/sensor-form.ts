@@ -134,6 +134,7 @@ export const UNDELIVERED_REASONS: Readonly<Record<UndeliveredReason, string>> = 
   over_budget: `this agent's token files are over ${kib(DECOY_FILE_LIMITS.maxAgentArtifactBytes)} together`,
   invalid: "the stored entry is not a valid file",
   agent_too_old: "this agent's release predates decoy files: upgrade the agent",
+  not_armed: "its cloud decoy is not armed",
 };
 
 /** A file the API does not send to the agent: its name as stored, and why. */

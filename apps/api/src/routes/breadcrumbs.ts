@@ -8,7 +8,7 @@ import { z } from "zod";
 import {
   BREADCRUMB_TARGET_KINDS,
   BREADCRUMB_USERNAME_PATTERN,
-  breadcrumbPlantSchema,
+  breadcrumbSensorPlantSchema,
   breadcrumbStateSchema,
   hostPlatformOf,
   joinHostPath,
@@ -131,7 +131,9 @@ export function registerBreadcrumbRoutes(
     async (request, reply) => {
       const agentId = idParam(request);
       request.audit.target = { type: "agent", id: agentId };
-      const parsed = breadcrumbPlantSchema.safeParse(request.body);
+      // The sensor kinds only, for now: a cloud kind (aws_profile, azure_profile) is refused as invalid
+      // until its plant route lands (breadcrumbPlantSchema is the union of both).
+      const parsed = breadcrumbSensorPlantSchema.safeParse(request.body);
       if (!parsed.success) {
         const issues = parsed.error.issues.slice(0, 3).map((i) => `${i.path.join(".") || "body"}: ${i.message}`);
         return refuse(reply, request, 400, "invalid_request", issues.join("; "));

@@ -608,6 +608,10 @@ export function renderBreadcrumb(input: RenderInput): string {
     case "script":
       lines = input.platform === "windows" ? powershellScript(input, t) : bashScript(input, t);
       break;
+    case "aws_profile":
+    case "azure_profile":
+      // Unreachable: checkRenderInput refuses a kind that points at no sensor.
+      throw new Error("breadcrumb not rendered: a cloud kind is not rendered here");
   }
   const text = lines.map((l) => l + eol).join("");
   if (Buffer.byteLength(text, "utf8") > BREADCRUMB_MAX_BYTES) throw new Error("breadcrumb over its size limit");

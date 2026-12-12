@@ -13,17 +13,19 @@ import {
   FINAL_BREADCRUMB_STATES,
   MAX_AGENT_SENSORS,
   RETIRABLE_BREADCRUMB_STATES,
-  breadcrumbKindSchema,
   breadcrumbTargetHostSchema,
   breadcrumbUsernameSchema,
   hostPlatformOf,
+  sensorBreadcrumbKindSchema,
   suggestBreadcrumbPath,
   type BreadcrumbKind,
+  type BreadcrumbSensorPlant,
+  type SensorBreadcrumbKind,
   type BreadcrumbState,
   type BreadcrumbTokenStatus,
   type HostPathRefusal,
 } from "@f0/deception-shared";
-import { api, ApiError, ForbiddenError, type AgentRow, type Breadcrumb, type BreadcrumbPlant } from "../../api.js";
+import { api, ApiError, ForbiddenError, type AgentRow, type Breadcrumb } from "../../api.js";
 import { useSession } from "@/lib/session";
 import { InertText, inertString } from "@/lib/inert-text";
 import { localDateTime, timeAgo } from "@/lib/time";
@@ -65,6 +67,9 @@ const KINDS: Readonly<Record<BreadcrumbKind, { label: string; note: string }>> =
     label: "Script",
     note: "A shell or PowerShell script that connects to an ssh, rdp or smb honeypot with a user name and a password.",
   },
+  // Not offered by the form yet: listed so that a row of these kinds has a label.
+  aws_profile: { label: "AWS credentials file", note: "An AWS credentials file carrying a cloud decoy's access key." },
+  azure_profile: { label: "Azure service principal file", note: "A service principal file carrying a cloud decoy's client secret." },
 };
 
 /** Each state in words, and what it means for the file on the host. */
@@ -168,7 +173,7 @@ function namedField(sentence: string): { field: Field; rest: string } {
  * operator can act on. A code not in the table shows as itself, with the
  * API's message, as text.
  */
-const PLANT_REFUSALS: Readonly<Record<string, (e: ApiError, sent: BreadcrumbPlant) => Refusal>> = {
+const PLANT_REFUSALS: Readonly<Record<string, (e: ApiError, sent: BreadcrumbSensorPlant) => Refusal>> = {
   invalid_request: (e) => {
     const first = namedField(e.detail.split("; ")[0] ?? "");
     const words: Partial<Record<Field, string>> = {
@@ -228,7 +233,7 @@ const PLANT_REFUSALS: Readonly<Record<string, (e: ApiError, sent: BreadcrumbPlan
   password_collision: () => ({ field: "form", message: "No unused password was drawn this time: plant again." }),
 };
 
-function plantRefusal(err: unknown, sent: BreadcrumbPlant): Refusal {
+function plantRefusal(err: unknown, sent: BreadcrumbSensorPlant): Refusal {
   if (err instanceof ForbiddenError) return { field: "form", message: "Your role does not allow planting breadcrumbs." };
   if (err instanceof ApiError) {
     const known = err.code !== null ? PLANT_REFUSALS[err.code] : undefined;
@@ -434,7 +439,7 @@ function PlantForm({
 }) {
   const base = useId();
   const id = (field: Field | "kind-note" | "path-hint" | "blocked") => `${base}-${field}`;
-  const [kind, setKind] = useState<BreadcrumbKind>("credentials_note");
+  const [kind, setKind] = useState<SensorBreadcrumbKind>("credentials_note");
   const [target, setTarget] = useState("");
   const [choice, setChoice] = useState(randomChoice);
   const suggest = (k: BreadcrumbKind, c: number) => (platform === null ? "" : suggestBreadcrumbPath(platform, k, c));
@@ -457,12 +462,12 @@ function PlantForm({
   const chosen = options.find((o) => o.value === target) ?? null;
 
   /** A suggested path follows the kind and the name choice; a typed one stays. */
-  function resuggest(nextKind: BreadcrumbKind, nextChoice: number) {
+  function resuggest(nextKind: SensorBreadcrumbKind, nextChoice: number) {
     if (path === "" || path === suggest(kind, choice)) setPath(suggest(nextKind, nextChoice));
     setChoice(nextChoice);
   }
 
-  function changeKind(next: BreadcrumbKind) {
+  function changeKind(next: SensorBreadcrumbKind) {
     resuggest(next, choice);
     setKind(next);
     if (chosen !== null && !(BREADCRUMB_TARGET_KINDS[next] as readonly string[]).includes(chosen.kind)) setTarget("");
@@ -514,7 +519,7 @@ function PlantForm({
     if (chosen === null || inactive) return;
     setBusy(true);
     setRefusal(null);
-    const body: BreadcrumbPlant = {
+    const body: BreadcrumbSensorPlant = {
       kind,
       path,
       target: { agentId: chosen.agentId, tokenId: chosen.tokenId },
@@ -572,12 +577,12 @@ function PlantForm({
           aria-describedby={describedBy("kind", id("kind-note"))}
           aria-invalid={invalid("kind")}
           onChange={(e) => {
-            const parsed = breadcrumbKindSchema.safeParse(e.target.value);
+            const parsed = sensorBreadcrumbKindSchema.safeParse(e.target.value);
             if (parsed.success) changeKind(parsed.data);
           }}
           className={`${selectClass} w-full`}
         >
-          {breadcrumbKindSchema.options.map((k) => (
+          {sensorBreadcrumbKindSchema.options.map((k) => (
             <option key={k} value={k}>
               {KINDS[k].label}
             </option>
@@ -970,22 +975,25 @@ function BreadcrumbRow({
   const retirable = (RETIRABLE_BREADCRUMB_STATES as readonly BreadcrumbState[]).includes(crumb.state);
   const abandonable = (ABANDONABLE_BREADCRUMB_STATES as readonly BreadcrumbState[]).includes(crumb.state);
   const final = (FINAL_BREADCRUMB_STATES as readonly BreadcrumbState[]).includes(crumb.state);
-  const target = (
+  const t = crumb.target;
+  const target = t === null ? (
+    <span className="text-faint">no honeypot</span>
+  ) : (
     <>
       <div className="wrap-anywhere">
-        {crumb.target.hostname !== null ? (
-          <ClampedText value={crumb.target.hostname} />
+        {t.hostname !== null ? (
+          <ClampedText value={t.hostname} />
         ) : (
           <span className="text-faint">an agent no longer enrolled</span>
         )}{" "}
-        · {crumb.target.kind} :{crumb.target.port}
+        · {t.kind} :{t.port}
       </div>
-      {crumb.target.host !== crumb.target.hostname && (
+      {t.host !== t.hostname && (
         <div className="text-faint wrap-anywhere">
-          as <ClampedText value={crumb.target.host} className="font-mono" />
+          as <ClampedText value={t.host} className="font-mono" />
         </div>
       )}
-      {!crumb.target.present && (
+      {!t.present && (
         <div>
           <Badge variant="medium">absent</Badge>{" "}
           <span className="text-faint">no sensor carries this target now: the credential leads nowhere</span>

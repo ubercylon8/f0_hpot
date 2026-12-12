@@ -4,6 +4,7 @@
  */
 import { z } from "zod";
 import type { SensorKind } from "./agent.js";
+import type { CloudProvider } from "./cloud.js";
 import type { HostPlatform } from "./host-path.js";
 
 /**
@@ -11,17 +12,49 @@ import type { HostPlatform } from "./host-path.js";
  * carries a credential made for that breadcrumb alone. The API renders the
  * file (apps/api/src/breadcrumbs/render.ts); the agent plants it as a
  * `planted_credential` file.
+ *
+ * Two kinds point at no honeypot: `aws_profile` and `azure_profile` carry a
+ * cloud decoy's key (an `aws_keys` or `azure_config` token's), and their
+ * use is seen by the cloud, not by a sensor.
  */
-export const breadcrumbKindSchema = z.enum(["ssh_config", "rdp_file", "credentials_note", "script"]);
+export const breadcrumbKindSchema = z.enum([
+  "ssh_config",
+  "rdp_file",
+  "credentials_note",
+  "script",
+  "aws_profile",
+  "azure_profile",
+]);
 export type BreadcrumbKind = z.infer<typeof breadcrumbKindSchema>;
 
-/** The honeypot sensor kinds each breadcrumb kind can point at. */
+/** The breadcrumb kinds that point at a honeypot sensor. */
+export const sensorBreadcrumbKindSchema = breadcrumbKindSchema.exclude(["aws_profile", "azure_profile"]);
+export type SensorBreadcrumbKind = z.infer<typeof sensorBreadcrumbKindSchema>;
+
+/** The breadcrumb kinds that carry a cloud decoy's key. */
+export const cloudBreadcrumbKindSchema = breadcrumbKindSchema.extract(["aws_profile", "azure_profile"]);
+export type CloudBreadcrumbKind = z.infer<typeof cloudBreadcrumbKindSchema>;
+
+/** The honeypot sensor kinds each breadcrumb kind can point at: none for a cloud kind. */
 export const BREADCRUMB_TARGET_KINDS: Record<BreadcrumbKind, readonly SensorKind[]> = {
   ssh_config: ["ssh"],
   rdp_file: ["rdp"],
   credentials_note: ["ssh", "rdp", "smb", "http_login"],
   script: ["ssh", "rdp", "smb"],
+  aws_profile: [],
+  azure_profile: [],
 };
+
+/** The cloud provider of each cloud breadcrumb kind; no entry for a sensor kind. */
+export const BREADCRUMB_CLOUD_PROVIDER: Partial<Record<BreadcrumbKind, CloudProvider>> = {
+  aws_profile: "aws",
+  azure_profile: "azure",
+};
+
+/** Whether a breadcrumb of `kind` carries a cloud key (and points at no sensor). */
+export function isCloudBreadcrumbKind(kind: BreadcrumbKind): kind is CloudBreadcrumbKind {
+  return BREADCRUMB_CLOUD_PROVIDER[kind] !== undefined;
+}
 
 /**
  * A user name a breadcrumb carries: 3 to 32 of `a-z 0-9 . _ -`, the first a
@@ -42,6 +75,8 @@ export const BREADCRUMB_FILE_NAMES: Record<BreadcrumbKind, readonly string[]> = 
   rdp_file: ["jump", "servers", "remote", "admin", "prod", "lab", "office", "support", "dc", "terminal"],
   credentials_note: ["access", "logins", "passwords", "creds", "accounts", "servers", "todo", "it-notes", "handover", "pw"],
   script: ["check", "connect", "backup-check", "sync", "status", "nightly", "mount", "report", "health", "uptime-check"],
+  aws_profile: ["credentials.bak", "credentials.old", "credentials.backup", "credentials.prev", "credentials-old", "credentials.save"],
+  azure_profile: ["sp.json", "sp-old.json", "deploy-sp.json", "ci-sp.json", "app-creds.json", "service-principal.json"],
 };
 
 const EXTENSION: Record<BreadcrumbKind, Record<HostPlatform, string>> = {
@@ -49,6 +84,8 @@ const EXTENSION: Record<BreadcrumbKind, Record<HostPlatform, string>> = {
   rdp_file: { unix: ".rdp", darwin: ".rdp", windows: ".rdp" },
   credentials_note: { unix: ".txt", darwin: ".txt", windows: ".txt" },
   script: { unix: ".sh", darwin: ".sh", windows: ".ps1" },
+  aws_profile: { unix: "", darwin: "", windows: "" },
+  azure_profile: { unix: "", darwin: "", windows: "" },
 };
 
 /**
@@ -57,7 +94,8 @@ const EXTENSION: Record<BreadcrumbKind, Record<HostPlatform, string>> = {
  * as the literal `<user>`. `choice` picks the file name from
  * BREADCRUMB_FILE_NAMES[kind] (an index, reduced modulo its length). With `<user>` filled in, every suggestion passes
  * checkHostPath (a test holds it to that). Unix scripts go to `~/scripts`,
- * not `~/bin`: a `bin` directory is on the deny list at any depth.
+ * not `~/bin`: a `bin` directory is on the deny list at any depth. Cloud
+ * kinds go where their tools keep credentials: `~/.aws` and `~/.azure`.
  */
 export function suggestBreadcrumbPath(platform: HostPlatform, kind: BreadcrumbKind, choice = 0): string {
   const names = BREADCRUMB_FILE_NAMES[kind];
@@ -74,6 +112,10 @@ export function suggestBreadcrumbPath(platform: HostPlatform, kind: BreadcrumbKi
         return `${home}\\Desktop\\${name}`;
       case "script":
         return `${home}\\Documents\\Scripts\\${name}`;
+      case "aws_profile":
+        return `${home}\\.aws\\${name}`;
+      case "azure_profile":
+        return `${home}\\.azure\\${name}`;
     }
   }
   const home = platform === "darwin" ? "/Users/<user>" : "/home/<user>";
@@ -86,5 +128,9 @@ export function suggestBreadcrumbPath(platform: HostPlatform, kind: BreadcrumbKi
       return `${home}/notes/${name}`;
     case "script":
       return `${home}/scripts/${name}`;
+    case "aws_profile":
+      return `${home}/.aws/${name}`;
+    case "azure_profile":
+      return `${home}/.azure/${name}`;
   }
 }

@@ -44,10 +44,13 @@ const REQUIRED_SYNTAX: Record<BreadcrumbKind, RegExp[]> = {
   rdp_file: [/^[a-z ]+:i:\d+$/], // the option lines of an .rdp file
   credentials_note: [],
   script: [/^#!\/bin\/bash$/, /^#!\/usr\/bin\/env bash$/],
+  aws_profile: [],
+  azure_profile: [],
 };
 
 const PLATFORMS = hostPlatformSchema.options;
-const KINDS = breadcrumbKindSchema.options;
+// The kinds this renderer writes: those that point at a sensor (a cloud kind's file is rendered elsewhere).
+const KINDS = breadcrumbKindSchema.options.filter((k) => BREADCRUMB_TARGET_KINDS[k].length > 0);
 
 const seedOf = (i: number): string => createHash("sha256").update(`seed-${i}`).digest("hex").slice(0, 32);
 
@@ -595,6 +598,9 @@ function consumerReads(input: RenderInput, text: string): Read | null {
       return noteRead(text, input);
     case "script":
       return input.platform === "windows" ? powershellRead(text, input) : bashRead(text);
+    case "aws_profile":
+    case "azure_profile":
+      return null;
   }
 }
 

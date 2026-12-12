@@ -5,13 +5,21 @@
 import { describe, expect, it } from "vitest";
 import {
   ABANDONABLE_BREADCRUMB_STATES,
+  BREADCRUMB_CLOUD_PROVIDER,
+  BREADCRUMB_FILE_NAMES,
+  BREADCRUMB_TARGET_KINDS,
   breadcrumbAbandonSchema,
+  breadcrumbKindSchema,
   breadcrumbPlantSchema,
   breadcrumbSchema,
   breadcrumbStateSchema,
+  checkHostPath,
   DELIVERED_BREADCRUMB_STATES,
   FINAL_BREADCRUMB_STATES,
+  hostPlatformSchema,
+  isCloudBreadcrumbKind,
   RETIRABLE_BREADCRUMB_STATES,
+  suggestBreadcrumbPath,
 } from "./index.js";
 
 const body = (over: Record<string, unknown> = {}) => ({
@@ -63,6 +71,7 @@ describe("the breadcrumb row", () => {
       plantedAt: "2026-12-12T00:00:00.000Z",
       retiredAt: null,
       lastAccessAt: null,
+      cloud: null,
       password: "x".repeat(16),
     };
     expect(breadcrumbSchema.parse(row)).not.toHaveProperty("password");
@@ -80,5 +89,117 @@ describe("the breadcrumb row", () => {
     expect([...FINAL_BREADCRUMB_STATES]).toEqual(["retired", "orphaned", "abandoned"]);
     expect([...ABANDONABLE_BREADCRUMB_STATES]).toEqual(["retiring", "retire_refused"]);
     expect(breadcrumbStateSchema.options).toContain("abandoned");
+  });
+});
+
+describe("the cloud breadcrumb kinds", () => {
+  const cloud = (over: Record<string, unknown> = {}) => ({
+    kind: "aws_profile",
+    path: "/home/alice/.aws/credentials.bak",
+    cloudTokenId: "abcdefghjkmn",
+    ...over,
+  });
+
+  it("are aws_profile and azure_profile, point at no sensor and name their provider", () => {
+    expect(breadcrumbKindSchema.options).toContain("aws_profile");
+    expect(breadcrumbKindSchema.options).toContain("azure_profile");
+    expect(BREADCRUMB_TARGET_KINDS.aws_profile).toEqual([]);
+    expect(BREADCRUMB_TARGET_KINDS.azure_profile).toEqual([]);
+    expect(BREADCRUMB_CLOUD_PROVIDER).toEqual({ aws_profile: "aws", azure_profile: "azure" });
+    for (const kind of breadcrumbKindSchema.options) {
+      expect(isCloudBreadcrumbKind(kind), kind).toBe(kind === "aws_profile" || kind === "azure_profile");
+      // A sensor kind points at a sensor; a cloud kind at none.
+      expect(BREADCRUMB_TARGET_KINDS[kind].length > 0, kind).toBe(!isCloudBreadcrumbKind(kind));
+    }
+    expect(BREADCRUMB_FILE_NAMES.aws_profile).toEqual([
+      "credentials.bak",
+      "credentials.old",
+      "credentials.backup",
+      "credentials.prev",
+      "credentials-old",
+      "credentials.save",
+    ]);
+    expect(BREADCRUMB_FILE_NAMES.azure_profile).toEqual([
+      "sp.json",
+      "sp-old.json",
+      "deploy-sp.json",
+      "ci-sp.json",
+      "app-creds.json",
+      "service-principal.json",
+    ]);
+  });
+
+  it("a cloud plant needs cloudTokenId and takes no target", () => {
+    expect(breadcrumbPlantSchema.safeParse(cloud()).success).toBe(true);
+    expect(breadcrumbPlantSchema.safeParse(cloud({ kind: "azure_profile", path: "/home/alice/.azure/sp.json" })).success).toBe(true);
+    expect(breadcrumbPlantSchema.safeParse(cloud({ profile: "deploy-ci" })).success).toBe(true);
+    const { cloudTokenId: _id, ...noToken } = cloud();
+    expect(breadcrumbPlantSchema.safeParse(noToken).success).toBe(false);
+    expect(breadcrumbPlantSchema.safeParse(cloud({ cloudTokenId: "ABCDEFGHJKMN" })).success).toBe(false);
+    expect(breadcrumbPlantSchema.safeParse(cloud({ target: { agentId: "agt_b", tokenId: "abcdefghjkmn" } })).success).toBe(false);
+    expect(breadcrumbPlantSchema.safeParse(cloud({ targetHost: "srv02" })).success).toBe(false);
+    expect(breadcrumbPlantSchema.safeParse(cloud({ username: "svc_backup" })).success).toBe(false);
+    expect(breadcrumbPlantSchema.safeParse(cloud({ password: "x".repeat(16) })).success).toBe(false);
+    for (const bad of ["Default", "ab", "a".repeat(33), "deploy ci", "deploy]ci"]) {
+      expect(breadcrumbPlantSchema.safeParse(cloud({ profile: bad })).success, bad).toBe(false);
+    }
+  });
+
+  it("a sensor plant with kind aws_profile is refused", () => {
+    for (const kind of ["aws_profile", "azure_profile"]) {
+      expect(breadcrumbPlantSchema.safeParse(body({ kind })).success, kind).toBe(false);
+      expect(breadcrumbPlantSchema.safeParse(body({ kind, cloudTokenId: "abcdefghjkmn" })).success, kind).toBe(false);
+    }
+    // And a sensor kind never takes a cloud token.
+    expect(breadcrumbPlantSchema.safeParse(cloud({ kind: "ssh_config" })).success).toBe(false);
+  });
+
+  it("every suggested cloud path passes checkHostPath on each platform", () => {
+    for (const platform of hostPlatformSchema.options) {
+      for (const kind of ["aws_profile", "azure_profile"] as const) {
+        const names = BREADCRUMB_FILE_NAMES[kind];
+        for (let choice = 0; choice < names.length; choice++) {
+          const path = suggestBreadcrumbPath(platform, kind, choice);
+          expect(path).toContain("<user>");
+          expect(path.endsWith(names[choice] ?? "?"), path).toBe(true);
+          const filled = path.replace("<user>", "alice");
+          expect(checkHostPath(platform, filled), filled).toEqual({ ok: true, path: filled });
+        }
+      }
+    }
+    expect(suggestBreadcrumbPath("unix", "aws_profile")).toBe("/home/<user>/.aws/credentials.bak");
+    expect(suggestBreadcrumbPath("darwin", "azure_profile")).toBe("/Users/<user>/.azure/sp.json");
+    expect(suggestBreadcrumbPath("windows", "aws_profile", 1)).toBe("C:\\Users\\<user>\\.aws\\credentials.old");
+    expect(suggestBreadcrumbPath("windows", "azure_profile")).toBe("C:\\Users\\<user>\\.azure\\sp.json");
+  });
+
+  it("a cloud row parses with target null", () => {
+    const row = {
+      id: "brc_y",
+      agentId: "agt_a",
+      hostname: "ws01",
+      kind: "aws_profile",
+      path: "/home/alice/.aws/credentials.bak",
+      tokenId: "abcdefghjkmn",
+      tokenStatus: "active",
+      username: "deploy-ci",
+      target: null,
+      cloud: { tokenId: "bcdefghjkmnp", provider: "aws", status: "active", armed: true, keyId: "AK" + "IA" + "IOSFODNN7EXAMPLE" },
+      state: "planted",
+      stateError: null,
+      stateAt: null,
+      plantedAt: "2026-12-12T00:00:00.000Z",
+      retiredAt: null,
+      lastAccessAt: null,
+    };
+    const parsed = breadcrumbSchema.parse(row);
+    expect(parsed.target).toBeNull();
+    expect(parsed.cloud).toEqual(row.cloud);
+    // The cloud token deleted: its status is missing, and the key id is gone with it.
+    expect(breadcrumbSchema.parse({ ...row, cloud: { ...row.cloud, status: "missing", armed: false, keyId: null } }).cloud?.status).toBe("missing");
+    expect(breadcrumbSchema.safeParse({ ...row, cloud: { ...row.cloud, provider: "gcp" } }).success).toBe(false);
+    expect(breadcrumbSchema.safeParse({ ...row, cloud: { ...row.cloud, status: "gone" } }).success).toBe(false);
+    // A sensor kind's row has no cloud.
+    expect(breadcrumbSchema.parse({ ...row, kind: "ssh_config", cloud: null }).cloud).toBeNull();
   });
 });

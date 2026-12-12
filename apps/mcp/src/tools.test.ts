@@ -113,6 +113,7 @@ describe("list_breadcrumbs", () => {
     tokenStatus: "active",
     username: "svc_backup",
     target: { agentId: "agt_fedcba9876543210", hostname: "srv02", tokenId: "ghjkmnpqrstu", kind: "ssh", host: "srv02", port: 2222, present: true },
+    cloud: null,
     state: "planted",
     stateError: null,
     stateAt: at,

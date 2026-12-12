@@ -214,6 +214,8 @@ function problemText(check: { reason: UndeliveredReason; status?: string }): str
       return "is not a valid file";
     case "agent_too_old":
       return "cannot reach an agent older than decoy files";
+    case "not_armed":
+      return "is a cloud decoy that is not armed";
   }
 }
 

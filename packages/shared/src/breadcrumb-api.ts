@@ -4,7 +4,13 @@
  */
 import { z } from "zod";
 import { sensorKindSchema } from "./agent.js";
-import { breadcrumbKindSchema, breadcrumbUsernameSchema } from "./breadcrumb.js";
+import {
+  breadcrumbKindSchema,
+  breadcrumbUsernameSchema,
+  cloudBreadcrumbKindSchema,
+  sensorBreadcrumbKindSchema,
+} from "./breadcrumb.js";
+import { cloudProviderSchema } from "./cloud.js";
 import { HOST_PATH_MAX_CHARS } from "./host-path.js";
 import { tokenIdSchema } from "./token.js";
 
@@ -80,21 +86,41 @@ export const breadcrumbTargetHostSchema = z
   .max(253)
   .regex(/^(?:[A-Za-z0-9-]{1,63}\.)*[A-Za-z0-9-]{1,63}$|^\[[0-9A-Fa-f:.]{2,45}\]$/, "a host name or a bracketed IPv6 address");
 
+const plantPath = z.string().min(1).max(4 * HOST_PATH_MAX_CHARS);
+
 /**
- * POST /api/v1/agents/:id/breadcrumbs. There is no password field: the API
- * generates it. `target` is a honeypot sensor of an enrolled agent, by its
- * token id. `username` defaults to a generated one; `targetHost` to the
- * target agent's host name.
+ * A breadcrumb that points at a honeypot (a sensor kind). There is no
+ * password field: the API generates it. `target` is a honeypot sensor of an
+ * enrolled agent, by its token id. `username` defaults to a generated one;
+ * `targetHost` to the target agent's host name.
  */
-export const breadcrumbPlantSchema = z.strictObject({
-  kind: breadcrumbKindSchema,
-  path: z.string().min(1).max(4 * HOST_PATH_MAX_CHARS),
+export const breadcrumbSensorPlantSchema = z.strictObject({
+  kind: sensorBreadcrumbKindSchema,
+  path: plantPath,
   target: z.strictObject({ agentId: z.string().min(1).max(64), tokenId: tokenIdSchema }),
   username: breadcrumbUsernameSchema
     .refine((u) => BREADCRUMB_USERNAME_PATTERN.test(u), "3 to 32 of a-z, 0-9, '.', '_' and '-'")
     .optional(),
   targetHost: breadcrumbTargetHostSchema.optional(),
 });
+export type BreadcrumbSensorPlant = z.infer<typeof breadcrumbSensorPlantSchema>;
+
+/**
+ * A breadcrumb that carries a cloud decoy's key (`aws_profile`,
+ * `azure_profile`): no target, no password field. `cloudTokenId` is an armed
+ * `aws_keys` or `azure_config` token that backs no other breadcrumb;
+ * `profile`, the profile name in the file, defaults to a generated one.
+ */
+export const breadcrumbCloudPlantSchema = z.strictObject({
+  kind: cloudBreadcrumbKindSchema,
+  path: plantPath,
+  cloudTokenId: tokenIdSchema,
+  profile: breadcrumbUsernameSchema.optional(),
+});
+export type BreadcrumbCloudPlant = z.infer<typeof breadcrumbCloudPlantSchema>;
+
+/** POST /api/v1/agents/:id/breadcrumbs: a sensor breadcrumb or a cloud one, told apart by `kind`. */
+export const breadcrumbPlantSchema = z.union([breadcrumbSensorPlantSchema, breadcrumbCloudPlantSchema]);
 export type BreadcrumbPlant = z.infer<typeof breadcrumbPlantSchema>;
 
 /**
@@ -112,18 +138,36 @@ export const breadcrumbSchema = z.object({
   tokenId: z.string(),
   /** That token's status now: anything but `active` means reads of the file are not recorded. */
   tokenStatus: breadcrumbTokenStatusSchema,
+  /** The user name it carries; for a cloud kind, the profile name in its file. */
   username: z.string(),
-  target: z.object({
-    agentId: z.string(),
-    /** The target agent's host name now; null when that agent is gone. */
-    hostname: z.string().nullable(),
-    tokenId: z.string(),
-    kind: sensorKindSchema,
-    host: z.string(),
-    port: z.number().int(),
-    /** Whether a sensor of the target agent carries the target token now. */
-    present: z.boolean(),
-  }),
+  /** The honeypot it points at; null for a cloud kind. */
+  target: z
+    .object({
+      agentId: z.string(),
+      /** The target agent's host name now; null when that agent is gone. */
+      hostname: z.string().nullable(),
+      tokenId: z.string(),
+      kind: sensorKindSchema,
+      host: z.string(),
+      port: z.number().int(),
+      /** Whether a sensor of the target agent carries the target token now. */
+      present: z.boolean(),
+    })
+    .nullable(),
+  /**
+   * The cloud decoy whose key it carries; null for a sensor kind. `status`:
+   * that cloud token's status now (`missing` once it is deleted, its secrets
+   * with it); `armed` and `keyId`: its decoy now.
+   */
+  cloud: z
+    .object({
+      tokenId: z.string(),
+      provider: cloudProviderSchema,
+      status: breadcrumbTokenStatusSchema,
+      armed: z.boolean(),
+      keyId: z.string().nullable(),
+    })
+    .nullable(),
   state: breadcrumbStateSchema,
   /** The agent's error (refused, retire_refused) as it sent it, cleaned of control characters: text, never markup. */
   stateError: z.string().nullable(),
@@ -147,6 +191,10 @@ export const breadcrumbListSchema = z.array(breadcrumbSchema);
 export const breadcrumbAbandonSchema = z.object({ breadcrumb: breadcrumbSchema, note: z.string() });
 export type BreadcrumbAbandon = z.infer<typeof breadcrumbAbandonSchema>;
 
-/** POST /api/v1/breadcrumbs/:id/reveal: the password alone. */
+/**
+ * POST /api/v1/breadcrumbs/:id/reveal: the password alone. For a cloud kind,
+ * `password` is the cloud key's secret (the AWS secret access key, the Azure
+ * client secret): the one credential its file carries.
+ */
 export const breadcrumbRevealSchema = z.strictObject({ password: z.string() });
 export type BreadcrumbReveal = z.infer<typeof breadcrumbRevealSchema>;

@@ -529,6 +529,8 @@ export function toBreadcrumbRows(db: DbOrTx, rows: readonly BreadcrumbRecord[]):
       port: r.targetPort,
       present: carried.has(`${r.targetAgentId}\n${r.targetTokenId}`),
     },
+    // Every stored breadcrumb is of a sensor kind until cloud kinds can be planted.
+    cloud: null,
     state: r.state as BreadcrumbState,
     stateError: r.stateError,
     stateAt: iso(r.stateAt),

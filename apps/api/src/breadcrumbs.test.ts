@@ -283,7 +283,7 @@ describe("planting", () => {
     const row = await planted(s);
     // B's ssh sensor removed by a save.
     expect((await saveSensors(s.app, s.admin, s.b.agentId, s.bSensors.slice(1))).statusCode).toBe(200);
-    expect((await one(s, row.id)).target.present).toBe(false);
+    expect((await one(s, row.id)).target?.present).toBe(false);
     const res = await plant(s, sshPlant(s));
     expect(res.statusCode).toBe(400);
     expect(res.json()).toMatchObject({ error: "target_invalid" });
@@ -650,7 +650,7 @@ describe("an attacker's view", () => {
       const rows = await list(s);
       if (planting.statusCode === 201) {
         expect(rows).toHaveLength(1);
-        expect(rows[0]?.target.present).toBe(false);
+        expect(rows[0]?.target?.present).toBe(false);
       } else {
         expect(planting.json()).toMatchObject({ error: "target_invalid" });
         expect(rows).toEqual([]);
