@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"math/rand"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -507,5 +508,47 @@ func TestShellSSHVersion(t *testing.T) {
 		if _, ok := onlyCommands(events)[0].Detail["targets"]; ok {
 			t.Errorf("%s: a target", script)
 		}
+	}
+}
+
+// A file read is a report: one that would pass the session's cap ends the
+// session before the file is shown, as a command past it is not run.
+func TestShellFileReadPastTheCapShowsNothing(t *testing.T) {
+	for _, cmd := range []string{"cat notes.txt", "head -n 1 notes.txt", "grep secret notes.txt"} {
+		env := testShellEnv(t, "alice")
+		env.reportCap = 2 // whoami, then the command: its file_read is the third
+		out, _, events := execShell(env, "whoami; "+cmd)
+		if strings.Contains(out, "secret") {
+			t.Errorf("%s: the file was shown past the cap: %q", cmd, out)
+		}
+		var names []string
+		for _, e := range events {
+			names = append(names, e.Event)
+		}
+		if want := []string{"command", "command", "session_truncated"}; !slices.Equal(names, want) {
+			t.Errorf("%s: events %v, want %v", cmd, names, want)
+		}
+	}
+}
+
+// A file a redirect reads (cmd < file) is read as cat reads it: reported
+// once as file_read, and not shown when that report would pass the cap.
+func TestShellRedirectReadIsReported(t *testing.T) {
+	env := testShellEnv(t, "alice")
+	out, _, events := execShell(env, "base64 < report.docx; wc -c < notes.txt; cat < notes.txt")
+	var reads []string
+	for _, e := range events {
+		if e.Event == "file_read" {
+			reads = append(reads, fmt.Sprintf("%v@%v:%v", e.Detail["file"], e.Detail["seq"], e.Detail["artifact_of"]))
+		}
+	}
+	if want := []string{"report.docx@1:abc23456", "notes.txt@2:<nil>"}; !slices.Equal(reads, want) {
+		t.Errorf("reads %v, want %v (output %q)", reads, want, out)
+	}
+	env = testShellEnv(t, "alice")
+	env.reportCap = 2
+	out, _, events = execShell(env, "whoami; cat < notes.txt")
+	if strings.Contains(out, "secret") || len(events) != 3 || events[2].Event != "session_truncated" {
+		t.Errorf("past the cap: output %q, events %+v", out, events)
 	}
 }

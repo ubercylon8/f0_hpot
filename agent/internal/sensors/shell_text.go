@@ -59,10 +59,15 @@ func (e *shellEnv) inputs(tool string, files []string, x *shellIO) ([]shellInput
 			fmt.Fprintf(x.err, "%s: %s: No such file or directory\n", tool, f)
 			ok = false
 		default:
-			out = append(out, shellInput{f, data})
+			// A read past the session's reports ends the session: the
+			// tool is given nothing to show.
 			if isDecoy {
 				e.readDecoy(decoy, len(data))
+				if e.gone() {
+					return nil, false
+				}
 			}
+			out = append(out, shellInput{f, data})
 		}
 	}
 	return out, ok

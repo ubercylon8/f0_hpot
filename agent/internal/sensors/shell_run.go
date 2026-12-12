@@ -367,6 +367,10 @@ func (s *shellSession) redirect(rs []shellRedir, stdin []byte, piped bool, out, 
 			if msg != "" {
 				return fail(r.target + ": " + msg)
 			}
+			if e.gone() {
+				// Its file_read passed the session's reports: nothing runs.
+				return nil, 1, false
+			}
 			if r.fd == 0 {
 				x.stdin, x.piped = data, true
 			}
@@ -415,18 +419,21 @@ func shellDevTCP(p string) (string, bool) {
 }
 
 // readPath answers the content of the file a redirect reads, or why it
-// cannot.
+// cannot. A configured file it reads is reported as cat's is (readDecoy).
 func (e *shellEnv) readPath(target string) ([]byte, string) {
 	p := e.resolve(target)
 	if _, isDir, _ := e.dir(p); isDir {
 		return nil, ""
 	}
-	data, _, _, found, denied := e.file(p)
+	data, decoy, isDecoy, found, denied := e.file(p)
 	switch {
 	case denied:
 		return nil, "Permission denied"
 	case !found:
 		return nil, "No such file or directory"
+	}
+	if isDecoy {
+		e.readDecoy(decoy, len(data))
 	}
 	return data, ""
 }

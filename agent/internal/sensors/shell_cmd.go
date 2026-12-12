@@ -782,10 +782,15 @@ func (e *shellEnv) cat(args []string, x *shellIO) int {
 			fmt.Fprintf(x.err, "cat: %s: No such file or directory\n", a)
 			status = 1
 		default:
-			_, _ = x.out.Write(data)
+			// Reported before it is shown: a read past the session's
+			// reports ends the session, and the file is not shown.
 			if isDecoy {
 				e.readDecoy(decoy, len(data))
+				if e.gone() {
+					return 1
+				}
 			}
+			_, _ = x.out.Write(data)
 		}
 	}
 	if !any {
