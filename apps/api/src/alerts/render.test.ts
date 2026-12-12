@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderText, emailSender } from "./email.js";
 import { syslogSender } from "./syslog.js";
 import { elasticsearchSender, lokiSender } from "./siem.js";
-import { breadcrumbLine, CLOUD_KEY_MATCH_WORDS, cloudLine, reportedByLine, summaryLine } from "./render.js";
+import { breadcrumbLine, CLOUD_KEY_MATCH_WORDS, cloudLine, oneLine, reportedByLine, summaryLine } from "./render.js";
 import { webhookSender } from "./webhook.js";
 import { blocksQueue } from "./backoff.js";
 import { RenderError, type AlertPayload } from "./types.js";
@@ -630,5 +630,23 @@ describe("a cloud token's event says what happened, and an address it did not st
     expect((hook as { event: Record<string, unknown> }).event).not.toHaveProperty("sourceIp");
     // A web_bug incident's output is as it was.
     expect(renderText(incident)).not.toContain("Cloud event");
+  });
+});
+
+describe("oneLine strips the bidirectional controls with the other controls", () => {
+  const BIDI = ["\u202a", "\u202b", "\u202c", "\u202d", "\u202e", "\u2066", "\u2067", "\u2068", "\u2069", "\u200e", "\u200f", "\u061c"];
+  it("each becomes a space, so no alert line can be shown reordered", () => {
+    for (const c of BIDI) expect(oneLine(`a${c}b`), c.codePointAt(0)!.toString(16)).toBe("a b");
+    // Neighbours stay: a zero-width joiner is no control of direction, and text in a right-to-left script is kept.
+    expect(oneLine("a\u200db \u05d0")).toBe("a\u200db \u05d0");
+  });
+  it("every channel's text is free of them", async () => {
+    const hostile: AlertPayload = { ...incident, event: { ...event, sourceIp: "203.0.113.9\u202e1.2", http: { ...event.http, userAgent: "ua\u2066x\u2069" } } };
+    const outs = [
+      (await emailSent(hostile)).text,
+      await syslogMessage(hostile),
+      ((await loki(hostile)) as { streams: { values: string[][] }[] }).streams[0]!.values[0]![1],
+    ];
+    for (const out of outs) expect(out).not.toMatch(/[\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c]/);
   });
 });

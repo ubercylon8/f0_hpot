@@ -14,12 +14,15 @@ import { RenderError, type AlertPayload } from "./types.js";
 
 /**
  * Replaces line breaks and other control characters so one line stays one
- * line. Total: a value that is not a string (a stored event is only as
- * well-formed as what was posted) is converted first.
+ * line, and the bidirectional controls (embeddings and overrides
+ * U+202A-202E, isolates U+2066-2069, the marks U+200E, U+200F and U+061C)
+ * so no value can make a line read in another order than it is. Total: a
+ * value that is not a string (a stored event is only as well-formed as what
+ * was posted) is converted first.
  */
 export function oneLine(s: unknown): string {
   // eslint-disable-next-line no-control-regex
-  return String(s).replace(/[\u0000-\u001f\u007f\u0085\u2028\u2029]/g, " ");
+  return String(s).replace(/[\u0000-\u001f\u007f\u0085\u2028\u2029\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c]/g, " ");
 }
 
 /**
