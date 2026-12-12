@@ -21,7 +21,7 @@ import {
 } from "@f0/deception-shared";
 import type { Db } from "./db/index.js";
 import { auditLog } from "./db/schema.js";
-import { CLOUD_PLANT_MESSAGES, CLOUD_REVEAL_GONE } from "./routes/breadcrumbs.js";
+import { CLOUD_PLANT_MESSAGES, CLOUD_REVEAL_GONE, CLOUD_REVEAL_RELEASED } from "./routes/breadcrumbs.js";
 import { CLOUD_REFUSAL_MESSAGES } from "./routes/cloud.js";
 import { SEALED_PREFIX } from "./sealing.js";
 import { buildServer } from "./server.js";
@@ -400,6 +400,112 @@ describe("planting a cloud breadcrumb", () => {
     expect(after.json()).toEqual(refusal);
     expect(breadcrumbCount(s.db)).toBe(1);
     expect(await cloudStatusOf(s, cloud.id)).toMatchObject({ breadcrumbId: first.id });
+  });
+
+  it("a plant refused before any write frees its token once it ends: planted again on another agent, the token's from then", async () => {
+    const s = await setup();
+    const cloud = await armedToken(s, "aws");
+    const abandon = (id: string) => inject(s, { method: "POST", url: `/api/v1/breadcrumbs/${id}/abandon`, headers: s.admin });
+    const refusal = { error: "cloud_token_in_use", message: CLOUD_PLANT_MESSAGES.cloud_token_in_use };
+    const b = await agentFixture(s.app, { hostname: "ws02", admin: s.admin });
+    await heartbeat(s, b);
+    const first = await planted(s, cloudPlant(cloud.id));
+    expect((await heartbeat(s, s.a)).sensors.map((x) => x.id)).toContain(first.id);
+    // The host writer refused it: a real credentials file is at the path.
+    const notOurs = `path refused (exists_not_ours): a file is at ${first.path} that this agent did not create; it is used only while its bytes are exactly what was asked for`;
+    await heartbeat(s, s.a, { sensors: [{ id: first.id, kind: "planted_credential", state: "failed", panics: 0, error: notOurs }] });
+    expect(await one(s, first.id)).toMatchObject({ state: "refused" });
+    // Live, and retiring: still the token's.
+    expect((await plant(s, cloudPlant(cloud.id), s.admin, b.agentId)).json()).toEqual(refusal);
+    expect((await retire(s, first.id)).json()).toMatchObject({ state: "retiring" });
+    expect((await plant(s, cloudPlant(cloud.id), s.admin, b.agentId)).json()).toEqual(refusal);
+    expect((await arm(s, cloud.id, awsArm())).json()).toMatchObject({ error: "key_in_use" });
+    // Abandoned (never confirmed): no key reached the host; the token is free.
+    expect((await abandon(first.id)).statusCode).toBe(200);
+    expect(await one(s, first.id)).toMatchObject({ state: "abandoned" });
+    expect(await cloudStatusOf(s, cloud.id)).toMatchObject({ breadcrumbId: null });
+    const res = await plant(s, cloudPlant(cloud.id), s.admin, b.agentId);
+    expect(res.statusCode, res.body).toBe(201);
+    const second = breadcrumbSchema.parse(res.json());
+    // Both listed, the token's status names the new one, and only it reveals the key.
+    const both = (await list(s)).filter((r) => r.cloud?.tokenId === cloud.id);
+    expect(both.map((r) => [r.id, r.state]).sort()).toEqual(
+      [
+        [first.id, "abandoned"],
+        [second.id, "pending"],
+      ].sort(),
+    );
+    expect(await cloudStatusOf(s, cloud.id)).toMatchObject({ breadcrumbId: second.id });
+    const analyst = bearer(makeKey(s.db, "analyst").key);
+    const released = await reveal(s, first.id, analyst);
+    expect(released.statusCode).toBe(404);
+    expect(released.json()).toEqual({ error: "not_found", message: CLOUD_REVEAL_RELEASED });
+    expect(released.body).not.toContain(cloud.secret);
+    expect((await reveal(s, second.id, analyst)).json()).toEqual({ password: cloud.secret });
+    // The new one holds it as the first did.
+    expect((await plant(s, cloudPlant(cloud.id))).json()).toEqual(refusal);
+    expect((await arm(s, cloud.id, awsArm())).json()).toMatchObject({ error: "key_in_use" });
+  });
+
+  it("a plant once confirmed, or delivered and never answered, holds its token after it ends", async () => {
+    const s = await setup();
+    const refusal = { error: "cloud_token_in_use", message: CLOUD_PLANT_MESSAGES.cloud_token_in_use };
+    const abandon = (id: string) => inject(s, { method: "POST", url: `/api/v1/breadcrumbs/${id}/abandon`, headers: s.admin });
+    // Confirmed running, then refused, then retired with the file removed.
+    const a = await armedToken(s, "aws");
+    const ra = await planted(s, cloudPlant(a.id));
+    await heartbeat(s, s.a);
+    await heartbeat(s, s.a, { sensors: [{ id: ra.id, kind: "planted_credential", state: "running", panics: 0 }] });
+    const notOurs = "path refused (exists_not_ours): a file is at the path that this agent did not create";
+    await heartbeat(s, s.a, { sensors: [{ id: ra.id, kind: "planted_credential", state: "failed", panics: 0, error: notOurs }] });
+    await retire(s, ra.id);
+    const [removal] = (await heartbeat(s, s.a)).removals;
+    await heartbeat(s, s.a, { removal_results: [{ id: removal!.id, outcome: "missing" }] });
+    expect(await one(s, ra.id)).toMatchObject({ state: "retired" });
+    expect((await plant(s, cloudPlant(a.id))).json()).toEqual(refusal);
+    // Delivered, no word from the agent (the answer may have been lost), retired and abandoned.
+    const c = await armedToken(s, "aws");
+    const rc = await planted(s, cloudPlant(c.id));
+    expect((await heartbeat(s, s.a)).sensors.map((x) => x.id)).toContain(rc.id);
+    await retire(s, rc.id);
+    expect((await abandon(rc.id)).statusCode).toBe(200);
+    expect((await plant(s, cloudPlant(c.id))).json()).toEqual(refusal);
+    // Refused before a write, but its reference token had an event from the agent: the file was there.
+    const d = await armedToken(s, "aws");
+    const rd = await planted(s, cloudPlant(d.id));
+    await heartbeat(s, s.a);
+    await heartbeat(s, s.a, { sensors: [{ id: rd.id, kind: "planted_credential", state: "failed", panics: 0, error: notOurs }] });
+    const touched = await s.a.report({
+      tokenId: rd.tokenId,
+      severity: "high",
+      event: agentEvent(rd.tokenId, { sensor: "planted_credential", event: "bait_file_touched", path: rd.path }),
+    });
+    expect(touched.statusCode, touched.body).toBe(201);
+    await retire(s, rd.id);
+    expect((await abandon(rd.id)).statusCode).toBe(200);
+    expect((await plant(s, cloudPlant(d.id))).json()).toEqual(refusal);
+    // A removal that found the file (removed) proves it too.
+    const e = await armedToken(s, "aws");
+    const re = await planted(s, cloudPlant(e.id));
+    await heartbeat(s, s.a);
+    await heartbeat(s, s.a, { sensors: [{ id: re.id, kind: "planted_credential", state: "failed", panics: 0, error: notOurs }] });
+    await retire(s, re.id);
+    const [removalE] = (await heartbeat(s, s.a)).removals;
+    await heartbeat(s, s.a, { removal_results: [{ id: removalE!.id, outcome: "removed" }] });
+    expect((await plant(s, cloudPlant(e.id))).json()).toEqual(refusal);
+    // Refused before a write and retired with nothing there: free.
+    const f = await armedToken(s, "aws");
+    const rf = await planted(s, cloudPlant(f.id));
+    await heartbeat(s, s.a);
+    await heartbeat(s, s.a, { sensors: [{ id: rf.id, kind: "planted_credential", state: "failed", panics: 0, error: notOurs }] });
+    await retire(s, rf.id);
+    const [removalF] = (await heartbeat(s, s.a)).removals;
+    await heartbeat(s, s.a, { removal_results: [{ id: removalF!.id, outcome: "missing" }] });
+    expect((await plant(s, cloudPlant(f.id))).statusCode).toBe(201);
+    // Wording, pinned.
+    expect(CLOUD_REVEAL_RELEASED).toBe(
+      "this breadcrumb's file was never written (its agent refused it, or it ended before one was), so it no longer holds its cloud token, which may carry another breadcrumb or key now: nothing is revealed for it",
+    );
   });
 
   it("two plants racing on one token: one wins", async () => {

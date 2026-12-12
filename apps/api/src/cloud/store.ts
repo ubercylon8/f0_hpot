@@ -143,7 +143,7 @@ function toStatus(row: { provider: string; keyId: string | null; armedAt: string
     state: armed ? "armed" : "not_armed",
     keyId: armed ? row.keyId : null,
     armedAt: armed ? row.armedAt : null,
-    // The breadcrumb that carries the key (breadcrumbs/store.ts, in any state), if one does.
+    // The breadcrumb that holds the token (breadcrumbs/store.ts, in any state but released), if one does.
     breadcrumbId,
   };
 }
@@ -172,7 +172,8 @@ export function cloudStatuses(db: DbOrTx): Map<string, CloudDecoyStatus> {
 /**
  * Store the key pasted back for the token's decoy, sealed, replacing any
  * key armed before: `armed`. `key_in_use` (nothing written) when a
- * breadcrumb, in any state, carries the stored key (cloudTokenBacked). The
+ * breadcrumb, in any state, holds the token (cloudTokenBacked: not one
+ * released, whose file was never written). The
  * key must have the shape of the row's provider (checked again here); a
  * key of another shape, or a token
  * without a row (ensureCloudDecoy first), throws, naming no value.

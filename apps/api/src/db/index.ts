@@ -461,11 +461,22 @@ export function migrate(db: Db): void {
   addColumnIfMissing(client, "breadcrumbs", "content", "content TEXT");
   addColumnIfMissing(client, "breadcrumbs", "template_version", "template_version INTEGER");
   addColumnIfMissing(client, "breadcrumbs", "removal_id", "removal_id TEXT");
-  // One cloud token backs one breadcrumb (aws_profile, azure_profile), ever:
-  // in every state, so a retired one's key is never planted again
-  // (breadcrumbs/store.ts, cloudTokenBacked).
+  // What is known of a planted file's write, and when a cloud row whose
+  // file was never written let its token go (breadcrumbs/store.ts, the
+  // table). A row from before has neither: null is taken as written, and
+  // such a row holds its token for ever, as it did.
+  addColumnIfMissing(client, "breadcrumbs", "write_state", "write_state TEXT");
+  addColumnIfMissing(client, "breadcrumbs", "released_at", "released_at TEXT");
+  // One cloud token is held by one breadcrumb (aws_profile, azure_profile):
+  // in every state, so a retired one's key is never planted again, except
+  // a row released (its file was never written) (breadcrumbs/store.ts,
+  // cloudTokenBacked). It replaces the index over every cloud row. The
+  // reference token's index serves an agent's event on it
+  // (noteBreadcrumbTriggered).
   client.exec(`
-    CREATE UNIQUE INDEX IF NOT EXISTS breadcrumbs_cloud_token_idx ON breadcrumbs (target_token_id) WHERE kind IN ('aws_profile','azure_profile');
+    DROP INDEX IF EXISTS breadcrumbs_cloud_token_idx;
+    CREATE UNIQUE INDEX IF NOT EXISTS breadcrumbs_cloud_token_reserved_idx ON breadcrumbs (target_token_id) WHERE kind IN ('aws_profile','azure_profile') AND released_at IS NULL;
+    CREATE INDEX IF NOT EXISTS breadcrumbs_token_idx ON breadcrumbs (token_id);
   `);
   // The breadcrumb an agent-reported credential came from, copied at ingest
   // (JSON; null: none), and its id, indexed for the throttle's question

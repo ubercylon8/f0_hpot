@@ -26,7 +26,7 @@ import {
   deleteCloudDecoy,
   recordCloudEvent,
 } from "../cloud/store.js";
-import { cloudTokensPlanted } from "../breadcrumbs/store.js";
+import { cloudTokensPlanted, noteBreadcrumbTriggered } from "../breadcrumbs/store.js";
 import type { Db } from "../db/index.js";
 import {
   tokens,
@@ -1011,6 +1011,10 @@ export function registerTokenRoutes(
             // Past the throttle once per token and source an hour, up to a ceiling (alerts/pipeline.ts).
             ...(keyUsed ? { keyUsed: true } : {}),
           });
+          // An agent's event on a cloud breadcrumb's reference token: its
+          // sensor watches only a file it planted, so the file was written,
+          // and the cloud token stays held (breadcrumbs/store.ts, write_state).
+          if (agentId !== null) noteBreadcrumbTriggered(tx, token.id, agentId);
           tx.insert(incidents)
             .values({
               id: incidentId,

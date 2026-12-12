@@ -32,6 +32,7 @@ import {
   DELIVERED_STATES,
   listBreadcrumbs,
   listRemovals,
+  noteBreadcrumbsDelivered,
   MAX_STATE_ERROR,
   setBreadcrumbState,
   settleRemoval,
@@ -337,6 +338,15 @@ export function breadcrumbSensors(
   return out;
 }
 
+/**
+ * The breadcrumbs `ids` of an agent's heartbeat answer, recorded as sent
+ * before the answer goes: a file sent may have been written, so a cloud row
+ * sent and never answered holds its token (breadcrumbs/store.ts, the table).
+ */
+export function markBreadcrumbsDelivered(db: DbOrTx, ids: readonly string[]): void {
+  noteBreadcrumbsDelivered(db, ids);
+}
+
 /** The agent's breadcrumbs that are delivered, and so count toward its 64 sensors. */
 export function activeBreadcrumbCount(db: DbOrTx, agentId: string): number {
   return countBreadcrumbs(db, agentId, DELIVERED_STATES);
@@ -403,7 +413,8 @@ export function recordBreadcrumbStates(
 /**
  * The removal results the agent reported: `removed` and `missing` (nothing
  * there: removed already, a result lost in a crash, or never planted) are
- * retired; `changed`, `not_ours` and `refused` are retire_refused with
+ * retired (`removed` and `changed` prove the file was written: settleRemoval,
+ * `wrote`); `changed`, `not_ours` and `refused` are retire_refused with
  * `<outcome>: <error>`. Only the agent's own `retiring` row whose removal id
  * the result names changes, so a repeated or replayed result, an earlier
  * attempt's, or another agent's changes nothing. Each change has a
@@ -416,7 +427,9 @@ export function applyRemovalResults(tx: DbOrTx, agent: DeliveryAgent, results: r
     const done = r.outcome === "removed" || r.outcome === "missing";
     const text = safeText(r.error ?? "", MAX_STATE_ERROR);
     const error = done ? null : `${r.outcome}: ${text || "no reason given"}`;
-    const id = settleRemoval(tx, agent.id, r.id, { state: done ? "retired" : "retire_refused", error, at });
+    // removed and changed found the file the agent wrote: proof of the write.
+    const wrote = r.outcome === "removed" || r.outcome === "changed";
+    const id = settleRemoval(tx, agent.id, r.id, { state: done ? "retired" : "retire_refused", error, at, wrote });
     if (id === null) {
       ignored += 1;
       continue;

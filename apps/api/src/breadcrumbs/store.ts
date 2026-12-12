@@ -102,8 +102,25 @@ import { BREADCRUMB_KEY_STATE, isMasterDerived, passwordHmac, type BreadcrumbKey
  * kind), `target_agent_id` and `target_host` empty, `target_port` 0,
  * `target_share` null, `username` the profile. Its password is generated as
  * for every row and is in no file, so no capture can match it. The unique
- * index on `target_token_id` over the cloud kinds, in every state, keeps one
- * cloud token to one breadcrumb, ever (cloudTokenBacked).
+ * index on `target_token_id` over the cloud kinds whose `released_at` is
+ * null keeps one cloud token to one breadcrumb that holds it
+ * (cloudTokenBacked): every row, in every state, holds its token for ever,
+ * except one whose file was never written, released when it ends.
+ * - `write_state`: what is known of the planted file's write, recorded as
+ *   it is learnt, never inferred from the state. `none` (stored, never
+ *   delivered), `delivered` (sent to the agent in a heartbeat answer, or the
+ *   agent's last word on it no proof that nothing was written), `refused`
+ *   (the agent's last report is a refusal of its host writer that comes
+ *   before any write: preWriteRefusal), `written` (the agent confirmed it
+ *   running, a removal found the file, or the file's reference token had an
+ *   event from the agent; never left). Null: a row stored before the column
+ *   existed, taken as written. Set for every kind, read for cloud rows only.
+ * - `released_at`: when a cloud row ended (retired, orphaned, abandoned)
+ *   with `write_state` `none` or `refused`: its file was never written, so
+ *   no key reached the host, and the token is free for another breadcrumb
+ *   (or a new key). Set once, at that change, and never cleared: a proof of
+ *   a write that comes after is recorded in `write_state` and frees nothing
+ *   back. Null for every other row.
  */
 const breadcrumbs = sqliteTable(
   "breadcrumbs",
@@ -137,14 +154,19 @@ const breadcrumbs = sqliteTable(
     content: text("content"),
     templateVersion: integer("template_version"),
     removalId: text("removal_id"),
+    writeState: text("write_state"),
+    releasedAt: text("released_at"),
   },
   (t) => [
     uniqueIndex("breadcrumbs_target_username_live_idx")
       .on(t.targetTokenId, t.usernameFolded)
       .where(sql`state NOT IN ('retired', 'orphaned', 'abandoned')`),
     uniqueIndex("breadcrumbs_password_hmac_idx").on(t.passwordHmac),
-    uniqueIndex("breadcrumbs_cloud_token_idx").on(t.targetTokenId).where(sql`kind IN ('aws_profile','azure_profile')`),
+    uniqueIndex("breadcrumbs_cloud_token_reserved_idx")
+      .on(t.targetTokenId)
+      .where(sql`kind IN ('aws_profile','azure_profile') AND released_at IS NULL`),
     index("breadcrumbs_agent_idx").on(t.agentId),
+    index("breadcrumbs_token_idx").on(t.tokenId),
     index("breadcrumbs_username_idx").on(t.usernameFolded),
     check(
       "breadcrumbs_username",
@@ -199,6 +221,8 @@ const RECORD_COLUMNS = {
   retiredAt: breadcrumbs.retiredAt,
   templateVersion: breadcrumbs.templateVersion,
   removalId: breadcrumbs.removalId,
+  writeState: breadcrumbs.writeState,
+  releasedAt: breadcrumbs.releasedAt,
 } satisfies { [K in keyof BreadcrumbRecord]: (typeof breadcrumbs)[K] };
 
 // ---------------------------------------------------------------------------
@@ -295,6 +319,8 @@ function uniqueIndexHit(err: unknown): "password" | "username" | "cloud_token" |
 
 /** The cloud kinds, as the index and the lookups name them (literal, so the partial index applies). */
 const CLOUD_KINDS_SQL = sql`kind IN ('aws_profile','azure_profile')`;
+/** The cloud rows that hold their token: breadcrumbs_cloud_token_reserved_idx's terms, literal. */
+const RESERVING_SQL = sql`kind IN ('aws_profile','azure_profile') AND released_at IS NULL`;
 /**
  * Every kind but the cloud ones: the rows a captured credential or a user
  * name may be compared with. A cloud row's password is in no file and its
@@ -370,6 +396,7 @@ export function insertBreadcrumb(
     seed: input.seed,
     state: "pending",
     createdAt: now.toISOString(),
+    writeState: "none",
   };
   for (let draw = 0; draw < PASSWORD_DRAWS; draw++) {
     const password: unknown = generate();
@@ -487,24 +514,26 @@ export function findBreadcrumbByTargetUser(db: DbOrTx, targetTokenId: string, us
 }
 
 /**
- * Whether a cloud breadcrumb (in any state, final ones too) carries the key
- * of cloud token `cloudTokenId`: then no other may, and its key may not be
- * replaced (cloud/store.ts, armCloudDecoy). No secret.
+ * Whether a cloud breadcrumb holds cloud token `cloudTokenId` (in any state,
+ * final ones too, unless released: its file was never written): then no
+ * other may carry it, and its key may not be replaced (cloud/store.ts,
+ * armCloudDecoy). No secret.
  */
 export function cloudTokenBacked(db: DbOrTx, cloudTokenId: string): boolean {
   return (
     db
       .select({ id: breadcrumbs.id })
       .from(breadcrumbs)
-      .where(and(eq(breadcrumbs.targetTokenId, cloudTokenId), CLOUD_KINDS_SQL))
+      .where(and(eq(breadcrumbs.targetTokenId, cloudTokenId), RESERVING_SQL))
       .get() !== undefined
   );
 }
 
 /**
- * The breadcrumb that carries each cloud token's key, by cloud token id
- * (one at most each: the index): those of `cloudTokenIds`, or every one
- * when it is omitted. For the cloud decoy's status (`breadcrumbId`). No secret.
+ * The breadcrumb that holds each cloud token, by cloud token id (one at
+ * most each: the index; a released one holds none): those of
+ * `cloudTokenIds`, or every one when it is omitted. For the cloud decoy's
+ * status (`breadcrumbId`). No secret.
  */
 export function cloudBreadcrumbIds(db: DbOrTx, cloudTokenIds?: readonly string[]): Map<string, string> {
   if (cloudTokenIds !== undefined && cloudTokenIds.length === 0) return new Map();
@@ -512,21 +541,23 @@ export function cloudBreadcrumbIds(db: DbOrTx, cloudTokenIds?: readonly string[]
     db
       .select({ tokenId: breadcrumbs.targetTokenId, id: breadcrumbs.id })
       .from(breadcrumbs)
-      .where(and(CLOUD_KINDS_SQL, cloudTokenIds === undefined ? undefined : inArray(breadcrumbs.targetTokenId, [...cloudTokenIds])))
+      .where(and(RESERVING_SQL, cloudTokenIds === undefined ? undefined : inArray(breadcrumbs.targetTokenId, [...cloudTokenIds])))
       .all()
       .map((r) => [r.tokenId, r.id] as const),
   );
 }
 
 /**
- * The cloud breadcrumb that carries cloud token `cloudTokenId`'s key, in any
- * state (final ones too: the key was copied before the file went), or null.
- * One at most (breadcrumbs_cloud_token_idx); a sensor breadcrumb is never
- * returned, whatever its target. For attribution of a used cloud key at
- * ingest (attribute.ts, attributeCloudKey). No secret.
+ * The cloud breadcrumb that holds cloud token `cloudTokenId`, in any state
+ * (final ones too: the key was copied before the file went), or null. One
+ * at most (breadcrumbs_cloud_token_reserved_idx). A released one is never
+ * returned: its file was never written, so it carried no key (the token
+ * may since be another's); nor is a sensor breadcrumb, whatever its target.
+ * For attribution of a used cloud key at ingest (attribute.ts,
+ * attributeCloudKey). No secret.
  */
 export function findCloudBreadcrumb(db: DbOrTx, cloudTokenId: string): BreadcrumbRecord | null {
-  return db.select(RECORD_COLUMNS).from(breadcrumbs).where(and(eq(breadcrumbs.targetTokenId, cloudTokenId), CLOUD_KINDS_SQL)).get() ?? null;
+  return db.select(RECORD_COLUMNS).from(breadcrumbs).where(and(eq(breadcrumbs.targetTokenId, cloudTokenId), RESERVING_SQL)).get() ?? null;
 }
 
 /**
@@ -644,6 +675,93 @@ function assertTransitions(from: readonly BreadcrumbState[], to: BreadcrumbState
 }
 
 /**
+ * The host writer's refusals (agent internal/hostwrite) that can come only
+ * before the file is written: a path or a place it refuses, a file already
+ * there that is not its own (exists_not_ours, at a plant), a record it
+ * cannot keep. Not changed_since_written, not_regular or in_use, which name
+ * a file the agent wrote.
+ */
+const PRE_WRITE_REASONS = new Set([
+  "denied",
+  "empty",
+  "too_long",
+  "unc",
+  "bad_character",
+  "not_absolute",
+  "bad_segment",
+  "stream",
+  "trailing_dot_or_space",
+  "device_name",
+  "short_name",
+  "parent_outside_home",
+  "exists_not_ours",
+  "manifest_full",
+  "manifest_unreadable",
+  "unavailable",
+]);
+
+/**
+ * Whether an agent's failure text is its host writer refusing a plant
+ * before any write: `path refused (<reason>): <detail>` from the start,
+ * the reason one of PRE_WRITE_REASONS, and no word in the detail of a file
+ * the agent wrote (a refused location can be one it wrote to before). Any
+ * other text (a panic, a watch that failed, a file deleted or changed) is no
+ * such proof. A tampered file the agent reports as exists_not_ours also
+ * sends an event on the reference token (noteBreadcrumbTriggered).
+ */
+export function preWriteRefusal(text: string | null): boolean {
+  if (text === null) return false;
+  const m = /^path refused \(([a-z_]+)\): /.exec(text);
+  if (m === null || !PRE_WRITE_REASONS.has(m[1] ?? "")) return false;
+  return !/written by this agent|this agent wrote/.test(text);
+}
+
+/** The write states a row may still move between; `written` and null (a row from before) never change. */
+const OPEN_WRITE_STATES = ["none", "delivered", "refused"] as const;
+
+/**
+ * The breadcrumbs of `ids` just sent to their agent in a heartbeat answer:
+ * `none` becomes `delivered` (once; nothing else changes).
+ */
+export function noteBreadcrumbsDelivered(db: DbOrTx, ids: readonly string[]): void {
+  if (ids.length === 0) return;
+  db.update(breadcrumbs)
+    .set({ writeState: "delivered" })
+    .where(and(inArray(breadcrumbs.id, [...ids]), eq(breadcrumbs.writeState, "none")))
+    .run();
+}
+
+/**
+ * An agent's event on `referenceTokenId`, reported by `agentId`: the planted
+ * file of that agent's cloud breadcrumb watched by that token was written
+ * (its sensor watches only a file it planted). Its `write_state` becomes
+ * `written`. Returns how many rows changed.
+ */
+export function noteBreadcrumbTriggered(db: DbOrTx, referenceTokenId: string, agentId: string): number {
+  return db
+    .update(breadcrumbs)
+    .set({ writeState: "written" })
+    .where(
+      and(
+        eq(breadcrumbs.tokenId, referenceTokenId),
+        eq(breadcrumbs.agentId, agentId),
+        CLOUD_KINDS_SQL,
+        inArray(breadcrumbs.writeState, [...OPEN_WRITE_STATES]),
+      ),
+    )
+    .run().changes;
+}
+
+/**
+ * `released_at` for a row entering a final state at `at`: set for a cloud
+ * row whose file was never written (`write_state` none or refused, as it is
+ * before the change), else left null. An SQL expression over the row's
+ * columns, so it is decided in the same statement as the state.
+ */
+const releasedAtOnEnd = (at: string) =>
+  sql`CASE WHEN ${CLOUD_KINDS_SQL} AND ${breadcrumbs.writeState} IN ('none', 'refused') THEN ${at} ELSE NULL END`;
+
+/**
  * Set a delivered breadcrumb's state as its agent reports it: `planted` or
  * `refused`, its error (null clears it; cut to MAX_STATE_ERROR) and
  * `state_at`. Only a row of `only.agentId` in one of `only.from` changes,
@@ -658,12 +776,18 @@ export function setBreadcrumbState(
   only: { agentId: string; from: readonly BreadcrumbState[] },
 ): boolean {
   assertTransitions(only.from, change.state);
+  // What the report says of the write (write_state, see the table): running
+  // is a write; a refusal before any write is `refused`; any other failure
+  // is no proof either way, `delivered`. Written, or a row from before
+  // (null), stays so.
+  const told = change.state === "planted" ? "written" : preWriteRefusal(change.error ?? null) ? "refused" : "delivered";
   const result = db
     .update(breadcrumbs)
     .set({
       state: change.state,
       stateError: change.error == null ? null : change.error.slice(0, MAX_STATE_ERROR),
       stateAt: change.at.toISOString(),
+      writeState: sql`CASE WHEN ${breadcrumbs.writeState} IN ('none', 'delivered', 'refused') THEN ${told} ELSE ${breadcrumbs.writeState} END`,
     })
     .where(and(eq(breadcrumbs.id, id), eq(breadcrumbs.agentId, only.agentId), inArray(breadcrumbs.state, [...only.from])))
     .run();
@@ -700,15 +824,18 @@ export function listRemovals(db: DbOrTx, agentId: string, limit: number): { id: 
 /**
  * A removal's result: the `retiring` row of `agentId` whose removal id is
  * `removalId` becomes `retired` (with `retired_at`) or `retire_refused`
- * (with the error). Anything else (another agent's removal, an earlier
- * attempt's id, a row already settled) changes nothing. Returns the
- * breadcrumb's id, or null when no row changed.
+ * (with the error). `wrote`: the result found the file the agent wrote
+ * (removed, changed), so `write_state` becomes `written` first. A cloud row
+ * that becomes retired without a write known is released (releasedAtOnEnd).
+ * Anything else (another agent's removal, an earlier attempt's id, a row
+ * already settled) changes nothing. Returns the breadcrumb's id, or null
+ * when no row changed.
  */
 export function settleRemoval(
   db: DbOrTx,
   agentId: string,
   removalId: string,
-  change: { state: "retired" | "retire_refused"; error?: string | null; at: Date },
+  change: { state: "retired" | "retire_refused"; error?: string | null; at: Date; wrote?: boolean },
 ): string | null {
   // A removal settles a `retiring` row only, into a state the table allows from there.
   const from = statesInto(change.state).filter((s) => s === "retiring");
@@ -717,13 +844,19 @@ export function settleRemoval(
   const row = db.select({ id: breadcrumbs.id }).from(breadcrumbs).where(mine).get();
   if (!row) return null;
   const at = change.at.toISOString();
+  if (change.wrote === true) {
+    db.update(breadcrumbs)
+      .set({ writeState: "written" })
+      .where(and(eq(breadcrumbs.id, row.id), inArray(breadcrumbs.writeState, [...OPEN_WRITE_STATES])))
+      .run();
+  }
   const result = db
     .update(breadcrumbs)
     .set({
       state: change.state,
       stateError: change.error == null ? null : change.error.slice(0, MAX_STATE_ERROR),
       stateAt: at,
-      ...(change.state === "retired" ? { retiredAt: at } : {}),
+      ...(change.state === "retired" ? { retiredAt: at, releasedAt: releasedAtOnEnd(at) } : {}),
     })
     .where(and(eq(breadcrumbs.id, row.id), mine))
     .run();
@@ -742,7 +875,8 @@ export function pathsInUse(db: DbOrTx, agentId: string): { id: string; path: str
 /**
  * Every breadcrumb planted by `agentId` in a state that may become
  * `orphaned` becomes it (its agent is gone: no agent can remove its file any
- * more); the rows stay and still attribute. Returns their ids.
+ * more); the rows stay and still attribute. A cloud row whose file was
+ * never written is released (releasedAtOnEnd). Returns their ids.
  */
 export function orphanBreadcrumbsOfAgent(db: DbOrTx, agentId: string, at: Date): string[] {
   const from = statesInto("orphaned");
@@ -754,7 +888,7 @@ export function orphanBreadcrumbsOfAgent(db: DbOrTx, agentId: string, at: Date):
     .map((r) => r.id);
   if (ids.length === 0) return [];
   db.update(breadcrumbs)
-    .set({ state: "orphaned", stateAt: at.toISOString() })
+    .set({ state: "orphaned", stateAt: at.toISOString(), releasedAt: releasedAtOnEnd(at.toISOString()) })
     .where(and(inArray(breadcrumbs.id, ids), inArray(breadcrumbs.state, from)))
     .run();
   return ids;
@@ -763,12 +897,13 @@ export function orphanBreadcrumbsOfAgent(db: DbOrTx, agentId: string, at: Date):
 /**
  * The operator's abandon: a row of `only.agentId` whose retirement was
  * refused (statesInto("abandoned")) becomes `abandoned`, final; its error
- * (why the file was left) stays. Returns whether a row changed.
+ * (why the file was left) stays. A cloud row whose file was never written
+ * is released (releasedAtOnEnd). Returns whether a row changed.
  */
 export function abandonBreadcrumb(db: DbOrTx, id: string, at: Date, only: { agentId: string }): boolean {
   const result = db
     .update(breadcrumbs)
-    .set({ state: "abandoned", stateAt: at.toISOString() })
+    .set({ state: "abandoned", stateAt: at.toISOString(), releasedAt: releasedAtOnEnd(at.toISOString()) })
     .where(and(eq(breadcrumbs.id, id), eq(breadcrumbs.agentId, only.agentId), inArray(breadcrumbs.state, statesInto("abandoned"))))
     .run();
   return result.changes > 0;

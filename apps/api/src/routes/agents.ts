@@ -55,6 +55,7 @@ import {
   BreadcrumbAuditThrottle,
   breadcrumbSensors,
   comparablePath,
+  markBreadcrumbsDelivered,
   pendingRemovals,
   recordBreadcrumbStates,
   sensorUsesPath,
@@ -751,6 +752,9 @@ export function registerAgentRoutes(
       }
     }
     const delivered = [...sensors, ...crumbs.slice(0, room)];
+    // Recorded before the answer goes: a cloud breadcrumb sent and never
+    // answered holds its token (breadcrumbs/store.ts, write_state).
+    markBreadcrumbsDelivered(db, crumbs.slice(0, room).map((c) => c.id));
     const removals = pendingRemovals(db, agent.id);
     const leftKey = left.join("\n");
     if (leftKey !== (lastUndelivered.get(agent.id) ?? "")) {

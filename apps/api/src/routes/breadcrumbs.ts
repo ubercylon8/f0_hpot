@@ -135,6 +135,14 @@ export const CLOUD_PLANT_MESSAGES = {
 export const CLOUD_REVEAL_GONE =
   "the cloud token was deleted, and its stored key with it; this breadcrumb was retired, orphaned or abandoned first (see its state)";
 
+/**
+ * The 404 of the reveal of a cloud breadcrumb released when it ended: its
+ * file was never written, so it carried no key, and its cloud token is free
+ * for another breadcrumb or a new key (breadcrumbs/store.ts, released_at).
+ */
+export const CLOUD_REVEAL_RELEASED =
+  "this breadcrumb's file was never written (its agent refused it, or it ended before one was), so it no longer holds its cloud token, which may carry another breadcrumb or key now: nothing is revealed for it";
+
 /** How many sensors the agent has saved. */
 const sensorsOf = (db: DbOrTx, agentId: string): number =>
   db.select({ n: count() }).from(agentSensors).where(eq(agentSensors.agentId, agentId)).get()?.n ?? 0;
@@ -189,7 +197,8 @@ export function registerBreadcrumbRoutes(
    * path in use): the sensor cap, then the cloud token (400
    * cloud_token_invalid: missing, of the other provider or not a cloud
    * token, or not active; 409 cloud_not_armed; 409 cloud_token_in_use when a
-   * breadcrumb carries its key, in any state). The file is the armed key's,
+   * breadcrumb holds the token, in any state: not one released, whose file
+   * was never written). The file is the armed key's,
    * rendered by the cloud store and sealed with the breadcrumb; the row
    * keeps the store's convention, with its own reference token bound to the
    * planting agent as every breadcrumb has. Everything from the checks to
@@ -717,6 +726,10 @@ export function registerBreadcrumbRoutes(
       // A cloud breadcrumb's one credential is its cloud key's secret, held by
       // the cloud store (its generated password is in no file).
       const cloud = BREADCRUMB_CLOUD_PROVIDER[row.kind as BreadcrumbKind] !== undefined;
+      if (cloud && row.releasedAt !== null) {
+        request.audit.detail = { kind: row.kind, agentId: row.agentId, targetTokenId: row.targetTokenId, state: row.state };
+        return reply.code(404).send({ error: "not_found", message: CLOUD_REVEAL_RELEASED });
+      }
       let password: string | null;
       try {
         password = cloud ? cloudKeySecretForReveal(db, sealer, row.targetTokenId) : breadcrumbPassword(db, sealer, id);

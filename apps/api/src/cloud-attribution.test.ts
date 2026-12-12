@@ -470,6 +470,33 @@ describe("a used cloud key names its breadcrumb", () => {
     expect((await s.incident(await s.post(cloud.id, cloudEvent(cloud.id, "aws", { secret: cloud.ingest })))).breadcrumb?.state).toBe("retired");
   });
 
+  it("a breadcrumb released (its file never written) is never named; the one planted after it is", async () => {
+    const s = await setup();
+    const cloud = await s.armed("aws");
+    const first = await s.plant(cloud.id, "aws");
+    const beat = (extra: Record<string, unknown> = {}) =>
+      s.app.inject({
+        method: "POST",
+        url: "/api/v1/agent/heartbeat",
+        headers: bearer(s.a.agentKey),
+        payload: { agent_id: s.a.agentId, host_writes: { state: "ok", entries: 0 }, ...extra },
+      });
+    expect((await beat()).statusCode).toBe(200);
+    const error = "path refused (exists_not_ours): a file is at the path that this agent did not create";
+    expect((await beat({ sensors: [{ id: first.id, kind: "planted_credential", state: "failed", panics: 0, error }] })).statusCode).toBe(200);
+    for (const step of ["retire", "abandon"]) {
+      const res = await s.app.inject({ method: "POST", url: `/api/v1/breadcrumbs/${first.id}/${step}`, headers: s.admin });
+      expect(res.statusCode, res.body).toBe(200);
+    }
+    // Released: a use of the key names no breadcrumb (none carried it).
+    const before = await s.incident(await s.post(cloud.id, cloudEvent(cloud.id, "aws", { secret: cloud.ingest })));
+    expect(before.severity).toBe("critical");
+    expect(before.breadcrumb).toBeNull();
+    const second = await s.plant(cloud.id, "aws");
+    const after = await s.incident(await s.post(cloud.id, cloudEvent(cloud.id, "aws", { secret: cloud.ingest })));
+    expect(after.breadcrumb).toMatchObject({ id: second.id, match: "key", state: "pending" });
+  });
+
   it("a probe never looks up a breadcrumb", async () => {
     const s = await setup();
     const cloud = await s.armed("aws");
