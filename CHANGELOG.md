@@ -239,7 +239,9 @@ back.
     the SMB1 legacy path included), and, on the NTLMSSP path, put
     `DOMAIN\user` in the user field whenever the client sent a domain. A NetNTLMv2 line whose client
     sent no domain was already correct. Every old line holds all the
-    fields, so the rest can be corrected by hand: for NetNTLMv1 (hashcat
+    fields except a NetNTLMv1 line whose LM response was empty, which
+    cannot be corrected (this release emits no line in that case); the
+    rest can be corrected by hand: for NetNTLMv1 (hashcat
     mode 5500) move the challenge after the NT response, giving
     `user::domain:lm:nt:challenge`; for NetNTLMv2 (mode 5600) remove
     `DOMAIN\` from the user field, giving
@@ -736,7 +738,7 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   an object, which would keep its credential fields, is refused with `400`.
 - **Agents:** reports bound to their own tokens, enrollment cannot replace
   an enrolled host, parsers fuzzed in CI, connections capped, updates
-  forward-only. No sensor runs a process, opens a connection or executes
+  forward-only. No sensor runs a process, opens an outbound connection or executes
   what a client sends (Semgrep rules and a test that parses the source);
   the SSH shell answers from memory and the SMB share is read-only.
 - **Gateway:** Semgrep rules that can actually fail now guard the gateway

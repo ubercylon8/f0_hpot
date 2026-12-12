@@ -535,8 +535,11 @@ non-test files of `agent/internal/sensors`:
   file-time types (so `syscall.StartProcess`, `Exec`, `ForkExec` and
   `Syscall`); `os.StartProcess`; the same dial, lookup, client, dialer and
   resolver names as Semgrep, and `ssh.Dial`; dot-imports; and, in the
-  shell's files, the same imports as `shell-no-host-access` and the
-  host's time zone.
+  shell's files, a subset of the imports `shell-no-host-access` matches
+  (`os`, `path/filepath`, `io/ioutil`, `syscall`, `os/user`, `runtime`
+  and its sub-packages, and of `net` only `net` and `net/http`, of
+  `golang.org/x/sys` only `unix` and `windows`, where Semgrep matches
+  every sub-package) and the host's time zone.
 
 Neither check refuses `golang.org/x/sys/unix` or `golang.org/x/sys/windows`
 outside the shell's files (`unix.Exec`, `windows.CreateProcess`),

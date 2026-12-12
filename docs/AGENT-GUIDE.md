@@ -279,8 +279,10 @@ a script fed to `sh`, `bash` or `dash` on standard input are reported as
 commands too, each with `via` naming the shell. When a command's report
 was cut, every command run inside it (by `bash -c`, `sh -c` or `dash -c`,
 in a command substitution or in a group) is also reported on its own,
-with `via` set to `bash`, `sh`, `dash`, `substitution` or `group`, so
-nothing the cut hid goes unreported. A session reports at most 64
+with `via` set to `bash`, `sh`, `dash`, `substitution` or `group`: each
+command the cut hid is reported (within the session's 64 reports), and
+the rest of the cut text (arguments, a here-document body no shell runs)
+is not. A session reports at most 64
 `command` and `sudo_password` incidents together, then one
 `session_truncated` (`reason: "commands"`); the shell goes on answering,
 unreported. The first 9 passwords a session is given are reported as
