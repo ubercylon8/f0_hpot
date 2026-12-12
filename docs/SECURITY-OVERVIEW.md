@@ -628,6 +628,8 @@ the decoy is `not_armed` and has no key to plant
   credentials file (`credentials`, `.env` or `azure-credentials.json`),
   `409 not_armed` before arming.
 
+Each answers `400 not_cloud_token` for a token of another type.
+
 The two downloads carry a secret and need `credentials:reveal` and
 `tokens:write`; arming needs `tokens:write`. The downloads are answered
 with `cache-control: no-store`, are limited to 30 a minute per principal
@@ -663,9 +665,13 @@ reports, what it costs and what its state file holds.
 **What reaches the gateway.** The gateway reads a request body on these
 two paths alone ([Edge rules](#edge-rules-and-how-each-is-enforced)),
 takes a fixed list of fields from it, and forwards the presented secret
-in `detail.cloud_secret`, never in the path or the headers. Any path whose
-second segment is `aws` or `azure` is forwarded cut to its first two
-segments, so a mis-shaped URL does not put the secret in `http.path`.
+in `detail.cloud_secret`, never in the path or the headers.
+`detail.cloud.body` says what became of the body: `read`; `none`, no body
+was read (a `GET`); `too_large`; `not_json`; `incomplete`, it did not
+arrive whole in time, or was not read because the gateway was reading as
+many as it may. Any path whose second segment is `aws` or `azure` is
+forwarded cut to its first two segments, so a mis-shaped URL does not put
+the secret in `http.path`.
 
 **What ingest decides.**
 
@@ -675,8 +681,10 @@ segments, so a mis-shaped URL does not put the secret in `http.path`.
   open mode) it is `not_checked`. A token whose module was never fetched
   has no secret to match.
 - A matched secret makes the incident `critical`, `event: key_used`; any
-  other request on those paths is a `low` `probe` (`detail.secret` says
-  `absent`, `wrong` or `not_checked`). An agent's event on a cloud token is
+  other request on those paths is a `low` `probe`. `detail.secret` says
+  which: `matched`; `wrong`, a secret was presented and it is not this
+  token's; `absent`, no secret was presented; `not_checked`, only the
+  gateway's own events are checked. An agent's event on a cloud token is
   never a `key_used`: it keeps the agent's severity, up to `high`.
 - `detail.cloud_secret`, and an `x-api-key` header in any letter case, are
   dropped from every event, whatever its token or sender, before it is
@@ -721,7 +729,10 @@ the AWS tools run; the first path the console suggests is
 `~/.aws/credentials`, which is refused `exists_not_ours` (nothing written)
 where a file is already there. A `key_used` on a token a breadcrumb
 holds is linked to that breadcrumb (`match: key`, `proof: cloud_key`),
-in whatever state it is, and the alert names the planting host.
+in whatever state it is, and the alert names the planting host. The
+breadcrumbs list shows a cloud breadcrumb with no target and with its
+cloud token's status: `active`, `paused`, `revoked`, or `missing` once the
+token was deleted.
 
 **One key, one place.** A breadcrumb holds its cloud token from the
 plant on, and while it does, another plant on the token is refused
@@ -1605,10 +1616,17 @@ provider versions and the newest at the time (Terraform 1.17.3; aws
 the provider checks at apply. The provider events the tests post are
 written from the providers' documentation
 (`packages/shared/test-vectors/cloud-events`), not captured. Not
-exercised: whether Azure Resource Manager accepts the alert's query (the
-riskiest unknown); whether a call AWS denied reaches EventBridge; how a
-sign-in record that arrives late is dated and found; AWS GovCloud and
-China (not supported).
+exercised: `terraform plan` and `apply`; whether Azure Resource Manager
+accepts the alert's query (the riskiest unknown); the Entra ID P1 or P2
+licence the sign-in logs need; whether read-only calls, and calls AWS
+denied, reach EventBridge in a given account; EventBridge's retries and
+delay; an event over 64 KiB; Azure's ingestion and alert delay, how a
+sign-in record that arrives late is dated and found, several sign-ins in
+one alert, whether `CreatedDateTime` survives as a dimension, and a
+`Resolved` notification; whether the AWS command-line tool and SDKs or
+the Azure SDKs read a planted file as written (the end-to-end script
+parses it with a small reader); AWS GovCloud and China (not
+supported).
 
 ## How to verify
 
