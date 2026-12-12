@@ -78,6 +78,13 @@ describe("adAccountConfigSchema", () => {
     expect(adAccountConfigSchema.safeParse({ sam_account_name: "a".repeat(15), kind: "computer", dns_host_name }).success).toBe(true);
     expect(adAccountConfigSchema.safeParse({ sam_account_name: "a".repeat(16), kind: "computer", dns_host_name }).success).toBe(false);
   });
+  it("holds a computer name to letters, digits and inner hyphens with a letter", () => {
+    const dns_host_name = "a.example.test";
+    for (const n of ["FS-OLD01", "a", "a-1"]) expect(adAccountConfigSchema.safeParse({ sam_account_name: n, kind: "computer", dns_host_name }).success, n).toBe(true);
+    for (const n of ["FS.OLD", "12345", "-a", "a-", "a_b"]) expect(adAccountConfigSchema.safeParse({ sam_account_name: n, kind: "computer", dns_host_name }).success, n).toBe(false);
+    expect(adAccountConfigSchema.safeParse({ sam_account_name: "a.b_c", kind: "asrep" }).success).toBe(true);
+    expect(adAccountConfigSchema.safeParse({ sam_account_name: "12345", kind: "asrep" }).success).toBe(true);
+  });
   it("refuses an unknown field and an unknown kind", () => {
     expect(adAccountConfigSchema.safeParse({ sam_account_name: "svc", kind: "asrep", extra: 1 }).success).toBe(false);
     expect(adAccountConfigSchema.safeParse({ sam_account_name: "svc", kind: "other" }).success).toBe(false);

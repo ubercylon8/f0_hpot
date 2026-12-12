@@ -34,6 +34,13 @@ describe("psLiteral", () => {
     expect(psLiteral("plain")).toBe("'plain'");
     expect(psLiteral("$(x)`n")).toBe("'$(x)`n'");
   });
+  it("doubles each of the five quote characters PowerShell accepts", () => {
+    for (const q of ["'", "\u2018", "\u2019", "\u201a", "\u201b"]) expect(psLiteral(`a${q}b`), q).toBe(`'a${q}${q}b'`);
+    expect(psLiteral("a\u2019; x; \u2019")).toBe("'a\u2019\u2019; x; \u2019\u2019'");
+  });
+  it("throws on a control character", () => {
+    for (const c of ["\n", "\r", "\0", "\t", "\u007f", "\u2028", "\u2029"]) expect(() => psLiteral(`a${c}b`), JSON.stringify(c)).toThrow();
+  });
 });
 
 describe("ad_account", () => {
@@ -86,7 +93,7 @@ describe("ad_account", () => {
         expect(create).not.toMatch(/(Out-File|Set-Content|Add-Content|Export-|>>?\s)/);
         // the only places the variables appear
         const uses = create.split("\r\n").filter((l) => /\$plain\b/.test(l));
-        for (const l of uses) expect(l).toMatch(/\$plain = |ConvertTo-SecureString|-cmatch|-match|\$plain = \$null/);
+        for (const l of uses) expect(l).toMatch(/\$plain = |ConvertTo-SecureString|\$plain\.IndexOf|-cmatch|-match|\$plain = \$null/);
       });
 
       it("has the cmdlet binding, an optional Path parameter and the module import", () => {
@@ -129,14 +136,17 @@ describe("ad_account", () => {
   it("kerberoast sets the SPN, as a literal", () => {
     const { create } = scripts(CONFIGS["kerberoast"]!);
     expect(create).toContain("New-ADUser");
-    expect(create).toContain(`-ServicePrincipalNames @{Add=${psLiteral(SPN)}}`);
-    expect(create).toContain("-Enabled $true");
+    expect(create).toContain(`-ServicePrincipalNames ${psLiteral(SPN)} -PassThru`);
+    expect(create).not.toContain("@{Add");
+    expect(create).toContain("-AccountPassword $secure -Enabled $true -ServicePrincipalNames");
   });
 
   it("asrep turns pre-authentication off", () => {
     const { create } = scripts(CONFIGS["asrep"]!);
     expect(create).toContain("Set-ADAccountControl -Identity $account -DoesNotRequirePreAuth $true");
     expect(create).not.toContain("ServicePrincipalNames");
+    expect(create).toContain("-AccountPassword $secure -Enabled $true -PassThru");
+    expect(create).not.toContain("-Enabled $false");
   });
 
   it("admin_lookalike is disabled and joins no group", () => {
@@ -150,7 +160,21 @@ describe("ad_account", () => {
     expect(create).toContain("New-ADComputer");
     expect(create).toContain("-Name 'FS-OLD01' -SAMAccountName 'FS-OLD01$'");
     expect(create).toContain("-DNSHostName 'fs-old01.example.test'");
+    expect(create).toContain("-Enabled $true -PassThru");
+    expect(create).not.toContain("-Enabled $false");
     expect(remove).toContain("-ne 'FS-OLD01$')");
+  });
+
+  it("treats an empty or blank description as none", () => {
+    for (const d of ["", "   "]) expect(scripts({ sam_account_name: "svc", kind: "asrep", description: d }).create).not.toContain("Description");
+  });
+
+  it("redraws a password that holds three characters of the account name, and fails without printing anything secret", () => {
+    const { create } = scripts(CONFIGS["kerberoast"]!);
+    expect(create).toContain("$name = 'svc-sql01'");
+    expect(create).toContain("$plain.IndexOf($name.Substring($i, 3), [System.StringComparison]::OrdinalIgnoreCase)");
+    expect(create).toContain("} until (-not $clash -and");
+    expect(create).toMatch(/    \} catch \{\r\n        \$secure\.Dispose\(\)\r\n        throw\r\n    \}/);
   });
 
   it("leaves the description out when there is none", () => {

@@ -59,12 +59,21 @@ export const adAccountConfigSchema = z
     };
     need("spn", c.kind === "kerberoast");
     need("dns_host_name", c.kind === "computer");
-    if (c.kind === "computer" && c.sam_account_name.length > AD_COMPUTER_SAM_MAX) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["sam_account_name"],
-        message: `a computer name is at most ${AD_COMPUTER_SAM_MAX} characters`,
-      });
+    if (c.kind === "computer") {
+      const n = c.sam_account_name;
+      if (n.length > AD_COMPUTER_SAM_MAX) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["sam_account_name"],
+          message: `a computer name is at most ${AD_COMPUTER_SAM_MAX} characters`,
+        });
+      } else if (!/^[A-Za-z0-9-]+$/.test(n) || !/[A-Za-z]/.test(n) || n.startsWith("-") || n.endsWith("-")) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["sam_account_name"],
+          message: "a computer name has letters, digits and inner hyphens only, and at least one letter",
+        });
+      }
     }
   });
 export type AdAccountConfig = z.infer<typeof adAccountConfigSchema>;

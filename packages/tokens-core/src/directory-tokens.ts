@@ -23,9 +23,16 @@ import type { GenerateContext, MatchResult, TokenArtifactSpec, TokenTypeDefiniti
  * account.
  */
 
-/** A PowerShell single-quoted literal: `'` is the only character that means anything inside, and it is doubled. */
+/**
+ * A PowerShell single-quoted literal. PowerShell ends such a string at any of
+ * five quote characters (U+0027 and the typographic U+2018 to U+201B), and a
+ * doubled one is a literal one, so each of the five is doubled with itself. A
+ * control character (a line break, NUL, U+2028, U+2029, DEL) has no place in a
+ * one-line literal: it throws.
+ */
 export function psLiteral(s: string): string {
-  return `'${s.replaceAll("'", "''")}'`;
+  if (/[\u0000-\u001f\u007f\u2028\u2029]/.test(s)) throw new Error("a control character cannot be written into a script");
+  return `'${s.replace(/['\u2018-\u201b]/g, (q) => q + q)}'`;
 }
 
 const CRLF = "\r\n";
@@ -51,10 +58,11 @@ function createScript(c: AdAccountConfig): string {
     "$optional = @{}",
     "if ($PSBoundParameters.ContainsKey('Path')) { $optional['Path'] = $Path }",
   ];
-  if (c.description !== undefined) lines.push(`$optional['Description'] = ${psLiteral(c.description)}`);
+  if (c.description !== undefined && c.description.trim() !== "") lines.push(`$optional['Description'] = ${psLiteral(c.description)}`);
   lines.push(
     "",
     `if ($PSCmdlet.ShouldProcess(${sam}, 'Create account')) {`,
+    `    $name = ${sam}`,
     "    $alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!#%*+-=?@^_'",
     "    $limit = 256 - (256 % $alphabet.Length)",
     "    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()",
@@ -68,7 +76,9 @@ function createScript(c: AdAccountConfig): string {
     "                if ($buffer[0] -lt $limit) { $chars.Add($alphabet[$buffer[0] % $alphabet.Length]) }",
     "            }",
     "            $plain = -join $chars",
-    "        } until ($plain -cmatch '[A-Z]' -and $plain -cmatch '[a-z]' -and $plain -match '[0-9]')",
+    "            $clash = $false",
+    `            for ($i = 0; $i -le $name.Length - 3; $i++) { if ($plain.IndexOf($name.Substring($i, 3), [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { $clash = $true; break } }`,
+    "        } until (-not $clash -and $plain -cmatch '[A-Z]' -and $plain -cmatch '[a-z]' -and $plain -match '[0-9]')",
     "    } finally {",
     "        $rng.Dispose()",
     "    }",
@@ -77,30 +87,41 @@ function createScript(c: AdAccountConfig): string {
     "    $chars.Clear()",
     "",
   );
+  const body: string[] = [];
   switch (c.kind) {
     case "kerberoast":
-      lines.push(
-        `    $account = New-ADUser @optional -Name ${sam} -SamAccountName ${sam} -AccountPassword $secure -Enabled $true -ServicePrincipalNames @{Add=${psLiteral(c.spn ?? "")}} -PassThru`,
+      body.push(
+        `    $account = New-ADUser @optional -Name ${sam} -SamAccountName ${sam} -AccountPassword $secure -Enabled $true -ServicePrincipalNames ${psLiteral(c.spn ?? "")} -PassThru`,
       );
       break;
     case "asrep":
-      lines.push(
+      body.push(
         `    $account = New-ADUser @optional -Name ${sam} -SamAccountName ${sam} -AccountPassword $secure -Enabled $true -PassThru`,
         "    Set-ADAccountControl -Identity $account -DoesNotRequirePreAuth $true",
       );
       break;
     case "admin_lookalike":
-      lines.push(
+      body.push(
         `    $account = New-ADUser @optional -Name ${sam} -SamAccountName ${sam} -AccountPassword $secure -Enabled $false -PassThru`,
       );
       break;
     case "computer":
-      lines.push(
+      body.push(
         `    $account = New-ADComputer @optional -Name ${sam} -SAMAccountName ${samAccount} -DNSHostName ${psLiteral(c.dns_host_name ?? "")} -AccountPassword $secure -Enabled $true -PassThru`,
       );
       break;
   }
-  lines.push("    $secure.Dispose()", "    $account.ObjectGUID.ToString()", "}");
+  lines.push(
+    "    try {",
+    ...body.map((l) => "    " + l),
+    "    } catch {",
+    "        $secure.Dispose()",
+    "        throw",
+    "    }",
+    "    $secure.Dispose()",
+    "    $account.ObjectGUID.ToString()",
+    "}",
+  );
   return lines.join(CRLF) + CRLF;
 }
 
