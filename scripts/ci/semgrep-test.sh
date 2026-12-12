@@ -13,7 +13,7 @@ set -eu
 
 fixtures=scripts/ci/semgrep-fixtures
 work=$(mktemp -d)
-canaries="apps/gateway/src/__semgrep_canary.ts apps/api/src/__semgrep_canary.ts agent/internal/sensors/__semgrep_canary.go agent/internal/sensors/shell_semgrep_canary.go agent/internal/hostwrite/__semgrep_canary.go agent/internal/deploy/__semgrep_canary.go"
+canaries="apps/gateway/src/__semgrep_canary.ts apps/api/src/__semgrep_canary.ts agent/internal/sensors/__semgrep_canary.go agent/internal/sensors/shell_semgrep_canary.go agent/internal/hostwrite/__semgrep_canary.go agent/internal/deploy/__semgrep_canary.go agent/internal/winevt/__semgrep_canary.go"
 
 cleanup() {
   # shellcheck disable=SC2086
@@ -63,6 +63,7 @@ done <<'GROUPS'
 gateway gateway-[a-z-]*
 api no-string-sql-concat|no-plaintext-http-urls-in-api
 sensors sensors-no-[a-z-]*
+winevt winevt-[a-z-]*
 shell shell-no-[a-z-]*
 secrets no-hardcoded-secrets
 GROUPS
@@ -72,7 +73,7 @@ for id in $(rule_ids); do
     *" $id "*) ;;
     *) echo "FAIL: rule $id has no fixture group in scripts/ci/semgrep-test.sh" >&2; exit 1 ;;
   esac
-  for name in gateway api sensors secrets shell; do
+  for name in gateway api sensors winevt secrets shell; do
     if grep -q "^  - id: $id\$" "$work/$name.yml" && ! grep -q "ruleid: .*$id" "$fixtures/$name".*; then
       echo "FAIL: no fixture line is annotated 'ruleid: $id'" >&2
       exit 1
@@ -159,6 +160,28 @@ canary sensors-no-dynamic-dll agent/internal/deploy/__semgrep_canary.go agent/in
   'package deploy\n\nimport "golang.org/x/sys/windows"\n\nfunc canary() { _, _ = windows.LoadDLL("shell32.dll") }\n'
 canary sensors-no-dynamic-dll agent/internal/hostwrite/__semgrep_canary.go agent/internal/hostwrite \
   'package hostwrite\n\nimport (\n\t"syscall"\n\n\t"golang.org/x/sys/windows"\n)\n\nfunc canary() {\n\tf := windows.NewLazySystemDLL("kernel32.dll").NewProc\n\t_, _, _ = syscall.SyscallN(f("WinExec").Addr())\n}\n'
+# The event log binding (internal/winevt): no process, no connection, no
+# dot-import, as for the sensors; only wevtapi.dll and its six procedures.
+# Each list of names stays in its own directories: ReOpenFile is refused in
+# the binding, and the binding's procedures in the host writer.
+canary sensors-no-exec-in-handler agent/internal/winevt/__semgrep_canary.go agent/internal/winevt \
+  'package winevt\n\nimport "os/exec"\n\nfunc canary() error { return exec.Command("id").Run() }\n'
+canary sensors-no-outbound-connection agent/internal/winevt/__semgrep_canary.go agent/internal/winevt \
+  'package winevt\n\nimport "net"\n\nfunc canary() { _, _ = net.Dial("tcp", "127.0.0.1:1") }\n'
+canary sensors-no-dot-import agent/internal/winevt/__semgrep_canary.go agent/internal/winevt \
+  'package winevt\n\nimport . "golang.org/x/sys/windows"\n\nvar canary = NewLazySystemDLL\n'
+canary winevt-no-dynamic-dll agent/internal/winevt/__semgrep_canary.go agent/internal/winevt \
+  'package winevt\n\nimport "golang.org/x/sys/windows"\n\nvar canary = windows.NewLazySystemDLL("wevtapi.dll").NewProc("WinExec")\n'
+canary winevt-no-dynamic-dll agent/internal/winevt/__semgrep_canary.go agent/internal/winevt \
+  'package winevt\n\nimport "golang.org/x/sys/windows"\n\nvar canary = windows.NewLazySystemDLL("wevtapi.dll").NewProc("ReOpenFile")\n'
+canary winevt-no-dynamic-dll agent/internal/winevt/__semgrep_canary.go agent/internal/winevt \
+  'package winevt\n\nimport "syscall"\n\nfunc canary(addr uintptr) { _, _, _ = syscall.SyscallN(addr) }\n'
+canary winevt-only-wevtapi agent/internal/winevt/__semgrep_canary.go agent/internal/winevt \
+  'package winevt\n\nimport "golang.org/x/sys/windows"\n\nvar canary = windows.NewLazySystemDLL("kernel32.dll")\n'
+canary sensors-no-dynamic-dll agent/internal/hostwrite/__semgrep_canary.go agent/internal/hostwrite \
+  'package hostwrite\n\nimport "golang.org/x/sys/windows"\n\nvar canary = windows.NewLazySystemDLL("wevtapi.dll").NewProc("EvtSubscribe")\n'
+canary sensors-no-dynamic-dll agent/internal/sensors/__semgrep_canary.go agent/internal/sensors \
+  'package sensors\n\nimport "golang.org/x/sys/windows"\n\nvar canary = windows.NewLazySystemDLL("wevtapi.dll").NewProc("EvtNext")\n'
 canary shell-no-host-access agent/internal/sensors/shell_semgrep_canary.go agent/internal/sensors \
   'package sensors\n\nimport "golang.org/x/sys/unix"\n\nvar canary = unix.Getpid\n'
 canary shell-no-host-access agent/internal/sensors/shell_semgrep_canary.go agent/internal/sensors \

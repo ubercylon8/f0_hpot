@@ -80,6 +80,7 @@ rules:
         - "/agent/internal/sensors/**"
         - "/agent/internal/hostwrite/**"
         - "/agent/internal/deploy/**"
+        - "/agent/internal/winevt/**"
       exclude:
         - "*_test.go"
     pattern-either:
@@ -105,6 +106,7 @@ rules:
         - "/agent/internal/sensors/**"
         - "/agent/internal/hostwrite/**"
         - "/agent/internal/deploy/**"
+        - "/agent/internal/winevt/**"
       exclude:
         - "*_test.go"
     pattern-either:
@@ -175,6 +177,7 @@ rules:
         - "/agent/internal/sensors/**"
         - "/agent/internal/hostwrite/**"
         - "/agent/internal/deploy/**"
+        - "/agent/internal/winevt/**"
       exclude:
         - "*_test.go"
     pattern: import . "$P"
@@ -184,6 +187,9 @@ rules:
   # and the deployments load no DLL by name, and take only the procedures
   # in use from the system's own. In use: kernel32's ReOpenFile (the host
   # writer's times, times_windows.go). A new one is added here by name.
+  # The event log binding (internal/winevt) has its own pair of rules
+  # below, so that neither list of names is callable from the other's
+  # directories.
   - id: sensors-no-dynamic-dll
     message: No DLL loaded by name, and only the procedures in use (ReOpenFile) taken from the system's own — a function reached by name escapes every other rule.
     severity: WARNING
@@ -229,6 +235,78 @@ rules:
               - pattern: $D.FindProc
               - pattern: $D.MustFindProc
           - pattern-not-inside: $D.NewProc("ReOpenFile")
+
+  # The event log binding is the one package that calls into a DLL for
+  # more than one procedure: the six of a pull subscription and its
+  # bookmark, from wevtapi.dll, and nothing else (ReOpenFile included).
+  # The same refusals as sensors-no-dynamic-dll, with its own names; a
+  # callback would run on a Windows thread, outside the one goroutine the
+  # subscription's contract promises. agent/internal/winevt/guard_test.go
+  # holds the same on every `go test`.
+  - id: winevt-no-dynamic-dll
+    message: The event log binding takes only EvtSubscribe, EvtNext, EvtRender, EvtClose, EvtCreateBookmark and EvtUpdateBookmark, through LazyProc.Call — no other procedure, no DLL by name, no raw system call, no callback.
+    severity: WARNING
+    languages: [go]
+    paths:
+      include:
+        - "/agent/internal/winevt/**"
+      exclude:
+        - "*_test.go"
+    pattern-either:
+      - pattern: windows.NewLazyDLL
+      - pattern: syscall.NewLazyDLL
+      - pattern: windows.LoadDLL
+      - pattern: syscall.LoadDLL
+      - pattern: windows.MustLoadDLL
+      - pattern: syscall.MustLoadDLL
+      - pattern: windows.LoadLibrary
+      - pattern: windows.LoadLibraryEx
+      - pattern: syscall.LoadLibrary
+      - pattern: windows.GetProcAddress
+      - pattern: syscall.GetProcAddress
+      - pattern: windows.GetProcAddressByOrdinal
+      - pattern: windows.GetModuleHandle
+      - pattern: windows.GetModuleHandleEx
+      - pattern: windows.NewCallback
+      - pattern: windows.NewCallbackCDecl
+      - pattern: syscall.NewCallback
+      - pattern: syscall.NewCallbackCDecl
+      - pattern: syscall.SyscallN
+      - pattern: syscall.Syscall
+      - pattern: syscall.Syscall6
+      - pattern: syscall.Syscall9
+      - pattern: syscall.Syscall12
+      - pattern: syscall.Syscall15
+      - pattern: syscall.Syscall18
+      - pattern: syscall.RawSyscall
+      - pattern: syscall.RawSyscall6
+      - patterns:
+          - pattern-either:
+              - pattern: $D.NewProc
+              - pattern: $D.FindProc
+              - pattern: $D.MustFindProc
+          - pattern-not-inside: $D.NewProc("EvtSubscribe")
+          - pattern-not-inside: $D.NewProc("EvtNext")
+          - pattern-not-inside: $D.NewProc("EvtRender")
+          - pattern-not-inside: $D.NewProc("EvtClose")
+          - pattern-not-inside: $D.NewProc("EvtCreateBookmark")
+          - pattern-not-inside: $D.NewProc("EvtUpdateBookmark")
+
+  # ...and the procedures come from wevtapi.dll in System32, named as a
+  # literal: NewLazySystemDLL with any other name, or taken as a function
+  # value, is refused.
+  - id: winevt-only-wevtapi
+    message: The event log binding loads wevtapi.dll and no other DLL — windows.NewLazySystemDLL("wevtapi.dll") only.
+    severity: WARNING
+    languages: [go]
+    paths:
+      include:
+        - "/agent/internal/winevt/**"
+      exclude:
+        - "*_test.go"
+    patterns:
+      - pattern: windows.NewLazySystemDLL
+      - pattern-not-inside: windows.NewLazySystemDLL("wevtapi.dll")
 
   # The SSH shell answers from memory: it opens no file, makes no system
   # call, has no use for the network and reads nothing of the host it runs
