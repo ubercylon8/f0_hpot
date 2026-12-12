@@ -7,7 +7,7 @@ import { HOST_PATH_REFUSAL_WORDS, HOST_WRITE_REFUSAL_WORDS, breadcrumbRefusedByA
 describe("the deny-list words", () => {
   it("name the cloud tools' configuration the console never writes", () => {
     for (const words of [HOST_PATH_REFUSAL_WORDS.denied, HOST_WRITE_REFUSAL_WORDS.denied]) {
-      for (const place of [".aws/config", ".aws/cli", ".azure/cliextensions"]) expect(words).toContain(place);
+      for (const place of [".aws/config", ".aws/cli", ".azure/config", ".azure/cliextensions"]) expect(words).toContain(place);
     }
   });
 });

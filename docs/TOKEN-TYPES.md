@@ -283,10 +283,11 @@ sealed.
   path the console suggests for an `aws_profile` is `~/.aws/credentials`;
   where that file already exists, the plant is refused (`exists_not_ours`)
   and the file is left as it is.
-- `~/.aws/config`, anything in `~/.aws/cli` and anything in
-  `~/.azure/cliextensions` are never written, for any file the console
-  writes: each runs code or a command on the next call of the tool (a
-  `credential_process` line, a `!` alias or a plugin, an extension).
+- `~/.aws/config`, `~/.azure/config`, anything in `~/.aws/cli` and
+  anything in `~/.azure/cliextensions` are never written, for any file
+  the console writes: each runs code or a command on the next call of
+  the tool (a `credential_process` line, a `!` alias or a plugin, an
+  extension or a directory extensions are loaded from).
 
 **Pausing or revoking it:** a cloud breadcrumb not yet planted is not
 delivered while its token is paused or revoked; a file already planted

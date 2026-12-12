@@ -767,7 +767,12 @@ holds; planting a breadcrumb on a token any agent's sensor names as a
 decoy file; and planting one on a token whose armed key a decoy file was
 ever served with (a heartbeat answer carried the file's bytes to an agent),
 even after that file was removed, until the token is armed with a new
-key. Re-arming with the same key id and secret keeps the key held. A token
+key. Re-arming with the same key id and secret keeps the key held. The link
+goes by the cloud token, not by the key id: after a new key is armed, a
+use of the earlier key (if it still works in the cloud account) is linked
+to the token's breadcrumb, if it has one, and says the call was made with
+another key id. Deactivate or delete a replaced key in the cloud
+account. A token
 saved in a sensor and never delivered (not armed, or never fetched) was
 not served. Each check runs in the transaction of the write it guards. A breadcrumb holds its cloud token from the plant on, and while it
 does, another plant on the token is refused `409 cloud_token_in_use` and

@@ -849,8 +849,8 @@ own (never `default`), and points at no honeypot: a use of its key is
 reported by the cloud, on the cloud token, and linked to the breadcrumb
 ([`docs/TOKEN-TYPES.md`](TOKEN-TYPES.md#cloud-decoys)). The agent writes
 and watches it like any other. A file named `config` directly in a `.aws`
-directory, and anything in `.aws/cli` or `.azure/cliextensions`, is
-refused `denied`, for a breadcrumb as for any file the console writes:
+or `.azure` directory, and anything in `.aws/cli` or
+`.azure/cliextensions`, is refused `denied`, for a breadcrumb as for any file the console writes:
 each would run code or a command on the next call of the AWS or Azure
 command-line tool. The plant is refused `409 cloud_token_in_use` while any
 agent's sensor serves the token as a decoy file, and once a decoy file
