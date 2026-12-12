@@ -79,27 +79,21 @@ jobs:
       - name: Test
         run: go test ./...
 
-      - name: Fuzz the parsers (10 s per target)
+      - name: Fuzz the sensor parsers (10 s per target)
         working-directory: agent
         run: |
-          # One "package target" pair per line.
+          for target in FuzzNTLMParse FuzzDER FuzzSMBFraming FuzzSMB1Conn FuzzSMB2Conn FuzzSMB2Session FuzzRDPConn FuzzRDPConnectionRequest FuzzTSRequest FuzzRDPCredSSP FuzzDecoyFiles FuzzSSHForwardTarget FuzzShellLine FuzzShellLineReader; do
+            go test ./internal/sensors -run '^$' -fuzz "^${target}\$" -fuzztime 10s
+          done
+
+      - name: Fuzz the other agent parsers (10 s per target)
+        working-directory: agent
+        run: |
+          # One "package target" pair per line, the package under internal/.
+          # Each package's TestEveryFuzzTargetRunsInCI checks its lines.
           while read -r pkg target; do
             go test "./internal/${pkg}" -run '^$' -fuzz "^${target}\$" -fuzztime 10s </dev/null
           done <<'TARGETS'
-          sensors FuzzNTLMParse
-          sensors FuzzDER
-          sensors FuzzSMBFraming
-          sensors FuzzSMB1Conn
-          sensors FuzzSMB2Conn
-          sensors FuzzSMB2Session
-          sensors FuzzRDPConn
-          sensors FuzzRDPConnectionRequest
-          sensors FuzzTSRequest
-          sensors FuzzRDPCredSSP
-          sensors FuzzDecoyFiles
-          sensors FuzzSSHForwardTarget
-          sensors FuzzShellLine
-          sensors FuzzShellLineReader
           hostwrite FuzzParseManifest
           TARGETS
 
