@@ -48,8 +48,9 @@ now a real key that may do nothing, made in the operator's own AWS account
 or Entra ID tenant by a Terraform module the console writes and the
 operator applies, then armed with the key it made. A use of the key,
 reported by the cloud with the token's own secret, is a `critical`
-`key_used` incident, linked to the `aws_profile` or `azure_profile`
-breadcrumb that planted it; any other request to the token's address is a
+`key_used` incident (so is a forgery by whoever holds that secret),
+linked to the `aws_profile` or `azure_profile` breadcrumb that planted
+it; any other request to the token's address is a
 `low` probe. The product creates nothing in a cloud, holds no credential
 of it and makes no request to a provider. Nothing was applied to a live
 account: see `docs/TOKEN-TYPES.md`, "Cloud decoys", and
@@ -469,7 +470,9 @@ back.
     any depth on Windows too, and a file named `config` directly in a
     `.aws` directory on every platform (a `credential_process` line there
     names a command the AWS tools run; `.aws/credentials` stays allowed),
-    and the agent refuses, at run time only, a
+    anything in `.aws/cli` (a `!` alias runs a shell command; plugins load
+    code) and in `.azure/cliextensions` (Python the Azure CLI loads), and
+    the agent refuses, at run time only, a
     file directly in an absolute directory on its own `PATH` (not deeper:
     the fixed lists refuse subtrees, a `PATH` directory only what is
     directly in it). A deployment, a
@@ -484,16 +487,23 @@ back.
     before this release keeps its old files, a readme and made-up
     credentials that never detected anything, and is `not_armed`: fetch its
     module, apply it and paste the key back as for a new token
-    (`docs/TOKEN-TYPES.md`, "Cloud decoys"). The module needs
+    (`docs/TOKEN-TYPES.md`, "Cloud decoys"). The module, and arming, need
     `F0_GATEWAY_ORIGIN` to be the gateway's public `https` origin, with no
-    path (`409 gateway_origin_not_https` otherwise). Until a cloud token is
-    armed, a sensor that names it as a decoy file is saved, and the file is
-    left out (`not_armed`, shown on the Agents page). A cloud token's key
-    is planted on a host as an `aws_profile` or `azure_profile` breadcrumb
-    (never under the profile `default`); a hard delete of a cloud token is
-    refused (`409 cloud_token_planted`) while a breadcrumb that is not
-    retired, orphaned or abandoned carries its key. Deleting a cloud token
-    removes nothing in the cloud: run `terraform destroy` with its module.
+    path (`409 gateway_origin_not_https` otherwise), whose host is one of
+    `F0_TOKEN_DOMAINS` (`409 gateway_origin_not_token_domain` otherwise).
+    A request to an old token's address, from anything wired up as its old
+    readme said, is now a `low` `probe`, no longer `high`. Until a cloud
+    token is armed, a sensor that names it as a decoy file is saved, and
+    the file is left out (`not_armed`, shown on the Agents page): shares
+    and shells stop serving an old token's made-up credentials. Files that
+    earlier cloud token deployments wrote stay on their hosts, holding
+    made-up keys: remove those deployments. A cloud token's key is planted
+    on a host as an `aws_profile` or `azure_profile` breadcrumb (never
+    under the profile `default`) or served as a decoy file, never both
+    (`409 cloud_token_in_use`); a hard delete of a cloud token is refused
+    (`409 cloud_token_planted`) while a breadcrumb that is not retired,
+    orphaned or abandoned carries its key. Deleting a cloud token removes
+    nothing in the cloud: run `terraform destroy` with its module.
     The upgrade order is unchanged: the console first, then the agents
     (note 40).
 
@@ -760,16 +770,26 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   (`tokens:write`, `token.cloud_arm`) takes the key the module made,
   checked by its shape; `GET /api/v1/tokens/:id/cloud/credentials`
   (`credentials:reveal` and `tokens:write`, `token.cloud_credentials`)
-  answers its credentials file. A token's answers carry `cloud` (state,
+  answers its credentials file. The module and arming are refused unless
+  `F0_GATEWAY_ORIGIN` is a bare `https` origin whose host is a token domain
+  (`gateway_origin_not_https`, `gateway_origin_not_token_domain`). A
+  token's answers carry `cloud` (state,
   key id, when armed, the breadcrumb that holds it). An event the gateway
   forwards with the token's ingest secret is a `critical` `key_used`, with
   the caller's address and time the cloud states; any other request to
   the token's address is a `low` `probe`; a verified event delivered twice
   is recorded once. A `key_used` alerts once per source an hour whatever
   the throttle holds, at most 10 a token an hour, and a digest ranks its
-  top sources by severity first. Breadcrumb kinds `aws_profile` and
-  `azure_profile` plant an armed token's credentials file, one breadcrumb
-  per token, and a `key_used` names the breadcrumb and its host. The
+  top sources by severity first. A cloud incident's email, syslog and
+  Loki alert carries a `Cloud event: …` line, and its Elasticsearch
+  document a `cloud_summary` field; a missing source address reads "not
+  stated". Breadcrumb kinds `aws_profile` and `azure_profile` plant an
+  armed token's credentials file (an AWS one always with its `region`
+  line), one breadcrumb per token, and a `key_used` names the breadcrumb
+  and its host. A key is carried by a breadcrumb or served as a decoy
+  file, never both (`409 cloud_token_in_use`). A cloud breadcrumb not yet
+  planted is not delivered while its token is paused or revoked, and a
+  hard delete clears the key from its ended breadcrumbs' stored files. The
   console's token page fetches the module, arms the decoy and downloads
   its file; the agent drawer plants the two kinds; an incident says
   whether a key was used or the address was probed. `list_tokens` in the
@@ -1210,16 +1230,18 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   a function value; kernel32's `ReOpenFile` alone allowed) and a raw
   system call; the
   deny floor refuses a file directly in a directory on the agent's own
-  `PATH` at run time, and `bin` on Windows, `/var/lib/polkit-1` and
-  `.aws/config` everywhere.
+  `PATH` at run time, and `bin` on Windows, `/var/lib/polkit-1`,
+  `.aws/config`, `.aws/cli` and `.azure/cliextensions` everywhere.
 - **Cloud decoys:** the product creates nothing in a cloud, holds no
   credential of it and calls no provider. A cloud token's ingest secret is
   drawn by the API and its key's secret is pasted back, both sealed when a
   master key is set, in a table reachable only through its store; the
   presented secret is compared there in constant time, for the gateway's
   events only, and dropped from every event before it is stored. The
-  gateway reads a request body on the two cloud paths alone: 64 KiB, 10
-  seconds, 64 at once and 4 per source, a fixed list of fields. A cloud
+  gateway reads a request body on the two cloud paths alone: 256 KiB
+  (EventBridge's largest event, so a padded event keeps its facts), 10
+  seconds, 64 at once (16 MiB at most) and 4 per source (an IPv6 sender
+  by its /48), a fixed list of fields. A cloud
   token is never deployed (its key would be stored in clear), a decoy
   profile is never `default`, and a token is not hard-deleted while a live
   breadcrumb carries its key. What was not exercised against a live
