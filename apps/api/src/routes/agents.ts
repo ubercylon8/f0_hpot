@@ -4,6 +4,7 @@ import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import {
   checkHostPath,
+  cloudRefusalSchema,
   FILE_SERVING_SENSOR_KINDS,
   decoyHaveSchema,
   heartbeatSensorsSchema,
@@ -22,7 +23,7 @@ import {
   type HostWriteStatus,
   type SensorRunState,
 } from "@f0/deception-shared";
-import { getTokenType } from "@f0/deception-tokens-core";
+import { getTokenType, isCloudTokenType } from "@f0/deception-tokens-core";
 import type { Db } from "../db/index.js";
 import { agentDeployments, agents, agentSensors, agentTokens, tokens } from "../db/schema.js";
 import { newId, newTokenId } from "../ids.js";
@@ -719,7 +720,7 @@ export function registerAgentRoutes(
       .all()
       .map((s) => {
         if (!isConfigObject(s.config)) return s;
-        const delivered = deliverSensorConfig(db, s.config, budget, have);
+        const delivered = deliverSensorConfig(db, sealer, s.config, budget, have);
         owed.push(...delivered.owed);
         for (const u of delivered.undelivered) left.push(`sensor ${s.id} (${s.kind}) file "${u.name}": ${u.reason}`);
         return { ...s, config: delivered.config };
@@ -935,7 +936,7 @@ export function registerAgentRoutes(
           .map((s) => ({
             ...s,
             state: runState(s.state),
-            undelivered: isConfigObject(s.config) ? undeliveredFiles(db, s.config, budget, tooOld) : [],
+            undelivered: isConfigObject(s.config) ? undeliveredFiles(db, sealer, s.config, budget, tooOld) : [],
           }));
       })(),
     }));
@@ -1150,7 +1151,7 @@ export function registerAgentRoutes(
             // agent: a binding would let the agent raise incidents on it,
             // and the agent reports a read on the sensor's own token, with
             // artifact_of in the detail.
-            const problem = decoyFilesError(tx, s.kind, decoys, budget);
+            const problem = decoyFilesError(tx, sealer, s.kind, decoys, budget);
             if (problem !== null) throw new SensorTokenError(problem);
             config["files"] = stampModified(decoys, tokenId, stampAt);
           }
@@ -1197,6 +1198,13 @@ export function registerAgentRoutes(
     }
     const token = db.select().from(tokens).where(eq(tokens.id, parsed.data.token_id)).get();
     if (!token) return reply.notFound("token not found");
+    // A cloud token's file carries its key's secret, which the cloud store
+    // keeps sealed; a deployment's payload is stored in clear (in whatever
+    // state the token is, armed or not).
+    if (isCloudTokenType(token.type)) {
+      request.audit.detail = { error: CLOUD_NOT_DEPLOYABLE.error };
+      return reply.code(409).send(CLOUD_NOT_DEPLOYABLE);
+    }
     if (token.status !== "active") return reply.badRequest("token is not active");
     // A honeypot token's artifact is the reference string "token_id=<id>",
     // meaningful only to a sensor config. Deploying it planted a nonsense
@@ -1308,6 +1316,14 @@ export function bindToken(tx: DbOrTx, agentId: string, tokenId: string, assigned
   tx.insert(agentTokens).values({ agentId, tokenId, assignedAt }).onConflictDoNothing().run();
 }
 
+/** The 409 of a deployment asked for a cloud token (aws_keys, azure_config). */
+const CLOUD_NOT_DEPLOYABLE = {
+  error: cloudRefusalSchema.enum.cloud_token_not_deployable,
+  message:
+    "a cloud token's key is planted by an aws_profile or azure_profile breadcrumb, which keeps it sealed; " +
+    "a deployment would store it in clear",
+} as const;
+
 interface DeploymentSpec {
   kind: "file" | "shortcut";
   filename: string;
@@ -1317,12 +1333,14 @@ interface DeploymentSpec {
 
 /**
  * Build the deployment payload for a token:
+ * - a cloud token (aws_keys, azure_config) has none: its key is planted by
+ *   a breadcrumb, which keeps it sealed (null, never a shortcut instead);
  * - file-bearing tokens (word/excel/pdf/qr/custom_image/sql_injection/
- *   cloned page, aws_keys, azure_config) deploy the file they plant
- *   (plantableFile: the credentials of a cloud token, not its readme);
+ *   cloned page) deploy the file they plant (plantableFile);
  * - everything else deploys a .url shortcut pointing at its trigger URL.
  */
-function buildDeployment(db: Db, tokenId: string, tokenType: string): DeploymentSpec | null {
+export function buildDeployment(db: Db, tokenId: string, tokenType: string): DeploymentSpec | null {
+  if (isCloudTokenType(tokenType)) return null;
   const sanitize = (f: string) =>
     f.replaceAll("\\", "_").replaceAll("/", "_").replaceAll('"', "_").replaceAll("..", "_");
 

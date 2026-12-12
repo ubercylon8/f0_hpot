@@ -3,6 +3,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { and, desc, eq } from "drizzle-orm";
+import type Database from "better-sqlite3";
 import type { FastifyInstance, LightMyRequestResponse } from "fastify";
 import { AUDIT_DETAIL_MAX_BYTES } from "./audit.js";
 import {
@@ -14,11 +15,13 @@ import {
 } from "@f0/deception-shared";
 import { agentDeployments, agentTokens, auditLog, tokenFiles, tokens } from "./db/schema.js";
 import { newId, newTokenId } from "./ids.js";
-import { hasCachedDecoyHash, stampModified, sweepDecoyHashes } from "./decoy-files.js";
+import { cachedDecoyVersion, forgetDecoyHash, hasCachedDecoyHash, stampModified, sweepDecoyHashes } from "./decoy-files.js";
+import { SEALED_PREFIX } from "./sealing.js";
+import { buildDeployment } from "./routes/agents.js";
 import { buildServer } from "./server.js";
 import { agentEvent, agentFixture, bearer } from "./test-helpers.js";
 
-const ENV = ["F0_ADMIN_TOKEN", "F0_INTERNAL_SECRET", "F0_ENROLLMENT_TOKEN", "F0_OPEN_MODE"] as const;
+const ENV = ["F0_ADMIN_TOKEN", "F0_INTERNAL_SECRET", "F0_ENROLLMENT_TOKEN", "F0_OPEN_MODE", "F0_MASTER_KEY"] as const;
 const saved: Record<string, string | undefined> = {};
 for (const v of ENV) saved[v] = process.env[v];
 
@@ -446,13 +449,6 @@ describe("delivery to the agent", () => {
     for (const f of files as unknown[]) expect(typeof f === "object" && f !== null && !Array.isArray(f)).toBe(true);
   });
 
-  it("delivers the credentials file of an aws_keys token, not the readme", async () => {
-    const { save, beatWith, mkToken } = await setup();
-    const aws = await mkToken("aws_keys");
-    expect((await save([{ kind: "ssh", config: { files: [{ name: "credentials", token_id: aws }] } }])).statusCode).toBe(200);
-    const [file] = (await beatWith({ decoy_have: [] })).json<{ sensors: StoredSensor[] }>().sensors[0]?.config.files ?? [];
-    expect(Buffer.from(String(file?.["data"]), "base64").toString()).toMatch(/^\[default\]\naws_access_key_id = /);
-  });
 
   it("leaves out a file whose token was revoked after the save", async () => {
     const { save, beat, mkToken, revoke } = await setup();
@@ -906,24 +902,244 @@ describe("the heartbeat answer's bound", () => {
   });
 });
 
+// Keys are built at run time: the repository is scanned for secret-looking literals.
+const B32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const draw = (alphabet: string, n: number) => [...randomBytes(n)].map((b) => alphabet[b % alphabet.length]).join("");
+const awsArm = () => ({ accessKeyId: "AK" + "IA" + draw(B32, 16), secretAccessKey: draw(B64, 40) });
+const guid = () => {
+  const h = randomBytes(16).toString("hex");
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-8${h.slice(17, 20)}-${h.slice(20, 32)}`;
+};
+const azureArm = () => ({ tenantId: guid(), clientId: guid(), clientSecret: draw(B64, 40) });
+
+/** setup() with a master key (the cloud secrets sealed at rest) and the cloud routes' helpers. */
+async function cloudSetup() {
+  process.env.F0_MASTER_KEY = randomBytes(32).toString("base64");
+  const s = await setup();
+  const arm = async (id: string, key: Record<string, string>) => {
+    const res = await s.app.inject({ method: "POST", url: `/api/v1/tokens/${id}/cloud/arm`, headers: s.admin, payload: key });
+    expect(res.statusCode, res.body).toBe(200);
+  };
+  /** The credentials file the console's download gives for the token. */
+  const credentials = async (id: string) => {
+    const res = await s.app.inject({ method: "GET", url: `/api/v1/tokens/${id}/cloud/credentials`, headers: s.admin });
+    expect(res.statusCode, res.body).toBe(200);
+    return res.body;
+  };
+  const filesOf = (res: LightMyRequestResponse, i = 0) => res.json<{ sensors: StoredSensor[] }>().sensors[i]?.config.files ?? [];
+  return { ...s, arm, credentials, filesOf };
+}
+
+describe("cloud tokens as decoy files", () => {
+  it("an armed aws_keys token is served on a share as its credentials file", async () => {
+    const { save, beatWith, mkToken, arm, credentials, filesOf, stored } = await cloudSetup();
+    const aws = await mkToken("aws_keys");
+    const azure = await mkToken("azure_config");
+    const key = awsArm();
+    const az = azureArm();
+    await arm(aws, key);
+    await arm(azure, az);
+    const files = [
+      { name: "credentials", token_id: aws },
+      { name: ".env", token_id: azure },
+    ];
+    expect((await save([{ kind: "smb", config: { share: "Finance", files } }, { kind: "ssh", config: { files } }])).statusCode).toBe(200);
+    const answer = await beatWith({ decoy_have: [] });
+    for (const i of [0, 1]) {
+      const [awsFile, azureFile] = filesOf(answer, i);
+      // The file the credentials download gives: its default profile, the
+      // region line the module watches, never the readme.
+      const body = Buffer.from(String(awsFile?.["data"]), "base64").toString();
+      expect(body).toBe(await credentials(aws));
+      expect(body).toMatch(new RegExp(`^\\[[a-z0-9-]+\\]\\naws_access_key_id = ${key.accessKeyId}\\naws_secret_access_key = `));
+      expect(body).toContain(key.secretAccessKey);
+      expect(body).toMatch(/\nregion = [a-z0-9-]+\n$/);
+      expect(awsFile).toMatchObject({ name: "credentials", artifact_of: aws, sha256: sha256Of(String(awsFile?.["data"])) });
+      const env = Buffer.from(String(azureFile?.["data"]), "base64").toString();
+      expect(env).toBe(await credentials(azure));
+      expect(env).toContain(`AZURE_CLIENT_SECRET=${az.clientSecret}`);
+      for (const f of [awsFile, azureFile]) expect(deliveredDecoyFileSchema.safeParse(f).success).toBe(true);
+    }
+    expect((await stored()).map((s) => s.undelivered)).toEqual([[], []]);
+  });
+
+  it("an unarmed one is left out as not_armed", async () => {
+    const { save, beatWith, mkToken, stored, filesOf, warnings, fixture } = await cloudSetup();
+    const aws = await mkToken("aws_keys");
+    const azure = await mkToken("azure_config");
+    // Saved before it is armed: it is served once it is.
+    const res = await save([
+      {
+        kind: "smb",
+        config: {
+          files: [
+            { name: "credentials", token_id: aws },
+            { name: ".env", token_id: azure },
+            { name: "notes.txt", text: "hi" },
+          ],
+        },
+      },
+    ]);
+    expect(res.statusCode, res.body).toBe(200);
+    const answer = await beatWith({ decoy_have: [] });
+    expect(filesOf(answer)).toEqual([{ name: "notes.txt", modified: expect.any(String), text: "hi" }]);
+    // Not the readme, not a shortcut: nothing of the token's.
+    expect(answer.body).not.toContain("readme");
+    expect((await stored())[0]?.undelivered).toEqual([
+      { name: "credentials", reason: "not_armed" },
+      { name: ".env", reason: "not_armed" },
+    ]);
+    expect(warnings.join("\n")).toContain(`agent ${fixture.agentId}: decoy files not delivered:`);
+    expect(warnings.join("\n")).toContain(`file "credentials": not_armed`);
+  });
+
+  it("re-arming changes the served bytes and the hash", async () => {
+    const { db, save, beatWith, mkToken, arm, filesOf, warnings, stored } = await cloudSetup();
+    const aws = await mkToken("aws_keys");
+    const first = awsArm();
+    await arm(aws, first);
+    expect((await save([{ kind: "ssh", config: { files: [{ name: "credentials", token_id: aws }] } }])).statusCode).toBe(200);
+    const [one] = filesOf(await beatWith({ decoy_have: [] }));
+    const firstVersion = cachedDecoyVersion(aws);
+    expect(firstVersion).toBeDefined();
+    // Held by the agent: its hash goes without the bytes.
+    const [held] = filesOf(await beatWith({ decoy_have: [one?.["sha256"]] }));
+    expect(held).not.toHaveProperty("data");
+    expect(held?.["sha256"]).toBe(one?.["sha256"]);
+
+    const second = awsArm();
+    await arm(aws, second);
+    // The agent still holds the first file: the second is sent, by its own hash.
+    const [two] = filesOf(await beatWith({ decoy_have: [one?.["sha256"]] }));
+    expect(two?.["sha256"]).not.toBe(one?.["sha256"]);
+    expect(two?.["sha256"]).toBe(sha256Of(String(two?.["data"])));
+    const body = Buffer.from(String(two?.["data"]), "base64").toString();
+    expect(body).toContain(second.secretAccessKey);
+    expect(body).not.toContain(first.secretAccessKey);
+    const secondVersion = cachedDecoyVersion(aws);
+    expect(secondVersion).toBeDefined();
+    expect(secondVersion).not.toBe(firstVersion);
+    // The sweep keeps the entry of a token that stands (it has no token_files row).
+    sweepDecoyHashes(db, Date.now(), true);
+    expect(hasCachedDecoyHash(aws)).toBe(true);
+
+    // No secret in the cache's key or version, in what the agent is sent
+    // beside the bytes, in a log line, an audit row or the listing.
+    const { data: _one, ...oneMeta } = one ?? {};
+    const { data: _two, ...twoMeta } = two ?? {};
+    const audits = JSON.stringify(db.select().from(auditLog).all());
+    const listing = JSON.stringify(await stored());
+    for (const { secretAccessKey } of [first, second]) {
+      for (const text of [aws, firstVersion, secondVersion, JSON.stringify(oneMeta), JSON.stringify(twoMeta), warnings.join("\n"), audits, listing]) {
+        expect(text).not.toContain(secretAccessKey);
+      }
+    }
+  });
+
+  it("a key that does not open is left out as no_file, and the heartbeat still answers", async () => {
+    const { db, save, beatWith, mkToken, arm, filesOf, stored, warnings } = await cloudSetup();
+    const aws = await mkToken("aws_keys");
+    const key = awsArm();
+    await arm(aws, key);
+    expect((await save([{ kind: "smb", config: { files: [{ name: "credentials", token_id: aws }, { name: "a.txt", text: "hi" }] } }])).statusCode).toBe(200);
+    // The stored key, sealed under a data key this database does not hold
+    // (tests only reach the table through SQL), as after a restart.
+    const client = (db as unknown as { $client: Database.Database }).$client;
+    client.prepare("UPDATE cloud_decoys SET key_secret = ? WHERE token_id = ?").run(`${SEALED_PREFIX}nokey:AAAA:AAAA`, aws);
+    forgetDecoyHash(aws);
+    const answer = await beatWith({ decoy_have: [] });
+    expect(answer.statusCode).toBe(200);
+    expect(filesOf(answer)).toEqual([{ name: "a.txt", modified: expect.any(String), text: "hi" }]);
+    expect((await stored())[0]?.undelivered).toEqual([{ name: "credentials", reason: "no_file" }]);
+    expect(warnings.join("\n")).not.toContain(key.secretAccessKey);
+  });
+
+  it("a revoked or paused armed token is left out as token_inactive", async () => {
+    const { db, save, beatWith, mkToken, arm, filesOf, stored, revoke } = await cloudSetup();
+    const revoked = await mkToken("aws_keys");
+    const paused = await mkToken("azure_config");
+    await arm(revoked, awsArm());
+    await arm(paused, azureArm());
+    const files = [
+      { name: "credentials", token_id: revoked },
+      { name: ".env", token_id: paused },
+    ];
+    expect((await save([{ kind: "smb", config: { files } }])).statusCode).toBe(200);
+    expect(filesOf(await beatWith({ decoy_have: [] }))).toHaveLength(2);
+    await revoke(revoked);
+    db.update(tokens).set({ status: "paused" }).where(eq(tokens.id, paused)).run();
+    expect(filesOf(await beatWith({ decoy_have: [] }))).toEqual([]);
+    expect((await stored())[0]?.undelivered).toEqual([
+      { name: "credentials", reason: "token_inactive" },
+      { name: ".env", reason: "token_inactive" },
+    ]);
+  });
+});
+
 describe("deployment", () => {
-  it("deploys the credentials file of a cloud token", async () => {
-    const { mkToken, deploy } = await setup();
-    const decoded = (res: LightMyRequestResponse) =>
-      Buffer.from(res.json<{ payload: string }>().payload, "base64").toString();
+  const NOT_DEPLOYABLE = {
+    error: "cloud_token_not_deployable",
+    message:
+      "a cloud token's key is planted by an aws_profile or azure_profile breadcrumb, which keeps it sealed; " +
+      "a deployment would store it in clear",
+  };
 
-    let res = await deploy(await mkToken("aws_keys"));
-    expect(res.statusCode).toBe(201);
-    expect(res.json<{ filename: string }>().filename).toBe("credentials");
-    expect(decoded(res)).toMatch(/^\[default\]/);
+  it("a cloud token is never deployed", async () => {
+    const { db, mkToken, deploy, arm, fixture } = await cloudSetup();
+    const aws = await mkToken("aws_keys");
+    const azure = await mkToken("azure_config");
+    const armedAws = await mkToken("aws_keys");
+    const armedAzure = await mkToken("azure_config");
+    await arm(armedAws, awsArm());
+    await arm(armedAzure, azureArm());
+    for (const id of [aws, azure, armedAws, armedAzure]) {
+      const res = await deploy(id);
+      expect(res.statusCode, id).toBe(409);
+      expect(res.json()).toEqual(NOT_DEPLOYABLE);
+    }
+    expect(db.select().from(agentDeployments).all()).toEqual([]);
+    expect(db.select().from(agentTokens).where(eq(agentTokens.agentId, fixture.agentId)).all()).toEqual([]);
+    const refusals = db.select().from(auditLog).where(eq(auditLog.action, "agent.deploy")).all();
+    expect(refusals.map((r) => r.detail)).toEqual(
+      Array.from({ length: 4 }, () => ({ error: "cloud_token_not_deployable", status: 409 })),
+    );
+    for (const r of refusals) expect(r.outcome).not.toBe("ok");
+    // Nor a shortcut instead, armed or not: buildDeployment has nothing for a cloud token.
+    for (const [id, type] of [
+      [aws, "aws_keys"],
+      [azure, "azure_config"],
+      [armedAws, "aws_keys"],
+      [armedAzure, "azure_config"],
+    ] as const) {
+      expect(buildDeployment(db, id, type)).toBeNull();
+    }
 
-    res = await deploy(await mkToken("azure_config"));
-    expect(res.statusCode).toBe(201);
-    expect(res.json<{ filename: string }>().filename).toBe(".env.azure");
-    expect(decoded(res)).toMatch(/^AZURE_TENANT_ID=/);
-
-    res = await deploy(await mkToken("word_doc"));
+    // Every other type still deploys.
+    const res = await deploy(await mkToken("word_doc"));
     expect(res.statusCode).toBe(201);
     expect(res.json<{ filename: string }>().filename).toBe("quarterly_report.docx");
+  });
+
+  it("a cloud token's deployment queued before the upgrade is delivered as stored", async () => {
+    const { db, mkToken, beatWith, fixture } = await cloudSetup();
+    const aws = await mkToken("aws_keys");
+    const id = newId("dep");
+    const payload = Buffer.from("stored before the upgrade\n").toString("base64");
+    db.insert(agentDeployments)
+      .values({
+        id,
+        agentId: fixture.agentId,
+        tokenId: aws,
+        kind: "file",
+        targetDir: "/srv/share",
+        filename: "credentials",
+        payload,
+        createdAt: new Date(0).toISOString(),
+      })
+      .run();
+    const answer = (await beatWith({ decoy_have: [] })).json<{ deployments: { id: string; payload: string | null; filename: string }[] }>();
+    expect(answer.deployments).toEqual([expect.objectContaining({ id, filename: "credentials", payload })]);
+    expect(db.select().from(agentDeployments).where(eq(agentDeployments.id, id)).get()?.status).toBe("pending");
   });
 });

@@ -378,3 +378,23 @@ export function cloudEventRecorded(tx: DbOrTx, tokenId: string, eventKey: string
 export function recordCloudEvent(tx: DbOrTx, tokenId: string, eventKey: string, incidentId: string): void {
   tx.insert(cloudEventKeys).values({ incidentId, tokenId, eventKey }).run();
 }
+
+// ---------------------------------------------------------------------------
+// Decoy files (Task 6)
+
+/**
+ * The version of the token's credentials file: the time it was armed and
+ * the armed key's id (`<armed_at> <key id>`), or null when the token has
+ * no row or is not armed. It names no secret; each arming gives a new one.
+ * The decoy files key the hash they keep for the file by it (decoy-files.ts),
+ * so a re-armed key is measured and served again.
+ */
+export function cloudFileVersion(db: DbOrTx, tokenId: string): string | null {
+  const row = db
+    .select({ keyId: cloudDecoys.keyId, armedAt: cloudDecoys.armedAt })
+    .from(cloudDecoys)
+    .where(eq(cloudDecoys.tokenId, tokenId))
+    .get();
+  if (row === undefined || row.keyId === null || row.armedAt === null) return null;
+  return `${row.armedAt} ${row.keyId}`;
+}

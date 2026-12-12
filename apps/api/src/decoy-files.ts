@@ -11,22 +11,31 @@ import {
   type UndeliveredFile,
   type UndeliveredReason,
 } from "@f0/deception-shared";
-import { getTokenType } from "@f0/deception-tokens-core";
+import { getTokenType, isCloudTokenType } from "@f0/deception-tokens-core";
 import type { DbOrTx } from "./alerts/outbox.js";
+import { cloudCredentialsFile, cloudFileVersion } from "./cloud/store.js";
 import type { Db } from "./db/index.js";
 import { tokenFiles, tokens } from "./db/schema.js";
+import { SealError, type Sealer } from "./sealing.js";
 
 /**
  * The decoy files a sensor serves (an SMB share, the SSH shell): stored as
  * configured, a token's file by reference (`token_id`), and rendered to
  * its bytes only in the heartbeat that delivers it to the agent.
+ *
+ * A cloud token's file (aws_keys, azure_config) is its armed key's
+ * credentials file, rendered from the sealed cloud store at each delivery
+ * (cloudCredentialsFile, with the decoy's default profile), never a
+ * token_files row; one that is not armed is left out as `not_armed`.
  */
 
 /**
  * What a token gives a decoy file, looked up once: why it cannot, or its
- * type and the id and size of its file to plant.
+ * type, the version and size of its file to plant. The version is the
+ * token_files row id, or for a cloud token its cloudFileVersion (the
+ * arming's time and key id: no secret).
  */
-type TokenFacts = { reason: UndeliveredReason; status?: string } | { size: number; tokenType: string; rowId: string };
+type TokenFacts = { reason: UndeliveredReason; status?: string } | { size: number; tokenType: string; version: string };
 
 /**
  * Each token's facts, by token id, looked up once per sensor save,
@@ -60,15 +69,18 @@ function plantIndex(tokenType: string): number {
 
 /**
  * The SHA-256 (hex) and size in bytes of each token's file to plant, by
- * token id, with the token_files row they were computed from. A token file
- * is replaced (deleted and inserted under a new id), never updated in
+ * token id, with the version of the file they were computed from. A token
+ * file is replaced (deleted and inserted under a new id), never updated in
  * place, so the row id marks the version: a token has one file to plant,
- * so the map holds at most one entry per token file. forgetDecoyHash drops
- * a token's entry where its files are deleted or replaced
- * (routes/tokens.ts), and sweepDecoyHashes, at most once a minute, any
- * entry whose row is gone by another path (a cascade, a future writer).
+ * so the map holds at most one entry per token file. A cloud token's file
+ * has no row: its version is cloudFileVersion, which each arming changes,
+ * and `cloud` marks the entry. Neither the key nor the version holds a
+ * secret. forgetDecoyHash drops a token's entry where its files are
+ * deleted or replaced (routes/tokens.ts), and sweepDecoyHashes, at most
+ * once a minute, any entry whose row (for a cloud token, whose token) is
+ * gone by another path (a cascade, a future writer).
  */
-const decoyHashes = new Map<string, { rowId: string; sha256: string; size: number }>();
+const decoyHashes = new Map<string, { version: string; cloud: boolean; sha256: string; size: number }>();
 
 /** Drops the hash kept for a token's file; called when the token's files are deleted or replaced. */
 export function forgetDecoyHash(tokenId: string): void {
@@ -80,9 +92,9 @@ const SWEEP_CHUNK = 500;
 let lastSweep = Number.NEGATIVE_INFINITY;
 
 /**
- * Drops every kept hash whose token_files row no longer exists, if the last
- * sweep was a minute or more before `nowMs` (or `force`). Reads row ids
- * only.
+ * Drops every kept hash whose token_files row no longer exists (for a cloud
+ * token's file, whose token no longer exists), if the last sweep was a
+ * minute or more before `nowMs` (or `force`). Reads ids only.
  */
 export function sweepDecoyHashes(db: DbOrTx, nowMs: number, force = false): void {
   if ((!force && nowMs - lastSweep < SWEEP_EVERY_MS) || decoyHashes.size === 0) return;
@@ -90,15 +102,31 @@ export function sweepDecoyHashes(db: DbOrTx, nowMs: number, force = false): void
   const entries = [...decoyHashes.entries()];
   for (let i = 0; i < entries.length; i += SWEEP_CHUNK) {
     const chunk = entries.slice(i, i + SWEEP_CHUNK);
-    const live = new Set(
-      db
-        .select({ id: tokenFiles.id })
-        .from(tokenFiles)
-        .where(inArray(tokenFiles.id, chunk.map(([, e]) => e.rowId)))
-        .all()
-        .map((r) => r.id),
+    const rowIds = chunk.flatMap(([, e]) => (e.cloud ? [] : [e.version]));
+    const cloudIds = chunk.flatMap(([tokenId, e]) => (e.cloud ? [tokenId] : []));
+    const liveRows = new Set(
+      rowIds.length === 0
+        ? []
+        : db
+            .select({ id: tokenFiles.id })
+            .from(tokenFiles)
+            .where(inArray(tokenFiles.id, rowIds))
+            .all()
+            .map((r) => r.id),
     );
-    for (const [tokenId, e] of chunk) if (!live.has(e.rowId)) decoyHashes.delete(tokenId);
+    const liveTokens = new Set(
+      cloudIds.length === 0
+        ? []
+        : db
+            .select({ id: tokens.id })
+            .from(tokens)
+            .where(inArray(tokens.id, cloudIds))
+            .all()
+            .map((r) => r.id),
+    );
+    for (const [tokenId, e] of chunk) {
+      if (!(e.cloud ? liveTokens.has(tokenId) : liveRows.has(e.version))) decoyHashes.delete(tokenId);
+    }
   }
 }
 
@@ -107,10 +135,16 @@ export function hasCachedDecoyHash(tokenId: string): boolean {
   return decoyHashes.has(tokenId);
 }
 
+/** The version a token's kept hash was computed from, if one is kept (for tests). */
+export function cachedDecoyVersion(tokenId: string): string | undefined {
+  return decoyHashes.get(tokenId)?.version;
+}
+
 /**
- * The file a token plants on a host or a share: its token_files row at the
- * type's plantFileIndex (for aws_keys and azure_config the credentials, not
- * the readme), its data in standard padded base64; null when it has none.
+ * The file a token of a type other than the two cloud types plants on a
+ * host or a share: its token_files row at the type's plantFileIndex, its
+ * data in standard padded base64; null when it has none. A cloud token's
+ * rows hold its readme, never a key: its file is fileToPlant's.
  */
 export function plantableFile(
   db: DbOrTx,
@@ -129,17 +163,47 @@ export function plantableFile(
 }
 
 /**
- * Measures a token's file to plant (row `rowId`): its SHA-256 and size,
- * kept in decoyHashes, so its content is read once for as long as the row
- * stands. null when the row is gone.
+ * The bytes (standard padded base64) of the file a token plants as a decoy
+ * file: a cloud token's armed credentials file, rendered from the sealed
+ * store with its default profile (and, for AWS, the region line its module
+ * watches); any other token's plantableFile. null when there is none, or
+ * when a cloud token's key does not open (SealError): the file is left out,
+ * and no secret is named anywhere.
  */
-function measureFile(db: DbOrTx, tokenId: string, tokenType: string, rowId: string): { sha256: string; size: number } | null {
+function fileToPlant(db: DbOrTx, sealer: Sealer, tokenId: string, tokenType: string): string | null {
+  if (!isCloudTokenType(tokenType)) return plantableFile(db, tokenId, tokenType)?.data ?? null;
+  try {
+    const file = cloudCredentialsFile(db, sealer, tokenId, {});
+    return file === null ? null : Buffer.from(file.body, "utf8").toString("base64");
+  } catch (err) {
+    if (err instanceof SealError) return null;
+    throw err;
+  }
+}
+
+/**
+ * Measures a token's file to plant (of version `version`, see TokenFacts):
+ * its SHA-256 and size, kept in decoyHashes, so its content is read once
+ * for as long as the version stands. null when it is gone.
+ */
+function measureFile(
+  db: DbOrTx,
+  sealer: Sealer,
+  tokenId: string,
+  tokenType: string,
+  version: string,
+): { sha256: string; size: number } | null {
   const known = decoyHashes.get(tokenId);
-  if (known?.rowId === rowId) return known;
-  const file = plantableFile(db, tokenId, tokenType);
-  if (file === null) return null;
-  const bytes = Buffer.from(file.data, "base64");
-  const measured = { rowId, sha256: createHash("sha256").update(bytes).digest("hex"), size: bytes.length };
+  if (known?.version === version) return known;
+  const data = fileToPlant(db, sealer, tokenId, tokenType);
+  if (data === null) return null;
+  const bytes = Buffer.from(data, "base64");
+  const measured = {
+    version,
+    cloud: isCloudTokenType(tokenType),
+    sha256: createHash("sha256").update(bytes).digest("hex"),
+    size: bytes.length,
+  };
   decoyHashes.set(tokenId, measured);
   return measured;
 }
@@ -147,9 +211,11 @@ function measureFile(db: DbOrTx, tokenId: string, tokenType: string, rowId: stri
 /**
  * What token `tokenId` gives a decoy file (TokenFacts), in one query that
  * reads the length of its files, not their content; the size of the file
- * to plant is the one kept beside its hash, measured once (measureFile).
+ * to plant is the one kept beside its hash, measured once (measureFile). A
+ * cloud token takes one more query, for its version (no secret), and is
+ * `not_armed` while it has none.
  */
-function tokenFacts(db: DbOrTx, tokenId: string): TokenFacts {
+function tokenFacts(db: DbOrTx, sealer: Sealer, tokenId: string): TokenFacts {
   const rows = db
     .select({
       status: tokens.status,
@@ -165,16 +231,24 @@ function tokenFacts(db: DbOrTx, tokenId: string): TokenFacts {
   const token = rows[0];
   if (!token) return { reason: "token_missing" };
   if (token.status !== "active") return { reason: "token_inactive", status: token.status };
+  if (isCloudTokenType(token.type)) {
+    const version = cloudFileVersion(db, tokenId);
+    if (version === null) return { reason: "not_armed" };
+    const measured = measureFile(db, sealer, tokenId, token.type, version);
+    if (measured === null) return { reason: "no_file" };
+    if (measured.size > MAX_BYTES) return { reason: "too_large" };
+    return { size: measured.size, tokenType: token.type, version };
+  }
   const index = plantIndex(token.type);
   const file = rows.find((r) => r.rowId !== null && r.idx === index);
   if (!file?.rowId) return { reason: "no_file" };
   // Four base64 characters hold three bytes: a file its stored length puts
   // past the limit is too large unread.
   if (Math.floor(((file.length ?? 0) * 3) / 4) - 2 > MAX_BYTES) return { reason: "too_large" };
-  const measured = measureFile(db, tokenId, token.type, file.rowId);
+  const measured = measureFile(db, sealer, tokenId, token.type, file.rowId);
   if (measured === null) return { reason: "no_file" };
   if (measured.size > MAX_BYTES) return { reason: "too_large" };
-  return { size: measured.size, tokenType: token.type, rowId: file.rowId };
+  return { size: measured.size, tokenType: token.type, version: file.rowId };
 }
 
 /**
@@ -185,10 +259,10 @@ function tokenFacts(db: DbOrTx, tokenId: string): TokenFacts {
  * the stored sensor configuration is what authorises the delivery, and a
  * binding would let the agent raise incidents on the token.
  */
-function tokenFileCheck(db: DbOrTx, tokenId: string, budget: DecoyBudget | undefined): TokenFacts {
+function tokenFileCheck(db: DbOrTx, sealer: Sealer, tokenId: string, budget: DecoyBudget | undefined): TokenFacts {
   let facts = budget?.memo.get(tokenId);
   if (facts === undefined) {
-    facts = tokenFacts(db, tokenId);
+    facts = tokenFacts(db, sealer, tokenId);
     budget?.memo.set(tokenId, facts);
   }
   if ("reason" in facts || budget === undefined) return facts;
@@ -224,19 +298,23 @@ function problemText(check: { reason: UndeliveredReason; status?: string }): str
  * 400 (`sensor "smb" file "x.docx": token <id> is revoked`), or null. A
  * token file must name an active token that has a file to plant of at most
  * 256 KiB; with `budget`, the token files of all the agent's sensors
- * together stay within DECOY_FILE_LIMITS.maxAgentArtifactBytes. Every value
- * it names was checked by decoyFileSchema, so none is large.
+ * together stay within DECOY_FILE_LIMITS.maxAgentArtifactBytes. A cloud
+ * token that is not armed yet is saved, and left out (`not_armed`) until it
+ * is: it costs no budget meanwhile. Every value it names was checked by
+ * decoyFileSchema, so none is large.
  */
 export function decoyFilesError(
   tx: DbOrTx,
+  sealer: Sealer,
   kind: string,
   files: DecoyFile[],
   budget?: DecoyBudget,
 ): string | null {
   for (const f of files) {
     if (!("token_id" in f)) continue;
-    const check = tokenFileCheck(tx, f.token_id, budget);
-    if ("reason" in check) return `sensor "${kind}" file "${f.name}": token ${f.token_id} ${problemText(check)}`;
+    const check = tokenFileCheck(tx, sealer, f.token_id, budget);
+    if (!("reason" in check) || check.reason === "not_armed") continue;
+    return `sensor "${kind}" file "${f.name}": token ${f.token_id} ${problemText(check)}`;
   }
   return null;
 }
@@ -264,7 +342,7 @@ export function stampModified(files: DecoyFile[], sensorTokenId: string, now: Da
 
 type PlannedFile =
   | { name: string; modified: string; text: string }
-  | { name: string; modified: string; tokenId: string; tokenType: string; rowId: string; size: number };
+  | { name: string; modified: string; tokenId: string; tokenType: string; version: string; size: number };
 
 /**
  * Which of a stored config's files the agent is given, taking each token
@@ -274,6 +352,7 @@ type PlannedFile =
  */
 function planFiles(
   db: DbOrTx,
+  sealer: Sealer,
   config: Record<string, unknown>,
   budget: DecoyBudget,
 ): { planned: PlannedFile[]; undelivered: UndeliveredFile[] } | null {
@@ -297,7 +376,7 @@ function planFiles(
       planned.push({ name: f.name, modified, text: f.text });
       return;
     }
-    const check = tokenFileCheck(db, f.token_id, budget);
+    const check = tokenFileCheck(db, sealer, f.token_id, budget);
     if ("reason" in check) undelivered.push({ name: f.name, reason: check.reason });
     else
       planned.push({
@@ -305,7 +384,7 @@ function planFiles(
         modified,
         tokenId: f.token_id,
         tokenType: check.tokenType,
-        rowId: check.rowId,
+        version: check.version,
         size: check.size,
       });
   });
@@ -316,10 +395,11 @@ function planFiles(
  * A stored sensor config as the agent receives it: `files` rewritten to
  * deliveredDecoyFileSchema's form, an inline file as `{ name, modified,
  * text }` and a token file as `{ name, modified, artifact_of, sha256, data }`
- * (the bytes of plantableFile and their SHA-256), and the files left out:
- * one whose token is gone or no longer active, has no file, is over 256 KiB
- * or over `budget` (shared by the agent's sensors, in the order they were
- * saved), or an entry that is not a valid stored file. Every other key is
+ * (the bytes of fileToPlant and their SHA-256), and the files left out:
+ * one whose token is gone or no longer active, is a cloud token not armed,
+ * has no file, is over 256 KiB or over `budget` (shared by the agent's
+ * sensors, in the order they were saved), or an entry that is not a valid
+ * stored file. Every other key is
  * returned as stored. A token file whose hash is in `have` (the heartbeat's
  * decoy_have) goes without `data`; it still counts against the budget. A
  * file the agent does not hold also goes without `data` for now and is
@@ -332,11 +412,12 @@ function planFiles(
  */
 export function deliverSensorConfig(
   db: Db,
+  sealer: Sealer,
   config: Record<string, unknown>,
   budget: DecoyBudget,
   have?: ReadonlySet<string>,
 ): { config: Record<string, unknown>; undelivered: UndeliveredFile[]; owed: OwedDecoyFile[] } {
-  const plan = planFiles(db, config, budget);
+  const plan = planFiles(db, sealer, config, budget);
   const owed: OwedDecoyFile[] = [];
   if (plan === null) return { config, undelivered: [], owed };
   const files: DeliveredDecoyFile[] = [];
@@ -347,8 +428,8 @@ export function deliverSensorConfig(
       continue;
     }
     // Measured when it was planned (tokenFacts), in the same synchronous
-    // step, so still the row p.rowId.
-    const measured = measureFile(db, p.tokenId, p.tokenType, p.rowId);
+    // step, so still the version p.version.
+    const measured = measureFile(db, sealer, p.tokenId, p.tokenType, p.version);
     if (measured === null) {
       undelivered.push({ name: p.name, reason: "no_file" });
       continue;
@@ -361,9 +442,9 @@ export function deliverSensorConfig(
     }
     if (!have.has(measured.sha256)) {
       const { tokenId, tokenType } = p;
-      // Read only if it goes, in the same synchronous step, so still the
-      // row p.rowId.
-      owed.push({ file, length: 4 * Math.ceil(measured.size / 3), load: () => plantableFile(db, tokenId, tokenType)?.data ?? null });
+      // Read (a cloud key opened) only if it goes, in the same synchronous
+      // step, so still the version p.version.
+      owed.push({ file, length: 4 * Math.ceil(measured.size / 3), load: () => fileToPlant(db, sealer, tokenId, tokenType) });
     }
   }
   return { config: { ...config, files }, undelivered, owed };
@@ -387,8 +468,14 @@ export interface OwedDecoyFile {
  * last heartbeat listed no decoy_have, so its token files are left out as
  * agent_too_old.
  */
-export function undeliveredFiles(db: Db, config: Record<string, unknown>, budget: DecoyBudget, tooOld = false): UndeliveredFile[] {
-  const plan = planFiles(db, config, budget);
+export function undeliveredFiles(
+  db: Db,
+  sealer: Sealer,
+  config: Record<string, unknown>,
+  budget: DecoyBudget,
+  tooOld = false,
+): UndeliveredFile[] {
+  const plan = planFiles(db, sealer, config, budget);
   if (plan === null) return [];
   if (!tooOld) return plan.undelivered;
   const old = plan.planned.filter((p) => !("text" in p)).map((p) => ({ name: p.name, reason: "agent_too_old" as const }));

@@ -21,6 +21,7 @@ import * as store from "./store.js";
 import {
   armCloudDecoy,
   cloudCredentialsFile,
+  cloudFileVersion,
   cloudModuleInput,
   cloudSecretVerdict,
   cloudStatus,
@@ -288,6 +289,38 @@ describe("the cloud store", () => {
     expect(cloudStatus(db, id)).toBeNull();
     expect(cloudModuleInput(db, sealer, id)).toBeNull();
   });
+
+  it("cloudFileVersion is the arming's time and key id: no secret, null until armed, new at each arming", () => {
+    const { db, sealer } = memory();
+    const id = tokenId();
+    expect(cloudFileVersion(db, id)).toBeNull();
+    ensureCloudDecoy(db, sealer, id, "aws", NOW);
+    expect(cloudFileVersion(db, id)).toBeNull();
+    const key = awsKey();
+    armCloudDecoy(db, sealer, id, key, NOW);
+    const first = cloudFileVersion(db, id);
+    expect(first).toBe(`${NOW.toISOString()} ${key.accessKeyId}`);
+    // Another key armed in the same millisecond, and the same key armed again later: each a new version.
+    const again = awsKey();
+    armCloudDecoy(db, sealer, id, again, NOW);
+    const second = cloudFileVersion(db, id);
+    expect(second).not.toBe(first);
+    armCloudDecoy(db, sealer, id, again, new Date(NOW.getTime() + 1));
+    const third = cloudFileVersion(db, id);
+    expect(new Set([first, second, third]).size).toBe(3);
+    for (const v of [first, second, third]) {
+      expect(v).not.toContain(key.secretAccessKey);
+      expect(v).not.toContain(again.secretAccessKey);
+    }
+    const azure = tokenId();
+    ensureCloudDecoy(db, sealer, azure, "azure", NOW);
+    const az = azureKey();
+    armCloudDecoy(db, sealer, azure, az, NOW);
+    expect(cloudFileVersion(db, azure)).toBe(`${NOW.toISOString()} ${az.clientId}`);
+    expect(cloudFileVersion(db, azure)).not.toContain(az.clientSecret);
+    db.transaction((tx) => deleteCloudDecoy(tx, azure));
+    expect(cloudFileVersion(db, azure)).toBeNull();
+  });
 });
 
 describe("cloud names", () => {
@@ -504,9 +537,9 @@ describe("the cloud secrets are reachable only through the store", () => {
         .sort();
     // The module download alone opens the ingest secret.
     expect(callers("cloudModuleInput")).toEqual(["routes/cloud.ts"]);
-    // The credentials download opens the key; the decoy files and the
-    // breadcrumb plant join it when they are built.
-    expect(callers("cloudCredentialsFile")).toEqual(["routes/cloud.ts"]);
+    // The credentials download and the decoy files open the key; the
+    // breadcrumb plant joins them when it is built.
+    expect(callers("cloudCredentialsFile")).toEqual(["decoy-files.ts", "routes/cloud.ts"]);
     // Ingest alone compares a presented secret with the ingest secret.
     expect(callers("cloudSecretVerdict")).toEqual(["routes/tokens.ts"]);
   });
