@@ -197,6 +197,10 @@ func pathDirs(goos, value string) []string {
 				e = e[:2] + `\`
 			}
 			add(e)
+			// Windows resolves . and .. in an entry by name, before it
+			// looks anything up, so the directory it searches is the
+			// cleaned one.
+			add(cleanWindows(e))
 		}
 		return out
 	}
@@ -212,6 +216,27 @@ func pathDirs(goos, value string) []string {
 		add(path.Clean(e))
 	}
 	return out
+}
+
+// cleanWindows is the drive-absolute Windows path p (X:\ or X:/ first)
+// with / as \, repeated separators as one, and . and .. resolved by name
+// (.. at the root stays at the root): what the system makes of a PATH
+// entry. It is written out here, not filepath.Clean, because pathDirs is
+// asked about Windows on every host.
+func cleanWindows(p string) string {
+	var parts []string
+	for _, c := range strings.FieldsFunc(p[2:], func(r rune) bool { return r == '\\' || r == '/' }) {
+		switch c {
+		case ".":
+		case "..":
+			if len(parts) > 0 {
+				parts = parts[:len(parts)-1]
+			}
+		default:
+			parts = append(parts, c)
+		}
+	}
+	return p[:2] + `\` + strings.Join(parts, `\`)
 }
 
 // deniedBy says whether path is prefix or below it: every platform folds

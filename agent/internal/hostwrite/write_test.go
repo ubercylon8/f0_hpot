@@ -700,6 +700,7 @@ func TestPathDirs(t *testing.T) {
 		{"linux", "/usr/local/bin::rel/bin:/home/a/.local/share/../bin:/opt/tool/bin/:.", []string{"/usr/local/bin", "/home/a/.local/share/../bin", "/home/a/.local/bin", "/opt/tool/bin"}},
 		{"darwin", "/opt/homebrew/bin:/usr/bin", []string{"/opt/homebrew/bin", "/usr/bin"}},
 		{"windows", `C:\Tools\bin;;relative\dir;"D:\Quoted Dir\x";\\server\share\bin;E:\Go\bin\;F:;G:\`, []string{`C:\Tools\bin`, `D:\Quoted Dir\x`, `E:\Go\bin`, `G:\`}},
+		{"windows", `C:\Tools\x\..\bin;c:/a//b/./c/;D:\..\..\e;F:\x\..`, []string{`C:\Tools\x\..\bin`, `C:\Tools\bin`, `c:/a//b/./c`, `c:\a\b\c`, `D:\..\..\e`, `D:\e`, `F:\x\..`, `F:\`}},
 		{"linux", "", nil},
 	} {
 		got := pathDirs(c.goos, c.env)
