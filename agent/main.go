@@ -464,14 +464,27 @@ func removeFiles(removals []api.Removal, inUse []api.SensorSpec, w *hostwrite.Wr
 	return out
 }
 
-// sensorUses says whether an enabled sensor of specs plants (planted_credential)
-// or watches (file_watch) the file at path. Two paths name one file when a
-// form of each is the same (as written, or with the parent's links
-// resolved, in the path rule's normal form, and case-folded where the file
-// system ignores case), or when both exist and are the same file. Taking
-// two paths for one file when they are not only refuses a removal.
+// sensorUses says whether an enabled sensor of specs plants
+// (planted_credential) or watches (file_watch) the file at path, or watches
+// its directory (file_watch: removing a file changes its directory's
+// modification time, which that sensor would report as an access). Two
+// paths name one file when a form of each is the same (as written, or with
+// the parent's links resolved, in the path rule's normal form, and
+// case-folded where the file system ignores case), or when both exist and
+// are the same file. Taking two paths for one file when they are not only
+// refuses a removal.
 func sensorUses(platform string, specs []api.SensorSpec, path string) bool {
-	var forms []string
+	same := func(a, b string) bool {
+		forms := pathForms(platform, a)
+		for _, f := range pathForms(platform, b) {
+			if slices.Contains(forms, f) {
+				return true
+			}
+		}
+		x, errA := os.Stat(a)
+		y, errB := os.Stat(b)
+		return errA == nil && errB == nil && os.SameFile(x, y)
+	}
 	for _, s := range specs {
 		if !s.Enabled || (s.Kind != "planted_credential" && s.Kind != "file_watch") {
 			continue
@@ -480,17 +493,7 @@ func sensorUses(platform string, specs []api.SensorSpec, path string) bool {
 		if p == "" {
 			continue
 		}
-		if forms == nil {
-			forms = pathForms(platform, path)
-		}
-		for _, f := range pathForms(platform, p) {
-			if slices.Contains(forms, f) {
-				return true
-			}
-		}
-		a, errA := os.Stat(path)
-		b, errB := os.Stat(p)
-		if errA == nil && errB == nil && os.SameFile(a, b) {
+		if same(path, p) || (s.Kind == "file_watch" && same(filepath.Dir(path), p)) {
 			return true
 		}
 	}

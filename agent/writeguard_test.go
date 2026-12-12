@@ -8,6 +8,7 @@ import (
 	"go/parser"
 	"go/token"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -21,7 +22,9 @@ import (
 // main loop) is read on every test run, and a direct file-system write
 // added to it fails here. The writer itself, the key store, the spool, the
 // state directory (internal/config), the self-update and the installers
-// are the agent's own state or the operator's commands and are not read.
+// are the agent's own state or the operator's commands and are not read;
+// in main.go the spool and the key stores are opened in the functions
+// named for them only (openSpool, openKeys, openHostWriter).
 
 // guardWrites are package functions that write, make, move, remove or
 // change the metadata of something on the host.
@@ -31,6 +34,26 @@ var guardWrites = map[string]bool{
 	"os.RemoveAll": true, "os.Chown": true, "os.Lchown": true, "os.Chmod": true, "os.Chtimes": true,
 	"os.Truncate": true, "os.Symlink": true, "os.Link": true, "os.OpenRoot": true, "os.OpenInRoot": true,
 	"os.CopyFS": true, "os.DirFS": true,
+	// Package syscall is imported for types (the times of a file, the
+	// signals); the calls that change the host are refused everywhere.
+	"syscall.Unlink": true, "syscall.Unlinkat": true, "syscall.Rename": true, "syscall.Renameat": true,
+	"syscall.Rmdir": true, "syscall.Mkdir": true, "syscall.Mkdirat": true, "syscall.Chmod": true,
+	"syscall.Fchmod": true, "syscall.Fchmodat": true, "syscall.Chown": true, "syscall.Fchown": true,
+	"syscall.Lchown": true, "syscall.Fchownat": true, "syscall.Link": true, "syscall.Symlink": true,
+	"syscall.Truncate": true, "syscall.Ftruncate": true, "syscall.Utimes": true, "syscall.UtimesNano": true,
+	"syscall.Futimes": true, "syscall.Creat": true, "syscall.Mknod": true, "syscall.Mkfifo": true,
+	// The key store writes its directory: only the functions that open the
+	// agent's own stores open one (guardStoreOpeners).
+	keystorePath + ".Open": true, keystorePath + ".OpenSized": true,
+}
+
+const keystorePath = "github.com/f0rt1ka/f0-deception-agent/internal/keystore"
+
+// guardStoreOpeners are main.go's functions that open the agent's own
+// stores in its state directory: the keys, and the host writer's manifest.
+var guardStoreOpeners = map[string][]string{
+	keystorePath + ".Open":      {"openKeys"},
+	keystorePath + ".OpenSized": {"openHostWriter"},
 }
 
 // guardMethods are methods that change a file whatever value they are
@@ -42,10 +65,10 @@ var guardImports = []string{"io/ioutil", "golang.org/x/sys"}
 
 // guardScope is the code read, and what each part may use beyond the rule.
 type guardScope struct {
-	files   []string        // globs, relative to the agent directory
-	allow   map[string]bool // package functions this part may call anyway
-	syscall bool            // may import syscall
-	byName  map[string]bool // package functions refused in this part only
+	files   []string            // globs, relative to the agent directory
+	allow   map[string][]string // package functions this part may use anyway, in the functions named only
+	syscall bool                // may import syscall
+	byName  map[string]bool     // package functions refused in this part only
 }
 
 var guardScopes = []guardScope{
@@ -61,10 +84,20 @@ var guardScopes = []guardScope{
 		"os.Stat": true, "os.Lstat": true, "os.Open": true, "os.ReadFile": true,
 	}},
 	// main.go: a fresh private spool directory in the system temp directory
-	// when the state directory cannot hold the spool (openSpool), removed
-	// if its access cannot be restricted. The agent's own state; its name
-	// comes from no one. syscall: the signals it stops on.
-	{files: []string{"main.go"}, syscall: true, allow: map[string]bool{"os.MkdirTemp": true, "os.Remove": true}},
+	// when the state directory cannot hold the spool, removed if its access
+	// cannot be restricted (openSpool); the key store and the host writer's
+	// manifest in the state directory (openKeys, openHostWriter). The
+	// agent's own state; no name in it comes from the console. syscall: the
+	// signals it stops on.
+	{files: []string{"main.go"}, syscall: true, allow: mainAllows()},
+}
+
+func mainAllows() map[string][]string {
+	a := map[string][]string{"os.MkdirTemp": {"openSpool"}, "os.Remove": {"openSpool"}}
+	for k, v := range guardStoreOpeners {
+		a[k] = v
+	}
+	return a
 }
 
 func TestConsoleReachableCodeWritesOnlyThroughTheHostWriter(t *testing.T) {
@@ -135,7 +168,21 @@ func guardFile(fset *token.FileSet, f *ast.File, scope guardScope) []string {
 			}
 		}
 	}
-	ast.Inspect(f, func(n ast.Node) bool {
+	for _, d := range f.Decls {
+		fn := "" // package level: no allowance holds there
+		if d, ok := d.(*ast.FuncDecl); ok && d.Recv == nil {
+			fn = d.Name.Name
+		}
+		out = append(out, guardDecl(fset, d, scope, local, fn)...)
+	}
+	return out
+}
+
+// guardDecl is what d, in the function fn ("" outside one), does that
+// scope does not allow.
+func guardDecl(fset *token.FileSet, d ast.Decl, scope guardScope, local map[string]string, fn string) []string {
+	var out []string
+	ast.Inspect(d, func(n ast.Node) bool {
 		switch n := n.(type) {
 		case *ast.SelectorExpr:
 			x, ok := n.X.(*ast.Ident)
@@ -150,7 +197,7 @@ func guardFile(fset *token.FileSet, f *ast.File, scope guardScope) []string {
 			switch {
 			case scope.byName[name]:
 				out = append(out, fset.Position(n.Pos()).String()+": uses "+name+": this code reaches its file only through the host writer")
-			case guardWrites[name] && !scope.allow[name]:
+			case guardWrites[name] && (fn == "" || !slices.Contains(scope.allow[name], fn)):
 				out = append(out, fset.Position(n.Pos()).String()+": uses "+name+": only the host writer writes where the console points")
 			}
 		case *ast.CallExpr:
@@ -197,6 +244,9 @@ func TestTheWriteGuardCatchesEachForm(t *testing.T) {
 	}
 	scope := guardScope{byName: map[string]bool{"os.Stat": true}}
 	for name, src := range cases {
+		if strings.HasPrefix(name, "!") {
+			continue
+		}
 		fset := token.NewFileSet()
 		f, err := parser.ParseFile(fset, "x.go", src, 0)
 		if err != nil {
@@ -206,14 +256,51 @@ func TestTheWriteGuardCatchesEachForm(t *testing.T) {
 			t.Errorf("%s: not reported", name)
 		}
 	}
-	// And what it allows is not reported: a read, an allowed function, a
-	// method of another name, a time's Truncate.
+	// An allowance holds in the functions it names only; the agent's own
+	// stores are opened only where main.go opens them; a syscall that
+	// writes is refused even where package syscall may be imported.
+	spool := map[string][]string{"os.MkdirTemp": {"openSpool"}, "os.Remove": {"openSpool"}}
+	for name, tc := range map[string]struct {
+		scope guardScope
+		src   string
+	}{
+		"allowed, in another function":     {guardScope{allow: spool}, "package x\nimport \"os\"\nfunc openKeys() { _ = os.Remove(\"p\") }\n"},
+		"allowed, at package level":        {guardScope{allow: spool}, "package x\nimport \"os\"\nvar mk = os.MkdirTemp\n"},
+		"allowed, in a method of the name": {guardScope{allow: spool}, "package x\nimport \"os\"\ntype s struct{}\nfunc (s) openSpool() { _ = os.Remove(\"p\") }\n"},
+		"key store opened":                 {guardScope{}, "package x\nimport \"" + keystorePath + "\"\nfunc f() { _ = keystore.Open(\"d\") }\n"},
+		"key store opened, sized":          {guardScope{}, "package x\nimport ks \"" + keystorePath + "\"\nfunc openSpool() { _ = ks.OpenSized(\"d\", 1) }\n"},
+		"key store, outside its function":  {guardScope{allow: guardStoreOpeners}, "package x\nimport \"" + keystorePath + "\"\nfunc openHostWriter() { _ = keystore.Open(\"d\") }\n"},
+		"syscall unlink":                   {guardScope{syscall: true}, "package x\nimport \"syscall\"\nfunc f() { _ = syscall.Unlink(\"p\") }\n"},
+		"syscall rename":                   {guardScope{syscall: true}, "package x\nimport \"syscall\"\nvar _ = syscall.Rename\n"},
+		"syscall rmdir":                    {guardScope{syscall: true}, "package x\nimport \"syscall\"\nfunc f() { _ = syscall.Rmdir(\"p\") }\n"},
+		"syscall chmod":                    {guardScope{syscall: true}, "package x\nimport \"syscall\"\nfunc f() { _ = syscall.Chmod(\"p\", 0) }\n"},
+		"syscall chown":                    {guardScope{syscall: true}, "package x\nimport \"syscall\"\nfunc f() { _ = syscall.Chown(\"p\", 0, 0) }\n"},
+	} {
+		fset := token.NewFileSet()
+		f, err := parser.ParseFile(fset, "x.go", tc.src, 0)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if got := guardFile(fset, f, tc.scope); len(got) == 0 {
+			t.Errorf("%s: not reported", name)
+		}
+	}
+
+	// And what it allows is not reported: a read, a function allowed in
+	// the function that uses it, a method of another name, a time's
+	// Truncate, the key stores opened where they are, syscall's types.
 	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, "x.go", "package x\nimport (\"os\"; \"time\")\nfunc f(h interface{ Close() error }) { _, _ = os.Stat(\"p\"); _ = os.Remove(\"p\"); _ = h.Close(); _ = time.Now().Truncate(time.Second) }\n", 0)
+	f, err := parser.ParseFile(fset, "x.go", "package x\nimport (\"os\"; \"syscall\"; \"time\"; \""+keystorePath+"\")\n"+
+		"func openSpool(h interface{ Close() error }) { _, _ = os.Stat(\"p\"); _ = os.Remove(\"p\"); _ = h.Close(); _ = time.Now().Truncate(time.Second); var _ *syscall.Stat_t }\n"+
+		"func openKeys() { _ = keystore.Open(\"d\") }\nfunc openHostWriter() { _ = keystore.OpenSized(\"d\", 1) }\n", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := guardFile(fset, f, guardScope{allow: map[string]bool{"os.Remove": true}}); len(got) != 0 {
+	allow := map[string][]string{"os.Remove": {"openSpool"}}
+	for k, v := range guardStoreOpeners {
+		allow[k] = v
+	}
+	if got := guardFile(fset, f, guardScope{allow: allow, syscall: true}); len(got) != 0 {
 		t.Fatalf("reported %v", got)
 	}
 }

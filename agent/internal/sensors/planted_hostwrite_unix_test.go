@@ -93,24 +93,60 @@ func TestPlantedCredentialRetriesWhileItsFileIsInUse(t *testing.T) {
 	})
 }
 
+// tamperTriggers is the triggers that report the file not being what was
+// planted.
+func tamperTriggers(all []Trigger) []Trigger {
+	var out []Trigger
+	for _, tr := range all {
+		if tr.Detail["refusal"] != nil {
+			out = append(out, tr)
+		}
+	}
+	return out
+}
+
+// stillRunning fails if Start has returned.
+func stillRunning(t *testing.T, done <-chan error) {
+	t.Helper()
+	select {
+	case err := <-done:
+		t.Fatalf("the sensor stopped: %v", err)
+	default:
+	}
+}
+
 // Once planted, the sensor reaches its file only through the writer: a
-// link or a FIFO swapped in at its name is neither followed nor waited on.
-// It is reported once, as the file being modified (the refusal named), and
-// the sensor ends with the writer's refusal as its error.
-func TestPlantedCredentialReportsAFileSwappedInOnce(t *testing.T) {
+// second link, or a link or a FIFO put in its place, is neither followed
+// nor waited on. It is reported once, as the file being modified (the
+// refusal named); the sensor shows failed with the refusal and keeps
+// looking at its interval, without reporting it again; when the file is
+// put back as it was, the sensor runs and watches again: a read of it is
+// reported. One swap does not silence the tripwire.
+func TestPlantedCredentialReportsATamperOnceAndWatchesAgainWhenItIsUndone(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		swap func(t *testing.T, p, other string)
+		name         string
+		tamper, undo func(t *testing.T, p, other string)
 	}{
-		{"symbolic link", func(t *testing.T, p, other string) {
-			if err := os.Symlink(other, p); err != nil {
-				t.Fatal(err)
-			}
+		{"second hard link", func(t *testing.T, p, _ string) {
+			must(t, os.Link(p, p+".2"))
+		}, func(t *testing.T, p, _ string) {
+			must(t, os.Remove(p+".2"))
 		}},
-		{"fifo", func(t *testing.T, p, _ string) {
-			if err := syscall.Mkfifo(p, 0o600); err != nil {
+		{"symbolic link in its place", func(t *testing.T, p, other string) {
+			must(t, os.Symlink(other, p+".tmp"))
+			must(t, os.Link(p, p+".saved"))
+			must(t, os.Rename(p+".tmp", p)) // never a moment with nothing at p
+		}, func(t *testing.T, p, _ string) {
+			must(t, os.Rename(p+".saved", p))
+		}},
+		{"fifo in its place", func(t *testing.T, p, _ string) {
+			if err := syscall.Mkfifo(p+".tmp", 0o600); err != nil {
 				t.Skipf("mkfifo: %v", err)
 			}
+			must(t, os.Link(p, p+".saved"))
+			must(t, os.Rename(p+".tmp", p))
+		}, func(t *testing.T, p, _ string) {
+			must(t, os.Rename(p+".saved", p))
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -119,29 +155,109 @@ func TestPlantedCredentialReportsAFileSwappedInOnce(t *testing.T) {
 			other := filepath.Join(f.dir, "other.txt")
 			oldFile(t, other, "someone else's\n")
 			otherBefore := stampOf(t, other)
-			done, triggers, _ := runPlanted(t, map[string]interface{}{"path": p, "content": "svc / x\n", "interval_seconds": float64(1)})
+			done, triggers, rec := runPlanted(t, map[string]interface{}{"path": p, "content": "svc / x\n", "interval_seconds": float64(1)})
 			waitFor(t, 10*time.Second, "the file to be planted", func() bool { return len(f.manifest(t)) == 1 })
 			time.Sleep(300 * time.Millisecond) // into the watch
-			if err := os.Remove(p); err != nil {
-				t.Fatal(err)
-			}
-			tc.swap(t, p, other)
-			err := startErr(t, done)
-			if err == nil || !strings.Contains(err.Error(), "not_regular") {
-				t.Fatalf("Start = %v; want the writer's not_regular refusal", err)
-			}
-			got := triggers()
+
+			tc.tamper(t, p, other)
+			waitFor(t, 10*time.Second, "the sensor to show the refusal", func() bool {
+				s := rec.snapshot()
+				return s.State == stateFailed && strings.Contains(s.Error, "not_regular")
+			})
+			got := tamperTriggers(triggers())
 			if len(got) != 1 {
-				t.Fatalf("triggers = %+v; want exactly one", got)
+				t.Fatalf("tamper triggers = %+v; want exactly one", got)
 			}
 			d := got[0].Detail
 			if d["event"] != "bait_file_touched" || d["access"] != "bait_file_modified" || d["refusal"] != "not_regular" || got[0].Severity != "high" {
 				t.Fatalf("trigger = %+v", got[0])
 			}
+			time.Sleep(2200 * time.Millisecond) // two more looks
+			stillRunning(t, done)
+			if n := len(tamperTriggers(triggers())); n != 1 {
+				t.Fatalf("%d tamper triggers after two more looks; want still one", n)
+			}
+
+			tc.undo(t, p, other)
+			waitFor(t, 10*time.Second, "the sensor to run again", func() bool {
+				s := rec.snapshot()
+				return s.State == stateRunning && s.Error == ""
+			})
+			holds(t, p, "svc / x\n")
 			if after := stampOf(t, other); after != otherBefore {
 				t.Fatalf("the link's target was touched: %+v -> %+v", otherBefore, after)
 			}
 			holds(t, other, "someone else's\n")
+			if !readsAreDetectable(f.w, p) {
+				return // the watch is back; reads are not visible on this file system
+			}
+			before := len(triggers())
+			deadline := time.Now().Add(10 * time.Second)
+			for read := false; !read; {
+				if time.Now().After(deadline) {
+					t.Fatalf("no read reported after the file was put back; triggers %+v", triggers())
+				}
+				if _, err := os.ReadFile(p); err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(300 * time.Millisecond)
+				for _, tr := range triggers()[before:] {
+					read = read || tr.Detail["access"] == "bait_file_read"
+				}
+			}
+			stillRunning(t, done)
 		})
+	}
+}
+
+// A local user who flips the file every millisecond gets at most one
+// report per poll interval, and the sensor keeps going.
+func TestPlantedCredentialFlippedEveryMillisecondReportsAtMostOncePerInterval(t *testing.T) {
+	f := plantedSetup(t)
+	p := filepath.Join(f.dir, "creds.txt")
+	done, triggers, rec := runPlanted(t, map[string]interface{}{"path": p, "content": "svc / x\n", "interval_seconds": float64(1)})
+	waitFor(t, 10*time.Second, "the file to be planted", func() bool { return len(f.manifest(t)) == 1 })
+	time.Sleep(300 * time.Millisecond)
+	start := time.Now()
+	for time.Since(start) < 3500*time.Millisecond {
+		must(t, os.Link(p, p+".2"))
+		time.Sleep(time.Millisecond)
+		must(t, os.Remove(p+".2"))
+		time.Sleep(time.Millisecond)
+	}
+	elapsed := time.Since(start)
+	stillRunning(t, done)
+	if n, most := len(tamperTriggers(triggers())), int(elapsed/time.Second)+1; n > most {
+		t.Fatalf("%d tamper reports in %s; want at most %d", n, elapsed, most)
+	}
+	waitFor(t, 10*time.Second, "the sensor to run again", func() bool { return rec.snapshot().State == stateRunning })
+}
+
+// A deleted bait is evidence: reported once, and not planted again by the
+// sensor (saving the sensor in the console plants it again).
+func TestPlantedCredentialDeletedIsReportedOnceAndNotPlantedAgain(t *testing.T) {
+	f := plantedSetup(t)
+	p := filepath.Join(f.dir, "creds.txt")
+	done, triggers, _ := runPlanted(t, map[string]interface{}{"path": p, "content": "svc / x\n", "interval_seconds": float64(1)})
+	waitFor(t, 10*time.Second, "the file to be planted", func() bool { return len(f.manifest(t)) == 1 })
+	time.Sleep(300 * time.Millisecond)
+	must(t, os.Remove(p))
+	if err := startErr(t, done); err != nil {
+		t.Fatalf("Start = %v; want nil after reporting the deletion", err)
+	}
+	got := triggers()
+	if len(got) != 1 || got[0].Detail["event"] != "bait_file_deleted" {
+		t.Fatalf("triggers = %+v; want one bait_file_deleted", got)
+	}
+	time.Sleep(1500 * time.Millisecond)
+	if _, err := os.Lstat(p); !os.IsNotExist(err) {
+		t.Fatalf("the file is back: %v", err)
+	}
+}
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
 	}
 }

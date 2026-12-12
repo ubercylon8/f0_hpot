@@ -762,6 +762,13 @@ func TestARemovalOfAFileASensorStillUsesIsRefused(t *testing.T) {
 	}{
 		{"absent, doubled separators", spec("planted_credential", doubled, true), true, true},
 		{"absent, through a linked parent", spec("planted_credential", filepath.Join(link, "creds.txt"), true), true, true},
+		// Removing a file changes its directory's mtime, which a file_watch
+		// on the directory would report as an access.
+		{"file_watch on its directory", spec("file_watch", f.dir, true), true, false},
+		{"file_watch on its directory, through a link", spec("file_watch", link, true), true, false},
+		{"absent, file_watch on its directory", spec("file_watch", f.dir+string(filepath.Separator)+string(filepath.Separator), true), true, true},
+		{"planted_credential at its directory", spec("planted_credential", f.dir, true), false, false},
+		{"file_watch on the directory above", spec("file_watch", filepath.Dir(f.dir), true), false, false},
 		{"planted, as written", spec("planted_credential", p, true), true, false},
 		{"planted, doubled separators", spec("planted_credential", doubled, true), true, false},
 		{"planted, through a linked parent", spec("planted_credential", filepath.Join(link, "creds.txt"), true), true, false},
