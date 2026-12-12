@@ -486,7 +486,10 @@ func (c *smb2Conn) close(req smb2Request, prev *smb2Result) smb2Result {
 
 // read answers a READ (MS-SMB2 2.2.19, 2.2.20): Length at 68, Offset at
 // 72, FileId at 80. It serves at most smb2MaxRead bytes, all inside the
-// file; the first read of a file on the connection is reported.
+// file; the first read of a file on the connection is reported. The READs
+// of one frame serve smb2MaxRead bytes together: one that would pass it
+// answers STATUS_INSUFFICIENT_RESOURCES, so a compound reply holds one
+// read's worth, not sixteen.
 func (c *smb2Conn) read(req smb2Request, prev *smb2Result, tree *smb2Tree) smb2Result {
 	o, st := c.open(req, 80, prev)
 	if st != 0 {
@@ -507,11 +510,17 @@ func (c *smb2Conn) read(req smb2Request, prev *smb2Result, tree *smb2Tree) smb2R
 		return res
 	}
 	n := min(length, smb2MaxRead, size-offset)
-	body := make([]byte, 16, 16+n)
+	if n > c.readLeft {
+		res.Status = statusInsufficientResources
+		return res
+	}
+	c.readLeft -= n
+	body := make([]byte, 16)
 	binary.LittleEndian.PutUint16(body[0:], 17)
 	body[2] = smb2HeaderSize + 16 // DataOffset
 	binary.LittleEndian.PutUint32(body[4:], uint32(n))
-	res.Body = append(body, o.file.Data[offset:offset+n]...)
+	res.Body = body
+	res.Data = o.file.Data[offset : offset+n] // the file's own bytes: copied once, into the reply
 	return res
 }
 

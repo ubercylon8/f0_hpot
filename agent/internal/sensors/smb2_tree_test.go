@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -977,6 +978,106 @@ func TestReportableHashcatLineBounds(t *testing.T) {
 	} {
 		if got := reportableHashcatLine(c.auth) != ""; got != c.want {
 			t.Errorf("%s: a line: %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// bigShare serves backup.bin, a 256 KiB token file (the largest a token's
+// file may be).
+func bigShare() (smbConfig, []byte) {
+	data := make([]byte, 256<<10)
+	for i := range data {
+		data[i] = byte(i * 7)
+	}
+	return passwordsShare(map[string]interface{}{
+		"name": "backup.bin", "data": base64.StdEncoding.EncodeToString(data), "artifact_of": "k7m2p9q4r8",
+	}), data
+}
+
+// sixteenReads is a compound frame of 16 READs of 64 KiB of fid.
+func sixteenReads(tree uint32, fid [16]byte) []byte {
+	var reqs [][]byte
+	for i := 0; i < smb2MaxCompound; i++ {
+		reqs = append(reqs, readReq(uint64(10+i), tree, fid, uint64(i%4)*smb2MaxRead, smb2MaxRead))
+	}
+	return chain(reqs...)
+}
+
+// The READs of one compound frame serve at most smb2MaxRead bytes
+// together: a READ past that answers STATUS_INSUFFICIENT_RESOURCES, and
+// the next frame has the whole amount again.
+func TestSMB2CompoundReadsShareOneReadsWorth(t *testing.T) {
+	cfg, data := bigShare()
+	s := smbSession(t, cfg)
+	tree := connectFinance(t, s)
+	fid := fileIDOf(t, s.one(openReq(4, tree, "backup.bin")))
+	for round := 0; round < 2; round++ {
+		s.send(sixteenReads(tree, fid))
+		frame, err := s.recv()
+		if err != nil {
+			t.Fatal(err)
+		}
+		rs := smb2Commands(t, frame)
+		if len(rs) != smb2MaxCompound {
+			t.Fatalf("%d responses", len(rs))
+		}
+		if status(rs[0]) != 0 || le32At(rs[0], 68) != smb2MaxRead || !bytes.Equal(rs[0][80:], data[:smb2MaxRead]) {
+			t.Errorf("round %d: the first READ: %#x, %d bytes", round, status(rs[0]), le32At(rs[0], 68))
+		}
+		for i, r := range rs[1:] {
+			if status(r) != statusInsufficientResources || le64At(r, 24) != uint64(11+i) {
+				t.Errorf("round %d: READ %d: %#x, message id %d", round, i+2, status(r), le64At(r, 24))
+			}
+		}
+	}
+	// Two READs of 32 KiB fit together; a third does not.
+	half := uint32(smb2MaxRead / 2)
+	rs := s.do(readReq(40, tree, fid, 0, half), readReq(41, tree, fid, uint64(half), half), readReq(42, tree, fid, 0, 1))
+	if status(rs[0]) != 0 || status(rs[1]) != 0 || !bytes.Equal(rs[1][80:], data[half:2*half]) || status(rs[2]) != statusInsufficientResources {
+		t.Errorf("32 KiB twice, then 1 byte: %#x %#x %#x", status(rs[0]), status(rs[1]), status(rs[2]))
+	}
+	if n := len(eventsOf(s.triggers.all(), "file_read")); n != 1 {
+		t.Errorf("%d file_read reports", n)
+	}
+}
+
+// 128 connections, each sent a frame of 16 READs of 64 KiB and reading
+// none of the answers: the heap they hold stays under 64 MiB (it was
+// about 470 MiB, each READ's bytes copied several times).
+func TestSMB2CompoundReadsHeapIsBounded(t *testing.T) {
+	if testing.Short() {
+		t.Skip("128 connections")
+	}
+	cfg, _ := bigShare()
+	const conns = maxSensorConns
+	sessions := make([]*smbTestSession, conns)
+	fids := make([][16]byte, conns)
+	trees := make([]uint32, conns)
+	for i := range sessions {
+		sessions[i] = smbSession(t, cfg)
+		trees[i] = connectFinance(t, sessions[i])
+		fids[i] = fileIDOf(t, sessions[i].one(openReq(4, trees[i], "backup.bin")))
+	}
+	var before, held runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	for i, s := range sessions {
+		s.send(sixteenReads(trees[i], fids[i]))
+	}
+	// Each handler reads its frame (a 150 ms wait for more), answers,
+	// and blocks writing to a client that does not read.
+	time.Sleep(time.Second)
+	runtime.GC()
+	runtime.ReadMemStats(&held)
+	grown := int64(held.HeapAlloc) - int64(before.HeapAlloc)
+	t.Logf("128 connections × 16 READs: the heap grew %.1f MiB (%d → %d bytes), %.1f MiB allocated",
+		float64(grown)/(1<<20), before.HeapAlloc, held.HeapAlloc, float64(held.TotalAlloc-before.TotalAlloc)/(1<<20))
+	if grown > 64<<20 {
+		t.Errorf("the heap grew %.1f MiB, over 64 MiB", float64(grown)/(1<<20))
+	}
+	for _, s := range sessions {
+		if _, err := s.recv(); err != nil {
+			t.Fatal(err)
 		}
 	}
 }

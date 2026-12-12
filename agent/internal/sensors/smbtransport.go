@@ -100,6 +100,24 @@ func (t *smbTransport) rawReadMessage(prefix []byte) ([]byte, error) {
 	return truncateToFirstMessage(buf)
 }
 
+// smbFrameRoom is the room a frame built for writeFrame keeps before its
+// message: the NetBIOS session header's, used when the framing has one.
+const smbFrameRoom = 4
+
+// writeFrame writes the message frame holds after smbFrameRoom bytes
+// using the detected framing, with no copy of it.
+func (t *smbTransport) writeFrame(frame []byte) error {
+	t.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	if t.raw {
+		_, err := t.conn.Write(frame[smbFrameRoom:])
+		return err
+	}
+	n := len(frame) - smbFrameRoom
+	frame[0], frame[1], frame[2], frame[3] = 0x00, byte(n>>16), byte(n>>8), byte(n)
+	_, err := t.conn.Write(frame)
+	return err
+}
+
 // writeMsg writes a message using the detected framing.
 func (t *smbTransport) writeMsg(msg []byte) error {
 	t.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))

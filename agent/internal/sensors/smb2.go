@@ -80,6 +80,7 @@ type smb2Request struct {
 type smb2Result struct {
 	Status  uint32
 	Body    []byte // nil: the 9-byte error body
+	Data    []byte // written after Body, not copied before the reply frame is built: a READ's bytes
 	TreeID  uint32
 	FileID  [16]byte // set by a successful CREATE; a related command reads it (Task 7)
 	HasFile bool
@@ -130,11 +131,28 @@ var smb2ErrorBody = []byte{0x09, 0, 0, 0, 0, 0, 0, 0, 0}
 // and res's body. CreditCharge, MessageId and bytes 32-35 are the
 // request's; message ids are echoed, not checked against a credit window.
 func smb2Response(req smb2Request, res smb2Result, sessionID uint64) []byte {
+	return appendSMB2Response(make([]byte, 0, smb2ResponseSize(res)), req, res, sessionID)
+}
+
+// smb2ResponseSize is the length of the response carrying res.
+func smb2ResponseSize(res smb2Result) int {
 	body := res.Body
 	if body == nil {
 		body = smb2ErrorBody
 	}
-	out := make([]byte, smb2HeaderSize, smb2HeaderSize+len(body))
+	return smb2HeaderSize + len(body) + len(res.Data)
+}
+
+// appendSMB2Response appends to dst the response to req (smb2Response)
+// and answers the extended slice.
+func appendSMB2Response(dst []byte, req smb2Request, res smb2Result, sessionID uint64) []byte {
+	body := res.Body
+	if body == nil {
+		body = smb2ErrorBody
+	}
+	start := len(dst)
+	dst = append(dst, make([]byte, smb2HeaderSize)...)
+	out := dst[start:]
 	copy(out[0:4], "\xfeSMB")
 	binary.LittleEndian.PutUint16(out[4:6], smb2HeaderSize)
 	if len(req.Msg) >= smb2HeaderSize {
@@ -148,7 +166,8 @@ func smb2Response(req smb2Request, res smb2Result, sessionID uint64) []byte {
 	binary.LittleEndian.PutUint64(out[24:32], req.MessageID)
 	binary.LittleEndian.PutUint32(out[36:40], res.TreeID)
 	binary.LittleEndian.PutUint64(out[40:48], sessionID)
-	return append(out, body...)
+	dst = append(dst, body...)
+	return append(dst, res.Data...)
 }
 
 // joinSMB2Responses chains responses into one frame: every response but
@@ -159,13 +178,46 @@ func joinSMB2Responses(rs [][]byte) []byte {
 	for i, r := range rs {
 		start := len(out)
 		out = append(out, r...)
-		if i == len(rs)-1 || len(r) < smb2HeaderSize {
-			continue
+		if i < len(rs)-1 && len(r) >= smb2HeaderSize {
+			out = smb2Chain(out, start)
 		}
-		for len(out)%8 != 0 {
-			out = append(out, 0)
+	}
+	return out
+}
+
+// smb2Chain pads the response that starts at start, the last in out, to
+// 8 bytes and sets its NextCommand to its padded length: another follows.
+func smb2Chain(out []byte, start int) []byte {
+	for (len(out)-start)%8 != 0 {
+		out = append(out, 0)
+	}
+	binary.LittleEndian.PutUint32(out[start+20:start+24], uint32(len(out)-start))
+	return out
+}
+
+// smb2Answer is a command of a frame and what its handler decided.
+type smb2Answer struct {
+	req smb2Request
+	res smb2Result
+	sid uint64
+}
+
+// smb2ReplyFrame builds the reply to a frame's answers once, in one
+// buffer sized for them, with the transport's room before it
+// (writeFrame): a READ's bytes are copied once, from the file into it.
+func smb2ReplyFrame(answers []smb2Answer) []byte {
+	size := smbFrameRoom
+	for _, a := range answers {
+		size += smb2ResponseSize(a.res) + 7
+	}
+	out := make([]byte, smbFrameRoom, size)
+	last := -1
+	for _, a := range answers {
+		if last >= 0 {
+			out = smb2Chain(out, last)
 		}
-		binary.LittleEndian.PutUint32(out[start+20:start+24], uint32(len(out)-start))
+		last = len(out)
+		out = appendSMB2Response(out, a.req, a.res, a.sid)
 	}
 	return out
 }
@@ -234,6 +286,9 @@ type smb2Conn struct {
 	creds     smbCredentials
 	commands  []string // names in first-seen order, for the summary line
 	notServed []string
+	// readLeft is what the READs of the frame being answered may still
+	// serve: smb2MaxRead for the frame together.
+	readLeft uint64
 }
 
 func newSMB2Conn(t *smbTransport, tokenID string, id Identity, cfg smbConfig, report Reporter) *smb2Conn {
@@ -269,6 +324,7 @@ func serveSMB2(c *smb2Conn, first []byte) {
 	}()
 	frame := first
 	served := 0
+	var answers []smb2Answer
 	for {
 		if frame == nil {
 			f, err := c.t.readMsg(c.cfg.idle())
@@ -282,9 +338,10 @@ func serveSMB2(c *smb2Conn, first []byte) {
 		if !ok {
 			return
 		}
-		var out [][]byte
+		answers = answers[:0]
 		var prev *smb2Result
 		stop := false
+		c.readLeft = smb2MaxRead
 		for _, req := range reqs {
 			if served == smb2MaxRequests {
 				stop = true
@@ -294,7 +351,7 @@ func serveSMB2(c *smb2Conn, first []byte) {
 			c.seen(req.Command)
 			res := c.handle(req, prev)
 			if !res.NoReply {
-				out = append(out, smb2Response(req, res, c.responseSessionID(req)))
+				answers = append(answers, smb2Answer{req, res, c.responseSessionID(req)})
 			}
 			if req.Command != smb2Cancel {
 				// A CANCEL is no command a related one can follow.
@@ -305,8 +362,10 @@ func serveSMB2(c *smb2Conn, first []byte) {
 				break
 			}
 		}
-		if len(out) > 0 {
-			if err := c.t.writeMsg(joinSMB2Responses(out)); err != nil {
+		if len(answers) > 0 {
+			err := c.t.writeFrame(smb2ReplyFrame(answers))
+			clear(answers) // the bytes they point at are the reply's now
+			if err != nil {
 				return
 			}
 		}
