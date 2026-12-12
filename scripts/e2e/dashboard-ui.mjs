@@ -6,9 +6,11 @@
  */
 import {
   CONSOLE,
+  agentBeat,
   apiJson,
   dnsEvent,
   driveChannelToFailing,
+  enrollAgent,
   forwardIncident,
   gwFetch,
   httpEvent,
@@ -16,6 +18,7 @@ import {
   loginPage,
   makeReporter,
   requireKey,
+  uniqueHostname,
   waitForRateBudget,
 } from "./lib.mjs";
 
@@ -35,19 +38,23 @@ async function check(name, fn) {
 
 const browser = await launchBrowser();
 const page = await loginPage(browser);
+let target = null;
 try {
   // Seed our own attention state (other suites ack incidents and reset
   // failure counters, so leftovers are unreliable):
-  // - one pending deployment (against an offline agent, stays pending)
+  // - one pending deployment, against an agent of our own that beats once
+  //   (the API sends no deployment to an agent that has reported no
+  //   host-write record: 409 agent_too_old) and never again, so the
+  //   deployment is never delivered and the agent goes offline
   // - one high-severity unacked incident (dns)
   // - one failing channel (live dispatch failure against a dead port)
-  const agents = await apiJson("/api/v1/agents");
-  const target = agents.find((a) => a.hostname === "dmz-honeypot-01") ?? agents[0];
+  target = await enrollAgent(uniqueHostname("e2e-dash-offline"));
+  await agentBeat(target);
   const tok = await apiJson("/api/v1/tokens", {
     method: "POST",
     body: JSON.stringify({ type: "web_bug", memo: `e2e-dash-${RUN}` }),
   });
-  await apiJson(`/api/v1/agents/${target.id}/deploy`, {
+  await apiJson(`/api/v1/agents/${target.agentId}/deploy`, {
     method: "POST",
     body: JSON.stringify({ token_id: tok.id, target_dir: "/tmp/f0-dash" }),
   });
@@ -73,9 +80,10 @@ try {
   });
 
   await check("attention card lists failing channels, offline agents, pending deploys, unacked high", async () => {
-    // The seeded agent never heartbeats, but it only counts as offline after
-    // two missed beats (2 × F0_AGENT_POLL_INTERVAL): straight after seeding
-    // it is still online. Wait for that instead of assuming it has passed.
+    // The seeded agent never heartbeats, and ours beat once at the start;
+    // an agent counts as offline only after two missed beats
+    // (2 × F0_AGENT_POLL_INTERVAL), so straight after a beat it is still
+    // online. Wait for that instead of assuming it has passed.
     const deadline = Date.now() + 180_000;
     while (!(await apiJson("/api/v1/agents")).some((a) => a.status !== "online")) {
       if (Date.now() > deadline) throw new Error("no agent went offline within 3 min");
@@ -200,6 +208,7 @@ try {
   });
 } finally {
   await browser.close();
+  if (target) await apiJson(`/api/v1/agents/${target.agentId}`, { method: "DELETE" }).catch(() => {});
 }
 
 if (summarize("dashboard UI checks") > 0) process.exit(1);

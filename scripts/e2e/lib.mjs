@@ -351,20 +351,38 @@ export async function agentReport(agent, tokenId, detail, severity = "high") {
   return (await res.json()).id;
 }
 
+/** The host-write record of an agent whose writer is ok and has written nothing. */
+export const HOST_WRITES_OK = { state: "ok", entries: 0 };
+
 /**
- * A heartbeat from `agent`. `sensors`, when given, is the state report:
+ * A heartbeat from `agent` as an agent with a create-only host writer sends
+ * it: every beat carries `host_writes` (`hostWrites`, the ok record unless
+ * another is given; null sends none, as a release before them, which clears
+ * the record). The API sends no deployment and no new planted file to an
+ * agent until it has reported one (409 agent_too_old): an agent a suite
+ * writes on beats once before. `extra` is merged into the body
+ * (`sensors`, `deployment_results`, `removal_results`, …). Answers the
+ * API's reply.
+ */
+export async function agentBeat(agent, extra = {}, hostWrites = HOST_WRITES_OK) {
+  const res = await fetchPaced(`${API}/api/v1/agent/heartbeat`, {
+    method: "POST",
+    headers: agentHeaders(agent),
+    body: JSON.stringify({ agent_id: agent.agentId, ...(hostWrites ? { host_writes: hostWrites } : {}), ...extra }),
+  });
+  if (!res.ok) throw new Error(`heartbeat: ${res.status} ${await res.text()}`);
+  return res.json();
+}
+
+/**
+ * A heartbeat from `agent`, with the ok host-write record (agentBeat).
+ * `sensors`, when given, is the state report:
  * `[{ id, kind, state: "running" | "failed", error?, panics }]`, ids as
  * the heartbeat's answer names them. Answers the API's reply (its
  * `sensors` list carries each sensor's id and kind).
  */
 export async function agentHeartbeat(agent, sensors) {
-  const res = await fetch(`${API}/api/v1/agent/heartbeat`, {
-    method: "POST",
-    headers: agentHeaders(agent),
-    body: JSON.stringify({ agent_id: agent.agentId, ...(sensors ? { sensors } : {}) }),
-  });
-  if (!res.ok) throw new Error(`heartbeat: ${res.status} ${await res.text()}`);
-  return res.json();
+  return agentBeat(agent, sensors ? { sensors } : {});
 }
 
 // ---------------------------------------------------------------------------

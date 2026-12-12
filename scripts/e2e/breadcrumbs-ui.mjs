@@ -28,6 +28,7 @@ import {
   API,
   CONSOLE,
   KEY,
+  agentBeat,
   agentReport,
   apiJson,
   builtConsoleUnderCsp,
@@ -84,25 +85,8 @@ const BROKEN = uniqueHostname("e2e-crumb-broken");
 /** Agent text with markup, a quote that would close an attribute, and length enough to be cut short. */
 const HOSTILE = `<img src=x onerror="window.__pwned=1"> "><script>window.__pwned=1</script> ${RUN} ${"z".repeat(140)}`;
 
-const HOST_WRITES_OK = { state: "ok", entries: 0 };
-
-function agentHeaders(agent) {
-  return { "content-type": "application/json", authorization: `Bearer ${agent.agentKey}`, "x-agent-id": agent.agentId };
-}
-
-/**
- * A heartbeat as an agent with host-write records sends it: every beat
- * carries `host_writes` (a beat without it clears the record to null).
- */
-async function beat(agent, extra = {}, hostWrites = HOST_WRITES_OK) {
-  const res = await fetchPaced(`${API}/api/v1/agent/heartbeat`, {
-    method: "POST",
-    headers: agentHeaders(agent),
-    body: JSON.stringify({ agent_id: agent.agentId, ...(hostWrites ? { host_writes: hostWrites } : {}), ...extra }),
-  });
-  if (!res.ok) throw new Error(`heartbeat: ${res.status} ${await res.text()}`);
-  return res.json();
-}
+/** A heartbeat with the host-write record (lib.mjs, agentBeat). */
+const beat = agentBeat;
 
 async function agentRow(agentId) {
   const a = (await apiJson("/api/v1/agents")).find((x) => x.id === agentId);

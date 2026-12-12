@@ -46,7 +46,10 @@ if (!existingKeys.some((k) => k.label === "demo-console")) {
   consoleKey = (await post("/api/v1/auth/keys", { label: "demo-console", role: "admin" })).key;
 }
 
-// 2. An agent for the dashboard/deployment checks.
+// 2. An enrolled agent that never heartbeats (the fleet lists it; it goes
+//    offline). It never reports a host-write record, so nothing is
+//    deployed to it: the API refuses that (409 agent_too_old), and a suite
+//    that needs a deployment enrolls an agent of its own (dashboard-ui).
 const agents = await api("/api/v1/agents");
 if (!agents.some((a) => a.hostname === "dmz-honeypot-01")) {
   const res = await fetch(`${API}/api/v1/agent/enroll`, {

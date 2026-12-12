@@ -447,8 +447,11 @@ async function stopApiB(child) {
   throw new Error(`port ${API_B_PORT} is still answering after the API was stopped`);
 }
 let apiB = startApiB("f0.db", PART_B_LOGS["part B API"]);
+// Vite itself, not `pnpm dev`: pnpm checks for its own version over the
+// network first, and in the private network namespace the e2e suites run
+// in it never starts (as lib.mjs starts vite for the built console).
 spawnLogged(
-  `pnpm dev --port ${VITE_B_PORT} --strictPort`,
+  `"${process.execPath}" node_modules/vite/bin/vite.js --port ${VITE_B_PORT} --strictPort`,
   path.join(repoRoot, "apps/web"),
   { F0_API_PORT: String(API_B_PORT) },
   PART_B_LOGS["part B console"],
