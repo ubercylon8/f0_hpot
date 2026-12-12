@@ -9,6 +9,7 @@ import type { Sealer } from "../sealing.js";
 import { passwordHmac, type BreadcrumbKey } from "./keys.js";
 import {
   BREADCRUMB_USERNAME,
+  breadcrumbPasswordComparable,
   breadcrumbsByTargetUser,
   findBreadcrumbByNtlmResponse,
   findBreadcrumbByPassword,
@@ -122,7 +123,15 @@ function plantableName(detail: Record<string, unknown>, capture: HashcatCapture 
  * A stored row as the incident's link, made by the shared incidentBreadcrumbLink;
  * throws on a row whose kind or state is not one the API knows, or a name alone off its target.
  */
-function linkOf(row: BreadcrumbRecord, proof: IncidentBreadcrumb["proof"], tokenId: string, ambiguous: boolean): IncidentBreadcrumb {
+type PasswordCheck = NonNullable<IncidentBreadcrumb["passwordCheck"]>;
+
+function linkOf(
+  row: BreadcrumbRecord,
+  proof: IncidentBreadcrumb["proof"],
+  tokenId: string,
+  ambiguous: boolean,
+  passwordCheck?: PasswordCheck,
+): IncidentBreadcrumb {
   return incidentBreadcrumbLink({
     id: row.id,
     kind: breadcrumbKindSchema.parse(row.kind),
@@ -131,6 +140,7 @@ function linkOf(row: BreadcrumbRecord, proof: IncidentBreadcrumb["proof"], token
     ambiguous,
     state: breadcrumbStateSchema.parse(row.state),
     onTarget: row.targetTokenId === tokenId,
+    ...(passwordCheck !== undefined ? { passwordCheck } : {}),
   });
 }
 
@@ -179,11 +189,13 @@ export function attribute(
 
     const line = input.secrets.find((s) => s.name === "hashcat")?.value;
     let capture: HashcatCapture | null = null;
+    // The rows the NTLM response was verified against (opened).
+    const ntlmChecked = new Set<string>();
     if (line !== undefined) {
       step = "ntlm";
       capture = parseHashcatLine(line);
       if (capture !== null) {
-        const row = findBreadcrumbByNtlmResponse(db, sealer, key, capture, input.tokenId, deps.verify ?? verifyNtlmResponse, warn);
+        const row = findBreadcrumbByNtlmResponse(db, sealer, key, capture, input.tokenId, deps.verify ?? verifyNtlmResponse, warn, ntlmChecked);
         if (row) return linkOf(row, "ntlm", input.tokenId, false);
       }
     }
@@ -193,7 +205,19 @@ export function attribute(
     if (name === null) return null;
     const rows = breadcrumbsByTargetUser(db, input.tokenId, name, 2);
     const first = rows[0];
-    return first === undefined ? null : linkOf(first, "username", input.tokenId, rows.length > 1);
+    if (first === undefined) return null;
+    // What the password check did against the breadcrumb named: compared
+    // (and so did not match), nothing to compare, or a credential captured
+    // that was never compared with this one's password (a line that did not
+    // parse; a row unusable, under another key, or whose password would not
+    // open), which may be the planted one.
+    const passwordCheck: PasswordCheck =
+      password === undefined && line === undefined
+        ? "nothing_captured"
+        : (password !== undefined && breadcrumbPasswordComparable(db, key, first.id)) || ntlmChecked.has(first.id)
+          ? "no_match"
+          : "not_checkable";
+    return linkOf(first, "username", input.tokenId, rows.length > 1, passwordCheck);
   } catch (err) {
     warn(`breadcrumb attribution failed at its ${step} step (${errorClass(err)}); the incident is recorded without a breadcrumb`);
     return null;

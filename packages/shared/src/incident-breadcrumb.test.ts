@@ -3,7 +3,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import { describe, expect, it } from "vitest";
-import { agentEventSchema, alertPayloadSchema, incidentBreadcrumbLink, incidentBreadcrumbSchema, incidentSchema } from "./index.js";
+import {
+  agentEventSchema,
+  alertPayloadSchema,
+  incidentBreadcrumbLink,
+  incidentBreadcrumbSchema,
+  incidentBreadcrumbSentence,
+  incidentSchema,
+} from "./index.js";
 
 const confirmed = {
   id: "brc_0123456789abcdef",
@@ -129,5 +136,59 @@ describe("an agent's stored event", () => {
     expect(agentEventSchema.safeParse({ ...agentEvent({}), detail: "x" }).success).toBe(false);
     expect(agentEventSchema.safeParse({ ...agentEvent({}), captured: [{ name: "password" }] }).success).toBe(false);
     expect(incidentSchema.safeParse({ ...base, event: { ...agentEvent({}), kind: "ssh" } }).success).toBe(false);
+  });
+});
+
+describe("the password check's outcome on a link", () => {
+  it("is carried by a user name link, never by a proof; an older link has none", () => {
+    for (const check of ["no_match", "nothing_captured", "not_checkable"] as const) {
+      expect(incidentBreadcrumbSchema.parse({ ...likely, passwordCheck: check }).passwordCheck).toBe(check);
+      expect(incidentBreadcrumbSchema.safeParse({ ...confirmed, passwordCheck: check }).success).toBe(false);
+    }
+    expect(incidentBreadcrumbSchema.safeParse({ ...likely, passwordCheck: "maybe" }).success).toBe(false);
+    expect(incidentBreadcrumbSchema.parse(likely).passwordCheck).toBeUndefined();
+  });
+  it("incidentBreadcrumbLink keeps it for a name and drops it for a proof", () => {
+    const { match: _m, confidence: _c, ...fields } = likely;
+    expect(incidentBreadcrumbLink({ ...fields, passwordCheck: "no_match" }).passwordCheck).toBe("no_match");
+    expect(incidentBreadcrumbLink({ ...fields, proof: "ntlm", passwordCheck: "no_match" })).not.toHaveProperty("passwordCheck");
+  });
+});
+
+describe("incidentBreadcrumbSentence", () => {
+  const text = (b: Parameters<typeof incidentBreadcrumbSentence>[0]) => {
+    const s = incidentBreadcrumbSentence(b);
+    return [s.subject, s.outcome, ...s.notes].join("; ");
+  };
+  const NAME = "The user name of breadcrumb ssh_config brc_0123456789abcdef (planted on ws01, agt_0123456789abcdef) was tried";
+  it("a proof: where the credential came from, and that the password matched", () => {
+    expect(incidentBreadcrumbSentence(confirmed)).toEqual({
+      subject: "Credential from breadcrumb ssh_config brc_0123456789abcdef planted on ws01 (agt_0123456789abcdef)",
+      outcome: "the password matched",
+      notes: [],
+    });
+    expect(incidentBreadcrumbSentence({ ...confirmed, proof: "ntlm" }).outcome).toBe("the password matched (NTLM response)");
+  });
+  it("a user name: what the check did, and no more", () => {
+    expect(text({ ...likely, passwordCheck: "no_match" })).toBe(`${NAME}; the password did not match the planted one`);
+    expect(text({ ...likely, passwordCheck: "nothing_captured" })).toBe(`${NAME}; no password was captured to check`);
+    const unchecked = `${NAME}; the password could not be checked against the planted one (treat as possibly the planted credential)`;
+    expect(text({ ...likely, passwordCheck: "not_checkable" })).toBe(unchecked);
+    // A link stored before the check was recorded: the weakest claim.
+    expect(text(likely)).toBe(unchecked);
+  });
+  it("then the notes: ambiguity, another honeypot, a state other than planted", () => {
+    expect(incidentBreadcrumbSentence({ ...likely, passwordCheck: "no_match", ambiguous: true, state: "abandoned" }).notes).toEqual([
+      "more than one breadcrumb had that user name on this target: the live one, else the newest, is named",
+      "breadcrumb abandoned",
+    ]);
+    expect(incidentBreadcrumbSentence({ ...confirmed, onTarget: false, state: "retired" }).notes).toEqual([
+      "used on another honeypot than its target",
+      "breadcrumb retired",
+    ]);
+  });
+  it("plain text, never markup; the values as given", () => {
+    const s = incidentBreadcrumbSentence({ ...confirmed, plantedOn: { agentId: "agt_1", hostname: "<b>x</b>" } });
+    expect(s.subject).toContain("planted on <b>x</b> (agt_1)");
   });
 });

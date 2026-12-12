@@ -953,11 +953,16 @@ export function registerTokenRoutes(
   );
 }
 
+/** Incidents whose unreadable link was logged already (storedBreadcrumb). */
+const warnedLinks = new Set<string>();
+const MAX_WARNED_LINKS = 1000;
+
 /**
  * An incident's stored breadcrumb link as the read shapes give it: checked
  * against the shared schema (keys it does not name are dropped), null when
  * there is none or the stored value is not one; that is logged with the
- * incident's id and the checks that failed.
+ * incident's id and the checks that failed, once per incident while the
+ * process runs (list reads would repeat it on every page).
  */
 function storedBreadcrumb(value: unknown, incidentId: string, log: { warn: (msg: string) => void }): IncidentBreadcrumb | null {
   if (value === null || value === undefined) return null;
@@ -968,7 +973,12 @@ function storedBreadcrumb(value: unknown, incidentId: string, log: { warn: (msg:
     .slice(0, 3)
     .map((i) => `${i.path.length > 0 ? i.path.join(".") : "link"}: ${i.code === "custom" ? i.message : i.code}`)
     .join("; ");
-  log.warn(`incident ${incidentId}: its stored breadcrumb link is not one (${reasons}); answered as none`);
+  if (!warnedLinks.has(incidentId)) {
+    // Bounded: past the cap it starts over, and an incident may be named again.
+    if (warnedLinks.size >= MAX_WARNED_LINKS) warnedLinks.clear();
+    warnedLinks.add(incidentId);
+    log.warn(`incident ${incidentId}: its stored breadcrumb link is not one (${reasons}); answered as none`);
+  }
   return null;
 }
 

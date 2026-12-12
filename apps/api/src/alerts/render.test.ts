@@ -258,14 +258,11 @@ describe("an incident whose credential came from a breadcrumb says where it was 
   };
   const LINE = "Credential from breadcrumb ssh_config brc_0a1b planted on ws01 (agt_0a1b); the password matched";
   const hook = (a: AlertPayload) => fetched((x) => webhookSender.send({ url: "http://hook" }, x), a);
-  const likelyLink = { ...link, match: "username", proof: "username", confidence: "likely" } as const;
-  const likely: AlertPayload = {
-    ...crumb,
-    severity: "high",
-    breadcrumb: likelyLink,
-    event: { ...incident.event, captured: [{ name: "password", length: 12 }] } as AlertPayload["event"],
-  };
-  const LIKELY = "The user name of breadcrumb ssh_config brc_0a1b (planted on ws01, agt_0a1b) was tried; the password was not the planted one";
+  const likelyLink = { ...link, match: "username", proof: "username", confidence: "likely", passwordCheck: "no_match" } as const;
+  const likely: AlertPayload = { ...crumb, severity: "high", breadcrumb: likelyLink };
+  const NAME = "The user name of breadcrumb ssh_config brc_0a1b (planted on ws01, agt_0a1b) was tried";
+  const LIKELY = `${NAME}; the password did not match the planted one`;
+  const UNCHECKED = `${NAME}; the password could not be checked against the planted one (treat as possibly the planted credential)`;
 
   it("breadcrumbLine says which breadcrumb, where and by which proof; null without one", () => {
     expect(breadcrumbLine(crumb)).toBe(LINE);
@@ -275,22 +272,20 @@ describe("an incident whose credential came from a breadcrumb says where it was 
       `${LINE} (NTLM response); used on another honeypot than its target; breadcrumb retired`,
     );
   });
-  it("a user name match says only what is known: the name was tried, the password was not the planted one", () => {
+  it("a user name match says only what the password check did", () => {
     expect(breadcrumbLine(likely)).toBe(LIKELY);
     expect(breadcrumbLine({ ...likely, breadcrumb: { ...likelyLink, ambiguous: true, state: "abandoned" } })).toBe(
       `${LIKELY}; more than one breadcrumb had that user name on this target: the live one, else the newest, is named; breadcrumb abandoned`,
     );
-    // An NTLM response checked: the same.
-    expect(breadcrumbLine({ ...likely, event: { ...likely.event, captured: [{ name: "hashcat", length: 300 }] } as AlertPayload["event"] })).toBe(LIKELY);
-    // Nothing captured to check (an http_login form, an SMB capture it could not report).
-    const { captured: _c, ...rest } = likely.event as unknown as Record<string, unknown>;
-    const bare = rest as unknown as AlertPayload["event"];
-    expect(breadcrumbLine({ ...likely, event: bare })).toBe(
-      "The user name of breadcrumb ssh_config brc_0a1b (planted on ws01, agt_0a1b) was tried; no password was captured to check",
+    expect(breadcrumbLine({ ...likely, breadcrumb: { ...likelyLink, passwordCheck: "nothing_captured" } })).toBe(
+      `${NAME}; no password was captured to check`,
     );
-    for (const line of [breadcrumbLine(likely), breadcrumbLine({ ...likely, event: bare })]) {
-      expect(line).not.toMatch(/credential from|matched|likely/i);
-    }
+    expect(breadcrumbLine({ ...likely, breadcrumb: { ...likelyLink, passwordCheck: "not_checkable" } })).toBe(UNCHECKED);
+    // A link stored before the check was recorded: the weakest claim.
+    const { passwordCheck: _p, ...older } = likelyLink;
+    expect(breadcrumbLine({ ...likely, breadcrumb: older })).toBe(UNCHECKED);
+    // The event's captured list no longer decides it.
+    expect(breadcrumbLine({ ...likely, event: { ...likely.event, captured: [] } as AlertPayload["event"] })).toBe(LIKELY);
   });
   it("every channel's text says it so; the machine fields are those of any link", async () => {
     const text = (await emailSent(likely)).text.split("\n");
@@ -305,6 +300,13 @@ describe("an incident whose credential came from a breadcrumb says where it was 
     for (const out of [(await emailSent(likely)).text, m, line, JSON.stringify(await es(likely))]) {
       expect(out).not.toMatch(/credential from breadcrumb|the password matched|likely: the user name matched/i);
     }
+    const unchecked: AlertPayload = { ...likely, breadcrumb: { ...likelyLink, passwordCheck: "not_checkable" } };
+    const uText = (await emailSent(unchecked)).text.split("\n");
+    expect(uText[uText.indexOf("Reported by agent srv02 (agt_0c2d)") + 1]).toBe(UNCHECKED);
+    expect((await syslogMessage(unchecked)).endsWith(`; ${UNCHECKED}`)).toBe(true);
+    expect(((await loki(unchecked)) as { streams: { values: string[][] }[] }).streams[0]!.values[0]![1]).toContain(`; ${UNCHECKED}`);
+    expect(await es(unchecked)).toMatchObject({ message: UNCHECKED, breadcrumb: { passwordCheck: "not_checkable" } });
+    expect(await hook(unchecked)).toMatchObject({ breadcrumb: { passwordCheck: "not_checkable" } });
   });
   it("email and syslog put it after the reporting agent; one line whatever the host name holds", async () => {
     const text = (await emailSent(crumb)).text.split("\n");

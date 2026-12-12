@@ -438,7 +438,7 @@ describe("attribution at ingest", () => {
     expect(onTarget.severity).toBe("high");
     expectLink(onTarget.breadcrumb, { id: crumb.id, match: "username", proof: "username", confidence: "likely", ambiguous: false, onTarget: true });
     const said = renderText(alertsOf(s.db, onTarget.id)[0]!);
-    expect(said).toContain(`The user name of breadcrumb credentials_note ${crumb.id} (planted on ws01, ${s.a.agentId}) was tried; the password was not the planted one`);
+    expect(said).toContain(`The user name of breadcrumb credentials_note ${crumb.id} (planted on ws01, ${s.a.agentId}) was tried; the password did not match the planted one`);
     expect(said).not.toContain("Credential from breadcrumb");
     const elsewhere = await incident(s, await reported(s.b, s.bSmbNoShare, smbAttempt("svc_files", v2Line(wrong(), "svc_files"))));
     expect(elsewhere.severity).toBe("high");
@@ -884,6 +884,46 @@ describe("the intruder and the insider", () => {
     expect(work).toEqual({ hmac: 0, verify: 0 });
   });
 
+  it("a user name link says what the password check did: no match, nothing captured, or could not check", async () => {
+    const s = await setup();
+    const client = (s.db as unknown as { $client: Database.Database }).$client;
+    const unusable = (id: string) => client.prepare("UPDATE breadcrumbs SET password_unusable = 'hmac_mismatch' WHERE id = ?").run(id);
+    const ssh = await plant(s, { kind: "ssh_config", target: { agentId: s.b.agentId, tokenId: s.bSsh } });
+    const sshMarked = await plant(s, { kind: "ssh_config", target: { agentId: s.b.agentId, tokenId: s.bSsh } });
+    const smb = await plant(s, { target: { agentId: s.b.agentId, tokenId: s.bSmb }, username: "svc_files" });
+    const smbMarked = await plant(s, { target: { agentId: s.b.agentId, tokenId: s.bSmb }, username: "svc_two" });
+    const smbSealed = await plant(s, { target: { agentId: s.b.agentId, tokenId: s.bSmb }, username: "svc_three" });
+    unusable(sshMarked.id);
+    unusable(smbMarked.id);
+    // A sealed password that does not open: another row's, under the wrong AAD.
+    client.prepare("UPDATE breadcrumbs SET password = (SELECT password FROM breadcrumbs WHERE id = ?) WHERE id = ?").run(smb.id, smbSealed.id);
+    const NO_MATCH = "the password did not match the planted one";
+    const NOTHING = "no password was captured to check";
+    const UNCHECKED = "the password could not be checked against the planted one (treat as possibly the planted credential)";
+    const cases: [string, string, { id: string }, Record<string, unknown>, "no_match" | "nothing_captured" | "not_checkable", string][] = [
+      ["ssh, wrong password", s.bSsh, ssh, sshAttempt(ssh.username, wrong()), "no_match", NO_MATCH],
+      ["ssh, no password", s.bSsh, ssh, { event: "credential_attempt", user: ssh.username, auth: "password" }, "nothing_captured", NOTHING],
+      // The reviewer's case: the real password, its row unusable.
+      ["ssh, row unusable, the real password", s.bSsh, sshMarked, sshAttempt(sshMarked.username, sshMarked.password), "not_checkable", UNCHECKED],
+      ["ntlm, wrong password", s.bSmb, smb, smbAttempt("svc_files", v2Line(wrong(), "svc_files")), "no_match", NO_MATCH],
+      ["ntlm, no line", s.bSmb, smb, { sensor: "smb", event: "ntlm_credentials", username: "svc_files", domain: "WORKGROUP", host: "kali" }, "nothing_captured", NOTHING],
+      ["ntlm, a line that does not parse", s.bSmb, smb, smbAttempt("svc_files", v2Line(smb.password, "svc_files").slice(0, 40)), "not_checkable", UNCHECKED],
+      ["ntlm, row unusable, the real password", s.bSmb, smbMarked, smbAttempt("svc_two", v2Line(smbMarked.password, "svc_two")), "not_checkable", UNCHECKED],
+      ["ntlm, sealed password does not open, the real one", s.bSmb, smbSealed, smbAttempt("svc_three", v2Line(smbSealed.password, "svc_three")), "not_checkable", UNCHECKED],
+    ];
+    let n = 0;
+    for (const [what, token, crumb, detail, check, words] of cases) {
+      const inc = await incident(s, await reported(s.b, token, detail, { ip: `198.51.100.${++n}` }));
+      expect(inc.severity, what).toBe("high");
+      expectLink(inc.breadcrumb, { id: crumb.id, match: "username", passwordCheck: check });
+      const alert = alertsOf(s.db, inc.id)[0];
+      expect(alert?.breadcrumb?.passwordCheck, what).toBe(check);
+      const text = renderText(alert!);
+      expect(text, what).toContain(`was tried; ${words}`);
+      for (const other of [NO_MATCH, NOTHING, UNCHECKED].filter((x) => x !== words)) expect(text, what).not.toContain(other);
+    }
+  });
+
   it("a stored SSH, RDP and SMB incident, linked, parse with the shared incidentSchema", async () => {
     const s = await setup();
     const ssh = await plant(s, { kind: "ssh_config", target: { agentId: s.b.agentId, tokenId: s.bSsh } });
@@ -920,8 +960,11 @@ describe("the intruder and the insider", () => {
     expect((list.json() as { id: string; breadcrumb: unknown }[]).find((r) => r.id === id)?.breadcrumb).toBeNull();
     const byToken = await s.app.inject({ method: "GET", url: `/api/v1/tokens/${s.bSsh}/incidents`, headers: s.admin });
     expect((byToken.json() as { id: string; breadcrumb: unknown }[]).find((r) => r.id === id)?.breadcrumb).toBeNull();
+    // Read again: still none, and the warning is not repeated.
+    expect((await incident(s, id)).breadcrumb).toBeNull();
+    await s.app.inject({ method: "GET", url: "/api/v1/incidents", headers: s.admin });
     const lines = s.log().split("\n").filter((l) => l.includes(id) && l.includes("breadcrumb link"));
-    expect(lines.length).toBeGreaterThanOrEqual(3);
+    expect(lines).toHaveLength(1);
     expect(lines[0]).toContain("match, proof and confidence disagree");
     expect(s.log()).not.toContain("ws09");
   });
@@ -1027,7 +1070,7 @@ describe("the intruder and the insider", () => {
     const client = (s.db as unknown as { $client: Database.Database }).$client;
     client.prepare("UPDATE breadcrumbs SET password = (SELECT password FROM breadcrumbs WHERE id = ?) WHERE id = ?").run(crumb.id, smb.id);
     const broken = await incident(s, await reported(s.b, s.bSmb, smbAttempt("svc_files", v2Line(smb.password, "svc_files"))));
-    expectLink(broken.breadcrumb, { id: smb.id, match: "username" });
+    expectLink(broken.breadcrumb, { id: smb.id, match: "username", passwordCheck: "not_checkable" });
     expect(s.log()).toContain(`breadcrumb ${smb.id}: its sealed password does not open`);
     expect(s.log()).not.toContain(smb.password);
   });

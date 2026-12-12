@@ -172,6 +172,15 @@ export const SEVERITY_RANK: Record<IncidentSeverity, number> = { low: 0, medium:
  *   credential was copied before.
  * - `onTarget`: whether the honeypot the credential was used on is the one
  *   the breadcrumb names.
+ * - `passwordCheck` (a user-name link only): what the password check did
+ *   against this breadcrumb. `no_match`: a captured password or NTLM
+ *   response was compared with its password and did not match.
+ *   `nothing_captured`: the event carried neither. `not_checkable`: one was
+ *   captured but could not be compared with this breadcrumb's password (the
+ *   NTLM line did not parse; the row is marked unusable, under a retired
+ *   HMAC key, or its sealed password would not open), so it may be the
+ *   planted credential. Absent from a link stored before it was recorded:
+ *   read it as `not_checkable`, the weakest claim.
  */
 export const incidentBreadcrumbSchema = z
   .object({
@@ -185,11 +194,12 @@ export const incidentBreadcrumbSchema = z
     ambiguous: z.boolean(),
     state: breadcrumbStateSchema,
     onTarget: z.boolean(),
+    passwordCheck: z.enum(["no_match", "nothing_captured", "not_checkable"]).optional(),
   })
   .refine(
     (b) =>
       b.match === "password"
-        ? b.proof !== "username" && b.confidence === "confirmed" && !b.ambiguous
+        ? b.proof !== "username" && b.confidence === "confirmed" && !b.ambiguous && b.passwordCheck === undefined
         : b.proof === "username" && b.confidence === "likely" && b.onTarget,
     "match, proof and confidence disagree",
   );
@@ -198,17 +208,68 @@ export type IncidentBreadcrumb = z.infer<typeof incidentBreadcrumbSchema>;
 /**
  * A link from what was found: `match` and `confidence` derived from
  * `proof` (a password or an NTLM response: `password`, `confirmed`; the
- * name alone: `username`, `likely`), and a password proof never ambiguous.
- * Throws (ZodError) when the result is no link: a name alone off its target.
+ * name alone: `username`, `likely`); a password proof never ambiguous and
+ * without `passwordCheck` (it matched). Throws (ZodError) when the result
+ * is no link: a name alone off its target.
  */
 export function incidentBreadcrumbLink(fields: Omit<IncidentBreadcrumb, "match" | "confidence">): IncidentBreadcrumb {
   const byName = fields.proof === "username";
+  const { passwordCheck, ...rest } = fields;
   return incidentBreadcrumbSchema.parse({
-    ...fields,
+    ...rest,
     match: byName ? "username" : "password",
     confidence: byName ? "likely" : "confirmed",
     ambiguous: byName && fields.ambiguous,
+    ...(byName && passwordCheck !== undefined ? { passwordCheck } : {}),
   });
+}
+
+/** A link said in words: `subject`, `outcome`, then each of `notes`, joined by "; " for one line. */
+export interface IncidentBreadcrumbSentence {
+  /**
+   * Which breadcrumb, where it was planted, and what was used: "Credential
+   * from breadcrumb <kind> <id> planted on <host> (<agent id>)" for a
+   * proof; "The user name of breadcrumb <kind> <id> (planted on <host>,
+   * <agent id>) was tried" for a name.
+   */
+  subject: string;
+  /** What the password check found, no more than it knows. */
+  outcome: string;
+  /** Further facts, each a clause: ambiguity, another honeypot, the state when not planted. */
+  notes: string[];
+}
+
+/**
+ * The words for an incident's breadcrumb link, shared by the API's alerts
+ * and the console. Plain strings, no markup; the values are used as given,
+ * so the caller makes them safe for where they go (the API passes the host
+ * name through its hostLabel first). A user-name link says what the
+ * password check did (`passwordCheck`; none recorded reads as could not be
+ * checked): never that a password was not the planted one unless it was
+ * compared with it.
+ */
+export function incidentBreadcrumbSentence(link: IncidentBreadcrumb): IncidentBreadcrumbSentence {
+  const notes: string[] = [];
+  let subject: string;
+  let outcome: string;
+  if (link.match === "password") {
+    subject = `Credential from breadcrumb ${link.kind} ${link.id} planted on ${link.plantedOn.hostname} (${link.plantedOn.agentId})`;
+    outcome = link.proof === "ntlm" ? "the password matched (NTLM response)" : "the password matched";
+  } else {
+    subject = `The user name of breadcrumb ${link.kind} ${link.id} (planted on ${link.plantedOn.hostname}, ${link.plantedOn.agentId}) was tried`;
+    outcome =
+      link.passwordCheck === "no_match"
+        ? "the password did not match the planted one"
+        : link.passwordCheck === "nothing_captured"
+          ? "no password was captured to check"
+          : "the password could not be checked against the planted one (treat as possibly the planted credential)";
+    if (link.ambiguous) {
+      notes.push("more than one breadcrumb had that user name on this target: the live one, else the newest, is named");
+    }
+  }
+  if (!link.onTarget) notes.push("used on another honeypot than its target");
+  if (link.state !== "planted") notes.push(`breadcrumb ${link.state}`);
+  return { subject, outcome, notes };
 }
 
 export const incidentSchema = z.object({
