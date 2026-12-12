@@ -534,6 +534,10 @@ export function migrate(db: Db): void {
   // one): the credentials file's version changes with every arming, even two
   // in one millisecond with one key id (cloud/store.ts, cloudFileVersion).
   addColumnIfMissing(client, "cloud_decoys", "arm_nonce", "arm_nonce TEXT");
+  // The arm nonce of the key a sensor's decoy file last carried to an agent
+  // (no secret): that key is held from every breadcrumb (cloud/store.ts,
+  // cloudKeyServed). Null in a row from before it: never served.
+  addColumnIfMissing(client, "cloud_decoys", "served_nonce", "served_nonce TEXT");
   // The provider's identity of each verified cloud event recorded (defined,
   // read and written only in cloud/store.ts): a digest, no secret. It goes
   // with its incident; the unique index is the duplicate lookup at ingest.

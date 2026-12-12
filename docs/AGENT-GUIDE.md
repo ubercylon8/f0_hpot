@@ -853,7 +853,9 @@ directory, and anything in `.aws/cli` or `.azure/cliextensions`, is
 refused `denied`, for a breadcrumb as for any file the console writes:
 each would run code or a command on the next call of the AWS or Azure
 command-line tool. The plant is refused `409 cloud_token_in_use` while any
-agent's sensor serves the token as a decoy file. A cloud breadcrumb is not
+agent's sensor serves the token as a decoy file, and once a decoy file
+carried the armed key to an agent, until the token is armed with a new
+key (the file removed or not; the same key armed again stays held). A cloud breadcrumb is not
 sent to the agent while its cloud token is paused or revoked (the
 breadcrumbs list says why); one already planted stays planted and
 watched. When the agent refuses a cloud breadcrumb before writing

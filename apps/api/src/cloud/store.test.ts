@@ -468,6 +468,7 @@ describe("the migration", () => {
       "armed_at",
       "created_at",
       "arm_nonce",
+      "served_nonce",
     ]);
     expect(c.pragma("foreign_key_list(cloud_decoys)")).toEqual([]);
     const sealer = initSealing(db, { F0_MASTER_KEY: masterKey() }, NOW);
@@ -495,6 +496,7 @@ const GUARD_ALLOWED_LINES: Record<string, RegExp[]> = {
   "db/index.ts": [
     /^\s*CREATE TABLE IF NOT EXISTS cloud_decoys \($/,
     /^\s*addColumnIfMissing\(client, "cloud_decoys", "arm_nonce", "arm_nonce TEXT"\);$/,
+    /^\s*addColumnIfMissing\(client, "cloud_decoys", "served_nonce", "served_nonce TEXT"\);$/,
   ],
   "sealed-columns.ts": [/^\s*textColumn\("cloud_decoys", "(?:ingest_secret|key_secret)", "token_id"\),$/],
 };

@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import { randomBytes } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNotNull, sql } from "drizzle-orm";
 import { sqliteTable, text } from "drizzle-orm/sqlite-core";
 import {
   awsArmSchema,
@@ -74,6 +74,11 @@ import { aadFor, SealError, type Sealer } from "../sealing.js";
  * - `arm_nonce`: 16 random bytes, hex, drawn at each arming (never from the
  *   key): part of the credentials file's version (cloudFileVersion). Null
  *   in a row armed before it existed.
+ * - `served_nonce`: the arm nonce (empty for a row armed before nonces) of
+ *   the key last carried to an agent in a sensor's decoy file
+ *   (noteCloudKeyServed). While it is the current arm nonce the key was
+ *   served, and no breadcrumb may carry it (cloudKeyServed): one key, one
+ *   place, for good. Null: never served (also a row from before it).
  */
 const cloudDecoys = sqliteTable("cloud_decoys", {
   tokenId: text("token_id").primaryKey(),
@@ -86,6 +91,7 @@ const cloudDecoys = sqliteTable("cloud_decoys", {
   armedAt: text("armed_at"),
   createdAt: text("created_at").notNull(),
   armNonce: text("arm_nonce"),
+  servedNonce: text("served_nonce"),
 });
 
 const ingestAad = (tokenId: string) => aadFor("cloud_decoys", "ingest_secret", tokenId);
@@ -192,17 +198,69 @@ export function armCloudDecoy(db: DbOrTx, sealer: Sealer, tokenId: string, key: 
     fields = { keyId: parsed.data.clientId, secret: parsed.data.clientSecret, tenantId: parsed.data.tenantId };
   }
   if (cloudTokenBacked(db, tokenId)) return "key_in_use";
+  const armNonce = randomBytes(16).toString("hex");
   db.update(cloudDecoys)
     .set({
       keyId: fields.keyId,
       keySecret: sealer.seal(fields.secret, keyAad(tokenId)),
       tenantId: fields.tenantId,
       armedAt: now.toISOString(),
-      armNonce: randomBytes(16).toString("hex"),
+      armNonce,
+      // A key served as a decoy file stays held when the same key (id and
+      // secret) is armed again: only a new key frees the token.
+      ...(sameKeyServed(db, sealer, tokenId, fields) ? { servedNonce: armNonce } : {}),
     })
     .where(eq(cloudDecoys.tokenId, tokenId))
     .run();
   return "armed";
+}
+
+/**
+ * Whether the key armed now on the token was served (cloudKeyServed) and
+ * is the key `fields` names: the same key id and the same secret. A stored
+ * secret that does not open is taken as the same (the key stays held).
+ */
+function sameKeyServed(db: DbOrTx, sealer: Sealer, tokenId: string, fields: { keyId: string; secret: string }): boolean {
+  if (!cloudKeyServed(db, tokenId)) return false;
+  const row = db
+    .select({ keyId: cloudDecoys.keyId, keySecret: cloudDecoys.keySecret })
+    .from(cloudDecoys)
+    .where(eq(cloudDecoys.tokenId, tokenId))
+    .get();
+  if (row === undefined || row.keyId !== fields.keyId || row.keySecret === null) return false;
+  try {
+    return secretEquals(sealer.open(row.keySecret, keyAad(tokenId)), fields.secret);
+  } catch (err) {
+    if (err instanceof SealError) return true;
+    throw err;
+  }
+}
+
+/**
+ * A sensor's decoy file carries the token's armed key to an agent now (the
+ * heartbeat answer has its bytes): the arm nonce of that key is recorded
+ * (`served_nonce`). Call it in the same synchronous step as the file is
+ * rendered, so the nonce is that of the key in it.
+ */
+export function noteCloudKeyServed(db: DbOrTx, tokenId: string): void {
+  db.update(cloudDecoys)
+    .set({ servedNonce: sql`coalesce(${cloudDecoys.armNonce}, '')` })
+    .where(and(eq(cloudDecoys.tokenId, tokenId), isNotNull(cloudDecoys.keyId)))
+    .run();
+}
+
+/**
+ * Whether the key armed now on the token was ever carried to an agent in a
+ * sensor's decoy file: it may have been taken from there, so no breadcrumb
+ * may carry it (routes/breadcrumbs.ts). Only arming a new key ends it.
+ */
+export function cloudKeyServed(db: DbOrTx, tokenId: string): boolean {
+  const row = db
+    .select({ armNonce: cloudDecoys.armNonce, servedNonce: cloudDecoys.servedNonce, keyId: cloudDecoys.keyId })
+    .from(cloudDecoys)
+    .where(eq(cloudDecoys.tokenId, tokenId))
+    .get();
+  return row !== undefined && row.keyId !== null && row.servedNonce !== null && row.servedNonce === (row.armNonce ?? "");
 }
 
 // ---------------------------------------------------------------------------

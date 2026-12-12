@@ -13,7 +13,7 @@ import {
 } from "@f0/deception-shared";
 import { getTokenType, isCloudTokenType } from "@f0/deception-tokens-core";
 import type { DbOrTx } from "./alerts/outbox.js";
-import { cloudCredentialsFile, cloudFileVersion } from "./cloud/store.js";
+import { cloudCredentialsFile, cloudFileVersion, noteCloudKeyServed } from "./cloud/store.js";
 import type { Db } from "./db/index.js";
 import { agentSensors, tokenFiles, tokens } from "./db/schema.js";
 import { SealError, type Sealer } from "./sealing.js";
@@ -475,7 +475,17 @@ export function deliverSensorConfig(
       const { tokenId, tokenType } = p;
       // Read (a cloud key opened) only if it goes, in the same synchronous
       // step, so still the version p.version.
-      owed.push({ file, length: 4 * Math.ceil(measured.size / 3), load: () => fileToPlant(db, sealer, tokenId, tokenType) });
+      owed.push({
+        file,
+        length: 4 * Math.ceil(measured.size / 3),
+        load: () => {
+          const data = fileToPlant(db, sealer, tokenId, tokenType);
+          // The bytes go to the agent: a cloud key carried in them is served
+          // (held from every breadcrumb until a new key is armed).
+          if (data !== null && isCloudTokenType(tokenType)) noteCloudKeyServed(db, tokenId);
+          return data;
+        },
+      });
     }
   }
   return { config: { ...config, files }, undelivered, owed };

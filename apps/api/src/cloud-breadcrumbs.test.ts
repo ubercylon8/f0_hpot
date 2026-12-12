@@ -22,7 +22,13 @@ import {
 } from "@f0/deception-shared";
 import type { Db } from "./db/index.js";
 import { auditLog } from "./db/schema.js";
-import { CLOUD_PLANT_MESSAGES, CLOUD_REVEAL_GONE, CLOUD_REVEAL_RELEASED, cloudTokenServedMessage } from "./routes/breadcrumbs.js";
+import {
+  CLOUD_KEY_SERVED_MESSAGE,
+  CLOUD_PLANT_MESSAGES,
+  CLOUD_REVEAL_GONE,
+  CLOUD_REVEAL_RELEASED,
+  cloudTokenServedMessage,
+} from "./routes/breadcrumbs.js";
 import { cloudTokenCarriedMessage } from "./routes/agents.js";
 import { cloudTokenInactiveReason } from "./breadcrumbs/deliver.js";
 import { CLOUD_REFUSAL_MESSAGES } from "./routes/cloud.js";
@@ -163,8 +169,8 @@ function plant(s: Stack, body: Record<string, unknown>, headers: Record<string, 
   return inject(s, { method: "POST", url: `/api/v1/agents/${agentId}/breadcrumbs`, headers, payload: body });
 }
 
-async function planted(s: Stack, body: Record<string, unknown>): Promise<Breadcrumb> {
-  const res = await plant(s, body);
+async function planted(s: Stack, body: Record<string, unknown>, headers: Record<string, string> = s.admin, agentId: string = s.a.agentId): Promise<Breadcrumb> {
+  const res = await plant(s, body, headers, agentId);
   expect(res.statusCode, res.body).toBe(201);
   return breadcrumbSchema.parse(res.json());
 }
@@ -840,7 +846,7 @@ describe("one key, one place: a breadcrumb and a sensor's decoy file never carry
     expect((await share(s, cloud.id, b)).statusCode).toBe(200);
   });
 
-  it("a plant may not carry a token any sensor's decoy file names; once the file is gone it may", async () => {
+  it("a plant may not carry a token any sensor's decoy file names; once the file is gone, a key never delivered may be planted", async () => {
     const s = await setup();
     const cloud = await armedToken(s, "aws");
     const b = await agentFixture(s.app, { hostname: "ws02", admin: s.admin });
@@ -852,12 +858,108 @@ describe("one key, one place: a breadcrumb and a sensor's decoy file never carry
     expect(breadcrumbCount(s.db)).toBe(0);
     // Its own agent too.
     expect((await plant(s, cloudPlant(cloud.id), s.admin, b.agentId)).statusCode).toBe(409);
+    // Heartbeats that carried no bytes of it (an agent too old for decoy files, then one that says it holds the
+    // file already): never served by this server.
+    const beat = await heartbeat(s, b);
+    const listed = (beat.sensors.find((x) => x.kind === "smb")?.config["files"] ?? []) as { sha256?: string; data?: string }[];
+    expect(listed[0]?.sha256).toMatch(/^[0-9a-f]{64}$/);
+    const held = await heartbeat(s, b, { decoy_have: [listed[0]!.sha256] });
+    for (const answer of [beat, held]) {
+      const files = (answer.sensors.find((x) => x.kind === "smb")?.config["files"] ?? []) as { data?: string }[];
+      expect(files.every((f) => f.data === undefined)).toBe(true);
+    }
     // The sensor's file removed (another token's file in its place): the plant goes through, and the token is the breadcrumb's.
     expect((await noSensors(s, b)).statusCode).toBe(200);
     const other = await armedToken(s, "aws");
     expect((await share(s, other.id, b)).statusCode).toBe(200);
     expect((await plant(s, cloudPlant(cloud.id))).statusCode).toBe(201);
     expect((await share(s, cloud.id, b)).statusCode).toBe(409);
+  });
+
+  it("a token saved in a sensor while not armed, then armed after the file is gone, was never served", async () => {
+    const s = await setup();
+    const id = await mkToken(s, "aws_keys");
+    const b = await agentFixture(s.app, { hostname: "ws02", admin: s.admin });
+    await heartbeat(s, b);
+    expect((await share(s, id, b)).statusCode).toBe(200);
+    await heartbeat(s, b, { decoy_have: [] });
+    expect((await noSensors(s, b)).statusCode).toBe(200);
+    expect((await arm(s, id, awsArm())).statusCode).toBe(200);
+    expect((await plant(s, cloudPlant(id))).statusCode).toBe(201);
+  });
+
+  it("a key a sensor delivered stays held after its file is gone, through a re-arm with the same key, until a new key is armed", async () => {
+    const s = await setup();
+    const cloud = await armedToken(s, "aws");
+    const b = await agentFixture(s.app, { hostname: "ws02", admin: s.admin });
+    await heartbeat(s, b);
+    expect((await share(s, cloud.id, b)).statusCode).toBe(200);
+    // The heartbeat that carries the file's bytes serves the key.
+    const beat = await heartbeat(s, b, { decoy_have: [] });
+    const smb = beat.sensors.find((x) => x.kind === "smb");
+    const files = (smb?.config["files"] ?? []) as { data?: string }[];
+    expect(files.map((f) => (f.data ? Buffer.from(f.data, "base64").toString() : "")).join("|")).toContain(cloud.secret);
+    expect((await noSensors(s, b)).statusCode).toBe(200);
+    // On another host, or the same: refused, the file being gone.
+    for (const agent of [s.a.agentId, b.agentId]) {
+      const res = await plant(s, cloudPlant(cloud.id), s.admin, agent);
+      expect(res.statusCode).toBe(409);
+      expect(res.json()).toEqual({ error: "cloud_token_in_use", message: CLOUD_KEY_SERVED_MESSAGE });
+      expect(res.body).not.toContain(cloud.secret);
+    }
+    // The same key armed again: still the key that was served.
+    expect((await arm(s, cloud.id, cloud.key)).statusCode).toBe(200);
+    expect((await plant(s, cloudPlant(cloud.id))).json()).toEqual({ error: "cloud_token_in_use", message: CLOUD_KEY_SERVED_MESSAGE });
+    // The same key id with another secret is a new key (as a new client secret of one Azure app is).
+    const sameId = { ...awsArm(), accessKeyId: cloud.key.accessKeyId };
+    expect((await arm(s, cloud.id, sameId)).statusCode).toBe(200);
+    expect((await plant(s, cloudPlant(cloud.id))).statusCode).toBe(201);
+    expect(breadcrumbCount(s.db)).toBe(1);
+  });
+
+  it("a new key armed after a delivery frees the token; a row from before the column was never served", async () => {
+    const s = await setup();
+    const cloud = await armedToken(s, "aws");
+    const b = await agentFixture(s.app, { hostname: "ws02", admin: s.admin });
+    await heartbeat(s, b);
+    expect((await share(s, cloud.id, b)).statusCode).toBe(200);
+    await heartbeat(s, b, { decoy_have: [] });
+    expect((await noSensors(s, b)).statusCode).toBe(200);
+    expect((await arm(s, cloud.id, awsArm())).statusCode).toBe(200);
+    expect((await plant(s, cloudPlant(cloud.id))).statusCode).toBe(201);
+    // A served nonce cleared (a row from before the column): not held.
+    const t = await armedToken(s, "aws");
+    expect((await share(s, t.id, b)).statusCode).toBe(200);
+    await heartbeat(s, b, { decoy_have: [] });
+    expect((await noSensors(s, b)).statusCode).toBe(200);
+    expect((await plant(s, cloudPlant(t.id))).statusCode).toBe(409);
+    clientOf(s.db).prepare("UPDATE cloud_decoys SET served_nonce = NULL WHERE token_id = ?").run(t.id);
+    expect((await plant(s, cloudPlant(t.id))).statusCode).toBe(201);
+  });
+
+  it("a breadcrumb whose file was ever written holds the token from every share for good: retired or orphaned", async () => {
+    const s = await setup();
+    const b = await agentFixture(s.app, { hostname: "ws02", admin: s.admin });
+    await heartbeat(s, b);
+    for (const end of ["retired", "orphaned"] as const) {
+      const cloud = await armedToken(s, "aws");
+      const owner = end === "orphaned" ? await agentFixture(s.app, { hostname: "ws03", admin: s.admin }) : s.a;
+      if (end === "orphaned") await heartbeat(s, owner);
+      const row = await planted(s, cloudPlant(cloud.id), s.admin, owner.agentId);
+      await heartbeat(s, owner);
+      await heartbeat(s, owner, { sensors: [{ id: row.id, kind: "planted_credential", state: "running", panics: 0 }] });
+      if (end === "retired") {
+        await retire(s, row.id);
+        const [removal] = (await heartbeat(s, owner)).removals;
+        await heartbeat(s, owner, { removal_results: [{ id: removal!.id, outcome: "removed" }] });
+      } else {
+        expect((await inject(s, { method: "DELETE", url: `/api/v1/agents/${owner.agentId}`, headers: s.admin })).statusCode).toBe(200);
+      }
+      expect(await one(s, row.id), end).toMatchObject({ state: end });
+      const res = await share(s, cloud.id, b);
+      expect(res.statusCode, end).toBe(409);
+      expect(res.json()).toMatchObject({ error: "cloud_token_in_use" });
+    }
   });
 
   it("racing a plant and a share save on one token: at most one wins, in either order", async () => {

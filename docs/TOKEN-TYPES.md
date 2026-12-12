@@ -266,7 +266,8 @@ enrolled host
 of the key to the host it was planted on, or as a decoy file on an `smb`
 or `ssh` sensor
 ([`docs/AGENT-GUIDE.md`](AGENT-GUIDE.md#decoy-files-files)), never both:
-a key served as a decoy file cannot be planted, and a key a breadcrumb
+a key served as a decoy file cannot be planted, even after the file is
+removed, until the token is armed with a new key, and a key a breadcrumb
 holds cannot be served (`409 cloud_token_in_use`). A token's key is
 planted by one breadcrumb, for good once its file was written. A cloud
 token cannot be deployed (`409 cloud_token_not_deployable`): a
