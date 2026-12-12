@@ -809,6 +809,11 @@ func FuzzShellLine(f *testing.F) {
 		f.Add(append([]byte{mode}, "cat <<EOF | sudo -S id\npw1234\nEOF\ncat <<-'X' <<Y\n\ta\nX\nb\n"...))
 		f.Add(append([]byte{mode}, "sudo -S id <<< pw1234; echo root:pw1234 | sudo chpasswd; mount; findmnt /; dmesg | tail; sleep 1; df -h / /boot\n"...))
 	}
+	// A listing piped to a shell: each line it reads is reported (via), so
+	// one input line reaches the session's cap. Found by this target.
+	f.Add([]byte("0ps x|$0"))
+	f.Add([]byte("0ps aux | bash"))
+	f.Add([]byte("\x02ls -la /etc | sh\n"))
 	f.Fuzz(func(t *testing.T, data []byte) {
 		if len(data) == 0 {
 			return
@@ -825,13 +830,17 @@ func FuzzShellLine(f *testing.F) {
 			script, in = "", bytes.NewReader(rest)
 		}
 		var out countingWriter
-		commands := 0
+		reports, truncated := 0, 0
 		runToCompletion(t, func() {
 			runShellIO(env, script, in, &out, func(e shellEvent) {
+				if e.Event == "session_truncated" {
+					truncated++
+					return
+				}
+				reports++
 				if e.Event != "command" {
 					return
 				}
-				commands++
 				c, _ := e.Detail["command"].(string)
 				if len(c) > shellMaxLine || !utf8.ValidString(c) || strings.ContainsFunc(c, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
 					t.Fatalf("reported command %q", c)
@@ -841,12 +850,13 @@ func FuzzShellLine(f *testing.F) {
 		if out.n > shellMaxOutput {
 			t.Fatalf("wrote %d bytes", out.n)
 		}
-		limit := shellMaxCommands
-		if script != "" {
-			limit = min(limit, shellMaxPerLine*(strings.Count(script, "\n")+1))
-		}
-		if commands > limit {
-			t.Fatalf("reported %d commands, at most %d", commands, limit)
+		// The session's cap is the bound, for one input line as for the
+		// whole session: a line split into at most shellMaxPerLine commands
+		// can still report more, as the lines of a script piped to a shell
+		// are each reported (via). Past the cap one session_truncated ends
+		// the session.
+		if reports > shellMaxCommands || truncated > 1 {
+			t.Fatalf("%d reports and %d session_truncated, at most %d and 1", reports, truncated, shellMaxCommands)
 		}
 	})
 }
