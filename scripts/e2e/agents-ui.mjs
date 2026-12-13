@@ -1,7 +1,7 @@
 /**
  * f0_hpot e2e: systematic UI test of the Agents section.
  *
- * Covers: fleet table rendering, add-agent one-liner dialog, agent drawer
+ * Covers: fleet table rendering, add-agent dialog (one-liner and package tabs), agent drawer
  * (memo edit, sensor editor incl. enable/disable, retire with confirm),
  * release binaries download, and release-signing-key management
  * (generate, list, sign — with a cryptographic verification of the
@@ -376,6 +376,30 @@ try {
     await page.getByRole("option", { name: "macOS · Apple Silicon" }).click();
     await dialog.locator('code:has-text("f0-deception-agent-darwin-arm64")').waitFor();
     await dialog.locator('code:has-text("--install")').waitFor();
+    // The Package tab: no package for macOS; for Linux the enrol file (the
+    // console's address and the token, no quoting) and apt/dnf; for Windows
+    // the MSI with the token file, deleted only after msiexec returns 0.
+    await dialog.getByRole("tab", { name: "Package" }).click();
+    await dialog.getByText("There is no package for macOS: use the one-liner.").waitFor();
+    await dialog.getByRole("combobox").first().click();
+    await page.getByRole("option", { name: "Linux · arm64" }).click();
+    const origin = new URL(page.url()).origin;
+    const enrollFile = dialog.locator('pre:has-text("F0_AGENT_ENROLL_TOKEN=")');
+    await enrollFile.waitFor();
+    const fileText = await enrollFile.textContent();
+    const fileShape = new RegExp(`^F0_AGENT_SERVER=${origin.replace(/[.]/g, "\\.")}\\nF0_AGENT_ENROLL_TOKEN=f0et_[A-Za-z0-9_-]+\\n$`);
+    if (!fileShape.test(fileText ?? "")) throw new Error(`the enrol file is not the two lines unquoted: ${JSON.stringify(fileText?.replace(/f0et_\S+/, "f0et_…"))}`);
+    await dialog.getByTitle("copy enroll.env").waitFor();
+    await dialog.getByText("Write it as /etc/f0-deception-agent/enroll.env, owned by root, mode 0600", { exact: false }).waitFor();
+    await dialog.locator('pre:has-text("sudo apt install ./f0-deception-agent-<version>-linux-arm64.deb")').waitFor();
+    await dialog.locator('pre:has-text("sudo dnf install ./f0-deception-agent-<version>-linux-arm64.rpm")').waitFor();
+    if ((await dialog.locator('code:has-text("--enroll")').count()) !== 0) throw new Error("the Package tab still shows the one-liner");
+    await dialog.getByRole("combobox").first().click();
+    await page.getByRole("option", { name: "Windows · amd64" }).click();
+    await dialog.locator(`pre:has-text("SERVER=${origin} ENROLL_TOKEN_FILE=")`).waitFor();
+    await dialog.locator('pre:has-text("if ($p.ExitCode -eq 0) { Remove-Item")').waitFor();
+    await dialog.getByRole("tab", { name: "One-liner" }).click();
+    await dialog.locator('code:has-text("iwr -Uri")').waitFor();
     await page.keyboard.press("Escape");
   });
 

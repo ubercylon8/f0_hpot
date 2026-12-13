@@ -704,7 +704,9 @@ fallbacks are not cosmetic: systemd starts services with no `HOME`, which makes
 `os.UserHomeDir()` fail outright and used to crash-loop the unit with
 "load state: $HOME is not defined". The generated systemd unit therefore pins
 `Environment=HOME=…` so the service resolves the same directory the operator
-enrolled into.
+enrolled into. The deb and rpm's unit pins `HOME=/root`, the one-line installer's
+directory when it runs as root, so a host moves between the two without
+enrolling again.
 
 **Active.** Each heartbeat reports the running version and each sensor's state
 (`running` or `failed`, with its error, and its panic count), and receives the
@@ -738,7 +740,11 @@ account can reach could replace a start-up file, and so run code on every
 host it manages. The paths are checked twice against one deny
 list, at the API when they are saved and at the agent after it resolves
 links, because only the API can refuse a path before anything is queued
-and only the agent can see where a path leads on the host.
+and only the agent can see where a path leads on the host. The rule is about files: the one other thing the agent writes outside
+its state directory is a registry value on Windows,
+`HKLM\Software\f0_hpot\agent\Enrolled`, which it sets of its own accord,
+enrolled and running as the MSI's service, so that a later MSI upgrade
+starts the service; no answer of the console decides it.
 
 **Updating.** When `F0_UPDATE_MANIFEST_URL` is set, the agent fetches a release
 manifest, verifies an Ed25519 signature against a public key compiled into the
@@ -747,7 +753,9 @@ its version is higher than the running one: a signature proves a release is
 genuine, not that it is newer, and without the comparison anyone able to serve
 an old signed manifest could roll the fleet back to a release with a known
 flaw. A version either side cannot parse is refused, so a development build
-never updates itself. Verification is over a
+never updates itself. An agent installed from a deb, rpm or MSI runs with `--package-managed`
+and makes no update check at all (invariant 65); it is upgraded by its
+package manager. Verification is over a
 *canonical* serialisation of the manifest that the signer and the agent
 reproduce byte-for-byte; both sides are locked by golden tests, and changing
 the encoding on one side alone silently breaks every deployed agent's ability
@@ -1074,6 +1082,25 @@ the reason, so that it is changed on purpose or not at all.
     stale. A day rather than the agent's online window, so a short outage
     does not make coverage flap; a host down for less than a day still
     shows covered.
+64. **No agent package carries a secret, and a package enrolls only from a
+    file the agent parses.** A package is published to every console's
+    operators alike, so it holds no token, key or server address; the
+    deb, rpm and MSI enroll from a `KEY=VALUE` file the operator's tooling
+    writes, which no maintainer script sources (a sourced file is code)
+    and which the agent refuses, rather than unquotes, when a value holds
+    shell syntax. The release inspects every package for a token, a key,
+    a server address or an enrollment command line before it signs.
+65. **A packaged agent never updates itself.** Its package manager owns
+    the binary: a binary replaced behind it would no longer be the one the
+    package database lists, and the packaged unit leaves the binary's
+    directory read-only. So `--package-managed` turns the self-update
+    off, and the fleet upgrades through the package manager.
+66. **An enrollment goes over https, or over http only to loopback.**
+    Packages make enrolling a whole fleet one command; over plain http the
+    token, and the agent key the console answers with, would cross the
+    network in clear. An agent enrolled over http before the rule keeps
+    running, with a warning at each start, so an upgrade does not cut a
+    fleet off.
 
 ## Where to look
 

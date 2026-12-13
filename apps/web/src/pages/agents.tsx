@@ -20,6 +20,7 @@ import {
   type TokenListQueryInput,
 } from "../api.js";
 import { usePoll } from "@/lib/use-poll";
+import { ENROLL_FILE_PATH, enrollFileProblem, enrollFileText, enrollServerProblem, packageCommands } from "@/lib/enroll";
 import { useTokenPicker } from "@/lib/token-picker";
 import {
   approvalLabel,
@@ -538,6 +539,103 @@ const AGENT_OS_OPTIONS = [
   },
 ] as const;
 
+type InstallMethod = "oneliner" | "package";
+
+/** The Add agent dialog's two ways to install: the one-liner, or a package. */
+function InstallMethodTabs({ method, onChange }: { method: InstallMethod; onChange: (m: InstallMethod) => void }) {
+  const tabs: readonly { id: InstallMethod; label: string }[] = [
+    { id: "oneliner", label: "One-liner" },
+    { id: "package", label: "Package" },
+  ];
+  return (
+    <div role="tablist" aria-label="Install with" className="flex gap-1 border-b border-border">
+      {tabs.map((t) => (
+        <button
+          key={t.id}
+          type="button"
+          role="tab"
+          id={`install-tab-${t.id}`}
+          aria-selected={method === t.id}
+          aria-controls={`install-tabpanel-${t.id}`}
+          tabIndex={method === t.id ? 0 : -1}
+          onClick={() => onChange(t.id)}
+          onKeyDown={(e) => {
+            if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
+            const next = method === "oneliner" ? "package" : "oneliner";
+            onChange(next);
+            document.getElementById(`install-tab-${next}`)?.focus();
+          }}
+          className={cn(
+            "-mb-px cursor-pointer border-b-2 px-3 py-1.5 text-sm transition-colors focus-visible:outline-2 focus-visible:outline-accent",
+            method === t.id ? "border-accent text-foreground" : "border-transparent text-muted hover:text-foreground",
+          )}
+        >
+          {t.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+/** A command or file to copy, as the one-liner is shown. */
+function CopyBlock({ value, label }: { value: string; label: string }) {
+  return (
+    <div className="flex items-start gap-2 rounded-md border border-border bg-background p-3">
+      <pre className="min-w-0 flex-1 whitespace-pre-wrap break-all font-mono text-xs text-accent">{value}</pre>
+      <CopyButton value={value} label={label} />
+    </div>
+  );
+}
+
+/**
+ * The Package tab: the enrol file with this console's address and the
+ * token, and the commands that install the package. No package carries a
+ * token or an address: it enrols from the file (docs/AGENT-GUIDE.md,
+ * "Installing from a package").
+ */
+function PackageInstall({ osId, server, token }: { osId: string; server: string; token: string }) {
+  const commands = packageCommands(osId, server);
+  if (commands.kind === "none") {
+    return <p className="text-sm text-muted">There is no package for macOS: use the one-liner.</p>;
+  }
+  const problem = enrollFileProblem(server, token);
+  if (problem) return <p className="text-sm text-warning">{problem}</p>;
+  return (
+    <div className="space-y-2">
+      <p className="text-xs text-muted">
+        enroll.env{commands.kind === "linux" ? <> · <span className="font-mono">{ENROLL_FILE_PATH}</span></> : null}
+      </p>
+      <CopyBlock value={enrollFileText(server, token)} label="copy enroll.env" />
+      {commands.kind === "linux" ? (
+        <>
+          <p className="text-xs text-faint">
+            Write it as {ENROLL_FILE_PATH}, owned by root, mode 0600, before you install the package: the agent
+            refuses one that gives group or others any permission. The package enrolls with it and removes it once the enrollment
+            succeeds; after a failure it is kept for a retry and the service stays off.
+          </p>
+          <p className="text-xs text-muted">Debian, Ubuntu</p>
+          <CopyBlock value={commands.deb} label="copy apt install" />
+          <p className="text-xs text-muted">RHEL, Rocky, Fedora</p>
+          <CopyBlock value={commands.rpm} label="copy dnf install" />
+        </>
+      ) : (
+        <>
+          <p className="text-xs text-faint">
+            Write it where only administrators can read it: the agent does not check its permissions on Windows. The
+            MSI enrolls with it as SYSTEM and never deletes it, so this command, run from an elevated PowerShell,
+            deletes it once msiexec returns 0; after a failure the install is rolled back and the file kept.
+          </p>
+          <CopyBlock value={commands.msi} label="copy msiexec" />
+        </>
+      )}
+      <p className="text-xs text-faint">
+        Each release publishes the packages beside the binaries; replace &lt;version&gt; with its version. An agent
+        installed from a package never updates itself: upgrade it with the package manager.
+      </p>
+    </div>
+  );
+}
+
 function AddAgentDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (o: boolean) => void }) {
   const [bootstrap, setBootstrap] = useState<string | null>(null);
   // Whether the bootstrap token's agents wait for approval (F0_ENROLL_APPROVAL); null from an older API.
@@ -549,6 +647,7 @@ function AddAgentDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (
   // A new token holds the agents it enrolls for approval unless the operator chooses otherwise.
   const [approval, setApproval] = useState<EnrollApproval>("required");
   const [osId, setOsId] = useState<string>("linux-amd64");
+  const [method, setMethod] = useState<InstallMethod>("oneliner");
   const [busy, setBusy] = useState(false);
   // The token whose approval is being switched.
   const [switching, setSwitching] = useState<string | null>(null);
@@ -613,6 +712,7 @@ function AddAgentDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (
         `chmod +x ${osOption.binary} && ` +
         `sudo ./${osOption.binary} --server ${origin} --enroll ${token} --install`
     : null;
+  const serverProblem = enrollServerProblem(origin);
 
   async function create() {
     if (!label.trim()) {
@@ -656,8 +756,9 @@ function AddAgentDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (
           </DialogTitle>
           <DialogDescription>
             Pick the target platform, then run this on the honeypot host with
-            administrator or root privileges — it downloads the agent, enrolls it,
-            and installs it as a service.
+            administrator or root privileges. The one-liner downloads the agent,
+            enrolls it, and installs it as a service; a package (deb, rpm, MSI)
+            enrolls from a file your tooling writes.
           </DialogDescription>
         </DialogHeader>
         <div className="space-y-4">
@@ -679,8 +780,15 @@ function AddAgentDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (
               <span className="text-xs text-faint">{osOption.note}</span>
             </div>
           </div>
-          {oneLiner ? (
-            <div className="space-y-1.5">
+          <InstallMethodTabs method={method} onChange={setMethod} />
+          {serverProblem && <p className="text-xs text-warning">{serverProblem}</p>}
+          {token && method === "package" ? (
+            <div role="tabpanel" id="install-tabpanel-package" aria-labelledby="install-tab-package" className="space-y-1.5">
+              <PackageInstall osId={osOption.id} server={origin} token={token} />
+              <p className="text-xs text-faint">{tokenNote}</p>
+            </div>
+          ) : oneLiner ? (
+            <div role="tabpanel" id="install-tabpanel-oneliner" aria-labelledby="install-tab-oneliner" className="space-y-1.5">
               <div className="flex items-start gap-2 rounded-md border border-border bg-background p-3">
                 <code className="min-w-0 flex-1 break-all font-mono text-xs text-accent">
                   {oneLiner}

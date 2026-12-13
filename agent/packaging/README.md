@@ -64,8 +64,14 @@ msiexec /x f0-deception-agent-1.2.3-windows-amd64.msi /qn
   when the host's agent is enrolled, without enrolling a second time. It knows by the enrolled marker
   `HKLM\Software\f0_hpot\agent\Enrolled` (DWORD 1), which the MSI writes when it enrols the agent and the enrolled
   agent writes at every start as this package's service (`--package-managed`); uninstall deletes the key. It is the
-  one thing the agent writes outside its state directory, a registry value, not a file. Enrolment runs on a first install only, never on a repair. Another build of the same
-  version (a new ProductCode: wixl builds are not reproducible) is refused, saying so.
+  one thing the agent writes outside its state directory, a registry value, not a file. The MSI reads the value raw, so
+  any value named `Enrolled` counts; the agent sets anything but 1 back to 1 at its next start. Enrolment runs only on
+  an install given `SERVER` and `ENROLL_TOKEN_FILE` on a host without the marker, never on a repair; a marker left
+  without the state (the state directory deleted by hand) skips it until the MSI is uninstalled. Another build of the
+  same version (a new ProductCode: wixl builds are not reproducible) is refused, saying so.
+- A failed enrolment's reason is not in msiexec's output or log: run the same enrolment by hand from an elevated
+  prompt with the release's exe, `f0-deception-agent-windows-amd64.exe --server <url> --enroll-file <file>`, to see
+  it. If that succeeds the host is enrolled: install the MSI without `SERVER` (below).
 - **A host that already holds an agent's state** (`%PROGRAMDATA%\f0-deception\agent.yaml`: the one-line installer's
   agent after `--uninstall`, an agent enrolled by hand) is not recognised at the first install: wixl 0.106 has no
   `DirectorySearch`/`FileSearch`, the only way an MSI finds a file before it installs. On such a host install the MSI

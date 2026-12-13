@@ -117,6 +117,19 @@ cannot put a token under a suppression or take it out of a channel
 techniques" and "MCP server", `docs/ALERTING.md`, "Alert payload",
 `docs/TOKEN-TYPES.md`, and `docs/SECURITY-OVERVIEW.md`, "Known limits".
 
+Agent packages: each release also publishes the agent as deb and rpm
+packages for Linux amd64 and arm64 and an MSI for Windows amd64, built
+from the release's own binaries byte for byte, in containers with no
+network, and inspected before they are signed. No package holds a token,
+key or server address: it enrolls from a file the operator's tooling
+writes, which only the agent reads, and a packaged agent never updates
+itself, so a fleet upgrades through its package manager. Every enrollment
+now goes over https, or over plain http only to the host's own loopback
+address (upgrade note 59). Real systemd, an arm64 install and the MSI on
+a Windows host outside CI were not exercised. See `docs/AGENT-GUIDE.md`,
+"Installing from a package", `docs/INSTALL.md`, "Upgrading the agent
+fleet", and `docs/SECURITY-OVERVIEW.md`, "Release supply chain".
+
 ### Upgrade notes
 
 Read these before upgrading; the first two concern data you cannot get
@@ -724,12 +737,17 @@ back.
     address.** `--server` with `--enroll`, `--enroll-file`, a package's
     postinstall and the MSI refuse a server URL that is not `https://`
     unless its host is `127.0.0.0/8`, `::1` or `localhost`, and one that
-    holds a user name or password, before the token is read or sent, so
-    neither the token nor the agent key crosses a network in clear. A
-    lab that enrols over http on a LAN must put the console behind
-    https first. An agent enrolled already over http to another host
-    keeps running after the upgrade and logs one warning at each start;
-    enrol it again over https to stop it.
+    holds a user name or password, a space, a quote, a backslash, a
+    control or a non-ASCII character, before any request is made and
+    before the state directory is touched, so neither the token nor the
+    agent key crosses a network in clear. A lab that enrols over http on
+    a LAN must put the console behind https first, or reach it through a
+    tunnel whose end is on the agent's host's own loopback address
+    (`ssh -L`); so must a host that reaches a private-mode console over
+    a VPN. The console's Add agent dialog says so when it is opened over
+    http to an address that is not loopback. An agent enrolled already
+    over http to another host keeps running after the upgrade and logs
+    one warning at each start; enrol it again over https to stop it.
 
 #### Encrypting secrets at rest
 
@@ -1251,6 +1269,35 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   `list_incidents` and `get_incident_detail` give each incident's event
   exactly as the API sent it; the rest of every answer is read through
   its shared schema.
+- **Agent packages** (`docs/AGENT-GUIDE.md`, "Installing from a
+  package"). `f0-deception-agent-<version>-linux-<amd64|arm64>.<deb|rpm>`
+  install `/usr/bin/f0-deception-agent` and a systemd unit that runs it
+  with `--package-managed` and its state in `/root/.f0-deception`, the
+  one-line installer's, so a host moves between the two without
+  enrolling again. The postinstall enrolls from
+  `/etc/f0-deception-agent/enroll.env` when it exists and the host is
+  not enrolled, removes the file after a success, and enables the
+  service only then; after a failure the package stays installed, the
+  file is kept and the command that retries is printed. On a host the
+  one-line installer's unit manages, the package never touches that
+  service or its state, and prints the commands that move the host over.
+  A deb purge removes the state and warns about the files the agent
+  wrote, which it never deletes; an rpm erase keeps the state.
+  `f0-deception-agent-<version>-windows-amd64.msi` registers the service
+  (LocalSystem, automatic, `--package-managed`) and enrolls, as SYSTEM,
+  only from the file its `ENROLL_TOKEN_FILE` names with its `SERVER`; a
+  failed enrollment rolls the install back, and an upgrade starts the
+  service again when the registry value
+  `HKLM\Software\f0_hpot\agent\Enrolled` says the agent is enrolled.
+  `make packages` and `make msi` build them in containers with no
+  network.
+- **`--enroll-file <path>`** enrolls with the server and token in a
+  `KEY=VALUE` file (`F0_AGENT_SERVER`, `F0_AGENT_ENROLL_TOKEN`), read as
+  data, and exits; **`--package-managed`** turns self-update off and
+  refuses `--install` and `--uninstall`. A package-managed Windows
+  service sets its own recovery actions (10 s, 30 s, 60 s).
+- **The Add agent dialog's Package tab** shows the enrol file with the
+  console's address and the token, and the apt, dnf and msiexec commands.
 
 ### Changed
 
@@ -1832,6 +1879,19 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   secret. Techniques are labels from the token's type and kind and the
   sensor the agent names, never a severity or a route; coverage matches
   networks by an agent's last heartbeat address, which a NAT hides.
+
+- Agent packages. No package carries a token, key or server address,
+  and the release refuses one that does, or whose agent is not the
+  release binary, before it signs anything. nfpm and wixl run in
+  containers with no network that see only the binary and the packaging
+  files, never the signing key or the job's tokens. The enrol file is
+  data: no script sources it, and the agent refuses one with shell
+  syntax, an unknown or repeated key, more than 4 KiB, or, on Unix, a
+  link, another owner or any permission for group or others. An
+  enrollment goes over https or to loopback only (upgrade note 59). The
+  MSI is not Authenticode-signed or reproducible, the enrol file's
+  access list is not checked on Windows, and the MSI's properties are not
+  secure properties: `docs/SECURITY-OVERVIEW.md`, Known limits.
 
 ## [0.1.0]
 
