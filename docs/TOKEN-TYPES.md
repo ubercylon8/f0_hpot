@@ -1,6 +1,6 @@
 # Token Types
 
-f0_hpot ships 16 token types. Each one is a small artifact — a URL, a
+f0_hpot ships 17 token types. Each one is a small artifact — a URL, a
 document, a hostname, a set of fake credentials — that does something
 innocuous-looking but alerts the moment someone (or something) touches it.
 This page is the reference for what each type actually plants, what trips
@@ -11,7 +11,8 @@ Every type is defined in `packages/tokens-core/src/` as a single
 `matchTrigger()` (decides whether an incoming gateway event is a real hit,
 and at what severity). Related types are grouped a few to a file —
 `network-tokens.ts`, `document-tokens.ts`, `pdf-clone-tokens.ts`,
-`cloud-tokens.ts` — and all of them are listed in `registry.ts`. The gateway
+`cloud-tokens.ts`, `directory-tokens.ts` — and all of them are listed in
+`registry.ts`. The gateway
 (`apps/gateway`) only recognizes the token id in
 attacker-controlled input and forwards a candidate event; the API
 (`apps/api`) is what actually runs `matchTrigger` and creates the incident.
@@ -35,9 +36,10 @@ attacker-controlled input and forwards a candidate event; the API
 | `cloned_website` | beaconed clone of a real page | loading the clone | high | Documents |
 | `aws_keys` | a real IAM user's access key, which may do nothing, made by a Terraform module you apply | a call made with the key, reported by your account's CloudTrail and EventBridge | critical (`key_used`); any other request to its address low (`probe`) | Cloud decoys |
 | `azure_config` | a real service principal's client secret, which may do nothing, made by a Terraform module you apply | a sign-in with the secret, reported by an Azure Monitor alert | critical (`key_used`); any other request to its address low (`probe`) | Cloud decoys |
+| `ad_account` | an account in your Active Directory, made by a PowerShell script you run | a domain controller's Security log event naming it, reported by a `winlog` sensor | high (a ticket issued, a logon or an NTLM validation that succeeded); medium (one that failed); never critical | Agent |
 | `honeypot` | *nothing* — a reference token | an agent sensor reporting against it | n/a — never matches | Agent |
 
-All 16 rows come straight from `tokenTypeSchema` in
+All 17 rows come straight from `tokenTypeSchema` in
 `packages/shared/src/token.ts` — that enum is the authoritative list. If a
 type isn't in this table, it isn't a real token type.
 
@@ -385,9 +387,9 @@ breadcrumb's file name decides (`.json`; `.env`, or a name starting
 **`honeypot` is the odd one out.** It plants no artifact a network
 attacker could ever reach: `matchTrigger` returns `{ matched: false }`
 unconditionally, so no gateway HTTP/DNS/SMTP event can trip it — full
-stop. Its only purpose is to give an agent-run honeypot sensor (SSH, SMB,
-RDP, HTTP login, planted-credential, file-watch — see the agent's own
-sensor kinds) a managed, revocable token id to report detections against.
+stop. Its only purpose is to give an agent-run sensor (SSH, SMB, RDP,
+HTTP login, planted-credential, file-watch, and the `winlog` sensor's own
+reports — see the agent's own sensor kinds) a managed, revocable token id to report detections against.
 Agent-reported incidents carry their own severity (`low`, `medium` or
 `high`; a reported `critical` is recorded as `high`) and bypass the type's
 `matchTrigger` entirely. Only a report made with an agent's own key is
@@ -432,6 +434,93 @@ target honeypot's token, linked to the breadcrumb.
 > and RDP sensors do the same for their own steps
 > ([`docs/AGENT-GUIDE.md`](AGENT-GUIDE.md#events-the-honeypots-report)).
 
+### `ad_account`
+
+**An Active Directory decoy is an account in your own directory, made by
+a script you read and run.** The product never connects to the domain,
+holds no credential of it and creates nothing in it: the token's two
+files are PowerShell scripts, and a `winlog` sensor on a domain controller
+reads the controller's Security log and reports the events that name the
+account ([`docs/AGENT-GUIDE.md`](AGENT-GUIDE.md#the-winlog-sensor)).
+
+**Config:** `sam_account_name` (1 to 20 letters, digits, `.`, `_` or
+`-`, starting with a letter or digit, not ending in a dot), `kind` (below),
+an optional `description` (at most 200 letters, digits, spaces and
+`. , ( ) / _ : -`), `spn` (required for `kerberoast`, refused for any
+other kind) and `dns_host_name` (required for `computer`, refused for any
+other kind). A computer's name is at most 15 characters, letters, digits
+and inner hyphens, with at least one letter. Every value reaches a script
+as a single-quoted PowerShell literal, after the schema refused every
+character a name does not need.
+
+| `kind` | What the create script makes |
+|---|---|
+| `kerberoast` | An enabled user account with the service principal name you give (`spn`, for example `MSSQLSvc/db01.corp.example.test:1433`): a service ticket requested for it is what Kerberoasting asks for |
+| `asrep` | An enabled user account with Kerberos pre-authentication turned off: a ticket requested for it without pre-authentication is what AS-REP roasting asks for |
+| `admin_lookalike` | A disabled user account in no group, under a name you choose to look like an administrator's: any use of it can only fail |
+| `computer` | An enabled computer account, `<name>$`, with the DNS host name you give |
+
+**Artifacts:** `create-account.ps1` and `remove-account.ps1`, plain
+ASCII text with CRLF line ends. Nothing in either script, or in the object
+it makes, names this product or holds the token id; the description is the
+one you typed, or none. Read both before you run them.
+
+- **Running the create script** needs the `ActiveDirectory` PowerShell
+  module and an account allowed to create accounts where you put it.
+  `-Path '<OU>'` chooses the organizational unit (for example
+  `-Path 'OU=Service Accounts,DC=corp,DC=example,DC=test'`); without it
+  the directory's default container is used. The script declares
+  `-WhatIf` and `-Confirm` (`SupportsShouldProcess`).
+- **The password** is 40 characters drawn by the script from the system's
+  random number generator, drawn again until it has an upper-case letter,
+  a lower-case letter and a digit and holds no three consecutive
+  characters of the account's name. It is set once, as a secure string,
+  then cleared: it is never printed, written to a file or returned, and the
+  product never sees it. Nobody knows it.
+- **The output** is the new object's GUID and nothing else. Keep it: the
+  remove script needs it.
+- **A failed create** stops with the cmdlet's own error and prints no GUID.
+  An object made before the failure stays in the directory (for `asrep`,
+  if turning pre-authentication off failed: an enabled account that still
+  requires it): find it by its name and remove it yourself.
+- **The remove script** takes `-ObjectGuid <GUID>`, reads the object with
+  that GUID, and deletes it only when its `sAMAccountName` is the decoy's
+  (letter case ignored; a computer's with its `$`), after asking you to
+  confirm; any other object is left, with "The object with this GUID does
+  not have the expected account name; nothing was removed."
+
+**Trigger:** none from the gateway: `matchTrigger` never matches. A
+`winlog` sensor that lists the token reports the controller's events that
+name the account: a ticket-granting ticket issued for it (`asrep_roast`,
+`tgt_requested`), a service ticket requested for it
+(`service_ticket_requested`, whatever its outcome), a logon as it
+(`logon_succeeded`) and an NTLM validation of its credentials that
+succeeded (`ntlm_validation_succeeded`) are **high**; a ticket-granting
+ticket request, a pre-authentication, a logon or an NTLM validation that
+failed is **medium**. The
+events, their fields and what the controllers must log are in
+[`docs/AGENT-GUIDE.md`](AGENT-GUIDE.md#the-winlog-sensor).
+
+**Never `critical`.** A report of the `winlog` sensor is an agent's report,
+recorded at most `high`; only two proofs make an incident `critical`, a
+breadcrumb's password on an agent's report and a cloud token's secret on
+the gateway's event ([`docs/SECURITY-OVERVIEW.md`](SECURITY-OVERVIEW.md#agent-trust)).
+An event read from a controller's log is the agent's word for what the log
+holds, so a successful logon as the decoy is `high`.
+
+**Watching it:** list the token in the `winlog` sensor of an agent on
+every domain controller (an event is logged only on the controller that
+handled the request). It must be active when the sensor is saved. An
+`ad_account` token is not deployed to a host (`400
+directory_token_not_deployable`), not served as a decoy file, and not
+another sensor's own token (`400 winlog_token_invalid`, for both).
+
+**Deleting it:** run the remove script as well; deleting the token removes
+nothing from the directory. Remove it from the `winlog` sensor first, so
+the agent stops watching it. Either way, a report of it still in the
+agent's spool is refused and raises `agent_report_refused`
+([`docs/AGENT-GUIDE.md`](AGENT-GUIDE.md#trigger-spool)).
+
 ---
 
 ## On a honeypot
@@ -445,7 +534,9 @@ served is the one a deployment writes; for `aws_keys` and `azure_config`,
 which are never deployed, it is the armed key's credentials file, not the
 readme, and until the token is armed it is left out (`not_armed`). A
 sensor naming a cloud token that a breadcrumb holds is not saved (`409
-cloud_token_in_use`). A read
+cloud_token_in_use`), and one naming an `ad_account` token is refused
+(`400 winlog_token_invalid`): that token is an account in the directory,
+and its files are the scripts that make and remove it. A read
 of it on the honeypot is reported by the sensor, on the sensor's own
 token, with the file's token as `artifact_of`. The file's own token fires
 as it does anywhere else: a document when it is opened, which needs the
