@@ -391,7 +391,7 @@ export function buildServer(
     registerAuditRoutes(app, db);
     registerBreadcrumbRoutes(app, db, sealer, breadcrumbKey, now);
     registerCloudRoutes(app, db, sealer, now);
-    registerSourceRoutes(app, db, { maxAgeHours }, now);
+    registerSourceRoutes(app, db, { maxAgeHours, onAlert: () => worker.nudge() }, now);
     registerIncidentGroupRoutes(app, db, now);
     registerStatsRoutes(app, db);
     registerStatusRoutes(app, {

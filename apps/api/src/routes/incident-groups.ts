@@ -15,7 +15,7 @@ import {
   type IncidentSeverity,
 } from "@f0/deception-shared";
 import type { Db } from "../db/index.js";
-import { incidentGroups, incidents, tokens } from "../db/schema.js";
+import { incidentGroups, incidents, suppressions, tokens } from "../db/schema.js";
 import { decodeCursor, encodeCursor } from "../paging.js";
 import { acknowledgeGroups } from "../triage/groups.js";
 import { loadSourceIndex, sourceLabelsFor } from "../triage/networks.js";
@@ -39,6 +39,38 @@ function sourceOf(key: string): { sourceIp: string | null; agentId: string | nul
   if (key === "-") return { sourceIp: null, agentId: null };
   if (key.startsWith("agent:")) return { sourceIp: null, agentId: key.slice("agent:".length) };
   return { sourceIp: key, agentId: null };
+}
+
+/** The most suppressions a group row names. */
+const GROUP_SUPPRESSIONS_MAX = 3;
+
+/**
+ * Up to GROUP_SUPPRESSIONS_MAX distinct suppressions that held back alerts
+ * of each group's incidents, with their reasons, by id. Each is one seek on
+ * incidents_group_suppressed_idx past the last found, so a group of many
+ * suppressed hits costs no more than one of a few.
+ */
+function groupSuppressions(db: Db, groupIds: readonly string[]): Map<string, { id: string; reason: string }[]> {
+  const found = new Map<string, { id: string; reason: string }[]>();
+  for (const groupId of groupIds) {
+    const list: { id: string; reason: string }[] = [];
+    let after = "";
+    while (list.length < GROUP_SUPPRESSIONS_MAX) {
+      const next = db
+        .select({ id: incidents.suppressedBy })
+        .from(incidents)
+        .where(and(eq(incidents.groupId, groupId), gt(incidents.suppressedBy, after)))
+        .orderBy(incidents.suppressedBy)
+        .limit(1)
+        .get();
+      if (!next?.id) break;
+      after = next.id;
+      const row = db.select({ reason: suppressions.reason }).from(suppressions).where(eq(suppressions.id, next.id)).get();
+      if (row) list.push({ id: next.id, reason: row.reason });
+    }
+    found.set(groupId, list);
+  }
+  return found;
 }
 
 export function registerIncidentGroupRoutes(app: FastifyInstance, db: Db, now: () => number): void {
@@ -95,6 +127,10 @@ export function registerIncidentGroupRoutes(app: FastifyInstance, db: Db, now: (
             .all()
       ).map((r) => [r.id, r]),
     );
+    const held = groupSuppressions(
+      db,
+      page.filter((r) => r.group.suppressedCount > 0).map((r) => r.group.id),
+    );
     const sources = loadSourceIndex(db, { now: now(), log: request.log });
     const at = now();
     const groups: IncidentGroup[] = page.map(({ group: g, tokenType, tokenTags }) => {
@@ -127,8 +163,7 @@ export function registerIncidentGroupRoutes(app: FastifyInstance, db: Db, now: (
               event: isPlainObject(event) ? event : {},
             }
           : null,
-        // Filled by the suppression work (the suppressions that held back its alerts).
-        suppressions: [],
+        suppressions: held.get(g.id) ?? [],
         sourceLabels: sourceLabelsFor(sources, sourceIp),
       };
     });

@@ -1,4 +1,4 @@
-import { eq, desc, asc, sql, and, like, inArray, type SQL } from "drizzle-orm";
+import { eq, desc, asc, sql, and, like, inArray, isNull, isNotNull, type SQL } from "drizzle-orm";
 import QRCode from "qrcode";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
@@ -45,6 +45,7 @@ import {
   agentSensors,
   agentTokens,
   pipelineState,
+  suppressions,
 } from "../db/schema.js";
 import { systemAlertLimitKey } from "../alerts/health.js";
 import { hostLabel } from "../alerts/render.js";
@@ -54,6 +55,7 @@ import { BadCursorError, cloudOf, listTokensLegacy, listTokensPage, storedTags, 
 import { newId, newTokenId } from "../ids.js";
 import { loadSourceIndex, sourceLabelsFor } from "../triage/networks.js";
 import { acknowledgeIncidents, groupSourceKey, joinGroup } from "../triage/groups.js";
+import { matchSuppression } from "../triage/suppressions.js";
 import type { AlertPipeline } from "../alerts/pipeline.js";
 import type { AgentMonitor } from "../alerts/agent-monitor.js";
 import { actorOf, RefusalAudit, recordAudit } from "../audit.js";
@@ -92,6 +94,8 @@ const MAX_TOLD_CRITICAL = 4096;
 
 /** A failed group join at ingest is logged at most once in this long. */
 const GROUP_JOIN_WARN_INTERVAL_MS = 60_000;
+/** A failed suppression lookup at ingest is logged at most once in this long. */
+const SUPPRESSION_LOOKUP_WARN_INTERVAL_MS = 60_000;
 
 export function registerTokenRoutes(
   app: FastifyInstance,
@@ -572,6 +576,8 @@ export function registerTokenRoutes(
         // never against a captured credential (searchableEvent).
         q: z.string().max(200).optional(),
         group_id: incidentGroupIdSchema.optional(),
+        // Incidents a suppression held back the alert of: left out, or only those.
+        suppressed: z.enum(["exclude", "only"]).optional(),
       })
       .safeParse(request.query);
     if (!parsed.success) {
@@ -591,6 +597,8 @@ export function registerTokenRoutes(
     if (query.token_id) conditions.push(eq(incidents.tokenId, query.token_id));
     if (query.q) conditions.push(like(searchableEvent(), `%${query.q}%`));
     if (query.group_id) conditions.push(eq(incidents.groupId, query.group_id));
+    if (query.suppressed === "exclude") conditions.push(isNull(incidents.suppressedBy));
+    if (query.suppressed === "only") conditions.push(isNotNull(incidents.suppressedBy));
     let stmt = db
       .select({
         id: incidents.id,
@@ -608,9 +616,12 @@ export function registerTokenRoutes(
         breadcrumb: incidents.breadcrumb,
         groupId: incidents.groupId,
         suppressedBy: incidents.suppressedBy,
+        suppressionId: suppressions.id,
+        suppressionReason: suppressions.reason,
       })
       .from(incidents)
       .innerJoin(tokens, eq(incidents.tokenId, tokens.id))
+      .leftJoin(suppressions, eq(suppressions.id, incidents.suppressedBy))
       .orderBy(desc(incidents.seenAt))
       .limit(query.limit)
       .$dynamic();
@@ -619,8 +630,9 @@ export function registerTokenRoutes(
     }
     // Source labels are found as the rows are read, once per request.
     const sources = loadSourceIndex(db, { now: now(), log: request.log });
-    return stmt.all().map((row) => ({
+    return stmt.all().map(({ suppressionId, suppressionReason, ...row }) => ({
       ...row,
+      suppression: suppressionOf(suppressionId, suppressionReason),
       event: redactStored(row.event),
       breadcrumb: storedBreadcrumb(row.breadcrumb, row.id, request.log),
       sourceLabels: sourceLabelsFor(sources, row.sourceIp),
@@ -647,16 +659,19 @@ export function registerTokenRoutes(
         breadcrumb: incidents.breadcrumb,
         groupId: incidents.groupId,
         suppressedBy: incidents.suppressedBy,
+        suppressionId: suppressions.id,
+        suppressionReason: suppressions.reason,
         agentHostname: agents.hostname,
         agentFound: agents.id,
       })
       .from(incidents)
       .innerJoin(tokens, eq(incidents.tokenId, tokens.id))
       .leftJoin(agents, eq(agents.id, incidents.agentId))
+      .leftJoin(suppressions, eq(suppressions.id, incidents.suppressedBy))
       .where(eq(incidents.id, id))
       .get();
     if (!row) return reply.notFound("incident not found");
-    const { agentHostname, agentFound, ...incident } = row;
+    const { agentHostname, agentFound, suppressionId, suppressionReason, ...incident } = row;
     // The reporting agent while its record exists; the id alone stays on
     // the incident after the agent is revoked.
     const agent = agentFound !== null ? { id: agentFound, hostname: agentHostname } : null;
@@ -683,6 +698,7 @@ export function registerTokenRoutes(
       .map((d) => ({ ...d, channelLabel: d.channelLabel ?? d.channelKind }));
     return {
       ...incident,
+      suppression: suppressionOf(suppressionId, suppressionReason),
       event: redactStored(incident.event),
       breadcrumb: storedBreadcrumb(incident.breadcrumb, incident.id, request.log),
       sourceLabels: sourceLabelsFor(loadSourceIndex(db, { now: now(), log: request.log }), incident.sourceIp),
@@ -878,6 +894,22 @@ export function registerTokenRoutes(
   // A failed group join is logged at most once a minute, by the error's
   // class: the message of a database error may quote a value.
   let groupJoinWarnedAt: number | null = null;
+  // A failed suppression lookup likewise: the incident then alerts as it would have.
+  let suppressionWarnedAt: number | null = null;
+  const suppressionLookupFailed = (log: { warn: (obj: object, msg: string) => void }, err: unknown, at: number) => {
+    if (
+      suppressionWarnedAt !== null &&
+      at >= suppressionWarnedAt &&
+      at - suppressionWarnedAt < SUPPRESSION_LOOKUP_WARN_INTERVAL_MS
+    ) {
+      return;
+    }
+    suppressionWarnedAt = at;
+    log.warn(
+      { errorClass: err instanceof Error ? err.constructor.name : typeof err },
+      "the suppression lookup failed for an incident; it is treated as not suppressed and alerts",
+    );
+  };
   const groupJoinFailed = (log: { warn: (obj: object, msg: string) => void }, err: unknown, at: number) => {
     if (groupJoinWarnedAt !== null && at >= groupJoinWarnedAt && at - groupJoinWarnedAt < GROUP_JOIN_WARN_INTERVAL_MS) return;
     groupJoinWarnedAt = at;
@@ -1127,23 +1159,49 @@ export function registerTokenRoutes(
             seen.id = cloudEventRecorded(tx, token.id, eventKey);
             if (seen.id !== null) return;
           }
-          const { throttled } = pipeline.recordIncident(tx, {
-            incidentId,
-            tokenId: token.id,
-            tokenType: token.type,
-            tokenTags: storedTags(token.tags),
-            severity,
-            sourceIp,
-            seenAt: eventTime,
-            receivedAt: receivedAt.toISOString(),
-            event: storedEvent,
-            // Names the host whose agent reported it: an event an agent
-            // made up must not pass for a gateway hit with those told.
-            ...(agentId !== null ? { agent: { id: agentId, hostname: principal?.label ?? agentId } } : {}),
-            ...(link !== null ? { breadcrumb: link } : {}),
-            // Past the throttle once per token and source an hour, up to a ceiling (alerts/pipeline.ts).
-            ...(keyUsed ? { keyUsed: true } : {}),
-          });
+          // A suppression holds back the alert, never the incident: a
+          // suppressed incident is recorded and grouped (unacknowledged) but
+          // never reaches the throttle, a digest or any channel. The severity
+          // is final here (a password proof included), and a critical one is
+          // never suppressed. A lookup that fails means "not suppressed".
+          let suppressedBy: string | null = null;
+          try {
+            suppressedBy =
+              matchSuppression(tx, {
+                sourceIp,
+                tokenTags: storedTags(token.tags),
+                tokenType: token.type,
+                severity,
+                at: receivedAt.toISOString(),
+              })?.id ?? null;
+          } catch (err) {
+            // An error that ended the transaction itself (SQLITE_FULL,
+            // IOERR, NOMEM, INTERRUPT) is not a failed lookup: what follows
+            // would be written outside it. It fails the request (no row).
+            if (!(db as unknown as { $client: { inTransaction: boolean } }).$client.inTransaction) throw err;
+            suppressionLookupFailed(request.log, err, now());
+          }
+          // A suppressed incident is not throttled: it never reached the throttle.
+          let throttled = false;
+          if (suppressedBy === null) {
+            ({ throttled } = pipeline.recordIncident(tx, {
+              incidentId,
+              tokenId: token.id,
+              tokenType: token.type,
+              tokenTags: storedTags(token.tags),
+              severity,
+              sourceIp,
+              seenAt: eventTime,
+              receivedAt: receivedAt.toISOString(),
+              event: storedEvent,
+              // Names the host whose agent reported it: an event an agent
+              // made up must not pass for a gateway hit with those told.
+              ...(agentId !== null ? { agent: { id: agentId, hostname: principal?.label ?? agentId } } : {}),
+              ...(link !== null ? { breadcrumb: link } : {}),
+              // Past the throttle once per token and source an hour, up to a ceiling (alerts/pipeline.ts).
+              ...(keyUsed ? { keyUsed: true } : {}),
+            }));
+          }
           // An agent's event on a cloud breadcrumb's reference token: its
           // sensor watches only a file it planted, so the file was written,
           // and the cloud token stays held (breadcrumbs/store.ts, write_state).
@@ -1163,7 +1221,7 @@ export function registerTokenRoutes(
                 receivedAt: receivedAt.toISOString(),
                 severity,
                 acknowledged: false,
-                suppressed: false,
+                suppressed: suppressedBy !== null,
               }),
             );
           } catch (err) {
@@ -1185,6 +1243,7 @@ export function registerTokenRoutes(
               breadcrumb: link,
               breadcrumbId: link?.id ?? null,
               groupId,
+              suppressedBy,
             })
             .run();
           if (eventKey !== null) recordCloudEvent(tx, token.id, eventKey, incidentId);
@@ -1221,6 +1280,11 @@ export function registerTokenRoutes(
       return reply.code(201).send({ id: incidentId });
     },
   );
+}
+
+/** An incident's suppression as the read shapes give it (a left join on `suppressed_by`): null when none. */
+function suppressionOf(id: string | null, reason: string | null): { id: string; reason: string } | null {
+  return id !== null && reason !== null ? { id, reason } : null;
 }
 
 /** Incidents whose unreadable link was logged already (storedBreadcrumb). */

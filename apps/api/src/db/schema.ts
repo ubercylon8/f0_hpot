@@ -109,6 +109,10 @@ export const incidents = sqliteTable(
     index("incidents_group_idx").on(t.groupId, t.acknowledged),
     // The incidents a worker tick still has to place in a group (groupUngrouped).
     index("incidents_ungrouped_idx").on(t.receivedAt).where(sql`${t.groupId} IS NULL`),
+    // The distinct suppressions of a group (routes/incident-groups.ts).
+    index("incidents_group_suppressed_idx")
+      .on(t.groupId, t.suppressedBy)
+      .where(sql`${t.suppressedBy} IS NOT NULL`),
     // breadcrumbAlertedQuery (alerts/pipeline.ts), the only reader of breadcrumb_id.
     index("incidents_breadcrumb_alerted_idx")
       .on(t.breadcrumbId, t.tokenId, t.throttled, t.receivedAt)
@@ -568,4 +572,34 @@ export const knownNetworks = sqliteTable(
     updatedAt: text("updated_at").notNull(),
   },
   (t) => [uniqueIndex("known_networks_cidr_idx").on(t.cidr)],
+);
+
+/**
+ * Suppressions (triage/suppressions.ts): for a window, no alert is sent for
+ * the incidents from a network, optionally only on tokens with one of some
+ * tags or of some types. The incidents are recorded as ever, a critical one
+ * is never suppressed, and a row is never deleted: it is ended, and the
+ * incidents it held back name it (`incidents.suppressed_by`). Times are UTC
+ * ISO and compared as text; `token_tags` and `token_types` are JSON arrays
+ * (empty: any), read only through triage/suppressions.ts.
+ */
+export const suppressions = sqliteTable(
+  "suppressions",
+  {
+    id: text("id").primaryKey(),
+    cidr: text("cidr").notNull(),
+    tokenTags: text("token_tags").notNull().default("[]"),
+    tokenTypes: text("token_types").notNull().default("[]"),
+    startsAt: text("starts_at").notNull(),
+    endsAt: text("ends_at").notNull(),
+    reason: text("reason").notNull(),
+    createdAt: text("created_at").notNull(),
+    createdBy: text("created_by").notNull(),
+    updatedAt: text("updated_at").notNull(),
+    revision: integer("revision").notNull().default(1),
+    endedAt: text("ended_at"),
+    endedBy: text("ended_by"),
+  },
+  // The rows not ended, by their end (the ingest lookup and the live count).
+  (t) => [index("suppressions_live_idx").on(t.endsAt).where(sql`${t.endedAt} IS NULL`)],
 );

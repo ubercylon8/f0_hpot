@@ -2,24 +2,38 @@
  * Copyright 2026 The f0_hpot Authors
  * SPDX-License-Identifier: Apache-2.0
  */
-import { and, asc, eq, ne, sql } from "drizzle-orm";
-import type { FastifyInstance, FastifyReply } from "fastify";
+import { and, asc, desc, eq, gt, isNull, ne, sql } from "drizzle-orm";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { z } from "zod";
 import {
+  cidrTooBroad,
   knownNetworkInputSchema,
   knownNetworkPatchSchema,
   MAX_KNOWN_NETWORKS,
+  MAX_LIVE_SUPPRESSIONS,
+  parseCidr,
+  suppressionInputSchema,
+  suppressionPatchSchema,
+  suppressionStateOf,
+  suppressionWindowError,
   type KnownNetwork,
+  type Suppression,
+  type SuppressionChange,
 } from "@f0/deception-shared";
 import type { Db } from "../db/index.js";
 import type { DbOrTx } from "../alerts/outbox.js";
-import { knownNetworks } from "../db/schema.js";
+import { knownNetworks, suppressions } from "../db/schema.js";
 import { newId } from "../ids.js";
+import { actorOf } from "../audit.js";
+import { announceSuppression, suppressionOf, suppressionRow } from "../triage/suppressions.js";
 
 /*
- * Sources: the known networks an operator names. A name labels the
- * incidents from inside the network when they are read (triage/networks.ts);
- * it never changes a severity or an alert.
+ * Sources: the known networks an operator names, and suppressions. A name
+ * labels the incidents from inside the network when they are read
+ * (triage/networks.ts); it never changes a severity or an alert. A
+ * suppression holds back the alerts of a network's incidents for a window
+ * (triage/suppressions.ts); every create, edit and end is audited and
+ * raises a system alert, and a suppression is ended, never deleted.
  */
 
 type Refusal = { status: 404 } | { status: 409; error: string; message: string };
@@ -48,8 +62,7 @@ function cidrTaken(tx: DbOrTx, cidr: string, exceptId: string | null): Refusal |
 export function registerSourceRoutes(
   app: FastifyInstance,
   db: Db,
-  // Used by the suppression routes (Task 6), which join these.
-  _deps: { maxAgeHours: number },
+  deps: { maxAgeHours: number; onAlert?: () => void },
   now: () => number,
 ): void {
   app.get("/api/v1/known-networks", { config: { permission: "read" } }, async (): Promise<KnownNetwork[]> => {
@@ -131,6 +144,200 @@ export function registerSourceRoutes(
     request.audit.detail = { cidr: removed.cidr, label: removed.label };
     return reply.send({ ok: true });
   });
+
+  // ---- Suppressions -------------------------------------------------------
+
+  // Every row: the live ones (scheduled or active) first, the soonest to end
+  // first; then the others, newest first.
+  app.get("/api/v1/suppressions", { config: { permission: "read" } }, async (): Promise<Suppression[]> => {
+    const at = now();
+    const atIso = new Date(at).toISOString();
+    const live = sql`(${suppressions.endedAt} IS NULL AND ${suppressions.endsAt} > ${atIso})`;
+    return db
+      .select()
+      .from(suppressions)
+      .orderBy(
+        sql`CASE WHEN ${live} THEN 0 ELSE 1 END`,
+        sql`CASE WHEN ${live} THEN ${suppressions.endsAt} END`,
+        desc(suppressions.createdAt),
+        desc(suppressions.id),
+      )
+      .limit(500)
+      .all()
+      .map((row) => suppressionOf(row, at));
+  });
+
+  app.post("/api/v1/suppressions", { config: { permission: "channels:write", audit: "suppression.create" } }, async (request, reply) => {
+    const parsed = suppressionInputSchema.safeParse(request.body);
+    if (!parsed.success) return reply.badRequest(issuesText(parsed.error));
+    const input = parsed.data;
+    const at = now();
+    const atIso = new Date(at).toISOString();
+    const startsAt = input.startsAt ?? atIso;
+    const shape = suppressionShapeError(input.cidr, startsAt, input.endsAt, at);
+    if (shape) return refuseSuppression(reply, shape);
+    const actor = actorLabel(request);
+    const result = db.transaction((tx): SuppressionChange | SuppressionRefusal => {
+      const live =
+        tx
+          .select({ n: sql<number>`count(*)` })
+          .from(suppressions)
+          .where(and(isNull(suppressions.endedAt), gt(suppressions.endsAt, atIso)))
+          .get()?.n ?? 0;
+      if (live >= MAX_LIVE_SUPPRESSIONS) return SUPPRESSION_REFUSALS.too_many_suppressions;
+      const row = {
+        id: newId("sup"),
+        cidr: input.cidr,
+        tokenTags: JSON.stringify(input.tokenTags),
+        tokenTypes: JSON.stringify(input.tokenTypes),
+        startsAt,
+        endsAt: input.endsAt,
+        reason: input.reason,
+        createdAt: atIso,
+        createdBy: actor,
+        updatedAt: atIso,
+        revision: 1,
+        endedAt: null,
+        endedBy: null,
+      };
+      tx.insert(suppressions).values(row).run();
+      const suppression = suppressionOf(row, at);
+      const announced = announceSuppression(tx, { action: "created", row: suppression, actor }, new Date(at), deps.maxAgeHours);
+      return { suppression, announced };
+    });
+    if (!("suppression" in result)) return refuseSuppression(reply, result);
+    if (result.announced) deps.onAlert?.();
+    request.audit.target = { type: "suppression", id: result.suppression.id };
+    request.audit.detail = { cidr: result.suppression.cidr, startsAt, endsAt: result.suppression.endsAt };
+    return reply.code(201).send(result);
+  });
+
+  app.patch("/api/v1/suppressions/:id", { config: { permission: "channels:write", audit: "suppression.update" } }, async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const parsed = suppressionPatchSchema.safeParse(request.body);
+    if (!parsed.success) return reply.badRequest(issuesText(parsed.error));
+    const patch = parsed.data;
+    const at = now();
+    const atIso = new Date(at).toISOString();
+    const actor = actorLabel(request);
+    const result = db.transaction((tx): (SuppressionChange & { fields: string[] }) | SuppressionRefusal => {
+      const current = suppressionRow(tx, id);
+      if (!current) return { status: 404 };
+      const state = suppressionStateOf(current, at);
+      if (state === "ended" || state === "expired") return SUPPRESSION_REFUSALS.suppression_ended;
+      // Sending back the start it has is no change to it.
+      if (patch.startsAt !== undefined && patch.startsAt !== current.startsAt && state !== "scheduled") {
+        return SUPPRESSION_REFUSALS.suppression_started;
+      }
+      const before = suppressionOf(current, at);
+      const next = {
+        cidr: patch.cidr ?? before.cidr,
+        tokenTags: patch.tokenTags ?? before.tokenTags,
+        tokenTypes: patch.tokenTypes ?? before.tokenTypes,
+        startsAt: patch.startsAt ?? before.startsAt,
+        endsAt: patch.endsAt ?? before.endsAt,
+        reason: patch.reason ?? before.reason,
+      };
+      // The merged row meets the rules a new one does, its 90 days counted from its own start.
+      const shape = suppressionShapeError(next.cidr, next.startsAt, next.endsAt, at);
+      if (shape) return shape;
+      const fields = (["cidr", "tokenTags", "tokenTypes", "startsAt", "endsAt", "reason"] as const).filter(
+        (f) => JSON.stringify(next[f]) !== JSON.stringify(before[f]),
+      );
+      const updated = {
+        ...current,
+        ...next,
+        tokenTags: JSON.stringify(next.tokenTags),
+        tokenTypes: JSON.stringify(next.tokenTypes),
+        updatedAt: atIso,
+        revision: current.revision + 1,
+      };
+      tx.update(suppressions)
+        .set({
+          cidr: updated.cidr,
+          tokenTags: updated.tokenTags,
+          tokenTypes: updated.tokenTypes,
+          startsAt: updated.startsAt,
+          endsAt: updated.endsAt,
+          reason: updated.reason,
+          updatedAt: updated.updatedAt,
+          revision: updated.revision,
+        })
+        .where(eq(suppressions.id, id))
+        .run();
+      const suppression = suppressionOf(updated, at);
+      const announced = announceSuppression(tx, { action: "changed", row: suppression, actor }, new Date(at), deps.maxAgeHours);
+      return { suppression, announced, fields };
+    });
+    if (!("suppression" in result)) return refuseSuppression(reply, result);
+    if (result.announced) deps.onAlert?.();
+    const { fields, ...change } = result;
+    request.audit.detail = { fields, cidr: change.suppression.cidr, endsAt: change.suppression.endsAt };
+    return reply.send(change);
+  });
+
+  app.post("/api/v1/suppressions/:id/end", { config: { permission: "channels:write", audit: "suppression.end" } }, async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const at = now();
+    const atIso = new Date(at).toISOString();
+    const actor = actorLabel(request);
+    const result = db.transaction((tx): SuppressionChange | SuppressionRefusal => {
+      const current = suppressionRow(tx, id);
+      if (!current) return { status: 404 };
+      const state = suppressionStateOf(current, at);
+      if (state === "ended" || state === "expired") return SUPPRESSION_REFUSALS.suppression_ended;
+      const ended = { ...current, endedAt: atIso, endedBy: actor, updatedAt: atIso, revision: current.revision + 1 };
+      tx.update(suppressions)
+        .set({ endedAt: ended.endedAt, endedBy: ended.endedBy, updatedAt: ended.updatedAt, revision: ended.revision })
+        .where(eq(suppressions.id, id))
+        .run();
+      const suppression = suppressionOf(ended, at);
+      const announced = announceSuppression(tx, { action: "ended", row: suppression, actor }, new Date(at), deps.maxAgeHours);
+      return { suppression, announced };
+    });
+    if (!("suppression" in result)) return refuseSuppression(reply, result);
+    if (result.announced) deps.onAlert?.();
+    request.audit.detail = { cidr: result.suppression.cidr };
+    return reply.send(result);
+  });
+}
+
+/** What a suppression's creator or ender is recorded as: the principal's label, or its kind when it has none. */
+function actorLabel(request: FastifyRequest): string {
+  const actor = actorOf(request.principal);
+  const label = actor.label?.trim() ?? "";
+  return label !== "" ? label : actor.kind;
+}
+
+const SUPPRESSION_REFUSALS = {
+  cidr_too_broad: { status: 400, error: "cidr_too_broad", message: "a suppression covers at most a /16 (IPv4) or a /48 (IPv6)" },
+  window_invalid: { status: 400, error: "window_invalid", message: "the end must be after the start and in the future" },
+  window_too_long: { status: 400, error: "window_too_long", message: "a suppression lasts at most 90 days from its start" },
+  too_many_suppressions: {
+    status: 409,
+    error: "too_many_suppressions",
+    message: `at most ${MAX_LIVE_SUPPRESSIONS} suppressions can be live at once; end one first`,
+  },
+  suppression_ended: { status: 409, error: "suppression_ended", message: "this suppression has ended; create a new one" },
+  suppression_started: {
+    status: 409,
+    error: "suppression_started",
+    message: "the start of a suppression that has begun cannot change",
+  },
+} as const;
+type SuppressionRefusal = (typeof SUPPRESSION_REFUSALS)[keyof typeof SUPPRESSION_REFUSALS] | { status: 404 };
+
+/** Why a suppression's network or window cannot be stored, or null. The network is canonical (cidrSchema). */
+function suppressionShapeError(cidr: string, startsAt: string, endsAt: string, at: number): SuppressionRefusal | null {
+  const network = parseCidr(cidr);
+  if (!network.ok || cidrTooBroad(network.cidr)) return SUPPRESSION_REFUSALS.cidr_too_broad;
+  const window = suppressionWindowError(startsAt, endsAt, at);
+  return window === null ? null : SUPPRESSION_REFUSALS[window];
+}
+
+function refuseSuppression(reply: FastifyReply, refusal: SuppressionRefusal) {
+  if (refusal.status === 404) return reply.notFound("suppression not found");
+  return reply.code(refusal.status).send({ error: refusal.error, message: refusal.message });
 }
 
 function refuse(reply: FastifyReply, refusal: Refusal) {

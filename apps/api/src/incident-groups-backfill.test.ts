@@ -101,13 +101,14 @@ function insertRows(db: Db, rows: readonly Row[]): void {
   })();
 }
 
-/** A database as an upgrade finds it: no group_id column, its indexes or the groups table. */
+/** A database as an upgrade finds it: no group_id column, the indexes on it or the groups table. */
 function upgradeDb(opts: { keepGroupTable?: boolean } = {}): Db {
   const db = createDb(":memory:");
   migrate(db);
   raw(db).exec(`
     DROP INDEX incidents_group_idx;
     DROP INDEX incidents_ungrouped_idx;
+    DROP INDEX incidents_group_suppressed_idx;
     ALTER TABLE incidents DROP COLUMN group_id;
   `);
   if (!opts.keepGroupTable) raw(db).exec("DROP TABLE incident_groups");

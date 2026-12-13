@@ -619,6 +619,28 @@ export function migrate(db: Db, log: MigrateLog = SILENT): void {
     CREATE INDEX IF NOT EXISTS incidents_group_idx ON incidents (group_id, acknowledged);
     CREATE INDEX IF NOT EXISTS incidents_ungrouped_idx ON incidents (received_at) WHERE group_id IS NULL;
   `);
+  // Suppressions (triage/suppressions.ts): never deleted, ended; the live
+  // ones are read at every ingest. A group's suppressions are read through
+  // its suppressed incidents (routes/incident-groups.ts).
+  client.exec(`
+    CREATE TABLE IF NOT EXISTS suppressions (
+      id TEXT PRIMARY KEY,
+      cidr TEXT NOT NULL,
+      token_tags TEXT NOT NULL DEFAULT '[]',
+      token_types TEXT NOT NULL DEFAULT '[]',
+      starts_at TEXT NOT NULL,
+      ends_at TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      created_by TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      revision INTEGER NOT NULL DEFAULT 1,
+      ended_at TEXT,
+      ended_by TEXT
+    );
+    CREATE INDEX IF NOT EXISTS suppressions_live_idx ON suppressions (ends_at) WHERE ended_at IS NULL;
+    CREATE INDEX IF NOT EXISTS incidents_group_suppressed_idx ON incidents (group_id, suppressed_by) WHERE suppressed_by IS NOT NULL;
+  `);
   // The backfill rewrote every incident row through the WAL: empty it
   // (outside the transaction). A blocked checkpoint is left to SQLite's own.
   if (backfilled !== null && backfilled.incidents > 0) truncateWal(db);
