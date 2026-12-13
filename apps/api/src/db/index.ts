@@ -4,6 +4,7 @@ import Database from "better-sqlite3";
 import * as schema from "./schema.js";
 import { markLegacyBreakerDisabled } from "../alerts/health.js";
 import { backfillLabels } from "../alerts/routing.js";
+import { backfillIncidentGroups, type BackfillResult } from "../triage/groups.js";
 
 export type Db = BetterSQLite3Database<typeof schema>;
 
@@ -73,7 +74,12 @@ export function truncateWal(db: Db): boolean {
   return checkpoint !== undefined && checkpoint.busy === 0;
 }
 
-export function migrate(db: Db): void {
+/**
+ * Create or upgrade the schema; safe at every start. `log` hears about the
+ * steps that can take a while on a large database (the one-time grouping of
+ * stored incidents).
+ */
+export function migrate(db: Db, log: MigrateLog = SILENT): void {
   const client = (db as unknown as { $client: Database.Database }).$client;
   client.exec(`
     CREATE TABLE IF NOT EXISTS tokens (
@@ -580,7 +586,50 @@ export function migrate(db: Db): void {
   // channels they select as well as those the tags at its close select
   // (alerts/throttle.ts). A row from before reads as none.
   addColumnIfMissing(client, "alert_throttle", "first_hit_tags", "first_hit_tags TEXT NOT NULL DEFAULT '[]'");
+  // Incident groups (triage/groups.ts) and the suppression that held back an
+  // incident's alert (null: none).
+  client.exec(`
+    CREATE TABLE IF NOT EXISTS incident_groups (
+      id TEXT PRIMARY KEY,
+      token_id TEXT NOT NULL REFERENCES tokens(id) ON DELETE CASCADE,
+      source_key TEXT NOT NULL,
+      first_seen_at TEXT NOT NULL,
+      last_seen_at TEXT NOT NULL,
+      first_received_at TEXT NOT NULL,
+      last_received_at TEXT NOT NULL,
+      count INTEGER NOT NULL,
+      max_severity TEXT NOT NULL,
+      unacknowledged_count INTEGER NOT NULL,
+      suppressed_count INTEGER NOT NULL DEFAULT 0,
+      last_incident_id TEXT NOT NULL,
+      notes TEXT
+    );
+    CREATE INDEX IF NOT EXISTS incident_groups_key_idx ON incident_groups (token_id, source_key, last_received_at);
+    CREATE INDEX IF NOT EXISTS incident_groups_recent_idx ON incident_groups (last_received_at, id);
+  `);
+  addColumnIfMissing(client, "incidents", "suppressed_by", "suppressed_by TEXT");
+  // The column gates the backfill, so both commit together: the incidents
+  // already stored are grouped once, at the upgrade that adds the column,
+  // and a crash part way leaves neither the column nor a group (the next
+  // start does it all again).
+  const backfilled = client.transaction((): BackfillResult | null =>
+    addColumnIfMissing(client, "incidents", "group_id", "group_id TEXT") ? backfillIncidentGroups(client, log) : null,
+  )();
+  client.exec(`
+    CREATE INDEX IF NOT EXISTS incidents_group_idx ON incidents (group_id, acknowledged);
+    CREATE INDEX IF NOT EXISTS incidents_ungrouped_idx ON incidents (received_at) WHERE group_id IS NULL;
+  `);
+  // The backfill rewrote every incident row through the WAL: empty it
+  // (outside the transaction). A blocked checkpoint is left to SQLite's own.
+  if (backfilled !== null && backfilled.incidents > 0) truncateWal(db);
 }
+
+/** Where migrate says what a long upgrade step is doing. */
+export interface MigrateLog {
+  info(message: string): void;
+}
+
+const SILENT: MigrateLog = { info: () => {} };
 
 /**
  * Bind what agents were given before agent_tokens existed: the token each

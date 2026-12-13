@@ -8,6 +8,7 @@ import { recordAudit, SYSTEM_ACTOR } from "./audit.js";
 import { StartupError } from "./auth.js";
 import { truncateWal, type Db } from "./db/index.js";
 import { alertDeliveries, alerts, auditLog, incidents, incidentSecrets, pipelineState, sessions } from "./db/schema.js";
+import { recountGroups } from "./triage/groups.js";
 
 /**
  * The retention sweep (spec §4.5): how long sensitive data lives. Captured
@@ -142,7 +143,9 @@ export class RetentionSweep {
    * - Incidents by `received_at` (`seen_at` for rows from before that
    *   column), skipping any with an alert still `pending` or `sending` to a
    *   channel; an incident's alerts (its own and digests naming it) are
-   *   deleted with it, their deliveries and its secrets by cascade.
+   *   deleted with it, their deliveries and its secrets by cascade; the
+   *   groups they were in are counted again from what is left, and a group
+   *   left empty is deleted.
    * - Audit rows by `at`.
    * - Sessions whose `expires_at` has passed.
    *
@@ -283,9 +286,16 @@ function incidentsBatch(tx: DbOrTx, before: string): number {
     .all()
     .map((r) => r.id);
   if (ids.length === 0) return 0;
+  const groupIds = tx
+    .selectDistinct({ groupId: incidents.groupId })
+    .from(incidents)
+    .where(inArray(incidents.id, ids))
+    .all()
+    .flatMap((r) => (r.groupId === null ? [] : [r.groupId]));
   // Deliveries go with their alert, secrets with their incident (ON DELETE CASCADE).
   tx.delete(alerts).where(inArray(alerts.incidentId, ids)).run();
   tx.delete(incidents).where(inArray(incidents.id, ids)).run();
+  recountGroups(tx, groupIds);
   return ids.length;
 }
 

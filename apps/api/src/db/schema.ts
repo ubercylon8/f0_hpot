@@ -97,9 +97,18 @@ export const incidents = sqliteTable(
     // Its id alone, indexed: the throttle asks whether this breadcrumb was
     // already alerted on this token (alerts/pipeline.ts).
     breadcrumbId: text("breadcrumb_id"),
+    // The incident group it joined (triage/groups.ts); null until it joins
+    // one (a join that failed at ingest is retried on a worker tick).
+    groupId: text("group_id"),
+    // The suppression that held back its alert; null: none.
+    suppressedBy: text("suppressed_by"),
   },
   (t) => [
     index("incidents_token_idx").on(t.tokenId),
+    // A group's unacknowledged count (recountUnacknowledged) and its incidents.
+    index("incidents_group_idx").on(t.groupId, t.acknowledged),
+    // The incidents a worker tick still has to place in a group (groupUngrouped).
+    index("incidents_ungrouped_idx").on(t.receivedAt).where(sql`${t.groupId} IS NULL`),
     // breadcrumbAlertedQuery (alerts/pipeline.ts), the only reader of breadcrumb_id.
     index("incidents_breadcrumb_alerted_idx")
       .on(t.breadcrumbId, t.tokenId, t.throttled, t.receivedAt)
@@ -113,6 +122,41 @@ export const incidents = sqliteTable(
     uniqueIndex("incidents_event_idx")
       .on(t.tokenId, t.eventId)
       .where(sql`${t.eventId} IS NOT NULL`),
+  ],
+);
+
+/**
+ * Incident groups (triage/groups.ts): the incidents of one token from one
+ * source while hits keep coming within INCIDENT_GROUP_WINDOW_MS of the last
+ * by ingest time. Seen times are the events' own; received times open and
+ * close a group. The counters follow its incidents (acknowledgement,
+ * retention); a token's hard delete removes its groups by the foreign key.
+ */
+export const incidentGroups = sqliteTable(
+  "incident_groups",
+  {
+    id: text("id").primaryKey(),
+    tokenId: text("token_id")
+      .notNull()
+      .references(() => tokens.id, { onDelete: "cascade" }),
+    // The source address, `agent:<id>` for an agent's event without one, or `-`.
+    sourceKey: text("source_key").notNull(),
+    firstSeenAt: text("first_seen_at").notNull(),
+    lastSeenAt: text("last_seen_at").notNull(),
+    firstReceivedAt: text("first_received_at").notNull(),
+    lastReceivedAt: text("last_received_at").notNull(),
+    count: integer("count").notNull(),
+    maxSeverity: text("max_severity").$type<IncidentSeverity>().notNull(),
+    unacknowledgedCount: integer("unacknowledged_count").notNull(),
+    suppressedCount: integer("suppressed_count").notNull().default(0),
+    lastIncidentId: text("last_incident_id").notNull(),
+    notes: text("notes"),
+  },
+  (t) => [
+    // The newest group of a token and source (joinGroup).
+    index("incident_groups_key_idx").on(t.tokenId, t.sourceKey, t.lastReceivedAt),
+    // The list, newest first, and its keyset paging.
+    index("incident_groups_recent_idx").on(t.lastReceivedAt, t.id),
   ],
 );
 

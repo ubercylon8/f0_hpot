@@ -7,6 +7,7 @@ import {
   tokenStatusSchema,
   incidentSeveritySchema,
   eventIdSchema,
+  incidentGroupIdSchema,
   reportedEventSchema,
   incidentBreadcrumbSchema,
   TOKEN_ID_MAX_LENGTH,
@@ -52,6 +53,7 @@ import { CLOUD_REFUSAL_MESSAGES } from "./cloud.js";
 import { BadCursorError, cloudOf, listTokensLegacy, listTokensPage, storedTags, tokenMetaOf } from "../token-list.js";
 import { newId, newTokenId } from "../ids.js";
 import { loadSourceIndex, sourceLabelsFor } from "../triage/networks.js";
+import { acknowledgeIncidents, groupSourceKey, joinGroup } from "../triage/groups.js";
 import type { AlertPipeline } from "../alerts/pipeline.js";
 import type { AgentMonitor } from "../alerts/agent-monitor.js";
 import { actorOf, RefusalAudit, recordAudit } from "../audit.js";
@@ -87,6 +89,9 @@ const IMAGE_CONTENT_TYPES = new Set([
 
 /** Agents remembered as told that their `critical` was recorded as `high`. */
 const MAX_TOLD_CRITICAL = 4096;
+
+/** A failed group join at ingest is logged at most once in this long. */
+const GROUP_JOIN_WARN_INTERVAL_MS = 60_000;
 
 export function registerTokenRoutes(
   app: FastifyInstance,
@@ -566,6 +571,7 @@ export function registerTokenRoutes(
         // Substring match against the event JSON (path, UA, DNS name...),
         // never against a captured credential (searchableEvent).
         q: z.string().max(200).optional(),
+        group_id: incidentGroupIdSchema.optional(),
       })
       .safeParse(request.query);
     if (!parsed.success) {
@@ -584,6 +590,7 @@ export function registerTokenRoutes(
     if (query.type) conditions.push(eq(tokens.type, query.type));
     if (query.token_id) conditions.push(eq(incidents.tokenId, query.token_id));
     if (query.q) conditions.push(like(searchableEvent(), `%${query.q}%`));
+    if (query.group_id) conditions.push(eq(incidents.groupId, query.group_id));
     let stmt = db
       .select({
         id: incidents.id,
@@ -599,6 +606,8 @@ export function registerTokenRoutes(
         notes: incidents.notes,
         agentId: incidents.agentId,
         breadcrumb: incidents.breadcrumb,
+        groupId: incidents.groupId,
+        suppressedBy: incidents.suppressedBy,
       })
       .from(incidents)
       .innerJoin(tokens, eq(incidents.tokenId, tokens.id))
@@ -636,6 +645,8 @@ export function registerTokenRoutes(
         throttled: incidents.throttled,
         agentId: incidents.agentId,
         breadcrumb: incidents.breadcrumb,
+        groupId: incidents.groupId,
+        suppressedBy: incidents.suppressedBy,
         agentHostname: agents.hostname,
         agentFound: agents.id,
       })
@@ -761,14 +772,16 @@ export function registerTokenRoutes(
     return reply.send({ ok: true });
   });
 
+  // Acknowledging keeps each group's unacknowledged count with its
+  // incidents (triage/groups.ts); one already acknowledged is answered ok.
   app.patch("/api/v1/incidents/:id/ack", { config: { permission: "incidents:triage", audit: "incident.ack" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
-    const result = db
-      .update(incidents)
-      .set({ acknowledged: true })
-      .where(eq(incidents.id, id))
-      .run();
-    if (result.changes === 0) return reply.notFound("incident not found");
+    const found = db.transaction((tx) => {
+      if (!tx.select({ id: incidents.id }).from(incidents).where(eq(incidents.id, id)).get()) return false;
+      acknowledgeIncidents(tx, [id]);
+      return true;
+    });
+    if (!found) return reply.notFound("incident not found");
     return reply.send({ ok: true });
   });
 
@@ -780,12 +793,9 @@ export function registerTokenRoutes(
     if (!parsed.success) {
       return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
     }
-    const result = db
-      .update(incidents)
-      .set({ acknowledged: true })
-      .where(inArray(incidents.id, parsed.data.ids))
-      .run();
-    return reply.send({ ok: true, updated: result.changes });
+    // `updated`: the incidents this call acknowledged (not those already acknowledged).
+    const updated = db.transaction((tx) => acknowledgeIncidents(tx, parsed.data.ids));
+    return reply.send({ ok: true, updated });
   });
 
   app.get("/api/v1/tokens/:id/internal-config", { config: { scope: "internal" } }, async (request, reply) => {
@@ -865,6 +875,17 @@ export function registerTokenRoutes(
   // `high`: one line per agent per process. Bounded: past the cap it starts
   // over, and an agent may be named again.
   const toldCritical = new Set<string>();
+  // A failed group join is logged at most once a minute, by the error's
+  // class: the message of a database error may quote a value.
+  let groupJoinWarnedAt: number | null = null;
+  const groupJoinFailed = (log: { warn: (obj: object, msg: string) => void }, err: unknown, at: number) => {
+    if (groupJoinWarnedAt !== null && at >= groupJoinWarnedAt && at - groupJoinWarnedAt < GROUP_JOIN_WARN_INTERVAL_MS) return;
+    groupJoinWarnedAt = at;
+    log.warn(
+      { errorClass: err instanceof Error ? err.constructor.name : typeof err },
+      "an incident could not join its group; it is recorded ungrouped, and a worker tick groups it",
+    );
+  };
   app.post(
     "/api/v1/incidents",
     {
@@ -1127,6 +1148,27 @@ export function registerTokenRoutes(
           // sensor watches only a file it planted, so the file was written,
           // and the cloud token stays held (breadcrumbs/store.ts, write_state).
           if (agentId !== null) noteBreadcrumbTriggered(tx, token.id, agentId);
+          // The incident's group, in a savepoint: a join that throws is
+          // rolled back alone and the incident is recorded ungrouped, for a
+          // worker tick to place (groupUngrouped). Grouping never costs an
+          // incident or its alert.
+          let groupId: string | null = null;
+          try {
+            groupId = tx.transaction((sp) =>
+              joinGroup(sp, {
+                incidentId,
+                tokenId: token.id,
+                sourceKey: groupSourceKey(sourceIp, agentId),
+                seenAt: eventTime,
+                receivedAt: receivedAt.toISOString(),
+                severity,
+                acknowledged: false,
+                suppressed: false,
+              }),
+            );
+          } catch (err) {
+            groupJoinFailed(request.log, err, now());
+          }
           tx.insert(incidents)
             .values({
               id: incidentId,
@@ -1142,6 +1184,7 @@ export function registerTokenRoutes(
               agentId,
               breadcrumb: link,
               breadcrumbId: link?.id ?? null,
+              groupId,
             })
             .run();
           if (eventKey !== null) recordCloudEvent(tx, token.id, eventKey, incidentId);
