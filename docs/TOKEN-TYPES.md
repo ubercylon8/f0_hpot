@@ -455,7 +455,7 @@ character a name does not need.
 
 | `kind` | What the create script makes |
 |---|---|
-| `kerberoast` | An enabled user account with the service principal name you give (`spn`, for example `MSSQLSvc/db01.corp.example.test:1433`): a service ticket requested for it is what Kerberoasting asks for |
+| `kerberoast` | An enabled user account with the service principal name you give (`spn`, for example `MSSQLSvc/db01.corp.example.test:1433`): a service ticket requested for it is what Kerberoasting asks for. The SPN must not name a real host or alias in the domain: it could break Kerberos for that host's service |
 | `asrep` | An enabled user account with Kerberos pre-authentication turned off: a ticket requested for it without pre-authentication is what AS-REP roasting asks for |
 | `admin_lookalike` | A disabled user account in no group, under a name you choose to look like an administrator's: any use of it can only fail |
 | `computer` | An enabled computer account, `<name>$`, with the DNS host name you give |
@@ -474,9 +474,12 @@ one you typed, or none. Read both before you run them.
 - **The password** is 40 characters drawn by the script from the system's
   random number generator, drawn again until it has an upper-case letter,
   a lower-case letter and a digit and holds no three consecutive
-  characters of the account's name. It is set once, as a secure string,
-  then cleared: it is never printed, written to a file or returned, and the
-  product never sees it. Nobody knows it.
+  characters of the account's name (compared character by character). It
+  exists only as an array of characters, appended one at a time to a
+  secure string by method calls, then cleared: no cmdlet receives it, so
+  PowerShell module logging (event 4103, which records the values a
+  cmdlet is called with) does not record it. It is never printed, written
+  to a file or returned, and the product never sees it. Nobody knows it.
 - **The output** is the new object's GUID and nothing else. Keep it: the
   remove script needs it.
 - **A failed create** stops with the cmdlet's own error and prints no GUID.
@@ -487,7 +490,17 @@ one you typed, or none. Read both before you run them.
   that GUID, and deletes it only when its `sAMAccountName` is the decoy's
   (letter case ignored; a computer's with its `$`), after asking you to
   confirm; any other object is left, with "The object with this GUID does
-  not have the expected account name; nothing was removed."
+  not have the expected account name; nothing was removed." It leaves out
+  `-Recursive` on purpose: an object with children (a computer object can
+  have some) is not removed, and the cmdlet says so.
+- **What the object looks like.** The script sets the name, the
+  description you typed and what the kind needs, nothing else: a user
+  decoy has no UPN, `displayName`, `givenName` or `sn`, its CN is its
+  account name, and its logon count is 0; a computer decoy has no
+  `operatingSystem`. That shape is the same in every deployment, and a
+  careful attacker can fingerprint it. You may set those attributes by
+  hand after the script has run: the sensor matches the account name
+  only, so it is unaffected.
 
 **Trigger:** none from the gateway: `matchTrigger` never matches. A
 `winlog` sensor that lists the token reports the controller's events that
@@ -516,9 +529,13 @@ directory_token_not_deployable`), not served as a decoy file, and not
 another sensor's own token (`400 winlog_token_invalid`, for both).
 
 **Deleting it:** run the remove script as well; deleting the token removes
-nothing from the directory. Remove it from the `winlog` sensor first, so
-the agent stops watching it. Either way, a report of it still in the
-agent's spool is refused and raises `agent_report_refused`
+nothing from the directory. Remove it from the `winlog` sensor first: a
+hard delete (single or bulk) of a token that any agent's sensor lists,
+enabled or not, is refused (`409 directory_token_watched`, naming the
+agents), and nothing is deleted. Revoking or pausing it is not refused:
+the agent still watches the account, and its reports are dropped (`404`).
+Once the token is off the sensor, a report of it still in the agent's
+spool is refused and raises `agent_report_refused`
 ([`docs/AGENT-GUIDE.md`](AGENT-GUIDE.md#trigger-spool)).
 
 ---

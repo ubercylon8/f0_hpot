@@ -836,11 +836,15 @@ it.** The token's files are two PowerShell scripts
 (`packages/tokens-core/src/directory-tokens.ts`), which the operator reads
 and runs with their own rights. The create script draws the account's
 password itself, 40 characters from the system's random number generator,
-sets it once as a secure string and clears it: the password is never
-printed, written or returned, and nobody knows it. The script prints the
+held only as an array of characters, appends them one at a time to a
+secure string by method calls and clears the array: no cmdlet receives the
+password, so PowerShell module logging (event 4103, which records the
+values a cmdlet is called with) does not record it, and it is never
+printed, written or returned. Nobody knows it. The script prints the
 new object's GUID and nothing else. The remove script deletes only the
 object with the GUID it is given, and only when that object's
-`sAMAccountName` is the decoy's; any other is left. Neither script nor the
+`sAMAccountName` is the decoy's; any other is left. It leaves out
+`-Recursive` on purpose: an object with children is not removed. Neither script nor the
 object it makes names the product or holds the token id; a description is
 set only when the operator typed one. A failed create stops with the
 cmdlet's error, prints no GUID, and leaves any object it made (for
@@ -876,7 +880,12 @@ sensor or removes it unbinds it, in the same transaction. An enabled
 (`winlog_windows_only`), and an agent runs one at most
 (`winlog_one_per_agent`). An `ad_account` token is never deployed, never a
 decoy file and never another sensor's own token; a breadcrumb never
-targets a `winlog` sensor.
+targets a `winlog` sensor. A token any sensor lists, enabled or not, is
+not hard-deleted (`409 directory_token_watched`, naming the agents): a
+deleted one would still be watched, and the agent's reports of it refused
+with a false `agent_report_refused`. An agent re-enrolled on a system that
+is not Windows has its `winlog` sensors disabled and its `ad_account`
+bindings removed in the enrolment's transaction.
 
 ## Agent trust
 
@@ -1768,12 +1777,16 @@ nobody assumes it is.
   asks for an AES ticket is reported as well; `weak_etype` marks RC4 and
   DES. An NTLM logon to the controller itself gives two reports (its 4776
   and its 4624 or 4625). A backlog read after the agent was stopped can
-  give up to 20 reports for each second of it. A name the directory may
+  give up to 20 reports for each decoy, and 200 in all, for each second
+  of it. An event log record over 64 KiB, or one Windows cannot render, is
+  skipped and never parsed; since it may have named a decoy, its count is
+  reported (`events_skipped`). A name the directory may
   resolve to the decoy but that differs in more than ASCII letter case (a
   full-width letter, the Kelvin sign) is not matched. A lost position (a
   cleared or wrapped log) is reported, and the events in between are not
   read. Reports of an `ad_account` token still in an agent's spool when a
-  save unbinds it are refused, with `agent_report_refused`.
+  save unbinds it are refused, with `agent_report_refused`; a listed token
+  is not hard-deleted, so deleting one does not raise it.
 - **The event log binding's guards are syntactic.** `unsafe` in
   `agent/internal/winevt/winevt_windows.go` could still rewrite a loaded
   DLL's name through a pointer cast; that file is a reviewer's obligation
@@ -1782,6 +1795,15 @@ nobody assumes it is.
   their shape, and a password drawn as they draw it, can be matched by
   whoever finds a script. The object in the directory carries only what
   the operator chose.
+- **The decoy object's shape is the same in every deployment.** A user
+  decoy has no UPN, `displayName`, `givenName` or `sn`, its CN equals its
+  account name, and its logon count is 0; a computer decoy has no
+  `operatingSystem`. A careful attacker can fingerprint that shape. The
+  operator may set those attributes by hand after the script has run;
+  the sensor matches the account name only, so it is unaffected.
+- **A `kerberoast` decoy's SPN must not name a real host or alias in the
+  domain**: it could break Kerberos for that host's service. The schema
+  checks the SPN's form, not what it names.
 - **CI runs the SSH real-client tests but not the `smbclient` or
   `xfreerdp3` ones** (those binaries are not installed there, so the
   recorded fixtures are replayed), and it runs no e2e suite.
@@ -1840,7 +1862,9 @@ after it; the whole sensor reported a real logon of the test's own
 account as `logon_succeeded`, and reported nothing for an absent account
 while reading other events. Not exercised: a cleared or wrapped Security
 log under the strict bookmark; a restart of the event log service; the
-sensor's cost and throughput on a real controller.
+sensor's cost and throughput on a real controller; the binding's
+behaviour on an Event Log service restart and on a very large batch
+(`RPC_S_INVALID_BOUND`) was not verified.
 
 ## How to verify
 
@@ -1905,9 +1929,9 @@ after the table names what has none. Run the API tests with
 | A cloud incident's alert says what happened, a probe nothing of what it claims, and a missing address reads "not stated" | `apps/api/src/alerts/render.test.ts`: "a key_used: the outcome, the call, the stated caller and the key id's words", "a probe states nothing of its cloud fields; other events and other tokens get no line", "every text channel says it, and a missing address reads not stated, never undefined" |
 | On a running gateway, API and agent, with provider events written from the providers' documentation and no cloud account: a planted AWS or Azure key used is a critical `key_used` linked to its breadcrumb and host, anything else a low probe; the gateway's body limits hold; one key is planted in one place; a burst of uses pages ten times; no ingest or key secret is found anywhere but the planted file and its delivery | `node scripts/e2e/cloud.mjs` (self-contained; 7 checks; runs in a private network namespace, see `AGENTS.md`) |
 | A cloud token is never deployed, and is served as a decoy file only once armed | `apps/api/src/sensor-config.test.ts`: "a cloud token is never deployed", "an unarmed one is left out as not_armed" |
-| An `ad_account` script sets a password nobody sees, prints only the GUID, names neither the product nor the token, removes only the object whose GUID and name match, and keeps hostile config out of code | `packages/tokens-core/src/directory-tokens.test.ts`: "draws a long password from the system generator and never shows it", "prints the object GUID and nothing else", "names neither the product nor the token", "has a remove script that checks the name before it removes", "keeps hostile config out of code: the schema refuses it, and a quote would be doubled", "doubles each of the five quote characters PowerShell accepts" |
-| A `winlog` sensor is saved only as the rules say, binds its tokens only while enabled and listed, and an agent's `critical` on an `ad_account` token is `high` | `apps/api/src/winlog-sensor.test.ts`: "refuses an enabled winlog on a non-Windows agent, accepts a disabled one", "refuses a token that does not exist, is not an ad_account, or is not active, and names it", "at most one enabled winlog sensor per agent", "bound while listed by an enabled winlog; unbound by a save that drops it, disables it or removes the sensor; others keep theirs", "are refused, naming both tokens and the name (case folded, computer with its $)", "a deployment of an ad_account token to a host is refused", "a decoy file of an smb or ssh sensor cannot name an ad_account token", "is refused with the target_invalid refusal of the route, enabled or not", "a bound token's critical report is stored as high; an unbound one is 422 token_not_assigned" |
-| The `winlog` sensor reports only events naming a decoy, inert, at most 20 a second of the log, with a stable event id, and reports a lost position | `agent/internal/sensors/winlog_test.go`: `TestWinlogAcceptance7`, `TestWinlogMapsEveryRowOfTheTable`, `TestWinlogMatchesNamesIgnoringCaseRealmAndDomain`, `TestWinlogReportsWhatAClientTypedInert`, `TestWinlogDetailHasNoCredentialKey`, `TestWinlogSubscribesByEventIDOnly`, `TestWinlogThousandEventsInOneSecondGiveTwentyAndASummary`, `TestWinlogReplaysABacklogInFull`, `TestWinlogEventIDIsStablePerRecord`, `TestWinlogReportsEachLostPosition`, `TestWinlogSubscribesAgainAfterAnError`, `TestWinlogDropsOtherAccountsCheaply`, `TestWinlogAgreesWithTheSharedLists`; `winlog_event_test.go`: `TestWinlogParseDoesNotExpandEntities`, `TestWinlogParseToleratesWhatXMLRefuses`; `agent/incident_test.go`: `TestAReportOfOneRecordCarriesTheSameEventIDEachTime`; `FuzzWinlogEvent` |
+| An `ad_account` script sets a password nobody sees, prints only the GUID, names neither the product nor the token, removes only the object whose GUID and name match, and keeps hostile config out of code | `packages/tokens-core/src/directory-tokens.test.ts`: "draws a long password from the system generator and never shows it", "never hands the password to a cmdlet, and never holds it as one string", "prints the object GUID and nothing else", "names neither the product nor the token", "has a remove script that checks the name before it removes", "keeps hostile config out of code: the schema refuses it, and a quote would be doubled", "doubles each of the five quote characters PowerShell accepts" |
+| A `winlog` sensor is saved only as the rules say, binds its tokens only while enabled and listed, keeps a listed token from a hard delete, is disabled when its agent re-enrols on another system, and an agent's `critical` on an `ad_account` token is `high` | `apps/api/src/winlog-sensor.test.ts`: "a single hard delete is refused 409 naming the agents, enabled or disabled sensor; a revoke is not", "a bulk delete with one listed token deletes nothing and names it", "no report refusal (and no compromise alert) follows from deleting, pausing or revoking a listed token", "has its winlog sensor disabled and its ad_account bindings removed, in the enrolment, audited", "refuses an enabled winlog on a non-Windows agent, accepts a disabled one", "refuses a token that does not exist, is not an ad_account, or is not active, and names it", "at most one enabled winlog sensor per agent", "bound while listed by an enabled winlog; unbound by a save that drops it, disables it or removes the sensor; others keep theirs", "are refused, naming both tokens and the name (case folded, computer with its $)", "a deployment of an ad_account token to a host is refused", "a decoy file of an smb or ssh sensor cannot name an ad_account token", "is refused with the target_invalid refusal of the route, enabled or not", "a bound token's critical report is stored as high; an unbound one is 422 token_not_assigned" |
+| The `winlog` sensor reports only events naming a decoy, inert, at most 20 a second of the log for each decoy and 200 in all, with a stable event id, and reports a lost position and the records it skipped | `agent/internal/sensors/winlog_test.go`: `TestWinlogAcceptance7`, `TestWinlogMapsEveryRowOfTheTable`, `TestWinlogMatchesNamesIgnoringCaseRealmAndDomain`, `TestWinlogReportsWhatAClientTypedInert`, `TestWinlogDetailHasNoCredentialKey`, `TestWinlogSubscribesByEventIDOnly`, `TestWinlogThousandEventsInOneSecondGiveTwentyAndASummary`, `TestWinlogReplaysABacklogInFull`, `TestWinlogEventIDIsStablePerRecord`, `TestWinlogReportsEachLostPosition`, `TestWinlogSubscribesAgainAfterAnError`, `TestWinlogDropsOtherAccountsCheaply`, `TestWinlogAgreesWithTheSharedLists`; `winlog_event_test.go`: `TestWinlogParseDoesNotExpandEntities`, `TestWinlogParseToleratesWhatXMLRefuses`; `agent/incident_test.go`: `TestAReportOfOneRecordCarriesTheSameEventIDEachTime`; `FuzzWinlogEvent` |
 | The event log binding loads only `wevtapi.dll`, takes only its six procedures, and resumes or reports a lost position | `agent/internal/winevt/guard_test.go`: `TestTheBindingReachesOnlyWevtapiAndItsSixProcedures`, `TestTheBindingGuardRefuses`, `TestTheBindingGuardRefusesWhatTheDirectoryHolds`; the Semgrep rules `winevt-no-dynamic-dll` and `winevt-only-wevtapi`; `reader_test.go`: `TestAStoredBookmarkIsUsedWhileTheLogHoldsIt`, `TestABookmarkTheLogNoLongerHoldsIsLostOnce`, `TestAStalePositionLaterInARunIsLostAndReadingGoesOn`, `TestEventsThatCannotBeRenderedAreSkippedUpToARun`. The Windows tests (`winevt_windows_test.go`, `agent/internal/sensors/winlog_windows_test.go`) run only on Windows, by hand |
 | The honeypots' bounds hold | `agent/internal/sensors/shell_round5_test.go`: `TestShellSessionEndsAtItsReportCap`, `TestShellPasswordFieldIsBounded`, `TestSSHSessionsAreCappedPerSensor`, `TestReportTextIsNeverLonger`; `shell_test.go`: `TestShellOutputIsCappedAt256KiB`; `shell_round3_test.go`: `TestShellWorkBudgetEndsTheSession`; `shell_round2_test.go`: `TestShellPausesStayWithinTheBudget`; `ssh_refuse_test.go`: `TestSSHSessionsAreCappedPerConnection`, `TestSSHRefusalReportsAreCappedPerConnection`; `smb2_session_test.go`: `TestSMB2CredentialReportsAreCappedPerConnection`; `smb2_tree_test.go`: `TestSMB2CompoundReadsShareOneReadsWorth`, `TestSMB2CompoundReadsHeapIsBounded`; `decoyfs_test.go`: `TestParseDecoyFilesStopsAtSixteen` |
 | A password piped to the shell's `sudo -S` goes to the vault and is masked in the command that delivered it | `agent/internal/sensors/shell_round2_test.go`: `TestShellCapturedPasswordsAreMaskedOnTheirLine`, `TestShellMaskingKeepsTheEvidence`; `shell_round5_test.go`: `TestShellMaskedValuesTravelInThePasswordField`; `shell_test.go`: `TestSSHSudoSPasswordIsNeitherACommandNorLogged` |

@@ -159,7 +159,10 @@ still in the console. To let it through:
 2. Run the enrollment one-liner on the host again within that hour.
 
 One enrollment in the window replaces the agent's key and closes the
-window; the old key stops working at once. If you did not reinstall that
+window; the old key stops working at once. An agent re-enrolled on a
+system that is not Windows has its enabled `winlog` sensors disabled
+(their list kept) and its `ad_account` bindings removed, in the same
+transaction; the audit entry says so (`winlog_disabled`). If you did not reinstall that
 host, a `409` means someone holding an enrollment token tried to take its
 place: the console raises `agent_enroll_refused` (see
 [Sensor state and alerts](#sensor-state-and-alerts)) and the audit log
@@ -595,9 +598,10 @@ any other key it was sent is dropped. Further rules:
   twice.
 - The sensor's own `token_id` is a `honeypot` token like any sensor's
   (made at the save when none is given); it carries the sensor's own
-  reports, `events_truncated` and `bookmark_lost`. An `ad_account` token
-  is never a sensor's own token, nor a decoy file of an `smb` or `ssh`
-  sensor (`400 winlog_token_invalid`), and is never deployed to a host
+  reports, `events_truncated`, `events_skipped` and `bookmark_lost`. An
+  `ad_account` token is never a sensor's own token, nor a decoy file of
+  an `smb` or `ssh` sensor (`400 winlog_token_invalid`), and is never
+  deployed to a host
   (`400 directory_token_not_deployable`). A breadcrumb cannot target a
   `winlog` sensor (`400 target_invalid`).
 - A listed token is bound to the agent while an enabled `winlog` sensor
@@ -610,6 +614,11 @@ any other key it was sent is dropped. Further rules:
 - A listed token that is paused or revoked later makes the next save of
   the agent's sensors fail, naming it: remove it from the list. Meanwhile
   the agent's reports of it answer `404` and are dropped.
+- A token any agent's sensor lists, enabled or not, is not hard-deleted
+  (`409 directory_token_watched`, naming the agents; a bulk delete with
+  one such token deletes nothing): remove it from the sensor first.
+- A Windows agent re-enrolled on another system has its `winlog` sensor
+  disabled ([Enrollment](#enrollment)).
 
 The agent checks the configuration again and fails the sensor with the
 reason when `token_id` is not a token id, or when `accounts` is empty, has
@@ -631,8 +640,11 @@ case and nothing else. A client chooses the name and the form it sends, so
 full-width letter or the Kelvin sign does not. One event gives at most one
 report. The events of other accounts, most of what a controller logs, are
 dropped by one scan of the event's text before it is parsed. An event
-whose rendering is over 64 KiB is skipped, and one that does not parse is
-dropped; both are counted in the agent's log, not reported.
+whose rendering is over 64 KiB, or that Windows cannot render, is skipped
+and never parsed: it may have named a decoy (a padded workstation name),
+so the count is reported as `events_skipped` (medium, on the sensor's own
+token, `count`), at most once a second. One that does not parse is
+dropped and counted in the agent's log, not reported.
 
 | Event id | Logged by the controller when | Reported as |
 |---|---|---|
@@ -659,15 +671,20 @@ event read from a controller's log is the agent's own word for what the log
 holds, so a successful logon as a decoy is `high`, as any agent's report
 can be.
 
-**At most 20 reports a second.** The sensor reports at most 20 events for
-each second of the log, the second the event was logged (`SystemTime`; an
-event whose time cannot be read counts in the agent's current second).
-The rest are counted, and one `events_truncated` report (low, on the
-sensor's own token, with `count` and `event_ids`, the distinct event ids
-dropped, at most 5) is sent a second later by the agent's clock, or when
-the sensor stops. A backlog read after the agent was stopped is reported
-as it was spread when it was logged: up to 20 reports for each second of
-it, within the limits of the [spool](#trigger-spool).
+**At most 20 reports a second for each decoy, 200 in all.** The sensor
+reports at most 20 events naming one decoy account for each second of the
+log, the second the event was logged (`SystemTime`; an event whose time
+cannot be read counts in the agent's current second), and at most 200 for
+all its accounts together, so a flood about one decoy does not hide
+another's events. The rest are counted, and one `events_truncated` report
+(on the sensor's own token, at the highest severity among the reports it
+dropped, so `high` when a `high` one was dropped, else `medium` or `low`;
+with `count`, `event_ids`, the distinct event ids dropped, at most 5, and
+`accounts`, up to 5 decoy account names that had reports dropped) is sent
+a second later by the agent's clock, or when the sensor stops. A backlog
+read after the agent was stopped is reported as it was spread when it was
+logged: up to those limits for each second of it, within the limits of
+the [spool](#trigger-spool).
 
 **Where it resumes.** The sensor keeps its position in the log as a
 bookmark in the key store, `<state dir>/keys/winlog-bookmark`
@@ -700,9 +717,9 @@ to a minute; the wait starts again at 1 s after a subscription that
 delivered an event or lasted a minute. It shows `running` again at the new
 subscription's first event, saved position, skip or lost position, or once
 it has lasted 2 seconds.
-An event Windows cannot render is skipped and counted, and the bookmark
-moves past it; 16 such events in a row end the subscription with the
-error, which is then retried the same way.
+An event Windows cannot render is skipped, counted and reported as
+`events_skipped`, and the bookmark moves past it; 16 such events in a row
+end the subscription with the error, which is then retried the same way.
 
 **What the domain controllers need.**
 
@@ -1063,7 +1080,8 @@ carries no credential.
 | `rdp` | `credssp_credentials` | high | `username`, `domain`, `host`, `hashcat` |
 | `winlog` | `asrep_roast`, `tgt_requested`, `service_ticket_requested`, `logon_succeeded`, `ntlm_validation_succeeded` | high | `event_id`, `record_id`; `account` (the decoy's name as listed) and `account_as_typed` (the name as logged); `computer` (the controller, as logged); `source_ip` and `source_port` when the event logged an address (an IPv4 address mapped in IPv6 given as IPv4; none for `-`); `requester` (4769: the account that asked); `workstation` (4624, 4625, 4776); `logon_type` (4624, 4625); `etype` and `weak_etype` (when an encryption type was logged); `pre_auth_type` (4768, 4771); `failure_code` (a `Status` that is not 0); `failure_sub_code` (4625). Every text taken from the event is cut and cleaned of control and format characters: a client chooses the name a 4768 or 4625 logs |
 | `winlog` | `tgt_request_failed`, `preauth_failed`, `logon_failed`, `ntlm_validation_failed` | medium | As above |
-| `winlog` | `events_truncated` | low | On the sensor's own token: `count` (reports not sent), `event_ids` (the distinct event ids among them, at most 5) |
+| `winlog` | `events_truncated` | the highest among the reports dropped | On the sensor's own token: `count` (reports not sent), `event_ids` (the distinct event ids among them, at most 5), `accounts` (up to 5 decoy account names that had reports dropped) |
+| `winlog` | `events_skipped` | medium | On the sensor's own token: `count`, the event log records skipped unparsed (over 64 KiB, or not renderable); one of them may have named a decoy |
 | `winlog` | `bookmark_lost` | medium | On the sensor's own token: the position in the log was lost, and the events between were not read |
 
 The `http_login`, `planted_credential` and `file_watch` sensors report as
@@ -1225,9 +1243,10 @@ the refusals that got none (`suppressed`); the alert is raised at most
 once an hour for each host name. Before you delete such a token
 (**delete permanently** in its drawer, `?hard=true` in the API), remove or re-point
 the sensor first and let the agent take the change at its next heartbeat;
-otherwise expect the alert and dismiss it. Removing an `ad_account`
-token from a `winlog` sensor while the agent still holds reports of it
-raises the same alert. Revoking the token instead
+otherwise expect the alert and dismiss it. An `ad_account` token a
+`winlog` sensor lists is not hard-deleted at all (`409
+directory_token_watched`); removing it from the sensor while the agent
+still holds reports of it raises the same alert. Revoking the token instead
 raises nothing: the agent's reports for it answer `404` and are dropped. Anything
 else — no answer, 401, 403, 408, 429, 5xx — keeps it and retries after a
 delay that starts at 1 s and doubles to 60 s, with ±20 % jitter, or after

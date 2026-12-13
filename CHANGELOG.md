@@ -828,8 +828,11 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   `logon_succeeded` and `ntlm_validation_succeeded` (high),
   `tgt_request_failed`, `preauth_failed`, `logon_failed` and
   `ntlm_validation_failed` (medium), with `weak_etype` for RC4 and DES
-  tickets; at most 20 reports a second of the log and one
-  `events_truncated` (low) for the rest; its position kept in
+  tickets; at most 20 reports a second of the log for each decoy and 200
+  in all, and one `events_truncated` for the rest, at the highest severity
+  it dropped, naming up to 5 of the decoys (`accounts`); an event log
+  record over 64 KiB or not renderable skipped unparsed and its count
+  reported as `events_skipped` (medium); its position kept in
   `<state dir>/keys/winlog-bookmark`, a lost one reported as
   `bookmark_lost` (medium) each time; a failed subscription retried after
   1 s up to a minute, the sensor shown failed meanwhile; an event id
@@ -843,7 +846,13 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   another; an `ad_account` token is never another sensor's own token or a
   decoy file (`winlog_token_invalid`), never deployed (`400
   directory_token_not_deployable`), and a breadcrumb never targets a
-  `winlog` sensor. The Windows event log binding,
+  `winlog` sensor. A token a sensor lists, enabled or not, is not
+  hard-deleted (`409 directory_token_watched`, naming the agents), and an
+  agent re-enrolled on a system that is not Windows has its `winlog`
+  sensors disabled and its `ad_account` bindings removed. The scripts set
+  only the name, the description and what the kind needs, so the decoy's
+  shape is the same everywhere (documented, with what to set by hand); the
+  remove script leaves out `-Recursive` on purpose. The Windows event log binding,
   `agent/internal/winevt`, with its guard test and the Semgrep rules
   `winevt-no-dynamic-dll` and `winevt-only-wevtapi`; `FuzzWinlogEvent` in
   CI.
@@ -1303,13 +1312,16 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
 
 - **Active Directory decoys:** the product creates nothing in the
   directory, holds no credential of it and never connects to it; the
-  create script's password is never printed, stored or returned, and every
+  create script's password is never printed, stored or returned, and is
+  handed to no cmdlet (it is appended to a secure string one character at
+  a time, so PowerShell module logging does not record it), and every
   configured value reaches a script through a strict schema and a
   single-quoted literal. A `winlog` report is at most `high`. An
   `ad_account` token is bound to an agent only while an enabled `winlog`
   sensor of it lists it: a save that stops listing it unbinds it, and a
   report of it still in the agent's spool is then refused (`422`,
-  `agent_report_refused`). Nothing read from an event is put in a query or
+  `agent_report_refused`); a listed token is not hard-deleted, so deleting
+  a watched decoy raises no false `agent_report_refused`. Nothing read from an event is put in a query or
   run, and every text taken from one is cut and cleaned before it is
   reported. The event log binding, `agent/internal/winevt`, alone loads
   `wevtapi.dll` and takes six procedures from it, with no callback, held by

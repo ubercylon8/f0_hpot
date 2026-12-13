@@ -253,23 +253,32 @@ module makes, needs, reports and costs is in
 ### Active Directory decoy account
 An account in your own Active Directory that nobody should use, watched on
 your domain controllers. Create `ad_account` with an account name and a
-kind: `kerberoast` (a service account with the SPN you give), `asrep` (an
+kind: `kerberoast` (a service account with the SPN you give; the SPN must
+not name a real host or alias in your domain, which could break Kerberos
+for that service), `asrep` (an
 account without Kerberos pre-authentication), `admin_lookalike` (a
 disabled account named like an administrator's) or `computer` (a computer
 account with the DNS name you give). The token's files are two PowerShell
 scripts: read `create-account.ps1`, then run it with the `ActiveDirectory`
 module as an account allowed to create accounts, with `-Path` naming the
 organizational unit (otherwise the directory's default container). It
-sets a random password that is never shown and prints the new object's
-GUID: keep it, `remove-account.ps1 -ObjectGuid <GUID>` needs it, and
-deletes only that object, and only when its name is the decoy's. Then list
+sets a random password that is never shown (and never passed to a cmdlet,
+so PowerShell module logging does not record it) and prints the new
+object's GUID: keep it, `remove-account.ps1 -ObjectGuid <GUID>` needs it,
+and deletes only that object, only when its name is the decoy's, and not
+when it has children. The object has the same plain shape in every
+deployment (no display or first name, no UPN, never logged on), which a
+careful attacker can recognise: you may fill those in by hand afterwards,
+and the sensor still matches its name. Then list
 the token in the `winlog` sensor of an agent on every domain controller
 (section 4). A ticket-granting ticket issued for it, a service ticket
 requested for it, and a logon or NTLM validation as it that succeeds are
 **high** incidents; a failed ticket-granting ticket request,
 pre-authentication, logon or NTLM validation is **medium**; never
 critical. The platform creates nothing in your directory: run the
-remove script when you delete the token. What each kind makes, the events
+remove script when you delete the token, and take the token off the
+`winlog` sensor first (a listed token cannot be deleted). A Windows agent
+re-enrolled on another system has its `winlog` sensor disabled. What each kind makes, the events
 and the audit policy the controllers need are in
 [`docs/TOKEN-TYPES.md`](TOKEN-TYPES.md#ad_account) and
 [`docs/AGENT-GUIDE.md`](AGENT-GUIDE.md#the-winlog-sensor).

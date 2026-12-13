@@ -170,10 +170,15 @@ behind it. Bindings are not removed while the agent exists, because a
 trigger for a sensor removed a minute ago may still be in that agent's spool.
 The one exception is an `ad_account` token: it is bound only while an
 enabled `winlog` sensor of the agent lists it, and a save that stops
-listing it unbinds it in the same transaction. A decoy account is watched
+listing it unbinds it in the same transaction, as does a re-enrolment on
+a system that is not Windows, which also disables the agent's `winlog`
+sensors. A decoy account is watched
 on purpose, by name; an agent that no longer watches it must not keep
 reporting on it, and the cost, a report of it still in the spool being
-refused, is the smaller one.
+refused, is the smaller one. For the same reason a token that a sensor
+lists, enabled or not, is not hard-deleted (`409 directory_token_watched`):
+its account would still be delivered and watched, and every report of it
+refused with an alert that the host may be compromised.
 
 ### An Active Directory decoy is reported by its domain controller
 
@@ -181,7 +186,9 @@ An `ad_account` token is an account in the operator's own Active Directory,
 made by a PowerShell script the token's files hold and the operator runs
 (`packages/tokens-core/src/directory-tokens.ts`). The product never
 connects to the domain and holds no credential of it; the script draws the
-account's password itself and shows it to no one. Nothing reaches the
+account's password itself, shows it to no one and hands it to no cmdlet
+(PowerShell module logging records a cmdlet's parameter values): it is
+appended to a secure string one character at a time. Nothing reaches the
 gateway: a `winlog` sensor on a domain controller reads the controller's
 Security log through `agent/internal/winevt` and reports the events that
 name a listed account, on the account's token, by the agent branch above.
@@ -827,7 +834,8 @@ the reason, so that it is changed on purpose or not at all.
     on its two proofs.
 47. **An `ad_account` token is bound only while an enabled `winlog` sensor
     lists it.** An agent that no longer watches a decoy must not report on
-    it; a report of it still in the spool is refused.
+    it; a report of it still in the spool is refused. A listed token is not
+    hard-deleted, and a re-enrolment on another system disables the sensor.
 48. **The `winlog` query names event ids only; account names are matched
     in the agent.** A client chooses the name's case and form, and nothing
     from an event or a token is put in a query; the cost is that every
