@@ -23,7 +23,9 @@ import (
 // wevtapi.dll and nothing else, through windows.NewLazySystemDLL (System32
 // only, never the search path), takes the six procedures of a pull
 // subscription and a bookmark from it, and has nothing that would run a
-// process, open a connection or call an address. Semgrep's
+// process, open a connection or call an address: no reflect, no
+// //go:linkname or cgo, no DLL or procedure built other than by those two
+// calls, and nothing in the directory but Go files. Semgrep's
 // winevt-no-dynamic-dll and winevt-only-wevtapi say the same for the
 // review; this test reads the same code without Semgrep.
 
@@ -43,10 +45,65 @@ const guardWindows = "golang.org/x/sys/windows"
 const guardUnsafeFile = "winevt_windows.go"
 
 // guardImports may not be imported by any file of the package (with every
-// sub-package of net).
+// sub-package of net). reflect would call a method by name
+// (MethodByName("NewProc")) without any of the selectors below.
 var guardImports = map[string]bool{
 	"os/exec": true, "net": true, "plugin": true, "syscall": true,
-	"golang.org/x/sys/unix": true, "runtime/cgo": true, "C": true,
+	"golang.org/x/sys/unix": true, "runtime/cgo": true, "C": true, "reflect": true,
+}
+
+// guardTypes are the types of x/sys/windows that name a DLL or a procedure:
+// built only by NewLazySystemDLL and NewProc, never as a literal, with new,
+// or by setting their fields.
+var guardTypes = map[string]bool{"LazyDLL": true, "LazyProc": true, "DLL": true, "Proc": true}
+
+// guardFields are the fields of those types that name what is loaded.
+var guardFields = map[string]bool{"Name": true, "System": true}
+
+// guardDirectives are compiler directives no file of the package may
+// carry, test files included: one would bind a name to any function of
+// any package (linkname), or have the linker import a DLL procedure (cgo).
+var guardDirectives = []string{"//go:linkname", "//go:cgo_"}
+
+// guardDirectivesIn reports the directives and cgo of any file, a test
+// file included.
+func guardDirectivesIn(fset *token.FileSet, f *ast.File) []string {
+	var out []string
+	for _, g := range f.Comments {
+		for _, c := range g.List {
+			for _, d := range guardDirectives {
+				if strings.HasPrefix(c.Text, d) {
+					out = append(out, fmt.Sprintf("%s: carries %s", fset.Position(c.Pos()), d))
+				}
+			}
+		}
+	}
+	for _, imp := range f.Imports {
+		if imp.Path.Value == `"C"` {
+			out = append(out, fmt.Sprintf("%s: imports C", fset.Position(imp.Pos())))
+		}
+	}
+	return out
+}
+
+// guardTypeOf is the name of the x/sys/windows-like type a composite
+// literal or new builds, through arrays, slices, maps and pointers ("" if
+// it is not a selector's).
+func guardTypeOf(e ast.Expr) string {
+	for {
+		switch x := ast.Unparen(e).(type) {
+		case *ast.ArrayType:
+			e = x.Elt
+		case *ast.MapType:
+			e = x.Value
+		case *ast.StarExpr:
+			e = x.X
+		case *ast.SelectorExpr:
+			return x.Sel.Name
+		default:
+			return ""
+		}
+	}
 }
 
 // guardNames are selectors that load a DLL, look up a module or a
@@ -129,7 +186,41 @@ func guardFile(fset *token.FileSet, name string, f *ast.File) guardResult {
 		s, err := strconv.Unquote(lit.Value)
 		return s, err == nil
 	}
+	for _, msg := range guardDirectivesIn(fset, f) {
+		r.findings = append(r.findings, msg)
+	}
 	ast.Inspect(f, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.CompositeLit:
+			if x.Type == nil || !guardTypes[guardTypeOf(x.Type)] {
+				break
+			}
+			if _, direct := ast.Unparen(x.Type).(*ast.SelectorExpr); direct {
+				add(x, "builds a %s as a literal", guardTypeOf(x.Type))
+				break
+			}
+			// A slice, array or map of them (or of pointers to them) builds
+			// one only through an element literal whose type is left out.
+			for _, el := range x.Elts {
+				ast.Inspect(el, func(n ast.Node) bool {
+					if c, ok := n.(*ast.CompositeLit); ok && c.Type == nil {
+						add(c, "builds a %s as a literal", guardTypeOf(x.Type))
+						return false
+					}
+					return true
+				})
+			}
+		case *ast.CallExpr:
+			if id, ok := ast.Unparen(x.Fun).(*ast.Ident); ok && id.Name == "new" && len(x.Args) == 1 && guardTypes[guardTypeOf(x.Args[0])] {
+				add(x, "builds a %s with new", guardTypeOf(x.Args[0]))
+			}
+		case *ast.AssignStmt:
+			for _, l := range x.Lhs {
+				if s, ok := ast.Unparen(l).(*ast.SelectorExpr); ok && guardFields[s.Sel.Name] {
+					add(s, "sets a field %s", s.Sel.Name)
+				}
+			}
+		}
 		s, ok := n.(*ast.SelectorExpr)
 		if !ok {
 			return true
@@ -172,36 +263,68 @@ func guardFile(fset *token.FileSet, name string, f *ast.File) guardResult {
 	return r
 }
 
-// guardRead parses every non-test .go file of the package directory,
-// whatever its build tags.
-func guardRead(t *testing.T) (*token.FileSet, map[string]*ast.File) {
-	t.Helper()
-	entries, err := os.ReadDir(".")
+// guardMust are the package's files the check must have read: without
+// them it is not reading the package.
+var guardMust = []string{"winevt.go", "winevt_other.go", "winevt_windows.go"}
+
+// guardRead parses every .go file of dir, whatever its build tags: the
+// non-test ones into files, and reports what the package may not hold
+// (a file that is not Go source, such as .s or .syso, which the toolchain
+// would build or link into the package; a sub-directory, a package the
+// check would not read; a directive or cgo in a test file).
+func guardRead(dir string) (fset *token.FileSet, files map[string]*ast.File, findings []string, err error) {
+	entries, err := os.ReadDir(dir)
 	if err != nil {
-		t.Fatal(err)
+		return nil, nil, nil, err
 	}
-	fset := token.NewFileSet()
-	files := map[string]*ast.File{}
+	fset = token.NewFileSet()
+	files = map[string]*ast.File{}
 	for _, e := range entries {
 		name := e.Name()
-		if e.IsDir() || filepath.Ext(name) != ".go" || strings.HasSuffix(name, "_test.go") {
+		switch {
+		case e.IsDir():
+			findings = append(findings, fmt.Sprintf("%s: a sub-directory (the check reads only this one)", name))
+			continue
+		case filepath.Ext(name) != ".go":
+			findings = append(findings, fmt.Sprintf("%s: not a .go file (assembly, objects and the like are built into the package)", name))
 			continue
 		}
-		f, err := parser.ParseFile(fset, name, nil, parser.SkipObjectResolution)
+		f, err := parser.ParseFile(fset, filepath.Join(dir, name), nil, parser.SkipObjectResolution|parser.ParseComments)
 		if err != nil {
-			t.Fatal(err)
+			return nil, nil, nil, err
+		}
+		if strings.HasSuffix(name, "_test.go") {
+			findings = append(findings, guardDirectivesIn(fset, f)...)
+			continue
 		}
 		files[name] = f
 	}
-	return fset, files
+	return fset, files, findings, nil
 }
 
 func TestTheBindingReachesOnlyWevtapiAndItsSixProcedures(t *testing.T) {
-	fset, files := guardRead(t)
-	for _, must := range []string{"winevt.go", "winevt_other.go", "winevt_windows.go"} {
+	present := 0
+	for _, must := range guardMust {
+		if _, err := os.Stat(must); err == nil {
+			present++
+		}
+	}
+	if present == 0 {
+		// go test runs in the package's directory; a test binary copied
+		// elsewhere (the hand run on Windows) has no source to read.
+		t.Skipf("the package's source files (%s) are not in the working directory: run go test in agent/internal/winevt to check them", strings.Join(guardMust, ", "))
+	}
+	fset, files, findings, err := guardRead(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, must := range guardMust {
 		if files[must] == nil {
 			t.Fatalf("%s was not read: the check is not reading the package", must)
 		}
+	}
+	for _, msg := range findings {
+		t.Error(msg)
 	}
 	var procs, dlls []string
 	for name, f := range files {
@@ -253,10 +376,28 @@ func TestTheBindingGuardRefuses(t *testing.T) {
 		{"proc address", "x.go", `import "golang.org/x/sys/windows"; func f(h windows.Handle) { _, _ = windows.GetProcAddress(h, "WinExec") }`},
 		{"callback", "x.go", `import "golang.org/x/sys/windows"; var _ = windows.NewCallback(nil)`},
 		{"create process", "x.go", `import "golang.org/x/sys/windows"; var _ = windows.CreateProcess`},
+		{"reflect", "x.go", `import "reflect"; var _ = reflect.ValueOf`},
+		{"reflect aliased", "x.go", `import r "reflect"; var _ = r.ValueOf`},
+		{"linkname", "x.go", "import _ \"unsafe\"\n//go:linkname loadLibrary golang.org/x/sys/windows.LoadLibrary\nfunc loadLibrary(string) (uintptr, error)"},
+		{"linkname in the binding", guardUnsafeFile, "import _ \"unsafe\"\n//go:linkname f runtime.f\nfunc f()"},
+		{"cgo directive", "x.go", "//go:cgo_import_dynamic f WinExec \"kernel32.dll\"\nvar _ = 0"},
+		{"import C", "x.go", `import "C"; var _ = C.f`},
+		{"LazyDLL literal", "x.go", `import "golang.org/x/sys/windows"; var _ = windows.LazyDLL{Name: "kernel32.dll", System: true}`},
+		{"LazyDLL literal by address", "x.go", `import "golang.org/x/sys/windows"; var _ = &windows.LazyDLL{Name: "kernel32.dll"}`},
+		{"LazyDLL literals in a slice", "x.go", `import "golang.org/x/sys/windows"; var _ = []*windows.LazyDLL{{Name: "kernel32.dll"}}`},
+		{"LazyProc literal", "x.go", `import "golang.org/x/sys/windows"; var _ = windows.LazyProc{Name: "WinExec"}`},
+		{"DLL literal", "x.go", `import "golang.org/x/sys/windows"; var _ = windows.DLL{Name: "kernel32.dll"}`},
+		{"Proc literal", "x.go", `import "golang.org/x/sys/windows"; var _ = &windows.Proc{Name: "WinExec"}`},
+		{"new LazyDLL", "x.go", `import "golang.org/x/sys/windows"; var _ = new(windows.LazyDLL)`},
+		{"new LazyProc", "x.go", `import "golang.org/x/sys/windows"; var _ = new(windows.LazyProc)`},
+		{"new DLL", "x.go", `import "golang.org/x/sys/windows"; var _ = new(windows.DLL)`},
+		{"new Proc", "x.go", `import "golang.org/x/sys/windows"; var _ = new(windows.Proc)`},
+		{"a DLL's name changed", "x.go", `import "golang.org/x/sys/windows"; func f() { d := windows.NewLazySystemDLL("wevtapi.dll"); d.Name = "kernel32.dll" }`},
+		{"a zero LazyDLL named", "x.go", `import "golang.org/x/sys/windows"; func f() { var d windows.LazyDLL; d.Name, d.System = "kernel32.dll", true }`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fset := token.NewFileSet()
-			f, err := parser.ParseFile(fset, tc.file, "package winevt\n"+tc.src+"\n", parser.SkipObjectResolution)
+			f, err := parser.ParseFile(fset, tc.file, "package winevt\n"+tc.src+"\n", parser.SkipObjectResolution|parser.ParseComments)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -282,5 +423,61 @@ func TestTheBindingGuardRefuses(t *testing.T) {
 	}
 	if r := guardFile(fset, guardUnsafeFile, f); len(r.findings) > 0 || !slices.Equal(r.procs, []string{"EvtNext"}) || !slices.Equal(r.dlls, []string{guardDLL}) {
 		t.Errorf("the binding's own use refused: %+v", r)
+	}
+}
+
+// The directory: anything in it but .go files is refused, and so is a
+// directive or cgo in a test file.
+func TestTheBindingGuardRefusesWhatTheDirectoryHolds(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		files map[string]string // "" content: a directory
+	}{
+		{"assembly", map[string]string{"call_amd64.s": "TEXT ·f(SB),0,$0\n"}},
+		{"object", map[string]string{"rsrc_windows_amd64.syso": "x"}},
+		{"C source", map[string]string{"x.c": "int f(void) { return 0; }\n"}},
+		{"any other file", map[string]string{"notes.txt": "x"}},
+		{"sub-directory", map[string]string{"sub": ""}},
+		{"linkname in a test file", map[string]string{"x_test.go": "package winevt\nimport _ \"unsafe\"\n//go:linkname f runtime.f\nfunc f()\n"}},
+		{"import C in a test file", map[string]string{"x_test.go": "package winevt\nimport \"C\"\nvar _ = C.f\n"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "winevt.go"), []byte("package winevt\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			for name, content := range tc.files {
+				p := filepath.Join(dir, name)
+				var err error
+				if content == "" {
+					err = os.Mkdir(p, 0o700)
+				} else {
+					err = os.WriteFile(p, []byte(content), 0o600)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, files, findings, err := guardRead(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(findings) == 0 {
+				t.Errorf("not refused: %v", tc.files)
+			}
+			if files["winevt.go"] == nil {
+				t.Errorf("winevt.go not read")
+			}
+		})
+	}
+	// A directory of .go files only, test files without directives, passes.
+	dir := t.TempDir()
+	for name, content := range map[string]string{"winevt.go": "package winevt\n", "x_test.go": "package winevt\n// go:linkname in prose is not a directive\n"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, findings, err := guardRead(dir); err != nil || len(findings) > 0 {
+		t.Errorf("a clean directory refused: %v %q", err, findings)
 	}
 }
