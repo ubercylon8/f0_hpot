@@ -803,7 +803,7 @@ describe("ForwardQueue batches", () => {
     expect(calls.map((x) => x.entry)).toEqual([es[0], es[1], es[2]]);
   });
 
-  it("sends a batch's events singly once it failed twice with a 5xx or a 400", async () => {
+  it("sends a batch's events singly once it failed twice with a 500 or a 400", async () => {
     for (const status of [500, 400]) {
       const { post, calls } = controllablePost();
       const batches = controllableBatch();
@@ -951,6 +951,206 @@ describe("ForwardQueue batches", () => {
     await settle();
     expect(batches.calls[0]!.entries).toEqual(fresh);
     expect(q.stats()).toMatchObject({ queued: 2, dropped: 2, oldestAgeSec: 0 });
+  });
+});
+
+describe("ForwardQueue fairness after failures", () => {
+  /** The flood queued behind a first post, then its first batch in flight: answers the stubs. */
+  async function floodInFlight(floodSize: number) {
+    const { post, calls } = controllablePost();
+    const batches = controllableBatch();
+    const q = makeQueue({ post, postBatch: batches.postBatch, concurrency: 1, perTokenMax: 1_000 });
+    for (let i = 0; i < floodSize; i++) q.enqueue(entry("flood"));
+    await settle();
+    calls[0]!.resolve({ status: 201 });
+    await settle();
+    expect(batches.calls[0]!.entries).toHaveLength(100);
+    return { q, calls, batches };
+  }
+
+  it("sends a token's entries refused into single posts in its turns, not ahead of other tokens", async () => {
+    const { q, calls, batches } = await floodInFlight(301);
+    batches.calls[0]!.resolve({ status: 413 }); // the 100 go singly
+    await settle();
+    expect(calls).toHaveLength(2);
+    const other = entry("other");
+    q.enqueue(other);
+    calls[1]!.resolve({ status: 201 });
+    await settle();
+    calls.at(-1)!.resolve({ status: 201 });
+    await settle();
+    // Within one round: at most one of the flood's singles before it.
+    const after = [...calls.slice(2).map((c) => c.entry), ...batches.calls.slice(1).flatMap((b) => b.entries)];
+    expect(after.slice(0, 2)).toContain(other);
+  });
+
+  it("sends another token's event within one round after a flood's batch failed twice with 500", async () => {
+    const { q, calls, batches } = await floodInFlight(301);
+    batches.calls[0]!.resolve({ status: 500 });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(batches.calls[1]!.entries).toEqual(batches.calls[0]!.entries);
+    batches.calls[1]!.resolve({ status: 500 }); // the 100 go singly now
+    await vi.advanceTimersByTimeAsync(2_000);
+    const sent = calls.length;
+    expect(sent).toBeGreaterThan(1);
+    const other = entry("other");
+    q.enqueue(other);
+    calls.at(-1)!.resolve({ status: 201 });
+    await settle();
+    calls.at(-1)!.resolve({ status: 201 });
+    await settle();
+    const after = calls.slice(sent).map((c) => c.entry);
+    expect(after.slice(0, 2)).toContain(other);
+  });
+
+  it("does not count 502, 503 or 504 towards sending singly", async () => {
+    for (const status of [502, 503, 504]) {
+      const { q, calls, batches } = await floodInFlight(150);
+      let gap = 1_000;
+      for (let k = 0; k < 3; k++) {
+        batches.calls[k]!.resolve({ status });
+        await vi.advanceTimersByTimeAsync(gap);
+        gap *= 2;
+        expect(batches.calls[k + 1]!.entries).toEqual(batches.calls[0]!.entries);
+      }
+      expect(calls).toHaveLength(1);
+      q.stop();
+    }
+  });
+
+  it("delays an event the API keeps failing alone: other tokens flow, its own token waits behind it", async () => {
+    const sentAt = new Map<string, number[]>();
+    const note = (e: ForwardEntry) => sentAt.set(e.eventId, [...(sentAt.get(e.eventId) ?? []), Date.now()]);
+    let poisonId = "";
+    const post = vi.fn(async (e: ForwardEntry): Promise<PostResult> => {
+      note(e);
+      return { status: e.eventId === poisonId ? 500 : 201 };
+    });
+    const postBatch = vi.fn(async (entries: ForwardEntry[]) => {
+      entries.forEach(note);
+      return answered(entries.map((e) => (e.eventId === poisonId ? { status: "rejected", code: "internal" } : recorded())));
+    });
+    const q = makeQueue({ post, postBatch, maxAgeMs: 20_000 });
+    const poison = entry("bad");
+    poisonId = poison.eventId;
+    q.enqueue(poison);
+    q.enqueue(entry("t0")); // so it also meets a batch
+    const behind = entry("bad");
+    const enqueuedAt = new Map<string, number>();
+    for (let i = 0; i < 150; i++) {
+      const e = entry(`t${i % 20}`);
+      enqueuedAt.set(e.eventId, Date.now());
+      q.enqueue(e);
+      if (i === 140) q.enqueue(behind); // young enough to outlive the poisoned one
+      await vi.advanceTimersByTimeAsync(100);
+    }
+    // Every other token's event went at once, whatever the poisoned one did.
+    for (const [id, at] of enqueuedAt) expect(sentAt.get(id)).toEqual([at]);
+    // The poisoned event on its own backoff: 0, 1, 3, 7 s (and 15 s).
+    const tries = sentAt.get(poison.eventId)!;
+    expect(tries.slice(0, 4).map((t) => t - tries[0]!)).toEqual([0, 1_000, 3_000, 7_000]);
+    // Its token waits behind it: the later event is not sent while it is retried.
+    expect(sentAt.has(behind.eventId)).toBe(false);
+    // At the maximum age it is dropped and counted; the event behind it goes.
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(sentAt.get(behind.eventId)).toHaveLength(1);
+    expect(q.stats()).toMatchObject({ queued: 0, dropped: 1 });
+  });
+
+  it("does not count an internal result towards sending singly", async () => {
+    const { post, calls } = controllablePost();
+    const batches = controllableBatch();
+    const q = makeQueue({ post, postBatch: batches.postBatch, concurrency: 1 });
+    const [lead, a, b] = [entry("t1"), entry("t1"), entry("t2")];
+    for (const e of [lead, a, b]) q.enqueue(e);
+    await settle();
+    calls[0]!.resolve({ status: 201 });
+    await settle();
+    const internal = { status: "rejected", code: "internal" } as const;
+    const answerFor = (entries: ForwardEntry[]) => answered(entries.map((e) => (e === a ? internal : recorded())));
+    batches.calls[0]!.resolve(answerFor(batches.calls[0]!.entries));
+    await settle();
+    // a waits 1 s (t3 goes meanwhile); then it is batched with t4, and again after 2 s with t6.
+    q.enqueue(entry("t3"));
+    q.enqueue(entry("t4"));
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(calls).toHaveLength(2);
+    calls[1]!.resolve({ status: 201 });
+    await settle();
+    expect(batches.calls[1]!.entries).toHaveLength(2);
+    expect(batches.calls[1]!.entries).toContain(a);
+    batches.calls[1]!.resolve(answerFor(batches.calls[1]!.entries));
+    await settle();
+    q.enqueue(entry("t5"));
+    q.enqueue(entry("t6"));
+    await vi.advanceTimersByTimeAsync(2_000);
+    calls.at(-1)!.resolve({ status: 201 });
+    await settle();
+    expect(batches.calls).toHaveLength(3);
+    expect(batches.calls[2]!.entries).toContain(a);
+  });
+
+  it("puts a failed batch's tokens back at the head of the round, ahead of a token that came meanwhile", async () => {
+    const { post, calls } = controllablePost();
+    const batches = controllableBatch();
+    const q = makeQueue({ post, postBatch: batches.postBatch, concurrency: 1 });
+    const [lead, a, b] = [entry("tA"), entry("tB"), entry("tC")];
+    for (const e of [lead, a, b]) q.enqueue(e);
+    await settle();
+    calls[0]!.resolve({ status: 201 });
+    await settle();
+    expect(batches.calls[0]!.entries).toEqual([a, b]);
+    const c = entry("tD");
+    const a2 = entry("tB"); // a's token has a FIFO again, at the ring's tail
+    q.enqueue(c);
+    q.enqueue(a2);
+    batches.calls[0]!.resolve({ status: 503 });
+    await vi.advanceTimersByTimeAsync(1_000);
+    // b's token left the round when b was taken: it is back at its head. a's
+    // token kept its place (at the tail, behind c's), with a back before a2.
+    expect(batches.calls[1]!.entries).toEqual([b, c, a, a2]);
+  });
+
+  it("holds a token whose head waits out its own backoff on its turn, entries behind it included", async () => {
+    const { post, calls } = controllablePost();
+    const batches = controllableBatch();
+    const q = makeQueue({ post, postBatch: batches.postBatch, concurrency: 1, maxBatchEvents: 2 });
+    const [lead, a1, b, a2] = [entry("t0"), entry("tA"), entry("tB"), entry("tA")];
+    for (const e of [lead, a1, b, a2]) q.enqueue(e);
+    await settle();
+    calls[0]!.resolve({ status: 201 });
+    await settle();
+    expect(batches.calls[0]!.entries).toEqual([a1, b]);
+    // a1 failed alone and is back at the head of its token's FIFO, still in the round with a2.
+    batches.calls[0]!.resolve(answered([{ status: "rejected", code: "internal" }, recorded()]));
+    await vi.advanceTimersByTimeAsync(999);
+    expect(calls).toHaveLength(1);
+    expect(batches.calls).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    // a1 is in flight again; a2 waits for its answer.
+    expect([...calls.slice(1).map((c) => c.entry), ...batches.calls.slice(1).flatMap((x) => x.entries)]).toEqual([a1]);
+    calls[1]!.resolve({ status: 201 });
+    await settle();
+    expect(calls[2]!.entry).toBe(a2);
+  });
+
+  it("takes a rejection code it does not know as final, and retries alone a result it cannot read", async () => {
+    const { post, calls } = controllablePost();
+    const batches = controllableBatch();
+    const q = makeQueue({ post, postBatch: batches.postBatch, concurrency: 1 });
+    const [lead, a, b, c] = [entry("t1"), entry("t1"), entry("t2"), entry("t3")];
+    for (const e of [lead, a, b, c]) q.enqueue(e);
+    await settle();
+    calls[0]!.resolve({ status: 201 });
+    await settle();
+    batches.calls[0]!.resolve({
+      status: 200,
+      body: { results: [recorded(), { status: "rejected", code: "brand_new_reason" }, { status: "queued" }] },
+    });
+    await settle();
+    expect(q.stats().queued).toBe(1);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(calls.map((x) => x.entry)).toEqual([lead, c]);
   });
 });
 

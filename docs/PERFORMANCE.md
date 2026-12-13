@@ -292,3 +292,8 @@ its CPU.
   (`/stats`). Tasks 4 and 5.
 - Memory at the end of the suite: API 306–309 MiB RSS (300 before), gateway
   173–175 MiB (197–232 before).
+- After the review's fixes (an event the API fails by itself waits on its
+  own backoff; entries sent singly take their tokens' turns), one more run:
+  800/s sustained, steady p95 25.5 ms, `critical` 251 ms, other tokens max
+  3,459 ms, reads p95 1,372 ms, nothing lost or recorded twice: the same
+  figures within the run-to-run spread above.
