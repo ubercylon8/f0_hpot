@@ -348,6 +348,12 @@ export function cloudTokenServed(tx: DbOrTx, tokenId: string): boolean {
   );
 }
 
+/** The decoy files a stored sensor config names (its object entries), as decoyFilesError reads them. */
+export function storedDecoyFiles(config: unknown): DecoyFile[] {
+  const files = typeof config === "object" && config !== null && !Array.isArray(config) ? (config as Record<string, unknown>)["files"] : undefined;
+  return Array.isArray(files) ? (files.filter((f) => typeof f === "object" && f !== null && !Array.isArray(f)) as DecoyFile[]) : [];
+}
+
 /** An RFC 3339 time in whole seconds, as the agent and decoyFileSchema take it. */
 const rfc3339Seconds = (ms: number) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z");
 

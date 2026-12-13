@@ -18,7 +18,7 @@ import { hostLabel } from "../alerts/render.js";
 import { activeBreadcrumbCount, sensorUsesPath } from "../breadcrumbs/deliver.js";
 import { cloudTokenBacked, pathsInUse } from "../breadcrumbs/store.js";
 import { agentGroups, agentGroupSensors, agents, agentSensors, tokens } from "../db/schema.js";
-import { decoyBudget, decoyFilesError, stampModified, type DecoyBudget } from "../decoy-files.js";
+import { decoyBudget, decoyFilesError, stampModified, storedDecoyFiles, type DecoyBudget } from "../decoy-files.js";
 import { newId, newTokenId } from "../ids.js";
 import { bindToken, cloudTokenCarriedMessage } from "../routes/agents.js";
 import type { Sealer } from "../sealing.js";
@@ -260,12 +260,6 @@ export function writeProfile(tx: DbOrTx, groupId: string, rows: readonly GroupSe
   }
 }
 
-/** The decoy files a stored config names, as decoyFilesError reads them. */
-function storedFiles(config: unknown): DecoyFile[] {
-  const files = isConfigObject(config) ? config["files"] : undefined;
-  return Array.isArray(files) ? (files.filter((f) => isConfigObject(f)) as DecoyFile[]) : [];
-}
-
 /** Charge the token files of a member's sensors to its budget, as its heartbeat does; their own faults are not the group's. */
 function chargeFiles(tx: DbOrTx, sealer: Sealer, kind: string, files: readonly DecoyFile[], budget: DecoyBudget): void {
   for (const f of files) decoyFilesError(tx, sealer, kind, [f], budget);
@@ -338,9 +332,9 @@ export function materialise(
     }
     // Its own token files come first in its budget, as in its heartbeat.
     const budget = decoyBudget();
-    for (const r of others) chargeFiles(tx, sealer, r.kind, storedFiles(r.config), budget);
+    for (const r of others) chargeFiles(tx, sealer, r.kind, storedDecoyFiles(r.config), budget);
     for (const p of profile) {
-      const problem = decoyFilesError(tx, sealer, p.kind, storedFiles(p.config), budget);
+      const problem = decoyFilesError(tx, sealer, p.kind, storedDecoyFiles(p.config), budget);
       if (problem !== null) errors.push({ error: "decoy_files", message: `${label(p)}: ${problem}` });
     }
     const first = errors[0];

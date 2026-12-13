@@ -514,6 +514,24 @@ describe("Review Focus 1: a member that would break a rule", () => {
         message: `sensors.0 of group watchers: sensor "ssh" file "one.png": token ${images[0]} takes this agent's token files over 4194304 bytes`,
       },
     ]);
+
+    // The other way: the group's file is given first, then the agent's own
+    // save of 16 files would push it out of its budget, and is refused.
+    expect((await putSensors(s.app, s.admin, b.agentId, [])).statusCode).toBe(200);
+    const given = await s.save(group.id, {
+      version: 1,
+      sensors: [{ kind: "ssh", enabled: true, config: { files: [{ name: "one.png", token_id: images[0] }] } }],
+    });
+    expect(given.statusCode, given.body).toBe(200);
+    const pushing = await putSensors(s.app, s.admin, b.agentId, [{ kind: "smb", enabled: true, config: { files: ownFiles } }]);
+    expect(pushing.statusCode, pushing.body).toBe(400);
+    expect((pushing.json() as { message: string }).message).toBe(
+      `sensors.0 of group watchers: sensor "ssh" file "one.png": token ${images[0]} takes this agent's token files over 4194304 bytes: ` +
+        "remove token files from this agent's own sensors",
+    );
+    // Fifteen fit beside it.
+    const fifteen = await putSensors(s.app, s.admin, b.agentId, [{ kind: "smb", enabled: true, config: { files: ownFiles.slice(1) } }]);
+    expect(fifteen.statusCode, fifteen.body).toBe(200);
   });
 });
 

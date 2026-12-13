@@ -53,6 +53,7 @@ import {
   type OwedDecoyFile,
   plantableFile,
   stampModified,
+  storedDecoyFiles,
   sweepDecoyHashes,
   undeliveredFiles,
 } from "../decoy-files.js";
@@ -1597,6 +1598,19 @@ export function registerAgentRoutes(
           if (s.enabled) for (const listedId of listed) {
             watched.add(listedId);
             bindToken(tx, id, listedId, now);
+          }
+        }
+        // The group's rows are delivered after these, from the same budget:
+        // the agent's own token files may not push a group's file out. A
+        // group file that is unusable for its own reason (its token revoked)
+        // is the group's to fix, and does not refuse this save.
+        for (const r of groupRows) {
+          for (const f of storedDecoyFiles(r.config)) {
+            if (decoyFilesError(tx, sealer, r.kind, [f]) !== null) continue;
+            const problem = decoyFilesError(tx, sealer, r.kind, [f], budget);
+            if (problem !== null) {
+              throw new SensorTokenError(`${groupRowLabel(r)}: ${problem}: remove token files from this agent's own sensors`);
+            }
           }
         }
         // An ad_account token no enabled winlog sensor of this save lists is
