@@ -122,7 +122,7 @@ export function buildServer(
     /**
      * Check every 2xx JSON answer against its documented schema
      * (openapi/answer-check.ts). Defaults to on under vitest only, which
-     * sets VITEST; production never sets it.
+     * sets VITEST; the API's own start-up (below) passes false.
      */
     checkAnswers?: boolean;
   } = {},
@@ -476,7 +476,8 @@ function boundAddress(app: FastifyInstance): string {
 if (process.argv[1] && import.meta.url.endsWith(process.argv[1].split("/").pop()!)) {
   let built: ReturnType<typeof buildServer>;
   try {
-    built = buildServer();
+    // The answer check is for tests: off here whatever the environment holds (VITEST is no F0_* variable).
+    built = buildServer({ checkAnswers: false });
   } catch (err) {
     if (err instanceof StartupError) {
       process.stderr.write(`${err.message}\n`);

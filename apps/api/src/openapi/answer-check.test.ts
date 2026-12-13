@@ -2,7 +2,10 @@
  * Copyright 2026 The f0_hpot Authors
  * SPDX-License-Identifier: Apache-2.0
  */
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { Writable } from "node:stream";
+import { fileURLToPath } from "node:url";
 import Fastify, { type FastifyInstance } from "fastify";
 import { afterEach, describe, expect, it } from "vitest";
 import { z } from "zod";
@@ -174,6 +177,16 @@ describe("buildServer's checkAnswers", () => {
     } finally {
       process.env.VITEST = "true";
     }
+  });
+
+  it("is switched off by the API's own start-up, whatever the environment says", () => {
+    const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "server.ts"), "utf8");
+    const main = source.slice(source.indexOf("if (process.argv[1]"));
+    expect(main.length).toBeLessThan(source.length);
+    // Every call that builds the server for real names the switch, so VITEST in production's
+    // environment cannot turn the check on.
+    const calls = main.match(/\bbuildServer\([^)]*\)/g) ?? [];
+    expect(calls).toEqual(["buildServer({ checkAnswers: false })"]);
   });
 });
 
