@@ -935,6 +935,70 @@ func TestWinlogSummaryIsSentByTheTicker(t *testing.T) {
 	}
 }
 
+func TestWinlogReportsSkippedEvents(t *testing.T) {
+	quietLogT(t)
+	withMemoryKeys(t)
+	clock := &fakeWinlogClock{t: time.Date(2026, 12, 13, 9, 0, 0, 0, time.UTC)}
+	var reports triggerLog
+	oversize := append(winlogFixture(t, "4624-decoy.xml"), bytes.Repeat([]byte(" "), winevt.MaxEventXML)...)
+	_ = runWinlog(t, clock, nil, reports.report, func(o winevt.Options, handle func([]byte)) error {
+		handle(oversize)
+		o.Skipped(2)
+		return nil
+	})
+	skipped := winlogEvents(&reports, "events_skipped")
+	if len(skipped) != 1 || len(reports.all()) != 1 {
+		t.Fatalf("reports %v", reports.all())
+	}
+	s := skipped[0]
+	if s.TokenID != winlogSensorToken || s.Severity != "medium" || s.EventID != "" || !s.SeenAt.Equal(clock.now()) {
+		t.Errorf("events_skipped %+v", s)
+	}
+	wantDetail(t, s, map[string]interface{}{"event": "events_skipped", "count": 3})
+
+	// Nothing skipped, nothing reported.
+	reports = triggerLog{}
+	_ = runWinlog(t, clock, nil, reports.report, func(o winevt.Options, handle func([]byte)) error {
+		handle(winlogFixture(t, "4624-decoy.xml"))
+		return nil
+	})
+	if n := len(winlogEvents(&reports, "events_skipped")); n != 0 || len(reports.all()) != 1 {
+		t.Errorf("reports %v", reports.all())
+	}
+}
+
+func TestWinlogReportsSkippedEventsOnceASecond(t *testing.T) {
+	quietLogT(t)
+	clock := &fakeWinlogClock{t: time.Date(2026, 12, 13, 9, 0, 0, 0, time.UTC)}
+	var reports triggerLog
+	w := &winlogRun{conf: winlogConfig{TokenID: winlogSensorToken}, report: reports.report, now: clock.now}
+	counts := func() []interface{} {
+		var out []interface{}
+		for _, tr := range winlogEvents(&reports, "events_skipped") {
+			out = append(out, tr.Detail["count"])
+		}
+		return out
+	}
+	w.tick(false)
+	w.skipped.Add(1)
+	w.tick(false)
+	w.skipped.Add(4)
+	w.tick(false)
+	clock.add(999 * time.Millisecond)
+	w.tick(false)
+	if got := counts(); !reflect.DeepEqual(got, []interface{}{1}) {
+		t.Errorf("within a second: %v", got)
+	}
+	clock.add(time.Millisecond)
+	w.tick(false)
+	w.tick(false)
+	w.skipped.Add(2)
+	w.tick(true) // a final tick sends what is left at once
+	if got := counts(); !reflect.DeepEqual(got, []interface{}{1, 4, 2}) {
+		t.Errorf("counts %v", got)
+	}
+}
+
 func TestWinlogDropsOtherAccountsCheaply(t *testing.T) {
 	withMemoryKeys(t)
 	other := winlogFixture(t, "4624-other.xml")

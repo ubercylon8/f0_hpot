@@ -208,6 +208,9 @@ type winlogRun struct {
 	saved      string // the bookmark last stored; the source's goroutine only
 	unreadable atomic.Int64
 	skipped    atomic.Int64
+	// The agent's time of the last events_skipped report; tick only.
+	skipSent bool
+	skipAt   time.Time
 
 	attemptDelivered atomic.Int64 // events the current subscription delivered
 	subFailing       atomic.Bool  // the last subscription failed; read on every callback
@@ -311,15 +314,39 @@ func (w *winlogRun) handle(raw []byte) {
 }
 
 // tick sends a closed window's summary (every one still open, when
-// final) and logs how many events could not be read or were too large.
+// final), logs how many events could not be read, and reports how many
+// were skipped.
 func (w *winlogRun) tick(final bool) {
 	w.flushSummary(final)
 	if n := w.unreadable.Swap(0); n > 0 {
 		log.Printf("[winlog] %d event(s) could not be read and were dropped", n)
 	}
-	if n := w.skipped.Swap(0); n > 0 {
-		log.Printf("[winlog] %d event(s) over %d bytes were skipped", n, winevt.MaxEventXML)
+	w.reportSkipped(final)
+}
+
+// reportSkipped reports the events the source or handle skipped since the
+// last report (too large, or not renderable): one of them may have named a
+// decoy, padded so it would not be seen. At most one report a second of
+// the agent's clock; what is skipped meanwhile waits for the next (every
+// count left goes, when final).
+func (w *winlogRun) reportSkipped(final bool) {
+	now := w.now()
+	if d := now.Sub(w.skipAt); !final && w.skipSent && d < time.Second && d >= 0 {
+		return
 	}
+	n := w.skipped.Swap(0)
+	if n <= 0 {
+		return
+	}
+	log.Printf("[winlog] %d event(s) over %d bytes or not renderable were skipped", n, winevt.MaxEventXML)
+	w.skipSent, w.skipAt = true, now
+	w.report(Trigger{
+		Sensor:   "winlog",
+		TokenID:  w.conf.TokenID,
+		Severity: "medium",
+		Detail:   map[string]interface{}{"event": "events_skipped", "count": int(n)},
+		SeenAt:   now.UTC(),
+	})
 }
 
 // flushSummary sends a closed window's summary of dropped reports, with
