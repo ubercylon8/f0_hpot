@@ -2,6 +2,7 @@
  * Copyright 2026 The f0_hpot Authors
  * SPDX-License-Identifier: Apache-2.0
  */
+import { Writable } from "node:stream";
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
@@ -23,6 +24,7 @@ const ENV = [
 const saved: Record<string, string | undefined> = {};
 for (const v of ENV) saved[v] = process.env[v];
 
+const quiet = () => new Writable({ write: (_chunk, _enc, done) => done() });
 const URL_A = "https://a.example.invalid/hook";
 const URL_B = "https://b.example.invalid/hook";
 
@@ -35,7 +37,12 @@ async function setup() {
       calls.push({ url: config["url"], payload });
     },
   };
-  const built = buildServer({ dbPath: ":memory:", senders: { webhook: sender }, now: () => clock.t });
+  const built = buildServer({
+    dbPath: ":memory:",
+    senders: { webhook: sender },
+    now: () => clock.t,
+    logStream: quiet(),
+  });
   await built.app.ready();
   const { app } = built;
   const channel = (body: Record<string, unknown>) =>
