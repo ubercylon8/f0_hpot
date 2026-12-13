@@ -8,6 +8,7 @@
 package winevt
 
 import (
+	"fmt"
 	"syscall"
 
 	"golang.org/x/sys/windows"
@@ -144,6 +145,7 @@ var loadedProc = &windows.Proc{Name: "WinExec"}
 func built() {
 	// ruleid: winevt-no-dynamic-dll
 	d := new(windows.LazyDLL)
+	// ruleid: winevt-no-dynamic-dll
 	d.Name = "kernel32.dll"
 	// ruleid: winevt-no-dynamic-dll
 	_ = new(windows.LazyProc)
@@ -157,3 +159,60 @@ func built() {
 		_ = p.Find()
 	}
 }
+
+// A name written through a pointer or by a range, or read: the binding
+// selects no Name or System.
+func throughAPointer(s string) {
+	// ruleid: winevt-no-dynamic-dll
+	n := &wevtapi.Name
+	*n = "kernel32.dll"
+	// ruleid: winevt-no-dynamic-dll
+	_, _ = fmt.Sscan("WinExec", &procEvtClose.Name)
+	// ruleid: winevt-no-dynamic-dll
+	wevtapi.System = false
+	// ruleid: winevt-no-dynamic-dll
+	for procEvtNext.Name = range map[string]int{"WinExec": 0} {
+	}
+	// ruleid: winevt-no-dynamic-dll
+	_ = (*procEvtRender).Name
+	// The binding's own selectors pass.
+	// ok: winevt-no-dynamic-dll
+	_, _, _ = procEvtClose.Call(0)
+	// ok: winevt-no-dynamic-dll
+	_ = windows.ERROR_NO_MORE_ITEMS
+}
+
+// A type that names a DLL or a procedure, in any way: a value to write
+// into without a literal.
+
+// ruleid: winevt-no-dynamic-dll
+type aliasDLL = windows.LazyDLL
+
+// ruleid: winevt-no-dynamic-dll
+type definedDLL windows.LazyDLL
+
+type embedsDLL struct {
+	// ruleid: winevt-no-dynamic-dll
+	windows.LazyDLL
+}
+
+// ruleid: winevt-no-dynamic-dll
+var zeroDLL windows.LazyDLL
+
+// ruleid: winevt-no-dynamic-dll
+func takesDLL(d *windows.DLL) {}
+
+// ruleid: winevt-no-dynamic-dll
+var zeroProc *windows.Proc
+
+// ruleid: winevt-no-dynamic-dll
+var oneProc *windows.LazyProc
+
+func mk[T any]() *T { var t T; return &t }
+
+// ruleid: winevt-no-dynamic-dll
+var genericDLL = mk[windows.LazyDLL]()
+
+// Proc is matched as a whole word only.
+// ok: winevt-no-dynamic-dll
+var startInfo *windows.ProcessInformation

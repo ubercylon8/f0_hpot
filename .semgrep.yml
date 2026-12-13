@@ -244,7 +244,7 @@ rules:
   # subscription's contract promises. agent/internal/winevt/guard_test.go
   # holds the same on every `go test`.
   - id: winevt-no-dynamic-dll
-    message: The event log binding takes only EvtSubscribe, EvtNext, EvtRender, EvtClose, EvtCreateBookmark and EvtUpdateBookmark, through LazyProc.Call — no other procedure, no DLL by name or built as a value, no raw system call, no callback, no reflection, no linkname or cgo directive.
+    message: The event log binding takes only EvtSubscribe, EvtNext, EvtRender, EvtClose, EvtCreateBookmark and EvtUpdateBookmark, through LazyProc.Call — no other procedure, no DLL by name or built as a value, no Name or System selected, no LazyDLL, DLL or Proc named (LazyProc only in []*windows.LazyProc{...}), no raw system call, no callback, no reflection, no linkname or cgo directive.
     severity: WARNING
     languages: [go]
     paths:
@@ -307,6 +307,17 @@ rules:
       - pattern: new(windows.DLL)
       - pattern: new(windows.Proc)
       - pattern-regex: (?m)^\s*//go:(linkname|cgo_)
+      # A name is written through a pointer as well as by an assignment
+      # (n := &wevtapi.Name; *n = ...; fmt.Sscan(s, &p.Name)), and a type
+      # that names a DLL or a procedure gives a value to write into without
+      # a literal (an alias, a defined type, an embedded field, a variable,
+      # a type argument). The binding selects no Name or System and names
+      # none of these types but LazyProc, in the list of its procedures
+      # ([]*windows.LazyProc{...}). A regex sees only the import's own name
+      # (`windows.`); guard_test.go follows an alias.
+      - pattern-regex: '[\w)\]]\.(Name|System)\b'
+      - pattern-regex: '\bwindows\.(LazyDLL|DLL|Proc)\b'
+      - pattern-regex: '(?<!\[\]\*)\bwindows\.LazyProc\b'
 
   # ...and the procedures come from wevtapi.dll in System32, named as a
   # literal: NewLazySystemDLL with any other name, or taken as a function
