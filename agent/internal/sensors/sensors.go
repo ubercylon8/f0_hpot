@@ -74,9 +74,20 @@ type running struct {
 	rec    *runRecord
 	cancel context.CancelFunc
 	done   chan struct{} // closed when its Start has returned
-	// crashed is set before done is closed: its Start returned an error
-	// or panicked while it was not being stopped.
+	// crashed and endedAt are set before done is closed: its Start
+	// returned an error, panicked, or returned without saying why while it
+	// was not being stopped; and when it ended.
 	crashed bool
+	endedAt time.Time
+	// The retry backoff, which only Apply reads and writes: how many
+	// crashes in a row this run follows (0: a first start, or the run
+	// before it was seen running), and how many applies it has waited
+	// since it crashed.
+	retries int
+	waited  int
+	// crashes decides which of its crashes are logged; the runs of one
+	// slot and key share it.
+	crashes *crashLog
 }
 
 // The running sensors, by the id of their spec (or its place, see Apply):
@@ -85,6 +96,16 @@ var (
 	runMu sync.Mutex
 	runs  map[string]*running
 )
+
+// A crashed sensor is started again at the next apply (a heartbeat), then
+// after 2, 4, 8 … applies, and at the latest maxRetryDelay after it
+// crashed. Seen running at an apply, or given a new configuration, it
+// starts from one apply again.
+const maxRetryDelay = 5 * time.Minute
+
+// clock is the time the retry backoff and the crash log go by; tests set
+// it.
+var clock = time.Now
 
 // shutdownGrace bounds how long Apply and StopAll wait for the sensors
 // they stop to release their ports. A wedged sensor must not stall the
@@ -95,8 +116,10 @@ const shutdownGrace = 10 * time.Second
 // kept, stopped and started. Only enabled specs run. A running sensor whose
 // spec is delivered again (the same id) with the same SpecKey is kept, its
 // record, panic count and sessions untouched, unless it crashed (its Start
-// returned an error, a port in use say, or panicked): that one gets
-// another start. Every other running sensor (one changed, disabled or no
+// returned an error, a port in use say, panicked, or returned without
+// saying why): that one gets another start once its backoff allows
+// (maxRetryDelay), and is kept as it is until then. Every other running
+// sensor (one changed, disabled or no
 // longer delivered) is stopped, all of them at once, and waited for up to
 // shutdownGrace, so a port one frees is free before any sensor starts;
 // then the new and changed ones start. A start
@@ -132,9 +155,21 @@ func Apply(specs []SensorSpec, report Reporter) (kept, stopped, started int) {
 	}
 
 	next := make(map[string]*running, len(want))
+	retrying := map[string]*running{}
 	for _, w := range want {
-		if r := runs[w.slot]; r != nil && w.key != "" && r.key == w.key && !r.hasCrashed() {
+		r := runs[w.slot]
+		if r == nil || w.key == "" || r.key != w.key {
+			continue
+		}
+		switch {
+		case !r.hasCrashed():
+			r.retries = 0 // it runs: a later crash is retried at once
 			next[w.slot] = r
+		case !r.retryDue():
+			r.waited++
+			next[w.slot] = r
+		default:
+			retrying[w.slot] = r
 		}
 	}
 	var stopping []*running
@@ -151,7 +186,7 @@ func Apply(specs []SensorSpec, report Reporter) (kept, stopped, started int) {
 		if r != nil {
 			kept++
 		} else {
-			r = startRun(w.spec, w.key, report)
+			r = startRun(w.spec, w.key, retrying[w.slot], report)
 			next[w.slot] = r
 			started++
 		}
@@ -177,10 +212,22 @@ func (r *running) hasCrashed() bool {
 	}
 }
 
-// startRun starts spec's sensor under a context of its own.
-func startRun(spec SensorSpec, key string, report Reporter) *running {
+// retryDue says whether a crashed run's backoff lets it start again now:
+// after 1 << retries applies, or maxRetryDelay after it ended.
+func (r *running) retryDue() bool {
+	return r.waited+1 >= 1<<min(r.retries, 20) || clock().Sub(r.endedAt) >= maxRetryDelay
+}
+
+// startRun starts spec's sensor under a context of its own. after is the
+// crashed run it starts again, or nil: its backoff and crash log go on.
+func startRun(spec SensorSpec, key string, after *running, report Reporter) *running {
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &running{spec: spec, key: key, rec: newRunRecord(spec.ID, spec.Kind), cancel: cancel, done: make(chan struct{})}
+	if after != nil {
+		r.retries, r.crashes = after.retries+1, after.crashes
+	} else {
+		r.crashes = &crashLog{}
+	}
 	sensor, ok := Lookup(spec.Kind)
 	if !ok {
 		msg := fmt.Sprintf("sensor %q not available in this build", spec.Kind)
@@ -191,7 +238,8 @@ func startRun(spec SensorSpec, key string, report Reporter) *running {
 	}
 	go func() {
 		defer close(r.done)
-		r.crashed = runStart(ctx, r.rec, sensor, spec.Config, report)
+		r.crashed = runStart(ctx, r.rec, sensor, spec.Config, report, r.crashes)
+		r.endedAt = clock()
 	}()
 	return r
 }
@@ -280,4 +328,55 @@ func comparableConfig(cfg map[string]interface{}) map[string]interface{} {
 	}
 	out["files"] = files
 	return out
+}
+
+// crashLogEvery is how often the same crash of a sensor is logged again.
+const crashLogEvery = 10 * time.Minute
+
+// maxPanicStacks is how many distinct panics of a sensor have their stack
+// logged.
+const maxPanicStacks = 16
+
+// crashLog decides which crashes of a sensor (its runs under one
+// configuration) are logged: a crash whose text differs from the last one
+// logged, else one each crashLogEvery; and a panic's stack once for each
+// distinct panic. A nil *crashLog logs everything.
+type crashLog struct {
+	mu       sync.Mutex
+	last     string
+	loggedAt time.Time
+	stacks   map[string]bool
+}
+
+// say says whether the crash msg is logged now, and notes it if so.
+func (c *crashLog) say(msg string) bool {
+	if c == nil {
+		return true
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := clock()
+	if msg == c.last && now.Sub(c.loggedAt) < crashLogEvery {
+		return false
+	}
+	c.last, c.loggedAt = msg, now
+	return true
+}
+
+// firstStack says whether the panic msg's stack is logged: the first time
+// for each distinct panic, of at most maxPanicStacks.
+func (c *crashLog) firstStack(msg string) bool {
+	if c == nil {
+		return true
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.stacks[msg] || len(c.stacks) >= maxPanicStacks {
+		return false
+	}
+	if c.stacks == nil {
+		c.stacks = map[string]bool{}
+	}
+	c.stacks[msg] = true
+	return true
 }

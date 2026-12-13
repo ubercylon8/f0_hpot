@@ -136,13 +136,20 @@ const stoppedUnexpectedly = "the sensor stopped unexpectedly"
 // a panic, an error, or a return while it was not being stopped marks it
 // failed, and crashed says so. A sensor that returned nil after marking
 // itself failed (a deleted bait) stopped on purpose, having said why: that
-// is not a crash.
-func runStart(ctx context.Context, rec *runRecord, sensor Sensor, cfg map[string]interface{}, report Reporter) (crashed bool) {
+// is not a crash. crashes decides which crashes are logged.
+func runStart(ctx context.Context, rec *runRecord, sensor Sensor, cfg map[string]interface{}, report Reporter, crashes *crashLog) (crashed bool) {
 	defer func() {
 		if v := recover(); v != nil {
-			log.Printf("sensor %s panicked: %v\n%s", sensor.Name(), v, debug.Stack())
+			msg := fmt.Sprintf("panic: %v", v)
+			if crashes.say(msg) {
+				if crashes.firstStack(msg) {
+					log.Printf("sensor %s panicked: %v\n%s", sensor.Name(), v, debug.Stack())
+				} else {
+					log.Printf("sensor %s panicked: %v (its stack was logged before)", sensor.Name(), v)
+				}
+			}
 			rec.countPanic()
-			rec.fail(fmt.Sprintf("panic: %v", v))
+			rec.fail(msg)
 			crashed = true
 		}
 	}()
@@ -151,7 +158,9 @@ func runStart(ctx context.Context, rec *runRecord, sensor Sensor, cfg map[string
 		if ctx.Err() != nil || rec.snapshot().State == stateFailed {
 			return false
 		}
-		log.Printf("sensor %s stopped unexpectedly", sensor.Name())
+		if crashes.say(stoppedUnexpectedly) {
+			log.Printf("sensor %s stopped unexpectedly", sensor.Name())
+		}
 		rec.fail(stoppedUnexpectedly)
 		return true
 	}
@@ -159,7 +168,9 @@ func runStart(ctx context.Context, rec *runRecord, sensor Sensor, cfg map[string
 		log.Printf("sensor %s stopped: %v", sensor.Name(), err)
 		return false
 	}
-	log.Printf("sensor %s failed: %v", sensor.Name(), err)
+	if crashes.say(err.Error()) {
+		log.Printf("sensor %s failed: %v", sensor.Name(), err)
+	}
 	rec.fail(err.Error())
 	return true
 }

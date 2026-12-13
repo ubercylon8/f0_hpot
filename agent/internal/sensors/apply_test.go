@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -492,5 +494,186 @@ func TestSpecKeyComparesKindEnabledAndConfig(t *testing.T) {
 		if SpecKey(s) == base {
 			t.Errorf("a change of %s keeps the key", name)
 		}
+	}
+}
+
+// fakeClock is a clock tests move by hand.
+type fakeClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (f *fakeClock) now() time.Time {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.t
+}
+
+func (f *fakeClock) advance(d time.Duration) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.t = f.t.Add(d)
+}
+
+// useFakeClock sets the package's clock until the test ends. Call it
+// before registerFunc, so the sensors stop before the clock is put back.
+func useFakeClock(t *testing.T) *fakeClock {
+	t.Helper()
+	f := &fakeClock{t: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	prev := clock
+	clock = f.now
+	t.Cleanup(func() { clock = prev })
+	return f
+}
+
+// crashingSensor fails at once with its error while crash is set; else it
+// runs until stopped, or until die says to fail.
+type crashingSensor struct {
+	crash atomic.Bool
+	err   atomic.Value // string
+	die   chan struct{}
+}
+
+func newCrashingSensor(t *testing.T, kind string) *crashingSensor {
+	t.Helper()
+	c := &crashingSensor{die: make(chan struct{}, 1)}
+	c.crash.Store(true)
+	c.err.Store("listen tcp :2222: bind: address already in use")
+	registerFunc(t, kind, func(ctx context.Context, _ map[string]interface{}, _ Reporter) error {
+		if c.crash.Load() {
+			return errors.New(c.err.Load().(string))
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-c.die:
+			return errors.New("accept: connection reset")
+		}
+	})
+	return c
+}
+
+// A crashed sensor is started again at the next apply, then after 2, 4, 8
+// … applies, at the latest five minutes after it crashed; seen running,
+// or given a new configuration, it starts from one apply again.
+func TestApplyBacksOffACrashedSensor(t *testing.T) {
+	fc := useFakeClock(t)
+	captureLogSafe(t)
+	c := newCrashingSensor(t, "test_crashing")
+	spec := func(round int) []SensorSpec {
+		return []SensorSpec{{ID: "a", Kind: "test_crashing", Enabled: true, Config: map[string]interface{}{"round": round}}}
+	}
+	// beat applies spec once a minute after the run crashed, and says
+	// whether it was started again.
+	beat := func(s []SensorSpec) bool {
+		t.Helper()
+		waitEnded(t, "a")
+		fc.advance(time.Minute)
+		_, _, started := Apply(s, discardTriggers)
+		return started == 1
+	}
+	applyOK(t, spec(1), 0, 0, 1)
+	var retried []int
+	for b := 1; b <= 17; b++ {
+		if beat(spec(1)) {
+			retried = append(retried, b)
+		}
+	}
+	// 1, then 2 and 4 applies later, then 8 (capped at five minutes: 12),
+	// then 16 (capped: 17).
+	if want := []int{1, 3, 7, 12, 17}; !slices.Equal(retried, want) {
+		t.Fatalf("retried at applies %v; want %v", retried, want)
+	}
+	waitEnded(t, "a")
+	if st := stateOf(t, 0); st.State != stateFailed || !strings.Contains(st.Error, "address already in use") {
+		t.Fatalf("state while it waits = %+v", st)
+	}
+
+	// It runs: the next crash is retried at the next apply.
+	c.crash.Store(false)
+	fc.advance(5 * time.Minute)
+	applyOK(t, spec(1), 0, 1, 1)
+	waitFor(t, 2*time.Second, "the sensor to run", func() bool { return stateOf(t, 0).State == stateRunning })
+	applyOK(t, spec(1), 1, 0, 0) // seen running
+	c.crash.Store(true)
+	c.die <- struct{}{}
+	if !beat(spec(1)) {
+		t.Fatal("a crash after the sensor ran was not retried at the next apply")
+	}
+	if beat(spec(1)) {
+		t.Fatal("the second crash in a row was retried at once")
+	}
+
+	// A new configuration starts at once, and its first crash is retried
+	// at the next apply.
+	applyOK(t, spec(2), 0, 1, 1)
+	if !beat(spec(2)) {
+		t.Fatal("a new configuration's first crash was not retried at the next apply")
+	}
+}
+
+// A crash is logged when its text changes, else once every ten minutes,
+// and a panic's stack once for each distinct panic.
+func TestACrashIsLoggedWhenItChangesOrEveryTenMinutes(t *testing.T) {
+	fc := useFakeClock(t)
+	logs := captureLogSafe(t)
+	var value atomic.Value
+	value.Store("boom")
+	registerFunc(t, "test_panicking", func(context.Context, map[string]interface{}, Reporter) error {
+		panic(value.Load().(string))
+	})
+	c := newCrashingSensor(t, "test_crashing")
+	specs := []SensorSpec{
+		{ID: "p", Kind: "test_panicking", Enabled: true, Config: map[string]interface{}{}},
+		{ID: "e", Kind: "test_crashing", Enabled: true, Config: map[string]interface{}{}},
+	}
+	// Five minutes an apply: both are retried at every one.
+	beat := func() {
+		t.Helper()
+		waitEnded(t, "p")
+		waitEnded(t, "e")
+		fc.advance(5 * time.Minute)
+		applyOK(t, specs, 0, 2, 2)
+	}
+	count := func(s string) int {
+		logs.mu.Lock()
+		defer logs.mu.Unlock()
+		return strings.Count(logs.buf.String(), s)
+	}
+	applyOK(t, specs, 0, 0, 2)
+	for i := 0; i < 4; i++ {
+		beat() // at 5, 10, 15, 20 minutes
+	}
+	waitEnded(t, "p")
+	waitEnded(t, "e")
+	// Logged at 0, 10 and 20 minutes; the stack once.
+	if n := count("sensor test_panicking panicked: boom"); n != 3 {
+		t.Fatalf("the panic was logged %d times; want 3:\n%s", n, logs.buf.String())
+	}
+	if n := count("runtime/debug.Stack"); n != 1 {
+		t.Fatalf("%d stacks logged; want 1", n)
+	}
+	if n := count("address already in use"); n != 3 {
+		t.Fatalf("the error was logged %d times; want 3", n)
+	}
+
+	// Another panic and another error: logged at once, with the new stack.
+	value.Store("bang")
+	c.err.Store("listen tcp :2222: bind: permission denied")
+	beat()
+	waitEnded(t, "p")
+	waitEnded(t, "e")
+	if count("sensor test_panicking panicked: bang") != 1 || count("runtime/debug.Stack") != 2 || count("permission denied") != 1 {
+		t.Fatalf("a new crash was not logged with its stack:\n%s", logs.buf.String())
+	}
+	// Back to the first panic: logged (its text changed), its stack not.
+	value.Store("boom")
+	beat()
+	waitEnded(t, "p")
+	if count("sensor test_panicking panicked: boom") != 4 || count("runtime/debug.Stack") != 2 {
+		t.Fatalf("a panic seen before logged its stack again:\n%s", logs.buf.String())
+	}
+	if st := stateOf(t, 0); st.Panics != 1 || st.State != stateFailed {
+		t.Fatalf("state = %+v; want failed with this run's one panic", st)
 	}
 }
