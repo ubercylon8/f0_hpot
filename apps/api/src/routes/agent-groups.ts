@@ -112,6 +112,7 @@ function membersOf(db: DbOrTx, groupId: string) {
       platform: agents.platform,
       lastSeenAt: agents.lastSeenAt,
       sensorsVersion: agents.sensorsVersion,
+      approval: agents.approval,
     })
     .from(agents)
     .where(eq(agents.groupId, groupId))
@@ -226,8 +227,7 @@ export function registerAgentGroupRoutes(app: FastifyInstance, db: Db, sealer: S
         hostname: m.hostname,
         platform: m.platform,
         status: agentStatus(m.lastSeenAt),
-        // Until enrolment approval exists, every agent is approved.
-        approval: "approved",
+        approval: m.approval,
         sensorsVersion: m.sensorsVersion,
       })),
       personaWarnings: members.flatMap((m) => {

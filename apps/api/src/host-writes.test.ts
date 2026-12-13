@@ -453,13 +453,14 @@ describe("re-enrollment", () => {
     expect((await s.deployments({ agentId: id } as AgentFixture))[0]?.error).toMatch(/^refused by the host path rules/);
     expect(s.lastAudit("agent.enroll")?.detail).toEqual({
       reenrolled: true,
+      approval: "approved",
       platform: { from: "linux/amd64", to: "darwin/arm64" },
     });
 
     // The same platform again: no change recorded.
     await s.app.inject({ method: "POST", url: `/api/v1/agents/${id}/reenroll`, headers: s.admin });
     expect((await enroll("darwin/arm64", "1.2.0")).statusCode).toBe(200);
-    expect(s.lastAudit("agent.enroll")?.detail).toEqual({ reenrolled: true });
+    expect(s.lastAudit("agent.enroll")?.detail).toEqual({ reenrolled: true, approval: "approved" });
   });
 });
 

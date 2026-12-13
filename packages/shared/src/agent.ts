@@ -132,6 +132,10 @@ export const agentInfoSchema = z.object({
   hostWrites: hostWriteStatusSchema.nullable().default(null),
   /** Whether the agent waits for an operator's approval; absent from an older API. */
   approval: agentApprovalSchema.optional(),
+  /** The enrolment token of its latest enrolment: a managed token's id, or `bootstrap`; null from before; absent from an older API. */
+  enrolledVia: z.string().nullable().optional(),
+  /** Since when it waits for approval (its enrolment's time); null while approved; absent from an older API. */
+  pendingSince: z.string().datetime().nullable().optional(),
   /** The group whose profile it runs; null when none; absent from an older API. */
   groupId: z.string().nullable().optional(),
   /** Increases with every change to its sensors: a sensor save names the version it was edited from; absent from an older API. */

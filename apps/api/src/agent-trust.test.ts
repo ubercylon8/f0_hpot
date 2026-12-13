@@ -531,7 +531,7 @@ describe("enrollment cannot take over a host", () => {
       sourceIp: "127.0.0.1",
     });
     expect(s.auditRows().filter((r) => r.action === "agent.enroll")).toEqual([
-      expect.objectContaining({ targetId: id, outcome: "ok", detail: { reenrolled: false } }),
+      expect.objectContaining({ targetId: id, outcome: "ok", detail: { reenrolled: false, approval: "approved" } }),
     ]);
   });
 
@@ -675,8 +675,8 @@ describe("enrollment cannot take over a host", () => {
     expect((await s.heartbeat(id, first.agent_key)).statusCode).toBe(401);
     expect((await s.enroll("host-a")).statusCode).toBe(409);
     expect(s.auditRows().filter((r) => r.action === "agent.enroll").map((r) => r.detail)).toEqual([
-      { reenrolled: true },
-      { reenrolled: false },
+      { reenrolled: true, approval: "approved" },
+      { reenrolled: false, approval: "approved" },
     ]);
   });
 

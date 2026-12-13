@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { and, asc, desc, eq, gt, inArray, sql } from "drizzle-orm";
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import {
   agentListViewSchema,
@@ -23,6 +23,7 @@ import {
   tokenIdSchema,
   WINLOG_MAX_ACCOUNTS,
   adAccountConfigSchema,
+  type AgentApproval,
   type AgentSensorInput,
   type AgentSummary,
   type HostPathRefusal,
@@ -35,7 +36,7 @@ import type { Db } from "../db/index.js";
 import { agentDeployments, agentGroups, agentGroupSensors, agents, agentSensors, agentTokens, tokens } from "../db/schema.js";
 import { newId, newTokenId } from "../ids.js";
 import { hashAgentKey, verifyAgentKey } from "../auth.js";
-import { findEnrollmentCredential, recordEnrollmentUse } from "../enrollment.js";
+import { enrollApprovalFromEnv, findEnrollmentCredential, recordEnrollmentUse } from "../enrollment.js";
 import { AUDIT_DETAIL_MAX_BYTES, RefusalAudit, recordAudit, SYSTEM_ACTOR } from "../audit.js";
 import type { DbOrTx } from "../alerts/outbox.js";
 import type { AgentMonitor } from "../alerts/agent-monitor.js";
@@ -81,6 +82,17 @@ import {
   SENSOR_ORDER,
   sensorRuleErrors,
 } from "../sensor-save.js";
+
+/** The 409 of approving or rejecting an agent that does not wait for approval. */
+const AGENT_NOT_PENDING = { error: "agent_not_pending", message: "this agent does not wait for approval" } as const;
+
+/** The 409 of queueing `what` for an agent that waits for approval (deploy, breadcrumb plant). */
+export function agentPendingRefusal(what: string): { error: "agent_pending"; message: string } {
+  return {
+    error: "agent_pending",
+    message: `this agent waits for approval in the console: approve it on the Agents page before it is given ${what}`,
+  };
+}
 
 /** An audit row's account of breadcrumbs: the first AUDIT_LISTED_BREADCRUMBS ids, and the count. */
 const breadcrumbAuditDetail = (b: { ids: string[]; count: number }) => ({ breadcrumbs: b.ids, breadcrumbCount: b.count });
@@ -474,6 +486,10 @@ export function registerAgentRoutes(
     const hostname = parsed.data.hostname;
     const key = hostnameKey(hostname);
     const rawKey = `fdk_${randomBytes(30).toString("base64url")}`;
+    // A token that requires approval enrolls an agent pending, new or
+    // re-enrolled alike: it is given nothing until an operator approves it.
+    const approval: AgentApproval = credential.approval === "required" ? "pending" : "approved";
+    const approvalColumns = { approval, enrolledVia: credential.id, pendingSince: approval === "pending" ? atIso : null };
 
     // A hostname already enrolled (compared in hostnameKey's form) keeps
     // its agent and key unless an operator opened its re-enrollment window.
@@ -509,6 +525,7 @@ export function registerAgentRoutes(
             lastSeenAt: atIso,
             reenrollUntil: null,
             hostWrites: null,
+            ...approvalColumns,
           })
           .where(and(eq(agents.id, open.id), gt(agents.reenrollUntil, atIso)))
           .run();
@@ -531,6 +548,7 @@ export function registerAgentRoutes(
             status: "online",
             lastSeenAt: atIso,
             createdAt: atIso,
+            ...approvalColumns,
           })
           .run();
         result = { kind: "created", agentId: id };
@@ -546,6 +564,7 @@ export function registerAgentRoutes(
           sourceIp: request.ip,
           detail: {
             reenrolled: result.kind === "reenrolled",
+            approval,
             // The breadcrumb files the new key's heartbeat will receive.
             ...(result.kind === "reenrolled" ? reenrolledBreadcrumbs(tx, result.agentId) : {}),
             // Both values are agent-chosen, at most 64 characters each.
@@ -584,9 +603,11 @@ export function registerAgentRoutes(
       monitor.enrollRefused(key, request.ip, at);
       return reply.code(409).send({ error: "hostname_enrolled", message: hostnameEnrolledMessage(hostname) });
     }
+    // After the commit: the agent exists, with its enrolled_via.
+    if (approval === "pending") monitor.enrollPending(outcome.agentId, hostname, request.ip, at);
     return reply
       .code(outcome.kind === "created" ? 201 : 200)
-      .send({ agent_id: outcome.agentId, agent_key: rawKey });
+      .send({ agent_id: outcome.agentId, agent_key: rawKey, approval });
     },
   );
 
@@ -688,6 +709,10 @@ export function registerAgentRoutes(
       return reply.badRequest(body.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; "));
     }
     const reported = body.data.sensors;
+    // An agent waiting for approval (decision 10) is kept alive and nothing
+    // more: what it reports of deployments, sensors and removals is not
+    // applied, and its answer carries no sensor, deployment, removal or file.
+    const pendingApproval = agent.approval === "pending";
 
     // One write transaction: liveness, deployment results and sensor state
     // (with the sensor_failed alerts it raises) commit together.
@@ -712,6 +737,7 @@ export function registerAgentRoutes(
         })
         .where(eq(agents.id, agent.id))
         .run();
+      if (pendingApproval) return;
 
       // Token-deployment results from the agent's previous work (agent-scoped
       // update only — an agent can only complete its own pending deployments).
@@ -751,6 +777,17 @@ export function registerAgentRoutes(
     if (ignoredReports > 0) {
       // A count only: the ids and texts are the agent's.
       request.log.info(`agent ${agent.id}: ${ignoredReports} breadcrumb state or removal report(s) ignored (not its own, or not in a state they apply to)`);
+    }
+    // Before any breadcrumb or decoy work: no breadcrumb is marked delivered,
+    // no decoy file is read, no deployment is looked at.
+    if (pendingApproval) {
+      return reply.send({
+        poll_interval_seconds: pollIntervalSeconds(),
+        sensors: [],
+        deployments: [],
+        removals: [],
+        approval: "pending",
+      });
     }
 
     // Sensor configuration is fleet-managed via the console (DB-backed).
@@ -916,7 +953,7 @@ export function registerAgentRoutes(
     // not undelivered, and the agent asks for it again.
     const pollSeconds = pollIntervalSeconds();
     const base = Buffer.byteLength(
-      JSON.stringify({ poll_interval_seconds: pollSeconds, sensors: delivered, deployments: [], removals }),
+      JSON.stringify({ poll_interval_seconds: pollSeconds, sensors: delivered, deployments: [], removals, approval: "approved" }),
     );
     const fit = packAnswer(
       base,
@@ -947,14 +984,19 @@ export function registerAgentRoutes(
       sensors: delivered,
       deployments,
       removals,
+      approval: "approved",
     });
   });
 
   // What the "add agent" flow needs to render a one-liner (agents:write).
   // The enrollment token is a bootstrap secret shared with console
   // operators — they can already mint agent keys by definition.
+  // `approval`: whether an agent it enrolls waits for approval (F0_ENROLL_APPROVAL).
   app.get("/api/v1/agent-bootstrap", { config: { permission: "agents:write", audit: "bootstrap_token.view" } }, async () => {
-    return { enrollmentToken: process.env.F0_ENROLLMENT_TOKEN ?? null };
+    return {
+      enrollmentToken: process.env.F0_ENROLLMENT_TOKEN ?? null,
+      approval: enrollApprovalFromEnv(process.env.F0_ENROLL_APPROVAL),
+    };
   });
 
   // The fleet: `view=full` (the default) with every sensor and its config,
@@ -977,20 +1019,21 @@ export function registerAgentRoutes(
         lastSourceIp: agents.lastSourceIp,
         sensorsVersion: agents.sensorsVersion,
         groupId: agents.groupId,
+        approval: agents.approval,
+        enrolledVia: agents.enrolledVia,
+        pendingSince: agents.pendingSince,
         createdAt: agents.createdAt,
       })
       .from(agents)
       .all();
     const nowIso = new Date(now()).toISOString();
-    const base = ({ createdAt: _, ...a }: (typeof rows)[number]) => ({
+    const base = ({ createdAt: _, enrolledVia: _v, pendingSince: _p, ...a }: (typeof rows)[number]) => ({
       ...a,
       // Derived, not the stored column: see agent-status.ts.
       status: agentStatus(a.lastSeenAt),
       // Only a window still open: a passed one admits nothing.
       reenrollUntil: a.reenrollUntil !== null && a.reenrollUntil > nowIso ? a.reenrollUntil : null,
       hostWrites: readHostWrites(a.hostWrites),
-      // Until enrolment approval exists, every agent is approved.
-      approval: "approved" as const,
     });
 
     if (query.data.view === "summary") {
@@ -1035,6 +1078,9 @@ export function registerAgentRoutes(
       const tooOld = withoutDecoyHave.has(a.id);
       return {
         ...base(a),
+        // The enrolment token of its latest enrolment, and since when it waits for approval.
+        enrolledVia: a.enrolledVia,
+        pendingSince: a.pendingSince,
         sensors: (byAgent.get(a.id) ?? []).map(({ groupSensorId: _g, changedAt: _c, ...s }) => ({
           ...s,
           state: runState(s.state),
@@ -1062,14 +1108,23 @@ export function registerAgentRoutes(
     return reply.send({ ok: true });
   });
 
-  // Retire an agent: its key dies with the row (heartbeats/reporting start
-  // returning 401). Incident history lives against tokens, not agents.
-  app.delete("/api/v1/agents/:id", { config: { permission: "agents:write", audit: "agent.revoke" } }, async (request, reply) => {
-    const { id } = request.params as { id: string };
-    if (!db.select({ id: agents.id }).from(agents).where(eq(agents.id, id)).get()) {
-      return reply.notFound("agent not found");
-    }
-    const orphaned = db.transaction((tx) => {
+  /**
+   * Retire an agent: its key dies with the row (heartbeats/reporting start
+   * returning 410). Incident history lives against tokens, not agents.
+   * `onlyPending`: only while it waits for approval (a rejection), checked in
+   * the transaction that deletes it, so an approval in between wins. Answers
+   * and sets the audit detail; the route names the action.
+   */
+  const retireAgent = (
+    request: FastifyRequest,
+    reply: FastifyReply,
+    id: string,
+    onlyPending: boolean,
+  ) => {
+    const retired = db.transaction((tx): "missing" | "not_pending" | string[] => {
+      const row = tx.select({ approval: agents.approval }).from(agents).where(eq(agents.id, id)).get();
+      if (!row) return "missing";
+      if (onlyPending && row.approval !== "pending") return "not_pending";
       tx.delete(agentSensors).where(eq(agentSensors.agentId, id)).run();
       tx.delete(agents).where(eq(agents.id, id)).run();
       // No longer watched: what the monitor kept about it goes with it.
@@ -1078,6 +1133,12 @@ export function registerAgentRoutes(
       // agent is left to remove their files.
       return orphanBreadcrumbsOfAgent(tx, id, new Date(now()));
     });
+    if (retired === "missing") return reply.notFound("agent not found");
+    if (retired === "not_pending") {
+      request.audit.detail = { error: "agent_not_pending" };
+      return reply.code(409).send(AGENT_NOT_PENDING);
+    }
+    const orphaned = retired;
     lastUndelivered.delete(id);
     withoutDecoyHave.delete(id);
     lastOverCap.delete(id);
@@ -1092,6 +1153,73 @@ export function registerAgentRoutes(
       note,
     };
     return reply.send({ ok: true, breadcrumbsOrphaned: orphaned.length, note });
+  };
+
+  app.delete("/api/v1/agents/:id", { config: { permission: "agents:write", audit: "agent.revoke" } }, async (request, reply) => {
+    const { id } = request.params as { id: string };
+    return retireAgent(request, reply, id, false);
+  });
+
+  // Approve an agent waiting for approval: its next heartbeat is given its
+  // sensors (its own and its group's), deployments and breadcrumb files. A
+  // console session confirms its key first (stepUp), as for opening a
+  // re-enrollment; when the agent has delivered breadcrumbs, whose files hold
+  // their passwords, approving it is a reveal and asks for
+  // credentials:reveal as well (decision 9).
+  app.post(
+    "/api/v1/agents/:id/approve",
+    { config: { permission: "agents:write", audit: "agent.approve", stepUp: true } },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const agent = db
+        .select({ approval: agents.approval, enrolledVia: agents.enrolledVia, createdAt: agents.createdAt, pendingSince: agents.pendingSince })
+        .from(agents)
+        .where(eq(agents.id, id))
+        .get();
+      if (!agent) return reply.notFound("agent not found");
+      if (agent.approval !== "pending") {
+        request.audit.detail = { error: "agent_not_pending" };
+        return reply.code(409).send(AGENT_NOT_PENDING);
+      }
+      const delivered = deliveredBreadcrumbs(db, id);
+      const principal = request.principal;
+      if (delivered.count > 0 && principal && !principal.permissions.includes("credentials:reveal")) {
+        // A permission refusal, audited as the auth hook's are (audit.ts: every 403 is one).
+        request.refusal = { principal, reason: "permission", permission: "credentials:reveal" };
+        return reply.code(403).send({
+          error: "breadcrumbs_delivered",
+          message:
+            `this agent is delivered ${delivered.count} breadcrumb file(s), which hold their passwords, and approving it ` +
+            "sends them to the key it re-enrolled with: retire its breadcrumbs first, or ask someone who may reveal " +
+            "credentials (credentials:reveal) to approve it",
+        });
+      }
+      // Only while still pending: a second approval, or one racing a
+      // rejection that deleted it, changes nothing.
+      const approved = db
+        .update(agents)
+        .set({ approval: "approved", pendingSince: null })
+        .where(and(eq(agents.id, id), eq(agents.approval, "pending")))
+        .run();
+      if (approved.changes === 0) {
+        request.audit.detail = { error: "agent_not_pending" };
+        return reply.code(409).send(AGENT_NOT_PENDING);
+      }
+      request.audit.detail = {
+        enrolledVia: agent.enrolledVia,
+        // A new agent became pending when it was made; a re-enrolled one later.
+        reenrolled: agent.pendingSince !== null && agent.pendingSince > agent.createdAt,
+        ...breadcrumbAuditDetail(delivered),
+      };
+      return reply.send({ ok: true, approval: "approved" });
+    },
+  );
+
+  // Reject an agent waiting for approval: it is retired as DELETE retires it
+  // (a re-enrolled agent's breadcrumbs are orphaned, said in the answer).
+  app.post("/api/v1/agents/:id/reject", { config: { permission: "agents:write", audit: "agent.reject" } }, async (request, reply) => {
+    const { id } = request.params as { id: string };
+    return retireAgent(request, reply, id, true);
   });
 
   // Replace the sensor set for an agent.
@@ -1529,12 +1657,16 @@ export function registerAgentRoutes(
       return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
     }
     const agent = db
-      .select({ id: agents.id, platform: agents.platform, hostWrites: agents.hostWrites })
+      .select({ id: agents.id, platform: agents.platform, hostWrites: agents.hostWrites, approval: agents.approval })
       .from(agents)
       .where(eq(agents.id, id))
       .get();
     if (!agent) {
       return reply.notFound("agent not found");
+    }
+    if (agent.approval === "pending") {
+      request.audit.detail = { error: "agent_pending" };
+      return reply.code(409).send(agentPendingRefusal("a deployment"));
     }
     const token = db.select().from(tokens).where(eq(tokens.id, parsed.data.token_id)).get();
     if (!token) return reply.notFound("token not found");

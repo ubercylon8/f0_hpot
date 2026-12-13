@@ -54,6 +54,13 @@ export interface AuditRequestInfo {
    * writes no row. A refusal or an error is recorded as ever.
    */
   unchanged?: boolean;
+  /**
+   * A 403 the handler sends itself that writes no row: an agent's report
+   * refused while the agent waits for approval, which its spool sends again
+   * (routes/tokens.ts counts them in the log instead). The auth hook's 403s
+   * are recorded whatever this says.
+   */
+  unrecordedRefusal?: true;
 }
 
 declare module "fastify" {
@@ -259,8 +266,10 @@ function auditEventFor(request: FastifyRequest, status: number): AuditEvent | nu
   const action = declared.success ? declared.data : undefined;
 
   if (status === 403) {
-    // Every 403 the API sends comes from the auth hook, which says why.
+    // Every 403 the API sends comes from the auth hook, which says why, or
+    // from a handler that does (request.refusal), but the one it says not to record.
     const refusal: AuthRefusal | null = request.refusal;
+    if (refusal === null && request.audit?.unrecordedRefusal === true) return null;
     const target = targetOf(request, action);
     return {
       actor: actorOf(refusal?.principal ?? request.principal),

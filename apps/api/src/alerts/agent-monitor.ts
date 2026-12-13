@@ -3,9 +3,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import type { SensorState } from "@f0/deception-shared";
-import { and, eq, exists, gte, inArray, isNull, lt, or, sql } from "drizzle-orm";
+import { and, eq, exists, gte, inArray, isNull, lt, ne, or, sql } from "drizzle-orm";
 import type { Db } from "../db/index.js";
-import { agents, agentSensors, pipelineState } from "../db/schema.js";
+import { agents, agentSensors, enrollmentTokens, pipelineState } from "../db/schema.js";
+import { BOOTSTRAP_TOKEN_LABEL } from "../enrollment.js";
 import { raiseSystemAlert, SYSTEM_ALERT_INTERVAL_MS, systemAlertDue, type SystemAlert } from "./health.js";
 import type { DbOrTx } from "./outbox.js";
 import { hostLabel } from "./render.js";
@@ -104,7 +105,8 @@ function heardSince(lastSeenAt: string | null, mark: SilentMark): boolean {
  *
  * Silence is measured from the later of the agent's last heartbeat and this
  * process's start: while the API is down no agent can reach it, so a restart
- * gives every agent the full five minutes.
+ * gives every agent the full five minutes. An agent waiting for approval is
+ * not watched for silence: it runs no sensor until it is approved.
  */
 export class AgentMonitor {
   private readonly now: () => number;
@@ -150,6 +152,8 @@ export class AgentMonitor {
             .where(
               and(
                 or(isNull(agents.lastSeenAt), lt(agents.lastSeenAt, new Date(now - AGENT_SILENT_MS).toISOString())),
+                // A pending agent runs nothing: its silence says nothing.
+                ne(agents.approval, "pending"),
                 exists(
                   this.db
                     .select({ one: sql`1` })
@@ -442,6 +446,37 @@ export class AgentMonitor {
           `An enrollment as ${subject} from ${safeText(sourceIp, 64)} was refused: an agent with that ` +
           `hostname is already enrolled. Unless that host was reinstalled, someone holding an ` +
           `enrollment token tried to take its place.`,
+      },
+      now,
+    );
+  }
+
+  /**
+   * An agent enrolled (or re-enrolled) under a token that requires approval
+   * waits for it (the 201 or 200 of POST /agent/enroll with `approval:
+   * "pending"`). Once an hour per host, through the refusal gate: a pending
+   * enrolment is not repeated by the agent, so one held back for want of a
+   * channel is not tried again; the Agents page lists the agent meanwhile.
+   * The token's label is read from the agent's `enrolled_via`.
+   */
+  enrollPending(agentId: string, hostname: string, sourceIp: string, now: number): void {
+    const subject = hostLabel(hostname);
+    const via = this.db.select({ enrolledVia: agents.enrolledVia }).from(agents).where(eq(agents.id, agentId)).get()?.enrolledVia ?? null;
+    const label =
+      via === null
+        ? "an enrolment token"
+        : via === "bootstrap"
+          ? BOOTSTRAP_TOKEN_LABEL
+          : (this.db.select({ label: enrollmentTokens.label }).from(enrollmentTokens).where(eq(enrollmentTokens.id, via)).get()
+              ?.label ?? via);
+    this.raiseRefusal(
+      {
+        code: "agent_pending_approval",
+        subject,
+        severity: "medium",
+        message:
+          `Agent ${subject} enrolled from ${safeText(sourceIp, 64)} with ${safeText(label, 128)} and waits for approval: ` +
+          "it runs nothing until someone approves it on the Agents page.",
       },
       now,
     );

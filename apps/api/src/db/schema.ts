@@ -195,6 +195,15 @@ export const agents = sqliteTable("agents", {
   // The agent group it is a member of (at most one); null: none. Its rows
   // of the group's profile are agent_sensors rows with group_sensor_id set.
   groupId: text("group_id"),
+  // `pending`: enrolled (or re-enrolled) under a token that requires
+  // approval; its heartbeat is given nothing and its reports are refused
+  // until an agents:write principal approves it. `approved` otherwise.
+  approval: text("approval", { enum: ["pending", "approved"] }).notNull().default("approved"),
+  // The enrolment token of its latest enrolment: a managed token's id, or
+  // `bootstrap` (F0_ENROLLMENT_TOKEN); null on an agent from before.
+  enrolledVia: text("enrolled_via"),
+  // When it became pending (its enrolment's time); null while approved.
+  pendingSince: text("pending_since"),
 }, (t) => [index("agents_group_idx").on(t.groupId)]);
 
 /**
@@ -541,6 +550,9 @@ export const enrollmentTokens = sqliteTable("enrollment_tokens", {
   createdAt: text("created_at")
     .notNull()
     .$defaultFn(() => new Date().toISOString()),
+  // `required`: an agent it enrolls waits for approval; `auto`: approved at
+  // once. Tokens from before the column were migrated `auto`, once.
+  approval: text("approval", { enum: ["required", "auto"] }).notNull().default("required"),
 });
 
 export const codeSigningCerts = sqliteTable("code_signing_certs", {

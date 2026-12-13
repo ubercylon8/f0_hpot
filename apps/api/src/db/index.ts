@@ -691,6 +691,18 @@ export function migrate(db: Db, log: MigrateLog = SILENT): void {
   `);
   addColumnIfMissing(client, "agents", "group_id", "group_id TEXT");
   client.exec("CREATE INDEX IF NOT EXISTS agents_group_idx ON agents (group_id)");
+  // Enrolment approval. A token made from now on requires it (the column's
+  // default); the tokens already handed out keep enrolling as they did: the
+  // column gates their one-time mark as `auto`, so both commit together and a
+  // later start leaves a token an operator switched as it is.
+  client.transaction(() => {
+    if (addColumnIfMissing(client, "enrollment_tokens", "approval", "approval TEXT NOT NULL DEFAULT 'required'")) {
+      client.exec("UPDATE enrollment_tokens SET approval = 'auto'");
+    }
+  })();
+  addColumnIfMissing(client, "agents", "approval", "approval TEXT NOT NULL DEFAULT 'approved'");
+  addColumnIfMissing(client, "agents", "enrolled_via", "enrolled_via TEXT");
+  addColumnIfMissing(client, "agents", "pending_since", "pending_since TEXT");
   // The backfill rewrote every incident row through the WAL: empty it
   // (outside the transaction). A blocked checkpoint is left to SQLite's own.
   if (backfilled !== null && backfilled.incidents > 0) truncateWal(db);

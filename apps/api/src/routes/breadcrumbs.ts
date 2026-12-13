@@ -59,7 +59,7 @@ import { agentDeployments, agents, agentSensors, tokens } from "../db/schema.js"
 import { newTokenId } from "../ids.js";
 import { revealLimiter } from "../reveal-limit.js";
 import { SealError, type Sealer } from "../sealing.js";
-import { bindToken, EARLIER_PLANTED_WRITER, hostPathRefusal, noHostWriteRecord, readHostWrites } from "./agents.js";
+import { agentPendingRefusal, bindToken, EARLIER_PLANTED_WRITER, hostPathRefusal, noHostWriteRecord, readHostWrites } from "./agents.js";
 
 /**
  * The version of the templates (render.ts, wording.ts) a breadcrumb is
@@ -357,11 +357,16 @@ export function registerBreadcrumbRoutes(
           platform: agents.platform,
           hostWrites: agents.hostWrites,
           reenrollUntil: agents.reenrollUntil,
+          approval: agents.approval,
         })
         .from(agents)
         .where(eq(agents.id, agentId))
         .get();
       if (!agent) return reply.notFound("agent not found");
+      // An agent waiting for approval is given no file (decision 10).
+      if (agent.approval === "pending") {
+        return refuse(reply, request, 409, "agent_pending", agentPendingRefusal("a breadcrumb").message);
+      }
       // Whoever enrolls in an open re-enrollment window gets the agent's key
       // and the files its heartbeat delivers: no breadcrumb is added then
       // (opening the window is checked the same way, routes/agents.ts).

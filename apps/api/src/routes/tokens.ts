@@ -95,6 +95,8 @@ const MAX_TOLD_CRITICAL = 4096;
 
 /** A failed group join at ingest is logged at most once in this long. */
 const GROUP_JOIN_WARN_INTERVAL_MS = 60_000;
+/** How often the count of reports refused for a pending agent is logged, at most. */
+const PENDING_REPORT_LOG_INTERVAL_MS = 60_000;
 /** A failed suppression lookup at ingest is logged at most once in this long. */
 const SUPPRESSION_LOOKUP_WARN_INTERVAL_MS = 60_000;
 
@@ -918,6 +920,18 @@ export function registerTokenRoutes(
   // `high`: one line per agent per process. Bounded: past the cap it starts
   // over, and an agent may be named again.
   const toldCritical = new Set<string>();
+  // Reports refused because their agent waits for approval: not audited
+  // (the agent keeps them in its spool and sends them again, so each would be
+  // counted many times); a count is logged at most once a minute.
+  let pendingRefused = 0;
+  let pendingLoggedAt: number | null = null;
+  const pendingReportRefused = (log: { info: (msg: string) => void }, at: number) => {
+    pendingRefused += 1;
+    if (pendingLoggedAt !== null && at >= pendingLoggedAt && at - pendingLoggedAt < PENDING_REPORT_LOG_INTERVAL_MS) return;
+    pendingLoggedAt = at;
+    log.info(`${pendingRefused} report(s) from agents waiting for approval refused (agent_pending)`);
+    pendingRefused = 0;
+  };
   // A failed group join is logged at most once a minute, by the error's
   // class: the message of a database error may quote a value.
   let groupJoinWarnedAt: number | null = null;
@@ -982,6 +996,13 @@ export function registerTokenRoutes(
       // token's rules, whatever its detail says.
       const principal = request.principal;
       const agentId = principal?.kind === "agent" ? principal.id : null;
+      // An agent waiting for approval runs nothing the console gave it: its
+      // reports are refused before the binding check (decision 10).
+      if (agentId !== null && db.select({ approval: agents.approval }).from(agents).where(eq(agents.id, agentId)).get()?.approval === "pending") {
+        pendingReportRefused(request.log, now());
+        request.audit.unrecordedRefusal = true;
+        return reply.code(403).send({ error: "agent_pending", message: "this agent waits for approval in the console" });
+      }
       const token =
         agentId !== null && !isTokenAssigned(db, agentId, parsed.data.tokenId)
           ? undefined

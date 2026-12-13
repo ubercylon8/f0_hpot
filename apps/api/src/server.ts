@@ -31,6 +31,7 @@ import { ThrottleStore } from "./alerts/throttle.js";
 import type { AlertSender } from "./alerts/types.js";
 import { DeliveryWorker } from "./alerts/worker.js";
 import { assertStartable, buildAuthContext, isOpenMode, StartupError } from "./auth.js";
+import { enrollApprovalFromEnv } from "./enrollment.js";
 import { collectRoutes, makeAuthHook } from "./route-access.js";
 import { envAdminLastUsedAt } from "./principal.js";
 import { initSealing, loadMasterKeys } from "./sealing.js";
@@ -125,6 +126,13 @@ export function buildServer(
   // Refuses (StartupError) a retention that is not a whole number of days,
   // before anything touches the database.
   const retention = retentionStatusSchema.parse(retentionConfig(process.env));
+  // Refuses (StartupError) an F0_ENROLL_APPROVAL that is neither `required`
+  // nor `auto`: a typo must not decide whether agents wait for approval.
+  try {
+    enrollApprovalFromEnv(process.env.F0_ENROLL_APPROVAL);
+  } catch (err) {
+    throw new StartupError((err as Error).message);
+  }
   const dbPath = opts.dbPath ?? process.env.F0_DB_PATH ?? "./f0_deception.db";
   // Made before the database is opened, so the upgrade steps of migrate can
   // say in the log what they are doing and how long they took.

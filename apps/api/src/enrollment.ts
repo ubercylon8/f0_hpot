@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
+import { enrollApprovalSchema, type EnrollApproval } from "@f0/deception-shared";
 import type { DbOrTx } from "./alerts/outbox.js";
 import type { Db } from "./db/index.js";
 import { enrollmentTokens } from "./db/schema.js";
@@ -18,11 +19,27 @@ export function newEnrollmentToken(): string {
   return `f0et_${randomBytes(30).toString("base64url")}`;
 }
 
+/** The message the API refuses to start with when F0_ENROLL_APPROVAL is neither value. */
+export const ENROLL_APPROVAL_INVALID = "F0_ENROLL_APPROVAL must be required or auto";
+
+/**
+ * Whether an agent the bootstrap token (F0_ENROLLMENT_TOKEN) enrolls waits
+ * for approval: F0_ENROLL_APPROVAL, unset or empty → `auto` (as before
+ * approval existed). Any other value throws; the API checks it at start.
+ */
+export function enrollApprovalFromEnv(value: string | undefined): EnrollApproval {
+  if (value === undefined || value === "") return "auto";
+  const parsed = enrollApprovalSchema.safeParse(value);
+  if (!parsed.success) throw new Error(ENROLL_APPROVAL_INVALID);
+  return parsed.data;
+}
+
 export function createEnrollmentToken(
   db: Db,
   label: string,
-  expiresInHours?: number,
-): { id: string; label: string; token: string; expiresAt: string | null } {
+  expiresInHours: number | undefined,
+  approval: EnrollApproval,
+): { id: string; label: string; token: string; expiresAt: string | null; approval: EnrollApproval } {
   const token = newEnrollmentToken();
   const id = newId("etok");
   const expiresAt = expiresInHours
@@ -35,9 +52,15 @@ export function createEnrollmentToken(
       tokenHash: hashAgentKey(token),
       expiresAt,
       createdAt: new Date().toISOString(),
+      approval,
     })
     .run();
-  return { id, label, token, expiresAt };
+  return { id, label, token, expiresAt, approval };
+}
+
+/** Sets a managed token's approval; false when no token has that id. */
+export function setEnrollmentTokenApproval(db: DbOrTx, id: string, approval: EnrollApproval): boolean {
+  return db.update(enrollmentTokens).set({ approval }).where(eq(enrollmentTokens.id, id)).run().changes > 0;
 }
 
 export function listEnrollmentTokens(db: Db) {
@@ -49,6 +72,7 @@ export function listEnrollmentTokens(db: Db) {
       lastUsedAt: enrollmentTokens.lastUsedAt,
       uses: enrollmentTokens.uses,
       createdAt: enrollmentTokens.createdAt,
+      approval: enrollmentTokens.approval,
     })
     .from(enrollmentTokens)
     .all();
@@ -59,9 +83,14 @@ export function deleteEnrollmentToken(db: Db, id: string): boolean {
     .changes > 0;
 }
 
+/** The label the bootstrap token (id `bootstrap`) goes by. */
+export const BOOTSTRAP_TOKEN_LABEL = "bootstrap enrollment token";
+
 /**
  * Non-consuming enrollment-credential check: the bootstrap
- * F0_ENROLLMENT_TOKEN (id "bootstrap") or a live managed f0et_ token.
+ * F0_ENROLLMENT_TOKEN (id "bootstrap") or a live managed f0et_ token, with
+ * whether an agent it enrolls waits for approval (the bootstrap token's from
+ * F0_ENROLL_APPROVAL, checked at start).
  * Downloading a binary isn't enrolling, so `uses` stays untouched —
  * recordEnrollmentUse records those at /agent/enroll.
  */
@@ -69,23 +98,24 @@ export function findEnrollmentCredential(
   db: Db,
   presented: string,
   now: number,
-): { id: string; label: string } | null {
+): { id: string; label: string; approval: EnrollApproval } | null {
   const bootstrap = process.env.F0_ENROLLMENT_TOKEN;
   if (bootstrap && secretEquals(presented, bootstrap)) {
-    return { id: "bootstrap", label: "bootstrap enrollment token" };
+    return { id: "bootstrap", label: BOOTSTRAP_TOKEN_LABEL, approval: enrollApprovalFromEnv(process.env.F0_ENROLL_APPROVAL) };
   }
   const row = db
     .select({
       id: enrollmentTokens.id,
       label: enrollmentTokens.label,
       expiresAt: enrollmentTokens.expiresAt,
+      approval: enrollmentTokens.approval,
     })
     .from(enrollmentTokens)
     .where(eq(enrollmentTokens.tokenHash, hashAgentKey(presented)))
     .get();
   if (!row) return null;
   if (row.expiresAt && row.expiresAt < new Date(now).toISOString()) return null;
-  return { id: row.id, label: row.label };
+  return { id: row.id, label: row.label, approval: row.approval };
 }
 
 /**
