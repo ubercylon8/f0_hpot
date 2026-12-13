@@ -30,7 +30,10 @@ import {
   undeliveredFiles,
   useAdTokens,
   useFileTokens,
+  winlogCanAdd,
+  winlogCapNote,
   winlogRefusal,
+  winlogSelectAll,
   type FieldKey,
   type Refusal,
   type SensorRowState,
@@ -536,6 +539,8 @@ function WinlogAccounts({
   for (const c of chosen) if (!rows.some((r) => r.id === c)) rows.push({ id: c, name: c, kind: "", active: false });
   const allIds = rows.filter((r) => r.active).map((r) => r.id);
   const toggle = (tokenId: string, on: boolean) => onChange(on ? [...chosen, tokenId] : chosen.filter((x) => x !== tokenId));
+  const allChosen = winlogSelectAll(chosen, allIds).length === 0 && allIds.length > 0;
+  const capNote = winlogCapNote(chosen.length, allIds.length);
   return (
     <fieldset
       id={id}
@@ -553,16 +558,22 @@ function WinlogAccounts({
             variant="ghost"
             size="sm"
             className="h-6 px-1 text-xs"
-            onClick={() => onChange(chosen.length === allIds.length && allIds.every((x) => chosen.includes(x)) ? [] : allIds)}
+            onClick={() => onChange(winlogSelectAll(chosen, allIds))}
           >
-            {allIds.length > 0 && allIds.every((x) => chosen.includes(x)) ? "select none" : "select all"}
+            {allChosen ? "select none" : "select all"}
           </Button>
           <span className="text-faint">{chosen.length} chosen</span>
         </div>
       )}
+      {capNote !== null && <p className="text-faint">{capNote}</p>}
       {rows.map((r) => (
         <label key={r.id} className="flex items-center gap-2">
-          <input type="checkbox" checked={chosen.includes(r.id)} onChange={(e) => toggle(r.id, e.target.checked)} />
+          <input
+            type="checkbox"
+            checked={chosen.includes(r.id)}
+            disabled={!chosen.includes(r.id) && !winlogCanAdd(chosen)}
+            onChange={(e) => toggle(r.id, e.target.checked)}
+          />
           <InertText value={r.name} className="font-mono" />
           <span className="text-faint">
             {r.kind !== "" && <InertText value={r.kind} />} <span className="font-mono">{r.id}</span>

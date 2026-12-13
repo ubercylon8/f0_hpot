@@ -41,6 +41,7 @@ import {
   AD_WATCH_NOTE,
   EMPTY_AD_FORM,
   adAccountConfigOf,
+  adBlockedReason,
   adFormIssues,
   tokenActionFailure,
   watchedBy,
@@ -177,6 +178,7 @@ function CreateTokenDialog({
   const [filename, setFilename] = useState("");
   const [ad, setAd] = useState<AdForm>(EMPTY_AD_FORM);
   const [busy, setBusy] = useState(false);
+  const blockedId = useId();
   const [created, setCreated] = useState<{
     id: string;
     artifacts: TokenArtifact[];
@@ -196,6 +198,8 @@ function CreateTokenDialog({
 
   const adIssues = isDirectoryTokenType(type) ? adFormIssues(ad) : {};
   const adBlocked = Object.keys(adIssues).length > 0;
+  // Said beside the button: an empty required field marks nothing until it holds something.
+  const adReason = isDirectoryTokenType(type) ? adBlockedReason(ad) : null;
 
   async function create() {
     const config: Record<string, unknown> = {};
@@ -331,8 +335,17 @@ function CreateTokenDialog({
                 />
               </div>
             </div>
-            <DialogFooter>
-              <Button onClick={() => void create()} disabled={busy || adBlocked}>
+            <DialogFooter className="items-center">
+              {adReason !== null && (
+                <p id={blockedId} className="text-xs text-faint">
+                  {adReason}
+                </p>
+              )}
+              <Button
+                onClick={() => void create()}
+                disabled={busy || adBlocked}
+                aria-describedby={adReason !== null ? blockedId : undefined}
+              >
                 {busy ? "creating…" : "Create token"}
               </Button>
             </DialogFooter>

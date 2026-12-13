@@ -9,6 +9,7 @@ import {
   AD_KINDS,
   WINLOG_EVENT_NAMES,
   adAccountConfigOf,
+  adBlockedReason,
   adFormIssues,
   tokenActionFailure,
   watchedBy,
@@ -50,10 +51,11 @@ describe("winlog incident words", () => {
       "Service ticket requested for svc-sql by alice@EXAMPLE.TEST",
     );
     expect(incidentSummary(win({ event: "ntlm_validation_failed", account: "svc-a", workstation: "WS01" })).label).toBe(
-      "NTLM logon as svc-a failed, from workstation WS01",
+      "NTLM credentials for svc-a were refused, from workstation WS01",
     );
+    expect(incidentSummary(win({ event: "ntlm_validation_succeeded", account: "svc-a" })).label).toBe("NTLM credentials for svc-a validated");
     expect(incidentSummary(win({ event: "bookmark_lost" })).label).toBe(
-      "The event log position was lost (the log was cleared or wrapped): events may have been missed",
+      "The event log position was lost (the stored position could not be used, or the log was cleared): events may have been missed",
     );
   });
 
@@ -72,7 +74,12 @@ describe("winlog incident words", () => {
   });
 
   it("counts the truncated events", () => {
-    expect(winlogIncidentWords({ event: "events_truncated", count: 1 })?.label).toBe("1 further event naming a watched account was not reported");
+    expect(winlogIncidentWords({ event: "events_truncated", count: 1 })?.label).toBe(
+      "The agent's rate limit was reached: 1 further event naming a watched account was not reported",
+    );
+    expect(winlogIncidentWords({ event: "events_truncated" })?.label).toBe(
+      "The agent's rate limit was reached: further events naming a watched account were not reported",
+    );
     expect(winlogIncidentWords({ event: "events_truncated", count: 40, event_ids: [4769, 4625] })?.detail).toBe("event ids 4769, 4625");
   });
 });
@@ -105,6 +112,8 @@ describe("the ad_account form", () => {
     expect(adFormIssues({ ...base, kind: "computer", sam: "fs9", dnsHostName: "fs9.example.test" })).toEqual({});
     expect(AD_KINDS).toHaveLength(4);
     expect(adFormIssues({ ...base, sam: "" }).sam).toBe("enter a name");
+    expect(adFormIssues({ ...base, spn: " " }).spn).toBe("enter a service principal name");
+    expect(adFormIssues({ ...base, kind: "computer", sam: "fs9", dnsHostName: "" }).dnsHostName).toBe("enter a DNS host name");
     expect(adFormIssues({ ...base, sam: "a'b" }).sam).toBe("not a valid account name");
     expect(adFormIssues({ ...base, spn: "" }).spn).toBeDefined();
     expect(adFormIssues({ ...base, kind: "computer", sam: "abcdefghijklmnop", dnsHostName: "x.example.test" }).sam).toMatch(/at most 15/);
@@ -139,5 +148,17 @@ describe("a token action's failure", () => {
     expect(tokenActionFailure(new ApiError(409, "a breadcrumb …", "cloud_token_planted"))).toMatch(/^A breadcrumb that is not retired/);
     expect(tokenActionFailure(new ApiError(404, "token not found", "Not Found"))).toBe("404: token not found");
     expect(tokenActionFailure(new ApiError(409, "", "directory_token_watched"))).toBe("409: ");
+  });
+});
+
+describe("why Create is not available", () => {
+  const base: AdForm = { kind: "kerberoast", sam: "", spn: "", dnsHostName: "", description: "" };
+  it("names every field that blocks it, empty ones included, and is null when the form is valid", () => {
+    expect(adBlockedReason(base)).toBe("Create is not available yet: account name: enter a name; service principal name: enter a service principal name.");
+    expect(adBlockedReason({ ...base, kind: "computer" })).toBe(
+      "Create is not available yet: computer name: enter a name; DNS host name: enter a DNS host name.",
+    );
+    expect(adBlockedReason({ ...base, kind: "asrep", sam: "a'b" })).toBe("Create is not available yet: account name: not a valid account name.");
+    expect(adBlockedReason({ ...base, kind: "asrep", sam: "svc-old" })).toBeNull();
   });
 });

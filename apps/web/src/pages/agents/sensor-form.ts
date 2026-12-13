@@ -10,6 +10,7 @@ import { useEffect, useState } from "react";
 import {
   DECOY_FILE_LIMITS,
   FILE_SERVING_SENSOR_KINDS,
+  WINLOG_MAX_ACCOUNTS,
   decoyFilesSchema,
   isDirectoryTokenType,
   sensorBannerSchema,
@@ -28,6 +29,7 @@ import {
   WINLOG_REFUSAL_CODES,
   WINLOG_WINDOWS_ONLY,
   winlogOffered,
+  winlogTooMany,
 } from "@/lib/directory";
 
 // token_id is deliberately absent here: every sensor needs one, and the API
@@ -223,14 +225,42 @@ export function kindOffer(kind: string, platform: string): { offered: boolean; r
   return { offered: true, reason: null };
 }
 
-/** The sentence a refusal code of a winlog sensor is placed with: the API's own words. */
+/**
+ * The sentence a refusal code of a winlog sensor is placed with: the API's
+ * own words. A winlog_token_invalid that starts `sensor "` is about another
+ * row (a decoy file, or a sensor's own token_id, naming an ad_account
+ * token): null, so the general placement (placeRefusal) puts it there.
+ */
 export function winlogRefusal(code: string | null, message: string, rows: readonly SensorRowState[]): Refusal | null {
   if (code === null || !WINLOG_REFUSAL_CODES.has(code)) return null;
+  if (message.startsWith('sensor "')) return null;
   const index = /^sensors\.(\d+)[.:]/.exec(message)?.[1];
   let row = index !== undefined && rows[Number(index)]?.kind === "winlog" ? Number(index) : -1;
   if (row < 0) row = rows.findIndex((r) => r.kind === "winlog" && r.enabled);
   if (row < 0) row = rows.findIndex((r) => r.kind === "winlog");
   return row < 0 ? { row: null, field: null, message } : { row, field: code === "winlog_windows_only" ? "kind" : "tokens", message };
+}
+
+/**
+ * "select all" of a winlog sensor's accounts: the active ones in list order,
+ * up to the shared cap the API takes; none once all of those are chosen.
+ */
+export function winlogSelectAll(chosen: readonly string[], activeIds: readonly string[]): string[] {
+  const fit = activeIds.slice(0, WINLOG_MAX_ACCOUNTS);
+  return fit.length > 0 && fit.every((x) => chosen.includes(x)) ? [] : fit;
+}
+
+/** Whether another account can be ticked (the API refuses a list over the cap). */
+export function winlogCanAdd(chosen: readonly string[]): boolean {
+  return chosen.length < WINLOG_MAX_ACCOUNTS;
+}
+
+/** Why fewer accounts than are listed can be chosen; null when the cap does not matter. */
+export function winlogCapNote(chosen: number, active: number): string | null {
+  const cap = `A winlog sensor watches at most ${WINLOG_MAX_ACCOUNTS} accounts`;
+  if (chosen >= WINLOG_MAX_ACCOUNTS) return `${cap}: take one off to add another.`;
+  if (active > WINLOG_MAX_ACCOUNTS) return `${cap}: select all chooses the first ${WINLOG_MAX_ACCOUNTS} of the ${active}.`;
+  return null;
 }
 
 /**
@@ -242,6 +272,7 @@ export function rowIssue(r: SensorRowState, platform?: string, rows?: readonly S
   if (r.kind === "winlog" && r.enabled) {
     if (platform !== undefined && !winlogOffered(platform)) return { field: "kind", message: WINLOG_WINDOWS_ONLY };
     if (r.tokens.length === 0) return { field: "tokens", message: WINLOG_NO_TOKENS };
+    if (r.tokens.length > WINLOG_MAX_ACCOUNTS) return { field: "tokens", message: winlogTooMany(r.tokens.length) };
     if (rows !== undefined && rows.filter((x) => x.kind === "winlog" && x.enabled).length > 1) {
       return { field: "tokens", message: WINLOG_ONE_PER_AGENT };
     }

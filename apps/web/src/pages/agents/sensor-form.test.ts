@@ -15,10 +15,14 @@ import {
   placedSaveRefusal,
   rowIssue,
   sensorSummary,
+  winlogCapNote,
+  winlogCanAdd,
   winlogRefusal,
+  winlogSelectAll,
   type SensorRowState,
 } from "./sensor-form.js";
-import { WINLOG_NO_TOKENS, WINLOG_ONE_PER_AGENT, WINLOG_WINDOWS_ONLY } from "@/lib/directory";
+import { WINLOG_MAX_ACCOUNTS } from "@f0/deception-shared";
+import { WINLOG_NO_TOKENS, WINLOG_ONE_PER_AGENT, WINLOG_WINDOWS_ONLY, winlogTooMany } from "@/lib/directory";
 
 const row: SensorRowState = {
   kind: "smb",
@@ -97,6 +101,41 @@ describe("a winlog sensor's form", () => {
     expect(winlogRefusal("other", "x", rows)).toBeNull();
     expect(winlogRefusal(null, "x", rows)).toBeNull();
     expect(winlogRefusal("winlog_token_invalid", "x", [row])).toEqual({ row: null, field: null, message: "x" });
+  });
+
+  it("leaves a winlog_token_invalid about another sensor's file or own token to the general placement", () => {
+    const ssh: SensorRowState = { ...row, kind: "ssh", token_id: "abcdefabcdef", share: "" };
+    const rows = [row, winlog(), ssh];
+    const file = 'sensor "smb" file "plan.docx": ad_account token abcdefabcdef is an account in the directory, not a file: it is listed in a winlog sensor\'s tokens';
+    expect(winlogRefusal("winlog_token_invalid", file, rows)).toBeNull();
+    expect(placeRefusal(file, rows)).toEqual({ row: 0, field: "file.1.token", message: file });
+    const own = 'sensor "ssh" names ad_account token abcdefabcdef as its own token_id: an ad_account token is listed in a winlog sensor\'s tokens';
+    expect(winlogRefusal("winlog_token_invalid", own, rows)).toBeNull();
+    expect(placeRefusal(own, rows)).toEqual({ row: 2, field: "token_id", message: own });
+    // The winlog sensor's own list stays on its tokens field.
+    const listed = "winlog token abcdefabcdef: no such token";
+    expect(winlogRefusal("winlog_token_invalid", listed, rows)).toEqual({ row: 1, field: "tokens", message: listed });
+  });
+
+  it("chooses at most WINLOG_MAX_ACCOUNTS accounts, and says why when there are more", () => {
+    const ids = Array.from({ length: WINLOG_MAX_ACCOUNTS + 6 }, (_, i) => `t${i}`);
+    const all = winlogSelectAll([], ids);
+    expect(all).toEqual(ids.slice(0, WINLOG_MAX_ACCOUNTS));
+    // Everything that fits is chosen: "select all" becomes "select none".
+    expect(winlogSelectAll(all, ids)).toEqual([]);
+    expect(winlogSelectAll([], ["a", "b"])).toEqual(["a", "b"]);
+    expect(winlogSelectAll(["a", "b"], ["a", "b"])).toEqual([]);
+    expect(winlogCanAdd(all)).toBe(false);
+    expect(winlogCanAdd(all.slice(1))).toBe(true);
+    expect(winlogCapNote(10, 20)).toBeNull();
+    expect(winlogCapNote(10, ids.length)).toBe(
+      `A winlog sensor watches at most ${WINLOG_MAX_ACCOUNTS} accounts: select all chooses the first ${WINLOG_MAX_ACCOUNTS} of the ${ids.length}.`,
+    );
+    expect(winlogCapNote(WINLOG_MAX_ACCOUNTS, ids.length)).toBe(
+      `A winlog sensor watches at most ${WINLOG_MAX_ACCOUNTS} accounts: take one off to add another.`,
+    );
+    // A loaded list over the cap is blocked with the same reason.
+    expect(rowIssue(winlog({ tokens: ids }), "windows/amd64")).toEqual({ field: "tokens", message: winlogTooMany(ids.length) });
   });
 
   it("reads the listed tokens of a config and counts them in the summary", () => {

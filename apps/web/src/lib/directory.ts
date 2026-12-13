@@ -18,6 +18,7 @@
  */
 import {
   WINLOG_EVENTS,
+  WINLOG_MAX_ACCOUNTS,
   adAccountConfigSchema,
   adAccountKindSchema,
   hostPlatformOf,
@@ -76,12 +77,36 @@ export function adFormIssues(f: AdForm): Partial<Record<"sam" | "spn" | "dnsHost
   const field = { sam_account_name: "sam", spn: "spn", dns_host_name: "dnsHostName", description: "description" } as const;
   for (const issue of parsed.error.issues) {
     const key = field[issue.path[0] as keyof typeof field];
-    if (key !== undefined && out[key] === undefined) {
-      const empty = issue.path[0] === "sam_account_name" && f.sam.trim() === "";
-      out[key] = empty ? "enter a name" : issue.message;
-    }
+    if (key !== undefined && out[key] === undefined) out[key] = f[key].trim() === "" ? EMPTY_FIELD[key] : issue.message;
   }
   return out;
+}
+
+/** What an empty field that the kind needs asks for. */
+const EMPTY_FIELD = {
+  sam: "enter a name",
+  spn: "enter a service principal name",
+  dnsHostName: "enter a DNS host name",
+  description: "enter a description",
+} as const;
+
+/**
+ * Why Create is not available, every field that blocks it in form order
+ * (an empty required one included, which its field does not say until it
+ * holds something); null when the form is valid.
+ */
+export function adBlockedReason(f: AdForm): string | null {
+  const issues = adFormIssues(f);
+  const names = {
+    sam: f.kind === "computer" ? "computer name" : "account name",
+    spn: "service principal name",
+    dnsHostName: "DNS host name",
+    description: "description",
+  } as const;
+  const parts = (["sam", "spn", "dnsHostName", "description"] as const).flatMap((k) =>
+    issues[k] !== undefined ? [`${names[k]}: ${issues[k]}`] : [],
+  );
+  return parts.length === 0 ? null : `Create is not available yet: ${parts.join("; ")}.`;
 }
 
 export const AD_KINDS = adAccountKindSchema.options;
@@ -94,6 +119,11 @@ export const WINLOG_NO_TOKENS = "choose at least one account to watch";
 export const WINLOG_ONE_PER_AGENT =
   "An agent runs one enabled winlog sensor: list every account in one, or disable the other.";
 export const WINLOG_NO_ACCOUNTS = "There is no active ad_account token to watch yet: create one on the Tokens page.";
+
+/** A list over the shared cap (the API refuses it). */
+export function winlogTooMany(n: number): string {
+  return `A winlog sensor watches at most ${WINLOG_MAX_ACCOUNTS} accounts: ${n} are chosen; take ${n - WINLOG_MAX_ACCOUNTS} off.`;
+}
 
 /** Whether a sensor of kind winlog can be enabled on an agent of this platform. */
 export function winlogOffered(platform: string): boolean {
@@ -189,22 +219,23 @@ const EVENT_WORDS: Readonly<Record<WinlogEvent, (d: Detail) => DirectoryWords>> 
     const ids = Array.isArray(d["event_ids"]) ? d["event_ids"].filter((x): x is number => typeof x === "number") : [];
     return {
       label:
-        n === undefined
-          ? "Further events naming a watched account were not reported"
-          : `${n} further event${n === 1 ? "" : "s"} naming a watched account ${n === 1 ? "was" : "were"} not reported`,
+        "The agent's rate limit was reached: " +
+        (n === undefined
+          ? "further events naming a watched account were not reported"
+          : `${n} further event${n === 1 ? "" : "s"} naming a watched account ${n === 1 ? "was" : "were"} not reported`),
       detail: ids.length > 0 ? `event ids ${ids.slice(0, 20).join(", ")}` : "",
     };
   },
   bookmark_lost: () => ({
-    label: "The event log position was lost (the log was cleared or wrapped): events may have been missed",
+    label: "The event log position was lost (the stored position could not be used, or the log was cleared): events may have been missed",
     detail: "",
   }),
   ntlm_validation_succeeded: (d) => ({
-    label: `NTLM logon as ${account(d)} succeeded${text(d, "workstation") !== undefined ? `, from workstation ${text(d, "workstation")}` : ""}`,
+    label: `NTLM credentials for ${account(d)} validated${text(d, "workstation") !== undefined ? `, from workstation ${text(d, "workstation")}` : ""}`,
     detail: facts({ ...d, workstation: undefined }),
   }),
   ntlm_validation_failed: (d) => ({
-    label: `NTLM logon as ${account(d)} failed${text(d, "workstation") !== undefined ? `, from workstation ${text(d, "workstation")}` : ""}`,
+    label: `NTLM credentials for ${account(d)} were refused${text(d, "workstation") !== undefined ? `, from workstation ${text(d, "workstation")}` : ""}`,
     detail: facts({ ...d, workstation: undefined }, [withFailure(d)]),
   }),
 };
