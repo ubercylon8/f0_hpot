@@ -392,15 +392,22 @@ export function materialise(
 /**
  * The agent leaves its group: its rows of the group's profile are deleted
  * and its group_id cleared; its sensors_version rises when a row went.
- * Its token bindings stay (a binding goes only with the agent). Whether
- * any of its rows changed.
+ * Its token bindings stay (a binding goes only with the agent). `removed`:
+ * how many of its rows went; `stopped`: the kinds of those that were
+ * enabled, in delivery order.
  */
-export function releaseMember(tx: DbOrTx, agentId: string): boolean {
-  const removed = tx
-    .delete(agentSensors)
-    .where(and(eq(agentSensors.agentId, agentId), isNotNull(agentSensors.groupSensorId)))
-    .run().changes;
+export function releaseMember(tx: DbOrTx, agentId: string): { removed: number; stopped: string[] } {
+  const mine = and(eq(agentSensors.agentId, agentId), isNotNull(agentSensors.groupSensorId));
+  const stopped = tx
+    .select({ kind: agentSensors.kind, enabled: agentSensors.enabled })
+    .from(agentSensors)
+    .where(mine)
+    .orderBy(...SENSOR_ORDER)
+    .all()
+    .filter((r) => r.enabled)
+    .map((r) => r.kind);
+  const removed = tx.delete(agentSensors).where(mine).run().changes;
   tx.update(agents).set({ groupId: null }).where(eq(agents.id, agentId)).run();
   if (removed > 0) bumpSensorsVersion(tx, agentId, null);
-  return removed > 0;
+  return { removed, stopped };
 }

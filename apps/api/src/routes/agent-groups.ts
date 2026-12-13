@@ -17,8 +17,10 @@ import {
   type MemberRefusal,
 } from "@f0/deception-shared";
 import type { DbOrTx } from "../alerts/outbox.js";
+import type { AlertPipeline } from "../alerts/pipeline.js";
 import { hostLabel } from "../alerts/render.js";
 import { agentStatus } from "../agent-status.js";
+import { actorLabel } from "../audit.js";
 import type { Db } from "../db/index.js";
 import { agentGroups, agentGroupSensors, agents, agentSensors } from "../db/schema.js";
 import {
@@ -32,6 +34,7 @@ import {
   writeProfile,
   type GroupSensorRow,
 } from "../groups/profile.js";
+import { groupReducedMessage, memberRemovedMessage, profileReduction } from "../groups/sensor-changes.js";
 import { newId } from "../ids.js";
 import type { Sealer } from "../sealing.js";
 import { SENSOR_ORDER } from "../sensor-save.js";
@@ -40,7 +43,9 @@ import { describeIssues } from "./agents.js";
 // Agent groups: a sensor profile defined once and materialised into each
 // member's agent_sensors rows (groups/profile.ts). Every write is
 // agents:write and audited; a change any member would break a rule by is
-// refused whole (409 member_refused), and nothing changes on any member.
+// refused whole (409 member_refused), and nothing changes on any member. A
+// save or a member removal that stops a running group sensor on any member
+// is announced (`group_sensors_reduced`, groups/sensor-changes.ts).
 
 /** The most refused members a 409 member_refused names; its message counts them all. */
 const MAX_REFUSALS_LISTED = 20;
@@ -170,10 +175,11 @@ function groupById(db: DbOrTx, id: string): AgentGroup | null {
 }
 
 /**
- * A profile save's audit detail: counts, kinds, and the ids of the tokens
- * it names (each sensor's own and its files'), never a file's content.
+ * A profile save's audit detail: counts (the sensors, those enabled), kinds,
+ * and the ids of the tokens it names (each sensor's own and its files'),
+ * never a file's content.
  */
-function profileDetail(rows: readonly { kind: string; config: Record<string, unknown> }[]): Record<string, unknown> {
+function profileDetail(rows: readonly { kind: string; enabled: boolean; config: Record<string, unknown> }[]): Record<string, unknown> {
   const ids = new Set<string>();
   for (const r of rows) {
     const own = r.config["token_id"];
@@ -188,6 +194,7 @@ function profileDetail(rows: readonly { kind: string; config: Record<string, unk
   const all = [...ids];
   return {
     sensors: rows.length,
+    enabled: rows.filter((r) => r.enabled).length,
     kinds: rows.map((r) => r.kind),
     token_ids: all.slice(0, AUDIT_LISTED_IDS),
     ...(all.length > AUDIT_LISTED_IDS ? { token_ids_omitted: all.length - AUDIT_LISTED_IDS } : {}),
@@ -197,7 +204,13 @@ function profileDetail(rows: readonly { kind: string; config: Record<string, unk
 /** A body's sensors as its audit detail counts them before they are checked. */
 const sentDetail = (sensors: readonly GroupSensorInput[]) => ({ sensors: sensors.length, kinds: sensors.map((s) => s.kind) });
 
-export function registerAgentGroupRoutes(app: FastifyInstance, db: Db, sealer: Sealer, now: () => number): void {
+export function registerAgentGroupRoutes(
+  app: FastifyInstance,
+  db: Db,
+  pipeline: AlertPipeline,
+  sealer: Sealer,
+  now: () => number,
+): void {
   app.get("/api/v1/agent-groups", { config: { permission: "read" } }, async (): Promise<AgentGroupList> => {
     const rows = db.select().from(agentGroups).orderBy(sql`lower(${agentGroups.name})`, asc(agentGroups.id)).all();
     return { groups: toGroups(db, rows) };
@@ -286,7 +299,14 @@ export function registerAgentGroupRoutes(app: FastifyInstance, db: Db, sealer: S
     if (save.sensors !== undefined) request.audit.detail = sentDetail(save.sensors);
     const from = save.version;
     const at = new Date(now());
-    let saved: { version: number; rows: GroupSensorRow[] | null; changedMembers: string[] };
+    const actor = actorLabel(request.principal ?? null);
+    let saved: {
+      version: number;
+      rows: GroupSensorRow[] | null;
+      changedMembers: string[];
+      reduced: { removed: number; disabled: number } | null;
+      announced: boolean;
+    };
     try {
       // A save from an older version would overwrite a change its editor never saw.
       if (stored.version !== from) throw groupChanged(from, stored.version);
@@ -308,6 +328,8 @@ export function registerAgentGroupRoutes(app: FastifyInstance, db: Db, sealer: S
         let rows: GroupSensorRow[] | null = null;
         let changedMembers: string[] = [];
         let profileChanged = false;
+        let reduced: { removed: number; disabled: number } | null = null;
+        let announced = false;
         if (save.sensors !== undefined) {
           const before = profileRows(tx, id);
           rows = prepareProfile(tx, sealer, { id, name }, save.sensors, at);
@@ -317,21 +339,34 @@ export function registerAgentGroupRoutes(app: FastifyInstance, db: Db, sealer: S
           profileChanged = !sameProfile(before, rows);
           writeProfile(tx, id, rows);
           changedMembers = result.changed;
+          const reduction = profileReduction(before, rows);
+          reduced = { removed: reduction.removed, disabled: reduction.disabled };
+          // A running sensor stopped on at least one member: announced, past the hourly limit.
+          if (changedMembers.length > 0 && reduction.stoppedRemoved.length + reduction.stoppedDisabled.length > 0) {
+            announced = pipeline.announce(tx, {
+              code: "group_sensors_reduced",
+              subject: id,
+              severity: "high",
+              message: groupReducedMessage({ id, name }, actor, reduction, changedMembers.length),
+            });
+          }
         }
         // A save that changes nothing leaves the version where it was, so an
         // editor open elsewhere is not told the group changed.
         if (!profileChanged && name === stored.name && description === stored.description) {
           tx.update(agentGroups).set({ version: from, updatedAt: stored.updatedAt }).where(eq(agentGroups.id, id)).run();
-          return { version: from, rows, changedMembers };
+          return { version: from, rows, changedMembers, reduced, announced };
         }
-        return { version: bumped.version, rows, changedMembers };
+        return { version: bumped.version, rows, changedMembers, reduced, announced };
       });
     } catch (err) {
       return answerRefusal(request, reply, err);
     }
+    if (saved.announced) pipeline.afterCommit();
     request.audit.detail = {
       version: { from, to: saved.version },
       ...(saved.rows === null ? {} : profileDetail(saved.rows)),
+      ...(saved.reduced ?? {}),
       changedMembers: saved.changedMembers.length,
       ...(saved.changedMembers.length > 0 ? { members: saved.changedMembers.slice(0, AUDIT_LISTED_IDS) } : {}),
     };
@@ -436,16 +471,35 @@ export function registerAgentGroupRoutes(app: FastifyInstance, db: Db, sealer: S
     { config: { permission: "agents:write", audit: "agent_group.member_remove" } },
     async (request, reply) => {
       const { id, agentId } = request.params as { id: string; agentId: string };
+      const actor = actorLabel(request.principal ?? null);
       const released = db.transaction((tx) => {
         const member = tx
-          .select({ id: agents.id })
+          .select({ hostname: agents.hostname, group: agentGroups.name })
           .from(agents)
+          .innerJoin(agentGroups, eq(agentGroups.id, agents.groupId))
           .where(and(eq(agents.id, agentId), eq(agents.groupId, id)))
           .get();
-        return member === undefined ? null : releaseMember(tx, agentId);
+        if (member === undefined) return null;
+        const { removed, stopped } = releaseMember(tx, agentId);
+        // The group's running sensors stop on this host: announced, past the hourly limit.
+        const announced =
+          stopped.length > 0 &&
+          pipeline.announce(tx, {
+            code: "group_sensors_reduced",
+            subject: id,
+            severity: "high",
+            message: memberRemovedMessage({ id, name: member.group }, { id: agentId, hostname: member.hostname }, actor, stopped),
+          });
+        return { removed, announced };
       });
       if (released === null) return reply.notFound("agent is not a member of this group");
-      request.audit.detail = { agent: agentId, sensorsRemoved: released };
+      if (released.announced) pipeline.afterCommit();
+      request.audit.detail = {
+        agent: agentId,
+        sensorsRemoved: released.removed > 0,
+        removed: released.removed,
+        removedMembers: [agentId],
+      };
       return reply.send({ ok: true });
     },
   );

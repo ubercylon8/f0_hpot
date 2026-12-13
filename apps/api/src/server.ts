@@ -394,7 +394,7 @@ export function buildServer(
     registerAlertRoutes(app, db, pipeline, sealer, now);
     registerPipelineRoutes(app, db, { worker, gatewayMonitor, now });
     registerAgentRoutes(app, db, agentMonitor, sealer, now);
-    registerAgentGroupRoutes(app, db, sealer, now);
+    registerAgentGroupRoutes(app, db, pipeline, sealer, now);
     registerReleaseRoutes(app, db, sealer);
     registerCodeSignRoutes(app, db, sealer);
     registerEnrollmentRoutes(app, db);
