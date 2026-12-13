@@ -86,6 +86,18 @@ describe("adAccountConfigSchema", () => {
     expect(adAccountConfigSchema.safeParse({ sam_account_name: "a.b_c", kind: "asrep" }).success).toBe(true);
     expect(adAccountConfigSchema.safeParse({ sam_account_name: "12345", kind: "asrep" }).success).toBe(true);
   });
+  // A `$` would make a user name look like a computer's (whose `$` the script
+  // adds), and in a double-quoted context would start an expansion.
+  it("refuses a dollar sign in the name of every kind, as a bare `$` or anywhere in it", () => {
+    for (const n of ["svc$", "svc$backup", "$svc", "FS-OLD01$"]) {
+      expect(adSamAccountNameSchema.safeParse(n).success, n).toBe(false);
+      for (const kind of ["kerberoast", "asrep", "admin_lookalike"] as const) {
+        const config = { sam_account_name: n, kind, ...(kind === "kerberoast" ? { spn } : {}) };
+        expect(adAccountConfigSchema.safeParse(config).success, `${kind} ${n}`).toBe(false);
+      }
+      expect(adAccountConfigSchema.safeParse({ sam_account_name: n, kind: "computer", dns_host_name: "a.example.test" }).success, n).toBe(false);
+    }
+  });
   it("refuses an unknown field and an unknown kind", () => {
     expect(adAccountConfigSchema.safeParse({ sam_account_name: "svc", kind: "asrep", extra: 1 }).success).toBe(false);
     expect(adAccountConfigSchema.safeParse({ sam_account_name: "svc", kind: "other" }).success).toBe(false);
