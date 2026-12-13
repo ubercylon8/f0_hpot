@@ -106,6 +106,9 @@ export type RemovalResult = z.infer<typeof removalResultSchema>;
 /** The most removals one heartbeat answer carries, and removal results one heartbeat reports. */
 export const MAX_REMOVALS = 64;
 
+/** An agent's id: `agt_` and 16 lowercase hex characters (8 random bytes, routes/agents.ts). */
+export const agentIdSchema = z.string().regex(/^agt_[0-9a-f]{16}$/, "not a valid agent id");
+
 /**
  * An agent's approval: a `pending` agent is given no sensors, deployments or
  * files until an operator approves it. Here rather than in fleet.ts, which

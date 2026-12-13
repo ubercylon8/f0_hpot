@@ -4,6 +4,7 @@ import { BREADCRUMB_CLOUD_PROVIDER, breadcrumbKindSchema, isCloudBreadcrumbKind 
 import { breadcrumbStateSchema } from "./breadcrumb-api.js";
 import { SOURCE_IP_MAX_LENGTH, type CloudProvider } from "./cloud.js";
 import { capturedEntrySchema } from "./security.js";
+import { attackSchema } from "./attack.js";
 
 export const triggerEventSchema = z.object({
   kind: z.enum(["http", "dns", "smtp"]),
@@ -358,6 +359,8 @@ export const incidentSchema = z.object({
   suppression: z.object({ id: z.string(), reason: z.string() }).nullable().optional(),
   /** Labels for its source address; null when there is none to label; absent from an older API. */
   sourceLabels: sourceLabelsSchema.nullable().optional(),
+  /** Its ATT&CK techniques (attack.ts), found at read time; absent from an older API. */
+  attack: attackSchema.optional(),
 });
 export type Incident = z.infer<typeof incidentSchema>;
 
