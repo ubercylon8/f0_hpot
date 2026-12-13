@@ -129,9 +129,19 @@ export class AgentMonitor {
    * usually empty), the agents with an enabled sensor whose last heartbeat
    * is more than `AGENT_SILENT_MS` old (none at all in the first five
    * minutes after a start), and the marked agents by id. A check with
-   * nothing to raise or delete opens no transaction.
+   * nothing to raise or delete opens no transaction. First, every agent
+   * waiting for approval is offered to enrollPending (its gate in memory
+   * keeps that to a read of the pending agents).
    */
   check(now: number): void {
+    // Agents waiting for approval: their alert, once an hour per host (gated in memory).
+    for (const p of this.db
+      .select({ id: agents.id, hostname: agents.hostname, lastSourceIp: agents.lastSourceIp })
+      .from(agents)
+      .where(eq(agents.approval, "pending"))
+      .all()) {
+      this.enrollPending(p.id, p.hostname, p.lastSourceIp, now);
+    }
     const marks = this.db
       .select({ key: pipelineState.key, value: pipelineState.value })
       .from(pipelineState)
@@ -452,34 +462,36 @@ export class AgentMonitor {
   }
 
   /**
-   * An agent enrolled (or re-enrolled) under a token that requires approval
-   * waits for it (the 201 or 200 of POST /agent/enroll with `approval:
-   * "pending"`). Once an hour per host, through the refusal gate: a pending
-   * enrolment is not repeated by the agent, so one held back for want of a
-   * channel is not tried again; the Agents page lists the agent meanwhile.
-   * The token's label is read from the agent's `enrolled_via`.
+   * An agent waits for approval (enrolled or re-enrolled under a token that
+   * requires it): `agent_pending_approval`, once an hour per host while it
+   * waits. Called by the enrolment, by each of the agent's heartbeats while
+   * it is pending, and by `check` for every pending agent (one that never
+   * beats too), so an alert no channel took is raised later.
+   * `sourceIp`: the enrolment's or heartbeat's address; null leaves it out.
+   * The token's label is read from the agent's `enrolled_via`, only once the
+   * gate lets the attempt through.
    */
-  enrollPending(agentId: string, hostname: string, sourceIp: string, now: number): void {
-    const subject = hostLabel(hostname);
-    const via = this.db.select({ enrolledVia: agents.enrolledVia }).from(agents).where(eq(agents.id, agentId)).get()?.enrolledVia ?? null;
-    const label =
-      via === null
-        ? "an enrolment token"
-        : via === "bootstrap"
-          ? BOOTSTRAP_TOKEN_LABEL
-          : (this.db.select({ label: enrollmentTokens.label }).from(enrollmentTokens).where(eq(enrollmentTokens.id, via)).get()
-              ?.label ?? via);
-    this.raiseRefusal(
-      {
-        code: "agent_pending_approval",
-        subject,
+  enrollPending(agentId: string, hostname: string, sourceIp: string | null, now: number): void {
+    this.raiseGated(
+      "agent_pending_approval",
+      hostLabel(hostname),
+      (subject) => ({
         severity: "medium",
         message:
-          `Agent ${subject} enrolled from ${safeText(sourceIp, 64)} with ${safeText(label, 128)} and waits for approval: ` +
+          `Agent ${subject} enrolled${sourceIp === null ? "" : ` from ${safeText(sourceIp, 64)}`} with ` +
+          `${safeText(this.enrolledWith(agentId), 128)} and waits for approval: ` +
           "it runs nothing until someone approves it on the Agents page.",
-      },
+      }),
       now,
     );
+  }
+
+  /** The label of the enrolment token an agent was (last) enrolled with. */
+  private enrolledWith(agentId: string): string {
+    const via = this.db.select({ enrolledVia: agents.enrolledVia }).from(agents).where(eq(agents.id, agentId)).get()?.enrolledVia ?? null;
+    if (via === null) return "an enrolment token";
+    if (via === "bootstrap") return BOOTSTRAP_TOKEN_LABEL;
+    return this.db.select({ label: enrollmentTokens.label }).from(enrollmentTokens).where(eq(enrollmentTokens.id, via)).get()?.label ?? via;
   }
 
   /**
@@ -490,12 +502,27 @@ export class AgentMonitor {
    * subject an hour once raised, or one a minute while held back.
    */
   private raiseRefusal(a: SystemAlert, now: number): void {
-    const gateKey = `${a.code}\n${a.subject}`;
+    this.raiseGated(a.code, a.subject, () => ({ severity: a.severity, message: a.message }), now);
+  }
+
+  /**
+   * The gate of raiseRefusal, for `(code, subject)`. `make` builds the
+   * alert only once the gate and the hourly limit let it through.
+   */
+  private raiseGated(
+    code: SystemAlert["code"],
+    subject: string,
+    make: (subject: string) => Pick<SystemAlert, "severity" | "message">,
+    now: number,
+  ): void {
+    const gateKey = `${code}\n${subject}`;
     const until = this.refusalGate.get(gateKey);
     if (until !== undefined && now < until) return;
-    const id = systemAlertDue(this.db, a.code, a.subject, now)
-      ? this.db.transaction((tx) => raiseSystemAlert(tx, a, new Date(now), this.opts.maxAgeHours))
-      : null;
+    let id: string | null = null;
+    if (systemAlertDue(this.db, code, subject, now)) {
+      const a: SystemAlert = { code, subject, ...make(subject) };
+      id = this.db.transaction((tx) => raiseSystemAlert(tx, a, new Date(now), this.opts.maxAgeHours));
+    }
     this.refusalGate.delete(gateKey);
     if (this.refusalGate.size >= REFUSAL_GATE_MAX_KEYS) {
       const oldest = this.refusalGate.keys().next();

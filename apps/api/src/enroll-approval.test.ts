@@ -38,6 +38,7 @@ const ENROLL = "e".repeat(24);
 const T0 = Date.parse("2026-12-13T09:00:00.000Z");
 const SECOND = 1000;
 const MINUTE = 60 * SECOND;
+const HOUR = 60 * MINUTE;
 const HOST_WRITES_OK = { state: "ok", entries: 0 };
 
 const open: FastifyInstance[] = [];
@@ -77,7 +78,7 @@ interface Listed {
   sensors: { id: string; groupId: string | null }[];
 }
 
-async function setup() {
+async function setup(opts: { channel?: boolean } = {}) {
   // A clock the test moves: a second at every reading, and jumps on request.
   const clock = { t: T0 };
   const built = buildServer({ dbPath: ":memory:", logStream: quiet(), now: () => (clock.t += SECOND) });
@@ -93,12 +94,15 @@ async function setup() {
   ) =>
     app.inject({ method, url, headers, ...(payload === undefined ? {} : { payload: payload as Record<string, unknown> }) });
 
-  const channel = await call("POST", "/api/v1/alert-channels", {
-    kind: "webhook",
-    label: "ops",
-    config: { url: "https://hook.example.com/h" },
-  });
-  expect(channel.statusCode, channel.body).toBe(201);
+  const addChannel = async () => {
+    const channel = await call("POST", "/api/v1/alert-channels", {
+      kind: "webhook",
+      label: "ops",
+      config: { url: "https://hook.example.com/h" },
+    });
+    expect(channel.statusCode, channel.body).toBe(201);
+  };
+  if (opts.channel !== false) await addChannel();
 
   /** A managed enrolment token: its id and raw value. */
   const managedToken = async (body: Record<string, unknown> = { label: "rack 4" }) => {
@@ -106,11 +110,11 @@ async function setup() {
     expect(res.statusCode, res.body).toBe(201);
     return res.json<{ id: string; token: string; approval: string }>();
   };
-  const enroll = (enrollmentToken: string, hostname: string) =>
+  const enroll = (enrollmentToken: string, hostname: string, remoteAddress = "192.0.2.44") =>
     app.inject({
       method: "POST",
       url: "/api/v1/agent/enroll",
-      remoteAddress: "192.0.2.44",
+      remoteAddress,
       payload: { enrollment_token: enrollmentToken, hostname, platform: "linux/amd64" },
     });
   const beat = async (agentId: string, key: string, extra: Record<string, unknown> = {}): Promise<Beat> => {
@@ -159,7 +163,7 @@ async function setup() {
     if (!cookie.startsWith("f0_session=")) throw new Error(`login answered ${res.statusCode} without a session`);
     return { cookie, "sec-fetch-site": "same-origin" };
   };
-  return { app, db, clock, admin, call, managedToken, enroll, beat, listed, systemAlerts, audits, approve, reject, report, signIn, agentMonitor };
+  return { app, db, clock, admin, call, addChannel, managedToken, enroll, beat, listed, systemAlerts, audits, approve, reject, report, signIn, agentMonitor };
 }
 
 type Stack = Awaited<ReturnType<typeof setup>>;
@@ -555,5 +559,38 @@ describe("a pending agent is given nothing", () => {
     expect(re.json()).toMatchObject({ approval: "approved" });
     expect(await s.listed(a.agentId)).toMatchObject({ approval: "approved", enrolledVia: auto.id, pendingSince: null });
     expect(s.systemAlerts("agent_pending_approval")).toEqual([]);
+  });
+
+  it("an alert no channel took at enrolment is raised by a later heartbeat, or by the monitor for an agent that never beats", async () => {
+    const s = await setup({ channel: false });
+    const token = await s.managedToken();
+    const late = (await s.enroll(token.token, "ws-late")).json<{ agent_id: string; agent_key: string; approval: string }>();
+    const quietAgent = (await s.enroll(token.token, "ws-quiet")).json<{ agent_id: string; approval: string }>();
+    expect([late.approval, quietAgent.approval]).toEqual(["pending", "pending"]);
+    expect(s.systemAlerts("agent_pending_approval")).toEqual([]);
+
+    await s.addChannel();
+    s.clock.t += HOUR;
+    expect((await s.beat(late.agent_id, late.agent_key)).approval).toBe("pending");
+    const raised = s.systemAlerts("agent_pending_approval");
+    expect(raised.map((a) => a.system.subject)).toEqual(["ws-late"]);
+    expect(raised[0]?.system.message).toBe(
+      "Agent ws-late enrolled from 127.0.0.1 with rack 4 and waits for approval: it runs nothing until someone approves it on the Agents page.",
+    );
+    // A second beat in the hour raises nothing more.
+    await s.beat(late.agent_id, late.agent_key);
+    expect(s.systemAlerts("agent_pending_approval")).toHaveLength(1);
+
+    // The one that never beats: the monitor's check (no address of it is known).
+    s.agentMonitor.check(s.clock.t);
+    const both = s.systemAlerts("agent_pending_approval");
+    expect(both.map((a) => a.system.subject)).toEqual(["ws-late", "ws-quiet"]);
+    expect(both[1]?.system.message).toBe(
+      "Agent ws-quiet enrolled with rack 4 and waits for approval: it runs nothing until someone approves it on the Agents page.",
+    );
+    // Approved, it is no longer offered.
+    expect((await s.approve(quietAgent.agent_id)).statusCode).toBe(200);
+    s.agentMonitor.check(s.clock.t + 2 * HOUR);
+    expect(s.systemAlerts("agent_pending_approval").map((a) => a.system.subject)).toEqual(["ws-late", "ws-quiet", "ws-late"]);
   });
 });
