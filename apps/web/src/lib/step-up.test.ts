@@ -167,5 +167,8 @@ describe("stepUpQuestion", () => {
     expect(stepUpQuestion("reenroll")).toMatch(
       /^Allowing a re-enrollment \(the next enrollment receives this agent's key and the breadcrumbs it holds\) needs your access key /,
     );
+    expect(stepUpQuestion("approve")).toMatch(
+      /^Approving an agent \(it then receives its sensors, and the breadcrumbs it holds\) needs your access key /,
+    );
   });
 });

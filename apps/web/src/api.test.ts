@@ -11,6 +11,7 @@ import {
   ApiError,
   downloadCloudFile,
   errorText,
+  SensorsChangedError,
   setUnauthorizedHandler,
   StepUpRequiredError,
   UnauthorizedError,
@@ -186,5 +187,168 @@ describe("organisation and triage reads", () => {
       code: "too_many_tags",
       detail: "1 token(s) would have more than 16 tags (abcdefabcdef); nothing was changed",
     });
+  });
+});
+
+/** A row of the paged token list, as the API answers it. */
+function listedToken(id: string) {
+  return {
+    id,
+    type: "word_doc",
+    memo: null,
+    status: "active",
+    config: {},
+    createdAt: "2026-12-01T00:00:00.000Z",
+    hitCount: 0,
+    cloud: null,
+    tags: [],
+    owner: null,
+    placement: null,
+    reviewAt: null,
+    reviewDue: false,
+  };
+}
+
+/** `fetch` answering each request with the next of `answers` (status 200, JSON). */
+function stubPages(answers: unknown[]) {
+  const fetch = vi.fn(async () => new Response(JSON.stringify(answers.shift()), { status: 200 }));
+  vi.stubGlobal("fetch", fetch);
+  return fetch;
+}
+
+describe("listAllTokens", () => {
+  // The pickers read every token, not the newest 5000 the bare list caps at.
+  it("follows each cursor at 500 a page and stops at null", async () => {
+    const fetch = stubPages([
+      { tokens: [listedToken("aaaaaaaaaaaa")], nextCursor: "cur-1", total: 3 },
+      { tokens: [listedToken("bbbbbbbbbbbb")], nextCursor: "cur-2", total: 3 },
+      { tokens: [listedToken("cccccccccccc")], nextCursor: null, total: 3 },
+    ]);
+    const rows = await api.listAllTokens({ type: "word_doc", status: "active" });
+    expect(rows.map((t) => t.id)).toEqual(["aaaaaaaaaaaa", "bbbbbbbbbbbb", "cccccccccccc"]);
+    expect(fetch.mock.calls.map((c) => (c as unknown as [string])[0])).toEqual([
+      "/api/v1/tokens?type=word_doc&status=active&limit=500",
+      "/api/v1/tokens?type=word_doc&status=active&limit=500&cursor=cur-1",
+      "/api/v1/tokens?type=word_doc&status=active&limit=500&cursor=cur-2",
+    ]);
+  });
+
+  it("stops at a cursor it was given before, instead of reading forever", async () => {
+    stubPages([
+      { tokens: [listedToken("aaaaaaaaaaaa")], nextCursor: "cur-1", total: 2 },
+      { tokens: [listedToken("bbbbbbbbbbbb")], nextCursor: "cur-1", total: 2 },
+    ]);
+    await expect(api.listAllTokens({})).rejects.toThrow("The server's answer was not understood.");
+  });
+});
+
+describe("setAgentSensors", () => {
+  it("sends each kept sensor's id and the version the edit started from", async () => {
+    const fetch = stubAnswer(200, { ok: true, sensorsVersion: 4 });
+    const sensors = [
+      { id: "sns_abcdefabcdef", kind: "ssh", enabled: true, config: { port: 2222 } },
+      { kind: "rdp", enabled: false, config: {} },
+    ];
+    await expect(api.setAgentSensors("agt_1", sensors, 3)).resolves.toEqual({ sensorsVersion: 4 });
+    const [url, init] = fetch.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("/api/v1/agents/agt_1/sensors");
+    expect(init.method).toBe("PUT");
+    expect(JSON.parse(String(init.body))).toEqual({ sensors, sensorsVersion: 3 });
+  });
+
+  it("throws SensorsChangedError with the current version on 409 sensors_changed", async () => {
+    stubAnswer(409, {
+      error: "sensors_changed",
+      message: "These sensors were changed since you loaded them (version 3, now 5): load them again, then make your change.",
+      sensorsVersion: 5,
+    });
+    const err = await api.setAgentSensors("agt_1", [], 3).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(SensorsChangedError);
+    expect((err as SensorsChangedError).current).toBe(5);
+    expect(errorText(err)).toBe(
+      "These sensors were changed since you loaded them (version 3, now 5): load them again, then make your change.",
+    );
+  });
+
+  it("any other refusal stays an ApiError in the API's words", async () => {
+    stubAnswer(400, { error: "port_invalid", message: "sensors.0.config.port: a port is a whole number from 1 to 65535 (or leave it out for the sensor's default)" });
+    const err = await api.setAgentSensors("agt_1", [], 0).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    expect(err).not.toBeInstanceOf(SensorsChangedError);
+    expect((err as ApiError).code).toBe("port_invalid");
+    // A sensors_changed without a version to load is not one the page can answer.
+    stubAnswer(409, { error: "sensors_changed", message: "changed" });
+    const bare = await api.setAgentSensors("agt_1", [], 0).catch((e: unknown) => e);
+    expect(bare).toBeInstanceOf(ApiError);
+    expect(bare).not.toBeInstanceOf(SensorsChangedError);
+  });
+});
+
+describe("approval and enrolment tokens", () => {
+  it("approves and rejects through their own routes", async () => {
+    let fetch = stubAnswer(200, { ok: true, approval: "approved" });
+    await api.approveAgent("agt_1");
+    let [url, init] = fetch.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("/api/v1/agents/agt_1/approve");
+    expect(init.method).toBe("POST");
+    fetch = stubAnswer(200, { ok: true, breadcrumbsOrphaned: 2 });
+    await expect(api.rejectAgent("agt_1")).resolves.toEqual({ breadcrumbsOrphaned: 2 });
+    [url, init] = fetch.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("/api/v1/agents/agt_1/reject");
+    expect(init.method).toBe("POST");
+  });
+
+  it("an approve refused for a step-up is told apart, so withStepUp can ask", async () => {
+    stubAnswer(401, { error: "step_up_required", message: "Confirm your access key to continue." });
+    await expect(api.approveAgent("agt_1")).rejects.toBeInstanceOf(StepUpRequiredError);
+  });
+
+  it("creates a token with its approval, and switches one", async () => {
+    let fetch = stubAnswer(201, { id: "enr_1", label: "lab", token: "x", expiresAt: null, approval: "auto" });
+    await api.createEnrollmentToken("lab", 24, "auto");
+    let [url, init] = fetch.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("/api/v1/enrollment-tokens");
+    expect(JSON.parse(String(init.body))).toEqual({ label: "lab", expires_in_hours: 24, approval: "auto" });
+    fetch = stubAnswer(201, { id: "enr_2", label: "lab", token: "x", expiresAt: null, approval: "required" });
+    await api.createEnrollmentToken("lab", undefined, "required");
+    [, init] = fetch.mock.calls[0] as unknown as [string, RequestInit];
+    expect(JSON.parse(String(init.body))).toEqual({ label: "lab", approval: "required" });
+    fetch = stubAnswer(200, { ok: true, approval: "required" });
+    await api.setEnrollmentTokenApproval("enr_1", "required");
+    [url, init] = fetch.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("/api/v1/enrollment-tokens/enr_1");
+    expect(init.method).toBe("PATCH");
+    expect(JSON.parse(String(init.body))).toEqual({ approval: "required" });
+  });
+});
+
+describe("listAgentSummaries", () => {
+  const summary = {
+    id: "agt_1",
+    hostname: "ws01",
+    platform: "linux/amd64",
+    version: "1.0.0",
+    memo: null,
+    status: "online",
+    lastSeenAt: "2026-12-13T08:00:00.000Z",
+    reenrollUntil: null,
+    lastSourceIp: "192.0.2.10",
+    hostWrites: null,
+    approval: "pending",
+    groupId: null,
+    sensorsVersion: 2,
+    sensorCounts: { total: 3, enabled: 2, failed: 1 },
+  };
+
+  it("asks for the summary view and reads its shape", async () => {
+    const fetch = stubAnswer(200, [{ ...summary, sensors: [{ config: { secret: "dropped" } }] }]);
+    const rows = await api.listAgentSummaries();
+    expect(rows).toEqual([summary]);
+    expect((fetch.mock.calls[0] as unknown as [string])[0]).toBe("/api/v1/agents?view=summary");
+  });
+
+  it("refuses an answer of another shape", async () => {
+    stubAnswer(200, [{ ...summary, approval: "maybe" }]);
+    await expect(api.listAgentSummaries()).rejects.toThrow("The server's answer was not understood.");
   });
 });

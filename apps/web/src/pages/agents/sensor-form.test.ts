@@ -54,6 +54,20 @@ describe("a sensor save's refusals", () => {
     expect(placeRefusal(err.detail, [row])).toEqual({ row: 0, field: "file.1.token", message });
   });
 
+  it("a port clash and a port that is no port are placed at the sensor's port", () => {
+    const ssh: SensorRowState = { ...row, kind: "ssh", share: "", files: [] };
+    const clash = "sensors.1 and sensors.0 of group web tier both listen on port 2222";
+    expect(placeRefusal(clash, [ssh, ssh])).toEqual({ row: 1, field: "port", message: clash });
+    const invalid = "sensors.0.config.port: a port is a whole number from 1 to 65535 (or leave it out for the sensor's default)";
+    expect(placeRefusal(invalid, [ssh])).toEqual({ row: 0, field: "port", message: invalid });
+    // A row with no port field: said with the form, not at a field.
+    expect(placeRefusal("sensors.0 and sensors.1 both listen on port 1", [{ ...row, kind: "file_watch" }])).toEqual({
+      row: null,
+      field: null,
+      message: "sensors.0 and sensors.1 both listen on port 1",
+    });
+  });
+
   it("other answers are not placed: a 409 of another code, a 500, a plain error", () => {
     expect(placedSaveRefusal(new ApiError(409, "x", "agent_too_old"))).toBe(false);
     expect(placedSaveRefusal(new ApiError(500, "x", "internal"))).toBe(false);

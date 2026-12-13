@@ -1,0 +1,156 @@
+// Copyright 2026 The f0_hpot Authors
+// SPDX-License-Identifier: Apache-2.0
+
+/**
+ * The fleet's words: a host that would answer as two operating systems, a
+ * port two sensors would both bind, an agent waiting for approval, a save
+ * refused because someone saved first, and a group change refused on its
+ * members. No markup: a value an agent chose (a host name) is in the text
+ * these give, and the caller shows it through InertText.
+ */
+import {
+  SENSOR_DEFAULT_PORTS,
+  portClashes,
+  type AgentApproval,
+  type EnrollApproval,
+  type HostSensor,
+  type MemberRefusal,
+  type PersonaConflict,
+} from "@f0/deception-shared";
+import { localDateTime } from "./time.js";
+
+/** The warning for a host whose sensors would present Linux and Windows at once; it never blocks a save. */
+export function personaWarningText(c: PersonaConflict): string {
+  return (
+    `This host would answer as Linux (${c.linux.join(", ")}) and as Windows (${c.windows.join(", ")}): ` +
+    "an attacker who sees both knows it is a decoy."
+  );
+}
+
+/** A sensor as a clash names it: its kind, and the group it comes from when it is a group's (not editable here). */
+export interface ClashRow {
+  kind: string;
+  group?: string | null;
+}
+
+/** "sensor 2 (ssh)" for an own sensor at index 1; "the smb sensor of group <name>" for a group's. */
+function clashSide(i: number, rows: readonly ClashRow[]): string {
+  const r = rows[i];
+  if (r === undefined) return `sensor ${i + 1}`;
+  return r.group != null ? `the ${r.kind} sensor of group ${r.group}` : `sensor ${i + 1} (${r.kind})`;
+}
+
+/**
+ * Two enabled sensors that would bind one port (`portClashes` over `rows`,
+ * the agent's own first, then its group's), and which of them to move: a
+ * group's sensor is changed in the group, not here.
+ */
+export function portClashText(c: { port: number; first: number; second: number }, rows: readonly ClashRow[]): string {
+  const own = [c.first, c.second].filter((i) => rows[i] !== undefined && rows[i]?.group == null);
+  const fix =
+    own.length === 2
+      ? "give one of them another port"
+      : own.length === 1
+        ? `give sensor ${own[0]! + 1} another port`
+        : "change them in the group";
+  return `${clashSide(c.first, rows)} and ${clashSide(c.second, rows)} both listen on port ${c.port}: ${fix}.`;
+}
+
+/**
+ * For each of the agent's own sensors, the port clash to show at its port
+ * field, or null: `own` and `group` as the agent would run them (own
+ * first). A clash is shown on the own sensor that can be moved: the later
+ * one of two own sensors, the own one beside a group's.
+ */
+export function clashIssues(
+  own: readonly HostSensor[],
+  group: readonly (HostSensor & { group: string })[],
+): (string | null)[] {
+  const all = [...own, ...group];
+  const rows: ClashRow[] = [...own.map((s) => ({ kind: s.kind })), ...group.map((s) => ({ kind: s.kind, group: s.group }))];
+  const out: (string | null)[] = own.map(() => null);
+  for (const c of portClashes(all)) {
+    const at = c.second < own.length ? c.second : c.first < own.length ? c.first : null;
+    if (at !== null && out[at] === null) out[at] = portClashText(c, rows);
+  }
+  return out;
+}
+
+/** The API's words for a port that is no port (400 port_invalid), without the field's path. */
+export const PORT_INVALID = "a port is a whole number from 1 to 65535 (or leave it out for the sensor's default)";
+
+/**
+ * What is wrong with a port typed for a sensor of `kind`, or null: empty is
+ * the kind's default; a kind that listens on none takes any value (the API
+ * keeps it as sent).
+ */
+export function portFieldIssue(kind: string, port: string): string | null {
+  if (!Object.hasOwn(SENSOR_DEFAULT_PORTS, kind)) return null;
+  const typed = port.trim();
+  if (typed === "") return null;
+  const n = /^[0-9]{1,5}$/.test(typed) ? Number(typed) : Number.NaN;
+  return Number.isInteger(n) && n >= 1 && n <= 65535 ? null : PORT_INVALID;
+}
+
+/** "waiting for approval since <time>" for an agent that waits; null for an approved one (or an API that does not say). */
+export function approvalLabel(a: { approval?: AgentApproval | null; pendingSince?: string | null }): string | null {
+  if (a.approval !== "pending") return null;
+  return a.pendingSince ? `waiting for approval since ${localDateTime(a.pendingSince)}` : "waiting for approval";
+}
+
+/**
+ * What a sensor save refused with 409 sensors_changed says: the edit stays
+ * in the form until the operator loads the current sensors. `current` is
+ * the version the API holds now (the "Load current sensors" control reads it).
+ */
+export function sensorsChangedText(current: number): string {
+  void current;
+  return (
+    "Someone changed this agent's sensors since you opened them. Your edit is kept here: " +
+    "load the current sensors to start again from them."
+  );
+}
+
+/** The name the API gives the F0_ENROLLMENT_TOKEN token (agents.enrolled_via `bootstrap`). */
+export const BOOTSTRAP_LABEL = "bootstrap enrollment token";
+
+/**
+ * The enrolment token an agent enrolled with, by name: the bootstrap token,
+ * a managed token's label, or its id when it was deleted since.
+ */
+export function enrolledWithLabel(
+  enrolledVia: string | null | undefined,
+  tokens: readonly { id: string; label: string }[],
+): string {
+  if (enrolledVia == null || enrolledVia === "") return "not recorded";
+  if (enrolledVia === "bootstrap") return BOOTSTRAP_LABEL;
+  return tokens.find((t) => t.id === enrolledVia)?.label ?? enrolledVia;
+}
+
+/** Whether the bootstrap token's agents wait for approval, and the setting that says so. */
+export function bootstrapApprovalText(approval: EnrollApproval): string {
+  return approval === "auto"
+    ? "Agents it enrolls are approved automatically (F0_ENROLL_APPROVAL=auto)."
+    : "Agents it enrolls wait for approval on this page (F0_ENROLL_APPROVAL=required).";
+}
+
+/** The most refused members named one per line; the rest are counted. */
+export const MEMBER_REFUSAL_LINES_MAX = 20;
+
+/** The most characters of a host name a line shows. */
+const HOST_IN_LINE_MAX = 64;
+
+/**
+ * A group change refused on its members (409 member_refused), one line per
+ * member: its host name (cut at 64 characters) and the API's words; past
+ * 20, how many more.
+ */
+export function memberRefusalLines(r: readonly MemberRefusal[]): string[] {
+  const lines = r.slice(0, MEMBER_REFUSAL_LINES_MAX).map((m) => {
+    const host = [...m.hostname];
+    const name = host.length > HOST_IN_LINE_MAX ? `${host.slice(0, HOST_IN_LINE_MAX).join("")}…` : m.hostname;
+    return `${name}: ${m.message}`;
+  });
+  if (r.length > MEMBER_REFUSAL_LINES_MAX) lines.push(`and ${r.length - MEMBER_REFUSAL_LINES_MAX} more`);
+  return lines;
+}
