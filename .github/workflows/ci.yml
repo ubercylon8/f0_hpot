@@ -434,6 +434,10 @@ jobs:
       # accepts. One step: the runner ends a step's processes with the step,
       # the console's too.
       #
+      # 0. An ENROLL_TOKEN_FILE whose quote closes the custom action's
+      #    quoted argument and appends a --server naming this console:
+      #    the agent refuses the repeated flag, the install fails (1603) and
+      #    is rolled back, and the console sees no enrolment.
       # 1. An install with SERVER and a token file readable by SYSTEM and
       #    Administrators only: the custom action enrols as SYSTEM, the
       #    service starts, and the agent, running as the service, gives it
@@ -467,12 +471,47 @@ jobs:
             Write-Host "fake console on $env:CONSOLE_URL (pid $($console.Id)) answers a wrong token with $($probe.StatusCode)"
             if ($probe.StatusCode -ne 401) { throw 'the fake console is not answering' }
 
-            Write-Host '== 1. install with SERVER'
             New-Item -ItemType Directory -Path (Split-Path $TokenFile) | Out-Null
             Set-Content -Path $TokenFile -Value "F0_AGENT_ENROLL_TOKEN=$env:CONSOLE_TOKEN" -NoNewline -Encoding ascii
             icacls.exe $TokenFile /inheritance:r /grant:r '*S-1-5-18:R' '*S-1-5-32-544:R' | Out-Host
             if ($LASTEXITCODE -ne 0) { throw 'icacls failed' }
             $stamp = Get-TokenFileStamp $TokenFile
+
+            Write-Host '== 0. a quote in ENROLL_TOKEN_FILE that appends a --server'
+            # msiexec reads "" in a quoted value as one quote: the property
+            # is <token file>" --server "<this console>, so the custom
+            # action's command line ends --enroll-file "<token file>"
+            # --server "<this console>". The flag package keeps a repeated
+            # flag's last value: an agent that took it would enrol here, with
+            # a good token, instead of with SERVER (a .test host that never
+            # resolves). The agent refuses a repeated flag: the install fails
+            # and is rolled back, and this console sees no enrolment.
+            $injection = '"" --server ""' + $env:CONSOLE_URL
+            $log = Invoke-Msiexec 1603 'enrol-injected.log' @('/i', "`"$Msi`"", 'SERVER=https://console.example.test', ('ENROLL_TOKEN_FILE="' + $TokenFile + $injection + '"'))
+            if (-not (Select-String -Path $log -SimpleMatch ($TokenFile + '" --server "' + $env:CONSOLE_URL) -Quiet)) { throw 'the property did not carry the injected --server: the test proves nothing' }
+            $ca = Select-String -Path $log -Pattern 'CustomAction Enroll returned actual error code (\d+)'
+            if (-not $ca) { Get-Content $log -Tail 120 | Out-Host; throw 'the Enroll custom action did not run' }
+            $ca | ForEach-Object { $_.Line } | Out-Host
+            if ($ca.Matches[0].Groups[1].Value -eq '0') { throw 'the Enroll custom action succeeded' }
+            if ((Get-Enrolments) -ne 0) { throw "the console accepted $(Get-Enrolments) enrolments, expected none" }
+            Assert-NoService
+            if (Test-Path $Exe) { throw 'the exe is left after the rollback' }
+            if (@(Get-Products).Count -ne 0) { throw 'the product is registered after the rollback' }
+            if (Test-Path $StateFile) { throw 'a refused enrolment saved state' }
+            if ((Get-TokenFileStamp $TokenFile) -ne $stamp) { throw 'the MSI changed the token file' }
+            # msiexec does not show the agent's reason; the release exe, given
+            # the same arguments, says it in one line that holds no value.
+            $ErrorActionPreference = 'Continue'
+            $out = & $AgentExe --server 'https://console.example.test' --enroll-file $TokenFile --server $env:CONSOLE_URL 2>&1
+            $code = $LASTEXITCODE
+            $ErrorActionPreference = 'Stop'
+            $out | Out-Host
+            if ($code -eq 0 -or @($out).Count -ne 1 -or "$out" -notmatch '--server is given more than once' -or "$out".Contains($env:CONSOLE_URL)) { throw "the exe did not refuse the repeated --server in one line (exit $code)" }
+            if ((Get-Enrolments) -ne 0 -or (Test-Path $StateFile)) { throw 'the refused exe enrolled' }
+            $global:LASTEXITCODE = 0
+            Write-Host 'the install failed (1603) and was rolled back; no enrolment; the exe names --server'
+
+            Write-Host '== 1. install with SERVER'
             $log = Invoke-Msiexec 0 'enrol.log' @('/i', "`"$Msi`"", "SERVER=$env:CONSOLE_URL", "ENROLL_TOKEN_FILE=`"$TokenFile`"")
             Select-String -Path $log -Pattern 'Executing op: CustomActionSchedule\(Action=Enroll|Executing op: ServiceControl' | ForEach-Object { $_.Line } | Out-Host
             if (Select-String -Path $log -SimpleMatch $env:CONSOLE_TOKEN -Quiet) { throw "the token reached msiexec's log" }

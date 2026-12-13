@@ -160,6 +160,10 @@ expect ServiceInstall "AgentService${T}f0-deception-agent${T}f0_hpot deception a
 expect ServiceControl \
 	"AgentServiceControl${T}f0-deception-agent${T}160${T}${T}1${T}AgentExe" \
 	"AgentServiceStart${T}f0-deception-agent${T}1${T}${T}0${T}AgentStart"
+# The whole table, the ExeCommand to the character: a quote in a property
+# can close its quoted argument and append flags, which the agent refuses
+# when they repeat one already given (parseFlags in agent/main.go), so
+# --server and --enroll-file must each be given here, and once.
 expect CustomAction "Enroll${T}3090${T}AgentExeFile${T}--server \"[SERVER]\" --enroll-file \"[ENROLL_TOKEN_FILE]\"${T}"
 has InstallExecuteSequence "InstallFiles${T}${T}4000"
 has InstallExecuteSequence "Enroll${T}${ENROLL_CONDITION}${T}4001"

@@ -47,22 +47,93 @@ type agentFlags struct {
 }
 
 // parseFlags parses args with fs, and sets packageManaged from
-// --package-managed.
+// --package-managed. It refuses a flag given more than once and an argument
+// that is neither a flag nor a flag's value, on every path: the flag
+// package keeps a repeated flag's last value, so a second --server would
+// silently win over the first. The MSI's custom action is the case in
+// point: a quote in ENROLL_TOKEN_FILE closes its quoted argument and can
+// append a --server of its own, run as SYSTEM, after Windows has split the
+// command line and before checkEnrollServer sees the URL. A refusal names
+// the flag or the argument's position, never a value.
 func parseFlags(fs *flag.FlagSet, args []string) (agentFlags, error) {
 	var f agentFlags
 	var managed bool
-	fs.StringVar(&f.server, "server", "", "console API base URL (enrollment)")
-	fs.StringVar(&f.enrollToken, "enroll", "", "one-time enrollment token (enrollment)")
-	fs.StringVar(&f.enrollFile, "enroll-file", "", "enroll with the server and one-time token in this KEY=VALUE file (F0_AGENT_SERVER, F0_AGENT_ENROLL_TOKEN) and exit, or with --install go on to install the service")
+	fs.StringVar(&f.server, "server", "", "console API base `URL` (enrollment)")
+	fs.StringVar(&f.enrollToken, "enroll", "", "one-time enrollment `token` (enrollment)")
+	fs.StringVar(&f.enrollFile, "enroll-file", "", "enroll with the server and one-time token in this KEY=VALUE `file` (F0_AGENT_SERVER, F0_AGENT_ENROLL_TOKEN) and exit, or with --install go on to install the service")
 	fs.BoolVar(&f.install, "install", false, "install as a system service")
 	fs.BoolVar(&f.uninstall, "uninstall", false, "remove the system service")
 	fs.BoolVar(&managed, "package-managed", false, "installed by a package: never self-update; --install and --uninstall are refused")
 	fs.BoolVar(&f.showVersion, "version", false, "print the version and the embedded update key fingerprint, then exit")
+	counts := countSets(fs)
 	if err := fs.Parse(args); err != nil {
 		return agentFlags{}, err
 	}
+	// In the order given: the first flag the command line repeats.
+	for _, a := range args {
+		name := strings.TrimLeft(a, "-")
+		name, _, _ = strings.Cut(name, "=")
+		if c, ok := counts[name]; ok && *c > 1 {
+			return agentFlags{}, fmt.Errorf("--%s is given more than once: give each flag once", name)
+		}
+	}
+	if fs.NArg() > 0 {
+		return agentFlags{}, fmt.Errorf("argument %d is not a flag or a flag's value: the agent takes none", len(args)-fs.NArg()+1)
+	}
 	setPackageManaged(managed)
 	return f, nil
+}
+
+// countSets makes every flag of fs count how often the command line sets it,
+// and returns the counts by name. A repeated flag's value is not applied
+// (parseFlags refuses it), and no error is returned from Set, since the
+// flag package would print the value with it.
+func countSets(fs *flag.FlagSet) map[string]*int {
+	counts := map[string]*int{}
+	fs.VisitAll(func(fl *flag.Flag) {
+		c := counted{Value: fl.Value, n: new(int)}
+		counts[fl.Name] = c.n
+		if b, ok := fl.Value.(interface{ IsBoolFlag() bool }); ok && b.IsBoolFlag() {
+			fl.Value = &countedBool{c}
+		} else {
+			fl.Value = &c
+		}
+	})
+	return counts
+}
+
+// counted is a flag's value that counts its Sets and applies the first.
+type counted struct {
+	flag.Value
+	n *int
+}
+
+func (c *counted) Set(s string) error {
+	*c.n++
+	if *c.n > 1 {
+		return nil
+	}
+	return c.Value.Set(s)
+}
+
+// String is safe on the zero value, which the usage text asks for.
+func (c *counted) String() string {
+	if c == nil || c.Value == nil {
+		return ""
+	}
+	return c.Value.String()
+}
+
+// countedBool is a counted bool flag: one given without a value.
+type countedBool struct{ counted }
+
+func (c *countedBool) IsBoolFlag() bool { return true }
+
+func (c *countedBool) String() string {
+	if c == nil || c.Value == nil {
+		return "false"
+	}
+	return c.Value.String()
 }
 
 // processStart is when this process started: the decoy epoch when none is
@@ -84,8 +155,12 @@ func updateKeyLine() string {
 
 func main() {
 	log.SetFlags(log.LstdFlags | log.LUTC)
-	// flag.CommandLine exits on a parse error, after printing the usage.
-	opts, _ := parseFlags(flag.CommandLine, os.Args[1:])
+	// flag.CommandLine exits on a parse error, after printing the usage; a
+	// repeated flag or an extra argument is refused here, in one line.
+	opts, err := parseFlags(flag.CommandLine, os.Args[1:])
+	if err != nil {
+		log.Fatal(err)
+	}
 
 	if opts.showVersion {
 		fmt.Printf("version %s\nupdate-key %s\n", version, updateKeyLine())
