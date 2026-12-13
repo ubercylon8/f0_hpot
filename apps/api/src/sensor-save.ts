@@ -124,6 +124,20 @@ export function portAsNumber<T extends Record<string, unknown>>(kind: string, co
 }
 
 /**
+ * Whether a listening sensor's config names a `port` that is no port: not
+ * a whole number from 1 to 65535 (after portAsNumber, so a decimal string
+ * of one is a port). The agent reads a port only as a JSON number and binds
+ * whatever whole part it has (0: any port the system picks), or its default
+ * for anything else, so such a value would make it bind a port the clash
+ * check does not see. A sensor without `port` binds its kind's default.
+ */
+export function portInvalid(kind: string, config: Record<string, unknown>): boolean {
+  if (!Object.hasOwn(SENSOR_DEFAULT_PORTS, kind) || !Object.hasOwn(config, "port")) return false;
+  const port = portAsNumber(kind, config)["port"];
+  return !(typeof port === "number" && Number.isInteger(port) && port >= 1 && port <= 65535);
+}
+
+/**
  * The rules one host's sensors break, in the order the agent is given them
  * (`rows`: its own, then its group's), with `breadcrumbs` active
  * breadcrumbs beside them: two enabled sensors on one port (port_clash,

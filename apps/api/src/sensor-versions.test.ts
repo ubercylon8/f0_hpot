@@ -403,26 +403,48 @@ describe("port clash on a save", () => {
       sensors: [
         { kind: "ssh", enabled: true, config: { port: "2200" } },
         { kind: "http_login", enabled: true, config: { port: "08082" } },
-        { kind: "rdp", enabled: true, config: { port: "0" } },
+        { kind: "rdp", enabled: true, config: { port: 3390 } },
       ],
       sensorsVersion: 0,
     });
     expect(res.statusCode, res.body).toBe(200);
     const stored = (await s.listed(a.agentId)).sensors.map((x) => x.config["port"]);
-    expect(stored).toEqual([2200, 8082, "0"]);
-    // "22x" binds the agent's default, 2222, as does a sensor without a port.
-    const clash = await s.put(a.agentId, {
-      sensors: [{ kind: "ssh", enabled: true, config: { port: "22x" } }, { kind: "ssh", enabled: true, config: {} }],
-      sensorsVersion: 1,
-    });
-    expect(clash.statusCode, clash.body).toBe(400);
-    expect(clash.json()).toMatchObject({ error: "port_clash", message: "sensors.0 and sensors.1 both listen on port 2222" });
+    expect(stored).toEqual([2200, 8082, 3390]);
     // "2200" and 2200 are one port.
     const same = await s.put(a.agentId, {
       sensors: [{ kind: "ssh", enabled: true, config: { port: "2200" } }, { kind: "http_login", enabled: true, config: { port: 2200 } }],
       sensorsVersion: 1,
     });
     expect(same.json()).toMatchObject({ error: "port_clash", message: "sensors.0 and sensors.1 both listen on port 2200" });
+  });
+});
+
+describe("a port that is no port", () => {
+  it("is refused 400 port_invalid, naming the sensor, whether the sensor is enabled or not", async () => {
+    const s = await setup();
+    const a = await agentFixture(s.app, { admin: s.admin });
+    for (const port of [0, 70000, 2222.5, -1, "abc", "22x", "0", "70000", "", null, true]) {
+      for (const enabled of [true, false]) {
+        const res = await s.put(a.agentId, { sensors: [HTTP, { kind: "ssh", enabled, config: { port } }], sensorsVersion: 0 });
+        expect(res.statusCode, `${JSON.stringify(port)} ${enabled}`).toBe(400);
+        expect(res.json()).toEqual({
+          error: "port_invalid",
+          message: "sensors.1.config.port: a port is a whole number from 1 to 65535 (or leave it out for the sensor's default)",
+        });
+      }
+    }
+    expect(s.lastAudit()).toMatchObject({ outcome: "error", detail: { error: "port_invalid", sensor: 1 } });
+    expect(await sensorsVersionOf(s.app, s.admin, a.agentId)).toBe(0);
+    // 1 and 65535 are ports; a kind that listens on none keeps a port key as sent.
+    const edge = await s.put(a.agentId, {
+      sensors: [
+        { kind: "ssh", enabled: true, config: { port: 1 } },
+        { kind: "rdp", enabled: true, config: { port: 65535 } },
+        { kind: "file_watch", enabled: false, config: { path: "/srv/decoy", port: "abc" } },
+      ],
+      sensorsVersion: 0,
+    });
+    expect(edge.statusCode, edge.body).toBe(200);
   });
 });
 

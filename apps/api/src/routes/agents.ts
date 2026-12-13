@@ -70,7 +70,7 @@ import {
   writeOwedBreadcrumbAudits,
 } from "../breadcrumbs/deliver.js";
 import { cloudTokenBacked, DELIVERED_STATES, listBreadcrumbs, orphanBreadcrumbsOfAgent, pathsInUse } from "../breadcrumbs/store.js";
-import { bumpSensorsVersion, planOwnRows, portAsNumber, sameSensor, sensorRuleErrors } from "../sensor-save.js";
+import { bumpSensorsVersion, planOwnRows, portAsNumber, portInvalid, sameSensor, sensorRuleErrors } from "../sensor-save.js";
 
 /** An audit row's account of breadcrumbs: the first AUDIT_LISTED_BREADCRUMBS ids, and the count. */
 const breadcrumbAuditDetail = (b: { ids: string[]; count: number }) => ({ breadcrumbs: b.ids, breadcrumbCount: b.count });
@@ -1112,6 +1112,15 @@ export function registerAgentRoutes(
     // reads (it binds its default for a string).
     const sent = parsed.data.sensors.map((s) => ({ ...s, config: portAsNumber(s.kind, s.config) }));
     request.audit.detail = sensorSaveDetail(sent);
+    // A port the agent would bind otherwise than the clash check reads it.
+    const badPort = sent.findIndex((s) => portInvalid(s.kind, s.config));
+    if (badPort !== -1) {
+      request.audit.detail = { ...request.audit.detail, error: "port_invalid", sensor: badPort };
+      return reply.code(400).send({
+        error: "port_invalid",
+        message: `sensors.${badPort}.config.port: a port is a whole number from 1 to 65535 (or leave it out for the sensor's default)`,
+      });
+    }
     // The version the sensors were edited from: a save from an older one
     // would overwrite a change its editor never saw (another tab, a group).
     const from = parsed.data.sensorsVersion;
