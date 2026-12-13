@@ -38,8 +38,9 @@ func statePath() (string, error) {
 // created by an older agent is tightened too. If it cannot be applied the
 // directory is refused, which stops the agent at start: better no sensor on
 // this host, visibly offline in the console, than its secrets left readable.
-// So is a directory another account owns (checkOwner; Windows only), since
-// its owner could undo the restriction.
+// So is, at an enrolment, a directory another account owns (checkOwner;
+// Windows only), since its owner could undo the restriction; an agent
+// enrolled already uses it with a warning (RefuseForeignOwners).
 func openStateDir() (string, error) {
 	dir, err := stateDir()
 	if err != nil {
@@ -48,7 +49,7 @@ func openStateDir() (string, error) {
 	if err := makeDir(dir); err != nil {
 		return "", err
 	}
-	if err := checkOwner("state directory", dir); err != nil {
+	if err := checkDirOwnerFor("state directory", dir); err != nil {
 		return "", err
 	}
 	if err := restrictDir(dir); err != nil {
@@ -80,8 +81,8 @@ func SpoolDir() (string, error) {
 // KeysDir returns <state dir>/keys, creating it 0700 and restricting who
 // can read it. It holds the honeypots' host keys and certificates. A keys
 // path that is not a plain directory (a link to somewhere else, say) is
-// refused rather than followed, and so, on Windows, is one another account
-// owns (checkOwner).
+// refused rather than followed, and, on Windows, one another account owns
+// is treated as the state directory's owner is (checkDirOwnerFor).
 func KeysDir() (string, error) {
 	dir, err := openStateDir()
 	if err != nil {
@@ -98,7 +99,7 @@ func KeysDir() (string, error) {
 	if !fi.IsDir() || fi.Mode()&(fs.ModeSymlink|fs.ModeIrregular) != 0 {
 		return "", fmt.Errorf("the key directory %s is not a plain directory (mode %v)", keys, fi.Mode())
 	}
-	if err := checkOwner("key directory", keys); err != nil {
+	if err := checkDirOwnerFor("key directory", keys); err != nil {
 		return "", err
 	}
 	if runtime.GOOS != "windows" {

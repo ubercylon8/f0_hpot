@@ -3,7 +3,13 @@
 
 package config
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+	"log"
+	"sync"
+	"sync/atomic"
+)
 
 // The accounts that may own the state directory and its key directory on
 // Windows, besides the account the agent runs as. A directory's owner can
@@ -15,10 +21,24 @@ const (
 	sidAdministrators = "S-1-5-32-544" // BUILTIN\Administrators
 )
 
+// foreignOwner is a directory owned by an account ownerProblem does not
+// accept.
+type foreignOwner struct {
+	what, dir, owner, self string
+}
+
+func (e *foreignOwner) Error() string {
+	return fmt.Sprintf("the %s %s is owned by %s, not by SYSTEM, Administrators or the account the agent runs as (%s): "+
+		"its owner can let any account read the agent key, so the agent does not enrol into it, and does not change or remove it; "+
+		"an administrator removes it, or, having checked what it holds, makes Administrators its owner: icacls \"%s\" /setowner *S-1-5-32-544 /T",
+		e.what, e.dir, ownerName(e.owner), e.self, e.dir)
+}
+
 // ownerProblem is nil when owner, a SID in its string form, may own the
 // directory dir (described by what): SYSTEM, Administrators, or self, the
-// account this process runs as. Otherwise it names the directory and its
-// owner. The agent never takes such a directory over or removes it.
+// account this process runs as. Otherwise it is a *foreignOwner naming the
+// directory and its owner. The agent never takes such a directory over or
+// removes it.
 func ownerProblem(what, dir, owner, self string) error {
 	switch {
 	case owner == sidLocalSystem, owner == sidAdministrators:
@@ -26,10 +46,7 @@ func ownerProblem(what, dir, owner, self string) error {
 	case owner != "" && owner == self:
 		return nil
 	}
-	return fmt.Errorf("the %s %s is owned by %s, not by SYSTEM, Administrators or the account the agent runs as (%s): "+
-		"its owner can let any account read it, so the agent does not use it, change it or remove it; "+
-		"an administrator removes it and enrols the agent again, or, having checked what it holds, makes Administrators its owner",
-		what, dir, ownerName(owner), self)
+	return &foreignOwner{what: what, dir: dir, owner: owner, self: self}
 }
 
 func ownerName(owner string) string {
@@ -37,4 +54,61 @@ func ownerName(owner string) string {
 		return "no account"
 	}
 	return owner
+}
+
+// enrolling is set by RefuseForeignOwners.
+var enrolling atomic.Bool
+
+// RefuseForeignOwners is called before an enrolment (--enroll with
+// --server, --enroll-file, and so the MSI's enrolment): from then on, in
+// this process, a state or key directory that checkDirOwner does not
+// accept is refused. Without it such a directory is used, with a warning:
+// an agent enrolled already keeps running, since an administrator's own
+// account owns what an elevated prompt created on a host whose policy says
+// so, as an earlier release left it.
+func RefuseForeignOwners() { enrolling.Store(true) }
+
+// ownerVerdict is what openStateDir and KeysDir do with checkOwner's
+// answer: refuse (refuse is not nil) when enrolling, otherwise go on and
+// log warning, when it is not empty.
+func ownerVerdict(checked error, enrolling bool) (refuse error, warning string) {
+	if checked == nil {
+		return nil, ""
+	}
+	if enrolling {
+		return checked, ""
+	}
+	var fo *foreignOwner
+	if errors.As(checked, &fo) {
+		return nil, fmt.Sprintf("warning: the %s %s is owned by %s, not by SYSTEM, Administrators or the account the agent runs as (%s): "+
+			"its owner can let any account read the agent key or change the console it trusts. "+
+			"If you know that account (an administrator who enrolled this agent), make Administrators the owner from an elevated prompt: "+
+			"icacls \"%s\" /setowner *S-1-5-32-544 /T; if you do not, retire this agent and enrol the host again",
+			fo.what, fo.dir, ownerName(fo.owner), fo.self, fo.dir)
+	}
+	return nil, fmt.Sprintf("warning: %v; enrolling would be refused", checked)
+}
+
+var (
+	warnedMu sync.Mutex
+	warned   = map[string]bool{}
+)
+
+// checkDirOwnerFor applies ownerVerdict to dir, logging its warning once
+// per directory in this process.
+func checkDirOwnerFor(what, dir string) error {
+	refuse, warning := ownerVerdict(checkOwner(what, dir), enrolling.Load())
+	if refuse != nil {
+		return refuse
+	}
+	if warning != "" {
+		warnedMu.Lock()
+		first := !warned[dir]
+		warned[dir] = true
+		warnedMu.Unlock()
+		if first {
+			log.Print(warning)
+		}
+	}
+	return nil
 }

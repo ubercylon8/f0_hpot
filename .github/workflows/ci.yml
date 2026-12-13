@@ -549,42 +549,66 @@ jobs:
             }
           }
 
-      # The state the step before kept, now owned by BUILTIN\Users, which
-      # stands for a standard user who made the directory before the agent
-      # did: the agent refuses it at start, naming it and its owner, and
-      # changes nothing. An administrator making Administrators its owner
-      # (AGENT-GUIDE) lets the agent start again.
-      - name: A state directory another account owns is refused and left as it is
+      # BUILTIN\Users stands for a standard user who owns the state
+      # directory. An agent enrolled already (the state the step before kept)
+      # warns once, naming the directory, its owner and the fix, and keeps
+      # running, in the foreground and as the MSI's service (whose log CI
+      # cannot read: the warning is checked on the foreground run, the same
+      # code). An enrolment into such a directory (made before the agent
+      # was) is refused before anything is sent or written. Neither changes
+      # the owner.
+      - name: A state directory another account owns — a warning when enrolled, refused at enrolment
         run: |
           . (Join-Path $env:RUNNER_TEMP 'msi-helpers.ps1')
           if (-not (Test-Path $StateFile)) { throw 'no state from the step before' }
-          $hash = (Get-FileHash -LiteralPath $StateFile -Algorithm SHA256).Hash
           icacls.exe $StateDir /setowner '*S-1-5-32-545' | Out-Host
           if ($LASTEXITCODE -ne 0) { throw 'icacls /setowner failed' }
           if ((Get-StateOwner) -ne 'S-1-5-32-545') { throw 'the owner was not changed' }
-          # Runs the agent in the foreground, as the runner's administrator,
-          # for at most $Seconds; returns its exit code ($null: still running,
-          # then stopped) and its output.
-          function Start-Agent([string]$Name, [int]$Seconds) {
-            $out = Join-Path $env:RUNNER_TEMP "$Name.out"
-            $err = Join-Path $env:RUNNER_TEMP "$Name.err"
-            $p = Start-Process -FilePath $AgentExe -PassThru -NoNewWindow -RedirectStandardOutput $out -RedirectStandardError $err
-            $null = $p.Handle
-            $code = $null
-            if ($p.WaitForExit($Seconds * 1000)) { $code = $p.ExitCode } else { Stop-Process -Id $p.Id -Force; $p.WaitForExit() }
-            $text = ((Get-Content -Raw -LiteralPath $out), (Get-Content -Raw -LiteralPath $err)) -join "`n"
-            $text | Out-Host
-            return @($code, $text)
-          }
-          $code, $text = Start-Agent 'owner-refused' 30
-          if ($null -eq $code) { throw 'the agent ran with a state directory BUILTIN\Users owns' }
-          if ($code -eq 0) { throw 'the agent exited 0' }
-          if (-not $text.Contains("the state directory $StateDir is owned by S-1-5-32-545,")) { throw 'the refusal does not name the directory and its owner' }
+          $fix = "icacls `"$StateDir`" /setowner *S-1-5-32-544 /T"
+
+          Write-Host '== an enrolled agent, in the foreground'
+          $out = Join-Path $env:RUNNER_TEMP 'owner-enrolled.out'
+          $err = Join-Path $env:RUNNER_TEMP 'owner-enrolled.err'
+          $p = Start-Process -FilePath $AgentExe -PassThru -NoNewWindow -RedirectStandardOutput $out -RedirectStandardError $err
+          $null = $p.Handle
+          $exited = $p.WaitForExit(15000)
+          if (-not $exited) { Stop-Process -Id $p.Id -Force; $p.WaitForExit() }
+          $text = ((Get-Content -Raw -LiteralPath $out), (Get-Content -Raw -LiteralPath $err)) -join "`n"
+          $text | Out-Host
+          if ($exited) { throw "the enrolled agent stopped (exit $($p.ExitCode))" }
+          if (-not $text.Contains("warning: the state directory $StateDir is owned by S-1-5-32-545,")) { throw 'no warning naming the directory and its owner' }
+          if (-not $text.Contains($fix)) { throw 'the warning does not give the fix' }
+          if (([regex]::Matches($text, 'warning: the state directory ')).Count -ne 1) { throw 'the state directory was warned about more than once' }
+          Write-Host 'warned once, with the fix, and kept running'
+
+          Write-Host '== an enrolled agent, as the MSI service'
+          Invoke-Msiexec 0 'owner-enrolled.log' @('/i', "`"$Msi`"") | Out-Null
+          sc.exe start $env:SERVICE | Out-Host
+          if ($LASTEXITCODE -ne 0) { throw "sc start: $LASTEXITCODE" }
+          Assert-Registered '0.0.0' 'RUNNING'
+          Start-Sleep -Seconds 15
+          $q = (sc.exe query $env:SERVICE) -join "`n"
+          $q | Out-Host
+          if ($q -notmatch 'STATE\s+:\s+\d+\s+RUNNING') { throw 'the service did not stay RUNNING' }
+          Invoke-Msiexec 0 'owner-enrolled-uninstall.log' @('/x', "`"$Msi`"") | Out-Null
+          Assert-NoService
           if ((Get-StateOwner) -ne 'S-1-5-32-545') { throw 'the agent changed the owner' }
-          if ((Get-FileHash -LiteralPath $StateFile -Algorithm SHA256).Hash -ne $hash) { throw 'the agent changed its state file' }
-          Write-Host 'refused at start, named, left as it was'
-          icacls.exe $StateDir /setowner '*S-1-5-32-544' /T | Out-Host
+          Write-Host 'the service stayed RUNNING; the owner is as it was'
+
+          Write-Host '== an enrolment into a directory BUILTIN\Users owns'
+          Remove-Item -Recurse -Force $StateDir
+          New-Item -ItemType Directory -Path $StateDir | Out-Null
+          icacls.exe $StateDir /setowner '*S-1-5-32-545' | Out-Host
           if ($LASTEXITCODE -ne 0) { throw 'icacls /setowner failed' }
-          $code, $text = Start-Agent 'owner-restored' 10
-          if ($null -ne $code -or $text.Contains('is owned by')) { throw "the agent did not start once Administrators owned the directory (exit $code)" }
-          Write-Host 'starts again once Administrators own it'
+          # The exe logs to stderr: its lines are output here, not errors.
+          $ErrorActionPreference = 'Continue'
+          $out = & $AgentExe --server $env:CONSOLE_URL --enroll-file $TokenFile 2>&1
+          $code = $LASTEXITCODE
+          $ErrorActionPreference = 'Stop'
+          $out | Out-Host
+          if ($code -eq 0) { throw 'the enrolment succeeded' }
+          if (-not "$out".Contains("the state directory $StateDir is owned by S-1-5-32-545,")) { throw 'the refusal does not name the directory and its owner' }
+          if (-not "$out".Contains($fix)) { throw 'the refusal does not give the fix' }
+          if (@(Get-ChildItem -Force -LiteralPath $StateDir).Count -ne 0) { throw 'something was written into the refused directory' }
+          if ((Get-StateOwner) -ne 'S-1-5-32-545') { throw 'the agent changed the owner' }
+          Write-Host 'enrolment refused, named, nothing written'

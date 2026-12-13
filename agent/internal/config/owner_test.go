@@ -4,7 +4,9 @@
 package config
 
 import (
+	"bytes"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -66,10 +68,49 @@ func TestOwnerProblemRefusesEveryOtherOwnerByName(t *testing.T) {
 	}
 }
 
-// A directory whose owner is refused is not used: Load, Save, SpoolDir and
-// KeysDir all fail, the access list is never touched, and nothing is
-// written into it.
-func TestStateDirWithARefusedOwnerIsNotUsed(t *testing.T) {
+func TestOwnerVerdict(t *testing.T) {
+	dir := `C:\ProgramData\f0-deception`
+	foreign := ownerProblem("state directory", dir, otherSID, selfSID)
+	other := errors.New(`the state directory C:\ProgramData\f0-deception is not a plain directory`)
+	fix := `icacls "` + dir + `" /setowner *S-1-5-32-544 /T`
+
+	// A good owner: nothing, enrolling or not.
+	for _, enrolling := range []bool{true, false} {
+		if refuse, warning := ownerVerdict(nil, enrolling); refuse != nil || warning != "" {
+			t.Errorf("good owner, enrolling=%v: refuse %v, warning %q", enrolling, refuse, warning)
+		}
+	}
+	// Enrolling: refused, as checked.
+	for _, checked := range []error{foreign, other} {
+		refuse, warning := ownerVerdict(checked, true)
+		if refuse != checked || warning != "" {
+			t.Errorf("enrolling with %v: refuse %v, warning %q", checked, refuse, warning)
+		}
+	}
+	if !strings.Contains(foreign.Error(), fix) {
+		t.Errorf("the refusal does not give the fix: %s", foreign)
+	}
+	// Enrolled: never refused; a warning that names the directory, the
+	// owner and the fix.
+	refuse, warning := ownerVerdict(foreign, false)
+	if refuse != nil {
+		t.Fatalf("an enrolled agent was refused: %v", refuse)
+	}
+	for _, want := range []string{"warning: ", dir, "owned by " + otherSID + ",", fix} {
+		if !strings.Contains(warning, want) {
+			t.Errorf("the warning does not say %q: %s", want, warning)
+		}
+	}
+	refuse, warning = ownerVerdict(other, false)
+	if refuse != nil || !strings.Contains(warning, "not a plain directory") {
+		t.Errorf("enrolled, other problem: refuse %v, warning %q", refuse, warning)
+	}
+}
+
+// ownerTest sets up a state directory root and a checkOwner that answers
+// owner for every directory, and resets what the package remembers.
+func ownerTest(t *testing.T, check func(what, dir string) error, enrol bool) (dir string, logged *bytes.Buffer) {
+	t.Helper()
 	home := t.TempDir()
 	t.Setenv("HOME", home)        // unix state directory root
 	t.Setenv("PROGRAMDATA", home) // Windows state directory root
@@ -77,12 +118,35 @@ func TestStateDirWithARefusedOwnerIsNotUsed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	origCheck := checkOwner
+	checkOwner = check
+	enrolling.Store(enrol)
+	warnedMu.Lock()
+	warned = map[string]bool{}
+	warnedMu.Unlock()
+	logged = &bytes.Buffer{}
+	origOut, origFlags := log.Writer(), log.Flags()
+	log.SetOutput(logged)
+	log.SetFlags(0)
+	t.Cleanup(func() {
+		checkOwner = origCheck
+		enrolling.Store(false)
+		log.SetOutput(origOut)
+		log.SetFlags(origFlags)
+	})
+	return dir, logged
+}
+
+// At an enrolment a directory whose owner is refused is not used: Load,
+// Save, SpoolDir and KeysDir all fail, the access list is never touched,
+// and nothing is written into it.
+func TestEnrollingRefusesADirectoryAnotherAccountOwns(t *testing.T) {
+	dir, logged := ownerTest(t, func(what, d string) error { return ownerProblem(what, d, otherSID, selfSID) }, true)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	origCheck, origRestrict := checkOwner, restrictDir
-	t.Cleanup(func() { checkOwner, restrictDir = origCheck, origRestrict })
-	checkOwner = func(what, d string) error { return ownerProblem(what, d, otherSID, selfSID) }
+	origRestrict := restrictDir
+	t.Cleanup(func() { restrictDir = origRestrict })
 	restrictDir = func(d string) error {
 		t.Errorf("the access list of %s was set despite its owner", d)
 		return nil
@@ -94,7 +158,7 @@ func TestStateDirWithARefusedOwnerIsNotUsed(t *testing.T) {
 			t.Fatalf("%s: want the owner refusal naming %s, got %v", name, dir, err)
 		}
 	}
-	_, err = Load()
+	_, err := Load()
 	check("Load", err)
 	check("Save", Save(State{ServerURL: "http://x", AgentID: "a", AgentKey: "k"}))
 	_, err = SpoolDir()
@@ -109,23 +173,68 @@ func TestStateDirWithARefusedOwnerIsNotUsed(t *testing.T) {
 	if len(entries) != 0 {
 		t.Fatalf("something was written into a refused directory: %v", entries)
 	}
+	if logged.Len() != 0 {
+		t.Fatalf("a refusal also logged: %s", logged)
+	}
 }
 
-// The key directory is checked on its own: an owner refused there stops
-// KeysDir after the state directory passed.
-func TestKeysDirWithARefusedOwnerIsNotUsed(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("PROGRAMDATA", home)
-	origCheck := checkOwner
-	t.Cleanup(func() { checkOwner = origCheck })
+// An enrolled agent (no enrolment in this process) whose directories
+// another account owns keeps working, and warns once per directory.
+func TestAnEnrolledAgentWarnsOnceAndGoesOn(t *testing.T) {
+	dir, logged := ownerTest(t, func(what, d string) error { return ownerProblem(what, d, otherSID, selfSID) }, false)
+	want := State{ServerURL: "https://console.example.test", AgentID: "a", AgentKey: "k"}
+	if err := Save(want); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	for i := 0; i < 2; i++ {
+		got, err := Load()
+		if err != nil || got != want {
+			t.Fatalf("Load: %+v, %v", got, err)
+		}
+		if _, err := SpoolDir(); err != nil {
+			t.Fatalf("SpoolDir: %v", err)
+		}
+		if _, err := KeysDir(); err != nil {
+			t.Fatalf("KeysDir: %v", err)
+		}
+	}
+	lines := strings.Split(strings.TrimSpace(logged.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("want one warning for the state directory and one for the key directory, got %d lines:\n%s", len(lines), logged)
+	}
+	for i, d := range []string{dir, filepath.Join(dir, "keys")} {
+		if !strings.HasPrefix(lines[i], "warning: ") || !strings.Contains(lines[i], " "+d+" is owned by "+otherSID+",") {
+			t.Errorf("line %d does not warn about %s: %s", i, d, lines[i])
+		}
+	}
+}
+
+// Good owners are silent, enrolling or not.
+func TestGoodOwnersAreSilent(t *testing.T) {
+	for _, enrol := range []bool{true, false} {
+		_, logged := ownerTest(t, func(what, d string) error { return ownerProblem(what, d, sidAdministrators, selfSID) }, enrol)
+		if err := Save(State{ServerURL: "https://console.example.test", AgentID: "a", AgentKey: "k"}); err != nil {
+			t.Fatalf("enrolling=%v: Save: %v", enrol, err)
+		}
+		if _, err := KeysDir(); err != nil {
+			t.Fatalf("enrolling=%v: KeysDir: %v", enrol, err)
+		}
+		if logged.Len() != 0 {
+			t.Fatalf("enrolling=%v: logged %s", enrol, logged)
+		}
+	}
+}
+
+// The key directory is checked on its own: at an enrolment an owner refused
+// there stops KeysDir after the state directory passed.
+func TestKeysDirWithARefusedOwnerIsNotUsedAtAnEnrolment(t *testing.T) {
 	refused := errors.New("refused")
-	checkOwner = func(what, d string) error {
+	ownerTest(t, func(what, d string) error {
 		if filepath.Base(d) == "keys" {
 			return refused
 		}
 		return nil
-	}
+	}, true)
 	if _, err := KeysDir(); !errors.Is(err, refused) {
 		t.Fatalf("KeysDir: want the key directory's owner refused, got %v", err)
 	}
