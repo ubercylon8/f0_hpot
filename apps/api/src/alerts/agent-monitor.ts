@@ -25,6 +25,11 @@ const REFUSAL_RETRY_MS = 60_000;
 /** Refusal subjects the in-memory gate remembers; the oldest is forgotten first. */
 const REFUSAL_GATE_MAX_KEYS = 1_000;
 
+/** The most `agent_pending_approval` alerts raised in an hour, across all hosts. */
+export const PENDING_APPROVAL_ALERTS_PER_HOUR = 10;
+/** The `pipeline_state` key holding the times of the `agent_pending_approval` alerts of the last hour. */
+const PENDING_APPROVAL_CAP_KEY = "cap:agent_pending_approval";
+
 const SILENT_PREFIX = "agent:silent:";
 const OWED_PREFIX = "sensor:owed:";
 
@@ -75,6 +80,16 @@ interface SilentMark {
 function readMark(value: unknown): SilentMark {
   const v = value as { lastSeenAt?: unknown } | null;
   return { lastSeenAt: typeof v?.lastSeenAt === "string" ? v.lastSeenAt : null };
+}
+
+/** The raise times (epoch ms, oldest first) kept under `key` that are less than an hour old at `now`. */
+function capTimes(tx: Pick<Db, "select">, key: string, now: number): number[] {
+  const row = tx.select({ value: pipelineState.value }).from(pipelineState).where(eq(pipelineState.key, key)).get();
+  const list = Array.isArray(row?.value) ? (row.value as unknown[]) : [];
+  return list
+    .map((v) => (typeof v === "string" ? Date.parse(v) : NaN))
+    .filter((t) => Number.isFinite(t) && now - t < SYSTEM_ALERT_INTERVAL_MS && t <= now)
+    .sort((a, b) => a - b);
 }
 
 /** Whether a heartbeat arrived after the one an announcement was based on. */
@@ -466,7 +481,11 @@ export class AgentMonitor {
    * requires it): `agent_pending_approval`, once an hour per host while it
    * waits. Called by the enrolment, by each of the agent's heartbeats while
    * it is pending, and by `check` for every pending agent (one that never
-   * beats too), so an alert no channel took is raised later.
+   * beats too), so an alert no channel took is raised later. At most
+   * PENDING_APPROVAL_ALERTS_PER_HOUR across all hosts: the hostname is the
+   * token holder's choice, and a leaked token must not mint one alert per
+   * invented name; past the cap nothing is raised until an hour after the
+   * oldest counted one (the Agents page lists every pending agent).
    * `sourceIp`: the enrolment's or heartbeat's address; null leaves it out.
    * The token's label is read from the agent's `enrolled_via`, only once the
    * gate lets the attempt through.
@@ -483,6 +502,7 @@ export class AgentMonitor {
           "it runs nothing until someone approves it on the Agents page.",
       }),
       now,
+      { key: PENDING_APPROVAL_CAP_KEY, max: PENDING_APPROVAL_ALERTS_PER_HOUR },
     );
   }
 
@@ -507,28 +527,52 @@ export class AgentMonitor {
 
   /**
    * The gate of raiseRefusal, for `(code, subject)`. `make` builds the
-   * alert only once the gate and the hourly limit let it through.
+   * alert only once the gate and the hourly limit let it through. `cap`:
+   * at most `max` raises of the code an hour across subjects, counted in
+   * `pipeline_state` under `key` (the raise times, in the raising
+   * transaction); a subject over the cap waits until the oldest counted
+   * raise is an hour old.
    */
   private raiseGated(
     code: SystemAlert["code"],
     subject: string,
     make: (subject: string) => Pick<SystemAlert, "severity" | "message">,
     now: number,
+    cap?: { key: string; max: number },
   ): void {
     const gateKey = `${code}\n${subject}`;
     const until = this.refusalGate.get(gateKey);
     if (until !== undefined && now < until) return;
+    let retryAt = now + REFUSAL_RETRY_MS;
     let id: string | null = null;
     if (systemAlertDue(this.db, code, subject, now)) {
       const a: SystemAlert = { code, subject, ...make(subject) };
-      id = this.db.transaction((tx) => raiseSystemAlert(tx, a, new Date(now), this.opts.maxAgeHours));
+      id = this.db.transaction((tx) => {
+        if (cap === undefined) return raiseSystemAlert(tx, a, new Date(now), this.opts.maxAgeHours);
+        const raised = capTimes(tx, cap.key, now);
+        const oldest = raised[0];
+        if (raised.length >= cap.max && oldest !== undefined) {
+          retryAt = oldest + SYSTEM_ALERT_INTERVAL_MS;
+          return null;
+        }
+        const alertId = raiseSystemAlert(tx, a, new Date(now), this.opts.maxAgeHours);
+        if (alertId !== null) {
+          const value = [...raised, now].map((t) => new Date(t).toISOString());
+          const nowIso = new Date(now).toISOString();
+          tx.insert(pipelineState)
+            .values({ key: cap.key, value, updatedAt: nowIso })
+            .onConflictDoUpdate({ target: pipelineState.key, set: { value, updatedAt: nowIso } })
+            .run();
+        }
+        return alertId;
+      });
     }
     this.refusalGate.delete(gateKey);
     if (this.refusalGate.size >= REFUSAL_GATE_MAX_KEYS) {
       const oldest = this.refusalGate.keys().next();
       if (!oldest.done) this.refusalGate.delete(oldest.value);
     }
-    this.refusalGate.set(gateKey, now + (id !== null ? SYSTEM_ALERT_INTERVAL_MS : REFUSAL_RETRY_MS));
+    this.refusalGate.set(gateKey, id !== null ? now + SYSTEM_ALERT_INTERVAL_MS : retryAt);
     if (id !== null) this.opts.onAlert?.();
   }
 }

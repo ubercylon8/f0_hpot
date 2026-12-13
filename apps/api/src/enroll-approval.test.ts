@@ -8,6 +8,7 @@ import type Database from "better-sqlite3";
 import { asc, eq } from "drizzle-orm";
 import type { FastifyInstance, LightMyRequestResponse } from "fastify";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { AgentMonitor, PENDING_APPROVAL_ALERTS_PER_HOUR } from "./alerts/agent-monitor.js";
 import { StartupError } from "./auth.js";
 import { createDb, migrate, type Db } from "./db/index.js";
 import { getBreadcrumb } from "./breadcrumbs/store.js";
@@ -592,5 +593,33 @@ describe("a pending agent is given nothing", () => {
     expect((await s.approve(quietAgent.agent_id)).statusCode).toBe(200);
     s.agentMonitor.check(s.clock.t + 2 * HOUR);
     expect(s.systemAlerts("agent_pending_approval").map((a) => a.system.subject)).toEqual(["ws-late", "ws-quiet", "ws-late"]);
+  });
+
+  it("agent_pending_approval is capped at 10 an hour across hosts: the 11th waits until the oldest is an hour old", async () => {
+    expect(PENDING_APPROVAL_ALERTS_PER_HOUR).toBe(10);
+    const s = await setup({ channel: false });
+    const token = await s.managedToken();
+    // Eleven invented hostnames, from addresses of their own (the enrol limit is per address).
+    const ids: string[] = [];
+    for (let i = 0; i < 11; i++) {
+      const res = await s.enroll(token.token, `inv-${i}`, `198.51.100.${10 + i}`);
+      expect(res.statusCode, res.body).toBe(201);
+      ids.push(res.json<{ agent_id: string }>().agent_id);
+    }
+    await s.addChannel();
+    const t1 = s.clock.t + 2 * MINUTE;
+    ids.forEach((id, i) => s.agentMonitor.enrollPending(id, `inv-${i}`, "198.51.100.9", t1));
+    const subjects = () => s.systemAlerts("agent_pending_approval").map((a) => a.system.subject);
+    expect(subjects()).toEqual(Array.from({ length: 10 }, (_, i) => `inv-${i}`));
+    // Nothing more that hour, through the check either.
+    s.agentMonitor.check(t1 + 30 * MINUTE);
+    expect(subjects()).toHaveLength(10);
+    // The cap is in the database: a fresh monitor (a restart) is held to it, up to the last millisecond.
+    const restarted = new AgentMonitor(s.db, { maxAgeHours: 24, now: () => t1 });
+    restarted.enrollPending(ids[10] ?? "", "inv-10", "198.51.100.9", t1 + HOUR - 1);
+    expect(subjects()).toHaveLength(10);
+    const later = new AgentMonitor(s.db, { maxAgeHours: 24, now: () => t1 });
+    later.enrollPending(ids[10] ?? "", "inv-10", "198.51.100.9", t1 + HOUR);
+    expect(subjects()).toEqual([...Array.from({ length: 10 }, (_, i) => `inv-${i}`), "inv-10"]);
   });
 });

@@ -783,7 +783,7 @@ export function registerAgentRoutes(
     // no decoy file is read, no deployment is looked at.
     if (pendingApproval) {
       // Its alert again, should the one at enrolment have found no channel
-      // (the monitor bounds it: once an hour per host).
+      // (the monitor bounds it: once an hour per host, ten an hour in all).
       monitor.enrollPending(agent.id, agent.hostname, request.ip, at);
       return reply.send({
         poll_interval_seconds: pollIntervalSeconds(),
