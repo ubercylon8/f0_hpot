@@ -305,6 +305,38 @@ describe("acknowledging groups and incidents", () => {
     expect((await s.call("POST", `/api/v1/incident-groups/${g?.id}/ack`, { extra: 1 })).statusCode).toBe(400);
   });
 
+  it("compares `through` with the time a hit was received, not the time its event says", async () => {
+    const s = await setup();
+    const agent = await agentFixture(s.app, { admin: s.admin });
+    const token = await agent.sensorToken();
+    const report = async (timestamp: number) => {
+      const res = await agent.report({
+        tokenId: token,
+        event: agentEvent(token, {}, new Date(timestamp).toISOString(), "203.0.113.5"),
+      });
+      expect(res.statusCode, res.body).toBe(201);
+      return (res.json() as { id: string }).id;
+    };
+    const onTime = await report(T0);
+    // Spooled while the API was away: received an hour later, seen three hours before.
+    s.clock.t = T0 + HOUR;
+    const late = await report(T0 - 3 * HOUR);
+    const [g] = await s.groupsOf(token);
+    expect(g).toMatchObject({
+      count: 2,
+      firstSeenAt: new Date(T0 - 3 * HOUR).toISOString(),
+      lastSeenAt: new Date(T0).toISOString(),
+      firstReceivedAt: new Date(T0).toISOString(),
+      lastReceivedAt: new Date(T0 + HOUR).toISOString(),
+    });
+    expect(g?.latest?.id).toBe(late);
+    // The page was drawn at T0 + 30 min: the late hit had not arrived yet.
+    const res = await s.call("POST", `/api/v1/incident-groups/${g?.id}/ack`, { through: new Date(T0 + HOUR / 2).toISOString() });
+    expect(res.json()).toEqual({ ok: true, acknowledged: 1, unacknowledgedCount: 1 });
+    const acked = (id: string) => s.db.select({ a: incidents.acknowledged }).from(incidents).where(eq(incidents.id, id)).get()?.a;
+    expect([acked(onTime), acked(late)]).toEqual([true, false]);
+  });
+
   it("acknowledges only what was received up to `through`", async () => {
     const s = await setup();
     const token = await s.webBug();
@@ -393,6 +425,26 @@ describe("acknowledging groups and incidents", () => {
     expect((await s.groupsOf(token)).map((g) => g.unacknowledgedCount)).toEqual([0, 0]);
     const audit = s.db.select().from(auditLog).where(eq(auditLog.action, "incident_group.bulk_ack")).get();
     expect(audit?.detail).toEqual({ count: 3, acknowledged: 2, through: null });
+
+    // With `through`: in every group named, only what was received up to it.
+    s.clock.t += 1000;
+    await s.hit(token, "203.0.113.5");
+    s.clock.t += 1000;
+    await s.hit(token, "198.51.100.7");
+    s.clock.t += 1000;
+    await s.hit(token, "198.51.100.7");
+    const withThrough = await s.call("POST", "/api/v1/incident-groups/bulk-ack", {
+      ids,
+      through: new Date(s.clock.t - 1000).toISOString(),
+    });
+    expect(withThrough.json()).toEqual({ ok: true, acknowledged: 2 });
+    expect(new Map((await s.groupsOf(token)).map((g) => [g.sourceKey, g.unacknowledgedCount]))).toEqual(
+      new Map([
+        ["203.0.113.5", 0],
+        ["198.51.100.7", 1],
+      ]),
+    );
+    expect(s.drifted()).toEqual([]);
 
     const many = Array.from({ length: 201 }, (_, i) => `grp_${String(i).padStart(12, "0")}`);
     expect((await s.call("POST", "/api/v1/incident-groups/bulk-ack", { ids: many })).statusCode).toBe(400);
@@ -726,6 +778,9 @@ describe("deleting incidents", () => {
     }
     // The newest one acknowledged: the recount sees it.
     await s.call("PATCH", `/api/v1/incidents/${ids[2]}/ack`);
+    // Two held back by a suppression (as ingest marks them), one of them swept.
+    s.db.run(sql`UPDATE incidents SET suppressed_by = 'sup_test' WHERE id IN (${ids[1]}, ${ids[2]})`);
+    s.db.run(sql`UPDATE incident_groups SET suppressed_count = 2`);
     const sweep = new RetentionSweep(s.db, { credentialDays: 0, incidentDays: 1, auditDays: 0 }, { info() {}, error() {} });
     // Cutoff T0 + 1.5 h: the two oldest go.
     expect(sweep.run(T0 + DAY + 1.5 * HOUR).incidents).toBe(2);
@@ -734,7 +789,7 @@ describe("deleting incidents", () => {
     expect(g).toMatchObject({
       count: 1,
       unacknowledgedCount: 0,
-      suppressedCount: 0,
+      suppressedCount: 1,
       firstSeenAt: third,
       lastSeenAt: third,
       firstReceivedAt: third,
