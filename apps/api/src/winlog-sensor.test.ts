@@ -577,6 +577,75 @@ describe("a token a winlog sensor lists is not hard-deleted", () => {
   });
 });
 
+describe("a Windows agent re-enrolled on another platform", () => {
+  const reenroll = async (s: Stack, agent: AgentFixture, hostname: string, platform: string) => {
+    const opened = await s.app.inject({ method: "POST", url: `/api/v1/agents/${agent.agentId}/reenroll`, headers: s.admin, payload: {} });
+    expect(opened.statusCode, opened.body).toBe(200);
+    const res = await s.app.inject({
+      method: "POST",
+      url: "/api/v1/agent/enroll",
+      payload: { enrollment_token: process.env.F0_ENROLLMENT_TOKEN, hostname, platform, version: "1.0.0" },
+    });
+    expect(res.statusCode, res.body).toBe(200);
+    return res.json() as { agent_id: string; agent_key: string };
+  };
+  const reportAs = (s: Stack, key: { agent_id: string; agent_key: string }, t: string) =>
+    s.app.inject({
+      method: "POST",
+      url: "/api/v1/incidents",
+      headers: { ...bearer(key.agent_key), "x-agent-id": key.agent_id },
+      payload: { tokenId: t, severity: "high", eventId: randomBytes(8).toString("hex"), event: agentEvent(t, { sensor: "winlog", event: "logon_failed" }) },
+    });
+  const boundTo = (s: Stack, agentId: string, t: string) =>
+    s.db.select().from(agentTokens).where(and(eq(agentTokens.agentId, agentId), eq(agentTokens.tokenId, t))).get() !== undefined;
+
+  it("has its winlog sensor disabled and its ad_account bindings removed, in the enrolment, audited", async () => {
+    const s = await setup();
+    const t = await mkAd(s);
+    const u = await mkAd(s, ADMINLIKE);
+    const other = await mkToken(s, "web_bug");
+    expect(
+      (await save(s, s.win, [winlog([t, u]), { kind: "ssh", enabled: true, config: { token_id: other } }])).statusCode,
+    ).toBe(200);
+    expect(boundTo(s, s.win.agentId, t)).toBe(true);
+
+    const key = await reenroll(s, s.win, "dc01", "linux/amd64");
+    expect(key.agent_id).toBe(s.win.agentId);
+    const sensors = await stored(s, s.win);
+    const wl = sensors.find((x) => x.kind === "winlog")!;
+    expect(wl.enabled).toBe(false);
+    // The list is kept, so enabling it again on a Windows host is one click.
+    expect(wl.config["tokens"]).toEqual([t, u]);
+    expect(sensors.find((x) => x.kind === "ssh")!.enabled).toBe(true);
+    for (const id of [t, u]) expect(boundTo(s, s.win.agentId, id), id).toBe(false);
+    expect(boundTo(s, s.win.agentId, other)).toBe(true);
+    expect(boundTo(s, s.win.agentId, wl.config["token_id"] as string)).toBe(true);
+    expect((await reportAs(s, key, t)).statusCode).toBe(422);
+    expect((await reportAs(s, key, other)).statusCode).toBe(201);
+
+    const audit = s.db.select().from(auditLog).all().filter((r) => r.action === "agent.enroll").at(-1)!;
+    expect(audit.detail).toMatchObject({
+      reenrolled: true,
+      platform: { from: "windows/amd64", to: "linux/amd64" },
+      winlog_disabled: { sensors: 1, tokens_unbound: 2 },
+    });
+    // The stored sensor set saves again as it is (a disabled winlog on Linux).
+    expect((await save(s, s.win, sensors.map((x) => ({ kind: x.kind, enabled: x.enabled, config: x.config })))).statusCode).toBe(200);
+  });
+
+  it("re-enrolled on Windows keeps its winlog sensor and bindings, and the audit says nothing of it", async () => {
+    const s = await setup();
+    const t = await mkAd(s);
+    expect((await save(s, s.win, [winlog([t])])).statusCode).toBe(200);
+    const key = await reenroll(s, s.win, "dc01", "windows/arm64");
+    expect((await stored(s, s.win))[0]!.enabled).toBe(true);
+    expect(boundTo(s, s.win.agentId, t)).toBe(true);
+    expect((await reportAs(s, key, t)).statusCode).toBe(201);
+    const audit = s.db.select().from(auditLog).all().filter((r) => r.action === "agent.enroll").at(-1)!;
+    expect(audit.detail).not.toHaveProperty("winlog_disabled");
+  });
+});
+
 describe("two listed accounts with one name", () => {
   it("are refused, naming both tokens and the name (case folded, computer with its $)", async () => {
     const s = await setup();

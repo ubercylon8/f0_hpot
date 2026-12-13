@@ -476,6 +476,7 @@ export function registerAgentRoutes(
     // and the throttle key are one function (the fleet is read once per
     // enrollment, which the route limits to 10 a minute per address).
     const outcome = db.transaction((tx): EnrollOutcome => {
+      let winlogOff: { sensors: number; tokens_unbound: number } | null = null;
       const enrolled = tx
         .select({ id: agents.id, hostname: agents.hostname, platform: agents.platform, reenrollUntil: agents.reenrollUntil })
         .from(agents)
@@ -506,6 +507,11 @@ export function registerAgentRoutes(
           .run();
         if (replaced.changes === 0) return { kind: "refused", agentId: open.id };
         result = { kind: "reenrolled", agentId: open.id, platformFrom: open.platform };
+        // A winlog sensor runs on Windows only: on any other system its
+        // sensors are disabled (kept, with their list) and the ad_account
+        // tokens it watched are no longer this agent's to report on, as a
+        // save that disables it would leave them.
+        if (hostPlatformOf(parsed.data.platform) !== "windows") winlogOff = disableWinlog(tx, open.id);
       } else {
         const id = `agt_${randomBytes(8).toString("hex")}`;
         tx.insert(agents)
@@ -539,6 +545,7 @@ export function registerAgentRoutes(
             ...(result.kind === "reenrolled" && result.platformFrom !== parsed.data.platform
               ? { platform: { from: result.platformFrom, to: parsed.data.platform } }
               : {}),
+            ...(winlogOff !== null ? { winlog_disabled: winlogOff } : {}),
           },
         },
         new Date(at),
@@ -1477,6 +1484,25 @@ export function bindToken(tx: DbOrTx, agentId: string, tokenId: string, assigned
  * and the accounts their configs name (a computer's sAMAccountName carries
  * the `$` the directory adds). Throws a WinlogRuleError naming the token.
  */
+/**
+ * A re-enrolment on a system that is not Windows: the agent's enabled winlog
+ * sensors are disabled and its ad_account bindings removed, in the
+ * enrolment's transaction. Null when there was nothing to change.
+ */
+function disableWinlog(tx: DbOrTx, agentId: string): { sensors: number; tokens_unbound: number } | null {
+  const sensors = tx
+    .update(agentSensors)
+    .set({ enabled: false })
+    .where(and(eq(agentSensors.agentId, agentId), eq(agentSensors.kind, "winlog"), eq(agentSensors.enabled, true)))
+    .run().changes;
+  const directory = tx.select({ id: tokens.id }).from(tokens).where(eq(tokens.type, "ad_account"));
+  const unbound = tx
+    .delete(agentTokens)
+    .where(and(eq(agentTokens.agentId, agentId), inArray(agentTokens.tokenId, directory)))
+    .run().changes;
+  return sensors === 0 && unbound === 0 ? null : { sensors, tokens_unbound: unbound };
+}
+
 function resolveWinlogAccounts(tx: DbOrTx, ids: readonly string[]): { tokens: string[]; accounts: WinlogAccount[] } {
   const seen = new Set<string>();
   const byName = new Map<string, { tokenId: string; sam: string }>();
