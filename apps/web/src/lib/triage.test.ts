@@ -1,0 +1,198 @@
+// Copyright 2026 The f0_hpot Authors
+// SPDX-License-Identifier: Apache-2.0
+
+import { describe, expect, it } from "vitest";
+import type { IncidentGroup, SourceLabels } from "@f0/deception-shared";
+import { localDateTime } from "./time.js";
+import {
+  fromLocalInput,
+  groupCountLine,
+  groupLatestIncident,
+  groupQuietLine,
+  groupSourceText,
+  localInputValue,
+  sourceLabelAgentLines,
+  sourceLabelText,
+  suppressionFormError,
+  suppressionScopeLine,
+  suppressionStateLabel,
+} from "./triage.js";
+
+const DAY = 86_400_000;
+const T0 = Date.parse("2027-03-01T12:00:00.000Z");
+const iso = (ms: number) => new Date(ms).toISOString();
+
+function group(over: Partial<IncidentGroup> = {}): IncidentGroup {
+  return {
+    id: "grp_aaaaaaaaaaaa",
+    tokenId: "abcdefabcdef",
+    tokenType: "web_bug",
+    tokenTags: [],
+    sourceKey: "203.0.113.5",
+    sourceIp: "203.0.113.5",
+    agentId: null,
+    firstSeenAt: iso(T0 - 3_600_000),
+    lastSeenAt: iso(T0),
+    firstReceivedAt: iso(T0 - 3_600_000),
+    lastReceivedAt: iso(T0),
+    count: 12,
+    maxSeverity: "medium",
+    unacknowledgedCount: 3,
+    suppressedCount: 12,
+    notes: null,
+    open: true,
+    latest: { id: "inc_1", severity: "medium", seenAt: iso(T0), event: { kind: "http", sourceIp: "203.0.113.5" } },
+    suppressions: [],
+    sourceLabels: null,
+    ...over,
+  };
+}
+
+const agent = (hostname: string) => ({ id: `agt_${hostname}`, hostname, lastSeenAt: iso(T0) });
+
+describe("sourceLabelText", () => {
+  it("names the network and its range", () => {
+    const labels: SourceLabels = { network: { id: "net_1", cidr: "10.20.0.0/16", label: "scanners" }, agents: [], agentsMore: 0 };
+    expect(sourceLabelText(labels)).toBe("scanners (10.20.0.0/16)");
+  });
+
+  it("names one agent, or five and how many more", () => {
+    expect(sourceLabelText({ network: null, agents: [agent("ws01")], agentsMore: 0 })).toBe("agent ws01");
+    expect(sourceLabelText({ network: null, agents: [agent("a"), agent("b")], agentsMore: 0 })).toBe("agents a, b");
+    expect(
+      sourceLabelText({ network: null, agents: ["a", "b", "c", "d", "e"].map(agent), agentsMore: 2 }),
+    ).toBe("agents a, b, c, d, e and 2 more");
+  });
+
+  it("joins both, and is null when there is nothing to say", () => {
+    expect(
+      sourceLabelText({
+        network: { id: "net_1", cidr: "10.0.0.0/8", label: "corp" },
+        agents: [agent("ws01")],
+        agentsMore: 0,
+      }),
+    ).toBe("corp (10.0.0.0/8) · agent ws01");
+    expect(sourceLabelText({ network: null, agents: [], agentsMore: 0 })).toBeNull();
+    expect(sourceLabelText(null)).toBeNull();
+    expect(sourceLabelText(undefined)).toBeNull();
+  });
+
+  it("says when each named agent last beat from the address", () => {
+    expect(sourceLabelAgentLines({ network: null, agents: [agent("ws01")], agentsMore: 0 })).toEqual([
+      `agent ws01: last heartbeat from this address ${localDateTime(iso(T0))}`,
+    ]);
+    expect(sourceLabelAgentLines(null)).toEqual([]);
+  });
+});
+
+describe("group lines", () => {
+  it("counts hits, unacknowledged and suppressed", () => {
+    expect(groupCountLine(group())).toBe("12 hits, 3 unacknowledged, 12 suppressed");
+    expect(groupCountLine(group({ count: 1, unacknowledgedCount: 0, suppressedCount: 0 }))).toBe("1 hit, 0 unacknowledged");
+  });
+
+  it("is active while a hit would still join it, quiet after", () => {
+    const g = group();
+    expect(groupQuietLine(g, T0 + DAY - 1)).toBe("active");
+    expect(groupQuietLine(g, T0 + DAY)).toBe(`quiet since ${localDateTime(g.lastReceivedAt)}`);
+    expect(groupQuietLine(group({ open: false }), T0 + 1000)).toBe(`quiet since ${localDateTime(g.lastReceivedAt)}`);
+  });
+
+  it("names its source: the address, else the agent, else none", () => {
+    expect(groupSourceText(group())).toBe("203.0.113.5");
+    expect(groupSourceText(group({ sourceIp: null, agentId: "agt_x", sourceKey: "agent:agt_x" }))).toBe("agent agt_x");
+    expect(groupSourceText(group({ sourceIp: null, agentId: null, sourceKey: "-" }))).toBe("no source address");
+  });
+
+  it("reads its latest incident as an incident for the summary", () => {
+    const i = groupLatestIncident(group());
+    expect(i).toMatchObject({ id: "inc_1", tokenId: "abcdefabcdef", tokenType: "web_bug", severity: "medium" });
+    expect(i?.event.kind).toBe("http");
+    expect(groupLatestIncident(group({ latest: null }))).toBeNull();
+    // An event without a kind still reads.
+    expect(groupLatestIncident(group({ latest: { id: "inc_2", severity: "low", seenAt: iso(T0), event: {} } }))?.event.kind).toBe("unknown");
+  });
+});
+
+describe("suppressions", () => {
+  it("names the states", () => {
+    expect(["scheduled", "active", "expired", "ended"].map((s) => suppressionStateLabel(s as "active"))).toEqual([
+      "scheduled",
+      "active",
+      "expired",
+      "ended",
+    ]);
+  });
+
+  it("names the scope", () => {
+    expect(suppressionScopeLine({ tokenTags: [], tokenTypes: [] })).toBe("all tokens");
+    expect(suppressionScopeLine({ tokenTags: ["a", "b"], tokenTypes: ["dns"] })).toBe("tokens tagged a, b of type dns");
+    expect(suppressionScopeLine({ tokenTags: ["a"], tokenTypes: [] })).toBe("tokens tagged a");
+    expect(suppressionScopeLine({ tokenTags: [], tokenTypes: ["dns", "web_bug"] })).toBe("tokens of types dns, web_bug");
+  });
+
+  const ok = { cidr: "198.51.100.0/24", tags: "", startsAt: null, endsAt: iso(T0 + 7 * DAY), reason: "weekly scan" };
+
+  it("accepts a good form", () => {
+    expect(suppressionFormError(ok, T0)).toBeNull();
+    expect(suppressionFormError({ ...ok, cidr: "10.1.0.0/16" }, T0)).toBeNull();
+    expect(suppressionFormError({ ...ok, cidr: "2001:db8::/48" }, T0)).toBeNull();
+  });
+
+  it("refuses a network wider than a /16 in the API's words", () => {
+    expect(suppressionFormError({ ...ok, cidr: "10.0.0.0/15" }, T0)).toBe(
+      "a suppression covers at most a /16 (IPv4) or a /48 (IPv6)",
+    );
+    expect(suppressionFormError({ ...ok, cidr: "2001:db8::/47" }, T0)).toBe(
+      "a suppression covers at most a /16 (IPv4) or a /48 (IPv6)",
+    );
+  });
+
+  it("says what is wrong with the network as typed", () => {
+    expect(suppressionFormError({ ...ok, cidr: "198.51.100.7/24" }, T0)).toBe("host bits are set: did you mean 198.51.100.0/24?");
+    expect(suppressionFormError({ ...ok, cidr: "" }, T0)).toBe("enter the network to suppress, as 198.51.100.0/24 or one address");
+  });
+
+  it("refuses more than 90 days in the API's words, and exactly 90 is fine", () => {
+    expect(suppressionFormError({ ...ok, endsAt: iso(T0 + 90 * DAY) }, T0)).toBeNull();
+    expect(suppressionFormError({ ...ok, endsAt: iso(T0 + 91 * DAY) }, T0)).toBe(
+      "a suppression lasts at most 90 days from its start",
+    );
+    // Counted from its own start.
+    expect(
+      suppressionFormError({ ...ok, startsAt: iso(T0 + 10 * DAY), endsAt: iso(T0 + 95 * DAY) }, T0),
+    ).toBeNull();
+  });
+
+  it("refuses an end in the past or before its start in the API's words", () => {
+    expect(suppressionFormError({ ...ok, endsAt: iso(T0 - 1) }, T0)).toBe("the end must be after the start and in the future");
+    expect(suppressionFormError({ ...ok, endsAt: iso(T0) }, T0)).toBe("the end must be after the start and in the future");
+    expect(
+      suppressionFormError({ ...ok, startsAt: iso(T0 + 2 * DAY), endsAt: iso(T0 + DAY) }, T0),
+    ).toBe("the end must be after the start and in the future");
+  });
+
+  it("refuses a start more than 30 days ahead in the API's words", () => {
+    expect(suppressionFormError({ ...ok, startsAt: iso(T0 + 30 * DAY), endsAt: iso(T0 + 31 * DAY) }, T0)).toBeNull();
+    expect(suppressionFormError({ ...ok, startsAt: iso(T0 + 30 * DAY + 1), endsAt: iso(T0 + 31 * DAY) }, T0)).toBe(
+      "a suppression starts at most 30 days from now",
+    );
+  });
+
+  it("needs an end, a reason and good tags", () => {
+    expect(suppressionFormError({ ...ok, endsAt: null }, T0)).toBe("choose when it ends: a suppression always ends");
+    expect(suppressionFormError({ ...ok, reason: "  " }, T0)).toBe("give a reason: it is shown beside every incident it covers");
+    expect(suppressionFormError({ ...ok, reason: "x".repeat(501) }, T0)).toBe("a reason is at most 500 characters");
+    expect(suppressionFormError({ ...ok, tags: "lab -bad" }, T0)).toBe(
+      "a tag is 1 to 32 of a-z 0-9 . _ -, starting with a letter or a digit",
+    );
+  });
+
+  it("reads and writes the browser's local date-time field", () => {
+    const local = new Date(2027, 2, 1, 9, 5, 0, 0).getTime();
+    expect(localInputValue(local)).toBe("2027-03-01T09:05");
+    expect(fromLocalInput("2027-03-01T09:05")).toBe(new Date(local).toISOString());
+    expect(fromLocalInput("")).toBeNull();
+    expect(fromLocalInput("soon")).toBeNull();
+  });
+});

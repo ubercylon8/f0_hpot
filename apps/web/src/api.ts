@@ -10,6 +10,11 @@ import {
   breadcrumbSchema,
   cloudDecoyStatusSchema,
   credentialRevealSchema,
+  incidentGroupPageSchema,
+  knownNetworkSchema,
+  suppressionChangeSchema,
+  suppressionSchema,
+  tokenListPageSchema,
   type AccessKeyCreateInput,
   type AccessKeyRow,
   type AgentInfo,
@@ -30,7 +35,12 @@ import {
   type DeliveryStatus,
   type HostWriteStatus,
   type Incident as IncidentShape,
+  type IncidentGroupPage,
   type IncidentSeverity,
+  type KnownNetwork,
+  type Suppression,
+  type SuppressionChange,
+  type TokenListPage,
   type MeResponse,
   type PipelineStatus,
   type RetentionStatus,
@@ -144,6 +154,24 @@ export interface TokenRow {
    * never a secret; null for another type, absent from an older API.
    */
   cloud?: CloudDecoyStatus | null;
+  /** Sorted, each once; absent from an older API. */
+  tags?: string[];
+  /** Who answers for the token; null when none. */
+  owner?: string | null;
+  /** Where and how it was planted (never written into its files); null when none. */
+  placement?: string | null;
+  /** When it is due for review, UTC ISO; null when none. */
+  reviewAt?: string | null;
+  /** An active token whose review date has come. */
+  reviewDue?: boolean;
+}
+
+/** The organising fields a token create or edit takes; `""` or null clears owner and placement. */
+export interface TokenMetaFields {
+  tags?: string[];
+  owner?: string | null;
+  placement?: string | null;
+  reviewAt?: string | null;
 }
 
 export interface TokenFileRow {
@@ -206,6 +234,12 @@ export interface Incident {
    * drops a malformed one.
    */
   breadcrumb?: unknown;
+  /** The incident group it joined; null while ungrouped; absent from an older API. */
+  groupId?: IncidentShape["groupId"];
+  /** The suppression that held back its alert, with its reason; null when none. */
+  suppression?: IncidentShape["suppression"];
+  /** What is known about its source address (labels only); null when nothing. */
+  sourceLabels?: IncidentShape["sourceLabels"];
 }
 
 /** An incident's breadcrumb link, checked against the shared schema; null when there is none or it does not fit. */
@@ -587,15 +621,50 @@ export async function downloadCloudFile(tokenId: string, which: "module" | "cred
   return name;
 }
 
+/** `params` as a query string: a list repeats its name; empty values are left out. */
+function queryString(params: Record<string, string | readonly string[] | undefined>): string {
+  const q = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v === undefined) continue;
+    for (const one of typeof v === "string" ? [v] : v) if (one !== "") q.append(k, one);
+  }
+  const text = q.toString();
+  return text ? `?${text}` : "";
+}
+
+const knownNetworkListSchema = knownNetworkSchema.array();
+const suppressionListSchema = suppressionSchema.array();
+
 export const api = {
   getMe: () => request<MeResponse>("/auth/me"),
   stepUp,
+  /** Every token, newest first (at most 5000): for pickers and the dashboard. The Tokens page reads listTokensPage. */
   listTokens: () => request<TokenRow[]>("/tokens"),
+  /**
+   * One page of the filtered token list (`type`, `status`, `tag` repeated,
+   * `owner`, `q`, `review`, `limit`, `cursor`), with the count under the
+   * filters. Throws ApiError 400 `bad_cursor` for a cursor the API did not give.
+   */
+  listTokensPage: async (query: Record<string, string | readonly string[]>): Promise<TokenListPage> =>
+    parsedAnswer(tokenListPageSchema, await request<unknown>(`/tokens${queryString(query)}`)),
+  /** Change a token's tags, owner, placement, review date or memo (tokens:write). */
+  patchTokenMeta: (id: string, patch: TokenMetaFields & { memo?: string | null }) =>
+    request<unknown>(`/tokens/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(patch) }),
+  /**
+   * Add and remove tags on many tokens at once (tokens:write). Throws
+   * ApiError 400 `too_many_tags` (its message names the tokens; nothing was
+   * changed) when a token would pass 16.
+   */
+  bulkTagTokens: (ids: string[], add: string[], remove: string[]) =>
+    request<{ ok: boolean; updated: number }>("/tokens/bulk-tags", {
+      method: "POST",
+      body: JSON.stringify({ ids, add, remove }),
+    }),
   getStats: () => request<DashboardStats>("/stats"),
-  createToken: (type: string, memo?: string, config: object = {}) =>
+  createToken: (type: string, memo?: string, config: object = {}, meta: TokenMetaFields = {}) =>
     request<TokenRow & { artifacts?: TokenArtifact[]; files?: TokenFileRow[] }>("/tokens", {
       method: "POST",
-      body: JSON.stringify({ type, memo, config }),
+      body: JSON.stringify({ type, memo, config, ...meta }),
     }),
   getToken: (id: string) => request<TokenDetail>(`/tokens/${id}`),
   deleteToken: (id: string, hard = false) =>
@@ -645,6 +714,74 @@ export const api = {
       body: JSON.stringify({ notes }),
     }),
   getIncident: (id: string) => request<Incident>(`/incidents/${id}`),
+  /** One page of incident groups, latest hit first (`limit` at most 200, `cursor`, and the incident list's filters). */
+  listIncidentGroups: async (query: Record<string, string | undefined>): Promise<IncidentGroupPage> =>
+    parsedAnswer(incidentGroupPageSchema, await request<unknown>(`/incident-groups${queryString(query)}`)),
+  /** Acknowledge a group's incidents received up to `through` (the time the page showed). */
+  ackIncidentGroup: (id: string, through: string) =>
+    request<{ ok: boolean; acknowledged: number; unacknowledgedCount: number }>(
+      `/incident-groups/${encodeURIComponent(id)}/ack`,
+      { method: "POST", body: JSON.stringify({ through }) },
+    ),
+  /** Acknowledge up to 200 groups' incidents received up to `through`. */
+  bulkAckIncidentGroups: (ids: string[], through: string) =>
+    request<{ ok: boolean; acknowledged: number }>("/incident-groups/bulk-ack", {
+      method: "POST",
+      body: JSON.stringify({ ids, through }),
+    }),
+  setIncidentGroupNotes: (id: string, notes: string | null) =>
+    request<{ ok: boolean }>(`/incident-groups/${encodeURIComponent(id)}/notes`, {
+      method: "PATCH",
+      body: JSON.stringify({ notes }),
+    }),
+  listKnownNetworks: async (): Promise<KnownNetwork[]> =>
+    parsedAnswer(knownNetworkListSchema, await request<unknown>("/known-networks")),
+  /** Name a network (channels:write). Throws ApiError 409 `cidr_exists`, `too_many_networks`; 400 with the parser's words. */
+  createKnownNetwork: async (input: { cidr: string; label: string; note?: string | null }): Promise<KnownNetwork> =>
+    parsedAnswer(knownNetworkSchema, await request<unknown>("/known-networks", { method: "POST", body: JSON.stringify(input) })),
+  updateKnownNetwork: async (
+    id: string,
+    patch: { cidr?: string; label?: string; note?: string | null },
+  ): Promise<KnownNetwork> =>
+    parsedAnswer(
+      knownNetworkSchema,
+      await request<unknown>(`/known-networks/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(patch) }),
+    ),
+  deleteKnownNetwork: (id: string) =>
+    request<{ ok: boolean }>(`/known-networks/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  /** The live suppressions (soonest to end first), then the others, newest first. */
+  listSuppressions: async (): Promise<Suppression[]> =>
+    parsedAnswer(suppressionListSchema, await request<unknown>("/suppressions")),
+  /**
+   * Create a suppression (channels:write); `announced` says whether a system
+   * alert told the channels. Throws ApiError with the API's words:
+   * `cidr_too_broad`, `window_invalid`, `window_too_long`, `start_too_late`,
+   * 409 `too_many_suppressions`.
+   */
+  createSuppression: async (input: {
+    cidr: string;
+    tokenTags: string[];
+    tokenTypes: string[];
+    startsAt?: string;
+    endsAt: string;
+    reason: string;
+  }): Promise<SuppressionChange> =>
+    parsedAnswer(suppressionChangeSchema, await request<unknown>("/suppressions", { method: "POST", body: JSON.stringify(input) })),
+  /** Edit a scheduled or active suppression; 409 `suppression_ended`, `suppression_started`, `suppression_unreadable`. */
+  updateSuppression: async (
+    id: string,
+    patch: { cidr?: string; tokenTags?: string[]; tokenTypes?: string[]; startsAt?: string; endsAt?: string; reason?: string },
+  ): Promise<SuppressionChange> =>
+    parsedAnswer(
+      suppressionChangeSchema,
+      await request<unknown>(`/suppressions/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(patch) }),
+    ),
+  /** End a suppression now; 409 `suppression_ended` when it already has. */
+  endSuppression: async (id: string): Promise<SuppressionChange> =>
+    parsedAnswer(
+      suppressionChangeSchema,
+      await request<unknown>(`/suppressions/${encodeURIComponent(id)}/end`, { method: "POST" }),
+    ),
   /**
    * The incident's captured values (audited). Throws ApiError: 410 when
    * every value has expired, 404 when nothing was captured (or no such

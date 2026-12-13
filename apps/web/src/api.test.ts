@@ -120,3 +120,34 @@ describe("downloadCloudFile", () => {
     expect(revoke).toHaveBeenCalledWith("blob:e2e-object-url");
   });
 });
+
+describe("organisation and triage reads", () => {
+  it("asks for a token page with every tag repeated, and reads only the shape it knows", async () => {
+    const fetch = stubAnswer(200, { tokens: [], nextCursor: null, total: 0, extra: "dropped" });
+    await expect(api.listTokensPage({ tag: ["db", "prod"], q: "vault", limit: "100" })).resolves.toEqual({
+      tokens: [],
+      nextCursor: null,
+      total: 0,
+    });
+    const [url] = fetch.mock.calls[0] as unknown as [string];
+    expect(url).toBe("/api/v1/tokens?tag=db&tag=prod&q=vault&limit=100");
+    stubAnswer(200, [{ id: "abcdefabcdef" }]);
+    await expect(api.listTokensPage({ limit: "100" })).rejects.toThrow("The server's answer was not understood.");
+  });
+
+  it("leaves empty filters out of the incident group query", async () => {
+    const fetch = stubAnswer(200, { groups: [], nextCursor: null });
+    await api.listIncidentGroups({ severity: undefined, q: "", suppressed: "exclude", limit: "50" });
+    const [url] = fetch.mock.calls[0] as unknown as [string];
+    expect(url).toBe("/api/v1/incident-groups?suppressed=exclude&limit=50");
+  });
+
+  it("shows a refusal in the API's own words", async () => {
+    stubAnswer(400, { error: "too_many_tags", message: "1 token(s) would have more than 16 tags (abcdefabcdef); nothing was changed" });
+    await expect(api.bulkTagTokens(["abcdefabcdef"], ["x"], [])).rejects.toMatchObject({
+      status: 400,
+      code: "too_many_tags",
+      detail: "1 token(s) would have more than 16 tags (abcdefabcdef); nothing was changed",
+    });
+  });
+});
