@@ -8,6 +8,7 @@ import {
   downloadFile,
   errorText,
   StepUpRequiredError,
+  type AgentGroup,
   type AgentRow,
   type Capabilities,
   type CodeSignCertRow,
@@ -93,6 +94,7 @@ import { AD_NOT_DEPLOYED } from "@/lib/directory";
 import { CLOUD_REFUSAL_WORDS, cloudProviderOf, cloudRefusalWords } from "@/lib/cloud";
 import { BreadcrumbsSection } from "./agents/breadcrumbs-section.js";
 import { SensorEditor, groupHref } from "./agents/sensor-editor.js";
+import { AgentGroupControl, GroupsTab } from "./agents/groups.js";
 import { sensorSummary } from "./agents/sensor-form.js";
 
 /** Checkbox selection state shared by the four removable lists on this page. */
@@ -1678,6 +1680,7 @@ function HostWritesWarning({ agent }: { agent: AgentRow }) {
 function AgentDrawer({
   agent,
   agents,
+  groups,
   groupNames,
   onClose,
   onChanged,
@@ -1685,6 +1688,8 @@ function AgentDrawer({
   agent: AgentRow | null;
   /** Every agent, for the breadcrumb form's targets. */
   agents: AgentRow[];
+  /** Every group, for the Group control; null while they load or when they could not be read. */
+  groups: readonly AgentGroup[] | null;
   /** Each group's name, by id. */
   groupNames: ReadonlyMap<string, string>;
   onClose: () => void;
@@ -1868,6 +1873,10 @@ function AgentDrawer({
               </div>
 
               <Can permission="agents:write">
+                <Separator />
+
+                <AgentGroupControl agent={agent} groups={groups} onChanged={onChanged} />
+
                 <Separator />
 
                 <DeployTokenSection key={agent.id} agent={agent} />
@@ -2157,9 +2166,32 @@ export function AgentsPage() {
     };
   }, [sel.confirm, sel.sel]);
   const canWrite = useSession().can("agents:write");
-  // The groups' names, for the agents that run a group's sensors; an agent's group is named by its id when they cannot be read.
+  // The groups (their names for the agents that run a group's sensors, the
+  // Groups tab, the drawer's Group control); an agent's group is named by its
+  // id when they cannot be read.
   const groups = usePoll(() => api.listAgentGroups(), 60_000);
   const groupNames: ReadonlyMap<string, string> = new Map((groups.data ?? []).map((g) => [g.id, g.name] as const));
+  // ?tab=fleet|groups; a group's page is ?tab=groups&group=<id> (groupHref).
+  const tab: AgentsTab = searchParams.get("tab") === "groups" ? "groups" : "fleet";
+  const groupParam = tab === "groups" ? searchParams.get("group") : null;
+  // A link to another tab or group (a group's name in the drawer) leaves the drawer: close it.
+  const shownAt = useRef(`${tab}:${groupParam ?? ""}`);
+  useEffect(() => {
+    const at = `${tab}:${groupParam ?? ""}`;
+    if (at === shownAt.current) return;
+    shownAt.current = at;
+    setSelectedId(null);
+  }, [tab, groupParam]);
+
+  function showTab(next: AgentsTab, group: string | null = null) {
+    setSearchParams((prev) => {
+      prev.set("tab", next);
+      prev.delete("agent");
+      if (group !== null) prev.set("group", group);
+      else prev.delete("group");
+      return prev;
+    });
+  }
   const list = agents ?? [];
   const pending = list.filter((a) => a.approval === "pending");
   const selected = list.find((a) => a.id === selectedId) ?? null;
@@ -2193,117 +2225,136 @@ export function AgentsPage() {
       </PageHeader>
       {error && <p className="text-sm text-danger">{error}</p>}
 
-      <PendingApprovalSection pending={pending} onChanged={() => void reload()} />
+      <AgentsTabs tab={tab} onChange={(t) => showTab(t)} />
 
-      {canWrite && sel.sel.size > 0 && (
-        <SelectionBar
-          count={sel.sel.size}
-          label="retire permanently"
-          confirm={sel.confirm}
-          setConfirm={sel.setConfirm}
-          onDelete={() => void retireSelected()}
-          onClear={sel.clear}
-          busy={bulkBusy}
-          warning={orphanWarning(bulkOrphans)}
-        />
+      {tab === "groups" && (
+        <div role="tabpanel" id="agents-tabpanel-groups" aria-labelledby="agents-tab-groups">
+          <GroupsTab
+            groups={groups}
+            selectedId={groupParam}
+            onSelect={(id) => showTab("groups", id)}
+            onOpenAgent={setSelectedId}
+            onAgentsChanged={() => void reload()}
+          />
+        </div>
       )}
 
-      <Card>
-        <Table>
-          <TableHeader>
-            <TableRow>
-              {canWrite && (
-                <TableHead className="w-8">
-                  <input
-                    type="checkbox"
-                    className="h-3.5 w-3.5 accent-accent"
-                    checked={list.length > 0 && list.every((a) => sel.sel.has(a.id))}
-                    onChange={() => sel.toggleAll(list.map((a) => a.id))}
-                  />
-                </TableHead>
-              )}
-              <TableHead>Hostname</TableHead>
-              <TableHead>Memo</TableHead>
-              <TableHead>Platform</TableHead>
-              <TableHead>Sensors</TableHead>
-              <TableHead>Last seen</TableHead>
-              <TableHead>Status</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {list.map((a) => (
-              <TableRow key={a.id} className="cursor-pointer" onClick={() => setSelectedId(a.id)}>
-                {canWrite && (
-                  <TableCell onClick={(e) => e.stopPropagation()}>
-                    <input
-                      type="checkbox"
-                      className="h-3.5 w-3.5 accent-accent"
-                      checked={sel.sel.has(a.id)}
-                      onChange={() => sel.toggle(a.id)}
-                    />
-                  </TableCell>
-                )}
-                <TableCell className="max-w-64 font-medium wrap-anywhere">
-                  <InertText value={a.hostname} />
-                  <AgentTags agent={a} groupNames={groupNames} />
-                  {reenrollOpen(a) && (
-                    <div className="text-[11px] font-normal text-warning" title={localDateTime(a.reenrollUntil)}>
-                      re-enrollment open until {clockTime(a.reenrollUntil)}
-                    </div>
-                  )}
-                </TableCell>
-                <TableCell className="max-w-40 truncate text-muted">
-                  <InertText value={a.memo ?? "—"} />
-                </TableCell>
-                <TableCell className="text-muted">
-                  <InertText value={a.platform} /> · v<InertText value={a.version} />
-                </TableCell>
-                <TableCell className="max-w-96">
-                  <span className="flex flex-col gap-1">
-                    {a.sensors.length === 0 && <span className="text-faint">—</span>}
-                    {a.sensors.map((s) => (
-                      <span key={s.id} className="flex min-w-0 items-center gap-2">
-                        <Badge variant={s.enabled ? "outline" : "default"} className="shrink-0 font-mono text-[10px]">
-                          {s.kind}
-                        </Badge>
-                        <SensorStateLine sensor={s} lastSeenAt={a.lastSeenAt} />
-                      </span>
-                    ))}
-                  </span>
-                </TableCell>
-                <TableCell className="text-muted">
-                  {a.lastSeenAt ? timeAgo(a.lastSeenAt) : "never"}
-                </TableCell>
-                <TableCell>
-                  <OnlineDot agent={a} />
-                </TableCell>
-              </TableRow>
-            ))}
-          </TableBody>
-        </Table>
-        {list.length === 0 && (
-          <p className="p-5 text-sm text-faint">
-            {loading && !agents
-              ? "Loading agents…"
-              : canWrite
-                ? "No agents enrolled — use Add agent to get an install one-liner."
-                : "No agents enrolled."}
-          </p>
-        )}
-      </Card>
+      {tab === "fleet" && (
+        <div role="tabpanel" id="agents-tabpanel-fleet" aria-labelledby="agents-tab-fleet" className="space-y-4">
+          <PendingApprovalSection pending={pending} onChanged={() => void reload()} />
 
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        <ReleasesCard />
-        <SigningKeysCard />
-        <div className="lg:col-span-2">
-          <CodeSigningCard />
+          {canWrite && sel.sel.size > 0 && (
+            <SelectionBar
+              count={sel.sel.size}
+              label="retire permanently"
+              confirm={sel.confirm}
+              setConfirm={sel.setConfirm}
+              onDelete={() => void retireSelected()}
+              onClear={sel.clear}
+              busy={bulkBusy}
+              warning={orphanWarning(bulkOrphans)}
+            />
+          )}
+
+          <Card>
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  {canWrite && (
+                    <TableHead className="w-8">
+                      <input
+                        type="checkbox"
+                        className="h-3.5 w-3.5 accent-accent"
+                        checked={list.length > 0 && list.every((a) => sel.sel.has(a.id))}
+                        onChange={() => sel.toggleAll(list.map((a) => a.id))}
+                      />
+                    </TableHead>
+                  )}
+                  <TableHead>Hostname</TableHead>
+                  <TableHead>Memo</TableHead>
+                  <TableHead>Platform</TableHead>
+                  <TableHead>Sensors</TableHead>
+                  <TableHead>Last seen</TableHead>
+                  <TableHead>Status</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {list.map((a) => (
+                  <TableRow key={a.id} className="cursor-pointer" onClick={() => setSelectedId(a.id)}>
+                    {canWrite && (
+                      <TableCell onClick={(e) => e.stopPropagation()}>
+                        <input
+                          type="checkbox"
+                          className="h-3.5 w-3.5 accent-accent"
+                          checked={sel.sel.has(a.id)}
+                          onChange={() => sel.toggle(a.id)}
+                        />
+                      </TableCell>
+                    )}
+                    <TableCell className="max-w-64 font-medium wrap-anywhere">
+                      <InertText value={a.hostname} />
+                      <AgentTags agent={a} groupNames={groupNames} />
+                      {reenrollOpen(a) && (
+                        <div className="text-[11px] font-normal text-warning" title={localDateTime(a.reenrollUntil)}>
+                          re-enrollment open until {clockTime(a.reenrollUntil)}
+                        </div>
+                      )}
+                    </TableCell>
+                    <TableCell className="max-w-40 truncate text-muted">
+                      <InertText value={a.memo ?? "—"} />
+                    </TableCell>
+                    <TableCell className="text-muted">
+                      <InertText value={a.platform} /> · v<InertText value={a.version} />
+                    </TableCell>
+                    <TableCell className="max-w-96">
+                      <span className="flex flex-col gap-1">
+                        {a.sensors.length === 0 && <span className="text-faint">—</span>}
+                        {a.sensors.map((s) => (
+                          <span key={s.id} className="flex min-w-0 items-center gap-2">
+                            <Badge variant={s.enabled ? "outline" : "default"} className="shrink-0 font-mono text-[10px]">
+                              {s.kind}
+                            </Badge>
+                            <SensorStateLine sensor={s} lastSeenAt={a.lastSeenAt} />
+                          </span>
+                        ))}
+                      </span>
+                    </TableCell>
+                    <TableCell className="text-muted">
+                      {a.lastSeenAt ? timeAgo(a.lastSeenAt) : "never"}
+                    </TableCell>
+                    <TableCell>
+                      <OnlineDot agent={a} />
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+            {list.length === 0 && (
+              <p className="p-5 text-sm text-faint">
+                {loading && !agents
+                  ? "Loading agents…"
+                  : canWrite
+                    ? "No agents enrolled — use Add agent to get an install one-liner."
+                    : "No agents enrolled."}
+              </p>
+            )}
+          </Card>
+
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+            <ReleasesCard />
+            <SigningKeysCard />
+            <div className="lg:col-span-2">
+              <CodeSigningCard />
+            </div>
+          </div>
         </div>
-      </div>
+      )}
 
       <AddAgentDialog open={addOpen} onOpenChange={setAddOpen} />
       <AgentDrawer
         agent={selected}
         agents={list}
+        groups={groups.data}
         groupNames={groupNames}
         onClose={() => {
           setSelectedId(null);
@@ -2317,8 +2368,49 @@ export function AgentsPage() {
             );
           }
         }}
-        onChanged={() => void reload()}
+        onChanged={() => {
+          void reload();
+          void groups.reload();
+        }}
       />
     </section>
+  );
+}
+
+type AgentsTab = "fleet" | "groups";
+
+/** The page's two tabs: the fleet, and the groups. */
+function AgentsTabs({ tab, onChange }: { tab: AgentsTab; onChange: (t: AgentsTab) => void }) {
+  const tabs: readonly { id: AgentsTab; label: string }[] = [
+    { id: "fleet", label: "Fleet" },
+    { id: "groups", label: "Groups" },
+  ];
+  return (
+    <div role="tablist" aria-label="Agents" className="flex gap-1 border-b border-border">
+      {tabs.map((t) => (
+        <button
+          key={t.id}
+          type="button"
+          role="tab"
+          id={`agents-tab-${t.id}`}
+          aria-selected={tab === t.id}
+          aria-controls={`agents-tabpanel-${t.id}`}
+          tabIndex={tab === t.id ? 0 : -1}
+          onClick={() => onChange(t.id)}
+          onKeyDown={(e) => {
+            if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
+            const next = tab === "fleet" ? "groups" : "fleet";
+            onChange(next);
+            document.getElementById(`agents-tab-${next}`)?.focus();
+          }}
+          className={cn(
+            "-mb-px cursor-pointer border-b-2 px-3 py-1.5 text-sm transition-colors focus-visible:outline-2 focus-visible:outline-accent",
+            tab === t.id ? "border-accent text-foreground" : "border-transparent text-muted hover:text-foreground",
+          )}
+        >
+          {t.label}
+        </button>
+      ))}
+    </div>
   );
 }

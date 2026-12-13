@@ -11,6 +11,7 @@ import {
   ApiError,
   downloadCloudFile,
   errorText,
+  MemberRefusedError,
   SensorsChangedError,
   setUnauthorizedHandler,
   StepUpRequiredError,
@@ -350,5 +351,116 @@ describe("listAgentSummaries", () => {
   it("refuses an answer of another shape", async () => {
     stubAnswer(200, [{ ...summary, approval: "maybe" }]);
     await expect(api.listAgentSummaries()).rejects.toThrow("The server's answer was not understood.");
+  });
+});
+
+describe("agent groups", () => {
+  const group = {
+    id: "agg_abcdefabcdef",
+    name: "web tier",
+    description: null,
+    version: 3,
+    sensors: [{ id: "ags_abcdefabcdef", kind: "ssh", enabled: true, config: { port: 2222 } }],
+    memberCount: 2,
+    createdAt: "2026-12-13T08:00:00.000Z",
+    updatedAt: "2026-12-13T08:00:00.000Z",
+  };
+  const refused = (i: number) => ({
+    agentId: `agt_${i}`,
+    hostname: `host-${i}.example.test`,
+    error: "port_clash",
+    message: `sensors.0 and sensors.0 of group web tier both listen on port 2222`,
+  });
+
+  it("reads, creates, saves and deletes a group through its routes", async () => {
+    let fetch = stubAnswer(200, { group, members: [], personaWarnings: [], extra: "dropped" });
+    await expect(api.getAgentGroup("agg_abcdefabcdef")).resolves.toEqual({ group, members: [], personaWarnings: [] });
+    let [url, init] = fetch.mock.calls[0] as unknown as [string, RequestInit | undefined];
+    expect(url).toBe("/api/v1/agent-groups/agg_abcdefabcdef");
+
+    fetch = stubAnswer(201, { group });
+    await expect(api.createAgentGroup({ name: "web tier", description: "dmz", sensors: [] })).resolves.toEqual(group);
+    [url, init] = fetch.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("/api/v1/agent-groups");
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(String(init.body))).toEqual({ name: "web tier", description: "dmz", sensors: [] });
+
+    fetch = stubAnswer(200, { group: { ...group, version: 4 }, changedMembers: ["agt_1"] });
+    const sensors = [{ id: "ags_abcdefabcdef", kind: "ssh", enabled: true, config: { port: 2200 } }];
+    await expect(api.saveAgentGroup("agg_abcdefabcdef", { name: "web", sensors, version: 3 })).resolves.toEqual({
+      group: { ...group, version: 4 },
+      changedMembers: ["agt_1"],
+    });
+    [url, init] = fetch.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("/api/v1/agent-groups/agg_abcdefabcdef");
+    expect(init.method).toBe("PUT");
+    expect(JSON.parse(String(init.body))).toEqual({ name: "web", sensors, version: 3 });
+
+    fetch = stubAnswer(200, { ok: true });
+    await api.deleteAgentGroup("agg_abcdefabcdef");
+    [url, init] = fetch.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("/api/v1/agent-groups/agg_abcdefabcdef");
+    expect(init.method).toBe("DELETE");
+  });
+
+  it("adds members and removes one", async () => {
+    let fetch = stubAnswer(200, { ok: true, added: ["agt_1"] });
+    await expect(api.addGroupMembers("agg_abcdefabcdef", ["agt_1", "agt_2"])).resolves.toEqual({ added: ["agt_1"] });
+    let [url, init] = fetch.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("/api/v1/agent-groups/agg_abcdefabcdef/members");
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(String(init.body))).toEqual({ agentIds: ["agt_1", "agt_2"] });
+
+    fetch = stubAnswer(200, { ok: true });
+    await api.removeGroupMember("agg_abcdefabcdef", "agt_1");
+    [url, init] = fetch.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("/api/v1/agent-groups/agg_abcdefabcdef/members/agt_1");
+    expect(init.method).toBe("DELETE");
+  });
+
+  it("a member add refused on its members throws MemberRefusedError with them", async () => {
+    stubAnswer(409, {
+      error: "member_refused",
+      message: "2 member(s) would break a rule; nothing was changed",
+      members: [refused(1), refused(2)],
+    });
+    const err = await api.addGroupMembers("agg_abcdefabcdef", ["agt_1", "agt_2"]).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(MemberRefusedError);
+    expect(err).toBeInstanceOf(ApiError);
+    expect((err as MemberRefusedError).members).toEqual([refused(1), refused(2)]);
+    expect(errorText(err)).toBe("2 member(s) would break a rule; nothing was changed");
+  });
+
+  it("a group save refused on its members, or because it changed, is told apart", async () => {
+    stubAnswer(409, { error: "member_refused", message: "1 member(s) would break a rule; nothing was changed", members: [refused(1)] });
+    const members = await api.saveAgentGroup("agg_abcdefabcdef", { sensors: [], version: 3 }).catch((e: unknown) => e);
+    expect(members).toBeInstanceOf(MemberRefusedError);
+    expect((members as MemberRefusedError).members).toEqual([refused(1)]);
+
+    stubAnswer(409, {
+      error: "sensors_changed",
+      message: "This group was changed since you loaded it (version 3, now 5): load it again, then make your change.",
+      version: 5,
+    });
+    const changed = await api.saveAgentGroup("agg_abcdefabcdef", { sensors: [], version: 3 }).catch((e: unknown) => e);
+    expect(changed).toBeInstanceOf(SensorsChangedError);
+    expect((changed as SensorsChangedError).current).toBe(5);
+  });
+
+  it("keeps the refused members it can read, and any other refusal stays an ApiError", async () => {
+    stubAnswer(409, {
+      error: "member_refused",
+      message: "2 member(s) would break a rule; nothing was changed",
+      members: [refused(1), { agentId: 7 }],
+    });
+    const err = await api.addGroupMembers("agg_abcdefabcdef", ["agt_1"]).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(MemberRefusedError);
+    expect((err as MemberRefusedError).members).toEqual([refused(1)]);
+
+    stubAnswer(409, { error: "agent_in_group", message: "1 agent(s) are in another group", agents: ["agt_1"] });
+    const other = await api.addGroupMembers("agg_abcdefabcdef", ["agt_1"]).catch((e: unknown) => e);
+    expect(other).toBeInstanceOf(ApiError);
+    expect(other).not.toBeInstanceOf(MemberRefusedError);
+    expect((other as ApiError).code).toBe("agent_in_group");
   });
 });

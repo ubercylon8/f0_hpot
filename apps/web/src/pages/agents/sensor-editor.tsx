@@ -1,14 +1,30 @@
 // Copyright 2026 The f0_hpot Authors
 // SPDX-License-Identifier: Apache-2.0
 
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
-import { mergeSensorConfig, personaConflict, sensorKindSchema, type HostSensor } from "@f0/deception-shared";
+import { mergeSensorConfig, personaConflict, type HostSensor } from "@f0/deception-shared";
 import { toast } from "sonner";
-import { api, ApiError, errorText, SensorsChangedError, type TokenListRow } from "../../api.js";
+import {
+  api,
+  ApiError,
+  errorText,
+  MemberRefusedError,
+  SensorsChangedError,
+  type AgentGroup,
+  type SensorSave,
+  type TokenListRow,
+} from "../../api.js";
 import { InertText } from "@/lib/inert-text";
 import { NO_HOST_WRITE_RECORD } from "@/lib/host-writes";
-import { clashIssues, personaWarningText, portFieldIssue, sensorsChangedText } from "@/lib/fleet";
+import {
+  clashIssues,
+  editorKinds,
+  memberRefusalLines,
+  personaWarningText,
+  portFieldIssue,
+  sensorsChangedText,
+} from "@/lib/fleet";
 import { ConfirmButton } from "@/components/ConfirmButton";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -108,32 +124,87 @@ export function groupHref(groupId: string): string {
   return `/agents?tab=groups&group=${encodeURIComponent(groupId)}`;
 }
 
-export function SensorEditor({
-  agentId,
-  platform,
-  initial,
-  sensorsVersion,
-  groupNames,
-  onDone,
+/**
+ * A group change refused on its members (409 member_refused): the API's
+ * sentence (it counts every refused member), then one line per member it
+ * named, each host name cut and shown inert.
+ */
+export function MemberRefusalNote({
+  refusal,
+  id,
+  verb = "Not saved",
 }: {
-  agentId: string;
-  /** The agent's platform (`windows/amd64`): winlog is offered for a Windows agent only. */
-  platform: string;
-  /** Every sensor of the agent, its own and its group's (shown read-only), in delivery order. */
-  initial: readonly EditorSensor[];
-  /** The version `initial` was read at: the save names it. Absent from an older API. */
-  sensorsVersion: number | undefined;
-  /** Each group's name, by id; a group not in it is named by its id. */
-  groupNames: ReadonlyMap<string, string>;
-  onDone: () => void;
+  refusal: MemberRefusedError;
+  id?: string;
+  /** What did not happen: "Not saved", "Not added". */
+  verb?: string;
 }) {
-  const [loaded, setLoaded] = useState<Loaded>(() => loadedFrom(initial, sensorsVersion));
+  return (
+    <div id={id} role="alert" tabIndex={-1} className="space-y-1 text-xs text-danger" data-testid="member-refused">
+      <p className="wrap-anywhere">
+        {verb}: <InertText value={refusal.detail} />
+      </p>
+      <ul className="list-disc space-y-0.5 pl-4">
+        {memberRefusalLines(refusal.members).map((line, i) => (
+          <li key={i} className="wrap-anywhere">
+            <InertText value={line} />
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+/** Whose sensors the editor holds, and what it needs to save them and read them again. */
+type EditorTarget =
+  | {
+      mode?: "agent";
+      agentId: string;
+      /** The agent's platform (`windows/amd64`): winlog is offered for a Windows agent only. */
+      platform: string;
+      /** The version `initial` was read at: the save names it. Absent from an older API. */
+      sensorsVersion: number | undefined;
+    }
+  | {
+      /** A group's profile: every row is the group's own; the save names the group's version. */
+      mode: "group";
+      groupId: string;
+      /** The group's version `initial` was read at. */
+      version: number;
+      /** The group's name and description as edited beside the profile (`header`): saved with it. */
+      fields: { name: string; description: string };
+      /** Shown above the sensors: the name and description fields. */
+      header?: ReactNode;
+      /** The group as read again by "Load current", for the fields beside the profile. */
+      onLoaded: (group: AgentGroup) => void;
+    };
+
+export function SensorEditor(
+  props: {
+    /** In agent mode every sensor of the agent, its own and its group's (shown read-only); in group mode its profile. In delivery order. */
+    initial: readonly EditorSensor[];
+    /** Each group's name, by id; a group not in it is named by its id. */
+    groupNames: ReadonlyMap<string, string>;
+    /** The kinds offered for a row (editorKinds of the mode by default); a row that holds another keeps it. */
+    kinds?: readonly string[];
+    onDone: () => void;
+  } & EditorTarget,
+) {
+  const { initial, groupNames, onDone } = props;
+  const groupMode = props.mode === "group";
+  const platform = props.mode === "group" ? undefined : props.platform;
+  const kinds = props.kinds ?? editorKinds(groupMode ? "group" : "agent");
+  const [loaded, setLoaded] = useState<Loaded>(() =>
+    loadedFrom(initial, props.mode === "group" ? props.version : props.sensorsVersion),
+  );
   const { group, version, undelivered } = loaded;
   const [rows, setRows] = useState<SensorRowState[]>(loaded.rows);
   const [busy, setBusy] = useState(false);
   const [refusal, setRefusal] = useState<Refusal | null>(null);
-  // The version the API holds after someone else's save (409 sensors_changed): this edit is stale until reloaded.
-  const [changedTo, setChangedTo] = useState<number | null>(null);
+  // Someone else saved since this edit was loaded (409 sensors_changed): what to say; the edit is stale until reloaded.
+  const [changed, setChanged] = useState<string | null>(null);
+  // A group save some member would break a rule by: shown under the save button until the next save.
+  const [membersRefused, setMembersRefused] = useState<MemberRefusedError | null>(null);
   const tokens = useFileTokens();
   const adTokens = useAdTokens();
   const base = useId();
@@ -142,6 +213,7 @@ export function SensorEditor({
   const fieldId = (i: number, field: FieldKey) => `${base}-s${i}-${field.replace(/\./g, "-")}`;
   const issueId = (i: number) => fieldId(i, "issue");
   const refusalId = `${base}-refusal`;
+  const membersRefusedId = `${base}-members-refused`;
   const groupName = (id: string) => groupNames.get(id) ?? id;
   // A port two sensors would bind (the group's too), and a port that is no port: at the own sensor's port field.
   const clashes = clashIssues(
@@ -182,7 +254,7 @@ export function SensorEditor({
     const id = focusNext.current;
     focusNext.current = null;
     if (id) document.getElementById(id)?.focus();
-  }, [refusal]);
+  }, [refusal, membersRefused]);
 
   function change(next: SensorRowState[]) {
     setRows(next);
@@ -207,19 +279,59 @@ export function SensorEditor({
     });
   }
 
-  /** Replace the form with the agent's sensors as the API holds them now (after someone else's save). */
+  /** The sensors and their version as the API holds them now; null when the agent or group is gone. */
+  async function readCurrent(): Promise<{ sensors: readonly EditorSensor[]; version: number | undefined } | null> {
+    if (props.mode === "group") {
+      try {
+        const fresh = await api.getAgentGroup(props.groupId);
+        props.onLoaded(fresh.group);
+        return { sensors: fresh.group.sensors, version: fresh.group.version };
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 404) return null;
+        throw err;
+      }
+    }
+    const { agentId } = props;
+    const fresh = (await api.listAgents()).find((a) => a.id === agentId);
+    return fresh === undefined ? null : { sensors: fresh.sensors, version: fresh.sensorsVersion };
+  }
+
+  /** Save the rows: the agent's own sensors, or the group's profile with its name and description. Answers what to say. */
+  async function send(sensors: SensorSave[]): Promise<string> {
+    if (props.mode === "group") {
+      const { changedMembers } = await api.saveAgentGroup(props.groupId, {
+        name: props.fields.name,
+        description: props.fields.description,
+        sensors,
+        // The version this edit was loaded at: the group's own, or the one "Load current" read.
+        version: version ?? props.version,
+      });
+      const n = changedMembers.length;
+      return n === 0
+        ? "Group saved: no member's sensors changed"
+        : `Group saved: ${n} member${n === 1 ? "" : "s"} pick${n === 1 ? "s" : ""} up the change on the next heartbeat`;
+    }
+    await api.setAgentSensors(props.agentId, sensors, version);
+    return "Sensor config deployed — agent picks it up on next heartbeat";
+  }
+
+  /** Replace the form with the sensors as the API holds them now (after someone else's save). */
   async function loadCurrent() {
     setBusy(true);
     try {
-      const fresh = (await api.listAgents()).find((a) => a.id === agentId);
-      if (fresh === undefined) {
-        setRefusal({ row: null, field: null, message: "This agent was retired meanwhile: there is nothing to edit." });
+      const fresh = await readCurrent();
+      if (fresh === null) {
+        const gone = groupMode
+          ? "This group was deleted meanwhile: there is nothing to edit."
+          : "This agent was retired meanwhile: there is nothing to edit.";
+        setRefusal({ row: null, field: null, message: gone });
         return;
       }
-      const next = loadedFrom(fresh.sensors, fresh.sensorsVersion);
+      const next = loadedFrom(fresh.sensors, fresh.version);
       setLoaded(next);
       setRows(next.rows);
-      setChangedTo(null);
+      setChanged(null);
+      setMembersRefused(null);
       setRefusal(null);
     } catch (err) {
       toast.error(`The current sensors could not be read: ${errorText(err)}`);
@@ -230,9 +342,9 @@ export function SensorEditor({
 
   async function save() {
     setBusy(true);
+    setMembersRefused(null);
     try {
-      await api.setAgentSensors(
-        agentId,
+      const said = await send(
         rows.map((r) => ({
           // A kept sensor names its id, so the API keeps it, and the agent keeps it running when it is unchanged.
           ...(r.id !== undefined ? { id: r.id } : {}),
@@ -258,16 +370,20 @@ export function SensorEditor({
             ...(fieldsFor(r.kind).includes("banner") ? { banner: r.banner } : {}),
           }),
         })),
-        version,
       );
-      toast.success("Sensor config deployed — agent picks it up on next heartbeat");
+      toast.success(said);
       onDone();
     } catch (err) {
       // 409 breadcrumb_path: a sensor would use a live breadcrumb's file; the
       // API names the sensor's path field, as a 400 names its field.
       if (err instanceof SensorsChangedError) {
         // Nothing of this save was written; the edit stays until the operator loads the current sensors.
-        setChangedTo(err.current);
+        // A group's is said in the API's words (they name both versions).
+        setChanged(groupMode ? err.detail : sensorsChangedText(err.current));
+      } else if (err instanceof MemberRefusedError) {
+        // Nothing changed on any member; the edit stays, the refused members are listed under the save.
+        focusNext.current = membersRefusedId;
+        setMembersRefused(err);
       } else if (err instanceof ApiError && err.status === 409 && err.code === "agent_too_old") {
         // "sensors.<i>: …": a planted_credential sensor added or changed on
         // an agent that has reported no host-write record. Said at its path.
@@ -320,6 +436,7 @@ export function SensorEditor({
 
   return (
     <div className="space-y-2 rounded-md border border-border bg-background p-3">
+      {props.mode === "group" && props.header}
       {rows.map((r, i) => {
         const fields = fieldsFor(r.kind);
         const issue = issues[i];
@@ -337,8 +454,8 @@ export function SensorEditor({
                 onChange={(e) => changeKind(i, e.target.value)}
                 className={`${selectClass} w-40`}
               >
-                {sensorKindSchema.options.map((k) => {
-                  const offer = kindOffer(k, platform);
+                {(kinds.includes(r.kind) ? kinds : [...kinds, r.kind]).map((k) => {
+                  const offer = kindOffer(k, platform ?? "");
                   // A kind the agent cannot run is listed, disabled, with why (a row that already holds it stays selectable).
                   return (
                     <option key={k} value={k} disabled={!offer.offered && k !== r.kind} title={offer.reason ?? undefined}>
@@ -440,8 +557,8 @@ export function SensorEditor({
                 remove
               </Button>
             </div>
-            {r.kind === "winlog" && !kindOffer(r.kind, platform).offered && (
-              <p className="pl-2 text-xs text-warning">{kindOffer(r.kind, platform).reason}</p>
+            {r.kind === "winlog" && !kindOffer(r.kind, platform ?? "").offered && (
+              <p className="pl-2 text-xs text-warning">{kindOffer(r.kind, platform ?? "").reason}</p>
             )}
             {r.advanced && (
               <div className="flex flex-wrap items-center gap-2 pl-2 text-xs text-faint">
@@ -574,9 +691,11 @@ export function SensorEditor({
           editor and open it again to try again.
         </p>
       )}
-      {changedTo !== null && (
+      {changed !== null && (
         <div role="alert" className="space-y-2 rounded-md border border-warning/30 bg-warning-dim p-2.5 text-xs" data-testid="sensors-changed">
-          <p className="text-warning">{sensorsChangedText(changedTo)}</p>
+          <p className="text-warning wrap-anywhere">
+            <InertText value={changed} />
+          </p>
           <ConfirmButton
             label="Load current sensors"
             confirmLabel="confirm — replaces your edit here"
@@ -620,27 +739,30 @@ export function SensorEditor({
           // silently disabling every honeypot on that host. Make it a
           // deliberate act rather than a stray click.
           <ConfirmButton
-            label={group.length > 0 ? "remove all own sensors" : "remove all sensors"}
+            label={groupMode ? "save with no sensors" : group.length > 0 ? "remove all own sensors" : "remove all sensors"}
             confirmLabel={
-              group.length > 0
-                ? "confirm — disables this agent's own sensors (its group's stay)"
-                : "confirm — disables every sensor on this agent"
+              groupMode
+                ? "confirm — stops this group's sensors on every member (their own stay)"
+                : group.length > 0
+                  ? "confirm — disables this agent's own sensors (its group's stay)"
+                  : "confirm — disables every sensor on this agent"
             }
             busy={busy}
-            disabled={changedTo !== null}
+            disabled={changed !== null}
             onConfirm={() => void save()}
           />
         ) : (
           <Button
             size="sm"
-            disabled={busy || blocked || changedTo !== null}
+            disabled={busy || blocked || changed !== null}
             aria-describedby={blocked ? `${base}-blocked` : undefined}
             onClick={() => void save()}
           >
-            {busy ? "deploying…" : "save & deploy"}
+            {busy ? "deploying…" : groupMode ? "save group" : "save & deploy"}
           </Button>
         )}
       </div>
+      {membersRefused !== null && <MemberRefusalNote refusal={membersRefused} id={membersRefusedId} />}
       {blocked && (
         // Where the save is blocked, said in the page's flow and reachable
         // by Tab: each issue is a button that moves focus to its field.

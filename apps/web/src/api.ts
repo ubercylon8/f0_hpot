@@ -3,10 +3,17 @@ const BASE = "/api/v1";
 const LEGACY_KEY_STORAGE = "f0_api_key";
 
 export type { DashboardStats } from "@f0/deception-shared";
-import type { z } from "zod";
+import { z } from "zod";
 import {
+  agentGroupDetailSchema,
   agentGroupListSchema,
+  agentGroupSchema,
   agentSummarySchema,
+  memberRefusalSchema,
+  type agentGroupInputSchema,
+  type agentGroupSaveSchema,
+  type AgentGroupDetail,
+  type MemberRefusal,
   TOKEN_LIST_PAGE_MAX,
   tokenListQuerySchema,
   type AgentApproval,
@@ -158,6 +165,53 @@ export class SensorsChangedError extends ApiError {
     this.current = current;
   }
 }
+
+/**
+ * A group change refused on its members (409 member_refused): a profile
+ * save or a member add any member would break a rule by, and nothing was
+ * changed on any member. `members` are the refused members the API named
+ * (at most 20; its message counts them all), each with its reason.
+ */
+export class MemberRefusedError extends ApiError {
+  readonly members: readonly MemberRefusal[];
+  constructor(message: string, members: readonly MemberRefusal[], body: Readonly<Record<string, unknown>>) {
+    super(409, message, "member_refused", null, body);
+    this.name = "MemberRefusedError";
+    this.members = members;
+  }
+}
+
+/**
+ * `err` as the group routes' refusals are told apart: 409 member_refused as
+ * MemberRefusedError (with each named member it can read: one of another
+ * shape is left out, the message still counts it), 409 sensors_changed
+ * with the group's current `version` as SensorsChangedError; anything else
+ * as it came.
+ */
+function groupRefusal(err: unknown): unknown {
+  if (!(err instanceof ApiError) || err.status !== 409) return err;
+  if (err.code === "member_refused") {
+    const listed = err.body["members"];
+    const members = (Array.isArray(listed) ? listed : []).flatMap((m: unknown) => {
+      const one = memberRefusalSchema.safeParse(m);
+      return one.success ? [one.data] : [];
+    });
+    return new MemberRefusedError(err.detail, members, err.body);
+  }
+  const current = err.body["version"];
+  if (err.code === "sensors_changed" && typeof current === "number" && Number.isSafeInteger(current) && current >= 1) {
+    return new SensorsChangedError(err.detail, current, err.body);
+  }
+  return err;
+}
+
+/**
+ * A new group as POST /agent-groups takes it (the shared schema's input);
+ * its sensors as the editor sends an agent's (SensorSave), checked by the API.
+ */
+export type AgentGroupCreate = Omit<z.input<typeof agentGroupInputSchema>, "sensors"> & { sensors?: readonly SensorSave[] };
+/** A group save as PUT /agent-groups/:id takes it: the fields that change, and the version it was edited from. */
+export type AgentGroupSaveInput = Omit<z.input<typeof agentGroupSaveSchema>, "sensors"> & { sensors?: readonly SensorSave[] };
 
 /**
  * A failure in words for the page: the API's own message (`detail`, without
@@ -365,7 +419,7 @@ export type TokenListQueryInput = Omit<z.input<typeof tokenListQuerySchema>, "li
 /** The tokens one page of a picker's read asks for: the API's most. */
 const TOKEN_PICKER_PAGE = TOKEN_LIST_PAGE_MAX;
 
-export type { AgentSummary, EnrollApproval, TokenListRow };
+export type { AgentGroup, AgentGroupDetail, AgentSummary, EnrollApproval, MemberRefusal, TokenListRow };
 
 export type { Breadcrumb, BreadcrumbAbandon, BreadcrumbPlant, BreadcrumbReveal, HostWriteStatus, IncidentBreadcrumb };
 
@@ -710,6 +764,9 @@ function queryString(params: Record<string, string | readonly string[] | undefin
 const knownNetworkListSchema = knownNetworkSchema.array();
 const suppressionListSchema = suppressionSchema.array();
 const agentSummaryListSchema = agentSummarySchema.array();
+/** A group write's answer: the group as it now is (and, for a save, the members whose sensors changed). */
+const groupAnswerSchema = z.object({ group: agentGroupSchema });
+const groupSaveAnswerSchema = groupAnswerSchema.extend({ changedMembers: z.array(z.string()) });
 
 /** A retirement's answer (DELETE, reject): how many breadcrumbs it orphaned; null when that is missing or not a count. */
 function retiredAnswer(r: unknown): { breadcrumbsOrphaned: number | null } {
@@ -922,6 +979,55 @@ export const api = {
   /** Every agent group, by name: their names, for the agents that run a group's sensors. */
   listAgentGroups: async (): Promise<AgentGroup[]> =>
     parsedAnswer(agentGroupListSchema, await request<unknown>("/agent-groups")).groups,
+  /** One group: its profile, its members, and the members whose sensors would present two operating systems. */
+  getAgentGroup: async (id: string): Promise<AgentGroupDetail> =>
+    parsedAnswer(agentGroupDetailSchema, await request<unknown>(`/agent-groups/${encodeURIComponent(id)}`)),
+  /** A new group (agents:write). Throws ApiError `group_name_taken`, `too_many_groups`, or a profile refusal, in the API's words. */
+  createAgentGroup: async (input: AgentGroupCreate): Promise<AgentGroup> =>
+    parsedAnswer(groupAnswerSchema, await request<unknown>("/agent-groups", { method: "POST", body: JSON.stringify(input) }))
+      .group,
+  /**
+   * Save a group's name, description or profile (agents:write) from the
+   * `version` it was loaded at. Answers the group and the members whose
+   * sensors changed. Throws SensorsChangedError (someone saved since),
+   * MemberRefusedError (a member would break a rule; nothing changed on
+   * any), and ApiError for any other refusal, in the API's words.
+   */
+  saveAgentGroup: async (id: string, save: AgentGroupSaveInput): Promise<{ group: AgentGroup; changedMembers: string[] }> => {
+    try {
+      return parsedAnswer(
+        groupSaveAnswerSchema,
+        await request<unknown>(`/agent-groups/${encodeURIComponent(id)}`, { method: "PUT", body: JSON.stringify(save) }),
+      );
+    } catch (err) {
+      throw groupRefusal(err);
+    }
+  },
+  /** Delete a group (agents:write). Throws ApiError 409 `group_not_empty` while it has members. */
+  deleteAgentGroup: (id: string) => request<{ ok: boolean }>(`/agent-groups/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  /**
+   * Add agents to a group (agents:write): each is given the group's sensors.
+   * Answers the ones added (one already a member is skipped). Throws
+   * MemberRefusedError when any would break a rule (none is added), and
+   * ApiError `agent_in_group`, `agent_not_found`, `profile_token_invalid`.
+   */
+  addGroupMembers: async (id: string, agentIds: readonly string[]): Promise<{ added: string[] }> => {
+    try {
+      const r = await request<unknown>(`/agent-groups/${encodeURIComponent(id)}/members`, {
+        method: "POST",
+        body: JSON.stringify({ agentIds }),
+      });
+      const added = typeof r === "object" && r !== null ? (r as { added?: unknown }).added : undefined;
+      return { added: Array.isArray(added) ? added.filter((a): a is string => typeof a === "string") : [] };
+    } catch (err) {
+      throw groupRefusal(err);
+    }
+  },
+  /** Take an agent out of a group (agents:write): its group sensors stop on that host; its own stay. */
+  removeGroupMember: (id: string, agentId: string) =>
+    request<{ ok: boolean }>(`/agent-groups/${encodeURIComponent(id)}/members/${encodeURIComponent(agentId)}`, {
+      method: "DELETE",
+    }),
   /**
    * Approve an agent waiting for approval (agents:write): its next heartbeat
    * is given its sensors, deployments and breadcrumb files. A console

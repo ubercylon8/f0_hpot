@@ -6,7 +6,7 @@
 // saved first, and a group change refused on its members.
 
 import { describe, expect, it } from "vitest";
-import { personaConflict, type MemberRefusal } from "@f0/deception-shared";
+import { GROUP_SENSOR_KINDS, personaConflict, sensorKindSchema, type MemberRefusal } from "@f0/deception-shared";
 import { localDateTime } from "./time.js";
 import {
   BOOTSTRAP_LABEL,
@@ -15,7 +15,9 @@ import {
   approvalLabel,
   bootstrapApprovalText,
   clashIssues,
+  editorKinds,
   enrolledWithLabel,
+  groupSensorsSummary,
   memberRefusalLines,
   personaWarningText,
   portClashText,
@@ -166,5 +168,32 @@ describe("memberRefusalLines", () => {
   it("cuts a long host name", () => {
     const [line] = memberRefusalLines([{ ...refusal(1), hostname: "h".repeat(300) }]);
     expect(line).toBe(`${"h".repeat(64)}…: sensors.0 and sensors.0 of group g both listen on port 2001`);
+  });
+});
+
+describe("editorKinds", () => {
+  // A group carries sensors only: planted files and winlog stay on each agent.
+  it("offers a group the kinds that listen or watch, never planted_credential or winlog", () => {
+    const kinds = editorKinds("group");
+    expect(kinds).not.toContain("planted_credential");
+    expect(kinds).not.toContain("winlog");
+    expect(kinds).toEqual([...GROUP_SENSOR_KINDS]);
+  });
+
+  it("offers an agent every kind", () => {
+    expect(editorKinds("agent")).toEqual(sensorKindSchema.options);
+  });
+});
+
+describe("groupSensorsSummary", () => {
+  it("names a profile's kinds in order, a disabled one as off", () => {
+    expect(
+      groupSensorsSummary([
+        { kind: "ssh", enabled: true },
+        { kind: "smb", enabled: false },
+        { kind: "rdp", enabled: true },
+      ]),
+    ).toBe("ssh · smb (off) · rdp");
+    expect(groupSensorsSummary([])).toBe("no sensors");
   });
 });

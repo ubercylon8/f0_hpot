@@ -9,13 +9,16 @@
  * these give, and the caller shows it through InertText.
  */
 import {
+  GROUP_SENSOR_KINDS,
   SENSOR_DEFAULT_PORTS,
   portClashes,
+  sensorKindSchema,
   type AgentApproval,
   type EnrollApproval,
   type HostSensor,
   type MemberRefusal,
   type PersonaConflict,
+  type SensorKind,
 } from "@f0/deception-shared";
 import { localDateTime } from "./time.js";
 
@@ -153,4 +156,29 @@ export function memberRefusalLines(r: readonly MemberRefusal[]): string[] {
   });
   if (r.length > MEMBER_REFUSAL_LINES_MAX) lines.push(`and ${r.length - MEMBER_REFUSAL_LINES_MAX} more`);
   return lines;
+}
+
+/** Whose sensors the editor holds: an agent's own, or a group's profile. */
+export type SensorEditorMode = "agent" | "group";
+
+/**
+ * The kinds the sensor editor offers: every kind for an agent; for a group
+ * only those that listen or watch (GROUP_SENSOR_KINDS), so planted files
+ * and winlog stay on each agent.
+ */
+export function editorKinds(mode: SensorEditorMode): readonly SensorKind[] {
+  return mode === "group" ? GROUP_SENSOR_KINDS : sensorKindSchema.options;
+}
+
+/** The sentence under a group's profile: what a group does not carry. */
+export const GROUP_CARRIES_SENSORS_ONLY =
+  "A group carries sensors only. Planted files, breadcrumbs, deployments and winlog stay on each agent.";
+
+/** What removing an agent from its group does, said where it is confirmed. */
+export const GROUP_REMOVE_WORDS = "Its group sensors stop on that host; its own sensors stay";
+
+/** A group's profile in a line for the list: its kinds in order, a disabled one marked off. */
+export function groupSensorsSummary(sensors: readonly { kind: string; enabled: boolean }[]): string {
+  if (sensors.length === 0) return "no sensors";
+  return sensors.map((s) => (s.enabled ? s.kind : `${s.kind} (off)`)).join(" · ");
 }
