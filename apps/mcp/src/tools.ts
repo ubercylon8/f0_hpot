@@ -81,6 +81,24 @@ function answerAs<S extends z.ZodType>(schema: S, data: unknown, what: string): 
   return parsed.data;
 }
 
+/**
+ * An incident read through its shared schema, its `event` put back as the
+ * API sent it. An event is evidence (attacker-written in part), passed as
+ * data: the schema's gateway-event member would drop a key it does not list
+ * (a console key's top-level `captured`, a field a later gateway adds,
+ * inside `http` too). The schema has checked that it is an object; every
+ * other field stays as the schema reads it.
+ */
+function withEventAsSent<T extends { event: unknown }>(parsed: T, raw: unknown): T {
+  const event = typeof raw === "object" && raw !== null && !Array.isArray(raw) ? (raw as { event?: unknown }).event : undefined;
+  return typeof event === "object" && event !== null && !Array.isArray(event) ? { ...parsed, event } : parsed;
+}
+
+/** A list of incidents read as withEventAsSent reads one. */
+function incidentsWithEventsAsSent<T extends { event: unknown }>(parsed: T[], raw: unknown): T[] {
+  return parsed.map((row, i) => withEventAsSent(row, Array.isArray(raw) ? raw[i] : undefined));
+}
+
 const json = (value: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(value, null, 2) }] });
 
 function makeApi(apiBase: string, apiToken: string): Api {
@@ -275,7 +293,7 @@ s.tool(
   },
   async ({ limit, unacknowledged_only }) => {
     const rows = await api(`/incidents?limit=${seg(String(limit))}${unacknowledged_only ? "&acknowledged=false" : ""}`);
-    return json(answerAs(z.array(incidentRowSchema), rows, "incidents"));
+    return json(incidentsWithEventsAsSent(answerAs(z.array(incidentRowSchema), rows, "incidents"), rows));
   },
 );
 
@@ -283,7 +301,10 @@ s.tool(
   "get_incident_detail",
   "Full evidence for one incident: raw request/DNS data, source IP, geo, notes.",
   { incidentId: incidentIdSchema.describe("Incident id (inc_…)") },
-  async ({ incidentId }) => json(answerAs(incidentDetailSchema, await api(`/incidents/${seg(incidentId)}`), "incident")),
+  async ({ incidentId }) => {
+    const raw = await api(`/incidents/${seg(incidentId)}`);
+    return json(withEventAsSent(answerAs(incidentDetailSchema, raw, "incident"), raw));
+  },
 );
 
 s.tool(
