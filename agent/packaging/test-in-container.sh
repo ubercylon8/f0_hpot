@@ -22,7 +22,9 @@
 # container's loopback address. A case that does not apply to the format
 # prints SKIP and is not counted as a pass. The container engine is
 # $CONTAINER_ENGINE, default docker; $CASES, if set, names the cases to run
-# (default: all).
+# (default: all). $EXPECT_SKIPPED, if set (even empty), names the cases that
+# must skip, in both modes, and no other may: CI sets it empty for a deb and
+# to the deb-only cases for a rpm, so a case that skips by mistake fails.
 #
 # This file also runs inside each container (--inside <case>).
 set -eu
@@ -446,6 +448,7 @@ scratch=$(mktemp -d)
 (cd "$here" && CGO_ENABLED=0 GOOS=linux go build -trimpath -o "$scratch/fakeconsole" fakeconsole.go) || die "cannot build fakeconsole.go (go is needed)"
 
 passed=0 skipped=0 failed=0
+skipped_runs='' expected_skips=''
 for c in $CASES; do
 	for with_systemd in no yes; do
 		current="f0-pkg-test-$$-$c-$with_systemd"
@@ -459,13 +462,20 @@ for c in $CASES; do
 			"$image" sh /test-in-container.sh --inside "$c" || rc=$?
 		case "$rc" in
 		0) passed=$((passed + 1)) ;;
-		"$SKIPPED") skipped=$((skipped + 1)) ;;
+		"$SKIPPED") skipped=$((skipped + 1)) skipped_runs="$skipped_runs $c" ;;
 		*) failed=$((failed + 1)) ;;
+		esac
+		case " ${EXPECT_SKIPPED:-} " in
+		*" $c "*) expected_skips="$expected_skips $c" ;;
 		esac
 		current=
 	done
 done
 
+if [ -n "${EXPECT_SKIPPED+set}" ] && [ "$skipped_runs" != "$expected_skips" ]; then
+	echo "test-in-container: the runs that skipped were [${skipped_runs# }], not the expected [${expected_skips# }]" >&2
+	failed=$((failed + 1))
+fi
 summary="$passed passed, $skipped skipped, $failed FAILED for $(basename "$pkg") on $image"
 if [ "$failed" -ne 0 ] || [ "$passed" -eq 0 ]; then
 	echo "test-in-container: $summary" >&2

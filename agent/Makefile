@@ -46,8 +46,9 @@ release:
 # <version> is VERSION without its "v". VERSION must be a release tag
 # (check_release_tag.sh) and the one `make release` wrote to $(OUT)/.version.
 # File times are SOURCE_DATE_EPOCH, by default the time of the last commit,
-# so a commit always gives the same bytes. nfpm is $(NFPM); see
-# packaging/README.md.
+# so a commit always gives the same bytes. nfpm is $(NFPM), a static binary
+# that runs in a container with no network (packaging/in-container.sh), so
+# docker is needed; see packaging/README.md.
 NFPM ?= nfpm
 PACKAGE_ARCHS := amd64 arm64
 SOURCE_DATE_EPOCH ?= $(shell git log -1 --format=%ct 2>/dev/null)
@@ -61,15 +62,7 @@ packages:
 		[ -f $(OUT)/$(BINARY)-linux-$$arch ] || { \
 			echo "no $(OUT)/$(BINARY)-linux-$$arch: run make release VERSION=$(VERSION) first" >&2; exit 1; }; \
 	done
-	@for arch in $(PACKAGE_ARCHS); do \
-		for format in deb rpm; do \
-			SOURCE_DATE_EPOCH='$(SOURCE_DATE_EPOCH)' \
-			AGENT_PKG_VERSION='$(patsubst v%,%,$(VERSION))' AGENT_PKG_ARCH=$$arch \
-			AGENT_PKG_BINARY='$(abspath $(OUT))/$(BINARY)-linux-'$$arch \
-				$(NFPM) package --config packaging/nfpm.yaml --packager $$format \
-				--target '$(OUT)/$(BINARY)-$(patsubst v%,%,$(VERSION))-linux-'$$arch.$$format || exit 1; \
-		done; \
-	done
+	@SOURCE_DATE_EPOCH='$(SOURCE_DATE_EPOCH)' ./packaging/in-container.sh build '$(OUT)' '$(patsubst v%,%,$(VERSION))' '$(NFPM)'
 
 clean:
 	rm -rf $(OUT)

@@ -147,30 +147,28 @@ jobs:
 
       # Pinned; the go command checks it against the Go checksum database.
       # v2.48.0 builds with the Go of agent/go.mod (setup-go sets
-      # GOTOOLCHAIN=local), so no second toolchain is fetched.
+      # GOTOOLCHAIN=local), so no second toolchain is fetched. Compiling runs
+      # none of its code. It is built static because it runs only inside
+      # packaging/in-container.sh's container (no network, no job files).
       - name: Install nfpm
-        run: GOBIN="$RUNNER_TEMP/nfpm" go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.48.0
+        run: CGO_ENABLED=0 GOBIN="$RUNNER_TEMP/nfpm" go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.48.0
 
       - name: Build the deb and rpm packages
         run: make packages VERSION=v0.0.0 NFPM="$RUNNER_TEMP/nfpm/nfpm"
 
-      - name: Install rpm (to inspect the rpm packages)
-        run: sudo apt-get update && sudo apt-get install -y rpm rpm2cpio
-
-      # Control fields and file lists; fails on a file under
-      # /etc/f0-deception-agent, an enroll.env, or an enrolment value.
+      # Control fields and file lists, in the pinned images; fails on a
+      # missing agent, a file under /etc/f0-deception-agent, an enroll.env,
+      # or a token, key, server or enrolment command line.
       - name: Inspect the packages
-        run: sh packaging/inspect-packages.sh bin/f0-deception-agent-*.deb bin/f0-deception-agent-*.rpm
+        run: sh packaging/in-container.sh inspect bin/f0-deception-agent-*.deb bin/f0-deception-agent-*.rpm
 
       # Installs, upgrades, removes and purges in pinned images with no
-      # network. Every case applies to a deb, so a skipped one is a broken
-      # case; the rpm skips the deb-only ones.
+      # network. Every case applies to a deb; the rpm skips exactly the
+      # deb-only ones. A case that skips otherwise fails the run.
       - name: Test the packages in containers
-        shell: bash
         run: |
-          sh packaging/test-in-container.sh bin/f0-deception-agent-0.0.0-linux-amd64.deb "" bin/f0-deception-agent-linux-amd64 | tee "$RUNNER_TEMP/deb-test.log"
-          grep -q ' passed, 0 skipped, 0 FAILED for ' "$RUNNER_TEMP/deb-test.log" || { echo "the deb test skipped a case" >&2; exit 1; }
-          sh packaging/test-in-container.sh bin/f0-deception-agent-0.0.0-linux-amd64.rpm "" bin/f0-deception-agent-linux-amd64
+          EXPECT_SKIPPED='' sh packaging/test-in-container.sh bin/f0-deception-agent-0.0.0-linux-amd64.deb "" bin/f0-deception-agent-linux-amd64
+          EXPECT_SKIPPED='abort purge purge_beside_installer' sh packaging/test-in-container.sh bin/f0-deception-agent-0.0.0-linux-amd64.rpm "" bin/f0-deception-agent-linux-amd64
 
       # agent/bin/ now holds the packages too; bin/.version stays out
       # (hidden files are not uploaded).

@@ -4,10 +4,12 @@
 `bin/` byte for byte into `bin/f0-deception-agent-1.2.3-linux-{amd64,arm64}.{deb,rpm}`. `VERSION` must pass
 `check_release_tag.sh` and equal `bin/.version`, which `make release` writes. File times are `SOURCE_DATE_EPOCH`
 (default: the last commit's time), so a commit always gives the same package bytes. nfpm is `$(NFPM)`, default
-`nfpm` on `PATH`; the pinned version is v2.48.0:
+`nfpm` on `PATH`, pinned at v2.48.0 and built static, since it runs only inside a container (`in-container.sh build`:
+pinned Debian image, no network, read-only root; mounted are an empty output directory, the binary, this directory and
+nfpm, never the checkout or a CI runner's environment files), so docker (or `$CONTAINER_ENGINE`) is needed:
 
 ```sh
-GOBIN=<dir> go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.48.0
+CGO_ENABLED=0 GOBIN=<dir> go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.48.0
 make packages VERSION=v1.2.3 NFPM=<dir>/nfpm
 ```
 
@@ -18,7 +20,8 @@ make packages VERSION=v1.2.3 NFPM=<dir>/nfpm
 | `scripts/postinstall.sh` | makes `/etc/f0-deception-agent` 0700 root; enrols only from its `enroll.env`, never on an enrolled host; enables the service only after a successful enrolment |
 | `scripts/preremove.sh` | a removal (not an upgrade) disables and stops the service, unless the one-line installer's unit (`/etc/systemd/system`) overrides it |
 | `scripts/postremove.sh` | deb purge removes `/etc/f0-deception-agent` and `/root/.f0-deception`, counting (never deleting) the files `keys/host-writes.json` lists; rpm erase keeps both |
-| `inspect-packages.sh` | prints each package's control fields and files; fails on a file under `/etc/f0-deception-agent/`, an `enroll.env`, or `F0_AGENT_ENROLL_TOKEN=`/`F0_AGENT_SERVER=` with a value |
+| `in-container.sh` | `build`: runs nfpm in a container (above); `inspect`: runs `inspect-packages.sh` on each package in the pinned Debian or Rocky image, with no network; CI and the release run both |
+| `inspect-packages.sh` | prints each package's control fields and files; fails when `/usr/bin/f0-deception-agent` is missing, on a file under `/etc/f0-deception-agent/` or named `enroll.env`, on `F0_AGENT_ENROLL_TOKEN=`/`F0_AGENT_SERVER=` with a value or an `f0et_`/`f0k_` token-shaped string anywhere, and on an `--enroll`/`--server` argument anywhere but the agent binary |
 | `test-in-container.sh` | installs, upgrades, removes and purges a package in containers with `--network none` |
 | `fakeconsole.go` | answers an enrolment on the container's loopback for the test (`//go:build ignore`; never packaged) |
 
@@ -40,17 +43,13 @@ The second argument is an image pinned by digest (empty: the script's pinned `de
 `rockylinux/rockylinux:9-minimal` for a .rpm); the third, if given, is the binary the package must hold. Each case
 runs once without systemd and once with `/run/systemd/system` present; `systemctl` is a stub that records its calls,
 and the package manager runs with a decoy `HOME`. The test needs `go` (it builds `fakeconsole.go`); a case that does
-not apply to the format prints SKIP. The engine is `$CONTAINER_ENGINE` (default `docker`); `CASES` picks cases. arm64 packages are inspected, not installed.
-CI runs `inspect-packages.sh` on the runner over all four packages; without `dpkg-deb` and `rpm` on the host, run it in
-the pinned images:
+not apply to the format prints SKIP. The engine is `$CONTAINER_ENGINE` (default `docker`); `CASES` picks cases;
+`EXPECT_SKIPPED`, when set (even to ''), names the cases that must skip, and the run fails if any other skips or one
+of them does not (CI: empty for the deb, `abort purge purge_beside_installer` for the rpm). arm64 packages are
+inspected, not installed:
 
 ```sh
-docker run --rm --network none -v "$PWD/packaging:/p:ro" -v "$PWD/bin:/o:ro" \
-  debian:12-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e \
-  sh /p/inspect-packages.sh /o/f0-deception-agent-1.2.3-linux-amd64.deb /o/f0-deception-agent-1.2.3-linux-arm64.deb
-docker run --rm --network none -v "$PWD/packaging:/p:ro" -v "$PWD/bin:/o:ro" \
-  rockylinux/rockylinux:9-minimal@sha256:96aef88435673089451d3ca68780d3f68936f19a03b15b685bff54e55b6ef3a5 \
-  sh /p/inspect-packages.sh /o/f0-deception-agent-1.2.3-linux-amd64.rpm /o/f0-deception-agent-1.2.3-linux-arm64.rpm
+sh packaging/in-container.sh inspect bin/f0-deception-agent-1.2.3-linux-*.deb bin/f0-deception-agent-1.2.3-linux-*.rpm
 ```
 
 Lint:
@@ -58,5 +57,5 @@ Lint:
 ```sh
 docker run --rm --network none -v "$PWD/packaging:/mnt:ro" -w /mnt \
   koalaman/shellcheck:stable@sha256:bb596a0d169b85ddd81d8b6d3a2ff6d5baf5fca10b97f575ebc647c3dff62b3d \
-  scripts/postinstall.sh scripts/preremove.sh scripts/postremove.sh test-in-container.sh inspect-packages.sh
+  scripts/postinstall.sh scripts/preremove.sh scripts/postremove.sh test-in-container.sh inspect-packages.sh in-container.sh
 ```

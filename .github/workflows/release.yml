@@ -80,9 +80,11 @@ jobs:
 
       # Pinned; the go command checks it against the Go checksum database.
       # v2.48.0 builds with the Go of agent/go.mod (setup-go sets
-      # GOTOOLCHAIN=local), so no second toolchain is fetched.
+      # GOTOOLCHAIN=local), so no second toolchain is fetched. Compiling runs
+      # none of its code. It is built static because it runs only inside
+      # packaging/in-container.sh's container (no network, no job files).
       - name: Install nfpm
-        run: GOBIN="$RUNNER_TEMP/nfpm" go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.48.0
+        run: CGO_ENABLED=0 GOBIN="$RUNNER_TEMP/nfpm" go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.48.0
 
       # The deb and rpm packages wrap the binaries just built, byte for byte,
       # as bin/f0-deception-agent-<version>-linux-<arch>.<deb|rpm>. They are
@@ -95,6 +97,11 @@ jobs:
         env:
           VERSION: ${{ github.ref_name }}
         run: make packages VERSION="$VERSION" NFPM="$RUNNER_TEMP/nfpm/nfpm"
+
+      # The files the release publishes, before they are signed.
+      - name: Inspect the packages
+        working-directory: agent
+        run: sh packaging/in-container.sh inspect bin/f0-deception-agent-*.deb bin/f0-deception-agent-*.rpm
 
       - name: Sign release manifest
         working-directory: agent
