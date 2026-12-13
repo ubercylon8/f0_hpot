@@ -3,13 +3,14 @@
 
 import { describe, expect, it } from "vitest";
 import { WINLOG_EVENTS } from "@f0/deception-shared";
-import type { Incident } from "../api.js";
+import { ApiError, type Incident } from "../api.js";
 import { incidentSummary } from "./incident.js";
 import {
   AD_KINDS,
   WINLOG_EVENT_NAMES,
   adAccountConfigOf,
   adFormIssues,
+  tokenActionFailure,
   watchedBy,
   winlogIncidentWords,
   winlogOffered,
@@ -124,5 +125,19 @@ describe("winlog sensor placement", () => {
     const agents = [agent("a", true, ["t1", "t2"]), agent("b", false, ["t1"]), agent("c", true, ["t3"]), agent("d", true, "t1")];
     expect(watchedBy("t1", agents).map((a) => a.id)).toEqual(["a"]);
     expect(watchedBy("t9", agents)).toEqual([]);
+  });
+});
+
+describe("a token action's failure", () => {
+  it("shows the API's sentence for a delete refused while a winlog sensor lists the token", () => {
+    const sentence =
+      "this token is listed by the winlog sensor of agent dc01 (agt_1), which still watches its account: " +
+      "remove it from the sensor first, then delete it; nothing was deleted (k7m3q9x2a4)";
+    expect(tokenActionFailure(new ApiError(409, sentence, "directory_token_watched"))).toBe(sentence);
+  });
+  it("keeps the cloud words and the API's message for anything else", () => {
+    expect(tokenActionFailure(new ApiError(409, "a breadcrumb …", "cloud_token_planted"))).toMatch(/^A breadcrumb that is not retired/);
+    expect(tokenActionFailure(new ApiError(404, "token not found", "Not Found"))).toBe("404: token not found");
+    expect(tokenActionFailure(new ApiError(409, "", "directory_token_watched"))).toBe("409: ");
   });
 });

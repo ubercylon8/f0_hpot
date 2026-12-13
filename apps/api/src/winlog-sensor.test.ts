@@ -446,6 +446,137 @@ describe("more refusals", () => {
   });
 });
 
+describe("a token a winlog sensor lists is not hard-deleted", () => {
+  const hardDelete = (s: Stack, id: string) =>
+    s.app.inject({ method: "DELETE", url: `/api/v1/tokens/${id}?hard=true`, headers: s.admin });
+  const bulkDelete = (s: Stack, ids: string[]) =>
+    s.app.inject({ method: "POST", url: "/api/v1/tokens/bulk", headers: s.admin, payload: { ids, action: "delete" } });
+  const exists = (s: Stack, id: string) =>
+    clientOf(s.db).prepare("SELECT 1 AS x FROM tokens WHERE id = ?").get(id) !== undefined;
+  const heartbeat = async (s: Stack, agent: AgentFixture) => {
+    const hb = await s.app.inject({
+      method: "POST",
+      url: "/api/v1/agent/heartbeat",
+      headers: bearer(agent.agentKey),
+      payload: { agent_id: agent.agentId, host_writes: { state: "ok", entries: 0 } },
+    });
+    expect(hb.statusCode, hb.body).toBe(200);
+    return hb.body;
+  };
+  const refusedAlerts = (s: Stack) =>
+    (clientOf(s.db).prepare("SELECT payload FROM alerts WHERE kind = 'system'").all() as { payload: string }[]).filter(
+      (r) => (JSON.parse(r.payload) as { system?: { code?: string } }).system?.code === "agent_report_refused",
+    ).length;
+  const report = (agent: AgentFixture, t: string) =>
+    agent.report({
+      tokenId: t,
+      severity: "high",
+      eventId: randomBytes(8).toString("hex"),
+      event: agentEvent(t, { sensor: "winlog", event: "logon_failed" }),
+    });
+
+  it("a single hard delete is refused 409 naming the agents, enabled or disabled sensor; a revoke is not", async () => {
+    const s = await setup();
+    const t = await mkAd(s);
+    const u = await mkAd(s, ADMINLIKE);
+    expect((await save(s, s.win, [winlog([t])])).statusCode).toBe(200);
+    expect((await save(s, s.linux, [winlog([t, u], false)])).statusCode).toBe(200);
+
+    const both = await hardDelete(s, t);
+    expect(both.statusCode, both.body).toBe(409);
+    expect(code(both)).toBe("directory_token_watched");
+    for (const part of [t, "dc01", s.win.agentId, "lx01", s.linux.agentId]) expect(message(both)).toContain(part);
+    expect(message(both)).toMatch(/remove it from the sensor first/);
+    expect(message(both)).toMatch(/nothing was deleted/);
+    expect(exists(s, t)).toBe(true);
+
+    // Listed by a disabled sensor only.
+    const disabled = await hardDelete(s, u);
+    expect(disabled.statusCode).toBe(409);
+    expect(message(disabled)).toContain("lx01");
+    expect(message(disabled)).not.toContain("dc01");
+    const audit = s.db.select().from(auditLog).all().filter((r) => r.action === "token.delete").at(-1)!;
+    expect(audit.detail).toMatchObject({ error: "directory_token_watched" });
+
+    // A revoke (the soft delete) still goes through.
+    const revoke = await s.app.inject({ method: "DELETE", url: `/api/v1/tokens/${u}`, headers: s.admin });
+    expect(revoke.statusCode).toBe(200);
+
+    // Once no sensor lists it, it is deleted.
+    expect((await save(s, s.linux, [winlog([], false)])).statusCode).toBe(200);
+    expect((await save(s, s.win, [])).statusCode).toBe(200);
+    expect((await hardDelete(s, u)).statusCode).toBe(200);
+    expect((await hardDelete(s, t)).statusCode).toBe(200);
+    expect(exists(s, t)).toBe(false);
+  });
+
+  it("a bulk delete with one listed token deletes nothing and names it", async () => {
+    const s = await setup();
+    const t = await mkAd(s);
+    const free = await mkAd(s, ADMINLIKE);
+    const other = await mkToken(s, "web_bug");
+    expect((await save(s, s.win, [winlog([t])])).statusCode).toBe(200);
+    const res = await bulkDelete(s, [other, free, t]);
+    expect(res.statusCode, res.body).toBe(409);
+    expect(code(res)).toBe("directory_token_watched");
+    expect(message(res)).toContain("dc01");
+    expect(message(res)).toMatch(new RegExp(`nothing was deleted \\(${t}\\)$`));
+    expect(message(res)).not.toContain(free);
+    for (const id of [t, free, other]) expect(exists(s, id), id).toBe(true);
+    const audit = s.db.select().from(auditLog).all().filter((r) => r.action === "token.bulk").at(-1)!;
+    expect(audit.detail).toMatchObject({ error: "directory_token_watched", tokens: [t] });
+    // Without it, the rest go; a bulk revoke is never refused.
+    expect((await s.app.inject({ method: "POST", url: "/api/v1/tokens/bulk", headers: s.admin, payload: { ids: [t], action: "revoke" } })).statusCode).toBe(200);
+    expect((await bulkDelete(s, [other, free])).statusCode).toBe(200);
+    expect(exists(s, free)).toBe(false);
+  });
+
+  // The review's reproduction: a hard delete of a listed token answered 200,
+  // the heartbeat still delivered the account, and the agent's next report on
+  // it was refused 422 with a high "host may be compromised" system alert.
+  it("no report refusal (and no compromise alert) follows from deleting, pausing or revoking a listed token", async () => {
+    const s = await setup();
+    const ch = await s.app.inject({
+      method: "POST",
+      url: "/api/v1/alert-channels",
+      headers: s.admin,
+      payload: { kind: "webhook", label: "hook", config: { url: "https://hook.example.test/x" }, throttle: false },
+    });
+    expect(ch.statusCode, ch.body).toBe(201);
+    const t = await mkAd(s);
+    expect((await save(s, s.win, [winlog([t])])).statusCode).toBe(200);
+
+    expect((await hardDelete(s, t)).statusCode).toBe(409);
+    expect(await heartbeat(s, s.win)).toContain('"svc-backup"');
+    expect((await report(s.win, t)).statusCode).toBe(201);
+
+    // Paused or revoked: the account is still delivered (the agent's
+    // config is what the sensor saved), the token stays bound, and a
+    // report on it is a 404 the agent drops, never a refusal.
+    for (const status of ["paused", "revoked"]) {
+      const p = await s.app.inject({ method: "PATCH", url: `/api/v1/tokens/${t}/status`, headers: s.admin, payload: { status } });
+      expect(p.statusCode).toBe(200);
+      expect(await heartbeat(s, s.win)).toContain('"svc-backup"');
+      const res = await report(s.win, t);
+      expect(res.statusCode, status).toBe(404);
+    }
+    expect(refusedAlerts(s)).toBe(0);
+    expect(s.db.select().from(auditLog).all().filter((r) => r.action === "agent.report_refused")).toHaveLength(0);
+
+    // The end of a decoy's life: off the sensor, then deleted; the account
+    // is no longer delivered and the agent's sensor saves still go through.
+    expect((await save(s, s.win, [winlog([], false)])).statusCode).toBe(200);
+    expect((await hardDelete(s, t)).statusCode).toBe(200);
+    expect(await heartbeat(s, s.win)).not.toContain('"svc-backup"');
+    expect((await save(s, s.win, [winlog([], false)])).statusCode).toBe(200);
+
+    // The control: a report on a token the agent was not given does raise it.
+    const other = await mkAd(s, ADMINLIKE);
+    expect((await report(s.linux, other)).statusCode).toBe(422);
+    expect(refusedAlerts(s)).toBe(1);
+  });
+});
+
 describe("two listed accounts with one name", () => {
   it("are refused, naming both tokens and the name (case folded, computer with its $)", async () => {
     const s = await setup();

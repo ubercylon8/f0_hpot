@@ -24,6 +24,8 @@ import {
   type AdAccountKind,
   type WinlogEvent,
 } from "@f0/deception-shared";
+import { ApiError } from "../api.js";
+import { cloudRefusalWords } from "./cloud.js";
 
 export const AD_KIND_WORDS: Readonly<Record<AdAccountKind, { label: string; hint: string }>> = {
   kerberoast: { label: "Kerberoastable service account", hint: "an account with a service principal name: asking for its service ticket is what Kerberoasting does" },
@@ -229,4 +231,17 @@ export function watchedBy<A extends { sensors: readonly { kind: string; enabled:
       return s.kind === "winlog" && s.enabled && Array.isArray(listed) && listed.includes(tokenId);
     }),
   );
+}
+
+/**
+ * A token action's failure in words: a cloud refusal (a delete refused while
+ * a breadcrumb carries the token's key) in the console's words; a delete
+ * refused while a winlog sensor lists the token (directory_token_watched) in
+ * the API's own sentence, which names the agents and what to do; any other
+ * as the API said it.
+ */
+export function tokenActionFailure(err: unknown): string {
+  if (err instanceof ApiError && err.code === "cloud_token_planted") return cloudRefusalWords(err.code, err.detail);
+  if (err instanceof ApiError && err.code === "directory_token_watched" && err.detail.trim() !== "") return err.detail;
+  return err instanceof Error ? err.message : String(err);
 }

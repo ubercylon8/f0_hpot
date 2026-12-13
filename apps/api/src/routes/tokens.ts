@@ -37,8 +37,10 @@ import {
   alertDeliveries,
   alertChannels,
   agents,
+  agentSensors,
   agentTokens,
 } from "../db/schema.js";
+import { hostLabel } from "../alerts/render.js";
 import { forgetDecoyHash } from "../decoy-files.js";
 import { CLOUD_REFUSAL_MESSAGES } from "./cloud.js";
 import { newId, newTokenId } from "../ids.js";
@@ -284,6 +286,13 @@ export function registerTokenRoutes(
         message: `${CLOUD_REFUSAL_MESSAGES.cloud_token_planted}; nothing was deleted (${planted.join(", ")})`,
       });
     }
+    // A token a winlog sensor lists is not deleted either (the sensor would
+    // still watch its account): one such id refuses the whole request.
+    const watched = directoryTokensWatched(db, ids);
+    if (watched.size > 0) {
+      request.audit.detail = { error: "directory_token_watched", tokens: [...watched.keys()].slice(0, 20) };
+      return reply.code(409).send({ error: "directory_token_watched", message: watchedRefusal(watched) });
+    }
     // Count rows that actually existed: reporting ids.length let the
     // console claim it deleted tokens that were already gone.
     const present = db
@@ -312,6 +321,11 @@ export function registerTokenRoutes(
       if (cloudTokensPlanted(db, [id]).length > 0) {
         request.audit.detail = { error: "cloud_token_planted" };
         return reply.code(409).send({ error: "cloud_token_planted", message: CLOUD_REFUSAL_MESSAGES.cloud_token_planted });
+      }
+      const watched = directoryTokensWatched(db, [id]);
+      if (watched.size > 0) {
+        request.audit.detail = { error: "directory_token_watched" };
+        return reply.code(409).send({ error: "directory_token_watched", message: watchedRefusal(watched) });
       }
       db.transaction((tx) => hardDeleteToken(tx as unknown as Db, id));
       return reply.send({ ok: true, deleted: "hard" });
@@ -1110,6 +1124,53 @@ function isTokenAssigned(db: Db, agentId: string, tokenId: string): boolean {
 function gatewayOriginFor(_tokenId: string): string {
   const baseDomain = process.env.F0_TOKEN_DOMAINS?.split(",")[0]?.trim() ?? "tokens.example.com";
   return process.env.F0_GATEWAY_ORIGIN ?? `https://${baseDomain}`;
+}
+
+/**
+ * Which of `ids` a sensor of any agent lists in its config's `tokens` (a
+ * winlog sensor, enabled or not), with those agents. Such a token is not
+ * hard-deleted: the sensor would still be delivered its account and watch
+ * it, the agent's report on it would be refused as one it was not given
+ * (a system alert saying the host may be compromised), and every later
+ * save of that agent's sensors refused as naming no token. A config SQLite
+ * cannot read as JSON lists nothing.
+ */
+function directoryTokensWatched(db: Db, ids: readonly string[]): Map<string, { id: string; hostname: string }[]> {
+  const wanted = new Set(ids);
+  const out = new Map<string, { id: string; hostname: string }[]>();
+  const rows = db
+    .select({ config: agentSensors.config, agentId: agents.id, hostname: agents.hostname })
+    .from(agentSensors)
+    .innerJoin(agents, eq(agents.id, agentSensors.agentId))
+    .where(sql`json_valid(${agentSensors.config}) AND json_type(${agentSensors.config}, '$.tokens') = 'array'`)
+    .orderBy(asc(agents.hostname), asc(agents.id))
+    .all();
+  for (const row of rows) {
+    const listed = (row.config as { tokens?: unknown }).tokens;
+    if (!Array.isArray(listed)) continue;
+    for (const t of listed) {
+      if (typeof t !== "string" || !wanted.has(t)) continue;
+      const by = out.get(t) ?? [];
+      if (!by.some((a) => a.id === row.agentId)) by.push({ id: row.agentId, hostname: row.hostname });
+      out.set(t, by);
+    }
+  }
+  return out;
+}
+
+/** The 409 directory_token_watched's sentence: the tokens, and the agents whose winlog sensor lists them. */
+function watchedRefusal(watched: Map<string, { id: string; hostname: string }[]>): string {
+  const ids = [...watched.keys()];
+  const agentsById = new Map<string, string>();
+  for (const by of watched.values()) for (const a of by) agentsById.set(a.id, `${hostLabel(a.hostname)} (${a.id})`);
+  const names = [...agentsById.values()];
+  const one = ids.length === 1;
+  return (
+    `${one ? "this token is" : "these tokens are"} listed by the winlog sensor of ` +
+    `${names.length === 1 ? "agent" : "agents"} ${names.join(", ")}, which still ${names.length === 1 ? "watches" : "watch"} ` +
+    `${one ? "its account" : "their accounts"}: remove ${one ? "it" : "them"} from the sensor first, then delete ` +
+    `${one ? "it" : "them"}; nothing was deleted (${ids.join(", ")})`
+  );
 }
 
 /**

@@ -26,7 +26,6 @@ import {
   cloudFailureWords,
   cloudHeldLine,
   cloudProviderOf,
-  cloudRefusalWords,
   cloudStateLine,
   takeArmBody,
 } from "@/lib/cloud";
@@ -43,6 +42,7 @@ import {
   EMPTY_AD_FORM,
   adAccountConfigOf,
   adFormIssues,
+  tokenActionFailure,
   watchedBy,
   type AdForm,
 } from "@/lib/directory";
@@ -560,16 +560,6 @@ function CloneStatusCard({ token, onRecloned }: { token: TokenDetail; onRecloned
       </div>
     </div>
   );
-}
-
-/**
- * A token action's failure in words: a cloud refusal (a delete refused
- * while a breadcrumb carries the token's key) in the console's words, any
- * other as the API said it.
- */
-function tokenActionFailure(err: unknown): string {
-  if (err instanceof ApiError && err.code === "cloud_token_planted") return cloudRefusalWords(err.code, err.detail);
-  return err instanceof Error ? err.message : String(err);
 }
 
 /**
