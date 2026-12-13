@@ -38,7 +38,10 @@ const quiet = () => new Writable({ write: (_chunk, _enc, done) => done() });
 const clientOf = (db: Db) => (db as unknown as { $client: Database.Database }).$client;
 
 async function setup() {
-  const built = buildServer({ dbPath: ":memory:", logStream: quiet() });
+  // A clock that moves a second at every reading: a heartbeat is always
+  // later than the save before it, as on a real host.
+  const clock = { t: Date.parse("2026-12-13T00:00:00.000Z") };
+  const built = buildServer({ dbPath: ":memory:", logStream: quiet(), now: () => (clock.t += 1000) });
   open.push(built.app);
   await built.app.ready();
   const admin = bearer(ADMIN);
@@ -67,13 +70,12 @@ describe("GET /api/v1/agents?view=summary", () => {
     expect(put.statusCode, put.body).toBe(200);
     const full = (await s.get("/api/v1/agents")).json() as { id: string; sensors: { id: string; kind: string }[] }[];
     const ssh = full.find((x) => x.id === a.agentId)!.sensors.find((x) => x.kind === "ssh")!;
-    const beat = await s.app.inject({
-      method: "POST",
-      url: "/api/v1/agent/heartbeat",
-      headers: bearer(a.agentKey),
-      payload: { agent_id: a.agentId, sensors: [{ id: ssh.id, kind: "ssh", state: "failed", error: "bind: address in use", panics: 0 }] },
-    });
-    expect(beat.statusCode, beat.body).toBe(200);
+    const beat = (sensors: unknown[]) =>
+      s.app.inject({ method: "POST", url: "/api/v1/agent/heartbeat", headers: bearer(a.agentKey), payload: { agent_id: a.agentId, sensors } });
+    // The first heartbeat after the save gives the agent its sensors; the next one reports them.
+    expect((await beat([])).statusCode).toBe(200);
+    const reported = await beat([{ id: ssh.id, kind: "ssh", state: "failed", error: "bind: address in use", panics: 0 }]);
+    expect(reported.statusCode, reported.body).toBe(200);
 
     const res = await s.get("/api/v1/agents?view=summary");
     expect(res.statusCode, res.body).toBe(200);

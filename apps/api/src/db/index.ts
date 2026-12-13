@@ -645,14 +645,6 @@ export function migrate(db: Db, log: MigrateLog = SILENT): void {
     CREATE INDEX IF NOT EXISTS suppressions_live_idx ON suppressions (ends_at) WHERE ended_at IS NULL;
     CREATE INDEX IF NOT EXISTS incidents_group_suppressed_idx ON incidents (group_id, suppressed_by) WHERE suppressed_by IS NOT NULL;
   `);
-  // The version an agent's sensors are edited from (sensor-save.ts). The
-  // column gates the one-time rewrite of stored ports given as strings, so
-  // both commit together.
-  client.transaction(() => {
-    if (addColumnIfMissing(client, "agents", "sensors_version", "sensors_version INTEGER NOT NULL DEFAULT 0")) {
-      storedPortsAsNumbers(client);
-    }
-  })();
   // A row of a group's profile materialised for the agent: one per agent
   // and profile sensor. Null on the agent's own rows.
   addColumnIfMissing(client, "agent_sensors", "group_id", "group_id TEXT");
@@ -660,6 +652,19 @@ export function migrate(db: Db, log: MigrateLog = SILENT): void {
   client.exec(
     "CREATE UNIQUE INDEX IF NOT EXISTS agent_sensors_group_sensor_idx ON agent_sensors (agent_id, group_sensor_id) WHERE group_sensor_id IS NOT NULL",
   );
+  // When the row was inserted or its kind, enabled or config last changed
+  // (the API's clock): a state its agent reports in a heartbeat collected
+  // before the change reached it is not stored (agent-monitor.ts). Null on a
+  // row from before: no change pending.
+  addColumnIfMissing(client, "agent_sensors", "changed_at", "changed_at TEXT");
+  // The version an agent's sensors are edited from (sensor-save.ts). The
+  // column gates the one-time rewrite of stored ports given as strings, so
+  // both commit together.
+  client.transaction(() => {
+    if (addColumnIfMissing(client, "agents", "sensors_version", "sensors_version INTEGER NOT NULL DEFAULT 0")) {
+      storedPortsAsNumbers(client, new Date().toISOString());
+    }
+  })();
   // The backfill rewrote every incident row through the WAL: empty it
   // (outside the transaction). A blocked checkpoint is left to SQLite's own.
   if (backfilled !== null && backfilled.incidents > 0) truncateWal(db);
@@ -696,11 +701,12 @@ function bindExistingAgentTokens(client: Database.Database): void {
 /**
  * Stored sensors whose `port` is a decimal string of a port get it as a
  * number (portAsNumber): the agent bound its default for the string, the
- * clash check read the string. Such a row's reported state is cleared (the
- * agent now binds another port) and its agent's sensors version rises once.
- * Any other string is left: the agent and the check both read the default.
+ * clash check read the string. Such a row's reported state is cleared and
+ * its changed_at set to `at` (the agent now binds another port), and its
+ * agent's sensors version rises once. Any other string is left: the agent
+ * and the check both read the default.
  */
-function storedPortsAsNumbers(client: Database.Database): void {
+function storedPortsAsNumbers(client: Database.Database, at: string): void {
   const rows = client
     .prepare(
       `SELECT id, agent_id AS agentId, kind, config FROM agent_sensors
@@ -708,7 +714,7 @@ function storedPortsAsNumbers(client: Database.Database): void {
     )
     .all() as { id: string; agentId: string; kind: string; config: string }[];
   const update = client.prepare(
-    "UPDATE agent_sensors SET config = ?, state = NULL, state_error = NULL, state_at = NULL WHERE id = ?",
+    "UPDATE agent_sensors SET config = ?, state = NULL, state_error = NULL, state_at = NULL, changed_at = ? WHERE id = ?",
   );
   const changed = new Set<string>();
   for (const r of rows) {
@@ -716,7 +722,7 @@ function storedPortsAsNumbers(client: Database.Database): void {
     if (typeof config !== "object" || config === null || Array.isArray(config)) continue;
     const next = portAsNumber(r.kind, config as Record<string, unknown>);
     if (next === config) continue;
-    update.run(JSON.stringify(next), r.id);
+    update.run(JSON.stringify(next), at, r.id);
     changed.add(r.agentId);
   }
   const bump = client.prepare("UPDATE agents SET sensors_version = sensors_version + 1 WHERE id = ?");

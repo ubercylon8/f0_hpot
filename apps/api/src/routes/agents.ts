@@ -515,7 +515,7 @@ export function registerAgentRoutes(
         // sensors are disabled (kept, with their list) and the ad_account
         // tokens it watched are no longer this agent's to report on, as a
         // save that disables it would leave them.
-        if (hostPlatformOf(parsed.data.platform) !== "windows") winlogOff = disableWinlog(tx, open.id);
+        if (hostPlatformOf(parsed.data.platform) !== "windows") winlogOff = disableWinlog(tx, open.id, atIso);
       } else {
         const id = `agt_${randomBytes(8).toString("hex")}`;
         tx.insert(agents)
@@ -733,7 +733,9 @@ export function registerAgentRoutes(
 
       // An absent list leaves the stored state alone.
       if (reported !== undefined) {
-        monitor.recordSensorStates(agent.id, agent.hostname, reported, at, tx);
+        // agent.lastSeenAt was read before this beat updated it: a sensor
+        // changed since then reports as it was before the change.
+        monitor.recordSensorStates(agent.id, agent.hostname, reported, at, agent.lastSeenAt, tx);
         // Its breadcrumbs (ids brc_…): running is planted, failed refused.
         ignoredReports += recordBreadcrumbStates(tx, breadcrumbAudits, agent, reported, new Date(at));
       }
@@ -1030,7 +1032,7 @@ export function registerAgentRoutes(
       const tooOld = withoutDecoyHave.has(a.id);
       return {
         ...base(a),
-        sensors: (byAgent.get(a.id) ?? []).map(({ groupSensorId: _, ...s }) => ({
+        sensors: (byAgent.get(a.id) ?? []).map(({ groupSensorId: _g, changedAt: _c, ...s }) => ({
           ...s,
           state: runState(s.state),
           undelivered: isConfigObject(s.config) ? undeliveredFiles(db, sealer, s.config, budget, tooOld) : [],
@@ -1305,6 +1307,8 @@ export function registerAgentRoutes(
     const stampAt = new Date(now());
     // The token files of all the agent's sensors share one budget.
     const budget = decoyBudget();
+    // On this server's clock, as the heartbeat's last_seen_at it is compared with.
+    const changedAt = stampAt.toISOString();
     const keptBy = new Map(plan.keep.map((k) => [k.input, k.id]));
     const ownById = new Map(own.map((r) => [r.id, r]));
     let saved: { version: number; changed: number };
@@ -1425,12 +1429,13 @@ export function registerAgentRoutes(
                 enabled: s.enabled,
                 config,
                 createdAt: now,
+                changedAt,
               })
               .run();
           } else if (!sameSensor(keptRow, { kind: s.kind, enabled: s.enabled, config })) {
             changed += 1;
             tx.update(agentSensors)
-              .set({ kind: s.kind, enabled: s.enabled, config, state: null, stateError: null, stateAt: null })
+              .set({ kind: s.kind, enabled: s.enabled, config, state: null, stateError: null, stateAt: null, changedAt })
               .where(and(eq(agentSensors.id, keptRow.id), eq(agentSensors.agentId, id)))
               .run();
           }
@@ -1640,14 +1645,14 @@ export function bindToken(tx: DbOrTx, agentId: string, tokenId: string, assigned
  */
 /**
  * A re-enrolment on a system that is not Windows: the agent's enabled winlog
- * sensors are disabled (their reported state cleared, the agent's sensors
- * version raised) and its ad_account bindings removed, in the enrolment's
+ * sensors are disabled (their reported state cleared, changed_at set to
+ * `at`, the agent's sensors version raised) and its ad_account bindings removed, in the enrolment's
  * transaction. Null when there was nothing to change.
  */
-function disableWinlog(tx: DbOrTx, agentId: string): { sensors: number; tokens_unbound: number } | null {
+function disableWinlog(tx: DbOrTx, agentId: string, at: string): { sensors: number; tokens_unbound: number } | null {
   const sensors = tx
     .update(agentSensors)
-    .set({ enabled: false, state: null, stateError: null, stateAt: null })
+    .set({ enabled: false, state: null, stateError: null, stateAt: null, changedAt: at })
     .where(and(eq(agentSensors.agentId, agentId), eq(agentSensors.kind, "winlog"), eq(agentSensors.enabled, true)))
     .run().changes;
   if (sensors > 0) bumpSensorsVersion(tx, agentId, null);

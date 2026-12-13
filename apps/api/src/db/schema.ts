@@ -236,6 +236,11 @@ export const agentSensors = sqliteTable(
     // for the agent's own sensors.
     groupId: text("group_id"),
     groupSensorId: text("group_sensor_id"),
+    // When the row was inserted or its kind, enabled or config last changed
+    // (the API's clock); null: no change pending (a row from before). A
+    // state reported by a heartbeat collected before the change reached the
+    // agent is not stored (alerts/agent-monitor.ts).
+    changedAt: text("changed_at"),
   },
   (t) => [
     index("agent_sensors_agent_idx").on(t.agentId),

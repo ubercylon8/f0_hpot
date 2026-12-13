@@ -292,12 +292,26 @@ export class AgentMonitor {
    * merely because a heartbeat arrived, and deleted in the transaction that
    * raises them.
    *
+   * A report on a sensor whose row changed (changed_at) at or after
+   * `previousBeatAt`, the agent's last_seen_at before this heartbeat, is
+   * not stored and raises nothing: the agent collected it before the answer
+   * that carried the change reached it, so it describes the sensor as it
+   * was. The next heartbeat's report is stored. Null `previousBeatAt`, or a
+   * row whose changed_at is null: every report is stored.
+   *
    * Pass the heartbeat's transaction as `tx` so the heartbeat is one write
    * transaction; without it the call opens its own.
    */
-  recordSensorStates(agentId: string, hostname: string, states: SensorState[], now: number, tx?: DbOrTx): void {
+  recordSensorStates(
+    agentId: string,
+    hostname: string,
+    states: SensorState[],
+    now: number,
+    previousBeatAt: string | null,
+    tx?: DbOrTx,
+  ): void {
     if (states.length === 0) return;
-    const store = (t: DbOrTx) => this.storeSensorStates(t, agentId, hostname, states, now);
+    const store = (t: DbOrTx) => this.storeSensorStates(t, agentId, hostname, states, now, previousBeatAt);
     const raised = tx ? store(tx) : this.db.transaction(store);
     // The worker wakes asynchronously, after the caller's transaction ends.
     if (raised) this.opts.onAlert?.();
@@ -309,6 +323,7 @@ export class AgentMonitor {
     hostname: string,
     states: SensorState[],
     now: number,
+    previousBeatAt: string | null,
   ): boolean {
     const nowDate = new Date(now);
     const nowIso = nowDate.toISOString();
@@ -339,11 +354,14 @@ export class AgentMonitor {
           panics: agentSensors.panics,
           state: agentSensors.state,
           stateError: agentSensors.stateError,
+          changedAt: agentSensors.changedAt,
         })
         .from(agentSensors)
         .where(mine)
         .get();
       if (!row) continue;
+      // Collected before the change reached the agent: the sensor as it was.
+      if (row.changedAt !== null && previousBeatAt !== null && row.changedAt >= previousBeatAt) continue;
       tx.update(agentSensors)
         .set({ state: s.state, stateError: s.error ?? null, stateAt: nowIso, panics: s.panics })
         .where(mine)

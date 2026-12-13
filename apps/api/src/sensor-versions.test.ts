@@ -8,7 +8,7 @@ import { desc, eq } from "drizzle-orm";
 import type { FastifyInstance, LightMyRequestResponse } from "fastify";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createDb, migrate, type Db } from "./db/index.js";
-import { agents, agentSensors, auditLog } from "./db/schema.js";
+import { agents, agentSensors, alerts, auditLog, pipelineState } from "./db/schema.js";
 import { newId } from "./ids.js";
 import { planOwnRows, sensorRuleErrors } from "./sensor-save.js";
 import { buildServer } from "./server.js";
@@ -50,7 +50,10 @@ interface Listed {
 }
 
 async function setup() {
-  const built = buildServer({ dbPath: ":memory:", logStream: quiet() });
+  // A clock that moves a second at every reading: a heartbeat is always
+  // later than the save before it, as on a real host.
+  const clock = { t: Date.parse("2026-12-13T00:00:00.000Z") };
+  const built = buildServer({ dbPath: ":memory:", logStream: quiet(), now: () => (clock.t += 1000) });
   open.push(built.app);
   await built.app.ready();
   const { app, db } = built;
@@ -133,6 +136,9 @@ describe("sensors_version", () => {
     const now = await s.listed(a.agentId);
     expect(now.sensors[0]).toMatchObject({ kind: "winlog", enabled: false });
     expect(now.sensorsVersion).toBe(1);
+    const row = s.db.select().from(agentSensors).where(eq(agentSensors.agentId, a.agentId)).get()!;
+    const enrolledAt = s.db.select({ at: agents.lastSeenAt }).from(agents).where(eq(agents.id, a.agentId)).get()!.at;
+    expect(row.changedAt).toBe(enrolledAt);
   });
 
   it("does not rise when a re-enrolment changes no sensor", async () => {
@@ -157,6 +163,8 @@ describe("sensor ids across saves", () => {
     expect((await s.put(a.agentId, { sensors: [SSH, HTTP], sensorsVersion: 0 })).statusCode).toBe(200);
     const [sa, sb] = (await s.listed(a.agentId)).sensors;
     if (!sa || !sb) throw new Error("two sensors expected");
+    // The first heartbeat after the save gives the agent its sensors; the next one reports them.
+    expect((await s.beat(a, [])).statusCode).toBe(200);
     const beat = await s.beat(a, [
       { id: sa.id, kind: "ssh", state: "running", panics: 2 },
       { id: sb.id, kind: "http_login", state: "running", panics: 1 },
@@ -189,6 +197,7 @@ describe("sensor ids across saves", () => {
     const a = await agentFixture(s.app, { admin: s.admin });
     expect((await s.put(a.agentId, { sensors: [SSH, HTTP], sensorsVersion: 0 })).statusCode).toBe(200);
     const before = (await s.listed(a.agentId)).sensors;
+    expect((await s.beat(a, [])).statusCode).toBe(200);
     expect(
       (await s.beat(a, before.map((x) => ({ id: x.id, kind: x.kind, state: "running", panics: 0 })))).statusCode,
     ).toBe(200);
@@ -279,6 +288,66 @@ describe("sensor ids across saves", () => {
   });
 });
 
+describe("a state reported before a change reached the agent", () => {
+  it("is not stored and raises nothing; the next heartbeat's is stored", async () => {
+    const s = await setup();
+    const channel = await s.app.inject({
+      method: "POST",
+      url: "/api/v1/alert-channels",
+      headers: s.admin,
+      payload: { kind: "webhook", label: "A", config: { url: "https://a.example.invalid/h" } },
+    });
+    expect(channel.statusCode, channel.body).toBe(201);
+    const sensorFailed = () =>
+      s.db
+        .select()
+        .from(alerts)
+        .where(eq(alerts.kind, "system"))
+        .all()
+        .filter((r) => (r.payload as { system?: { code?: string } }).system?.code === "sensor_failed").length;
+    const owed = () => s.db.select().from(pipelineState).all().filter((r) => r.key.startsWith("sensor:owed:")).length;
+
+    const a = await agentFixture(s.app, { admin: s.admin });
+    expect((await s.put(a.agentId, { sensors: [{ kind: "ssh", enabled: true, config: { port: 2201 } }], sensorsVersion: 0 })).statusCode).toBe(200);
+    const id = (await s.listed(a.agentId)).sensors[0]!.id;
+    expect((await s.beat(a, [])).statusCode).toBe(200);
+    const failed = { id, kind: "ssh", state: "failed", error: "bind: address in use", panics: 0 };
+    expect((await s.beat(a, [failed])).statusCode).toBe(200);
+    expect((await s.listed(a.agentId)).sensors[0]).toMatchObject({ id, state: "failed" });
+    expect(sensorFailed()).toBe(1);
+
+    // Moved to a free port: the agent's next report was collected before it got the change.
+    const moved = await s.put(a.agentId, { sensors: [{ id, kind: "ssh", enabled: true, config: { ...(await s.listed(a.agentId)).sensors[0]!.config, port: 2299 } }], sensorsVersion: 1 });
+    expect(moved.statusCode, moved.body).toBe(200);
+    expect((await s.listed(a.agentId)).sensors[0]).toMatchObject({ id, state: "unknown" });
+    expect((await s.beat(a, [failed])).statusCode).toBe(200);
+    expect((await s.listed(a.agentId)).sensors[0]).toMatchObject({ id, state: "unknown" });
+    expect([sensorFailed(), owed()]).toEqual([1, 0]);
+
+    // The heartbeat after it describes the sensor as changed.
+    expect((await s.beat(a, [{ id, kind: "ssh", state: "running", panics: 0 }])).statusCode).toBe(200);
+    expect((await s.listed(a.agentId)).sensors[0]).toMatchObject({ id, state: "running" });
+  });
+
+  it("leaves an unchanged sensor's report stored", async () => {
+    const s = await setup();
+    const a = await agentFixture(s.app, { admin: s.admin });
+    expect((await s.put(a.agentId, { sensors: [SSH, HTTP], sensorsVersion: 0 })).statusCode).toBe(200);
+    const [sa, sb] = (await s.listed(a.agentId)).sensors;
+    expect((await s.beat(a, [])).statusCode).toBe(200);
+    expect((await s.put(a.agentId, { sensors: [{ ...SSH, id: sa!.id, config: sa!.config }, { ...HTTP, id: sb!.id, config: { ...sb!.config, app_name: "NAS" } }], sensorsVersion: 1 })).statusCode).toBe(200);
+    expect(
+      (
+        await s.beat(a, [
+          { id: sa!.id, kind: "ssh", state: "running", panics: 0 },
+          { id: sb!.id, kind: "http_login", state: "failed", error: "old", panics: 0 },
+        ])
+      ).statusCode,
+    ).toBe(200);
+    expect((await s.listed(a.agentId)).sensors.map((x) => x.state)).toEqual(["running", "unknown"]);
+  });
+});
+
 describe("port clash on a save", () => {
   it("refuses two ssh sensors on the default port, naming both", async () => {
     const s = await setup();
@@ -363,13 +432,16 @@ describe("the port migration", () => {
     );
     row.run("sns_a1", "agt_a", "ssh", JSON.stringify({ port: "2200", token_id: "t1" }), at, at);
     row.run("sns_a2", "agt_a", "rdp", JSON.stringify({ port: "3390x" }), at, at);
+    row.run("sns_a3", "agt_a", "http_login", JSON.stringify({ port: "8090" }), at, at);
     row.run("sns_b1", "agt_b", "smb", JSON.stringify({ port: 445 }), at, at);
     row.run("sns_b2", "agt_b", "ssh", "not json", at, at);
 
     migrate(db);
     const config = (id: string) => db.select().from(agentSensors).where(eq(agentSensors.id, id)).get()!;
     expect(config("sns_a1")).toMatchObject({ config: { port: 2200, token_id: "t1" }, state: null, stateAt: null, panics: 3 });
-    expect(config("sns_a2")).toMatchObject({ config: { port: "3390x" }, state: "running" });
+    expect(config("sns_a1").changedAt).toEqual(expect.any(String));
+    expect(config("sns_a3")).toMatchObject({ config: { port: 8090 }, state: null });
+    expect(config("sns_a2")).toMatchObject({ config: { port: "3390x" }, state: "running", changedAt: null });
     expect(config("sns_b1")).toMatchObject({ config: { port: 445 }, state: "running" });
     const version = (id: string) => db.select({ v: agents.sensorsVersion }).from(agents).where(eq(agents.id, id)).get()!.v;
     expect([version("agt_a"), version("agt_b")]).toEqual([1, 0]);
