@@ -271,7 +271,9 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "sc qc: $LASTEXITCODE; the service is not registered" }
             if ($qc -notmatch 'START_TYPE\s+:\s+2\s+AUTO_START') { throw 'the service does not start automatically' }
             if ($qc -notmatch 'SERVICE_START_NAME\s+:\s+LocalSystem') { throw 'the service does not run as LocalSystem' }
-            if ($qc -notmatch ('BINARY_PATH_NAME\s+:\s+"?' + [regex]::Escape($Exe) + '"?\s+--package-managed\s*(\n|$)')) { throw 'the service does not run the installed exe with --package-managed' }
+            # The path is quoted: unquoted, a path with a space is a service
+            # path an attacker's C:\Program.exe could answer.
+            if ($qc -notmatch ('BINARY_PATH_NAME\s+:\s+"' + [regex]::Escape($Exe) + '"\s+--package-managed\s*(\n|$)')) { throw 'the service does not run the installed exe, its path quoted, with --package-managed' }
             for ($i = 0; $i -lt 30; $i++) {
               $q = (sc.exe query $env:SERVICE) -join "`n"
               if ($q -match "STATE\s+:\s+\d+\s+$State" -or $State -eq 'STOPPED') { break }
@@ -320,7 +322,17 @@ jobs:
             try { $text = (New-Object IO.StreamReader $stream).ReadToEnd() } finally { $stream.Dispose() }
             @($text -split "`n" | Where-Object { $_ -match 'enrolment accepted' }).Count
           }
-          $StateFile = Join-Path $env:ProgramData 'f0-deception\agent.yaml'
+          $StateDir = Join-Path $env:ProgramData 'f0-deception'
+          $StateFile = Join-Path $StateDir 'agent.yaml'
+          # The state directory's owner. The agent uses it only when that is
+          # SYSTEM, Administrators or its own account, and makes it owned by
+          # Administrators when it creates it (internal/config).
+          function Get-StateOwner { (Get-Acl -LiteralPath $StateDir).GetOwner([System.Security.Principal.SecurityIdentifier]).Value }
+          function Assert-StateOwner {
+            $o = Get-StateOwner
+            Write-Host "state directory owner: $o"
+            if ($o -ne 'S-1-5-32-544' -and $o -ne 'S-1-5-18') { throw "the state directory is owned by $o, not Administrators or SYSTEM" }
+          }
           # The enrolled marker an upgrade reads to start the service; the
           # agent writes it too, as the package's service (enrolled_marker.go).
           $MarkerKey = 'HKLM:\Software\f0_hpot\agent'
@@ -468,6 +480,7 @@ jobs:
             if ((Get-TokenFileStamp $TokenFile) -ne $stamp) { throw 'the MSI changed the token file' }
             Write-Host "token file left as it was: $TokenFile"
             if ((Get-Enrolments) -ne 1) { throw "the console accepted $(Get-Enrolments) enrolments, expected 1" }
+            Assert-StateOwner
             Assert-Registered '0.0.0' 'RUNNING'
             Assert-AgentSetRecoveryActions
             Assert-Marker
@@ -506,6 +519,7 @@ jobs:
             if ($code -ne 0 -or -not (Test-Path $StateFile)) { throw "the exe did not enrol (exit $code)" }
             $ErrorActionPreference = 'Stop'
             if ((Get-Enrolments) -ne 2) { throw "the console accepted $(Get-Enrolments) enrolments, expected 2" }
+            Assert-StateOwner
             Invoke-Msiexec 0 'enrolled-host.log' @('/i', "`"$Msi`"") | Out-Null
             Assert-Registered '0.0.0'
             Assert-NoMarker
@@ -534,3 +548,43 @@ jobs:
               if ((Test-Path $path) -and (Get-Item $path).Length -gt 0) { Write-Host "== $f"; Get-Content $path | Out-Host }
             }
           }
+
+      # The state the step before kept, now owned by BUILTIN\Users, which
+      # stands for a standard user who made the directory before the agent
+      # did: the agent refuses it at start, naming it and its owner, and
+      # changes nothing. An administrator making Administrators its owner
+      # (AGENT-GUIDE) lets the agent start again.
+      - name: A state directory another account owns is refused and left as it is
+        run: |
+          . (Join-Path $env:RUNNER_TEMP 'msi-helpers.ps1')
+          if (-not (Test-Path $StateFile)) { throw 'no state from the step before' }
+          $hash = (Get-FileHash -LiteralPath $StateFile -Algorithm SHA256).Hash
+          icacls.exe $StateDir /setowner '*S-1-5-32-545' | Out-Host
+          if ($LASTEXITCODE -ne 0) { throw 'icacls /setowner failed' }
+          if ((Get-StateOwner) -ne 'S-1-5-32-545') { throw 'the owner was not changed' }
+          # Runs the agent in the foreground, as the runner's administrator,
+          # for at most $Seconds; returns its exit code ($null: still running,
+          # then stopped) and its output.
+          function Start-Agent([string]$Name, [int]$Seconds) {
+            $out = Join-Path $env:RUNNER_TEMP "$Name.out"
+            $err = Join-Path $env:RUNNER_TEMP "$Name.err"
+            $p = Start-Process -FilePath $AgentExe -PassThru -NoNewWindow -RedirectStandardOutput $out -RedirectStandardError $err
+            $null = $p.Handle
+            $code = $null
+            if ($p.WaitForExit($Seconds * 1000)) { $code = $p.ExitCode } else { Stop-Process -Id $p.Id -Force; $p.WaitForExit() }
+            $text = ((Get-Content -Raw -LiteralPath $out), (Get-Content -Raw -LiteralPath $err)) -join "`n"
+            $text | Out-Host
+            return @($code, $text)
+          }
+          $code, $text = Start-Agent 'owner-refused' 30
+          if ($null -eq $code) { throw 'the agent ran with a state directory BUILTIN\Users owns' }
+          if ($code -eq 0) { throw 'the agent exited 0' }
+          if (-not $text.Contains("the state directory $StateDir is owned by S-1-5-32-545,")) { throw 'the refusal does not name the directory and its owner' }
+          if ((Get-StateOwner) -ne 'S-1-5-32-545') { throw 'the agent changed the owner' }
+          if ((Get-FileHash -LiteralPath $StateFile -Algorithm SHA256).Hash -ne $hash) { throw 'the agent changed its state file' }
+          Write-Host 'refused at start, named, left as it was'
+          icacls.exe $StateDir /setowner '*S-1-5-32-544' /T | Out-Host
+          if ($LASTEXITCODE -ne 0) { throw 'icacls /setowner failed' }
+          $code, $text = Start-Agent 'owner-restored' 10
+          if ($null -ne $code -or $text.Contains('is owned by')) { throw "the agent did not start once Administrators owned the directory (exit $code)" }
+          Write-Host 'starts again once Administrators own it'

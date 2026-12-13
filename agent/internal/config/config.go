@@ -38,12 +38,17 @@ func statePath() (string, error) {
 // created by an older agent is tightened too. If it cannot be applied the
 // directory is refused, which stops the agent at start: better no sensor on
 // this host, visibly offline in the console, than its secrets left readable.
+// So is a directory another account owns (checkOwner; Windows only), since
+// its owner could undo the restriction.
 func openStateDir() (string, error) {
 	dir, err := stateDir()
 	if err != nil {
 		return "", err
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := makeDir(dir); err != nil {
+		return "", err
+	}
+	if err := checkOwner("state directory", dir); err != nil {
 		return "", err
 	}
 	if err := restrictDir(dir); err != nil {
@@ -54,6 +59,9 @@ func openStateDir() (string, error) {
 
 // restrictDir is RestrictDir, replaceable in tests.
 var restrictDir = RestrictDir
+
+// checkOwner is checkDirOwner, replaceable in tests. It only reads.
+var checkOwner = checkDirOwner
 
 // SpoolDir returns <state dir>/spool, creating it 0700. It holds triggers
 // waiting to be sent to the console.
@@ -72,14 +80,15 @@ func SpoolDir() (string, error) {
 // KeysDir returns <state dir>/keys, creating it 0700 and restricting who
 // can read it. It holds the honeypots' host keys and certificates. A keys
 // path that is not a plain directory (a link to somewhere else, say) is
-// refused rather than followed.
+// refused rather than followed, and so, on Windows, is one another account
+// owns (checkOwner).
 func KeysDir() (string, error) {
 	dir, err := openStateDir()
 	if err != nil {
 		return "", err
 	}
 	keys := filepath.Join(dir, "keys")
-	if err := os.MkdirAll(keys, 0o700); err != nil {
+	if err := makeDir(keys); err != nil {
 		return "", err
 	}
 	fi, err := os.Lstat(keys)
@@ -89,8 +98,11 @@ func KeysDir() (string, error) {
 	if !fi.IsDir() || fi.Mode()&(fs.ModeSymlink|fs.ModeIrregular) != 0 {
 		return "", fmt.Errorf("the key directory %s is not a plain directory (mode %v)", keys, fi.Mode())
 	}
+	if err := checkOwner("key directory", keys); err != nil {
+		return "", err
+	}
 	if runtime.GOOS != "windows" {
-		// MkdirAll leaves an existing directory's mode alone.
+		// makeDir leaves an existing directory's mode alone.
 		if err := os.Chmod(keys, 0o700); err != nil {
 			return "", err
 		}

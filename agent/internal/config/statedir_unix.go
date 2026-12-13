@@ -35,3 +35,10 @@ func legacyStateDir() (string, error) { return "", nil }
 // RestrictDir is a no-op off Windows: the directory was created 0700, which
 // already limits it to the agent's own user.
 func RestrictDir(string) error { return nil }
+
+// makeDir creates dir, and its parents, 0700 if it is not there.
+func makeDir(dir string) error { return os.MkdirAll(dir, 0o700) }
+
+// checkDirOwner accepts every owner off Windows: the directory is 0700
+// under the agent's own home, which no other account can create.
+func checkDirOwner(string, string) error { return nil }
