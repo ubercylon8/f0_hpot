@@ -16,18 +16,34 @@
 #       asked for, a regular file, is moved into <out-dir>.
 #       `make packages` runs this.
 #
+#   in-container.sh msi <out-dir> <version>
+#       Runs wixl to make <out-dir>/f0-deception-agent-<version>-windows-amd64.msi
+#       from <out-dir>/f0-deception-agent-windows-amd64.exe and
+#       f0-deception-agent.wxs, as the caller's user, in the image
+#       wixl.Dockerfile describes (built first, from that file alone: the
+#       one step with a network). The MSI's ProductVersion is <version>
+#       padded to three numbers (1 -> 1.0.0, 1.2 -> 1.2.0; 0.0.0 stays
+#       0.0.0); a fourth number is refused, because Windows Installer
+#       ignores it when it orders versions, and so are numbers over its
+#       limits (255.255.65535). Any wixl output on stderr fails the build:
+#       wixl drops what it does not know and still exits 0. Mounted as for
+#       nfpm: an empty output directory, the exe and this directory.
+#       `make msi` runs this.
+#
 #   in-container.sh inspect <package>...
 #       Runs inspect-packages.sh on each package: a deb in the Debian image,
-#       a rpm in the Rocky Linux image. The package's agent must be the
-#       binary beside it, f0-deception-agent-linux-<arch> (its sha256 is
-#       passed in). Mounted: the package and this directory, read-only.
+#       a rpm in the Rocky Linux image; inspect-msi.sh on an MSI in the
+#       wixl image. The package's agent must be the binary beside it,
+#       f0-deception-agent-linux-<arch> or
+#       f0-deception-agent-windows-amd64.exe (its sha256 is passed in).
+#       Mounted: the package and this directory, read-only.
 #
 # Nothing else is mounted (not the checkout, not the CI runner's temporary
 # directory or its environment files) and only the variables named here are
-# passed in: nfpm is third-party code, and in the release job it must not
-# reach the signing key, the job's tokens or the steps that follow. The
-# images are the ones test-in-container.sh pins. The container engine is
-# $CONTAINER_ENGINE, default docker.
+# passed in: nfpm and wixl are third-party code, and in the release job
+# they must not reach the signing key, the job's tokens or the steps that
+# follow. The Debian and Rocky images are the ones test-in-container.sh
+# pins. The container engine is $CONTAINER_ENGINE, default docker.
 set -eu
 
 DEBIAN_IMAGE='debian:12-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e'
@@ -51,13 +67,16 @@ absolute() {
 	fi
 }
 
-current='' staging=''
+current='' staging='' errors=''
 cleanup() {
 	if [ -n "$current" ]; then
 		"$engine" rm -f "$current" >/dev/null 2>&1 || true
 	fi
 	if [ -n "$staging" ]; then
 		rm -rf "$staging"
+	fi
+	if [ -n "$errors" ]; then
+		rm -f "$errors"
 	fi
 }
 trap cleanup EXIT
@@ -116,29 +135,98 @@ build() {
 	done
 }
 
+# The MSI's ProductVersion for a version (the release tag without its v):
+# three numbers, the missing ones 0, each within Windows Installer's limits.
+msi_product_version() {
+	printf '%s\n' "$1" | awk -F. '
+		NF < 1 || NF > 3 { exit 1 }
+		{ for (i = 1; i <= NF; i++) if ($i !~ /^[0-9]+$/) exit 1 }
+		{
+			major = $1 + 0; minor = (NF >= 2 ? $2 + 0 : 0); build = (NF >= 3 ? $3 + 0 : 0)
+			if (major > 255 || minor > 255 || build > 65535) exit 1
+			printf "%d.%d.%d\n", major, minor, build
+		}'
+}
+
+# wixl_image: the id of the image wixl.Dockerfile describes, built once.
+# The build sends no context, only the file.
+wixl_image=''
+wixl_image() {
+	if [ -z "$wixl_image" ]; then
+		wixl_image=$("$engine" build -q - <"$here/wixl.Dockerfile") && [ -n "$wixl_image" ] ||
+			die "cannot build the wixl image from wixl.Dockerfile"
+	fi
+}
+
+msi() {
+	[ $# -eq 2 ] || die "usage: $0 msi <out-dir> <version>"
+	[ -d "$1" ] || die "no directory $1"
+	out=$(absolute "$1")
+	version=$2
+	product_version=$(msi_product_version "$version") ||
+		die "an MSI's version is one to three numbers up to 255.255.65535 (Windows Installer orders no more), not '$version'"
+	exe=$out/$BINARY-windows-amd64.exe
+	[ -f "$exe" ] || die "no $exe"
+	package=$BINARY-$version-windows-amd64.msi
+	wixl_image
+	staging=$(mktemp -d "$out/.wixl-out.XXXXXX")
+	errors=$(mktemp)
+	rc=0
+	run "f0-msi-build-$$" --user "$(id -u):$(id -g)" --cap-drop ALL -e HOME=/tmp \
+		-v "$staging:/out" -v "$exe:/in/$BINARY.exe:ro" -v "$here:/work/packaging:ro" \
+		"$wixl_image" wixl -a x64 -D ProductVersion="$product_version" -D SourceDir=/in \
+		-o "/out/$package" /work/packaging/f0-deception-agent.wxs 2>"$errors" || rc=$?
+	if [ -s "$errors" ]; then
+		cat "$errors" >&2
+		die "wixl wrote to stderr (exit $rc): it drops what it does not know, so its MSI is refused"
+	fi
+	[ "$rc" -eq 0 ] || die "wixl failed (exit $rc)"
+	[ -f "$staging/$package" ] && [ ! -L "$staging/$package" ] || die "wixl made no file $package"
+	mv -f "$staging/$package" "$out/$package"
+	rm -rf "$staging" "$errors"
+	staging='' errors=''
+	echo "in-container: built $out/$package (ProductVersion $product_version)"
+}
+
 inspect() {
 	[ $# -ge 1 ] || die "usage: $0 inspect <package>..."
 	status=0 n=0
 	for pkg; do
+		[ -f "$pkg" ] || die "no package at $pkg"
+		case "$pkg" in
+		*-amd64.deb | *-amd64.rpm) binary=$BINARY-linux-amd64 ;;
+		*-arm64.deb | *-arm64.rpm) binary=$BINARY-linux-arm64 ;;
+		*-windows-amd64.msi) binary=$BINARY-windows-amd64.exe ;;
+		*.deb | *.rpm | *.msi) die "$pkg names no architecture (…-amd64.<deb|rpm>, …-arm64.<deb|rpm> or …-windows-amd64.msi)" ;;
+		*) die "$pkg is not a .deb, a .rpm or an .msi" ;;
+		esac
 		case "$pkg" in
 		*.deb) image=$DEBIAN_IMAGE ;;
 		*.rpm) image=$ROCKY_IMAGE ;;
-		*) die "$pkg is neither a .deb nor a .rpm" ;;
+		*.msi)
+			wixl_image
+			image=$wixl_image
+			;;
 		esac
-		[ -f "$pkg" ] || die "no package at $pkg"
-		case "$pkg" in
-		*-amd64.deb | *-amd64.rpm) arch=amd64 ;;
-		*-arm64.deb | *-arm64.rpm) arch=arm64 ;;
-		*) die "$pkg names no architecture (…-amd64 or …-arm64)" ;;
-		esac
-		binary=$(dirname "$pkg")/$BINARY-linux-$arch
+		binary=$(dirname "$pkg")/$binary
 		[ -f "$binary" ] || die "no $binary beside $pkg: the packaged agent is compared with it"
 		sha256=$(sha256sum "$binary" | cut -d' ' -f1)
 		n=$((n + 1))
-		# Root in the container: rpm unpacks with --root.
-		run "f0-pkg-inspect-$$-$n" \
-			-v "$(absolute "$pkg"):/pkg/$(basename "$pkg"):ro" -v "$here:/packaging:ro" \
-			"$image" sh /packaging/inspect-packages.sh "/pkg/$(basename "$pkg")" "$sha256" || status=1
+		mounts="$(absolute "$pkg"):/pkg/$(basename "$pkg"):ro"
+		case "$pkg" in
+		*.msi)
+			# msiextract needs no privilege.
+			run "f0-pkg-inspect-$$-$n" --user "$(id -u):$(id -g)" --cap-drop ALL \
+				-v "$mounts" -v "$here:/packaging:ro" \
+				"$image" sh /packaging/inspect-msi.sh "/pkg/$(basename "$pkg")" "$sha256" || status=1
+			;;
+		*)
+			# Root in the container: rpm unpacks with --root.
+			run "f0-pkg-inspect-$$-$n" \
+				-v "$mounts" -v "$here:/packaging:ro" \
+				"$image" sh /packaging/inspect-packages.sh "/pkg/$(basename "$pkg")" "$sha256" || status=1
+			;;
+		esac
 	done
 	[ "$status" -eq 0 ] || echo "in-container: a package failed its inspection" >&2
 	return "$status"
@@ -149,9 +237,13 @@ build)
 	shift
 	build "$@"
 	;;
+msi)
+	shift
+	msi "$@"
+	;;
 inspect)
 	shift
 	inspect "$@"
 	;;
-*) die "usage: $0 build <out-dir> <version> <nfpm> | inspect <package>..." ;;
+*) die "usage: $0 build <out-dir> <version> <nfpm> | msi <out-dir> <version> | inspect <package>..." ;;
 esac

@@ -98,10 +98,23 @@ jobs:
           VERSION: ${{ github.ref_name }}
         run: make packages VERSION="$VERSION" NFPM="$RUNNER_TEMP/nfpm/nfpm"
 
+      # bin/f0-deception-agent-<version>-windows-amd64.msi from the exe just
+      # built, likewise before signing. wixl runs in a container built from
+      # packaging/wixl.Dockerfile, with no network and none of this job's
+      # files but the exe; any wixl output on stderr fails it. The MSI is not
+      # reproducible (wixl stamps a new revision UUID and the build time),
+      # and not Authenticode-signed; the signed manifest and SHA256SUMS hold
+      # its hash like every file's.
+      - name: Build the MSI
+        working-directory: agent
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: make msi VERSION="$VERSION"
+
       # The files the release publishes, before they are signed.
       - name: Inspect the packages
         working-directory: agent
-        run: sh packaging/in-container.sh inspect bin/f0-deception-agent-*.deb bin/f0-deception-agent-*.rpm
+        run: sh packaging/in-container.sh inspect bin/f0-deception-agent-*.deb bin/f0-deception-agent-*.rpm bin/f0-deception-agent-*.msi
 
       - name: Sign release manifest
         working-directory: agent

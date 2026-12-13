@@ -1,4 +1,4 @@
-# Agent packages (deb, rpm)
+# Agent packages (deb, rpm, MSI)
 
 `make packages VERSION=v1.2.3` (from `agent/`, after `make release VERSION=v1.2.3`) wraps the Linux binaries in
 `bin/` byte for byte into `bin/f0-deception-agent-1.2.3-linux-{amd64,arm64}.{deb,rpm}`. `VERSION` must pass
@@ -20,8 +20,11 @@ make packages VERSION=v1.2.3 NFPM=<dir>/nfpm
 | `scripts/postinstall.sh` | makes `/etc/f0-deception-agent` 0700 root; enrols only from its `enroll.env`, never on an enrolled host; enables the service only after a successful enrolment |
 | `scripts/preremove.sh` | a removal (not an upgrade) disables and stops the service, unless the one-line installer's unit (`/etc/systemd/system`) overrides it |
 | `scripts/postremove.sh` | deb purge removes `/etc/f0-deception-agent` and `/root/.f0-deception`, counting (never deleting) the files `keys/host-writes.json` lists; rpm erase keeps both |
-| `in-container.sh` | `build`: runs nfpm in a container (above); `inspect`: runs `inspect-packages.sh` on each package in the pinned Debian or Rocky image, with no network, against the sha256 of the `f0-deception-agent-linux-<arch>` beside it; CI and the release run both |
+| `in-container.sh` | `build`: runs nfpm in a container (above); `msi`: runs wixl in a container (below); `inspect`: runs `inspect-packages.sh` on each deb or rpm in the pinned Debian or Rocky image, and `inspect-msi.sh` on an MSI in the wixl image, with no network, against the sha256 of the `f0-deception-agent-linux-<arch>` or `f0-deception-agent-windows-amd64.exe` beside it; CI and the release run both |
 | `inspect-packages.sh` | prints a package's control fields and files; fails when `/usr/bin/f0-deception-agent` is missing or is not the release binary the package was built from (by sha256), on a file under `/etc/f0-deception-agent/` or named `enroll.env`, on `F0_AGENT_ENROLL_TOKEN=`/`F0_AGENT_SERVER=` with a value or an `f0et_`/`f0k_` token-shaped string in any unpacked file, maintainer script, the header or the file list, and on an `-enroll`/`-server` argument (one or two dashes, `=` or space, quoted or not) anywhere but in the release binary |
+| `f0-deception-agent.wxs` | the MSI (below) |
+| `wixl.Dockerfile` | wixl and msitools 0.106 on a pinned `debian:trixie-slim`, packages pinned by version |
+| `inspect-msi.sh` | fails when the MSI's payload is not exactly the release exe (by sha256), when its service, service control, enrolment custom action, launch conditions or registry searches are not the rows the `.wxs` makes (wixl drops what it does not know and exits 0), when the Property table gives `SERVER` or `ENROLL_TOKEN_FILE` a value, and on an enrolment value, a token-shaped string, a URL other than the homepage, or an `-enroll`/`-server` argument outside the one custom action, in any table, the summary information or the stream list (the exe: values and tokens only); prints the tables only when it passes |
 | `test-in-container.sh` | installs, upgrades, removes and purges a package in containers with `--network none` |
 | `fakeconsole.go` | answers an enrolment on the container's loopback for the test (`//go:build ignore`; never packaged) |
 
@@ -31,6 +34,43 @@ each says so.
 
 The scripts are POSIX `sh`, shared by both formats (they tell dpkg's arguments from rpm's), work without systemd
 (`[ -d /run/systemd/system ]`), never source the enrol file and make no network call but the agent's enrolment.
+
+## MSI
+
+`make msi VERSION=v1.2.3` (after `make release VERSION=v1.2.3`) wraps `bin/f0-deception-agent-windows-amd64.exe` byte
+for byte into `bin/f0-deception-agent-1.2.3-windows-amd64.msi`. wixl 0.106 runs in a container built from
+`wixl.Dockerfile` (the image build is the one step with a network; it is sent that file alone), with no network, as
+the caller, a read-only root, and only an empty output directory, the exe and this directory mounted. Any wixl output on
+stderr fails the build. ProductVersion is the version padded to three numbers (`v1` gives 1.0.0, `v0.0.0` gives 0.0.0);
+a fourth number, or one over 255.255.65535, is refused, since Windows Installer would not order it.
+
+```bat
+msiexec /i f0-deception-agent-1.2.3-windows-amd64.msi /qn
+msiexec /i f0-deception-agent-1.2.3-windows-amd64.msi /qn SERVER=https://console.example.test ENROLL_TOKEN_FILE=C:\path\enroll.env
+msiexec /x f0-deception-agent-1.2.3-windows-amd64.msi /qn
+```
+
+- It installs `%ProgramFiles%\f0_hpot\f0-deception-agent.exe` and registers the service `f0-deception-agent`:
+  LocalSystem, automatic start, run with `--package-managed`. Without `SERVER` it does not start it: an agent that is
+  not enrolled cannot run.
+- With `SERVER` and `ENROLL_TOKEN_FILE` (the enrol file's format, `F0_AGENT_ENROLL_TOKEN=...`), a deferred custom action
+  runs `"<install dir>\f0-deception-agent.exe" --server "[SERVER]" --enroll-file "[ENROLL_TOKEN_FILE]"` as SYSTEM after
+  the exe is installed, then the service starts. A failed enrolment fails the install (1603), which is rolled back.
+  The token is never on a command line or in msiexec's log; the file is the operator's to keep private (on Windows the
+  agent does not check its ACL) and to remove.
+- An upgrade (a later version's `msiexec /i`) replaces the earlier one and starts the service again when an earlier
+  install enrolled it (`HKLM\Software\f0_hpot\agent\EnrolledByMsi`), without enrolling a second time. Enrolment runs
+  on a first install only, never on a repair.
+- The service of the one-line installer (`f0-deception-agent --install`) has the same name: the MSI refuses that host
+  (a launch condition) and says to remove it first with `--uninstall`.
+- Uninstall stops and removes the service and the exe; the state in `%PROGRAMDATA%\f0-deception` is kept.
+- The agent sets the service's recovery actions (restart after 10 s, 30 s, 60 s) itself when it runs: wixl cannot.
+- `SERVER` and `ENROLL_TOKEN_FILE` are not secure properties (wixl writes `SecureCustomProperties` for its upgrade
+  rows and refuses a second), so they take effect only when an administrator or SYSTEM runs the install.
+- The MSI is not reproducible (wixl stamps a new revision UUID and the build time) and not Authenticode-signed.
+
+The `agent-msi` job of CI installs it on a GitHub-hosted `windows-latest` runner: a failed enrolment rolled back, the
+launch condition, an install without `SERVER`, an upgrade, an uninstall.
 
 ## Testing
 
@@ -49,7 +89,8 @@ of them does not (CI: empty for the deb, `abort purge purge_beside_installer` fo
 inspected, not installed:
 
 ```sh
-sh packaging/in-container.sh inspect bin/f0-deception-agent-1.2.3-linux-*.deb bin/f0-deception-agent-1.2.3-linux-*.rpm
+sh packaging/in-container.sh inspect bin/f0-deception-agent-1.2.3-linux-*.deb bin/f0-deception-agent-1.2.3-linux-*.rpm \
+  bin/f0-deception-agent-1.2.3-windows-amd64.msi
 ```
 
 Lint:
@@ -57,5 +98,5 @@ Lint:
 ```sh
 docker run --rm --network none -v "$PWD/packaging:/mnt:ro" -w /mnt \
   koalaman/shellcheck:stable@sha256:bb596a0d169b85ddd81d8b6d3a2ff6d5baf5fca10b97f575ebc647c3dff62b3d \
-  scripts/postinstall.sh scripts/preremove.sh scripts/postremove.sh test-in-container.sh inspect-packages.sh in-container.sh
+  scripts/postinstall.sh scripts/preremove.sh scripts/postremove.sh test-in-container.sh inspect-packages.sh in-container.sh inspect-msi.sh
 ```

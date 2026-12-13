@@ -156,11 +156,18 @@ jobs:
       - name: Build the deb and rpm packages
         run: make packages VERSION=v0.0.0 NFPM="$RUNNER_TEMP/nfpm/nfpm"
 
+      # wixl 0.106 in a container built from packaging/wixl.Dockerfile, with
+      # no network; any wixl output on stderr fails it.
+      - name: Build the MSI
+        run: make msi VERSION=v0.0.0
+
       # Control fields and file lists, in the pinned images; fails on a
       # missing agent, a file under /etc/f0-deception-agent, an enroll.env,
-      # or a token, key, server or enrolment command line.
+      # or a token, key, server or enrolment command line; and on an MSI
+      # whose service, enrolment action or launch conditions are not the
+      # ones packaging/f0-deception-agent.wxs describes.
       - name: Inspect the packages
-        run: sh packaging/in-container.sh inspect bin/f0-deception-agent-*.deb bin/f0-deception-agent-*.rpm
+        run: sh packaging/in-container.sh inspect bin/f0-deception-agent-*.deb bin/f0-deception-agent-*.rpm bin/f0-deception-agent-*.msi
 
       # Installs, upgrades, removes and purges in pinned images with no
       # network. Every case applies to a deb; the rpm skips exactly the
@@ -177,3 +184,143 @@ jobs:
           name: agent-binaries
           path: agent/bin/
           retention-days: 7
+
+      # For the Windows job: the MSI, and a 0.0.1 built from the same exe
+      # to upgrade it to.
+      - name: Build the MSIs the Windows job installs
+        run: |
+          mkdir "$RUNNER_TEMP/agent-msi"
+          cp bin/f0-deception-agent-windows-amd64.exe bin/f0-deception-agent-0.0.0-windows-amd64.msi "$RUNNER_TEMP/agent-msi/"
+          sh packaging/in-container.sh msi "$RUNNER_TEMP/agent-msi" 0.0.1
+          sh packaging/in-container.sh inspect "$RUNNER_TEMP/agent-msi/f0-deception-agent-0.0.1-windows-amd64.msi"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: agent-msi
+          path: ${{ runner.temp }}/agent-msi/*.msi
+          retention-days: 7
+
+  agent-msi:
+    name: Agent MSI — install, upgrade, remove (windows-latest)
+    needs: agent
+    # GitHub-hosted only: never a maintainer's machine or VM.
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      SERVICE: f0-deception-agent
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: agent-msi
+          path: msi
+
+      # The MSI, its log, and helpers every step loads.
+      - name: Write the helpers
+        run: |
+          @'
+          $ErrorActionPreference = 'Stop'
+          $Msi = (Resolve-Path 'msi\f0-deception-agent-0.0.0-windows-amd64.msi').Path
+          $MsiNext = (Resolve-Path 'msi\f0-deception-agent-0.0.1-windows-amd64.msi').Path
+          $Exe = Join-Path $env:ProgramFiles 'f0_hpot\f0-deception-agent.exe'
+          # msiexec's exit code; the log is printed when it is not the one expected.
+          function Invoke-Msiexec([int]$Want, [string]$Log, [string[]]$Arguments) {
+            $logPath = Join-Path $env:RUNNER_TEMP $Log
+            $p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList ($Arguments + @('/qn', '/norestart', '/l*v', "`"$logPath`""))
+            Write-Host "msiexec $($Arguments -join ' '): exit $($p.ExitCode)"
+            if ($p.ExitCode -ne $Want) { Get-Content $logPath -Tail 120 | Out-Host; throw "msiexec: exit $($p.ExitCode), expected $Want" }
+            return $logPath
+          }
+          function Assert-NoService {
+            sc.exe query $env:SERVICE | Out-Host
+            if ($LASTEXITCODE -ne 1060) { throw "the service $env:SERVICE is registered (sc query: $LASTEXITCODE, expected 1060)" }
+            $global:LASTEXITCODE = 0
+          }
+          # The product entries Windows lists under Programs and Features
+          # (callers wrap it in @(): one entry comes back unwrapped).
+          function Get-Products {
+            @(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
+              Where-Object { $_.DisplayName -eq 'f0_hpot deception agent' })
+          }
+          function Assert-Registered([string]$Version) {
+            $qc = (sc.exe qc $env:SERVICE) -join "`n"
+            $qc | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw "sc qc: $LASTEXITCODE; the service is not registered" }
+            if ($qc -notmatch 'START_TYPE\s+:\s+2\s+AUTO_START') { throw 'the service does not start automatically' }
+            if ($qc -notmatch 'SERVICE_START_NAME\s+:\s+LocalSystem') { throw 'the service does not run as LocalSystem' }
+            if ($qc -notmatch ('BINARY_PATH_NAME\s+:\s+"?' + [regex]::Escape($Exe) + '"?\s+--package-managed\s*(\n|$)')) { throw 'the service does not run the installed exe with --package-managed' }
+            $q = (sc.exe query $env:SERVICE) -join "`n"
+            $q | Out-Host
+            if ($q -notmatch 'STATE\s+:\s+1\s+STOPPED') { throw 'the service is not stopped: an agent that is not enrolled must not be started' }
+            $products = @(Get-Products)
+            $products | Format-Table DisplayName, DisplayVersion | Out-Host
+            if ($products.Count -ne 1 -or $products[0].DisplayVersion -ne $Version) { throw "expected one product, version $Version" }
+          }
+          '@ | Set-Content -Path (Join-Path $env:RUNNER_TEMP 'msi-helpers.ps1') -Encoding utf8
+
+      # SERVER names a host under .test, which never resolves; the token file
+      # is readable by SYSTEM and Administrators only. The deferred custom
+      # action runs the installed exe as SYSTEM, its enrolment fails, so the
+      # install fails (1603) and is rolled back: no service, no exe, no
+      # product. The token never reaches msiexec's log.
+      - name: A failed enrolment fails the install and rolls it back
+        run: |
+          . (Join-Path $env:RUNNER_TEMP 'msi-helpers.ps1')
+          $dir = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'enrol')
+          $tokenFile = Join-Path $dir 'enroll.env'
+          $token = 'example-placeholder-not-a-token-0123456789'
+          Set-Content -Path $tokenFile -Value "F0_AGENT_ENROLL_TOKEN=$token" -NoNewline -Encoding ascii
+          icacls.exe $tokenFile /inheritance:r /grant:r '*S-1-5-18:R' '*S-1-5-32-544:R' | Out-Host
+          if ($LASTEXITCODE -ne 0) { throw 'icacls failed' }
+          $log = Invoke-Msiexec 1603 'enrol-fail.log' @('/i', "`"$Msi`"", 'SERVER=https://console.example.test', "ENROLL_TOKEN_FILE=`"$tokenFile`"")
+          $ca = Select-String -Path $log -Pattern 'CustomAction Enroll returned actual error code (\d+)'
+          if (-not $ca) { Get-Content $log -Tail 120 | Out-Host; throw 'the Enroll custom action did not run' }
+          $ca | ForEach-Object { $_.Line } | Out-Host
+          if ($ca.Matches[0].Groups[1].Value -eq '0') { throw 'the Enroll custom action succeeded' }
+          Select-String -Path $log -Pattern 'Executing op: CustomActionSchedule|Rollback|Product: f0_hpot deception agent' | Select-Object -First 12 | ForEach-Object { $_.Line } | Out-Host
+          if (Select-String -Path $log -SimpleMatch $token -Quiet) { throw "the token reached msiexec's log" }
+          Assert-NoService
+          if (Test-Path $Exe) { throw 'the exe is left after the rollback' }
+          if (@(Get-Products).Count -ne 0) { throw 'the product is registered after the rollback' }
+
+      # The one-line installer's service has the same name: the MSI refuses
+      # that host and leaves the service as it was.
+      - name: A service the package did not install stops the install
+        run: |
+          . (Join-Path $env:RUNNER_TEMP 'msi-helpers.ps1')
+          sc.exe create $env:SERVICE binPath= 'C:\Windows\System32\cmd.exe /c exit 0' start= demand | Out-Host
+          if ($LASTEXITCODE -ne 0) { throw 'sc create failed' }
+          try {
+            $log = Invoke-Msiexec 1603 'launch-condition.log' @('/i', "`"$Msi`"")
+            if (-not (Select-String -Path $log -SimpleMatch 'A service named f0-deception-agent is already installed, not by this package' -Quiet)) { throw 'the install failed, but not on the launch condition' }
+            $qc = (sc.exe qc $env:SERVICE) -join "`n"
+            if ($LASTEXITCODE -ne 0 -or $qc -notmatch 'cmd\.exe') { throw "the existing service was changed" }
+            if (Test-Path $Exe) { throw 'the exe was installed' }
+          } finally {
+            sc.exe delete $env:SERVICE | Out-Host
+          }
+          if ($LASTEXITCODE -ne 0) { throw 'sc delete failed' }
+
+      - name: An install without SERVER registers the service and leaves it stopped
+        run: |
+          . (Join-Path $env:RUNNER_TEMP 'msi-helpers.ps1')
+          Invoke-Msiexec 0 'install.log' @('/i', "`"$Msi`"") | Out-Null
+          Assert-Registered '0.0.0'
+          $v = & $Exe --version
+          $v | Out-Host
+          if ($LASTEXITCODE -ne 0 -or $v[0] -ne 'version v0.0.0') { throw 'the installed exe is not the v0.0.0 agent' }
+
+      - name: An upgrade replaces it and keeps one service, stopped
+        run: |
+          . (Join-Path $env:RUNNER_TEMP 'msi-helpers.ps1')
+          Invoke-Msiexec 0 'upgrade.log' @('/i', "`"$MsiNext`"") | Out-Null
+          Assert-Registered '0.0.1'
+
+      - name: An uninstall removes the service and the exe
+        run: |
+          . (Join-Path $env:RUNNER_TEMP 'msi-helpers.ps1')
+          Invoke-Msiexec 0 'uninstall.log' @('/x', "`"$MsiNext`"") | Out-Null
+          Assert-NoService
+          if (Test-Path (Join-Path $env:ProgramFiles 'f0_hpot')) { throw 'the install folder is left' }
+          if (@(Get-Products).Count -ne 0) { throw 'the product is still registered' }
