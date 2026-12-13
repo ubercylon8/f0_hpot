@@ -286,6 +286,24 @@ describe("cloud decoys", () => {
     }
   });
 
+  it("the server instructions say what an ad_account hit means and that the product never contacts the domain; create_token takes ad_account", async () => {
+    const server = createServer({ apiBase, apiToken: "test-key" });
+    const client = new Client({ name: "test", version: "0" });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(a), client.connect(b)]);
+    try {
+      const text = client.getInstructions() ?? "";
+      expect(text).toContain("An ad_account token is a decoy Active Directory account");
+      expect(text).toContain("The product never contacts the domain");
+      const create = (await client.listTools()).tools.find((t) => t.name === "create_token");
+      expect(JSON.stringify(create?.inputSchema)).toContain("ad_account");
+      expect(JSON.stringify(create?.inputSchema)).toContain("sam_account_name");
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
   it("no tool arms a cloud decoy, fetches its module, downloads its credentials or reveals its key", async () => {
     const server = createServer({ apiBase, apiToken: "test-key" });
     const client = new Client({ name: "test", version: "0" });

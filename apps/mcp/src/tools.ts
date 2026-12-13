@@ -94,7 +94,10 @@ export function createServer(opts: { apiBase: string; apiToken: string }): McpSe
       "credentials file are the console's alone. " +
       "On a cloud token's incident, a probe's detail.cloud fields are what the sender claims, never established; " +
       "only event: key_used with secret: matched on a cloud token (aws_keys, azure_config) was presented with the token's ingest secret: " +
-      "the provider's event, or a forgery by whoever holds that secret." },
+      "the provider's event, or a forgery by whoever holds that secret. " +
+      "An ad_account token is a decoy Active Directory account the operator creates with a script; an incident on it is a domain controller's event " +
+      "about that account (a ticket request, a failed or successful logon), reported by a Windows agent's winlog sensor: read it as an attempt to use the account, and its severity is at most high. " +
+      "The product never contacts the domain: it holds no domain credential and creates nothing there." },
   );
   registerTools(s, makeApi(opts.apiBase, opts.apiToken));
   return s;
@@ -108,11 +111,11 @@ s.tool(
     // Derived from packages/shared rather than restated here. A
     // hand-written copy had already lost pdf_doc and cloned_website, so
     // neither could be created through MCP while every document promised
-    // all 16. packages/tokens-core guards the schema against the registry.
+    // all 17. packages/tokens-core guards the schema against the registry.
     type: tokenTypeSchema.describe("Token type"),
     memo: z.string().max(500).optional().describe("What this token is for / where it's planted"),
     config: z.record(z.string(), z.unknown()).optional()
-      .describe("Type-specific config, e.g. {target_url} for fast_redirect, {cmd_name} for sensitive_cmd"),
+      .describe("Type-specific config, e.g. {target_url} for fast_redirect, {cmd_name} for sensitive_cmd, {sam_account_name, kind, spn?, dns_host_name?, description?} for ad_account"),
   },
   async ({ type, memo, config }) => {
     const out = await api("/tokens", {

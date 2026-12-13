@@ -6,7 +6,19 @@
 
 import { describe, expect, it } from "vitest";
 import { ApiError } from "../../api.js";
-import { placeRefusal, placedSaveRefusal, type SensorRowState } from "./sensor-form.js";
+import {
+  SENSOR_FIELDS,
+  fieldsFor,
+  kindOffer,
+  loadedTokens,
+  placeRefusal,
+  placedSaveRefusal,
+  rowIssue,
+  sensorSummary,
+  winlogRefusal,
+  type SensorRowState,
+} from "./sensor-form.js";
+import { WINLOG_NO_TOKENS, WINLOG_ONE_PER_AGENT, WINLOG_WINDOWS_ONLY } from "@/lib/directory";
 
 const row: SensorRowState = {
   kind: "smb",
@@ -20,6 +32,7 @@ const row: SensorRowState = {
   hostname: "",
   banner: "",
   stored: {},
+  tokens: [],
   share: "files",
   files: [
     { name: "notes.txt", text: "x" },
@@ -43,5 +56,53 @@ describe("a sensor save's refusals", () => {
     expect(placedSaveRefusal(new Error("x"))).toBe(false);
     expect(placedSaveRefusal(new ApiError(400, "x", "Bad Request"))).toBe(true);
     expect(placedSaveRefusal(new ApiError(409, "x", "breadcrumb_path"))).toBe(true);
+  });
+});
+
+describe("a winlog sensor's form", () => {
+  const winlog = (over: Partial<SensorRowState> = {}): SensorRowState => ({ ...row, kind: "winlog", share: "", files: [], tokens: ["abcdefabcdef"], ...over });
+
+  it("shows the account list and no port, share or banner", () => {
+    expect(SENSOR_FIELDS.winlog).toEqual(["tokens"]);
+    expect(fieldsFor("winlog")).toEqual(["tokens"]);
+  });
+
+  it("is offered for a Windows agent only, with the reason otherwise", () => {
+    expect(kindOffer("winlog", "windows/amd64")).toEqual({ offered: true, reason: null });
+    expect(kindOffer("winlog", "linux/amd64")).toEqual({ offered: false, reason: WINLOG_WINDOWS_ONLY });
+    expect(kindOffer("ssh", "linux/amd64").offered).toBe(true);
+  });
+
+  it("blocks an enabled winlog on a non-Windows agent, with no account, or as a second one; not a disabled one", () => {
+    expect(rowIssue(winlog(), "windows/amd64")).toBeNull();
+    expect(rowIssue(winlog(), "linux/amd64")).toEqual({ field: "kind", message: WINLOG_WINDOWS_ONLY });
+    expect(rowIssue(winlog({ tokens: [] }), "windows/amd64")).toEqual({ field: "tokens", message: WINLOG_NO_TOKENS });
+    const two = [winlog(), winlog({ tokens: ["bcdefabcdefa"] })];
+    expect(rowIssue(two[0]!, "windows/amd64", two)).toEqual({ field: "tokens", message: WINLOG_ONE_PER_AGENT });
+    const off = [winlog(), winlog({ enabled: false })];
+    expect(rowIssue(off[0]!, "windows/amd64", off)).toBeNull();
+    expect(rowIssue(winlog({ enabled: false, tokens: [] }), "linux/amd64")).toBeNull();
+  });
+
+  it("places the API's three refusals at the sensor, in the API's words", () => {
+    const rows = [row, winlog()];
+    for (const [code, field] of [
+      ["winlog_windows_only", "kind"],
+      ["winlog_token_invalid", "tokens"],
+      ["winlog_one_per_agent", "tokens"],
+    ] as const) {
+      expect(winlogRefusal(code, "the API's sentence", rows)).toEqual({ row: 1, field, message: "the API's sentence" });
+    }
+    expect(winlogRefusal("winlog_windows_only", "sensors.1: a winlog sensor reads", rows)?.row).toBe(1);
+    expect(winlogRefusal("other", "x", rows)).toBeNull();
+    expect(winlogRefusal(null, "x", rows)).toBeNull();
+    expect(winlogRefusal("winlog_token_invalid", "x", [row])).toEqual({ row: null, field: null, message: "x" });
+  });
+
+  it("reads the listed tokens of a config and counts them in the summary", () => {
+    expect(loadedTokens(["a", 3, "b"])).toEqual(["a", "b"]);
+    expect(loadedTokens(undefined)).toEqual([]);
+    expect(sensorSummary({ tokens: ["a", "b"] })).toBe("2 accounts");
+    expect(sensorSummary({ tokens: ["a"] })).toBe("1 account");
   });
 });

@@ -15,11 +15,13 @@ export const TOKEN_TYPES = [
   { id: "fast_redirect", label: "Fast Redirect", hint: "capture + 302", fields: ["target_url"], group: "Network" },
   { id: "aws_keys", label: "AWS Key Decoy", hint: "decoy credentials + wiring", fields: [], group: "Cloud Decoys" },
   { id: "azure_config", label: "Azure SP Decoy", hint: "decoy client-id/secret", fields: [], group: "Cloud Decoys" },
-  { id: "ad_account", label: "AD Account", hint: "decoy Active Directory account", fields: [], group: "Agent" },
+  { id: "ad_account", label: "AD Account", hint: "decoy Active Directory account, created by a script you run", fields: ["ad_kind", "ad_name", "ad_spn", "ad_dns_host_name", "ad_description"], group: "Agent" },
   { id: "honeypot", label: "Honeypot Link", hint: "reference token for agent sensors", fields: [], group: "Agent" },
 ] as const;
 
-export type TokenField = "target_url" | "decoy_path" | "server_kind" | "cmd_name" | "filename";
+export type TokenField = "target_url" | "decoy_path" | "server_kind" | "cmd_name" | "filename"
+  // an ad_account's: kind, account name, and the ones only some kinds take (lib/directory.ts)
+  | "ad_kind" | "ad_name" | "ad_spn" | "ad_dns_host_name" | "ad_description";
 
 export function tokenFields(type: string): readonly TokenField[] {
   return TOKEN_TYPES.find((t) => t.id === type)?.fields ?? [];

@@ -54,6 +54,7 @@ import {
   FINAL_BREADCRUMB_STATES,
   breadcrumbStateSchema,
   hostPlatformOf,
+  isDirectoryTokenType,
   type BreadcrumbState,
   type HostPathRefusal,
 } from "@f0/deception-shared";
@@ -68,6 +69,7 @@ import {
   writeRefusalIn,
 } from "@/lib/host-writes";
 import { ClampedText } from "@/components/ClampedText";
+import { AD_NOT_DEPLOYED } from "@/lib/directory";
 import { CLOUD_REFUSAL_WORDS, cloudProviderOf, cloudRefusalWords } from "@/lib/cloud";
 import { BreadcrumbsSection } from "./agents/breadcrumbs-section.js";
 import { SensorEditor } from "./agents/sensor-editor.js";
@@ -1361,6 +1363,7 @@ function deployRefusal(err: unknown): string | null {
   if (err.code === "platform_unknown") return PLATFORM_UNKNOWN;
   if (err.code === "agent_too_old") return NO_HOST_WRITE_RECORD;
   if (err.code === "cloud_token_not_deployable") return cloudRefusalWords(err.code);
+  if (err.code === "directory_token_not_deployable") return err.detail;
   if (err.code === "breadcrumb_path") {
     // The API names the breadcrumb and its file.
     return `A breadcrumb's file is at the path this deployment would write, and the agent never overwrites it: deploy to another directory, or retire that breadcrumb first (${err.detail}).`;
@@ -1382,6 +1385,7 @@ function DeployTokenSection({ agent }: { agent: AgentRow }) {
   const [tokens, setTokens] = useState<TokenRow[]>([]);
   // Active cloud decoys, which are not offered: said once below the form when there are any.
   const [cloudLeftOut, setCloudLeftOut] = useState(false);
+  const [directoryLeftOut, setDirectoryLeftOut] = useState(false);
   const [deployments, setDeployments] = useState<DeploymentRow[]>([]);
   const [tokenId, setTokenId] = useState("");
   const [targetDir, setTargetDir] = useState("");
@@ -1412,8 +1416,10 @@ function DeployTokenSection({ agent }: { agent: AgentRow }) {
       .listTokens()
       .then((rows) => {
         // A cloud decoy is never deployed (its key would be stored in clear): it is not offered.
-        const active = rows.filter((t) => t.status === "active" && cloudProviderOf(t.type) === null);
+        // Nor an ad_account: it is made in the directory by its script.
+        const active = rows.filter((t) => t.status === "active" && cloudProviderOf(t.type) === null && !isDirectoryTokenType(t.type));
         setTokens(active);
+        setDirectoryLeftOut(rows.some((t) => t.status === "active" && isDirectoryTokenType(t.type)));
         setCloudLeftOut(rows.some((t) => t.status === "active" && cloudProviderOf(t.type) !== null));
         if (active.length > 0) setTokenId((cur) => cur || active[0]!.id);
       })
@@ -1490,6 +1496,7 @@ function DeployTokenSection({ agent }: { agent: AgentRow }) {
       <p id={`deploy-dir-hint-${agentId}`} className="text-xs text-faint">
         The directory the file is written into, on the host. {CREATE_ONLY_HINT}
       </p>
+      {directoryLeftOut && <p className="text-xs text-faint">{AD_NOT_DEPLOYED}</p>}
       {cloudLeftOut && <p className="text-xs text-faint">{CLOUD_REFUSAL_WORDS.cloud_token_not_deployable}</p>}
       {(dirIssue !== null || refused !== null) && (
         <p id={`deploy-dir-issue-${agentId}`} role={refused !== null ? "alert" : undefined} className="text-xs text-danger wrap-anywhere">
@@ -1721,6 +1728,7 @@ function AgentDrawer({
                 {editingSensors && can("agents:write") && (
                   <SensorEditor
                     agentId={agent.id}
+                    platform={agent.platform}
                     initial={agent.sensors}
                     onDone={() => {
                       setEditingSensors(false);

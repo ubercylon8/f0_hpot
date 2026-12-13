@@ -11,6 +11,7 @@ import {
   DECOY_FILE_LIMITS,
   FILE_SERVING_SENSOR_KINDS,
   decoyFilesSchema,
+  isDirectoryTokenType,
   sensorBannerSchema,
   sensorKindSchema,
   smbShareNameSchema,
@@ -21,13 +22,20 @@ import {
 } from "@f0/deception-shared";
 import { api, ApiError, type TokenRow } from "../../api.js";
 import { FILE_TOKEN_TYPES } from "@/lib/token-types";
+import {
+  WINLOG_NO_TOKENS,
+  WINLOG_ONE_PER_AGENT,
+  WINLOG_REFUSAL_CODES,
+  WINLOG_WINDOWS_ONLY,
+  winlogOffered,
+} from "@/lib/directory";
 
 // token_id is deliberately absent here: every sensor needs one, and the API
 // provisions it when a row arrives without one. It lives behind the per-row
 // "token:" disclosure for the case where several sensors should share a token.
 // The kinds are the shared list (what the API accepts and the agent runs);
 // a kind added there and not here fails the build.
-export type SensorField = "port" | "path" | "label" | "share" | "banner";
+export type SensorField = "port" | "path" | "label" | "share" | "banner" | "tokens";
 export const SENSOR_FIELDS: Record<SensorKind, readonly SensorField[]> = {
   ssh: ["port", "banner"],
   http_login: ["port"],
@@ -35,7 +43,8 @@ export const SENSOR_FIELDS: Record<SensorKind, readonly SensorField[]> = {
   rdp: ["port"],
   planted_credential: ["path", "label"],
   file_watch: ["path", "label"],
-  winlog: [],
+  // The accounts it watches are a list of tokens (SensorRowState.tokens), not a field.
+  winlog: ["tokens"],
 };
 
 /**
@@ -75,6 +84,8 @@ export function sensorSummary(config: Record<string, unknown>): string {
   const bits: string[] = [];
   if (config["port"] !== undefined && config["port"] !== null) bits.push(`port ${String(config["port"])}`);
   if (config["path"]) bits.push(String(config["path"]));
+  const watched = config["tokens"];
+  if (Array.isArray(watched)) bits.push(`${watched.length} account${watched.length === 1 ? "" : "s"}`);
   if (config["label"]) bits.push(`“${String(config["label"])}”`);
   if (typeof config["share"] === "string" && config["share"]) bits.push(`share ${config["share"]}`);
   const files = config["files"];
@@ -100,6 +111,8 @@ export interface SensorRowState {
    * show (a banner, content, keys set through the API) are kept.
    */
   stored: Record<string, unknown>;
+  /** A winlog sensor's watched ad_account token ids. */
+  tokens: string[];
   share: string;
   files: DecoyFile[];
   /** UI-only: whether this row's token override is expanded. */
@@ -195,8 +208,44 @@ export function firstIssue(issues: readonly SchemaIssue[]): SchemaIssue | undefi
   return first;
 }
 
-/** The first thing wrong with a row's banner, share or files, or null. */
-export function rowIssue(r: SensorRowState): RowIssue | null {
+/** The tokens a loaded config lists (a winlog sensor's), ids only. */
+export function loadedTokens(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((x): x is string => typeof x === "string") : [];
+}
+
+/**
+ * Whether a kind is offered for an agent of this platform, and if not,
+ * why. winlog is for a Windows agent; a row that already holds the kind is
+ * still shown (disabled it runs nothing and is saved anywhere).
+ */
+export function kindOffer(kind: string, platform: string): { offered: boolean; reason: string | null } {
+  if (kind === "winlog" && !winlogOffered(platform)) return { offered: false, reason: WINLOG_WINDOWS_ONLY };
+  return { offered: true, reason: null };
+}
+
+/** The sentence a refusal code of a winlog sensor is placed with: the API's own words. */
+export function winlogRefusal(code: string | null, message: string, rows: readonly SensorRowState[]): Refusal | null {
+  if (code === null || !WINLOG_REFUSAL_CODES.has(code)) return null;
+  const index = /^sensors\.(\d+)[.:]/.exec(message)?.[1];
+  let row = index !== undefined && rows[Number(index)]?.kind === "winlog" ? Number(index) : -1;
+  if (row < 0) row = rows.findIndex((r) => r.kind === "winlog" && r.enabled);
+  if (row < 0) row = rows.findIndex((r) => r.kind === "winlog");
+  return row < 0 ? { row: null, field: null, message } : { row, field: code === "winlog_windows_only" ? "kind" : "tokens", message };
+}
+
+/**
+ * The first thing wrong with a row's banner, share, files or watched
+ * accounts, or null. `platform` is the agent's; `rows` all of its rows, to
+ * tell a second enabled winlog sensor.
+ */
+export function rowIssue(r: SensorRowState, platform?: string, rows?: readonly SensorRowState[]): RowIssue | null {
+  if (r.kind === "winlog" && r.enabled) {
+    if (platform !== undefined && !winlogOffered(platform)) return { field: "kind", message: WINLOG_WINDOWS_ONLY };
+    if (r.tokens.length === 0) return { field: "tokens", message: WINLOG_NO_TOKENS };
+    if (rows !== undefined && rows.filter((x) => x.kind === "winlog" && x.enabled).length > 1) {
+      return { field: "tokens", message: WINLOG_ONE_PER_AGENT };
+    }
+  }
   if (fieldsFor(r.kind).includes("banner") && r.banner !== "") {
     const banner = sensorBannerSchema.safeParse(r.banner);
     if (!banner.success) return { field: "banner", message: banner.error.issues[0]?.message ?? "banner: not valid" };
@@ -296,6 +345,26 @@ export function placeRefusal(message: string, rows: readonly SensorRowState[]): 
 
 export const selectClass =
   "h-8 rounded-md border border-border bg-raised px-2 text-sm text-foreground focus-visible:outline-2 focus-visible:outline-accent";
+
+/** The active ad_account tokens, for a winlog sensor to watch; null while they load. */
+export function useAdTokens(): TokenRow[] | null {
+  const [tokens, setTokens] = useState<TokenRow[] | null>(null);
+  useEffect(() => {
+    let live = true;
+    api
+      .listTokens()
+      .then((rows) => {
+        if (live) setTokens(rows.filter((t) => t.status === "active" && isDirectoryTokenType(t.type)));
+      })
+      .catch(() => {
+        if (live) setTokens([]);
+      });
+    return () => {
+      live = false;
+    };
+  }, []);
+  return tokens;
+}
 
 /**
  * Tokens a decoy file can be the file of: active ones of the types that can
