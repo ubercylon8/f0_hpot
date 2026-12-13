@@ -208,6 +208,33 @@ export function cidrContains(cidr: Cidr, address: ParsedAddress): boolean {
   return masked.every((b, i) => b === cidr.bytes[i]);
 }
 
+/**
+ * Of `items`, the one whose network (`networkOf`) contains `address` most
+ * specifically: the longest prefix (only a network of the address's family
+ * can contain it); on an equal prefix the one whose canonical text sorts
+ * first, then the first given. Null when none contains it. One pass, in any
+ * order; a list already sorted by prefix, longest first, skips the
+ * containment check of every network after the first match.
+ */
+export function mostSpecificNetwork<T>(
+  items: Iterable<T>,
+  networkOf: (item: T) => Cidr,
+  address: ParsedAddress,
+): T | null {
+  let best: T | null = null;
+  let bestNet: Cidr | null = null;
+  for (const item of items) {
+    const net = networkOf(item);
+    if (bestNet !== null && (net.prefix < bestNet.prefix || (net.prefix === bestNet.prefix && net.text >= bestNet.text))) {
+      continue;
+    }
+    if (!cidrContains(net, address)) continue;
+    best = item;
+    bestNet = net;
+  }
+  return best;
+}
+
 /** A network as typed (create and edit input), parsed to its canonical text; the parser's words on failure. */
 export const cidrSchema = z
   .string()

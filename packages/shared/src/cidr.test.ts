@@ -3,7 +3,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import { describe, it, expect } from "vitest";
-import { canonicalAddress, cidrContains, cidrSchema, parseAddress, parseCidr, type Cidr } from "./cidr.js";
+import {
+  canonicalAddress,
+  cidrContains,
+  cidrSchema,
+  mostSpecificNetwork,
+  parseAddress,
+  parseCidr,
+  type Cidr,
+} from "./cidr.js";
 
 function cidr(text: string): Cidr {
   const r = parseCidr(text);
@@ -166,5 +174,34 @@ describe("cidrSchema", () => {
     const r = cidrSchema.safeParse("10.1.2.3/8");
     expect(r.error?.issues[0]?.message).toBe("host bits are set: did you mean 10.0.0.0/8?");
     expect(cidrSchema.safeParse("x".repeat(65)).success).toBe(false);
+  });
+});
+
+describe("mostSpecificNetwork", () => {
+  const nets = (...texts: string[]) => texts.map((t, i) => ({ name: `${t}#${i}`, net: cidr(t) }));
+  const pick = (items: { name: string; net: Cidr }[], a: string) =>
+    mostSpecificNetwork(items, (n) => n.net, addr(a))?.name ?? null;
+
+  it("takes the longest containing prefix, in whatever order the networks come", () => {
+    const items = nets("10.0.0.0/8", "10.20.0.0/16", "0.0.0.0/0", "10.20.1.0/24", "10.30.0.0/16");
+    expect(pick(items, "10.20.1.5")).toBe("10.20.1.0/24#3");
+    expect(pick([...items].reverse(), "10.20.1.5")).toBe("10.20.1.0/24#3");
+    expect(pick(items, "10.20.9.9")).toBe("10.20.0.0/16#1");
+    expect(pick(items, "10.9.9.9")).toBe("10.0.0.0/8#0");
+    expect(pick(items, "192.0.2.1")).toBe("0.0.0.0/0#2");
+    expect(pick(items, "::ffff:10.20.1.5")).toBe("10.20.1.0/24#3");
+  });
+
+  it("matches within the address's family only, and is null when nothing contains it", () => {
+    const items = nets("10.0.0.0/8", "::/0", "2001:db8::/32");
+    expect(pick(items, "2001:db8::1")).toBe("2001:db8::/32#2");
+    expect(pick(items, "2001:db9::1")).toBe("::/0#1");
+    expect(pick(nets("10.0.0.0/8"), "2001:db8::1")).toBeNull();
+    expect(pick(nets("::/0"), "198.51.100.7")).toBeNull();
+    expect(pick([], "198.51.100.7")).toBeNull();
+  });
+
+  it("on the same network twice, takes the first given", () => {
+    expect(pick(nets("198.51.100.0/24", "198.51.100.0/24"), "198.51.100.7")).toBe("198.51.100.0/24#0");
   });
 });
