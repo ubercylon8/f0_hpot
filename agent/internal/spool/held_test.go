@@ -531,3 +531,57 @@ func TestStrip(t *testing.T) {
 		}
 	}
 }
+
+// A file that does not decode as a whole but still names its event (a
+// field of the wrong type) is discarded, and the values held for that
+// event are forgotten with it.
+func TestAnUndecodableFileForgetsTheValueItsEventIDNames(t *testing.T) {
+	dir := t.TempDir()
+	s := openT(t, dir)
+	if !s.held.hold("broken", map[string]string{"password": heldPassword}) {
+		t.Fatal("hold refused")
+	}
+	name := spoolName(time.Now())
+	raw := `{"tokenId":"tok1","severity":5,"eventId":"broken","event":{"captured":[{"name":"password","length":11}]}}`
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	s.files, s.bytes = 1, int64(len(raw))
+	s.mu.Unlock()
+	captureLog(t)
+	rec := &recorder{}
+	startRun(t, s, rec.send)
+	waitFor(t, "the undecodable file discarded", func() bool { return len(spoolFiles(t, dir)) == 0 })
+	waitFor(t, "its value forgotten", func() bool { n, size := heldCount(s); return n == 0 && size == 0 })
+	if len(rec.snapshot()) != 0 {
+		t.Fatal("an undecodable file was sent")
+	}
+}
+
+// An earlier release's file rewritten while the held values are full
+// says on disk that its value is lost, as Put does.
+func TestAnEarlierFileRewrittenWithTheHeldValuesFullIsMarkedLostOnDisk(t *testing.T) {
+	dir := t.TempDir()
+	name := earlierReleaseFile(t, dir, time.Now().Add(-time.Hour), "earlier", "password", "an-earlier-value")
+	logs := captureLog(t)
+	s := openT(t, dir, WithHeldLimits(0, 1<<20))
+	noValueOnDisk(t, dir, "an-earlier-value")
+	raw, err := os.ReadFile(filepath.Join(dir, name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body map[string]interface{}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		t.Fatal(err)
+	}
+	if event, _ := eventOf(t, body); capturedJSON(t, event) != `[{"length":16,"lost":true,"name":"password"}]` {
+		t.Fatalf("captured on disk = %s, want it lost", capturedJSON(t, event))
+	}
+	if !strings.Contains(logs.String(), "captured values held in memory are at their limit") {
+		t.Fatalf("the limit was not logged:\n%s", logs.String())
+	}
+	if n, _ := heldCount(s); n != 0 {
+		t.Fatalf("%d held past the limit", n)
+	}
+}
