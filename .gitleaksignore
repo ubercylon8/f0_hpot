@@ -41,3 +41,9 @@ bc947435e67bafb1defba946eae3717afa221962:packages/shared/src/token.ts:generic-ap
 96e35d080597b3869fda6d00ef0c09dc8b727bdd:apps/web/src/lib/cloud.test.ts:aws-access-token:173
 96e35d080597b3869fda6d00ef0c09dc8b727bdd:apps/web/src/lib/cloud.test.ts:aws-access-token:212
 8431de025f17114e51175960902acff281d38ea2:.gitleaksignore:aws-access-token:32
+
+# Test fixtures of the Active Directory decoys (generic-api-key rule), both
+# since built at run time: a made-up password in an API test, and a fixture
+# file name that follows one containing "auth".
+a6992723f23da2eda673ae4084fe0313cade6343:apps/api/src/winlog-sensor.test.ts:generic-api-key:350
+0bc3db0e984ace67301b97e40f6ab3999b0d2164:agent/internal/sensors/winlog_test.go:generic-api-key:493
