@@ -1,4 +1,4 @@
-import { eq, desc, asc, sql, and, like, inArray, isNull, isNotNull, type SQL } from "drizzle-orm";
+import { eq, desc, asc, sql, and, inArray, isNull, isNotNull, type SQL } from "drizzle-orm";
 import QRCode from "qrcode";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
@@ -51,7 +51,7 @@ import { systemAlertLimitKey } from "../alerts/health.js";
 import { hostLabel } from "../alerts/render.js";
 import { forgetDecoyHash } from "../decoy-files.js";
 import { CLOUD_REFUSAL_MESSAGES } from "./cloud.js";
-import { BadCursorError, cloudOf, listTokensLegacy, listTokensPage, storedTags, tokenMetaOf } from "../token-list.js";
+import { BadCursorError, cloudOf, containsPattern, listTokensLegacy, listTokensPage, storedTags, tokenMetaOf } from "../token-list.js";
 import { newId, newTokenId } from "../ids.js";
 import { loadSourceIndex, sourceLabelsFor } from "../triage/networks.js";
 import { acknowledgeIncidents, groupSourceKey, joinGroup } from "../triage/groups.js";
@@ -620,7 +620,7 @@ export function registerTokenRoutes(
     if (query.severity) conditions.push(eq(incidents.severity, query.severity));
     if (query.type) conditions.push(eq(tokens.type, query.type));
     if (query.token_id) conditions.push(eq(incidents.tokenId, query.token_id));
-    if (query.q) conditions.push(like(searchableEvent(), `%${query.q}%`));
+    if (query.q) conditions.push(sql`${searchableEvent()} LIKE ${containsPattern(query.q)} ESCAPE '\\'`);
     if (query.group_id) conditions.push(eq(incidents.groupId, query.group_id));
     if (query.suppressed === "exclude") conditions.push(isNull(incidents.suppressedBy));
     if (query.suppressed === "only") conditions.push(isNotNull(incidents.suppressedBy));

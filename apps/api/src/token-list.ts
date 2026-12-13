@@ -92,8 +92,11 @@ function listRows(db: Db, rows: readonly TokenRow[], hits: Map<string, number>, 
   }));
 }
 
-/** `text` as a LIKE pattern matching it anywhere, its `%`, `_` and `\` escaped (with ESCAPE '\'). */
-function containsPattern(text: string): string {
+/**
+ * `text` as a LIKE pattern matching it anywhere, its `%`, `_` and `\`
+ * escaped (with ESCAPE '\'): every list's `q` (tokens, incidents, groups).
+ */
+export function containsPattern(text: string): string {
   return `%${text.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
 }
 

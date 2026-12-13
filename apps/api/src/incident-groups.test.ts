@@ -542,6 +542,27 @@ describe("the group list", () => {
     expect((await s.call("GET", "/api/v1/incident-groups?limit=201")).statusCode).toBe(400);
   });
 
+  it("searches text literally: % and _ in q match themselves, in the group list and the incident list", async () => {
+    const s = await setup();
+    const bug = await s.webBug();
+    await s.hit(bug, "203.0.113.5", { path: `/${bug}/pixel.gif?c=1_0&d=5%off` });
+    await s.hit(bug, "198.51.100.7", { path: `/${bug}/pixel.gif?c=100&d=50off` });
+    const keys = async (q: string) =>
+      (await s.list(`?q=${encodeURIComponent(q)}`)).groups.map((g) => g.sourceKey).sort();
+    const incidentSources = async (q: string) => {
+      const res = await s.call("GET", `/api/v1/incidents?q=${encodeURIComponent(q)}`);
+      expect(res.statusCode, res.body).toBe(200);
+      return (res.json() as { sourceIp: string | null }[]).map((i) => i.sourceIp).sort();
+    };
+    for (const search of [keys, incidentSources]) {
+      expect(await search("1_0")).toEqual(["203.0.113.5"]);
+      expect(await search("5%off")).toEqual(["203.0.113.5"]);
+      expect(await search("c=100")).toEqual(["198.51.100.7"]);
+      expect(await search("%")).toEqual(["203.0.113.5"]);
+      expect(await search("\\")).toEqual([]);
+    }
+  });
+
   it("filters by acknowledgement, severity, type, token, source, text and suppression", async () => {
     const s = await setup();
     const bug = await s.webBug();

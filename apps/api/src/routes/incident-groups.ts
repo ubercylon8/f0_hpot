@@ -2,7 +2,7 @@
  * Copyright 2026 The f0_hpot Authors
  * SPDX-License-Identifier: Apache-2.0
  */
-import { and, desc, eq, gt, inArray, like, lt, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, lt, sql, type SQL } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import {
   INCIDENT_GROUP_WINDOW_MS,
@@ -20,6 +20,7 @@ import { decodeCursor, encodeCursor } from "../paging.js";
 import { acknowledgeGroups } from "../triage/groups.js";
 import { loadSourceIndex, sourceLabelsFor } from "../triage/networks.js";
 import { redactStored, searchableEvent } from "../vault.js";
+import { containsPattern } from "../token-list.js";
 
 /*
  * Incident groups (triage/groups.ts): the list the console triages from,
@@ -95,7 +96,7 @@ export function registerIncidentGroupRoutes(app: FastifyInstance, db: Db, now: (
     if (query.q !== undefined) {
       // As the incident list's `q`: the event JSON, never a captured credential.
       conditions.push(
-        sql`EXISTS (SELECT 1 FROM ${incidents} WHERE ${incidents.groupId} = ${incidentGroups.id} AND ${like(searchableEvent(), `%${query.q}%`)})`,
+        sql`EXISTS (SELECT 1 FROM ${incidents} WHERE ${incidents.groupId} = ${incidentGroups.id} AND ${searchableEvent()} LIKE ${containsPattern(query.q)} ESCAPE '\\')`,
       );
     }
     if (query.suppressed === "exclude") conditions.push(lt(incidentGroups.suppressedCount, incidentGroups.count));
