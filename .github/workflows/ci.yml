@@ -359,7 +359,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'sc create failed' }
           try {
             $log = Invoke-Msiexec 1603 'launch-condition.log' @('/i', "`"$Msi`"")
-            if (-not (Select-String -Path $log -SimpleMatch 'A service named f0-deception-agent is already installed, not by this package' -Quiet)) { throw 'the install failed, but not on the launch condition' }
+            if (-not (Select-String -Path $log -SimpleMatch 'A service named f0-deception-agent exists that this package did not install' -Quiet)) { throw 'the install failed, but not on the launch condition' }
             $qc = (sc.exe qc $env:SERVICE) -join "`n"
             if ($LASTEXITCODE -ne 0 -or $qc -notmatch 'cmd\.exe') { throw "the existing service was changed" }
             if (Test-Path $Exe) { throw 'the exe was installed' }
