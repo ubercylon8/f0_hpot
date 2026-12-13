@@ -267,6 +267,17 @@ describe("a group's profile", () => {
     expect(before.a.sensors.every((x) => x.state === "running")).toBe(true);
 
     // A profile save that changes smb's banner.
+    const changedAtOf = (agentId: string) =>
+      new Map(
+        s.db
+          .select({ kind: agentSensors.kind, changedAt: agentSensors.changedAt })
+          .from(agentSensors)
+          .where(and(eq(agentSensors.agentId, agentId), isNotNull(agentSensors.groupSensorId)))
+          .all()
+          .map((r) => [r.kind, r.changedAt]),
+      );
+    const changedAtBefore = changedAtOf(b.agentId);
+    expect(changedAtBefore.get("smb")).toEqual(expect.any(String));
     const changedSmb = { ...smbProfile, config: { ...smbProfile.config, banner: "Samba 4.17" } };
     const saved = await s.save(group.id, { version: 1, sensors: [sshProfile, changedSmb] });
     expect(saved.statusCode, saved.body).toBe(200);
@@ -288,6 +299,11 @@ describe("a group's profile", () => {
       expect(smbRow.config["token_id"]).toBe(smbToken);
       expect(smbRow.config["files"]).toEqual(smbProfile.config["files"]);
     }
+    // The changed row's changed_at moves (a state the agent reports from
+    // before the change is not stored); the unchanged one's stays.
+    const changedAtAfter = changedAtOf(b.agentId);
+    expect(changedAtAfter.get("ssh")).toBe(changedAtBefore.get("ssh"));
+    expect(Date.parse(changedAtAfter.get("smb") ?? "")).toBeGreaterThan(Date.parse(changedAtBefore.get("smb") ?? ""));
     expect(s.lastAudit("agent_group.update")).toMatchObject({
       outcome: "ok",
       detail: { version: { from: 1, to: 2 }, sensors: 2, kinds: ["ssh", "smb"], changedMembers: 2, token_ids: [sshToken, smbToken, image] },
@@ -335,6 +351,11 @@ describe("a group's profile", () => {
     expect(dropped.statusCode, dropped.body).toBe(200);
     expect(dropped.json()).toMatchObject({ group: { version: 3, name: "Web Tier" }, changedMembers: [a.agentId, b.agentId] });
     expect((await s.listed(b.agentId)).sensors.map((x) => [x.id, x.kind])).toEqual([[before.b.sensors[0]!.id, "ssh"]]);
+    // The stored profile lost it too: a member joining now gets the ssh alone.
+    expect((dropped.json() as { group: AgentGroup }).group.sensors.map((x) => [x.id, x.kind])).toEqual([[sshProfile.id, "ssh"]]);
+    expect((await s.detail(group.id)).group.sensors.map((x) => x.id)).toEqual([sshProfile.id]);
+    expect((await s.add(group.id, [c.agentId])).statusCode).toBe(200);
+    expect((await s.listed(c.agentId)).sensors.map((x) => x.kind)).toEqual(["ssh"]);
   });
 });
 
