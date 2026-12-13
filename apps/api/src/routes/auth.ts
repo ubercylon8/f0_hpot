@@ -1,7 +1,6 @@
 import { eq } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
-import { z } from "zod";
-import { accessKeyCreateInputSchema, type MeResponse } from "@f0/deception-shared";
+import { accessKeyCreateInputSchema, consoleKeyBodySchema, type MeResponse } from "@f0/deception-shared";
 import type { Db } from "../db/index.js";
 import { apiKeys } from "../db/schema.js";
 import { newId } from "../ids.js";
@@ -57,9 +56,7 @@ export function registerAuthRoutes(
         );
         return reply.unauthorized("invalid key");
       };
-      const parsed = z
-        .object({ key: z.string().min(1).max(256) })
-        .safeParse(request.body);
+      const parsed = consoleKeyBodySchema.safeParse(request.body);
       if (!parsed.success) return failed();
       // Only a console credential signs in: the gateway secret, an agent
       // key or an enrollment token is not one.
@@ -124,7 +121,7 @@ export function registerAuthRoutes(
         request.refusal = { principal: owner, reason: "cross_site", permission: null };
         return reply.code(403).send({ error: "cross_site" });
       }
-      const parsed = z.object({ key: z.string().min(1).max(256) }).safeParse(request.body);
+      const parsed = consoleKeyBodySchema.safeParse(request.body);
       if (!parsed.success) return reply.badRequest("key: a string of 1 to 256 characters is required");
       if (!isOwnersKey(db, ctx, owner, parsed.data.key)) {
         recordAudit(

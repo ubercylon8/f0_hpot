@@ -106,6 +106,9 @@ export type RemovalResult = z.infer<typeof removalResultSchema>;
 /** The most removals one heartbeat answer carries, and removal results one heartbeat reports. */
 export const MAX_REMOVALS = 64;
 
+/** An agent's id: `agt_` and 16 lowercase hex characters (8 random bytes, routes/agents.ts). */
+export const agentIdSchema = z.string().regex(/^agt_[0-9a-f]{16}$/, "not a valid agent id");
+
 /**
  * An agent's approval: a `pending` agent is given no sensors, deployments or
  * files until an operator approves it. Here rather than in fleet.ts, which
@@ -119,8 +122,11 @@ export const agentInfoSchema = z.object({
   hostname: z.string(),
   platform: z.string(),
   version: z.string(),
+  /** The operator's note about it; absent from an older API. */
+  memo: z.string().nullable().optional(),
   status: agentStatusSchema,
-  lastSeenAt: z.string().datetime(),
+  /** Its last heartbeat (enrolment sets it); null on a row that never had one. */
+  lastSeenAt: z.string().datetime().nullable(),
   /**
    * Until when an enrollment under this hostname may replace the agent's key
    * (POST /agents/:id/reenroll); null when that window is not open.
@@ -144,6 +150,8 @@ export const agentInfoSchema = z.object({
     z.object({
       /** The sensor's id, kept across saves; absent from an older API. */
       id: z.string().optional(),
+      /** The agent it belongs to; absent from an older API. */
+      agentId: z.string().optional(),
       /** The group the sensor belongs to (read-only in the agent's editor); null for the agent's own; absent from an older API. */
       groupId: z.string().nullable().optional(),
       kind: sensorKindSchema,

@@ -9,6 +9,7 @@ import {
   rendering,
   sourceText,
   summaryLine,
+  techniqueIds,
 } from "./render.js";
 import type { IncidentSeverity } from "@f0/deception-shared";
 import { SendError, type AlertPayload, type AlertSender } from "./types.js";
@@ -50,7 +51,9 @@ export const syslogSender: AlertSender = {
         ? ` breadcrumb_id="${sdValue(crumb.id)}" breadcrumb_match="${sdValue(crumb.match)}"` +
           ` breadcrumb_agent_id="${sdValue(crumb.plantedOn.agentId)}" breadcrumb_hostname="${sdValue(crumb.plantedOn.hostname)}"`
         : "";
-      const sd = `[f0_deception@61836 token_id="${alert.tokenId}" token_type="${alert.tokenType}" source_ip="${sdValue(sourceText(alert) ?? "-")}"${agent}${planted}]`;
+      const ids = techniqueIds(alert);
+      const attack = ids !== null ? ` attack_techniques="${sdValue(ids)}"` : "";
+      const sd = `[f0_deception@61836 token_id="${alert.tokenId}" token_type="${alert.tokenType}" source_ip="${sdValue(sourceText(alert) ?? "-")}"${agent}${planted}${attack}]`;
       const reportedBy = reportedByLine(alert);
       const breadcrumb = breadcrumbLine(alert);
       const cloud = cloudLine(alert);

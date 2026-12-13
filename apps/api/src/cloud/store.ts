@@ -172,6 +172,18 @@ export function cloudStatuses(db: DbOrTx): Map<string, CloudDecoyStatus> {
   );
 }
 
+/** The tokens whose decoy has a key armed, in one query (the coverage view). No secret. */
+export function armedCloudTokenIds(db: DbOrTx): Set<string> {
+  return new Set(
+    db
+      .select({ tokenId: cloudDecoys.tokenId })
+      .from(cloudDecoys)
+      .where(and(isNotNull(cloudDecoys.keyId), isNotNull(cloudDecoys.armedAt)))
+      .all()
+      .map((row) => row.tokenId),
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Arming
 

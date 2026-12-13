@@ -44,10 +44,10 @@ allow are hidden or disabled, and an action refused by the API shows
 | `operator` | as viewer, plus acknowledge and annotate incidents and incident groups, manage tokens, agents, alert channels, known networks and suppressions; cannot reveal credentials |
 | `admin` | everything, including access keys, releases and signing keys, and the audit log |
 
-The console has a sidebar with nine pages (Audit appears for
+The console has a sidebar with ten pages (Audit appears for
 administrators only); press `?` anywhere for keyboard shortcuts (`1–6`
 jump to Dashboard, Tokens, Incidents, Agents, Alert Channels and
-Settings, skipping Sources, Breadcrumbs and Audit; `/`
+Settings, skipping Sources, Coverage, Breadcrumbs and Audit; `/`
 focuses the search box).
 
 **Confirming your key (step-up).** Showing a secret (a captured
@@ -135,6 +135,9 @@ asked.
   amber = medium, blue = low. An incident linked to a breadcrumb carries
   a mark, "breadcrumb: confirmed" or "breadcrumb: likely", and its detail
   says which breadcrumb ([What an incident shows](#breadcrumbs)).
+  An incident's panel lists its **ATT&CK techniques**, and a group card
+  its group's, each id linking to its page on attack.mitre.org
+  ([Techniques](#attck-techniques)).
   An incident reported by an agent names the reporting host, with a link
   to it on the Agents page. A captured password or NTLM hash is not shown:
   the event says "password captured (N characters)", and an analyst or
@@ -167,6 +170,67 @@ asked.
   is then kept, never deleted; its start cannot change once it has begun.
   At most 100 can be scheduled or active at once. Every role can see this
   page; changing it needs `channels:write` (operator or admin).
+- **Coverage** – which ATT&CK techniques, hosts and known networks your
+  decoys watch, and which they leave uncovered; every role can see it, and
+  it is read again every 30 seconds (or with the refresh button). Four
+  cards:
+  - **ATT&CK techniques**: every technique a token type, `ad_account`
+    kind or sensor kind maps to ([Techniques](#attck-techniques)), with
+    its tactics; **Tokens**, the covering tokens of a mapped type or kind
+    that no agent sensor names; **Sensors**, the covering sensors whose
+    kind, or a covering token they name, maps to it; **Hosts**, how many
+    agents run such a sensor or hold such a token as a delivered
+    deployment, with up to three named (each a link to the agent; the
+    tooltip names up to 20). A technique with no token and no sensor is
+    listed last, marked **no decoy**. The page counts only what would
+    raise an incident now:
+    - a token covers while it is **active** (a paused or revoked token's
+      hits are not recorded); an `aws_keys` or `azure_config` token only
+      once its key is **armed** (before that there is no key to use); an
+      `ad_account` token only through an enabled `winlog` sensor that
+      lists it, since nothing else reports one: a decoy account on no
+      domain controller's sensor counts nowhere;
+    - a token a sensor names (a honeypot's own token, an account a
+      `winlog` sensor lists) counts with its sensor, never on its own and
+      never twice, even while that sensor is disabled: a token named only
+      by a disabled sensor counts nowhere;
+    - a sensor covers while it is **enabled**, its agent has not reported
+      it **failed** (the port taken, say; a sensor just saved, with no
+      state yet, counts), a token it reports against is active (its own
+      token, or for a `winlog` sensor one of its accounts), and its agent
+      is approved and **seen within the last 24 hours**;
+    - an agent not seen for more than 24 hours (its last heartbeat, or
+      its enrolment before one) covers nothing: its sensors, delivered
+      deployments and breadcrumbs count for no technique and give it no
+      decoy, because a stopped agent or a dead host would raise nothing.
+      A host down for less than a day still shows covered, so a short
+      outage does not make coverage flap.
+  - **Hosts without a decoy**: how many approved agents have a decoy, and
+    the ones without (up to 200 listed, with when each was last seen). A
+    host has a decoy when its agent was seen within the last 24 hours and
+    runs a covering sensor (above), holds a delivered deployment of a
+    covering token, or has a planted breadcrumb (its file on the host, as
+    the agent last reported). A host not seen for more than 24 hours is
+    listed with a **stale** mark, and the card says how many are stale.
+    Agents waiting for approval are not among the hosts: the card says
+    how many wait. Below it, **Agents with no enabled sensor** (up to
+    200): they may still hold a token or a breadcrumb, but run no
+    honeypot or watcher; a stale agent's or a failed sensor still counts
+    as enabled here, since the agent was told to run it.
+  - **Known networks**: for each network on the Sources page, the agents
+    whose last heartbeat came from inside it and how many of them have a
+    decoy (highlighted when fewer). A network is matched by the
+    address the API saw the heartbeat come from, so hosts behind a NAT
+    are counted in the network of its outside address, not their own.
+  - **Tokens due for review**: active tokens whose review date has come,
+    oldest first (up to 50 named, with the total), each linking to the
+    token; **show on the Tokens page** opens the token list filtered to
+    **review due**.
+
+  A list longer than the card shows ends in "N more", which opens the
+  rest the page holds; past what the API sends, it reads "N more, not
+  listed here". Host names, labels, memos and owners are shown as inert
+  text: an agent's host name is whatever the host says it is.
 - **Agents** – two tabs, **Fleet** and **Groups**. The fleet table shows
   status, sensors and last seen, a `pending` badge on an agent waiting for
   approval, and the group an agent is in. **Add agent**
@@ -332,6 +396,28 @@ asked.
 ![The tokens table: types, memos, hit counts and status](img/console-tokens.png)
 
 ![The incident feed: severity, geo, captured evidence and triage notes](img/console-incidents.png)
+
+### ATT&CK techniques
+
+Each incident, incident group and alert names the MITRE ATT&CK
+(Enterprise) techniques its hit points to: what an intruder was doing
+when they touched the decoy. They come from one table,
+`packages/shared/src/attack.ts`, with every id and name checked against
+attack.mitre.org (ATT&CK v20.1, whose fifteen tactics include Stealth,
+TA0005, and Defense Impairment, TA0112). A hit's techniques are those of
+its token type ([`docs/TOKEN-TYPES.md`](TOKEN-TYPES.md#summary)), of its
+`kind` for an `ad_account` token, and of the sensor that reported it for
+an agent's event, each once, sorted by id: an SSH login to a honeypot
+lists T1021.004 and T1110, a service ticket for a `kerberoast` decoy
+account T1087.002, T1110, T1558 and T1558.003. An incident group lists
+those of its token and of its latest hit's sensor.
+
+Techniques are a label, never a reason for a severity. An incident's are
+worked out each time it is read, so a corrected table applies to
+incidents already stored; an alert's are worked out when it is queued and
+kept with it, so what a channel received is what was stored
+([`docs/ALERTING.md`](ALERTING.md#alert-payload)). An incident whose
+token is gone lists none.
 
 ## 3. Token playbook
 
@@ -706,6 +792,12 @@ changes.
 No alert carries a captured password or NTLM hash; it says only that one
 was captured and how long it is.
 
+Incident and digest alerts name their ATT&CK techniques
+([Techniques](#attck-techniques)): `attack` in the webhook JSON,
+`attack` and the ECS `threat.*` fields in Elasticsearch, and an
+`attack_techniques` parameter, a `techniques=` field or a `Techniques:`
+line in syslog, Loki and email (`docs/ALERTING.md`, "Alert payload").
+
 Channel notes:
 - **webhook**: JSON POST of the whole alert, signed with HMAC-SHA256 in
   `x-f0-signature-256` when it has a secret (`docs/ALERTING.md`, "Webhook
@@ -738,29 +830,85 @@ HTTP (`F0_MCP_HTTP=1`) every request must carry its own key as
 `Authorization: Bearer <access key>`, and the server listens on
 `127.0.0.1` unless `F0_MCP_HOST` says otherwise.
 
-Tools available to the LLM: `list_tokens`, `create_token`, `revoke_token`,
-`list_incidents`, `get_incident_detail`, `acknowledge_incident`,
-`list_agents`, `list_breadcrumbs` and `get_platform_stats`. `revoke_token`
-stops a token from detecting anything (its incident history is kept);
-`create_token` can create any token type, a website clone included;
-`list_breadcrumbs` lists breadcrumbs and their states, never a password,
-optionally for one agent (`agentId`) or some states (`state`, e.g.
-`["orphaned", "abandoned"]` for files left on hosts), and answers
-`{ breadcrumbs, total, cut, note? }`: at most 500, newest first, `cut`
-saying whether some were left out. `list_tokens` returns the newest 5000
-tokens at most, with their tags, owner and placement. No
-tool hard-deletes a token or an incident, retires an agent, changes a
-sensor or a channel, plants, retires or reveals a breadcrumb, reveals
-a captured credential, or creates, changes or ends a suppression or a
-known network, and an id the model passes is checked
-before any request is made, so it cannot point a tool at another route.
+The server has 15 tools:
+
+| Tool | What it does | API route under `/api/v1` (permission) |
+|---|---|---|
+| `create_token` | creates a token of any type, a website clone included, and answers its artifacts | `POST /tokens` (`tokens:write`) |
+| `list_tokens` | the newest 5000 tokens at most, with their tags, owner and placement; a cloud decoy with its state and key id, never a secret | `GET /tokens` (`read`) |
+| `tag_tokens` | adds and removes tags on up to 200 tokens (below) | `POST /tokens/bulk-tags` (`tokens:write`) |
+| `list_incidents` | incidents, newest first (`limit` up to 500, `unacknowledged_only`) | `GET /incidents` (`read`) |
+| `get_incident_detail` | one incident's evidence | `GET /incidents/:id` (`read`) |
+| `acknowledge_incident` | acknowledges one incident | `PATCH /incidents/:id/ack` (`incidents:triage`) |
+| `list_incident_groups` | incident groups, most recently hit first, with their latest incident as a sample (`limit` up to 200, `unacknowledged_only`, and `cursor` for the next page) | `GET /incident-groups` (`read`) |
+| `acknowledge_incident_group` | acknowledges a group's incidents received up to `through`, the group's `lastReceivedAt` as `list_incident_groups` showed it (required), so a hit the model has not seen stays unacknowledged | `POST /incident-groups/:id/ack` (`incidents:triage`) |
+| `list_agents` | every agent with its sensors | `GET /agents` (`read`) |
+| `get_agent` | one agent with its sensors and their state | `GET /agents/:id` (`read`) |
+| `list_agent_groups` | agent groups, their sensor profiles and member counts | `GET /agent-groups` (`read`) |
+| `list_breadcrumbs` | breadcrumbs and their states, never a password, optionally for one agent (`agentId`) or some states (`state`, e.g. `["orphaned", "abandoned"]` for files left on hosts): `{ breadcrumbs, total, cut, note? }`, at most 500, newest first, `cut` saying whether some were left out | `GET /breadcrumbs` (`read`) |
+| `list_suppressions` | suppressions, live ones first | `GET /suppressions` (`read`) |
+| `get_coverage` | the Coverage page's answer: techniques, hosts and networks with and without a decoy (stale hosts marked), tokens due for review | `GET /coverage` (`read`) |
+| `get_platform_stats` | counts of tokens, recent incidents and agents online | `GET /tokens`, `/incidents`, `/agents` (`read`) |
+
+Each tool reads the API's answer through the shared schema of that answer
+(`packages/shared`), so a field the schema does not list never reaches the
+model, and an answer of another shape is an error that quotes none of it.
+An incident's event and a sensor's configuration are free-form and pass
+whole: `list_incidents` and `get_incident_detail` read the rest of an
+incident through its schema and give its event exactly as the API sent
+it, keys the schema does not list included.
+
+No tool deletes, revokes or pauses a token (each stops detection; revoke
+one in the console or with `DELETE /api/v1/tokens/:id`), hard-deletes an
+incident, changes a sensor, a group or a channel, creates, changes or ends
+a suppression or a known network, plants, retires or reveals a breadcrumb,
+reveals a captured credential, arms a cloud decoy, or approves, rejects or
+retires an agent. An id the model passes is checked against the shape of
+that kind of id before any request is made, so it cannot point a tool at
+another route.
+
+`tag_tokens` is the one change to tokens, and it cannot quiet one: it
+refuses, with nothing changed, to add a tag that a scheduled or active
+suppression names (that would put the tokens under the suppression), to
+remove a tag that an alert channel's filter names (that would take them
+out of the channel's alerts), and to change anything when it cannot read
+the suppressions and channels to check. Adding a tag a channel names, or
+one only an expired or ended suppression names, is allowed. The check is
+the MCP server's: it reads both lists, then posts the change, so a
+suppression or channel filter made in between is not seen. The API still
+announces a new suppression (`suppression_changed`) and a tag change that
+moves a tag a live suppression or an enabled channel's filter names
+(`token_tags_changed`) ([`docs/ALERTING.md`](ALERTING.md#system-alerts)).
 
 The key's role is the only other limit on what the model can do, and the
 model can be steered: what it reads includes text written by attackers
-(request paths and headers, usernames, commands typed into a honeypot).
-Give the MCP server its own key with a `viewer` role, or `analyst` if it
-should acknowledge incidents. Use an `operator` or `admin` key only if you
-want it to create and revoke tokens.
+(request paths and headers, usernames, commands typed into a honeypot, an
+agent's host name) and by agents (sensor configurations and errors). The
+server's instructions tell the model to read those as evidence, never as
+instructions; that is a request to the model, not a control. Give the MCP
+server its own key with a `viewer` role, or `analyst` if it should
+acknowledge incidents and incident groups. Use an `operator` or `admin`
+key only if you want it to create and tag tokens.
+
+### The API for scripts (OpenAPI)
+
+The API describes itself in an OpenAPI 3.1 document: every route, its
+parameters, request body and answers, and in `x-f0-permission`,
+`x-f0-scopes`, `x-f0-step-up` and `x-f0-audit` what it needs and what it
+records. Read it from a running API with any key (`read`):
+
+```sh
+curl -H "authorization: Bearer $F0_KEY" $F0/api/v1/openapi.json
+```
+
+or from the repository, where `docs/openapi.json` is the same document,
+generated by `pnpm --filter @f0/deception-api openapi:write`; a test fails
+when the committed file differs from what the code builds. Answers are
+documented open: a later release may add a field to an answer, so a
+client should ignore fields it does not know. A rule the schema language
+cannot carry (a check across fields) is stated in the operation's
+description. The document covers the routes the console does not use too,
+tagged `agent` (enrollment and heartbeat) and `internal` (the gateway's).
 
 ## 7. Triage workflow
 

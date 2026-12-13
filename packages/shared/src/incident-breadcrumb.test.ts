@@ -10,6 +10,7 @@ import {
   incidentBreadcrumbSchema,
   incidentBreadcrumbSentence,
   incidentSchema,
+  storedTriggerEventSchema,
 } from "./index.js";
 
 const confirmed = {
@@ -135,7 +136,7 @@ describe("an agent's stored event", () => {
     expect(agentEventSchema.safeParse({ ...agentEvent({}), kind: "http" }).success).toBe(false);
     expect(agentEventSchema.safeParse({ ...agentEvent({}), detail: "x" }).success).toBe(false);
     expect(agentEventSchema.safeParse({ ...agentEvent({}), captured: [{ name: "password" }] }).success).toBe(false);
-    expect(incidentSchema.safeParse({ ...base, event: { ...agentEvent({}), kind: "ssh" } }).success).toBe(false);
+    expect(storedTriggerEventSchema.safeParse({ ...agentEvent({}), kind: "ssh" }).success).toBe(false);
   });
 });
 

@@ -2,7 +2,7 @@ import { readdirSync, statSync, existsSync, unlinkSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { FastifyInstance } from "fastify";
-import { z } from "zod";
+import { releaseBuildSchema, releaseKeyCreateSchema, releaseSignSchema } from "@f0/deception-shared";
 import type { Db } from "../db/index.js";
 import {
   generateReleaseKey,
@@ -17,7 +17,6 @@ import { SealError, type Sealer } from "../sealing.js";
 import { DEFAULT_LIMIT, EXPENSIVE_LIMIT } from "../rate-limit.js";
 
 const FILENAME_RE = /^f0-deception-agent-[a-z0-9.-]+$/;
-const VERSION_RE = /^v?[A-Za-z0-9][A-Za-z0-9._-]{0,39}$/;
 
 /** Agent Go module to build from (overridable for slim deployments). */
 function agentSourceDir(): string {
@@ -55,9 +54,7 @@ export function registerReleaseRoutes(app: FastifyInstance, db: Db, sealer: Seal
   const dir = process.env.F0_AGENT_RELEASE_DIR ?? "";
 
   app.post("/api/v1/agent-releases/build", { config: { permission: "releases:write", audit: "release.build", rateLimit: { max: EXPENSIVE_LIMIT } } }, async (request, reply) => {
-    const parsed = z
-      .object({ version: z.string().regex(VERSION_RE, "invalid version") })
-      .safeParse(request.body);
+    const parsed = releaseBuildSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
     }
@@ -125,9 +122,7 @@ export function registerReleaseRoutes(app: FastifyInstance, db: Db, sealer: Seal
   });
 
   app.post("/api/v1/release-keys", { config: { permission: "releases:write", audit: "release_key.create" } }, async (request, reply) => {
-    const parsed = z
-      .object({ label: z.string().min(1).max(200) })
-      .safeParse(request.body);
+    const parsed = releaseKeyCreateSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
     }
@@ -154,12 +149,7 @@ export function registerReleaseRoutes(app: FastifyInstance, db: Db, sealer: Seal
   });
 
   app.post("/api/v1/agent-releases/sign", { config: { permission: "releases:write", audit: "release.sign", rateLimit: { max: EXPENSIVE_LIMIT } } }, async (request, reply) => {
-    const parsed = z
-      .object({
-        keyId: z.string().min(1).max(64),
-        version: z.string().min(1).max(100).optional(),
-      })
-      .safeParse(request.body);
+    const parsed = releaseSignSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
     }

@@ -10,6 +10,7 @@ import { alertChannels, incidents, tokens } from "../db/schema.js";
 import { openChannelConfig, SECRET_UNAVAILABLE } from "../sealed-columns.js";
 import { SealError, type Sealer } from "../sealing.js";
 import { redactEvent, redactStored } from "../vault.js";
+import { incidentTechniques } from "../attack.js";
 import { raiseSystemAlert, type SystemAlert } from "./health.js";
 import { enqueueAlert, type DbOrTx } from "./outbox.js";
 import { channelsFor } from "./routing.js";
@@ -23,6 +24,8 @@ export interface IncidentAlert {
   incidentId: string;
   tokenId: string;
   tokenType: string;
+  /** The token's config, for the incident's ATT&CK techniques only (attack.ts); the payload carries none. */
+  tokenConfig: unknown;
   /** The token's tags, for routing only (`filter.tags`); the payload carries none. */
   tokenTags: readonly string[];
   severity: IncidentSeverity;
@@ -264,6 +267,10 @@ export class AlertPipeline {
             event: inc.event as TriggerEvent,
             ...(inc.agent ? { agent: inc.agent } : {}),
             ...(inc.breadcrumb ? { breadcrumb: inc.breadcrumb } : {}),
+            // Found now and kept: what was sent is what is stored.
+            attack: {
+              techniques: incidentTechniques({ tokenType: inc.tokenType, tokenConfig: inc.tokenConfig, event: inc.event }),
+            },
           },
         },
         channelIds,
@@ -365,7 +372,7 @@ export class AlertPipeline {
    */
   private enqueueDigest(tx: DbOrTx, spec: DigestSpec, now: number): void {
     const token = tx
-      .select({ type: tokens.type, tags: tokens.tags })
+      .select({ type: tokens.type, tags: tokens.tags, config: tokens.config })
       .from(tokens)
       .where(eq(tokens.id, spec.tokenId))
       .get();
@@ -410,6 +417,10 @@ export class AlertPipeline {
             firstAt: spec.firstAt,
             lastAt: spec.lastAt,
             ...(spec.sources ? { sources: spec.sources } : {}),
+          },
+          // Its token's techniques, with the sensor of the latest suppressed hit as an incident alert's.
+          attack: {
+            techniques: incidentTechniques({ tokenType: token.type, tokenConfig: token.config, event: last?.event ?? null }),
           },
         },
       },

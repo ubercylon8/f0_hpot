@@ -17,12 +17,21 @@ let seen: string[];
 let writeStatus: number;
 const open: http.Server[] = [];
 
+// An incident as GET /incidents/:id answers it (incidentDetailSchema).
 const incident = {
   id: "inc_1",
   tokenId: "tok1",
+  tokenType: "web_bug",
+  severity: "medium",
   seenAt: new Date().toISOString(),
   acknowledged: false,
   event: { captured: { username: "alice", password_present: true } },
+  receivedAt: null,
+  sourceIp: null,
+  geo: null,
+  notes: null,
+  throttled: false,
+  alerts: [],
 };
 
 beforeEach(async () => {

@@ -152,6 +152,7 @@ const ACCESS_TABLE = [
   "POST /api/v1/agent/heartbeat - open",
   "GET /api/v1/agent-bootstrap agents:write -",
   "GET /api/v1/agents read -",
+  "GET /api/v1/agents/:id read -",
   "PATCH /api/v1/agents/:id agents:write -",
   "DELETE /api/v1/agents/:id agents:write -",
   "PUT /api/v1/agents/:id/sensors agents:write -",
@@ -188,7 +189,9 @@ const ACCESS_TABLE = [
   "DELETE /api/v1/enrollment-tokens/:id agents:write -",
   "GET /api/v1/audit audit:read -",
   "GET /api/v1/stats read -",
+  "GET /api/v1/coverage read -",
   "GET /api/v1/status read -",
+  "GET /api/v1/openapi.json read -",
 ];
 
 describe("placeholder credentials", () => {

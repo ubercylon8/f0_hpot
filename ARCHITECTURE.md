@@ -467,7 +467,15 @@ The **MCP server** is the same management and triage surface exposed to an LLM
 over stdio or streamable HTTP. It calls the API like any other client and gets
 no privileges the console does not have: over stdio it acts with the access key
 in `F0_API_TOKEN`, over HTTP with the bearer key each request carries, which it
-checks against the API first. None of its tools reveals a captured credential. Its token-type enum comes from the same zod
+checks against the API first. None of its 15 tools reveals a captured
+credential or reduces detection: none deletes, revokes or pauses a token or
+creates, changes or ends a suppression, and `tag_tokens`, its one change to
+tokens, refuses to add a tag a scheduled or active suppression names or
+to remove one an alert channel's filter names (spec section 4: a model steered by the incident text it reads must
+not be able to quiet the product). `revoke_token` was removed for that
+reason. Each tool parses the API's answer with a shared schema, so a field
+the schema does not list never reaches the model; an incident's event, which
+is evidence and free-form, is given whole as the API sent it. Its token-type enum comes from the same zod
 definition the API validates against (`tokenTypeSchema` in `packages/shared`).
 It did not until recently: `apps/mcp` declared no workspace dependency and
 hand-wrote its tool shapes, and that copy had silently lost `pdf_doc` and
@@ -538,6 +546,23 @@ here the failure of a forgotten declaration is a route nobody can use.
 Because identity is resolved in one function and compared in one place,
 a new kind of credential is one more branch in `resolvePrincipal`, and every
 route's declaration applies to it unchanged.
+
+What a route takes and answers is written in one other place, the route
+registry (`apps/api/src/openapi/registry.ts`): each route's params, query
+and body schemas (the shared schemas its handler parses, where it parses
+one), and a schema for each answer. From the registry and the server's own declarations
+(`collectRoutes`) the API builds an OpenAPI 3.1 document
+(`apps/api/src/openapi/build.ts`), served at `GET /api/v1/openapi.json`
+and committed as `docs/openapi.json`. Unlike the access declaration this
+list is kept apart from the handlers: one file is one place to review, and
+a parity test (every served route has an entry, every entry a route) plus
+a freshness test (the committed file equals a fresh build) catch the
+drift a separate list invites. Under vitest an `onSend` hook
+(`answer-check.ts`) checks every 2xx JSON answer against its schema and
+turns a mismatch into `500 answer_undocumented`, so the whole API suite
+proves the document; production never registers it. Answers are
+documented open, because the API adds answer fields across releases and
+a client must tolerate them.
 
 ### Console sessions
 
@@ -1017,6 +1042,38 @@ the reason, so that it is changed on purpose or not at all.
 56. **The agent keeps captured values off its disk.** A honeypot host is
     where an intruder is likeliest to have root; a value lost at a restart
     proving nothing is the accepted cost.
+57. **The route registry is one hand-written file, not schemas spread
+    through the route files.** It is one place to review, and its parity
+    test guards it; the cost is a route's schema living away from its
+    handler.
+58. **The answer check runs in every API test and never in production.**
+    The existing tests then prove the document; the cost is that a wrong
+    schema fails an unrelated test, and that an answer no test reaches is
+    documented from its handler alone.
+59. **An incident's techniques are worked out when it is read, an alert's
+    when it is queued.** A corrected table then applies to incidents
+    already stored, while what a channel was sent is what is stored. An
+    incident group takes its token's techniques and its latest hit's
+    sensor's, not a scan of every hit.
+60. **Elasticsearch gets ECS `threat.*` beside `attack.techniques`.** SIEM
+    rules read ECS; the cost is two copies in one document.
+61. **MCP has no `revoke_token`.** Revoking stops detection, which a model
+    led by attacker-written text must not be able to do; revoking is the
+    console's and the API's.
+62. **Coverage places an agent in a known network by the address its last
+    heartbeat came from.** It is the one address the API knows for a
+    host; behind a NAT it is the outside address, as `docs/USER-GUIDE.md`
+    and `docs/SECURITY-OVERVIEW.md` (Known limits) say.
+63. **Coverage counts only what would raise an incident now, and gives a
+    silent host a day.** A page whose one job is to show cover must not
+    claim cover that is absent: an `ad_account` token counts only through
+    a `winlog` sensor that lists it (nothing else reports one), an
+    unarmed cloud token covers nothing (no key exists), a sensor its
+    agent reports `failed` covers nothing, and an agent not seen for more
+    than 24 hours (`COVERAGE_STALE_MS`) covers nothing and is listed
+    stale. A day rather than the agent's online window, so a short outage
+    does not make coverage flap; a host down for less than a day still
+    shows covered.
 
 ## Where to look
 
@@ -1051,3 +1108,6 @@ the reason, so that it is changed on purpose or not at all.
 | Which tokens may a `winlog` sensor list, and when are they bound? | `apps/api/src/routes/agents.ts` (`resolveWinlogAccounts`, the sensor save) |
 | When is the operator told an agent went quiet? | `apps/api/src/alerts/agent-monitor.ts` |
 | What shapes cross app boundaries? | `packages/shared/src/` |
+| What does each route take and answer? | `apps/api/src/openapi/registry.ts`; the built document `docs/openapi.json` (`build.ts`, `write.ts`) |
+| Which ATT&CK techniques does a hit point to? | `packages/shared/src/attack.ts` (the table); `apps/api/src/attack.ts` (an incident's), `alerts/render.ts` (`alertAttack`, `ecsThreat`) |
+| What does the Coverage page count? | `apps/api/src/coverage.ts` |

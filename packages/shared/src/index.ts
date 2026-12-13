@@ -13,3 +13,7 @@ export * from "./token-meta.js";
 export * from "./cidr.js";
 export * from "./triage.js";
 export * from "./fleet.js";
+export * from "./attack.js";
+export * from "./coverage.js";
+export * from "./api.js";
+export * from "./answers.js";

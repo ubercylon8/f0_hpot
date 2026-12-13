@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import { z } from "zod";
+import { attackSchema } from "./attack.js";
 import { cidrSchema, type Cidr } from "./cidr.js";
 import { incidentSeveritySchema, sourceLabelsSchema } from "./incident.js";
 import { tokenTypeSchema } from "./token.js";
@@ -52,6 +53,8 @@ export const incidentGroupSchema = z.object({
   /** The suppressions that held back alerts of its incidents, at most three. */
   suppressions: z.array(z.object({ id: z.string(), reason: z.string() })).max(3),
   sourceLabels: sourceLabelsSchema.nullable(),
+  /** The ATT&CK techniques (attack.ts) of its token and, for an agent's, its sensor, found at read time; absent from an older API. */
+  attack: attackSchema.optional(),
 });
 export type IncidentGroup = z.infer<typeof incidentGroupSchema>;
 

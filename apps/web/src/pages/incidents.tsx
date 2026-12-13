@@ -28,6 +28,7 @@ import {
   revealableEntries,
 } from "@/lib/incident";
 import { cloudIncidentWords, type CloudIncidentWords } from "@/lib/cloud";
+import { techniquesOf } from "@/lib/coverage";
 import { InertText, inertString } from "@/lib/inert-text";
 import { SEVERITIES_HIGHEST_FIRST } from "@/lib/severity";
 import { withStepUp } from "@/lib/step-up";
@@ -38,6 +39,7 @@ import { PageHeader } from "@/components/layout/PageHeader";
 import { ClampedText } from "@/components/ClampedText";
 import { CLIPBOARD_STILL_HOLDS, RevealedValue } from "@/components/RevealedValue";
 import { SeverityBadge } from "@/components/SeverityBadge";
+import { TechniqueList } from "@/components/TechniqueList";
 import { useStepUp } from "@/components/StepUpDialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -486,12 +488,19 @@ function IncidentPanel({
   const { detail, failed } = useIncidentDetail(incident.id);
   const link = incidentBreadcrumbOf(detail ?? incident);
   const cloud = cloudIncidentWords(incident);
+  const techniques = techniquesOf((detail ?? incident).attack);
   return (
     <>
       {cloud !== null && <CloudEventBlock words={cloud} />}
       {link !== null && <BreadcrumbBlock link={link} />}
       {capturedEntries(incident).length > 0 && <CapturedBlock incident={incident} />}
       <ReporterLine incident={incident} detail={detail} />
+      {techniques.length > 0 && (
+        <div className="mt-3 space-y-1 text-xs" data-testid="incident-techniques">
+          <div className="text-[11px] font-medium uppercase tracking-wider text-faint">ATT&amp;CK techniques</div>
+          <TechniqueList techniques={techniques} />
+        </div>
+      )}
       <pre className="mt-3 overflow-x-auto rounded-md border border-border bg-background p-3 font-mono text-xs text-muted">
         <InertText value={JSON.stringify(incident.event, null, 2)} />
       </pre>

@@ -158,6 +158,8 @@ describe("alert pipeline", () => {
         expect(payload.tokenType).toBe("web_bug");
         expect(payload.severity).toBe("high");
         expect(payload.event.sourceIp).toBe("203.0.113.9");
+        // The token type's techniques and the reporting sensor's, found when it was queued.
+        expect(payload.attack?.techniques.map((t) => t.id)).toEqual(["T1005", "T1021.004", "T1110"]);
         expect(alertPayloadSchema.safeParse(payload).success).toBe(true);
       }
       expect(deliveryRows(s.db).every((d) => d.status === "sent")).toBe(true);
@@ -246,6 +248,8 @@ describe("alert pipeline", () => {
       expect(digest?.severity).toBe("high");
       expect(digest?.event.sourceIp).toBe("203.0.113.9");
       expect(digest?.event.kind).toBe("agent");
+      // Its token's techniques, with the latest suppressed hit's sensor.
+      expect(digest?.attack?.techniques.map((t) => t.id)).toEqual(["T1005", "T1021.004", "T1110"]);
       expect(digest?.seenAt).toBe(incidentRow(s.db, suppressed)?.seenAt);
       expect(alertPayloadSchema.safeParse(digest).success).toBe(true);
       const digestRow = alertRows(s.db).find((a) => a.kind === "digest");

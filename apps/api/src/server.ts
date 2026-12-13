@@ -12,6 +12,7 @@ import { registerAgentGroupRoutes } from "./routes/agent-groups.js";
 import { registerReleaseRoutes } from "./routes/releases.js";
 import { registerAuthRoutes } from "./routes/auth.js";
 import { registerStatsRoutes } from "./routes/stats.js";
+import { registerCoverageRoutes } from "./routes/coverage.js";
 import { registerStatusRoutes } from "./routes/status.js";
 import { outboxStatus, registerPipelineRoutes } from "./routes/pipeline.js";
 import { registerCodeSignRoutes } from "./routes/codesign.js";
@@ -21,6 +22,9 @@ import { registerBreadcrumbRoutes } from "./routes/breadcrumbs.js";
 import { registerCloudRoutes } from "./routes/cloud.js";
 import { registerSourceRoutes } from "./routes/sources.js";
 import { registerIncidentGroupRoutes } from "./routes/incident-groups.js";
+import { registerOpenApiRoutes } from "./routes/openapi.js";
+import { registerAnswerCheck } from "./openapi/answer-check.js";
+import { API_ROUTES } from "./openapi/registry.js";
 import { recordAudit, registerAudit, SYSTEM_ACTOR } from "./audit.js";
 import { ChannelHealth } from "./alerts/health.js";
 import { GatewayMonitor } from "./alerts/gateway-monitor.js";
@@ -115,6 +119,12 @@ export function buildServer(
     now?: () => number;
     /** Where the log goes instead of stdout (tests read it). */
     logStream?: NodeJS.WritableStream;
+    /**
+     * Check every 2xx JSON answer against its documented schema
+     * (openapi/answer-check.ts). Defaults to on under vitest only, which
+     * sets VITEST; the API's own start-up (below) passes false.
+     */
+    checkAnswers?: boolean;
   } = {},
 ) {
   const now = opts.now ?? Date.now;
@@ -214,6 +224,9 @@ export function buildServer(
     if (closing) reply.header("connection", "close");
     return payload;
   });
+  // Tests only (see checkAnswers): every API test then checks the answers
+  // it reads against the OpenAPI document's schemas.
+  if (opts.checkAnswers ?? process.env.VITEST === "true") registerAnswerCheck(app, API_ROUTES);
   // A 5xx answer (an error that names a status of 500 or more, or none)
   // is a fixed body with the request id: the error's own text may be a
   // database's or a library's and stays in the log, on one error line with
@@ -404,6 +417,8 @@ export function buildServer(
     registerSourceRoutes(app, db, { maxAgeHours, onAlert: () => worker.nudge() }, now);
     registerIncidentGroupRoutes(app, db, now);
     registerStatsRoutes(app, db);
+    registerCoverageRoutes(app, db, now);
+    registerOpenApiRoutes(app, routes);
     registerStatusRoutes(app, {
       geoEnabled: geo.enabled,
       isOpenMode: () => isOpenMode(db, authCtx),
@@ -461,7 +476,8 @@ function boundAddress(app: FastifyInstance): string {
 if (process.argv[1] && import.meta.url.endsWith(process.argv[1].split("/").pop()!)) {
   let built: ReturnType<typeof buildServer>;
   try {
-    built = buildServer();
+    // The answer check is for tests: off here whatever the environment holds (VITEST is no F0_* variable).
+    built = buildServer({ checkAnswers: false });
   } catch (err) {
     if (err instanceof StartupError) {
       process.stderr.write(`${err.message}\n`);

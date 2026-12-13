@@ -486,3 +486,56 @@ describe("agent groups", () => {
     expect((other as ApiError).code).toBe("agent_in_group");
   });
 });
+
+describe("coverage and one agent", () => {
+  const coverage = {
+    generatedAt: "2026-12-13T08:00:00.000Z",
+    techniques: [
+      {
+        id: "T1021.004",
+        name: "Remote Services: SSH",
+        tactics: ["lateral-movement"],
+        tokens: 0,
+        sensors: 1,
+        hosts: 1,
+        hostSample: [{ agentId: "agt_1", hostname: "ws01" }],
+      },
+    ],
+    hosts: { total: 1, withDecoy: 1, without: [], withoutTotal: 0 },
+    agentsWithoutEnabledSensor: [],
+    agentsWithoutEnabledSensorTotal: 0,
+    pendingAgents: 0,
+    staleAgents: 0,
+    networks: [],
+    reviewDue: { total: 0, tokens: [] },
+  };
+
+  it("reads the coverage view's shape, dropping what it does not list", async () => {
+    const fetch = stubAnswer(200, { ...coverage, extra: "dropped" });
+    expect(await api.getCoverage()).toEqual(coverage);
+    expect((fetch.mock.calls[0] as unknown as [string])[0]).toBe("/api/v1/coverage");
+  });
+
+  it("refuses a coverage answer of another shape", async () => {
+    stubAnswer(200, { ...coverage, techniques: [{ ...coverage.techniques[0], id: "x" }] });
+    await expect(api.getCoverage()).rejects.toThrow("The server's answer was not understood.");
+  });
+
+  it("asks for one agent by its id, encoded, and reads it through the shared shape", async () => {
+    const agent = {
+      id: "agt_1",
+      hostname: "ws01",
+      platform: "linux/amd64",
+      version: "1.0.0",
+      status: "online",
+      lastSeenAt: "2026-12-13T08:00:00.000Z",
+      hostWrites: null,
+      sensors: [],
+    };
+    const fetch = stubAnswer(200, { ...agent, extra: "dropped" });
+    expect(await api.getAgent("agt_1/../x")).toEqual(agent);
+    expect((fetch.mock.calls[0] as unknown as [string])[0]).toBe("/api/v1/agents/agt_1%2F..%2Fx");
+    stubAnswer(200, { id: "agt_1" });
+    await expect(api.getAgent("agt_1")).rejects.toThrow("The server's answer was not understood.");
+  });
+});

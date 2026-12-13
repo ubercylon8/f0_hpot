@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import type { FastifyInstance, FastifyRequest } from "fastify";
-import { z } from "zod";
+import { codesignCertCreateSchema, releaseCodesignSchema } from "@f0/deception-shared";
 import type { Db } from "../db/index.js";
 import { isStorableSecret, SECRET_UNAVAILABLE } from "../sealed-columns.js";
 import { SealError, type Sealer } from "../sealing.js";
@@ -29,25 +29,7 @@ function errorText(request: FastifyRequest, err: unknown): string {
  */
 export function registerCodeSignRoutes(app: FastifyInstance, db: Db, sealer: Sealer): void {
   app.post("/api/v1/codesign-certs", { config: { permission: "releases:write", audit: "codesign_cert.create", rateLimit: { max: EXPENSIVE_LIMIT } } }, async (request, reply) => {
-    const parsed = z
-      .union([
-        z.object({
-          label: z.string().min(1).max(128),
-          generate: z.literal(true),
-          commonName: z
-            .string()
-            .min(1)
-            .max(64)
-            .regex(/^[A-Za-z0-9_ .,'()-]+$/, "invalid characters in common name"),
-          passphrase: z.string().min(4).max(128),
-        }),
-        z.object({
-          label: z.string().min(1).max(128),
-          pfx: z.string().min(100),
-          passphrase: z.string().min(1).max(128),
-        }),
-      ])
-      .safeParse(request.body);
+    const parsed = codesignCertCreateSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
     }
@@ -82,9 +64,7 @@ export function registerCodeSignRoutes(app: FastifyInstance, db: Db, sealer: Sea
   });
 
   app.post("/api/v1/agent-releases/codesign", { config: { permission: "releases:write", audit: "release.codesign", rateLimit: { max: EXPENSIVE_LIMIT } } }, async (request, reply) => {
-    const parsed = z
-      .object({ certId: z.string().min(1).max(64) })
-      .safeParse(request.body);
+    const parsed = releaseCodesignSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
     }

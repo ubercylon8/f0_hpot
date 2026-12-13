@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import { z } from "zod";
+import { attackSchema } from "./attack.js";
 import { incidentBreadcrumbSchema, incidentSeveritySchema } from "./incident.js";
 import { tokenTypeSchema } from "./token.js";
 import { tokenTagSchema } from "./token-meta.js";
@@ -111,6 +112,11 @@ export const alertPayloadSchema = z.object({
    * Absent when there is none, and in alerts stored before it existed.
    */
   breadcrumb: incidentBreadcrumbSchema.nullable().optional(),
+  /**
+   * The incident's ATT&CK techniques (attack.ts), found when the alert is
+   * queued. Absent from alerts stored before it existed.
+   */
+  attack: attackSchema.optional(),
 });
 export type AlertPayload = z.infer<typeof alertPayloadSchema>;
 

@@ -1,6 +1,5 @@
 import { and, eq, desc, inArray } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
-import { z } from "zod";
 import type { Db } from "../db/index.js";
 import { alertChannels, alertDeliveries, pipelineState } from "../db/schema.js";
 import { announcedFailureKey, channelStateKeys } from "../alerts/health.js";
@@ -19,50 +18,13 @@ import {
 import type { Sealer } from "../sealing.js";
 import { channelHealth } from "./pipeline.js";
 import {
-  alertChannelFilterSchema,
-  alertChannelKindSchema,
+  ALERT_CHANNEL_CONFIG_SCHEMAS,
+  alertChannelCreateSchema,
+  alertChannelPatchSchema,
   CHANNEL_SECRET_REQUIRED,
-  configUrlSchema,
   webhookSigningSchema,
   type WebhookSigning,
 } from "@f0/deception-shared";
-
-const channelConfigSchemas: Record<string, z.ZodType> = {
-  webhook: z.object({
-    url: configUrlSchema,
-    secret: z.string().optional(),
-    // Not a secret: stored and returned in the clear.
-    signing: webhookSigningSchema.optional(),
-  }),
-  email: z.object({
-    smtp_host: z.string().min(1),
-    smtp_port: z.number().int().min(1).max(65535).optional(),
-    smtp_user: z.string().optional(),
-    smtp_pass: z.string().optional(),
-    from: z.string().min(3),
-    to: z.string().min(3),
-    subject_prefix: z.string().optional(),
-  }),
-  syslog: z.object({
-    host: z.string().min(1),
-    port: z.number().int().min(1).max(65535).optional(),
-    app_name: z.string().optional(),
-  }),
-  elasticsearch: z.object({
-    url: configUrlSchema,
-    index: z.string().optional(),
-    username: z.string().optional(),
-    password: z.string().optional(),
-  }),
-  loki: z.object({
-    url: configUrlSchema,
-    labels: z.record(z.string(), z.string()).optional(),
-    tenant_id: z.string().optional(),
-  }),
-};
-
-/** Trimmed, then 1 to 80 characters. */
-const labelSchema = z.string().trim().min(1).max(80);
 
 const SECRET_KEY_RE = /pass|secret|token|key/i;
 
@@ -209,19 +171,11 @@ export function registerAlertRoutes(
   });
 
   app.post("/api/v1/alert-channels", { config: { permission: "channels:write", audit: "channel.create" } }, async (request, reply) => {
-    const parsed = z
-      .object({
-        kind: alertChannelKindSchema,
-        label: labelSchema,
-        filter: alertChannelFilterSchema.nullable().optional(),
-        throttle: z.boolean().optional(),
-        config: z.record(z.string(), z.unknown()),
-      })
-      .safeParse(request.body);
+    const parsed = alertChannelCreateSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
     }
-    const schema = channelConfigSchemas[parsed.data.kind];
+    const schema = ALERT_CHANNEL_CONFIG_SCHEMAS[parsed.data.kind];
     if (!schema) return reply.badRequest(`unsupported kind: ${parsed.data.kind}`);
     const configResult = schema.safeParse(parsed.data.config);
     if (!configResult.success) {
@@ -286,18 +240,7 @@ export function registerAlertRoutes(
 
   app.patch("/api/v1/alert-channels/:id", { config: { permission: "channels:write", audit: "channel.update" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
-    const parsed = z
-      .object({
-        enabled: z.boolean().optional(),
-        config: z.record(z.string(), z.unknown()).optional(),
-        label: labelSchema.optional(),
-        filter: alertChannelFilterSchema.nullable().optional(),
-        throttle: z.boolean().optional(),
-      })
-      .refine((b) => Object.values(b).some((v) => v !== undefined), {
-        message: "nothing to update: provide enabled, config, label, filter and/or throttle",
-      })
-      .safeParse(request.body);
+    const parsed = alertChannelPatchSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
     }
@@ -389,7 +332,7 @@ export function registerAlertRoutes(
       }
       const refused = refusal(merged, kept);
       if (refused) return reply.badRequest(refused);
-      const schema = channelConfigSchemas[existing.kind];
+      const schema = ALERT_CHANNEL_CONFIG_SCHEMAS[existing.kind];
       if (!schema) return reply.badRequest(`unsupported kind: ${existing.kind}`);
       const result = schema.safeParse(merged);
       if (!result.success) {

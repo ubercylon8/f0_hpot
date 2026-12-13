@@ -4,7 +4,12 @@
  */
 import { createHash } from "node:crypto";
 import {
+  ATTACK_PARENT_TECHNIQUE_NAMES,
+  ATTACK_TACTIC_NAMES,
   CLOUD_TOKEN_PROVIDER,
+  attackSchema,
+  attackTacticSchema,
+  type Attack,
   cloudEventDetailSchema,
   cloudOutcomeSchema,
   cloudSecretVerdictSchema,
@@ -214,4 +219,75 @@ export function summaryLine(alert: AlertPayload): string | null {
   }
   const ip = alert.event.sourceIp;
   return oneLine(`${head} from ${ip ? ip : "an unknown source"} ${window}`);
+}
+
+/**
+ * The ATT&CK techniques the alert's payload holds (found when it was
+ * queued, attack.ts), or null: an alert stored before the field existed, a
+ * stored value that is not a well-formed `attack`, and a system alert hold
+ * none. Each channel renders this and nothing else.
+ */
+export function alertAttack(alert: AlertPayload): Attack | null {
+  if (alert.kind === "system") return null;
+  const parsed = attackSchema.safeParse(alert.attack);
+  return parsed.success ? parsed.data : null;
+}
+
+/** The technique ids, comma-separated (`T1021.004,T1110`), or null when there are none. */
+export function techniqueIds(alert: AlertPayload): string | null {
+  const techniques = alertAttack(alert)?.techniques ?? [];
+  return techniques.length === 0 ? null : techniques.map((t) => t.id).join(",");
+}
+
+/** "Techniques: <id> <name>, …" for a text channel (oneLine), or null when there are none. */
+export function techniquesLine(alert: AlertPayload): string | null {
+  const techniques = alertAttack(alert)?.techniques ?? [];
+  if (techniques.length === 0) return null;
+  return oneLine(`Techniques: ${techniques.map((t) => `${t.id} ${t.name}`).join(", ")}`);
+}
+
+/**
+ * ECS `threat.*` for the techniques, or null when there are none. As ECS
+ * has it: `technique.id`/`name` list techniques, each once (a
+ * sub-technique's parent stands there for it, by the name in
+ * ATTACK_PARENT_TECHNIQUE_NAMES), and `technique.subtechnique.id`/`name`
+ * the sub-techniques, by their own part of the name (`T1021.004`, "SSH");
+ * the tactics once each, in the matrix's order, by MITRE's display names.
+ * A stored sub-technique the table no longer names keeps the name it was
+ * stored with, split at its ": ".
+ */
+export function ecsThreat(alert: AlertPayload): Record<string, unknown> | null {
+  const techniques = alertAttack(alert)?.techniques ?? [];
+  if (techniques.length === 0) return null;
+  const parents = new Map<string, string>();
+  const subs: { id: string; name: string }[] = [];
+  for (const t of techniques) {
+    const dot = t.id.indexOf(".");
+    if (dot === -1) {
+      if (!parents.has(t.id)) parents.set(t.id, t.name);
+      continue;
+    }
+    const parentId = t.id.slice(0, dot);
+    const split = t.name.indexOf(": ");
+    const parentName =
+      (Object.hasOwn(ATTACK_PARENT_TECHNIQUE_NAMES, parentId) ? ATTACK_PARENT_TECHNIQUE_NAMES[parentId] : undefined) ??
+      (split === -1 ? t.name : t.name.slice(0, split));
+    const own = t.name.startsWith(`${parentName}: `)
+      ? t.name.slice(parentName.length + 2)
+      : split === -1
+        ? t.name
+        : t.name.slice(split + 2);
+    if (!parents.has(parentId)) parents.set(parentId, parentName);
+    subs.push({ id: t.id, name: own });
+  }
+  const tactics = new Set(techniques.flatMap((t) => t.tactics));
+  return {
+    framework: "MITRE ATT&CK",
+    technique: {
+      id: [...parents.keys()],
+      name: [...parents.values()],
+      ...(subs.length > 0 ? { subtechnique: { id: subs.map((t) => t.id), name: subs.map((t) => t.name) } } : {}),
+    },
+    tactic: { name: attackTacticSchema.options.filter((t) => tactics.has(t)).map((t) => ATTACK_TACTIC_NAMES[t]) },
+  };
 }

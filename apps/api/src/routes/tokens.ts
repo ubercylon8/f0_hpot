@@ -1,22 +1,23 @@
 import { eq, desc, asc, sql, and, inArray, isNull, isNotNull, type SQL } from "drizzle-orm";
 import QRCode from "qrcode";
 import type { FastifyInstance } from "fastify";
-import { z } from "zod";
 import {
-  tokenTypeSchema,
-  tokenStatusSchema,
-  incidentSeveritySchema,
-  eventIdSchema,
-  incidentGroupIdSchema,
-  reportedEventSchema,
   incidentBreadcrumbSchema,
+  incidentBulkAckSchema,
+  incidentListQuerySchema,
+  incidentNotesSchema,
+  incidentReportSchema,
+  tokenBulkSchema,
+  tokenCreateBodySchema,
+  tokenDeleteQuerySchema,
+  tokenImageUploadSchema,
+  tokenStatusPatchSchema,
   TOKEN_ID_MAX_LENGTH,
   CLOUD_TOKEN_PROVIDER,
   MAX_TOKEN_TAGS,
   normalizeTags,
   tokenBulkTagsSchema,
   tokenListQuerySchema,
-  tokenMetaInputSchema,
   tokenPatchSchema,
   type CloudSecretVerdict,
   type IncidentBreadcrumb,
@@ -56,6 +57,7 @@ import { BadCursorError, cloudOf, containsPattern, listTokensLegacy, listTokensP
 import { newId, newTokenId } from "../ids.js";
 import { loadSourceIndex, sourceLabelsFor } from "../triage/networks.js";
 import { acknowledgeIncidents, groupSourceKey, joinGroup } from "../triage/groups.js";
+import { incidentTechniques } from "../attack.js";
 import { matchSuppression } from "../triage/suppressions.js";
 import { tagChangeAnnouncement, tagsInUse } from "../triage/tag-changes.js";
 import type { AlertPipeline } from "../alerts/pipeline.js";
@@ -113,14 +115,7 @@ export function registerTokenRoutes(
   now: () => number = Date.now,
 ): void {
   app.post("/api/v1/tokens", { config: { permission: "tokens:write", audit: "token.create" } }, async (request, reply) => {
-      const parsed = z
-        .object({
-          type: tokenTypeSchema,
-          memo: z.string().max(500).optional(),
-          config: z.record(z.string(), z.unknown()).optional(),
-        })
-        .extend(tokenMetaInputSchema.shape)
-        .safeParse(request.body);
+      const parsed = tokenCreateBodySchema.safeParse(request.body);
       if (!parsed.success) {
         return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
       }
@@ -301,12 +296,7 @@ export function registerTokenRoutes(
 
   // Bulk revoke/hard-delete for the console's selection toolbar.
   app.post("/api/v1/tokens/bulk", { config: { permission: "tokens:write", audit: "token.bulk" } }, async (request, reply) => {
-    const parsed = z
-      .object({
-        ids: z.array(z.string().min(1)).min(1).max(1000),
-        action: z.enum(["revoke", "delete"]),
-      })
-      .safeParse(request.body);
+    const parsed = tokenBulkSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
     }
@@ -417,8 +407,11 @@ export function registerTokenRoutes(
     const { id } = request.params as { id: string };
     // ?hard=true deletes the token, its files, and its incident history;
     // the default is a soft revoke (history preserved, triggering stops).
-    const { hard } = request.query as { hard?: string };
-    if (hard === "true") {
+    // Fastify's query parser gives only strings and arrays of strings, which
+    // the schema takes: a refusal here is not expected.
+    const query = tokenDeleteQuerySchema.safeParse(request.query ?? {});
+    if (!query.success) return reply.badRequest(query.error.issues.map((i) => i.message).join("; "));
+    if (query.data.hard === "true") {
       if (!db.select({ id: tokens.id }).from(tokens).where(eq(tokens.id, id)).get()) {
         return reply.notFound("token not found");
       }
@@ -453,9 +446,7 @@ export function registerTokenRoutes(
 
   app.patch("/api/v1/tokens/:id/status", { config: { permission: "tokens:write", audit: "token.status" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
-    const parsed = z
-      .object({ status: tokenStatusSchema })
-      .safeParse(request.body);
+    const parsed = tokenStatusPatchSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
     }
@@ -551,13 +542,7 @@ export function registerTokenRoutes(
     { bodyLimit: 6 * 1024 * 1024, config: { permission: "tokens:write", audit: "token.image_upload" } },
     async (request, reply) => {
       const { id } = request.params as { id: string };
-      const parsed = z
-        .object({
-          data: z.string().min(1),
-          contentType: z.string().min(3).max(100),
-          filename: z.string().min(1).max(200).optional(),
-        })
-        .safeParse(request.body);
+      const parsed = tokenImageUploadSchema.safeParse(request.body);
       if (!parsed.success) {
         return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
       }
@@ -605,22 +590,8 @@ export function registerTokenRoutes(
   );
 
   app.get("/api/v1/incidents", { config: { permission: "read" } }, async (request, reply) => {
-    const parsed = z
-      .object({
-        limit: z.coerce.number().int().min(1).max(500).default(200),
-        acknowledged: z.enum(["true", "false"]).optional(),
-        source_ip: z.string().max(100).optional(),
-        severity: incidentSeveritySchema.optional(),
-        type: z.string().max(64).optional(),
-        token_id: z.string().max(64).optional(),
-        // Substring match against the event JSON (path, UA, DNS name...),
-        // never against a captured credential (searchableEvent).
-        q: z.string().max(200).optional(),
-        group_id: incidentGroupIdSchema.optional(),
-        // Incidents a suppression held back the alert of: left out, or only those.
-        suppressed: z.enum(["exclude", "only"]).optional(),
-      })
-      .safeParse(request.query);
+    // `q`: a substring of the event JSON, never of a captured credential (searchableEvent).
+    const parsed = incidentListQuerySchema.safeParse(request.query);
     if (!parsed.success) {
       return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
     }
@@ -645,6 +616,7 @@ export function registerTokenRoutes(
         id: incidents.id,
         tokenId: incidents.tokenId,
         tokenType: tokens.type,
+        tokenConfig: tokens.config,
         severity: incidents.severity,
         acknowledged: incidents.acknowledged,
         event: incidents.event,
@@ -671,12 +643,14 @@ export function registerTokenRoutes(
     }
     // Source labels are found as the rows are read, once per request.
     const sources = loadSourceIndex(db, { now: now(), log: request.log });
-    return stmt.all().map(({ suppressionId, suppressionReason, ...row }) => ({
+    // Techniques from the joined token's type and config (attack.ts): no lookup per row.
+    return stmt.all().map(({ suppressionId, suppressionReason, tokenConfig, ...row }) => ({
       ...row,
       suppression: suppressionOf(suppressionId, suppressionReason),
       event: redactStored(row.event),
       breadcrumb: storedBreadcrumb(row.breadcrumb, row.id, request.log),
       sourceLabels: sourceLabelsFor(sources, row.sourceIp),
+      attack: { techniques: incidentTechniques({ tokenType: row.tokenType, tokenConfig, event: row.event }) },
     }));
   });
 
@@ -687,6 +661,7 @@ export function registerTokenRoutes(
         id: incidents.id,
         tokenId: incidents.tokenId,
         tokenType: tokens.type,
+        tokenConfig: tokens.config,
         severity: incidents.severity,
         acknowledged: incidents.acknowledged,
         event: incidents.event,
@@ -712,7 +687,7 @@ export function registerTokenRoutes(
       .where(eq(incidents.id, id))
       .get();
     if (!row) return reply.notFound("incident not found");
-    const { agentHostname, agentFound, suppressionId, suppressionReason, ...incident } = row;
+    const { agentHostname, agentFound, suppressionId, suppressionReason, tokenConfig, ...incident } = row;
     // The reporting agent while its record exists; the id alone stays on
     // the incident after the agent is revoked.
     const agent = agentFound !== null ? { id: agentFound, hostname: agentHostname } : null;
@@ -743,6 +718,7 @@ export function registerTokenRoutes(
       event: redactStored(incident.event),
       breadcrumb: storedBreadcrumb(incident.breadcrumb, incident.id, request.log),
       sourceLabels: sourceLabelsFor(loadSourceIndex(db, { now: now(), log: request.log }), incident.sourceIp),
+      attack: { techniques: incidentTechniques({ tokenType: incident.tokenType, tokenConfig, event: incident.event }) },
       agent,
       alerts: deliveries,
     };
@@ -816,9 +792,7 @@ export function registerTokenRoutes(
   // Operator triage notes (free text, replaces on each PATCH).
   app.patch("/api/v1/incidents/:id/notes", { config: { permission: "incidents:triage", audit: "incident.notes" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
-    const parsed = z
-      .object({ notes: z.string().max(4000).nullable() })
-      .safeParse(request.body);
+    const parsed = incidentNotesSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
     }
@@ -846,9 +820,7 @@ export function registerTokenRoutes(
 
   // Bulk triage: acknowledge up to 500 incidents in one call.
   app.post("/api/v1/incidents/bulk-ack", { config: { permission: "incidents:triage", audit: "incident.bulk_ack" } }, async (request, reply) => {
-    const parsed = z
-      .object({ ids: z.array(z.string().min(1)).min(1).max(500) })
-      .safeParse(request.body);
+    const parsed = incidentBulkAckSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
     }
@@ -910,20 +882,25 @@ export function registerTokenRoutes(
     return reply.send(Buffer.from(file.data, "base64"));
   });
 
-  app.get("/api/v1/tokens/:id/incidents", { config: { permission: "read" } }, async (request, reply) => {    const { id } = request.params as { id: string };
+  app.get("/api/v1/tokens/:id/incidents", { config: { permission: "read" } }, async (request, reply) => {
+    const { id } = request.params as { id: string };
+    // The token is joined for the techniques (attack.ts), left: an incident
+    // stored while foreign keys were off can outlive it, and lists none.
     const rows = db
-      .select()
+      .select({ incident: incidents, tokenType: tokens.type, tokenConfig: tokens.config })
       .from(incidents)
+      .leftJoin(tokens, eq(tokens.id, incidents.tokenId))
       .where(eq(incidents.tokenId, id))
       .orderBy(desc(incidents.seenAt))
       .limit(200)
       .all();
     const sources = loadSourceIndex(db, { now: now(), log: request.log });
-    return rows.map(({ breadcrumbId: _id, ...row }) => ({
+    return rows.map(({ incident: { breadcrumbId: _id, ...row }, tokenType, tokenConfig }) => ({
       ...row,
       event: redactStored(row.event),
       breadcrumb: storedBreadcrumb(row.breadcrumb, row.id, request.log),
       sourceLabels: sourceLabelsFor(sources, row.sourceIp),
+      attack: { techniques: incidentTechniques({ tokenType, tokenConfig, event: row.event }) },
     }));
   });
 
@@ -985,17 +962,10 @@ export function registerTokenRoutes(
     async (request, reply) => {
       // The gateway's forwarded events, agents' reports, and a console
       // key's (tokens:write) hand-made ones.
-      const parsed = z
-        .object({
-          // Longer is no token id: 400 for every caller, before any lookup.
-          tokenId: z.string().min(1).max(TOKEN_ID_MAX_LENGTH),
-          severity: incidentSeveritySchema.default("medium"),
-          eventId: eventIdSchema.optional(),
-          // The fields senders read are checked for every event: a gateway
-          // event always passes, an agent-reported one gets no other check.
-          event: reportedEventSchema,
-        })
-        .safeParse(request.body);
+      // A tokenId longer than any token id is a 400 for every caller, before
+      // any lookup; the event's fields senders read are checked for every
+      // event (incidentReportSchema).
+      const parsed = incidentReportSchema.safeParse(request.body);
       if (!parsed.success) {
         return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
       }
@@ -1252,6 +1222,7 @@ export function registerTokenRoutes(
               incidentId,
               tokenId: token.id,
               tokenType: token.type,
+              tokenConfig: token.config,
               tokenTags: storedTags(token.tags),
               severity,
               sourceIp,

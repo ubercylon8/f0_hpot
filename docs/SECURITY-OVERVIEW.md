@@ -118,6 +118,29 @@ principal, and one hook compares the principal with the declaration:
   that changes something asks for `read` alone, or if the table of every
   route with its permission differs from the one written in the test.
 
+**The route registry and its document.** Every route also has an entry
+in `apps/api/src/openapi/registry.ts`: its path, query and body schemas
+and each answer's schema, from `packages/shared`. From it and the
+declarations above the API builds an OpenAPI 3.1 document, served at
+`GET /api/v1/openapi.json` (`read`, like any other read) and committed as
+`docs/openapi.json`; its `x-f0-permission`, `x-f0-scopes`, `x-f0-step-up`
+and `x-f0-audit` are read from the running server's declarations, not
+written by hand. Tests fail when a route is served without an entry (or
+an entry has no route), when the document's access differs from the
+server's, and when the committed file differs from a fresh build. While
+the API tests run, and only then (under `VITEST`; the API's own start
+passes `checkAnswers: false`, so the variable cannot switch it on in
+production), every 2xx JSON answer is checked against its documented
+schema, and one that does not match becomes
+`500 {"error":"answer_undocumented"}` with a log line that names where it
+differs and never the value. It runs on every answer a test reaches,
+reveals included, so a field an answer documents cannot go missing
+unnoticed there (a few answers no test reaches, such as code signing's,
+are documented from their handlers); it does not stop an answer from carrying a
+field the document does not list: answers are documented open, and the
+document is a description, not a filter. The document holds no secret
+and is checked like every file for public addresses.
+
 Presented secrets (agent key hashes, the admin token, the internal secret,
 the bootstrap enrollment token, session ids) are compared in constant time.
 
@@ -163,23 +186,56 @@ caller's role applies; it reads at most 1 MiB of a request and listens on
 `127.0.0.1` unless `F0_MCP_HOST` says otherwise. The transport is plain
 HTTP: on any other address, put TLS in front of it.
 
-Its nine tools list and create tokens, revoke a token (it stops
-detecting; its history is kept), list incidents, read one and
-acknowledge it, list agents, list breadcrumbs (`list_breadcrumbs`: never
-a password or a planted file) and summarise the platform. None hard-deletes
-a token or an incident, retires an agent, changes a sensor or a channel,
-plants, retires or reveals a breadcrumb, reveals a captured
-credential, or creates, changes or ends a suppression or a known network
-(`AGENTS.md`, invariant 18). `list_tokens` returns tokens' owners and
+Its 15 tools (`apps/mcp/src/tools.ts`; the list is pinned by
+`tools.test.ts`, "the tool set") create, list and tag tokens, list and
+read incidents and acknowledge one, list incident groups and acknowledge
+one (only its hits received up to the last one the model read, so a
+later hit, alerted or suppressed, stays unacknowledged), list and read agents, list agent groups, breadcrumbs (never a
+password or a planted file) and suppressions, read the coverage view and
+summarise the platform ([`docs/USER-GUIDE.md`](USER-GUIDE.md#6-mcp-server-llm-triage)).
+No tool reduces detection or reveals a secret: none deletes, revokes or
+pauses a token, hard-deletes an incident, changes a sensor, a group or a
+channel, creates, changes or ends a suppression or a known network
+(`AGENTS.md`, invariant 18), plants, retires or reveals a breadcrumb,
+reveals a captured credential, arms a cloud decoy, or approves, rejects
+or retires an agent. `revoke_token` was removed in this release, because
+a revoked token detects nothing: revoke through the console or the API.
+The test calls every tool with valid arguments and holds it to a list of
+routes, with no `DELETE` and no write to a suppression, a known network,
+a sensor or a group.
+
+`tag_tokens` is the one change it makes to tokens, through the same
+route as the console's bulk tagging, and it refuses (with nothing
+changed) to add a tag a scheduled or active suppression names, to remove
+a tag an alert channel's filter names, or to change anything when it
+cannot read both lists: a retag that puts a token under a suppression
+would be a suppression made by the model. The check is the MCP server's
+own, a read and then a write, not the API's: a suppression or channel
+filter made between the two is not seen, though the API still announces
+a new suppression (`suppression_changed`) and a tag change that moves a
+tag a live suppression or an enabled channel's filter names
+(`token_tags_changed`). A caller with the same key and its own client is
+not held by the check at all; the key's role is what limits it.
+
+Every tool reads the API's answer through the shared schema of that
+answer, so a field the schema does not list never reaches the model, and
+an answer of another shape is an error that quotes none of it. That
+drops no attacker text: an incident's event and a sensor's configuration
+are free-form and pass whole (an incident's event is given exactly as the
+API sent it, keys the schema does not list included). `list_tokens` returns tokens' owners and
 placements with the rest. An id in a tool's arguments is checked
 against the shape the API gives ids and percent-encoded before any request
 is made, so it cannot point a tool at another route
 (`apps/mcp/src/tools.test.ts`). The key's role is the only other limit,
 and the model can be steered: what it reads includes text attackers wrote
-(request paths and headers, usernames, commands typed into a honeypot).
+(request paths and headers, usernames, commands typed into a honeypot,
+an agent's host name) and text agents wrote (sensor configurations,
+sensor and host-write errors). The server's instructions name those as
+data to read as evidence, never as instructions; that is advice to the
+model, not a control.
 Give the MCP server a `viewer` key, or `analyst` if it should acknowledge
-incidents; an `operator` or `admin` key lets attacker-written text lead it
-to create or revoke tokens.
+incidents and groups; an `operator` or `admin` key lets attacker-written
+text lead it to create tokens or tag them.
 
 ## Sessions and the cross-site rule
 
@@ -1440,7 +1496,7 @@ agent has not reported a platform the rule knows.
 | Security headers | The API sets `x-content-type-options: nosniff`, `x-frame-options: DENY`, `referrer-policy: no-referrer` and `cache-control: no-store` on every response. The installer's Caddyfile sets, for the console, a content security policy (`default-src 'none'`; scripts, images, fonts and connections from the console's own origin; styles from its own origin and inline; `frame-ancestors 'none'`, `base-uri 'self'`, `form-action 'self'`), `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, a `Permissions-Policy` that turns off camera, microphone, geolocation, payment, USB and motion sensors, and, on the public HTTPS console only, `Strict-Transport-Security` for one year |
 | Clean shutdown | On `SIGTERM` or `SIGINT` the API stops accepting requests, lets those in flight finish for up to 10 seconds, stops the delivery worker, checkpoints and closes the database and exits 0; after 10 seconds it exits regardless. The gateway flushes its queue for up to 5 seconds and closes its listeners |
 | Proxy headers are believed only from the proxy | `X-Forwarded-For`, `-Proto` and `-Host` are read only when the TCP peer is in `F0_TRUSTED_PROXIES`; the compose file sets it to Caddy's fixed address alone |
-| A suppression stops alerts, never detection (`AGENTS.md`, invariant 18) | `matchSuppression` in the ingest transaction (`apps/api/src/triage/suppressions.ts`, `routes/tokens.ts`): a matched incident is stored with `suppressed_by`, grouped and listed with the suppression's reason, counted unacknowledged, and kept from the throttle, every digest and every channel; a `critical` incident, a source that is not an address, and an event with none are never suppressed; the window is half-open and read against the time the API received the hit, never the time the event claims. A suppression is created, changed and ended only with `channels:write`, never deleted, and needs a network no wider than a /16 (IPv4) or /48 (IPv6) (`cidr_too_broad`), an end after its start and in the future (`window_invalid`) and at most 90 days after its start (`window_too_long`, an edit counted from the suppression's own start), a start at most 30 days ahead (`start_too_late`), and a reason; at most 100 are scheduled or active at once (`409 too_many_suppressions`); a start that has passed cannot change (`409 suppression_started`), and a row whose stored scope does not read back cannot be edited (`409 suppression_unreadable`), only ended. Every create, edit and end is audited and raises a `suppression_changed` system alert (high) to every channel that takes system alerts, never held back by the hourly limit; the answer says `announced: false` when no channel took it, and an edit that changes nothing answers `unchanged: true`, unannounced and unaudited. A token tag change that adds or removes a tag a live suppression's scope (or an enabled channel's tag filter) names raises one `token_tags_changed` (high) per request, and a channel change that can narrow its reach raises `channel_changed` (high), both to the channels that took system alerts before the change and past the hourly limit (`apps/api/src/triage/tag-changes.ts`, `apps/api/src/alerts/channel-changes.ts`, `token-tag-changes.test.ts`, `channel-changes.test.ts`). A lookup that throws means "not suppressed"; a stored row wider than the limits, longer than 90 days, or with times or a scope list that do not parse suppresses nothing. MCP has no tool that touches a suppression |
+| A suppression stops alerts, never detection (`AGENTS.md`, invariant 18) | `matchSuppression` in the ingest transaction (`apps/api/src/triage/suppressions.ts`, `routes/tokens.ts`): a matched incident is stored with `suppressed_by`, grouped and listed with the suppression's reason, counted unacknowledged, and kept from the throttle, every digest and every channel; a `critical` incident, a source that is not an address, and an event with none are never suppressed; the window is half-open and read against the time the API received the hit, never the time the event claims. A suppression is created, changed and ended only with `channels:write`, never deleted, and needs a network no wider than a /16 (IPv4) or /48 (IPv6) (`cidr_too_broad`), an end after its start and in the future (`window_invalid`) and at most 90 days after its start (`window_too_long`, an edit counted from the suppression's own start), a start at most 30 days ahead (`start_too_late`), and a reason; at most 100 are scheduled or active at once (`409 too_many_suppressions`); a start that has passed cannot change (`409 suppression_started`), and a row whose stored scope does not read back cannot be edited (`409 suppression_unreadable`), only ended. Every create, edit and end is audited and raises a `suppression_changed` system alert (high) to every channel that takes system alerts, never held back by the hourly limit; the answer says `announced: false` when no channel took it, and an edit that changes nothing answers `unchanged: true`, unannounced and unaudited. A token tag change that adds or removes a tag a live suppression's scope (or an enabled channel's tag filter) names raises one `token_tags_changed` (high) per request, and a channel change that can narrow its reach raises `channel_changed` (high), both to the channels that took system alerts before the change and past the hourly limit (`apps/api/src/triage/tag-changes.ts`, `apps/api/src/alerts/channel-changes.ts`, `token-tag-changes.test.ts`, `channel-changes.test.ts`). A lookup that throws means "not suppressed"; a stored row wider than the limits, longer than 90 days, or with times or a scope list that do not parse suppresses nothing. MCP has no tool that creates, changes or ends a suppression, and its `tag_tokens` refuses to add a tag a scheduled or active suppression names (`apps/mcp/src/tools.test.ts`, "tag_tokens") |
 | Source labels never change severity or routing | Labels (the most specific known network, and the agents, at most five named, whose last heartbeat came from the address within the last 7 days, each with that heartbeat's time) are computed by the incident and group read routes only (`apps/api/src/triage/networks.ts`), never at ingest, and are in no alert payload. An agent's last address is the heartbeat's client address, through `F0_TRUSTED_PROXIES` like every other |
 | A pending agent receives nothing (`AGENTS.md`, invariant 19) | `apps/api/src/routes/agents.ts`: the enrollment sets `approval: pending` under a token whose `approval` is `required` (`F0_ENROLL_APPROVAL` for the bootstrap token, checked at start: `F0_ENROLL_APPROVAL must be required or auto`); the heartbeat of a pending agent records its liveness and answers `sensors: []`, `deployments: []`, `removals: []`, `approval: "pending"` before any delivery, applying none of the states and results it reports; a deployment and a breadcrumb plant answer `409 agent_pending`; ingest (`routes/tokens.ts`) answers the agent's report `403 agent_pending` before the binding check, unaudited and counted in the log once a minute. `POST /api/v1/agents/:id/approve` (`agents:write`, `stepUp`, audited `agent.approve`) also needs `credentials:reveal` when the agent is delivered breadcrumbs (`403 breadcrumbs_delivered`, audited as a permission refusal), and changes only a row still pending (`409 agent_not_pending`); `POST /api/v1/agents/:id/reject` deletes only a row still pending, in the transaction that checks it. `agent_pending_approval` (`apps/api/src/alerts/agent-monitor.ts`) is gated once an hour per host and capped at 10 an hour across hosts, the cap kept in the database so a restart keeps it |
 | A group carries sensors only, and a refused group change changes nothing (`AGENTS.md`, invariant 19) | `groupSensorKindSchema` (`packages/shared/src/fleet.ts`) admits `ssh`, `http_login`, `smb`, `rdp` and `file_watch` only; `apps/api/src/groups/profile.ts` checks the profile with the agent save's own rules (`prepareProfile`) and every member against the rows it would have (`materialise`: its own sensors, the profile, its active breadcrumbs, its platform, its token-file budget), writes nothing when one is refused, and the route throws to roll the transaction back (`409 member_refused`). A group's rows are refused in an agent's own save (`409 sensor_group_owned`); an agent is in at most one group (`409 agent_in_group`); a group with members is not deleted (`409 group_not_empty`) |
@@ -2076,6 +2132,32 @@ nobody assumes it is.
   so a stolen key reveals whatever its role may; and viewing the bootstrap
   enrollment token asks for no step-up (an agent it enrolls is new and
   holds no breadcrumb).
+- **ATT&CK techniques and coverage are labels and estimates.** A hit's
+  techniques come from its token type, an `ad_account` kind and the
+  reporting sensor's kind, which the agent states; they never set a
+  severity, a route or a suppression. The Coverage page counts what
+  would raise an incident as configured and last reported (active
+  tokens, a cloud token only once its key is armed, an `ad_account`
+  token only through a `winlog` sensor that lists it; enabled sensors of
+  active tokens that their agent has not reported `failed`; delivered
+  deployments; planted breadcrumbs; nothing on an agent not seen for
+  more than 24 hours, which it lists as stale), not what an attacker
+  would find. It trusts the agent's reports: a sensor's state and an
+  agent's heartbeat come from the agent, so a compromised agent that
+  keeps beating can keep its host covered, and a host down for less than
+  24 hours still shows covered. It matches an
+  agent to a known network by the address its last heartbeat came from,
+  as the API saw it: hosts behind a NAT are counted where their outside
+  address lies, and an agent's key held elsewhere can move it.
+- **`tag_tokens` is checked by the MCP server, not the API.** The check
+  that keeps it from bringing a token under a suppression or out of a
+  channel reads the suppressions and channels, then posts: a change made
+  between the two is not seen (a new suppression is still announced as
+  `suppression_changed`, and the tag change, when it moves a tag a live
+  suppression or an enabled channel's filter names, as
+  `token_tags_changed`), and
+  a client that calls `POST /api/v1/tokens/bulk-tags` itself with the same
+  key is not checked at all.
 
 **Not exercised end to end for this release:** the release workflow with
 the real signing secret; an installer run by an operator whose uid is not
@@ -2174,6 +2256,11 @@ after the table names what has none. Run the API tests with
 | An SSH password reaches no stored event, alert or read route; reveal is role-gated and audited | `vault.test.ts`: "an SSH login's password is in no stored event, alert payload or read route", "reveal as %s", "a reveal writes an audit row without the value" |
 | An MCP tool returns what the API returned for the caller's key | `apps/mcp/src/http.test.ts`: "a tool result is what the API returned for that key" |
 | An id in an MCP tool's arguments cannot change the API route | `apps/mcp/src/tools.test.ts`: "ids in tool arguments" |
+| No MCP tool deletes, revokes or pauses a token or writes to a suppression, known network, sensor or group; the tool list is pinned | `tools.test.ts`: "is exactly the pinned list: no revoke_token", "every tool, called with valid arguments, calls only allowlisted routes, never a DELETE or a detection-reducing route" |
+| `tag_tokens` cannot bring a token under a suppression or out of a channel, and fails closed | `tools.test.ts`: "refuses to add a tag a scheduled or active suppression names, naming the suppression, and never posts", "refuses to remove a tag a channel's filter names, naming the channel, and never posts", "fails closed: a read that fails (500, 403) or answers another shape refuses, and nothing is posted" |
+| An MCP tool passes on no field its answer's shared schema does not name | `tools.test.ts`: "the new read tools parse each answer with its shared schema", "the older tools parse each answer with its shared schema too" |
+| Every 2xx JSON answer an API test reaches matches its documented schema, the check never runs in production, and a mismatch logs no value | `apps/api/src/openapi/answer-check.test.ts`: "turns a 2xx JSON answer that lacks a documented field into 500 answer_undocumented, and logs why", "logs where an answer is wrong, never the value it holds", "checks by default under vitest only: production never sets VITEST", "is switched off by the API's own start-up, whatever the environment says" |
+| The OpenAPI document names every route with the access the server declares, and the committed copy is current | `apps/api/src/openapi/openapi.test.ts`: "names every route the server serves, and no other", "carries each route's access as the server declares it", "is the committed docs/openapi.json" |
 | Refusals cannot flood the audit log | `agent-trust.test.ts`: "writes at most one refusal row a minute per agent and token", "writes at most five refusal rows a minute per address, then the count of the rest" |
 | A malformed retention value stops the start | `apps/api/src/retention.test.ts`: "refuses a value that is not a whole number of days" |
 | The console's headers are generated; services drop every capability | `deploy/install-lib.test.mjs`: "both console blocks carry the headers; HSTS only with TLS", "every service drops all capabilities and forbids new privileges; only init-perms adds any" (needs Docker) |

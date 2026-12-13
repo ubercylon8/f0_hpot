@@ -102,6 +102,21 @@ this release approve automatically (upgrade notes 53 to 56). See
 "Configuration delivery and per-sensor restarts" and "Trigger spool", and
 `docs/SECURITY-OVERVIEW.md`, "Agent trust" and "Known limits".
 
+Automation and coverage: the API describes every route, what it takes and
+what it answers, in an OpenAPI 3.1 document served at
+`GET /api/v1/openapi.json` and committed as `docs/openapi.json`, kept
+current by tests that also check against it every answer a test reaches.
+Every incident, incident group and incident or digest alert names the
+MITRE ATT&CK techniques its hit points to, a label that never changes a severity; Elasticsearch receives them as
+ECS `threat.*` too. A Coverage page shows which techniques, hosts and
+known networks have a decoy and which do not, and which tokens are due
+for review. The MCP server has 15 tools, reads every answer through a
+shared schema, and can no longer revoke a token; its new `tag_tokens`
+cannot put a token under a suppression or take it out of a channel
+(upgrade notes 57 and 58). See `docs/USER-GUIDE.md`, "Coverage", "ATT&CK
+techniques" and "MCP server", `docs/ALERTING.md`, "Alert payload",
+`docs/TOKEN-TYPES.md`, and `docs/SECURITY-OVERVIEW.md`, "Known limits".
+
 ### Upgrade notes
 
 Read these before upgrading; the first two concern data you cannot get
@@ -659,6 +674,52 @@ back.
     breadcrumbs and a group's profile page through the token list with
     `?limit=500` until `nextCursor` is `null`. The bare token list is
     still capped at 5000 for scripts and MCP.
+57. **MCP has no `revoke_token`.** A revoked token detects nothing, and a
+    model can be steered by the incident text it reads, so no tool
+    revokes, pauses or deletes a token any more. Revoke in the console
+    (the token's drawer) or with `DELETE /api/v1/tokens/:id`
+    (`tokens:write`; `?hard=true` deletes it with its history). An MCP
+    client that calls `revoke_token` is told there is no such tool. The other
+    tools now read each answer through its shared schema
+    (`packages/shared`): a field the schema does not list is dropped, and
+    an answer of another shape is an error. The new `tag_tokens` needs
+    `tokens:write` and refuses to add a tag a scheduled or active
+    suppression names, to remove one an alert channel's filter names, or
+    to change anything when it cannot read both lists: such a retag is
+    the console's (`docs/USER-GUIDE.md`, "MCP server").
+58. **Alert payloads gain `attack`, and the text channels a field or a
+    line.** An incident or digest alert carries `attack: { techniques:
+    [{ id, name, tactics }] }` (`docs/ALERTING.md`, "Alert payload"); a
+    system alert carries none, and nor does an alert queued before the
+    upgrade and sent after it. Check what each receiver does with them:
+    - `webhook`: a new top-level key in the signed JSON; a receiver that
+      refuses unknown keys must accept it.
+    - `elasticsearch`: every incident and digest document gains a
+      top-level `attack` and, when the list is not empty, ECS
+      `threat.framework`, `threat.technique.id` and `.name`,
+      `threat.technique.subtechnique.id` and `.name`, and
+      `threat.tactic.name`. An index with `dynamic: strict` refuses
+      **every** such document after the upgrade, not only some, until
+      its mapping adds `attack` and `threat.*`; so does an index whose
+      mapping already types `attack` or `threat` differently. Each
+      refused alert is retried until it expires
+      (`F0_ALERT_MAX_AGE_HOURS`, then `dead` and `alerts_expired`), and
+      the channel is reported failing meanwhile. Add the two mappings
+      (ECS gives `threat.*` as keywords) before you upgrade, and point
+      detection rules at the ECS fields if you want them. This advice
+      was checked against a mock sink only, never a real cluster
+      (`docs/ALERTING.md`, "Alert payload").
+    - `syslog`: the structured data gains `attack_techniques="<ids>"`,
+      comma-separated, after the other parameters.
+    - `loki`: the incident line, and a digest's, end with
+      ` techniques=<ids>`; a pattern anchored at the end of the line must
+      allow it.
+    - `email`: a `Techniques:` line after the breadcrumb line of an
+      incident and after `Seen at` in a digest.
+
+    Nothing in the database changes: incidents' techniques are worked
+    out when they are read, so incidents stored before the upgrade show
+    them too, and the alerts table keeps each alert's as it was queued.
 
 #### Encrypting secrets at rest
 
@@ -1130,6 +1191,57 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
 - `GET /api/v1/agents?view=summary` and `GET /api/v1/stats`'s
   `topTokens` (upgrade note 56).
 
+- **An OpenAPI 3.1 document of the API** (`docs/USER-GUIDE.md`, "The API
+  for scripts"). `GET /api/v1/openapi.json` (`read`) serves it, and
+  `docs/openapi.json` is the same bytes, written by `pnpm --filter
+  @f0/deception-api openapi:write`. It is built from one route registry
+  (`apps/api/src/openapi/registry.ts`) and the server's own access
+  declarations: every route with its parameters, body and answers from
+  the shared schemas, an `operationId`, its credential, and
+  `x-f0-permission`, `x-f0-scopes`, `x-f0-step-up` and `x-f0-audit`;
+  agent and internal routes are tagged as such. Answers are documented
+  open; a rule a schema cannot express is stated in the operation's
+  description. Tests fail when a served route has no entry, when the
+  document's access differs from the server's, or when the committed
+  file is stale, and under vitest every 2xx JSON answer is checked against
+  its documented schema (`500 answer_undocumented` otherwise).
+- **ATT&CK techniques** (`docs/USER-GUIDE.md`, "ATT&CK techniques";
+  `docs/TOKEN-TYPES.md`). A table of MITRE ATT&CK (Enterprise, v20.1)
+  techniques for each token type, `ad_account` kind and sensor kind
+  (`packages/shared/src/attack.ts`, 21 techniques, each checked on
+  attack.mitre.org). Incidents (`GET /api/v1/incidents`, `/:id`,
+  `/api/v1/tokens/:id/incidents`) and incident groups carry `attack`,
+  worked out when read; incident and digest alerts carry it as queued
+  (upgrade note 58). The console shows them on an incident's panel and a
+  group's card, linked to MITRE's pages.
+- **Coverage** (`docs/USER-GUIDE.md`, Coverage). `GET /api/v1/coverage`
+  (`read`) and a Coverage page: each technique with the covering tokens,
+  sensors and hosts behind it, uncovered ones marked; approved
+  hosts without a decoy and agents with no enabled sensor, up to 200
+  each with totals; each known network with the agents whose last
+  heartbeat came from it and how many have a decoy; the tokens due for
+  review, up to 50 with the total. It counts only what would raise an
+  incident now: an active token (an `aws_keys` or `azure_config` one
+  once its key is armed; an `ad_account` one only through a `winlog`
+  sensor that lists it; a token any sensor names, enabled or not, only
+  with that sensor); an enabled sensor its agent has not reported
+  `failed`, reporting against an active token; a delivered deployment of
+  such a token; a planted breadcrumb; and none of these on an agent not
+  seen for more than 24 hours, which is listed `stale` among the hosts
+  without a decoy and counted in `staleAgents`. Eight reads, whatever
+  the estate's size.
+- `GET /api/v1/agents/:id` (`read`): one agent as `GET /api/v1/agents`
+  lists it; `400` for an id that is not an agent id, `404 not_found` for
+  an unknown one.
+- **MCP tools:** `get_agent`, `list_agent_groups`, `list_incident_groups`
+  (`unacknowledged_only`, `limit`, `cursor`), `acknowledge_incident_group`
+  (a required `through`, the group's `lastReceivedAt` as listed: a hit
+  the model has not seen stays unacknowledged), `list_suppressions`,
+  `get_coverage` and `tag_tokens` (upgrade note 57), 15 tools in all.
+  `list_incidents` and `get_incident_detail` give each incident's event
+  exactly as the API sent it; the rest of every answer is read through
+  its shared schema.
+
 ### Changed
 
 - **The honeypots look like the host they claim to be.** The SSH sensor
@@ -1419,12 +1531,22 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   in its spool and sends them once approved.
 - `agent_silent` does not watch an agent waiting for approval.
 
+- Every MCP tool reads the API's answer through its shared schema; the
+  server's instructions name incident text, group samples, host names,
+  sensor configurations and errors as attacker- or agent-written data, to
+  be read as evidence, never as instructions.
+- The schemas the API's handlers declared locally (channel configs,
+  enrollment, releases, code signing, the token and agent bodies) moved,
+  unchanged, to `packages/shared/src/api.ts`, and the answers' to
+  `packages/shared/src/answers.ts`.
+
 ### Removed
 
 - **The `on_demand` token TLS mode.** The bundled Caddy refuses a
   configuration that uses it, and the console service then does not
   start. The installer offers `http` and `import`
   and stops on an `.env` that still holds `on_demand` (upgrade note 20).
+- **The MCP tool `revoke_token`** (upgrade note 57).
 
 ### Fixed
 
@@ -1685,6 +1807,21 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   value lost at a restart proves nothing: `docs/SECURITY-OVERVIEW.md`,
   Known limits. Not exercised: a group of hundreds of members, and
   approval on a Windows host (Linux and fake agents only).
+
+- Automation and coverage. No MCP tool reduces detection: `revoke_token`
+  is gone, the tool list is pinned by a test that holds every tool to a
+  list of routes with no `DELETE` and no write to a suppression, known
+  network, sensor or group, and `tag_tokens` refuses a retag that would
+  bring a token under a live suppression or out of a channel, failing
+  closed; its check is the MCP server's read before its write, not the
+  API's (`docs/SECURITY-OVERVIEW.md`, Known limits). Every MCP answer is
+  parsed with a shared schema; an incident's event and a sensor's
+  configuration stay free-form and pass whole. The answer check runs only
+  under vitest and logs where an answer differs, never its value.
+  `GET /api/v1/openapi.json` needs `read`, and the document holds no
+  secret. Techniques are labels from the token's type and kind and the
+  sensor the agent names, never a severity or a route; coverage matches
+  networks by an agent's last heartbeat address, which a NAT hides.
 
 ## [0.1.0]
 

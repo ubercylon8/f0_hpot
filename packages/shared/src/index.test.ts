@@ -2,7 +2,6 @@ import { describe, it, expect } from "vitest";
 import {
   sensorKindSchema,
   triggerEventSchema,
-  incidentCreateInputSchema,
   tokenCreateInputSchema,
   reportedEventSchema,
   SOURCE_IP_MAX_LENGTH,

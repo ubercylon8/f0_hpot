@@ -1,24 +1,27 @@
 import { createHash, randomBytes } from "node:crypto";
-import { and, asc, desc, eq, gt, inArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, sql, type SQL } from "drizzle-orm";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import {
-  agentListViewSchema,
+  agentDeploySchema,
+  agentEnrollSchema,
+  agentHeartbeatIdentitySchema,
+  agentHeartbeatSchema,
+  agentIdSchema,
+  agentListQuerySchema,
+  agentPatchSchema,
   agentSensorsSaveSchema,
   canonicalAddress,
   checkHostPath,
   cloudRefusalSchema,
-  decoyHaveSchema,
-  heartbeatSensorsSchema,
+  DEPLOYMENT_NOTE_MAX_CHARS,
+  hostnameKey,
   hostPlatformOf,
   hostWriteStatusSchema,
   isDirectoryTokenType,
   joinHostPath,
   MAX_AGENT_SENSORS,
-  DEPLOY_TARGET_DIR_MAX,
   MAX_HEARTBEAT_ANSWER_BYTES,
-  MAX_REMOVALS,
-  removalResultSchema,
   TOKEN_ID_MAX_LENGTH,
   tokenIdSchema,
   WINLOG_MAX_ACCOUNTS,
@@ -239,51 +242,8 @@ function hostnameEnrolledMessage(hostname: string): string {
   );
 }
 
-/**
- * Surrounding ASCII spaces, which an enrollment hostname may carry and
- * comparison ignores. A loop over indices, not a regular expression: the
- * value comes from the caller, and a pattern anchored only at the end is
- * quadratic on a long run of spaces inside it.
- */
-function trimAsciiSpaces(value: string): string {
-  let start = 0;
-  let end = value.length;
-  while (start < end && value.charCodeAt(start) === 0x20) start++;
-  while (end > start && value.charCodeAt(end - 1) === 0x20) end--;
-  return value.slice(start, end);
-}
-
-/**
- * Code points no hostname may hold (once its surrounding ASCII spaces are
- * trimmed): no host is named so, and such a name could pass for another in
- * the console and in alerts. Every whitespace, space and line separator;
- * controls (Cc); format characters (Cf: zero-width and bidi marks, soft
- * hyphen, tags), which make `host-a` plus a mark read as `host-a`; private
- * use (Co), unassigned (Cn) and lone surrogates (Cs). U+180E and the
- * zero-width characters are Cf; they stay listed for older Unicode data.
- */
-const HOSTNAME_FORBIDDEN =
-  /[\s\p{Cc}\p{Cf}\p{Co}\p{Cn}\p{Cs}\p{Zs}\p{Zl}\p{Zp}\u180E\u200B-\u200D\u2060\uFEFF]/u;
-
-/**
- * The form two enrollment hostnames are compared in: surrounding ASCII
- * spaces trimmed, lowercased (Windows and DNS names are case-insensitive),
- * one trailing dot dropped (`host-a.` is the fully qualified `host-a`).
- * The refusal throttle keys on the same form.
- */
-export function hostnameKey(hostname: string): string {
-  const name = trimAsciiSpaces(hostname).toLowerCase();
-  return name.endsWith(".") ? name.slice(0, -1) : name;
-}
-
-const enrollHostnameSchema = z
-  .string()
-  .min(1)
-  .max(255)
-  .refine((h) => !HOSTNAME_FORBIDDEN.test(trimAsciiSpaces(h)), {
-    message: "hostname must not contain whitespace, control, format, private-use or unassigned characters",
-  })
-  .refine((h) => hostnameKey(h).length > 0, { message: "hostname must name a host" });
+/** Moved to the shared package with the enrollment schema; still exported from here for the tests. */
+export { hostnameKey };
 
 type EnrollOutcome =
   | { kind: "created"; agentId: string }
@@ -384,8 +344,6 @@ const plantedIdentity = (config: unknown): string => {
   return JSON.stringify([c["path"] ?? null, c["content"] ?? null, c["label"] ?? null]);
 };
 
-/** The most characters of a deployment's note that are kept. */
-const DEPLOYMENT_NOTE_MAX_CHARS = 200;
 /** The most characters of the host writer's error text that are kept. */
 const HOST_WRITE_ERROR_MAX_CHARS = 500;
 
@@ -465,14 +423,7 @@ export function registerAgentRoutes(
     // Open: the enrollment token travels in the body and is checked below.
     { config: { scope: "open", rateLimit: { max: 10, timeWindow: "1 minute" } } },
     async (request, reply) => {
-    const parsed = z
-      .object({
-        enrollment_token: z.string().min(1),
-        hostname: enrollHostnameSchema,
-        platform: z.string().min(1).max(64),
-        version: z.string().max(32).default("0.0.0"),
-      })
-      .safeParse(request.body);
+    const parsed = agentEnrollSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
     }
@@ -657,7 +608,7 @@ export function registerAgentRoutes(
     // Who is asking comes first, from the agent id alone. The rest of the
     // body is checked once the agent is known: a body that fails its schema
     // is a 400 to the agent, not a 401.
-    const named = z.object({ agent_id: z.string().min(1) }).safeParse(request.body);
+    const named = agentHeartbeatIdentitySchema.safeParse(request.body);
     if (!key || !named.success) return reply.unauthorized("missing credentials");
 
     const agent = db.select().from(agents).where(eq(agents.id, named.data.agent_id)).get();
@@ -679,29 +630,7 @@ export function registerAgentRoutes(
       return reply.unauthorized("unknown agent or bad key");
     }
     // An invalid heartbeat applies nothing.
-    const body = z
-      .object({
-        version: z.string().max(32).optional(),
-        deployment_results: z
-          .array(
-            z.object({
-              id: z.string().min(1),
-              ok: z.boolean(),
-              error: z.string().max(500).optional(),
-              // `already_present: …` from an agent with host-write records.
-              note: z.string().max(DEPLOYMENT_NOTE_MAX_CHARS).optional(),
-            }),
-          )
-          .max(100)
-          .optional(),
-        sensors: heartbeatSensorsSchema.optional(),
-        decoy_have: decoyHaveSchema.optional(),
-        // Sent by an agent with host-write records on every beat; an older
-        // release sends neither.
-        host_writes: hostWriteStatusSchema.optional(),
-        removal_results: z.array(removalResultSchema).max(MAX_REMOVALS).optional(),
-      })
-      .safeParse(request.body);
+    const body = agentHeartbeatSchema.safeParse(request.body);
     if (!body.success) {
       // Each issue names its field (`sensors.0.kind: …`): the agent stops
       // sending a state report the console refuses only when the message
@@ -1003,13 +932,9 @@ export function registerAgentRoutes(
     };
   });
 
-  // The fleet: `view=full` (the default) with every sensor and its config,
-  // `view=summary` with counts only, never a configuration (the dashboard
-  // and the pickers poll it).
-  app.get("/api/v1/agents", { config: { permission: "read" } }, async (request, reply) => {
-    const query = z.object({ view: agentListViewSchema.default("full") }).safeParse(request.query);
-    if (!query.success) return reply.badRequest("view: full or summary");
-    const rows = db
+  // An agent row as GET /api/v1/agents and GET /api/v1/agents/:id read it.
+  const selectAgents = (where?: SQL) =>
+    db
       .select({
         id: agents.id,
         hostname: agents.hostname,
@@ -1029,18 +954,58 @@ export function registerAgentRoutes(
         createdAt: agents.createdAt,
       })
       .from(agents)
+      .where(where)
       .all();
+  type AgentRow = ReturnType<typeof selectAgents>[number];
+  const agentBase = ({ createdAt: _, enrolledVia: _v, pendingSince: _p, ...a }: AgentRow, nowIso: string) => ({
+    ...a,
+    // Derived, not the stored column: see agent-status.ts.
+    status: agentStatus(a.lastSeenAt),
+    // Only a window still open: a passed one admits nothing.
+    reenrollUntil: a.reenrollUntil !== null && a.reenrollUntil > nowIso ? a.reenrollUntil : null,
+    hostWrites: readHostWrites(a.hostWrites),
+  });
+  /** The full rows of `rows`, each with its sensors (of `sensors`, in delivery order per agent). */
+  const fullAgentRows = (rows: readonly AgentRow[], sensors: readonly (typeof agentSensors.$inferSelect)[]) => {
     const nowIso = new Date(now()).toISOString();
-    const base = ({ createdAt: _, enrolledVia: _v, pendingSince: _p, ...a }: (typeof rows)[number]) => ({
-      ...a,
-      // Derived, not the stored column: see agent-status.ts.
-      status: agentStatus(a.lastSeenAt),
-      // Only a window still open: a passed one admits nothing.
-      reenrollUntil: a.reenrollUntil !== null && a.reenrollUntil > nowIso ? a.reenrollUntil : null,
-      hostWrites: readHostWrites(a.hostWrites),
+    const byAgent = new Map<string, (typeof agentSensors.$inferSelect)[]>();
+    for (const s of sensors) {
+      const list = byAgent.get(s.agentId);
+      if (list) list.push(s);
+      else byAgent.set(s.agentId, [s]);
+    }
+    // Each token's facts once for the whole listing, however many agents
+    // serve its file; each agent's budget is its own.
+    const memo: DecoyMemo = new Map();
+    return rows.map((a) => {
+      // The same order and budget as a heartbeat, so `undelivered` is
+      // what the agent's next heartbeat leaves out.
+      const budget = decoyBudget(memo);
+      const tooOld = withoutDecoyHave.has(a.id);
+      return {
+        ...agentBase(a, nowIso),
+        // The enrolment token of its latest enrolment, and since when it waits for approval.
+        enrolledVia: a.enrolledVia,
+        pendingSince: a.pendingSince,
+        sensors: (byAgent.get(a.id) ?? []).map(({ groupSensorId: _g, changedAt: _c, ...s }) => ({
+          ...s,
+          state: runState(s.state),
+          undelivered: isConfigObject(s.config) ? undeliveredFiles(db, sealer, s.config, budget, tooOld) : [],
+        })),
+      };
     });
+  };
+
+  // The fleet: `view=full` (the default) with every sensor and its config,
+  // `view=summary` with counts only, never a configuration (the dashboard
+  // and the pickers poll it).
+  app.get("/api/v1/agents", { config: { permission: "read" } }, async (request, reply) => {
+    const query = agentListQuerySchema.safeParse(request.query);
+    if (!query.success) return reply.badRequest("view: full or summary");
+    const rows = selectAgents();
 
     if (query.data.view === "summary") {
+      const nowIso = new Date(now()).toISOString();
       // One grouped count over every agent's sensors; no config is read.
       const counts = new Map(
         db
@@ -1057,7 +1022,7 @@ export function registerAgentRoutes(
       );
       return rows.map(
         (a): AgentSummary => ({
-          ...base(a),
+          ...agentBase(a, nowIso),
           // Enrolment sets it; a row without one was last seen when it was made.
           lastSeenAt: a.lastSeenAt ?? a.createdAt,
           sensorCounts: counts.get(a.id) ?? { total: 0, enabled: 0, failed: 0 },
@@ -1065,41 +1030,24 @@ export function registerAgentRoutes(
       );
     }
 
-    // Every agent's sensors in one read, in delivery order per agent.
-    const byAgent = new Map<string, (typeof agentSensors.$inferSelect)[]>();
-    for (const s of db.select().from(agentSensors).orderBy(...SENSOR_ORDER).all()) {
-      const list = byAgent.get(s.agentId);
-      if (list) list.push(s);
-      else byAgent.set(s.agentId, [s]);
-    }
-    // Each token's facts once for the whole listing, however many agents
-    // serve its file; each agent's budget is its own.
-    const memo: DecoyMemo = new Map();
-    return rows.map((a) => {
-      // The same order and budget as a heartbeat, so `undelivered` is
-      // what the agent's next heartbeat leaves out.
-      const budget = decoyBudget(memo);
-      const tooOld = withoutDecoyHave.has(a.id);
-      return {
-        ...base(a),
-        // The enrolment token of its latest enrolment, and since when it waits for approval.
-        enrolledVia: a.enrolledVia,
-        pendingSince: a.pendingSince,
-        sensors: (byAgent.get(a.id) ?? []).map(({ groupSensorId: _g, changedAt: _c, ...s }) => ({
-          ...s,
-          state: runState(s.state),
-          undelivered: isConfigObject(s.config) ? undeliveredFiles(db, sealer, s.config, budget, tooOld) : [],
-        })),
-      };
-    });
+    // Every agent's sensors in one read.
+    return fullAgentRows(rows, db.select().from(agentSensors).orderBy(...SENSOR_ORDER).all());
+  });
+
+  // One agent, as the full listing gives it: its sensors and their configs.
+  app.get("/api/v1/agents/:id", { config: { permission: "read" } }, async (request, reply) => {
+    const id = agentIdSchema.safeParse((request.params as { id: string }).id);
+    if (!id.success) return reply.badRequest(describeIssues(id.error.issues));
+    const rows = selectAgents(eq(agents.id, id.data));
+    if (rows.length === 0) return reply.code(404).send({ error: "not_found", message: "agent not found" });
+    const sensors = db.select().from(agentSensors).where(eq(agentSensors.agentId, id.data)).orderBy(...SENSOR_ORDER).all();
+    return fullAgentRows(rows, sensors)[0];
   });
 
   // Update operator-facing metadata (memo/alias).
   app.patch("/api/v1/agents/:id", { config: { permission: "agents:write", audit: "agent.update" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
-    const parsed = z
-      .object({ memo: z.string().max(500).nullable() })
-      .safeParse(request.body);
+    const parsed = agentPatchSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
     }
@@ -1675,12 +1623,7 @@ export function registerAgentRoutes(
   // heartbeat, result reported on the one after).
   app.post("/api/v1/agents/:id/deploy", { config: { permission: "agents:write", audit: "agent.deploy" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
-    const parsed = z
-      .object({
-        token_id: z.string().min(1),
-        target_dir: z.string().min(1).max(DEPLOY_TARGET_DIR_MAX),
-      })
-      .safeParse(request.body);
+    const parsed = agentDeploySchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
     }

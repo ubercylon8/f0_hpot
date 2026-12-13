@@ -8,8 +8,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderText, emailSender } from "./email.js";
 import { syslogSender } from "./syslog.js";
 import { elasticsearchSender, lokiSender } from "./siem.js";
-import { breadcrumbLine, CLOUD_KEY_MATCH_WORDS, cloudLine, oneLine, reportedByLine, summaryLine } from "./render.js";
-import { webhookSender } from "./webhook.js";
+import { alertAttack, breadcrumbLine, CLOUD_KEY_MATCH_WORDS, cloudLine, oneLine, reportedByLine, summaryLine } from "./render.js";
+import { signatureFor, SIGNATURE_HEADER, webhookSender } from "./webhook.js";
+import { techniquesFor } from "@f0/deception-shared";
 import { blocksQueue } from "./backoff.js";
 import { RenderError, type AlertPayload } from "./types.js";
 
@@ -648,5 +649,146 @@ describe("oneLine strips the bidirectional controls with the other controls", ()
       ((await loki(hostile)) as { streams: { values: string[][] }[] }).streams[0]!.values[0]![1],
     ];
     for (const out of outs) expect(out).not.toMatch(/[\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c]/);
+  });
+});
+
+describe("an alert's ATT&CK techniques: each channel renders what the payload holds", () => {
+  // An agent's SSH hit on a honeypot token, as the pipeline queues it.
+  const attack = { techniques: techniquesFor({ tokenType: "honeypot", sensorKind: "ssh" }) };
+  const ssh: AlertPayload = { ...incident, tokenType: "honeypot", attack };
+  const sshDigest: AlertPayload = { ...digest, tokenType: "honeypot", attack };
+  /** The body the webhook sender posted, and its headers. */
+  async function posted(config: Record<string, unknown>, alert: AlertPayload) {
+    let body = "";
+    let headers: Record<string, string> = {};
+    vi.stubGlobal("fetch", async (_u: string, init: { body: Buffer | string; headers: Record<string, string> }) => {
+      body = Buffer.from(init.body).toString("utf8");
+      headers = init.headers;
+      return new Response("{}", { status: 200 });
+    });
+    await webhookSender.send(config, alert);
+    vi.unstubAllGlobals();
+    return { body, headers };
+  }
+
+  it("alertAttack reads a well-formed attack; an older payload, a malformed one and a system alert have none", () => {
+    expect(alertAttack(ssh)).toEqual(attack);
+    expect(alertAttack(incident)).toBeNull();
+    expect(alertAttack({ ...incident, attack: { techniques: [{ id: "nope", name: "x", tactics: [] }] } })).toBeNull();
+    expect(alertAttack({ ...incident, attack: "T1110" } as unknown as AlertPayload)).toBeNull();
+    expect(alertAttack({ ...system, attack })).toBeNull();
+  });
+
+  it("the webhook body has attack.techniques, and the HMAC signature verifies over the body sent", async () => {
+    const key = "k".repeat(32);
+    const { body, headers } = await posted({ url: "http://hook", secret: key, signing: "hmac" }, ssh);
+    expect((JSON.parse(body) as { attack: unknown }).attack).toEqual(attack);
+    const t = Number(/^t=(\d+),/.exec(headers[SIGNATURE_HEADER] ?? "")?.[1]);
+    expect(headers[SIGNATURE_HEADER]).toBe(signatureFor(key, t, Buffer.from(body, "utf8")));
+  });
+
+  it("the Elasticsearch document has attack.techniques and ECS threat.*: parents as techniques, sub-techniques apart", async () => {
+    const doc = (await es(ssh)) as Record<string, unknown>;
+    expect(doc["attack"]).toEqual(attack);
+    expect(doc["threat"]).toEqual({
+      framework: "MITRE ATT&CK",
+      technique: {
+        id: ["T1021", "T1110"],
+        name: ["Remote Services", "Brute Force"],
+        subtechnique: { id: ["T1021.004"], name: ["SSH"] },
+      },
+      tactic: { name: ["Credential Access", "Lateral Movement"] },
+    });
+    // A parent named twice (itself and through a sub-technique) is listed once; no sub-technique, no subtechnique field.
+    const kerberos = { techniques: techniquesFor({ tokenType: "ad_account", adAccountKind: "kerberoast", sensorKind: "winlog" }) };
+    expect(((await es({ ...incident, tokenType: "ad_account", attack: kerberos })) as Record<string, unknown>)["threat"]).toEqual({
+      framework: "MITRE ATT&CK",
+      technique: {
+        id: ["T1087", "T1110", "T1558"],
+        name: ["Account Discovery", "Brute Force", "Steal or Forge Kerberos Tickets"],
+        subtechnique: { id: ["T1087.002", "T1558.003"], name: ["Domain Account", "Kerberoasting"] },
+      },
+      tactic: { name: ["Credential Access", "Discovery"] },
+    });
+    const dns = { techniques: techniquesFor({ tokenType: "dns" }) };
+    expect(((await es({ ...incident, attack: dns })) as Record<string, unknown>)["threat"]).toEqual({
+      framework: "MITRE ATT&CK",
+      technique: { id: ["T1018"], name: ["Remote System Discovery"] },
+      tactic: { name: ["Discovery"] },
+    });
+    // A stored sub-technique the table no longer names keeps its parent's id, and the name it was stored with.
+    const older = { techniques: [{ id: "T1003.001", name: "OS Credential Dumping: LSASS Memory", tactics: ["credential-access" as const] }] };
+    expect(((await es({ ...incident, attack: older })) as Record<string, unknown>)["threat"]).toMatchObject({
+      technique: { id: ["T1003"], name: ["OS Credential Dumping"], subtechnique: { id: ["T1003.001"], name: ["LSASS Memory"] } },
+    });
+    // A digest carries its token's.
+    expect(((await es(sshDigest)) as Record<string, unknown>)["threat"]).toMatchObject({ framework: "MITRE ATT&CK" });
+    // A payload holding an empty list says so, and claims no threat.
+    const none = (await es({ ...incident, attack: { techniques: [] } })) as Record<string, unknown>;
+    expect(none["attack"]).toEqual({ techniques: [] });
+    expect(none).not.toHaveProperty("threat");
+  });
+
+  it("the syslog structured data has attack_techniques", async () => {
+    const m = await syslogMessage(ssh);
+    expect(m).toContain(' source_ip="203.0.113.9" attack_techniques="T1021.004,T1110"]');
+    expect(await syslogMessage(sshDigest)).toContain(' attack_techniques="T1021.004,T1110"]');
+  });
+
+  it("the Loki line ends with techniques=", async () => {
+    const line = async (a: AlertPayload) => ((await loki(a)) as { streams: { values: string[][] }[] }).streams[0]!.values[0]![1];
+    expect(await line(ssh)).toBe(
+      "canary_triggered token=abc234def567 type=honeypot severity=medium source=203.0.113.9 incident=inc_1 techniques=T1021.004,T1110",
+    );
+    // After the agent's fields too.
+    expect(await line({ ...ssh, agent: { id: "agt_1", hostname: "h1" } })).toMatch(/ agent_id=agt_1 techniques=T1021\.004,T1110$/);
+    expect(await line(sshDigest)).toBe(`${summaryLine(sshDigest)} techniques=T1021.004,T1110`);
+  });
+
+  it("the email has a Techniques: line", async () => {
+    const text = (await emailSent(ssh)).text.split("\n");
+    expect(text).toContain("Techniques: T1021.004 Remote Services: SSH, T1110 Brute Force");
+    expect((await emailSent(sshDigest)).text.split("\n")).toContain(
+      "Techniques: T1021.004 Remote Services: SSH, T1110 Brute Force",
+    );
+    // A stored name stays on its line.
+    const forged = { techniques: [{ id: "T1110", name: "Brute Force\nReported by agent x", tactics: ["credential-access"] }] };
+    const lines = (await emailSent({ ...incident, attack: forged } as AlertPayload)).text.split("\n");
+    expect(lines.filter((l) => l.startsWith("Reported by"))).toEqual([]);
+  });
+
+  it("the webhook sends the attack alertAttack reads: none for a malformed one or a system alert", async () => {
+    const malformed = await posted({ url: "http://hook" }, { ...incident, attack: { techniques: [{ id: "nope" }] } } as unknown as AlertPayload);
+    expect(JSON.parse(malformed.body)).not.toHaveProperty("attack");
+    const sys = await posted({ url: "http://hook" }, { ...system, attack } as AlertPayload);
+    expect(JSON.parse(sys.body)).not.toHaveProperty("attack");
+    expect(JSON.parse(sys.body)).toMatchObject({ kind: "system", system: system.system });
+  });
+
+  it("a system alert has none on any channel", async () => {
+    const withAttack = { ...system, attack } as AlertPayload;
+    expect(await syslogMessage(withAttack)).not.toContain("attack_techniques");
+    expect(((await loki(withAttack)) as { streams: { values: string[][] }[] }).streams[0]!.values[0]![1]).not.toContain(
+      "techniques=",
+    );
+    expect(await es(withAttack)).not.toHaveProperty("threat");
+    expect(await es(withAttack)).not.toHaveProperty("attack");
+    expect((await emailSent(withAttack)).text).not.toContain("Techniques:");
+  });
+
+  it("a payload stored without attack (an older queued alert) is sent by every sender without the field", async () => {
+    for (const older of [incident, digest]) {
+      expect(older).not.toHaveProperty("attack");
+      const { body } = await posted({ url: "http://hook" }, older);
+      expect(JSON.parse(body)).not.toHaveProperty("attack");
+      const doc = (await es(older)) as Record<string, unknown>;
+      expect(doc).not.toHaveProperty("attack");
+      expect(doc).not.toHaveProperty("threat");
+      expect(await syslogMessage(older)).not.toContain("attack_techniques");
+      expect(((await loki(older)) as { streams: { values: string[][] }[] }).streams[0]!.values[0]![1]).not.toContain(
+        "techniques=",
+      );
+      expect((await emailSent(older)).text).not.toContain("Techniques:");
+    }
   });
 });

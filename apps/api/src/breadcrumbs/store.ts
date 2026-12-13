@@ -498,6 +498,20 @@ export function countBreadcrumbs(db: DbOrTx, agentId: string | undefined, states
 }
 
 /**
+ * The agents (planting agents) with a `planted` breadcrumb: its file is on
+ * the host, as the agent last reported. One read, whatever the number of
+ * rows.
+ */
+export function agentsWithPlantedBreadcrumbs(db: DbOrTx): Set<string> {
+  const rows = db
+    .selectDistinct({ agentId: breadcrumbs.agentId })
+    .from(breadcrumbs)
+    .where(eq(breadcrumbs.state, "planted"))
+    .all();
+  return new Set(rows.map((r) => r.agentId));
+}
+
+/**
  * The breadcrumb planted for `targetTokenId` under this user name (folded):
  * the one in a state that is not final (there is at most one), else the
  * newest final one, else null.
