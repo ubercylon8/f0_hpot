@@ -720,3 +720,24 @@ func TestApplyStopsEverySensorBeforeItStartsAny(t *testing.T) {
 		t.Fatalf("events = %v; want a1 and c1 ended before a2 and d1 started", got)
 	}
 }
+
+// Two specs under one id (no console sends that) both run: the second is
+// matched by its place, and a steady delivery keeps both.
+func TestApplyRunsBothSpecsOfARepeatedID(t *testing.T) {
+	e := newEchoSensors(t, "test_echo")
+	specs := []SensorSpec{echoSpec("a", "test_echo", "A", 0), echoSpec("a", "test_echo", "B", 0)}
+	applyOK(t, specs, 0, 0, 2)
+	e.waitStarts(t, "A", 1)
+	e.waitStarts(t, "B", 1)
+	applyOK(t, specs, 2, 0, 0)
+	st := States()
+	if len(st) != 2 || st[0].ID != "a" || st[1].ID != "a" || st[0].State != "running" || st[1].State != "running" {
+		t.Fatalf("States() = %+v; want both running", st)
+	}
+	// The second changes: it alone restarts.
+	applyOK(t, []SensorSpec{specs[0], echoSpec("a", "test_echo", "B", 0, "banner", "x")}, 1, 1, 1)
+	e.waitStarts(t, "B", 2)
+	if n := e.startsOf("A"); n != 1 {
+		t.Fatalf("A started %d times; want 1", n)
+	}
+}

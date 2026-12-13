@@ -596,6 +596,11 @@ func TestDecoyHoldMatchesByID(t *testing.T) {
 	if got := h.set(current, next, map[string]int{"sns_1": 1}, map[string]bool{"sns_1": true}); !reflect.DeepEqual(got, next) {
 		t.Fatalf("a failed sensor was held: %+v", got)
 	}
+	// The same id with another kind is another sensor: not held.
+	kind := []api.SensorSpec{spec("sns_1", "rdp", 445, "a", "b")}
+	if got := h.set(current, kind, map[string]int{"sns_1": 1}, nil); !reflect.DeepEqual(got, kind) {
+		t.Fatalf("a sensor of another kind was held: %+v", got)
+	}
 	// Another sensor of the same kind and port, by id, is not this one.
 	other := []api.SensorSpec{spec("sns_1", "smb", 445, "a"), spec("sns_5", "smb", 445, "a", "b")}
 	if got := h.set(current, other, map[string]int{"sns_5": 1}, nil); !reflect.DeepEqual(got, other) {
