@@ -185,15 +185,18 @@ jobs:
           path: agent/bin/
           retention-days: 7
 
-      # For the Windows job: the MSI, a 0.0.1 built from the same exe to
-      # upgrade it to, and packaging/fakeconsole.go (a test program that
-      # answers an enrolment on the loopback address; never packaged).
+      # For the Windows job: the MSI and its exe, a 0.0.1 built from the same
+      # exe to upgrade it to, a second build of 0.0.0 (another ProductCode),
+      # and packaging/fakeconsole.go (a test program that answers an
+      # enrolment on the loopback address; never packaged).
       - name: Build the MSIs the Windows job installs
         run: |
-          mkdir "$RUNNER_TEMP/agent-msi"
+          mkdir -p "$RUNNER_TEMP/agent-msi/rebuild"
           cp bin/f0-deception-agent-windows-amd64.exe bin/f0-deception-agent-0.0.0-windows-amd64.msi "$RUNNER_TEMP/agent-msi/"
+          cp bin/f0-deception-agent-windows-amd64.exe "$RUNNER_TEMP/agent-msi/rebuild/"
           sh packaging/in-container.sh msi "$RUNNER_TEMP/agent-msi" 0.0.1
-          sh packaging/in-container.sh inspect "$RUNNER_TEMP/agent-msi/f0-deception-agent-0.0.1-windows-amd64.msi"
+          sh packaging/in-container.sh msi "$RUNNER_TEMP/agent-msi/rebuild" 0.0.0
+          sh packaging/in-container.sh inspect "$RUNNER_TEMP/agent-msi/f0-deception-agent-0.0.1-windows-amd64.msi" "$RUNNER_TEMP/agent-msi/rebuild/f0-deception-agent-0.0.0-windows-amd64.msi"
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -o "$RUNNER_TEMP/agent-msi/fakeconsole.exe" packaging/fakeconsole.go
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
@@ -201,6 +204,8 @@ jobs:
           name: agent-msi
           path: |
             ${{ runner.temp }}/agent-msi/*.msi
+            ${{ runner.temp }}/agent-msi/rebuild/*.msi
+            ${{ runner.temp }}/agent-msi/f0-deception-agent-windows-amd64.exe
             ${{ runner.temp }}/agent-msi/fakeconsole.exe
           retention-days: 7
 
@@ -231,6 +236,8 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $Msi = (Resolve-Path 'msi\f0-deception-agent-0.0.0-windows-amd64.msi').Path
           $MsiNext = (Resolve-Path 'msi\f0-deception-agent-0.0.1-windows-amd64.msi').Path
+          $MsiRebuild = (Resolve-Path 'msi\rebuild\f0-deception-agent-0.0.0-windows-amd64.msi').Path
+          $AgentExe = (Resolve-Path 'msi\f0-deception-agent-windows-amd64.exe').Path
           $Exe = Join-Path $env:ProgramFiles 'f0_hpot\f0-deception-agent.exe'
           # msiexec's exit code. When it is not the one expected, the log
           # around the first action that failed is printed, and its end.
@@ -304,6 +311,15 @@ jobs:
             "$((Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash) $((Get-Item -LiteralPath $Path).LastWriteTimeUtc.Ticks)"
           }
           $TokenFile = Join-Path $env:RUNNER_TEMP 'enrol-ok\enroll.env'
+          # The enrolments fakeconsole.exe accepted (it logs one line each to
+          # console.log, opened here while it may still be writing).
+          function Get-Enrolments {
+            $path = Join-Path $env:RUNNER_TEMP 'console.log'
+            if (-not (Test-Path $path)) { return 0 }
+            $stream = [IO.File]::Open($path, 'Open', 'Read', 'ReadWrite')
+            try { $text = (New-Object IO.StreamReader $stream).ReadToEnd() } finally { $stream.Dispose() }
+            @($text -split "`n" | Where-Object { $_ -match 'enrolment accepted' }).Count
+          }
           $StateFile = Join-Path $env:ProgramData 'f0-deception\agent.yaml'
           '@ | Set-Content -Path (Join-Path $env:RUNNER_TEMP 'msi-helpers.ps1') -Encoding utf8
 
@@ -330,6 +346,8 @@ jobs:
           if (Select-String -Path $log -SimpleMatch $token -Quiet) { throw "the token reached msiexec's log" }
           Assert-NoService
           if (Test-Path $Exe) { throw 'the exe is left after the rollback' }
+          if (Test-Path (Join-Path $env:ProgramFiles 'f0_hpot')) { throw 'the install folder is left after the rollback' }
+          if (Test-Path $StateFile) { throw 'a failed enrolment saved state' }
           if (@(Get-Products).Count -ne 0) { throw 'the product is registered after the rollback' }
 
       # The one-line installer's service has the same name: the MSI refuses
@@ -359,6 +377,11 @@ jobs:
           $f = Get-FailureActions
           $f | Out-Host
           if ($f -match 'RESTART') { throw 'the MSI set recovery actions' }
+          # Another build of this version: refused by name, the installed one kept.
+          $log = Invoke-Msiexec 1603 'same-version.log' @('/i', "`"$MsiRebuild`"")
+          if (-not (Select-String -Path $log -SimpleMatch 'Another build of this version of the f0_hpot deception agent is installed' -Quiet)) { throw 'the second build was refused, but not by name' }
+          Write-Host 'another build of 0.0.0 refused by name'
+          Assert-Registered '0.0.0'
           $v = & $Exe --version
           $v | Out-Host
           if ($LASTEXITCODE -ne 0 -or $v[0] -ne 'version v0.0.0') { throw 'the installed exe is not the v0.0.0 agent' }
@@ -380,24 +403,30 @@ jobs:
 
       # The agent enrols with, and then runs against, fakeconsole.exe on the
       # loopback address, which answers the enrolment only (the agent's
-      # heartbeats get 404 and it keeps running). One step: the runner ends
-      # a step's processes with the step, the console's too.
+      # heartbeats get 404 and it keeps running) and logs each enrolment it
+      # accepts. One step: the runner ends a step's processes with the step,
+      # the console's too.
       #
       # 1. An install with SERVER and a token file readable by SYSTEM and
       #    Administrators only: the custom action enrols as SYSTEM, the
       #    service starts, and the agent, running as the service, gives it
       #    the recovery actions the MSI cannot. The MSI leaves the token
       #    file as it was: removing it is the operator's job.
-      # 2. An upgrade with SERVER and the file again: the major upgrade
-      #    removes 0.0.0 and its service first; 0.0.1 starts the service
-      #    again because 0.0.0 enrolled it, and does not enrol again.
+      # 2. An upgrade with no property at all, as a fleet upgrade runs: the
+      #    major upgrade removes 0.0.0 and its service first; 0.0.1 starts
+      #    the service again because 0.0.0 enrolled it, without enrolling.
       # 3. An uninstall stops and removes it, and keeps the agent's state.
-      - name: An enrolled agent — install with SERVER, upgrade, uninstall
+      # 4. The documented way onto a host that holds an agent's state the
+      #    MSI did not make (wixl cannot search for the state file): the
+      #    agent enrolled by its own exe, then the MSI installed without
+      #    SERVER (the service stays stopped), then `sc start`. No second
+      #    enrolment. The exe refuses http to a host that is not loopback.
+      - name: An enrolled agent — install with SERVER, upgrade, uninstall, a host enrolled before
         run: |
           . (Join-Path $env:RUNNER_TEMP 'msi-helpers.ps1')
           $ready = Join-Path $env:RUNNER_TEMP 'console.ready'
           $console = Start-Process -FilePath (Resolve-Path 'msi\fakeconsole.exe').Path -PassThru `
-            -ArgumentList @('-listen', '127.0.0.1:18080', '-token', $env:CONSOLE_TOKEN, '-ready', "`"$ready`"") `
+            -ArgumentList @('-listen', '127.0.0.1:18080', '-token', $env:CONSOLE_TOKEN, '-ready', "`"$ready`"", '-log', "`"$(Join-Path $env:RUNNER_TEMP 'console.log')`"") `
             -RedirectStandardOutput (Join-Path $env:RUNNER_TEMP 'console.out') -RedirectStandardError (Join-Path $env:RUNNER_TEMP 'console.err')
           try {
             for ($i = 0; $i -lt 30 -and -not (Test-Path $ready); $i++) { Start-Sleep -Seconds 1 }
@@ -418,16 +447,15 @@ jobs:
             if (-not (Test-Path $StateFile)) { throw "the agent did not save its enrolment ($StateFile)" }
             if ((Get-TokenFileStamp $TokenFile) -ne $stamp) { throw 'the MSI changed the token file' }
             Write-Host "token file left as it was: $TokenFile"
+            if ((Get-Enrolments) -ne 1) { throw "the console accepted $(Get-Enrolments) enrolments, expected 1" }
             Assert-Registered '0.0.0' 'RUNNING'
             Assert-AgentSetRecoveryActions
 
-            Write-Host '== 2. upgrade to 0.0.1 with SERVER again'
-            $log = Invoke-Msiexec 0 'enrol-upgrade.log' @('/i', "`"$MsiNext`"", "SERVER=$env:CONSOLE_URL", "ENROLL_TOKEN_FILE=`"$TokenFile`"")
-            $skip = Select-String -Path $log -SimpleMatch 'Skipping action: Enroll (condition is false)'
-            if (-not $skip) { Get-Content $log -Tail 120 | Out-Host; throw 'the upgrade did not skip the enrolment' }
-            $skip | ForEach-Object { $_.Line } | Out-Host
+            Write-Host '== 2. upgrade to 0.0.1 with no property'
+            $log = Invoke-Msiexec 0 'enrol-upgrade.log' @('/i', "`"$MsiNext`"")
             if (Select-String -Path $log -SimpleMatch 'Executing op: CustomActionSchedule(Action=Enroll' -Quiet) { throw 'the upgrade enrolled again' }
-            if ((Get-TokenFileStamp $TokenFile) -ne $stamp) { throw 'the MSI changed the token file' }
+            Select-String -Path $log -SimpleMatch 'Executing op: ServiceControl(,Name=f0-deception-agent,Action=1' | ForEach-Object { $_.Line } | Out-Host
+            if ((Get-Enrolments) -ne 1) { throw "the console accepted $(Get-Enrolments) enrolments, expected 1" }
             Assert-Registered '0.0.1' 'RUNNING'
             Assert-AgentSetRecoveryActions
 
@@ -440,6 +468,33 @@ jobs:
             if (-not (Test-Path $StateFile)) { throw 'the uninstall removed the state' }
             Get-TokenFileStamp $TokenFile | Out-Null
             Write-Host 'service and exe removed; state and token file kept'
+
+            Write-Host '== 4. a host enrolled before the MSI'
+            Remove-Item -Recurse -Force (Split-Path $StateFile)
+            # The exe logs to stderr: its lines are output here, not errors.
+            $ErrorActionPreference = 'Continue'
+            $out = & $AgentExe --server 'http://192.0.2.1:8080' --enroll-file $TokenFile 2>&1
+            $code = $LASTEXITCODE
+            $out | Out-Host
+            if ($code -eq 0 -or "$out" -notmatch 'loopback') { throw 'the exe enrolled over http to a host that is not loopback' }
+            if (Test-Path $StateFile) { throw 'a refused enrolment saved state' }
+            $out = & $AgentExe --server $env:CONSOLE_URL --enroll-file $TokenFile 2>&1
+            $code = $LASTEXITCODE
+            $out | Out-Host
+            if ($code -ne 0 -or -not (Test-Path $StateFile)) { throw "the exe did not enrol (exit $code)" }
+            $ErrorActionPreference = 'Stop'
+            if ((Get-Enrolments) -ne 2) { throw "the console accepted $(Get-Enrolments) enrolments, expected 2" }
+            Invoke-Msiexec 0 'enrolled-host.log' @('/i', "`"$Msi`"") | Out-Null
+            Assert-Registered '0.0.0'
+            sc.exe start $env:SERVICE | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw "sc start: $LASTEXITCODE" }
+            Assert-Registered '0.0.0' 'RUNNING'
+            Assert-AgentSetRecoveryActions
+            if ((Get-Enrolments) -ne 2) { throw "the console accepted $(Get-Enrolments) enrolments, expected 2" }
+            Invoke-Msiexec 0 'enrolled-host-uninstall.log' @('/x', "`"$Msi`"") | Out-Null
+            Assert-NoService
+            if (-not (Test-Path $StateFile)) { throw 'the uninstall removed the state' }
+            Write-Host "no second enrolment ($(Get-Enrolments) in all); service removed, state kept"
           } finally {
             Stop-Process -Id $console.Id -ErrorAction SilentlyContinue
             Write-Host 'fake console stopped'

@@ -123,7 +123,9 @@ GUID_EXE='{3A9E7F10-4B2C-4D8E-A1F5-6C0B9D2E8F73}'
 GUID_START='{9B2D4E61-7C3A-4F0E-B8D5-1E6A2C9F4B07}'
 ENROLL_CONDITION='SERVER AND ENROLL_TOKEN_FILE AND NOT Installed AND NOT AGENT_ENROLLED_BY_MSI AND NOT REMOVE'
 START_CONDITION='(SERVER AND ENROLL_TOKEN_FILE) OR AGENT_ENROLLED_BY_MSI'
-INSTALLER_SERVICE_CONDITION='Installed OR WIX_UPGRADE_DETECTED OR NOT EXISTING_SERVICE_IMAGE'
+INSTALLER_SERVICE_CONDITION='Installed OR WIX_UPGRADE_DETECTED OR SAME_VERSION_INSTALLED OR NOT EXISTING_SERVICE_IMAGE'
+SAME_VERSION_CONDITION='Installed OR NOT SAME_VERSION_INSTALLED'
+UPGRADE_CODE='{6F3B1C2E-8D4A-4B7E-9C1F-2A5D0E7B3C41}'
 
 # The payload: one file, the release exe.
 find "$scratch/payload" ! -type d | sed "s#^$scratch/payload/##" >"$scratch/payload list"
@@ -175,7 +177,15 @@ if ! rows Registry | grep -q -x -E "reg[0-9A-F]{32}${T}2${T}Software\\\\f0_hpot\
 fi
 expect LaunchCondition \
 	"NOT WIX_DOWNGRADE_DETECTED${T}A newer version of the f0_hpot deception agent is installed." \
-	"${INSTALLER_SERVICE_CONDITION}${T}A service named f0-deception-agent is already installed, not by this package (the one-line installer's: f0-deception-agent --install). Remove it first with f0-deception-agent --uninstall; its state in %PROGRAMDATA%\\f0-deception is kept and this package's service uses it."
+	"${SAME_VERSION_CONDITION}${T}Another build of this version of the f0_hpot deception agent is installed: uninstall it first, or install a later version." \
+	"${INSTALLER_SERVICE_CONDITION}${T}A service named f0-deception-agent exists that this package did not install. Run f0-deception-agent --uninstall (the agent's state is kept), install this package without SERVER, then run: sc start f0-deception-agent"
+# An earlier version is upgraded; another build of this one (a new
+# ProductCode, the same ProductVersion) is detected, and refused by name.
+product_version=$(rows Property | sed -n "s/^ProductVersion${T}//p")
+expect Upgrade \
+	"${UPGRADE_CODE}${T}${T}${product_version}${T}${T}1${T}${T}WIX_UPGRADE_DETECTED" \
+	"${UPGRADE_CODE}${T}${product_version}${T}${T}${T}2${T}${T}WIX_DOWNGRADE_DETECTED" \
+	"${UPGRADE_CODE}${T}${product_version}${T}${product_version}${T}${T}770${T}${T}SAME_VERSION_INSTALLED"
 expect AppSearch \
 	"EXISTING_SERVICE_IMAGE${T}ExistingService" \
 	"AGENT_ENROLLED_BY_MSI${T}EnrolledByMsi"

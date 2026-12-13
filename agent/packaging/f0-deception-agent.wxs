@@ -35,6 +35,16 @@
     <Media Id="1" Cabinet="agent.cab" EmbedCab="yes"/>
 
     <MajorUpgrade DowngradeErrorMessage="A newer version of the f0_hpot deception agent is installed."/>
+    <!-- Another build of this very version (a new ProductCode, since wixl
+         builds are not reproducible) is neither an upgrade nor a downgrade:
+         it is found here and refused by name, rather than by the service
+         condition below. -->
+    <Upgrade Id="6f3b1c2e-8d4a-4b7e-9c1f-2a5d0e7b3c41">
+      <UpgradeVersion Minimum="$(var.ProductVersion)" Maximum="$(var.ProductVersion)"
+                      IncludeMinimum="yes" IncludeMaximum="yes" OnlyDetect="yes"
+                      Property="SAME_VERSION_INSTALLED"/>
+    </Upgrade>
+    <Condition Message="Another build of this version of the f0_hpot deception agent is installed: uninstall it first, or install a later version.">Installed OR NOT SAME_VERSION_INSTALLED</Condition>
 
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/ubercylon8/f0_hpot"/>
 
@@ -49,18 +59,30 @@
     <!-- The one-line installer's service has this service's name. The MSI
          refuses that host rather than take over a service it did not
          install (and delete it on uninstall); its own earlier version is
-         found by MajorUpgrade, and replaced. -->
+         found by MajorUpgrade, and replaced.
+
+         The MSI cannot tell that a host holds an enrolled agent's state
+         (%PROGRAMDATA%\f0-deception\agent.yaml): wixl 0.106 has no
+         DirectorySearch or FileSearch, the only way an MSI finds a file
+         before it installs. So on such a host (the one-line installer's
+         agent after its uninstall, an install of this package that was
+         removed, an agent enrolled by hand) it is installed without
+         SERVER, and the service started by hand, as the message says:
+         with SERVER the agent would enrol again, which the console refuses
+         for a host name it knows (the install then fails). -->
     <Property Id="EXISTING_SERVICE_IMAGE">
       <RegistrySearch Id="ExistingService" Root="HKLM"
                       Key="SYSTEM\CurrentControlSet\Services\f0-deception-agent"
                       Name="ImagePath" Type="raw" Win64="yes"/>
     </Property>
-    <Condition Message="A service named f0-deception-agent is already installed, not by this package (the one-line installer's: f0-deception-agent --install). Remove it first with f0-deception-agent --uninstall; its state in %PROGRAMDATA%\f0-deception is kept and this package's service uses it.">Installed OR WIX_UPGRADE_DETECTED OR NOT EXISTING_SERVICE_IMAGE</Condition>
+    <Condition Message="A service named f0-deception-agent exists that this package did not install. Run f0-deception-agent --uninstall (the agent's state is kept), install this package without SERVER, then run: sc start f0-deception-agent">Installed OR WIX_UPGRADE_DETECTED OR SAME_VERSION_INSTALLED OR NOT EXISTING_SERVICE_IMAGE</Condition>
 
     <!-- Set when an earlier install of this package enrolled the agent and
          started it. A major upgrade removes the earlier version (and its
          service) first; this starts the new one again, without enrolling
-         it a second time. -->
+         it a second time. An agent enrolled otherwise is not known here
+         (see above): after an upgrade it starts at the next boot, or by
+         hand. -->
     <Property Id="AGENT_ENROLLED_BY_MSI">
       <RegistrySearch Id="EnrolledByMsi" Root="HKLM" Key="Software\f0_hpot\agent"
                       Name="EnrolledByMsi" Type="raw" Win64="yes"/>

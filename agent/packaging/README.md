@@ -58,14 +58,23 @@ msiexec /x f0-deception-agent-1.2.3-windows-amd64.msi /qn
   runs `"<install dir>\f0-deception-agent.exe" --server "[SERVER]" --enroll-file "[ENROLL_TOKEN_FILE]"` as SYSTEM after
   the exe is installed, then the service starts. A failed enrolment fails the install (1603), which is rolled back.
   The token is never on a command line or in msiexec's log; the file is the operator's to keep private (on Windows the
-  agent does not check its ACL) and to remove.
-- An upgrade (a later version's `msiexec /i`) replaces the earlier one and starts the service again when an earlier
-  install enrolled it (`HKLM\Software\f0_hpot\agent\EnrolledByMsi`), without enrolling a second time. Enrolment runs
-  on a first install only, never on a repair.
+  agent does not check its ACL) and to remove: the MSI leaves it as it was. `SERVER` is https, or http only to this
+  host's loopback address (the agent refuses any other, as every enrolment does).
+- An upgrade (a later version's `msiexec /i`, with no property) replaces the earlier one and starts the service again
+  when an earlier install of this package enrolled it (`HKLM\Software\f0_hpot\agent\EnrolledByMsi`), without
+  enrolling a second time. Enrolment runs on a first install only, never on a repair. Another build of the same
+  version (a new ProductCode: wixl builds are not reproducible) is refused, saying so.
+- **A host that already holds an agent's state** (`%PROGRAMDATA%\f0-deception\agent.yaml`: the one-line installer's
+  agent after `--uninstall`, an install of this package that was removed, an agent enrolled by hand) is not recognised:
+  wixl 0.106 has no `DirectorySearch`/`FileSearch`, the only way an MSI finds a file before it installs. On such a
+  host install the MSI **without** `SERVER` and start the service by hand, `sc start f0-deception-agent` (or let the
+  next boot start it). With `SERVER` the agent would enrol again, which the console refuses for a host name it knows
+  (the install fails with 1603). An upgrade of an agent this package did not enrol leaves it stopped until then too.
 - The service of the one-line installer (`f0-deception-agent --install`) has the same name: the MSI refuses that host
-  (a launch condition) and says to remove it first with `--uninstall`.
+  (a launch condition) and says what to run: `--uninstall`, this package without `SERVER`, `sc start`.
 - Uninstall stops and removes the service and the exe; the state in `%PROGRAMDATA%\f0-deception` is kept.
 - The agent sets the service's recovery actions (restart after 10 s, 30 s, 60 s) itself when it runs: wixl cannot.
+  It does so at every start, so it replaces actions an administrator or a policy set on the service.
 - `SERVER` and `ENROLL_TOKEN_FILE` are not secure properties (wixl writes `SecureCustomProperties` for its upgrade
   rows and refuses a second), so they take effect only when an administrator or SYSTEM runs the install.
 - The MSI is not reproducible (wixl stamps a new revision UUID and the build time) and not Authenticode-signed.
@@ -73,7 +82,8 @@ msiexec /x f0-deception-agent-1.2.3-windows-amd64.msi /qn
 The `agent-msi` job of CI installs it on a GitHub-hosted `windows-latest` runner: a failed enrolment rolled back, the
 launch condition, an install without `SERVER`, an upgrade, an uninstall; then, against `fakeconsole.go` on the
 runner's loopback address, an enrolling install (the service running, the recovery actions the agent set, the token
-file left as it was), an upgrade that starts it again without enrolling again, and an uninstall that keeps the state.
+file left as it was), an upgrade with no property that starts it again without enrolling again, an uninstall that
+keeps the state, and the way onto a host enrolled before (the exe enrols, the MSI without `SERVER`, `sc start`).
 
 ## Testing
 
