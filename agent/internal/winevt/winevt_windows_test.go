@@ -29,6 +29,9 @@ type recorder struct {
 	t    *testing.T
 	want func(id int) bool // the events that close got
 	got  chan struct{}
+	// logNames logs the names (never the values) of the Data elements of
+	// the first event want accepts.
+	logNames bool
 
 	goroutine string      // the goroutine that called Subscribe
 	returned  atomic.Bool // Subscribe has returned
@@ -73,6 +76,11 @@ type eventIDs struct {
 		EventID       int    `xml:"EventID"`
 		EventRecordID uint64 `xml:"EventRecordID"`
 	} `xml:"System"`
+	EventData struct {
+		Data []struct {
+			Name string `xml:"Name,attr"`
+		} `xml:"Data"`
+	} `xml:"EventData"`
 }
 
 func (r *recorder) handle(b []byte) {
@@ -98,7 +106,21 @@ func (r *recorder) handle(b []byte) {
 	r.mu.Unlock()
 	if r.want == nil || r.want(e.System.EventID) {
 		r.t.Logf("event %d, record %d", e.System.EventID, e.System.EventRecordID)
-		r.gotOnce.Do(func() { close(r.got) })
+		r.gotOnce.Do(func() {
+			if r.logNames {
+				// The names only: a value may be an account, an address or
+				// a host name of this machine.
+				names := make([]string, 0, len(e.EventData.Data))
+				for _, d := range e.EventData.Data {
+					if d.Name == "" {
+						d.Name = "(no name)"
+					}
+					names = append(names, d.Name)
+				}
+				r.t.Logf("event %d carries %d Data elements: %s", e.System.EventID, len(names), strings.Join(names, ", "))
+			}
+			close(r.got)
+		})
 	}
 }
 
@@ -119,12 +141,12 @@ func (r *recorder) save(b string) {
 }
 
 func (r *recorder) markLost() {
+	// Lost may come after events were handled (a position lost later in
+	// a run), each time it is lost; callback checks it is never while
+	// handle runs (the same goroutine) nor after Subscribe returned.
 	r.callback("Lost")
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.handled+r.skipped > 0 {
-		r.t.Error("Lost called after an event was handled")
-	}
 	r.lost++
 }
 
@@ -143,9 +165,6 @@ func (r *recorder) check() {
 	r.t.Helper()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.lost > 1 {
-		r.t.Errorf("Lost called %d times", r.lost)
-	}
 	for i := 1; i < len(r.records); i++ {
 		if r.records[i] <= r.records[i-1] {
 			r.t.Errorf("record %d handled after record %d: not in log order", r.records[i], r.records[i-1])
@@ -243,10 +262,12 @@ func readAgain(t *testing.T, channel, query, bookmark string, lastRecord uint64,
 
 // subscribeAndWait subscribes from now and waits for an event want
 // accepts; it skips (with skipUnopened, the reason) when Subscribe fails,
-// and when none comes within wait.
-func subscribeAndWait(t *testing.T, channel, query string, want func(int) bool, wait time.Duration, skipUnopened bool) *recorder {
+// and when none comes within wait. logNames logs the names of the first
+// such event's Data elements.
+func subscribeAndWait(t *testing.T, channel, query string, want func(int) bool, wait time.Duration, skipUnopened, logNames bool) *recorder {
 	t.Helper()
 	r := newRecorder(t, want)
+	r.logNames = logNames
 	s := start(t, Options{Channel: channel, Query: query}, r)
 	select {
 	case err := <-s.done:
@@ -276,7 +297,7 @@ func subscribeAndWait(t *testing.T, channel, query string, want func(int) bool, 
 func TestSubscribeSeesANewLogon(t *testing.T) {
 	const query = "*[System[(EventID=4624 or EventID=4625)]]"
 	t.Log("waiting up to 20 s for a logon (4624) or a failed logon (4625) on this machine")
-	r := subscribeAndWait(t, "Security", query, func(id int) bool { return id == 4624 || id == 4625 }, 20*time.Second, true)
+	r := subscribeAndWait(t, "Security", query, func(id int) bool { return id == 4624 || id == 4625 }, 20*time.Second, true, true)
 	readAgain(t, "Security", query, r.lastSave(), r.lastRecord(), 3*time.Second)
 }
 
@@ -284,7 +305,7 @@ func TestSubscribeSeesANewLogon(t *testing.T) {
 // every user.
 func TestSubscribeReadsTheApplicationLog(t *testing.T) {
 	t.Log("waiting up to 10 s for any event in the Application log")
-	r := subscribeAndWait(t, "Application", "*", nil, 10*time.Second, false)
+	r := subscribeAndWait(t, "Application", "*", nil, 10*time.Second, false, false)
 	readAgain(t, "Application", "*", r.lastSave(), r.lastRecord(), 2*time.Second)
 }
 
