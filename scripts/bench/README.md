@@ -10,6 +10,7 @@ pnpm build                                         # the harness runs the built 
 node scripts/bench/seed.mjs --size full            # .bench/full.db, about 1 GB, about a minute
 node scripts/bench/run.mjs --db .bench/full.db --suite all --report-only
 node scripts/bench/run.mjs --db .bench/small.db --suite ingest --quick   # a smoke run of the harness
+node --test 'scripts/bench/*.test.mjs'             # the harness's own checks (its budget gate, its poller)
 ```
 
 ## Seeder (`seed.mjs`)
@@ -69,7 +70,11 @@ in the runner, and the agents are marked seen now. The API and the gateway
 run from their builds with their default settings (`synchronous` FULL, the
 production log level). Results go to `--json` (default
 `.bench/bench-results.json`) and a table on stdout; the runner exits 1 when
-a budget is missed, unless `--report-only`. `--quick` shortens every phase
+a budget is missed, unless `--report-only`. A measurement that is missing
+is a miss, never a pass: a suite that failed (a dead database poller
+fails its suite), a `critical` never recorded (or not as `critical`), the
+gateway's counters not read; and an event never recorded counts as an
+infinite latency in the latency budgets. `--quick` shortens every phase
 for a smoke run; its numbers are no baseline. The runner warns when the
 database is on tmpfs: a commit there never reaches a disk.
 
@@ -82,7 +87,9 @@ How it measures:
   database read-only every 5 ms for new incident rows: an event's latency is
   from the moment the generator sent it to the poll that first saw it
   committed (so it includes up to 5 ms of polling). Every event the gateway
-  answered must be recorded, once (counted by tag and by `eventId`).
+  answered must be recorded, once: `ingest.allRecorded` counts the steady
+  phase's and the ramp's unrecorded events by tag, `ingest.recordedOnce`
+  the rows recorded twice and the recorded events sharing an `eventId`.
   - *steady*: 100 events/s for 60 s (70 % HTTP, 30 % DNS, 64 sources).
   - *ramp*: 15 s steps from 100/s up; a step is sustained when the generator
     kept the rate, the API committed at least 95 % of it, and nothing was
@@ -92,10 +99,14 @@ How it measures:
     tokens from their own sources, and one `critical` (a CloudTrail call with
     an armed AWS decoy's key, posted to the gateway with its ingest secret)
     a third of the way in; a console read every 500 ms. The gateway's own
-    `dropped` counter (from its status beacon) says how many it refused.
+    `dropped` counter, from status reports it sent the API after the ramp
+    and after the flood with its queue empty (the runner waits for them, up
+    to 100 s each), says how many it refused: every flood event answered and
+    not recorded must be one of those (`flood.accounted`).
 - **Reads.** The hot routes one at a time, 30 requests each after a first
   (reported apart), one every 250 ms: the API allows a key 300 requests a
-  minute per address, and the harness keeps under it rather than lifting it.
+  minute per address, and the harness keeps under it rather than lifting it. An answer
+  other than 200 fails `reads.failures`.
 - **Workers.** The API's CPU (user + system, `/proc`) over 60 s idle, 15 s
   after its start; then over 60 s at 100 events/s, which includes the
   requests themselves.

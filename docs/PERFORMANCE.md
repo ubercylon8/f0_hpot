@@ -45,15 +45,29 @@ next pull requests of Phase 5 are for.
 |---|---|---|---|
 | ingest: sustained rate, all recorded (`ingest.sustained`) | 400/s | ≥ 500/s | **missed** |
 | ingest: no accepted event lost (`ingest.allRecorded`) | 0 of 22,500 missing | 0 | held |
+| ingest: no event recorded twice (`ingest.recordedOnce`)\* | 0 of 34,461 | 0 | held |
 | ingest: p95 send → committed at 100/s (`ingest.p95`) | 8.8 ms | ≤ 50 ms | held |
 | flood: another token's event recorded (`flood.otherToken`) | 3,589 ms (max) | ≤ 2,000 ms | **missed** |
 | flood: the `critical` recorded (`flood.critical`) | 1,294 ms | ≤ 2,000 ms | held |
+| flood: unrecorded = refused by the gateway (`flood.accounted`)\* | 53,471 − 53,471 = 0 | = 0 | held |
 | flood: console reads p95 (`flood.reads`) | 924 ms | ≤ 200 ms | **missed** |
+| flood: console reads not 200 (`flood.readFailures`)\* | 0 of 42 | 0 | held |
 | reads: worst hot route p95 (`reads.p95`) | 893 ms (`GET /stats`) | ≤ 200 ms | **missed** |
+| reads: hot answers not 200 (`reads.failures`)\* | 0 of 240 | 0 | held |
 | workers: API CPU idle (`workers.idle`) | 0.3 % of a core | ≤ 2 % | held |
 | heartbeat: API CPU, 1,000 agents a minute (`heartbeat.cpu`) | 5.4 % of a core | ≤ 10 % | held |
+| heartbeat: beats not 200 (`heartbeat.failures`)\* | 0 of 2,000 | 0 | held |
 | growth: bytes per incident after retention (`growth.perIncident`) | 1,047 B | ≤ 4,096 B | held |
 | agent memory, online backup | not measured here | | PR 2 |
+
+\* Checks added to the harness after this run (a review's findings), their
+values computed from the run's raw results. For `flood.accounted` this
+run read the gateway's `dropped` counter by eye from a report that could be
+up to 30 s old; the harness now waits for a report sent after the flood,
+with the gateway's queue empty. Since then, a missing measurement (a failed
+suite, a `critical` never recorded, the gateway's counters not read) is a
+miss, and an event never recorded counts as an infinite latency in the
+`ingest.p95` and `flood.otherToken` figures. In this run none was missing.
 
 ### Ingest
 
@@ -180,6 +194,18 @@ one. The wall-clock run above is what sees that.
   agents' are the estate's only. The estate has no breadcrumbs, agent
   groups, deployments, audit log or token files, and runs in plaintext mode
   (no master key: no sealing cost on captured values).
+- No geography: every seeded incident has `geo` empty (as without
+  `F0_GEOIP_DB`), so `/stats`' country and map-point aggregates scan the
+  table but group nothing; with GeoIP they would cost more.
+- The throttle table is seeded empty: the first events of a run open their
+  windows, where an installation's table holds the last windows' rows.
+  The seeded `critical` rows are written in the shape the API stores, not
+  through the cloud verdict.
+- The statement counts cover one ingest shape, a gateway `web_bug` HTTP
+  event: not an agent's event (the vault split, breadcrumb attribution) or
+  a cloud event. Channels (10) and suppressions (3) do not scale with the
+  estate, so a statement per channel or suppression would not show as
+  growth.
 - One machine, the generator beside the servers: a generator on the same
   cores takes some of them, and loopback has no network latency.
 - Each figure is one run; the run-to-run spread was not measured. A

@@ -1,5 +1,5 @@
 {
-  "$comment": "Performance budgets (docs/superpowers/specs/2026-12-13-performance-design.md section 4). run.mjs compares its results with `limit` (max or min) and exits 1 on a miss unless --report-only. `budget` is the spec's wording, verbatim. Entries with `measuredBy` other than run.mjs are reported by that work, not by this harness.",
+  "$comment": "Performance budgets (docs/superpowers/specs/2026-12-13-performance-design.md section 4). run.mjs compares its results with `limit` (max, min or equals); a measurement that is missing (a failed suite, an event never recorded, counters not read) is a miss and exits 1 on a miss unless --report-only. `budget` is the spec's wording, verbatim. Entries with `measuredBy` other than run.mjs are reported by that work, not by this harness.",
   "reference": "4 vCPU, 8 GB RAM, SSD; Node 22",
   "estate": "10,000 tokens, 1,000 agents with 5 sensors each, 1,000,000 incidents over a year, 10 channels (3 enabled), 1,000 known networks.",
   "budgets": [
@@ -9,15 +9,31 @@
       "budget": ">= 500 events/s, every event recorded",
       "suite": "ingest",
       "metric": "ingest.ramp.maxSustainedPerSecond",
-      "limit": { "min": 500 }
+      "limit": {
+        "min": 500
+      }
     },
     {
       "id": "ingest.allRecorded",
       "measure": "Sustained ingest through the gateway, 3 enabled channels",
       "budget": ">= 500 events/s, every event recorded",
       "suite": "ingest",
-      "metric": "ingest.ramp.shortfall",
-      "limit": { "max": 0 }
+      "metric": "ingest.unrecorded",
+      "limit": {
+        "max": 0
+      },
+      "note": "Events of the steady phase and the ramp that the gateway did not answer 200, or answered and the API never recorded (counted by tag, after the backlog drained)."
+    },
+    {
+      "id": "ingest.recordedOnce",
+      "measure": "Sustained ingest through the gateway, 3 enabled channels",
+      "budget": ">= 500 events/s, every event recorded",
+      "suite": "ingest",
+      "metric": "ingest.integrity.duplicateRecords",
+      "limit": {
+        "max": 0
+      },
+      "note": "Across every ingest phase: rows recorded twice for one sent event, plus recorded events sharing an eventId."
     },
     {
       "id": "ingest.p95",
@@ -25,7 +41,9 @@
       "budget": "<= 50 ms (gateway accept to API commit)",
       "suite": "ingest",
       "metric": "ingest.steady.latencyMs.p95",
-      "limit": { "max": 50 }
+      "limit": {
+        "max": 50
+      }
     },
     {
       "id": "flood.otherToken",
@@ -33,7 +51,9 @@
       "budget": "another token's event and any `critical` recorded within 2 s; console reads within budget",
       "suite": "ingest",
       "metric": "ingest.flood.otherTokensMs.max",
-      "limit": { "max": 2000 }
+      "limit": {
+        "max": 2000
+      }
     },
     {
       "id": "flood.critical",
@@ -41,7 +61,20 @@
       "budget": "another token's event and any `critical` recorded within 2 s; console reads within budget",
       "suite": "ingest",
       "metric": "ingest.flood.criticalMs",
-      "limit": { "max": 2000 }
+      "limit": {
+        "max": 2000
+      }
+    },
+    {
+      "id": "flood.accounted",
+      "measure": "A flood of 2,000 events/s on one token",
+      "budget": "another token's event and any `critical` recorded within 2 s; console reads within budget",
+      "suite": "ingest",
+      "metric": "ingest.flood.unaccounted",
+      "limit": {
+        "equals": 0
+      },
+      "note": "Flood events the gateway answered and the API never recorded, minus the refusals the gateway itself counted (its status report's `dropped`): anything else was lost. Missing when the gateway's counters could not be read."
     },
     {
       "id": "flood.reads",
@@ -49,7 +82,20 @@
       "budget": "another token's event and any `critical` recorded within 2 s; console reads within budget",
       "suite": "ingest",
       "metric": "ingest.flood.readsMs.p95",
-      "limit": { "max": 200 }
+      "limit": {
+        "max": 200
+      }
+    },
+    {
+      "id": "flood.readFailures",
+      "measure": "A flood of 2,000 events/s on one token",
+      "budget": "another token's event and any `critical` recorded within 2 s; console reads within budget",
+      "suite": "ingest",
+      "metric": "ingest.flood.readFailures",
+      "limit": {
+        "max": 0
+      },
+      "note": "Console reads during the flood that answered anything but 200."
     },
     {
       "id": "reads.p95",
@@ -57,8 +103,21 @@
       "budget": "p95 <= 200 ms on the estate; statements per request constant in estate size",
       "suite": "reads",
       "metric": "reads.worstHotP95Ms",
-      "limit": { "max": 200 },
+      "limit": {
+        "max": 200
+      },
       "alsoEnforcedBy": "apps/api/src/perf-guards.test.ts (statements per request, in CI)"
+    },
+    {
+      "id": "reads.failures",
+      "measure": "Hot read routes (`/tokens` page, `/incidents` page, `/incident-groups`, `/agents?view=summary`, `/stats`, `/coverage`, `/sources`)",
+      "budget": "p95 <= 200 ms on the estate; statements per request constant in estate size",
+      "suite": "reads",
+      "metric": "reads.hotFailures",
+      "limit": {
+        "max": 0
+      },
+      "note": "Requests to the hot routes that answered anything but 200 (a hot route that never answered 200 also leaves reads.p95 unmeasured, a miss)."
     },
     {
       "id": "workers.idle",
@@ -66,7 +125,9 @@
       "budget": "<= 2 % of one core",
       "suite": "workers",
       "metric": "workers.idle.apiCpuPercent",
-      "limit": { "max": 2 }
+      "limit": {
+        "max": 2
+      }
     },
     {
       "id": "heartbeat.cpu",
@@ -74,7 +135,20 @@
       "budget": "<= 10 % of one core",
       "suite": "heartbeat",
       "metric": "heartbeat.apiCpuPercent",
-      "limit": { "max": 10 }
+      "limit": {
+        "max": 10
+      }
+    },
+    {
+      "id": "heartbeat.failures",
+      "measure": "Heartbeat handling, 1,000 agents at 60 s",
+      "budget": "<= 10 % of one core",
+      "suite": "heartbeat",
+      "metric": "heartbeat.failures",
+      "limit": {
+        "max": 0
+      },
+      "note": "Heartbeats that answered anything but 200: a refused beat costs the API less and would flatter the CPU figure."
     },
     {
       "id": "growth.perIncident",
@@ -82,7 +156,9 @@
       "budget": "measured per incident and documented; budget: <= 4 KiB per incident including its alert rows after their retention",
       "suite": "growth",
       "metric": "growth.bytesPerIncidentAfterRetention",
-      "limit": { "max": 4096 }
+      "limit": {
+        "max": 4096
+      }
     },
     {
       "id": "agent.memory",

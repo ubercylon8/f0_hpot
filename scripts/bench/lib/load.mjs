@@ -53,6 +53,28 @@ export class Load {
         }
       } else if (m && typeof m === "object" && "error" in m) this.pollError = m.error;
     });
+    // A poller that dies stops recording: the suite must fail, not report fewer events.
+    this.closing = false;
+    this.poller.on("error", (err) => {
+      this.pollError = err instanceof Error ? err.message : String(err);
+    });
+    this.poller.on("exit", (code) => {
+      if (!this.closing && this.pollError === null) this.pollError = `the poller exited (code ${code})`;
+    });
+  }
+
+  /** Throws when the poller failed: every count after that point would be short. */
+  assertPolling() {
+    if (this.pollError !== null) throw new Error(`the database poller failed: ${this.pollError}`);
+  }
+
+  /**
+   * Latency of every event of `group` sent, in ms: from its send to the poll that saw it committed,
+   * Infinity for an event that was refused or never recorded (so a lost event fails a latency budget
+   * instead of leaving it out).
+   */
+  latencies(group) {
+    return this.of(group).map((e) => (e.status === 200 && e.visibleAt !== undefined ? e.visibleAt - e.sentAt : Infinity));
   }
 
   agentFor(source) {
@@ -224,8 +246,9 @@ export class Load {
   }
 
   async close() {
+    this.closing = true;
     await new Promise((resolve) => {
-      this.poller.once("message", (m) => m === "stopped" && resolve());
+      this.poller.on("message", (m) => m === "stopped" && resolve());
       this.poller.postMessage("stop");
       setTimeout(resolve, 2_000).unref();
     });

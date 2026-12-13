@@ -9,7 +9,7 @@
  *   pnpm build
  *   node scripts/bench/seed.mjs --size full
  *   node scripts/bench/run.mjs --db .bench/full.db --suite ingest|reads|workers|growth|heartbeat|all \
- *     [--json .bench/bench-results.json] [--report-only] [--quick]
+ *     [--json .bench/bench-results.json] [--budgets <file>] [--report-only] [--quick]
  *
  * It runs inside a private network namespace (scripts/e2e/netns.mjs: it
  * starts itself again under `unshare -rnmu`, with only `lo`), and refuses to
@@ -41,6 +41,7 @@ import { enterPrivateNetns } from "../e2e/netns.mjs";
 import { agentKeyFor, prng } from "./lib/estate.mjs";
 import { BENCH_DIR, Database, estateFileOf, fsTypeOf, loadApi, parseArgs, requireBuilt, warnIfTmpfs } from "./lib/api-modules.mjs";
 import { startBench } from "./lib/bench-stack.mjs";
+import { compare, limitText } from "./lib/budgets.mjs";
 import { BASE_DOMAIN, Load, sourceAddress } from "./lib/load.mjs";
 import { cpuMeter, rssMiB, sleep, summary } from "./lib/stats.mjs";
 
@@ -49,13 +50,13 @@ const SUITES = ["ingest", "reads", "workers", "growth", "heartbeat"];
 const argv = process.argv.slice(2);
 let args;
 try {
-  args = parseArgs(argv, { db: "value", suite: "value", json: "value", "report-only": "flag", quick: "flag" });
+  args = parseArgs(argv, { db: "value", suite: "value", json: "value", budgets: "value", "report-only": "flag", quick: "flag" });
 } catch (err) {
   console.error(err.message);
   process.exit(2);
 }
 if (!args.db || !args.suite || !(args.suite === "all" || SUITES.includes(args.suite))) {
-  console.error(`usage: run.mjs --db <file> --suite ${SUITES.join("|")}|all [--json out.json] [--report-only] [--quick]`);
+  console.error(`usage: run.mjs --db <file> --suite ${SUITES.join("|")}|all [--json out.json] [--budgets file] [--report-only] [--quick]`);
   process.exit(2);
 }
 const dbPath = resolve(args.db);
@@ -77,7 +78,8 @@ const RUN = `r${Date.now().toString(36)}`;
 const log = (m) => console.log(`[${new Date().toISOString().slice(11, 19)}] ${m}`);
 warnIfTmpfs(dbPath);
 
-const budgets = JSON.parse(readFileSync(join(HERE, "budgets.json"), "utf8")).budgets;
+// --budgets <file>: another budgets file (a tighter one, to check the gate itself).
+const budgets = JSON.parse(readFileSync(args.budgets ? resolve(args.budgets) : join(HERE, "budgets.json"), "utf8")).budgets;
 const results = {
   run: RUN,
   at: new Date().toISOString(),
@@ -117,7 +119,8 @@ function mixedSender(load, pools, r, group, sources = 64, sourceBase = 0) {
   };
 }
 
-const latencies = (list) => list.filter((e) => e.visibleAt !== undefined).map((e) => e.visibleAt - e.sentAt);
+/** Latencies of the recorded events only: for the ramp's and the flood token's informative figures. */
+const recordedLatencies = (list) => list.filter((e) => e.visibleAt !== undefined).map((e) => e.visibleAt - e.sentAt);
 
 async function withStack(name, fn, opts = {}) {
   log(`${name}: starting the API${opts.gateway === false ? "" : " and the gateway"} on a copy of ${dbPath}`);
@@ -146,7 +149,9 @@ async function suiteIngest() {
       const cpu = cpuMeter(stack.apiPid);
       const steadyRate = await load.atRate({ rate: 100, seconds: steadySeconds, send: mixedSender(load, pools, r, "steady") });
       const missing = await load.drain("steady", 30_000);
-      out.steady = { ...steadyRate, apiCpuPercent: cpu.read(), ...load.tally("steady"), stillMissingAfterDrain: missing, latencyMs: summary(latencies(load.of("steady"))) };
+      load.assertPolling();
+      // Budgeted: an event refused or never recorded counts as an infinite latency.
+      out.steady = { ...steadyRate, apiCpuPercent: cpu.read(), ...load.tally("steady"), stillMissingAfterDrain: missing, latencyMs: summary(load.latencies("steady")) };
       log(`ingest: steady p95 ${out.steady.latencyMs.p95} ms, recorded ${out.steady.recorded}/${out.steady.accepted}`);
 
       // Ramp: the highest offered rate whose events are all recorded by the step's end + 5 s.
@@ -161,8 +166,8 @@ async function suiteIngest() {
         const left = await load.drain(group, 5_000);
         const t = load.tally(group);
         const list = load.of(group).filter((e) => e.visibleAt !== undefined);
-        const first = Math.min(...list.map((e) => e.sentAt));
-        const last = Math.max(...list.map((e) => e.visibleAt));
+        const first = list.reduce((m, e) => Math.min(m, e.sentAt), Infinity);
+        const last = list.reduce((m, e) => Math.max(m, e.visibleAt), -Infinity);
         const step = {
           offered: rate,
           ...sent,
@@ -170,7 +175,7 @@ async function suiteIngest() {
           leftAfter5s: left,
           committedPerSecond: list.length > 0 ? Math.round(list.length / ((last - first) / 1000)) : 0,
           apiCpuPercent: cpuStep.read(),
-          latencyMs: summary(latencies(load.of(group))),
+          latencyMs: summary(recordedLatencies(load.of(group))),
         };
         // Sustained: the generator kept the rate, the API committed at it (from the first send to the
         // last commit), and nothing was left 5 s after the step.
@@ -185,12 +190,18 @@ async function suiteIngest() {
       // Every event the gateway took during the ramp must end up recorded (it retries for up to its backoff).
       log("ingest: waiting up to 90 s for the ramp's backlog to drain");
       for (const s of out.ramp.steps) await load.drain(`ramp-${s.offered}`, 90_000);
+      load.assertPolling();
       const all = out.ramp.steps.map((s) => load.tally(`ramp-${s.offered}`));
+      out.ramp.sent = all.reduce((n, t) => n + t.sent, 0);
+      out.ramp.notAccepted = all.reduce((n, t) => n + t.notAccepted, 0);
       out.ramp.accepted = all.reduce((n, t) => n + t.accepted, 0);
       out.ramp.recorded = all.reduce((n, t) => n + t.recorded, 0);
       out.ramp.shortfall = out.ramp.accepted - out.ramp.recorded;
       out.ramp.distinctEventIds = all.reduce((n, t) => n + t.distinctEventIds, 0);
-      out.ramp.gateway = await gatewayStatus(stack);
+      // The gateway's own counters, from a report it sent after the backlog drained: the flood's
+      // refusals are counted from here.
+      const beforeFlood = await freshGatewayStatus(stack);
+      out.ramp.gateway = beforeFlood;
       log(`ingest: ramp max sustained ${out.ramp.maxSustainedPerSecond}/s; ${out.ramp.recorded} of ${out.ramp.accepted} accepted events recorded`);
       await sleep(5_000);
 
@@ -210,7 +221,6 @@ async function suiteIngest() {
           await sleep(500);
         }
       })();
-      const droppedBefore = (await gatewayStatus(stack))?.dropped ?? 0;
       const floodSource = sourceAddress(30_000);
       const trickles = others.map((tokenId, i) =>
         load.atRate({
@@ -231,31 +241,56 @@ async function suiteIngest() {
       await load.drain("flood-other", 30_000);
       await load.drain("flood-critical", 30_000);
       await load.drain("flood", 60_000);
-      // The gateway reports its counters every 30 s: wait for a report after the flood.
-      await sleep(31_000);
-      const otherLat = latencies(load.of("flood-other"));
+      load.assertPolling();
+      // The gateway's counters from a report it sent after the flood, with its queue empty.
+      const afterFlood = await freshGatewayStatus(stack);
+      // Budgeted: an other-token event refused or never recorded counts as an infinite latency.
+      const otherLat = load.latencies("flood-other");
+      const floodGroups = ["flood", "flood-other", "flood-critical"].map((g) => load.tally(g));
+      const unrecorded = floodGroups.reduce((n, t) => n + t.shortfall, 0);
+      const droppedByGateway = beforeFlood && afterFlood ? afterFlood.dropped - beforeFlood.dropped : null;
+      // The `critical` counts only when it was recorded, as critical.
+      const criticalOk = criticalEvent?.visibleAt !== undefined && criticalEvent.severity === "critical";
       out.flood = {
         seconds: floodSeconds,
-        flood: { ...flood, ...load.tally("flood"), latencyMs: summary(latencies(load.of("flood"))) },
+        flood: { ...flood, ...load.tally("flood"), latencyMs: summary(recordedLatencies(load.of("flood"))) },
         otherTokens: { ...load.tally("flood-other"), latencyMs: summary(otherLat) },
         otherTokensMs: { max: otherLat.length > 0 ? Math.round(Math.max(...otherLat)) : null },
         critical: criticalEvent
           ? { status: criticalEvent.status, severity: criticalEvent.severity ?? null, recorded: criticalEvent.visibleAt !== undefined }
           : { skipped: "the estate has no armed AWS key decoy" },
-        criticalMs: criticalEvent?.visibleAt !== undefined ? Math.round(criticalEvent.visibleAt - criticalEvent.sentAt) : null,
+        criticalMs: criticalOk ? Math.round(criticalEvent.visibleAt - criticalEvent.sentAt) : null,
         readsMs: summary(reads.filter((x) => x.status === 200).map((x) => x.ms)),
         readStatuses: countBy(reads.map((x) => x.status)),
-        gateway: await gatewayStatus(stack),
+        readFailures: reads.filter((x) => x.status !== 200).length,
+        gateway: afterFlood,
+        unrecorded,
+        droppedByGateway,
+        // Every event the gateway answered and the API did not record must be one the gateway counted
+        // as refused: anything else was lost. Null (a miss) when the gateway's counters were not read.
+        unaccounted: droppedByGateway === null ? null : unrecorded - droppedByGateway,
       };
-      out.flood.droppedByGateway = (out.flood.gateway?.dropped ?? 0) - droppedBefore;
       log(
-        `ingest: flood recorded ${out.flood.flood.recorded}/${out.flood.flood.accepted} (the gateway dropped ${out.flood.droppedByGateway}); others max ${out.flood.otherTokensMs.max} ms; ` +
+        `ingest: flood recorded ${out.flood.flood.recorded}/${out.flood.flood.accepted} (the gateway dropped ${out.flood.droppedByGateway}, unaccounted ${out.flood.unaccounted}); others max ${out.flood.otherTokensMs.max} ms; ` +
           `critical ${out.flood.criticalMs} ms (${out.flood.critical.severity ?? "?"}); reads p95 ${out.flood.readsMs.p95} ms`,
       );
       out.apiRssMiB = rssMiB(stack.apiPid);
       out.gatewayRssMiB = rssMiB(stack.gatewayPid);
       out.sinkReceived = stack.sink.received;
-      if (load.pollError) out.pollError = load.pollError;
+      // Recorded once: no event's row twice, and one eventId a recorded event (across every phase).
+      const recordedEvents = [...load.events.values()].filter((e) => e.visibleAt !== undefined);
+      const duplicates = [...load.events.values()].reduce((n, e) => n + (e.duplicates ?? 0), 0);
+      const distinctIds = new Set(recordedEvents.map((e) => e.eventId)).size;
+      out.integrity = {
+        recorded: recordedEvents.length,
+        distinctEventIds: distinctIds,
+        duplicateRows: duplicates,
+        duplicateRecords: duplicates + (recordedEvents.length - distinctIds),
+      };
+      // Steady and ramp: every event the generator sent must be answered and recorded.
+      out.unrecorded = out.steady.notAccepted + out.steady.shortfall + out.ramp.notAccepted + out.ramp.shortfall;
+      log(`ingest: ${out.integrity.recorded} events recorded, ${out.integrity.duplicateRecords} recorded twice; steady and ramp unrecorded ${out.unrecorded}`);
+      load.assertPolling();
       return out;
     } finally {
       await load.close();
@@ -313,14 +348,26 @@ async function sendCritical(load, stack) {
   return e;
 }
 
-async function gatewayStatus(stack) {
-  // The gateway reports its queue every 30 s; this is its last report.
-  const res = await stack.call("/api/v1/status");
-  try {
-    return JSON.parse(res.text).pipeline?.gateway ?? null;
-  } catch {
-    return null;
+/**
+ * The gateway's own counters (queued, dropped: its forward queue's refusals), from the status report
+ * it sends the API every 30 s: waits for a report sent after this call with an empty queue, up to
+ * 100 s; null when none came (the comparisons that need it then miss).
+ */
+async function freshGatewayStatus(stack) {
+  const since = Date.now();
+  const deadline = since + 100_000;
+  while (Date.now() < deadline) {
+    const res = await stack.call("/api/v1/status");
+    try {
+      const gw = JSON.parse(res.text).pipeline?.gateway ?? null;
+      if (gw?.lastSeenAt && Date.parse(gw.lastSeenAt) > since && gw.queued === 0) return gw;
+    } catch {
+      // not JSON: try again
+    }
+    await sleep(1_000);
   }
+  log("ingest: no status report from the gateway with an empty queue within 100 s");
+  return null;
 }
 
 const countBy = (xs) => xs.reduce((m, x) => ((m[x] = (m[x] ?? 0) + 1), m), {});
@@ -373,8 +420,10 @@ async function suiteReads() {
         out.routes[route.name] = { hot: route.hot, firstMs: first, ...summary(times), answerBytes: bytes, statuses };
         log(`reads: ${route.name}: first ${first} ms, p50 ${out.routes[route.name].p50} ms, p95 ${out.routes[route.name].p95} ms, ${bytes} bytes`);
       }
-      const hot = Object.values(out.routes).filter((x) => x.hot && x.p95 !== null);
-      out.worstHotP95Ms = hot.length > 0 ? Math.max(...hot.map((x) => x.p95)) : null;
+      // A hot route that answered anything but 200 fails the read budget (and has no p95 if it never did).
+      const hot = Object.values(out.routes).filter((x) => x.hot);
+      out.hotFailures = hot.reduce((n, x) => n + Object.entries(x.statuses).reduce((m, [code, k]) => m + (code === "200" ? 0 : k), 0), 0);
+      out.worstHotP95Ms = hot.some((x) => x.p95 === null) ? null : Math.max(...hot.map((x) => x.p95));
       out.apiRssMiB = rssMiB(stack.apiPid);
       return out;
     },
@@ -405,6 +454,7 @@ async function suiteWorkers() {
       await load.atRate({ rate: 100, seconds: loadSeconds, send: mixedSender(load, pools, prng(7), "workers") });
       out.loaded = { seconds: loadSeconds, eventsPerSecond: 100, apiCpuPercent: apiLoaded.read(), gatewayCpuPercent: gwLoaded.read(), apiRssMiB: rssMiB(stack.apiPid) };
       await load.drain("workers", 30_000);
+      load.assertPolling();
       out.loaded.recorded = load.tally("workers");
       log(`workers: at 100/s API ${out.loaded.apiCpuPercent} % of a core, gateway ${out.loaded.gatewayCpuPercent} %`);
     } finally {
@@ -449,6 +499,7 @@ async function suiteGrowth() {
       log(`growth: ${n} events through the gateway at ${rate}/s`);
       await load.atRate({ rate, seconds: n / rate, send: mixedSender(load, pools, prng(11), "growth", 512, 5_000) });
       await load.drain("growth", 60_000);
+      load.assertPolling();
       t = load.tally("growth");
     } finally {
       await load.close();
@@ -537,6 +588,7 @@ async function suiteHeartbeat() {
         windowSeconds: Math.round((performance.now() - started) / 1000),
         beats: results.length,
         statuses: countBy(results.map((x) => x.status)),
+        failures: results.filter((x) => x.status !== 200).length,
         apiCpuPercent: cpu.read(),
         latencyMs: summary(ok.map((x) => x.ms)),
         answerBytes: ok.length > 0 ? Math.round(ok.reduce((n, x) => n + x.bytes, 0) / ok.length) : null,
@@ -555,28 +607,27 @@ const RUNNERS = { ingest: suiteIngest, reads: suiteReads, workers: suiteWorkers,
 const chosen = args.suite === "all" ? SUITES : [args.suite];
 for (const suite of chosen) {
   const started = performance.now();
-  results.suites[suite] = await RUNNERS[suite]();
+  try {
+    results.suites[suite] = await RUNNERS[suite]();
+  } catch (err) {
+    // A suite that failed measured nothing: its budgets miss below.
+    const message = err instanceof Error ? err.message : String(err);
+    log(`${suite}: FAILED: ${message}`);
+    results.suites[suite] = { error: message };
+  }
   results.suites[suite].suiteSeconds = Math.round((performance.now() - started) / 1000);
 }
 
-const valueAt = (path) => path.split(".").reduce((v, k) => (v === null || v === undefined ? undefined : v[k]), results.suites);
-results.budgets = [];
-let missed = 0;
+// A missing measurement is a miss (lib/budgets.mjs).
+const { rows, missed } = compare(budgets, results.suites, chosen);
+results.budgets = rows;
 console.log("\nbudget                     measured       limit      verdict");
-for (const b of budgets) {
-  if (!b.metric || !chosen.includes(b.suite)) continue;
-  const value = valueAt(b.metric);
-  let verdict;
-  if (value === undefined || value === null) verdict = "not measured";
-  else if (b.limit.max !== undefined) verdict = value <= b.limit.max ? "held" : "MISSED";
-  else verdict = value >= b.limit.min ? "held" : "MISSED";
-  if (verdict === "MISSED") missed++;
-  const limit = b.limit.max !== undefined ? `<= ${b.limit.max}` : `>= ${b.limit.min}`;
-  results.budgets.push({ id: b.id, metric: b.metric, value: value ?? null, limit: b.limit, verdict });
-  console.log(`${b.id.padEnd(26)} ${String(value ?? "-").padEnd(14)} ${limit.padEnd(10)} ${verdict}`);
+for (const row of rows) {
+  console.log(`${row.id.padEnd(26)} ${String(row.value ?? "-").padEnd(14)} ${limitText(row.limit).padEnd(10)} ${row.verdict}`);
 }
 const jsonPath = resolve(args.json ?? join(BENCH_DIR, "bench-results.json"));
-writeFileSync(jsonPath, `${JSON.stringify(results, null, 2)}\n`);
+// Infinity (an unrecorded event's latency) would serialize as null.
+writeFileSync(jsonPath, `${JSON.stringify(results, (_, v) => (v === Infinity ? "Infinity" : v), 2)}\n`);
 console.log(`\nresults: ${jsonPath}${QUICK ? " (--quick: not a baseline)" : ""}`);
 if (missed > 0 && !args["report-only"]) {
   console.log(`${missed} budget(s) missed`);

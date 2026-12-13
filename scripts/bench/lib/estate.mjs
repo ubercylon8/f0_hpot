@@ -575,7 +575,7 @@ export function buildEstate(db, api, opts) {
       const prefix = token.type === "windows_folder" ? `${r.pick(["ws", "srv"])}${r.int(900)}.` : r.chance(0.3) ? `x0${j}.` : "";
       event = { kind: "dns", tokenHint: token.id, timestamp: ts, sourceIp: burst.source, sourcePort: port, dns: { queryName: `${prefix}${token.id}.${BASE_DOMAIN}`, queryType: r.chance(0.8) ? "A" : "AAAA" } };
     } else if (token.type === "email") {
-      event = { kind: "smtp", tokenHint: token.id, timestamp: ts, sourceIp: burst.source, smtp: { from: `bounce-${r.int(999)}@mail.example.net`, to: `${token.id}@${BASE_DOMAIN}`, subject: r.pick(["Invoice", "RE: your account", "Password reset", "Meeting notes"]) } };
+      event = { kind: "smtp", tokenHint: token.id, timestamp: ts, sourceIp: burst.source, smtp: { from: `bounce-${r.int(999)}@mail.example.com`, to: `${token.id}@${BASE_DOMAIN}`, subject: r.pick(["Invoice", "RE: your account", "Password reset", "Meeting notes"]) } };
     } else {
       const path = CLOUD_TYPES.has(token.type)
         ? `/${token.id}/${token.type === "aws_keys" ? "aws" : "azure"}`

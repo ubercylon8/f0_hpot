@@ -18,7 +18,7 @@ import { writeFileSync } from "node:fs";
 import { Writable } from "node:stream";
 import { and, asc, eq } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { buildEstate, estateChecksum, type EstateApi, type EstateResult } from "../../../scripts/bench/lib/estate.mjs";
 import { incidentTechniques } from "./attack.js";
 import { hashAgentKey } from "./auth.js";
@@ -53,9 +53,19 @@ const API: EstateApi = {
 // Built at run time: the repository is scanned for secret-looking literals.
 const ADMIN = "p".repeat(24);
 const GATEWAY = "g".repeat(32);
-/** The estates' "now", this minute: some routes read the real clock (GET /stats), and agents seen at it are online. */
-const START = Math.floor(Date.now() / 60_000) * 60_000;
-/** The guards' small estate: 1/500 of the budgets' (20 tokens, 2 agents, 2,000 incidents); the large one is ten times it. */
+/**
+ * The estates' "now", and the clock's for the whole file: the clock is frozen
+ * at it (only `Date`; timers run), so routes that read the clock (GET /stats,
+ * an agent's online state) and the worker see the estate as seeded, however
+ * long the file takes.
+ */
+const START = Date.parse("2026-12-13T12:00:00.000Z");
+/**
+ * The guards' small estate: 1/500 of the budgets' (26 tokens: 10 honeypot
+ * tokens and at least 16 of the other types; 2 agents, 2,000 incidents); the
+ * large one is 1/50 (200 tokens, 20 agents, 20,000 incidents): about 7.7 times
+ * the tokens, ten times the rest.
+ */
 const SMALL = 1 / 500;
 const SEED = 7;
 
@@ -172,6 +182,8 @@ let small: Counts;
 let large: Counts;
 
 beforeAll(async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(START);
   process.env.F0_ADMIN_TOKEN = ADMIN;
   process.env.F0_INTERNAL_SECRET = GATEWAY;
   delete process.env.F0_OPEN_MODE;
@@ -183,6 +195,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  vi.useRealTimers();
   while (open.length > 0) await open.pop()?.close();
   for (const v of ENV) {
     if (saved[v] === undefined) delete process.env[v];
