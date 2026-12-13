@@ -8,6 +8,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -25,7 +26,10 @@ import (
 // subscription and a bookmark from it, and has nothing that would run a
 // process, open a connection or call an address: no reflect, no
 // //go:linkname or cgo, no DLL or procedure built other than by those two
-// calls, and nothing in the directory but Go files. Semgrep's
+// calls or named by a selector of its Name or System, nothing of
+// x/sys/windows but what the binding uses (guardWindowsUses), and nothing
+// in the directory but Go files. It reads syntax only: a guard for the
+// review, not a sandbox. Semgrep's
 // winevt-no-dynamic-dll and winevt-only-wevtapi say the same for the
 // review; this test reads the same code without Semgrep.
 
@@ -122,7 +126,7 @@ func guardDirectivesIn(fset *token.FileSet, f *ast.File) []string {
 }
 
 // guardNames are selectors that load a DLL, look up a module or a
-// procedure by name, or call an address: refused whatever they are
+// procedure by name, call an address or start a process: refused whatever they are
 // selected from, called or taken as a value. NewProc and
 // NewLazySystemDLL are checked on their own (guardFile).
 var guardNames = map[string]bool{
@@ -132,7 +136,25 @@ var guardNames = map[string]bool{
 	"SyscallN": true, "Syscall": true, "Syscall6": true, "Syscall9": true, "Syscall12": true,
 	"Syscall15": true, "Syscall18": true, "RawSyscall": true, "RawSyscall6": true, "RawSyscallN": true,
 	"NewCallback": true, "NewCallbackCDecl": true,
-	"CreateProcess": true, "CreateProcessAsUser": true, "ShellExecute": true, "WinExec": true,
+	"CreateProcess": true, "CreateProcessAsUser": true, "ShellExecute": true, "WinExec": true, "StartProcess": true,
+}
+
+// guardWindowsUses are the only identifiers of golang.org/x/sys/windows the
+// package may select (with LazyProc in guardProcList's form): what the
+// binding uses, and nothing else of the package, so no Socket, Connect,
+// WSAStartup, CreateProcess or any other function that a new use would
+// reach. A new one is added here by name, with a reason.
+var guardWindowsUses = map[string]bool{
+	// The DLL, by its literal name (checked on its own, guardFile).
+	"NewLazySystemDLL": true,
+	// The signal event the subscription sets, and the wait on it.
+	"CreateEvent": true, "ResetEvent": true, "CloseHandle": true, "WaitForSingleObject": true,
+	"Handle": true, "WAIT_OBJECT_0": true, "WAIT_TIMEOUT": true,
+	// The strings handed to the API.
+	"UTF16PtrFromString": true,
+	// The errors the binding tells apart.
+	"Errno": true, "ERROR_NO_MORE_ITEMS": true, "ERROR_INVALID_OPERATION": true, "ERROR_TIMEOUT": true,
+	"ERROR_INSUFFICIENT_BUFFER": true, "ERROR_EVT_QUERY_RESULT_STALE": true, "ERROR_EVT_QUERY_RESULT_INVALID_POSITION": true,
 }
 
 // guardResult is what one file holds: what it may not do, and the
@@ -141,6 +163,12 @@ type guardResult struct {
 	findings []string
 	procs    []string
 	dlls     []string
+}
+
+// isIdent reports whether e is the identifier name (an identifier is never "").
+func isIdent(e ast.Expr, name string) bool {
+	id, ok := e.(*ast.Ident)
+	return ok && id.Name == name
 }
 
 // guardFile reads one file. name is its base name (for the unsafe rule).
@@ -222,6 +250,10 @@ func guardFile(fset *token.FileSet, name string, f *ast.File) guardResult {
 			add(s, "selects %s (what a DLL or a procedure loads: the binding selects none)", sel)
 		case guardTypes[sel] && !procList[s]:
 			add(s, "names %s (allowed only as []*windows.LazyProc{ident, ...})", sel)
+		case guardTypes[sel]:
+			// The binding's list of its procedures.
+		case isIdent(s.X, windowsName) && !guardWindowsUses[sel]:
+			add(s, "uses windows.%s: only %s", sel, strings.Join(slices.Sorted(maps.Keys(guardWindowsUses)), ", "))
 		case guardNames[sel]:
 			add(s, "uses %s", sel)
 		case sel == "NewProc":
@@ -371,6 +403,17 @@ func TestTheBindingGuardRefuses(t *testing.T) {
 		{"proc address", "x.go", `import "golang.org/x/sys/windows"; func f(h windows.Handle) { _, _ = windows.GetProcAddress(h, "WinExec") }`},
 		{"callback", "x.go", `import "golang.org/x/sys/windows"; var _ = windows.NewCallback(nil)`},
 		{"create process", "x.go", `import "golang.org/x/sys/windows"; var _ = windows.CreateProcess`},
+		{"create process as user", "x.go", `import "golang.org/x/sys/windows"; var _ = windows.CreateProcessAsUser`},
+		{"shell execute", "x.go", `import "golang.org/x/sys/windows"; var _ = windows.ShellExecute`},
+		{"socket", "x.go", `import "golang.org/x/sys/windows"; func f() { _, _ = windows.Socket(2, 1, 0) }`},
+		{"connect", "x.go", `import "golang.org/x/sys/windows"; func f(h windows.Handle, sa windows.Sockaddr) { _ = windows.Connect(h, sa) }`},
+		{"wsa startup", "x.go", `import "golang.org/x/sys/windows"; func f(d *windows.WSAData) { _ = windows.WSAStartup(0x202, d) }`},
+		{"any other windows function", "x.go", `import "golang.org/x/sys/windows"; func f() { _, _ = windows.CreateFile(nil, 0, 0, nil, 0, 0, 0) }`},
+		{"any other windows function, aliased", "x.go", `import w "golang.org/x/sys/windows"; var _ = w.OpenProcess`},
+		{"start process", "x.go", `import "os"; func f() { _, _ = os.StartProcess("x", nil, nil) }`},
+		{"start process aliased", "x.go", `import o "os"; var _ = o.StartProcess`},
+		{"exec aliased", "x.go", `import x "os/exec"; var _ = x.Command`},
+		{"exec blank", "x.go", `import _ "os/exec"`},
 		{"reflect", "x.go", `import "reflect"; var _ = reflect.ValueOf`},
 		{"reflect aliased", "x.go", `import r "reflect"; var _ = r.ValueOf`},
 		{"linkname", "x.go", "import _ \"unsafe\"\n//go:linkname loadLibrary golang.org/x/sys/windows.LoadLibrary\nfunc loadLibrary(string) (uintptr, error)"},
