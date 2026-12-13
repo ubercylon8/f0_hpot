@@ -18,7 +18,8 @@
  *     inert text: in its own bidirectional isolate, each invisible character
  *     shown as its code point. A host name with a right-to-left override the
  *     API refuses at enrollment, so none can reach the page.
- * A viewer key sees the same page.
+ * A viewer key sees the same page. Then the ssh agent reports its sensor
+ * failed: the technique and the host lose that decoy until it runs again.
  *
  * The coverage view counts the whole estate, and the other suites leave
  * agents and sensors behind: every count is checked as the change this
@@ -34,6 +35,7 @@ import {
   API,
   CONSOLE,
   agentBeat,
+  agentHeartbeat,
   apiJson,
   assignSensor,
   createKey,
@@ -60,12 +62,13 @@ const REVIEW_MEMO = `e2e coverage review ${RUN}`;
 // Long past: the review list is oldest first, so this token is near its top.
 const REVIEW_AT = "2001-01-01T00:00:00.000Z";
 const SSH_TECHNIQUE = "T1021.004";
-// What an attacker could name a host: right-to-left letters that reorder
-// the digits after them, then a Hangul filler (U+3164) and a Braille blank
-// (U+2800), which show as nothing. The API takes all three in a hostname.
-const HOSTILE_BASE = `a-e2e-cov-${RUN}-גיבוי-1.2ㅤ⠀`;
+// What an attacker could name a host: right-to-left letters (Hebrew) that
+// reorder the digits after them, then a Hangul filler (U+3164) and a Braille
+// blank (U+2800), which show as nothing. The API takes all three in a
+// hostname. Each is written by its escape, so this source hides nothing.
+const RTL_LETTERS = "\u05D2\u05D9\u05D1\u05D5\u05D9";
+const HOSTILE_BASE = `a-e2e-cov-${RUN}-${RTL_LETTERS}-1.2\u3164\u2800`;
 const HIDDEN = ["U+3164", "U+2800"];
-const RTL_LETTERS = "גיבוי";
 
 async function check(name, fn) {
   try {
@@ -149,11 +152,16 @@ try {
   }
   if (!(await assignSensor(withSensor.agentId, "ssh"))) throw new Error("the ssh sensor was saved without a token");
   // A heartbeat records the address each beats from: inside NET.
-  await agentBeat(withSensor);
+  const firstBeat = await agentBeat(withSensor);
   await agentBeat(hostile);
   const hostileName = (await apiJson(`/api/v1/agents/${hostile.agentId}`)).hostname;
 
   const after = await coverage();
+  // The hosts without a decoy are a list capped at 200, by host name. This suite's names sort
+  // before every other suite's ("a-…"), so only many earlier runs of it on one database can push
+  // this run's host out; then the page cannot show it either, and its row checks are skipped.
+  const hostileListed = after.hosts.without.some((h) => h.agentId === hostile.agentId);
+  const withoutCapped = after.hosts.without.length < after.hosts.withoutTotal;
 
   browser = await launchBrowser();
   const page = await loginPage(browser);
@@ -192,7 +200,7 @@ try {
   });
 
   await check("a host with no sensor is listed among the hosts without a decoy and the agents with no enabled sensor", async () => {
-    if (!after.hosts.without.some((h) => h.agentId === hostile.agentId)) throw new Error("the API does not list it without a decoy");
+    if (!hostileListed && !withoutCapped) throw new Error("the API does not list it without a decoy");
     if (after.hosts.without.some((h) => h.agentId === withSensor.agentId)) throw new Error("the API lists the ssh agent without a decoy");
     if (after.hosts.total !== before.hosts.total + 2 || after.hosts.withDecoy !== before.hosts.withDecoy + 1) {
       throw new Error(
@@ -202,10 +210,16 @@ try {
     }
     const card = page.getByTestId("coverage-hosts");
     await openLists(card);
-    const row = hostileRow(page);
-    await row.waitFor();
-    const href = await row.getByRole("link").getAttribute("href");
-    if (href !== `/agents?agent=${encodeURIComponent(hostile.agentId)}`) throw new Error(`the host links to ${href}`);
+    if (hostileListed) {
+      const row = hostileRow(page);
+      await row.waitFor();
+      const href = await row.getByRole("link").getAttribute("href");
+      if (href !== `/agents?agent=${encodeURIComponent(hostile.agentId)}`) throw new Error(`the host links to ${href}`);
+      // Seen a moment ago: not stale.
+      if ((await row.getAttribute("data-stale")) !== "false" || (await row.getByTestId("coverage-host-stale").count()) !== 0) {
+        throw new Error("a host that just beat is marked stale");
+      }
+    }
     if ((await page.getByTestId("coverage-host").filter({ hasText: sshHost }).count()) !== 0) {
       throw new Error("the ssh agent is listed without a decoy");
     }
@@ -264,14 +278,15 @@ try {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         enrollment_token: (await apiJson("/api/v1/agent-bootstrap")).enrollmentToken,
-        hostname: uniqueHostname(`e2e-cov-‮gpj.exe-${RUN}`),
+        hostname: uniqueHostname(`e2e-cov-\u202Egpj.exe-${RUN}`),
         platform: "linux/amd64",
         version: "1.4.2",
       }),
     }, 10);
     if (refused.status !== 400) throw new Error(`a hostname with U+202E was answered ${refused.status}, not 400`);
-    if (!hostileName.includes("ㅤ") || !hostileName.includes(RTL_LETTERS)) throw new Error("the API changed the hostname");
+    if (!hostileName.includes("\u3164") || !hostileName.includes(RTL_LETTERS)) throw new Error("the API changed the hostname");
 
+    if (!hostileListed) throw new Error("the host is past the API's capped list of hosts without a decoy: not on the page");
     await coverageAt(page);
     await openLists(page.getByTestId("coverage-hosts"));
     const row = hostileRow(page);
@@ -281,10 +296,10 @@ try {
     const shown = (await isolate.textContent()) ?? "";
     const missing = HIDDEN.filter((cp) => !shown.includes(cp));
     if (missing.length > 0) throw new Error(`${missing.join(", ")} not shown in "${shown}"`);
-    if (/[ㅤ⠀]/.test(shown)) throw new Error("an invisible character is on the page as itself");
+    if (/[\u3164\u2800]/u.test(shown)) throw new Error("an invisible character is on the page as itself");
     if (!shown.includes(`${RTL_LETTERS}-1.2`)) throw new Error(`the letters are not in their stored order: "${shown}"`);
     const body = await page.locator("body").innerText();
-    if (/[ㅤ⠀‮]/.test(body)) throw new Error("an invisible character is on the page as itself");
+    if (/[\u3164\u2800\u202E]/u.test(body)) throw new Error("an invisible character is on the page as itself");
   });
 
   await check("a viewer key sees the page", async () => {
@@ -300,7 +315,7 @@ try {
       await coverageAt(v);
       if ((await techniqueRow(v, SSH_TECHNIQUE).getAttribute("data-covered")) !== "true") throw new Error("T1021.004 is not covered");
       await openLists(v.getByTestId("coverage-hosts"));
-      await hostileRow(v).waitFor();
+      if (hostileListed) await hostileRow(v).waitFor();
       await networkRow(v).getByText(NET_LABEL, { exact: true }).waitFor();
       await openLists(v.getByTestId("coverage-review"));
       await v.getByTestId("coverage-review-token").filter({ hasText: reviewToken.id }).waitFor();
@@ -310,6 +325,39 @@ try {
     } finally {
       await ctx.close();
     }
+  });
+
+  await check("a sensor its agent reports as failed covers nothing: its host loses its decoy until it runs again", async () => {
+    const sensor = firstBeat.sensors?.find((x) => x.kind === "ssh");
+    if (!sensor) throw new Error("no ssh sensor in the heartbeat answer");
+    const reportState = (state) =>
+      agentHeartbeat(withSensor, [{ id: sensor.id, kind: "ssh", state, ...(state === "failed" ? { error: `e2e coverage ${RUN}` } : {}), panics: 0 }]);
+    await reportState("failed");
+    const failed = await coverage();
+    const was = techniqueOf(after, SSH_TECHNIQUE);
+    const now = techniqueOf(failed, SSH_TECHNIQUE);
+    if (now.hosts !== was.hosts - 1 || now.sensors !== was.sensors - 1) {
+      throw new Error(`hosts ${was.hosts} → ${now.hosts}, sensors ${was.sensors} → ${now.sensors}: one fewer of each was expected`);
+    }
+    if (failed.hosts.withDecoy !== after.hosts.withDecoy - 1) {
+      throw new Error(`hosts with a decoy ${after.hosts.withDecoy} → ${failed.hosts.withDecoy}: one fewer was expected`);
+    }
+    // Still an enabled sensor: the agent was told to run it.
+    if (failed.agentsWithoutEnabledSensor.some((h) => h.agentId === withSensor.agentId)) throw new Error("the agent is listed with no enabled sensor");
+    const listed = failed.hosts.without.find((h) => h.agentId === withSensor.agentId);
+    if (listed) {
+      if (listed.stale !== false) throw new Error("the API marks the agent stale");
+      await coverageAt(page);
+      await openLists(page.getByTestId("coverage-hosts"));
+      const row = page.getByTestId("coverage-host").filter({ hasText: sshHost });
+      await row.waitFor();
+      if ((await row.getAttribute("data-stale")) !== "false") throw new Error("the page marks the agent stale");
+    } else if (failed.hosts.without.length === failed.hosts.withoutTotal) {
+      throw new Error("the API does not list the agent without a decoy");
+    }
+    await reportState("running");
+    const back = techniqueOf(await coverage(), SSH_TECHNIQUE);
+    if (back.hosts !== was.hosts) throw new Error(`running again, hosts ${back.hosts}, not ${was.hosts}`);
   });
 } catch (err) {
   report("setup", false, err instanceof Error ? err.message : String(err));
