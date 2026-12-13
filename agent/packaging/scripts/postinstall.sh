@@ -15,7 +15,8 @@ set -e
 
 unit=f0-deception-agent
 bin=/usr/bin/f0-deception-agent
-enroll_file=/etc/f0-deception-agent/enroll.env
+conf_dir=/etc/f0-deception-agent
+enroll_file=$conf_dir/enroll.env
 state_file=/root/.f0-deception/agent.yaml
 installer_unit=/etc/systemd/system/f0-deception-agent.service
 
@@ -35,8 +36,19 @@ say() { echo "f0-deception-agent: $*"; }
 systemd_running() { [ -d /run/systemd/system ]; }
 
 retry_hint() {
-	say "to enrol, run as root: HOME=/root $bin --enroll-file $enroll_file && rm -f $enroll_file && systemctl enable --now $unit"
+	if [ -n "$installer" ]; then
+		say "to enrol, run as root: HOME=/root $bin --enroll-file $enroll_file && rm -f $enroll_file"
+	else
+		say "to enrol, run as root: HOME=/root $bin --enroll-file $enroll_file && rm -f $enroll_file && systemctl enable --now $unit"
+	fi
 }
+
+# The operator's tooling may have made the directory before the package
+# did; dpkg keeps an existing directory's owner and mode.
+if [ -d "$conf_dir" ]; then
+	chown 0:0 "$conf_dir"
+	chmod 0700 "$conf_dir"
+fi
 
 # The unit file is new or changed.
 if systemd_running; then
@@ -44,8 +56,12 @@ if systemd_running; then
 fi
 
 # The one-line installer's unit (f0-deception-agent --install) is in
-# /etc/systemd/system, which takes precedence over the packaged unit.
+# /etc/systemd/system, which takes precedence over the packaged unit. The
+# service of that name is then the installer's, and this script never
+# starts, restarts or enables it.
+installer=
 if [ -e "$installer_unit" ]; then
+	installer=yes
 	say "$installer_unit, written by the one-line installer (--install), overrides the packaged unit: the service runs the binary that file names, not $bin"
 	say "to switch to the package, run as root: f0-deception-agent --uninstall, then systemctl enable --now $unit (the agent's state in /root/.f0-deception is kept)"
 fi
@@ -57,13 +73,13 @@ if [ -e "$state_file" ]; then
 		rm -f "$enroll_file"
 		say "the agent is already enrolled; removed $enroll_file without using it"
 	fi
-	if [ -n "$upgrade" ] && systemd_running; then
+	if [ -n "$upgrade" ] && [ -z "$installer" ] && systemd_running; then
 		# Restarts the service only if it is running.
 		systemctl try-restart "$unit" || say "systemctl try-restart $unit failed"
 	fi
 	if ! systemd_running; then
 		say "systemd is not running: start $bin --package-managed with this host's init system"
-	elif [ ! -e "$installer_unit" ] && ! systemctl is-enabled --quiet "$unit" 2>/dev/null; then
+	elif [ -z "$installer" ] && ! systemctl is-enabled --quiet "$unit" 2>/dev/null; then
 		say "the agent is enrolled; to start it, run as root: systemctl enable --now $unit"
 	fi
 	exit 0
@@ -75,7 +91,9 @@ if [ -e "$enroll_file" ]; then
 	if HOME=/root "$bin" --enroll-file "$enroll_file"; then
 		rm -f "$enroll_file"
 		say "enrolled; removed $enroll_file"
-		if systemd_running; then
+		if [ -n "$installer" ]; then
+			say "the service was not started: $installer_unit is the one-line installer's (see above)"
+		elif systemd_running; then
 			systemctl enable --now "$unit" || say "systemctl enable --now $unit failed; see systemctl status $unit"
 		else
 			say "systemd is not running: start $bin --package-managed with this host's init system"

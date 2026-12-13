@@ -8,11 +8,13 @@
 # dpkg's purge removes /etc/f0-deception-agent and the agent's state,
 # /root/.f0-deception. The state's keys/host-writes.json lists the files the
 # agent wrote on this host (breadcrumbs, deployments, planted credentials):
-# this script counts them and never deletes them. rpm has no purge, so an
-# erase keeps the state.
+# this script counts them and never deletes them. Beside the one-line
+# installer's unit, whose agent uses the same state, purge keeps the state.
+# rpm has no purge, so an erase keeps the state.
 set -e
 
 conf_dir=/etc/f0-deception-agent
+installer_unit=/etc/systemd/system/f0-deception-agent.service
 state_dir=/root/.f0-deception
 host_writes=$state_dir/keys/host-writes.json
 
@@ -41,6 +43,14 @@ remove)
 	;;
 purge)
 	daemon_reload
+	if [ -e "$installer_unit" ]; then
+		# The one-line installer's service, left running by preremove, uses
+		# the same state: removing it would cost that agent its identity
+		# and its record of the files it wrote.
+		rm -rf "$conf_dir"
+		say "purged $conf_dir; $state_dir is kept: $installer_unit (the one-line installer's) runs an agent that uses it"
+		exit 0
+	fi
 	n=$(listed)
 	if [ "$n" -gt 0 ]; then
 		say "WARNING: $host_writes lists $n files the agent wrote on this host; they are not deleted and stay where they are"
