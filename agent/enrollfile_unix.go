@@ -11,8 +11,9 @@ import (
 	"syscall"
 )
 
-// enrollOpenFlags: a link swapped in after the Lstat is not followed, and a
-// FIFO does not block the open.
+// enrollOpenFlags are defence in depth against a swap between the Lstat
+// and the open, which readEnrollFileBytes's Lstat check already backs: a
+// link swapped in is not followed, and a FIFO does not block the open.
 const enrollOpenFlags = syscall.O_NOFOLLOW | syscall.O_NONBLOCK
 
 // checkEnrollFileAccess applies enrollFileAccess to the opened file.

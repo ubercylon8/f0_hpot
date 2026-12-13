@@ -226,7 +226,9 @@ func TestEnrollFileAccessNamesTheOwnerAndTheMode(t *testing.T) {
 
 // --server and the file's F0_AGENT_SERVER: either one, or both the same.
 func TestEnrollServer(t *testing.T) {
-	const a, b = "https://console.example.test", "https://other.example.test"
+	// Userinfo in a URL would be a secret in the log: a refusal names no
+	// server.
+	const a, b = "https://u:pw@console.example.test", "https://other.example.test"
 	cases := []struct {
 		flag, file, want string
 		refused          string
@@ -242,6 +244,9 @@ func TestEnrollServer(t *testing.T) {
 		if c.refused != "" {
 			if err == nil || !strings.Contains(err.Error(), c.refused) {
 				t.Errorf("--server %q, file %q: %q, %v; want a refusal saying %q", c.flag, c.file, got, err, c.refused)
+			}
+			if err != nil && (strings.Contains(err.Error(), "example.test") || strings.Contains(err.Error(), "pw")) {
+				t.Errorf("the refusal %q names a server", err)
 			}
 			continue
 		}

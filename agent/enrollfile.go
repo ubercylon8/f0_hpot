@@ -64,9 +64,11 @@ func readEnrollFileBytes(path string) ([]byte, error) {
 	if !named.Mode().IsRegular() {
 		return nil, errors.New("is not a regular file")
 	}
-	// enrollOpenFlags keep a link or a FIFO swapped in since the Lstat from
-	// being followed or blocking the open (Unix); what was opened must be
-	// what was checked.
+	// Defence in depth against a file swapped in between the Lstat and the
+	// open (the Lstat above already refuses a link or anything not a
+	// regular file at the path): enrollOpenFlags keep a link from being
+	// followed and a FIFO from blocking the open (Unix), and SameFile below
+	// makes what was opened what was checked.
 	f, err := os.OpenFile(path, os.O_RDONLY|enrollOpenFlags, 0)
 	if err != nil {
 		return nil, pathErr(err)
@@ -189,7 +191,8 @@ func enrollValueProblem(v string) string {
 func enrollServer(flagServer, fileServer string) (string, error) {
 	switch {
 	case flagServer != "" && fileServer != "" && flagServer != fileServer:
-		return "", fmt.Errorf("--server %s and the enroll file's %s %s differ; give one of them, or the same in both", flagServer, enrollKeyServer, fileServer)
+		// Neither is named: a URL may carry userinfo.
+		return "", fmt.Errorf("--server and the enroll file's %s differ; give one of them, or the same in both", enrollKeyServer)
 	case flagServer != "":
 		return flagServer, nil
 	case fileServer != "":

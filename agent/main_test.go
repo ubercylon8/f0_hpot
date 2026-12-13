@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -1209,8 +1210,10 @@ func isSelector(e ast.Expr, pkg, name string) bool {
 }
 
 // Review Focus 4: a package-managed agent never self-updates. The package
-// manager owns its binary: it asks for no manifest, so it downloads
-// nothing, and says why once.
+// manager owns its binary: once --package-managed is parsed, the update
+// check asks for no manifest, so it downloads nothing, and says why once.
+// The flag is parsed as main parses it, and the check is the loop's own:
+// it holds no state of its own that a caller could leave unset.
 func TestAPackageManagedAgentNeverSelfUpdates(t *testing.T) {
 	pub, _, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -1219,7 +1222,7 @@ func TestAPackageManagedAgentNeverSelfUpdates(t *testing.T) {
 	origKey := update.UpdatePublicKey
 	update.UpdatePublicKey = base64.StdEncoding.EncodeToString(pub)
 	t.Cleanup(func() { update.UpdatePublicKey = origKey })
-	update.SetVersion("1.0.0") // runAgent sets it; no test here depends on another value
+	t.Cleanup(func() { setPackageManaged(false) })
 
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1231,8 +1234,17 @@ func TestAPackageManagedAgentNeverSelfUpdates(t *testing.T) {
 	self := filepath.Join(t.TempDir(), "agent") // nothing gets as far as replacing it
 	logs := captureLog(t)
 
-	// The control: an agent not managed by a package asks for the manifest.
-	free := selfUpdate{}
+	parse := func(args ...string) {
+		t.Helper()
+		if _, err := parseFlags(flag.NewFlagSet("f0-deception-agent", flag.ContinueOnError), args); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The control: without the flag the check asks for the manifest (a
+	// 404, so nothing is applied).
+	parse("--server", "https://console.example.test")
+	var free selfUpdate
 	if free.check(manifest, self) {
 		t.Fatal("a 404 manifest asked for a restart")
 	}
@@ -1242,7 +1254,8 @@ func TestAPackageManagedAgentNeverSelfUpdates(t *testing.T) {
 	hits.Store(0)
 	logs.Reset()
 
-	managed := selfUpdate{packageManaged: true}
+	parse("--package-managed")
+	var managed selfUpdate
 	for range 3 {
 		if managed.check(manifest, self) {
 			t.Fatal("a package-managed agent asked for a restart")
@@ -1256,15 +1269,20 @@ func TestAPackageManagedAgentNeverSelfUpdates(t *testing.T) {
 	}
 }
 
+// updaters are the update package's functions that replace the agent's
+// binary.
+var updaters = []string{"FetchAndApply", "Apply"}
+
 // The loop updates only through selfUpdate.check: no other call of the
-// updater in the agent's own code can bypass --package-managed.
+// updater in the agent's own code, nor a method of the same name on
+// another type, can bypass --package-managed.
 func TestOnlySelfUpdateCheckAppliesAnUpdate(t *testing.T) {
 	files, err := filepath.Glob("*.go")
 	if err != nil {
 		t.Fatal(err)
 	}
 	fset := token.NewFileSet()
-	calls := 0
+	calls := map[string]int{}
 	for _, name := range files {
 		if strings.HasSuffix(name, "_test.go") {
 			continue
@@ -1277,20 +1295,39 @@ func TestOnlySelfUpdateCheckAppliesAnUpdate(t *testing.T) {
 			fn, _ := d.(*ast.FuncDecl)
 			ast.Inspect(d, func(n ast.Node) bool {
 				call, ok := n.(*ast.CallExpr)
-				if !ok || !isSelector(call.Fun, "update", "FetchAndApply") {
+				if !ok {
 					return true
 				}
-				calls++
-				if fn == nil || fn.Name.Name != "check" || fn.Recv == nil {
-					t.Errorf("%s: update.FetchAndApply is called outside selfUpdate.check", fset.Position(call.Pos()))
+				for _, u := range updaters {
+					if !isSelector(call.Fun, "update", u) {
+						continue
+					}
+					calls[u]++
+					if !isSelfUpdateCheck(fn) {
+						t.Errorf("%s: update.%s is called outside selfUpdate.check", fset.Position(call.Pos()), u)
+					}
 				}
 				return true
 			})
 		}
 	}
-	if calls != 1 {
-		t.Fatalf("%d calls of update.FetchAndApply, want 1", calls)
+	if calls["FetchAndApply"] != 1 {
+		t.Fatalf("%d calls of update.FetchAndApply, want 1", calls["FetchAndApply"])
 	}
+}
+
+// isSelfUpdateCheck reports whether fn is the method check of selfUpdate
+// (on the value or a pointer).
+func isSelfUpdateCheck(fn *ast.FuncDecl) bool {
+	if fn == nil || fn.Name.Name != "check" || fn.Recv == nil || len(fn.Recv.List) != 1 {
+		return false
+	}
+	typ := fn.Recv.List[0].Type
+	if star, ok := typ.(*ast.StarExpr); ok {
+		typ = star.X
+	}
+	id, ok := typ.(*ast.Ident)
+	return ok && id.Name == "selfUpdate"
 }
 
 // --package-managed: the package owns the service, so --install and

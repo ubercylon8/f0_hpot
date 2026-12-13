@@ -31,9 +31,39 @@ var version = "0.1.0-dev"
 
 // packageManaged is --package-managed: a deb, rpm or MSI installed this
 // agent, and its package manager owns the binary and the service. The
-// agent then never self-updates (selfUpdate), and --install and
-// --uninstall are refused.
+// agent then never self-updates (selfUpdate.check reads it), and --install
+// and --uninstall are refused. It is set in one place, parseFlags, before
+// anything reads it; tests reset it with setPackageManaged.
 var packageManaged bool
+
+// setPackageManaged sets packageManaged: called by parseFlags, and tests.
+func setPackageManaged(v bool) { packageManaged = v }
+
+// agentFlags are the command line's flags but --package-managed, which
+// parseFlags keeps in packageManaged.
+type agentFlags struct {
+	server, enrollToken, enrollFile string
+	install, uninstall, showVersion bool
+}
+
+// parseFlags parses args with fs, and sets packageManaged from
+// --package-managed.
+func parseFlags(fs *flag.FlagSet, args []string) (agentFlags, error) {
+	var f agentFlags
+	var managed bool
+	fs.StringVar(&f.server, "server", "", "console API base URL (enrollment)")
+	fs.StringVar(&f.enrollToken, "enroll", "", "one-time enrollment token (enrollment)")
+	fs.StringVar(&f.enrollFile, "enroll-file", "", "enroll with the server and one-time token in this KEY=VALUE file (F0_AGENT_SERVER, F0_AGENT_ENROLL_TOKEN) and exit, or with --install go on to install the service")
+	fs.BoolVar(&f.install, "install", false, "install as a system service")
+	fs.BoolVar(&f.uninstall, "uninstall", false, "remove the system service")
+	fs.BoolVar(&managed, "package-managed", false, "installed by a package: never self-update; --install and --uninstall are refused")
+	fs.BoolVar(&f.showVersion, "version", false, "print the version and the embedded update key fingerprint, then exit")
+	if err := fs.Parse(args); err != nil {
+		return agentFlags{}, err
+	}
+	setPackageManaged(managed)
+	return f, nil
+}
 
 // processStart is when this process started: the decoy epoch when none is
 // stored (openKeys).
@@ -54,30 +84,24 @@ func updateKeyLine() string {
 
 func main() {
 	log.SetFlags(log.LstdFlags | log.LUTC)
-	serverURL := flag.String("server", "", "console API base URL (enrollment)")
-	enrollToken := flag.String("enroll", "", "one-time enrollment token (enrollment)")
-	enrollFile := flag.String("enroll-file", "", "enroll with the server and one-time token in this KEY=VALUE file (F0_AGENT_SERVER, F0_AGENT_ENROLL_TOKEN) and exit, or with --install go on to install the service")
-	install := flag.Bool("install", false, "install as a system service")
-	uninstall := flag.Bool("uninstall", false, "remove the system service")
-	flag.BoolVar(&packageManaged, "package-managed", false, "installed by a package: never self-update; --install and --uninstall are refused")
-	showVersion := flag.Bool("version", false, "print the version and the embedded update key fingerprint, then exit")
-	flag.Parse()
+	// flag.CommandLine exits on a parse error, after printing the usage.
+	opts, _ := parseFlags(flag.CommandLine, os.Args[1:])
 
-	if *showVersion {
+	if opts.showVersion {
 		fmt.Printf("version %s\nupdate-key %s\n", version, updateKeyLine())
 		return
 	}
 
 	switch {
-	case *enrollToken != "" && *enrollFile != "":
+	case opts.enrollToken != "" && opts.enrollFile != "":
 		log.Fatal("--enroll and --enroll-file cannot be used together")
-	case packageManaged && *install:
+	case packageManaged && opts.install:
 		log.Fatal("this agent is installed by a package; its service is managed by the package")
-	case packageManaged && *uninstall:
+	case packageManaged && opts.uninstall:
 		log.Fatal("this agent is installed by a package; remove the package")
 	}
 
-	if *uninstall {
+	if opts.uninstall {
 		if err := uninstallService(); err != nil {
 			log.Fatalf("uninstall: %v", err)
 		}
@@ -87,11 +111,11 @@ func main() {
 
 	// The enrol file is read before the state directory is touched: a file
 	// refused leaves the host as it was.
-	server, token := *serverURL, *enrollToken
-	if *enrollFile != "" {
-		fileServer, fileToken, err := readEnrollFile(*enrollFile)
+	server, token := opts.server, opts.enrollToken
+	if opts.enrollFile != "" {
+		fileServer, fileToken, err := readEnrollFile(opts.enrollFile)
 		if err == nil {
-			server, err = enrollServer(*serverURL, fileServer)
+			server, err = enrollServer(opts.server, fileServer)
 		}
 		if err != nil {
 			log.Fatalf("enrollment: %v", err)
@@ -126,7 +150,7 @@ func main() {
 		log.Printf("enrolled as %s; state saved", id)
 	}
 
-	if *install {
+	if opts.install {
 		if !state.Enrolled() {
 			log.Fatal("--install requires prior enrollment (--server/--enroll)")
 		}
@@ -140,7 +164,7 @@ func main() {
 	// An enrolment from a file is a step of an install (a package's script,
 	// an MSI's custom action), which goes on only once it has finished: the
 	// agent itself is started by the service.
-	if *enrollFile != "" {
+	if opts.enrollFile != "" {
 		return
 	}
 
@@ -220,7 +244,7 @@ func runAgent(ctx context.Context, state config.State) {
 		self = os.Args[0]
 	}
 	update.CleanupOld(self)
-	updates := selfUpdate{packageManaged: packageManaged}
+	var updates selfUpdate
 
 	poll := 60 * time.Second
 	var currentSpecs []api.SensorSpec
@@ -302,14 +326,13 @@ func runAgent(ctx context.Context, state config.State) {
 // and a binary replaced behind it would no longer be the one the package
 // database lists (nor, under ProtectSystem, one the agent may write).
 type selfUpdate struct {
-	packageManaged bool
-	said           bool // that updates come from the package manager
+	said bool // that updates come from the package manager
 }
 
 // check applies the update the manifest at manifestURL offers, if any, to
 // the binary self, and says whether the agent is to restart into it.
 func (u *selfUpdate) check(manifestURL, self string) (restart bool) {
-	if u.packageManaged {
+	if packageManaged {
 		if !u.said {
 			u.said = true
 			log.Print("self-update: off; this agent is installed by a package, and updates come from the package manager")
