@@ -122,6 +122,13 @@ func main() {
 		}
 		token = fileToken
 	}
+	// Every enrolment, from --enroll or a file, goes to https or loopback
+	// only (enrollserver.go), checked before the state is touched.
+	if token != "" && server != "" {
+		if err := checkEnrollServer(server); err != nil {
+			log.Fatalf("enrollment: %v", err)
+		}
+	}
 
 	state, err := config.Load()
 	if err != nil {
@@ -170,6 +177,9 @@ func main() {
 
 	if !state.Enrolled() {
 		log.Fatal("not enrolled; run with --server <url> --enroll <token>")
+	}
+	if w := storedServerWarning(state.ServerURL); w != "" {
+		log.Print(w)
 	}
 
 	if procs, why := agentProcs(runtime.NumCPU(), runtime.GOMAXPROCS(0), os.Getenv("GOMAXPROCS")); procs > 0 {

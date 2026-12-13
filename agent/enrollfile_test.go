@@ -407,6 +407,32 @@ func TestEnrollFileFlag(t *testing.T) {
 		}
 	})
 
+	// The token, and every request after it the agent key, would cross a
+	// network in clear: refused before anything is read or sent.
+	t.Run("refuses http to a host that is not loopback, on both paths", func(t *testing.T) {
+		const lan = "http://user:pw-sentinel@192.0.2.1:8080"
+		for _, args := range [][]string{
+			{"--server", lan, "--enroll-file", file(t, tokenOnly)},
+			{"--enroll-file", file(t, "F0_AGENT_SERVER=http://192.0.2.1:8080\nF0_AGENT_ENROLL_TOKEN="+sentinelToken+"\n")},
+			{"--server", lan, "--enroll", sentinelToken},
+		} {
+			home := t.TempDir()
+			before := len(console.sent())
+			run := runBuiltAgent(t, bin, home, args...)
+			run.failedWith(t, "https", "loopback")
+			if len(console.sent()) != before {
+				t.Fatalf("%q: it enrolled anyway", args)
+			}
+			if _, err := os.Lstat(filepath.Join(home, ".f0-deception")); err == nil {
+				t.Fatalf("%q: a refused server still created the state directory", args)
+			}
+			assertNoToken(t, run.stderr)
+			if strings.Contains(run.stderr, "pw-sentinel") || strings.Contains(run.stderr, "192.0.2.1") {
+				t.Fatalf("%q: the refusal repeats the URL: %s", args, run.stderr)
+			}
+		}
+	})
+
 	t.Run("refuses a file without a server when --server is not given", func(t *testing.T) {
 		runBuiltAgent(t, bin, t.TempDir(), "--enroll-file", file(t, tokenOnly)).failedWith(t, "--server")
 	})

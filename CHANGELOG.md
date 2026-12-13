@@ -720,6 +720,16 @@ back.
     Nothing in the database changes: incidents' techniques are worked
     out when they are read, so incidents stored before the upgrade show
     them too, and the alerts table keeps each alert's as it was queued.
+59. **An agent enrols only over https, or over http to its own loopback
+    address.** `--server` with `--enroll`, `--enroll-file`, a package's
+    postinstall and the MSI refuse a server URL that is not `https://`
+    unless its host is `127.0.0.0/8`, `::1` or `localhost`, and one that
+    holds a user name or password, before the token is read or sent, so
+    neither the token nor the agent key crosses a network in clear. A
+    lab that enrols over http on a LAN must put the console behind
+    https first. An agent enrolled already over http to another host
+    keeps running after the upgrade and logs one warning at each start;
+    enrol it again over https to stop it.
 
 #### Encrypting secrets at rest
 
