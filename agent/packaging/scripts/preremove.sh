@@ -4,8 +4,8 @@
 #
 # Before the package's files are removed: dpkg's prerm (remove, or upgrade
 # <new version>) and rpm's %preun (0 on an erase, 1 or more on an upgrade).
-# Only a removal stops the service; an upgrade leaves it to postinstall's
-# try-restart.
+# Only a removal stops the service, and only the package's own; an upgrade
+# leaves it to postinstall's try-restart.
 set -e
 
 unit=f0-deception-agent
@@ -18,11 +18,14 @@ esac
 
 say() { echo "f0-deception-agent: $*"; }
 
+# The one-line installer's unit overrides the packaged one, so the service
+# by this name is the installer's, running a binary outside the package:
+# not the package's to stop.
+if [ -e "$installer_unit" ]; then
+	say "$installer_unit exists: the one-line installer's service was left as it was"
+	exit 0
+fi
+
 if [ -d /run/systemd/system ]; then
 	systemctl disable --now "$unit" || say "systemctl disable --now $unit failed"
-	if [ -e "$installer_unit" ]; then
-		# That unit overrides the packaged one, so it is the service just
-		# stopped. It runs a binary outside the package.
-		say "stopped and disabled the service of $installer_unit (the one-line installer's); to run it again: systemctl enable --now $unit"
-	fi
 fi

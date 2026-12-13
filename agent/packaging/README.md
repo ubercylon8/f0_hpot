@@ -14,7 +14,7 @@ make packages VERSION=v1.2.3 NFPM=<dir>/nfpm
 | `nfpm.yaml` | `/usr/bin/f0-deception-agent`, the unit, and `/etc/f0-deception-agent/` (0700); no token, key or server address |
 | `f0-deception-agent.service` | `/usr/lib/systemd/system/`; runs the agent with `--package-managed` (never self-updates) |
 | `scripts/postinstall.sh` | enrols only from `/etc/f0-deception-agent/enroll.env`, never on an enrolled host; enables the service only after a successful enrolment |
-| `scripts/preremove.sh` | a removal (not an upgrade) disables and stops the service |
+| `scripts/preremove.sh` | a removal (not an upgrade) disables and stops the service, unless the one-line installer's unit (`/etc/systemd/system`) overrides it |
 | `scripts/postremove.sh` | deb purge removes `/etc/f0-deception-agent` and `/root/.f0-deception`, counting (never deleting) the files `keys/host-writes.json` lists; rpm erase keeps the state |
 | `test-in-container.sh` | installs, upgrades, removes and purges a package in containers with `--network none` |
 

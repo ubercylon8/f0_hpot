@@ -16,14 +16,15 @@
 # /run/systemd/system, which is how the scripts decide systemd is running.
 # In both, /usr/bin/systemctl is a stub that records its arguments, so the
 # test sees each systemctl call and that none is made without systemd. The
-# container engine is $CONTAINER_ENGINE, default docker.
+# container engine is $CONTAINER_ENGINE, default docker; $CASES, if set,
+# names the cases to run (default: all).
 #
 # This file also runs inside each container (--inside <case>).
 set -eu
 
 DEBIAN_IMAGE='debian:12-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e'
 ROCKY_IMAGE='rockylinux/rockylinux:9-minimal@sha256:96aef88435673089451d3ca68780d3f68936f19a03b15b685bff54e55b6ef3a5'
-CASES='fresh unreachable enrolled upgrade remove purge'
+CASES=${CASES:-fresh unreachable enrolled upgrade remove remove_beside_installer purge}
 
 die() {
 	echo "test-in-container: $*" >&2
@@ -226,6 +227,23 @@ case_remove() {
 		said "2 files"
 	fi
 	ok "remove leaves no binary or unit, stops the service, keeps the state"
+}
+
+# The one-line installer's unit overrides the packaged one, so the running
+# service is the installer's: removing the package leaves it alone.
+case_remove_beside_installer() {
+	fake_state
+	mkdir -p /etc/systemd/system
+	printf '[Service]\nExecStart=/opt/placeholder/f0-deception-agent-linux-amd64\n' >"$installer_unit"
+	must install
+	: >"$log"
+	must remove
+	[ ! -e "$bin" ] || fail "$bin is left"
+	[ -f "$installer_unit" ] || fail "$installer_unit was removed"
+	state_untouched
+	not_called '^(disable|stop)'
+	said "the one-line installer's service was left as it was"
+	ok "remove beside the one-line installer's unit leaves its service alone"
 }
 
 case_purge() {
