@@ -39,7 +39,7 @@ flowchart TD
         C --> Q[bounded in-memory forward queue<br/>retries until the API answers]
     end
 
-    S[agent sensor] --> SP[on-disk spool<br/>retries until the API answers]
+    S[agent sensor] --> SP[on-disk spool<br/>a captured value's name and length only,<br/>the value held in memory<br/>retries until the API answers]
 
     Q -->|candidate event + eventId| D
     SP -->|agent event + eventId| D
@@ -218,6 +218,20 @@ reads only an object `detail`, so a report whose `detail` is anything else
 (an array, a string, `null`) is refused with `400` before anything is
 stored.
 
+The agent keeps the same two fields off its own disk. Its spool writes a
+trigger with `captured: [{ name, length }]` in their place and holds the
+values in memory under the event's id (`agent/internal/spool/held.go`),
+putting them back into the event at each send and forgetting them once
+the console has answered. A process that exits loses them, and the event
+then goes with each entry marked `lost`. Ingest keeps such an entry from an
+agent key only, as the agent's word: it reveals nothing and, holding no
+value, proves nothing. The reason is the host, not the wire: a honeypot
+host is the place an intruder is most likely to hold root, and a file
+deleted once sent is not overwritten, so a value written there could be
+read back long after the console sealed its own copy. The cost is
+accepted: a value captured just before a restart cannot prove a
+breadcrumb.
+
 **Then, for an agent's event only, attribution.** With the captured values
 still in memory and before the incident's transaction, ingest asks which
 breadcrumb they came from (`apps/api/src/breadcrumbs/attribute.ts`): a
@@ -364,7 +378,7 @@ happened, not the time it finally arrived.
 
 | Where | Holds | Retries | Lost on a crash of that process |
 |---|---|---|---|
-| Agent spool (`agent/internal/spool/`) | One file per trigger under the agent's state directory: at most 10 000 files, 20 MiB, 7 days | 1 s doubling to 60 s, jittered, honouring `Retry-After` | Nothing on disk. Triggers held in the 256-slot memory fallback (when the spool cannot be written) are lost. Beyond the bounds new triggers are dropped and counted per token, and reported as one `spool_overflow` incident per token once the spool drains |
+| Agent spool (`agent/internal/spool/`) | One file per trigger under the agent's state directory: at most 10 000 files, 20 MiB, 7 days; the captured values in memory, at most 10 000 events and 4 MiB | 1 s doubling to 60 s, jittered, honouring `Retry-After` (an agent waiting for approval is answered `403` and keeps retrying) | Nothing on disk, but the captured values: their events are sent with those entries marked `lost`. Triggers held in the 256-slot memory fallback (when the spool cannot be written) are lost. Beyond the bounds new triggers are dropped and counted per token, and reported as one `spool_overflow` incident per token once the spool drains |
 | Gateway forward queue (`apps/gateway/src/forward-queue.ts`) | Memory only: `F0_GATEWAY_QUEUE_MAX` entries (10 000), 16 MiB, 200 per token, 1 hour per entry; half of both reserved for tokens the API has accepted before | 1 s doubling to 30 s, honouring `Retry-After` | Everything queued. On SIGTERM it spends up to 5 s flushing first. Overflow drops the new event and counts it; the count reaches the console in the gateway's 30 s status report and raises `gateway_dropped` |
 | Alert outbox (`apps/api/src/alerts/`) | `alerts` and `alert_deliveries` rows in SQLite, written in the ingest transaction | 5 s, 30 s, 2 min, 10 min, 30 min, then hourly, ±20 %, until `F0_ALERT_MAX_AGE_HOURS` (24) | Nothing. A send interrupted by the crash is sent again on restart, so a receiver can see the same `alertId` twice |
 
@@ -475,7 +489,23 @@ operator changes a honeypot's port in the UI and the change lands on the next
 beat, with no per-host redeploy. It also keeps the map of your detection layout
 in the console rather than in a file sitting on the box an intruder is standing
 on. Decoy files for a share or a shell ride the configuration: a token's file
-goes down by reference and the agent says which bytes it already holds. What a
+goes down by reference and the agent says which bytes it already holds.
+
+An **agent group** is not a second source: a group's profile is written
+into each member's `agent_sensors` rows (`apps/api/src/groups/profile.ts`,
+the rows marked with the group and the profile sensor they come from), so
+the heartbeat, the token bindings, the 64-sensor cap and every save's
+checks read one table, as before groups existed. A group save checks the
+rows every member would have and writes all of them or none
+(`409 member_refused`). A profile holds network honeypots and `file_watch`
+only: what the console makes an agent *write* (planted files, breadcrumbs,
+deployments) and a `winlog` sensor's accounts stay per agent, behind their
+own checks. Each agent's rows carry a version, `agents.sensors_version`,
+raised by every change to them (an own save, a group save, a member add or
+removal, a re-enrollment that disables `winlog`); a save names the version
+it was edited from and is refused `409 sensors_changed` when another change
+came first, so two consoles, or a console and a group, cannot overwrite
+each other unseen. What a
 honeypot must present the same way across restarts (host keys, the RDP
 certificate, seeds) is the exception: it is made on the host and kept in the
 agent's state directory, never sent to the console. One-shot token deployments ride the same channel — pending work goes out on
@@ -521,7 +551,9 @@ timer would never fire.
 Because nothing ends an unattended session sooner, a route that shows a
 secret declares `stepUp: true` (the incident reveal, the breadcrumb reveal,
 a cloud decoy's two downloads, and minting an access key, since a new key
-is a bearer that reveals without being asked). The hook lets a session
+is a bearer that reveals without being asked; and opening an agent's
+re-enrollment window and approving an agent, since the agent's key then
+receives its breadcrumbs' files). The hook lets a session
 through only within 5 minutes of confirming its key, at sign-in or with
 `POST /api/v1/auth/step-up`, which takes the very key the session was
 opened with; otherwise it answers `401 step_up_required` and the console
@@ -581,13 +613,22 @@ alarm), `agent_recovered` when it is heard again, `sensor_failed` when a
 heartbeat reports a sensor failing or panicking, and `agent_report_refused`
 and `agent_enroll_refused` when the binding or the enrollment rule refuses
 someone. Each code and subject alerts at most once an hour.
+`agent_pending_approval` says an agent waits for approval, each hour while
+it waits, at most 10 an hour across all hosts: the host name is chosen by
+whoever holds the enrollment token, and must not buy one alert per name
+it invents. A pending agent is not watched for silence.
 
 ## Agent lifecycle
 
 ```mermaid
 stateDiagram-v2
     [*] --> Enrolling
-    Enrolling --> Active: enrollment token accepted<br/>agent key issued
+    Enrolling --> Active: enrollment token accepted<br/>agent key issued (token approves automatically)
+    Enrolling --> Pending: token holds its agents for approval<br/>agent key issued
+    Pending --> Pending: heartbeat — receives nothing,<br/>reports answered 403 agent_pending
+    Pending --> Active: operator approves (step-up)
+    Pending --> Dormant: operator rejects → agent deleted, HTTP 410
+    Active --> Pending: re-enrolled with a token that holds its agents
     Active --> Active: heartbeat — reports version,<br/>receives sensor config + deployments
     Active --> Updating: signed manifest advertises a newer build
     Updating --> Active: Ed25519 verified, binary replaced, service restarted
@@ -609,6 +650,20 @@ re-enrollment window (`POST /api/v1/agents/:id/reenroll`); inside it, one
 enrollment replaces the key and closes the window. A revoked agent's hostname
 is free again.
 
+**Pending.** An enrollment token says whether the agents it enrolls wait for an
+operator (`approval: required`, the default for a token made in the console) or
+not (`auto`, what tokens made before approval existed were set to, and the
+bootstrap token's default through `F0_ENROLL_APPROVAL`). A waiting agent holds
+its key and its heartbeat keeps it known, but the answer carries no sensor,
+deployment or removal, and its reports are refused `403 agent_pending` and kept
+in its spool. A token is a bearer: anyone who copies it can enroll a host of
+their choosing, and a re-enrollment hands the new key every breadcrumb the agent
+holds. Approval puts a person between the token and what an agent receives, at
+the cost of an unwatched host until someone acts, so it is per token, and
+approving asks what a re-enrollment window asks: a step-up, and
+`credentials:reveal` when breadcrumbs would be delivered. Rejecting deletes the
+agent as retiring does.
+
 Where that state lands is platform-specific, and both cases exist for a
 reason. On **Windows** it is machine-wide (`%PROGRAMDATA%\f0-deception`):
 enrollment is run by the interactive administrator while the service runs as
@@ -625,11 +680,23 @@ enrolled into.
 **Active.** Each heartbeat reports the running version and each sensor's state
 (`running` or `failed`, with its error, and its panic count), and receives the
 poll interval, the sensor set (a breadcrumb arrives as one more
-`planted_credential` sensor), and any pending deployments and removals. The agent restarts its
-sensors only when the delivered set actually differs — and the comparison
-includes each sensor's *config*, not just its kind and enabled flag, because a
-port or path edit changes neither of those and would otherwise leave the host
-running yesterday's configuration while the console displayed today's.
+`planted_credential` sensor, and a group's sensors follow the agent's own), and any pending
+deployments and removals. The agent restarts only the sensors that differ —
+and the comparison includes each sensor's *config*, not just its kind and
+enabled flag, because a port or path edit changes neither of those and would
+otherwise leave the host running yesterday's configuration while the console
+displayed today's. Sensors are matched by **id**, which the console keeps
+across saves (a save names the rows it keeps; only a changed row's state is
+cleared), so a change to one sensor leaves the others' sessions open and their
+panic counts as they were. That is why ids are stable: the earlier API gave
+every row a new id at each save, and an agent matching by id would then have
+restarted everything anyway. Every stop happens before any start, under one
+shared grace, so a port one sensor gives up in a change can be taken by another
+in the same change. A sensor that crashed is retried with a back-off (the next
+heartbeat, then after 2, 4, 8… of them, at most 5 minutes after it ended) even
+when it is delivered unchanged; one that stopped itself after saying why, or
+reports failed while it runs, is left alone. An agent of an earlier release
+still restarts every sensor at any change.
 
 Every file the answer makes the agent write goes through one writer,
 `agent/internal/hostwrite`: created only where nothing is, recorded first in
@@ -926,6 +993,26 @@ the reason, so that it is changed on purpose or not at all.
     `agent/internal/sensors` keeps its ban on `golang.org/x/sys`;
     `agent/internal/winevt` may load `wevtapi.dll` and its six procedures
     only, with no callback, and nothing else of the agent may.
+51. **A group is written into its members' sensor rows, not read beside
+    them.** One table keeps one heartbeat query, one binding rule and one
+    set of checks; the cost is that a group save writes every member's
+    rows, inside one transaction.
+52. **A group carries sensors only.** What the console makes an agent
+    write, and `winlog`'s accounts, are checked per host and audited per
+    host; a profile that planted files would multiply one mistake across
+    every member.
+53. **Every save names the version it was edited from.** Last writer wins
+    was silent; a refused save tells its editor to load the change first.
+54. **An agent restarts only what changed, matched by stable ids.** A
+    restart cuts open sessions, which are the evidence a honeypot exists
+    for.
+55. **An approval-required token holds its agents, and a pending agent
+    receives nothing.** An enrollment token is a bearer, and a
+    re-enrollment receives the agent's breadcrumbs; approval puts a person,
+    with a step-up and `credentials:reveal`, between the two.
+56. **The agent keeps captured values off its disk.** A honeypot host is
+    where an intruder is likeliest to have root; a value lost at a restart
+    proving nothing is the accepted cost.
 
 ## Where to look
 
@@ -939,7 +1026,11 @@ the reason, so that it is changed on purpose or not at all.
 | How are alerts throttled and delivered? | `apps/api/src/alerts/pipeline.ts`, `throttle.ts`, `worker.ts`, `routing.ts` |
 | When is a channel failing, and who is told? | `apps/api/src/alerts/health.ts`, `gateway-monitor.ts` |
 | How does the gateway hold events while the API is down? | `apps/gateway/src/forward-queue.ts`, `status-beacon.ts` |
-| How does an agent hold triggers while the console is unreachable? | `agent/internal/spool/spool.go` |
+| How does an agent hold triggers while the console is unreachable? | `agent/internal/spool/spool.go`; captured values `held.go` |
+| Which sensors does an agent restart on a change? | `agent/internal/sensors/sensors.go` (`Apply`, `SpecKey`) |
+| How does a group reach its members, and what refuses it? | `apps/api/src/groups/profile.ts`, `apps/api/src/routes/agent-groups.ts` |
+| How is a sensor save versioned, and which rows does it keep? | `apps/api/src/sensor-save.ts` |
+| When does an agent wait for approval? | `apps/api/src/routes/agents.ts` (enroll, heartbeat, approve, reject), `routes/enrollment.ts` |
 | What does an agent do on each beat? | `agent/main.go`, `apps/api/src/routes/agents.ts` |
 | Who is this request, and may it do this? | `apps/api/src/principal.ts`, `route-access.ts`, `packages/shared/src/security.ts` |
 | How do sessions and the cross-site rule work? | `apps/api/src/sessions.ts` |

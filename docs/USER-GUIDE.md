@@ -52,7 +52,8 @@ focuses the search box).
 
 **Confirming your key (step-up).** Showing a secret (a captured
 credential, a breadcrumb's password, a cloud decoy's module or credentials
-file), creating an access key or allowing an agent's re-enrollment needs
+file), creating an access key, allowing an agent's re-enrollment or
+approving an agent that waits for approval needs
 your session to have confirmed its access key within the last 5 minutes.
 Signing in confirms it; after that the console asks "Confirm your access
 key", naming what you were doing, when you next do one of those things,
@@ -67,7 +68,9 @@ asked.
 - **Dashboard** – posture at a glance: unacknowledged/24h/7d counters,
   active tokens, agents online, 30-day incident timeline, severity mix,
   incidents by token type, top source IPs and countries, token
-  leaderboard, and a live recent-incidents feed.
+  leaderboard (the six tokens with the most hits, over every token), a
+  live recent-incidents feed, and what needs attention (among it
+  "<n> agent(s) waiting for approval").
 - **Tokens** – searchable/filterable table. **New token** opens a dialog
   (type picker + per-type config) that hands you the artifacts to plant.
   Click any row for the detail drawer: artifacts (copy/download),
@@ -164,8 +167,26 @@ asked.
   is then kept, never deleted; its start cannot change once it has begun.
   At most 100 can be scheduled or active at once. Every role can see this
   page; changing it needs `channels:write` (operator or admin).
-- **Agents** – fleet table (status, sensors, last seen). **Add agent**
-  gives a copy-paste install one-liner. Click a row for the drawer: memo,
+- **Agents** – two tabs, **Fleet** and **Groups**. The fleet table shows
+  status, sensors and last seen, a `pending` badge on an agent waiting for
+  approval, and the group an agent is in. **Add agent**
+  gives a copy-paste install one-liner. A new enrollment token's
+  **Approval** is **Hold for approval** (the default) or **Approve
+  automatically**: the agents a holding token enrolls, new or
+  re-enrolled, wait under **Waiting for approval** above the fleet, given
+  no sensors, deployments or breadcrumb files, until someone approves
+  them. Each managed token has a switch to change this later (the agents
+  it already enrolled keep theirs); tokens made before this release
+  approve automatically, and the one-liner says what the bootstrap token
+  does (`F0_ENROLL_APPROVAL`, approve automatically unless set to
+  `required`). **Approve** asks for your key like a reveal, and also needs
+  `credentials:reveal` when the agent holds breadcrumbs (a re-enrolled
+  host's files and passwords are then sent to it). **Reject** says
+  "Reject deletes this agent; the host keeps its files", counts the
+  breadcrumbs it would orphan, and asks you to **confirm reject**: the
+  agent is retired, and a re-enrolled agent's breadcrumbs become
+  `orphaned`, their files still on the host. Approve only a host you
+  expected to enroll. Click a row for the drawer: memo,
   sensor editor (*save & deploy* lands on the next heartbeat), the
   breadcrumbs planted on the host ([Breadcrumbs](#breadcrumbs)), token
   deployments, retire, and a warning at the top while the agent cannot
@@ -188,7 +209,26 @@ asked.
   and `rdp` sensors take a persona, a domain and a host name there.
   Each sensor shows its state as reported by the last heartbeat:
   "running", "failed" with the error text, or "unknown", and how many
-  times it has panicked when that is above zero. To reinstall an agent on
+  times it has panicked when that is above zero. A sensor you change
+  shows "unknown" until the agent has run the change; saving restarts
+  only the sensors you changed, added or removed, so the others keep
+  their open sessions (on an agent of this release; an earlier agent
+  restarts all of them). A port is checked as you type (a whole number
+  from 1 to 65535, or empty for the sensor's default) and two sensors
+  of the agent, its group's included, cannot share one. When the
+  sensors would make the host answer as Linux and as Windows (an `ssh`
+  sensor beside an `rdp` sensor, or an `smb` sensor with a Windows
+  persona), the editor warns "This host would answer as Linux (...) and
+  as Windows (...): an attacker who sees both knows it is a decoy."; the
+  warning never blocks a save. If someone else saved this agent's
+  sensors after you opened them, your save is refused: "Someone changed
+  this agent's sensors since you opened them. Your edit is kept here:
+  load the current sensors to start again from them." **Load current
+  sensors** does that. An agent in a group lists the group's sensors
+  read-only under "From group <name>" (change them in the group), says
+  "Runs the sensors of group <name> beside its own", and offers **add to
+  group** or **remove from group** (its group sensors stop on that host;
+  its own sensors stay). To reinstall an agent on
   a host that is still listed, open its drawer and choose **Allow
   re-enrollment** first: the confirmation explains that the host may then
   enroll again within one hour, and the drawer and the row show until
@@ -214,6 +254,28 @@ asked.
   Uninstalling the agent on the host removes neither those files nor its
   state directory (`docs/AGENT-GUIDE.md`, "Retirement"). Release binaries and Ed25519 signing keys
   live here too.
+  The **Groups** tab gives many agents one set of sensors. **New group**
+  takes a name and a description; a group's page holds its profile
+  (**edit group**: `ssh`, `http_login`, `smb`, `rdp` and `file_watch`
+  sensors, edited as an agent's are) and its members. "A group carries
+  sensors only. Planted files, breadcrumbs, deployments and winlog stay on
+  each agent." Each member runs the profile beside its own sensors: an
+  agent is in one group at most, and the group's sensors appear in its
+  drawer read-only. A profile sensor with no token gets one honeypot token
+  for the group, shared by every member. **Add agents** lists the agents
+  in no group. A save or an add is checked against every member, and if
+  one would break a rule (a port its own sensors use, its platform for a
+  `file_watch` path, the 64-sensor cap, a breadcrumb's path, its token
+  files' budget) nothing changes on any member and the refusal names the
+  members and their reasons (`member_refused`, at most 20 listed). Like an
+  agent's sensors, a group save is refused when someone saved the group
+  after you opened it. The member table shows the persona warning for each
+  member whose own sensors and the profile's together would answer as
+  Linux and as Windows. **Remove** takes one member out: its group sensors
+  stop on that host; its own sensors stay. **Delete group** is offered
+  only once the group has no members. A token a group's profile names
+  cannot be deleted (revoking it is allowed). Reading groups needs `read`;
+  changing them `agents:write`.
 - **Breadcrumbs** – every agent's breadcrumbs, newest first, with the
   host each was planted on, filtered by state; **files left on hosts**
   shows the orphaned and abandoned ones, whose files stay on their hosts

@@ -15,7 +15,7 @@ plus agent-deployed honeypots/sensors, web console, and MCP server.
 - `apps/mcp` — MCP server (stdio + streamable HTTP) for management/triage.
 - `packages/shared` — zod schemas; single source of truth for API validation and MCP tool definitions; a tokens-core test asserts its token-type enum matches the registry — see the note under invariant 3.
 - `packages/tokens-core` — token type registry. Each token type = `{configSchema, generate(), matchTrigger()}`.
-- `agent/` — Go agent (fork of achilles-agent skeleton): enroll → heartbeat → poll → execute sensors → report. `agent/internal/sensors` holds the honeypots and the SSH sensor's emulated shell (`shell*.go`); `agent/internal/keystore` the `0600` files of `<state dir>/keys/` (host keys, RDP certificate, seeds); `agent/internal/decoyhash` the rule for naming a decoy file's bytes (SHA-256, 64 lowercase hex, as the console's `decoySha256Schema`), used inside the agent by the API client's decoy cache and the sensors' file parser; `agent/internal/hostwrite` the host writer, the one way the console's answers write a file on the host (create-only, recorded in `<state dir>/keys/host-writes.json`; invariant 14); `agent/internal/deploy` the token deployments, written through it; `agent/internal/winevt` the Windows event log binding (`wevtapi.dll`), the one package the `winlog` sensor reads the Security log through (invariant 13).
+- `agent/` — Go agent (fork of achilles-agent skeleton): enroll → heartbeat → poll → execute sensors → report. `agent/internal/sensors` holds the honeypots and the SSH sensor's emulated shell (`shell*.go`); `agent/internal/keystore` the `0600` files of `<state dir>/keys/` (host keys, RDP certificate, seeds); `agent/internal/decoyhash` the rule for naming a decoy file's bytes (SHA-256, 64 lowercase hex, as the console's `decoySha256Schema`), used inside the agent by the API client's decoy cache and the sensors' file parser; `agent/internal/hostwrite` the host writer, the one way the console's answers write a file on the host (create-only, recorded in `<state dir>/keys/host-writes.json`; invariant 14); `agent/internal/deploy` the token deployments, written through it; `agent/internal/winevt` the Windows event log binding (`wevtapi.dll`), the one package the `winlog` sensor reads the Security log through (invariant 13); `agent/internal/spool` the on-disk trigger spool, whose files hold a captured value's name and length only, the values held in memory (`held.go`; invariant 19).
 - `deploy/` — docker-compose + Caddy.
 
 ## Commands
@@ -48,13 +48,13 @@ node scripts/e2e/pipeline.mjs   # outage, crash and burst checks of the alert pi
                              # temp DB); needs `pnpm build` and `make -C agent build` first.
                              # Its API, gateway and sensor listen on all interfaces while
                              # it runs; its own traffic stays on localhost
-node scripts/e2e/security.mjs   # the release's security claims, 12 checks (docs/SECURITY-OVERVIEW.md,
+node scripts/e2e/security.mjs   # the release's security claims, 13 checks (docs/SECURITY-OVERVIEW.md,
                              # "How to verify"); self-contained like the pipeline script: API with a
                              # run-time F0_MASTER_KEY, MCP over HTTP, a real agent (ssh, rdp), a local
                              # alert receiver; also needs the ssh client and Chromium. Its API and
                              # sensors listen on all interfaces while it runs; the rest on 127.0.0.1
 node scripts/e2e/honeypots.mjs  # xfreerdp3, smbclient and OpenSSH against a real agent's rdp, smb and ssh
-                             # sensors, 3 checks (a client not on PATH is a SKIP, a FAIL with
+                             # sensors, 4 checks (a client not on PATH is a SKIP, a FAIL with
                              # F0_E2E_REQUIRE_CLIENTS=1; a run in which no check ran exits non-zero);
                              # self-contained (own API and agent, no gateway); needs `pnpm build` and
                              # `make -C agent build`. Runs itself in a private user, network, mount and
@@ -112,6 +112,7 @@ F0_API_PORT=18443 npx vite   # in apps/web: console on http://localhost:5173; it
 16. **`critical` comes from two proofs only: a breadcrumb's password on an agent's report, and a cloud token's own secret on the gateway's event.** Attribution by password is for agent reports only: `apps/api/src/breadcrumbs/attribute.ts` runs at ingest, after the vault split, only for an event posted with an agent key (a console key or the gateway gets none: it would be an oracle for breadcrumb passwords). A captured password's HMAC or a verified NTLM response (at most 16 candidates, chosen by the user name sent) is a `password` match and makes the incident `critical`. A cloud token's ingest secret, presented by the gateway's own principal, is compared in the cloud store and makes a `key_used`, `critical`, linked by the token alone to the cloud breadcrumb that holds it (`attributeCloudKey`, `match: key`); any other caller's secret is not checked, and the event is a `low` probe. A user name alone is a `likely` link on the incident's own token and leaves the severity. What the client claims only chooses candidates; the stored link never holds a password, a hash line or an HMAC.
 17. **The `cloud_decoys` table is reachable only through `apps/api/src/cloud/store.ts`.** It is defined there and not exported, and a test holds every other API source to never naming it. Its two secrets, the ingest secret (drawn by the API, never given) and the armed key's secret, are sealed (`SEALED_COLUMNS`) when a master key is set. Its secret-returning functions are held by a test to their callers: `cloudModuleInput` (the module download), `cloudCredentialsFile` (the credentials download, the decoy files, the breadcrumb plant), `cloudKeySecretForReveal` (the breadcrumb reveal); `cloudSecretVerdict` compares a presented secret in constant time inside the store and returns only `matched`, `wrong` or `absent`, and its one caller is ingest (`routes/tokens.ts`). The presented secret is then discarded at ingest from every event (`DISCARDED_DETAIL_FIELDS`, and the `x-api-key` header in any case): never stored, vaulted or listed. The API never contacts a cloud provider.
 18. **A suppression stops alerts, never detection.** A suppressed incident is recorded, grouped and listed with its suppression; it never reaches the throttle; `critical` is never suppressed; a suppression needs a source network no wider than a /16 or /48, an end at most 90 days after its start and a reason; every create, change and end is audited and announced as a `suppression_changed` system alert, and a token tag change that moves a tag a live suppression's scope names is announced as `token_tags_changed` (`apps/api/src/triage/tag-changes.ts`), as a channel change that can narrow its reach is as `channel_changed` (`apps/api/src/alerts/channel-changes.ts`), each past the hourly limit; MCP gets no tool that creates one (spec section 4). Source labels (known networks, agents' last addresses) are read-time annotations and never change severity or routing. The match is `matchSuppression` and the announcement `announceSuppression` (`apps/api/src/triage/suppressions.ts`), called inside the ingest transaction (`routes/tokens.ts`) and by the routes in `routes/sources.ts`; a lookup that fails means "not suppressed", and a stored row that does not read back (a hand edit: a wider network, a longer window, a scope list that does not parse) suppresses nothing. Labels are computed only by the read routes (`apps/api/src/triage/networks.ts`).
+19. **A group carries sensors only, and a pending agent receives nothing.** A group profile holds `ssh`, `http_login`, `smb`, `rdp` and `file_watch` sensors, materialised into members' `agent_sensors` rows (`apps/api/src/groups/profile.ts`) and refused whole if any member breaks a rule; planted files, breadcrumbs, deployments and `winlog` stay per agent. Every sensor save names the `sensors_version` it was edited from (`409 sensors_changed`). An agent enrolled or re-enrolled under an approval-required token is `pending`: its heartbeat answer is empty, its reports are `403 agent_pending`, and approving it is audited, needs step-up, and `credentials:reveal` when it holds delivered breadcrumbs. The agent's spool holds a captured value's name and length only (`agent/internal/spool/held.go`).
 
 ## Env vars
 
@@ -143,6 +144,7 @@ F0_API_PORT=18443 npx vite   # in apps/web: console on http://localhost:5173; it
 | `F0_INCIDENT_RETENTION_DAYS` | api | `0` | days an incident is kept; `0` keeps |
 | `F0_AUDIT_RETENTION_DAYS` | api | `365` | days an audit row is kept; `0` keeps |
 | `F0_ENROLLMENT_TOKEN` | api | unset (enroll disabled) | bootstrap token for agent enrollment. The API refuses to start with a value that begins `change-me` |
+| `F0_ENROLL_APPROVAL` | api | `auto` | whether an agent the bootstrap token enrolls waits for approval in the console: `required` or `auto` (unset or empty is `auto`); any other value stops the API at start. Managed tokens carry their own setting |
 | `F0_AGENT_RELEASE_DIR` | api | unset (release features off) | directory of the agent release binaries and their manifest: what `GET /api/v1/agent-releases` serves, and where the console builds, signs and code-signs them in place. Compose sets it to `/release-bin` (`deploy/release-bin` on the host) |
 | `F0_AGENT_SOURCE_DIR` | api | the checkout's `agent/` | Go module the console's "build binaries" compiles; set it where the API runs without the checkout beside it |
 | `F0_RCODESIGN` | api | `rcodesign` on `PATH`, then `~/.cargo/bin/rcodesign` | path of the `rcodesign` binary that signs macOS agents. `osslsigncode` (Windows agents) and `openssl` are taken from `PATH` only |
@@ -207,3 +209,13 @@ F0_API_PORT=18443 npx vite   # in apps/web: console on http://localhost:5173; it
   by tag; incident groups by token and source, backfilled once; known networks
   and source labels; suppressions that stop alerts, never detection
   (invariant 18); step-up for reveals and for minting a key; the Sources page
+- Fleet policy ✅ (Phase 4, second of four parts) agent groups whose sensor
+  profile is materialised into each member's rows and refused whole when one
+  member breaks a rule; versioned sensor saves with stable sensor ids
+  (`409 sensors_changed`), port checks, and a persona warning; the agent
+  restarts only the sensors a change touches and backs off a crashed one;
+  approval of enrollments per enrollment token (`F0_ENROLL_APPROVAL` for the
+  bootstrap token), with step-up, `credentials:reveal` for a re-enrolled host
+  holding breadcrumbs, and an `agent_pending_approval` alert; captured values
+  held in the agent's memory, never in its spool (invariant 19); the fleet
+  summary, the dashboard's top tokens and the token pickers read every token
