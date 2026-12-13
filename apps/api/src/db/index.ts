@@ -13,6 +13,16 @@ export function createDb(path: string): Db {
   const sqlite = new Database(path);
   sqlite.pragma("journal_mode = WAL");
   sqlite.pragma("foreign_keys = ON");
+  // Durability is not traded for speed: every commit is synced (FULL, the
+  // default, named so no one lowers it by accident). Ingest goes faster by
+  // committing less often (POST /api/v1/incidents/batch), not more weakly.
+  sqlite.pragma("synchronous = FULL");
+  // A writer waits up to 5 s for another connection's lock (a maintenance
+  // command on the same file) instead of failing at once.
+  sqlite.pragma("busy_timeout = 5000");
+  // A 64 MiB page cache (negative: KiB), so the hot indexes of a large
+  // estate stay in memory.
+  sqlite.pragma("cache_size = -65536");
   // Overwrite deleted and replaced content with zeros, so a value replaced by
   // its sealed form (or deleted) leaves no copy in free space or freed
   // overflow pages. What a connection without it left behind, and old page
