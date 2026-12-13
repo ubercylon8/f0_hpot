@@ -14,6 +14,7 @@ import {
   isCovered,
   moreText,
   sortTechniques,
+  staleMark,
   TACTIC_LABELS,
   tacticsText,
   techniqueUrl,
@@ -146,13 +147,27 @@ describe("hostSampleTitle", () => {
 });
 
 describe("hostsLine", () => {
-  it("says how many hosts have a decoy, and who waits for approval", () => {
-    expect(hostsLine({ total: 5, withDecoy: 3, without: [], withoutTotal: 2 }, 0)).toBe("3 of 5 hosts have a decoy.");
-    expect(hostsLine({ total: 1, withDecoy: 1, without: [], withoutTotal: 0 }, 2)).toBe(
+  it("says how many hosts have a decoy, which are stale, and who waits for approval", () => {
+    expect(hostsLine({ total: 5, withDecoy: 3, without: [], withoutTotal: 2 }, 0, 0)).toBe("3 of 5 hosts have a decoy.");
+    expect(hostsLine({ total: 1, withDecoy: 1, without: [], withoutTotal: 0 }, 2, 0)).toBe(
       "1 of 1 host has a decoy. 2 agents wait for approval and are not counted.",
     );
-    expect(hostsLine({ total: 0, withDecoy: 0, without: [], withoutTotal: 0 }, 1)).toBe(
+    expect(hostsLine({ total: 0, withDecoy: 0, without: [], withoutTotal: 0 }, 1, 0)).toBe(
       "No approved agent yet. 1 agent waits for approval and is not counted.",
     );
+    expect(hostsLine({ total: 5, withDecoy: 3, without: [], withoutTotal: 2 }, 0, 1)).toBe(
+      "3 of 5 hosts have a decoy. 1 host has not been seen for over a day, so its decoys count for nothing.",
+    );
+    expect(hostsLine({ total: 5, withDecoy: 2, without: [], withoutTotal: 3 }, 1, 2)).toBe(
+      "2 of 5 hosts have a decoy. 2 hosts have not been seen for over a day, so their decoys count for nothing. " +
+        "1 agent waits for approval and is not counted.",
+    );
+  });
+});
+
+describe("staleMark", () => {
+  it("marks a host not seen for over a day, and no other", () => {
+    expect(staleMark({ stale: true })).toEqual({ label: "stale", title: expect.stringContaining("Not seen for over a day") });
+    expect(staleMark({ stale: false })).toBeNull();
   });
 });

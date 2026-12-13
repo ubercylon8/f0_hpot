@@ -103,12 +103,36 @@ export function hostSampleTitle(t: CoverageTechnique): string | undefined {
 
 const plural = (n: number, one: string, many: string) => (n === 1 ? one : many);
 
-/** "3 of 5 hosts have a decoy.", with the agents that wait for approval (a count only). */
-export function hostsLine(hosts: CoverageHosts, pendingAgents: number): string {
-  const head =
+/**
+ * "3 of 5 hosts have a decoy.", with the hosts not seen for over a day
+ * (stale: what they hold covers nothing) and the agents that wait for
+ * approval (a count only).
+ */
+export function hostsLine(hosts: CoverageHosts, pendingAgents: number, staleAgents: number): string {
+  const parts = [
     hosts.total === 0
       ? "No approved agent yet."
-      : `${hosts.withDecoy} of ${hosts.total} ${plural(hosts.total, "host has", "hosts have")} a decoy.`;
-  if (pendingAgents === 0) return head;
-  return `${head} ${pendingAgents} ${plural(pendingAgents, "agent waits", "agents wait")} for approval and ${plural(pendingAgents, "is", "are")} not counted.`;
+      : `${hosts.withDecoy} of ${hosts.total} ${plural(hosts.total, "host has", "hosts have")} a decoy.`,
+  ];
+  if (staleAgents > 0) {
+    parts.push(
+      `${staleAgents} ${plural(staleAgents, "host has", "hosts have")} not been seen for over a day, so ${plural(staleAgents, "its", "their")} decoys count for nothing.`,
+    );
+  }
+  if (pendingAgents > 0) {
+    parts.push(
+      `${pendingAgents} ${plural(pendingAgents, "agent waits", "agents wait")} for approval and ${plural(pendingAgents, "is", "are")} not counted.`,
+    );
+  }
+  return parts.join(" ");
+}
+
+/** A host without a decoy's mark: "stale" when it was not seen for over a day, null otherwise. */
+export function staleMark(host: { stale: boolean }): { label: string; title: string } | null {
+  return host.stale
+    ? {
+        label: "stale",
+        title: "Not seen for over a day: its sensors, delivered tokens and breadcrumbs count for nothing until it is.",
+      }
+    : null;
 }

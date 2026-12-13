@@ -15,6 +15,7 @@ import {
   isCovered,
   moreText,
   sortTechniques,
+  staleMark,
   tacticsText,
   techniqueUrl,
 } from "@/lib/coverage";
@@ -128,8 +129,9 @@ function TechniquesCard({ techniques }: { techniques: Coverage["techniques"] }) 
       <CardHeader>
         <CardTitle>ATT&amp;CK techniques</CardTitle>
         <CardDescription>
-          {covered} of {sorted.length} techniques have a decoy that would witness them: an active token or an enabled
-          sensor. A technique is a label for what a hit means, never a reason for its severity.
+          {covered} of {sorted.length} techniques have a decoy that would witness them: an active token (a cloud key
+          once armed; a domain account only through a domain controller&apos;s winlog sensor) or a running sensor on a
+          host seen within the last day. A technique is a label for what a hit means, never a reason for its severity.
         </CardDescription>
       </CardHeader>
       {sorted.length === 0 ? (
@@ -210,8 +212,9 @@ function HostsCard({ coverage }: { coverage: Coverage }) {
       <CardHeader>
         <CardTitle>Hosts without a decoy</CardTitle>
         <CardDescription data-testid="coverage-hosts-line">
-          {hostsLine(hosts, coverage.pendingAgents)} A host has a decoy when its agent runs an enabled sensor, holds a
-          delivered token or carries a live breadcrumb.
+          {hostsLine(hosts, coverage.pendingAgents, coverage.staleAgents)} A host has a decoy when its agent was seen
+          within the last day and runs an enabled sensor that has not failed and reports against an active token, holds
+          a delivered file of an active token, or carries a planted breadcrumb.
         </CardDescription>
       </CardHeader>
       {hosts.withoutTotal === 0 ? (
@@ -225,16 +228,24 @@ function HostsCard({ coverage }: { coverage: Coverage }) {
             </TableRow>
           </TableHeader>
           <TableBody>
-            {without.shown.map((h) => (
-              <TableRow key={h.agentId} data-testid="coverage-host">
-                <TableCell className="max-w-72">
-                  <AgentLink agentId={h.agentId} hostname={h.hostname} />
-                </TableCell>
-                <TableCell className="text-xs text-muted" title={h.lastSeenAt !== null ? localDateTime(h.lastSeenAt) : undefined}>
-                  {h.lastSeenAt !== null ? timeAgo(h.lastSeenAt) : "never"}
-                </TableCell>
-              </TableRow>
-            ))}
+            {without.shown.map((h) => {
+              const mark = staleMark(h);
+              return (
+                <TableRow key={h.agentId} data-testid="coverage-host" data-stale={h.stale ? "true" : "false"}>
+                  <TableCell className="max-w-72">
+                    <AgentLink agentId={h.agentId} hostname={h.hostname} />
+                    {mark !== null && (
+                      <Badge variant="medium" className="ml-2" title={mark.title} data-testid="coverage-host-stale">
+                        {mark.label}
+                      </Badge>
+                    )}
+                  </TableCell>
+                  <TableCell className="text-xs text-muted" title={h.lastSeenAt !== null ? localDateTime(h.lastSeenAt) : undefined}>
+                    {h.lastSeenAt !== null ? timeAgo(h.lastSeenAt) : "never"}
+                  </TableCell>
+                </TableRow>
+              );
+            })}
           </TableBody>
         </Table>
       )}
