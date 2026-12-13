@@ -1225,6 +1225,11 @@ export function registerTokenRoutes(
               }),
             );
           } catch (err) {
+            // An error that ended the transaction itself (SQLITE_FULL,
+            // IOERR, NOMEM, INTERRUPT, RAISE(ROLLBACK)) is no failed join:
+            // the incident would be written outside it, without its alert.
+            // It fails the request, with nothing written; the sender retries.
+            if (!(db as unknown as { $client: { inTransaction: boolean } }).$client.inTransaction) throw err;
             groupJoinFailed(request.log, err, now());
           }
           tx.insert(incidents)

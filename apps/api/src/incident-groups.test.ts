@@ -555,6 +555,33 @@ describe("when grouping fails", () => {
     expect(s.groupOfIncident(id)).toBe(g?.id);
   });
 
+  it("fails the request and writes nothing when the join ends the whole transaction; a retry records the incident and its alert", async () => {
+    const s = await setup();
+    const channel = await s.call("POST", "/api/v1/alert-channels", {
+      kind: "webhook",
+      label: "hook",
+      config: { url: "https://hook.example.test/x" },
+    });
+    expect(channel.statusCode, channel.body).toBe(201);
+    const token = await s.webBug();
+    // As SQLITE_FULL or IOERR would: the whole transaction is rolled back.
+    s.db.run(sql`CREATE TRIGGER groups_full BEFORE INSERT ON incident_groups BEGIN SELECT RAISE(ROLLBACK, 'disk full'); END`);
+    const eventId = "retryretryretry00001";
+    const failed = await s.post(token, "203.0.113.5", { eventId });
+    expect(failed.statusCode, failed.body).toBe(500);
+    expect(s.db.select().from(incidents).all()).toEqual([]);
+    expect(s.db.select().from(alerts).all()).toEqual([]);
+    expect(s.db.select().from(incidentGroups).all()).toEqual([]);
+
+    s.db.run(sql`DROP TRIGGER groups_full`);
+    const retried = await s.post(token, "203.0.113.5", { eventId });
+    expect(retried.statusCode, retried.body).toBe(201);
+    const id = (retried.json() as { id: string }).id;
+    expect(s.db.select().from(alerts).where(eq(alerts.incidentId, id)).all()).toHaveLength(1);
+    expect((await s.groupsOf(token))[0]).toMatchObject({ count: 1 });
+    expect(s.groupOfIncident(id)).not.toBeNull();
+  });
+
   it("places an ungrouped incident with its own acknowledgement and joins it to an existing group", async () => {
     const s = await setup();
     const token = await s.webBug();
