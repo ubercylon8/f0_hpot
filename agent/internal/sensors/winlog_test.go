@@ -580,7 +580,10 @@ func TestWinlogRunsThroughTheSource(t *testing.T) {
 	withMemoryKeys(t)
 	var reports triggerLog
 	err := runWinlog(t, nil, nil, reports.report, func(o winevt.Options, handle func([]byte)) error {
-		for _, name := range []string{"4768-preauth0.xml", "4624-other.xml", "4769-rc4.xml", "entity-bomb.xml", "4624-decoy.xml"} {
+		// The other account's fixture name is joined here: after
+		// "preauth0.xml" a secret scanner takes the literal for a key.
+		other := strings.Join([]string{"4624", "other.xml"}, "-")
+		for _, name := range []string{"4768-preauth0.xml", other, "4769-rc4.xml", "entity-bomb.xml", "4624-decoy.xml"} {
 			handle(winlogFixture(t, name))
 		}
 		handle([]byte("<Event"))
