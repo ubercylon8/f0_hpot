@@ -348,6 +348,9 @@ describe("enrolment tokens carry an approval", () => {
     const held = await s.enroll(ENROLL, "ws-held");
     expect(held.statusCode, held.body).toBe(201);
     expect(held.json()).toMatchObject({ approval: "pending" });
+    expect(s.systemAlerts("agent_pending_approval").map((a) => a.system.message)).toEqual([
+      "Agent ws-held enrolled from 192.0.2.44 with bootstrap enrollment token and waits for approval: it runs nothing until someone approves it on the Agents page.",
+    ]);
     expect(await s.listed(held.json<{ agent_id: string }>().agent_id)).toMatchObject({ approval: "pending", enrolledVia: "bootstrap" });
     expect(s.audits("agent.enroll").map((r) => (r.detail as { approval: string }).approval)).toEqual(["approved", "pending"]);
   });
@@ -480,6 +483,10 @@ describe("a pending agent is given nothing", () => {
     const refused = await s.approve(a.agentId, bearer(operator.key));
     expect(refused.statusCode).toBe(403);
     expect(refused.json()).toMatchObject({ error: "breadcrumbs_delivered" });
+    // Audited as a permission refusal, naming the permission it lacked.
+    expect(s.audits("agent.approve")).toMatchObject([
+      { outcome: "denied", actorId: operator.id, targetId: a.agentId, detail: { reason: "permission", permission: "credentials:reveal" } },
+    ]);
     // An admin session older than 5 minutes is asked to confirm its key.
     const adminKey = makeKey(s.db, "admin");
     const session = await s.signIn(adminKey.key);
@@ -624,6 +631,40 @@ describe("a pending agent is given nothing", () => {
     const later = new AgentMonitor(s.db, { maxAgeHours: 24, now: () => t1 });
     later.enrollPending(ids[10] ?? "", "inv-10", "198.51.100.9", t1 + HOUR);
     expect(subjects()).toEqual([...Array.from({ length: 10 }, (_, i) => `inv-${i}`), "inv-10"]);
+  });
+});
+
+describe("approving an agent that holds a breadcrumb never delivered", () => {
+  it("one planted and not yet delivered breadcrumb still asks for credentials:reveal", async () => {
+    const s = await setup();
+    const a = await agentFixture(s.app, { hostname: "ws21", admin: s.admin });
+    const b = await agentFixture(s.app, { hostname: "srv22", admin: s.admin });
+    await s.beat(a.agentId, a.agentKey);
+    const planted = await s.call("POST", `/api/v1/agents/${a.agentId}/breadcrumbs`, {
+      kind: "credentials_note",
+      path: "/home/alice/notes/access-p1.txt",
+      target: { agentId: b.agentId, tokenId: await b.sensorToken() },
+    });
+    expect(planted.statusCode, planted.body).toBe(201);
+    const id = planted.json<{ id: string }>().id;
+    expect(crumb(s.db, id)?.writeState).toBe("none");
+
+    const required = await s.managedToken({ label: "reinstall" });
+    expect((await s.call("POST", `/api/v1/agents/${a.agentId}/reenroll`)).statusCode).toBe(200);
+    const re = await s.enroll(required.token, "ws21");
+    expect(re.json()).toMatchObject({ approval: "pending" });
+    const newKey = re.json<{ agent_key: string }>().agent_key;
+    expect((await s.beat(a.agentId, newKey)).sensors).toEqual([]);
+    expect(crumb(s.db, id)?.writeState).toBe("none");
+
+    const operator = makeKey(s.db, "operator");
+    const refused = await s.approve(a.agentId, bearer(operator.key));
+    expect(refused.statusCode).toBe(403);
+    expect(refused.json()).toMatchObject({ error: "breadcrumbs_delivered" });
+    expect(await s.listed(a.agentId)).toMatchObject({ approval: "pending" });
+    const approved = await s.approve(a.agentId);
+    expect(approved.statusCode, approved.body).toBe(200);
+    expect(s.audits("agent.approve").at(-1)).toMatchObject({ outcome: "ok", detail: { breadcrumbs: [id], breadcrumbCount: 1 } });
   });
 });
 
