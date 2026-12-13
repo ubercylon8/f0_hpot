@@ -64,6 +64,8 @@ import {
   enrollmentTokenPatchSchema,
   enrollmentTokenRowSchema,
   gatewayStatusReportSchema,
+  incidentBatchAnswerSchema,
+  incidentBatchSchema,
   incidentBulkAckSchema,
   incidentCreatedSchema,
   incidentDetailSchema,
@@ -398,6 +400,19 @@ export const API_ROUTES: readonly ApiRoute[] = [
       "A repeated (tokenId, eventId) answers 200 and records nothing. An HTTP event carries at most 32 headers.",
     body: incidentReportSchema,
     answers: { 200: incidentDuplicateSchema, 201: incidentCreatedSchema },
+  },
+  {
+    method: "POST",
+    path: `${API}/incidents/batch`,
+    tag: "incidents",
+    summary: "Report up to 100 of the gateway's events at once",
+    description:
+      "The gateway's key alone. Each event is ingested as POST /api/v1/incidents would ingest it alone, in the order sent, " +
+      "and answered in that order: `recorded`, `duplicate` (seen before, perhaps earlier in the batch) or `rejected` with a code. " +
+      "400 only for an envelope that does not parse (no events, more than 100); 413 above 1 MiB; 500 when the batch's " +
+      "transaction failed, and then nothing of it was recorded.",
+    body: incidentBatchSchema,
+    answers: { 200: incidentBatchAnswerSchema },
   },
 
   // ---- incident groups ----------------------------------------------------------

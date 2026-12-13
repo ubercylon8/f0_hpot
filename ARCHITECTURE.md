@@ -110,6 +110,20 @@ id is a web-bug-shaped token. The same id under a `custom_image` token does not
 fire on `pixel.gif`, and vice versa. One id, one type, one set of rules, and
 the rules live next to the code that generated the artifact.
 
+`POST /api/v1/incidents/batch` takes up to 100 of the gateway's events at once
+(1 MiB, the gateway's key alone) and gives each exactly what the single route
+would give it alone, in the order sent: the same function judges and records
+it (`ingestEvent`, `routes/tokens.ts`). The batch is one transaction, so one
+commit and one sync for all its events (`synchronous` stays `FULL`); each event
+runs in a savepoint of its own, so one whose ingest throws is rolled back
+alone, with everything it wrote, and answered `rejected`, `internal`. An
+earlier event of the batch counts for a later one as a committed one would (a
+repeated `eventId` is a `duplicate`). An error that ends the transaction itself
+fails the whole batch with nothing of it recorded. Each event answers
+`recorded`, `duplicate`, or `rejected` with the single route's reason
+(`invalid`, `too_large`, `unknown_token`, `no_match`); the worker is nudged
+once per batch, after the commit.
+
 ### A 404 is a normal outcome
 
 There are two 404 paths above and **neither is an error**:
@@ -431,7 +445,7 @@ exactly one process is the point — every other component gets to assume its
 input came from something that already authenticated.
 
 In `apps/gateway/src` the Semgrep rules `gateway-no-dangerous-import`, `gateway-no-eval` and `gateway-no-process-escape` (`.semgrep.yml`, `scripts/ci/semgrep-test.sh`) forbid importing or requiring `child_process`, `fs` (and any sub-path), `worker_threads`, `vm`, `cluster`, `sqlite`, `inspector` and `repl` (including through `createRequire(...)("fs")`), `eval`/`Function`, string timers, and `process.binding`/`dlopen`/`mainModule`/`_linkedBinding`; CI runs their fixtures through `semgrep --test` and a canary proves that a violation in the real directory fails the scan. They are a syntactic guard, not a sandbox: a computed or obfuscated module name, third-party packages the gateway depends on, and code in the workspace packages it imports (`packages/shared`, `packages/tokens-core`) are not covered and remain a reviewer's obligation.
-Size caps are not a lint: the gateway cuts every field of an event to `EVENT_CAPS` before forwarding (tested in `apps/gateway/src/event-caps.test.ts` and the HTTP test that checks a hostile request against the schema), and the API's `reportedEventSchema` refuses an event whose source IP, HTTP path, host, user agent, referer, accept-language or headers (value length and count), DNS query name, or SMTP from, to or subject is over its cap, or whose `detail` is not an object; every other field passes through, bounded only by the 128 KiB body limit of `POST /api/v1/incidents`.
+Size caps are not a lint: the gateway cuts every field of an event to `EVENT_CAPS` before forwarding (tested in `apps/gateway/src/event-caps.test.ts` and the HTTP test that checks a hostile request against the schema), and the API's `reportedEventSchema` refuses an event whose source IP, HTTP path, host, user agent, referer, accept-language or headers (value length and count), DNS query name, or SMTP from, to or subject is over its cap, or whose `detail` is not an object; every other field passes through, bounded only by the 128 KiB body limit of `POST /api/v1/incidents`, which `POST /api/v1/incidents/batch` applies to each of its events.
 The gateway reads a request body in one place, `apps/gateway/src/cloud-body.ts`,
 for a cloud decoy's provider: at most 256 KiB (EventBridge's largest event,
 so a thief cannot strip their event's facts by padding it), 10 seconds to

@@ -110,6 +110,31 @@ export const incidentCreatedSchema = z.object({ id: z.string() });
 /** POST /api/v1/incidents, 200: the (tokenId, eventId) was seen before; nothing was recorded. */
 export const incidentDuplicateSchema = z.object({ id: z.string(), duplicate: z.literal(true) });
 
+/**
+ * Why POST /api/v1/incidents/batch took no incident from an event:
+ * `invalid`, it does not parse (POST /incidents: 400); `too_large`, it is
+ * larger than POST /incidents takes, 128 KiB as JSON (413 there);
+ * `unknown_token`, no active token has its id, and `no_match`, the token's
+ * rules do not take it (both 404 there); `internal`, ingesting it failed,
+ * and nothing of it was written (500 there). All but `internal` are final;
+ * an `internal` event may be sent again.
+ */
+export const incidentBatchRejectionSchema = z.enum(["invalid", "too_large", "unknown_token", "no_match", "internal"]);
+export type IncidentBatchRejection = z.infer<typeof incidentBatchRejectionSchema>;
+
+/** One event's outcome in a batch: what POST /api/v1/incidents would have answered for it alone. */
+export const incidentBatchResultSchema = z.discriminatedUnion("status", [
+  /** Recorded (201 there): the incident and the severity it was recorded with. */
+  z.object({ status: z.literal("recorded"), incidentId: z.string(), severity: incidentSeveritySchema }),
+  /** Its (tokenId, eventId) was recorded before, maybe earlier in this batch (200 there); nothing was recorded. */
+  z.object({ status: z.literal("duplicate"), incidentId: z.string() }),
+  z.object({ status: z.literal("rejected"), code: incidentBatchRejectionSchema }),
+]);
+export type IncidentBatchResult = z.infer<typeof incidentBatchResultSchema>;
+
+/** POST /api/v1/incidents/batch, 200: one result per event, in the order sent. */
+export const incidentBatchAnswerSchema = z.object({ results: z.array(incidentBatchResultSchema) });
+
 /** POST /api/v1/incident-groups/:id/ack. */
 export const incidentGroupAckAnswerSchema = okAnswerSchema.extend({
   /** The incidents this call acknowledged. */

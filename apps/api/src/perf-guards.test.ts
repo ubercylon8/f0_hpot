@@ -225,9 +225,10 @@ describe("ingest", () => {
     expect(small.ingestThrottled).toBeLessThanOrEqual(16);
   });
 
-  // Task 2 (the batch route) turns this into `it`: today there is no batch
-  // route (404), and each event commits on its own (one BEGIN per event).
-  it.fails("a batch of ten gateway events commits once", async () => {
+  // POST /api/v1/incidents/batch (Task 2): one transaction for the batch,
+  // a savepoint per event (incidents-batch.test.ts compares what each event
+  // gets with the single route's, and the statements an event costs).
+  it("a batch of ten gateway events commits once", async () => {
     const s = await stackAt(SMALL);
     const bug = s.db
       .select({ id: tokens.id })

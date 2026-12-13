@@ -107,6 +107,28 @@ export const incidentReportSchema = z.object({
 });
 export type IncidentReport = z.infer<typeof incidentReportSchema>;
 
+/** The most events one POST /incidents/batch carries. */
+export const INCIDENT_BATCH_MAX = 100;
+
+/**
+ * POST /incidents/batch, the gateway's alone: 1 to 100 events, each the
+ * body POST /incidents takes, ingested in order as that route would ingest
+ * them one by one. What is documented; the handler checks the envelope
+ * (incidentBatchEnvelopeSchema), then each event by itself.
+ */
+export const incidentBatchSchema = z.object({
+  events: z.array(incidentReportSchema).min(1).max(INCIDENT_BATCH_MAX),
+});
+
+/**
+ * The batch's envelope alone, the only thing that answers 400: an event that
+ * does not parse as incidentReportSchema is answered `rejected`, `invalid`,
+ * and the others are still ingested.
+ */
+export const incidentBatchEnvelopeSchema = z.object({
+  events: z.array(z.unknown()).min(1).max(INCIDENT_BATCH_MAX),
+});
+
 // ---- alert channels --------------------------------------------------------
 
 /** A channel's `config` for each kind, checked once the kind is known. */

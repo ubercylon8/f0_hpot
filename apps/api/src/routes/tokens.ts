@@ -6,6 +6,7 @@ import {
   incidentBulkAckSchema,
   incidentListQuerySchema,
   incidentNotesSchema,
+  incidentBatchEnvelopeSchema,
   incidentReportSchema,
   tokenBulkSchema,
   tokenCreateBodySchema,
@@ -20,6 +21,7 @@ import {
   tokenListQuerySchema,
   tokenPatchSchema,
   type CloudSecretVerdict,
+  type IncidentBatchResult,
   type IncidentBreadcrumb,
   type IncidentReport,
   type IncidentSeverity,
@@ -83,6 +85,8 @@ import {
 
 /** The most a POST /api/v1/incidents body may hold, in bytes (128 KiB). */
 export const INCIDENT_BODY_LIMIT = 131_072;
+/** The most a POST /api/v1/incidents/batch body may hold, in bytes (1 MiB): up to INCIDENT_BATCH_MAX events. */
+export const INCIDENT_BATCH_BODY_LIMIT = 1_048_576;
 
 // Whitelist for custom_image uploads (no svg: script-bearing markup).
 const IMAGE_CONTENT_TYPES = new Set([
@@ -1380,6 +1384,97 @@ export function registerTokenRoutes(
       }
     },
   );
+
+  // The gateway's events, up to INCIDENT_BATCH_MAX at once: one transaction
+  // (one commit, one fsync) for them all, each event in a savepoint of its
+  // own and given exactly what POST /api/v1/incidents would have given it
+  // alone, in the order sent; an earlier event of the batch is seen by a
+  // later one as a committed one would be (a repeated eventId is a
+  // duplicate). An event whose ingest throws is rolled back alone, with all
+  // it wrote, and answered `internal`. An error that ends the transaction
+  // itself (SQLITE_FULL, IOERR, RAISE(ROLLBACK)) has taken every event with
+  // it: the batch fails whole (500), nothing of it recorded, and the gateway
+  // sends it again. The gateway alone: its key is on the rate limiter's
+  // allow list (server.ts), and no other caller may reach that through here.
+  app.post(
+    "/api/v1/incidents/batch",
+    {
+      // 413 above it, from the content length, before the handler runs.
+      bodyLimit: INCIDENT_BATCH_BODY_LIMIT,
+      config: { scope: "internal" },
+    },
+    async (request, reply) => {
+      // The scope admits the gateway, and open mode's anonymous caller,
+      // which is not the gateway (it has no key at all).
+      if (request.principal?.kind !== "gateway") {
+        return reply.code(403).send({ error: "gateway_only", message: "only the gateway sends batches; post events one by one" });
+      }
+      const envelope = incidentBatchEnvelopeSchema.safeParse(request.body);
+      if (!envelope.success) {
+        return reply.badRequest(envelope.error.issues.map((i) => i.message).join("; "));
+      }
+      const client = (db as unknown as { $client: { inTransaction: boolean } }).$client;
+      const results: IncidentBatchResult[] = [];
+      // The token rows read so far, inside the one transaction: no other
+      // writer can change them before it ends, and ingest writes none.
+      const tokenRows = new Map<string, TokenRow | undefined>();
+      db.transaction((batch) => {
+        for (const raw of envelope.data.events) {
+          // Each event is checked as the single route checks its body: no
+          // larger than that route takes (its 413), then the same schema.
+          if (Buffer.byteLength(JSON.stringify(raw), "utf8") > INCIDENT_BODY_LIMIT) {
+            results.push({ status: "rejected", code: "too_large" });
+            continue;
+          }
+          const parsed = incidentReportSchema.safeParse(raw);
+          if (!parsed.success) {
+            results.push({ status: "rejected", code: "invalid" });
+            continue;
+          }
+          let result: IncidentBatchResult;
+          try {
+            result = batchResultOf(ingestEvent(request, parsed.data, (fn) => batch.transaction(fn), tokenRows));
+          } catch (err) {
+            // Its savepoint is rolled back (drizzle's tx.transaction), with
+            // every row it wrote: the incident, its secrets, the throttle
+            // change, the alert and its deliveries, the group join. The log
+            // names the error's class: a database error's message may quote
+            // a value.
+            if (!client.inTransaction) throw err;
+            request.log.error(
+              { errorClass: err instanceof Error ? err.constructor.name : typeof err, tokenId: parsed.data.tokenId },
+              "an event of a batch failed to ingest; it was rolled back alone and answered internal",
+            );
+            result = { status: "rejected", code: "internal" };
+          }
+          // Whatever answered, the batch's transaction must still be open:
+          // else what follows would be written outside it, and what came
+          // before was rolled back though answered recorded.
+          if (!client.inTransaction) throw new Error("the batch's transaction ended while an event was ingested");
+          results.push(result);
+        }
+      });
+      if (results.some((r) => r.status === "recorded")) pipeline.afterCommit();
+      return reply.code(200).send({ results });
+    },
+  );
+}
+
+/**
+ * An ingest result as the batch answers it. The agent's codes never arise
+ * (the batch is the gateway's alone); were one to, it is no answer the
+ * batch documents, and it is answered `internal`.
+ */
+function batchResultOf(result: IngestResult): IncidentBatchResult {
+  if (result.status !== "rejected") return result;
+  switch (result.code) {
+    case "unknown_token":
+    case "no_match":
+      return { status: "rejected", code: result.code };
+    case "agent_pending":
+    case "token_not_assigned":
+      return { status: "rejected", code: "internal" };
+  }
 }
 
 /** An incident's suppression as the read shapes give it (a left join on `suppressed_by`): null when none. */

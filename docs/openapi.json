@@ -6235,107 +6235,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "type": "object",
-                "properties": {
-                  "tokenId": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 64
-                  },
-                  "severity": {
-                    "default": "medium",
-                    "$ref": "#/components/schemas/incidentSeveritySchema"
-                  },
-                  "eventId": {
-                    "type": "string",
-                    "pattern": "^[a-z0-9]{16,64}$"
-                  },
-                  "event": {
-                    "type": "object",
-                    "properties": {
-                      "sourceIp": {
-                        "type": "string",
-                        "maxLength": 64
-                      },
-                      "http": {
-                        "type": "object",
-                        "properties": {
-                          "path": {
-                            "type": "string",
-                            "maxLength": 2048
-                          },
-                          "host": {
-                            "type": "string",
-                            "maxLength": 255
-                          },
-                          "userAgent": {
-                            "type": "string",
-                            "maxLength": 1024
-                          },
-                          "referer": {
-                            "type": "string",
-                            "maxLength": 1024
-                          },
-                          "acceptLanguage": {
-                            "type": "string",
-                            "maxLength": 1024
-                          },
-                          "headers": {
-                            "type": "object",
-                            "propertyNames": {
-                              "type": "string"
-                            },
-                            "additionalProperties": {
-                              "type": "string",
-                              "maxLength": 1024
-                            }
-                          }
-                        },
-                        "additionalProperties": {}
-                      },
-                      "dns": {
-                        "type": "object",
-                        "properties": {
-                          "queryName": {
-                            "type": "string",
-                            "maxLength": 255
-                          }
-                        },
-                        "additionalProperties": {}
-                      },
-                      "smtp": {
-                        "type": "object",
-                        "properties": {
-                          "from": {
-                            "type": "string",
-                            "maxLength": 320
-                          },
-                          "to": {
-                            "type": "string",
-                            "maxLength": 320
-                          },
-                          "subject": {
-                            "type": "string",
-                            "maxLength": 200
-                          }
-                        },
-                        "additionalProperties": {}
-                      },
-                      "detail": {
-                        "type": "object",
-                        "propertyNames": {
-                          "type": "string"
-                        },
-                        "additionalProperties": {}
-                      }
-                    },
-                    "additionalProperties": {}
-                  }
-                },
-                "required": [
-                  "tokenId",
-                  "event"
-                ]
+                "$ref": "#/components/schemas/incidentReportSchema"
               }
             }
           }
@@ -6397,6 +6297,141 @@
         "x-f0-scopes": [
           "internal",
           "agent"
+        ]
+      }
+    },
+    "/api/v1/incidents/batch": {
+      "post": {
+        "operationId": "postIncidentsBatch",
+        "tags": [
+          "incidents"
+        ],
+        "summary": "Report up to 100 of the gateway's events at once",
+        "description": "The gateway's key alone. Each event is ingested as POST /api/v1/incidents would ingest it alone, in the order sent, and answered in that order: `recorded`, `duplicate` (seen before, perhaps earlier in the batch) or `rejected` with a code. 400 only for an envelope that does not parse (no events, more than 100); 413 above 1 MiB; 500 when the batch's transaction failed, and then nothing of it was recorded.",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "events": {
+                    "minItems": 1,
+                    "maxItems": 100,
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/components/schemas/incidentReportSchema"
+                    }
+                  }
+                },
+                "required": [
+                  "events"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "results": {
+                      "type": "array",
+                      "items": {
+                        "oneOf": [
+                          {
+                            "type": "object",
+                            "properties": {
+                              "status": {
+                                "type": "string",
+                                "const": "recorded"
+                              },
+                              "incidentId": {
+                                "type": "string"
+                              },
+                              "severity": {
+                                "$ref": "#/components/schemas/incidentSeveritySchema"
+                              }
+                            },
+                            "required": [
+                              "status",
+                              "incidentId",
+                              "severity"
+                            ]
+                          },
+                          {
+                            "type": "object",
+                            "properties": {
+                              "status": {
+                                "type": "string",
+                                "const": "duplicate"
+                              },
+                              "incidentId": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "status",
+                              "incidentId"
+                            ]
+                          },
+                          {
+                            "type": "object",
+                            "properties": {
+                              "status": {
+                                "type": "string",
+                                "const": "rejected"
+                              },
+                              "code": {
+                                "type": "string",
+                                "enum": [
+                                  "invalid",
+                                  "too_large",
+                                  "unknown_token",
+                                  "no_match",
+                                  "internal"
+                                ]
+                              }
+                            },
+                            "required": [
+                              "status",
+                              "code"
+                            ]
+                          }
+                        ]
+                      }
+                    }
+                  },
+                  "required": [
+                    "results"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/apiErrorSchema"
+                }
+              }
+            }
+          }
+        },
+        "x-f0-permission": null,
+        "x-f0-scopes": [
+          "internal"
         ]
       }
     },
@@ -11092,6 +11127,10 @@
           "auto"
         ]
       },
+      "eventIdSchema": {
+        "type": "string",
+        "pattern": "^[a-z0-9]{16,64}$"
+      },
       "geoInfoSchema": {
         "type": "object",
         "properties": {
@@ -11264,6 +11303,30 @@
         "type": "string",
         "pattern": "^inc_[0-9a-z]{1,32}$"
       },
+      "incidentReportSchema": {
+        "type": "object",
+        "properties": {
+          "tokenId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "severity": {
+            "default": "medium",
+            "$ref": "#/components/schemas/incidentSeveritySchema"
+          },
+          "eventId": {
+            "$ref": "#/components/schemas/eventIdSchema"
+          },
+          "event": {
+            "$ref": "#/components/schemas/reportedEventSchema"
+          }
+        },
+        "required": [
+          "tokenId",
+          "event"
+        ]
+      },
       "incidentSeveritySchema": {
         "type": "string",
         "enum": [
@@ -11361,6 +11424,87 @@
           "size",
           "url"
         ]
+      },
+      "reportedEventSchema": {
+        "type": "object",
+        "properties": {
+          "sourceIp": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "http": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string",
+                "maxLength": 2048
+              },
+              "host": {
+                "type": "string",
+                "maxLength": 255
+              },
+              "userAgent": {
+                "type": "string",
+                "maxLength": 1024
+              },
+              "referer": {
+                "type": "string",
+                "maxLength": 1024
+              },
+              "acceptLanguage": {
+                "type": "string",
+                "maxLength": 1024
+              },
+              "headers": {
+                "type": "object",
+                "propertyNames": {
+                  "type": "string"
+                },
+                "additionalProperties": {
+                  "type": "string",
+                  "maxLength": 1024
+                }
+              }
+            },
+            "additionalProperties": {}
+          },
+          "dns": {
+            "type": "object",
+            "properties": {
+              "queryName": {
+                "type": "string",
+                "maxLength": 255
+              }
+            },
+            "additionalProperties": {}
+          },
+          "smtp": {
+            "type": "object",
+            "properties": {
+              "from": {
+                "type": "string",
+                "maxLength": 320
+              },
+              "to": {
+                "type": "string",
+                "maxLength": 320
+              },
+              "subject": {
+                "type": "string",
+                "maxLength": 200
+              }
+            },
+            "additionalProperties": {}
+          },
+          "detail": {
+            "type": "object",
+            "propertyNames": {
+              "type": "string"
+            },
+            "additionalProperties": {}
+          }
+        },
+        "additionalProperties": {}
       },
       "roleSchema": {
         "type": "string",
