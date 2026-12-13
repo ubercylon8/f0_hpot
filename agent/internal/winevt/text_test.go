@@ -16,14 +16,18 @@ func TestAppendUTF8(t *testing.T) {
 		want string
 	}{
 		{"ascii", utf16.Encode([]rune("<Event/>")), "<Event/>"},
-		{"stops at NUL", append(utf16.Encode([]rune("ab")), 0, 'c', 0), "ab"},
+		{"trailing NULs trimmed", append(utf16.Encode([]rune("ab")), 0, 0, 0), "ab"},
+		// A NUL inside the text (a client-chosen name) is passed on: the
+		// sensor turns it into "?"; cutting there would drop the event.
+		{"inner NUL kept", append(utf16.Encode([]rune("<a>x")), 0, 'y', '<', '/', 'a', '>', 0), "<a>x\x00y</a>"},
+		{"only NULs", []uint16{0, 0}, ""},
 		{"two and three bytes", utf16.Encode([]rune("é€")), "é€"},
 		{"pair", utf16.Encode([]rune("a\U0001F600b")), "a\U0001F600b"},
 		{"lone high", []uint16{'a', 0xD83D, 'b'}, "a�b"},
 		{"lone high last", []uint16{'a', 0xD83D}, "a�"},
 		{"lone low", []uint16{'a', 0xDE00, 'b'}, "a�b"},
 		{"high high low", []uint16{0xD83D, 0xD83D, 0xDE00}, "�\U0001F600"},
-		{"high then NUL", []uint16{0xD83D, 0, 'x'}, "�"},
+		{"high then NUL", []uint16{0xD83D, 0, 'x'}, "\uFFFD\x00x"},
 		{"control characters pass", []uint16{1, 0x1b, 'x'}, "\x01\x1bx"},
 		{"empty", nil, ""},
 	} {

@@ -11,15 +11,19 @@ import (
 // The text the Windows binding hands on, kept here (no build tag) so that
 // it is tested on every platform.
 
-// appendUTF8 appends s, UTF-16 read up to its first NUL, to dst as UTF-8.
-// An unpaired surrogate becomes U+FFFD. (windows.UTF16ToString would write
-// it as WTF-8, three bytes that are not UTF-8.)
+// appendUTF8 appends s, UTF-16, to dst as UTF-8: every code unit of it
+// but the NULs that end it (the API's terminator), so a NUL inside the
+// text is passed on rather than cutting the event short. An unpaired
+// surrogate becomes U+FFFD. (windows.UTF16ToString would stop at the
+// first NUL, and write an unpaired surrogate as WTF-8, three bytes that
+// are not UTF-8.)
 func appendUTF8(dst []byte, s []uint16) []byte {
+	for len(s) > 0 && s[len(s)-1] == 0 {
+		s = s[:len(s)-1]
+	}
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		switch {
-		case c == 0:
-			return dst
 		case c < utf8.RuneSelf:
 			dst = append(dst, byte(c))
 		case utf16.IsSurrogate(rune(c)):
