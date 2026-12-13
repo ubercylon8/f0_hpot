@@ -26,6 +26,7 @@ import {
   cidrContains,
   cidrSchema,
   sourceLabelsSchema,
+  SOURCE_LABEL_AGENT_MAX_AGE_MS,
   incidentSchema,
   incidentGroupSchema,
   incidentGroupsQuerySchema,
@@ -257,7 +258,14 @@ describe("organisation and triage exports", () => {
         sourceLabels: { network: { id: "net_1", cidr: "198.51.100.0/24", label: "scanner" }, agents: [], agentsMore: 0 },
       }).success,
     ).toBe(true);
-    const six = Array.from({ length: 6 }, (_, i) => ({ id: `agt_${i}`, hostname: `h${i}` }));
+    const seen = "2026-12-12T00:00:00.000Z";
+    const six = Array.from({ length: 6 }, (_, i) => ({ id: `agt_${i}`, hostname: `h${i}`, lastSeenAt: seen }));
+    expect(sourceLabelsSchema.safeParse({ network: null, agents: six.slice(0, 5), agentsMore: 1 }).success).toBe(true);
     expect(sourceLabelsSchema.safeParse({ network: null, agents: six, agentsMore: 0 }).success).toBe(false);
+    // An agent is named with the time of its last heartbeat.
+    expect(
+      sourceLabelsSchema.safeParse({ network: null, agents: [{ id: "agt_1", hostname: "h1" }], agentsMore: 0 }).success,
+    ).toBe(false);
+    expect(SOURCE_LABEL_AGENT_MAX_AGE_MS).toBe(7 * 86_400_000);
   });
 });

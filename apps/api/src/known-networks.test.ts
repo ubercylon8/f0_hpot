@@ -401,11 +401,12 @@ describe("source labels on incidents", () => {
   it("names the agents whose last heartbeat came from the source: five by hostname, and how many more", async () => {
     const s = await setup();
     const names = ["host-g", "host-c", "host-a", "host-f", "host-b", "host-e", "host-d"];
-    const behindNat: { id: string; hostname: string }[] = [];
+    const seen = new Date(T0).toISOString();
+    const behindNat: { id: string; hostname: string; lastSeenAt: string }[] = [];
     for (const hostname of names) {
       const fx = await agentFixture(s.app, { hostname, admin: s.admin });
       expect((await s.heartbeat(fx.agentId, fx.agentKey, { remoteAddress: "192.0.2.50" })).statusCode).toBe(200);
-      behindNat.push({ id: fx.agentId, hostname });
+      behindNat.push({ id: fx.agentId, hostname, lastSeenAt: seen });
     }
     const solo = await agentFixture(s.app, { hostname: "solo", admin: s.admin });
     expect((await s.heartbeat(solo.agentId, solo.agentKey, { remoteAddress: "192.0.2.60" })).statusCode).toBe(200);
@@ -422,14 +423,51 @@ describe("source labels on incidents", () => {
     expect(nat?.agentsMore).toBe(2);
     expect(nat?.network?.label).toBe("lab");
     expect((await s.incidentList()).get(fromNat)?.sourceLabels).toEqual(nat);
-    expect((await s.incidentDetail(fromSolo)).sourceLabels?.agents).toEqual([{ id: solo.agentId, hostname: "solo" }]);
+    expect((await s.incidentDetail(fromSolo)).sourceLabels?.agents).toEqual([{ id: solo.agentId, hostname: "solo", lastSeenAt: seen }]);
     expect((await s.incidentDetail(fromSolo)).sourceLabels?.agentsMore).toBe(0);
     expect((await s.incidentDetail(fromOther)).sourceLabels?.agents).toEqual([]);
 
     // The agent moves: its next heartbeat's address is the one that counts.
     expect((await s.heartbeat(solo.agentId, solo.agentKey, { remoteAddress: "192.0.2.61" })).statusCode).toBe(200);
     expect((await s.incidentDetail(fromSolo)).sourceLabels?.agents).toEqual([]);
-    expect((await s.incidentDetail(fromOther)).sourceLabels?.agents).toEqual([{ id: solo.agentId, hostname: "solo" }]);
+    expect((await s.incidentDetail(fromOther)).sourceLabels?.agents).toEqual([{ id: solo.agentId, hostname: "solo", lastSeenAt: seen }]);
+  });
+
+  it("names an agent only while its last heartbeat is at most 7 days old, with that heartbeat's time", async () => {
+    const s = await setup();
+    const DAY = 86_400_000;
+    const fx = await agentFixture(s.app, { hostname: "lab-host", admin: s.admin });
+    expect((await s.heartbeat(fx.agentId, fx.agentKey, { remoteAddress: "192.0.2.70" })).statusCode).toBe(200);
+    const token = await s.webBug();
+    const id = await s.hit(token, "192.0.2.70");
+    const named = [{ id: fx.agentId, hostname: "lab-host", lastSeenAt: new Date(T0).toISOString() }];
+
+    s.clock.t = T0 + 7 * DAY;
+    expect((await s.incidentDetail(id)).sourceLabels).toEqual({ network: null, agents: named, agentsMore: 0 });
+    expect((await s.incidentList()).get(id)?.sourceLabels?.agents).toEqual(named);
+
+    s.clock.t = T0 + 7 * DAY + 1;
+    expect((await s.incidentDetail(id)).sourceLabels).toEqual({ network: null, agents: [], agentsMore: 0 });
+    expect((await s.incidentList()).get(id)?.sourceLabels?.agents).toEqual([]);
+    const own = (await s.call("GET", `/api/v1/tokens/${token}/incidents`)).json() as { sourceLabels: SourceLabels | null }[];
+    expect(own[0]?.sourceLabels?.agents).toEqual([]);
+
+    // A new heartbeat names it again, with its new time.
+    expect((await s.heartbeat(fx.agentId, fx.agentKey, { remoteAddress: "192.0.2.70" })).statusCode).toBe(200);
+    expect((await s.incidentDetail(id)).sourceLabels?.agents).toEqual([
+      { id: fx.agentId, hostname: "lab-host", lastSeenAt: new Date(T0 + 7 * DAY + 1).toISOString() },
+    ]);
+
+    // The stale ones do not count among the "more" either.
+    const others: string[] = [];
+    for (let i = 0; i < 6; i++) {
+      const o = await agentFixture(s.app, { hostname: `old-${i}`, admin: s.admin });
+      expect((await s.heartbeat(o.agentId, o.agentKey, { remoteAddress: "192.0.2.70" })).statusCode).toBe(200);
+      others.push(o.agentId);
+    }
+    expect((await s.incidentDetail(id)).sourceLabels?.agentsMore).toBe(2);
+    s.clock.t = T0 + 14 * DAY + 2;
+    expect((await s.incidentDetail(id)).sourceLabels).toMatchObject({ agents: [], agentsMore: 0 });
   });
 
   it("never changes a severity: a medium hit from a labelled network stays medium and alerts as before", async () => {

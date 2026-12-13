@@ -609,7 +609,7 @@ export function registerTokenRoutes(
       stmt = stmt.where(and(...conditions));
     }
     // Source labels are found as the rows are read, once per request.
-    const sources = loadSourceIndex(db, request.log);
+    const sources = loadSourceIndex(db, { now: now(), log: request.log });
     return stmt.all().map((row) => ({
       ...row,
       event: redactStored(row.event),
@@ -674,7 +674,7 @@ export function registerTokenRoutes(
       ...incident,
       event: redactStored(incident.event),
       breadcrumb: storedBreadcrumb(incident.breadcrumb, incident.id, request.log),
-      sourceLabels: sourceLabelsFor(loadSourceIndex(db, request.log), incident.sourceIp),
+      sourceLabels: sourceLabelsFor(loadSourceIndex(db, { now: now(), log: request.log }), incident.sourceIp),
       agent,
       alerts: deliveries,
     };
@@ -849,7 +849,7 @@ export function registerTokenRoutes(
       .orderBy(desc(incidents.seenAt))
       .limit(200)
       .all();
-    const sources = loadSourceIndex(db, request.log);
+    const sources = loadSourceIndex(db, { now: now(), log: request.log });
     return rows.map(({ breadcrumbId: _id, ...row }) => ({
       ...row,
       event: redactStored(row.event),

@@ -311,14 +311,23 @@ export function incidentBreadcrumbSentence(link: IncidentBreadcrumb): IncidentBr
 export const SOURCE_LABEL_MAX_AGENTS = 5;
 
 /**
+ * How recent an agent's last heartbeat must be for its address to name it
+ * in source labels: an address an agent left long ago may be anyone's now.
+ */
+export const SOURCE_LABEL_AGENT_MAX_AGE_MS = 7 * 86_400_000;
+
+/**
  * What the console knows about an incident's source address, found at read
  * time and shown as labels only (never a reason for a severity): the most
  * specific known network it is inside, and the agents whose last heartbeat
- * came from it (an address may be shared, behind NAT).
+ * came from it within SOURCE_LABEL_AGENT_MAX_AGE_MS (an address may be
+ * shared, behind NAT), each with the time of that heartbeat.
  */
 export const sourceLabelsSchema = z.object({
   network: z.object({ id: z.string(), cidr: z.string(), label: z.string() }).nullable(),
-  agents: z.array(z.object({ id: z.string(), hostname: z.string() })).max(SOURCE_LABEL_MAX_AGENTS),
+  agents: z
+    .array(z.object({ id: z.string(), hostname: z.string(), lastSeenAt: z.string() }))
+    .max(SOURCE_LABEL_MAX_AGENTS),
   agentsMore: z.number().int().min(0),
 });
 export type SourceLabels = z.infer<typeof sourceLabelsSchema>;

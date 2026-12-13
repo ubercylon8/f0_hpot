@@ -2,12 +2,13 @@
  * Copyright 2026 The f0_hpot Authors
  * SPDX-License-Identifier: Apache-2.0
  */
-import { asc, isNotNull } from "drizzle-orm";
+import { and, asc, gte, isNotNull } from "drizzle-orm";
 import {
   canonicalAddress,
   mostSpecificNetwork,
   parseAddress,
   parseCidr,
+  SOURCE_LABEL_AGENT_MAX_AGE_MS,
   SOURCE_LABEL_MAX_AGENTS,
   type Cidr,
   type SourceLabels,
@@ -19,7 +20,9 @@ import { agents, knownNetworks } from "../db/schema.js";
  * Source labels: what the console knows about an incident's source address,
  * found when incidents are read (never stored on them, never a reason for a
  * severity or an alert): the most specific known network the address is
- * inside, and the agents whose last heartbeat came from it.
+ * inside, and the agents whose last heartbeat came from it within
+ * SOURCE_LABEL_AGENT_MAX_AGE_MS (an address an agent left long ago may be
+ * anyone's now).
  */
 
 interface IndexedNetwork {
@@ -31,13 +34,14 @@ interface IndexedNetwork {
 interface LabelledAgent {
   id: string;
   hostname: string;
+  lastSeenAt: string;
 }
 
 /** What one request reads to label its incidents' sources. */
 export interface SourceIndex {
   /** The known networks, parsed once: the longest prefix first, then by cidr text. */
   readonly networks: readonly IndexedNetwork[];
-  /** Agents by the canonical address of their last heartbeat, each list by hostname. */
+  /** Agents seen within the age limit, by the canonical address of their last heartbeat, each list by hostname. */
   readonly agentsByAddress: ReadonlyMap<string, readonly LabelledAgent[]>;
   /** The network found for each canonical address asked about so far. */
   readonly found: Map<string, IndexedNetwork | null>;
@@ -52,11 +56,14 @@ const reportedDamaged = new Set<string>();
 const MAX_REPORTED_DAMAGED = 10_000;
 
 /**
- * Read the known networks and the agents' last addresses: two reads. A
- * stored cidr that does not parse (only a hand edit can make one) is
- * skipped, and said once in `log` when one is given.
+ * Read the known networks and the last addresses of the agents seen in the
+ * SOURCE_LABEL_AGENT_MAX_AGE_MS before `opts.now` (default: the clock):
+ * two reads. A stored cidr that does not parse (only a hand edit can make
+ * one) is skipped, and said once in `opts.log` when one is given.
  */
-export function loadSourceIndex(db: DbOrTx, log?: IndexLog): SourceIndex {
+export function loadSourceIndex(db: DbOrTx, opts: { now?: number; log?: IndexLog } = {}): SourceIndex {
+  const { log } = opts;
+  const seenSince = new Date((opts.now ?? Date.now()) - SOURCE_LABEL_AGENT_MAX_AGE_MS).toISOString();
   const networks: IndexedNetwork[] = [];
   for (const row of db
     .select({ id: knownNetworks.id, cidr: knownNetworks.cidr, label: knownNetworks.label })
@@ -81,16 +88,17 @@ export function loadSourceIndex(db: DbOrTx, log?: IndexLog): SourceIndex {
 
   const agentsByAddress = new Map<string, LabelledAgent[]>();
   for (const row of db
-    .select({ id: agents.id, hostname: agents.hostname, lastSourceIp: agents.lastSourceIp })
+    .select({ id: agents.id, hostname: agents.hostname, lastSourceIp: agents.lastSourceIp, lastSeenAt: agents.lastSeenAt })
     .from(agents)
-    .where(isNotNull(agents.lastSourceIp))
+    .where(and(isNotNull(agents.lastSourceIp), gte(agents.lastSeenAt, seenSince)))
     .orderBy(asc(agents.hostname), asc(agents.id))
     .all()) {
     const address = canonicalAddress(row.lastSourceIp ?? "");
-    if (address === null) continue;
+    if (address === null || row.lastSeenAt === null) continue;
+    const agent = { id: row.id, hostname: row.hostname, lastSeenAt: row.lastSeenAt };
     const list = agentsByAddress.get(address);
-    if (list) list.push({ id: row.id, hostname: row.hostname });
-    else agentsByAddress.set(address, [{ id: row.id, hostname: row.hostname }]);
+    if (list) list.push(agent);
+    else agentsByAddress.set(address, [agent]);
   }
   return { networks, agentsByAddress, found: new Map() };
 }
@@ -98,8 +106,9 @@ export function loadSourceIndex(db: DbOrTx, log?: IndexLog): SourceIndex {
 /**
  * The labels of one source: null when there is no source or it is not an
  * address; else the most specific known network containing it (or null),
- * the first SOURCE_LABEL_MAX_AGENTS agents whose last heartbeat came from
- * exactly this address, by hostname, and how many more there are.
+ * the first SOURCE_LABEL_MAX_AGENTS agents (with the time of that heartbeat)
+ * whose last heartbeat, within the age limit, came from exactly this
+ * address, by hostname, and how many more there are.
  */
 export function sourceLabelsFor(index: SourceIndex, sourceIp: string | null): SourceLabels | null {
   if (sourceIp === null) return null;
@@ -114,7 +123,7 @@ export function sourceLabelsFor(index: SourceIndex, sourceIp: string | null): So
   const named = index.agentsByAddress.get(canonical) ?? [];
   return {
     network: network === null ? null : { id: network.id, cidr: network.cidr.text, label: network.label },
-    agents: named.slice(0, SOURCE_LABEL_MAX_AGENTS).map((a) => ({ id: a.id, hostname: a.hostname })),
+    agents: named.slice(0, SOURCE_LABEL_MAX_AGENTS).map((a) => ({ id: a.id, hostname: a.hostname, lastSeenAt: a.lastSeenAt })),
     agentsMore: Math.max(0, named.length - SOURCE_LABEL_MAX_AGENTS),
   };
 }
