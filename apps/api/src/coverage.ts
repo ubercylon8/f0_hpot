@@ -5,7 +5,6 @@
 import { and, asc, eq, isNotNull, lte, sql } from "drizzle-orm";
 import {
   ATTACK_TECHNIQUES,
-  cidrContains,
   COVERAGE_AGENTS_MAX,
   COVERAGE_HOST_SAMPLE_MAX,
   COVERAGE_NETWORKS_MAX,
@@ -20,7 +19,7 @@ import {
 } from "@f0/deception-shared";
 import type { Db } from "./db/index.js";
 import { agentDeployments, agents, agentSensors, knownNetworks, tokens } from "./db/schema.js";
-import { agentsWithLiveBreadcrumbs } from "./breadcrumbs/store.js";
+import { agentsWithPlantedBreadcrumbs } from "./breadcrumbs/store.js";
 
 /*
  * The coverage view (GET /api/v1/coverage, shape coverageSchema): which
@@ -40,8 +39,13 @@ import { agentsWithLiveBreadcrumbs } from "./breadcrumbs/store.js";
  *   (techniquesFor).
  * - A deployment counts once delivered (`done`) and while its token is
  *   active: the API drops a paused or revoked token's events.
- * - An agent "has a decoy" with an enabled sensor, such a deployment or a
- *   live breadcrumb (breadcrumbs/store.ts).
+ * - A sensor covers only while a token it reports against (a winlog
+ *   sensor's accounts, any other's `token_id`) is active: ingest drops a
+ *   paused or revoked token's events. One that covers nothing is still an
+ *   enabled sensor (`agentsWithoutEnabledSensor`).
+ * - An agent "has a decoy" with a covering sensor, such a deployment or a
+ *   planted breadcrumb (breadcrumbs/store.ts): a pending one is not written
+ *   yet, a refused one was not written, and the later states are withdrawn.
  * - An agent is in a known network when the address of its last heartbeat
  *   is inside it (NAT can hide the host's own network).
  */
@@ -75,6 +79,20 @@ function namedTokens(json: string | null): string[] {
     return [];
   }
   return Array.isArray(parsed) ? parsed.filter((t): t is string => typeof t === "string") : [];
+}
+
+/**
+ * `bytes` with every bit past `prefix` cleared, keyed with its family and
+ * prefix: an address's key equals that of the network of that prefix
+ * holding it.
+ */
+function maskedKey(family: 4 | 6, bytes: Uint8Array, prefix: number): string {
+  const out: number[] = [];
+  for (let i = 0; i < bytes.length; i++) {
+    const bits = Math.max(0, Math.min(8, prefix - i * 8));
+    out.push((bytes[i] ?? 0) & (bits === 0 ? 0 : (0xff << (8 - bits)) & 0xff));
+  }
+  return `${family}/${prefix}/${out.join(".")}`;
 }
 
 export function buildCoverage(db: Db, nowMs: number): Coverage {
@@ -120,7 +138,8 @@ export function buildCoverage(db: Db, nowMs: number): Coverage {
         tokenId: sql<string | null>`CASE WHEN json_valid(${agentSensors.config})
           AND json_type(${agentSensors.config}, '$.token_id') = 'text'
           THEN json_extract(${agentSensors.config}, '$.token_id') END`,
-        tokens: sql<string | null>`CASE WHEN json_valid(${agentSensors.config})
+        // Only a winlog sensor's schema has `tokens` (its accounts).
+        tokens: sql<string | null>`CASE WHEN ${agentSensors.kind} = 'winlog' AND json_valid(${agentSensors.config})
           AND json_type(${agentSensors.config}, '$.tokens') = 'array'
           THEN json_extract(${agentSensors.config}, '$.tokens') END`,
       })
@@ -132,8 +151,8 @@ export function buildCoverage(db: Db, nowMs: number): Coverage {
       .from(agentDeployments)
       .where(eq(agentDeployments.status, "done"))
       .all();
-    // 6. The agents with a live breadcrumb.
-    const withBreadcrumb = agentsWithLiveBreadcrumbs(tx);
+    // 6. The agents with a planted breadcrumb.
+    const withBreadcrumb = agentsWithPlantedBreadcrumbs(tx);
     // 7. The known networks, in the order GET /known-networks lists them.
     const networkRows = tx
       .select({ id: knownNetworks.id, cidr: knownNetworks.cidr, label: knownNetworks.label })
@@ -186,11 +205,19 @@ export function buildCoverage(db: Db, nowMs: number): Coverage {
 
     const bound = new Set<string>();
     const withEnabledSensor = new Set<string>();
+    const withCoveringSensor = new Set<string>();
     for (const s of sensorRows) {
-      const named = [...(s.tokenId === null ? [] : [s.tokenId]), ...namedTokens(s.tokens)];
+      const accounts = namedTokens(s.tokens);
+      const named = [...(s.tokenId === null ? [] : [s.tokenId]), ...accounts];
       for (const id of named) bound.add(id);
       if (!s.enabled || !eligible.has(s.agentId)) continue;
       withEnabledSensor.add(s.agentId);
+      // The tokens its events are reported against: a winlog sensor's accounts, any other's
+      // token_id. Ingest drops an event of a paused or revoked token, so with none active the
+      // sensor covers nothing.
+      const reporting = s.kind === "winlog" ? accounts : s.tokenId === null ? [] : [s.tokenId];
+      if (!reporting.some((id) => tokenById.get(id)?.active === true)) continue;
+      withCoveringSensor.add(s.agentId);
       const ids = new Set(idsFor(null, null, s.kind));
       for (const id of named) for (const technique of activeTokenIds(id)) ids.add(technique);
       for (const technique of ids) {
@@ -231,24 +258,39 @@ export function buildCoverage(db: Db, nowMs: number): Coverage {
     });
 
     const hasDecoy = (agentId: string) =>
-      withEnabledSensor.has(agentId) || withDeployment.has(agentId) || withBreadcrumb.has(agentId);
+      withCoveringSensor.has(agentId) || withDeployment.has(agentId) || withBreadcrumb.has(agentId);
     const sorted = [...eligible.values()].sort(byHostname);
     const without = sorted.filter((a) => !hasDecoy(a.agentId));
     const noSensor = sorted.filter((a) => !withEnabledSensor.has(a.agentId));
 
-    const networks = networkRows.map((n) => {
+    // Each network parsed once and found by its prefix and masked address; each agent's address
+    // is masked once per prefix length in use, so the work grows with agents × prefix lengths,
+    // never agents × networks. A stored cidr that does not parse (only a hand edit makes one)
+    // holds no agent.
+    const networkCounts = new Map<string, { agents: number; withDecoy: number }>();
+    const networkByKey = new Map<string, { agents: number; withDecoy: number }>();
+    const prefixes: Record<4 | 6, Set<number>> = { 4: new Set(), 6: new Set() };
+    for (const n of networkRows) {
+      const counts = { agents: 0, withDecoy: 0 };
+      networkCounts.set(n.id, counts);
       const parsed = parseCidr(n.cidr);
-      let inside = 0;
-      let insideWithDecoy = 0;
-      // A stored cidr that does not parse (only a hand edit makes one) holds no agent.
-      if (parsed.ok) {
-        for (const a of eligible.values()) {
-          if (a.address === null || !cidrContains(parsed.cidr, a.address)) continue;
-          inside++;
-          if (hasDecoy(a.agentId)) insideWithDecoy++;
-        }
+      if (!parsed.ok) continue;
+      prefixes[parsed.cidr.family].add(parsed.cidr.prefix);
+      networkByKey.set(maskedKey(parsed.cidr.family, parsed.cidr.bytes, parsed.cidr.prefix), counts);
+    }
+    for (const a of eligible.values()) {
+      if (a.address === null) continue;
+      const decoy = hasDecoy(a.agentId);
+      for (const prefix of prefixes[a.address.family]) {
+        const counts = networkByKey.get(maskedKey(a.address.family, a.address.bytes, prefix));
+        if (counts === undefined) continue;
+        counts.agents++;
+        if (decoy) counts.withDecoy++;
       }
-      return { id: n.id, cidr: n.cidr, label: n.label, agents: inside, agentsWithDecoy: insideWithDecoy };
+    }
+    const networks = networkRows.map((n) => {
+      const counts = networkCounts.get(n.id);
+      return { id: n.id, cidr: n.cidr, label: n.label, agents: counts?.agents ?? 0, agentsWithDecoy: counts?.withDecoy ?? 0 };
     });
 
     return {

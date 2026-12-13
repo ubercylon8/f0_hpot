@@ -498,14 +498,15 @@ export function countBreadcrumbs(db: DbOrTx, agentId: string | undefined, states
 }
 
 /**
- * The agents (planting agents) with a live breadcrumb: one in a state that
- * is not final (FINAL_STATES). One read, whatever the number of rows.
+ * The agents (planting agents) with a `planted` breadcrumb: its file is on
+ * the host, as the agent last reported. One read, whatever the number of
+ * rows.
  */
-export function agentsWithLiveBreadcrumbs(db: DbOrTx): Set<string> {
+export function agentsWithPlantedBreadcrumbs(db: DbOrTx): Set<string> {
   const rows = db
     .selectDistinct({ agentId: breadcrumbs.agentId })
     .from(breadcrumbs)
-    .where(notInArray(breadcrumbs.state, [...FINAL_STATES]))
+    .where(eq(breadcrumbs.state, "planted"))
     .all();
   return new Set(rows.map((r) => r.agentId));
 }
