@@ -53,12 +53,47 @@ var guardImports = map[string]bool{
 }
 
 // guardTypes are the types of x/sys/windows that name a DLL or a procedure:
-// built only by NewLazySystemDLL and NewProc, never as a literal, with new,
-// or by setting their fields.
+// a value of one is had only from NewLazySystemDLL and NewProc. No
+// selector may name one of them (as a type, an alias's or a defined type's
+// base, an embedded field, a type argument, a variable's type, a literal or
+// new's argument), whatever it is selected from, with one exception: the
+// binding's list of its own procedures, guardProcList.
 var guardTypes = map[string]bool{"LazyDLL": true, "LazyProc": true, "DLL": true, "Proc": true}
 
-// guardFields are the fields of those types that name what is loaded.
+// guardFields are the fields of those types that name what is loaded. No
+// selector of the package may select a field or method so named, whatever
+// it is selected from (the binding selects none): set, read, or with its
+// address taken, a name could be written through a pointer.
 var guardFields = map[string]bool{"Name": true, "System": true}
+
+// guardProcList is the one place a type of guardTypes may be named: the
+// element type of a slice literal of pointers to procedures, whose elements
+// are all plain identifiers (the binding's procedure variables):
+// []*windows.LazyProc{procEvtSubscribe, procEvtNext, ...}. It returns that
+// literal's selector of LazyProc, or nil if c is not one.
+func guardProcList(c *ast.CompositeLit, windowsName string) *ast.SelectorExpr {
+	a, ok := c.Type.(*ast.ArrayType)
+	if !ok || a.Len != nil {
+		return nil
+	}
+	star, ok := a.Elt.(*ast.StarExpr)
+	if !ok {
+		return nil
+	}
+	s, ok := star.X.(*ast.SelectorExpr)
+	if !ok || s.Sel.Name != "LazyProc" {
+		return nil
+	}
+	if x, ok := s.X.(*ast.Ident); !ok || windowsName == "" || x.Name != windowsName {
+		return nil
+	}
+	for _, el := range c.Elts {
+		if _, ok := el.(*ast.Ident); !ok {
+			return nil
+		}
+	}
+	return s
+}
 
 // guardDirectives are compiler directives no file of the package may
 // carry, test files included: one would bind a name to any function of
@@ -84,26 +119,6 @@ func guardDirectivesIn(fset *token.FileSet, f *ast.File) []string {
 		}
 	}
 	return out
-}
-
-// guardTypeOf is the name of the x/sys/windows-like type a composite
-// literal or new builds, through arrays, slices, maps and pointers ("" if
-// it is not a selector's).
-func guardTypeOf(e ast.Expr) string {
-	for {
-		switch x := ast.Unparen(e).(type) {
-		case *ast.ArrayType:
-			e = x.Elt
-		case *ast.MapType:
-			e = x.Value
-		case *ast.StarExpr:
-			e = x.X
-		case *ast.SelectorExpr:
-			return x.Sel.Name
-		default:
-			return ""
-		}
-	}
 }
 
 // guardNames are selectors that load a DLL, look up a module or a
@@ -167,10 +182,17 @@ func guardFile(fset *token.FileSet, name string, f *ast.File) guardResult {
 	// Selectors that are the function called by a call expression: any
 	// other use of NewProc or NewLazySystemDLL is a function value.
 	called := map[*ast.SelectorExpr]*ast.CallExpr{}
+	// The selectors of LazyProc in the binding's list of its procedures.
+	procList := map[*ast.SelectorExpr]bool{}
 	ast.Inspect(f, func(n ast.Node) bool {
-		if c, ok := n.(*ast.CallExpr); ok {
-			if s, ok := ast.Unparen(c.Fun).(*ast.SelectorExpr); ok {
-				called[s] = c
+		switch x := n.(type) {
+		case *ast.CallExpr:
+			if s, ok := ast.Unparen(x.Fun).(*ast.SelectorExpr); ok {
+				called[s] = x
+			}
+		case *ast.CompositeLit:
+			if s := guardProcList(x, windowsName); s != nil {
+				procList[s] = true
 			}
 		}
 		return true
@@ -190,43 +212,16 @@ func guardFile(fset *token.FileSet, name string, f *ast.File) guardResult {
 		r.findings = append(r.findings, msg)
 	}
 	ast.Inspect(f, func(n ast.Node) bool {
-		switch x := n.(type) {
-		case *ast.CompositeLit:
-			if x.Type == nil || !guardTypes[guardTypeOf(x.Type)] {
-				break
-			}
-			if _, direct := ast.Unparen(x.Type).(*ast.SelectorExpr); direct {
-				add(x, "builds a %s as a literal", guardTypeOf(x.Type))
-				break
-			}
-			// A slice, array or map of them (or of pointers to them) builds
-			// one only through an element literal whose type is left out.
-			for _, el := range x.Elts {
-				ast.Inspect(el, func(n ast.Node) bool {
-					if c, ok := n.(*ast.CompositeLit); ok && c.Type == nil {
-						add(c, "builds a %s as a literal", guardTypeOf(x.Type))
-						return false
-					}
-					return true
-				})
-			}
-		case *ast.CallExpr:
-			if id, ok := ast.Unparen(x.Fun).(*ast.Ident); ok && id.Name == "new" && len(x.Args) == 1 && guardTypes[guardTypeOf(x.Args[0])] {
-				add(x, "builds a %s with new", guardTypeOf(x.Args[0]))
-			}
-		case *ast.AssignStmt:
-			for _, l := range x.Lhs {
-				if s, ok := ast.Unparen(l).(*ast.SelectorExpr); ok && guardFields[s.Sel.Name] {
-					add(s, "sets a field %s", s.Sel.Name)
-				}
-			}
-		}
 		s, ok := n.(*ast.SelectorExpr)
 		if !ok {
 			return true
 		}
 		sel := s.Sel.Name
 		switch {
+		case guardFields[sel]:
+			add(s, "selects %s (what a DLL or a procedure loads: the binding selects none)", sel)
+		case guardTypes[sel] && !procList[s]:
+			add(s, "names %s (allowed only as []*windows.LazyProc{ident, ...})", sel)
 		case guardNames[sel]:
 			add(s, "uses %s", sel)
 		case sel == "NewProc":
@@ -394,6 +389,35 @@ func TestTheBindingGuardRefuses(t *testing.T) {
 		{"new Proc", "x.go", `import "golang.org/x/sys/windows"; var _ = new(windows.Proc)`},
 		{"a DLL's name changed", "x.go", `import "golang.org/x/sys/windows"; func f() { d := windows.NewLazySystemDLL("wevtapi.dll"); d.Name = "kernel32.dll" }`},
 		{"a zero LazyDLL named", "x.go", `import "golang.org/x/sys/windows"; func f() { var d windows.LazyDLL; d.Name, d.System = "kernel32.dll", true }`},
+		// A name written through a pointer, or by any function given its
+		// address: no .Name or .System is selected at all.
+		{"a DLL's name through a pointer", "x.go", `func init() { n := &wevtapi.Name; *n = "kernel32.dll" }`},
+		{"a procedure's name scanned into", "x.go", `import "fmt"; func init() { _, _ = fmt.Sscan("WinExec", &procEvtClose.Name) }`},
+		{"a DLL's System read", "x.go", `var _ = wevtapi.System`},
+		{"a DLL's System through a pointer", "x.go", `func init() { s := &wevtapi.System; *s = false }`},
+		{"a name set by range", "x.go", `func init() { for wevtapi.Name = range map[string]int{"kernel32.dll": 0} {} }`},
+		{"a name read", "x.go", `var _ = procEvtNext.Name`},
+		// The types that name a DLL or a procedure, mentioned in any way.
+		{"LazyDLL alias", "x.go", `import "golang.org/x/sys/windows"; type D = windows.LazyDLL; var _ = D{}`},
+		{"LazyDLL defined type", "x.go", `import "golang.org/x/sys/windows"; type D windows.LazyDLL; var _ = D{}`},
+		{"LazyDLL embedded", "x.go", `import "golang.org/x/sys/windows"; type D struct{ windows.LazyDLL }; var _ = D{}`},
+		{"LazyDLL var", "x.go", `import "golang.org/x/sys/windows"; func f() { var d windows.LazyDLL; _ = &d }`},
+		{"LazyDLL generic", "x.go", `import "golang.org/x/sys/windows"; func mk[T any]() *T { var t T; return &t }; var _ = mk[windows.LazyDLL]()`},
+		{"LazyDLL parameter", "x.go", `import "golang.org/x/sys/windows"; func f(*windows.LazyDLL) {}`},
+		{"DLL var", "x.go", `import "golang.org/x/sys/windows"; var d *windows.DLL`},
+		{"Proc var", "x.go", `import "golang.org/x/sys/windows"; var p *windows.Proc`},
+		{"DLL aliased import", "x.go", `import w "golang.org/x/sys/windows"; type D = w.DLL`},
+		{"LazyProc var", "x.go", `import "golang.org/x/sys/windows"; var p *windows.LazyProc`},
+		{"LazyProc alias", "x.go", `import "golang.org/x/sys/windows"; type P = windows.LazyProc`},
+		{"LazyProc generic", "x.go", `import "golang.org/x/sys/windows"; func mk[T any]() *T { var t T; return &t }; var _ = mk[windows.LazyProc]()`},
+		{"LazyProc values in a slice", "x.go", `import "golang.org/x/sys/windows"; var _ = []windows.LazyProc{}`},
+		{"LazyProc array", "x.go", `import "golang.org/x/sys/windows"; var _ = [1]*windows.LazyProc{procEvtNext}`},
+		{"LazyProc map", "x.go", `import "golang.org/x/sys/windows"; var _ = map[string]*windows.LazyProc{"a": procEvtNext}`},
+		{"LazyProc slice of a call", "x.go", `import "golang.org/x/sys/windows"; func f() *windows.LazyProc { return nil }; var _ = []*windows.LazyProc{f()}`},
+		{"LazyProc slice of an address", "x.go", `import "golang.org/x/sys/windows"; var p = *procEvtNext; var _ = []*windows.LazyProc{&p}`},
+		{"LazyProc slice type", "x.go", `import "golang.org/x/sys/windows"; var _ []*windows.LazyProc`},
+		{"LazyDLL in the list's form", "x.go", `import "golang.org/x/sys/windows"; var _ = []*windows.LazyDLL{wevtapi}`},
+		{"LazyProc of another package", "x.go", `import w "golang.org/x/sys/windows"; var _ = []*windows.LazyProc{procEvtNext}; var _ = w.Handle(0)`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fset := token.NewFileSet()
@@ -417,7 +441,8 @@ func TestTheBindingGuardRefuses(t *testing.T) {
 	// And what the binding does is let through.
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, guardUnsafeFile, "package winevt\nimport (\"unsafe\"; \"golang.org/x/sys/windows\")\n"+
-		"var d = windows.NewLazySystemDLL(\"wevtapi.dll\")\nvar p = d.NewProc(\"EvtNext\")\nvar _ = unsafe.Pointer(nil)\n", parser.SkipObjectResolution)
+		"var d = windows.NewLazySystemDLL(\"wevtapi.dll\")\nvar p = d.NewProc(\"EvtNext\")\nvar _ = unsafe.Pointer(nil)\n"+
+		"func f() error { for _, q := range []*windows.LazyProc{p, p} { if err := q.Find(); err != nil { return err } }; return nil }\n", parser.SkipObjectResolution)
 	if err != nil {
 		t.Fatal(err)
 	}
