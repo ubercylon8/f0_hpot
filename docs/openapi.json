@@ -66,6 +66,7 @@
   "paths": {
     "/api/v1/agent-bootstrap": {
       "get": {
+        "operationId": "getAgentBootstrap",
         "tags": [
           "agents"
         ],
@@ -100,6 +101,7 @@
     },
     "/api/v1/agent-groups": {
       "get": {
+        "operationId": "getAgentGroups",
         "tags": [
           "agent-groups"
         ],
@@ -150,6 +152,7 @@
         "x-f0-scopes": []
       },
       "post": {
+        "operationId": "postAgentGroups",
         "tags": [
           "agent-groups"
         ],
@@ -225,6 +228,7 @@
     },
     "/api/v1/agent-groups/{id}": {
       "get": {
+        "operationId": "getAgentGroupsById",
         "tags": [
           "agent-groups"
         ],
@@ -373,6 +377,7 @@
         "x-f0-scopes": []
       },
       "put": {
+        "operationId": "putAgentGroupsById",
         "tags": [
           "agent-groups"
         ],
@@ -460,6 +465,7 @@
         "x-f0-audit": "agent_group.update"
       },
       "delete": {
+        "operationId": "deleteAgentGroupsById",
         "tags": [
           "agent-groups"
         ],
@@ -504,6 +510,7 @@
     },
     "/api/v1/agent-groups/{id}/members": {
       "post": {
+        "operationId": "postAgentGroupsByIdMembers",
         "tags": [
           "agent-groups"
         ],
@@ -574,6 +581,7 @@
     },
     "/api/v1/agent-groups/{id}/members/{agentId}": {
       "delete": {
+        "operationId": "deleteAgentGroupsByIdMembersByAgentId",
         "tags": [
           "agent-groups"
         ],
@@ -626,6 +634,7 @@
     },
     "/api/v1/agent-releases": {
       "get": {
+        "operationId": "getAgentReleases",
         "tags": [
           "releases"
         ],
@@ -659,6 +668,7 @@
     },
     "/api/v1/agent-releases/build": {
       "post": {
+        "operationId": "postAgentReleasesBuild",
         "tags": [
           "releases"
         ],
@@ -712,6 +722,7 @@
     },
     "/api/v1/agent-releases/codesign": {
       "post": {
+        "operationId": "postAgentReleasesCodesign",
         "tags": [
           "codesign"
         ],
@@ -766,6 +777,7 @@
     },
     "/api/v1/agent-releases/sign": {
       "post": {
+        "operationId": "postAgentReleasesSign",
         "tags": [
           "releases"
         ],
@@ -825,6 +837,7 @@
     },
     "/api/v1/agent-releases/{file}": {
       "get": {
+        "operationId": "getAgentReleasesByFile",
         "tags": [
           "releases"
         ],
@@ -868,6 +881,7 @@
         ]
       },
       "delete": {
+        "operationId": "deleteAgentReleasesByFile",
         "tags": [
           "releases"
         ],
@@ -912,6 +926,7 @@
     },
     "/api/v1/agent/enroll": {
       "post": {
+        "operationId": "postAgentEnroll",
         "tags": [
           "agent"
         ],
@@ -977,12 +992,17 @@
     },
     "/api/v1/agent/heartbeat": {
       "post": {
+        "operationId": "postAgentHeartbeat",
         "tags": [
           "agent"
         ],
         "summary": "An agent's heartbeat: report state, receive sensors, deployments and files",
         "description": "Authenticated by the agent's key (bearer) and `agent_id`.",
-        "security": [],
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -1165,6 +1185,7 @@
     },
     "/api/v1/agents": {
       "get": {
+        "operationId": "getAgents",
         "tags": [
           "agents"
         ],
@@ -1213,6 +1234,7 @@
     },
     "/api/v1/agents/{id}": {
       "patch": {
+        "operationId": "patchAgentsById",
         "tags": [
           "agents"
         ],
@@ -1281,6 +1303,7 @@
         "x-f0-audit": "agent.update"
       },
       "delete": {
+        "operationId": "deleteAgentsById",
         "tags": [
           "agents"
         ],
@@ -1325,6 +1348,7 @@
     },
     "/api/v1/agents/{id}/approve": {
       "post": {
+        "operationId": "postAgentsByIdApprove",
         "tags": [
           "agents"
         ],
@@ -1370,6 +1394,7 @@
     },
     "/api/v1/agents/{id}/breadcrumbs": {
       "get": {
+        "operationId": "getAgentsByIdBreadcrumbs",
         "tags": [
           "breadcrumbs"
         ],
@@ -1418,6 +1443,7 @@
         "x-f0-scopes": []
       },
       "post": {
+        "operationId": "postAgentsByIdBreadcrumbs",
         "tags": [
           "breadcrumbs"
         ],
@@ -1562,6 +1588,7 @@
     },
     "/api/v1/agents/{id}/deploy": {
       "post": {
+        "operationId": "postAgentsByIdDeploy",
         "tags": [
           "agents"
         ],
@@ -1631,6 +1658,7 @@
     },
     "/api/v1/agents/{id}/deployments": {
       "get": {
+        "operationId": "getAgentsByIdDeployments",
         "tags": [
           "agents"
         ],
@@ -1674,6 +1702,7 @@
     },
     "/api/v1/agents/{id}/reenroll": {
       "post": {
+        "operationId": "postAgentsByIdReenroll",
         "tags": [
           "agents"
         ],
@@ -1719,6 +1748,7 @@
     },
     "/api/v1/agents/{id}/reject": {
       "post": {
+        "operationId": "postAgentsByIdReject",
         "tags": [
           "agents"
         ],
@@ -1763,6 +1793,7 @@
     },
     "/api/v1/agents/{id}/sensors": {
       "put": {
+        "operationId": "putAgentsByIdSensors",
         "tags": [
           "agents"
         ],
@@ -1856,6 +1887,7 @@
     },
     "/api/v1/alert-channels": {
       "get": {
+        "operationId": "getAlertChannels",
         "tags": [
           "alerts"
         ],
@@ -1887,6 +1919,7 @@
         "x-f0-scopes": []
       },
       "post": {
+        "operationId": "postAlertChannels",
         "tags": [
           "alerts"
         ],
@@ -1972,6 +2005,7 @@
     },
     "/api/v1/alert-channels/{id}": {
       "patch": {
+        "operationId": "patchAlertChannelsById",
         "tags": [
           "alerts"
         ],
@@ -2053,6 +2087,7 @@
         "x-f0-audit": "channel.update"
       },
       "delete": {
+        "operationId": "deleteAlertChannelsById",
         "tags": [
           "alerts"
         ],
@@ -2097,6 +2132,7 @@
     },
     "/api/v1/alert-channels/{id}/deliveries": {
       "get": {
+        "operationId": "getAlertChannelsByIdDeliveries",
         "tags": [
           "alerts"
         ],
@@ -2151,6 +2187,7 @@
     },
     "/api/v1/alert-channels/{id}/test": {
       "post": {
+        "operationId": "postAlertChannelsByIdTest",
         "tags": [
           "alerts"
         ],
@@ -2195,6 +2232,7 @@
     },
     "/api/v1/alert-deliveries/{id}/retry": {
       "post": {
+        "operationId": "postAlertDeliveriesByIdRetry",
         "tags": [
           "alerts"
         ],
@@ -2239,6 +2277,7 @@
     },
     "/api/v1/audit": {
       "get": {
+        "operationId": "getAudit",
         "tags": [
           "audit"
         ],
@@ -2661,6 +2700,7 @@
     },
     "/api/v1/auth/keys": {
       "get": {
+        "operationId": "getAuthKeys",
         "tags": [
           "auth"
         ],
@@ -2756,6 +2796,7 @@
         "x-f0-scopes": []
       },
       "post": {
+        "operationId": "postAuthKeys",
         "tags": [
           "auth"
         ],
@@ -2821,6 +2862,7 @@
     },
     "/api/v1/auth/keys/{id}": {
       "delete": {
+        "operationId": "deleteAuthKeysById",
         "tags": [
           "auth"
         ],
@@ -2865,6 +2907,7 @@
     },
     "/api/v1/auth/login": {
       "post": {
+        "operationId": "postAuthLogin",
         "tags": [
           "auth"
         ],
@@ -2904,6 +2947,7 @@
     },
     "/api/v1/auth/logout": {
       "post": {
+        "operationId": "postAuthLogout",
         "tags": [
           "auth"
         ],
@@ -2932,6 +2976,7 @@
     },
     "/api/v1/auth/me": {
       "get": {
+        "operationId": "getAuthMe",
         "tags": [
           "auth"
         ],
@@ -3038,12 +3083,17 @@
     },
     "/api/v1/auth/step-up": {
       "post": {
+        "operationId": "postAuthStepUp",
         "tags": [
           "auth"
         ],
         "summary": "Confirm the session's key again before a reveal",
         "description": "Needs the live session's cookie, a same-origin request and, in the body, the key the session was opened with.",
-        "security": [],
+        "security": [
+          {
+            "session": []
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -3077,6 +3127,7 @@
     },
     "/api/v1/breadcrumbs": {
       "get": {
+        "operationId": "getBreadcrumbs",
         "tags": [
           "breadcrumbs"
         ],
@@ -3138,6 +3189,7 @@
     },
     "/api/v1/breadcrumbs/{id}/abandon": {
       "post": {
+        "operationId": "postBreadcrumbsByIdAbandon",
         "tags": [
           "breadcrumbs"
         ],
@@ -3202,6 +3254,7 @@
     },
     "/api/v1/breadcrumbs/{id}/retire": {
       "post": {
+        "operationId": "postBreadcrumbsByIdRetire",
         "tags": [
           "breadcrumbs"
         ],
@@ -3253,6 +3306,7 @@
     },
     "/api/v1/breadcrumbs/{id}/reveal": {
       "post": {
+        "operationId": "postBreadcrumbsByIdReveal",
         "tags": [
           "breadcrumbs"
         ],
@@ -3314,6 +3368,7 @@
     },
     "/api/v1/codesign-certs": {
       "get": {
+        "operationId": "getCodesignCerts",
         "tags": [
           "codesign"
         ],
@@ -3345,6 +3400,7 @@
         "x-f0-scopes": []
       },
       "post": {
+        "operationId": "postCodesignCerts",
         "tags": [
           "codesign"
         ],
@@ -3445,6 +3501,7 @@
     },
     "/api/v1/codesign-certs/{id}": {
       "delete": {
+        "operationId": "deleteCodesignCertsById",
         "tags": [
           "codesign"
         ],
@@ -3489,6 +3546,7 @@
     },
     "/api/v1/enrollment-tokens": {
       "get": {
+        "operationId": "getEnrollmentTokens",
         "tags": [
           "enrollment"
         ],
@@ -3520,6 +3578,7 @@
         "x-f0-scopes": []
       },
       "post": {
+        "operationId": "postEnrollmentTokens",
         "tags": [
           "enrollment"
         ],
@@ -3583,6 +3642,7 @@
     },
     "/api/v1/enrollment-tokens/{id}": {
       "patch": {
+        "operationId": "patchEnrollmentTokensById",
         "tags": [
           "enrollment"
         ],
@@ -3644,6 +3704,7 @@
         "x-f0-audit": "enrollment_token.update"
       },
       "delete": {
+        "operationId": "deleteEnrollmentTokensById",
         "tags": [
           "enrollment"
         ],
@@ -3688,6 +3749,7 @@
     },
     "/api/v1/incident-groups": {
       "get": {
+        "operationId": "getIncidentGroups",
         "tags": [
           "incident-groups"
         ],
@@ -4130,6 +4192,7 @@
     },
     "/api/v1/incident-groups/bulk-ack": {
       "post": {
+        "operationId": "postIncidentGroupsBulkAck",
         "tags": [
           "incident-groups"
         ],
@@ -4192,6 +4255,7 @@
     },
     "/api/v1/incident-groups/{id}/ack": {
       "post": {
+        "operationId": "postIncidentGroupsByIdAck",
         "tags": [
           "incident-groups"
         ],
@@ -4253,6 +4317,7 @@
     },
     "/api/v1/incident-groups/{id}/notes": {
       "patch": {
+        "operationId": "patchIncidentGroupsByIdNotes",
         "tags": [
           "incident-groups"
         ],
@@ -4324,6 +4389,7 @@
     },
     "/api/v1/incidents": {
       "get": {
+        "operationId": "getIncidents",
         "tags": [
           "incidents"
         ],
@@ -4444,6 +4510,7 @@
         "x-f0-scopes": []
       },
       "post": {
+        "operationId": "postIncidents",
         "tags": [
           "incidents"
         ],
@@ -4594,6 +4661,7 @@
     },
     "/api/v1/incidents/bulk-ack": {
       "post": {
+        "operationId": "postIncidentsBulkAck",
         "tags": [
           "incidents"
         ],
@@ -4652,6 +4720,7 @@
     },
     "/api/v1/incidents/{id}": {
       "get": {
+        "operationId": "getIncidentsById",
         "tags": [
           "incidents"
         ],
@@ -4695,6 +4764,7 @@
     },
     "/api/v1/incidents/{id}/ack": {
       "patch": {
+        "operationId": "patchIncidentsByIdAck",
         "tags": [
           "incidents"
         ],
@@ -4739,6 +4809,7 @@
     },
     "/api/v1/incidents/{id}/notes": {
       "patch": {
+        "operationId": "patchIncidentsByIdNotes",
         "tags": [
           "incidents"
         ],
@@ -4809,6 +4880,7 @@
     },
     "/api/v1/incidents/{id}/reveal": {
       "post": {
+        "operationId": "postIncidentsByIdReveal",
         "tags": [
           "incidents"
         ],
@@ -4882,6 +4954,7 @@
     },
     "/api/v1/internal/gateway-status": {
       "post": {
+        "operationId": "postInternalGatewayStatus",
         "tags": [
           "internal"
         ],
@@ -4957,6 +5030,7 @@
     },
     "/api/v1/known-networks": {
       "get": {
+        "operationId": "getKnownNetworks",
         "tags": [
           "sources"
         ],
@@ -4998,6 +5072,7 @@
         "x-f0-scopes": []
       },
       "post": {
+        "operationId": "postKnownNetworks",
         "tags": [
           "sources"
         ],
@@ -5075,6 +5150,7 @@
     },
     "/api/v1/known-networks/{id}": {
       "patch": {
+        "operationId": "patchKnownNetworksById",
         "tags": [
           "sources"
         ],
@@ -5157,6 +5233,7 @@
         "x-f0-audit": "known_network.update"
       },
       "delete": {
+        "operationId": "deleteKnownNetworksById",
         "tags": [
           "sources"
         ],
@@ -5201,6 +5278,7 @@
     },
     "/api/v1/openapi.json": {
       "get": {
+        "operationId": "getOpenapiJson",
         "tags": [
           "openapi"
         ],
@@ -5234,6 +5312,7 @@
     },
     "/api/v1/release-keys": {
       "get": {
+        "operationId": "getReleaseKeys",
         "tags": [
           "releases"
         ],
@@ -5265,6 +5344,7 @@
         "x-f0-scopes": []
       },
       "post": {
+        "operationId": "postReleaseKeys",
         "tags": [
           "releases"
         ],
@@ -5319,6 +5399,7 @@
     },
     "/api/v1/release-keys/{id}": {
       "delete": {
+        "operationId": "deleteReleaseKeysById",
         "tags": [
           "releases"
         ],
@@ -5363,6 +5444,7 @@
     },
     "/api/v1/stats": {
       "get": {
+        "operationId": "getStats",
         "tags": [
           "stats"
         ],
@@ -5681,6 +5763,7 @@
     },
     "/api/v1/status": {
       "get": {
+        "operationId": "getStatus",
         "tags": [
           "status"
         ],
@@ -5714,6 +5797,7 @@
     },
     "/api/v1/suppressions": {
       "get": {
+        "operationId": "getSuppressions",
         "tags": [
           "sources"
         ],
@@ -5755,6 +5839,7 @@
         "x-f0-scopes": []
       },
       "post": {
+        "operationId": "postSuppressions",
         "tags": [
           "sources"
         ],
@@ -5839,6 +5924,7 @@
     },
     "/api/v1/suppressions/{id}": {
       "patch": {
+        "operationId": "patchSuppressionsById",
         "tags": [
           "sources"
         ],
@@ -5928,6 +6014,7 @@
     },
     "/api/v1/suppressions/{id}/end": {
       "post": {
+        "operationId": "postSuppressionsByIdEnd",
         "tags": [
           "sources"
         ],
@@ -5979,6 +6066,7 @@
     },
     "/api/v1/tokens": {
       "get": {
+        "operationId": "getTokens",
         "tags": [
           "tokens"
         ],
@@ -6098,6 +6186,7 @@
         "x-f0-scopes": []
       },
       "post": {
+        "operationId": "postTokens",
         "tags": [
           "tokens"
         ],
@@ -6196,6 +6285,7 @@
     },
     "/api/v1/tokens/bulk": {
       "post": {
+        "operationId": "postTokensBulk",
         "tags": [
           "tokens"
         ],
@@ -6262,6 +6352,7 @@
     },
     "/api/v1/tokens/bulk-tags": {
       "post": {
+        "operationId": "postTokensBulkTags",
         "tags": [
           "tokens"
         ],
@@ -6327,6 +6418,7 @@
     },
     "/api/v1/tokens/{id}": {
       "get": {
+        "operationId": "getTokensById",
         "tags": [
           "tokens"
         ],
@@ -6501,6 +6593,7 @@
         "x-f0-scopes": []
       },
       "patch": {
+        "operationId": "patchTokensById",
         "tags": [
           "tokens"
         ],
@@ -6601,6 +6694,7 @@
         "x-f0-audit": "token.update"
       },
       "delete": {
+        "operationId": "deleteTokensById",
         "tags": [
           "tokens"
         ],
@@ -6627,7 +6721,17 @@
             "in": "query",
             "required": false,
             "schema": {
-              "type": "string"
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              ]
             }
           }
         ],
@@ -6653,6 +6757,7 @@
     },
     "/api/v1/tokens/{id}/cloud/arm": {
       "post": {
+        "operationId": "postTokensByIdCloudArm",
         "tags": [
           "cloud"
         ],
@@ -6759,6 +6864,7 @@
     },
     "/api/v1/tokens/{id}/cloud/credentials": {
       "get": {
+        "operationId": "getTokensByIdCloudCredentials",
         "tags": [
           "cloud"
         ],
@@ -6804,6 +6910,7 @@
     },
     "/api/v1/tokens/{id}/cloud/module": {
       "get": {
+        "operationId": "getTokensByIdCloudModule",
         "tags": [
           "cloud"
         ],
@@ -6849,6 +6956,7 @@
     },
     "/api/v1/tokens/{id}/files/{idx}": {
       "get": {
+        "operationId": "getTokensByIdFilesByIdx",
         "tags": [
           "tokens"
         ],
@@ -6900,6 +7008,7 @@
     },
     "/api/v1/tokens/{id}/image": {
       "post": {
+        "operationId": "postTokensByIdImage",
         "tags": [
           "tokens"
         ],
@@ -6974,6 +7083,7 @@
     },
     "/api/v1/tokens/{id}/incidents": {
       "get": {
+        "operationId": "getTokensByIdIncidents",
         "tags": [
           "tokens"
         ],
@@ -7017,6 +7127,7 @@
     },
     "/api/v1/tokens/{id}/internal-config": {
       "get": {
+        "operationId": "getTokensByIdInternalConfig",
         "tags": [
           "internal"
         ],
@@ -7059,6 +7170,7 @@
     },
     "/api/v1/tokens/{id}/internal-image": {
       "get": {
+        "operationId": "getTokensByIdInternalImage",
         "tags": [
           "internal"
         ],
@@ -7101,6 +7213,7 @@
     },
     "/api/v1/tokens/{id}/internal-page": {
       "get": {
+        "operationId": "getTokensByIdInternalPage",
         "tags": [
           "internal"
         ],
@@ -7143,6 +7256,7 @@
     },
     "/api/v1/tokens/{id}/reclone": {
       "post": {
+        "operationId": "postTokensByIdReclone",
         "tags": [
           "tokens"
         ],
@@ -7187,6 +7301,7 @@
     },
     "/api/v1/tokens/{id}/status": {
       "patch": {
+        "operationId": "patchTokensByIdStatus",
         "tags": [
           "tokens"
         ],

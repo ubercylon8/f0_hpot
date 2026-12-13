@@ -9,6 +9,7 @@ import {
   incidentReportSchema,
   tokenBulkSchema,
   tokenCreateBodySchema,
+  tokenDeleteQuerySchema,
   tokenImageUploadSchema,
   tokenStatusPatchSchema,
   TOKEN_ID_MAX_LENGTH,
@@ -405,8 +406,11 @@ export function registerTokenRoutes(
     const { id } = request.params as { id: string };
     // ?hard=true deletes the token, its files, and its incident history;
     // the default is a soft revoke (history preserved, triggering stops).
-    const { hard } = request.query as { hard?: string };
-    if (hard === "true") {
+    // Fastify's query parser gives only strings and arrays of strings, which
+    // the schema takes: a refusal here is not expected.
+    const query = tokenDeleteQuerySchema.safeParse(request.query ?? {});
+    if (!query.success) return reply.badRequest(query.error.issues.map((i) => i.message).join("; "));
+    if (query.data.hard === "true") {
       if (!db.select({ id: tokens.id }).from(tokens).where(eq(tokens.id, id)).get()) {
         return reply.notFound("token not found");
       }

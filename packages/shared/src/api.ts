@@ -56,11 +56,12 @@ export const tokenBulkSchema = z.object({
 });
 
 /**
- * DELETE /tokens/:id: `hard=true` deletes the token, its files and its
- * incident history; any other value, or none, revokes it and keeps them.
- * Documentation only: the handler reads the one value it acts on.
+ * DELETE /tokens/:id: `hard=true`, exactly and once, deletes the token, its
+ * files and its incident history; any other value (`false`, `1`, `TRUE`, a
+ * repeated `hard`), or none, revokes it and keeps them. A repeated key
+ * reaches the handler as an array, which is taken and means a revoke.
  */
-export const tokenDeleteQuerySchema = z.object({ hard: z.string().optional() });
+export const tokenDeleteQuerySchema = z.object({ hard: z.union([z.string(), z.array(z.string())]).optional() });
 
 /** PATCH /tokens/:id/status. */
 export const tokenStatusPatchSchema = z.object({ status: tokenStatusSchema });
@@ -196,7 +197,7 @@ function trimAsciiSpaces(value: string): string {
  * zero-width characters are Cf; they stay listed for older Unicode data.
  */
 const HOSTNAME_FORBIDDEN =
-  /[\s\p{Cc}\p{Cf}\p{Co}\p{Cn}\p{Cs}\p{Zs}\p{Zl}\p{Zp}᠎​-‍⁠﻿]/u;
+  /[\s\p{Cc}\p{Cf}\p{Co}\p{Cn}\p{Cs}\p{Zs}\p{Zl}\p{Zp}\u180E\u200B-\u200D\u2060\uFEFF]/u;
 
 /**
  * The form two enrollment hostnames are compared in: surrounding ASCII

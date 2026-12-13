@@ -10,7 +10,8 @@ import type { RouteInfo } from "../route-access.js";
 import { buildServer } from "../server.js";
 import { bearer, makeKey } from "../test-helpers.js";
 import { API_ROUTES, findApiRoute, type ApiRoute } from "./registry.js";
-import { apiVersion, buildOpenApi, hasRefinement, OPENAPI_DOC_PATH, serializeOpenApi, type OpenApiDocument } from "./build.js";
+import { knownNetworkPatchSchema, tokenBulkSchema } from "@f0/deception-shared";
+import { apiVersion, buildOpenApi, hasRefinement, OPENAPI_DOC_PATH, operationId, serializeOpenApi, type OpenApiDocument } from "./build.js";
 
 const ENV = ["F0_ADMIN_TOKEN", "F0_OPEN_MODE"] as const;
 const saved: Record<string, string | undefined> = {};
@@ -76,6 +77,11 @@ describe("the route registry", () => {
     expect(findApiRoute("GET", "/api/v1/tokens/abc")).toBeUndefined();
   });
 
+  it("tells a schema with a refinement from one without", () => {
+    expect(hasRefinement(knownNetworkPatchSchema)).toBe(true);
+    expect(hasRefinement(tokenBulkSchema)).toBe(false);
+  });
+
   it("states a constraint the converter drops (a refinement) in the operation's description", () => {
     const silent = API_ROUTES.filter(
       (r: ApiRoute) => [r.params, r.query, r.body].some((s) => s !== undefined && hasRefinement(s)) && !r.description,
@@ -120,6 +126,31 @@ describe("the OpenAPI document", () => {
       });
     }
     expect(doc.paths["/api/v1/tokens/{id}"]?.["get"]).toBeDefined();
+  });
+
+  it("gives each operation its own operationId, from its method and path", () => {
+    const ops = operations(documented());
+    const ids = ops.map(({ op }) => op["operationId"]);
+    expect(new Set(ids).size).toBe(ops.length);
+    for (const id of ids) expect(id).toMatch(/^[a-z]+[A-Z][A-Za-z0-9]*$/);
+    expect(operationId({ method: "GET", path: "/api/v1/tokens/:id/files/:idx" })).toBe("getTokensByIdFilesByIdx");
+    expect(operationId({ method: "POST", path: "/api/v1/incident-groups/bulk-ack" })).toBe("postIncidentGroupsBulkAck");
+    expect(operationId({ method: "GET", path: "/api/v1/openapi.json" })).toBe("getOpenapiJson");
+    // Two paths that differ only in what the id drops collide, and the build refuses.
+    const twin: ApiRoute = { method: "POST", path: "/api/v1/auth/login/", tag: "auth", summary: "x", answers: { 204: null } };
+    const access: RouteInfo[] = [...routes, { method: "POST", url: twin.path, scopes: ["open"] }];
+    expect(() => buildOpenApi([...API_ROUTES, twin], access, apiVersion())).toThrow(/operationId postAuthLogin/);
+  });
+
+  it("documents the credential an open route checks itself, and none where it checks none", () => {
+    const doc = documented();
+    expect(doc.paths["/api/v1/auth/step-up"]?.["post"]?.security).toEqual([{ session: [] }]);
+    expect(doc.paths["/api/v1/agent/heartbeat"]?.["post"]?.security).toEqual([{ bearer: [] }]);
+    for (const path of ["/api/v1/auth/login", "/api/v1/auth/logout", "/api/v1/agent/enroll"]) {
+      expect(doc.paths[path]?.["post"]?.security, path).toEqual([]);
+    }
+    expect(doc.paths["/api/v1/tokens"]?.["get"]?.security).toEqual([{ session: [] }, { bearer: [] }]);
+    expect(doc.paths["/api/v1/internal/gateway-status"]?.["post"]?.security).toEqual([{ bearer: [] }]);
   });
 
   it("carries each route's access as the server declares it", () => {

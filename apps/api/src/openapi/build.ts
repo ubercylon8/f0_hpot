@@ -42,6 +42,7 @@ export function apiVersion(): string {
 export type JsonSchema = Record<string, unknown>;
 
 export interface OpenApiOperation {
+  operationId: string;
   tags: string[];
   summary: string;
   description?: string;
@@ -163,13 +164,34 @@ function placed(json: JsonSchema, components: ReadonlySet<string>): JsonSchema {
   return rewriteRefs(rest, components) as JsonSchema;
 }
 
+/** `/a-b/c.d` as `ABCD`: each word of `segment` capitalised. */
+const pascal = (segment: string): string =>
+  segment
+    .split(/[^A-Za-z0-9]+/)
+    .filter((w) => w.length > 0)
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+    .join("");
+
+/**
+ * The operation's id, from its method and path below /api/v1: `GET
+ * /api/v1/tokens/:id/files/:idx` is `getTokensByIdFilesByIdx`.
+ */
+export function operationId(route: Pick<ApiRoute, "method" | "path">): string {
+  const words = route.path
+    .replace(/^\/api\/v1\//, "")
+    .split("/")
+    .map((s) => (s.startsWith(":") ? `By${pascal(s.slice(1))}` : pascal(s)));
+  return `${route.method.toLowerCase()}${words.join("")}`;
+}
+
 /** Fastify's `/a/:id` as OpenAPI's `/a/{id}`. */
 const openApiPath = (path: string): string => path.replace(/:([A-Za-z0-9_]+)/g, "{$1}");
 
 const pathParams = (path: string): string[] => [...path.matchAll(/:([A-Za-z0-9_]+)/g)].map((m) => m[1] ?? "");
 
-function security(info: RouteInfo): Record<string, string[]>[] {
-  if (info.scopes.includes("open")) return [];
+function security(route: ApiRoute, info: RouteInfo): Record<string, string[]>[] {
+  if (info.scopes.includes("open")) return route.credential === undefined ? [] : [{ [route.credential]: [] }];
+  if (route.credential !== undefined) throw new Error(`${route.method} ${route.path}: a credential is named only for a scope open route`);
   if (info.permission !== undefined) return [{ session: [] }, { bearer: [] }];
   return [{ bearer: [] }];
 }
@@ -293,6 +315,7 @@ export function buildOpenApi(routes: readonly ApiRoute[], access: readonly Route
 
   const paths: Record<string, Record<string, OpenApiOperation>> = {};
   const tags = new Set<string>();
+  const operationIds = new Set<string>();
   const sorted = [...routes].sort((a, b) =>
     a.path === b.path
       ? METHOD_ORDER.indexOf(a.method) - METHOD_ORDER.indexOf(b.method)
@@ -335,11 +358,15 @@ export function buildOpenApi(routes: readonly ApiRoute[], access: readonly Route
       content: { "application/json": { schema: convert({ kind: "answer", io: "output", schema: apiErrorSchema }) } },
     };
     tags.add(route.tag);
+    const id = operationId(route);
+    if (operationIds.has(id)) throw new Error(`${opKey(route)}: its operationId ${id} is another route's`);
+    operationIds.add(id);
     const operation: OpenApiOperation = {
+      operationId: id,
       tags: [route.tag],
       summary: route.summary,
       ...(route.description !== undefined ? { description: route.description } : {}),
-      security: security(info),
+      security: security(route, info),
       ...(params.length > 0 ? { parameters: params } : {}),
       ...(requestBody !== undefined ? { requestBody } : {}),
       responses,

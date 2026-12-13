@@ -110,6 +110,11 @@ export interface ApiRoute {
   body?: z.ZodType;
   /** Each 2xx status the route answers with its body's schema; null: no JSON body, or none documented yet. */
   answers: Partial<Record<AnswerStatus, z.ZodType | null>>;
+  /**
+   * A scope `open` route only: the credential its handler checks itself
+   * (the access hook admits everyone there), documented as its security.
+   */
+  credential?: "session" | "bearer";
 }
 
 /** `:id` read as `schema` (a plain string where no shared id schema exists). */
@@ -150,6 +155,7 @@ export const API_ROUTES: readonly ApiRoute[] = [
     tag: "auth",
     summary: "Confirm the session's key again before a reveal",
     description: "Needs the live session's cookie, a same-origin request and, in the body, the key the session was opened with.",
+    credential: "session",
     body: consoleKeyBodySchema,
     answers: { 204: null },
   },
@@ -527,6 +533,7 @@ export const API_ROUTES: readonly ApiRoute[] = [
     tag: "agent",
     summary: "An agent's heartbeat: report state, receive sensors, deployments and files",
     description: "Authenticated by the agent's key (bearer) and `agent_id`.",
+    credential: "bearer",
     body: agentHeartbeatSchema.extend(agentHeartbeatIdentitySchema.shape),
     answers: { 200: null },
   },
