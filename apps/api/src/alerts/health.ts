@@ -39,6 +39,11 @@ export interface SystemAlert {
   excludeChannelId?: string;
   /** Sends to this channel alone, exempt from the hourly limit (`backlog_summary`). */
   onlyChannelId?: string;
+  /**
+   * Exempt from the hourly limit, which it neither reads nor writes: an
+   * announcement of one change an operator made, each of which is told.
+   */
+  exempt?: true;
 }
 
 /** The `pipeline_state` key of the hourly limit on one `(code, subject)`. */
@@ -100,7 +105,7 @@ export function raiseSystemAlert(
 ): string | null {
   const nowIso = now.toISOString();
   const limitKey = systemAlertLimitKey(a.code, a.subject);
-  const limited = a.onlyChannelId === undefined;
+  const limited = a.onlyChannelId === undefined && a.exempt !== true;
   if (limited && !systemAlertDue(tx, a.code, a.subject, now.getTime())) return null;
 
   // The channel a backlog summary is about hears it whatever its filter says.

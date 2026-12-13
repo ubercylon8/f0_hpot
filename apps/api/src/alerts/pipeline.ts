@@ -10,6 +10,7 @@ import { alertChannels, incidents, tokens } from "../db/schema.js";
 import { openChannelConfig, SECRET_UNAVAILABLE } from "../sealed-columns.js";
 import { SealError, type Sealer } from "../sealing.js";
 import { redactEvent, redactStored } from "../vault.js";
+import { raiseSystemAlert, type SystemAlert } from "./health.js";
 import { enqueueAlert, type DbOrTx } from "./outbox.js";
 import { channelsFor } from "./routing.js";
 import { senders as defaultSenders } from "./senders.js";
@@ -281,6 +282,17 @@ export class AlertPipeline {
   /** Call once the ingest transaction has committed. */
   afterCommit(): void {
     this.worker.nudge();
+  }
+
+  /**
+   * Announces one change an operator made (a channel narrowed, routing tags
+   * moved): a system alert through `tx`, exempt from the hourly limit, to
+   * every enabled channel that takes system alerts as `tx` reads them now,
+   * but `excludeChannelId`. Returns whether one was enqueued (false: no
+   * channel takes it). Call `afterCommit` once `tx` has committed.
+   */
+  announce(tx: DbOrTx, a: Pick<SystemAlert, "code" | "subject" | "message" | "severity" | "excludeChannelId">): boolean {
+    return raiseSystemAlert(tx, { ...a, exempt: true }, new Date(this.now()), this.opts.maxAgeHours) !== null;
   }
 
   /**

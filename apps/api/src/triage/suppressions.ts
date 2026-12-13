@@ -16,9 +16,9 @@ import {
   type Suppression,
 } from "@f0/deception-shared";
 import type { DbOrTx } from "../alerts/outbox.js";
-import { raiseSystemAlert, systemAlertLimitKey } from "../alerts/health.js";
+import { raiseSystemAlert } from "../alerts/health.js";
 import { safeText } from "../alerts/agent-monitor.js";
-import { pipelineState, suppressions } from "../db/schema.js";
+import { suppressions } from "../db/schema.js";
 
 /*
  * Suppressions: for a window, the incidents from a network (optionally only
@@ -153,10 +153,9 @@ export function suppressionMessage(change: { action: "created" | "changed" | "en
 
 /**
  * Raises `suppression_changed` (high) for one create, edit or end, to every
- * channel whose filter takes system alerts. The subject `<id>:<revision>`
- * is new at every change, so the hourly limit never defers one; its limit
- * row is removed again at once, as no later alert can share the subject.
- * Returns whether an alert was enqueued (false: no channel takes it).
+ * channel whose filter takes system alerts. It is exempt from the hourly
+ * limit, so no change goes untold; the subject `<id>:<revision>` names the
+ * change. Returns whether an alert was enqueued (false: no channel takes it).
  */
 export function announceSuppression(
   tx: DbOrTx,
@@ -167,10 +166,9 @@ export function announceSuppression(
   const subject = `${change.row.id}:${change.row.revision}`;
   const alertId = raiseSystemAlert(
     tx,
-    { code: "suppression_changed", subject, severity: "high", message: suppressionMessage(change) },
+    { code: "suppression_changed", subject, severity: "high", message: suppressionMessage(change), exempt: true },
     now,
     maxAgeHours,
   );
-  tx.delete(pipelineState).where(eq(pipelineState.key, systemAlertLimitKey("suppression_changed", subject))).run();
   return alertId !== null;
 }

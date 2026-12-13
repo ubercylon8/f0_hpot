@@ -92,6 +92,16 @@ export function actorOf(p: Principal | null): AuditActor {
   }
 }
 
+/**
+ * Who made a change, in the words of a system alert or a stored row: the
+ * principal's label, or its kind when it has none.
+ */
+export function actorLabel(p: Principal | null): string {
+  const actor = actorOf(p);
+  const label = actor.label?.trim() ?? "";
+  return label !== "" ? label : actor.kind;
+}
+
 export interface AuditEvent {
   actor: AuditActor;
   action: AuditAction;

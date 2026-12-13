@@ -4,6 +4,8 @@ import { z } from "zod";
 import type { Db } from "../db/index.js";
 import { alertChannels, alertDeliveries, pipelineState } from "../db/schema.js";
 import { announcedFailureKey, channelStateKeys } from "../alerts/health.js";
+import { channelChangedMessage, channelDeletedMessage, narrowings } from "../alerts/channel-changes.js";
+import { actorLabel } from "../audit.js";
 import { newId } from "../ids.js";
 import type { AlertPipeline } from "../alerts/pipeline.js";
 import {
@@ -256,13 +258,29 @@ export function registerAlertRoutes(
 
   app.delete("/api/v1/alert-channels/:id", { config: { permission: "channels:write", audit: "channel.delete" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
-    const deleted = db.transaction((tx) => {
-      const result = tx.delete(alertChannels).where(eq(alertChannels.id, id)).run();
+    const actor = actorLabel(request.principal ?? null);
+    const outcome = db.transaction((tx) => {
+      const ch = tx
+        .select({ id: alertChannels.id, kind: alertChannels.kind, label: alertChannels.label })
+        .from(alertChannels)
+        .where(eq(alertChannels.id, id))
+        .get();
+      if (!ch) return { deleted: false, announced: false };
+      // Told to the other channels that take system alerts, before it goes.
+      const announced = pipeline.announce(tx, {
+        code: "channel_changed",
+        subject: id,
+        severity: "high",
+        message: channelDeletedMessage(ch, actor),
+        excludeChannelId: id,
+      });
+      tx.delete(alertChannels).where(eq(alertChannels.id, id)).run();
       // Its hourly limits and announced-failure marker go with it.
       tx.delete(pipelineState).where(inArray(pipelineState.key, channelStateKeys(id))).run();
-      return result.changes > 0;
+      return { deleted: true, announced };
     });
-    if (!deleted) return reply.notFound("channel not found");
+    if (!outcome.deleted) return reply.notFound("channel not found");
+    if (outcome.announced) pipeline.afterCommit();
     return reply.send({ ok: true });
   });
 
@@ -419,7 +437,41 @@ export function registerAlertRoutes(
       if (from !== to) request.audit.detail = { ...request.audit.detail, signing: { from, to } };
     }
 
-    db.transaction((tx) => {
+    // What the edit takes away from what the channel receives. Where it
+    // sends is decided by every config field but a secret and the signing
+    // (a wrong one of those makes deliveries fail, which is reported).
+    const rerouted = configChange
+      ? configChange.changed.filter((k) => !SECRET_KEY_RE.test(k) && k !== "signing")
+      : [];
+    if (configChange?.destinationChanged && rerouted.length === 0) rerouted.push("destination");
+    const after = {
+      enabled: patch.enabled ?? existing.enabled,
+      throttle: patch.throttle ?? existing.throttle,
+      filter: patch.filter !== undefined ? patch.filter : existing.filter,
+    };
+    const narrowed = narrowings(
+      { enabled: existing.enabled, throttle: existing.throttle, filter: existing.filter ?? null },
+      { ...after, filter: after.filter ?? null },
+      rerouted,
+    );
+    // Turned off or sending elsewhere, the channel would not see its own
+    // alert; otherwise it is told too, its filter as it was (a filter is
+    // read when an alert is queued), so the last channel that takes system
+    // alerts is never narrowed in silence.
+    const gone = !after.enabled || rerouted.length > 0;
+    const actor = actorLabel(request.principal ?? null);
+
+    const announced = db.transaction((tx) => {
+      // Recipients as the channels are before the change.
+      const told =
+        narrowed.length > 0 &&
+        pipeline.announce(tx, {
+          code: "channel_changed",
+          subject: id,
+          severity: "high",
+          message: channelChangedMessage(existing, actor, narrowed, gone),
+          ...(gone ? { excludeChannelId: id } : {}),
+        });
       tx.update(alertChannels).set(patch).where(eq(alertChannels.id, id)).run();
       // Starting clean also means no recovery is owed for a failure before the switch-off.
       if (turnsOn) tx.delete(pipelineState).where(eq(pipelineState.key, announcedFailureKey(id))).run();
@@ -430,7 +482,9 @@ export function registerAlertRoutes(
           .where(and(eq(alertDeliveries.channelId, id), eq(alertDeliveries.status, "pending")))
           .run();
       }
+      return told;
     });
+    if (announced) pipeline.afterCommit();
     return reply.send({ ok: true });
   });
 

@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import { and, asc, desc, eq, gt, isNull, ne, sql } from "drizzle-orm";
-import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import type { FastifyInstance, FastifyReply } from "fastify";
 import type { z } from "zod";
 import {
   cidrTooBroad,
@@ -26,7 +26,7 @@ import type { Db } from "../db/index.js";
 import type { DbOrTx } from "../alerts/outbox.js";
 import { knownNetworks, suppressions } from "../db/schema.js";
 import { newId } from "../ids.js";
-import { actorOf } from "../audit.js";
+import { actorLabel } from "../audit.js";
 import {
   announceSuppression,
   scopeReadable,
@@ -183,7 +183,7 @@ export function registerSourceRoutes(
     const startsAt = input.startsAt ?? atIso;
     const shape = suppressionShapeError(input.cidr, startsAt, input.endsAt, at);
     if (shape) return refuseSuppression(reply, shape);
-    const actor = actorLabel(request);
+    const actor = actorLabel(request.principal);
     const result = db.transaction((tx): SuppressionChange | SuppressionRefusal => {
       const live =
         tx
@@ -226,7 +226,7 @@ export function registerSourceRoutes(
     const patch = parsed.data;
     const at = now();
     const atIso = new Date(at).toISOString();
-    const actor = actorLabel(request);
+    const actor = actorLabel(request.principal);
     const result = db.transaction((tx): (SuppressionChange & { fields: string[] }) | SuppressionRefusal => {
       const current = suppressionRow(tx, id);
       if (!current) return { status: 404 };
@@ -291,7 +291,7 @@ export function registerSourceRoutes(
     const { id } = request.params as { id: string };
     const at = now();
     const atIso = new Date(at).toISOString();
-    const actor = actorLabel(request);
+    const actor = actorLabel(request.principal);
     const result = db.transaction((tx): SuppressionChange | SuppressionRefusal => {
       const current = suppressionRow(tx, id);
       if (!current) return { status: 404 };
@@ -311,13 +311,6 @@ export function registerSourceRoutes(
     request.audit.detail = { cidr: result.suppression.cidr };
     return reply.send(result);
   });
-}
-
-/** What a suppression's creator or ender is recorded as: the principal's label, or its kind when it has none. */
-function actorLabel(request: FastifyRequest): string {
-  const actor = actorOf(request.principal);
-  const label = actor.label?.trim() ?? "";
-  return label !== "" ? label : actor.kind;
 }
 
 const SUPPRESSION_REFUSALS = {
