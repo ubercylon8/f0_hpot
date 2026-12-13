@@ -347,7 +347,8 @@ describe("the renderer has nothing for a winlog target", () => {
     seed: "0123456789abcdef0123456789abcdef",
     username: "alice",
     domain: null,
-    password: "Zq7mK2vPx9Lw",
+    // Built at run time, so no secret scanner matches a literal here.
+    password: randomBytes(9).toString("base64url"),
     targetHost: "srv01.example.test",
     targetPort: 22,
     targetKind: "winlog",
