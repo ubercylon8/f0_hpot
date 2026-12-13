@@ -1314,7 +1314,8 @@ export function registerAgentRoutes(
     let saved: { version: number; changed: number };
     try {
       saved = db.transaction((tx) => {
-        // First, so that of two saves from one version only one is written.
+        // First, so that of two saves from one version only one is written
+        // (set back below when the save changes no row).
         const version = bumpSensorsVersion(tx, id, from);
         if (version === null) {
           const current = tx.select({ v: agents.sensorsVersion }).from(agents).where(eq(agents.id, id)).get();
@@ -1457,6 +1458,12 @@ export function registerAgentRoutes(
         for (const b of bound) {
           if (watched.has(b.tokenId)) continue;
           tx.delete(agentTokens).where(and(eq(agentTokens.agentId, id), eq(agentTokens.tokenId, b.tokenId))).run();
+        }
+        // A save that changes no row leaves the version where it was, so an
+        // editor open elsewhere is not told its sensors changed.
+        if (changed + plan.insert.length + plan.remove.length === 0) {
+          tx.update(agents).set({ sensorsVersion: from }).where(eq(agents.id, id)).run();
+          return { version: from, changed };
         }
         return { version, changed };
       });

@@ -105,6 +105,21 @@ describe("sensors_version", () => {
     expect(now.sensors).toEqual(afterFirst);
   });
 
+  it("stays as it is when a save changes no row, so another editor's save from it is taken", async () => {
+    const s = await setup();
+    const a = await agentFixture(s.app, { admin: s.admin });
+    expect((await s.put(a.agentId, { sensors: [SSH, HTTP], sensorsVersion: 0 })).json()).toEqual({ ok: true, sensorsVersion: 1 });
+    const stored = (await s.listed(a.agentId)).sensors;
+    const same = stored.map((x) => ({ id: x.id, kind: x.kind, enabled: x.enabled, config: x.config }));
+    const again = await s.put(a.agentId, { sensors: same, sensorsVersion: 1 });
+    expect(again.statusCode, again.body).toBe(200);
+    expect(again.json()).toEqual({ ok: true, sensorsVersion: 1 });
+    expect(s.lastAudit()!.detail).toMatchObject({ version: { from: 1, to: 1 }, kept: 2, changed: 0, added: 0, removed: 0 });
+    // The other tab, loaded at 1, saves a change.
+    const other = await s.put(a.agentId, { sensors: same.slice(0, 1), sensorsVersion: 1 });
+    expect(other.json()).toEqual({ ok: true, sensorsVersion: 2 });
+  });
+
   it("answers a save that names no version 400 sensors_version_required, writing nothing", async () => {
     const s = await setup();
     const a = await agentFixture(s.app, { admin: s.admin });
