@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"time"
 )
@@ -114,7 +115,7 @@ var startHook func(SensorSpec)
 // shutdownGrace bounds how long Apply and StopAll wait for the sensors
 // they stop to release their ports. A wedged sensor must not stall the
 // heartbeat loop forever.
-const shutdownGrace = 10 * time.Second
+var shutdownGrace = 10 * time.Second // tests shorten it
 
 // Apply brings the running sensors in line with specs and says how many it
 // kept, stopped and started. Only enabled specs run. A running sensor whose
@@ -252,7 +253,8 @@ func startRun(spec SensorSpec, key string, after *running, report Reporter) *run
 }
 
 // stopRuns cancels every run of rs, then waits for them all, up to
-// shutdownGrace in all.
+// shutdownGrace in all. Those still running then are named in the log
+// (they may still hold their ports) and left to end on their own.
 func stopRuns(rs []*running) {
 	if len(rs) == 0 {
 		return
@@ -262,13 +264,22 @@ func stopRuns(rs []*running) {
 	}
 	grace := time.NewTimer(shutdownGrace)
 	defer grace.Stop()
-	for _, r := range rs {
+	for i, r := range rs {
 		select {
 		case <-r.done:
+			continue
 		case <-grace.C:
-			log.Printf("sensors: shutdown timed out after %s; ports may still be held", shutdownGrace)
-			return
 		}
+		var stuck []string
+		for _, s := range rs[i:] {
+			select {
+			case <-s.done:
+			default:
+				stuck = append(stuck, fmt.Sprintf("%s (%s)", s.spec.ID, s.spec.Kind))
+			}
+		}
+		log.Printf("sensors: shutdown timed out after %s; still stopping, and may still hold their ports: %s", shutdownGrace, strings.Join(stuck, ", "))
+		return
 	}
 }
 

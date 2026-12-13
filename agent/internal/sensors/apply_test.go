@@ -741,3 +741,24 @@ func TestApplyRunsBothSpecsOfARepeatedID(t *testing.T) {
 		t.Fatalf("A started %d times; want 1", n)
 	}
 }
+
+// A sensor that does not stop within the grace is named in the log, and
+// the apply goes on.
+func TestApplyNamesASensorThatDoesNotStopInTime(t *testing.T) {
+	logs := captureLogSafe(t)
+	prev := shutdownGrace
+	shutdownGrace = 50 * time.Millisecond
+	t.Cleanup(func() { shutdownGrace = prev })
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	registerFunc(t, "test_slow_stop", func(ctx context.Context, _ map[string]interface{}, _ Reporter) error {
+		<-ctx.Done()
+		<-release
+		return nil
+	})
+	applyOK(t, []SensorSpec{{ID: "sns_slow", Kind: "test_slow_stop", Enabled: true, Config: map[string]interface{}{}}}, 0, 0, 1)
+	applyOK(t, nil, 0, 1, 0)
+	if l := logs.line("shutdown timed out"); !strings.Contains(l, "sns_slow (test_slow_stop)") {
+		t.Fatalf("log line %q does not name the sensor", l)
+	}
+}

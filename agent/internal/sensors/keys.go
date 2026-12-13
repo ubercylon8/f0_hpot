@@ -74,8 +74,9 @@ func hostWriter() *hostwrite.Writer {
 }
 
 // sensorKeyName names a sensor's key by kind and port ("rdp-3389.pem"), not
-// by the console's sensor id: saving the sensors in the console re-creates
-// every row, so an id does not survive a save.
+// by the console's sensor id: a sensor deleted and added again, or one
+// from an older console that re-creates every row on a save, gets a new
+// id, and should still present the keys of the honeypot on that port.
 func sensorKeyName(kind string, port int, ext string) string {
 	return fmt.Sprintf("%s-%d.%s", kind, port, ext)
 }
