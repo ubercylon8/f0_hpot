@@ -101,9 +101,30 @@ func TestOwnerVerdict(t *testing.T) {
 			t.Errorf("the warning does not say %q: %s", want, warning)
 		}
 	}
+	if !strings.HasPrefix(warning, "warning: foreign owner: ") {
+		t.Errorf("the warning does not say it is a foreign owner: %s", warning)
+	}
 	refuse, warning = ownerVerdict(other, false)
 	if refuse != nil || !strings.Contains(warning, "not a plain directory") {
 		t.Errorf("enrolled, other problem: refuse %v, warning %q", refuse, warning)
+	}
+	// An owner that could not be read: refused at an enrolment, a warning
+	// that says so (not "foreign owner") otherwise.
+	unreadable := &ownerUnreadable{what: "state directory", dir: dir, err: errors.New("access is denied")}
+	if refuse, warning := ownerVerdict(unreadable, true); refuse != unreadable || warning != "" {
+		t.Errorf("enrolling, owner unreadable: refuse %v, warning %q", refuse, warning)
+	}
+	refuse, warning = ownerVerdict(unreadable, false)
+	if refuse != nil {
+		t.Fatalf("an enrolled agent was refused over an unreadable owner: %v", refuse)
+	}
+	for _, want := range []string{"warning: owner could not be read: ", dir, "access is denied"} {
+		if !strings.Contains(warning, want) {
+			t.Errorf("the unreadable-owner warning does not say %q: %s", want, warning)
+		}
+	}
+	if strings.Contains(warning, "foreign owner") {
+		t.Errorf("an unreadable owner was called foreign: %s", warning)
 	}
 }
 
@@ -203,7 +224,7 @@ func TestAnEnrolledAgentWarnsOnceAndGoesOn(t *testing.T) {
 		t.Fatalf("want one warning for the state directory and one for the key directory, got %d lines:\n%s", len(lines), logged)
 	}
 	for i, d := range []string{dir, filepath.Join(dir, "keys")} {
-		if !strings.HasPrefix(lines[i], "warning: ") || !strings.Contains(lines[i], " "+d+" is owned by "+otherSID+",") {
+		if !strings.HasPrefix(lines[i], "warning: foreign owner: ") || !strings.Contains(lines[i], " "+d+" is owned by "+otherSID+",") {
 			t.Errorf("line %d does not warn about %s: %s", i, d, lines[i])
 		}
 	}

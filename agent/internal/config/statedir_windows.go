@@ -171,19 +171,19 @@ func checkDirOwner(what, dir string) error {
 	}
 	sd, err := windows.GetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
 	if err != nil {
-		return fmt.Errorf("cannot read the owner of the %s %s: %w", what, dir, err)
+		return &ownerUnreadable{what: what, dir: dir, err: err}
 	}
 	owner, _, err := sd.Owner()
 	if err != nil {
-		return fmt.Errorf("cannot read the owner of the %s %s: %w", what, dir, err)
+		return &ownerUnreadable{what: what, dir: dir, err: err}
+	}
+	if owner == nil {
+		return &ownerUnreadable{what: what, dir: dir, err: errors.New("it has no owner")}
 	}
 	self, err := processUser()
 	if err != nil {
-		return err
+		return &ownerUnreadable{what: what, dir: dir, err: fmt.Errorf("this process's account: %w", err)}
 	}
-	ownerSID := ""
-	if owner != nil {
-		ownerSID = owner.String()
-	}
+	ownerSID := owner.String()
 	return ownerProblem(what, dir, ownerSID, self.String())
 }

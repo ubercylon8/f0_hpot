@@ -576,9 +576,9 @@ jobs:
           $text = ((Get-Content -Raw -LiteralPath $out), (Get-Content -Raw -LiteralPath $err)) -join "`n"
           $text | Out-Host
           if ($exited) { throw "the enrolled agent stopped (exit $($p.ExitCode))" }
-          if (-not $text.Contains("warning: the state directory $StateDir is owned by S-1-5-32-545,")) { throw 'no warning naming the directory and its owner' }
+          if (-not $text.Contains("warning: foreign owner: the state directory $StateDir is owned by S-1-5-32-545,")) { throw 'no warning naming the directory and its owner' }
           if (-not $text.Contains($fix)) { throw 'the warning does not give the fix' }
-          if (([regex]::Matches($text, 'warning: the state directory ')).Count -ne 1) { throw 'the state directory was warned about more than once' }
+          if (([regex]::Matches($text, 'warning: foreign owner: the state directory ')).Count -ne 1) { throw 'the state directory was warned about more than once' }
           Write-Host 'warned once, with the fix, and kept running'
 
           Write-Host '== an enrolled agent, as the MSI service'

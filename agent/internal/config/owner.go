@@ -49,6 +49,19 @@ func ownerProblem(what, dir, owner, self string) error {
 	return &foreignOwner{what: what, dir: dir, owner: owner, self: self}
 }
 
+// ownerUnreadable is a directory whose owner could not be read, or the
+// account this process runs as.
+type ownerUnreadable struct {
+	what, dir string
+	err       error
+}
+
+func (e *ownerUnreadable) Error() string {
+	return fmt.Sprintf("the owner of the %s %s could not be read: %v", e.what, e.dir, e.err)
+}
+
+func (e *ownerUnreadable) Unwrap() error { return e.err }
+
 func ownerName(owner string) string {
 	if owner == "" {
 		return "no account"
@@ -79,14 +92,21 @@ func ownerVerdict(checked error, enrolling bool) (refuse error, warning string) 
 		return checked, ""
 	}
 	var fo *foreignOwner
-	if errors.As(checked, &fo) {
-		return nil, fmt.Sprintf("warning: the %s %s is owned by %s, not by SYSTEM, Administrators or the account the agent runs as (%s): "+
+	var ou *ownerUnreadable
+	switch {
+	case errors.As(checked, &fo):
+		return nil, fmt.Sprintf("warning: foreign owner: the %s %s is owned by %s, not by SYSTEM, Administrators or the account the agent runs as (%s): "+
 			"its owner can let any account read the agent key or change the console it trusts. "+
 			"If you know that account (an administrator who enrolled this agent), make Administrators the owner from an elevated prompt: "+
 			"icacls \"%s\" /setowner *S-1-5-32-544 /T; if you do not, retire this agent and enrol the host again",
 			fo.what, fo.dir, ownerName(fo.owner), fo.self, fo.dir)
+	case errors.As(checked, &ou):
+		return nil, fmt.Sprintf("warning: owner could not be read: the owner of the %s %s could not be read (%v), "+
+			"so the agent cannot tell whether another account may change who reads it; it goes on, and an enrolment would be refused. "+
+			"Check the owner from an elevated prompt: (Get-Acl \"%s\").Owner",
+			ou.what, ou.dir, ou.err, ou.dir)
 	}
-	return nil, fmt.Sprintf("warning: %v; enrolling would be refused", checked)
+	return nil, fmt.Sprintf("warning: %v; the agent goes on, and an enrolment would be refused", checked)
 }
 
 var (
