@@ -48,6 +48,11 @@ export const ANONYMOUS_ACTOR: AuditActor = Object.freeze({ kind: "anonymous", id
 export interface AuditRequestInfo {
   target?: { type: string; id: string };
   detail?: Record<string, unknown>;
+  /**
+   * The handler found nothing to change and wrote nothing: a success then
+   * writes no row. A refusal or an error is recorded as ever.
+   */
+  unchanged?: boolean;
 }
 
 declare module "fastify" {
@@ -260,6 +265,7 @@ function auditEventFor(request: FastifyRequest, status: number): AuditEvent | nu
   if (action === undefined || !p || !isConsole(p)) return null;
   const target = targetOf(request, action);
   const outcome: AuditOutcome = status < 400 ? "ok" : "error";
+  if (outcome === "ok" && request.audit?.unchanged === true) return null;
   const handlerDetail = request.audit?.detail;
   const detail = outcome === "error" ? { ...handlerDetail, status } : handlerDetail;
   return {

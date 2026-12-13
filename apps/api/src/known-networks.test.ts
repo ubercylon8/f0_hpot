@@ -276,8 +276,20 @@ describe("known networks: create, list, edit, delete", () => {
       label: "head office",
     });
 
-    // Its own cidr again is no conflict.
-    expect((await s.call("PATCH", `/api/v1/known-networks/${corp.id}`, { cidr: " 10.0.0.0/16" })).statusCode).toBe(200);
+    // Its own values again: no conflict, nothing written, nothing audited; the row as it is.
+    const before = (await s.listNetworks()).find((n) => n.id === corp.id);
+    const audits = () => s.db.select().from(auditLog).where(eq(auditLog.action, "known_network.update")).all().length;
+    const auditedBefore = audits();
+    s.clock.t = T0 + 120_000;
+    res = await s.call("PATCH", `/api/v1/known-networks/${corp.id}`, { cidr: " 10.0.0.0/16", label: "head office", note: "" });
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.json()).toEqual(before);
+    expect((await s.listNetworks()).find((n) => n.id === corp.id)).toEqual(before);
+    expect(audits()).toBe(auditedBefore);
+    // A refused edit is still audited, as an error.
+    expect((await s.call("PATCH", `/api/v1/known-networks/${corp.id}`, { label: "" })).statusCode).toBe(400);
+    expect(audits()).toBe(auditedBefore + 1);
+    expect(s.lastAudit("known_network.update")?.outcome).toBe("error");
 
     res = await s.call("PATCH", `/api/v1/known-networks/${corp.id}`, { cidr: "192.0.2.0/24" });
     expect(res.statusCode).toBe(409);

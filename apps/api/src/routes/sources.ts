@@ -86,6 +86,7 @@ export function registerSourceRoutes(
     if (!parsed.success) return reply.badRequest(issuesText(parsed.error));
     const patch = parsed.data;
     const atIso = new Date(now()).toISOString();
+    // An edit that changes nothing writes nothing and audits nothing: the row as it is.
     const result = db.transaction((tx): { row: KnownNetwork; fields: string[] } | Refusal => {
       const current = tx.select().from(knownNetworks).where(eq(knownNetworks.id, id)).get();
       if (!current) return { status: 404 };
@@ -99,6 +100,7 @@ export function registerSourceRoutes(
         note: patch.note !== undefined ? patch.note : current.note,
       };
       const fields = (["cidr", "label", "note"] as const).filter((f) => next[f] !== current[f]);
+      if (fields.length === 0) return { row: current, fields };
       tx.update(knownNetworks)
         .set({ ...next, updatedAt: atIso })
         .where(eq(knownNetworks.id, id))
@@ -106,6 +108,10 @@ export function registerSourceRoutes(
       return { row: { ...current, ...next, updatedAt: atIso }, fields };
     });
     if (!("row" in result)) return refuse(reply, result);
+    if (result.fields.length === 0) {
+      request.audit.unchanged = true;
+      return reply.send(result.row);
+    }
     request.audit.detail = { fields: result.fields, cidr: result.row.cidr, label: result.row.label };
     return reply.send(result.row);
   });
