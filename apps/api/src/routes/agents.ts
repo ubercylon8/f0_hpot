@@ -1117,7 +1117,9 @@ export function registerAgentRoutes(
    * returning 410). Incident history lives against tokens, not agents.
    * `onlyPending`: only while it waits for approval (a rejection), checked in
    * the transaction that deletes it, so an approval in between wins. Answers
-   * and sets the audit detail; the route names the action.
+   * and sets the audit detail (the host as alerts name it and the enrollment
+   * credential, so the row still says which host it was once the agent is
+   * gone); the route names the action.
    */
   const retireAgent = (
     request: FastifyRequest,
@@ -1125,32 +1127,41 @@ export function registerAgentRoutes(
     id: string,
     onlyPending: boolean,
   ) => {
-    const retired = db.transaction((tx): "missing" | "not_pending" | string[] => {
-      const row = tx.select({ approval: agents.approval }).from(agents).where(eq(agents.id, id)).get();
-      if (!row) return "missing";
-      if (onlyPending && row.approval !== "pending") return "not_pending";
-      tx.delete(agentSensors).where(eq(agentSensors.agentId, id)).run();
-      tx.delete(agents).where(eq(agents.id, id)).run();
-      // No longer watched: what the monitor kept about it goes with it.
-      monitor.forgetAgent(tx, id);
-      // Its breadcrumbs stay (they still attribute) and are orphaned: no
-      // agent is left to remove their files.
-      return orphanBreadcrumbsOfAgent(tx, id, new Date(now()));
-    });
+    const retired = db.transaction(
+      (tx): "missing" | "not_pending" | { host: string; enrolledVia: string | null; orphaned: string[] } => {
+        const row = tx
+          .select({ approval: agents.approval, hostname: agents.hostname, enrolledVia: agents.enrolledVia })
+          .from(agents)
+          .where(eq(agents.id, id))
+          .get();
+        if (!row) return "missing";
+        if (onlyPending && row.approval !== "pending") return "not_pending";
+        tx.delete(agentSensors).where(eq(agentSensors.agentId, id)).run();
+        tx.delete(agents).where(eq(agents.id, id)).run();
+        // No longer watched: what the monitor kept about it goes with it.
+        monitor.forgetAgent(tx, id);
+        // Its breadcrumbs stay (they still attribute) and are orphaned: no
+        // agent is left to remove their files.
+        const orphaned = orphanBreadcrumbsOfAgent(tx, id, new Date(now()));
+        return { host: hostLabel(row.hostname), enrolledVia: row.enrolledVia, orphaned };
+      },
+    );
     if (retired === "missing") return reply.notFound("agent not found");
     if (retired === "not_pending") {
       request.audit.detail = { error: "agent_not_pending" };
       return reply.code(409).send(AGENT_NOT_PENDING);
     }
-    const orphaned = retired;
+    const { orphaned } = retired;
     lastUndelivered.delete(id);
     withoutDecoyHave.delete(id);
     lastOverCap.delete(id);
+    request.audit.detail = { host: retired.host, enrolledVia: retired.enrolledVia };
     if (orphaned.length === 0) return reply.send({ ok: true });
     const note =
       `${orphaned.length} breadcrumb(s) planted by this agent are now orphaned: their files stay on its host, ` +
       "and this console can no longer remove them; remove them on the host by hand (GET /api/v1/breadcrumbs lists their paths)";
     request.audit.detail = {
+      ...request.audit.detail,
       breadcrumbsOrphaned: orphaned.length,
       breadcrumbs: orphaned.slice(0, AUDIT_LISTED_BREADCRUMBS),
       breadcrumbsNotListed: Math.max(0, orphaned.length - AUDIT_LISTED_BREADCRUMBS),

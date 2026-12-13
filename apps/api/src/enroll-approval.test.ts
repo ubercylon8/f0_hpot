@@ -526,19 +526,25 @@ describe("a pending agent is given nothing", () => {
 
   it("rejecting a pending re-enrolment retires the agent as DELETE does; a new one is deleted", async () => {
     const s = await setup();
-    const { a, delivered, undelivered } = await reenrolledPending(s);
+    const { a, required, delivered, undelivered } = await reenrolledPending(s);
     const res = await s.reject(a.agentId);
     expect(res.statusCode, res.body).toBe(200);
     expect(res.json()).toMatchObject({ ok: true, breadcrumbsOrphaned: 2 });
     expect(await s.listed(a.agentId)).toBeUndefined();
+    // The row names the host and the credential it enrolled with: the agent's id resolves to nothing now.
     expect(s.audits("agent.reject")).toMatchObject([
-      { outcome: "ok", targetId: a.agentId, detail: { breadcrumbsOrphaned: 2, breadcrumbs: expect.arrayContaining([delivered, undelivered]) } },
+      {
+        outcome: "ok",
+        targetId: a.agentId,
+        detail: { host: "ws01", enrolledVia: required.id, breadcrumbsOrphaned: 2, breadcrumbs: expect.arrayContaining([delivered, undelivered]) },
+      },
     ]);
 
     const fresh = await pendingAgent(s);
     const gone = await s.reject(fresh.agentId);
     expect(gone.json()).toEqual({ ok: true });
     expect(await s.listed(fresh.agentId)).toBeUndefined();
+    expect(s.audits("agent.reject")[1]).toMatchObject({ targetId: fresh.agentId, detail: { host: "ws-pending", enrolledVia: fresh.token.id } });
     const beat = await s.app.inject({
       method: "POST",
       url: "/api/v1/agent/heartbeat",
@@ -558,6 +564,9 @@ describe("a pending agent is given nothing", () => {
     expect(notPending.json()).toMatchObject({ error: "agent_not_pending" });
     expect(await s.listed(approved.agentId)).toBeDefined();
     expect((await s.reject("agt_none")).statusCode).toBe(404);
+    // DELETE names the host and its credential too, with no breadcrumb to list.
+    expect((await s.call("DELETE", `/api/v1/agents/${approved.agentId}`)).statusCode).toBe(200);
+    expect(s.audits("agent.revoke").at(-1)).toMatchObject({ targetId: approved.agentId, detail: { host: "ws-approved", enrolledVia: "bootstrap" } });
   });
 
   it("an approved agent re-enrolled under an auto token stays approved", async () => {
