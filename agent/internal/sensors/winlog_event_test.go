@@ -289,6 +289,8 @@ func TestWinlogParseToleratesWhatXMLRefuses(t *testing.T) {
 	for value, want := range map[string]string{
 		"WS&#1;EXT":         "WS?EXT",
 		"WS&#x1b;EXT":       "WS?EXT",
+		"WS\x1fEXT":         "WS?EXT", // the last C0 control
+		"WS EXT":            "WS EXT", // the first character that is not one
 		"WS&#xD800;EXT":     "WS?EXT",
 		"WS&#65534;EXT":     "WS?EXT",
 		"WS\xff\xfeEXT":     "WS??EXT",
