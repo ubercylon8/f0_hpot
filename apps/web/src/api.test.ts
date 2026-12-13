@@ -521,9 +521,21 @@ describe("coverage and one agent", () => {
     await expect(api.getCoverage()).rejects.toThrow("The server's answer was not understood.");
   });
 
-  it("asks for one agent by its id, encoded", async () => {
-    const fetch = stubAnswer(200, { id: "agt_1" });
-    await api.getAgent("agt_1/../x");
+  it("asks for one agent by its id, encoded, and reads it through the shared shape", async () => {
+    const agent = {
+      id: "agt_1",
+      hostname: "ws01",
+      platform: "linux/amd64",
+      version: "1.0.0",
+      status: "online",
+      lastSeenAt: "2026-12-13T08:00:00.000Z",
+      hostWrites: null,
+      sensors: [],
+    };
+    const fetch = stubAnswer(200, { ...agent, extra: "dropped" });
+    expect(await api.getAgent("agt_1/../x")).toEqual(agent);
     expect((fetch.mock.calls[0] as unknown as [string])[0]).toBe("/api/v1/agents/agt_1%2F..%2Fx");
+    stubAnswer(200, { id: "agt_1" });
+    await expect(api.getAgent("agt_1")).rejects.toThrow("The server's answer was not understood.");
   });
 });

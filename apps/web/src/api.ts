@@ -21,6 +21,7 @@ import {
   type AgentSummary,
   type EnrollApproval,
   type TokenListRow,
+  agentInfoSchema,
   breadcrumbAbandonSchema,
   breadcrumbListSchema,
   breadcrumbRevealSchema,
@@ -988,8 +989,12 @@ export const api = {
     request(`/agent-releases/${encodeURIComponent(file)}`, { method: "DELETE" }),
   /** Every agent with its sensors and their configs: the Agents page. */
   listAgents: () => request<AgentRow[]>("/agents"),
-  /** One agent, as a row of listAgents; ApiError 404 `not_found` when there is none. */
-  getAgent: (id: string) => request<AgentRow>(`/agents/${encodeURIComponent(id)}`),
+  /**
+   * One agent, as a row of listAgents, read through the shared shape (an unlisted field is
+   * dropped; an answer of another shape throws); ApiError 404 `not_found` when there is none.
+   */
+  getAgent: async (id: string): Promise<AgentInfo> =>
+    parsedAnswer(agentInfoSchema, await request<unknown>(`/agents/${encodeURIComponent(id)}`)),
   /** Every agent with its sensors counted, never a sensor or a configuration: for the pages that poll the fleet. */
   listAgentSummaries: async (): Promise<AgentSummary[]> =>
     parsedAnswer(agentSummaryListSchema, await request<unknown>("/agents?view=summary")),
