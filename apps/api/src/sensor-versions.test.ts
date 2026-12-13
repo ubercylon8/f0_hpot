@@ -8,7 +8,7 @@ import { desc, eq } from "drizzle-orm";
 import type { FastifyInstance, LightMyRequestResponse } from "fastify";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createDb, migrate, type Db } from "./db/index.js";
-import { agents, agentSensors, alerts, auditLog, pipelineState } from "./db/schema.js";
+import { agentGroups, agentGroupSensors, agents, agentSensors, alerts, auditLog, pipelineState } from "./db/schema.js";
 import { newId } from "./ids.js";
 import { bumpSensorsVersion, planOwnRows, sensorRuleErrors } from "./sensor-save.js";
 import { buildServer } from "./server.js";
@@ -295,6 +295,12 @@ describe("sensor ids across saves", () => {
     const s = await setup();
     const a = await agentFixture(s.app, { admin: s.admin });
     const groupRow = newId("sns");
+    const at = new Date().toISOString();
+    s.db.insert(agentGroups).values({ id: "agg_test", name: "test hosts", createdAt: at, updatedAt: at }).run();
+    s.db
+      .insert(agentGroupSensors)
+      .values({ id: "ags_aaaaaaaaaaaa", groupId: "agg_test", position: 0, kind: "smb", enabled: true, config: {} })
+      .run();
     s.db
       .insert(agentSensors)
       .values({
@@ -310,7 +316,7 @@ describe("sensor ids across saves", () => {
       .run();
     const owned = await s.put(a.agentId, { sensors: [SSH, { kind: "smb", enabled: true, config: { banner: "x" }, id: groupRow }], sensorsVersion: 0 });
     expect(owned.statusCode, owned.body).toBe(409);
-    expect(owned.json()).toEqual({ error: "sensor_group_owned", message: "sensors.1 belongs to group agg_test: change it in the group" });
+    expect(owned.json()).toEqual({ error: "sensor_group_owned", message: "sensors.1 belongs to group test hosts: change it in the group" });
 
     const res = await s.put(a.agentId, { sensors: [SSH], sensorsVersion: 0 });
     expect(res.statusCode, res.body).toBe(200);
@@ -323,7 +329,7 @@ describe("sensor ids across saves", () => {
     // An own http_login on 445, the group smb's port, clashes with it.
     const clash = await s.put(a.agentId, { sensors: [SSH, { kind: "http_login", enabled: true, config: { port: 445 } }], sensorsVersion: 1 });
     expect(clash.statusCode, clash.body).toBe(400);
-    expect(clash.json()).toEqual({ error: "port_clash", message: "sensors.1 and sensors.2 both listen on port 445" });
+    expect(clash.json()).toEqual({ error: "port_clash", message: "sensors.1 and sensors.0 of group test hosts both listen on port 445" });
   });
 });
 

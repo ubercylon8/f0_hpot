@@ -665,6 +665,32 @@ export function migrate(db: Db, log: MigrateLog = SILENT): void {
       storedPortsAsNumbers(client, new Date().toISOString());
     }
   })();
+  // Agent groups and their sensor profiles (groups/profile.ts): a member's
+  // rows of the profile are agent_sensors rows (group_id, group_sensor_id).
+  // A group with members is not deleted, so the cascade takes only the
+  // profile of an empty one.
+  client.exec(`
+    CREATE TABLE IF NOT EXISTS agent_groups (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      description TEXT,
+      version INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS agent_groups_name_idx ON agent_groups (lower(name));
+    CREATE TABLE IF NOT EXISTS agent_group_sensors (
+      id TEXT PRIMARY KEY,
+      group_id TEXT NOT NULL REFERENCES agent_groups(id) ON DELETE CASCADE,
+      position INTEGER NOT NULL,
+      kind TEXT NOT NULL,
+      enabled INTEGER NOT NULL,
+      config TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS agent_group_sensors_group_idx ON agent_group_sensors (group_id, position);
+  `);
+  addColumnIfMissing(client, "agents", "group_id", "group_id TEXT");
+  client.exec("CREATE INDEX IF NOT EXISTS agents_group_idx ON agents (group_id)");
   // The backfill rewrote every incident row through the WAL: empty it
   // (outside the transaction). A blocked checkpoint is left to SQLite's own.
   if (backfilled !== null && backfilled.incidents > 0) truncateWal(db);

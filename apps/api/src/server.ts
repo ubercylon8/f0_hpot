@@ -8,6 +8,7 @@ import { createDb, migrate } from "./db/index.js";
 import { registerTokenRoutes } from "./routes/tokens.js";
 import { registerAlertRoutes } from "./routes/alerts.js";
 import { registerAgentRoutes } from "./routes/agents.js";
+import { registerAgentGroupRoutes } from "./routes/agent-groups.js";
 import { registerReleaseRoutes } from "./routes/releases.js";
 import { registerAuthRoutes } from "./routes/auth.js";
 import { registerStatsRoutes } from "./routes/stats.js";
@@ -385,6 +386,7 @@ export function buildServer(
     registerAlertRoutes(app, db, pipeline, sealer, now);
     registerPipelineRoutes(app, db, { worker, gatewayMonitor, now });
     registerAgentRoutes(app, db, agentMonitor, sealer, now);
+    registerAgentGroupRoutes(app, db, sealer, now);
     registerReleaseRoutes(app, db, sealer);
     registerCodeSignRoutes(app, db, sealer);
     registerEnrollmentRoutes(app, db);

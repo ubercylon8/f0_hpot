@@ -9,7 +9,9 @@ import {
   AGENT_GROUP_MEMBERS_PER_CALL,
   AGENT_GROUP_NAME_MAX,
   agentApprovalSchema,
+  agentGroupDetailSchema,
   agentGroupInputSchema,
+  agentGroupListSchema,
   agentGroupMembersSchema,
   agentGroupSaveSchema,
   agentGroupSchema,
@@ -270,6 +272,27 @@ describe("group and summary answers", () => {
     };
     expect(agentGroupSchema.parse(group)).toEqual(group);
     expect(agentGroupSchema.safeParse({ ...group, sensors: [{ ...group.sensors[0], kind: "winlog" }] }).success).toBe(false);
+  });
+
+  it("a group's page lists its members and the persona warnings", () => {
+    const group = {
+      id: "agg_1",
+      name: "web tier",
+      description: "edge hosts",
+      version: 2,
+      sensors: [],
+      memberCount: 1,
+      createdAt: at,
+      updatedAt: at,
+    };
+    const detail = {
+      group,
+      members: [{ id: "agt_1", hostname: "host-a", platform: "linux/amd64", status: "online", approval: "approved", sensorsVersion: 3 }],
+      personaWarnings: [{ agentId: "agt_1", hostname: "host-a", conflict: { linux: ["ssh"], windows: ["rdp"] } }],
+    };
+    expect(agentGroupDetailSchema.parse(detail)).toEqual(detail);
+    expect(agentGroupListSchema.parse({ groups: [group] })).toEqual({ groups: [group] });
+    expect(agentGroupDetailSchema.safeParse({ ...detail, members: [{ ...detail.members[0], sensorsVersion: -1 }] }).success).toBe(false);
   });
 
   it("a refused member names the rule it breaks", () => {

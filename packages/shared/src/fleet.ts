@@ -198,7 +198,7 @@ export const agentGroupInputSchema = z
 export type AgentGroupInput = z.infer<typeof agentGroupInputSchema>;
 
 /**
- * PATCH /api/v1/agent-groups/:id: what changes, and the `version` it was
+ * PUT /api/v1/agent-groups/:id: what changes, and the `version` it was
  * edited from. A field left out is kept (the sensors too: no default here).
  */
 export const agentGroupSaveSchema = z
@@ -245,6 +245,35 @@ export const agentGroupSchema = z.object({
   updatedAt: z.string().datetime(),
 });
 export type AgentGroup = z.infer<typeof agentGroupSchema>;
+
+/** GET /api/v1/agent-groups: every group, by name. */
+export const agentGroupListSchema = z.object({ groups: z.array(agentGroupSchema) });
+export type AgentGroupList = z.infer<typeof agentGroupListSchema>;
+
+/** A member of a group as the group's page lists it. */
+export const agentGroupMemberSchema = z.object({
+  id: z.string(),
+  hostname: z.string(),
+  platform: z.string(),
+  status: agentStatusSchema,
+  approval: agentApprovalSchema,
+  sensorsVersion: z.number().int().min(0),
+});
+export type AgentGroupMember = z.infer<typeof agentGroupMemberSchema>;
+
+export const personaConflictSchema = z.object({ linux: z.array(z.string()), windows: z.array(z.string()) });
+
+/**
+ * GET /api/v1/agent-groups/:id: the group, its members, and the members
+ * whose own sensors beside the profile's would present two operating
+ * systems (personaConflict; a warning, never a refusal).
+ */
+export const agentGroupDetailSchema = z.object({
+  group: agentGroupSchema,
+  members: z.array(agentGroupMemberSchema),
+  personaWarnings: z.array(z.object({ agentId: z.string(), hostname: z.string(), conflict: personaConflictSchema })),
+});
+export type AgentGroupDetail = z.infer<typeof agentGroupDetailSchema>;
 
 /** The `view` of GET /api/v1/agents: every sensor and its config (`full`), or counts only (`summary`). */
 export const agentListViewSchema = z.enum(["full", "summary"]);

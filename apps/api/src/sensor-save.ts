@@ -2,7 +2,7 @@
  * Copyright 2026 The f0_hpot Authors
  * SPDX-License-Identifier: Apache-2.0
  */
-import { and, eq, sql } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
 import {
   hostPathKey,
   hostPlatformOf,
@@ -14,12 +14,30 @@ import {
   type MemberRefusal,
 } from "@f0/deception-shared";
 import type { DbOrTx } from "./alerts/outbox.js";
+import { hostLabel } from "./alerts/render.js";
 import { safeText } from "./safe-text.js";
-import { agents } from "./db/schema.js";
+import { agentGroupSensors, agents, agentSensors } from "./db/schema.js";
 
 // What a save of an agent's sensors keeps, and the rules a set of sensors
 // on one host is held to: by PUT /api/v1/agents/:id/sensors for the agent's
 // own rows, and per member by a group's save.
+
+/**
+ * An agent's sensors in the order they are delivered: its own first, in the
+ * order they were saved (creation time, then insertion order: ids are
+ * random), then its group's in the profile's order (plan's call, decision 4).
+ */
+export const SENSOR_ORDER = [
+  sql`${agentSensors.groupSensorId} IS NOT NULL`,
+  sql`(SELECT ${agentGroupSensors.position} FROM ${agentGroupSensors} WHERE ${agentGroupSensors.id} = ${agentSensors.groupSensorId})`,
+  asc(agentSensors.createdAt),
+  sql`rowid`,
+] as const;
+
+/** How a refusal names a row of a group's profile: its index in the group's body, and the group. */
+export function groupSensorLabel(groupName: string, position: number): string {
+  return `sensors.${position} of group ${hostLabel(groupName)}`;
+}
 
 /**
  * Add one to the agent's `sensors_version`, only while it is still `from`
@@ -138,6 +156,15 @@ export function portInvalid(kind: string, config: Record<string, unknown>): bool
 }
 
 /**
+ * A sensor as the host rules see it, and how a refusal names it: `label`,
+ * else `sensors.<i>` (its index in the rows checked, which is its index in
+ * the body of an agent's own save).
+ */
+export interface RuleRow extends HostSensor {
+  label?: string;
+}
+
+/**
  * The rules one host's sensors break, in the order the agent is given them
  * (`rows`: its own, then its group's), with `breadcrumbs` active
  * breadcrumbs beside them: two enabled sensors on one port (port_clash,
@@ -148,12 +175,13 @@ export function portInvalid(kind: string, config: Record<string, unknown>): bool
  */
 export function sensorRuleErrors(
   agent: { platform: string },
-  rows: readonly HostSensor[],
+  rows: readonly RuleRow[],
   breadcrumbs: number,
 ): { error: MemberRefusal["error"]; message: string }[] {
   const errors: { error: MemberRefusal["error"]; message: string }[] = [];
+  const name = (i: number) => rows[i]?.label ?? `sensors.${i}`;
   for (const c of portClashes(rows)) {
-    errors.push({ error: "port_clash", message: `sensors.${c.first} and sensors.${c.second} both listen on port ${c.port}` });
+    errors.push({ error: "port_clash", message: `${name(c.first)} and ${name(c.second)} both listen on port ${c.port}` });
   }
   if (rows.length + breadcrumbs > MAX_AGENT_SENSORS) {
     errors.push({
@@ -182,9 +210,10 @@ export function sensorRuleErrors(
     const path = s.config["path"];
     if (typeof path !== "string" || hostPathKey(host, path) === null) {
       // The path is not repeated: it may be long, and the caller has it.
+      const why = `not an absolute path on a ${host} host, which a file_watch sensor watches`;
       errors.push({
         error: "path_platform",
-        message: `sensors.${i}.config.path: not an absolute path on a ${host} host, which a file_watch sensor watches`,
+        message: s.label === undefined ? `sensors.${i}.config.path: ${why}` : `${s.label}: its config.path is ${why}`,
       });
     }
   });

@@ -32,7 +32,7 @@ import {
 } from "@f0/deception-shared";
 import { getTokenType, isCloudTokenType } from "@f0/deception-tokens-core";
 import type { Db } from "../db/index.js";
-import { agentDeployments, agents, agentSensors, agentTokens, tokens } from "../db/schema.js";
+import { agentDeployments, agentGroups, agentGroupSensors, agents, agentSensors, agentTokens, tokens } from "../db/schema.js";
 import { newId, newTokenId } from "../ids.js";
 import { hashAgentKey, verifyAgentKey } from "../auth.js";
 import { findEnrollmentCredential, recordEnrollmentUse } from "../enrollment.js";
@@ -71,7 +71,16 @@ import {
   writeOwedBreadcrumbAudits,
 } from "../breadcrumbs/deliver.js";
 import { cloudTokenBacked, DELIVERED_STATES, listBreadcrumbs, orphanBreadcrumbsOfAgent, pathsInUse } from "../breadcrumbs/store.js";
-import { bumpSensorsVersion, planOwnRows, portAsNumber, portInvalid, sameSensor, sensorRuleErrors } from "../sensor-save.js";
+import {
+  bumpSensorsVersion,
+  groupSensorLabel,
+  planOwnRows,
+  portAsNumber,
+  portInvalid,
+  sameSensor,
+  SENSOR_ORDER,
+  sensorRuleErrors,
+} from "../sensor-save.js";
 
 /** An audit row's account of breadcrumbs: the first AUDIT_LISTED_BREADCRUMBS ids, and the count. */
 const breadcrumbAuditDetail = (b: { ids: string[]; count: number }) => ({ breadcrumbs: b.ids, breadcrumbCount: b.count });
@@ -139,13 +148,6 @@ function sensorSaveDetail(sensors: readonly AgentSensorInput[]): Record<string, 
   return omitted > 0 ? { ...detail, token_ids_omitted: omitted } : detail;
 }
 
-/**
- * An agent's sensors in the order they are delivered: its own first, in the
- * order they were saved (creation time, then insertion order: ids are
- * random), then its group's (plan's call, decision 4).
- */
-const SENSOR_ORDER = [sql`${agentSensors.groupSensorId} IS NOT NULL`, asc(agentSensors.createdAt), sql`rowid`] as const;
-
 const isConfigObject = (c: unknown): c is Record<string, unknown> =>
   typeof c === "object" && c !== null && !Array.isArray(c);
 
@@ -160,7 +162,7 @@ const MAX_ISSUE_CHARS = 160;
  * so that a large value (an unknown key's name, which zod quotes) is not
  * sent back.
  */
-function describeIssues(issues: readonly z.core.$ZodIssue[]): string {
+export function describeIssues(issues: readonly z.core.$ZodIssue[]): string {
   const flat: string[] = [];
   const walk = (list: readonly z.core.$ZodIssue[], prefix: PropertyKey[]) => {
     for (const issue of list) {
@@ -974,6 +976,7 @@ export function registerAgentRoutes(
         hostWrites: agents.hostWrites,
         lastSourceIp: agents.lastSourceIp,
         sensorsVersion: agents.sensorsVersion,
+        groupId: agents.groupId,
         createdAt: agents.createdAt,
       })
       .from(agents)
@@ -986,9 +989,8 @@ export function registerAgentRoutes(
       // Only a window still open: a passed one admits nothing.
       reenrollUntil: a.reenrollUntil !== null && a.reenrollUntil > nowIso ? a.reenrollUntil : null,
       hostWrites: readHostWrites(a.hostWrites),
-      // Until enrolment approval and groups exist, every agent is approved and in none.
+      // Until enrolment approval exists, every agent is approved.
       approval: "approved" as const,
-      groupId: null,
     });
 
     if (query.data.view === "summary") {
@@ -1152,11 +1154,15 @@ export function registerAgentRoutes(
         config: agentSensors.config,
         groupId: agentSensors.groupId,
         groupSensorId: agentSensors.groupSensorId,
+        // A group row's group and place in its profile, to name it by.
+        groupName: sql<string | null>`(SELECT ${agentGroups.name} FROM ${agentGroups} WHERE ${agentGroups.id} = ${agentSensors.groupId})`,
+        position: sql<number | null>`(SELECT ${agentGroupSensors.position} FROM ${agentGroupSensors} WHERE ${agentGroupSensors.id} = ${agentSensors.groupSensorId})`,
       })
       .from(agentSensors)
       .where(eq(agentSensors.agentId, id))
       .orderBy(...SENSOR_ORDER)
       .all();
+    const groupRowLabel = (r: (typeof stored)[number]) => groupSensorLabel(r.groupName ?? r.groupId ?? "?", r.position ?? 0);
     const own = stored.filter((r) => r.groupSensorId === null);
     const groupRows = stored.filter((r) => r.groupSensorId !== null);
     const plan = planOwnRows(own, sent);
@@ -1173,9 +1179,12 @@ export function registerAgentRoutes(
         };
         if (earlier !== undefined) return refuse(400, "sensor_unknown", `sensors.${i}: ${s.id} is named by sensors.${earlier} too`);
         const group = groupRows.find((r) => r.id === s.id);
-        // Task 3 names the group; until groups exist a group row names its id.
         if (group !== undefined) {
-          return refuse(409, "sensor_group_owned", `sensors.${i} belongs to group ${group.groupId ?? "?"}: change it in the group`);
+          return refuse(
+            409,
+            "sensor_group_owned",
+            `sensors.${i} belongs to group ${hostLabel(group.groupName ?? group.groupId ?? "?")}: change it in the group`,
+          );
         }
         if (!own.some((r) => r.id === s.id)) {
           return refuse(400, "sensor_unknown", `sensors.${i}: ${s.id} is not a sensor of this agent: load its sensors again`);
@@ -1188,7 +1197,12 @@ export function registerAgentRoutes(
     const crumbCount = activeBreadcrumbCount(db, id);
     const hostRows = [
       ...sent,
-      ...groupRows.map((r) => ({ kind: r.kind, enabled: r.enabled, config: isConfigObject(r.config) ? r.config : {} })),
+      ...groupRows.map((r) => ({
+        kind: r.kind,
+        enabled: r.enabled,
+        config: isConfigObject(r.config) ? r.config : {},
+        label: groupRowLabel(r),
+      })),
     ];
     const ruleErrors = sensorRuleErrors(agent, hostRows, crumbCount);
     const overCap = ruleErrors.find((e) => e.error === "too_many_sensors");

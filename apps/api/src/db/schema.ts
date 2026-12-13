@@ -192,7 +192,47 @@ export const agents = sqliteTable("agents", {
   // Increases with every change to the agent's agent_sensors rows: a sensor
   // save names the version it was edited from (sensor-save.ts).
   sensorsVersion: integer("sensors_version").notNull().default(0),
-});
+  // The agent group it is a member of (at most one); null: none. Its rows
+  // of the group's profile are agent_sensors rows with group_sensor_id set.
+  groupId: text("group_id"),
+}, (t) => [index("agents_group_idx").on(t.groupId)]);
+
+/**
+ * A group of agents sharing a sensor profile (groups/profile.ts). `version`
+ * increases with every change to the group, which a save names the version
+ * it was edited from. Names are unique ignoring ASCII case.
+ */
+export const agentGroups = sqliteTable(
+  "agent_groups",
+  {
+    id: text("id").primaryKey(),
+    name: text("name").notNull(),
+    description: text("description"),
+    version: integer("version").notNull().default(1),
+    createdAt: text("created_at").notNull(),
+    updatedAt: text("updated_at").notNull(),
+  },
+  (t) => [uniqueIndex("agent_groups_name_idx").on(sql`lower(${t.name})`)],
+);
+
+/**
+ * A sensor of a group's profile, in profile order (`position`): its config
+ * as each member is given it (its token_id, its decoy files dated).
+ */
+export const agentGroupSensors = sqliteTable(
+  "agent_group_sensors",
+  {
+    id: text("id").primaryKey(),
+    groupId: text("group_id")
+      .notNull()
+      .references(() => agentGroups.id, { onDelete: "cascade" }),
+    position: integer("position").notNull(),
+    kind: text("kind").notNull(),
+    enabled: integer("enabled", { mode: "boolean" }).notNull(),
+    config: text("config", { mode: "json" }).notNull(),
+  },
+  (t) => [index("agent_group_sensors_group_idx").on(t.groupId, t.position)],
+);
 
 /**
  * The tokens an agent may report against. A row is added when a sensor

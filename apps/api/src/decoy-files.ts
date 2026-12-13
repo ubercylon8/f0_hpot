@@ -15,7 +15,7 @@ import { getTokenType, isCloudTokenType } from "@f0/deception-tokens-core";
 import type { DbOrTx } from "./alerts/outbox.js";
 import { cloudCredentialsFile, cloudFileVersion, noteCloudKeyServed } from "./cloud/store.js";
 import type { Db } from "./db/index.js";
-import { agentSensors, tokenFiles, tokens } from "./db/schema.js";
+import { agentGroupSensors, agentSensors, tokenFiles, tokens } from "./db/schema.js";
 import { SealError, type Sealer } from "./sealing.js";
 
 /**
@@ -331,22 +331,20 @@ export function decoyFilesError(
 }
 
 /**
- * Whether any agent's sensor config (enabled or not) names `tokenId` as a
- * decoy file (`files[].token_id`). One key, one place: a cloud breadcrumb
- * may not carry a token a sensor's file does (routes/breadcrumbs.ts). Run
- * it in the transaction of the write it guards. A config SQLite cannot
- * read as JSON names nothing.
+ * Whether any agent's sensor config, or any group's profile sensor (a
+ * group without members included: a member it gains is given the file),
+ * enabled or not, names `tokenId` as a decoy file (`files[].token_id`). One
+ * key, one place: a cloud breadcrumb may not carry a token a sensor's file
+ * does (routes/breadcrumbs.ts). Run it in the transaction of the write it
+ * guards. A config SQLite cannot read as JSON names nothing.
  */
 export function cloudTokenServed(tx: DbOrTx, tokenId: string): boolean {
+  const names = (config: typeof agentSensors.config | typeof agentGroupSensors.config) =>
+    sql`json_valid(${config}) AND json_type(${config}, '$.files') = 'array' AND EXISTS (SELECT 1 FROM json_each(${config}, '$.files') AS f WHERE f.type = 'object' AND json_extract(f.value, '$.token_id') = ${tokenId})`;
   return (
-    tx
-      .select({ id: agentSensors.id })
-      .from(agentSensors)
-      .where(
-        sql`json_valid(${agentSensors.config}) AND json_type(${agentSensors.config}, '$.files') = 'array' AND EXISTS (SELECT 1 FROM json_each(${agentSensors.config}, '$.files') AS f WHERE f.type = 'object' AND json_extract(f.value, '$.token_id') = ${tokenId})`,
-      )
-      .limit(1)
-      .get() !== undefined
+    tx.select({ id: agentSensors.id }).from(agentSensors).where(names(agentSensors.config)).limit(1).get() !== undefined ||
+    tx.select({ id: agentGroupSensors.id }).from(agentGroupSensors).where(names(agentGroupSensors.config)).limit(1).get() !==
+      undefined
   );
 }
 
