@@ -6,11 +6,11 @@ import type Database from "better-sqlite3";
 import { Writable } from "node:stream";
 import { desc, eq } from "drizzle-orm";
 import type { FastifyInstance, LightMyRequestResponse } from "fastify";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createDb, migrate, type Db } from "./db/index.js";
 import { agents, agentSensors, alerts, auditLog, pipelineState } from "./db/schema.js";
 import { newId } from "./ids.js";
-import { planOwnRows, sensorRuleErrors } from "./sensor-save.js";
+import { bumpSensorsVersion, planOwnRows, sensorRuleErrors } from "./sensor-save.js";
 import { buildServer } from "./server.js";
 import { agentFixture, bearer, sensorsVersionOf, type AgentFixture } from "./test-helpers.js";
 
@@ -118,6 +118,30 @@ describe("sensors_version", () => {
     // The other tab, loaded at 1, saves a change.
     const other = await s.put(a.agentId, { sensors: same.slice(0, 1), sensorsVersion: 1 });
     expect(other.json()).toEqual({ ok: true, sensorsVersion: 2 });
+  });
+
+  it("is checked again in the save's transaction: a change between the first check and the write refuses the save", async () => {
+    const s = await setup();
+    const a = await agentFixture(s.app, { admin: s.admin });
+    expect((await s.put(a.agentId, { sensors: [SSH], sensorsVersion: 0 })).statusCode).toBe(200);
+    const before = (await s.listed(a.agentId)).sensors;
+    // Another change lands just before the save's own bump, after its first check passed.
+    const client = clientOf(s.db);
+    const prepare = client.prepare.bind(client);
+    let raced = false;
+    const spy = vi.spyOn(client, "prepare").mockImplementation(((text: string) => {
+      if (!raced && text.startsWith('update "agents" set "sensors_version"')) {
+        raced = true;
+        prepare("UPDATE agents SET sensors_version = sensors_version + 1 WHERE id = ?").run(a.agentId);
+      }
+      return prepare(text);
+    }) as typeof client.prepare);
+    const res = await s.put(a.agentId, { sensors: [SSH, HTTP], sensorsVersion: 1 });
+    spy.mockRestore();
+    expect(raced).toBe(true);
+    expect(res.statusCode, res.body).toBe(409);
+    expect(res.json()).toMatchObject({ error: "sensors_changed", sensorsVersion: 2 });
+    expect((await s.listed(a.agentId)).sensors).toEqual(before);
   });
 
   it("answers a save that names no version 400 sensors_version_required, writing nothing", async () => {
@@ -486,6 +510,19 @@ describe("the port migration", () => {
     migrate(db);
     expect(config("sns_a1").config).toEqual({ port: 2200, token_id: "t1" });
     expect([version("agt_a"), version("agt_b")]).toEqual([1, 0]);
+  });
+});
+
+describe("bumpSensorsVersion", () => {
+  it("adds one from the version named, and changes nothing from a stale one", () => {
+    const db = createDb(":memory:");
+    migrate(db);
+    db.insert(agents).values({ id: "agt_a", agentKeyHash: "h", hostname: "host-a", createdAt: new Date().toISOString() }).run();
+    expect(bumpSensorsVersion(db, "agt_a", 0)).toBe(1);
+    expect(bumpSensorsVersion(db, "agt_a", 0)).toBeNull();
+    expect(db.select({ v: agents.sensorsVersion }).from(agents).get()?.v).toBe(1);
+    expect(bumpSensorsVersion(db, "agt_a", null)).toBe(2);
+    expect(bumpSensorsVersion(db, "agt_none", null)).toBeNull();
   });
 });
 
