@@ -137,6 +137,10 @@ export const alertChannelRowSchema = z.object({
   failureCount: z.number().int().min(0),
   createdAt: z.string(),
   config: z.record(z.string(), z.unknown()),
+  // The request's own strict shape, so it alone of the answer's objects is documented closed
+  // (additionalProperties: false; build.ts's openObject opens only non-strict objects): a stored
+  // filter passed this schema when it was written, so it holds no other key, and a key added
+  // later is added here too.
   filter: alertChannelFilterSchema.nullable(),
   throttle: z.boolean(),
   health: channelHealthSchema,
