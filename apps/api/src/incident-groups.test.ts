@@ -631,6 +631,64 @@ describe("when grouping fails", () => {
     expect(rows.get(own ?? "")).toMatchObject({ count: 1, firstReceivedAt: new Date(T0).toISOString(), lastIncidentId: early });
   });
 
+  it("skips an incident it cannot place, places the rest, never stalls on it, and says so once a minute", async () => {
+    const s = await setup();
+    const token = await s.webBug();
+    const ids: string[] = [];
+    for (const ip of ["203.0.113.1", "203.0.113.2", "203.0.113.3"]) {
+      ids.push(await s.hit(token, ip));
+      s.clock.t += 1000;
+    }
+    const [poison = "", second = "", third = ""] = ids;
+    s.db.run(sql`UPDATE incidents SET group_id = NULL`);
+    s.db.run(sql`DELETE FROM incident_groups`);
+    s.db.run(sql.raw(`CREATE TRIGGER poison BEFORE UPDATE OF group_id ON incidents WHEN NEW.id = '${poison}' BEGIN SELECT RAISE(ABORT, 'poison'); END`));
+    const warned: { obj: Record<string, unknown>; msg: string }[] = [];
+    const log = { warn: (obj: object, msg: string) => void warned.push({ obj: obj as Record<string, unknown>, msg }) };
+
+    // The oldest incident fails every time; one a call: it never holds back the next.
+    expect(groupUngrouped(s.db, 1, { now: T0, log })).toBe(0);
+    expect(groupUngrouped(s.db, 1, { now: T0 + 1000, log })).toBe(1);
+    expect(groupUngrouped(s.db, 1, { now: T0 + 2000, log })).toBe(1);
+    expect(s.groupOfIncident(second)).not.toBeNull();
+    expect(s.groupOfIncident(third)).not.toBeNull();
+    // The end of a pass; the next starts over at the poisoned one.
+    expect(groupUngrouped(s.db, 1, { now: T0 + 3000, log })).toBe(0);
+    expect(groupUngrouped(s.db, 500, { now: T0 + 4000, log })).toBe(0);
+    expect(s.groupOfIncident(poison)).toBeNull();
+    // Its failed join left no group behind (its savepoint was rolled back).
+    expect(s.db.select().from(incidentGroups).all().map((g) => g.sourceKey).sort()).toEqual(["203.0.113.2", "203.0.113.3"]);
+    // Said once in the minute; then with the count since.
+    expect(warned).toEqual([{ obj: { errorClass: "SqliteError", skipped: 1 }, msg: expect.stringContaining("could not be placed") as string }]);
+    expect(groupUngrouped(s.db, 500, { now: T0 + 61_000, log })).toBe(0);
+    expect(warned[1]?.obj).toEqual({ errorClass: "SqliteError", skipped: 2 });
+
+    s.db.run(sql`DROP TRIGGER poison`);
+    expect(groupUngrouped(s.db, 500, { now: T0 + 62_000, log })).toBe(1);
+    expect(s.groupOfIncident(poison)).not.toBeNull();
+    expect(s.drifted()).toEqual([]);
+  });
+
+  it("throws, placing nothing, when a placement ends the whole transaction", async () => {
+    const s = await setup();
+    const token = await s.webBug();
+    const id = await s.hit(token, "203.0.113.5");
+    s.clock.t += 1000;
+    const next = await s.hit(token, "198.51.100.7");
+    s.db.run(sql`UPDATE incidents SET group_id = NULL`);
+    s.db.run(sql`DELETE FROM incident_groups`);
+    // The first placement ends the transaction; the second must not then be written outside it.
+    s.db.run(
+      sql`CREATE TRIGGER groups_full BEFORE INSERT ON incident_groups WHEN NEW.source_key = '203.0.113.5' BEGIN SELECT RAISE(ROLLBACK, 'disk full'); END`,
+    );
+    expect(() => groupUngrouped(s.db)).toThrow();
+    expect(s.groupOfIncident(id)).toBeNull();
+    expect(s.groupOfIncident(next)).toBeNull();
+    expect(s.db.select().from(incidentGroups).all()).toEqual([]);
+    s.db.run(sql`DROP TRIGGER groups_full`);
+    expect(groupUngrouped(s.db)).toBe(2);
+  });
+
   it("places an ungrouped incident with its own acknowledgement and joins it to an existing group", async () => {
     const s = await setup();
     const token = await s.webBug();

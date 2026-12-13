@@ -359,7 +359,7 @@ export function buildServer(
       try {
         // Incidents whose group join failed at ingest, 500 a tick; with none
         // it is one indexed read.
-        groupUngrouped(db);
+        groupUngrouped(db, 500, { now: t, log: app.log });
       } catch (err) {
         app.log.error({ err }, "incident group repair failed");
       }

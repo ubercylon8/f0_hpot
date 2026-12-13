@@ -250,15 +250,50 @@ export function recountGroups(tx: DbOrTx, groupIds: readonly string[]): void {
     WHERE id IN (${list})`);
 }
 
+/** Where groupUngrouped says it skipped incidents it could not place. */
+export interface RepairLog {
+  warn(obj: object, message: string): void;
+}
+
+/** Skipped placements are logged at most once in this long. */
+export const GROUP_REPAIR_WARN_INTERVAL_MS = 60_000;
+
+interface RepairState {
+  /** Where this pass goes on from: after the last row the previous call read; null: from the start. */
+  after: { at: string; id: string } | null;
+  /** Rows skipped since the last log line. */
+  skipped: number;
+  warnedAt: number | null;
+}
+
+/** Each database's repair pass (one API process per database). */
+const repairStates = new WeakMap<Db, RepairState>();
+
 /**
  * Place incidents that have no group yet (a join that failed at ingest),
- * oldest first, at most `limit`, each through joinGroup with its own state.
- * One transaction. Returns how many were placed. Run on every worker tick:
- * with nothing to place it is one read of incidents_ungrouped_idx. An
- * incident whose token is gone is left as it is (HAS_TOKEN_SQL).
+ * oldest first, at most `limit` a call, each through joinGroup with its own
+ * state. One transaction, and a savepoint per incident: one that cannot be
+ * placed is rolled back alone and skipped, and the others are placed. Each
+ * call goes on after the last incident the previous one read, and starts
+ * over once it reaches the end, so an incident that keeps failing is tried
+ * once a pass and never holds back the ones after it. Skipped incidents are
+ * logged (the error's class and how many) at most once a minute. An error
+ * that ended the transaction itself is thrown. Returns how many were
+ * placed. Run on every worker tick: with nothing to place it is one read of
+ * incidents_ungrouped_idx. An incident whose token is gone is left as it
+ * is (HAS_TOKEN_SQL).
  */
-export function groupUngrouped(db: Db, limit = 500): number {
-  return db.transaction((tx) => {
+export function groupUngrouped(db: Db, limit = 500, opts: { now?: number; log?: RepairLog } = {}): number {
+  let state = repairStates.get(db);
+  if (state === undefined) {
+    state = { after: null, skipped: 0, warnedAt: null };
+    repairStates.set(db, state);
+  }
+  const { after } = state;
+  const client = (db as unknown as { $client: { inTransaction: boolean } }).$client;
+  let failure: unknown = null;
+  let skipped = 0;
+  const result = db.transaction((tx) => {
     const rows = tx
       .select({
         id: incidents.id,
@@ -272,25 +307,61 @@ export function groupUngrouped(db: Db, limit = 500): number {
         suppressedBy: incidents.suppressedBy,
       })
       .from(incidents)
-      .where(and(isNull(incidents.groupId), sql.raw(HAS_TOKEN_SQL)))
+      .where(
+        and(
+          isNull(incidents.groupId),
+          sql.raw(HAS_TOKEN_SQL),
+          // The order below puts a null received_at first, as '' would.
+          after === null
+            ? undefined
+            : sql`(coalesce(${incidents.receivedAt}, ''), ${incidents.id}) > (${after.at}, ${after.id})`,
+        ),
+      )
       .orderBy(asc(incidents.receivedAt), asc(incidents.id))
       .limit(limit)
       .all();
+    let placed = 0;
     for (const row of rows) {
-      const groupId = joinGroup(tx, {
-        incidentId: row.id,
-        tokenId: row.tokenId,
-        sourceKey: groupSourceKey(row.sourceIp, row.agentId),
-        seenAt: row.seenAt,
-        receivedAt: row.receivedAt ?? row.seenAt,
-        severity: knownSeverity(row.severity),
-        acknowledged: row.acknowledged,
-        suppressed: row.suppressedBy !== null,
-      });
-      tx.update(incidents).set({ groupId }).where(eq(incidents.id, row.id)).run();
+      try {
+        tx.transaction((sp) => {
+          const groupId = joinGroup(sp, {
+            incidentId: row.id,
+            tokenId: row.tokenId,
+            sourceKey: groupSourceKey(row.sourceIp, row.agentId),
+            seenAt: row.seenAt,
+            receivedAt: row.receivedAt ?? row.seenAt,
+            severity: knownSeverity(row.severity),
+            acknowledged: row.acknowledged,
+            suppressed: row.suppressedBy !== null,
+          });
+          sp.update(incidents).set({ groupId }).where(eq(incidents.id, row.id)).run();
+        });
+        placed += 1;
+      } catch (err) {
+        if (!client.inTransaction) throw err;
+        skipped += 1;
+        failure = err;
+      }
     }
-    return rows.length;
+    const tail = rows[rows.length - 1];
+    const next = rows.length < limit || tail === undefined ? null : { at: tail.receivedAt ?? "", id: tail.id };
+    return { placed, next };
   });
+  state.after = result.next;
+  if (skipped > 0) {
+    state.skipped += skipped;
+    const at = opts.now ?? Date.now();
+    const quiet = state.warnedAt !== null && at >= state.warnedAt && at - state.warnedAt < GROUP_REPAIR_WARN_INTERVAL_MS;
+    if (!quiet && opts.log) {
+      opts.log.warn(
+        { errorClass: failure instanceof Error ? failure.constructor.name : typeof failure, skipped: state.skipped },
+        "incidents could not be placed in a group; they stay ungrouped and are tried again on the next pass",
+      );
+      state.skipped = 0;
+      state.warnedAt = at;
+    }
+  }
+  return result.placed;
 }
 
 export interface BackfillResult {
