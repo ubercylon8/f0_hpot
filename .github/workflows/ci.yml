@@ -612,3 +612,5 @@ jobs:
           if (@(Get-ChildItem -Force -LiteralPath $StateDir).Count -ne 0) { throw 'something was written into the refused directory' }
           if ((Get-StateOwner) -ne 'S-1-5-32-545') { throw 'the agent changed the owner' }
           Write-Host 'enrolment refused, named, nothing written'
+          # The refused exe's exit code would otherwise be the step's.
+          $global:LASTEXITCODE = 0
