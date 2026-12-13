@@ -254,7 +254,7 @@ describe("route declarations", () => {
     }
   });
 
-  it("asks for step-up on every route that reveals a credential, and on minting a key", async () => {
+  it("asks for step-up on every route that reveals a credential, on minting a key and on opening a re-enrollment", async () => {
     const { routes } = await setup({ admin: true });
     const name = (r: RouteInfo) => `${r.method} ${r.url}`;
     const stepUp = routes.filter((r) => r.stepUp === true).map(name).sort();

@@ -64,9 +64,6 @@ const DAY = 86_400_000;
 const SUPPRESSION_SENTENCE =
   "A suppression stops alerts, not detection: matching incidents are still recorded and shown with its reason. Critical incidents are never suppressed. Every change is announced to every channel that receives system alerts.";
 
-/** Said after a change that no channel was told of. */
-
-
 // ---- Known networks ---------------------------------------------------------
 
 function NetworkDialog({
