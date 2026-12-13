@@ -106,7 +106,7 @@ describe("review-due job", () => {
     const s = await setup();
     try {
       const reviewAt = s.at(s.clock.t + 1000);
-      const id = await s.mkToken({ owner: "Al\nice", tags: ["prod"], placement: "share" });
+      const id = await s.mkToken({ owner: "OWNER-rd-zz", tags: ["prod"], placement: "PLACEMENT-rd-zz" });
       await s.patch(id, { reviewAt });
       expect(s.job.runIfDue(s.clock.t)).toBe(0);
       expect(s.reviewAlerts()).toEqual([]);
@@ -120,8 +120,7 @@ describe("review-due job", () => {
       expect(a?.system).toEqual({
         code: "token_review_due",
         subject: id,
-        // The owner's line break cannot start a line of its own.
-        message: `Token ${id} (web_bug, owner Al ice) reached its review date ${reviewAt}. ${TAIL}`,
+        message: `Token ${id} (web_bug) reached its review date ${reviewAt}. ${TAIL}`,
       });
       expect(s.nudges()).toBe(1);
       expect(s.alertedFor(id)).toBe(reviewAt);
@@ -136,8 +135,8 @@ describe("review-due job", () => {
       expect(got).toMatchObject({
         status: "active",
         tags: ["prod"],
-        owner: "Al\nice",
-        placement: "share",
+        owner: "OWNER-rd-zz",
+        placement: "PLACEMENT-rd-zz",
         reviewAt,
         reviewDue: true,
       });
@@ -146,15 +145,24 @@ describe("review-due job", () => {
     }
   });
 
-  it("says nothing of an owner the token has not", async () => {
+  it("no review-due alert carries the token's owner or placement", async () => {
     const s = await setup();
     try {
       const reviewAt = s.at(s.clock.t - 1);
-      const id = await s.mkToken({ reviewAt });
+      const id = await s.mkToken({ reviewAt, owner: "OWNER-rd-zz", placement: "PLACEMENT-rd-zz" });
       expect(s.job.runIfDue(s.clock.t)).toBe(1);
       expect(s.reviewAlerts()[0]?.system?.message).toBe(
         `Token ${id} (web_bug) reached its review date ${reviewAt}. ${TAIL}`,
       );
+      // Neither the stored alert nor what the channel was sent.
+      const stored = s.db.select({ payload: alerts.payload }).from(alerts).all();
+      expect(stored).toHaveLength(1);
+      while (await s.worker.tick());
+      expect(s.calls.filter((p) => p.system?.code === "token_review_due")).toHaveLength(1);
+      for (const text of [...stored.map((r) => JSON.stringify(r.payload)), ...s.calls.map((p) => JSON.stringify(p))]) {
+        expect(text).not.toContain("OWNER-rd-zz");
+        expect(text).not.toContain("PLACEMENT-rd-zz");
+      }
     } finally {
       await s.app.close();
     }

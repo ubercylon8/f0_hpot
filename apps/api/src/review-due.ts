@@ -3,7 +3,6 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import { and, asc, eq, isNull, lte, ne, or } from "drizzle-orm";
-import { safeText } from "./alerts/agent-monitor.js";
 import { raiseSystemAlert } from "./alerts/health.js";
 import type { Db } from "./db/index.js";
 import { tokens } from "./db/schema.js";
@@ -12,8 +11,6 @@ import { tokens } from "./db/schema.js";
 export const REVIEW_CHECK_INTERVAL_MS = 600_000;
 /** The most `token_review_due` alerts one run raises; the rest wait for the next. */
 export const REVIEW_ALERTS_PER_RUN = 100;
-/** The longest owner text an alert quotes. */
-const OWNER_MAX_CHARS = 120;
 
 /**
  * Raises one `token_review_due` system alert per active token whose review
@@ -24,7 +21,8 @@ const OWNER_MAX_CHARS = 120;
  * raises it.
  *
  * A review date only alerts: the token's status, its alerts and everything
- * else about it stay as they are.
+ * else about it stay as they are. The alert names the token by id and type
+ * only: its owner and placement never reach an alert payload.
  */
 export class ReviewDueJob {
   /** When this process last ran the check; null until its first call. */
@@ -53,7 +51,7 @@ export class ReviewDueJob {
     const nowIso = nowDate.toISOString();
     const raised = this.db.transaction((tx) => {
       const due = tx
-        .select({ id: tokens.id, type: tokens.type, owner: tokens.owner, reviewAt: tokens.reviewAt })
+        .select({ id: tokens.id, type: tokens.type, reviewAt: tokens.reviewAt })
         .from(tokens)
         .where(
           and(
@@ -68,7 +66,6 @@ export class ReviewDueJob {
       let n = 0;
       for (const t of due) {
         if (t.reviewAt === null) continue;
-        const owner = t.owner === null ? "" : safeText(t.owner, OWNER_MAX_CHARS);
         const id = raiseSystemAlert(
           tx,
           {
@@ -76,7 +73,7 @@ export class ReviewDueJob {
             subject: t.id,
             severity: "low",
             message:
-              `Token ${t.id} (${t.type}${owner ? `, owner ${owner}` : ""}) reached its review date ${t.reviewAt}. ` +
+              `Token ${t.id} (${t.type}) reached its review date ${t.reviewAt}. ` +
               "It is still active and still alerts: check that it is still where it was planted, then set a new review date.",
           },
           nowDate,
