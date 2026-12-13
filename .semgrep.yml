@@ -244,7 +244,7 @@ rules:
   # subscription's contract promises. agent/internal/winevt/guard_test.go
   # holds the same on every `go test`.
   - id: winevt-no-dynamic-dll
-    message: The event log binding takes only EvtSubscribe, EvtNext, EvtRender, EvtClose, EvtCreateBookmark and EvtUpdateBookmark, through LazyProc.Call — no other procedure, no DLL by name, no raw system call, no callback.
+    message: The event log binding takes only EvtSubscribe, EvtNext, EvtRender, EvtClose, EvtCreateBookmark and EvtUpdateBookmark, through LazyProc.Call — no other procedure, no DLL by name or built as a value, no raw system call, no callback, no reflection, no linkname or cgo directive.
     severity: WARNING
     languages: [go]
     paths:
@@ -291,6 +291,22 @@ rules:
           - pattern-not-inside: $D.NewProc("EvtClose")
           - pattern-not-inside: $D.NewProc("EvtCreateBookmark")
           - pattern-not-inside: $D.NewProc("EvtUpdateBookmark")
+      # Reflection calls a method by name (MethodByName("NewProc")), a
+      # linkname binds a local name to any function of any package, and a
+      # cgo directive has the linker import a procedure: each reaches one
+      # that none of the patterns above names. A DLL or a procedure built
+      # as a literal or with new names its own.
+      - pattern: import "reflect"
+      - pattern: reflect.$F(...)
+      - pattern: windows.LazyDLL{...}
+      - pattern: windows.LazyProc{...}
+      - pattern: windows.DLL{...}
+      - pattern: windows.Proc{...}
+      - pattern: new(windows.LazyDLL)
+      - pattern: new(windows.LazyProc)
+      - pattern: new(windows.DLL)
+      - pattern: new(windows.Proc)
+      - pattern-regex: (?m)^\s*//go:(linkname|cgo_)
 
   # ...and the procedures come from wevtapi.dll in System32, named as a
   # literal: NewLazySystemDLL with any other name, or taken as a function

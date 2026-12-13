@@ -178,6 +178,16 @@ canary winevt-no-dynamic-dll agent/internal/winevt/__semgrep_canary.go agent/int
   'package winevt\n\nimport "syscall"\n\nfunc canary(addr uintptr) { _, _, _ = syscall.SyscallN(addr) }\n'
 canary winevt-only-wevtapi agent/internal/winevt/__semgrep_canary.go agent/internal/winevt \
   'package winevt\n\nimport "golang.org/x/sys/windows"\n\nvar canary = windows.NewLazySystemDLL("kernel32.dll")\n'
+# Reaching a procedure by a name no pattern sees: reflection, a linkname,
+# a DLL or procedure built as a literal.
+canary winevt-no-dynamic-dll agent/internal/winevt/__semgrep_canary.go agent/internal/winevt \
+  'package winevt\n\nimport "reflect"\n\nfunc canary(d any) { _ = reflect.ValueOf(d).MethodByName("NewProc") }\n'
+canary winevt-no-dynamic-dll agent/internal/winevt/__semgrep_canary.go agent/internal/winevt \
+  'package winevt\n\nimport _ "unsafe"\n\n//go:linkname canary golang.org/x/sys/windows.LoadLibrary\nfunc canary(name string) (uintptr, error)\n'
+canary winevt-no-dynamic-dll agent/internal/winevt/__semgrep_canary.go agent/internal/winevt \
+  'package winevt\n\nimport "golang.org/x/sys/windows"\n\nvar canary = &windows.LazyDLL{Name: "kernel32.dll", System: true}\n'
+canary winevt-no-dynamic-dll agent/internal/winevt/__semgrep_canary.go agent/internal/winevt \
+  'package winevt\n\nimport "golang.org/x/sys/windows"\n\nvar canary = windows.LazyProc{Name: "WinExec"}\n'
 canary sensors-no-dynamic-dll agent/internal/hostwrite/__semgrep_canary.go agent/internal/hostwrite \
   'package hostwrite\n\nimport "golang.org/x/sys/windows"\n\nvar canary = windows.NewLazySystemDLL("wevtapi.dll").NewProc("EvtSubscribe")\n'
 canary sensors-no-dynamic-dll agent/internal/sensors/__semgrep_canary.go agent/internal/sensors \

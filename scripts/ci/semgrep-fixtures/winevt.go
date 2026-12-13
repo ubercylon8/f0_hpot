@@ -13,6 +13,12 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+// ruleid: winevt-no-dynamic-dll
+import "reflect"
+
+// ruleid: winevt-no-dynamic-dll
+import r "reflect"
+
 // The one DLL, by its literal name.
 
 // ok: winevt-only-wevtapi
@@ -102,4 +108,52 @@ func callAt(addr uintptr) {
 	_, _, _ = syscall.Syscall6(addr, 0, 0, 0, 0, 0, 0, 0)
 	// ok: winevt-no-dynamic-dll
 	_, _, _ = procEvtNext.Call(0, 0, 0, 0, 0, 0)
+}
+
+// Reflection, a linkname or a cgo directive reaches a procedure by a name
+// none of the patterns sees; a DLL or procedure built as a value names its
+// own.
+
+func byReflection() {
+	// ruleid: winevt-no-dynamic-dll
+	m := reflect.ValueOf(wevtapi).MethodByName("NewProc")
+	_ = m
+	// ruleid: winevt-no-dynamic-dll
+	_ = reflect.TypeOf(wevtapi)
+}
+
+// ruleid: winevt-no-dynamic-dll
+//go:linkname loadLibrary golang.org/x/sys/windows.LoadLibrary
+func loadLibrary(name string) (windows.Handle, error)
+
+// ruleid: winevt-no-dynamic-dll
+//go:cgo_import_dynamic winExec WinExec "kernel32.dll"
+
+// ruleid: winevt-no-dynamic-dll
+var builtDLL = &windows.LazyDLL{Name: "kernel32.dll", System: true}
+
+// ruleid: winevt-no-dynamic-dll
+var builtProc = windows.LazyProc{Name: "WinExec"}
+
+// ruleid: winevt-no-dynamic-dll
+var loadedDLL = windows.DLL{Name: "kernel32.dll"}
+
+// ruleid: winevt-no-dynamic-dll
+var loadedProc = &windows.Proc{Name: "WinExec"}
+
+func built() {
+	// ruleid: winevt-no-dynamic-dll
+	d := new(windows.LazyDLL)
+	d.Name = "kernel32.dll"
+	// ruleid: winevt-no-dynamic-dll
+	_ = new(windows.LazyProc)
+	// ruleid: winevt-no-dynamic-dll
+	_ = new(windows.DLL)
+	// ruleid: winevt-no-dynamic-dll
+	_ = new(windows.Proc)
+	// The binding's list of its own procedures builds none.
+	// ok: winevt-no-dynamic-dll
+	for _, p := range []*windows.LazyProc{procEvtSubscribe, procEvtNext} {
+		_ = p.Find()
+	}
 }
