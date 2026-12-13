@@ -128,9 +128,15 @@ func guardConn(ctx context.Context, kind string, fn func()) {
 	fn()
 }
 
+// stoppedUnexpectedly is the state error of a sensor whose Start returned
+// nil while it was not being stopped, without saying why.
+const stoppedUnexpectedly = "the sensor stopped unexpectedly"
+
 // runStart runs a sensor's Start under recover() and records how it ended:
-// a panic, or an error while it was not being stopped, marks it failed,
-// and crashed says so.
+// a panic, an error, or a return while it was not being stopped marks it
+// failed, and crashed says so. A sensor that returned nil after marking
+// itself failed (a deleted bait) stopped on purpose, having said why: that
+// is not a crash.
 func runStart(ctx context.Context, rec *runRecord, sensor Sensor, cfg map[string]interface{}, report Reporter) (crashed bool) {
 	defer func() {
 		if v := recover(); v != nil {
@@ -142,7 +148,12 @@ func runStart(ctx context.Context, rec *runRecord, sensor Sensor, cfg map[string
 	}()
 	err := sensor.Start(withRecord(ctx, rec), cfg, report)
 	if err == nil {
-		return false
+		if ctx.Err() != nil || rec.snapshot().State == stateFailed {
+			return false
+		}
+		log.Printf("sensor %s stopped unexpectedly", sensor.Name())
+		rec.fail(stoppedUnexpectedly)
+		return true
 	}
 	if ctx.Err() != nil {
 		log.Printf("sensor %s stopped: %v", sensor.Name(), err)

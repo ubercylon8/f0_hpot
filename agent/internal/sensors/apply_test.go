@@ -316,6 +316,32 @@ func TestApplyRestartsACrashNotASensorThatStoppedItself(t *testing.T) {
 	}
 }
 
+// A Start that returns nil while it is not being stopped, without saying
+// why, is a crash: shown failed, and started again.
+func TestApplyRestartsASensorThatEndedWithoutAReason(t *testing.T) {
+	var mu sync.Mutex
+	starts := 0
+	registerFunc(t, "test_ends_quietly", func(context.Context, map[string]interface{}, Reporter) error {
+		mu.Lock()
+		starts++
+		mu.Unlock()
+		return nil
+	})
+	specs := []SensorSpec{{ID: "a", Kind: "test_ends_quietly", Enabled: true, Config: map[string]interface{}{}}}
+	applyOK(t, specs, 0, 0, 1)
+	waitEnded(t, "a")
+	if st := stateOf(t, 0); st.State != stateFailed || st.Error != stoppedUnexpectedly {
+		t.Fatalf("state = %+v; want failed, %q", st, stoppedUnexpectedly)
+	}
+	applyOK(t, specs, 0, 1, 1)
+	waitEnded(t, "a")
+	mu.Lock()
+	defer mu.Unlock()
+	if starts != 2 {
+		t.Fatalf("started %d times; want 2", starts)
+	}
+}
+
 // An older API stores every sensor again under new ids on each save: each
 // is a new sensor, so all restart, and none is lost.
 func TestApplyRestartsEverySensorWhoseIDChanged(t *testing.T) {
