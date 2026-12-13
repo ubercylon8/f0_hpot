@@ -29,7 +29,9 @@ export async function readTokenPicker(
  * `readTokenPicker` for a component: null while the first read runs.
  * Read again when the query changes, or when `reloadKey` does (after an
  * action that changes what is offered); the list read before stays shown
- * meanwhile. `keep` is the one given at the time of the read.
+ * meanwhile. `keep` is not part of the read's key: the one applied is the
+ * latest given when the answer arrives (held in a ref), so a new function
+ * each render neither reads again nor filters with a stale one.
  */
 export function useTokenPicker(
   query: TokenListQueryInput,

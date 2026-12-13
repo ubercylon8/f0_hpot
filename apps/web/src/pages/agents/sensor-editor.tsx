@@ -23,6 +23,7 @@ import {
   memberRefusalLines,
   personaWarningText,
   portFieldIssue,
+  portToSend,
   sensorsChangedText,
 } from "@/lib/fleet";
 import { ConfirmButton } from "@/components/ConfirmButton";
@@ -351,7 +352,7 @@ export function SensorEditor(
           kind: r.kind,
           enabled: r.enabled,
           config: mergeSensorConfig(r.stored, {
-            port: r.port ? Number(r.port) : undefined,
+            port: portToSend(r.port),
             path: r.path || undefined,
             label: r.label || undefined,
             token_id: r.token_id || undefined,
@@ -378,6 +379,8 @@ export function SensorEditor(
       // API names the sensor's path field, as a 400 names its field.
       if (err instanceof SensorsChangedError) {
         // Nothing of this save was written; the edit stays until the operator loads the current sensors.
+        // An earlier refusal is of an older save: only the stale-edit box speaks now.
+        setRefusal(null);
         // A group's is said in the API's words (they name both versions).
         setChanged(groupMode ? err.detail : sensorsChangedText(err.current));
       } else if (err instanceof MemberRefusedError) {

@@ -21,7 +21,14 @@ import {
 } from "../api.js";
 import { usePoll } from "@/lib/use-poll";
 import { useTokenPicker } from "@/lib/token-picker";
-import { approvalLabel, bootstrapApprovalText, enrolledWithLabel } from "@/lib/fleet";
+import {
+  approvalLabel,
+  bootstrapApprovalText,
+  enrolledWithLabel,
+  orphanWarning,
+  rejectOrphanWarning,
+  type LiveCounts,
+} from "@/lib/fleet";
 import { Switch } from "@/components/ui/switch";
 import { Can, useSession } from "@/lib/session";
 import { InertText, inertString } from "@/lib/inert-text";
@@ -185,8 +192,6 @@ const LIVE_BREADCRUMB_STATES = breadcrumbStateSchema.options.filter(
   (s) => !(FINAL_BREADCRUMB_STATES as readonly BreadcrumbState[]).includes(s),
 );
 
-type LiveCounts = { counts: Map<string, number>; cut: boolean } | null;
-
 /**
  * The most per-agent reads one count makes, and how many run at once: the
  * console shares the API's per-address request budget with everything else
@@ -243,24 +248,6 @@ async function liveBreadcrumbCounts(agentIds: readonly string[]): Promise<LiveCo
   } catch {
     return null;
   }
-}
-
-/**
- * What retiring agents does to their breadcrumbs, in a sentence: their
- * files stay on the hosts, and no agent (so not the console) can remove
- * them once the agent is gone. `undefined` while counting.
- */
-function orphanWarning(found: LiveCounts | undefined): string {
-  if (found === undefined) return "Counting the breadcrumbs this would leave on hosts…";
-  if (found === null) {
-    return "Retire its breadcrumbs first: once an agent is retired, no agent can remove their files, which stay on the host until they are removed there by hand.";
-  }
-  const n = [...found.counts.values()].reduce((a, b) => a + b, 0);
-  if (n === 0 && !found.cut) return "No breadcrumb is left behind: none is planted or pending.";
-  return (
-    `${found.cut ? "At least " : ""}${n} breadcrumb${n === 1 ? "" : "s"} not yet retired: their files stay on the host` +
-    " and can no longer be removed from the console once the agent is retired. Retire them first (Breadcrumbs, in the agent's drawer)."
-  );
 }
 
 /**
@@ -595,6 +582,9 @@ function AddAgentDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (
   useEffect(() => {
     if (open) {
       setFresh(null);
+      // Each opening starts from the safe choice: a session that once chose
+      // "Approve automatically" does not keep it for the next token.
+      setApproval("required");
       reload();
     }
   }, [open]);
@@ -649,7 +639,8 @@ function AddAgentDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (
       toast.success(`enrollment token "${inertString(created.label)}" created`);
       reload();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
+      // The API's own words (its detail), not the status-prefixed message.
+      toast.error(errorText(err));
     } finally {
       setBusy(false);
     }
@@ -2005,6 +1996,19 @@ function PendingApprovalSection({ pending, onChanged }: { pending: AgentRow[]; o
   // A refusal per agent, in the API's words, shown on its row.
   const [refusals, setRefusals] = useState<ReadonlyMap<string, string>>(new Map());
   const waiting = pending.length > 0;
+  // The agent whose Reject confirmation is open, and the breadcrumbs it
+  // would leave on its host: counted when the confirmation opens, as Retire does.
+  const [rejecting, setRejecting] = useState<string | null>(null);
+  const [rejectOrphans, setRejectOrphans] = useState<LiveCounts | undefined>(undefined);
+  useEffect(() => {
+    setRejectOrphans(undefined);
+    if (rejecting === null) return;
+    let live = true;
+    void liveBreadcrumbCounts([rejecting]).then((found) => live && setRejectOrphans(found));
+    return () => {
+      live = false;
+    };
+  }, [rejecting]);
 
   useEffect(() => {
     if (!waiting) return;
@@ -2053,6 +2057,7 @@ function PendingApprovalSection({ pending, onChanged }: { pending: AgentRow[]; o
   async function reject(a: AgentRow) {
     setBusy(a.id);
     refuse(a.id, null);
+    setRejecting(null);
     try {
       const { breadcrumbsOrphaned: n } = await api.rejectAgent(a.id);
       toast.success(
@@ -2107,6 +2112,25 @@ function PendingApprovalSection({ pending, onChanged }: { pending: AgentRow[]; o
                     <InertText value={refusals.get(a.id) ?? ""} />
                   </p>
                 )}
+                {canWrite && rejecting === a.id && (
+                  <div
+                    className="mt-2 space-y-2 rounded-md border border-danger/30 bg-danger-dim p-2 font-normal"
+                    data-testid="reject-agent-confirm"
+                  >
+                    <p className="text-xs text-foreground">{REJECT_WORDS}.</p>
+                    <p className="text-xs text-warning" data-testid="reject-agent-breadcrumbs">
+                      {rejectOrphanWarning(rejectOrphans)}
+                    </p>
+                    <div className="flex gap-2">
+                      <Button variant="destructive" size="sm" disabled={busy !== null} onClick={() => void reject(a)}>
+                        {busy === a.id ? "rejecting…" : "confirm reject"}
+                      </Button>
+                      <Button variant="outline" size="sm" onClick={() => setRejecting(null)}>
+                        cancel
+                      </Button>
+                    </div>
+                  </div>
+                )}
               </TableCell>
               <TableCell className="max-w-40 text-muted">
                 <ClampedText value={a.platform} />
@@ -2126,13 +2150,16 @@ function PendingApprovalSection({ pending, onChanged }: { pending: AgentRow[]; o
                     <Button size="sm" disabled={busy !== null} onClick={() => void approve(a)}>
                       {busy === a.id ? "…" : "Approve"}
                     </Button>
-                    <ConfirmButton
-                      label="Reject"
-                      confirmLabel="confirm reject"
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="text-danger hover:text-danger"
                       title={REJECT_WORDS}
-                      busy={busy !== null}
-                      onConfirm={() => void reject(a)}
-                    />
+                      disabled={busy !== null || rejecting === a.id}
+                      onClick={() => setRejecting(a.id)}
+                    >
+                      Reject
+                    </Button>
                   </span>
                 </TableCell>
               )}

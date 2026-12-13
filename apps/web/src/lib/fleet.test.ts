@@ -19,7 +19,10 @@ import {
   enrolledWithLabel,
   groupSensorsSummary,
   memberRefusalLines,
+  orphanWarning,
   personaWarningText,
+  portToSend,
+  rejectOrphanWarning,
   portClashText,
   portFieldIssue,
   sensorsChangedText,
@@ -195,5 +198,44 @@ describe("groupSensorsSummary", () => {
       ]),
     ).toBe("ssh · smb (off) · rdp");
     expect(groupSensorsSummary([])).toBe("no sensors");
+  });
+});
+
+describe("the breadcrumbs retiring or rejecting an agent leaves on its host", () => {
+  const counted = (n: number, cut = false) => ({ counts: new Map(n > 0 ? [["agt_1", n]] : []), cut });
+
+  it("Retire's words are unchanged", () => {
+    expect(orphanWarning(undefined)).toBe("Counting the breadcrumbs this would leave on hosts…");
+    expect(orphanWarning(counted(0))).toBe("No breadcrumb is left behind: none is planted or pending.");
+    expect(orphanWarning(counted(2))).toBe(
+      "2 breadcrumbs not yet retired: their files stay on the host and can no longer be removed from the console once the agent is retired. Retire them first (Breadcrumbs, in the agent's drawer).",
+    );
+  });
+
+  it("a reject names the count, and does not advise retiring them first (a pending agent is sent no removal)", () => {
+    expect(rejectOrphanWarning(counted(1))).toBe(
+      "1 breadcrumb not yet retired: rejecting leaves its file on the host, and a pending agent is sent no removal, so it can then be removed only there, by hand.",
+    );
+    expect(rejectOrphanWarning(counted(3))).toBe(
+      "3 breadcrumbs not yet retired: rejecting leaves their files on the host, and a pending agent is sent no removal, so they can then be removed only there, by hand.",
+    );
+    expect(rejectOrphanWarning(counted(3, true))).toMatch(/^At least 3 breadcrumbs not yet retired: /);
+    expect(rejectOrphanWarning(counted(0, true))).toMatch(/^At least 0 breadcrumbs not yet retired: /);
+    expect(rejectOrphanWarning(counted(0))).toBe("No breadcrumb is left behind: none is planted or pending.");
+    expect(rejectOrphanWarning(undefined)).toBe("Counting the breadcrumbs this would leave on the host…");
+    expect(rejectOrphanWarning(null)).toBe(
+      "Its breadcrumbs could not be counted: any not yet retired stay on the host when it is rejected, and can then be removed only there, by hand.",
+    );
+    for (const found of [counted(2), null]) expect(rejectOrphanWarning(found)).not.toMatch(/Retire them first/);
+  });
+});
+
+describe("portToSend", () => {
+  it("sends a port as the API reads it: trimmed, and empty (or only spaces) is the sensor's default", () => {
+    expect(portToSend("")).toBeUndefined();
+    expect(portToSend(" ")).toBeUndefined();
+    expect(portToSend("   ")).toBeUndefined();
+    expect(portToSend(" 2222 ")).toBe(2222);
+    expect(portToSend("8080")).toBe(8080);
   });
 });

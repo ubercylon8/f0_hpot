@@ -95,6 +95,16 @@ export function portFieldIssue(kind: string, port: string): string | null {
   return Number.isInteger(n) && n >= 1 && n <= 65535 ? null : PORT_INVALID;
 }
 
+/**
+ * The port a typed field sends, as the API reads it: trimmed, and empty
+ * (or only spaces) is left out for the sensor's default, never 0. A field
+ * that is no port is refused before the save (portFieldIssue).
+ */
+export function portToSend(typed: string): number | undefined {
+  const t = typed.trim();
+  return t === "" ? undefined : Number(t);
+}
+
 /** "waiting for approval since <time>" for an agent that waits; null for an approved one (or an API that does not say). */
 export function approvalLabel(a: { approval?: AgentApproval | null; pendingSince?: string | null }): string | null {
   if (a.approval !== "pending") return null;
@@ -181,4 +191,54 @@ export const GROUP_REMOVE_WORDS = "Its group sensors stop on that host; its own 
 export function groupSensorsSummary(sensors: readonly { kind: string; enabled: boolean }[]): string {
   if (sensors.length === 0) return "no sensors";
   return sensors.map((s) => (s.enabled ? s.kind : `${s.kind} (off)`)).join(" · ");
+}
+
+/**
+ * The breadcrumbs that are not final each agent planted, by agent id, and
+ * whether a count is only a lower bound (`cut`); null when they could not
+ * be read (liveBreadcrumbCounts in the agents page reads them).
+ */
+export type LiveCounts = { counts: ReadonlyMap<string, number>; cut: boolean } | null;
+
+function liveTotal(found: NonNullable<LiveCounts>): number {
+  return [...found.counts.values()].reduce((a, b) => a + b, 0);
+}
+
+/**
+ * What retiring agents does to their breadcrumbs, in a sentence: their
+ * files stay on the hosts, and no agent (so not the console) can remove
+ * them once the agent is gone. `undefined` while counting.
+ */
+export function orphanWarning(found: LiveCounts | undefined): string {
+  if (found === undefined) return "Counting the breadcrumbs this would leave on hosts…";
+  if (found === null) {
+    return "Retire its breadcrumbs first: once an agent is retired, no agent can remove their files, which stay on the host until they are removed there by hand.";
+  }
+  const n = liveTotal(found);
+  if (n === 0 && !found.cut) return "No breadcrumb is left behind: none is planted or pending.";
+  return (
+    `${found.cut ? "At least " : ""}${n} breadcrumb${n === 1 ? "" : "s"} not yet retired: their files stay on the host` +
+    " and can no longer be removed from the console once the agent is retired. Retire them first (Breadcrumbs, in the agent's drawer)."
+  );
+}
+
+/**
+ * What rejecting a pending agent does to the breadcrumbs it holds (a
+ * re-enrolment held for approval keeps those it planted before). Unlike
+ * Retire's words it gives no "retire them first": a pending agent's
+ * heartbeat is sent no removal, so a breadcrumb retired now would not be
+ * removed before the reject either. `undefined` while counting.
+ */
+export function rejectOrphanWarning(found: LiveCounts | undefined): string {
+  if (found === undefined) return "Counting the breadcrumbs this would leave on the host…";
+  if (found === null) {
+    return "Its breadcrumbs could not be counted: any not yet retired stay on the host when it is rejected, and can then be removed only there, by hand.";
+  }
+  const n = liveTotal(found);
+  if (n === 0 && !found.cut) return "No breadcrumb is left behind: none is planted or pending.";
+  const one = n === 1;
+  return (
+    `${found.cut ? "At least " : ""}${n} breadcrumb${one ? "" : "s"} not yet retired: rejecting leaves ${one ? "its file" : "their files"} on the host,` +
+    ` and a pending agent is sent no removal, so ${one ? "it" : "they"} can then be removed only there, by hand.`
+  );
 }

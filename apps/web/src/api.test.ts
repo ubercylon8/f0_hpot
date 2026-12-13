@@ -283,6 +283,22 @@ describe("setAgentSensors", () => {
     expect(bare).toBeInstanceOf(ApiError);
     expect(bare).not.toBeInstanceOf(SensorsChangedError);
   });
+
+  it("a 409 of another code is not a SensorsChangedError, even with a sensorsVersion", async () => {
+    stubAnswer(409, { error: "sensor_group_owned", message: "sensors.0 belongs to group web tier", sensorsVersion: 5 });
+    const err = await api.setAgentSensors("agt_1", [], 3).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    expect(err).not.toBeInstanceOf(SensorsChangedError);
+    expect((err as ApiError).code).toBe("sensor_group_owned");
+    expect(errorText(err)).toBe("sensors.0 belongs to group web tier");
+  });
+
+  it.each([-1, 2.5, "5"])("a sensors_changed whose version is %j (no version to load) is not a SensorsChangedError", async (v) => {
+    stubAnswer(409, { error: "sensors_changed", message: "changed", sensorsVersion: v });
+    const err = await api.setAgentSensors("agt_1", [], 3).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    expect(err).not.toBeInstanceOf(SensorsChangedError);
+  });
 });
 
 describe("approval and enrolment tokens", () => {
