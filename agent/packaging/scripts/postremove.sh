@@ -20,6 +20,15 @@ host_writes=$state_dir/keys/host-writes.json
 
 say() { echo "f0-deception-agent: $*"; }
 
+# installer_owns_unit: $installer_unit is the one-line installer's
+# (f0-deception-agent --install), whose ExecStart never holds
+# --package-managed. A unit there whose ExecStart does (a copy of the
+# packaged unit, as `systemctl edit --full` writes) is the package's own.
+# The file is read as data.
+installer_owns_unit() {
+	[ -e "$installer_unit" ] && ! grep -q -e '^[[:space:]]*ExecStart=.*--package-managed' "$installer_unit"
+}
+
 # listed: how many files host-writes.json lists. It is one line of JSON in
 # which "path": appears once per entry and nowhere else (a quote inside a
 # value is escaped, \").
@@ -43,7 +52,7 @@ remove)
 	;;
 purge)
 	daemon_reload
-	if [ -e "$installer_unit" ]; then
+	if installer_owns_unit; then
 		# The one-line installer's service, left running by preremove, uses
 		# the same state: removing it would cost that agent its identity
 		# and its record of the files it wrote.

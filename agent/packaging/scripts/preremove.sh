@@ -18,10 +18,19 @@ esac
 
 say() { echo "f0-deception-agent: $*"; }
 
+# installer_owns_unit: $installer_unit is the one-line installer's
+# (f0-deception-agent --install), whose ExecStart never holds
+# --package-managed. A unit there whose ExecStart does (a copy of the
+# packaged unit, as `systemctl edit --full` writes) is the package's own.
+# The file is read as data.
+installer_owns_unit() {
+	[ -e "$installer_unit" ] && ! grep -q -e '^[[:space:]]*ExecStart=.*--package-managed' "$installer_unit"
+}
+
 # The one-line installer's unit overrides the packaged one, so the service
 # by this name is the installer's, running a binary outside the package:
 # not the package's to stop.
-if [ -e "$installer_unit" ]; then
+if installer_owns_unit; then
 	say "$installer_unit exists: the one-line installer's service was left as it was"
 	exit 0
 fi

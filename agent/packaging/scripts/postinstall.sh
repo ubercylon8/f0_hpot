@@ -28,10 +28,21 @@ configure) upgrade=${2:+yes} ;;
 		upgrade=yes
 	fi
 	;;
-*) exit 0 ;; # dpkg's abort-* arguments: nothing to undo
+# dpkg's abort-* arguments: nothing to undo. abort-remove comes only when
+# prerm fails, which it cannot: its systemctl call is never fatal.
+*) exit 0 ;;
 esac
 
 say() { echo "f0-deception-agent: $*"; }
+
+# installer_owns_unit: $installer_unit is the one-line installer's
+# (f0-deception-agent --install), whose ExecStart never holds
+# --package-managed. A unit there whose ExecStart does (a copy of the
+# packaged unit, as `systemctl edit --full` writes) is the package's own.
+# The file is read as data.
+installer_owns_unit() {
+	[ -e "$installer_unit" ] && ! grep -q -e '^[[:space:]]*ExecStart=.*--package-managed' "$installer_unit"
+}
 
 systemd_running() { [ -d /run/systemd/system ]; }
 
@@ -60,7 +71,7 @@ fi
 # service of that name is then the installer's, and this script never
 # starts, restarts or enables it.
 installer=
-if [ -e "$installer_unit" ]; then
+if installer_owns_unit; then
 	installer=yes
 	say "$installer_unit, written by the one-line installer (--install), overrides the packaged unit: the service runs the binary that file names, not $bin"
 	say "to switch to the package, run as root: f0-deception-agent --uninstall, then systemctl enable --now $unit (the agent's state in /root/.f0-deception is kept)"

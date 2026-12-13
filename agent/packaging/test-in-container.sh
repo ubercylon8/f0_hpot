@@ -32,7 +32,8 @@ set -eu
 DEBIAN_IMAGE='debian:12-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e'
 ROCKY_IMAGE='rockylinux/rockylinux:9-minimal@sha256:96aef88435673089451d3ca68780d3f68936f19a03b15b685bff54e55b6ef3a5'
 ALL_CASES='fresh dir_mode unreachable enrol enrol_beside_installer enrolled abort
-upgrade upgrade_beside_installer remove remove_beside_installer purge purge_beside_installer'
+upgrade upgrade_beside_installer remove remove_beside_installer purge purge_beside_installer
+packaged_unit_copy'
 CASES=${CASES:-$ALL_CASES}
 SKIPPED=77
 
@@ -401,6 +402,40 @@ case_purge_beside_installer() {
 	said "$state is kept"
 	not_called '^(disable|stop)'
 	ok "purge beside the installer's unit keeps its state and service"
+}
+
+# A copy of the packaged unit in /etc/systemd/system, as `systemctl edit
+# --full` writes, runs the agent with --package-managed: it is the
+# package's own unit, not the one-line installer's. An upgrade restarts the
+# service, a removal stops it, and dpkg's purge (which runs the removal
+# first) removes the state; rpm's erase keeps it.
+case_packaged_unit_copy() {
+	fake_state
+	must install
+	mkdir -p /etc/systemd/system
+	sed 's|^Environment=HOME=/root$|&\nEnvironment=HTTPS_PROXY=http://192.0.2.10:3128|' "$unit" >"$installer_unit"
+	grep -qxF 'Environment=HTTPS_PROXY=http://192.0.2.10:3128' "$installer_unit" || fail "the copy was not edited"
+	: >"$log"
+	must upgrade
+	state_untouched
+	not_said "one-line installer"
+	called "try-restart f0-deception-agent"
+	not_called '^(disable|enable|stop|start|restart)'
+	ok "an upgrade beside a copy of the packaged unit restarts a running service"
+	: >"$log"
+	if [ "$FORMAT" = deb ]; then
+		must purge
+		[ ! -e "$state" ] || fail "$state is left"
+		said "purged $conf and $state"
+	else
+		must remove
+		state_untouched
+		said "$state is kept"
+	fi
+	[ ! -e "$bin" ] || fail "$bin is left"
+	not_said "one-line installer"
+	called "disable --now f0-deception-agent"
+	ok "a removal beside a copy of the packaged unit stops the service"
 }
 
 if [ "${1:-}" = --inside ]; then
