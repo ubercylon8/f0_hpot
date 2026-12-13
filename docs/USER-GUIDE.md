@@ -176,27 +176,47 @@ asked.
   cards:
   - **ATT&CK techniques**: every technique a token type, `ad_account`
     kind or sensor kind maps to ([Techniques](#attck-techniques)), with
-    its tactics; **Tokens**, the active tokens of a mapped type or kind
-    that no agent sensor names; **Sensors**, the enabled sensors of
-    approved agents whose own token is active (for a `winlog` sensor, one
-    of its accounts) and whose kind, or an active token they name, maps to
-    it;
-    **Hosts**, how many approved agents run such a sensor or hold such a
-    token as a delivered deployment, with up to three named (each a link
-    to the agent; the tooltip names up to 20). A technique with no token
-    and no sensor is listed last, marked **no decoy**. A token a sensor
-    names (a honeypot's own token, an account a `winlog` sensor lists)
-    counts with its sensor, never twice; a paused or revoked token counts
-    nowhere, since its hits are not recorded.
+    its tactics; **Tokens**, the covering tokens of a mapped type or kind
+    that no agent sensor names; **Sensors**, the covering sensors whose
+    kind, or a covering token they name, maps to it; **Hosts**, how many
+    agents run such a sensor or hold such a token as a delivered
+    deployment, with up to three named (each a link to the agent; the
+    tooltip names up to 20). A technique with no token and no sensor is
+    listed last, marked **no decoy**. The page counts only what would
+    raise an incident now:
+    - a token covers while it is **active** (a paused or revoked token's
+      hits are not recorded); an `aws_keys` or `azure_config` token only
+      once its key is **armed** (before that there is no key to use); an
+      `ad_account` token only through an enabled `winlog` sensor that
+      lists it, since nothing else reports one: a decoy account on no
+      domain controller's sensor counts nowhere;
+    - a token a sensor names (a honeypot's own token, an account a
+      `winlog` sensor lists) counts with its sensor, never on its own and
+      never twice, even while that sensor is disabled: a token named only
+      by a disabled sensor counts nowhere;
+    - a sensor covers while it is **enabled**, its agent has not reported
+      it **failed** (the port taken, say; a sensor just saved, with no
+      state yet, counts), a token it reports against is active (its own
+      token, or for a `winlog` sensor one of its accounts), and its agent
+      is approved and **seen within the last 24 hours**;
+    - an agent not seen for more than 24 hours (its last heartbeat, or
+      its enrolment before one) covers nothing: its sensors, delivered
+      deployments and breadcrumbs count for no technique and give it no
+      decoy, because a stopped agent or a dead host would raise nothing.
+      A host down for less than a day still shows covered, so a short
+      outage does not make coverage flap.
   - **Hosts without a decoy**: how many approved agents have a decoy, and
     the ones without (up to 200 listed, with when each was last seen). A
-    host has a decoy when its agent runs an enabled sensor whose token is
-    active (a sensor of a paused or revoked token reports nothing), holds
-    a delivered deployment of an active token, or has a planted
-    breadcrumb (its file on the host, as the agent last reported). Agents waiting for approval are not among the hosts: the
-    card says how many wait. Below it,
-    **Agents with no enabled sensor** (up to 200): they may still hold a
-    token or a breadcrumb, but run no honeypot or watcher.
+    host has a decoy when its agent was seen within the last 24 hours and
+    runs a covering sensor (above), holds a delivered deployment of a
+    covering token, or has a planted breadcrumb (its file on the host, as
+    the agent last reported). A host not seen for more than 24 hours is
+    listed with a **stale** mark, and the card says how many are stale.
+    Agents waiting for approval are not among the hosts: the card says
+    how many wait. Below it, **Agents with no enabled sensor** (up to
+    200): they may still hold a token or a breadcrumb, but run no
+    honeypot or watcher; a stale agent's or a failed sensor still counts
+    as enabled here, since the agent was told to run it.
   - **Known networks**: for each network on the Sources page, the agents
     whose last heartbeat came from inside it and how many of them have a
     decoy (highlighted when fewer). A network is matched by the
@@ -821,20 +841,22 @@ The server has 15 tools:
 | `get_incident_detail` | one incident's evidence | `GET /incidents/:id` (`read`) |
 | `acknowledge_incident` | acknowledges one incident | `PATCH /incidents/:id/ack` (`incidents:triage`) |
 | `list_incident_groups` | incident groups, most recently hit first, with their latest incident as a sample (`limit` up to 200, `unacknowledged_only`, and `cursor` for the next page) | `GET /incident-groups` (`read`) |
-| `acknowledge_incident_group` | acknowledges every incident of a group; a later hit stays unacknowledged | `POST /incident-groups/:id/ack` (`incidents:triage`) |
+| `acknowledge_incident_group` | acknowledges a group's incidents received up to `through`, the group's `lastReceivedAt` as `list_incident_groups` showed it (required), so a hit the model has not seen stays unacknowledged | `POST /incident-groups/:id/ack` (`incidents:triage`) |
 | `list_agents` | every agent with its sensors | `GET /agents` (`read`) |
 | `get_agent` | one agent with its sensors and their state | `GET /agents/:id` (`read`) |
 | `list_agent_groups` | agent groups, their sensor profiles and member counts | `GET /agent-groups` (`read`) |
 | `list_breadcrumbs` | breadcrumbs and their states, never a password, optionally for one agent (`agentId`) or some states (`state`, e.g. `["orphaned", "abandoned"]` for files left on hosts): `{ breadcrumbs, total, cut, note? }`, at most 500, newest first, `cut` saying whether some were left out | `GET /breadcrumbs` (`read`) |
 | `list_suppressions` | suppressions, live ones first | `GET /suppressions` (`read`) |
-| `get_coverage` | the Coverage page's answer: techniques, hosts and networks with and without a decoy, tokens due for review | `GET /coverage` (`read`) |
+| `get_coverage` | the Coverage page's answer: techniques, hosts and networks with and without a decoy (stale hosts marked), tokens due for review | `GET /coverage` (`read`) |
 | `get_platform_stats` | counts of tokens, recent incidents and agents online | `GET /tokens`, `/incidents`, `/agents` (`read`) |
 
 Each tool reads the API's answer through the shared schema of that answer
 (`packages/shared`), so a field the schema does not list never reaches the
 model, and an answer of another shape is an error that quotes none of it.
 An incident's event and a sensor's configuration are free-form and pass
-whole.
+whole: `list_incidents` and `get_incident_detail` read the rest of an
+incident through its schema and give its event exactly as the API sent
+it, keys the schema does not list included.
 
 No tool deletes, revokes or pauses a token (each stops detection; revoke
 one in the console or with `DELETE /api/v1/tokens/:id`), hard-deletes an

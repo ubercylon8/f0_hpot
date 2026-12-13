@@ -128,8 +128,9 @@ and `x-f0-audit` are read from the running server's declarations, not
 written by hand. Tests fail when a route is served without an entry (or
 an entry has no route), when the document's access differs from the
 server's, and when the committed file differs from a fresh build. While
-the API tests run, and only then (`VITEST`, which a production start
-never sets), every 2xx JSON answer is checked against its documented
+the API tests run, and only then (under `VITEST`; the API's own start
+passes `checkAnswers: false`, so the variable cannot switch it on in
+production), every 2xx JSON answer is checked against its documented
 schema, and one that does not match becomes
 `500 {"error":"answer_undocumented"}` with a log line that names where it
 differs and never the value. It runs on every answer a test reaches,
@@ -188,7 +189,8 @@ HTTP: on any other address, put TLS in front of it.
 Its 15 tools (`apps/mcp/src/tools.ts`; the list is pinned by
 `tools.test.ts`, "the tool set") create, list and tag tokens, list and
 read incidents and acknowledge one, list incident groups and acknowledge
-one, list and read agents, list agent groups, breadcrumbs (never a
+one (only its hits received up to the last one the model read, so a
+later hit, alerted or suppressed, stays unacknowledged), list and read agents, list agent groups, breadcrumbs (never a
 password or a planted file) and suppressions, read the coverage view and
 summarise the platform ([`docs/USER-GUIDE.md`](USER-GUIDE.md#6-mcp-server-llm-triage)).
 No tool reduces detection or reveals a secret: none deletes, revokes or
@@ -219,7 +221,8 @@ Every tool reads the API's answer through the shared schema of that
 answer, so a field the schema does not list never reaches the model, and
 an answer of another shape is an error that quotes none of it. That
 drops no attacker text: an incident's event and a sensor's configuration
-are free-form and pass whole. `list_tokens` returns tokens' owners and
+are free-form and pass whole (an incident's event is given exactly as the
+API sent it, keys the schema does not list included). `list_tokens` returns tokens' owners and
 placements with the rest. An id in a tool's arguments is checked
 against the shape the API gives ids and percent-encoded before any request
 is made, so it cannot point a tool at another route
@@ -2132,9 +2135,17 @@ nobody assumes it is.
 - **ATT&CK techniques and coverage are labels and estimates.** A hit's
   techniques come from its token type, an `ad_account` kind and the
   reporting sensor's kind, which the agent states; they never set a
-  severity, a route or a suppression. The Coverage page counts what is
-  configured (active tokens, enabled sensors of active tokens, delivered
-  deployments, planted breadcrumbs), not what an attacker would find, and matches an
+  severity, a route or a suppression. The Coverage page counts what
+  would raise an incident as configured and last reported (active
+  tokens, a cloud token only once its key is armed, an `ad_account`
+  token only through a `winlog` sensor that lists it; enabled sensors of
+  active tokens that their agent has not reported `failed`; delivered
+  deployments; planted breadcrumbs; nothing on an agent not seen for
+  more than 24 hours, which it lists as stale), not what an attacker
+  would find. It trusts the agent's reports: a sensor's state and an
+  agent's heartbeat come from the agent, so a compromised agent that
+  keeps beating can keep its host covered, and a host down for less than
+  24 hours still shows covered. It matches an
   agent to a known network by the address its last heartbeat came from,
   as the API saw it: hosts behind a NAT are counted where their outside
   address lies, and an agent's key held elsewhere can move it.
@@ -2248,7 +2259,7 @@ after the table names what has none. Run the API tests with
 | No MCP tool deletes, revokes or pauses a token or writes to a suppression, known network, sensor or group; the tool list is pinned | `tools.test.ts`: "is exactly the pinned list: no revoke_token", "every tool, called with valid arguments, calls only allowlisted routes, never a DELETE or a detection-reducing route" |
 | `tag_tokens` cannot bring a token under a suppression or out of a channel, and fails closed | `tools.test.ts`: "refuses to add a tag a scheduled or active suppression names, naming the suppression, and never posts", "refuses to remove a tag a channel's filter names, naming the channel, and never posts", "fails closed: a read that fails (500, 403) or answers another shape refuses, and nothing is posted" |
 | An MCP tool passes on no field its answer's shared schema does not name | `tools.test.ts`: "the new read tools parse each answer with its shared schema", "the older tools parse each answer with its shared schema too" |
-| Every 2xx JSON answer an API test reaches matches its documented schema, the check never runs in production, and a mismatch logs no value | `apps/api/src/openapi/answer-check.test.ts`: "turns a 2xx JSON answer that lacks a documented field into 500 answer_undocumented, and logs why", "logs where an answer is wrong, never the value it holds", "checks by default under vitest only: production never sets VITEST" |
+| Every 2xx JSON answer an API test reaches matches its documented schema, the check never runs in production, and a mismatch logs no value | `apps/api/src/openapi/answer-check.test.ts`: "turns a 2xx JSON answer that lacks a documented field into 500 answer_undocumented, and logs why", "logs where an answer is wrong, never the value it holds", "checks by default under vitest only: production never sets VITEST", "is switched off by the API's own start-up, whatever the environment says" |
 | The OpenAPI document names every route with the access the server declares, and the committed copy is current | `apps/api/src/openapi/openapi.test.ts`: "names every route the server serves, and no other", "carries each route's access as the server declares it", "is the committed docs/openapi.json" |
 | Refusals cannot flood the audit log | `agent-trust.test.ts`: "writes at most one refusal row a minute per agent and token", "writes at most five refusal rows a minute per address, then the count of the rest" |
 | A malformed retention value stops the start | `apps/api/src/retention.test.ts`: "refuses a value that is not a whole number of days" |

@@ -694,13 +694,21 @@ back.
     upgrade and sent after it. Check what each receiver does with them:
     - `webhook`: a new top-level key in the signed JSON; a receiver that
       refuses unknown keys must accept it.
-    - `elasticsearch`: the document gains `attack` and, when the list is
-      not empty, ECS `threat.framework`, `threat.technique.id` and
-      `.name`, `threat.technique.subtechnique.id` and `.name`, and
-      `threat.tactic.name`. An index whose mapping already types
-      `attack` or `threat` differently refuses the document: map them
+    - `elasticsearch`: every incident and digest document gains a
+      top-level `attack` and, when the list is not empty, ECS
+      `threat.framework`, `threat.technique.id` and `.name`,
+      `threat.technique.subtechnique.id` and `.name`, and
+      `threat.tactic.name`. An index with `dynamic: strict` refuses
+      **every** such document after the upgrade, not only some, until
+      its mapping adds `attack` and `threat.*`; so does an index whose
+      mapping already types `attack` or `threat` differently. Each
+      refused alert is retried until it expires
+      (`F0_ALERT_MAX_AGE_HOURS`, then `dead` and `alerts_expired`), and
+      the channel is reported failing meanwhile. Add the two mappings
       (ECS gives `threat.*` as keywords) before you upgrade, and point
-      detection rules at the ECS fields if you want them.
+      detection rules at the ECS fields if you want them. This advice
+      was checked against a mock sink only, never a real cluster
+      (`docs/ALERTING.md`, "Alert payload").
     - `syslog`: the structured data gains `attack_techniques="<ids>"`,
       comma-separated, after the other parameters.
     - `loki`: the incident line, and a digest's, end with
@@ -1207,21 +1215,32 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   (upgrade note 58). The console shows them on an incident's panel and a
   group's card, linked to MITRE's pages.
 - **Coverage** (`docs/USER-GUIDE.md`, Coverage). `GET /api/v1/coverage`
-  (`read`) and a Coverage page: each technique with the active tokens,
-  enabled sensors and hosts behind it, uncovered ones marked; approved
-  hosts without a decoy (an enabled sensor whose token is active, a
-  delivered deployment of an active token or a planted breadcrumb) and agents with no enabled
-  sensor, up to 200 each with totals; each known network with the agents
-  whose last heartbeat came from it and how many have a decoy; the
-  tokens due for review, up to 50 with the total. Seven reads, whatever
+  (`read`) and a Coverage page: each technique with the covering tokens,
+  sensors and hosts behind it, uncovered ones marked; approved
+  hosts without a decoy and agents with no enabled sensor, up to 200
+  each with totals; each known network with the agents whose last
+  heartbeat came from it and how many have a decoy; the tokens due for
+  review, up to 50 with the total. It counts only what would raise an
+  incident now: an active token (an `aws_keys` or `azure_config` one
+  once its key is armed; an `ad_account` one only through a `winlog`
+  sensor that lists it; a token any sensor names, enabled or not, only
+  with that sensor); an enabled sensor its agent has not reported
+  `failed`, reporting against an active token; a delivered deployment of
+  such a token; a planted breadcrumb; and none of these on an agent not
+  seen for more than 24 hours, which is listed `stale` among the hosts
+  without a decoy and counted in `staleAgents`. Eight reads, whatever
   the estate's size.
 - `GET /api/v1/agents/:id` (`read`): one agent as `GET /api/v1/agents`
   lists it; `400` for an id that is not an agent id, `404 not_found` for
   an unknown one.
 - **MCP tools:** `get_agent`, `list_agent_groups`, `list_incident_groups`
-  (`unacknowledged_only`, `limit`, `cursor`), `acknowledge_incident_group`,
-  `list_suppressions`, `get_coverage` and `tag_tokens` (upgrade note 57),
-  15 tools in all.
+  (`unacknowledged_only`, `limit`, `cursor`), `acknowledge_incident_group`
+  (a required `through`, the group's `lastReceivedAt` as listed: a hit
+  the model has not seen stays unacknowledged), `list_suppressions`,
+  `get_coverage` and `tag_tokens` (upgrade note 57), 15 tools in all.
+  `list_incidents` and `get_incident_detail` give each incident's event
+  exactly as the API sent it; the rest of every answer is read through
+  its shared schema.
 
 ### Changed
 

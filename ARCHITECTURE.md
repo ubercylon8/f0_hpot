@@ -474,7 +474,8 @@ tokens, refuses to add a tag a scheduled or active suppression names or
 to remove one an alert channel's filter names (spec section 4: a model steered by the incident text it reads must
 not be able to quiet the product). `revoke_token` was removed for that
 reason. Each tool parses the API's answer with a shared schema, so a field
-the schema does not list never reaches the model. Its token-type enum comes from the same zod
+the schema does not list never reaches the model; an incident's event, which
+is evidence and free-form, is given whole as the API sent it. Its token-type enum comes from the same zod
 definition the API validates against (`tokenTypeSchema` in `packages/shared`).
 It did not until recently: `apps/mcp` declared no workspace dependency and
 hand-wrote its tool shapes, and that copy had silently lost `pdf_doc` and
@@ -1063,6 +1064,16 @@ the reason, so that it is changed on purpose or not at all.
     heartbeat came from.** It is the one address the API knows for a
     host; behind a NAT it is the outside address, as `docs/USER-GUIDE.md`
     and `docs/SECURITY-OVERVIEW.md` (Known limits) say.
+63. **Coverage counts only what would raise an incident now, and gives a
+    silent host a day.** A page whose one job is to show cover must not
+    claim cover that is absent: an `ad_account` token counts only through
+    a `winlog` sensor that lists it (nothing else reports one), an
+    unarmed cloud token covers nothing (no key exists), a sensor its
+    agent reports `failed` covers nothing, and an agent not seen for more
+    than 24 hours (`COVERAGE_STALE_MS`) covers nothing and is listed
+    stale. A day rather than the agent's online window, so a short outage
+    does not make coverage flap; a host down for less than a day still
+    shows covered.
 
 ## Where to look
 

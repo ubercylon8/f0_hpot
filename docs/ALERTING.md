@@ -524,6 +524,16 @@ routing, throttling and filters ignore it. Each channel:
 None of these appears when the list is empty, but for `webhook` and
 `elasticsearch`, which send `attack` with its empty list.
 
+An Elasticsearch index whose mapping is `dynamic: strict` refuses every
+incident and digest document from the release that added `attack` on,
+until its mapping adds `attack` and the `threat` fields; so does one that
+already types `attack` or `threat` differently. Each refused alert is
+retried until it expires (`F0_ALERT_MAX_AGE_HOURS`, then `dead` and
+`alerts_expired`), and the channel is reported failing meanwhile. Add
+both mappings before you upgrade (ECS gives the `threat` fields as
+keywords). This advice was checked against a mock sink only, never
+against a real cluster.
+
 **A cloud token's incident** (`aws_keys`, `azure_config`, not an agent's
 report) carries one more line in `email`, `syslog` and `loki`, and the
 field `cloud_summary` (the same text without its head) in the
