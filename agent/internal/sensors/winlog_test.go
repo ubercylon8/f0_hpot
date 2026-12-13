@@ -1330,6 +1330,27 @@ func TestWinlogBacksOffOneTwoFourUpToAMinute(t *testing.T) {
 	}
 }
 
+// The API reads a changed failure text as a new error: the retry delay
+// stays out of it.
+func TestWinlogFailureTextDoesNotChangeWithTheDelay(t *testing.T) {
+	quietLogT(t)
+	withMemoryKeys(t)
+	r := &retryingWinlog{t: t}
+	var texts []string
+	r.onWait = func(time.Duration) { texts = append(texts, r.rec.snapshot().Error) }
+	for i := 0; i < 3; i++ {
+		r.attempts = append(r.attempts, failWith("The RPC server is unavailable."))
+	}
+	r.attempts = append(r.attempts, func(context.Context, winevt.Options, func([]byte)) error { return nil })
+	if err := r.run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	want := "winlog: the Security log subscription failed: The RPC server is unavailable."
+	if !reflect.DeepEqual(texts, []string{want, want, want}) {
+		t.Errorf("failure texts %q", texts)
+	}
+}
+
 func TestWinlogBackoffStartsAgainAfterAGoodSubscription(t *testing.T) {
 	quietLogT(t)
 	withMemoryKeys(t)
@@ -1467,7 +1488,7 @@ func TestWinlogALateRunningSignalDoesNotClearAFailure(t *testing.T) {
 	w := &winlogRun{rec: rec}
 	first := w.beginAttempt()
 	w.endAttempt()
-	w.subscriptionFailed("winlog: the Security log subscription failed: RPC error")
+	w.subscriptionFailed("winlog: the Security log subscription failed: RPC error", time.Second)
 	// The first subscription's timer fires after it ended.
 	w.subscriptionRunning(first)
 	if st := rec.snapshot(); st.State != stateFailed {

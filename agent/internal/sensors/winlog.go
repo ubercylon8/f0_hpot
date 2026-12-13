@@ -140,7 +140,9 @@ func (s WinlogSensor) Start(ctx context.Context, cfg map[string]interface{}, rep
 		if w.attemptDelivered.Load() > 0 || now().Sub(started) >= time.Minute {
 			delay = time.Second
 		}
-		w.subscriptionFailed(fmt.Sprintf("winlog: the Security log subscription failed: %v; subscribing again in %s", err, delay))
+		// The delay is in the log line only: the API reads a changed
+		// failure text as a new error.
+		w.subscriptionFailed(fmt.Sprintf("winlog: the Security log subscription failed: %v", err), delay)
 		if !sleep(ctx, delay) {
 			return nil
 		}
@@ -255,8 +257,10 @@ func (w *winlogRun) endAttempt() {
 	w.live = 0
 }
 
-func (w *winlogRun) subscriptionFailed(msg string) {
-	log.Printf("[winlog] %s", msg)
+// subscriptionFailed marks the sensor failed with msg; the log line also
+// says when it subscribes again.
+func (w *winlogRun) subscriptionFailed(msg string, retryIn time.Duration) {
+	log.Printf("[winlog] %s; subscribing again in %s", msg, retryIn)
 	w.stateMu.Lock()
 	defer w.stateMu.Unlock()
 	w.subErr = msg
