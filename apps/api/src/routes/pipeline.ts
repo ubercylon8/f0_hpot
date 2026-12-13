@@ -4,9 +4,9 @@
  */
 import { and, desc, eq, gte, inArray, isNull, min, sql } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
-import { z } from "zod";
 import {
   channelFailureClassSchema,
+  deliveryListQuerySchema,
   gatewayStatusReportSchema,
   type ChannelHealth,
   type PipelineStatus,
@@ -17,8 +17,6 @@ import type { DeliveryWorker } from "../alerts/worker.js";
 import type { GatewayMonitor } from "../alerts/gateway-monitor.js";
 
 const HOUR_MS = 3_600_000;
-
-const limitSchema = z.coerce.number().int().min(1).max(200).default(50);
 
 /** Deliveries still waiting to go out: not parked behind a backlog summary. */
 const unparkedOpen = (channelId?: string) =>
@@ -119,9 +117,7 @@ export function registerPipelineRoutes(
 
   app.get("/api/v1/alert-channels/:id/deliveries", { config: { permission: "read" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
-    const parsed = z
-      .object({ limit: limitSchema })
-      .safeParse(request.query);
+    const parsed = deliveryListQuerySchema.safeParse(request.query);
     if (!parsed.success) {
       return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
     }

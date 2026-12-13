@@ -21,6 +21,7 @@ import { registerBreadcrumbRoutes } from "./routes/breadcrumbs.js";
 import { registerCloudRoutes } from "./routes/cloud.js";
 import { registerSourceRoutes } from "./routes/sources.js";
 import { registerIncidentGroupRoutes } from "./routes/incident-groups.js";
+import { registerOpenApiRoutes } from "./routes/openapi.js";
 import { recordAudit, registerAudit, SYSTEM_ACTOR } from "./audit.js";
 import { ChannelHealth } from "./alerts/health.js";
 import { GatewayMonitor } from "./alerts/gateway-monitor.js";
@@ -404,6 +405,7 @@ export function buildServer(
     registerSourceRoutes(app, db, { maxAgeHours, onAlert: () => worker.nudge() }, now);
     registerIncidentGroupRoutes(app, db, now);
     registerStatsRoutes(app, db);
+    registerOpenApiRoutes(app, routes);
     registerStatusRoutes(app, {
       geoEnabled: geo.enabled,
       isOpenMode: () => isOpenMode(db, authCtx),

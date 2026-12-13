@@ -3,22 +3,24 @@ import { and, asc, desc, eq, gt, inArray, sql } from "drizzle-orm";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import {
-  agentListViewSchema,
+  agentDeploySchema,
+  agentEnrollSchema,
+  agentHeartbeatIdentitySchema,
+  agentHeartbeatSchema,
+  agentListQuerySchema,
+  agentPatchSchema,
   agentSensorsSaveSchema,
   canonicalAddress,
   checkHostPath,
   cloudRefusalSchema,
-  decoyHaveSchema,
-  heartbeatSensorsSchema,
+  DEPLOYMENT_NOTE_MAX_CHARS,
+  hostnameKey,
   hostPlatformOf,
   hostWriteStatusSchema,
   isDirectoryTokenType,
   joinHostPath,
   MAX_AGENT_SENSORS,
-  DEPLOY_TARGET_DIR_MAX,
   MAX_HEARTBEAT_ANSWER_BYTES,
-  MAX_REMOVALS,
-  removalResultSchema,
   TOKEN_ID_MAX_LENGTH,
   tokenIdSchema,
   WINLOG_MAX_ACCOUNTS,
@@ -239,51 +241,8 @@ function hostnameEnrolledMessage(hostname: string): string {
   );
 }
 
-/**
- * Surrounding ASCII spaces, which an enrollment hostname may carry and
- * comparison ignores. A loop over indices, not a regular expression: the
- * value comes from the caller, and a pattern anchored only at the end is
- * quadratic on a long run of spaces inside it.
- */
-function trimAsciiSpaces(value: string): string {
-  let start = 0;
-  let end = value.length;
-  while (start < end && value.charCodeAt(start) === 0x20) start++;
-  while (end > start && value.charCodeAt(end - 1) === 0x20) end--;
-  return value.slice(start, end);
-}
-
-/**
- * Code points no hostname may hold (once its surrounding ASCII spaces are
- * trimmed): no host is named so, and such a name could pass for another in
- * the console and in alerts. Every whitespace, space and line separator;
- * controls (Cc); format characters (Cf: zero-width and bidi marks, soft
- * hyphen, tags), which make `host-a` plus a mark read as `host-a`; private
- * use (Co), unassigned (Cn) and lone surrogates (Cs). U+180E and the
- * zero-width characters are Cf; they stay listed for older Unicode data.
- */
-const HOSTNAME_FORBIDDEN =
-  /[\s\p{Cc}\p{Cf}\p{Co}\p{Cn}\p{Cs}\p{Zs}\p{Zl}\p{Zp}\u180E\u200B-\u200D\u2060\uFEFF]/u;
-
-/**
- * The form two enrollment hostnames are compared in: surrounding ASCII
- * spaces trimmed, lowercased (Windows and DNS names are case-insensitive),
- * one trailing dot dropped (`host-a.` is the fully qualified `host-a`).
- * The refusal throttle keys on the same form.
- */
-export function hostnameKey(hostname: string): string {
-  const name = trimAsciiSpaces(hostname).toLowerCase();
-  return name.endsWith(".") ? name.slice(0, -1) : name;
-}
-
-const enrollHostnameSchema = z
-  .string()
-  .min(1)
-  .max(255)
-  .refine((h) => !HOSTNAME_FORBIDDEN.test(trimAsciiSpaces(h)), {
-    message: "hostname must not contain whitespace, control, format, private-use or unassigned characters",
-  })
-  .refine((h) => hostnameKey(h).length > 0, { message: "hostname must name a host" });
+/** Moved to the shared package with the enrollment schema; still exported from here for the tests. */
+export { hostnameKey };
 
 type EnrollOutcome =
   | { kind: "created"; agentId: string }
@@ -384,8 +343,6 @@ const plantedIdentity = (config: unknown): string => {
   return JSON.stringify([c["path"] ?? null, c["content"] ?? null, c["label"] ?? null]);
 };
 
-/** The most characters of a deployment's note that are kept. */
-const DEPLOYMENT_NOTE_MAX_CHARS = 200;
 /** The most characters of the host writer's error text that are kept. */
 const HOST_WRITE_ERROR_MAX_CHARS = 500;
 
@@ -465,14 +422,7 @@ export function registerAgentRoutes(
     // Open: the enrollment token travels in the body and is checked below.
     { config: { scope: "open", rateLimit: { max: 10, timeWindow: "1 minute" } } },
     async (request, reply) => {
-    const parsed = z
-      .object({
-        enrollment_token: z.string().min(1),
-        hostname: enrollHostnameSchema,
-        platform: z.string().min(1).max(64),
-        version: z.string().max(32).default("0.0.0"),
-      })
-      .safeParse(request.body);
+    const parsed = agentEnrollSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
     }
@@ -657,7 +607,7 @@ export function registerAgentRoutes(
     // Who is asking comes first, from the agent id alone. The rest of the
     // body is checked once the agent is known: a body that fails its schema
     // is a 400 to the agent, not a 401.
-    const named = z.object({ agent_id: z.string().min(1) }).safeParse(request.body);
+    const named = agentHeartbeatIdentitySchema.safeParse(request.body);
     if (!key || !named.success) return reply.unauthorized("missing credentials");
 
     const agent = db.select().from(agents).where(eq(agents.id, named.data.agent_id)).get();
@@ -679,29 +629,7 @@ export function registerAgentRoutes(
       return reply.unauthorized("unknown agent or bad key");
     }
     // An invalid heartbeat applies nothing.
-    const body = z
-      .object({
-        version: z.string().max(32).optional(),
-        deployment_results: z
-          .array(
-            z.object({
-              id: z.string().min(1),
-              ok: z.boolean(),
-              error: z.string().max(500).optional(),
-              // `already_present: …` from an agent with host-write records.
-              note: z.string().max(DEPLOYMENT_NOTE_MAX_CHARS).optional(),
-            }),
-          )
-          .max(100)
-          .optional(),
-        sensors: heartbeatSensorsSchema.optional(),
-        decoy_have: decoyHaveSchema.optional(),
-        // Sent by an agent with host-write records on every beat; an older
-        // release sends neither.
-        host_writes: hostWriteStatusSchema.optional(),
-        removal_results: z.array(removalResultSchema).max(MAX_REMOVALS).optional(),
-      })
-      .safeParse(request.body);
+    const body = agentHeartbeatSchema.safeParse(request.body);
     if (!body.success) {
       // Each issue names its field (`sensors.0.kind: …`): the agent stops
       // sending a state report the console refuses only when the message
@@ -1007,7 +935,7 @@ export function registerAgentRoutes(
   // `view=summary` with counts only, never a configuration (the dashboard
   // and the pickers poll it).
   app.get("/api/v1/agents", { config: { permission: "read" } }, async (request, reply) => {
-    const query = z.object({ view: agentListViewSchema.default("full") }).safeParse(request.query);
+    const query = agentListQuerySchema.safeParse(request.query);
     if (!query.success) return reply.badRequest("view: full or summary");
     const rows = db
       .select({
@@ -1097,9 +1025,7 @@ export function registerAgentRoutes(
   // Update operator-facing metadata (memo/alias).
   app.patch("/api/v1/agents/:id", { config: { permission: "agents:write", audit: "agent.update" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
-    const parsed = z
-      .object({ memo: z.string().max(500).nullable() })
-      .safeParse(request.body);
+    const parsed = agentPatchSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
     }
@@ -1675,12 +1601,7 @@ export function registerAgentRoutes(
   // heartbeat, result reported on the one after).
   app.post("/api/v1/agents/:id/deploy", { config: { permission: "agents:write", audit: "agent.deploy" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
-    const parsed = z
-      .object({
-        token_id: z.string().min(1),
-        target_dir: z.string().min(1).max(DEPLOY_TARGET_DIR_MAX),
-      })
-      .safeParse(request.body);
+    const parsed = agentDeploySchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
     }

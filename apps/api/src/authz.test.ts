@@ -189,6 +189,7 @@ const ACCESS_TABLE = [
   "GET /api/v1/audit audit:read -",
   "GET /api/v1/stats read -",
   "GET /api/v1/status read -",
+  "GET /api/v1/openapi.json read -",
 ];
 
 describe("placeholder credentials", () => {

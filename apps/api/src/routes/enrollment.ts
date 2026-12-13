@@ -1,7 +1,6 @@
 import { eq } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
-import { z } from "zod";
-import { enrollApprovalSchema } from "@f0/deception-shared";
+import { enrollmentTokenCreateSchema, enrollmentTokenPatchSchema } from "@f0/deception-shared";
 import type { Db } from "../db/index.js";
 import { enrollmentTokens } from "../db/schema.js";
 import {
@@ -17,14 +16,8 @@ import {
  */
 export function registerEnrollmentRoutes(app: FastifyInstance, db: Db): void {
   app.post("/api/v1/enrollment-tokens", { config: { permission: "agents:write", audit: "enrollment_token.create" } }, async (request, reply) => {
-    const parsed = z
-      .object({
-        label: z.string().min(1).max(128),
-        expires_in_hours: z.number().int().min(1).max(8760).optional(),
-        // Whether an agent it enrolls waits for approval; a new token holds them.
-        approval: enrollApprovalSchema.default("required"),
-      })
-      .safeParse(request.body);
+    // `approval`: whether an agent it enrolls waits for approval; a new token holds them.
+    const parsed = enrollmentTokenCreateSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
     }
@@ -48,7 +41,7 @@ export function registerEnrollmentRoutes(app: FastifyInstance, db: Db): void {
   app.patch("/api/v1/enrollment-tokens/:id", { config: { permission: "agents:write", audit: "enrollment_token.update" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
     request.audit.target = { type: "enrollment_token", id };
-    const parsed = z.object({ approval: enrollApprovalSchema }).strict().safeParse(request.body);
+    const parsed = enrollmentTokenPatchSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
     }

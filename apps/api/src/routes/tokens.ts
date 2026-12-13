@@ -1,22 +1,22 @@
 import { eq, desc, asc, sql, and, inArray, isNull, isNotNull, type SQL } from "drizzle-orm";
 import QRCode from "qrcode";
 import type { FastifyInstance } from "fastify";
-import { z } from "zod";
 import {
-  tokenTypeSchema,
-  tokenStatusSchema,
-  incidentSeveritySchema,
-  eventIdSchema,
-  incidentGroupIdSchema,
-  reportedEventSchema,
   incidentBreadcrumbSchema,
+  incidentBulkAckSchema,
+  incidentListQuerySchema,
+  incidentNotesSchema,
+  incidentReportSchema,
+  tokenBulkSchema,
+  tokenCreateBodySchema,
+  tokenImageUploadSchema,
+  tokenStatusPatchSchema,
   TOKEN_ID_MAX_LENGTH,
   CLOUD_TOKEN_PROVIDER,
   MAX_TOKEN_TAGS,
   normalizeTags,
   tokenBulkTagsSchema,
   tokenListQuerySchema,
-  tokenMetaInputSchema,
   tokenPatchSchema,
   type CloudSecretVerdict,
   type IncidentBreadcrumb,
@@ -113,14 +113,7 @@ export function registerTokenRoutes(
   now: () => number = Date.now,
 ): void {
   app.post("/api/v1/tokens", { config: { permission: "tokens:write", audit: "token.create" } }, async (request, reply) => {
-      const parsed = z
-        .object({
-          type: tokenTypeSchema,
-          memo: z.string().max(500).optional(),
-          config: z.record(z.string(), z.unknown()).optional(),
-        })
-        .extend(tokenMetaInputSchema.shape)
-        .safeParse(request.body);
+      const parsed = tokenCreateBodySchema.safeParse(request.body);
       if (!parsed.success) {
         return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
       }
@@ -301,12 +294,7 @@ export function registerTokenRoutes(
 
   // Bulk revoke/hard-delete for the console's selection toolbar.
   app.post("/api/v1/tokens/bulk", { config: { permission: "tokens:write", audit: "token.bulk" } }, async (request, reply) => {
-    const parsed = z
-      .object({
-        ids: z.array(z.string().min(1)).min(1).max(1000),
-        action: z.enum(["revoke", "delete"]),
-      })
-      .safeParse(request.body);
+    const parsed = tokenBulkSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
     }
@@ -453,9 +441,7 @@ export function registerTokenRoutes(
 
   app.patch("/api/v1/tokens/:id/status", { config: { permission: "tokens:write", audit: "token.status" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
-    const parsed = z
-      .object({ status: tokenStatusSchema })
-      .safeParse(request.body);
+    const parsed = tokenStatusPatchSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
     }
@@ -551,13 +537,7 @@ export function registerTokenRoutes(
     { bodyLimit: 6 * 1024 * 1024, config: { permission: "tokens:write", audit: "token.image_upload" } },
     async (request, reply) => {
       const { id } = request.params as { id: string };
-      const parsed = z
-        .object({
-          data: z.string().min(1),
-          contentType: z.string().min(3).max(100),
-          filename: z.string().min(1).max(200).optional(),
-        })
-        .safeParse(request.body);
+      const parsed = tokenImageUploadSchema.safeParse(request.body);
       if (!parsed.success) {
         return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
       }
@@ -605,22 +585,8 @@ export function registerTokenRoutes(
   );
 
   app.get("/api/v1/incidents", { config: { permission: "read" } }, async (request, reply) => {
-    const parsed = z
-      .object({
-        limit: z.coerce.number().int().min(1).max(500).default(200),
-        acknowledged: z.enum(["true", "false"]).optional(),
-        source_ip: z.string().max(100).optional(),
-        severity: incidentSeveritySchema.optional(),
-        type: z.string().max(64).optional(),
-        token_id: z.string().max(64).optional(),
-        // Substring match against the event JSON (path, UA, DNS name...),
-        // never against a captured credential (searchableEvent).
-        q: z.string().max(200).optional(),
-        group_id: incidentGroupIdSchema.optional(),
-        // Incidents a suppression held back the alert of: left out, or only those.
-        suppressed: z.enum(["exclude", "only"]).optional(),
-      })
-      .safeParse(request.query);
+    // `q`: a substring of the event JSON, never of a captured credential (searchableEvent).
+    const parsed = incidentListQuerySchema.safeParse(request.query);
     if (!parsed.success) {
       return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
     }
@@ -816,9 +782,7 @@ export function registerTokenRoutes(
   // Operator triage notes (free text, replaces on each PATCH).
   app.patch("/api/v1/incidents/:id/notes", { config: { permission: "incidents:triage", audit: "incident.notes" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
-    const parsed = z
-      .object({ notes: z.string().max(4000).nullable() })
-      .safeParse(request.body);
+    const parsed = incidentNotesSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
     }
@@ -846,9 +810,7 @@ export function registerTokenRoutes(
 
   // Bulk triage: acknowledge up to 500 incidents in one call.
   app.post("/api/v1/incidents/bulk-ack", { config: { permission: "incidents:triage", audit: "incident.bulk_ack" } }, async (request, reply) => {
-    const parsed = z
-      .object({ ids: z.array(z.string().min(1)).min(1).max(500) })
-      .safeParse(request.body);
+    const parsed = incidentBulkAckSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
     }
@@ -985,17 +947,10 @@ export function registerTokenRoutes(
     async (request, reply) => {
       // The gateway's forwarded events, agents' reports, and a console
       // key's (tokens:write) hand-made ones.
-      const parsed = z
-        .object({
-          // Longer is no token id: 400 for every caller, before any lookup.
-          tokenId: z.string().min(1).max(TOKEN_ID_MAX_LENGTH),
-          severity: incidentSeveritySchema.default("medium"),
-          eventId: eventIdSchema.optional(),
-          // The fields senders read are checked for every event: a gateway
-          // event always passes, an agent-reported one gets no other check.
-          event: reportedEventSchema,
-        })
-        .safeParse(request.body);
+      // A tokenId longer than any token id is a 400 for every caller, before
+      // any lookup; the event's fields senders read are checked for every
+      // event (incidentReportSchema).
+      const parsed = incidentReportSchema.safeParse(request.body);
       if (!parsed.success) {
         return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
       }

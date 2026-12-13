@@ -1,0 +1,827 @@
+/*
+ * Copyright 2026 The f0_hpot Authors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+import { z } from "zod";
+import {
+  accessKeyCreateInputSchema,
+  accessKeyRowSchema,
+  agentDeploySchema,
+  agentEnrollSchema,
+  agentGroupDetailSchema,
+  agentGroupInputSchema,
+  agentGroupListSchema,
+  agentGroupMembersSchema,
+  agentGroupSaveSchema,
+  agentHeartbeatIdentitySchema,
+  agentHeartbeatSchema,
+  agentIdSchema,
+  agentListQuerySchema,
+  agentPatchSchema,
+  agentSensorsSaveSchema,
+  alertChannelCreateSchema,
+  alertChannelPatchSchema,
+  auditPageSchema,
+  auditQuerySchema,
+  awsArmSchema,
+  azureArmSchema,
+  breadcrumbAbandonSchema,
+  breadcrumbListQuerySchema,
+  breadcrumbListSchema,
+  breadcrumbPlantSchema,
+  breadcrumbRevealSchema,
+  breadcrumbSchema,
+  cloudDecoyStatusSchema,
+  codesignCertCreateSchema,
+  consoleKeyBodySchema,
+  credentialRevealSchema,
+  dashboardStatsSchema,
+  deliveryListQuerySchema,
+  enrollmentTokenCreateSchema,
+  enrollmentTokenPatchSchema,
+  gatewayStatusReportSchema,
+  incidentBulkAckSchema,
+  incidentGroupAckSchema,
+  incidentGroupBulkAckSchema,
+  incidentGroupIdSchema,
+  incidentGroupNotesSchema,
+  incidentGroupPageSchema,
+  incidentGroupsQuerySchema,
+  incidentIdSchema,
+  incidentListQuerySchema,
+  incidentNotesSchema,
+  incidentReportSchema,
+  knownNetworkInputSchema,
+  knownNetworkPatchSchema,
+  knownNetworkSchema,
+  meResponseSchema,
+  releaseBuildSchema,
+  releaseCodesignSchema,
+  releaseKeyCreateSchema,
+  releaseSignSchema,
+  suppressionChangeSchema,
+  suppressionInputSchema,
+  suppressionPatchSchema,
+  suppressionSchema,
+  tokenBulkSchema,
+  tokenBulkTagsSchema,
+  tokenCreateBodySchema,
+  tokenDeleteQuerySchema,
+  tokenIdSchema,
+  tokenImageUploadSchema,
+  tokenListQuerySchema,
+  tokenPatchSchema,
+  tokenResponseSchema,
+  tokenStatusPatchSchema,
+} from "@f0/deception-shared";
+
+/**
+ * Every API route with what it takes and what it answers: the source of the
+ * OpenAPI document (build.ts, docs/openapi.json). A route registered with
+ * the server and missing here, or listed here and not served, fails the
+ * parity test (openapi.test.ts), as the access table in authz.test.ts does
+ * for access.
+ *
+ * `params`, `query` and `body` are the shared schemas the handler parses.
+ * A path parameter the handler reads without parsing gets its shared id
+ * schema here alone, or a plain string where there is none. `answers` maps
+ * each 2xx status to its body's schema, `null` for none documented yet or
+ * no JSON body. A constraint a schema enforces with a refinement, which the
+ * JSON Schema cannot show, is stated in `description`
+ * (openapi.test.ts checks it).
+ *
+ * `tag` is the route file's area; routes only a non-console caller may use
+ * are tagged `agent` (an enrolling or enrolled agent) or `internal` (the
+ * gateway).
+ */
+
+export const ANSWER_STATUSES = [200, 201, 202, 204] as const;
+export type AnswerStatus = (typeof ANSWER_STATUSES)[number];
+
+export interface ApiRoute {
+  method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+  /** The Fastify path (`/api/v1/tokens/:id`). */
+  path: string;
+  summary: string;
+  description?: string;
+  tag: string;
+  params?: z.ZodObject;
+  query?: z.ZodType;
+  body?: z.ZodType;
+  /** Each 2xx status the route answers with its body's schema; null: no JSON body, or none documented yet. */
+  answers: Partial<Record<AnswerStatus, z.ZodType | null>>;
+}
+
+/** `:id` read as `schema` (a plain string where no shared id schema exists). */
+const byId = (schema: z.ZodType = z.string()) => z.object({ id: schema });
+
+const API = "/api/v1";
+
+/** What a refinement asks of a time the shared utcDatetimeSchema reads. */
+const UTC_YEARS = "must fall in the years 0000 to 9999 once made UTC";
+
+/** What refinements ask of a sensor's decoy files and share (shared decoyFilesSchema, agentSensorInputSchema). */
+const DECOY_FILE_RULES =
+  "Only an smb or ssh sensor takes config.files or config.share. Decoy files: no two names equal when ASCII case is " +
+  'ignored; a name holds none of \\ / : * ? " < > |, no leading or trailing space and no trailing dot, and is no ' +
+  "Windows device name; inline text is at most 8192 bytes of UTF-8; a `modified` time falls in the years 1980 to 2099 UTC.";
+
+export const API_ROUTES: readonly ApiRoute[] = [
+  // ---- auth --------------------------------------------------------------
+  {
+    method: "POST",
+    path: `${API}/auth/login`,
+    tag: "auth",
+    summary: "Sign in with a console key or the admin token",
+    description: "Sets the HttpOnly session cookie. In open mode answers 204 and sets nothing. Limited to 10 requests a minute per address.",
+    body: consoleKeyBodySchema,
+    answers: { 204: null },
+  },
+  {
+    method: "POST",
+    path: `${API}/auth/logout`,
+    tag: "auth",
+    summary: "Sign out: end the session and clear its cookie",
+    answers: { 204: null },
+  },
+  {
+    method: "POST",
+    path: `${API}/auth/step-up`,
+    tag: "auth",
+    summary: "Confirm the session's key again before a reveal",
+    description: "Needs the live session's cookie, a same-origin request and, in the body, the key the session was opened with.",
+    body: consoleKeyBodySchema,
+    answers: { 204: null },
+  },
+  { method: "GET", path: `${API}/auth/me`, tag: "auth", summary: "Describe the caller", answers: { 200: meResponseSchema } },
+  {
+    method: "POST",
+    path: `${API}/auth/keys`,
+    tag: "auth",
+    summary: "Mint a console key (shown once)",
+    body: accessKeyCreateInputSchema,
+    answers: { 201: null },
+  },
+  { method: "GET", path: `${API}/auth/keys`, tag: "auth", summary: "List console keys (never their values)", answers: { 200: z.array(accessKeyRowSchema) } },
+  {
+    method: "DELETE",
+    path: `${API}/auth/keys/:id`,
+    tag: "auth",
+    summary: "Revoke a console key",
+    params: byId(),
+    answers: { 200: null },
+  },
+
+  // ---- tokens --------------------------------------------------------------
+  {
+    method: "POST",
+    path: `${API}/tokens`,
+    tag: "tokens",
+    summary: "Create a token",
+    description: `\`config\` is checked against the token type's own schema. \`reviewAt\` ${UTC_YEARS}.`,
+    body: tokenCreateBodySchema,
+    answers: { 201: null },
+  },
+  {
+    method: "GET",
+    path: `${API}/tokens`,
+    tag: "tokens",
+    summary: "List tokens",
+    description:
+      "With no query parameter, a bare array of the newest tokens (x-total-count: every token); with any, a filtered page with a cursor.",
+    query: tokenListQuerySchema,
+    answers: { 200: null },
+  },
+  { method: "GET", path: `${API}/tokens/:id`, tag: "tokens", summary: "Read a token", params: byId(tokenIdSchema), answers: { 200: tokenResponseSchema } },
+  {
+    method: "POST",
+    path: `${API}/tokens/bulk`,
+    tag: "tokens",
+    summary: "Revoke or hard-delete up to 1,000 tokens",
+    body: tokenBulkSchema,
+    answers: { 200: null },
+  },
+  {
+    method: "POST",
+    path: `${API}/tokens/bulk-tags`,
+    tag: "tokens",
+    summary: "Add and remove tags on up to 1,000 tokens",
+    description: "At least one tag to add or remove, and no tag both added and removed.",
+    body: tokenBulkTagsSchema,
+    answers: { 200: null },
+  },
+  {
+    method: "DELETE",
+    path: `${API}/tokens/:id`,
+    tag: "tokens",
+    summary: "Revoke a token, or with hard=true delete it and its history",
+    params: byId(tokenIdSchema),
+    query: tokenDeleteQuerySchema,
+    answers: { 200: null },
+  },
+  {
+    method: "PATCH",
+    path: `${API}/tokens/:id/status`,
+    tag: "tokens",
+    summary: "Set a token's status",
+    params: byId(tokenIdSchema),
+    body: tokenStatusPatchSchema,
+    answers: { 200: null },
+  },
+  {
+    method: "PATCH",
+    path: `${API}/tokens/:id`,
+    tag: "tokens",
+    summary: "Change a token's memo and metadata",
+    description: `At least one field. \`reviewAt\` ${UTC_YEARS}.`,
+    params: byId(tokenIdSchema),
+    body: tokenPatchSchema,
+    answers: { 200: null },
+  },
+  {
+    method: "POST",
+    path: `${API}/tokens/:id/reclone`,
+    tag: "tokens",
+    summary: "Clone a cloned_website token's page again",
+    params: byId(tokenIdSchema),
+    answers: { 200: null },
+  },
+  {
+    method: "GET",
+    path: `${API}/tokens/:id/files/:idx`,
+    tag: "tokens",
+    summary: "Download one of a token's files",
+    params: z.object({ id: tokenIdSchema, idx: z.string() }),
+    answers: { 200: null },
+  },
+  {
+    method: "POST",
+    path: `${API}/tokens/:id/image`,
+    tag: "tokens",
+    summary: "Upload a custom_image token's picture",
+    params: byId(tokenIdSchema),
+    body: tokenImageUploadSchema,
+    answers: { 200: null },
+  },
+  {
+    method: "GET",
+    path: `${API}/tokens/:id/incidents`,
+    tag: "tokens",
+    summary: "A token's newest 200 incidents",
+    params: byId(tokenIdSchema),
+    answers: { 200: null },
+  },
+
+  // ---- cloud decoys -------------------------------------------------------
+  {
+    method: "GET",
+    path: `${API}/tokens/:id/cloud/module`,
+    tag: "cloud",
+    summary: "A cloud token's Terraform module (holds its ingest secret)",
+    params: byId(tokenIdSchema),
+    answers: { 200: null },
+  },
+  {
+    method: "POST",
+    path: `${API}/tokens/:id/cloud/arm`,
+    tag: "cloud",
+    summary: "Arm a cloud token with the key its module made",
+    description: "The body is the AWS or the Azure shape, as the token's provider is.",
+    params: byId(tokenIdSchema),
+    body: z.union([awsArmSchema, azureArmSchema]),
+    answers: { 200: cloudDecoyStatusSchema },
+  },
+  {
+    method: "GET",
+    path: `${API}/tokens/:id/cloud/credentials`,
+    tag: "cloud",
+    summary: "The armed key's credentials file",
+    params: byId(tokenIdSchema),
+    answers: { 200: null },
+  },
+
+  // ---- incidents ------------------------------------------------------------
+  { method: "GET", path: `${API}/incidents`, tag: "incidents", summary: "List incidents, newest first", query: incidentListQuerySchema, answers: { 200: null } },
+  { method: "GET", path: `${API}/incidents/:id`, tag: "incidents", summary: "Read an incident", params: byId(incidentIdSchema), answers: { 200: null } },
+  {
+    method: "POST",
+    path: `${API}/incidents/:id/reveal`,
+    tag: "incidents",
+    summary: "Reveal the credentials an incident captured",
+    params: byId(incidentIdSchema),
+    answers: { 200: credentialRevealSchema },
+  },
+  {
+    method: "PATCH",
+    path: `${API}/incidents/:id/notes`,
+    tag: "incidents",
+    summary: "Replace an incident's triage notes",
+    params: byId(incidentIdSchema),
+    body: incidentNotesSchema,
+    answers: { 200: null },
+  },
+  {
+    method: "PATCH",
+    path: `${API}/incidents/:id/ack`,
+    tag: "incidents",
+    summary: "Acknowledge an incident",
+    params: byId(incidentIdSchema),
+    answers: { 200: null },
+  },
+  {
+    method: "POST",
+    path: `${API}/incidents/bulk-ack`,
+    tag: "incidents",
+    summary: "Acknowledge up to 500 incidents",
+    body: incidentBulkAckSchema,
+    answers: { 200: null },
+  },
+  {
+    method: "POST",
+    path: `${API}/incidents`,
+    tag: "incidents",
+    summary: "Report an event (the gateway, an agent, or a console key)",
+    description:
+      "A repeated (tokenId, eventId) answers 200 and records nothing. An HTTP event carries at most 32 headers.",
+    body: incidentReportSchema,
+    answers: { 200: null, 201: null },
+  },
+
+  // ---- incident groups ----------------------------------------------------------
+  {
+    method: "GET",
+    path: `${API}/incident-groups`,
+    tag: "incident-groups",
+    summary: "List incident groups",
+    query: incidentGroupsQuerySchema,
+    answers: { 200: incidentGroupPageSchema },
+  },
+  {
+    method: "POST",
+    path: `${API}/incident-groups/:id/ack`,
+    tag: "incident-groups",
+    summary: "Acknowledge a group's incidents, up to a time or all",
+    description: `With no \`through\`, every incident of the group. \`through\` ${UTC_YEARS}.`,
+    params: byId(incidentGroupIdSchema),
+    body: incidentGroupAckSchema.optional(),
+    answers: { 200: null },
+  },
+  {
+    method: "POST",
+    path: `${API}/incident-groups/bulk-ack`,
+    tag: "incident-groups",
+    summary: "Acknowledge up to 200 groups",
+    description: `\`through\` ${UTC_YEARS}.`,
+    body: incidentGroupBulkAckSchema,
+    answers: { 200: null },
+  },
+  {
+    method: "PATCH",
+    path: `${API}/incident-groups/:id/notes`,
+    tag: "incident-groups",
+    summary: "Replace a group's triage notes",
+    params: byId(incidentGroupIdSchema),
+    body: incidentGroupNotesSchema,
+    answers: { 200: null },
+  },
+
+  // ---- gateway (internal) --------------------------------------------------------
+  {
+    method: "GET",
+    path: `${API}/tokens/:id/internal-config`,
+    tag: "internal",
+    summary: "A token's type, status and config, for the gateway",
+    params: byId(tokenIdSchema),
+    answers: { 200: null },
+  },
+  {
+    method: "GET",
+    path: `${API}/tokens/:id/internal-page`,
+    tag: "internal",
+    summary: "A cloned_website token's page, for the gateway",
+    params: byId(tokenIdSchema),
+    answers: { 200: null },
+  },
+  {
+    method: "GET",
+    path: `${API}/tokens/:id/internal-image`,
+    tag: "internal",
+    summary: "A custom_image token's picture, for the gateway",
+    params: byId(tokenIdSchema),
+    answers: { 200: null },
+  },
+  {
+    method: "POST",
+    path: `${API}/internal/gateway-status`,
+    tag: "internal",
+    summary: "The gateway's heartbeat",
+    body: gatewayStatusReportSchema,
+    answers: { 204: null },
+  },
+
+  // ---- alert channels and deliveries ----------------------------------------------
+  { method: "GET", path: `${API}/alert-channels`, tag: "alerts", summary: "List alert channels (secrets masked)", answers: { 200: null } },
+  {
+    method: "POST",
+    path: `${API}/alert-channels`,
+    tag: "alerts",
+    summary: "Create an alert channel",
+    description: "`config` is checked against the channel kind's own schema.",
+    body: alertChannelCreateSchema,
+    answers: { 201: null },
+  },
+  { method: "DELETE", path: `${API}/alert-channels/:id`, tag: "alerts", summary: "Delete an alert channel", params: byId(), answers: { 200: null } },
+  {
+    method: "PATCH",
+    path: `${API}/alert-channels/:id`,
+    tag: "alerts",
+    summary: "Change an alert channel",
+    description: "At least one of enabled, config, label, filter and throttle. `config` is checked against the channel kind's own schema.",
+    params: byId(),
+    body: alertChannelPatchSchema,
+    answers: { 200: null },
+  },
+  { method: "POST", path: `${API}/alert-channels/:id/test`, tag: "alerts", summary: "Send a test alert", params: byId(), answers: { 200: null } },
+  {
+    method: "GET",
+    path: `${API}/alert-channels/:id/deliveries`,
+    tag: "alerts",
+    summary: "A channel's newest deliveries",
+    params: byId(),
+    query: deliveryListQuerySchema,
+    answers: { 200: null },
+  },
+  {
+    method: "POST",
+    path: `${API}/alert-deliveries/:id/retry`,
+    tag: "alerts",
+    summary: "Retry a pending or dead delivery",
+    params: byId(),
+    answers: { 200: null },
+  },
+
+  // ---- known networks and suppressions --------------------------------------------
+  { method: "GET", path: `${API}/known-networks`, tag: "sources", summary: "List known networks", answers: { 200: z.array(knownNetworkSchema) } },
+  {
+    method: "POST",
+    path: `${API}/known-networks`,
+    tag: "sources",
+    summary: "Name a network",
+    body: knownNetworkInputSchema,
+    answers: { 201: knownNetworkSchema },
+  },
+  {
+    method: "PATCH",
+    path: `${API}/known-networks/:id`,
+    tag: "sources",
+    summary: "Change a known network",
+    description: "At least one field.",
+    params: byId(),
+    body: knownNetworkPatchSchema,
+    answers: { 200: knownNetworkSchema },
+  },
+  { method: "DELETE", path: `${API}/known-networks/:id`, tag: "sources", summary: "Delete a known network", params: byId(), answers: { 200: null } },
+  { method: "GET", path: `${API}/suppressions`, tag: "sources", summary: "List suppressions", answers: { 200: z.array(suppressionSchema) } },
+  {
+    method: "POST",
+    path: `${API}/suppressions`,
+    tag: "sources",
+    summary: "Create a suppression",
+    description: `\`startsAt\` and \`endsAt\` ${UTC_YEARS}.`,
+    body: suppressionInputSchema,
+    answers: { 201: suppressionChangeSchema },
+  },
+  {
+    method: "PATCH",
+    path: `${API}/suppressions/:id`,
+    tag: "sources",
+    summary: "Change a suppression",
+    description: `At least one field. \`startsAt\` and \`endsAt\` ${UTC_YEARS}.`,
+    params: byId(),
+    body: suppressionPatchSchema,
+    answers: { 200: suppressionChangeSchema },
+  },
+  {
+    method: "POST",
+    path: `${API}/suppressions/:id/end`,
+    tag: "sources",
+    summary: "End a suppression now",
+    params: byId(),
+    answers: { 200: suppressionChangeSchema },
+  },
+
+  // ---- agents -------------------------------------------------------------------
+  {
+    method: "POST",
+    path: `${API}/agent/enroll`,
+    tag: "agent",
+    summary: "Enroll an agent with an enrollment token",
+    description:
+      "`hostname` must hold no whitespace, control, format, private-use or unassigned character, and must name a host once its surrounding spaces and one trailing dot are dropped. Limited to 10 requests a minute per address.",
+    body: agentEnrollSchema,
+    answers: { 200: null },
+  },
+  {
+    method: "POST",
+    path: `${API}/agent/heartbeat`,
+    tag: "agent",
+    summary: "An agent's heartbeat: report state, receive sensors, deployments and files",
+    description: "Authenticated by the agent's key (bearer) and `agent_id`.",
+    body: agentHeartbeatSchema.extend(agentHeartbeatIdentitySchema.shape),
+    answers: { 200: null },
+  },
+  {
+    method: "POST",
+    path: `${API}/agents/:id/reenroll`,
+    tag: "agents",
+    summary: "Open an agent's one-hour re-enrollment window",
+    params: byId(agentIdSchema),
+    answers: { 200: null },
+  },
+  {
+    method: "POST",
+    path: `${API}/agents/:id/approve`,
+    tag: "agents",
+    summary: "Approve an agent waiting for approval",
+    params: byId(agentIdSchema),
+    answers: { 200: null },
+  },
+  {
+    method: "POST",
+    path: `${API}/agents/:id/reject`,
+    tag: "agents",
+    summary: "Reject (retire) an agent waiting for approval",
+    params: byId(agentIdSchema),
+    answers: { 200: null },
+  },
+  {
+    method: "GET",
+    path: `${API}/agent-bootstrap`,
+    tag: "agents",
+    summary: "The enrollment token and approval mode for the add-agent one-liner",
+    answers: { 200: null },
+  },
+  {
+    method: "GET",
+    path: `${API}/agents`,
+    tag: "agents",
+    summary: "List agents: full (with sensors) or summary (counts only)",
+    query: agentListQuerySchema,
+    answers: { 200: null },
+  },
+  {
+    method: "PATCH",
+    path: `${API}/agents/:id`,
+    tag: "agents",
+    summary: "Set an agent's memo",
+    params: byId(agentIdSchema),
+    body: agentPatchSchema,
+    answers: { 200: null },
+  },
+  {
+    method: "DELETE",
+    path: `${API}/agents/:id`,
+    tag: "agents",
+    summary: "Retire an agent",
+    params: byId(agentIdSchema),
+    answers: { 200: null },
+  },
+  {
+    method: "PUT",
+    path: `${API}/agents/:id/sensors`,
+    tag: "agents",
+    summary: "Replace an agent's own sensors",
+    description: `Names the sensorsVersion it was edited from (409 sensors_changed otherwise). ${DECOY_FILE_RULES}`,
+    params: byId(agentIdSchema),
+    body: agentSensorsSaveSchema,
+    answers: { 200: null },
+  },
+  {
+    method: "POST",
+    path: `${API}/agents/:id/deploy`,
+    tag: "agents",
+    summary: "Queue a token's files for an agent to write",
+    params: byId(agentIdSchema),
+    body: agentDeploySchema,
+    answers: { 201: null },
+  },
+  {
+    method: "GET",
+    path: `${API}/agents/:id/deployments`,
+    tag: "agents",
+    summary: "An agent's deployments",
+    params: byId(agentIdSchema),
+    answers: { 200: null },
+  },
+
+  // ---- agent groups ---------------------------------------------------------------
+  { method: "GET", path: `${API}/agent-groups`, tag: "agent-groups", summary: "List agent groups", answers: { 200: agentGroupListSchema } },
+  {
+    method: "GET",
+    path: `${API}/agent-groups/:id`,
+    tag: "agent-groups",
+    summary: "Read an agent group with its members and sensor profile",
+    params: byId(),
+    answers: { 200: agentGroupDetailSchema },
+  },
+  {
+    method: "POST",
+    path: `${API}/agent-groups`,
+    tag: "agent-groups",
+    summary: "Create an agent group",
+    description: DECOY_FILE_RULES,
+    body: agentGroupInputSchema,
+    answers: { 201: null },
+  },
+  {
+    method: "PUT",
+    path: `${API}/agent-groups/:id`,
+    tag: "agent-groups",
+    summary: "Change an agent group",
+    description: DECOY_FILE_RULES,
+    params: byId(),
+    body: agentGroupSaveSchema,
+    answers: { 200: null },
+  },
+  { method: "DELETE", path: `${API}/agent-groups/:id`, tag: "agent-groups", summary: "Delete an agent group", params: byId(), answers: { 200: null } },
+  {
+    method: "POST",
+    path: `${API}/agent-groups/:id/members`,
+    tag: "agent-groups",
+    summary: "Add agents to a group",
+    params: byId(),
+    body: agentGroupMembersSchema,
+    answers: { 200: null },
+  },
+  {
+    method: "DELETE",
+    path: `${API}/agent-groups/:id/members/:agentId`,
+    tag: "agent-groups",
+    summary: "Remove an agent from a group",
+    params: z.object({ id: z.string(), agentId: agentIdSchema }),
+    answers: { 200: null },
+  },
+
+  // ---- breadcrumbs ---------------------------------------------------------------
+  {
+    method: "POST",
+    path: `${API}/agents/:id/breadcrumbs`,
+    tag: "breadcrumbs",
+    summary: "Plant a breadcrumb through an agent",
+    description:
+      "A sensor breadcrumb or a cloud one (aws_profile, azure_profile), told apart by `kind`. A `username` is 3 to 32 of " +
+      "a-z, 0-9, '.', '_' and '-'; a cloud `profile` is such a name and never `default` in any letter case.",
+    params: byId(agentIdSchema),
+    body: breadcrumbPlantSchema,
+    answers: { 201: breadcrumbSchema },
+  },
+  {
+    method: "GET",
+    path: `${API}/agents/:id/breadcrumbs`,
+    tag: "breadcrumbs",
+    summary: "An agent's breadcrumbs (x-total-count: all of them)",
+    params: byId(agentIdSchema),
+    answers: { 200: breadcrumbListSchema },
+  },
+  {
+    method: "GET",
+    path: `${API}/breadcrumbs`,
+    tag: "breadcrumbs",
+    summary: "List breadcrumbs (x-total-count: every match)",
+    query: breadcrumbListQuerySchema,
+    answers: { 200: breadcrumbListSchema },
+  },
+  {
+    method: "POST",
+    path: `${API}/breadcrumbs/:id/retire`,
+    tag: "breadcrumbs",
+    summary: "Retire a breadcrumb: its agent removes the file",
+    params: byId(),
+    answers: { 200: breadcrumbSchema },
+  },
+  {
+    method: "POST",
+    path: `${API}/breadcrumbs/:id/abandon`,
+    tag: "breadcrumbs",
+    summary: "Give up a refused or unconfirmed retirement",
+    params: byId(),
+    answers: { 200: breadcrumbAbandonSchema },
+  },
+  {
+    method: "POST",
+    path: `${API}/breadcrumbs/:id/reveal`,
+    tag: "breadcrumbs",
+    summary: "Reveal a breadcrumb's password",
+    params: byId(),
+    answers: { 200: breadcrumbRevealSchema },
+  },
+
+  // ---- releases and code signing -------------------------------------------------------
+  {
+    method: "POST",
+    path: `${API}/agent-releases/build`,
+    tag: "releases",
+    summary: "Build the agent's release binaries",
+    body: releaseBuildSchema,
+    answers: { 200: null },
+  },
+  { method: "GET", path: `${API}/agent-releases`, tag: "releases", summary: "List release files and the signed manifest", answers: { 200: null } },
+  {
+    method: "GET",
+    path: `${API}/agent-releases/:file`,
+    tag: "releases",
+    summary: "Download a release file",
+    params: z.object({ file: z.string() }),
+    answers: { 200: null },
+  },
+  {
+    method: "DELETE",
+    path: `${API}/agent-releases/:file`,
+    tag: "releases",
+    summary: "Delete a release file",
+    params: z.object({ file: z.string() }),
+    answers: { 200: null },
+  },
+  {
+    method: "POST",
+    path: `${API}/release-keys`,
+    tag: "releases",
+    summary: "Generate a release signing key",
+    body: releaseKeyCreateSchema,
+    answers: { 201: null },
+  },
+  { method: "GET", path: `${API}/release-keys`, tag: "releases", summary: "List release signing keys (public keys)", answers: { 200: null } },
+  { method: "DELETE", path: `${API}/release-keys/:id`, tag: "releases", summary: "Delete a release signing key", params: byId(), answers: { 200: null } },
+  {
+    method: "POST",
+    path: `${API}/agent-releases/sign`,
+    tag: "releases",
+    summary: "Sign the release manifest",
+    body: releaseSignSchema,
+    answers: { 200: null },
+  },
+  {
+    method: "POST",
+    path: `${API}/codesign-certs`,
+    tag: "codesign",
+    summary: "Generate or upload a code-signing certificate",
+    body: codesignCertCreateSchema,
+    answers: { 201: null },
+  },
+  { method: "GET", path: `${API}/codesign-certs`, tag: "codesign", summary: "List code-signing certificates", answers: { 200: null } },
+  {
+    method: "DELETE",
+    path: `${API}/codesign-certs/:id`,
+    tag: "codesign",
+    summary: "Delete a code-signing certificate",
+    params: byId(),
+    answers: { 200: null },
+  },
+  {
+    method: "POST",
+    path: `${API}/agent-releases/codesign`,
+    tag: "codesign",
+    summary: "Authenticode-sign the Windows release binaries",
+    body: releaseCodesignSchema,
+    answers: { 200: null },
+  },
+
+  // ---- enrollment tokens -------------------------------------------------------------
+  {
+    method: "POST",
+    path: `${API}/enrollment-tokens`,
+    tag: "enrollment",
+    summary: "Create an enrollment token (shown once)",
+    body: enrollmentTokenCreateSchema,
+    answers: { 201: null },
+  },
+  { method: "GET", path: `${API}/enrollment-tokens`, tag: "enrollment", summary: "List enrollment tokens", answers: { 200: null } },
+  {
+    method: "PATCH",
+    path: `${API}/enrollment-tokens/:id`,
+    tag: "enrollment",
+    summary: "Set whether the agents a token enrolls wait for approval",
+    params: byId(),
+    body: enrollmentTokenPatchSchema,
+    answers: { 200: null },
+  },
+  {
+    method: "DELETE",
+    path: `${API}/enrollment-tokens/:id`,
+    tag: "enrollment",
+    summary: "Delete an enrollment token",
+    params: byId(),
+    answers: { 200: null },
+  },
+
+  // ---- audit, stats, status, this document ----------------------------------------------
+  { method: "GET", path: `${API}/audit`, tag: "audit", summary: "Read the audit log", query: auditQuerySchema, answers: { 200: auditPageSchema } },
+  { method: "GET", path: `${API}/stats`, tag: "stats", summary: "The dashboard's figures", answers: { 200: dashboardStatsSchema } },
+  { method: "GET", path: `${API}/status`, tag: "status", summary: "Server status for the settings page", answers: { 200: null } },
+  { method: "GET", path: `${API}/openapi.json`, tag: "openapi", summary: "This document", answers: { 200: null } },
+];
+
+/** The registry entry for a route as Fastify names it (`GET`, `/api/v1/tokens/:id`), or undefined. */
+export function findApiRoute(method: string, fastifyUrl: string): ApiRoute | undefined {
+  return API_ROUTES.find((r) => r.method === method && r.path === fastifyUrl);
+}

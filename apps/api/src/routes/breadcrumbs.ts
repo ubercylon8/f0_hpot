@@ -4,12 +4,12 @@
  */
 import { and, count, eq, inArray } from "drizzle-orm";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { z } from "zod";
 import {
   BREADCRUMB_CLOUD_PROVIDER,
   BREADCRUMB_TARGET_KINDS,
   BREADCRUMB_USERNAME_PATTERN,
   breadcrumbCloudPlantSchema,
+  breadcrumbListQuerySchema,
   breadcrumbSensorPlantSchema,
   breadcrumbStateSchema,
   CLOUD_TOKEN_PROVIDER,
@@ -629,17 +629,7 @@ export function registerBreadcrumbRoutes(
     // `state`: one state or several, comma-separated. The answer holds at
     // most MAX_LIST_ROWS rows, newest first; x-total-count says how many
     // match, so a reader can tell a cut list from a whole one.
-    const query = z
-      .object({
-        agent: z.string().min(1).max(64).optional(),
-        state: z
-          .string()
-          .max(200)
-          .transform((v) => v.split(","))
-          .pipe(z.array(breadcrumbStateSchema).min(1).max(breadcrumbStateSchema.options.length))
-          .optional(),
-      })
-      .safeParse(request.query);
+    const query = breadcrumbListQuerySchema.safeParse(request.query);
     if (!query.success) return reply.badRequest(`agent: an agent id; state: one or more of ${breadcrumbStateSchema.options.join(", ")}, comma-separated`);
     const { agent, state } = query.data;
     reply.header("x-total-count", String(countBreadcrumbs(db, agent, state)));
