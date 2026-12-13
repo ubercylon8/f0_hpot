@@ -130,8 +130,8 @@ function TechniquesCard({ techniques }: { techniques: Coverage["techniques"] }) 
         <CardTitle>ATT&amp;CK techniques</CardTitle>
         <CardDescription>
           {covered} of {sorted.length} techniques have a decoy that would witness them: an active token (a cloud key
-          once armed; a domain account only through a domain controller&apos;s winlog sensor) or a running sensor on a
-          host seen within the last day. A technique is a label for what a hit means, never a reason for its severity.
+          once armed; a domain account only through a domain controller&apos;s winlog sensor) or an enabled sensor that
+          has not failed, reporting against an active token, on a host seen within the last day. A technique is a label for what a hit means, never a reason for its severity.
         </CardDescription>
       </CardHeader>
       {sorted.length === 0 ? (
