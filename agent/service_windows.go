@@ -7,6 +7,7 @@ import (
 	"log"
 
 	"golang.org/x/sys/windows/svc"
+	"golang.org/x/sys/windows/svc/mgr"
 
 	"github.com/f0rt1ka/f0-deception-agent/internal/config"
 )
@@ -74,5 +75,71 @@ func (s *agentService) Execute(
 }
 
 func runAsService(state config.State) error {
+	ensureRecoveryActions()
 	return svc.Run(serviceName, &agentService{state: state})
+}
+
+// ensureRecoveryActions gives a package-managed agent's service the
+// recovery actions the one-line installer's has (service_recovery.go):
+// the MSI cannot write them. It logs what it changed, or why it could not,
+// and never stops the agent.
+func ensureRecoveryActions() {
+	if !shouldSyncRecoveryActions(packageManaged, isWindowsService()) {
+		return
+	}
+	m, err := mgr.Connect()
+	if err != nil {
+		log.Printf("warning: recovery actions: connect to the service manager: %v", err)
+		return
+	}
+	defer m.Disconnect()
+	s, err := m.OpenService(serviceName)
+	if err != nil {
+		log.Printf("warning: recovery actions: open the service: %v", err)
+		return
+	}
+	defer s.Close()
+	changed, err := syncRecoveryActions(scmRecovery{s})
+	switch {
+	case err != nil:
+		log.Printf("warning: %v; the service is not restarted after a crash", err)
+	case changed:
+		log.Printf("set the service's recovery actions: restart after %v", serviceRestartDelays)
+	}
+}
+
+// toMgrRecoveryActions are actions as the SCM takes them.
+func toMgrRecoveryActions(actions []recoveryAction) []mgr.RecoveryAction {
+	out := make([]mgr.RecoveryAction, 0, len(actions))
+	for _, a := range actions {
+		t := mgr.NoAction
+		if a.restart {
+			t = mgr.ServiceRestart
+		}
+		out = append(out, mgr.RecoveryAction{Type: t, Delay: a.delay})
+	}
+	return out
+}
+
+// scmRecovery is a service's recovery settings in the SCM.
+type scmRecovery struct{ s *mgr.Service }
+
+func (r scmRecovery) recoveryActions() ([]recoveryAction, uint32, error) {
+	actions, err := r.s.RecoveryActions()
+	if err != nil {
+		return nil, 0, err
+	}
+	reset, err := r.s.ResetPeriod()
+	if err != nil {
+		return nil, 0, err
+	}
+	out := make([]recoveryAction, 0, len(actions))
+	for _, a := range actions {
+		out = append(out, recoveryAction{restart: a.Type == mgr.ServiceRestart, delay: a.Delay})
+	}
+	return out, reset, nil
+}
+
+func (r scmRecovery) setRecoveryActions(actions []recoveryAction, resetSeconds uint32) error {
+	return r.s.SetRecoveryActions(toMgrRecoveryActions(actions), resetSeconds)
 }
