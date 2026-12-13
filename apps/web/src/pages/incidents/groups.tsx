@@ -22,6 +22,7 @@ import {
   sourceLabelText,
 } from "@/lib/triage";
 import { SeverityBadge } from "@/components/SeverityBadge";
+import { TechniqueList } from "@/components/TechniqueList";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -369,6 +370,11 @@ function GroupCard({
             <div className="mt-0.5 text-xs text-muted" data-testid="group-counts">
               {groupCountLine(g)}
             </div>
+            {g.attack !== undefined && g.attack.techniques.length > 0 && (
+              <div className="mt-1" data-testid="group-techniques">
+                <TechniqueList techniques={g.attack.techniques} />
+              </div>
+            )}
             <div className="mt-0.5 text-xs text-faint">
               first {localDateTime(g.firstSeenAt)} · last {localDateTime(g.lastSeenAt)} · {groupQuietLine(g, now)}
             </div>

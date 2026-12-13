@@ -26,6 +26,7 @@ import {
   breadcrumbRevealSchema,
   breadcrumbSchema,
   cloudDecoyStatusSchema,
+  coverageSchema,
   credentialRevealSchema,
   incidentGroupPageSchema,
   knownNetworkSchema,
@@ -43,6 +44,7 @@ import {
   type BreadcrumbPlant,
   type BreadcrumbReveal,
   type CloudDecoyStatus,
+  type Coverage,
   type IncidentBreadcrumb,
   incidentBreadcrumbSchema,
   type CapturedEntry,
@@ -345,6 +347,8 @@ export interface Incident {
   suppression?: IncidentShape["suppression"];
   /** What is known about its source address (labels only); null when nothing. */
   sourceLabels?: IncidentShape["sourceLabels"];
+  /** Its ATT&CK techniques; absent from an older API. Read it with `techniquesOf` (lib/coverage), which drops a malformed one. */
+  attack?: IncidentShape["attack"];
 }
 
 /** An incident's breadcrumb link, checked against the shared schema; null when there is none or it does not fit. */
@@ -830,6 +834,8 @@ export const api = {
       body: JSON.stringify({ ids, add, remove }),
     }),
   getStats: () => request<DashboardStats>("/stats"),
+  /** Which ATT&CK techniques, hosts and networks have a decoy, and the tokens due for review: every list capped, with its total. */
+  getCoverage: async (): Promise<Coverage> => parsedAnswer(coverageSchema, await request<unknown>("/coverage")),
   createToken: (type: string, memo?: string, config: object = {}, meta: TokenMetaFields = {}) =>
     request<TokenRow & { artifacts?: TokenArtifact[]; files?: TokenFileRow[] }>("/tokens", {
       method: "POST",
@@ -982,6 +988,8 @@ export const api = {
     request(`/agent-releases/${encodeURIComponent(file)}`, { method: "DELETE" }),
   /** Every agent with its sensors and their configs: the Agents page. */
   listAgents: () => request<AgentRow[]>("/agents"),
+  /** One agent, as a row of listAgents; ApiError 404 `not_found` when there is none. */
+  getAgent: (id: string) => request<AgentRow>(`/agents/${encodeURIComponent(id)}`),
   /** Every agent with its sensors counted, never a sensor or a configuration: for the pages that poll the fleet. */
   listAgentSummaries: async (): Promise<AgentSummary[]> =>
     parsedAnswer(agentSummaryListSchema, await request<unknown>("/agents?view=summary")),

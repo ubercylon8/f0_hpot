@@ -18,6 +18,7 @@ import { SettingsPage } from "@/pages/settings";
 import { NewKeyRevealProvider } from "@/components/NewKeyReveal";
 import { AuditPage } from "@/pages/audit";
 import { SourcesPage } from "@/pages/sources";
+import { CoveragePage } from "@/pages/coverage";
 
 /** Who is signed in: null when no one is (401), or the error that stopped the check. */
 type Boot = { state: "loading" } | { state: "ready"; me: MeResponse | null } | { state: "error"; message: string };
@@ -123,6 +124,7 @@ function Console({
               <Route path="tokens" element={<TokensPage />} />
               <Route path="incidents" element={<IncidentsPage />} />
               <Route path="sources" element={<SourcesPage />} />
+              <Route path="coverage" element={<CoveragePage />} />
               <Route path="agents" element={<AgentsPage />} />
               <Route path="breadcrumbs" element={<BreadcrumbsPage />} />
               <Route path="channels" element={<ChannelsPage />} />
