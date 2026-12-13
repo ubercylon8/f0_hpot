@@ -232,3 +232,16 @@ export function geoTitle(i: Incident): string {
     .filter(Boolean)
     .join(" · ");
 }
+
+/**
+ * What the incident's Alerts block says beside the alerts it lists: that
+ * the throttle held some back (counted in a digest), that a suppression
+ * held its alert back (with the suppression's reason), or that there is no
+ * alert on record. Two different holds, kept apart in words.
+ */
+export function alertStatusLines(i: Pick<Incident, "throttled" | "suppression">, alertCount: number): string[] {
+  if (i.throttled) return ["held back by the throttle on throttled channels · counted in a digest"];
+  if (alertCount > 0) return [];
+  if (i.suppression) return [`held back by suppression: ${i.suppression.reason}`];
+  return ["no alert on record: no channel took it, or its delivery records were swept"];
+}

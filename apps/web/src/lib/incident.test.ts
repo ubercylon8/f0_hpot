@@ -7,7 +7,7 @@
 import { describe, expect, it } from "vitest";
 import type { Incident } from "../api.js";
 import { CLOUD_BODY_WORDS, CLOUD_KEY_MATCH_WORDS, CLOUD_SECRET_WORDS } from "./cloud.js";
-import { incidentSummary } from "./incident.js";
+import { alertStatusLines, incidentSummary } from "./incident.js";
 
 const at = "2026-12-12T10:00:00.000Z";
 
@@ -227,5 +227,28 @@ describe("bait_file_metadata_changed", () => {
     expect(incidentSummary(incident("honeypot", event({ path: "/srv/payroll.xlsx" }))).label).toBe(
       "file_watch: /srv/payroll.xlsx metadata changed (content unchanged)",
     );
+  });
+});
+
+describe("alertStatusLines", () => {
+  it("tells a throttled, a suppressed and an unalerted incident apart", () => {
+    expect(alertStatusLines({ throttled: true, suppression: null }, 0)).toEqual([
+      "held back by the throttle on throttled channels · counted in a digest",
+    ]);
+    expect(alertStatusLines({ throttled: false, suppression: { id: "sup_1", reason: "weekly scan" } }, 0)).toEqual([
+      "held back by suppression: weekly scan",
+    ]);
+    expect(alertStatusLines({ throttled: false, suppression: null }, 0)).toEqual([
+      "no alert on record: no channel took it, or its delivery records were swept",
+    ]);
+    // An incident from before either field: no alert on record.
+    expect(alertStatusLines({}, 0)).toEqual([
+      "no alert on record: no channel took it, or its delivery records were swept",
+    ]);
+    // Its alerts are listed: nothing more to say, unless the throttle held some back.
+    expect(alertStatusLines({ throttled: false, suppression: null }, 2)).toEqual([]);
+    expect(alertStatusLines({ throttled: true, suppression: null }, 1)).toEqual([
+      "held back by the throttle on throttled channels · counted in a digest",
+    ]);
   });
 });

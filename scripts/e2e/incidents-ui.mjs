@@ -287,15 +287,20 @@ async function textIs(locator, want, ms = 10_000) {
  * naming IPG, a suppression of IPS on GROUP_TAG's tokens (both through the
  * API), three hits from IPG and one from IPS. Answers what to remove after.
  */
+/** What seedGroups made, filled in as it goes: the finally block removes each one made, even when a later step failed. */
+const seededGroups = { tokenId: null, networkId: null, suppressionId: null };
+
 async function seedGroups() {
   const token = await apiJson("/api/v1/tokens", {
     method: "POST",
     body: JSON.stringify({ type: "web_bug", memo: "e2e incidents groups", tags: [GROUP_TAG] }),
   });
+  seededGroups.tokenId = token.id;
   const network = await apiJson("/api/v1/known-networks", {
     method: "POST",
     body: JSON.stringify({ cidr: `${IPG}/32`, label: NET_LABEL }),
   });
+  seededGroups.networkId = network.id;
   const { suppression } = await apiJson("/api/v1/suppressions", {
     method: "POST",
     body: JSON.stringify({
@@ -305,6 +310,7 @@ async function seedGroups() {
       reason: SUPPRESS_REASON,
     }),
   });
+  seededGroups.suppressionId = suppression.id;
   for (let i = 0; i < 3; i++) await forwardIncident(token.id, httpEvent(token.id, IPG, GROUP_UA));
   const suppressedId = await forwardIncident(token.id, httpEvent(token.id, IPS, GROUP_UA));
   return { tokenId: token.id, networkId: network.id, suppressionId: suppression.id, suppressedId };
@@ -401,7 +407,7 @@ try {
     // throttle suppressed it; either way the block must say which.
     await page.waitForFunction(() => {
       const t = document.querySelector('[data-testid="incident-alerts"]')?.textContent ?? "";
-      return /\((webhook|syslog|email)\)/.test(t) || /suppressed by throttle|no alert on record/.test(t);
+      return /\((webhook|syslog|email)\)/.test(t) || /held back by the throttle|held back by suppression|no alert on record/.test(t);
     });
     const text = await block.innerText();
     if (/Happened/.test(text)) throw new Error(`unexpected delay line: ${text}`);
@@ -793,9 +799,15 @@ try {
     await apiJson(`/api/v1/auth/keys/${k.id}`, { method: "DELETE" }).catch(() => {});
   }
   await apiJson(`/api/v1/agents/${reporter.agentId}`, { method: "DELETE" }).catch(() => {});
-  if (groups) {
-    await apiJson(`/api/v1/suppressions/${groups.suppressionId}/end`, { method: "POST" }).catch(() => {});
-    await apiJson(`/api/v1/known-networks/${groups.networkId}`, { method: "DELETE" }).catch(() => {});
+  if (seededGroups.suppressionId) {
+    await apiJson(`/api/v1/suppressions/${seededGroups.suppressionId}/end`, { method: "POST" }).catch(() => {});
+  }
+  if (seededGroups.networkId) {
+    await apiJson(`/api/v1/known-networks/${seededGroups.networkId}`, { method: "DELETE" }).catch(() => {});
+  }
+  // The groups' token and its incidents, so a later suite starts without them.
+  if (seededGroups.tokenId) {
+    await apiJson(`/api/v1/tokens/${seededGroups.tokenId}?hard=true`, { method: "DELETE" }).catch(() => {});
   }
 }
 
