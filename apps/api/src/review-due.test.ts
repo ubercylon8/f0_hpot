@@ -6,7 +6,8 @@ import { Writable } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { eq, inArray } from "drizzle-orm";
 import { buildServer } from "./server.js";
-import { alerts, tokens } from "./db/schema.js";
+import { alerts, pipelineState, tokens } from "./db/schema.js";
+import { systemAlertLimitKey } from "./alerts/health.js";
 import type { AlertPayload, AlertSender } from "./alerts/types.js";
 import { REVIEW_ALERTS_PER_RUN, REVIEW_CHECK_INTERVAL_MS, ReviewDueJob } from "./review-due.js";
 import { agentEvent, agentFixture } from "./test-helpers.js";
@@ -364,6 +365,40 @@ describe("review-due job", () => {
       expect(s.alertedFor(id)).toBeNull();
       expect(s.job.runIfDue(start + REVIEW_CHECK_INTERVAL_MS)).toBe(1);
       expect(s.alertedFor(id)).not.toBeNull();
+    } finally {
+      await s.app.close();
+    }
+  });
+
+  it("a hard-deleted token takes its review-due limit row with it, single or bulk", async () => {
+    const s = await setup();
+    try {
+      const reviewAt = s.at(s.clock.t - 1000);
+      const one = await s.mkToken({ reviewAt });
+      const two = await s.mkToken({ reviewAt });
+      const kept = await s.mkToken({ reviewAt });
+      expect(s.job.runIfDue(s.clock.t)).toBe(3);
+      const limitRows = () =>
+        s.db
+          .select({ key: pipelineState.key })
+          .from(pipelineState)
+          .all()
+          .map((r) => r.key)
+          .filter((k) => k.startsWith("system:token_review_due:"))
+          .sort();
+      expect(limitRows()).toEqual([one, two, kept].map((id) => systemAlertLimitKey("token_review_due", id)).sort());
+
+      const del = await s.app.inject({ method: "DELETE", url: `/api/v1/tokens/${one}?hard=true` });
+      expect(del.statusCode).toBe(200);
+      expect(limitRows()).toEqual([two, kept].map((id) => systemAlertLimitKey("token_review_due", id)).sort());
+
+      const bulk = await s.app.inject({
+        method: "POST",
+        url: "/api/v1/tokens/bulk",
+        payload: { ids: [two], action: "delete" },
+      });
+      expect(bulk.statusCode).toBe(200);
+      expect(limitRows()).toEqual([systemAlertLimitKey("token_review_due", kept)]);
     } finally {
       await s.app.close();
     }

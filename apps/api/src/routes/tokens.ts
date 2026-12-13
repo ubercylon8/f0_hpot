@@ -43,7 +43,9 @@ import {
   agents,
   agentSensors,
   agentTokens,
+  pipelineState,
 } from "../db/schema.js";
+import { systemAlertLimitKey } from "../alerts/health.js";
 import { hostLabel } from "../alerts/render.js";
 import { forgetDecoyHash } from "../decoy-files.js";
 import { CLOUD_REFUSAL_MESSAGES } from "./cloud.js";
@@ -1269,11 +1271,13 @@ function watchedRefusal(watched: Map<string, { id: string; hostname: string }[]>
 
 /**
  * Hard delete: token + its files + its incident history + its throttle
- * state. Alerts already in the outbox are snapshots and are still delivered.
+ * state + its review-due alert's hourly limit. Alerts already in the outbox
+ * are snapshots and are still delivered.
  */
 function hardDeleteToken(db: Db, id: string): void {
   db.delete(incidents).where(eq(incidents.tokenId, id)).run();
   db.delete(alertThrottle).where(eq(alertThrottle.tokenId, id)).run();
+  db.delete(pipelineState).where(eq(pipelineState.key, systemAlertLimitKey("token_review_due", id))).run();
   db.delete(tokenFiles).where(eq(tokenFiles.tokenId, id)).run();
   // A cloud decoy's secrets go with its token, and so does the key in the
   // stored file of every (final) cloud breadcrumb that carried it.
