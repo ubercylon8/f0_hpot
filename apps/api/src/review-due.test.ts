@@ -240,12 +240,19 @@ describe("review-due job", () => {
           .run(),
       );
       expect(s.job.runIfDue(s.clock.t)).toBe(100);
-      const first = new Set(s.reviewAlerts().map((a) => a.system?.subject));
-      expect(first).toEqual(new Set(ids.slice(50)));
+      const run1 = s.reviewAlerts();
+      expect(new Set(run1.map((a) => a.system?.subject))).toEqual(new Set(ids.slice(50)));
+      // The capped run's last alert (the latest date it reached) counts the rest, and only it.
+      const noted = run1.filter((a) => a.system?.message.includes("more token"));
+      expect(noted.map((a) => a.system?.subject)).toEqual([ids[50]]);
+      expect(noted[0]?.system?.message).toMatch(
+        / then set a new review date\. 50 more tokens are past their review date; they follow in later checks\.$/,
+      );
 
       s.clock.t += REVIEW_CHECK_INTERVAL_MS;
       expect(s.job.runIfDue(s.clock.t)).toBe(50);
       expect(new Set(s.reviewAlerts().map((a) => a.system?.subject))).toEqual(new Set(ids));
+      expect(s.reviewAlerts().filter((a) => a.system?.message.includes("more token"))).toHaveLength(1);
       const marked = s.db
         .select({ id: tokens.id })
         .from(tokens)
@@ -256,6 +263,35 @@ describe("review-due job", () => {
 
       s.clock.t += REVIEW_CHECK_INTERVAL_MS;
       expect(s.job.runIfDue(s.clock.t)).toBe(0);
+    } finally {
+      await s.app.close();
+    }
+  });
+
+  it("a capped run with one token left says so; a run of exactly the cap adds nothing", async () => {
+    const s = await setup();
+    try {
+      // Rows written directly: only the job's reading of them matters here.
+      const insert = (prefix: string, n: number) => {
+        for (let i = 0; i < n; i++) {
+          s.db
+            .insert(tokens)
+            .values({ id: `${prefix}${String(i).padStart(4, "0")}`, type: "web_bug", reviewAt: s.at(s.clock.t - 1000) })
+            .run();
+        }
+      };
+      insert("aaa", REVIEW_ALERTS_PER_RUN + 1);
+      expect(s.job.runIfDue(s.clock.t)).toBe(REVIEW_ALERTS_PER_RUN);
+      const noted = s.reviewAlerts().filter((a) => a.system?.message.includes("more token"));
+      expect(noted.map((a) => a.system?.subject)).toEqual([`aaa${String(REVIEW_ALERTS_PER_RUN - 1).padStart(4, "0")}`]);
+      expect(noted[0]?.system?.message).toMatch(/ 1 more token is past its review date; it follows in a later check\.$/);
+      s.clock.t += REVIEW_CHECK_INTERVAL_MS;
+      expect(s.job.runIfDue(s.clock.t)).toBe(1);
+
+      insert("bbb", REVIEW_ALERTS_PER_RUN);
+      s.clock.t += REVIEW_CHECK_INTERVAL_MS;
+      expect(s.job.runIfDue(s.clock.t)).toBe(REVIEW_ALERTS_PER_RUN);
+      expect(s.reviewAlerts().filter((a) => a.system?.message.includes("more token"))).toHaveLength(1);
     } finally {
       await s.app.close();
     }
