@@ -293,15 +293,19 @@ request can grow the table by more than that a row.
   refused, an agent report refused (but for `403 agent_pending`, below),
   an agent approved or rejected (`agent.approve`, with its enrollment
   token, whether it re-enrolled and the breadcrumbs its approval sends;
-  `agent.reject`, with the breadcrumbs it orphaned), and an enrollment
+  `agent.reject`, and an agent retired, `agent.revoke`, each with the
+  host's name, the enrollment token it came in with and the breadcrumbs
+  it orphaned), and an enrollment
   token's approval switched (`enrollment_token.update`, from and to);
 - an agent's sensors saved, with the version saved from and to and how
   many sensors were kept, changed, added and removed, and an agent group
   created, changed, deleted, or its members added or removed
   (`agent_group.create`, `.update`, `.delete`, `.members_add`,
-  `.member_remove`: the sensors' count, kinds and token ids, the version,
-  how many members changed and up to 64 of their ids, never a file's
-  content);
+  `.member_remove`: the sensors' count, how many are enabled, kinds and
+  token ids, the version, for a save how many profile sensors it removed
+  and disabled, how many members changed and up to 64 of their ids, for a
+  member removal the member and how many of its rows went, never a
+  file's content);
 - a breadcrumb planted, retired, abandoned or its password revealed
   (`breadcrumb.plant`, `.retire`, `.abandon`, `.reveal`; a reveal's row,
   written first as for a credential reveal, never holds the password),
@@ -1066,7 +1070,14 @@ of an agent's or a group's sensors names the version it was edited from
 (`409 sensors_changed` otherwise), so a save cannot overwrite a change
 its editor never saw. A token a group's profile names is not
 hard-deleted (`409 group_token_in_use`), and a member add checks the
-profile's tokens again (`409 profile_token_invalid`).
+profile's tokens again (`409 profile_token_invalid`). One save stops a
+sensor on every member at once, so a group save that removes or disables
+a running profile sensor on at least one member, and a member removal
+that takes a running group sensor off its host, raise a
+`group_sensors_reduced` system alert (high) to every channel that takes
+system alerts, past the hourly limit
+(`apps/api/src/groups/sensor-changes.ts`); a save that adds, enables or
+changes a sensor, or reaches no member, raises nothing.
 
 **Limits on what an agent sends.** `POST /api/v1/incidents` takes at most
 128 KiB, a token id of at most 64 characters, and a severity of `low`,
@@ -1227,8 +1238,9 @@ key (`none` when there is none).
 **Sensor state and tamper signals.** Each heartbeat reports every sensor's
 state (`running` or `failed`, with an error) and its panic count; the
 console shows them, and an agent from before this release shows
-`unknown`. Six system alerts tell the operator when the fleet may have
-been tampered with, or an agent waits to be let in ([`docs/ALERTING.md`](ALERTING.md#system-alerts)):
+`unknown`. Seven system alerts tell the operator when the fleet may have
+been tampered with, an agent waits to be let in, or a group change stops
+sensors ([`docs/ALERTING.md`](ALERTING.md#system-alerts)):
 
 | Code | Raised when | Severity |
 |---|---|---|
@@ -1238,8 +1250,12 @@ been tampered with, or an agent waits to be let in ([`docs/ALERTING.md`](ALERTIN
 | `agent_report_refused` | An agent reported a token it was not given | high |
 | `agent_enroll_refused` | An enrollment under an enrolled hostname was refused | medium |
 | `agent_pending_approval` | An agent enrolled or re-enrolled with a token that holds its agents for approval, and waits; again each hour while it waits, at most 10 an hour across all hosts | medium |
+| `group_sensors_reduced` | A group save removed or disabled a running profile sensor on at least one member, or a member removal took a running group sensor off its host; one per request | high |
 
-Each code and subject alerts at most once an hour. A silence or sensor
+Each code and subject alerts at most once an hour, but for
+`group_sensors_reduced`, an announcement of a change someone made, which
+the hourly limit never holds back and which is not sent later when no
+channel takes it. A silence or sensor
 failure that the hourly limit (or having no channel) holds back is sent
 later; a refusal held back is raised by the next refusal for the same
 subject; an `agent_pending_approval` held back is raised by the agent's
@@ -1258,7 +1274,9 @@ until the console has the event (at most 10 000 events and 4 MiB). A
 restart, or held values that are full, loses it: the event is sent with
 that entry marked `lost`, which proves nothing at the console. At its
 first start an agent of this release rewrites, in place, each spool file
-an earlier release wrote with a value in it. The SSH honeypot no
+an earlier release wrote with a value in it; a file whose value the held
+values have no room for, or that cannot be rewritten, is left as it was,
+its value on disk, and sent with it. The SSH honeypot no
 longer writes the password to the agent log; it logs the username and the
 commands run. After a Windows agent has copied a per-user `agent.yaml`
 into the protected directory and read it back, it deletes the old copy.
@@ -1808,7 +1826,10 @@ nobody assumes it is.
   host's name changes. A group save restarts the changed sensor on every
   member at its next heartbeat. A sensor that crashed is started again
   after a back-off of up to 5 minutes, so one whose port another program
-  held may take that long to listen once the port is free; a sensor that
+  held may take that long to listen once the port is free; it is
+  started again only at a heartbeat the console answers, so during a
+  console outage a crashed sensor stays down until the console is back
+  (`agent_silent` reports the outage); a sensor that
   shows failed while it runs is not restarted by a heartbeat.
 - **An agent waiting for approval detects nothing.** A host re-enrolled
   with a token that holds its agents stops every sensor, and its planted
@@ -2025,6 +2046,16 @@ nobody assumes it is.
   Revoking or hard-deleting tokens stops their detection and is audited
   (`token.status`, `token.delete`, `token.bulk`), not announced. Review
   those rows in the audit log.
+- **One group save stops a sensor on every member.** A profile save that
+  removes or disables a sensor (`sensors: []` included) does so on all
+  the group's members at their next heartbeat, with no step-up asked of
+  the session. It is audited with the counts removed, disabled and still
+  enabled, and announced as `group_sensors_reduced` (high) to the channels
+  that take system alerts, past the hourly limit; with no such channel it
+  is told to nobody. The agents keep sending heartbeats, so
+  `agent_silent` does not fire. Keep at least two channels with `system`
+  on, and review `agent_group.update` and `agent_group.member_remove`
+  rows.
 - **A source label is a hint, not attribution.** An agent named beside an
   address is one whose last heartbeat, within the last 7 days, came from
   it, as the API saw it (through `F0_TRUSTED_PROXIES`): hosts behind one
@@ -2188,9 +2219,10 @@ after the table names what has none. Run the API tests with
 | An agent waiting for approval is given nothing and cannot report; approving it asks for a step-up and, when it is delivered breadcrumbs, `credentials:reveal`; a reject deletes only a pending agent; the waiting alert is bounded | `apps/api/src/enroll-approval.test.ts`: "a new agent under a required token: pending, alerted, given empty sets, refused, and not watched for silence", "Review Focus 3: a re-enrolment with delivered breadcrumbs, group rows and a queued deployment gets nothing until approved with step-up and credentials:reveal", "one planted and not yet delivered breadcrumb still asks for credentials:reveal", "rejecting a pending re-enrolment retires the agent as DELETE does; a new one is deleted", "agent_pending_approval is capped at 10 an hour across hosts: the 11th waits until the oldest is an hour old", "routes/tokens.ts alone sets request.audit.unrecordedRefusal" |
 | Existing enrollment tokens approve automatically, new ones hold their agents, and a bad `F0_ENROLL_APPROVAL` stops the start | `enroll-approval.test.ts`: "a managed token made now requires approval; PATCH switches it and is audited", "the migration marks existing tokens auto exactly once; a token made after it requires approval", "F0_ENROLL_APPROVAL: unset or empty is auto; anything but the two stops the API at start", "the bootstrap token approves automatically unless F0_ENROLL_APPROVAL=required" |
 | A group carries sensors only, is refused whole when one member breaks a rule, and its rows are read-only on the agent | `apps/api/src/agent-groups.test.ts`: "is materialised into each member's rows, kept by id through a profile save, and read-only on the agent", "refuses the whole save, names each member and its reason, and changes nothing", "refuses a kind a group does not carry, and a token the agent's save would refuse, with that save's words", "a member add re-checks the profile's own tokens: one revoked since the save is not given to a new member", "a token a group's profile names is not hard-deleted, alone or in a bulk delete" |
+| A group change that stops a running sensor on a member is announced and counted; a widening one is not | `apps/api/src/group-sensors-reduced.test.ts`: "emptying the profile raises one high alert to every system channel, and the audit counts what went", "disabling a sensor raises it, each time, and the audit counts the disabled and the still enabled", "a widening or neutral save raises nothing: a sensor enabled or added, a banner changed, a disabled sensor removed", "a reduction no host runs raises nothing: a group without members", "raises one high alert naming the host, and the audit names the removed member and the count", "raises nothing when the group ran nothing on it: an empty profile, or only disabled sensors" |
 | A sensor save names its version and keeps each sensor's id; a port that is no port, or a clash, is refused | `apps/api/src/sensor-versions.test.ts`: "starts at 0, rises with a save, and refuses a second save from the same version", "is checked again in the save's transaction: a change between the first check and the write refuses the save", "answers a save that names no version 400 sensors_version_required, writing nothing", "keep an unchanged row's id, state and panics, and a changed row's id with its state cleared", "is refused 400 port_invalid, naming the sensor, whether the sensor is enabled or not", "refuses two ssh sensors on the default port, naming both" |
 | A change restarts only the sensors it changes, an open session on another survives it, and a crashed sensor is retried with a back-off | `agent/internal/sensors/apply_test.go`: `TestApplyRestartsOnlyTheChangedSensor`, `TestApplyKeepsAnSSHSessionWhenItsNeighbourChanges`, `TestApplyStopsEverySensorBeforeItStartsAny`, `TestApplyRestartsACrashNotASensorThatStoppedItself`, `TestApplyBacksOffACrashedSensor`; `agent/main_test.go`: `TestSyncSensorsRestartsOnlyWhatChanged` |
-| A captured value never reaches the agent's disk, is sent with every retry, and is marked lost after a restart; an earlier release's file is rewritten without it | `agent/internal/spool/held_test.go`: `TestHeldValueNeverReachesTheSpoolFile`, `TestHeldValueIsSentWithEveryRetryUntilDone`, `TestAfterARestartTheEventIsSentWithItsValueLost`, `TestTheMemoryFallbackHoldsTheValueAndSendsIt`, `TestAHeldStoreAtItsLimitMarksTheNextEntryLost`, `TestOpenRewritesAnEarlierReleasesFileAndHoldsItsValue`; `agent/main_test.go`: `TestOpenSpoolHoldsTheCapturedFields` |
+| A captured value never reaches the agent's disk, is sent with every retry, and is marked lost after a restart; an earlier release's file is rewritten without it, or, when its value cannot be held, left and sent with it | `agent/internal/spool/held_test.go`: `TestHeldValueNeverReachesTheSpoolFile`, `TestHeldValueIsSentWithEveryRetryUntilDone`, `TestAfterARestartTheEventIsSentWithItsValueLost`, `TestTheMemoryFallbackHoldsTheValueAndSendsIt`, `TestAHeldStoreAtItsLimitMarksTheNextEntryLost`, `TestOpenRewritesAnEarlierReleasesFileAndHoldsItsValue`, `TestAnEarlierFileTheHeldValuesHaveNoRoomForIsLeftAndSentWithItsValue`; `agent/main_test.go`: `TestOpenSpoolHoldsTheCapturedFields` |
 | A lost value is taken from an agent only, reveals nothing and proves nothing | `apps/api/src/vault.test.ts`: "an agent's lost entry is stored as sent, reveals nothing and names no value", "a lost entry from any other sender is dropped: the gateway, the admin token, a console key", "a lost entry longer than any report could carry is dropped, one at the limit kept"; `apps/api/src/attribution.test.ts`: "a value the agent lost proves nothing: a breadcrumb's user name is a likely link and the incident stays high" |
 | Silence and sensor failures raise alerts | `agent-monitor.test.ts`: "raises agent_silent after 5 minutes without a heartbeat", "raises sensor_failed for a failed sensor and for a rise in panics" |
 | Every Semgrep rule can fail | `sh scripts/ci/semgrep-test.sh` (each rule's fixture through `semgrep --test`, then for each rule a violation written into a real directory it covers must fail the scan under that rule's id; a rule with no fixture or no canary fails the script) |

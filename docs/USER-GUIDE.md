@@ -255,7 +255,9 @@ asked.
   state directory (`docs/AGENT-GUIDE.md`, "Retirement"). Release binaries and Ed25519 signing keys
   live here too.
   The **Groups** tab gives many agents one set of sensors. **New group**
-  takes a name and a description; a group's page holds its profile
+  takes a name (at most 80 characters, used by no other group, ignoring
+  case: `group_name_taken`) and a description (at most 500); there can be
+  at most 200 groups (`too_many_groups`). A group's page holds its profile
   (**edit group**: `ssh`, `http_login`, `smb`, `rdp` and `file_watch`
   sensors, edited as an agent's are) and its members. "A group carries
   sensors only. Planted files, breadcrumbs, deployments and winlog stay on
@@ -263,13 +265,18 @@ asked.
   agent is in one group at most, and the group's sensors appear in its
   drawer read-only. A profile sensor with no token gets one honeypot token
   for the group, shared by every member. **Add agents** lists the agents
-  in no group. A save or an add is checked against every member, and if
+  in no group and adds at most 200 at once; an agent that joined another
+  group or was retired since the list was read is named, unticked, and
+  the list read again. A save or an add is checked against every member, and if
   one would break a rule (a port its own sensors use, its platform for a
   `file_watch` path, the 64-sensor cap, a breadcrumb's path, its token
   files' budget) nothing changes on any member and the refusal names the
   members and their reasons (`member_refused`, at most 20 listed). Like an
   agent's sensors, a group save is refused when someone saved the group
-  after you opened it. The member table shows the persona warning for each
+  after you opened it. A save that removes or disables a sensor stops it
+  on every member, and a **Remove** stops the group's sensors on that
+  host: either raises a `group_sensors_reduced` system alert (high) to
+  every channel that takes system alerts. The member table shows the persona warning for each
   member whose own sensors and the profile's together would answer as
   Linux and as Windows. **Remove** takes one member out: its group sensors
   stop on that host; its own sensors stay. **Delete group** is offered

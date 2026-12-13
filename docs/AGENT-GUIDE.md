@@ -1199,6 +1199,9 @@ it panicked, or it ended without saying why) is started again even when it
 is delivered unchanged: at the next heartbeat, then after 2, 4, 8…
 heartbeats, and at the latest 5 minutes after it ended; a change to it, or
 a run seen running, starts the count again. Meanwhile it shows failed.
+It is started again only at a heartbeat the console answers: while the
+console cannot be reached, a sensor that crashed stays down until the
+console is back (the console's `agent_silent` reports the outage).
 Its error is logged when its text changes and otherwise once every 10
 minutes, and a panic's stack once for each different panic (up to 16).
 A sensor that
@@ -1249,7 +1252,7 @@ in total, except the `ssh` sensor (30 seconds idle, 300 in total) and an
 `smb` sensor with a share (300 seconds in total); the HTTP login honeypot
 reads at most 64 KiB of a form.
 
-The console raises six system alerts about the fleet, through the alert
+The console raises seven system alerts about the fleet, through the alert
 channels ([`docs/ALERTING.md`](ALERTING.md#system-alerts)):
 
 | Code | Raised when | Severity |
@@ -1260,6 +1263,7 @@ channels ([`docs/ALERTING.md`](ALERTING.md#system-alerts)):
 | `agent_report_refused` | The agent reported a token it was not given (see [Trigger spool](#trigger-spool)) | high |
 | `agent_enroll_refused` | An enrollment under an already enrolled hostname was refused | medium |
 | `agent_pending_approval` | An agent enrolled or re-enrolled with a token that holds its agents for approval, and waits; raised again each hour while it waits, at most 10 an hour across all hosts | medium |
+| `group_sensors_reduced` | A group save removed or disabled a running profile sensor on at least one member, or a member removal took a running group sensor off its host; one per request, past the hourly limit | high |
 
 A sensor that stays failed does not alert again every hour; a new error or
 a new panic does.
@@ -1323,8 +1327,10 @@ A spool written by an earlier release, whose files still hold values, is
 rewritten at the first start of this release: each such file is replaced
 by one that holds names and lengths only (a temporary file, synced and
 renamed over it, so a crash leaves one or the other), and its values are
-held and sent with it. A file that cannot be rewritten is sent as it is,
-and the count is logged once. Renaming over a file does not overwrite its
+held and sent with it. A file whose value cannot be held (the held values
+are full) is not rewritten: it is left as it was, its value on disk, and
+sent with it, as before the upgrade; so is a file that cannot be
+rewritten. The number of files left for each reason is logged once. Renaming over a file does not overwrite its
 old blocks: the values an earlier release wrote, like the files it
 deleted once sent, can remain in the file system's free blocks until they
 are reused, where someone with root on the host can recover them. An

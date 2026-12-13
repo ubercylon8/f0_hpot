@@ -629,7 +629,11 @@ back.
     again by changing its sensor, or by disabling it and enabling it a
     heartbeat later: saving
     the sensors unchanged no longer does. Changing a host's name restarts
-    every sensor of that agent once.
+    every sensor of that agent once. An agent of this release against a
+    console of an earlier release (which gives every sensor a new id at
+    each save) cannot tell which sensors a save changed: a sensor whose
+    token files are still on their way restarts without them, and once
+    more when they arrive; nothing is lost.
 55. **After an agent restart, an event not yet sent arrives without its
     captured value, and so cannot prove a breadcrumb.** An agent of this
     release keeps a captured password or NTLM response line in memory,
@@ -642,8 +646,11 @@ back.
     spool file an earlier release wrote with a value in it, holding the
     value in memory and sending it as before; the old file's blocks are
     not overwritten, and can hold those values until the file system
-    reuses them (`docs/SECURITY-OVERVIEW.md`, Known limits). An agent of
-    an earlier release still writes values to its spool until upgraded.
+    reuses them (`docs/SECURITY-OVERVIEW.md`, Known limits). A file whose
+    value the held values have no room for (10 000 events and 4 MiB), or
+    that cannot be rewritten, is left as it was, its value on disk, and
+    sent with it; the number left is logged once. An agent of an earlier
+    release still writes values to its spool until upgraded.
 56. **`GET /api/v1/agents?view=summary`, `GET /api/v1/stats`'s
     `topTokens`, and the console's token pickers read every token**,
     which closes note 52's limit. The dashboard reads the summary view
@@ -1077,10 +1084,20 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   agent is in one group at most (`409 agent_in_group`); a group with
   members is not deleted (`409 group_not_empty`); a token a profile names
   is not hard-deleted (`409 group_token_in_use`), and a member add checks
-  the profile's tokens again (`409 profile_token_invalid`). Routes under
+  the profile's tokens again (`409 profile_token_invalid`). At most 200
+  groups (`409 too_many_groups`), each named once ignoring case (`409
+  group_name_taken`; a name of at most 80 characters, a description of
+  at most 500), and at most 200 agent ids in one member add. Routes under
   `/api/v1/agent-groups` (`read`; changes `agents:write`), audited as
   `agent_group.create`, `.update`, `.delete`, `.members_add` and
-  `.member_remove`. The console's Agents page gains a **Groups** tab.
+  `.member_remove`; a save's row counts the profile sensors it removed,
+  disabled and left enabled. The console's Agents page gains a **Groups**
+  tab.
+- **`group_sensors_reduced`**, a high system alert: a group save removed
+  or disabled a running profile sensor on at least one member, or a member
+  removal took a running group sensor off its host. One per request, past
+  the hourly limit, like `channel_changed` (`docs/ALERTING.md`, "System
+  alerts").
 - **Approval of enrollments** (`docs/AGENT-GUIDE.md`, "Enrollment"). An
   enrollment token holds the agents it enrolls (`approval: "required"`,
   the default for a new one) or approves them (`"auto"`); `PATCH
@@ -1091,7 +1108,8 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   agent_pending`. `POST /api/v1/agents/:id/approve` (`agents:write`,
   step-up, `credentials:reveal` when it is delivered breadcrumbs, audited
   `agent.approve`) and `POST /api/v1/agents/:id/reject` (`agent.reject`,
-  which retires it). The console lists waiting agents under **Waiting for
+  which retires it; its row, and `agent.revoke`'s, names the host and the
+  enrollment token it came in with). The console lists waiting agents under **Waiting for
   approval**, and the dashboard counts them.
 - **`agent_pending_approval`**, a medium system alert: an agent waits for
   approval; each hour while it waits, at most 10 an hour across all hosts

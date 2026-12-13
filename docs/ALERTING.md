@@ -302,8 +302,8 @@ Each channel has a `label` (required when creating one), an optional
 ## System alerts
 
 A `system` alert reports a broken hop, a problem in the agent fleet, an
-agent waiting for approval, a token due for review or a change to a
-suppression. It
+agent waiting for approval, a token due for review, a change to a
+suppression or a group change that stops sensors. It
 goes to every enabled channel whose filter has `system` on, except the
 channel it is about, and is never throttled; each `(code, subject)` is
 raised at most once an hour.
@@ -327,6 +327,7 @@ raised at most once an hour.
 | `suppression_changed` | A suppression was created, changed or ended (Sources page). The message of a create or a change names the network, the tokens it covers, the window, the reason and who made it; that of an end, the network and who ended it | high |
 | `channel_changed` | A channel change that can narrow what it receives: turned off, deleted, pointed elsewhere (a destination field other than a secret), throttled, its `system` switch off, a higher `minSeverity`, or fewer token types, ids or tags in its filter. The message names the channel, who changed it and each narrowing. Sent to the channels that took system alerts before the change, the changed one included unless it was turned off, deleted or pointed elsewhere. Creating a channel, widening one, a new secret and another signing raise nothing | high |
 | `token_tags_changed` | A tag change (`PATCH /api/v1/tokens/:id` or bulk tags) added or removed a tag that a scheduled or active suppression's scope or an enabled channel's tag filter names. One per request, naming how many tokens, the tags added and removed, and up to three suppressions and channels per tag | high |
+| `group_sensors_reduced` | An agent group change stopped a running sensor on at least one member: a profile save (`PUT /api/v1/agent-groups/:id`) that removed or disabled an enabled profile sensor (`sensors: []` included), or a member removal (`DELETE /api/v1/agent-groups/:id/members/:agentId`) that took an enabled group sensor off that host. One per request, naming the group, who changed it, the kinds removed or disabled and how many member hosts they stop on (a member removal names the host). Adding or enabling a sensor, changing a sensor's settings, removing a sensor that was already disabled, and any change to a group without members raise nothing | high |
 
 `backlog_summary` goes only to the recovering channel and ignores the
 hourly limit and the `system` switch.
@@ -353,9 +354,10 @@ raised by the next refusal for the same subject. A held `token_review_due`
 leaves its token unmarked, and a later check (every 10 minutes) raises it
 once nothing holds it back.
 
-**`suppression_changed`, `channel_changed` and `token_tags_changed` are
-the exception.** They are announcements of a change someone made, so the
-hourly limit never holds one back (nor records one). When no channel
+**`suppression_changed`, `channel_changed`, `token_tags_changed` and
+`group_sensors_reduced` are the exception.** They are announcements of a
+change someone made, so the hourly limit never holds one back (nor
+records one). When no channel
 takes system alerts they are not retried: the API answers a suppression
 change with `announced: false`, and the console says "No channel receives
 system alerts: nobody was told about this change." Turning off, deleting

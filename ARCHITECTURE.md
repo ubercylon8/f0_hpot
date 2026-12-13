@@ -505,7 +505,11 @@ raised by every change to them (an own save, a group save, a member add or
 removal, a re-enrollment that disables `winlog`); a save names the version
 it was edited from and is refused `409 sensors_changed` when another change
 came first, so two consoles, or a console and a group, cannot overwrite
-each other unseen. What a
+each other unseen. Because one group save reaches every member, a save or a
+member removal that stops a running sensor on any member is announced as a
+`group_sensors_reduced` system alert, past the hourly limit
+(`apps/api/src/groups/sensor-changes.ts`), as a channel change that can
+narrow its reach is. What a
 honeypot must present the same way across restarts (host keys, the RDP
 certificate, seeds) is the exception: it is made on the host and kept in the
 agent's state directory, never sent to the console. One-shot token deployments ride the same channel — pending work goes out on
