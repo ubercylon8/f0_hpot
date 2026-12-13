@@ -10,7 +10,7 @@ pnpm build                                         # the harness runs the built 
 node scripts/bench/seed.mjs --size full            # .bench/full.db, about 1 GB, about a minute
 node scripts/bench/run.mjs --db .bench/full.db --suite all --report-only
 node scripts/bench/run.mjs --db .bench/small.db --suite ingest --quick   # a smoke run of the harness
-node --test 'scripts/bench/*.test.mjs'             # the harness's own checks (its budget gate, its poller)
+node --test 'scripts/bench/*.test.mjs'             # the harness's own checks (its budget gate, its poller); CI runs them
 ```
 
 ## Seeder (`seed.mjs`)

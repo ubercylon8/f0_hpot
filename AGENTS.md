@@ -81,7 +81,7 @@ node scripts/e2e/cloud.mjs   # cloud decoys end to end, 7 checks (`pnpm e2e:clou
 node scripts/e2e/breadcrumbs-ui.mjs  # the agent drawer's breadcrumbs and the create-only changes, against
                              # fake agents driven over HTTP; one of the UI suites (needs the demo stack
                              # and F0_E2E_KEY, like the others). No CI job runs the e2e scripts; CI
-                             # runs only `node --test 'scripts/e2e/*.test.mjs'`
+                             # runs only `node --test 'scripts/e2e/*.test.mjs' 'scripts/bench/*.test.mjs'`
 
 # performance (scripts/bench/README.md, docs/PERFORMANCE.md; after pnpm build):
 node scripts/bench/seed.mjs --size small|full  # a deterministic estate in .bench/<size>.db (git-ignored, on disk:
