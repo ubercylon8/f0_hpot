@@ -908,6 +908,11 @@ func TestWinlogReportsEachLostPosition(t *testing.T) {
 			t.Errorf("bookmark %q", o.Bookmark)
 		}
 		o.Lost()
+		if stored, _, _ := ks.LoadOrCreate(winlogBookmarkKey, nil); len(stored) != 0 {
+			t.Errorf("stored %q after the first loss", stored)
+		}
+		// A bookmark saved between two losses is cleared by the second.
+		o.Save("<b2/>")
 		o.Lost()
 		return nil
 	})
