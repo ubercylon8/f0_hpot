@@ -562,6 +562,20 @@ export function migrate(db: Db): void {
     CREATE INDEX IF NOT EXISTS tokens_created_idx ON tokens (created_at, id);
     CREATE INDEX IF NOT EXISTS tokens_review_idx ON tokens (review_at) WHERE review_at IS NOT NULL;
   `);
+  // Known networks and each agent's last heartbeat address: the source
+  // labels incidents are read with (triage/networks.ts).
+  client.exec(`
+    CREATE TABLE IF NOT EXISTS known_networks (
+      id TEXT PRIMARY KEY,
+      cidr TEXT NOT NULL,
+      label TEXT NOT NULL,
+      note TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS known_networks_cidr_idx ON known_networks (cidr);
+  `);
+  addColumnIfMissing(client, "agents", "last_source_ip", "last_source_ip TEXT");
 }
 
 /**

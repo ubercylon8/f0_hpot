@@ -137,6 +137,10 @@ export const agents = sqliteTable("agents", {
   // a json column: it is parsed and checked where it is read, so a damaged
   // value reads as null rather than failing the agent listing.
   hostWrites: text("host_writes"),
+  // The canonical address of the agent's last heartbeat (request.ip, which
+  // F0_TRUSTED_PROXIES decides); null before one, or when it did not parse.
+  // Read only for source labels (triage/networks.ts).
+  lastSourceIp: text("last_source_ip"),
 });
 
 /**
@@ -498,4 +502,22 @@ export const incidentSecrets = sqliteTable(
     createdAt: text("created_at").notNull(),
   },
   (t) => [unique().on(t.incidentId, t.name), index("incident_secrets_created_idx").on(t.createdAt)],
+);
+
+/**
+ * Networks an operator has named (triage/networks.ts): an incident whose
+ * source is inside one is shown with its label. A label only: it never
+ * changes a severity or an alert. `cidr` is canonical (parseCidr's text).
+ */
+export const knownNetworks = sqliteTable(
+  "known_networks",
+  {
+    id: text("id").primaryKey(),
+    cidr: text("cidr").notNull(),
+    label: text("label").notNull(),
+    note: text("note"),
+    createdAt: text("created_at").notNull(),
+    updatedAt: text("updated_at").notNull(),
+  },
+  (t) => [uniqueIndex("known_networks_cidr_idx").on(t.cidr)],
 );

@@ -49,6 +49,7 @@ import { forgetDecoyHash } from "../decoy-files.js";
 import { CLOUD_REFUSAL_MESSAGES } from "./cloud.js";
 import { BadCursorError, cloudOf, listTokensLegacy, listTokensPage, storedTags, tokenMetaOf } from "../token-list.js";
 import { newId, newTokenId } from "../ids.js";
+import { loadSourceIndex, sourceLabelsFor } from "../triage/networks.js";
 import type { AlertPipeline } from "../alerts/pipeline.js";
 import type { AgentMonitor } from "../alerts/agent-monitor.js";
 import { actorOf, RefusalAudit, recordAudit } from "../audit.js";
@@ -605,9 +606,14 @@ export function registerTokenRoutes(
     if (conditions.length > 0) {
       stmt = stmt.where(and(...conditions));
     }
-    return stmt
-      .all()
-      .map((row) => ({ ...row, event: redactStored(row.event), breadcrumb: storedBreadcrumb(row.breadcrumb, row.id, request.log) }));
+    // Source labels are found as the rows are read, once per request.
+    const sources = loadSourceIndex(db, request.log);
+    return stmt.all().map((row) => ({
+      ...row,
+      event: redactStored(row.event),
+      breadcrumb: storedBreadcrumb(row.breadcrumb, row.id, request.log),
+      sourceLabels: sourceLabelsFor(sources, row.sourceIp),
+    }));
   });
 
   app.get("/api/v1/incidents/:id", { config: { permission: "read" } }, async (request, reply) => {
@@ -666,6 +672,7 @@ export function registerTokenRoutes(
       ...incident,
       event: redactStored(incident.event),
       breadcrumb: storedBreadcrumb(incident.breadcrumb, incident.id, request.log),
+      sourceLabels: sourceLabelsFor(loadSourceIndex(db, request.log), incident.sourceIp),
       agent,
       alerts: deliveries,
     };

@@ -3,6 +3,7 @@ import { and, asc, desc, eq, gt, inArray, sql } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import {
+  canonicalAddress,
   checkHostPath,
   cloudRefusalSchema,
   FILE_SERVING_SENSOR_KINDS,
@@ -697,6 +698,9 @@ export function registerAgentRoutes(
           // Every beat replaces it: a beat without one (an agent downgraded
           // to a release before host-write records) clears it to null.
           hostWrites: storedHostWrites(body.data.host_writes),
+          // Where this beat came from (F0_TRUSTED_PROXIES decides
+          // request.ip): read only for incidents' source labels.
+          lastSourceIp: canonicalAddress(request.ip),
         })
         .where(eq(agents.id, agent.id))
         .run();
@@ -955,6 +959,7 @@ export function registerAgentRoutes(
         lastSeenAt: agents.lastSeenAt,
         reenrollUntil: agents.reenrollUntil,
         hostWrites: agents.hostWrites,
+        lastSourceIp: agents.lastSourceIp,
       })
       .from(agents)
       .all();
