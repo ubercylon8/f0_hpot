@@ -351,34 +351,118 @@ describe("step-up for minting a key", () => {
   });
 });
 
-describe("step-up for the breadcrumb reveal and the cloud downloads", () => {
-  it("the breadcrumb reveal asks a stale session, never a bearer", async () => {
+/**
+ * Agent ws01 is delivered one breadcrumb that leads to srv02's ssh
+ * honeypot: both agents, the breadcrumb's id and a reveal of it.
+ */
+async function deliveredBreadcrumb(app: FastifyInstance) {
+  const admin = bearer(ADMIN);
+  const a = await agentFixture(app, { hostname: "ws01", admin });
+  const b = await agentFixture(app, { hostname: "srv02", admin });
+  const beat = await app.inject({
+    method: "POST",
+    url: "/api/v1/agent/heartbeat",
+    headers: bearer(a.agentKey),
+    payload: { agent_id: a.agentId, host_writes: { state: "ok", entries: 0 } },
+  });
+  expect(beat.statusCode, beat.body).toBe(200);
+  const target = await b.sensorToken();
+  const planted = await app.inject({
+    method: "POST",
+    url: `/api/v1/agents/${a.agentId}/breadcrumbs`,
+    headers: admin,
+    payload: {
+      kind: "credentials_note",
+      path: `/home/alice/notes/access-${randomBytes(3).toString("hex")}.txt`,
+      target: { agentId: b.agentId, tokenId: target },
+    },
+  });
+  expect(planted.statusCode, planted.body).toBe(201);
+  const id = (planted.json() as { id: string }).id;
+  const reveal = (headers: Record<string, string>) =>
+    app.inject({ method: "POST", url: `/api/v1/breadcrumbs/${id}/reveal`, headers });
+  return { a, b, id, reveal };
+}
+
+describe("step-up for re-enrollment and the bootstrap token", () => {
+  const reenroll = (app: FastifyInstance, agentId: string, headers: Record<string, string>) =>
+    app.inject({ method: "POST", url: `/api/v1/agents/${agentId}/reenroll`, headers });
+  const reenrollUntil = (db: Db, agentId: string) =>
+    client(db).prepare("SELECT reenroll_until AS until FROM agents WHERE id = ?").get(agentId) as { until: string | null };
+
+  it("a stale session is asked before it opens a re-enrollment, whatever the agent holds; a bearer never is", async () => {
     const { app, db } = await setup();
-    const admin = bearer(ADMIN);
-    const a = await agentFixture(app, { hostname: "ws01", admin });
-    const b = await agentFixture(app, { hostname: "srv02", admin });
+    const { a, b, reveal } = await deliveredBreadcrumb(app);
+    const pw = (await reveal(bearer(ADMIN))).json<{ password: string }>().password;
+    const admin = makeKey(db, "admin");
+    const { headers } = await signIn(app, admin.key);
+    // Within the window a fresh session opens it at once.
+    expect((await reenroll(app, b.agentId, headers)).statusCode).toBe(200);
+    client(db).prepare("UPDATE agents SET reenroll_until = NULL").run();
+
+    clock.t = T0 + 5 * MINUTE + SECOND;
+    // The agent with a delivered breadcrumb: the window would hand its password to the next enrollment.
+    expectAsked(await reenroll(app, a.agentId, headers), pw);
+    // An agent with none is asked as well: the route asks, not what the agent holds today.
+    expectAsked(await reenroll(app, b.agentId, headers), pw);
+    expect(reenrollUntil(db, a.agentId)).toEqual({ until: null });
+    expect(reenrollUntil(db, b.agentId)).toEqual({ until: null });
+    expect(audits(db, "agent.reenroll_open").filter((r) => r.outcome === "denied")).toMatchObject([
+      { actorId: admin.id, targetType: "agent", targetId: a.agentId, detail: { reason: "step_up" } },
+      { actorId: admin.id, targetType: "agent", targetId: b.agentId, detail: { reason: "step_up" } },
+    ]);
+
+    // A script with the key is never asked.
+    expect((await reenroll(app, b.agentId, bearer(admin.key))).statusCode).toBe(200);
+    expect((await stepUp(app, headers, admin.key)).statusCode).toBe(204);
+    const opened = await reenroll(app, a.agentId, headers);
+    expect(opened.statusCode, opened.body).toBe(200);
+    expect(reenrollUntil(db, a.agentId).until).not.toBeNull();
+  });
+
+  it("the bootstrap token is never asked: an agent it enrolls is new and receives no existing breadcrumb", async () => {
+    const { app, db } = await setup();
+    const { a, id, reveal } = await deliveredBreadcrumb(app);
+    const pw = (await reveal(bearer(ADMIN))).json<{ password: string }>().password;
+    const admin = makeKey(db, "admin");
+    const { headers } = await signIn(app, admin.key);
+    clock.t = T0 + 30 * MINUTE;
+
+    const boot = await app.inject({ method: "GET", url: "/api/v1/agent-bootstrap", headers });
+    expect(boot.statusCode, boot.body).toBe(200);
+    const enrollmentToken = boot.json<{ enrollmentToken: string }>().enrollmentToken;
+    expect(enrollmentToken).toBeTruthy();
+    const enroll = (hostname: string) =>
+      app.inject({
+        method: "POST",
+        url: "/api/v1/agent/enroll",
+        payload: { enrollment_token: enrollmentToken, hostname, platform: "linux/amd64" },
+      });
+    // The host that holds the breadcrumb cannot be taken over: no window is open.
+    const taken = await enroll("ws01");
+    expect(taken.statusCode).toBe(409);
+    expect(taken.body).not.toContain(pw);
+    // A new host is a new agent, and its first heartbeat carries no breadcrumb.
+    const fresh = await enroll("ws09");
+    expect(fresh.statusCode, fresh.body).toBe(201);
+    const f = fresh.json<{ agent_id: string; agent_key: string }>();
+    expect(f.agent_id).not.toBe(a.agentId);
     const beat = await app.inject({
       method: "POST",
       url: "/api/v1/agent/heartbeat",
-      headers: bearer(a.agentKey),
-      payload: { agent_id: a.agentId, host_writes: { state: "ok", entries: 0 } },
+      headers: bearer(f.agent_key),
+      payload: { agent_id: f.agent_id, host_writes: { state: "ok", entries: 0 } },
     });
     expect(beat.statusCode, beat.body).toBe(200);
-    const target = await b.sensorToken();
-    const planted = await app.inject({
-      method: "POST",
-      url: `/api/v1/agents/${a.agentId}/breadcrumbs`,
-      headers: admin,
-      payload: {
-        kind: "credentials_note",
-        path: `/home/alice/notes/access-${randomBytes(3).toString("hex")}.txt`,
-        target: { agentId: b.agentId, tokenId: target },
-      },
-    });
-    expect(planted.statusCode, planted.body).toBe(201);
-    const id = (planted.json() as { id: string }).id;
-    const reveal = (headers: Record<string, string>) =>
-      app.inject({ method: "POST", url: `/api/v1/breadcrumbs/${id}/reveal`, headers });
+    expect(beat.body).not.toContain(pw);
+    expect(beat.body).not.toContain(id);
+  });
+});
+
+describe("step-up for the breadcrumb reveal and the cloud downloads", () => {
+  it("the breadcrumb reveal asks a stale session, never a bearer", async () => {
+    const { app, db } = await setup();
+    const { reveal } = await deliveredBreadcrumb(app);
 
     const analyst = makeKey(db, "analyst");
     const { headers } = await signIn(app, analyst.key);

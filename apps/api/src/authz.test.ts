@@ -259,14 +259,16 @@ describe("route declarations", () => {
     const name = (r: RouteInfo) => `${r.method} ${r.url}`;
     const stepUp = routes.filter((r) => r.stepUp === true).map(name).sort();
     // A new key is a bearer that is never asked: minting one is a reveal by another road.
-    // Agent re-enrollment and the bootstrap token hand out agent and enrollment
-    // credentials, which reveal nothing, and are not asked.
-    const BEYOND_REVEAL = ["POST /api/v1/auth/keys"];
+    // So is re-enrollment: the key it lets the next enrollment take receives the
+    // agent's delivered breadcrumbs, passwords included. The bootstrap token is
+    // not asked: an agent it enrolls is a new one, which holds no breadcrumb.
+    const BEYOND_REVEAL = ["POST /api/v1/auth/keys", "POST /api/v1/agents/:id/reenroll"];
     const reveals = routes.filter((r) => r.permission === "credentials:reveal").map(name);
     expect(stepUp).toEqual([...reveals, ...BEYOND_REVEAL].sort());
     expect(stepUp.filter((r) => !r.startsWith("HEAD "))).toEqual([
       "GET /api/v1/tokens/:id/cloud/credentials",
       "GET /api/v1/tokens/:id/cloud/module",
+      "POST /api/v1/agents/:id/reenroll",
       "POST /api/v1/auth/keys",
       "POST /api/v1/breadcrumbs/:id/reveal",
       "POST /api/v1/incidents/:id/reveal",
