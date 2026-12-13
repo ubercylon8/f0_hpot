@@ -29,6 +29,113 @@ import (
 
 var version = "0.1.0-dev"
 
+// packageManaged is --package-managed: a deb, rpm or MSI installed this
+// agent, and its package manager owns the binary and the service. The
+// agent then never self-updates (selfUpdate.check reads it), and --install
+// and --uninstall are refused. It is set in one place, parseFlags, before
+// anything reads it; tests reset it with setPackageManaged.
+var packageManaged bool
+
+// setPackageManaged sets packageManaged: called by parseFlags, and tests.
+func setPackageManaged(v bool) { packageManaged = v }
+
+// agentFlags are the command line's flags but --package-managed, which
+// parseFlags keeps in packageManaged.
+type agentFlags struct {
+	server, enrollToken, enrollFile string
+	install, uninstall, showVersion bool
+}
+
+// parseFlags parses args with fs, and sets packageManaged from
+// --package-managed. It refuses a flag given more than once and an argument
+// that is neither a flag nor a flag's value, on every path: the flag
+// package keeps a repeated flag's last value, so a second --server would
+// silently win over the first. The MSI's custom action is the case in
+// point: a quote in ENROLL_TOKEN_FILE closes its quoted argument and can
+// append a --server of its own, run as SYSTEM, after Windows has split the
+// command line and before checkEnrollServer sees the URL. A refusal names
+// the flag or the argument's position, never a value.
+func parseFlags(fs *flag.FlagSet, args []string) (agentFlags, error) {
+	var f agentFlags
+	var managed bool
+	fs.StringVar(&f.server, "server", "", "console API base `URL` (enrollment)")
+	fs.StringVar(&f.enrollToken, "enroll", "", "one-time enrollment `token` (enrollment)")
+	fs.StringVar(&f.enrollFile, "enroll-file", "", "enroll with the server and one-time token in this KEY=VALUE `file` (F0_AGENT_SERVER, F0_AGENT_ENROLL_TOKEN) and exit, or with --install go on to install the service")
+	fs.BoolVar(&f.install, "install", false, "install as a system service")
+	fs.BoolVar(&f.uninstall, "uninstall", false, "remove the system service")
+	fs.BoolVar(&managed, "package-managed", false, "installed by a package: never self-update; --install and --uninstall are refused")
+	fs.BoolVar(&f.showVersion, "version", false, "print the version and the embedded update key fingerprint, then exit")
+	counts := countSets(fs)
+	if err := fs.Parse(args); err != nil {
+		return agentFlags{}, err
+	}
+	// In the order given: the first flag the command line repeats.
+	for _, a := range args {
+		name := strings.TrimLeft(a, "-")
+		name, _, _ = strings.Cut(name, "=")
+		if c, ok := counts[name]; ok && *c > 1 {
+			return agentFlags{}, fmt.Errorf("--%s is given more than once: give each flag once", name)
+		}
+	}
+	if fs.NArg() > 0 {
+		return agentFlags{}, fmt.Errorf("argument %d is not a flag or a flag's value: the agent takes none", len(args)-fs.NArg()+1)
+	}
+	setPackageManaged(managed)
+	return f, nil
+}
+
+// countSets makes every flag of fs count how often the command line sets it,
+// and returns the counts by name. A repeated flag's value is not applied
+// (parseFlags refuses it), and no error is returned from Set, since the
+// flag package would print the value with it.
+func countSets(fs *flag.FlagSet) map[string]*int {
+	counts := map[string]*int{}
+	fs.VisitAll(func(fl *flag.Flag) {
+		c := counted{Value: fl.Value, n: new(int)}
+		counts[fl.Name] = c.n
+		if b, ok := fl.Value.(interface{ IsBoolFlag() bool }); ok && b.IsBoolFlag() {
+			fl.Value = &countedBool{c}
+		} else {
+			fl.Value = &c
+		}
+	})
+	return counts
+}
+
+// counted is a flag's value that counts its Sets and applies the first.
+type counted struct {
+	flag.Value
+	n *int
+}
+
+func (c *counted) Set(s string) error {
+	*c.n++
+	if *c.n > 1 {
+		return nil
+	}
+	return c.Value.Set(s)
+}
+
+// String is safe on the zero value, which the usage text asks for.
+func (c *counted) String() string {
+	if c == nil || c.Value == nil {
+		return ""
+	}
+	return c.Value.String()
+}
+
+// countedBool is a counted bool flag: one given without a value.
+type countedBool struct{ counted }
+
+func (c *countedBool) IsBoolFlag() bool { return true }
+
+func (c *countedBool) String() string {
+	if c == nil || c.Value == nil {
+		return "false"
+	}
+	return c.Value.String()
+}
+
 // processStart is when this process started: the decoy epoch when none is
 // stored (openKeys).
 var processStart = time.Now()
@@ -48,19 +155,28 @@ func updateKeyLine() string {
 
 func main() {
 	log.SetFlags(log.LstdFlags | log.LUTC)
-	serverURL := flag.String("server", "", "console API base URL (enrollment)")
-	enrollToken := flag.String("enroll", "", "one-time enrollment token (enrollment)")
-	install := flag.Bool("install", false, "install as a system service")
-	uninstall := flag.Bool("uninstall", false, "remove the system service")
-	showVersion := flag.Bool("version", false, "print the version and the embedded update key fingerprint, then exit")
-	flag.Parse()
+	// flag.CommandLine exits on a parse error, after printing the usage; a
+	// repeated flag or an extra argument is refused here, in one line.
+	opts, err := parseFlags(flag.CommandLine, os.Args[1:])
+	if err != nil {
+		log.Fatal(err)
+	}
 
-	if *showVersion {
+	if opts.showVersion {
 		fmt.Printf("version %s\nupdate-key %s\n", version, updateKeyLine())
 		return
 	}
 
-	if *uninstall {
+	switch {
+	case opts.enrollToken != "" && opts.enrollFile != "":
+		log.Fatal("--enroll and --enroll-file cannot be used together")
+	case packageManaged && opts.install:
+		log.Fatal("this agent is installed by a package; its service is managed by the package")
+	case packageManaged && opts.uninstall:
+		log.Fatal("this agent is installed by a package; remove the package")
+	}
+
+	if opts.uninstall {
 		if err := uninstallService(); err != nil {
 			log.Fatalf("uninstall: %v", err)
 		}
@@ -68,24 +184,43 @@ func main() {
 		return
 	}
 
-	if procs, why := agentProcs(runtime.NumCPU(), runtime.GOMAXPROCS(0), os.Getenv("GOMAXPROCS")); procs > 0 {
-		runtime.GOMAXPROCS(procs)
-		log.Printf("using %d of %d processors (%s)", procs, runtime.NumCPU(), why)
-	} else {
-		log.Printf("using %d of %d processors (%s)", runtime.GOMAXPROCS(0), runtime.NumCPU(), why)
+	// The enrol file is read before the state directory is touched: a file
+	// refused leaves the host as it was.
+	server, token := opts.server, opts.enrollToken
+	if opts.enrollFile != "" {
+		fileServer, fileToken, err := readEnrollFile(opts.enrollFile)
+		if err == nil {
+			server, err = enrollServer(opts.server, fileServer)
+		}
+		if err != nil {
+			log.Fatalf("enrollment: %v", err)
+		}
+		token = fileToken
+	}
+	// Every enrolment, from --enroll or a file, goes to https or loopback
+	// only (enrollserver.go), checked before the state is touched.
+	if token != "" && server != "" {
+		if err := checkEnrollServer(server); err != nil {
+			log.Fatalf("enrollment: %v", err)
+		}
 	}
 
+	// An enrolment (--enroll or --enroll-file, so the MSI's too) and a
+	// packaged agent refuse a Windows state directory another account owns;
+	// the one-line installer's agent, enrolled already, only warns about
+	// one (internal/config/owner.go).
+	config.SetOwnerPolicy(token != "", packageManaged)
 	state, err := config.Load()
 	if err != nil {
 		log.Fatalf("load state: %v", err)
 	}
 
-	if *enrollToken != "" {
-		if *serverURL == "" {
+	if token != "" {
+		if server == "" {
 			log.Fatal("--enroll requires --server")
 		}
 		host, _ := os.Hostname()
-		id, key, err := api.Enroll(*serverURL, *enrollToken, host, runtime.GOOS+"/"+runtime.GOARCH, version)
+		id, key, err := api.Enroll(server, token, host, runtime.GOOS+"/"+runtime.GOARCH, version)
 		var refused *api.EnrollRefusedError
 		if errors.As(err, &refused) {
 			log.Fatalf("Enrollment refused: %s", refused.Message)
@@ -93,7 +228,7 @@ func main() {
 		if err != nil {
 			log.Fatalf("enrollment failed: %v", err)
 		}
-		state.ServerURL = *serverURL
+		state.ServerURL = server
 		state.AgentID = id
 		state.AgentKey = key
 		if err := config.Save(state); err != nil {
@@ -102,7 +237,7 @@ func main() {
 		log.Printf("enrolled as %s; state saved", id)
 	}
 
-	if *install {
+	if opts.install {
 		if !state.Enrolled() {
 			log.Fatal("--install requires prior enrollment (--server/--enroll)")
 		}
@@ -113,8 +248,25 @@ func main() {
 		return
 	}
 
+	// An enrolment from a file is a step of an install (a package's script,
+	// an MSI's custom action), which goes on only once it has finished: the
+	// agent itself is started by the service.
+	if opts.enrollFile != "" {
+		return
+	}
+
 	if !state.Enrolled() {
 		log.Fatal("not enrolled; run with --server <url> --enroll <token>")
+	}
+	if w := storedServerWarning(state.ServerURL); w != "" {
+		log.Print(w)
+	}
+
+	if procs, why := agentProcs(runtime.NumCPU(), runtime.GOMAXPROCS(0), os.Getenv("GOMAXPROCS")); procs > 0 {
+		runtime.GOMAXPROCS(procs)
+		log.Printf("using %d of %d processors (%s)", procs, runtime.NumCPU(), why)
+	} else {
+		log.Printf("using %d of %d processors (%s)", runtime.GOMAXPROCS(0), runtime.NumCPU(), why)
 	}
 
 	// Launched by the Windows SCM: run under the service control dispatcher
@@ -182,6 +334,7 @@ func runAgent(ctx context.Context, state config.State) {
 		self = os.Args[0]
 	}
 	update.CleanupOld(self)
+	var updates selfUpdate
 
 	poll := 60 * time.Second
 	var currentSpecs []api.SensorSpec
@@ -244,14 +397,10 @@ func runAgent(ctx context.Context, state config.State) {
 		default:
 			log.Printf("heartbeat failed, retrying in %s: %v", poll, err)
 		}
-		// Signed self-update check (no-op without embedded public key).
-		if updateURL := os.Getenv("F0_UPDATE_MANIFEST_URL"); updateURL != "" {
-			if m, err := update.FetchAndApply(updateURL, releaseArtifactName(), self); err != nil {
-				log.Printf("self-update: %v", err)
-			} else if m != nil {
-				log.Printf("updated to %s; restarting", m.Version)
-				execSelf()
-			}
+		// Signed self-update check (no-op without embedded public key, or
+		// for a package-managed agent).
+		if updates.check(os.Getenv("F0_UPDATE_MANIFEST_URL"), self) {
+			execSelf()
 		}
 		select {
 		case <-ctx.Done():
@@ -260,6 +409,36 @@ func runAgent(ctx context.Context, state config.State) {
 		case <-time.After(poll):
 		}
 	}
+}
+
+// selfUpdate is the signed self-update, checked once per heartbeat. A
+// package-managed agent never checks: its package manager owns the binary,
+// and a binary replaced behind it would no longer be the one the package
+// database lists (nor, under ProtectSystem, one the agent may write).
+type selfUpdate struct {
+	said bool // that updates come from the package manager
+}
+
+// check applies the update the manifest at manifestURL offers, if any, to
+// the binary self, and says whether the agent is to restart into it.
+func (u *selfUpdate) check(manifestURL, self string) (restart bool) {
+	if packageManaged {
+		if !u.said {
+			u.said = true
+			log.Print("self-update: off; this agent is installed by a package, and updates come from the package manager")
+		}
+		return false
+	}
+	if manifestURL == "" {
+		return false
+	}
+	if m, err := update.FetchAndApply(manifestURL, releaseArtifactName(), self); err != nil {
+		log.Printf("self-update: %v", err)
+	} else if m != nil {
+		log.Printf("updated to %s; restarting", m.Version)
+		return true
+	}
+	return false
 }
 
 // incidentFor is the incident a sensor's trigger is spooled as. Its

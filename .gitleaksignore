@@ -21,6 +21,10 @@ ed590e94a5c6c6796dcf9502294f9f6a01e26c21:apps/api/src/alerts/render.test.ts:gene
 d4bea99c1a918cabbe7b7d07a324d5db73df65bf:apps/api/src/alerts/render.test.ts:generic-api-key:520
 d4bea99c1a918cabbe7b7d07a324d5db73df65bf:apps/api/src/alerts/render.test.ts:generic-api-key:524
 
+# "f0et_…" — an enrolment token placeholder in a console unit test, since
+# built at run time
+1f0a06d84212e87a4500adb9ff3e1fc6117f8846:apps/web/src/lib/enroll.test.ts:generic-api-key:20
+
 # "q7m3x9kd2wpa" — payload example in the alerting guide
 178b93a103040cdd232f32e4126210c0e292b36d:docs/ALERTING.md:generic-api-key:265
 178b93a103040cdd232f32e4126210c0e292b36d:docs/ALERTING.md:generic-api-key:279

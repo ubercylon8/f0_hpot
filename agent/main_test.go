@@ -3,11 +3,14 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -23,12 +26,14 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/f0rt1ka/f0-deception-agent/internal/api"
 	"github.com/f0rt1ka/f0-deception-agent/internal/hostwrite"
 	"github.com/f0rt1ka/f0-deception-agent/internal/sensors"
+	"github.com/f0rt1ka/f0-deception-agent/internal/update"
 )
 
 // The Windows manifest key carries a .exe suffix. Omitting it meant the
@@ -1202,4 +1207,144 @@ func isSelector(e ast.Expr, pkg, name string) bool {
 	}
 	id, ok := sel.X.(*ast.Ident)
 	return ok && id.Name == pkg
+}
+
+// Review Focus 4: a package-managed agent never self-updates. The package
+// manager owns its binary: once --package-managed is parsed, the update
+// check asks for no manifest, so it downloads nothing, and says why once.
+// The flag is parsed as main parses it, and the check is the loop's own:
+// it holds no state of its own that a caller could leave unset.
+func TestAPackageManagedAgentNeverSelfUpdates(t *testing.T) {
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origKey := update.UpdatePublicKey
+	update.UpdatePublicKey = base64.StdEncoding.EncodeToString(pub)
+	t.Cleanup(func() { update.UpdatePublicKey = origKey })
+	t.Cleanup(func() { setPackageManaged(false) })
+
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	manifest := srv.URL + "/release-manifest.json"
+	self := filepath.Join(t.TempDir(), "agent") // nothing gets as far as replacing it
+	logs := captureLog(t)
+
+	parse := func(args ...string) {
+		t.Helper()
+		if _, err := parseFlags(flag.NewFlagSet("f0-deception-agent", flag.ContinueOnError), args); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The control: without the flag the check asks for the manifest (a
+	// 404, so nothing is applied).
+	parse("--server", "https://console.example.test")
+	var free selfUpdate
+	if free.check(manifest, self) {
+		t.Fatal("a 404 manifest asked for a restart")
+	}
+	if hits.Load() == 0 {
+		t.Fatal("the control asked for no manifest: the test proves nothing")
+	}
+	hits.Store(0)
+	logs.Reset()
+
+	parse("--package-managed")
+	var managed selfUpdate
+	for range 3 {
+		if managed.check(manifest, self) {
+			t.Fatal("a package-managed agent asked for a restart")
+		}
+	}
+	if n := hits.Load(); n != 0 {
+		t.Fatalf("a package-managed agent made %d request(s) to the update server", n)
+	}
+	if n := strings.Count(logs.String(), "updates come from the package manager"); n != 1 {
+		t.Fatalf("said %d times, want once: %q", n, logs.String())
+	}
+}
+
+// updaters are the update package's functions that replace the agent's
+// binary.
+var updaters = []string{"FetchAndApply", "Apply"}
+
+// The loop updates only through selfUpdate.check: no other call of the
+// updater in the agent's own code, nor a method of the same name on
+// another type, can bypass --package-managed.
+func TestOnlySelfUpdateCheckAppliesAnUpdate(t *testing.T) {
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fset := token.NewFileSet()
+	calls := map[string]int{}
+	for _, name := range files {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, d := range f.Decls {
+			fn, _ := d.(*ast.FuncDecl)
+			ast.Inspect(d, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				for _, u := range updaters {
+					if !isSelector(call.Fun, "update", u) {
+						continue
+					}
+					calls[u]++
+					if !isSelfUpdateCheck(fn) {
+						t.Errorf("%s: update.%s is called outside selfUpdate.check", fset.Position(call.Pos()), u)
+					}
+				}
+				return true
+			})
+		}
+	}
+	if calls["FetchAndApply"] != 1 {
+		t.Fatalf("%d calls of update.FetchAndApply, want 1", calls["FetchAndApply"])
+	}
+}
+
+// isSelfUpdateCheck reports whether fn is the method check of selfUpdate
+// (on the value or a pointer).
+func isSelfUpdateCheck(fn *ast.FuncDecl) bool {
+	if fn == nil || fn.Name.Name != "check" || fn.Recv == nil || len(fn.Recv.List) != 1 {
+		return false
+	}
+	typ := fn.Recv.List[0].Type
+	if star, ok := typ.(*ast.StarExpr); ok {
+		typ = star.X
+	}
+	id, ok := typ.(*ast.Ident)
+	return ok && id.Name == "selfUpdate"
+}
+
+// --package-managed: the package owns the service, so --install and
+// --uninstall are refused, before anything is touched.
+func TestAPackageManagedAgentRefusesToInstallOrUninstall(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the state directory follows HOME on Unix only")
+	}
+	bin := buildAgent(t, "-X main.version=1.2.3")
+	for flag, want := range map[string]string{
+		"--install":   "this agent is installed by a package; its service is managed by the package",
+		"--uninstall": "this agent is installed by a package; remove the package",
+	} {
+		home := t.TempDir()
+		runBuiltAgent(t, bin, home, "--package-managed", flag).failedWith(t, want)
+		if _, err := os.Lstat(filepath.Join(home, ".f0-deception")); err == nil {
+			t.Errorf("%s: the state directory was created", flag)
+		}
+	}
 }

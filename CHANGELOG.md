@@ -117,6 +117,22 @@ cannot put a token under a suppression or take it out of a channel
 techniques" and "MCP server", `docs/ALERTING.md`, "Alert payload",
 `docs/TOKEN-TYPES.md`, and `docs/SECURITY-OVERVIEW.md`, "Known limits".
 
+Agent packages: each release also publishes the agent as deb and rpm
+packages for Linux amd64 and arm64 and an MSI for Windows amd64, built
+from the release's own binaries byte for byte, in containers with no
+network, and inspected before they are signed. No package holds a token,
+key or server address: it enrolls from a file the operator's tooling
+writes, which only the agent reads, and a packaged agent never updates
+itself, so a fleet upgrades through its package manager. Every enrollment
+now goes over https, or over plain http only to the host's own loopback
+address (upgrade note 59), and a Windows enrolment or packaged agent
+refuses a state directory another account owns, about which the
+one-liner's enrolled agent only warns (upgrade note 60). Real systemd, an arm64 install and the MSI on a Windows host
+outside CI were not exercised, and the MSI a release publishes is
+inspected, not installed: CI installs another build of the same source. See `docs/AGENT-GUIDE.md`,
+"Installing from a package", `docs/INSTALL.md`, "Upgrading the agent
+fleet", and `docs/SECURITY-OVERVIEW.md`, "Release supply chain".
+
 ### Upgrade notes
 
 Read these before upgrading; the first two concern data you cannot get
@@ -720,6 +736,66 @@ back.
     Nothing in the database changes: incidents' techniques are worked
     out when they are read, so incidents stored before the upgrade show
     them too, and the alerts table keeps each alert's as it was queued.
+59. **An agent enrols only over https, or over http to its own loopback
+    address.** `--server` with `--enroll`, `--enroll-file`, a package's
+    postinstall and the MSI refuse a server URL that is not `https://`
+    unless its host is `127.0.0.0/8`, `::1` or `localhost`, and one that
+    holds a user name or password, a space, a quote, a backslash, a
+    control or a non-ASCII character, before any request is made and
+    before the state directory is touched, so neither the token nor the
+    agent key crosses a network in clear. A lab that enrols over http on
+    a LAN must put the console behind https first, or reach it through a
+    tunnel whose end is on the agent's host's own loopback address
+    (`ssh -L`); so must a host that reaches a private-mode console over
+    a VPN. The console's Add agent dialog says so when it is opened over
+    http to an address that is not loopback. An agent enrolled already
+    over http to another host keeps running after the upgrade and logs
+    one warning at each start; enrol it again over https to stop it.
+60. **A Windows enrolment and the packaged agent refuse a state directory
+    another account owns; the one-line installer's agent, enrolled already,
+    warns about one and keeps running.** The owner
+    of `%PROGRAMDATA%\f0-deception` can always rewrite its access list, so
+    a standard user who made that directory before the agent could read
+    the agent key or change the console it trusts. An enrolment (`--enroll`
+    with `--server`, `--enroll-file`, and so the MSI's) now refuses the
+    directory, or its `keys` directory, unless `NT AUTHORITY\SYSTEM`,
+    `BUILTIN\Administrators` or the account it runs as owns it, naming the
+    directory, the owner's SID and the fix; so does the packaged agent
+    (`--package-managed`, the MSI's service) at every start, since its
+    "enrolled already" rests on the `agent.yaml` in that directory. The
+    agent never changes or removes the directory, and the directories it
+    creates are owned by Administrators. **Nothing stops on upgrade:**
+    packages are new in this release, and the one-line installer's agent
+    enrolled already whose directory another account owns (as on a host whose policy,
+    "System objects: Default owner for objects created by members of the
+    Administrators group", made the administrator who enrolled it the
+    owner) keeps running and logs, once per start and directory,
+    `warning: foreign owner: the state directory
+    C:\ProgramData\f0-deception is owned by <SID>, ...` with the command
+    that ends it (`warning: owner could not be read: ...` when it cannot
+    read the owner). If that SID is an account
+    you know (the administrator who enrolled the agent), run it from an
+    elevated prompt:
+    `icacls "C:\ProgramData\f0-deception" /setowner *S-1-5-32-544 /T`. If
+    you do not know it, treat the directory as another's: retire the agent
+    in the console, delete the directory, and enrol the host again. Moving
+    such a host to the MSI needs that command before the service's first
+    `sc start` (the MSI's message says so). Linux and macOS agents are
+    unchanged.
+61. **The agent refuses a command line that gives a flag twice, or holds
+    an argument that is not a flag or a flag's value**, on every path,
+    with one line naming the flag (or the argument's position), never a
+    value, and a non-zero exit. Go's flag package kept a repeated flag's
+    last value, so a quote in the MSI's `ENROLL_TOKEN_FILE` or `SERVER`
+    could close its quoted argument in the enrolment command line and
+    append a second `--server`, which won, run as SYSTEM; the server URL
+    rule (note 59) could not see it, since the command line is split
+    before the agent reads the URL. The MSI's custom action now also
+    passes `--package-managed`, under which an appended `--install` or
+    `--uninstall` is refused. No unit, package, script or document
+    of this project repeats a flag; a script of yours that does, or that
+    passes a bool flag a separate value (`--install true`), must give
+    each flag once (`--install`, or `--install=true`).
 
 #### Encrypting secrets at rest
 
@@ -1241,6 +1317,38 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   `list_incidents` and `get_incident_detail` give each incident's event
   exactly as the API sent it; the rest of every answer is read through
   its shared schema.
+- **Agent packages** (`docs/AGENT-GUIDE.md`, "Installing from a
+  package"). `f0-deception-agent-<version>-linux-<amd64|arm64>.<deb|rpm>`
+  install `/usr/bin/f0-deception-agent` and a systemd unit that runs it
+  with `--package-managed` and its state in `/root/.f0-deception`, the
+  one-line installer's, so a host moves between the two without
+  enrolling again. The postinstall enrolls from
+  `/etc/f0-deception-agent/enroll.env` when it exists and the host is
+  not enrolled, removes the file after a success, and enables the
+  service only then; after a failure the package stays installed, the
+  file is kept and the command that retries is printed. On a host the
+  one-line installer's unit manages, the package never touches that
+  service or its state, and prints the commands that move the host over;
+  a unit in `/etc/systemd/system` that runs the agent with
+  `--package-managed` (a copy of the packaged unit, as
+  `systemctl edit --full` writes) is the package's own.
+  A deb purge removes the state and warns about the files the agent
+  wrote, which it never deletes; an rpm erase keeps the state.
+  `f0-deception-agent-<version>-windows-amd64.msi` registers the service
+  (LocalSystem, automatic, `--package-managed`) and enrolls, as SYSTEM,
+  only from the file its `ENROLL_TOKEN_FILE` names with its `SERVER`; a
+  failed enrollment rolls the install back, and an upgrade starts the
+  service again when the registry value
+  `HKLM\Software\f0_hpot\agent\Enrolled` says the agent is enrolled.
+  `make packages` and `make msi` build them in containers with no
+  network.
+- **`--enroll-file <path>`** enrolls with the server and token in a
+  `KEY=VALUE` file (`F0_AGENT_SERVER`, `F0_AGENT_ENROLL_TOKEN`), read as
+  data, and exits; **`--package-managed`** turns self-update off and
+  refuses `--install` and `--uninstall`. A package-managed Windows
+  service sets its own recovery actions (10 s, 30 s, 60 s).
+- **The Add agent dialog's Package tab** shows the enrol file with the
+  console's address and the token, and the apt, dnf and msiexec commands.
 
 ### Changed
 
@@ -1822,6 +1930,25 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   secret. Techniques are labels from the token's type and kind and the
   sensor the agent names, never a severity or a route; coverage matches
   networks by an agent's last heartbeat address, which a NAT hides.
+
+- Agent packages. No package carries a token, key or server address,
+  and the release refuses one that does, or whose agent is not the
+  release binary, before it signs anything. nfpm and wixl run in
+  containers with no network that see only the binary and the packaging
+  files, never the signing key or the job's tokens. The enrol file is
+  data: no script sources it, and the agent refuses one with shell
+  syntax, an unknown or repeated key, more than 4 KiB, or, on Unix, a
+  link, another owner or any permission for group or others. An
+  enrollment goes over https or to loopback only (upgrade note 59). A
+  Windows enrolment or packaged agent refuses a state directory another
+  account owns; the one-liner's enrolled agent warns about one (upgrade
+  note 60). The agent refuses a repeated flag and an argument that is
+  not a flag, and the MSI's enrolment runs as `--package-managed`, so a
+  quote in an MSI property cannot append a `--server`, `--install` or
+  `--uninstall` to the enrolment it runs as SYSTEM (upgrade note 61). The
+  MSI is not Authenticode-signed or reproducible, the enrol file's
+  access list is not checked on Windows, and the MSI's properties are not
+  secure properties: `docs/SECURITY-OVERVIEW.md`, Known limits.
 
 ## [0.1.0]
 

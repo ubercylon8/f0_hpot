@@ -4,9 +4,12 @@ package config
 
 import (
 	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -87,14 +90,7 @@ func allowedSIDs() ([]*windows.SID, error) {
 	if err != nil {
 		return nil, err
 	}
-	user, err := windows.GetCurrentProcessToken().GetTokenUser()
-	if err != nil {
-		return nil, err
-	}
-	if user == nil || user.User.Sid == nil {
-		return nil, errors.New("process token has no user")
-	}
-	self, err := user.User.Sid.Copy()
+	self, err := processUser()
 	if err != nil {
 		return nil, err
 	}
@@ -103,4 +99,91 @@ func allowedSIDs() ([]*windows.SID, error) {
 		sids = append(sids, self)
 	}
 	return sids, nil
+}
+
+// processUser is the account this process runs as: the interactive
+// administrator at enrolment, LocalSystem as a service.
+func processUser() (*windows.SID, error) {
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return nil, err
+	}
+	if user == nil || user.User.Sid == nil {
+		return nil, errors.New("process token has no user")
+	}
+	return user.User.Sid.Copy()
+}
+
+// makeDir creates dir if it is not there, its parents as os.MkdirAll does.
+// The directory it creates is owned by Administrators when this process may
+// name that group as an owner (SYSTEM, or an elevated administrator), so
+// that the service, which runs as SYSTEM, accepts a directory an
+// administrator's enrolment made on a host whose policy makes the creator,
+// not Administrators, the owner of what an administrator creates. Otherwise
+// it gets the owner Windows gives it. An existing directory is left as it
+// is: checkDirOwner decides whether it may be used.
+func makeDir(dir string) error {
+	if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
+		return err
+	}
+	path, err := windows.UTF16PtrFromString(dir)
+	if err != nil {
+		return err
+	}
+	// Owner Administrators and nothing else: the access list comes from the
+	// parent, and RestrictDir replaces it before anything is written.
+	sd, err := windows.SecurityDescriptorFromString("O:BA")
+	if err != nil {
+		return err
+	}
+	sa := &windows.SecurityAttributes{SecurityDescriptor: sd}
+	sa.Length = uint32(unsafe.Sizeof(*sa))
+	var pinner runtime.Pinner
+	defer pinner.Unpin()
+	pinner.Pin(sd)
+	pinner.Pin(sa)
+	err = windows.CreateDirectory(path, sa)
+	switch {
+	case err == nil, errors.Is(err, windows.ERROR_ALREADY_EXISTS):
+		return nil
+	case errors.Is(err, windows.ERROR_INVALID_OWNER):
+		// Not an administrator: the default owner, this account.
+		if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+			return err
+		}
+		return nil
+	default:
+		return &fs.PathError{Op: "mkdir", Path: dir, Err: err}
+	}
+}
+
+// checkDirOwner refuses dir, described by what, unless it is a plain
+// directory (not a link or a junction, whose owner is not the target's)
+// owned by SYSTEM, Administrators or this process's account
+// (ownerProblem). It only reads: a refused directory is left as it is.
+func checkDirOwner(what, dir string) error {
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if !fi.IsDir() || fi.Mode()&(fs.ModeSymlink|fs.ModeIrregular) != 0 {
+		return fmt.Errorf("the %s %s is not a plain directory (mode %v); the agent does not use it, change it or remove it", what, dir, fi.Mode())
+	}
+	sd, err := windows.GetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	if err != nil {
+		return &ownerUnreadable{what: what, dir: dir, err: err}
+	}
+	owner, _, err := sd.Owner()
+	if err != nil {
+		return &ownerUnreadable{what: what, dir: dir, err: err}
+	}
+	if owner == nil {
+		return &ownerUnreadable{what: what, dir: dir, err: errors.New("it has no owner")}
+	}
+	self, err := processUser()
+	if err != nil {
+		return &ownerUnreadable{what: what, dir: dir, err: fmt.Errorf("this process's account: %w", err)}
+	}
+	ownerSID := owner.String()
+	return ownerProblem(what, dir, ownerSID, self.String())
 }

@@ -234,7 +234,12 @@ asked.
 - **Agents** – two tabs, **Fleet** and **Groups**. The fleet table shows
   status, sensors and last seen, a `pending` badge on an agent waiting for
   approval, and the group an agent is in. **Add agent**
-  gives a copy-paste install one-liner. A new enrollment token's
+  gives a copy-paste install one-liner, and on its **Package** tab the
+  enrol file (`enroll.env`, with this console's address and the token)
+  and the apt, dnf or msiexec command that installs a release's deb, rpm
+  or MSI (`docs/AGENT-GUIDE.md`, "Installing from a package"). It warns
+  when the console is open over http to an address that is not loopback,
+  since an agent enrolls only over https. A new enrollment token's
   **Approval** is **Hold for approval** (the default) or **Approve
   automatically**: the agents a holding token enrolls, new or
   re-enrolled, wait under **Waiting for approval** above the fleet, given

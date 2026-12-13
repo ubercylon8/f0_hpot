@@ -24,12 +24,21 @@ jobs:
 
       # The agent only takes an update whose version it can order (internal/update
       # /version.go), so a tag such as v1.3.0-rc1 would stamp builds that then
-      # refuse every later update. Refuse to build from it.
+      # refuse every later update. Refuse to build from it. The MSI's
+      # ProductVersion takes one to three numbers (Windows Installer ignores
+      # a fourth when it orders versions, so two tags differing only there
+      # would not upgrade one another), each within its limits: such a tag
+      # is refused here, before anything is built, not at the MSI step.
       - name: Check the tag is a plain dotted version
         working-directory: agent
         env:
           TAG: ${{ github.ref_name }}
-        run: ./check_release_tag.sh "$TAG"
+        run: |
+          ./check_release_tag.sh "$TAG"
+          sh packaging/in-container.sh msi-version "${TAG#v}" >/dev/null || {
+            echo "release tag '$TAG' cannot version the Windows MSI: use at most three numbers (vMAJOR.MINOR.PATCH), each up to 255.255.65535" >&2
+            exit 1
+          }
 
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
         with:
@@ -78,6 +87,44 @@ jobs:
           [ "$(printf '%s\n' "$out" | sed -n 1p)" = "version $VERSION" ] || { echo "binary version differs from the tag" >&2; exit 1; }
           [ "$(printf '%s\n' "$out" | sed -n 2p)" = "update-key $F0_RELEASE_PUB_FP" ] || { echo "embedded update key does not match the signing key" >&2; exit 1; }
 
+      # Pinned; the go command checks it against the Go checksum database.
+      # v2.48.0 builds with the Go of agent/go.mod (setup-go sets
+      # GOTOOLCHAIN=local), so no second toolchain is fetched. Compiling runs
+      # none of its code. It is built static because it runs only inside
+      # packaging/in-container.sh's container (no network, no job files).
+      - name: Install nfpm
+        run: CGO_ENABLED=0 GOBIN="$RUNNER_TEMP/nfpm" go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.48.0
+
+      # The deb and rpm packages wrap the binaries just built, byte for byte,
+      # as bin/f0-deception-agent-<version>-linux-<arch>.<deb|rpm>. They are
+      # built before signing so that every later step's
+      # f0-deception-agent-* glob takes them: the signed manifest, SHA256SUMS,
+      # the provenance attestation and the release. bin/.version, which
+      # `make packages` checks, matches none of those globs.
+      - name: Build the deb and rpm packages
+        working-directory: agent
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: make packages VERSION="$VERSION" NFPM="$RUNNER_TEMP/nfpm/nfpm"
+
+      # bin/f0-deception-agent-<version>-windows-amd64.msi from the exe just
+      # built, likewise before signing. wixl runs in a container built from
+      # packaging/wixl.Dockerfile, with no network and none of this job's
+      # files but the exe; any wixl output on stderr fails it. The MSI is not
+      # reproducible (wixl stamps a new revision UUID and the build time),
+      # and not Authenticode-signed; the signed manifest and SHA256SUMS hold
+      # its hash like every file's.
+      - name: Build the MSI
+        working-directory: agent
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: make msi VERSION="$VERSION"
+
+      # The files the release publishes, before they are signed.
+      - name: Inspect the packages
+        working-directory: agent
+        run: sh packaging/in-container.sh inspect bin/f0-deception-agent-*.deb bin/f0-deception-agent-*.rpm bin/f0-deception-agent-*.msi
+
       - name: Sign release manifest
         working-directory: agent
         env:
@@ -121,6 +168,17 @@ jobs:
           upload-artifact: false
           upload-release-assets: false
 
+      # What is published: each deb and rpm (named by its file), and the Go
+      # modules of each binary.
+      - name: Generate SBOM of the release files
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56  # v0.24.4
+        with:
+          path: agent/bin
+          format: spdx-json
+          output-file: f0-deception-agent-packages.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
       - name: Package
         working-directory: agent
         env:
@@ -132,10 +190,17 @@ jobs:
           tar -czf "f0-deception-agent-$VERSION-linux-amd64.tar.gz" \
             -C bin f0-deception-agent-linux-amd64 release-manifest.json
 
-      - name: Check the SBOM exists
+      - name: Check the SBOMs exist
         shell: bash
         run: |
-          [ -s f0-deception-agent.spdx.json ] || { echo "SBOM f0-deception-agent.spdx.json is missing or empty" >&2; exit 1; }
+          for sbom in f0-deception-agent.spdx.json f0-deception-agent-packages.spdx.json; do
+            [ -s "$sbom" ] || { echo "SBOM $sbom is missing or empty" >&2; exit 1; }
+          done
+          # An unmatched glob stays literal, names nothing, and fails here.
+          for pkg in agent/bin/f0-deception-agent-*.deb agent/bin/f0-deception-agent-*.rpm; do
+            name=$(basename "$pkg")
+            grep -qF "/$name" f0-deception-agent-packages.spdx.json || { echo "f0-deception-agent-packages.spdx.json does not name $name" >&2; exit 1; }
+          done
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
@@ -157,3 +222,4 @@ jobs:
             agent/bin/release-manifest.json
             agent/bin/SHA256SUMS
             f0-deception-agent.spdx.json
+            f0-deception-agent-packages.spdx.json

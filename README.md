@@ -63,7 +63,7 @@ protected, how, and what is not.
 | `apps/api` | Trigger authority and source of truth: tokens, incidents, agents, alert channels, access keys and roles, the audit log. Fastify + Drizzle + SQLite (WAL). Describes itself in OpenAPI 3.1 (`GET /api/v1/openapi.json`, committed as [docs/openapi.json](docs/openapi.json)). |
 | `apps/web` | React 19 + Vite + Tailwind console: dashboard, tokens, incidents, sources, coverage (ATT&CK techniques, hosts and networks with and without a decoy), agents, breadcrumbs, alert channels, audit, settings. |
 | `apps/mcp` | MCP server over stdio and streamable HTTP — 15 management and triage tools for an LLM client; none deletes, revokes or pauses a token, changes a suppression or a sensor, or reveals a secret. |
-| `agent/` | Go endpoint agent: enroll, heartbeat, fleet-managed sensors. Runs as a systemd unit or a Windows SCM service, with Ed25519-signed self-update and a 5-platform cross-build. |
+| `agent/` | Go endpoint agent: enroll, heartbeat, fleet-managed sensors. Runs as a systemd unit or a Windows SCM service, with Ed25519-signed self-update and a 5-platform cross-build; also published as deb and rpm packages (amd64, arm64) and a Windows MSI, which hold no secret, enroll from a file your tooling writes, and are upgraded by the package manager. |
 | `packages/tokens-core` | The 17 token types, each a single `TokenTypeDefinition` pairing `generate()` with the `matchTrigger()` that detects it. |
 | `packages/shared` | zod schemas for shapes that cross app boundaries — validated against by the API and the console. |
 
@@ -275,8 +275,9 @@ are in [deploy/README.md](deploy/README.md).
   alerts, run honeypots.
 - [docs/TOKEN-TYPES.md](docs/TOKEN-TYPES.md) — all 17 types: what each plants,
   what trips it, how it is scored, where to deploy it.
-- [docs/AGENT-GUIDE.md](docs/AGENT-GUIDE.md) — enrollment, sensor kinds,
-  self-update, retirement, and three limitations to know before relying on it.
+- [docs/AGENT-GUIDE.md](docs/AGENT-GUIDE.md) — enrollment, installing from a
+  deb, rpm or MSI package, sensor kinds, self-update, retirement, and three
+  limitations to know before relying on it.
 - [docs/ALERTING.md](docs/ALERTING.md) — channels, payload, throttling,
   webhook signatures, and which integrations are proven versus merely
   asserted.

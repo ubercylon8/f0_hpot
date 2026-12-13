@@ -55,8 +55,10 @@ In the deployment that `deploy/install.mjs` builds:
   `127.0.0.1:8080` is reached over an SSH tunnel. An agent on another
   network then has no route to the API: the installer's agent command
   points at `http://localhost:8080`, which works on the deployment host
-  itself, and an agent elsewhere needs a path the operator provides (a
-  tunnel or VPN to the host, or the public mode). In the public console
+  itself, and an agent elsewhere needs a path the operator provides: the
+  public mode, or a tunnel whose end is on the agent's host's own loopback
+  address (`ssh -L`), since an agent enrolls over plain http only to its
+  loopback address ([Agent trust](#agent-trust)). In the public console
   mode the console domain on `:443` serves `/api/*` to the internet, and
   agents anywhere reach the API there: the routes that authenticate in
   their handler (sign-in, sign-out, enrollment, heartbeat) are open to
@@ -1085,6 +1087,58 @@ use up a managed enrollment token, is audited and raises
 `agent_enroll_refused`. Retiring an agent deletes its record, so a retired
 host enrolls as new.
 
+**An enrollment goes over https.** The agent refuses to enroll with a
+server URL that is not `https://`, unless it is `http://` to its own
+loopback address (`127.0.0.0/8`, `::1`, `localhost`), and with one that
+holds a user name, a password, a space, a quote, a backslash, a control or
+a non-ASCII character (`agent/enrollserver.go`), whether the URL comes from
+`--server`, an enrol file or the MSI. It checks before any request and
+before touching its state, and the refusal names the rule, never the URL.
+So neither the one-time token nor the agent key crosses a network in
+clear. An agent enrolled over `http://` to another host before this rule
+keeps running, and logs a warning at each start.
+
+**Each flag once.** The URL rule reads `--server` after the command line
+is split, so it does not guard how the command line was built. The MSI's
+enrolment runs `--package-managed --server "[SERVER]" --enroll-file
+"[ENROLL_TOKEN_FILE]"` as SYSTEM, and a `"` in either property closes its quoted argument and
+can append flags; Go's flag package keeps a repeated flag's last value,
+so an appended `--server` would win over `SERVER`. The guard is the
+agent's flag parser (`parseFlags`, `agent/main.go`): on every path it
+refuses a flag given twice, in any of its forms, and an argument that is
+neither a flag nor a flag's value, with one line that names the flag or
+the position, never a value, before it reads an enrol file or its state.
+Such an install fails (1603) and enrolls nothing. A flag the command
+line does not already hold is refused too: `--enroll` beside
+`--enroll-file`, and `--install` and `--uninstall` under
+`--package-managed`, which the custom action passes for that reason
+(`--package-managed=false` is that flag given twice). What is left is
+`--version` (or `-h`), which ends the custom action with exit 0 and
+nothing enrolled: the MSI goes on as after an enrolment, so the host has
+a service that cannot run and an enrolled marker without a state (Known
+limits, "Agent packages") until the MSI is uninstalled and installed
+again. That takes an install an administrator or SYSTEM runs with a
+property that holds a quote.
+CI installs the MSI with an appended `--server` and with an appended
+`--install`; each fails (1603), is rolled back and enrolls nothing.
+
+**The enrol file.** A package enrolls from a file the operator's tooling
+writes (`/etc/f0-deception-agent/enroll.env` for the deb and rpm, the file
+the MSI's `ENROLL_TOKEN_FILE` names), so the token is on no command line.
+The agent alone reads it (`agent/enrollfile.go`), as data: `KEY=VALUE`
+lines, two known keys, at most 4 KiB, a value taken as written and refused
+when it holds a quote, `$`, a backtick, a backslash, whitespace, a control
+or a non-ASCII character; no package script sources it. On Unix the agent
+reads it only when it is a regular file, not a link, owned by root or the
+agent's own account, with no permission for group or others (`0600`). On
+Windows its access list is not checked ([Known limits](#known-limits)).
+The deb and rpm remove it after a successful enrollment or on a host that
+is enrolled already, and keep it after a failure for a retry, with the
+mode it was written with (one refused for its mode keeps that mode),
+inside `/etc/f0-deception-agent`, which the postinstall makes `0700` root,
+so no other account can reach it; the MSI never removes it. No package holds a token, a key or a
+server address ([Release supply chain](#release-supply-chain)).
+
 **An enrollment can wait for approval.** Each enrollment token says
 whether the agents it enrolls, new or re-enrolled, wait for an operator
 (`approval: "required"`) or not (`"auto"`). A managed token is made
@@ -1322,7 +1376,32 @@ next heartbeat, or by the monitor's check, once nothing holds it back.
 through a temporary file and a rename, never sent to the console) sit in a
 state directory readable only by the agent's account (on Windows, an
 access list of SYSTEM, Administrators and the agent's account, applied at
-every start; the agent refuses to start if it cannot apply it). The spool
+every start; the agent refuses to start if it cannot apply it). Since a
+directory's owner can always rewrite its access list, Windows agents check
+the owner of the state directory and its `keys` directory: SYSTEM,
+Administrators or the agent's own account, a plain directory (not a link
+or a junction), and an owner that can be read (`agent/internal/config`).
+What that protects depends on the path:
+
+- **An enrollment** (`--enroll`, `--enroll-file`, the MSI with `SERVER`)
+  refuses any other owner before it sends or writes anything, naming the
+  directory, the owner's SID and the fix. So a standard user who made
+  `%PROGRAMDATA%\f0-deception` before an enrollment cannot receive the key
+  it writes.
+- **The packaged agent** (`--package-managed`: the MSI's service) refuses
+  the same at every start, so it does not start. So a directory a
+  standard user made, with an `agent.yaml` naming a console of theirs,
+  before a property-less MSI install (Group Policy) is not taken for an
+  enrolled agent's state.
+- **The one-line installer's agent, enrolled already,** only warns, once
+  per directory at each start, and runs on (Known limits). A standard user
+  who made the directory before an earlier release's enrollment, or who
+  planted an `agent.yaml` before the one-liner's service started, keeps an
+  owner's rights over the key and over the console the agent trusts until
+  an administrator acts on the warning.
+
+The agent never changes or removes such a directory, and makes the ones it
+creates owned by Administrators. The spool
 holds no captured value: a trigger's password or NTLM response line is
 taken out of the event before the file is written, which then says only
 its name and length, and held in the agent's memory under the event's id
@@ -1344,6 +1423,13 @@ file of a token deployment (`POST /api/v1/agents/:id/deploy`), the
 `content` of a `planted_credential` sensor (a canned text when it has
 none), and a breadcrumb's file as the API rendered it. On an agent of
 this release all three go through one writer, `agent/internal/hostwrite`.
+
+The agent also writes one thing no answer of the console decides: on
+Windows, when it runs enrolled as the MSI's service, the registry value
+`HKLM\Software\f0_hpot\agent\Enrolled` (a DWORD `1`), by which a later
+MSI upgrade knows to start the service (`agent/enrolled_marker_windows.go`).
+It is a registry value, not a file, so the host-write rules above do not
+apply to it; the MSI's uninstall deletes its key.
 
 An agent of an earlier release has no such writer, and its heartbeat
 carries no host-write record (`hostWrites` stays `null`; no version is
@@ -1658,10 +1744,98 @@ tag is pushed. The workflow refuses a tag that is not a plain dotted
 version, embeds the update public key derived from the signing secret,
 checks that the built binary reports that key and the tag's version, signs
 the manifest and verifies the signature with the agent's own code, then
-publishes the binaries, the signed manifest, `SHA256SUMS`, an SPDX SBOM of
-the agent (`f0-deception-agent.spdx.json`) and a build-provenance
-attestation of the binaries and the manifest. Every action is pinned by
-commit SHA, and the workflow audit (zizmor) is a blocking check.
+publishes the binaries, the signed manifest, `SHA256SUMS`, two SPDX SBOMs
+and a build-provenance attestation of the binaries and the manifest. Every
+action is pinned by commit SHA, and the workflow audit (zizmor) is a
+blocking check.
+
+**The agent packages.** The same release builds, from the binaries it has
+just built, byte for byte, a deb and an rpm for Linux amd64 and arm64
+(`make packages`, nfpm v2.48.0) and an MSI for Windows amd64 (`make msi`,
+wixl 0.106), named `f0-deception-agent-<version>-linux-<arch>.<deb|rpm>`
+and `f0-deception-agent-<version>-windows-amd64.msi`. Each tool is
+third-party code, so it runs only in a throwaway container
+(`agent/packaging/in-container.sh`): an image pinned by digest (wixl's is
+built from a pinned `debian:trixie-slim` with its packages pinned by
+version; building that image is the one step with a network), with
+`--network none`, a read-only root, no privilege gain, and only an empty
+output directory, the one binary and the packaging files mounted. It never
+sees the checkout, the signing key, the job's tokens or the runner's
+environment files. nfpm is compiled with `go install` against the Go
+checksum database before it runs; any output of wixl on its error stream
+fails the build, since wixl drops what it does not understand and still
+succeeds. The packages are built before the manifest is signed, so they
+are in the signed manifest, `SHA256SUMS`, the provenance attestation and
+the release, like every `f0-deception-agent-*` file. An agent that updates
+itself still fetches only its own binary, `f0-deception-agent-<os>-<arch>`
+(`.exe` on Windows), never a package; a packaged agent never updates
+itself (`--package-managed`).
+
+Before anything is signed, the release inspects each package
+(`inspect-packages.sh`, `inspect-msi.sh`, in the pinned images with no
+network), as CI does on every push, and fails when:
+
+- the packaged agent is not the release binary it was built from (by
+  SHA-256), or, in the MSI, the payload is anything more than that exe;
+- a deb or rpm holds a file under `/etc/f0-deception-agent` or a file
+  named `enroll.env`;
+- any unpacked file, maintainer script, header, file list, MSI table,
+  summary or stream holds `F0_AGENT_ENROLL_TOKEN=` or `F0_AGENT_SERVER=`
+  with a value, or a string shaped like an enrollment token or an API key
+  (`f0et_` or `f0k_` and 20 or more characters);
+- anything but the release binary holds an `-enroll` or `-server`
+  argument (one or two dashes, `=` or a space, quoted or not), the MSI's
+  one enrollment action aside;
+- an MSI table, its summary information or its stream list names a URL
+  other than the project's homepage;
+- the MSI's service, service control, enrollment action, launch
+  conditions, upgrade rows or registry rows are not exactly the ones
+  `agent/packaging/f0-deception-agent.wxs` makes, or its Property table
+  gives `SERVER` or `ENROLL_TOKEN_FILE` a value.
+
+So **no package carries a secret**: no token, no key and no server
+address. An agent installed from one enrolls from an enrol file the
+operator's tooling writes on the host ([Agent trust](#agent-trust)).
+
+CI also tests the amd64 deb and rpm in pinned containers with no network
+(`agent/packaging/test-in-container.sh`, with `systemctl` a stub that
+records its calls): the deb is installed, enrolled, upgraded, removed and
+purged, beside the one-line installer's unit, beside a copy of the
+packaged unit in `/etc/systemd/system` (which is the package's own: an
+upgrade restarts it, a removal stops it, a purge removes the state) and
+with neither, and must skip no case; the rpm runs the same cases but must skip exactly the three
+that apply to dpkg alone (dpkg's abort path and the two purges: rpm has
+no purge, and its erase is tested as a removal). It also installs, upgrades
+and uninstalls the MSI on a GitHub-hosted `windows-latest` runner, against
+a test console on the runner's loopback address, and checks there that
+the agent gives its state directory to Administrators; that, once
+`BUILTIN\Users` owns it, the one-liner's enrolled agent warns with the fix
+and keeps running, while the MSI's service stays stopped (and its exe,
+run with the service's command line, refuses with the fix) until the
+documented `icacls /setowner` makes it start; and that an enrollment into
+a directory `BUILTIN\Users` owns is refused with nothing written, the
+owner unchanged throughout.
+
+**The two SBOMs.** `f0-deception-agent.spdx.json` is made from the
+`agent/` directory: the Go module and its dependencies, and, since the
+packages are in `agent/bin` when it runs, the deb and rpm packages too.
+`f0-deception-agent-packages.spdx.json` is made from `agent/bin`, the files
+the release publishes: each deb and rpm, named by its file with its version
+and checksums, and the Go modules of each binary. The release fails when
+either is empty or the second does not name every deb and rpm. Neither
+catalogues the MSI (the generator has no MSI cataloguer) or looks inside a
+package: the binary in a package is the published binary, which both
+catalogue.
+
+**Reproducible, but for the MSI.** The deb and rpm are reproducible: their
+file times are `SOURCE_DATE_EPOCH`, the time of the tagged commit, and the
+rpm's build host is written as `localhost`, so one commit gives the same
+bytes. The MSI is not: wixl stamps each build with a new revision id and
+the time it ran. Nor is the MSI Authenticode-signed: the console's code
+signing signs `.exe` files only, and the release signs none. Its SHA-256 is
+in the signed manifest and `SHA256SUMS`, and the attestation covers it, as
+for every file. The release refuses a tag the MSI cannot version (a fourth
+number, or one over 255.255.65535) before it builds anything.
 
 This workflow has not been run with the real signing secret: the first
 tag will be its first run.
@@ -1844,6 +2018,48 @@ nobody assumes it is.
   and a target host that is the honeypot.
 - **The SSH library's own goroutines are outside the sensor's panic
   guard.** A panic there would stop the agent.
+- **Agent packages.** The MSI is not Authenticode-signed (the console's
+  code signing signs `.exe` files only) and not reproducible; its SHA-256
+  is in the signed manifest and `SHA256SUMS`. On Windows the agent does
+  not check the enrol file's access list, and the MSI never deletes the
+  file: the operator's tooling keeps it private and deletes it.
+  `SERVER` and `ENROLL_TOKEN_FILE` are not secure MSI properties, so they
+  take effect only for an install an administrator or SYSTEM runs. The
+  MSI cannot see an agent's state file before it installs (wixl has no
+  file search): it knows an enrolled host by the registry value
+  `HKLM\Software\f0_hpot\agent\Enrolled`, any value of which it takes
+  for enrolled, so a value left without the state makes it skip the
+  enrollment until it is uninstalled. A successful enrollment is not
+  rolled back when a later step of the MSI fails: the state and the
+  console's record stay (`docs/AGENT-GUIDE.md`, "Windows: the MSI"). The
+  one-line installer's `--install`
+  on a host the MSI installed replaces the MSI's service unchecked, and on
+  Linux one run by hand on a host the deb or rpm installed writes the
+  one-liner's unit over the packaged one, after which the package stands
+  aside (`docs/AGENT-GUIDE.md`, "Moving from a package to the one-liner").
+  The MSI a release publishes is inspected, not installed, before it is
+  published: CI installs a build of the same source, versioned `0.0.x`.
+  The MSI's service refuses a state directory another account owns, so a
+  host moved to it from the one-liner whose directory an administrator's
+  own account owns needs `icacls /setowner` first (CHANGELOG, upgrade
+  note 60). A deb
+  purge deletes the agent's state, and with it the record of the files
+  it wrote, which stay on the host (it warns and counts them first).
+- **The one-line installer's enrolled Windows agent only warns about its
+  state directory's owner.** When the owner of `%PROGRAMDATA%\f0-deception`
+  or its `keys` directory is not SYSTEM, Administrators or the agent's own
+  account, or cannot be read, the one-liner's agent, enrolled already and
+  not package-managed, logs a warning at each start (`warning: foreign
+  owner: ...` or `warning: owner could not be read: ...`, with the fix)
+  and keeps running; an enrollment and the packaged agent refuse. So a
+  self-update never stops a fleet whose directories an earlier release
+  left owned by the administrator who enrolled them; but a standard user
+  who owns such a directory keeps an owner's rights over it, the agent key
+  included, until an administrator acts on the warning, and a Windows
+  service's warnings go to no log an operator reads. Refusing this agent
+  too unless the owner is SYSTEM, its own account or a member of
+  `BUILTIN\Administrators` (which needs a group-membership lookup, and a
+  domain controller for a domain account) is a planned follow-up.
 - **Self-update compares with the running version only.** An agent
   applies any validly signed release whose version is higher than the one
   it runs, not only the latest, and it keeps no record of the highest
@@ -2170,6 +2386,10 @@ query and information classes the share answers are written from the
 specification, and `FSCTL_VALIDATE_NEGOTIATE_INFO` is covered by a unit
 test only); a client that starts with Kerberos; any client other than
 `xfreerdp3`, `smbclient` and OpenSSH; the agent's key store on Windows.
+For the agent packages: real systemd (the container tests stub
+`systemctl`), an arm64 install, the MSI on a Windows host other than CI's
+runner, and the MSI a release publishes (CI installs another build of the
+same source).
 For host writes and breadcrumbs: the writer's Go test suite ran on an
 isolated Windows machine as a test binary (140 passed, 1 skipped), with
 no enrolled agent. Not exercised: macOS (`/private` and APFS case
@@ -2223,6 +2443,17 @@ a group of hundreds; approval with the agent's own tests on Linux and with
 agents faked over HTTP, not on a Windows host. The agent's partial restart and its held
 values were exercised on Linux; on Windows the agent's packages were
 compiled and vetted (`GOOS=windows`), not run.
+For the agent packages: the deb and rpm were installed, upgraded, removed
+and purged in Debian 12 and Rocky Linux 9 containers with no network, with
+`systemctl` a stub that records its calls and a test console on the
+container's loopback address; real systemd never ran them. The arm64
+packages were inspected, never installed. The MSI was installed, upgraded
+and uninstalled on GitHub-hosted `windows-latest` runners only (a failed
+enrollment rolled back, the launch condition, an enrollment against a test
+console on the runner's loopback address, the service running with the
+recovery actions the agent set, a property-less upgrade, the move from an
+agent enrolled before), never on a real Windows host outside CI. There is
+no apt or dnf repository.
 
 ## How to verify
 
@@ -2317,6 +2548,10 @@ after the table names what has none. Run the API tests with
 | Every Semgrep rule can fail | `sh scripts/ci/semgrep-test.sh` (each rule's fixture through `semgrep --test`, then for each rule a violation written into a real directory it covers must fail the scan under that rule's id; a rule with no fixture or no canary fails the script) |
 | `SIGTERM` ends the API within 10 seconds with a clean database | `apps/api/src/shutdown.test.ts`: "SIGTERM ends the process within 10 seconds and leaves a clean database" |
 | The alert pipeline still survives outages, crashes and bursts | `node scripts/e2e/pipeline.mjs` (self-contained; 5 of 5) |
+| An enrollment goes to https or loopback only; the enrol file is refused when hostile or reachable by others; a packaged agent never updates itself and refuses `--install` and `--uninstall` | `agent/enrollserver_test.go`: `TestTheEnrolmentServerIsHTTPSOrLoopback`; `agent/enrollfile_test.go`: `TestReadEnrollFileRefusesAMalformedFile`, `TestReadEnrollFileRefusesAFileOthersMayReach`, `TestEnrollFileFlag`; `agent/main_test.go`: `TestAPackageManagedAgentNeverSelfUpdates`, `TestAPackageManagedAgentRefusesToInstallOrUninstall`; a flag given twice or an argument that is not a flag is refused, naming no value: `agent/flags_test.go`: `TestTheAgentsInvocationsParse`, `TestAFlagGivenTwiceIsRefused`, `TestAnArgumentThatIsNotAFlagIsRefused`, `TestMainRefusesARepeatedFlagOrAnExtraArgument`; `agent/enrollfile_test.go`: `TestEnrollFileFlag` (the MSI's command line enrols, and with `--install` or `--uninstall` appended is refused) |
+| No package carries a token, key, server address or enrollment command line, and each holds the release binary | from `agent/`: `sh packaging/in-container.sh inspect <packages>` (CI and the release) |
+| A deb and an rpm install, upgrade, remove and purge as documented, and leave the one-line installer's service alone | from `agent/`: `sh packaging/test-in-container.sh <package> "" <binary>` (CI: the amd64 deb and rpm, `systemctl` stubbed) |
+| The MSI enrolls only from its token file, rolls a failed enrollment back, and refuses the one-line installer's service | CI job `agent-msi` (`.github/workflows/ci.yml`, GitHub-hosted `windows-latest`) |
 | The claims above, sampled on a running stack: a password typed into a real agent's SSH sensor is in no stored event, incident read or `?q=` list, request the alert channels send (path, headers or body), MCP incident list (`list_incidents`), or database file (nor its WAL), and only an analyst's reveal returns it, audited with the operator's refusal; each stored secret (the webhook secret, the Elasticsearch password, the release key, the code-signing certificate and its passphrase, the vault value) is sealed in its own field and, but for the certificate, shown still in use (the HMAC, Basic auth, a signed manifest, reveal); the SSH banner carries one protocol prefix; an agent cannot report another's token (the alert names both) or re-enroll a host unasked; four truncated-RDP bytes neither stop the agent nor count a panic; a cross-site cookie write is refused; the API refuses to start without the master key, with its own message; `SIGTERM` exits 0 within 10 seconds; the built console raises no CSP violation, as an event or on the browser console, on every console page, a dialog and a toast; a password typed into the SSH sensor while the API is down is nowhere in the agent's state directory, spool included, and is revealed once the API is back, and after an agent restart before then the incident shows the entry lost, with the value nowhere | `node scripts/e2e/security.mjs` (self-contained; 13 of 13; needs the ssh client and Chromium) |
 
 **No automated check covers:**
@@ -2329,7 +2564,7 @@ after the table names what has none. Run the API tests with
   of an existing deployment on upgrade (exercised by hand, not in CI);
 - the Windows state-directory access list:
   `agent/internal/config/restrict_windows_test.go` runs only on Windows,
-  and CI has no Windows runner;
+  and CI's one Windows job installs the MSI and runs no Go test;
 - the release workflow, which has not yet run with the real signing
   secret;
 - the deployment's network exposure on a real host (what answers on
@@ -2340,7 +2575,7 @@ after the table names what has none. Run the API tests with
 - a cloud decoy's module applied in a live AWS account or Azure tenant,
   and an event a cloud sent ([Known limits](#known-limits));
 - an `ad_account` script run against a directory, and a `winlog` sensor on
-  a domain controller: CI has no Windows runner and no domain
+  a domain controller: CI runs no Go test on Windows and has no domain
   ([Known limits](#known-limits));
 - the incident group backfill on a production-size database, and a
   suppression against a real scanner ([Known limits](#known-limits));
