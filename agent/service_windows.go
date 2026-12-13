@@ -53,6 +53,7 @@ func (s *agentService) Execute(
 	status <- svc.Status{State: svc.Running, Accepts: accepted}
 	// Once the SCM has the running state: nothing delays the dispatcher.
 	ensureRecoveryActions()
+	ensureEnrolledMarker(s.state.Enrolled())
 
 	for {
 		select {

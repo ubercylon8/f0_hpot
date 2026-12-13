@@ -61,15 +61,17 @@
          install (and delete it on uninstall); its own earlier version is
          found by MajorUpgrade, and replaced.
 
-         The MSI cannot tell that a host holds an enrolled agent's state
+         The MSI cannot find an enrolled agent's state file
          (%PROGRAMDATA%\f0-deception\agent.yaml): wixl 0.106 has no
          DirectorySearch or FileSearch, the only way an MSI finds a file
-         before it installs. So on such a host (the one-line installer's
-         agent after its uninstall, an install of this package that was
-         removed, an agent enrolled by hand) it is installed without
-         SERVER, and the service started by hand, as the message says:
-         with SERVER the agent would enrol again, which the console refuses
-         for a host name it knows (the install then fails). -->
+         before it installs. It reads the enrolled marker instead (below),
+         which the agent itself writes once it runs as this package's
+         service. So on a host enrolled otherwise (the one-line installer's
+         agent after its uninstall, an agent enrolled by hand) it is
+         installed without SERVER and the service started by hand once, as
+         the message says; every later upgrade starts it. With SERVER the
+         agent would enrol again, which the console refuses for a host
+         name it knows (the install then fails). -->
     <Property Id="EXISTING_SERVICE_IMAGE">
       <RegistrySearch Id="ExistingService" Root="HKLM"
                       Key="SYSTEM\CurrentControlSet\Services\f0-deception-agent"
@@ -77,15 +79,15 @@
     </Property>
     <Condition Message="A service named f0-deception-agent exists that this package did not install. Run f0-deception-agent --uninstall (the agent's state is kept), install this package without SERVER, then run: sc start f0-deception-agent">Installed OR WIX_UPGRADE_DETECTED OR SAME_VERSION_INSTALLED OR NOT EXISTING_SERVICE_IMAGE</Condition>
 
-    <!-- Set when an earlier install of this package enrolled the agent and
-         started it. A major upgrade removes the earlier version (and its
-         service) first; this starts the new one again, without enrolling
-         it a second time. An agent enrolled otherwise is not known here
-         (see above): after an upgrade it starts at the next boot, or by
-         hand. -->
-    <Property Id="AGENT_ENROLLED_BY_MSI">
-      <RegistrySearch Id="EnrolledByMsi" Root="HKLM" Key="Software\f0_hpot\agent"
-                      Name="EnrolledByMsi" Type="raw" Win64="yes"/>
+    <!-- The enrolled marker, a DWORD 1: written by this package when it
+         enrols the agent, and by the enrolled agent at every start as this
+         package's service (enrolled_marker.go). A major upgrade removes the
+         earlier version (its service, and the marker's key) only after
+         this search: the new version starts the service again, without
+         enrolling it a second time. -->
+    <Property Id="AGENT_ENROLLED">
+      <RegistrySearch Id="Enrolled" Root="HKLM" Key="Software\f0_hpot\agent"
+                      Name="Enrolled" Type="raw" Win64="yes"/>
     </Property>
 
     <Directory Id="TARGETDIR" Name="SourceDir">
@@ -105,12 +107,17 @@
             <!-- No start here: an agent that is not enrolled cannot run. -->
             <ServiceControl Id="AgentServiceControl" Name="f0-deception-agent"
                             Stop="uninstall" Remove="uninstall" Wait="yes"/>
+            <!-- Name "-": the key, with the marker the agent may have
+                 written, is deleted when this package is removed (after
+                 its service is stopped). -->
+            <RegistryValue Root="HKLM" Key="Software\f0_hpot\agent" Name="-"
+                           Type="string" Value=""/>
           </Component>
-          <!-- Starts the service when this install enrolled the agent, or an
-               earlier one did. -->
+          <!-- Starts the service when this install enrols the agent, or
+               the marker says it is enrolled. -->
           <Component Id="AgentStart" Guid="9b2d4e61-7c3a-4f0e-b8d5-1e6a2c9f4b07" Win64="yes">
-            <Condition>(SERVER AND ENROLL_TOKEN_FILE) OR AGENT_ENROLLED_BY_MSI</Condition>
-            <RegistryValue Root="HKLM" Key="Software\f0_hpot\agent" Name="EnrolledByMsi"
+            <Condition>(SERVER AND ENROLL_TOKEN_FILE) OR AGENT_ENROLLED</Condition>
+            <RegistryValue Root="HKLM" Key="Software\f0_hpot\agent" Name="Enrolled"
                            Type="integer" Value="1" KeyPath="yes"/>
             <ServiceControl Id="AgentServiceStart" Name="f0-deception-agent"
                             Start="install" Wait="no"/>
@@ -128,13 +135,13 @@
          (ExeCommand), deferred and not impersonated, so it runs as SYSTEM once the exe is
          installed; its properties are formatted when the script is written.
          A non-zero exit fails the install (Return="check"). Not on a
-         repair, an uninstall, or a host an earlier install enrolled. -->
+         repair, an uninstall, or a host the marker says is enrolled. -->
     <CustomAction Id="Enroll" FileKey="AgentExeFile"
                   ExeCommand="--server &quot;[SERVER]&quot; --enroll-file &quot;[ENROLL_TOKEN_FILE]&quot;"
                   Execute="deferred" Impersonate="no" Return="check"/>
 
     <InstallExecuteSequence>
-      <Custom Action="Enroll" After="InstallFiles">SERVER AND ENROLL_TOKEN_FILE AND NOT Installed AND NOT AGENT_ENROLLED_BY_MSI AND NOT REMOVE</Custom>
+      <Custom Action="Enroll" After="InstallFiles">SERVER AND ENROLL_TOKEN_FILE AND NOT Installed AND NOT AGENT_ENROLLED AND NOT REMOVE</Custom>
     </InstallExecuteSequence>
   </Product>
 </Wix>

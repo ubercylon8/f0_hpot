@@ -121,8 +121,8 @@ has() {
 T=$(printf '\t')
 GUID_EXE='{3A9E7F10-4B2C-4D8E-A1F5-6C0B9D2E8F73}'
 GUID_START='{9B2D4E61-7C3A-4F0E-B8D5-1E6A2C9F4B07}'
-ENROLL_CONDITION='SERVER AND ENROLL_TOKEN_FILE AND NOT Installed AND NOT AGENT_ENROLLED_BY_MSI AND NOT REMOVE'
-START_CONDITION='(SERVER AND ENROLL_TOKEN_FILE) OR AGENT_ENROLLED_BY_MSI'
+ENROLL_CONDITION='SERVER AND ENROLL_TOKEN_FILE AND NOT Installed AND NOT AGENT_ENROLLED AND NOT REMOVE'
+START_CONDITION='(SERVER AND ENROLL_TOKEN_FILE) OR AGENT_ENROLLED'
 INSTALLER_SERVICE_CONDITION='Installed OR WIX_UPGRADE_DETECTED OR SAME_VERSION_INSTALLED OR NOT EXISTING_SERVICE_IMAGE'
 SAME_VERSION_CONDITION='Installed OR NOT SAME_VERSION_INSTALLED'
 UPGRADE_CODE='{6F3B1C2E-8D4A-4B7E-9C1F-2A5D0E7B3C41}'
@@ -167,12 +167,16 @@ has InstallExecuteSequence "InstallServices${T}VersionNT${T}5800"
 has InstallExecuteSequence "StartServices${T}VersionNT${T}5900"
 if rows Component | grep -q -v -x -F \
 	-e "AgentExe${T}${GUID_EXE}${T}INSTALLDIR${T}256${T}${T}AgentExeFile" \
-	-e "AgentStart${T}${GUID_START}${T}INSTALLDIR${T}260${T}${START_CONDITION}${T}$(rows Registry | cut -f1)"; then
+	-e "AgentStart${T}${GUID_START}${T}INSTALLDIR${T}260${T}${START_CONDITION}${T}$(rows Registry | grep -F "${T}Enrolled${T}" | cut -f1)"; then
 	problem "its Component table is not the one f0-deception-agent.wxs makes"
 fi
 [ "$(rows Component | wc -l)" -eq 2 ] || problem "its Component table does not hold exactly AgentExe and AgentStart"
-if ! rows Registry | grep -q -x -E "reg[0-9A-F]{32}${T}2${T}Software\\\\f0_hpot\\\\agent${T}EnrolledByMsi${T}#1${T}AgentStart" ||
-	[ "$(rows Registry | wc -l)" -ne 1 ]; then
+# The enrolled marker (written with AgentStart, and by the enrolled agent
+# itself, enrolled_marker.go), and its key deleted when AgentExe, always
+# installed, is removed: the agent's value goes with the package.
+if ! rows Registry | grep -q -x -E "reg[0-9A-F]{32}${T}2${T}Software\\\\f0_hpot\\\\agent${T}Enrolled${T}#1${T}AgentStart" ||
+	! rows Registry | grep -q -x -E "reg[0-9A-F]{32}${T}2${T}Software\\\\f0_hpot\\\\agent${T}-${T}${T}AgentExe" ||
+	[ "$(rows Registry | wc -l)" -ne 2 ]; then
 	problem "its Registry table is not the one f0-deception-agent.wxs makes"
 fi
 expect LaunchCondition \
@@ -188,10 +192,10 @@ expect Upgrade \
 	"${UPGRADE_CODE}${T}${product_version}${T}${product_version}${T}${T}770${T}${T}SAME_VERSION_INSTALLED"
 expect AppSearch \
 	"EXISTING_SERVICE_IMAGE${T}ExistingService" \
-	"AGENT_ENROLLED_BY_MSI${T}EnrolledByMsi"
+	"AGENT_ENROLLED${T}Enrolled"
 expect RegLocator \
 	"ExistingService${T}2${T}SYSTEM\\CurrentControlSet\\Services\\f0-deception-agent${T}ImagePath${T}18" \
-	"EnrolledByMsi${T}2${T}Software\\f0_hpot\\agent${T}EnrolledByMsi${T}18"
+	"Enrolled${T}2${T}Software\\f0_hpot\\agent${T}Enrolled${T}18"
 grep -q -x -F -e 'Template: x64;1033' "$scratch/summary information" || problem "it is not a 64-bit package (Template x64;1033)"
 if rows Property | cut -f1 | grep -q -x -E -e 'SERVER|ENROLL_TOKEN_FILE'; then
 	problem "its Property table gives SERVER or ENROLL_TOKEN_FILE a value: they come from the msiexec command line only"

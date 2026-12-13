@@ -321,6 +321,20 @@ jobs:
             @($text -split "`n" | Where-Object { $_ -match 'enrolment accepted' }).Count
           }
           $StateFile = Join-Path $env:ProgramData 'f0-deception\agent.yaml'
+          # The enrolled marker an upgrade reads to start the service; the
+          # agent writes it too, as the package's service (enrolled_marker.go).
+          $MarkerKey = 'HKLM:\Software\f0_hpot\agent'
+          function Get-Marker { (Get-ItemProperty -Path $MarkerKey -Name Enrolled -ErrorAction SilentlyContinue).Enrolled }
+          function Assert-Marker {
+            for ($i = 0; $i -lt 30; $i++) {
+              if ((Get-Marker) -eq 1) { Write-Host 'enrolled marker set'; return }
+              Start-Sleep -Seconds 1
+            }
+            throw 'the enrolled marker was not set within 30 s'
+          }
+          function Assert-NoMarker {
+            if (Test-Path $MarkerKey) { throw "the marker's key is there: $(Get-Item $MarkerKey | Out-String)" }
+          }
           '@ | Set-Content -Path (Join-Path $env:RUNNER_TEMP 'msi-helpers.ps1') -Encoding utf8
 
       # SERVER names a host under .test, which never resolves; the token file
@@ -377,6 +391,7 @@ jobs:
           $f = Get-FailureActions
           $f | Out-Host
           if ($f -match 'RESTART') { throw 'the MSI set recovery actions' }
+          Assert-NoMarker
           # Another build of this version: refused by name, the installed one kept.
           $log = Invoke-Msiexec 1603 'same-version.log' @('/i', "`"$MsiRebuild`"")
           if (-not (Select-String -Path $log -SimpleMatch 'Another build of this version of the f0_hpot deception agent is installed' -Quiet)) { throw 'the second build was refused, but not by name' }
@@ -415,12 +430,17 @@ jobs:
       # 2. An upgrade with no property at all, as a fleet upgrade runs: the
       #    major upgrade removes 0.0.0 and its service first; 0.0.1 starts
       #    the service again because 0.0.0 enrolled it, without enrolling.
-      # 3. An uninstall stops and removes it, and keeps the agent's state.
+      # 3. An uninstall stops and removes it and the enrolled marker, and
+      #    keeps the agent's state.
       # 4. The documented way onto a host that holds an agent's state the
       #    MSI did not make (wixl cannot search for the state file): the
       #    agent enrolled by its own exe, then the MSI installed without
-      #    SERVER (the service stays stopped), then `sc start`. No second
-      #    enrolment. The exe refuses http to a host that is not loopback.
+      #    SERVER (the service stays stopped), then `sc start` once; the
+      #    agent, as the service, writes the enrolled marker. The exe
+      #    refuses http to a host that is not loopback.
+      # 5. That host's upgrade with no property starts the service by the
+      #    marker, with no `sc start`; no second enrolment; the uninstall
+      #    removes the marker and keeps the state.
       - name: An enrolled agent — install with SERVER, upgrade, uninstall, a host enrolled before
         run: |
           . (Join-Path $env:RUNNER_TEMP 'msi-helpers.ps1')
@@ -450,6 +470,7 @@ jobs:
             if ((Get-Enrolments) -ne 1) { throw "the console accepted $(Get-Enrolments) enrolments, expected 1" }
             Assert-Registered '0.0.0' 'RUNNING'
             Assert-AgentSetRecoveryActions
+            Assert-Marker
 
             Write-Host '== 2. upgrade to 0.0.1 with no property'
             $log = Invoke-Msiexec 0 'enrol-upgrade.log' @('/i', "`"$MsiNext`"")
@@ -466,8 +487,9 @@ jobs:
             if (Test-Path (Join-Path $env:ProgramFiles 'f0_hpot')) { throw 'the install folder is left' }
             if (@(Get-Products).Count -ne 0) { throw 'the product is still registered' }
             if (-not (Test-Path $StateFile)) { throw 'the uninstall removed the state' }
+            Assert-NoMarker
             Get-TokenFileStamp $TokenFile | Out-Null
-            Write-Host 'service and exe removed; state and token file kept'
+            Write-Host 'service, exe and marker removed; state and token file kept'
 
             Write-Host '== 4. a host enrolled before the MSI'
             Remove-Item -Recurse -Force (Split-Path $StateFile)
@@ -486,15 +508,24 @@ jobs:
             if ((Get-Enrolments) -ne 2) { throw "the console accepted $(Get-Enrolments) enrolments, expected 2" }
             Invoke-Msiexec 0 'enrolled-host.log' @('/i', "`"$Msi`"") | Out-Null
             Assert-Registered '0.0.0'
+            Assert-NoMarker
             sc.exe start $env:SERVICE | Out-Host
             if ($LASTEXITCODE -ne 0) { throw "sc start: $LASTEXITCODE" }
             Assert-Registered '0.0.0' 'RUNNING'
             Assert-AgentSetRecoveryActions
+            Assert-Marker
+            Write-Host '== 5. that host upgraded to 0.0.1 with no property, no sc start'
+            $log = Invoke-Msiexec 0 'enrolled-host-upgrade.log' @('/i', "`"$MsiNext`"")
+            if (Select-String -Path $log -SimpleMatch 'Executing op: CustomActionSchedule(Action=Enroll' -Quiet) { throw 'the upgrade enrolled again' }
+            Select-String -Path $log -SimpleMatch 'Executing op: ServiceControl(,Name=f0-deception-agent,Action=1' | ForEach-Object { $_.Line } | Out-Host
+            Assert-Registered '0.0.1' 'RUNNING'
+            Assert-Marker
             if ((Get-Enrolments) -ne 2) { throw "the console accepted $(Get-Enrolments) enrolments, expected 2" }
-            Invoke-Msiexec 0 'enrolled-host-uninstall.log' @('/x', "`"$Msi`"") | Out-Null
+            Invoke-Msiexec 0 'enrolled-host-uninstall.log' @('/x', "`"$MsiNext`"") | Out-Null
             Assert-NoService
+            Assert-NoMarker
             if (-not (Test-Path $StateFile)) { throw 'the uninstall removed the state' }
-            Write-Host "no second enrolment ($(Get-Enrolments) in all); service removed, state kept"
+            Write-Host "no second enrolment ($(Get-Enrolments) in all); service and marker removed, state kept"
           } finally {
             Stop-Process -Id $console.Id -ErrorAction SilentlyContinue
             Write-Host 'fake console stopped'

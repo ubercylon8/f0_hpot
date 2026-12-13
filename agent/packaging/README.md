@@ -61,15 +61,17 @@ msiexec /x f0-deception-agent-1.2.3-windows-amd64.msi /qn
   agent does not check its ACL) and to remove: the MSI leaves it as it was. `SERVER` is https, or http only to this
   host's loopback address (the agent refuses any other, as every enrolment does).
 - An upgrade (a later version's `msiexec /i`, with no property) replaces the earlier one and starts the service again
-  when an earlier install of this package enrolled it (`HKLM\Software\f0_hpot\agent\EnrolledByMsi`), without
-  enrolling a second time. Enrolment runs on a first install only, never on a repair. Another build of the same
+  when the host's agent is enrolled, without enrolling a second time. It knows by the enrolled marker
+  `HKLM\Software\f0_hpot\agent\Enrolled` (DWORD 1), which the MSI writes when it enrols the agent and the enrolled
+  agent writes at every start as this package's service (`--package-managed`); uninstall deletes the key. It is the
+  one thing the agent writes outside its state directory, a registry value, not a file. Enrolment runs on a first install only, never on a repair. Another build of the same
   version (a new ProductCode: wixl builds are not reproducible) is refused, saying so.
 - **A host that already holds an agent's state** (`%PROGRAMDATA%\f0-deception\agent.yaml`: the one-line installer's
-  agent after `--uninstall`, an install of this package that was removed, an agent enrolled by hand) is not recognised:
-  wixl 0.106 has no `DirectorySearch`/`FileSearch`, the only way an MSI finds a file before it installs. On such a
-  host install the MSI **without** `SERVER` and start the service by hand, `sc start f0-deception-agent` (or let the
-  next boot start it). With `SERVER` the agent would enrol again, which the console refuses for a host name it knows
-  (the install fails with 1603). An upgrade of an agent this package did not enrol leaves it stopped until then too.
+  agent after `--uninstall`, an agent enrolled by hand) is not recognised at the first install: wixl 0.106 has no
+  `DirectorySearch`/`FileSearch`, the only way an MSI finds a file before it installs. On such a host install the MSI
+  **without** `SERVER` and start the service by hand once, `sc start f0-deception-agent` (or let the next boot start
+  it). The agent then writes the enrolled marker, so every later upgrade starts it. With `SERVER` the agent would
+  enrol again, which the console refuses for a host name it knows (the install fails with 1603).
 - The service of the one-line installer (`f0-deception-agent --install`) has the same name: the MSI refuses that host
   (a launch condition) and says what to run: `--uninstall`, this package without `SERVER`, `sc start`.
 - Uninstall stops and removes the service and the exe; the state in `%PROGRAMDATA%\f0-deception` is kept.
@@ -83,7 +85,9 @@ The `agent-msi` job of CI installs it on a GitHub-hosted `windows-latest` runner
 launch condition, an install without `SERVER`, an upgrade, an uninstall; then, against `fakeconsole.go` on the
 runner's loopback address, an enrolling install (the service running, the recovery actions the agent set, the token
 file left as it was), an upgrade with no property that starts it again without enrolling again, an uninstall that
-keeps the state, and the way onto a host enrolled before (the exe enrols, the MSI without `SERVER`, `sc start`).
+keeps the state and removes the marker, and the way onto a host enrolled before (the exe enrols, the MSI without
+`SERVER`, `sc start` once, the marker the agent writes), then that host's upgrade with no property, which starts the
+service with no `sc start`.
 
 ## Testing
 
