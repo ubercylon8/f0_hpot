@@ -5,9 +5,11 @@
 /**
  * f0_deception MCP server: management + triage tools for LLM clients.
  *
- * Scope is deliberately limited (no destructive operations beyond token
- * revocation): create/list/get/revoke tokens, list/get incidents, list
- * agents, platform stats.
+ * Scope is deliberately limited: create, list and tag tokens; list, read
+ * and acknowledge incidents and incident groups; read agents, agent groups,
+ * breadcrumbs, suppressions, coverage and platform stats. Nothing that
+ * reduces detection: no tool revokes or deletes a token, changes a sensor or
+ * a suppression, reveals a secret or decides an agent's approval.
  *
  * Transport: stdio by default, acting with F0_API_TOKEN. Set F0_MCP_HTTP=1
  * for streamable HTTP on F0_MCP_HOST (default 127.0.0.1) : F0_MCP_PORT
