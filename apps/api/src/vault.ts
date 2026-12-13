@@ -38,6 +38,13 @@ import { aadFor, SealError, type Sealer } from "./sealing.js";
 
 /** Requests to POST /incidents/:id/reveal one principal may make a minute. */
 export const REVEALS_PER_MINUTE = 30;
+/**
+ * The longest a lost entry may say its value was: the 128 KiB body limit of
+ * POST /api/v1/incidents bounds any value really captured. An agent's lost
+ * entry over it is dropped, not capped: a length no report could have
+ * carried is no fact to keep.
+ */
+export const MAX_LOST_LENGTH = 128 * 1024;
 /** Rows the backfill reads (and rewrites) in one pass. */
 export const VAULT_BACKFILL_BATCH = 500;
 /** `pipeline_state` key holding the backfill's progress. */
@@ -54,9 +61,10 @@ const capturedListSchema = z.array(capturedEntrySchema);
  * The `captured` list a sender may supply, kept before splitCaptured at
  * ingest, on a copy. A report made with an agent key (`fromAgent`) keeps
  * the valid entries marked `lost: true` whose name is in
- * CAPTURED_CREDENTIAL_FIELDS, the first per name, as `{ name, length, lost:
- * true }`; every other entry, and the whole list from any other sender (the
- * gateway, the admin token, a console key), is dropped. An event without a
+ * CAPTURED_CREDENTIAL_FIELDS and whose length is at most MAX_LOST_LENGTH,
+ * the first per name, as `{ name, length, lost: true }`; every other entry,
+ * and the whole list from any other sender (the gateway, the admin token, a
+ * console key), is dropped. An event without a
  * `captured` key comes back as it is.
  *
  * A lost entry says only that the agent captured a value of that length and
@@ -75,7 +83,7 @@ export function acceptSentCaptured(event: Record<string, unknown>, fromAgent: bo
     const entry = capturedEntrySchema.safeParse(item);
     if (!entry.success || entry.data.lost !== true) continue;
     const { name, length } = entry.data;
-    if (!listed.has(name) || kept.has(name)) continue;
+    if (!listed.has(name) || length > MAX_LOST_LENGTH || kept.has(name)) continue;
     kept.set(name, { name, length, lost: true });
   }
   if (kept.size > 0) out["captured"] = [...kept.values()];

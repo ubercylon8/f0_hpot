@@ -17,7 +17,7 @@ import { SEALED_COLUMNS, scrubPending } from "./sealed-columns.js";
 import { SEALED_PREFIX } from "./sealing.js";
 import { buildServer } from "./server.js";
 import { agentEvent, agentFixture, bearer, makeKey } from "./test-helpers.js";
-import { backfillVault, REVEALS_PER_MINUTE, splitCaptured, VAULT_BACKFILL_BATCH } from "./vault.js";
+import { backfillVault, MAX_LOST_LENGTH, REVEALS_PER_MINUTE, splitCaptured, VAULT_BACKFILL_BATCH } from "./vault.js";
 
 // ---------------------------------------------------------------------------
 // Fixtures. Passwords and keys are built at run time: the repository is
@@ -546,6 +546,28 @@ describe("ingest", () => {
     expect(res.statusCode, res.body).toBe(201);
     const [row] = allRows(b.db, "incidents") as { event: string }[];
     expect(JSON.parse(row?.event ?? "null").captured).toEqual([{ name: "hashcat", length: 7, lost: true }]);
+  });
+
+  it("a lost entry longer than any report could carry is dropped, one at the limit kept", async () => {
+    expect(MAX_LOST_LENGTH).toBe(128 * 1024);
+    const b = await start();
+    const agent = await agentFixture(b.app, { admin });
+    const tokenId = await agent.sensorToken();
+    const res = await agent.report({
+      tokenId,
+      severity: "high",
+      event: {
+        ...sshEventWithout(tokenId),
+        captured: [
+          { name: "password", length: MAX_LOST_LENGTH + 1, lost: true },
+          { name: "password", length: 2 ** 53 - 1, lost: true },
+          { name: "hashcat", length: MAX_LOST_LENGTH, lost: true },
+        ],
+      },
+    });
+    expect(res.statusCode, res.body).toBe(201);
+    const [row] = allRows(b.db, "incidents") as { event: string }[];
+    expect(JSON.parse(row?.event ?? "null").captured).toEqual([{ name: "hashcat", length: MAX_LOST_LENGTH, lost: true }]);
   });
 
   it("a lost entry with its value present is the value's: its length, not lost", async () => {
