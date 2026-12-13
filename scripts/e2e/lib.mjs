@@ -346,33 +346,81 @@ export function uniqueHostname(base) {
 }
 
 /**
- * Enroll an agent named `hostname` through the API, with the enrollment
- * token the console itself shows (GET /agent-bootstrap). Enrollment is
- * limited to 10 a minute per address: a 429 waits out Retry-After, at most
- * twice (fetchPaced). Answers `{ agentId, agentKey, reenrolled }`; `reenrolled`
- * is true when the enrollment replaced an enrolled agent's key (200).
+ * Enroll an agent named `hostname` through the API, with `enrollmentToken`,
+ * by default the one the console itself shows (GET /agent-bootstrap).
+ * Enrollment is limited to 10 a minute per address: a 429 waits out
+ * Retry-After, at most twice (fetchPaced). Answers `{ agentId, agentKey,
+ * reenrolled, approval }`; `reenrolled` is true when the enrollment replaced
+ * an enrolled agent's key (200); `approval` is `pending` under a token that
+ * holds its agents for approval, else `approved`.
  */
-export async function enrollAgent(hostname) {
-  const { enrollmentToken } = await apiJson("/api/v1/agent-bootstrap");
-  if (!enrollmentToken) throw new Error("the API has no F0_ENROLLMENT_TOKEN");
+export async function enrollAgent(hostname, enrollmentToken = null) {
+  const token = enrollmentToken ?? (await apiJson("/api/v1/agent-bootstrap")).enrollmentToken;
+  if (!token) throw new Error("the API has no F0_ENROLLMENT_TOKEN");
   const res = await fetchPaced(
     `${API}/api/v1/agent/enroll`,
     {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ enrollment_token: enrollmentToken, hostname, platform: "linux/amd64", version: "1.4.2" }),
+      body: JSON.stringify({ enrollment_token: token, hostname, platform: "linux/amd64", version: "1.4.2" }),
     },
     10,
   );
   if (!res.ok) throw new Error(`enroll ${hostname}: ${res.status} ${await res.text()}`);
   const body = await res.json();
-  return { agentId: body.agent_id, agentKey: body.agent_key, reenrolled: res.status === 200 };
+  return { agentId: body.agent_id, agentKey: body.agent_key, reenrolled: res.status === 200, approval: body.approval };
 }
 
 /**
- * Add a sensor of `kind` to the agent, keeping the ones it has (the API
- * replaces the whole set), and answer the token id the API provisioned for
- * it. Saving the set resets every sensor's reported state to unknown.
+ * A managed enrollment token made with the suite key: `approval` is
+ * `required` (its agents wait for approval, the API's default) or `auto`.
+ * Answers `{ id, token }`; the token is shown only now.
+ */
+export async function createEnrollmentToken(label, approval = "required") {
+  const { id, token } = await apiJson("/api/v1/enrollment-tokens", {
+    method: "POST",
+    body: JSON.stringify({ label, approval }),
+  });
+  return { id, token };
+}
+
+/** The agent's `sensorsVersion` as the fleet summary gives it (`GET /agents?view=summary`). */
+export async function sensorsVersionOf(agentId) {
+  const row = (await apiJson("/api/v1/agents?view=summary")).find((a) => a.id === agentId);
+  if (!row) throw new Error(`agent ${agentId} not in the fleet summary`);
+  return row.sensorsVersion;
+}
+
+/**
+ * Save the agent's own sensors (PUT /agents/:id/sensors) as a console that
+ * loaded them now: from the agent's current `sensorsVersion`. A sensor that
+ * names its `id` is kept (and keeps running on the agent when unchanged).
+ * Answers the API's reply (`{ ok, sensorsVersion }`).
+ */
+export async function saveSensors(agentId, sensors) {
+  const sensorsVersion = await sensorsVersionOf(agentId);
+  return apiJson(`/api/v1/agents/${agentId}/sensors`, {
+    method: "PUT",
+    body: JSON.stringify({ sensors, sensorsVersion }),
+  });
+}
+
+/** The port each listening kind binds when its config names none (shared SENSOR_DEFAULT_PORTS). */
+const DEFAULT_PORTS = { ssh: 2222, http_login: 8081, smb: 445, rdp: 3389 };
+
+/** The port an enabled sensor binds, or null (a kind that listens on none, a disabled one). */
+function boundPort(s) {
+  if (!s.enabled || !(s.kind in DEFAULT_PORTS)) return null;
+  const p = Number(s.config?.port);
+  return Number.isInteger(p) && p >= 1 && p <= 65535 ? p : DEFAULT_PORTS[s.kind];
+}
+
+/**
+ * Add a sensor of `kind` to the agent, keeping its own (the API replaces
+ * the whole set; each kept one names its id), and answer the token id the
+ * API provisioned for it. Two enabled sensors never share a port (the API
+ * refuses it, 400 port_clash): when the kind's default port is taken, the
+ * new one listens on a free port from 20000 up.
  */
 export async function assignSensor(agentId, kind) {
   const find = async () => {
@@ -380,15 +428,24 @@ export async function assignSensor(agentId, kind) {
     if (!agent) throw new Error(`agent ${agentId} not listed`);
     return agent;
   };
-  const before = (await find()).sensors;
-  const kept = new Set(before.map((s) => s.config.token_id));
+  const before = await find();
+  const own = before.sensors.filter((s) => !s.groupId);
+  const kept = new Set(before.sensors.map((s) => s.config.token_id));
+  const taken = new Set(before.sensors.map(boundPort).filter((p) => p !== null));
+  let config = {};
+  if (kind in DEFAULT_PORTS && taken.has(DEFAULT_PORTS[kind])) {
+    let port = 20000;
+    while (taken.has(port)) port++;
+    config = { port };
+  }
   await apiJson(`/api/v1/agents/${agentId}/sensors`, {
     method: "PUT",
     body: JSON.stringify({
       sensors: [
-        ...before.map((s) => ({ kind: s.kind, enabled: s.enabled, config: s.config })),
-        { kind, enabled: true, config: {} },
+        ...own.map((s) => ({ id: s.id, kind: s.kind, enabled: s.enabled, config: s.config })),
+        { kind, enabled: true, config },
       ],
+      sensorsVersion: before.sensorsVersion,
     }),
   });
   const added = (await find()).sensors.find((s) => s.kind === kind && !kept.has(s.config.token_id));

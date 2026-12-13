@@ -9,6 +9,12 @@
  * its error, running with its panics, unknown before any report), "Allow
  * re-enrollment" and the window it opens, and the BUILT console's Agents
  * page under the deployment's Content-Security-Policy (see audit-ui.mjs).
+ * Fleet policy: a new enrollment token holds its agents for approval; a
+ * held agent is listed under Waiting for approval and given nothing; Reject
+ * counts the breadcrumbs it would leave; Approve from a session past the
+ * step-up window asks for the key; two tabs saving one agent's sensors (the
+ * second refused, its edit kept, no save until the current sensors are
+ * loaded); the persona warning; a group's sensor read-only in the editor.
  *
  * Needs the demo stack with F0_AGENT_RELEASE_DIR populated (make -C agent
  * release) and F0_ENROLLMENT_TOKEN set on the API.
@@ -23,8 +29,10 @@ import os from "node:os";
 import path from "node:path";
 import { guard, killTree, makeTempDir } from "./stack.mjs";
 import {
+  API,
   CONSOLE,
   KEY,
+  agentBeat,
   agentHeartbeat,
   answerStepUp,
   apiJson,
@@ -37,6 +45,8 @@ import {
   loginPage,
   makeReporter,
   requireKey,
+  saveSensors,
+  sensorsVersionOf,
   signedInContext,
   uniqueHostname,
   waitForRateBudget,
@@ -133,11 +143,36 @@ const SHARE_HOST = uniqueHostname("e2e-share");
 const extraAgents = [];
 const extraTokens = [];
 
+// Fleet policy: an agent held for approval (approved late in the run, from a
+// session past the step-up window), one rejected while it holds a
+// breadcrumb, one two tabs edit, one whose sensors would show two operating
+// systems, one in a group.
+const PEND_HOST = uniqueHostname("e2e-pending");
+const REJECT_HOST = uniqueHostname("e2e-reject");
+const TWO_TABS_HOST = uniqueHostname("e2e-twotabs");
+const PERSONA_HOST = uniqueHostname("e2e-persona");
+const GROUPED_HOST = uniqueHostname("e2e-grouped");
+const HOLD_LABEL = `e2e-hold-${RUN}`;
+const GROUP_NAME = `e2e group ${RUN}`;
+/** The holding token made through the dialog, and the agent it enrolled. */
+const held = { tokenId: null, token: null, agent: null };
+const extraGroups = [];
+const extraEnrollTokens = [];
+/** How long a session's key confirmation lasts (the API's step-up window). */
+const STEP_UP_WINDOW_MS = 5 * 60_000;
+
+/** The console's save of `agentId`'s sensors. */
+const sensorsPut = (req, agentId) => req.method() === "PUT" && new URL(req.url()).pathname === `/api/v1/agents/${agentId}/sensors`;
+
 const seeded = await seed();
 const states = await seedSensorStates();
 const browser = await launchBrowser();
 const page = await loginPage(browser);
 watch429(page.context());
+// A session left alone until the approve check, by then past the step-up window.
+const staleCtx = await signedInContext(browser);
+watch429(staleCtx);
+const staleSince = Date.now();
 let csp = null;
 try {
   await page.goto(`${CONSOLE}/agents`);
@@ -425,19 +460,14 @@ try {
   await check("the sensor editor keeps keys it does not show", async () => {
     const agent = await enrollAgent(KEEP_HOST);
     extraAgents.push(agent);
-    await apiJson(`/api/v1/agents/${agent.agentId}/sensors`, {
-      method: "PUT",
-      body: JSON.stringify({
-        sensors: [
-          { kind: "ssh", enabled: true, config: { port: 12201, banner: "SSH-2.0-OpenSSH_9.6p1" } },
-          {
-            kind: "http_login",
-            enabled: true,
-            config: { port: 12202, alert_on_get: true, app_name: "Intranet", content: "<p>sign in</p>", e2e_unknown: RUN },
-          },
-        ],
-      }),
-    });
+    await saveSensors(agent.agentId, [
+      { kind: "ssh", enabled: true, config: { port: 12201, banner: "SSH-2.0-OpenSSH_9.6p1" } },
+      {
+        kind: "http_login",
+        enabled: true,
+        config: { port: 12202, alert_on_get: true, app_name: "Intranet", content: "<p>sign in</p>", e2e_unknown: RUN },
+      },
+    ]);
     await page.reload();
     await row(page, KEEP_HOST).click();
     const drawer = page.getByRole("dialog");
@@ -448,7 +478,8 @@ try {
     const banner = drawer.getByRole("textbox", { name: "sensor 1 banner", exact: true });
     if ((await banner.inputValue()) !== "SSH-2.0-OpenSSH_9.6p1") throw new Error("the stored banner is not shown");
     await banner.fill("SSH-2.0-é");
-    await drawer.getByText("banner must be 1 to 200 printable ASCII characters", { exact: true }).waitFor();
+    // At the field (first), and again in the list of what blocks the save.
+    await drawer.getByText("banner must be 1 to 200 printable ASCII characters", { exact: true }).first().waitFor();
     if (!(await drawer.getByRole("button", { name: "save & deploy" }).isDisabled())) throw new Error("save is enabled with a bad banner");
     await banner.fill("SSH-2.0-OpenSSH_9.6p1");
     await drawer.getByRole("textbox", { name: "sensor 1 port", exact: true }).fill("12203");
@@ -515,7 +546,8 @@ try {
     if (await save.isDisabled()) throw new Error("save is disabled with 16 good files");
     const name = drawer.getByRole("textbox", { name: "file 2 name" });
     await name.fill("a/b");
-    await drawer.getByText('file 2, name: none of \\ / : * ? " < > |', { exact: true }).waitFor();
+    // At the field (first), and again in the list of what blocks the save.
+    await drawer.getByText('file 2, name: none of \\ / : * ? " < > |', { exact: true }).first().waitFor();
     if ((await name.getAttribute("aria-invalid")) !== "true") throw new Error("the name is not marked invalid");
     const describedBy = (await name.getAttribute("aria-describedby")) ?? "";
     const described = await page.evaluate(
@@ -584,10 +616,11 @@ try {
     await drawer.getByRole("combobox", { name: "file 2 source" }).selectOption("token");
     await drawer.getByText("its bytes are sent to this agent's sensor", { exact: false }).waitFor();
     // Until a token is chosen, the row says so and nothing saves.
-    await drawer.getByText("file 2: choose a token", { exact: true }).waitFor();
+    // At the row (first), and again in the list of what blocks the save.
+    await drawer.getByText("file 2: choose a token", { exact: true }).first().waitFor();
     await drawer.getByRole("combobox", { name: "file 2 token" }).click();
     await page.getByRole("option", { name: `word_doc · ${memo}` }).click();
-    await drawer.getByText("file 2: choose a token", { exact: true }).waitFor({ state: "detached" });
+    await drawer.getByText("file 2: choose a token", { exact: true }).first().waitFor({ state: "detached" });
     await drawer.getByRole("button", { name: "save & deploy" }).click();
     await page.waitForSelector("text=Sensor config deployed");
     await page.keyboard.press("Escape");
@@ -623,6 +656,9 @@ try {
     if (agent?.sensors.some((x) => x.kind === "winlog")) throw new Error("a winlog sensor was saved");
   });
 
+  // The sensor editor checks above read the token list page by page: let the window refill.
+  await waitForRateBudget();
+
   await check("a cloud decoy not armed is saved as a file's token, and the editor says it is not sent until armed", async () => {
     const memo = `e2e-decoy-cloud-${RUN}`;
     const tok = await apiJson("/api/v1/tokens", { method: "POST", body: JSON.stringify({ type: "aws_keys", memo }) });
@@ -653,6 +689,254 @@ try {
       await drawer.getByRole("button", { name: "close editor" }).click({ timeout: 2000 }).catch(() => {});
       await page.keyboard.press("Escape");
     }
+  });
+
+  // ---- fleet policy --------------------------------------------------------
+  await waitForRateBudget();
+
+  await check("a new enrollment token holds its agents by default; its agent is listed under Waiting for approval and given nothing", async () => {
+    await page.reload();
+    await page.getByRole("button", { name: "Add agent" }).click();
+    const dialog = page.getByRole("dialog");
+    await dialog.waitFor();
+    const choice = dialog.getByRole("combobox", { name: "Approval" });
+    const chosen = ((await choice.textContent()) ?? "").trim();
+    if (chosen !== "Hold for approval") throw new Error(`the approval choice reads "${chosen}"`);
+    await dialog.getByPlaceholder("label (e.g. dmz-host-01 install)").fill(HOLD_LABEL);
+    const posted = page.waitForResponse(
+      (r) => new URL(r.url()).pathname === "/api/v1/enrollment-tokens" && r.request().method() === "POST",
+    );
+    await dialog.getByRole("button", { name: "create token" }).click();
+    const res = await posted;
+    const sent = res.request().postDataJSON();
+    if (sent.approval !== "required") throw new Error(`the create sent approval ${JSON.stringify(sent.approval)}`);
+    const made = await res.json();
+    held.tokenId = made.id;
+    held.token = made.token;
+    extraEnrollTokens.push(made.id);
+    await dialog.getByText("Agents it enrolls wait for approval on this page.").waitFor();
+    const tokRow = dialog.locator("div.flex.items-center.gap-3", { hasText: HOLD_LABEL });
+    await tokRow.getByTestId("enrollment-token-approval").getByText("holds for approval", { exact: true }).waitFor();
+    await page.keyboard.press("Escape");
+    const listed = (await apiJson("/api/v1/enrollment-tokens")).find((t) => t.id === held.tokenId);
+    if (listed?.approval !== "required") throw new Error(`the API lists the token with approval ${JSON.stringify(listed?.approval)}`);
+
+    // An agent it enrolls waits: a sensor saved for it is not sent.
+    held.agent = await enrollAgent(PEND_HOST, held.token);
+    extraAgents.push(held.agent);
+    if (held.agent.approval !== "pending") throw new Error(`enrolled ${JSON.stringify(held.agent.approval)}, not pending`);
+    await saveSensors(held.agent.agentId, [{ kind: "ssh", enabled: true, config: { port: 12301 } }]);
+    const beat = await agentBeat(held.agent);
+    if (beat.approval !== "pending" || beat.sensors.length !== 0) {
+      throw new Error(`the waiting agent's heartbeat: approval ${beat.approval}, ${beat.sensors.length} sensor(s)`);
+    }
+    await page.reload();
+    const waiting = page.getByTestId("pending-approval").getByTestId("pending-agent").filter({ hasText: PEND_HOST });
+    await waiting.waitFor();
+    // Enrolled with: the token's label.
+    await waiting.getByText(HOLD_LABEL, { exact: true }).waitFor();
+    await page.locator("tr", { hasText: PEND_HOST }).filter({ has: page.getByTestId("agent-pending") }).waitFor();
+  });
+
+  await check("Reject on a waiting agent that holds a breadcrumb counts it before confirming, then deletes the agent", async () => {
+    // Planted while approved; then re-enrolled under the holding token, it waits holding the breadcrumb.
+    const agent = await enrollAgent(REJECT_HOST);
+    extraAgents.push(agent);
+    await agentBeat(agent);
+    const target = (await apiJson("/api/v1/agents")).find((a) => a.id === states.reporting.agentId);
+    const tokenId = target?.sensors.find((s) => s.kind === "ssh")?.config.token_id;
+    if (!tokenId) throw new Error("the target agent has no ssh token");
+    await apiJson(`/api/v1/agents/${agent.agentId}/breadcrumbs`, {
+      method: "POST",
+      body: JSON.stringify({
+        kind: "credentials_note",
+        path: `/home/alice/notes/e2e-reject-${RUN}.txt`,
+        target: { agentId: states.reporting.agentId, tokenId },
+      }),
+    });
+    await apiJson(`/api/v1/agents/${agent.agentId}/reenroll`, { method: "POST" });
+    const again = await enrollAgent(REJECT_HOST, held.token);
+    if (!again.reenrolled || again.approval !== "pending") {
+      throw new Error(`the re-enrollment answered ${JSON.stringify({ reenrolled: again.reenrolled, approval: again.approval })}`);
+    }
+    await page.reload();
+    const waiting = page.getByTestId("pending-agent").filter({ hasText: REJECT_HOST });
+    await waiting.getByRole("button", { name: "Reject", exact: true }).click();
+    const confirm = waiting.getByTestId("reject-agent-confirm");
+    await confirm.getByText("Reject deletes this agent; the host keeps its files.", { exact: true }).waitFor();
+    await confirm
+      .getByTestId("reject-agent-breadcrumbs")
+      .getByText(
+        "1 breadcrumb not yet retired: rejecting leaves its file on the host, and a pending agent is sent no removal, so it can then be removed only there, by hand.",
+        { exact: true },
+      )
+      .waitFor();
+    if (!(await apiJson("/api/v1/agents")).some((a) => a.id === agent.agentId)) throw new Error("the agent is gone before the confirm");
+    await confirm.getByRole("button", { name: "confirm reject", exact: true }).click();
+    await page.getByText("agent rejected; 1 breadcrumb file left on its host: see Breadcrumbs", { exact: true }).waitFor();
+    await waiting.waitFor({ state: "detached" });
+    if ((await apiJson("/api/v1/agents")).some((a) => a.id === agent.agentId)) throw new Error("the rejected agent is still listed");
+    const hb = await fetchPaced(`${API}/api/v1/agent/heartbeat`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${again.agentKey}`, "x-agent-id": again.agentId },
+      body: JSON.stringify({ agent_id: again.agentId }),
+    });
+    if (hb.status !== 410) throw new Error(`the rejected agent's heartbeat: ${hb.status}, not 410`);
+  });
+
+  await check("two tabs edit one agent: the save sends ids and version; the later one is refused, its edit kept and unsendable until the current sensors are loaded", async () => {
+    const agent = await enrollAgent(TWO_TABS_HOST);
+    extraAgents.push(agent);
+    await saveSensors(agent.agentId, [{ kind: "ssh", enabled: true, config: { port: 12401 } }]);
+    const stored = (await apiJson("/api/v1/agents")).find((a) => a.id === agent.agentId);
+    const sshId = stored?.sensors[0]?.id;
+    const v0 = stored?.sensorsVersion;
+    if (!sshId || typeof v0 !== "number") throw new Error("the agent's sensor or version is not listed");
+    const pageB = await page.context().newPage();
+    pageB.setDefaultTimeout(10_000);
+    try {
+      const openEditor = async (p) => {
+        await p.goto(`${CONSOLE}/agents`);
+        await row(p, TWO_TABS_HOST).click();
+        const drawer = p.getByRole("dialog");
+        await drawer.getByRole("button", { name: "edit sensors" }).click();
+        return drawer;
+      };
+      const drawerA = await openEditor(page);
+      const drawerB = await openEditor(pageB);
+      // Tab A saves first: the sensor's id and the version it loaded go with it.
+      await drawerA.getByRole("textbox", { name: "sensor 1 port", exact: true }).fill("12402");
+      const putA = page.waitForRequest((r) => sensorsPut(r, agent.agentId));
+      await drawerA.getByRole("button", { name: "save & deploy" }).click();
+      const sentA = (await putA).postDataJSON();
+      if (sentA.sensorsVersion !== v0 || sentA.sensors?.[0]?.id !== sshId) {
+        throw new Error(`tab A sent version ${sentA.sensorsVersion} (loaded ${v0}) and id ${sentA.sensors?.[0]?.id}`);
+      }
+      await page.waitForSelector("text=Sensor config deployed");
+      const v1 = await sensorsVersionOf(agent.agentId);
+      if (v1 !== v0 + 1) throw new Error(`the version is ${v1} after tab A's save, from ${v0}`);
+
+      // Tab B, opened before it, adds an rdp sensor and saves: refused, its edit kept.
+      await drawerB.getByRole("button", { name: "+ add sensor" }).click();
+      await drawerB.getByRole("combobox", { name: "sensor 2 kind" }).selectOption("rdp");
+      await drawerB.getByRole("textbox", { name: "sensor 2 port", exact: true }).fill("12403");
+      const putB = pageB.waitForResponse((r) => sensorsPut(r.request(), agent.agentId));
+      await drawerB.getByRole("button", { name: "save & deploy" }).click();
+      const resB = await putB;
+      if (resB.status() !== 409 || resB.request().postDataJSON().sensorsVersion !== v0) {
+        throw new Error(`tab B's save answered ${resB.status()} (sent version ${resB.request().postDataJSON().sensorsVersion})`);
+      }
+      const changed = drawerB.getByTestId("sensors-changed");
+      await changed
+        .getByText(
+          "Someone changed this agent's sensors since you opened them. Your edit is kept here: load the current sensors to start again from them.",
+          { exact: true },
+        )
+        .waitFor();
+      if ((await drawerB.getByRole("combobox", { name: "sensor 2 kind" }).inputValue()) !== "rdp") throw new Error("tab B's added row is gone");
+      if ((await drawerB.getByRole("textbox", { name: "sensor 1 port", exact: true }).inputValue()) !== "12401") {
+        throw new Error("tab B's form changed before it loaded the current sensors");
+      }
+      if (!(await drawerB.getByRole("button", { name: "save & deploy" }).isDisabled())) throw new Error("the stale editor can save");
+      const now = (await apiJson("/api/v1/agents")).find((a) => a.id === agent.agentId);
+      if (now?.sensors.length !== 1 || now.sensors[0]?.config.port !== 12402 || now.sensorsVersion !== v1) {
+        throw new Error(`tab B's refused save changed the agent: ${JSON.stringify(now?.sensors.map((s) => [s.kind, s.config.port]))}`);
+      }
+      // "Load current sensors", confirmed, brings tab A's port and drops the typed row.
+      await changed.getByRole("button", { name: "Load current sensors", exact: true }).click();
+      await changed.getByRole("button", { name: "confirm — replaces your edit here", exact: true }).click();
+      await changed.waitFor({ state: "detached" });
+      if ((await drawerB.getByRole("textbox", { name: "sensor 1 port", exact: true }).inputValue()) !== "12402") {
+        throw new Error("the loaded form does not hold tab A's port");
+      }
+      if ((await drawerB.getByRole("combobox", { name: "sensor 2 kind" }).count()) !== 0) throw new Error("the typed row survived the load");
+      // From the loaded version, tab B's save is taken and keeps the sensor's id.
+      await drawerB.getByRole("textbox", { name: "sensor 1 banner", exact: true }).fill("SSH-2.0-OpenSSH_9.6p1");
+      const putB2 = pageB.waitForRequest((r) => sensorsPut(r, agent.agentId));
+      await drawerB.getByRole("button", { name: "save & deploy" }).click();
+      const sentB2 = (await putB2).postDataJSON();
+      if (sentB2.sensorsVersion !== v1 || sentB2.sensors?.[0]?.id !== sshId) {
+        throw new Error(`tab B's second save sent version ${sentB2.sensorsVersion} (want ${v1}) and id ${sentB2.sensors?.[0]?.id}`);
+      }
+      await pageB.waitForSelector("text=Sensor config deployed");
+      const saved = (await apiJson("/api/v1/agents")).find((a) => a.id === agent.agentId);
+      const ssh = saved?.sensors[0];
+      if (saved?.sensors.length !== 1 || ssh?.id !== sshId || ssh.config.port !== 12402 || ssh.config.banner !== "SSH-2.0-OpenSSH_9.6p1") {
+        throw new Error(`stored: ${JSON.stringify(saved?.sensors.map((s) => ({ id: s.id, port: s.config.port, banner: s.config.banner })))}`);
+      }
+    } finally {
+      await pageB.close();
+      await page.keyboard.press("Escape");
+    }
+  });
+
+  await check("an ssh sensor added beside an rdp one shows the persona warning, and still saves", async () => {
+    const agent = await enrollAgent(PERSONA_HOST);
+    extraAgents.push(agent);
+    await saveSensors(agent.agentId, [{ kind: "rdp", enabled: true, config: { port: 13389 } }]);
+    await page.reload();
+    await row(page, PERSONA_HOST).click();
+    const drawer = page.getByRole("dialog");
+    try {
+      await drawer.getByRole("button", { name: "edit sensors" }).click();
+      const warning = drawer.getByTestId("persona-warning");
+      if ((await warning.count()) !== 0) throw new Error("the warning shows with an rdp sensor alone");
+      await drawer.getByRole("button", { name: "+ add sensor" }).click();
+      await drawer.getByRole("combobox", { name: "sensor 2 kind" }).selectOption("ssh");
+      await drawer.getByRole("textbox", { name: "sensor 2 port", exact: true }).fill("12501");
+      await warning
+        .getByText("This host would answer as Linux (ssh) and as Windows (rdp): an attacker who sees both knows it is a decoy.", { exact: true })
+        .waitFor();
+      const save = drawer.getByRole("button", { name: "save & deploy" });
+      if (await save.isDisabled()) throw new Error("the warning blocks the save");
+      await save.click();
+      await page.waitForSelector("text=Sensor config deployed");
+    } finally {
+      await drawer.getByRole("button", { name: "close editor" }).click({ timeout: 2000 }).catch(() => {});
+      await page.keyboard.press("Escape");
+    }
+    const kinds = (await apiJson("/api/v1/agents")).find((a) => a.id === agent.agentId)?.sensors.map((s) => s.kind);
+    if (JSON.stringify(kinds) !== JSON.stringify(["rdp", "ssh"])) throw new Error(`saved ${JSON.stringify(kinds)}`);
+  });
+
+  await check("a group's sensor is read-only in the agent's editor, under its group's name, and the save sends only the agent's own", async () => {
+    const agent = await enrollAgent(GROUPED_HOST);
+    extraAgents.push(agent);
+    const { group } = await apiJson("/api/v1/agent-groups", {
+      method: "POST",
+      body: JSON.stringify({ name: GROUP_NAME, sensors: [{ kind: "smb", enabled: true, config: { port: 14450, share: "Public" } }] }),
+    });
+    extraGroups.push(group.id);
+    await apiJson(`/api/v1/agent-groups/${group.id}/members`, { method: "POST", body: JSON.stringify({ agentIds: [agent.agentId] }) });
+    await saveSensors(agent.agentId, [{ kind: "ssh", enabled: true, config: { port: 12601 } }]);
+    await page.reload();
+    const r = row(page, GROUPED_HOST);
+    await r.getByRole("link", { name: `group ${GROUP_NAME}`, exact: true }).waitFor();
+    await r.click();
+    const drawer = page.getByRole("dialog");
+    try {
+      await drawer.getByRole("button", { name: "edit sensors" }).click();
+      const block = drawer.getByTestId("group-sensors");
+      await block.getByText(/: read-only here, change them in the group\.$/).waitFor();
+      await block.getByRole("link", { name: GROUP_NAME, exact: true }).waitFor();
+      await block.getByText("smb", { exact: true }).waitFor();
+      await block.getByText("port 14450 · share Public").waitFor();
+      // Only the agent's own sensor is a row of the form.
+      const rows = await drawer.getByRole("combobox", { name: /^sensor \d+ kind$/ }).count();
+      if (rows !== 1) throw new Error(`${rows} editable rows, want 1 (the agent's own ssh)`);
+      await drawer.getByRole("textbox", { name: "sensor 1 banner", exact: true }).fill("SSH-2.0-OpenSSH_9.6p1");
+      const put = page.waitForRequest((q) => sensorsPut(q, agent.agentId));
+      await drawer.getByRole("button", { name: "save & deploy" }).click();
+      const sent = (await put).postDataJSON();
+      if (sent.sensors.length !== 1 || sent.sensors[0].kind !== "ssh") throw new Error(`the save sent ${JSON.stringify(sent.sensors.map((s) => s.kind))}`);
+      await page.waitForSelector("text=Sensor config deployed");
+    } finally {
+      await drawer.getByRole("button", { name: "close editor" }).click({ timeout: 2000 }).catch(() => {});
+      await page.keyboard.press("Escape");
+    }
+    const saved = (await apiJson("/api/v1/agents")).find((a) => a.id === agent.agentId);
+    const fromGroup = saved?.sensors.filter((s) => s.groupId === group.id) ?? [];
+    if (fromGroup.length !== 1 || fromGroup[0].kind !== "smb") throw new Error(`the group's rows after the save: ${JSON.stringify(fromGroup)}`);
   });
 
   await waitForRateBudget();
@@ -820,7 +1104,14 @@ try {
       await row(page, host).first().click();
       await page.waitForSelector("text=Deploy token to host");
       const drawer = page.getByRole("dialog");
-      await drawer.getByRole("combobox").first().click();
+      // The deploy section's picker: the drawer has another combobox above it
+      // (the group to add the agent to) whenever a group exists.
+      await drawer
+        .locator("div.space-y-2")
+        .filter({ has: page.getByRole("heading", { name: "Deploy token to host" }) })
+        .last()
+        .getByRole("combobox")
+        .click();
       await page.getByRole("option", { name: new RegExp(`e2e-deploy-${RUN}`) }).click();
       // No directory is filled in for the operator (create-only host writes).
       await drawer.getByLabel("Target directory", { exact: true }).fill(targetDir);
@@ -956,6 +1247,39 @@ try {
     if (certsAfter.some((x) => x.label === `e2e-cert-${RUN}`)) throw new Error("cert not deleted");
   });
 
+  await check("Approve from a session past the step-up window asks for the key; the agent leaves Waiting for approval and its next heartbeat carries its sensor", async () => {
+    if (!held.agent) throw new Error("no waiting agent: the token check failed");
+    const wait = staleSince + STEP_UP_WINDOW_MS + 5_000 - Date.now();
+    if (wait > 0) {
+      console.log(`  waiting ${Math.ceil(wait / 1000)} s: the session opened at the start must pass the 5-minute step-up window`);
+      await new Promise((r) => setTimeout(r, wait));
+    }
+    const p = await staleCtx.newPage();
+    p.setDefaultTimeout(15_000);
+    const answers = [];
+    p.on("response", (res) => {
+      if (new URL(res.url()).pathname === `/api/v1/agents/${held.agent.agentId}/approve`) answers.push(res.status());
+    });
+    await p.goto(`${CONSOLE}/agents`);
+    const waiting = p.getByTestId("pending-agent").filter({ hasText: PEND_HOST });
+    await waiting.getByRole("button", { name: "Approve", exact: true }).click();
+    await p.getByTestId("step-up-dialog").getByText("Approving an agent (it then receives its sensors, and the breadcrumbs it holds)").waitFor();
+    if (!(await answerStepUp(p, KEY, 10_000))) throw new Error("no step-up dialog was shown");
+    await p.getByText(`${PEND_HOST} approved: its next heartbeat gives it its sensors`, { exact: true }).waitFor();
+    await waiting.waitFor({ state: "detached" });
+    if (answers.join() !== "401,200") throw new Error(`the approve was answered ${answers.join(", ")}, want 401 (step-up) then 200`);
+    if ((await p.locator("tr", { hasText: PEND_HOST }).filter({ has: p.getByTestId("agent-pending") }).count()) !== 0) {
+      throw new Error("the fleet row is still marked pending");
+    }
+    const listed = (await apiJson("/api/v1/agents")).find((a) => a.id === held.agent.agentId);
+    if (listed?.approval !== "approved") throw new Error(`listed ${JSON.stringify(listed?.approval)}`);
+    const beat = await agentBeat(held.agent);
+    if (beat.approval !== "approved" || !beat.sensors.some((s) => s.kind === "ssh" && s.config?.port === 12301)) {
+      throw new Error(`the approved agent's heartbeat: approval ${beat.approval}, sensors ${JSON.stringify(beat.sensors.map((s) => [s.kind, s.config?.port]))}`);
+    }
+    await p.close();
+  });
+
   await check("retire removes the agent after the danger confirm", async () => {
     await row(page, HOST).click();
     await page.waitForSelector("text=Danger zone");
@@ -981,6 +1305,13 @@ try {
   }
   for (const id of extraTokens) {
     await apiJson(`/api/v1/tokens/${id}`, { method: "DELETE" }).catch(() => {});
+  }
+  // With its members retired above, a group deletes.
+  for (const id of extraGroups) {
+    await apiJson(`/api/v1/agent-groups/${id}`, { method: "DELETE" }).catch(() => {});
+  }
+  for (const id of extraEnrollTokens) {
+    await apiJson(`/api/v1/enrollment-tokens/${id}`, { method: "DELETE" }).catch(() => {});
   }
 }
 
