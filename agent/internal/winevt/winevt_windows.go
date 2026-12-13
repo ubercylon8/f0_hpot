@@ -36,11 +36,12 @@ var (
 )
 
 const (
-	// EVT_SUBSCRIBE_FLAGS. EvtSubscribeStrict (0x10000) is not used: the
-	// subscription is not failed for a bookmarked record the log no longer
-	// holds; Windows starts after the record closest to it instead.
+	// EVT_SUBSCRIBE_FLAGS. With EvtSubscribeStrict, a subscription after
+	// a bookmark whose event the log no longer holds fails (ERROR_NOT_FOUND)
+	// rather than starting, silently, after the event closest to it.
 	evtSubscribeToFutureEvents     = 1
 	evtSubscribeStartAfterBookmark = 3
+	evtSubscribeStrict             = 0x10000
 	// EVT_RENDER_FLAGS.
 	evtRenderEventXML = 1
 	evtRenderBookmark = 2
@@ -78,50 +79,46 @@ func subscribe(ctx context.Context, o Options, handle func(xml []byte)) error {
 	if err != nil {
 		return fmt.Errorf("CreateEvent: %w", err)
 	}
+	// Run after every subscription is closed (subscribeWith closes each
+	// before it returns, panics included): the signal they set is closed
+	// last, and the strings they were given stay alive until then.
 	defer windows.CloseHandle(signal)
-
-	sub, bookmark, lost, err := open(signal, channel, query, o.Bookmark)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		// The subscription is closed first, before the signal it sets (the
-		// deferred CloseHandle runs after this), and the strings it was
-		// given stay alive until then.
-		evtClose(sub)
-		evtClose(bookmark)
-		runtime.KeepAlive(channel)
-		runtime.KeepAlive(query)
-	}()
-
-	if lost && o.Lost != nil {
-		o.Lost()
-	}
-	return newReader(&winLog{sub: sub, bookmark: bookmark, signal: signal}, o, handle).run(ctx)
+	defer runtime.KeepAlive(channel)
+	defer runtime.KeepAlive(query)
+	return subscribeWith(ctx, &winOpener{signal: signal, channel: channel, query: query}, o, handle)
 }
 
-// open subscribes after the stored bookmark, or, when there is none or it
-// cannot be used (it does not parse, or the subscription refuses it), to
-// the events written from now on: lost says the stored one was given up.
-// The bookmark returned is the one to move as events are read.
-func open(signal windows.Handle, channel, query *uint16, stored string) (sub, bookmark evtHandle, lost bool, err error) {
-	if stored != "" {
-		if bookmark, err = createBookmark(stored); err == nil {
-			if sub, err = evtSubscribe(signal, channel, query, bookmark, evtSubscribeStartAfterBookmark); err == nil {
-				return sub, bookmark, false, nil
-			}
-			evtClose(bookmark)
-		}
-		lost = true
+// winOpener opens subscriptions to one channel and query, all setting one
+// signal.
+type winOpener struct {
+	signal         windows.Handle
+	channel, query *uint16
+}
+
+func (op *winOpener) after(stored string) (eventLog, error) {
+	bookmark, err := createBookmark(stored)
+	if err != nil {
+		return nil, err
 	}
-	if bookmark, err = evtCreateBookmark(nil); err != nil {
-		return 0, 0, false, err
-	}
-	if sub, err = evtSubscribe(signal, channel, query, 0, evtSubscribeToFutureEvents); err != nil {
+	sub, err := evtSubscribe(op.signal, op.channel, op.query, bookmark, evtSubscribeStartAfterBookmark|evtSubscribeStrict)
+	if err != nil {
 		evtClose(bookmark)
-		return 0, 0, false, err
+		return nil, err
 	}
-	return sub, bookmark, lost, nil
+	return &winLog{sub: sub, bookmark: bookmark, signal: op.signal}, nil
+}
+
+func (op *winOpener) fromNow() (eventLog, error) {
+	bookmark, err := evtCreateBookmark(nil)
+	if err != nil {
+		return nil, err
+	}
+	sub, err := evtSubscribe(op.signal, op.channel, op.query, 0, evtSubscribeToFutureEvents)
+	if err != nil {
+		evtClose(bookmark)
+		return nil, err
+	}
+	return &winLog{sub: sub, bookmark: bookmark, signal: op.signal}, nil
 }
 
 // winLog is the eventLog of one subscription.
@@ -161,6 +158,12 @@ func (l *winLog) renderBookmark(buf []uint16) (uint32, error) {
 func (l *winLog) update(event evtHandle) error { return evtUpdateBookmark(l.bookmark, event) }
 
 func (l *winLog) close(event evtHandle) { evtClose(event) }
+
+func (l *winLog) end() {
+	evtClose(l.sub)
+	evtClose(l.bookmark)
+	l.sub, l.bookmark = 0, 0
+}
 
 // failed is the error of a call that returned failure: the call's own
 // last error (never read again with GetLastError).
@@ -211,11 +214,18 @@ func evtNext(sub evtHandle, events []evtHandle) (int, error) {
 		// could end in ERROR_TIMEOUT: with nothing returned, both are the
 		// same "nothing now".
 		var e windows.Errno
-		if errors.As(err, &e) && (e == windows.ERROR_NO_MORE_ITEMS ||
-			(n == 0 && (e == windows.ERROR_INVALID_OPERATION || e == windows.ERROR_TIMEOUT))) {
+		if errors.As(err, &e) && e == windows.ERROR_NO_MORE_ITEMS {
+			// Any handles set with it are the last ones: handed on.
+			return min(int(n), len(events)), errDrained
+		}
+		if errors.As(err, &e) && n == 0 && (e == windows.ERROR_INVALID_OPERATION || e == windows.ERROR_TIMEOUT) {
 			return 0, errDrained
 		}
-		return 0, failed("EvtNext", err)
+		if errors.As(err, &e) && (e == windows.ERROR_EVT_QUERY_RESULT_STALE || e == windows.ERROR_EVT_QUERY_RESULT_INVALID_POSITION) {
+			return min(int(n), len(events)), fmt.Errorf("%w: %w", errStale, failed("EvtNext", err))
+		}
+		// Handles set with a failure, if any, are closed unread.
+		return min(int(n), len(events)), failed("EvtNext", err)
 	}
 	return min(int(n), len(events)), nil
 }

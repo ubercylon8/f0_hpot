@@ -42,14 +42,22 @@ type Options struct {
 	// before Subscribe returns if anything was handled or skipped since
 	// the last call; never when nothing has moved.
 	Save func(bookmark string)
-	// Lost says the stored bookmark could not be used (it is malformed, or
-	// names an event the log no longer holds: the log was cleared or has
-	// wrapped past it) and the subscription continued with the events
-	// written from now on. It is called at most once per Subscribe, before
-	// the first handle, and never when Bookmark is "".
+	// Lost says the position was lost and reading continued with the
+	// events written from now on: the stored bookmark could not be used
+	// (it is malformed, or names an event the log no longer holds: the log
+	// was cleared or has wrapped past it), or the log lost the running
+	// subscription's position later (cleared, or wrapped past a reader
+	// that fell behind). It is called each time the position was lost,
+	// once for each loss, after the subscription from now on is open and
+	// before anything is read from it; on the caller's goroutine, never
+	// while handle is running. What was handled before a loss has been
+	// given to Save first. If that subscription from now on cannot be
+	// opened, Subscribe returns its error and Lost is not called.
 	Lost func()
-	// Skipped counts events that were not delivered because their
-	// rendering is larger than MaxEventXML (n >= 1).
+	// Skipped counts events that were not delivered (n >= 1), the bookmark
+	// moving past them: their rendering is larger than MaxEventXML, or
+	// Windows could not render them. A run of 16 events in a row that
+	// cannot be rendered ends Subscribe with the error instead.
 	Skipped func(n int)
 }
 

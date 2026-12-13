@@ -32,6 +32,11 @@ const (
 	// the agent's key store holds (a bookmark of one channel is a few
 	// hundred bytes).
 	bookmarkUnits = 64 << 10
+	// maxRenderFailures is how many events in a row may fail to render
+	// (for a reason other than size) before the subscription ends: each
+	// is skipped, as one event Windows cannot render must not stop the
+	// sensor for good, but a run of them means the reading is broken.
+	maxRenderFailures = 16
 )
 
 // evtHandle is an EVT_HANDLE.
@@ -44,13 +49,84 @@ var errDrained = errors.New("no more events")
 // comes with it.
 var errShort = errors.New("buffer too small")
 
+// errStale says the subscription's position is gone from the log
+// (ERROR_EVT_QUERY_RESULT_STALE, ERROR_EVT_QUERY_RESULT_INVALID_POSITION:
+// the log was cleared or wrapped).
+var errStale = errors.New("the log no longer holds the subscription's position")
+
+// opener opens subscriptions to one channel and query.
+type opener interface {
+	// after subscribes with the first event after the one bookmark (a
+	// stored rendering) names, and fails when the bookmark does not parse
+	// or the log no longer holds that event (EvtSubscribeStrict).
+	after(bookmark string) (eventLog, error)
+	// fromNow subscribes with the events written from now on.
+	fromNow() (eventLog, error)
+}
+
+// subscribeWith is Subscribe over op.
+//
+// A stored bookmark is used while the log holds its event. The position
+// is lost when the subscription after the bookmark cannot be opened, or
+// when a read answers that the log no longer holds the subscription's
+// position (it was cleared, or wrapped past it), at its first read or
+// later: then what was handled is saved, the subscription is closed, one
+// to the events written from now on is opened, and Lost is called once it
+// is open, before anything is read from it. A subscription from now on
+// whose position is gone before it has given one event ends Subscribe
+// with the error rather than loop; so does any other failure.
+func subscribeWith(ctx context.Context, op opener, o Options, handle func([]byte)) error {
+	var (
+		log   eventLog
+		err   error
+		lost  bool      // the position was lost: say so once the next subscription is open
+		fresh bool      // log reads from now on
+		saved time.Time // when Save was last called, across subscriptions
+	)
+	if o.Bookmark != "" {
+		if log, err = op.after(o.Bookmark); err != nil {
+			log, lost = nil, true
+		}
+	}
+	for {
+		if log == nil {
+			if ctx.Err() != nil {
+				// What was handled is saved; the next start finds the
+				// position gone and says so.
+				return nil
+			}
+			if log, err = op.fromNow(); err != nil {
+				return err
+			}
+			fresh = true
+			if lost && o.Lost != nil {
+				o.Lost()
+			}
+			lost = false
+		}
+		r := newReader(log, o, handle)
+		r.saved = saved
+		err = func() error {
+			defer log.end()
+			return r.run(ctx)
+		}()
+		saved = r.saved
+		if !errors.Is(err, errStale) || (fresh && r.taken == 0) {
+			return err
+		}
+		log, lost = nil, true
+	}
+}
+
 // eventLog is one open subscription and its bookmark.
 type eventLog interface {
 	// wait returns when the subscription signals new events or after at
 	// most a second, whichever comes first.
 	wait() error
 	// next fills events with the next ones in log order and says how
-	// many; errDrained when there are none now.
+	// many; errDrained when there are no more now (with the last ones,
+	// if any); an error wrapping errStale when the position is gone from
+	// the log.
 	next(events []evtHandle) (int, error)
 	// reset clears the signal, once next has said errDrained.
 	reset() error
@@ -64,6 +140,8 @@ type eventLog interface {
 	update(event evtHandle) error
 	// close closes an event handle.
 	close(event evtHandle)
+	// end closes the subscription and its bookmark.
+	end()
 }
 
 // reader reads one subscription. All of it runs on Subscribe's goroutine.
@@ -78,9 +156,11 @@ type reader struct {
 	out         []byte   // the same as UTF-8, reused
 	bookmarkBuf []uint16
 
-	moved   bool      // the bookmark has moved since Save was last called
-	skipped int       // events over the cap not yet counted through Skipped
-	saved   time.Time // when Save was last called
+	moved    bool      // the bookmark has moved since Save was last called
+	skipped  int       // events skipped, not yet counted through Skipped
+	saved    time.Time // when Save was last called
+	failures int       // events in a row that failed to render
+	taken    int       // events next has given
 }
 
 func newReader(log eventLog, o Options, handle func([]byte)) *reader {
@@ -125,17 +205,28 @@ func (r *reader) fail(err error) error {
 func (r *reader) drain(ctx context.Context) error {
 	for ctx.Err() == nil {
 		n, err := r.log.next(r.events[:])
-		if errors.Is(err, errDrained) {
+		events := r.events[:max(0, min(n, len(r.events)))]
+		drained := errors.Is(err, errDrained)
+		if err != nil && !drained {
+			for i, h := range events {
+				r.log.close(h)
+				events[i] = 0
+			}
+			return err
+		}
+		// The last events can come with the answer that there are no more:
+		// they are handed on before the drain ends.
+		r.taken += len(events)
+		if len(events) > 0 {
+			if err := r.batch(ctx, events); err != nil {
+				return err
+			}
+			if err := r.progress(false); err != nil {
+				return err
+			}
+		}
+		if drained {
 			return r.log.reset()
-		}
-		if err != nil {
-			return err
-		}
-		if err := r.batch(ctx, r.events[:min(n, len(r.events))]); err != nil {
-			return err
-		}
-		if err := r.progress(false); err != nil {
-			return err
 		}
 	}
 	return nil
@@ -166,12 +257,19 @@ func (r *reader) batch(ctx context.Context, events []evtHandle) error {
 	return nil
 }
 
-// one hands on one event, or counts it as skipped when it is over the cap,
-// and only then moves the bookmark past it.
+// one hands on one event, or counts it as skipped when it is over the cap
+// or cannot be rendered, and only then moves the bookmark past it. The
+// maxRenderFailures-th render failure in a row ends the subscription
+// instead, the bookmark before that event.
 func (r *reader) one(h evtHandle) error {
 	xml, ok, err := r.render(h)
 	if err != nil {
-		return err
+		if r.failures++; r.failures >= maxRenderFailures {
+			return fmt.Errorf("%d events in a row could not be rendered: %w", r.failures, err)
+		}
+		ok = false
+	} else {
+		r.failures = 0
 	}
 	if !ok {
 		r.skipped++
