@@ -173,7 +173,7 @@ its host enrolls as new with no window needed.
 
 ## Sensor kinds
 
-Six sensor kinds are registered (`agent/main.go`, `sensors.Register(...)`).
+Seven sensor kinds are registered (`agent/main.go`, `sensors.Register(...)`).
 Each is looked up by its `kind` string, which must match exactly what the
 console sends — an unrecognized kind is logged and skipped rather than
 failing the whole agent (`agent/internal/sensors/sensors.go`).
@@ -191,6 +191,7 @@ crashing the sensor.
 | `rdp` | `agent/internal/sensors/rdp.go`, `rdp_cert.go`, `rdp_credssp.go` | `port` (default `3389`); the [persona](#server-personas-smb-and-rdp) keys | Reports each X.224 Connection Request, with the user name of its `mstshash` cookie, and captures the NTLM exchange of a client that uses CredSSP (NLA). No session is emulated after authentication. See [The `rdp` sensor](#the-rdp-sensor). |
 | `planted_credential` | `agent/internal/sensors/planted.go` | `path` (**required**), `label` (default: `path`), `content` (default: a canned bait file), `interval_seconds` (default `5`), `breadcrumb_id` (set by the console for a [breadcrumb](#breadcrumbs)'s file, never typed) | Plants the bait file through the [host writer](#files-the-agent-writes): created `0600` only where nothing is (a missing parent directory only inside a home), or used as it is when a file already there holds exactly `content`. Any other file at the path is refused (`exists_not_ours`) and left as it is; the refusal is the sensor's error and nothing is watched. Then polls the file's signature (its access, modification and change times and its size; the change time is the one only the system sets): a read, where the access time alone moved, reports `bait_file_touched` (`access: bait_file_read`), high. A moved change time with the modification time and size as planted, and the bytes checked to be as planted, is a change of the metadata only (mode, owner, access list, attributes; management, backup and antivirus tools usually cause it): it reports `bait_file_metadata_changed`, medium, which the console shows by that name, and the sensor keeps watching. Different bytes, or a moved modification time, are a modification (a rewrite of the same size with its times put back included), checked through the writer. A file that is no longer the one planted (other bytes, a second link, a link or another kind of file in its place) is reported once as `bait_file_touched` with `access: bait_file_modified` and the writer's refusal (`changed_since_written`, `not_regular`, `exists_not_ours`) in `refusal`; the file is never written over, and the sensor shows failed until the file is as planted again. A deletion reports `bait_file_deleted` once, the sensor stops and shows failed (`<path> was deleted; the sensor stopped: save the sensors to plant it again`), and a breadcrumb's file is then shown `refused`; the agent does not plant it again by itself. Saving the sensors, or any sensor change (which restarts them all), plants it again and logs `<path> had been deleted; planted again`. A file deleted while the agent was stopped is planted again at its start the same way, with that log line and no incident; one changed while it was stopped makes the sensor fail with the writer's refusal, and no incident. Subject to limitation 1 above. |
 | `file_watch` | `agent/internal/sensors/filewatch.go` | `path` (**required**), `label` (default: `path`), `interval_seconds` (default `5`), `watch_atime` (bool, default `true`) | Watches an *existing* file you did not create (`/etc/shadow`, a browser cookie store, a KeePass database) for any change to its modification time, and — unless `watch_atime` is set to `false` — its access time. Same read-detection caveat as `planted_credential`. |
+| `winlog` | `agent/internal/sensors/winlog.go`, `winlog_event.go`, `winlog_map.go`; `agent/internal/winevt` | `tokens`: the `ad_account` tokens it watches, 1 to 64 (the API stores their account names beside them as `accounts`) | Windows only. Reads the Security event log of a domain controller and reports the events that name a decoy account. Listens on no port. See [The `winlog` sensor](#the-winlog-sensor). |
 
 The console checks `banner`, `share` and `files` when a sensor set is
 saved (`PUT /api/v1/agents/:id/sensors`, `sensorConfigSchema` in
@@ -204,8 +205,10 @@ is dropped.
 
 No honeypot runs a process, opens an outbound connection or executes what
 a client sends: every answer is built in the agent's memory from the
-sensor's configuration, its persona and a per-sensor seed. The guards are
-listed in
+sensor's configuration, its persona and a per-sensor seed. The `winlog`
+sensor accepts no connection: it reads the event log through
+`agent/internal/winevt`, the one package of the agent that calls
+`wevtapi.dll`, and runs nothing it reads. The guards are listed in
 [`docs/SECURITY-OVERVIEW.md`](SECURITY-OVERVIEW.md#agent-trust).
 
 ### The `ssh` sensor
@@ -562,6 +565,167 @@ One is open:
   to the length of its security blob**, where MS-CIFS wants zero
   (`buildSMB1NegotiateResponse`, `agent/internal/sensors/smb1.go`).
 
+### The `winlog` sensor
+
+**What it is for.** A `winlog` sensor runs on a domain controller and
+watches decoy accounts in Active Directory, `ad_account` tokens
+([`docs/TOKEN-TYPES.md`](TOKEN-TYPES.md#ad_account)). It reads the
+controller's Security event log and reports each event that names one of
+the accounts it lists. It runs on a Windows agent only, listens on no
+port, and changes nothing in the directory or on the host but its own
+bookmark.
+
+**Configuration.** `tokens` lists the ids of the `ad_account` tokens it
+watches, 1 to 64; a new decoy is watched once it is added to the list. The
+API checks the list when the sensor set is saved (`PUT
+/api/v1/agents/:id/sensors`, `apps/api/src/routes/agents.ts`) and refuses
+it with `400 winlog_token_invalid`, naming the token, when a token does
+not exist, is not an `ad_account`, is not active, is listed twice, or names
+the same account as another listed token (letter case ignored; a
+computer's name with its `$`). It stores the sensor's configuration as
+`tokens`, `accounts` (each token's id, account name and kind, read from
+the token's own configuration, never from the request) and `token_id`;
+any other key it was sent is dropped. Further rules:
+
+- An enabled `winlog` sensor is saved for a Windows agent only: on any
+  other agent the save is refused, `400 winlog_windows_only`. A disabled
+  one is saved on any agent, and may list no token yet.
+- An agent runs at most one enabled `winlog` sensor (`400
+  winlog_one_per_agent`): two subscriptions would report every event
+  twice.
+- The sensor's own `token_id` is a `honeypot` token like any sensor's
+  (made at the save when none is given); it carries the sensor's own
+  reports, `events_truncated` and `bookmark_lost`. An `ad_account` token
+  is never a sensor's own token, nor a decoy file of an `smb` or `ssh`
+  sensor (`400 winlog_token_invalid`), and is never deployed to a host
+  (`400 directory_token_not_deployable`). A breadcrumb cannot target a
+  `winlog` sensor (`400 target_invalid`).
+- A listed token is bound to the agent while an enabled `winlog` sensor
+  of that agent lists it. A save that drops it from the list, disables the
+  sensor or removes it unbinds it; a disabled `winlog` sensor binds no
+  listed token. The bindings of other token types are kept as before, and
+  another agent that lists the same token keeps its own. A report of an
+  unbound token still in the agent's spool is refused
+  ([Trigger spool](#trigger-spool)).
+- A listed token that is paused or revoked later makes the next save of
+  the agent's sensors fail, naming it: remove it from the list. Meanwhile
+  the agent's reports of it answer `404` and are dropped.
+
+The agent checks the configuration again and fails the sensor with the
+reason when `token_id` is not a token id, or when `accounts` is empty, has
+more than 64 entries, or holds an entry whose token id is not one, whose
+name is empty, over 64 bytes, or holds a control character, `\`, `@`,
+`<`, `>`, `&`, `"` or `'`, whose kind is not one of the four, or whose
+name was listed before (ASCII letter case ignored).
+
+**What it reads.** It subscribes to the `Security` channel with a query
+that names event ids only: 4768, 4769, 4771, 4625, 4624 and 4776. Nothing
+from an event or from a token's configuration is put in the query; account
+names are compared in the agent, so every one of those events on the
+controller is read. An event names a decoy when its `TargetUserName`
+(for 4769, its `ServiceName`: the account the service ticket is for) is a
+listed account's name, after one leading `DOMAIN\` and one trailing
+`@realm` are removed, comparing the ASCII letters A to Z without regard to
+case and nothing else. A client chooses the name and the form it sends, so
+`CORP\SVC-SQL01` and `svc-sql01@CORP.EXAMPLE.TEST` match `svc-sql01`; a
+full-width letter or the Kelvin sign does not. One event gives at most one
+report. The events of other accounts, most of what a controller logs, are
+dropped by one scan of the event's text before it is parsed. An event
+whose rendering is over 64 KiB is skipped, and one that does not parse is
+dropped; both are counted in the agent's log, not reported.
+
+| Event id | Logged by the controller when | Reported as |
+|---|---|---|
+| 4768 | A ticket-granting ticket was requested for the account | `asrep_roast`, high, when it was issued without pre-authentication (`PreAuthType` 0); `tgt_requested`, high, when it was issued otherwise; `tgt_request_failed`, medium, when it was refused (a `Status` that is not 0, or one that cannot be read) |
+| 4769 | A service ticket was requested; logged for every service ticket the controller issues, and reported only when the service is a decoy account | `service_ticket_requested`, high, whatever its encryption type and outcome |
+| 4771 | Kerberos pre-authentication failed | `preauth_failed`, medium |
+| 4776 | The controller validated an account's credentials for NTLM: logged on the controller for an NTLM logon anywhere in the domain; the event holds no address | `ntlm_validation_succeeded`, high, when its `Status` is 0; `ntlm_validation_failed`, medium, otherwise |
+| 4624 | A logon succeeded on this host (on a controller, a logon to the controller itself) | `logon_succeeded`, high |
+| 4625 | A logon failed on this host | `logon_failed`, medium |
+
+A Kerberoast with AES is reported as well: `weak_etype: true` marks a
+ticket encrypted with RC4 or DES (`0x17`, `0x18`, `0x1`, `0x3`), `false`
+any other type. An `admin_lookalike` account is disabled, so what names it
+can only fail. An NTLM logon to the controller itself gives two reports,
+its 4776 and its 4624 or 4625. The fields of each report are in
+[Events the honeypots report](#events-the-honeypots-report).
+
+**Severity, never `critical`.** A `winlog` report is an agent's report,
+recorded at most `high`. Only two proofs make an incident `critical`: a
+breadcrumb's password on an agent's report and a cloud token's secret on
+the gateway's event
+([`docs/SECURITY-OVERVIEW.md`](SECURITY-OVERVIEW.md#agent-trust)). An
+event read from a controller's log is the agent's own word for what the log
+holds, so a successful logon as a decoy is `high`, as any agent's report
+can be.
+
+**At most 20 reports a second.** The sensor reports at most 20 events for
+each second of the log, the second the event was logged (`SystemTime`; an
+event whose time cannot be read counts in the agent's current second).
+The rest are counted, and one `events_truncated` report (low, on the
+sensor's own token, with `count` and `event_ids`, the distinct event ids
+dropped, at most 5) is sent a second later by the agent's clock, or when
+the sensor stops. A backlog read after the agent was stopped is reported
+as it was spread when it was logged: up to 20 reports for each second of
+it, within the limits of the [spool](#trigger-spool).
+
+**Where it resumes.** The sensor keeps its position in the log as a
+bookmark in the key store, `<state dir>/keys/winlog-bookmark`
+([Keys in the state directory](#keys-in-the-state-directory)). It is saved
+at most once a second while events arrive and once more when the sensor
+stops, and only after the reports of the events before it were written to
+the spool. After a restart it reads on from the event after the bookmark,
+so a clean stop misses nothing. After a crash between a report and the
+next save, the events since the last save are read and reported again;
+each report's event id is derived from the controller's name, the event's
+record id, its event id and its time, so the console answers the second
+report `200 duplicate` and records it once. With no stored bookmark (the
+first start; every start when the key store is held in memory; a bookmark
+that cannot be read, which also marks the sensor failed) the sensor reads
+the events written from then on; earlier ones are not read.
+
+**A lost position.** When the log no longer holds the bookmarked event
+(it was cleared, or has wrapped past it), or loses the running
+subscription's position, the sensor reports `bookmark_lost` (medium, on
+its own token) each time, clears the stored bookmark and reads on from the
+events written from then on: the events in between are not read. A
+bookmark that cannot be stored (larger than the key store's 64 KiB, or a
+write error) marks the sensor failed until one is stored; a restart then
+reads on from the last one stored.
+
+**Errors.** When the subscription fails (the event log service restarted,
+an RPC error), the sensor shows `failed` with the error and subscribes
+again from the last bookmark stored, after 1 s, then 2 s, 4 s and so on up
+to a minute; the wait starts again at 1 s after a subscription that
+delivered an event or lasted a minute. It shows `running` again at the new
+subscription's first event, saved position, skip or lost position, or once
+it has lasted 2 seconds.
+An event Windows cannot render is skipped and counted, and the bookmark
+moves past it; 16 such events in a row end the subscription with the
+error, which is then retried the same way.
+
+**What the domain controllers need.**
+
+- **Audit policy.** Each controller must log these, success and failure,
+  under Advanced Audit Policy Configuration: Account Logon, "Audit
+  Kerberos Authentication Service" (4768, 4771), "Audit Kerberos Service
+  Ticket Operations" (4769) and "Audit Credential Validation" (4776);
+  Logon/Logoff, "Audit Logon" (4624, 4625). Without it Windows writes
+  nothing and the sensor reports nothing, while it shows `running`.
+- **An agent on every domain controller.** An event is logged only on the
+  controller that handled the request, and a client may ask any of them.
+  A controller without a `winlog` sensor is a blind spot.
+- **Read access to the Security log.** The installed service runs as
+  `LocalSystem`, which has it.
+
+**What it does not see.** Directory reads (LDAP reconnaissance of the
+account, event 4662) and changes to it (5136) are not read. A name that
+the directory treats as the decoy's but that differs in other than ASCII
+letter case (a full-width letter, the Kelvin sign) is not matched. The
+sensor reads every 4624, 4769 and 4776 the controller logs, and a busy
+controller logs many: what that costs on a real controller was not
+measured ([`docs/SECURITY-OVERVIEW.md`](SECURITY-OVERVIEW.md#known-limits)).
+
 ## Decoy files (`files`)
 
 An `smb` sensor serves its files in the root of its share, an `ssh` sensor
@@ -659,7 +823,7 @@ gets the state directory's access list. Each value is one file, written
 accounts is set back to `0600`, and one with a second hard link is refused
 (Linux and macOS).
 Files are named by sensor kind and port, because the console's sensor ids
-do not survive a save:
+do not survive a save (the `winlog` sensor, one per agent, has no port):
 
 | File | Holds |
 |---|---|
@@ -670,6 +834,7 @@ do not survive a save:
 | `smb-<port>.seed` | 32 random bytes the `smb` sensor derives its server GUID, volume and file ids from |
 | `decoy-epoch` | The time this agent first set up the directory: default file dates and the shell persona's dates count back from it |
 | `decoy-seed` | 32 random bytes the default file dates are derived from |
+| `winlog-bookmark` | The `winlog` sensor's position in the Security log: the bookmark Windows renders for the last event it read, empty after a lost position ([The `winlog` sensor](#the-winlog-sensor)) |
 | `host-writes.json` | The host writer's record of the files the console made the agent write ([Files the agent writes](#files-the-agent-writes)) |
 
 The keys and seeds are not encrypted, and nothing in this directory is
@@ -869,9 +1034,11 @@ proves that nothing was written.
 
 ## Events the honeypots report
 
-Every report carries `event` and `source_ip`. `password` and `hashcat` go
-to the console's credential vault at ingest; the incident keeps only
-`captured: [{ name, length }]`.
+Every report of the honeypots carries `event` and `source_ip`; a `winlog`
+report carries `source_ip` only when the event logged an address.
+`password` and `hashcat` go to the console's credential vault at ingest;
+the incident keeps only `captured: [{ name, length }]`. A `winlog` report
+carries no credential.
 
 | Sensor | `event` | Severity | Other fields |
 |---|---|---|---|
@@ -894,6 +1061,10 @@ to the console's credential vault at ingest; the incident keeps only
 | `smb` | `refusals_truncated` | medium | `refusals`, `tree_connects`: the ones not reported |
 | `rdp` | `connection_request` | medium when a protocol is selected, high otherwise | `requested_protocols` (`tls`, `credssp`, `rdstls`, `credssp_ex`, `rdsaad`), `selected` (`credssp`, `tls` or `none`), `cookie_user` (when the request has a `mstshash` cookie), `routing_cookie: true` (when it has a routing token) |
 | `rdp` | `credssp_credentials` | high | `username`, `domain`, `host`, `hashcat` |
+| `winlog` | `asrep_roast`, `tgt_requested`, `service_ticket_requested`, `logon_succeeded`, `ntlm_validation_succeeded` | high | `event_id`, `record_id`; `account` (the decoy's name as listed) and `account_as_typed` (the name as logged); `computer` (the controller, as logged); `source_ip` and `source_port` when the event logged an address (an IPv4 address mapped in IPv6 given as IPv4; none for `-`); `requester` (4769: the account that asked); `workstation` (4624, 4625, 4776); `logon_type` (4624, 4625); `etype` and `weak_etype` (when an encryption type was logged); `pre_auth_type` (4768, 4771); `failure_code` (a `Status` that is not 0); `failure_sub_code` (4625). Every text taken from the event is cut and cleaned of control and format characters: a client chooses the name a 4768 or 4625 logs |
+| `winlog` | `tgt_request_failed`, `preauth_failed`, `logon_failed`, `ntlm_validation_failed` | medium | As above |
+| `winlog` | `events_truncated` | low | On the sensor's own token: `count` (reports not sent), `event_ids` (the distinct event ids among them, at most 5) |
+| `winlog` | `bookmark_lost` | medium | On the sensor's own token: the position in the log was lost, and the events between were not read |
 
 The `http_login`, `planted_credential` and `file_watch` sensors report as
 described in the table of [Sensor kinds](#sensor-kinds).
@@ -1039,8 +1210,10 @@ agent (by one of its sensors or a deployment); the agent logs
 `report refused by the console (token not assigned to this agent);
 dropped` and the event is gone. That happens to triggers spooled for a
 sensor removed before the console was upgraded, to triggers for a token
-that was hard-deleted, and to an agent whose key is being used to report
-tokens that are not its own.
+that was hard-deleted, to `winlog` reports of an `ad_account` token whose
+binding a save removed (dropped from the list, or the sensor disabled or
+removed) while they were still in the spool, and to an agent whose key is
+being used to report tokens that are not its own.
 
 **Deleting a honeypot token raises a false alarm** if an agent still has
 triggers for it in its spool, or a sensor that still uses it: each such
@@ -1052,7 +1225,9 @@ the refusals that got none (`suppressed`); the alert is raised at most
 once an hour for each host name. Before you delete such a token
 (**delete permanently** in its drawer, `?hard=true` in the API), remove or re-point
 the sensor first and let the agent take the change at its next heartbeat;
-otherwise expect the alert and dismiss it. Revoking the token instead
+otherwise expect the alert and dismiss it. Removing an `ad_account`
+token from a `winlog` sensor while the agent still holds reports of it
+raises the same alert. Revoking the token instead
 raises nothing: the agent's reports for it answer `404` and are dropped. Anything
 else — no answer, 401, 403, 408, 429, 5xx — keeps it and retries after a
 delay that starts at 1 s and doubles to 60 s, with ±20 % jitter, or after
