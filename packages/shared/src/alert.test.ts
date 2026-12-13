@@ -9,6 +9,7 @@ import {
   MAX_CONFIG_URL_CHARS,
   alertChannelFilterSchema,
   alertPayloadSchema,
+  CHANNEL_FILTER_TAGS_MAX,
   channelFailureClassSchema,
   channelHealthSchema,
   gatewayStatusReportSchema,
@@ -52,6 +53,8 @@ describe("alert shapes", () => {
     const tags = (n: number) => Array.from({ length: n }, (_, i) => `t${i}`);
     expect(alertChannelFilterSchema.safeParse({ tags: tags(32) }).success).toBe(true);
     expect(alertChannelFilterSchema.safeParse({ tags: tags(33) }).success).toBe(false);
+    // The console counts against the same number.
+    expect(CHANNEL_FILTER_TAGS_MAX).toBe(32);
     expect(alertChannelFilterSchema.parse({ tags: ["Prod"] })).toEqual({ tags: ["prod"] });
     expect(alertChannelFilterSchema.safeParse({ tags: ["-x"] }).success).toBe(false);
   });

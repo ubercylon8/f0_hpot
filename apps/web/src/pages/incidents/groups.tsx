@@ -5,7 +5,7 @@ import { useCallback, useEffect, useRef, useState, type ComponentType } from "re
 import { Link } from "react-router-dom";
 import { CheckCheck, ChevronDown, ChevronRight } from "lucide-react";
 import { toast } from "sonner";
-import type { IncidentGroup } from "@f0/deception-shared";
+import { INCIDENT_GROUP_NOTES_MAX, type IncidentGroup } from "@f0/deception-shared";
 import { api, UnauthorizedError, type Incident } from "../../api.js";
 import { incidentSummary } from "@/lib/incident";
 import { InertText, inertString } from "@/lib/inert-text";
@@ -146,7 +146,7 @@ function GroupNotesEditor({ group, onSaved }: { group: IncidentGroup; onSaved: (
         value={value}
         onChange={(e) => setValue(e.target.value)}
         placeholder="notes on this group…"
-        maxLength={4000}
+        maxLength={INCIDENT_GROUP_NOTES_MAX}
         rows={2}
         className="text-xs"
         aria-label="group notes"

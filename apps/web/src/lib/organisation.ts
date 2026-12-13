@@ -10,8 +10,8 @@ import { isReviewDue, MAX_TOKEN_TAGS, normalizeTags, tokenTagSchema, tokenTagsSc
  * shown.
  */
 
-/** The most tags a channel's filter names (any of them routes an incident). */
-export const CHANNEL_FILTER_TAGS_MAX = 32;
+/** The most tags a channel's filter names (any of them routes an incident): the API's own limit. */
+export { CHANNEL_FILTER_TAGS_MAX } from "@f0/deception-shared";
 
 /**
  * Tags as an operator types them, separated by commas or spaces: each

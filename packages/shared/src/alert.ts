@@ -50,13 +50,16 @@ export const configUrlSchema = z.string().max(MAX_CONFIG_URL_CHARS).url();
  */
 export const CHANNEL_SECRET_REQUIRED = "secret_required";
 
+/** A channel filter's token tags: at most this many (any of them routes the alert). */
+export const CHANNEL_FILTER_TAGS_MAX = 32;
+
 export const alertChannelFilterSchema = z
   .object({
     minSeverity: incidentSeveritySchema.optional(),
     tokenTypes: z.array(tokenTypeSchema).max(32).optional(),
     tokenIds: z.array(z.string().max(64)).max(200).optional(),
     /** Any of these token tags; a system alert carries no tags. */
-    tags: z.array(tokenTagSchema).max(32).optional(),
+    tags: z.array(tokenTagSchema).max(CHANNEL_FILTER_TAGS_MAX).optional(),
     system: z.boolean().optional(),
   })
   .strict();

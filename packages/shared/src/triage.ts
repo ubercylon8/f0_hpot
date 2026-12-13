@@ -79,14 +79,19 @@ export type IncidentGroupPage = z.infer<typeof incidentGroupPageSchema>;
  * Acknowledge a group: its incidents received up to `through` (the time the
  * console showed, as UTC ISO, compared as text with `received_at`), all when absent.
  */
+/** Groups one bulk acknowledgement names, at most. */
+export const INCIDENT_GROUP_BULK_ACK_MAX = 200;
+/** A group's notes, at most this many characters. */
+export const INCIDENT_GROUP_NOTES_MAX = 4000;
+
 export const incidentGroupAckSchema = z.object({ through: utcDatetimeSchema.optional() }).strict();
 export const incidentGroupBulkAckSchema = z
   .object({
-    ids: z.array(incidentGroupIdSchema).min(1).max(200),
+    ids: z.array(incidentGroupIdSchema).min(1).max(INCIDENT_GROUP_BULK_ACK_MAX),
     through: utcDatetimeSchema.optional(),
   })
   .strict();
-export const incidentGroupNotesSchema = z.object({ notes: z.string().max(4000).nullable() }).strict();
+export const incidentGroupNotesSchema = z.object({ notes: z.string().max(INCIDENT_GROUP_NOTES_MAX).nullable() }).strict();
 
 // ---- Known networks -------------------------------------------------------
 

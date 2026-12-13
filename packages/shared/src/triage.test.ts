@@ -5,6 +5,8 @@
 import { describe, it, expect } from "vitest";
 import { parseCidr, type Cidr } from "./cidr.js";
 import {
+  INCIDENT_GROUP_BULK_ACK_MAX,
+  INCIDENT_GROUP_NOTES_MAX,
   SUPPRESSION_MAX_LEAD_MS,
   SUPPRESSION_MAX_MS,
   SUPPRESSION_REFUSAL_MESSAGES,
@@ -158,6 +160,10 @@ describe("incident groups", () => {
     expect(incidentGroupBulkAckSchema.safeParse({ ids: ["grp_abc123def456"], all: true }).success).toBe(false);
     expect(incidentGroupNotesSchema.safeParse({ notes: null }).success).toBe(true);
     expect(incidentGroupNotesSchema.safeParse({ notes: "n".repeat(4001) }).success).toBe(false);
+    // The console's limits are these same numbers.
+    expect(INCIDENT_GROUP_BULK_ACK_MAX).toBe(200);
+    expect(INCIDENT_GROUP_NOTES_MAX).toBe(4000);
+    expect(incidentGroupNotesSchema.safeParse({ notes: "n".repeat(INCIDENT_GROUP_NOTES_MAX) }).success).toBe(true);
   });
 });
 
