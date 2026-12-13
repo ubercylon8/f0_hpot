@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -23,12 +25,14 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/f0rt1ka/f0-deception-agent/internal/api"
 	"github.com/f0rt1ka/f0-deception-agent/internal/hostwrite"
 	"github.com/f0rt1ka/f0-deception-agent/internal/sensors"
+	"github.com/f0rt1ka/f0-deception-agent/internal/update"
 )
 
 // The Windows manifest key carries a .exe suffix. Omitting it meant the
@@ -1202,4 +1206,108 @@ func isSelector(e ast.Expr, pkg, name string) bool {
 	}
 	id, ok := sel.X.(*ast.Ident)
 	return ok && id.Name == pkg
+}
+
+// Review Focus 4: a package-managed agent never self-updates. The package
+// manager owns its binary: it asks for no manifest, so it downloads
+// nothing, and says why once.
+func TestAPackageManagedAgentNeverSelfUpdates(t *testing.T) {
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origKey := update.UpdatePublicKey
+	update.UpdatePublicKey = base64.StdEncoding.EncodeToString(pub)
+	t.Cleanup(func() { update.UpdatePublicKey = origKey })
+	update.SetVersion("1.0.0") // runAgent sets it; no test here depends on another value
+
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	manifest := srv.URL + "/release-manifest.json"
+	self := filepath.Join(t.TempDir(), "agent") // nothing gets as far as replacing it
+	logs := captureLog(t)
+
+	// The control: an agent not managed by a package asks for the manifest.
+	free := selfUpdate{}
+	if free.check(manifest, self) {
+		t.Fatal("a 404 manifest asked for a restart")
+	}
+	if hits.Load() == 0 {
+		t.Fatal("the control asked for no manifest: the test proves nothing")
+	}
+	hits.Store(0)
+	logs.Reset()
+
+	managed := selfUpdate{packageManaged: true}
+	for range 3 {
+		if managed.check(manifest, self) {
+			t.Fatal("a package-managed agent asked for a restart")
+		}
+	}
+	if n := hits.Load(); n != 0 {
+		t.Fatalf("a package-managed agent made %d request(s) to the update server", n)
+	}
+	if n := strings.Count(logs.String(), "updates come from the package manager"); n != 1 {
+		t.Fatalf("said %d times, want once: %q", n, logs.String())
+	}
+}
+
+// The loop updates only through selfUpdate.check: no other call of the
+// updater in the agent's own code can bypass --package-managed.
+func TestOnlySelfUpdateCheckAppliesAnUpdate(t *testing.T) {
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fset := token.NewFileSet()
+	calls := 0
+	for _, name := range files {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, d := range f.Decls {
+			fn, _ := d.(*ast.FuncDecl)
+			ast.Inspect(d, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok || !isSelector(call.Fun, "update", "FetchAndApply") {
+					return true
+				}
+				calls++
+				if fn == nil || fn.Name.Name != "check" || fn.Recv == nil {
+					t.Errorf("%s: update.FetchAndApply is called outside selfUpdate.check", fset.Position(call.Pos()))
+				}
+				return true
+			})
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("%d calls of update.FetchAndApply, want 1", calls)
+	}
+}
+
+// --package-managed: the package owns the service, so --install and
+// --uninstall are refused, before anything is touched.
+func TestAPackageManagedAgentRefusesToInstallOrUninstall(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the state directory follows HOME on Unix only")
+	}
+	bin := buildAgent(t, "-X main.version=1.2.3")
+	for flag, want := range map[string]string{
+		"--install":   "this agent is installed by a package; its service is managed by the package",
+		"--uninstall": "this agent is installed by a package; remove the package",
+	} {
+		home := t.TempDir()
+		runBuiltAgent(t, bin, home, "--package-managed", flag).failedWith(t, want)
+		if _, err := os.Lstat(filepath.Join(home, ".f0-deception")); err == nil {
+			t.Errorf("%s: the state directory was created", flag)
+		}
+	}
 }

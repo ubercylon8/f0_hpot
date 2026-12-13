@@ -29,6 +29,12 @@ import (
 
 var version = "0.1.0-dev"
 
+// packageManaged is --package-managed: a deb, rpm or MSI installed this
+// agent, and its package manager owns the binary and the service. The
+// agent then never self-updates (selfUpdate), and --install and
+// --uninstall are refused.
+var packageManaged bool
+
 // processStart is when this process started: the decoy epoch when none is
 // stored (openKeys).
 var processStart = time.Now()
@@ -50,14 +56,25 @@ func main() {
 	log.SetFlags(log.LstdFlags | log.LUTC)
 	serverURL := flag.String("server", "", "console API base URL (enrollment)")
 	enrollToken := flag.String("enroll", "", "one-time enrollment token (enrollment)")
+	enrollFile := flag.String("enroll-file", "", "enroll with the server and one-time token in this KEY=VALUE file (F0_AGENT_SERVER, F0_AGENT_ENROLL_TOKEN) and exit, or with --install go on to install the service")
 	install := flag.Bool("install", false, "install as a system service")
 	uninstall := flag.Bool("uninstall", false, "remove the system service")
+	flag.BoolVar(&packageManaged, "package-managed", false, "installed by a package: never self-update; --install and --uninstall are refused")
 	showVersion := flag.Bool("version", false, "print the version and the embedded update key fingerprint, then exit")
 	flag.Parse()
 
 	if *showVersion {
 		fmt.Printf("version %s\nupdate-key %s\n", version, updateKeyLine())
 		return
+	}
+
+	switch {
+	case *enrollToken != "" && *enrollFile != "":
+		log.Fatal("--enroll and --enroll-file cannot be used together")
+	case packageManaged && *install:
+		log.Fatal("this agent is installed by a package; its service is managed by the package")
+	case packageManaged && *uninstall:
+		log.Fatal("this agent is installed by a package; remove the package")
 	}
 
 	if *uninstall {
@@ -68,11 +85,18 @@ func main() {
 		return
 	}
 
-	if procs, why := agentProcs(runtime.NumCPU(), runtime.GOMAXPROCS(0), os.Getenv("GOMAXPROCS")); procs > 0 {
-		runtime.GOMAXPROCS(procs)
-		log.Printf("using %d of %d processors (%s)", procs, runtime.NumCPU(), why)
-	} else {
-		log.Printf("using %d of %d processors (%s)", runtime.GOMAXPROCS(0), runtime.NumCPU(), why)
+	// The enrol file is read before the state directory is touched: a file
+	// refused leaves the host as it was.
+	server, token := *serverURL, *enrollToken
+	if *enrollFile != "" {
+		fileServer, fileToken, err := readEnrollFile(*enrollFile)
+		if err == nil {
+			server, err = enrollServer(*serverURL, fileServer)
+		}
+		if err != nil {
+			log.Fatalf("enrollment: %v", err)
+		}
+		token = fileToken
 	}
 
 	state, err := config.Load()
@@ -80,12 +104,12 @@ func main() {
 		log.Fatalf("load state: %v", err)
 	}
 
-	if *enrollToken != "" {
-		if *serverURL == "" {
+	if token != "" {
+		if server == "" {
 			log.Fatal("--enroll requires --server")
 		}
 		host, _ := os.Hostname()
-		id, key, err := api.Enroll(*serverURL, *enrollToken, host, runtime.GOOS+"/"+runtime.GOARCH, version)
+		id, key, err := api.Enroll(server, token, host, runtime.GOOS+"/"+runtime.GOARCH, version)
 		var refused *api.EnrollRefusedError
 		if errors.As(err, &refused) {
 			log.Fatalf("Enrollment refused: %s", refused.Message)
@@ -93,7 +117,7 @@ func main() {
 		if err != nil {
 			log.Fatalf("enrollment failed: %v", err)
 		}
-		state.ServerURL = *serverURL
+		state.ServerURL = server
 		state.AgentID = id
 		state.AgentKey = key
 		if err := config.Save(state); err != nil {
@@ -113,8 +137,22 @@ func main() {
 		return
 	}
 
+	// An enrolment from a file is a step of an install (a package's script,
+	// an MSI's custom action), which goes on only once it has finished: the
+	// agent itself is started by the service.
+	if *enrollFile != "" {
+		return
+	}
+
 	if !state.Enrolled() {
 		log.Fatal("not enrolled; run with --server <url> --enroll <token>")
+	}
+
+	if procs, why := agentProcs(runtime.NumCPU(), runtime.GOMAXPROCS(0), os.Getenv("GOMAXPROCS")); procs > 0 {
+		runtime.GOMAXPROCS(procs)
+		log.Printf("using %d of %d processors (%s)", procs, runtime.NumCPU(), why)
+	} else {
+		log.Printf("using %d of %d processors (%s)", runtime.GOMAXPROCS(0), runtime.NumCPU(), why)
 	}
 
 	// Launched by the Windows SCM: run under the service control dispatcher
@@ -182,6 +220,7 @@ func runAgent(ctx context.Context, state config.State) {
 		self = os.Args[0]
 	}
 	update.CleanupOld(self)
+	updates := selfUpdate{packageManaged: packageManaged}
 
 	poll := 60 * time.Second
 	var currentSpecs []api.SensorSpec
@@ -244,14 +283,10 @@ func runAgent(ctx context.Context, state config.State) {
 		default:
 			log.Printf("heartbeat failed, retrying in %s: %v", poll, err)
 		}
-		// Signed self-update check (no-op without embedded public key).
-		if updateURL := os.Getenv("F0_UPDATE_MANIFEST_URL"); updateURL != "" {
-			if m, err := update.FetchAndApply(updateURL, releaseArtifactName(), self); err != nil {
-				log.Printf("self-update: %v", err)
-			} else if m != nil {
-				log.Printf("updated to %s; restarting", m.Version)
-				execSelf()
-			}
+		// Signed self-update check (no-op without embedded public key, or
+		// for a package-managed agent).
+		if updates.check(os.Getenv("F0_UPDATE_MANIFEST_URL"), self) {
+			execSelf()
 		}
 		select {
 		case <-ctx.Done():
@@ -260,6 +295,37 @@ func runAgent(ctx context.Context, state config.State) {
 		case <-time.After(poll):
 		}
 	}
+}
+
+// selfUpdate is the signed self-update, checked once per heartbeat. A
+// package-managed agent never checks: its package manager owns the binary,
+// and a binary replaced behind it would no longer be the one the package
+// database lists (nor, under ProtectSystem, one the agent may write).
+type selfUpdate struct {
+	packageManaged bool
+	said           bool // that updates come from the package manager
+}
+
+// check applies the update the manifest at manifestURL offers, if any, to
+// the binary self, and says whether the agent is to restart into it.
+func (u *selfUpdate) check(manifestURL, self string) (restart bool) {
+	if u.packageManaged {
+		if !u.said {
+			u.said = true
+			log.Print("self-update: off; this agent is installed by a package, and updates come from the package manager")
+		}
+		return false
+	}
+	if manifestURL == "" {
+		return false
+	}
+	if m, err := update.FetchAndApply(manifestURL, releaseArtifactName(), self); err != nil {
+		log.Printf("self-update: %v", err)
+	} else if m != nil {
+		log.Printf("updated to %s; restarting", m.Version)
+		return true
+	}
+	return false
 }
 
 // incidentFor is the incident a sensor's trigger is spooled as. Its
