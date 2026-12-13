@@ -51,6 +51,8 @@ func (s *agentService) Execute(
 	}()
 
 	status <- svc.Status{State: svc.Running, Accepts: accepted}
+	// Once the SCM has the running state: nothing delays the dispatcher.
+	ensureRecoveryActions()
 
 	for {
 		select {
@@ -75,14 +77,14 @@ func (s *agentService) Execute(
 }
 
 func runAsService(state config.State) error {
-	ensureRecoveryActions()
 	return svc.Run(serviceName, &agentService{state: state})
 }
 
 // ensureRecoveryActions gives a package-managed agent's service the
 // recovery actions the one-line installer's has (service_recovery.go):
-// the MSI cannot write them. It logs what it changed, or why it could not,
-// and never stops the agent.
+// the MSI cannot write them. It runs at every start, so it also replaces
+// actions an administrator or a policy set on the service. It logs what it
+// changed, or why it could not, and never stops the agent.
 func ensureRecoveryActions() {
 	if !shouldSyncRecoveryActions(packageManaged, isWindowsService()) {
 		return
