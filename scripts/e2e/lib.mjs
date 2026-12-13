@@ -250,6 +250,33 @@ export async function settle(page) {
     .catch(() => {});
 }
 
+/**
+ * A console session that confirmed its key more than 5 minutes ago is asked
+ * for it again before a reveal (a credential, a breadcrumb's password, a
+ * cloud decoy's files) or a new access key. For a suite whose such action
+ * may run that late: when the step-up dialog shows within `ms`, type `key`
+ * (the session's own) and confirm, and wait for the API to accept it; else
+ * return at once. Answers whether the dialog was shown. Throws when the API
+ * refuses the key.
+ */
+export async function answerStepUp(page, key, ms = 2000) {
+  const dialog = page.getByTestId("step-up-dialog");
+  try {
+    await dialog.waitFor({ state: "visible", timeout: ms });
+  } catch {
+    return false;
+  }
+  await dialog.getByLabel("access key", { exact: true }).fill(key);
+  const answered = page.waitForResponse(
+    (r) => new URL(r.url()).pathname === "/api/v1/auth/step-up" && r.request().method() === "POST",
+  );
+  await dialog.getByRole("button", { name: "Confirm", exact: true }).click();
+  const res = await answered;
+  if (res.status() !== 204) throw new Error(`the step-up was answered ${res.status()}`);
+  await dialog.waitFor({ state: "hidden" });
+  return true;
+}
+
 /** Forward a gateway-style incident directly to the API (test seeding). */
 export function forwardIncident(tokenId, event, severity) {
   return apiJson("/api/v1/incidents", {
