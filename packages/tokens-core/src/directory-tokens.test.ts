@@ -85,15 +85,40 @@ describe("ad_account", () => {
 
       it("draws a long password from the system generator and never shows it", () => {
         expect(create).toContain("[System.Security.Cryptography.RandomNumberGenerator]");
-        expect(create).toContain("ConvertTo-SecureString -String $plain -AsPlainText -Force");
-        expect(create).toContain("$plain = $null");
-        expect(create).toMatch(/\$chars\.Count -lt (\d+)/);
-        expect(Number(/\$chars\.Count -lt (\d+)/.exec(create)![1])).toBeGreaterThanOrEqual(32);
+        expect(create).toMatch(/\$chars = New-Object char\[\] (\d+)\r\n/);
+        expect(Number(/\$chars = New-Object char\[\] (\d+)/.exec(create)![1])).toBeGreaterThanOrEqual(32);
         expect(create).not.toMatch(/Write-(Host|Output|Verbose|Debug|Warning|Information)/);
         expect(create).not.toMatch(/(Out-File|Set-Content|Add-Content|Export-|>>?\s)/);
-        // the only places the variables appear
-        const uses = create.split("\r\n").filter((l) => /\$plain\b/.test(l));
-        for (const l of uses) expect(l).toMatch(/\$plain = |ConvertTo-SecureString|\$plain\.IndexOf|-cmatch|-match|\$plain = \$null/);
+      });
+
+      // PowerShell module logging (event 4103) records the value of every
+      // parameter a cmdlet is called with: the password is built into the
+      // SecureString by method calls, one character at a time, and never
+      // exists as one string.
+      it("never hands the password to a cmdlet, and never holds it as one string", () => {
+        expect(create).not.toContain("ConvertTo-SecureString");
+        expect(create).not.toMatch(/-AsPlainText/i);
+        expect(create).not.toMatch(/\$plain\b/);
+        expect(create).not.toMatch(/-join|-split|-f\s|Get-Random|ForEach-Object|Where-Object|\[string\]::|New-Object (System\.)?String\b/i);
+        expect(create).toContain("$secure = New-Object System.Security.SecureString");
+        expect(create).toContain("foreach ($ch in $chars) { $secure.AppendChar($ch) }");
+        expect(create).toContain("$secure.MakeReadOnly()");
+        expect(create).toContain("[Array]::Clear($chars, 0, $chars.Length)");
+        expect(create).toContain("[Array]::Clear($buffer, 0, $buffer.Length)");
+        // The clearing sits in a finally block, after the SecureString is built.
+        const fin = create.indexOf("    } finally {");
+        expect(fin).toBeGreaterThan(create.indexOf("$secure.MakeReadOnly()"));
+        expect(create.indexOf("[Array]::Clear($chars, 0, $chars.Length)")).toBeGreaterThan(fin);
+        // Every line that touches a character of the password calls no
+        // cmdlet (Verb-Noun) and pipes nothing; the one cmdlet on such a line
+        // is the New-Object that makes the empty array.
+        const touching = create.split("\r\n").filter((l) => /\$(chars|ch)\b/.test(l));
+        expect(touching.length).toBeGreaterThan(3);
+        for (const l of touching) {
+          const code = withoutLiterals(l).replace(/^\s+\$chars = New-Object char\[\] \d+$/, "");
+          expect(code, l).not.toMatch(/\b[A-Za-z]+-[A-Za-z]+\b/);
+          expect(code, l).not.toContain("|");
+        }
       });
 
       it("has the cmdlet binding, an optional Path parameter and the module import", () => {
@@ -110,7 +135,9 @@ describe("ad_account", () => {
       it("prints the object GUID and nothing else", () => {
         expect(create).toContain("$account.ObjectGUID.ToString()");
         for (const l of create.split("\r\n").filter((l) => /\$secure\b/.test(l))) {
-          expect(l).toMatch(/^\s+\$secure = ConvertTo-SecureString|-AccountPassword \$secure -Enabled|^\s+\$secure\.Dispose\(\)$/);
+          expect(l).toMatch(
+            /^\s+\$secure = New-Object System\.Security\.SecureString$|\$secure\.AppendChar\(\$ch\)|^\s+\$secure\.MakeReadOnly\(\)$|-AccountPassword \$secure -Enabled|^\s+\$secure\.Dispose\(\)$/,
+          );
         }
       });
 
@@ -172,8 +199,16 @@ describe("ad_account", () => {
   it("redraws a password that holds three characters of the account name, and fails without printing anything secret", () => {
     const { create } = scripts(CONFIGS["kerberoast"]!);
     expect(create).toContain("$name = 'svc-sql01'");
-    expect(create).toContain("$plain.IndexOf($name.Substring($i, 3), [System.StringComparison]::OrdinalIgnoreCase)");
-    expect(create).toContain("} until (-not $clash -and");
+    expect(create).toContain("$upper = $name.ToUpperInvariant()");
+    // compared character by character, case folded, never as a string
+    for (const k of [0, 1, 2]) {
+      const j = k === 0 ? "$j" : `$j + ${k}`;
+      const i = k === 0 ? "$i" : `$i + ${k}`;
+      expect(create).toContain(`[char]::ToUpperInvariant($chars[${j}]) -ceq $upper[${i}]`);
+    }
+    expect(create).toContain("for ($i = 0; $i -le $upper.Length - 3 -and -not $clash; $i++)");
+    expect(create).toContain("for ($j = 0; $j -le $chars.Length - 3; $j++)");
+    expect(create).toContain("} until (-not $clash -and $hasUpper -and $hasLower -and $hasDigit)");
     expect(create).toMatch(/    \} catch \{\r\n        \$secure\.Dispose\(\)\r\n        throw\r\n    \}/);
   });
 
