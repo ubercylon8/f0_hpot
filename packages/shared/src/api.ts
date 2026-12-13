@@ -105,6 +105,7 @@ export const incidentReportSchema = z.object({
   // event always passes, an agent-reported one gets no other check.
   event: reportedEventSchema,
 });
+export type IncidentReport = z.infer<typeof incidentReportSchema>;
 
 // ---- alert channels --------------------------------------------------------
 
