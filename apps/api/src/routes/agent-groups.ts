@@ -28,6 +28,7 @@ import {
   profileRows,
   releaseMember,
   sameProfile,
+  storedProfileTokenError,
   writeProfile,
   type GroupSensorRow,
 } from "../groups/profile.js";
@@ -371,9 +372,8 @@ export function registerAgentGroupRoutes(app: FastifyInstance, db: Db, sealer: S
     { config: { permission: "agents:write", audit: "agent_group.members_add" } },
     async (request, reply) => {
       const { id } = request.params as { id: string };
-      if (db.select({ id: agentGroups.id }).from(agentGroups).where(eq(agentGroups.id, id)).get() === undefined) {
-        return reply.notFound("agent group not found");
-      }
+      const group = db.select({ name: agentGroups.name }).from(agentGroups).where(eq(agentGroups.id, id)).get();
+      if (group === undefined) return reply.notFound("agent group not found");
       const parsed = agentGroupMembersSchema.safeParse(request.body);
       if (!parsed.success) return reply.badRequest(describeIssues(parsed.error.issues));
       const ids = [...new Set(parsed.data.agentIds)];
@@ -408,7 +408,13 @@ export function registerAgentGroupRoutes(app: FastifyInstance, db: Db, sealer: S
           }
           // Already a member: skipped.
           const added = ids.filter((a) => found.get(a) === null);
-          const { changed, refusals } = materialise(tx, sealer, id, profileRows(tx, id), added, at);
+          const profile = profileRows(tx, id);
+          // A token revoked or deleted since the profile was saved is not given to a new member.
+          if (added.length > 0) {
+            const stale = storedProfileTokenError(tx, group.name, profile);
+            if (stale !== null) throw stale;
+          }
+          const { changed, refusals } = materialise(tx, sealer, id, profile, added, at);
           if (refusals.length > 0) throw memberRefused(refusals);
           if (added.length > 0) tx.update(agents).set({ groupId: id }).where(inArray(agents.id, added)).run();
           return { added, changed };

@@ -76,7 +76,7 @@ async function setup() {
   await built.app.ready();
   const { app, db, sealer } = built;
   const admin = bearer(ADMIN);
-  const call = (method: "GET" | "POST" | "PUT" | "DELETE", url: string, payload?: unknown, headers = admin) =>
+  const call = (method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", url: string, payload?: unknown, headers = admin) =>
     app.inject({ method, url, headers, ...(payload === undefined ? {} : { payload: payload as Record<string, unknown> }) });
   const create = (body: Record<string, unknown>) => call("POST", "/api/v1/agent-groups", body);
   const created = async (body: Record<string, unknown>): Promise<AgentGroup> => {
@@ -639,6 +639,27 @@ describe("membership", () => {
     expect(gone.statusCode, gone.body).toBe(200);
     expect((await s.call("GET", `/api/v1/agent-groups/${web.id}`)).statusCode).toBe(404);
     expect(s.lastAudit("agent_group.delete")).toMatchObject({ outcome: "ok", targetId: web.id, detail: { sensors: 1 } });
+  });
+
+  it("a member add re-checks the profile's own tokens: one revoked since the save is not given to a new member", async () => {
+    const s = await setup();
+    const a = await agentFixture(s.app, { hostname: "host-a", admin: s.admin });
+    const group = await s.created({ name: "web", sensors: [SSH] });
+    const tokenId = group.sensors[0]?.config["token_id"] as string;
+    expect((await s.call("PATCH", `/api/v1/tokens/${tokenId}/status`, { status: "revoked" })).statusCode).toBe(200);
+    const boundBefore = s.bound(a.agentId);
+    const res = await s.add(group.id, [a.agentId]);
+    expect(res.statusCode, res.body).toBe(409);
+    expect(res.json()).toEqual({
+      error: "profile_token_invalid",
+      message:
+        `sensors.0 of group web: sensor "ssh" names revoked token ${tokenId} — detections would be dropped; ` +
+        "save the group with another token for it (or none, and one is made), then add its members",
+    });
+    const after = await s.listed(a.agentId);
+    expect(after).toMatchObject({ groupId: null, sensorsVersion: 0, sensors: [] });
+    expect(s.bound(a.agentId)).toEqual(boundBefore);
+    expect(s.lastAudit("agent_group.members_add")).toMatchObject({ outcome: "error", detail: { error: "profile_token_invalid" } });
   });
 
   it("a group's rows count toward the 64 a breadcrumb plant checks", async () => {

@@ -85,16 +85,34 @@ export function profileRows(db: DbOrTx, groupId: string): GroupSensorRow[] {
 }
 
 /**
- * The token a profile sensor reports against: the one it names, checked as
- * the agent's own save checks it, or (none named) a honeypot token minted
- * for it, named after the group (plan's call, decision 2: one token for the
+ * Why a profile sensor cannot report against the token it names, checked as
+ * the agent's own save checks it (it exists, is active, is no ad_account),
+ * or null when it can.
+ */
+export function profileTokenError(tx: DbOrTx, kind: string, tokenId: string): ProfileError | null {
+  if (tokenId.length > TOKEN_ID_MAX_LENGTH) return new ProfileError("sensor_token_invalid", `sensor "${kind}": token_id is not a token id`);
+  const target = tx.select({ type: tokens.type, status: tokens.status }).from(tokens).where(eq(tokens.id, tokenId)).get();
+  if (!target) return new ProfileError("sensor_token_invalid", `sensor "${kind}" names unknown token ${tokenId}`);
+  if (isDirectoryTokenType(target.type)) {
+    return new ProfileError(
+      "winlog_token_invalid",
+      `sensor "${kind}" names ad_account token ${tokenId} as its own token_id: an ad_account token is listed in a winlog sensor's tokens`,
+    );
+  }
+  if (target.status !== "active") {
+    return new ProfileError("sensor_token_invalid", `sensor "${kind}" names ${target.status} token ${tokenId} — detections would be dropped`);
+  }
+  return null;
+}
+
+/**
+ * The token a profile sensor reports against: the one it names
+ * (profileTokenError), or (none named) a honeypot token minted for it,
+ * named after the group (plan's call, decision 2: one token for the
  * profile sensor, bound to every member).
  */
 function profileToken(tx: DbOrTx, kind: string, supplied: unknown, groupName: string, now: Date): string {
   const tokenId = typeof supplied === "string" ? supplied.trim() : "";
-  if (tokenId.length > TOKEN_ID_MAX_LENGTH) {
-    throw new ProfileError("sensor_token_invalid", `sensor "${kind}": token_id is not a token id`);
-  }
   if (tokenId === "") {
     const minted = newTokenId();
     const host = `group ${hostLabel(groupName)}`;
@@ -110,18 +128,31 @@ function profileToken(tx: DbOrTx, kind: string, supplied: unknown, groupName: st
       .run();
     return minted;
   }
-  const target = tx.select({ type: tokens.type, status: tokens.status }).from(tokens).where(eq(tokens.id, tokenId)).get();
-  if (!target) throw new ProfileError("sensor_token_invalid", `sensor "${kind}" names unknown token ${tokenId}`);
-  if (isDirectoryTokenType(target.type)) {
-    throw new ProfileError(
-      "winlog_token_invalid",
-      `sensor "${kind}" names ad_account token ${tokenId} as its own token_id: an ad_account token is listed in a winlog sensor's tokens`,
+  const problem = profileTokenError(tx, kind, tokenId);
+  if (problem !== null) throw problem;
+  return tokenId;
+}
+
+/**
+ * The first stored profile sensor whose own token can no longer receive its
+ * detections (revoked or deleted since the profile was saved), as a 409
+ * profile_token_invalid naming the sensor and the token: a member joining
+ * would run a sensor that reports into a void. Null when every one can.
+ */
+export function storedProfileTokenError(tx: DbOrTx, groupName: string, profile: readonly GroupSensorRow[]): ProfileError | null {
+  for (const p of profile) {
+    const tokenId = p.config["token_id"];
+    const problem =
+      typeof tokenId === "string" ? profileTokenError(tx, p.kind, tokenId) : new ProfileError("sensor_token_invalid", `sensor "${p.kind}" names no token`);
+    if (problem === null) continue;
+    return new ProfileError(
+      "profile_token_invalid",
+      `${groupSensorLabel(groupName, p.position)}: ${problem.message}; save the group with another token for it ` +
+        "(or none, and one is made), then add its members",
+      409,
     );
   }
-  if (target.status !== "active") {
-    throw new ProfileError("sensor_token_invalid", `sensor "${kind}" names ${target.status} token ${tokenId} — detections would be dropped`);
-  }
-  return tokenId;
+  return null;
 }
 
 /**
