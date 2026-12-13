@@ -42,7 +42,8 @@ for byte into `bin/f0-deception-agent-1.2.3-windows-amd64.msi`. wixl 0.106 runs 
 `wixl.Dockerfile` (the image build is the one step with a network; it is sent that file alone), with no network, as
 the caller, a read-only root, and only an empty output directory, the exe and this directory mounted. Any wixl output on
 stderr fails the build. ProductVersion is the version padded to three numbers (`v1` gives 1.0.0, `v0.0.0` gives 0.0.0);
-a fourth number, or one over 255.255.65535, is refused, since Windows Installer would not order it.
+a fourth number, or one over 255.255.65535, is refused, since Windows Installer would not order it
+(`in-container.sh msi-version`; the release's tag check runs it, so such a tag is refused before anything is built).
 
 ```bat
 msiexec /i f0-deception-agent-1.2.3-windows-amd64.msi /qn
@@ -70,7 +71,9 @@ msiexec /x f0-deception-agent-1.2.3-windows-amd64.msi /qn
 - The MSI is not reproducible (wixl stamps a new revision UUID and the build time) and not Authenticode-signed.
 
 The `agent-msi` job of CI installs it on a GitHub-hosted `windows-latest` runner: a failed enrolment rolled back, the
-launch condition, an install without `SERVER`, an upgrade, an uninstall.
+launch condition, an install without `SERVER`, an upgrade, an uninstall; then, against `fakeconsole.go` on the
+runner's loopback address, an enrolling install (the service running, the recovery actions the agent set, the token
+file left as it was), an upgrade that starts it again without enrolling again, and an uninstall that keeps the state.
 
 ## Testing
 
