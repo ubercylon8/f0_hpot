@@ -137,7 +137,7 @@ s.tool(
 
 s.tool(
   "list_tokens",
-  "List all canarytokens with status; a cloud decoy (aws_keys, azure_config) with its state and key id, never a secret.",
+  "List canarytokens with status, at most 5000, newest first; a cloud decoy (aws_keys, azure_config) with its state and key id, never a secret.",
   {},
   async () => {
     const rows = await api<unknown>("/tokens");

@@ -75,7 +75,7 @@ Every request to the API resolves to at most one principal:
 | Principal | Credential | Allowed |
 |---|---|---|
 | Access key | `Authorization: Bearer f0k_<…>`; stored as a SHA-256 hash with a label, a role, an optional expiry and its creator | The routes its role allows |
-| Console session | Cookie `f0_session`, opened with an access key or the admin token | The role of the key it was opened with, read again on every request; a reveal or a new access key only within 5 minutes of confirming that key ([step-up](#step-up-for-reveals)) |
+| Console session | Cookie `f0_session`, opened with an access key or the admin token | The role of the key it was opened with, read again on every request; a reveal, a new access key or an agent's re-enrollment window only within 5 minutes of confirming that key ([step-up](#step-up-for-reveals)) |
 | Environment admin | `F0_ADMIN_TOKEN`, as a bearer or to open a session | `admin` |
 | Gateway | `F0_INTERNAL_SECRET` as a bearer | The internal routes only: forwarding an event, reading a token's artifact |
 | Agent | Its agent key as a bearer, with its id in `x-agent-id` (in the body for the heartbeat) | Reporting incidents (`POST /api/v1/incidents`); its heartbeat route checks the key itself |
@@ -218,15 +218,18 @@ itself.
 ### Step-up for reveals
 
 A session lasts 12 hours, so a browser left signed in, or a stolen
-session cookie, would otherwise reveal secrets all day. Five routes
+session cookie, would otherwise reveal secrets all day. Six routes
 declare `stepUp: true`, enforced by the access hook
 (`apps/api/src/route-access.ts`): the four that
 show a secret, `POST /api/v1/incidents/:id/reveal` (captured credentials),
 `POST /api/v1/breadcrumbs/:id/reveal` (a breadcrumb's password) and a
 cloud decoy's `GET /api/v1/tokens/:id/cloud/module` and
 `GET /api/v1/tokens/:id/cloud/credentials` (with their `HEAD` routes), and
-`POST /api/v1/auth/keys`, because minting a key is a reveal by another
-road: a new key is a bearer that is never asked. On those routes a
+two that reveal by another road: `POST /api/v1/auth/keys`, because a new
+key is a bearer that is never asked, and
+`POST /api/v1/agents/:id/reenroll`, because the key the next enrollment
+takes receives the agent's delivered breadcrumbs, passwords included
+(asked for every agent, whatever it holds today). On those routes a
 session principal is let through only within 5 minutes
 (`STEP_UP_WINDOW_MS`) of confirming its key. Signing in confirms it; after
 that, `POST /api/v1/auth/step-up` with `{"key": "<the key>"}` confirms it
@@ -247,9 +250,10 @@ key, confirms it and tries the request once more.
   the session is asked. A step-up never lengthens the session.
 - A request with a bearer key (scripts, the MCP server) and open mode's
   anonymous admin are never asked: the bearer is the key.
-- Not covered: allowing an agent's re-enrollment and reading the bootstrap
-  enrollment token hand out agent and enrollment credentials, which cannot
-  reveal.
+- Reading the bootstrap enrollment token (`GET /api/v1/agent-bootstrap`)
+  is not asked: an agent it enrolls is a new one, which holds no
+  breadcrumb, and it cannot take over an enrolled host unless a
+  re-enrollment window, itself asked for above, is open.
 - A console tab of an earlier release takes `step_up_required` as any
   `401` and shows the sign-in screen; signing in again confirms the new
   session.
@@ -476,11 +480,9 @@ recorded answers `500 audit_unavailable` and returns nothing. It is
 limited to 30 a minute per principal, and answered with
 `cache-control: no-store`. It answers `410` once the values have expired;
 a partial answer names the expired entries. No MCP tool reveals a
-credential. No reveal, of a captured credential or of a breadcrumb's
-password, asks the caller to authenticate again: the permission, the
-shared rate limit and the audit row written first are the controls. A
-step-up for reveals is planned, without a date. The console shows a value only while the incident panel is
-open and never writes it to browser storage.
+credential. A console session must have confirmed its key within the last
+5 minutes (see "Step-up for reveals"). The console shows a value only
+while the incident panel is open and never writes it to browser storage.
 
 **Retention.** An hourly sweep, first run right after start, deletes:
 
@@ -617,7 +619,8 @@ file, and its profile name is no user name a honeypot is sent.
 audited before the value is sent (`500 audit_unavailable` and nothing
 when it cannot be), answered with `cache-control: no-store`, and limited
 to 30 a minute per principal together with the incident reveal; like it,
-it asks for no re-authentication. For a cloud breadcrumb the reveal
+it asks a console session to have confirmed its key within the last 5
+minutes ("Step-up for reveals"). For a cloud breadcrumb the reveal
 answers the cloud key's secret in the same field, read from the cloud
 decoy's sealed row. No list,
 plant answer, MCP tool or alert carries it. The breadcrumbs table is
@@ -629,8 +632,9 @@ password in clear, by design, and it travels to the planting agent in
 its heartbeat answers: whoever holds that agent's key receives it.
 Opening the re-enrollment window of an agent that is delivered
 breadcrumbs therefore needs `credentials:reveal` as well
-(`403 breadcrumbs_delivered` otherwise), and a plant is refused while a
-window is open (`409 reenroll_open`). What that does not cover:
+(`403 breadcrumbs_delivered` otherwise), opening any agent's window asks a
+console session for a step-up, and a plant is refused while a window is
+open (`409 reenroll_open`). What that does not cover:
 
 - After someone with `credentials:reveal` opens a window, whoever enrolls
   first under that host name within the hour receives the files: anyone
@@ -1325,7 +1329,7 @@ agent has not reported a platform the rule knows.
 | Security headers | The API sets `x-content-type-options: nosniff`, `x-frame-options: DENY`, `referrer-policy: no-referrer` and `cache-control: no-store` on every response. The installer's Caddyfile sets, for the console, a content security policy (`default-src 'none'`; scripts, images, fonts and connections from the console's own origin; styles from its own origin and inline; `frame-ancestors 'none'`, `base-uri 'self'`, `form-action 'self'`), `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, a `Permissions-Policy` that turns off camera, microphone, geolocation, payment, USB and motion sensors, and, on the public HTTPS console only, `Strict-Transport-Security` for one year |
 | Clean shutdown | On `SIGTERM` or `SIGINT` the API stops accepting requests, lets those in flight finish for up to 10 seconds, stops the delivery worker, checkpoints and closes the database and exits 0; after 10 seconds it exits regardless. The gateway flushes its queue for up to 5 seconds and closes its listeners |
 | Proxy headers are believed only from the proxy | `X-Forwarded-For`, `-Proto` and `-Host` are read only when the TCP peer is in `F0_TRUSTED_PROXIES`; the compose file sets it to Caddy's fixed address alone |
-| A suppression stops alerts, never detection (`AGENTS.md`, invariant 18) | `matchSuppression` in the ingest transaction (`apps/api/src/triage/suppressions.ts`, `routes/tokens.ts`): a matched incident is stored with `suppressed_by`, grouped and listed with the suppression's reason, counted unacknowledged, and kept from the throttle, every digest and every channel; a `critical` incident, a source that is not an address, and an event with none are never suppressed; the window is half-open and read against the time the API received the hit, never the time the event claims. A suppression is created, changed and ended only with `channels:write`, never deleted, and needs a network no wider than a /16 (IPv4) or /48 (IPv6) (`cidr_too_broad`), an end after its start and in the future (`window_invalid`) and at most 90 days after its start (`window_too_long`, an edit counted from the suppression's own start), a start at most 30 days ahead (`start_too_late`), and a reason; at most 100 are scheduled or active at once (`409 too_many_suppressions`); a start that has passed cannot change (`409 suppression_started`), and a row whose stored scope does not read back cannot be edited (`409 suppression_unreadable`), only ended. Every create, edit and end is audited and raises a `suppression_changed` system alert (high) to every channel that takes system alerts, never held back by the hourly limit; the answer says `announced: false` when no channel took it. A lookup that throws means "not suppressed"; a stored row wider than the limits, longer than 90 days, or with times or a scope list that do not parse suppresses nothing. MCP has no tool that touches a suppression |
+| A suppression stops alerts, never detection (`AGENTS.md`, invariant 18) | `matchSuppression` in the ingest transaction (`apps/api/src/triage/suppressions.ts`, `routes/tokens.ts`): a matched incident is stored with `suppressed_by`, grouped and listed with the suppression's reason, counted unacknowledged, and kept from the throttle, every digest and every channel; a `critical` incident, a source that is not an address, and an event with none are never suppressed; the window is half-open and read against the time the API received the hit, never the time the event claims. A suppression is created, changed and ended only with `channels:write`, never deleted, and needs a network no wider than a /16 (IPv4) or /48 (IPv6) (`cidr_too_broad`), an end after its start and in the future (`window_invalid`) and at most 90 days after its start (`window_too_long`, an edit counted from the suppression's own start), a start at most 30 days ahead (`start_too_late`), and a reason; at most 100 are scheduled or active at once (`409 too_many_suppressions`); a start that has passed cannot change (`409 suppression_started`), and a row whose stored scope does not read back cannot be edited (`409 suppression_unreadable`), only ended. Every create, edit and end is audited and raises a `suppression_changed` system alert (high) to every channel that takes system alerts, never held back by the hourly limit; the answer says `announced: false` when no channel took it, and an edit that changes nothing answers `unchanged: true`, unannounced and unaudited. A token tag change that adds or removes a tag a live suppression's scope (or an enabled channel's tag filter) names raises one `token_tags_changed` (high) per request, and a channel change that can narrow its reach raises `channel_changed` (high), both to the channels that took system alerts before the change and past the hourly limit (`apps/api/src/triage/tag-changes.ts`, `apps/api/src/alerts/channel-changes.ts`, `token-tag-changes.test.ts`, `channel-changes.test.ts`). A lookup that throws means "not suppressed"; a stored row wider than the limits, longer than 90 days, or with times or a scope list that do not parse suppresses nothing. MCP has no tool that touches a suppression |
 | Source labels never change severity or routing | Labels (the most specific known network, and the agents, at most five named, whose last heartbeat came from the address within the last 7 days, each with that heartbeat's time) are computed by the incident and group read routes only (`apps/api/src/triage/networks.ts`), never at ingest, and are in no alert payload. An agent's last address is the heartbeat's client address, through `F0_TRUSTED_PROXIES` like every other |
 
 The Semgrep rules are a syntactic guard, not a sandbox: a module name the
@@ -1876,14 +1880,27 @@ nobody assumes it is.
   proved or a cloud key used). The limits (a /16 or /48 at most, 90 days at
   most, a reason, an announcement to every channel that takes system
   alerts) bound the blind spot; they do not remove it. Suppress the
-  scanner's own addresses, for the time it runs.
-- **A `channels:write` session can quietly narrow or disable a channel.**
-  Disabling or deleting a channel, turning its `system` switch off,
-  raising its `minSeverity` or narrowing its filters is audited
-  (`channel.update`, `channel.delete`), but raises no system alert. Done to every channel first, it leaves a later suppression
-  announced to nobody: the API answers `announced: false` and the console
-  says so to the person making it, and an announcement no channel took is
-  not sent later. Review those rows in the audit log.
+  scanner's own addresses, for the time it runs. A DNS hit's source is the
+  address its UDP query claims, which a sender can forge: a DNS-kind hit
+  can be made to fall inside a suppressed network, or to carry a known
+  network's label.
+- **The last channel that takes system alerts can be silenced unannounced.**
+  A channel change that can narrow what it receives (turning it off,
+  deleting it, pointing it elsewhere, throttling it, its `system` switch
+  off, a higher `minSeverity`, fewer token types, ids or tags) raises a
+  `channel_changed` system alert (high) to the channels that took system
+  alerts before the change, the changed one included unless it was turned
+  off, deleted or pointed elsewhere; so is a token tag change that moves a
+  tag a live suppression or an enabled channel's filter names
+  (`token_tags_changed`). Turning off, deleting or re-pointing the last
+  channel that takes system alerts is told to nobody, and after that a
+  suppression is announced to nobody: the API answers `announced: false`
+  and the console says so to the person making it, and an announcement no
+  channel took is not sent later. A new secret or another signing is not
+  announced: deliveries then fail, which `channel_failing` reports.
+  Revoking or hard-deleting tokens stops their detection and is audited
+  (`token.status`, `token.delete`, `token.bulk`), not announced. Review
+  those rows in the audit log.
 - **A source label is a hint, not attribution.** An agent named beside an
   address is one whose last heartbeat, within the last 7 days, came from
   it, as the API saw it (through `F0_TRUSTED_PROXIES`): hosts behind one
@@ -1899,9 +1916,9 @@ nobody assumes it is.
   alert payload, not from readers of the console.
 - **Step-up proves the key, not the person.** Within 5 minutes of a
   confirmation, a session reveals as before; a bearer key is never asked,
-  so a stolen key reveals whatever its role may; and allowing an agent's
-  re-enrollment or viewing the bootstrap enrollment token asks for no
-  step-up.
+  so a stolen key reveals whatever its role may; and viewing the bootstrap
+  enrollment token asks for no step-up (an agent it enrolls is new and
+  holds no breadcrumb).
 
 **Not exercised end to end for this release:** the release workflow with
 the real signing secret; an installer run by an operator whose uid is not
@@ -2035,7 +2052,7 @@ after the table names what has none. Run the API tests with
 | Every command the shell acts on is reported: 37 ways of hiding a `wget` (aliases, `sudo bash -c`, substitutions, variables, here-documents piped to a shell, `nohup`/`time`/`timeout`, bytes that are not UTF-8, an address hidden in a masked password, a host past the 256-byte cut of its target, a value masked that its report does not carry) each either put its address in some event or are not acted on (the 3 that reach the 64-report cap and the 2 ninth targets); a file read past the cap is not shown | `agent/internal/sensors/shell_round5_test.go`: `TestShellRoutesHideNoAddress`, `TestShellNetworkCommandsCarryTheirTargets`, `TestShellFileReadPastTheCapShowsNothing`; `shell_round4_test.go`: `TestShellCutLinesReportWhatTheyRun` |
 | Three real clients against a running agent: `xfreerdp3` gives `cookie_user` and a CredSSP capture whose hash is only in the vault; `smbclient` lists the share, fetches a file and is refused a `put`, each reported; OpenSSH sees the same host key after the agent restarts, each command is reported and nothing is written on the host | `node scripts/e2e/honeypots.mjs` (self-contained; 3 of 3; needs `xfreerdp3`, `smbclient` and `ssh`, and runs in a private network namespace, see `AGENTS.md`). The Go tests `TestRDPRealClientXfreerdp`, `TestSMBRealClientSmbclient` and `TestSSHRealClientOpenSSH` run the same clients against a sensor when they are installed and are skipped otherwise |
 | An older signed manifest is not applied | `agent/internal/update/update_test.go`: `TestAnOlderSignedManifestIsNotApplied` |
-| A session reveals or mints a key only within 5 minutes of confirming its own key; a bearer is never asked; the key is stored nowhere | `apps/api/src/step-up.test.ts`: "a session reveals within 5 minutes of signing in, and is asked after", "the session's own key confirms it for another 5 minutes", "another key of the same role does not confirm the session", "a session from before the upgrade (confirmed_at null) is asked at once", "a confirmation that does not parse, or one still ahead, is no confirmation", "a step-up does not lengthen the session", "a bearer key reveals at any age, never asked", "a stale admin session cannot mint a bearer key until it confirms its own", "the breadcrumb reveal asks a stale session, never a bearer", "both cloud downloads ask a stale session, never a bearer"; `authz.test.ts`: "asks for step-up on every route that reveals a credential, and on minting a key"; `apps/web/src/lib/step-up.test.ts` (the console asks once and retries once) |
+| A session reveals, mints a key or opens a re-enrollment window only within 5 minutes of confirming its own key; a bearer is never asked; the bootstrap token is not, and an agent it enrolls receives no existing breadcrumb; the key is stored nowhere | `apps/api/src/step-up.test.ts`: "a session reveals within 5 minutes of signing in, and is asked after", "the session's own key confirms it for another 5 minutes", "another key of the same role does not confirm the session", "a session from before the upgrade (confirmed_at null) is asked at once", "a confirmation that does not parse, or one still ahead, is no confirmation", "a step-up does not lengthen the session", "a bearer key reveals at any age, never asked", "a stale admin session cannot mint a bearer key until it confirms its own", "the breadcrumb reveal asks a stale session, never a bearer", "both cloud downloads ask a stale session, never a bearer", "a stale session is asked before it opens a re-enrollment, whatever the agent holds; a bearer never is", "the bootstrap token is never asked: an agent it enrolls is new and receives no existing breadcrumb"; `authz.test.ts`: "asks for step-up on every route that reveals a credential, and on minting a key"; `apps/web/src/lib/step-up.test.ts` (the console asks once and retries once) |
 | A suppression holds back alerts only: the incident is recorded and grouped, never a `critical` one, the flood spends no throttle, a failure alerts, and every change is announced | `apps/api/src/suppressions.test.ts`: "records a suppressed hit, groups it unacknowledged, and alerts nobody", "never suppresses a critical incident: a breadcrumb's password proved from the scanner's address", "a suppressed flood consumes none of the token's alert ceiling, and no digest counts it", "holds back alerts only inside its half-open window", "matches by the time the hit was received, never by the time its event claims", "fails open: a lookup that throws leaves the incident alerting, logged once a minute by class", "a failure that ends the transaction itself fails the request and stores nothing", "a stored row that does not read back suppresses nothing", "refuses a network broader than a /16 or a /48, and windows that are not one", "starts at most 30 days from now, when created or edited", "creates one: 201, audited, announced on every channel with its network, window and reason", "edits: revision and an announcement per change; the window re-checked from its own start", "an analyst may read but not create, edit or end" |
 | A failed group join never costs an incident or its alert, and the backfill groups as ingest does, once, all or nothing | `apps/api/src/incident-groups.test.ts`: "records the incident and its alert ungrouped, and a worker tick groups it later", "fails the request and writes nothing when the join ends the whole transaction; a retry records the incident and its alert", "keeps every group's unacknowledged count equal to its incident rows, whatever acknowledges them in any order"; `apps/api/src/incident-groups-backfill.test.ts`: "groups the stored incidents exactly as ingest would have, and says how long it took", "runs once: a second migrate changes nothing", "leaves neither the column nor a group when it fails part way, and the next start completes it" |
 | Source labels change no severity; owner and placement leave the console in nothing it generates or sends; a review date stops nothing | `apps/api/src/known-networks.test.ts`: "never changes a severity: a medium hit from a labelled network stays medium and alerts as before", "names an agent only while its last heartbeat is at most 7 days old, with that heartbeat's time"; `apps/api/src/token-meta.test.ts`: "reach no artifact, stored file, gateway route or alert payload"; `apps/api/src/review-due.test.ts`: "no review-due alert carries the token's owner or placement", "a token past its review date still triggers and alerts" |

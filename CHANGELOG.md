@@ -79,8 +79,10 @@ labels its incidents, and an agent's last heartbeat address names the
 agent. A suppression holds back the alerts of an authorised scanner's
 network for a set time: its incidents are still recorded and shown, a
 `critical` one still pages, and every change is announced to every
-channel that takes system alerts. A console session reveals a secret, or
-creates an access key, only within 5 minutes of confirming its key. The
+channel that takes system alerts, as is a channel change or a token tag
+change that could narrow where alerts go. A console session reveals a
+secret, creates an access key or allows an agent's re-enrollment only
+within 5 minutes of confirming its key. The
 first start groups the incidents already stored (upgrade note 51). See
 `docs/USER-GUIDE.md`, `docs/ALERTING.md`, and
 `docs/SECURITY-OVERVIEW.md`, "Step-up for reveals" and "Known limits".
@@ -553,7 +555,10 @@ back.
     indexes. Nothing else is converted. Sessions opened before the upgrade
     have no confirmation and are asked for their key at their first
     reveal; a console tab still running the earlier release shows the
-    sign-in screen instead.
+    sign-in screen instead. Do not run an older release against the
+    upgraded database: its retention sweep deletes incidents without
+    recounting their groups, whose counts then stay wrong until each
+    group's next change.
 52. **`GET /api/v1/tokens` with no parameter returns at most 5000
     tokens**, the newest first, with `x-total-count` saying how many there
     are; scripts that list tokens that way, and MCP's `list_tokens`, see
@@ -561,6 +566,9 @@ back.
     query parameter gives the paged form, `{ tokens, total, nextCursor }`,
     up to 500 a page (`limit`, default 100), following `cursor`; for
     every token, page with `?limit=500` until `nextCursor` is `null`.
+    The console's token pickers (on the dashboard, an agent's sensors and
+    breadcrumbs) still read the capped list: past 5000 tokens the older
+    ones cannot be picked there, with no sign; a later release pages them.
 
 #### Encrypting secrets at rest
 
@@ -923,9 +931,11 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   routes incidents and digests by the token's tags; system alerts carry
   none (`docs/ALERTING.md`, "Routing").
 - **Incident groups.** Each incident joins the group of its token and
-  source (the address, else the reporting agent, else `-`) while hits come
-  less than 24 hours apart by the time the API received them.
-  `GET /api/v1/incident-groups` filters like the incident list and pages
+  source (the address when it parses as one, else the reporting agent,
+  else `-`) while hits come less than 24 hours apart by the time the API
+  received them. `GET /api/v1/incident-groups` filters like the incident
+  list (its `q`, like the incident list's, matches `%` and `_` literally)
+  and pages
   newest activity first; `POST /api/v1/incident-groups/:id/ack` and
   `POST /api/v1/incident-groups/bulk-ack` (at most 200 groups) acknowledge
   the incidents received up to an optional `through`, and
@@ -951,15 +961,28 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   reason, and counted unacknowledged, but never reaches the throttle, a
   digest or a channel; a `critical` one is never suppressed. Every create,
   edit and end raises `suppression_changed` (high) and answers whether a
-  channel took it (`announced`). `GET /api/v1/incidents` takes
-  `suppressed=exclude|only`, and incidents carry `suppression`.
+  channel took it (`announced`); an edit that changes nothing answers
+  `unchanged: true` and is neither announced nor audited.
+  `GET /api/v1/incidents` takes `suppressed=exclude|only`, and incidents
+  carry `suppression`.
+- **Changes that move where alerts go are announced.** A channel change
+  that can narrow what it receives (turned off, deleted, pointed
+  elsewhere, throttled, `system` off, a higher `minSeverity`, a narrower
+  filter) raises `channel_changed` (high), and a token tag change that
+  adds or removes a tag named by a live suppression's scope or an enabled
+  channel's tag filter raises one `token_tags_changed` (high) per request.
+  Both go to the channels that took system alerts before the change, past
+  the hourly limit (`docs/ALERTING.md`, "System alerts"). The
+  `token.bulk_tags` audit row names up to 20 of the tokens changed.
 - **Step-up for reveals** (`docs/SECURITY-OVERVIEW.md`, "Step-up for
   reveals"). A console session reveals a captured credential or a
   breadcrumb's password, downloads a cloud decoy's module or credentials,
-  or creates an access key only within 5 minutes of confirming its key
-  (at sign-in, or `POST /api/v1/auth/step-up`, 10 a minute per address);
-  otherwise `401 step_up_required`, and the console asks for the key and
-  tries once more. Bearer keys are never asked.
+  creates an access key, or allows an agent's re-enrollment (whose next
+  enrollment receives the agent's breadcrumbs) only within 5 minutes of
+  confirming its key (at sign-in, or `POST /api/v1/auth/step-up`, 10 a
+  minute per address); otherwise `401 step_up_required`, and the console
+  asks for the key, naming the action, and tries once more. Bearer keys
+  are never asked; reading the bootstrap enrollment token is not.
 - **The Sources page** in the console: known networks and suppressions.
 
 ### Changed
@@ -1218,8 +1241,8 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   opened its window and when it is written, so a re-tag never drops it
   from the channel that had the first alert.
 - A console session that has not confirmed its key for 5 minutes is asked
-  for it before a reveal, a cloud decoy download or creating an access
-  key; a console tab of an earlier release shows the sign-in screen at
+  for it before a reveal, a cloud decoy download, creating an access key
+  or allowing a re-enrollment; a console tab of an earlier release shows the sign-in screen at
   that point. Scripts and MCP, which send a bearer key, are not asked.
 - Console: the incidents page opens on incident groups (**Single
   incidents** beside it, and a link to one incident opens that view); the
@@ -1472,10 +1495,15 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   that change no severity or route. A token's owner and placement reach no
   generated file, gateway route or alert. A console session reveals a
   secret or mints a key only within 5 minutes of confirming its own key
-  (`auth.step_up`, audited without the key); bearer keys are never asked.
-  A `channels:write` session can still narrow or disable a channel without
-  a system alert, and every role reads owners, placements and agents' last
-  addresses: `docs/SECURITY-OVERVIEW.md`, Known limits.
+  (`auth.step_up`, audited without the key), and allows an agent's
+  re-enrollment only so; bearer keys are never asked. A channel change
+  that can narrow what it receives raises `channel_changed`, and a token
+  tag change that moves a tag a live suppression or a channel's filter
+  names raises `token_tags_changed`, to the channels that took system
+  alerts before it. Turning off the last such channel is told to nobody,
+  revoking or deleting tokens is audited but not announced, and every role
+  reads owners, placements and agents' last addresses:
+  `docs/SECURITY-OVERVIEW.md`, Known limits.
 
 ## [0.1.0]
 

@@ -52,10 +52,11 @@ focuses the search box).
 
 **Confirming your key (step-up).** Showing a secret (a captured
 credential, a breadcrumb's password, a cloud decoy's module or credentials
-file) or creating an access key needs your session to have confirmed its
-access key within the last 5 minutes. Signing in confirms it; after that
-the console asks "Confirm your access key" when you next do one of those
-things, and does it once you type the key you signed in with. The key is
+file), creating an access key or allowing an agent's re-enrollment needs
+your session to have confirmed its access key within the last 5 minutes.
+Signing in confirms it; after that the console asks "Confirm your access
+key", naming what you were doing, when you next do one of those things,
+and does it once you type the key you signed in with. The key is
 sent once and not kept. Cancel, and nothing is revealed or created. A
 session opened before this release is asked on its first reveal, and a
 console tab still running the earlier release shows the sign-in screen
@@ -90,7 +91,10 @@ asked.
   view can be bookmarked. The table shows 100 rows at a time, with
   **load more** and "showing n of total". Select rows to **add tags…** or
   **remove tags…** on up to 1000 tokens at once; a change that would leave
-  any token with more than 16 tags is refused whole, naming the tokens.
+  any token with more than 16 tags is refused whole, naming up to 20 of
+  them. A tag change that adds or removes a tag a live suppression or an
+  enabled channel's tag filter names is announced to every channel that
+  takes system alerts (`token_tags_changed`).
   Hit counts include suppressed incidents.
 - **Incidents** – opens on **Groups**; **Single incidents** beside it
   lists one row per hit as before (a dashboard link to one incident opens
@@ -188,7 +192,8 @@ asked.
   a host that is still listed, open its drawer and choose **Allow
   re-enrollment** first: the confirmation explains that the host may then
   enroll again within one hour, and the drawer and the row show until
-  when. When the agent has breadcrumbs pending, planted or refused, allowing it
+  when. Like a reveal, it asks for your key when this session last
+  confirmed it more than 5 minutes ago. When the agent has breadcrumbs pending, planted or refused, allowing it
   also needs `credentials:reveal` (the admin role; the new key receives
   their files and passwords): an operator is refused with
   `breadcrumbs_delivered` and must ask an admin or retire them first.
@@ -234,7 +239,11 @@ asked.
   always HMAC. **Token tags (any of)** limits a channel to the incidents
   and digests of tokens that carry at least one of up to 32 tags, so a
   team can receive only the alerts of the decoys it owns; the card names
-  them. System alerts are not held back by it.
+  them. System alerts are not held back by it. Turning a channel off,
+  deleting it, pointing it elsewhere or narrowing what it takes is
+  announced to the channels that took system alerts before the change
+  (`channel_changed`); keep more than one channel with system alerts on,
+  since the last one has nobody left to tell.
 - **Audit** (administrators) – who did what: every change made with an
   access key or the admin token, every action refused for lack of
   permission, sign-ins and failed sign-ins, credential

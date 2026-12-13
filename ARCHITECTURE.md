@@ -311,8 +311,8 @@ class at most once a minute.
 
 **The group join** comes after the throttle, in a savepoint
 (`tx.transaction`). `joinGroup` (`apps/api/src/triage/groups.ts`) finds the
-newest group of the token and source key (the address, else
-`agent:<agent id>`, else `-`) whose first hit was received at or before
+newest group of the token and source key (the address when it parses as
+one, else `agent:<agent id>`, else `-`) whose first hit was received at or before
 this one, and joins it when this hit was received less than 24 hours after
 that group's last; otherwise it opens a group. A join that throws is rolled
 back to the savepoint alone, the incident is written with no group, and
@@ -334,9 +334,17 @@ a view over its incidents (its counts are kept with them on ingest,
 acknowledgement and retention, and can be recomputed from them), a
 suppression fails towards alerting, and `critical`, the two proofs of
 invariant 16, pages whatever a suppression says. Every create, change and
-end of a suppression raises a `suppression_changed` system alert, so a
-stolen console session cannot quietly silence a network (`AGENTS.md`,
-invariant 18). The first start after the upgrade groups the incidents
+end of a suppression raises a `suppression_changed` system alert
+(`AGENTS.md`, invariant 18), and so does what could move a suppression's
+or a channel's reach without touching it: a channel change that can
+narrow what it receives raises `channel_changed`, and a token tag change
+that moves a tag a live suppression or an enabled channel's filter names
+raises `token_tags_changed`. All three go out past the hourly limit, to
+the channels that took system alerts before the change. Revoking or
+hard-deleting tokens stops their detection and is audited, not
+announced; and the last channel that takes system alerts has nobody left
+to tell when it is turned off (`docs/SECURITY-OVERVIEW.md`, Known
+limits). The first start after the upgrade groups the incidents
 already stored once, in one SQL pass inside the migration's transaction
 (`backfillIncidentGroups`), by the same rule ingest uses.
 
