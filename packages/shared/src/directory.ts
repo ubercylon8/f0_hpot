@@ -115,6 +115,7 @@ export const WINLOG_EVENTS = [
   "logon_failed",
   "logon_succeeded",
   "events_truncated",
+  "events_skipped",
   "bookmark_lost",
   "ntlm_validation_succeeded",
   "ntlm_validation_failed",

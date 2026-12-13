@@ -82,6 +82,27 @@ describe("winlog incident words", () => {
     );
     expect(winlogIncidentWords({ event: "events_truncated", count: 40, event_ids: [4769, 4625] })?.detail).toBe("event ids 4769, 4625");
   });
+
+  it("names up to five accounts that had events dropped, clamped, and ignores what is not a name", () => {
+    const long = "y".repeat(500);
+    const d = { event: "events_truncated", count: 40, event_ids: [4769], accounts: ["svc-a", 7, long, "b", "c", "d", "e", "f"] };
+    const detail = winlogIncidentWords(d)!.detail;
+    expect(detail.startsWith("accounts svc-a, " + "y".repeat(200) + "…, b, c, d · event ids 4769")).toBe(true);
+    expect(detail).not.toContain(", e");
+    expect(winlogIncidentWords({ event: "events_truncated", count: 2, accounts: "svc-a" })!.detail).toBe("");
+  });
+
+  it("says skipped records may have named a watched account", () => {
+    expect(winlogIncidentWords({ event: "events_skipped", count: 3 })?.label).toBe(
+      "3 event log records could not be read (too large or unreadable) and were skipped: one of them may have named a watched account",
+    );
+    expect(winlogIncidentWords({ event: "events_skipped", count: 1 })?.label).toBe(
+      "1 event log record could not be read (too large or unreadable) and was skipped: it may have named a watched account",
+    );
+    expect(winlogIncidentWords({ event: "events_skipped" })?.label).toBe(
+      "Event log records could not be read (too large or unreadable) and were skipped: one of them may have named a watched account",
+    );
+  });
 });
 
 describe("the ad_account form", () => {

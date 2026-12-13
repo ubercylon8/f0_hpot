@@ -217,13 +217,35 @@ const EVENT_WORDS: Readonly<Record<WinlogEvent, (d: Detail) => DirectoryWords>> 
   events_truncated: (d) => {
     const n = typeof d["count"] === "number" && Number.isFinite(d["count"]) ? (d["count"] as number) : undefined;
     const ids = Array.isArray(d["event_ids"]) ? d["event_ids"].filter((x): x is number => typeof x === "number") : [];
+    // The decoy accounts that had events dropped (the agent sends up to five): names as reported, clamped.
+    const names = Array.isArray(d["accounts"])
+      ? d["accounts"].filter((x): x is string => typeof x === "string" && x !== "").slice(0, 5).map(clamp)
+      : [];
     return {
       label:
         "The agent's rate limit was reached: " +
         (n === undefined
           ? "further events naming a watched account were not reported"
           : `${n} further event${n === 1 ? "" : "s"} naming a watched account ${n === 1 ? "was" : "were"} not reported`),
-      detail: ids.length > 0 ? `event ids ${ids.slice(0, 20).join(", ")}` : "",
+      detail: [
+        names.length > 0 ? `accounts ${names.join(", ")}` : undefined,
+        ids.length > 0 ? `event ids ${ids.slice(0, 20).join(", ")}` : undefined,
+      ]
+        .filter((p): p is string => p !== undefined)
+        .join(" · "),
+    };
+  },
+  events_skipped: (d) => {
+    const n = typeof d["count"] === "number" && Number.isFinite(d["count"]) ? (d["count"] as number) : undefined;
+    const why = "could not be read (too large or unreadable) and";
+    return {
+      label:
+        n === undefined
+          ? `Event log records ${why} were skipped: one of them may have named a watched account`
+          : n === 1
+            ? `1 event log record ${why} was skipped: it may have named a watched account`
+            : `${n} event log records ${why} were skipped: one of them may have named a watched account`,
+      detail: "",
     };
   },
   bookmark_lost: () => ({
