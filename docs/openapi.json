@@ -10581,6 +10581,7 @@
         "type": "object",
         "properties": {
           "techniques": {
+            "maxItems": 64,
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/attackTechniqueSchema"

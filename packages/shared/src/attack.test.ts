@@ -9,6 +9,7 @@ import {
   ATTACK_PARENT_TECHNIQUE_NAMES,
   ATTACK_TACTIC_NAMES,
   ATTACK_TECHNIQUES,
+  ATTACK_TECHNIQUES_PER_HIT_MAX,
   attackSchema,
   attackTacticSchema,
   attackTechniqueIdSchema,
@@ -108,6 +109,13 @@ describe("techniquesFor", () => {
       tactics: ["credential-access"],
     });
     expect(attackSchema.safeParse({ techniques: got }).success).toBe(true);
+  });
+
+  it("caps an attack at a fixed number of techniques", () => {
+    expect(ATTACK_TECHNIQUES_PER_HIT_MAX).toBe(64);
+    const one = techniquesFor({ tokenType: "dns" })[0];
+    expect(attackSchema.safeParse({ techniques: Array.from({ length: 64 }, () => one) }).success).toBe(true);
+    expect(attackSchema.safeParse({ techniques: Array.from({ length: 65 }, () => one) }).success).toBe(false);
   });
 
   it("adds nothing for an unknown type, kind or sensor kind, and never throws", () => {

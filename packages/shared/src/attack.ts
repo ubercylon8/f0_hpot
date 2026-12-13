@@ -75,8 +75,16 @@ export const attackTechniqueSchema = z.object({
 });
 export type AttackTechnique = z.infer<typeof attackTechniqueSchema>;
 
+/**
+ * The most techniques one `attack` carries: a fixed number, never the
+ * table's size, so a reader one release behind an API whose table grew
+ * still reads it. A hit's techniques are a few (its token type's, kind's
+ * and sensor kind's).
+ */
+export const ATTACK_TECHNIQUES_PER_HIT_MAX = 64;
+
 /** The `attack` of an incident, an incident group and an alert payload. */
-export const attackSchema = z.object({ techniques: z.array(attackTechniqueSchema) });
+export const attackSchema = z.object({ techniques: z.array(attackTechniqueSchema).max(ATTACK_TECHNIQUES_PER_HIT_MAX) });
 export type Attack = z.infer<typeof attackSchema>;
 
 /** Every technique the maps below name, and only those. */
