@@ -125,8 +125,11 @@ key or server address: it enrolls from a file the operator's tooling
 writes, which only the agent reads, and a packaged agent never updates
 itself, so a fleet upgrades through its package manager. Every enrollment
 now goes over https, or over plain http only to the host's own loopback
-address (upgrade note 59). Real systemd, an arm64 install and the MSI on
-a Windows host outside CI were not exercised. See `docs/AGENT-GUIDE.md`,
+address (upgrade note 59), and a Windows agent uses its state directory
+only when SYSTEM, Administrators or its own account owns it (upgrade
+note 60). Real systemd, an arm64 install and the MSI on a Windows host
+outside CI were not exercised, and the MSI a release publishes is
+inspected, not installed: CI installs another build of the same source. See `docs/AGENT-GUIDE.md`,
 "Installing from a package", `docs/INSTALL.md`, "Upgrading the agent
 fleet", and `docs/SECURITY-OVERVIEW.md`, "Release supply chain".
 
@@ -748,6 +751,30 @@ back.
     http to an address that is not loopback. An agent enrolled already
     over http to another host keeps running after the upgrade and logs
     one warning at each start; enrol it again over https to stop it.
+60. **A Windows agent refuses a state directory another account owns.**
+    The owner of `%PROGRAMDATA%\f0-deception` can always rewrite its
+    access list, so a standard user who made that directory before the
+    agent could read the agent key or change the console it trusts. The
+    agent now uses the directory, and its `keys` directory, only when
+    `NT AUTHORITY\SYSTEM`, `BUILTIN\Administrators` or the account it
+    runs as owns them, and makes the ones it creates owned by
+    Administrators. Any other owner stops it at start with `load state:
+    the state directory C:\ProgramData\f0-deception is owned by <SID>,
+    ...`; it never changes or removes the directory. An agent that
+    enrolled before this release from an elevated prompt, on a host whose
+    policy ("System objects: Default owner for objects created by members
+    of the Administrators group") makes that administrator's account, not
+    Administrators, the owner of what it creates, stops this way once its
+    service, which runs as SYSTEM, starts the new version, and the console
+    shows it offline. Before the upgrade, or once it shows offline, read
+    the owner from an elevated PowerShell:
+    `(Get-Acl C:\ProgramData\f0-deception).Owner`. If it is an account you
+    know (the administrator who enrolled the agent), make
+    Administrators the owner and start the service:
+    `icacls C:\ProgramData\f0-deception /setowner *S-1-5-32-544 /T`, then
+    `sc.exe start f0-deception-agent`. If you do not, treat the directory
+    as another's: retire the agent in the console, delete the directory,
+    and enrol the host again. Linux and macOS agents are unchanged.
 
 #### Encrypting secrets at rest
 
@@ -1280,7 +1307,10 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   service only then; after a failure the package stays installed, the
   file is kept and the command that retries is printed. On a host the
   one-line installer's unit manages, the package never touches that
-  service or its state, and prints the commands that move the host over.
+  service or its state, and prints the commands that move the host over;
+  a unit in `/etc/systemd/system` that runs the agent with
+  `--package-managed` (a copy of the packaged unit, as
+  `systemctl edit --full` writes) is the package's own.
   A deb purge removes the state and warns about the files the agent
   wrote, which it never deletes; an rpm erase keeps the state.
   `f0-deception-agent-<version>-windows-amd64.msi` registers the service
@@ -1888,7 +1918,9 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   data: no script sources it, and the agent refuses one with shell
   syntax, an unknown or repeated key, more than 4 KiB, or, on Unix, a
   link, another owner or any permission for group or others. An
-  enrollment goes over https or to loopback only (upgrade note 59). The
+  enrollment goes over https or to loopback only (upgrade note 59). A
+  Windows agent refuses a state directory another account owns (upgrade
+  note 60). The
   MSI is not Authenticode-signed or reproducible, the enrol file's
   access list is not checked on Windows, and the MSI's properties are not
   secure properties: `docs/SECURITY-OVERVIEW.md`, Known limits.

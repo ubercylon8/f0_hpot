@@ -166,7 +166,10 @@ holds a user name or password, a space, a quote, a backslash, a control or
 a non-ASCII character (`agent/enrollserver.go`). The check runs before
 anything is sent and before the state directory is touched, and the
 refusal names the rule, never the URL or the token. The one-time token and
-the agent key it buys therefore never cross a network in clear. An agent
+the agent key it buys therefore never cross a network in clear.
+`localhost` is accepted by name and resolved by the host's own resolver; a
+host whose hosts file maps it elsewhere is already in an administrator's
+hands, but `127.0.0.1` names the loopback address without asking. An agent
 on another host that reaches a console without TLS through a tunnel can
 still enroll when the tunnel's end is its own loopback (`ssh -L`). An
 agent enrolled earlier over `http://` to another host keeps running and
@@ -347,6 +350,16 @@ What the postinstall does (`agent/packaging/scripts/postinstall.sh`):
 
 No script makes a network call; the agent's enrollment is the only one.
 
+**Golden images.** Do not enroll a host you are about to capture as an
+image: every clone would share its identity, the agent key included, and
+the console would see one agent. A package installed while an image is
+built enrolls then if an `enroll.env` is present, systemd or not. Build
+the image with the package and no `enroll.env` (or with no package), and
+let each clone's first boot write the file and enroll; an image enrolled
+by mistake must have its state removed (`/root/.f0-deception`, or
+`%PROGRAMDATA%\f0-deception` and the enrolled marker on Windows) and the
+agent retired in the console before it is captured.
+
 **Upgrading.** Install the later package (`apt install ./<later>.deb`,
 `dnf install ./<later>.rpm`, or your fleet tooling's equivalent). The
 state is kept, the agent is not enrolled again, and the service is
@@ -393,17 +406,43 @@ agent's state is in that directory's `.f0-deception`: move it to
 starts unenrolled. The one-liner's binary stays where you put it; delete it
 by hand.
 
+The scripts tell the one-liner's unit by its `ExecStart`, which never
+runs the agent with `--package-managed`. A unit at that path whose
+`ExecStart` does is a copy of the packaged unit, which `systemctl edit
+--full f0-deception-agent` writes there to customise it (a proxy
+variable, say): the package treats it as its own, so an upgrade restarts
+the service, a removal stops it and a purge removes the state, as without
+it. The copy is yours and stays after a removal; customise with
+`systemctl edit f0-deception-agent` (a drop-in) instead and it never
+shadows a later package's unit.
+
+**Moving from a package to the one-liner.** Nothing guards this
+direction: `--install` run on a host the package installed, even with
+`/usr/bin/f0-deception-agent`, writes the one-liner's unit over the
+packaged one, and the package then stands aside as above. Remove the
+package first, keeping the state, then install the one-liner's binary,
+which uses the same state and does not enroll again:
+
+```sh
+sudo apt remove f0-deception-agent    # or dnf remove; not purge: the state stays
+sudo install -m 0755 f0-deception-agent-linux-amd64 /usr/local/bin/f0-deception-agent
+sudo HOME=/root /usr/local/bin/f0-deception-agent --install
+```
+
+The unit `--install` writes runs the binary from where it is, and an
+agent that updates itself replaces it there.
+
 ### Windows: the MSI
 
 From an elevated PowerShell, or a deployment tool running as SYSTEM, in
 a directory only administrators can read:
 
 ```powershell
-Set-Content -Path C:\<path>\enroll.env -Encoding ascii -Value `
+Set-Content -LiteralPath 'C:\<path>\enroll.env' -Encoding ascii -Value `
   'F0_AGENT_SERVER=https://console.example.com', 'F0_AGENT_ENROLL_TOKEN=<enrollment-token>'
 $p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList `
-  '/i f0-deception-agent-<version>-windows-amd64.msi /qn SERVER=https://console.example.com ENROLL_TOKEN_FILE=C:\<path>\enroll.env'
-if (0, 3010, 1641 -contains $p.ExitCode) { Remove-Item C:\<path>\enroll.env }
+  '/i "f0-deception-agent-<version>-windows-amd64.msi" /qn SERVER=https://console.example.com ENROLL_TOKEN_FILE="C:\<path>\enroll.env"'
+if (0, 3010, 1641 -contains $p.ExitCode) { Remove-Item -LiteralPath 'C:\<path>\enroll.env' }
 ```
 
 Write the file as ASCII, as above, or as UTF-8 without a byte-order mark
@@ -412,12 +451,23 @@ Windows PowerShell 5.1's `>`, `Out-File` and `Set-Content -Encoding UTF8`
 write UTF-16 or a byte-order mark, which the agent refuses, and msiexec
 only reports 1603. msiexec succeeds with 0, or with 3010 or 1641 when a
 reboot is required or started: delete the file on any of the three.
+Quote every path inside the argument string, as above: msiexec splits an
+unquoted path at its first space.
 
 - It installs `%ProgramFiles%\f0_hpot\f0-deception-agent.exe` and
   registers the service `f0-deception-agent`: LocalSystem, automatic
   start, run with `--package-managed`.
 - **Without `SERVER` and `ENROLL_TOKEN_FILE`** the service is registered
-  and not started: an agent that is not enrolled cannot run.
+  and not started: an agent that is not enrolled cannot run. An install
+  with no command line (Group Policy software installation, say) is one.
+  Enroll afterwards, as SYSTEM or from an elevated prompt (a startup
+  script, say), with the installed exe, then start the service once; the
+  agent then writes the enrolled marker and later upgrades start it:
+
+  ```powershell
+  & "$env:ProgramFiles\f0_hpot\f0-deception-agent.exe" --server https://console.example.com --enroll-file 'C:\<path>\enroll.env'
+  if ($LASTEXITCODE -eq 0) { Remove-Item -LiteralPath 'C:\<path>\enroll.env'; sc.exe start f0-deception-agent }
+  ```
 - **With both**, a deferred custom action runs as SYSTEM once the exe is
   installed: `"<install dir>\f0-deception-agent.exe" --server "[SERVER]"
   --enroll-file "[ENROLL_TOKEN_FILE]"`. After it, the MSI writes the
@@ -429,7 +479,7 @@ reboot is required or started: delete the file on any of the three.
   rolled back: no service and no exe are left. msiexec does not show the
   agent's reason. To see it, run the same enrollment by hand from an
   elevated prompt with the release's exe:
-  `.\f0-deception-agent-windows-amd64.exe --server https://console.example.com --enroll-file C:\<path>\enroll.env`.
+  `.\f0-deception-agent-windows-amd64.exe --server https://console.example.com --enroll-file 'C:\<path>\enroll.env'`.
   If that run succeeds, the host is enrolled: install the MSI as for a
   host enrolled before (below), without `SERVER`.
 - **There is no rollback of a successful enrollment.** If a step after
@@ -453,9 +503,11 @@ reboot is required or started: delete the file on any of the three.
   must be https, or http to the host's loopback address.
 
 **Upgrading.** Run the later MSI with no property
-(`msiexec /i f0-deception-agent-<later>-windows-amd64.msi /qn`). It
+(`msiexec /i "f0-deception-agent-<later>-windows-amd64.msi" /qn`). It
 replaces the earlier version, keeps the state, never enrolls again, and
-starts the service when the host's agent is enrolled. It knows that by the
+starts the service when the host's agent is enrolled, even if an
+administrator had stopped it (a deb or rpm upgrade leaves a stopped
+service stopped). It knows that by the
 **enrolled marker**, `HKLM\Software\f0_hpot\agent\Enrolled`, a DWORD `1`
 in the 64-bit view of the registry: the MSI writes it when it enrolls the
 agent, and the agent writes it at every start when it is enrolled and
@@ -486,7 +538,7 @@ install) and its message gives the same steps:
 
 ```powershell
 .\f0-deception-agent-windows-amd64.exe --uninstall   # the one-liner's service; its state is kept
-msiexec /i f0-deception-agent-<version>-windows-amd64.msi /qn
+msiexec /i "f0-deception-agent-<version>-windows-amd64.msi" /qn
 sc.exe start f0-deception-agent
 ```
 
@@ -1780,6 +1832,36 @@ drops it on its first start. `BUILTIN\Users`, `Everyone`, `Authenticated
 Users` or any entry marked `(I)` (inherited) on this directory means the
 restriction is not in place: that agent predates this behaviour or has
 not started since the directory was changed.
+
+**Windows owner.** A directory's owner can rewrite its access list
+whatever the agent sets, and a standard user may create directories in
+`C:\ProgramData`. So the agent uses the state directory, and its `keys`
+directory, only when it is a plain directory (not a link or a junction)
+owned by `NT AUTHORITY\SYSTEM`, `BUILTIN\Administrators` or the account
+the agent runs as. Any other owner stops it at start, before it reads or
+writes anything there:
+
+```text
+load state: the state directory C:\ProgramData\f0-deception is owned by S-1-5-21-…-1002, not by SYSTEM, Administrators or the account the agent runs as (S-1-5-18): …
+```
+
+The agent never changes or removes such a directory. A directory the
+agent creates itself is owned by Administrators (or, for an account that
+is not an elevated administrator, by that account). To see the owner,
+from an elevated PowerShell: `(Get-Acl C:\ProgramData\f0-deception).Owner`.
+If the owner is an account you know, such as the administrator who
+enrolled an agent of an earlier release on a host whose policy gives an
+administrator's own account what it creates (CHANGELOG, upgrade note
+60), make Administrators the owner and start the service:
+
+```powershell
+icacls C:\ProgramData\f0-deception /setowner *S-1-5-32-544 /T
+sc.exe start f0-deception-agent
+```
+
+If you do not know the owner, someone may have made the directory to
+read the agent's key or point it at another console: retire the agent
+in the console, delete the directory, and enroll the host again.
 
 **Clearing it by hand.** Stop the agent first — it holds counts in memory
 and would recreate files — then delete the directory's contents and start

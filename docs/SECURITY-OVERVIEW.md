@@ -1352,7 +1352,16 @@ next heartbeat, or by the monitor's check, once nothing holds it back.
 through a temporary file and a rename, never sent to the console) sit in a
 state directory readable only by the agent's account (on Windows, an
 access list of SYSTEM, Administrators and the agent's account, applied at
-every start; the agent refuses to start if it cannot apply it). The spool
+every start; the agent refuses to start if it cannot apply it). Since a
+directory's owner can always rewrite its access list, a Windows agent
+also refuses, at every start and before it reads or writes anything
+there, a state directory or `keys` directory owned by any account but
+SYSTEM, Administrators or its own, or one that is a link or a junction,
+naming the directory and the owner's SID; it never changes or removes
+such a directory, and makes the ones it creates owned by Administrators
+(`agent/internal/config`). So a standard user who made
+`%PROGRAMDATA%\f0-deception` before the agent did cannot read its key or
+change the console it trusts. The spool
 holds no captured value: a trigger's password or NTLM response line is
 taken out of the event before the file is written, which then says only
 its name and length, and held in the agent's memory under the event's id
@@ -1751,12 +1760,17 @@ operator's tooling writes on the host ([Agent trust](#agent-trust)).
 CI also tests the amd64 deb and rpm in pinned containers with no network
 (`agent/packaging/test-in-container.sh`, with `systemctl` a stub that
 records its calls): the deb is installed, enrolled, upgraded, removed and
-purged, beside the one-line installer's unit and without it, and must
-skip no case; the rpm runs the same cases but must skip exactly the three
+purged, beside the one-line installer's unit, beside a copy of the
+packaged unit in `/etc/systemd/system` (which is the package's own: an
+upgrade restarts it, a removal stops it, a purge removes the state) and
+with neither, and must skip no case; the rpm runs the same cases but must skip exactly the three
 that apply to dpkg alone (dpkg's abort path and the two purges: rpm has
 no purge, and its erase is tested as a removal). It also installs, upgrades
 and uninstalls the MSI on a GitHub-hosted `windows-latest` runner, against
-a test console on the runner's loopback address.
+a test console on the runner's loopback address, and checks there that
+the agent gives its state directory to Administrators, refuses it once
+`BUILTIN\Users` owns it (changing nothing), and starts again once an
+administrator gives it back to Administrators.
 
 **The two SBOMs.** `f0-deception-agent.spdx.json` is made from the
 `agent/` directory: the Go module and its dependencies, and, since the
@@ -1975,7 +1989,16 @@ nobody assumes it is.
   rolled back when a later step of the MSI fails: the state and the
   console's record stay (`docs/AGENT-GUIDE.md`, "Windows: the MSI"). The
   one-line installer's `--install`
-  on a host the MSI installed replaces the MSI's service unchecked. A deb
+  on a host the MSI installed replaces the MSI's service unchecked, and on
+  Linux one run by hand on a host the deb or rpm installed writes the
+  one-liner's unit over the packaged one, after which the package stands
+  aside (`docs/AGENT-GUIDE.md`, "Moving from a package to the one-liner").
+  The MSI a release publishes is inspected, not installed, before it is
+  published: CI installs a build of the same source, versioned `0.0.x`. A
+  Windows agent enrolled before this release, whose state directory an
+  administrator's own account owns, stops at its first start of this
+  version until an administrator gives that directory to Administrators
+  (CHANGELOG, upgrade note 60). A deb
   purge deletes the agent's state, and with it the record of the files
   it wrote, which stay on the host (it warns and counts them first).
 - **Self-update compares with the running version only.** An agent
@@ -2304,6 +2327,10 @@ query and information classes the share answers are written from the
 specification, and `FSCTL_VALIDATE_NEGOTIATE_INFO` is covered by a unit
 test only); a client that starts with Kerberos; any client other than
 `xfreerdp3`, `smbclient` and OpenSSH; the agent's key store on Windows.
+For the agent packages: real systemd (the container tests stub
+`systemctl`), an arm64 install, the MSI on a Windows host other than CI's
+runner, and the MSI a release publishes (CI installs another build of the
+same source).
 For host writes and breadcrumbs: the writer's Go test suite ran on an
 isolated Windows machine as a test binary (140 passed, 1 skipped), with
 no enrolled agent. Not exercised: macOS (`/private` and APFS case

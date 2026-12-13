@@ -46,9 +46,9 @@ a fourth number, or one over 255.255.65535, is refused, since Windows Installer 
 (`in-container.sh msi-version`; the release's tag check runs it, so such a tag is refused before anything is built).
 
 ```bat
-msiexec /i f0-deception-agent-1.2.3-windows-amd64.msi /qn
-msiexec /i f0-deception-agent-1.2.3-windows-amd64.msi /qn SERVER=https://console.example.test ENROLL_TOKEN_FILE=C:\path\enroll.env
-msiexec /x f0-deception-agent-1.2.3-windows-amd64.msi /qn
+msiexec /i "f0-deception-agent-1.2.3-windows-amd64.msi" /qn
+msiexec /i "f0-deception-agent-1.2.3-windows-amd64.msi" /qn SERVER=https://console.example.test ENROLL_TOKEN_FILE="C:\path\enroll.env"
+msiexec /x "f0-deception-agent-1.2.3-windows-amd64.msi" /qn
 ```
 
 - It installs `%ProgramFiles%\f0_hpot\f0-deception-agent.exe` and registers the service `f0-deception-agent`:
@@ -110,7 +110,8 @@ sh packaging/test-in-container.sh bin/f0-deception-agent-1.2.3-linux-amd64.rpm "
 
 The second argument is an image pinned by digest (empty: the script's pinned `debian:12-slim` for a .deb,
 `rockylinux/rockylinux:9-minimal` for a .rpm); the third, if given, is the binary the package must hold. Each case
-runs once without systemd and once with `/run/systemd/system` present; `systemctl` is a stub that records its calls,
+runs once without systemd and once with `/run/systemd/system` present (one case puts a copy of the packaged unit in
+`/etc/systemd/system`, as `systemctl edit --full` does, which the scripts treat as the package's own); `systemctl` is a stub that records its calls,
 and the package manager runs with a decoy `HOME`. The test needs `go` (it builds `fakeconsole.go`); a case that does
 not apply to the format prints SKIP. The engine is `$CONTAINER_ENGINE` (default `docker`); `CASES` picks cases;
 `EXPECT_SKIPPED`, when set (even to ''), names the cases that must skip, and the run fails if any other skips or one
