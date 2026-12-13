@@ -21,34 +21,57 @@ export const COVERAGE_AGENTS_MAX = 200;
 export const COVERAGE_NETWORKS_MAX = MAX_KNOWN_NETWORKS;
 /** The most tokens due for review the view names, oldest first. */
 export const COVERAGE_REVIEW_DUE_MAX = 50;
+/**
+ * How long an agent may go unseen and still cover: past it, its sensors,
+ * deployments and breadcrumbs count for nothing and it is listed `stale`.
+ * A day, so a dead host stops claiming coverage and a short outage does not
+ * make coverage flap; a host down for less than a day still shows covered.
+ */
+export const COVERAGE_STALE_MS = 24 * 60 * 60 * 1000;
 
 const count = z.number().int().min(0);
 
 export const coverageHostSchema = z.object({ agentId: z.string(), hostname: z.string() });
 export type CoverageHost = z.infer<typeof coverageHostSchema>;
 
+/*
+ * What covers, in every count below:
+ * - a token covers while it is active; an `aws_keys` or `azure_config` one
+ *   only once its key is armed; an `ad_account` one only through an enabled
+ *   `winlog` sensor that names it (nothing else reports it);
+ * - a sensor covers while it is enabled, not reported `failed` by its agent
+ *   (one with no state yet still counts), a token it reports against is
+ *   active, and its agent is approved and seen within COVERAGE_STALE_MS;
+ * - a token a sensor names, enabled or not, counts only with that sensor;
+ * - an agent seen more than COVERAGE_STALE_MS ago covers nothing.
+ */
+
 /** A technique of the table, covered or not, and what covers it. */
 export const coverageTechniqueSchema = attackTechniqueSchema.extend({
-  /** Active tokens, not bound to an agent sensor, whose type or kind maps to it. */
+  /** Covering tokens, not named by an agent sensor, whose type or kind maps to it. */
   tokens: count,
-  /** Enabled sensors, on approved agents not retired, whose kind or token maps to it. */
+  /** Covering sensors whose kind or covering token maps to it. */
   sensors: count,
-  /** Distinct agents with such a sensor, or an active deployment of a mapped token. */
+  /** Distinct agents, seen within the last day, with such a sensor or a delivered deployment of a covering mapped token. */
   hosts: count,
   hostSample: z.array(coverageHostSchema).max(COVERAGE_HOST_SAMPLE_MAX),
 });
 export type CoverageTechnique = z.infer<typeof coverageTechniqueSchema>;
 
 /**
- * Approved agents not retired. One "has a decoy" when it has an enabled
- * sensor, a delivered token deployment or a live breadcrumb.
+ * Approved agents not retired. One "has a decoy" when it was seen within
+ * COVERAGE_STALE_MS and has a covering sensor, a delivered deployment of a
+ * covering token or a planted breadcrumb.
  */
 export const coverageHostsSchema = z.object({
   total: count,
   withDecoy: count,
-  /** Agents without a decoy; `lastSeenAt` is null before a first heartbeat. */
+  /**
+   * Agents without a decoy; `lastSeenAt` is null before a first heartbeat;
+   * `stale`: not seen within COVERAGE_STALE_MS, so whatever it holds covers nothing.
+   */
   without: z
-    .array(coverageHostSchema.extend({ lastSeenAt: z.string().nullable() }))
+    .array(coverageHostSchema.extend({ lastSeenAt: z.string().nullable(), stale: z.boolean() }))
     .max(COVERAGE_AGENTS_MAX),
   withoutTotal: count,
 });
@@ -89,6 +112,8 @@ export const coverageSchema = z.object({
   agentsWithoutEnabledSensorTotal: count,
   /** Agents waiting for approval: a count only. */
   pendingAgents: count,
+  /** Approved agents not seen within COVERAGE_STALE_MS: each is one of `hosts.withoutTotal`. */
+  staleAgents: count,
   networks: z.array(coverageNetworkSchema).max(COVERAGE_NETWORKS_MAX),
   reviewDue: coverageReviewDueSchema,
 });

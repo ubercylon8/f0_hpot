@@ -2,7 +2,7 @@
  * Copyright 2026 The f0_hpot Authors
  * SPDX-License-Identifier: Apache-2.0
  */
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomInt } from "node:crypto";
 import { Writable } from "node:stream";
 import type Database from "better-sqlite3";
 import { eq } from "drizzle-orm";
@@ -14,11 +14,13 @@ import {
   COVERAGE_AGENTS_MAX,
   COVERAGE_HOST_SAMPLE_MAX,
   COVERAGE_REVIEW_DUE_MAX,
+  COVERAGE_STALE_MS,
   coverageSchema,
   type Coverage,
   type CoverageTechnique,
 } from "@f0/deception-shared";
 import { COVERAGE_READS, buildCoverage } from "./coverage.js";
+import { armCloudDecoy, ensureCloudDecoy } from "./cloud/store.js";
 import type { Db } from "./db/index.js";
 import { agentDeployments, agents, agentSensors, knownNetworks, tokens } from "./db/schema.js";
 import { loadBreadcrumbKey } from "./breadcrumbs/keys.js";
@@ -233,23 +235,25 @@ describe("GET /api/v1/coverage", () => {
     expect(counts(technique(c, "T1005"))).toEqual({ tokens: 2, sensors: 0, hosts: 1 });
     expect(counts(technique(c, "T1039"))).toEqual({ tokens: 1, sensors: 0, hosts: 1 });
     expect(technique(c, "T1039").hostSample).toEqual([{ agentId: e.bravo.agentId, hostname: "bravo" }]);
-    // The kerberoast account, on no sensor: its type's and its kind's techniques.
-    expect(counts(technique(c, "T1087.002"))).toEqual({ tokens: 1, sensors: 0, hosts: 0 });
-    expect(counts(technique(c, "T1558.003"))).toEqual({ tokens: 1, sensors: 0, hosts: 0 });
+    // The kerberoast account, on no sensor: only a winlog sensor reports an ad_account token,
+    // so it counts nowhere.
+    expect(counts(technique(c, "T1087.002"))).toEqual({ tokens: 0, sensors: 0, hosts: 0 });
+    expect(counts(technique(c, "T1558.003"))).toEqual({ tokens: 0, sensors: 0, hosts: 0 });
     expect(counts(technique(c, "T1558.004"))).toEqual({ tokens: 0, sensors: 0, hosts: 0 });
     expect(counts(technique(c, "T1018"))).toEqual({ tokens: 1, sensors: 0, hosts: 0 });
     // The sensors' honeypot tokens map to nothing of their own.
-    expect(c.techniques.filter((t) => t.tokens > 0).map((t) => t.id)).toEqual(["T1005", "T1018", "T1039", "T1087.002", "T1558.003"]);
+    expect(c.techniques.filter((t) => t.tokens > 0).map((t) => t.id)).toEqual(["T1005", "T1018", "T1039"]);
 
     expect(c.hosts).toEqual({
       total: 4,
       withDecoy: 2,
       without: [
-        { agentId: e.delta.agentId, hostname: "delta", lastSeenAt: expect.any(String) },
-        { agentId: e.echo.agentId, hostname: "echo", lastSeenAt: expect.any(String) },
+        { agentId: e.delta.agentId, hostname: "delta", lastSeenAt: expect.any(String), stale: false },
+        { agentId: e.echo.agentId, hostname: "echo", lastSeenAt: expect.any(String), stale: false },
       ],
       withoutTotal: 2,
     });
+    expect(c.staleAgents).toBe(0);
     expect(c.agentsWithoutEnabledSensor).toEqual([
       { agentId: e.bravo.agentId, hostname: "bravo" },
       { agentId: e.delta.agentId, hostname: "delta" },
@@ -360,17 +364,140 @@ describe("GET /api/v1/coverage", () => {
   it("reads `tokens` from a winlog sensor only", async () => {
     const s = await setup();
     const ws = await agentFixture(s.app, { hostname: "ws01", admin: s.admin });
-    const kerb = await mkToken(s, "ad_account", KERB);
+    const doc = await mkToken(s, "word_doc");
     const own = await mkToken(s, "honeypot");
     // Written directly: the sensor save keeps no `tokens` on an ssh sensor.
     s.db
       .insert(agentSensors)
-      .values({ id: newId("sen"), agentId: ws.agentId, kind: "ssh", enabled: true, config: { token_id: own, tokens: [kerb] } })
+      .values({ id: newId("sen"), agentId: ws.agentId, kind: "ssh", enabled: true, config: { token_id: own, tokens: [doc] } })
       .run();
     const c = await coverage(s);
-    // The account is not bound by the ssh row, so it counts on its own, and adds nothing to the sensor.
-    expect(counts(technique(c, "T1558.003"))).toEqual({ tokens: 1, sensors: 0, hosts: 0 });
+    // The word_doc is not bound by the ssh row, so it counts on its own, and adds nothing to the sensor.
+    expect(counts(technique(c, "T1005"))).toEqual({ tokens: 1, sensors: 0, hosts: 0 });
     expect(counts(technique(c, "T1021.004"))).toEqual({ tokens: 0, sensors: 1, hosts: 1 });
+  });
+
+  it("counts an ad_account token only through a winlog sensor that names it", async () => {
+    const s = await setup();
+    const ws = await agentFixture(s.app, { hostname: "ws01", admin: s.admin });
+    await mkToken(s, "ad_account", KERB);
+    const asrep = await mkToken(s, "ad_account", { sam_account_name: "svc-legacy", kind: "asrep" });
+    // An ssh row naming an account as its token_id (written directly: the save refuses it) does not
+    // report it either: the account's techniques come from no sensor but winlog.
+    s.db
+      .insert(agentSensors)
+      .values({ id: newId("sen"), agentId: ws.agentId, kind: "ssh", enabled: true, config: { token_id: asrep } })
+      .run();
+    const c = await coverage(s);
+    for (const id of ["T1087.002", "T1558.003", "T1558.004"] as const) {
+      expect(counts(technique(c, id)), id).toEqual({ tokens: 0, sensors: 0, hosts: 0 });
+    }
+    // The ssh sensor itself covers: its token is active.
+    expect(counts(technique(c, "T1021.004"))).toEqual({ tokens: 0, sensors: 1, hosts: 1 });
+  });
+
+  it("a sensor its agent reports as failed covers nothing; one with no state yet, or running, covers", async () => {
+    const s = await setup();
+    const a = await agentFixture(s.app, { hostname: "alpha", admin: s.admin });
+    const save = await putSensors(s.app, s.admin, a.agentId, [{ kind: "ssh", enabled: true, config: {} }]);
+    expect(save.statusCode, save.body).toBe(200);
+    const setState = (state: "running" | "failed" | null) =>
+      s.db.update(agentSensors).set({ state }).where(eq(agentSensors.agentId, a.agentId)).run();
+
+    // Just saved: no state reported yet.
+    let c = await coverage(s);
+    expect(counts(technique(c, "T1021.004"))).toEqual({ tokens: 0, sensors: 1, hosts: 1 });
+    expect(c.hosts).toMatchObject({ total: 1, withDecoy: 1 });
+
+    setState("failed");
+    c = await coverage(s);
+    expect(counts(technique(c, "T1021.004"))).toEqual({ tokens: 0, sensors: 0, hosts: 0 });
+    expect(c.hosts).toMatchObject({ total: 1, withDecoy: 0, withoutTotal: 1 });
+    // Still an enabled sensor: the agent was told to run it.
+    expect(c.agentsWithoutEnabledSensorTotal).toBe(0);
+
+    setState("running");
+    c = await coverage(s);
+    expect(counts(technique(c, "T1021.004"))).toEqual({ tokens: 0, sensors: 1, hosts: 1 });
+    expect(c.hosts).toMatchObject({ total: 1, withDecoy: 1 });
+  });
+
+  it("an agent not seen for more than 24 hours covers nothing and is listed stale", async () => {
+    expect(COVERAGE_STALE_MS).toBe(24 * 60 * 60 * 1000);
+    const s = await setup();
+    const ws = await agentFixture(s.app, { hostname: "ws01", admin: s.admin });
+    const save = await putSensors(s.app, s.admin, ws.agentId, [{ kind: "ssh", enabled: true, config: {} }]);
+    expect(save.statusCode, save.body).toBe(200);
+    const doc = await mkToken(s, "word_doc");
+    deployed(s, ws.agentId, doc);
+    setSourceIp(s, ws.agentId, "192.0.2.10");
+    const lan = await s.app.inject({
+      method: "POST",
+      url: "/api/v1/known-networks",
+      headers: s.admin,
+      payload: { cidr: "192.0.2.0/24", label: "lan" },
+    });
+    expect(lan.statusCode, lan.body).toBe(201);
+    const seen = START + 7 * 86_400_000;
+    s.db.update(agents).set({ lastSeenAt: new Date(seen).toISOString() }).where(eq(agents.id, ws.agentId)).run();
+
+    // Seen exactly 24 hours ago: still covering.
+    let c = buildCoverage(s.db, seen + COVERAGE_STALE_MS);
+    expect(counts(technique(c, "T1021.004"))).toEqual({ tokens: 0, sensors: 1, hosts: 1 });
+    expect(counts(technique(c, "T1005"))).toEqual({ tokens: 1, sensors: 0, hosts: 1 });
+    expect(c.hosts).toEqual({ total: 1, withDecoy: 1, without: [], withoutTotal: 0 });
+    expect(c.staleAgents).toBe(0);
+    expect(c.networks[0]).toMatchObject({ agents: 1, agentsWithDecoy: 1 });
+
+    // A millisecond later: its sensor and its delivered file count for nothing. The word_doc
+    // itself still fires through the gateway, so it is still a token.
+    const stale = (at: number, lastSeenAt: string | null) => {
+      c = buildCoverage(s.db, at);
+      expect(counts(technique(c, "T1021.004"))).toEqual({ tokens: 0, sensors: 0, hosts: 0 });
+      expect(counts(technique(c, "T1005"))).toEqual({ tokens: 1, sensors: 0, hosts: 0 });
+      expect(c.hosts).toMatchObject({ total: 1, withDecoy: 0, withoutTotal: 1 });
+      expect(c.hosts.without).toEqual([{ agentId: ws.agentId, hostname: "ws01", lastSeenAt, stale: true }]);
+      expect(c.staleAgents).toBe(1);
+      expect(c.networks[0]).toMatchObject({ agents: 1, agentsWithDecoy: 0 });
+      // Still an agent with an enabled sensor: it was told to run one.
+      expect(c.agentsWithoutEnabledSensorTotal).toBe(0);
+    };
+    stale(seen + COVERAGE_STALE_MS + 1, new Date(seen).toISOString());
+
+    // Never heard from since enrolment (no lastSeenAt): its enrolment time is when it was last seen.
+    s.db.update(agents).set({ lastSeenAt: null, createdAt: new Date(seen).toISOString() }).where(eq(agents.id, ws.agentId)).run();
+    expect(buildCoverage(s.db, seen + COVERAGE_STALE_MS).hosts.withDecoy).toBe(1);
+    stale(seen + COVERAGE_STALE_MS + 1, null);
+  });
+
+  it("a cloud token covers only once its key is armed", async () => {
+    const s = await setup();
+    const ws = await agentFixture(s.app, { hostname: "ws01", admin: s.admin });
+    const aws = await mkToken(s, "aws_keys");
+    const azure = await mkToken(s, "azure_config");
+    // Its decoy set up (as the module download does), no key yet.
+    ensureCloudDecoy(s.db, s.sealer, aws, "aws", new Date(START));
+    ensureCloudDecoy(s.db, s.sealer, azure, "azure", new Date(START));
+    deployed(s, ws.agentId, aws);
+
+    let c = await coverage(s);
+    for (const id of ["T1552.001", "T1078.004"] as const) {
+      expect(counts(technique(c, id)), id).toEqual({ tokens: 0, sensors: 0, hosts: 0 });
+    }
+    expect(c.hosts).toMatchObject({ total: 1, withDecoy: 0, withoutTotal: 1 });
+
+    const B32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const draw = (alphabet: string, n: number) => Array.from({ length: n }, () => alphabet[randomInt(alphabet.length)]).join("");
+    const key = { accessKeyId: "AK" + "IA" + draw(B32, 16), secretAccessKey: draw(B64, 40) };
+    expect(armCloudDecoy(s.db, s.sealer, aws, key, new Date(START))).toBe("armed");
+
+    // The armed aws token, not the azure one still waiting for its key.
+    c = await coverage(s);
+    for (const id of ["T1552.001", "T1078.004"] as const) {
+      expect(counts(technique(c, id)), id).toEqual({ tokens: 1, sensors: 0, hosts: 1 });
+    }
+    expect(c.hosts).toMatchObject({ total: 1, withDecoy: 1, withoutTotal: 0 });
   });
 
   it("a token is due for review from the very moment of its review date", async () => {
@@ -425,6 +552,10 @@ describe("GET /api/v1/coverage", () => {
     expect(c.hosts).toMatchObject({ total: 1, withDecoy: 1, without: [], withoutTotal: 0 });
     // A breadcrumb is not a sensor.
     expect(c.agentsWithoutEnabledSensorTotal).toBe(1);
+    // Its agent not seen for more than 24 hours: the breadcrumb gives it no decoy.
+    const seenAt = s.db.select({ at: agents.lastSeenAt }).from(agents).where(eq(agents.id, ws.agentId)).get()?.at ?? "";
+    expect(buildCoverage(s.db, Date.parse(seenAt) + COVERAGE_STALE_MS).hosts.withDecoy).toBe(1);
+    expect(buildCoverage(s.db, Date.parse(seenAt) + COVERAGE_STALE_MS + 1).hosts).toMatchObject({ withDecoy: 0, withoutTotal: 1 });
     // Refused: the agent did not write it.
     move("refused", "planted");
     expect(await decoys()).toBe(0);
@@ -446,6 +577,8 @@ describe("GET /api/v1/coverage", () => {
   });
 
   it("runs a fixed number of SQL statements, whatever the estate", async () => {
+    // One per table, one for the tokens due for review, one for the armed cloud keys.
+    expect(COVERAGE_READS).toBe(8);
     const s = await setup();
     expect(statementsOf(s.db, () => buildCoverage(s.db, START))).toBe(COVERAGE_READS);
     await smallEstate(s);
@@ -462,7 +595,11 @@ describe("GET /api/v1/coverage on a large estate", () => {
   const SENSOR_AGENTS = 200;
   const DUE = 120;
 
-  function seed(db: Db): void {
+  // Half the aws_keys tokens (one in sixteen of the rest) have their key armed.
+  const isAws = (i: number) => i >= SENSORS && i % 8 === 6;
+  const armed = (i: number) => isAws(i) && i % 16 === 6;
+
+  function seed(db: Db, sealer: Sealer): void {
     const chunks = <T>(rows: T[], size = 500): T[][] =>
       Array.from({ length: Math.ceil(rows.length / size) }, (_, i) => rows.slice(i * size, (i + 1) * size));
     const at = new Date(START).toISOString();
@@ -470,7 +607,8 @@ describe("GET /api/v1/coverage on a large estate", () => {
     // Half the tokens are the sensors' honeypot tokens, the rest spread over the other types.
     const types = ["web_bug", "dns", "word_doc", "excel_doc", "pdf_doc", "windows_folder", "aws_keys", "email"];
     const tokenRows = Array.from({ length: TOKENS }, (_, i) => ({
-      id: `tk${i.toString().padStart(6, "0")}`,
+      // Token ids of the id alphabet: the cloud store refuses anything else.
+      id: newTokenId(),
       type: i < SENSORS ? "honeypot" : (types[i % types.length] ?? "web_bug"),
       memo: `token ${i}`,
       status: i % 10 === 9 ? "revoked" : "active",
@@ -517,12 +655,24 @@ describe("GET /api/v1/coverage on a large estate", () => {
       for (const c of chunks(sensorRows)) tx.insert(agentSensors).values(c).run();
       for (const c of chunks(networkRows)) tx.insert(knownNetworks).values(c).run();
       for (const c of chunks(deploymentRows)) tx.insert(agentDeployments).values(c).run();
+      const B32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+      const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+      const draw = (alphabet: string, n: number) => Array.from({ length: n }, () => alphabet[randomInt(alphabet.length)]).join("");
+      for (let i = SENSORS; i < TOKENS; i++) {
+        if (!isAws(i)) continue;
+        const id = tokenRows[i]?.id ?? "";
+        ensureCloudDecoy(tx, sealer, id, "aws", new Date(START));
+        if (armed(i)) {
+          const key = { accessKeyId: "AK" + "IA" + draw(B32, 16), secretAccessKey: draw(B64, 40) };
+          expect(armCloudDecoy(tx, sealer, id, key, new Date(START))).toBe("armed");
+        }
+      }
     });
   }
 
   it("answers 10,000 tokens, 500 agents, 5,000 sensors and 1,000 networks in under a second, every list within its cap", async () => {
     const s = await setup();
-    seed(s.db);
+    seed(s.db, s.sealer);
 
     const started = performance.now();
     const res = await s.app.inject({ method: "GET", url: "/api/v1/coverage", headers: s.admin });
@@ -543,13 +693,19 @@ describe("GET /api/v1/coverage on a large estate", () => {
 
     expect(c.hosts.total).toBe(AGENTS);
     // A host has a decoy with an enabled sensor whose token is active (one in ten tokens is
-    // revoked), or a delivered file of an active token. The agents whose number ends in 9
-    // have neither.
+    // revoked), or a delivered file of an active token (an aws_keys one only when armed). The
+    // agents whose number ends in 9 have neither.
     const revoked = (token: number) => token % 10 === 9;
     const covered = new Set([
       ...Array.from({ length: SENSORS }, (_, i) => i).filter((i) => i % 7 !== 0 && !revoked(i)).map((i) => i % SENSOR_AGENTS),
-      ...Array.from({ length: 300 }, (_, i) => i).filter((i) => !revoked(SENSORS + i)).map((i) => i % SENSOR_AGENTS),
+      ...Array.from({ length: 300 }, (_, i) => SENSORS + i)
+        .filter((i) => !revoked(i) && (!isAws(i) || armed(i)))
+        .map((i) => (i - SENSORS) % SENSOR_AGENTS),
     ]);
+    // The aws_keys tokens: the armed, active ones only.
+    const armedActive = Array.from({ length: TOKENS }, (_, i) => i).filter((i) => armed(i) && !revoked(i)).length;
+    expect(armedActive).toBeGreaterThan(0);
+    expect(technique(c, "T1552.001").tokens).toBe(armedActive);
     expect(covered.size).toBe(SENSOR_AGENTS - SENSOR_AGENTS / 10);
     expect(c.hosts.withDecoy).toBe(covered.size);
     expect(c.hosts.withoutTotal).toBe(AGENTS - covered.size);

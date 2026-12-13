@@ -9,6 +9,7 @@ import {
   COVERAGE_HOST_SAMPLE_MAX,
   COVERAGE_NETWORKS_MAX,
   COVERAGE_REVIEW_DUE_MAX,
+  COVERAGE_STALE_MS,
   parseAddress,
   parseCidr,
   techniquesFor,
@@ -17,32 +18,44 @@ import {
   type ParsedAddress,
   type TokenType,
 } from "@f0/deception-shared";
+import { isCloudTokenType } from "@f0/deception-tokens-core";
 import type { Db } from "./db/index.js";
 import { agentDeployments, agents, agentSensors, knownNetworks, tokens } from "./db/schema.js";
 import { agentsWithPlantedBreadcrumbs } from "./breadcrumbs/store.js";
+import { armedCloudTokenIds } from "./cloud/store.js";
 
 /*
  * The coverage view (GET /api/v1/coverage, shape coverageSchema): which
  * ATT&CK techniques, hosts and known networks have a decoy. Built from a
- * fixed set of reads (COVERAGE_READS: one per table, and one more for the
- * tokens due for review), in one read transaction so every count is of the
- * same moment; everything else is done in memory. No read is per agent or
- * per token, so the number of statements never grows with the estate.
+ * fixed set of reads (COVERAGE_READS: one per table, one more for the
+ * tokens due for review, and the armed cloud keys), in one read transaction
+ * so every count is of the same moment; everything else is done in memory.
+ * No read is per agent or per token, so the number of statements never
+ * grows with the estate. It never counts what would not raise an incident:
  *
  * - An agent counts when it is approved: a retired agent's row is gone, and
- *   a pending one is only counted (`pendingAgents`).
+ *   a pending one is only counted (`pendingAgents`). An approved agent not
+ *   seen for more than COVERAGE_STALE_MS (its last heartbeat, or its
+ *   enrolment before one) is `stale`: its sensors, deployments and
+ *   breadcrumbs cover nothing, as a stopped agent's or a dead host's would.
+ * - A token covers while it is active (the API drops a paused or revoked
+ *   token's events); an `aws_keys` or `azure_config` token only once its key
+ *   is armed (cloud/store.ts): before that no key exists to be used; an
+ *   `ad_account` token only through a winlog sensor that names it, since
+ *   nothing else reports one (its matchTrigger matches nothing).
  * - A token "bound to an agent sensor" is one a sensor's config names
  *   (`token_id`, or a winlog sensor's `tokens`), enabled or not: it is
  *   counted with its sensor, never on its own.
- * - A sensor's techniques are its kind's and those of each active token it
- *   names; a token's are its type's and, for `ad_account`, its kind's
+ * - A sensor's techniques are its kind's and those of each covering token
+ *   it names; a token's are its type's and, for `ad_account`, its kind's
  *   (techniquesFor).
- * - A deployment counts once delivered (`done`) and while its token is
- *   active: the API drops a paused or revoked token's events.
- * - A sensor covers only while a token it reports against (a winlog
- *   sensor's accounts, any other's `token_id`) is active: ingest drops a
- *   paused or revoked token's events. One that covers nothing is still an
- *   enabled sensor (`agentsWithoutEnabledSensor`).
+ * - A sensor covers while it is enabled, its agent has not reported it
+ *   `failed` (one with no state yet, just saved, still counts), its agent is
+ *   not stale, and a token it reports against (a winlog sensor's accounts,
+ *   any other's `token_id`) is active: ingest drops a paused or revoked
+ *   token's events. One that covers nothing is still an enabled sensor
+ *   (`agentsWithoutEnabledSensor`).
+ * - A deployment counts once delivered (`done`) and while its token covers.
  * - An agent "has a decoy" with a covering sensor, such a deployment or a
  *   planted breadcrumb (breadcrumbs/store.ts): a pending one is not written
  *   yet, a refused one was not written, and the later states are withdrawn.
@@ -51,7 +64,7 @@ import { agentsWithPlantedBreadcrumbs } from "./breadcrumbs/store.js";
  */
 
 /** The SQL statements one coverage view runs, whatever the estate's size. */
-export const COVERAGE_READS = 7;
+export const COVERAGE_READS = 8;
 
 interface Tally {
   tokens: number;
@@ -63,6 +76,8 @@ interface EligibleAgent {
   agentId: string;
   hostname: string;
   lastSeenAt: string | null;
+  /** Not seen within COVERAGE_STALE_MS: whatever it holds covers nothing. */
+  stale: boolean;
   address: ParsedAddress | null;
 }
 
@@ -125,16 +140,19 @@ export function buildCoverage(db: Db, nowMs: number): Coverage {
         hostname: agents.hostname,
         approval: agents.approval,
         lastSeenAt: agents.lastSeenAt,
+        createdAt: agents.createdAt,
         lastSourceIp: agents.lastSourceIp,
       })
       .from(agents)
       .all();
-    // 4. Every sensor: its kind, whether it runs and the tokens it names; never the rest of its config.
+    // 4. Every sensor: its kind, whether it runs (enabled, and the state its agent reported) and
+    //    the tokens it names; never the rest of its config.
     const sensorRows = tx
       .select({
         agentId: agentSensors.agentId,
         kind: agentSensors.kind,
         enabled: agentSensors.enabled,
+        state: agentSensors.state,
         tokenId: sql<string | null>`CASE WHEN json_valid(${agentSensors.config})
           AND json_type(${agentSensors.config}, '$.token_id') = 'text'
           THEN json_extract(${agentSensors.config}, '$.token_id') END`,
@@ -160,6 +178,8 @@ export function buildCoverage(db: Db, nowMs: number): Coverage {
       .orderBy(sql`${knownNetworks.label} COLLATE NOCASE`, asc(knownNetworks.label), asc(knownNetworks.cidr))
       .limit(COVERAGE_NETWORKS_MAX)
       .all();
+    // 8. The cloud tokens with a key armed (cloud/store.ts), no secret.
+    const armed = armedCloudTokenIds(tx);
 
     // Each (type, kind, sensor kind)'s technique ids, found once.
     const idsMemo = new Map<string, readonly string[]>();
@@ -178,30 +198,47 @@ export function buildCoverage(db: Db, nowMs: number): Coverage {
     for (const id of Object.keys(ATTACK_TECHNIQUES)) tallies.set(id, { tokens: 0, sensors: 0, hosts: new Set() });
     const tally = (id: string): Tally | undefined => tallies.get(id);
 
-    const tokenById = new Map<string, { type: string; active: boolean; adAccountKind: unknown }>();
+    // `active`: its events are recorded (a sensor reporting against it works); `covers`: it
+    // would also raise an incident of its own: a cloud token needs its key armed.
+    const tokenById = new Map<string, { type: string; active: boolean; covers: boolean; adAccountKind: unknown }>();
     let reviewDueTotal = 0;
     for (const t of tokenRows) {
       const active = t.status === "active";
-      tokenById.set(t.id, { type: t.type, active, adAccountKind: t.adAccountKind });
+      const covers = active && (!isCloudTokenType(t.type) || armed.has(t.id));
+      tokenById.set(t.id, { type: t.type, active, covers, adAccountKind: t.adAccountKind });
       if (active && t.reviewAt !== null && t.reviewAt <= nowIso) reviewDueTotal++;
     }
-    const activeTokenIds = (id: string): readonly string[] => {
+    /**
+     * The techniques of a covering token; an `ad_account` token's only when a winlog sensor
+     * names it (`viaWinlog`): nothing else reports one.
+     */
+    const tokenTechniques = (id: string, viaWinlog: boolean): readonly string[] => {
       const t = tokenById.get(id);
-      return t === undefined || !t.active ? [] : idsFor(t.type, t.adAccountKind, null);
+      if (t === undefined || !t.covers || (t.type === "ad_account" && !viaWinlog)) return [];
+      return idsFor(t.type, t.adAccountKind, null);
     };
 
+    // Seen at or after this moment: not stale (ISO-8601 text compares in time order).
+    const freshFrom = new Date(nowMs - COVERAGE_STALE_MS).toISOString();
     const eligible = new Map<string, EligibleAgent>();
     let pendingAgents = 0;
+    let staleAgents = 0;
     for (const a of agentRows) {
       if (a.approval === "pending") pendingAgents++;
       if (a.approval !== "approved") continue;
+      // Enrolment sets lastSeenAt; a row without one was last seen when it was made.
+      const stale = (a.lastSeenAt ?? a.createdAt) < freshFrom;
+      if (stale) staleAgents++;
       eligible.set(a.id, {
         agentId: a.id,
         hostname: a.hostname,
         lastSeenAt: a.lastSeenAt,
+        stale,
         address: a.lastSourceIp === null ? null : parseAddress(a.lastSourceIp),
       });
     }
+    /** Approved and not stale: what it holds can cover. */
+    const live = (agentId: string): boolean => eligible.get(agentId)?.stale === false;
 
     const bound = new Set<string>();
     const withEnabledSensor = new Set<string>();
@@ -212,6 +249,8 @@ export function buildCoverage(db: Db, nowMs: number): Coverage {
       for (const id of named) bound.add(id);
       if (!s.enabled || !eligible.has(s.agentId)) continue;
       withEnabledSensor.add(s.agentId);
+      // A sensor its agent reports as failed is not running; a stale agent's sensors may not be.
+      if (s.state === "failed" || !live(s.agentId)) continue;
       // The tokens its events are reported against: a winlog sensor's accounts, any other's
       // token_id. Ingest drops an event of a paused or revoked token, so with none active the
       // sensor covers nothing.
@@ -219,7 +258,7 @@ export function buildCoverage(db: Db, nowMs: number): Coverage {
       if (!reporting.some((id) => tokenById.get(id)?.active === true)) continue;
       withCoveringSensor.add(s.agentId);
       const ids = new Set(idsFor(null, null, s.kind));
-      for (const id of named) for (const technique of activeTokenIds(id)) ids.add(technique);
+      for (const id of named) for (const technique of tokenTechniques(id, s.kind === "winlog")) ids.add(technique);
       for (const technique of ids) {
         const t = tally(technique);
         if (t === undefined) continue;
@@ -230,14 +269,15 @@ export function buildCoverage(db: Db, nowMs: number): Coverage {
 
     const withDeployment = new Set<string>();
     for (const d of deployedRows) {
-      if (!eligible.has(d.agentId) || !tokenById.get(d.tokenId)?.active) continue;
+      const token = tokenById.get(d.tokenId);
+      if (!live(d.agentId) || token === undefined || !token.covers || token.type === "ad_account") continue;
       withDeployment.add(d.agentId);
-      for (const technique of activeTokenIds(d.tokenId)) tally(technique)?.hosts.add(d.agentId);
+      for (const technique of tokenTechniques(d.tokenId, false)) tally(technique)?.hosts.add(d.agentId);
     }
 
     for (const [id, t] of tokenById) {
-      if (!t.active || bound.has(id)) continue;
-      for (const technique of idsFor(t.type, t.adAccountKind, null)) {
+      if (bound.has(id)) continue;
+      for (const technique of tokenTechniques(id, false)) {
         const entry = tally(technique);
         if (entry !== undefined) entry.tokens++;
       }
@@ -258,7 +298,7 @@ export function buildCoverage(db: Db, nowMs: number): Coverage {
     });
 
     const hasDecoy = (agentId: string) =>
-      withCoveringSensor.has(agentId) || withDeployment.has(agentId) || withBreadcrumb.has(agentId);
+      withCoveringSensor.has(agentId) || withDeployment.has(agentId) || (withBreadcrumb.has(agentId) && live(agentId));
     const sorted = [...eligible.values()].sort(byHostname);
     const without = sorted.filter((a) => !hasDecoy(a.agentId));
     const noSensor = sorted.filter((a) => !withEnabledSensor.has(a.agentId));
@@ -301,12 +341,13 @@ export function buildCoverage(db: Db, nowMs: number): Coverage {
         withDecoy: eligible.size - without.length,
         without: without
           .slice(0, COVERAGE_AGENTS_MAX)
-          .map((a) => ({ agentId: a.agentId, hostname: a.hostname, lastSeenAt: a.lastSeenAt })),
+          .map((a) => ({ agentId: a.agentId, hostname: a.hostname, lastSeenAt: a.lastSeenAt, stale: a.stale })),
         withoutTotal: without.length,
       },
       agentsWithoutEnabledSensor: noSensor.slice(0, COVERAGE_AGENTS_MAX).map((a) => ({ agentId: a.agentId, hostname: a.hostname })),
       agentsWithoutEnabledSensorTotal: noSensor.length,
       pendingAgents,
+      staleAgents,
       networks,
       reviewDue: {
         total: reviewDueTotal,

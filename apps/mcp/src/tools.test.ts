@@ -508,10 +508,11 @@ describe("the new read tools parse each answer with its shared schema", () => {
       techniques: [
         { id: "T1021.004", name: "Remote Services: SSH", tactics: ["lateral-movement"], tokens: 0, sensors: 1, hosts: 1, hostSample: [host] },
       ],
-      hosts: { total: 2, withDecoy: 1, without: [{ ...host, lastSeenAt: null }], withoutTotal: 1 },
+      hosts: { total: 2, withDecoy: 1, without: [{ ...host, lastSeenAt: null, stale: true }], withoutTotal: 1 },
       agentsWithoutEnabledSensor: [host],
       agentsWithoutEnabledSensorTotal: 1,
       pendingAgents: 0,
+      staleAgents: 1,
       networks: [{ id: "net_1", cidr: "192.0.2.0/24", label: "lab", agents: 2, agentsWithDecoy: 1 }],
       reviewDue: { total: 0, tokens: [] },
     };

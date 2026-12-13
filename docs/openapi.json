@@ -4797,12 +4797,16 @@
                                     "type": "null"
                                   }
                                 ]
+                              },
+                              "stale": {
+                                "type": "boolean"
                               }
                             },
                             "required": [
                               "agentId",
                               "hostname",
-                              "lastSeenAt"
+                              "lastSeenAt",
+                              "stale"
                             ]
                           }
                         },
@@ -4844,6 +4848,11 @@
                       "maximum": 9007199254740991
                     },
                     "pendingAgents": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "staleAgents": {
                       "type": "integer",
                       "minimum": 0,
                       "maximum": 9007199254740991
@@ -4950,6 +4959,7 @@
                     "agentsWithoutEnabledSensor",
                     "agentsWithoutEnabledSensorTotal",
                     "pendingAgents",
+                    "staleAgents",
                     "networks",
                     "reviewDue"
                   ]

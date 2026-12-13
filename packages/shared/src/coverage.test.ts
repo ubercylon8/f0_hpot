@@ -10,6 +10,7 @@ import {
   COVERAGE_HOST_SAMPLE_MAX,
   COVERAGE_NETWORKS_MAX,
   COVERAGE_REVIEW_DUE_MAX,
+  COVERAGE_STALE_MS,
   coverageSchema,
   incidentGroupSchema,
   incidentSchema,
@@ -35,12 +36,13 @@ function coverage(): Record<string, unknown> {
     hosts: {
       total: 2,
       withDecoy: 1,
-      without: [{ ...agent, lastSeenAt: "2026-12-12T00:00:00.000Z" }],
+      without: [{ ...agent, lastSeenAt: "2026-12-12T00:00:00.000Z", stale: false }],
       withoutTotal: 1,
     },
     agentsWithoutEnabledSensor: [agent],
     agentsWithoutEnabledSensorTotal: 1,
     pendingAgents: 3,
+    staleAgents: 0,
     networks: [{ id: "net_1", cidr: "192.0.2.0/24", label: "lab", agents: 2, agentsWithDecoy: 1 }],
     reviewDue: {
       total: 1,
@@ -58,7 +60,7 @@ describe("coverageSchema", () => {
 
   it("takes an agent never seen (no last heartbeat)", () => {
     const value = coverage();
-    value.hosts = { total: 1, withDecoy: 0, without: [{ ...agent, lastSeenAt: null }], withoutTotal: 1 };
+    value.hosts = { total: 1, withDecoy: 0, without: [{ ...agent, lastSeenAt: null, stale: true }], withoutTotal: 1 };
     expect(coverageSchema.safeParse(value).success).toBe(true);
   });
 
@@ -76,7 +78,17 @@ describe("coverageSchema", () => {
       const value = coverage();
       value.pendingAgents = bad;
       expect(coverageSchema.safeParse(value).success).toBe(false);
+      const stale = coverage();
+      stale.staleAgents = bad;
+      expect(coverageSchema.safeParse(stale).success).toBe(false);
     }
+  });
+
+  it("requires every host without a decoy to say whether it is stale", () => {
+    const value = coverage();
+    value.hosts = { total: 1, withDecoy: 0, without: [{ ...agent, lastSeenAt: null }], withoutTotal: 1 };
+    expect(coverageSchema.safeParse(value).success).toBe(false);
+    expect(COVERAGE_STALE_MS).toBe(24 * 60 * 60 * 1000);
   });
 
   it("caps every list", () => {
@@ -92,7 +104,7 @@ describe("coverageSchema", () => {
       [
         "hosts.without",
         (v, n) => {
-          v.hosts = { total: n, withDecoy: 0, without: many(n, { ...agent, lastSeenAt: null }), withoutTotal: n };
+          v.hosts = { total: n, withDecoy: 0, without: many(n, { ...agent, lastSeenAt: null, stale: false }), withoutTotal: n };
         },
         COVERAGE_AGENTS_MAX,
       ],

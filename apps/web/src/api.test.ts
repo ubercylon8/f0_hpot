@@ -505,6 +505,7 @@ describe("coverage and one agent", () => {
     agentsWithoutEnabledSensor: [],
     agentsWithoutEnabledSensorTotal: 0,
     pendingAgents: 0,
+    staleAgents: 0,
     networks: [],
     reviewDue: { total: 0, tokens: [] },
   };
