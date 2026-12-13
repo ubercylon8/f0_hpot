@@ -599,6 +599,11 @@ func TestWinlogRunsThroughTheSource(t *testing.T) {
 	}
 }
 
+// winlogTestHit is a high report of a decoy whose token is token.
+func winlogTestHit(token string, eventID int) winlogHit {
+	return winlogHit{TokenID: token, EventID: eventID, Severity: "high", Account: "acct_" + token}
+}
+
 func TestWinlogRateLimitCountsTheEventsOwnSecond(t *testing.T) {
 	agent := time.Date(2026, 12, 13, 9, 0, 0, 0, time.UTC)
 	event := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
@@ -606,33 +611,34 @@ func TestWinlogRateLimitCountsTheEventsOwnSecond(t *testing.T) {
 	// A backlog spread over ten seconds, replayed in one instant.
 	var l winlogLimiter
 	for i := 0; i < 100; i++ {
-		if !l.allow(event.Add(time.Duration(i/10)*time.Second+time.Duration(i%10)*time.Millisecond), agent, 4624) {
+		if !l.allow(event.Add(time.Duration(i/10)*time.Second+time.Duration(i%10)*time.Millisecond), agent, winlogTestHit("kerbaa23", 4624)) {
 			t.Fatalf("event %d refused", i)
 		}
 	}
-	if _, _, ok := l.take(agent.Add(time.Hour), true); ok {
+	if _, ok := l.take(agent.Add(time.Hour), true); ok {
 		t.Error("a summary with nothing dropped")
 	}
 
-	// A thousand in one second of the log: 20, and the rest counted.
+	// A thousand of one decoy in one second of the log: 20, and the rest
+	// counted.
 	l = winlogLimiter{}
 	allowed := 0
 	for i := 0; i < 1000; i++ {
-		if l.allow(event.Add(time.Duration(i)*time.Microsecond), agent, 4624+i%2*145) { // 4624 and 4769
+		if l.allow(event.Add(time.Duration(i)*time.Microsecond), agent, winlogTestHit("kerbaa23", 4624+i%2*145)) { // 4624 and 4769
 			allowed++
 		}
 	}
 	if allowed != 20 {
 		t.Fatalf("%d allowed in one second, want 20", allowed)
 	}
-	if _, _, ok := l.take(agent.Add(999*time.Millisecond), false); ok {
+	if _, ok := l.take(agent.Add(999*time.Millisecond), false); ok {
 		t.Error("the summary was closed before a second of the agent's clock")
 	}
-	count, ids, ok := l.take(agent.Add(time.Second), false)
-	if !ok || count != 980 || !reflect.DeepEqual(ids, []int{4624, 4769}) {
-		t.Errorf("take: %d %v %v", count, ids, ok)
+	d, ok := l.take(agent.Add(time.Second), false)
+	if !ok || d.Count != 980 || !reflect.DeepEqual(d.IDs, []int{4624, 4769}) || !reflect.DeepEqual(d.Accounts, []string{"acct_kerbaa23"}) || d.Severity != "high" {
+		t.Errorf("take: %+v %v", d, ok)
 	}
-	if _, _, ok := l.take(agent.Add(2*time.Second), true); ok {
+	if _, ok := l.take(agent.Add(2*time.Second), true); ok {
 		t.Error("a second summary with nothing dropped")
 	}
 }
@@ -640,35 +646,172 @@ func TestWinlogRateLimitCountsTheEventsOwnSecond(t *testing.T) {
 func TestWinlogRateLimitBoundary(t *testing.T) {
 	agent := time.Date(2026, 12, 13, 9, 0, 0, 0, time.UTC)
 	s := time.Date(2026, 12, 12, 10, 0, 7, 0, time.UTC)
+	h := winlogTestHit("kerbaa23", 4624)
 	var l winlogLimiter
 	for i := 0; i < 19; i++ {
-		l.allow(s, agent, 4624)
+		l.allow(s, agent, h)
 	}
-	if !l.allow(s.Add(999*time.Millisecond), agent, 4624) {
+	if !l.allow(s.Add(999*time.Millisecond), agent, h) {
 		t.Error("the 20th event of a second was refused")
 	}
-	if l.allow(s.Add(time.Second-time.Nanosecond), agent, 4624) {
+	if l.allow(s.Add(time.Second-time.Nanosecond), agent, h) {
 		t.Error("the 21st event of a second was allowed")
 	}
-	if !l.allow(s.Add(time.Second), agent, 4624) {
+	if !l.allow(s.Add(time.Second), agent, h) {
 		t.Error("the first event of the next second was refused")
 	}
-	if count, _, ok := l.take(agent, true); !ok || count != 1 {
-		t.Errorf("dropped %d", count)
+	if d, ok := l.take(agent, true); !ok || d.Count != 1 {
+		t.Errorf("dropped %d", d.Count)
 	}
 
 	// An event without a time counts in the agent's own second.
 	l = winlogLimiter{}
 	for i := 0; i < 20; i++ {
-		if !l.allow(time.Time{}, agent.Add(time.Duration(i)*time.Millisecond), 4624) {
+		if !l.allow(time.Time{}, agent.Add(time.Duration(i)*time.Millisecond), h) {
 			t.Fatalf("event %d without a time refused", i)
 		}
 	}
-	if l.allow(time.Time{}, agent.Add(999*time.Millisecond), 4624) {
+	if l.allow(time.Time{}, agent.Add(999*time.Millisecond), h) {
 		t.Error("the 21st event without a time in one agent second was allowed")
 	}
-	if !l.allow(time.Time{}, agent.Add(time.Second), 4624) {
+	if !l.allow(time.Time{}, agent.Add(time.Second), h) {
 		t.Error("an event without a time in the next agent second was refused")
+	}
+}
+
+func TestWinlogRateLimitIsPerDecoyWithACeiling(t *testing.T) {
+	agent := time.Date(2026, 12, 13, 9, 0, 0, 0, time.UTC)
+	s := time.Date(2026, 12, 12, 10, 0, 7, 0, time.UTC)
+	token := func(i int) string { return "tok" + strconv.Itoa(1000+i) }
+
+	// One decoy's 20 do not use up another's.
+	var l winlogLimiter
+	for i := 0; i < 25; i++ {
+		l.allow(s, agent, winlogTestHit("kerbaa23", 4771))
+	}
+	if !l.allow(s, agent, winlogTestHit("admnwk45", 4624)) {
+		t.Error("another decoy's first event was refused after 20 of one decoy")
+	}
+
+	// 200 a second of every decoy together.
+	l = winlogLimiter{}
+	allowed := map[string]int{}
+	for k := 0; k < 20; k++ {
+		for i := 0; i < winlogMaxPerToken; i++ {
+			if l.allow(s, agent, winlogTestHit(token(k), 4624)) {
+				allowed[token(k)]++
+			}
+		}
+	}
+	total := 0
+	for _, n := range allowed {
+		total += n
+	}
+	if total != 200 || len(allowed) != 10 {
+		t.Errorf("%d allowed of %d decoys, want 200 of 10", total, len(allowed))
+	}
+	// The next second counts afresh, for every decoy.
+	if !l.allow(s.Add(time.Second), agent, winlogTestHit(token(19), 4624)) {
+		t.Error("a refused decoy's event of the next second was refused")
+	}
+	for i := 0; i < winlogMaxPerToken; i++ {
+		if !l.allow(s.Add(time.Second), agent, winlogTestHit(token(0), 4624)) {
+			t.Fatalf("event %d of the next second refused", i)
+		}
+	}
+	if l.allow(s.Add(time.Second), agent, winlogTestHit(token(0), 4624)) || len(l.perToken) != 2 {
+		t.Errorf("the next second: %d decoys counted", len(l.perToken))
+	}
+
+	// At most 64 decoys are counted in one second.
+	l = winlogLimiter{}
+	for k := 0; k < maxWinlogAccounts; k++ {
+		if !l.allow(s, agent, winlogTestHit(token(k), 4624)) {
+			t.Fatalf("decoy %d refused", k)
+		}
+	}
+	if l.allow(s, agent, winlogTestHit(token(maxWinlogAccounts), 4624)) || len(l.perToken) != maxWinlogAccounts {
+		t.Errorf("a 65th decoy: %d counted", len(l.perToken))
+	}
+}
+
+func TestWinlogSummaryCarriesTheHighestSeverityAndTheAccounts(t *testing.T) {
+	agent := time.Date(2026, 12, 13, 9, 0, 0, 0, time.UTC)
+	s := time.Date(2026, 12, 12, 10, 0, 7, 0, time.UTC)
+	medium := func(token string) winlogHit {
+		h := winlogTestHit(token, 4771)
+		h.Severity = "medium"
+		return h
+	}
+	var l winlogLimiter
+	for i := 0; i < 21; i++ {
+		l.allow(s, agent, medium("kerbaa23"))
+	}
+	if d, _ := l.take(agent, true); d.Severity != "medium" {
+		t.Errorf("only medium dropped: %q", d.Severity)
+	}
+	// One dropped high makes the summary high; names are distinct, at most
+	// 5, and inert.
+	l = winlogLimiter{}
+	for k := 0; k < 8; k++ {
+		h := medium("tok" + strconv.Itoa(1000+k))
+		h.Account = "acct\x07" + strconv.Itoa(k)
+		for i := 0; i < 22; i++ {
+			l.allow(s, agent, h)
+		}
+	}
+	h := winlogTestHit("tok1003", 4624)
+	h.Account = "acct\x073"
+	l.allow(s, agent, h)
+	d, _ := l.take(agent, true)
+	if want := []string{"acct?0", "acct?1", "acct?2", "acct?3", "acct?4"}; d.Severity != "high" || !reflect.DeepEqual(d.Accounts, want) || d.Count != 8*2+1 || !reflect.DeepEqual(d.IDs, []int{4624, 4771}) {
+		t.Errorf("summary %+v", d)
+	}
+	long := winlogTestHit("kerbaa23", 4624)
+	long.Account = strings.Repeat("a", 500)
+	l = winlogLimiter{}
+	for i := 0; i < 21; i++ {
+		l.allow(s, agent, long)
+	}
+	if d, _ := l.take(agent, true); len(d.Accounts) != 1 || len(d.Accounts[0]) != maxReportName {
+		t.Errorf("a long name: %v", d.Accounts)
+	}
+}
+
+// The reviewer's reproduction: junk about one decoy does not hide a real
+// logon as another in the same second.
+func TestWinlogJunkAboutOneDecoyDoesNotHideAnother(t *testing.T) {
+	withMemoryKeys(t)
+	clock := &fakeWinlogClock{t: time.Date(2026, 12, 13, 9, 0, 0, 0, time.UTC)}
+	var reports triggerLog
+	junk := withData(t, winlogFixture(t, "4771.xml"), "TargetUserName", "svc_backup")
+	junk = bytes.Replace(junk, []byte("2026-12-12T10:17:00.0000000Z"), []byte("2026-12-12T10:19:00.5000000Z"), 1)
+	err := runWinlog(t, clock, nil, reports.report, func(o winevt.Options, handle func([]byte)) error {
+		for i := 0; i < 21; i++ {
+			handle(withRecordID(t, junk, strconv.Itoa(400000+i)))
+		}
+		handle(winlogFixture(t, "4624-decoy.xml"))
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	logons := winlogEvents(&reports, "logon_succeeded")
+	if len(logons) != 1 || logons[0].TokenID != "admnwk45" {
+		t.Errorf("logons %v", logons)
+	}
+	if n := len(winlogEvents(&reports, "preauth_failed")); n != 20 {
+		t.Errorf("%d preauth_failed, want 20", n)
+	}
+	sums := winlogEvents(&reports, "events_truncated")
+	if len(sums) != 1 {
+		t.Fatalf("summaries %v", sums)
+	}
+	wantDetail(t, sums[0], map[string]interface{}{
+		"event": "events_truncated", "count": 1, "event_ids": []int{4771}, "accounts": []string{"svc_backup"},
+	})
+	if sums[0].Severity != "medium" || sums[0].TokenID != winlogSensorToken {
+		t.Errorf("summary %s %s", sums[0].TokenID, sums[0].Severity)
 	}
 }
 
@@ -741,12 +884,12 @@ func TestWinlogThousandEventsInOneSecondGiveTwentyAndASummary(t *testing.T) {
 		t.Fatalf("%d summaries, want 1", len(sums))
 	}
 	s := sums[0]
-	if s.TokenID != winlogSensorToken || s.Severity != "low" || s.Detail["count"] != 980 || !reflect.DeepEqual(s.Detail["event_ids"], []int{4624}) {
-		t.Errorf("summary %s %s %v", s.TokenID, s.Severity, s.Detail)
+	if s.TokenID != winlogSensorToken || s.Severity != "high" {
+		t.Errorf("summary %s %s", s.TokenID, s.Severity)
 	}
-	if len(s.Detail) != 3 {
-		t.Errorf("summary carries %v", s.Detail)
-	}
+	wantDetail(t, s, map[string]interface{}{
+		"event": "events_truncated", "count": 980, "event_ids": []int{4624}, "accounts": []string{"adm_helpdesk"},
+	})
 }
 
 func TestWinlogSendsAnOpenSummaryWhenItStops(t *testing.T) {

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -47,8 +48,15 @@ const (
 	winlogQuery = "*[System[(EventID=4768 or EventID=4769 or EventID=4771 or EventID=4625 or EventID=4624 or EventID=4776)]]"
 	// winlogBookmarkKey names the stored bookmark in the key store.
 	winlogBookmarkKey = "winlog-bookmark"
-	// winlogMaxPerSecond is the most reports per second of the log.
-	winlogMaxPerSecond = 20
+	// winlogMaxPerToken is the most reports of one decoy per second of
+	// the log, so junk about one decoy does not hide another's events.
+	winlogMaxPerToken = 20
+	// winlogMaxPerSecond is the most reports per second of the log, of
+	// every decoy together.
+	winlogMaxPerSecond = 200
+	// winlogMaxListed is the most event ids, and decoy account names, a
+	// summary of dropped reports lists.
+	winlogMaxListed = 5
 	// winlogUnsupported is Start's error where there is no event log.
 	winlogUnsupported = "winlog runs on Windows only"
 )
@@ -291,7 +299,8 @@ func (w *winlogRun) handle(raw []byte) {
 			return
 		}
 		now := w.now()
-		if !w.limit.allow(ev.Time, now, ev.EventID) {
+		account, _ := t.Detail["account"].(string)
+		if !w.limit.allow(ev.Time, now, winlogHit{TokenID: t.TokenID, EventID: ev.EventID, Severity: t.Severity, Account: account}) {
 			return
 		}
 		if t.SeenAt.IsZero() {
@@ -313,19 +322,26 @@ func (w *winlogRun) tick(final bool) {
 	}
 }
 
+// flushSummary sends a closed window's summary of dropped reports, with
+// the highest severity among them.
 func (w *winlogRun) flushSummary(final bool) {
-	count, ids, ok := w.limit.take(w.now(), final)
+	d, ok := w.limit.take(w.now(), final)
 	if !ok {
 		return
+	}
+	severity := d.Severity
+	if winlogSeverityRank(severity) == 0 {
+		severity = "low"
 	}
 	w.report(Trigger{
 		Sensor:   "winlog",
 		TokenID:  w.conf.TokenID,
-		Severity: "low",
+		Severity: severity,
 		Detail: map[string]interface{}{
 			"event":     "events_truncated",
-			"count":     count,
-			"event_ids": ids,
+			"count":     d.Count,
+			"event_ids": d.IDs,
+			"accounts":  d.Accounts,
 		},
 		SeenAt: w.now().UTC(),
 	})
@@ -401,27 +417,60 @@ func (w *winlogRun) lost() {
 	})
 }
 
-// winlogLimiter allows at most winlogMaxPerSecond reports per second of
-// the log: the window is the event's own second (SystemTime), so a backlog
-// replayed after a restart is reported as it was spread when it was
-// logged. An event without a readable time counts in the agent's current
-// second. Events arrive in log order, so one window is kept: an event of
-// another second opens a new one. What it refuses is counted, and the
-// agent's clock decides when that count is sent: a second after the first
+// winlogHit is what the limiter reads of a report.
+type winlogHit struct {
+	TokenID  string // the decoy's token
+	EventID  int
+	Severity string
+	Account  string // the decoy's account name
+}
+
+// winlogDropped is a summary of the reports the limiter dropped.
+type winlogDropped struct {
+	Count    int
+	IDs      []int    // distinct event ids, sorted, at most winlogMaxListed
+	Accounts []string // distinct decoy names, through reportName, at most winlogMaxListed
+	Severity string   // the highest among the dropped
+}
+
+// winlogSeverityRank orders the severities a report carries; 0 is none.
+func winlogSeverityRank(s string) int {
+	switch s {
+	case "low":
+		return 1
+	case "medium":
+		return 2
+	case "high":
+		return 3
+	}
+	return 0
+}
+
+// winlogLimiter allows at most winlogMaxPerToken reports of one decoy and
+// winlogMaxPerSecond of every decoy together per second of the log: the
+// window is the event's own second (SystemTime), so a backlog replayed
+// after a restart is reported as it was spread when it was logged. An
+// event without a readable time counts in the agent's current second.
+// Events arrive in log order, so one window is kept: an event of another
+// second opens a new one. What it refuses is counted, and the agent's
+// clock decides when that count is sent: a second after the first
 // refusal. The clocks are given, so tests do not sleep.
 type winlogLimiter struct {
 	mu        sync.Mutex
 	window    int64 // the second being counted, in Unix seconds
-	inWindow  int   // reports allowed in it
+	inWindow  int   // reports allowed in it, every decoy together
 	opened    bool
+	perToken  map[string]int // reports allowed in it per decoy token, at most maxWinlogAccounts keys
 	dropped   int
 	dropStart time.Time // the agent's time of the first refusal
-	ids       []int     // distinct event ids among the dropped, at most 5
+	ids       []int     // distinct event ids among the dropped
+	accounts  []string  // distinct decoy names among the dropped
+	severity  string    // the highest severity among the dropped
 }
 
-// allow says whether the report of an event logged at eventTime (zero
+// allow says whether the report h of an event logged at eventTime (zero
 // when unknown) may go; when not, it is counted. now is the agent's time.
-func (l *winlogLimiter) allow(eventTime, now time.Time, eventID int) bool {
+func (l *winlogLimiter) allow(eventTime, now time.Time, h winlogHit) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	at := eventTime
@@ -430,8 +479,14 @@ func (l *winlogLimiter) allow(eventTime, now time.Time, eventID int) bool {
 	}
 	if second := at.Unix(); !l.opened || second != l.window {
 		l.window, l.inWindow, l.opened = second, 0, true
+		clear(l.perToken)
 	}
-	if l.inWindow < winlogMaxPerSecond {
+	if l.perToken == nil {
+		l.perToken = make(map[string]int, maxWinlogAccounts)
+	}
+	n, counted := l.perToken[h.TokenID]
+	if l.inWindow < winlogMaxPerSecond && n < winlogMaxPerToken && (counted || len(l.perToken) < maxWinlogAccounts) {
+		l.perToken[h.TokenID] = n + 1
 		l.inWindow++
 		return true
 	}
@@ -439,12 +494,14 @@ func (l *winlogLimiter) allow(eventTime, now time.Time, eventID int) bool {
 		l.dropStart = now
 	}
 	l.dropped++
-	known := false
-	for _, id := range l.ids {
-		known = known || id == eventID
+	if !slices.Contains(l.ids, h.EventID) && len(l.ids) < winlogMaxListed {
+		l.ids = append(l.ids, h.EventID)
 	}
-	if !known && len(l.ids) < 5 {
-		l.ids = append(l.ids, eventID)
+	if name := reportName(h.Account); name != "" && !slices.Contains(l.accounts, name) && len(l.accounts) < winlogMaxListed {
+		l.accounts = append(l.accounts, name)
+	}
+	if winlogSeverityRank(h.Severity) > winlogSeverityRank(l.severity) {
+		l.severity = h.Severity
 	}
 	return false
 }
@@ -452,17 +509,20 @@ func (l *winlogLimiter) allow(eventTime, now time.Time, eventID int) bool {
 // take returns what was dropped, once a second of the agent's clock has
 // passed since the first refusal (at once, when final), and starts
 // counting afresh.
-func (l *winlogLimiter) take(now time.Time, final bool) (count int, ids []int, ok bool) {
+func (l *winlogLimiter) take(now time.Time, final bool) (winlogDropped, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.dropped == 0 {
-		return 0, nil, false
+		return winlogDropped{}, false
 	}
 	if d := now.Sub(l.dropStart); !final && d < time.Second && d >= 0 {
-		return 0, nil, false
+		return winlogDropped{}, false
 	}
-	count, ids = l.dropped, l.ids
-	sort.Ints(ids)
-	l.dropped, l.ids = 0, nil
-	return count, ids, true
+	d := winlogDropped{Count: l.dropped, IDs: l.ids, Accounts: l.accounts, Severity: l.severity}
+	sort.Ints(d.IDs)
+	if d.Accounts == nil {
+		d.Accounts = []string{}
+	}
+	l.dropped, l.ids, l.accounts, l.severity = 0, nil, nil, ""
+	return d, true
 }
