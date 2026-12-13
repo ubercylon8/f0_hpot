@@ -549,6 +549,19 @@ export function migrate(db: Db): void {
     );
     CREATE UNIQUE INDEX IF NOT EXISTS cloud_event_keys_token_key_idx ON cloud_event_keys (token_id, event_key);
   `);
+  // A token's organising metadata (token-list.ts): tags (a JSON array,
+  // sorted and unique), owner, placement, the review date (UTC ISO) and the
+  // review date a review-due alert was raised for. The list is ordered and
+  // paged on (created_at, id); the review-due job reads only dated tokens.
+  addColumnIfMissing(client, "tokens", "tags", "tags TEXT NOT NULL DEFAULT '[]'");
+  addColumnIfMissing(client, "tokens", "owner", "owner TEXT");
+  addColumnIfMissing(client, "tokens", "placement", "placement TEXT");
+  addColumnIfMissing(client, "tokens", "review_at", "review_at TEXT");
+  addColumnIfMissing(client, "tokens", "review_alerted_for", "review_alerted_for TEXT");
+  client.exec(`
+    CREATE INDEX IF NOT EXISTS tokens_created_idx ON tokens (created_at, id);
+    CREATE INDEX IF NOT EXISTS tokens_review_idx ON tokens (review_at) WHERE review_at IS NOT NULL;
+  `);
 }
 
 /**

@@ -100,6 +100,7 @@ const ACCESS_TABLE = [
   "GET /api/v1/tokens read -",
   "GET /api/v1/tokens/:id read -",
   "POST /api/v1/tokens/bulk tokens:write -",
+  "POST /api/v1/tokens/bulk-tags tokens:write -",
   "DELETE /api/v1/tokens/:id tokens:write -",
   "PATCH /api/v1/tokens/:id/status tokens:write -",
   "PATCH /api/v1/tokens/:id tokens:write -",

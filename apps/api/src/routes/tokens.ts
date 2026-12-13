@@ -11,7 +11,12 @@ import {
   incidentBreadcrumbSchema,
   TOKEN_ID_MAX_LENGTH,
   CLOUD_TOKEN_PROVIDER,
-  type CloudDecoyStatus,
+  MAX_TOKEN_TAGS,
+  normalizeTags,
+  tokenBulkTagsSchema,
+  tokenListQuerySchema,
+  tokenMetaInputSchema,
+  tokenPatchSchema,
   type CloudSecretVerdict,
   type IncidentBreadcrumb,
   type IncidentSeverity,
@@ -22,7 +27,6 @@ import {
   cloudEventRecorded,
   cloudSecretVerdict,
   cloudStatus,
-  cloudStatuses,
   deleteCloudDecoy,
   recordCloudEvent,
 } from "../cloud/store.js";
@@ -43,6 +47,7 @@ import {
 import { hostLabel } from "../alerts/render.js";
 import { forgetDecoyHash } from "../decoy-files.js";
 import { CLOUD_REFUSAL_MESSAGES } from "./cloud.js";
+import { BadCursorError, cloudOf, listTokensLegacy, listTokensPage, storedTags, tokenMetaOf } from "../token-list.js";
 import { newId, newTokenId } from "../ids.js";
 import type { AlertPipeline } from "../alerts/pipeline.js";
 import type { AgentMonitor } from "../alerts/agent-monitor.js";
@@ -97,6 +102,7 @@ export function registerTokenRoutes(
           memo: z.string().max(500).optional(),
           config: z.record(z.string(), z.unknown()).optional(),
         })
+        .extend(tokenMetaInputSchema.shape)
         .safeParse(request.body);
       if (!parsed.success) {
         return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
@@ -121,18 +127,22 @@ export function registerTokenRoutes(
 
       const id = newTokenId();
       const createdAt = new Date().toISOString();
-      db.insert(tokens)
-        .values({
-          id,
-          type: def.id,
-          memo: parsed.data.memo ?? null,
-          status: "active",
-          config: configResult.data,
-          createdAt,
-        })
-        .run();
+      const row: typeof tokens.$inferSelect = {
+        id,
+        type: def.id,
+        memo: parsed.data.memo ?? null,
+        status: "active",
+        config: configResult.data,
+        createdAt,
+        tags: parsed.data.tags ?? [],
+        owner: parsed.data.owner ?? null,
+        placement: parsed.data.placement ?? null,
+        reviewAt: parsed.data.reviewAt ?? null,
+        reviewAlertedFor: null,
+      };
+      db.insert(tokens).values(row).run();
       request.audit.target = { type: "token", id };
-      request.audit.detail = { type: def.id };
+      request.audit.detail = { type: def.id, tags: row.tags };
 
       const ctx = generateContextFor(id, configResult.data);
       const artifacts = def.generate(ctx);
@@ -208,21 +218,30 @@ export function registerTokenRoutes(
           .all(),
         createdAt,
         hitCount: 0,
+        ...tokenMetaOf(row, now()),
       });
       });
 
-  app.get("/api/v1/tokens", { config: { permission: "read" } }, async () => {
-    const rows = db.select().from(tokens).orderBy(desc(tokens.createdAt)).all();
-    const cloud = cloudStatuses(db);
-    return rows.map((row) => ({
-      ...row,
-      cloud: cloudOf(row.type, cloud.get(row.id) ?? null),
-      hitCount: db
-        .select({ count: sql<number>`count(*)` })
-        .from(incidents)
-        .where(eq(incidents.tokenId, row.id))
-        .get()?.count ?? 0,
-    }));
+  // Without any query parameter, the answer older consoles and MCP read: a
+  // bare array of the newest TOKEN_LIST_LEGACY_CAP tokens, x-total-count
+  // every token. With any, a filtered page (tokenListPageSchema).
+  app.get("/api/v1/tokens", { config: { permission: "read" } }, async (request, reply) => {
+    const raw = (request.query ?? {}) as Record<string, unknown>;
+    if (Object.keys(raw).length === 0) {
+      const { rows, total } = listTokensLegacy(db, now());
+      reply.header("x-total-count", String(total));
+      return rows;
+    }
+    const parsed = tokenListQuerySchema.safeParse(raw);
+    if (!parsed.success) {
+      return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
+    }
+    try {
+      return listTokensPage(db, parsed.data, now());
+    } catch (err) {
+      if (!(err instanceof BadCursorError)) throw err;
+      return reply.code(400).send({ error: "bad_cursor", message: err.message });
+    }
   });
 
   app.get("/api/v1/tokens/:id", { config: { permission: "read" } }, async (request, reply) => {
@@ -252,7 +271,15 @@ export function registerTokenRoutes(
       .from(tokenFiles)
       .where(eq(tokenFiles.tokenId, id))
       .all();
-    return { ...row, hitCount, artifacts, files, cloud: cloudOf(row.type, cloudStatus(db, id)) };
+    const { reviewAlertedFor: _alerted, ...fields } = row;
+    return {
+      ...fields,
+      ...tokenMetaOf(row, now()),
+      hitCount,
+      artifacts,
+      files,
+      cloud: cloudOf(row.type, cloudStatus(db, id)),
+    };
   });
 
   // Bulk revoke/hard-delete for the console's selection toolbar.
@@ -306,6 +333,50 @@ export function registerTokenRoutes(
     return reply.send({ ok: true, updated: present });
   });
 
+  // Add and remove tags on up to TOKEN_BULK_TAGS_MAX_IDS tokens, in one
+  // transaction: ids that name no token are skipped; when any token would
+  // end with more than MAX_TOKEN_TAGS tags nothing changes.
+  app.post("/api/v1/tokens/bulk-tags", { config: { permission: "tokens:write", audit: "token.bulk_tags" } }, async (request, reply) => {
+    const parsed = tokenBulkTagsSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
+    }
+    const { ids, add, remove } = parsed.data;
+    const outcome = db.transaction((tx) => {
+      const stored = new Map(
+        tx
+          .select({ id: tokens.id, tags: tokens.tags })
+          .from(tokens)
+          .where(inArray(tokens.id, ids))
+          .all()
+          .map((r) => [r.id, storedTags(r.tags)]),
+      );
+      const changes: { id: string; tags: string[] }[] = [];
+      const over: string[] = [];
+      for (const id of new Set(ids)) {
+        const before = stored.get(id);
+        if (before === undefined) continue;
+        const after = normalizeTags([...before.filter((t) => !remove.includes(t)), ...add]);
+        if (after.length > MAX_TOKEN_TAGS) over.push(id);
+        else if (after.join(",") !== before.join(",")) changes.push({ id, tags: after });
+      }
+      if (over.length > 0) return { over, updated: 0 };
+      for (const c of changes) tx.update(tokens).set({ tags: c.tags }).where(eq(tokens.id, c.id)).run();
+      return { over, updated: changes.length };
+    });
+    if (outcome.over.length > 0) {
+      const named = outcome.over.slice(0, 20);
+      request.audit.detail = { error: "too_many_tags", tokens: named };
+      return reply.code(400).send({
+        error: "too_many_tags",
+        message: `${outcome.over.length} token(s) would have more than ${MAX_TOKEN_TAGS} tags (${named.join(", ")}); nothing was changed`,
+        tokens: named,
+      });
+    }
+    request.audit.detail = { count: ids.length, add, remove, updated: outcome.updated };
+    return reply.send({ ok: true, updated: outcome.updated });
+  });
+
   app.delete("/api/v1/tokens/:id", { config: { permission: "tokens:write", audit: "token.delete" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
     // ?hard=true deletes the token, its files, and its incident history;
@@ -356,21 +427,36 @@ export function registerTokenRoutes(
     return reply.send({ ok: true });
   });
 
-  // Operator memo edit (status changes use the dedicated route above).
+  // Operator edit of the memo and the metadata, each field alone or
+  // together (status changes use the dedicated route above). The audit row
+  // names the fields that changed and the tag diff, never a field's text.
   app.patch("/api/v1/tokens/:id", { config: { permission: "tokens:write", audit: "token.update" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
-    const parsed = z
-      .object({ memo: z.string().max(500).nullable() })
-      .safeParse(request.body);
+    const parsed = tokenPatchSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
     }
-    const result = db
-      .update(tokens)
-      .set({ memo: parsed.data.memo })
-      .where(eq(tokens.id, id))
-      .run();
-    if (result.changes === 0) return reply.notFound("token not found");
+    const patch = parsed.data;
+    const row = db.select().from(tokens).where(eq(tokens.id, id)).get();
+    if (!row) return reply.notFound("token not found");
+    request.audit.target = { type: "token", id };
+    const before = { ...row, tags: storedTags(row.tags) };
+    const set: Partial<Pick<typeof tokens.$inferInsert, "memo" | "tags" | "owner" | "placement" | "reviewAt">> = {};
+    if (patch.memo !== undefined) set.memo = patch.memo;
+    if (patch.tags !== undefined) set.tags = patch.tags;
+    if (patch.owner !== undefined) set.owner = patch.owner;
+    if (patch.placement !== undefined) set.placement = patch.placement;
+    if (patch.reviewAt !== undefined) set.reviewAt = patch.reviewAt;
+    const fields = (["memo", "tags", "owner", "placement", "reviewAt"] as const).filter(
+      (f) => set[f] !== undefined && JSON.stringify(set[f]) !== JSON.stringify(before[f]),
+    );
+    const tagsAfter = set.tags ?? before.tags;
+    db.update(tokens).set(set).where(eq(tokens.id, id)).run();
+    request.audit.detail = {
+      fields,
+      tagsAdded: tagsAfter.filter((t) => !before.tags.includes(t)),
+      tagsRemoved: before.tags.filter((t) => !tagsAfter.includes(t)),
+    };
     return reply.send({ ok: true });
   });
 
@@ -1187,16 +1273,6 @@ function hardDeleteToken(db: Db, id: string): void {
   clearCloudBreadcrumbFiles(db, id);
   db.delete(tokens).where(eq(tokens.id, id)).run();
   forgetDecoyHash(id);
-}
-
-/**
- * A token's cloud decoy as its answers carry it: for the two cloud types its
- * stored status (`stored`), or not armed when it has none yet (no module
- * fetched, no key pasted back); null for every other type. No secret.
- */
-function cloudOf(type: string, stored: CloudDecoyStatus | null): CloudDecoyStatus | null {
-  if (!isCloudTokenType(type)) return null;
-  return stored ?? { provider: CLOUD_TOKEN_PROVIDER[type], state: "not_armed", keyId: null, armedAt: null, breadcrumbId: null };
 }
 
 export function generateContextFor(tokenId: string, config: Record<string, unknown>) {

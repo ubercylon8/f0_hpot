@@ -13,8 +13,23 @@ export const tokens = sqliteTable(
     createdAt: text("created_at")
       .notNull()
       .$defaultFn(() => new Date().toISOString()),
+    // The operator's organising metadata (token-list.ts; shapes in
+    // @f0/deception-shared token-meta.ts). Tags: a JSON array, sorted and
+    // unique; read only through storedTags. Owner and placement never reach
+    // an artifact, the gateway or an alert payload.
+    tags: text("tags", { mode: "json" }).$type<string[]>().notNull().default(sql`'[]'`),
+    owner: text("owner"),
+    placement: text("placement"),
+    // UTC ISO; the review-due alert compares it as text.
+    reviewAt: text("review_at"),
+    // The review_at value a review-due alert was raised for.
+    reviewAlertedFor: text("review_alerted_for"),
   },
-  (t) => [index("tokens_type_idx").on(t.type)],
+  (t) => [
+    index("tokens_type_idx").on(t.type),
+    index("tokens_created_idx").on(t.createdAt, t.id),
+    index("tokens_review_idx").on(t.reviewAt).where(sql`${t.reviewAt} IS NOT NULL`),
+  ],
 );
 
 export const incidents = sqliteTable(
