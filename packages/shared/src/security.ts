@@ -105,6 +105,14 @@ export const auditActionSchema = z.enum([
   "suppression.end",
   "auth.step_up",
   "auth.step_up_failed",
+  "agent.approve",
+  "agent.reject",
+  "agent_group.create",
+  "agent_group.update",
+  "agent_group.delete",
+  "agent_group.members_add",
+  "agent_group.member_remove",
+  "enrollment_token.update",
 ]);
 export type AuditAction = z.infer<typeof auditActionSchema>;
 
@@ -168,6 +176,12 @@ export const capturedEntrySchema = z.object({
   name: z.string(),
   length: z.number().int().min(0),
   expired: z.boolean().optional(),
+  /**
+   * The agent held the value in memory only and lost it (a restart, or its
+   * held values full) before the event was sent: only the name and length
+   * arrived. Proves nothing.
+   */
+  lost: z.boolean().optional(),
 });
 export type CapturedEntry = z.infer<typeof capturedEntrySchema>;
 

@@ -16,6 +16,7 @@ import {
   agentInfoSchema,
   systemAlertCodeSchema,
   credentialRevealSchema,
+  capturedEntrySchema,
   PLACEHOLDER_SECRET_PREFIX,
   placeholderSecretRefusal,
   STEP_UP_WINDOW_MS,
@@ -38,7 +39,19 @@ describe("vocabulary", () => {
   it("names the captured credential fields", () =>
     expect([...CAPTURED_CREDENTIAL_FIELDS]).toEqual(["password", "hashcat"]));
 
-  it("has 70 audit actions", () => expect(auditActionSchema.options).toHaveLength(70));
+  it("has 78 audit actions", () => expect(auditActionSchema.options).toHaveLength(78));
+
+  it("ends the audit actions with the approval, group and enrolment-token actions", () =>
+    expect(auditActionSchema.options.slice(-8)).toEqual([
+      "agent.approve",
+      "agent.reject",
+      "agent_group.create",
+      "agent_group.update",
+      "agent_group.delete",
+      "agent_group.members_add",
+      "agent_group.member_remove",
+      "enrollment_token.update",
+    ]));
 
   it("lists the organisation, triage and step-up actions", () => {
     for (const action of [
@@ -125,9 +138,28 @@ describe("vocabulary", () => {
     expect(agentInfoSchema.parse({ ...agent, lastSourceIp: "198.51.100.7" }).lastSourceIp).toBe("198.51.100.7");
   });
 
-  it("knows the five agent alert codes", () => {
-    for (const c of ["agent_silent", "agent_recovered", "sensor_failed", "agent_report_refused", "agent_enroll_refused"])
+  it("knows the six agent alert codes", () => {
+    for (const c of ["agent_silent", "agent_recovered", "sensor_failed", "agent_report_refused", "agent_enroll_refused", "agent_pending_approval"])
       expect(systemAlertCodeSchema.safeParse(c).success).toBe(true);
+  });
+
+  it("an agent and its sensors carry approval, group and version, each optional for an older API", () => {
+    const agent = { id: "agt_1", hostname: "h", platform: "linux", version: "1", status: "online", lastSeenAt: "2026-12-12T00:00:00.000Z" };
+    const sensor = { kind: "ssh", enabled: true, config: {} };
+    const old = agentInfoSchema.parse({ ...agent, sensors: [sensor] });
+    expect(old).not.toHaveProperty("approval");
+    expect(old.sensors[0]).not.toHaveProperty("id");
+    const now = agentInfoSchema.parse({
+      ...agent,
+      approval: "pending",
+      groupId: "grp_1",
+      sensorsVersion: 2,
+      sensors: [{ ...sensor, id: "sns_a1b2c3d4e5f6", groupId: null }],
+    });
+    expect([now.approval, now.groupId, now.sensorsVersion]).toEqual(["pending", "grp_1", 2]);
+    expect([now.sensors[0]?.id, now.sensors[0]?.groupId]).toEqual(["sns_a1b2c3d4e5f6", null]);
+    expect(agentInfoSchema.safeParse({ ...agent, sensors: [], approval: "auto" }).success).toBe(false);
+    expect(agentInfoSchema.safeParse({ ...agent, sensors: [], sensorsVersion: -1 }).success).toBe(false);
   });
 });
 
@@ -143,6 +175,14 @@ describe("audit query", () => {
     for (const bad of [{ limit: "201" }, { limit: "0" }, { before: "0" }, { action: "nope" }, { actor: "" }, { since: "yesterday" }])
       expect(auditQuerySchema.safeParse(bad).success).toBe(false);
     expect(auditQuerySchema.safeParse({ since: "2026-12-11T09:00:00+01:00" }).success).toBe(true);
+  });
+});
+
+describe("captured entries", () => {
+  it("may say a value was lost on the way, optional", () => {
+    expect(capturedEntrySchema.parse({ name: "password", length: 8 })).toEqual({ name: "password", length: 8 });
+    expect(capturedEntrySchema.parse({ name: "password", length: 8, lost: true })).toEqual({ name: "password", length: 8, lost: true });
+    expect(capturedEntrySchema.safeParse({ name: "password", length: 8, lost: "yes" }).success).toBe(false);
   });
 });
 

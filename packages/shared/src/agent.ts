@@ -106,6 +106,14 @@ export type RemovalResult = z.infer<typeof removalResultSchema>;
 /** The most removals one heartbeat answer carries, and removal results one heartbeat reports. */
 export const MAX_REMOVALS = 64;
 
+/**
+ * An agent's approval: a `pending` agent is given no sensors, deployments or
+ * files until an operator approves it. Here rather than in fleet.ts, which
+ * imports this file, so agentInfoSchema can name it.
+ */
+export const agentApprovalSchema = z.enum(["pending", "approved"]);
+export type AgentApproval = z.infer<typeof agentApprovalSchema>;
+
 export const agentInfoSchema = z.object({
   id: z.string(),
   hostname: z.string(),
@@ -122,8 +130,18 @@ export const agentInfoSchema = z.object({
   lastSourceIp: z.string().nullable().optional(),
   /** The agent's host writer as its last heartbeat reported it; null: it has not reported one (a release before host-write records). */
   hostWrites: hostWriteStatusSchema.nullable().default(null),
+  /** Whether the agent waits for an operator's approval; absent from an older API. */
+  approval: agentApprovalSchema.optional(),
+  /** The group whose profile it runs; null when none; absent from an older API. */
+  groupId: z.string().nullable().optional(),
+  /** Increases with every change to its sensors: a sensor save names the version it was edited from; absent from an older API. */
+  sensorsVersion: z.number().int().min(0).optional(),
   sensors: z.array(
     z.object({
+      /** The sensor's id, kept across saves; absent from an older API. */
+      id: z.string().optional(),
+      /** The group the sensor belongs to (read-only in the agent's editor); null for the agent's own; absent from an older API. */
+      groupId: z.string().nullable().optional(),
       kind: sensorKindSchema,
       enabled: z.boolean(),
       config: z.record(z.string(), z.unknown()).default({}),

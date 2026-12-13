@@ -58,12 +58,13 @@ describe("alert shapes", () => {
     expect(alertChannelFilterSchema.parse({ tags: ["Prod"] })).toEqual({ tags: ["prod"] });
     expect(alertChannelFilterSchema.safeParse({ tags: ["-x"] }).success).toBe(false);
   });
-  it("ends the system alert codes with the review, suppression, channel and tag-change codes", () => {
-    expect(systemAlertCodeSchema.options.slice(-4)).toEqual([
+  it("ends the system alert codes with the review, suppression, channel, tag-change and pending-approval codes", () => {
+    expect(systemAlertCodeSchema.options.slice(-5)).toEqual([
       "token_review_due",
       "suppression_changed",
       "channel_changed",
       "token_tags_changed",
+      "agent_pending_approval",
     ]);
   });
   it("accepts an agent event in a payload", () => {

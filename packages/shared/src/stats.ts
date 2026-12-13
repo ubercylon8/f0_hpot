@@ -45,6 +45,8 @@ export const dashboardStatsSchema = z.object({
     failed: z.number(),
   }),
   byType: z.array(z.object({ type: z.string(), count: z.number() })),
+  /** The most-hit tokens (at most 6), by incident count, then id; absent from an older API. */
+  topTokens: z.array(z.object({ id: z.string(), type: z.string(), hitCount: z.number() })).max(6).optional(),
   topSourceIps: z.array(z.object({ ip: z.string(), count: z.number() })),
   /** Incident origin points for the world map (from GeoIP enrichment). */
   geoPoints: z.array(
