@@ -100,13 +100,13 @@ describe("packageCommands", () => {
     });
   });
 
-  it("runs the MSI with the server and the token file, and deletes the file only when msiexec succeeds (0, or 3010/1641 with a reboot)", () => {
+  it("runs the MSI with the server and the token file, paths quoted, and deletes the file only when msiexec succeeds (0, or 3010/1641 with a reboot)", () => {
     expect(packageCommands("windows-amd64", "https://console.example.test")).toEqual({
       kind: "windows",
       msi:
-        "$p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList '/i f0-deception-agent-<version>-windows-amd64.msi /qn " +
-        "SERVER=https://console.example.test ENROLL_TOKEN_FILE=<path>\\enroll.env'; " +
-        "if (0, 3010, 1641 -contains $p.ExitCode) { Remove-Item <path>\\enroll.env } else { \"msiexec exited $($p.ExitCode)\" }",
+        "$p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList '/i \"f0-deception-agent-<version>-windows-amd64.msi\" /qn " +
+        "SERVER=https://console.example.test ENROLL_TOKEN_FILE=\"<path>\\enroll.env\"'; " +
+        "if (0, 3010, 1641 -contains $p.ExitCode) { Remove-Item -LiteralPath '<path>\\enroll.env' } else { \"msiexec exited $($p.ExitCode)\" }",
     });
   });
 

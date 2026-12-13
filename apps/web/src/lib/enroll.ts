@@ -74,7 +74,8 @@ export type PackageCommands =
 /**
  * The commands that install the package for osId (an Add agent OS option),
  * run where the package file is. The MSI runs from an elevated PowerShell,
- * enrols with server and the token file, and the file is deleted only when
+ * enrols with server and the token file (paths quoted: a path may hold a
+ * space), and the file is deleted only when
  * msiexec succeeds: 0, or 3010 and 1641, success with a reboot required or
  * started (the MSI never deletes it; after a failure the install is rolled
  * back and the file kept for a retry). macOS has no package.
@@ -91,8 +92,8 @@ export function packageCommands(osId: string, server: string): PackageCommands {
       kind: "windows",
       msi:
         "$p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList " +
-        `'/i f0-deception-agent-<version>-windows-amd64.msi /qn SERVER=${server} ENROLL_TOKEN_FILE=${tokenFile}'; ` +
-        `if (0, 3010, 1641 -contains $p.ExitCode) { Remove-Item ${tokenFile} } else { "msiexec exited $($p.ExitCode)" }`,
+        `'/i "f0-deception-agent-<version>-windows-amd64.msi" /qn SERVER=${server} ENROLL_TOKEN_FILE="${tokenFile}"'; ` +
+        `if (0, 3010, 1641 -contains $p.ExitCode) { Remove-Item -LiteralPath '${tokenFile}' } else { "msiexec exited $($p.ExitCode)" }`,
     };
   }
   return { kind: "none" };
