@@ -81,7 +81,7 @@ const PAGES = [
   },
   {
     name: "Incidents",
-    path: `/incidents?q=${MARK}`,
+    path: `/incidents?view=incidents&q=${MARK}`, // the single view: its rows carry ack, checkboxes and the notes panel
     // In main: the viewer key's label in the shell also contains MARK.
     ready: (page) => page.locator("main").getByText(MARK).first(),
     controls: { ack: button("ack"), "row checkboxes": checkbox },
