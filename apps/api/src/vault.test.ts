@@ -1086,6 +1086,65 @@ describe("backfill edge cases", () => {
     expect(logged.error.filter((l) => l.includes(badId))).toHaveLength(1);
   });
 
+  it("a failure that ends the pass's whole transaction stops it: nothing after it is written, the cursor stays", async () => {
+    const b = await start();
+    const tokenId = insertToken(b.db);
+    const first = newPw("first");
+    const second = newPw("second");
+    const progress = () =>
+      (client(b.db).prepare("SELECT value FROM pipeline_state WHERE key = 'vault:backfill'").get() as { value: string } | undefined)
+        ?.value;
+    const before = progress();
+    const firstId = insertRawIncident(b.db, tokenId, sshEvent(tokenId, first), { id: "inc_0000000001" });
+    const secondId = insertRawIncident(b.db, tokenId, sshEvent(tokenId, second), { id: "inc_0000000002" });
+    // A rollback of the whole transaction, as SQLITE_FULL, an I/O error or an interrupt would.
+    client(b.db).exec(
+      `CREATE TRIGGER end_all BEFORE INSERT ON incident_secrets WHEN NEW.value = '${first}' BEGIN SELECT RAISE(ROLLBACK, 'gone'); END`,
+    );
+    expect(() => backfillVault(b.db, b.sealer, undefined, log)).toThrow();
+    expect(client(b.db).inTransaction).toBe(false);
+    // Nothing was written outside the transaction: the cursor did not move past
+    // either row, and the second row was not rewritten on its own.
+    expect(progress()).toBe(before);
+    const events = allRows(b.db, "incidents") as { id: string; event: string }[];
+    expect(events.find((r) => r.id === firstId)?.event).toContain(first);
+    expect(events.find((r) => r.id === secondId)?.event).toContain(second);
+    expect(allRows(b.db, "incident_secrets")).toEqual([]);
+
+    // The cause gone, the next passes rewrite both.
+    client(b.db).exec("DROP TRIGGER end_all");
+    backfillToDone(b);
+    expect(JSON.stringify(allRows(b.db, "incidents"))).not.toContain(first);
+    expect(JSON.stringify(allRows(b.db, "incidents"))).not.toContain(second);
+    expect((allRows(b.db, "incident_secrets") as { incident_id: string }[]).map((s) => s.incident_id).sort()).toEqual([firstId, secondId]);
+  });
+
+  it("the same holds where old receiver replies are cleared", async () => {
+    const b = await start();
+    const nowIso = new Date().toISOString();
+    client(b.db)
+      .prepare(
+        "INSERT INTO alert_channels (id, kind, config, enabled, failure_count, created_at, label, last_error) VALUES ('ch_es', 'elasticsearch', '{}', 1, 0, ?, 'es', 'elasticsearch responded 400: x')",
+      )
+      .run(nowIso);
+    const pw = newPw("alert");
+    const alertId = insertRawAlert(b.db, "tokx", sshEvent("tokx", pw));
+    const progress = () =>
+      (client(b.db).prepare("SELECT value FROM pipeline_state WHERE key = 'vault:backfill'").get() as { value: string } | undefined)
+        ?.value;
+    const before = progress();
+    client(b.db).exec("CREATE TRIGGER end_all BEFORE UPDATE ON alert_channels BEGIN SELECT RAISE(ROLLBACK, 'gone'); END");
+    expect(() => backfillVault(b.db, b.sealer, undefined, log)).toThrow();
+    expect(client(b.db).inTransaction).toBe(false);
+    expect(progress()).toBe(before);
+    expect(JSON.stringify(allRows(b.db, "alerts").filter((r) => (r as { id: string }).id === alertId))).toContain(pw);
+
+    client(b.db).exec("DROP TRIGGER end_all");
+    backfillToDone(b);
+    expect(JSON.stringify(allRows(b.db, "alerts"))).not.toContain(pw);
+    expect((allRows(b.db, "alert_channels") as { last_error: string }[])[0]?.last_error).toBe("cleared during upgrade");
+  });
+
   it("clears old receiver replies of Elasticsearch and Loki channels, once", async () => {
     const b = await start();
     const quoted = newPw("es");

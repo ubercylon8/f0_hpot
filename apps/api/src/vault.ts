@@ -443,6 +443,7 @@ export function backfillVault(
   if (backfillState(db).done) return { incidents: 0, alerts: 0, skipped: 0, done: true };
   const now = new Date();
   const skipped: string[] = [];
+  const client = (db as unknown as { $client: { inTransaction: boolean } }).$client;
   const result = db.transaction((tx) => {
     skipped.length = 0;
     const state = backfillState(tx);
@@ -450,12 +451,19 @@ export function backfillVault(
     let rewrittenIncidents = 0;
     let rewrittenAlerts = 0;
     let cleared = 0;
-    /** Runs `rewrite` in a savepoint; a throw leaves the row as it was and is reported. */
+    /**
+     * Runs `rewrite` in a savepoint; a throw leaves the row as it was and is
+     * reported. A failure that ended the pass's transaction itself (SQLITE_FULL,
+     * an I/O error, an interrupt) is not one row's: what follows would be
+     * written outside it, the cursor past rows still holding their values. It
+     * ends the pass, with nothing written; the next tick tries again.
+     */
     const attempt = (table: string, id: string, rewrite: (sp: DbOrTx) => void): boolean => {
       try {
         tx.transaction((sp) => rewrite(sp));
         return true;
       } catch (err) {
+        if (!client.inTransaction) throw err;
         skipped.push(`${table} row ${id} was left as it was (${errorClass(err)})`);
         return false;
       }
@@ -496,6 +504,7 @@ export function backfillVault(
             cleared = clearReceiverReplies(sp);
           });
         } catch (err) {
+          if (!client.inTransaction) throw err;
           skipped.push(`old receiver replies were not cleared (${errorClass(err)})`);
         }
         next.errorsCleared = true;
