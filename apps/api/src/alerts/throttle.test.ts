@@ -468,6 +468,22 @@ describe("ThrottleStore", () => {
     expect(source?.firstHitTags).toEqual(["ops"]);
   });
 
+  it("keeps the tags of a reopened window's first hit when that hit alerts", () => {
+    const tagged = (t: number, tokenTags: string[], severity: IncidentSeverity) => {
+      seq += 1;
+      return store.decide(db, { tokenId: "tok1", sourceIp: "a", severity, incidentId: `inc${seq}`, now: at(t), tokenTags })
+        .alert;
+    };
+    expect(tagged(0, ["finance"], "medium")).toBe(true);
+    expect(tagged(10, ["finance"], "medium")).toBe(false);
+    expect(close(60).map((d) => d.firstHitTags)).toEqual([["finance"]]);
+    // The reopened window's first hit is more severe than any alerted: it alerts, and its tags are kept.
+    expect(tagged(70, ["ops"], "high")).toBe(true);
+    expect(tagged(80, ["finance"], "medium")).toBe(false);
+    const source = close(60 + 300).find((d) => d.sourceIp === "a");
+    expect(source?.firstHitTags).toEqual(["ops"]);
+  });
+
   it("reads first-hit tags that are not JSON as none", () => {
     expect(hit(0, "a")).toBe(true);
     expect(hit(1, "a")).toBe(false);

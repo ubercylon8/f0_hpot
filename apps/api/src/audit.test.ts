@@ -3,8 +3,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import { randomBytes } from "node:crypto";
+import { readdirSync, readFileSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { desc, eq, sql } from "drizzle-orm";
 import type { FastifyInstance, FastifyRequest, LightMyRequestResponse } from "fastify";
@@ -12,7 +15,7 @@ import { auditPageSchema } from "@f0/deception-shared";
 import { AUDIT_DETAIL_MAX_BYTES, recordAudit, SYSTEM_ACTOR } from "./audit.js";
 import { alertChannels, auditLog } from "./db/schema.js";
 import { buildServer } from "./server.js";
-import { bearer, makeKey } from "./test-helpers.js";
+import { bearer, makeKey, stripComments } from "./test-helpers.js";
 
 const ENV = ["F0_ADMIN_TOKEN", "F0_INTERNAL_SECRET", "F0_OPEN_MODE", "F0_AGENT_RELEASE_DIR"] as const;
 const saved: Record<string, string | undefined> = {};
@@ -557,5 +560,31 @@ describe("each request writes its row exactly once", () => {
     expect(failures).toHaveLength(1);
     expect(failures[0]?.[0]).toMatchObject({ action: "channel.create", route: "/api/v1/alert-channels" });
     expect(JSON.stringify(logged)).not.toContain(secret);
+  });
+});
+
+describe("a success that writes no audit row", () => {
+  it("is claimed (request.audit.unchanged) only by the known-network and suppression edits", () => {
+    // A handler that set the flag before a write would hide a change from the
+    // audit log. The flag is a syntactic claim checked here: each place that
+    // sets it is named by the route declared before it in its file.
+    const src = path.dirname(fileURLToPath(import.meta.url));
+    const claims: string[] = [];
+    const walk = (dir: string) => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) walk(full);
+        else if (entry.name.endsWith(".ts") && !entry.name.endsWith(".test.ts")) {
+          const text = stripComments(readFileSync(full, "utf8"));
+          for (const m of text.matchAll(/\baudit\s*\.\s*unchanged\s*=(?!=)|\baudit\s*=\s*\{[^}]*\bunchanged\b/g)) {
+            const routes = [...text.slice(0, m.index).matchAll(/\bapp\s*\.\s*(get|post|patch|put|delete)\(\s*"([^"]+)"/g)];
+            const last = routes.at(-1);
+            claims.push(last ? `${last[1]?.toUpperCase()} ${last[2]}` : `${path.relative(src, full)}: outside a route`);
+          }
+        }
+      }
+    };
+    walk(src);
+    expect(claims.sort()).toEqual(["PATCH /api/v1/known-networks/:id", "PATCH /api/v1/suppressions/:id"]);
   });
 });
