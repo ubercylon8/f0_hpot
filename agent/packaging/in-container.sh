@@ -17,9 +17,10 @@
 #       `make packages` runs this.
 #
 #   in-container.sh inspect <package>...
-#       Runs inspect-packages.sh on the packages: the debs in the Debian
-#       image, the rpms in the Rocky Linux image. Mounted: each package and
-#       this directory, read-only.
+#       Runs inspect-packages.sh on each package: a deb in the Debian image,
+#       a rpm in the Rocky Linux image. The package's agent must be the
+#       binary beside it, f0-deception-agent-linux-<arch> (its sha256 is
+#       passed in). Mounted: the package and this directory, read-only.
 #
 # Nothing else is mounted (not the checkout, not the CI runner's temporary
 # directory or its environment files) and only the variables named here are
@@ -125,11 +126,19 @@ inspect() {
 		*) die "$pkg is neither a .deb nor a .rpm" ;;
 		esac
 		[ -f "$pkg" ] || die "no package at $pkg"
+		case "$pkg" in
+		*-amd64.deb | *-amd64.rpm) arch=amd64 ;;
+		*-arm64.deb | *-arm64.rpm) arch=arm64 ;;
+		*) die "$pkg names no architecture (…-amd64 or …-arm64)" ;;
+		esac
+		binary=$(dirname "$pkg")/$BINARY-linux-$arch
+		[ -f "$binary" ] || die "no $binary beside $pkg: the packaged agent is compared with it"
+		sha256=$(sha256sum "$binary" | cut -d' ' -f1)
 		n=$((n + 1))
 		# Root in the container: rpm unpacks with --root.
 		run "f0-pkg-inspect-$$-$n" \
 			-v "$(absolute "$pkg"):/pkg/$(basename "$pkg"):ro" -v "$here:/packaging:ro" \
-			"$image" sh /packaging/inspect-packages.sh "/pkg/$(basename "$pkg")" || status=1
+			"$image" sh /packaging/inspect-packages.sh "/pkg/$(basename "$pkg")" "$sha256" || status=1
 	done
 	[ "$status" -eq 0 ] || echo "in-container: a package failed its inspection" >&2
 	return "$status"
