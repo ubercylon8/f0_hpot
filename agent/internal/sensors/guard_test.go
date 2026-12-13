@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -46,7 +45,7 @@ func TestPanickingHandlerClosesOneConnectionAndTheSensorKeepsAccepting(t *testin
 		}
 		return serveListener(ctx, "test_panic_echo", ln, "", handle, report)
 	})
-	StartAll([]SensorSpec{{ID: "s1", Kind: "test_panic_echo", Enabled: true}}, func(Trigger) {})
+	Apply([]SensorSpec{{ID: "s1", Kind: "test_panic_echo", Enabled: true}}, func(Trigger) {})
 
 	var a string
 	select {
@@ -85,7 +84,7 @@ func TestStartPanicMarksTheSensorFailed(t *testing.T) {
 	registerFunc(t, "test_start_panic", func(context.Context, map[string]interface{}, Reporter) error {
 		panic("boom")
 	})
-	StartAll([]SensorSpec{{ID: "s1", Kind: "test_start_panic", Enabled: true}}, func(Trigger) {})
+	Apply([]SensorSpec{{ID: "s1", Kind: "test_start_panic", Enabled: true}}, func(Trigger) {})
 	waitFor(t, 2*time.Second, "failed state", func() bool { return stateOf(t, 0).State == "failed" })
 	st := stateOf(t, 0)
 	if !strings.Contains(st.Error, "panic") || !strings.Contains(st.Error, "boom") {
@@ -100,7 +99,7 @@ func TestStartErrorMarksTheSensorFailed(t *testing.T) {
 	registerFunc(t, "test_start_error", func(context.Context, map[string]interface{}, Reporter) error {
 		return errors.New("listen: address already in use")
 	})
-	StartAll([]SensorSpec{{ID: "s1", Kind: "test_start_error", Enabled: true}}, func(Trigger) {})
+	Apply([]SensorSpec{{ID: "s1", Kind: "test_start_error", Enabled: true}}, func(Trigger) {})
 	waitFor(t, 2*time.Second, "failed state", func() bool { return stateOf(t, 0).State == "failed" })
 	if st := stateOf(t, 0); st.Error != "listen: address already in use" || st.Panics != 0 {
 		t.Fatalf("state = %+v", st)
@@ -111,7 +110,7 @@ func TestAnOverlongErrorIsCutTo500Bytes(t *testing.T) {
 	registerFunc(t, "test_start_long_error", func(context.Context, map[string]interface{}, Reporter) error {
 		return errors.New(strings.Repeat("é", 400)) // 800 bytes
 	})
-	StartAll([]SensorSpec{{ID: "s1", Kind: "test_start_long_error", Enabled: true}}, func(Trigger) {})
+	Apply([]SensorSpec{{ID: "s1", Kind: "test_start_long_error", Enabled: true}}, func(Trigger) {})
 	waitFor(t, 2*time.Second, "failed state", func() bool { return stateOf(t, 0).State == "failed" })
 	e := stateOf(t, 0).Error
 	if len(e) > 500 || len(e) < 498 || !strings.HasPrefix(strings.Repeat("é", 400), e) {
@@ -127,7 +126,7 @@ func TestRunningSensorReportsRunning(t *testing.T) {
 		<-ctx.Done()
 		return errors.New("listener closed")
 	})
-	StartAll([]SensorSpec{{ID: "s1", Kind: "test_running", Enabled: true}}, func(Trigger) {})
+	Apply([]SensorSpec{{ID: "s1", Kind: "test_running", Enabled: true}}, func(Trigger) {})
 	<-started
 	if st := stateOf(t, 0); st.State != "running" || st.Error != "" || st.Panics != 0 {
 		t.Fatalf("state = %+v, want running", st)
@@ -145,7 +144,7 @@ func TestStatesCarryTheSpecIDAndSkipDisabledSpecs(t *testing.T) {
 	}
 	registerFunc(t, "test_state_a", block)
 	registerFunc(t, "test_state_b", block)
-	StartAll([]SensorSpec{
+	Apply([]SensorSpec{
 		{ID: "a1", Kind: "test_state_a", Enabled: true},
 		{ID: "off", Kind: "test_state_a", Enabled: false},
 		{ID: "b1", Kind: "test_state_b", Enabled: true},
@@ -170,21 +169,28 @@ func TestStatesCarryTheSpecIDAndSkipDisabledSpecs(t *testing.T) {
 	}
 }
 
-// Counts belong to a generation: the next StartAll starts them again.
-func TestPanicCountsStartAgainWithEachGeneration(t *testing.T) {
+// Counts belong to a run: a sensor restarted for a new configuration
+// starts them again; one delivered unchanged keeps them.
+func TestPanicCountsStartAgainWithEachRun(t *testing.T) {
 	registerFunc(t, "test_generation", func(ctx context.Context, _ map[string]interface{}, _ Reporter) error {
 		guardConn(ctx, "test_generation", func() { panic("once") })
 		<-ctx.Done()
 		return nil
 	})
-	spec := []SensorSpec{{ID: "s1", Kind: "test_generation", Enabled: true}}
-	StartAll(spec, func(Trigger) {})
+	spec := func(round int) []SensorSpec {
+		return []SensorSpec{{ID: "s1", Kind: "test_generation", Enabled: true, Config: map[string]interface{}{"round": round}}}
+	}
+	Apply(spec(1), func(Trigger) {})
 	waitFor(t, 2*time.Second, "one panic", func() bool { return stateOf(t, 0).Panics == 1 })
-	StartAll(spec, func(Trigger) {})
-	waitFor(t, 2*time.Second, "one panic in the new generation", func() bool { return stateOf(t, 0).Panics == 1 })
+	Apply(spec(1), func(Trigger) {})
+	if st := stateOf(t, 0); st.Panics != 1 {
+		t.Fatalf("an unchanged sensor lost its count: %+v", st)
+	}
+	Apply(spec(2), func(Trigger) {})
+	waitFor(t, 2*time.Second, "one panic in the new run", func() bool { return stateOf(t, 0).Panics == 1 })
 	time.Sleep(50 * time.Millisecond)
 	if st := stateOf(t, 0); st.Panics != 1 {
-		t.Fatalf("panics carried over between generations: %+v", st)
+		t.Fatalf("panics carried over between runs: %+v", st)
 	}
 }
 
@@ -202,7 +208,7 @@ func TestHTTPLoginPanicClosesTheConnectionAndCounts(t *testing.T) {
 		<-ctx.Done()
 		return nil
 	})
-	StartAll([]SensorSpec{{ID: "s1", Kind: "test_http_guard", Enabled: true}}, func(Trigger) {})
+	Apply([]SensorSpec{{ID: "s1", Kind: "test_http_guard", Enabled: true}}, func(Trigger) {})
 	// Borrow the running record's context the way Start would hand it on.
 	ctx := withRecord(context.Background(), currentRecord(t, 0))
 
@@ -223,54 +229,10 @@ func TestHTTPLoginPanicClosesTheConnectionAndCounts(t *testing.T) {
 
 func currentRecord(t *testing.T, i int) *runRecord {
 	t.Helper()
-	genMu.Lock()
-	defer genMu.Unlock()
-	if len(genRecords) <= i {
-		t.Fatalf("no record %d in the running generation", i)
+	orderMu.Lock()
+	defer orderMu.Unlock()
+	if len(order) <= i {
+		t.Fatalf("no record %d among the running sensors", i)
 	}
-	return genRecords[i]
-}
-
-// UpdateIDs renames the running records without restarting anything:
-// position among the enabled specs decides which record gets which id.
-func TestUpdateIDsRenamesTheRunningRecordsInPlace(t *testing.T) {
-	var starts atomic.Int32
-	block := func(ctx context.Context, _ map[string]interface{}, _ Reporter) error {
-		starts.Add(1)
-		<-ctx.Done()
-		return nil
-	}
-	registerFunc(t, "test_ids_a", block)
-	registerFunc(t, "test_ids_b", block)
-	StartAll([]SensorSpec{
-		{ID: "a1", Kind: "test_ids_a", Enabled: true},
-		{ID: "off", Kind: "test_ids_a", Enabled: false},
-		{ID: "b1", Kind: "test_ids_b", Enabled: true},
-	}, func(Trigger) {})
-	waitFor(t, 2*time.Second, "both sensors started", func() bool { return starts.Load() == 2 })
-
-	UpdateIDs([]SensorSpec{
-		{ID: "a2", Kind: "test_ids_a", Enabled: true},
-		{ID: "off2", Kind: "test_ids_a", Enabled: false},
-		{ID: "b2", Kind: "test_ids_b", Enabled: true},
-	})
-	if got := States(); len(got) != 2 || got[0].ID != "a2" || got[1].ID != "b2" {
-		t.Fatalf("States() = %+v, want ids a2, b2", got)
-	}
-
-	// A list that does not line up with the running one changes nothing:
-	// a wrong id would put one sensor's state on another.
-	UpdateIDs([]SensorSpec{{ID: "a3", Kind: "test_ids_a", Enabled: true}})
-	UpdateIDs([]SensorSpec{
-		{ID: "b3", Kind: "test_ids_b", Enabled: true},
-		{ID: "a3", Kind: "test_ids_a", Enabled: true},
-	})
-	if got := States(); len(got) != 2 || got[0].ID != "a2" || got[1].ID != "b2" {
-		t.Fatalf("States() = %+v after mismatched lists, want ids a2, b2 kept", got)
-	}
-
-	time.Sleep(20 * time.Millisecond)
-	if n := starts.Load(); n != 2 {
-		t.Fatalf("sensors started %d times; UpdateIDs must not restart them", n)
-	}
+	return order[i]
 }

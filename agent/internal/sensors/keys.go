@@ -26,12 +26,12 @@ type KeyStore interface {
 var (
 	keysMu sync.Mutex
 	// The default keeps keys in memory, so no test or fuzz target writes
-	// to disk; main sets the state directory's store before StartAll.
+	// to disk; main sets the state directory's store before Apply.
 	keys KeyStore = keystore.Memory()
 )
 
 // SetKeyStore sets the store sensors keep their keys in. Call it before
-// StartAll; nil restores a fresh in-memory store.
+// Apply; nil restores a fresh in-memory store.
 func SetKeyStore(ks KeyStore) {
 	if ks == nil {
 		ks = keystore.Memory()
@@ -56,7 +56,7 @@ var hostWrites = noHostWriter()
 
 // SetHostWriter sets the writer sensors plant their files through: the
 // agent's one writer over the manifest in its key directory. Call it before
-// StartAll; nil restores the default, which refuses every write
+// Apply; nil restores the default, which refuses every write
 // (hostwrite.Unavailable("no state directory")).
 func SetHostWriter(w *hostwrite.Writer) {
 	if w == nil {

@@ -898,13 +898,13 @@ func TestASensorRestartEndsOpenSessions(t *testing.T) {
 		return c
 	}
 
-	StartAll(spec("a.txt"), discardTriggers)
+	Apply(spec("a.txt"), discardTriggers)
 	first := dialSensor()
 	if err := negotiate(first); err != nil {
 		t.Fatalf("first NEGOTIATE: %v", err)
 	}
 
-	StartAll(spec("b.txt"), discardTriggers)
+	Apply(spec("b.txt"), discardTriggers)
 	_ = first.SetReadDeadline(time.Now().Add(2 * time.Second))
 	start := time.Now()
 	_, err := first.Read(make([]byte, 1))

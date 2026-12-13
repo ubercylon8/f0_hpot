@@ -14,7 +14,7 @@ import (
 // honeypots: it listens on port and serves the connections through
 // serveListener.
 // It blocks until ctx is cancelled or the listener fails, so the caller can
-// wait for the port to be released before starting a new generation.
+// wait for the port to be released before starting another sensor on it.
 func serveTCPSensor(
 	ctx context.Context,
 	name string,

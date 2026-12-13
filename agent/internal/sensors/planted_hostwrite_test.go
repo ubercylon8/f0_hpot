@@ -61,7 +61,7 @@ func (f *plantedFixture) manifest(t *testing.T) []hostwrite.Entry {
 	return m.Entries
 }
 
-// runPlanted starts the sensor with cfg, under a run record as StartAll
+// runPlanted starts the sensor with cfg, under a run record as Apply
 // gives it, and returns a channel that gets what Start returned, the
 // triggers it reports, and its record.
 func runPlanted(t *testing.T, cfg map[string]interface{}) (<-chan error, func() []Trigger, *runRecord) {
@@ -321,7 +321,7 @@ func TestPlantedCredentialOnASetAsideFileFailsDenied(t *testing.T) {
 	holds(t, p, "svc / x\n")
 }
 
-// Several planted sensors start at once (StartAll starts them all) while
+// Several planted sensors start at once (Apply starts them all) while
 // the heartbeat removes files through the same writer, some in a refused
 // place: nothing races (run with -race), and every bait is planted.
 func TestPlantedSensorsStartTogetherWhileRemovalsRun(t *testing.T) {

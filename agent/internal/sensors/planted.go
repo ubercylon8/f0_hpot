@@ -50,9 +50,10 @@ func (PlantedCredentialSensor) Start(ctx context.Context, cfg map[string]interfa
 	w := hostWriter()
 	rec := recordFrom(ctx)
 	// A file the agent planted and that is gone now was deleted (reported
-	// then, and the sensor stopped): starting again (the sensors saved, or
-	// any of them changed, which restarts them all) plants it again. That
-	// is said in the log, and the sensor shows failed until it is planted.
+	// then, and the sensor stopped): starting again (its configuration
+	// changed, or it is started again after that failure) plants it again.
+	// That is said in the log, and the sensor shows failed until it is
+	// planted.
 	replant := false
 	if w.Owns(path) {
 		if g, err := w.Gone(path); err == nil && g {

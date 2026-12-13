@@ -3,9 +3,7 @@
 package main
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -188,6 +186,7 @@ func runAgent(ctx context.Context, state config.State) {
 	poll := 60 * time.Second
 	var currentSpecs []api.SensorSpec
 	var hold decoyHold
+	var approval approvalNote
 	for {
 		if ctx.Err() != nil {
 			log.Println("shutting down")
@@ -197,7 +196,8 @@ func runAgent(ctx context.Context, state config.State) {
 			if ans.Interval > 0 {
 				poll = time.Duration(ans.Interval) * time.Second
 			}
-			currentSpecs = syncSensors(currentSpecs, hold.set(currentSpecs, ans.Sensors, client.DecoysAwaited(), failedSensors(sensors.States())), state.AgentID, report)
+			approval.see(ans.Approval)
+			currentSpecs = syncSensors(hold.set(currentSpecs, ans.Sensors, client.DecoysAwaited(), failedSensors(sensors.States())), state.AgentID, report)
 			return currentSpecs
 		})
 		switch {
@@ -579,53 +579,32 @@ func releaseArtifactName() string {
 }
 
 // syncSensors brings the running sensors in line with the delivered specs
-// and returns them as the new current set. A change of kind, enabled flag
-// or config restarts the sensors; a change of the console's ids alone only
-// renames the running records, because a restart would drop every open
-// honeypot session for nothing.
-func syncSensors(current, delivered []api.SensorSpec, agentID string, report sensors.Reporter) []api.SensorSpec {
+// and returns them as the new current set. sensors.Apply compares each
+// delivered sensor with the running one of the same id: only those added,
+// changed, disabled, removed or failed stop or start; the rest keep
+// running with their sessions.
+func syncSensors(delivered []api.SensorSpec, agentID string, report sensors.Reporter) []api.SensorSpec {
 	hostname, _ := os.Hostname()
-	if specsEqual(current, delivered) {
-		sensors.UpdateIDs(toSensors(delivered, agentID, hostname))
-	} else {
-		sensors.StartAll(toSensors(delivered, agentID, hostname), report)
+	kept, stopped, started := sensors.Apply(toSensors(delivered, agentID, hostname), report)
+	if stopped > 0 || started > 0 {
+		log.Printf("sensors: %d kept, %d stopped, %d started", kept, stopped, started)
 	}
 	return delivered
 }
 
-// comparableConfig is cfg as specsEqual compares it: a token file that
-// carries its sha256 without its data. The hash names the bytes, and the
-// bytes may or may not have come with the heartbeat, so they are not
-// compared (nor encoded on every beat). cfg is not changed.
-func comparableConfig(cfg map[string]interface{}) map[string]interface{} {
-	entries, ok := cfg["files"].([]interface{})
-	if !ok {
-		return cfg
+// approvalNote says in the log, once each time the console's answer starts
+// saying so, that this agent waits for an operator's approval: until then
+// the console delivers no sensor.
+type approvalNote struct{ last string }
+
+func (a *approvalNote) see(approval string) {
+	if approval == a.last {
+		return
 	}
-	files := make([]interface{}, len(entries))
-	for i, e := range entries {
-		files[i] = e
-		m, ok := e.(map[string]interface{})
-		if !ok {
-			continue
-		}
-		if _, hashed := m["sha256"]; !hashed {
-			continue
-		}
-		f := make(map[string]interface{}, len(m))
-		for k, v := range m {
-			if k != "data" {
-				f[k] = v
-			}
-		}
-		files[i] = f
+	a.last = approval
+	if approval == "pending" {
+		log.Print(api.PendingApproval)
 	}
-	out := make(map[string]interface{}, len(cfg))
-	for k, v := range cfg {
-		out[k] = v
-	}
-	out["files"] = files
-	return out
 }
 
 // maxDecoyHold is how many heartbeats a running sensor is kept while its
@@ -641,48 +620,45 @@ const maxDecoyHold = 5
 // are awaited is held: any other change (another sensor added, removed,
 // disabled or reconfigured) applies at once, and so does disabling or
 // removing the held sensor itself: a hold never delays a stop. A delivered
-// sensor is matched with the running one by kind and port, as its key
-// files are named: a save in the console stores every sensor again under
-// new ids. A sensor not running, failed, or on another port applies at
-// once.
+// sensor is matched with the running one by id (the console keeps a
+// sensor's id across saves). A sensor not running, failed, of another kind
+// or on another port applies at once.
 type decoyHold struct{ beats map[string]int }
 
-// holdKey is what the hold matches a sensor by: its kind and port.
-func holdKey(s api.SensorSpec) string {
-	return fmt.Sprintf("%s:%v", s.Kind, s.Config["port"])
-}
-
 // set returns the sensor set to run: delivered, with each held sensor's
-// running configuration (under its delivered id) in place of its delivered
-// one. awaited is, by delivered sensor id, how many of its files are still
-// arriving; failed holds the ids of running sensors that failed.
+// running configuration in place of its delivered one. awaited is, by
+// delivered sensor id, how many of its files are still arriving; failed
+// holds the ids of running sensors that failed.
 func (h *decoyHold) set(current, delivered []api.SensorSpec, awaited map[string]int, failed map[string]bool) []api.SensorSpec {
 	running := make(map[string]api.SensorSpec, len(current))
 	for _, s := range current {
-		if s.Enabled && !failed[s.ID] {
-			running[holdKey(s)] = s
+		if s.ID != "" && s.Enabled && !failed[s.ID] {
+			running[s.ID] = s
 		}
 	}
 	next := map[string]int{}
 	out := make([]api.SensorSpec, len(delivered))
 	for i, d := range delivered {
 		out[i] = d
-		key := holdKey(d)
-		cur, isRunning := running[key]
+		cur, isRunning := running[d.ID]
 		n := awaited[d.ID]
-		if d.ID == "" || !d.Enabled || n == 0 || !isRunning || h.beats[key] >= maxDecoyHold ||
-			specsEqual([]api.SensorSpec{cur}, []api.SensorSpec{d}) {
+		if d.ID == "" || !d.Enabled || n == 0 || !isRunning || h.beats[d.ID] >= maxDecoyHold ||
+			cur.Kind != d.Kind || portOf(cur) != portOf(d) || specsEqual([]api.SensorSpec{cur}, []api.SensorSpec{d}) {
 			continue
 		}
-		if h.beats[key] == 0 {
+		if h.beats[d.ID] == 0 {
 			log.Printf("[decoys] sensor %s: %d file(s) still arriving; it keeps running as it is for up to %d heartbeats", d.ID, n, maxDecoyHold)
 		}
-		next[key] = h.beats[key] + 1
+		next[d.ID] = h.beats[d.ID] + 1
 		out[i] = cur
-		out[i].ID = d.ID
 	}
 	h.beats = next
 	return out
+}
+
+// portOf is a sensor's configured port, as text (any JSON value).
+func portOf(s api.SensorSpec) string {
+	return fmt.Sprint(s.Config["port"])
 }
 
 // failedSensors is the ids of the sensors that failed, from their states.
@@ -723,25 +699,17 @@ func toSensors(in []api.SensorSpec, agentID, hostname string) []sensors.SensorSp
 	return out
 }
 
-// specsEqual decides whether the delivered sensor set differs from what is
-// running. Config must be part of the comparison: a port/path/token_id edit
-// in the console changes neither kind nor enabled, and comparing only those
-// left the agent running the old config indefinitely while the console
-// showed the new one as deployed. Ids are not compared: see syncSensors.
+// specsEqual says whether two sensor sets are the same, sensor for sensor
+// in order, as sensors.SpecKey compares them: kind, enabled flag and
+// config (a token file by its hash), not the ids.
 func specsEqual(a, b []api.SensorSpec) bool {
 	if len(a) != len(b) {
 		return false
 	}
 	for i := range a {
-		if a[i].Kind != b[i].Kind || a[i].Enabled != b[i].Enabled {
-			return false
-		}
-		// JSON-encode for a stable deep compare: config comes off the wire as
-		// map[string]interface{}, and Go's map iteration order is randomised,
-		// so encoding/json's sorted keys give a canonical form.
-		ja, errA := json.Marshal(comparableConfig(a[i].Config))
-		jb, errB := json.Marshal(comparableConfig(b[i].Config))
-		if errA != nil || errB != nil || !bytes.Equal(ja, jb) {
+		ka := sensors.SpecKey(sensors.SensorSpec{Kind: a[i].Kind, Enabled: a[i].Enabled, Config: a[i].Config})
+		kb := sensors.SpecKey(sensors.SensorSpec{Kind: b[i].Kind, Enabled: b[i].Enabled, Config: b[i].Config})
+		if ka == "" || ka != kb {
 			return false
 		}
 	}

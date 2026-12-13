@@ -21,7 +21,7 @@ import (
 // recover(), and what was recovered is counted against the sensor so the
 // console can see it.
 
-// SensorState is how one sensor of the running generation is doing.
+// SensorState is how one running sensor is doing.
 type SensorState struct {
 	ID     string `json:"id"`
 	Kind   string `json:"kind"`
@@ -37,8 +37,9 @@ const (
 	maxStateError = 500
 )
 
-// runRecord is the state of one enabled spec in one generation. The
-// sensor's goroutines reach it through the context StartAll hands to Start.
+// runRecord is the state of one run of an enabled spec: from its start to
+// its stop. The sensor's goroutines reach it through the context Apply
+// hands to Start.
 type runRecord struct {
 	mu    sync.Mutex
 	state SensorState
@@ -64,12 +65,6 @@ func (r *runRecord) resume() {
 	r.state.Error = ""
 }
 
-func (r *runRecord) setID(id string) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.state.ID = id
-}
-
 func (r *runRecord) countPanic() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -82,25 +77,26 @@ func (r *runRecord) snapshot() SensorState {
 	return r.state
 }
 
-// The running generation's records, in the order of its enabled specs.
-// Kept apart from runMu so States does not wait for a slow shutdown.
+// The running sensors' records, in the order of the enabled specs last
+// applied. Kept apart from runMu so States does not wait for a slow
+// shutdown.
 var (
-	genMu      sync.Mutex
-	genRecords []*runRecord
+	orderMu sync.Mutex
+	order   []*runRecord
 )
 
-func setGeneration(records []*runRecord) {
-	genMu.Lock()
-	defer genMu.Unlock()
-	genRecords = records
+func setOrder(records []*runRecord) {
+	orderMu.Lock()
+	defer orderMu.Unlock()
+	order = records
 }
 
-// States returns one entry per enabled spec of the running generation.
+// States returns one entry per enabled spec last applied, in its order.
 func States() []SensorState {
-	genMu.Lock()
-	defer genMu.Unlock()
-	out := make([]SensorState, 0, len(genRecords))
-	for _, r := range genRecords {
+	orderMu.Lock()
+	defer orderMu.Unlock()
+	out := make([]SensorState, 0, len(order))
+	for _, r := range order {
 		out = append(out, r.snapshot())
 	}
 	return out
@@ -133,25 +129,28 @@ func guardConn(ctx context.Context, kind string, fn func()) {
 }
 
 // runStart runs a sensor's Start under recover() and records how it ended:
-// a panic, or an error while its generation is still live, marks it failed.
-func runStart(ctx context.Context, rec *runRecord, sensor Sensor, cfg map[string]interface{}, report Reporter) {
+// a panic, or an error while it was not being stopped, marks it failed,
+// and crashed says so.
+func runStart(ctx context.Context, rec *runRecord, sensor Sensor, cfg map[string]interface{}, report Reporter) (crashed bool) {
 	defer func() {
 		if v := recover(); v != nil {
 			log.Printf("sensor %s panicked: %v\n%s", sensor.Name(), v, debug.Stack())
 			rec.countPanic()
 			rec.fail(fmt.Sprintf("panic: %v", v))
+			crashed = true
 		}
 	}()
 	err := sensor.Start(withRecord(ctx, rec), cfg, report)
 	if err == nil {
-		return
+		return false
 	}
 	if ctx.Err() != nil {
 		log.Printf("sensor %s stopped: %v", sensor.Name(), err)
-		return
+		return false
 	}
 	log.Printf("sensor %s failed: %v", sensor.Name(), err)
 	rec.fail(err.Error())
+	return true
 }
 
 // guardHTTP runs each request under guardConn. net/http would recover a
