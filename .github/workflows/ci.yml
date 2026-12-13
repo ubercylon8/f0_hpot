@@ -145,11 +145,11 @@ jobs:
       - name: Cross-compile (all platforms)
         run: make release VERSION=v0.0.0
 
-      # nfpm v2.49.2 needs Go 1.27.4, and setup-go sets GOTOOLCHAIN=local:
-      # this install names its toolchain, which the go command fetches and
-      # checks against the Go checksum database, as it does nfpm itself.
+      # Pinned; the go command checks it against the Go checksum database.
+      # v2.48.0 builds with the Go of agent/go.mod (setup-go sets
+      # GOTOOLCHAIN=local), so no second toolchain is fetched.
       - name: Install nfpm
-        run: GOTOOLCHAIN=go1.27.4 GOBIN="$RUNNER_TEMP/nfpm" go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.2
+        run: GOBIN="$RUNNER_TEMP/nfpm" go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.48.0
 
       - name: Build the deb and rpm packages
         run: make packages VERSION=v0.0.0 NFPM="$RUNNER_TEMP/nfpm/nfpm"

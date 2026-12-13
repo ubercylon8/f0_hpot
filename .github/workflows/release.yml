@@ -78,11 +78,11 @@ jobs:
           [ "$(printf '%s\n' "$out" | sed -n 1p)" = "version $VERSION" ] || { echo "binary version differs from the tag" >&2; exit 1; }
           [ "$(printf '%s\n' "$out" | sed -n 2p)" = "update-key $F0_RELEASE_PUB_FP" ] || { echo "embedded update key does not match the signing key" >&2; exit 1; }
 
-      # nfpm v2.49.2 needs Go 1.27.4, and setup-go sets GOTOOLCHAIN=local:
-      # this install names its toolchain, which the go command fetches and
-      # checks against the Go checksum database, as it does nfpm itself.
+      # Pinned; the go command checks it against the Go checksum database.
+      # v2.48.0 builds with the Go of agent/go.mod (setup-go sets
+      # GOTOOLCHAIN=local), so no second toolchain is fetched.
       - name: Install nfpm
-        run: GOTOOLCHAIN=go1.27.4 GOBIN="$RUNNER_TEMP/nfpm" go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.2
+        run: GOBIN="$RUNNER_TEMP/nfpm" go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.48.0
 
       # The deb and rpm packages wrap the binaries just built, byte for byte,
       # as bin/f0-deception-agent-<version>-linux-<arch>.<deb|rpm>. They are

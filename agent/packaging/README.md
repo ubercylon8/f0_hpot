@@ -4,10 +4,10 @@
 `bin/` byte for byte into `bin/f0-deception-agent-1.2.3-linux-{amd64,arm64}.{deb,rpm}`. `VERSION` must pass
 `check_release_tag.sh` and equal `bin/.version`, which `make release` writes. File times are `SOURCE_DATE_EPOCH`
 (default: the last commit's time), so a commit always gives the same package bytes. nfpm is `$(NFPM)`, default
-`nfpm` on `PATH`; the pinned version is v2.49.2:
+`nfpm` on `PATH`; the pinned version is v2.48.0:
 
 ```sh
-GOBIN=<dir> go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.2
+GOBIN=<dir> go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.48.0
 make packages VERSION=v1.2.3 NFPM=<dir>/nfpm
 ```
 
