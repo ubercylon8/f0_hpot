@@ -38,6 +38,7 @@ import { createGeoLookup } from "./geoip.js";
 import { closeDatabase, installShutdown } from "./shutdown.js";
 import { backfillVault } from "./vault.js";
 import { retentionConfig, RetentionSweep } from "./retention.js";
+import { ReviewDueJob } from "./review-due.js";
 import {
   AGENT_INCIDENT_LIMIT,
   DEFAULT_LIMIT,
@@ -299,14 +300,15 @@ export function buildServer(
   const gatewayMonitor = new GatewayMonitor(db, { maxAgeHours, now, onAlert: () => worker.nudge() });
   // Takes its start time now: silence is measured from it, not from before a restart.
   const agentMonitor = new AgentMonitor(db, { maxAgeHours, now, onAlert: () => worker.nudge() });
+  const reviewDue = new ReviewDueJob(db, { maxAgeHours, now, onAlert: () => worker.nudge() });
   const retentionSweep = new RetentionSweep(db, retention, {
     info: (m) => app.log.info(m),
     error: (m) => app.log.error(m),
   });
   // The one onTick hook: the vault backfill, the retention sweep, the
-  // pipeline sweep, the gateway check, the agent check and the channel
-  // health check are independent, so a throw from one must not skip the
-  // others.
+  // pipeline sweep, the gateway check, the agent check, the channel health
+  // check and the review-due check are independent, so a throw from one
+  // must not skip the others.
   worker.setHooks({
     onTick: (t) => {
       try {
@@ -342,6 +344,12 @@ export function buildServer(
         health.check(t);
       } catch (err) {
         app.log.error({ err }, "channel health check failed");
+      }
+      try {
+        // At most every 10 minutes (the first tick after a start runs it).
+        reviewDue.runIfDue(t);
+      } catch (err) {
+        app.log.error({ err }, "token review-due check failed");
       }
     },
   });
