@@ -1328,7 +1328,7 @@ rewritten at the first start of this release: each such file is replaced
 by one that holds names and lengths only (a temporary file, synced and
 renamed over it, so a crash leaves one or the other), and its values are
 held and sent with it. A file whose value cannot be held (the held values
-are full) is not rewritten: it is left as it was, its value on disk, and
+are full, or the file has no event id) is not rewritten: it is left as it was, its value on disk, and
 sent with it, as before the upgrade; so is a file that cannot be
 rewritten. The number of files left for each reason is logged once. Renaming over a file does not overwrite its
 old blocks: the values an earlier release wrote, like the files it

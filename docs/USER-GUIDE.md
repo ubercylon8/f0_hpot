@@ -273,9 +273,9 @@ asked.
   files' budget) nothing changes on any member and the refusal names the
   members and their reasons (`member_refused`, at most 20 listed). Like an
   agent's sensors, a group save is refused when someone saved the group
-  after you opened it. A save that removes or disables a sensor stops it
-  on every member, and a **Remove** stops the group's sensors on that
-  host: either raises a `group_sensors_reduced` system alert (high) to
+  after you opened it. A save that removes or disables a running sensor stops
+  it on every member, and a **Remove** stops the group's running sensors
+  on that host: either raises a `group_sensors_reduced` system alert (high) to
   every channel that takes system alerts. The member table shows the persona warning for each
   member whose own sensors and the profile's together would answer as
   Linux and as Windows. **Remove** takes one member out: its group sensors

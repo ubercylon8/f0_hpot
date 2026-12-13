@@ -2053,7 +2053,9 @@ nobody assumes it is.
   enabled, and announced as `group_sensors_reduced` (high) to the channels
   that take system alerts, past the hourly limit; with no such channel it
   is told to nobody. The agents keep sending heartbeats, so
-  `agent_silent` does not fire. Keep at least two channels with `system`
+  `agent_silent` does not fire. A save that keeps a sensor running but
+  narrows what it covers (a `file_watch` path moved, an `smb` share's
+  files dropped) raises nothing. Keep at least two channels with `system`
   on, and review `agent_group.update` and `agent_group.member_remove`
   rows.
 - **A source label is a hint, not attribution.** An agent named beside an
