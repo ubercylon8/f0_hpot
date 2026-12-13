@@ -42,6 +42,15 @@ export function pathSegment(value: string): string {
 }
 const seg = pathSegment;
 
+const tokenPageTotalSchema = z.object({ total: z.number().int().nonnegative() });
+
+/** How many tokens a page of the filtered token list says match; throws when the answer does not say. */
+function tokenTotal(page: unknown): number {
+  const parsed = tokenPageTotalSchema.safeParse(page);
+  if (!parsed.success) throw new Error("the API's token list did not say how many tokens match");
+  return parsed.data.total;
+}
+
 function makeApi(apiBase: string, apiToken: string): Api {
   async function call(path: string, init?: RequestInit): Promise<{ data: unknown; headers: Headers }> {
     const res = await fetch(`${apiBase}/api/v1${path}`, {
@@ -238,8 +247,12 @@ s.tool(
   "Summary counts: active tokens, recent incidents, agents online.",
   {},
   async () => {
-    const [tokens, incidents, agents] = await Promise.all([
-      api<{ status: string }[]>("/tokens"),
+    // The token counts are the paged list's `total` under a filter: the
+    // parameterless list stops at 5000 rows, so counting its rows would
+    // under-count a larger estate.
+    const [allTokens, activeTokens, incidents, agents] = await Promise.all([
+      api<unknown>("/tokens?limit=1"),
+      api<unknown>("/tokens?status=active&limit=1"),
       api<{ seenAt: string; acknowledged: boolean }[]>("/incidents?limit=500"),
       api<{ status: string; lastSeenAt: string | null }[]>("/agents"),
     ]);
@@ -248,8 +261,8 @@ s.tool(
       content: [{
         type: "text",
         text: JSON.stringify({
-          active_tokens: tokens.filter((t) => t.status === "active").length,
-          total_tokens: tokens.length,
+          active_tokens: tokenTotal(activeTokens),
+          total_tokens: tokenTotal(allTokens),
           incidents_24h: incidents.filter((i) => now - Date.parse(i.seenAt) < 86_400_000).length,
           unacknowledged_incidents: incidents.filter((i) => !i.acknowledged).length,
           agents_online: agents.filter(
