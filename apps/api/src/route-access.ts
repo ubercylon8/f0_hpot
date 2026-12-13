@@ -38,6 +38,11 @@ declare module "fastify" {
     scope?: RouteScope | readonly RouteScope[];
     /** The action audit.ts records for this route. */
     audit?: AuditAction;
+    /**
+     * The target type of this route's audit rows when the handler has not
+     * named one (a refusal before it ran); default: the action's prefix.
+     */
+    auditTarget?: string;
     /** A session must have confirmed its key within STEP_UP_WINDOW_MS (a route that reveals a secret). */
     stepUp?: boolean;
   }
@@ -133,13 +138,14 @@ export const STEP_UP_REQUIRED = Object.freeze({
 
 /**
  * Whether a session that last confirmed its key at `confirmedAt` may still
- * reveal at `now`: within STEP_UP_WINDOW_MS. Never confirmed, or a time
- * that does not parse, is not recent.
+ * reveal at `now`: within STEP_UP_WINDOW_MS. Never confirmed, a time
+ * that does not parse, or one still ahead (a hand-edited row, a clock set
+ * back) is not recent: such a session is asked again.
  */
 export function recentlyConfirmed(confirmedAt: string | null, now: number): boolean {
   if (confirmedAt === null) return false;
   const at = Date.parse(confirmedAt);
-  return Number.isFinite(at) && now - at <= STEP_UP_WINDOW_MS;
+  return Number.isFinite(at) && at <= now && now - at <= STEP_UP_WINDOW_MS;
 }
 
 /** The scope a non-console principal needs on a route to be admitted there. */

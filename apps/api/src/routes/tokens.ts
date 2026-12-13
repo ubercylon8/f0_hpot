@@ -717,7 +717,8 @@ export function registerTokenRoutes(
   const revealLimit = revealLimiter(app);
   app.post(
     "/api/v1/incidents/:id/reveal",
-    { config: { permission: "credentials:reveal", audit: "credential.reveal", stepUp: true } },
+    // auditTarget: a refusal's row names the incident, as the reveal's own does.
+    { config: { permission: "credentials:reveal", audit: "credential.reveal", auditTarget: "incident", stepUp: true } },
     async (request, reply) => {
       reply.header("cache-control", "no-store");
       const { id } = request.params as { id: string };

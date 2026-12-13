@@ -10,7 +10,7 @@ import type { FastifyInstance, LightMyRequestResponse } from "fastify";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { STEP_UP_WINDOW_MS } from "@f0/deception-shared";
 import type { Db } from "./db/index.js";
-import { auditLog, sessions } from "./db/schema.js";
+import { apiKeys, auditLog, pipelineState, sessions } from "./db/schema.js";
 import { buildServer } from "./server.js";
 import { agentEvent, agentFixture, bearer, makeKey } from "./test-helpers.js";
 
@@ -84,7 +84,14 @@ const stepUp = (app: FastifyInstance, headers: Record<string, string>, key: unkn
 
 const audits = (db: Db, action: string) =>
   db
-    .select({ outcome: auditLog.outcome, actorId: auditLog.actorId, actorKind: auditLog.actorKind, detail: auditLog.detail })
+    .select({
+      outcome: auditLog.outcome,
+      actorId: auditLog.actorId,
+      actorKind: auditLog.actorKind,
+      targetType: auditLog.targetType,
+      targetId: auditLog.targetId,
+      detail: auditLog.detail,
+    })
     .from(auditLog)
     .where(eq(auditLog.action, action))
     .orderBy(asc(auditLog.id))
@@ -138,6 +145,11 @@ describe("step-up for the incident reveal", () => {
     expect(refused).toHaveLength(1);
     expect(refused[0]).toMatchObject({ actorKind: "key", actorId: analyst.id, detail: { reason: "step_up" } });
     expect(JSON.stringify(audits(db, "credential.reveal"))).not.toContain(pw);
+    // The refusal names the incident as the reveal's own row does: a filter on it finds both.
+    expect(audits(db, "credential.reveal").map((r) => [r.outcome, r.targetType, r.targetId])).toEqual([
+      ["ok", "incident", id],
+      ["denied", "incident", id],
+    ]);
   });
 
   it("the session's own key confirms it for another 5 minutes", async () => {
@@ -151,7 +163,7 @@ describe("step-up for the incident reveal", () => {
     const confirmed = await stepUp(app, headers, analyst.key);
     expect(confirmed.statusCode, confirmed.body).toBe(204);
     expect(audits(db, "auth.step_up")).toEqual([
-      { outcome: "ok", actorId: analyst.id, actorKind: "key", detail: null },
+      { outcome: "ok", actorId: analyst.id, actorKind: "key", targetType: null, targetId: null, detail: null },
     ]);
     expect(JSON.stringify(audits(db, "auth.step_up"))).not.toContain(analyst.key);
     expect((await revealIncident(app, id, headers)).statusCode).toBe(200);
@@ -228,6 +240,29 @@ describe("step-up for the incident reveal", () => {
     expect((await stepUp(app, headers, analyst.key)).statusCode).toBe(401);
   });
 
+  it("a step-up does not lengthen the session", async () => {
+    const { app, db } = await setup();
+    const analyst = makeKey(db, "analyst");
+    const { headers } = await signIn(app, analyst.key);
+    clock.t = T0 + 11 * 60 * MINUTE;
+    expect((await stepUp(app, headers, analyst.key)).statusCode).toBe(204);
+    clock.t = T0 + 12 * 60 * MINUTE + SECOND;
+    const after = await app.inject({ method: "GET", url: "/api/v1/auth/me", headers });
+    expect(after.statusCode).toBe(401);
+    expect(after.json()).toMatchObject({ message: "authentication required" });
+  });
+
+  it("a step-up with someone else's key or the admin token records no use of them", async () => {
+    const { app, db } = await setup();
+    const analyst = makeKey(db, "analyst");
+    const other = makeKey(db, "analyst");
+    const { headers } = await signIn(app, analyst.key);
+    clock.t = T0 + 10 * MINUTE;
+    for (const key of [other.key, ADMIN]) expect((await stepUp(app, headers, key)).statusCode).toBe(401);
+    expect(db.select({ at: apiKeys.lastUsedAt }).from(apiKeys).where(eq(apiKeys.id, other.id)).get()).toEqual({ at: null });
+    expect(db.select().from(pipelineState).where(eq(pipelineState.key, "env_admin:last_used")).all()).toEqual([]);
+  });
+
   it("the 11th step-up in a minute is 429", async () => {
     const { app, db } = await setup();
     const analyst = makeKey(db, "analyst");
@@ -264,12 +299,15 @@ describe("step-up for the incident reveal", () => {
     expect((await revealIncident(app, id, headers)).statusCode).toBe(200);
   });
 
-  it("a confirmation that does not parse is no confirmation", async () => {
+  it("a confirmation that does not parse, or one still ahead, is no confirmation", async () => {
     const { app, db } = await setup();
     const { id, pw } = await capturedIncident(app);
     const analyst = makeKey(db, "analyst");
     const { headers } = await signIn(app, analyst.key);
     client(db).prepare("UPDATE sessions SET confirmed_at = 'not a time'").run();
+    expectAsked(await revealIncident(app, id, headers), pw);
+    // A row stamped ahead of the clock (hand-edited, or a clock set back) is asked, not trusted for longer.
+    client(db).prepare("UPDATE sessions SET confirmed_at = ?").run(new Date(T0 + 2 * MINUTE).toISOString());
     expectAsked(await revealIncident(app, id, headers), pw);
   });
 
@@ -283,6 +321,33 @@ describe("step-up for the incident reveal", () => {
     const fresh = await signIn(app, analyst.key);
     const reveal = await revealIncident(app, "inc_none", fresh.headers);
     expect(reveal.statusCode).toBe(404);
+  });
+});
+
+describe("step-up for minting a key", () => {
+  it("a stale admin session cannot mint a bearer key until it confirms its own", async () => {
+    const { app, db } = await setup();
+    const admin = makeKey(db, "admin");
+    const { headers } = await signIn(app, admin.key);
+    const mint = () =>
+      app.inject({ method: "POST", url: "/api/v1/auth/keys", headers, payload: { label: "minted", role: "analyst" } });
+    clock.t = T0 + 5 * MINUTE + SECOND;
+    const refused = await mint();
+    expect(refused.statusCode).toBe(401);
+    expect(refused.json()).toEqual(STEP_UP_REQUIRED);
+    expect(db.select().from(apiKeys).all()).toHaveLength(1);
+    expect(audits(db, "key.create")).toMatchObject([{ outcome: "denied", actorId: admin.id, detail: { reason: "step_up" } }]);
+    // A bearer (a script) is never asked.
+    const scripted = await app.inject({
+      method: "POST",
+      url: "/api/v1/auth/keys",
+      headers: bearer(admin.key),
+      payload: { label: "scripted", role: "viewer" },
+    });
+    expect(scripted.statusCode, scripted.body).toBe(201);
+    expect((await stepUp(app, headers, admin.key)).statusCode).toBe(204);
+    const minted = await mint();
+    expect(minted.statusCode, minted.body).toBe(201);
   });
 });
 

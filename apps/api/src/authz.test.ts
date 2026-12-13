@@ -254,14 +254,20 @@ describe("route declarations", () => {
     }
   });
 
-  it("asks for step-up on exactly the routes that reveal a credential", async () => {
+  it("asks for step-up on every route that reveals a credential, and on minting a key", async () => {
     const { routes } = await setup({ admin: true });
     const name = (r: RouteInfo) => `${r.method} ${r.url}`;
     const stepUp = routes.filter((r) => r.stepUp === true).map(name).sort();
-    expect(stepUp).toEqual(routes.filter((r) => r.permission === "credentials:reveal").map(name).sort());
+    // A new key is a bearer that is never asked: minting one is a reveal by another road.
+    // Agent re-enrollment and the bootstrap token hand out agent and enrollment
+    // credentials, which reveal nothing, and are not asked.
+    const BEYOND_REVEAL = ["POST /api/v1/auth/keys"];
+    const reveals = routes.filter((r) => r.permission === "credentials:reveal").map(name);
+    expect(stepUp).toEqual([...reveals, ...BEYOND_REVEAL].sort());
     expect(stepUp.filter((r) => !r.startsWith("HEAD "))).toEqual([
       "GET /api/v1/tokens/:id/cloud/credentials",
       "GET /api/v1/tokens/:id/cloud/module",
+      "POST /api/v1/auth/keys",
       "POST /api/v1/breadcrumbs/:id/reveal",
       "POST /api/v1/incidents/:id/reveal",
     ]);

@@ -7,6 +7,7 @@ import { apiKeys } from "../db/schema.js";
 import { newId } from "../ids.js";
 import { hashApiKey, isOpenMode, newApiKey, type AuthContext } from "../auth.js";
 import { actorOf, ANONYMOUS_ACTOR, recordAudit } from "../audit.js";
+import { hashEquals, secretEquals } from "../secret-compare.js";
 import { principalForBearer, sessionPrincipal, type Principal } from "../principal.js";
 import {
   adminTokenHash,
@@ -125,8 +126,7 @@ export function registerAuthRoutes(
       }
       const parsed = z.object({ key: z.string().min(1).max(256) }).safeParse(request.body);
       if (!parsed.success) return reply.badRequest("key: a string of 1 to 256 characters is required");
-      const presented = principalForBearer(db, ctx, parsed.data.key, undefined, t, request.ip);
-      if (!presented || !sameOwner(presented, owner)) {
+      if (!isOwnersKey(db, ctx, owner, parsed.data.key)) {
         recordAudit(
           db,
           { actor: actorOf(owner), action: "auth.step_up_failed", outcome: "denied", sourceIp: request.ip },
@@ -161,7 +161,9 @@ export function registerAuthRoutes(
     return me;
   });
 
-  app.post("/api/v1/auth/keys", { config: { permission: "keys:manage", audit: "key.create" } }, async (request, reply) => {
+  // A new key is a bearer that reveals without being asked: minting one from
+  // a session is a reveal by another road, so it asks for step-up too.
+  app.post("/api/v1/auth/keys", { config: { permission: "keys:manage", audit: "key.create", stepUp: true } }, async (request, reply) => {
     const parsed = accessKeyCreateInputSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
@@ -262,13 +264,19 @@ function keyExpired(expiresAt: string | null, t: number): boolean {
 }
 
 /**
- * Whether `presented` (the key sent to step-up) is the one the session
- * principal `owner` was opened with: the same stored key, or the admin
- * token for an admin-token session.
+ * Whether `value` (the key sent to step-up) is the one the session
+ * principal `owner` was opened with: the stored key's hash, or the admin
+ * token for an admin-token session. Compared against the owner alone, so
+ * another credential that is presented is not looked up, and no use of it
+ * is recorded (its last_used_at, the admin token's last use). The owner is
+ * live: sessionPrincipal checked its key's expiry and role, or the token.
  */
-function sameOwner(presented: Principal, owner: Principal): boolean {
-  if (owner.kind === "key") return presented.kind === "key" && presented.id === owner.id;
-  if (owner.kind === "env_admin") return presented.kind === "env_admin";
+function isOwnersKey(db: Db, ctx: AuthContext, owner: Principal, value: string): boolean {
+  if (owner.kind === "key") {
+    const row = db.select({ keyHash: apiKeys.keyHash }).from(apiKeys).where(eq(apiKeys.id, owner.id)).get();
+    return row !== undefined && hashEquals(hashApiKey(value), row.keyHash);
+  }
+  if (owner.kind === "env_admin") return ctx.adminToken !== undefined && secretEquals(value, ctx.adminToken);
   return false;
 }
 

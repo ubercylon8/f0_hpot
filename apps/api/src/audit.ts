@@ -227,14 +227,19 @@ function isConsole(p: Principal): boolean {
   return p.kind === "key" || p.kind === "env_admin" || p.kind === "anonymous";
 }
 
-/** The handler's target, or the route's `:id` typed by the action's prefix. */
+/**
+ * The handler's target, or the route's `:id` typed by the route's declared
+ * `auditTarget`, else by the action's prefix.
+ */
 function targetOf(request: FastifyRequest, action: AuditAction | undefined): { type: string; id: string } | undefined {
   if (request.audit?.target) return request.audit.target;
   if (action === undefined) return undefined;
   const params = request.params as Record<string, unknown> | undefined;
   const id = params?.["id"];
   if (typeof id !== "string" || id.length === 0) return undefined;
-  return { type: action.slice(0, action.indexOf(".")), id };
+  const declared = request.routeOptions.config?.auditTarget;
+  const type = typeof declared === "string" && declared.length > 0 ? declared : action.slice(0, action.indexOf("."));
+  return { type, id };
 }
 
 /** The row a finished request writes, or null when it writes none. */
