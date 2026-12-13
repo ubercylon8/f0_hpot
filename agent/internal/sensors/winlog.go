@@ -32,6 +32,12 @@ type WinlogSensor struct {
 	// every is how often a closed window's summary and the counts of
 	// unreadable and skipped events are looked at; 0 is a second.
 	every time.Duration
+	// sleep waits d before subscribing again, false when ctx ended first;
+	// nil waits on a timer.
+	sleep func(ctx context.Context, d time.Duration) bool
+	// runningAfter is how long a subscription lasts before the sensor
+	// counts itself running again; 0 is 2 s.
+	runningAfter time.Duration
 }
 
 func (WinlogSensor) Name() string { return "winlog" }
@@ -64,6 +70,14 @@ func (s WinlogSensor) Start(ctx context.Context, cfg map[string]interface{}, rep
 	if every <= 0 {
 		every = time.Second
 	}
+	sleep := s.sleep
+	if sleep == nil {
+		sleep = sleepCtx
+	}
+	runningAfter := s.runningAfter
+	if runningAfter <= 0 {
+		runningAfter = 2 * time.Second
+	}
 	w := &winlogRun{
 		ctx:    ctx,
 		conf:   conf,
@@ -72,7 +86,6 @@ func (s WinlogSensor) Start(ctx context.Context, cfg map[string]interface{}, rep
 		keys:   sensorKeys(),
 		now:    now,
 	}
-	bookmark := w.loadBookmark()
 
 	tickCtx, stopTick := context.WithCancel(ctx)
 	var ticking sync.WaitGroup
@@ -90,23 +103,87 @@ func (s WinlogSensor) Start(ctx context.Context, cfg map[string]interface{}, rep
 			}
 		}
 	}()
+	defer func() {
+		stopTick()
+		ticking.Wait()
+		w.tick(true)
+	}()
 
 	log.Printf("[winlog] watching %d decoy account(s) in the Security log", len(conf.Match.byName))
-	err = source(ctx, winevt.Options{
+	// A subscription that fails (the event log service restarted, an RPC
+	// error) is started again from the last bookmark saved, after 1 s,
+	// 2 s, 4 s ... at most a minute; the wait starts again at 1 s after a
+	// subscription that delivered an event or lasted a minute. Meanwhile
+	// the sensor is marked failed with the error.
+	delay := time.Second
+	for {
+		started := now()
+		err = w.subscribe(source, runningAfter)
+		switch {
+		case ctx.Err() != nil:
+			return nil
+		case err == nil:
+			// Only a done ctx ends a subscription without an error; a
+			// source that ends anyway ends the run.
+			return nil
+		case errors.Is(err, winevt.ErrUnsupported):
+			return errConfig(winlogUnsupported)
+		}
+		if w.attemptDelivered.Load() > 0 || now().Sub(started) >= time.Minute {
+			delay = time.Second
+		}
+		w.subscriptionFailed(fmt.Sprintf("winlog: the Security log subscription failed: %v; subscribing again in %s", err, delay))
+		if !sleep(ctx, delay) {
+			return nil
+		}
+		delay = min(2*delay, time.Minute)
+	}
+}
+
+// sleepCtx waits d, false when ctx ended first.
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+// subscribe runs one subscription from the stored bookmark. The sensor
+// counts itself running again (after a failed subscription) at the
+// source's first callback, or once the subscription has lasted
+// runningAfter without returning: a quiet log delivers nothing for long.
+func (w *winlogRun) subscribe(source winevt.Subscribe, runningAfter time.Duration) error {
+	bookmark := w.loadBookmark()
+	w.attemptDelivered.Store(0)
+	n := w.beginAttempt()
+	timer := time.AfterFunc(runningAfter, func() { w.subscriptionRunning(n) })
+	defer func() {
+		timer.Stop()
+		w.endAttempt()
+	}()
+	// callback is called at each of the source's callbacks; it costs one
+	// atomic load unless a failed subscription is to be cleared.
+	callback := func() {
+		if w.subFailing.Load() {
+			w.subscriptionRunning(n)
+		}
+	}
+	return source(w.ctx, winevt.Options{
 		Channel:  "Security",
 		Query:    winlogQuery,
 		Bookmark: bookmark,
-		Save:     w.save,
-		Lost:     w.lost,
-		Skipped:  func(n int) { w.skipped.Add(int64(n)) },
-	}, w.handle)
-	stopTick()
-	ticking.Wait()
-	w.tick(true)
-	if errors.Is(err, winevt.ErrUnsupported) {
-		return errConfig(winlogUnsupported)
-	}
-	return err
+		Save:     func(b string) { callback(); w.save(b) },
+		Lost:     func() { callback(); w.lost() },
+		Skipped:  func(k int) { callback(); w.skipped.Add(int64(k)) },
+	}, func(raw []byte) {
+		w.attemptDelivered.Add(1)
+		callback()
+		w.handle(raw)
+	})
 }
 
 // winlogRun is one run of the sensor. handle, save and lost are called by
@@ -120,12 +197,75 @@ type winlogRun struct {
 	now    func() time.Time
 	limit  winlogLimiter
 
-	// Touched by the source's goroutine only.
-	saved      string // the bookmark last stored
-	failing    bool   // the bookmark could not be read or stored
-	lostOnce   bool   // bookmark_lost was reported
+	saved      string // the bookmark last stored; the source's goroutine only
 	unreadable atomic.Int64
 	skipped    atomic.Int64
+
+	attemptDelivered atomic.Int64 // events the current subscription delivered
+	subFailing       atomic.Bool  // the last subscription failed; read on every callback
+
+	// The sensor's state: failed while either holds an error.
+	stateMu  sync.Mutex
+	attempts uint64 // subscriptions begun
+	live     uint64 // the running subscription's number; 0 when none runs
+	subErr   string // the last subscription failed
+	bookErr  string // the bookmark could not be read or stored
+}
+
+// applyState sets the run record from subErr and bookErr. The caller holds
+// stateMu.
+func (w *winlogRun) applyState() {
+	if w.rec == nil {
+		return
+	}
+	switch {
+	case w.subErr != "":
+		w.rec.fail(w.subErr)
+	case w.bookErr != "":
+		w.rec.fail(w.bookErr)
+	default:
+		w.rec.resume()
+	}
+}
+
+// beginAttempt numbers a subscription about to run and marks it live.
+func (w *winlogRun) beginAttempt() uint64 {
+	w.stateMu.Lock()
+	defer w.stateMu.Unlock()
+	w.attempts++
+	w.live = w.attempts
+	return w.live
+}
+
+// endAttempt marks that no subscription runs.
+func (w *winlogRun) endAttempt() {
+	w.stateMu.Lock()
+	defer w.stateMu.Unlock()
+	w.live = 0
+}
+
+func (w *winlogRun) subscriptionFailed(msg string) {
+	log.Printf("[winlog] %s", msg)
+	w.stateMu.Lock()
+	defer w.stateMu.Unlock()
+	w.subErr = msg
+	w.subFailing.Store(true)
+	w.applyState()
+}
+
+// subscriptionRunning clears a failed subscription's error, if subscription
+// n is the one running: a signal from one that has ended (its timer fired
+// as it returned) clears nothing.
+func (w *winlogRun) subscriptionRunning(n uint64) {
+	w.stateMu.Lock()
+	defer w.stateMu.Unlock()
+	if n == 0 || w.live != n || w.subErr == "" {
+		return
+	}
+	w.subErr = ""
+	w.subFailing.Store(false)
+	log.Printf("[winlog] the Security log subscription is running again")
+	w.applyState()
 }
 
 // handle reads one event. A panic is counted against the sensor and the
@@ -197,9 +337,11 @@ func (w *winlogRun) loadBookmark() string {
 	raw, _, err := w.keys.LoadOrCreate(winlogBookmarkKey, func() ([]byte, error) { return []byte{}, nil })
 	if err != nil {
 		w.fail(fmt.Sprintf("winlog: the stored event log bookmark cannot be read (%v); reading events from now on", err))
+		w.saved = ""
 		return ""
 	}
 	w.saved = string(raw)
+	w.bookmarkOK()
 	return w.saved
 }
 
@@ -218,32 +360,35 @@ func (w *winlogRun) save(bookmark string) {
 		return
 	}
 	w.saved = bookmark
-	if w.failing {
-		w.failing = false
-		if w.rec != nil {
-			w.rec.resume()
-		}
-	}
+	w.bookmarkOK()
 }
 
+// fail marks the sensor failed for its bookmark.
 func (w *winlogRun) fail(msg string) {
 	log.Printf("[winlog] %s", msg)
-	w.failing = true
-	if w.rec != nil {
-		w.rec.fail(msg)
+	w.stateMu.Lock()
+	defer w.stateMu.Unlock()
+	w.bookErr = msg
+	w.applyState()
+}
+
+// bookmarkOK clears a bookmark failure.
+func (w *winlogRun) bookmarkOK() {
+	w.stateMu.Lock()
+	defer w.stateMu.Unlock()
+	if w.bookErr != "" {
+		w.bookErr = ""
+		w.applyState()
 	}
 }
 
-// lost reports, once, that the stored bookmark could not be used: events
-// between the last run and this one may be missing, which a cleared
-// Security log also causes. The stored bookmark is cleared so the next
-// start does not report it again.
+// lost reports that the source lost its position (the stored bookmark
+// could not be used, or the log was cleared under a running subscription)
+// and continued with new events: events between may be missing. One
+// report per call. The stored bookmark is cleared so the next start does
+// not report it again.
 func (w *winlogRun) lost() {
-	if w.lostOnce {
-		return
-	}
-	w.lostOnce = true
-	log.Printf("[winlog] the stored event log bookmark could not be used; reading events from now on")
+	log.Printf("[winlog] the event log position was lost; reading events from now on")
 	if err := w.keys.Replace(winlogBookmarkKey, []byte{}); err == nil {
 		w.saved = ""
 	}

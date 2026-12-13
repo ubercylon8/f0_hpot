@@ -896,7 +896,7 @@ func TestWinlogDoesNotStoreABookmarkTooLarge(t *testing.T) {
 	}
 }
 
-func TestWinlogReportsALostBookmarkOnce(t *testing.T) {
+func TestWinlogReportsEachLostPosition(t *testing.T) {
 	quietLogT(t)
 	ks := withMemoryKeys(t)
 	if err := ks.Replace(winlogBookmarkKey, []byte("stale")); err != nil {
@@ -911,12 +911,15 @@ func TestWinlogReportsALostBookmarkOnce(t *testing.T) {
 		o.Lost()
 		return nil
 	})
+	// The source says each time it lost its position: one report each.
 	lost := winlogEvents(&reports, "bookmark_lost")
-	if len(lost) != 1 || len(reports.all()) != 1 {
+	if len(lost) != 2 || len(reports.all()) != 2 {
 		t.Fatalf("reports %v", reports.all())
 	}
-	if lost[0].TokenID != winlogSensorToken || lost[0].Severity != "medium" || lost[0].EventID != "" {
-		t.Errorf("bookmark_lost %+v", lost[0])
+	for _, l := range lost {
+		if l.TokenID != winlogSensorToken || l.Severity != "medium" || l.EventID != "" {
+			t.Errorf("bookmark_lost %+v", l)
+		}
 	}
 	// The stale bookmark is not given to the next start, which then
 	// reports nothing.
@@ -942,10 +945,248 @@ func TestWinlogRunsOnWindowsOnly(t *testing.T) {
 			t.Errorf("the platform's source: %v", err)
 		}
 	}
-	// Any other failure of the source is Start's error.
-	boom := errors.New("subscription failed")
-	if err := runWinlog(t, nil, nil, func(Trigger) {}, func(winevt.Options, func([]byte)) error { return boom }); !errors.Is(err, boom) {
-		t.Errorf("error %v", err)
+	// It is not retried.
+	calls := 0
+	s := WinlogSensor{
+		source: func(context.Context, winevt.Options, func([]byte)) error { calls++; return winevt.ErrUnsupported },
+		sleep: func(context.Context, time.Duration) bool {
+			t.Error("waited to retry an unsupported platform")
+			return true
+		},
+		every: time.Hour,
+	}
+	if err := s.Start(context.Background(), winlogTestConfig(), func(Trigger) {}); err == nil || err.Error() != "winlog runs on Windows only" || calls != 1 {
+		t.Errorf("error %v after %d subscriptions", err, calls)
+	}
+}
+
+// retryingWinlog runs the sensor over a source that runs attempts[i] for
+// its i-th subscription, with waits recorded instead of slept.
+type retryingWinlog struct {
+	t        *testing.T
+	attempts []func(ctx context.Context, o winevt.Options, handle func([]byte)) error
+	calls    int
+	waits    []time.Duration
+	rec      *runRecord
+	reports  triggerLog
+	clock    *fakeWinlogClock
+	// onWait runs at each wait, after the sensor marked itself failed.
+	onWait func(d time.Duration)
+}
+
+func (r *retryingWinlog) run(ctx context.Context) error {
+	r.t.Helper()
+	if r.rec == nil {
+		r.rec = newRunRecord("s1", "winlog")
+	}
+	if r.clock == nil {
+		r.clock = &fakeWinlogClock{t: time.Date(2026, 12, 13, 9, 0, 0, 0, time.UTC)}
+	}
+	s := WinlogSensor{
+		source: func(ctx context.Context, o winevt.Options, handle func([]byte)) error {
+			i := r.calls
+			r.calls++
+			if i >= len(r.attempts) {
+				r.t.Errorf("subscription %d was not expected", i+1)
+				return nil
+			}
+			return r.attempts[i](ctx, o, handle)
+		},
+		sleep: func(ctx context.Context, d time.Duration) bool {
+			r.waits = append(r.waits, d)
+			if r.onWait != nil {
+				r.onWait(d)
+			}
+			return ctx.Err() == nil
+		},
+		now:          r.clock.now,
+		every:        time.Hour,
+		runningAfter: time.Hour,
+	}
+	return s.Start(withRecord(ctx, r.rec), winlogTestConfig(), r.reports.report)
+}
+
+func failWith(msg string) func(context.Context, winevt.Options, func([]byte)) error {
+	return func(context.Context, winevt.Options, func([]byte)) error { return errors.New(msg) }
+}
+
+func TestWinlogSubscribesAgainAfterAnError(t *testing.T) {
+	quietLogT(t)
+	ks := withMemoryKeys(t)
+	if err := ks.Replace(winlogBookmarkKey, []byte("bm-1")); err != nil {
+		t.Fatal(err)
+	}
+	r := &retryingWinlog{t: t}
+	r.onWait = func(time.Duration) {
+		if st := r.rec.snapshot(); st.State != stateFailed || !strings.Contains(st.Error, "RPC server is unavailable") {
+			t.Errorf("while waiting: %+v", st)
+		}
+	}
+	r.attempts = append(r.attempts,
+		func(_ context.Context, o winevt.Options, handle func([]byte)) error {
+			if o.Bookmark != "bm-1" {
+				t.Errorf("first subscription from %q", o.Bookmark)
+			}
+			handle(winlogFixture(t, "4625.xml"))
+			o.Save("bm-2")
+			return errors.New("The RPC server is unavailable.")
+		},
+		func(_ context.Context, o winevt.Options, handle func([]byte)) error {
+			// The bookmark is read again from the key store.
+			if o.Bookmark != "bm-2" {
+				t.Errorf("second subscription from %q", o.Bookmark)
+			}
+			if st := r.rec.snapshot(); st.State != stateFailed {
+				t.Errorf("before the first event of the new subscription: %+v", st)
+			}
+			handle(winlogFixture(t, "4624-decoy.xml"))
+			if st := r.rec.snapshot(); st.State != stateRunning || st.Error != "" {
+				t.Errorf("after the first event of the new subscription: %+v", st)
+			}
+			return nil
+		})
+	if err := r.run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if r.calls != 2 || !reflect.DeepEqual(r.waits, []time.Duration{time.Second}) {
+		t.Errorf("%d subscriptions, waits %v", r.calls, r.waits)
+	}
+	var events []string
+	for _, tr := range r.reports.all() {
+		events = append(events, tr.Detail["event"].(string))
+	}
+	if want := []string{"logon_failed", "logon_succeeded"}; !reflect.DeepEqual(events, want) {
+		t.Errorf("reported %v", events)
+	}
+}
+
+func TestWinlogASubscriptionThatLastsIsRunning(t *testing.T) {
+	quietLogT(t)
+	withMemoryKeys(t)
+	rec := newRunRecord("s1", "winlog")
+	calls := 0
+	s := WinlogSensor{
+		source: func(ctx context.Context, o winevt.Options, handle func([]byte)) error {
+			calls++
+			if calls == 1 {
+				return errors.New("The event log service is not available.")
+			}
+			// No event arrives: the sensor counts itself running once the
+			// subscription has lasted runningAfter.
+			deadline := time.Now().Add(10 * time.Second)
+			for rec.snapshot().State != stateRunning && time.Now().Before(deadline) {
+				time.Sleep(time.Millisecond)
+			}
+			return nil
+		},
+		sleep:        func(ctx context.Context, d time.Duration) bool { return true },
+		every:        time.Hour,
+		runningAfter: 20 * time.Millisecond,
+	}
+	if err := s.Start(withRecord(context.Background(), rec), winlogTestConfig(), func(Trigger) {}); err != nil {
+		t.Fatal(err)
+	}
+	if st := rec.snapshot(); calls != 2 || st.State != stateRunning {
+		t.Errorf("%d subscriptions, state %+v", calls, st)
+	}
+}
+
+func TestWinlogBacksOffOneTwoFourUpToAMinute(t *testing.T) {
+	quietLogT(t)
+	withMemoryKeys(t)
+	r := &retryingWinlog{t: t}
+	for i := 0; i < 3; i++ {
+		r.attempts = append(r.attempts, failWith("RPC error"))
+	}
+	r.attempts = append(r.attempts, func(context.Context, winevt.Options, func([]byte)) error { return nil })
+	if err := r.run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if want := []time.Duration{time.Second, 2 * time.Second, 4 * time.Second}; !reflect.DeepEqual(r.waits, want) {
+		t.Errorf("waits %v, want %v", r.waits, want)
+	}
+
+	r = &retryingWinlog{t: t}
+	for i := 0; i < 9; i++ {
+		r.attempts = append(r.attempts, failWith("RPC error"))
+	}
+	r.attempts = append(r.attempts, func(context.Context, winevt.Options, func([]byte)) error { return nil })
+	_ = r.run(context.Background())
+	s := time.Second
+	if want := []time.Duration{s, 2 * s, 4 * s, 8 * s, 16 * s, 32 * s, 60 * s, 60 * s, 60 * s}; !reflect.DeepEqual(r.waits, want) {
+		t.Errorf("waits %v, want %v", r.waits, want)
+	}
+}
+
+func TestWinlogBackoffStartsAgainAfterAGoodSubscription(t *testing.T) {
+	quietLogT(t)
+	withMemoryKeys(t)
+	r := &retryingWinlog{t: t}
+	r.attempts = append(r.attempts,
+		failWith("RPC error"),
+		failWith("RPC error"),
+		// Delivered an event, then failed.
+		func(_ context.Context, _ winevt.Options, handle func([]byte)) error {
+			handle(winlogFixture(t, "4624-other.xml"))
+			return errors.New("RPC error")
+		},
+		failWith("RPC error"),
+		// Lasted a minute without an event, then failed.
+		func(context.Context, winevt.Options, func([]byte)) error {
+			r.clock.add(time.Minute)
+			return errors.New("RPC error")
+		},
+		// Lasted just under a minute: no reset.
+		func(context.Context, winevt.Options, func([]byte)) error {
+			r.clock.add(time.Minute - time.Millisecond)
+			return errors.New("RPC error")
+		},
+		func(context.Context, winevt.Options, func([]byte)) error { return nil },
+	)
+	if err := r.run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	s := time.Second
+	if want := []time.Duration{s, 2 * s, s, 2 * s, s, 2 * s}; !reflect.DeepEqual(r.waits, want) {
+		t.Errorf("waits %v, want %v", r.waits, want)
+	}
+}
+
+func TestWinlogStopsPromptlyWhileWaitingToRetry(t *testing.T) {
+	quietLogT(t)
+	withMemoryKeys(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	calls := 0
+	s := WinlogSensor{
+		source: func(context.Context, winevt.Options, func([]byte)) error {
+			calls++
+			go func() {
+				time.Sleep(20 * time.Millisecond)
+				cancel()
+			}()
+			return errors.New("RPC error")
+		},
+		every: time.Hour,
+		// The real wait: one second, cut short by the cancel.
+	}
+	start := time.Now()
+	err := s.Start(ctx, winlogTestConfig(), func(Trigger) {})
+	if d := time.Since(start); err != nil || d > 900*time.Millisecond || calls != 1 {
+		t.Errorf("Start returned %v after %s and %d subscriptions", err, d, calls)
+	}
+}
+
+func TestWinlogStopsWhenCancelledDuringASubscription(t *testing.T) {
+	withMemoryKeys(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	r := &retryingWinlog{t: t}
+	r.attempts = append(r.attempts, func(ctx context.Context, _ winevt.Options, _ func([]byte)) error {
+		cancel()
+		<-ctx.Done()
+		return errors.New("closed while stopping")
+	})
+	if err := r.run(ctx); err != nil || len(r.waits) != 0 {
+		t.Errorf("error %v, waits %v", err, r.waits)
 	}
 }
 
@@ -1005,5 +1246,29 @@ func TestWinlogAgreesWithTheSharedLists(t *testing.T) {
 	}
 	if !reflect.DeepEqual(named, shared) {
 		t.Errorf("the sensor names %v\nthe shared list %v", named, shared)
+	}
+}
+
+func TestWinlogALateRunningSignalDoesNotClearAFailure(t *testing.T) {
+	quietLogT(t)
+	rec := newRunRecord("s1", "winlog")
+	w := &winlogRun{rec: rec}
+	first := w.beginAttempt()
+	w.endAttempt()
+	w.subscriptionFailed("winlog: the Security log subscription failed: RPC error")
+	// The first subscription's timer fires after it ended.
+	w.subscriptionRunning(first)
+	if st := rec.snapshot(); st.State != stateFailed {
+		t.Errorf("cleared by a subscription no longer running: %+v", st)
+	}
+	// ... or only once the next one has begun.
+	second := w.beginAttempt()
+	w.subscriptionRunning(first)
+	if st := rec.snapshot(); st.State != stateFailed {
+		t.Errorf("cleared by an earlier subscription's signal: %+v", st)
+	}
+	w.subscriptionRunning(second)
+	if st := rec.snapshot(); st.State != stateRunning {
+		t.Errorf("not cleared by the running subscription: %+v", st)
 	}
 }
