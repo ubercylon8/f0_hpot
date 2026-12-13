@@ -137,7 +137,7 @@ Open the console → **Incidents** appear within seconds.
 | cloned_website | ✅ | clone any public page; a page on `localhost` or a private address is refused unless the API runs with `F0_CLONE_ALLOW_PRIVATE=1` |
 | pdf_doc | ✅ | generates fine |
 | aws_keys, azure_config | ❌ | the token and its readme are made, but its Terraform module, and arming it, are refused (`409 gateway_origin_not_https`): the cloud posts each event to the gateway's public `https` origin (`F0_GATEWAY_ORIGIN`), which `http://localhost:18080` is not, and that origin's host must also be one of `F0_TOKEN_DOMAINS` (`409 gateway_origin_not_token_domain`). See `docs/TOKEN-TYPES.md`, "Cloud decoys" |
-| ad_account, winlog sensor | ❌ | the token and its two PowerShell scripts are made, but the scripts need an Active Directory domain, and an enabled `winlog` sensor is saved only for a Windows agent (`400 winlog_windows_only`), on a domain controller. See `docs/TOKEN-TYPES.md`, "`ad_account`" |
+| ad_account, winlog sensor | ❌ | the token and its two PowerShell scripts are made, but the scripts need an Active Directory domain, and an enabled `winlog` sensor is saved only for a Windows agent (`400 winlog_windows_only`), and it is meant to read a domain controller's Security log. See `docs/TOKEN-TYPES.md`, "`ad_account`" |
 | dns | ⚠️ | gateway listens on :15353/udp — test with `dig -p 15353 @127.0.0.1 <id>.tokens.example.com` |
 | email | ❌ | needs production MX |
 
