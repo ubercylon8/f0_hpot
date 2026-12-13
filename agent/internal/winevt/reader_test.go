@@ -859,6 +859,64 @@ func TestWhenTheFallbackFailsTooNothingIsLost(t *testing.T) {
 	})
 }
 
+// staleOnRead is a subscription whose read cancels ctx and answers that its
+// position is gone.
+type staleOnRead struct {
+	*fakeLog
+	cancel context.CancelFunc
+}
+
+func (l staleOnRead) next([]evtHandle) (int, error) {
+	l.cancel()
+	return 0, stale
+}
+
+// oneLogOpener opens log, whatever is asked.
+type oneLogOpener struct {
+	log    eventLog
+	opened []string
+}
+
+func (op *oneLogOpener) after(b string) (eventLog, error) {
+	op.opened = append(op.opened, "after "+b)
+	return op.log, nil
+}
+
+func (op *oneLogOpener) fromNow() (eventLog, error) {
+	op.opened = append(op.opened, "now")
+	return op.log, nil
+}
+
+// A position lost while ctx is done opens no subscription from now on and
+// calls no Lost: Subscribe ends, and the next start finds the position gone.
+func TestALostPositionWithCtxDoneSubscribesNoMore(t *testing.T) {
+	t.Run("the strict subscribe fails", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		op := &fakeOpener{nowLog: newFakeLog(t), afterErr: errors.New("EvtSubscribe: Element not found.")}
+		sr := &startRun{}
+		if err := subscribeWith(ctx, op, sr.options("<B/>"), sr.handle); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(op.opened, []string{"after <B/>"}) || len(sr.trace) != 0 {
+			t.Errorf("opened %q, trace %q: want only the strict subscribe, nothing lost", op.opened, sr.trace)
+		}
+	})
+	t.Run("a read finds the position gone", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		log := staleOnRead{fakeLog: newFakeLog(t), cancel: cancel}
+		op := &oneLogOpener{log: log}
+		sr := &startRun{}
+		if err := subscribeWith(ctx, op, sr.options("<B/>"), sr.handle); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(op.opened, []string{"after <B/>"}) || len(sr.trace) != 0 || log.ended != 1 {
+			t.Errorf("opened %q, trace %q, ended %d: want only the strict subscription, ended once, nothing lost", op.opened, sr.trace, log.ended)
+		}
+	})
+}
+
 func TestEventsThatCannotBeRenderedAreSkippedUpToARun(t *testing.T) {
 	boom := errors.New("EvtRender: The parameter is incorrect.")
 	for _, tc := range []struct {

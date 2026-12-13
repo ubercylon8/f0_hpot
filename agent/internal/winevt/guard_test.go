@@ -506,6 +506,9 @@ func TestTheBindingGuardRefusesWhatTheDirectoryHolds(t *testing.T) {
 		{"C source", map[string]string{"x.c": "int f(void) { return 0; }\n"}},
 		{"any other file", map[string]string{"notes.txt": "x"}},
 		{"sub-directory", map[string]string{"sub": ""}},
+		// A directory with a .go name passes the extension check: only
+		// IsDir refuses it (and the parser is never handed it).
+		{"sub-directory named like a Go file", map[string]string{"sub.go": ""}},
 		{"linkname in a test file", map[string]string{"x_test.go": "package winevt\nimport _ \"unsafe\"\n//go:linkname f runtime.f\nfunc f()\n"}},
 		{"import C in a test file", map[string]string{"x_test.go": "package winevt\nimport \"C\"\nvar _ = C.f\n"}},
 	} {
