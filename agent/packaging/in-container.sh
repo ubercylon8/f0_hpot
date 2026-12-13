@@ -30,6 +30,11 @@
 #       nfpm: an empty output directory, the exe and this directory.
 #       `make msi` runs this.
 #
+#   in-container.sh msi-version <version>
+#       Prints the MSI's ProductVersion for <version>, or fails as `msi`
+#       would, without a container. release.yml's tag check runs it, so
+#       a tag the MSI cannot carry is refused before anything is built.
+#
 #   in-container.sh inspect <package>...
 #       Runs inspect-packages.sh on each package: a deb in the Debian image,
 #       a rpm in the Rocky Linux image; inspect-msi.sh on an MSI in the
@@ -148,6 +153,12 @@ msi_product_version() {
 		}'
 }
 
+# msi_version <version>: msi_product_version, or the reason it is refused.
+msi_version() {
+	msi_product_version "$1" ||
+		die "an MSI's version is one to three numbers up to 255.255.65535 (Windows Installer orders no more), not '$1'"
+}
+
 # wixl_image: the id of the image wixl.Dockerfile describes, built once.
 # The build sends no context, only the file.
 wixl_image=''
@@ -163,8 +174,7 @@ msi() {
 	[ -d "$1" ] || die "no directory $1"
 	out=$(absolute "$1")
 	version=$2
-	product_version=$(msi_product_version "$version") ||
-		die "an MSI's version is one to three numbers up to 255.255.65535 (Windows Installer orders no more), not '$version'"
+	product_version=$(msi_version "$version")
 	exe=$out/$BINARY-windows-amd64.exe
 	[ -f "$exe" ] || die "no $exe"
 	package=$BINARY-$version-windows-amd64.msi
@@ -241,9 +251,13 @@ msi)
 	shift
 	msi "$@"
 	;;
+msi-version)
+	[ $# -eq 2 ] || die "usage: $0 msi-version <version>"
+	msi_version "$2"
+	;;
 inspect)
 	shift
 	inspect "$@"
 	;;
-*) die "usage: $0 build <out-dir> <version> <nfpm> | msi <out-dir> <version> | inspect <package>..." ;;
+*) die "usage: $0 build <out-dir> <version> <nfpm> | msi <out-dir> <version> | msi-version <version> | inspect <package>..." ;;
 esac

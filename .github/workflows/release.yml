@@ -24,12 +24,21 @@ jobs:
 
       # The agent only takes an update whose version it can order (internal/update
       # /version.go), so a tag such as v1.3.0-rc1 would stamp builds that then
-      # refuse every later update. Refuse to build from it.
+      # refuse every later update. Refuse to build from it. The MSI's
+      # ProductVersion takes one to three numbers (Windows Installer ignores
+      # a fourth when it orders versions, so two tags differing only there
+      # would not upgrade one another), each within its limits: such a tag
+      # is refused here, before anything is built, not at the MSI step.
       - name: Check the tag is a plain dotted version
         working-directory: agent
         env:
           TAG: ${{ github.ref_name }}
-        run: ./check_release_tag.sh "$TAG"
+        run: |
+          ./check_release_tag.sh "$TAG"
+          sh packaging/in-container.sh msi-version "${TAG#v}" >/dev/null || {
+            echo "release tag '$TAG' cannot version the Windows MSI: use at most three numbers (vMAJOR.MINOR.PATCH), each up to 255.255.65535" >&2
+            exit 1
+          }
 
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
         with:
