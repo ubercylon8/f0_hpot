@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { TOKEN_ID_MAX_LENGTH, tokenCloudSchema, tokenStatusSchema, tokenTypeSchema } from "./token.js";
+import { tokenCloudSchema, tokenStatusSchema, tokenTypeSchema } from "./token.js";
 import { BREADCRUMB_CLOUD_PROVIDER, breadcrumbKindSchema, isCloudBreadcrumbKind } from "./breadcrumb.js";
 import { breadcrumbStateSchema } from "./breadcrumb-api.js";
 import { SOURCE_IP_MAX_LENGTH, type CloudProvider } from "./cloud.js";
@@ -47,10 +47,12 @@ export type TriggerEvent = z.infer<typeof triggerEventSchema>;
  * `key_used` whose event stated no usable caller address is stored without
  * one (apps/api/src/cloud/ingest.ts; the gateway's own address is then in
  * `detail.cloud.forwarder`): a reader says "source not stated", never a
- * guess. A read shape only: ingest still asks a reported event for its
- * source address (`triggerEventSchema`).
+ * guess. Its `tokenHint` may be empty: the gateway sends "" when the host
+ * it was reached by holds no label with the shape of a token id (the id is
+ * in the URL path). A read shape only: ingest checks a report
+ * with `reportedEventSchema` (`incidentReportSchema`, api.ts).
  */
-export const storedTriggerEventSchema = triggerEventSchema.extend({ sourceIp: z.string().optional() });
+export const storedTriggerEventSchema = triggerEventSchema.extend({ tokenHint: z.string(), sourceIp: z.string().optional() });
 export type StoredTriggerEvent = z.infer<typeof storedTriggerEventSchema>;
 
 /**
@@ -339,8 +341,14 @@ export const incidentSchema = z.object({
   tokenType: tokenTypeSchema,
   severity: incidentSeveritySchema,
   acknowledged: z.boolean(),
-  /** The gateway's (or a console key's) event, or an agent's, as stored: a key_used may state no source address. */
-  event: z.union([storedTriggerEventSchema, agentEventSchema]),
+  /**
+   * The gateway's (or a console key's) event, or an agent's, as stored: a
+   * key_used may state no source address. Any other object as well: an
+   * agent's report is checked at ingest by `reportedEventSchema` alone, and
+   * a row stored by an older release may hold another shape. A reader shows
+   * such an event as one it cannot read, never trusts its fields.
+   */
+  event: z.union([storedTriggerEventSchema, agentEventSchema, z.record(z.string(), z.unknown())]),
   seenAt: z.string().datetime(),
   /** The agent that reported it; null for the gateway's and a console key's events. */
   agentId: z.string().nullable().optional(),
@@ -364,12 +372,6 @@ export const incidentSchema = z.object({
 });
 export type Incident = z.infer<typeof incidentSchema>;
 
-export const incidentCreateInputSchema = z.object({
-  tokenId: z.string().min(1).max(TOKEN_ID_MAX_LENGTH),
-  severity: incidentSeveritySchema.default("medium"),
-  event: triggerEventSchema,
-});
-
 export const tokenResponseSchema = z.object({
   id: z.string(),
   type: tokenTypeSchema,
@@ -381,10 +383,14 @@ export const tokenResponseSchema = z.object({
       kind: z.enum(["url", "hostname", "file_download"]),
       label: z.string(),
       value: z.string(),
+      /** POST /tokens only: a file_download artifact's file, with its bytes (base64). */
+      file: z.object({ filename: z.string(), contentType: z.string(), bodyBase64: z.string() }).optional(),
     }),
   ),
   createdAt: z.string().datetime(),
   hitCount: z.number().int().nonnegative(),
+  /** The token's stored files, each downloaded from GET /tokens/:id/files/:idx; absent from an older API. */
+  files: z.array(z.object({ idx: z.number().int().min(0), filename: z.string(), contentType: z.string() })).optional(),
   /** A cloud token's decoy (aws_keys, azure_config); null for another type; absent from an older API. */
   cloud: tokenCloudSchema,
   /** The token's metadata (token-meta.ts); each absent from an older API. */

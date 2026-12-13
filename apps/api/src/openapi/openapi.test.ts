@@ -10,8 +10,8 @@ import type { RouteInfo } from "../route-access.js";
 import { buildServer } from "../server.js";
 import { bearer, makeKey } from "../test-helpers.js";
 import { API_ROUTES, findApiRoute, type ApiRoute } from "./registry.js";
-import { knownNetworkPatchSchema, tokenBulkSchema } from "@f0/deception-shared";
-import { apiVersion, buildOpenApi, hasRefinement, OPENAPI_DOC_PATH, operationId, serializeOpenApi, type OpenApiDocument } from "./build.js";
+import { incidentReportSchema, knownNetworkPatchSchema, tokenBulkSchema } from "@f0/deception-shared";
+import { apiVersion, buildOpenApi, hasRefinement, OPENAPI_DOC_PATH, operationId, serializeOpenApi, type JsonSchema, type OpenApiDocument } from "./build.js";
 
 const ENV = ["F0_ADMIN_TOKEN", "F0_OPEN_MODE"] as const;
 const saved: Record<string, string | undefined> = {};
@@ -166,6 +166,37 @@ describe("the OpenAPI document", () => {
       expect(op["x-f0-step-up"], route).toBe(info.stepUp);
       expect(op["x-f0-audit"], route).toBe(info.audit);
     }
+  });
+
+  it("documents answers open, and request bodies as zod reads them", () => {
+    const doc = documented();
+    const answer = (path: string, method: string, status: string) =>
+      (doc.paths[path]?.[method]?.responses[status] as { content: { "application/json": { schema: JsonSchema } } } | undefined)
+        ?.content["application/json"].schema;
+    // A plain z.object answer names its fields and leaves others allowed.
+    const network = doc.components.schemas["knownNetworkSchema"];
+    expect(network?.["properties"]).toBeDefined();
+    expect(network).not.toHaveProperty("additionalProperties");
+    expect(answer("/api/v1/stats", "get", "200")).not.toHaveProperty("additionalProperties");
+    // A strict request body stays closed.
+    const keyBody = doc.paths["/api/v1/auth/keys"]?.["post"]?.requestBody?.content["application/json"].schema;
+    expect(keyBody?.["additionalProperties"]).toBe(false);
+  });
+
+  it("documents both answers of the routes that answer in two shapes", () => {
+    const doc = documented();
+    const anyOf = (path: string) =>
+      (doc.paths[path]?.["get"]?.responses["200"] as { content: { "application/json": { schema: JsonSchema } } }).content[
+        "application/json"
+      ].schema["anyOf"];
+    expect(anyOf("/api/v1/tokens")).toHaveLength(2);
+    expect(anyOf("/api/v1/agents")).toHaveLength(2);
+  });
+
+  it("documents as the incident body the schema the ingest handler parses", () => {
+    expect(findApiRoute("POST", "/api/v1/incidents")?.body).toBe(incidentReportSchema);
+    const handler = readFileSync(new URL("../routes/tokens.ts", import.meta.url), "utf8");
+    expect(handler).toContain("const parsed = incidentReportSchema.safeParse(request.body);");
   });
 
   it("is served to a reader, and to no one without a key", async () => {

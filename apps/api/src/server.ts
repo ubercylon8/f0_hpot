@@ -22,6 +22,8 @@ import { registerCloudRoutes } from "./routes/cloud.js";
 import { registerSourceRoutes } from "./routes/sources.js";
 import { registerIncidentGroupRoutes } from "./routes/incident-groups.js";
 import { registerOpenApiRoutes } from "./routes/openapi.js";
+import { registerAnswerCheck } from "./openapi/answer-check.js";
+import { API_ROUTES } from "./openapi/registry.js";
 import { recordAudit, registerAudit, SYSTEM_ACTOR } from "./audit.js";
 import { ChannelHealth } from "./alerts/health.js";
 import { GatewayMonitor } from "./alerts/gateway-monitor.js";
@@ -116,6 +118,12 @@ export function buildServer(
     now?: () => number;
     /** Where the log goes instead of stdout (tests read it). */
     logStream?: NodeJS.WritableStream;
+    /**
+     * Check every 2xx JSON answer against its documented schema
+     * (openapi/answer-check.ts). Defaults to on under vitest only, which
+     * sets VITEST; production never sets it.
+     */
+    checkAnswers?: boolean;
   } = {},
 ) {
   const now = opts.now ?? Date.now;
@@ -215,6 +223,9 @@ export function buildServer(
     if (closing) reply.header("connection", "close");
     return payload;
   });
+  // Tests only (see checkAnswers): every API test then checks the answers
+  // it reads against the OpenAPI document's schemas.
+  if (opts.checkAnswers ?? process.env.VITEST === "true") registerAnswerCheck(app, API_ROUTES);
   // A 5xx answer (an error that names a status of 500 or more, or none)
   // is a fixed body with the request id: the error's own text may be a
   // database's or a library's and stays in the log, on one error line with

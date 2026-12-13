@@ -81,7 +81,33 @@
         ],
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "enrollmentToken": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "approval": {
+                      "$ref": "#/components/schemas/enrollApprovalSchema"
+                    }
+                  },
+                  "required": [
+                    "enrollmentToken",
+                    "approval"
+                  ]
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -131,8 +157,7 @@
                   },
                   "required": [
                     "groups"
-                  ],
-                  "additionalProperties": false
+                  ]
                 }
               }
             }
@@ -208,7 +233,22 @@
         },
         "responses": {
           "201": {
-            "description": "Created"
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "group": {
+                      "$ref": "#/components/schemas/agentGroupSchema"
+                    }
+                  },
+                  "required": [
+                    "group"
+                  ]
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -277,20 +317,10 @@
                             "type": "string"
                           },
                           "status": {
-                            "type": "string",
-                            "enum": [
-                              "online",
-                              "offline",
-                              "degraded",
-                              "retired"
-                            ]
+                            "$ref": "#/components/schemas/agentStatusSchema"
                           },
                           "approval": {
-                            "type": "string",
-                            "enum": [
-                              "pending",
-                              "approved"
-                            ]
+                            "$ref": "#/components/schemas/agentApprovalSchema"
                           },
                           "sensorsVersion": {
                             "type": "integer",
@@ -305,8 +335,7 @@
                           "status",
                           "approval",
                           "sensorsVersion"
-                        ],
-                        "additionalProperties": false
+                        ]
                       }
                     },
                     "personaWarnings": {
@@ -339,16 +368,14 @@
                             "required": [
                               "linux",
                               "windows"
-                            ],
-                            "additionalProperties": false
+                            ]
                           }
                         },
                         "required": [
                           "agentId",
                           "hostname",
                           "conflict"
-                        ],
-                        "additionalProperties": false
+                        ]
                       }
                     }
                   },
@@ -356,8 +383,7 @@
                     "group",
                     "members",
                     "personaWarnings"
-                  ],
-                  "additionalProperties": false
+                  ]
                 }
               }
             }
@@ -447,7 +473,29 @@
         },
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "group": {
+                      "$ref": "#/components/schemas/agentGroupSchema"
+                    },
+                    "changedMembers": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "required": [
+                    "group",
+                    "changedMembers"
+                  ]
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -490,7 +538,14 @@
         ],
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/okAnswerSchema"
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -561,7 +616,30 @@
         },
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean",
+                      "const": true
+                    },
+                    "added": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "added"
+                  ]
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -614,7 +692,14 @@
         ],
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/okAnswerSchema"
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -649,7 +734,36 @@
         ],
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "files": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/releaseFileSchema"
+                      }
+                    },
+                    "manifest": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "files",
+                    "manifest"
+                  ]
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -702,7 +816,34 @@
         },
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean",
+                      "const": true
+                    },
+                    "version": {
+                      "type": "string"
+                    },
+                    "files": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/releaseFileSchema"
+                      }
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "version",
+                    "files"
+                  ]
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -757,7 +898,37 @@
         },
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean",
+                      "const": true
+                    },
+                    "signed": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "skipped": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "signed",
+                    "skipped"
+                  ]
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -817,7 +988,34 @@
         },
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean",
+                      "const": true
+                    },
+                    "version": {
+                      "type": "string"
+                    },
+                    "files": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "version",
+                    "files"
+                  ]
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -906,7 +1104,27 @@
         ],
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean",
+                      "const": true
+                    },
+                    "deleted": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "deleted"
+                  ]
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -971,7 +1189,56 @@
         },
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "agent_id": {
+                      "type": "string"
+                    },
+                    "agent_key": {
+                      "type": "string"
+                    },
+                    "approval": {
+                      "$ref": "#/components/schemas/agentApprovalSchema"
+                    }
+                  },
+                  "required": [
+                    "agent_id",
+                    "agent_key",
+                    "approval"
+                  ]
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "agent_id": {
+                      "type": "string"
+                    },
+                    "agent_key": {
+                      "type": "string"
+                    },
+                    "approval": {
+                      "$ref": "#/components/schemas/agentApprovalSchema"
+                    }
+                  },
+                  "required": [
+                    "agent_id",
+                    "agent_key",
+                    "approval"
+                  ]
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -1092,31 +1359,7 @@
                     }
                   },
                   "host_writes": {
-                    "type": "object",
-                    "properties": {
-                      "state": {
-                        "type": "string",
-                        "enum": [
-                          "ok",
-                          "full",
-                          "unreadable",
-                          "unavailable"
-                        ]
-                      },
-                      "entries": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "maximum": 256
-                      },
-                      "error": {
-                        "type": "string",
-                        "maxLength": 500
-                      }
-                    },
-                    "required": [
-                      "state",
-                      "entries"
-                    ]
+                    "$ref": "#/components/schemas/hostWriteStatusSchema"
                   },
                   "removal_results": {
                     "maxItems": 64,
@@ -1164,7 +1407,125 @@
         },
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "poll_interval_seconds": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 9007199254740991
+                    },
+                    "sensors": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "kind": {
+                            "type": "string"
+                          },
+                          "enabled": {
+                            "type": "boolean"
+                          },
+                          "config": {}
+                        },
+                        "required": [
+                          "id",
+                          "kind",
+                          "enabled",
+                          "config"
+                        ]
+                      }
+                    },
+                    "deployments": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "kind": {
+                            "type": "string",
+                            "enum": [
+                              "file",
+                              "shortcut"
+                            ]
+                          },
+                          "targetDir": {
+                            "type": "string"
+                          },
+                          "filename": {
+                            "type": "string"
+                          },
+                          "url": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "payload": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "kind",
+                          "targetDir",
+                          "filename",
+                          "url",
+                          "payload"
+                        ]
+                      }
+                    },
+                    "removals": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "path": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "path"
+                        ]
+                      }
+                    },
+                    "approval": {
+                      "$ref": "#/components/schemas/agentApprovalSchema"
+                    }
+                  },
+                  "required": [
+                    "poll_interval_seconds",
+                    "sensors",
+                    "deployments",
+                    "removals",
+                    "approval"
+                  ]
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -1190,6 +1551,7 @@
           "agents"
         ],
         "summary": "List agents: full (with sensors) or summary (counts only)",
+        "description": "`view=full` (the default) answers each agent with its sensors and their configs; `view=summary` each agent with its sensor counts and no configuration.",
         "security": [
           {
             "session": []
@@ -1215,7 +1577,388 @@
         ],
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "hostname": {
+                            "type": "string"
+                          },
+                          "platform": {
+                            "type": "string"
+                          },
+                          "version": {
+                            "type": "string"
+                          },
+                          "memo": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "status": {
+                            "$ref": "#/components/schemas/agentStatusSchema"
+                          },
+                          "lastSeenAt": {
+                            "anyOf": [
+                              {
+                                "type": "string",
+                                "format": "date-time",
+                                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "reenrollUntil": {
+                            "anyOf": [
+                              {
+                                "type": "string",
+                                "format": "date-time",
+                                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "lastSourceIp": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "hostWrites": {
+                            "default": null,
+                            "anyOf": [
+                              {
+                                "$ref": "#/components/schemas/hostWriteStatusSchema"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "approval": {
+                            "$ref": "#/components/schemas/agentApprovalSchema"
+                          },
+                          "enrolledVia": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "pendingSince": {
+                            "anyOf": [
+                              {
+                                "type": "string",
+                                "format": "date-time",
+                                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "groupId": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "sensorsVersion": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 9007199254740991
+                          },
+                          "sensors": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "id": {
+                                  "type": "string"
+                                },
+                                "agentId": {
+                                  "type": "string"
+                                },
+                                "groupId": {
+                                  "anyOf": [
+                                    {
+                                      "type": "string"
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ]
+                                },
+                                "kind": {
+                                  "$ref": "#/components/schemas/sensorKindSchema"
+                                },
+                                "enabled": {
+                                  "type": "boolean"
+                                },
+                                "config": {
+                                  "default": {},
+                                  "type": "object",
+                                  "propertyNames": {
+                                    "type": "string"
+                                  },
+                                  "additionalProperties": {}
+                                },
+                                "state": {
+                                  "default": "unknown",
+                                  "type": "string",
+                                  "enum": [
+                                    "running",
+                                    "failed",
+                                    "unknown"
+                                  ]
+                                },
+                                "stateError": {
+                                  "default": null,
+                                  "anyOf": [
+                                    {
+                                      "type": "string"
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ]
+                                },
+                                "stateAt": {
+                                  "default": null,
+                                  "anyOf": [
+                                    {
+                                      "type": "string",
+                                      "format": "date-time",
+                                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$"
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ]
+                                },
+                                "panics": {
+                                  "default": 0,
+                                  "type": "integer",
+                                  "minimum": 0,
+                                  "maximum": 9007199254740991
+                                },
+                                "undelivered": {
+                                  "default": [],
+                                  "type": "array",
+                                  "items": {
+                                    "type": "object",
+                                    "properties": {
+                                      "name": {
+                                        "type": "string"
+                                      },
+                                      "reason": {
+                                        "type": "string",
+                                        "enum": [
+                                          "token_missing",
+                                          "token_inactive",
+                                          "no_file",
+                                          "too_large",
+                                          "over_budget",
+                                          "invalid",
+                                          "agent_too_old",
+                                          "not_armed"
+                                        ]
+                                      }
+                                    },
+                                    "required": [
+                                      "name",
+                                      "reason"
+                                    ]
+                                  }
+                                }
+                              },
+                              "required": [
+                                "kind",
+                                "enabled",
+                                "config",
+                                "state",
+                                "stateError",
+                                "stateAt",
+                                "panics",
+                                "undelivered"
+                              ]
+                            }
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "hostname",
+                          "platform",
+                          "version",
+                          "status",
+                          "lastSeenAt",
+                          "hostWrites",
+                          "sensors"
+                        ]
+                      }
+                    },
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "hostname": {
+                            "type": "string"
+                          },
+                          "platform": {
+                            "type": "string"
+                          },
+                          "version": {
+                            "type": "string"
+                          },
+                          "memo": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "status": {
+                            "$ref": "#/components/schemas/agentStatusSchema"
+                          },
+                          "lastSeenAt": {
+                            "type": "string",
+                            "format": "date-time",
+                            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$"
+                          },
+                          "reenrollUntil": {
+                            "anyOf": [
+                              {
+                                "type": "string",
+                                "format": "date-time",
+                                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "lastSourceIp": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "hostWrites": {
+                            "anyOf": [
+                              {
+                                "$ref": "#/components/schemas/hostWriteStatusSchema"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "approval": {
+                            "$ref": "#/components/schemas/agentApprovalSchema"
+                          },
+                          "groupId": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "sensorsVersion": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 9007199254740991
+                          },
+                          "sensorCounts": {
+                            "type": "object",
+                            "properties": {
+                              "total": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 9007199254740991
+                              },
+                              "enabled": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 9007199254740991
+                              },
+                              "failed": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 9007199254740991
+                              }
+                            },
+                            "required": [
+                              "total",
+                              "enabled",
+                              "failed"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "hostname",
+                          "platform",
+                          "version",
+                          "memo",
+                          "status",
+                          "lastSeenAt",
+                          "reenrollUntil",
+                          "lastSourceIp",
+                          "hostWrites",
+                          "approval",
+                          "groupId",
+                          "sensorsVersion",
+                          "sensorCounts"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -1285,7 +2028,14 @@
         },
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/okAnswerSchema"
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -1328,7 +2078,14 @@
         ],
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/agentRetireAnswerSchema"
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -1373,7 +2130,28 @@
         ],
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean",
+                      "const": true
+                    },
+                    "approval": {
+                      "type": "string",
+                      "const": "approved"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "approval"
+                  ]
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -1638,7 +2416,61 @@
         },
         "responses": {
           "201": {
-            "description": "Created"
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "type": "string",
+                      "enum": [
+                        "file",
+                        "shortcut"
+                      ]
+                    },
+                    "filename": {
+                      "type": "string"
+                    },
+                    "url": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "payload": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "status": {
+                      "type": "string",
+                      "const": "pending"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "kind",
+                    "filename",
+                    "url",
+                    "payload",
+                    "status"
+                  ]
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -1683,7 +2515,102 @@
         ],
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "kind": {
+                        "type": "string",
+                        "enum": [
+                          "file",
+                          "shortcut"
+                        ]
+                      },
+                      "filename": {
+                        "type": "string"
+                      },
+                      "url": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "tokenId": {
+                        "type": "string"
+                      },
+                      "targetDir": {
+                        "type": "string"
+                      },
+                      "status": {
+                        "type": "string",
+                        "enum": [
+                          "pending",
+                          "done",
+                          "failed"
+                        ]
+                      },
+                      "error": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "note": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "createdAt": {
+                        "type": "string"
+                      },
+                      "completedAt": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "kind",
+                      "filename",
+                      "url",
+                      "tokenId",
+                      "targetDir",
+                      "status",
+                      "error",
+                      "note",
+                      "createdAt",
+                      "completedAt"
+                    ]
+                  }
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -1727,7 +2654,24 @@
         ],
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "reenrollUntil": {
+                      "type": "string",
+                      "format": "date-time",
+                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$"
+                    }
+                  },
+                  "required": [
+                    "reenrollUntil"
+                  ]
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -1773,7 +2717,14 @@
         ],
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/agentRetireAnswerSchema"
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -1867,7 +2818,29 @@
         },
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean",
+                      "const": true
+                    },
+                    "sensorsVersion": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "sensorsVersion"
+                  ]
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -1902,7 +2875,169 @@
         ],
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "kind": {
+                        "$ref": "#/components/schemas/alertChannelKindSchema"
+                      },
+                      "label": {
+                        "type": "string"
+                      },
+                      "enabled": {
+                        "type": "boolean"
+                      },
+                      "failureCount": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 9007199254740991
+                      },
+                      "createdAt": {
+                        "type": "string"
+                      },
+                      "config": {
+                        "type": "object",
+                        "propertyNames": {
+                          "type": "string"
+                        },
+                        "additionalProperties": {}
+                      },
+                      "filter": {
+                        "anyOf": [
+                          {
+                            "$ref": "#/components/schemas/alertChannelFilterSchema"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "throttle": {
+                        "type": "boolean"
+                      },
+                      "health": {
+                        "type": "object",
+                        "properties": {
+                          "state": {
+                            "type": "string",
+                            "enum": [
+                              "healthy",
+                              "failing"
+                            ]
+                          },
+                          "failingSince": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "lastSuccessAt": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "lastError": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "lastErrorClass": {
+                            "anyOf": [
+                              {
+                                "anyOf": [
+                                  {
+                                    "type": "string",
+                                    "enum": [
+                                      "refused redirect",
+                                      "timeout",
+                                      "connection refused",
+                                      "TLS error",
+                                      "other"
+                                    ]
+                                  },
+                                  {
+                                    "type": "string",
+                                    "pattern": "^HTTP [1-5]\\d\\d$"
+                                  }
+                                ]
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "queued": {
+                            "type": "integer",
+                            "minimum": -9007199254740991,
+                            "maximum": 9007199254740991
+                          },
+                          "nextAttemptAt": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          }
+                        },
+                        "required": [
+                          "state",
+                          "failingSince",
+                          "lastSuccessAt",
+                          "lastError",
+                          "lastErrorClass",
+                          "queued",
+                          "nextAttemptAt"
+                        ]
+                      },
+                      "legacyBreakerDisabled": {
+                        "type": "boolean"
+                      },
+                      "storedSecretError": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "kind",
+                      "label",
+                      "enabled",
+                      "failureCount",
+                      "createdAt",
+                      "config",
+                      "filter",
+                      "throttle",
+                      "health",
+                      "legacyBreakerDisabled"
+                    ]
+                  }
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -1941,14 +3076,7 @@
                 "type": "object",
                 "properties": {
                   "kind": {
-                    "type": "string",
-                    "enum": [
-                      "email",
-                      "webhook",
-                      "syslog",
-                      "elasticsearch",
-                      "loki"
-                    ]
+                    "$ref": "#/components/schemas/alertChannelKindSchema"
                   },
                   "label": {
                     "$ref": "#/components/schemas/alertChannelLabelSchema"
@@ -1985,7 +3113,22 @@
         },
         "responses": {
           "201": {
-            "description": "Created"
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -2069,7 +3212,14 @@
         },
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/okAnswerSchema"
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -2112,7 +3262,14 @@
         ],
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/okAnswerSchema"
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -2168,7 +3325,84 @@
         ],
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "alertId": {
+                        "type": "string"
+                      },
+                      "kind": {
+                        "$ref": "#/components/schemas/alertKindSchema"
+                      },
+                      "severity": {
+                        "$ref": "#/components/schemas/incidentSeveritySchema"
+                      },
+                      "status": {
+                        "$ref": "#/components/schemas/deliveryStatusSchema"
+                      },
+                      "attempts": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 9007199254740991
+                      },
+                      "lastError": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "createdAt": {
+                        "type": "string"
+                      },
+                      "sentAt": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "nextAttemptAt": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "alertId",
+                      "kind",
+                      "severity",
+                      "status",
+                      "attempts",
+                      "lastError",
+                      "createdAt",
+                      "sentAt",
+                      "nextAttemptAt"
+                    ]
+                  }
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -2212,7 +3446,14 @@
         ],
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/okAnswerSchema"
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -2257,7 +3498,14 @@
         ],
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/okAnswerSchema"
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -2656,8 +3904,7 @@
                           "sourceIp",
                           "outcome",
                           "detail"
-                        ],
-                        "additionalProperties": false
+                        ]
                       }
                     },
                     "nextBefore": {
@@ -2676,8 +3923,7 @@
                   "required": [
                     "entries",
                     "nextBefore"
-                  ],
-                  "additionalProperties": false
+                  ]
                 }
               }
             }
@@ -2774,8 +4020,7 @@
                       "lastUsedAt",
                       "expiresAt",
                       "createdBy"
-                    ],
-                    "additionalProperties": false
+                    ]
                   }
                 }
               }
@@ -2841,7 +4086,45 @@
         },
         "responses": {
           "201": {
-            "description": "Created"
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "key": {
+                      "type": "string"
+                    },
+                    "label": {
+                      "type": "string"
+                    },
+                    "role": {
+                      "$ref": "#/components/schemas/roleSchema"
+                    },
+                    "expiresAt": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "key",
+                    "label",
+                    "role",
+                    "expiresAt"
+                  ]
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -2887,7 +4170,14 @@
         ],
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/okAnswerSchema"
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -3060,8 +4350,7 @@
                     "permissions",
                     "expiresAt",
                     "sessionExpiresAt"
-                  ],
-                  "additionalProperties": false
+                  ]
                 }
               }
             }
@@ -3230,8 +4519,7 @@
                   "required": [
                     "breadcrumb",
                     "note"
-                  ],
-                  "additionalProperties": false
+                  ]
                 }
               }
             }
@@ -3383,7 +4671,17 @@
         ],
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/codesignCertSchema"
+                  }
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -3481,7 +4779,14 @@
         },
         "responses": {
           "201": {
-            "description": "Created"
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/codesignCertSchema"
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -3526,7 +4831,14 @@
         ],
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/okAnswerSchema"
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -3561,7 +4873,65 @@
         ],
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "label": {
+                        "type": "string"
+                      },
+                      "expiresAt": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "lastUsedAt": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "uses": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 9007199254740991
+                      },
+                      "createdAt": {
+                        "type": "string"
+                      },
+                      "approval": {
+                        "$ref": "#/components/schemas/enrollApprovalSchema"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "label",
+                      "expiresAt",
+                      "lastUsedAt",
+                      "uses",
+                      "createdAt",
+                      "approval"
+                    ]
+                  }
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -3622,7 +4992,45 @@
         },
         "responses": {
           "201": {
-            "description": "Created"
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "label": {
+                      "type": "string"
+                    },
+                    "token": {
+                      "type": "string"
+                    },
+                    "expiresAt": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "approval": {
+                      "$ref": "#/components/schemas/enrollApprovalSchema"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "label",
+                    "token",
+                    "expiresAt",
+                    "approval"
+                  ]
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -3686,7 +5094,27 @@
         },
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean",
+                      "const": true
+                    },
+                    "approval": {
+                      "$ref": "#/components/schemas/enrollApprovalSchema"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "approval"
+                  ]
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -3729,7 +5157,14 @@
         ],
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/okAnswerSchema"
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -3974,8 +5409,7 @@
                                   "severity",
                                   "seenAt",
                                   "event"
-                                ],
-                                "additionalProperties": false
+                                ]
                               },
                               {
                                 "type": "null"
@@ -3998,78 +5432,13 @@
                               "required": [
                                 "id",
                                 "reason"
-                              ],
-                              "additionalProperties": false
+                              ]
                             }
                           },
                           "sourceLabels": {
                             "anyOf": [
                               {
-                                "type": "object",
-                                "properties": {
-                                  "network": {
-                                    "anyOf": [
-                                      {
-                                        "type": "object",
-                                        "properties": {
-                                          "id": {
-                                            "type": "string"
-                                          },
-                                          "cidr": {
-                                            "type": "string"
-                                          },
-                                          "label": {
-                                            "type": "string"
-                                          }
-                                        },
-                                        "required": [
-                                          "id",
-                                          "cidr",
-                                          "label"
-                                        ],
-                                        "additionalProperties": false
-                                      },
-                                      {
-                                        "type": "null"
-                                      }
-                                    ]
-                                  },
-                                  "agents": {
-                                    "maxItems": 5,
-                                    "type": "array",
-                                    "items": {
-                                      "type": "object",
-                                      "properties": {
-                                        "id": {
-                                          "type": "string"
-                                        },
-                                        "hostname": {
-                                          "type": "string"
-                                        },
-                                        "lastSeenAt": {
-                                          "type": "string"
-                                        }
-                                      },
-                                      "required": [
-                                        "id",
-                                        "hostname",
-                                        "lastSeenAt"
-                                      ],
-                                      "additionalProperties": false
-                                    }
-                                  },
-                                  "agentsMore": {
-                                    "type": "integer",
-                                    "minimum": 0,
-                                    "maximum": 9007199254740991
-                                  }
-                                },
-                                "required": [
-                                  "network",
-                                  "agents",
-                                  "agentsMore"
-                                ],
-                                "additionalProperties": false
+                                "$ref": "#/components/schemas/sourceLabelsSchema"
                               },
                               {
                                 "type": "null"
@@ -4077,57 +5446,7 @@
                             ]
                           },
                           "attack": {
-                            "type": "object",
-                            "properties": {
-                              "techniques": {
-                                "type": "array",
-                                "items": {
-                                  "type": "object",
-                                  "properties": {
-                                    "id": {
-                                      "type": "string",
-                                      "pattern": "^T\\d{4}(\\.\\d{3})?$"
-                                    },
-                                    "name": {
-                                      "type": "string"
-                                    },
-                                    "tactics": {
-                                      "type": "array",
-                                      "items": {
-                                        "type": "string",
-                                        "enum": [
-                                          "reconnaissance",
-                                          "resource-development",
-                                          "initial-access",
-                                          "execution",
-                                          "persistence",
-                                          "privilege-escalation",
-                                          "stealth",
-                                          "defense-impairment",
-                                          "credential-access",
-                                          "discovery",
-                                          "lateral-movement",
-                                          "collection",
-                                          "command-and-control",
-                                          "exfiltration",
-                                          "impact"
-                                        ]
-                                      }
-                                    }
-                                  },
-                                  "required": [
-                                    "id",
-                                    "name",
-                                    "tactics"
-                                  ],
-                                  "additionalProperties": false
-                                }
-                              }
-                            },
-                            "required": [
-                              "techniques"
-                            ],
-                            "additionalProperties": false
+                            "$ref": "#/components/schemas/attackSchema"
                           }
                         },
                         "required": [
@@ -4151,8 +5470,7 @@
                           "latest",
                           "suppressions",
                           "sourceLabels"
-                        ],
-                        "additionalProperties": false
+                        ]
                       }
                     },
                     "nextCursor": {
@@ -4169,8 +5487,7 @@
                   "required": [
                     "groups",
                     "nextCursor"
-                  ],
-                  "additionalProperties": false
+                  ]
                 }
               }
             }
@@ -4235,7 +5552,29 @@
         },
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean",
+                      "const": true
+                    },
+                    "acknowledged": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "acknowledged"
+                  ]
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -4297,7 +5636,35 @@
         },
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean",
+                      "const": true
+                    },
+                    "acknowledged": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "unacknowledgedCount": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "acknowledged",
+                    "unacknowledgedCount"
+                  ]
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -4369,7 +5736,14 @@
         },
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/okAnswerSchema"
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -4493,7 +5867,213 @@
         ],
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "tokenId": {
+                        "type": "string"
+                      },
+                      "tokenType": {
+                        "$ref": "#/components/schemas/tokenTypeSchema"
+                      },
+                      "severity": {
+                        "$ref": "#/components/schemas/incidentSeveritySchema"
+                      },
+                      "acknowledged": {
+                        "type": "boolean"
+                      },
+                      "event": {
+                        "anyOf": [
+                          {
+                            "$ref": "#/components/schemas/storedTriggerEventSchema"
+                          },
+                          {
+                            "$ref": "#/components/schemas/agentEventSchema"
+                          },
+                          {
+                            "type": "object",
+                            "propertyNames": {
+                              "type": "string"
+                            },
+                            "additionalProperties": {}
+                          }
+                        ]
+                      },
+                      "seenAt": {
+                        "type": "string",
+                        "format": "date-time",
+                        "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$"
+                      },
+                      "agentId": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "agent": {
+                        "anyOf": [
+                          {
+                            "type": "object",
+                            "properties": {
+                              "id": {
+                                "type": "string"
+                              },
+                              "hostname": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              }
+                            },
+                            "required": [
+                              "id",
+                              "hostname"
+                            ]
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "breadcrumb": {
+                        "anyOf": [
+                          {
+                            "$ref": "#/components/schemas/incidentBreadcrumbSchema"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "groupId": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "suppressedBy": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "suppression": {
+                        "anyOf": [
+                          {
+                            "type": "object",
+                            "properties": {
+                              "id": {
+                                "type": "string"
+                              },
+                              "reason": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "id",
+                              "reason"
+                            ]
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "sourceLabels": {
+                        "anyOf": [
+                          {
+                            "$ref": "#/components/schemas/sourceLabelsSchema"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "attack": {
+                        "$ref": "#/components/schemas/attackSchema"
+                      },
+                      "receivedAt": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "sourceIp": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "geo": {
+                        "anyOf": [
+                          {
+                            "$ref": "#/components/schemas/geoInfoSchema"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "notes": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "tokenId",
+                      "tokenType",
+                      "severity",
+                      "acknowledged",
+                      "event",
+                      "seenAt",
+                      "receivedAt",
+                      "sourceIp",
+                      "geo",
+                      "notes"
+                    ]
+                  }
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -4636,10 +6216,45 @@
         },
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "duplicate": {
+                      "type": "boolean",
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "duplicate"
+                  ]
+                }
+              }
+            }
           },
           "201": {
-            "description": "Created"
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -4700,7 +6315,14 @@
         },
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/okUpdatedAnswerSchema"
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -4745,7 +6367,284 @@
         ],
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "tokenId": {
+                      "type": "string"
+                    },
+                    "tokenType": {
+                      "$ref": "#/components/schemas/tokenTypeSchema"
+                    },
+                    "severity": {
+                      "$ref": "#/components/schemas/incidentSeveritySchema"
+                    },
+                    "acknowledged": {
+                      "type": "boolean"
+                    },
+                    "event": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/storedTriggerEventSchema"
+                        },
+                        {
+                          "$ref": "#/components/schemas/agentEventSchema"
+                        },
+                        {
+                          "type": "object",
+                          "propertyNames": {
+                            "type": "string"
+                          },
+                          "additionalProperties": {}
+                        }
+                      ]
+                    },
+                    "seenAt": {
+                      "type": "string",
+                      "format": "date-time",
+                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$"
+                    },
+                    "agentId": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "agent": {
+                      "anyOf": [
+                        {
+                          "type": "object",
+                          "properties": {
+                            "id": {
+                              "type": "string"
+                            },
+                            "hostname": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ]
+                            }
+                          },
+                          "required": [
+                            "id",
+                            "hostname"
+                          ]
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "breadcrumb": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/incidentBreadcrumbSchema"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "groupId": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "suppressedBy": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "suppression": {
+                      "anyOf": [
+                        {
+                          "type": "object",
+                          "properties": {
+                            "id": {
+                              "type": "string"
+                            },
+                            "reason": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "id",
+                            "reason"
+                          ]
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "sourceLabels": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/sourceLabelsSchema"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "attack": {
+                      "$ref": "#/components/schemas/attackSchema"
+                    },
+                    "receivedAt": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "sourceIp": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "geo": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/geoInfoSchema"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "notes": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "throttled": {
+                      "type": "boolean"
+                    },
+                    "alerts": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "channelId": {
+                            "type": "string"
+                          },
+                          "channelLabel": {
+                            "type": "string"
+                          },
+                          "channelKind": {
+                            "type": "string"
+                          },
+                          "kind": {
+                            "$ref": "#/components/schemas/alertKindSchema"
+                          },
+                          "status": {
+                            "$ref": "#/components/schemas/deliveryStatusSchema"
+                          },
+                          "attempts": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 9007199254740991
+                          },
+                          "sentAt": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "lastError": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "nextAttemptAt": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          }
+                        },
+                        "required": [
+                          "channelId",
+                          "channelLabel",
+                          "channelKind",
+                          "kind",
+                          "status",
+                          "attempts",
+                          "sentAt",
+                          "lastError",
+                          "nextAttemptAt"
+                        ]
+                      }
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "tokenId",
+                    "tokenType",
+                    "severity",
+                    "acknowledged",
+                    "event",
+                    "seenAt",
+                    "receivedAt",
+                    "sourceIp",
+                    "geo",
+                    "notes",
+                    "throttled",
+                    "alerts"
+                  ]
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -4789,7 +6688,14 @@
         ],
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/okAnswerSchema"
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -4860,7 +6766,14 @@
         },
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/okAnswerSchema"
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -4929,8 +6842,7 @@
                   },
                   "required": [
                     "secrets"
-                  ],
-                  "additionalProperties": false
+                  ]
                 }
               }
             }
@@ -5258,7 +7170,14 @@
         ],
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/okAnswerSchema"
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -5293,7 +7212,54 @@
         ],
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "openapi": {
+                      "type": "string"
+                    },
+                    "info": {
+                      "type": "object",
+                      "properties": {
+                        "title": {
+                          "type": "string"
+                        },
+                        "version": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "title",
+                        "version"
+                      ]
+                    },
+                    "paths": {
+                      "type": "object",
+                      "propertyNames": {
+                        "type": "string"
+                      },
+                      "additionalProperties": {}
+                    },
+                    "components": {
+                      "type": "object",
+                      "propertyNames": {
+                        "type": "string"
+                      },
+                      "additionalProperties": {}
+                    }
+                  },
+                  "required": [
+                    "openapi",
+                    "info",
+                    "paths",
+                    "components"
+                  ]
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -5327,7 +7293,37 @@
         ],
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "label": {
+                        "type": "string"
+                      },
+                      "publicKey": {
+                        "type": "string"
+                      },
+                      "createdAt": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "label",
+                      "publicKey",
+                      "createdAt"
+                    ]
+                  }
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -5379,7 +7375,30 @@
         },
         "responses": {
           "201": {
-            "description": "Created"
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "label": {
+                      "type": "string"
+                    },
+                    "publicKey": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "label",
+                    "publicKey"
+                  ]
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -5424,7 +7443,14 @@
         ],
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/okAnswerSchema"
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -5486,8 +7512,7 @@
                         "active",
                         "paused",
                         "revoked"
-                      ],
-                      "additionalProperties": false
+                      ]
                     },
                     "incidents": {
                       "type": "object",
@@ -5510,8 +7535,7 @@
                         "unacked",
                         "last24h",
                         "last7d"
-                      ],
-                      "additionalProperties": false
+                      ]
                     },
                     "agents": {
                       "type": "object",
@@ -5526,8 +7550,7 @@
                       "required": [
                         "total",
                         "online"
-                      ],
-                      "additionalProperties": false
+                      ]
                     },
                     "timeline": {
                       "type": "array",
@@ -5544,8 +7567,7 @@
                         "required": [
                           "day",
                           "count"
-                        ],
-                        "additionalProperties": false
+                        ]
                       }
                     },
                     "bySeverity": {
@@ -5569,8 +7591,7 @@
                         "medium",
                         "high",
                         "critical"
-                      ],
-                      "additionalProperties": false
+                      ]
                     },
                     "unackedBySeverity": {
                       "type": "object",
@@ -5593,8 +7614,7 @@
                         "medium",
                         "high",
                         "critical"
-                      ],
-                      "additionalProperties": false
+                      ]
                     },
                     "deployments": {
                       "type": "object",
@@ -5609,8 +7629,7 @@
                       "required": [
                         "pending",
                         "failed"
-                      ],
-                      "additionalProperties": false
+                      ]
                     },
                     "byType": {
                       "type": "array",
@@ -5627,8 +7646,7 @@
                         "required": [
                           "type",
                           "count"
-                        ],
-                        "additionalProperties": false
+                        ]
                       }
                     },
                     "topTokens": {
@@ -5651,8 +7669,7 @@
                           "id",
                           "type",
                           "hitCount"
-                        ],
-                        "additionalProperties": false
+                        ]
                       }
                     },
                     "topSourceIps": {
@@ -5670,8 +7687,7 @@
                         "required": [
                           "ip",
                           "count"
-                        ],
-                        "additionalProperties": false
+                        ]
                       }
                     },
                     "geoPoints": {
@@ -5704,8 +7720,7 @@
                           "lon",
                           "country",
                           "count"
-                        ],
-                        "additionalProperties": false
+                        ]
                       }
                     },
                     "byCountry": {
@@ -5723,8 +7738,7 @@
                         "required": [
                           "country",
                           "count"
-                        ],
-                        "additionalProperties": false
+                        ]
                       }
                     }
                   },
@@ -5740,8 +7754,7 @@
                     "topSourceIps",
                     "geoPoints",
                     "byCountry"
-                  ],
-                  "additionalProperties": false
+                  ]
                 }
               }
             }
@@ -5778,7 +7791,194 @@
         ],
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "geoipEnabled": {
+                      "type": "boolean"
+                    },
+                    "enrollmentConfigured": {
+                      "type": "boolean"
+                    },
+                    "alertThrottlePerMinute": {
+                      "type": "number"
+                    },
+                    "capabilities": {
+                      "type": "object",
+                      "properties": {
+                        "buildReleases": {
+                          "type": "boolean"
+                        },
+                        "releaseDir": {
+                          "type": "boolean"
+                        },
+                        "releaseSigning": {
+                          "type": "boolean"
+                        },
+                        "codeSigning": {
+                          "type": "boolean"
+                        },
+                        "reasons": {
+                          "type": "object",
+                          "propertyNames": {
+                            "type": "string"
+                          },
+                          "additionalProperties": {
+                            "type": "string"
+                          }
+                        }
+                      },
+                      "required": [
+                        "buildReleases",
+                        "releaseDir",
+                        "releaseSigning",
+                        "codeSigning",
+                        "reasons"
+                      ]
+                    },
+                    "pipeline": {
+                      "type": "object",
+                      "properties": {
+                        "outbox": {
+                          "type": "object",
+                          "properties": {
+                            "pending": {
+                              "type": "integer",
+                              "minimum": -9007199254740991,
+                              "maximum": 9007199254740991
+                            },
+                            "oldestPendingAgeSec": {
+                              "anyOf": [
+                                {
+                                  "type": "integer",
+                                  "minimum": -9007199254740991,
+                                  "maximum": 9007199254740991
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ]
+                            },
+                            "dead24h": {
+                              "type": "integer",
+                              "minimum": -9007199254740991,
+                              "maximum": 9007199254740991
+                            }
+                          },
+                          "required": [
+                            "pending",
+                            "oldestPendingAgeSec",
+                            "dead24h"
+                          ]
+                        },
+                        "gateway": {
+                          "type": "object",
+                          "properties": {
+                            "state": {
+                              "type": "string",
+                              "enum": [
+                                "unknown",
+                                "ok",
+                                "silent"
+                              ]
+                            },
+                            "lastSeenAt": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ]
+                            },
+                            "queued": {
+                              "type": "integer",
+                              "minimum": -9007199254740991,
+                              "maximum": 9007199254740991
+                            },
+                            "dropped": {
+                              "type": "integer",
+                              "minimum": -9007199254740991,
+                              "maximum": 9007199254740991
+                            }
+                          },
+                          "required": [
+                            "state",
+                            "lastSeenAt",
+                            "queued",
+                            "dropped"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "outbox",
+                        "gateway"
+                      ]
+                    },
+                    "retention": {
+                      "type": "object",
+                      "properties": {
+                        "credentialDays": {
+                          "type": "integer",
+                          "minimum": -9007199254740991,
+                          "maximum": 9007199254740991
+                        },
+                        "incidentDays": {
+                          "type": "integer",
+                          "minimum": -9007199254740991,
+                          "maximum": 9007199254740991
+                        },
+                        "auditDays": {
+                          "type": "integer",
+                          "minimum": -9007199254740991,
+                          "maximum": 9007199254740991
+                        }
+                      },
+                      "required": [
+                        "credentialDays",
+                        "incidentDays",
+                        "auditDays"
+                      ]
+                    },
+                    "authOpenMode": {
+                      "type": "boolean"
+                    },
+                    "secretsAtRest": {
+                      "type": "string",
+                      "enum": [
+                        "encrypted",
+                        "plaintext"
+                      ]
+                    },
+                    "envAdminLastUsedAt": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "secretsScrubPending": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "geoipEnabled",
+                    "enrollmentConfigured",
+                    "alertThrottlePerMinute",
+                    "capabilities",
+                    "pipeline",
+                    "retention"
+                  ]
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -6169,7 +8369,240 @@
         ],
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "type": {
+                            "$ref": "#/components/schemas/tokenTypeSchema"
+                          },
+                          "memo": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "status": {
+                            "$ref": "#/components/schemas/tokenStatusSchema"
+                          },
+                          "config": {
+                            "type": "object",
+                            "propertyNames": {
+                              "type": "string"
+                            },
+                            "additionalProperties": {}
+                          },
+                          "createdAt": {
+                            "type": "string",
+                            "format": "date-time",
+                            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$"
+                          },
+                          "hitCount": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 9007199254740991
+                          },
+                          "cloud": {
+                            "$ref": "#/components/schemas/tokenCloudSchema"
+                          },
+                          "tags": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          },
+                          "owner": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "placement": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "reviewAt": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "reviewDue": {
+                            "type": "boolean"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "type",
+                          "memo",
+                          "status",
+                          "config",
+                          "createdAt",
+                          "hitCount",
+                          "tags",
+                          "owner",
+                          "placement",
+                          "reviewAt",
+                          "reviewDue"
+                        ]
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "tokens": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "id": {
+                                "type": "string"
+                              },
+                              "type": {
+                                "$ref": "#/components/schemas/tokenTypeSchema"
+                              },
+                              "memo": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              },
+                              "status": {
+                                "$ref": "#/components/schemas/tokenStatusSchema"
+                              },
+                              "config": {
+                                "type": "object",
+                                "propertyNames": {
+                                  "type": "string"
+                                },
+                                "additionalProperties": {}
+                              },
+                              "createdAt": {
+                                "type": "string",
+                                "format": "date-time",
+                                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$"
+                              },
+                              "hitCount": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 9007199254740991
+                              },
+                              "cloud": {
+                                "$ref": "#/components/schemas/tokenCloudSchema"
+                              },
+                              "tags": {
+                                "type": "array",
+                                "items": {
+                                  "type": "string"
+                                }
+                              },
+                              "owner": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              },
+                              "placement": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              },
+                              "reviewAt": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              },
+                              "reviewDue": {
+                                "type": "boolean"
+                              }
+                            },
+                            "required": [
+                              "id",
+                              "type",
+                              "memo",
+                              "status",
+                              "config",
+                              "createdAt",
+                              "hitCount",
+                              "tags",
+                              "owner",
+                              "placement",
+                              "reviewAt",
+                              "reviewDue"
+                            ]
+                          }
+                        },
+                        "nextCursor": {
+                          "anyOf": [
+                            {
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "total": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 9007199254740991
+                        }
+                      },
+                      "required": [
+                        "tokens",
+                        "nextCursor",
+                        "total"
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -6265,7 +8698,14 @@
         },
         "responses": {
           "201": {
-            "description": "Created"
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/tokenResponseSchema"
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -6332,7 +8772,14 @@
         },
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/okUpdatedAnswerSchema"
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -6398,7 +8845,14 @@
         },
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/okUpdatedAnswerSchema"
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -6447,133 +8901,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "id": {
-                      "type": "string"
-                    },
-                    "type": {
-                      "$ref": "#/components/schemas/tokenTypeSchema"
-                    },
-                    "memo": {
-                      "anyOf": [
-                        {
-                          "type": "string"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
-                    },
-                    "status": {
-                      "$ref": "#/components/schemas/tokenStatusSchema"
-                    },
-                    "config": {
-                      "type": "object",
-                      "propertyNames": {
-                        "type": "string"
-                      },
-                      "additionalProperties": {}
-                    },
-                    "artifacts": {
-                      "type": "array",
-                      "items": {
-                        "type": "object",
-                        "properties": {
-                          "kind": {
-                            "type": "string",
-                            "enum": [
-                              "url",
-                              "hostname",
-                              "file_download"
-                            ]
-                          },
-                          "label": {
-                            "type": "string"
-                          },
-                          "value": {
-                            "type": "string"
-                          }
-                        },
-                        "required": [
-                          "kind",
-                          "label",
-                          "value"
-                        ],
-                        "additionalProperties": false
-                      }
-                    },
-                    "createdAt": {
-                      "type": "string",
-                      "format": "date-time",
-                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$"
-                    },
-                    "hitCount": {
-                      "type": "integer",
-                      "minimum": 0,
-                      "maximum": 9007199254740991
-                    },
-                    "cloud": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/cloudDecoyStatusSchema"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
-                    },
-                    "tags": {
-                      "type": "array",
-                      "items": {
-                        "type": "string"
-                      }
-                    },
-                    "owner": {
-                      "anyOf": [
-                        {
-                          "type": "string"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
-                    },
-                    "placement": {
-                      "anyOf": [
-                        {
-                          "type": "string"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
-                    },
-                    "reviewAt": {
-                      "anyOf": [
-                        {
-                          "type": "string"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
-                    },
-                    "reviewDue": {
-                      "type": "boolean"
-                    }
-                  },
-                  "required": [
-                    "id",
-                    "type",
-                    "memo",
-                    "status",
-                    "config",
-                    "artifacts",
-                    "createdAt",
-                    "hitCount"
-                  ],
-                  "additionalProperties": false
+                  "$ref": "#/components/schemas/tokenResponseSchema"
                 }
               }
             }
@@ -6676,7 +9004,14 @@
         },
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/okAnswerSchema"
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -6737,7 +9072,27 @@
         ],
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean",
+                      "const": true
+                    },
+                    "deleted": {
+                      "type": "string",
+                      "const": "hard"
+                    }
+                  },
+                  "required": [
+                    "ok"
+                  ]
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -7063,7 +9418,29 @@
         },
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean",
+                      "const": true
+                    },
+                    "size": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "size"
+                  ]
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -7108,7 +9485,224 @@
         ],
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "tokenId": {
+                        "type": "string"
+                      },
+                      "severity": {
+                        "$ref": "#/components/schemas/incidentSeveritySchema"
+                      },
+                      "acknowledged": {
+                        "type": "boolean"
+                      },
+                      "event": {
+                        "anyOf": [
+                          {
+                            "$ref": "#/components/schemas/storedTriggerEventSchema"
+                          },
+                          {
+                            "$ref": "#/components/schemas/agentEventSchema"
+                          },
+                          {
+                            "type": "object",
+                            "propertyNames": {
+                              "type": "string"
+                            },
+                            "additionalProperties": {}
+                          }
+                        ]
+                      },
+                      "seenAt": {
+                        "type": "string",
+                        "format": "date-time",
+                        "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$"
+                      },
+                      "agentId": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "agent": {
+                        "anyOf": [
+                          {
+                            "type": "object",
+                            "properties": {
+                              "id": {
+                                "type": "string"
+                              },
+                              "hostname": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              }
+                            },
+                            "required": [
+                              "id",
+                              "hostname"
+                            ]
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "breadcrumb": {
+                        "anyOf": [
+                          {
+                            "$ref": "#/components/schemas/incidentBreadcrumbSchema"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "groupId": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "suppressedBy": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "suppression": {
+                        "anyOf": [
+                          {
+                            "type": "object",
+                            "properties": {
+                              "id": {
+                                "type": "string"
+                              },
+                              "reason": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "id",
+                              "reason"
+                            ]
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "sourceLabels": {
+                        "anyOf": [
+                          {
+                            "$ref": "#/components/schemas/sourceLabelsSchema"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "attack": {
+                        "$ref": "#/components/schemas/attackSchema"
+                      },
+                      "receivedAt": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "sourceIp": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "geo": {
+                        "anyOf": [
+                          {
+                            "$ref": "#/components/schemas/geoInfoSchema"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "notes": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "throttled": {
+                        "type": "boolean"
+                      },
+                      "eventId": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "tokenId",
+                      "severity",
+                      "acknowledged",
+                      "event",
+                      "seenAt",
+                      "receivedAt",
+                      "sourceIp",
+                      "geo",
+                      "notes",
+                      "throttled",
+                      "eventId"
+                    ]
+                  }
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -7149,7 +9743,30 @@
         ],
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "type": {
+                      "$ref": "#/components/schemas/tokenTypeSchema"
+                    },
+                    "config": {
+                      "type": "object",
+                      "propertyNames": {
+                        "type": "string"
+                      },
+                      "additionalProperties": {}
+                    }
+                  },
+                  "required": [
+                    "type",
+                    "config"
+                  ]
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -7281,7 +9898,14 @@
         ],
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/okAnswerSchema"
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -7344,7 +9968,14 @@
         },
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/okAnswerSchema"
+                }
+              }
+            }
           },
           "default": {
             "description": "An error",
@@ -7376,6 +10007,50 @@
       }
     },
     "schemas": {
+      "agentApprovalSchema": {
+        "type": "string",
+        "enum": [
+          "pending",
+          "approved"
+        ]
+      },
+      "agentEventSchema": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "const": "agent"
+          },
+          "tokenHint": {
+            "type": "string"
+          },
+          "timestamp": {
+            "type": "string"
+          },
+          "sourceIp": {
+            "type": "string"
+          },
+          "detail": {
+            "type": "object",
+            "propertyNames": {
+              "type": "string"
+            },
+            "additionalProperties": {}
+          },
+          "captured": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/capturedEntrySchema"
+            }
+          }
+        },
+        "required": [
+          "kind",
+          "tokenHint",
+          "timestamp"
+        ],
+        "additionalProperties": {}
+      },
       "agentGroupSchema": {
         "type": "object",
         "properties": {
@@ -7427,8 +10102,7 @@
                 "kind",
                 "enabled",
                 "config"
-              ],
-              "additionalProperties": false
+              ]
             }
           },
           "memberCount": {
@@ -7456,12 +10130,40 @@
           "memberCount",
           "createdAt",
           "updatedAt"
-        ],
-        "additionalProperties": false
+        ]
       },
       "agentIdSchema": {
         "type": "string",
         "pattern": "^agt_[0-9a-f]{16}$"
+      },
+      "agentRetireAnswerSchema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "const": true
+          },
+          "breadcrumbsOrphaned": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "note": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ok"
+        ]
+      },
+      "agentStatusSchema": {
+        "type": "string",
+        "enum": [
+          "online",
+          "offline",
+          "degraded",
+          "retired"
+        ]
       },
       "alertChannelFilterSchema": {
         "type": "object",
@@ -7497,10 +10199,28 @@
         },
         "additionalProperties": false
       },
+      "alertChannelKindSchema": {
+        "type": "string",
+        "enum": [
+          "email",
+          "webhook",
+          "syslog",
+          "elasticsearch",
+          "loki"
+        ]
+      },
       "alertChannelLabelSchema": {
         "type": "string",
         "minLength": 1,
         "maxLength": 80
+      },
+      "alertKindSchema": {
+        "type": "string",
+        "enum": [
+          "incident",
+          "digest",
+          "system"
+        ]
       },
       "apiErrorSchema": {
         "type": "object",
@@ -7516,6 +10236,66 @@
           "error"
         ],
         "additionalProperties": {}
+      },
+      "attackSchema": {
+        "type": "object",
+        "properties": {
+          "techniques": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/attackTechniqueSchema"
+            }
+          }
+        },
+        "required": [
+          "techniques"
+        ]
+      },
+      "attackTacticSchema": {
+        "type": "string",
+        "enum": [
+          "reconnaissance",
+          "resource-development",
+          "initial-access",
+          "execution",
+          "persistence",
+          "privilege-escalation",
+          "stealth",
+          "defense-impairment",
+          "credential-access",
+          "discovery",
+          "lateral-movement",
+          "collection",
+          "command-and-control",
+          "exfiltration",
+          "impact"
+        ]
+      },
+      "attackTechniqueIdSchema": {
+        "type": "string",
+        "pattern": "^T\\d{4}(\\.\\d{3})?$"
+      },
+      "attackTechniqueSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/attackTechniqueIdSchema"
+          },
+          "name": {
+            "type": "string"
+          },
+          "tactics": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/attackTacticSchema"
+            }
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "tactics"
+        ]
       },
       "breadcrumbKindSchema": {
         "type": "string",
@@ -7605,8 +10385,7 @@
                   "host",
                   "port",
                   "present"
-                ],
-                "additionalProperties": false
+                ]
               },
               {
                 "type": "null"
@@ -7647,8 +10426,7 @@
                   "status",
                   "armed",
                   "keyId"
-                ],
-                "additionalProperties": false
+                ]
               },
               {
                 "type": "null"
@@ -7727,8 +10505,7 @@
           "plantedAt",
           "retiredAt",
           "lastAccessAt"
-        ],
-        "additionalProperties": false
+        ]
       },
       "breadcrumbStateSchema": {
         "type": "string",
@@ -7750,6 +10527,29 @@
           "paused",
           "revoked",
           "missing"
+        ]
+      },
+      "capturedEntrySchema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "length": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "expired": {
+            "type": "boolean"
+          },
+          "lost": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "length"
         ]
       },
       "cidrSchema": {
@@ -7811,14 +10611,44 @@
           "keyId",
           "armedAt",
           "breadcrumbId"
-        ],
-        "additionalProperties": false
+        ]
       },
       "cloudProviderSchema": {
         "type": "string",
         "enum": [
           "aws",
           "azure"
+        ]
+      },
+      "codesignCertSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "issuer": {
+            "type": "string"
+          },
+          "notAfter": {
+            "type": "string"
+          },
+          "createdAt": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "subject",
+          "issuer",
+          "notAfter",
+          "createdAt"
         ]
       },
       "consoleKeyBodySchema": {
@@ -7903,12 +10733,49 @@
           "$ref": "#/components/schemas/decoyFileSchema"
         }
       },
+      "deliveryStatusSchema": {
+        "type": "string",
+        "enum": [
+          "pending",
+          "sending",
+          "sent",
+          "dead",
+          "cancelled",
+          "summarized"
+        ]
+      },
       "enrollApprovalSchema": {
         "type": "string",
         "enum": [
           "required",
           "auto"
         ]
+      },
+      "geoInfoSchema": {
+        "type": "object",
+        "properties": {
+          "country": {
+            "type": "string"
+          },
+          "countryName": {
+            "type": "string"
+          },
+          "city": {
+            "type": "string"
+          },
+          "asn": {
+            "type": "number"
+          },
+          "org": {
+            "type": "string"
+          },
+          "lat": {
+            "type": "number"
+          },
+          "lon": {
+            "type": "number"
+          }
+        }
       },
       "groupSensorInputSchema": {
         "type": "object",
@@ -7941,6 +10808,111 @@
           "smb",
           "rdp",
           "file_watch"
+        ]
+      },
+      "hostWriteStatusSchema": {
+        "type": "object",
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "full",
+              "unreadable",
+              "unavailable"
+            ]
+          },
+          "entries": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 256
+          },
+          "error": {
+            "type": "string",
+            "maxLength": 500
+          }
+        },
+        "required": [
+          "state",
+          "entries"
+        ]
+      },
+      "incidentBreadcrumbSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/breadcrumbKindSchema"
+          },
+          "plantedOn": {
+            "type": "object",
+            "properties": {
+              "agentId": {
+                "type": "string"
+              },
+              "hostname": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "agentId",
+              "hostname"
+            ]
+          },
+          "match": {
+            "type": "string",
+            "enum": [
+              "password",
+              "username",
+              "key"
+            ]
+          },
+          "proof": {
+            "type": "string",
+            "enum": [
+              "password",
+              "ntlm",
+              "username",
+              "cloud_key"
+            ]
+          },
+          "confidence": {
+            "type": "string",
+            "enum": [
+              "confirmed",
+              "likely"
+            ]
+          },
+          "ambiguous": {
+            "type": "boolean"
+          },
+          "state": {
+            "$ref": "#/components/schemas/breadcrumbStateSchema"
+          },
+          "onTarget": {
+            "type": "boolean"
+          },
+          "passwordCheck": {
+            "type": "string",
+            "enum": [
+              "no_match",
+              "nothing_captured",
+              "not_checkable"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "plantedOn",
+          "match",
+          "proof",
+          "confidence",
+          "ambiguous",
+          "state",
+          "onTarget"
         ]
       },
       "incidentGroupIdSchema": {
@@ -7996,8 +10968,58 @@
           "note",
           "createdAt",
           "updatedAt"
-        ],
-        "additionalProperties": false
+        ]
+      },
+      "okAnswerSchema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "const": true
+          }
+        },
+        "required": [
+          "ok"
+        ]
+      },
+      "okUpdatedAnswerSchema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "const": true
+          },
+          "updated": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "ok",
+          "updated"
+        ]
+      },
+      "releaseFileSchema": {
+        "type": "object",
+        "properties": {
+          "filename": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "filename",
+          "size",
+          "url"
+        ]
       },
       "roleSchema": {
         "type": "string",
@@ -8043,6 +11065,180 @@
         "type": "string",
         "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$"
       },
+      "sourceLabelsSchema": {
+        "type": "object",
+        "properties": {
+          "network": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "cidr": {
+                    "type": "string"
+                  },
+                  "label": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id",
+                  "cidr",
+                  "label"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "agents": {
+            "maxItems": 5,
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "hostname": {
+                  "type": "string"
+                },
+                "lastSeenAt": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "hostname",
+                "lastSeenAt"
+              ]
+            }
+          },
+          "agentsMore": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "network",
+          "agents",
+          "agentsMore"
+        ]
+      },
+      "storedTriggerEventSchema": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "http",
+              "dns",
+              "smtp"
+            ]
+          },
+          "tokenHint": {
+            "type": "string"
+          },
+          "timestamp": {
+            "type": "string",
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$"
+          },
+          "sourceIp": {
+            "type": "string"
+          },
+          "sourcePort": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "http": {
+            "type": "object",
+            "properties": {
+              "method": {
+                "type": "string"
+              },
+              "host": {
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              },
+              "userAgent": {
+                "type": "string"
+              },
+              "referer": {
+                "type": "string"
+              },
+              "acceptLanguage": {
+                "type": "string"
+              },
+              "headers": {
+                "type": "object",
+                "propertyNames": {
+                  "type": "string"
+                },
+                "additionalProperties": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": [
+              "method",
+              "host",
+              "path"
+            ]
+          },
+          "dns": {
+            "type": "object",
+            "properties": {
+              "queryName": {
+                "type": "string"
+              },
+              "queryType": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "queryName",
+              "queryType"
+            ]
+          },
+          "smtp": {
+            "type": "object",
+            "properties": {
+              "from": {
+                "type": "string"
+              },
+              "to": {
+                "type": "string"
+              },
+              "subject": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "to"
+            ]
+          },
+          "detail": {
+            "type": "object",
+            "propertyNames": {
+              "type": "string"
+            },
+            "additionalProperties": {}
+          }
+        },
+        "required": [
+          "kind",
+          "tokenHint",
+          "timestamp"
+        ]
+      },
       "suppressionChangeSchema": {
         "type": "object",
         "properties": {
@@ -8060,8 +11256,7 @@
         "required": [
           "suppression",
           "announced"
-        ],
-        "additionalProperties": false
+        ]
       },
       "suppressionSchema": {
         "type": "object",
@@ -8146,8 +11341,7 @@
           "endedAt",
           "endedBy",
           "state"
-        ],
-        "additionalProperties": false
+        ]
       },
       "suppressionStateSchema": {
         "type": "string",
@@ -8156,6 +11350,16 @@
           "active",
           "expired",
           "ended"
+        ]
+      },
+      "tokenCloudSchema": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/cloudDecoyStatusSchema"
+          },
+          {
+            "type": "null"
+          }
         ]
       },
       "tokenIdSchema": {
@@ -8169,6 +11373,169 @@
       "tokenPlacementSchema": {
         "type": "string",
         "maxLength": 500
+      },
+      "tokenResponseSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "type": {
+            "$ref": "#/components/schemas/tokenTypeSchema"
+          },
+          "memo": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/tokenStatusSchema"
+          },
+          "config": {
+            "type": "object",
+            "propertyNames": {
+              "type": "string"
+            },
+            "additionalProperties": {}
+          },
+          "artifacts": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "url",
+                    "hostname",
+                    "file_download"
+                  ]
+                },
+                "label": {
+                  "type": "string"
+                },
+                "value": {
+                  "type": "string"
+                },
+                "file": {
+                  "type": "object",
+                  "properties": {
+                    "filename": {
+                      "type": "string"
+                    },
+                    "contentType": {
+                      "type": "string"
+                    },
+                    "bodyBase64": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "filename",
+                    "contentType",
+                    "bodyBase64"
+                  ]
+                }
+              },
+              "required": [
+                "kind",
+                "label",
+                "value"
+              ]
+            }
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$"
+          },
+          "hitCount": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "idx": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "filename": {
+                  "type": "string"
+                },
+                "contentType": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "idx",
+                "filename",
+                "contentType"
+              ]
+            }
+          },
+          "cloud": {
+            "$ref": "#/components/schemas/tokenCloudSchema"
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "owner": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "placement": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reviewAt": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reviewDue": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "type",
+          "memo",
+          "status",
+          "config",
+          "artifacts",
+          "createdAt",
+          "hitCount"
+        ]
       },
       "tokenStatusSchema": {
         "type": "string",

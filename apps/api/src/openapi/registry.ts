@@ -4,23 +4,40 @@
  */
 import { z } from "zod";
 import {
+  accessKeyCreatedSchema,
   accessKeyCreateInputSchema,
   accessKeyRowSchema,
+  agentApproveAnswerSchema,
+  agentBootstrapSchema,
+  agentDeployAnswerSchema,
+  agentDeploymentRowSchema,
   agentDeploySchema,
+  agentEnrolledSchema,
   agentEnrollSchema,
+  agentGroupCreatedSchema,
   agentGroupDetailSchema,
   agentGroupInputSchema,
   agentGroupListSchema,
+  agentGroupMembersAddedSchema,
   agentGroupMembersSchema,
+  agentGroupSavedSchema,
   agentGroupSaveSchema,
+  agentHeartbeatAnswerSchema,
   agentHeartbeatIdentitySchema,
   agentHeartbeatSchema,
   agentIdSchema,
+  agentListAnswerSchema,
   agentListQuerySchema,
   agentPatchSchema,
+  agentReenrollAnswerSchema,
+  agentRetireAnswerSchema,
+  agentSensorsSavedSchema,
   agentSensorsSaveSchema,
+  alertChannelCreatedSchema,
   alertChannelCreateSchema,
   alertChannelPatchSchema,
+  alertChannelRowSchema,
+  alertDeliveryRowSchema,
   auditPageSchema,
   auditQuerySchema,
   awsArmSchema,
@@ -33,15 +50,25 @@ import {
   breadcrumbSchema,
   cloudDecoyStatusSchema,
   codesignCertCreateSchema,
+  codesignCertSchema,
+  codesignResultSchema,
   consoleKeyBodySchema,
   credentialRevealSchema,
   dashboardStatsSchema,
   deliveryListQuerySchema,
+  enrollmentTokenCreatedSchema,
   enrollmentTokenCreateSchema,
+  enrollmentTokenPatchedSchema,
   enrollmentTokenPatchSchema,
+  enrollmentTokenRowSchema,
   gatewayStatusReportSchema,
   incidentBulkAckSchema,
+  incidentCreatedSchema,
+  incidentDetailSchema,
+  incidentDuplicateSchema,
+  incidentGroupAckAnswerSchema,
   incidentGroupAckSchema,
+  incidentGroupBulkAckAnswerSchema,
   incidentGroupBulkAckSchema,
   incidentGroupIdSchema,
   incidentGroupNotesSchema,
@@ -51,14 +78,25 @@ import {
   incidentListQuerySchema,
   incidentNotesSchema,
   incidentReportSchema,
+  incidentRowSchema,
   knownNetworkInputSchema,
   knownNetworkPatchSchema,
   knownNetworkSchema,
   meResponseSchema,
+  okAnswerSchema,
+  okUpdatedAnswerSchema,
+  openApiDocumentSchema,
   releaseBuildSchema,
+  releaseBuiltSchema,
   releaseCodesignSchema,
+  releaseDeletedSchema,
+  releaseKeyCreatedSchema,
   releaseKeyCreateSchema,
+  releaseKeyRowSchema,
+  releaseListSchema,
+  releaseSignedSchema,
   releaseSignSchema,
+  serverStatusSchema,
   suppressionChangeSchema,
   suppressionInputSchema,
   suppressionPatchSchema,
@@ -66,9 +104,14 @@ import {
   tokenBulkSchema,
   tokenBulkTagsSchema,
   tokenCreateBodySchema,
+  tokenDeleteAnswerSchema,
   tokenDeleteQuerySchema,
   tokenIdSchema,
+  tokenImageAnswerSchema,
   tokenImageUploadSchema,
+  tokenIncidentRowSchema,
+  tokenInternalConfigSchema,
+  tokenListAnswerSchema,
   tokenListQuerySchema,
   tokenPatchSchema,
   tokenResponseSchema,
@@ -85,8 +128,10 @@ import {
  * `params`, `query` and `body` are the shared schemas the handler parses.
  * A path parameter the handler reads without parsing gets its shared id
  * schema here alone, or a plain string where there is none. `answers` maps
- * each 2xx status to its body's schema, `null` for none documented yet or
- * no JSON body. A constraint a schema enforces with a refinement, which the
+ * each 2xx status to its body's schema, `null` when that answer is no JSON
+ * (204, a file). Answers are open objects: a field added later passes. The
+ * answer check (answer-check.ts) holds every API test's answers to them. A
+ * constraint a schema enforces with a refinement, which the
  * JSON Schema cannot show, is stated in `description`
  * (openapi.test.ts checks it).
  *
@@ -108,7 +153,7 @@ export interface ApiRoute {
   params?: z.ZodObject;
   query?: z.ZodType;
   body?: z.ZodType;
-  /** Each 2xx status the route answers with its body's schema; null: no JSON body, or none documented yet. */
+  /** Each 2xx status the route answers with its body's schema; null: no JSON body (204, a file). */
   answers: Partial<Record<AnswerStatus, z.ZodType | null>>;
   /**
    * A scope `open` route only: the credential its handler checks itself
@@ -166,7 +211,7 @@ export const API_ROUTES: readonly ApiRoute[] = [
     tag: "auth",
     summary: "Mint a console key (shown once)",
     body: accessKeyCreateInputSchema,
-    answers: { 201: null },
+    answers: { 201: accessKeyCreatedSchema },
   },
   { method: "GET", path: `${API}/auth/keys`, tag: "auth", summary: "List console keys (never their values)", answers: { 200: z.array(accessKeyRowSchema) } },
   {
@@ -175,7 +220,7 @@ export const API_ROUTES: readonly ApiRoute[] = [
     tag: "auth",
     summary: "Revoke a console key",
     params: byId(),
-    answers: { 200: null },
+    answers: { 200: okAnswerSchema },
   },
 
   // ---- tokens --------------------------------------------------------------
@@ -186,7 +231,7 @@ export const API_ROUTES: readonly ApiRoute[] = [
     summary: "Create a token",
     description: `\`config\` is checked against the token type's own schema. \`reviewAt\` ${UTC_YEARS}.`,
     body: tokenCreateBodySchema,
-    answers: { 201: null },
+    answers: { 201: tokenResponseSchema },
   },
   {
     method: "GET",
@@ -196,7 +241,7 @@ export const API_ROUTES: readonly ApiRoute[] = [
     description:
       "With no query parameter, a bare array of the newest tokens (x-total-count: every token); with any, a filtered page with a cursor.",
     query: tokenListQuerySchema,
-    answers: { 200: null },
+    answers: { 200: tokenListAnswerSchema },
   },
   { method: "GET", path: `${API}/tokens/:id`, tag: "tokens", summary: "Read a token", params: byId(tokenIdSchema), answers: { 200: tokenResponseSchema } },
   {
@@ -205,7 +250,7 @@ export const API_ROUTES: readonly ApiRoute[] = [
     tag: "tokens",
     summary: "Revoke or hard-delete up to 1,000 tokens",
     body: tokenBulkSchema,
-    answers: { 200: null },
+    answers: { 200: okUpdatedAnswerSchema },
   },
   {
     method: "POST",
@@ -214,7 +259,7 @@ export const API_ROUTES: readonly ApiRoute[] = [
     summary: "Add and remove tags on up to 1,000 tokens",
     description: "At least one tag to add or remove, and no tag both added and removed.",
     body: tokenBulkTagsSchema,
-    answers: { 200: null },
+    answers: { 200: okUpdatedAnswerSchema },
   },
   {
     method: "DELETE",
@@ -223,7 +268,7 @@ export const API_ROUTES: readonly ApiRoute[] = [
     summary: "Revoke a token, or with hard=true delete it and its history",
     params: byId(tokenIdSchema),
     query: tokenDeleteQuerySchema,
-    answers: { 200: null },
+    answers: { 200: tokenDeleteAnswerSchema },
   },
   {
     method: "PATCH",
@@ -232,7 +277,7 @@ export const API_ROUTES: readonly ApiRoute[] = [
     summary: "Set a token's status",
     params: byId(tokenIdSchema),
     body: tokenStatusPatchSchema,
-    answers: { 200: null },
+    answers: { 200: okAnswerSchema },
   },
   {
     method: "PATCH",
@@ -242,7 +287,7 @@ export const API_ROUTES: readonly ApiRoute[] = [
     description: `At least one field. \`reviewAt\` ${UTC_YEARS}.`,
     params: byId(tokenIdSchema),
     body: tokenPatchSchema,
-    answers: { 200: null },
+    answers: { 200: okAnswerSchema },
   },
   {
     method: "POST",
@@ -250,7 +295,7 @@ export const API_ROUTES: readonly ApiRoute[] = [
     tag: "tokens",
     summary: "Clone a cloned_website token's page again",
     params: byId(tokenIdSchema),
-    answers: { 200: null },
+    answers: { 200: okAnswerSchema },
   },
   {
     method: "GET",
@@ -267,7 +312,7 @@ export const API_ROUTES: readonly ApiRoute[] = [
     summary: "Upload a custom_image token's picture",
     params: byId(tokenIdSchema),
     body: tokenImageUploadSchema,
-    answers: { 200: null },
+    answers: { 200: tokenImageAnswerSchema },
   },
   {
     method: "GET",
@@ -275,7 +320,7 @@ export const API_ROUTES: readonly ApiRoute[] = [
     tag: "tokens",
     summary: "A token's newest 200 incidents",
     params: byId(tokenIdSchema),
-    answers: { 200: null },
+    answers: { 200: z.array(tokenIncidentRowSchema) },
   },
 
   // ---- cloud decoys -------------------------------------------------------
@@ -307,8 +352,8 @@ export const API_ROUTES: readonly ApiRoute[] = [
   },
 
   // ---- incidents ------------------------------------------------------------
-  { method: "GET", path: `${API}/incidents`, tag: "incidents", summary: "List incidents, newest first", query: incidentListQuerySchema, answers: { 200: null } },
-  { method: "GET", path: `${API}/incidents/:id`, tag: "incidents", summary: "Read an incident", params: byId(incidentIdSchema), answers: { 200: null } },
+  { method: "GET", path: `${API}/incidents`, tag: "incidents", summary: "List incidents, newest first", query: incidentListQuerySchema, answers: { 200: z.array(incidentRowSchema) } },
+  { method: "GET", path: `${API}/incidents/:id`, tag: "incidents", summary: "Read an incident", params: byId(incidentIdSchema), answers: { 200: incidentDetailSchema } },
   {
     method: "POST",
     path: `${API}/incidents/:id/reveal`,
@@ -324,7 +369,7 @@ export const API_ROUTES: readonly ApiRoute[] = [
     summary: "Replace an incident's triage notes",
     params: byId(incidentIdSchema),
     body: incidentNotesSchema,
-    answers: { 200: null },
+    answers: { 200: okAnswerSchema },
   },
   {
     method: "PATCH",
@@ -332,7 +377,7 @@ export const API_ROUTES: readonly ApiRoute[] = [
     tag: "incidents",
     summary: "Acknowledge an incident",
     params: byId(incidentIdSchema),
-    answers: { 200: null },
+    answers: { 200: okAnswerSchema },
   },
   {
     method: "POST",
@@ -340,7 +385,7 @@ export const API_ROUTES: readonly ApiRoute[] = [
     tag: "incidents",
     summary: "Acknowledge up to 500 incidents",
     body: incidentBulkAckSchema,
-    answers: { 200: null },
+    answers: { 200: okUpdatedAnswerSchema },
   },
   {
     method: "POST",
@@ -350,7 +395,7 @@ export const API_ROUTES: readonly ApiRoute[] = [
     description:
       "A repeated (tokenId, eventId) answers 200 and records nothing. An HTTP event carries at most 32 headers.",
     body: incidentReportSchema,
-    answers: { 200: null, 201: null },
+    answers: { 200: incidentDuplicateSchema, 201: incidentCreatedSchema },
   },
 
   // ---- incident groups ----------------------------------------------------------
@@ -370,7 +415,7 @@ export const API_ROUTES: readonly ApiRoute[] = [
     description: `With no \`through\`, every incident of the group. \`through\` ${UTC_YEARS}.`,
     params: byId(incidentGroupIdSchema),
     body: incidentGroupAckSchema.optional(),
-    answers: { 200: null },
+    answers: { 200: incidentGroupAckAnswerSchema },
   },
   {
     method: "POST",
@@ -379,7 +424,7 @@ export const API_ROUTES: readonly ApiRoute[] = [
     summary: "Acknowledge up to 200 groups",
     description: `\`through\` ${UTC_YEARS}.`,
     body: incidentGroupBulkAckSchema,
-    answers: { 200: null },
+    answers: { 200: incidentGroupBulkAckAnswerSchema },
   },
   {
     method: "PATCH",
@@ -388,7 +433,7 @@ export const API_ROUTES: readonly ApiRoute[] = [
     summary: "Replace a group's triage notes",
     params: byId(incidentGroupIdSchema),
     body: incidentGroupNotesSchema,
-    answers: { 200: null },
+    answers: { 200: okAnswerSchema },
   },
 
   // ---- gateway (internal) --------------------------------------------------------
@@ -398,7 +443,7 @@ export const API_ROUTES: readonly ApiRoute[] = [
     tag: "internal",
     summary: "A token's type, status and config, for the gateway",
     params: byId(tokenIdSchema),
-    answers: { 200: null },
+    answers: { 200: tokenInternalConfigSchema },
   },
   {
     method: "GET",
@@ -426,7 +471,7 @@ export const API_ROUTES: readonly ApiRoute[] = [
   },
 
   // ---- alert channels and deliveries ----------------------------------------------
-  { method: "GET", path: `${API}/alert-channels`, tag: "alerts", summary: "List alert channels (secrets masked)", answers: { 200: null } },
+  { method: "GET", path: `${API}/alert-channels`, tag: "alerts", summary: "List alert channels (secrets masked)", answers: { 200: z.array(alertChannelRowSchema) } },
   {
     method: "POST",
     path: `${API}/alert-channels`,
@@ -434,9 +479,9 @@ export const API_ROUTES: readonly ApiRoute[] = [
     summary: "Create an alert channel",
     description: "`config` is checked against the channel kind's own schema.",
     body: alertChannelCreateSchema,
-    answers: { 201: null },
+    answers: { 201: alertChannelCreatedSchema },
   },
-  { method: "DELETE", path: `${API}/alert-channels/:id`, tag: "alerts", summary: "Delete an alert channel", params: byId(), answers: { 200: null } },
+  { method: "DELETE", path: `${API}/alert-channels/:id`, tag: "alerts", summary: "Delete an alert channel", params: byId(), answers: { 200: okAnswerSchema } },
   {
     method: "PATCH",
     path: `${API}/alert-channels/:id`,
@@ -445,9 +490,9 @@ export const API_ROUTES: readonly ApiRoute[] = [
     description: "At least one of enabled, config, label, filter and throttle. `config` is checked against the channel kind's own schema.",
     params: byId(),
     body: alertChannelPatchSchema,
-    answers: { 200: null },
+    answers: { 200: okAnswerSchema },
   },
-  { method: "POST", path: `${API}/alert-channels/:id/test`, tag: "alerts", summary: "Send a test alert", params: byId(), answers: { 200: null } },
+  { method: "POST", path: `${API}/alert-channels/:id/test`, tag: "alerts", summary: "Send a test alert", params: byId(), answers: { 200: okAnswerSchema } },
   {
     method: "GET",
     path: `${API}/alert-channels/:id/deliveries`,
@@ -455,7 +500,7 @@ export const API_ROUTES: readonly ApiRoute[] = [
     summary: "A channel's newest deliveries",
     params: byId(),
     query: deliveryListQuerySchema,
-    answers: { 200: null },
+    answers: { 200: z.array(alertDeliveryRowSchema) },
   },
   {
     method: "POST",
@@ -463,7 +508,7 @@ export const API_ROUTES: readonly ApiRoute[] = [
     tag: "alerts",
     summary: "Retry a pending or dead delivery",
     params: byId(),
-    answers: { 200: null },
+    answers: { 200: okAnswerSchema },
   },
 
   // ---- known networks and suppressions --------------------------------------------
@@ -486,7 +531,7 @@ export const API_ROUTES: readonly ApiRoute[] = [
     body: knownNetworkPatchSchema,
     answers: { 200: knownNetworkSchema },
   },
-  { method: "DELETE", path: `${API}/known-networks/:id`, tag: "sources", summary: "Delete a known network", params: byId(), answers: { 200: null } },
+  { method: "DELETE", path: `${API}/known-networks/:id`, tag: "sources", summary: "Delete a known network", params: byId(), answers: { 200: okAnswerSchema } },
   { method: "GET", path: `${API}/suppressions`, tag: "sources", summary: "List suppressions", answers: { 200: z.array(suppressionSchema) } },
   {
     method: "POST",
@@ -525,7 +570,7 @@ export const API_ROUTES: readonly ApiRoute[] = [
     description:
       "`hostname` must hold no whitespace, control, format, private-use or unassigned character, and must name a host once its surrounding spaces and one trailing dot are dropped. Limited to 10 requests a minute per address.",
     body: agentEnrollSchema,
-    answers: { 200: null },
+    answers: { 200: agentEnrolledSchema, 201: agentEnrolledSchema },
   },
   {
     method: "POST",
@@ -535,7 +580,7 @@ export const API_ROUTES: readonly ApiRoute[] = [
     description: "Authenticated by the agent's key (bearer) and `agent_id`.",
     credential: "bearer",
     body: agentHeartbeatSchema.extend(agentHeartbeatIdentitySchema.shape),
-    answers: { 200: null },
+    answers: { 200: agentHeartbeatAnswerSchema },
   },
   {
     method: "POST",
@@ -543,7 +588,7 @@ export const API_ROUTES: readonly ApiRoute[] = [
     tag: "agents",
     summary: "Open an agent's one-hour re-enrollment window",
     params: byId(agentIdSchema),
-    answers: { 200: null },
+    answers: { 200: agentReenrollAnswerSchema },
   },
   {
     method: "POST",
@@ -551,7 +596,7 @@ export const API_ROUTES: readonly ApiRoute[] = [
     tag: "agents",
     summary: "Approve an agent waiting for approval",
     params: byId(agentIdSchema),
-    answers: { 200: null },
+    answers: { 200: agentApproveAnswerSchema },
   },
   {
     method: "POST",
@@ -559,22 +604,24 @@ export const API_ROUTES: readonly ApiRoute[] = [
     tag: "agents",
     summary: "Reject (retire) an agent waiting for approval",
     params: byId(agentIdSchema),
-    answers: { 200: null },
+    answers: { 200: agentRetireAnswerSchema },
   },
   {
     method: "GET",
     path: `${API}/agent-bootstrap`,
     tag: "agents",
     summary: "The enrollment token and approval mode for the add-agent one-liner",
-    answers: { 200: null },
+    answers: { 200: agentBootstrapSchema },
   },
   {
     method: "GET",
     path: `${API}/agents`,
     tag: "agents",
     summary: "List agents: full (with sensors) or summary (counts only)",
+    description:
+      "`view=full` (the default) answers each agent with its sensors and their configs; `view=summary` each agent with its sensor counts and no configuration.",
     query: agentListQuerySchema,
-    answers: { 200: null },
+    answers: { 200: agentListAnswerSchema },
   },
   {
     method: "PATCH",
@@ -583,7 +630,7 @@ export const API_ROUTES: readonly ApiRoute[] = [
     summary: "Set an agent's memo",
     params: byId(agentIdSchema),
     body: agentPatchSchema,
-    answers: { 200: null },
+    answers: { 200: okAnswerSchema },
   },
   {
     method: "DELETE",
@@ -591,7 +638,7 @@ export const API_ROUTES: readonly ApiRoute[] = [
     tag: "agents",
     summary: "Retire an agent",
     params: byId(agentIdSchema),
-    answers: { 200: null },
+    answers: { 200: agentRetireAnswerSchema },
   },
   {
     method: "PUT",
@@ -601,7 +648,7 @@ export const API_ROUTES: readonly ApiRoute[] = [
     description: `Names the sensorsVersion it was edited from (409 sensors_changed otherwise). ${DECOY_FILE_RULES}`,
     params: byId(agentIdSchema),
     body: agentSensorsSaveSchema,
-    answers: { 200: null },
+    answers: { 200: agentSensorsSavedSchema },
   },
   {
     method: "POST",
@@ -610,7 +657,7 @@ export const API_ROUTES: readonly ApiRoute[] = [
     summary: "Queue a token's files for an agent to write",
     params: byId(agentIdSchema),
     body: agentDeploySchema,
-    answers: { 201: null },
+    answers: { 201: agentDeployAnswerSchema },
   },
   {
     method: "GET",
@@ -618,7 +665,7 @@ export const API_ROUTES: readonly ApiRoute[] = [
     tag: "agents",
     summary: "An agent's deployments",
     params: byId(agentIdSchema),
-    answers: { 200: null },
+    answers: { 200: z.array(agentDeploymentRowSchema) },
   },
 
   // ---- agent groups ---------------------------------------------------------------
@@ -638,7 +685,7 @@ export const API_ROUTES: readonly ApiRoute[] = [
     summary: "Create an agent group",
     description: DECOY_FILE_RULES,
     body: agentGroupInputSchema,
-    answers: { 201: null },
+    answers: { 201: agentGroupCreatedSchema },
   },
   {
     method: "PUT",
@@ -648,9 +695,9 @@ export const API_ROUTES: readonly ApiRoute[] = [
     description: DECOY_FILE_RULES,
     params: byId(),
     body: agentGroupSaveSchema,
-    answers: { 200: null },
+    answers: { 200: agentGroupSavedSchema },
   },
-  { method: "DELETE", path: `${API}/agent-groups/:id`, tag: "agent-groups", summary: "Delete an agent group", params: byId(), answers: { 200: null } },
+  { method: "DELETE", path: `${API}/agent-groups/:id`, tag: "agent-groups", summary: "Delete an agent group", params: byId(), answers: { 200: okAnswerSchema } },
   {
     method: "POST",
     path: `${API}/agent-groups/:id/members`,
@@ -658,7 +705,7 @@ export const API_ROUTES: readonly ApiRoute[] = [
     summary: "Add agents to a group",
     params: byId(),
     body: agentGroupMembersSchema,
-    answers: { 200: null },
+    answers: { 200: agentGroupMembersAddedSchema },
   },
   {
     method: "DELETE",
@@ -666,7 +713,7 @@ export const API_ROUTES: readonly ApiRoute[] = [
     tag: "agent-groups",
     summary: "Remove an agent from a group",
     params: z.object({ id: z.string(), agentId: agentIdSchema }),
-    answers: { 200: null },
+    answers: { 200: okAnswerSchema },
   },
 
   // ---- breadcrumbs ---------------------------------------------------------------
@@ -730,9 +777,9 @@ export const API_ROUTES: readonly ApiRoute[] = [
     tag: "releases",
     summary: "Build the agent's release binaries",
     body: releaseBuildSchema,
-    answers: { 200: null },
+    answers: { 200: releaseBuiltSchema },
   },
-  { method: "GET", path: `${API}/agent-releases`, tag: "releases", summary: "List release files and the signed manifest", answers: { 200: null } },
+  { method: "GET", path: `${API}/agent-releases`, tag: "releases", summary: "List release files and the signed manifest", answers: { 200: releaseListSchema } },
   {
     method: "GET",
     path: `${API}/agent-releases/:file`,
@@ -747,7 +794,7 @@ export const API_ROUTES: readonly ApiRoute[] = [
     tag: "releases",
     summary: "Delete a release file",
     params: z.object({ file: z.string() }),
-    answers: { 200: null },
+    answers: { 200: releaseDeletedSchema },
   },
   {
     method: "POST",
@@ -755,17 +802,17 @@ export const API_ROUTES: readonly ApiRoute[] = [
     tag: "releases",
     summary: "Generate a release signing key",
     body: releaseKeyCreateSchema,
-    answers: { 201: null },
+    answers: { 201: releaseKeyCreatedSchema },
   },
-  { method: "GET", path: `${API}/release-keys`, tag: "releases", summary: "List release signing keys (public keys)", answers: { 200: null } },
-  { method: "DELETE", path: `${API}/release-keys/:id`, tag: "releases", summary: "Delete a release signing key", params: byId(), answers: { 200: null } },
+  { method: "GET", path: `${API}/release-keys`, tag: "releases", summary: "List release signing keys (public keys)", answers: { 200: z.array(releaseKeyRowSchema) } },
+  { method: "DELETE", path: `${API}/release-keys/:id`, tag: "releases", summary: "Delete a release signing key", params: byId(), answers: { 200: okAnswerSchema } },
   {
     method: "POST",
     path: `${API}/agent-releases/sign`,
     tag: "releases",
     summary: "Sign the release manifest",
     body: releaseSignSchema,
-    answers: { 200: null },
+    answers: { 200: releaseSignedSchema },
   },
   {
     method: "POST",
@@ -773,16 +820,16 @@ export const API_ROUTES: readonly ApiRoute[] = [
     tag: "codesign",
     summary: "Generate or upload a code-signing certificate",
     body: codesignCertCreateSchema,
-    answers: { 201: null },
+    answers: { 201: codesignCertSchema },
   },
-  { method: "GET", path: `${API}/codesign-certs`, tag: "codesign", summary: "List code-signing certificates", answers: { 200: null } },
+  { method: "GET", path: `${API}/codesign-certs`, tag: "codesign", summary: "List code-signing certificates", answers: { 200: z.array(codesignCertSchema) } },
   {
     method: "DELETE",
     path: `${API}/codesign-certs/:id`,
     tag: "codesign",
     summary: "Delete a code-signing certificate",
     params: byId(),
-    answers: { 200: null },
+    answers: { 200: okAnswerSchema },
   },
   {
     method: "POST",
@@ -790,7 +837,7 @@ export const API_ROUTES: readonly ApiRoute[] = [
     tag: "codesign",
     summary: "Authenticode-sign the Windows release binaries",
     body: releaseCodesignSchema,
-    answers: { 200: null },
+    answers: { 200: codesignResultSchema },
   },
 
   // ---- enrollment tokens -------------------------------------------------------------
@@ -800,9 +847,9 @@ export const API_ROUTES: readonly ApiRoute[] = [
     tag: "enrollment",
     summary: "Create an enrollment token (shown once)",
     body: enrollmentTokenCreateSchema,
-    answers: { 201: null },
+    answers: { 201: enrollmentTokenCreatedSchema },
   },
-  { method: "GET", path: `${API}/enrollment-tokens`, tag: "enrollment", summary: "List enrollment tokens", answers: { 200: null } },
+  { method: "GET", path: `${API}/enrollment-tokens`, tag: "enrollment", summary: "List enrollment tokens", answers: { 200: z.array(enrollmentTokenRowSchema) } },
   {
     method: "PATCH",
     path: `${API}/enrollment-tokens/:id`,
@@ -810,7 +857,7 @@ export const API_ROUTES: readonly ApiRoute[] = [
     summary: "Set whether the agents a token enrolls wait for approval",
     params: byId(),
     body: enrollmentTokenPatchSchema,
-    answers: { 200: null },
+    answers: { 200: enrollmentTokenPatchedSchema },
   },
   {
     method: "DELETE",
@@ -818,14 +865,14 @@ export const API_ROUTES: readonly ApiRoute[] = [
     tag: "enrollment",
     summary: "Delete an enrollment token",
     params: byId(),
-    answers: { 200: null },
+    answers: { 200: okAnswerSchema },
   },
 
   // ---- audit, stats, status, this document ----------------------------------------------
   { method: "GET", path: `${API}/audit`, tag: "audit", summary: "Read the audit log", query: auditQuerySchema, answers: { 200: auditPageSchema } },
   { method: "GET", path: `${API}/stats`, tag: "stats", summary: "The dashboard's figures", answers: { 200: dashboardStatsSchema } },
-  { method: "GET", path: `${API}/status`, tag: "status", summary: "Server status for the settings page", answers: { 200: null } },
-  { method: "GET", path: `${API}/openapi.json`, tag: "openapi", summary: "This document", answers: { 200: null } },
+  { method: "GET", path: `${API}/status`, tag: "status", summary: "Server status for the settings page", answers: { 200: serverStatusSchema } },
+  { method: "GET", path: `${API}/openapi.json`, tag: "openapi", summary: "This document", answers: { 200: openApiDocumentSchema } },
 ];
 
 /** The registry entry for a route as Fastify names it (`GET`, `/api/v1/tokens/:id`), or undefined. */

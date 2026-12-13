@@ -3,7 +3,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import { describe, expect, it } from "vitest";
-import { incidentCreateInputSchema, incidentSchema } from "./incident.js";
+import { incidentReportSchema } from "./api.js";
+import { incidentSchema, storedTriggerEventSchema } from "./incident.js";
+import { TOKEN_ID_MAX_LENGTH } from "./token.js";
 
 const at = "2026-12-12T10:00:00.000Z";
 
@@ -48,16 +50,34 @@ describe("incidentSchema", () => {
     expect(incidentSchema.safeParse(agent).success).toBe(true);
   });
 
-  it("refuses a source address that is not text", () => {
-    const bad = { ...keyUsedWithoutSource, event: { ...keyUsedWithoutSource.event, sourceIp: 7 } };
-    expect(incidentSchema.safeParse(bad).success).toBe(false);
+  it("takes no event with a source address that is not text for a gateway event", () => {
+    const bad = { ...keyUsedWithoutSource.event, sourceIp: 7 };
+    expect(storedTriggerEventSchema.safeParse(bad).success).toBe(false);
+  });
+
+  it("still answers an event of any other shape, as a plain object (an agent's report, an older row)", () => {
+    for (const event of [{}, { ...keyUsedWithoutSource.event, sourceIp: 7 }, { http: { headers: ["x-a", "b"] } }]) {
+      expect(incidentSchema.safeParse({ ...keyUsedWithoutSource, event }).success).toBe(true);
+    }
+    expect(incidentSchema.safeParse({ ...keyUsedWithoutSource, event: "text" }).success).toBe(false);
   });
 });
 
-describe("incidentCreateInputSchema", () => {
-  it("still asks a reported event for its source address", () => {
-    const { detail: _detail, ...event } = keyUsedWithoutSource.event;
-    expect(incidentCreateInputSchema.safeParse({ tokenId: "abcdefabcdef", event }).success).toBe(false);
-    expect(incidentCreateInputSchema.safeParse({ tokenId: "abcdefabcdef", event: { ...event, sourceIp: "198.51.100.9" } }).success).toBe(true);
+describe("incidentReportSchema (the body POST /api/v1/incidents parses)", () => {
+  const { detail: _detail, ...event } = keyUsedWithoutSource.event;
+
+  it("takes an event that states no source address, its severity medium unless given", () => {
+    const parsed = incidentReportSchema.parse({ tokenId: "abcdefabcdef", event });
+    expect(parsed.severity).toBe("medium");
+    expect(parsed.event.sourceIp).toBeUndefined();
+    expect(incidentReportSchema.parse({ tokenId: "abcdefabcdef", severity: "high", event: { ...event, sourceIp: "198.51.100.9" } }).severity).toBe(
+      "high",
+    );
+  });
+
+  it("refuses a token id longer than any, an eventId of another shape, and a detail that is no object", () => {
+    expect(incidentReportSchema.safeParse({ tokenId: "a".repeat(TOKEN_ID_MAX_LENGTH + 1), event }).success).toBe(false);
+    expect(incidentReportSchema.safeParse({ tokenId: "abcdefabcdef", eventId: "Not-An-Id", event }).success).toBe(false);
+    expect(incidentReportSchema.safeParse({ tokenId: "abcdefabcdef", event: { ...event, detail: null } }).success).toBe(false);
   });
 });

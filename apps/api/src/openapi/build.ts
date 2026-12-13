@@ -24,9 +24,9 @@ import { ANSWER_STATUSES, type ApiRoute } from "./registry.js";
  *
  * A schema the shared package exports and more than one operation uses is
  * a component named by its export name. When one is used both ways and the
- * two forms differ (a default, a transform, an object's closed
- * `additionalProperties` in output), the request form keeps the name and
- * the answer form is `<name>Output`. Path and query schemas are spread into
+ * two forms differ (a default, a transform), the request form keeps the
+ * name and the answer form is `<name>Output`. Answers are documented open
+ * (openObject). Path and query schemas are spread into
  * `parameters`, never referenced whole.
  */
 
@@ -119,9 +119,28 @@ function slotsOf(route: ApiRoute): Slot[] {
   return slots;
 }
 
-/** zod's JSON Schema of `schema`, without the `$schema` keyword. */
+/**
+ * Answers are open: a field a later release adds must not contradict the
+ * document. zod's output mode closes every plain `z.object`
+ * (`additionalProperties: false`); that is dropped. A strict object
+ * (`.strict()`, a never catchall) stays closed, and a request schema is
+ * converted as zod reads it.
+ */
+function openObject(ctx: { zodSchema: z.core.$ZodTypes; jsonSchema: object }): void {
+  const def = ctx.zodSchema._zod.def;
+  const json = ctx.jsonSchema as JsonSchema;
+  if (def.type === "object" && def.catchall === undefined && json["additionalProperties"] === false) {
+    delete json["additionalProperties"];
+  }
+}
+
+/** zod's JSON Schema of `schema`, without the `$schema` keyword; an answer's (output) objects open (openObject). */
 function toJson(schema: z.ZodType, io: Io, metadata?: z.core.$ZodRegistry<{ id?: string }>): JsonSchema {
-  const json = z.toJSONSchema(schema, { io, ...(metadata ? { metadata } : {}) }) as JsonSchema;
+  const json = z.toJSONSchema(schema, {
+    io,
+    ...(io === "output" ? { override: openObject } : {}),
+    ...(metadata ? { metadata } : {}),
+  }) as JsonSchema;
   delete json["$schema"];
   return json;
 }
