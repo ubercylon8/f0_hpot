@@ -849,10 +849,12 @@ export function registerTokenRoutes(
       .orderBy(desc(incidents.seenAt))
       .limit(200)
       .all();
+    const sources = loadSourceIndex(db, request.log);
     return rows.map(({ breadcrumbId: _id, ...row }) => ({
       ...row,
       event: redactStored(row.event),
       breadcrumb: storedBreadcrumb(row.breadcrumb, row.id, request.log),
+      sourceLabels: sourceLabelsFor(sources, row.sourceIp),
     }));
   });
 

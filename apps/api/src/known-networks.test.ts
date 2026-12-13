@@ -379,6 +379,18 @@ describe("source labels on incidents", () => {
     expect((await s.incidentDetail(fromV6)).sourceLabels).toEqual({ network: null, agents: [], agentsMore: 0 });
     expect((await s.incidentDetail(fromUnknown)).sourceLabels).toBeNull();
 
+    // The token's own incident list carries the same labels.
+    for (const [tokenId, ids] of [
+      [token, [fromScanner, fromCorp, fromMapped, fromV6]],
+      [agentToken, [fromUnknown]],
+    ] as const) {
+      const res = await s.call("GET", `/api/v1/tokens/${tokenId}/incidents`);
+      expect(res.statusCode, res.body).toBe(200);
+      const rows = new Map((res.json() as { id: string; sourceLabels: SourceLabels | null }[]).map((r) => [r.id, r.sourceLabels]));
+      expect(rows.size).toBe(ids.length);
+      for (const id of ids) expect(rows.get(id), id).toEqual(list.get(id)?.sourceLabels);
+    }
+
     // Labels are read, not stored: an edit shows on the incidents at once.
     await s.call("PATCH", `/api/v1/known-networks/${scanners.id}`, { label: "red team" });
     expect((await s.incidentDetail(fromScanner)).sourceLabels?.network?.label).toBe("red team");
