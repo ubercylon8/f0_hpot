@@ -1,6 +1,6 @@
-import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { useSearchParams } from "react-router-dom";
-import { FileDown, Globe, Link2, Plus, Search, Trash2, Upload } from "lucide-react";
+import { FileDown, Globe, Link2, Plus, Search, Tags, Trash2, Upload } from "lucide-react";
 import { toast } from "sonner";
 import {
   api,
@@ -8,14 +8,14 @@ import {
   downloadCloudFile,
   downloadFile,
   StepUpRequiredError,
+  UnauthorizedError,
   type AgentRow,
   type Incident,
   type TokenArtifact,
   type TokenDetail,
   type TokenFileRow,
-  type TokenRow,
+  type TokenMetaFields,
 } from "../api.js";
-import { usePoll } from "@/lib/use-poll";
 import { Can, useSession } from "@/lib/session";
 import { TOKEN_TYPES, tokenFields } from "@/lib/token-types";
 import { incidentSummary } from "@/lib/incident";
@@ -49,8 +49,25 @@ import {
   watchedBy,
   type AdForm,
 } from "@/lib/directory";
-import { isDirectoryTokenType } from "@f0/deception-shared";
+import {
+  isDirectoryTokenType,
+  TOKEN_BULK_TAGS_MAX_IDS,
+  TOKEN_LIST_PAGE_MAX,
+  TOKEN_OWNER_MAX,
+  TOKEN_PLACEMENT_MAX,
+  type TokenListRow,
+} from "@f0/deception-shared";
+import {
+  collectPages,
+  dayToIso,
+  localDay,
+  parseTagInput,
+  reviewLabel,
+  tokenFiltersFromParams,
+  tokenFiltersToQuery,
+} from "@/lib/organisation";
 import { PageHeader } from "@/components/layout/PageHeader";
+import { ClampedText } from "@/components/ClampedText";
 import { CopyButton } from "@/components/CopyButton";
 import { SeverityBadge } from "@/components/SeverityBadge";
 import { useStepUp } from "@/components/StepUpDialog";
@@ -93,6 +110,8 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { Separator } from "@/components/ui/separator";
+import { Switch } from "@/components/ui/switch";
+import { Textarea } from "@/components/ui/textarea";
 
 function StatusBadge({ status }: { status: string }) {
   if (status === "active") return <Badge variant="accent">active</Badge>;
@@ -104,6 +123,112 @@ function ArtifactIcon({ kind }: { kind: string }) {
   if (kind === "file_download") return <FileDown className="h-3.5 w-3.5 text-muted" />;
   if (kind === "hostname") return <Globe className="h-3.5 w-3.5 text-muted" />;
   return <Link2 className="h-3.5 w-3.5 text-muted" />;
+}
+
+/** A token's tags, each a chip; operator text, shown inert. */
+function TagChips({ tags }: { tags: readonly string[] }) {
+  if (tags.length === 0) return null;
+  return (
+    <span className="inline-flex flex-wrap gap-1">
+      {tags.map((t) => (
+        <Badge key={t} variant="default" className="max-w-40 truncate font-mono" data-testid="token-tag">
+          <InertText value={t} />
+        </Badge>
+      ))}
+    </span>
+  );
+}
+
+/** Words beside the placement field, wherever it is edited. */
+const PLACEMENT_HINT = "where and how it was planted: never written into the token's files";
+
+/**
+ * The organising fields of a token as a form holds them: tags as typed, the
+ * review date as a picked day (`YYYY-MM-DD`, empty for none).
+ */
+interface MetaForm {
+  tags: string;
+  owner: string;
+  placement: string;
+  reviewDay: string;
+}
+
+const EMPTY_META_FORM: MetaForm = { tags: "", owner: "", placement: "", reviewDay: "" };
+
+/** Tags, owner, placement and review date fields (create dialog and drawer). */
+function MetaFields({ form, onChange, readOnly = false }: { form: MetaForm; onChange: (f: MetaForm) => void; readOnly?: boolean }) {
+  const base = useId();
+  const tags = parseTagInput(form.tags);
+  const set = (patch: Partial<MetaForm>) => onChange({ ...form, ...patch });
+  return (
+    <div className="space-y-3">
+      <div className="space-y-1.5">
+        <Label htmlFor={`${base}-tags`}>Tags</Label>
+        <Input
+          id={`${base}-tags`}
+          placeholder="prod, finance"
+          value={form.tags}
+          readOnly={readOnly}
+          spellCheck={false}
+          autoComplete="off"
+          aria-invalid={tags.error !== null ? true : undefined}
+          aria-describedby={`${base}-tags-hint`}
+          onChange={(e) => set({ tags: e.target.value })}
+          className="font-mono text-xs"
+        />
+        <p id={`${base}-tags-hint`} className={tags.error !== null ? "text-xs text-danger" : "text-xs text-faint"}>
+          {tags.error ?? "separated by commas or spaces; a-z 0-9 . _ -, at most 16"}
+        </p>
+      </div>
+      <div className="space-y-1.5">
+        <Label htmlFor={`${base}-owner`}>Owner</Label>
+        <Input
+          id={`${base}-owner`}
+          placeholder="who answers for it"
+          maxLength={TOKEN_OWNER_MAX}
+          value={form.owner}
+          readOnly={readOnly}
+          onChange={(e) => set({ owner: e.target.value })}
+        />
+      </div>
+      <div className="space-y-1.5">
+        <Label htmlFor={`${base}-placement`}>Placement</Label>
+        <Textarea
+          id={`${base}-placement`}
+          rows={2}
+          maxLength={TOKEN_PLACEMENT_MAX}
+          value={form.placement}
+          readOnly={readOnly}
+          aria-describedby={`${base}-placement-hint`}
+          onChange={(e) => set({ placement: e.target.value })}
+          className="text-xs"
+        />
+        <p id={`${base}-placement-hint`} className="text-xs text-faint">
+          {PLACEMENT_HINT}
+        </p>
+      </div>
+      <div className="space-y-1.5">
+        <Label htmlFor={`${base}-review`}>Review date</Label>
+        <Input
+          id={`${base}-review`}
+          type="date"
+          value={form.reviewDay}
+          readOnly={readOnly}
+          onChange={(e) => set({ reviewDay: e.target.value })}
+          className="w-48"
+        />
+        <p className="text-xs text-faint">optional: the channels that take system alerts are told when an active token reaches it</p>
+      </div>
+    </div>
+  );
+}
+
+/** Why a MetaForm cannot be sent, or null. */
+function metaFormError(form: MetaForm): string | null {
+  const tags = parseTagInput(form.tags);
+  if (tags.error !== null) return `Tags: ${tags.error}`;
+  if (form.reviewDay !== "" && dayToIso(form.reviewDay) === null) return "Review date: not a date";
+  return null;
 }
 
 /** Artifact rows with copy/download affordances (create dialog + drawer). */
@@ -180,6 +305,7 @@ function CreateTokenDialog({
   const [cmdName, setCmdName] = useState("ifconfig");
   const [filename, setFilename] = useState("");
   const [ad, setAd] = useState<AdForm>(EMPTY_AD_FORM);
+  const [meta, setMeta] = useState<MetaForm>(EMPTY_META_FORM);
   const [busy, setBusy] = useState(false);
   const blockedId = useId();
   const [created, setCreated] = useState<{
@@ -197,12 +323,15 @@ function CreateTokenDialog({
     setDecoyPath("");
     setFilename("");
     setAd(EMPTY_AD_FORM);
+    setMeta(EMPTY_META_FORM);
   }
 
   const adIssues = isDirectoryTokenType(type) ? adFormIssues(ad) : {};
   const adBlocked = Object.keys(adIssues).length > 0;
   // Said beside the button: an empty required field marks nothing until it holds something.
   const adReason = isDirectoryTokenType(type) ? adBlockedReason(ad) : null;
+  const metaError = metaFormError(meta);
+  const blockedReason = adReason ?? metaError;
 
   async function create() {
     const config: Record<string, unknown> = {};
@@ -216,9 +345,16 @@ function CreateTokenDialog({
     if (tokenFields(type).includes("filename") && filename.trim()) {
       config["filename"] = filename.trim();
     }
+    const fields: TokenMetaFields = {};
+    const tags = parseTagInput(meta.tags).tags;
+    if (tags.length > 0) fields.tags = tags;
+    if (meta.owner.trim() !== "") fields.owner = meta.owner.trim();
+    if (meta.placement.trim() !== "") fields.placement = meta.placement.trim();
+    const reviewAt = dayToIso(meta.reviewDay);
+    if (reviewAt !== null) fields.reviewAt = reviewAt;
     setBusy(true);
     try {
-      const t = await api.createToken(type, memo || undefined, config);
+      const t = await api.createToken(type, memo || undefined, config, fields);
       setCreated({ id: t.id, artifacts: t.artifacts ?? [], files: t.files ?? [] });
       toast.success(`Token ${t.id} created`);
       onCreated();
@@ -236,7 +372,7 @@ function CreateTokenDialog({
 
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
-      <DialogContent>
+      <DialogContent className="max-h-[90vh] overflow-y-auto">
         {created === null ? (
           <>
             <DialogHeader>
@@ -332,22 +468,23 @@ function CreateTokenDialog({
               <div className="space-y-1.5">
                 <Label>Memo (optional)</Label>
                 <Input
-                  placeholder="where this is planted"
+                  placeholder="a short note"
                   value={memo}
                   onChange={(e) => setMemo(e.target.value)}
                 />
               </div>
+              <MetaFields form={meta} onChange={setMeta} />
             </div>
             <DialogFooter className="items-center">
-              {adReason !== null && (
+              {blockedReason !== null && (
                 <p id={blockedId} className="text-xs text-faint">
-                  {adReason}
+                  {blockedReason}
                 </p>
               )}
               <Button
                 onClick={() => void create()}
-                disabled={busy || adBlocked}
-                aria-describedby={adReason !== null ? blockedId : undefined}
+                disabled={busy || adBlocked || metaError !== null}
+                aria-describedby={blockedReason !== null ? blockedId : undefined}
               >
                 {busy ? "creating…" : "Create token"}
               </Button>
@@ -874,6 +1011,96 @@ function AdAccountCard({ token }: { token: TokenDetail }) {
   );
 }
 
+/** A token's fields as the Organisation card's form starts them. */
+function metaFormOf(t: TokenDetail): MetaForm {
+  return {
+    tags: (t.tags ?? []).join(", "),
+    owner: t.owner ?? "",
+    placement: t.placement ?? "",
+    reviewDay: t.reviewAt ? localDay(t.reviewAt) : "",
+  };
+}
+
+/**
+ * The drawer's Organisation card: tags, owner, placement and review date,
+ * edited with tokens:write (only the fields changed are sent), read by
+ * every role. Every value is operator text: shown inert.
+ */
+function OrganisationCard({ token, onSaved }: { token: TokenDetail; onSaved: () => void }) {
+  const { can } = useSession();
+  const canWrite = can("tokens:write");
+  const [form, setForm] = useState<MetaForm>(() => metaFormOf(token));
+  const [busy, setBusy] = useState(false);
+  const [refused, setRefused] = useState<string | null>(null);
+  const initial = metaFormOf(token);
+  useEffect(() => {
+    setForm(metaFormOf(token));
+    setRefused(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [token.id, token.tags?.join(","), token.owner, token.placement, token.reviewAt]);
+  const review = reviewLabel(token.reviewAt ?? null, Date.now());
+  const error = metaFormError(form);
+
+  const patch: TokenMetaFields = {};
+  if (parseTagInput(form.tags).tags.join(",") !== (token.tags ?? []).join(",")) patch.tags = parseTagInput(form.tags).tags;
+  if (form.owner.trim() !== initial.owner) patch.owner = form.owner.trim() === "" ? null : form.owner.trim();
+  if (form.placement.trim() !== initial.placement) patch.placement = form.placement.trim() === "" ? null : form.placement.trim();
+  if (form.reviewDay !== initial.reviewDay) patch.reviewAt = form.reviewDay === "" ? null : dayToIso(form.reviewDay);
+  const changed = Object.keys(patch).length > 0;
+
+  async function save() {
+    setBusy(true);
+    setRefused(null);
+    try {
+      await api.patchTokenMeta(token.id, patch);
+      toast.success("organisation saved");
+      onSaved();
+    } catch (err) {
+      setRefused(err instanceof ApiError ? err.detail : err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="space-y-2" data-testid="token-organisation">
+      <h3 className="text-xs font-medium uppercase tracking-wider text-faint">Organisation</h3>
+      <div className="space-y-3 rounded-md border border-border bg-background p-3 text-xs">
+        {review !== null && (
+          <p className={review.due && token.status === "active" ? "text-warning" : "text-muted"} data-testid="token-review">
+            {review.text}
+          </p>
+        )}
+        {canWrite ? (
+          <>
+            <MetaFields form={form} onChange={setForm} />
+            <div className="flex flex-wrap items-center gap-2">
+              <Button size="sm" variant="outline" disabled={busy || !changed || error !== null} onClick={() => void save()}>
+                {busy ? "saving…" : "save"}
+              </Button>
+              {error !== null && <span className="text-danger">{error}</span>}
+            </div>
+            {refused !== null && (
+              <p role="alert" className="text-danger wrap-anywhere">
+                Not saved: <InertText value={refused} />
+              </p>
+            )}
+          </>
+        ) : (
+          <dl className="grid grid-cols-[6rem_1fr] gap-x-3 gap-y-1.5">
+            <dt className="text-faint">Tags</dt>
+            <dd>{(token.tags ?? []).length > 0 ? <TagChips tags={token.tags ?? []} /> : "—"}</dd>
+            <dt className="text-faint">Owner</dt>
+            <dd className="min-w-0 wrap-anywhere">{token.owner ? <InertText value={token.owner} /> : "—"}</dd>
+            <dt className="text-faint">Placement</dt>
+            <dd className="min-w-0">{token.placement ? <ClampedText value={token.placement} /> : "—"}</dd>
+          </dl>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function TokenDrawer({
   tokenId,
   onClose,
@@ -940,7 +1167,7 @@ function TokenDrawer({
               <div className="space-y-2">
                 <div className="flex gap-2">
                   <Input
-                    placeholder="memo — where is this planted?"
+                    placeholder="memo — a short note"
                     value={memo}
                     onChange={(e) => setMemo(e.target.value)}
                     readOnly={!can("tokens:write")}
@@ -963,6 +1190,8 @@ function TokenDrawer({
                   created {new Date(detail.createdAt).toLocaleString()} · {detail.hitCount ?? 0} hit(s)
                 </p>
               </div>
+
+              <OrganisationCard token={detail} onSaved={() => { refresh(); onChanged(); }} />
 
               <div className="space-y-2">
                 <h3 className="text-xs font-medium uppercase tracking-wider text-faint">Artifacts</h3>
@@ -1066,37 +1295,230 @@ function TokenDrawer({
   );
 }
 
+/** Rows a page of the token list shows at first, and adds on "load more". */
+const TOKEN_PAGE = 100;
+
+/**
+ * The filtered token list, read a page at a time: the first page when the
+ * filters change, the next on `loadMore` (by its cursor), and every 15
+ * seconds (or on `reload`) as many rows as are shown, read again from the
+ * start. An answer that arrives after a newer request was made is dropped.
+ */
+function useTokenPages(query: Record<string, string | string[]>) {
+  const key = JSON.stringify(query);
+  const [rows, setRows] = useState<TokenListRow[] | null>(null);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [total, setTotal] = useState(0);
+  const [error, setError] = useState<string | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const generation = useRef(0);
+  const shown = useRef(0);
+  const queryRef = useRef(query);
+  queryRef.current = query;
+
+  const fail = (err: unknown) => {
+    if (!(err instanceof UnauthorizedError)) setError(err instanceof Error ? err.message : String(err));
+  };
+
+  const reload = useCallback(async () => {
+    const mine = ++generation.current;
+    try {
+      const r = await collectPages(
+        (limit, cursor) =>
+          api.listTokensPage({ ...queryRef.current, limit: String(limit), ...(cursor !== null ? { cursor } : {}) }),
+        (p) => p.tokens,
+        Math.max(TOKEN_PAGE, shown.current),
+        TOKEN_LIST_PAGE_MAX,
+      );
+      if (mine !== generation.current) return;
+      shown.current = r.items.length;
+      setRows(r.items);
+      setNextCursor(r.nextCursor);
+      setTotal(r.last.total);
+      setError(null);
+    } catch (err) {
+      if (mine === generation.current) fail(err);
+    }
+  }, []);
+
+  async function loadMore() {
+    if (nextCursor === null || rows === null) return;
+    const mine = ++generation.current;
+    setLoadingMore(true);
+    try {
+      const page = await api.listTokensPage({ ...query, limit: String(TOKEN_PAGE), cursor: nextCursor });
+      if (mine !== generation.current) return;
+      const next = [...rows, ...page.tokens];
+      shown.current = next.length;
+      setRows(next);
+      setNextCursor(page.nextCursor);
+      setTotal(page.total);
+      setError(null);
+    } catch (err) {
+      if (mine === generation.current) fail(err);
+    } finally {
+      setLoadingMore(false);
+    }
+  }
+
+  // New filters: from the first page again.
+  useEffect(() => {
+    shown.current = 0;
+    setRows(null);
+    setNextCursor(null);
+    void reload();
+    const timer = setInterval(() => void reload(), 15_000);
+    return () => clearInterval(timer);
+  }, [key, reload]);
+
+  return { rows, nextCursor, total, error, loadingMore, reload, loadMore };
+}
+
+/** "add tags…" / "remove tags…" on the selected tokens. */
+function BulkTagsDialog({
+  mode,
+  ids,
+  onClose,
+  onDone,
+}: {
+  mode: "add" | "remove" | null;
+  ids: readonly string[];
+  onClose: () => void;
+  onDone: () => void;
+}) {
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [refused, setRefused] = useState<string | null>(null);
+  const parsed = parseTagInput(text);
+  const tooMany = ids.length > TOKEN_BULK_TAGS_MAX_IDS;
+  useEffect(() => {
+    setText("");
+    setRefused(null);
+  }, [mode]);
+
+  async function apply() {
+    if (mode === null) return;
+    setBusy(true);
+    setRefused(null);
+    try {
+      const r = await api.bulkTagTokens([...ids], mode === "add" ? parsed.tags : [], mode === "remove" ? parsed.tags : []);
+      toast.success(`${r.updated} token(s) changed`);
+      onDone();
+      onClose();
+    } catch (err) {
+      // The API's words: too_many_tags names the tokens and says nothing changed.
+      setRefused(err instanceof ApiError ? err.detail : err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Dialog open={mode !== null} onOpenChange={(o) => !o && onClose()}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>{mode === "remove" ? "Remove tags" : "Add tags"}</DialogTitle>
+          <DialogDescription>
+            {mode === "remove" ? "From" : "To"} the {ids.length} selected token{ids.length === 1 ? "" : "s"}. A token carries at
+            most 16 tags.
+          </DialogDescription>
+        </DialogHeader>
+        <div className="space-y-1.5">
+          <Label htmlFor="bulk-tags">Tags</Label>
+          <Input
+            id="bulk-tags"
+            placeholder="prod, finance"
+            value={text}
+            spellCheck={false}
+            autoComplete="off"
+            aria-invalid={parsed.error !== null ? true : undefined}
+            onChange={(e) => setText(e.target.value)}
+            className="font-mono text-xs"
+          />
+          {parsed.error !== null && <p className="text-xs text-danger">{parsed.error}</p>}
+          {tooMany && (
+            <p className="text-xs text-danger">At most {TOKEN_BULK_TAGS_MAX_IDS} tokens at once: select fewer.</p>
+          )}
+          {refused !== null && (
+            <p role="alert" data-testid="bulk-tags-refused" className="text-xs text-danger wrap-anywhere">
+              <InertText value={refused} />
+            </p>
+          )}
+        </div>
+        <DialogFooter>
+          <Button
+            onClick={() => void apply()}
+            disabled={busy || tooMany || parsed.error !== null || parsed.tags.length === 0}
+          >
+            {busy ? "saving…" : mode === "remove" ? "Remove tags" : "Add tags"}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 export function TokensPage() {
-  const { data: tokens, error, loading, reload } = usePoll<TokenRow[]>(() => api.listTokens());
-  const [search, setSearch] = useState("");
-  const [statusFilter, setStatusFilter] = useState("all");
+  const [searchParams, setSearchParams] = useSearchParams();
+  // Filters, read from the address once and mirrored back into it.
+  const [initial] = useState(() => tokenFiltersFromParams(searchParams));
+  const [type, setType] = useState(initial.type);
+  const [status, setStatus] = useState(initial.status);
+  const [tagText, setTagText] = useState(initial.tags.join(" "));
+  const [ownerText, setOwnerText] = useState(initial.owner);
+  const [searchText, setSearchText] = useState(initial.q);
+  const [reviewDue, setReviewDue] = useState(initial.reviewDue);
+  const [owner, setOwner] = useState(initial.owner);
+  const [q, setQ] = useState(initial.q);
+  const tagFilter = parseTagInput(tagText);
+  const [tags, setTags] = useState(initial.tags);
+  // Typed filters are applied once typing pauses; a tag list that is not one waits.
+  useEffect(() => {
+    const t = setTimeout(() => {
+      setOwner(ownerText.trim());
+      setQ(searchText.trim());
+      if (tagFilter.error === null && tagFilter.tags.join(",") !== tags.join(",")) setTags(tagFilter.tags);
+    }, 300);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ownerText, searchText, tagText]);
+
+  const query = tokenFiltersToQuery({ type, status, tags, owner, q, reviewDue });
+  const queryKey = JSON.stringify(query);
+  const { rows, nextCursor, total, error, loadingMore, reload, loadMore } = useTokenPages(query);
+
+  useEffect(() => {
+    const next = new URLSearchParams();
+    // The drawer's deep link stays.
+    const id = searchParams.get("id");
+    if (id !== null) next.set("id", id);
+    for (const [k, v] of Object.entries(query)) for (const one of typeof v === "string" ? [v] : v) next.append(k, one);
+    if (next.toString() !== searchParams.toString()) setSearchParams(next, { replace: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [queryKey]);
+
   const [createOpen, setCreateOpen] = useState(false);
-  const [searchParams] = useSearchParams();
   // Deep link: /tokens?id=<id> opens that token's drawer.
   const [selected, setSelected] = useState<string | null>(() => searchParams.get("id"));
   const [checked, setChecked] = useState<ReadonlySet<string>>(new Set());
   const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
   const [bulkBusy, setBulkBusy] = useState(false);
+  const [tagMode, setTagMode] = useState<"add" | "remove" | null>(null);
   const { can } = useSession();
   const canWrite = can("tokens:write");
+  const list = rows ?? [];
+  const filtered = Object.keys(query).length > 0;
 
-  const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return (tokens ?? []).filter((t) => {
-      if (statusFilter !== "all" && t.status !== statusFilter) return false;
-      if (!q) return true;
-      return (
-        t.id.toLowerCase().includes(q) ||
-        t.type.toLowerCase().includes(q) ||
-        (t.memo ?? "").toLowerCase().includes(q)
-      );
-    });
-  }, [tokens, search, statusFilter]);
+  // Other filters, other tokens: a selection never acts on rows no longer shown.
+  useEffect(() => {
+    setChecked(new Set());
+    setConfirmBulkDelete(false);
+  }, [queryKey]);
 
-  const allChecked = filtered.length > 0 && filtered.every((t) => checked.has(t.id));
+  const allChecked = list.length > 0 && list.every((t) => checked.has(t.id));
 
   function toggleAll() {
-    setChecked(allChecked ? new Set() : new Set(filtered.map((t) => t.id)));
+    setChecked(allChecked ? new Set() : new Set(list.map((t) => t.id)));
     setConfirmBulkDelete(false);
   }
 
@@ -1137,21 +1559,35 @@ export function TokensPage() {
           </Button>
         </Can>
       </PageHeader>
-      {error && <p className="text-sm text-danger">{error}</p>}
+      {error && <p className="text-sm text-danger wrap-anywhere"><InertText value={error} /></p>}
 
       <div className="flex flex-wrap items-center gap-3">
         <div className="relative min-w-64 flex-1">
           <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-faint" />
           <Input
             id="page-search"
-            placeholder="search id, type, or memo…"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
+            placeholder="search id, memo, owner or placement…"
+            value={searchText}
+            maxLength={200}
+            onChange={(e) => setSearchText(e.target.value)}
             className="pl-9"
           />
         </div>
-        <Select value={statusFilter} onValueChange={setStatusFilter}>
-          <SelectTrigger className="w-40">
+        <Select value={type} onValueChange={setType}>
+          <SelectTrigger className="w-44" aria-label="Token type">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all">all types</SelectItem>
+            {TOKEN_TYPES.map((t) => (
+              <SelectItem key={t.id} value={t.id}>
+                {t.label}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+        <Select value={status} onValueChange={setStatus}>
+          <SelectTrigger className="w-40" aria-label="Status">
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -1162,10 +1598,44 @@ export function TokensPage() {
           </SelectContent>
         </Select>
       </div>
+      <div className="flex flex-wrap items-start gap-3">
+        <div className="w-64 space-y-1">
+          <Input
+            aria-label="Tags (every one must match)"
+            placeholder="tags: every one must match"
+            value={tagText}
+            spellCheck={false}
+            autoComplete="off"
+            aria-invalid={tagFilter.error !== null ? true : undefined}
+            onChange={(e) => setTagText(e.target.value)}
+            className="font-mono text-xs"
+          />
+          {tagFilter.error !== null && <p className="text-xs text-danger">{tagFilter.error}</p>}
+        </div>
+        <Input
+          aria-label="Owner"
+          placeholder="owner"
+          value={ownerText}
+          maxLength={TOKEN_OWNER_MAX}
+          onChange={(e) => setOwnerText(e.target.value)}
+          className="w-48"
+        />
+        <label className="flex h-9 items-center gap-2 text-xs text-muted">
+          <Switch checked={reviewDue} onCheckedChange={setReviewDue} aria-label="review due" />
+          review due
+        </label>
+      </div>
 
       {canWrite && checked.size > 0 && (
-        <Card className="flex items-center gap-3 p-3">
+        <Card className="flex flex-wrap items-center gap-3 p-3">
           <span className="text-sm font-medium">{checked.size} selected</span>
+          <Button variant="outline" size="sm" disabled={bulkBusy} onClick={() => setTagMode("add")}>
+            <Tags className="h-3.5 w-3.5" />
+            add tags…
+          </Button>
+          <Button variant="outline" size="sm" disabled={bulkBusy} onClick={() => setTagMode("remove")}>
+            remove tags…
+          </Button>
           <Button
             variant="outline"
             size="sm"
@@ -1214,6 +1684,7 @@ export function TokensPage() {
                 <TableHead className="w-8">
                   <input
                     type="checkbox"
+                    aria-label="select every token shown"
                     className="h-3.5 w-3.5 accent-accent"
                     checked={allChecked}
                     onChange={toggleAll}
@@ -1223,18 +1694,20 @@ export function TokensPage() {
               <TableHead>Token ID</TableHead>
               <TableHead>Type</TableHead>
               <TableHead>Memo</TableHead>
+              <TableHead>Tags and owner</TableHead>
               <TableHead>Hits</TableHead>
               <TableHead>Status</TableHead>
               <TableHead>Created</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
-            {filtered.map((t) => (
-              <TableRow key={t.id} className="cursor-pointer" onClick={() => setSelected(t.id)}>
+            {list.map((t) => (
+              <TableRow key={t.id} className="cursor-pointer" onClick={() => setSelected(t.id)} data-testid="token-row">
                 {canWrite && (
                   <TableCell onClick={(e) => e.stopPropagation()}>
                     <input
                       type="checkbox"
+                      aria-label={`select ${t.id}`}
                       className="h-3.5 w-3.5 accent-accent"
                       checked={checked.has(t.id)}
                       onChange={() => toggleOne(t.id)}
@@ -1248,21 +1721,50 @@ export function TokensPage() {
                 <TableCell className="max-w-56 truncate text-muted">
                   <InertText value={t.memo ?? "—"} />
                 </TableCell>
+                <TableCell className="max-w-72">
+                  <div className="space-y-1">
+                    <TagChips tags={t.tags} />
+                    {t.owner !== null && (
+                      <div className="truncate text-xs text-muted" data-testid="token-owner">
+                        <InertText value={t.owner} />
+                      </div>
+                    )}
+                  </div>
+                </TableCell>
                 <TableCell className={t.hitCount ? "font-medium text-accent" : "text-faint"}>
-                  {t.hitCount ?? 0}
+                  {t.hitCount}
                 </TableCell>
                 <TableCell>
-                  <StatusBadge status={t.status} />
+                  <div className="flex flex-wrap items-center gap-1">
+                    <StatusBadge status={t.status} />
+                    {t.reviewDue && (
+                      <Badge variant="medium" data-testid="review-due" title={t.reviewAt ? `review date ${localDay(t.reviewAt)}` : undefined}>
+                        review due
+                      </Badge>
+                    )}
+                  </div>
                 </TableCell>
                 <TableCell className="text-muted">{new Date(t.createdAt).toLocaleString()}</TableCell>
               </TableRow>
             ))}
           </TableBody>
         </Table>
-        {filtered.length === 0 && (
+        {list.length === 0 && (
           <p className="p-5 text-sm text-faint">
-            {loading && !tokens ? "Loading tokens…" : (tokens ?? []).length === 0 ? "No tokens yet — create one." : "No tokens match the filter."}
+            {rows === null ? "Loading tokens…" : filtered ? "No tokens match the filter." : "No tokens yet — create one."}
           </p>
+        )}
+        {rows !== null && list.length > 0 && (
+          <div className="flex items-center gap-3 border-t border-border p-3 text-xs text-faint">
+            <span data-testid="token-count">
+              showing {list.length} of {total}
+            </span>
+            {nextCursor !== null && (
+              <Button variant="outline" size="sm" disabled={loadingMore} onClick={() => void loadMore()}>
+                {loadingMore ? "loading…" : "load more"}
+              </Button>
+            )}
+          </div>
         )}
       </Card>
 
@@ -1275,6 +1777,12 @@ export function TokensPage() {
         tokenId={selected}
         onClose={() => setSelected(null)}
         onChanged={() => void reload()}
+      />
+      <BulkTagsDialog
+        mode={tagMode}
+        ids={[...checked]}
+        onClose={() => setTagMode(null)}
+        onDone={() => void reload()}
       />
     </section>
   );
