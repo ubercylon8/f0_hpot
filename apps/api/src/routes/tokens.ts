@@ -1013,7 +1013,7 @@ export function registerTokenRoutes(
       // reports are refused before the binding check (decision 10).
       if (agentId !== null && db.select({ approval: agents.approval }).from(agents).where(eq(agents.id, agentId)).get()?.approval === "pending") {
         pendingReportRefused(request.log, now());
-        request.audit.unrecordedRefusal = true;
+        request.audit.unrecordedRefusal = "agent_pending";
         return reply.code(403).send({ error: "agent_pending", message: "this agent waits for approval in the console" });
       }
       const token =

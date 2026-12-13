@@ -3,6 +3,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import { randomBytes } from "node:crypto";
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { dirname, join, relative } from "node:path";
+import { fileURLToPath } from "node:url";
 import { Writable } from "node:stream";
 import type Database from "better-sqlite3";
 import { asc, eq } from "drizzle-orm";
@@ -15,7 +18,7 @@ import { getBreadcrumb } from "./breadcrumbs/store.js";
 import { agentDeployments, alerts, auditLog, enrollmentTokens } from "./db/schema.js";
 import { createEnrollmentToken, enrollApprovalFromEnv, setEnrollmentTokenApproval } from "./enrollment.js";
 import { buildServer } from "./server.js";
-import { agentEvent, agentFixture, bearer, makeKey, putSensors, type AgentFixture } from "./test-helpers.js";
+import { agentEvent, agentFixture, bearer, makeKey, putSensors, stripComments, type AgentFixture } from "./test-helpers.js";
 
 // Enrolment approval: an agent enrolled (or re-enrolled) under a token that
 // requires approval is pending, and is given nothing until an agents:write
@@ -621,5 +624,27 @@ describe("a pending agent is given nothing", () => {
     const later = new AgentMonitor(s.db, { maxAgeHours: 24, now: () => t1 });
     later.enrollPending(ids[10] ?? "", "inv-10", "198.51.100.9", t1 + HOUR);
     expect(subjects()).toEqual([...Array.from({ length: 10 }, (_, i) => `inv-${i}`), "inv-10"]);
+  });
+});
+
+describe("the unaudited refusal", () => {
+  it("routes/tokens.ts alone sets request.audit.unrecordedRefusal", () => {
+    const src = dirname(fileURLToPath(import.meta.url));
+    const setters: string[] = [];
+    const walk = (d: string) => {
+      for (const name of readdirSync(d)) {
+        const p = join(d, name);
+        if (statSync(p).isDirectory()) walk(p);
+        else if (p.endsWith(".ts") && !p.endsWith(".test.ts") && /\bunrecordedRefusal\s*[:=]/.test(stripComments(readFileSync(p, "utf8"))))
+          setters.push(relative(src, p));
+      }
+    };
+    walk(src);
+    // audit.ts compares it (`=== "agent_pending"`, checked below to be no assignment); tokens.ts sets it.
+    expect(setters.sort()).toEqual(["audit.ts", "routes/tokens.ts"]);
+    const tokens = stripComments(readFileSync(join(src, "routes/tokens.ts"), "utf8"));
+    expect(tokens.match(/\bunrecordedRefusal\b/g)).toHaveLength(1);
+    const audit = stripComments(readFileSync(join(src, "audit.ts"), "utf8"));
+    expect(audit.match(/\bunrecordedRefusal\s*=(?!=)/g)).toBeNull();
   });
 });
