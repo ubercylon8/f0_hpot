@@ -264,9 +264,11 @@ sets a random password that is never shown and prints the new object's
 GUID: keep it, `remove-account.ps1 -ObjectGuid <GUID>` needs it, and
 deletes only that object, and only when its name is the decoy's. Then list
 the token in the `winlog` sensor of an agent on every domain controller
-(section 4). A ticket requested for it, or a logon or NTLM validation as
-it that succeeds, is a **high** incident, one that fails **medium**;
-never critical. The platform creates nothing in your directory: run the
+(section 4). A ticket-granting ticket issued for it, a service ticket
+requested for it, and a logon or NTLM validation as it that succeeds are
+**high** incidents; a failed ticket-granting ticket request,
+pre-authentication, logon or NTLM validation is **medium**; never
+critical. The platform creates nothing in your directory: run the
 remove script when you delete the token. What each kind makes, the events
 and the audit policy the controllers need are in
 [`docs/TOKEN-TYPES.md`](TOKEN-TYPES.md#ad_account) and
