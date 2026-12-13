@@ -78,6 +78,24 @@ jobs:
           [ "$(printf '%s\n' "$out" | sed -n 1p)" = "version $VERSION" ] || { echo "binary version differs from the tag" >&2; exit 1; }
           [ "$(printf '%s\n' "$out" | sed -n 2p)" = "update-key $F0_RELEASE_PUB_FP" ] || { echo "embedded update key does not match the signing key" >&2; exit 1; }
 
+      # nfpm v2.49.2 needs Go 1.27.4, and setup-go sets GOTOOLCHAIN=local:
+      # this install names its toolchain, which the go command fetches and
+      # checks against the Go checksum database, as it does nfpm itself.
+      - name: Install nfpm
+        run: GOTOOLCHAIN=go1.27.4 GOBIN="$RUNNER_TEMP/nfpm" go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.2
+
+      # The deb and rpm packages wrap the binaries just built, byte for byte,
+      # as bin/f0-deception-agent-<version>-linux-<arch>.<deb|rpm>. They are
+      # built before signing so that every later step's
+      # f0-deception-agent-* glob takes them: the signed manifest, SHA256SUMS,
+      # the provenance attestation and the release. bin/.version, which
+      # `make packages` checks, matches none of those globs.
+      - name: Build the deb and rpm packages
+        working-directory: agent
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: make packages VERSION="$VERSION" NFPM="$RUNNER_TEMP/nfpm/nfpm"
+
       - name: Sign release manifest
         working-directory: agent
         env:
@@ -121,6 +139,17 @@ jobs:
           upload-artifact: false
           upload-release-assets: false
 
+      # What is published: each deb and rpm (named by its file), and the Go
+      # modules of each binary.
+      - name: Generate SBOM of the release files
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56  # v0.24.4
+        with:
+          path: agent/bin
+          format: spdx-json
+          output-file: f0-deception-agent-packages.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
       - name: Package
         working-directory: agent
         env:
@@ -132,10 +161,17 @@ jobs:
           tar -czf "f0-deception-agent-$VERSION-linux-amd64.tar.gz" \
             -C bin f0-deception-agent-linux-amd64 release-manifest.json
 
-      - name: Check the SBOM exists
+      - name: Check the SBOMs exist
         shell: bash
         run: |
-          [ -s f0-deception-agent.spdx.json ] || { echo "SBOM f0-deception-agent.spdx.json is missing or empty" >&2; exit 1; }
+          for sbom in f0-deception-agent.spdx.json f0-deception-agent-packages.spdx.json; do
+            [ -s "$sbom" ] || { echo "SBOM $sbom is missing or empty" >&2; exit 1; }
+          done
+          # An unmatched glob stays literal, names nothing, and fails here.
+          for pkg in agent/bin/f0-deception-agent-*.deb agent/bin/f0-deception-agent-*.rpm; do
+            name=$(basename "$pkg")
+            grep -qF "/$name" f0-deception-agent-packages.spdx.json || { echo "f0-deception-agent-packages.spdx.json does not name $name" >&2; exit 1; }
+          done
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
@@ -157,3 +193,4 @@ jobs:
             agent/bin/release-manifest.json
             agent/bin/SHA256SUMS
             f0-deception-agent.spdx.json
+            f0-deception-agent-packages.spdx.json

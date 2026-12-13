@@ -140,9 +140,40 @@ jobs:
           hostwrite FuzzParseManifest
           TARGETS
 
+      # v0.0.0: `make packages` takes only a release-tag version, and the
+      # one `make release` recorded in bin/.version.
       - name: Cross-compile (all platforms)
-        run: make release
+        run: make release VERSION=v0.0.0
 
+      # nfpm v2.49.2 needs Go 1.27.4, and setup-go sets GOTOOLCHAIN=local:
+      # this install names its toolchain, which the go command fetches and
+      # checks against the Go checksum database, as it does nfpm itself.
+      - name: Install nfpm
+        run: GOTOOLCHAIN=go1.27.4 GOBIN="$RUNNER_TEMP/nfpm" go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.2
+
+      - name: Build the deb and rpm packages
+        run: make packages VERSION=v0.0.0 NFPM="$RUNNER_TEMP/nfpm/nfpm"
+
+      - name: Install rpm (to inspect the rpm packages)
+        run: sudo apt-get update && sudo apt-get install -y rpm rpm2cpio
+
+      # Control fields and file lists; fails on a file under
+      # /etc/f0-deception-agent, an enroll.env, or an enrolment value.
+      - name: Inspect the packages
+        run: sh packaging/inspect-packages.sh bin/f0-deception-agent-*.deb bin/f0-deception-agent-*.rpm
+
+      # Installs, upgrades, removes and purges in pinned images with no
+      # network. Every case applies to a deb, so a skipped one is a broken
+      # case; the rpm skips the deb-only ones.
+      - name: Test the packages in containers
+        shell: bash
+        run: |
+          sh packaging/test-in-container.sh bin/f0-deception-agent-0.0.0-linux-amd64.deb "" bin/f0-deception-agent-linux-amd64 | tee "$RUNNER_TEMP/deb-test.log"
+          grep -q ' passed, 0 skipped, 0 FAILED for ' "$RUNNER_TEMP/deb-test.log" || { echo "the deb test skipped a case" >&2; exit 1; }
+          sh packaging/test-in-container.sh bin/f0-deception-agent-0.0.0-linux-amd64.rpm "" bin/f0-deception-agent-linux-amd64
+
+      # agent/bin/ now holds the packages too; bin/.version stays out
+      # (hidden files are not uploaded).
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         with:
           name: agent-binaries
