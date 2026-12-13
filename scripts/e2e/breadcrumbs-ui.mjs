@@ -1016,7 +1016,7 @@ try {
     const captured = page.getByTestId("incident-captured");
     await captured.getByRole("button", { name: "Reveal", exact: true }).click();
     // This late in the suite the sign-in may be over 5 minutes old: the reveal then asks for the key.
-    await answerStepUp(page, KEY);
+    await answerStepUp(page, KEY, 5000);
     await captured.getByRole("button", { name: "copy", exact: true }).first().click();
     await captured.getByText("copied", { exact: true }).first().waitFor();
     await captured.getByRole("button", { name: "Hide", exact: true }).click();

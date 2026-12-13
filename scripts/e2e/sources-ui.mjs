@@ -166,12 +166,14 @@ try {
     await page.getByTestId("known-networks").getByRole("button", { name: "Add network", exact: true }).click();
     const add = page.getByRole("dialog", { name: "Add known network" });
     await add.getByLabel("Network", { exact: true }).fill("192.0.2.77/24");
-    await add.getByLabel("Label", { exact: true }).fill(`${NET_LABEL_PREFIX} host bits ${RUN}`);
+    const label = `${NET_LABEL_PREFIX} host bits ${RUN}`;
+    await add.getByLabel("Label", { exact: true }).fill(label);
     await textIs(add.getByTestId("network-cidr-issue"), "host bits are set: did you mean 192.0.2.0/24?");
     if (!(await add.getByRole("button", { name: "Add network", exact: true }).isDisabled())) throw new Error("Add network is enabled");
     await page.keyboard.press("Escape");
     await settle(page);
-    if ((await apiJson("/api/v1/known-networks")).some((n) => n.cidr.startsWith("192.0.2.0/24"))) throw new Error("the network was saved");
+    // This check's own label: another suite's or run's network on 192.0.2.0/24 is not this one.
+    if ((await apiJson("/api/v1/known-networks")).some((n) => n.label === label)) throw new Error("the network was saved");
   });
 
   await check("a suppression made with the 7-day pick is listed active, with its scope", async () => {

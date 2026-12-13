@@ -1066,6 +1066,7 @@ async function consoleUnderCsp() {
       ["/incidents", "Incidents"],
       ["/agents", "Agents"],
       ["/channels", "Alert Channels"],
+      ["/sources", "Sources"],
       ["/settings", "Settings"],
       ["/audit", "Audit log"],
     ];

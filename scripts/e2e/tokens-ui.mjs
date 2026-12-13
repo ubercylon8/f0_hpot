@@ -180,7 +180,7 @@ async function cloudCheck(page, provider) {
   }
   await section.getByRole("button", { name: "Download Terraform module" }).click();
   // A download is a reveal: asked for the key when the sign-in is over 5 minutes old.
-  await answerStepUp(page, KEY);
+  await answerStepUp(page, KEY, 5000);
   const moduleSaid = result.getByText(/^Downloaded main\.tf\.$/).or(result.getByRole("alert").filter({ hasText: ORIGIN_REFUSED }));
   await moduleSaid.first().waitFor();
   const originRefused = ORIGIN_REFUSED.test((await result.textContent()) ?? "");
@@ -233,7 +233,7 @@ async function cloudCheck(page, provider) {
 
     const dl = page.waitForEvent("download", { timeout: 10_000 });
     await section.getByRole("button", { name: "Download credentials file" }).click();
-    await answerStepUp(page, KEY);
+    await answerStepUp(page, KEY, 5000);
     const file = await dl;
     if (!nameMatches(key.file, file.suggestedFilename())) throw new Error(`credentials saved as ${file.suggestedFilename()}`);
     const body = await readFile(await file.path(), "utf8");
