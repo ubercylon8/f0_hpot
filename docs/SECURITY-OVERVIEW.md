@@ -1098,6 +1098,23 @@ So neither the one-time token nor the agent key crosses a network in
 clear. An agent enrolled over `http://` to another host before this rule
 keeps running, and logs a warning at each start.
 
+**Each flag once.** The URL rule reads `--server` after the command line
+is split, so it does not guard how the command line was built. The MSI's
+enrolment runs `--server "[SERVER]" --enroll-file "[ENROLL_TOKEN_FILE]"`
+as SYSTEM, and a `"` in either property closes its quoted argument and
+can append flags; Go's flag package keeps a repeated flag's last value,
+so an appended `--server` would win over `SERVER`. The guard is the
+agent's flag parser (`parseFlags`, `agent/main.go`): on every path it
+refuses a flag given twice, in any of its forms, and an argument that is
+neither a flag nor a flag's value, with one line that names the flag or
+the position, never a value, before it reads an enrol file or its state.
+Such an install fails (1603) and enrolls nothing. A flag the command
+line does not already hold can still be appended: `--enroll` is refused
+beside `--enroll-file`, but `--install`, `--uninstall` and `--version`
+are not. The properties take effect only in an install an administrator
+or SYSTEM runs ([Known limits](#known-limits)), so that is the
+administrator's own command, not a way past one.
+
 **The enrol file.** A package enrolls from a file the operator's tooling
 writes (`/etc/f0-deception-agent/enroll.env` for the deb and rpm, the file
 the MSI's `ENROLL_TOKEN_FILE` names), so the token is on no command line.
@@ -2524,7 +2541,7 @@ after the table names what has none. Run the API tests with
 | Every Semgrep rule can fail | `sh scripts/ci/semgrep-test.sh` (each rule's fixture through `semgrep --test`, then for each rule a violation written into a real directory it covers must fail the scan under that rule's id; a rule with no fixture or no canary fails the script) |
 | `SIGTERM` ends the API within 10 seconds with a clean database | `apps/api/src/shutdown.test.ts`: "SIGTERM ends the process within 10 seconds and leaves a clean database" |
 | The alert pipeline still survives outages, crashes and bursts | `node scripts/e2e/pipeline.mjs` (self-contained; 5 of 5) |
-| An enrollment goes to https or loopback only; the enrol file is refused when hostile or reachable by others; a packaged agent never updates itself and refuses `--install` and `--uninstall` | `agent/enrollserver_test.go`: `TestTheEnrolmentServerIsHTTPSOrLoopback`; `agent/enrollfile_test.go`: `TestReadEnrollFileRefusesAMalformedFile`, `TestReadEnrollFileRefusesAFileOthersMayReach`, `TestEnrollFileFlag`; `agent/main_test.go`: `TestAPackageManagedAgentNeverSelfUpdates`, `TestAPackageManagedAgentRefusesToInstallOrUninstall` |
+| An enrollment goes to https or loopback only; the enrol file is refused when hostile or reachable by others; a packaged agent never updates itself and refuses `--install` and `--uninstall` | `agent/enrollserver_test.go`: `TestTheEnrolmentServerIsHTTPSOrLoopback`; `agent/enrollfile_test.go`: `TestReadEnrollFileRefusesAMalformedFile`, `TestReadEnrollFileRefusesAFileOthersMayReach`, `TestEnrollFileFlag`; `agent/main_test.go`: `TestAPackageManagedAgentNeverSelfUpdates`, `TestAPackageManagedAgentRefusesToInstallOrUninstall`; a flag given twice or an argument that is not a flag is refused, naming no value: `agent/flags_test.go`: `TestTheAgentsInvocationsParse`, `TestAFlagGivenTwiceIsRefused`, `TestAnArgumentThatIsNotAFlagIsRefused`, `TestMainRefusesARepeatedFlagOrAnExtraArgument` |
 | No package carries a token, key, server address or enrollment command line, and each holds the release binary | from `agent/`: `sh packaging/in-container.sh inspect <packages>` (CI and the release) |
 | A deb and an rpm install, upgrade, remove and purge as documented, and leave the one-line installer's service alone | from `agent/`: `sh packaging/test-in-container.sh <package> "" <binary>` (CI: the amd64 deb and rpm, `systemctl` stubbed) |
 | The MSI enrolls only from its token file, rolls a failed enrollment back, and refuses the one-line installer's service | CI job `agent-msi` (`.github/workflows/ci.yml`, GitHub-hosted `windows-latest`) |

@@ -176,6 +176,15 @@ agent enrolled earlier over `http://` to another host keeps running and
 logs one warning at each start; enroll it again over https to end it
 (CHANGELOG, upgrade note 59).
 
+**Each flag once.** The agent refuses a command line that gives a flag
+twice (`--server`, `-server` and `--server=` are one flag) or holds an
+argument that is neither a flag nor a flag's value, such as `true` after
+a bool flag (write `--install`, or `--install=true`). It exits non-zero
+with one line that names the flag or the argument's position, never a
+value. Go's flag package would keep a repeated flag's last value, so a
+command line built from a value with a quote in it (the MSI's, below)
+could otherwise name a second server (CHANGELOG, upgrade note 61).
+
 The agent is also published as deb, rpm and MSI packages, which enroll
 from a file instead of a command line: see
 [Installing from a package](#installing-from-a-package).
@@ -474,7 +483,11 @@ unquoted path at its first space.
   enrolled marker (below), then registers and starts the service. The token is read from the file
   only, so it is on no command line and in no msiexec log; `SERVER` and
   the file's path are in the log. The file need not name the server; when
-  it does, it must be exactly `SERVER`.
+  it does, it must be exactly `SERVER`. Neither property may hold a `"`:
+  one closes its quoted argument and could append flags, and the agent
+  refuses a command line that gives a flag twice or holds an argument
+  that is not a flag (a second `--server` would otherwise win), so such
+  an install fails with 1603 and enrolls nothing.
 - **A failed enrollment fails the install** (exit code 1603), which is
   rolled back: no service and no exe are left. msiexec does not show the
   agent's reason. To see it, run the same enrollment by hand from an

@@ -782,6 +782,18 @@ back.
     such a host to the MSI needs that command before the service's first
     `sc start` (the MSI's message says so). Linux and macOS agents are
     unchanged.
+61. **The agent refuses a command line that gives a flag twice, or holds
+    an argument that is not a flag or a flag's value**, on every path,
+    with one line naming the flag (or the argument's position), never a
+    value, and a non-zero exit. Go's flag package kept a repeated flag's
+    last value, so a quote in the MSI's `ENROLL_TOKEN_FILE` or `SERVER`
+    could close its quoted argument in the enrolment command line and
+    append a second `--server`, which won, run as SYSTEM; the server URL
+    rule (note 59) could not see it, since the command line is split
+    before the agent reads the URL. No unit, package, script or document
+    of this project repeats a flag; a script of yours that does, or that
+    passes a bool flag a separate value (`--install true`), must give
+    each flag once (`--install`, or `--install=true`).
 
 #### Encrypting secrets at rest
 
@@ -1928,7 +1940,9 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   enrollment goes over https or to loopback only (upgrade note 59). A
   Windows enrolment or packaged agent refuses a state directory another
   account owns; the one-liner's enrolled agent warns about one (upgrade
-  note 60). The
+  note 60). The agent refuses a repeated flag and an argument that is
+  not a flag, so a quote in an MSI property cannot append a `--server`
+  of its own to the enrolment it runs as SYSTEM (upgrade note 61). The
   MSI is not Authenticode-signed or reproducible, the enrol file's
   access list is not checked on Windows, and the MSI's properties are not
   secure properties: `docs/SECURITY-OVERVIEW.md`, Known limits.

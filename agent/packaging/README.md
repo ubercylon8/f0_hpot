@@ -65,7 +65,12 @@ msiexec /x "f0-deception-agent-1.2.3-windows-amd64.msi" /qn
   agent does not check its ACL) and to remove once msiexec returns 0, 3010 or 1641: the MSI leaves it as it was. Write
   it as ASCII or UTF-8 without a byte-order mark (`Set-Content -Encoding ascii`): Windows PowerShell's `>` writes
   UTF-16, which the agent refuses, and msiexec reports only 1603. `SERVER` is https, or http only to this
-  host's loopback address (the agent refuses any other, as every enrolment does).
+  host's loopback address (the agent refuses any other, as every enrolment does). That rule reads the URL after
+  Windows has split the command line, so it does not guard the quoting: a `"` in `SERVER` or `ENROLL_TOKEN_FILE`
+  closes its quoted argument and can append flags. The guard is the agent's flag parser, which refuses a flag given
+  twice (a second `--server` would otherwise win) and an argument that is not a flag, so such an install fails (1603)
+  and enrols nothing; `inspect-msi.sh` holds the command line to the character, and CI installs one with an injected
+  `--server`.
 - An upgrade (a later version's `msiexec /i`, with no property) replaces the earlier one and starts the service again
   when the host's agent is enrolled, without enrolling a second time. It knows by the enrolled marker
   `HKLM\Software\f0_hpot\agent\Enrolled` (DWORD 1), which the MSI writes when it enrols the agent and the enrolled
