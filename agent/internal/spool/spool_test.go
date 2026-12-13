@@ -27,6 +27,9 @@ import (
 
 const waitLimit = 5 * time.Second
 
+// testFields are the captured fields the agent holds (sensors.CapturedFields).
+var testFields = []string{"password", "hashcat"}
+
 // TestMain keeps the spool's log lines out of a non-verbose run.
 func TestMain(m *testing.M) {
 	flag.Parse()
@@ -156,7 +159,7 @@ func eventIDs(calls []sent) []string {
 
 func openT(t *testing.T, dir string, opts ...Option) *Spool {
 	t.Helper()
-	s, err := Open(dir, append([]Option{WithBackoff(fastBackoff), WithClock(stepClock(time.Now()))}, opts...)...)
+	s, err := Open(dir, testFields, append([]Option{WithBackoff(fastBackoff), WithClock(stepClock(time.Now()))}, opts...)...)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -697,7 +700,7 @@ func TestUnreadableFileIsSkippedNotDeleted(t *testing.T) {
 }
 
 func TestRunReturnsPromptlyDuringBackoff(t *testing.T) {
-	s, err := Open(t.TempDir(), WithBackoff(func(int) time.Duration { return time.Hour }))
+	s, err := Open(t.TempDir(), testFields, WithBackoff(func(int) time.Duration { return time.Hour }))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -754,7 +757,7 @@ func TestDefaultBackoff(t *testing.T) {
 }
 
 func TestMemorySpoolStillSends(t *testing.T) {
-	s := Memory(WithBackoff(fastBackoff))
+	s := Memory(testFields, WithBackoff(fastBackoff))
 	s.Put(incident("tok1", "m1"))
 	s.Put(incident("tok1", "m2"))
 	rec := &recorder{}
@@ -766,7 +769,7 @@ func TestMemorySpoolStillSends(t *testing.T) {
 }
 
 func TestFullMemoryQueueCountsAsOverflow(t *testing.T) {
-	s := Memory(WithBackoff(fastBackoff))
+	s := Memory(testFields, WithBackoff(fastBackoff))
 	for i := 0; i < memQueueSize+3; i++ {
 		s.Put(incident("tok1", ""))
 	}

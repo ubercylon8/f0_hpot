@@ -294,7 +294,7 @@ func openSpool() *spool.Spool {
 	dir, err := config.SpoolDir()
 	if err == nil {
 		var sp *spool.Spool
-		if sp, err = spool.Open(dir); err == nil {
+		if sp, err = spool.Open(dir, sensors.CapturedFields); err == nil {
 			if n := sp.Len(); n > 0 {
 				log.Printf("spool: %d trigger(s) waiting from a previous run", n)
 			}
@@ -312,7 +312,7 @@ func openSpool() *spool.Spool {
 	}
 	if terr == nil {
 		var sp *spool.Spool
-		if sp, terr = spool.Open(tmp); terr == nil {
+		if sp, terr = spool.Open(tmp, sensors.CapturedFields); terr == nil {
 			return sp
 		}
 	}
@@ -320,7 +320,7 @@ func openSpool() *spool.Spool {
 	// sensors running and report from memory rather than exit into a
 	// restart loop with every honeypot down.
 	log.Printf("spool: no usable directory (%v); triggers are held in memory only and lost on exit", terr)
-	return spool.Memory()
+	return spool.Memory(sensors.CapturedFields)
 }
 
 // openKeys points the sensors at the key directory under the state

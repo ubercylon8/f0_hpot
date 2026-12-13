@@ -6,10 +6,15 @@
 // files oldest first, deleting each only once the console has answered for
 // it. A host cut off from the console therefore keeps its evidence.
 //
-// The files hold attacker-supplied data (captured usernames, passwords,
-// request details) in clear. Names read back from the directory are
-// untrusted: only regular files whose names match the exact pattern are
-// touched, symlinks are never followed, and no path is built from content.
+// The files hold attacker-supplied data (captured usernames, request
+// details) in clear. A captured credential's value (the fields Open and
+// Memory are given: sensors.CapturedFields) never reaches the disk: the
+// file says only its name and length, and the value is held in memory
+// under the event id and sent with the event (held.go). After a restart
+// the event is sent with that entry marked lost. Names read back from the
+// directory are untrusted: only regular files whose names match the exact
+// pattern are touched, symlinks are never followed, and no path is built
+// from content.
 package spool
 
 import (
@@ -44,6 +49,10 @@ const (
 
 	// maxEventBytes refuses one event that could take the spool by itself.
 	maxEventBytes = 64 << 10
+	// maxFileBytes is the largest spool file read back: a file of an
+	// earlier release rewritten at Open may be a few bytes over what Put
+	// writes (an entry in `captured` for the value it no longer holds).
+	maxFileBytes = maxEventBytes + 1<<10
 	// maxOverflowTokens bounds overflow.json; further tokens are counted
 	// together under overflowOther.
 	maxOverflowTokens = 1000
@@ -82,6 +91,11 @@ func WithBackoff(f func(attempt int) time.Duration) Option {
 	return func(s *Spool) { s.backoff = f }
 }
 
+// WithHeldLimits replaces MaxHeldEntries and MaxHeldBytes.
+func WithHeldLimits(entries, bytes int) Option {
+	return func(s *Spool) { s.held.maxEntries, s.held.maxBytes = entries, bytes }
+}
+
 // overflowRecord counts the events dropped for one token.
 type overflowRecord struct {
 	Count int       `json:"count"`
@@ -99,7 +113,10 @@ type Spool struct {
 	backoff  func(attempt int) time.Duration
 
 	wake chan struct{}
-	mem  chan api.Incident
+	mem  chan api.Incident // stripped events: their values are in held
+
+	heldFields []string
+	held       *heldValues
 
 	mu            sync.Mutex
 	files         int   // spool files on disk, plus writes in progress
@@ -108,6 +125,7 @@ type Spool struct {
 	overflowDirty bool
 	overflowSaved time.Time
 	lastFailLog   time.Time
+	lastHeldLog   time.Time
 
 	// persistMu orders overflow.json writes so an older snapshot never
 	// lands after a newer one.
@@ -115,12 +133,15 @@ type Spool struct {
 }
 
 // Open prepares dir (created 0700), removes leftover temp files and files
-// older than MaxAge, counts what remains and loads overflow.json.
-func Open(dir string, opts ...Option) (*Spool, error) {
+// older than MaxAge, rewrites the files of an earlier release that still
+// hold a value of a held field, counts what remains and loads
+// overflow.json. held names the `detail` fields whose values are kept off
+// the disk (sensors.CapturedFields).
+func Open(dir string, held []string, opts ...Option) (*Spool, error) {
 	if dir == "" {
 		return nil, errors.New("spool: empty directory name")
 	}
-	s := newSpool(dir, opts)
+	s := newSpool(dir, held, opts)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
@@ -149,6 +170,7 @@ func Open(dir string, opts ...Option) (*Spool, error) {
 		log.Printf("spool: dropped %d trigger(s) older than %s", dropped, MaxAge)
 	}
 	s.files, s.bytes = files, bytes
+	s.rewriteEarlierFiles()
 	s.loadOverflow()
 	return s, nil
 }
@@ -156,19 +178,22 @@ func Open(dir string, opts ...Option) (*Spool, error) {
 // Memory returns a spool with no directory: every trigger takes the
 // 256-slot memory queue (overflow counted and summarised as usual) and is
 // lost if the process exits. It is the last resort when no directory can
-// be opened, so the agent keeps reporting rather than stopping.
-func Memory(opts ...Option) *Spool { return newSpool("", opts) }
+// be opened, so the agent keeps reporting rather than stopping. held is
+// as for Open.
+func Memory(held []string, opts ...Option) *Spool { return newSpool("", held, opts) }
 
-func newSpool(dir string, opts []Option) *Spool {
+func newSpool(dir string, held []string, opts []Option) *Spool {
 	s := &Spool{
-		dir:      dir,
-		maxFiles: MaxFiles,
-		maxBytes: MaxBytes,
-		now:      time.Now,
-		backoff:  defaultBackoff,
-		wake:     make(chan struct{}, 1),
-		mem:      make(chan api.Incident, memQueueSize),
-		overflow: map[string]*overflowRecord{},
+		dir:        dir,
+		maxFiles:   MaxFiles,
+		maxBytes:   MaxBytes,
+		now:        time.Now,
+		backoff:    defaultBackoff,
+		wake:       make(chan struct{}, 1),
+		mem:        make(chan api.Incident, memQueueSize),
+		overflow:   map[string]*overflowRecord{},
+		heldFields: append([]string(nil), held...),
+		held:       newHeldValues(MaxHeldEntries, MaxHeldBytes),
 	}
 	for _, o := range opts {
 		o(s)
@@ -226,21 +251,30 @@ func (s *Spool) Len() int {
 }
 
 // Put spools one incident and wakes the sender. It sets EventID when empty,
-// so every retry of this trigger carries the same id. It never touches the
-// network and never waits for the sender.
+// so every retry of this trigger carries the same id. The held fields'
+// values leave the event before it is written or queued, and are held
+// under that id (marked lost at once when the held values are full). It
+// never touches the network and never waits for the sender.
 func (s *Spool) Put(inc api.Incident) {
 	if inc.EventID == "" {
 		inc.EventID = api.NewEventID()
 	}
+	held := s.holdCaptured(&inc)
+	drop := func() {
+		if held {
+			s.held.forget(inc.EventID)
+		}
+		s.recordOverflow(inc.TokenID)
+	}
 	data, err := json.Marshal(inc)
 	if err != nil {
 		log.Printf("spool: cannot encode trigger for token %q: %v", inc.TokenID, err)
-		s.recordOverflow(inc.TokenID)
+		drop()
 		return
 	}
 	if len(data) > maxEventBytes {
 		log.Printf("spool: trigger for token %q is %d bytes, over the %d-byte limit; dropped", inc.TokenID, len(data), maxEventBytes)
-		s.recordOverflow(inc.TokenID)
+		drop()
 		return
 	}
 	size := int64(len(data))
@@ -248,7 +282,7 @@ func (s *Spool) Put(inc api.Incident) {
 	s.mu.Lock()
 	if s.files+1 > s.maxFiles || s.bytes+size > s.maxBytes {
 		s.mu.Unlock()
-		s.recordOverflow(inc.TokenID)
+		drop()
 		return
 	}
 	// Reserve the space before writing so concurrent Puts cannot overshoot.
@@ -268,11 +302,107 @@ func (s *Spool) Put(inc api.Incident) {
 		select {
 		case s.mem <- inc:
 		default:
-			s.recordOverflow(inc.TokenID)
+			drop()
 			return
 		}
 	}
 	s.signal()
+}
+
+// holdCaptured takes the held fields' values out of inc's event and holds
+// them under its id. It reports whether anything is held; when the held
+// values are full, the entries are marked lost and the limit is logged at
+// most once a minute.
+func (s *Spool) holdCaptured(inc *api.Incident) bool {
+	if len(s.heldFields) == 0 {
+		return false
+	}
+	event, ok := eventObject(inc.Event)
+	if !ok {
+		return false
+	}
+	out, values := strip(event, s.heldFields)
+	if values == nil {
+		return false
+	}
+	inc.Event = out
+	if s.held.hold(inc.EventID, values) {
+		return true
+	}
+	markLost(out)
+	s.logHeldFull()
+	return false
+}
+
+func (s *Spool) logHeldFull() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.now().Sub(s.lastHeldLog) < failLogEvery {
+		return
+	}
+	s.lastHeldLog = s.now()
+	log.Printf("spool: captured values held in memory are at their limit (%d triggers, %d bytes); a trigger's captured value is sent without it, marked lost",
+		s.held.maxEntries, s.held.maxBytes)
+}
+
+// rewriteEarlierFiles rewrites, in place, each spool file whose event still
+// has a held field in its detail (a release before held values wrote it):
+// the value leaves the file and is held, as Put would have done. The new
+// file is written as write does (a temp file holding no value, synced,
+// renamed over the old one), so a crash midway leaves either the old file
+// or the new one, never a second copy of the value and never no event. A
+// file that cannot be rewritten is left as it was (sent as it is) and the
+// number left is logged once.
+func (s *Spool) rewriteEarlierFiles() {
+	if len(s.heldFields) == 0 {
+		return
+	}
+	left := 0
+	var firstErr error
+	for _, name := range s.listPending(nil) {
+		data, err := readRegular(filepath.Join(s.dir, name), maxFileBytes)
+		if err != nil {
+			continue // Run discards or skips it, as before
+		}
+		var rec stored
+		if json.Unmarshal(data, &rec) != nil || rec.Event == nil {
+			continue
+		}
+		event, ok := decodeObject(rec.Event)
+		if !ok {
+			continue
+		}
+		out, values := strip(event, s.heldFields)
+		if values == nil {
+			continue
+		}
+		held := rec.EventID != "" && s.held.hold(rec.EventID, values)
+		if !held {
+			markLost(out)
+			if rec.EventID != "" {
+				s.logHeldFull()
+			}
+		}
+		if rec.Event, err = json.Marshal(out); err == nil {
+			var rewritten []byte
+			if rewritten, err = json.Marshal(rec); err == nil {
+				if err = s.writeAtomic(name, "put-*.tmp", rewritten); err == nil {
+					s.bytes += int64(len(rewritten) - len(data))
+					continue
+				}
+			}
+		}
+		if held {
+			s.held.forget(rec.EventID)
+		}
+		left++
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+	if left > 0 {
+		log.Printf("spool: %d trigger(s) written by an earlier release still hold a captured value on disk and are sent as they are: %v", left, firstErr)
+	}
 }
 
 func (s *Spool) signal() {
@@ -738,7 +868,11 @@ func (s *Spool) next(st *runState) (item, bool) {
 		}
 	}
 	if st.pendingMem != nil {
-		return item{inc: *st.pendingMem, done: func() { st.pendingMem = nil }}, true
+		inc := *st.pendingMem
+		return item{inc: s.restoredMemory(inc), done: func() {
+			s.held.forget(inc.EventID)
+			st.pendingMem = nil
+		}}, true
 	}
 	return s.nextSummary(st)
 }
@@ -752,18 +886,18 @@ func (s *Spool) nextFile(st *runState) (item, bool) {
 			}
 		}
 		name := st.queue[0]
-		data, err := readRegular(filepath.Join(s.dir, name), maxEventBytes)
+		data, err := readRegular(filepath.Join(s.dir, name), maxFileBytes)
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
 			st.queue = st.queue[1:]
 			continue
 		case errors.Is(err, errTooLarge):
-			log.Printf("spool: discarding %s: larger than %d bytes", name, maxEventBytes)
+			log.Printf("spool: discarding %s: larger than %d bytes", name, maxFileBytes)
 			size := int64(-1)
 			if fi, err := os.Lstat(filepath.Join(s.dir, name)); err == nil {
 				size = fi.Size()
 			}
-			s.finishFile(st, name, size)
+			s.finishFile(st, name, size, "")
 			continue
 		case err != nil:
 			if _, logged := st.warned[name]; !logged {
@@ -775,27 +909,60 @@ func (s *Spool) nextFile(st *runState) (item, bool) {
 			continue
 		}
 		size := int64(len(data))
+		// A file that does not decode as a whole may still name its event
+		// (a field of the wrong type): its held values are forgotten too.
+		var rec stored
+		decodeErr := json.Unmarshal(data, &rec)
 		if s.tooOld(name, s.now()) {
-			if s.finishFile(st, name, size) {
+			if s.finishFile(st, name, size, rec.EventID) {
 				log.Printf("spool: dropped 1 trigger older than %s", MaxAge)
 			}
 			continue
 		}
-		var rec stored
-		if err := json.Unmarshal(data, &rec); err != nil {
-			log.Printf("spool: discarding %s: not valid JSON: %v", name, err)
-			s.finishFile(st, name, size)
+		if decodeErr != nil {
+			log.Printf("spool: discarding %s: not valid JSON: %v", name, decodeErr)
+			s.finishFile(st, name, size, rec.EventID)
 			continue
 		}
-		return item{inc: rec.incident(), done: func() { s.finishFile(st, name, size) }}, true
+		return item{inc: s.restoredFile(rec), done: func() { s.finishFile(st, name, size, rec.EventID) }}, true
 	}
 }
 
-// finishFile takes the head of the queue off the spool. A file that cannot
-// be deleted is skipped until the next prune rather than picked up again at
+// restoredFile is a spool file's incident as it is sent: an event that
+// lists captured entries gets their held values back (restore); any other
+// keeps the bytes Put wrote.
+func (s *Spool) restoredFile(rec stored) api.Incident {
+	inc := rec.incident()
+	event, ok := decodeObject(rec.Event)
+	if !ok {
+		return inc
+	}
+	if _, has := event[capturedKey]; !has {
+		return inc
+	}
+	values, _ := s.held.take(rec.EventID)
+	inc.Event = restore(event, values, s.heldFields)
+	return inc
+}
+
+// restoredMemory is a memory-queued incident as it is sent (restore).
+func (s *Spool) restoredMemory(inc api.Incident) api.Incident {
+	event, ok := inc.Event.(map[string]interface{})
+	if !ok {
+		return inc
+	}
+	values, _ := s.held.take(inc.EventID)
+	inc.Event = restore(event, values, s.heldFields)
+	return inc
+}
+
+// finishFile takes the head of the queue off the spool and forgets the
+// values held for its event (id, when known). A file that cannot be
+// deleted is skipped until the next prune rather than picked up again at
 // once: re-sending or re-reading it in a tight loop helps nothing. A size
 // below zero means it is unknown, so the file is only skipped.
-func (s *Spool) finishFile(st *runState, name string, size int64) bool {
+func (s *Spool) finishFile(st *runState, name string, size int64, id string) bool {
+	s.held.forget(id)
 	st.queue = st.queue[1:]
 	if size >= 0 && s.remove(name, size) {
 		return true
@@ -864,7 +1031,8 @@ func (s *Spool) finishOverflow() {
 }
 
 // Prune deletes spool files older than MaxAge, keeps the counts in step,
-// and returns how many it deleted. Run calls it hourly; call it yourself
+// forgets the values held for their events, and returns how many it
+// deleted. Run calls it hourly; call it yourself
 // while Run is stopped (a retired agent) so captured data still ages out.
 // It is safe alongside Put, Run and another Prune.
 func (s *Spool) Prune() int {
@@ -878,7 +1046,9 @@ func (s *Spool) Prune() int {
 		if err != nil {
 			continue
 		}
+		id := s.fileEventID(name)
 		if deleted, _ := s.removeFile(name, fi.Size()); deleted {
+			s.held.forget(id)
 			dropped++
 		}
 	}
@@ -886,6 +1056,20 @@ func (s *Spool) Prune() int {
 		log.Printf("spool: dropped %d trigger(s) older than %s", dropped, MaxAge)
 	}
 	return dropped
+}
+
+// fileEventID is the event id a spool file names, or "" when it cannot be
+// read.
+func (s *Spool) fileEventID(name string) string {
+	data, err := readRegular(filepath.Join(s.dir, name), maxFileBytes)
+	if err != nil {
+		return ""
+	}
+	var rec struct {
+		EventID string `json:"eventId"`
+	}
+	_ = json.Unmarshal(data, &rec)
+	return rec.EventID
 }
 
 // prune is Run's hourly pass: Prune, then let skipped files be retried.

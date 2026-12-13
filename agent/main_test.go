@@ -9,6 +9,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -1116,4 +1119,87 @@ func TestARemovalThePathRuleRefusesIsAnsweredWithoutTouchingIt(t *testing.T) {
 	if !slices.ContainsFunc(looked, func(p string) bool { return strings.Contains(p, f.dir) }) {
 		t.Errorf("an acceptable path was not resolved: %q", looked)
 	}
+}
+
+// The spool keeps a captured value off the disk only for the fields it is
+// given: every spool openSpool can return is given sensors.CapturedFields.
+func TestOpenSpoolHoldsTheCapturedFields(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("PROGRAMDATA", home)
+	sp := openSpool()
+	const password, line = "spool-held-pässwörd", "bob::EXAMPLE:1122334455667788:aabbccdd:0101"
+	sp.Put(incidentFor(sensors.Trigger{Sensor: "ssh", TokenID: "sshtok23", Severity: "high", SeenAt: time.Now(),
+		Detail: map[string]interface{}{"event": "login_attempt", "username": "root", "password": password, "hashcat": line}}))
+	if sp.Len() != 1 {
+		t.Fatalf("Len() = %d; openSpool did not open the state directory's spool", sp.Len())
+	}
+	var files int
+	err := filepath.WalkDir(home, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		files++
+		if bytes.Contains(raw, []byte(password)) || bytes.Contains(raw, []byte(line)) {
+			t.Errorf("%s holds a captured value:\n%s", path, raw)
+		}
+		if strings.HasSuffix(path, ".json") && !bytes.Contains(raw, []byte(`"captured":[{"length":19,"name":"password"},{"length":43,"name":"hashcat"}]`)) {
+			t.Errorf("%s does not list what was captured:\n%s", path, raw)
+		}
+		return nil
+	})
+	if err != nil || files == 0 {
+		t.Fatalf("walk: %v, %d files", err, files)
+	}
+
+	// Each spool.Open and spool.Memory call in main.go names the list.
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "main.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	ast.Inspect(f, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		if pkg, ok := sel.X.(*ast.Ident); !ok || pkg.Name != "spool" || (sel.Sel.Name != "Open" && sel.Sel.Name != "Memory") {
+			return true
+		}
+		calls++
+		at := 0
+		if sel.Sel.Name == "Open" {
+			at = 1
+		}
+		if len(call.Args) <= at {
+			t.Errorf("%s: spool.%s without the field list", fset.Position(call.Pos()), sel.Sel.Name)
+			return true
+		}
+		if !isSelector(call.Args[at], "sensors", "CapturedFields") {
+			t.Errorf("%s: spool.%s is not given sensors.CapturedFields", fset.Position(call.Pos()), sel.Sel.Name)
+		}
+		return true
+	})
+	if calls != 3 {
+		t.Fatalf("%d spool.Open/Memory calls in main.go, want 3 (state dir, temp dir, memory)", calls)
+	}
+}
+
+// isSelector reports whether e is pkg.name.
+func isSelector(e ast.Expr, pkg, name string) bool {
+	sel, ok := e.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != name {
+		return false
+	}
+	id, ok := sel.X.(*ast.Ident)
+	return ok && id.Name == pkg
 }
