@@ -301,7 +301,7 @@ export function buildServer(
   const gatewayMonitor = new GatewayMonitor(db, { maxAgeHours, now, onAlert: () => worker.nudge() });
   // Takes its start time now: silence is measured from it, not from before a restart.
   const agentMonitor = new AgentMonitor(db, { maxAgeHours, now, onAlert: () => worker.nudge() });
-  const reviewDue = new ReviewDueJob(db, { maxAgeHours, now, onAlert: () => worker.nudge() });
+  const reviewDue = new ReviewDueJob(db, { maxAgeHours, onAlert: () => worker.nudge() });
   const retentionSweep = new RetentionSweep(db, retention, {
     info: (m) => app.log.info(m),
     error: (m) => app.log.error(m),

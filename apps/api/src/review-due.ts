@@ -32,7 +32,7 @@ export class ReviewDueJob {
 
   constructor(
     private readonly db: Db,
-    private readonly opts: { maxAgeHours: number; now: () => number; onAlert: () => void },
+    private readonly opts: { maxAgeHours: number; onAlert: () => void },
   ) {}
 
   /**

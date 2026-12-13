@@ -68,7 +68,7 @@ async function setup(opts: { channel?: boolean } = {}) {
   };
   const at = (ms: number) => new Date(ms).toISOString();
   let nudges = 0;
-  const job = new ReviewDueJob(db, { maxAgeHours: 24, now: () => clock.t, onAlert: () => nudges++ });
+  const job = new ReviewDueJob(db, { maxAgeHours: 24, onAlert: () => nudges++ });
   const reviewAlerts = () =>
     db
       .select({ payload: alerts.payload, severity: alerts.severity })
