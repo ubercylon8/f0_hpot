@@ -7,7 +7,7 @@ import {
   tokenTypeSchema,
   type AlertChannelFilter,
 } from "@f0/deception-shared";
-import { api, ApiError, type AlertChannel, type ChannelDelivery } from "../api.js";
+import { api, ApiError, errorText, type AlertChannel, type ChannelDelivery } from "../api.js";
 import { usePoll } from "@/lib/use-poll";
 import { CHANNEL_FILTER_TAGS_MAX, parseTagInput } from "@/lib/organisation";
 import { Can } from "@/lib/session";
@@ -92,7 +92,6 @@ const KIND_LABELS: Record<string, string> = {
 /** Kinds whose backends want every incident (indexing, log shipping). */
 const EVERY_INCIDENT_KINDS = new Set(["elasticsearch", "loki", "syslog"]);
 
-const errText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 /** Config fields that hold a URL, which the API takes up to MAX_CONFIG_URL_CHARS long. */
 const URL_FIELDS = new Set(["url"]);
@@ -274,9 +273,9 @@ function ChannelDialog({
     } catch (err) {
       if (err instanceof ApiError && err.status === 400 && err.code === CHANNEL_SECRET_REQUIRED) {
         // Shown at the secret field, where the answer goes.
-        setSecretNeeded(err.message.replace(/^400: /, ""));
-      } else if (err instanceof ApiError && err.status === 400) setRefused(err.message);
-      else toast.error(err instanceof Error ? err.message : String(err));
+        setSecretNeeded(err.detail);
+      } else if (err instanceof ApiError && err.status === 400) setRefused(err.detail);
+      else toast.error(errorText(err));
     } finally {
       setBusy(false);
     }
@@ -461,7 +460,7 @@ function DeliveriesSheet({
       await reload();
       onChanged();
     } catch (err) {
-      toast.error(errText(err));
+      toast.error(errorText(err));
     }
   }
 
@@ -577,7 +576,7 @@ function ChannelCard({
       setConfirmSigning(false);
       onChanged();
     } catch (err) {
-      toast.error(errText(err));
+      toast.error(errorText(err));
     } finally {
       setBusy(null);
     }
@@ -596,7 +595,7 @@ function ChannelCard({
         toast.success(`test alert delivered via ${channel.kind}`);
       }
     } catch (err) {
-      toast.error(errText(err));
+      toast.error(errorText(err));
     } finally {
       setBusy(null);
     }
@@ -609,7 +608,7 @@ function ChannelCard({
       toast.success(enabled ? "channel enabled" : "channel disabled (failure counter reset)");
       onChanged();
     } catch (err) {
-      toast.error(errText(err));
+      toast.error(errorText(err));
     } finally {
       setBusy(null);
     }
@@ -629,7 +628,7 @@ function ChannelCard({
       toast.success("retry queued");
       onChanged();
     } catch (err) {
-      toast.error(errText(err));
+      toast.error(errorText(err));
     } finally {
       setBusy(null);
     }
@@ -753,7 +752,7 @@ function ChannelCard({
                   .deleteChannel(channel.id)
                   .then(onChanged)
                   .then(() => toast.success("channel deleted"))
-                  .catch((err: unknown) => toast.error(errText(err)))
+                  .catch((err: unknown) => toast.error(errorText(err)))
               }
             />
           </Can>

@@ -15,7 +15,7 @@ import {
   type SuppressionChange,
   type SuppressionState,
 } from "@f0/deception-shared";
-import { api, ApiError } from "../api.js";
+import { api, errorText } from "../api.js";
 import { Can } from "@/lib/session";
 import { usePoll } from "@/lib/use-poll";
 import { InertText } from "@/lib/inert-text";
@@ -65,11 +65,6 @@ const SUPPRESSION_SENTENCE =
 /** Said after a change that no channel was told of. */
 const NOBODY_TOLD = "No channel receives system alerts: nobody was told about this change.";
 
-/** What a refused request says: the API's own message, else the error's. */
-function refusalText(err: unknown): string {
-  if (err instanceof ApiError) return err.detail;
-  return err instanceof Error ? err.message : String(err);
-}
 
 // ---- Known networks ---------------------------------------------------------
 
@@ -121,7 +116,7 @@ function NetworkDialog({
       onSaved();
       onOpenChange(false);
     } catch (err) {
-      setRefused(refusalText(err));
+      setRefused(errorText(err));
     } finally {
       setBusy(false);
     }
@@ -204,7 +199,7 @@ function KnownNetworksCard() {
       toast.success("network deleted");
       void reload();
     } catch (err) {
-      toast.error(refusalText(err));
+      toast.error(errorText(err));
     }
   }
 
@@ -378,7 +373,7 @@ function SuppressionDialog({
       onSaved(change);
       onOpenChange(false);
     } catch (err) {
-      setRefused(refusalText(err));
+      setRefused(errorText(err));
     } finally {
       setBusy(false);
     }
@@ -531,7 +526,7 @@ function SuppressionsCard() {
     try {
       changed(await api.endSuppression(s.id), "suppression ended");
     } catch (err) {
-      toast.error(refusalText(err));
+      toast.error(errorText(err));
     }
   }
 

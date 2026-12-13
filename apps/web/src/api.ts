@@ -126,6 +126,15 @@ export class ApiError extends Error {
   }
 }
 
+/**
+ * A failure in words for the page: the API's own message (`detail`, without
+ * the "400: " of `message`) for a refusal, the error's message otherwise.
+ */
+export function errorText(err: unknown): string {
+  if (err instanceof ApiError) return err.detail;
+  return err instanceof Error ? err.message : String(err);
+}
+
 let unauthorizedHandler: (() => void) | null = null;
 
 /** Registered once by the app: called whenever the API answers 401. */

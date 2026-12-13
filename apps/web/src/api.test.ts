@@ -6,7 +6,15 @@
 // at once, so nothing of it stays reachable from the page.
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { api, downloadCloudFile, setUnauthorizedHandler, StepUpRequiredError, UnauthorizedError } from "./api.js";
+import {
+  api,
+  ApiError,
+  downloadCloudFile,
+  errorText,
+  setUnauthorizedHandler,
+  StepUpRequiredError,
+  UnauthorizedError,
+} from "./api.js";
 
 interface FakeLink {
   href: string;
@@ -159,6 +167,16 @@ describe("organisation and triage reads", () => {
     expect(url).toBe("/api/v1/incident-groups/bulk-ack");
     expect(init.method).toBe("POST");
     expect(JSON.parse(String(init.body))).toEqual({ ids: ["grp_abc123def456", "grp_def456abc123"], through });
+  });
+
+  it("words any failure as the API said it, without the status", async () => {
+    stubAnswer(400, { error: "Bad Request", message: "notes: Too big: expected string to have <=4000 characters" });
+    const err = await api.setIncidentGroupNotes("grp_abc123def456", "n").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    expect((err as ApiError).message).toMatch(/^400: /);
+    expect(errorText(err)).toBe("notes: Too big: expected string to have <=4000 characters");
+    expect(errorText(new Error("network down"))).toBe("network down");
+    expect(errorText("odd")).toBe("odd");
   });
 
   it("shows a refusal in the API's own words", async () => {

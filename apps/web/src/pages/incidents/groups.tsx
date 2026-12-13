@@ -6,7 +6,7 @@ import { Link } from "react-router-dom";
 import { CheckCheck, ChevronDown, ChevronRight } from "lucide-react";
 import { toast } from "sonner";
 import { INCIDENT_GROUP_NOTES_MAX, type IncidentGroup } from "@f0/deception-shared";
-import { api, UnauthorizedError, type Incident } from "../../api.js";
+import { api, errorText, UnauthorizedError, type Incident } from "../../api.js";
 import { incidentSummary } from "@/lib/incident";
 import { InertText, inertString } from "@/lib/inert-text";
 import { collectPages } from "@/lib/organisation";
@@ -56,7 +56,6 @@ const GROUP_PAGE_MAX = 200;
 /** The most incidents an expanded group lists. */
 const GROUP_INCIDENTS_MAX = 200;
 
-const errText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 /**
  * The groups under the filters, read a page at a time: the first when the
@@ -78,7 +77,7 @@ function useGroupPages(query: Record<string, string | undefined>) {
   queryRef.current = query;
 
   const fail = (err: unknown) => {
-    if (!(err instanceof UnauthorizedError)) setError(errText(err));
+    if (!(err instanceof UnauthorizedError)) setError(errorText(err));
   };
 
   const reload = useCallback(async () => {
@@ -160,7 +159,7 @@ function GroupNotesEditor({ group, onSaved }: { group: IncidentGroup; onSaved: (
               .setIncidentGroupNotes(group.id, value.trim() === "" ? null : value)
               .then(onSaved)
               .then(() => toast.success("Notes saved"))
-              .catch((err: unknown) => toast.error(errText(err)))
+              .catch((err: unknown) => toast.error(errorText(err)))
               .finally(() => setBusy(false));
           }}
         >
@@ -205,7 +204,7 @@ function GroupIncidents({
         setFailed(null);
       })
       .catch((err: unknown) => {
-        if (!(err instanceof UnauthorizedError)) setFailed(errText(err));
+        if (!(err instanceof UnauthorizedError)) setFailed(errorText(err));
       });
   }, [group.id]);
   // Read again when the group moves on (a new hit, an acknowledgement).
@@ -308,7 +307,7 @@ function GroupCard({
       toast.success(`${r.acknowledged} incident(s) acknowledged`);
       onChanged();
     } catch (err) {
-      toast.error(errText(err));
+      toast.error(errorText(err));
     } finally {
       setBusy(false);
     }
@@ -446,7 +445,7 @@ export function IncidentGroupsView({
       setSelected(new Set());
       void reload();
     } catch (err) {
-      toast.error(errText(err));
+      toast.error(errorText(err));
     } finally {
       setBusy(false);
     }

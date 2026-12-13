@@ -6,6 +6,7 @@ import { incidentBreadcrumbSentence } from "@f0/deception-shared";
 import {
   api,
   ApiError,
+  errorText,
   ForbiddenError,
   incidentBreadcrumbOf,
   StepUpRequiredError,
@@ -70,7 +71,7 @@ function NotesEditor({ incident, onSaved }: { incident: Incident; onSaved: () =>
               .then(onSaved)
               .then(() => toast.success("Notes saved"))
               .catch((err: unknown) =>
-                toast.error(err instanceof Error ? err.message : String(err)),
+                toast.error(errorText(err)),
               )
               .finally(() => setBusy(false));
           }}
@@ -123,7 +124,7 @@ function useIncidentDetail(id: string): { detail: Incident | null; failed: strin
           }
         })
         .catch((err: unknown) => {
-          if (live) setFailed(err instanceof Error ? err.message : String(err));
+          if (live) setFailed(errorText(err));
         });
     void load();
     const t = setInterval(() => void load(), 15_000);
@@ -237,7 +238,7 @@ function revealFailure(err: unknown): { message: string; allExpired?: true } {
       return { message: "Too many reveals: at most 30 a minute. Wait a minute and try again." };
     }
   }
-  return { message: `Reveal failed: ${err instanceof Error ? err.message : String(err)}` };
+  return { message: `Reveal failed: ${errorText(err)}` };
 }
 
 /**
@@ -710,7 +711,7 @@ function SingleIncidents({ filters, canTriage }: { filters: IncidentFilters; can
       setSelected(new Set());
       void reload();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
+      toast.error(errorText(err));
     }
   }
 
@@ -859,7 +860,7 @@ function SingleIncidents({ filters, canTriage }: { filters: IncidentFilters; can
                         .ackIncident(i.id)
                         .then(() => void reload())
                         .catch((err: unknown) =>
-                          toast.error(err instanceof Error ? err.message : String(err)),
+                          toast.error(errorText(err)),
                         )
                     }
                   >

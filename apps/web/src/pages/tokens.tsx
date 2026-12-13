@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import {
   api,
   ApiError,
+  errorText,
   downloadCloudFile,
   downloadFile,
   StepUpRequiredError,
@@ -253,7 +254,7 @@ function ArtifactsList({
     void downloadFile(a.value.replace(/^\/api\/v1/, ""), filename)
       .then(() => toast.success(`downloaded ${filename}`))
       .catch((err: unknown) =>
-        toast.error(err instanceof Error ? err.message : String(err)),
+        toast.error(errorText(err)),
       );
   }
 
@@ -360,7 +361,7 @@ function CreateTokenDialog({
       toast.success(`Token ${t.id} created`);
       onCreated();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
+      toast.error(errorText(err));
     } finally {
       setBusy(false);
     }
@@ -555,7 +556,7 @@ function ImageUploadCard({ token, onUploaded }: { token: TokenDetail; onUploaded
       toast.success("image uploaded — gateway serves it at /<id>/image");
       onUploaded();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
+      toast.error(errorText(err));
     } finally {
       setBusy(false);
     }
@@ -700,7 +701,7 @@ function CloneStatusCard({ token, onRecloned }: { token: TokenDetail; onRecloned
                 .recloneToken(token.id)
                 .then(() => toast.success("page re-cloned — gateway serves the fresh copy"))
                 .catch((err: unknown) =>
-                  toast.error(err instanceof Error ? err.message : String(err)),
+                  toast.error(errorText(err)),
                 )
                 .finally(() => {
                   setBusy(false);
@@ -969,7 +970,7 @@ function AdAccountCard({ token }: { token: TokenDetail }) {
                 setDownloaded(null);
                 downloadFile(`/tokens/${token.id}/files/${f.idx}`, f.filename)
                   .then(() => setDownloaded({ ok: true, text: `Downloaded ${f.filename}.` }))
-                  .catch((err: unknown) => setDownloaded({ ok: false, text: err instanceof Error ? err.message : String(err) }));
+                  .catch((err: unknown) => setDownloaded({ ok: false, text: errorText(err) }));
               }}
             >
               <FileDown className="h-3.5 w-3.5" />
@@ -1057,7 +1058,7 @@ function OrganisationCard({ token, onSaved }: { token: TokenDetail; onSaved: () 
       toast.success("organisation saved");
       onSaved();
     } catch (err) {
-      setRefused(err instanceof ApiError ? err.detail : err instanceof Error ? err.message : String(err));
+      setRefused(errorText(err));
     } finally {
       setBusy(false);
     }
@@ -1318,7 +1319,7 @@ function useTokenPages(query: Record<string, string | string[]>) {
   queryRef.current = query;
 
   const fail = (err: unknown) => {
-    if (!(err instanceof UnauthorizedError)) setError(err instanceof Error ? err.message : String(err));
+    if (!(err instanceof UnauthorizedError)) setError(errorText(err));
   };
 
   const reload = useCallback(async () => {
@@ -1408,7 +1409,7 @@ function BulkTagsDialog({
       onClose();
     } catch (err) {
       // The API's words: too_many_tags names the tokens and says nothing changed.
-      setRefused(err instanceof ApiError ? err.detail : err instanceof Error ? err.message : String(err));
+      setRefused(errorText(err));
     } finally {
       setBusy(false);
     }
