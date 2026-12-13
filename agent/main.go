@@ -130,12 +130,11 @@ func main() {
 		}
 	}
 
-	// An enrolment (--enroll or --enroll-file, so the MSI's too) refuses a
-	// Windows state directory another account owns; an agent enrolled
-	// already only warns about one (internal/config/owner.go).
-	if token != "" {
-		config.RefuseForeignOwners()
-	}
+	// An enrolment (--enroll or --enroll-file, so the MSI's too) and a
+	// packaged agent refuse a Windows state directory another account owns;
+	// the one-line installer's agent, enrolled already, only warns about
+	// one (internal/config/owner.go).
+	config.SetOwnerPolicy(token != "", packageManaged)
 	state, err := config.Load()
 	if err != nil {
 		log.Fatalf("load state: %v", err)

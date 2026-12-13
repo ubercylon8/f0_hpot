@@ -29,7 +29,7 @@ type foreignOwner struct {
 
 func (e *foreignOwner) Error() string {
 	return fmt.Sprintf("the %s %s is owned by %s, not by SYSTEM, Administrators or the account the agent runs as (%s): "+
-		"its owner can let any account read the agent key, so the agent does not enrol into it, and does not change or remove it; "+
+		"its owner can let any account read the agent key, so the agent does not use it, and does not change or remove it; "+
 		"an administrator removes it, or, having checked what it holds, makes Administrators its owner: icacls \"%s\" /setowner *S-1-5-32-544 /T",
 		e.what, e.dir, ownerName(e.owner), e.self, e.dir)
 }
@@ -69,26 +69,35 @@ func ownerName(owner string) string {
 	return owner
 }
 
-// enrolling is set by RefuseForeignOwners.
-var enrolling atomic.Bool
+// The owner policy of this process, set by SetOwnerPolicy.
+var enrolling, packageManaged atomic.Bool
 
-// RefuseForeignOwners is called before an enrolment (--enroll with
-// --server, --enroll-file, and so the MSI's enrolment): from then on, in
-// this process, a state or key directory that checkDirOwner does not
-// accept is refused. Without it such a directory is used, with a warning:
-// an agent enrolled already keeps running, since an administrator's own
-// account owns what an elevated prompt created on a host whose policy says
-// so, as an earlier release left it.
-func RefuseForeignOwners() { enrolling.Store(true) }
+// SetOwnerPolicy is called once at start, before the state is loaded:
+// enrolling for an enrolment (--enroll with --server, --enroll-file, and
+// so the MSI's), packaged for an agent a package installed
+// (--package-managed). In either, a state or key directory that
+// checkDirOwner does not accept is refused: at an enrolment because the
+// state is being created there, and for a packaged agent because packages
+// are new in this release, so none runs on a directory an earlier release
+// left owned by an administrator's own account, and "enrolled already"
+// rests on an agent.yaml in that very directory. Otherwise (the one-line
+// installer's agent, enrolled already) such a directory is used, with a
+// warning: an earlier release left an administrator's own account the
+// owner on hosts whose policy says so, and refusing it would stop their
+// detection at a self-update.
+func SetOwnerPolicy(enrol, packaged bool) {
+	enrolling.Store(enrol)
+	packageManaged.Store(packaged)
+}
 
 // ownerVerdict is what openStateDir and KeysDir do with checkOwner's
-// answer: refuse (refuse is not nil) when enrolling, otherwise go on and
-// log warning, when it is not empty.
-func ownerVerdict(checked error, enrolling bool) (refuse error, warning string) {
+// answer: refuse (refuse is not nil) when enrolling or package-managed,
+// otherwise go on and log warning, when it is not empty.
+func ownerVerdict(checked error, enrolling, packaged bool) (refuse error, warning string) {
 	if checked == nil {
 		return nil, ""
 	}
-	if enrolling {
+	if enrolling || packaged {
 		return checked, ""
 	}
 	var fo *foreignOwner
@@ -117,7 +126,7 @@ var (
 // checkDirOwnerFor applies ownerVerdict to dir, logging its warning once
 // per directory in this process.
 func checkDirOwnerFor(what, dir string) error {
-	refuse, warning := ownerVerdict(checkOwner(what, dir), enrolling.Load())
+	refuse, warning := ownerVerdict(checkOwner(what, dir), enrolling.Load(), packageManaged.Load())
 	if refuse != nil {
 		return refuse
 	}

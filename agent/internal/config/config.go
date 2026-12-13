@@ -40,7 +40,8 @@ func statePath() (string, error) {
 // this host, visibly offline in the console, than its secrets left readable.
 // So is, at an enrolment, a directory another account owns (checkOwner;
 // Windows only), since its owner could undo the restriction; an agent
-// enrolled already uses it with a warning (RefuseForeignOwners).
+// enrolled already uses it with a warning unless a package installed it
+// (SetOwnerPolicy).
 func openStateDir() (string, error) {
 	dir, err := stateDir()
 	if err != nil {

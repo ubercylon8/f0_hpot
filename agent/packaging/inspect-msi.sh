@@ -182,7 +182,7 @@ fi
 expect LaunchCondition \
 	"NOT WIX_DOWNGRADE_DETECTED${T}A newer version of the f0_hpot deception agent is installed." \
 	"${SAME_VERSION_CONDITION}${T}Another build of this version of the f0_hpot deception agent is installed: uninstall it first, or install a later version." \
-	"${INSTALLER_SERVICE_CONDITION}${T}A service named f0-deception-agent exists that this package did not install. Run f0-deception-agent --uninstall (the agent's state is kept), install this package without SERVER, then run: sc start f0-deception-agent"
+	"${INSTALLER_SERVICE_CONDITION}${T}A service named f0-deception-agent exists that this package did not install. Run f0-deception-agent --uninstall (the agent's state is kept), install this package without SERVER, then run: icacls \"%PROGRAMDATA%\\f0-deception\" /setowner *S-1-5-32-544 /T and sc start f0-deception-agent"
 # An earlier version is upgraded; another build of this one (a new
 # ProductCode, the same ProductVersion) is detected, and refused by name.
 product_version=$(rows Property | sed -n "s/^ProductVersion${T}//p")
