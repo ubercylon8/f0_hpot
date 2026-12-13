@@ -49,6 +49,7 @@ import {
 } from "../db/schema.js";
 import { systemAlertLimitKey } from "../alerts/health.js";
 import { hostLabel } from "../alerts/render.js";
+import { groupTokenInUseMessage, tokensInGroupProfiles } from "../groups/token-use.js";
 import { forgetDecoyHash } from "../decoy-files.js";
 import { CLOUD_REFUSAL_MESSAGES } from "./cloud.js";
 import { BadCursorError, cloudOf, containsPattern, listTokensLegacy, listTokensPage, storedTags, tokenMetaOf } from "../token-list.js";
@@ -335,6 +336,13 @@ export function registerTokenRoutes(
       request.audit.detail = { error: "directory_token_watched", tokens: [...watched.keys()].slice(0, 20) };
       return reply.code(409).send({ error: "directory_token_watched", message: watchedRefusal(watched) });
     }
+    // A token a group's profile names is not deleted (a member joining later
+    // would be given a sensor or a file naming nothing).
+    const inProfiles = tokensInGroupProfiles(db, ids);
+    if (inProfiles.size > 0) {
+      request.audit.detail = { error: "group_token_in_use", tokens: [...inProfiles.keys()].slice(0, 20) };
+      return reply.code(409).send({ error: "group_token_in_use", message: groupTokenInUseMessage(inProfiles) });
+    }
     // Count rows that actually existed: reporting ids.length let the
     // console claim it deleted tokens that were already gone.
     const present = db
@@ -424,6 +432,11 @@ export function registerTokenRoutes(
       if (watched.size > 0) {
         request.audit.detail = { error: "directory_token_watched" };
         return reply.code(409).send({ error: "directory_token_watched", message: watchedRefusal(watched) });
+      }
+      const inProfiles = tokensInGroupProfiles(db, [id]);
+      if (inProfiles.size > 0) {
+        request.audit.detail = { error: "group_token_in_use" };
+        return reply.code(409).send({ error: "group_token_in_use", message: groupTokenInUseMessage(inProfiles) });
       }
       db.transaction((tx) => hardDeleteToken(tx as unknown as Db, id));
       return reply.send({ ok: true, deleted: "hard" });

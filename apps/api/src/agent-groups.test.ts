@@ -662,6 +662,33 @@ describe("membership", () => {
     expect(s.lastAudit("agent_group.members_add")).toMatchObject({ outcome: "error", detail: { error: "profile_token_invalid" } });
   });
 
+  it("a token a group's profile names is not hard-deleted, alone or in a bulk delete", async () => {
+    const s = await setup();
+    const image = await imageToken(s, 512);
+    const group = await s.created({
+      name: "web",
+      sensors: [{ kind: "smb", enabled: true, config: { files: [{ name: "p.png", token_id: image }] } }],
+    });
+    const own = group.sensors[0]?.config["token_id"] as string;
+    for (const [tokenId, label] of [[own, "its own token"], [image, "a file's token"]] as const) {
+      const res = await s.call("DELETE", `/api/v1/tokens/${tokenId}?hard=true`);
+      expect(res.statusCode, `${label}: ${res.body}`).toBe(409);
+      expect(res.json()).toEqual({
+        error: "group_token_in_use",
+        message: `this token is named by the sensor profile of group web (${group.id}): remove it from the profile first, then delete it; nothing was deleted (${tokenId})`,
+      });
+    }
+    const bulk = await s.call("POST", "/api/v1/tokens/bulk", { ids: [own, image], action: "delete" });
+    expect(bulk.statusCode, bulk.body).toBe(409);
+    expect(bulk.json()).toMatchObject({ error: "group_token_in_use" });
+    expect(s.db.select({ n: count() }).from(tokens).where(eq(tokens.id, own)).get()?.n).toBe(1);
+    // A revoke (the soft delete) is not refused; once out of the profile, the token may go.
+    expect((await s.call("DELETE", `/api/v1/tokens/${image}`)).statusCode).toBe(200);
+    const emptied = await s.save(group.id, { version: 1, sensors: [] });
+    expect(emptied.statusCode, emptied.body).toBe(200);
+    expect((await s.call("DELETE", `/api/v1/tokens/${own}?hard=true`)).statusCode).toBe(200);
+  });
+
   it("a group's rows count toward the 64 a breadcrumb plant checks", async () => {
     const s = await setup();
     const a = await agentFixture(s.app, { hostname: "host-a", admin: s.admin });
