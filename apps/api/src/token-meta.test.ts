@@ -287,6 +287,42 @@ describe("POST /api/v1/tokens/bulk-tags", () => {
   });
 });
 
+describe("a hand-edited tags value", () => {
+  it("that is not JSON still lets its token trigger, list and show, as no tags", async () => {
+    const s = await setup();
+    const { id } = await s.create({ type: "web_bug", tags: ["a"] });
+    const client = (s.db as unknown as { $client: { prepare(q: string): { run(...a: unknown[]): unknown } } }).$client;
+    client.prepare("UPDATE tokens SET tags = 'not json' WHERE id = ?").run(id);
+    const hit = await s.call(
+      "POST",
+      "/api/v1/incidents",
+      {
+        tokenId: id,
+        event: {
+          kind: "http",
+          tokenHint: id,
+          timestamp: new Date(T0).toISOString(),
+          sourceIp: "198.51.100.8",
+          http: { method: "GET", host: `${id}.tokens.example.com`, path: `/${id}/pixel.gif` },
+        },
+      },
+      s.gw,
+    );
+    expect(hit.statusCode, hit.body).toBe(201);
+    expect(await s.detail(id)).toMatchObject({ tags: [], hitCount: 1 });
+    const list = await s.call("GET", "/api/v1/tokens");
+    expect(list.statusCode).toBe(200);
+    expect(list.json()).toMatchObject([{ id, tags: [], hitCount: 1 }]);
+    const page = await s.call("GET", "/api/v1/tokens?limit=5");
+    expect(page.statusCode).toBe(200);
+    expect(page.json()).toMatchObject({ tokens: [{ id, tags: [] }], total: 1 });
+    // Tagging it again writes a clean value.
+    const tagged = await s.call("POST", "/api/v1/tokens/bulk-tags", { ids: [id], add: ["b"] });
+    expect(tagged.json()).toEqual({ ok: true, updated: 1 });
+    expect(s.tagsOf(id)).toEqual(["b"]);
+  });
+});
+
 describe("placement and owner never leave the console", () => {
   it("reach no artifact, stored file, gateway route or alert payload", async () => {
     process.env.F0_CLONE_ALLOW_PRIVATE = "1";

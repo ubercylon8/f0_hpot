@@ -123,23 +123,27 @@ describe("GET /api/v1/tokens with parameters", () => {
   it("pages 7 tokens 3 at a time: each once, newest first, nextCursor null on the last page", async () => {
     const s = await setup();
     const ids = ["t1", "t2", "t3", "t4", "t5", "t6", "t7"];
-    ids.forEach((id, i) => s.put(id, i));
-    s.hits("t2", 3);
+    // Every token a distinct, non-zero hit count, so a count lost or moved
+    // anywhere on a page (its first row included) shows.
+    ids.forEach((id, i) => {
+      s.put(id, i);
+      s.hits(id, i + 1);
+    });
     const seen: string[] = [];
+    const counts: number[] = [];
     let cursor: string | null = null;
     let pages = 0;
     do {
       const p: TokenListPage = await s.page(`limit=3${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`);
       expect(p.total).toBe(7);
       seen.push(...p.tokens.map((t) => t.id));
+      counts.push(...p.tokens.map((t) => t.hitCount));
       cursor = p.nextCursor;
       pages += 1;
     } while (cursor !== null && pages < 10);
     expect(pages).toBe(3);
     expect(seen).toEqual(ids);
-    const first = await s.page("limit=3");
-    expect(first.tokens.find((t) => t.id === "t2")?.hitCount).toBe(3);
-    expect(first.tokens.find((t) => t.id === "t1")?.hitCount).toBe(0);
+    expect(counts).toEqual([1, 2, 3, 4, 5, 6, 7]);
   });
 
   it("returns both of two tokens created in the same millisecond across a page edge", async () => {
@@ -215,16 +219,20 @@ describe("GET /api/v1/tokens with parameters", () => {
     const client = clientOf(s.db);
     client.prepare(`UPDATE tokens SET tags = '{"a":"a"}' WHERE id = 'object'`).run();
     client.prepare("UPDATE tokens SET tags = '[1]' WHERE id = 'numbers'").run();
-    // Not JSON at all: the tag filter's json_each must not throw on it.
+    // Not JSON at all: neither the tag filter's json_each nor reading the row may throw.
     client.prepare("UPDATE tokens SET tags = '[1,' WHERE id = 'broken'").run();
     expect((await s.page("tag=a")).tokens.map((t) => t.id)).toEqual(["good"]);
-    client.prepare("DELETE FROM tokens WHERE id = 'broken'").run();
-    const all = await s.page("limit=10");
-    expect(all.tokens.map((t) => [t.id, t.tags])).toEqual([
+    const expected = [
       ["good", ["a"]],
       ["object", []],
       ["numbers", []],
-    ]);
+      ["broken", []],
+    ];
+    const all = await s.page("limit=10");
+    expect(all.tokens.map((t) => [t.id, t.tags])).toEqual(expected);
+    const legacy = await s.get("/api/v1/tokens");
+    expect(legacy.statusCode).toBe(200);
+    expect((legacy.json() as { id: string; tags: string[] }[]).map((t) => [t.id, t.tags])).toEqual(expected);
   });
 });
 
@@ -272,18 +280,18 @@ describe("hit counts", () => {
     const s = await setup();
     for (let i = 0; i < 6; i += 1) {
       s.put(`t${i}`, i);
-      s.hits(`t${i}`, i);
+      s.hits(`t${i}`, i + 1);
     }
     const spy = vi.spyOn(clientOf(s.db), "prepare");
     const incidentStatements = () => spy.mock.calls.filter(([text]) => String(text).includes('"incidents"')).length;
 
     const paged = await s.page("limit=4&status=active");
-    expect(paged.tokens.map((t) => t.hitCount)).toEqual([0, 1, 2, 3]);
+    expect(paged.tokens.map((t) => t.hitCount)).toEqual([1, 2, 3, 4]);
     expect(incidentStatements()).toBe(1);
 
     spy.mockClear();
     const legacy = await s.get("/api/v1/tokens");
-    expect((legacy.json() as { hitCount: number }[]).map((t) => t.hitCount)).toEqual([0, 1, 2, 3, 4, 5]);
+    expect((legacy.json() as { hitCount: number }[]).map((t) => t.hitCount)).toEqual([1, 2, 3, 4, 5, 6]);
     expect(incidentStatements()).toBe(1);
   });
 });

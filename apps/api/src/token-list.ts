@@ -6,9 +6,7 @@ import { and, count, desc, eq, inArray, sql, type SQL } from "drizzle-orm";
 import {
   CLOUD_TOKEN_PROVIDER,
   TOKEN_LIST_LEGACY_CAP,
-  TOKEN_TAG_PATTERN,
   isReviewDue,
-  normalizeTags,
   type CloudDecoyStatus,
   type TokenListPage,
   type TokenListQuery,
@@ -17,7 +15,7 @@ import {
 import { isCloudTokenType } from "@f0/deception-tokens-core";
 import { cloudStatuses } from "./cloud/store.js";
 import type { Db } from "./db/index.js";
-import { incidents, tokens } from "./db/schema.js";
+import { incidents, storedTags, tokens } from "./db/schema.js";
 import { decodeCursor, encodeCursor } from "./paging.js";
 
 /** The token list (GET /api/v1/tokens) and a token's organising metadata. */
@@ -32,24 +30,8 @@ export class BadCursorError extends Error {
   }
 }
 
-/**
- * A token's tags as stored: a JSON array (drizzle has parsed it, or the
- * JSON text of a raw read) of valid tags, sorted and unique. Anything else
- * reads as no tags, without throwing.
- */
-export function storedTags(value: unknown): string[] {
-  let v = value;
-  if (typeof v === "string") {
-    try {
-      v = JSON.parse(v) as unknown;
-    } catch {
-      return [];
-    }
-  }
-  if (!Array.isArray(v)) return [];
-  if (!v.every((t): t is string => typeof t === "string" && TOKEN_TAG_PATTERN.test(t))) return [];
-  return normalizeTags(v);
-}
+/** A token's tags as stored (defined beside the column that reads through it). */
+export { storedTags };
 
 /**
  * The metadata fields every token answer carries. A token is due for review

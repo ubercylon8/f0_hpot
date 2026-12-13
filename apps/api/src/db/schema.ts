@@ -1,6 +1,34 @@
-import { sqliteTable, text, integer, index, primaryKey, uniqueIndex, unique, check } from "drizzle-orm/sqlite-core";
+import { sqliteTable, text, integer, index, primaryKey, uniqueIndex, unique, check, customType } from "drizzle-orm/sqlite-core";
 import { sql } from "drizzle-orm";
+import { TOKEN_TAG_PATTERN, normalizeTags } from "@f0/deception-shared";
 import type { AlertChannelFilter, IncidentBreadcrumb, IncidentSeverity } from "@f0/deception-shared";
+
+/**
+ * A token's tags as stored: a JSON array of valid tags (parsed, or its JSON
+ * text), sorted and unique. Anything else, text that is not JSON included,
+ * reads as no tags without throwing: a hand-edited value must not stop a
+ * select of its token (ingest reads the whole row).
+ */
+export function storedTags(value: unknown): string[] {
+  let v = value;
+  if (typeof v === "string") {
+    try {
+      v = JSON.parse(v) as unknown;
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(v)) return [];
+  if (!v.every((t): t is string => typeof t === "string" && TOKEN_TAG_PATTERN.test(t))) return [];
+  return normalizeTags(v);
+}
+
+/** tokens.tags: JSON text in the database, read through storedTags (never a throw). */
+const tagsColumn = customType<{ data: string[]; driverData: string }>({
+  dataType: () => "text",
+  toDriver: (tags) => JSON.stringify(tags),
+  fromDriver: (stored) => storedTags(stored),
+});
 
 export const tokens = sqliteTable(
   "tokens",
@@ -17,7 +45,7 @@ export const tokens = sqliteTable(
     // @f0/deception-shared token-meta.ts). Tags: a JSON array, sorted and
     // unique; read only through storedTags. Owner and placement never reach
     // an artifact, the gateway or an alert payload.
-    tags: text("tags", { mode: "json" }).$type<string[]>().notNull().default(sql`'[]'`),
+    tags: tagsColumn("tags").notNull().default(sql`'[]'`),
     owner: text("owner"),
     placement: text("placement"),
     // UTC ISO; the review-due alert compares it as text.
