@@ -790,7 +790,9 @@ back.
     could close its quoted argument in the enrolment command line and
     append a second `--server`, which won, run as SYSTEM; the server URL
     rule (note 59) could not see it, since the command line is split
-    before the agent reads the URL. No unit, package, script or document
+    before the agent reads the URL. The MSI's custom action now also
+    passes `--package-managed`, under which an appended `--install` or
+    `--uninstall` is refused. No unit, package, script or document
     of this project repeats a flag; a script of yours that does, or that
     passes a bool flag a separate value (`--install true`), must give
     each flag once (`--install`, or `--install=true`).
@@ -1941,8 +1943,9 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   Windows enrolment or packaged agent refuses a state directory another
   account owns; the one-liner's enrolled agent warns about one (upgrade
   note 60). The agent refuses a repeated flag and an argument that is
-  not a flag, so a quote in an MSI property cannot append a `--server`
-  of its own to the enrolment it runs as SYSTEM (upgrade note 61). The
+  not a flag, and the MSI's enrolment runs as `--package-managed`, so a
+  quote in an MSI property cannot append a `--server`, `--install` or
+  `--uninstall` to the enrolment it runs as SYSTEM (upgrade note 61). The
   MSI is not Authenticode-signed or reproducible, the enrol file's
   access list is not checked on Windows, and the MSI's properties are not
   secure properties: `docs/SECURITY-OVERVIEW.md`, Known limits.

@@ -55,7 +55,7 @@ msiexec /x "f0-deception-agent-1.2.3-windows-amd64.msi" /qn
   LocalSystem, automatic start, run with `--package-managed`. Without `SERVER` it does not start it: an agent that is
   not enrolled cannot run.
 - With `SERVER` and `ENROLL_TOKEN_FILE` (the enrol file's format, `F0_AGENT_ENROLL_TOKEN=...`), a deferred custom action
-  runs `"<install dir>\f0-deception-agent.exe" --server "[SERVER]" --enroll-file "[ENROLL_TOKEN_FILE]"` as SYSTEM after
+  runs `"<install dir>\f0-deception-agent.exe" --package-managed --server "[SERVER]" --enroll-file "[ENROLL_TOKEN_FILE]"` as SYSTEM after
   the exe is installed; then the MSI writes the enrolled marker and registers and starts the service. A failed
   enrolment fails the install (1603), which is rolled back. A successful enrolment is not rolled back: if a later step
   fails, the install is, but the state in `%PROGRAMDATA%\f0-deception` and the console's record stay, so a retry with
@@ -68,9 +68,10 @@ msiexec /x "f0-deception-agent-1.2.3-windows-amd64.msi" /qn
   host's loopback address (the agent refuses any other, as every enrolment does). That rule reads the URL after
   Windows has split the command line, so it does not guard the quoting: a `"` in `SERVER` or `ENROLL_TOKEN_FILE`
   closes its quoted argument and can append flags. The guard is the agent's flag parser, which refuses a flag given
-  twice (a second `--server` would otherwise win) and an argument that is not a flag, so such an install fails (1603)
-  and enrols nothing; `inspect-msi.sh` holds the command line to the character, and CI installs one with an injected
-  `--server`.
+  twice (a second `--server` would otherwise win) and an argument that is not a flag, and `--package-managed`, under
+  which the agent refuses `--install` and `--uninstall`; so such an install fails (1603) and enrols nothing.
+  `inspect-msi.sh` holds the command line to the character, and CI installs one with an injected `--server` and one
+  with an injected `--install`.
 - An upgrade (a later version's `msiexec /i`, with no property) replaces the earlier one and starts the service again
   when the host's agent is enrolled, without enrolling a second time. It knows by the enrolled marker
   `HKLM\Software\f0_hpot\agent\Enrolled` (DWORD 1), which the MSI writes when it enrols the agent and the enrolled

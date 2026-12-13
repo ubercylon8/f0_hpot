@@ -478,16 +478,17 @@ unquoted path at its first space.
   if ($LASTEXITCODE -eq 0) { Remove-Item -LiteralPath 'C:\<path>\enroll.env'; sc.exe start f0-deception-agent }
   ```
 - **With both**, a deferred custom action runs as SYSTEM once the exe is
-  installed: `"<install dir>\f0-deception-agent.exe" --server "[SERVER]"
-  --enroll-file "[ENROLL_TOKEN_FILE]"`. After it, the MSI writes the
+  installed: `"<install dir>\f0-deception-agent.exe" --package-managed
+  --server "[SERVER]" --enroll-file "[ENROLL_TOKEN_FILE]"`. After it, the MSI writes the
   enrolled marker (below), then registers and starts the service. The token is read from the file
   only, so it is on no command line and in no msiexec log; `SERVER` and
   the file's path are in the log. The file need not name the server; when
   it does, it must be exactly `SERVER`. Neither property may hold a `"`:
   one closes its quoted argument and could append flags, and the agent
   refuses a command line that gives a flag twice or holds an argument
-  that is not a flag (a second `--server` would otherwise win), so such
-  an install fails with 1603 and enrolls nothing.
+  that is not a flag (a second `--server` would otherwise win), and, run
+  with `--package-managed`, refuses `--install` and `--uninstall`, so
+  such an install fails with 1603 and enrolls nothing.
 - **A failed enrollment fails the install** (exit code 1603), which is
   rolled back: no service and no exe are left. msiexec does not show the
   agent's reason. To see it, run the same enrollment by hand from an
