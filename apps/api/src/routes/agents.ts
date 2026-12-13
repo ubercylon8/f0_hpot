@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { and, asc, desc, eq, gt, inArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, sql, type SQL } from "drizzle-orm";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import {
@@ -7,6 +7,7 @@ import {
   agentEnrollSchema,
   agentHeartbeatIdentitySchema,
   agentHeartbeatSchema,
+  agentIdSchema,
   agentListQuerySchema,
   agentPatchSchema,
   agentSensorsSaveSchema,
@@ -931,13 +932,9 @@ export function registerAgentRoutes(
     };
   });
 
-  // The fleet: `view=full` (the default) with every sensor and its config,
-  // `view=summary` with counts only, never a configuration (the dashboard
-  // and the pickers poll it).
-  app.get("/api/v1/agents", { config: { permission: "read" } }, async (request, reply) => {
-    const query = agentListQuerySchema.safeParse(request.query);
-    if (!query.success) return reply.badRequest("view: full or summary");
-    const rows = db
+  // An agent row as GET /api/v1/agents and GET /api/v1/agents/:id read it.
+  const selectAgents = (where?: SQL) =>
+    db
       .select({
         id: agents.id,
         hostname: agents.hostname,
@@ -957,18 +954,58 @@ export function registerAgentRoutes(
         createdAt: agents.createdAt,
       })
       .from(agents)
+      .where(where)
       .all();
+  type AgentRow = ReturnType<typeof selectAgents>[number];
+  const agentBase = ({ createdAt: _, enrolledVia: _v, pendingSince: _p, ...a }: AgentRow, nowIso: string) => ({
+    ...a,
+    // Derived, not the stored column: see agent-status.ts.
+    status: agentStatus(a.lastSeenAt),
+    // Only a window still open: a passed one admits nothing.
+    reenrollUntil: a.reenrollUntil !== null && a.reenrollUntil > nowIso ? a.reenrollUntil : null,
+    hostWrites: readHostWrites(a.hostWrites),
+  });
+  /** The full rows of `rows`, each with its sensors (of `sensors`, in delivery order per agent). */
+  const fullAgentRows = (rows: readonly AgentRow[], sensors: readonly (typeof agentSensors.$inferSelect)[]) => {
     const nowIso = new Date(now()).toISOString();
-    const base = ({ createdAt: _, enrolledVia: _v, pendingSince: _p, ...a }: (typeof rows)[number]) => ({
-      ...a,
-      // Derived, not the stored column: see agent-status.ts.
-      status: agentStatus(a.lastSeenAt),
-      // Only a window still open: a passed one admits nothing.
-      reenrollUntil: a.reenrollUntil !== null && a.reenrollUntil > nowIso ? a.reenrollUntil : null,
-      hostWrites: readHostWrites(a.hostWrites),
+    const byAgent = new Map<string, (typeof agentSensors.$inferSelect)[]>();
+    for (const s of sensors) {
+      const list = byAgent.get(s.agentId);
+      if (list) list.push(s);
+      else byAgent.set(s.agentId, [s]);
+    }
+    // Each token's facts once for the whole listing, however many agents
+    // serve its file; each agent's budget is its own.
+    const memo: DecoyMemo = new Map();
+    return rows.map((a) => {
+      // The same order and budget as a heartbeat, so `undelivered` is
+      // what the agent's next heartbeat leaves out.
+      const budget = decoyBudget(memo);
+      const tooOld = withoutDecoyHave.has(a.id);
+      return {
+        ...agentBase(a, nowIso),
+        // The enrolment token of its latest enrolment, and since when it waits for approval.
+        enrolledVia: a.enrolledVia,
+        pendingSince: a.pendingSince,
+        sensors: (byAgent.get(a.id) ?? []).map(({ groupSensorId: _g, changedAt: _c, ...s }) => ({
+          ...s,
+          state: runState(s.state),
+          undelivered: isConfigObject(s.config) ? undeliveredFiles(db, sealer, s.config, budget, tooOld) : [],
+        })),
+      };
     });
+  };
+
+  // The fleet: `view=full` (the default) with every sensor and its config,
+  // `view=summary` with counts only, never a configuration (the dashboard
+  // and the pickers poll it).
+  app.get("/api/v1/agents", { config: { permission: "read" } }, async (request, reply) => {
+    const query = agentListQuerySchema.safeParse(request.query);
+    if (!query.success) return reply.badRequest("view: full or summary");
+    const rows = selectAgents();
 
     if (query.data.view === "summary") {
+      const nowIso = new Date(now()).toISOString();
       // One grouped count over every agent's sensors; no config is read.
       const counts = new Map(
         db
@@ -985,7 +1022,7 @@ export function registerAgentRoutes(
       );
       return rows.map(
         (a): AgentSummary => ({
-          ...base(a),
+          ...agentBase(a, nowIso),
           // Enrolment sets it; a row without one was last seen when it was made.
           lastSeenAt: a.lastSeenAt ?? a.createdAt,
           sensorCounts: counts.get(a.id) ?? { total: 0, enabled: 0, failed: 0 },
@@ -993,33 +1030,18 @@ export function registerAgentRoutes(
       );
     }
 
-    // Every agent's sensors in one read, in delivery order per agent.
-    const byAgent = new Map<string, (typeof agentSensors.$inferSelect)[]>();
-    for (const s of db.select().from(agentSensors).orderBy(...SENSOR_ORDER).all()) {
-      const list = byAgent.get(s.agentId);
-      if (list) list.push(s);
-      else byAgent.set(s.agentId, [s]);
-    }
-    // Each token's facts once for the whole listing, however many agents
-    // serve its file; each agent's budget is its own.
-    const memo: DecoyMemo = new Map();
-    return rows.map((a) => {
-      // The same order and budget as a heartbeat, so `undelivered` is
-      // what the agent's next heartbeat leaves out.
-      const budget = decoyBudget(memo);
-      const tooOld = withoutDecoyHave.has(a.id);
-      return {
-        ...base(a),
-        // The enrolment token of its latest enrolment, and since when it waits for approval.
-        enrolledVia: a.enrolledVia,
-        pendingSince: a.pendingSince,
-        sensors: (byAgent.get(a.id) ?? []).map(({ groupSensorId: _g, changedAt: _c, ...s }) => ({
-          ...s,
-          state: runState(s.state),
-          undelivered: isConfigObject(s.config) ? undeliveredFiles(db, sealer, s.config, budget, tooOld) : [],
-        })),
-      };
-    });
+    // Every agent's sensors in one read.
+    return fullAgentRows(rows, db.select().from(agentSensors).orderBy(...SENSOR_ORDER).all());
+  });
+
+  // One agent, as the full listing gives it: its sensors and their configs.
+  app.get("/api/v1/agents/:id", { config: { permission: "read" } }, async (request, reply) => {
+    const id = agentIdSchema.safeParse((request.params as { id: string }).id);
+    if (!id.success) return reply.badRequest(describeIssues(id.error.issues));
+    const rows = selectAgents(eq(agents.id, id.data));
+    if (rows.length === 0) return reply.code(404).send({ error: "not_found", message: "agent not found" });
+    const sensors = db.select().from(agentSensors).where(eq(agentSensors.agentId, id.data)).orderBy(...SENSOR_ORDER).all();
+    return fullAgentRows(rows, sensors)[0];
   });
 
   // Update operator-facing metadata (memo/alias).

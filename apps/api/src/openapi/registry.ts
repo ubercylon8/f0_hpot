@@ -26,6 +26,7 @@ import {
   agentHeartbeatIdentitySchema,
   agentHeartbeatSchema,
   agentIdSchema,
+  agentInfoSchema,
   agentListAnswerSchema,
   agentListQuerySchema,
   agentPatchSchema,
@@ -53,6 +54,7 @@ import {
   codesignCertSchema,
   codesignResultSchema,
   consoleKeyBodySchema,
+  coverageSchema,
   credentialRevealSchema,
   dashboardStatsSchema,
   deliveryListQuerySchema,
@@ -624,6 +626,14 @@ export const API_ROUTES: readonly ApiRoute[] = [
     answers: { 200: agentListAnswerSchema },
   },
   {
+    method: "GET",
+    path: `${API}/agents/:id`,
+    tag: "agents",
+    summary: "Read one agent, with its sensors, as the full agent list gives it",
+    params: byId(agentIdSchema),
+    answers: { 200: agentInfoSchema },
+  },
+  {
     method: "PATCH",
     path: `${API}/agents/:id`,
     tag: "agents",
@@ -871,6 +881,15 @@ export const API_ROUTES: readonly ApiRoute[] = [
   // ---- audit, stats, status, this document ----------------------------------------------
   { method: "GET", path: `${API}/audit`, tag: "audit", summary: "Read the audit log", query: auditQuerySchema, answers: { 200: auditPageSchema } },
   { method: "GET", path: `${API}/stats`, tag: "stats", summary: "The dashboard's figures", answers: { 200: dashboardStatsSchema } },
+  {
+    method: "GET",
+    path: `${API}/coverage`,
+    tag: "coverage",
+    summary: "Which ATT&CK techniques, hosts and known networks have a decoy",
+    description:
+      "Every technique of the table, covered or not; approved agents only (pending ones are a count). Lists are capped and carry totals: 20 hosts per technique, 200 agents per agent list, 50 tokens due for review.",
+    answers: { 200: coverageSchema },
+  },
   { method: "GET", path: `${API}/status`, tag: "status", summary: "Server status for the settings page", answers: { 200: serverStatusSchema } },
   { method: "GET", path: `${API}/openapi.json`, tag: "openapi", summary: "This document", answers: { 200: openApiDocumentSchema } },
 ];

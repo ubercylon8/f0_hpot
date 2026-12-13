@@ -12,6 +12,7 @@ import { registerAgentGroupRoutes } from "./routes/agent-groups.js";
 import { registerReleaseRoutes } from "./routes/releases.js";
 import { registerAuthRoutes } from "./routes/auth.js";
 import { registerStatsRoutes } from "./routes/stats.js";
+import { registerCoverageRoutes } from "./routes/coverage.js";
 import { registerStatusRoutes } from "./routes/status.js";
 import { outboxStatus, registerPipelineRoutes } from "./routes/pipeline.js";
 import { registerCodeSignRoutes } from "./routes/codesign.js";
@@ -416,6 +417,7 @@ export function buildServer(
     registerSourceRoutes(app, db, { maxAgeHours, onAlert: () => worker.nudge() }, now);
     registerIncidentGroupRoutes(app, db, now);
     registerStatsRoutes(app, db);
+    registerCoverageRoutes(app, db, now);
     registerOpenApiRoutes(app, routes);
     registerStatusRoutes(app, {
       geoEnabled: geo.enabled,

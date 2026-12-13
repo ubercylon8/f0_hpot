@@ -33,6 +33,9 @@
       "name": "codesign"
     },
     {
+      "name": "coverage"
+    },
+    {
       "name": "enrollment"
     },
     {
@@ -1585,245 +1588,7 @@
                     {
                       "type": "array",
                       "items": {
-                        "type": "object",
-                        "properties": {
-                          "id": {
-                            "type": "string"
-                          },
-                          "hostname": {
-                            "type": "string"
-                          },
-                          "platform": {
-                            "type": "string"
-                          },
-                          "version": {
-                            "type": "string"
-                          },
-                          "memo": {
-                            "anyOf": [
-                              {
-                                "type": "string"
-                              },
-                              {
-                                "type": "null"
-                              }
-                            ]
-                          },
-                          "status": {
-                            "$ref": "#/components/schemas/agentStatusSchema"
-                          },
-                          "lastSeenAt": {
-                            "anyOf": [
-                              {
-                                "type": "string",
-                                "format": "date-time",
-                                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$"
-                              },
-                              {
-                                "type": "null"
-                              }
-                            ]
-                          },
-                          "reenrollUntil": {
-                            "anyOf": [
-                              {
-                                "type": "string",
-                                "format": "date-time",
-                                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$"
-                              },
-                              {
-                                "type": "null"
-                              }
-                            ]
-                          },
-                          "lastSourceIp": {
-                            "anyOf": [
-                              {
-                                "type": "string"
-                              },
-                              {
-                                "type": "null"
-                              }
-                            ]
-                          },
-                          "hostWrites": {
-                            "default": null,
-                            "anyOf": [
-                              {
-                                "$ref": "#/components/schemas/hostWriteStatusSchema"
-                              },
-                              {
-                                "type": "null"
-                              }
-                            ]
-                          },
-                          "approval": {
-                            "$ref": "#/components/schemas/agentApprovalSchema"
-                          },
-                          "enrolledVia": {
-                            "anyOf": [
-                              {
-                                "type": "string"
-                              },
-                              {
-                                "type": "null"
-                              }
-                            ]
-                          },
-                          "pendingSince": {
-                            "anyOf": [
-                              {
-                                "type": "string",
-                                "format": "date-time",
-                                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$"
-                              },
-                              {
-                                "type": "null"
-                              }
-                            ]
-                          },
-                          "groupId": {
-                            "anyOf": [
-                              {
-                                "type": "string"
-                              },
-                              {
-                                "type": "null"
-                              }
-                            ]
-                          },
-                          "sensorsVersion": {
-                            "type": "integer",
-                            "minimum": 0,
-                            "maximum": 9007199254740991
-                          },
-                          "sensors": {
-                            "type": "array",
-                            "items": {
-                              "type": "object",
-                              "properties": {
-                                "id": {
-                                  "type": "string"
-                                },
-                                "agentId": {
-                                  "type": "string"
-                                },
-                                "groupId": {
-                                  "anyOf": [
-                                    {
-                                      "type": "string"
-                                    },
-                                    {
-                                      "type": "null"
-                                    }
-                                  ]
-                                },
-                                "kind": {
-                                  "$ref": "#/components/schemas/sensorKindSchema"
-                                },
-                                "enabled": {
-                                  "type": "boolean"
-                                },
-                                "config": {
-                                  "default": {},
-                                  "type": "object",
-                                  "propertyNames": {
-                                    "type": "string"
-                                  },
-                                  "additionalProperties": {}
-                                },
-                                "state": {
-                                  "default": "unknown",
-                                  "type": "string",
-                                  "enum": [
-                                    "running",
-                                    "failed",
-                                    "unknown"
-                                  ]
-                                },
-                                "stateError": {
-                                  "default": null,
-                                  "anyOf": [
-                                    {
-                                      "type": "string"
-                                    },
-                                    {
-                                      "type": "null"
-                                    }
-                                  ]
-                                },
-                                "stateAt": {
-                                  "default": null,
-                                  "anyOf": [
-                                    {
-                                      "type": "string",
-                                      "format": "date-time",
-                                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$"
-                                    },
-                                    {
-                                      "type": "null"
-                                    }
-                                  ]
-                                },
-                                "panics": {
-                                  "default": 0,
-                                  "type": "integer",
-                                  "minimum": 0,
-                                  "maximum": 9007199254740991
-                                },
-                                "undelivered": {
-                                  "default": [],
-                                  "type": "array",
-                                  "items": {
-                                    "type": "object",
-                                    "properties": {
-                                      "name": {
-                                        "type": "string"
-                                      },
-                                      "reason": {
-                                        "type": "string",
-                                        "enum": [
-                                          "token_missing",
-                                          "token_inactive",
-                                          "no_file",
-                                          "too_large",
-                                          "over_budget",
-                                          "invalid",
-                                          "agent_too_old",
-                                          "not_armed"
-                                        ]
-                                      }
-                                    },
-                                    "required": [
-                                      "name",
-                                      "reason"
-                                    ]
-                                  }
-                                }
-                              },
-                              "required": [
-                                "kind",
-                                "enabled",
-                                "config",
-                                "state",
-                                "stateError",
-                                "stateAt",
-                                "panics",
-                                "undelivered"
-                              ]
-                            }
-                          }
-                        },
-                        "required": [
-                          "id",
-                          "hostname",
-                          "platform",
-                          "version",
-                          "status",
-                          "lastSeenAt",
-                          "hostWrites",
-                          "sensors"
-                        ]
+                        "$ref": "#/components/schemas/agentInfoSchema"
                       }
                     },
                     {
@@ -1976,6 +1741,55 @@
       }
     },
     "/api/v1/agents/{id}": {
+      "get": {
+        "operationId": "getAgentsById",
+        "tags": [
+          "agents"
+        ],
+        "summary": "Read one agent, with its sensors, as the full agent list gives it",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/agentIdSchema"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/agentInfoSchema"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/apiErrorSchema"
+                }
+              }
+            }
+          }
+        },
+        "x-f0-permission": "read",
+        "x-f0-scopes": []
+      },
       "patch": {
         "operationId": "patchAgentsById",
         "tags": [
@@ -4854,6 +4668,308 @@
         "x-f0-permission": "releases:write",
         "x-f0-scopes": [],
         "x-f0-audit": "codesign_cert.delete"
+      }
+    },
+    "/api/v1/coverage": {
+      "get": {
+        "operationId": "getCoverage",
+        "tags": [
+          "coverage"
+        ],
+        "summary": "Which ATT&CK techniques, hosts and known networks have a decoy",
+        "description": "Every technique of the table, covered or not; approved agents only (pending ones are a count). Lists are capped and carry totals: 20 hosts per technique, 200 agents per agent list, 50 tokens due for review.",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "generatedAt": {
+                      "type": "string",
+                      "format": "date-time",
+                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$"
+                    },
+                    "techniques": {
+                      "maxItems": 21,
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "$ref": "#/components/schemas/attackTechniqueIdSchema"
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "tactics": {
+                            "type": "array",
+                            "items": {
+                              "$ref": "#/components/schemas/attackTacticSchema"
+                            }
+                          },
+                          "tokens": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 9007199254740991
+                          },
+                          "sensors": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 9007199254740991
+                          },
+                          "hosts": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 9007199254740991
+                          },
+                          "hostSample": {
+                            "maxItems": 20,
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "agentId": {
+                                  "type": "string"
+                                },
+                                "hostname": {
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "agentId",
+                                "hostname"
+                              ]
+                            }
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "name",
+                          "tactics",
+                          "tokens",
+                          "sensors",
+                          "hosts",
+                          "hostSample"
+                        ]
+                      }
+                    },
+                    "hosts": {
+                      "type": "object",
+                      "properties": {
+                        "total": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 9007199254740991
+                        },
+                        "withDecoy": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 9007199254740991
+                        },
+                        "without": {
+                          "maxItems": 200,
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "agentId": {
+                                "type": "string"
+                              },
+                              "hostname": {
+                                "type": "string"
+                              },
+                              "lastSeenAt": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              }
+                            },
+                            "required": [
+                              "agentId",
+                              "hostname",
+                              "lastSeenAt"
+                            ]
+                          }
+                        },
+                        "withoutTotal": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 9007199254740991
+                        }
+                      },
+                      "required": [
+                        "total",
+                        "withDecoy",
+                        "without",
+                        "withoutTotal"
+                      ]
+                    },
+                    "agentsWithoutEnabledSensor": {
+                      "maxItems": 200,
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "agentId": {
+                            "type": "string"
+                          },
+                          "hostname": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "agentId",
+                          "hostname"
+                        ]
+                      }
+                    },
+                    "agentsWithoutEnabledSensorTotal": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "pendingAgents": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "networks": {
+                      "maxItems": 1000,
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "cidr": {
+                            "type": "string"
+                          },
+                          "label": {
+                            "type": "string"
+                          },
+                          "agents": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 9007199254740991
+                          },
+                          "agentsWithDecoy": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 9007199254740991
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "cidr",
+                          "label",
+                          "agents",
+                          "agentsWithDecoy"
+                        ]
+                      }
+                    },
+                    "reviewDue": {
+                      "type": "object",
+                      "properties": {
+                        "total": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 9007199254740991
+                        },
+                        "tokens": {
+                          "maxItems": 50,
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "id": {
+                                "type": "string"
+                              },
+                              "type": {
+                                "$ref": "#/components/schemas/tokenTypeSchema"
+                              },
+                              "memo": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              },
+                              "owner": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              },
+                              "reviewAt": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "id",
+                              "type",
+                              "memo",
+                              "owner",
+                              "reviewAt"
+                            ]
+                          }
+                        }
+                      },
+                      "required": [
+                        "total",
+                        "tokens"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "generatedAt",
+                    "techniques",
+                    "hosts",
+                    "agentsWithoutEnabledSensor",
+                    "agentsWithoutEnabledSensorTotal",
+                    "pendingAgents",
+                    "networks",
+                    "reviewDue"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/apiErrorSchema"
+                }
+              }
+            }
+          }
+        },
+        "x-f0-permission": "read",
+        "x-f0-scopes": []
       }
     },
     "/api/v1/enrollment-tokens": {
@@ -10136,6 +10252,220 @@
         "type": "string",
         "pattern": "^agt_[0-9a-f]{16}$"
       },
+      "agentInfoSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "hostname": {
+            "type": "string"
+          },
+          "platform": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "memo": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/agentStatusSchema"
+          },
+          "lastSeenAt": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reenrollUntil": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "lastSourceIp": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "hostWrites": {
+            "default": null,
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/hostWriteStatusSchema"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "approval": {
+            "$ref": "#/components/schemas/agentApprovalSchema"
+          },
+          "enrolledVia": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "pendingSince": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "groupId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "sensorsVersion": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "sensors": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "agentId": {
+                  "type": "string"
+                },
+                "groupId": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "kind": {
+                  "$ref": "#/components/schemas/sensorKindSchema"
+                },
+                "enabled": {
+                  "type": "boolean"
+                },
+                "config": {
+                  "default": {},
+                  "type": "object",
+                  "propertyNames": {
+                    "type": "string"
+                  },
+                  "additionalProperties": {}
+                },
+                "state": {
+                  "default": "unknown",
+                  "$ref": "#/components/schemas/sensorRunStateSchema"
+                },
+                "stateError": {
+                  "default": null,
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "stateAt": {
+                  "default": null,
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "format": "date-time",
+                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "panics": {
+                  "default": 0,
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "undelivered": {
+                  "default": [],
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/undeliveredFileSchema"
+                  }
+                }
+              },
+              "required": [
+                "kind",
+                "enabled",
+                "config",
+                "state",
+                "stateError",
+                "stateAt",
+                "panics",
+                "undelivered"
+              ]
+            }
+          }
+        },
+        "required": [
+          "id",
+          "hostname",
+          "platform",
+          "version",
+          "status",
+          "lastSeenAt",
+          "hostWrites",
+          "sensors"
+        ]
+      },
       "agentRetireAnswerSchema": {
         "type": "object",
         "properties": {
@@ -11061,6 +11391,14 @@
           "winlog"
         ]
       },
+      "sensorRunStateSchema": {
+        "type": "string",
+        "enum": [
+          "running",
+          "failed",
+          "unknown"
+        ]
+      },
       "smbShareNameSchema": {
         "type": "string",
         "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$"
@@ -11576,6 +11914,34 @@
           "azure_config",
           "ad_account",
           "honeypot"
+        ]
+      },
+      "undeliveredFileSchema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "reason": {
+            "$ref": "#/components/schemas/undeliveredReasonSchema"
+          }
+        },
+        "required": [
+          "name",
+          "reason"
+        ]
+      },
+      "undeliveredReasonSchema": {
+        "type": "string",
+        "enum": [
+          "token_missing",
+          "token_inactive",
+          "no_file",
+          "too_large",
+          "over_budget",
+          "invalid",
+          "agent_too_old",
+          "not_armed"
         ]
       },
       "utcDatetimeSchema": {

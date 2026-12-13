@@ -498,6 +498,19 @@ export function countBreadcrumbs(db: DbOrTx, agentId: string | undefined, states
 }
 
 /**
+ * The agents (planting agents) with a live breadcrumb: one in a state that
+ * is not final (FINAL_STATES). One read, whatever the number of rows.
+ */
+export function agentsWithLiveBreadcrumbs(db: DbOrTx): Set<string> {
+  const rows = db
+    .selectDistinct({ agentId: breadcrumbs.agentId })
+    .from(breadcrumbs)
+    .where(notInArray(breadcrumbs.state, [...FINAL_STATES]))
+    .all();
+  return new Set(rows.map((r) => r.agentId));
+}
+
+/**
  * The breadcrumb planted for `targetTokenId` under this user name (folded):
  * the one in a state that is not final (there is at most one), else the
  * newest final one, else null.
