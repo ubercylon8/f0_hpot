@@ -1473,7 +1473,7 @@ func TestWinlogAgreesWithTheSharedLists(t *testing.T) {
 	for _, m := range regexp.MustCompile(`"([a-z_]+)"`).FindAllSubmatch(block[1], -1) {
 		shared[string(m[1])] = true
 	}
-	named := map[string]bool{"events_truncated": true, "bookmark_lost": true}
+	named := map[string]bool{"events_truncated": true, "events_skipped": true, "bookmark_lost": true}
 	m := winlogTestMatcher(t)
 	for _, name := range winlogFixtureNames(t) {
 		if tr, ok := winlogMap(t, m, winlogFixture(t, name)); ok {
