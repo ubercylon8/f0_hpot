@@ -118,6 +118,8 @@ export const agentInfoSchema = z.object({
    * (POST /agents/:id/reenroll); null when that window is not open.
    */
   reenrollUntil: z.string().datetime().nullable().optional(),
+  /** The canonical address of its last heartbeat (through F0_TRUSTED_PROXIES; may be shared, NAT); null when none parsed; absent from an older API. */
+  lastSourceIp: z.string().nullable().optional(),
   /** The agent's host writer as its last heartbeat reported it; null: it has not reported one (a release before host-write records). */
   hostWrites: hostWriteStatusSchema.nullable().default(null),
   sensors: z.array(

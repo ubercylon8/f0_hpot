@@ -5,6 +5,7 @@
 import { z } from "zod";
 import { incidentBreadcrumbSchema, incidentSeveritySchema } from "./incident.js";
 import { tokenTypeSchema } from "./token.js";
+import { tokenTagSchema } from "./token-meta.js";
 
 export const eventIdSchema = z.string().regex(/^[a-z0-9]{16,64}$/);
 export type EventId = z.infer<typeof eventIdSchema>;
@@ -25,6 +26,8 @@ export const systemAlertCodeSchema = z.enum([
   "sensor_failed",
   "agent_report_refused",
   "agent_enroll_refused",
+  "token_review_due",
+  "suppression_changed",
 ]);
 export type SystemAlertCode = z.infer<typeof systemAlertCodeSchema>;
 
@@ -52,6 +55,8 @@ export const alertChannelFilterSchema = z
     minSeverity: incidentSeveritySchema.optional(),
     tokenTypes: z.array(tokenTypeSchema).max(32).optional(),
     tokenIds: z.array(z.string().max(64)).max(200).optional(),
+    /** Any of these token tags; a system alert carries no tags. */
+    tags: z.array(tokenTagSchema).max(32).optional(),
     system: z.boolean().optional(),
   })
   .strict();

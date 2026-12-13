@@ -93,8 +93,23 @@ export const auditActionSchema = z.enum([
   "system.breadcrumb_keys_rekeyed",
   "system.retention",
   ...CLOUD_AUDIT_ACTIONS,
+  "token.bulk_tags",
+  "incident_group.ack",
+  "incident_group.bulk_ack",
+  "incident_group.notes",
+  "known_network.create",
+  "known_network.update",
+  "known_network.delete",
+  "suppression.create",
+  "suppression.update",
+  "suppression.end",
+  "auth.step_up",
+  "auth.step_up_failed",
 ]);
 export type AuditAction = z.infer<typeof auditActionSchema>;
+
+/** How long a console session's confirmation with its key allows a secret reveal (step-up). */
+export const STEP_UP_WINDOW_MS = 300_000;
 
 export const auditActorKindSchema = z.enum(["key", "env_admin", "agent", "system", "anonymous"]);
 export type AuditActorKind = z.infer<typeof auditActorKindSchema>;
