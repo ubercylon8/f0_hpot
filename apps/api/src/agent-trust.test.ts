@@ -12,7 +12,7 @@ import { createDb, migrate, type Db } from "./db/index.js";
 import { auditLog } from "./db/schema.js";
 import { hostnameKey } from "./routes/agents.js";
 import { buildServer } from "./server.js";
-import { agentEvent, agentFixture, bearer, makeKey } from "./test-helpers.js";
+import { agentEvent, agentFixture, bearer, makeKey, putSensors } from "./test-helpers.js";
 
 const ENV = ["F0_ADMIN_TOKEN", "F0_INTERNAL_SECRET", "F0_ENROLLMENT_TOKEN", "F0_OPEN_MODE"] as const;
 const saved: Record<string, string | undefined> = {};
@@ -289,7 +289,7 @@ describe("agent reports are bound to assigned tokens", () => {
     const s = await setup();
     const a = await s.agent("host-a");
     const tokenId = await a.sensorToken();
-    expect((await s.inject("PUT", `/api/v1/agents/${a.agentId}/sensors`, { sensors: [] })).statusCode).toBe(200);
+    expect((await putSensors(s.app, s.admin, a.agentId, [])).statusCode).toBe(200);
     const res = await a.report({ tokenId, severity: "high", event: agentEvent(tokenId) });
     expect(res.statusCode).toBe(201);
   });

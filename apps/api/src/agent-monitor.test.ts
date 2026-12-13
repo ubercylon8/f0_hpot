@@ -9,7 +9,7 @@ import { AGENT_SILENT_MS } from "./alerts/agent-monitor.js";
 import { SYSTEM_ALERT_INTERVAL_MS } from "./alerts/health.js";
 import { agents, agentSensors, alerts, pipelineState } from "./db/schema.js";
 import { buildServer } from "./server.js";
-import { agentEvent, agentFixture, bearer, type AgentFixture } from "./test-helpers.js";
+import { agentEvent, agentFixture, bearer, putSensors, type AgentFixture } from "./test-helpers.js";
 
 const ENV = ["F0_ADMIN_TOKEN", "F0_INTERNAL_SECRET", "F0_ENROLLMENT_TOKEN", "F0_OPEN_MODE"] as const;
 const saved: Record<string, string | undefined> = {};
@@ -149,12 +149,7 @@ describe("agent silence", () => {
     const s = await setup();
     await s.agent("host-none", false);
     const disabled = await s.agent("host-off", false);
-    const put = await s.app.inject({
-      method: "PUT",
-      url: `/api/v1/agents/${disabled.agentId}/sensors`,
-      headers: s.admin,
-      payload: { sensors: [{ kind: "ssh", enabled: false, config: {} }] },
-    });
+    const put = await putSensors(s.app, s.admin, disabled.agentId, [{ kind: "ssh", enabled: false, config: {} }]);
     expect(put.statusCode).toBe(200);
     s.monitor.check(T0 + HOUR);
     expect(s.systemAlerts("agent_silent")).toHaveLength(0);
@@ -437,12 +432,13 @@ describe("sensor state from heartbeats", () => {
   it("sensors of one kind failing together raise one alert; a later one is held and goes out alone", async () => {
     const s = await setup();
     const a = await s.agent("host-a", false);
-    const put = await s.app.inject({
-      method: "PUT",
-      url: `/api/v1/agents/${a.agentId}/sensors`,
-      headers: s.admin,
-      payload: { sensors: Array.from({ length: 11 }, () => ({ kind: "ssh", enabled: true, config: {} })) },
-    });
+    // Each on a port of its own: two on one port are refused (port_clash).
+    const put = await putSensors(
+      s.app,
+      s.admin,
+      a.agentId,
+      Array.from({ length: 11 }, (_, i) => ({ kind: "ssh", enabled: true, config: { port: 20000 + i } })),
+    );
     expect(put.statusCode).toBe(200);
     const ids = (await s.listed(a.agentId)).sensors.map((x) => x.id);
     expect(ids).toHaveLength(11);

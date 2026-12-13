@@ -23,7 +23,7 @@ import {
 import { createDb, migrate, type Db } from "./db/index.js";
 import { alerts, auditLog, incidents } from "./db/schema.js";
 import { buildServer } from "./server.js";
-import { agentFixture, agentEvent, bearer, makeKey, type AgentFixture } from "./test-helpers.js";
+import { agentFixture, agentEvent, bearer, makeKey, putSensors, type AgentFixture } from "./test-helpers.js";
 import { attributionDeps, MAX_NTLM_CANDIDATES } from "./breadcrumbs/attribute.js";
 import { loadBreadcrumbKey, passwordHmac, type BreadcrumbKey } from "./breadcrumbs/keys.js";
 import { insertBreadcrumb } from "./breadcrumbs/store.js";
@@ -120,7 +120,7 @@ async function sensorsOf(app: FastifyInstance, admin: Record<string, string>, ag
 }
 
 async function saveSensors(app: FastifyInstance, admin: Record<string, string>, agentId: string, sensors: unknown[]): Promise<string[]> {
-  const res = await app.inject({ method: "PUT", url: `/api/v1/agents/${agentId}/sensors`, headers: admin, payload: { sensors } });
+  const res = await putSensors(app, admin, agentId, sensors);
   expect(res.statusCode, res.body).toBe(200);
   return (await sensorsOf(app, admin, agentId)).map((s) => s.config["token_id"] as string);
 }

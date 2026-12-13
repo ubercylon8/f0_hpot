@@ -5,6 +5,7 @@ import * as schema from "./schema.js";
 import { markLegacyBreakerDisabled } from "../alerts/health.js";
 import { backfillLabels } from "../alerts/routing.js";
 import { backfillIncidentGroups, type BackfillResult } from "../triage/groups.js";
+import { portAsNumber } from "../sensor-save.js";
 
 export type Db = BetterSQLite3Database<typeof schema>;
 
@@ -644,6 +645,21 @@ export function migrate(db: Db, log: MigrateLog = SILENT): void {
     CREATE INDEX IF NOT EXISTS suppressions_live_idx ON suppressions (ends_at) WHERE ended_at IS NULL;
     CREATE INDEX IF NOT EXISTS incidents_group_suppressed_idx ON incidents (group_id, suppressed_by) WHERE suppressed_by IS NOT NULL;
   `);
+  // The version an agent's sensors are edited from (sensor-save.ts). The
+  // column gates the one-time rewrite of stored ports given as strings, so
+  // both commit together.
+  client.transaction(() => {
+    if (addColumnIfMissing(client, "agents", "sensors_version", "sensors_version INTEGER NOT NULL DEFAULT 0")) {
+      storedPortsAsNumbers(client);
+    }
+  })();
+  // A row of a group's profile materialised for the agent: one per agent
+  // and profile sensor. Null on the agent's own rows.
+  addColumnIfMissing(client, "agent_sensors", "group_id", "group_id TEXT");
+  addColumnIfMissing(client, "agent_sensors", "group_sensor_id", "group_sensor_id TEXT");
+  client.exec(
+    "CREATE UNIQUE INDEX IF NOT EXISTS agent_sensors_group_sensor_idx ON agent_sensors (agent_id, group_sensor_id) WHERE group_sensor_id IS NOT NULL",
+  );
   // The backfill rewrote every incident row through the WAL: empty it
   // (outside the transaction). A blocked checkpoint is left to SQLite's own.
   if (backfilled !== null && backfilled.incidents > 0) truncateWal(db);
@@ -675,6 +691,36 @@ function bindExistingAgentTokens(client: Database.Database): void {
       WHERE EXISTS (SELECT 1 FROM agents a WHERE a.id = d.agent_id)
       GROUP BY d.agent_id, d.token_id;
   `);
+}
+
+/**
+ * Stored sensors whose `port` is a decimal string of a port get it as a
+ * number (portAsNumber): the agent bound its default for the string, the
+ * clash check read the string. Such a row's reported state is cleared (the
+ * agent now binds another port) and its agent's sensors version rises once.
+ * Any other string is left: the agent and the check both read the default.
+ */
+function storedPortsAsNumbers(client: Database.Database): void {
+  const rows = client
+    .prepare(
+      `SELECT id, agent_id AS agentId, kind, config FROM agent_sensors
+        WHERE (CASE WHEN json_valid(config) THEN json_type(config, '$.port') END) = 'text'`,
+    )
+    .all() as { id: string; agentId: string; kind: string; config: string }[];
+  const update = client.prepare(
+    "UPDATE agent_sensors SET config = ?, state = NULL, state_error = NULL, state_at = NULL WHERE id = ?",
+  );
+  const changed = new Set<string>();
+  for (const r of rows) {
+    const config = JSON.parse(r.config) as unknown;
+    if (typeof config !== "object" || config === null || Array.isArray(config)) continue;
+    const next = portAsNumber(r.kind, config as Record<string, unknown>);
+    if (next === config) continue;
+    update.run(JSON.stringify(next), r.id);
+    changed.add(r.agentId);
+  }
+  const bump = client.prepare("UPDATE agents SET sensors_version = sensors_version + 1 WHERE id = ?");
+  for (const agentId of changed) bump.run(agentId);
 }
 
 /** Adds the column unless it exists; returns whether it added it. */

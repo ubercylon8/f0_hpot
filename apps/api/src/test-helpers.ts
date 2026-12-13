@@ -38,6 +38,29 @@ export function makeKey(
 
 export const bearer = (key: string) => ({ authorization: `Bearer ${key}` });
 
+/** The agent's `sensorsVersion` as GET /api/v1/agents?view=summary answers it (`headers`: a console caller's). */
+export async function sensorsVersionOf(app: FastifyInstance, headers: Record<string, string>, agentId: string): Promise<number> {
+  const res = await app.inject({ method: "GET", url: "/api/v1/agents?view=summary", headers });
+  if (res.statusCode !== 200) throw new Error(`sensorsVersionOf: agent summary answered ${res.statusCode}: ${res.body}`);
+  const row = (res.json() as { id: string; sensorsVersion: number }[]).find((a) => a.id === agentId);
+  if (row === undefined) throw new Error(`sensorsVersionOf: no agent ${agentId}`);
+  return row.sensorsVersion;
+}
+
+/**
+ * PUT /api/v1/agents/:id/sensors with `sensors`, from the agent's current
+ * `sensorsVersion` (read first): a save as a console that loaded them now.
+ */
+export async function putSensors(
+  app: FastifyInstance,
+  headers: Record<string, string>,
+  agentId: string,
+  sensors: unknown[],
+): Promise<LightMyRequestResponse> {
+  const sensorsVersion = await sensorsVersionOf(app, headers, agentId);
+  return app.inject({ method: "PUT", url: `/api/v1/agents/${agentId}/sensors`, headers, payload: { sensors, sensorsVersion } });
+}
+
 /** An agent-reported detection (detail.sensor marks it as one). */
 export function agentEvent(
   tokenId: string,
@@ -105,13 +128,11 @@ export async function agentFixture(
   const headers = { ...bearer(agentKey), "x-agent-id": agentId };
   const assigned: string[] = [];
 
+  // Each ssh sensor after the first on a port of its own: two on one port
+  // are refused (port_clash).
   const saveSensors = async (configs: Record<string, unknown>[]): Promise<void> => {
-    const res = await app.inject({
-      method: "PUT",
-      url: `/api/v1/agents/${agentId}/sensors`,
-      headers: admin,
-      payload: { sensors: configs.map((config) => ({ kind: "ssh", enabled: true, config })) },
-    });
+    const sensors = configs.map((config, i) => ({ kind: "ssh", enabled: true, config: i === 0 ? config : { ...config, port: 30000 + i } }));
+    const res = await putSensors(app, admin, agentId, sensors);
     if (res.statusCode !== 200) {
       throw new Error(`agentFixture: sensor save answered ${res.statusCode}: ${res.body}`);
     }

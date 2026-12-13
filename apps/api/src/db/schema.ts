@@ -189,6 +189,9 @@ export const agents = sqliteTable("agents", {
   // F0_TRUSTED_PROXIES decides); null before one, or when it did not parse.
   // Read only for source labels (triage/networks.ts).
   lastSourceIp: text("last_source_ip"),
+  // Increases with every change to the agent's agent_sensors rows: a sensor
+  // save names the version it was edited from (sensor-save.ts).
+  sensorsVersion: integer("sensors_version").notNull().default(0),
 });
 
 /**
@@ -228,8 +231,18 @@ export const agentSensors = sqliteTable(
     stateError: text("state_error"),
     stateAt: text("state_at"),
     panics: integer("panics").notNull().default(0),
+    // A row of a group's profile, materialised for this agent: the group and
+    // the profile sensor it is (read-only in the agent's editor). Both null
+    // for the agent's own sensors.
+    groupId: text("group_id"),
+    groupSensorId: text("group_sensor_id"),
   },
-  (t) => [index("agent_sensors_agent_idx").on(t.agentId)],
+  (t) => [
+    index("agent_sensors_agent_idx").on(t.agentId),
+    uniqueIndex("agent_sensors_group_sensor_idx")
+      .on(t.agentId, t.groupSensorId)
+      .where(sql`${t.groupSensorId} IS NOT NULL`),
+  ],
 );
 
 export const tokenFiles = sqliteTable(

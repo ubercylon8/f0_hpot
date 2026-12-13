@@ -8,7 +8,7 @@ import { eq } from "drizzle-orm";
 import { agentSensors, agents } from "./db/schema.js";
 import { newId } from "./ids.js";
 import { buildServer } from "./server.js";
-import { agentFixture, bearer } from "./test-helpers.js";
+import { agentFixture, bearer, putSensors } from "./test-helpers.js";
 
 // What GET /agents and a heartbeat cost in queries when many agents share
 // the same decoy token files: each token is looked up once per listing or
@@ -60,12 +60,7 @@ describe("decoy token files shared by many agents", () => {
     // One agent enrolled and saved as the console does; the others (the
     // enrollment rate limit would refuse them) as copies of its rows.
     const agent = await agentFixture(app, { admin });
-    const res = await app.inject({
-      method: "PUT",
-      url: `/api/v1/agents/${agent.agentId}/sensors`,
-      headers: admin,
-      payload: { sensors: [{ kind: "smb", enabled: true, config: { share: "Finance", files } }] },
-    });
+    const res = await putSensors(app, admin, agent.agentId, [{ kind: "smb", enabled: true, config: { share: "Finance", files } }]);
     expect(res.statusCode).toBe(200);
     const row = db.select().from(agents).where(eq(agents.id, agent.agentId)).get()!;
     const sensor = db.select().from(agentSensors).where(eq(agentSensors.agentId, agent.agentId)).get()!;

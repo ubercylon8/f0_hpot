@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { suggestBreadcrumbPath } from "@f0/deception-shared";
 import { buildServer } from "./server.js";
-import { agentFixture, bearer, type AgentFixture } from "./test-helpers.js";
+import { agentFixture, bearer, putSensors, type AgentFixture } from "./test-helpers.js";
 import { checkRenderInput, type RenderInput } from "./breadcrumbs/render.js";
 import { generatePassword } from "./breadcrumbs/wording.js";
 import { renderRefusalMessage } from "./routes/breadcrumbs.js";
@@ -110,7 +110,7 @@ describe("POST /api/v1/agents/:id/breadcrumbs refused by the templates", () => {
       expect(res.statusCode, res.body).toBe(200);
     };
     const sensors = async (agent: AgentFixture, list: unknown[]): Promise<string[]> => {
-      const put = await built.app.inject({ method: "PUT", url: `/api/v1/agents/${agent.agentId}/sensors`, headers: admin, payload: { sensors: list } });
+      const put = await putSensors(built.app, admin, agent.agentId, list);
       expect(put.statusCode, put.body).toBe(200);
       const got = await built.app.inject({ method: "GET", url: "/api/v1/agents", headers: admin });
       const row = (got.json() as { id: string; sensors: { config: Record<string, unknown> }[] }[]).find((a) => a.id === agent.agentId);
