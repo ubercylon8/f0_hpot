@@ -1,6 +1,7 @@
 import { capturedEntrySchema } from "@f0/deception-shared";
 import type { CapturedEntry, Incident } from "../api.js";
 import { cloudIncidentWords } from "./cloud.js";
+import { winlogIncidentWords } from "./directory.js";
 
 /**
  * What the incident's event says was captured (`event.captured`), entry by
@@ -92,6 +93,12 @@ export function incidentSummary(i: Incident): IncidentSummary {
   // decided by the token's type and the outcome together, never the detail alone.
   const cloud = cloudIncidentWords(i);
   if (cloud !== null) return { label: cloud.label, detail: cloud.facts.join(" · "), sourceIp: cloud.sourceIp };
+
+  if (i.event.kind === "agent" && str("sensor") === "winlog") {
+    // A domain controller's event about a watched account: its own words (lib/directory.ts).
+    const words = winlogIncidentWords(d);
+    if (words !== null) return { label: words.label, detail: words.detail, sourceIp };
+  }
 
   if (i.event.kind === "agent") {
     const sensor = str("sensor") ?? "agent";

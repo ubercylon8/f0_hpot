@@ -91,8 +91,12 @@ const TYPES = [
   // credentials file come from the cloud section (cloudCheck), not artifacts.
   { id: "aws_keys", label: "AWS Key Decoy", downloads: ["aws_decoy_readme.txt"], cloud: "aws", trigger: (id) => [`/${id}/aws`, 200] },
   { id: "azure_config", label: "Azure SP Decoy", downloads: ["azure_decoy_readme.txt"], cloud: "azure", trigger: (id) => [`/${id}/azure`, 200] },
+  // A directory account: made by the script the operator runs, never by the product; no gateway trigger.
+  { id: "ad_account", label: "AD Account", ad: true, downloads: ["create-account.ps1", "remove-account.ps1"] },
   { id: "honeypot", label: "Honeypot Link", downloads: [] },
 ];
+
+const RUN_AD = Date.now().toString(36).slice(-6);
 
 async function createViaUi(page, t, clonePort) {
   // Defensive: a previous iteration may have left a dialog/drawer open
@@ -117,6 +121,12 @@ async function createViaUi(page, t, clonePort) {
   if (t.cmdName) {
     await dialog.getByRole("combobox").nth(1).click();
     await page.getByRole("option", { name: t.cmdName, exact: true }).click();
+  }
+  if (t.ad) {
+    // Only the kind's own fields show: a Kerberoastable account asks for an SPN, not a DNS host name.
+    if ((await dialog.getByLabel("DNS host name").count()) !== 0) throw new Error("the DNS host name shows for a kerberoast account");
+    await dialog.getByLabel("Account name").fill(`svc-e2e${RUN_AD}`);
+    await dialog.getByLabel("Service principal name").fill("MSSQLSvc/db1.example.test:1433");
   }
   if (t.filename) await dialog.getByPlaceholder("e.g. Q4-board-pack.docx").fill(t.filename);
   await dialog.getByPlaceholder("where this is planted").fill(`e2e ${t.id}`);
@@ -260,6 +270,14 @@ async function testType(page, t, clonePort) {
     }
     if (t.clone) {
       await page.waitForSelector("text=clone ok", { timeout: 10_000 });
+    }
+    if (t.ad) {
+      // The drawer's card: both scripts, the GUID note, and no agent watching yet.
+      const card = page.getByTestId("ad-account-card");
+      await card.getByRole("button", { name: "Download create script" }).waitFor();
+      await card.getByRole("button", { name: "Download remove script" }).waitFor();
+      await card.getByText("Keep the GUID the create script prints: the remove script asks for it.").waitFor();
+      await card.getByText("no agent watches this account yet").waitFor({ timeout: 10_000 });
     }
     if (t.cloud) {
       // Reported on its own line as well as under the type.

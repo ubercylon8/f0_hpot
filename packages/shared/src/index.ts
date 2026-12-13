@@ -8,3 +8,4 @@ export * from "./host-path.js";
 export * from "./breadcrumb.js";
 export * from "./breadcrumb-api.js";
 export * from "./cloud.js";
+export * from "./directory.js";

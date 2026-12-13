@@ -22,6 +22,7 @@ export const sensorKindSchema = z.enum([
   "rdp",
   "planted_credential",
   "file_watch",
+  "winlog",
 ]);
 export type SensorKind = z.infer<typeof sensorKindSchema>;
 

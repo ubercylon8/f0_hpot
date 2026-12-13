@@ -7,6 +7,7 @@ import {
   ApiError,
   downloadCloudFile,
   downloadFile,
+  type AgentRow,
   type Incident,
   type TokenArtifact,
   type TokenDetail,
@@ -25,11 +26,28 @@ import {
   cloudFailureWords,
   cloudHeldLine,
   cloudProviderOf,
-  cloudRefusalWords,
   cloudStateLine,
   takeArmBody,
 } from "@/lib/cloud";
 import { InertText } from "@/lib/inert-text";
+import {
+  AD_GUID_NOTE,
+  AD_KIND_WORDS,
+  AD_KINDS,
+  AD_AGENTS_UNREAD,
+  AD_NOT_WATCHED,
+  AD_RUN_NOTE,
+  AD_SCRIPTS,
+  AD_WATCH_NOTE,
+  EMPTY_AD_FORM,
+  adAccountConfigOf,
+  adBlockedReason,
+  adFormIssues,
+  tokenActionFailure,
+  watchedBy,
+  type AdForm,
+} from "@/lib/directory";
+import { isDirectoryTokenType } from "@f0/deception-shared";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { CopyButton } from "@/components/CopyButton";
 import { SeverityBadge } from "@/components/SeverityBadge";
@@ -158,7 +176,9 @@ function CreateTokenDialog({
   const [serverKind, setServerKind] = useState("nginx");
   const [cmdName, setCmdName] = useState("ifconfig");
   const [filename, setFilename] = useState("");
+  const [ad, setAd] = useState<AdForm>(EMPTY_AD_FORM);
   const [busy, setBusy] = useState(false);
+  const blockedId = useId();
   const [created, setCreated] = useState<{
     id: string;
     artifacts: TokenArtifact[];
@@ -173,7 +193,13 @@ function CreateTokenDialog({
     setTargetUrl("");
     setDecoyPath("");
     setFilename("");
+    setAd(EMPTY_AD_FORM);
   }
+
+  const adIssues = isDirectoryTokenType(type) ? adFormIssues(ad) : {};
+  const adBlocked = Object.keys(adIssues).length > 0;
+  // Said beside the button: an empty required field marks nothing until it holds something.
+  const adReason = isDirectoryTokenType(type) ? adBlockedReason(ad) : null;
 
   async function create() {
     const config: Record<string, unknown> = {};
@@ -183,6 +209,7 @@ function CreateTokenDialog({
       config["server_kind"] = serverKind;
     }
     if (type === "sensitive_cmd") config["cmd_name"] = cmdName;
+    if (isDirectoryTokenType(type)) Object.assign(config, adAccountConfigOf(ad));
     if (tokenFields(type).includes("filename") && filename.trim()) {
       config["filename"] = filename.trim();
     }
@@ -296,6 +323,9 @@ function CreateTokenDialog({
                   </p>
                 </div>
               )}
+              {isDirectoryTokenType(type) && (
+                <AdAccountFields form={ad} onChange={setAd} issues={adIssues} />
+              )}
               <div className="space-y-1.5">
                 <Label>Memo (optional)</Label>
                 <Input
@@ -305,8 +335,17 @@ function CreateTokenDialog({
                 />
               </div>
             </div>
-            <DialogFooter>
-              <Button onClick={() => void create()} disabled={busy}>
+            <DialogFooter className="items-center">
+              {adReason !== null && (
+                <p id={blockedId} className="text-xs text-faint">
+                  {adReason}
+                </p>
+              )}
+              <Button
+                onClick={() => void create()}
+                disabled={busy || adBlocked}
+                aria-describedby={adReason !== null ? blockedId : undefined}
+              >
                 {busy ? "creating…" : "Create token"}
               </Button>
             </DialogFooter>
@@ -322,6 +361,12 @@ function CreateTokenDialog({
               </DialogDescription>
             </DialogHeader>
             <ArtifactsList artifacts={created.artifacts} files={created.files} />
+            {type === "ad_account" && (
+              <div className="space-y-1 text-xs text-faint">
+                <p>{AD_RUN_NOTE}</p>
+                <p>{AD_GUID_NOTE}</p>
+              </div>
+            )}
             <DialogFooter>
               <Button variant="outline" onClick={reset}>
                 create another
@@ -531,16 +576,6 @@ function CloneStatusCard({ token, onRecloned }: { token: TokenDetail; onRecloned
 }
 
 /**
- * A token action's failure in words: a cloud refusal (a delete refused
- * while a breadcrumb carries the token's key) in the console's words, any
- * other as the API said it.
- */
-function tokenActionFailure(err: unknown): string {
-  if (err instanceof ApiError && err.code === "cloud_token_planted") return cloudRefusalWords(err.code, err.detail);
-  return err instanceof Error ? err.message : String(err);
-}
-
-/**
  * A cloud decoy (aws_keys, azure_config): its state for every role; for
  * tokens:write, the module download, the arm form and, once armed, the
  * credentials download (the two downloads also need credentials:reveal).
@@ -690,6 +725,146 @@ function CloudDecoySection({ token, onChanged }: { token: TokenDetail; onChanged
   );
 }
 
+/** The fields of an ad_account token: the kind, and only what the kind takes. */
+function AdAccountFields({
+  form,
+  onChange,
+  issues,
+}: {
+  form: AdForm;
+  onChange: (f: AdForm) => void;
+  issues: ReturnType<typeof adFormIssues>;
+}) {
+  const base = useId();
+  const set = (patch: Partial<AdForm>) => onChange({ ...form, ...patch });
+  // An issue is said once the field holds something; an empty required one only blocks Create.
+  const said = (field: keyof typeof issues, value: string) => (value.trim() !== "" ? issues[field] : undefined);
+  const field = (name: "sam" | "spn" | "dnsHostName" | "description", label: string, value: string, placeholder: string, patch: (v: string) => Partial<AdForm>, mono = true) => (
+    <div className="space-y-1.5">
+      <Label htmlFor={`${base}-${name}`}>{label}</Label>
+      <Input
+        id={`${base}-${name}`}
+        placeholder={placeholder}
+        value={value}
+        spellCheck={false}
+        autoComplete="off"
+        aria-invalid={said(name, value) !== undefined ? true : undefined}
+        aria-describedby={said(name, value) !== undefined ? `${base}-${name}-issue` : undefined}
+        onChange={(e) => set(patch(e.target.value))}
+        className={mono ? "font-mono text-xs" : undefined}
+      />
+      {said(name, value) !== undefined && (
+        <p id={`${base}-${name}-issue`} className="text-xs text-danger">
+          {said(name, value)}
+        </p>
+      )}
+    </div>
+  );
+  return (
+    <div className="space-y-3" data-testid="ad-account-fields">
+      <div className="space-y-1.5">
+        <Label>Kind of account</Label>
+        <Select value={form.kind} onValueChange={(v) => set({ kind: v as AdForm["kind"] })}>
+          <SelectTrigger aria-label="Kind of account">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {AD_KINDS.map((k) => (
+              <SelectItem key={k} value={k}>
+                {AD_KIND_WORDS[k].label}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+        <p className="text-xs text-faint">{AD_KIND_WORDS[form.kind].hint}</p>
+      </div>
+      {field("sam", form.kind === "computer" ? "Computer name" : "Account name", form.sam, form.kind === "computer" ? "FS9" : "svc-backup", (v) => ({ sam: v }))}
+      {form.kind === "kerberoast" &&
+        field("spn", "Service principal name", form.spn, "MSSQLSvc/db1.example.test:1433", (v) => ({ spn: v }))}
+      {form.kind === "computer" &&
+        field("dnsHostName", "DNS host name", form.dnsHostName, "fs9.example.test", (v) => ({ dnsHostName: v }))}
+      {field("description", "Description (optional)", form.description, "what the account looks like it is for", (v) => ({ description: v }), false)}
+      <p className="text-xs text-faint">{AD_RUN_NOTE}</p>
+    </div>
+  );
+}
+
+/**
+ * An ad_account token: its two scripts, the GUID note and who watches it.
+ * The agents are read once when the card opens (no polling): their sensor
+ * configs hold the winlog token lists.
+ */
+function AdAccountCard({ token }: { token: TokenDetail }) {
+  const [agents, setAgents] = useState<AgentRow[] | null | "failed">(null);
+  const [downloaded, setDownloaded] = useState<{ ok: boolean; text: string } | null>(null);
+  useEffect(() => {
+    let live = true;
+    api
+      .listAgents()
+      .then((rows) => live && setAgents(rows))
+      .catch(() => live && setAgents("failed"));
+    return () => {
+      live = false;
+    };
+  }, [token.id]);
+  const watchers = Array.isArray(agents) ? watchedBy(token.id, agents) : [];
+  return (
+    <div className="space-y-2" data-testid="ad-account-card">
+      <h3 className="text-xs font-medium uppercase tracking-wider text-faint">Active Directory account</h3>
+      <div className="space-y-3 rounded-md border border-border bg-background p-3 text-xs">
+        <div className="flex flex-wrap gap-2">
+          {AD_SCRIPTS.map((f) => (
+            <Button
+              key={f.idx}
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                setDownloaded(null);
+                downloadFile(`/tokens/${token.id}/files/${f.idx}`, f.filename)
+                  .then(() => setDownloaded({ ok: true, text: `Downloaded ${f.filename}.` }))
+                  .catch((err: unknown) => setDownloaded({ ok: false, text: err instanceof Error ? err.message : String(err) }));
+              }}
+            >
+              <FileDown className="h-3.5 w-3.5" />
+              {f.label}
+            </Button>
+          ))}
+        </div>
+        <div aria-live="polite">
+          {downloaded !== null && (
+            <p className={downloaded.ok ? "text-accent" : "text-danger wrap-anywhere"}>
+              <InertText value={downloaded.text} />
+            </p>
+          )}
+        </div>
+        <p className="text-faint">{AD_RUN_NOTE}</p>
+        <p className="text-faint">{AD_GUID_NOTE}</p>
+        <div className="space-y-1" data-testid="ad-watched-by">
+          <p className="font-medium text-muted">Watched by</p>
+          {agents === null && <p className="text-faint">loading…</p>}
+          {agents === "failed" && <p className="text-warning">{AD_AGENTS_UNREAD}</p>}
+          {Array.isArray(agents) &&
+            (watchers.length === 0 ? (
+              <>
+                <p className="text-faint">—</p>
+                <p className="text-faint">{AD_NOT_WATCHED}</p>
+              </>
+            ) : (
+              <ul className="space-y-0.5">
+                {watchers.map((a) => (
+                  <li key={a.id} className="text-foreground">
+                    <InertText value={a.hostname} /> <span className="font-mono text-faint">{a.id}</span>
+                  </li>
+                ))}
+              </ul>
+            ))}
+          <p className="text-faint">{AD_WATCH_NOTE}</p>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function TokenDrawer({
   tokenId,
   onClose,
@@ -792,6 +967,8 @@ function TokenDrawer({
               {detail.type === "custom_image" && (
                 <ImageUploadCard token={detail} onUploaded={() => { refresh(); onChanged(); }} />
               )}
+
+              {isDirectoryTokenType(detail.type) && <AdAccountCard token={detail} />}
 
               {cloudProviderOf(detail.type) !== null && (
                 <CloudDecoySection token={detail} onChanged={() => { refresh(); onChanged(); }} />

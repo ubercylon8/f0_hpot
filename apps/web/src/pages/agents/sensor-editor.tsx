@@ -4,13 +4,14 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { mergeSensorConfig, sensorKindSchema } from "@f0/deception-shared";
 import { toast } from "sonner";
-import { api, ApiError } from "../../api.js";
+import { api, ApiError, type TokenRow } from "../../api.js";
 import { InertText } from "@/lib/inert-text";
 import { NO_HOST_WRITE_RECORD } from "@/lib/host-writes";
 import { ConfirmButton } from "@/components/ConfirmButton";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
+import { WINLOG_NO_ACCOUNTS } from "@/lib/directory";
 import { DecoyFilesEditor } from "./decoy-files-editor.js";
 import {
   FILE_KINDS,
@@ -19,13 +20,20 @@ import {
   NONE_UNDELIVERED,
   SENSOR_PERSONAS,
   fieldsFor,
+  kindOffer,
   loadedFiles,
+  loadedTokens,
   placeRefusal,
   placedSaveRefusal,
   rowIssue,
   selectClass,
   undeliveredFiles,
+  useAdTokens,
   useFileTokens,
+  winlogCanAdd,
+  winlogCapNote,
+  winlogRefusal,
+  winlogSelectAll,
   type FieldKey,
   type Refusal,
   type SensorRowState,
@@ -34,10 +42,13 @@ import {
 
 export function SensorEditor({
   agentId,
+  platform,
   initial,
   onDone,
 }: {
   agentId: string;
+  /** The agent's platform (`windows/amd64`): winlog is offered for a Windows agent only. */
+  platform: string;
   initial: {
     kind: string;
     enabled: boolean;
@@ -62,6 +73,7 @@ export function SensorEditor({
       hostname: String(s.config["hostname"] ?? ""),
       banner: typeof s.config["banner"] === "string" ? s.config["banner"] : "",
       stored: s.config,
+      tokens: loadedTokens(s.config["tokens"]),
       share: typeof s.config["share"] === "string" ? s.config["share"] : "",
       files: loadedFiles(s.config["files"]),
       advanced: false,
@@ -70,13 +82,14 @@ export function SensorEditor({
   const [busy, setBusy] = useState(false);
   const [refusal, setRefusal] = useState<Refusal | null>(null);
   const tokens = useFileTokens();
+  const adTokens = useAdTokens();
   const base = useId();
   const focusNext = useRef<string | null>(null);
 
   const fieldId = (i: number, field: FieldKey) => `${base}-s${i}-${field.replace(/\./g, "-")}`;
   const issueId = (i: number) => fieldId(i, "issue");
   const refusalId = `${base}-refusal`;
-  const issues = rows.map(rowIssue);
+  const issues = rows.map((r) => rowIssue(r, platform, rows));
   const blocked = issues.some((x) => x !== null);
 
   /** The ids that describe a row's field: its issue, a refusal naming it. */
@@ -117,6 +130,7 @@ export function SensorEditor({
     update(i, {
       kind,
       stored: {},
+      tokens: kind === "winlog" ? r.tokens : [],
       share: fieldsFor(kind).includes("share") ? r.share : "",
       banner: fieldsFor(kind).includes("banner") ? r.banner : "",
       files: FILE_KINDS.has(kind) ? r.files : [],
@@ -143,6 +157,10 @@ export function SensorEditor({
             // files only; another kind drops them.
             share: FILE_KINDS.has(r.kind) ? r.share : undefined,
             files: FILE_KINDS.has(r.kind) && r.files.length > 0 ? r.files : undefined,
+            // The accounts a winlog sensor watches: the API resolves them (and
+            // rebuilds `accounts`, which is never sent back).
+            tokens: r.kind === "winlog" && r.tokens.length > 0 ? r.tokens : undefined,
+            ...(r.kind === "winlog" ? { accounts: undefined } : {}),
             // Only where the form shows it: another kind's banner is kept as stored.
             ...(fieldsFor(r.kind).includes("banner") ? { banner: r.banner } : {}),
           }),
@@ -161,6 +179,11 @@ export function SensorEditor({
         const message = `${NO_HOST_WRITE_RECORD} A planted_credential sensor is not added or changed until it does.`;
         focusNext.current = row !== null ? fieldId(row, "path") : refusalId;
         setRefusal({ row, field: row !== null ? "path" : null, message });
+      } else if (err instanceof ApiError && winlogRefusal(err.code, err.detail, rows) !== null) {
+        // winlog_windows_only, winlog_token_invalid, winlog_one_per_agent: the API's words, at the sensor.
+        const placed = winlogRefusal(err.code, err.detail, rows)!;
+        focusNext.current = placed.row !== null && placed.field !== null ? fieldId(placed.row, placed.field) : refusalId;
+        setRefusal(placed);
       } else if (placedSaveRefusal(err)) {
         // 400, 409 breadcrumb_path, 409 cloud_token_in_use: each names its sensor (and file).
         // The API's sentence, without the "<status>: " the client puts before it.
@@ -213,10 +236,27 @@ export function SensorEditor({
                 onChange={(e) => changeKind(i, e.target.value)}
                 className={`${selectClass} w-40`}
               >
-                {sensorKindSchema.options.map((k) => (
-                  <option key={k}>{k}</option>
-                ))}
+                {sensorKindSchema.options.map((k) => {
+                  const offer = kindOffer(k, platform);
+                  // A kind the agent cannot run is listed, disabled, with why (a row that already holds it stays selectable).
+                  return (
+                    <option key={k} value={k} disabled={!offer.offered && k !== r.kind} title={offer.reason ?? undefined}>
+                      {offer.offered ? k : `${k} (Windows agents only)`}
+                    </option>
+                  );
+                })}
               </select>
+              {fields.includes("tokens") && (
+                <WinlogAccounts
+                  id={fieldId(i, "tokens")}
+                  label={`sensor ${i + 1} accounts`}
+                  available={adTokens}
+                  chosen={r.tokens}
+                  onChange={(next) => update(i, { tokens: next })}
+                  invalid={invalid(i, "tokens")}
+                  describedBy={describedBy(i, "tokens")}
+                />
+              )}
               {fields.includes("port") && (
                 <Input
                   id={fieldId(i, "port")}
@@ -299,6 +339,9 @@ export function SensorEditor({
                 remove
               </Button>
             </div>
+            {r.kind === "winlog" && !kindOffer(r.kind, platform).offered && (
+              <p className="pl-2 text-xs text-warning">{kindOffer(r.kind, platform).reason}</p>
+            )}
             {r.advanced && (
               <div className="flex flex-wrap items-center gap-2 pl-2 text-xs text-faint">
                 <span>reports to</span>
@@ -413,6 +456,7 @@ export function SensorEditor({
                 hostname: "",
                 banner: "",
                 stored: {},
+                tokens: [],
                 share: "",
                 files: [],
                 advanced: false,
@@ -461,5 +505,82 @@ export function SensorEditor({
         </div>
       )}
     </div>
+  );
+}
+
+/**
+ * The accounts a winlog sensor watches: a check list of the active
+ * ad_account tokens, with "select all". A listed token that is no longer an
+ * active one stays shown (checked) so it can be taken off.
+ */
+function WinlogAccounts({
+  id,
+  label,
+  available,
+  chosen,
+  onChange,
+  invalid,
+  describedBy,
+}: {
+  id: string;
+  label: string;
+  available: TokenRow[] | null;
+  chosen: string[];
+  onChange: (next: string[]) => void;
+  invalid: true | undefined;
+  describedBy: string | undefined;
+}) {
+  const rows = (available ?? []).map((t) => ({
+    id: t.id,
+    name: typeof t.config["sam_account_name"] === "string" ? t.config["sam_account_name"] : t.id,
+    kind: typeof t.config["kind"] === "string" ? t.config["kind"] : "",
+    active: true,
+  }));
+  for (const c of chosen) if (!rows.some((r) => r.id === c)) rows.push({ id: c, name: c, kind: "", active: false });
+  const allIds = rows.filter((r) => r.active).map((r) => r.id);
+  const toggle = (tokenId: string, on: boolean) => onChange(on ? [...chosen, tokenId] : chosen.filter((x) => x !== tokenId));
+  const allChosen = winlogSelectAll(chosen, allIds).length === 0 && allIds.length > 0;
+  const capNote = winlogCapNote(chosen.length, allIds.length);
+  return (
+    <fieldset
+      id={id}
+      tabIndex={-1}
+      aria-label={label}
+      aria-invalid={invalid}
+      aria-describedby={describedBy}
+      className="min-w-48 flex-1 space-y-1 rounded-md border border-border px-2 py-1 text-xs"
+    >
+      {available === null && <p className="text-faint">loading accounts…</p>}
+      {available !== null && rows.length === 0 && <p className="text-faint">{WINLOG_NO_ACCOUNTS}</p>}
+      {rows.length > 0 && (
+        <div className="flex items-center gap-2">
+          <Button
+            variant="ghost"
+            size="sm"
+            className="h-6 px-1 text-xs"
+            onClick={() => onChange(winlogSelectAll(chosen, allIds))}
+          >
+            {allChosen ? "select none" : "select all"}
+          </Button>
+          <span className="text-faint">{chosen.length} chosen</span>
+        </div>
+      )}
+      {capNote !== null && <p className="text-faint">{capNote}</p>}
+      {rows.map((r) => (
+        <label key={r.id} className="flex items-center gap-2">
+          <input
+            type="checkbox"
+            checked={chosen.includes(r.id)}
+            disabled={!chosen.includes(r.id) && !winlogCanAdd(chosen)}
+            onChange={(e) => toggle(r.id, e.target.checked)}
+          />
+          <InertText value={r.name} className="font-mono" />
+          <span className="text-faint">
+            {r.kind !== "" && <InertText value={r.kind} />} <span className="font-mono">{r.id}</span>
+            {!r.active && " (not an active ad_account token: the API refuses it)"}
+          </span>
+        </label>
+      ))}
+    </fieldset>
   );
 }

@@ -163,6 +163,14 @@ var procReOpenFile = windows.NewLazySystemDLL("kernel32.dll").NewProc("ReOpenFil
 // ruleid: sensors-no-dynamic-dll
 var procCreate = windows.NewLazySystemDLL("kernel32.dll").NewProc("CreateProcessW")
 
+// The event log binding's procedures are its own (winevt-no-dynamic-dll):
+// not callable here.
+// ruleid: sensors-no-dynamic-dll
+var procEvtSubscribe = windows.NewLazySystemDLL("wevtapi.dll").NewProc("EvtSubscribe")
+
+// ruleid: sensors-no-dynamic-dll
+var procEvtRender = windows.NewLazySystemDLL("wevtapi.dll").NewProc("EvtRender")
+
 // ruleid: sensors-no-dynamic-dll
 var lazy = windows.NewLazyDLL("user32.dll")
 

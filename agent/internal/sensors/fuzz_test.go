@@ -960,6 +960,102 @@ func (w *maxWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// winlogDetailCaps is the most bytes each string a winlog report carries
+// may have.
+var winlogDetailCaps = map[string]int{
+	"event": 32, "account": maxReportName, "account_as_typed": maxReportName, "requester": maxReportName,
+	"workstation": maxReportName, "computer": maxWinlogField, "source_ip": 45,
+	"etype": maxWinlogCode, "failure_code": maxWinlogCode, "failure_sub_code": maxWinlogCode,
+}
+
+// winlogDetailNumbers are the keys of a winlog report that are numbers.
+var winlogDetailNumbers = map[string]bool{
+	"event_id": true, "record_id": true, "source_port": true, "logon_type": true, "pre_auth_type": true, "weak_etype": true,
+}
+
+// FuzzWinlogEvent reads a rendered Security event as the winlog sensor
+// does: it never panics, never keeps a value over its cap, reports with a
+// key it does not know, a string over its cap or not text, or a severity
+// above high, and the filter that drops other accounts' events never
+// drops one the parser would report.
+func FuzzWinlogEvent(f *testing.F) {
+	quietLog(f)
+	m := winlogTestMatcher(f)
+	paths, err := filepath.Glob(filepath.Join("testdata", "winlog", "*.xml"))
+	if err != nil || len(paths) == 0 {
+		f.Fatalf("no winlog fixtures (%v)", err)
+	}
+	for _, p := range paths {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			f.Fatal(err)
+		}
+		f.Add(b)
+	}
+	// A decoy's name the parser reads but the filter cannot read as it is
+	// written: a character reference, a comment inside it, and carriage
+	// returns (the parser reads CR LF as one LF, so the 256-byte cut falls
+	// later) before a domain prefix. Each makes the filter fall back to
+	// the parser; without the fallback the assertion below fails here.
+	decoy := winlogFixture(f, "4625.xml")
+	for _, name := range []string{
+		"adm&#95;helpdesk",
+		"adm_<!---->helpdesk",
+		strings.Repeat("\r\n", 200) + "\\adm_helpdesk",
+	} {
+		f.Add(withData(f, decoy, "TargetUserName", name))
+	}
+	f.Fuzz(func(t *testing.T, raw []byte) {
+		var (
+			ev               winlogEvent
+			parsed, hit, saw bool
+			tr               Trigger
+		)
+		runToCompletion(t, func() {
+			ev, parsed = parseWinlogEvent(raw)
+			if !parsed {
+				return
+			}
+			tr, hit = m.trigger(&ev)
+			saw = m.mentions(xmlSafe(raw))
+		})
+		if !parsed {
+			return
+		}
+		d := ev.Data
+		for _, v := range []string{ev.Computer, ev.SystemTime, d.TargetUserName, d.TargetDomainName, d.ServiceName, d.Status, d.SubStatus,
+			d.PreAuthType, d.TicketEncryptionType, d.IpAddress, d.IpPort, d.LogonType, d.WorkstationName, d.Workstation} {
+			if len(v) > maxWinlogField {
+				t.Fatalf("a value of %d bytes was kept", len(v))
+			}
+		}
+		if !hit {
+			return
+		}
+		if !saw {
+			t.Fatalf("the parser reports %v; the filter dropped it", tr.Detail)
+		}
+		if tr.Severity != "medium" && tr.Severity != "high" {
+			t.Fatalf("severity %q", tr.Severity)
+		}
+		if len(tr.EventID) != 32 {
+			t.Fatalf("event id %q", tr.EventID)
+		}
+		for k, v := range tr.Detail {
+			if s, ok := v.(string); ok {
+				limit, known := winlogDetailCaps[k]
+				if !known || len(s) > limit || !utf8.ValidString(s) {
+					t.Fatalf("detail %s = %q (known %v, cap %d)", k, s, known, limit)
+				}
+				continue
+			}
+			if !winlogDetailNumbers[k] {
+				t.Fatalf("detail %s = %#v", k, v)
+			}
+		}
+	})
+}
+
 // ciFuzzStep returns the fuzz step of the agent job in ci.yml: the lines
 // from its name to the next step.
 func ciFuzzStep(t *testing.T) string {

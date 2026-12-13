@@ -594,6 +594,26 @@ try {
     await page.keyboard.press("Escape");
   });
 
+  await check("the winlog kind is listed disabled with its reason on a Linux agent, and no winlog sensor is saved", async () => {
+    await page.reload();
+    await row(page, SHARE_HOST).click();
+    const drawer = page.getByRole("dialog");
+    try {
+      await drawer.getByRole("button", { name: "edit sensors" }).click();
+      await drawer.getByRole("button", { name: "+ add sensor" }).click();
+      const option = drawer.getByRole("combobox", { name: /sensor \d+ kind/ }).last().locator("option", { hasText: "winlog" });
+      if ((await option.count()) !== 1) throw new Error("winlog is not listed");
+      if (!(await option.isDisabled())) throw new Error("winlog is not disabled on a Linux agent");
+      if (!(await option.textContent())?.includes("Windows agents only")) throw new Error("the option does not say why");
+      if (!(await option.getAttribute("title"))?.includes("runs on a Windows agent only")) throw new Error("the option has no reason");
+    } finally {
+      await drawer.getByRole("button", { name: "close editor" }).click({ timeout: 2000 }).catch(() => {});
+      await page.keyboard.press("Escape");
+    }
+    const agent = (await apiJson("/api/v1/agents")).find((a) => a.hostname === SHARE_HOST);
+    if (agent?.sensors.some((x) => x.kind === "winlog")) throw new Error("a winlog sensor was saved");
+  });
+
   await check("a cloud decoy not armed is saved as a file's token, and the editor says it is not sent until armed", async () => {
     const memo = `e2e-decoy-cloud-${RUN}`;
     const tok = await apiJson("/api/v1/tokens", { method: "POST", body: JSON.stringify({ type: "aws_keys", memo }) });

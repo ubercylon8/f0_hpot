@@ -21,6 +21,7 @@ export const tokenTypeSchema = z.enum([
   "fast_redirect",
   "aws_keys",
   "azure_config",
+  "ad_account",
   "honeypot",
 ]);
 export type TokenType = z.infer<typeof tokenTypeSchema>;

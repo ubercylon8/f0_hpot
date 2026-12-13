@@ -1,0 +1,24 @@
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System>
+    <Provider Name="Microsoft-Windows-Security-Auditing" Guid="{54849625-5478-4994-a5ba-3e3b0328c30d}" />
+    <EventID>4776</EventID>
+    <Version>0</Version>
+    <Level>0</Level>
+    <Task>14336</Task>
+    <Opcode>0</Opcode>
+    <Keywords>0x8020000000000000</Keywords>
+    <TimeCreated SystemTime="2026-12-12T10:21:00.0000000Z" />
+    <EventRecordID>100802</EventRecordID>
+    <Correlation />
+    <Execution ProcessID="696" ThreadID="2564" />
+    <Channel>Security</Channel>
+    <Computer>dc01.corp.example.test</Computer>
+    <Security />
+  </System>
+  <EventData>
+    <Data Name="PackageName">MICROSOFT_AUTHENTICATION_PACKAGE_V1_0</Data>
+    <Data Name="TargetUserName">adm_helpdesk</Data>
+    <Data Name="Workstation">WS-EXT10</Data>
+    <Data Name="Status">0x0</Data>
+  </EventData>
+</Event>

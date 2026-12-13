@@ -61,6 +61,7 @@ const NON_DEFAULT_PORT: Record<SensorKind, number> = {
   http_login: 8081,
   planted_credential: 0,
   file_watch: 0,
+  winlog: 0,
 };
 const DEFAULT_PORT: Record<SensorKind, number> = {
   ssh: 22,
@@ -69,6 +70,7 @@ const DEFAULT_PORT: Record<SensorKind, number> = {
   http_login: 80,
   planted_credential: 0,
   file_watch: 0,
+  winlog: 0,
 };
 
 /** 32 distinct hosts: RFC 5737 addresses and names under `.test`. */

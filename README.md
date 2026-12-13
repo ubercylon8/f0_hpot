@@ -11,7 +11,7 @@ sending a single detection to someone else's cloud.
 
 ![The f0_hpot console](docs/img/console-dashboard.png)
 
-> **Status:** pre-1.0 and self-hosted. All 16 token types, the management
+> **Status:** pre-1.0 and self-hosted. All 17 token types, the management
 > console, the endpoint agent fleet and MCP-based triage are working and in
 > production use. Interfaces may still change between minor versions.
 
@@ -28,8 +28,9 @@ f0_hpot runs two halves into one pipeline:
 - **Agentless canarytokens** reach back over the public internet. The artifact
   itself is the sensor, and a public gateway catches the reach-back.
 - **Endpoint agents** run emulated honeypots (SSH, SMB, RDP, fake HTTP
-  login) and local detectors (planted credentials, file-access watches) on
-  hosts you control. A breadcrumb, a file an agent plants on one host,
+  login) and local detectors (planted credentials, file-access watches,
+  and a domain controller's Security log for decoy accounts in Active
+  Directory) on hosts you control. A breadcrumb, a file an agent plants on one host,
   carries a credential made for it alone and points at a honeypot; when
   that credential is used, the incident names the host it was taken from.
 
@@ -63,17 +64,18 @@ protected, how, and what is not.
 | `apps/web` | React 19 + Vite + Tailwind console: dashboard, tokens, incidents, agents, breadcrumbs, alert channels, audit, settings. |
 | `apps/mcp` | MCP server over stdio and streamable HTTP — 9 management and triage tools for an LLM client. |
 | `agent/` | Go endpoint agent: enroll, heartbeat, fleet-managed sensors. Runs as a systemd unit or a Windows SCM service, with Ed25519-signed self-update and a 5-platform cross-build. |
-| `packages/tokens-core` | The 16 token types, each a single `TokenTypeDefinition` pairing `generate()` with the `matchTrigger()` that detects it. |
+| `packages/tokens-core` | The 17 token types, each a single `TokenTypeDefinition` pairing `generate()` with the `matchTrigger()` that detects it. |
 | `packages/shared` | zod schemas for shapes that cross app boundaries — validated against by the API and the console. |
 
-**16 token types** ([reference](docs/TOKEN-TYPES.md)): `web_bug`,
+**17 token types** ([reference](docs/TOKEN-TYPES.md)): `web_bug`,
 `custom_image`, `dns`, `email`, `qr_code`, `fast_redirect`, `cloned_website`,
 `word_doc`, `excel_doc`, `pdf_doc`, `windows_folder`, `sensitive_cmd`,
-`sql_injection`, `aws_keys`, `azure_config`, `honeypot`.
+`sql_injection`, `aws_keys`, `azure_config`, `ad_account`, `honeypot`.
 
-**6 agent sensor kinds:** `ssh`, `http_login`, `smb`, `rdp`,
-`planted_credential`, `file_watch` — configured from the console and
-delivered down the heartbeat, never from a config file on the endpoint.
+**7 agent sensor kinds:** `ssh`, `http_login`, `smb`, `rdp`,
+`planted_credential`, `file_watch`, `winlog` (Windows only) — configured
+from the console and delivered down the heartbeat, never from a config
+file on the endpoint.
 
 **5 alert channel kinds:** `webhook`, `syslog`, `email`, `elasticsearch`,
 `loki`, throttled per (token, source IP). Webhook and syslog are verified
@@ -255,7 +257,7 @@ are in [deploy/README.md](deploy/README.md).
   records it asks for, the port/exposure topology, and day-2 operations.
 - [docs/USER-GUIDE.md](docs/USER-GUIDE.md) — day-to-day: plant tokens, read
   alerts, run honeypots.
-- [docs/TOKEN-TYPES.md](docs/TOKEN-TYPES.md) — all 16 types: what each plants,
+- [docs/TOKEN-TYPES.md](docs/TOKEN-TYPES.md) — all 17 types: what each plants,
   what trips it, how it is scored, where to deploy it.
 - [docs/AGENT-GUIDE.md](docs/AGENT-GUIDE.md) — enrollment, sensor kinds,
   self-update, retirement, and three limitations to know before relying on it.

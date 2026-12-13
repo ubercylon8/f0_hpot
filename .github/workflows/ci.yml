@@ -76,6 +76,13 @@ jobs:
       - name: Vet
         run: go vet ./...
 
+      # Compiles and vets the _windows files (the winevt binding and its
+      # tests) and the darwin build, which the Linux runner never builds.
+      - name: Vet for Windows and macOS
+        run: |
+          GOOS=windows go vet ./...
+          GOOS=darwin go vet ./...
+
       - name: Test
         run: go test ./...
 
@@ -100,7 +107,7 @@ jobs:
               echo "::warning::$2 ended at its deadline with no failing input; running it once more"
             done
           }
-          for target in FuzzNTLMParse FuzzDER FuzzSMBFraming FuzzSMB1Conn FuzzSMB2Conn FuzzSMB2Session FuzzRDPConn FuzzRDPConnectionRequest FuzzTSRequest FuzzRDPCredSSP FuzzDecoyFiles FuzzSSHForwardTarget FuzzShellLine FuzzShellLineReader; do
+          for target in FuzzNTLMParse FuzzDER FuzzSMBFraming FuzzSMB1Conn FuzzSMB2Conn FuzzSMB2Session FuzzRDPConn FuzzRDPConnectionRequest FuzzTSRequest FuzzRDPCredSSP FuzzDecoyFiles FuzzSSHForwardTarget FuzzShellLine FuzzShellLineReader FuzzWinlogEvent; do
             fuzz ./internal/sensors "$target"
           done
 

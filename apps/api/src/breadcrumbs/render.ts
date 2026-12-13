@@ -7,6 +7,7 @@ import {
   breadcrumbKindSchema,
   breadcrumbUsernameSchema,
   hostPlatformSchema,
+  sensorKindSchema,
   smbShareNameSchema,
   type BreadcrumbKind,
   type HostPlatform,
@@ -65,7 +66,27 @@ const HOST_IPV6 = /^\[[0-9A-Fa-f:.]{2,45}\]$/;
 const IPV4 = /^\d{1,3}(?:\.\d{1,3}){3}$/;
 const DOMAIN = /^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,61}[A-Za-z0-9])?$/;
 
-const DEFAULT_PORT: Record<SensorKind, number> = {
+/**
+ * The sensor kinds a breadcrumb can point at. A winlog sensor has no port
+ * and no login, so the tables below have no entry for it to fill with a
+ * placeholder: checkRenderInput refuses it, and a render asked for one anyway
+ * throws rather than write a file about nothing.
+ */
+export type BreadcrumbTargetKind = Exclude<SensorKind, "winlog">;
+
+export function isBreadcrumbTargetKind(kind: string): kind is BreadcrumbTargetKind {
+  return kind !== "winlog" && (sensorKindSchema.options as readonly string[]).includes(kind);
+}
+
+/** The input's target kind as one a breadcrumb can point at; a winlog sensor never is. */
+function targetKindOf(input: RenderInput): BreadcrumbTargetKind {
+  if (!isBreadcrumbTargetKind(input.targetKind)) {
+    throw new Error(`a breadcrumb cannot point at a ${input.targetKind} sensor`);
+  }
+  return input.targetKind;
+}
+
+const DEFAULT_PORT: Record<BreadcrumbTargetKind, number> = {
   ssh: 22,
   rdp: 3389,
   smb: 445,
@@ -141,7 +162,7 @@ function targetOf(input: RenderInput): Target {
   const v6 = HOST_IPV6.test(input.targetHost);
   const bare = v6 ? input.targetHost.slice(1, -1) : input.targetHost;
   const isAddress = v6 || IPV4.test(bare);
-  const defaultPort = input.targetPort === DEFAULT_PORT[input.targetKind];
+  const defaultPort = input.targetPort === DEFAULT_PORT[targetKindOf(input)];
   return {
     host: input.targetHost,
     bare,
@@ -336,7 +357,7 @@ const SHORT_HEADINGS: readonly string[] = [
   "lab access", "old logins", "notes", "admin stuff", "keep safe", "infra", "work", "passwords",
 ];
 
-const KIND_WORDS: Record<SensorKind, readonly string[]> = {
+const KIND_WORDS: Record<BreadcrumbTargetKind, readonly string[]> = {
   ssh: ["ssh", "SSH", "shell"],
   rdp: ["RDP", "rdp", "remote desktop"],
   smb: ["share", "SMB", "file share"],
@@ -380,7 +401,7 @@ function credentialsNote(input: RenderInput, t: Target): string[] {
   const c = chooser(input.seed, "credentials_note");
   const u = input.username;
   const p = input.password;
-  const kw = c.pick(KIND_WORDS[input.targetKind]);
+  const kw = c.pick(KIND_WORDS[targetKindOf(input)]);
   const heading = c.pick([
     t.label,
     `${kw} ${t.label}`,
