@@ -6,7 +6,7 @@ import { z } from "zod";
 import { cidrSchema, type Cidr } from "./cidr.js";
 import { incidentSeveritySchema, sourceLabelsSchema } from "./incident.js";
 import { tokenTypeSchema } from "./token.js";
-import { tokenTagsSchema } from "./token-meta.js";
+import { tokenTagsSchema, utcDatetimeSchema } from "./token-meta.js";
 
 /*
  * Triage: incident groups, known networks and suppressions.
@@ -75,15 +75,18 @@ export const incidentGroupPageSchema = z.object({
 });
 export type IncidentGroupPage = z.infer<typeof incidentGroupPageSchema>;
 
-/** Acknowledge a group: its incidents received up to `through` (the time the console showed), all when absent. */
-export const incidentGroupAckSchema = z.object({ through: z.string().datetime({ offset: true }).optional() }).strict();
+/**
+ * Acknowledge a group: its incidents received up to `through` (the time the
+ * console showed, as UTC ISO, compared as text with `received_at`), all when absent.
+ */
+export const incidentGroupAckSchema = z.object({ through: utcDatetimeSchema.optional() }).strict();
 export const incidentGroupBulkAckSchema = z
   .object({
     ids: z.array(incidentGroupIdSchema).min(1).max(200),
-    through: z.string().datetime({ offset: true }).optional(),
+    through: utcDatetimeSchema.optional(),
   })
   .strict();
-export const incidentGroupNotesSchema = z.object({ notes: z.string().max(4000).nullable() });
+export const incidentGroupNotesSchema = z.object({ notes: z.string().max(4000).nullable() }).strict();
 
 // ---- Known networks -------------------------------------------------------
 
@@ -136,12 +139,6 @@ export const MAX_LIVE_SUPPRESSIONS = 100;
 export const SUPPRESSION_REASON_MAX = 500;
 export const MAX_SUPPRESSION_TYPES = 32;
 
-/** A time as given, kept as UTC ISO so stored times compare as text. */
-const utcDatetimeSchema = z
-  .string()
-  .datetime({ offset: true })
-  .transform((v) => new Date(v).toISOString());
-
 const suppressionTypesSchema = z
   .array(tokenTypeSchema)
   .max(MAX_SUPPRESSION_TYPES)
@@ -178,14 +175,21 @@ export type SuppressionPatch = z.infer<typeof suppressionPatchSchema>;
 export const suppressionStateSchema = z.enum(["scheduled", "active", "expired", "ended"]);
 export type SuppressionState = z.infer<typeof suppressionStateSchema>;
 
-/** A suppression's state at `now` (ms): its window is half-open, active from `startsAt` until `endsAt`. */
+/**
+ * A suppression's state at `now` (ms): its window is half-open, active from
+ * `startsAt` until `endsAt`. A time that does not parse makes it `expired`
+ * (fail closed: it never suppresses).
+ */
 export function suppressionStateOf(
   s: { startsAt: string; endsAt: string; endedAt: string | null },
   now: number,
 ): SuppressionState {
   if (s.endedAt !== null) return "ended";
-  if (now < Date.parse(s.startsAt)) return "scheduled";
-  if (now >= Date.parse(s.endsAt)) return "expired";
+  const start = Date.parse(s.startsAt);
+  const end = Date.parse(s.endsAt);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || !Number.isFinite(now)) return "expired";
+  if (now < start) return "scheduled";
+  if (now >= end) return "expired";
   return "active";
 }
 

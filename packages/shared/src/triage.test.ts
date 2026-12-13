@@ -67,6 +67,13 @@ describe("suppressionStateOf", () => {
     expect(suppressionStateOf(s, T0 + 1000)).toBe("expired");
   });
 
+  it("is expired when a time does not parse (fail closed)", () => {
+    expect(suppressionStateOf({ ...s, startsAt: "never" }, T0)).toBe("expired");
+    expect(suppressionStateOf({ ...s, endsAt: "never" }, T0)).toBe("expired");
+    expect(suppressionStateOf({ ...s, endsAt: "never" }, T0 - 1)).toBe("expired");
+    expect(suppressionStateOf(s, Number.NaN)).toBe("expired");
+  });
+
   it("is ended once ended, whatever the time", () => {
     for (const now of [T0 - 1, T0, T0 + 1000]) {
       expect(suppressionStateOf({ ...s, endedAt: iso(T0) }, now)).toBe("ended");
@@ -128,6 +135,12 @@ describe("incident groups", () => {
     expect(incidentGroupAckSchema.parse({})).toEqual({});
     expect(incidentGroupAckSchema.safeParse({ through: "2027-01-01T00:00:00+01:00" }).success).toBe(true);
     expect(incidentGroupAckSchema.safeParse({ through: "now" }).success).toBe(false);
+    expect(incidentGroupAckSchema.parse({ through: "2027-01-01T05:00:00+05:00" })).toEqual({ through: "2027-01-01T00:00:00.000Z" });
+    expect(incidentGroupAckSchema.safeParse({ through: "9999-12-31T23:59:59-01:00" }).success).toBe(false);
+    expect(
+      incidentGroupBulkAckSchema.parse({ ids: ["grp_abc123def456"], through: "2027-01-01T05:00:00+05:00" }).through,
+    ).toBe("2027-01-01T00:00:00.000Z");
+    expect(incidentGroupNotesSchema.safeParse({ notes: "n", extra: 1 }).success).toBe(false);
     expect(incidentGroupBulkAckSchema.safeParse({ ids: [] }).success).toBe(false);
     expect(incidentGroupBulkAckSchema.safeParse({ ids: Array(201).fill("grp_abc123def456") }).success).toBe(false);
     expect(incidentGroupBulkAckSchema.safeParse({ ids: ["grp_abc123def456"], all: true }).success).toBe(false);

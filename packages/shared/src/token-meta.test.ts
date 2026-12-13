@@ -16,6 +16,7 @@ import {
   tokenPlacementSchema,
   tokenTagSchema,
   tokenTagsSchema,
+  utcDatetimeSchema,
 } from "./token-meta.js";
 
 describe("tags", () => {
@@ -62,6 +63,17 @@ describe("owner, placement, review date", () => {
     expect(reviewAtSchema.parse("2027-01-01T01:00:00+01:00")).toBe("2027-01-01T00:00:00.000Z");
     expect(reviewAtSchema.parse("2020-01-01T00:00:00Z")).toBe("2020-01-01T00:00:00.000Z");
     expect(reviewAtSchema.safeParse("2027-01-01").success).toBe(false);
+  });
+
+  it("refuses a time whose UTC form leaves the four-digit year", () => {
+    expect(utcDatetimeSchema.parse("9999-12-31T23:59:59Z")).toBe("9999-12-31T23:59:59.000Z");
+    expect(utcDatetimeSchema.parse("0000-01-01T00:00:00Z")).toBe("0000-01-01T00:00:00.000Z");
+    for (const bad of ["9999-12-31T23:59:59-01:00", "0000-01-01T00:00:00+01:00"]) {
+      const r = utcDatetimeSchema.safeParse(bad);
+      expect(r.success, bad).toBe(false);
+      expect(r.error?.issues[0]?.message).toBe("a date between the years 0000 and 9999");
+    }
+    expect(reviewAtSchema.safeParse("9999-12-31T23:59:59-01:00").success).toBe(false);
   });
 
   it("takes every field as optional on create", () => {

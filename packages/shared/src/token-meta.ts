@@ -47,11 +47,19 @@ const emptyToNull = (v: string): string | null => (v === "" ? null : v);
 export const tokenOwnerSchema = z.string().trim().max(TOKEN_OWNER_MAX).transform(emptyToNull);
 /** Where and how the token was planted; `""` clears it. */
 export const tokenPlacementSchema = z.string().trim().max(TOKEN_PLACEMENT_MAX).transform(emptyToNull);
-/** When the token is due for review, as UTC ISO; a past date is taken (the token is due at once). */
-export const reviewAtSchema = z
+/**
+ * A time as given (any offset), kept as UTC ISO so stored times compare as
+ * text. A time whose UTC form leaves the four-digit year (`+010000-…`, which
+ * would sort before every real date) is refused.
+ */
+export const utcDatetimeSchema = z
   .string()
   .datetime({ offset: true })
-  .transform((v) => new Date(v).toISOString());
+  .transform((v) => new Date(v).toISOString())
+  .refine((v) => /^\d{4}-/.test(v), "a date between the years 0000 and 9999");
+
+/** When the token is due for review, as UTC ISO; a past date is taken (the token is due at once). */
+export const reviewAtSchema = utcDatetimeSchema;
 
 /** The metadata fields a token create (beside `type`, `memo`, `config`) or edit takes. */
 export const tokenMetaInputSchema = z.object({

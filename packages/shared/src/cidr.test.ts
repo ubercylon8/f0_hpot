@@ -38,7 +38,12 @@ describe("parseCidr", () => {
   it("reads an IPv4-mapped network as the IPv4 one", () => {
     expect(cidr("::ffff:10.0.0.0/104").text).toBe("10.0.0.0/8");
     expect(cidr("::ffff:10.1.2.3").text).toBe("10.1.2.3/32");
-    expect(parseCidr("::ffff:10.0.0.0/8").ok).toBe(false);
+    expect(parseCidr("::ffff:10.0.0.0/8")).toEqual({
+      ok: false,
+      reason: "not_a_network",
+      message: "the prefix of an IPv4-mapped network is 96 to 128",
+    });
+    expect(parseCidr("::ffff:10.0.0.0/129")).toMatchObject({ ok: false, reason: "not_a_network" });
   });
 
   it("refuses what is no network", () => {
@@ -76,10 +81,18 @@ describe("parseAddress", () => {
     expect(addr("::").bytes).toEqual(new Uint8Array(16));
     expect(addr("::1.2.3.4").family).toBe(6);
     expect(addr("1:2:3:4:5:6:1.2.3.4").family).toBe(6);
+    // Not IPv4-mapped: only ::ffff:0:0/96 is.
+    expect(addr("::fe:ffff:1.2.3.4").family).toBe(6);
+    expect(addr("0:0:0:0:ff00:ffff:1.2.3.4").family).toBe(6);
+    expect(addr("::ffff:0:1.2.3.4").family).toBe(6);
   });
 
   it("reads an IPv4-mapped address as IPv4", () => {
     expect(addr("::ffff:10.1.2.3")).toEqual({ family: 4, bytes: new Uint8Array([10, 1, 2, 3]) });
+    const longest = "0000:0000:0000:0000:0000:ffff:255.255.255.255";
+    expect(longest).toHaveLength(45);
+    expect(addr(longest)).toEqual({ family: 4, bytes: new Uint8Array([255, 255, 255, 255]) });
+    expect(parseAddress(`0${longest}`)).toBeNull();
     expect(addr("::FFFF:a01:203")).toEqual({ family: 4, bytes: new Uint8Array([10, 1, 2, 3]) });
   });
 
@@ -95,6 +108,8 @@ describe("parseAddress", () => {
       "2001:db8::1::2",
       "1:2:3:4:5:6:7",
       "1:2:3:4:5:6:7:8:9",
+      "::1:2:3:4:5:6:7:8",
+      "1:2:3:4::5:6:7:8",
       ":1::",
       "1:::2",
       "12345::",
@@ -133,6 +148,8 @@ describe("cidrContains", () => {
   it("matches within the family only", () => {
     expect(cidrContains(cidr("0.0.0.0/0"), addr("203.0.113.9"))).toBe(true);
     expect(cidrContains(cidr("0.0.0.0/0"), addr("2001:db8::1"))).toBe(false);
+    expect(cidrContains(cidr("::/0"), addr("203.0.113.9"))).toBe(false);
+    expect(cidrContains(cidr("::/0"), addr("2001:db8::1"))).toBe(true);
     expect(cidrContains(cidr("10.0.0.0/8"), addr("::ffff:10.1.2.3"))).toBe(true);
     expect(cidrContains(cidr("10.0.0.0/8"), addr("11.0.0.0"))).toBe(false);
     expect(cidrContains(cidr("198.51.100.0/25"), addr("198.51.100.127"))).toBe(true);
