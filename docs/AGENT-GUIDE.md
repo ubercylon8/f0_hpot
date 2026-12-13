@@ -1835,28 +1835,37 @@ not started since the directory was changed.
 
 **Windows owner.** A directory's owner can rewrite its access list
 whatever the agent sets, and a standard user may create directories in
-`C:\ProgramData`. So the agent uses the state directory, and its `keys`
-directory, only when it is a plain directory (not a link or a junction)
-owned by `NT AUTHORITY\SYSTEM`, `BUILTIN\Administrators` or the account
-the agent runs as. Any other owner stops it at start, before it reads or
-writes anything there:
+`C:\ProgramData`. A directory made before the agent enrolls is the risk,
+so an **enrollment** (`--enroll` with `--server`, `--enroll-file`, and so
+the MSI's) refuses the state directory, and its `keys` directory, unless
+it is a plain directory (not a link or a junction) owned by
+`NT AUTHORITY\SYSTEM`, `BUILTIN\Administrators` or the account the agent
+runs as. It stops before it sends or writes anything:
 
 ```text
-load state: the state directory C:\ProgramData\f0-deception is owned by S-1-5-21-…-1002, not by SYSTEM, Administrators or the account the agent runs as (S-1-5-18): …
+load state: the state directory C:\ProgramData\f0-deception is owned by S-1-5-21-…-1002, not by SYSTEM, Administrators or the account the agent runs as (S-1-5-21-…-500): … icacls "C:\ProgramData\f0-deception" /setowner *S-1-5-32-544 /T
 ```
 
-The agent never changes or removes such a directory. A directory the
-agent creates itself is owned by Administrators (or, for an account that
-is not an elevated administrator, by that account). To see the owner,
-from an elevated PowerShell: `(Get-Acl C:\ProgramData\f0-deception).Owner`.
-If the owner is an account you know, such as the administrator who
-enrolled an agent of an earlier release on a host whose policy gives an
-administrator's own account what it creates (CHANGELOG, upgrade note
-60), make Administrators the owner and start the service:
+An **enrolled** agent that finds such an owner at start never stops: it
+logs one warning per directory and runs on, with its access list applied
+as usual:
+
+```text
+warning: the state directory C:\ProgramData\f0-deception is owned by S-1-5-21-…-1001, not by SYSTEM, Administrators or the account the agent runs as (S-1-5-18): … icacls "C:\ProgramData\f0-deception" /setowner *S-1-5-32-544 /T; …
+```
+
+An agent of an earlier release, enrolled from an elevated prompt on a host
+whose policy makes the administrator's own account the owner of what it
+creates, shows this warning (CHANGELOG, upgrade note 60). The agent never
+changes or removes such a directory; the directories it creates itself are
+owned by Administrators (or, for an account that is not an elevated
+administrator, by that account). To see the owner, from an elevated
+PowerShell: `(Get-Acl C:\ProgramData\f0-deception).Owner`. If it is an
+account you know, such as the administrator who enrolled the agent, make
+Administrators the owner; the warning goes at the next start:
 
 ```powershell
-icacls C:\ProgramData\f0-deception /setowner *S-1-5-32-544 /T
-sc.exe start f0-deception-agent
+icacls "C:\ProgramData\f0-deception" /setowner *S-1-5-32-544 /T
 ```
 
 If you do not know the owner, someone may have made the directory to

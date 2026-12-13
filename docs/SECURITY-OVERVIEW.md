@@ -1353,15 +1353,19 @@ through a temporary file and a rename, never sent to the console) sit in a
 state directory readable only by the agent's account (on Windows, an
 access list of SYSTEM, Administrators and the agent's account, applied at
 every start; the agent refuses to start if it cannot apply it). Since a
-directory's owner can always rewrite its access list, a Windows agent
-also refuses, at every start and before it reads or writes anything
-there, a state directory or `keys` directory owned by any account but
-SYSTEM, Administrators or its own, or one that is a link or a junction,
-naming the directory and the owner's SID; it never changes or removes
-such a directory, and makes the ones it creates owned by Administrators
-(`agent/internal/config`). So a standard user who made
-`%PROGRAMDATA%\f0-deception` before the agent did cannot read its key or
-change the console it trusts. The spool
+directory's owner can always rewrite its access list, a Windows
+enrollment (`--enroll`, `--enroll-file`, the MSI's) refuses, before it
+sends or writes anything, a state directory or `keys` directory owned by
+any account but SYSTEM, Administrators or its own, or one that is a link
+or a junction, naming the directory, the owner's SID and the fix. So a
+standard user who made `%PROGRAMDATA%\f0-deception` before the agent
+enrolled cannot read its key or change the console it trusts. An agent
+enrolled already that finds such an owner at start logs one warning per
+directory, with the same fix, and keeps running: an earlier release left
+an administrator's own account the owner on hosts whose policy says so,
+and refusing those would silently stop their detection. The agent never
+changes or removes such a directory, and makes the ones it creates owned
+by Administrators (`agent/internal/config`). The spool
 holds no captured value: a trigger's password or NTLM response line is
 taken out of the event before the file is written, which then says only
 its name and length, and held in the agent's memory under the event's id
@@ -1768,9 +1772,11 @@ that apply to dpkg alone (dpkg's abort path and the two purges: rpm has
 no purge, and its erase is tested as a removal). It also installs, upgrades
 and uninstalls the MSI on a GitHub-hosted `windows-latest` runner, against
 a test console on the runner's loopback address, and checks there that
-the agent gives its state directory to Administrators, refuses it once
-`BUILTIN\Users` owns it (changing nothing), and starts again once an
-administrator gives it back to Administrators.
+the agent gives its state directory to Administrators; that, once
+`BUILTIN\Users` owns it, the enrolled agent warns with the fix and keeps
+running, in the foreground and as the MSI's service; and that an
+enrollment into a directory `BUILTIN\Users` owns is refused with nothing
+written, the owner unchanged throughout.
 
 **The two SBOMs.** `f0-deception-agent.spdx.json` is made from the
 `agent/` directory: the Go module and its dependencies, and, since the
@@ -1995,10 +2001,11 @@ nobody assumes it is.
   aside (`docs/AGENT-GUIDE.md`, "Moving from a package to the one-liner").
   The MSI a release publishes is inspected, not installed, before it is
   published: CI installs a build of the same source, versioned `0.0.x`. A
-  Windows agent enrolled before this release, whose state directory an
-  administrator's own account owns, stops at its first start of this
-  version until an administrator gives that directory to Administrators
-  (CHANGELOG, upgrade note 60). A deb
+  Windows agent enrolled already whose state directory another account
+  owns only warns and keeps running, so a directory a standard user made
+  before an earlier release enrolled into it is reported at each start,
+  not refused, until an administrator acts on the warning: CHANGELOG,
+  upgrade note 60. A deb
   purge deletes the agent's state, and with it the record of the files
   it wrote, which stay on the host (it warns and counts them first).
 - **Self-update compares with the running version only.** An agent
