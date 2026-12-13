@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import {
+  ATTACK_TACTIC_NAMES,
   attackSchema,
   attackTechniqueIdSchema,
   type AttackTactic,
@@ -18,24 +19,8 @@ import { inertString } from "./inert-text.js";
  * title attribute only through inertString.
  */
 
-/** Each tactic as MITRE writes it on the matrix. */
-export const TACTIC_LABELS: Readonly<Record<AttackTactic, string>> = {
-  reconnaissance: "Reconnaissance",
-  "resource-development": "Resource Development",
-  "initial-access": "Initial Access",
-  execution: "Execution",
-  persistence: "Persistence",
-  "privilege-escalation": "Privilege Escalation",
-  stealth: "Stealth",
-  "defense-impairment": "Defense Impairment",
-  "credential-access": "Credential Access",
-  discovery: "Discovery",
-  "lateral-movement": "Lateral Movement",
-  collection: "Collection",
-  "command-and-control": "Command and Control",
-  exfiltration: "Exfiltration",
-  impact: "Impact",
-};
+/** Each tactic as MITRE writes it on the matrix (the shared table). */
+export const TACTIC_LABELS: Readonly<Record<AttackTactic, string>> = ATTACK_TACTIC_NAMES;
 
 /** "Initial Access, Privilege Escalation". */
 export function tacticsText(tactics: readonly AttackTactic[]): string {

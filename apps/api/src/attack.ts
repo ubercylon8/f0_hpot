@@ -6,7 +6,6 @@ import {
   adAccountKindSchema,
   sensorKindSchema,
   techniquesFor,
-  type AttackTactic,
   type AttackTechnique,
 } from "@f0/deception-shared";
 
@@ -63,25 +62,3 @@ export function incidentTechniques(input: {
     sensorKind: sensorKindOf(input.event),
   });
 }
-
-/**
- * MITRE's display name of each tactic (`credential-access` → "Credential
- * Access"), as ECS `threat.tactic.name` holds it.
- */
-export const ATTACK_TACTIC_NAMES: Readonly<Record<AttackTactic, string>> = {
-  reconnaissance: "Reconnaissance",
-  "resource-development": "Resource Development",
-  "initial-access": "Initial Access",
-  execution: "Execution",
-  persistence: "Persistence",
-  "privilege-escalation": "Privilege Escalation",
-  stealth: "Stealth",
-  "defense-impairment": "Defense Impairment",
-  "credential-access": "Credential Access",
-  discovery: "Discovery",
-  "lateral-movement": "Lateral Movement",
-  collection: "Collection",
-  "command-and-control": "Command and Control",
-  exfiltration: "Exfiltration",
-  impact: "Impact",
-};

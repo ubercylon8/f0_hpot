@@ -882,7 +882,8 @@ export function registerTokenRoutes(
     return reply.send(Buffer.from(file.data, "base64"));
   });
 
-  app.get("/api/v1/tokens/:id/incidents", { config: { permission: "read" } }, async (request, reply) => {    const { id } = request.params as { id: string };
+  app.get("/api/v1/tokens/:id/incidents", { config: { permission: "read" } }, async (request, reply) => {
+    const { id } = request.params as { id: string };
     // The token is joined for the techniques (attack.ts), left: an incident
     // stored while foreign keys were off can outlive it, and lists none.
     const rows = db

@@ -4,7 +4,7 @@
  */
 import { createHmac } from "node:crypto";
 import { discard, postToReceiver } from "./http.js";
-import { alertBreadcrumb, rendering, reportingAgent } from "./render.js";
+import { alertAttack, alertBreadcrumb, rendering, reportingAgent } from "./render.js";
 import { SendError, type AlertPayload, type AlertSender } from "./types.js";
 
 /**
@@ -44,9 +44,19 @@ export const webhookSender: AlertSender = {
     const agent = reportingAgent(alert);
     // So does the planting host's name of a breadcrumb.
     const breadcrumb = alertBreadcrumb(alert);
+    // The techniques as every channel reads them (alertAttack): none on a system alert.
+    const { attack: _stored, ...rest } = alert;
+    const attack = alertAttack(alert);
     // The exact bytes sent are the bytes signed.
     const body = Buffer.from(
-      rendering(() => JSON.stringify({ ...alert, ...(agent ? { agent } : {}), ...(breadcrumb ? { breadcrumb } : {}) })),
+      rendering(() =>
+        JSON.stringify({
+          ...rest,
+          ...(agent ? { agent } : {}),
+          ...(breadcrumb ? { breadcrumb } : {}),
+          ...(attack !== null ? { attack } : {}),
+        }),
+      ),
       "utf8",
     );
     const secret = typeof config["secret"] === "string" && config["secret"] !== "" ? config["secret"] : undefined;

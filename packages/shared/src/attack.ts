@@ -44,6 +44,25 @@ export const attackTacticSchema = z.enum([
 ]);
 export type AttackTactic = z.infer<typeof attackTacticSchema>;
 
+/** Each tactic as MITRE writes it on the matrix (`credential-access` → "Credential Access"). */
+export const ATTACK_TACTIC_NAMES: Readonly<Record<AttackTactic, string>> = {
+  reconnaissance: "Reconnaissance",
+  "resource-development": "Resource Development",
+  "initial-access": "Initial Access",
+  execution: "Execution",
+  persistence: "Persistence",
+  "privilege-escalation": "Privilege Escalation",
+  stealth: "Stealth",
+  "defense-impairment": "Defense Impairment",
+  "credential-access": "Credential Access",
+  discovery: "Discovery",
+  "lateral-movement": "Lateral Movement",
+  collection: "Collection",
+  "command-and-control": "Command and Control",
+  exfiltration: "Exfiltration",
+  impact: "Impact",
+};
+
 /** A technique (`T1110`) or sub-technique (`T1558.003`) id. */
 export const attackTechniqueIdSchema = z.string().regex(/^T\d{4}(\.\d{3})?$/, "not an ATT&CK technique id");
 export type AttackTechniqueId = z.infer<typeof attackTechniqueIdSchema>;
@@ -90,6 +109,23 @@ export const ATTACK_TECHNIQUES = {
   "T1583.001": { name: "Acquire Infrastructure: Domains", tactics: ["resource-development"] },
   "T1589.002": { name: "Gather Victim Identity Information: Email Addresses", tactics: ["reconnaissance"] },
 } as const satisfies Readonly<Record<AttackTechniqueId, { name: string; tactics: readonly AttackTactic[] }>>;
+
+/**
+ * The parent technique of every sub-technique in ATTACK_TECHNIQUES, by id,
+ * with MITRE's name (each checked on attack.mitre.org): what ECS
+ * `threat.technique.*` names beside `threat.technique.subtechnique.*`. A
+ * sub-technique's name is its parent's, then ": " and its own.
+ */
+export const ATTACK_PARENT_TECHNIQUE_NAMES: Readonly<Record<AttackTechniqueId, string>> = {
+  "T1021": "Remote Services",
+  "T1078": "Valid Accounts",
+  "T1087": "Account Discovery",
+  "T1552": "Unsecured Credentials",
+  "T1558": "Steal or Forge Kerberos Tickets",
+  "T1566": "Phishing",
+  "T1583": "Acquire Infrastructure",
+  "T1589": "Gather Victim Identity Information",
+};
 
 /** An id the table describes. */
 export type KnownAttackTechniqueId = keyof typeof ATTACK_TECHNIQUES;

@@ -6,6 +6,8 @@ import { describe, expect, it } from "vitest";
 import {
   AD_ACCOUNT_KIND_TECHNIQUES,
   adAccountKindSchema,
+  ATTACK_PARENT_TECHNIQUE_NAMES,
+  ATTACK_TACTIC_NAMES,
   ATTACK_TECHNIQUES,
   attackSchema,
   attackTacticSchema,
@@ -45,6 +47,26 @@ describe("ATT&CK technique table", () => {
       expect(technique.tactics.length).toBeGreaterThan(0);
       for (const tactic of technique.tactics) expect(attackTacticSchema.safeParse(tactic).success).toBe(true);
     }
+  });
+
+  it("names the parent of every sub-technique, and only those; a sub-technique's name starts with its parent's", () => {
+    const subs = Object.keys(ATTACK_TECHNIQUES).filter((id) => id.includes("."));
+    const parents = new Set(subs.map((id) => id.slice(0, 5)));
+    expect(Object.keys(ATTACK_PARENT_TECHNIQUE_NAMES).sort()).toEqual([...parents].sort());
+    for (const id of Object.keys(ATTACK_PARENT_TECHNIQUE_NAMES)) expect(id).toMatch(/^T\d{4}$/);
+    for (const id of subs) {
+      const parent = ATTACK_PARENT_TECHNIQUE_NAMES[id.slice(0, 5)];
+      expect(ATTACK_TECHNIQUES[id as keyof typeof ATTACK_TECHNIQUES].name.startsWith(`${parent}: `), id).toBe(true);
+    }
+    // A parent the table also maps has the same name in both.
+    expect(ATTACK_PARENT_TECHNIQUE_NAMES["T1558"]).toBe(ATTACK_TECHNIQUES["T1558"].name);
+  });
+
+  it("names every tactic as MITRE writes it", () => {
+    expect(Object.keys(ATTACK_TACTIC_NAMES).sort()).toEqual([...attackTacticSchema.options].sort());
+    for (const t of attackTacticSchema.options) expect(ATTACK_TACTIC_NAMES[t]).toMatch(/^[A-Z][A-Za-z ]+$/);
+    expect(ATTACK_TACTIC_NAMES["command-and-control"]).toBe("Command and Control");
+    expect(ATTACK_TACTIC_NAMES["defense-impairment"]).toBe("Defense Impairment");
   });
 
   it("refuses an id that is not a technique or sub-technique id", () => {

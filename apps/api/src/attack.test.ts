@@ -9,11 +9,10 @@ import type { LightMyRequestResponse } from "fastify";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   TOKEN_TYPE_TECHNIQUES,
-  attackTacticSchema,
   type AttackTechnique,
   type IncidentGroupPage,
 } from "@f0/deception-shared";
-import { ATTACK_TACTIC_NAMES, incidentTechniques } from "./attack.js";
+import { incidentTechniques } from "./attack.js";
 import { buildServer } from "./server.js";
 import type { Db } from "./db/index.js";
 import { alerts, incidents, tokens } from "./db/schema.js";
@@ -97,11 +96,6 @@ describe("incidentTechniques", () => {
       },
     });
     expect(ids(incidentTechniques({ tokenType: "dns", tokenConfig: {}, event: hostile }))).toEqual(["T1018"]);
-  });
-
-  it("names every tactic in MITRE's words", () => {
-    for (const t of attackTacticSchema.options) expect(ATTACK_TACTIC_NAMES[t]).toMatch(/^[A-Z][A-Za-z ]+$/);
-    expect(ATTACK_TACTIC_NAMES["command-and-control"]).toBe("Command and Control");
   });
 });
 

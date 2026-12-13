@@ -687,13 +687,39 @@ describe("an alert's ATT&CK techniques: each channel renders what the payload ho
     expect(headers[SIGNATURE_HEADER]).toBe(signatureFor(key, t, Buffer.from(body, "utf8")));
   });
 
-  it("the Elasticsearch document has attack.techniques and ECS threat.*", async () => {
+  it("the Elasticsearch document has attack.techniques and ECS threat.*: parents as techniques, sub-techniques apart", async () => {
     const doc = (await es(ssh)) as Record<string, unknown>;
     expect(doc["attack"]).toEqual(attack);
     expect(doc["threat"]).toEqual({
       framework: "MITRE ATT&CK",
-      technique: { id: ["T1021.004", "T1110"], name: ["Remote Services: SSH", "Brute Force"] },
+      technique: {
+        id: ["T1021", "T1110"],
+        name: ["Remote Services", "Brute Force"],
+        subtechnique: { id: ["T1021.004"], name: ["SSH"] },
+      },
       tactic: { name: ["Credential Access", "Lateral Movement"] },
+    });
+    // A parent named twice (itself and through a sub-technique) is listed once; no sub-technique, no subtechnique field.
+    const kerberos = { techniques: techniquesFor({ tokenType: "ad_account", adAccountKind: "kerberoast", sensorKind: "winlog" }) };
+    expect(((await es({ ...incident, tokenType: "ad_account", attack: kerberos })) as Record<string, unknown>)["threat"]).toEqual({
+      framework: "MITRE ATT&CK",
+      technique: {
+        id: ["T1087", "T1110", "T1558"],
+        name: ["Account Discovery", "Brute Force", "Steal or Forge Kerberos Tickets"],
+        subtechnique: { id: ["T1087.002", "T1558.003"], name: ["Domain Account", "Kerberoasting"] },
+      },
+      tactic: { name: ["Credential Access", "Discovery"] },
+    });
+    const dns = { techniques: techniquesFor({ tokenType: "dns" }) };
+    expect(((await es({ ...incident, attack: dns })) as Record<string, unknown>)["threat"]).toEqual({
+      framework: "MITRE ATT&CK",
+      technique: { id: ["T1018"], name: ["Remote System Discovery"] },
+      tactic: { name: ["Discovery"] },
+    });
+    // A stored sub-technique the table no longer names keeps its parent's id, and the name it was stored with.
+    const older = { techniques: [{ id: "T1003.001", name: "OS Credential Dumping: LSASS Memory", tactics: ["credential-access" as const] }] };
+    expect(((await es({ ...incident, attack: older })) as Record<string, unknown>)["threat"]).toMatchObject({
+      technique: { id: ["T1003"], name: ["OS Credential Dumping"], subtechnique: { id: ["T1003.001"], name: ["LSASS Memory"] } },
     });
     // A digest carries its token's.
     expect(((await es(sshDigest)) as Record<string, unknown>)["threat"]).toMatchObject({ framework: "MITRE ATT&CK" });
@@ -729,6 +755,14 @@ describe("an alert's ATT&CK techniques: each channel renders what the payload ho
     const forged = { techniques: [{ id: "T1110", name: "Brute Force\nReported by agent x", tactics: ["credential-access"] }] };
     const lines = (await emailSent({ ...incident, attack: forged } as AlertPayload)).text.split("\n");
     expect(lines.filter((l) => l.startsWith("Reported by"))).toEqual([]);
+  });
+
+  it("the webhook sends the attack alertAttack reads: none for a malformed one or a system alert", async () => {
+    const malformed = await posted({ url: "http://hook" }, { ...incident, attack: { techniques: [{ id: "nope" }] } } as unknown as AlertPayload);
+    expect(JSON.parse(malformed.body)).not.toHaveProperty("attack");
+    const sys = await posted({ url: "http://hook" }, { ...system, attack } as AlertPayload);
+    expect(JSON.parse(sys.body)).not.toHaveProperty("attack");
+    expect(JSON.parse(sys.body)).toMatchObject({ kind: "system", system: system.system });
   });
 
   it("a system alert has none on any channel", async () => {
