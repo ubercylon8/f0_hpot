@@ -2008,6 +2008,19 @@ nobody assumes it is.
   upgrade note 60. A deb
   purge deletes the agent's state, and with it the record of the files
   it wrote, which stay on the host (it warns and counts them first).
+- **An enrolled Windows agent only warns about its state directory's
+  owner.** When the owner of `%PROGRAMDATA%\f0-deception` or its `keys`
+  directory is not SYSTEM, Administrators or the agent's own account, or
+  cannot be read, an agent enrolled already logs a warning at each start
+  (`warning: foreign owner: ...` or `warning: owner could not be read:
+  ...`, with the fix) and keeps running; only an enrollment refuses. So a
+  self-update never stops a fleet whose directories an earlier release
+  left owned by the administrator who enrolled them; but a standard user
+  who owns such a directory keeps an owner's rights over it, the agent
+  key included, until an administrator acts on the warning. Refusing an enrolled agent unless its directory's
+  owner is SYSTEM, its own account or a member of
+  `BUILTIN\Administrators` (which needs a group-membership lookup, and a
+  domain controller for a domain account) is a planned follow-up.
 - **Self-update compares with the running version only.** An agent
   applies any validly signed release whose version is higher than the one
   it runs, not only the latest, and it keeps no record of the highest

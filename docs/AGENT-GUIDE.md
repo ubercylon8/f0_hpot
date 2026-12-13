@@ -1851,8 +1851,12 @@ logs one warning per directory and runs on, with its access list applied
 as usual:
 
 ```text
-warning: the state directory C:\ProgramData\f0-deception is owned by S-1-5-21-…-1001, not by SYSTEM, Administrators or the account the agent runs as (S-1-5-18): … icacls "C:\ProgramData\f0-deception" /setowner *S-1-5-32-544 /T; …
+warning: foreign owner: the state directory C:\ProgramData\f0-deception is owned by S-1-5-21-…-1001, not by SYSTEM, Administrators or the account the agent runs as (S-1-5-18): … icacls "C:\ProgramData\f0-deception" /setowner *S-1-5-32-544 /T; …
 ```
+
+When the owner cannot be read at all, the warning starts `warning: owner
+could not be read:` instead, and the agent runs on likewise; an
+enrollment refuses that too.
 
 An agent of an earlier release, enrolled from an elevated prompt on a host
 whose policy makes the administrator's own account the owner of what it

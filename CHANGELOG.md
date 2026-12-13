@@ -766,8 +766,10 @@ back.
     "System objects: Default owner for objects created by members of the
     Administrators group", made the administrator who enrolled it the
     owner) keeps running and logs, once per start and directory,
-    `warning: the state directory C:\ProgramData\f0-deception is owned by
-    <SID>, ...` with the command that ends it. If that SID is an account
+    `warning: foreign owner: the state directory
+    C:\ProgramData\f0-deception is owned by <SID>, ...` with the command
+    that ends it (`warning: owner could not be read: ...` when it cannot
+    read the owner). If that SID is an account
     you know (the administrator who enrolled the agent), run it from an
     elevated prompt:
     `icacls "C:\ProgramData\f0-deception" /setowner *S-1-5-32-544 /T`. If
