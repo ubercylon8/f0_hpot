@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import { Writable } from "node:stream";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { eq, inArray } from "drizzle-orm";
 import { buildServer } from "./server.js";
 import { alerts, tokens } from "./db/schema.js";
@@ -297,6 +297,37 @@ describe("review-due job", () => {
       expect(s.alertedFor(b)).toBeNull();
       expect(s.job.runIfDue(start + REVIEW_CHECK_INTERVAL_MS)).toBe(1);
       expect(s.reviewAlerts().map((x) => x.system?.subject)).toEqual([a, b]);
+    } finally {
+      await s.app.close();
+    }
+  });
+
+  it("a review date equal to now is due", async () => {
+    const s = await setup();
+    try {
+      const id = await s.mkToken({ reviewAt: s.at(s.clock.t) });
+      expect(s.job.runIfDue(s.clock.t)).toBe(1);
+      expect(s.reviewAlerts().map((a) => a.system?.subject)).toEqual([id]);
+    } finally {
+      await s.app.close();
+    }
+  });
+
+  it("a run that throws waits the full interval before the next", async () => {
+    const s = await setup();
+    try {
+      const id = await s.mkToken({ reviewAt: s.at(s.clock.t - 1000) });
+      const start = s.clock.t;
+      const spy = vi.spyOn(s.db, "transaction").mockImplementationOnce(() => {
+        throw new Error("database is locked");
+      });
+      expect(() => s.job.runIfDue(start)).toThrow("database is locked");
+      spy.mockRestore();
+      expect(s.job.runIfDue(start + 1)).toBe(0);
+      expect(s.job.runIfDue(start + REVIEW_CHECK_INTERVAL_MS - 1)).toBe(0);
+      expect(s.alertedFor(id)).toBeNull();
+      expect(s.job.runIfDue(start + REVIEW_CHECK_INTERVAL_MS)).toBe(1);
+      expect(s.alertedFor(id)).not.toBeNull();
     } finally {
       await s.app.close();
     }
