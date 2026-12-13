@@ -99,3 +99,60 @@ describe("withStepUp", () => {
     expect(ask).toHaveBeenCalledTimes(1);
   });
 });
+
+// Minting a key from a session asks for step-up too (the API's POST
+// /auth/keys declares it): the keys page runs api.createAuthKey through
+// withStepUp with the dialog's ask. Here through the real request path,
+// with fetch answering as the API does.
+describe("creating an access key", () => {
+  const input = { label: "laptop", role: "analyst" as const };
+  const created = { id: "key_1", label: "laptop", role: "analyst", expiresAt: null, key: "f0k_new" };
+  const json = (status: number, body: unknown) =>
+    new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+  const stepUpRequired = () => json(401, { error: "step_up_required", message: "Confirm your access key to continue." });
+
+  /** fetch answering each POST /auth/keys from `mints` in turn, and every step-up with 204. */
+  function stubApi(mints: (() => Response)[]) {
+    const calls: { url: string; body: unknown }[] = [];
+    let mint = 0;
+    const fetch = vi.fn(async (url: string, init?: RequestInit) => {
+      calls.push({ url, body: init?.body === undefined ? undefined : JSON.parse(String(init.body)) });
+      if (url === "/api/v1/auth/step-up") return new Response(null, { status: 204 });
+      const answer = mints[mint++];
+      if (answer === undefined) throw new Error("unexpected request");
+      return answer();
+    });
+    vi.stubGlobal("fetch", fetch);
+    return calls;
+  }
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("a stale session is asked for its key, and the key is minted on the one retry", async () => {
+    const calls = stubApi([stepUpRequired, () => json(201, created)]);
+    const ask = vi.fn(async () => "f0k_mine");
+    await expect(withStepUp(() => api.createAuthKey(input), ask)).resolves.toEqual(created);
+    expect(ask).toHaveBeenCalledTimes(1);
+    expect(calls).toEqual([
+      { url: "/api/v1/auth/keys", body: input },
+      { url: "/api/v1/auth/step-up", body: { key: "f0k_mine" } },
+      { url: "/api/v1/auth/keys", body: input },
+    ]);
+  });
+
+  it("a cancelled dialog mints nothing and sends nothing more", async () => {
+    const calls = stubApi([stepUpRequired]);
+    await expect(withStepUp(() => api.createAuthKey(input), async () => null)).rejects.toBeInstanceOf(StepUpRequiredError);
+    expect(calls).toEqual([{ url: "/api/v1/auth/keys", body: input }]);
+  });
+
+  it("a second refusal after a confirmed key is given back to the page, not looped", async () => {
+    const calls = stubApi([stepUpRequired, stepUpRequired]);
+    const ask = vi.fn(async () => "f0k_mine");
+    await expect(withStepUp(() => api.createAuthKey(input), ask)).rejects.toBeInstanceOf(StepUpRequiredError);
+    expect(ask).toHaveBeenCalledTimes(1);
+    expect(calls.filter((c) => c.url === "/api/v1/auth/keys")).toHaveLength(2);
+  });
+});
