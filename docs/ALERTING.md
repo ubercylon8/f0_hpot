@@ -7,7 +7,8 @@ outbox: one delivery per matching enabled channel. A worker in the API
 sends the deliveries and retries them until they succeed or expire
 (`apps/api/src/alerts/`). This guide covers the five channel kinds, how
 delivery, throttling, digests and routing work, the system alerts that
-report a broken hop or a fleet problem, the payload receivers get, how a
+report a broken hop, a fleet problem, a token due for review or a
+suppression change, the payload receivers get, how a
 receiver verifies a webhook's signature, and how channel secrets are
 edited — and is deliberately blunt about which integrations are proven
 end to end versus asserted-but-unverified.
@@ -256,15 +257,34 @@ sources a more severe hit takes the place of the least severe one.
   reported in a `critical` digest, up to an hour later; its incident is
   recorded `critical` at once.
 
+**A suppressed incident never reaches the throttle.** An incident that an
+active suppression covers (Sources page; `docs/USER-GUIDE.md`) is recorded,
+grouped and listed with the suppression's reason, but the throttle never
+sees it: no throttle row is read or written, no window counts it, no
+digest reports it, and no channel, throttled or every-incident, is sent
+anything for it. A flood from a suppressed scanner therefore spends none of
+a token's per-token ceiling, and the first hit from another source on the
+same token alerts as usual. A `critical` incident is never suppressed
+(`AGENTS.md`, invariant 18).
+
 ## Routing: filter and every-incident mode
 
 Each channel has a `label` (required when creating one), an optional
 `filter` and a `throttle` switch (`apps/api/src/alerts/routing.ts`):
 
-- `filter` is `{ minSeverity?, tokenTypes?, tokenIds?, system? }`; an
-  absent field matches everything. `minSeverity`, `tokenTypes` and
-  `tokenIds` combine with AND and apply to incident and digest alerts (a
-  digest is matched on its token and its highest severity). `minSeverity`
+- `filter` is `{ minSeverity?, tokenTypes?, tokenIds?, tags?, system? }`; an
+  absent field matches everything. `minSeverity`, `tokenTypes`,
+  `tokenIds` and `tags` combine with AND and apply to incident and digest alerts (a
+  digest is matched on its token and its highest severity). `tags` (the
+  console's "Token tags (any of)", at most 32, folded to lower case) lets an
+  alert through when the token carries any one of them, as tagged at the
+  time of the hit; a token with no tags never passes a non-empty `tags`, and
+  an empty list matches everything. A digest is routed by the union of the
+  token's tags at the hit that opened its window and when the digest is
+  written, so a channel that received the first alert also receives its
+  digest after a re-tag. System alerts carry no tags: `tags` never holds one
+  back. Tags are for routing only: no alert payload carries a token's tags,
+  owner or placement. `minSeverity`
   is a threshold, compared in the order `low` < `medium` < `high` <
   `critical`: a channel set to `high` (saved before `critical` existed or
   since) receives `critical` too, and one set to `critical` receives
@@ -281,7 +301,8 @@ Each channel has a `label` (required when creating one), an optional
 
 ## System alerts
 
-A `system` alert reports a broken hop or a problem in the agent fleet. It
+A `system` alert reports a broken hop, a problem in the agent fleet, a
+token due for review or a change to a suppression. It
 goes to every enabled channel whose filter has `system` on, except the
 channel it is about, and is never throttled; each `(code, subject)` is
 raised at most once an hour.
@@ -300,6 +321,8 @@ raised at most once an hour.
 | `sensor_failed` | A heartbeat reports a sensor turning `failed`, its error text changing while it is failed, or its panic count rising (the first report after the agent or a configuration change restarted its sensors, which start counting again: any panic it counts). Several sensors of one kind failing on one host arrive as one alert. Not repeated while a sensor stays failed | high |
 | `agent_report_refused` | An agent reported an incident for a token it was not given, or for one it was given that has since been hard-deleted (the report is refused with `422` and recorded nowhere but the audit log). After a honeypot token is deleted, its agent's spooled triggers raise this as a false alarm: see `docs/AGENT-GUIDE.md`, "Trigger spool" | high |
 | `agent_enroll_refused` | An enrollment under a hostname that is already enrolled was refused (`409`); unless that host was reinstalled, someone holding an enrollment token tried to take its place | medium |
+| `token_review_due` | An active token's review date has passed. Raised once for each review date the token is given (again only when a new date passes), naming the token by id and type, never its owner or placement. The check runs every 10 minutes and raises at most 100 a run, earliest date first; a capped run's last alert says how many more are due. The token keeps detecting and alerting: a review date never stops it | low |
+| `suppression_changed` | A suppression was created, changed or ended (Sources page). The message of a create or a change names the network, the tokens it covers, the window, the reason and who made it; that of an end, the network and who ended it | high |
 
 `backlog_summary` goes only to the recovering channel and ignores the
 hourly limit and the `system` switch.
@@ -319,7 +342,16 @@ held for a sensor that was replaced is deleted, unsent, by the worker's
 next pass (about two seconds later), but it is still sent when a
 heartbeat from that agent arrives before that pass and the hour has
 passed. The two refusal alerts are raised by the refusal itself: one held back is
-raised by the next refusal for the same subject.
+raised by the next refusal for the same subject. A held `token_review_due`
+leaves its token unmarked, and a later check (every 10 minutes) raises it
+once nothing holds it back.
+
+**`suppression_changed` is the exception.** Its subject is the
+suppression's id and revision, new at every change, so the hourly limit
+never holds one back. When no channel takes system alerts it is not
+retried: the API answers the change with `announced: false`, and the
+console says "No channel receives system alerts: nobody was told about
+this change." Keep at least one channel with `system` on.
 
 Fleet alerts name the agent's host. A hostname shows each control,
 format, private-use, unassigned or separator character other than a plain

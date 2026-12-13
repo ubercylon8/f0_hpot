@@ -58,10 +58,11 @@ flowchart TD
         H -->|match| I[severity from the match]
         G --> V[captured credentials move to the vault<br/>event keeps their names and lengths<br/>a presented cloud secret is dropped]
         I --> V
-        V --> J[(one transaction: incident and vault rows,<br/>throttle decision, alert enqueued<br/>SQLite WAL)]
+        V --> J[(one transaction: suppression match,<br/>throttle decision and alert enqueued unless suppressed,<br/>group join in a savepoint, incident and vault rows<br/>SQLite WAL)]
     end
 
     J --> K[alert outbox in SQLite<br/>delivery worker retries until sent or expired<br/>throttled hits reported as digests]
+    J -.->|join failed: ungrouped| RP[worker tick: group repair pass]
     K --> L[email · webhook · syslog · elasticsearch · loki]
 ```
 
@@ -284,6 +285,66 @@ throttle, one attacker refreshing a cloned login page would generate one alert
 per request, and the first genuinely interesting event would arrive on page
 four of an inbox.
 
+### Suppression and grouping in the ingest transaction
+
+Two triage steps run inside that same transaction
+(`apps/api/src/routes/tokens.ts`), and neither may cost an incident or its
+alert.
+
+**The suppression match** comes first, once the severity is final (a
+breadcrumb's password proof and a cloud `key_used` included), before the
+throttle. `matchSuppression` (`apps/api/src/triage/suppressions.ts`) takes
+the first live suppression, oldest first, whose network holds the source
+address (an IPv4-mapped address read as IPv4), whose token tags (any of
+them) and token types, when it names any, fit the token, and whose
+half-open window holds the time the event was *received*, never the time
+it claims. A `critical` incident, an event with no source address and one
+whose source is not an address are never suppressed. A suppressed incident
+skips the throttle entirely: no throttle row is read or written, no digest
+counts it, and no channel is sent anything; it is stored with
+`suppressed_by` and joins its group, unacknowledged, like any other. A
+stored row that does not read back (a network wider than a /16 or /48, a
+window over 90 days, times or a scope list that do not parse: only a hand
+edit makes one) suppresses nothing. A lookup that throws means "not
+suppressed": the incident alerts, and the failure is logged by its error
+class at most once a minute.
+
+**The group join** comes after the throttle, in a savepoint
+(`tx.transaction`). `joinGroup` (`apps/api/src/triage/groups.ts`) finds the
+newest group of the token and source key (the address, else
+`agent:<agent id>`, else `-`) whose first hit was received at or before
+this one, and joins it when this hit was received less than 24 hours after
+that group's last; otherwise it opens a group. A join that throws is rolled
+back to the savepoint alone, the incident is written with no group, and
+the delivery worker's tick places it later (`groupUngrouped`, up to 500 a
+tick, each in a savepoint of its own; one that keeps failing is skipped
+and tried again on the next pass, so it never holds back the others, and
+the skips are logged at most once a minute).
+
+**An error that ends the whole transaction** (a full disk, an I/O error,
+an interrupt, a trigger's `RAISE(ROLLBACK)`) is neither a failed lookup
+nor a failed join: what followed would be written outside the
+transaction, without its alert. In both places the handler checks whether
+the connection is still in a transaction and, if not, fails the request
+with nothing written; the sender retries with the same `eventId`.
+
+Why this shape: grouping and suppression are conveniences for the people
+reading the incidents, and detection must not depend on them. So a group is
+a view over its incidents (its counts are kept with them on ingest,
+acknowledgement and retention, and can be recomputed from them), a
+suppression fails towards alerting, and `critical`, the two proofs of
+invariant 16, pages whatever a suppression says. Every create, change and
+end of a suppression raises a `suppression_changed` system alert, so a
+stolen console session cannot quietly silence a network (`AGENTS.md`,
+invariant 18). The first start after the upgrade groups the incidents
+already stored once, in one SQL pass inside the migration's transaction
+(`backfillIncidentGroups`), by the same rule ingest uses.
+
+Source labels (the known network an address falls in, and the agents whose
+last heartbeat came from it) are not part of this: they are computed when
+incidents are read (`apps/api/src/triage/networks.ts`) and never change a
+severity, a route or an alert.
+
 ### Three retry points
 
 An event can be held at three places on its way to a receiver, and each
@@ -448,6 +509,16 @@ role and expiry on every request, and revoking a key ends its sessions, so
 both take effect at once.
 Sessions last 12 hours with no idle timeout: the console polls, so an idle
 timer would never fire.
+
+Because nothing ends an unattended session sooner, a route that shows a
+secret declares `stepUp: true` (the incident reveal, the breadcrumb reveal,
+a cloud decoy's two downloads, and minting an access key, since a new key
+is a bearer that reveals without being asked). The hook lets a session
+through only within 5 minutes of confirming its key, at sign-in or with
+`POST /api/v1/auth/step-up`, which takes the very key the session was
+opened with; otherwise it answers `401 step_up_required` and the console
+asks for the key and tries once more. A bearer key is never asked: it is
+the key. A step-up does not lengthen the session.
 
 ### The audit log
 

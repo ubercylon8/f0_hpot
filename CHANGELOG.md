@@ -70,6 +70,21 @@ exercised: see `docs/TOKEN-TYPES.md`, "`ad_account`",
 `docs/AGENT-GUIDE.md`, "The `winlog` sensor", and
 `docs/SECURITY-OVERVIEW.md`, "Active Directory decoys" and "Known limits".
 
+Organisation and triage, for a fleet of hundreds of decoys: a token
+carries tags, an owner, where it was planted and a review date; the token
+list filters and pages on the server, and a channel can take only the
+alerts of tokens with some tags. Repeated hits from one source on one
+token are one incident group, acknowledged once. A network you name
+labels its incidents, and an agent's last heartbeat address names the
+agent. A suppression holds back the alerts of an authorised scanner's
+network for a set time: its incidents are still recorded and shown, a
+`critical` one still pages, and every change is announced to every
+channel that takes system alerts. A console session reveals a secret, or
+creates an access key, only within 5 minutes of confirming its key. The
+first start groups the incidents already stored (upgrade note 51). See
+`docs/USER-GUIDE.md`, `docs/ALERTING.md`, and
+`docs/SECURITY-OVERVIEW.md`, "Step-up for reveals" and "Known limits".
+
 ### Upgrade notes
 
 Read these before upgrading; the first two concern data you cannot get
@@ -520,6 +535,32 @@ back.
     nothing in the cloud: run `terraform destroy` with its module.
     The upgrade order is unchanged: the console first, then the agents
     (note 40).
+51. **The first start groups every existing incident, once; back up
+    first** (note 1). Before it answers requests, the API adds
+    `incidents.group_id` and, in the same transaction, puts every stored
+    incident into an incident group by token and source, as ingest now
+    does, in one SQL pass. The log says "Grouping <n> existing incidents
+    by token and source (once, at this upgrade)…" and then "Grouped <n>
+    incidents into <g> groups in <ms> ms." The time grows with the number
+    of incidents: measured on a developer machine, about 0.4 s for 50,000
+    and 4.4 s for 400,000. A start that is stopped part way leaves no
+    column and no group behind, and the next start does it all again. The
+    same first start adds the tables `incident_groups`, `known_networks`
+    and `suppressions`, the columns `tokens.tags`, `tokens.owner`,
+    `tokens.placement`, `tokens.review_at`, `tokens.review_alerted_for`,
+    `incidents.suppressed_by`, `agents.last_source_ip`,
+    `sessions.confirmed_at` and `alert_throttle.first_hit_tags`, and their
+    indexes. Nothing else is converted. Sessions opened before the upgrade
+    have no confirmation and are asked for their key at their first
+    reveal; a console tab still running the earlier release shows the
+    sign-in screen instead.
+52. **`GET /api/v1/tokens` with no parameter returns at most 5000
+    tokens**, the newest first, with `x-total-count` saying how many there
+    are; scripts that list tokens that way, and MCP's `list_tokens`, see
+    no more. It keeps its bare-array answer for older consoles and MCP. Any
+    query parameter gives the paged form, `{ tokens, total, nextCursor }`,
+    up to 500 a page (`limit`, default 100), following `cursor`; for
+    every token, page with `?limit=500` until `nextCursor` is `null`.
 
 #### Encrypting secrets at rest
 
@@ -856,6 +897,70 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   `agent/internal/winevt`, with its guard test and the Semgrep rules
   `winevt-no-dynamic-dll` and `winevt-only-wevtapi`; `FuzzWinlogEvent` in
   CI.
+- **Token organisation.** A token carries `tags` (at most 16, each
+  `[a-z0-9][a-z0-9._-]{0,31}`, folded to lower case, stored sorted and
+  unique), an `owner` (at most 120 characters), a `placement` (where and
+  how it was planted, at most 500) and a `reviewAt` date, set on create and
+  changed with `PATCH /api/v1/tokens/:id` (`tokens:write`, audited by field
+  name, never the owner or placement text; `{ memo }` alone still works).
+  `POST /api/v1/tokens/bulk-tags` adds or removes tags on up to 1000
+  tokens in one transaction, and changes nothing when one would pass 16
+  tags (`400 too_many_tags`, naming the first 20). Placement and owner are
+  never written into a token's files, the gateway's internal routes or an
+  alert.
+- **A filtered, paged token list.** `GET /api/v1/tokens` takes `type`,
+  `status`, `tag` (repeatable, every one must match), `owner` (letter case
+  ignored), `q` (over id, memo, owner and placement), `review=due`,
+  `limit` (at most 500, default 100) and `cursor`, and answers
+  `{ tokens, total, nextCursor }` with every page's hit counts from one
+  grouped query (a cursor it did not give is `400 bad_cursor`). Without a
+  parameter it answers as before, capped (upgrade note 52).
+- **Review dates.** Every 10 minutes the API raises one `token_review_due`
+  system alert (low) for each active token whose review date has passed,
+  once per date, at most 100 a run; the token keeps detecting and alerting.
+  The console flags it "review due" and filters on it.
+- **Routing by tag.** A channel's `filter.tags` (at most 32, any of)
+  routes incidents and digests by the token's tags; system alerts carry
+  none (`docs/ALERTING.md`, "Routing").
+- **Incident groups.** Each incident joins the group of its token and
+  source (the address, else the reporting agent, else `-`) while hits come
+  less than 24 hours apart by the time the API received them.
+  `GET /api/v1/incident-groups` filters like the incident list and pages
+  newest activity first; `POST /api/v1/incident-groups/:id/ack` and
+  `POST /api/v1/incident-groups/bulk-ack` (at most 200 groups) acknowledge
+  the incidents received up to an optional `through`, and
+  `PATCH /api/v1/incident-groups/:id/notes` keeps a group's notes
+  (`incidents:triage`, audited). `GET /api/v1/incidents` takes `group_id`.
+  The incidents page shows groups by default.
+- **Known networks and source labels.** `GET`, `POST`, `PATCH` and
+  `DELETE /api/v1/known-networks` (writes need `channels:write`, audited):
+  at most 1,000 networks, IPv4 or IPv6, each with a label of at most 80
+  characters and a note; a network with host bits set is refused naming
+  the one meant. Each agent's last heartbeat address is recorded
+  (`lastSourceIp` in `GET /api/v1/agents`). Incidents and groups carry
+  `sourceLabels`, computed when read: the most specific known network of
+  the source, and up to five agents (and how many more) whose last
+  heartbeat, within 7 days, came from it, each with that heartbeat's time.
+- **Suppressions** (`AGENTS.md`, invariant 18). `GET` and `POST
+  /api/v1/suppressions`, `PATCH /api/v1/suppressions/:id`, `POST
+  /api/v1/suppressions/:id/end` (writes need `channels:write`, audited): a
+  network no wider than a /16 or /48, optional token tags (any of) and
+  types, a start at most 30 days ahead, an end at most 90 days after the
+  start, and a reason; at most 100 scheduled or active. A matching
+  incident is recorded with `suppressed_by`, grouped and listed with its
+  reason, and counted unacknowledged, but never reaches the throttle, a
+  digest or a channel; a `critical` one is never suppressed. Every create,
+  edit and end raises `suppression_changed` (high) and answers whether a
+  channel took it (`announced`). `GET /api/v1/incidents` takes
+  `suppressed=exclude|only`, and incidents carry `suppression`.
+- **Step-up for reveals** (`docs/SECURITY-OVERVIEW.md`, "Step-up for
+  reveals"). A console session reveals a captured credential or a
+  breadcrumb's password, downloads a cloud decoy's module or credentials,
+  or creates an access key only within 5 minutes of confirming its key
+  (at sign-in, or `POST /api/v1/auth/step-up`, 10 a minute per address);
+  otherwise `401 step_up_required`, and the console asks for the key and
+  tries once more. Bearer keys are never asked.
+- **The Sources page** in the console: known networks and suppressions.
 
 ### Changed
 
@@ -960,8 +1065,8 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   The agent heartbeat and the routes that list, download or delete
   release files have 300 a minute per address each, apart from the
   address's general 300 (a `GET` route and its `HEAD` share one), so one
-  address can send up to 1 560 requests a minute across all routes; the
-  table is in `docs/SECURITY-OVERVIEW.md`. Agents behind one address share
+  address can send up to 1 570 requests a minute across all routes (with
+  the step-up route's 10); the table is in `docs/SECURITY-OVERVIEW.md`. Agents behind one address share
   its 300 heartbeats a minute: about 300 agents at the default 60-second
   interval. Every limit per address, these and sign-in's
   and enrollment's included, counts a request before its credential is
@@ -1098,6 +1203,31 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   the Breadcrumbs page offers Reveal on every row, orphaned included;
   retiring an agent says how many breadcrumb files it left; the list says
   "last touched" (the newest incident on the breadcrumb's token).
+- `GET /api/v1/tokens` without parameters returns the newest 5000 tokens
+  at most, with `x-total-count` (upgrade note 52); its rows, and those of
+  `GET /api/v1/tokens/:id`, also carry `tags`, `owner`, `placement`,
+  `reviewAt` and `reviewDue`. MCP's `get_platform_stats` counts tokens
+  from the paged list's `total`, so it is right past 5000.
+- `POST /api/v1/incidents/bulk-ack` answers `updated` as the number of
+  incidents it acknowledged, no longer counting those that were
+  acknowledged already; acknowledging an
+  incident, one by one or in bulk, from the console or MCP, also updates
+  its group's counts. Incident rows carry `groupId`, `suppressedBy`,
+  `suppression` and `sourceLabels`.
+- A digest is routed by the union of the token's tags at the hit that
+  opened its window and when it is written, so a re-tag never drops it
+  from the channel that had the first alert.
+- A console session that has not confirmed its key for 5 minutes is asked
+  for it before a reveal, a cloud decoy download or creating an access
+  key; a console tab of an earlier release shows the sign-in screen at
+  that point. Scripts and MCP, which send a bearer key, are not asked.
+- Console: the incidents page opens on incident groups (**Single
+  incidents** beside it, and a link to one incident opens that view); the
+  tokens page filters and pages on the server, 100 rows at a time, and its
+  search covers id, memo, owner and placement (no longer the type, which
+  has its own filter); the sidebar gains **Sources**.
+- Token hit counts and the dashboard's unacknowledged counts include
+  suppressed incidents: they are incidents.
 
 ### Removed
 
@@ -1330,6 +1460,22 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   syntactic guards: `unsafe` in `winevt_windows.go` remains a reviewer's
   obligation. What was not exercised (no domain controller, no domain, no
   script run) is listed in `docs/SECURITY-OVERVIEW.md`, Known limits.
+- **Organisation and triage:** a suppression stops alerts, never
+  detection (`AGENTS.md`, invariant 18): a suppressed incident is
+  recorded, grouped and listed; `critical` is never suppressed; a
+  suppression is never open-ended (90 days at most), never wider than a
+  /16 or /48, needs a reason and `channels:write`, and each create, edit
+  and end is audited and announced to every channel that takes system
+  alerts; a lookup that fails, or a stored row that does not read back,
+  suppresses nothing; MCP has no tool for it. A failed group join leaves
+  the incident ungrouped, never lost. Source labels are read-time hints
+  that change no severity or route. A token's owner and placement reach no
+  generated file, gateway route or alert. A console session reveals a
+  secret or mints a key only within 5 minutes of confirming its own key
+  (`auth.step_up`, audited without the key); bearer keys are never asked.
+  A `channels:write` session can still narrow or disable a channel without
+  a system alert, and every role reads owners, placements and agents' last
+  addresses: `docs/SECURITY-OVERVIEW.md`, Known limits.
 
 ## [0.1.0]
 

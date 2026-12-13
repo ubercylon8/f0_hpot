@@ -61,7 +61,7 @@ protected, how, and what is not.
 |---|---|
 | `apps/gateway` | Public trigger catcher — HTTP catch-all, authoritative DNS, SMTP. The only thing that *should* face the internet, and the only component whose input is attacker-controlled. |
 | `apps/api` | Trigger authority and source of truth: tokens, incidents, agents, alert channels, access keys and roles, the audit log. Fastify + Drizzle + SQLite (WAL). |
-| `apps/web` | React 19 + Vite + Tailwind console: dashboard, tokens, incidents, agents, breadcrumbs, alert channels, audit, settings. |
+| `apps/web` | React 19 + Vite + Tailwind console: dashboard, tokens, incidents, sources, agents, breadcrumbs, alert channels, audit, settings. |
 | `apps/mcp` | MCP server over stdio and streamable HTTP — 9 management and triage tools for an LLM client. |
 | `agent/` | Go endpoint agent: enroll, heartbeat, fleet-managed sensors. Runs as a systemd unit or a Windows SCM service, with Ed25519-signed self-update and a 5-platform cross-build. |
 | `packages/tokens-core` | The 17 token types, each a single `TokenTypeDefinition` pairing `generate()` with the `matchTrigger()` that detects it. |
@@ -84,6 +84,16 @@ senders have been asserted at the wire-format level against mock sinks
 rather than real clusters. Slack and Teams webhook URLs will **reject** the
 payload as shipped and need a small transformer in front.
 [docs/ALERTING.md](docs/ALERTING.md) is blunt about each one.
+
+**Organisation and triage for hundreds of decoys:** tokens carry tags, an
+owner, where they were planted and a review date, and the token list
+filters and pages on the server; a channel can take only the alerts of
+tokens with some tags; repeated hits from one source on one token are one
+incident group, acknowledged once; a network you name labels its
+incidents; and a suppression keeps an authorised scanner from paging for
+a set time while its hits are still recorded, never for a `critical`
+incident and never without telling every channel that takes system alerts
+([docs/USER-GUIDE.md](docs/USER-GUIDE.md)).
 
 ## How it compares
 

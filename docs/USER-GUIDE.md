@@ -10,6 +10,10 @@ How to use f0_deception day-to-day: plant tokens, read alerts, run honeypots.
 |---|---|
 | **Token** | a deception artifact (URL, file, hostname, credentials…) tied to an alert |
 | **Incident** | one recorded trigger of a token, with evidence (IP, headers, DNS query…) |
+| **Incident group** | the incidents of one token from one source while the hits keep coming: it closes 24 hours after its last hit, and is acknowledged as one |
+| **Tag, owner, placement, review date** | how you organise tokens: tags to filter and route alerts by, who answers for a token, where and how it was planted, and when to check it is still there |
+| **Known network** | a network you name (a scanner, an office, a VPN range); incidents from inside it carry its label |
+| **Suppression** | for a set time, the incidents from one network are recorded without alerting: it stops alerts, never detection |
 | **Gateway** | public listener that catches token triggers (HTTP / DNS / SMTP) |
 | **Agent** | endpoint software running honeypot sensors + local canary detectors |
 | **Sensor** | one deception component on an agent (SSH, SMB, planted credential…) |
@@ -36,15 +40,28 @@ allow are hidden or disabled, and an action refused by the API shows
 | Role | Can |
 |---|---|
 | `viewer` | see tokens, incidents, agents, alert channels, access keys (never a key itself) and server status; not captured credential values or the audit log |
-| `analyst` | as viewer, plus acknowledge and annotate incidents, and reveal captured credentials |
-| `operator` | as viewer, plus acknowledge and annotate incidents, manage tokens, agents and alert channels; cannot reveal credentials |
+| `analyst` | as viewer, plus acknowledge and annotate incidents and incident groups, and reveal captured credentials |
+| `operator` | as viewer, plus acknowledge and annotate incidents and incident groups, manage tokens, agents, alert channels, known networks and suppressions; cannot reveal credentials |
 | `admin` | everything, including access keys, releases and signing keys, and the audit log |
 
-The console has a sidebar with eight pages (Audit appears for
+The console has a sidebar with nine pages (Audit appears for
 administrators only); press `?` anywhere for keyboard shortcuts (`1–6`
 jump to Dashboard, Tokens, Incidents, Agents, Alert Channels and
-Settings, skipping Breadcrumbs and Audit; `/`
+Settings, skipping Sources, Breadcrumbs and Audit; `/`
 focuses the search box).
+
+**Confirming your key (step-up).** Showing a secret (a captured
+credential, a breadcrumb's password, a cloud decoy's module or credentials
+file) or creating an access key needs your session to have confirmed its
+access key within the last 5 minutes. Signing in confirms it; after that
+the console asks "Confirm your access key" when you next do one of those
+things, and does it once you type the key you signed in with. The key is
+sent once and not kept. Cancel, and nothing is revealed or created. A
+session opened before this release is asked on its first reveal, and a
+console tab still running the earlier release shows the sign-in screen
+instead: sign in again. Confirming does not lengthen the session. Scripts
+and the MCP server, which send their key with every request, are never
+asked.
 
 - **Dashboard** – posture at a glance: unacknowledged/24h/7d counters,
   active tokens, agents online, 30-day incident timeline, severity mix,
@@ -54,10 +71,58 @@ focuses the search box).
   (type picker + per-type config) that hands you the artifacts to plant.
   Click any row for the detail drawer: artifacts (copy/download),
   custom-image upload, pause/resume/revoke/delete, incident history.
-- **Incidents** – filter by severity, token type, ack state, or free-text
-  search over the raw event. Select multiple unacknowledged incidents and
+  Each token can carry **tags** (up to 16, each up to 32 of the letters
+  a–z, digits, `.`, `_` and `-`, starting with a letter or digit; folded to
+  lower case, kept sorted and without repeats), an **owner** (who answers for it, up to 120
+  characters), a **placement** (where and how it was planted, up to 500)
+  and a **review date**. Set them in the create dialog or on the drawer's
+  **Organisation** card (`tokens:write`; other roles see the card read-only).
+  Placement and owner are for you: they are never written into a token's
+  files or its alerts, but every role that can read tokens sees them, the
+  MCP server's `list_tokens` included. A review date only alerts: when
+  it passes on an active token, the channels that take system alerts get
+  one `token_review_due` alert (again only if you set a new date and it
+  passes too), the row shows "review due", and the token keeps detecting
+  and alerting as before; it is never paused or revoked for it. The
+  filters above the table (type, status, tags, where every tag listed must
+  match, owner, a search over id, memo, owner and placement, and a **review
+  due** switch) run on the server and stay in the address, so a filtered
+  view can be bookmarked. The table shows 100 rows at a time, with
+  **load more** and "showing n of total". Select rows to **add tags…** or
+  **remove tags…** on up to 1000 tokens at once; a change that would leave
+  any token with more than 16 tags is refused whole, naming the tokens.
+  Hit counts include suppressed incidents.
+- **Incidents** – opens on **Groups**; **Single incidents** beside it
+  lists one row per hit as before (a dashboard link to one incident opens
+  it). Both views filter by severity, token type, ack state, or free-text
+  search over the raw event. An **incident group** holds one token's hits
+  from one source: the source address, or for an agent's event without one
+  the reporting agent. Hits join it while each arrives less than 24 hours
+  after the last, measured by when the API received them; a hit 24 hours or
+  more after the last opens a new group, and a group with no hit for 24
+  hours shows "quiet since". A group card shows the highest severity, the
+  token, its latest incident, the source with its label, "N hits, M
+  unacknowledged, K suppressed", its first and last time and any
+  "suppressed: <reason>" badges (at most three per group); click it for its
+  incidents (the 200 most recent) and its notes. **ack** on a card
+  acknowledges what the API received up to the newest hit the card shows,
+  and **ack n selected groups** does the same for the selected cards, up to
+  the newest hit shown among them: a hit that arrives after the page was
+  read stays unacknowledged, and makes its group unacknowledged again.
+  **hide suppressed** hides the groups whose every hit was suppressed.
+  A suppressed incident counts as unacknowledged until someone acknowledges
+  it, on the dashboard too. In the single view, select multiple unacknowledged incidents and
   **ack selected** in one shot; click a row for the raw event JSON and
-  triage notes. Severity colors: solid red = critical (a planted
+  triage notes. A source address inside a known network carries the label
+  of the most specific one, "<label> (<network>)"; an address an
+  enrolled agent's last heartbeat came from names that agent (up to five,
+  then "and N more"), and the tooltip reads "agent <host>: last heartbeat
+  from this address <time>". That says where the agent's heartbeat came
+  from, not that the agent did anything: several hosts behind one NAT
+  share an address, and an agent is named only if it was heard from in
+  the last 7 days. The agent's address is the one the API sees, through
+  `F0_TRUSTED_PROXIES` like every client address. Labels are shown, never
+  used: they change no severity and no alert. Severity colors: solid red = critical (a planted
   credential used against a honeypot, or a cloud decoy's key used; only
   the API sets it), red = high,
   amber = medium, blue = low. An incident linked to a breadcrumb carries
@@ -66,11 +131,35 @@ focuses the search box).
   An incident reported by an agent names the reporting host, with a link
   to it on the Agents page. A captured password or NTLM hash is not shown:
   the event says "password captured (N characters)", and an analyst or
-  admin can press **Reveal** to see the value. Every reveal is recorded in
+  admin can press **Reveal** to see the value (confirming the key first
+  when the session asks, above). Every reveal is recorded in
   the audit log. Copying a revealed value puts it on your clipboard, and
   the console does not clear it: when the value is hidden, it says the
   clipboard still holds it. Values are deleted after 30 days by default;
   after that the incident shows them as expired.
+- **Sources** – **Known networks**: name the networks you know (up to
+  1000, a label of up to 80 characters and an optional note); an incident
+  from inside one shows its label. A network is written as `10.20.0.0/16`,
+  `2001:db8::/32` or one address; one with host bits set is refused with
+  the network meant ("did you mean 10.0.0.0/8?"). **Suppressions**: while
+  an authorised scanner or test runs, hold back the alerts of the incidents
+  from its network. A suppression names a network no wider than a /16
+  (IPv4) or a /48 (IPv6), optionally only tokens with one of some tags or
+  of some types, a start (empty for now, at most 30 days ahead), an end
+  (required, at most 90 days after the start; quick picks of 1, 7, 30 and
+  90 days) and a reason. While it is active, matching incidents are
+  recorded, grouped and shown with "suppressed: <reason>", count as
+  unacknowledged, and count in hit counts, but send no alert and no
+  digest. A `critical` incident (a breadcrumb's password or a cloud key
+  used) is never suppressed, so an intruder who uses a planted credential
+  from the scanner's own network still pages. Every create, change and end
+  is recorded in the audit log and sent as a `suppression_changed` system
+  alert to every channel that takes system alerts; if none does, the page
+  says "No channel receives system alerts: nobody was told about this
+  change." A suppression ends at its end time or when you **end** it, and
+  is then kept, never deleted; its start cannot change once it has begun.
+  At most 100 can be scheduled or active at once. Every role can see this
+  page; changing it needs `channels:write` (operator or admin).
 - **Agents** – fleet table (status, sensors, last seen). **Add agent**
   gives a copy-paste install one-liner. Click a row for the drawer: memo,
   sensor editor (*save & deploy* lands on the next heartbeat), the
@@ -142,15 +231,19 @@ focuses the search box).
   signature" or "Legacy secret header". A legacy webhook offers **Switch
   to HMAC**; update the receiver to verify `x-f0-signature-256` first
   (`docs/ALERTING.md`, "Moving a webhook to HMAC"). A new webhook is
-  always HMAC.
+  always HMAC. **Token tags (any of)** limits a channel to the incidents
+  and digests of tokens that carry at least one of up to 32 tags, so a
+  team can receive only the alerts of the decoys it owns; the card names
+  them. System alerts are not held back by it.
 - **Audit** (administrators) – who did what: every change made with an
   access key or the admin token, every action refused for lack of
   permission, sign-ins and failed sign-ins, credential
   reveals, agent enrollments and refused agent reports and enrollments,
   newest first, filtered by action, actor, outcome and time range.
 - **Settings** – **Access keys**: create one per person or integration
-  with a label, a role and an expiry in days (the key is shown once), see
-  who created each and when it was last used, revoke. **Security**
+  with a label, a role and an expiry in days (the key is shown once;
+  creating one asks you to confirm your own key when the session has not
+  for 5 minutes), see who created each and when it was last used, revoke. **Security**
   (administrators): whether stored secrets are encrypted at rest, with the
   steps to turn it on, whether the API runs in open mode, when
   `F0_ADMIN_TOKEN` was last used, and how long credentials, incidents and
@@ -524,9 +617,13 @@ curl -X POST -H "authorization: Bearer $F0_KEY" $F0/api/v1/alert-channels/<id>/t
 
 Throttling: one immediate alert per (token, source IP) by default
 (`F0_MAX_ALERTS_PER_MINUTE`), then digests of the further hits. Incidents
-are ALWAYS recorded even when alerts are throttled. `docs/ALERTING.md`
+are ALWAYS recorded even when alerts are throttled, and when a
+suppression holds their alerts back. A suppressed incident never reaches
+the throttle, so a suppressed scanner's flood cannot use up a token's
+alerts. A channel can be limited to tokens with some tags. `docs/ALERTING.md`
 has the details, and the system alerts about failing channels, gateways,
-silent agents and failed sensors.
+silent agents, failed sensors, tokens due for review and suppression
+changes.
 
 No alert carries a captured password or NTLM hash; it says only that one
 was captured and how long it is.
@@ -572,10 +669,12 @@ stops a token from detecting anything (its incident history is kept);
 optionally for one agent (`agentId`) or some states (`state`, e.g.
 `["orphaned", "abandoned"]` for files left on hosts), and answers
 `{ breadcrumbs, total, cut, note? }`: at most 500, newest first, `cut`
-saying whether some were left out. No
+saying whether some were left out. `list_tokens` returns the newest 5000
+tokens at most, with their tags, owner and placement. No
 tool hard-deletes a token or an incident, retires an agent, changes a
-sensor or a channel, plants, retires or reveals a breadcrumb, or reveals
-a captured credential, and an id the model passes is checked
+sensor or a channel, plants, retires or reveals a breadcrumb, reveals
+a captured credential, or creates, changes or ends a suppression or a
+known network, and an id the model passes is checked
 before any request is made, so it cannot point a tool at another route.
 
 The key's role is the only other limit on what the model can do, and the
@@ -587,10 +686,35 @@ want it to create and revoke tokens.
 
 ## 7. Triage workflow
 
-1. Incident appears (console / SIEM / LLM ping)
-2. Open detail: source IP, UA, exact request/DNS query
-3. Assess: internal IP → possible compromise walk-back; external → likely scan
-4. Ack the incident; escalate via your normal IR process if warranted
+1. An alert arrives (console / SIEM / LLM ping). Open **Incidents**: it
+   shows incident groups, newest activity first, so a scanner that hit one
+   decoy a thousand times is one card, not a thousand rows. Filter to
+   **unacknowledged**.
+2. Read the card: the token and its type, the latest incident, the
+   source and its label, how many hits and since when, and whether the
+   group is still active. Look at `critical` groups (a planted credential
+   or a cloud key used; filter severity `critical`) before the rest, and
+   follow [After a critical incident](#after-a-critical-incident).
+3. Assess the source. A known network's label tells you whose range it
+   is; an agent named beside the address tells you an enrolled host's last
+   heartbeat came from there, not that it acted (check the host). An
+   internal address you do not know means a possible compromise to walk
+   back; an outside one is often a scan.
+4. Expand the group for its incidents: open one for the source IP, user
+   agent, exact request or DNS query, and the captured evidence. Write what
+   you found in the group's notes (or an incident's notes).
+5. Acknowledge the group with **ack** (or several with **ack n selected
+   groups**). Only what the page showed is acknowledged: a later hit from
+   the same source makes the group unacknowledged again (or, 24 hours or
+   more after its last, opens a new one), so a source that comes back is
+   seen again. Escalate through your normal IR process if warranted.
+6. A source you expect, such as a scheduled authorised scan, belongs on
+   **Sources**: name its network as a known network, and, for the time the
+   scan runs, add a suppression with the reason. Its incidents are still
+   recorded and shown, marked "suppressed: <reason>", and still need
+   acknowledging, but page nobody; a `critical` one still does. Prefer a
+   narrow network and a short window, and end the suppression when the
+   scan is over.
 
 ## 8. Legal & safety
 
