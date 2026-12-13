@@ -29,7 +29,7 @@
  * dies with the stack's temp database.
  *
  *   pnpm build && make -C agent build && node scripts/e2e/security.mjs
- *   node scripts/e2e/security.mjs 3 9     # only some checks (1-13; anything else exits 2)
+ *   node scripts/e2e/security.mjs 3 9     # only some checks (1-14; anything else exits 2)
  *
  * Checks 1 and 13 need the system ssh client (OpenSSH 8.4 or later, for
  * SSH_ASKPASS_REQUIRE); checks 12 and 13 need Chromium (lib.mjs launchBrowser)
@@ -43,6 +43,7 @@
  *   8 cross-site write [4]   9 secrets at rest [5]   10 no start without the key [5]
  *   11 SIGTERM [14]   12 the built console under its CSP [4.9]
  *   13 a captured password never written to the agent's disk (fleet policy)
+ *   14 the OpenAPI document needs a key (GET /api/v1/openapi.json)
  * Each prints `PASS n …`, `FAIL n …` or `SKIP n … (depends on m)`; the exit
  * code is 1 unless every check run passed.
  */
@@ -90,6 +91,7 @@ const CHECKS = [
   [11, "SIGTERM: exit 0 within 10 s, starts again", sigterm],
   [12, "built console under its CSP: no violation", consoleUnderCsp],
   [13, "captured password never written to the agent's disk", capturedOffDisk],
+  [14, "OpenAPI document: no key or a wrong key 401, a viewer reads it", openApiDocument],
 ];
 /** A check is skipped when one it builds on ran in this run and did not pass. */
 const DEPENDS = { 2: [1], 3: [1], 4: [1], 7: [6], 9: [1] };
@@ -612,6 +614,13 @@ async function alertBodies() {
     capturedEntry.length === PASSWORD.length,
     `the webhook's captured password length is ${capturedEntry.length}, the password has ${PASSWORD.length}`,
   );
+  // The agent's ssh hit carries its ATT&CK techniques: the ssh sensor's, from the shared table.
+  const techniques = (hook.json.attack?.techniques ?? []).map((t) => `${t?.id} ${t?.name}`);
+  const wantTechniques = ["T1021.004 Remote Services: SSH", "T1110 Brute Force"];
+  assert(
+    JSON.stringify(techniques) === JSON.stringify(wantTechniques),
+    `the webhook's attack.techniques are ${JSON.stringify(techniques)}, not ${JSON.stringify(wantTechniques)}`,
+  );
   const hooks = webhookRequests();
   for (const r of hooks) {
     const v = signatureVerifies(r);
@@ -619,7 +628,8 @@ async function alertBodies() {
   }
   return (
     `${received.length} requests (${hooks.length} webhook, ${esRequests().length} Elasticsearch): no password in a path, ` +
-    `header or body; the webhook's captured entry is [password, ${capturedEntry.length} chars]; ` +
+    `header or body; the webhook's captured entry is [password, ${capturedEntry.length} chars] and its ` +
+    `attack.techniques ${techniques.map((t) => t.split(" ")[0]).join(", ")}; ` +
     `${hooks.length} of ${hooks.length} x-f0-signature-256 verify (HMAC-SHA256 over "<t>." + raw body)`
   );
 }
@@ -1088,6 +1098,7 @@ async function consoleUnderCsp() {
       ["/agents", "Agents"],
       ["/channels", "Alert Channels"],
       ["/sources", "Sources"],
+      ["/coverage", "Coverage"],
       ["/settings", "Settings"],
       ["/audit", "Audit log"],
     ];
@@ -1097,6 +1108,9 @@ async function consoleUnderCsp() {
       await page.waitForLoadState("networkidle");
     }
     await page.getByTestId("audit-row").first().waitFor();
+    // The Coverage page with its technique table drawn.
+    await page.goto(`${csp.origin}/coverage`);
+    await page.getByTestId("coverage-technique").first().waitFor();
     // A token's detail.
     await page.goto(`${csp.origin}/tokens`);
     await page.getByText(MARKER, { exact: true }).first().click();
@@ -1283,6 +1297,30 @@ async function capturedOffDisk() {
     `API back: incident ${held.id}, the analyst's reveal gives the password typed; agent restarted with ${lostUser}'s event ` +
     `spooled (${lostFile}): incident ${lost.id} captured [password, ${lostEntry.length}, lost], reveal 404 nothing_captured, ` +
     `the value in no agent file, database file, log, alert or incident; the console: "${clip(words, 120)}", no Reveal (the held one has it)`
+  );
+}
+
+/**
+ * 14. GET /api/v1/openapi.json needs `read`, like every console read: no
+ * key and a wrong key are 401 and get no document; a viewer gets it, with
+ * the coverage route in it.
+ */
+async function openApiDocument() {
+  await ensureApiRunning();
+  const path = "/api/v1/openapi.json";
+  const none = await call(path, { key: null });
+  assert(none.status === 401, `without a key: ${none.status}, not 401`);
+  assert(!none.text.includes('"openapi"'), "the refusal without a key holds the document");
+  const wrong = await call(path, { key: `f0k_${alnum(40)}` });
+  assert(wrong.status === 401, `with a wrong key: ${wrong.status}, not 401`);
+  assert(!wrong.text.includes('"openapi"'), "the refusal of a wrong key holds the document");
+  const read = await call(path, { key: state.keys.viewer.key });
+  assert(read.status === 200, `as a viewer: ${read.status}, not 200`);
+  assert(/^3\.1\./.test(read.body?.openapi ?? ""), `the document's openapi is ${JSON.stringify(read.body?.openapi)}`);
+  assert(read.body?.paths?.["/api/v1/coverage"]?.get, "the document has no GET /api/v1/coverage");
+  return (
+    `without a key 401, with a wrong key 401 (no document in either); a viewer gets OpenAPI ${read.body.openapi}, ` +
+    `${Object.keys(read.body.paths).length} paths, GET /api/v1/coverage among them`
   );
 }
 

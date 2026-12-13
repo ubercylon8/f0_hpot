@@ -5,18 +5,18 @@
  * list rendering, severity/type/ack-state/text filters, expand + raw event,
  * notes (save + preview), single ack, checkbox bulk-ack, select-all
  * bulk-ack, and the source-IP tooltip. Then an agent-reported credential:
- * what it captured and which host reported it, revealed by an analyst and
- * gone again once the panel closes (and never in the page's storage), no
- * Reveal for an operator, and attacker text whose invisible characters show
- * as code points. Then the BUILT console under the deployment's
- * Content-Security-Policy (see audit-ui.mjs). These open the single view
- * (`?view=incidents`).
+ * what it captured, its ATT&CK techniques (linked to MITRE) and which host
+ * reported it, revealed by an analyst and gone again once the panel closes
+ * (and never in the page's storage), no Reveal for an operator, and
+ * attacker text whose invisible characters show as code points. Then the
+ * BUILT console under the deployment's Content-Security-Policy (see
+ * audit-ui.mjs). These open the single view (`?view=incidents`).
  *
  * Then the groups view (the default): three hits from one address on one
- * token are one group, expanded to its three; ack clears it and the next
- * hit brings it back; a suppressed hit shows its reason and "hide
- * suppressed" removes its group; a known network's label shows beside the
- * source. A reveal refused for a step-up asks for the access key in a
+ * token are one group, listing the token's ATT&CK techniques, expanded to
+ * its three; ack clears it and the next hit brings it back; a suppressed
+ * hit shows its reason and "hide suppressed" removes its group; a known
+ * network's label shows beside the source. A reveal refused for a step-up asks for the access key in a
  * dialog (never back to sign-in), and the key typed is kept nowhere. Last,
  * two sessions opened at the start and left past the 5-minute step-up
  * window: a reveal asks for the key and shows the password, and creating an
@@ -106,6 +106,13 @@ const WIDE_VALUE = "Y".repeat(10_000);
 // database is data from outside: its city and organisation names too).
 const GEO_ID = `inc_e2egeo${RUN}`;
 const GEO_TOKEN = `e2egeo${RUN}`;
+// The ATT&CK techniques of an ssh sensor's hit (the shared table): id and name, in order.
+const SSH_TECHNIQUES = [
+  ["T1021.004", "Remote Services: SSH"],
+  ["T1110", "Brute Force"],
+];
+// A web bug's hit: its group lists this.
+const WEB_BUG_TECHNIQUE = "T1005";
 
 /** Incident row card containing `text` (rows are the only rounded-lg cards). */
 function rowCard(page, text) {
@@ -160,7 +167,7 @@ async function seed() {
   return { webId: web.id, dnsId: dns.id };
 }
 
-/** An enrolled agent of this run reports one credential attempt and one with hidden characters. */
+/** An enrolled agent of this run reports one credential attempt and one with hidden characters; answers it and its ssh token. */
 async function seedAgentCredential() {
   const agent = await enrollAgent(REPORTER);
   const tokenId = await assignSensor(agent.agentId, "ssh");
@@ -171,7 +178,7 @@ async function seedAgentCredential() {
     password: PASSWORD,
   });
   await agentReport(agent, tokenId, { sensor: "ssh", event: "credential_attempt", user: HIDDEN, password: "x" });
-  return agent;
+  return { agent, tokenId };
 }
 
 /** A page signed in with `key` on the incidents list, filtered to `q`. */
@@ -327,7 +334,7 @@ async function check(name, fn) {
 }
 
 const { webId, dnsId } = await seed();
-const reporter = await seedAgentCredential();
+const { agent: reporter, tokenId: reporterTokenId } = await seedAgentCredential();
 const analyst = await createKey("analyst", `e2e-analyst-${RUN}`);
 const operator = await createKey("operator", `e2e-operator-${RUN}`);
 const browser = await launchBrowser();
@@ -477,6 +484,27 @@ try {
     const href = await host.getAttribute("href");
     if (!href?.startsWith("/agents")) throw new Error(`the host links to ${href}`);
     if ((await row.textContent())?.includes(PASSWORD)) throw new Error("the password is on the page before Reveal");
+  });
+
+  await check("an agent's ssh incident shows its ATT&CK techniques, as the API gives them, each linked to MITRE", async () => {
+    if (!asAnalyst) throw new Error("no analyst page");
+    const row = rowCard(asAnalyst, CRED_USER);
+    const chips = row.getByTestId("incident-techniques").getByTestId("technique");
+    await chips.first().waitFor();
+    const shown = (await chips.allTextContents()).map((s) => s.trim());
+    if (shown.join(" ") !== SSH_TECHNIQUES.map(([id]) => id).join(" ")) throw new Error(`the panel lists [${shown.join(" ")}]`);
+    const incident = (await apiJson(`/api/v1/incidents?token_id=${reporterTokenId}&limit=50`)).find(
+      (i) => i.event?.detail?.user === CRED_USER,
+    );
+    const fromApi = (incident?.attack?.techniques ?? []).map((t) => [t.id, t.name]);
+    if (JSON.stringify(fromApi) !== JSON.stringify(SSH_TECHNIQUES)) throw new Error(`the API lists ${JSON.stringify(fromApi)}`);
+    for (const [i, [id, name]] of SSH_TECHNIQUES.entries()) {
+      const link = chips.nth(i).getByRole("link", { name: id, exact: true });
+      const href = await link.getAttribute("href");
+      if (href !== `https://attack.mitre.org/techniques/${id.replace(".", "/")}/`) throw new Error(`${id} links to ${href}`);
+      if ((await link.getAttribute("title")) !== name) throw new Error(`${id}'s title is "${await link.getAttribute("title")}"`);
+      if (!/\bnoopener\b/.test((await link.getAttribute("rel")) ?? "")) throw new Error(`${id}'s link is not noopener`);
+    }
   });
 
   await check("as an analyst, Reveal shows the password and says the reveal is audited", async () => {
@@ -648,6 +676,17 @@ try {
     await textIs(card.getByTestId("group-counts"), "3 hits, 3 unacknowledged");
     const n = await page.getByTestId("incident-group").count();
     if (n !== 2) throw new Error(`${n} groups for this run's token: one per source was expected (${IPG}, ${IPS})`);
+  });
+
+  await check("a group lists its token's ATT&CK techniques, as the API gives them", async () => {
+    const card = groupCard(page, IPG);
+    const chips = card.getByTestId("group-techniques").getByTestId("technique");
+    await chips.first().waitFor();
+    const shown = (await chips.allTextContents()).map((s) => s.trim());
+    if (shown.join(" ") !== WEB_BUG_TECHNIQUE) throw new Error(`the group lists [${shown.join(" ")}]`);
+    const { groups: listed } = await apiJson(`/api/v1/incident-groups?token_id=${groups.tokenId}`);
+    const ids = listed.map((g) => (g.attack?.techniques ?? []).map((t) => t.id).join(" "));
+    if (ids.length === 0 || ids.some((s) => s !== WEB_BUG_TECHNIQUE)) throw new Error(`the API's groups list [${ids.join(" | ")}]`);
   });
 
   await check("expanding the group lists its three incidents", async () => {

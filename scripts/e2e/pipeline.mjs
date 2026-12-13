@@ -336,15 +336,22 @@ async function channelOutage() {
     for (const d of (await deliveries(a.id)).filter((r) => r.status === "pending")) {
       await api(`/api/v1/alert-deliveries/${d.id}/retry`, { method: "POST" });
     }
-    await waitUntil("A receives the incident", 15_000, () =>
+    const toldA = await waitUntil("A receives the incident", 15_000, () =>
       sinkA.received.find((p) => p.kind === "incident" && p.incidentId === inc.id),
     );
+    // The body carries the hit's ATT&CK techniques: a web bug's, from the shared table.
+    const techniques = JSON.stringify(toldA.attack?.techniques);
+    const want = JSON.stringify([{ id: "T1005", name: "Data from Local System", tactics: ["collection"] }]);
+    assert(techniques === want, `the incident's attack.techniques is ${techniques}, not ${want}`);
     await waitUntil("B told channel_recovered", 15_000, () =>
       sinkB.received.find((p) => p.system?.code === "channel_recovered" && p.system.subject === a.id),
     );
     const after = await channel(a.id);
     assert(after.enabled && after.health.state === "healthy", `A after recovery: ${JSON.stringify(after.health)}`);
-    return "A failing and still enabled; B got channel_failing, then A got the incident and B channel_recovered";
+    return (
+      "A failing and still enabled; B got channel_failing, then A got the incident (attack.techniques T1005) " +
+      "and B channel_recovered"
+    );
   } finally {
     await sinkA.close();
     await sinkB.close();
