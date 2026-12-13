@@ -1353,19 +1353,31 @@ through a temporary file and a rename, never sent to the console) sit in a
 state directory readable only by the agent's account (on Windows, an
 access list of SYSTEM, Administrators and the agent's account, applied at
 every start; the agent refuses to start if it cannot apply it). Since a
-directory's owner can always rewrite its access list, a Windows
-enrollment (`--enroll`, `--enroll-file`, the MSI's) refuses, before it
-sends or writes anything, a state directory or `keys` directory owned by
-any account but SYSTEM, Administrators or its own, or one that is a link
-or a junction, naming the directory, the owner's SID and the fix. So a
-standard user who made `%PROGRAMDATA%\f0-deception` before the agent
-enrolled cannot read its key or change the console it trusts. An agent
-enrolled already that finds such an owner at start logs one warning per
-directory, with the same fix, and keeps running: an earlier release left
-an administrator's own account the owner on hosts whose policy says so,
-and refusing those would silently stop their detection. The agent never
-changes or removes such a directory, and makes the ones it creates owned
-by Administrators (`agent/internal/config`). The spool
+directory's owner can always rewrite its access list, Windows agents check
+the owner of the state directory and its `keys` directory: SYSTEM,
+Administrators or the agent's own account, a plain directory (not a link
+or a junction), and an owner that can be read (`agent/internal/config`).
+What that protects depends on the path:
+
+- **An enrollment** (`--enroll`, `--enroll-file`, the MSI with `SERVER`)
+  refuses any other owner before it sends or writes anything, naming the
+  directory, the owner's SID and the fix. So a standard user who made
+  `%PROGRAMDATA%\f0-deception` before an enrollment cannot receive the key
+  it writes.
+- **The packaged agent** (`--package-managed`: the MSI's service) refuses
+  the same at every start, so it does not start. So a directory a
+  standard user made, with an `agent.yaml` naming a console of theirs,
+  before a property-less MSI install (Group Policy) is not taken for an
+  enrolled agent's state.
+- **The one-line installer's agent, enrolled already,** only warns, once
+  per directory at each start, and runs on (Known limits). A standard user
+  who made the directory before an earlier release's enrollment, or who
+  planted an `agent.yaml` before the one-liner's service started, keeps an
+  owner's rights over the key and over the console the agent trusts until
+  an administrator acts on the warning.
+
+The agent never changes or removes such a directory, and makes the ones it
+creates owned by Administrators. The spool
 holds no captured value: a trigger's password or NTLM response line is
 taken out of the event before the file is written, which then says only
 its name and length, and held in the agent's memory under the event's id
@@ -1773,10 +1785,12 @@ no purge, and its erase is tested as a removal). It also installs, upgrades
 and uninstalls the MSI on a GitHub-hosted `windows-latest` runner, against
 a test console on the runner's loopback address, and checks there that
 the agent gives its state directory to Administrators; that, once
-`BUILTIN\Users` owns it, the enrolled agent warns with the fix and keeps
-running, in the foreground and as the MSI's service; and that an
-enrollment into a directory `BUILTIN\Users` owns is refused with nothing
-written, the owner unchanged throughout.
+`BUILTIN\Users` owns it, the one-liner's enrolled agent warns with the fix
+and keeps running, while the MSI's service stays stopped (and its exe,
+run with the service's command line, refuses with the fix) until the
+documented `icacls /setowner` makes it start; and that an enrollment into
+a directory `BUILTIN\Users` owns is refused with nothing written, the
+owner unchanged throughout.
 
 **The two SBOMs.** `f0-deception-agent.spdx.json` is made from the
 `agent/` directory: the Go module and its dependencies, and, since the
@@ -2000,25 +2014,26 @@ nobody assumes it is.
   one-liner's unit over the packaged one, after which the package stands
   aside (`docs/AGENT-GUIDE.md`, "Moving from a package to the one-liner").
   The MSI a release publishes is inspected, not installed, before it is
-  published: CI installs a build of the same source, versioned `0.0.x`. A
-  Windows agent enrolled already whose state directory another account
-  owns only warns and keeps running, so a directory a standard user made
-  before an earlier release enrolled into it is reported at each start,
-  not refused, until an administrator acts on the warning: CHANGELOG,
-  upgrade note 60. A deb
+  published: CI installs a build of the same source, versioned `0.0.x`.
+  The MSI's service refuses a state directory another account owns, so a
+  host moved to it from the one-liner whose directory an administrator's
+  own account owns needs `icacls /setowner` first (CHANGELOG, upgrade
+  note 60). A deb
   purge deletes the agent's state, and with it the record of the files
   it wrote, which stay on the host (it warns and counts them first).
-- **An enrolled Windows agent only warns about its state directory's
-  owner.** When the owner of `%PROGRAMDATA%\f0-deception` or its `keys`
-  directory is not SYSTEM, Administrators or the agent's own account, or
-  cannot be read, an agent enrolled already logs a warning at each start
-  (`warning: foreign owner: ...` or `warning: owner could not be read:
-  ...`, with the fix) and keeps running; only an enrollment refuses. So a
+- **The one-line installer's enrolled Windows agent only warns about its
+  state directory's owner.** When the owner of `%PROGRAMDATA%\f0-deception`
+  or its `keys` directory is not SYSTEM, Administrators or the agent's own
+  account, or cannot be read, the one-liner's agent, enrolled already and
+  not package-managed, logs a warning at each start (`warning: foreign
+  owner: ...` or `warning: owner could not be read: ...`, with the fix)
+  and keeps running; an enrollment and the packaged agent refuse. So a
   self-update never stops a fleet whose directories an earlier release
   left owned by the administrator who enrolled them; but a standard user
-  who owns such a directory keeps an owner's rights over it, the agent
-  key included, until an administrator acts on the warning. Refusing an enrolled agent unless its directory's
-  owner is SYSTEM, its own account or a member of
+  who owns such a directory keeps an owner's rights over it, the agent key
+  included, until an administrator acts on the warning, and a Windows
+  service's warnings go to no log an operator reads. Refusing this agent
+  too unless the owner is SYSTEM, its own account or a member of
   `BUILTIN\Administrators` (which needs a group-membership lookup, and a
   domain controller for a domain account) is a planned follow-up.
 - **Self-update compares with the running version only.** An agent

@@ -530,15 +530,21 @@ before the MSI was uninstalled) holds `%PROGRAMDATA%\f0-deception\agent.yaml`,
 which the MSI cannot see: the wixl toolset that builds it has no file
 search. With `SERVER` the agent would enroll again, which the console
 refuses for a host name it knows (`409 hostname_enrolled`), and the install
-fails with 1603. On such a host install the MSI **without** `SERVER` and
-start the service once by hand; the agent then writes the marker, and
-every later upgrade starts it. When the one-line installer's service
-exists, the MSI refuses to install (a service of the same name it did not
-install) and its message gives the same steps:
+fails with 1603. On such a host install the MSI **without** `SERVER`,
+make Administrators the owner of the state directory, and start the
+service once by hand; the agent then writes the marker, and every later
+upgrade starts it. The packaged service refuses a state directory another
+account owns ("Windows owner" in [Trigger spool](#trigger-spool)), and the one-liner's
+enrollment from an elevated prompt may have left the administrator's own
+account its owner; check what the directory holds if you did not enroll
+it yourself. When the one-line installer's service exists, the MSI
+refuses to install (a service of the same name it did not install) and
+its message gives the same steps:
 
 ```powershell
 .\f0-deception-agent-windows-amd64.exe --uninstall   # the one-liner's service; its state is kept
 msiexec /i "f0-deception-agent-<version>-windows-amd64.msi" /qn
+icacls "$env:ProgramData\f0-deception" /setowner *S-1-5-32-544 /T
 sc.exe start f0-deception-agent
 ```
 
@@ -1835,38 +1841,44 @@ not started since the directory was changed.
 
 **Windows owner.** A directory's owner can rewrite its access list
 whatever the agent sets, and a standard user may create directories in
-`C:\ProgramData`. A directory made before the agent enrolls is the risk,
-so an **enrollment** (`--enroll` with `--server`, `--enroll-file`, and so
-the MSI's) refuses the state directory, and its `keys` directory, unless
-it is a plain directory (not a link or a junction) owned by
-`NT AUTHORITY\SYSTEM`, `BUILTIN\Administrators` or the account the agent
-runs as. It stops before it sends or writes anything:
+`C:\ProgramData`. Two agents **refuse** the state directory, and its
+`keys` directory, unless it is a plain directory (not a link or a
+junction) owned by `NT AUTHORITY\SYSTEM`, `BUILTIN\Administrators` or the
+account the agent runs as, or when its owner cannot be read:
+
+- an **enrollment** (`--enroll` with `--server`, `--enroll-file`, and so
+  the MSI's), which stops before it sends or writes anything;
+- the **packaged** agent (`--package-managed`: the MSI's service), at
+  every start, so its service does not start. An agent's "enrolled
+  already" rests on the `agent.yaml` in that very directory, and packages
+  are new in this release, so none runs on a directory an earlier release
+  left owned otherwise.
 
 ```text
-load state: the state directory C:\ProgramData\f0-deception is owned by S-1-5-21-…-1002, not by SYSTEM, Administrators or the account the agent runs as (S-1-5-21-…-500): … icacls "C:\ProgramData\f0-deception" /setowner *S-1-5-32-544 /T
+load state: the state directory C:\ProgramData\f0-deception is owned by S-1-5-21-…-1002, not by SYSTEM, Administrators or the account the agent runs as (S-1-5-18): … icacls "C:\ProgramData\f0-deception" /setowner *S-1-5-32-544 /T
 ```
 
-An **enrolled** agent that finds such an owner at start never stops: it
-logs one warning per directory and runs on, with its access list applied
-as usual:
+The **one-line installer's** agent, enrolled already (not package-managed),
+never stops over it: it logs one warning per directory at start and runs
+on, with its access list applied as usual:
 
 ```text
 warning: foreign owner: the state directory C:\ProgramData\f0-deception is owned by S-1-5-21-…-1001, not by SYSTEM, Administrators or the account the agent runs as (S-1-5-18): … icacls "C:\ProgramData\f0-deception" /setowner *S-1-5-32-544 /T; …
 ```
 
-When the owner cannot be read at all, the warning starts `warning: owner
-could not be read:` instead, and the agent runs on likewise; an
-enrollment refuses that too.
-
-An agent of an earlier release, enrolled from an elevated prompt on a host
-whose policy makes the administrator's own account the owner of what it
-creates, shows this warning (CHANGELOG, upgrade note 60). The agent never
-changes or removes such a directory; the directories it creates itself are
-owned by Administrators (or, for an account that is not an elevated
-administrator, by that account). To see the owner, from an elevated
-PowerShell: `(Get-Acl C:\ProgramData\f0-deception).Owner`. If it is an
-account you know, such as the administrator who enrolled the agent, make
-Administrators the owner; the warning goes at the next start:
+When the owner cannot be read at all, that warning starts `warning: owner
+could not be read:` instead. An agent of an earlier release, enrolled from
+an elevated prompt on a host whose policy makes the administrator's own
+account the owner of what it creates, shows this warning after it updates
+itself (CHANGELOG, upgrade note 60), and such a host moved to the MSI needs
+the fix before its service starts. The agent never changes or removes such
+a directory; the directories it creates itself are owned by Administrators
+(or, for an account that is not an elevated administrator, by that
+account). To see the owner, from an elevated PowerShell:
+`(Get-Acl C:\ProgramData\f0-deception).Owner`. If it is an account you
+know, such as the administrator who enrolled the agent, make
+Administrators the owner (then start the packaged service; the one-liner's
+warning goes at its next start):
 
 ```powershell
 icacls "C:\ProgramData\f0-deception" /setowner *S-1-5-32-544 /T

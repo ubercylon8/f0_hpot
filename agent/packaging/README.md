@@ -81,11 +81,15 @@ msiexec /x "f0-deception-agent-1.2.3-windows-amd64.msi" /qn
 - **A host that already holds an agent's state** (`%PROGRAMDATA%\f0-deception\agent.yaml`: the one-line installer's
   agent after `--uninstall`, an agent enrolled by hand) is not recognised at the first install: wixl 0.106 has no
   `DirectorySearch`/`FileSearch`, the only way an MSI finds a file before it installs. On such a host install the MSI
-  **without** `SERVER` and start the service by hand once, `sc start f0-deception-agent` (or let the next boot start
-  it). The agent then writes the enrolled marker, so every later upgrade starts it. With `SERVER` the agent would
+  **without** `SERVER`, make Administrators the owner of the state directory
+  (`icacls "%PROGRAMDATA%\f0-deception" /setowner *S-1-5-32-544 /T`: the packaged service refuses a state directory
+  another account owns, and an elevated prompt may have left the administrator's own account its owner), then start
+  the service by hand once, `sc start f0-deception-agent` (or let the next boot start it). The agent then writes the
+  enrolled marker, so every later upgrade starts it. With `SERVER` the agent would
   enrol again, which the console refuses for a host name it knows (the install fails with 1603).
 - The service of the one-line installer (`f0-deception-agent --install`) has the same name: the MSI refuses that host
-  (a launch condition) and says what to run: `--uninstall`, this package without `SERVER`, `sc start`.
+  (a launch condition) and says what to run: `--uninstall`, this package without `SERVER`, the `icacls /setowner` above,
+  `sc start`.
 - Uninstall stops and removes the service and the exe; the state in `%PROGRAMDATA%\f0-deception` is kept.
 - The agent sets the service's recovery actions (restart after 10 s, 30 s, 60 s) itself when it runs: wixl cannot.
   It does so at every start, so it replaces actions an administrator or a policy set on the service.

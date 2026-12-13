@@ -425,8 +425,9 @@ Each keeps the agent's state and enrollment and enrolls nothing again. A
 deb or rpm restarts the service only if it was running, so one an
 administrator stopped stays stopped; the MSI starts the service whenever
 its enrolled marker is set, one an administrator had stopped included. A Windows
-host moved to the MSI from the one-liner needs one `sc start` after its
-first install, then no more. One fleet can mix packaged agents and
+host moved to the MSI from the one-liner needs, after its first install,
+one `icacls ... /setowner *S-1-5-32-544 /T` on its state directory and one
+`sc start`, then no more (`docs/AGENT-GUIDE.md`, "Windows: the MSI"). One fleet can mix packaged agents and
 self-updating ones; a host is either, never both. There is no apt or dnf
 repository: distribute the files yourself. Installing, the enrol file,
 removing and moving a host from the one-liner are in
