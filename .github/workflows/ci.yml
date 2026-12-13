@@ -437,7 +437,9 @@ jobs:
       # 0. An ENROLL_TOKEN_FILE whose quote closes the custom action's
       #    quoted argument and appends a --server naming this console:
       #    the agent refuses the repeated flag, the install fails (1603) and
-      #    is rolled back, and the console sees no enrolment.
+      #    is rolled back, and the console sees no enrolment. The same
+      #    with --install appended (0b): the custom action passes
+      #    --package-managed, under which the agent refuses --install.
       # 1. An install with SERVER and a token file readable by SYSTEM and
       #    Administrators only: the custom action enrols as SYSTEM, the
       #    service starts, and the agent, running as the service, gives it
@@ -510,6 +512,36 @@ jobs:
             if ((Get-Enrolments) -ne 0 -or (Test-Path $StateFile)) { throw 'the refused exe enrolled' }
             $global:LASTEXITCODE = 0
             Write-Host 'the install failed (1603) and was rolled back; no enrolment; the exe names --server'
+
+            Write-Host '== 0b. a quote in ENROLL_TOKEN_FILE that appends --install'
+            # The property is <token file>" --install: the command line ends
+            # --enroll-file "<token file>" --install", which Windows reads as
+            # --install. SERVER is this console, so an agent that took it
+            # would enrol here and then install a service of its own. The
+            # custom action passes --package-managed, under which the agent
+            # refuses --install before it enrols.
+            $log = Invoke-Msiexec 1603 'enrol-injected-install.log' @('/i', "`"$Msi`"", "SERVER=$env:CONSOLE_URL", ('ENROLL_TOKEN_FILE="' + $TokenFile + '"" --install"'))
+            if (-not (Select-String -Path $log -SimpleMatch ($TokenFile + '" --install') -Quiet)) { throw 'the property did not carry the injected --install: the test proves nothing' }
+            $ca = Select-String -Path $log -Pattern 'CustomAction Enroll returned actual error code (\d+)'
+            if (-not $ca) { Get-Content $log -Tail 120 | Out-Host; throw 'the Enroll custom action did not run' }
+            $ca | ForEach-Object { $_.Line } | Out-Host
+            if ($ca.Matches[0].Groups[1].Value -eq '0') { throw 'the Enroll custom action succeeded' }
+            if ((Get-Enrolments) -ne 0) { throw "the console accepted $(Get-Enrolments) enrolments, expected none" }
+            Assert-NoService
+            if (Test-Path $Exe) { throw 'the exe is left after the rollback' }
+            if (@(Get-Products).Count -ne 0) { throw 'the product is registered after the rollback' }
+            if (Test-Path $StateFile) { throw 'a refused enrolment saved state' }
+            if ((Get-TokenFileStamp $TokenFile) -ne $stamp) { throw 'the MSI changed the token file' }
+            $ErrorActionPreference = 'Continue'
+            $out = & $AgentExe --package-managed --server $env:CONSOLE_URL --enroll-file $TokenFile --install 2>&1
+            $code = $LASTEXITCODE
+            $ErrorActionPreference = 'Stop'
+            $out | Out-Host
+            if ($code -eq 0 -or "$out" -notmatch 'installed by a package') { throw "the exe did not refuse --install under --package-managed (exit $code)" }
+            if ((Get-Enrolments) -ne 0 -or (Test-Path $StateFile)) { throw 'the refused exe enrolled' }
+            Assert-NoService
+            $global:LASTEXITCODE = 0
+            Write-Host 'the install failed (1603) and was rolled back; no enrolment, no service; the exe refuses --install'
 
             Write-Host '== 1. install with SERVER'
             $log = Invoke-Msiexec 0 'enrol.log' @('/i', "`"$Msi`"", "SERVER=$env:CONSOLE_URL", "ENROLL_TOKEN_FILE=`"$TokenFile`"")

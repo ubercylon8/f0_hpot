@@ -16,7 +16,8 @@
 #     started on install only by the AgentStart component, whose
 #     condition is an enrolment by this install or an earlier one), the
 #     enrolment custom action (deferred, as SYSTEM, the installed exe with
-#     --server "[SERVER]" --enroll-file "[ENROLL_TOKEN_FILE]", after
+#     --package-managed --server "[SERVER]" --enroll-file
+#     "[ENROLL_TOKEN_FILE]", after
 #     InstallFiles, only when SERVER and ENROLL_TOKEN_FILE are given on a
 #     first install), the launch conditions and their registry searches,
 #     the 64-bit template: any of these not exactly as written below
@@ -161,10 +162,11 @@ expect ServiceControl \
 	"AgentServiceControl${T}f0-deception-agent${T}160${T}${T}1${T}AgentExe" \
 	"AgentServiceStart${T}f0-deception-agent${T}1${T}${T}0${T}AgentStart"
 # The whole table, the ExeCommand to the character: a quote in a property
-# can close its quoted argument and append flags, which the agent refuses
-# when they repeat one already given (parseFlags in agent/main.go), so
-# --server and --enroll-file must each be given here, and once.
-expect CustomAction "Enroll${T}3090${T}AgentExeFile${T}--server \"[SERVER]\" --enroll-file \"[ENROLL_TOKEN_FILE]\"${T}"
+# can close its quoted argument and append flags. The agent refuses a flag
+# given twice (parseFlags in agent/main.go), and under --package-managed
+# refuses --install and --uninstall, so every flag it could act on is
+# either here already or refused: each must be given here, and once.
+expect CustomAction "Enroll${T}3090${T}AgentExeFile${T}--package-managed --server \"[SERVER]\" --enroll-file \"[ENROLL_TOKEN_FILE]\"${T}"
 has InstallExecuteSequence "InstallFiles${T}${T}4000"
 has InstallExecuteSequence "Enroll${T}${ENROLL_CONDITION}${T}4001"
 has InstallExecuteSequence "InstallServices${T}VersionNT${T}5800"

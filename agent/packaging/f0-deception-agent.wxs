@@ -134,10 +134,13 @@
     <!-- Runs the installed exe with the server and enroll-file flags
          (ExeCommand), deferred and not impersonated, so it runs as SYSTEM once the exe is
          installed; its properties are formatted when the script is written.
+         Nothing escapes a quote in a property, which can close its quoted
+         argument and append flags: the agent refuses a flag given twice,
+         and, as package-managed, refuses install and uninstall.
          A non-zero exit fails the install (Return="check"). Not on a
          repair, an uninstall, or a host the marker says is enrolled. -->
     <CustomAction Id="Enroll" FileKey="AgentExeFile"
-                  ExeCommand="--server &quot;[SERVER]&quot; --enroll-file &quot;[ENROLL_TOKEN_FILE]&quot;"
+                  ExeCommand="--package-managed --server &quot;[SERVER]&quot; --enroll-file &quot;[ENROLL_TOKEN_FILE]&quot;"
                   Execute="deferred" Impersonate="no" Return="check"/>
 
     <InstallExecuteSequence>

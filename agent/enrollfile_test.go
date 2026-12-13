@@ -397,6 +397,32 @@ func TestEnrollFileFlag(t *testing.T) {
 		}
 	})
 
+	// The MSI's custom action passes --package-managed too, so a flag a
+	// quote in ENROLL_TOKEN_FILE appends is refused by an existing rule:
+	// --install and --uninstall under --package-managed, and
+	// --package-managed=false as a flag given twice. Nothing is sent.
+	t.Run("the MSI's command line enrols and exits; an appended flag is refused", func(t *testing.T) {
+		console.answer(http.StatusCreated, map[string]string{"agent_id": "agt_msi", "agent_key": "k1"})
+		home := t.TempDir()
+		msi := []string{"--package-managed", "--server", srv.URL, "--enroll-file", file(t, tokenOnly)}
+		run := runBuiltAgent(t, bin, home, msi...)
+		if run.code != 0 || !strings.Contains(agentState(t, home), "agt_msi") {
+			t.Fatalf("exit %d: %s; state %q", run.code, run.stderr, agentState(t, home))
+		}
+		for _, extra := range [][]string{{"--install"}, {"--uninstall"}, {"--package-managed=false", "--install"}} {
+			home := t.TempDir()
+			before := len(console.sent())
+			run := runBuiltAgent(t, bin, home, append(slices.Clone(msi), extra...)...)
+			if run.code == 0 {
+				t.Fatalf("%q appended: exit 0", extra)
+			}
+			if len(console.sent()) != before || agentState(t, home) != "" {
+				t.Fatalf("%q appended: it enrolled anyway", extra)
+			}
+			assertNoToken(t, run.stderr)
+		}
+	})
+
 	t.Run("refuses a --server that differs from the file's", func(t *testing.T) {
 		home := t.TempDir()
 		before := len(console.sent())
