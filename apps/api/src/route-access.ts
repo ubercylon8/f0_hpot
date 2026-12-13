@@ -7,6 +7,7 @@ import {
   auditActionSchema,
   permissionSchema,
   routeScopeSchema,
+  STEP_UP_WINDOW_MS,
   type AuditAction,
   type Permission,
   type RouteScope,
@@ -23,6 +24,12 @@ import { crossSiteOk } from "./sessions.js";
  * handler to authenticate), or both. A route that declares neither — or
  * declares something this file does not recognise — is refused to every
  * caller with 500 route_unclassified: a forgotten declaration fails closed.
+ *
+ * A route that shows a secret also declares `stepUp: true`: a console
+ * session may call it only within STEP_UP_WINDOW_MS of confirming its key
+ * (at sign-in, or POST /auth/step-up), else 401 step_up_required. A bearer
+ * caller (MCP, a script) presents its key with every request and is never
+ * asked.
  */
 
 declare module "fastify" {
@@ -31,19 +38,21 @@ declare module "fastify" {
     scope?: RouteScope | readonly RouteScope[];
     /** The action audit.ts records for this route. */
     audit?: AuditAction;
+    /** A session must have confirmed its key within STEP_UP_WINDOW_MS (a route that reveals a secret). */
+    stepUp?: boolean;
   }
   interface FastifyRequest {
     /** Set by the auth hook on every admitted request to a non-open route; null otherwise. */
     principal: Principal | null;
-    /** Set by the auth hook when it answers 403, for the audit row; null otherwise. */
+    /** Set by the auth hook when it answers 403 or 401 step_up_required, for the audit row; null otherwise. */
     refusal: AuthRefusal | null;
   }
 }
 
-/** Who the auth hook refused with 403, and why. */
+/** Who the auth hook refused with 403 (or 401 for a step-up), and why. */
 export interface AuthRefusal {
   principal: Principal;
-  reason: "permission" | "cross_site";
+  reason: "permission" | "cross_site" | "step_up";
   permission: Permission | null;
 }
 
@@ -53,17 +62,23 @@ export interface RouteInfo {
   permission?: Permission;
   scopes: RouteScope[];
   audit?: AuditAction;
+  stepUp?: true;
 }
 
 /**
  * The access a route config declares, or null when it declares none. A
- * present but unrecognised permission or scope, or an empty scope list,
- * also yields null: an unreadable declaration is no declaration.
+ * present but unrecognised permission or scope, an empty scope list, or a
+ * stepUp that is not a boolean also yields null: an unreadable declaration
+ * is no declaration.
  */
-export function routeAccess(config: unknown): { permission?: Permission; scopes: RouteScope[] } | null {
+export function routeAccess(
+  config: unknown,
+): { permission?: Permission; scopes: RouteScope[]; stepUp: boolean } | null {
   if (typeof config !== "object" || config === null) return null;
-  const c = config as { permission?: unknown; scope?: unknown };
+  const c = config as { permission?: unknown; scope?: unknown; stepUp?: unknown };
   if (c.permission === undefined && c.scope === undefined) return null;
+  if (c.stepUp !== undefined && typeof c.stepUp !== "boolean") return null;
+  const stepUp = c.stepUp === true;
 
   let permission: Permission | undefined;
   if (c.permission !== undefined) {
@@ -83,7 +98,7 @@ export function routeAccess(config: unknown): { permission?: Permission; scopes:
   }
 
   if (permission === undefined && scopes.length === 0) return null;
-  return permission === undefined ? { scopes } : { permission, scopes };
+  return permission === undefined ? { scopes, stepUp } : { permission, scopes, stepUp };
 }
 
 /**
@@ -103,10 +118,28 @@ export function collectRoutes(app: FastifyInstance): RouteInfo[] {
         ...(access?.permission !== undefined ? { permission: access.permission } : {}),
         scopes: access?.scopes ?? [],
         ...(audit.success ? { audit: audit.data } : {}),
+        ...(access?.stepUp === true ? { stepUp: true as const } : {}),
       });
     }
   });
   return routes;
+}
+
+/** The answer of a step-up route to a session that has not confirmed its key recently. */
+export const STEP_UP_REQUIRED = Object.freeze({
+  error: "step_up_required",
+  message: "Confirm your access key to continue: this session last confirmed it more than 5 minutes ago.",
+});
+
+/**
+ * Whether a session that last confirmed its key at `confirmedAt` may still
+ * reveal at `now`: within STEP_UP_WINDOW_MS. Never confirmed, or a time
+ * that does not parse, is not recent.
+ */
+export function recentlyConfirmed(confirmedAt: string | null, now: number): boolean {
+  if (confirmedAt === null) return false;
+  const at = Date.parse(confirmedAt);
+  return Number.isFinite(at) && now - at <= STEP_UP_WINDOW_MS;
 }
 
 /** The scope a non-console principal needs on a route to be admitted there. */
@@ -126,7 +159,9 @@ const SAFE_METHODS = new Set(["GET", "HEAD"]);
  * scope, else 401 (the credential is not valid there); a console principal
  * → allowed when it holds the declared permission, else 403; then a
  * session principal's write → allowed only when crossSiteOk, else
- * 403 cross_site.
+ * 403 cross_site; then a session principal on a `stepUp` route → allowed
+ * only when its key was confirmed within STEP_UP_WINDOW_MS, else
+ * 401 step_up_required.
  */
 export function makeAuthHook(
   db: Db,
@@ -146,7 +181,8 @@ export function makeAuthHook(
     }
     if (access.scopes.includes("open")) return;
 
-    const principal = resolvePrincipal(db, ctx, request, now());
+    const t = now();
+    const principal = resolvePrincipal(db, ctx, request, t);
     if (!principal) return reply.unauthorized("authentication required");
 
     switch (principal.kind) {
@@ -172,6 +208,14 @@ export function makeAuthHook(
         if (principal.via === "session" && !SAFE_METHODS.has(request.method) && !crossSiteOk(request)) {
           request.refusal = { principal, reason: "cross_site", permission: access.permission };
           return reply.code(403).send({ error: "cross_site" });
+        }
+        // A secret is shown to a session only shortly after it last proved
+        // it holds the key: a console left signed in reveals nothing to
+        // whoever sits at it. (An older console tab reads this 401 as
+        // "sign in again", and signing in confirms the key too.)
+        if (access.stepUp && principal.via === "session" && !recentlyConfirmed(principal.sessionConfirmedAt, t)) {
+          request.refusal = { principal, reason: "step_up", permission: access.permission };
+          return reply.code(401).send(STEP_UP_REQUIRED);
         }
         break;
       default: {

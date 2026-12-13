@@ -33,6 +33,12 @@ export interface Principal {
   via: "bearer" | "session" | "none";
   keyExpiresAt: string | null;
   sessionExpiresAt: string | null;
+  /**
+   * When the session last confirmed its key (sign-in or step-up); null for
+   * a session that never has (opened before step-up) and for anything but
+   * a session.
+   */
+  sessionConfirmedAt: string | null;
 }
 
 const KEY_PREFIX = "f0k_";
@@ -48,7 +54,12 @@ function consolePrincipal(
   id: string,
   label: string,
   role: Role,
-  how: { via: "bearer" | "session"; keyExpiresAt?: string | null; sessionExpiresAt?: string | null },
+  how: {
+    via: "bearer" | "session";
+    keyExpiresAt?: string | null;
+    sessionExpiresAt?: string | null;
+    sessionConfirmedAt?: string | null;
+  },
 ): Principal {
   return {
     kind,
@@ -59,6 +70,7 @@ function consolePrincipal(
     via: how.via,
     keyExpiresAt: how.keyExpiresAt ?? null,
     sessionExpiresAt: how.sessionExpiresAt ?? null,
+    sessionConfirmedAt: how.via === "session" ? (how.sessionConfirmedAt ?? null) : null,
   };
 }
 
@@ -72,6 +84,7 @@ function servicePrincipal(kind: "gateway" | "agent" | "enrollment", id: string, 
     via: "bearer",
     keyExpiresAt: null,
     sessionExpiresAt: null,
+    sessionConfirmedAt: null,
   };
 }
 
@@ -196,7 +209,7 @@ export function envAdminLastUsedAt(db: Db): string | null {
 function envAdminPrincipal(
   db: Db,
   now: number,
-  how: { via: "bearer" } | { via: "session"; sessionExpiresAt: string },
+  how: { via: "bearer" } | { via: "session"; sessionExpiresAt: string; sessionConfirmedAt: string | null },
 ): Principal {
   noteEnvAdminUse(db, now);
   return consolePrincipal("env_admin", "env_admin", "admin token", "admin", how);
@@ -222,6 +235,7 @@ export function sessionPrincipal(db: Db, ctx: AuthContext, request: FastifyReque
       via: "session",
       keyExpiresAt: key.expiresAt,
       sessionExpiresAt: session.expiresAt,
+      sessionConfirmedAt: session.confirmedAt,
     });
   }
   if (
@@ -229,7 +243,11 @@ export function sessionPrincipal(db: Db, ctx: AuthContext, request: FastifyReque
     ctx.adminToken &&
     hashEquals(adminTokenHash(ctx.adminToken), session.adminTokenHash)
   ) {
-    return envAdminPrincipal(db, now, { via: "session", sessionExpiresAt: session.expiresAt });
+    return envAdminPrincipal(db, now, {
+      via: "session",
+      sessionExpiresAt: session.expiresAt,
+      sessionConfirmedAt: session.confirmedAt,
+    });
   }
   return null;
 }
@@ -276,6 +294,7 @@ function openModePrincipal(): Principal {
     via: "none",
     keyExpiresAt: null,
     sessionExpiresAt: null,
+    sessionConfirmedAt: null,
   };
 }
 

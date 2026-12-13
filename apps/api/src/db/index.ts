@@ -323,6 +323,9 @@ export function migrate(db: Db, log: MigrateLog = SILENT): void {
     );
     CREATE INDEX IF NOT EXISTS sessions_expires_idx ON sessions (expires_at);
   `);
+  // When the session last confirmed its key (sign-in, step-up). A session
+  // open at the upgrade keeps null and is asked on its first reveal.
+  addColumnIfMissing(client, "sessions", "confirmed_at", "confirmed_at TEXT");
   addColumnIfMissing(client, "agents", "memo", "memo TEXT");
   // Who did what (audit.ts): insert-only; detail is JSON and never a secret.
   client.exec(`

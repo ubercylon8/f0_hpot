@@ -12,6 +12,8 @@ import {
   adminTokenHash,
   clearedCookie,
   closeSession,
+  confirmSession,
+  crossSiteOk,
   openSession,
   parseCookies,
   SESSION_COOKIE,
@@ -28,6 +30,9 @@ const DAY_MS = 86_400_000;
  * nothing. It and POST /auth/logout are scope `open` and authenticate
  * themselves, and write their own audit rows (auth.login, auth.login_failed,
  * auth.logout); a failed sign-in records the address, nothing it was sent.
+ * POST /auth/step-up lets a session confirm its key again before a reveal
+ * (route-access.ts, stepUp); it too is scope `open` and audits itself
+ * (auth.step_up, auth.step_up_failed).
  * GET /auth/me describes the caller. Key management needs
  * `keys:manage` — the first key can be created in open mode, after which a
  * key holding it or the admin token is required.
@@ -99,6 +104,45 @@ export function registerAuthRoutes(
     reply.header("set-cookie", clearedCookie(request.protocol === "https"));
     return reply.code(204).send();
   });
+
+  // Scope `open`: this route authenticates itself. It needs the live
+  // session's cookie, a same-origin request, and in the body the very key
+  // (or admin token) the session was opened with; then the session may
+  // reveal for STEP_UP_WINDOW_MS. The key is compared and dropped: neither
+  // the audit row nor any log line holds it. Limited per address like
+  // sign-in, so it is no oracle for guessing keys.
+  app.post(
+    "/api/v1/auth/step-up",
+    { config: { scope: "open", rateLimit: { max: 10, timeWindow: "1 minute" } } },
+    async (request, reply) => {
+      const t = now();
+      const value = parseCookies(request.headers.cookie)[SESSION_COOKIE];
+      const owner = value === undefined ? null : sessionPrincipal(db, ctx, request, t);
+      if (value === undefined || !owner) return reply.unauthorized("authentication required");
+      if (!crossSiteOk(request)) {
+        request.refusal = { principal: owner, reason: "cross_site", permission: null };
+        return reply.code(403).send({ error: "cross_site" });
+      }
+      const parsed = z.object({ key: z.string().min(1).max(256) }).safeParse(request.body);
+      if (!parsed.success) return reply.badRequest("key: a string of 1 to 256 characters is required");
+      const presented = principalForBearer(db, ctx, parsed.data.key, undefined, t, request.ip);
+      if (!presented || !sameOwner(presented, owner)) {
+        recordAudit(
+          db,
+          { actor: actorOf(owner), action: "auth.step_up_failed", outcome: "denied", sourceIp: request.ip },
+          new Date(t),
+        );
+        return reply.code(401).send({
+          error: "step_up_failed",
+          message: "That is not the key this session was signed in with.",
+        });
+      }
+      // Recorded before the session is confirmed: no row, no confirmation.
+      recordAudit(db, { actor: actorOf(owner), action: "auth.step_up", outcome: "ok", sourceIp: request.ip }, new Date(t));
+      if (!confirmSession(db, value, t)) return reply.unauthorized("authentication required");
+      return reply.code(204).send();
+    },
+  );
 
   app.get("/api/v1/auth/me", { config: { permission: "read" } }, async (request, reply) => {
     const p = request.principal;
@@ -215,6 +259,17 @@ function keyExpired(expiresAt: string | null, t: number): boolean {
   if (expiresAt === null) return false;
   const at = Date.parse(expiresAt);
   return !Number.isFinite(at) || t >= at;
+}
+
+/**
+ * Whether `presented` (the key sent to step-up) is the one the session
+ * principal `owner` was opened with: the same stored key, or the admin
+ * token for an admin-token session.
+ */
+function sameOwner(presented: Principal, owner: Principal): boolean {
+  if (owner.kind === "key") return presented.kind === "key" && presented.id === owner.id;
+  if (owner.kind === "env_admin") return presented.kind === "env_admin";
+  return false;
 }
 
 /** Whom a session opened by `principal` belongs to; null for anything but a console key or the admin token. */

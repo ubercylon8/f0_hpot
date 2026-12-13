@@ -92,6 +92,8 @@ function weakDeclarations(routes: RouteInfo[]): string[] {
 const ACCESS_TABLE = [
   "POST /api/v1/auth/login - open",
   "POST /api/v1/auth/logout - open",
+  // Authenticates itself: the session's cookie and its key in the body.
+  "POST /api/v1/auth/step-up - open",
   "GET /api/v1/auth/me read -",
   "POST /api/v1/auth/keys keys:manage -",
   "GET /api/v1/auth/keys read -",
@@ -252,6 +254,27 @@ describe("route declarations", () => {
     }
   });
 
+  it("asks for step-up on exactly the routes that reveal a credential", async () => {
+    const { routes } = await setup({ admin: true });
+    const name = (r: RouteInfo) => `${r.method} ${r.url}`;
+    const stepUp = routes.filter((r) => r.stepUp === true).map(name).sort();
+    expect(stepUp).toEqual(routes.filter((r) => r.permission === "credentials:reveal").map(name).sort());
+    expect(stepUp.filter((r) => !r.startsWith("HEAD "))).toEqual([
+      "GET /api/v1/tokens/:id/cloud/credentials",
+      "GET /api/v1/tokens/:id/cloud/module",
+      "POST /api/v1/breadcrumbs/:id/reveal",
+      "POST /api/v1/incidents/:id/reveal",
+    ]);
+  });
+
+  it("a stepUp that is not a boolean makes the declaration unreadable", async () => {
+    const { app } = await setup({ admin: true }, (a) => {
+      a.get("/api/v1/typo-step-up", { config: { permission: "read", stepUp: "yes" as unknown as boolean } }, async () => "x");
+    });
+    const res = await app.inject({ method: "GET", url: "/api/v1/typo-step-up", headers: bearer(ADMIN) });
+    expect(res.statusCode).toBe(500);
+  });
+
   it("declares the scoped routes exactly as the table says", async () => {
     const { routes } = await setup({ admin: true });
     const find = (method: string, url: string): RouteInfo | undefined =>
@@ -268,7 +291,7 @@ describe("route declarations", () => {
       permission: "agents:write",
       audit: "bootstrap_token.view",
     });
-    for (const url of ["/api/v1/auth/login", "/api/v1/agent/enroll", "/api/v1/agent/heartbeat"]) {
+    for (const url of ["/api/v1/auth/login", "/api/v1/auth/step-up", "/api/v1/agent/enroll", "/api/v1/agent/heartbeat"]) {
       expect(find("POST", url)?.scopes, url).toEqual(["open"]);
     }
   });

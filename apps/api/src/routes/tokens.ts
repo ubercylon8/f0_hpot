@@ -711,12 +711,13 @@ export function registerTokenRoutes(
   // per principal on top of the global per-address limit; the reply is
   // never cached, and neither the audit row nor any log line holds a value.
   // The audit row of a reveal is written before the values are sent, and a
-  // failure to write it is a 500 that sends none.
+  // failure to write it is a 500 that sends none. A console session must
+  // have confirmed its key within 5 minutes (stepUp, route-access.ts).
   // Shared with the breadcrumb reveal (reveal-limit.ts): one budget for all reveals.
   const revealLimit = revealLimiter(app);
   app.post(
     "/api/v1/incidents/:id/reveal",
-    { config: { permission: "credentials:reveal", audit: "credential.reveal" } },
+    { config: { permission: "credentials:reveal", audit: "credential.reveal", stepUp: true } },
     async (request, reply) => {
       reply.header("cache-control", "no-store");
       const { id } = request.params as { id: string };

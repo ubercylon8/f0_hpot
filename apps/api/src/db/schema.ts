@@ -413,6 +413,12 @@ export const sessions = sqliteTable(
     /** SHA-256 (hex) of F0_ADMIN_TOKEN at sign-in. */
     adminTokenHash: text("admin_token_hash"),
     createdAt: text("created_at").notNull(),
+    /**
+     * When the session last confirmed its key: at sign-in, then at each
+     * step-up (route-access.ts). Null for a session from before step-up,
+     * which is asked on its first reveal.
+     */
+    confirmedAt: text("confirmed_at"),
     expiresAt: text("expires_at").notNull(),
     sourceIp: text("source_ip"),
     userAgent: text("user_agent"),

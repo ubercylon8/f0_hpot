@@ -19,7 +19,8 @@ import type { AuthRefusal } from "./route-access.js";
 /**
  * The audit log: who did what, and with what outcome. The hooks in
  * registerAudit write one row for every request to a route that declares
- * `config.audit` when a console principal made it, and one for every 403.
+ * `config.audit` when a console principal made it, one for every 403, and
+ * one for every 401 step_up_required.
  * Events that are not such a request — sign-in and sign-out, a failed
  * sign-in, a use of an expired key, start-up events — are written by an
  * explicit recordAudit call.
@@ -258,6 +259,19 @@ function auditEventFor(request: FastifyRequest, status: number): AuditEvent | nu
         reason: refusal?.reason ?? "permission",
         permission: refusal?.permission ?? null,
       },
+    };
+  }
+
+  if (status === 401 && request.refusal?.reason === "step_up") {
+    // A reveal refused until the session confirms its key again.
+    const target = targetOf(request, action);
+    return {
+      actor: actorOf(request.refusal.principal),
+      action: action ?? "auth.forbidden",
+      outcome: "denied",
+      ...(target ? { target } : {}),
+      sourceIp: request.ip,
+      detail: { reason: "step_up" },
     };
   }
 

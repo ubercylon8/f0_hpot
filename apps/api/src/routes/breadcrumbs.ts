@@ -733,10 +733,10 @@ export function registerBreadcrumbRoutes(
   // incident reveal does (routes/tokens.ts): credentials:reveal, limited per
   // principal together with the incident reveals, never cached, and the
   // audit row (without the value) written before the value is sent; a
-  // reveal that cannot be recorded sends none.
+  // reveal that cannot be recorded sends none. Step-up as there.
   app.post(
     "/api/v1/breadcrumbs/:id/reveal",
-    { config: { permission: "credentials:reveal", audit: "breadcrumb.reveal" } },
+    { config: { permission: "credentials:reveal", audit: "breadcrumb.reveal", stepUp: true } },
     async (request, reply) => {
       reply.header("cache-control", "no-store");
       const id = idParam(request);
