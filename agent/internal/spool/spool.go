@@ -351,13 +351,15 @@ func (s *Spool) logHeldFull() {
 // file is written as write does (a temp file holding no value, synced,
 // renamed over the old one), so a crash midway leaves either the old file
 // or the new one, never a second copy of the value and never no event. A
-// file that cannot be rewritten is left as it was (sent as it is) and the
-// number left is logged once.
+// file whose value cannot be held (the held values are full, or it has no
+// event id) or that cannot be rewritten is left as it was, its value on
+// disk, and sent as it is: the upgrade never destroys a value. The number
+// left for each reason is logged once.
 func (s *Spool) rewriteEarlierFiles() {
 	if len(s.heldFields) == 0 {
 		return
 	}
-	left := 0
+	left, full := 0, 0
 	var firstErr error
 	for _, name := range s.listPending(nil) {
 		data, err := readRegular(filepath.Join(s.dir, name), maxFileBytes)
@@ -376,12 +378,9 @@ func (s *Spool) rewriteEarlierFiles() {
 		if values == nil {
 			continue
 		}
-		held := rec.EventID != "" && s.held.hold(rec.EventID, values)
-		if !held {
-			markLost(out)
-			if rec.EventID != "" {
-				s.logHeldFull()
-			}
+		if rec.EventID == "" || !s.held.hold(rec.EventID, values) {
+			full++
+			continue
 		}
 		if rec.Event, err = json.Marshal(out); err == nil {
 			var rewritten []byte
@@ -392,13 +391,15 @@ func (s *Spool) rewriteEarlierFiles() {
 				}
 			}
 		}
-		if held {
-			s.held.forget(rec.EventID)
-		}
+		s.held.forget(rec.EventID)
 		left++
 		if firstErr == nil {
 			firstErr = err
 		}
+	}
+	if full > 0 {
+		log.Printf("spool: %d trigger(s) written by an earlier release keep their captured value on disk and are sent with it: it cannot be held in memory (at most %d triggers, %d bytes, each with an event id)",
+			full, s.held.maxEntries, s.held.maxBytes)
 	}
 	if left > 0 {
 		log.Printf("spool: %d trigger(s) written by an earlier release still hold a captured value on disk and are sent as they are: %v", left, firstErr)

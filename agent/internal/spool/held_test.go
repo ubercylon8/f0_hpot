@@ -559,29 +559,52 @@ func TestAnUndecodableFileForgetsTheValueItsEventIDNames(t *testing.T) {
 	}
 }
 
-// An earlier release's file rewritten while the held values are full
-// says on disk that its value is lost, as Put does.
-func TestAnEarlierFileRewrittenWithTheHeldValuesFullIsMarkedLostOnDisk(t *testing.T) {
+// An earlier release's file whose value the held values have no room for
+// is left as it was, its value on disk, and sent with it: the upgrade never
+// destroys a value that was safe on disk. The files left are counted and
+// said once.
+func TestAnEarlierFileTheHeldValuesHaveNoRoomForIsLeftAndSentWithItsValue(t *testing.T) {
 	dir := t.TempDir()
-	name := earlierReleaseFile(t, dir, time.Now().Add(-time.Hour), "earlier", "password", "an-earlier-value")
+	earlierReleaseFile(t, dir, time.Now().Add(-3*time.Hour), "first", "password", "the-first-value")
+	second := earlierReleaseFile(t, dir, time.Now().Add(-2*time.Hour), "second", "password", "the-second-value")
+	third := earlierReleaseFile(t, dir, time.Now().Add(-time.Hour), "third", "hashcat", "the-third-value")
+	before := map[string][]byte{}
+	for _, name := range []string{second, third} {
+		before[name], _ = os.ReadFile(filepath.Join(dir, name))
+	}
 	logs := captureLog(t)
-	s := openT(t, dir, WithHeldLimits(0, 1<<20))
-	noValueOnDisk(t, dir, "an-earlier-value")
-	raw, err := os.ReadFile(filepath.Join(dir, name))
-	if err != nil {
-		t.Fatal(err)
+	s := openT(t, dir, WithHeldLimits(1, 1<<20))
+	// The first is rewritten and its value held; the others have no room.
+	noValueOnDisk(t, dir, "the-first-value")
+	for name, raw := range before {
+		if now, _ := os.ReadFile(filepath.Join(dir, name)); !bytes.Equal(now, raw) {
+			t.Fatalf("%s was rewritten with the held values full", name)
+		}
 	}
-	var body map[string]interface{}
-	if err := json.Unmarshal(raw, &body); err != nil {
-		t.Fatal(err)
+	if n := strings.Count(logs.String(), "2 trigger(s) written by an earlier release keep their captured value on disk"); n != 1 {
+		t.Fatalf("want the count said once:\n%s", logs.String())
 	}
-	if event, _ := eventOf(t, body); capturedJSON(t, event) != `[{"length":16,"lost":true,"name":"password"}]` {
-		t.Fatalf("captured on disk = %s, want it lost", capturedJSON(t, event))
+	if strings.Contains(logs.String(), "marked lost") {
+		t.Fatalf("a value left on disk is not lost:\n%s", logs.String())
 	}
-	if !strings.Contains(logs.String(), "captured values held in memory are at their limit") {
-		t.Fatalf("the limit was not logged:\n%s", logs.String())
+	if n, _ := heldCount(s); n != 1 {
+		t.Fatalf("%d values held, want the first file's", n)
 	}
-	if n, _ := heldCount(s); n != 0 {
-		t.Fatalf("%d held past the limit", n)
+	rec := &recorder{}
+	startRun(t, s, rec.send)
+	waitFor(t, "all sent", func() bool { return len(rec.snapshot()) == 3 && s.Len() == 0 })
+	for i, want := range []struct{ field, value string }{
+		{"password", "the-first-value"},
+		{"password", "the-second-value"},
+		{"hashcat", "the-third-value"},
+	} {
+		event, detail := eventOf(t, rec.snapshot()[i].body)
+		if detail[want.field] != want.value {
+			t.Fatalf("trigger %d was sent with %s %v, want its value", i, want.field, detail[want.field])
+		}
+		if _, has := event["captured"]; has {
+			t.Fatalf("trigger %d: captured %v went with the value", i, event["captured"])
+		}
 	}
+	waitFor(t, "nothing held", func() bool { n, _ := heldCount(s); return n == 0 })
 }
