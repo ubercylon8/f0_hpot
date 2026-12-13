@@ -107,6 +107,10 @@ const maxRetryDelay = 5 * time.Minute
 // it.
 var clock = time.Now
 
+// startHook, set by tests only, is called as each run starts, before its
+// sensor's goroutine: the order of stops and starts can be checked.
+var startHook func(SensorSpec)
+
 // shutdownGrace bounds how long Apply and StopAll wait for the sensors
 // they stop to release their ports. A wedged sensor must not stall the
 // heartbeat loop forever.
@@ -221,6 +225,9 @@ func (r *running) retryDue() bool {
 // startRun starts spec's sensor under a context of its own. after is the
 // crashed run it starts again, or nil: its backoff and crash log go on.
 func startRun(spec SensorSpec, key string, after *running, report Reporter) *running {
+	if startHook != nil {
+		startHook(spec)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &running{spec: spec, key: key, rec: newRunRecord(spec.ID, spec.Kind), cancel: cancel, done: make(chan struct{})}
 	if after != nil {

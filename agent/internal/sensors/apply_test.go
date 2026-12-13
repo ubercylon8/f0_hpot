@@ -677,3 +677,46 @@ func TestACrashIsLoggedWhenItChangesOrEveryTenMinutes(t *testing.T) {
 		t.Fatalf("state = %+v; want failed with this run's one panic", st)
 	}
 }
+
+// Every sensor an apply stops has returned from Start before the apply
+// starts any: the starts are recorded as they are made (startHook), the
+// ends as the stopped runs return, so the order does not depend on how
+// the goroutines are scheduled.
+func TestApplyStopsEverySensorBeforeItStartsAny(t *testing.T) {
+	var mu sync.Mutex
+	var events []string
+	note := func(e string) {
+		mu.Lock()
+		defer mu.Unlock()
+		events = append(events, e)
+	}
+	startHook = func(s SensorSpec) { note("start " + s.Config["tag"].(string)) }
+	t.Cleanup(func() { startHook = nil })
+	registerFunc(t, "test_ordered", func(ctx context.Context, cfg map[string]interface{}, _ Reporter) error {
+		<-ctx.Done()
+		time.Sleep(20 * time.Millisecond) // a slow release, as of a port
+		note("end " + cfg["tag"].(string))
+		return nil
+	})
+	spec := func(id, tag string) SensorSpec {
+		return SensorSpec{ID: id, Kind: "test_ordered", Enabled: true, Config: map[string]interface{}{"tag": tag}}
+	}
+	applyOK(t, []SensorSpec{spec("a", "a1"), spec("b", "b1"), spec("c", "c1")}, 0, 0, 3)
+	mu.Lock()
+	events = nil
+	mu.Unlock()
+
+	// a changes, b stays, c goes, d comes.
+	applyOK(t, []SensorSpec{spec("a", "a2"), spec("b", "b1"), spec("d", "d1")}, 1, 2, 2)
+	mu.Lock()
+	got := slices.Clone(events)
+	mu.Unlock()
+	if len(got) != 4 {
+		t.Fatalf("events = %v; want two ends, then two starts", got)
+	}
+	ends, starts := got[:2], got[2:]
+	slices.Sort(ends)
+	if !slices.Equal(ends, []string{"end a1", "end c1"}) || !slices.Equal(starts, []string{"start a2", "start d1"}) {
+		t.Fatalf("events = %v; want a1 and c1 ended before a2 and d1 started", got)
+	}
+}
