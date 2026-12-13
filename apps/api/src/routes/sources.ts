@@ -25,7 +25,13 @@ import type { DbOrTx } from "../alerts/outbox.js";
 import { knownNetworks, suppressions } from "../db/schema.js";
 import { newId } from "../ids.js";
 import { actorOf } from "../audit.js";
-import { announceSuppression, suppressionOf, suppressionRow } from "../triage/suppressions.js";
+import {
+  announceSuppression,
+  scopeReadable,
+  SUPPRESSION_MAX_LEAD_MS,
+  suppressionOf,
+  suppressionRow,
+} from "../triage/suppressions.js";
 
 /*
  * Sources: the known networks an operator names, and suppressions. A name
@@ -229,6 +235,10 @@ export function registerSourceRoutes(
       if (patch.startsAt !== undefined && patch.startsAt !== current.startsAt && state !== "scheduled") {
         return SUPPRESSION_REFUSALS.suppression_started;
       }
+      // A stored scope list that does not read back shows as none (any
+      // token): written back as such, it would widen a row that suppressed
+      // nothing to every token.
+      if (!scopeReadable(current)) return SUPPRESSION_REFUSALS.suppression_unreadable;
       const before = suppressionOf(current, at);
       const next = {
         cidr: patch.cidr ?? before.cidr,
@@ -324,6 +334,12 @@ const SUPPRESSION_REFUSALS = {
     error: "suppression_started",
     message: "the start of a suppression that has begun cannot change",
   },
+  start_too_late: { status: 400, error: "start_too_late", message: "a suppression starts at most 30 days from now" },
+  suppression_unreadable: {
+    status: 409,
+    error: "suppression_unreadable",
+    message: "this suppression's stored token tags or types cannot be read; end it and create a new one",
+  },
 } as const;
 type SuppressionRefusal = (typeof SUPPRESSION_REFUSALS)[keyof typeof SUPPRESSION_REFUSALS] | { status: 404 };
 
@@ -332,7 +348,9 @@ function suppressionShapeError(cidr: string, startsAt: string, endsAt: string, a
   const network = parseCidr(cidr);
   if (!network.ok || cidrTooBroad(network.cidr)) return SUPPRESSION_REFUSALS.cidr_too_broad;
   const window = suppressionWindowError(startsAt, endsAt, at);
-  return window === null ? null : SUPPRESSION_REFUSALS[window];
+  if (window !== null) return SUPPRESSION_REFUSALS[window];
+  if (Date.parse(startsAt) - at > SUPPRESSION_MAX_LEAD_MS) return SUPPRESSION_REFUSALS.start_too_late;
+  return null;
 }
 
 function refuseSuppression(reply: FastifyReply, refusal: SuppressionRefusal) {

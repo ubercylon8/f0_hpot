@@ -8,6 +8,7 @@ import {
   cidrTooBroad,
   parseAddress,
   parseCidr,
+  SUPPRESSION_MAX_MS,
   suppressionStateOf,
   TOKEN_TAG_PATTERN,
   tokenTypeSchema,
@@ -30,6 +31,13 @@ import { pipelineState, suppressions } from "../db/schema.js";
  */
 
 type SuppressionRow = typeof suppressions.$inferSelect;
+
+/**
+ * The furthest ahead a suppression may start (create and edit): it is
+ * announced when it is made, and a start months away would begin long after
+ * anyone remembers it.
+ */
+export const SUPPRESSION_MAX_LEAD_MS = 30 * 86_400_000;
 
 /** One hit as the ingest lookup sees it. */
 export interface SuppressionHit {
@@ -90,6 +98,8 @@ export function matchSuppression(tx: DbOrTx, hit: SuppressionHit): { id: string 
     // The text compare above, held to the times' own reading: a stored time
     // that does not parse suppresses nothing (suppressionStateOf: expired).
     if (suppressionStateOf({ startsAt: row.startsAt, endsAt: row.endsAt, endedAt: null }, at) !== "active") continue;
+    // Longer than a suppression may last (a hand edit): it suppresses nothing.
+    if (Date.parse(row.endsAt) - Date.parse(row.startsAt) > SUPPRESSION_MAX_MS) continue;
     const network = parseCidr(row.cidr);
     if (!network.ok || cidrTooBroad(network.cidr) || !cidrContains(network.cidr, address)) continue;
     const tags = scopeList(row.tokenTags, isTag);
@@ -100,6 +110,11 @@ export function matchSuppression(tx: DbOrTx, hit: SuppressionHit): { id: string 
     return { id: row.id };
   }
   return null;
+}
+
+/** Whether a stored row's token tags and types read back (else it suppresses nothing, and is shown with none). */
+export function scopeReadable(row: Pick<SuppressionRow, "tokenTags" | "tokenTypes">): boolean {
+  return scopeList(row.tokenTags, isTag) !== null && scopeList(row.tokenTypes, isTokenType) !== null;
 }
 
 /** A stored row as the API answers it, with its state at `now` (ms). A scope list that does not read back shows as none. */

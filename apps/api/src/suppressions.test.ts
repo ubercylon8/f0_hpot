@@ -68,6 +68,7 @@ const closers: (() => Promise<void>)[] = [];
 
 afterEach(async () => {
   lookup.before = null;
+  vi.restoreAllMocks();
   while (closers.length > 0) await closers.pop()?.();
   for (const v of ENV) {
     if (saved[v] === undefined) delete process.env[v];
@@ -135,8 +136,8 @@ async function setup(opts: { channelFilter?: Record<string, unknown> } = {}) {
     expect(res.statusCode, res.body).toBe(201);
     return (res.json() as { id: string }).id;
   };
-  /** A gateway hit on a web_bug from `sourceIp` at the clock's time. */
-  const post = (tokenId: string, sourceIp: string) =>
+  /** A gateway hit on a web_bug from `sourceIp`, received at the clock's time; its event's own time `eventAt` (default the same). */
+  const post = (tokenId: string, sourceIp: string, eventAt?: number) =>
     call(
       "POST",
       "/api/v1/incidents",
@@ -145,15 +146,15 @@ async function setup(opts: { channelFilter?: Record<string, unknown> } = {}) {
         event: {
           kind: "http",
           tokenHint: tokenId,
-          timestamp: iso(clock.t),
+          timestamp: iso(eventAt ?? clock.t),
           sourceIp,
           http: { method: "GET", host: `${tokenId}.tokens.example.test`, path: `/${tokenId}/pixel.gif` },
         },
       },
       gw,
     );
-  const hit = async (tokenId: string, sourceIp: string): Promise<string> => {
-    const res = await post(tokenId, sourceIp);
+  const hit = async (tokenId: string, sourceIp: string, eventAt?: number): Promise<string> => {
+    const res = await post(tokenId, sourceIp, eventAt);
     expect(res.statusCode, res.body).toBe(201);
     return (res.json() as { id: string }).id;
   };
@@ -477,6 +478,64 @@ describe("suppression routes", () => {
     ]);
   });
 
+  it("refuses to edit a row whose stored tags or types do not read back (it would cover every token)", async () => {
+    const s = await setup();
+    for (const damaged of [{ tokenTags: "not json" }, { tokenTypes: '["no_such_type"]' }]) {
+      const { suppression: sup } = await s.create({ cidr: "198.51.100.0/24", tokenTags: ["lab"], tokenTypes: ["web_bug"] });
+      s.db.update(suppressions).set(damaged).where(eq(suppressions.id, sup.id)).run();
+      const stored = s.db.select().from(suppressions).where(eq(suppressions.id, sup.id)).get();
+      const res = await s.call("PATCH", `/api/v1/suppressions/${sup.id}`, { reason: "longer" });
+      expect(res.statusCode).toBe(409);
+      expect(refusal(res)).toEqual({
+        error: "suppression_unreadable",
+        message: "this suppression's stored token tags or types cannot be read; end it and create a new one",
+      });
+      expect(s.db.select().from(suppressions).where(eq(suppressions.id, sup.id)).get()).toEqual(stored);
+      // It can still be ended.
+      expect((await s.call("POST", `/api/v1/suppressions/${sup.id}/end`)).statusCode).toBe(200);
+    }
+  });
+
+  it("starts at most 30 days from now, when created or edited", async () => {
+    const s = await setup();
+    const TOO_LATE = { error: "start_too_late", message: "a suppression starts at most 30 days from now" };
+    const late = await s.call("POST", "/api/v1/suppressions", {
+      cidr: "198.51.100.0/24",
+      reason: "r",
+      startsAt: iso(T0 + 30 * DAY + 1),
+      endsAt: iso(T0 + 31 * DAY),
+    });
+    expect(late.statusCode).toBe(400);
+    expect(refusal(late)).toEqual(TOO_LATE);
+    const { suppression: sup } = await s.create({ cidr: "198.51.100.0/24", startsAt: iso(T0 + 30 * DAY), endsAt: iso(T0 + 31 * DAY) });
+    expect(sup.state).toBe("scheduled");
+    const moved = await s.call("PATCH", `/api/v1/suppressions/${sup.id}`, { startsAt: iso(T0 + 30 * DAY + 1) });
+    expect(moved.statusCode).toBe(400);
+    expect(refusal(moved)).toEqual(TOO_LATE);
+    // A day later the same start is 29 days ahead, and may move a day on.
+    s.clock.t += DAY;
+    const later = await s.call("PATCH", `/api/v1/suppressions/${sup.id}`, { startsAt: iso(T0 + 31 * DAY), endsAt: iso(T0 + 32 * DAY) });
+    expect(later.statusCode, later.body).toBe(200);
+  });
+
+  it("wakes the delivery worker after each announced change, and not when none was announced", async () => {
+    const s = await setup();
+    const nudge = vi.spyOn(s.worker, "nudge");
+    const { suppression: sup } = await s.create({ cidr: "198.51.100.0/24" });
+    expect(nudge).toHaveBeenCalledTimes(1);
+    expect((await s.call("PATCH", `/api/v1/suppressions/${sup.id}`, { reason: "x" })).statusCode).toBe(200);
+    expect(nudge).toHaveBeenCalledTimes(2);
+    expect((await s.call("POST", `/api/v1/suppressions/${sup.id}/end`)).statusCode).toBe(200);
+    expect(nudge).toHaveBeenCalledTimes(3);
+
+    const quiet = await setup({ channelFilter: { system: false } });
+    const quietNudge = vi.spyOn(quiet.worker, "nudge");
+    const { suppression: q } = await quiet.create({ cidr: "198.51.100.0/24" });
+    expect((await quiet.call("PATCH", `/api/v1/suppressions/${q.id}`, { reason: "x" })).statusCode).toBe(200);
+    expect((await quiet.call("POST", `/api/v1/suppressions/${q.id}/end`)).statusCode).toBe(200);
+    expect(quietNudge).not.toHaveBeenCalled();
+  });
+
   it("an analyst may read but not create, edit or end", async () => {
     const s = await setup();
     const { suppression: sup } = await s.create({ cidr: "198.51.100.0/24" });
@@ -750,6 +809,60 @@ describe("suppression at ingest", () => {
     expect(s.channelsOf((retried.json() as { id: string }).id)).toEqual([s.throttledChannel, s.everyChannel].sort());
   });
 
+  it("matches by the time the hit was received, never by the time its event claims", async () => {
+    const s = await setup();
+    const tokenId = await s.token();
+    const { suppression: sup } = await s.create({ cidr: "198.51.100.0/24", startsAt: iso(T0 + MINUTE), endsAt: iso(T0 + HOUR) });
+    // Received before the start, its event claiming a time inside the window: alerts.
+    const early = await s.hit(tokenId, "198.51.100.7", T0 + 2 * MINUTE);
+    expect(s.db.select().from(incidents).where(eq(incidents.id, early)).get()).toMatchObject({
+      seenAt: iso(T0 + 2 * MINUTE),
+      suppressedBy: null,
+    });
+    expect(s.channelsOf(early)).toContain(s.everyChannel);
+    // Received inside the window, its event claiming a time before the start: suppressed.
+    s.clock.t = T0 + 30 * MINUTE;
+    const late = await s.hit(tokenId, "198.51.100.8", T0 - HOUR);
+    expect(s.db.select().from(incidents).where(eq(incidents.id, late)).get()).toMatchObject({
+      seenAt: iso(T0 - HOUR),
+      suppressedBy: sup.id,
+    });
+    expect(s.alertsOf(late)).toEqual([]);
+  });
+
+  it("a tag scope matches a token with any one of its tags", async () => {
+    const s = await setup();
+    const prodOnly = await s.token({ tags: ["prod"] });
+    const neither = await s.token({ tags: ["dev"] });
+    const { suppression: sup } = await s.create({ cidr: "198.51.100.0/24", tokenTags: ["lab", "prod"] });
+    const held = await s.hit(prodOnly, "198.51.100.7");
+    expect(s.db.select().from(incidents).where(eq(incidents.id, held)).get()?.suppressedBy).toBe(sup.id);
+    const sent = await s.hit(neither, "198.51.100.7");
+    expect(s.db.select().from(incidents).where(eq(incidents.id, sent)).get()?.suppressedBy).toBeNull();
+    expect(s.channelsOf(sent)).toEqual([s.throttledChannel, s.everyChannel].sort());
+  });
+
+  it("a group names at most three of the suppressions that held back its alerts", async () => {
+    const s = await setup();
+    const tokenId = await s.token();
+    const ids: string[] = [];
+    // One source, one token, four suppressions in turn: one group.
+    for (let n = 0; n < 4; n += 1) {
+      const { suppression } = await s.create({ cidr: "198.51.100.0/24", reason: `scan ${n}` });
+      ids.push(suppression.id);
+      await s.hit(tokenId, "198.51.100.7");
+      s.clock.t += MINUTE;
+      expect((await s.call("POST", `/api/v1/suppressions/${suppression.id}/end`)).statusCode).toBe(200);
+    }
+    const page = (await s.call("GET", `/api/v1/incident-groups?token_id=${tokenId}`)).json() as IncidentGroupPage;
+    expect(page.groups).toHaveLength(1);
+    const group = page.groups[0]!;
+    expect(group).toMatchObject({ count: 4, suppressedCount: 4, unacknowledgedCount: 4 });
+    const reasonOf = new Map(ids.map((id, n) => [id, `scan ${n}`]));
+    // The three first by id, each with its reason.
+    expect(group.suppressions).toEqual([...ids].sort().slice(0, 3).map((id) => ({ id, reason: reasonOf.get(id) })));
+  });
+
   it("a stored row that does not read back suppresses nothing", async () => {
     const s = await setup();
     const tokenId = await s.token();
@@ -764,6 +877,12 @@ describe("suppression at ingest", () => {
     await damage({ tokenTypes: "[]", cidr: "198.0.0.0/8" }, "198.51.100.3");
     await damage({ cidr: "198.51.100.7/24" }, "198.51.100.4");
     await damage({ cidr: "198.51.100.0/24", endsAt: "soon" }, "198.51.100.5");
+    // Longer than 90 days (a hand edit): suppresses nothing; exactly 90 days does.
+    await damage({ startsAt: iso(T0 - 90 * DAY), endsAt: iso(T0 + DAY) }, "198.51.100.8");
+    s.db.update(suppressions).set({ startsAt: iso(T0 - 89 * DAY) }).where(eq(suppressions.id, sup.id)).run();
+    const ninety = await s.hit(tokenId, "198.51.100.9");
+    expect(s.db.select().from(incidents).where(eq(incidents.id, ninety)).get()?.suppressedBy).toBe(sup.id);
+    s.db.update(suppressions).set({ startsAt: iso(T0) }).where(eq(suppressions.id, sup.id)).run();
     // Read past, not failed on: the lookup itself never threw.
     expect(s.logLines.filter((l) => l.includes("the suppression lookup failed"))).toEqual([]);
     // Restored, it suppresses again.
