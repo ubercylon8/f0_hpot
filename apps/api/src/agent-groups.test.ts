@@ -359,6 +359,25 @@ describe("a group's profile", () => {
   });
 });
 
+describe("profile order", () => {
+  it("is the members' delivery order: a reorder moves their rows, keeps their ids and changes no member's version", async () => {
+    const s = await setup();
+    const a = await agentFixture(s.app, { hostname: "host-a", admin: s.admin });
+    const group = await s.created({ name: "web", sensors: [SSH, { kind: "smb", enabled: true, config: {} }] });
+    expect((await s.add(group.id, [a.agentId])).statusCode).toBe(200);
+    const before = await s.listed(a.agentId);
+    expect(before.sensors.map((x) => x.kind)).toEqual(["ssh", "smb"]);
+    const [ssh, smb] = group.sensors;
+    const res = await s.save(group.id, { version: 1, sensors: [smb, ssh] });
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.json()).toMatchObject({ group: { version: 2 }, changedMembers: [] });
+    const after = await s.listed(a.agentId);
+    expect(after.sensorsVersion).toBe(before.sensorsVersion);
+    expect(after.sensors.map((x) => x.id)).toEqual([before.sensors[1]!.id, before.sensors[0]!.id]);
+    expect((await s.beat(a)).sensors.map((x) => x.kind)).toEqual(["smb", "ssh"]);
+  });
+});
+
 describe("Review Focus 1: a member that would break a rule", () => {
   it("refuses the whole save, names each member and its reason, and changes nothing", async () => {
     const s = await setup();
@@ -532,6 +551,36 @@ describe("Review Focus 1: a member that would break a rule", () => {
     // Fifteen fit beside it.
     const fifteen = await putSensors(s.app, s.admin, b.agentId, [{ kind: "smb", enabled: true, config: { files: ownFiles.slice(1) } }]);
     expect(fifteen.statusCode, fifteen.body).toBe(200);
+
+    // A disabled file_watch watches nothing: on the breadcrumb's path it is saved.
+    const disabled = await s.save(group.id, {
+      version: 2,
+      sensors: [
+        { kind: "ssh", enabled: true, config: { files: [{ name: "one.png", token_id: images[0] }] } },
+        { kind: "file_watch", enabled: false, config: { path: "/home/alice/notes" } },
+      ],
+    });
+    expect(disabled.statusCode, disabled.body).toBe(200);
+
+    // A profile's sensors share one agent's budget: 16 files on one and a 17th on another are over it.
+    const heavy = await s.create({
+      name: "heavy",
+      sensors: [
+        { kind: "ssh", enabled: true, config: { files: ownFiles } },
+        { kind: "smb", enabled: true, config: { files: [{ name: "one.png", token_id: images[0] }] } },
+      ],
+    });
+    expect(heavy.statusCode, heavy.body).toBe(400);
+    expect(heavy.json()).toEqual({
+      error: "decoy_files",
+      message: `sensor "smb" file "one.png": token ${images[0]} takes this agent's token files over 4194304 bytes`,
+    });
+
+    // A group file unusable for its own reason (its token revoked) is the
+    // group's to fix: it does not refuse the agent's own save.
+    expect((await s.call("PATCH", `/api/v1/tokens/${images[0]}/status`, { status: "revoked" })).statusCode).toBe(200);
+    const ownAgain = await putSensors(s.app, s.admin, b.agentId, [{ kind: "smb", enabled: true, config: { files: ownFiles.slice(2) } }]);
+    expect(ownAgain.statusCode, ownAgain.body).toBe(200);
   });
 });
 
@@ -664,7 +713,12 @@ describe("membership", () => {
     expect(after.sensors).toEqual([was.sensors[0]]);
     expect(s.bound(a.agentId)).toEqual(boundBefore);
     expect(s.lastAudit("agent_group.member_remove")).toMatchObject({ outcome: "ok", targetId: web.id, detail: { agent: a.agentId, sensorsRemoved: true } });
-    // Then it may join another.
+    // Then it may join another; leaving a group whose profile is empty changes none of its rows, nor its version.
+    expect((await s.add(db.id, [a.agentId])).statusCode).toBe(200);
+    const inEmpty = await sensorsVersionOf(s.app, s.admin, a.agentId);
+    expect((await s.call("DELETE", `/api/v1/agent-groups/${db.id}/members/${a.agentId}`)).statusCode).toBe(200);
+    expect(await sensorsVersionOf(s.app, s.admin, a.agentId)).toBe(inEmpty);
+    expect(s.lastAudit("agent_group.member_remove")).toMatchObject({ detail: { agent: a.agentId, sensorsRemoved: false } });
     expect((await s.add(db.id, [a.agentId])).statusCode).toBe(200);
 
     // A group with members is not deleted; an empty one is.
