@@ -12,7 +12,7 @@ import { migrate } from "./db/index.js";
 import { alerts, auditLog, incidentGroups, incidents } from "./db/schema.js";
 import type { AlertSender } from "./alerts/types.js";
 import { RetentionSweep } from "./retention.js";
-import { groupSourceKey, groupUngrouped } from "./triage/groups.js";
+import { groupSourceKey, groupUngrouped, recountGroups } from "./triage/groups.js";
 import { agentEvent, agentFixture, bearer, makeKey } from "./test-helpers.js";
 
 const ENV = ["F0_ADMIN_TOKEN", "F0_INTERNAL_SECRET", "F0_OPEN_MODE", "F0_TRUSTED_PROXIES", "F0_ENROLLMENT_TOKEN"] as const;
@@ -580,6 +580,55 @@ describe("when grouping fails", () => {
     expect(s.db.select().from(alerts).where(eq(alerts.incidentId, id)).all()).toHaveLength(1);
     expect((await s.groupsOf(token))[0]).toMatchObject({ count: 1 });
     expect(s.groupOfIncident(id)).not.toBeNull();
+  });
+
+  it("repairs a late incident into the group it fell in, never into one opened after it", async () => {
+    const s = await setup();
+    const token = await s.webBug();
+    const at = (ms: number) => {
+      s.clock.t = T0 + ms;
+      return s.hit(token, "203.0.113.5");
+    };
+    const first = await at(0);
+    const late = await at(HOUR);
+    const third = await at(2 * HOUR);
+    const g0 = s.groupOfIncident(first) ?? "";
+    // The T0+1h incident's join failed: ungrouped, and its group counted without it.
+    s.db.update(incidents).set({ groupId: null }).where(eq(incidents.id, late)).run();
+    recountGroups(s.db, [g0]);
+    // A new group opens at T0+27h (25 h after the last hit), before the repair runs.
+    const fourth = await at(27 * HOUR);
+    const g1 = s.groupOfIncident(fourth);
+    expect(g1).not.toBe(g0);
+    expect(groupUngrouped(s.db)).toBe(1);
+    expect(s.groupOfIncident(late)).toBe(g0);
+    const rows = new Map(s.db.select().from(incidentGroups).all().map((g) => [g.id, g]));
+    expect(rows.get(g0)).toMatchObject({
+      count: 3,
+      firstReceivedAt: new Date(T0).toISOString(),
+      lastReceivedAt: new Date(T0 + 2 * HOUR).toISOString(),
+      lastIncidentId: third,
+    });
+    expect(rows.get(g1 ?? "")).toMatchObject({ count: 1, firstReceivedAt: new Date(T0 + 27 * HOUR).toISOString() });
+    expect(s.drifted()).toEqual([]);
+  });
+
+  it("repairs an incident older than every group of its source into a group of its own", async () => {
+    const s = await setup();
+    const token = await s.webBug();
+    const early = await s.hit(token, "203.0.113.5");
+    s.clock.t = T0 + HOUR;
+    const later = await s.hit(token, "203.0.113.5");
+    const g = s.groupOfIncident(later) ?? "";
+    s.db.update(incidents).set({ groupId: null }).where(eq(incidents.id, early)).run();
+    recountGroups(s.db, [g]);
+    expect(groupUngrouped(s.db)).toBe(1);
+    const own = s.groupOfIncident(early);
+    expect(own).not.toBe(g);
+    const rows = new Map(s.db.select().from(incidentGroups).all().map((x) => [x.id, x]));
+    // The existing group's first received time does not move back.
+    expect(rows.get(g)).toMatchObject({ count: 1, firstReceivedAt: new Date(T0 + HOUR).toISOString() });
+    expect(rows.get(own ?? "")).toMatchObject({ count: 1, firstReceivedAt: new Date(T0).toISOString(), lastIncidentId: early });
   });
 
   it("places an ungrouped incident with its own acknowledgement and joins it to an existing group", async () => {

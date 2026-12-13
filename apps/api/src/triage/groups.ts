@@ -2,7 +2,7 @@
  * Copyright 2026 The f0_hpot Authors
  * SPDX-License-Identifier: Apache-2.0
  */
-import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, lte, sql } from "drizzle-orm";
 import type Database from "better-sqlite3";
 import {
   INCIDENT_GROUP_WINDOW_MS,
@@ -84,9 +84,15 @@ export interface GroupHit {
 
 /**
  * Put one incident in its group: the newest group of its token and source
- * when the hit was received less than INCIDENT_GROUP_WINDOW_MS after that
- * group's last (exactly the window later opens a new one), else a new
- * group. Returns the group's id. The caller writes it on the incident.
+ * opened at or before the hit was received, when the hit was received less
+ * than INCIDENT_GROUP_WINDOW_MS after that group's last (exactly the window
+ * later opens a new one), else a new group. Returns the group's id. The
+ * caller writes it on the incident.
+ *
+ * Ingest receives in time order, so the newest group always qualifies. A
+ * late repair (groupUngrouped) of an older hit never joins a group opened
+ * after it: it joins the group it fell in, or opens its own. So a group's
+ * first received time never moves back.
  */
 export function joinGroup(tx: DbOrTx, hit: GroupHit): string {
   const at = Date.parse(hit.receivedAt);
@@ -94,7 +100,14 @@ export function joinGroup(tx: DbOrTx, hit: GroupHit): string {
   const newest = tx
     .select()
     .from(incidentGroups)
-    .where(and(eq(incidentGroups.tokenId, hit.tokenId), eq(incidentGroups.sourceKey, hit.sourceKey)))
+    .where(
+      and(
+        eq(incidentGroups.tokenId, hit.tokenId),
+        eq(incidentGroups.sourceKey, hit.sourceKey),
+        // UTC ISO text on both sides: text order is time order.
+        lte(incidentGroups.firstReceivedAt, hit.receivedAt),
+      ),
+    )
     .orderBy(desc(incidentGroups.lastReceivedAt), desc(incidentGroups.id))
     .limit(1)
     .get();
@@ -111,7 +124,6 @@ export function joinGroup(tx: DbOrTx, hit: GroupHit): string {
         // Seen times as text, as the backfill's min and max read them (ISO, UTC).
         firstSeenAt: hit.seenAt < newest.firstSeenAt ? hit.seenAt : newest.firstSeenAt,
         lastSeenAt: hit.seenAt > newest.lastSeenAt ? hit.seenAt : newest.lastSeenAt,
-        ...(at < Date.parse(newest.firstReceivedAt) ? { firstReceivedAt: hit.receivedAt } : {}),
         ...(newestReceived ? { lastReceivedAt: hit.receivedAt, lastIncidentId: hit.incidentId } : {}),
       })
       .where(eq(incidentGroups.id, newest.id))
