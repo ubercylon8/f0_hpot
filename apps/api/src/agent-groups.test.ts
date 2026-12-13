@@ -6,7 +6,8 @@ import { randomBytes, randomInt } from "node:crypto";
 import { Writable } from "node:stream";
 import { and, count, desc, eq, isNotNull } from "drizzle-orm";
 import type { FastifyInstance, LightMyRequestResponse } from "fastify";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type Database from "better-sqlite3";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   agentGroupDetailSchema,
   agentGroupListSchema,
@@ -16,6 +17,7 @@ import {
   type MemberRefusal,
 } from "@f0/deception-shared";
 import { agentGroups, agentSensors, agentTokens, auditLog, tokens } from "./db/schema.js";
+import { materialise } from "./groups/profile.js";
 import { newId, newTokenId } from "./ids.js";
 import { cloudTokenServedMessage } from "./routes/breadcrumbs.js";
 import { buildServer } from "./server.js";
@@ -72,7 +74,7 @@ async function setup() {
   const built = buildServer({ dbPath: ":memory:", logStream: quiet(), now: () => (clock.t += 1000) });
   open.push(built.app);
   await built.app.ready();
-  const { app, db } = built;
+  const { app, db, sealer } = built;
   const admin = bearer(ADMIN);
   const call = (method: "GET" | "POST" | "PUT" | "DELETE", url: string, payload?: unknown, headers = admin) =>
     app.inject({ method, url, headers, ...(payload === undefined ? {} : { payload: payload as Record<string, unknown> }) });
@@ -126,7 +128,7 @@ async function setup() {
     db.insert(tokens).values({ id, type, memo: "m", status, config: {}, createdAt: new Date().toISOString() }).run();
     return id;
   };
-  return { app, db, admin, call, create, created, save, add, detail, listed, beat, tokenCount, groupRows, bound, lastAudit, token };
+  return { app, db, sealer, admin, call, create, created, save, add, detail, listed, beat, tokenCount, groupRows, bound, lastAudit, token };
 }
 
 type Stack = Awaited<ReturnType<typeof setup>>;
@@ -302,6 +304,26 @@ describe("a group's profile", () => {
     });
     expect((await s.listed(b.agentId)).sensors).toHaveLength(2);
 
+    // The version is compared again in the save's transaction: a change
+    // landing after the first check refuses the save, and nothing is written.
+    const client = (s.db as unknown as { $client: Database.Database }).$client;
+    const prepare = client.prepare.bind(client);
+    let raced = false;
+    const spy = vi.spyOn(client, "prepare").mockImplementation(((text: string) => {
+      if (!raced && text.startsWith('update "agent_groups" set')) {
+        raced = true;
+        prepare("UPDATE agent_groups SET version = version + 1 WHERE id = ?").run(group.id);
+      }
+      return prepare(text);
+    }) as typeof client.prepare);
+    const racing = await s.save(group.id, { version: 2, sensors: [sshProfile] });
+    spy.mockRestore();
+    expect(raced).toBe(true);
+    expect(racing.statusCode, racing.body).toBe(409);
+    expect(racing.json()).toMatchObject({ error: "sensors_changed", version: 3 });
+    expect((await s.listed(b.agentId)).sensors).toHaveLength(2);
+    s.db.update(agentGroups).set({ version: 2 }).where(eq(agentGroups.id, group.id)).run();
+
     // A save that changes nothing leaves every version where it was.
     const same = await s.save(group.id, { version: 2, sensors: body.group.sensors, name: "web tier" });
     expect(same.statusCode, same.body).toBe(200);
@@ -389,6 +411,25 @@ describe("Review Focus 1: a member that would break a rule", () => {
     expect(s.tokenCount()).toBe(tokensBefore);
     expect((await s.detail(group.id)).group).toMatchObject({ version: 1, sensors: [] });
     expect(s.lastAudit("agent_group.update")).toMatchObject({ outcome: "error", detail: { error: "member_refused", members: 4 } });
+    // materialise itself writes nothing when a member is refused (not only through the caller's rollback).
+    const direct = s.db.transaction((tx) =>
+      materialise(
+        tx,
+        s.sealer,
+        group.id,
+        [{ id: "ags_aaaaaaaaaaaa", position: 0, kind: "ssh", enabled: true, config: { token_id: target } }],
+        members.map((m) => m.agentId),
+        new Date(),
+      ),
+    );
+    // a and b are refused; c and d alone would take the ssh.
+    expect(direct.changed).toEqual([]);
+    expect(direct.refusals.map((r) => [r.agentId, r.error])).toEqual([
+      [a.agentId, "port_clash"],
+      [b.agentId, "too_many_sensors"],
+    ]);
+    expect(await versions()).toEqual(versionsBefore);
+    expect(await rows()).toEqual(rowsBefore);
 
     // Joining is checked the same way: a fifth agent with its own ssh on 2222 joins a group that has one.
     const ok = await s.created({ name: "ssh only", sensors: [{ kind: "ssh", enabled: true, config: {} }] });
