@@ -5,7 +5,7 @@
 import { describe, expect, it } from "vitest";
 import { createDb, migrate, type Db } from "./db/index.js";
 import { incidentGroups } from "./db/schema.js";
-import { groupSourceKey, groupUngrouped, joinGroup, SOURCE_KEY_SQL } from "./triage/groups.js";
+import { groupSourceKey, groupUngrouped, joinGroup, registerSourceKeyFunction, SOURCE_KEY_SQL } from "./triage/groups.js";
 import type { IncidentSeverity } from "@f0/deception-shared";
 import type Database from "better-sqlite3";
 
@@ -73,6 +73,10 @@ const FIXTURE: Row[] = [
   ...hits("b2", "tok_b", "", "agt_two", [3 * HOUR, 27 * HOUR]),
   ...hits("b3", "tok_b", "", null, [4 * HOUR, 4 * HOUR + DAY]),
   ...hits("b4", "tok_b", "2001:db8::7", "agt_two", [6 * HOUR]),
+  // Sources that are no address, days later: keyed on the agent (b5 and b7, one group), else on - (b6).
+  ...hits("b5", "tok_b", "agent:agt_one", "agt_two", [100 * HOUR]),
+  ...hits("b6", "tok_b", "-", null, [101 * HOUR]),
+  ...hits("b7", "tok_b", "fe80::1%eth0", "agt_two", [102 * HOUR]),
 ];
 
 function insertTokens(db: Db, ids: readonly string[]): void {
@@ -175,7 +179,7 @@ describe("the incident group backfill", () => {
     expect(got.ungrouped).toBe(0);
     expect(got.groups).toEqual(want.groups);
     // The fixture's edges: 23 h joins, exactly 24 h opens a new group.
-    expect(got.groups).toHaveLength(13);
+    expect(got.groups).toHaveLength(15);
     expect(got.groups).toContainEqual(
       expect.objectContaining({
         token_id: "tok_a",
@@ -208,7 +212,7 @@ describe("the incident group backfill", () => {
 
     expect(lines).toHaveLength(2);
     expect(lines[0]).toBe(`Grouping ${FIXTURE.length} existing incidents by token and source (once, at this upgrade)…`);
-    expect(lines[1]).toMatch(new RegExp(`^Grouped ${FIXTURE.length} incidents into 13 groups in \\d+ ms\\.$`));
+    expect(lines[1]).toMatch(new RegExp(`^Grouped ${FIXTURE.length} incidents into 15 groups in \\d+ ms\\.$`));
 
     // Indexes made after the column.
     const indexes = raw(db).prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'incidents'").all();
@@ -223,6 +227,7 @@ describe("the incident group backfill", () => {
     const db = upgradeDb();
     insertTokens(db, ["tok_a", "tok_b"]);
     insertRows(db, FIXTURE);
+    registerSourceKeyFunction(raw(db));
     const rows = raw(db)
       .prepare(`SELECT source_ip, agent_id, ${SOURCE_KEY_SQL} AS sk FROM incidents`)
       .all() as { source_ip: string | null; agent_id: string | null; sk: string }[];

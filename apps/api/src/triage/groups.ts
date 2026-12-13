@@ -8,6 +8,7 @@ import {
   INCIDENT_GROUP_WINDOW_MS,
   SEVERITY_RANK,
   incidentSeveritySchema,
+  parseAddress,
   type IncidentSeverity,
 } from "@f0/deception-shared";
 import type { DbOrTx } from "../alerts/outbox.js";
@@ -26,16 +27,34 @@ import { newId } from "../ids.js";
  * it on a later worker tick.
  */
 
-/** The source a group is keyed on: the address, else the reporting agent, else `-`. */
+/**
+ * The source a group is keyed on: the address as reported, when it is one
+ * (parseAddress); else the reporting agent; else `-`. A reported source
+ * that is no address (an agent's `agent:<id>` or `-`, a host name, a zone
+ * id) is never a key: it could name another agent's group.
+ */
 export function groupSourceKey(sourceIp: string | null, agentId: string | null): string {
-  if (sourceIp !== null && sourceIp !== "") return sourceIp;
+  if (sourceIp !== null && parseAddress(sourceIp) !== null) return sourceIp;
   if (agentId !== null && agentId !== "") return `agent:${agentId}`;
   return "-";
 }
 
-/** groupSourceKey's rule over the incidents table's columns (the backfill; a test holds the two together). */
+/** The SQL function SOURCE_KEY_SQL calls: 1 when parseAddress accepts its text. */
+const SOURCE_IS_ADDRESS_FN = "f0_source_is_address";
+
+/** Registers the function SOURCE_KEY_SQL calls on `client`; call before running it. */
+export function registerSourceKeyFunction(client: Database.Database): void {
+  client.function(SOURCE_IS_ADDRESS_FN, { deterministic: true }, (text: unknown) =>
+    typeof text === "string" && parseAddress(text) !== null ? 1 : 0,
+  );
+}
+
+/**
+ * groupSourceKey's rule over the incidents table's columns (the backfill; a
+ * test holds the two together). Needs registerSourceKeyFunction.
+ */
 export const SOURCE_KEY_SQL =
-  "CASE WHEN source_ip IS NOT NULL AND source_ip <> '' THEN source_ip " +
+  `CASE WHEN source_ip IS NOT NULL AND ${SOURCE_IS_ADDRESS_FN}(source_ip) THEN source_ip ` +
   "WHEN agent_id IS NOT NULL AND agent_id <> '' THEN 'agent:' || agent_id ELSE '-' END";
 
 /**
@@ -383,6 +402,7 @@ export interface BackfillResult {
  */
 export function backfillIncidentGroups(client: Database.Database, log: { info(m: string): void }): BackfillResult {
   const started = performance.now();
+  registerSourceKeyFunction(client);
   const total = (client.prepare(`SELECT count(*) AS n FROM incidents WHERE ${HAS_TOKEN_SQL}`).get() as { n: number }).n;
   if (total > 0) log.info(`Grouping ${total} existing incidents by token and source (once, at this upgrade)…`);
   client.exec(`

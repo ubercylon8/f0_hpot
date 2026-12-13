@@ -130,6 +130,20 @@ describe("groupSourceKey", () => {
     expect(groupSourceKey(null, null)).toBe("-");
     expect(groupSourceKey("", "")).toBe("-");
   });
+
+  it("takes the address only when it is one: anything else falls to the agent, else -", () => {
+    // Accepted as reported (not rewritten): any case, any IPv6 form.
+    expect(groupSourceKey("2001:DB8::7", "agt_x")).toBe("2001:DB8::7");
+    expect(groupSourceKey("::ffff:203.0.113.5", null)).toBe("::ffff:203.0.113.5");
+    // A source that names another agent's key, or none, cannot pose as one.
+    expect(groupSourceKey("agent:agt_other", "agt_x")).toBe("agent:agt_x");
+    expect(groupSourceKey("-", "agt_x")).toBe("agent:agt_x");
+    expect(groupSourceKey("agent:agt_other", null)).toBe("-");
+    for (const notAnAddress of ["unknown", "host.example.test", "fe80::1%eth0", " 203.0.113.5", "203.0.113.5:443"]) {
+      expect(groupSourceKey(notAnAddress, "agt_x"), notAnAddress).toBe("agent:agt_x");
+      expect(groupSourceKey(notAnAddress, null), notAnAddress).toBe("-");
+    }
+  });
 });
 
 describe("incident groups at ingest", () => {
@@ -207,6 +221,23 @@ describe("incident groups at ingest", () => {
     await s.hit(token, null);
     const [none] = await s.groupsOf(token);
     expect(none).toMatchObject({ sourceKey: "-", sourceIp: null, agentId: null, sourceLabels: null, count: 1 });
+  });
+
+  it("an agent's event whose source names another agent, or none, is keyed on its own agent", async () => {
+    const s = await setup();
+    const agent = await agentFixture(s.app, { admin: s.admin });
+    const sensorToken = await agent.sensorToken();
+    for (const posed of ["agent:agt_someoneelse", "-"]) {
+      const res = await agent.report({
+        tokenId: sensorToken,
+        severity: "medium",
+        event: agentEvent(sensorToken, {}, new Date(s.clock.t).toISOString(), posed),
+      });
+      expect(res.statusCode, res.body).toBe(201);
+    }
+    const groups = await s.groupsOf(sensorToken);
+    expect(groups).toHaveLength(1);
+    expect(groups[0]).toMatchObject({ sourceKey: `agent:${agent.agentId}`, sourceIp: null, agentId: agent.agentId, count: 2 });
   });
 
   it("joins a hit less than 24 hours after the last, and opens a new group at exactly 24 hours", async () => {
