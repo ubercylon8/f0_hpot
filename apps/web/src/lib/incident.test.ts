@@ -7,7 +7,7 @@
 import { describe, expect, it } from "vitest";
 import type { Incident } from "../api.js";
 import { CLOUD_BODY_WORDS, CLOUD_KEY_MATCH_WORDS, CLOUD_SECRET_WORDS } from "./cloud.js";
-import { alertStatusLines, incidentSummary } from "./incident.js";
+import { alertStatusLines, capturedLine, incidentSummary } from "./incident.js";
 
 const at = "2026-12-12T10:00:00.000Z";
 
@@ -227,6 +227,34 @@ describe("bait_file_metadata_changed", () => {
     expect(incidentSummary(incident("honeypot", event({ path: "/srv/payroll.xlsx" }))).label).toBe(
       "file_watch: /srv/payroll.xlsx metadata changed (content unchanged)",
     );
+  });
+});
+
+describe("a captured value the agent lost", () => {
+  const ssh = (captured: unknown[], d: Record<string, unknown> = {}): Incident["event"] => ({
+    kind: "agent",
+    sourceIp: "",
+    detail: { sensor: "ssh", event: "credential_attempt", user: "root", ...d },
+    captured,
+  });
+  it("reads not received, with no length and no word of a value held", () => {
+    const lost = { name: "password", length: 11, lost: true };
+    expect(capturedLine(lost)).toBe("password: not received (the agent restarted before it sent the value)");
+    expect(incidentSummary(incident("honeypot", ssh([lost]))).label).toBe(
+      'ssh: credential attempt user="root" · password: not received (the agent restarted before it sent the value)',
+    );
+    expect(capturedLine({ name: "password", length: 11 })).toBe("password captured (11 characters)");
+  });
+  it("a masked shell command whose password was lost does not say the vault holds it", () => {
+    const event: Incident["event"] = {
+      kind: "agent",
+      sourceIp: "",
+      detail: { sensor: "ssh", event: "command", command: "mysql -p***", masked: true },
+      captured: [{ name: "password", length: 6, lost: true }],
+    };
+    const { detail } = incidentSummary(incident("honeypot", event));
+    expect(detail).toContain("part of it is masked; password: not received (the agent restarted before it sent the value)");
+    expect(detail).not.toContain("held in the vault");
   });
 });
 

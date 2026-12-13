@@ -29,8 +29,11 @@ import { aadFor, SealError, type Sealer } from "./sealing.js";
  *
  * Events stored before the vault existed are redacted on every read and
  * send, and rewritten by backfillVault from the delivery worker's tick.
- * Ingest drops any `captured` list the sender supplied before splitting:
- * only the API says what was captured.
+ * Ingest drops any `captured` list the sender supplied before splitting
+ * (acceptSentCaptured): only the API says what was captured. An agent alone
+ * may say what it lost: an entry `lost: true` for a value it held in memory
+ * and could not send (it restarted, or its held values were full). A lost
+ * entry stores no value and proves nothing.
  */
 
 /** Requests to POST /incidents/:id/reveal one principal may make a minute. */
@@ -48,6 +51,38 @@ const isPlainObject = (v: unknown): v is Record<string, unknown> =>
 const capturedListSchema = z.array(capturedEntrySchema);
 
 /**
+ * The `captured` list a sender may supply, kept before splitCaptured at
+ * ingest, on a copy. A report made with an agent key (`fromAgent`) keeps
+ * the valid entries marked `lost: true` whose name is in
+ * CAPTURED_CREDENTIAL_FIELDS, the first per name, as `{ name, length, lost:
+ * true }`; every other entry, and the whole list from any other sender (the
+ * gateway, the admin token, a console key), is dropped. An event without a
+ * `captured` key comes back as it is.
+ *
+ * A lost entry says only that the agent captured a value of that length and
+ * lost it before sending it: no value is stored or revealed, no breadcrumb
+ * password is compared, so it can never make an incident critical. A value
+ * of the same name in the event's `detail` replaces it (splitCaptured
+ * merges by name): what was sent wins over what was said lost.
+ */
+export function acceptSentCaptured(event: Record<string, unknown>, fromAgent: boolean): Record<string, unknown> {
+  if (!Object.hasOwn(event, "captured")) return event;
+  const { captured: sent, ...out } = event;
+  if (!fromAgent || !Array.isArray(sent)) return out;
+  const listed = new Set<string>(CAPTURED_CREDENTIAL_FIELDS);
+  const kept = new Map<string, CapturedEntry>();
+  for (const item of sent) {
+    const entry = capturedEntrySchema.safeParse(item);
+    if (!entry.success || entry.data.lost !== true) continue;
+    const { name, length } = entry.data;
+    if (!listed.has(name) || kept.has(name)) continue;
+    kept.set(name, { name, length, lost: true });
+  }
+  if (kept.size > 0) out["captured"] = [...kept.values()];
+  return out;
+}
+
+/**
  * Split the captured credentials out of an event, working on a copy.
  *
  * When `event.detail` is a plain object, every key in
@@ -56,8 +91,9 @@ const capturedListSchema = z.array(capturedEntrySchema);
  * becomes a secret holding its JSON text; an empty string or null leaves
  * no secret. Each gives an entry `{ name, length }` (the secret's length,
  * or 0). `event.captured` is set to the entries, merged by name with valid
- * entries already there, only when there is at least one; a `captured`
- * that is not an array of valid entries is dropped. Nothing else is
+ * entries already there (which keep their `expired` or `lost` mark unless
+ * a value of their name replaces them), only when there is at least one; a
+ * `captured` that is not an array of valid entries is dropped. Nothing else is
  * touched: a listed name elsewhere in the event, in another case, or under
  * a `detail` that is not a plain object stays where it is. An event with no
  * listed field and no `captured` comes back equal to its input, so the
@@ -171,7 +207,8 @@ export class UnreadableSecretError extends SealError {
  * valid ones still count). A value the backfill has not yet moved is taken
  * from the event itself; an entry of length 0 that is not expired is the
  * empty string (an attempt with an empty password). An entry with no value
- * that is neither is left out: nothing says it was ever stored.
+ * that is neither is left out: nothing says it was ever stored. A `lost`
+ * entry is never a value, whatever its length: the agent did not send one.
  *
  * `not_found`: no such incident; `nothing_captured`: nothing to reveal and
  * no expired entry; `expired`: nothing to reveal and at least one entry
@@ -227,7 +264,7 @@ export function revealSecrets(
     }
   }
   for (const e of entries.values()) {
-    if (e.length === 0 && e.expired !== true && !out.has(e.name)) out.set(e.name, "");
+    if (e.length === 0 && e.expired !== true && e.lost !== true && !out.has(e.name)) out.set(e.name, "");
   }
   const expired = [...entries.values()].filter((e) => e.expired === true && !out.has(e.name)).map((e) => e.name);
   if (out.size === 0) return { status: expired.length > 0 ? "expired" : "nothing_captured" };

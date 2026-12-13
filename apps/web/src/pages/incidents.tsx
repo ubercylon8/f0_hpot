@@ -17,7 +17,7 @@ import {
 } from "../api.js";
 import { usePoll } from "@/lib/use-poll";
 import { Can, useSession } from "@/lib/session";
-import { alertStatusLines, capturedEntries, capturedLine, geoLabel, geoTitle, incidentSummary } from "@/lib/incident";
+import { alertStatusLines, CAPTURED_LOST_WORDS, capturedEntries, capturedLine, geoLabel, geoTitle, incidentSummary } from "@/lib/incident";
 import { cloudIncidentWords, type CloudIncidentWords } from "@/lib/cloud";
 import { InertText, inertString } from "@/lib/inert-text";
 import { SEVERITIES_HIGHEST_FIRST } from "@/lib/severity";
@@ -275,7 +275,9 @@ function CapturedBlock({ incident }: { incident: Incident }) {
   }
 
   const isExpired = (e: CapturedEntry) => e.expired === true || expiredNow.has(e.name);
-  const live = entries.filter((e) => !isExpired(e));
+  // A lost entry has no value anywhere: the agent never sent it.
+  const isLost = (e: CapturedEntry) => e.lost === true;
+  const live = entries.filter((e) => !isExpired(e) && !isLost(e));
   const canReveal = can("credentials:reveal");
   // A session that last confirmed its key over 5 minutes ago is asked for it.
   const stepUp = useStepUp("reveal");
@@ -315,9 +317,13 @@ function CapturedBlock({ incident }: { incident: Incident }) {
               <span className="min-w-0 truncate" title={inertString(e.name)}>
                 <InertText value={e.name} />
               </span>
-              <span className="shrink-0"> captured ({e.length} character{e.length === 1 ? "" : "s"})</span>
+              {isLost(e) ? (
+                <span className="shrink-0">: {CAPTURED_LOST_WORDS}</span>
+              ) : (
+                <span className="shrink-0"> captured ({e.length} character{e.length === 1 ? "" : "s"})</span>
+              )}
             </span>
-            {value !== undefined ? (
+            {isLost(e) ? null : value !== undefined ? (
               <RevealedValue value={value} onCopied={() => (copied.current = true)} />
             ) : isExpired(e) ? (
               revealed ? (

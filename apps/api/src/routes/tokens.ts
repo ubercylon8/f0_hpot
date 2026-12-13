@@ -69,6 +69,7 @@ import { CloneRefusedError, guardedGet, type CloneRefusal } from "../net-guard.j
 import { attribute, attributeCloudKey, attributionDeps } from "../breadcrumbs/attribute.js";
 import type { BreadcrumbKey } from "../breadcrumbs/keys.js";
 import {
+  acceptSentCaptured,
   redactStored,
   revealSecrets,
   searchableEvent,
@@ -1129,8 +1130,9 @@ export function registerTokenRoutes(
         .toString(36)
         .slice(2, 8)}`;
       const receivedAt = new Date(now());
-      let reported: Record<string, unknown> = { ...eventRecord };
-      delete reported["captured"];
+      // Only an agent may say it lost a captured value; any other sender's
+      // `captured` list is dropped here (vault.ts).
+      let reported: Record<string, unknown> = acceptSentCaptured({ ...eventRecord }, agentId !== null);
       // A cloud token's event carries the API's judgement (cloud/ingest.ts):
       // the outcome and the verdict in `detail`, and on a key_used the
       // cloud's own caller as the source and its time as the event's, the
@@ -1159,8 +1161,9 @@ export function registerTokenRoutes(
       // Captured credentials leave the event here, whoever sent it: the
       // incident row, its alert and every reader get the redacted event,
       // and the values go to the vault in the same transaction. Only the API
-      // says what was captured: a `captured` list the sender supplied is
-      // dropped first (splitCaptured would merge it in). A presented cloud
+      // says what was captured: a `captured` list the sender supplied was
+      // dropped above but for an agent's lost entries, which carry no value
+      // and prove nothing (splitCaptured merges them in). A presented cloud
       // secret (`detail.cloud_secret`, the `x-api-key` header) is dropped
       // here too, from every event, and stored nowhere.
       const { event: storedEvent, secrets } = splitCaptured(reported);

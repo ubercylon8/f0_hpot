@@ -19,8 +19,15 @@ export function capturedEntries(i: Incident): CapturedEntry[] {
   return out;
 }
 
-/** "password captured (12 characters)": the entry's name and length, never its value. */
+/** What a lost entry says: the agent held the value in memory only and lost it before sending it. */
+export const CAPTURED_LOST_WORDS = "not received (the agent restarted before it sent the value)";
+
+/**
+ * "password captured (12 characters)": the entry's name and length, never
+ * its value; "password: not received (…)" for an entry the agent lost.
+ */
 export function capturedLine(e: CapturedEntry): string {
+  if (e.lost === true) return `${e.name}: ${CAPTURED_LOST_WORDS}`;
   return `${e.name} captured (${e.length} character${e.length === 1 ? "" : "s"})`;
 }
 
@@ -65,7 +72,11 @@ function shellNotes(d: Record<string, unknown>, password: CapturedEntry | undefi
   }
   if (typeof d["file"] === "string") notes.push(`read "${d["file"]}"`);
   if (d["masked"] === true) {
-    notes.push(`part of it is masked: the value is held in the vault${password ? ` (${capturedLine(password)})` : ""}`);
+    notes.push(
+      password?.lost === true
+        ? `part of it is masked; ${capturedLine(password)}`
+        : `part of it is masked: the value is held in the vault${password ? ` (${capturedLine(password)})` : ""}`,
+    );
   }
   const left = d["passwords_left_out"];
   if (typeof left === "number" && left > 0) notes.push(`${left} more masked password${left === 1 ? " was" : "s were"} not kept: over what one report carries`);
