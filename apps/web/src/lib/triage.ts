@@ -64,6 +64,25 @@ export function groupQuietLine(g: Pick<IncidentGroup, "open" | "lastReceivedAt">
   return open ? "active" : `quiet since ${localDateTime(g.lastReceivedAt)}`;
 }
 
+/**
+ * The `through` of a bulk acknowledgement: the newest `lastReceivedAt` among
+ * the selected groups as shown, null when none of them is shown. It is the
+ * server's own time, so a browser clock running ahead cannot acknowledge a
+ * hit received after the list was read. The API compares it as text with
+ * `received_at`, so the newest is the greatest string of the same format.
+ */
+export function bulkAckThrough(
+  shown: readonly Pick<IncidentGroup, "id" | "lastReceivedAt">[],
+  ids: readonly string[],
+): string | null {
+  const wanted = new Set(ids);
+  let through: string | null = null;
+  for (const g of shown) {
+    if (wanted.has(g.id) && (through === null || g.lastReceivedAt > through)) through = g.lastReceivedAt;
+  }
+  return through;
+}
+
 /** The group's source: its address, else the reporting agent, else none. */
 export function groupSourceText(g: Pick<IncidentGroup, "sourceIp" | "agentId">): string {
   if (g.sourceIp !== null) return g.sourceIp;

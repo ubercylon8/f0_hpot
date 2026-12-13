@@ -12,6 +12,7 @@ import { InertText, inertString } from "@/lib/inert-text";
 import { collectPages } from "@/lib/organisation";
 import { localDateTime } from "@/lib/time";
 import {
+  bulkAckThrough,
   groupCountLine,
   groupLatestIncident,
   groupQuietLine,
@@ -62,7 +63,8 @@ const errText = (err: unknown) => (err instanceof Error ? err.message : String(e
  * The groups under the filters, read a page at a time: the first when the
  * filters change, the next on `loadMore`, and every 15 seconds (or on
  * `reload`) as many as are shown, from the start. `loadedAt` is when the
- * shown list was asked for: what a bulk acknowledgement covers.
+ * shown list was asked for, by this browser's clock: the "now" of the
+ * active/quiet line, never an acknowledgement's bound.
  */
 function useGroupPages(query: Record<string, string | undefined>) {
   const key = JSON.stringify(query);
@@ -436,12 +438,15 @@ export function IncidentGroupsView({
 
   async function bulkAck() {
     const ids = [...selected];
+    // Up to the newest hit shown among them: a hit received after the list
+    // was read stays unacknowledged, whatever this browser's clock says.
+    const through = bulkAckThrough(list, ids);
+    if (through === null) return;
     setBusy(true);
     try {
-      // Up to the time the page was read: a hit after it stays unacknowledged.
       let acknowledged = 0;
       for (let i = 0; i < ids.length; i += GROUP_BULK_ACK_MAX) {
-        const r = await api.bulkAckIncidentGroups(ids.slice(i, i + GROUP_BULK_ACK_MAX), loadedAt);
+        const r = await api.bulkAckIncidentGroups(ids.slice(i, i + GROUP_BULK_ACK_MAX), through);
         acknowledged += r.acknowledged;
       }
       toast.success(`${acknowledged} incident(s) acknowledged`);

@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import type { IncidentGroup, SourceLabels } from "@f0/deception-shared";
 import { localDateTime } from "./time.js";
 import {
+  bulkAckThrough,
   fromLocalInput,
   groupCountLine,
   groupLatestIncident,
@@ -111,6 +112,19 @@ describe("group lines", () => {
     expect(groupLatestIncident(group({ latest: null }))).toBeNull();
     // An event without a kind still reads.
     expect(groupLatestIncident(group({ latest: { id: "inc_2", severity: "low", seenAt: iso(T0), event: {} } }))?.event.kind).toBe("unknown");
+  });
+
+  it("acknowledges a selection up to its newest shown hit, by the server's clock", () => {
+    const shown = [
+      group({ id: "grp_a", lastReceivedAt: iso(T0 - 5000) }),
+      group({ id: "grp_b", lastReceivedAt: iso(T0) }),
+      group({ id: "grp_c", lastReceivedAt: iso(T0 + 9000) }),
+    ];
+    expect(bulkAckThrough(shown, ["grp_a", "grp_b"])).toBe(iso(T0));
+    // A group not selected does not raise it; an id no longer shown adds nothing.
+    expect(bulkAckThrough(shown, ["grp_a", "grp_gone"])).toBe(iso(T0 - 5000));
+    expect(bulkAckThrough(shown, ["grp_gone"])).toBeNull();
+    expect(bulkAckThrough(shown, [])).toBeNull();
   });
 });
 
