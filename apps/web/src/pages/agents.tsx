@@ -24,6 +24,7 @@ import { useTokenPicker } from "@/lib/token-picker";
 import {
   approvalLabel,
   bootstrapApprovalText,
+  editorCurrent,
   enrolledWithLabel,
   orphanWarning,
   rejectOrphanWarning,
@@ -1688,6 +1689,8 @@ function AgentDrawer({
 }) {
   const [memo, setMemo] = useState("");
   const [editingSensors, setEditingSensors] = useState(false);
+  // The version the last sensor save answered: the editor opens again once the page has read it (editorCurrent).
+  const [savedVersion, setSavedVersion] = useState<number | null>(null);
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   const { can } = useSession();
@@ -1709,6 +1712,7 @@ function AgentDrawer({
   // editor, losing an edit that a refused save (sensors_changed) keeps.
   useEffect(() => {
     setEditingSensors(false);
+    setSavedVersion(null);
     setConfirming(false);
   }, [agentId]);
   const storedMemo = agent?.memo ?? "";
@@ -1817,6 +1821,12 @@ function AgentDrawer({
                       variant="outline"
                       size="sm"
                       onClick={() => setEditingSensors(!editingSensors)}
+                      disabled={!editingSensors && !editorCurrent(agent.sensorsVersion, savedVersion)}
+                      title={
+                        !editingSensors && !editorCurrent(agent.sensorsVersion, savedVersion)
+                          ? "Reading the saved sensors…"
+                          : undefined
+                      }
                     >
                       {editingSensors ? "close editor" : "edit sensors"}
                     </Button>
@@ -1855,8 +1865,9 @@ function AgentDrawer({
                     initial={agent.sensors}
                     sensorsVersion={agent.sensorsVersion}
                     groupNames={groupNames}
-                    onDone={() => {
+                    onDone={(saved) => {
                       setEditingSensors(false);
+                      setSavedVersion(saved);
                       onChanged();
                     }}
                   />

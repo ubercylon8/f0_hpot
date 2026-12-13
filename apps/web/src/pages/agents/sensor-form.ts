@@ -9,6 +9,7 @@
 import {
   DECOY_FILE_LIMITS,
   FILE_SERVING_SENSOR_KINDS,
+  PERSONA_OS,
   WINLOG_MAX_ACCOUNTS,
   decoyFilesSchema,
   isDirectoryTokenType,
@@ -55,17 +56,10 @@ export const SENSOR_FIELDS: Record<SensorKind, readonly SensorField[]> = {
  */
 export const FILE_KINDS: ReadonlySet<string> = new Set(FILE_SERVING_SENSOR_KINDS);
 
-// Server personas the agent ships (agent/internal/sensors/persona.go is the
-// authority). An id the agent does not know falls back to its default and is
-// logged, so a stale entry here costs a missing menu option, never a dead
-// sensor. Deliberately not shared via packages/shared: a list that degrades
-// when it drifts beats one that lies.
-export const SENSOR_PERSONAS = [
-  "windows-server-2019",
-  "windows-server-2022",
-  "windows-11",
-  "samba-ubuntu-2204",
-] as const;
+// Server personas the agent ships: the shared PERSONA_OS, held to
+// agent/internal/sensors/persona.go by a test on each side
+// (packages/shared/test-vectors/personas.json).
+export const SENSOR_PERSONAS: readonly string[] = Object.keys(PERSONA_OS);
 
 /** Sensor kinds whose advertised server identity (persona, domain) is configurable. */
 export const IDENTITY_KINDS = new Set(["smb", "rdp"]);

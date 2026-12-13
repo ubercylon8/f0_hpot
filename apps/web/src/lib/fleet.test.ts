@@ -15,7 +15,11 @@ import {
   approvalLabel,
   bootstrapApprovalText,
   clashIssues,
+  editorCurrent,
   editorKinds,
+  REFUSED_AGENTS_NAMED_MAX,
+  refusedAgentIds,
+  refusedAgentsText,
   enrolledWithLabel,
   groupSensorsSummary,
   memberRefusalLines,
@@ -116,6 +120,19 @@ describe("approvalLabel", () => {
   });
 });
 
+describe("editorCurrent", () => {
+  it("opens an editor again only once the page has read the version a save answered", () => {
+    // Saved at 5, the page still holds 4: its rows are those the save replaced.
+    expect(editorCurrent(4, 5)).toBe(false);
+    expect(editorCurrent(5, 5)).toBe(true);
+    // Someone saved again since: the page holds a later version still.
+    expect(editorCurrent(6, 5)).toBe(true);
+    // No save to wait for, or an older API that keeps no version.
+    expect(editorCurrent(4, null)).toBe(true);
+    expect(editorCurrent(undefined, 5)).toBe(true);
+  });
+});
+
 describe("sensorsChangedText", () => {
   it("is the pinned sentence", () => {
     expect(sensorsChangedText(4)).toBe(
@@ -142,6 +159,26 @@ describe("bootstrapApprovalText", () => {
     expect(bootstrapApprovalText("required")).toBe(
       "Agents it enrolls wait for approval on this page (F0_ENROLL_APPROVAL=required).",
     );
+  });
+});
+
+describe("refused agents of a member add", () => {
+  it("reads the ids a 404 agent_not_found or 409 agent_in_group names, strings only", () => {
+    expect(refusedAgentIds({ error: "agent_in_group", agents: ["agt_1", 7, null, "agt_2"] })).toEqual(["agt_1", "agt_2"]);
+    expect(refusedAgentIds({ error: "agent_not_found" })).toEqual([]);
+    expect(refusedAgentIds({ agents: "agt_1" })).toEqual([]);
+  });
+
+  it("names each by host name when known, else by id, at most 5, then how many more", () => {
+    const hosts = new Map([
+      ["agt_1", "host-1"],
+      ["agt_2", "h".repeat(70)],
+    ]);
+    expect(refusedAgentsText(["agt_1", "agt_gone"], hosts)).toBe("host-1, agt_gone");
+    expect(refusedAgentsText(["agt_2"], hosts)).toBe(`${"h".repeat(64)}…`);
+    expect(REFUSED_AGENTS_NAMED_MAX).toBe(5);
+    const many = Array.from({ length: 8 }, (_, i) => `agt_x${i}`);
+    expect(refusedAgentsText(many, hosts)).toBe("agt_x0, agt_x1, agt_x2, agt_x3, agt_x4 and 3 more");
   });
 });
 

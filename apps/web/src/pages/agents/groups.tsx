@@ -27,6 +27,9 @@ import { usePoll } from "@/lib/use-poll";
 import { Can, useSession } from "@/lib/session";
 import { InertText, inertString } from "@/lib/inert-text";
 import {
+  editorCurrent,
+  refusedAgentIds,
+  refusedAgentsText,
   GROUP_CARRIES_SENSORS_ONLY,
   GROUP_REMOVE_WORDS,
   groupSensorsSummary,
@@ -268,6 +271,8 @@ function GroupView({
     }
   });
   const [editing, setEditing] = useState(false);
+  // The version the last profile save answered: the editor opens again once the page has read it (editorCurrent).
+  const [savedVersion, setSavedVersion] = useState<number | null>(null);
   const [adding, setAdding] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   // A refusal per member, in the API's words, on its row.
@@ -377,7 +382,13 @@ function GroupView({
             </CardDescription>
           </div>
           <Can permission="agents:write">
-            <Button variant="outline" size="sm" onClick={() => setEditing(!editing)}>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setEditing(!editing)}
+              disabled={!editing && !editorCurrent(group.version, savedVersion)}
+              title={!editing && !editorCurrent(group.version, savedVersion) ? "Reading the saved group…" : undefined}
+            >
               {editing ? "close editor" : "edit group"}
             </Button>
           </Can>
@@ -405,8 +416,9 @@ function GroupView({
           {editing && canWrite && (
             <GroupEditor
               group={group}
-              onDone={() => {
+              onDone={(saved) => {
                 setEditing(false);
+                setSavedVersion(saved);
                 changed();
                 onAgentsChanged();
               }}
@@ -535,7 +547,7 @@ function GroupView({
 }
 
 /** The group's name, description and profile, saved together from the group's version. */
-function GroupEditor({ group, onDone }: { group: AgentGroup; onDone: () => void }) {
+function GroupEditor({ group, onDone }: { group: AgentGroup; onDone: (savedVersion: number | null) => void }) {
   const [name, setName] = useState(group.name);
   const [description, setDescription] = useState(group.description ?? "");
   const base = useId();
@@ -599,18 +611,34 @@ function AddMembersDialog({
   const [busy, setBusy] = useState(false);
   const [refusal, setRefusal] = useState<string | null>(null);
   const [membersRefused, setMembersRefused] = useState<MemberRefusedError | null>(null);
+  // Bumped to read the agents again (after a refusal that named agents the list showed wrongly).
+  const [reads, setReads] = useState(0);
 
+  // Opened: a fresh start.
   useEffect(() => {
     if (!open) return;
     setAgents(null);
+    setUnreadable(null);
     setFilter("");
     setChosen(new Set());
     setRefusal(null);
     setMembersRefused(null);
+  }, [open]);
+
+  // The agents in no group: read on open and again when asked. A ticked
+  // agent no longer in the list (it joined a group, it was retired) is unticked.
+  useEffect(() => {
+    if (!open) return;
     let live = true;
     api
       .listAgentSummaries()
-      .then((rows) => live && setAgents(rows.filter((a) => a.groupId === null)))
+      .then((rows) => {
+        if (!live) return;
+        const free = rows.filter((a) => a.groupId === null);
+        setUnreadable(null);
+        setAgents(free);
+        setChosen((cur) => new Set([...cur].filter((id) => free.some((a) => a.id === id))));
+      })
       .catch((err: unknown) => {
         if (!live) return;
         setUnreadable(errorText(err));
@@ -619,7 +647,7 @@ function AddMembersDialog({
     return () => {
       live = false;
     };
-  }, [open]);
+  }, [open, reads]);
 
   const free = Array.isArray(agents) ? agents : [];
   const needle = filter.trim().toLowerCase();
@@ -647,9 +675,15 @@ function AddMembersDialog({
       onOpenChange(false);
       onAdded();
     } catch (err) {
-      // Nothing was added; the choice stays.
+      // Nothing was added; the choice stays, but for the agents the refusal names.
       if (err instanceof MemberRefusedError) setMembersRefused(err);
-      else setRefusal(errorText(err)); // agent_in_group, agent_not_found, profile_token_invalid: the API's words.
+      else if (err instanceof ApiError && (err.code === "agent_in_group" || err.code === "agent_not_found")) {
+        // An agent that joined another group or was retired since the list was read: named, unticked, and the list read again.
+        const ids = refusedAgentIds(err.body);
+        setRefusal(ids.length > 0 ? `${err.detail}: ${refusedAgentsText(ids, new Map(free.map((a) => [a.id, a.hostname])))}` : err.detail);
+        setChosen((cur) => new Set([...cur].filter((id) => !ids.includes(id))));
+        setReads((n) => n + 1);
+      } else setRefusal(errorText(err)); // profile_token_invalid and the rest: the API's words.
     } finally {
       setBusy(false);
     }

@@ -172,9 +172,17 @@ export class SensorsChangedError extends ApiError {
  * changed on any member. `members` are the refused members the API named
  * (at most 20; its message counts them all), each with its reason.
  */
+/**
+ * A refused member as the console reads it: the shared shape with any error
+ * code, so a member refused for a reason a newer API adds is still listed
+ * (the console shows the API's words, never the code).
+ */
+const shownMemberRefusalSchema = memberRefusalSchema.extend({ error: z.string() });
+export type ShownMemberRefusal = z.infer<typeof shownMemberRefusalSchema>;
+
 export class MemberRefusedError extends ApiError {
-  readonly members: readonly MemberRefusal[];
-  constructor(message: string, members: readonly MemberRefusal[], body: Readonly<Record<string, unknown>>) {
+  readonly members: readonly ShownMemberRefusal[];
+  constructor(message: string, members: readonly ShownMemberRefusal[], body: Readonly<Record<string, unknown>>) {
     super(409, message, "member_refused", null, body);
     this.name = "MemberRefusedError";
     this.members = members;
@@ -183,8 +191,9 @@ export class MemberRefusedError extends ApiError {
 
 /**
  * `err` as the group routes' refusals are told apart: 409 member_refused as
- * MemberRefusedError (with each named member it can read: one of another
- * shape is left out, the message still counts it), 409 sensors_changed
+ * MemberRefusedError (with each named member it can read, whatever its
+ * error code: one of another shape is left out, the message still counts
+ * it), 409 sensors_changed
  * with the group's current `version` as SensorsChangedError; anything else
  * as it came.
  */
@@ -193,7 +202,7 @@ function groupRefusal(err: unknown): unknown {
   if (err.code === "member_refused") {
     const listed = err.body["members"];
     const members = (Array.isArray(listed) ? listed : []).flatMap((m: unknown) => {
-      const one = memberRefusalSchema.safeParse(m);
+      const one = shownMemberRefusalSchema.safeParse(m);
       return one.success ? [one.data] : [];
     });
     return new MemberRefusedError(err.detail, members, err.body);

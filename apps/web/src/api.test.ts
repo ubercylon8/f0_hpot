@@ -473,6 +473,12 @@ describe("agent groups", () => {
     expect(err).toBeInstanceOf(MemberRefusedError);
     expect((err as MemberRefusedError).members).toEqual([refused(1)]);
 
+    // A member refused for a reason a newer API adds is still listed, in the API's words.
+    const newer = { ...refused(2), error: "a_newer_rule", message: "a reason this console has no code for" };
+    stubAnswer(409, { error: "member_refused", message: "2 member(s) would break a rule; nothing was changed", members: [refused(1), newer] });
+    const later = await api.addGroupMembers("agg_abcdefabcdef", ["agt_1", "agt_2"]).catch((e: unknown) => e);
+    expect((later as MemberRefusedError).members).toEqual([refused(1), newer]);
+
     stubAnswer(409, { error: "agent_in_group", message: "1 agent(s) are in another group", agents: ["agt_1"] });
     const other = await api.addGroupMembers("agg_abcdefabcdef", ["agt_1"]).catch((e: unknown) => e);
     expect(other).toBeInstanceOf(ApiError);

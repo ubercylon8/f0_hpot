@@ -125,6 +125,18 @@ export function sensorsChangedText(current: number): string {
 }
 
 /** The name the API gives the F0_ENROLLMENT_TOKEN token (agents.enrolled_via `bootstrap`). */
+/**
+ * Whether a sensor editor may open on the rows the page holds at version
+ * `loaded`, after a save answered `saved`: once the page has read the saved
+ * version or a later one. Opened before, it would start from the rows the
+ * save replaced and be refused 409 sensors_changed. `saved` null: no save
+ * to wait for (none yet, or an answer without a version); `loaded`
+ * undefined: an older API that keeps no version.
+ */
+export function editorCurrent(loaded: number | undefined, saved: number | null): boolean {
+  return saved === null || loaded === undefined || loaded >= saved;
+}
+
 export const BOOTSTRAP_LABEL = "bootstrap enrollment token";
 
 /**
@@ -158,7 +170,7 @@ const HOST_IN_LINE_MAX = 64;
  * member: its host name (cut at 64 characters) and the API's words; past
  * 20, how many more.
  */
-export function memberRefusalLines(r: readonly MemberRefusal[]): string[] {
+export function memberRefusalLines<T extends Pick<MemberRefusal, "hostname" | "message">>(r: readonly T[]): string[] {
   const lines = r.slice(0, MEMBER_REFUSAL_LINES_MAX).map((m) => {
     const host = [...m.hostname];
     const name = host.length > HOST_IN_LINE_MAX ? `${host.slice(0, HOST_IN_LINE_MAX).join("")}…` : m.hostname;
@@ -166,6 +178,31 @@ export function memberRefusalLines(r: readonly MemberRefusal[]): string[] {
   });
   if (r.length > MEMBER_REFUSAL_LINES_MAX) lines.push(`and ${r.length - MEMBER_REFUSAL_LINES_MAX} more`);
   return lines;
+}
+
+/** The most agents a member-add refusal names; the rest are counted. */
+export const REFUSED_AGENTS_NAMED_MAX = 5;
+
+/** The agent ids a 404 agent_not_found or 409 agent_in_group names in its `agents` field: strings only. */
+export function refusedAgentIds(body: Readonly<Record<string, unknown>>): string[] {
+  const listed = body["agents"];
+  return Array.isArray(listed) ? listed.filter((a): a is string => typeof a === "string") : [];
+}
+
+/**
+ * The agents a member add was refused for, in words: each by its host name
+ * (cut at 64 characters) when the page knows it, else by its id (an agent
+ * retired meanwhile); past 5, how many more.
+ */
+export function refusedAgentsText(ids: readonly string[], hostnames: ReadonlyMap<string, string>): string {
+  const named = ids.slice(0, REFUSED_AGENTS_NAMED_MAX).map((id) => {
+    const host = hostnames.get(id);
+    if (host === undefined) return id;
+    const chars = [...host];
+    return chars.length > HOST_IN_LINE_MAX ? `${chars.slice(0, HOST_IN_LINE_MAX).join("")}…` : host;
+  });
+  const more = ids.length - named.length;
+  return more > 0 ? `${named.join(", ")} and ${more} more` : named.join(", ");
 }
 
 /** Whose sensors the editor holds: an agent's own, or a group's profile. */

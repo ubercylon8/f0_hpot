@@ -3,7 +3,7 @@
 
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
-import { mergeSensorConfig, personaConflict, type HostSensor } from "@f0/deception-shared";
+import { DEFAULT_PERSONA, mergeSensorConfig, personaConflict, type HostSensor } from "@f0/deception-shared";
 import { toast } from "sonner";
 import {
   api,
@@ -188,7 +188,8 @@ export function SensorEditor(
     groupNames: ReadonlyMap<string, string>;
     /** The kinds offered for a row (editorKinds of the mode by default); a row that holds another keeps it. */
     kinds?: readonly string[];
-    onDone: () => void;
+    /** After a save: the version it answered (null when the answer has none), which the page waits to read before editing again. */
+    onDone: (savedVersion: number | null) => void;
   } & EditorTarget,
 ) {
   const { initial, groupNames, onDone } = props;
@@ -297,10 +298,10 @@ export function SensorEditor(
     return fresh === undefined ? null : { sensors: fresh.sensors, version: fresh.sensorsVersion };
   }
 
-  /** Save the rows: the agent's own sensors, or the group's profile with its name and description. Answers what to say. */
-  async function send(sensors: SensorSave[]): Promise<string> {
+  /** Save the rows: the agent's own sensors, or the group's profile with its name and description. Answers what to say and the version saved. */
+  async function send(sensors: SensorSave[]): Promise<{ said: string; version: number | null }> {
     if (props.mode === "group") {
-      const { changedMembers } = await api.saveAgentGroup(props.groupId, {
+      const { group: savedGroup, changedMembers } = await api.saveAgentGroup(props.groupId, {
         name: props.fields.name,
         description: props.fields.description,
         sensors,
@@ -308,12 +309,14 @@ export function SensorEditor(
         version: version ?? props.version,
       });
       const n = changedMembers.length;
-      return n === 0
-        ? "Group saved: no member's sensors changed"
-        : `Group saved: ${n} member${n === 1 ? "" : "s"} pick${n === 1 ? "s" : ""} up the change on the next heartbeat`;
+      const said =
+        n === 0
+          ? "Group saved: no member's sensors changed"
+          : `Group saved: ${n} member${n === 1 ? "" : "s"} pick${n === 1 ? "s" : ""} up the change on the next heartbeat`;
+      return { said, version: savedGroup.version };
     }
-    await api.setAgentSensors(props.agentId, sensors, version);
-    return "Sensor config deployed — agent picks it up on next heartbeat";
+    const { sensorsVersion } = await api.setAgentSensors(props.agentId, sensors, version);
+    return { said: "Sensor config deployed — agent picks it up on next heartbeat", version: sensorsVersion };
   }
 
   /** Replace the form with the sensors as the API holds them now (after someone else's save). */
@@ -345,7 +348,7 @@ export function SensorEditor(
     setBusy(true);
     setMembersRefused(null);
     try {
-      const said = await send(
+      const { said, version: savedVersion } = await send(
         rows.map((r) => ({
           // A kept sensor names its id, so the API keeps it, and the agent keeps it running when it is unchanged.
           ...(r.id !== undefined ? { id: r.id } : {}),
@@ -373,7 +376,7 @@ export function SensorEditor(
         })),
       );
       toast.success(said);
-      onDone();
+      onDone(savedVersion);
     } catch (err) {
       // 409 breadcrumb_path: a sensor would use a live breadcrumb's file; the
       // API names the sensor's path field, as a 400 names its field.
@@ -597,7 +600,7 @@ export function SensorEditor(
                       onChange={(e) => update(i, { persona: e.target.value })}
                       className={`${selectClass} h-7 w-48 text-xs`}
                     >
-                      <option value="">windows-server-2019 (default)</option>
+                      <option value="">{DEFAULT_PERSONA} (default)</option>
                       {SENSOR_PERSONAS.map((p) => (
                         <option key={p} value={p}>{p}</option>
                       ))}
