@@ -35,3 +35,6 @@ deploy/Caddyfile
 # disk for the maintainer; their durable content is published in
 # ARCHITECTURE.md and docs/HARDENING-LOG.md.
 docs/internal/
+
+# benchmark databases (scripts/bench): large, regenerated from a seed
+.bench/

@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import { randomBytes } from "node:crypto";
+import type Database from "better-sqlite3";
 import type { FastifyInstance, LightMyRequestResponse } from "fastify";
 import type { Role } from "@f0/deception-shared";
 import { hashApiKey, newApiKey } from "./auth.js";
@@ -37,6 +38,84 @@ export function makeKey(
 }
 
 export const bearer = (key: string) => ({ authorization: `Bearer ${key}` });
+
+type StatementMethod = "all" | "get" | "run" | "iterate";
+const STATEMENT_METHODS: readonly StatementMethod[] = ["all", "get", "run", "iterate"];
+
+/**
+ * Counts, while installed, every execution on `db`'s connection: each call
+ * of all, get, run or iterate on any of its statements, whenever it was
+ * prepared (better-sqlite3's own BEGIN, SAVEPOINT and COMMIT included, so a
+ * transaction counts as two more and a savepoint as two more). The wrap is
+ * on the statements' shared prototype and counts only statements of this
+ * connection. `stop()` removes it and answers the count and each
+ * statement's SQL in the order run.
+ */
+function countOn(db: Db): { stop(): { count: number; sql: string[] } } {
+  const client = (db as unknown as { $client: Database.Database }).$client;
+  const proto = Object.getPrototypeOf(client.prepare("SELECT 1")) as Record<StatementMethod, (...args: unknown[]) => unknown>;
+  const originals = STATEMENT_METHODS.map((m) => [m, proto[m]] as const);
+  const sql: string[] = [];
+  for (const [method, original] of originals) {
+    proto[method] = function (this: Database.Statement, ...args: unknown[]) {
+      if (this.database === client) sql.push(this.source);
+      return original.apply(this, args);
+    };
+  }
+  return {
+    stop() {
+      for (const [method, original] of originals) proto[method] = original;
+      return { count: sql.length, sql };
+    },
+  };
+}
+
+/**
+ * How many SQL statements `run` executes: every call of all, get, run or
+ * iterate on a statement prepared meanwhile, so a statement prepared once
+ * and run per agent counts each run. A statement prepared before `run`
+ * (better-sqlite3's BEGIN and COMMIT among them) is not counted: the reads
+ * alone (coverage.test.ts, COVERAGE_READS).
+ */
+export function statementsOf(db: Db, run: () => void): number {
+  const client = (db as unknown as { $client: Database.Database }).$client;
+  const prepare = client.prepare;
+  let executions = 0;
+  client.prepare = ((source: string) => {
+    const statement = prepare.call(client, source);
+    const counted = statement as unknown as Record<StatementMethod, (...args: unknown[]) => unknown>;
+    for (const method of STATEMENT_METHODS) {
+      const original = counted[method].bind(statement);
+      counted[method] = (...args: unknown[]) => {
+        executions++;
+        return original(...args);
+      };
+    }
+    return statement;
+  }) as typeof client.prepare;
+  try {
+    run();
+  } finally {
+    client.prepare = prepare;
+  }
+  return executions;
+}
+
+/**
+ * Every statement an async `run` (an inject, a worker tick) executes on
+ * `db`, BEGIN, SAVEPOINT and COMMIT included (see countOn), and their SQL
+ * in order. Nothing else may use `db` meanwhile (perf-guards.test.ts).
+ */
+export async function statementsOfAsync(db: Db, run: () => Promise<unknown>): Promise<{ count: number; sql: string[] }> {
+  const counter = countOn(db);
+  try {
+    await run();
+  } catch (err) {
+    counter.stop();
+    throw err;
+  }
+  return counter.stop();
+}
 
 /** The agent's `sensorsVersion` as GET /api/v1/agents?view=summary answers it (`headers`: a console caller's). */
 export async function sensorsVersionOf(app: FastifyInstance, headers: Record<string, string>, agentId: string): Promise<number> {

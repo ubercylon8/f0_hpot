@@ -4,7 +4,6 @@
  */
 import { randomBytes, randomInt } from "node:crypto";
 import { Writable } from "node:stream";
-import type Database from "better-sqlite3";
 import { eq } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -28,7 +27,7 @@ import { abandonBreadcrumb, beginRetire, insertBreadcrumb, setBreadcrumbState } 
 import { newId, newTokenId } from "./ids.js";
 import type { Sealer } from "./sealing.js";
 import { buildServer } from "./server.js";
-import { agentFixture, bearer, makeKey, putSensors, type AgentFixture } from "./test-helpers.js";
+import { agentFixture, bearer, makeKey, putSensors, statementsOf, type AgentFixture } from "./test-helpers.js";
 
 const ENV = ["F0_ADMIN_TOKEN", "F0_INTERNAL_SECRET", "F0_OPEN_MODE", "F0_ENROLLMENT_TOKEN"] as const;
 const saved: Record<string, string | undefined> = {};
@@ -53,7 +52,6 @@ afterEach(async () => {
 });
 
 const quiet = () => new Writable({ write: (_chunk, _enc, done) => done() });
-const clientOf = (db: Db) => (db as unknown as { $client: Database.Database }).$client;
 
 const START = Date.parse("2026-12-13T00:00:00.000Z");
 const PAST = "2026-01-01T00:00:00.000Z";
@@ -99,34 +97,6 @@ const technique = (c: Coverage, id: keyof typeof ATTACK_TECHNIQUES): CoverageTec
   if (t === undefined) throw new Error(`no technique ${id}`);
   return t;
 };
-/**
- * How many SQL statements `run` executes: every call of all, get, run or
- * iterate on a statement prepared meanwhile, so a statement prepared once
- * and run per agent counts each run.
- */
-function statementsOf(db: Db, run: () => void): number {
-  const client = clientOf(db);
-  const prepare = client.prepare;
-  let executions = 0;
-  client.prepare = ((source: string) => {
-    const statement = prepare.call(client, source);
-    const counted = statement as unknown as Record<"all" | "get" | "run" | "iterate", (...args: unknown[]) => unknown>;
-    for (const method of ["all", "get", "run", "iterate"] as const) {
-      const original = counted[method].bind(statement);
-      counted[method] = (...args: unknown[]) => {
-        executions++;
-        return original(...args);
-      };
-    }
-    return statement;
-  }) as typeof client.prepare;
-  try {
-    run();
-  } finally {
-    client.prepare = prepare;
-  }
-  return executions;
-}
 
 const setStatus = (s: Stack, tokenId: string, status: "active" | "paused" | "revoked") =>
   s.app.inject({ method: "PATCH", url: `/api/v1/tokens/${tokenId}/status`, headers: s.admin, payload: { status } });

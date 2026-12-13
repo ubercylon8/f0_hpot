@@ -20,7 +20,8 @@
     "test": "turbo run test",
     "e2e": "node scripts/e2e/pipeline.mjs && node scripts/e2e/security.mjs && node scripts/e2e/honeypots.mjs && node scripts/e2e/breadcrumbs.mjs && node scripts/e2e/cloud.mjs && pnpm run e2e:ui",
     "e2e:cloud": "node scripts/e2e/cloud.mjs",
-    "e2e:ui": "node scripts/e2e/run-ui.mjs"
+    "e2e:ui": "node scripts/e2e/run-ui.mjs",
+    "bench": "node scripts/bench/run.mjs"
   },
   "devDependencies": {
     "playwright": "^1.62.1",

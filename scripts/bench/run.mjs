@@ -1,0 +1,585 @@
+/*
+ * Copyright 2026 The f0_hpot Authors
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * The benchmark runner: starts the API and the gateway from their builds on
+ * a copy of a seeded estate (seed.mjs), drives them as clients would, and
+ * compares what it measured with budgets.json.
+ *
+ *   pnpm build
+ *   node scripts/bench/seed.mjs --size full
+ *   node scripts/bench/run.mjs --db .bench/full.db --suite ingest|reads|workers|growth|heartbeat|all \
+ *     [--json .bench/bench-results.json] [--report-only] [--quick]
+ *
+ * It runs inside a private network namespace (scripts/e2e/netns.mjs: it
+ * starts itself again under `unshare -rnmu`, with only `lo`), and refuses to
+ * run when it cannot make one: everything it starts listens on loopback in
+ * that namespace and nothing outside can reach it. Each suite starts from a
+ * fresh copy of the estate (a reflink on btrfs and XFS), so the estate stays
+ * as seeded; the copy, the processes, the logs and the temp directory are
+ * removed however the run ends.
+ *
+ * Suites (README.md says what each measures and how):
+ *   ingest     steady 100/s for 60 s; a ramp to the highest rate whose events
+ *              are all recorded; a flood of 2,000/s on one token beside 1/s on
+ *              20 others and one `critical`, with console reads during it
+ *   reads      the hot read routes, sequentially, paced under the API's
+ *              300-a-minute limit per address
+ *   workers    the API's CPU while idle (60 s), and at 100 events/s
+ *   growth     database bytes per incident ingested through the gateway
+ *   heartbeat  the estate's agents beating every 60 s for two minutes
+ *
+ * --quick shortens every phase (a smoke run of the harness itself; its
+ * numbers are not a baseline). Exit: 0 when every budget measured held (or
+ * --report-only), 1 on a miss, 2 when it cannot run.
+ */
+import { readFileSync, writeFileSync } from "node:fs";
+import { cpus, totalmem } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { enterPrivateNetns } from "../e2e/netns.mjs";
+import { agentKeyFor, prng } from "./lib/estate.mjs";
+import { BENCH_DIR, Database, estateFileOf, fsTypeOf, loadApi, parseArgs, requireBuilt, warnIfTmpfs } from "./lib/api-modules.mjs";
+import { startBench } from "./lib/bench-stack.mjs";
+import { BASE_DOMAIN, Load, sourceAddress } from "./lib/load.mjs";
+import { cpuMeter, rssMiB, sleep, summary } from "./lib/stats.mjs";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const SUITES = ["ingest", "reads", "workers", "growth", "heartbeat"];
+const argv = process.argv.slice(2);
+let args;
+try {
+  args = parseArgs(argv, { db: "value", suite: "value", json: "value", "report-only": "flag", quick: "flag" });
+} catch (err) {
+  console.error(err.message);
+  process.exit(2);
+}
+if (!args.db || !args.suite || !(args.suite === "all" || SUITES.includes(args.suite))) {
+  console.error(`usage: run.mjs --db <file> --suite ${SUITES.join("|")}|all [--json out.json] [--report-only] [--quick]`);
+  process.exit(2);
+}
+const dbPath = resolve(args.db);
+let estate;
+try {
+  estate = JSON.parse(readFileSync(estateFileOf(dbPath), "utf8"));
+} catch {
+  console.error(`${estateFileOf(dbPath)} not found: seed the estate with scripts/bench/seed.mjs first`);
+  process.exit(2);
+}
+requireBuilt();
+
+// Everything below runs in the namespace (this process again, under unshare).
+await enterPrivateNetns({ script: fileURLToPath(import.meta.url), args: argv, hostName: "f0-bench", allowHostNet: false });
+
+const QUICK = Boolean(args.quick);
+const T = (full, quick) => (QUICK ? quick : full);
+const RUN = `r${Date.now().toString(36)}`;
+const log = (m) => console.log(`[${new Date().toISOString().slice(11, 19)}] ${m}`);
+warnIfTmpfs(dbPath);
+
+const budgets = JSON.parse(readFileSync(join(HERE, "budgets.json"), "utf8")).budgets;
+const results = {
+  run: RUN,
+  at: new Date().toISOString(),
+  quick: QUICK,
+  machine: {
+    cpu: cpus()[0]?.model ?? "unknown",
+    logicalCores: cpus().length,
+    memoryGiB: Math.round(totalmem() / 2 ** 30),
+    dbFileSystem: fsTypeOf(dbPath),
+    node: process.version,
+  },
+  estate: { size: estate.size, seed: estate.seed, anchor: estate.anchor, counts: estate.counts, bytes: estate.bytes },
+  suites: {},
+};
+
+/** The gateway tokens the load uses: pixel URLs and DNS names of active tokens (no API lookup on either path). */
+function loadTokens(path) {
+  const db = new Database(path, { readonly: true });
+  try {
+    const of = (types) =>
+      db
+        .prepare(`SELECT id FROM tokens WHERE status = 'active' AND type IN (${types.map(() => "?").join(",")}) ORDER BY id`)
+        .all(...types)
+        .map((r) => r.id);
+    return { pixel: of(["web_bug", "word_doc", "excel_doc", "pdf_doc"]), dns: of(["dns", "windows_folder"]) };
+  } finally {
+    db.close();
+  }
+}
+
+/** A mixed event: 70 % a pixel fetch, 30 % a DNS query, on a token drawn from the pools, from one of `sources` sources. */
+function mixedSender(load, pools, r, group, sources = 64, sourceBase = 0) {
+  return () => {
+    const source = sourceAddress(sourceBase + r.int(sources));
+    if (r.chance(0.7) || pools.dns.length === 0) return load.http(r.pick(pools.pixel), source, group);
+    return load.dns(r.pick(pools.dns), source, group);
+  };
+}
+
+const latencies = (list) => list.filter((e) => e.visibleAt !== undefined).map((e) => e.visibleAt - e.sentAt);
+
+async function withStack(name, fn, opts = {}) {
+  log(`${name}: starting the API${opts.gateway === false ? "" : " and the gateway"} on a copy of ${dbPath}`);
+  const stack = await startBench(dbPath, { ...opts, log });
+  log(`${name}: up (the API took ${stack.apiStartMs} ms to answer)`);
+  try {
+    return await fn(stack);
+  } finally {
+    await stack.stop();
+  }
+}
+
+// ---------------------------------------------------------------- ingest
+
+async function suiteIngest() {
+  return withStack("ingest", async (stack) => {
+    const pools = loadTokens(stack.runDb);
+    const load = new Load({ gateway: stack.gateway, run: RUN, dbPath: stack.runDb, fromRowid: stack.maxRowid() });
+    const r = prng(42);
+    const out = { pollMs: load.pollMs, tokens: { pixel: pools.pixel.length, dns: pools.dns.length } };
+    try {
+      // Steady: latency at 100/s.
+      await sleep(5_000);
+      const steadySeconds = T(60, 15);
+      log(`ingest: steady 100/s for ${steadySeconds} s`);
+      const cpu = cpuMeter(stack.apiPid);
+      const steadyRate = await load.atRate({ rate: 100, seconds: steadySeconds, send: mixedSender(load, pools, r, "steady") });
+      const missing = await load.drain("steady", 30_000);
+      out.steady = { ...steadyRate, apiCpuPercent: cpu.read(), ...load.tally("steady"), stillMissingAfterDrain: missing, latencyMs: summary(latencies(load.of("steady"))) };
+      log(`ingest: steady p95 ${out.steady.latencyMs.p95} ms, recorded ${out.steady.recorded}/${out.steady.accepted}`);
+
+      // Ramp: the highest offered rate whose events are all recorded by the step's end + 5 s.
+      const steps = [100, 200, 300, 400, 500, 600, 800, 1000, 1250, 1500, 2000, 2500, 3000];
+      const stepSeconds = T(15, 5);
+      out.ramp = { stepSeconds, steps: [], maxSustainedPerSecond: 0 };
+      for (const rate of steps) {
+        const group = `ramp-${rate}`;
+        log(`ingest: ramp step ${rate}/s for ${stepSeconds} s`);
+        const cpuStep = cpuMeter(stack.apiPid);
+        const sent = await load.atRate({ rate, seconds: stepSeconds, send: mixedSender(load, pools, r, group, 256, 1_000) });
+        const left = await load.drain(group, 5_000);
+        const t = load.tally(group);
+        const list = load.of(group).filter((e) => e.visibleAt !== undefined);
+        const first = Math.min(...list.map((e) => e.sentAt));
+        const last = Math.max(...list.map((e) => e.visibleAt));
+        const step = {
+          offered: rate,
+          ...sent,
+          ...t,
+          leftAfter5s: left,
+          committedPerSecond: list.length > 0 ? Math.round(list.length / ((last - first) / 1000)) : 0,
+          apiCpuPercent: cpuStep.read(),
+          latencyMs: summary(latencies(load.of(group))),
+        };
+        // Sustained: the generator kept the rate, the API committed at it (from the first send to the
+        // last commit), and nothing was left 5 s after the step.
+        const sustained =
+          left === 0 && t.notAccepted === 0 && sent.skipped === 0 && sent.achievedPerSecond >= rate * 0.95 && step.committedPerSecond >= rate * 0.95;
+        step.sustained = sustained;
+        out.ramp.steps.push(step);
+        log(`ingest: ramp ${rate}/s: achieved ${sent.achievedPerSecond}/s, committed ${step.committedPerSecond}/s, left after 5 s ${left}, p95 ${step.latencyMs.p95} ms${sustained ? "" : " (not sustained)"}`);
+        if (!sustained) break;
+        out.ramp.maxSustainedPerSecond = rate;
+      }
+      // Every event the gateway took during the ramp must end up recorded (it retries for up to its backoff).
+      log("ingest: waiting up to 90 s for the ramp's backlog to drain");
+      for (const s of out.ramp.steps) await load.drain(`ramp-${s.offered}`, 90_000);
+      const all = out.ramp.steps.map((s) => load.tally(`ramp-${s.offered}`));
+      out.ramp.accepted = all.reduce((n, t) => n + t.accepted, 0);
+      out.ramp.recorded = all.reduce((n, t) => n + t.recorded, 0);
+      out.ramp.shortfall = out.ramp.accepted - out.ramp.recorded;
+      out.ramp.distinctEventIds = all.reduce((n, t) => n + t.distinctEventIds, 0);
+      out.ramp.gateway = await gatewayStatus(stack);
+      log(`ingest: ramp max sustained ${out.ramp.maxSustainedPerSecond}/s; ${out.ramp.recorded} of ${out.ramp.accepted} accepted events recorded`);
+      await sleep(5_000);
+
+      // Flood: 2,000/s on one token, 1/s on 20 others, one critical, console reads.
+      const floodSeconds = T(30, 10);
+      const floodToken = pools.pixel[0];
+      const others = [...pools.pixel.slice(1, 11), ...pools.dns.slice(0, 10)];
+      log(`ingest: flood 2,000/s on one token for ${floodSeconds} s, 1/s on ${others.length} others, one critical`);
+      const reads = [];
+      let reading = true;
+      const readLoop = (async () => {
+        const routes = HOT_READS.filter((x) => x.hot);
+        for (let i = 0; reading; i++) {
+          const route = routes[i % routes.length];
+          const res = await stack.call(route.path, { localAddress: "127.3.0.1" });
+          reads.push({ name: route.name, ms: res.ms, status: res.status });
+          await sleep(500);
+        }
+      })();
+      const droppedBefore = (await gatewayStatus(stack))?.dropped ?? 0;
+      const floodSource = sourceAddress(30_000);
+      const trickles = others.map((tokenId, i) =>
+        load.atRate({
+          rate: 1,
+          seconds: floodSeconds,
+          send: () => (pools.dns.includes(tokenId) ? load.dns(tokenId, sourceAddress(31_000 + i), "flood-other") : load.http(tokenId, sourceAddress(31_000 + i), "flood-other")),
+        }),
+      );
+      const critical = (async () => {
+        await sleep((floodSeconds * 1000) / 3);
+        return stack.armedAws ? sendCritical(load, stack) : null;
+      })();
+      const flood = await load.atRate({ rate: 2_000, seconds: floodSeconds, send: () => load.http(floodToken, floodSource, "flood"), maxInFlight: 4_000 });
+      await Promise.all(trickles);
+      const criticalEvent = await critical;
+      reading = false;
+      await readLoop;
+      await load.drain("flood-other", 30_000);
+      await load.drain("flood-critical", 30_000);
+      await load.drain("flood", 60_000);
+      // The gateway reports its counters every 30 s: wait for a report after the flood.
+      await sleep(31_000);
+      const otherLat = latencies(load.of("flood-other"));
+      out.flood = {
+        seconds: floodSeconds,
+        flood: { ...flood, ...load.tally("flood"), latencyMs: summary(latencies(load.of("flood"))) },
+        otherTokens: { ...load.tally("flood-other"), latencyMs: summary(otherLat) },
+        otherTokensMs: { max: otherLat.length > 0 ? Math.round(Math.max(...otherLat)) : null },
+        critical: criticalEvent
+          ? { status: criticalEvent.status, severity: criticalEvent.severity ?? null, recorded: criticalEvent.visibleAt !== undefined }
+          : { skipped: "the estate has no armed AWS key decoy" },
+        criticalMs: criticalEvent?.visibleAt !== undefined ? Math.round(criticalEvent.visibleAt - criticalEvent.sentAt) : null,
+        readsMs: summary(reads.filter((x) => x.status === 200).map((x) => x.ms)),
+        readStatuses: countBy(reads.map((x) => x.status)),
+        gateway: await gatewayStatus(stack),
+      };
+      out.flood.droppedByGateway = (out.flood.gateway?.dropped ?? 0) - droppedBefore;
+      log(
+        `ingest: flood recorded ${out.flood.flood.recorded}/${out.flood.flood.accepted} (the gateway dropped ${out.flood.droppedByGateway}); others max ${out.flood.otherTokensMs.max} ms; ` +
+          `critical ${out.flood.criticalMs} ms (${out.flood.critical.severity ?? "?"}); reads p95 ${out.flood.readsMs.p95} ms`,
+      );
+      out.apiRssMiB = rssMiB(stack.apiPid);
+      out.gatewayRssMiB = rssMiB(stack.gatewayPid);
+      out.sinkReceived = stack.sink.received;
+      if (load.pollError) out.pollError = load.pollError;
+      return out;
+    } finally {
+      await load.close();
+    }
+  });
+}
+
+/** A CloudTrail call with the armed key, posted to the gateway with the ingest secret: the API's `critical` key_used. */
+async function sendCritical(load, stack) {
+  const http = await import("node:http");
+  const fixture = JSON.parse(readFileSync(join(HERE, "../../packages/shared/test-vectors/cloud-events/aws-cloudtrail-api-call.json"), "utf8"));
+  const now = new Date().toISOString().replace(/\.\d+Z$/, "Z");
+  fixture.time = now;
+  fixture.detail.eventTime = now;
+  fixture.detail.eventID = `f0bench-${RUN}`;
+  fixture.detail.sourceIPAddress = "203.0.113.10";
+  fixture.detail.userIdentity.accessKeyId = stack.armedAws.keyId;
+  const body = Buffer.from(JSON.stringify(fixture));
+  const tag = load.newTag();
+  const e = { kind: "cloud", tokenId: stack.armedAws.tokenId, group: "flood-critical", sentAt: performance.timeOrigin + performance.now() };
+  load.events.set(tag, e);
+  await new Promise((done) => {
+    const req = http.request(
+      {
+        host: "127.0.0.1",
+        port: stack.gateway.httpPort,
+        method: "POST",
+        path: `/${stack.armedAws.tokenId}/aws`,
+        agent: false,
+        localAddress: sourceAddress(32_000),
+        headers: {
+          host: BASE_DOMAIN,
+          "content-type": "application/json",
+          "content-length": String(body.length),
+          "user-agent": `f0-bench/${RUN}/${tag}`,
+          "x-api-key": stack.armedAws.ingestSecret,
+        },
+      },
+      (res) => {
+        res.resume();
+        res.on("end", () => {
+          e.status = res.statusCode;
+          done();
+        });
+      },
+    );
+    req.on("error", () => {
+      e.status = 0;
+      done();
+    });
+    req.end(body);
+  });
+  // The gateway answers a cloud post with 200 or 204; either is "taken".
+  if (e.status >= 200 && e.status < 300) e.status = 200;
+  return e;
+}
+
+async function gatewayStatus(stack) {
+  // The gateway reports its queue every 30 s; this is its last report.
+  const res = await stack.call("/api/v1/status");
+  try {
+    return JSON.parse(res.text).pipeline?.gateway ?? null;
+  } catch {
+    return null;
+  }
+}
+
+const countBy = (xs) => xs.reduce((m, x) => ((m[x] = (m[x] ?? 0) + 1), m), {});
+
+// ---------------------------------------------------------------- reads
+
+/** The hot read routes (spec §4), and some informative ones. `hot`: under the p95 budget. */
+const HOT_READS = [
+  { name: "GET /tokens (a page of 100)", path: "/api/v1/tokens?limit=100", hot: true },
+  { name: "GET /incidents (a page of 200)", path: "/api/v1/incidents", hot: true },
+  { name: "GET /incident-groups", path: "/api/v1/incident-groups", hot: true },
+  { name: "GET /agents?view=summary", path: "/api/v1/agents?view=summary", hot: true },
+  { name: "GET /stats", path: "/api/v1/stats", hot: true },
+  { name: "GET /coverage", path: "/api/v1/coverage", hot: true },
+  { name: "GET /known-networks (sources)", path: "/api/v1/known-networks", hot: true },
+  { name: "GET /suppressions (sources)", path: "/api/v1/suppressions", hot: true },
+  { name: "GET /status", path: "/api/v1/status", hot: false },
+  { name: "GET /tokens (legacy, unpaged)", path: "/api/v1/tokens", hot: false },
+  { name: "GET /agents (full)", path: "/api/v1/agents", hot: false },
+  { name: "GET /incidents?severity=high", path: "/api/v1/incidents?severity=high", hot: false },
+  { name: "GET /incidents?q=… (search)", path: "/api/v1/incidents?q=nothing-matches-this", hot: false },
+];
+
+async function suiteReads() {
+  return withStack(
+    "reads",
+    async (stack) => {
+      await sleep(5_000);
+      const samples = T(30, 6);
+      // 300 a minute per address is the API's limit for a key: 4 a second stays under it.
+      const pace = 250;
+      const out = { samples, paceMs: pace, routes: {} };
+      for (const route of HOT_READS) {
+        const times = [];
+        let first = null;
+        let bytes = 0;
+        const statuses = {};
+        for (let i = 0; i < samples; i++) {
+          const started = performance.now();
+          const res = await stack.call(route.path);
+          statuses[res.status] = (statuses[res.status] ?? 0) + 1;
+          if (res.status === 200) {
+            if (first === null) first = Math.round(res.ms * 10) / 10;
+            else times.push(res.ms);
+            bytes = res.text.length;
+          }
+          const wait = pace - (performance.now() - started);
+          if (wait > 0) await sleep(wait);
+        }
+        out.routes[route.name] = { hot: route.hot, firstMs: first, ...summary(times), answerBytes: bytes, statuses };
+        log(`reads: ${route.name}: first ${first} ms, p50 ${out.routes[route.name].p50} ms, p95 ${out.routes[route.name].p95} ms, ${bytes} bytes`);
+      }
+      const hot = Object.values(out.routes).filter((x) => x.hot && x.p95 !== null);
+      out.worstHotP95Ms = hot.length > 0 ? Math.max(...hot.map((x) => x.p95)) : null;
+      out.apiRssMiB = rssMiB(stack.apiPid);
+      return out;
+    },
+    { gateway: false },
+  );
+}
+
+// ---------------------------------------------------------------- workers
+
+async function suiteWorkers() {
+  return withStack("workers", async (stack) => {
+    // The first ticks after a start run the hourly and ten-minute jobs; idle is after them.
+    await sleep(15_000);
+    const idleSeconds = T(60, 15);
+    log(`workers: idle for ${idleSeconds} s`);
+    const api = cpuMeter(stack.apiPid);
+    const gw = cpuMeter(stack.gatewayPid);
+    await sleep(idleSeconds * 1000);
+    const out = { idle: { seconds: idleSeconds, apiCpuPercent: api.read(), gatewayCpuPercent: gw.read(), apiRssMiB: rssMiB(stack.apiPid) } };
+    log(`workers: idle API ${out.idle.apiCpuPercent} % of a core, gateway ${out.idle.gatewayCpuPercent} %`);
+    const pools = loadTokens(stack.runDb);
+    const load = new Load({ gateway: stack.gateway, run: RUN, dbPath: stack.runDb, fromRowid: stack.maxRowid() });
+    try {
+      const loadSeconds = T(60, 15);
+      log(`workers: 100 events/s for ${loadSeconds} s`);
+      const apiLoaded = cpuMeter(stack.apiPid);
+      const gwLoaded = cpuMeter(stack.gatewayPid);
+      await load.atRate({ rate: 100, seconds: loadSeconds, send: mixedSender(load, pools, prng(7), "workers") });
+      out.loaded = { seconds: loadSeconds, eventsPerSecond: 100, apiCpuPercent: apiLoaded.read(), gatewayCpuPercent: gwLoaded.read(), apiRssMiB: rssMiB(stack.apiPid) };
+      await load.drain("workers", 30_000);
+      out.loaded.recorded = load.tally("workers");
+      log(`workers: at 100/s API ${out.loaded.apiCpuPercent} % of a core, gateway ${out.loaded.gatewayCpuPercent} %`);
+    } finally {
+      await load.close();
+    }
+    return out;
+  });
+}
+
+// ---------------------------------------------------------------- growth
+
+/** Bytes per table (indexes counted with their table) from SQLite's dbstat. */
+function tableBytes(path) {
+  const db = new Database(path, { readonly: true });
+  try {
+    const owner = new Map(db.prepare("SELECT name, tbl_name FROM sqlite_schema WHERE type IN ('table','index')").all().map((r) => [r.name, r.tbl_name]));
+    const out = {};
+    for (const row of db.prepare("SELECT name, sum(pgsize) AS bytes FROM dbstat GROUP BY name").all()) {
+      const table = owner.get(row.name) ?? row.name;
+      out[table] = (out[table] ?? 0) + row.bytes;
+    }
+    const pages = db.pragma("page_count", { simple: true });
+    const free = db.pragma("freelist_count", { simple: true });
+    const size = db.pragma("page_size", { simple: true });
+    const incidents = db.prepare("SELECT count(*) AS n FROM incidents").get().n;
+    return { tables: out, usedBytes: (pages - free) * size, incidents };
+  } finally {
+    db.close();
+  }
+}
+
+async function suiteGrowth() {
+  return withStack("growth", async (stack) => {
+    await sleep(5_000);
+    const before = tableBytes(stack.runDb);
+    const n = T(20_000, 3_000);
+    const rate = 250;
+    const pools = loadTokens(stack.runDb);
+    const load = new Load({ gateway: stack.gateway, run: RUN, dbPath: stack.runDb, fromRowid: stack.maxRowid() });
+    let t;
+    try {
+      log(`growth: ${n} events through the gateway at ${rate}/s`);
+      await load.atRate({ rate, seconds: n / rate, send: mixedSender(load, pools, prng(11), "growth", 512, 5_000) });
+      await load.drain("growth", 60_000);
+      t = load.tally("growth");
+    } finally {
+      await load.close();
+    }
+    // Let the worker deliver what the events raised, then read the sizes.
+    await sleep(10_000);
+    const after = tableBytes(stack.runDb);
+    const delta = (names) => names.reduce((sum, name) => sum + ((after.tables[name] ?? 0) - (before.tables[name] ?? 0)), 0);
+    const recorded = after.incidents - before.incidents;
+    const kept = delta(["incidents", "incident_groups", "incident_secrets"]);
+    const alertRows = delta(["alerts", "alert_deliveries"]);
+    const out = {
+      eventsSent: t.sent,
+      recorded,
+      byTable: Object.fromEntries(Object.keys(after.tables).map((k) => [k, (after.tables[k] ?? 0) - (before.tables[k] ?? 0)]).filter(([, v]) => v !== 0)),
+      bytesPerIncidentAfterRetention: recorded > 0 ? Math.round(kept / recorded) : null,
+      alertBytesPerIncidentUntilRetention: recorded > 0 ? Math.round(alertRows / recorded) : null,
+      usedBytesPerIncident: recorded > 0 ? Math.round((after.usedBytes - before.usedBytes) / recorded) : null,
+      estate: {
+        incidents: before.incidents,
+        incidentTableBytesPerIncident: Math.round(((before.tables.incidents ?? 0) + (before.tables.incident_groups ?? 0)) / before.incidents),
+        usedBytes: before.usedBytes,
+      },
+    };
+    log(`growth: ${out.bytesPerIncidentAfterRetention} bytes per incident kept, ${out.alertBytesPerIncidentUntilRetention} more in alert rows until their retention`);
+    return out;
+  });
+}
+
+// ---------------------------------------------------------------- heartbeat
+
+async function suiteHeartbeat() {
+  return withStack(
+    "heartbeat",
+    async (stack) => {
+      const api = await loadApi();
+      // The estate's agents and sensors; each agent's key from the estate's seed (estate.mjs agentKeyFor).
+      const db = new Database(stack.runDb, { readonly: true });
+      const rows = db.prepare("SELECT id, agent_key_hash AS h FROM agents WHERE approval = 'approved' ORDER BY id").all();
+      const sensors = db.prepare("SELECT agent_id AS a, id, kind FROM agent_sensors ORDER BY agent_id, id").all();
+      db.close();
+      const byHash = new Map(rows.map((x) => [x.h, x.id]));
+      const keyOf = new Map();
+      for (let i = 0; i < rows.length * 2 && keyOf.size < rows.length; i++) {
+        const key = agentKeyFor(estate.seed, i);
+        const id = byHash.get(api.hashAgentKey(key));
+        if (id) keyOf.set(id, key);
+      }
+      const sensorsOf = new Map();
+      for (const s of sensors) {
+        if (!sensorsOf.has(s.a)) sensorsOf.set(s.a, []);
+        sensorsOf.get(s.a).push({ id: s.id, kind: s.kind, state: "running", panics: 0 });
+      }
+      const agents = rows.filter((x) => keyOf.has(x.id));
+      await sleep(5_000);
+      const interval = 60_000;
+      const windowMs = T(120_000, 60_000);
+      log(`heartbeat: ${agents.length} agents every ${interval / 1000} s for ${windowMs / 1000} s`);
+      const results = [];
+      const cpu = cpuMeter(stack.apiPid);
+      const started = performance.now();
+      await Promise.all(
+        agents.map(async (agent, i) => {
+          // Spread over the interval; 50 agents an address, as hosts behind their own addresses.
+          await sleep((i / agents.length) * interval);
+          const localAddress = `127.2.${Math.floor(i / 50 / 250)}.${(Math.floor(i / 50) % 250) + 1}`;
+          while (performance.now() - started < windowMs) {
+            const t0 = performance.now();
+            const res = await stack.call("/api/v1/agent/heartbeat", {
+              method: "POST",
+              headers: { authorization: `Bearer ${keyOf.get(agent.id)}` },
+              localAddress,
+              body: { agent_id: agent.id, version: "1.4.2", sensors: sensorsOf.get(agent.id) ?? [], decoy_have: [], host_writes: { state: "ok", entries: 3 } },
+            });
+            results.push({ ms: res.ms, status: res.status, bytes: res.text.length });
+            const wait = interval - (performance.now() - t0);
+            if (performance.now() - started + wait >= windowMs) break;
+            await sleep(wait);
+          }
+        }),
+      );
+      const ok = results.filter((x) => x.status === 200);
+      const out = {
+        agents: agents.length,
+        intervalSeconds: interval / 1000,
+        windowSeconds: Math.round((performance.now() - started) / 1000),
+        beats: results.length,
+        statuses: countBy(results.map((x) => x.status)),
+        apiCpuPercent: cpu.read(),
+        latencyMs: summary(ok.map((x) => x.ms)),
+        answerBytes: ok.length > 0 ? Math.round(ok.reduce((n, x) => n + x.bytes, 0) / ok.length) : null,
+        apiRssMiB: rssMiB(stack.apiPid),
+      };
+      log(`heartbeat: API ${out.apiCpuPercent} % of a core; p95 ${out.latencyMs.p95} ms; statuses ${JSON.stringify(out.statuses)}`);
+      return out;
+    },
+    { gateway: false },
+  );
+}
+
+// ---------------------------------------------------------------- run, compare, report
+
+const RUNNERS = { ingest: suiteIngest, reads: suiteReads, workers: suiteWorkers, growth: suiteGrowth, heartbeat: suiteHeartbeat };
+const chosen = args.suite === "all" ? SUITES : [args.suite];
+for (const suite of chosen) {
+  const started = performance.now();
+  results.suites[suite] = await RUNNERS[suite]();
+  results.suites[suite].suiteSeconds = Math.round((performance.now() - started) / 1000);
+}
+
+const valueAt = (path) => path.split(".").reduce((v, k) => (v === null || v === undefined ? undefined : v[k]), results.suites);
+results.budgets = [];
+let missed = 0;
+console.log("\nbudget                     measured       limit      verdict");
+for (const b of budgets) {
+  if (!b.metric || !chosen.includes(b.suite)) continue;
+  const value = valueAt(b.metric);
+  let verdict;
+  if (value === undefined || value === null) verdict = "not measured";
+  else if (b.limit.max !== undefined) verdict = value <= b.limit.max ? "held" : "MISSED";
+  else verdict = value >= b.limit.min ? "held" : "MISSED";
+  if (verdict === "MISSED") missed++;
+  const limit = b.limit.max !== undefined ? `<= ${b.limit.max}` : `>= ${b.limit.min}`;
+  results.budgets.push({ id: b.id, metric: b.metric, value: value ?? null, limit: b.limit, verdict });
+  console.log(`${b.id.padEnd(26)} ${String(value ?? "-").padEnd(14)} ${limit.padEnd(10)} ${verdict}`);
+}
+const jsonPath = resolve(args.json ?? join(BENCH_DIR, "bench-results.json"));
+writeFileSync(jsonPath, `${JSON.stringify(results, null, 2)}\n`);
+console.log(`\nresults: ${jsonPath}${QUICK ? " (--quick: not a baseline)" : ""}`);
+if (missed > 0 && !args["report-only"]) {
+  console.log(`${missed} budget(s) missed`);
+  process.exit(1);
+}
+process.exit(0);
