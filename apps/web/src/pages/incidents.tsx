@@ -10,14 +10,23 @@ import {
   ForbiddenError,
   incidentBreadcrumbOf,
   StepUpRequiredError,
-  type CapturedEntry,
   type Incident,
   type IncidentAlert,
   type IncidentBreadcrumb,
 } from "../api.js";
 import { usePoll } from "@/lib/use-poll";
 import { Can, useSession } from "@/lib/session";
-import { alertStatusLines, CAPTURED_LOST_WORDS, capturedEntries, capturedLine, geoLabel, geoTitle, incidentSummary } from "@/lib/incident";
+import {
+  alertStatusLines,
+  CAPTURED_LOST_WORDS,
+  capturedEntries,
+  capturedEntryState,
+  capturedLine,
+  geoLabel,
+  geoTitle,
+  incidentSummary,
+  revealableEntries,
+} from "@/lib/incident";
 import { cloudIncidentWords, type CloudIncidentWords } from "@/lib/cloud";
 import { InertText, inertString } from "@/lib/inert-text";
 import { SEVERITIES_HIGHEST_FIRST } from "@/lib/severity";
@@ -274,10 +283,7 @@ function CapturedBlock({ incident }: { incident: Incident }) {
     }
   }
 
-  const isExpired = (e: CapturedEntry) => e.expired === true || expiredNow.has(e.name);
-  // A lost entry has no value anywhere: the agent never sent it.
-  const isLost = (e: CapturedEntry) => e.lost === true;
-  const live = entries.filter((e) => !isExpired(e) && !isLost(e));
+  const live = revealableEntries(entries, expiredNow);
   const canReveal = can("credentials:reveal");
   // A session that last confirmed its key over 5 minutes ago is asked for it.
   const stepUp = useStepUp("reveal");
@@ -310,6 +316,7 @@ function CapturedBlock({ incident }: { incident: Incident }) {
       <div className="text-[11px] font-medium uppercase tracking-wider text-faint">Captured</div>
       {entries.map((e) => {
         const value = revealed?.get(e.name);
+        const state = capturedEntryState(e, expiredNow);
         return (
           <div key={e.name} className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
             {/* A long name is cut short here; the raw event below holds all of it. */}
@@ -317,15 +324,15 @@ function CapturedBlock({ incident }: { incident: Incident }) {
               <span className="min-w-0 truncate" title={inertString(e.name)}>
                 <InertText value={e.name} />
               </span>
-              {isLost(e) ? (
+              {state === "lost" ? (
                 <span className="shrink-0">: {CAPTURED_LOST_WORDS}</span>
               ) : (
                 <span className="shrink-0"> captured ({e.length} character{e.length === 1 ? "" : "s"})</span>
               )}
             </span>
-            {isLost(e) ? null : value !== undefined ? (
+            {state === "lost" ? null : value !== undefined ? (
               <RevealedValue value={value} onCopied={() => (copied.current = true)} />
-            ) : isExpired(e) ? (
+            ) : state === "expired" ? (
               revealed ? (
                 <span className="flex min-w-0 max-w-full items-baseline gap-1 text-warning">
                   <span className="min-w-0 truncate">

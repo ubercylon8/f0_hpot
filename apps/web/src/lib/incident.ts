@@ -19,8 +19,12 @@ export function capturedEntries(i: Incident): CapturedEntry[] {
   return out;
 }
 
-/** What a lost entry says: the agent held the value in memory only and lost it before sending it. */
-export const CAPTURED_LOST_WORDS = "not received (the agent restarted before it sent the value)";
+/**
+ * What a lost entry says: the agent held the value in memory only and lost
+ * it before sending it (a restart), or could not hold it (its held values
+ * were full).
+ */
+export const CAPTURED_LOST_WORDS = "not received (the agent restarted or could not hold it)";
 
 /**
  * "password captured (12 characters)": the entry's name and length, never
@@ -29,6 +33,23 @@ export const CAPTURED_LOST_WORDS = "not received (the agent restarted before it 
 export function capturedLine(e: CapturedEntry): string {
   if (e.lost === true) return `${e.name}: ${CAPTURED_LOST_WORDS}`;
   return `${e.name} captured (${e.length} character${e.length === 1 ? "" : "s"})`;
+}
+
+/**
+ * What the console can do with an entry: `lost`, no value exists anywhere
+ * (the agent never sent it; no value slot, never revealed); `expired`, the
+ * retention sweep deleted its value (marked, or the API said so since the
+ * list was read: `expiredNow`); `revealable`, a reveal returns its value.
+ */
+export function capturedEntryState(e: CapturedEntry, expiredNow: ReadonlySet<string> = new Set()): "lost" | "expired" | "revealable" {
+  if (e.lost === true) return "lost";
+  if (e.expired === true || expiredNow.has(e.name)) return "expired";
+  return "revealable";
+}
+
+/** The entries a reveal can return a value for: Reveal is offered only when there is one. */
+export function revealableEntries(entries: readonly CapturedEntry[], expiredNow: ReadonlySet<string> = new Set()): CapturedEntry[] {
+  return entries.filter((e) => capturedEntryState(e, expiredNow) === "revealable");
 }
 
 export interface IncidentSummary {
