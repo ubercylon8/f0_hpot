@@ -391,6 +391,23 @@ describe("a state reported before a change reached the agent", () => {
     ).toBe(200);
     expect((await s.listed(a.agentId)).sensors.map((x) => x.state)).toEqual(["running", "unknown"]);
   });
+
+  it("is not stored when the change has the very time of the heartbeat before it: that answer may not have carried it", async () => {
+    const s = await setup();
+    const a = await agentFixture(s.app, { admin: s.admin });
+    expect((await s.put(a.agentId, { sensors: [SSH], sensorsVersion: 0 })).statusCode).toBe(200);
+    const id = (await s.listed(a.agentId)).sensors[0]!.id;
+    expect((await s.beat(a, [])).statusCode).toBe(200);
+    // A change written in the same millisecond as that heartbeat.
+    const lastSeenAt = s.db.select({ at: agents.lastSeenAt }).from(agents).where(eq(agents.id, a.agentId)).get()?.at ?? null;
+    expect(lastSeenAt).toEqual(expect.any(String));
+    s.db.update(agentSensors).set({ changedAt: lastSeenAt, state: null }).where(eq(agentSensors.id, id)).run();
+    expect((await s.beat(a, [{ id, kind: "ssh", state: "failed", error: "old", panics: 0 }])).statusCode).toBe(200);
+    expect((await s.listed(a.agentId)).sensors[0]).toMatchObject({ id, state: "unknown" });
+    // The heartbeat after it is stored.
+    expect((await s.beat(a, [{ id, kind: "ssh", state: "running", panics: 0 }])).statusCode).toBe(200);
+    expect((await s.listed(a.agentId)).sensors[0]).toMatchObject({ id, state: "running" });
+  });
 });
 
 describe("port clash on a save", () => {
