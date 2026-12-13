@@ -209,3 +209,16 @@ export function fromLocalInput(value: string): string | null {
   const ms = new Date(value).getTime();
   return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
 }
+
+/**
+ * The start a suppression form means. On an edit (`stored` given), the
+ * stored start, to the millisecond, while the field is as it was, cleared
+ * or not a time: the API keeps a start it is not sent, so the form's check
+ * and its body read the same start. Otherwise the field's time; for a new
+ * one an empty field is null, "now".
+ */
+export function suppressionFormStart(field: string, stored: { startsAt: string } | null): string | null {
+  if (stored === null) return fromLocalInput(field);
+  if (field === localInputValue(Date.parse(stored.startsAt))) return stored.startsAt;
+  return fromLocalInput(field) ?? stored.startsAt;
+}

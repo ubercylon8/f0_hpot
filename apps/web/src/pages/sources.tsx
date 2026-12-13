@@ -25,6 +25,7 @@ import {
   fromLocalInput,
   localInputValue,
   suppressionFormError,
+  suppressionFormStart,
   suppressionScopeLine,
   suppressionStateLabel,
 } from "@/lib/triage";
@@ -331,8 +332,9 @@ function SuppressionDialog({
 
   // The start of one that has begun cannot change.
   const startFixed = suppression !== null && suppression.state !== "scheduled";
-  // A field left as it was keeps the stored time to the millisecond.
-  const startsAt = suppression && start === initialStart ? suppression.startsAt : fromLocalInput(start);
+  // A field left as it was keeps the stored time to the millisecond; on an
+  // edit a cleared start is the stored one, as the API keeps it.
+  const startsAt = suppressionFormStart(start, suppression);
   const endsAt = suppression && end === initialEnd ? suppression.endsAt : fromLocalInput(end);
   const now = Date.now();
   const problem = suppressionFormError({ cidr, tags, startsAt, endsAt, reason }, now);
@@ -453,7 +455,7 @@ function SuppressionDialog({
               {startFixed
                 ? "it has begun: its start cannot change"
                 : suppression
-                  ? "at most 30 days from now"
+                  ? "empty: it keeps its start; at most 30 days from now"
                   : start === ""
                     ? "empty: it starts now; at most 30 days ahead"
                     : "at most 30 days from now"}

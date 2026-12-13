@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { describe, expect, it } from "vitest";
-import type { IncidentGroup, SourceLabels } from "@f0/deception-shared";
+import { SUPPRESSION_REFUSAL_MESSAGES, type IncidentGroup, type SourceLabels } from "@f0/deception-shared";
 import { localDateTime } from "./time.js";
 import {
   ackShownGroup,
@@ -17,6 +17,7 @@ import {
   sourceLabelAgentLines,
   sourceLabelText,
   suppressionFormError,
+  suppressionFormStart,
   suppressionScopeLine,
   suppressionStateLabel,
 } from "./triage.js";
@@ -247,5 +248,29 @@ describe("suppressions", () => {
     expect(fromLocalInput("2027-03-01T09:05")).toBe(new Date(local).toISOString());
     expect(fromLocalInput("")).toBeNull();
     expect(fromLocalInput("soon")).toBeNull();
+  });
+
+  // The API keeps a start it is not sent: the check and the body must both
+  // read a cleared field on an edit as the stored start, never as "now".
+  it("reads the start field: a cleared or untouched one on an edit is the stored start", () => {
+    const stored = { startsAt: new Date(2027, 2, 10, 9, 5, 30, 123).toISOString() };
+    const storedField = localInputValue(Date.parse(stored.startsAt));
+    expect(suppressionFormStart("", stored)).toBe(stored.startsAt);
+    // Untouched: to the millisecond, not the field's whole minute.
+    expect(suppressionFormStart(storedField, stored)).toBe(stored.startsAt);
+    expect(suppressionFormStart("2027-03-12T10:00", stored)).toBe(fromLocalInput("2027-03-12T10:00"));
+    expect(suppressionFormStart("not a time", stored)).toBe(stored.startsAt);
+    // A new one: empty is "now" (null), else the field's time.
+    expect(suppressionFormStart("", null)).toBeNull();
+    expect(suppressionFormStart("2027-03-12T10:00", null)).toBe(fromLocalInput("2027-03-12T10:00"));
+  });
+
+  it("checks an edit's window from the stored start when the start field is cleared", () => {
+    // Scheduled 20 days ahead, ending 100 days ahead: 80 days long, a valid edit.
+    const stored = { startsAt: iso(T0 + 20 * DAY) };
+    const form = { cidr: "198.51.100.0/24", tags: "", endsAt: iso(T0 + 100 * DAY), reason: "scan" };
+    expect(suppressionFormError({ ...form, startsAt: suppressionFormStart("", stored) }, T0)).toBeNull();
+    // Read as "now" it would be 100 days long: refused for a window the API would accept.
+    expect(suppressionFormError({ ...form, startsAt: null }, T0)).toBe(SUPPRESSION_REFUSAL_MESSAGES.window_too_long);
   });
 });
