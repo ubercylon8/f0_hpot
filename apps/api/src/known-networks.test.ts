@@ -355,6 +355,10 @@ describe("an agent's last heartbeat address", () => {
     res = await s.heartbeat(fx.agentId, fx.agentKey, { remoteAddress: "2001:DB8:0:0::5" });
     expect(res.statusCode, res.body).toBe(200);
     expect((await s.agentRow(fx.agentId))?.lastSourceIp).toBe("2001:db8::5");
+    // A link-local address with a zone id is no address here: the beat stores none.
+    res = await s.heartbeat(fx.agentId, fx.agentKey, { remoteAddress: "fe80::1%eth0" });
+    expect(res.statusCode, res.body).toBe(200);
+    expect((await s.agentRow(fx.agentId))?.lastSourceIp).toBeNull();
   });
 });
 
