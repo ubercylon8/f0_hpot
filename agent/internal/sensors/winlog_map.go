@@ -294,7 +294,7 @@ func (m *winlogMatcher) trigger(ev *winlogEvent) (Trigger, bool) {
 		if winlogPresent(d.WorkstationName) {
 			detail["workstation"] = reportName(d.WorkstationName)
 		}
-		if lt, err := strconv.ParseUint(strings.TrimSpace(d.LogonType), 10, 32); err == nil {
+		if lt, err := strconv.ParseUint(strings.TrimSpace(d.LogonType), 10, 16); err == nil {
 			detail["logon_type"] = int(lt)
 		}
 	}
@@ -305,7 +305,7 @@ func (m *winlogMatcher) trigger(ev *winlogEvent) (Trigger, bool) {
 		}
 	}
 	if ev.EventID == 4768 || ev.EventID == 4771 {
-		if p, ok := parseWinlogCode(d.PreAuthType); ok {
+		if p, ok := parseWinlogCode(d.PreAuthType); ok && p <= 0xffff {
 			detail["pre_auth_type"] = int(p)
 		}
 	}
