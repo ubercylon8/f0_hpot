@@ -250,6 +250,28 @@ honeypot, never both. The platform creates nothing in your cloud: run
 module makes, needs, reports and costs is in
 [`docs/TOKEN-TYPES.md`](TOKEN-TYPES.md#cloud-decoys).
 
+### Active Directory decoy account
+An account in your own Active Directory that nobody should use, watched on
+your domain controllers. Create `ad_account` with an account name and a
+kind: `kerberoast` (a service account with the SPN you give), `asrep` (an
+account without Kerberos pre-authentication), `admin_lookalike` (a
+disabled account named like an administrator's) or `computer` (a computer
+account with the DNS name you give). The token's files are two PowerShell
+scripts: read `create-account.ps1`, then run it with the `ActiveDirectory`
+module as an account allowed to create accounts, with `-Path` naming the
+organizational unit (otherwise the directory's default container). It
+sets a random password that is never shown and prints the new object's
+GUID: keep it, `remove-account.ps1 -ObjectGuid <GUID>` needs it, and
+deletes only that object, and only when its name is the decoy's. Then list
+the token in the `winlog` sensor of an agent on every domain controller
+(section 4). A ticket requested for it, or a logon or NTLM validation as
+it that succeeds, is a **high** incident, one that fails **medium**;
+never critical. The platform creates nothing in your directory: run the
+remove script when you delete the token. What each kind makes, the events
+and the audit policy the controllers need are in
+[`docs/TOKEN-TYPES.md`](TOKEN-TYPES.md#ad_account) and
+[`docs/AGENT-GUIDE.md`](AGENT-GUIDE.md#the-winlog-sensor).
+
 ### Honeypot link
 Reference token for agent-side sensors — it plants nothing and can never be
 tripped from the public internet; it exists so a sensor's detections have a
@@ -279,10 +301,14 @@ documents or shortened URLs.
 | rdp | 3389 | each connection request (`cookie_user`, the protocols offered), and the **NTLM user/domain/hash** of a CredSSP (NLA) logon (to the credential vault); exercised with FreeRDP, not `mstsc`. See `docs/AGENT-GUIDE.md`, "The `rdp` sensor" |
 | planted_credential | — | bait file reads, changes of its metadata (`bait_file_metadata_changed`, medium), tampering, deletion |
 | file_watch | — | access/modification of real sensitive files |
+| winlog | — | on a domain controller (Windows agents only): the Security log events that name an `ad_account` decoy, ticket requests (Kerberoasting, AS-REP roasting), failed and successful logons, NTLM validations. Lists its tokens; one per agent. See `docs/AGENT-GUIDE.md`, "The `winlog` sensor" |
 
 Deployment tips:
 
-- Put agents on juicy subnets (DC-adjacent, user VLANs, DMZ)
+- Put agents on juicy subnets (DC-adjacent, user VLANs, DMZ), and a
+  `winlog` sensor on every domain controller that watches a decoy account:
+  each controller logs only the requests it handled, and only when its
+  audit policy says so (`docs/AGENT-GUIDE.md`, "The `winlog` sensor")
 - Name sensors' tokens clearly (`memo: "DC-adjacent SMB"` etc.)
 - For `file_watch`, good targets: `/etc/shadow`, browser cookie stores,
   KeePass databases
