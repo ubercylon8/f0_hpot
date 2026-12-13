@@ -621,9 +621,12 @@ function PackageInstall({ osId, server, token }: { osId: string; server: string;
       ) : (
         <>
           <p className="text-xs text-faint">
-            Write it where only administrators can read it: the agent does not check its permissions on Windows. The
-            MSI enrolls with it as SYSTEM and never deletes it, so this command, run from an elevated PowerShell,
-            deletes it once msiexec returns 0; after a failure the install is rolled back and the file kept.
+            Write it where only administrators can read it: the agent does not check its permissions on Windows. Save
+            it as ASCII or UTF-8 without a byte-order mark (<span className="font-mono">Set-Content -Encoding ascii</span>):
+            Windows PowerShell's <span className="font-mono">&gt;</span> writes UTF-16, which the agent refuses, and
+            msiexec does not show why. The MSI enrolls with it as SYSTEM and never deletes it, so this command, run
+            from an elevated PowerShell, deletes it once msiexec succeeds (0, or 3010 or 1641 with a reboot); after a
+            failure the install is rolled back and the file kept.
           </p>
           <CopyBlock value={commands.msi} label="copy msiexec" />
         </>

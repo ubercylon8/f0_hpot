@@ -50,6 +50,15 @@ describe("enrollFileProblem", () => {
   ])("refuses a token holding %s, as the agent's parser does", (_why, token) => {
     expect(enrollFileProblem("https://console.example.test", token)).toMatch(/^This token holds/);
   });
+
+  it.each([
+    ["a space", "https://console.example.test/a b"],
+    ["a quote", 'https://console.example.test/"'],
+    ["a dollar", "https://console.example.test/$x"],
+    ["a non-ASCII character", "https://cönsole.example.test"],
+  ])("refuses a server holding %s, which the enrol file cannot carry", (_why, server) => {
+    expect(enrollFileProblem(server, "f0et_abc123")).toBe("The console's address holds a character the enrol file refuses.");
+  });
 });
 
 describe("enrollServerProblem", () => {
@@ -88,13 +97,13 @@ describe("packageCommands", () => {
     });
   });
 
-  it("runs the MSI with the server and the token file, and deletes the file only when msiexec returns 0", () => {
+  it("runs the MSI with the server and the token file, and deletes the file only when msiexec succeeds (0, or 3010/1641 with a reboot)", () => {
     expect(packageCommands("windows-amd64", "https://console.example.test")).toEqual({
       kind: "windows",
       msi:
         "$p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList '/i f0-deception-agent-<version>-windows-amd64.msi /qn " +
         "SERVER=https://console.example.test ENROLL_TOKEN_FILE=<path>\\enroll.env'; " +
-        "if ($p.ExitCode -eq 0) { Remove-Item <path>\\enroll.env } else { \"msiexec exited $($p.ExitCode)\" }",
+        "if (0, 3010, 1641 -contains $p.ExitCode) { Remove-Item <path>\\enroll.env } else { \"msiexec exited $($p.ExitCode)\" }",
     });
   });
 

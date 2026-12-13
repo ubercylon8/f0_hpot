@@ -378,7 +378,7 @@ try {
     await dialog.locator('code:has-text("--install")').waitFor();
     // The Package tab: no package for macOS; for Linux the enrol file (the
     // console's address and the token, no quoting) and apt/dnf; for Windows
-    // the MSI with the token file, deleted only after msiexec returns 0.
+    // the MSI with the token file, deleted only after msiexec succeeds.
     await dialog.getByRole("tab", { name: "Package" }).click();
     await dialog.getByText("There is no package for macOS: use the one-liner.").waitFor();
     await dialog.getByRole("combobox").first().click();
@@ -397,7 +397,8 @@ try {
     await dialog.getByRole("combobox").first().click();
     await page.getByRole("option", { name: "Windows · amd64" }).click();
     await dialog.locator(`pre:has-text("SERVER=${origin} ENROLL_TOKEN_FILE=")`).waitFor();
-    await dialog.locator('pre:has-text("if ($p.ExitCode -eq 0) { Remove-Item")').waitFor();
+    await dialog.locator('pre:has-text("if (0, 3010, 1641 -contains $p.ExitCode) { Remove-Item")').waitFor();
+    await dialog.getByText("Set-Content -Encoding ascii").waitFor();
     await dialog.getByRole("tab", { name: "One-liner" }).click();
     await dialog.locator('code:has-text("iwr -Uri")').waitFor();
     await page.keyboard.press("Escape");

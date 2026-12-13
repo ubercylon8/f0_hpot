@@ -1109,8 +1109,10 @@ reads it only when it is a regular file, not a link, owned by root or the
 agent's own account, with no permission for group or others (`0600`). On
 Windows its access list is not checked ([Known limits](#known-limits)).
 The deb and rpm remove it after a successful enrollment or on a host that
-is enrolled already, and keep it after a failure for a retry, `0600`
-root; the MSI never removes it. No package holds a token, a key or a
+is enrolled already, and keep it after a failure for a retry, with the
+mode it was written with (one refused for its mode keeps that mode),
+inside `/etc/f0-deception-agent`, which the postinstall makes `0700` root,
+so no other account can reach it; the MSI never removes it. No package holds a token, a key or a
 server address ([Release supply chain](#release-supply-chain)).
 
 **An enrollment can wait for approval.** Each enrollment token says
@@ -1746,9 +1748,13 @@ So **no package carries a secret**: no token, no key and no server
 address. An agent installed from one enrolls from an enrol file the
 operator's tooling writes on the host ([Agent trust](#agent-trust)).
 
-CI also installs, upgrades, removes and purges the amd64 deb and rpm in
-pinned containers with no network (`agent/packaging/test-in-container.sh`,
-with `systemctl` a stub that records its calls), and installs, upgrades
+CI also tests the amd64 deb and rpm in pinned containers with no network
+(`agent/packaging/test-in-container.sh`, with `systemctl` a stub that
+records its calls): the deb is installed, enrolled, upgraded, removed and
+purged, beside the one-line installer's unit and without it, and must
+skip no case; the rpm runs the same cases but must skip exactly the three
+that apply to dpkg alone (dpkg's abort path and the two purges: rpm has
+no purge, and its erase is tested as a removal). It also installs, upgrades
 and uninstalls the MSI on a GitHub-hosted `windows-latest` runner, against
 a test console on the runner's loopback address.
 
@@ -1965,7 +1971,10 @@ nobody assumes it is.
   file search): it knows an enrolled host by the registry value
   `HKLM\Software\f0_hpot\agent\Enrolled`, any value of which it takes
   for enrolled, so a value left without the state makes it skip the
-  enrollment until it is uninstalled. The one-line installer's `--install`
+  enrollment until it is uninstalled. A successful enrollment is not
+  rolled back when a later step of the MSI fails: the state and the
+  console's record stay (`docs/AGENT-GUIDE.md`, "Windows: the MSI"). The
+  one-line installer's `--install`
   on a host the MSI installed replaces the MSI's service unchecked. A deb
   purge deletes the agent's state, and with it the record of the files
   it wrote, which stay on the host (it warns and counts them first).

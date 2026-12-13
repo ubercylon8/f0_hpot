@@ -246,8 +246,11 @@ F0_AGENT_ENROLL_TOKEN=<enrollment-token>
 It is data, never code: only the agent reads it (`agent/enrollfile.go`),
 and no package script sources it. The rules:
 
-- UTF-8 without a byte-order mark, LF or CRLF line endings, at most
-  4096 bytes. Blank lines and lines starting with `#` are skipped.
+- UTF-8 without a byte-order mark (the values are ASCII, so an ASCII
+  file is one), LF or CRLF line endings, at most 4096 bytes. A file that
+  starts with a byte-order mark, holds a NUL byte (UTF-16, which Windows
+  PowerShell's `>` and `Out-File` write) or is not valid UTF-8 is
+  refused. Blank lines and lines starting with `#` are skipped.
 - Every other line is `KEY=VALUE`. The keys are exactly `F0_AGENT_SERVER`
   and `F0_AGENT_ENROLL_TOKEN`, each at most once; any other key is
   refused. The token is required. The server may be left out when
@@ -334,10 +337,13 @@ What the postinstall does (`agent/packaging/scripts/postinstall.sh`):
 
 - **Neither:** the package is installed, the service left off, and the
   script prints how to write the file and the same command.
-- **No systemd** (a container: no `/run/systemd/system`): no `systemctl`
-  call is made, and the script says to start
-  `/usr/bin/f0-deception-agent --package-managed` with the host's init
-  system.
+- **No systemd** (a container: no `/run/systemd/system`): the script calls
+  no `systemctl` itself. On an enrolled host and after a successful
+  enrollment it says to start `/usr/bin/f0-deception-agent
+  --package-managed` with the host's init system; after a failed
+  enrollment, and when there is no file, it prints the same retry command
+  as with systemd, whose last step, `systemctl enable --now`, such a host
+  replaces with its own init system.
 
 No script makes a network call; the agent's enrollment is the only one.
 
@@ -389,13 +395,23 @@ by hand.
 
 ### Windows: the MSI
 
-From an elevated prompt, or a deployment tool running as SYSTEM:
+From an elevated PowerShell, or a deployment tool running as SYSTEM, in
+a directory only administrators can read:
 
 ```powershell
+Set-Content -Path C:\<path>\enroll.env -Encoding ascii -Value `
+  'F0_AGENT_SERVER=https://console.example.com', 'F0_AGENT_ENROLL_TOKEN=<enrollment-token>'
 $p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList `
   '/i f0-deception-agent-<version>-windows-amd64.msi /qn SERVER=https://console.example.com ENROLL_TOKEN_FILE=C:\<path>\enroll.env'
-if ($p.ExitCode -eq 0) { Remove-Item C:\<path>\enroll.env }
+if (0, 3010, 1641 -contains $p.ExitCode) { Remove-Item C:\<path>\enroll.env }
 ```
+
+Write the file as ASCII, as above, or as UTF-8 without a byte-order mark
+(`[IO.File]::WriteAllText($path, $text, [Text.UTF8Encoding]::new($false))`).
+Windows PowerShell 5.1's `>`, `Out-File` and `Set-Content -Encoding UTF8`
+write UTF-16 or a byte-order mark, which the agent refuses, and msiexec
+only reports 1603. msiexec succeeds with 0, or with 3010 or 1641 when a
+reboot is required or started: delete the file on any of the three.
 
 - It installs `%ProgramFiles%\f0_hpot\f0-deception-agent.exe` and
   registers the service `f0-deception-agent`: LocalSystem, automatic
@@ -404,8 +420,8 @@ if ($p.ExitCode -eq 0) { Remove-Item C:\<path>\enroll.env }
   and not started: an agent that is not enrolled cannot run.
 - **With both**, a deferred custom action runs as SYSTEM once the exe is
   installed: `"<install dir>\f0-deception-agent.exe" --server "[SERVER]"
-  --enroll-file "[ENROLL_TOKEN_FILE]"`. Then the service starts and the
-  MSI writes the enrolled marker (below). The token is read from the file
+  --enroll-file "[ENROLL_TOKEN_FILE]"`. After it, the MSI writes the
+  enrolled marker (below), then registers and starts the service. The token is read from the file
   only, so it is on no command line and in no msiexec log; `SERVER` and
   the file's path are in the log. The file need not name the server; when
   it does, it must be exactly `SERVER`.
@@ -416,9 +432,20 @@ if ($p.ExitCode -eq 0) { Remove-Item C:\<path>\enroll.env }
   `.\f0-deception-agent-windows-amd64.exe --server https://console.example.com --enroll-file C:\<path>\enroll.env`.
   If that run succeeds, the host is enrolled: install the MSI as for a
   host enrolled before (below), without `SERVER`.
+- **There is no rollback of a successful enrollment.** If a step after
+  the enrollment fails (registering or starting the service, for
+  example), the install is rolled back, but the agent's state in
+  `%PROGRAMDATA%\f0-deception` and its record in the console stay, and the
+  enrollment counts as a use of the token. A retry with `SERVER` then
+  enrolls again and fails with 1603 (`409 hostname_enrolled`). Either
+  install the MSI without `SERVER` and run `sc.exe start
+  f0-deception-agent` once, as for a host enrolled before (below), which
+  keeps that enrollment; or retire the agent in the console, delete
+  `%PROGRAMDATA%\f0-deception`, and install again with `SERVER` and a
+  token that is still valid.
 - **The token file** is the operator's: the MSI leaves it as it was, so
-  delete it once msiexec returns 0, as above, and keep it after a
-  failure for a retry. The enrollment runs only on an install given both
+  delete it once msiexec succeeds, as above, and keep it after a failure
+  for a retry. The enrollment runs only on an install given both
   properties on a host with no enrolled marker: never on a repair, and
   never on a host the marker says is enrolled.
 - `SERVER` and `ENROLL_TOKEN_FILE` are not secure properties, so they take

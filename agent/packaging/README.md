@@ -56,9 +56,15 @@ msiexec /x f0-deception-agent-1.2.3-windows-amd64.msi /qn
   not enrolled cannot run.
 - With `SERVER` and `ENROLL_TOKEN_FILE` (the enrol file's format, `F0_AGENT_ENROLL_TOKEN=...`), a deferred custom action
   runs `"<install dir>\f0-deception-agent.exe" --server "[SERVER]" --enroll-file "[ENROLL_TOKEN_FILE]"` as SYSTEM after
-  the exe is installed, then the service starts. A failed enrolment fails the install (1603), which is rolled back.
+  the exe is installed; then the MSI writes the enrolled marker and registers and starts the service. A failed
+  enrolment fails the install (1603), which is rolled back. A successful enrolment is not rolled back: if a later step
+  fails, the install is, but the state in `%PROGRAMDATA%\f0-deception` and the console's record stay, so a retry with
+  `SERVER` fails (409, 1603). Install without `SERVER` and `sc start` once (below), or retire the agent in the console,
+  delete the state and install again with `SERVER`.
   The token is never on a command line or in msiexec's log; the file is the operator's to keep private (on Windows the
-  agent does not check its ACL) and to remove: the MSI leaves it as it was. `SERVER` is https, or http only to this
+  agent does not check its ACL) and to remove once msiexec returns 0, 3010 or 1641: the MSI leaves it as it was. Write
+  it as ASCII or UTF-8 without a byte-order mark (`Set-Content -Encoding ascii`): Windows PowerShell's `>` writes
+  UTF-16, which the agent refuses, and msiexec reports only 1603. `SERVER` is https, or http only to this
   host's loopback address (the agent refuses any other, as every enrolment does).
 - An upgrade (a later version's `msiexec /i`, with no property) replaces the earlier one and starts the service again
   when the host's agent is enrolled, without enrolling a second time. It knows by the enrolled marker
