@@ -7,7 +7,7 @@
 import { describe, expect, it } from "vitest";
 import type { Incident } from "../api.js";
 import { CLOUD_BODY_WORDS, CLOUD_KEY_MATCH_WORDS, CLOUD_SECRET_WORDS } from "./cloud.js";
-import { alertStatusLines, incidentSummary } from "./incident.js";
+import { alertStatusLines, capturedEntryState, capturedLine, incidentSummary, revealableEntries } from "./incident.js";
 
 const at = "2026-12-12T10:00:00.000Z";
 
@@ -227,6 +227,49 @@ describe("bait_file_metadata_changed", () => {
     expect(incidentSummary(incident("honeypot", event({ path: "/srv/payroll.xlsx" }))).label).toBe(
       "file_watch: /srv/payroll.xlsx metadata changed (content unchanged)",
     );
+  });
+});
+
+describe("a captured value the agent lost", () => {
+  const ssh = (captured: unknown[], d: Record<string, unknown> = {}): Incident["event"] => ({
+    kind: "agent",
+    sourceIp: "",
+    detail: { sensor: "ssh", event: "credential_attempt", user: "root", ...d },
+    captured,
+  });
+  it("reads not received, with no length and no word of a value held", () => {
+    const lost = { name: "password", length: 11, lost: true };
+    expect(capturedLine(lost)).toBe("password: not received (the agent restarted or could not hold it)");
+    expect(incidentSummary(incident("honeypot", ssh([lost]))).label).toBe(
+      'ssh: credential attempt user="root" · password: not received (the agent restarted or could not hold it)',
+    );
+    expect(capturedLine({ name: "password", length: 11 })).toBe("password captured (11 characters)");
+  });
+  it("has no value slot and is never revealed, whatever else it is marked", () => {
+    const lost = { name: "password", length: 11, lost: true };
+    const live = { name: "hashcat", length: 40 };
+    const expired = { name: "other", length: 3, expired: true };
+    expect(capturedEntryState(lost)).toBe("lost");
+    expect(capturedEntryState({ ...lost, expired: true })).toBe("lost");
+    expect(capturedEntryState(lost, new Set(["password"]))).toBe("lost");
+    expect(capturedEntryState(live)).toBe("revealable");
+    expect(capturedEntryState({ ...live, lost: false })).toBe("revealable");
+    expect(capturedEntryState(expired)).toBe("expired");
+    expect(capturedEntryState(live, new Set(["hashcat"]))).toBe("expired");
+    expect(revealableEntries([lost, live, expired])).toEqual([live]);
+    expect(revealableEntries([lost])).toEqual([]);
+    expect(revealableEntries([lost, live], new Set(["hashcat"]))).toEqual([]);
+  });
+  it("a masked shell command whose password was lost does not say the vault holds it", () => {
+    const event: Incident["event"] = {
+      kind: "agent",
+      sourceIp: "",
+      detail: { sensor: "ssh", event: "command", command: "mysql -p***", masked: true },
+      captured: [{ name: "password", length: 6, lost: true }],
+    };
+    const { detail } = incidentSummary(incident("honeypot", event));
+    expect(detail).toContain("part of it is masked; password: not received (the agent restarted or could not hold it)");
+    expect(detail).not.toContain("held in the vault");
   });
 });
 

@@ -37,6 +37,40 @@ import {
   cidrTooBroad,
   INCIDENT_GROUP_WINDOW_MS,
   STEP_UP_WINDOW_MS,
+  GROUP_SENSOR_KINDS,
+  groupSensorKindSchema,
+  SENSOR_DEFAULT_PORTS,
+  sensorPort,
+  portClashes,
+  PERSONA_OS,
+  DEFAULT_PERSONA,
+  personaConflict,
+  enrollApprovalSchema,
+  agentApprovalSchema,
+  MAX_AGENT_GROUPS,
+  AGENT_GROUP_MEMBERS_PER_CALL,
+  AGENT_GROUP_NAME_MAX,
+  AGENT_GROUP_DESCRIPTION_MAX,
+  agentSensorInputSchema,
+  agentSensorsSaveSchema,
+  groupSensorInputSchema,
+  agentGroupInputSchema,
+  agentGroupSaveSchema,
+  agentGroupMembersSchema,
+  memberRefusalSchema,
+  agentGroupSchema,
+  agentSummarySchema,
+  agentListViewSchema,
+  type GroupSensorKind,
+  type PersonaConflict,
+  type EnrollApproval,
+  type AgentApproval,
+  type AgentSensorsSave,
+  type AgentGroupInput,
+  type AgentGroupSave,
+  type AgentGroup,
+  type MemberRefusal,
+  type AgentSummary,
 } from "./index.js";
 
 describe("triggerEventSchema", () => {
@@ -267,5 +301,52 @@ describe("organisation and triage exports", () => {
       sourceLabelsSchema.safeParse({ network: null, agents: [{ id: "agt_1", hostname: "h1" }], agentsMore: 0 }).success,
     ).toBe(false);
     expect(SOURCE_LABEL_AGENT_MAX_AGE_MS).toBe(7 * 86_400_000);
+  });
+});
+
+describe("fleet policy exports", () => {
+  it("are reachable from the package root", () => {
+    for (const schema of [
+      groupSensorKindSchema,
+      enrollApprovalSchema,
+      agentApprovalSchema,
+      agentSensorInputSchema,
+      agentSensorsSaveSchema,
+      groupSensorInputSchema,
+      agentGroupInputSchema,
+      agentGroupSaveSchema,
+      agentGroupMembersSchema,
+      memberRefusalSchema,
+      agentGroupSchema,
+      agentSummarySchema,
+      agentListViewSchema,
+    ]) {
+      expect(typeof schema.safeParse).toBe("function");
+    }
+    for (const fn of [sensorPort, portClashes, personaConflict]) expect(typeof fn).toBe("function");
+    expect([MAX_AGENT_GROUPS, AGENT_GROUP_MEMBERS_PER_CALL, AGENT_GROUP_NAME_MAX, AGENT_GROUP_DESCRIPTION_MAX]).toEqual([200, 200, 80, 500]);
+    expect(GROUP_SENSOR_KINDS).toHaveLength(5);
+    expect(Object.keys(SENSOR_DEFAULT_PORTS)).toHaveLength(4);
+    expect(PERSONA_OS[DEFAULT_PERSONA]).toBe("windows");
+    // The exported types, as the API and console will name them.
+    const kind: GroupSensorKind = "ssh";
+    const conflict: PersonaConflict = { linux: [kind], windows: ["rdp"] };
+    const modes: [EnrollApproval, AgentApproval] = ["required", "pending"];
+    const save: AgentSensorsSave = { sensors: [], sensorsVersion: 0 };
+    const input: AgentGroupInput = { name: "g", sensors: [] };
+    const groupSave: AgentGroupSave = { version: 1 };
+    const refusal: MemberRefusal = { agentId: "agt_1", hostname: "h", error: "platform_unknown", message: "m" };
+    const group: AgentGroup | null = null;
+    const summary: AgentSummary | null = null;
+    expect([conflict, modes, save, input, groupSave, refusal, group, summary]).toHaveLength(8);
+  });
+
+  it("the dashboard stats may carry the most-hit tokens, at most 6", () => {
+    const top = (n: number) => Array.from({ length: n }, (_, i) => ({ id: `tok${i}`, type: "web_bug", hitCount: 10 - i }));
+    const topTokens = dashboardStatsSchema.shape.topTokens;
+    expect(topTokens.safeParse(undefined).success).toBe(true);
+    expect(topTokens.safeParse(top(6)).success).toBe(true);
+    expect(topTokens.safeParse(top(7)).success).toBe(false);
+    expect(topTokens.safeParse([{ id: "tok", type: "web_bug" }]).success).toBe(false);
   });
 });

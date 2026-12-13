@@ -1,12 +1,13 @@
 import { createHash, randomBytes } from "node:crypto";
 import { and, asc, desc, eq, gt, inArray, sql } from "drizzle-orm";
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import {
+  agentListViewSchema,
+  agentSensorsSaveSchema,
   canonicalAddress,
   checkHostPath,
   cloudRefusalSchema,
-  FILE_SERVING_SENSOR_KINDS,
   decoyHaveSchema,
   heartbeatSensorsSchema,
   hostPlatformOf,
@@ -18,12 +19,13 @@ import {
   MAX_HEARTBEAT_ANSWER_BYTES,
   MAX_REMOVALS,
   removalResultSchema,
-  sensorConfigSchema,
-  sensorKindSchema,
   TOKEN_ID_MAX_LENGTH,
   tokenIdSchema,
   WINLOG_MAX_ACCOUNTS,
   adAccountConfigSchema,
+  type AgentApproval,
+  type AgentSensorInput,
+  type AgentSummary,
   type HostPathRefusal,
   type HostWriteStatus,
   type SensorRunState,
@@ -31,13 +33,14 @@ import {
 } from "@f0/deception-shared";
 import { getTokenType, isCloudTokenType } from "@f0/deception-tokens-core";
 import type { Db } from "../db/index.js";
-import { agentDeployments, agents, agentSensors, agentTokens, tokens } from "../db/schema.js";
+import { agentDeployments, agentGroups, agentGroupSensors, agents, agentSensors, agentTokens, tokens } from "../db/schema.js";
 import { newId, newTokenId } from "../ids.js";
 import { hashAgentKey, verifyAgentKey } from "../auth.js";
-import { findEnrollmentCredential, recordEnrollmentUse } from "../enrollment.js";
+import { enrollApprovalFromEnv, findEnrollmentCredential, recordEnrollmentUse } from "../enrollment.js";
 import { AUDIT_DETAIL_MAX_BYTES, RefusalAudit, recordAudit, SYSTEM_ACTOR } from "../audit.js";
 import type { DbOrTx } from "../alerts/outbox.js";
-import { safeText, type AgentMonitor } from "../alerts/agent-monitor.js";
+import type { AgentMonitor } from "../alerts/agent-monitor.js";
+import { safeText } from "../safe-text.js";
 import { agentStatus, pollIntervalSeconds } from "../agent-status.js";
 import { hostLabel } from "../alerts/render.js";
 import { generateContextFor } from "./tokens.js";
@@ -50,6 +53,7 @@ import {
   type OwedDecoyFile,
   plantableFile,
   stampModified,
+  storedDecoyFiles,
   sweepDecoyHashes,
   undeliveredFiles,
 } from "../decoy-files.js";
@@ -69,6 +73,27 @@ import {
   writeOwedBreadcrumbAudits,
 } from "../breadcrumbs/deliver.js";
 import { cloudTokenBacked, DELIVERED_STATES, listBreadcrumbs, orphanBreadcrumbsOfAgent, pathsInUse } from "../breadcrumbs/store.js";
+import {
+  bumpSensorsVersion,
+  groupSensorLabel,
+  planOwnRows,
+  portAsNumber,
+  portInvalid,
+  sameSensor,
+  SENSOR_ORDER,
+  sensorRuleErrors,
+} from "../sensor-save.js";
+
+/** The 409 of approving or rejecting an agent that does not wait for approval. */
+const AGENT_NOT_PENDING = { error: "agent_not_pending", message: "this agent does not wait for approval" } as const;
+
+/** The 409 of queueing `what` for an agent that waits for approval (deploy, breadcrumb plant). */
+export function agentPendingRefusal(what: string): { error: "agent_pending"; message: string } {
+  return {
+    error: "agent_pending",
+    message: `this agent waits for approval in the console: approve it on the Agents page before it is given ${what}`,
+  };
+}
 
 /** An audit row's account of breadcrumbs: the first AUDIT_LISTED_BREADCRUMBS ids, and the count. */
 const breadcrumbAuditDetail = (b: { ids: string[]; count: number }) => ({ breadcrumbs: b.ids, breadcrumbCount: b.count });
@@ -90,34 +115,22 @@ function deliveredBreadcrumbs(db: DbOrTx, agentId: string): { ids: string[]; cou
   return { ids, count };
 }
 
-const SENSOR_CONFIG_SCHEMA = z
-  .array(
-    z
-      .object({
-        kind: sensorKindSchema,
-        enabled: z.boolean().default(true),
-        // banner, share and files are checked wherever they appear; other
-        // keys are kept as sent (the console keeps keys it does not show).
-        config: sensorConfigSchema.default({}),
-      })
-      .superRefine((s, ctx) => {
-        // Only the sensors that serve files take them, or a share.
-        if ((FILE_SERVING_SENSOR_KINDS as readonly string[]).includes(s.kind)) return;
-        for (const key of ["files", "share"] as const) {
-          if (s.config[key] !== undefined) {
-            ctx.addIssue({ code: "custom", path: ["config", key], message: `only an smb or ssh sensor takes ${key}` });
-          }
-        }
-      }),
-  )
-  .max(MAX_AGENT_SENSORS);
+/** The largest account of a written save (its version and row counts) a sensor save's audit detail gets. */
+const SAVED_DETAIL_ROOM = {
+  version: { from: Number.MAX_SAFE_INTEGER, to: Number.MAX_SAFE_INTEGER },
+  kept: MAX_AGENT_SENSORS,
+  changed: MAX_AGENT_SENSORS,
+  added: MAX_AGENT_SENSORS,
+  removed: MAX_AGENT_SENSORS,
+};
 
 /**
  * A sensor save's audit detail: counts, the sensors' kinds and the ids of
  * the tokens its decoy files name, never a file's content. Ids that would
- * take the detail over AUDIT_DETAIL_MAX_BYTES are counted instead.
+ * take the detail over AUDIT_DETAIL_MAX_BYTES are counted instead, with
+ * room kept for what a save adds once written (SAVED_DETAIL_ROOM).
  */
-function sensorSaveDetail(sensors: z.infer<typeof SENSOR_CONFIG_SCHEMA>): Record<string, unknown> {
+function sensorSaveDetail(sensors: readonly AgentSensorInput[]): Record<string, unknown> {
   const files = sensors.flatMap((s) => s.config.files ?? []);
   const ids = [...new Set(files.flatMap((f) => ("token_id" in f ? [f.token_id] : [])))];
   // A winlog sensor lists up to WINLOG_MAX_ACCOUNTS tokens: only how many.
@@ -133,7 +146,10 @@ function sensorSaveDetail(sensors: z.infer<typeof SENSOR_CONFIG_SCHEMA>): Record
     token_ids: [] as string[],
   };
   const size = (omitted: number) =>
-    Buffer.byteLength(JSON.stringify(omitted > 0 ? { ...detail, token_ids_omitted: omitted } : detail), "utf8");
+    Buffer.byteLength(
+      JSON.stringify({ ...SAVED_DETAIL_ROOM, ...detail, ...(omitted > 0 ? { token_ids_omitted: omitted } : {}) }),
+      "utf8",
+    );
   for (const id of ids) {
     detail.token_ids.push(id);
     if (size(ids.length - detail.token_ids.length + 1) > AUDIT_DETAIL_MAX_BYTES) {
@@ -144,9 +160,6 @@ function sensorSaveDetail(sensors: z.infer<typeof SENSOR_CONFIG_SCHEMA>): Record
   const omitted = ids.length - detail.token_ids.length;
   return omitted > 0 ? { ...detail, token_ids_omitted: omitted } : detail;
 }
-
-/** An agent's sensors in the order they were saved: creation time, then insertion order (ids are random). */
-const SENSOR_ORDER = [asc(agentSensors.createdAt), sql`rowid`] as const;
 
 const isConfigObject = (c: unknown): c is Record<string, unknown> =>
   typeof c === "object" && c !== null && !Array.isArray(c);
@@ -162,7 +175,7 @@ const MAX_ISSUE_CHARS = 160;
  * so that a large value (an unknown key's name, which zod quotes) is not
  * sent back.
  */
-function describeIssues(issues: readonly z.core.$ZodIssue[]): string {
+export function describeIssues(issues: readonly z.core.$ZodIssue[]): string {
   const flat: string[] = [];
   const walk = (list: readonly z.core.$ZodIssue[], prefix: PropertyKey[]) => {
     for (const issue of list) {
@@ -183,6 +196,12 @@ function describeIssues(issues: readonly z.core.$ZodIssue[]): string {
 
 /** A sensor named a token that can't receive its detections. */
 class SensorTokenError extends Error {}
+/** A sensor save from a version another change has passed: 409 sensors_changed. */
+class SensorsChangedError extends Error {
+  constructor(readonly current: number) {
+    super("sensors_changed");
+  }
+}
 /** A sensor's decoy file names a cloud token a breadcrumb holds: 409 cloud_token_in_use. */
 class SensorCloudTokenError extends Error {}
 /** A winlog sensor, or a token it lists or another sensor names, breaks a directory rule: 400 with its own code. */
@@ -468,6 +487,10 @@ export function registerAgentRoutes(
     const hostname = parsed.data.hostname;
     const key = hostnameKey(hostname);
     const rawKey = `fdk_${randomBytes(30).toString("base64url")}`;
+    // A token that requires approval enrolls an agent pending, new or
+    // re-enrolled alike: it is given nothing until an operator approves it.
+    const approval: AgentApproval = credential.approval === "required" ? "pending" : "approved";
+    const approvalColumns = { approval, enrolledVia: credential.id, pendingSince: approval === "pending" ? atIso : null };
 
     // A hostname already enrolled (compared in hostnameKey's form) keeps
     // its agent and key unless an operator opened its re-enrollment window.
@@ -503,6 +526,7 @@ export function registerAgentRoutes(
             lastSeenAt: atIso,
             reenrollUntil: null,
             hostWrites: null,
+            ...approvalColumns,
           })
           .where(and(eq(agents.id, open.id), gt(agents.reenrollUntil, atIso)))
           .run();
@@ -512,7 +536,7 @@ export function registerAgentRoutes(
         // sensors are disabled (kept, with their list) and the ad_account
         // tokens it watched are no longer this agent's to report on, as a
         // save that disables it would leave them.
-        if (hostPlatformOf(parsed.data.platform) !== "windows") winlogOff = disableWinlog(tx, open.id);
+        if (hostPlatformOf(parsed.data.platform) !== "windows") winlogOff = disableWinlog(tx, open.id, atIso);
       } else {
         const id = `agt_${randomBytes(8).toString("hex")}`;
         tx.insert(agents)
@@ -525,6 +549,7 @@ export function registerAgentRoutes(
             status: "online",
             lastSeenAt: atIso,
             createdAt: atIso,
+            ...approvalColumns,
           })
           .run();
         result = { kind: "created", agentId: id };
@@ -540,6 +565,7 @@ export function registerAgentRoutes(
           sourceIp: request.ip,
           detail: {
             reenrolled: result.kind === "reenrolled",
+            approval,
             // The breadcrumb files the new key's heartbeat will receive.
             ...(result.kind === "reenrolled" ? reenrolledBreadcrumbs(tx, result.agentId) : {}),
             // Both values are agent-chosen, at most 64 characters each.
@@ -578,9 +604,11 @@ export function registerAgentRoutes(
       monitor.enrollRefused(key, request.ip, at);
       return reply.code(409).send({ error: "hostname_enrolled", message: hostnameEnrolledMessage(hostname) });
     }
+    // After the commit: the agent exists, with its enrolled_via.
+    if (approval === "pending") monitor.enrollPending(outcome.agentId, hostname, request.ip, at);
     return reply
       .code(outcome.kind === "created" ? 201 : 200)
-      .send({ agent_id: outcome.agentId, agent_key: rawKey });
+      .send({ agent_id: outcome.agentId, agent_key: rawKey, approval });
     },
   );
 
@@ -682,6 +710,10 @@ export function registerAgentRoutes(
       return reply.badRequest(body.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; "));
     }
     const reported = body.data.sensors;
+    // An agent waiting for approval (decision 10) is kept alive and nothing
+    // more: what it reports of deployments, sensors and removals is not
+    // applied, and its answer carries no sensor, deployment, removal or file.
+    const pendingApproval = agent.approval === "pending";
 
     // One write transaction: liveness, deployment results and sensor state
     // (with the sensor_failed alerts it raises) commit together.
@@ -706,6 +738,7 @@ export function registerAgentRoutes(
         })
         .where(eq(agents.id, agent.id))
         .run();
+      if (pendingApproval) return;
 
       // Token-deployment results from the agent's previous work (agent-scoped
       // update only — an agent can only complete its own pending deployments).
@@ -730,7 +763,9 @@ export function registerAgentRoutes(
 
       // An absent list leaves the stored state alone.
       if (reported !== undefined) {
-        monitor.recordSensorStates(agent.id, agent.hostname, reported, at, tx);
+        // agent.lastSeenAt was read before this beat updated it: a sensor
+        // changed since then reports as it was before the change.
+        monitor.recordSensorStates(agent.id, agent.hostname, reported, at, agent.lastSeenAt, tx);
         // Its breadcrumbs (ids brc_…): running is planted, failed refused.
         ignoredReports += recordBreadcrumbStates(tx, breadcrumbAudits, agent, reported, new Date(at));
       }
@@ -743,6 +778,20 @@ export function registerAgentRoutes(
     if (ignoredReports > 0) {
       // A count only: the ids and texts are the agent's.
       request.log.info(`agent ${agent.id}: ${ignoredReports} breadcrumb state or removal report(s) ignored (not its own, or not in a state they apply to)`);
+    }
+    // Before any breadcrumb or decoy work: no breadcrumb is marked delivered,
+    // no decoy file is read, no deployment is looked at.
+    if (pendingApproval) {
+      // Its alert again, should the one at enrolment have found no channel
+      // (the monitor bounds it: once an hour per host, ten an hour in all).
+      monitor.enrollPending(agent.id, agent.hostname, request.ip, at);
+      return reply.send({
+        poll_interval_seconds: pollIntervalSeconds(),
+        sensors: [],
+        deployments: [],
+        removals: [],
+        approval: "pending",
+      });
     }
 
     // Sensor configuration is fleet-managed via the console (DB-backed).
@@ -908,7 +957,7 @@ export function registerAgentRoutes(
     // not undelivered, and the agent asks for it again.
     const pollSeconds = pollIntervalSeconds();
     const base = Buffer.byteLength(
-      JSON.stringify({ poll_interval_seconds: pollSeconds, sensors: delivered, deployments: [], removals }),
+      JSON.stringify({ poll_interval_seconds: pollSeconds, sensors: delivered, deployments: [], removals, approval: "approved" }),
     );
     const fit = packAnswer(
       base,
@@ -939,17 +988,27 @@ export function registerAgentRoutes(
       sensors: delivered,
       deployments,
       removals,
+      approval: "approved",
     });
   });
 
   // What the "add agent" flow needs to render a one-liner (agents:write).
   // The enrollment token is a bootstrap secret shared with console
   // operators — they can already mint agent keys by definition.
+  // `approval`: whether an agent it enrolls waits for approval (F0_ENROLL_APPROVAL).
   app.get("/api/v1/agent-bootstrap", { config: { permission: "agents:write", audit: "bootstrap_token.view" } }, async () => {
-    return { enrollmentToken: process.env.F0_ENROLLMENT_TOKEN ?? null };
+    return {
+      enrollmentToken: process.env.F0_ENROLLMENT_TOKEN ?? null,
+      approval: enrollApprovalFromEnv(process.env.F0_ENROLL_APPROVAL),
+    };
   });
 
-  app.get("/api/v1/agents", { config: { permission: "read" } }, async () => {
+  // The fleet: `view=full` (the default) with every sensor and its config,
+  // `view=summary` with counts only, never a configuration (the dashboard
+  // and the pickers poll it).
+  app.get("/api/v1/agents", { config: { permission: "read" } }, async (request, reply) => {
+    const query = z.object({ view: agentListViewSchema.default("full") }).safeParse(request.query);
+    if (!query.success) return reply.badRequest("view: full or summary");
     const rows = db
       .select({
         id: agents.id,
@@ -962,38 +1021,77 @@ export function registerAgentRoutes(
         reenrollUntil: agents.reenrollUntil,
         hostWrites: agents.hostWrites,
         lastSourceIp: agents.lastSourceIp,
+        sensorsVersion: agents.sensorsVersion,
+        groupId: agents.groupId,
+        approval: agents.approval,
+        enrolledVia: agents.enrolledVia,
+        pendingSince: agents.pendingSince,
+        createdAt: agents.createdAt,
       })
       .from(agents)
       .all();
     const nowIso = new Date(now()).toISOString();
-    // Each token's facts once for the whole listing, however many agents
-    // serve its file; each agent's budget is its own.
-    const memo: DecoyMemo = new Map();
-    return rows.map((a) => ({
+    const base = ({ createdAt: _, enrolledVia: _v, pendingSince: _p, ...a }: (typeof rows)[number]) => ({
       ...a,
       // Derived, not the stored column: see agent-status.ts.
       status: agentStatus(a.lastSeenAt),
       // Only a window still open: a passed one admits nothing.
       reenrollUntil: a.reenrollUntil !== null && a.reenrollUntil > nowIso ? a.reenrollUntil : null,
       hostWrites: readHostWrites(a.hostWrites),
-      sensors: (() => {
-        // The same order and budget as a heartbeat, so `undelivered` is
-        // what the agent's next heartbeat leaves out.
-        const budget = decoyBudget(memo);
-        const tooOld = withoutDecoyHave.has(a.id);
-        return db
-          .select()
+    });
+
+    if (query.data.view === "summary") {
+      // One grouped count over every agent's sensors; no config is read.
+      const counts = new Map(
+        db
+          .select({
+            agentId: agentSensors.agentId,
+            total: sql<number>`count(*)`,
+            enabled: sql<number>`coalesce(sum(${agentSensors.enabled} = 1), 0)`,
+            failed: sql<number>`coalesce(sum(${agentSensors.state} = 'failed'), 0)`,
+          })
           .from(agentSensors)
-          .where(eq(agentSensors.agentId, a.id))
-          .orderBy(...SENSOR_ORDER)
+          .groupBy(agentSensors.agentId)
           .all()
-          .map((s) => ({
-            ...s,
-            state: runState(s.state),
-            undelivered: isConfigObject(s.config) ? undeliveredFiles(db, sealer, s.config, budget, tooOld) : [],
-          }));
-      })(),
-    }));
+          .map(({ agentId, ...c }) => [agentId, c]),
+      );
+      return rows.map(
+        (a): AgentSummary => ({
+          ...base(a),
+          // Enrolment sets it; a row without one was last seen when it was made.
+          lastSeenAt: a.lastSeenAt ?? a.createdAt,
+          sensorCounts: counts.get(a.id) ?? { total: 0, enabled: 0, failed: 0 },
+        }),
+      );
+    }
+
+    // Every agent's sensors in one read, in delivery order per agent.
+    const byAgent = new Map<string, (typeof agentSensors.$inferSelect)[]>();
+    for (const s of db.select().from(agentSensors).orderBy(...SENSOR_ORDER).all()) {
+      const list = byAgent.get(s.agentId);
+      if (list) list.push(s);
+      else byAgent.set(s.agentId, [s]);
+    }
+    // Each token's facts once for the whole listing, however many agents
+    // serve its file; each agent's budget is its own.
+    const memo: DecoyMemo = new Map();
+    return rows.map((a) => {
+      // The same order and budget as a heartbeat, so `undelivered` is
+      // what the agent's next heartbeat leaves out.
+      const budget = decoyBudget(memo);
+      const tooOld = withoutDecoyHave.has(a.id);
+      return {
+        ...base(a),
+        // The enrolment token of its latest enrolment, and since when it waits for approval.
+        enrolledVia: a.enrolledVia,
+        pendingSince: a.pendingSince,
+        sensors: (byAgent.get(a.id) ?? []).map(({ groupSensorId: _g, changedAt: _c, ...s }) => ({
+          ...s,
+          state: runState(s.state),
+          undelivered: isConfigObject(s.config) ? undeliveredFiles(db, sealer, s.config, budget, tooOld) : [],
+        })),
+      };
+    });
   });
 
   // Update operator-facing metadata (memo/alias).
@@ -1014,36 +1112,129 @@ export function registerAgentRoutes(
     return reply.send({ ok: true });
   });
 
-  // Retire an agent: its key dies with the row (heartbeats/reporting start
-  // returning 401). Incident history lives against tokens, not agents.
-  app.delete("/api/v1/agents/:id", { config: { permission: "agents:write", audit: "agent.revoke" } }, async (request, reply) => {
-    const { id } = request.params as { id: string };
-    if (!db.select({ id: agents.id }).from(agents).where(eq(agents.id, id)).get()) {
-      return reply.notFound("agent not found");
+  /**
+   * Retire an agent: its key dies with the row (heartbeats/reporting start
+   * returning 410). Incident history lives against tokens, not agents.
+   * `onlyPending`: only while it waits for approval (a rejection), checked in
+   * the transaction that deletes it, so an approval in between wins. Answers
+   * and sets the audit detail (the host as alerts name it and the enrollment
+   * credential, so the row still says which host it was once the agent is
+   * gone); the route names the action.
+   */
+  const retireAgent = (
+    request: FastifyRequest,
+    reply: FastifyReply,
+    id: string,
+    onlyPending: boolean,
+  ) => {
+    const retired = db.transaction(
+      (tx): "missing" | "not_pending" | { host: string; enrolledVia: string | null; orphaned: string[] } => {
+        const row = tx
+          .select({ approval: agents.approval, hostname: agents.hostname, enrolledVia: agents.enrolledVia })
+          .from(agents)
+          .where(eq(agents.id, id))
+          .get();
+        if (!row) return "missing";
+        if (onlyPending && row.approval !== "pending") return "not_pending";
+        tx.delete(agentSensors).where(eq(agentSensors.agentId, id)).run();
+        tx.delete(agents).where(eq(agents.id, id)).run();
+        // No longer watched: what the monitor kept about it goes with it.
+        monitor.forgetAgent(tx, id);
+        // Its breadcrumbs stay (they still attribute) and are orphaned: no
+        // agent is left to remove their files.
+        const orphaned = orphanBreadcrumbsOfAgent(tx, id, new Date(now()));
+        return { host: hostLabel(row.hostname), enrolledVia: row.enrolledVia, orphaned };
+      },
+    );
+    if (retired === "missing") return reply.notFound("agent not found");
+    if (retired === "not_pending") {
+      request.audit.detail = { error: "agent_not_pending" };
+      return reply.code(409).send(AGENT_NOT_PENDING);
     }
-    const orphaned = db.transaction((tx) => {
-      tx.delete(agentSensors).where(eq(agentSensors.agentId, id)).run();
-      tx.delete(agents).where(eq(agents.id, id)).run();
-      // No longer watched: what the monitor kept about it goes with it.
-      monitor.forgetAgent(tx, id);
-      // Its breadcrumbs stay (they still attribute) and are orphaned: no
-      // agent is left to remove their files.
-      return orphanBreadcrumbsOfAgent(tx, id, new Date(now()));
-    });
+    const { orphaned } = retired;
     lastUndelivered.delete(id);
     withoutDecoyHave.delete(id);
     lastOverCap.delete(id);
+    request.audit.detail = { host: retired.host, enrolledVia: retired.enrolledVia };
     if (orphaned.length === 0) return reply.send({ ok: true });
     const note =
       `${orphaned.length} breadcrumb(s) planted by this agent are now orphaned: their files stay on its host, ` +
       "and this console can no longer remove them; remove them on the host by hand (GET /api/v1/breadcrumbs lists their paths)";
     request.audit.detail = {
+      ...request.audit.detail,
       breadcrumbsOrphaned: orphaned.length,
       breadcrumbs: orphaned.slice(0, AUDIT_LISTED_BREADCRUMBS),
       breadcrumbsNotListed: Math.max(0, orphaned.length - AUDIT_LISTED_BREADCRUMBS),
       note,
     };
     return reply.send({ ok: true, breadcrumbsOrphaned: orphaned.length, note });
+  };
+
+  app.delete("/api/v1/agents/:id", { config: { permission: "agents:write", audit: "agent.revoke" } }, async (request, reply) => {
+    const { id } = request.params as { id: string };
+    return retireAgent(request, reply, id, false);
+  });
+
+  // Approve an agent waiting for approval: its next heartbeat is given its
+  // sensors (its own and its group's), deployments and breadcrumb files. A
+  // console session confirms its key first (stepUp), as for opening a
+  // re-enrollment; when the agent has delivered breadcrumbs, whose files hold
+  // their passwords, approving it is a reveal and asks for
+  // credentials:reveal as well (decision 9).
+  app.post(
+    "/api/v1/agents/:id/approve",
+    { config: { permission: "agents:write", audit: "agent.approve", stepUp: true } },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const agent = db
+        .select({ approval: agents.approval, enrolledVia: agents.enrolledVia, createdAt: agents.createdAt, pendingSince: agents.pendingSince })
+        .from(agents)
+        .where(eq(agents.id, id))
+        .get();
+      if (!agent) return reply.notFound("agent not found");
+      if (agent.approval !== "pending") {
+        request.audit.detail = { error: "agent_not_pending" };
+        return reply.code(409).send(AGENT_NOT_PENDING);
+      }
+      const delivered = deliveredBreadcrumbs(db, id);
+      const principal = request.principal;
+      if (delivered.count > 0 && principal && !principal.permissions.includes("credentials:reveal")) {
+        // A permission refusal, audited as the auth hook's are (audit.ts: every 403 is one).
+        request.refusal = { principal, reason: "permission", permission: "credentials:reveal" };
+        return reply.code(403).send({
+          error: "breadcrumbs_delivered",
+          message:
+            `this agent is delivered ${delivered.count} breadcrumb file(s), which hold their passwords, and approving it ` +
+            "sends them to the key it re-enrolled with: retire its breadcrumbs first, or ask someone who may reveal " +
+            "credentials (credentials:reveal) to approve it",
+        });
+      }
+      // Only while still pending: a second approval, or one racing a
+      // rejection that deleted it, changes nothing.
+      const approved = db
+        .update(agents)
+        .set({ approval: "approved", pendingSince: null })
+        .where(and(eq(agents.id, id), eq(agents.approval, "pending")))
+        .run();
+      if (approved.changes === 0) {
+        request.audit.detail = { error: "agent_not_pending" };
+        return reply.code(409).send(AGENT_NOT_PENDING);
+      }
+      request.audit.detail = {
+        enrolledVia: agent.enrolledVia,
+        // A new agent became pending when it was made; a re-enrolled one later.
+        reenrolled: agent.pendingSince !== null && agent.pendingSince > agent.createdAt,
+        ...breadcrumbAuditDetail(delivered),
+      };
+      return reply.send({ ok: true, approval: "approved" });
+    },
+  );
+
+  // Reject an agent waiting for approval: it is retired as DELETE retires it
+  // (a re-enrolled agent's breadcrumbs are orphaned, said in the answer).
+  app.post("/api/v1/agents/:id/reject", { config: { permission: "agents:write", audit: "agent.reject" } }, async (request, reply) => {
+    const { id } = request.params as { id: string };
+    return retireAgent(request, reply, id, true);
   });
 
   // Replace the sensor set for an agent.
@@ -1059,27 +1250,117 @@ export function registerAgentRoutes(
     if (!agent) {
       return reply.notFound("agent not found");
     }
-    const parsed = z
-      .object({ sensors: SENSOR_CONFIG_SCHEMA })
-      .safeParse(request.body);
+    const parsed = agentSensorsSaveSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.badRequest(describeIssues(parsed.error.issues));
     }
-    request.audit.detail = sensorSaveDetail(parsed.data.sensors);
-    // Breadcrumbs are delivered beside the saved set and count toward its 64.
+    // A port given as a decimal string is stored as the number the agent
+    // reads (it binds its default for a string).
+    const sent = parsed.data.sensors.map((s) => ({ ...s, config: portAsNumber(s.kind, s.config) }));
+    request.audit.detail = sensorSaveDetail(sent);
+    // A port the agent would bind otherwise than the clash check reads it.
+    const badPort = sent.findIndex((s) => portInvalid(s.kind, s.config));
+    if (badPort !== -1) {
+      request.audit.detail = { ...request.audit.detail, error: "port_invalid", sensor: badPort };
+      return reply.code(400).send({
+        error: "port_invalid",
+        message: `sensors.${badPort}.config.port: a port is a whole number from 1 to 65535 (or leave it out for the sensor's default)`,
+      });
+    }
+    // The version the sensors were edited from: a save from an older one
+    // would overwrite a change its editor never saw (another tab, a group).
+    const from = parsed.data.sensorsVersion;
+    if (from === undefined) {
+      request.audit.detail = { ...request.audit.detail, error: "sensors_version_required" };
+      return reply.code(400).send({
+        error: "sensors_version_required",
+        message: "load this agent's sensors again: a save names the version it was edited from",
+      });
+    }
+    const sensorsChanged = (current: number) => {
+      request.audit.detail = { ...request.audit.detail, error: "sensors_changed", version: { from, current } };
+      return reply.code(409).send({
+        error: "sensors_changed",
+        message: `These sensors were changed since you loaded them (version ${from}, now ${current}): load them again, then make your change.`,
+        sensorsVersion: current,
+      });
+    };
+    if (agent.sensorsVersion !== from) return sensorsChanged(agent.sensorsVersion);
+
+    // The agent's own rows the save replaces, and its group's, which it
+    // leaves as they are (they change in the group).
+    const stored = db
+      .select({
+        id: agentSensors.id,
+        kind: agentSensors.kind,
+        enabled: agentSensors.enabled,
+        config: agentSensors.config,
+        groupId: agentSensors.groupId,
+        groupSensorId: agentSensors.groupSensorId,
+        // A group row's group and place in its profile, to name it by.
+        groupName: sql<string | null>`(SELECT ${agentGroups.name} FROM ${agentGroups} WHERE ${agentGroups.id} = ${agentSensors.groupId})`,
+        position: sql<number | null>`(SELECT ${agentGroupSensors.position} FROM ${agentGroupSensors} WHERE ${agentGroupSensors.id} = ${agentSensors.groupSensorId})`,
+      })
+      .from(agentSensors)
+      .where(eq(agentSensors.agentId, id))
+      .orderBy(...SENSOR_ORDER)
+      .all();
+    const groupRowLabel = (r: (typeof stored)[number]) => groupSensorLabel(r.groupName ?? r.groupId ?? "?", r.position ?? 0);
+    const own = stored.filter((r) => r.groupSensorId === null);
+    const groupRows = stored.filter((r) => r.groupSensorId !== null);
+    const plan = planOwnRows(own, sent);
+    if (plan.foreignIds.length > 0) {
+      // The first sent id that keeps no own row of the agent's, and why.
+      const named = new Map<string, number>();
+      for (const [i, s] of sent.entries()) {
+        if (s.id === undefined) continue;
+        const earlier = named.get(s.id);
+        named.set(s.id, i);
+        const refuse = (status: 400 | 409, error: string, message: string) => {
+          request.audit.detail = { ...request.audit.detail, error, sensor: i };
+          return reply.code(status).send({ error, message });
+        };
+        if (earlier !== undefined) return refuse(400, "sensor_unknown", `sensors.${i}: ${s.id} is named by sensors.${earlier} too`);
+        const group = groupRows.find((r) => r.id === s.id);
+        if (group !== undefined) {
+          return refuse(
+            409,
+            "sensor_group_owned",
+            `sensors.${i} belongs to group ${hostLabel(group.groupName ?? group.groupId ?? "?")}: change it in the group`,
+          );
+        }
+        if (!own.some((r) => r.id === s.id)) {
+          return refuse(400, "sensor_unknown", `sensors.${i}: ${s.id} is not a sensor of this agent: load its sensors again`);
+        }
+      }
+    }
+    // Breadcrumbs are delivered beside the saved set and the group's rows,
+    // and count toward its 64; no two enabled sensors of the host may bind
+    // one port (a file_watch's platform is a group member's rule only).
     const crumbCount = activeBreadcrumbCount(db, id);
-    if (parsed.data.sensors.length + crumbCount > MAX_AGENT_SENSORS) {
-      return reply.badRequest(
-        `${parsed.data.sensors.length} sensors and ${crumbCount} breadcrumbs are over the ${MAX_AGENT_SENSORS} an agent runs; ` +
-          "retire breadcrumbs or remove sensors",
-      );
+    const hostRows = [
+      ...sent,
+      ...groupRows.map((r) => ({
+        kind: r.kind,
+        enabled: r.enabled,
+        config: isConfigObject(r.config) ? r.config : {},
+        label: groupRowLabel(r),
+      })),
+    ];
+    const ruleErrors = sensorRuleErrors(agent, hostRows, crumbCount);
+    const overCap = ruleErrors.find((e) => e.error === "too_many_sensors");
+    if (overCap !== undefined) return reply.badRequest(overCap.message);
+    const clashes = ruleErrors.filter((e) => e.error === "port_clash");
+    if (clashes.length > 0) {
+      request.audit.detail = { ...request.audit.detail, error: "port_clash" };
+      return reply.code(400).send({ error: "port_clash", message: clashes.map((e) => e.message).join("; ") });
     }
     // A planted_credential sensor writes its file at config.path: the host
     // path rules for the agent's platform must accept it. The whole set is
     // checked, so an entry saved before the rules (the console sends it back
     // with every save) is named with its reason rather than silently kept.
     // file_watch paths are only read, and are not checked.
-    for (const [i, s] of parsed.data.sensors.entries()) {
+    for (const [i, s] of sent.entries()) {
       if (s.kind !== "planted_credential") continue;
       const path = s.config["path"];
       if (typeof path !== "string") {
@@ -1106,7 +1387,7 @@ export function registerAgentRoutes(
     // wevtapi.dll: an enabled one is for a Windows agent only (a disabled one
     // runs nothing and is saved anywhere), lists the tokens it watches, and
     // is the agent's only one (two subscriptions would report every event twice).
-    const winlogIndexes = parsed.data.sensors.flatMap((s, i) => (s.kind === "winlog" ? [i] : []));
+    const winlogIndexes = sent.flatMap((s, i) => (s.kind === "winlog" ? [i] : []));
     if (winlogIndexes.length > 0) {
       const refusedWinlog = (e: WinlogRuleError) => {
         request.audit.detail = { ...request.audit.detail, error: e.code };
@@ -1114,7 +1395,7 @@ export function registerAgentRoutes(
       };
       let enabledCount = 0;
       for (const i of winlogIndexes) {
-        const s = parsed.data.sensors[i]!;
+        const s = sent[i]!;
         if (s.enabled) {
           enabledCount += 1;
           if (hostPlatformOf(agent.platform) !== "windows") {
@@ -1159,7 +1440,7 @@ export function registerAgentRoutes(
           .all()
           .map((x) => plantedIdentity(x.config)),
       );
-      for (const [i, s] of parsed.data.sensors.entries()) {
+      for (const [i, s] of sent.entries()) {
         if (s.kind !== "planted_credential" || !s.enabled || kept.has(plantedIdentity(s.config))) continue;
         request.audit.detail = { ...request.audit.detail, error: "agent_too_old", sensor: i };
         return reply.code(409).send({
@@ -1177,7 +1458,7 @@ export function registerAgentRoutes(
     // breadcrumb that is not final keeps its path.
     const host = hostPlatformOf(agent.platform);
     const crumbPaths = host === null ? [] : pathsInUse(db, id);
-    for (const [i, s] of parsed.data.sensors.entries()) {
+    for (const [i, s] of sent.entries()) {
       const path = s.config["path"];
       if (host === null || !s.enabled || typeof path !== "string") continue;
       const hit = crumbPaths.find((b) => sensorUsesPath(host, s.kind, path, b.path));
@@ -1193,11 +1474,26 @@ export function registerAgentRoutes(
     const stampAt = new Date(now());
     // The token files of all the agent's sensors share one budget.
     const budget = decoyBudget();
+    // On this server's clock, as the heartbeat's last_seen_at it is compared with.
+    const changedAt = stampAt.toISOString();
+    const keptBy = new Map(plan.keep.map((k) => [k.input, k.id]));
+    const ownById = new Map(own.map((r) => [r.id, r]));
+    let saved: { version: number; changed: number };
     try {
-      db.transaction((tx) => {
-        tx.delete(agentSensors).where(eq(agentSensors.agentId, id)).run();
+      saved = db.transaction((tx) => {
+        // First, so that of two saves from one version only one is written
+        // (set back below when the save changes no row).
+        const version = bumpSensorsVersion(tx, id, from);
+        if (version === null) {
+          const current = tx.select({ v: agents.sensorsVersion }).from(agents).where(eq(agents.id, id)).get();
+          throw new SensorsChangedError(current?.v ?? from);
+        }
+        if (plan.remove.length > 0) {
+          tx.delete(agentSensors).where(and(eq(agentSensors.agentId, id), inArray(agentSensors.id, plan.remove))).run();
+        }
+        let changed = 0;
         const watched = new Set<string>();
-        for (const s of parsed.data.sensors) {
+        for (const s of sent) {
           const now = new Date().toISOString();
           const supplied = s.config["token_id"];
           let tokenId = typeof supplied === "string" ? supplied.trim() : "";
@@ -1287,21 +1583,48 @@ export function registerAgentRoutes(
             if (problem !== null) throw new SensorTokenError(problem);
             config["files"] = stampModified(decoys, tokenId, stampAt);
           }
-          tx.insert(agentSensors)
-            .values({
-              id: newId("sns"),
-              agentId: id,
-              kind: s.kind,
-              enabled: s.enabled,
-              config,
-              createdAt: now,
-            })
-            .run();
+          // A kept row is updated in place, and only when it differs: an
+          // unchanged one keeps its reported state and panics, a changed
+          // one's state is cleared until the agent reports it again.
+          const keptId = keptBy.get(s);
+          const keptRow = keptId === undefined ? undefined : ownById.get(keptId);
+          if (keptRow === undefined) {
+            tx.insert(agentSensors)
+              .values({
+                id: newId("sns"),
+                agentId: id,
+                kind: s.kind,
+                enabled: s.enabled,
+                config,
+                createdAt: now,
+                changedAt,
+              })
+              .run();
+          } else if (!sameSensor(keptRow, { kind: s.kind, enabled: s.enabled, config })) {
+            changed += 1;
+            tx.update(agentSensors)
+              .set({ kind: s.kind, enabled: s.enabled, config, state: null, stateError: null, stateAt: null, changedAt })
+              .where(and(eq(agentSensors.id, keptRow.id), eq(agentSensors.agentId, id)))
+              .run();
+          }
           bindToken(tx, id, tokenId, now);
           // A disabled winlog watches nothing: its tokens are not bound.
           if (s.enabled) for (const listedId of listed) {
             watched.add(listedId);
             bindToken(tx, id, listedId, now);
+          }
+        }
+        // The group's rows are delivered after these, from the same budget:
+        // the agent's own token files may not push a group's file out. A
+        // group file that is unusable for its own reason (its token revoked)
+        // is the group's to fix, and does not refuse this save.
+        for (const r of groupRows) {
+          for (const f of storedDecoyFiles(r.config)) {
+            if (decoyFilesError(tx, sealer, r.kind, [f]) !== null) continue;
+            const problem = decoyFilesError(tx, sealer, r.kind, [f], budget);
+            if (problem !== null) {
+              throw new SensorTokenError(`${groupRowLabel(r)}: ${problem}: remove token files from this agent's own sensors`);
+            }
           }
         }
         // An ad_account token no enabled winlog sensor of this save lists is
@@ -1316,8 +1639,16 @@ export function registerAgentRoutes(
           if (watched.has(b.tokenId)) continue;
           tx.delete(agentTokens).where(and(eq(agentTokens.agentId, id), eq(agentTokens.tokenId, b.tokenId))).run();
         }
+        // A save that changes no row leaves the version where it was, so an
+        // editor open elsewhere is not told its sensors changed.
+        if (changed + plan.insert.length + plan.remove.length === 0) {
+          tx.update(agents).set({ sensorsVersion: from }).where(eq(agents.id, id)).run();
+          return { version: from, changed };
+        }
+        return { version, changed };
       });
     } catch (err) {
+      if (err instanceof SensorsChangedError) return sensorsChanged(err.current);
       if (err instanceof SensorTokenError) return reply.badRequest(err.message);
       if (err instanceof WinlogRuleError) {
         request.audit.detail = { ...request.audit.detail, error: err.code };
@@ -1329,7 +1660,15 @@ export function registerAgentRoutes(
       }
       throw err;
     }
-    return reply.send({ ok: true });
+    request.audit.detail = {
+      ...request.audit.detail,
+      version: { from, to: saved.version },
+      kept: plan.keep.length,
+      changed: saved.changed,
+      added: plan.insert.length,
+      removed: plan.remove.length,
+    };
+    return reply.send({ ok: true, sensorsVersion: saved.version });
   });
 
   // Queue a token deployment to an agent (one-shot; executed on the next
@@ -1346,12 +1685,16 @@ export function registerAgentRoutes(
       return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
     }
     const agent = db
-      .select({ id: agents.id, platform: agents.platform, hostWrites: agents.hostWrites })
+      .select({ id: agents.id, platform: agents.platform, hostWrites: agents.hostWrites, approval: agents.approval })
       .from(agents)
       .where(eq(agents.id, id))
       .get();
     if (!agent) {
       return reply.notFound("agent not found");
+    }
+    if (agent.approval === "pending") {
+      request.audit.detail = { error: "agent_pending" };
+      return reply.code(409).send(agentPendingRefusal("a deployment"));
     }
     const token = db.select().from(tokens).where(eq(tokens.id, parsed.data.token_id)).get();
     if (!token) return reply.notFound("token not found");
@@ -1493,15 +1836,17 @@ export function bindToken(tx: DbOrTx, agentId: string, tokenId: string, assigned
  */
 /**
  * A re-enrolment on a system that is not Windows: the agent's enabled winlog
- * sensors are disabled and its ad_account bindings removed, in the
- * enrolment's transaction. Null when there was nothing to change.
+ * sensors are disabled (their reported state cleared, changed_at set to
+ * `at`, the agent's sensors version raised) and its ad_account bindings removed, in the enrolment's
+ * transaction. Null when there was nothing to change.
  */
-function disableWinlog(tx: DbOrTx, agentId: string): { sensors: number; tokens_unbound: number } | null {
+function disableWinlog(tx: DbOrTx, agentId: string, at: string): { sensors: number; tokens_unbound: number } | null {
   const sensors = tx
     .update(agentSensors)
-    .set({ enabled: false })
+    .set({ enabled: false, state: null, stateError: null, stateAt: null, changedAt: at })
     .where(and(eq(agentSensors.agentId, agentId), eq(agentSensors.kind, "winlog"), eq(agentSensors.enabled, true)))
     .run().changes;
+  if (sensors > 0) bumpSensorsVersion(tx, agentId, null);
   const directory = tx.select({ id: tokens.id }).from(tokens).where(eq(tokens.type, "ad_account"));
   const unbound = tx
     .delete(agentTokens)

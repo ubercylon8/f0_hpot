@@ -12,3 +12,4 @@ export * from "./directory.js";
 export * from "./token-meta.js";
 export * from "./cidr.js";
 export * from "./triage.js";
+export * from "./fleet.js";

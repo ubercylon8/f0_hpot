@@ -17,7 +17,7 @@ import {
 } from "@f0/deception-shared";
 import type { DbOrTx } from "../alerts/outbox.js";
 import { raiseSystemAlert } from "../alerts/health.js";
-import { safeText } from "../alerts/agent-monitor.js";
+import { safeText } from "../safe-text.js";
 import { suppressions } from "../db/schema.js";
 
 /*

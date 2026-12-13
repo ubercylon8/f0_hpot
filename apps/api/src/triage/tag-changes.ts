@@ -4,7 +4,7 @@
  */
 import { and, asc, eq, gt, isNull } from "drizzle-orm";
 import type { DbOrTx } from "../alerts/outbox.js";
-import { safeText } from "../alerts/agent-monitor.js";
+import { safeText } from "../safe-text.js";
 import { alertChannels, suppressions } from "../db/schema.js";
 
 /*

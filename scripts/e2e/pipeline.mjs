@@ -492,9 +492,11 @@ try {
   await waitUntil("gateway up", 15_000, async () => (await gwHit("/")) === 404, 200);
   startChild("agent", AGENT_BIN, ["--server", API, "--enroll", ENROLL], { ...baseEnv, HOME: AGENT_HOME });
   const agent = await waitUntil("agent enrolled", 20_000, async () => (await api("/api/v1/agents"))[0]);
+  // A save names the version it was made from (the fleet summary has it).
+  const { sensorsVersion } = (await api("/api/v1/agents?view=summary")).find((a) => a.id === agent.id);
   await api(`/api/v1/agents/${agent.id}/sensors`, {
     method: "PUT",
-    body: { sensors: [{ kind: "http_login", enabled: true, config: { port: SENSOR_PORT } }] },
+    body: { sensors: [{ kind: "http_login", enabled: true, config: { port: SENSOR_PORT } }], sensorsVersion },
   });
   await waitUntil("http_login sensor listening", 20_000, () =>
     new Promise((done) => {

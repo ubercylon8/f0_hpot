@@ -19,7 +19,7 @@ import { cachedDecoyVersion, forgetDecoyHash, hasCachedDecoyHash, stampModified,
 import { SEALED_PREFIX } from "./sealing.js";
 import { buildDeployment } from "./routes/agents.js";
 import { buildServer } from "./server.js";
-import { agentEvent, agentFixture, bearer } from "./test-helpers.js";
+import { agentEvent, agentFixture, bearer, putSensors } from "./test-helpers.js";
 
 const ENV = ["F0_ADMIN_TOKEN", "F0_INTERNAL_SECRET", "F0_ENROLLMENT_TOKEN", "F0_OPEN_MODE", "F0_MASTER_KEY"] as const;
 const saved: Record<string, string | undefined> = {};
@@ -80,7 +80,7 @@ async function setup() {
   expect(reportedHostWrites.statusCode).toBe(200);
 
   const save = (sensors: unknown[], agentId = fixture.agentId): Promise<LightMyRequestResponse> =>
-    app.inject({ method: "PUT", url: `/api/v1/agents/${agentId}/sensors`, headers: admin, payload: { sensors } });
+    putSensors(app, admin, agentId, sensors);
   const stored = async (): Promise<StoredSensor[]> => {
     const res = await app.inject({ method: "GET", url: "/api/v1/agents", headers: admin });
     expect(res.statusCode).toBe(200);
@@ -377,7 +377,18 @@ describe("what is stored", () => {
       ).statusCode,
     ).toBe(200);
     const row = db.select().from(auditLog).where(eq(auditLog.action, "agent.sensors_set")).orderBy(desc(auditLog.id)).get();
-    expect(row?.detail).toEqual({ sensors: 2, kinds: ["smb", "ssh"], files: 2, token_files: 1, token_ids: [doc] });
+    expect(row?.detail).toEqual({
+      sensors: 2,
+      kinds: ["smb", "ssh"],
+      files: 2,
+      token_files: 1,
+      token_ids: [doc],
+      version: { from: 0, to: 1 },
+      kept: 0,
+      changed: 0,
+      added: 2,
+      removed: 0,
+    });
     expect(JSON.stringify(row)).not.toContain(secret);
   });
 
@@ -403,7 +414,8 @@ describe("what is stored", () => {
     }
     const sensors = Array.from({ length: 20 }, (_, i) => ({
       kind: "ssh",
-      config: { files: ids.slice(i * 16, i * 16 + 16).map((token_id, j) => ({ name: `c${j}.ini`, token_id })) },
+      // Each on a port of its own: two on one port are refused (port_clash).
+      config: { port: 20000 + i, files: ids.slice(i * 16, i * 16 + 16).map((token_id, j) => ({ name: `c${j}.ini`, token_id })) },
     }));
     expect((await save(sensors)).statusCode).toBe(200);
     const detail = last()!;

@@ -15,7 +15,7 @@
  * secret it generated.
  *
  *   pnpm build && make -C agent build && node scripts/e2e/honeypots.mjs
- *   node scripts/e2e/honeypots.mjs 2 3    # only some checks (1-3; anything else exits 2)
+ *   node scripts/e2e/honeypots.mjs 2 3    # only some checks (1-4; anything else exits 2)
  *
  * Checks (a check whose client is not on PATH prints SKIP and does not fail
  * the run, unless F0_E2E_REQUIRE_CLIENTS=1 makes it a FAIL; the last line is
@@ -27,6 +27,10 @@
  *   2 smbclient: ls, get and a refused put on the share
  *   3 OpenSSH: an exec of five commands, the agent restarted, the same host
  *     key trusted again; nothing written on this host
+ *   4 OpenSSH and xfreerdp3: an ssh session stays open while the rdp sensor
+ *     moves to another port through the API; after two heartbeats it still
+ *     answers, and xfreerdp3 reaches the rdp sensor on its new port (a check
+ *     with two clients needs both)
  *
  * Network isolation (netns.mjs). Everything runs inside a private network namespace:
  * the script starts itself again under `unshare -rnmu` (a user, network,
@@ -78,6 +82,7 @@ const CHECKS = [
   [1, "xfreerdp3 against the rdp sensor", "xfreerdp3", rdpCheck],
   [2, "smbclient against the smb sensor", "smbclient", smbCheck],
   [3, "OpenSSH against the ssh sensor, across an agent restart", "ssh", sshCheck],
+  [4, "an open session outlives a change to another sensor", ["ssh", "xfreerdp3"], sessionOutlivesCheck],
 ];
 
 const CHECK_NUMBERS = CHECKS.map(([n]) => n);
@@ -268,9 +273,12 @@ async function setUp() {
   });
   state.agentId = listed.id;
   const notes = { name: "notes.txt", text: NOTES_TEXT };
+  // A save names the version it was made from (the fleet summary has it).
+  const { sensorsVersion } = (await api("/api/v1/agents?view=summary")).find((a) => a.id === listed.id);
   await api(`/api/v1/agents/${listed.id}/sensors`, {
     method: "PUT",
     body: {
+      sensorsVersion,
       sensors: [
         { kind: "rdp", enabled: true, config: { port: RDP_PORT } },
         {
@@ -433,15 +441,20 @@ function findNamed(dir, name) {
   return hits;
 }
 
+/** The SSH_ASKPASS script the ssh checks use: the password reaches ssh through the environment, never a file. */
+function writeAskpass() {
+  const askpass = join(TMP, "askpass.sh");
+  writeFileSync(askpass, `#!/bin/sh\nprintf '%s\\n' "$F0_HONEYPOTS_SSH_PASSWORD"\n`);
+  chmodSync(askpass, 0o700);
+  return askpass;
+}
+
 /** 3. OpenSSH: an exec of five commands, twice, the agent restarted between; the same host key. */
 async function sshCheck(bin) {
   const marker = join(WORK, "marker");
   const commands = ["whoami", "ls", "cat notes.txt", "sudo -l", `touch ${marker}`];
   const known = join(TMP, "known_hosts");
-  const askpass = join(TMP, "askpass.sh");
-  // The password reaches ssh through the environment, never a file.
-  writeFileSync(askpass, `#!/bin/sh\nprintf '%s\\n' "$F0_HONEYPOTS_SSH_PASSWORD"\n`);
-  chmodSync(askpass, 0o700);
+  const askpass = writeAskpass();
   const login = (strict) =>
     runClient(
       bin,
@@ -541,6 +554,142 @@ async function sshCheck(bin) {
   );
 }
 
+/**
+ * 4. An ssh session open on the agent stays open while the rdp sensor is
+ * moved to another port through the API: the agent restarts only the sensor
+ * that changed. Two heartbeats later the session still answers, and
+ * xfreerdp3 reaches the rdp sensor on its new port.
+ */
+async function sessionOutlivesCheck(sshBin, rdpBin) {
+  const askpass = writeAskpass();
+  const marker = `outlived-${RUN}`;
+  const newPort = await freeTcpPort();
+  // A shell on piped standard input (no terminal): one command now, one after the change.
+  const child = guard(
+    spawn(
+      sshBin,
+      [
+        "-F", "/dev/null",
+        "-T",
+        "-o", "StrictHostKeyChecking=no",
+        "-o", "UserKnownHostsFile=/dev/null",
+        "-o", "GlobalKnownHostsFile=/dev/null",
+        "-o", "PubkeyAuthentication=no",
+        "-o", "PreferredAuthentications=password",
+        "-o", "NumberOfPasswordPrompts=1",
+        "-o", "ConnectTimeout=10",
+        "-o", "LogLevel=ERROR",
+        "-p", String(SSH_PORT),
+        "alice@127.0.0.1",
+      ],
+      {
+        env: { ...clientEnv(), SSH_ASKPASS: askpass, SSH_ASKPASS_REQUIRE: "force", F0_HONEYPOTS_SSH_PASSWORD: SSH_PASSWORD },
+        cwd: WORK,
+        stdio: ["pipe", "pipe", "pipe"],
+        detached: true,
+      },
+    ),
+    { group: true },
+  );
+  let stdout = "";
+  let stderr = "";
+  child.stdout.on("data", (d) => (stdout = (stdout + d).slice(0, 1 << 20)));
+  child.stderr.on("data", (d) => (stderr = (stderr + d).slice(0, 1 << 20)));
+  child.stdin.on("error", () => {}); // a session that ended: said by the waits below
+  const closed = new Promise((done) => child.on("close", (code, signal) => done({ code, signal })));
+  const why = () => `ssh stdout:\n${clip(lastLines(stdout), 1500)}\nstderr:\n${clip(lastLines(stderr), 1500)}`;
+  let ended = null;
+  try {
+    child.stdin.write("whoami\n");
+    await waitUntil("the session's first answer", 20_000, () => {
+      if (child.exitCode !== null || child.signalCode !== null) throw new Error("the session ended");
+      return stdout.includes("alice");
+    }).catch((err) => {
+      throw new Error(`${err.message}; ${why()}`);
+    });
+
+    // The rdp sensor moves; every other sensor is sent as it is, with its id.
+    const before = (await api("/api/v1/agents")).find((a) => a.id === state.agentId);
+    const sshBefore = before.sensors.find((s) => s.kind === "ssh");
+    const sensors = before.sensors.map((s) => ({
+      id: s.id,
+      kind: s.kind,
+      enabled: s.enabled,
+      config: s.kind === "rdp" ? { ...s.config, port: newPort } : s.config,
+    }));
+    await api(`/api/v1/agents/${state.agentId}/sensors`, { method: "PUT", body: { sensors, sensorsVersion: before.sensorsVersion } });
+    const savedAt = Date.now();
+    // Two heartbeats after the save: the first takes the change, the second reports it running.
+    let beats = 0;
+    let lastBeat = savedAt;
+    await waitUntil("two heartbeats after the save", 30_000, async () => {
+      const seen = Date.parse((await api("/api/v1/agents")).find((a) => a.id === state.agentId).lastSeenAt);
+      if (seen > lastBeat) {
+        beats++;
+        lastBeat = seen;
+      }
+      return beats >= 2;
+    }, 250);
+    await waitUntil("the rdp sensor on its new port", 20_000, () => tcpOpen(newPort));
+    assert(!(await tcpOpen(RDP_PORT)), `the rdp sensor still listens on its old port ${RDP_PORT}`);
+
+    // The session opened before the change still answers.
+    assert(child.exitCode === null && child.signalCode === null, `the session ended with the change; ${why()}`);
+    child.stdin.write(`echo ${marker}\n`);
+    await waitUntil("the session's answer after the change", 20_000, () => {
+      if (child.exitCode !== null || child.signalCode !== null) throw new Error("the session ended");
+      return stdout.includes(marker);
+    }).catch((err) => {
+      throw new Error(`${err.message}; ${why()}`);
+    });
+    child.stdin.end("exit\n");
+    ended = await Promise.race([closed, sleep(15_000).then(() => null)]);
+    assert(ended !== null, `the session did not end after exit; ${why()}`);
+    assert(ended.code === 0, `the session ended with ${ended.code ?? ended.signal}; ${why()}`);
+
+    // One session reported both commands, in order: the same session, not a new one.
+    const session = await waitUntil("the session's commands reported", 30_000, async () => {
+      const bySession = new Map();
+      for (const i of await incidentsOf("ssh")) {
+        if (eventOf(i) !== "command") continue;
+        const d = i.event.detail;
+        if (!bySession.has(d.session)) bySession.set(d.session, []);
+        bySession.get(d.session).push(d);
+      }
+      for (const cmds of bySession.values()) {
+        const list = cmds.sort((a, b) => a.seq - b.seq).map((d) => d.command);
+        if (list.includes(`echo ${marker}`)) return list;
+      }
+      return null;
+    });
+    assert(
+      JSON.stringify(session) === JSON.stringify(["whoami", `echo ${marker}`, "exit"]),
+      `the session reported ${JSON.stringify(session)}`,
+    );
+    const after = (await api("/api/v1/agents")).find((a) => a.id === state.agentId);
+    const sshAfter = after.sensors.find((s) => s.kind === "ssh");
+    assert(sshAfter.id === sshBefore.id, `the ssh sensor's id changed: ${sshBefore.id} → ${sshAfter.id}`);
+    assert(sshAfter.state === "running", `the ssh sensor reports ${sshAfter.state}`);
+
+    // xfreerdp3 reaches the rdp sensor where it listens now.
+    const run = await runClient(rdpBin, [`/v:127.0.0.1:${newPort}`, "/u:carol", "/p:x", "/cert:ignore", "+auth-only"], clientEnv());
+    const request = await waitUntil("the rdp connection request on the new port", 30_000, async () =>
+      (await incidentsOf("rdp")).find((i) => eventOf(i) === "connection_request" && i.event.detail.cookie_user === "carol"),
+    ).catch((err) => {
+      throw new Error(`${err.message}; xfreerdp3 exit ${run.code ?? run.signal}:\n${clip(lastLines(`${run.stdout}${run.stderr}`), 1500)}`);
+    });
+    return (
+      `ssh session open across the rdp sensor's move ${RDP_PORT} → ${newPort} and ${beats} heartbeats: it answered ` +
+      `whoami before and "echo ${marker}" after, one session reported ${JSON.stringify(session)}, exit 0; ` +
+      `the ssh sensor kept its id and runs; the old port closed; xfreerdp3 on :${newPort}: connection_request ` +
+      `cookie_user "carol" (incident ${request.id})`
+    );
+  } finally {
+    clientOutput.push(stdout, stderr);
+    if (ended === null && child.exitCode === null && child.signalCode === null) killTree(child, "SIGKILL");
+  }
+}
+
 // ---------------------------------------------------------------- run
 
 say(
@@ -550,9 +699,11 @@ say(
 
 let setupError = null;
 const toRun = CHECKS.filter(([n]) => wants(n));
-const clientBin = new Map(toRun.map(([n, , client]) => [n, onPath(client)]));
+// Each check's clients (one, or a list), each with its path on PATH or null.
+const clientBin = new Map(toRun.map(([n, , client]) => [n, [client].flat().map((c) => [c, onPath(c)])]));
+const missingFor = (n) => clientBin.get(n).filter(([, p]) => !p).map(([c]) => c);
 try {
-  if (toRun.some(([n]) => clientBin.get(n))) {
+  if (toRun.some(([n]) => missingFor(n).length === 0)) {
     await setUp();
     say(`stack up: agent ${state.agentId} with rdp, smb (share Finance) and ssh sensors; word_doc token ${state.word}`);
   }
@@ -563,10 +714,10 @@ try {
 let passed = 0;
 let ran = 0;
 let skipped = 0;
-for (const [n, name, client, fn] of toRun) {
-  const bin = clientBin.get(n);
-  if (!bin) {
-    const missing = missingClients(n, name, [client]);
+for (const [n, name, , fn] of toRun) {
+  const absent = missingFor(n);
+  if (absent.length > 0) {
+    const missing = missingClients(n, name, absent);
     say(missing.line);
     if (missing.fail) ran++;
     else skipped++;
@@ -578,7 +729,7 @@ for (const [n, name, client, fn] of toRun) {
     continue;
   }
   try {
-    say(`PASS ${n} ${name} — ${await fn(bin)}`);
+    say(`PASS ${n} ${name} — ${await fn(...clientBin.get(n).map(([, p]) => p))}`);
     passed++;
   } catch (err) {
     say(`FAIL ${n} ${name} — ${err instanceof Error ? err.message : String(err)}`);

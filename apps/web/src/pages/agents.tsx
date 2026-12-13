@@ -1,9 +1,36 @@
 import { useEffect, useRef, useState } from "react";
-import { useSearchParams } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { DownloadCloud, Hammer, KeyRound, Plus, RefreshCw, RotateCcw, ShieldCheck, Terminal, Trash2, Upload } from "lucide-react";
 import { toast } from "sonner";
-import { api, ApiError, downloadFile, StepUpRequiredError, type AgentRow, type Capabilities, type CodeSignCertRow, type DeploymentRow, type EnrollmentTokenRow, type ReleaseKeyRow, type SensorRow, type TokenRow } from "../api.js";
+import {
+  api,
+  ApiError,
+  downloadFile,
+  errorText,
+  StepUpRequiredError,
+  type AgentGroup,
+  type AgentRow,
+  type Capabilities,
+  type CodeSignCertRow,
+  type DeploymentRow,
+  type EnrollApproval,
+  type EnrollmentTokenRow,
+  type ReleaseKeyRow,
+  type SensorRow,
+  type TokenListQueryInput,
+} from "../api.js";
 import { usePoll } from "@/lib/use-poll";
+import { useTokenPicker } from "@/lib/token-picker";
+import {
+  approvalLabel,
+  bootstrapApprovalText,
+  editorCurrent,
+  enrolledWithLabel,
+  orphanWarning,
+  rejectOrphanWarning,
+  type LiveCounts,
+} from "@/lib/fleet";
+import { Switch } from "@/components/ui/switch";
 import { Can, useSession } from "@/lib/session";
 import { InertText, inertString } from "@/lib/inert-text";
 import { clockTime, localDateTime, timeAgo } from "@/lib/time";
@@ -74,7 +101,8 @@ import { withStepUp } from "@/lib/step-up";
 import { AD_NOT_DEPLOYED } from "@/lib/directory";
 import { CLOUD_REFUSAL_WORDS, cloudProviderOf, cloudRefusalWords } from "@/lib/cloud";
 import { BreadcrumbsSection } from "./agents/breadcrumbs-section.js";
-import { SensorEditor } from "./agents/sensor-editor.js";
+import { SensorEditor, groupHref } from "./agents/sensor-editor.js";
+import { AgentGroupControl, GroupsTab } from "./agents/groups.js";
 import { sensorSummary } from "./agents/sensor-form.js";
 
 /** Checkbox selection state shared by the four removable lists on this page. */
@@ -165,8 +193,6 @@ const LIVE_BREADCRUMB_STATES = breadcrumbStateSchema.options.filter(
   (s) => !(FINAL_BREADCRUMB_STATES as readonly BreadcrumbState[]).includes(s),
 );
 
-type LiveCounts = { counts: Map<string, number>; cut: boolean } | null;
-
 /**
  * The most per-agent reads one count makes, and how many run at once: the
  * console shares the API's per-address request budget with everything else
@@ -223,24 +249,6 @@ async function liveBreadcrumbCounts(agentIds: readonly string[]): Promise<LiveCo
   } catch {
     return null;
   }
-}
-
-/**
- * What retiring agents does to their breadcrumbs, in a sentence: their
- * files stay on the hosts, and no agent (so not the console) can remove
- * them once the agent is gone. `undefined` while counting.
- */
-function orphanWarning(found: LiveCounts | undefined): string {
-  if (found === undefined) return "Counting the breadcrumbs this would leave on hosts…";
-  if (found === null) {
-    return "Retire its breadcrumbs first: once an agent is retired, no agent can remove their files, which stay on the host until they are removed there by hand.";
-  }
-  const n = [...found.counts.values()].reduce((a, b) => a + b, 0);
-  if (n === 0 && !found.cut) return "No breadcrumb is left behind: none is planted or pending.";
-  return (
-    `${found.cut ? "At least " : ""}${n} breadcrumb${n === 1 ? "" : "s"} not yet retired: their files stay on the host` +
-    " and can no longer be removed from the console once the agent is retired. Retire them first (Breadcrumbs, in the agent's drawer)."
-  );
 }
 
 /**
@@ -532,20 +540,52 @@ const AGENT_OS_OPTIONS = [
 
 function AddAgentDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (o: boolean) => void }) {
   const [bootstrap, setBootstrap] = useState<string | null>(null);
+  // Whether the bootstrap token's agents wait for approval (F0_ENROLL_APPROVAL); null from an older API.
+  const [bootstrapApproval, setBootstrapApproval] = useState<EnrollApproval | null>(null);
   const [managed, setManaged] = useState<EnrollmentTokenRow[]>([]);
-  const [fresh, setFresh] = useState<{ id: string; token: string; label: string } | null>(null);
+  const [fresh, setFresh] = useState<{ id: string; token: string; label: string; approval: EnrollApproval } | null>(null);
   const [label, setLabel] = useState("");
   const [expires, setExpires] = useState("");
+  // A new token holds the agents it enrolls for approval unless the operator chooses otherwise.
+  const [approval, setApproval] = useState<EnrollApproval>("required");
   const [osId, setOsId] = useState<string>("linux-amd64");
   const [busy, setBusy] = useState(false);
+  // The token whose approval is being switched.
+  const [switching, setSwitching] = useState<string | null>(null);
 
   const reload = () => {
-    api.getAgentBootstrap().then((b) => setBootstrap(b.enrollmentToken)).catch(() => {});
+    api
+      .getAgentBootstrap()
+      .then((b) => {
+        setBootstrap(b.enrollmentToken);
+        setBootstrapApproval(b.approval ?? null);
+      })
+      .catch(() => {});
     api.listEnrollmentTokens().then(setManaged).catch(() => setManaged([]));
   };
+
+  async function switchApproval(t: EnrollmentTokenRow, next: EnrollApproval) {
+    setSwitching(t.id);
+    try {
+      await api.setEnrollmentTokenApproval(t.id, next);
+      toast.success(
+        next === "auto"
+          ? `token "${inertString(t.label)}": agents it enrolls are approved automatically`
+          : `token "${inertString(t.label)}": agents it enrolls wait for approval`,
+      );
+      reload();
+    } catch (err) {
+      toast.error(errorText(err));
+    } finally {
+      setSwitching(null);
+    }
+  }
   useEffect(() => {
     if (open) {
       setFresh(null);
+      // Each opening starts from the safe choice: a session that once chose
+      // "Approve automatically" does not keep it for the next token.
+      setApproval("required");
       reload();
     }
   }, [open]);
@@ -555,9 +595,12 @@ function AddAgentDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (
   // otherwise the env bootstrap token.
   const token = fresh?.token ?? bootstrap;
   const tokenNote = fresh
-    ? `using new token "${inertString(fresh.label)}" (shown now — store it)`
+    ? `using new token "${inertString(fresh.label)}" (shown now — store it). ` +
+      (fresh.approval === "auto"
+        ? "Agents it enrolls are approved automatically."
+        : "Agents it enrolls wait for approval on this page.")
     : bootstrap
-      ? "using the F0_ENROLLMENT_TOKEN bootstrap value"
+      ? `using the F0_ENROLLMENT_TOKEN bootstrap value.${bootstrapApproval !== null ? ` ${bootstrapApprovalText(bootstrapApproval)}` : ""}`
       : null;
 
   const origin = window.location.origin;
@@ -590,14 +633,15 @@ function AddAgentDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (
         }
         hours = n;
       }
-      const created = await api.createEnrollmentToken(label.trim(), hours);
-      setFresh(created);
+      const created = await api.createEnrollmentToken(label.trim(), hours, approval);
+      setFresh({ ...created, approval: created.approval ?? approval });
       setLabel("");
       setExpires("");
       toast.success(`enrollment token "${inertString(created.label)}" created`);
       reload();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
+      // The API's own words (its detail), not the status-prefixed message.
+      toast.error(errorText(err));
     } finally {
       setBusy(false);
     }
@@ -669,6 +713,15 @@ function AddAgentDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (
                 onChange={(e) => setExpires(e.target.value)}
                 className="h-8 w-44"
               />
+              <Select value={approval} onValueChange={(v) => setApproval(v === "auto" ? "auto" : "required")}>
+                <SelectTrigger className="h-8 w-52" aria-label="Approval">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="required">Hold for approval</SelectItem>
+                  <SelectItem value="auto">Approve automatically</SelectItem>
+                </SelectContent>
+              </Select>
               <Button size="sm" variant="outline" disabled={busy} onClick={() => void create()}>
                 <Plus className="h-3.5 w-3.5" />
                 {busy ? "creating…" : "create token"}
@@ -693,9 +746,20 @@ function AddAgentDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (
                   {t.lastUsedAt ? ` · last ${timeAgo(t.lastUsedAt)}` : ""}
                   {t.expiresAt ? ` · expires ${new Date(t.expiresAt).toLocaleDateString()}` : ""}
                 </span>
+                {t.approval !== undefined && (
+                  <label className="ml-auto flex items-center gap-1.5 text-muted" data-testid="enrollment-token-approval">
+                    <Switch
+                      aria-label={`${inertString(t.label)}: approve automatically`}
+                      checked={t.approval === "auto"}
+                      disabled={switching === t.id}
+                      onCheckedChange={(on) => void switchApproval(t, on ? "auto" : "required")}
+                    />
+                    {t.approval === "auto" ? "approves automatically" : "holds for approval"}
+                  </label>
+                )}
                 <ConfirmButton
                   label="delete"
-                  className="ml-auto"
+                  className={t.approval === undefined ? "ml-auto" : undefined}
                   onConfirm={() =>
                     void api
                       .deleteEnrollmentToken(t.id)
@@ -715,7 +779,10 @@ function AddAgentDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (
           <p className="text-xs text-faint">
             The enrollment token authenticates the host once; the agent receives
             its own key at enrollment. A host that is already enrolled is refused
-            until you choose Allow re-enrollment in its drawer.
+            until you choose Allow re-enrollment in its drawer. An agent enrolled
+            with a token that holds for approval is listed under Waiting for
+            approval and is given nothing (sensors, deployments, breadcrumbs)
+            until it is approved.
           </p>
         </div>
       </DialogContent>
@@ -1382,6 +1449,10 @@ function deployRefusal(err: unknown): string | null {
   return null;
 }
 
+/** What the deploy picker reads: every active token (it leaves out the types that are never deployed). */
+const ACTIVE_TOKENS: TokenListQueryInput = { status: "active" };
+const everyToken = () => true;
+
 /**
  * Queue a token's file for the agent to write into a directory of its host.
  * No directory is filled in: the operator chooses one (the example in the
@@ -1390,10 +1461,16 @@ function deployRefusal(err: unknown): string | null {
  */
 function DeployTokenSection({ agent }: { agent: AgentRow }) {
   const agentId = agent.id;
-  const [tokens, setTokens] = useState<TokenRow[]>([]);
-  // Active cloud decoys, which are not offered: said once below the form when there are any.
-  const [cloudLeftOut, setCloudLeftOut] = useState(false);
-  const [directoryLeftOut, setDirectoryLeftOut] = useState(false);
+  // Every active token, page by page: the oldest is offered too.
+  const active = useTokenPicker(ACTIVE_TOKENS, everyToken);
+  const listed = Array.isArray(active) ? active : [];
+  // A cloud decoy is never deployed (its key would be stored in clear): it is not offered.
+  // Nor an ad_account: it is made in the directory by its script.
+  const tokens = listed.filter((t) => cloudProviderOf(t.type) === null && !isDirectoryTokenType(t.type));
+  // Active cloud decoys and ad_accounts, which are not offered: said once below the form when there are any.
+  const cloudLeftOut = listed.some((t) => cloudProviderOf(t.type) !== null);
+  const directoryLeftOut = listed.some((t) => isDirectoryTokenType(t.type));
+  const firstOffered = tokens[0]?.id;
   const [deployments, setDeployments] = useState<DeploymentRow[]>([]);
   const [tokenId, setTokenId] = useState("");
   const [targetDir, setTargetDir] = useState("");
@@ -1420,19 +1497,12 @@ function DeployTokenSection({ agent }: { agent: AgentRow }) {
   }, [hasPending, agentId]);
 
   useEffect(() => {
-    api
-      .listTokens()
-      .then((rows) => {
-        // A cloud decoy is never deployed (its key would be stored in clear): it is not offered.
-        // Nor an ad_account: it is made in the directory by its script.
-        const active = rows.filter((t) => t.status === "active" && cloudProviderOf(t.type) === null && !isDirectoryTokenType(t.type));
-        setTokens(active);
-        setDirectoryLeftOut(rows.some((t) => t.status === "active" && isDirectoryTokenType(t.type)));
-        setCloudLeftOut(rows.some((t) => t.status === "active" && cloudProviderOf(t.type) !== null));
-        if (active.length > 0) setTokenId((cur) => cur || active[0]!.id);
-      })
-      .catch(() => {});
+    if (firstOffered !== undefined) setTokenId((cur) => cur || firstOffered);
+  }, [firstOffered]);
+
+  useEffect(() => {
     void reload();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [agentId]);
 
   async function deploy() {
@@ -1468,7 +1538,7 @@ function DeployTokenSection({ agent }: { agent: AgentRow }) {
       <div className="flex flex-wrap gap-2">
         <Select value={tokenId} onValueChange={setTokenId}>
           <SelectTrigger className="h-8 min-w-44 flex-1">
-            <SelectValue placeholder="token…" />
+            <SelectValue placeholder={active === null ? "loading tokens…" : "token…"} />
           </SelectTrigger>
           <SelectContent>
             {tokens.map((t) => (
@@ -1504,6 +1574,11 @@ function DeployTokenSection({ agent }: { agent: AgentRow }) {
       <p id={`deploy-dir-hint-${agentId}`} className="text-xs text-faint">
         The directory the file is written into, on the host. {CREATE_ONLY_HINT}
       </p>
+      {active === "unreadable" && (
+        <p role="alert" className="text-xs text-danger">
+          The token list could not be read, so no token is offered: close the drawer and open it again to try again.
+        </p>
+      )}
       {directoryLeftOut && <p className="text-xs text-faint">{AD_NOT_DEPLOYED}</p>}
       {cloudLeftOut && <p className="text-xs text-faint">{CLOUD_REFUSAL_WORDS.cloud_token_not_deployable}</p>}
       {(dirIssue !== null || refused !== null) && (
@@ -1597,17 +1672,25 @@ function HostWritesWarning({ agent }: { agent: AgentRow }) {
 function AgentDrawer({
   agent,
   agents,
+  groups,
+  groupNames,
   onClose,
   onChanged,
 }: {
   agent: AgentRow | null;
   /** Every agent, for the breadcrumb form's targets. */
   agents: AgentRow[];
+  /** Every group, for the Group control; null while they load or when they could not be read. */
+  groups: readonly AgentGroup[] | null;
+  /** Each group's name, by id. */
+  groupNames: ReadonlyMap<string, string>;
   onClose: () => void;
   onChanged: () => void;
 }) {
   const [memo, setMemo] = useState("");
   const [editingSensors, setEditingSensors] = useState(false);
+  // The version the last sensor save answered: the editor opens again once the page has read it (editorCurrent).
+  const [savedVersion, setSavedVersion] = useState<number | null>(null);
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   const { can } = useSession();
@@ -1624,11 +1707,18 @@ function AgentDrawer({
     };
   }, [confirming, agentId]);
 
+  // Another agent opened: its own memo, no editor open. Keyed on the id, not
+  // the row: the fleet is polled, and a new row every 15 s closed the sensor
+  // editor, losing an edit that a refused save (sensors_changed) keeps.
   useEffect(() => {
-    setMemo(agent?.memo ?? "");
     setEditingSensors(false);
+    setSavedVersion(null);
     setConfirming(false);
-  }, [agent]);
+  }, [agentId]);
+  const storedMemo = agent?.memo ?? "";
+  useEffect(() => {
+    setMemo(storedMemo);
+  }, [agentId, storedMemo]);
 
   /** Run `fn`; toast the string it answers, or else `done`. */
   async function act(fn: () => Promise<unknown>, done: string) {
@@ -1673,6 +1763,30 @@ function AgentDrawer({
               </SheetDescription>
             </SheetHeader>
             <SheetBody className="space-y-5">
+              {approvalLabel(agent) !== null && (
+                <div
+                  role="status"
+                  data-testid="agent-drawer-pending"
+                  className="rounded-md border border-warning/30 bg-warning-dim p-2.5 text-xs text-warning"
+                >
+                  <p>
+                    <Badge variant="medium" className="mr-1.5">
+                      pending
+                    </Badge>
+                    This agent is {approvalLabel(agent)}: it is given no sensors, deployments or breadcrumb files until
+                    it is approved under Waiting for approval, above the fleet.
+                  </p>
+                </div>
+              )}
+              {agent.groupId != null && (
+                <p className="text-xs text-muted" data-testid="agent-drawer-group">
+                  Runs the sensors of group{" "}
+                  <Link to={groupHref(agent.groupId)} className="text-accent underline-offset-4 hover:underline">
+                    <InertText value={groupLabel(groupNames, agent.groupId)} />
+                  </Link>{" "}
+                  beside its own.
+                </p>
+              )}
               <HostWritesWarning agent={agent} />
               <div className="space-y-1.5">
                 <Label>Memo</Label>
@@ -1707,6 +1821,12 @@ function AgentDrawer({
                       variant="outline"
                       size="sm"
                       onClick={() => setEditingSensors(!editingSensors)}
+                      disabled={!editingSensors && !editorCurrent(agent.sensorsVersion, savedVersion)}
+                      title={
+                        !editingSensors && !editorCurrent(agent.sensorsVersion, savedVersion)
+                          ? "Reading the saved sensors…"
+                          : undefined
+                      }
                     >
                       {editingSensors ? "close editor" : "edit sensors"}
                     </Button>
@@ -1721,6 +1841,11 @@ function AgentDrawer({
                       <span className="truncate text-xs text-faint">
                         <InertText value={sensorSummary(s.config)} />
                       </span>
+                      {s.groupId != null && (
+                        <span className="shrink-0 text-[11px] text-muted">
+                          from group <InertText value={groupLabel(groupNames, s.groupId)} />
+                        </span>
+                      )}
                       <span className="ml-auto shrink-0 font-mono text-xs text-faint">
                         → {String(s.config["token_id"] ?? "no token")}
                       </span>
@@ -1738,8 +1863,11 @@ function AgentDrawer({
                     agentId={agent.id}
                     platform={agent.platform}
                     initial={agent.sensors}
-                    onDone={() => {
+                    sensorsVersion={agent.sensorsVersion}
+                    groupNames={groupNames}
+                    onDone={(saved) => {
                       setEditingSensors(false);
+                      setSavedVersion(saved);
                       onChanged();
                     }}
                   />
@@ -1747,6 +1875,10 @@ function AgentDrawer({
               </div>
 
               <Can permission="agents:write">
+                <Separator />
+
+                <AgentGroupControl agent={agent} groups={groups} onChanged={onChanged} />
+
                 <Separator />
 
                 <DeployTokenSection key={agent.id} agent={agent} />
@@ -1828,6 +1960,228 @@ function AgentDrawer({
   );
 }
 
+/** A group's name by its id: the id itself when the groups could not be read. */
+function groupLabel(groupNames: ReadonlyMap<string, string>, groupId: string): string {
+  return groupNames.get(groupId) ?? groupId;
+}
+
+/** An agent's "pending" mark and its group, under its host name in the fleet table. */
+function AgentTags({ agent, groupNames }: { agent: AgentRow; groupNames: ReadonlyMap<string, string> }) {
+  const waiting = approvalLabel(agent);
+  if (waiting === null && agent.groupId == null) return null;
+  return (
+    <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[11px] font-normal">
+      {waiting !== null && (
+        <Badge variant="medium" title={waiting} data-testid="agent-pending">
+          pending
+        </Badge>
+      )}
+      {agent.groupId != null && (
+        <Link
+          to={groupHref(agent.groupId)}
+          onClick={(e) => e.stopPropagation()}
+          className="text-accent underline-offset-4 hover:underline"
+        >
+          group <InertText value={groupLabel(groupNames, agent.groupId)} />
+        </Link>
+      )}
+    </div>
+  );
+}
+
+/** What rejecting a waiting agent does, said beside the control. */
+const REJECT_WORDS = "Reject deletes this agent; the host keeps its files";
+
+/**
+ * "Waiting for approval": the agents enrolled (or re-enrolled) under a
+ * token that holds them. Each is given nothing (sensors, deployments,
+ * breadcrumb files) until someone who may write agents approves it, after
+ * confirming their key (step-up); Reject retires it. Every value here but
+ * the token's label was chosen by the agent, and is shown inert.
+ */
+function PendingApprovalSection({ pending, onChanged }: { pending: AgentRow[]; onChanged: () => void }) {
+  const canWrite = useSession().can("agents:write");
+  const stepUp = useStepUp("approve");
+  const [tokens, setTokens] = useState<EnrollmentTokenRow[]>([]);
+  const [busy, setBusy] = useState<string | null>(null);
+  // A refusal per agent, in the API's words, shown on its row.
+  const [refusals, setRefusals] = useState<ReadonlyMap<string, string>>(new Map());
+  const waiting = pending.length > 0;
+  // The agent whose Reject confirmation is open, and the breadcrumbs it
+  // would leave on its host: counted when the confirmation opens, as Retire does.
+  const [rejecting, setRejecting] = useState<string | null>(null);
+  const [rejectOrphans, setRejectOrphans] = useState<LiveCounts | undefined>(undefined);
+  useEffect(() => {
+    setRejectOrphans(undefined);
+    if (rejecting === null) return;
+    let live = true;
+    void liveBreadcrumbCounts([rejecting]).then((found) => live && setRejectOrphans(found));
+    return () => {
+      live = false;
+    };
+  }, [rejecting]);
+
+  useEffect(() => {
+    if (!waiting) return;
+    let live = true;
+    api
+      .listEnrollmentTokens()
+      .then((t) => live && setTokens(t))
+      .catch(() => live && setTokens([]));
+    return () => {
+      live = false;
+    };
+  }, [waiting]);
+
+  function refuse(id: string, words: string | null) {
+    setRefusals((cur) => {
+      const next = new Map(cur);
+      if (words === null) next.delete(id);
+      else next.set(id, words);
+      return next;
+    });
+  }
+
+  async function approve(a: AgentRow) {
+    setBusy(a.id);
+    refuse(a.id, null);
+    try {
+      await withStepUp(() => api.approveAgent(a.id), stepUp.ask);
+      toast.success(`${inertString(a.hostname)} approved: its next heartbeat gives it its sensors`);
+      onChanged();
+    } catch (err) {
+      if (err instanceof StepUpRequiredError) {
+        refuse(a.id, "Not approved: your access key was not confirmed.");
+      } else if (err instanceof ApiError && err.status === 404) {
+        toast.error("This agent was removed meanwhile.");
+        onChanged();
+      } else {
+        // breadcrumbs_delivered, agent_not_pending, a role without agents:write: the API's words.
+        refuse(a.id, `Not approved: ${errorText(err)}`);
+        if (err instanceof ApiError && err.code === "agent_not_pending") onChanged();
+      }
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function reject(a: AgentRow) {
+    setBusy(a.id);
+    refuse(a.id, null);
+    setRejecting(null);
+    try {
+      const { breadcrumbsOrphaned: n } = await api.rejectAgent(a.id);
+      toast.success(
+        n !== null && n > 0
+          ? `agent rejected; ${n} breadcrumb file${n === 1 ? "" : "s"} left on its host: see Breadcrumbs`
+          : "agent rejected",
+      );
+      onChanged();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) {
+        toast.error("This agent was removed meanwhile.");
+        onChanged();
+      } else {
+        refuse(a.id, `Not rejected: ${errorText(err)}`);
+        if (err instanceof ApiError && err.code === "agent_not_pending") onChanged();
+      }
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  if (!waiting) return null;
+  return (
+    <Card className="border-warning/40" data-testid="pending-approval">
+      <CardHeader>
+        <CardTitle>Waiting for approval</CardTitle>
+        <CardDescription>
+          Enrolled with a token that holds its agents for approval: each is given no sensors, deployments or
+          breadcrumb files until it is approved. Approve only a host you expected to enroll. {REJECT_WORDS}.
+        </CardDescription>
+      </CardHeader>
+      {stepUp.dialog}
+      <Table>
+        <TableHeader>
+          <TableRow>
+            <TableHead>Hostname</TableHead>
+            <TableHead>Platform</TableHead>
+            <TableHead>Last address</TableHead>
+            <TableHead>Enrolled with</TableHead>
+            <TableHead>Since</TableHead>
+            {canWrite && <TableHead className="w-48" />}
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {pending.map((a) => (
+            <TableRow key={a.id} data-testid="pending-agent">
+              <TableCell className="max-w-64 font-medium">
+                <ClampedText value={a.hostname} />
+                <div className="font-mono text-[11px] font-normal text-faint">{a.id}</div>
+                {refusals.has(a.id) && (
+                  <p role="alert" className="text-xs font-normal text-danger wrap-anywhere">
+                    <InertText value={refusals.get(a.id) ?? ""} />
+                  </p>
+                )}
+                {canWrite && rejecting === a.id && (
+                  <div
+                    className="mt-2 space-y-2 rounded-md border border-danger/30 bg-danger-dim p-2 font-normal"
+                    data-testid="reject-agent-confirm"
+                  >
+                    <p className="text-xs text-foreground">{REJECT_WORDS}.</p>
+                    <p className="text-xs text-warning" data-testid="reject-agent-breadcrumbs">
+                      {rejectOrphanWarning(rejectOrphans)}
+                    </p>
+                    <div className="flex gap-2">
+                      <Button variant="destructive" size="sm" disabled={busy !== null} onClick={() => void reject(a)}>
+                        {busy === a.id ? "rejecting…" : "confirm reject"}
+                      </Button>
+                      <Button variant="outline" size="sm" onClick={() => setRejecting(null)}>
+                        cancel
+                      </Button>
+                    </div>
+                  </div>
+                )}
+              </TableCell>
+              <TableCell className="max-w-40 text-muted">
+                <ClampedText value={a.platform} />
+              </TableCell>
+              <TableCell className="max-w-40 font-mono text-xs text-muted">
+                {a.lastSourceIp ? <ClampedText value={a.lastSourceIp} /> : "—"}
+              </TableCell>
+              <TableCell className="max-w-48 text-muted">
+                <ClampedText value={enrolledWithLabel(a.enrolledVia, tokens)} />
+              </TableCell>
+              <TableCell className="text-muted">
+                {a.pendingSince ? <span title={localDateTime(a.pendingSince)}>{timeAgo(a.pendingSince)}</span> : "—"}
+              </TableCell>
+              {canWrite && (
+                <TableCell>
+                  <span className="flex items-center gap-1">
+                    <Button size="sm" disabled={busy !== null} onClick={() => void approve(a)}>
+                      {busy === a.id ? "…" : "Approve"}
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="text-danger hover:text-danger"
+                      title={REJECT_WORDS}
+                      disabled={busy !== null || rejecting === a.id}
+                      onClick={() => setRejecting(a.id)}
+                    >
+                      Reject
+                    </Button>
+                  </span>
+                </TableCell>
+              )}
+            </TableRow>
+          ))}
+        </TableBody>
+      </Table>
+    </Card>
+  );
+}
+
 export function AgentsPage() {
   const { data: agents, error, loading, reload } = usePoll<AgentRow[]>(() => api.listAgents());
   const [addOpen, setAddOpen] = useState(false);
@@ -1850,7 +2204,34 @@ export function AgentsPage() {
     };
   }, [sel.confirm, sel.sel]);
   const canWrite = useSession().can("agents:write");
+  // The groups (their names for the agents that run a group's sensors, the
+  // Groups tab, the drawer's Group control); an agent's group is named by its
+  // id when they cannot be read.
+  const groups = usePoll(() => api.listAgentGroups(), 60_000);
+  const groupNames: ReadonlyMap<string, string> = new Map((groups.data ?? []).map((g) => [g.id, g.name] as const));
+  // ?tab=fleet|groups; a group's page is ?tab=groups&group=<id> (groupHref).
+  const tab: AgentsTab = searchParams.get("tab") === "groups" ? "groups" : "fleet";
+  const groupParam = tab === "groups" ? searchParams.get("group") : null;
+  // A link to another tab or group (a group's name in the drawer) leaves the drawer: close it.
+  const shownAt = useRef(`${tab}:${groupParam ?? ""}`);
+  useEffect(() => {
+    const at = `${tab}:${groupParam ?? ""}`;
+    if (at === shownAt.current) return;
+    shownAt.current = at;
+    setSelectedId(null);
+  }, [tab, groupParam]);
+
+  function showTab(next: AgentsTab, group: string | null = null) {
+    setSearchParams((prev) => {
+      prev.set("tab", next);
+      prev.delete("agent");
+      if (group !== null) prev.set("group", group);
+      else prev.delete("group");
+      return prev;
+    });
+  }
   const list = agents ?? [];
+  const pending = list.filter((a) => a.approval === "pending");
   const selected = list.find((a) => a.id === selectedId) ?? null;
 
   async function retireSelected() {
@@ -1882,114 +2263,137 @@ export function AgentsPage() {
       </PageHeader>
       {error && <p className="text-sm text-danger">{error}</p>}
 
-      {canWrite && sel.sel.size > 0 && (
-        <SelectionBar
-          count={sel.sel.size}
-          label="retire permanently"
-          confirm={sel.confirm}
-          setConfirm={sel.setConfirm}
-          onDelete={() => void retireSelected()}
-          onClear={sel.clear}
-          busy={bulkBusy}
-          warning={orphanWarning(bulkOrphans)}
-        />
+      <AgentsTabs tab={tab} onChange={(t) => showTab(t)} />
+
+      {tab === "groups" && (
+        <div role="tabpanel" id="agents-tabpanel-groups" aria-labelledby="agents-tab-groups">
+          <GroupsTab
+            groups={groups}
+            selectedId={groupParam}
+            onSelect={(id) => showTab("groups", id)}
+            onOpenAgent={setSelectedId}
+            onAgentsChanged={() => void reload()}
+          />
+        </div>
       )}
 
-      <Card>
-        <Table>
-          <TableHeader>
-            <TableRow>
-              {canWrite && (
-                <TableHead className="w-8">
-                  <input
-                    type="checkbox"
-                    className="h-3.5 w-3.5 accent-accent"
-                    checked={list.length > 0 && list.every((a) => sel.sel.has(a.id))}
-                    onChange={() => sel.toggleAll(list.map((a) => a.id))}
-                  />
-                </TableHead>
-              )}
-              <TableHead>Hostname</TableHead>
-              <TableHead>Memo</TableHead>
-              <TableHead>Platform</TableHead>
-              <TableHead>Sensors</TableHead>
-              <TableHead>Last seen</TableHead>
-              <TableHead>Status</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {list.map((a) => (
-              <TableRow key={a.id} className="cursor-pointer" onClick={() => setSelectedId(a.id)}>
-                {canWrite && (
-                  <TableCell onClick={(e) => e.stopPropagation()}>
-                    <input
-                      type="checkbox"
-                      className="h-3.5 w-3.5 accent-accent"
-                      checked={sel.sel.has(a.id)}
-                      onChange={() => sel.toggle(a.id)}
-                    />
-                  </TableCell>
-                )}
-                <TableCell className="max-w-64 font-medium wrap-anywhere">
-                  <InertText value={a.hostname} />
-                  {reenrollOpen(a) && (
-                    <div className="text-[11px] font-normal text-warning" title={localDateTime(a.reenrollUntil)}>
-                      re-enrollment open until {clockTime(a.reenrollUntil)}
-                    </div>
-                  )}
-                </TableCell>
-                <TableCell className="max-w-40 truncate text-muted">
-                  <InertText value={a.memo ?? "—"} />
-                </TableCell>
-                <TableCell className="text-muted">
-                  <InertText value={a.platform} /> · v<InertText value={a.version} />
-                </TableCell>
-                <TableCell className="max-w-96">
-                  <span className="flex flex-col gap-1">
-                    {a.sensors.length === 0 && <span className="text-faint">—</span>}
-                    {a.sensors.map((s) => (
-                      <span key={s.id} className="flex min-w-0 items-center gap-2">
-                        <Badge variant={s.enabled ? "outline" : "default"} className="shrink-0 font-mono text-[10px]">
-                          {s.kind}
-                        </Badge>
-                        <SensorStateLine sensor={s} lastSeenAt={a.lastSeenAt} />
-                      </span>
-                    ))}
-                  </span>
-                </TableCell>
-                <TableCell className="text-muted">
-                  {a.lastSeenAt ? timeAgo(a.lastSeenAt) : "never"}
-                </TableCell>
-                <TableCell>
-                  <OnlineDot agent={a} />
-                </TableCell>
-              </TableRow>
-            ))}
-          </TableBody>
-        </Table>
-        {list.length === 0 && (
-          <p className="p-5 text-sm text-faint">
-            {loading && !agents
-              ? "Loading agents…"
-              : canWrite
-                ? "No agents enrolled — use Add agent to get an install one-liner."
-                : "No agents enrolled."}
-          </p>
-        )}
-      </Card>
+      {tab === "fleet" && (
+        <div role="tabpanel" id="agents-tabpanel-fleet" aria-labelledby="agents-tab-fleet" className="space-y-4">
+          <PendingApprovalSection pending={pending} onChanged={() => void reload()} />
 
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        <ReleasesCard />
-        <SigningKeysCard />
-        <div className="lg:col-span-2">
-          <CodeSigningCard />
+          {canWrite && sel.sel.size > 0 && (
+            <SelectionBar
+              count={sel.sel.size}
+              label="retire permanently"
+              confirm={sel.confirm}
+              setConfirm={sel.setConfirm}
+              onDelete={() => void retireSelected()}
+              onClear={sel.clear}
+              busy={bulkBusy}
+              warning={orphanWarning(bulkOrphans)}
+            />
+          )}
+
+          <Card>
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  {canWrite && (
+                    <TableHead className="w-8">
+                      <input
+                        type="checkbox"
+                        className="h-3.5 w-3.5 accent-accent"
+                        checked={list.length > 0 && list.every((a) => sel.sel.has(a.id))}
+                        onChange={() => sel.toggleAll(list.map((a) => a.id))}
+                      />
+                    </TableHead>
+                  )}
+                  <TableHead>Hostname</TableHead>
+                  <TableHead>Memo</TableHead>
+                  <TableHead>Platform</TableHead>
+                  <TableHead>Sensors</TableHead>
+                  <TableHead>Last seen</TableHead>
+                  <TableHead>Status</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {list.map((a) => (
+                  <TableRow key={a.id} className="cursor-pointer" onClick={() => setSelectedId(a.id)}>
+                    {canWrite && (
+                      <TableCell onClick={(e) => e.stopPropagation()}>
+                        <input
+                          type="checkbox"
+                          className="h-3.5 w-3.5 accent-accent"
+                          checked={sel.sel.has(a.id)}
+                          onChange={() => sel.toggle(a.id)}
+                        />
+                      </TableCell>
+                    )}
+                    <TableCell className="max-w-64 font-medium wrap-anywhere">
+                      <InertText value={a.hostname} />
+                      <AgentTags agent={a} groupNames={groupNames} />
+                      {reenrollOpen(a) && (
+                        <div className="text-[11px] font-normal text-warning" title={localDateTime(a.reenrollUntil)}>
+                          re-enrollment open until {clockTime(a.reenrollUntil)}
+                        </div>
+                      )}
+                    </TableCell>
+                    <TableCell className="max-w-40 truncate text-muted">
+                      <InertText value={a.memo ?? "—"} />
+                    </TableCell>
+                    <TableCell className="text-muted">
+                      <InertText value={a.platform} /> · v<InertText value={a.version} />
+                    </TableCell>
+                    <TableCell className="max-w-96">
+                      <span className="flex flex-col gap-1">
+                        {a.sensors.length === 0 && <span className="text-faint">—</span>}
+                        {a.sensors.map((s) => (
+                          <span key={s.id} className="flex min-w-0 items-center gap-2">
+                            <Badge variant={s.enabled ? "outline" : "default"} className="shrink-0 font-mono text-[10px]">
+                              {s.kind}
+                            </Badge>
+                            <SensorStateLine sensor={s} lastSeenAt={a.lastSeenAt} />
+                          </span>
+                        ))}
+                      </span>
+                    </TableCell>
+                    <TableCell className="text-muted">
+                      {a.lastSeenAt ? timeAgo(a.lastSeenAt) : "never"}
+                    </TableCell>
+                    <TableCell>
+                      <OnlineDot agent={a} />
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+            {list.length === 0 && (
+              <p className="p-5 text-sm text-faint">
+                {loading && !agents
+                  ? "Loading agents…"
+                  : canWrite
+                    ? "No agents enrolled — use Add agent to get an install one-liner."
+                    : "No agents enrolled."}
+              </p>
+            )}
+          </Card>
+
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+            <ReleasesCard />
+            <SigningKeysCard />
+            <div className="lg:col-span-2">
+              <CodeSigningCard />
+            </div>
+          </div>
         </div>
-      </div>
+      )}
 
       <AddAgentDialog open={addOpen} onOpenChange={setAddOpen} />
       <AgentDrawer
         agent={selected}
         agents={list}
+        groups={groups.data}
+        groupNames={groupNames}
         onClose={() => {
           setSelectedId(null);
           if (searchParams.has("agent")) {
@@ -2002,8 +2406,49 @@ export function AgentsPage() {
             );
           }
         }}
-        onChanged={() => void reload()}
+        onChanged={() => {
+          void reload();
+          void groups.reload();
+        }}
       />
     </section>
+  );
+}
+
+type AgentsTab = "fleet" | "groups";
+
+/** The page's two tabs: the fleet, and the groups. */
+function AgentsTabs({ tab, onChange }: { tab: AgentsTab; onChange: (t: AgentsTab) => void }) {
+  const tabs: readonly { id: AgentsTab; label: string }[] = [
+    { id: "fleet", label: "Fleet" },
+    { id: "groups", label: "Groups" },
+  ];
+  return (
+    <div role="tablist" aria-label="Agents" className="flex gap-1 border-b border-border">
+      {tabs.map((t) => (
+        <button
+          key={t.id}
+          type="button"
+          role="tab"
+          id={`agents-tab-${t.id}`}
+          aria-selected={tab === t.id}
+          aria-controls={`agents-tabpanel-${t.id}`}
+          tabIndex={tab === t.id ? 0 : -1}
+          onClick={() => onChange(t.id)}
+          onKeyDown={(e) => {
+            if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
+            const next = tab === "fleet" ? "groups" : "fleet";
+            onChange(next);
+            document.getElementById(`agents-tab-${next}`)?.focus();
+          }}
+          className={cn(
+            "-mb-px cursor-pointer border-b-2 px-3 py-1.5 text-sm transition-colors focus-visible:outline-2 focus-visible:outline-accent",
+            tab === t.id ? "border-accent text-foreground" : "border-transparent text-muted hover:text-foreground",
+          )}
+        >
+          {t.label}
+        </button>
+      ))}
+    </div>
   );
 }

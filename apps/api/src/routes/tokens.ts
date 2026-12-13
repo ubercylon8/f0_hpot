@@ -49,6 +49,7 @@ import {
 } from "../db/schema.js";
 import { systemAlertLimitKey } from "../alerts/health.js";
 import { hostLabel } from "../alerts/render.js";
+import { groupTokenInUseMessage, tokensInGroupProfiles } from "../groups/token-use.js";
 import { forgetDecoyHash } from "../decoy-files.js";
 import { CLOUD_REFUSAL_MESSAGES } from "./cloud.js";
 import { BadCursorError, cloudOf, containsPattern, listTokensLegacy, listTokensPage, storedTags, tokenMetaOf } from "../token-list.js";
@@ -68,6 +69,7 @@ import { CloneRefusedError, guardedGet, type CloneRefusal } from "../net-guard.j
 import { attribute, attributeCloudKey, attributionDeps } from "../breadcrumbs/attribute.js";
 import type { BreadcrumbKey } from "../breadcrumbs/keys.js";
 import {
+  acceptSentCaptured,
   redactStored,
   revealSecrets,
   searchableEvent,
@@ -95,6 +97,8 @@ const MAX_TOLD_CRITICAL = 4096;
 
 /** A failed group join at ingest is logged at most once in this long. */
 const GROUP_JOIN_WARN_INTERVAL_MS = 60_000;
+/** How often the count of reports refused for a pending agent is logged, at most. */
+const PENDING_REPORT_LOG_INTERVAL_MS = 60_000;
 /** A failed suppression lookup at ingest is logged at most once in this long. */
 const SUPPRESSION_LOOKUP_WARN_INTERVAL_MS = 60_000;
 
@@ -333,6 +337,13 @@ export function registerTokenRoutes(
       request.audit.detail = { error: "directory_token_watched", tokens: [...watched.keys()].slice(0, 20) };
       return reply.code(409).send({ error: "directory_token_watched", message: watchedRefusal(watched) });
     }
+    // A token a group's profile names is not deleted (a member joining later
+    // would be given a sensor or a file naming nothing).
+    const inProfiles = tokensInGroupProfiles(db, ids);
+    if (inProfiles.size > 0) {
+      request.audit.detail = { error: "group_token_in_use", tokens: [...inProfiles.keys()].slice(0, 20) };
+      return reply.code(409).send({ error: "group_token_in_use", message: groupTokenInUseMessage(inProfiles) });
+    }
     // Count rows that actually existed: reporting ids.length let the
     // console claim it deleted tokens that were already gone.
     const present = db
@@ -422,6 +433,11 @@ export function registerTokenRoutes(
       if (watched.size > 0) {
         request.audit.detail = { error: "directory_token_watched" };
         return reply.code(409).send({ error: "directory_token_watched", message: watchedRefusal(watched) });
+      }
+      const inProfiles = tokensInGroupProfiles(db, [id]);
+      if (inProfiles.size > 0) {
+        request.audit.detail = { error: "group_token_in_use" };
+        return reply.code(409).send({ error: "group_token_in_use", message: groupTokenInUseMessage(inProfiles) });
       }
       db.transaction((tx) => hardDeleteToken(tx as unknown as Db, id));
       return reply.send({ ok: true, deleted: "hard" });
@@ -918,6 +934,18 @@ export function registerTokenRoutes(
   // `high`: one line per agent per process. Bounded: past the cap it starts
   // over, and an agent may be named again.
   const toldCritical = new Set<string>();
+  // Reports refused because their agent waits for approval: not audited
+  // (the agent keeps them in its spool and sends them again, so each would be
+  // counted many times); a count is logged at most once a minute.
+  let pendingRefused = 0;
+  let pendingLoggedAt: number | null = null;
+  const pendingReportRefused = (log: { info: (msg: string) => void }, at: number) => {
+    pendingRefused += 1;
+    if (pendingLoggedAt !== null && at >= pendingLoggedAt && at - pendingLoggedAt < PENDING_REPORT_LOG_INTERVAL_MS) return;
+    pendingLoggedAt = at;
+    log.info(`${pendingRefused} report(s) from agents waiting for approval refused (agent_pending)`);
+    pendingRefused = 0;
+  };
   // A failed group join is logged at most once a minute, by the error's
   // class: the message of a database error may quote a value.
   let groupJoinWarnedAt: number | null = null;
@@ -982,6 +1010,13 @@ export function registerTokenRoutes(
       // token's rules, whatever its detail says.
       const principal = request.principal;
       const agentId = principal?.kind === "agent" ? principal.id : null;
+      // An agent waiting for approval runs nothing the console gave it: its
+      // reports are refused before the binding check (decision 10).
+      if (agentId !== null && db.select({ approval: agents.approval }).from(agents).where(eq(agents.id, agentId)).get()?.approval === "pending") {
+        pendingReportRefused(request.log, now());
+        request.audit.unrecordedRefusal = "agent_pending";
+        return reply.code(403).send({ error: "agent_pending", message: "this agent waits for approval in the console" });
+      }
       const token =
         agentId !== null && !isTokenAssigned(db, agentId, parsed.data.tokenId)
           ? undefined
@@ -1095,8 +1130,9 @@ export function registerTokenRoutes(
         .toString(36)
         .slice(2, 8)}`;
       const receivedAt = new Date(now());
-      let reported: Record<string, unknown> = { ...eventRecord };
-      delete reported["captured"];
+      // Only an agent may say it lost a captured value; any other sender's
+      // `captured` list is dropped here (vault.ts).
+      let reported: Record<string, unknown> = acceptSentCaptured({ ...eventRecord }, agentId !== null);
       // A cloud token's event carries the API's judgement (cloud/ingest.ts):
       // the outcome and the verdict in `detail`, and on a key_used the
       // cloud's own caller as the source and its time as the event's, the
@@ -1125,8 +1161,9 @@ export function registerTokenRoutes(
       // Captured credentials leave the event here, whoever sent it: the
       // incident row, its alert and every reader get the redacted event,
       // and the values go to the vault in the same transaction. Only the API
-      // says what was captured: a `captured` list the sender supplied is
-      // dropped first (splitCaptured would merge it in). A presented cloud
+      // says what was captured: a `captured` list the sender supplied was
+      // dropped above but for an agent's lost entries, which carry no value
+      // and prove nothing (splitCaptured merges them in). A presented cloud
       // secret (`detail.cloud_secret`, the `x-api-key` header) is dropped
       // here too, from every event, and stored nowhere.
       const { event: storedEvent, secrets } = splitCaptured(reported);

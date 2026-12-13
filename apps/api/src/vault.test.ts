@@ -17,7 +17,7 @@ import { SEALED_COLUMNS, scrubPending } from "./sealed-columns.js";
 import { SEALED_PREFIX } from "./sealing.js";
 import { buildServer } from "./server.js";
 import { agentEvent, agentFixture, bearer, makeKey } from "./test-helpers.js";
-import { backfillVault, REVEALS_PER_MINUTE, splitCaptured, VAULT_BACKFILL_BATCH } from "./vault.js";
+import { backfillVault, MAX_LOST_LENGTH, REVEALS_PER_MINUTE, splitCaptured, VAULT_BACKFILL_BATCH } from "./vault.js";
 
 // ---------------------------------------------------------------------------
 // Fixtures. Passwords and keys are built at run time: the repository is
@@ -181,6 +181,9 @@ function insertRawAlert(db: Db, tokenId: string, event: Record<string, unknown>,
 
 const sshEvent = (tokenId: string, password: string) =>
   agentEvent(tokenId, { event: "credential_attempt", user: "root", password });
+
+/** An agent's SSH login event whose password the agent no longer holds. */
+const sshEventWithout = (tokenId: string) => agentEvent(tokenId, { event: "credential_attempt", user: "root", auth: "password" });
 
 /** What the retention sweep does to an incident's entries when it deletes their values. */
 function markExpired(db: Db, incidentId: string, names: string[]): void {
@@ -480,6 +483,136 @@ describe("ingest", () => {
     expect(JSON.parse(row?.event ?? "null")).not.toHaveProperty("captured");
     expect((await get(b.app, `/api/v1/incidents/${id}`)).json().event).not.toHaveProperty("captured");
     expect((await reveal(b.app, id)).statusCode).toBe(404);
+  });
+
+  it("an agent's lost entry is stored as sent, reveals nothing and names no value", async () => {
+    const b = await start();
+    await channels(b.app);
+    const agent = await agentFixture(b.app, { admin });
+    const tokenId = await agent.sensorToken();
+    const lost = { name: "password", length: 8, lost: true };
+    const res = await agent.report({
+      tokenId,
+      severity: "high",
+      event: { ...agentEvent(tokenId, { event: "credential_attempt", user: "root", auth: "password" }), captured: [lost] },
+    });
+    expect(res.statusCode, res.body).toBe(201);
+    const id = (res.json() as { id: string }).id;
+    const [row] = allRows(b.db, "incidents") as { event: string; severity: string }[];
+    expect(JSON.parse(row?.event ?? "null").captured).toEqual([lost]);
+    expect(row?.severity).toBe("high");
+    expect((await get(b.app, `/api/v1/incidents/${id}`)).json().event.captured).toEqual([lost]);
+    expect(allRows(b.db, "incident_secrets")).toHaveLength(0);
+    const revealed = await reveal(b.app, id);
+    expect(revealed.statusCode).toBe(404);
+    expect(revealed.json()).toMatchObject({ error: "nothing_captured" });
+    const [alert] = allRows(b.db, "alerts") as { payload: string }[];
+    expect(JSON.parse(alert?.payload ?? "null").event.captured).toEqual([lost]);
+  });
+
+  it("an agent's lost entry of length 0 reveals nothing either", async () => {
+    const b = await start();
+    const agent = await agentFixture(b.app, { admin });
+    const tokenId = await agent.sensorToken();
+    const res = await agent.report({
+      tokenId,
+      severity: "high",
+      event: { ...sshEventWithout(tokenId), captured: [{ name: "password", length: 0, lost: true }] },
+    });
+    expect(res.statusCode, res.body).toBe(201);
+    expect((await reveal(b.app, (res.json() as { id: string }).id)).json()).toMatchObject({ error: "nothing_captured" });
+  });
+
+  it("an agent keeps only lost entries of the listed fields, one per name, and nothing else they carry", async () => {
+    const b = await start();
+    const agent = await agentFixture(b.app, { admin });
+    const tokenId = await agent.sensorToken();
+    const res = await agent.report({
+      tokenId,
+      severity: "high",
+      event: {
+        ...sshEventWithout(tokenId),
+        captured: [
+          { name: "password", length: 5 }, // not lost: only the API says what it captured
+          { name: "cloud_secret", length: 5, lost: true }, // not a listed field
+          { name: "Password", length: 5, lost: true },
+          { name: "hashcat", length: -1, lost: true }, // not a valid entry
+          { name: "hashcat", length: 7, lost: true, expired: true },
+          { name: "hashcat", length: 9, lost: true },
+          "password",
+        ],
+      },
+    });
+    expect(res.statusCode, res.body).toBe(201);
+    const [row] = allRows(b.db, "incidents") as { event: string }[];
+    expect(JSON.parse(row?.event ?? "null").captured).toEqual([{ name: "hashcat", length: 7, lost: true }]);
+  });
+
+  it("a lost entry longer than any report could carry is dropped, one at the limit kept", async () => {
+    expect(MAX_LOST_LENGTH).toBe(128 * 1024);
+    const b = await start();
+    const agent = await agentFixture(b.app, { admin });
+    const tokenId = await agent.sensorToken();
+    const res = await agent.report({
+      tokenId,
+      severity: "high",
+      event: {
+        ...sshEventWithout(tokenId),
+        captured: [
+          { name: "password", length: MAX_LOST_LENGTH + 1, lost: true },
+          { name: "password", length: 2 ** 53 - 1, lost: true },
+          { name: "hashcat", length: MAX_LOST_LENGTH, lost: true },
+        ],
+      },
+    });
+    expect(res.statusCode, res.body).toBe(201);
+    const [row] = allRows(b.db, "incidents") as { event: string }[];
+    expect(JSON.parse(row?.event ?? "null").captured).toEqual([{ name: "hashcat", length: MAX_LOST_LENGTH, lost: true }]);
+  });
+
+  it("a lost entry with its value present is the value's: its length, not lost", async () => {
+    const b = await start();
+    const agent = await agentFixture(b.app, { admin });
+    const tokenId = await agent.sensorToken();
+    const pw = newPw();
+    const res = await agent.report({
+      tokenId,
+      severity: "high",
+      event: { ...sshEvent(tokenId, pw), captured: [{ name: "password", length: 99, lost: true }] },
+    });
+    expect(res.statusCode, res.body).toBe(201);
+    const id = (res.json() as { id: string }).id;
+    const [row] = allRows(b.db, "incidents") as { event: string }[];
+    expect(JSON.parse(row?.event ?? "null").captured).toEqual([{ name: "password", length: pw.length }]);
+    expect((await reveal(b.app, id)).json()).toEqual({ secrets: { password: pw } });
+  });
+
+  it("the length the agent writes is the API's for a non-ASCII value (UTF-16 code units)", () => {
+    // agent/internal/spool/held_test.go writes "pässwörd-zz" as 11.
+    const { event } = splitCaptured({ detail: { password: "pässwörd-zz" } });
+    expect(event["captured"]).toEqual([{ name: "password", length: 11 }]);
+    expect(splitCaptured({ detail: { password: "a\u{1F600}b" } }).event["captured"]).toEqual([{ name: "password", length: 4 }]);
+  });
+
+  it("a lost entry from any other sender is dropped: the gateway, the admin token, a console key", async () => {
+    const internal = "i".repeat(24);
+    const b = await start({ internalSecret: internal });
+    const webToken = insertToken(b.db);
+    const event = {
+      kind: "http",
+      tokenHint: webToken,
+      timestamp: new Date().toISOString(),
+      sourceIp: "203.0.113.9",
+      http: { method: "GET", host: `${webToken}.tokens.example.com`, path: `/${webToken}/pixel.gif` },
+      captured: [{ name: "password", length: 8, lost: true }],
+    };
+    for (const headers of [bearer(internal), admin, bearer(makeKey(b.db, "admin").key)]) {
+      const res = await b.app.inject({ method: "POST", url: "/api/v1/incidents", headers, payload: { tokenId: webToken, event } });
+      expect(res.statusCode, res.body).toBe(201);
+      const read = (await get(b.app, `/api/v1/incidents/${(res.json() as { id: string }).id}`)).json();
+      expect(read.event).not.toHaveProperty("captured");
+    }
+    for (const row of allRows(b.db, "incidents") as { event: string }[]) expect(JSON.parse(row.event)).not.toHaveProperty("captured");
   });
 
   it("a gateway event is stored as it was sent", async () => {

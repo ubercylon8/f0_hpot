@@ -5,7 +5,7 @@ import { useEffect, useId } from "react";
 import { useSearchParams } from "react-router-dom";
 import { RefreshCw, X } from "lucide-react";
 import { breadcrumbStateSchema, type BreadcrumbState } from "@f0/deception-shared";
-import { api, type AgentRow, type Breadcrumb } from "../api.js";
+import { api, type AgentSummary, type Breadcrumb } from "../api.js";
 import { useSession } from "@/lib/session";
 import { usePoll } from "@/lib/use-poll";
 import { InertText } from "@/lib/inert-text";
@@ -48,7 +48,8 @@ export function BreadcrumbsPage() {
     () => api.listBreadcrumbs({ ...(agent !== null ? { agent } : {}), ...(states !== undefined ? { states } : {}) }),
     15_000,
   );
-  const fleet = usePoll<AgentRow[]>(() => api.listAgents(), 30_000);
+  // Which agents still exist (each row's actions are its agent's): counts only, never a sensor's config.
+  const fleet = usePoll<AgentSummary[]>(() => api.listAgentSummaries(), 30_000);
   const { reload } = list;
   useEffect(() => {
     void reload();

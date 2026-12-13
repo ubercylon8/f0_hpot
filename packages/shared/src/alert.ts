@@ -30,6 +30,8 @@ export const systemAlertCodeSchema = z.enum([
   "suppression_changed",
   "channel_changed",
   "token_tags_changed",
+  "agent_pending_approval",
+  "group_sensors_reduced",
 ]);
 export type SystemAlertCode = z.infer<typeof systemAlertCodeSchema>;
 

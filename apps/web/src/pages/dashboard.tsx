@@ -16,7 +16,7 @@ import {
 } from "recharts";
 import { Activity, Crosshair, DownloadCloud, Server, ShieldAlert, ShieldCheck, Siren } from "lucide-react";
 import type { IncidentSeverity } from "@f0/deception-shared";
-import { api, type AgentRow, type AlertChannel, type DashboardStats, type Incident, type ServerStatus, type TokenRow } from "../api.js";
+import { api, type AgentSummary, type AlertChannel, type DashboardStats, type Incident, type ServerStatus } from "../api.js";
 import { usePoll } from "@/lib/use-poll";
 import { incidentSummary } from "@/lib/incident";
 import { InertText } from "@/lib/inert-text";
@@ -97,7 +97,7 @@ function AttentionCard({
 }: {
   status: ServerStatus;
   channels: AlertChannel[];
-  agents: AgentRow[];
+  agents: AgentSummary[];
   stats: DashboardStats;
 }) {
   const items: { text: string; to: string; tone: "danger" | "warn" }[] = [];
@@ -110,6 +110,11 @@ function AttentionCard({
   }
   if (status.authOpenMode) {
     items.push({ text: "API is in open mode — no authentication", to: "/settings", tone: "danger" });
+  }
+  // An agent enrolled under a token that holds it runs nothing until someone approves it.
+  const waiting = agents.filter((a) => a.approval === "pending");
+  if (waiting.length > 0) {
+    items.push({ text: `${waiting.length} agent(s) waiting for approval`, to: "/agents", tone: "warn" });
   }
   const failing = channels.filter((c) => c.enabled && c.health.state === "failing");
   if (failing.length > 0) {
@@ -557,15 +562,16 @@ function RecentIncidents({ incidents }: { incidents: Incident[] }) {
 
 export function DashboardPage() {
   const { data, error, loading } = usePoll(async () => {
-    const [stats, tokens, incidents, status, channels, agents] = await Promise.all([
+    // The fleet as counts only (no sensor, no configuration), and the hit
+    // leaderboard from the stats: no token list is read here.
+    const [stats, incidents, status, channels, agents] = await Promise.all([
       api.getStats(),
-      api.listTokens(),
       api.listIncidents(),
       api.getStatus(),
       api.listChannels(),
-      api.listAgents(),
+      api.listAgentSummaries(),
     ]);
-    return { stats, tokens, incidents, status, channels, agents };
+    return { stats, incidents, status, channels, agents };
   });
 
   if (loading && !data) {
@@ -583,13 +589,11 @@ export function DashboardPage() {
   }
 
   const stats = data?.stats;
-  const tokens: TokenRow[] = data?.tokens ?? [];
   const incidents: Incident[] = data?.incidents ?? [];
-  const leaderboard = [...tokens]
-    .filter((t) => (t.hitCount ?? 0) > 0)
-    .sort((a, b) => (b.hitCount ?? 0) - (a.hitCount ?? 0))
-    .slice(0, 6)
-    .map((t) => ({ label: `${t.id} · ${t.type}`, count: t.hitCount ?? 0, href: `/tokens?id=${encodeURIComponent(t.id)}` }));
+  // The most-hit tokens, as the API counts them (GET /stats topTokens, at most 6); none from an older API.
+  const leaderboard = (stats?.topTokens ?? [])
+    .filter((t) => t.hitCount > 0)
+    .map((t) => ({ label: `${t.id} · ${t.type}`, count: t.hitCount, href: `/tokens?id=${encodeURIComponent(t.id)}` }));
 
   return (
     <section className="space-y-4">

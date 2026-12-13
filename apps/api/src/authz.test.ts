@@ -147,6 +147,8 @@ const ACCESS_TABLE = [
   "POST /api/v1/suppressions/:id/end channels:write -",
   "POST /api/v1/agent/enroll - open",
   "POST /api/v1/agents/:id/reenroll agents:write -",
+  "POST /api/v1/agents/:id/approve agents:write -",
+  "POST /api/v1/agents/:id/reject agents:write -",
   "POST /api/v1/agent/heartbeat - open",
   "GET /api/v1/agent-bootstrap agents:write -",
   "GET /api/v1/agents read -",
@@ -155,6 +157,13 @@ const ACCESS_TABLE = [
   "PUT /api/v1/agents/:id/sensors agents:write -",
   "POST /api/v1/agents/:id/deploy agents:write -",
   "GET /api/v1/agents/:id/deployments read -",
+  "GET /api/v1/agent-groups read -",
+  "GET /api/v1/agent-groups/:id read -",
+  "POST /api/v1/agent-groups agents:write -",
+  "PUT /api/v1/agent-groups/:id agents:write -",
+  "DELETE /api/v1/agent-groups/:id agents:write -",
+  "POST /api/v1/agent-groups/:id/members agents:write -",
+  "DELETE /api/v1/agent-groups/:id/members/:agentId agents:write -",
   "POST /api/v1/agents/:id/breadcrumbs agents:write -",
   "GET /api/v1/agents/:id/breadcrumbs read -",
   "GET /api/v1/breadcrumbs read -",
@@ -175,6 +184,7 @@ const ACCESS_TABLE = [
   "POST /api/v1/agent-releases/codesign releases:write -",
   "POST /api/v1/enrollment-tokens agents:write -",
   "GET /api/v1/enrollment-tokens read -",
+  "PATCH /api/v1/enrollment-tokens/:id agents:write -",
   "DELETE /api/v1/enrollment-tokens/:id agents:write -",
   "GET /api/v1/audit audit:read -",
   "GET /api/v1/stats read -",
@@ -254,20 +264,22 @@ describe("route declarations", () => {
     }
   });
 
-  it("asks for step-up on every route that reveals a credential, on minting a key and on opening a re-enrollment", async () => {
+  it("asks for step-up on every route that reveals a credential, on minting a key, on opening a re-enrollment and on approving an agent", async () => {
     const { routes } = await setup({ admin: true });
     const name = (r: RouteInfo) => `${r.method} ${r.url}`;
     const stepUp = routes.filter((r) => r.stepUp === true).map(name).sort();
     // A new key is a bearer that is never asked: minting one is a reveal by another road.
     // So is re-enrollment: the key it lets the next enrollment take receives the
-    // agent's delivered breadcrumbs, passwords included. The bootstrap token is
-    // not asked: an agent it enrolls is a new one, which holds no breadcrumb.
-    const BEYOND_REVEAL = ["POST /api/v1/auth/keys", "POST /api/v1/agents/:id/reenroll"];
+    // agent's delivered breadcrumbs, passwords included; and approving a pending
+    // agent, whose next heartbeat receives them. The bootstrap token is not
+    // asked: an agent it enrolls is a new one, which holds no breadcrumb.
+    const BEYOND_REVEAL = ["POST /api/v1/auth/keys", "POST /api/v1/agents/:id/reenroll", "POST /api/v1/agents/:id/approve"];
     const reveals = routes.filter((r) => r.permission === "credentials:reveal").map(name);
     expect(stepUp).toEqual([...reveals, ...BEYOND_REVEAL].sort());
     expect(stepUp.filter((r) => !r.startsWith("HEAD "))).toEqual([
       "GET /api/v1/tokens/:id/cloud/credentials",
       "GET /api/v1/tokens/:id/cloud/module",
+      "POST /api/v1/agents/:id/approve",
       "POST /api/v1/agents/:id/reenroll",
       "POST /api/v1/auth/keys",
       "POST /api/v1/breadcrumbs/:id/reveal",

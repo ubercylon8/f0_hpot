@@ -5,6 +5,7 @@ import * as schema from "./schema.js";
 import { markLegacyBreakerDisabled } from "../alerts/health.js";
 import { backfillLabels } from "../alerts/routing.js";
 import { backfillIncidentGroups, type BackfillResult } from "../triage/groups.js";
+import { portAsNumber } from "../sensor-save.js";
 
 export type Db = BetterSQLite3Database<typeof schema>;
 
@@ -644,6 +645,64 @@ export function migrate(db: Db, log: MigrateLog = SILENT): void {
     CREATE INDEX IF NOT EXISTS suppressions_live_idx ON suppressions (ends_at) WHERE ended_at IS NULL;
     CREATE INDEX IF NOT EXISTS incidents_group_suppressed_idx ON incidents (group_id, suppressed_by) WHERE suppressed_by IS NOT NULL;
   `);
+  // A row of a group's profile materialised for the agent: one per agent
+  // and profile sensor. Null on the agent's own rows.
+  addColumnIfMissing(client, "agent_sensors", "group_id", "group_id TEXT");
+  addColumnIfMissing(client, "agent_sensors", "group_sensor_id", "group_sensor_id TEXT");
+  client.exec(
+    "CREATE UNIQUE INDEX IF NOT EXISTS agent_sensors_group_sensor_idx ON agent_sensors (agent_id, group_sensor_id) WHERE group_sensor_id IS NOT NULL",
+  );
+  // When the row was inserted or its kind, enabled or config last changed
+  // (the API's clock): a state its agent reports in a heartbeat collected
+  // before the change reached it is not stored (agent-monitor.ts). Null on a
+  // row from before: no change pending.
+  addColumnIfMissing(client, "agent_sensors", "changed_at", "changed_at TEXT");
+  // The version an agent's sensors are edited from (sensor-save.ts). The
+  // column gates the one-time rewrite of stored ports given as strings, so
+  // both commit together.
+  client.transaction(() => {
+    if (addColumnIfMissing(client, "agents", "sensors_version", "sensors_version INTEGER NOT NULL DEFAULT 0")) {
+      storedPortsAsNumbers(client, new Date().toISOString());
+    }
+  })();
+  // Agent groups and their sensor profiles (groups/profile.ts): a member's
+  // rows of the profile are agent_sensors rows (group_id, group_sensor_id).
+  // A group with members is not deleted, so the cascade takes only the
+  // profile of an empty one.
+  client.exec(`
+    CREATE TABLE IF NOT EXISTS agent_groups (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      description TEXT,
+      version INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS agent_groups_name_idx ON agent_groups (lower(name));
+    CREATE TABLE IF NOT EXISTS agent_group_sensors (
+      id TEXT PRIMARY KEY,
+      group_id TEXT NOT NULL REFERENCES agent_groups(id) ON DELETE CASCADE,
+      position INTEGER NOT NULL,
+      kind TEXT NOT NULL,
+      enabled INTEGER NOT NULL,
+      config TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS agent_group_sensors_group_idx ON agent_group_sensors (group_id, position);
+  `);
+  addColumnIfMissing(client, "agents", "group_id", "group_id TEXT");
+  client.exec("CREATE INDEX IF NOT EXISTS agents_group_idx ON agents (group_id)");
+  // Enrolment approval. A token made from now on requires it (the column's
+  // default); the tokens already handed out keep enrolling as they did: the
+  // column gates their one-time mark as `auto`, so both commit together and a
+  // later start leaves a token an operator switched as it is.
+  client.transaction(() => {
+    if (addColumnIfMissing(client, "enrollment_tokens", "approval", "approval TEXT NOT NULL DEFAULT 'required'")) {
+      client.exec("UPDATE enrollment_tokens SET approval = 'auto'");
+    }
+  })();
+  addColumnIfMissing(client, "agents", "approval", "approval TEXT NOT NULL DEFAULT 'approved'");
+  addColumnIfMissing(client, "agents", "enrolled_via", "enrolled_via TEXT");
+  addColumnIfMissing(client, "agents", "pending_since", "pending_since TEXT");
   // The backfill rewrote every incident row through the WAL: empty it
   // (outside the transaction). A blocked checkpoint is left to SQLite's own.
   if (backfilled !== null && backfilled.incidents > 0) truncateWal(db);
@@ -675,6 +734,37 @@ function bindExistingAgentTokens(client: Database.Database): void {
       WHERE EXISTS (SELECT 1 FROM agents a WHERE a.id = d.agent_id)
       GROUP BY d.agent_id, d.token_id;
   `);
+}
+
+/**
+ * Stored sensors whose `port` is a decimal string of a port get it as a
+ * number (portAsNumber): the agent bound its default for the string, the
+ * clash check read the string. Such a row's reported state is cleared and
+ * its changed_at set to `at` (the agent now binds another port), and its
+ * agent's sensors version rises once. Any other string is left: the agent
+ * and the check both read the default.
+ */
+function storedPortsAsNumbers(client: Database.Database, at: string): void {
+  const rows = client
+    .prepare(
+      `SELECT id, agent_id AS agentId, kind, config FROM agent_sensors
+        WHERE (CASE WHEN json_valid(config) THEN json_type(config, '$.port') END) = 'text'`,
+    )
+    .all() as { id: string; agentId: string; kind: string; config: string }[];
+  const update = client.prepare(
+    "UPDATE agent_sensors SET config = ?, state = NULL, state_error = NULL, state_at = NULL, changed_at = ? WHERE id = ?",
+  );
+  const changed = new Set<string>();
+  for (const r of rows) {
+    const config = JSON.parse(r.config) as unknown;
+    if (typeof config !== "object" || config === null || Array.isArray(config)) continue;
+    const next = portAsNumber(r.kind, config as Record<string, unknown>);
+    if (next === config) continue;
+    update.run(JSON.stringify(next), at, r.id);
+    changed.add(r.agentId);
+  }
+  const bump = client.prepare("UPDATE agents SET sensors_version = sensors_version + 1 WHERE id = ?");
+  for (const agentId of changed) bump.run(agentId);
 }
 
 /** Adds the column unless it exists; returns whether it added it. */

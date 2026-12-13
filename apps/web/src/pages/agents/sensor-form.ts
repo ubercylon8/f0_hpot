@@ -6,10 +6,10 @@
  * its issues under the shared schemas, and where the API's refusal of a
  * save belongs. No markup here; the editor is sensor-editor.tsx.
  */
-import { useEffect, useState } from "react";
 import {
   DECOY_FILE_LIMITS,
   FILE_SERVING_SENSOR_KINDS,
+  PERSONA_OS,
   WINLOG_MAX_ACCOUNTS,
   decoyFilesSchema,
   isDirectoryTokenType,
@@ -21,8 +21,9 @@ import {
   type UndeliveredReason,
   undeliveredReasonSchema,
 } from "@f0/deception-shared";
-import { api, ApiError, type TokenRow } from "../../api.js";
+import { ApiError, type TokenListRow } from "../../api.js";
 import { FILE_TOKEN_TYPES } from "@/lib/token-types";
+import { useTokenPicker } from "@/lib/token-picker";
 import {
   WINLOG_NO_TOKENS,
   WINLOG_ONE_PER_AGENT,
@@ -55,17 +56,10 @@ export const SENSOR_FIELDS: Record<SensorKind, readonly SensorField[]> = {
  */
 export const FILE_KINDS: ReadonlySet<string> = new Set(FILE_SERVING_SENSOR_KINDS);
 
-// Server personas the agent ships (agent/internal/sensors/persona.go is the
-// authority). An id the agent does not know falls back to its default and is
-// logged, so a stale entry here costs a missing menu option, never a dead
-// sensor. Deliberately not shared via packages/shared: a list that degrades
-// when it drifts beats one that lies.
-export const SENSOR_PERSONAS = [
-  "windows-server-2019",
-  "windows-server-2022",
-  "windows-11",
-  "samba-ubuntu-2204",
-] as const;
+// Server personas the agent ships: the shared PERSONA_OS, held to
+// agent/internal/sensors/persona.go by a test on each side
+// (packages/shared/test-vectors/personas.json).
+export const SENSOR_PERSONAS: readonly string[] = Object.keys(PERSONA_OS);
 
 /** Sensor kinds whose advertised server identity (persona, domain) is configurable. */
 export const IDENTITY_KINDS = new Set(["smb", "rdp"]);
@@ -96,6 +90,8 @@ export function sensorSummary(config: Record<string, unknown>): string {
 }
 
 export interface SensorRowState {
+  /** The stored sensor this row edits, sent back so the API keeps it (and its run); absent for a new row. */
+  id?: string;
   kind: string;
   enabled: boolean;
   port: string;
@@ -338,6 +334,14 @@ export function placedSaveRefusal(err: unknown): err is ApiError {
  * `sensor "ssh" names unknown token …`).
  */
 export function placeRefusal(message: string, rows: readonly SensorRowState[]): Refusal {
+  // 400 port_clash: "sensors.<i> and sensors.<j> both listen on port <p>"
+  // (or "… and sensors.<p> of group <name> …"): at the first sensor's port.
+  const clash = /^sensors\.(\d+) and /.exec(message);
+  if (clash) {
+    const row = Number(clash[1]);
+    const r = rows[row];
+    return r && shows(r, "port") ? { row, field: "port", message } : { row: null, field: null, message };
+  }
   const path = /^sensors\.(\d+)\.(config\.)?([^.:]+)(?:\.(\d+)(?:\.(\w+))?)?:/.exec(message);
   if (path) {
     const row = Number(path[1]);
@@ -377,47 +381,23 @@ export function placeRefusal(message: string, rows: readonly SensorRowState[]): 
 export const selectClass =
   "h-8 rounded-md border border-border bg-raised px-2 text-sm text-foreground focus-visible:outline-2 focus-visible:outline-accent";
 
-/** The active ad_account tokens, for a winlog sensor to watch; null while they load. */
-export function useAdTokens(): TokenRow[] | null {
-  const [tokens, setTokens] = useState<TokenRow[] | null>(null);
-  useEffect(() => {
-    let live = true;
-    api
-      .listTokens()
-      .then((rows) => {
-        if (live) setTokens(rows.filter((t) => t.status === "active" && isDirectoryTokenType(t.type)));
-      })
-      .catch(() => {
-        if (live) setTokens([]);
-      });
-    return () => {
-      live = false;
-    };
-  }, []);
-  return tokens;
+const isAdAccount = (t: TokenListRow) => isDirectoryTokenType(t.type);
+const hasFile = (t: TokenListRow) => FILE_TOKEN_TYPES.has(t.type);
+
+/**
+ * The active ad_account tokens, for a winlog sensor to watch: every one,
+ * read page by page; null while they load, "unreadable" when they could not be read.
+ */
+export function useAdTokens(): TokenListRow[] | null | "unreadable" {
+  return useTokenPicker({ type: "ad_account", status: "active" }, isAdAccount);
 }
 
 /**
  * Tokens a decoy file can be the file of: active ones of the types that can
- * have a file (FILE_TOKEN_TYPES). One that has none (an image not uploaded
- * yet) is refused by the API on save, and its message is shown at the
- * file's token field.
+ * have a file (FILE_TOKEN_TYPES), every one, read page by page. One that
+ * has none (an image not uploaded yet) is refused by the API on save, and
+ * its message is shown at the file's token field.
  */
-export function useFileTokens(): TokenRow[] | null {
-  const [tokens, setTokens] = useState<TokenRow[] | null>(null);
-  useEffect(() => {
-    let live = true;
-    api
-      .listTokens()
-      .then((rows) => {
-        if (live) setTokens(rows.filter((t) => t.status === "active" && FILE_TOKEN_TYPES.has(t.type)));
-      })
-      .catch(() => {
-        if (live) setTokens([]);
-      });
-    return () => {
-      live = false;
-    };
-  }, []);
-  return tokens;
+export function useFileTokens(): TokenListRow[] | null | "unreadable" {
+  return useTokenPicker({ status: "active" }, hasFile);
 }

@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import { SEVERITY_RANK, type AlertChannelFilter } from "@f0/deception-shared";
-import { safeText } from "./agent-monitor.js";
+import { safeText } from "../safe-text.js";
 
 /*
  * A channel change that can narrow what the channel receives is announced

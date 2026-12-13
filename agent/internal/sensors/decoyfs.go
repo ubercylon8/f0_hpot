@@ -48,7 +48,7 @@ var (
 // SetDecoyEpoch sets the newest time a file without a configured one is
 // given: the files are dated in the 300 days up to it. A fixed epoch would
 // be the same for every deployment, so main sets the time the agent was
-// first set up (LoadDecoyEpoch). Call it before StartAll; the zero time
+// first set up (LoadDecoyEpoch). Call it before Apply; the zero time
 // restores the fixed epoch.
 func SetDecoyEpoch(t time.Time) {
 	if t.IsZero() {
@@ -74,7 +74,7 @@ var decoySeed = fixedDecoySeed
 // SetDecoySeed sets the seed the default file times are derived from. A
 // fixed seed would date the files alike on every deployment, and the agent
 // id is shown in the console, logs and API, so main sets the random seed
-// kept in the key store (LoadDecoySeed). Call it before StartAll; the zero
+// kept in the key store (LoadDecoySeed). Call it before Apply; the zero
 // seed restores the fixed one.
 func SetDecoySeed(seed [32]byte) {
 	if seed == ([32]byte{}) {

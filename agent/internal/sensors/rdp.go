@@ -27,7 +27,7 @@ func (RDPSensor) Start(ctx context.Context, cfg map[string]interface{}, report R
 	tokenID := str(cfg, "token_id", "")
 	id := Resolve(cfg, "rdp")
 	log.Printf("[rdp] identity: persona=%s computer=%s cn=%s", id.Persona.ID, id.NBComputer, id.DNSHostname)
-	// The key and certificate are loaded once per sensor generation, never
+	// The key and certificate are loaded once per sensor start, never
 	// per connection: an RSA-2048 keygen costs ~100ms, and NLA is the
 	// common path. They live in the state directory, so the sensor
 	// presents the same certificate across restarts, as a real host does.

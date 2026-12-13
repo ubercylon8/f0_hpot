@@ -87,6 +87,21 @@ first start groups the incidents already stored (upgrade note 51). See
 `docs/USER-GUIDE.md`, `docs/ALERTING.md`, and
 `docs/SECURITY-OVERVIEW.md`, "Step-up for reveals" and "Known limits".
 
+Fleet policy: an agent group gives many agents one set of honeypot
+sensors, and a change to the group reaches every member or none. Every
+sensor save names the version it was edited from, so two people editing
+one agent cannot overwrite each other unseen, and a sensor keeps its id
+across saves, so the agent restarts only the sensors a change touches and
+open sessions on the others survive it. An enrollment token can hold the
+agents it enrolls until someone approves them, with a step-up; a waiting
+agent is given nothing. The agent keeps a captured password or NTLM
+response in memory, never in its spool on disk. Sensor saves from an
+older console are refused until it is reloaded, and tokens made before
+this release approve automatically (upgrade notes 53 to 56). See
+`docs/USER-GUIDE.md`, `docs/AGENT-GUIDE.md`, "Enrollment",
+"Configuration delivery and per-sensor restarts" and "Trigger spool", and
+`docs/SECURITY-OVERVIEW.md`, "Agent trust" and "Known limits".
+
 ### Upgrade notes
 
 Read these before upgrading; the first two concern data you cannot get
@@ -569,6 +584,81 @@ back.
     The console's token pickers (on the dashboard, an agent's sensors and
     breadcrumbs) still read the capped list: past 5000 tokens the older
     ones cannot be picked there, with no sign; a later release pages them.
+53. **Sensor saves name a version, and new enrollment tokens hold their
+    agents for approval.** The first start adds the tables `agent_groups`
+    and `agent_group_sensors`, the columns `agents.sensors_version`,
+    `agents.group_id`, `agents.approval`, `agents.enrolled_via`,
+    `agents.pending_since`, `agent_sensors.group_id`,
+    `agent_sensors.group_sensor_id`, `agent_sensors.changed_at` and
+    `enrollment_tokens.approval`, and their indexes. In the same start:
+    - Every enrollment token that exists is set to approve automatically
+      (`auto`), once, so the hosts you enroll with it behave as before.
+      A token made after the upgrade, in the console or by a script's
+      `POST /api/v1/enrollment-tokens` that names no `approval`, holds the
+      agents it enrolls until someone approves them on the Agents page:
+      pass `"approval": "auto"` to keep the old behaviour, or switch it
+      with `PATCH /api/v1/enrollment-tokens/:id`. The bootstrap token
+      (`F0_ENROLLMENT_TOKEN`) follows `F0_ENROLL_APPROVAL`, `auto` when
+      unset; set it to `required` to hold its agents too. Any other value
+      stops the API at start. Every agent already enrolled is approved.
+    - A sensor port stored as a decimal string is rewritten as the number,
+      that sensor's state cleared and its agent's version raised; it
+      logs nothing. The agent listened on the sensor's default port for
+      such a string, and now listens on the port written: check that
+      nothing else on the host holds it. A stored port that is no port (`0`, `70000`, `"22x"`)
+      is left as it is and refused `400 port_invalid` at that agent's next
+      save, enabled or not: correct it then.
+
+    Scripts that `PUT /api/v1/agents/:id/sensors` must now send
+    `sensorsVersion`, the version they read from `GET /api/v1/agents`
+    (each agent's `sensorsVersion`; a save also answers the new one), and
+    each kept sensor's `id`: a save without
+    the version is refused `400 sensors_version_required`, one from a
+    version another change has passed `409 sensors_changed` (read again,
+    then save). A sensor sent without its `id` keeps its id only when it is
+    sent exactly as stored; otherwise it is a new sensor and the old one is
+    removed, its state with it. A console tab still running the earlier
+    release has its sensor saves refused `sensors_version_required` until
+    it is reloaded. A save that changes nothing keeps the version.
+54. **A sensor change restarts only that sensor on agents of this
+    release.** An older agent restarts every sensor at any change, as
+    before, and works with the upgraded console otherwise; upgrade the
+    agents (after the console, note 40) to keep open sessions on the
+    sensors a change does not touch, to have a crashed sensor started
+    again by itself, and for note 55. A deleted planted file is planted
+    again by changing its sensor, or by disabling it and enabling it a
+    heartbeat later: saving
+    the sensors unchanged no longer does. Changing a host's name restarts
+    every sensor of that agent once. An agent of this release against a
+    console of an earlier release (which gives every sensor a new id at
+    each save) cannot tell which sensors a save changed: a sensor whose
+    token files are still on their way restarts without them, and once
+    more when they arrive; nothing is lost.
+55. **After an agent restart, an event not yet sent arrives without its
+    captured value, and so cannot prove a breadcrumb.** An agent of this
+    release keeps a captured password or NTLM response line in memory,
+    never in its spool. When it restarts with an event still unsent (the
+    console unreachable, or the agent waiting for approval), the event
+    arrives with that value marked lost: the incident shows "not received
+    (the agent restarted or could not hold it)", has nothing to reveal,
+    and is not made `critical`; a breadcrumb's user name links it as
+    `likely` at most. At its first start the upgraded agent rewrites each
+    spool file an earlier release wrote with a value in it, holding the
+    value in memory and sending it as before; the old file's blocks are
+    not overwritten, and can hold those values until the file system
+    reuses them (`docs/SECURITY-OVERVIEW.md`, Known limits). A file whose
+    value the held values have no room for (10 000 events and 4 MiB), or
+    that cannot be rewritten, is left as it was, its value on disk, and
+    sent with it; the number left is logged once. An agent of an earlier
+    release still writes values to its spool until upgraded.
+56. **`GET /api/v1/agents?view=summary`, `GET /api/v1/stats`'s
+    `topTokens`, and the console's token pickers read every token**,
+    which closes note 52's limit. The dashboard reads the summary view
+    (each agent's sensor counts, no configuration) and the six tokens with
+    the most hits from the API, and the pickers on an agent's sensors, its
+    breadcrumbs and a group's profile page through the token list with
+    `?limit=500` until `nextCursor` is `null`. The bare token list is
+    still capped at 5000 for scripts and MCP.
 
 #### Encrypting secrets at rest
 
@@ -985,6 +1075,61 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   are never asked; reading the bootstrap enrollment token is not.
 - **The Sources page** in the console: known networks and suppressions.
 
+- **Agent groups** (`docs/USER-GUIDE.md`, Agents). A group's profile of
+  `ssh`, `http_login`, `smb`, `rdp` and `file_watch` sensors runs on every
+  member beside its own sensors, materialised into the member's rows,
+  read-only on the agent (`409 sensor_group_owned`). A group save or a
+  member add is checked against every member and refused whole
+  (`409 member_refused`, naming up to 20 members and their reasons). An
+  agent is in one group at most (`409 agent_in_group`); a group with
+  members is not deleted (`409 group_not_empty`); a token a profile names
+  is not hard-deleted (`409 group_token_in_use`), and a member add checks
+  the profile's tokens again (`409 profile_token_invalid`). At most 200
+  groups (`409 too_many_groups`), each named once ignoring case (`409
+  group_name_taken`; a name of at most 80 characters, a description of
+  at most 500), and at most 200 agent ids in one member add. Routes under
+  `/api/v1/agent-groups` (`read`; changes `agents:write`), audited as
+  `agent_group.create`, `.update`, `.delete`, `.members_add` and
+  `.member_remove`; a save's row counts the profile sensors it removed,
+  disabled and left enabled. The console's Agents page gains a **Groups**
+  tab.
+- **`group_sensors_reduced`**, a high system alert: a group save removed
+  or disabled a running profile sensor on at least one member, or a member
+  removal took a running group sensor off its host. One per request, past
+  the hourly limit, like `channel_changed` (`docs/ALERTING.md`, "System
+  alerts").
+- **Approval of enrollments** (`docs/AGENT-GUIDE.md`, "Enrollment"). An
+  enrollment token holds the agents it enrolls (`approval: "required"`,
+  the default for a new one) or approves them (`"auto"`); `PATCH
+  /api/v1/enrollment-tokens/:id` switches it (`enrollment_token.update`).
+  `F0_ENROLL_APPROVAL` sets the bootstrap token's. A waiting agent is
+  `pending`: its heartbeat answer is empty, its reports `403
+  agent_pending`, and a deployment or a breadcrumb for it `409
+  agent_pending`. `POST /api/v1/agents/:id/approve` (`agents:write`,
+  step-up, `credentials:reveal` when it is delivered breadcrumbs, audited
+  `agent.approve`) and `POST /api/v1/agents/:id/reject` (`agent.reject`,
+  which retires it; its row, and `agent.revoke`'s, names the host and the
+  enrollment token it came in with). The console lists waiting agents under **Waiting for
+  approval**, and the dashboard counts them.
+- **`agent_pending_approval`**, a medium system alert: an agent waits for
+  approval; each hour while it waits, at most 10 an hour across all hosts
+  (`docs/ALERTING.md`, "System alerts").
+- **Versioned sensor saves.** `PUT /api/v1/agents/:id/sensors` takes
+  `sensorsVersion` (`400 sensors_version_required` without it, `409
+  sensors_changed` from a stale one), and `GET /api/v1/agents` gives each
+  agent's; a
+  sensor keeps its id across saves, and the audit row says the version
+  saved from and to and how many sensors were kept, changed, added and
+  removed. The console keeps your edit on a refusal and offers **Load
+  current sensors**.
+- **Port checks and a persona warning** in the sensor editor and at the
+  API: a port is a whole number from 1 to 65535 (`400 port_invalid`), two
+  enabled sensors of one agent, its group's included, never share one
+  (`400 port_clash`), and a host whose sensors answer as Linux and as
+  Windows is warned about, never refused.
+- `GET /api/v1/agents?view=summary` and `GET /api/v1/stats`'s
+  `topTokens` (upgrade note 56).
+
 ### Changed
 
 - **The honeypots look like the host they claim to be.** The SSH sensor
@@ -1252,6 +1397,28 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
 - Token hit counts and the dashboard's unacknowledged counts include
   suppressed incidents: they are incidents.
 
+- **The agent restarts only the sensors a change touches** (upgrade note
+  54), matched by id: every stop before any start, under one 10-second
+  grace, and a log line `sensors: <n> kept, <n> stopped, <n> started`. A
+  crashed sensor is started again at the next heartbeat, then after 2, 4,
+  8… of them, at most 5 minutes after it ended; its error is logged when
+  it changes, or every 10 minutes. A sensor that stopped after its bait
+  was deleted now says "change the sensor, or disable and enable it, to
+  plant it again".
+- **The agent keeps captured values off its disk** (upgrade note 55): the
+  spool writes `captured: [{name, length}]`, the values held in memory (at
+  most 10 000 events and 4 MiB) and sent with every retry; a value it no
+  longer holds is sent marked `lost`, which ingest keeps from an agent key
+  only and which proves nothing. The incident page shows it as "not
+  received (the agent restarted or could not hold it)".
+- A sensor state a heartbeat reports before a change could reach the
+  agent is not stored and raises nothing.
+- An agent logs "this agent waits for approval in the console; it runs
+  no sensor until then" when it enrolls, or its heartbeat answer turns,
+  pending; it keeps the reports the console answers `403 agent_pending`
+  in its spool and sends them once approved.
+- `agent_silent` does not watch an agent waiting for approval.
+
 ### Removed
 
 - **The `on_demand` token TLS mode.** The bundled Caddy refuses a
@@ -1504,6 +1671,20 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   revoking or deleting tokens is audited but not announced, and every role
   reads owners, placements and agents' last addresses:
   `docs/SECURITY-OVERVIEW.md`, Known limits.
+
+- Fleet policy (`AGENTS.md`, invariant 19). An enrollment token that holds
+  its agents puts a person between whoever copies the token and what an
+  agent receives: a pending agent is given no sensor, deployment or
+  breadcrumb file, and approving it asks for a step-up and, when the
+  agent is delivered breadcrumbs, `credentials:reveal`. A group carries
+  sensors only, so what the console makes an agent write stays per host,
+  and a group change that one member would refuse changes no member. A
+  save names its version, so a change its editor never saw is not
+  overwritten. The agent writes no captured password or NTLM response to
+  its disk; an earlier release's values can remain in free blocks, and a
+  value lost at a restart proves nothing: `docs/SECURITY-OVERVIEW.md`,
+  Known limits. Not exercised: a group of hundreds of members, and
+  approval on a Windows host (Linux and fake agents only).
 
 ## [0.1.0]
 

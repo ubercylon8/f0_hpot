@@ -189,7 +189,59 @@ export const agents = sqliteTable("agents", {
   // F0_TRUSTED_PROXIES decides); null before one, or when it did not parse.
   // Read only for source labels (triage/networks.ts).
   lastSourceIp: text("last_source_ip"),
-});
+  // Increases with every change to the agent's agent_sensors rows: a sensor
+  // save names the version it was edited from (sensor-save.ts).
+  sensorsVersion: integer("sensors_version").notNull().default(0),
+  // The agent group it is a member of (at most one); null: none. Its rows
+  // of the group's profile are agent_sensors rows with group_sensor_id set.
+  groupId: text("group_id"),
+  // `pending`: enrolled (or re-enrolled) under a token that requires
+  // approval; its heartbeat is given nothing and its reports are refused
+  // until an agents:write principal approves it. `approved` otherwise.
+  approval: text("approval", { enum: ["pending", "approved"] }).notNull().default("approved"),
+  // The enrolment token of its latest enrolment: a managed token's id, or
+  // `bootstrap` (F0_ENROLLMENT_TOKEN); null on an agent from before.
+  enrolledVia: text("enrolled_via"),
+  // When it became pending (its enrolment's time); null while approved.
+  pendingSince: text("pending_since"),
+}, (t) => [index("agents_group_idx").on(t.groupId)]);
+
+/**
+ * A group of agents sharing a sensor profile (groups/profile.ts). `version`
+ * increases with every change to the group, which a save names the version
+ * it was edited from. Names are unique ignoring ASCII case.
+ */
+export const agentGroups = sqliteTable(
+  "agent_groups",
+  {
+    id: text("id").primaryKey(),
+    name: text("name").notNull(),
+    description: text("description"),
+    version: integer("version").notNull().default(1),
+    createdAt: text("created_at").notNull(),
+    updatedAt: text("updated_at").notNull(),
+  },
+  (t) => [uniqueIndex("agent_groups_name_idx").on(sql`lower(${t.name})`)],
+);
+
+/**
+ * A sensor of a group's profile, in profile order (`position`): its config
+ * as each member is given it (its token_id, its decoy files dated).
+ */
+export const agentGroupSensors = sqliteTable(
+  "agent_group_sensors",
+  {
+    id: text("id").primaryKey(),
+    groupId: text("group_id")
+      .notNull()
+      .references(() => agentGroups.id, { onDelete: "cascade" }),
+    position: integer("position").notNull(),
+    kind: text("kind").notNull(),
+    enabled: integer("enabled", { mode: "boolean" }).notNull(),
+    config: text("config", { mode: "json" }).notNull(),
+  },
+  (t) => [index("agent_group_sensors_group_idx").on(t.groupId, t.position)],
+);
 
 /**
  * The tokens an agent may report against. A row is added when a sensor
@@ -228,8 +280,23 @@ export const agentSensors = sqliteTable(
     stateError: text("state_error"),
     stateAt: text("state_at"),
     panics: integer("panics").notNull().default(0),
+    // A row of a group's profile, materialised for this agent: the group and
+    // the profile sensor it is (read-only in the agent's editor). Both null
+    // for the agent's own sensors.
+    groupId: text("group_id"),
+    groupSensorId: text("group_sensor_id"),
+    // When the row was inserted or its kind, enabled or config last changed
+    // (the API's clock); null: no change pending (a row from before). A
+    // state reported by a heartbeat collected before the change reached the
+    // agent is not stored (alerts/agent-monitor.ts).
+    changedAt: text("changed_at"),
   },
-  (t) => [index("agent_sensors_agent_idx").on(t.agentId)],
+  (t) => [
+    index("agent_sensors_agent_idx").on(t.agentId),
+    uniqueIndex("agent_sensors_group_sensor_idx")
+      .on(t.agentId, t.groupSensorId)
+      .where(sql`${t.groupSensorId} IS NOT NULL`),
+  ],
 );
 
 export const tokenFiles = sqliteTable(
@@ -483,6 +550,9 @@ export const enrollmentTokens = sqliteTable("enrollment_tokens", {
   createdAt: text("created_at")
     .notNull()
     .$defaultFn(() => new Date().toISOString()),
+  // `required`: an agent it enrolls waits for approval; `auto`: approved at
+  // once. Tokens from before the column were migrated `auto`, once.
+  approval: text("approval", { enum: ["required", "auto"] }).notNull().default("required"),
 });
 
 export const codeSigningCerts = sqliteTable("code_signing_certs", {

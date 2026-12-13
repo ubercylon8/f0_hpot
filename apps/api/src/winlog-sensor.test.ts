@@ -10,7 +10,7 @@ import type { Db } from "./db/index.js";
 import { agentTokens, auditLog, incidents } from "./db/schema.js";
 import { checkRenderInput, renderBreadcrumb, type RenderInput } from "./breadcrumbs/render.js";
 import { buildServer } from "./server.js";
-import { agentEvent, agentFixture, bearer, type AgentFixture } from "./test-helpers.js";
+import { agentEvent, agentFixture, bearer, putSensors, type AgentFixture } from "./test-helpers.js";
 
 const ENV = ["F0_ADMIN_TOKEN", "F0_INTERNAL_SECRET", "F0_OPEN_MODE", "F0_ENROLLMENT_TOKEN", "F0_MASTER_KEY"] as const;
 const saved: Record<string, string | undefined> = {};
@@ -55,7 +55,7 @@ async function setup(): Promise<Stack> {
 }
 
 const save = (s: Stack, agent: AgentFixture, sensors: unknown[]): Promise<LightMyRequestResponse> =>
-  s.app.inject({ method: "PUT", url: `/api/v1/agents/${agent.agentId}/sensors`, headers: s.admin, payload: { sensors } });
+  putSensors(s.app, s.admin, agent.agentId, sensors);
 
 async function mkToken(s: Stack, type: string, config?: Record<string, unknown>): Promise<string> {
   const res = await s.app.inject({

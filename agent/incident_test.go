@@ -18,7 +18,7 @@ import (
 // returns the incidents the spool sends, in order.
 func spoolAndSend(t *testing.T, triggers ...sensors.Trigger) []api.Incident {
 	t.Helper()
-	sp := spool.Memory()
+	sp := spool.Memory(sensors.CapturedFields)
 	for _, tr := range triggers {
 		sp.Put(incidentFor(tr))
 	}

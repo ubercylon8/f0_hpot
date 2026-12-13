@@ -875,8 +875,16 @@ async function azureCheck() {
 async function saveShare(decoy) {
   return call(`/api/v1/agents/${state.a.id}/sensors`, {
     method: "PUT",
-    body: { sensors: [{ kind: "smb", enabled: false, config: { port: SHARE_PORT, share: "Finance", files: [{ name: "aws-keys.csv", token_id: decoy.id }] } }] },
+    body: {
+      sensors: [{ kind: "smb", enabled: false, config: { port: SHARE_PORT, share: "Finance", files: [{ name: "aws-keys.csv", token_id: decoy.id }] } }],
+      sensorsVersion: await sensorsVersionOfA(),
+    },
   });
+}
+
+/** Agent A's sensorsVersion (the fleet summary): a sensor save names the version it was made from. */
+async function sensorsVersionOfA() {
+  return (await api("/api/v1/agents?view=summary")).find((r) => r.id === state.a.id).sensorsVersion;
 }
 
 /** 5. Delete refused while planted; retire; a written file holds its token; a share and a breadcrumb never share a key; a refused one frees it; a delete clears. */
@@ -909,7 +917,7 @@ async function onePlaceCheck() {
   assert(serving.status === 200, `a share serving a new key: ${serving.status} ${clip(serving.text)}`);
   const plantServed = await plantCall("aws_profile", join(A_HOME, ".aws", "credentials.backup"), served);
   assert(plantServed.status === 409 && plantServed.body?.error === "cloud_token_in_use", `a plant of a served key: ${plantServed.status} ${clip(plantServed.text)}`);
-  await api(`/api/v1/agents/${state.a.id}/sensors`, { method: "PUT", body: { sensors: [] } });
+  await api(`/api/v1/agents/${state.a.id}/sensors`, { method: "PUT", body: { sensors: [], sensorsVersion: await sensorsVersionOfA() } });
 
   // Refused before it was written: once ended, its token is free.
   const fresh = await makeDecoy("aws", "refused first");

@@ -1,4 +1,4 @@
-import { and, desc, eq, gte, isNotNull, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, gte, isNotNull, sql, type SQL } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import type { DashboardStats, IncidentSeverity } from "@f0/deception-shared";
 import type { Db } from "../db/index.js";
@@ -6,6 +6,8 @@ import { agentDeployments, agents, incidents, tokens } from "../db/schema.js";
 import { isOnline } from "../agent-status.js";
 
 const DAY_MS = 86_400_000;
+/** The most tokens `topTokens` lists (plan's call, decision 13). */
+const TOP_TOKENS = 6;
 
 /**
  * Dashboard rollups (shape lives in @f0/deception-shared). seenAt and
@@ -83,6 +85,18 @@ export function registerStatsRoutes(app: FastifyInstance, db: Db): void {
       .orderBy(desc(sql`count(*)`))
       .all();
 
+    // The most hit tokens (the dashboard's leaderboard): one grouped count,
+    // ties by id, so the list is the same at every poll.
+    const hitCount = sql<number>`count(*)`;
+    const topTokens = db
+      .select({ id: tokens.id, type: tokens.type, hitCount })
+      .from(incidents)
+      .innerJoin(tokens, eq(incidents.tokenId, tokens.id))
+      .groupBy(incidents.tokenId)
+      .orderBy(desc(hitCount), asc(incidents.tokenId))
+      .limit(TOP_TOKENS)
+      .all();
+
     const topSourceIps = db
       .select({ ip: incidents.sourceIp, count: sql<number>`count(*)` })
       .from(incidents)
@@ -139,6 +153,7 @@ export function registerStatsRoutes(app: FastifyInstance, db: Db): void {
       unackedBySeverity: bySeverity(eq(incidents.acknowledged, false)),
       deployments: { pending: depCount("pending"), failed: depCount("failed") },
       byType,
+      topTokens,
       topSourceIps,
       geoPoints: geoPoints.map((p) => ({
         lat: p.lat,

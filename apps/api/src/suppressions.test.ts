@@ -21,7 +21,7 @@ import { migrate } from "./db/index.js";
 import { alertDeliveries, alerts, alertThrottle, auditLog, incidents, pipelineState, suppressions } from "./db/schema.js";
 import type { AlertPayload, AlertSender } from "./alerts/types.js";
 import type { DbOrTx } from "./alerts/outbox.js";
-import { agentEvent, agentFixture, bearer, makeKey, type AgentFixture } from "./test-helpers.js";
+import { agentEvent, agentFixture, bearer, makeKey, putSensors, type AgentFixture } from "./test-helpers.js";
 
 // The ingest lookup as it is, unless a test puts something before it (the
 // one test of a failure that ends the transaction itself).
@@ -730,7 +730,7 @@ describe("suppression at ingest", () => {
       bearer(a.agentKey),
     );
     expect(beat.statusCode, beat.body).toBe(200);
-    const saved = await s.call("PUT", `/api/v1/agents/${b.agentId}/sensors`, { sensors: [{ kind: "ssh", enabled: true, config: {} }] });
+    const saved = await putSensors(s.app, s.admin, b.agentId, [{ kind: "ssh", enabled: true, config: {} }]);
     expect(saved.statusCode, saved.body).toBe(200);
     const agentsRes = (await s.call("GET", "/api/v1/agents")).json() as { id: string; sensors: { config: Record<string, unknown> }[] }[];
     const ssh = agentsRes.find((x) => x.id === b.agentId)?.sensors[0]?.config["token_id"] as string;

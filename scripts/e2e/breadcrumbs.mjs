@@ -443,9 +443,12 @@ async function setUp() {
   });
   state.b = { id: b.id, proc: bProc, tokens: {} };
 
+  // A save names the version it was made from (the fleet summary has it).
+  const { sensorsVersion } = (await api("/api/v1/agents?view=summary")).find((r) => r.id === b.id);
   await api(`/api/v1/agents/${b.id}/sensors`, {
     method: "PUT",
     body: {
+      sensorsVersion,
       sensors: [
         { kind: "ssh", enabled: true, config: { port: SSH_PORT } },
         { kind: "smb", enabled: true, config: { port: SMB_PORT, share: "Finance", files: [{ name: "budget.txt", text: `budget ${RUN}\n` }] } },

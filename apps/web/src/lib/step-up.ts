@@ -3,13 +3,14 @@
 
 import { api, StepUpRequiredError, UnauthorizedError } from "../api.js";
 
-/** What a step-up is asked for: a reveal, creating a key, allowing a re-enrollment. */
-export type StepUpAction = "reveal" | "create_key" | "reenroll";
+/** What a step-up is asked for: a reveal, creating a key, allowing a re-enrollment, approving an agent. */
+export type StepUpAction = "reveal" | "create_key" | "reenroll" | "approve";
 
 const STEP_UP_ACTIONS: Readonly<Record<StepUpAction, string>> = {
   reveal: "Revealing a secret",
   create_key: "Creating an access key",
   reenroll: "Allowing a re-enrollment (the next enrollment receives this agent's key and the breadcrumbs it holds)",
+  approve: "Approving an agent (it then receives its sensors, and the breadcrumbs it holds)",
 };
 
 /** The step-up dialog's question, naming the action it is asked for. */

@@ -34,7 +34,7 @@ import { cloudTokenInactiveReason } from "./breadcrumbs/deliver.js";
 import { CLOUD_REFUSAL_MESSAGES } from "./routes/cloud.js";
 import { SEALED_PREFIX } from "./sealing.js";
 import { buildServer } from "./server.js";
-import { agentEvent, agentFixture, bearer, makeKey, type AgentFixture } from "./test-helpers.js";
+import { agentEvent, agentFixture, bearer, makeKey, putSensors, sensorsVersionOf, type AgentFixture } from "./test-helpers.js";
 
 const ENV = [
   "F0_ADMIN_TOKEN",
@@ -358,8 +358,9 @@ describe("planting a cloud breadcrumb", () => {
   it("at the sensor cap a cloud plant is refused before its token is looked at", async () => {
     const s = await setup();
     const unarmed = await mkToken(s, "aws_keys");
-    const many = Array.from({ length: MAX_AGENT_SENSORS }, () => ({ kind: "http_login", enabled: true, config: {} }));
-    const saved = await inject(s, { method: "PUT", url: `/api/v1/agents/${s.a.agentId}/sensors`, headers: s.admin, payload: { sensors: many } });
+    // Each on a port of its own: two on one port are refused (port_clash).
+    const many = Array.from({ length: MAX_AGENT_SENSORS }, (_, i) => ({ kind: "http_login", enabled: true, config: { port: 20000 + i } }));
+    const saved = await putSensors(s.app, s.admin, s.a.agentId, many);
     expect(saved.statusCode, saved.body).toBe(200);
     const res = await plant(s, cloudPlant(unarmed));
     expect(res.statusCode).toBe(409);
@@ -827,15 +828,23 @@ describe("planting a cloud breadcrumb", () => {
 });
 
 describe("one key, one place: a breadcrumb and a sensor's decoy file never carry the same cloud token", () => {
-  const share = (s: Stack, tokenId: string, agent: AgentFixture = s.a, name = "credentials") =>
+  const share = async (s: Stack, tokenId: string, agent: AgentFixture = s.a, name = "credentials") =>
     inject(s, {
       method: "PUT",
       url: `/api/v1/agents/${agent.agentId}/sensors`,
       headers: s.admin,
-      payload: { sensors: [{ kind: "smb", config: { share: "Finance", files: [{ name, token_id: tokenId }] } }] },
+      payload: {
+        sensors: [{ kind: "smb", config: { share: "Finance", files: [{ name, token_id: tokenId }] } }],
+        sensorsVersion: await sensorsVersionOf(s.app, s.admin, agent.agentId),
+      },
     });
-  const noSensors = (s: Stack, agent: AgentFixture = s.a) =>
-    inject(s, { method: "PUT", url: `/api/v1/agents/${agent.agentId}/sensors`, headers: s.admin, payload: { sensors: [] } });
+  const noSensors = async (s: Stack, agent: AgentFixture = s.a) =>
+    inject(s, {
+      method: "PUT",
+      url: `/api/v1/agents/${agent.agentId}/sensors`,
+      headers: s.admin,
+      payload: { sensors: [], sensorsVersion: await sensorsVersionOf(s.app, s.admin, agent.agentId) },
+    });
 
   it("a share may not serve a token a breadcrumb holds; a released breadcrumb holds none", async () => {
     const s = await setup();

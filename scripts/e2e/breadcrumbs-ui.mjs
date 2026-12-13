@@ -42,6 +42,7 @@ import {
   madeCloudKey,
   makeReporter,
   requireKey,
+  saveSensors,
   signedInContext,
   uniqueHostname,
   waitForRateBudget,
@@ -97,7 +98,7 @@ async function agentRow(agentId) {
 }
 
 async function setSensors(agentId, sensors) {
-  await apiJson(`/api/v1/agents/${agentId}/sensors`, { method: "PUT", body: JSON.stringify({ sensors }) });
+  await saveSensors(agentId, sensors);
   const tokenOf = {};
   for (const s of (await agentRow(agentId)).sensors) tokenOf[s.kind] = s.config.token_id;
   return tokenOf;

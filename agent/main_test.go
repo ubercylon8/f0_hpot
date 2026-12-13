@@ -9,6 +9,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -19,7 +23,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -43,72 +46,202 @@ func TestReleaseArtifactNameMatchesTheManifestKey(t *testing.T) {
 	}
 }
 
-// countingSensor counts its starts and runs until stopped.
-type countingSensor struct{ starts *atomic.Int32 }
+// countingSensor counts its starts, by its config's tag, and runs until
+// stopped.
+type countingSensor struct{}
 
 func (countingSensor) Name() string { return "test_counting" }
 
-func (s countingSensor) Start(ctx context.Context, _ map[string]interface{}, _ sensors.Reporter) error {
-	s.starts.Add(1)
+func (countingSensor) Start(ctx context.Context, cfg map[string]interface{}, _ sensors.Reporter) error {
+	tag, _ := cfg["tag"].(string)
+	startsMu.Lock()
+	starts[tag]++
+	startsMu.Unlock()
 	<-ctx.Done()
 	return nil
 }
 
-var testStarts atomic.Int32
+var (
+	startsMu sync.Mutex
+	starts   = map[string]int{}
+)
 
-// An id the console assigns or changes is bookkeeping: restarting would
-// drop every open honeypot session for nothing. The running sensors keep
-// running and the next heartbeat reports them under the new ids.
-func TestAnIDChangeAloneDoesNotRestartSensors(t *testing.T) {
-	if _, ok := sensors.Lookup("test_counting"); !ok {
-		sensors.Register(countingSensor{starts: &testStarts})
-	}
-	t.Cleanup(sensors.StopAll)
-	before := testStarts.Load()
-	noop := func(sensors.Trigger) {}
-
-	first := []api.SensorSpec{
-		{ID: "sns_1", Kind: "test_counting", Enabled: true, Config: map[string]interface{}{"port": float64(2222)}},
-		{ID: "sns_2", Kind: "test_counting", Enabled: false, Config: map[string]interface{}{}},
-	}
-	current := syncSensors(nil, first, "agt_x", noop)
-	waitStarts(t, before+1)
-	if got := sensors.States(); len(got) != 1 || got[0].ID != "sns_1" {
-		t.Fatalf("States() = %+v, want one entry with id sns_1", got)
-	}
-
-	renamed := []api.SensorSpec{
-		{ID: "sns_9", Kind: "test_counting", Enabled: true, Config: map[string]interface{}{"port": float64(2222)}},
-		{ID: "sns_8", Kind: "test_counting", Enabled: false, Config: map[string]interface{}{}},
-	}
-	if !specsEqual(first, renamed) {
-		t.Fatal("specsEqual must ignore ids")
-	}
-	current = syncSensors(current, renamed, "agt_x", noop)
-	time.Sleep(20 * time.Millisecond)
-	if n := testStarts.Load() - before; n != 1 {
-		t.Fatalf("sensors started %d times; an id change alone must not restart them", n)
-	}
-	if got := sensors.States(); len(got) != 1 || got[0].ID != "sns_9" {
-		t.Fatalf("States() = %+v, want the new id sns_9", got)
-	}
-
-	// A config change still restarts.
-	changed := []api.SensorSpec{
-		{ID: "sns_9", Kind: "test_counting", Enabled: true, Config: map[string]interface{}{"port": float64(2223)}},
-	}
-	syncSensors(current, changed, "agt_x", noop)
-	waitStarts(t, before+2)
+func startsOf(tag string) int {
+	startsMu.Lock()
+	defer startsMu.Unlock()
+	return starts[tag]
 }
 
-func waitStarts(t *testing.T, n int32) {
-	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for testStarts.Load() < n {
-		if time.Now().After(deadline) {
-			t.Fatalf("sensor started %d times, want %d", testStarts.Load(), n)
+// A sensor delivered again with its id and configuration keeps running:
+// a restart would drop its open sessions for nothing. Only a sensor added,
+// changed or under a new id (an older console stores every sensor again
+// under new ids) starts again, and the log says what moved.
+func TestSyncSensorsRestartsOnlyWhatChanged(t *testing.T) {
+	if _, ok := sensors.Lookup("test_counting"); !ok {
+		sensors.Register(countingSensor{})
+	}
+	t.Cleanup(sensors.StopAll)
+	logs := captureLog(t)
+	noop := func(sensors.Trigger) {}
+	spec := func(id, tag string, port float64) api.SensorSpec {
+		return api.SensorSpec{ID: id, Kind: "test_counting", Enabled: true, Config: map[string]interface{}{"tag": tag, "port": port}}
+	}
+	a0, b0 := startsOf("restart-a"), startsOf("restart-b")
+	waitStarts := func(tag string, n int) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for startsOf(tag) < n {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s started %d times, want %d", tag, startsOf(tag), n)
+			}
+			time.Sleep(2 * time.Millisecond)
 		}
-		time.Sleep(2 * time.Millisecond)
+	}
+
+	off := spec("sns_3", "restart-off", 1)
+	off.Enabled = false
+	first := []api.SensorSpec{spec("sns_1", "restart-a", 2222), spec("sns_2", "restart-b", 8081), off}
+	syncSensors(first, "agt_x", noop)
+	waitStarts("restart-a", a0+1)
+	waitStarts("restart-b", b0+1)
+	if got := sensors.States(); len(got) != 2 || got[0].ID != "sns_1" || got[1].ID != "sns_2" {
+		t.Fatalf("States() = %+v, want sns_1, sns_2", got)
+	}
+	if !strings.Contains(logs.String(), "sensors: 0 kept, 0 stopped, 2 started") {
+		t.Fatalf("log = %q", logs.String())
+	}
+
+	// The same set again: nothing moves, nothing is said.
+	logs.Reset()
+	syncSensors(first, "agt_x", noop)
+	if l := logs.String(); strings.Contains(l, "sensors:") {
+		t.Fatalf("a steady sync logged %q", l)
+	}
+
+	// B's port changes: B alone restarts.
+	syncSensors([]api.SensorSpec{spec("sns_1", "restart-a", 2222), spec("sns_2", "restart-b", 8082), off}, "agt_x", noop)
+	waitStarts("restart-b", b0+2)
+	if !strings.Contains(logs.String(), "sensors: 1 kept, 1 stopped, 1 started") {
+		t.Fatalf("log = %q", logs.String())
+	}
+
+	// An older console re-ids A: A restarts under its new id.
+	syncSensors([]api.SensorSpec{spec("sns_9", "restart-a", 2222), spec("sns_2", "restart-b", 8082), off}, "agt_x", noop)
+	waitStarts("restart-a", a0+2)
+	time.Sleep(20 * time.Millisecond)
+	if a, b := startsOf("restart-a")-a0, startsOf("restart-b")-b0; a != 2 || b != 2 {
+		t.Fatalf("A started %d times and B %d; want 2 each", a, b)
+	}
+	if got := sensors.States(); len(got) != 2 || got[0].ID != "sns_9" || got[1].ID != "sns_2" {
+		t.Fatalf("States() = %+v, want sns_9, sns_2", got)
+	}
+}
+
+// syncWriter is a log destination the sensors' goroutines may write to
+// while a test reads it.
+type syncWriter struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (w *syncWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
+}
+
+func (w *syncWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
+}
+
+func (w *syncWriter) Reset() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.buf.Reset()
+}
+
+// captureLog sends the log to a buffer until the test ends.
+func captureLog(t *testing.T) *syncWriter {
+	t.Helper()
+	w := &syncWriter{}
+	prevOut, prevFlags := log.Writer(), log.Flags()
+	log.SetOutput(w)
+	log.SetFlags(0)
+	t.Cleanup(func() { log.SetOutput(prevOut); log.SetFlags(prevFlags) })
+	return w
+}
+
+// A console that has the agent wait for approval answers every heartbeat
+// with empty sets and approval "pending": the agent says so once, not on
+// every beat, and again only after the answer changed.
+func TestAPendingAnswerIsLoggedOncePerChange(t *testing.T) {
+	var mu sync.Mutex
+	approval := "pending"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		a := approval
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"poll_interval_seconds": 60, "sensors": []interface{}{}, "deployments": []interface{}{}, "removals": []interface{}{}, "approval": a,
+		})
+	}))
+	t.Cleanup(srv.Close)
+	c := api.New(srv.URL, "agt_x", "k")
+	logs := captureLog(t)
+	var note approvalNote
+	beat := func() {
+		t.Helper()
+		ans, err := c.Heartbeat(api.HeartbeatReport{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		note.see(ans.Approval)
+	}
+	for i := 0; i < 3; i++ {
+		beat()
+	}
+	if n := strings.Count(logs.String(), api.PendingApproval); n != 1 {
+		t.Fatalf("three pending beats logged the wait %d times; want once:\n%s", n, logs.String())
+	}
+	mu.Lock()
+	approval = "approved"
+	mu.Unlock()
+	beat()
+	beat()
+	mu.Lock()
+	approval = "pending"
+	mu.Unlock()
+	beat()
+	if n := strings.Count(logs.String(), api.PendingApproval); n != 2 {
+		t.Fatalf("pending again logged the wait %d times in all; want 2", n)
+	}
+	if api.PendingApproval != "this agent waits for approval in the console; it runs no sensor until then" {
+		t.Fatalf("the message is %q", api.PendingApproval)
+	}
+}
+
+// An enrolment the console holds for approval says so in the log.
+func TestEnrollSaysWhenTheAgentWaitsForApproval(t *testing.T) {
+	for _, approval := range []string{"pending", "approved", ""} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusCreated)
+			body := map[string]interface{}{"agent_id": "agt_x", "agent_key": "k"}
+			if approval != "" {
+				body["approval"] = approval
+			}
+			_ = json.NewEncoder(w).Encode(body)
+		}))
+		logs := captureLog(t)
+		id, _, err := api.Enroll(srv.URL, "enr", "host", "linux/amd64", "test")
+		srv.Close()
+		if err != nil || id != "agt_x" {
+			t.Fatalf("approval %q: Enroll = %q, %v", approval, id, err)
+		}
+		if said := strings.Contains(logs.String(), api.PendingApproval); said != (approval == "pending") {
+			t.Fatalf("approval %q: log %q", approval, logs.String())
+		}
 	}
 }
 
@@ -198,7 +331,7 @@ func newFakeDecoyAPI(t *testing.T) (*fakeDecoyAPI, *httptest.Server) {
 }
 
 // beats runs n heartbeats as the main loop does (with a fresh decoyHold
-// when hold is nil) and counts the restarts syncSensors would make. After
+// when hold is nil) and counts the beats on which the sensor set changed. After
 // each, complete says whether the files the running sensor serves are
 // exactly the API's; whatever it serves is the API's bytes.
 func beats(t *testing.T, c *api.Client, f *fakeDecoyAPI, current *[]api.SensorSpec, n int) (restarts int, complete []bool) {
@@ -420,12 +553,11 @@ func TestDecoyHoldHoldsOnlyTheSensorAwaitingFiles(t *testing.T) {
 	}
 }
 
-// A save in the console stores every sensor again under new ids, so the
-// hold matches a delivered sensor with the running one by kind and port
-// (as its key files are named), whatever their ids: the running sensor
-// keeps its configuration, under the delivered id, until its files are
-// complete. One whose port changed, or that failed, is not held.
-func TestDecoyHoldMatchesByKindAndPort(t *testing.T) {
+// The hold matches a delivered sensor with the running one by id (the
+// console keeps a sensor's id across saves): the running sensor keeps its
+// configuration until its files are complete. One under a new id (an
+// older console's save), on another port, or that failed is not held.
+func TestDecoyHoldMatchesByID(t *testing.T) {
 	spec := func(id, kind string, port float64, files ...string) api.SensorSpec {
 		var list []interface{}
 		for _, f := range files {
@@ -435,43 +567,54 @@ func TestDecoyHoldMatchesByKindAndPort(t *testing.T) {
 	}
 	var h decoyHold
 	current := []api.SensorSpec{spec("sns_1", "smb", 445, "a"), spec("sns_2", "ssh", 2222, "a")}
-	for beat, ids := range [][2]string{{"sns_3", "sns_4"}, {"sns_5", "sns_6"}, {"sns_7", "sns_8"}} {
-		delivered := []api.SensorSpec{spec(ids[0], "smb", 445, "a", "b"), spec(ids[1], "ssh", 2222, "a")}
-		awaiting := map[string]int{ids[0]: 1}
-		held := spec(ids[0], "smb", 445, "a")
-		want := []api.SensorSpec{held, delivered[1]}
-		got := h.set(current, delivered, awaiting, nil)
-		if !reflect.DeepEqual(got, want) {
-			t.Fatalf("beat %d: %+v; want %+v", beat+1, got, want)
+	delivered := []api.SensorSpec{spec("sns_1", "smb", 445, "a", "b"), spec("sns_2", "ssh", 2222, "a")}
+	for beat := 1; beat <= 3; beat++ {
+		got := h.set(current, delivered, map[string]int{"sns_1": 1}, nil)
+		if want := []api.SensorSpec{spec("sns_1", "smb", 445, "a"), delivered[1]}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("beat %d: %+v; want %+v", beat, got, want)
 		}
 		if !specsEqual(current, got) {
-			t.Fatalf("beat %d: the held set restarts the sensors", beat+1)
+			t.Fatalf("beat %d: the held set restarts the sensors", beat)
 		}
 		current = got
 	}
 	// Its files complete: the delivered configuration.
-	done := []api.SensorSpec{spec("sns_9", "smb", 445, "a", "b"), spec("sns_10", "ssh", 2222, "a")}
-	if got := h.set(current, done, nil, nil); !reflect.DeepEqual(got, done) {
+	if got := h.set(current, delivered, nil, nil); !reflect.DeepEqual(got, delivered) {
 		t.Fatalf("complete: %+v", got)
 	}
 
-	// A new port is a new sensor: not held.
+	// The same sensor under a new id is a new sensor: not held.
 	current = []api.SensorSpec{spec("sns_1", "smb", 445, "a")}
-	moved := []api.SensorSpec{spec("sns_2", "smb", 1445, "a", "b")}
-	if got := h.set(current, moved, map[string]int{"sns_2": 1}, nil); !reflect.DeepEqual(got, moved) {
+	reIDed := []api.SensorSpec{spec("sns_7", "smb", 445, "a", "b")}
+	if got := h.set(current, reIDed, map[string]int{"sns_7": 1}, nil); !reflect.DeepEqual(got, reIDed) {
+		t.Fatalf("a re-ided sensor was held: %+v", got)
+	}
+	// A new port applies at once.
+	moved := []api.SensorSpec{spec("sns_1", "smb", 1445, "a", "b")}
+	if got := h.set(current, moved, map[string]int{"sns_1": 1}, nil); !reflect.DeepEqual(got, moved) {
 		t.Fatalf("a moved sensor was held: %+v", got)
 	}
 	// A failed sensor is not held: what has arrived beats nothing running.
-	next := []api.SensorSpec{spec("sns_3", "smb", 445, "a", "b")}
-	if got := h.set(current, next, map[string]int{"sns_3": 1}, map[string]bool{"sns_1": true}); !reflect.DeepEqual(got, next) {
+	next := []api.SensorSpec{spec("sns_1", "smb", 445, "a", "b")}
+	if got := h.set(current, next, map[string]int{"sns_1": 1}, map[string]bool{"sns_1": true}); !reflect.DeepEqual(got, next) {
 		t.Fatalf("a failed sensor was held: %+v", got)
+	}
+	// The same id with another kind is another sensor: not held.
+	kind := []api.SensorSpec{spec("sns_1", "rdp", 445, "a", "b")}
+	if got := h.set(current, kind, map[string]int{"sns_1": 1}, nil); !reflect.DeepEqual(got, kind) {
+		t.Fatalf("a sensor of another kind was held: %+v", got)
+	}
+	// Another sensor of the same kind and port, by id, is not this one.
+	other := []api.SensorSpec{spec("sns_1", "smb", 445, "a"), spec("sns_5", "smb", 445, "a", "b")}
+	if got := h.set(current, other, map[string]int{"sns_5": 1}, nil); !reflect.DeepEqual(got, other) {
+		t.Fatalf("a sensor was held as another of its kind and port: %+v", got)
 	}
 }
 
 // The steady beat's comparison does not encode the files' bytes: a file
 // with a sha256 is compared without its data. (The restart count cannot
 // show it: the cache puts the same bytes back on every beat, so the
-// configurations are equal either way; what comparableConfig saves is
+// configurations are equal either way; what sensors.SpecKey saves is
 // encoding megabytes of base64 every minute.)
 func TestASteadyBeatComparesWithoutEncodingTheBytes(t *testing.T) {
 	f, srv := newFakeDecoyAPI(t)
@@ -976,4 +1119,87 @@ func TestARemovalThePathRuleRefusesIsAnsweredWithoutTouchingIt(t *testing.T) {
 	if !slices.ContainsFunc(looked, func(p string) bool { return strings.Contains(p, f.dir) }) {
 		t.Errorf("an acceptable path was not resolved: %q", looked)
 	}
+}
+
+// The spool keeps a captured value off the disk only for the fields it is
+// given: every spool openSpool can return is given sensors.CapturedFields.
+func TestOpenSpoolHoldsTheCapturedFields(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("PROGRAMDATA", home)
+	sp := openSpool()
+	const password, line = "spool-held-pässwörd", "bob::EXAMPLE:1122334455667788:aabbccdd:0101"
+	sp.Put(incidentFor(sensors.Trigger{Sensor: "ssh", TokenID: "sshtok23", Severity: "high", SeenAt: time.Now(),
+		Detail: map[string]interface{}{"event": "login_attempt", "username": "root", "password": password, "hashcat": line}}))
+	if sp.Len() != 1 {
+		t.Fatalf("Len() = %d; openSpool did not open the state directory's spool", sp.Len())
+	}
+	var files int
+	err := filepath.WalkDir(home, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		files++
+		if bytes.Contains(raw, []byte(password)) || bytes.Contains(raw, []byte(line)) {
+			t.Errorf("%s holds a captured value:\n%s", path, raw)
+		}
+		if strings.HasSuffix(path, ".json") && !bytes.Contains(raw, []byte(`"captured":[{"length":19,"name":"password"},{"length":43,"name":"hashcat"}]`)) {
+			t.Errorf("%s does not list what was captured:\n%s", path, raw)
+		}
+		return nil
+	})
+	if err != nil || files == 0 {
+		t.Fatalf("walk: %v, %d files", err, files)
+	}
+
+	// Each spool.Open and spool.Memory call in main.go names the list.
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "main.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	ast.Inspect(f, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		if pkg, ok := sel.X.(*ast.Ident); !ok || pkg.Name != "spool" || (sel.Sel.Name != "Open" && sel.Sel.Name != "Memory") {
+			return true
+		}
+		calls++
+		at := 0
+		if sel.Sel.Name == "Open" {
+			at = 1
+		}
+		if len(call.Args) <= at {
+			t.Errorf("%s: spool.%s without the field list", fset.Position(call.Pos()), sel.Sel.Name)
+			return true
+		}
+		if !isSelector(call.Args[at], "sensors", "CapturedFields") {
+			t.Errorf("%s: spool.%s is not given sensors.CapturedFields", fset.Position(call.Pos()), sel.Sel.Name)
+		}
+		return true
+	})
+	if calls != 3 {
+		t.Fatalf("%d spool.Open/Memory calls in main.go, want 3 (state dir, temp dir, memory)", calls)
+	}
+}
+
+// isSelector reports whether e is pkg.name.
+func isSelector(e ast.Expr, pkg, name string) bool {
+	sel, ok := e.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != name {
+		return false
+	}
+	id, ok := sel.X.(*ast.Ident)
+	return ok && id.Name == pkg
 }

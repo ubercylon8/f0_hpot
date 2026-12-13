@@ -3,12 +3,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import type { SensorState } from "@f0/deception-shared";
-import { and, eq, exists, gte, inArray, isNull, lt, or, sql } from "drizzle-orm";
+import { and, eq, exists, gte, inArray, isNull, lt, ne, or, sql } from "drizzle-orm";
 import type { Db } from "../db/index.js";
-import { agents, agentSensors, pipelineState } from "../db/schema.js";
+import { agents, agentSensors, enrollmentTokens, pipelineState } from "../db/schema.js";
+import { BOOTSTRAP_TOKEN_LABEL } from "../enrollment.js";
 import { raiseSystemAlert, SYSTEM_ALERT_INTERVAL_MS, systemAlertDue, type SystemAlert } from "./health.js";
 import type { DbOrTx } from "./outbox.js";
 import { hostLabel } from "./render.js";
+import { safeText } from "../safe-text.js";
 
 /** An agent with an enabled sensor that has not sent a heartbeat for this long is silent. */
 export const AGENT_SILENT_MS = 300_000;
@@ -22,6 +24,11 @@ const SENSOR_FAILURES_SHOWN = 5;
 const REFUSAL_RETRY_MS = 60_000;
 /** Refusal subjects the in-memory gate remembers; the oldest is forgotten first. */
 const REFUSAL_GATE_MAX_KEYS = 1_000;
+
+/** The most `agent_pending_approval` alerts raised in an hour, across all hosts. */
+export const PENDING_APPROVAL_ALERTS_PER_HOUR = 10;
+/** The `pipeline_state` key holding the times of the `agent_pending_approval` alerts of the last hour. */
+const PENDING_APPROVAL_CAP_KEY = "cap:agent_pending_approval";
 
 const SILENT_PREFIX = "agent:silent:";
 const OWED_PREFIX = "sensor:owed:";
@@ -52,23 +59,6 @@ function keysFrom(prefix: string) {
   );
 }
 
-/** Control, format and line or paragraph separator characters. */
-const UNSAFE_CHARS = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
-
-/**
- * Text from an agent that is not an identity (a sensor's error text, a
- * sensor kind, a token id, an address), made safe to put in a message: each
- * control, format or line-breaking character becomes a space (an injected
- * line break cannot forge a second line in an email or a syslog record), and
- * the result is cut to `max` characters. A hostname, which names a subject
- * and its hourly limit, goes through `hostLabel` instead, which keeps two
- * different names apart.
- */
-export function safeText(value: string, max: number): string {
-  const chars = Array.from(value.replace(UNSAFE_CHARS, " ").trim());
-  return chars.length > max ? chars.slice(0, max).join("") : chars.join("");
-}
-
 /** A held-back `sensor_failed`, kept under `sensor:owed:<agent id>:<sensor id>`. */
 interface HeldFailure {
   /** The sensor's kind, which with the host names the alert's subject. */
@@ -90,6 +80,16 @@ interface SilentMark {
 function readMark(value: unknown): SilentMark {
   const v = value as { lastSeenAt?: unknown } | null;
   return { lastSeenAt: typeof v?.lastSeenAt === "string" ? v.lastSeenAt : null };
+}
+
+/** The raise times (epoch ms, oldest first) kept under `key` that are less than an hour old at `now`. */
+function capTimes(tx: Pick<Db, "select">, key: string, now: number): number[] {
+  const row = tx.select({ value: pipelineState.value }).from(pipelineState).where(eq(pipelineState.key, key)).get();
+  const list = Array.isArray(row?.value) ? (row.value as unknown[]) : [];
+  return list
+    .map((v) => (typeof v === "string" ? Date.parse(v) : NaN))
+    .filter((t) => Number.isFinite(t) && now - t < SYSTEM_ALERT_INTERVAL_MS && t <= now)
+    .sort((a, b) => a - b);
 }
 
 /** Whether a heartbeat arrived after the one an announcement was based on. */
@@ -120,7 +120,8 @@ function heardSince(lastSeenAt: string | null, mark: SilentMark): boolean {
  *
  * Silence is measured from the later of the agent's last heartbeat and this
  * process's start: while the API is down no agent can reach it, so a restart
- * gives every agent the full five minutes.
+ * gives every agent the full five minutes. An agent waiting for approval is
+ * not watched for silence: it runs no sensor until it is approved.
  */
 export class AgentMonitor {
   private readonly now: () => number;
@@ -143,9 +144,19 @@ export class AgentMonitor {
    * usually empty), the agents with an enabled sensor whose last heartbeat
    * is more than `AGENT_SILENT_MS` old (none at all in the first five
    * minutes after a start), and the marked agents by id. A check with
-   * nothing to raise or delete opens no transaction.
+   * nothing to raise or delete opens no transaction. First, every agent
+   * waiting for approval is offered to enrollPending (its gate in memory
+   * keeps that to a read of the pending agents).
    */
   check(now: number): void {
+    // Agents waiting for approval: their alert, once an hour per host (gated in memory).
+    for (const p of this.db
+      .select({ id: agents.id, hostname: agents.hostname, lastSourceIp: agents.lastSourceIp })
+      .from(agents)
+      .where(eq(agents.approval, "pending"))
+      .all()) {
+      this.enrollPending(p.id, p.hostname, p.lastSourceIp, now);
+    }
     const marks = this.db
       .select({ key: pipelineState.key, value: pipelineState.value })
       .from(pipelineState)
@@ -166,6 +177,8 @@ export class AgentMonitor {
             .where(
               and(
                 or(isNull(agents.lastSeenAt), lt(agents.lastSeenAt, new Date(now - AGENT_SILENT_MS).toISOString())),
+                // A pending agent runs nothing: its silence says nothing.
+                ne(agents.approval, "pending"),
                 exists(
                   this.db
                     .select({ one: sql`1` })
@@ -292,12 +305,26 @@ export class AgentMonitor {
    * merely because a heartbeat arrived, and deleted in the transaction that
    * raises them.
    *
+   * A report on a sensor whose row changed (changed_at) at or after
+   * `previousBeatAt`, the agent's last_seen_at before this heartbeat, is
+   * not stored and raises nothing: the agent collected it before the answer
+   * that carried the change reached it, so it describes the sensor as it
+   * was. The next heartbeat's report is stored. Null `previousBeatAt`, or a
+   * row whose changed_at is null: every report is stored.
+   *
    * Pass the heartbeat's transaction as `tx` so the heartbeat is one write
    * transaction; without it the call opens its own.
    */
-  recordSensorStates(agentId: string, hostname: string, states: SensorState[], now: number, tx?: DbOrTx): void {
+  recordSensorStates(
+    agentId: string,
+    hostname: string,
+    states: SensorState[],
+    now: number,
+    previousBeatAt: string | null,
+    tx?: DbOrTx,
+  ): void {
     if (states.length === 0) return;
-    const store = (t: DbOrTx) => this.storeSensorStates(t, agentId, hostname, states, now);
+    const store = (t: DbOrTx) => this.storeSensorStates(t, agentId, hostname, states, now, previousBeatAt);
     const raised = tx ? store(tx) : this.db.transaction(store);
     // The worker wakes asynchronously, after the caller's transaction ends.
     if (raised) this.opts.onAlert?.();
@@ -309,6 +336,7 @@ export class AgentMonitor {
     hostname: string,
     states: SensorState[],
     now: number,
+    previousBeatAt: string | null,
   ): boolean {
     const nowDate = new Date(now);
     const nowIso = nowDate.toISOString();
@@ -339,11 +367,14 @@ export class AgentMonitor {
           panics: agentSensors.panics,
           state: agentSensors.state,
           stateError: agentSensors.stateError,
+          changedAt: agentSensors.changedAt,
         })
         .from(agentSensors)
         .where(mine)
         .get();
       if (!row) continue;
+      // Collected before the change reached the agent: the sensor as it was.
+      if (row.changedAt !== null && previousBeatAt !== null && row.changedAt >= previousBeatAt) continue;
       tx.update(agentSensors)
         .set({ state: s.state, stateError: s.error ?? null, stateAt: nowIso, panics: s.panics })
         .where(mine)
@@ -446,6 +477,44 @@ export class AgentMonitor {
   }
 
   /**
+   * An agent waits for approval (enrolled or re-enrolled under a token that
+   * requires it): `agent_pending_approval`, once an hour per host while it
+   * waits. Called by the enrolment, by each of the agent's heartbeats while
+   * it is pending, and by `check` for every pending agent (one that never
+   * beats too), so an alert no channel took is raised later. At most
+   * PENDING_APPROVAL_ALERTS_PER_HOUR across all hosts: the hostname is the
+   * token holder's choice, and a leaked token must not mint one alert per
+   * invented name; past the cap nothing is raised until an hour after the
+   * oldest counted one (the Agents page lists every pending agent).
+   * `sourceIp`: the enrolment's or heartbeat's address; null leaves it out.
+   * The token's label is read from the agent's `enrolled_via`, only once the
+   * gate lets the attempt through.
+   */
+  enrollPending(agentId: string, hostname: string, sourceIp: string | null, now: number): void {
+    this.raiseGated(
+      "agent_pending_approval",
+      hostLabel(hostname),
+      (subject) => ({
+        severity: "medium",
+        message:
+          `Agent ${subject} enrolled${sourceIp === null ? "" : ` from ${safeText(sourceIp, 64)}`} with ` +
+          `${safeText(this.enrolledWith(agentId), 128)} and waits for approval: ` +
+          "it runs nothing until someone approves it on the Agents page.",
+      }),
+      now,
+      { key: PENDING_APPROVAL_CAP_KEY, max: PENDING_APPROVAL_ALERTS_PER_HOUR },
+    );
+  }
+
+  /** The label of the enrolment token an agent was (last) enrolled with. */
+  private enrolledWith(agentId: string): string {
+    const via = this.db.select({ enrolledVia: agents.enrolledVia }).from(agents).where(eq(agents.id, agentId)).get()?.enrolledVia ?? null;
+    if (via === null) return "an enrolment token";
+    if (via === "bootstrap") return BOOTSTRAP_TOKEN_LABEL;
+    return this.db.select({ label: enrollmentTokens.label }).from(enrollmentTokens).where(eq(enrollmentTokens.id, via)).get()?.label ?? via;
+  }
+
+  /**
    * Raises a refusal alert unless the gate says it cannot be due yet. A
    * deferral by `raiseSystemAlert` writes nothing, but it still costs a read
    * and, in a transaction, a BEGIN and COMMIT; the gate keeps a flood of
@@ -453,18 +522,57 @@ export class AgentMonitor {
    * subject an hour once raised, or one a minute while held back.
    */
   private raiseRefusal(a: SystemAlert, now: number): void {
-    const gateKey = `${a.code}\n${a.subject}`;
+    this.raiseGated(a.code, a.subject, () => ({ severity: a.severity, message: a.message }), now);
+  }
+
+  /**
+   * The gate of raiseRefusal, for `(code, subject)`. `make` builds the
+   * alert only once the gate and the hourly limit let it through. `cap`:
+   * at most `max` raises of the code an hour across subjects, counted in
+   * `pipeline_state` under `key` (the raise times, in the raising
+   * transaction); a subject over the cap waits until the oldest counted
+   * raise is an hour old.
+   */
+  private raiseGated(
+    code: SystemAlert["code"],
+    subject: string,
+    make: (subject: string) => Pick<SystemAlert, "severity" | "message">,
+    now: number,
+    cap?: { key: string; max: number },
+  ): void {
+    const gateKey = `${code}\n${subject}`;
     const until = this.refusalGate.get(gateKey);
     if (until !== undefined && now < until) return;
-    const id = systemAlertDue(this.db, a.code, a.subject, now)
-      ? this.db.transaction((tx) => raiseSystemAlert(tx, a, new Date(now), this.opts.maxAgeHours))
-      : null;
+    let retryAt = now + REFUSAL_RETRY_MS;
+    let id: string | null = null;
+    if (systemAlertDue(this.db, code, subject, now)) {
+      const a: SystemAlert = { code, subject, ...make(subject) };
+      id = this.db.transaction((tx) => {
+        if (cap === undefined) return raiseSystemAlert(tx, a, new Date(now), this.opts.maxAgeHours);
+        const raised = capTimes(tx, cap.key, now);
+        const oldest = raised[0];
+        if (raised.length >= cap.max && oldest !== undefined) {
+          retryAt = oldest + SYSTEM_ALERT_INTERVAL_MS;
+          return null;
+        }
+        const alertId = raiseSystemAlert(tx, a, new Date(now), this.opts.maxAgeHours);
+        if (alertId !== null) {
+          const value = [...raised, now].map((t) => new Date(t).toISOString());
+          const nowIso = new Date(now).toISOString();
+          tx.insert(pipelineState)
+            .values({ key: cap.key, value, updatedAt: nowIso })
+            .onConflictDoUpdate({ target: pipelineState.key, set: { value, updatedAt: nowIso } })
+            .run();
+        }
+        return alertId;
+      });
+    }
     this.refusalGate.delete(gateKey);
     if (this.refusalGate.size >= REFUSAL_GATE_MAX_KEYS) {
       const oldest = this.refusalGate.keys().next();
       if (!oldest.done) this.refusalGate.delete(oldest.value);
     }
-    this.refusalGate.set(gateKey, now + (id !== null ? SYSTEM_ALERT_INTERVAL_MS : REFUSAL_RETRY_MS));
+    this.refusalGate.set(gateKey, id !== null ? now + SYSTEM_ALERT_INTERVAL_MS : retryAt);
     if (id !== null) this.opts.onAlert?.();
   }
 }

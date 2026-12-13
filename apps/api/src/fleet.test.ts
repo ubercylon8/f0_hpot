@@ -6,6 +6,7 @@ import type { AddressInfo } from "node:net";
 import { eq } from "drizzle-orm";
 import { dashboardStatsSchema, sensorKindSchema } from "@f0/deception-shared";
 import { buildServer } from "./server.js";
+import { putSensors } from "./test-helpers.js";
 import { enrollmentTokens, incidents } from "./db/schema.js";
 
 const ENV_VARS = ["F0_ADMIN_TOKEN", "F0_INTERNAL_SECRET", "F0_ENROLLMENT_TOKEN"] as const;
@@ -818,11 +819,7 @@ describe("sensor kinds", () => {
     try {
       const agentId = await enrollAgent(app, "sensor-kinds");
       const put = (kind: string) =>
-        app.inject({
-          method: "PUT",
-          url: `/api/v1/agents/${agentId}/sensors`,
-          payload: { sensors: [{ kind, enabled: false, config: { port: 2222, path: "/srv/decoy", label: "decoy" } }] },
-        });
+        putSensors(app, {}, agentId, [{ kind, enabled: false, config: { port: 2222, path: "/srv/decoy", label: "decoy" } }]);
       for (const kind of sensorKindSchema.options) expect((await put(kind)).statusCode, kind).toBe(200);
       for (const kind of ["smb_share", "rdp_banner", "SSH"]) expect((await put(kind)).statusCode, kind).toBe(400);
     } finally {
@@ -841,11 +838,7 @@ describe("sensor honeypot tokens are provisioned automatically", () => {
     try {
       const agentId = await enrollAgent(app, "sensor-auto");
 
-      const res = await app.inject({
-        method: "PUT",
-        url: `/api/v1/agents/${agentId}/sensors`,
-        payload: { sensors: [{ kind: "ssh", enabled: true, config: { port: 22 } }] },
-      });
+      const res = await putSensors(app, {}, agentId, [{ kind: "ssh", enabled: true, config: { port: 22 } }]);
       expect(res.statusCode).toBe(200);
 
       const sensors = await getSensors(app, agentId);
@@ -868,16 +861,10 @@ describe("sensor honeypot tokens are provisioned automatically", () => {
     const app = await makeServer();
     try {
       const agentId = await enrollAgent(app, "sensor-multi");
-      await app.inject({
-        method: "PUT",
-        url: `/api/v1/agents/${agentId}/sensors`,
-        payload: {
-          sensors: [
-            { kind: "ssh", enabled: true, config: { port: 22 } },
-            { kind: "rdp", enabled: true, config: { port: 3389 } },
-          ],
-        },
-      });
+      await putSensors(app, {}, agentId, [
+        { kind: "ssh", enabled: true, config: { port: 22 } },
+        { kind: "rdp", enabled: true, config: { port: 3389 } },
+      ]);
 
       const sensors = await getSensors(app, agentId);
       const ids = sensors.map((s) => s.config["token_id"]);
@@ -893,21 +880,13 @@ describe("sensor honeypot tokens are provisioned automatically", () => {
     const app = await makeServer();
     try {
       const agentId = await enrollAgent(app, "sensor-idempotent");
-      await app.inject({
-        method: "PUT",
-        url: `/api/v1/agents/${agentId}/sensors`,
-        payload: { sensors: [{ kind: "ssh", enabled: true, config: { port: 22 } }] },
-      });
+      await putSensors(app, {}, agentId, [{ kind: "ssh", enabled: true, config: { port: 22 } }]);
       const first = await getSensors(app, agentId);
       const tokenId = first[0]?.config["token_id"];
 
       // The console round-trips the resolved config back on the next save;
       // that must not mint a second token for the same sensor.
-      const res = await app.inject({
-        method: "PUT",
-        url: `/api/v1/agents/${agentId}/sensors`,
-        payload: { sensors: [{ kind: "ssh", enabled: false, config: first[0]?.config }] },
-      });
+      const res = await putSensors(app, {}, agentId, [{ kind: "ssh", enabled: false, config: first[0]?.config }]);
       expect(res.statusCode).toBe(200);
 
       const second = await getSensors(app, agentId);
@@ -925,16 +904,10 @@ describe("sensor honeypot tokens are provisioned automatically", () => {
       const agentId = await enrollAgent(app, "sensor-explicit");
       const chosen = await createToken(app, "honeypot");
 
-      await app.inject({
-        method: "PUT",
-        url: `/api/v1/agents/${agentId}/sensors`,
-        payload: {
-          sensors: [
-            { kind: "ssh", enabled: true, config: { port: 22, token_id: chosen } },
-            { kind: "rdp", enabled: true, config: { port: 3389, token_id: chosen } },
-          ],
-        },
-      });
+      await putSensors(app, {}, agentId, [
+        { kind: "ssh", enabled: true, config: { port: 22, token_id: chosen } },
+        { kind: "rdp", enabled: true, config: { port: 3389, token_id: chosen } },
+      ]);
 
       const sensors = await getSensors(app, agentId);
       expect(sensors.map((s) => s.config["token_id"])).toEqual([chosen, chosen]);
@@ -949,13 +922,7 @@ describe("sensor honeypot tokens are provisioned automatically", () => {
     const app = await makeServer();
     try {
       const agentId = await enrollAgent(app, "sensor-bad-token");
-      const res = await app.inject({
-        method: "PUT",
-        url: `/api/v1/agents/${agentId}/sensors`,
-        payload: {
-          sensors: [{ kind: "ssh", enabled: true, config: { port: 22, token_id: "nosuchtoken" } }],
-        },
-      });
+      const res = await putSensors(app, {}, agentId, [{ kind: "ssh", enabled: true, config: { port: 22, token_id: "nosuchtoken" } }]);
       expect(res.statusCode).toBe(400);
       expect((res.json() as { message: string }).message).toContain("nosuchtoken");
       // The whole save is rejected, so the agent keeps its previous config
@@ -972,11 +939,7 @@ describe("sensor honeypot tokens are provisioned automatically", () => {
     try {
       // A backslash is a character a hostname may hold and a label escapes.
       const agentId = await enrollAgent(app, "dc\\u{202E}01");
-      const res = await app.inject({
-        method: "PUT",
-        url: `/api/v1/agents/${agentId}/sensors`,
-        payload: { sensors: [{ kind: "ssh", enabled: true, config: {} }] },
-      });
+      const res = await putSensors(app, {}, agentId, [{ kind: "ssh", enabled: true, config: {} }]);
       expect(res.statusCode).toBe(200);
       const tokenId = (await getSensors(app, agentId))[0]?.config["token_id"];
       const detail = (await app.inject({ method: "GET", url: `/api/v1/tokens/${String(tokenId)}` })).json() as {
@@ -997,18 +960,10 @@ describe("sensor honeypot tokens are provisioned automatically", () => {
       const agentId = await enrollAgent(app, "sensor-cap");
       const sensors = (n: number) =>
         Array.from({ length: n }, (_, i) => ({ kind: "ssh", enabled: false, config: { port: 2000 + i } }));
-      const over = await app.inject({
-        method: "PUT",
-        url: `/api/v1/agents/${agentId}/sensors`,
-        payload: { sensors: sensors(65) },
-      });
+      const over = await putSensors(app, {}, agentId, sensors(65));
       expect(over.statusCode).toBe(400);
       expect(await getSensors(app, agentId)).toHaveLength(0);
-      const atCap = await app.inject({
-        method: "PUT",
-        url: `/api/v1/agents/${agentId}/sensors`,
-        payload: { sensors: sensors(64) },
-      });
+      const atCap = await putSensors(app, {}, agentId, sensors(64));
       expect(atCap.statusCode).toBe(200);
       expect(await getSensors(app, agentId)).toHaveLength(64);
     } finally {
@@ -1028,13 +983,7 @@ describe("sensor honeypot tokens are provisioned automatically", () => {
         payload: { ids: [dead], action: "revoke" },
       });
 
-      const res = await app.inject({
-        method: "PUT",
-        url: `/api/v1/agents/${agentId}/sensors`,
-        payload: {
-          sensors: [{ kind: "ssh", enabled: true, config: { port: 22, token_id: dead } }],
-        },
-      });
+      const res = await putSensors(app, {}, agentId, [{ kind: "ssh", enabled: true, config: { port: 22, token_id: dead } }]);
       expect(res.statusCode).toBe(400);
     } finally {
       await app.close();

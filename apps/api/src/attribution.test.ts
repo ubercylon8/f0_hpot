@@ -23,7 +23,7 @@ import {
 import { createDb, migrate, type Db } from "./db/index.js";
 import { alerts, auditLog, incidents } from "./db/schema.js";
 import { buildServer } from "./server.js";
-import { agentFixture, agentEvent, bearer, makeKey, type AgentFixture } from "./test-helpers.js";
+import { agentFixture, agentEvent, bearer, makeKey, putSensors, type AgentFixture } from "./test-helpers.js";
 import { attributionDeps, MAX_NTLM_CANDIDATES } from "./breadcrumbs/attribute.js";
 import { loadBreadcrumbKey, passwordHmac, type BreadcrumbKey } from "./breadcrumbs/keys.js";
 import { insertBreadcrumb } from "./breadcrumbs/store.js";
@@ -120,7 +120,7 @@ async function sensorsOf(app: FastifyInstance, admin: Record<string, string>, ag
 }
 
 async function saveSensors(app: FastifyInstance, admin: Record<string, string>, agentId: string, sensors: unknown[]): Promise<string[]> {
-  const res = await app.inject({ method: "PUT", url: `/api/v1/agents/${agentId}/sensors`, headers: admin, payload: { sensors } });
+  const res = await putSensors(app, admin, agentId, sensors);
   expect(res.statusCode, res.body).toBe(200);
   return (await sensorsOf(app, admin, agentId)).map((s) => s.config["token_id"] as string);
 }
@@ -921,6 +921,24 @@ describe("the intruder and the insider", () => {
       const text = renderText(alert!);
       expect(text, what).toContain(`was tried; ${words}`);
       for (const other of [NO_MATCH, NOTHING, UNCHECKED].filter((x) => x !== words)) expect(text, what).not.toContain(other);
+    }
+  });
+
+  it("a value the agent lost proves nothing: a breadcrumb's user name is a likely link and the incident stays high", async () => {
+    const s = await setup();
+    const crumb = await plant(s, { kind: "ssh_config", target: { agentId: s.b.agentId, tokenId: s.bSsh } });
+    const lost = { name: "password", length: crumb.password.length, lost: true };
+    for (const severity of ["high", "critical"]) {
+      const res = await s.b.report({
+        tokenId: s.bSsh,
+        severity,
+        event: { ...agentEvent(s.bSsh, { event: "credential_attempt", user: crumb.username, auth: "password" }), captured: [lost] },
+      });
+      expect(res.statusCode, res.body).toBe(201);
+      const inc = await incident(s, (res.json() as { id: string }).id);
+      expect(inc.severity, severity).toBe("high");
+      expectLink(inc.breadcrumb, { id: crumb.id, match: "username", confidence: "likely", passwordCheck: "nothing_captured" });
+      expect(inc.event["captured"]).toEqual([lost]);
     }
   });
 

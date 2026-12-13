@@ -100,6 +100,7 @@ func Enroll(serverURL, enrollmentToken, hostname, platform, version string) (age
 	var out struct {
 		AgentID  string `json:"agent_id"`
 		AgentKey string `json:"agent_key"`
+		Approval string `json:"approval"`
 		Error    string `json:"message"`
 	}
 	decodeErr := json.NewDecoder(io.LimitReader(res.Body, maxEnrollAnswer)).Decode(&out)
@@ -116,8 +117,16 @@ func Enroll(serverURL, enrollmentToken, hostname, platform, version string) (age
 	if res.StatusCode != 200 && res.StatusCode != 201 {
 		return "", "", fmt.Errorf("enroll failed (%d): %s", res.StatusCode, out.Error)
 	}
+	if out.Approval == "pending" {
+		log.Print(PendingApproval)
+	}
 	return out.AgentID, out.AgentKey, nil
 }
+
+// PendingApproval is what the agent says while the console has it wait for
+// an operator's approval (an enrolment token that requires it): the console
+// delivers no sensor until then.
+const PendingApproval = "this agent waits for approval in the console; it runs no sensor until then"
 
 // maxEnrollAnswer is the most of an enrollment answer read: an id, a key
 // and a message.
@@ -191,12 +200,15 @@ type HeartbeatReport struct {
 // HeartbeatAnswer is what the console answered: the poll interval in
 // seconds (0: keep the current one), the sensor configuration, the
 // deployments to make and the files to remove (at most MaxRemovals; an
-// older console sends none).
+// older console sends none), and the agent's approval: "pending" while it
+// waits for an operator's (its sets are then empty), "approved", or ""
+// from an older console.
 type HeartbeatAnswer struct {
 	Interval    int
 	Sensors     []SensorSpec
 	Deployments []Deployment
 	Removals    []Removal
+	Approval    string
 }
 
 // SensorState is how one running sensor is doing, as the heartbeat
@@ -313,6 +325,7 @@ func (c *Client) Heartbeat(r HeartbeatReport) (HeartbeatAnswer, error) {
 		Sensors             []SensorSpec `json:"sensors"`
 		Deployments         []Deployment `json:"deployments"`
 		Removals            []Removal    `json:"removals"`
+		Approval            string       `json:"approval"`
 		Message             string       `json:"message"`
 	}
 	raw, err := io.ReadAll(io.LimitReader(res.Body, maxHeartbeatAnswer+1))
@@ -387,6 +400,7 @@ func (c *Client) Heartbeat(r HeartbeatReport) (HeartbeatAnswer, error) {
 		Sensors:     c.decoys.resolve(out.Sensors),
 		Deployments: out.Deployments[:min(len(out.Deployments), MaxDeploymentResults)],
 		Removals:    readRemovals(out.Removals),
+		Approval:    out.Approval,
 	}, nil
 }
 

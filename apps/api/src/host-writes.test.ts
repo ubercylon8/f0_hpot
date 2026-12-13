@@ -10,7 +10,7 @@ import { agentDeployments, agents, agentSensors, auditLog } from "./db/schema.js
 import { newId } from "./ids.js";
 import { hostPathRefusal } from "./routes/agents.js";
 import { buildServer } from "./server.js";
-import { agentFixture, bearer, type AgentFixture } from "./test-helpers.js";
+import { agentFixture, bearer, putSensors, type AgentFixture } from "./test-helpers.js";
 
 const ENV = ["F0_ADMIN_TOKEN", "F0_INTERNAL_SECRET", "F0_ENROLLMENT_TOKEN", "F0_OPEN_MODE"] as const;
 const saved: Record<string, string | undefined> = {};
@@ -76,7 +76,7 @@ async function setup() {
     return res.json<DeploymentRow[]>();
   };
   const save = (a: AgentFixture, sensors: unknown[]) =>
-    app.inject({ method: "PUT", url: `/api/v1/agents/${a.agentId}/sensors`, headers: admin, payload: { sensors } });
+    putSensors(app, admin, a.agentId, sensors);
   /** A heartbeat; it reports host_writes ok unless `extra` names host_writes (undefined: none, as an older release). */
   function beat(a: AgentFixture, extra: Record<string, unknown> = {}) {
     return app.inject({
@@ -453,13 +453,14 @@ describe("re-enrollment", () => {
     expect((await s.deployments({ agentId: id } as AgentFixture))[0]?.error).toMatch(/^refused by the host path rules/);
     expect(s.lastAudit("agent.enroll")?.detail).toEqual({
       reenrolled: true,
+      approval: "approved",
       platform: { from: "linux/amd64", to: "darwin/arm64" },
     });
 
     // The same platform again: no change recorded.
     await s.app.inject({ method: "POST", url: `/api/v1/agents/${id}/reenroll`, headers: s.admin });
     expect((await enroll("darwin/arm64", "1.2.0")).statusCode).toBe(200);
-    expect(s.lastAudit("agent.enroll")?.detail).toEqual({ reenrolled: true });
+    expect(s.lastAudit("agent.enroll")?.detail).toEqual({ reenrolled: true, approval: "approved" });
   });
 });
 

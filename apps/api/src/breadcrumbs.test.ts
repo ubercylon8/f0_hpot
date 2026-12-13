@@ -18,7 +18,7 @@ import type Database from "better-sqlite3";
 import type { Db } from "./db/index.js";
 import { agentDeployments, auditLog, tokens } from "./db/schema.js";
 import { buildServer } from "./server.js";
-import { agentFixture, bearer, makeKey, type AgentFixture } from "./test-helpers.js";
+import { agentFixture, bearer, makeKey, putSensors, type AgentFixture } from "./test-helpers.js";
 import { REVEALS_PER_MINUTE } from "./vault.js";
 
 const ENV = ["F0_ADMIN_TOKEN", "F0_INTERNAL_SECRET", "F0_OPEN_MODE", "F0_ENROLLMENT_TOKEN", "F0_MASTER_KEY", "F0_AGENT_RELEASE_DIR"] as const;
@@ -87,7 +87,7 @@ async function agentSensors(app: FastifyInstance, admin: Record<string, string>,
 }
 
 async function saveSensors(app: FastifyInstance, admin: Record<string, string>, agentId: string, sensors: unknown[]) {
-  return app.inject({ method: "PUT", url: `/api/v1/agents/${agentId}/sensors`, headers: admin, payload: { sensors } });
+  return putSensors(app, admin, agentId, sensors);
 }
 
 async function setup(opts: { now?: () => number } = {}): Promise<Stack> {
@@ -262,13 +262,14 @@ describe("planting", () => {
 
   it("counts breadcrumbs toward 64", async () => {
     const s = await setup();
-    const many = Array.from({ length: MAX_AGENT_SENSORS - 1 }, () => ({ kind: "http_login", enabled: true, config: {} }));
+    // Each on a port of its own: two on one port are refused (port_clash).
+    const many = Array.from({ length: MAX_AGENT_SENSORS - 1 }, (_, i) => ({ kind: "http_login", enabled: true, config: { port: 20000 + i } }));
     expect((await saveSensors(s.app, s.admin, s.a.agentId, many)).statusCode).toBe(200);
     const row = await planted(s);
     const second = await plant(s, sshPlant(s));
     expect(second.statusCode).toBe(409);
     expect(second.json()).toMatchObject({ error: "sensor_cap" });
-    const full = [...many, { kind: "http_login", enabled: true, config: {} }];
+    const full = [...many, { kind: "http_login", enabled: true, config: { port: 21000 } }];
     const save = await saveSensors(s.app, s.admin, s.a.agentId, full);
     expect(save.statusCode).toBe(400);
     expect(save.json().message).toBe("64 sensors and 1 breadcrumbs are over the 64 an agent runs; retire breadcrumbs or remove sensors");

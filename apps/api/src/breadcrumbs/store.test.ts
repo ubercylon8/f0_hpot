@@ -418,7 +418,7 @@ describe("a cloud breadcrumb (aws_profile, azure_profile)", () => {
         "path refused (in_use): /home/alice/.aws/credentials was written by this agent but could not be read now (the sensor tries again every 5s)",
         "path refused (denied): /home/alice/.aws is now a refused location (under /etc); the file this agent wrote there is left where it is",
         "cannot watch /home/alice/.aws/credentials: permission denied",
-        "/home/alice/.aws/credentials was deleted; the sensor stopped: save the sensors to plant it again",
+        "/home/alice/.aws/credentials was deleted; the sensor stopped: change the sensor, or disable and enable it, to plant it again",
         "panic: runtime error",
         "the agent reported a failure",
       ];

@@ -202,7 +202,7 @@ type winlogRun struct {
 	ctx    context.Context
 	conf   winlogConfig
 	report Reporter
-	rec    *runRecord // nil outside StartAll
+	rec    *runRecord // nil outside Apply
 	keys   KeyStore
 	now    func() time.Time
 	limit  winlogLimiter

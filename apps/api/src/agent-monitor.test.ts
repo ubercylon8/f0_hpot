@@ -9,7 +9,7 @@ import { AGENT_SILENT_MS } from "./alerts/agent-monitor.js";
 import { SYSTEM_ALERT_INTERVAL_MS } from "./alerts/health.js";
 import { agents, agentSensors, alerts, pipelineState } from "./db/schema.js";
 import { buildServer } from "./server.js";
-import { agentEvent, agentFixture, bearer, type AgentFixture } from "./test-helpers.js";
+import { agentEvent, agentFixture, bearer, putSensors, type AgentFixture } from "./test-helpers.js";
 
 const ENV = ["F0_ADMIN_TOKEN", "F0_INTERNAL_SECRET", "F0_ENROLLMENT_TOKEN", "F0_OPEN_MODE"] as const;
 const saved: Record<string, string | undefined> = {};
@@ -92,11 +92,21 @@ async function setup(opts: { channel?: boolean } = {}) {
     return found;
   };
 
-  /** An enrolled agent with one enabled ssh sensor (unless `sensor` is false). */
+  /**
+   * The agent's sensors as already given to it, by a heartbeat since they
+   * were saved: its next report describes them and is stored (the clock is
+   * still, so no heartbeat comes after a save here). changed_at is cleared,
+   * as on a row from before it.
+   */
+  const delivered = (agentId: string) =>
+    db.update(agentSensors).set({ changedAt: null }).where(eq(agentSensors.agentId, agentId)).run();
+
+  /** An enrolled agent with one enabled ssh sensor (unless `sensor` is false), given to it. */
   const agent = async (hostname: string, sensor = true): Promise<Agent> => {
     const a = await agentFixture(app, { admin, hostname });
     if (!sensor) return { ...a, hostname, sensorId: "" };
     await a.sensorToken();
+    delivered(a.agentId);
     const sensorId = (await listed(a.agentId)).sensors[0]?.id;
     if (!sensorId) throw new Error("no sensor");
     return { ...a, hostname, sensorId };
@@ -115,7 +125,7 @@ async function setup(opts: { channel?: boolean } = {}) {
 
   const sensorRow = (id: string) => db.select().from(agentSensors).where(eq(agentSensors.id, id)).get();
 
-  return { app, db, monitor, clock, admin, systemAlerts, listed, agent, beat, silentKey, sensorRow, addChannel };
+  return { app, db, monitor, clock, admin, systemAlerts, listed, agent, beat, silentKey, sensorRow, addChannel, delivered };
 }
 
 describe("agent silence", () => {
@@ -149,12 +159,7 @@ describe("agent silence", () => {
     const s = await setup();
     await s.agent("host-none", false);
     const disabled = await s.agent("host-off", false);
-    const put = await s.app.inject({
-      method: "PUT",
-      url: `/api/v1/agents/${disabled.agentId}/sensors`,
-      headers: s.admin,
-      payload: { sensors: [{ kind: "ssh", enabled: false, config: {} }] },
-    });
+    const put = await putSensors(s.app, s.admin, disabled.agentId, [{ kind: "ssh", enabled: false, config: {} }]);
     expect(put.statusCode).toBe(200);
     s.monitor.check(T0 + HOUR);
     expect(s.systemAlerts("agent_silent")).toHaveLength(0);
@@ -267,7 +272,8 @@ describe("agent silence", () => {
     const b = await s.agent("host-b");
     const tokenB = await b.sensorToken();
     const tokenA = await a.sensorToken();
-    // Saving a sensor replaces the rows: take the ids as they are now.
+    s.delivered(a.agentId);
+    s.delivered(b.agentId);
     const sensorOf = async (x: Agent) => (await s.listed(x.agentId)).sensors[0]?.id ?? "";
     const [sensorA, sensorB] = [await sensorOf(a), await sensorOf(b)];
     // Stored directly: enrollment refuses this name now.
@@ -437,13 +443,15 @@ describe("sensor state from heartbeats", () => {
   it("sensors of one kind failing together raise one alert; a later one is held and goes out alone", async () => {
     const s = await setup();
     const a = await s.agent("host-a", false);
-    const put = await s.app.inject({
-      method: "PUT",
-      url: `/api/v1/agents/${a.agentId}/sensors`,
-      headers: s.admin,
-      payload: { sensors: Array.from({ length: 11 }, () => ({ kind: "ssh", enabled: true, config: {} })) },
-    });
+    // Each on a port of its own: two on one port are refused (port_clash).
+    const put = await putSensors(
+      s.app,
+      s.admin,
+      a.agentId,
+      Array.from({ length: 11 }, (_, i) => ({ kind: "ssh", enabled: true, config: { port: 20000 + i } })),
+    );
     expect(put.statusCode).toBe(200);
+    s.delivered(a.agentId);
     const ids = (await s.listed(a.agentId)).sensors.map((x) => x.id);
     expect(ids).toHaveLength(11);
     const report = (failing: number) =>

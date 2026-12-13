@@ -1,6 +1,9 @@
 /**
  * f0_hpot e2e: dashboard adjustments — attention card, new KPIs, and
- * click-through deep links into the incidents/tokens pages.
+ * click-through deep links into the incidents/tokens pages. The fleet is
+ * read as a summary only (`GET /agents?view=summary`) and no token list at
+ * all: the leaderboard comes from the stats, and an agent held for approval
+ * is an attention line.
  *
  *   F0_E2E_KEY=f0k_... node scripts/e2e/dashboard-ui.mjs
  */
@@ -8,6 +11,7 @@ import {
   CONSOLE,
   agentBeat,
   apiJson,
+  createEnrollmentToken,
   dnsEvent,
   driveChannelToFailing,
   enrollAgent,
@@ -39,6 +43,8 @@ async function check(name, fn) {
 const browser = await launchBrowser();
 const page = await loginPage(browser);
 let target = null;
+let holding = null;
+let waiting = null;
 try {
   // Seed our own attention state (other suites ack incidents and reset
   // failure counters, so leftovers are unreliable):
@@ -143,6 +149,51 @@ try {
     if (!page.url().includes("/tokens?id=")) throw new Error(`unexpected url: ${page.url()}`);
   });
 
+  await check("the fleet is read as a summary, no token list at all: an agent waiting for approval is an attention line, the leaderboard is the stats' top tokens", async () => {
+    // An agent enrolled under a token that holds it: it waits for approval.
+    holding = await createEnrollmentToken(`e2e-dash-hold-${RUN}`);
+    waiting = await enrollAgent(uniqueHostname("e2e-dash-waiting"), holding.token);
+    if (waiting.approval !== "pending") throw new Error(`enrolled ${JSON.stringify(waiting.approval)}, not pending`);
+    const pending = (await apiJson("/api/v1/agents?view=summary")).filter((a) => a.approval === "pending").length;
+    const p = await page.context().newPage();
+    p.setDefaultTimeout(15_000);
+    const reads = [];
+    p.on("request", (req) => {
+      const url = new URL(req.url());
+      if (url.pathname === "/api/v1/agents" || url.pathname === "/api/v1/tokens") reads.push(`${url.pathname}${url.search}`);
+    });
+    try {
+      await p.goto(CONSOLE);
+      await p.waitForSelector("text=Posture across tokens, incidents, and fleet");
+      const card = p.locator("div.rounded-lg.border", { hasText: "needs attention" }).first();
+      const line = card.getByRole("link", { name: new RegExp(`^${pending} agent\\(s\\) waiting for approval`) });
+      await line.waitFor();
+      if ((await line.getAttribute("href")) !== "/agents") throw new Error(`the line links to ${await line.getAttribute("href")}`);
+      // The leaderboard: the stats' top tokens with a hit, in their order.
+      const stats = await apiJson("/api/v1/stats");
+      const want = stats.topTokens.filter((t) => t.hitCount > 0).map((t) => `${t.id} · ${t.type}`);
+      if (want.length === 0) throw new Error("the stats name no hit token");
+      const board = p.locator("div.rounded-lg.border", { hasText: "Token leaderboard" }).first();
+      await board.getByRole("link").first().waitFor();
+      const shown = (await board.getByRole("link").allTextContents()).map((t) => t.trim());
+      if (JSON.stringify(shown) !== JSON.stringify(want)) throw new Error(`the leaderboard shows ${JSON.stringify(shown)}, the stats ${JSON.stringify(want)}`);
+      // One poll more (every 15 s): its reads count too.
+      const first = reads.length;
+      const deadline = Date.now() + 25_000;
+      while (reads.length === first && Date.now() < deadline) await p.waitForTimeout(500);
+      await p.waitForTimeout(1_000);
+      const summaries = reads.filter((r) => r === "/api/v1/agents?view=summary").length;
+      if (summaries < 2) throw new Error(`${summaries} fleet summary read(s) in 25 s: ${JSON.stringify(reads)}`);
+      const other = reads.filter((r) => r !== "/api/v1/agents?view=summary");
+      if (other.length > 0) throw new Error(`the dashboard read ${JSON.stringify(other)}`);
+      await line.click();
+      await p.waitForSelector("text=Honeypot fleet, sensors, and releases");
+      await p.getByTestId("pending-agent").filter({ hasText: "e2e-dash-waiting" }).first().waitFor();
+    } finally {
+      await p.close();
+    }
+  });
+
   await check("geo map panel renders markers when GeoIP is enabled", async () => {
     const status = await apiJson("/api/v1/status");
     await page.goto(CONSOLE);
@@ -203,12 +254,16 @@ try {
     if (url.searchParams.get("type") !== null || url.hash !== "") throw new Error(`the address became more than one value: ${page.url()}`);
     const chip = page.locator("text=/^ip: /").first();
     await chip.getByText("U+202E").waitFor();
-    // The filter is that address exactly: its incidents are the ones listed.
+    // The filter is that address exactly: its incidents are the ones listed
+    // (one by one: the page opens on its groups view, which names no query).
+    await page.getByRole("button", { name: "Single incidents", exact: true }).click();
     await page.getByText(`${inertTok.id}.tokens.example.com`).first().waitFor();
   });
 } finally {
   await browser.close();
   if (target) await apiJson(`/api/v1/agents/${target.agentId}`, { method: "DELETE" }).catch(() => {});
+  if (waiting) await apiJson(`/api/v1/agents/${waiting.agentId}/reject`, { method: "POST" }).catch(() => {});
+  if (holding) await apiJson(`/api/v1/enrollment-tokens/${holding.id}`, { method: "DELETE" }).catch(() => {});
 }
 
 if (summarize("dashboard UI checks") > 0) process.exit(1);

@@ -75,11 +75,11 @@ Every request to the API resolves to at most one principal:
 | Principal | Credential | Allowed |
 |---|---|---|
 | Access key | `Authorization: Bearer f0k_<…>`; stored as a SHA-256 hash with a label, a role, an optional expiry and its creator | The routes its role allows |
-| Console session | Cookie `f0_session`, opened with an access key or the admin token | The role of the key it was opened with, read again on every request; a reveal, a new access key or an agent's re-enrollment window only within 5 minutes of confirming that key ([step-up](#step-up-for-reveals)) |
+| Console session | Cookie `f0_session`, opened with an access key or the admin token | The role of the key it was opened with, read again on every request; a reveal, a new access key, an agent's re-enrollment window or an agent's approval only within 5 minutes of confirming that key ([step-up](#step-up-for-reveals)) |
 | Environment admin | `F0_ADMIN_TOKEN`, as a bearer or to open a session | `admin` |
 | Gateway | `F0_INTERNAL_SECRET` as a bearer | The internal routes only: forwarding an event, reading a token's artifact |
 | Agent | Its agent key as a bearer, with its id in `x-agent-id` (in the body for the heartbeat) | Reporting incidents (`POST /api/v1/incidents`); its heartbeat route checks the key itself |
-| Enrollment | `F0_ENROLLMENT_TOKEN`, or a managed enrollment token from the console | Enrolling an agent, and downloading an agent binary from `GET /api/v1/agent-releases/:file` (which any console key with `read` may also do) |
+| Enrollment | `F0_ENROLLMENT_TOKEN`, or a managed enrollment token from the console | Enrolling an agent, and downloading an agent binary from `GET /api/v1/agent-releases/:file` (which any console key with `read` may also do). Under a token that holds its agents for approval, the agent it enrolls is given nothing until someone with `agents:write` approves it ([Agent trust](#agent-trust)) |
 
 The four roles are fixed bundles of permissions (`packages/shared/src/security.ts`):
 
@@ -89,7 +89,7 @@ The four roles are fixed bundles of permissions (`packages/shared/src/security.t
 | `incidents:triage` | Acknowledge incidents and incident groups, write notes on either | | ✓ | ✓ | ✓ |
 | `credentials:reveal` | Reveal a captured credential ([below](#captured-credentials)) | | ✓ | | ✓ |
 | `tokens:write` | Create, change and delete tokens and their files, their tags, owner, placement and review date (tags on up to 1000 at once); clone a website; post an incident by hand | | | ✓ | ✓ |
-| `agents:write` | Sensors, deployments, rename and retire agents, enrollment tokens, view the bootstrap enrollment token, open a re-enrollment window | | | ✓ | ✓ |
+| `agents:write` | Sensors, deployments, rename and retire agents, approve or reject an agent waiting for approval, agent groups and their members, enrollment tokens and whether they hold agents for approval, view the bootstrap enrollment token, open a re-enrollment window | | | ✓ | ✓ |
 | `channels:write` | Alert channels, test sends, retrying a delivery; reading a channel's whole URL; known networks and suppressions | | | ✓ | ✓ |
 | `releases:write` | Build, sign and code-sign agent releases; release keys and signing certificates | | | | ✓ |
 | `keys:manage` | Create and revoke access keys (but not the last admin key, below) | | | | ✓ |
@@ -218,18 +218,20 @@ itself.
 ### Step-up for reveals
 
 A session lasts 12 hours, so a browser left signed in, or a stolen
-session cookie, would otherwise reveal secrets all day. Six routes
+session cookie, would otherwise reveal secrets all day. Seven routes
 declare `stepUp: true`, enforced by the access hook
 (`apps/api/src/route-access.ts`): the four that
 show a secret, `POST /api/v1/incidents/:id/reveal` (captured credentials),
 `POST /api/v1/breadcrumbs/:id/reveal` (a breadcrumb's password) and a
 cloud decoy's `GET /api/v1/tokens/:id/cloud/module` and
 `GET /api/v1/tokens/:id/cloud/credentials` (with their `HEAD` routes), and
-two that reveal by another road: `POST /api/v1/auth/keys`, because a new
-key is a bearer that is never asked, and
+three that reveal by another road: `POST /api/v1/auth/keys`, because a new
+key is a bearer that is never asked,
 `POST /api/v1/agents/:id/reenroll`, because the key the next enrollment
 takes receives the agent's delivered breadcrumbs, passwords included
-(asked for every agent, whatever it holds today). On those routes a
+(asked for every agent, whatever it holds today), and
+`POST /api/v1/agents/:id/approve`, because an approved agent's next
+heartbeat receives them (asked for every agent too). On those routes a
 session principal is let through only within 5 minutes
 (`STEP_UP_WINDOW_MS`) of confirming its key. Signing in confirms it; after
 that, `POST /api/v1/auth/step-up` with `{"key": "<the key>"}` confirms it
@@ -253,7 +255,9 @@ key, confirms it and tries the request once more.
 - Reading the bootstrap enrollment token (`GET /api/v1/agent-bootstrap`)
   is not asked: an agent it enrolls is a new one, which holds no
   breadcrumb, and it cannot take over an enrolled host unless a
-  re-enrollment window, itself asked for above, is open.
+  re-enrollment window, itself asked for above, is open. With
+  `F0_ENROLL_APPROVAL=required` an agent it enrolls also waits for an
+  approval, itself asked for above.
 - A console tab of an earlier release takes `step_up_required` as any
   `401` and shows the sign-in screen; signing in again confirms the new
   session.
@@ -285,7 +289,23 @@ request can grow the table by more than that a row.
 - a channel edit, with the names of the config fields that changed (never
   a value) and whether the destination changed;
 - an incident posted by hand with a console key or the admin token;
-- an agent enrolled, an enrollment refused, an agent report refused;
+- an agent enrolled (with whether it waits for approval), an enrollment
+  refused, an agent report refused (but for `403 agent_pending`, below),
+  an agent approved or rejected (`agent.approve`, with its enrollment
+  token, whether it re-enrolled and the breadcrumbs its approval sends;
+  `agent.reject`, and an agent retired, `agent.revoke`, each with the
+  host's name, the enrollment token it came in with and the breadcrumbs
+  it orphaned), and an enrollment
+  token's approval switched (`enrollment_token.update`, from and to);
+- an agent's sensors saved, with the version saved from and to and how
+  many sensors were kept, changed, added and removed, and an agent group
+  created, changed, deleted, or its members added or removed
+  (`agent_group.create`, `.update`, `.delete`, `.members_add`,
+  `.member_remove`: the sensors' count, how many are enabled, kinds and
+  token ids, the version, for a save how many profile sensors it removed
+  and disabled, how many members changed and up to 64 of their ids, for a
+  member removal the member and how many of its rows went, never a
+  file's content);
 - a breadcrumb planted, retired, abandoned or its password revealed
   (`breadcrumb.plant`, `.retire`, `.abandon`, `.reveal`; a reveal's row,
   written first as for a credential reveal, never holds the password),
@@ -316,7 +336,10 @@ request can grow the table by more than that a row.
 credential, or one that names nothing), apart from a failed sign-in,
 an expired key's use once an hour, and a refused or required step-up; the gateway's forwarded events and
 agents' reports and heartbeats one by one (they are not administrative
-actions, and would flood the table); incidents posted in open mode. A row
+actions, and would flood the table); the report of an agent waiting for
+approval, answered `403 agent_pending` (the one `403` not recorded: the
+API logs a count of them at most once a minute, and the agent sends them
+again once approved); incidents posted in open mode. A row
 never holds a request body or a secret.
 
 Refusals that a caller can repeat at will are bounded so they cannot flood
@@ -468,7 +491,13 @@ sensor emits a credential-like field that is not on the list.
 two fields from `event.detail` and stores their values in the vault table
 `incident_secrets`, sealed under the master key when there is one. The
 event keeps `captured: [{ name, length }]`. A `captured` list the sender
-supplied is dropped first. The stored incident, its alert payload on every
+supplied is dropped first, with one exception: from an agent key only, an
+entry `{ name, length, lost: true }` for one of the two fields is kept (the
+first for each name, a length of at most 128 KiB, anything else in it
+dropped). It is how an agent says it captured a value it can no longer
+send ([below](#known-limits)); it is stored and shown as sent, reveals
+nothing, and proves nothing. A value present in the event takes its place.
+The stored incident, its alert payload on every
 channel, the incident search, every read route and every MCP tool
 therefore see only the redacted event.
 
@@ -553,9 +582,13 @@ history, and otherwise it has to be deleted in the database by hand.
 - What the gateway records about a request to a token: the path and query,
   and up to 32 request headers (an `Authorization` or `Cookie` header a
   client sends to a token URL included), each cut to 1 024 characters.
-- The agent's on-disk spool, which holds each trigger unredacted until it
-  is sent, and whose deleted files can stay in the disk's free blocks
-  ([Known limits](#known-limits)).
+- The agent's on-disk spool, which holds each trigger until it is sent,
+  usernames and commands included. The two captured fields never reach
+  it: an agent of this release writes their names and lengths only and
+  holds the values in memory until the console has the event
+  (`agent/internal/spool/held.go`). An agent of an earlier release writes
+  the values too, and its deleted or rewritten files can stay in the
+  disk's free blocks ([Known limits](#known-limits)).
 
 ## Breadcrumbs
 
@@ -601,7 +634,10 @@ by what the client claims:
 
 A proof (1 or 2) makes the incident `critical`, whichever honeypot it
 was used on (`onTarget` says whether it was the breadcrumb's target). A
-user name alone leaves the sensor's severity. The link is stored with
+user name alone leaves the sensor's severity. A value the agent captured
+but lost before sending it (an entry marked `lost`, above) is no proof:
+nothing is compared, and the user name gives at most a `likely` link,
+whose `passwordCheck` says nothing was captured. The link is stored with
 the incident (`breadcrumb`: the breadcrumb's id, kind and planting host,
 `match`, `proof`, `confidence`, `ambiguous`, its state, `onTarget`, and
 for a user-name link `passwordCheck`: whether a captured password was
@@ -634,13 +670,21 @@ Opening the re-enrollment window of an agent that is delivered
 breadcrumbs therefore needs `credentials:reveal` as well
 (`403 breadcrumbs_delivered` otherwise), opening any agent's window asks a
 console session for a step-up, and a plant is refused while a window is
-open (`409 reenroll_open`). What that does not cover:
+open (`409 reenroll_open`). Approving an agent that waits for approval
+(enrolled or re-enrolled with a token that holds its agents) is the same
+kind of act and has the same two rules: a step-up for a console session,
+and `credentials:reveal` when the agent is delivered breadcrumbs
+(`403 breadcrumbs_delivered`); a breadcrumb is not planted on an agent
+that waits (`409 agent_pending`). What that does not cover:
 
 - After someone with `credentials:reveal` opens a window, whoever enrolls
   first under that host name within the hour receives the files: anyone
-  holding an enrollment token.
+  holding an enrollment token that approves automatically. Under one that
+  holds its agents, the files go only once someone approves that
+  enrollment, so the approver, not the window, decides who receives them.
 - Someone who re-enrolls an agent before anything is planted on it holds
-  its key, and receives what is planted on that agent later.
+  its key, and receives what is planted on that agent later (once
+  approved, under a token that holds its agents).
 - Someone with `agents:write` who can also enroll an agent can plant on
   an agent of their own and read those files.
 
@@ -985,6 +1029,56 @@ use up a managed enrollment token, is audited and raises
 `agent_enroll_refused`. Retiring an agent deletes its record, so a retired
 host enrolls as new.
 
+**An enrollment can wait for approval.** Each enrollment token says
+whether the agents it enrolls, new or re-enrolled, wait for an operator
+(`approval: "required"`) or not (`"auto"`). A managed token is made
+`required` unless its maker chooses `auto`, and is switched with
+`PATCH /api/v1/enrollment-tokens/:id` (`agents:write`, audited); tokens
+made before this release were set `auto` once, at the upgrade. The
+bootstrap token follows `F0_ENROLL_APPROVAL`, `auto` by default; a value
+other than `required` or `auto` stops the API at start, so a typo cannot
+decide it. An agent that waits is `pending`, and is given nothing: its
+heartbeat answer carries no sensor, deployment or removal, the sensor
+states, breadcrumb states, deployment results and removal results it
+reports are not applied, its reports are answered `403 agent_pending` (the agent keeps
+them in its spool), and a deployment or a breadcrumb for it is refused
+`409 agent_pending`. Detection stops only on the host that enrolled: a
+pending re-enrollment leaves every other agent as it was. Someone with
+`agents:write` approves it (`POST /api/v1/agents/:id/approve`, audited,
+with a step-up for a console session and `credentials:reveal` when the
+agent is delivered breadcrumbs, [Breadcrumbs](#breadcrumbs)) or rejects
+it (`POST /api/v1/agents/:id/reject`, audited), which deletes it as
+retiring does: a re-enrolled agent's breadcrumbs are then `orphaned`.
+Each waiting agent raises `agent_pending_approval` (medium) at enrollment
+and again each hour while it waits, at most 10 an hour across all hosts,
+since the host name is chosen by whoever holds the token; the Agents page
+lists every one. A pending agent is not watched for silence.
+
+**A group carries sensors only.** An agent belongs to at most one group,
+whose profile holds `ssh`, `http_login`, `smb`, `rdp` and `file_watch`
+sensors only; planted files, breadcrumbs, deployments and `winlog` stay
+on each agent, behind their own rules. A profile is materialised into
+each member's sensor rows (`apps/api/src/groups/profile.ts`), so the
+heartbeat, the token bindings and every check read one table, and a
+profile token is checked as an agent's save checks it. A group save, and
+a member add, is checked against every member (a port clash with its own
+sensors, its platform for a `file_watch` path, the 64-sensor cap with its
+own sensors and active breadcrumbs, a breadcrumb's path, its 4 MiB of
+token files) and refused whole, changing nothing on any member, when one
+member breaks a rule (`409 member_refused`, naming up to 20). Every save
+of an agent's or a group's sensors names the version it was edited from
+(`409 sensors_changed` otherwise), so a save cannot overwrite a change
+its editor never saw. A token a group's profile names is not
+hard-deleted (`409 group_token_in_use`), and a member add checks the
+profile's tokens again (`409 profile_token_invalid`). One save stops a
+sensor on every member at once, so a group save that removes or disables
+a running profile sensor on at least one member, and a member removal
+that takes a running group sensor off its host, raise a
+`group_sensors_reduced` system alert (high) to every channel that takes
+system alerts, past the hourly limit
+(`apps/api/src/groups/sensor-changes.ts`); a save that adds, enables or
+changes a sensor, or reaches no member, raises nothing.
+
 **Limits on what an agent sends.** `POST /api/v1/incidents` takes at most
 128 KiB, a token id of at most 64 characters, and a severity of `low`,
 `medium` or `high` (a `critical` from an agent is recorded as `high` and
@@ -1144,28 +1238,45 @@ key (`none` when there is none).
 **Sensor state and tamper signals.** Each heartbeat reports every sensor's
 state (`running` or `failed`, with an error) and its panic count; the
 console shows them, and an agent from before this release shows
-`unknown`. Five system alerts tell the operator when the fleet may have
-been tampered with ([`docs/ALERTING.md`](ALERTING.md#system-alerts)):
+`unknown`. Seven system alerts tell the operator when the fleet may have
+been tampered with, an agent waits to be let in, or a group change stops
+sensors ([`docs/ALERTING.md`](ALERTING.md#system-alerts)):
 
 | Code | Raised when | Severity |
 |---|---|---|
-| `agent_silent` | An agent with at least one enabled sensor has sent no heartbeat for 5 minutes, counted from the later of its last heartbeat and the API's start | high |
+| `agent_silent` | An approved agent with at least one enabled sensor has sent no heartbeat for 5 minutes, counted from the later of its last heartbeat and the API's start | high |
 | `agent_recovered` | That agent is heard from again | low |
-| `sensor_failed` | A heartbeat reports a sensor turning `failed`, its error changing while failed, or its panic count rising (the first report after the agent or a configuration change restarted its sensors, which start counting again: any panic it counts) | high |
+| `sensor_failed` | A heartbeat reports a sensor turning `failed`, its error changing while failed, or its panic count rising (the first report after the agent restarted, or a change restarted that sensor, whose count starts again: any panic it counts) | high |
 | `agent_report_refused` | An agent reported a token it was not given | high |
 | `agent_enroll_refused` | An enrollment under an enrolled hostname was refused | medium |
+| `agent_pending_approval` | An agent enrolled or re-enrolled with a token that holds its agents for approval, and waits; again each hour while it waits, at most 10 an hour across all hosts | medium |
+| `group_sensors_reduced` | A group save removed or disabled a running profile sensor on at least one member, or a member removal took a running group sensor off its host; one per request | high |
 
-Each code and subject alerts at most once an hour. A silence or sensor
+Each code and subject alerts at most once an hour, but for
+`group_sensors_reduced`, an announcement of a change someone made, which
+the hourly limit never holds back and which is not sent later when no
+channel takes it. A silence or sensor
 failure that the hourly limit (or having no channel) holds back is sent
 later; a refusal held back is raised by the next refusal for the same
-subject.
+subject; an `agent_pending_approval` held back is raised by the agent's
+next heartbeat, or by the monitor's check, once nothing holds it back.
 
 **On the host.** The agent's key, its spool and the honeypots' keys
 (`keys/`: SSH host keys, the RDP private key, seeds; `0600`, written
 through a temporary file and a rename, never sent to the console) sit in a
 state directory readable only by the agent's account (on Windows, an
 access list of SYSTEM, Administrators and the agent's account, applied at
-every start; the agent refuses to start if it cannot apply it). The SSH honeypot no
+every start; the agent refuses to start if it cannot apply it). The spool
+holds no captured value: a trigger's password or NTLM response line is
+taken out of the event before the file is written, which then says only
+its name and length, and held in the agent's memory under the event's id
+until the console has the event (at most 10 000 events and 4 MiB). A
+restart, or held values that are full, loses it: the event is sent with
+that entry marked `lost`, which proves nothing at the console. At its
+first start an agent of this release rewrites, in place, each spool file
+an earlier release wrote with a value in it; a file whose value the held
+values have no room for, or that cannot be rewritten, is left as it was,
+its value on disk, and sent with it. The SSH honeypot no
 longer writes the password to the agent log; it logs the username and the
 commands run. After a Windows agent has copied a per-user `agent.yaml`
 into the protected directory and read it back, it deletes the old copy.
@@ -1331,6 +1442,9 @@ agent has not reported a platform the rule knows.
 | Proxy headers are believed only from the proxy | `X-Forwarded-For`, `-Proto` and `-Host` are read only when the TCP peer is in `F0_TRUSTED_PROXIES`; the compose file sets it to Caddy's fixed address alone |
 | A suppression stops alerts, never detection (`AGENTS.md`, invariant 18) | `matchSuppression` in the ingest transaction (`apps/api/src/triage/suppressions.ts`, `routes/tokens.ts`): a matched incident is stored with `suppressed_by`, grouped and listed with the suppression's reason, counted unacknowledged, and kept from the throttle, every digest and every channel; a `critical` incident, a source that is not an address, and an event with none are never suppressed; the window is half-open and read against the time the API received the hit, never the time the event claims. A suppression is created, changed and ended only with `channels:write`, never deleted, and needs a network no wider than a /16 (IPv4) or /48 (IPv6) (`cidr_too_broad`), an end after its start and in the future (`window_invalid`) and at most 90 days after its start (`window_too_long`, an edit counted from the suppression's own start), a start at most 30 days ahead (`start_too_late`), and a reason; at most 100 are scheduled or active at once (`409 too_many_suppressions`); a start that has passed cannot change (`409 suppression_started`), and a row whose stored scope does not read back cannot be edited (`409 suppression_unreadable`), only ended. Every create, edit and end is audited and raises a `suppression_changed` system alert (high) to every channel that takes system alerts, never held back by the hourly limit; the answer says `announced: false` when no channel took it, and an edit that changes nothing answers `unchanged: true`, unannounced and unaudited. A token tag change that adds or removes a tag a live suppression's scope (or an enabled channel's tag filter) names raises one `token_tags_changed` (high) per request, and a channel change that can narrow its reach raises `channel_changed` (high), both to the channels that took system alerts before the change and past the hourly limit (`apps/api/src/triage/tag-changes.ts`, `apps/api/src/alerts/channel-changes.ts`, `token-tag-changes.test.ts`, `channel-changes.test.ts`). A lookup that throws means "not suppressed"; a stored row wider than the limits, longer than 90 days, or with times or a scope list that do not parse suppresses nothing. MCP has no tool that touches a suppression |
 | Source labels never change severity or routing | Labels (the most specific known network, and the agents, at most five named, whose last heartbeat came from the address within the last 7 days, each with that heartbeat's time) are computed by the incident and group read routes only (`apps/api/src/triage/networks.ts`), never at ingest, and are in no alert payload. An agent's last address is the heartbeat's client address, through `F0_TRUSTED_PROXIES` like every other |
+| A pending agent receives nothing (`AGENTS.md`, invariant 19) | `apps/api/src/routes/agents.ts`: the enrollment sets `approval: pending` under a token whose `approval` is `required` (`F0_ENROLL_APPROVAL` for the bootstrap token, checked at start: `F0_ENROLL_APPROVAL must be required or auto`); the heartbeat of a pending agent records its liveness and answers `sensors: []`, `deployments: []`, `removals: []`, `approval: "pending"` before any delivery, applying none of the states and results it reports; a deployment and a breadcrumb plant answer `409 agent_pending`; ingest (`routes/tokens.ts`) answers the agent's report `403 agent_pending` before the binding check, unaudited and counted in the log once a minute. `POST /api/v1/agents/:id/approve` (`agents:write`, `stepUp`, audited `agent.approve`) also needs `credentials:reveal` when the agent is delivered breadcrumbs (`403 breadcrumbs_delivered`, audited as a permission refusal), and changes only a row still pending (`409 agent_not_pending`); `POST /api/v1/agents/:id/reject` deletes only a row still pending, in the transaction that checks it. `agent_pending_approval` (`apps/api/src/alerts/agent-monitor.ts`) is gated once an hour per host and capped at 10 an hour across hosts, the cap kept in the database so a restart keeps it |
+| A group carries sensors only, and a refused group change changes nothing (`AGENTS.md`, invariant 19) | `groupSensorKindSchema` (`packages/shared/src/fleet.ts`) admits `ssh`, `http_login`, `smb`, `rdp` and `file_watch` only; `apps/api/src/groups/profile.ts` checks the profile with the agent save's own rules (`prepareProfile`) and every member against the rows it would have (`materialise`: its own sensors, the profile, its active breadcrumbs, its platform, its token-file budget), writes nothing when one is refused, and the route throws to roll the transaction back (`409 member_refused`). A group's rows are refused in an agent's own save (`409 sensor_group_owned`); an agent is in at most one group (`409 agent_in_group`); a group with members is not deleted (`409 group_not_empty`) |
+| A save cannot overwrite a change its editor did not see | Every `PUT /api/v1/agents/:id/sensors` names `sensorsVersion` (`400 sensors_version_required`) and every group save its `version`; the version is compared before the work and again inside the save's transaction by a compare-and-set (an agent's by `bumpSensorsVersion` in `apps/api/src/sensor-save.ts`, a group's in `apps/api/src/routes/agent-groups.ts`), so a race between two saves refuses the later one `409 sensors_changed` with nothing written. A port is a whole number from 1 to 65535 (`400 port_invalid`), and two enabled sensors of one agent, its group's included, never share one (`400 port_clash`) |
 
 The Semgrep rules are a syntactic guard, not a sandbox: a module name the
 code computes at run time, the gateway's third-party dependencies, and the
@@ -1612,25 +1726,39 @@ nobody assumes it is.
   key-creation route has no limit of its own beyond the general one.
 - **Incident searches are logged.** The `?q=` text of an incident search
   appears in the API's request log (it is the operator's own input).
-- **A honeypot host's disk holds the credentials its honeypots
-  captured.** Before it sends a trigger, the agent writes the whole
-  report to its spool (`<state dir>/spool/`, a file `0600` written to a
-  temporary file, synced and renamed; `agent/internal/spool/spool.go`),
-  on every trigger, and the report carries a captured password
-  (`password`) or NTLM response line (`hashcat`) in clear
-  (`agent/internal/sensors/captured.go`): the console's vault split
-  happens only at ingest. The file is deleted once the console has
-  answered for it, or, unsent, once it is 7 days old, which the agent
-  checks only while it runs (when it opens the spool and every hour).
-  Deleting does not overwrite a file, and its bytes can stay in the file
-  system's free blocks. Someone with root on a honeypot host can
-  therefore recover the credentials captured there, a breadcrumb's
-  password that was used against it included. Until the spool's entries
-  are sealed (planned, not scheduled): treat a honeypot host's disk as
-  holding captured credentials, and use full-disk encryption on it. The
-  API creates no account with a breadcrumb's password, and retiring the
-  breadcrumb does not remove a use already written to a honeypot host's
-  disk.
+- **A honeypot host's disk can hold credentials an earlier release
+  captured.** An agent of this release never writes a captured password
+  (`password`) or NTLM response line (`hashcat`) to its spool: the file
+  says only the name and length, and the value is held in memory
+  (`agent/internal/spool/held.go`). An agent of an earlier release, until
+  it is upgraded, writes the whole report to its spool
+  (`<state dir>/spool/`), values included. At its first start, this release
+  rewrites each such file in place: a new file without the values is
+  written to a temporary file, synced and renamed over the old one. A
+  rename, like the deletion of a file once sent, does not overwrite the
+  old file's blocks, and they can stay in the file system's free blocks
+  until they are reused. Someone with root on a host that ran an earlier
+  release can therefore recover the credentials captured there, a
+  breadcrumb's password that was used against it included. The spool of
+  every release holds usernames and the commands typed in clear, and a
+  password typed as a command's argument, or one the shell could not
+  carry in the event's `password` field, is part of its command. Treat a
+  honeypot host's disk as holding what its honeypots saw, and use
+  full-disk encryption on it. The API creates no account with a
+  breadcrumb's password, and retiring the breadcrumb does not remove a
+  use already written to a honeypot host's disk.
+- **A captured value lost at an agent restart cannot prove a
+  breadcrumb.** The values are held in memory, so an event still unsent
+  when the agent restarts, or captured while the held values are full
+  (10 000 events or 4 MiB), arrives with that entry marked `lost` and no
+  value: the console shows "not received (the agent restarted or could
+  not hold it)", there is nothing to reveal, and a breadcrumb's password
+  used in it is not recognised. The incident keeps the sensor's
+  severity, never `critical`, and a breadcrumb's user name links it as
+  `likely` at most. An intruder who can restart the agent, or fill its
+  held values, between a capture and its sending turns a proof into a
+  user-name link. A `lost` entry is accepted from an agent key only; it
+  is the agent's word and proves nothing either way.
 - **Uninstalling an agent leaves its state directory.** `--uninstall`
   removes the systemd unit, the launchd agent or the Windows service, and
   no code of the agent removes the state directory
@@ -1638,7 +1766,8 @@ nobody assumes it is.
   of the agent's account on Linux and macOS,
   `%PROGRAMDATA%\f0-deception\` on Windows). The agent's key, the
   manifest `host-writes.json`, the honeypots' host keys and every spool
-  file not yet sent (captured passwords in clear) stay on the host until
+  file not yet sent (usernames and commands typed, and from an earlier
+  release captured passwords, in clear) stay on the host until
   someone deletes the directory: delete it by hand after uninstalling.
   Uninstalling removes no planted or deployed file either: retire the
   agent's breadcrumbs and wait until they show `retired` first.
@@ -1690,9 +1819,25 @@ nobody assumes it is.
 - **The same token file has different default dates on an SMB share and
   in the SSH shell**, each derived from its own sensor's token, unless its
   `modified` is set.
-- **Any configuration change restarts every sensor of the agent**, which
-  drops the sessions they hold. Planting or retiring a breadcrumb is such
-  a change.
+- **A change restarts the sensors it changes**, which drops the sessions
+  they hold: on an agent of this release, a changed, added, disabled or
+  removed sensor (a breadcrumb planted or retired is one); every sensor at
+  once on an agent of an earlier release, and on any agent when its
+  host's name changes. A group save restarts the changed sensor on every
+  member at its next heartbeat. A sensor that crashed is started again
+  after a back-off of up to 5 minutes, so one whose port another program
+  held may take that long to listen once the port is free; it is
+  started again only at a heartbeat the console answers, so during a
+  console outage a crashed sensor stays down until the console is back
+  (`agent_silent` reports the outage); a sensor that
+  shows failed while it runs is not restarted by a heartbeat.
+- **An agent waiting for approval detects nothing.** A host re-enrolled
+  with a token that holds its agents stops every sensor, and its planted
+  files and breadcrumbs are not watched, until someone approves it; its
+  reports already spooled wait on the host, 7 days at most. Approve or
+  reject such a host promptly. `agent_pending_approval` is raised at most
+  10 times an hour across all hosts: past that, a waiting host is seen on
+  the Agents page only, until the hour has passed.
 - **The deny lists are a floor.** They cover system directories and the
   start-up files of shells, desktop sessions, cron, systemd, launchd, SSH
   and Windows logon, and cannot cover every program that reads a file it
@@ -1901,6 +2046,18 @@ nobody assumes it is.
   Revoking or hard-deleting tokens stops their detection and is audited
   (`token.status`, `token.delete`, `token.bulk`), not announced. Review
   those rows in the audit log.
+- **One group save stops a sensor on every member.** A profile save that
+  removes or disables a sensor (`sensors: []` included) does so on all
+  the group's members at their next heartbeat, with no step-up asked of
+  the session. It is audited with the counts removed, disabled and still
+  enabled, and announced as `group_sensors_reduced` (high) to the channels
+  that take system alerts, past the hourly limit; with no such channel it
+  is told to nobody. The agents keep sending heartbeats, so
+  `agent_silent` does not fire. A save that keeps a sensor running but
+  narrows what it covers (a `file_watch` path moved, an `smb` share's
+  files dropped) raises nothing. Keep at least two channels with `system`
+  on, and review `agent_group.update` and `agent_group.member_remove`
+  rows.
 - **A source label is a hint, not attribution.** An agent named beside an
   address is one whose last heartbeat, within the last 7 days, came from
   it, as the API saw it (through `F0_TRUSTED_PROXIES`): hosts behind one
@@ -1979,6 +2136,11 @@ a developer machine with generated data, about 0.4 s for 50,000 incidents
 and 4.4 s for 400,000, and survived a process killed in the middle of it;
 it was not run on a production-size database. Suppressions were exercised
 with generated hits only, not against a real scanner.
+For fleet policy: groups were exercised with up to five members, not with
+a group of hundreds; approval with the agent's own tests on Linux and with
+agents faked over HTTP, not on a Windows host. The agent's partial restart and its held
+values were exercised on Linux; on Windows the agent's packages were
+compiled and vetted (`GOOS=windows`), not run.
 
 ## How to verify
 
@@ -2050,17 +2212,25 @@ after the table names what has none. Run the API tests with
 | The honeypots' bounds hold | `agent/internal/sensors/shell_round5_test.go`: `TestShellSessionEndsAtItsReportCap`, `TestShellPasswordFieldIsBounded`, `TestSSHSessionsAreCappedPerSensor`, `TestReportTextIsNeverLonger`; `shell_test.go`: `TestShellOutputIsCappedAt256KiB`; `shell_round3_test.go`: `TestShellWorkBudgetEndsTheSession`; `shell_round2_test.go`: `TestShellPausesStayWithinTheBudget`; `ssh_refuse_test.go`: `TestSSHSessionsAreCappedPerConnection`, `TestSSHRefusalReportsAreCappedPerConnection`; `smb2_session_test.go`: `TestSMB2CredentialReportsAreCappedPerConnection`; `smb2_tree_test.go`: `TestSMB2CompoundReadsShareOneReadsWorth`, `TestSMB2CompoundReadsHeapIsBounded`; `decoyfs_test.go`: `TestParseDecoyFilesStopsAtSixteen` |
 | A password piped to the shell's `sudo -S` goes to the vault and is masked in the command that delivered it | `agent/internal/sensors/shell_round2_test.go`: `TestShellCapturedPasswordsAreMaskedOnTheirLine`, `TestShellMaskingKeepsTheEvidence`; `shell_round5_test.go`: `TestShellMaskedValuesTravelInThePasswordField`; `shell_test.go`: `TestSSHSudoSPasswordIsNeitherACommandNorLogged` |
 | Every command the shell acts on is reported: 37 ways of hiding a `wget` (aliases, `sudo bash -c`, substitutions, variables, here-documents piped to a shell, `nohup`/`time`/`timeout`, bytes that are not UTF-8, an address hidden in a masked password, a host past the 256-byte cut of its target, a value masked that its report does not carry) each either put its address in some event or are not acted on (the 3 that reach the 64-report cap and the 2 ninth targets); a file read past the cap is not shown | `agent/internal/sensors/shell_round5_test.go`: `TestShellRoutesHideNoAddress`, `TestShellNetworkCommandsCarryTheirTargets`, `TestShellFileReadPastTheCapShowsNothing`; `shell_round4_test.go`: `TestShellCutLinesReportWhatTheyRun` |
-| Three real clients against a running agent: `xfreerdp3` gives `cookie_user` and a CredSSP capture whose hash is only in the vault; `smbclient` lists the share, fetches a file and is refused a `put`, each reported; OpenSSH sees the same host key after the agent restarts, each command is reported and nothing is written on the host | `node scripts/e2e/honeypots.mjs` (self-contained; 3 of 3; needs `xfreerdp3`, `smbclient` and `ssh`, and runs in a private network namespace, see `AGENTS.md`). The Go tests `TestRDPRealClientXfreerdp`, `TestSMBRealClientSmbclient` and `TestSSHRealClientOpenSSH` run the same clients against a sensor when they are installed and are skipped otherwise |
+| Three real clients against a running agent: `xfreerdp3` gives `cookie_user` and a CredSSP capture whose hash is only in the vault; `smbclient` lists the share, fetches a file and is refused a `put`, each reported; OpenSSH sees the same host key after the agent restarts, each command is reported and nothing is written on the host; an open SSH session outlives a change to the rdp sensor's port, which `xfreerdp3` then reaches | `node scripts/e2e/honeypots.mjs` (self-contained; 4 of 4; needs `xfreerdp3`, `smbclient` and `ssh`, and runs in a private network namespace, see `AGENTS.md`). The Go tests `TestRDPRealClientXfreerdp`, `TestSMBRealClientSmbclient` and `TestSSHRealClientOpenSSH` run the same clients against a sensor when they are installed and are skipped otherwise |
 | An older signed manifest is not applied | `agent/internal/update/update_test.go`: `TestAnOlderSignedManifestIsNotApplied` |
-| A session reveals, mints a key or opens a re-enrollment window only within 5 minutes of confirming its own key; a bearer is never asked; the bootstrap token is not, and an agent it enrolls receives no existing breadcrumb; the key is stored nowhere | `apps/api/src/step-up.test.ts`: "a session reveals within 5 minutes of signing in, and is asked after", "the session's own key confirms it for another 5 minutes", "another key of the same role does not confirm the session", "a session from before the upgrade (confirmed_at null) is asked at once", "a confirmation that does not parse, or one still ahead, is no confirmation", "a step-up does not lengthen the session", "a bearer key reveals at any age, never asked", "a stale admin session cannot mint a bearer key until it confirms its own", "the breadcrumb reveal asks a stale session, never a bearer", "both cloud downloads ask a stale session, never a bearer", "a stale session is asked before it opens a re-enrollment, whatever the agent holds; a bearer never is", "the bootstrap token is never asked: an agent it enrolls is new and receives no existing breadcrumb"; `authz.test.ts`: "asks for step-up on every route that reveals a credential, on minting a key and on opening a re-enrollment"; `apps/web/src/lib/step-up.test.ts` (the console asks once and retries once) |
+| A session reveals, mints a key, opens a re-enrollment window or approves an agent only within 5 minutes of confirming its own key; a bearer is never asked; the bootstrap token is not, and an agent it enrolls receives no existing breadcrumb; the key is stored nowhere | `apps/api/src/step-up.test.ts`: "a session reveals within 5 minutes of signing in, and is asked after", "the session's own key confirms it for another 5 minutes", "another key of the same role does not confirm the session", "a session from before the upgrade (confirmed_at null) is asked at once", "a confirmation that does not parse, or one still ahead, is no confirmation", "a step-up does not lengthen the session", "a bearer key reveals at any age, never asked", "a stale admin session cannot mint a bearer key until it confirms its own", "the breadcrumb reveal asks a stale session, never a bearer", "both cloud downloads ask a stale session, never a bearer", "a stale session is asked before it opens a re-enrollment, whatever the agent holds; a bearer never is", "the bootstrap token is never asked: an agent it enrolls is new and receives no existing breadcrumb"; `authz.test.ts`: "asks for step-up on every route that reveals a credential, on minting a key, on opening a re-enrollment and on approving an agent"; `apps/web/src/lib/step-up.test.ts` (the console asks once and retries once) |
 | A suppression holds back alerts only: the incident is recorded and grouped, never a `critical` one, the flood spends no throttle, a failure alerts, and every change is announced | `apps/api/src/suppressions.test.ts`: "records a suppressed hit, groups it unacknowledged, and alerts nobody", "never suppresses a critical incident: a breadcrumb's password proved from the scanner's address", "a suppressed flood consumes none of the token's alert ceiling, and no digest counts it", "holds back alerts only inside its half-open window", "matches by the time the hit was received, never by the time its event claims", "fails open: a lookup that throws leaves the incident alerting, logged once a minute by class", "a failure that ends the transaction itself fails the request and stores nothing", "a stored row that does not read back suppresses nothing", "refuses a network broader than a /16 or a /48, and windows that are not one", "starts at most 30 days from now, when created or edited", "creates one: 201, audited, announced on every channel with its network, window and reason", "edits: revision and an announcement per change; the window re-checked from its own start", "an analyst may read but not create, edit or end" |
 | A failed group join never costs an incident or its alert, and the backfill groups as ingest does, once, all or nothing | `apps/api/src/incident-groups.test.ts`: "records the incident and its alert ungrouped, and a worker tick groups it later", "fails the request and writes nothing when the join ends the whole transaction; a retry records the incident and its alert", "keeps every group's unacknowledged count equal to its incident rows, whatever acknowledges them in any order"; `apps/api/src/incident-groups-backfill.test.ts`: "groups the stored incidents exactly as ingest would have, and says how long it took", "runs once: a second migrate changes nothing", "leaves neither the column nor a group when it fails part way, and the next start completes it" |
 | Source labels change no severity; owner and placement leave the console in nothing it generates or sends; a review date stops nothing | `apps/api/src/known-networks.test.ts`: "never changes a severity: a medium hit from a labelled network stays medium and alerts as before", "names an agent only while its last heartbeat is at most 7 days old, with that heartbeat's time"; `apps/api/src/token-meta.test.ts`: "reach no artifact, stored file, gateway route or alert payload"; `apps/api/src/review-due.test.ts`: "no review-due alert carries the token's owner or placement", "a token past its review date still triggers and alerts" |
+| An agent waiting for approval is given nothing and cannot report; approving it asks for a step-up and, when it is delivered breadcrumbs, `credentials:reveal`; a reject deletes only a pending agent; the waiting alert is bounded | `apps/api/src/enroll-approval.test.ts`: "a new agent under a required token: pending, alerted, given empty sets, refused, and not watched for silence", "Review Focus 3: a re-enrolment with delivered breadcrumbs, group rows and a queued deployment gets nothing until approved with step-up and credentials:reveal", "one planted and not yet delivered breadcrumb still asks for credentials:reveal", "rejecting a pending re-enrolment retires the agent as DELETE does; a new one is deleted", "agent_pending_approval is capped at 10 an hour across hosts: the 11th waits until the oldest is an hour old", "routes/tokens.ts alone sets request.audit.unrecordedRefusal" |
+| Existing enrollment tokens approve automatically, new ones hold their agents, and a bad `F0_ENROLL_APPROVAL` stops the start | `enroll-approval.test.ts`: "a managed token made now requires approval; PATCH switches it and is audited", "the migration marks existing tokens auto exactly once; a token made after it requires approval", "F0_ENROLL_APPROVAL: unset or empty is auto; anything but the two stops the API at start", "the bootstrap token approves automatically unless F0_ENROLL_APPROVAL=required" |
+| A group carries sensors only, is refused whole when one member breaks a rule, and its rows are read-only on the agent | `apps/api/src/agent-groups.test.ts`: "is materialised into each member's rows, kept by id through a profile save, and read-only on the agent", "refuses the whole save, names each member and its reason, and changes nothing", "refuses a kind a group does not carry, and a token the agent's save would refuse, with that save's words", "a member add re-checks the profile's own tokens: one revoked since the save is not given to a new member", "a token a group's profile names is not hard-deleted, alone or in a bulk delete" |
+| A group change that stops a running sensor on a member is announced and counted; a widening one is not | `apps/api/src/group-sensors-reduced.test.ts`: "emptying the profile raises one high alert to every system channel, and the audit counts what went", "disabling a sensor raises it, each time, and the audit counts the disabled and the still enabled", "a widening or neutral save raises nothing: a sensor enabled or added, a banner changed, a disabled sensor removed", "a reduction no host runs raises nothing: a group without members", "raises one high alert naming the host, and the audit names the removed member and the count", "raises nothing when the group ran nothing on it: an empty profile, or only disabled sensors" |
+| A sensor save names its version and keeps each sensor's id; a port that is no port, or a clash, is refused | `apps/api/src/sensor-versions.test.ts`: "starts at 0, rises with a save, and refuses a second save from the same version", "is checked again in the save's transaction: a change between the first check and the write refuses the save", "answers a save that names no version 400 sensors_version_required, writing nothing", "keep an unchanged row's id, state and panics, and a changed row's id with its state cleared", "is refused 400 port_invalid, naming the sensor, whether the sensor is enabled or not", "refuses two ssh sensors on the default port, naming both" |
+| A change restarts only the sensors it changes, an open session on another survives it, and a crashed sensor is retried with a back-off | `agent/internal/sensors/apply_test.go`: `TestApplyRestartsOnlyTheChangedSensor`, `TestApplyKeepsAnSSHSessionWhenItsNeighbourChanges`, `TestApplyStopsEverySensorBeforeItStartsAny`, `TestApplyRestartsACrashNotASensorThatStoppedItself`, `TestApplyBacksOffACrashedSensor`; `agent/main_test.go`: `TestSyncSensorsRestartsOnlyWhatChanged` |
+| A captured value never reaches the agent's disk, is sent with every retry, and is marked lost after a restart; an earlier release's file is rewritten without it, or, when its value cannot be held, left and sent with it | `agent/internal/spool/held_test.go`: `TestHeldValueNeverReachesTheSpoolFile`, `TestHeldValueIsSentWithEveryRetryUntilDone`, `TestAfterARestartTheEventIsSentWithItsValueLost`, `TestTheMemoryFallbackHoldsTheValueAndSendsIt`, `TestAHeldStoreAtItsLimitMarksTheNextEntryLost`, `TestOpenRewritesAnEarlierReleasesFileAndHoldsItsValue`, `TestAnEarlierFileTheHeldValuesHaveNoRoomForIsLeftAndSentWithItsValue`; `agent/main_test.go`: `TestOpenSpoolHoldsTheCapturedFields` |
+| A lost value is taken from an agent only, reveals nothing and proves nothing | `apps/api/src/vault.test.ts`: "an agent's lost entry is stored as sent, reveals nothing and names no value", "a lost entry from any other sender is dropped: the gateway, the admin token, a console key", "a lost entry longer than any report could carry is dropped, one at the limit kept"; `apps/api/src/attribution.test.ts`: "a value the agent lost proves nothing: a breadcrumb's user name is a likely link and the incident stays high" |
 | Silence and sensor failures raise alerts | `agent-monitor.test.ts`: "raises agent_silent after 5 minutes without a heartbeat", "raises sensor_failed for a failed sensor and for a rise in panics" |
 | Every Semgrep rule can fail | `sh scripts/ci/semgrep-test.sh` (each rule's fixture through `semgrep --test`, then for each rule a violation written into a real directory it covers must fail the scan under that rule's id; a rule with no fixture or no canary fails the script) |
 | `SIGTERM` ends the API within 10 seconds with a clean database | `apps/api/src/shutdown.test.ts`: "SIGTERM ends the process within 10 seconds and leaves a clean database" |
 | The alert pipeline still survives outages, crashes and bursts | `node scripts/e2e/pipeline.mjs` (self-contained; 5 of 5) |
-| The claims above, sampled on a running stack: a password typed into a real agent's SSH sensor is in no stored event, incident read or `?q=` list, request the alert channels send (path, headers or body), MCP incident list (`list_incidents`), or database file (nor its WAL), and only an analyst's reveal returns it, audited with the operator's refusal; each stored secret (the webhook secret, the Elasticsearch password, the release key, the code-signing certificate and its passphrase, the vault value) is sealed in its own field and, but for the certificate, shown still in use (the HMAC, Basic auth, a signed manifest, reveal); the SSH banner carries one protocol prefix; an agent cannot report another's token (the alert names both) or re-enroll a host unasked; four truncated-RDP bytes neither stop the agent nor count a panic; a cross-site cookie write is refused; the API refuses to start without the master key, with its own message; `SIGTERM` exits 0 within 10 seconds; the built console raises no CSP violation, as an event or on the browser console, on every console page, a dialog and a toast | `node scripts/e2e/security.mjs` (self-contained; 12 of 12; needs the ssh client and Chromium) |
+| The claims above, sampled on a running stack: a password typed into a real agent's SSH sensor is in no stored event, incident read or `?q=` list, request the alert channels send (path, headers or body), MCP incident list (`list_incidents`), or database file (nor its WAL), and only an analyst's reveal returns it, audited with the operator's refusal; each stored secret (the webhook secret, the Elasticsearch password, the release key, the code-signing certificate and its passphrase, the vault value) is sealed in its own field and, but for the certificate, shown still in use (the HMAC, Basic auth, a signed manifest, reveal); the SSH banner carries one protocol prefix; an agent cannot report another's token (the alert names both) or re-enroll a host unasked; four truncated-RDP bytes neither stop the agent nor count a panic; a cross-site cookie write is refused; the API refuses to start without the master key, with its own message; `SIGTERM` exits 0 within 10 seconds; the built console raises no CSP violation, as an event or on the browser console, on every console page, a dialog and a toast; a password typed into the SSH sensor while the API is down is nowhere in the agent's state directory, spool included, and is revealed once the API is back, and after an agent restart before then the incident shows the entry lost, with the value nowhere | `node scripts/e2e/security.mjs` (self-contained; 13 of 13; needs the ssh client and Chromium) |
 
 **No automated check covers:**
 
@@ -2086,4 +2256,7 @@ after the table names what has none. Run the API tests with
   a domain controller: CI has no Windows runner and no domain
   ([Known limits](#known-limits));
 - the incident group backfill on a production-size database, and a
-  suppression against a real scanner ([Known limits](#known-limits)).
+  suppression against a real scanner ([Known limits](#known-limits));
+- a group of hundreds of members, and an agent waiting for approval, or
+  restarting only what changed, on a Windows host
+  ([Known limits](#known-limits)).

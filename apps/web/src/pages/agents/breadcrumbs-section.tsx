@@ -29,7 +29,8 @@ import {
   type BreadcrumbTokenStatus,
   type HostPathRefusal,
 } from "@f0/deception-shared";
-import { api, ApiError, ForbiddenError, StepUpRequiredError, type AgentRow, type Breadcrumb, type TokenRow } from "../../api.js";
+import { api, ApiError, ForbiddenError, StepUpRequiredError, type AgentRow, type Breadcrumb, type TokenListQueryInput, type TokenListRow } from "../../api.js";
+import { useTokenPicker } from "@/lib/token-picker";
 import { useSession } from "@/lib/session";
 import { withStepUp } from "@/lib/step-up";
 import { InertText, inertString } from "@/lib/inert-text";
@@ -480,6 +481,11 @@ function CutNotice({ agentId, rows, total }: { agentId: string; rows: readonly B
   );
 }
 
+/** The cloud tokens the plant form reads: each provider's, every page. */
+const AWS_TOKENS: TokenListQueryInput = { type: "aws_keys" };
+const AZURE_TOKENS: TokenListQueryInput = { type: "azure_config" };
+const everyToken = () => true;
+
 function PlantForm({
   agent,
   agents,
@@ -502,22 +508,24 @@ function PlantForm({
   const [targetHost, setTargetHost] = useState("");
   // A cloud breadcrumb's: the cloud token whose key it carries, and its profile name.
   const [cloudToken, setCloudToken] = useState("");
-  // null while loading; "unreadable" when the list could not be read.
-  const [tokens, setTokens] = useState<TokenRow[] | "unreadable" | null>(null);
+  // The cloud tokens a cloud kind offers, every one, each with its decoy's
+  // state: null while loading; "unreadable" when the list could not be read.
+  // Read again (tokenReads) after a plant or a refusal: a key is planted in one place only.
+  const [tokenReads, setTokenReads] = useState(0);
+  const awsTokens = useTokenPicker(AWS_TOKENS, everyToken, tokenReads);
+  const azureTokens = useTokenPicker(AZURE_TOKENS, everyToken, tokenReads);
+  const tokens: TokenListRow[] | "unreadable" | null =
+    awsTokens === "unreadable" || azureTokens === "unreadable"
+      ? "unreadable"
+      : awsTokens === null || azureTokens === null
+        ? null
+        : [...awsTokens, ...azureTokens];
   const [busy, setBusy] = useState(false);
   const [refusal, setRefusal] = useState<Refusal | null>(null);
   const focusNext = useRef<string | null>(null);
   const plantButton = useRef<HTMLButtonElement>(null);
 
-  // The cloud tokens a cloud kind offers (GET /tokens: each with its decoy's state).
-  const readTokens = () =>
-    api
-      .listTokens()
-      .then(setTokens)
-      .catch(() => setTokens("unreadable"));
-  useEffect(() => {
-    void readTokens();
-  }, []);
+  const readTokens = () => setTokenReads((n) => n + 1);
 
   // A refused plant moves focus to the field it names.
   useEffect(() => {
@@ -643,7 +651,7 @@ function PlantForm({
       // A cloud token's key is planted in one place only: it is no longer offered.
       if (cloudKind !== null) {
         setCloudToken("");
-        void readTokens();
+        readTokens();
       }
       onPlanted();
       // The button stays focusable (aria-disabled, never disabled) so focus
@@ -654,7 +662,7 @@ function PlantForm({
       focusNext.current = r.field === "form" ? id("form") : id(r.field);
       setRefusal(r);
       // A refused cloud token may have changed meanwhile (armed, planted elsewhere): read the list again.
-      if (cloudKind !== null) void readTokens();
+      if (cloudKind !== null) readTokens();
     } finally {
       setBusy(false);
     }
@@ -933,7 +941,7 @@ export function BreadcrumbTable({
   /** Read the list again; resolves once it is read. */
   onChanged: () => Promise<unknown>;
   /** The fleet list: the agents that still exist, by id (actions are theirs only). */
-  fleet?: ReadonlyMap<string, AgentRow>;
+  fleet?: ReadonlyMap<string, { id: string }>;
   /** The row a link pointed at: marked, and scrolled to. */
   focusId?: string | null;
 }) {
@@ -1167,7 +1175,7 @@ function BreadcrumbRow({
   abandonNote: string | null;
   onReveal: (from: HTMLElement) => void;
   /** The fleet list: the planting agent while it exists, else null. */
-  planter?: { agent: AgentRow | null };
+  planter?: { agent: { id: string } | null };
   marked: boolean;
 }) {
   const state = STATES[crumb.state];

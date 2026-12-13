@@ -65,7 +65,9 @@ id. `PUT /api/v1/agents/:id/sensors` now resolves this at save time
 (`apps/api/src/routes/agents.ts`): if a sensor's `config.token_id` is
 missing or blank, the API provisions a `honeypot`-type token for it in the
 same transaction (memoed `<hostname> · <sensor kind>`) and stores that id
-back into the sensor's config. If you *do* supply a `token_id`, it must
+back into the sensor's config. A group's sensor without one gets one the
+same way when the group is saved (memoed `group <name> · <sensor kind>`),
+shared by every member of the group. If you *do* supply a `token_id`, it must
 name an existing, active token, or the whole sensor-set save is rejected
 with a 400 — the field exists so several sensors can deliberately share
 one token, not so you have to mint one by hand for every sensor.
@@ -86,7 +88,26 @@ of enrollment token work:
   just that install (`apps/api/src/enrollment.ts`).
 
 `POST /api/v1/agent/enroll` accepts either kind, checks it, and returns an
-`agent_id` plus a per-agent `agent_key`. The console's
+`agent_id` plus a per-agent `agent_key`, and `approval`: whether the agent
+may run at once (`approved`) or waits for an operator (`pending`).
+
+**Approval.** Each enrollment token says whether the agents it enrolls
+wait for approval. A managed token is made holding them (`approval:
+"required"`) unless you choose **Approve automatically** (`"auto"`), and
+can be switched later (`PATCH /api/v1/enrollment-tokens/:id`); the agents
+it already enrolled keep theirs. Tokens made before this release approve
+automatically. The bootstrap token follows `F0_ENROLL_APPROVAL` on the API,
+`required` or `auto` (the default); any other value stops the API at
+start. An agent that waits is listed under **Waiting for approval** on the
+Agents page, raises `agent_pending_approval`, and is given nothing until
+someone with `agents:write` approves it (see
+[Configuration delivery](#configuration-delivery-and-per-sensor-restarts)).
+Approving asks a console session to confirm its key, and, when the agent
+is delivered breadcrumbs, also needs `credentials:reveal`
+(`403 breadcrumbs_delivered` otherwise), as allowing a re-enrollment
+does. Rejecting deletes the agent; its host keeps its files.
+
+The console's
 "add agent" screen renders this as a copyable one-liner using whichever
 token you generated, for example:
 
@@ -159,7 +180,11 @@ still in the console. To let it through:
 2. Run the enrollment one-liner on the host again within that hour.
 
 One enrollment in the window replaces the agent's key and closes the
-window; the old key stops working at once. An agent re-enrolled on a
+window; the old key stops working at once. Under a token that holds its
+agents for approval the re-enrolled agent then waits, given nothing (its
+sensors stop on that host only) until it is approved; rejecting it deletes
+the agent and leaves its breadcrumbs `orphaned`, their files on the host.
+An agent re-enrolled on a
 system that is not Windows has its enabled `winlog` sensors disabled
 (their list kept) and its `ad_account` bindings removed, in the same
 transaction; the audit entry says so (`winlog_disabled`). If you did not reinstall that
@@ -192,7 +217,7 @@ crashing the sensor.
 | `http_login` | `agent/internal/sensors/httplogin.go` | `port` (default `8081`), `app_name` (default `Router Admin`), `alert_on_get` (bool, default `false`) | Serves a fake login form; a `POST /login` always reports the attempt and returns 503. With `alert_on_get: true`, a plain page view alerts too — off by default so a scanner's GET doesn't also fire. |
 | `smb` | `agent/internal/sensors/smb.go`, `smb1.go`, `smb2*.go` | `port` (default `445`); `share`: a share name, 1 to 32 letters, digits, `_` or `-`, the first a letter or digit (default: none); `files`: the [decoy files](#decoy-files-files) on the share; the [persona](#server-personas-smb-and-rdp) keys | Captures the NTLM exchange of every logon. Without a `share` it then refuses the logon; with one it admits the client as a guest to a read-only share. See [The `smb` sensor](#the-smb-sensor). |
 | `rdp` | `agent/internal/sensors/rdp.go`, `rdp_cert.go`, `rdp_credssp.go` | `port` (default `3389`); the [persona](#server-personas-smb-and-rdp) keys | Reports each X.224 Connection Request, with the user name of its `mstshash` cookie, and captures the NTLM exchange of a client that uses CredSSP (NLA). No session is emulated after authentication. See [The `rdp` sensor](#the-rdp-sensor). |
-| `planted_credential` | `agent/internal/sensors/planted.go` | `path` (**required**), `label` (default: `path`), `content` (default: a canned bait file), `interval_seconds` (default `5`), `breadcrumb_id` (set by the console for a [breadcrumb](#breadcrumbs)'s file, never typed) | Plants the bait file through the [host writer](#files-the-agent-writes): created `0600` only where nothing is (a missing parent directory only inside a home), or used as it is when a file already there holds exactly `content`. Any other file at the path is refused (`exists_not_ours`) and left as it is; the refusal is the sensor's error and nothing is watched. Then polls the file's signature (its access, modification and change times and its size; the change time is the one only the system sets): a read, where the access time alone moved, reports `bait_file_touched` (`access: bait_file_read`), high. A moved change time with the modification time and size as planted, and the bytes checked to be as planted, is a change of the metadata only (mode, owner, access list, attributes; management, backup and antivirus tools usually cause it): it reports `bait_file_metadata_changed`, medium, which the console shows by that name, and the sensor keeps watching. Different bytes, or a moved modification time, are a modification (a rewrite of the same size with its times put back included), checked through the writer. A file that is no longer the one planted (other bytes, a second link, a link or another kind of file in its place) is reported once as `bait_file_touched` with `access: bait_file_modified` and the writer's refusal (`changed_since_written`, `not_regular`, `exists_not_ours`) in `refusal`; the file is never written over, and the sensor shows failed until the file is as planted again. A deletion reports `bait_file_deleted` once, the sensor stops and shows failed (`<path> was deleted; the sensor stopped: save the sensors to plant it again`), and a breadcrumb's file is then shown `refused`; the agent does not plant it again by itself. Saving the sensors, or any sensor change (which restarts them all), plants it again and logs `<path> had been deleted; planted again`. A file deleted while the agent was stopped is planted again at its start the same way, with that log line and no incident; one changed while it was stopped makes the sensor fail with the writer's refusal, and no incident. Subject to limitation 1 above. |
+| `planted_credential` | `agent/internal/sensors/planted.go` | `path` (**required**), `label` (default: `path`), `content` (default: a canned bait file), `interval_seconds` (default `5`), `breadcrumb_id` (set by the console for a [breadcrumb](#breadcrumbs)'s file, never typed) | Plants the bait file through the [host writer](#files-the-agent-writes): created `0600` only where nothing is (a missing parent directory only inside a home), or used as it is when a file already there holds exactly `content`. Any other file at the path is refused (`exists_not_ours`) and left as it is; the refusal is the sensor's error and nothing is watched. Then polls the file's signature (its access, modification and change times and its size; the change time is the one only the system sets): a read, where the access time alone moved, reports `bait_file_touched` (`access: bait_file_read`), high. A moved change time with the modification time and size as planted, and the bytes checked to be as planted, is a change of the metadata only (mode, owner, access list, attributes; management, backup and antivirus tools usually cause it): it reports `bait_file_metadata_changed`, medium, which the console shows by that name, and the sensor keeps watching. Different bytes, or a moved modification time, are a modification (a rewrite of the same size with its times put back included), checked through the writer. A file that is no longer the one planted (other bytes, a second link, a link or another kind of file in its place) is reported once as `bait_file_touched` with `access: bait_file_modified` and the writer's refusal (`changed_since_written`, `not_regular`, `exists_not_ours`) in `refusal`; the file is never written over, and the sensor shows failed until the file is as planted again. A deletion reports `bait_file_deleted` once, the sensor stops and shows failed (`<path> was deleted; the sensor stopped: change the sensor, or disable and enable it, to plant it again`), and a breadcrumb's file is then shown `refused`; the agent does not plant it again by itself. Changing that sensor in the console, or disabling it and, after the agent's next heartbeat has carried that, enabling it again, plants it again and logs `<path> had been deleted; planted again (the sensors were started again)`. Saving it unchanged does not: an unchanged sensor keeps running as it is ([Configuration delivery](#configuration-delivery-and-per-sensor-restarts)), and a sensor that stopped itself after a deletion is not restarted. A breadcrumb's file cannot be changed: retire the breadcrumb and plant a new one. An agent restart, and a change of the host's name (which restarts every sensor once), plant it again the same way. A file deleted while the agent was stopped is planted again at its start the same way, with that log line and no incident; one changed while it was stopped makes the sensor fail with the writer's refusal, and no incident. Subject to limitation 1 above. |
 | `file_watch` | `agent/internal/sensors/filewatch.go` | `path` (**required**), `label` (default: `path`), `interval_seconds` (default `5`), `watch_atime` (bool, default `true`) | Watches an *existing* file you did not create (`/etc/shadow`, a browser cookie store, a KeePass database) for any change to its modification time, and — unless `watch_atime` is set to `false` — its access time. Same read-detection caveat as `planted_credential`. |
 | `winlog` | `agent/internal/sensors/winlog.go`, `winlog_event.go`, `winlog_map.go`; `agent/internal/winevt` | `tokens`: the `ad_account` tokens it watches, 1 to 64 (the API stores their account names beside them as `accounts`) | Windows only. Reads the Security event log of a domain controller and reports the events that name a decoy account. Listens on no port. See [The `winlog` sensor](#the-winlog-sensor). |
 
@@ -1087,16 +1112,51 @@ carries no credential.
 The `http_login`, `planted_credential` and `file_watch` sensors report as
 described in the table of [Sensor kinds](#sensor-kinds).
 
-## Configuration delivery and generation restarts
+## Configuration delivery and per-sensor restarts
 
 Sensor configuration is fleet-managed from the console, not from local
 files or environment variables on the host. `PUT
-/api/v1/agents/:id/sensors` replaces the agent's sensor rows in the
+/api/v1/agents/:id/sensors` sets the agent's own sensor rows in the
 database; every subsequent `POST /api/v1/agent/heartbeat` response
-includes the current sensor list (kind, enabled, config) alongside the
-poll interval and any pending one-shot token deployments
+includes the current sensor list (id, kind, enabled, config: the agent's
+own sensors first, then its group's, in the group profile's order)
+alongside the poll interval and any pending one-shot token deployments
 (`apps/api/src/routes/agents.ts`), and the removals of retired
-breadcrumbs (`removals`). The heartbeat itself carries the host writer's
+breadcrumbs (`removals`).
+
+**A sensor keeps its id.** The console keeps a sensor's id across saves:
+a save names each sensor it keeps by its id (a save from an older
+console, which sends none, keeps a row it sends unchanged), a changed
+sensor keeps its id with its state cleared until the agent reports it
+again, and only a sensor the save leaves out is deleted. Each save names
+the version of the agent's sensors it was edited from (`sensorsVersion`,
+which rises with every change to the agent's rows, a group's included):
+a save without it is refused `400 sensors_version_required`, and one from
+a version another change has passed `409 sensors_changed`, with the
+current version, so two editors cannot overwrite each other unseen. A
+save that changes nothing keeps the version. A port is a whole number from
+1 to 65535: a decimal string is stored as the number, and anything else
+(`0`, `70000`, `"22x"`) is refused `400 port_invalid`; two enabled sensors
+of the agent (its group's included) on one port are refused
+`400 port_clash`, naming both. A group's rows are read-only here
+(`409 sensor_group_owned`): they change in the group
+([`docs/USER-GUIDE.md`](USER-GUIDE.md#4-honeypots-agents)).
+
+**An agent waiting for approval is given nothing.** An agent enrolled, or
+re-enrolled, with an enrollment token that holds its agents for approval
+is `pending` until someone approves it in the console: each heartbeat
+answer carries no sensor, deployment or removal and says
+`"approval": "pending"`, its reports are answered `403 agent_pending` and
+kept in the [spool](#trigger-spool), and the agent logs, at enrollment and
+each time the answer turns to pending:
+
+```text
+this agent waits for approval in the console; it runs no sensor until then
+```
+
+A re-enrolled agent that waits therefore stops every sensor it ran, and
+its planted files are not watched until it is approved. Rejecting it
+deletes the agent, as retiring does. The heartbeat itself carries the host writer's
 state (`host_writes`) and what became of earlier removals
 (`removal_results`, at most 64); see
 [Files the agent writes](#files-the-agent-writes).
@@ -1112,16 +1172,43 @@ stays refused, the console counts it offline and, if it has an enabled
 sensor, raises `agent_silent` after 5 minutes. See the rate-limit table in
 [`docs/SECURITY-OVERVIEW.md`](SECURITY-OVERVIEW.md#rate-limits).
 
-On each heartbeat, the agent deep-compares the delivered sensor set against
-what it's currently running — kind, `enabled`, and the full config object,
-not just kind and enabled (`specsEqual` in `agent/main.go`; a config-only
-edit, such as a changed port or token id, must still trigger a restart).
-If anything differs, it starts a **new generation**: the previous
-generation is cancelled and given up to ten seconds to release its ports
-before the new one binds them (`shutdownGrace` in
-`agent/internal/sensors/sensors.go`) — otherwise a config change would
-routinely fail with "address already in use" as the old listener held the
-port a moment longer than the new one waited.
+On each heartbeat, the agent compares each delivered sensor with the one
+it runs under the same id — kind, `enabled`, and the full config object,
+not just kind and enabled (`Apply` and `SpecKey` in
+`agent/internal/sensors/sensors.go`; a config-only edit, such as a changed
+port or token id, must still restart it). **Only what changed restarts:**
+a sensor delivered as it runs keeps running with its open sessions and its
+panic count; a changed, disabled or removed sensor is stopped, and a new or
+changed one started. Every sensor to stop is stopped first, with one shared
+grace of up to ten seconds to release its port (`shutdownGrace`), and only
+then are the new ones started, so a sensor can take a port another one
+gave up in the same change; otherwise a change would routinely fail with
+"address already in use" as the old listener held the port a moment
+longer than the new one waited. The agent logs `sensors: <n> kept, <n>
+stopped, <n> started` when anything stopped or started, and names a sensor
+that has not stopped when the grace runs out. A sensor delivered without an
+id (from a console that assigns none) is matched by its place among the
+enabled ones; one whose id changed (a console of an earlier release gave
+every sensor a new id at each save) restarts. The agent's host name is part of every sensor's
+configuration, so a change of the host's name restarts every sensor once.
+An agent of an earlier release restarts every sensor at any change, as
+before.
+
+A sensor that **crashed** (its start failed, for example on a port in use,
+it panicked, or it ended without saying why) is started again even when it
+is delivered unchanged: at the next heartbeat, then after 2, 4, 8…
+heartbeats, and at the latest 5 minutes after it ended; a change to it, or
+a run seen running, starts the count again. Meanwhile it shows failed.
+It is started again only at a heartbeat the console answers: while the
+console cannot be reached, a sensor that crashed stays down until the
+console is back (the console's `agent_silent` reports the outage).
+Its error is logged when its text changes and otherwise once every 10
+minutes, and a panic's stack once for each different panic (up to 16).
+A sensor that
+shows failed while it keeps running (a planted file that is in use or
+tampered with, a `winlog` subscription being retried) is not restarted,
+and neither is one that stopped itself after saying why (a deleted bait,
+above).
 
 The console aims for at most 6 MiB of JSON in one heartbeat answer:
 pending deployments first, oldest first, then the bytes of the decoy files
@@ -1151,7 +1238,11 @@ is marked "old" when it is more than five minutes behind the agent's last
 heartbeat: the agent is still heard from but has stopped reporting that
 sensor, so the state shown may no longer hold. An agent reports at most 64
 sensors a heartbeat, the most the console lets you configure for one
-agent; one that somehow runs more logs how many it left out.
+agent; one that somehow runs more logs how many it left out. A changed
+sensor shows "unknown" until the agent has run the change: a state
+reported for it by a heartbeat that cannot yet have carried the change
+(the first after the save) is not stored and raises nothing, and the next
+one is. A pending agent's reports are not stored at all.
 
 The honeypots are built to survive hostile input: every connection handler
 and every sensor's start runs under a panic guard, so a panic is logged
@@ -1161,16 +1252,18 @@ in total, except the `ssh` sensor (30 seconds idle, 300 in total) and an
 `smb` sensor with a share (300 seconds in total); the HTTP login honeypot
 reads at most 64 KiB of a form.
 
-The console raises five system alerts about the fleet, through the alert
+The console raises seven system alerts about the fleet, through the alert
 channels ([`docs/ALERTING.md`](ALERTING.md#system-alerts)):
 
 | Code | Raised when | Severity |
 |---|---|---|
-| `agent_silent` | An agent with at least one enabled sensor has sent no heartbeat for 5 minutes (counted from the console's start when that is later) | high |
+| `agent_silent` | An approved agent with at least one enabled sensor has sent no heartbeat for 5 minutes (counted from the console's start when that is later) | high |
 | `agent_recovered` | That agent sends heartbeats again | low |
-| `sensor_failed` | A sensor turns `failed`, its error changes while failed, or its panic count rises (after the agent or a configuration change restarted its sensors, which start counting again: any panic it counts). Several sensors of one kind failing on one host arrive as one alert | high |
+| `sensor_failed` | A sensor turns `failed`, its error changes while failed, or its panic count rises (after the agent restarted, or a change restarted that sensor, whose count starts again: any panic it counts). Several sensors of one kind failing on one host arrive as one alert | high |
 | `agent_report_refused` | The agent reported a token it was not given (see [Trigger spool](#trigger-spool)) | high |
 | `agent_enroll_refused` | An enrollment under an already enrolled hostname was refused | medium |
+| `agent_pending_approval` | An agent enrolled or re-enrolled with a token that holds its agents for approval, and waits; raised again each hour while it waits, at most 10 an hour across all hosts | medium |
+| `group_sensors_reduced` | A group save removed or disabled a running profile sensor on at least one member, or a member removal took a running group sensor off its host; one per request, past the hourly limit | high |
 
 A sensor that stays failed does not alert again every hour; a new error or
 a new panic does.
@@ -1209,17 +1302,39 @@ renamed, so a crash leaves either the whole file or a `*.tmp` that the
 next start removes. When the spool is read back, only regular files
 matching that exact name pattern are touched; symlinks are not followed.
 
-**Captured credentials are in the spool in clear.** Every trigger is
-written to the spool before it is sent, and a honeypot's report carries
-what it captured: an attempted password (`password`) or an NTLM response
-line (`hashcat`, the fields of `agent/internal/sensors/captured.go`). The
-console takes them out of the event only when it records the incident.
-A spool file is deleted once sent, but deleting it does not overwrite it:
-its bytes can remain in the file system's free blocks, where someone with
-root on the host can recover them, a breadcrumb's password used against
-this honeypot included. Treat a honeypot host's disk as holding captured
-credentials, and use full-disk encryption on it. Sealing the spool's
-entries is planned; there is no date.
+**A captured value never reaches the spool's disk.** A honeypot's report
+can carry what it captured: an attempted password (`password`) or an NTLM
+response line (`hashcat`), the fields of
+`agent/internal/sensors/captured.go`. Before a trigger is written, the
+spool takes those values out of its `detail`: the file says only each
+one's name and length (`captured: [{"name": "password", "length": 11}]`),
+and the values are held in the agent's memory under the event's id
+(`agent/internal/spool/held.go`). They are put back into the event when it
+is sent, again at every retry, and forgotten once the console has
+answered for it or it is dropped. The memory fallback holds them the same
+way. The held values are bounded: 10 000 events and 4 MiB together.
+
+A value the agent no longer holds is not lost silently. When the agent
+restarts before an event is sent, or a value finds the held values full,
+the event is sent with that entry marked `"lost": true` and no value; the
+console shows it as "not received (the agent restarted or could not hold
+it)". A lost value proves nothing: it cannot link the incident to a
+breadcrumb by its password, so the incident is not made `critical`, and a
+breadcrumb's user name gives at most a `likely` link
+([`docs/SECURITY-OVERVIEW.md`](SECURITY-OVERVIEW.md#breadcrumbs)).
+
+A spool written by an earlier release, whose files still hold values, is
+rewritten at the first start of this release: each such file is replaced
+by one that holds names and lengths only (a temporary file, synced and
+renamed over it, so a crash leaves one or the other), and its values are
+held and sent with it. A file whose value cannot be held (the held values
+are full, or the file has no event id) is not rewritten: it is left as it was, its value on disk, and
+sent with it, as before the upgrade; so is a file that cannot be
+rewritten. The number of files left for each reason is logged once. Renaming over a file does not overwrite its
+old blocks: the values an earlier release wrote, like the files it
+deleted once sent, can remain in the file system's free blocks until they
+are reused, where someone with root on the host can recover them. An
+agent of an earlier release still writes them.
 
 **Sending.** Oldest first, one at a time. A `Done` answer (2xx, or a
 definitive 4xx such as 400, 404, 413, 422) deletes the file. A `422` means
@@ -1250,7 +1365,10 @@ still holds reports of it raises the same alert. Revoking the token instead
 raises nothing: the agent's reports for it answer `404` and are dropped. Anything
 else — no answer, 401, 403, 408, 429, 5xx — keeps it and retries after a
 delay that starts at 1 s and doubles to 60 s, with ±20 % jitter, or after
-the console's `Retry-After` when it sends one. When the console is up the
+the console's `Retry-After` when it sends one. An agent waiting for
+approval is answered `403 agent_pending`, so the triggers it spooled stay
+on the host and are sent once it is approved, or dropped when they reach
+the age limit below. When the console is up the
 only added latency is the file write. A file that is not valid JSON is
 deleted and its name logged; a file the agent cannot read is skipped and
 logged once, and tried again an hour later.
@@ -1304,12 +1422,15 @@ is logged at most once a minute. A full queue counts as overflow.
 Triggers in that queue are lost if the agent stops, and the agent logs how
 many when it does.
 
-**It holds captured credentials in clear.** The spool stores what the
-sensors capture: `ssh` keeps attempted usernames, plaintext passwords
-(those of `sudo`, `su`, `passwd` and `chpasswd` included) and the commands
-typed, `smb` and `rdp` keep NTLM responses as hashcat lines, `http_login`
-keeps usernames. The console moves those credentials into its encrypted
-vault when it receives them; the spool, until then, does not. It sits in
+**What it holds in clear.** The spool stores what the sensors report,
+but for the captured values above: `ssh` keeps attempted usernames and
+the commands typed (a password typed as a command's argument, such as
+`mysql -pX`, or one the shell could not carry in the event's `password`
+field and so left as typed, is part of the command), `smb` and `rdp` keep
+user and domain names, `http_login` keeps usernames. Passwords, those of
+`sudo`, `su`, `passwd` and `chpasswd` included, and NTLM responses are
+held in memory only, as above. An agent of an earlier release writes them
+in clear, until it is upgraded. It sits in
 the same directory as the agent key and the honeypots' own keys
 ([Keys in the state directory](#keys-in-the-state-directory)). Treat the
 state directory, and any backup of it, as you would the key.
@@ -1365,8 +1486,9 @@ Deleting `overflow.json` with the rest discards the drop counts, so no
 
 **Retired agents.** When the console answers a heartbeat with 410 the
 sender stops with the sensors and the spool stays on disk. A re-enrolled
-agent sends it. A retired agent that stays idle keeps pruning hourly, so
-the files, and the credentials in them, are deleted once they pass 7 days;
+agent sends it (a captured value it no longer holds marked lost, as
+above). A retired agent that stays idle keeps pruning hourly, so
+the files, and what they hold, are deleted once they pass 7 days;
 to remove them sooner, delete them by hand as above.
 
 ## Signed self-update
@@ -1445,8 +1567,9 @@ service, and no code of the agent removes its state directory:
 of the account running it on Linux and macOS), `%PROGRAMDATA%\f0-deception\`
 on Windows. It keeps the agent's key and enrollment (`agent.yaml`), the
 key store (`keys/`, with `host-writes.json` and the honeypots' host keys),
-and any spool file not yet sent, which can hold a captured password in
-clear ([Trigger spool](#trigger-spool)). They stay on the host until you
+and any spool file not yet sent, which holds usernames and commands typed
+in clear, and, from an agent of an earlier release not yet upgraded, a
+captured password ([Trigger spool](#trigger-spool)). They stay on the host until you
 delete the directory by hand after uninstalling. Neither does
 uninstalling remove a file the agent planted or deployed: retire the
 agent's breadcrumbs, wait until they show `retired`, then retire and
