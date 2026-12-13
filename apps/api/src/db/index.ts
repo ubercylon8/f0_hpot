@@ -576,6 +576,10 @@ export function migrate(db: Db): void {
     CREATE UNIQUE INDEX IF NOT EXISTS known_networks_cidr_idx ON known_networks (cidr);
   `);
   addColumnIfMissing(client, "agents", "last_source_ip", "last_source_ip TEXT");
+  // The token's tags at a throttle window's first hit: its digest goes to the
+  // channels they select as well as those the tags at its close select
+  // (alerts/throttle.ts). A row from before reads as none.
+  addColumnIfMissing(client, "alert_throttle", "first_hit_tags", "first_hit_tags TEXT NOT NULL DEFAULT '[]'");
 }
 
 /**

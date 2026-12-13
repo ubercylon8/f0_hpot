@@ -2,14 +2,13 @@
  * Copyright 2026 The f0_hpot Authors
  * SPDX-License-Identifier: Apache-2.0
  */
-import type { IncidentBreadcrumb, IncidentSeverity, TriggerEvent } from "@f0/deception-shared";
+import { normalizeTags, type IncidentBreadcrumb, type IncidentSeverity, type TriggerEvent } from "@f0/deception-shared";
 import { isIP } from "node:net";
 import { and, eq, gte, sql } from "drizzle-orm";
 import type { Db } from "../db/index.js";
 import { alertChannels, incidents, tokens } from "../db/schema.js";
 import { openChannelConfig, SECRET_UNAVAILABLE } from "../sealed-columns.js";
 import { SealError, type Sealer } from "../sealing.js";
-import { storedTags } from "../token-list.js";
 import { redactEvent, redactStored } from "../vault.js";
 import { enqueueAlert, type DbOrTx } from "./outbox.js";
 import { channelsFor } from "./routing.js";
@@ -229,6 +228,7 @@ export class AlertPipeline {
       severity: inc.severity,
       incidentId: inc.incidentId,
       now,
+      tokenTags: inc.tokenTags,
       force:
         (inc.breadcrumb?.match === "password" && !breadcrumbAlertedRecently(tx, inc.tokenId, inc.breadcrumb.id, now)) ||
         (inc.keyUsed === true && keyUsedForced(tx, inc.tokenId, inc.sourceIp, now)),
@@ -347,7 +347,9 @@ export class AlertPipeline {
   /**
    * One `digest` alert. Its legacy fields describe the latest suppressed
    * incident; a token that no longer exists gets no digest. It is routed by
-   * the token's tags as they are when the window closes.
+   * the token's tags at the window's first hit together with its tags when
+   * the window closes, so a re-tag in between neither keeps it from the
+   * channels the run's first alert reached nor drops it.
    */
   private enqueueDigest(tx: DbOrTx, spec: DigestSpec, now: number): void {
     const token = tx
@@ -363,7 +365,7 @@ export class AlertPipeline {
         severity: spec.severity,
         tokenType: token.type,
         tokenId: spec.tokenId,
-        tokenTags: storedTags(token.tags),
+        tokenTags: normalizeTags([...token.tags, ...spec.firstHitTags]),
       },
       { throttleAllowed: true },
     );

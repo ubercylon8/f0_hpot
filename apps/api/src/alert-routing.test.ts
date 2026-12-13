@@ -210,6 +210,49 @@ describe("alert routing", () => {
     }
   });
 
+  it("a token re-tagged between its first hit and the digest: the digest reaches the first alert's channel too", async () => {
+    const s = await setup();
+    try {
+      const tokenId = await s.mkToken({ tags: ["finance"] });
+      const finance = await s.mkChannel(URL_A, { filter: { tags: ["finance"] } });
+      const hr = await s.mkChannel(URL_B, { filter: { tags: ["hr"] } });
+
+      for (let i = 0; i < 3; i++) await s.hit(tokenId, "203.0.113.2", "high");
+      expect(s.deliveriesTo(finance, "incident")).toBe(1);
+      expect(s.deliveriesTo(hr)).toBe(0);
+      await s.retag(tokenId, ["hr"]);
+
+      s.clock.t += 61_000;
+      while (await s.worker.tick());
+      // The first-hit tags and the tags at the close, together.
+      expect(s.deliveriesTo(finance, "digest")).toBe(1);
+      expect(s.deliveriesTo(hr, "digest")).toBe(1);
+    } finally {
+      await s.app.close();
+    }
+  });
+
+  it("a digest whose current tags no channel selects still reaches the first alert's channel", async () => {
+    const s = await setup();
+    try {
+      const tokenId = await s.mkToken({ tags: ["finance"] });
+      const finance = await s.mkChannel(URL_A, { filter: { tags: ["finance"] } });
+
+      for (let i = 0; i < 3; i++) await s.hit(tokenId, "203.0.113.2", "high");
+      expect(s.deliveriesTo(finance, "incident")).toBe(1);
+      await s.retag(tokenId, ["ops"]);
+
+      s.clock.t += 61_000;
+      while (await s.worker.tick());
+      expect(s.deliveriesTo(finance, "digest")).toBe(1);
+      const digest = s.calls.find((c) => c.payload.kind === "digest");
+      expect(digest?.url).toBe(URL_A);
+      expect(digest?.payload.digest?.suppressedCount).toBe(2);
+    } finally {
+      await s.app.close();
+    }
+  });
+
   it("POST without a label is 400; an unknown filter key is 400", async () => {
     const s = await setup();
     try {

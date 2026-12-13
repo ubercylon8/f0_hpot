@@ -448,4 +448,38 @@ describe("ThrottleStore", () => {
     expect(digestTimes).toEqual([60, 360, 1260, 2100]); // the last is the quiet close: 1800 + 300
     expect(digests.at(-1)?.lastAt).toBe(iso(1800));
   });
+
+  it("keeps the token's tags at each window's first hit for the digest", () => {
+    const tagged = (t: number, tokenTags: string[], severity: IncidentSeverity = "medium") => {
+      seq += 1;
+      return store.decide(db, { tokenId: "tok1", sourceIp: "a", severity, incidentId: `inc${seq}`, now: at(t), tokenTags })
+        .alert;
+    };
+    expect(tagged(0, ["finance"])).toBe(true);
+    // Later hits of the window, under other tags, change nothing.
+    expect(tagged(10, ["hr"])).toBe(false);
+    expect(tagged(20, [])).toBe(false);
+    // The source row suppressed them: its digest alone.
+    expect(close(60).map((d) => d.firstHitTags)).toEqual([["finance"]]);
+    // The reopened window's first hit (suppressed on the source row) sets it again.
+    expect(tagged(70, ["ops"])).toBe(false);
+    expect(tagged(80, ["finance"])).toBe(false);
+    const source = close(60 + 300).find((d) => d.sourceIp === "a");
+    expect(source?.firstHitTags).toEqual(["ops"]);
+  });
+
+  it("reads first-hit tags that are not JSON as none", () => {
+    expect(hit(0, "a")).toBe(true);
+    expect(hit(1, "a")).toBe(false);
+    client.prepare("UPDATE alert_throttle SET first_hit_tags = 'not json'").run();
+    expect(close(60).map((d) => d.firstHitTags)).toEqual([[]]);
+  });
+
+  it("an upgrade gives rows from before first-hit tags none", () => {
+    expect(hit(0, "a")).toBe(true);
+    expect(hit(1, "a")).toBe(false);
+    client.exec("ALTER TABLE alert_throttle DROP COLUMN first_hit_tags");
+    migrate(db);
+    expect(close(60).map((d) => d.firstHitTags)).toEqual([[]]);
+  });
 });
