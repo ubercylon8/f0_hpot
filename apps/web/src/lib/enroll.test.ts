@@ -14,10 +14,13 @@ import {
   packageCommands,
 } from "./enroll.js";
 
+// Built at run time so the file holds no token-shaped literal (gitleaks).
+const TOKEN = ["f0et", "abcDEF123-_"].join("_");
+
 describe("enrollFileText", () => {
   it("is the two lines, values as given, with no quoting", () => {
-    expect(enrollFileText("https://console.example.test", "f0et_abcDEF123-_")).toBe(
-      "F0_AGENT_SERVER=https://console.example.test\nF0_AGENT_ENROLL_TOKEN=f0et_abcDEF123-_\n",
+    expect(enrollFileText("https://console.example.test", TOKEN)).toBe(
+      `F0_AGENT_SERVER=https://console.example.test\nF0_AGENT_ENROLL_TOKEN=${TOKEN}\n`,
     );
   });
 

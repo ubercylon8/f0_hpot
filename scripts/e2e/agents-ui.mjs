@@ -387,8 +387,9 @@ try {
     const enrollFile = dialog.locator('pre:has-text("F0_AGENT_ENROLL_TOKEN=")');
     await enrollFile.waitFor();
     const fileText = await enrollFile.textContent();
-    const fileShape = new RegExp(`^F0_AGENT_SERVER=${origin.replace(/[.]/g, "\\.")}\\nF0_AGENT_ENROLL_TOKEN=f0et_[A-Za-z0-9_-]+\\n$`);
-    if (!fileShape.test(fileText ?? "")) throw new Error(`the enrol file is not the two lines unquoted: ${JSON.stringify(fileText?.replace(/f0et_\S+/, "f0et_…"))}`);
+    const serverLine = `F0_AGENT_SERVER=${origin}\n`;
+    const tokenLine = (fileText ?? "").startsWith(serverLine) ? (fileText ?? "").slice(serverLine.length) : "";
+    if (!/^F0_AGENT_ENROLL_TOKEN=f0et_[A-Za-z0-9_-]+\n$/.test(tokenLine)) throw new Error(`the enrol file is not the two lines unquoted: ${JSON.stringify(fileText?.replace(/f0et_\S+/, "f0et_…"))}`);
     await dialog.getByTitle("copy enroll.env").waitFor();
     await dialog.getByText("Write it as /etc/f0-deception-agent/enroll.env, owned by root, mode 0600", { exact: false }).waitFor();
     await dialog.locator('pre:has-text("sudo apt install ./f0-deception-agent-<version>-linux-arm64.deb")').waitFor();
