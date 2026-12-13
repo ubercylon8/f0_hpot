@@ -56,9 +56,10 @@ import { newId, newTokenId } from "../ids.js";
 import { loadSourceIndex, sourceLabelsFor } from "../triage/networks.js";
 import { acknowledgeIncidents, groupSourceKey, joinGroup } from "../triage/groups.js";
 import { matchSuppression } from "../triage/suppressions.js";
+import { tagChangeAnnouncement, tagsInUse } from "../triage/tag-changes.js";
 import type { AlertPipeline } from "../alerts/pipeline.js";
 import type { AgentMonitor } from "../alerts/agent-monitor.js";
-import { actorOf, RefusalAudit, recordAudit } from "../audit.js";
+import { actorLabel, actorOf, RefusalAudit, recordAudit } from "../audit.js";
 import { resolveEventTime } from "../ingest/event-time.js";
 import { extractSourceIp, type GeoLookup } from "../geoip.js";
 import type { Sealer } from "../sealing.js";
@@ -354,6 +355,7 @@ export function registerTokenRoutes(
       return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
     }
     const { ids, add, remove } = parsed.data;
+    const actor = actorLabel(request.principal ?? null);
     const outcome = db.transaction((tx) => {
       const stored = new Map(
         tx
@@ -363,19 +365,29 @@ export function registerTokenRoutes(
           .all()
           .map((r) => [r.id, storedTags(r.tags)]),
       );
-      const changes: { id: string; tags: string[] }[] = [];
+      const changes: { id: string; before: string[]; tags: string[] }[] = [];
       const over: string[] = [];
       for (const id of new Set(ids)) {
         const before = stored.get(id);
         if (before === undefined) continue;
         const after = normalizeTags([...before.filter((t) => !remove.includes(t)), ...add]);
         if (after.length > MAX_TOKEN_TAGS) over.push(id);
-        else if (after.join(",") !== before.join(",")) changes.push({ id, tags: after });
+        else if (after.join(",") !== before.join(",")) changes.push({ id, before, tags: after });
       }
-      if (over.length > 0) return { over, updated: 0 };
+      if (over.length > 0) return { over, changed: [], announced: false };
+      // One announcement for the whole request when a tag that a live
+      // suppression or an enabled channel reads moved (triage/tag-changes.ts).
+      const announcement = tagChangeAnnouncement(
+        changes.map((c) => ({ before: c.before, after: c.tags })),
+        tagsInUse(tx, new Date(now()).toISOString()),
+        actor,
+      );
+      const announced =
+        announcement !== null && pipeline.announce(tx, { code: "token_tags_changed", severity: "high", ...announcement });
       for (const c of changes) tx.update(tokens).set({ tags: c.tags }).where(eq(tokens.id, c.id)).run();
-      return { over, updated: changes.length };
+      return { over, changed: changes.map((c) => c.id), announced };
     });
+    if (outcome.announced) pipeline.afterCommit();
     if (outcome.over.length > 0) {
       const named = outcome.over.slice(0, 20);
       request.audit.detail = { error: "too_many_tags", tokens: named };
@@ -385,8 +397,9 @@ export function registerTokenRoutes(
         tokens: named,
       });
     }
-    request.audit.detail = { count: ids.length, add, remove, updated: outcome.updated };
-    return reply.send({ ok: true, updated: outcome.updated });
+    // The first 20 tokens that changed are named, so a retag can be traced and undone.
+    request.audit.detail = { count: ids.length, add, remove, updated: outcome.changed.length, tokens: outcome.changed.slice(0, 20) };
+    return reply.send({ ok: true, updated: outcome.changed.length });
   });
 
   app.delete("/api/v1/tokens/:id", { config: { permission: "tokens:write", audit: "token.delete" } }, async (request, reply) => {
@@ -463,7 +476,19 @@ export function registerTokenRoutes(
       (f) => set[f] !== undefined && JSON.stringify(set[f]) !== JSON.stringify(before[f]),
     );
     const tagsAfter = set.tags ?? before.tags;
-    db.update(tokens).set(set).where(eq(tokens.id, id)).run();
+    const actor = actorLabel(request.principal ?? null);
+    const announced = db.transaction((tx) => {
+      // Announced when a tag a live suppression or an enabled channel reads moved (triage/tag-changes.ts).
+      const announcement =
+        set.tags === undefined
+          ? null
+          : tagChangeAnnouncement([{ before: before.tags, after: tagsAfter }], tagsInUse(tx, new Date(now()).toISOString()), actor);
+      const told =
+        announcement !== null && pipeline.announce(tx, { code: "token_tags_changed", severity: "high", ...announcement });
+      tx.update(tokens).set(set).where(eq(tokens.id, id)).run();
+      return told;
+    });
+    if (announced) pipeline.afterCommit();
     request.audit.detail = {
       fields,
       tagsAdded: tagsAfter.filter((t) => !before.tags.includes(t)),

@@ -162,22 +162,26 @@ describe("alert routing", () => {
       const all = await s.mkChannel(URL_B, { throttle: false });
 
       await s.hit(finance, "203.0.113.1", "medium");
-      expect([s.deliveriesTo(tagged), s.deliveriesTo(all)]).toEqual([1, 1]);
+      expect([s.deliveriesTo(tagged, "incident"), s.deliveriesTo(all, "incident")]).toEqual([1, 1]);
       await s.hit(plain, "203.0.113.1", "medium");
-      expect([s.deliveriesTo(tagged), s.deliveriesTo(all)]).toEqual([1, 2]);
+      expect([s.deliveriesTo(tagged, "incident"), s.deliveriesTo(all, "incident")]).toEqual([1, 2]);
 
       // Re-tagging changes where the next hit goes, both ways.
       await s.retag(plain, ["finance"]);
       await s.hit(plain, "203.0.113.2", "medium");
-      expect([s.deliveriesTo(tagged), s.deliveriesTo(all)]).toEqual([2, 3]);
+      expect([s.deliveriesTo(tagged, "incident"), s.deliveriesTo(all, "incident")]).toEqual([2, 3]);
       await s.retag(finance, ["db"]);
       await s.hit(finance, "203.0.113.2", "medium");
-      expect([s.deliveriesTo(tagged), s.deliveriesTo(all)]).toEqual([2, 4]);
+      expect([s.deliveriesTo(tagged, "incident"), s.deliveriesTo(all, "incident")]).toEqual([2, 4]);
 
-      // The payload says nothing of tags.
+      // Each retag moved a tag a channel routes by: announced to both channels (token_tags_changed).
+      expect([s.deliveriesTo(tagged, "system"), s.deliveriesTo(all, "system")]).toEqual([2, 2]);
+
+      // The incident payload says nothing of tags.
       while (await s.worker.tick());
-      expect(s.calls.length).toBe(6);
-      for (const c of s.calls) {
+      const incidentCalls = s.calls.filter((c) => c.payload.kind === "incident");
+      expect(incidentCalls.length).toBe(6);
+      for (const c of incidentCalls) {
         expect(c.payload).not.toHaveProperty("tokenTags");
         expect(c.payload).not.toHaveProperty("tags");
         expect(JSON.stringify(c.payload)).not.toContain("finance");

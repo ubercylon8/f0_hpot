@@ -239,7 +239,7 @@ describe("POST /api/v1/tokens/bulk-tags", () => {
     expect(s.tagsOf(a)).toEqual(["prod"]);
     expect(s.tagsOf(b)).toEqual(["prod"]);
     expect(s.tagsOf(c)).toEqual(["prod"]);
-    expect(s.lastAudit("token.bulk_tags")?.detail).toEqual({ count: 3, add: ["prod"], remove: ["old"], updated: 2 });
+    expect(s.lastAudit("token.bulk_tags")?.detail).toEqual({ count: 3, add: ["prod"], remove: ["old"], updated: 2, tokens: [a, b] });
   });
 
   it("skips an id that names no token", async () => {
