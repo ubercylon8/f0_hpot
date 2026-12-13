@@ -29,11 +29,11 @@
  * dies with the stack's temp database.
  *
  *   pnpm build && make -C agent build && node scripts/e2e/security.mjs
- *   node scripts/e2e/security.mjs 3 9     # only some checks (1-12; anything else exits 2)
+ *   node scripts/e2e/security.mjs 3 9     # only some checks (1-13; anything else exits 2)
  *
- * Check 1 needs the system ssh client (OpenSSH 8.4 or later, for
- * SSH_ASKPASS_REQUIRE); check 12 needs Chromium (lib.mjs launchBrowser) and
- * a current build of the console (apps/web/dist).
+ * Checks 1 and 13 need the system ssh client (OpenSSH 8.4 or later, for
+ * SSH_ASKPASS_REQUIRE); checks 12 and 13 need Chromium (lib.mjs launchBrowser)
+ * and a current build of the console (apps/web/dist).
  *
  * Checks (spec §6 of the security-review-readiness design; the number in
  * brackets is the spec section each proves):
@@ -42,12 +42,13 @@
  *   6 enrollment takeover [8]   7 attacker bytes vs the agent [9]
  *   8 cross-site write [4]   9 secrets at rest [5]   10 no start without the key [5]
  *   11 SIGTERM [14]   12 the built console under its CSP [4.9]
+ *   13 a captured password never written to the agent's disk (fleet policy)
  * Each prints `PASS n …`, `FAIL n …` or `SKIP n … (depends on m)`; the exit
  * code is 1 unless every check run passed.
  */
 import { spawn } from "node:child_process";
 import { createHmac, createPublicKey, generateKeyPairSync, randomBytes, timingSafeEqual, verify } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import { join } from "node:path";
@@ -88,6 +89,7 @@ const CHECKS = [
   [10, "no start without F0_MASTER_KEY", noStartWithoutKey],
   [11, "SIGTERM: exit 0 within 10 s, starts again", sigterm],
   [12, "built console under its CSP: no violation", consoleUnderCsp],
+  [13, "captured password never written to the agent's disk", capturedOffDisk],
 ];
 /** A check is skipped when one it builds on ran in this run and did not pass. */
 const DEPENDS = { 2: [1], 3: [1], 4: [1], 7: [6], 9: [1] };
@@ -410,6 +412,8 @@ async function setUp() {
     if (exited(agentProc)) throw new Error("the agent exited");
     return (await api("/api/v1/agents"))[0];
   });
+  // A save names the version it was made from (the fleet summary has it).
+  const { sensorsVersion } = (await api("/api/v1/agents?view=summary")).find((a) => a.id === listed.id);
   await api(`/api/v1/agents/${listed.id}/sensors`, {
     method: "PUT",
     body: {
@@ -417,6 +421,7 @@ async function setUp() {
         { kind: "ssh", enabled: true, config: { port: SSH_PORT } },
         { kind: "rdp", enabled: true, config: { port: RDP_PORT } },
       ],
+      sensorsVersion,
     },
   });
   const row = (await api("/api/v1/agents")).find((a) => a.id === listed.id);
@@ -429,8 +434,11 @@ async function setUp() {
 
 // ---------------------------------------------------------------- the ssh login (checks 1-4, 9)
 
-/** Runs the system ssh client once against the sensor; the password comes from SSH_ASKPASS. */
-function sshLogin() {
+/**
+ * Runs the system ssh client once against the sensor as `user`, typing
+ * `password` (from SSH_ASKPASS); by default the run's user and password.
+ */
+function sshLogin({ user = SSH_USER, password = PASSWORD } = {}) {
   const askpass = join(TMP, "askpass.sh");
   const used = join(TMP, "askpass.used");
   // The script hands the password to ssh through the environment, never a
@@ -452,7 +460,7 @@ function sshLogin() {
           "-o", "ConnectTimeout=10",
           "-o", "LogLevel=ERROR",
           "-p", String(SSH_PORT),
-          `${SSH_USER}@127.0.0.1`,
+          `${user}@127.0.0.1`,
           "exit",
         ],
         {
@@ -460,7 +468,7 @@ function sshLogin() {
             ...baseEnv,
             SSH_ASKPASS: askpass,
             SSH_ASKPASS_REQUIRE: "force",
-            F0_SECURITY_SSH_PASSWORD: PASSWORD,
+            F0_SECURITY_SSH_PASSWORD: password,
           },
           stdio: ["ignore", "ignore", "pipe"],
         },
@@ -1104,6 +1112,157 @@ async function consoleUnderCsp() {
     await browser.close().catch(() => {});
     if (csp) csp.stop();
   }
+}
+
+/** Every regular file under `dir` (no symbolic link followed): [path, bytes]. */
+function filesUnder(dir) {
+  const out = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const p = join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...filesUnder(p));
+    else if (entry.isFile()) out.push([p, readFileSync(p)]);
+  }
+  return out;
+}
+
+/** The files under the agent's home (its state directory: keys, spool) that hold `text`, as text, UTF-16LE, base64 or hex. */
+function agentFilesHolding(text) {
+  const needles = [...forms(text), Buffer.from(text, "utf16le").toString("latin1")].map((f) => Buffer.from(f, "latin1"));
+  return filesUnder(AGENT_HOME)
+    .filter(([, bytes]) => needles.some((n) => bytes.includes(n)))
+    .map(([p]) => p.slice(AGENT_HOME.length + 1));
+}
+
+/** The agent's spool files whose event's user is `user`: [path, record]. */
+function spooledFor(user) {
+  const dir = join(AGENT_HOME, ".f0-deception", "spool");
+  if (!existsSync(dir)) return [];
+  const found = [];
+  for (const name of readdirSync(dir).filter((n) => n.endsWith(".json") && n !== "overflow.json")) {
+    try {
+      const rec = JSON.parse(readFileSync(join(dir, name), "utf8"));
+      if (rec?.event?.detail?.user === user) found.push([name, rec]);
+    } catch {
+      // a file being written or renamed: read again on the next pass
+    }
+  }
+  return found;
+}
+
+/** The ssh sensor's credential incident of `user`, once the API has it. */
+function credentialIncidentOf(user, ms) {
+  return waitUntil(`the credential incident of ${user}`, ms, async () =>
+    (await api(`/api/v1/incidents?token_id=${state.agent.sshToken}&limit=100`)).find(
+      (i) => i.event?.detail?.user === user && i.event?.detail?.event === "credential_attempt",
+    ),
+  );
+}
+
+/**
+ * 13. A password the ssh sensor captures while the API is down waits in the
+ * spool as its name and length only: the value is held in the agent's
+ * memory and sent with the event once the API is back, where the analyst's
+ * reveal shows it. An agent restarted before then sends the event with the
+ * entry marked lost: no value anywhere, and the console says it was not
+ * received and offers no Reveal.
+ */
+async function capturedOffDisk() {
+  await ensureApiRunning();
+  const heldUser = `held${RUN}`;
+  const lostUser = `lost${RUN}`;
+  const heldPassword = `pw-e2e-${RUN}`;
+  const lostPassword = `pw-e2e-${RUN}-restarted`;
+  SECRETS.add(heldPassword);
+  SECRETS.add(lostPassword);
+
+  // The API stopped: the login's event goes to the spool.
+  await ensureApiStopped();
+  const first = await sshLogin({ user: heldUser, password: heldPassword });
+  assert(first.askpassRan, `ssh did not type the password (exit ${first.code ?? first.signal}: ${clip(first.stderr)})`);
+  const [[heldFile, heldRec]] = await waitUntil("the held login's event in the spool", 30_000, () => {
+    const f = spooledFor(heldUser);
+    return f.length > 0 ? f : null;
+  });
+  const heldEntry = heldRec.event?.captured?.find((c) => c.name === "password");
+  assert(
+    heldEntry?.length === heldPassword.length && !heldEntry.lost && !("password" in heldRec.event.detail),
+    `the spooled event's captured is ${JSON.stringify(heldRec.event?.captured)}, detail keys ${Object.keys(heldRec.event?.detail ?? {})}`,
+  );
+  let onDisk = agentFilesHolding(heldPassword);
+  assert(onDisk.length === 0, `the agent's disk holds the password while the event waits: ${onDisk.join(", ")}`);
+
+  // The API back: the event arrives with its value; the analyst's reveal shows it.
+  await startApi();
+  const held = await credentialIncidentOf(heldUser, 120_000);
+  const heldStored = held.event.captured?.find((c) => c.name === "password");
+  assert(heldStored?.length === heldPassword.length && !heldStored.lost, `the incident's captured is ${JSON.stringify(held.event.captured)}`);
+  const revealed = await call(`/api/v1/incidents/${held.id}/reveal`, { method: "POST", key: state.keys.analyst.key });
+  assert(revealed.status === 200 && revealed.body?.secrets?.password === heldPassword, `the analyst's reveal: ${revealed.status}, not the password typed`);
+  onDisk = agentFilesHolding(heldPassword);
+  assert(onDisk.length === 0, `the agent's disk holds the password after the send: ${onDisk.join(", ")}`);
+
+  // Again, the agent restarted before the API is back: the value is lost.
+  await ensureApiStopped();
+  const second = await sshLogin({ user: lostUser, password: lostPassword });
+  assert(second.askpassRan, `ssh did not type the second password (exit ${second.code ?? second.signal}: ${clip(second.stderr)})`);
+  const [[lostFile]] = await waitUntil("the second login's event in the spool", 30_000, () => {
+    const f = spooledFor(lostUser);
+    return f.length > 0 ? f : null;
+  });
+  await stopChild(state.agentProc, "SIGTERM");
+  const restarted = startAgent(false);
+  await sleep(3_000);
+  assert(!exited(restarted), `the restarted agent exited (${restarted.exitCode ?? restarted.signalCode})`);
+  await startApi();
+  const lost = await credentialIncidentOf(lostUser, 120_000);
+  const lostEntry = lost.event.captured?.find((c) => c.name === "password");
+  assert(
+    lostEntry?.lost === true && lostEntry.length === lostPassword.length,
+    `the restarted agent's incident has captured ${JSON.stringify(lost.event.captured)}, not a lost entry of ${lostPassword.length}`,
+  );
+  const none = await call(`/api/v1/incidents/${lost.id}/reveal`, { method: "POST", key: state.keys.analyst.key });
+  assert(none.status === 404 && none.body?.error === "nothing_captured", `the lost entry's reveal: ${none.status} ${clip(none.text)}`);
+  // No value anywhere: the agent's disk, the database, the logs, the alerts, the incident.
+  onDisk = agentFilesHolding(lostPassword);
+  assert(onDisk.length === 0, `the agent's disk holds the lost password: ${onDisk.join(", ")}`);
+  for (const form of forms(lostPassword)) {
+    const needle = Buffer.from(form);
+    for (const file of databaseFiles()) assert(!file.bytes.includes(needle), `${file.name} holds the lost password`);
+    for (const name of logs.keys()) assert(!readLog(name).includes(form), `the ${name} log holds the lost password`);
+    assert(!received.some((r) => r.raw.includes(needle)), "an alert holds the lost password");
+  }
+  assert(!(await call(`/api/v1/incidents/${lost.id}`)).text.includes(lostPassword), "the lost incident holds its password");
+
+  // The console: the lost entry says it was not received and offers no Reveal; the held one offers it.
+  const browser = await lib.launchBrowser();
+  let csp = null;
+  let words = "";
+  try {
+    const ctx = await browser.newContext();
+    csp = await lib.builtConsoleUnderCsp(ctx);
+    const page = await ctx.newPage();
+    page.setDefaultTimeout(15_000);
+    await page.goto(`${csp.origin}/`);
+    await lib.signInThroughForm(page, state.keys.analyst.key);
+    await page.goto(`${csp.origin}/incidents?expanded=${lost.id}`);
+    const block = page.getByTestId("incident-captured");
+    await block.getByText("not received (the agent restarted or could not hold it)", { exact: false }).waitFor();
+    words = ((await block.textContent()) ?? "").replace(/\s+/g, " ").trim();
+    assert(words.includes("password: not received (the agent restarted or could not hold it)"), `the captured block reads "${clip(words)}"`);
+    assert((await block.getByRole("button", { name: "Reveal" }).count()) === 0, "the lost entry offers Reveal");
+    await page.goto(`${csp.origin}/incidents?expanded=${held.id}`);
+    await page.getByTestId("incident-captured").getByRole("button", { name: "Reveal" }).waitFor();
+    assert(!(await page.content()).includes(lostPassword), "the console page holds the lost password");
+  } finally {
+    await browser.close().catch(() => {});
+    if (csp) csp.stop();
+  }
+  return (
+    `API stopped: ${heldUser}'s event spooled (${heldFile}) as captured [password, ${heldEntry.length}], no value on the agent's disk; ` +
+    `API back: incident ${held.id}, the analyst's reveal gives the password typed; agent restarted with ${lostUser}'s event ` +
+    `spooled (${lostFile}): incident ${lost.id} captured [password, ${lostEntry.length}, lost], reveal 404 nothing_captured, ` +
+    `the value in no agent file, database file, log, alert or incident; the console: "${clip(words, 120)}", no Reveal (the held one has it)`
+  );
 }
 
 // ---------------------------------------------------------------- run
