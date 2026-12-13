@@ -3,7 +3,7 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { api, ApiError, StepUpRequiredError, UnauthorizedError } from "../api.js";
-import { withStepUp } from "./step-up.js";
+import { stepUpQuestion, withStepUp } from "./step-up.js";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -154,5 +154,18 @@ describe("creating an access key", () => {
     await expect(withStepUp(() => api.createAuthKey(input), ask)).rejects.toBeInstanceOf(StepUpRequiredError);
     expect(ask).toHaveBeenCalledTimes(1);
     expect(calls.filter((c) => c.url === "/api/v1/auth/keys")).toHaveLength(2);
+  });
+});
+
+describe("stepUpQuestion", () => {
+  it("names the action the key is asked for", () => {
+    expect(stepUpQuestion("reveal")).toBe(
+      "Revealing a secret needs your access key when this session last confirmed it more than 5 minutes ago. " +
+        "The key is sent once and not kept.",
+    );
+    expect(stepUpQuestion("create_key")).toMatch(/^Creating an access key needs your access key /);
+    expect(stepUpQuestion("reenroll")).toMatch(
+      /^Allowing a re-enrollment \(the next enrollment receives this agent's key and the breadcrumbs it holds\) needs your access key /,
+    );
   });
 });

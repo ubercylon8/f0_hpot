@@ -3,6 +3,23 @@
 
 import { api, StepUpRequiredError, UnauthorizedError } from "../api.js";
 
+/** What a step-up is asked for: a reveal, creating a key, allowing a re-enrollment. */
+export type StepUpAction = "reveal" | "create_key" | "reenroll";
+
+const STEP_UP_ACTIONS: Readonly<Record<StepUpAction, string>> = {
+  reveal: "Revealing a secret",
+  create_key: "Creating an access key",
+  reenroll: "Allowing a re-enrollment (the next enrollment receives this agent's key and the breadcrumbs it holds)",
+};
+
+/** The step-up dialog's question, naming the action it is asked for. */
+export function stepUpQuestion(action: StepUpAction): string {
+  return (
+    `${STEP_UP_ACTIONS[action]} needs your access key when this session last confirmed it more than 5 minutes ago. ` +
+    "The key is sent once and not kept."
+  );
+}
+
 /**
  * Run a reveal; when the API refuses it for a step-up (the session last
  * confirmed its key more than 5 minutes ago), ask for the key, confirm it

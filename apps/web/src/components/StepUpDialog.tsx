@@ -12,10 +12,12 @@ import {
   DialogTitle,
 } from "./ui/dialog.js";
 import { Input } from "./ui/input.js";
+import { stepUpQuestion, type StepUpAction } from "../lib/step-up.js";
 
 /**
- * The dialog that asks for the session's access key before a reveal
- * (lib/step-up.ts, withStepUp). `ask` opens it and answers the key typed
+ * The dialog that asks for the session's access key before `action` (a
+ * reveal, creating a key, allowing a re-enrollment; lib/step-up.ts,
+ * withStepUp), naming it. `ask` opens it and answers the key typed
  * when "Confirm" is pressed, or null when it is cancelled or closed; called
  * again with a `failure` (the API's words for a key it refused), it shows
  * them. Render `dialog` anywhere in the page that uses `ask`.
@@ -25,7 +27,7 @@ import { Input } from "./ui/input.js";
  * the dialog closes, whatever the outcome, and the key goes only to
  * `ask`'s caller, which sends it once.
  */
-export function useStepUp(): { ask: (failure?: string) => Promise<string | null>; dialog: JSX.Element } {
+export function useStepUp(action: StepUpAction): { ask: (failure?: string) => Promise<string | null>; dialog: JSX.Element } {
   const [open, setOpen] = useState(false);
   const [key, setKey] = useState("");
   const [failure, setFailure] = useState<string | null>(null);
@@ -71,15 +73,15 @@ export function useStepUp(): { ask: (failure?: string) => Promise<string | null>
           className="grid gap-4"
           onSubmit={(e) => {
             e.preventDefault();
+            // The dialog is a portal: React still bubbles its submit to a
+            // form around the component that opened it (the create-key dialog).
+            e.stopPropagation();
             if (typed !== "") settle(typed);
           }}
         >
           <DialogHeader>
             <DialogTitle>Confirm your access key</DialogTitle>
-            <DialogDescription>
-              Revealing a secret needs your access key when this session last confirmed it more than 5 minutes ago.
-              The key is sent once and not kept.
-            </DialogDescription>
+            <DialogDescription>{stepUpQuestion(action)}</DialogDescription>
           </DialogHeader>
           <Input
             type="password"

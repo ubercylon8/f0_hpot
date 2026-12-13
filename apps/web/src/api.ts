@@ -835,7 +835,11 @@ export const api = {
     ),
   deleteEnrollmentToken: (id: string) =>
     request(`/enrollment-tokens/${id}`, { method: "DELETE" }),
-  /** Let one enrollment under this agent's hostname, within the hour, replace its key. */
+  /**
+   * Let one enrollment under this agent's hostname, within the hour, replace
+   * its key. A console session must confirm its key first (run it through
+   * withStepUp): the next enrollment receives the agent's breadcrumbs.
+   */
   allowReenroll: (agentId: string) =>
     request<{ reenrollUntil: string }>(`/agents/${agentId}/reenroll`, { method: "POST" }),
   patchAgent: (id: string, memo: string | null) =>

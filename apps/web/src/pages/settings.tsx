@@ -68,7 +68,7 @@ function CreateKeyDialog({ onCreated }: { onCreated: () => void }) {
   // A new key is a bearer that is never asked, so a session that last
   // confirmed its own key over 5 minutes ago is asked for it first (the API
   // refuses the mint with step_up_required).
-  const stepUp = useStepUp();
+  const stepUp = useStepUp("create_key");
 
   const days = parseDays(daysText);
   const effectiveRole: Role = firstKey ? "admin" : role;

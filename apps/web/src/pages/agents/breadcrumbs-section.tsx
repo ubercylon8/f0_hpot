@@ -948,7 +948,7 @@ export function BreadcrumbTable({
   const asked = useRef(0);
   // A session that last confirmed its key over 5 minutes ago is asked for it,
   // in a dialog over the reveal's own.
-  const stepUp = useStepUp();
+  const stepUp = useStepUp("reveal");
   // Whether the open reveal's password went to the clipboard: said on close.
   const copied = useRef(false);
   // The Reveal button that opened the dialog: focus goes back to it on close

@@ -740,7 +740,7 @@ function CloudDecoySection({ token, onChanged }: { token: TokenDetail; onChanged
   const [refusedField, setRefusedField] = useState<string | null>(null);
   const stateLine = useRef<HTMLParagraphElement>(null);
   // A session that last confirmed its key over 5 minutes ago is asked for it.
-  const stepUp = useStepUp();
+  const stepUp = useStepUp("reveal");
   if (provider === null) return null;
   const status = token.cloud ?? { provider, state: "not_armed" as const, keyId: null, armedAt: null, breadcrumbId: null };
   const controls = cloudControls(can, token.status, status);

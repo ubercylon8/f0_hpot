@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { DownloadCloud, Hammer, KeyRound, Plus, RefreshCw, RotateCcw, ShieldCheck, Terminal, Trash2, Upload } from "lucide-react";
 import { toast } from "sonner";
-import { api, ApiError, downloadFile, type AgentRow, type Capabilities, type CodeSignCertRow, type DeploymentRow, type EnrollmentTokenRow, type ReleaseKeyRow, type SensorRow, type TokenRow } from "../api.js";
+import { api, ApiError, downloadFile, StepUpRequiredError, type AgentRow, type Capabilities, type CodeSignCertRow, type DeploymentRow, type EnrollmentTokenRow, type ReleaseKeyRow, type SensorRow, type TokenRow } from "../api.js";
 import { usePoll } from "@/lib/use-poll";
 import { Can, useSession } from "@/lib/session";
 import { InertText, inertString } from "@/lib/inert-text";
@@ -69,6 +69,8 @@ import {
   writeRefusalIn,
 } from "@/lib/host-writes";
 import { ClampedText } from "@/components/ClampedText";
+import { useStepUp } from "@/components/StepUpDialog";
+import { withStepUp } from "@/lib/step-up";
 import { AD_NOT_DEPLOYED } from "@/lib/directory";
 import { CLOUD_REFUSAL_WORDS, cloudProviderOf, cloudRefusalWords } from "@/lib/cloud";
 import { BreadcrumbsSection } from "./agents/breadcrumbs-section.js";
@@ -409,6 +411,9 @@ function ReenrollSection({ agent, onChanged }: { agent: AgentRow; onChanged: () 
   const trigger = useRef<HTMLButtonElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
   const returnFocus = useRef(false);
+  // A session that last confirmed its key over 5 minutes ago is asked for
+  // it: the window lets the next enrollment take this agent's breadcrumbs.
+  const stepUp = useStepUp("reenroll");
 
   useEffect(() => {
     setConfirming(false);
@@ -434,12 +439,14 @@ function ReenrollSection({ agent, onChanged }: { agent: AgentRow; onChanged: () 
   async function allow() {
     setBusy(true);
     try {
-      await api.allowReenroll(agent.id);
+      await withStepUp(() => api.allowReenroll(agent.id), stepUp.ask);
       toast.success("re-enrollment allowed for one hour");
       close();
       onChanged();
     } catch (err) {
-      if (err instanceof ApiError && err.code === "breadcrumbs_delivered") {
+      if (err instanceof StepUpRequiredError) {
+        setRefusal("Not allowed: your access key was not confirmed.");
+      } else if (err instanceof ApiError && err.code === "breadcrumbs_delivered") {
         // The agent's heartbeat delivers breadcrumb files, which hold their
         // passwords: opening the window needs credentials:reveal too.
         setRefusal(`Not allowed: ${err.detail}.`);
@@ -459,6 +466,7 @@ function ReenrollSection({ agent, onChanged }: { agent: AgentRow; onChanged: () 
   return (
     <div className="space-y-2">
       <h3 className="text-xs font-medium uppercase tracking-wider text-faint">Re-enrollment</h3>
+      {stepUp.dialog}
       {reenrollOpen(agent) && (
         <p className="text-xs text-warning wrap-anywhere" title={localDateTime(agent.reenrollUntil)}>
           Open until {clockTime(agent.reenrollUntil)}: the next enrollment from a host named{" "}

@@ -17,7 +17,7 @@ import {
 } from "../api.js";
 import { usePoll } from "@/lib/use-poll";
 import { Can, useSession } from "@/lib/session";
-import { capturedEntries, capturedLine, geoLabel, geoTitle, incidentSummary } from "@/lib/incident";
+import { alertStatusLines, capturedEntries, capturedLine, geoLabel, geoTitle, incidentSummary } from "@/lib/incident";
 import { cloudIncidentWords, type CloudIncidentWords } from "@/lib/cloud";
 import { InertText, inertString } from "@/lib/inert-text";
 import { SEVERITIES_HIGHEST_FIRST } from "@/lib/severity";
@@ -158,12 +158,12 @@ function AlertsBlock({
             <InertText value={alertLine(a)} />
           </div>
         ))}
-      {detail?.throttled && (
-        <div>suppressed by throttle on throttled channels · counted in a digest</div>
-      )}
-      {detail && alerts.length === 0 && !detail.throttled && (
-        <div>no alert on record: no channel took it, or its delivery records were swept</div>
-      )}
+      {detail &&
+        alertStatusLines(detail, alerts.length).map((line) => (
+          <div key={line} className="wrap-anywhere">
+            <InertText value={line} />
+          </div>
+        ))}
       {delayMs > 60_000 && (
         <div>
           Happened {clockTimeSec(incident.seenAt)} · received {clockTimeSec(incident.receivedAt)}{" "}
@@ -278,7 +278,7 @@ function CapturedBlock({ incident }: { incident: Incident }) {
   const live = entries.filter((e) => !isExpired(e));
   const canReveal = can("credentials:reveal");
   // A session that last confirmed its key over 5 minutes ago is asked for it.
-  const stepUp = useStepUp();
+  const stepUp = useStepUp("reveal");
 
   async function reveal() {
     setBusy(true);
