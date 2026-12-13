@@ -30,6 +30,7 @@ import {
   KEY,
   agentBeat,
   agentReport,
+  answerStepUp,
   apiJson,
   builtConsoleUnderCsp,
   count429,
@@ -999,7 +1000,8 @@ try {
     await agentReport(target, targetTokens.ssh, attempt(password));
     await agentReport(target, targetTokens.ssh, attempt(`wrong-${RUN}`));
 
-    await page.goto(`${CONSOLE}/incidents?q=${username}`);
+    // The single view: the incidents themselves, not their groups.
+    await page.goto(`${CONSOLE}/incidents?view=incidents&q=${username}`);
     const confirmed = page.getByTestId("breadcrumb-mark").and(page.locator('[data-confidence="confirmed"]'));
     const likely = page.getByTestId("breadcrumb-mark").and(page.locator('[data-confidence="likely"]'));
     await confirmed.getByText("breadcrumb: confirmed").waitFor();
@@ -1013,6 +1015,8 @@ try {
     // The incident's own reveal: a copied value is said to stay on the clipboard once hidden.
     const captured = page.getByTestId("incident-captured");
     await captured.getByRole("button", { name: "Reveal", exact: true }).click();
+    // This late in the suite the sign-in may be over 5 minutes old: the reveal then asks for the key.
+    await answerStepUp(page, KEY, 5000);
     await captured.getByRole("button", { name: "copy", exact: true }).first().click();
     await captured.getByText("copied", { exact: true }).first().waitFor();
     await captured.getByRole("button", { name: "Hide", exact: true }).click();

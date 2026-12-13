@@ -38,6 +38,8 @@ export interface Hit {
   incidentId: string;
   /** Epoch milliseconds. */
   now: number;
+  /** The token's tags at this hit; absent: none. */
+  tokenTags?: readonly string[];
   /**
    * Alert whatever the rows hold (counted as an alert on both): the first
    * proof of a breadcrumb's password on this token, and the first key_used
@@ -58,6 +60,8 @@ export interface DigestSpec {
   /** The most severe suppressed hit in the window. */
   severity: IncidentSeverity;
   sources?: { distinct: number; top: { ip: string; count: number }[] };
+  /** The token's tags at the window's first hit (none on a row from before they were kept). */
+  firstHitTags: string[];
 }
 
 type Row = typeof alertThrottle.$inferSelect;
@@ -106,6 +110,11 @@ function summariseSources(
   const entries = Object.entries(sources ?? {}).map(([ip, count]) => ({ ip, count, rank: sourceRank(severity, ip) }));
   entries.sort((x, y) => y.rank - x.rank || y.count - x.count || compare(x.ip, y.ip));
   return { distinct: entries.length, top: entries.slice(0, TOP_SOURCES).map(({ ip, count }) => ({ ip, count })) };
+}
+
+/** The hit's tags, when it is the first of the row's window (nothing counted in it yet). */
+function firstHitOf(row: Row, hit: Hit): { firstHitTags?: string[] } {
+  return row.alerted === 0 && row.suppressed === 0 ? { firstHitTags: [...(hit.tokenTags ?? [])] } : {};
 }
 
 export class ThrottleStore {
@@ -170,6 +179,7 @@ export class ThrottleStore {
         lastIncidentId: row.lastIncidentId,
         severity: row.maxSeveritySuppressed ?? row.maxSeverityAlerted,
         ...(tokenLevel ? { sources: summariseSources(row.sources, row.sourceSeverity) } : {}),
+        firstHitTags: row.firstHitTags,
       });
       // max_severity_alerted is kept: escalation is judged over the whole run.
       tx.update(alertThrottle)
@@ -183,6 +193,8 @@ export class ThrottleStore {
           lastSuppressedAt: null,
           sources: null,
           sourceSeverity: null,
+          // The reopened window has had no hit yet.
+          firstHitTags: [],
         })
         .where(key)
         .run();
@@ -249,6 +261,7 @@ export class ThrottleStore {
         lastIncidentId: hit.incidentId,
         sources,
         sourceSeverity,
+        ...firstHitOf(row, hit),
       })
       .where(rowKey(row.tokenId, row.sourceIp))
       .run();
@@ -272,6 +285,7 @@ export class ThrottleStore {
           maxSeverityAlerted: hit.severity,
           lastHitAt: hit.now,
           lastIncidentId: hit.incidentId,
+          firstHitTags: [...(hit.tokenTags ?? [])],
         })
         .run();
       return;
@@ -281,6 +295,7 @@ export class ThrottleStore {
         alerted: row.alerted + 1,
         maxSeverityAlerted: maxSeverity(row.maxSeverityAlerted, hit.severity),
         lastHitAt: hit.now,
+        ...firstHitOf(row, hit),
       })
       .where(rowKey(row.tokenId, row.sourceIp))
       .run();

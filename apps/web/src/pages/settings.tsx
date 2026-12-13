@@ -7,13 +7,15 @@ import {
   roleSchema,
   type Role,
 } from "@f0/deception-shared";
-import { api, type AuthKeyRow, type ServerStatus } from "../api.js";
+import { api, StepUpRequiredError, type AuthKeyRow, type ServerStatus } from "../api.js";
 import { usePoll } from "@/lib/use-poll";
 import { Can, useSession } from "@/lib/session";
+import { withStepUp } from "@/lib/step-up";
 import { localDateTime, timeAgo } from "@/lib/time";
 import { cn } from "@/lib/utils";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { useReveal } from "@/components/NewKeyReveal";
+import { useStepUp } from "@/components/StepUpDialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ConfirmButton } from "@/components/ConfirmButton";
@@ -63,6 +65,10 @@ function CreateKeyDialog({ onCreated }: { onCreated: () => void }) {
   const [busy, setBusy] = useState(false);
   /** The API's refusal, shown in the dialog (the form stays as it was). */
   const [refusal, setRefusal] = useState<string | null>(null);
+  // A new key is a bearer that is never asked, so a session that last
+  // confirmed its own key over 5 minutes ago is asked for it first (the API
+  // refuses the mint with step_up_required).
+  const stepUp = useStepUp("create_key");
 
   const days = parseDays(daysText);
   const effectiveRole: Role = firstKey ? "admin" : role;
@@ -85,7 +91,8 @@ function CreateKeyDialog({ onCreated }: { onCreated: () => void }) {
     setBusy(true);
     setRefusal(null);
     try {
-      const created = await api.createAuthKey(parsed.data);
+      const input = parsed.data;
+      const created = await withStepUp(() => api.createAuthKey(input), stepUp.ask);
       setOpen(false);
       reset();
       // The key is on screen before anything else can happen.
@@ -94,6 +101,10 @@ function CreateKeyDialog({ onCreated }: { onCreated: () => void }) {
       // request answers 401, so the list reloads with the new session.
       if (!firstKey) onCreated();
     } catch (err) {
+      if (err instanceof StepUpRequiredError) {
+        setRefusal("No key was created: your access key was not confirmed.");
+        return;
+      }
       // request() prefixes the status: "400: <the API's message>".
       setRefusal((err instanceof Error ? err.message : String(err)).replace(/^\d{3}: /, ""));
     } finally {
@@ -215,6 +226,9 @@ function CreateKeyDialog({ onCreated }: { onCreated: () => void }) {
           </form>
         </DialogContent>
       </Dialog>
+      {/* Beside the create dialog, not in it: React carries a portal's events up its own
+          tree, and the step-up form's submit must not reach this form's. */}
+      {stepUp.dialog}
     </>
   );
 }

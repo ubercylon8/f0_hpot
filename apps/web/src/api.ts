@@ -10,6 +10,11 @@ import {
   breadcrumbSchema,
   cloudDecoyStatusSchema,
   credentialRevealSchema,
+  incidentGroupPageSchema,
+  knownNetworkSchema,
+  suppressionChangeSchema,
+  suppressionSchema,
+  tokenListPageSchema,
   type AccessKeyCreateInput,
   type AccessKeyRow,
   type AgentInfo,
@@ -30,7 +35,12 @@ import {
   type DeliveryStatus,
   type HostWriteStatus,
   type Incident as IncidentShape,
+  type IncidentGroupPage,
   type IncidentSeverity,
+  type KnownNetwork,
+  type Suppression,
+  type SuppressionChange,
+  type TokenListPage,
   type MeResponse,
   type PipelineStatus,
   type RetentionStatus,
@@ -63,6 +73,19 @@ export class UnauthorizedError extends Error {
   constructor() {
     super("401: authentication required");
     this.name = "UnauthorizedError";
+  }
+}
+
+/**
+ * Thrown when a reveal is refused with 401 step_up_required: the session
+ * last confirmed its key more than 5 minutes ago. The session is still
+ * signed in, so the page asks for the key (lib/step-up.ts) rather than
+ * showing the sign-in screen.
+ */
+export class StepUpRequiredError extends Error {
+  constructor(message = "Confirm your access key to continue.") {
+    super(message);
+    this.name = "StepUpRequiredError";
   }
 }
 
@@ -103,6 +126,15 @@ export class ApiError extends Error {
   }
 }
 
+/**
+ * A failure in words for the page: the API's own message (`detail`, without
+ * the "400: " of `message`) for a refusal, the error's message otherwise.
+ */
+export function errorText(err: unknown): string {
+  if (err instanceof ApiError) return err.detail;
+  return err instanceof Error ? err.message : String(err);
+}
+
 let unauthorizedHandler: (() => void) | null = null;
 
 /** Registered once by the app: called whenever the API answers 401. */
@@ -131,6 +163,24 @@ export interface TokenRow {
    * never a secret; null for another type, absent from an older API.
    */
   cloud?: CloudDecoyStatus | null;
+  /** Sorted, each once; absent from an older API. */
+  tags?: string[];
+  /** Who answers for the token; null when none. */
+  owner?: string | null;
+  /** Where and how it was planted (never written into its files); null when none. */
+  placement?: string | null;
+  /** When it is due for review, UTC ISO; null when none. */
+  reviewAt?: string | null;
+  /** An active token whose review date has come. */
+  reviewDue?: boolean;
+}
+
+/** The organising fields a token create or edit takes; `""` or null clears owner and placement. */
+export interface TokenMetaFields {
+  tags?: string[];
+  owner?: string | null;
+  placement?: string | null;
+  reviewAt?: string | null;
 }
 
 export interface TokenFileRow {
@@ -193,6 +243,12 @@ export interface Incident {
    * drops a malformed one.
    */
   breadcrumb?: unknown;
+  /** The incident group it joined; null while ungrouped; absent from an older API. */
+  groupId?: IncidentShape["groupId"];
+  /** The suppression that held back its alert, with its reason; null when none. */
+  suppression?: IncidentShape["suppression"];
+  /** What is known about its source address (labels only); null when nothing. */
+  sourceLabels?: IncidentShape["sourceLabels"];
 }
 
 /** An incident's breadcrumb link, checked against the shared schema; null when there is none or it does not fit. */
@@ -387,6 +443,10 @@ async function response(path: string, init?: RequestInit): Promise<Response> {
     headers: init?.body ? { "content-type": "application/json" } : {},
   });
   if (res.status === 401) {
+    // A reveal refused for a step-up keeps the session: only that refusal
+    // is told apart, every other 401 ends at the sign-in screen.
+    const refusal = await stepUpRefusal(res);
+    if (refusal !== null) throw refusal;
     unauthorizedHandler?.();
     throw new UnauthorizedError();
   }
@@ -418,6 +478,20 @@ async function response(path: string, init?: RequestInit): Promise<Response> {
     );
   }
   return res;
+}
+
+/** The StepUpRequiredError a 401 answer carries, or null when it is another 401. */
+async function stepUpRefusal(res: Response): Promise<StepUpRequiredError | null> {
+  let body: { error?: unknown; message?: unknown };
+  try {
+    body = (await res.json()) as typeof body;
+  } catch {
+    return null;
+  }
+  if (body === null || typeof body !== "object" || body.error !== "step_up_required") return null;
+  return typeof body.message === "string" && body.message !== ""
+    ? new StepUpRequiredError(body.message)
+    : new StepUpRequiredError();
 }
 
 /**
@@ -462,6 +536,49 @@ export async function login(key: string): Promise<void> {
   throw new Error(`Sign-in refused (HTTP ${res.status})`);
 }
 
+/**
+ * Confirm this session's access key again, so it may reveal a secret for
+ * the next 5 minutes. The key is sent once, in the body, and kept nowhere.
+ * Throws with words for a key that is not the session's and for too many
+ * attempts; a session that has ended goes to the sign-in screen
+ * (UnauthorizedError).
+ */
+export async function stepUp(key: string): Promise<void> {
+  let res: Response;
+  try {
+    res = await fetch(`${BASE}/auth/step-up`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ key }),
+    });
+  } catch {
+    throw new Error("The server could not be reached. Check the connection and try again.");
+  }
+  if (res.ok) return;
+  let code: unknown = null;
+  try {
+    code = ((await res.json()) as { error?: unknown } | null)?.error ?? null;
+  } catch {
+    // Not JSON: told apart by its status alone.
+  }
+  if (res.status === 401 && code === "step_up_failed") {
+    throw new Error("That is not the key this session was signed in with.");
+  }
+  if (res.status === 401) {
+    unauthorizedHandler?.();
+    throw new UnauthorizedError();
+  }
+  if (res.status === 429) throw new Error("Too many attempts. Wait a minute and try again.");
+  if (res.status === 400) throw new Error("Enter the access key this session was signed in with.");
+  if (res.status === 403 && code === "cross_site") {
+    throw new Error("Request refused: it did not come from this console. Reload the page and try again.");
+  }
+  if (res.status === 502 || res.status === 503 || res.status === 504) {
+    throw new Error(`The server could not be reached (HTTP ${res.status}). Try again later.`);
+  }
+  throw new Error(`The key could not be confirmed (HTTP ${res.status}).`);
+}
+
 /** End the session: the API deletes it and clears the cookie. */
 export async function logout(): Promise<void> {
   const res = await fetch(`${BASE}/auth/logout`, { method: "POST" });
@@ -498,7 +615,8 @@ function attachmentName(disposition: string | null): string | null {
  * component's state, put in an address or logged. Answers the name it was
  * saved under. Throws ApiError (409 `not_armed`, `token_inactive`,
  * `gateway_origin_not_https`; 429; 500 `audit_unavailable`) or
- * ForbiddenError, as every request does.
+ * ForbiddenError, as every request does, and StepUpRequiredError when the
+ * session must confirm its key first (run it through withStepUp).
  */
 export async function downloadCloudFile(tokenId: string, which: "module" | "credentials"): Promise<string> {
   const res = await response(`/tokens/${encodeURIComponent(tokenId)}/cloud/${which}`, { cache: "no-store" });
@@ -512,14 +630,50 @@ export async function downloadCloudFile(tokenId: string, which: "module" | "cred
   return name;
 }
 
+/** `params` as a query string: a list repeats its name; empty values are left out. */
+function queryString(params: Record<string, string | readonly string[] | undefined>): string {
+  const q = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v === undefined) continue;
+    for (const one of typeof v === "string" ? [v] : v) if (one !== "") q.append(k, one);
+  }
+  const text = q.toString();
+  return text ? `?${text}` : "";
+}
+
+const knownNetworkListSchema = knownNetworkSchema.array();
+const suppressionListSchema = suppressionSchema.array();
+
 export const api = {
   getMe: () => request<MeResponse>("/auth/me"),
+  stepUp,
+  /** Every token, newest first (at most 5000): for pickers and the dashboard. The Tokens page reads listTokensPage. */
   listTokens: () => request<TokenRow[]>("/tokens"),
+  /**
+   * One page of the filtered token list (`type`, `status`, `tag` repeated,
+   * `owner`, `q`, `review`, `limit`, `cursor`), with the count under the
+   * filters. Throws ApiError 400 `bad_cursor` for a cursor the API did not give.
+   */
+  listTokensPage: async (query: Record<string, string | readonly string[]>): Promise<TokenListPage> =>
+    parsedAnswer(tokenListPageSchema, await request<unknown>(`/tokens${queryString(query)}`)),
+  /** Change a token's tags, owner, placement, review date or memo (tokens:write). */
+  patchTokenMeta: (id: string, patch: TokenMetaFields & { memo?: string | null }) =>
+    request<unknown>(`/tokens/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(patch) }),
+  /**
+   * Add and remove tags on many tokens at once (tokens:write). Throws
+   * ApiError 400 `too_many_tags` (its message names the tokens; nothing was
+   * changed) when a token would pass 16.
+   */
+  bulkTagTokens: (ids: string[], add: string[], remove: string[]) =>
+    request<{ ok: boolean; updated: number }>("/tokens/bulk-tags", {
+      method: "POST",
+      body: JSON.stringify({ ids, add, remove }),
+    }),
   getStats: () => request<DashboardStats>("/stats"),
-  createToken: (type: string, memo?: string, config: object = {}) =>
+  createToken: (type: string, memo?: string, config: object = {}, meta: TokenMetaFields = {}) =>
     request<TokenRow & { artifacts?: TokenArtifact[]; files?: TokenFileRow[] }>("/tokens", {
       method: "POST",
-      body: JSON.stringify({ type, memo, config }),
+      body: JSON.stringify({ type, memo, config, ...meta }),
     }),
   getToken: (id: string) => request<TokenDetail>(`/tokens/${id}`),
   deleteToken: (id: string, hard = false) =>
@@ -569,12 +723,81 @@ export const api = {
       body: JSON.stringify({ notes }),
     }),
   getIncident: (id: string) => request<Incident>(`/incidents/${id}`),
+  /** One page of incident groups, latest hit first (`limit` at most 200, `cursor`, and the incident list's filters). */
+  listIncidentGroups: async (query: Record<string, string | undefined>): Promise<IncidentGroupPage> =>
+    parsedAnswer(incidentGroupPageSchema, await request<unknown>(`/incident-groups${queryString(query)}`)),
+  /** Acknowledge a group's incidents received up to `through` (the time the page showed). */
+  ackIncidentGroup: (id: string, through: string) =>
+    request<{ ok: boolean; acknowledged: number; unacknowledgedCount: number }>(
+      `/incident-groups/${encodeURIComponent(id)}/ack`,
+      { method: "POST", body: JSON.stringify({ through }) },
+    ),
+  /** Acknowledge up to 200 groups' incidents received up to `through`. */
+  bulkAckIncidentGroups: (ids: string[], through: string) =>
+    request<{ ok: boolean; acknowledged: number }>("/incident-groups/bulk-ack", {
+      method: "POST",
+      body: JSON.stringify({ ids, through }),
+    }),
+  setIncidentGroupNotes: (id: string, notes: string | null) =>
+    request<{ ok: boolean }>(`/incident-groups/${encodeURIComponent(id)}/notes`, {
+      method: "PATCH",
+      body: JSON.stringify({ notes }),
+    }),
+  listKnownNetworks: async (): Promise<KnownNetwork[]> =>
+    parsedAnswer(knownNetworkListSchema, await request<unknown>("/known-networks")),
+  /** Name a network (channels:write). Throws ApiError 409 `cidr_exists`, `too_many_networks`; 400 with the parser's words. */
+  createKnownNetwork: async (input: { cidr: string; label: string; note?: string | null }): Promise<KnownNetwork> =>
+    parsedAnswer(knownNetworkSchema, await request<unknown>("/known-networks", { method: "POST", body: JSON.stringify(input) })),
+  updateKnownNetwork: async (
+    id: string,
+    patch: { cidr?: string; label?: string; note?: string | null },
+  ): Promise<KnownNetwork> =>
+    parsedAnswer(
+      knownNetworkSchema,
+      await request<unknown>(`/known-networks/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(patch) }),
+    ),
+  deleteKnownNetwork: (id: string) =>
+    request<{ ok: boolean }>(`/known-networks/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  /** The live suppressions (soonest to end first), then the others, newest first. */
+  listSuppressions: async (): Promise<Suppression[]> =>
+    parsedAnswer(suppressionListSchema, await request<unknown>("/suppressions")),
+  /**
+   * Create a suppression (channels:write); `announced` says whether a system
+   * alert told the channels. Throws ApiError with the API's words:
+   * `cidr_too_broad`, `window_invalid`, `window_too_long`, `start_too_late`,
+   * 409 `too_many_suppressions`.
+   */
+  createSuppression: async (input: {
+    cidr: string;
+    tokenTags: string[];
+    tokenTypes: string[];
+    startsAt?: string;
+    endsAt: string;
+    reason: string;
+  }): Promise<SuppressionChange> =>
+    parsedAnswer(suppressionChangeSchema, await request<unknown>("/suppressions", { method: "POST", body: JSON.stringify(input) })),
+  /** Edit a scheduled or active suppression; 409 `suppression_ended`, `suppression_started`, `suppression_unreadable`. */
+  updateSuppression: async (
+    id: string,
+    patch: { cidr?: string; tokenTags?: string[]; tokenTypes?: string[]; startsAt?: string; endsAt?: string; reason?: string },
+  ): Promise<SuppressionChange> =>
+    parsedAnswer(
+      suppressionChangeSchema,
+      await request<unknown>(`/suppressions/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(patch) }),
+    ),
+  /** End a suppression now; 409 `suppression_ended` when it already has. */
+  endSuppression: async (id: string): Promise<SuppressionChange> =>
+    parsedAnswer(
+      suppressionChangeSchema,
+      await request<unknown>(`/suppressions/${encodeURIComponent(id)}/end`, { method: "POST" }),
+    ),
   /**
    * The incident's captured values (audited). Throws ApiError: 410 when
    * every value has expired, 404 when nothing was captured (or no such
    * incident), 500 `secret_unreadable`, 429 past 30 a minute; ForbiddenError
-   * without `credentials:reveal`. The caller holds the values in component
-   * state only.
+   * without `credentials:reveal`; StepUpRequiredError when the session must
+   * confirm its key first (run it through withStepUp). The caller holds the
+   * values in component state only.
    */
   revealIncident: async (id: string): Promise<CredentialReveal> => {
     const parsed = credentialRevealSchema.safeParse(
@@ -612,7 +835,11 @@ export const api = {
     ),
   deleteEnrollmentToken: (id: string) =>
     request(`/enrollment-tokens/${id}`, { method: "DELETE" }),
-  /** Let one enrollment under this agent's hostname, within the hour, replace its key. */
+  /**
+   * Let one enrollment under this agent's hostname, within the hour, replace
+   * its key. A console session must confirm its key first (run it through
+   * withStepUp): the next enrollment receives the agent's breadcrumbs.
+   */
   allowReenroll: (agentId: string) =>
     request<{ reenrollUntil: string }>(`/agents/${agentId}/reenroll`, { method: "POST" }),
   patchAgent: (id: string, memo: string | null) =>

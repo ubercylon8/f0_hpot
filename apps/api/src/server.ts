@@ -18,6 +18,8 @@ import { registerEnrollmentRoutes } from "./routes/enrollment.js";
 import { registerAuditRoutes } from "./routes/audit.js";
 import { registerBreadcrumbRoutes } from "./routes/breadcrumbs.js";
 import { registerCloudRoutes } from "./routes/cloud.js";
+import { registerSourceRoutes } from "./routes/sources.js";
+import { registerIncidentGroupRoutes } from "./routes/incident-groups.js";
 import { recordAudit, registerAudit, SYSTEM_ACTOR } from "./audit.js";
 import { ChannelHealth } from "./alerts/health.js";
 import { GatewayMonitor } from "./alerts/gateway-monitor.js";
@@ -38,6 +40,8 @@ import { createGeoLookup } from "./geoip.js";
 import { closeDatabase, installShutdown } from "./shutdown.js";
 import { backfillVault } from "./vault.js";
 import { retentionConfig, RetentionSweep } from "./retention.js";
+import { ReviewDueJob } from "./review-due.js";
+import { groupUngrouped } from "./triage/groups.js";
 import {
   AGENT_INCIDENT_LIMIT,
   DEFAULT_LIMIT,
@@ -121,8 +125,17 @@ export function buildServer(
   // before anything touches the database.
   const retention = retentionStatusSchema.parse(retentionConfig(process.env));
   const dbPath = opts.dbPath ?? process.env.F0_DB_PATH ?? "./f0_deception.db";
+  // Made before the database is opened, so the upgrade steps of migrate can
+  // say in the log what they are doing and how long they took.
+  const app = Fastify({
+    logger: opts.logStream ? { stream: opts.logStream } : true,
+    bodyLimit: 1024 * 1024,
+    // Name the proxy alone (never a network): see spec §4.2.
+    trustProxy: parseTrustedProxies(process.env.F0_TRUSTED_PROXIES),
+    clientErrorHandler,
+  });
   const db = createDb(dbPath);
-  migrate(db);
+  migrate(db, { info: (m) => app.log.info(m) });
   const authCtx = buildAuthContext();
   // Refuses (StartupError) to serve with no credentials unless F0_OPEN_MODE=1.
   assertStartable(db, authCtx);
@@ -138,13 +151,6 @@ export function buildServer(
   // here: initSealing has refused the start, and nothing was deleted.
   const breadcrumbKey = loadBreadcrumbKey(db, masterKeys.current, new Date(now()));
 
-  const app = Fastify({
-    logger: opts.logStream ? { stream: opts.logStream } : true,
-    bodyLimit: 1024 * 1024,
-    // Name the proxy alone (never a network): see spec §4.2.
-    trustProxy: parseTrustedProxies(process.env.F0_TRUSTED_PROXIES),
-    clientErrorHandler,
-  });
   // Before any route: breadcrumb passwords HMAC'd under another key (a
   // master-key rotation, a plaintext install given a key) are HMAC'd again
   // under this one, so a password planted before the change still matches.
@@ -299,14 +305,15 @@ export function buildServer(
   const gatewayMonitor = new GatewayMonitor(db, { maxAgeHours, now, onAlert: () => worker.nudge() });
   // Takes its start time now: silence is measured from it, not from before a restart.
   const agentMonitor = new AgentMonitor(db, { maxAgeHours, now, onAlert: () => worker.nudge() });
+  const reviewDue = new ReviewDueJob(db, { maxAgeHours, onAlert: () => worker.nudge() });
   const retentionSweep = new RetentionSweep(db, retention, {
     info: (m) => app.log.info(m),
     error: (m) => app.log.error(m),
   });
   // The one onTick hook: the vault backfill, the retention sweep, the
-  // pipeline sweep, the gateway check, the agent check and the channel
-  // health check are independent, so a throw from one must not skip the
-  // others.
+  // pipeline sweep, the gateway check, the agent check, the channel health
+  // check, the review-due check and the incident group repair are
+  // independent, so a throw from one must not skip the others.
   worker.setHooks({
     onTick: (t) => {
       try {
@@ -343,6 +350,19 @@ export function buildServer(
       } catch (err) {
         app.log.error({ err }, "channel health check failed");
       }
+      try {
+        // At most every 10 minutes (the first tick after a start runs it).
+        reviewDue.runIfDue(t);
+      } catch (err) {
+        app.log.error({ err }, "token review-due check failed");
+      }
+      try {
+        // Incidents whose group join failed at ingest, 500 a tick; with none
+        // it is one indexed read.
+        groupUngrouped(db, 500, { now: t, log: app.log });
+      } catch (err) {
+        app.log.error({ err }, "incident group repair failed");
+      }
     },
   });
   worker.setHooks({
@@ -371,6 +391,8 @@ export function buildServer(
     registerAuditRoutes(app, db);
     registerBreadcrumbRoutes(app, db, sealer, breadcrumbKey, now);
     registerCloudRoutes(app, db, sealer, now);
+    registerSourceRoutes(app, db, { maxAgeHours, onAlert: () => worker.nudge() }, now);
+    registerIncidentGroupRoutes(app, db, now);
     registerStatsRoutes(app, db);
     registerStatusRoutes(app, {
       geoEnabled: geo.enabled,

@@ -17,6 +17,10 @@ import { hashEquals } from "./secret-compare.js";
  * key's role and expiry on every request, and deleting a key deletes its
  * sessions (ON DELETE CASCADE). An admin-token session holds only while
  * F0_ADMIN_TOKEN still hashes to the value stored with it.
+ *
+ * Signing in confirms the key; POST /auth/step-up confirms it again
+ * (confirmSession). A reveal from a session whose last confirmation is
+ * older than STEP_UP_WINDOW_MS is refused until it does (route-access.ts).
  */
 
 export const SESSION_COOKIE = "f0_session";
@@ -76,12 +80,15 @@ export function openSession(
 ): { value: string; expiresAt: string } {
   const value = randomBytes(32).toString("base64url");
   const expiresAt = new Date(now + SESSION_TTL_MS).toISOString();
+  const createdAt = new Date(now).toISOString();
   db.insert(sessions)
     .values({
       idHash: sha256Hex(value),
       keyId: "keyId" in who ? who.keyId : null,
       adminTokenHash: "adminTokenHash" in who ? who.adminTokenHash : null,
-      createdAt: new Date(now).toISOString(),
+      createdAt,
+      // Signing in is a confirmation of the key.
+      confirmedAt: createdAt,
       expiresAt,
       sourceIp: meta.ip,
       userAgent: meta.userAgent?.slice(0, MAX_USER_AGENT) ?? null,
@@ -95,7 +102,7 @@ export function findSession(
   db: Db,
   value: string,
   now: number,
-): { keyId: string | null; adminTokenHash: string | null; expiresAt: string } | null {
+): { keyId: string | null; adminTokenHash: string | null; expiresAt: string; confirmedAt: string | null } | null {
   if (value.length === 0) return null;
   const hash = sha256Hex(value);
   const row = db
@@ -104,6 +111,7 @@ export function findSession(
       keyId: sessions.keyId,
       adminTokenHash: sessions.adminTokenHash,
       expiresAt: sessions.expiresAt,
+      confirmedAt: sessions.confirmedAt,
     })
     .from(sessions)
     .where(eq(sessions.idHash, hash))
@@ -111,7 +119,21 @@ export function findSession(
   if (!row || !hashEquals(row.idHash, hash)) return null;
   const expiresAt = Date.parse(row.expiresAt);
   if (!Number.isFinite(expiresAt) || now >= expiresAt) return null;
-  return { keyId: row.keyId, adminTokenHash: row.adminTokenHash, expiresAt: row.expiresAt };
+  return { keyId: row.keyId, adminTokenHash: row.adminTokenHash, expiresAt: row.expiresAt, confirmedAt: row.confirmedAt };
+}
+
+/**
+ * Record that the live session a cookie value names has just confirmed its
+ * key (step-up). False when there is no such live session.
+ */
+export function confirmSession(db: Db, value: string, now: number): boolean {
+  if (findSession(db, value, now) === null) return false;
+  const result = db
+    .update(sessions)
+    .set({ confirmedAt: new Date(now).toISOString() })
+    .where(eq(sessions.idHash, sha256Hex(value)))
+    .run();
+  return result.changes > 0;
 }
 
 /** Delete the session a cookie value names, if any. */

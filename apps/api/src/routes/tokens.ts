@@ -1,4 +1,4 @@
-import { eq, desc, asc, sql, and, like, inArray, type SQL } from "drizzle-orm";
+import { eq, desc, asc, sql, and, inArray, isNull, isNotNull, type SQL } from "drizzle-orm";
 import QRCode from "qrcode";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
@@ -7,11 +7,17 @@ import {
   tokenStatusSchema,
   incidentSeveritySchema,
   eventIdSchema,
+  incidentGroupIdSchema,
   reportedEventSchema,
   incidentBreadcrumbSchema,
   TOKEN_ID_MAX_LENGTH,
   CLOUD_TOKEN_PROVIDER,
-  type CloudDecoyStatus,
+  MAX_TOKEN_TAGS,
+  normalizeTags,
+  tokenBulkTagsSchema,
+  tokenListQuerySchema,
+  tokenMetaInputSchema,
+  tokenPatchSchema,
   type CloudSecretVerdict,
   type IncidentBreadcrumb,
   type IncidentSeverity,
@@ -22,7 +28,6 @@ import {
   cloudEventRecorded,
   cloudSecretVerdict,
   cloudStatus,
-  cloudStatuses,
   deleteCloudDecoy,
   recordCloudEvent,
 } from "../cloud/store.js";
@@ -39,14 +44,22 @@ import {
   agents,
   agentSensors,
   agentTokens,
+  pipelineState,
+  suppressions,
 } from "../db/schema.js";
+import { systemAlertLimitKey } from "../alerts/health.js";
 import { hostLabel } from "../alerts/render.js";
 import { forgetDecoyHash } from "../decoy-files.js";
 import { CLOUD_REFUSAL_MESSAGES } from "./cloud.js";
+import { BadCursorError, cloudOf, containsPattern, listTokensLegacy, listTokensPage, storedTags, tokenMetaOf } from "../token-list.js";
 import { newId, newTokenId } from "../ids.js";
+import { loadSourceIndex, sourceLabelsFor } from "../triage/networks.js";
+import { acknowledgeIncidents, groupSourceKey, joinGroup } from "../triage/groups.js";
+import { matchSuppression } from "../triage/suppressions.js";
+import { tagChangeAnnouncement, tagsInUse } from "../triage/tag-changes.js";
 import type { AlertPipeline } from "../alerts/pipeline.js";
 import type { AgentMonitor } from "../alerts/agent-monitor.js";
-import { actorOf, RefusalAudit, recordAudit } from "../audit.js";
+import { actorLabel, actorOf, RefusalAudit, recordAudit } from "../audit.js";
 import { resolveEventTime } from "../ingest/event-time.js";
 import { extractSourceIp, type GeoLookup } from "../geoip.js";
 import type { Sealer } from "../sealing.js";
@@ -80,6 +93,11 @@ const IMAGE_CONTENT_TYPES = new Set([
 /** Agents remembered as told that their `critical` was recorded as `high`. */
 const MAX_TOLD_CRITICAL = 4096;
 
+/** A failed group join at ingest is logged at most once in this long. */
+const GROUP_JOIN_WARN_INTERVAL_MS = 60_000;
+/** A failed suppression lookup at ingest is logged at most once in this long. */
+const SUPPRESSION_LOOKUP_WARN_INTERVAL_MS = 60_000;
+
 export function registerTokenRoutes(
   app: FastifyInstance,
   db: Db,
@@ -97,6 +115,7 @@ export function registerTokenRoutes(
           memo: z.string().max(500).optional(),
           config: z.record(z.string(), z.unknown()).optional(),
         })
+        .extend(tokenMetaInputSchema.shape)
         .safeParse(request.body);
       if (!parsed.success) {
         return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
@@ -121,18 +140,22 @@ export function registerTokenRoutes(
 
       const id = newTokenId();
       const createdAt = new Date().toISOString();
-      db.insert(tokens)
-        .values({
-          id,
-          type: def.id,
-          memo: parsed.data.memo ?? null,
-          status: "active",
-          config: configResult.data,
-          createdAt,
-        })
-        .run();
+      const row: typeof tokens.$inferSelect = {
+        id,
+        type: def.id,
+        memo: parsed.data.memo ?? null,
+        status: "active",
+        config: configResult.data,
+        createdAt,
+        tags: parsed.data.tags ?? [],
+        owner: parsed.data.owner ?? null,
+        placement: parsed.data.placement ?? null,
+        reviewAt: parsed.data.reviewAt ?? null,
+        reviewAlertedFor: null,
+      };
+      db.insert(tokens).values(row).run();
       request.audit.target = { type: "token", id };
-      request.audit.detail = { type: def.id };
+      request.audit.detail = { type: def.id, tags: row.tags };
 
       const ctx = generateContextFor(id, configResult.data);
       const artifacts = def.generate(ctx);
@@ -208,21 +231,30 @@ export function registerTokenRoutes(
           .all(),
         createdAt,
         hitCount: 0,
+        ...tokenMetaOf(row, now()),
       });
       });
 
-  app.get("/api/v1/tokens", { config: { permission: "read" } }, async () => {
-    const rows = db.select().from(tokens).orderBy(desc(tokens.createdAt)).all();
-    const cloud = cloudStatuses(db);
-    return rows.map((row) => ({
-      ...row,
-      cloud: cloudOf(row.type, cloud.get(row.id) ?? null),
-      hitCount: db
-        .select({ count: sql<number>`count(*)` })
-        .from(incidents)
-        .where(eq(incidents.tokenId, row.id))
-        .get()?.count ?? 0,
-    }));
+  // Without any query parameter, the answer older consoles and MCP read: a
+  // bare array of the newest TOKEN_LIST_LEGACY_CAP tokens, x-total-count
+  // every token. With any, a filtered page (tokenListPageSchema).
+  app.get("/api/v1/tokens", { config: { permission: "read" } }, async (request, reply) => {
+    const raw = (request.query ?? {}) as Record<string, unknown>;
+    if (Object.keys(raw).length === 0) {
+      const { rows, total } = listTokensLegacy(db, now());
+      reply.header("x-total-count", String(total));
+      return rows;
+    }
+    const parsed = tokenListQuerySchema.safeParse(raw);
+    if (!parsed.success) {
+      return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
+    }
+    try {
+      return listTokensPage(db, parsed.data, now());
+    } catch (err) {
+      if (!(err instanceof BadCursorError)) throw err;
+      return reply.code(400).send({ error: "bad_cursor", message: err.message });
+    }
   });
 
   app.get("/api/v1/tokens/:id", { config: { permission: "read" } }, async (request, reply) => {
@@ -252,7 +284,15 @@ export function registerTokenRoutes(
       .from(tokenFiles)
       .where(eq(tokenFiles.tokenId, id))
       .all();
-    return { ...row, hitCount, artifacts, files, cloud: cloudOf(row.type, cloudStatus(db, id)) };
+    const { reviewAlertedFor: _alerted, ...fields } = row;
+    return {
+      ...fields,
+      ...tokenMetaOf(row, now()),
+      hitCount,
+      artifacts,
+      files,
+      cloud: cloudOf(row.type, cloudStatus(db, id)),
+    };
   });
 
   // Bulk revoke/hard-delete for the console's selection toolbar.
@@ -306,6 +346,62 @@ export function registerTokenRoutes(
     return reply.send({ ok: true, updated: present });
   });
 
+  // Add and remove tags on up to TOKEN_BULK_TAGS_MAX_IDS tokens, in one
+  // transaction: ids that name no token are skipped; when any token would
+  // end with more than MAX_TOKEN_TAGS tags nothing changes.
+  app.post("/api/v1/tokens/bulk-tags", { config: { permission: "tokens:write", audit: "token.bulk_tags" } }, async (request, reply) => {
+    const parsed = tokenBulkTagsSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
+    }
+    const { ids, add, remove } = parsed.data;
+    const actor = actorLabel(request.principal ?? null);
+    const outcome = db.transaction((tx) => {
+      const stored = new Map(
+        tx
+          .select({ id: tokens.id, tags: tokens.tags })
+          .from(tokens)
+          .where(inArray(tokens.id, ids))
+          .all()
+          .map((r) => [r.id, storedTags(r.tags)]),
+      );
+      const changes: { id: string; before: string[]; tags: string[] }[] = [];
+      const over: string[] = [];
+      for (const id of new Set(ids)) {
+        const before = stored.get(id);
+        if (before === undefined) continue;
+        const after = normalizeTags([...before.filter((t) => !remove.includes(t)), ...add]);
+        if (after.length > MAX_TOKEN_TAGS) over.push(id);
+        else if (after.join(",") !== before.join(",")) changes.push({ id, before, tags: after });
+      }
+      if (over.length > 0) return { over, changed: [], announced: false };
+      // One announcement for the whole request when a tag that a live
+      // suppression or an enabled channel reads moved (triage/tag-changes.ts).
+      const announcement = tagChangeAnnouncement(
+        changes.map((c) => ({ before: c.before, after: c.tags })),
+        tagsInUse(tx, new Date(now()).toISOString()),
+        actor,
+      );
+      const announced =
+        announcement !== null && pipeline.announce(tx, { code: "token_tags_changed", severity: "high", ...announcement });
+      for (const c of changes) tx.update(tokens).set({ tags: c.tags }).where(eq(tokens.id, c.id)).run();
+      return { over, changed: changes.map((c) => c.id), announced };
+    });
+    if (outcome.announced) pipeline.afterCommit();
+    if (outcome.over.length > 0) {
+      const named = outcome.over.slice(0, 20);
+      request.audit.detail = { error: "too_many_tags", tokens: named };
+      return reply.code(400).send({
+        error: "too_many_tags",
+        message: `${outcome.over.length} token(s) would have more than ${MAX_TOKEN_TAGS} tags (${named.join(", ")}); nothing was changed`,
+        tokens: named,
+      });
+    }
+    // The first 20 tokens that changed are named, so a retag can be traced and undone.
+    request.audit.detail = { count: ids.length, add, remove, updated: outcome.changed.length, tokens: outcome.changed.slice(0, 20) };
+    return reply.send({ ok: true, updated: outcome.changed.length });
+  });
+
   app.delete("/api/v1/tokens/:id", { config: { permission: "tokens:write", audit: "token.delete" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
     // ?hard=true deletes the token, its files, and its incident history;
@@ -356,21 +452,48 @@ export function registerTokenRoutes(
     return reply.send({ ok: true });
   });
 
-  // Operator memo edit (status changes use the dedicated route above).
+  // Operator edit of the memo and the metadata, each field alone or
+  // together (status changes use the dedicated route above). The audit row
+  // names the fields that changed and the tag diff, never a field's text.
   app.patch("/api/v1/tokens/:id", { config: { permission: "tokens:write", audit: "token.update" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
-    const parsed = z
-      .object({ memo: z.string().max(500).nullable() })
-      .safeParse(request.body);
+    const parsed = tokenPatchSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
     }
-    const result = db
-      .update(tokens)
-      .set({ memo: parsed.data.memo })
-      .where(eq(tokens.id, id))
-      .run();
-    if (result.changes === 0) return reply.notFound("token not found");
+    const patch = parsed.data;
+    const row = db.select().from(tokens).where(eq(tokens.id, id)).get();
+    if (!row) return reply.notFound("token not found");
+    request.audit.target = { type: "token", id };
+    const before = { ...row, tags: storedTags(row.tags) };
+    const set: Partial<Pick<typeof tokens.$inferInsert, "memo" | "tags" | "owner" | "placement" | "reviewAt">> = {};
+    if (patch.memo !== undefined) set.memo = patch.memo;
+    if (patch.tags !== undefined) set.tags = patch.tags;
+    if (patch.owner !== undefined) set.owner = patch.owner;
+    if (patch.placement !== undefined) set.placement = patch.placement;
+    if (patch.reviewAt !== undefined) set.reviewAt = patch.reviewAt;
+    const fields = (["memo", "tags", "owner", "placement", "reviewAt"] as const).filter(
+      (f) => set[f] !== undefined && JSON.stringify(set[f]) !== JSON.stringify(before[f]),
+    );
+    const tagsAfter = set.tags ?? before.tags;
+    const actor = actorLabel(request.principal ?? null);
+    const announced = db.transaction((tx) => {
+      // Announced when a tag a live suppression or an enabled channel reads moved (triage/tag-changes.ts).
+      const announcement =
+        set.tags === undefined
+          ? null
+          : tagChangeAnnouncement([{ before: before.tags, after: tagsAfter }], tagsInUse(tx, new Date(now()).toISOString()), actor);
+      const told =
+        announcement !== null && pipeline.announce(tx, { code: "token_tags_changed", severity: "high", ...announcement });
+      tx.update(tokens).set(set).where(eq(tokens.id, id)).run();
+      return told;
+    });
+    if (announced) pipeline.afterCommit();
+    request.audit.detail = {
+      fields,
+      tagsAdded: tagsAfter.filter((t) => !before.tags.includes(t)),
+      tagsRemoved: before.tags.filter((t) => !tagsAfter.includes(t)),
+    };
     return reply.send({ ok: true });
   });
 
@@ -477,6 +600,9 @@ export function registerTokenRoutes(
         // Substring match against the event JSON (path, UA, DNS name...),
         // never against a captured credential (searchableEvent).
         q: z.string().max(200).optional(),
+        group_id: incidentGroupIdSchema.optional(),
+        // Incidents a suppression held back the alert of: left out, or only those.
+        suppressed: z.enum(["exclude", "only"]).optional(),
       })
       .safeParse(request.query);
     if (!parsed.success) {
@@ -494,7 +620,10 @@ export function registerTokenRoutes(
     if (query.severity) conditions.push(eq(incidents.severity, query.severity));
     if (query.type) conditions.push(eq(tokens.type, query.type));
     if (query.token_id) conditions.push(eq(incidents.tokenId, query.token_id));
-    if (query.q) conditions.push(like(searchableEvent(), `%${query.q}%`));
+    if (query.q) conditions.push(sql`${searchableEvent()} LIKE ${containsPattern(query.q)} ESCAPE '\\'`);
+    if (query.group_id) conditions.push(eq(incidents.groupId, query.group_id));
+    if (query.suppressed === "exclude") conditions.push(isNull(incidents.suppressedBy));
+    if (query.suppressed === "only") conditions.push(isNotNull(incidents.suppressedBy));
     let stmt = db
       .select({
         id: incidents.id,
@@ -510,18 +639,29 @@ export function registerTokenRoutes(
         notes: incidents.notes,
         agentId: incidents.agentId,
         breadcrumb: incidents.breadcrumb,
+        groupId: incidents.groupId,
+        suppressedBy: incidents.suppressedBy,
+        suppressionId: suppressions.id,
+        suppressionReason: suppressions.reason,
       })
       .from(incidents)
       .innerJoin(tokens, eq(incidents.tokenId, tokens.id))
+      .leftJoin(suppressions, eq(suppressions.id, incidents.suppressedBy))
       .orderBy(desc(incidents.seenAt))
       .limit(query.limit)
       .$dynamic();
     if (conditions.length > 0) {
       stmt = stmt.where(and(...conditions));
     }
-    return stmt
-      .all()
-      .map((row) => ({ ...row, event: redactStored(row.event), breadcrumb: storedBreadcrumb(row.breadcrumb, row.id, request.log) }));
+    // Source labels are found as the rows are read, once per request.
+    const sources = loadSourceIndex(db, { now: now(), log: request.log });
+    return stmt.all().map(({ suppressionId, suppressionReason, ...row }) => ({
+      ...row,
+      suppression: suppressionOf(suppressionId, suppressionReason),
+      event: redactStored(row.event),
+      breadcrumb: storedBreadcrumb(row.breadcrumb, row.id, request.log),
+      sourceLabels: sourceLabelsFor(sources, row.sourceIp),
+    }));
   });
 
   app.get("/api/v1/incidents/:id", { config: { permission: "read" } }, async (request, reply) => {
@@ -542,16 +682,21 @@ export function registerTokenRoutes(
         throttled: incidents.throttled,
         agentId: incidents.agentId,
         breadcrumb: incidents.breadcrumb,
+        groupId: incidents.groupId,
+        suppressedBy: incidents.suppressedBy,
+        suppressionId: suppressions.id,
+        suppressionReason: suppressions.reason,
         agentHostname: agents.hostname,
         agentFound: agents.id,
       })
       .from(incidents)
       .innerJoin(tokens, eq(incidents.tokenId, tokens.id))
       .leftJoin(agents, eq(agents.id, incidents.agentId))
+      .leftJoin(suppressions, eq(suppressions.id, incidents.suppressedBy))
       .where(eq(incidents.id, id))
       .get();
     if (!row) return reply.notFound("incident not found");
-    const { agentHostname, agentFound, ...incident } = row;
+    const { agentHostname, agentFound, suppressionId, suppressionReason, ...incident } = row;
     // The reporting agent while its record exists; the id alone stays on
     // the incident after the agent is revoked.
     const agent = agentFound !== null ? { id: agentFound, hostname: agentHostname } : null;
@@ -578,8 +723,10 @@ export function registerTokenRoutes(
       .map((d) => ({ ...d, channelLabel: d.channelLabel ?? d.channelKind }));
     return {
       ...incident,
+      suppression: suppressionOf(suppressionId, suppressionReason),
       event: redactStored(incident.event),
       breadcrumb: storedBreadcrumb(incident.breadcrumb, incident.id, request.log),
+      sourceLabels: sourceLabelsFor(loadSourceIndex(db, { now: now(), log: request.log }), incident.sourceIp),
       agent,
       alerts: deliveries,
     };
@@ -589,12 +736,14 @@ export function registerTokenRoutes(
   // per principal on top of the global per-address limit; the reply is
   // never cached, and neither the audit row nor any log line holds a value.
   // The audit row of a reveal is written before the values are sent, and a
-  // failure to write it is a 500 that sends none.
+  // failure to write it is a 500 that sends none. A console session must
+  // have confirmed its key within 5 minutes (stepUp, route-access.ts).
   // Shared with the breadcrumb reveal (reveal-limit.ts): one budget for all reveals.
   const revealLimit = revealLimiter(app);
   app.post(
     "/api/v1/incidents/:id/reveal",
-    { config: { permission: "credentials:reveal", audit: "credential.reveal" } },
+    // auditTarget: a refusal's row names the incident, as the reveal's own does.
+    { config: { permission: "credentials:reveal", audit: "credential.reveal", auditTarget: "incident", stepUp: true } },
     async (request, reply) => {
       reply.header("cache-control", "no-store");
       const { id } = request.params as { id: string };
@@ -666,14 +815,16 @@ export function registerTokenRoutes(
     return reply.send({ ok: true });
   });
 
+  // Acknowledging keeps each group's unacknowledged count with its
+  // incidents (triage/groups.ts); one already acknowledged is answered ok.
   app.patch("/api/v1/incidents/:id/ack", { config: { permission: "incidents:triage", audit: "incident.ack" } }, async (request, reply) => {
     const { id } = request.params as { id: string };
-    const result = db
-      .update(incidents)
-      .set({ acknowledged: true })
-      .where(eq(incidents.id, id))
-      .run();
-    if (result.changes === 0) return reply.notFound("incident not found");
+    const found = db.transaction((tx) => {
+      if (!tx.select({ id: incidents.id }).from(incidents).where(eq(incidents.id, id)).get()) return false;
+      acknowledgeIncidents(tx, [id]);
+      return true;
+    });
+    if (!found) return reply.notFound("incident not found");
     return reply.send({ ok: true });
   });
 
@@ -685,12 +836,9 @@ export function registerTokenRoutes(
     if (!parsed.success) {
       return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
     }
-    const result = db
-      .update(incidents)
-      .set({ acknowledged: true })
-      .where(inArray(incidents.id, parsed.data.ids))
-      .run();
-    return reply.send({ ok: true, updated: result.changes });
+    // `updated`: the incidents this call acknowledged (not those already acknowledged).
+    const updated = db.transaction((tx) => acknowledgeIncidents(tx, parsed.data.ids));
+    return reply.send({ ok: true, updated });
   });
 
   app.get("/api/v1/tokens/:id/internal-config", { config: { scope: "internal" } }, async (request, reply) => {
@@ -754,10 +902,12 @@ export function registerTokenRoutes(
       .orderBy(desc(incidents.seenAt))
       .limit(200)
       .all();
+    const sources = loadSourceIndex(db, { now: now(), log: request.log });
     return rows.map(({ breadcrumbId: _id, ...row }) => ({
       ...row,
       event: redactStored(row.event),
       breadcrumb: storedBreadcrumb(row.breadcrumb, row.id, request.log),
+      sourceLabels: sourceLabelsFor(sources, row.sourceIp),
     }));
   });
 
@@ -768,6 +918,33 @@ export function registerTokenRoutes(
   // `high`: one line per agent per process. Bounded: past the cap it starts
   // over, and an agent may be named again.
   const toldCritical = new Set<string>();
+  // A failed group join is logged at most once a minute, by the error's
+  // class: the message of a database error may quote a value.
+  let groupJoinWarnedAt: number | null = null;
+  // A failed suppression lookup likewise: the incident then alerts as it would have.
+  let suppressionWarnedAt: number | null = null;
+  const suppressionLookupFailed = (log: { warn: (obj: object, msg: string) => void }, err: unknown, at: number) => {
+    if (
+      suppressionWarnedAt !== null &&
+      at >= suppressionWarnedAt &&
+      at - suppressionWarnedAt < SUPPRESSION_LOOKUP_WARN_INTERVAL_MS
+    ) {
+      return;
+    }
+    suppressionWarnedAt = at;
+    log.warn(
+      { errorClass: err instanceof Error ? err.constructor.name : typeof err },
+      "the suppression lookup failed for an incident; it is treated as not suppressed and alerts",
+    );
+  };
+  const groupJoinFailed = (log: { warn: (obj: object, msg: string) => void }, err: unknown, at: number) => {
+    if (groupJoinWarnedAt !== null && at >= groupJoinWarnedAt && at - groupJoinWarnedAt < GROUP_JOIN_WARN_INTERVAL_MS) return;
+    groupJoinWarnedAt = at;
+    log.warn(
+      { errorClass: err instanceof Error ? err.constructor.name : typeof err },
+      "an incident could not join its group; it is recorded ungrouped, and a worker tick groups it",
+    );
+  };
   app.post(
     "/api/v1/incidents",
     {
@@ -1009,26 +1186,79 @@ export function registerTokenRoutes(
             seen.id = cloudEventRecorded(tx, token.id, eventKey);
             if (seen.id !== null) return;
           }
-          const { throttled } = pipeline.recordIncident(tx, {
-            incidentId,
-            tokenId: token.id,
-            tokenType: token.type,
-            severity,
-            sourceIp,
-            seenAt: eventTime,
-            receivedAt: receivedAt.toISOString(),
-            event: storedEvent,
-            // Names the host whose agent reported it: an event an agent
-            // made up must not pass for a gateway hit with those told.
-            ...(agentId !== null ? { agent: { id: agentId, hostname: principal?.label ?? agentId } } : {}),
-            ...(link !== null ? { breadcrumb: link } : {}),
-            // Past the throttle once per token and source an hour, up to a ceiling (alerts/pipeline.ts).
-            ...(keyUsed ? { keyUsed: true } : {}),
-          });
+          // A suppression holds back the alert, never the incident: a
+          // suppressed incident is recorded and grouped (unacknowledged) but
+          // never reaches the throttle, a digest or any channel. The severity
+          // is final here (a password proof included), and a critical one is
+          // never suppressed. A lookup that fails means "not suppressed".
+          let suppressedBy: string | null = null;
+          try {
+            suppressedBy =
+              matchSuppression(tx, {
+                sourceIp,
+                tokenTags: storedTags(token.tags),
+                tokenType: token.type,
+                severity,
+                at: receivedAt.toISOString(),
+              })?.id ?? null;
+          } catch (err) {
+            // An error that ended the transaction itself (SQLITE_FULL,
+            // IOERR, NOMEM, INTERRUPT) is not a failed lookup: what follows
+            // would be written outside it. It fails the request (no row).
+            if (!(db as unknown as { $client: { inTransaction: boolean } }).$client.inTransaction) throw err;
+            suppressionLookupFailed(request.log, err, now());
+          }
+          // A suppressed incident is not throttled: it never reached the throttle.
+          let throttled = false;
+          if (suppressedBy === null) {
+            ({ throttled } = pipeline.recordIncident(tx, {
+              incidentId,
+              tokenId: token.id,
+              tokenType: token.type,
+              tokenTags: storedTags(token.tags),
+              severity,
+              sourceIp,
+              seenAt: eventTime,
+              receivedAt: receivedAt.toISOString(),
+              event: storedEvent,
+              // Names the host whose agent reported it: an event an agent
+              // made up must not pass for a gateway hit with those told.
+              ...(agentId !== null ? { agent: { id: agentId, hostname: principal?.label ?? agentId } } : {}),
+              ...(link !== null ? { breadcrumb: link } : {}),
+              // Past the throttle once per token and source an hour, up to a ceiling (alerts/pipeline.ts).
+              ...(keyUsed ? { keyUsed: true } : {}),
+            }));
+          }
           // An agent's event on a cloud breadcrumb's reference token: its
           // sensor watches only a file it planted, so the file was written,
           // and the cloud token stays held (breadcrumbs/store.ts, write_state).
           if (agentId !== null) noteBreadcrumbTriggered(tx, token.id, agentId);
+          // The incident's group, in a savepoint: a join that throws is
+          // rolled back alone and the incident is recorded ungrouped, for a
+          // worker tick to place (groupUngrouped). Grouping never costs an
+          // incident or its alert.
+          let groupId: string | null = null;
+          try {
+            groupId = tx.transaction((sp) =>
+              joinGroup(sp, {
+                incidentId,
+                tokenId: token.id,
+                sourceKey: groupSourceKey(sourceIp, agentId),
+                seenAt: eventTime,
+                receivedAt: receivedAt.toISOString(),
+                severity,
+                acknowledged: false,
+                suppressed: suppressedBy !== null,
+              }),
+            );
+          } catch (err) {
+            // An error that ended the transaction itself (SQLITE_FULL,
+            // IOERR, NOMEM, INTERRUPT, RAISE(ROLLBACK)) is no failed join:
+            // the incident would be written outside it, without its alert.
+            // It fails the request, with nothing written; the sender retries.
+            if (!(db as unknown as { $client: { inTransaction: boolean } }).$client.inTransaction) throw err;
+            groupJoinFailed(request.log, err, now());
+          }
           tx.insert(incidents)
             .values({
               id: incidentId,
@@ -1044,6 +1274,8 @@ export function registerTokenRoutes(
               agentId,
               breadcrumb: link,
               breadcrumbId: link?.id ?? null,
+              groupId,
+              suppressedBy,
             })
             .run();
           if (eventKey !== null) recordCloudEvent(tx, token.id, eventKey, incidentId);
@@ -1080,6 +1312,11 @@ export function registerTokenRoutes(
       return reply.code(201).send({ id: incidentId });
     },
   );
+}
+
+/** An incident's suppression as the read shapes give it (a left join on `suppressed_by`): null when none. */
+function suppressionOf(id: string | null, reason: string | null): { id: string; reason: string } | null {
+  return id !== null && reason !== null ? { id, reason } : null;
 }
 
 /** Incidents whose unreadable link was logged already (storedBreadcrumb). */
@@ -1175,11 +1412,13 @@ function watchedRefusal(watched: Map<string, { id: string; hostname: string }[]>
 
 /**
  * Hard delete: token + its files + its incident history + its throttle
- * state. Alerts already in the outbox are snapshots and are still delivered.
+ * state + its review-due alert's hourly limit. Alerts already in the outbox
+ * are snapshots and are still delivered.
  */
 function hardDeleteToken(db: Db, id: string): void {
   db.delete(incidents).where(eq(incidents.tokenId, id)).run();
   db.delete(alertThrottle).where(eq(alertThrottle.tokenId, id)).run();
+  db.delete(pipelineState).where(eq(pipelineState.key, systemAlertLimitKey("token_review_due", id))).run();
   db.delete(tokenFiles).where(eq(tokenFiles.tokenId, id)).run();
   // A cloud decoy's secrets go with its token, and so does the key in the
   // stored file of every (final) cloud breadcrumb that carried it.
@@ -1187,16 +1426,6 @@ function hardDeleteToken(db: Db, id: string): void {
   clearCloudBreadcrumbFiles(db, id);
   db.delete(tokens).where(eq(tokens.id, id)).run();
   forgetDecoyHash(id);
-}
-
-/**
- * A token's cloud decoy as its answers carry it: for the two cloud types its
- * stored status (`stored`), or not armed when it has none yet (no module
- * fetched, no key pasted back); null for every other type. No secret.
- */
-function cloudOf(type: string, stored: CloudDecoyStatus | null): CloudDecoyStatus | null {
-  if (!isCloudTokenType(type)) return null;
-  return stored ?? { provider: CLOUD_TOKEN_PROVIDER[type], state: "not_armed", keyId: null, armedAt: null, breadcrumbId: null };
 }
 
 export function generateContextFor(tokenId: string, config: Record<string, unknown>) {

@@ -613,7 +613,8 @@ describe("channel health", () => {
       expect((await patchA(true)).statusCode).toBe(200);
       expect(s.channel(s.chA)).toMatchObject({ failingSince: null, failureCount: 0, lastError: null });
       await s.tickAfter(2 * HOUR);
-      expect(s.codesFor(s.chB)).toEqual(["channel_failing"]);
+      // Turning it off is announced (channel_changed); no recovery follows.
+      expect(s.codesFor(s.chB)).toEqual(["channel_failing", "channel_changed"]);
     }));
 
   it("deleting a channel deletes its system-alert state", () =>

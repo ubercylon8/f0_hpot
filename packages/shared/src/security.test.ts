@@ -18,6 +18,7 @@ import {
   credentialRevealSchema,
   PLACEHOLDER_SECRET_PREFIX,
   placeholderSecretRefusal,
+  STEP_UP_WINDOW_MS,
   type Role,
 } from "./index.js";
 
@@ -37,7 +38,27 @@ describe("vocabulary", () => {
   it("names the captured credential fields", () =>
     expect([...CAPTURED_CREDENTIAL_FIELDS]).toEqual(["password", "hashcat"]));
 
-  it("has 58 audit actions", () => expect(auditActionSchema.options).toHaveLength(58));
+  it("has 70 audit actions", () => expect(auditActionSchema.options).toHaveLength(70));
+
+  it("lists the organisation, triage and step-up actions", () => {
+    for (const action of [
+      "token.bulk_tags",
+      "incident_group.ack",
+      "incident_group.bulk_ack",
+      "incident_group.notes",
+      "known_network.create",
+      "known_network.update",
+      "known_network.delete",
+      "suppression.create",
+      "suppression.update",
+      "suppression.end",
+      "auth.step_up",
+      "auth.step_up_failed",
+    ]) {
+      expect(auditActionSchema.safeParse(action).success, action).toBe(true);
+    }
+    expect(STEP_UP_WINDOW_MS).toBe(5 * 60_000);
+  });
 
   it("the three cloud audit actions are listed", () => {
     for (const action of ["token.cloud_module", "token.cloud_arm", "token.cloud_credentials"]) {
@@ -95,6 +116,13 @@ describe("vocabulary", () => {
     expect(
       agentInfoSchema.safeParse({ ...agent, sensors: [{ ...sensor, undelivered: [{ name: "a", reason: "lost" }] }] }).success,
     ).toBe(false);
+  });
+
+  it("carries an agent's last heartbeat address, optional for an older API", () => {
+    const agent = { id: "agt_1", hostname: "h", platform: "linux", version: "1", status: "online", lastSeenAt: "2026-12-12T00:00:00.000Z", sensors: [] };
+    expect(agentInfoSchema.parse(agent).lastSourceIp).toBeUndefined();
+    expect(agentInfoSchema.parse({ ...agent, lastSourceIp: null }).lastSourceIp).toBeNull();
+    expect(agentInfoSchema.parse({ ...agent, lastSourceIp: "198.51.100.7" }).lastSourceIp).toBe("198.51.100.7");
   });
 
   it("knows the five agent alert codes", () => {

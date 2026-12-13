@@ -24,7 +24,9 @@ import path from "node:path";
 import { guard, killTree, makeTempDir } from "./stack.mjs";
 import {
   CONSOLE,
+  KEY,
   agentHeartbeat,
+  answerStepUp,
   apiJson,
   assignSensor,
   builtConsoleUnderCsp,
@@ -262,7 +264,14 @@ try {
     await drawer.getByText(/within one hour/).waitFor();
     await drawer.getByText(/did not expect/).waitFor();
     await drawer.getByRole("button", { name: "confirm allow re-enrollment", exact: true }).click();
-    await page.waitForSelector("text=re-enrollment allowed for one hour");
+    // A session that last confirmed its key over 5 minutes ago is asked for it first.
+    const allowed = page.waitForSelector("text=re-enrollment allowed for one hour");
+    const asked = await Promise.race([
+      page.getByTestId("step-up-dialog").waitFor({ state: "visible" }).then(() => true, () => false),
+      allowed.then(() => false),
+    ]);
+    if (asked) await answerStepUp(page, KEY, 1000);
+    await allowed;
     if (!(await trigger.evaluate((el) => el === document.activeElement))) {
       throw new Error("focus did not return to the trigger after success");
     }

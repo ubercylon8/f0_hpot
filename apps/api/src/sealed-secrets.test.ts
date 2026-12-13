@@ -84,6 +84,8 @@ const UNAVAILABLE = "stored secret could not be opened";
 interface Sent {
   kind: string;
   config: Record<string, unknown>;
+  /** The alert's own kind: a channel edit may announce itself to the others. */
+  alert: string;
 }
 
 let dir = "";
@@ -107,8 +109,8 @@ afterEach(async () => {
 });
 
 const recordingSender = (kind: string): AlertSender => ({
-  async send(config) {
-    sent.push({ kind, config });
+  async send(config, alert) {
+    sent.push({ kind, config, alert: alert.kind });
   },
 });
 const senders = {
@@ -339,7 +341,9 @@ describe("sealed signing keys, certificates and channel secrets", () => {
     }
     enqueueTo(db, [s.channels.webhook]);
     await worker.tick();
-    expect(sent.map((x) => x.config["secret"])).toEqual([s.S1]);
+    // The url edit was announced to the other channels (channel_changed).
+    expect(sent.filter((x) => x.alert === "incident").map((x) => x.config["secret"])).toEqual([s.S1]);
+    expect(sent.filter((x) => x.alert === "system").map((x) => x.kind).sort()).toEqual(["elasticsearch", "email"]);
 
     const S4 = secret("hook");
     const res = await app.inject({

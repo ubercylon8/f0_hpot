@@ -185,7 +185,8 @@ function recordFirst(request: FastifyRequest, reply: FastifyReply, what: string)
  *   declared (the auth hook checks it first), and `tokens:write` as well,
  *   checked here before anything else. They are limited per principal
  *   together with the reveals, never cached, and their audit row is written
- *   before they are sent.
+ *   before they are sent. A console session must have confirmed its key
+ *   within 5 minutes (stepUp, route-access.ts).
  * - Every route writes its audit row, naming the token and the provider,
  *   never a secret.
  * - A revoked token is refused (409 token_inactive): revoking ends its use.
@@ -258,7 +259,7 @@ export function registerCloudRoutes(app: FastifyInstance, db: Db, sealer: Sealer
   // secret), the same text on every fetch after.
   app.get(
     "/api/v1/tokens/:id/cloud/module",
-    { config: { permission: "credentials:reveal", audit: "token.cloud_module" } },
+    { config: { permission: "credentials:reveal", audit: "token.cloud_module", stepUp: true } },
     async (request, reply) => {
       reply.header("cache-control", "no-store");
       request.audit.target = { type: "token", id: idParam(request) };
@@ -325,7 +326,7 @@ export function registerCloudRoutes(app: FastifyInstance, db: Db, sealer: Sealer
   // The armed key's credentials file.
   app.get(
     "/api/v1/tokens/:id/cloud/credentials",
-    { config: { permission: "credentials:reveal", audit: "token.cloud_credentials" } },
+    { config: { permission: "credentials:reveal", audit: "token.cloud_credentials", stepUp: true } },
     async (request, reply) => {
       reply.header("cache-control", "no-store");
       request.audit.target = { type: "token", id: idParam(request) };

@@ -13,6 +13,30 @@ import {
   dashboardStatsSchema,
   alertChannelFilterSchema,
   alertPayloadSchema,
+  tokenTagsSchema,
+  tokenPatchSchema,
+  tokenBulkTagsSchema,
+  tokenListQuerySchema,
+  tokenListPageSchema,
+  isReviewDue,
+  TOKEN_LIST_LEGACY_CAP,
+  parseCidr,
+  parseAddress,
+  canonicalAddress,
+  cidrContains,
+  cidrSchema,
+  sourceLabelsSchema,
+  SOURCE_LABEL_AGENT_MAX_AGE_MS,
+  incidentSchema,
+  incidentGroupSchema,
+  incidentGroupsQuerySchema,
+  knownNetworkInputSchema,
+  suppressionInputSchema,
+  suppressionStateOf,
+  suppressionWindowError,
+  cidrTooBroad,
+  INCIDENT_GROUP_WINDOW_MS,
+  STEP_UP_WINDOW_MS,
 } from "./index.js";
 
 describe("triggerEventSchema", () => {
@@ -188,5 +212,60 @@ describe("incident severities", () => {
     expect(Object.keys(dashboardStatsSchema.shape.unackedBySeverity.shape).sort()).toEqual(
       [...incidentSeveritySchema.options].sort(),
     );
+  });
+});
+
+describe("organisation and triage exports", () => {
+  it("are reachable from the package root", () => {
+    for (const schema of [
+      tokenTagsSchema,
+      tokenPatchSchema,
+      tokenBulkTagsSchema,
+      tokenListQuerySchema,
+      tokenListPageSchema,
+      cidrSchema,
+      sourceLabelsSchema,
+      incidentGroupSchema,
+      incidentGroupsQuerySchema,
+      knownNetworkInputSchema,
+      suppressionInputSchema,
+    ]) {
+      expect(typeof schema.safeParse).toBe("function");
+    }
+    for (const fn of [isReviewDue, parseCidr, parseAddress, canonicalAddress, cidrContains, suppressionStateOf, suppressionWindowError, cidrTooBroad]) {
+      expect(typeof fn).toBe("function");
+    }
+    expect([TOKEN_LIST_LEGACY_CAP, INCIDENT_GROUP_WINDOW_MS, STEP_UP_WINDOW_MS]).toEqual([5000, 86_400_000, 300_000]);
+  });
+
+  it("an incident takes its group, suppression and source labels, each optional", () => {
+    const incident = {
+      id: "inc_1",
+      tokenId: "abcdefabcdef",
+      tokenType: "web_bug",
+      severity: "low",
+      acknowledged: false,
+      event: { kind: "http", tokenHint: "abcdefabcdef", timestamp: "2026-12-12T00:00:00.000Z", sourceIp: "198.51.100.7" },
+      seenAt: "2026-12-12T00:00:00.000Z",
+    };
+    expect(incidentSchema.safeParse(incident).success).toBe(true);
+    expect(
+      incidentSchema.safeParse({
+        ...incident,
+        groupId: "grp_abc123def456",
+        suppressedBy: "sup_1",
+        suppression: { id: "sup_1", reason: "scanner" },
+        sourceLabels: { network: { id: "net_1", cidr: "198.51.100.0/24", label: "scanner" }, agents: [], agentsMore: 0 },
+      }).success,
+    ).toBe(true);
+    const seen = "2026-12-12T00:00:00.000Z";
+    const six = Array.from({ length: 6 }, (_, i) => ({ id: `agt_${i}`, hostname: `h${i}`, lastSeenAt: seen }));
+    expect(sourceLabelsSchema.safeParse({ network: null, agents: six.slice(0, 5), agentsMore: 1 }).success).toBe(true);
+    expect(sourceLabelsSchema.safeParse({ network: null, agents: six, agentsMore: 0 }).success).toBe(false);
+    // An agent is named with the time of its last heartbeat.
+    expect(
+      sourceLabelsSchema.safeParse({ network: null, agents: [{ id: "agt_1", hostname: "h1" }], agentsMore: 0 }).success,
+    ).toBe(false);
+    expect(SOURCE_LABEL_AGENT_MAX_AGE_MS).toBe(7 * 86_400_000);
   });
 });

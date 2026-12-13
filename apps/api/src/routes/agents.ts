@@ -3,6 +3,7 @@ import { and, asc, desc, eq, gt, inArray, sql } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import {
+  canonicalAddress,
   checkHostPath,
   cloudRefusalSchema,
   FILE_SERVING_SENSOR_KINDS,
@@ -591,9 +592,11 @@ export function registerAgentRoutes(
   // hold their passwords: opening it for such an agent is a reveal, and
   // asks for credentials:reveal as well. The audit row names those
   // breadcrumbs; a plant waits until the window closes (routes/breadcrumbs.ts).
+  // A console session is asked to confirm its key first (stepUp), for any
+  // agent: a window left open is how a delivered breadcrumb would be taken.
   app.post(
     "/api/v1/agents/:id/reenroll",
-    { config: { permission: "agents:write", audit: "agent.reenroll_open" } },
+    { config: { permission: "agents:write", audit: "agent.reenroll_open", stepUp: true } },
     async (request, reply) => {
       const { id } = request.params as { id: string };
       if (!db.select({ id: agents.id }).from(agents).where(eq(agents.id, id)).get()) return reply.notFound("agent not found");
@@ -697,6 +700,9 @@ export function registerAgentRoutes(
           // Every beat replaces it: a beat without one (an agent downgraded
           // to a release before host-write records) clears it to null.
           hostWrites: storedHostWrites(body.data.host_writes),
+          // Where this beat came from (F0_TRUSTED_PROXIES decides
+          // request.ip): read only for incidents' source labels.
+          lastSourceIp: canonicalAddress(request.ip),
         })
         .where(eq(agents.id, agent.id))
         .run();
@@ -955,6 +961,7 @@ export function registerAgentRoutes(
         lastSeenAt: agents.lastSeenAt,
         reenrollUntil: agents.reenrollUntil,
         hostWrites: agents.hostWrites,
+        lastSourceIp: agents.lastSourceIp,
       })
       .from(agents)
       .all();

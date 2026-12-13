@@ -152,6 +152,8 @@ describe("login and the cookie", () => {
       keyId: k.id,
       adminTokenHash: null,
       createdAt: new Date(T0).toISOString(),
+      // Signing in confirms the key (step-up, route-access.ts).
+      confirmedAt: new Date(T0).toISOString(),
       expiresAt: new Date(T0 + 12 * HOUR).toISOString(),
       sourceIp: "127.0.0.1",
     });

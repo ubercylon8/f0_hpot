@@ -504,11 +504,13 @@ describe("alert pipeline", () => {
           .filter((d) => d.channelId === id)
           .map((d) => d.status);
       expect(byChannel(chA)).toEqual(["cancelled", "cancelled"]);
-      expect(byChannel(chB)).toEqual(["pending", "pending"]);
+      // B's two incidents, and the announcement that A was turned off (channel_changed).
+      expect(byChannel(chB)).toEqual(["pending", "pending", "pending"]);
 
       await s.worker.tick();
       await s.worker.tick();
-      expect(s.calls.map((c) => c.url)).toEqual([URL_B, URL_B]);
+      await s.worker.tick();
+      expect(s.calls.map((c) => c.url)).toEqual([URL_B, URL_B, URL_B]);
     } finally {
       await s.app.close();
     }

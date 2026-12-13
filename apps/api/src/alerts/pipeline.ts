@@ -2,7 +2,7 @@
  * Copyright 2026 The f0_hpot Authors
  * SPDX-License-Identifier: Apache-2.0
  */
-import type { IncidentBreadcrumb, IncidentSeverity, TriggerEvent } from "@f0/deception-shared";
+import { normalizeTags, type IncidentBreadcrumb, type IncidentSeverity, type TriggerEvent } from "@f0/deception-shared";
 import { isIP } from "node:net";
 import { and, eq, gte, sql } from "drizzle-orm";
 import type { Db } from "../db/index.js";
@@ -10,6 +10,7 @@ import { alertChannels, incidents, tokens } from "../db/schema.js";
 import { openChannelConfig, SECRET_UNAVAILABLE } from "../sealed-columns.js";
 import { SealError, type Sealer } from "../sealing.js";
 import { redactEvent, redactStored } from "../vault.js";
+import { raiseSystemAlert, type SystemAlert } from "./health.js";
 import { enqueueAlert, type DbOrTx } from "./outbox.js";
 import { channelsFor } from "./routing.js";
 import { senders as defaultSenders } from "./senders.js";
@@ -22,6 +23,8 @@ export interface IncidentAlert {
   incidentId: string;
   tokenId: string;
   tokenType: string;
+  /** The token's tags, for routing only (`filter.tags`); the payload carries none. */
+  tokenTags: readonly string[];
   severity: IncidentSeverity;
   sourceIp: string | null;
   seenAt: string;
@@ -226,13 +229,20 @@ export class AlertPipeline {
       severity: inc.severity,
       incidentId: inc.incidentId,
       now,
+      tokenTags: inc.tokenTags,
       force:
         (inc.breadcrumb?.match === "password" && !breadcrumbAlertedRecently(tx, inc.tokenId, inc.breadcrumb.id, now)) ||
         (inc.keyUsed === true && keyUsedForced(tx, inc.tokenId, inc.sourceIp, now)),
     });
     const channelIds = channelsFor(
       tx,
-      { kind: "incident", severity: inc.severity, tokenType: inc.tokenType, tokenId: inc.tokenId },
+      {
+        kind: "incident",
+        severity: inc.severity,
+        tokenType: inc.tokenType,
+        tokenId: inc.tokenId,
+        tokenTags: inc.tokenTags,
+      },
       { throttleAllowed: alert },
     );
     if (channelIds.length > 0) {
@@ -272,6 +282,17 @@ export class AlertPipeline {
   /** Call once the ingest transaction has committed. */
   afterCommit(): void {
     this.worker.nudge();
+  }
+
+  /**
+   * Announces one change an operator made (a channel narrowed, routing tags
+   * moved): a system alert through `tx`, exempt from the hourly limit, to
+   * every enabled channel that takes system alerts as `tx` reads them now,
+   * but `excludeChannelId`. Returns whether one was enqueued (false: no
+   * channel takes it). Call `afterCommit` once `tx` has committed.
+   */
+  announce(tx: DbOrTx, a: Pick<SystemAlert, "code" | "subject" | "message" | "severity" | "excludeChannelId">): boolean {
+    return raiseSystemAlert(tx, { ...a, exempt: true }, new Date(this.now()), this.opts.maxAgeHours) !== null;
   }
 
   /**
@@ -337,18 +358,27 @@ export class AlertPipeline {
 
   /**
    * One `digest` alert. Its legacy fields describe the latest suppressed
-   * incident; a token that no longer exists gets no digest.
+   * incident; a token that no longer exists gets no digest. It is routed by
+   * the token's tags at the window's first hit together with its tags when
+   * the window closes, so a re-tag in between neither keeps it from the
+   * channels the run's first alert reached nor drops it.
    */
   private enqueueDigest(tx: DbOrTx, spec: DigestSpec, now: number): void {
     const token = tx
-      .select({ type: tokens.type })
+      .select({ type: tokens.type, tags: tokens.tags })
       .from(tokens)
       .where(eq(tokens.id, spec.tokenId))
       .get();
     if (!token) return;
     const channelIds = channelsFor(
       tx,
-      { kind: "digest", severity: spec.severity, tokenType: token.type, tokenId: spec.tokenId },
+      {
+        kind: "digest",
+        severity: spec.severity,
+        tokenType: token.type,
+        tokenId: spec.tokenId,
+        tokenTags: normalizeTags([...token.tags, ...spec.firstHitTags]),
+      },
       { throttleAllowed: true },
     );
     if (channelIds.length === 0) return;

@@ -6,8 +6,10 @@ import { incidentBreadcrumbSentence } from "@f0/deception-shared";
 import {
   api,
   ApiError,
+  errorText,
   ForbiddenError,
   incidentBreadcrumbOf,
+  StepUpRequiredError,
   type CapturedEntry,
   type Incident,
   type IncidentAlert,
@@ -15,20 +17,24 @@ import {
 } from "../api.js";
 import { usePoll } from "@/lib/use-poll";
 import { Can, useSession } from "@/lib/session";
-import { capturedEntries, capturedLine, geoLabel, geoTitle, incidentSummary } from "@/lib/incident";
+import { alertStatusLines, capturedEntries, capturedLine, geoLabel, geoTitle, incidentSummary } from "@/lib/incident";
 import { cloudIncidentWords, type CloudIncidentWords } from "@/lib/cloud";
 import { InertText, inertString } from "@/lib/inert-text";
 import { SEVERITIES_HIGHEST_FIRST } from "@/lib/severity";
+import { withStepUp } from "@/lib/step-up";
+import { sourceLabelAgentLines, sourceLabelText } from "@/lib/triage";
 import { clockTimeSec, formatDuration } from "@/lib/time";
 import { TOKEN_TYPES } from "@/lib/token-types";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { ClampedText } from "@/components/ClampedText";
 import { CLIPBOARD_STILL_HOLDS, RevealedValue } from "@/components/RevealedValue";
 import { SeverityBadge } from "@/components/SeverityBadge";
+import { useStepUp } from "@/components/StepUpDialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { Switch } from "@/components/ui/switch";
 import {
   Select,
   SelectContent,
@@ -39,6 +45,7 @@ import {
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
+import { IncidentGroupsView, SuppressedBadge, type IncidentFilters } from "./incidents/groups.js";
 
 function NotesEditor({ incident, onSaved }: { incident: Incident; onSaved: () => void }) {
   const [value, setValue] = useState(incident.notes ?? "");
@@ -64,7 +71,7 @@ function NotesEditor({ incident, onSaved }: { incident: Incident; onSaved: () =>
               .then(onSaved)
               .then(() => toast.success("Notes saved"))
               .catch((err: unknown) =>
-                toast.error(err instanceof Error ? err.message : String(err)),
+                toast.error(errorText(err)),
               )
               .finally(() => setBusy(false));
           }}
@@ -117,7 +124,7 @@ function useIncidentDetail(id: string): { detail: Incident | null; failed: strin
           }
         })
         .catch((err: unknown) => {
-          if (live) setFailed(err instanceof Error ? err.message : String(err));
+          if (live) setFailed(errorText(err));
         });
     void load();
     const t = setInterval(() => void load(), 15_000);
@@ -151,12 +158,12 @@ function AlertsBlock({
             <InertText value={alertLine(a)} />
           </div>
         ))}
-      {detail?.throttled && (
-        <div>suppressed by throttle on throttled channels · counted in a digest</div>
-      )}
-      {detail && alerts.length === 0 && !detail.throttled && (
-        <div>no alert on record: no channel took it, or its delivery records were swept</div>
-      )}
+      {detail &&
+        alertStatusLines(detail, alerts.length).map((line) => (
+          <div key={line} className="wrap-anywhere">
+            <InertText value={line} />
+          </div>
+        ))}
       {delayMs > 60_000 && (
         <div>
           Happened {clockTimeSec(incident.seenAt)} · received {clockTimeSec(incident.receivedAt)}{" "}
@@ -199,6 +206,9 @@ function ReporterLine({ incident, detail }: { incident: Incident; detail: Incide
 
 /** What a failed Reveal means, in words; `allExpired` when the API said 410. */
 function revealFailure(err: unknown): { message: string; allExpired?: true } {
+  if (err instanceof StepUpRequiredError) {
+    return { message: "Nothing was revealed: your access key was not confirmed." };
+  }
   if (err instanceof ForbiddenError) {
     return { message: "Your role does not allow revealing captured credentials." };
   }
@@ -228,7 +238,7 @@ function revealFailure(err: unknown): { message: string; allExpired?: true } {
       return { message: "Too many reveals: at most 30 a minute. Wait a minute and try again." };
     }
   }
-  return { message: `Reveal failed: ${err instanceof Error ? err.message : String(err)}` };
+  return { message: `Reveal failed: ${errorText(err)}` };
 }
 
 /**
@@ -267,12 +277,14 @@ function CapturedBlock({ incident }: { incident: Incident }) {
   const isExpired = (e: CapturedEntry) => e.expired === true || expiredNow.has(e.name);
   const live = entries.filter((e) => !isExpired(e));
   const canReveal = can("credentials:reveal");
+  // A session that last confirmed its key over 5 minutes ago is asked for it.
+  const stepUp = useStepUp("reveal");
 
   async function reveal() {
     setBusy(true);
     setFailure(null);
     try {
-      const r = await api.revealIncident(incident.id);
+      const r = await withStepUp(() => api.revealIncident(incident.id), stepUp.ask);
       setRevealed(new Map(Object.entries(r.secrets)));
       if (r.expired && r.expired.length > 0) setExpiredNow(new Set([...expiredNow, ...r.expired]));
     } catch (err) {
@@ -353,6 +365,7 @@ function CapturedBlock({ incident }: { incident: Incident }) {
           {failure}
         </p>
       )}
+      {stepUp.dialog}
     </div>
   );
 }
@@ -483,8 +496,16 @@ function IncidentPanel({
   );
 }
 
+/** Which view the address asks for: `view=incidents`, or a link to one incident; the groups otherwise. */
+function viewOf(params: URLSearchParams): "groups" | "incidents" {
+  const v = params.get("view");
+  if (v === "incidents" || v === "groups") return v;
+  return params.get("expanded") !== null ? "incidents" : "groups";
+}
+
 export function IncidentsPage() {
   const [searchParams, setSearchParams] = useSearchParams();
+  const [view, setView] = useState<"groups" | "incidents">(() => viewOf(searchParams));
   // Deep-linkable filter state (dashboard widgets link here with params).
   const [severity, setSeverity] = useState(() => searchParams.get("severity") ?? "all");
   const [type, setType] = useState(() => searchParams.get("type") ?? "all");
@@ -492,40 +513,13 @@ export function IncidentsPage() {
   const [sourceIp, setSourceIp] = useState(() => searchParams.get("source_ip") ?? "");
   const [search, setSearch] = useState(() => searchParams.get("q") ?? "");
   const [q, setQ] = useState(() => searchParams.get("q") ?? "");
+  const [hideSuppressed, setHideSuppressed] = useState(() => searchParams.get("suppressed") === "exclude");
 
   // Debounce the free-text filter (server matches raw event JSON).
   useEffect(() => {
     const t = setTimeout(() => setQ(search.trim()), 300);
     return () => clearTimeout(t);
   }, [search]);
-
-  // The server caps at 500 and defaults to 200. The list used to send no
-  // limit at all and had no pagination, so past 200 incidents it silently
-  // truncated — the operator believed they were seeing everything.
-  const PAGE = 100;
-  const MAX_LIMIT = 500;
-  const [limit, setLimit] = useState(PAGE);
-
-  const { data: incidents, error, loading, reload } = usePoll<Incident[]>(() =>
-    api.listIncidents({
-      severity: severity === "all" ? undefined : severity,
-      type: type === "all" ? undefined : type,
-      acknowledged: acked === "all" ? undefined : acked,
-      source_ip: sourceIp || undefined,
-      q: q || undefined,
-      limit: String(limit),
-    }),
-  );
-
-  // Refetch immediately when a filter changes (the 15s interval continues).
-  useEffect(() => {
-    void reload();
-  }, [severity, type, acked, sourceIp, q, limit, reload]);
-
-  // A filter change starts a fresh page.
-  useEffect(() => {
-    setLimit(PAGE);
-  }, [severity, type, acked, sourceIp, q]);
 
   // Mirror the filters into the URL. They were read at mount but never
   // written back, so copying the address bar after changing a dropdown
@@ -536,62 +530,39 @@ export function IncidentsPage() {
       if (value === empty) next.delete(key);
       else next.set(key, value);
     };
+    sync("view", view, "groups");
     sync("severity", severity, "all");
     sync("type", type, "all");
     sync("acknowledged", acked, "all");
     sync("source_ip", sourceIp, "");
     sync("q", q, "");
+    sync("suppressed", view === "groups" && hideSuppressed ? "exclude" : "", "");
     if (next.toString() !== searchParams.toString()) {
       setSearchParams(next, { replace: true });
     }
-  }, [severity, type, acked, sourceIp, q, searchParams, setSearchParams]);
+  }, [view, severity, type, acked, sourceIp, q, hideSuppressed, searchParams, setSearchParams]);
 
-  const list = useMemo(() => incidents ?? [], [incidents]);
-  const [expanded, setExpanded] = useState<string | null>(
-    () => searchParams.get("expanded"),
-  );
-  const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
+  const filters: IncidentFilters = { severity, type, acked, sourceIp, q };
   const { can } = useSession();
   const canTriage = can("incidents:triage");
-
-  // Selection exists only to acknowledge in bulk.
-  const selectable = canTriage ? list.filter((i) => !i.acknowledged) : [];
-  const allSelected = selectable.length > 0 && selectable.every((i) => selected.has(i.id));
-
-  function toggleAll() {
-    setSelected(allSelected ? new Set() : new Set(selectable.map((i) => i.id)));
-  }
-
-  function toggleOne(id: string) {
-    const next = new Set(selected);
-    if (next.has(id)) next.delete(id);
-    else next.add(id);
-    setSelected(next);
-  }
-
-  async function bulkAck() {
-    const ids = [...selected];
-    try {
-      const r = await api.bulkAckIncidents(ids);
-      toast.success(`${r.updated} incident(s) acknowledged`);
-      setSelected(new Set());
-      void reload();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
-    }
-  }
 
   return (
     <section className="space-y-4">
       <PageHeader title="Incidents" description="Trigger events across tokens and sensors">
-        {canTriage && selected.size > 0 && (
-          <Button onClick={() => void bulkAck()}>
-            <CheckCheck className="h-4 w-4" />
-            ack {selected.size} selected
-          </Button>
-        )}
+        <div className="flex rounded-md border border-border p-0.5" role="group" aria-label="Show incidents as">
+          {(["groups", "incidents"] as const).map((v) => (
+            <Button
+              key={v}
+              size="sm"
+              variant={view === v ? "outline" : "ghost"}
+              aria-pressed={view === v}
+              onClick={() => setView(v)}
+            >
+              {v === "groups" ? "Groups" : "Single incidents"}
+            </Button>
+          ))}
+        </div>
       </PageHeader>
-      {error && <p className="text-sm text-danger">{error}</p>}
 
       <div className="flex flex-wrap items-center gap-3">
         <div className="relative min-w-56 flex-1">
@@ -640,12 +611,18 @@ export function IncidentsPage() {
             <SelectItem value="true">acknowledged</SelectItem>
           </SelectContent>
         </Select>
+        {view === "groups" && (
+          <label className="flex items-center gap-2 text-xs text-muted">
+            <Switch checked={hideSuppressed} onCheckedChange={setHideSuppressed} aria-label="hide suppressed" />
+            hide suppressed
+          </label>
+        )}
       </div>
 
       {sourceIp && (
         <div className="flex items-center gap-2">
-          <Badge variant="accent" className="gap-1.5">
-            ip: <InertText value={sourceIp} />
+          <Badge variant="accent" className="max-w-96 gap-1.5">
+            ip: <span className="truncate"><InertText value={sourceIp} /></span>
             <button
               className="cursor-pointer hover:text-foreground"
               title="clear IP filter"
@@ -660,6 +637,93 @@ export function IncidentsPage() {
               <X className="h-3 w-3" />
             </button>
           </Badge>
+        </div>
+      )}
+
+      {view === "groups" ? (
+        <IncidentGroupsView filters={filters} hideSuppressed={hideSuppressed} canTriage={canTriage} Panel={IncidentPanel} />
+      ) : (
+        <SingleIncidents filters={filters} canTriage={canTriage} />
+      )}
+    </section>
+  );
+}
+
+/** The single-incidents view: every incident under the filters, newest first. */
+function SingleIncidents({ filters, canTriage }: { filters: IncidentFilters; canTriage: boolean }) {
+  const [searchParams] = useSearchParams();
+  const { severity, type, acked, sourceIp, q } = filters;
+
+  // The server caps at 500 and defaults to 200. The list used to send no
+  // limit at all and had no pagination, so past 200 incidents it silently
+  // truncated — the operator believed they were seeing everything.
+  const PAGE = 100;
+  const MAX_LIMIT = 500;
+  const [limit, setLimit] = useState(PAGE);
+
+  const { data: incidents, error, loading, reload } = usePoll<Incident[]>(() =>
+    api.listIncidents({
+      severity: severity === "all" ? undefined : severity,
+      type: type === "all" ? undefined : type,
+      acknowledged: acked === "all" ? undefined : acked,
+      source_ip: sourceIp || undefined,
+      q: q || undefined,
+      limit: String(limit),
+    }),
+  );
+
+  // Refetch immediately when a filter changes (the 15s interval continues).
+  useEffect(() => {
+    void reload();
+  }, [severity, type, acked, sourceIp, q, limit, reload]);
+
+  // A filter change starts a fresh page.
+  useEffect(() => {
+    setLimit(PAGE);
+  }, [severity, type, acked, sourceIp, q]);
+
+  const list = useMemo(() => incidents ?? [], [incidents]);
+  const [expanded, setExpanded] = useState<string | null>(
+    () => searchParams.get("expanded"),
+  );
+  const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
+
+  // Selection exists only to acknowledge in bulk.
+  const selectable = canTriage ? list.filter((i) => !i.acknowledged) : [];
+  const allSelected = selectable.length > 0 && selectable.every((i) => selected.has(i.id));
+
+  function toggleAll() {
+    setSelected(allSelected ? new Set() : new Set(selectable.map((i) => i.id)));
+  }
+
+  function toggleOne(id: string) {
+    const next = new Set(selected);
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    setSelected(next);
+  }
+
+  async function bulkAck() {
+    const ids = [...selected];
+    try {
+      const r = await api.bulkAckIncidents(ids);
+      toast.success(`${r.updated} incident(s) acknowledged`);
+      setSelected(new Set());
+      void reload();
+    } catch (err) {
+      toast.error(errorText(err));
+    }
+  }
+
+  return (
+    <div className="space-y-4" data-testid="single-incidents">
+      {error && <p className="text-sm text-danger">{error}</p>}
+      {canTriage && selected.size > 0 && (
+        <div>
+          <Button onClick={() => void bulkAck()}>
+            <CheckCheck className="h-4 w-4" />
+            ack {selected.size} selected
+          </Button>
         </div>
       )}
 
@@ -729,6 +793,7 @@ export function IncidentsPage() {
                     const link = incidentBreadcrumbOf(i);
                     return link !== null ? <BreadcrumbMark link={link} /> : null;
                   })()}
+                  {i.suppression && <SuppressedBadge reason={i.suppression.reason} />}
                 </div>
                 <div className="mt-1.5 truncate text-sm text-foreground">
                   <InertText value={label} />
@@ -770,6 +835,20 @@ export function IncidentsPage() {
                   <InertText value={geoTitle(i)} />
                 </TooltipContent>
               </Tooltip>
+              {(() => {
+                const labels = sourceLabelText(i.sourceLabels);
+                if (labels === null) return null;
+                const seen = sourceLabelAgentLines(i.sourceLabels);
+                return (
+                  <span
+                    className="inline-block max-w-56 truncate align-bottom text-faint"
+                    title={seen.length > 0 ? inertString(seen.join("\n")) : undefined}
+                    data-testid="source-label"
+                  >
+                    <InertText value={labels} />
+                  </span>
+                );
+              })()}
               <span>{new Date(i.seenAt).toLocaleString()}</span>
               {!i.acknowledged && (
                 <Can permission="incidents:triage">
@@ -781,7 +860,7 @@ export function IncidentsPage() {
                         .ackIncident(i.id)
                         .then(() => void reload())
                         .catch((err: unknown) =>
-                          toast.error(err instanceof Error ? err.message : String(err)),
+                          toast.error(errorText(err)),
                         )
                     }
                   >
@@ -793,6 +872,6 @@ export function IncidentsPage() {
           </Card>
         );
       })}
-    </section>
+    </div>
   );
 }

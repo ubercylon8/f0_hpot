@@ -4,6 +4,7 @@ import Database from "better-sqlite3";
 import * as schema from "./schema.js";
 import { markLegacyBreakerDisabled } from "../alerts/health.js";
 import { backfillLabels } from "../alerts/routing.js";
+import { backfillIncidentGroups, type BackfillResult } from "../triage/groups.js";
 
 export type Db = BetterSQLite3Database<typeof schema>;
 
@@ -73,7 +74,12 @@ export function truncateWal(db: Db): boolean {
   return checkpoint !== undefined && checkpoint.busy === 0;
 }
 
-export function migrate(db: Db): void {
+/**
+ * Create or upgrade the schema; safe at every start. `log` hears about the
+ * steps that can take a while on a large database (the one-time grouping of
+ * stored incidents).
+ */
+export function migrate(db: Db, log: MigrateLog = SILENT): void {
   const client = (db as unknown as { $client: Database.Database }).$client;
   client.exec(`
     CREATE TABLE IF NOT EXISTS tokens (
@@ -317,6 +323,9 @@ export function migrate(db: Db): void {
     );
     CREATE INDEX IF NOT EXISTS sessions_expires_idx ON sessions (expires_at);
   `);
+  // When the session last confirmed its key (sign-in, step-up). A session
+  // open at the upgrade keeps null and is asked on its first reveal.
+  addColumnIfMissing(client, "sessions", "confirmed_at", "confirmed_at TEXT");
   addColumnIfMissing(client, "agents", "memo", "memo TEXT");
   // Who did what (audit.ts): insert-only; detail is JSON and never a secret.
   client.exec(`
@@ -549,7 +558,103 @@ export function migrate(db: Db): void {
     );
     CREATE UNIQUE INDEX IF NOT EXISTS cloud_event_keys_token_key_idx ON cloud_event_keys (token_id, event_key);
   `);
+  // A token's organising metadata (token-list.ts): tags (a JSON array,
+  // sorted and unique), owner, placement, the review date (UTC ISO) and the
+  // review date a review-due alert was raised for. The list is ordered and
+  // paged on (created_at, id); the review-due job reads only dated tokens.
+  addColumnIfMissing(client, "tokens", "tags", "tags TEXT NOT NULL DEFAULT '[]'");
+  addColumnIfMissing(client, "tokens", "owner", "owner TEXT");
+  addColumnIfMissing(client, "tokens", "placement", "placement TEXT");
+  addColumnIfMissing(client, "tokens", "review_at", "review_at TEXT");
+  addColumnIfMissing(client, "tokens", "review_alerted_for", "review_alerted_for TEXT");
+  client.exec(`
+    CREATE INDEX IF NOT EXISTS tokens_created_idx ON tokens (created_at, id);
+    CREATE INDEX IF NOT EXISTS tokens_review_idx ON tokens (review_at) WHERE review_at IS NOT NULL;
+  `);
+  // Known networks and each agent's last heartbeat address: the source
+  // labels incidents are read with (triage/networks.ts).
+  client.exec(`
+    CREATE TABLE IF NOT EXISTS known_networks (
+      id TEXT PRIMARY KEY,
+      cidr TEXT NOT NULL,
+      label TEXT NOT NULL,
+      note TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS known_networks_cidr_idx ON known_networks (cidr);
+  `);
+  addColumnIfMissing(client, "agents", "last_source_ip", "last_source_ip TEXT");
+  // The token's tags at a throttle window's first hit: its digest goes to the
+  // channels they select as well as those the tags at its close select
+  // (alerts/throttle.ts). A row from before reads as none.
+  addColumnIfMissing(client, "alert_throttle", "first_hit_tags", "first_hit_tags TEXT NOT NULL DEFAULT '[]'");
+  // Incident groups (triage/groups.ts) and the suppression that held back an
+  // incident's alert (null: none).
+  client.exec(`
+    CREATE TABLE IF NOT EXISTS incident_groups (
+      id TEXT PRIMARY KEY,
+      token_id TEXT NOT NULL REFERENCES tokens(id) ON DELETE CASCADE,
+      source_key TEXT NOT NULL,
+      first_seen_at TEXT NOT NULL,
+      last_seen_at TEXT NOT NULL,
+      first_received_at TEXT NOT NULL,
+      last_received_at TEXT NOT NULL,
+      count INTEGER NOT NULL,
+      max_severity TEXT NOT NULL,
+      unacknowledged_count INTEGER NOT NULL,
+      suppressed_count INTEGER NOT NULL DEFAULT 0,
+      last_incident_id TEXT NOT NULL,
+      notes TEXT
+    );
+    CREATE INDEX IF NOT EXISTS incident_groups_key_idx ON incident_groups (token_id, source_key, last_received_at);
+    CREATE INDEX IF NOT EXISTS incident_groups_recent_idx ON incident_groups (last_received_at, id);
+  `);
+  addColumnIfMissing(client, "incidents", "suppressed_by", "suppressed_by TEXT");
+  // The column gates the backfill, so both commit together: the incidents
+  // already stored are grouped once, at the upgrade that adds the column,
+  // and a crash part way leaves neither the column nor a group (the next
+  // start does it all again).
+  const backfilled = client.transaction((): BackfillResult | null =>
+    addColumnIfMissing(client, "incidents", "group_id", "group_id TEXT") ? backfillIncidentGroups(client, log) : null,
+  )();
+  client.exec(`
+    CREATE INDEX IF NOT EXISTS incidents_group_idx ON incidents (group_id, acknowledged);
+    CREATE INDEX IF NOT EXISTS incidents_ungrouped_idx ON incidents (received_at) WHERE group_id IS NULL;
+  `);
+  // Suppressions (triage/suppressions.ts): never deleted, ended; the live
+  // ones are read at every ingest. A group's suppressions are read through
+  // its suppressed incidents (routes/incident-groups.ts).
+  client.exec(`
+    CREATE TABLE IF NOT EXISTS suppressions (
+      id TEXT PRIMARY KEY,
+      cidr TEXT NOT NULL,
+      token_tags TEXT NOT NULL DEFAULT '[]',
+      token_types TEXT NOT NULL DEFAULT '[]',
+      starts_at TEXT NOT NULL,
+      ends_at TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      created_by TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      revision INTEGER NOT NULL DEFAULT 1,
+      ended_at TEXT,
+      ended_by TEXT
+    );
+    CREATE INDEX IF NOT EXISTS suppressions_live_idx ON suppressions (ends_at) WHERE ended_at IS NULL;
+    CREATE INDEX IF NOT EXISTS incidents_group_suppressed_idx ON incidents (group_id, suppressed_by) WHERE suppressed_by IS NOT NULL;
+  `);
+  // The backfill rewrote every incident row through the WAL: empty it
+  // (outside the transaction). A blocked checkpoint is left to SQLite's own.
+  if (backfilled !== null && backfilled.incidents > 0) truncateWal(db);
 }
+
+/** Where migrate says what a long upgrade step is doing. */
+export interface MigrateLog {
+  info(message: string): void;
+}
+
+const SILENT: MigrateLog = { info: () => {} };
 
 /**
  * Bind what agents were given before agent_tokens existed: the token each

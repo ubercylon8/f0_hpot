@@ -8,8 +8,20 @@
  * what it captured and which host reported it, revealed by an analyst and
  * gone again once the panel closes (and never in the page's storage), no
  * Reveal for an operator, and attacker text whose invisible characters show
- * as code points. Last, the BUILT console under the deployment's
- * Content-Security-Policy (see audit-ui.mjs).
+ * as code points. Then the BUILT console under the deployment's
+ * Content-Security-Policy (see audit-ui.mjs). These open the single view
+ * (`?view=incidents`).
+ *
+ * Then the groups view (the default): three hits from one address on one
+ * token are one group, expanded to its three; ack clears it and the next
+ * hit brings it back; a suppressed hit shows its reason and "hide
+ * suppressed" removes its group; a known network's label shows beside the
+ * source. A reveal refused for a step-up asks for the access key in a
+ * dialog (never back to sign-in), and the key typed is kept nowhere. Last,
+ * two sessions opened at the start and left past the 5-minute step-up
+ * window: a reveal asks for the key and shows the password, and creating an
+ * access key on Settings asks for it and creates the key. The suite waits
+ * for that window, so it runs at least five minutes.
  *
  *   pnpm --filter @f0/deception-web build      # for the CSP check
  *   F0_E2E_KEY=f0k_... node scripts/e2e/incidents-ui.mjs
@@ -17,7 +29,9 @@
 import { randomBytes } from "node:crypto";
 import {
   CONSOLE,
+  KEY,
   agentReport,
+  answerStepUp,
   apiJson,
   assignSensor,
   builtConsoleUnderCsp,
@@ -49,6 +63,19 @@ const IPA = `203.0.113.${IPO}`;
 const IPB = `203.0.113.${IPO + 1}`;
 const DELAYED_UA = `e2e-delayed-${RUN}`;
 const NOTE = `e2e triage note ${RUN}`;
+// The groups view: one token of this run (tagged with a tag of this run, the
+// only scope the suppression has), hit from IPG (inside a known network of
+// this run) and from IPS (inside a suppression of this run).
+const GROUP_UA = `e2e-group-${RUN}`;
+const GROUP_TAG = `e2e-grp-${RUN}`;
+const IPG_O = 10 + Math.floor(Math.random() * 200);
+const IPG = `198.51.100.${IPG_O}`;
+const IPS = `198.51.100.${IPG_O + 1}`;
+const NET_LABEL = `e2e scanners ${RUN}`;
+const SUPPRESS_REASON = `e2e lab scan ${RUN}`;
+/** How long a session's key confirmation lasts (the API's step-up window). */
+const STEP_UP_WINDOW_MS = 5 * 60_000;
+const STALE_KEY_LABEL = `e2e-stale-${RUN}`;
 // The agent-reported credential: a host of this run, a user only this run
 // sends, and a password made at run time (never a literal).
 const REPORTER = uniqueHostname("e2e-reporter");
@@ -152,7 +179,7 @@ async function incidentsAs(key, q) {
   const ctx = await signedInContext(browser, key);
   const p = await ctx.newPage();
   p.setDefaultTimeout(10_000);
-  await p.goto(`${CONSOLE}/incidents?q=${encodeURIComponent(q)}`);
+  await p.goto(`${CONSOLE}/incidents?view=incidents&q=${encodeURIComponent(q)}`);
   await p.waitForSelector("text=Trigger events across tokens and sensors");
   return p;
 }
@@ -224,6 +251,71 @@ function keptValues(p) {
   });
 }
 
+/** Whether `value` is anywhere the page keeps or shows: storage, the URL, the title, its markup or a field. */
+function pageHolds(p, value) {
+  return p.evaluate((v) => {
+    const all = [document.title, location.href, document.documentElement.outerHTML, document.body.innerText];
+    for (const el of document.querySelectorAll("input, textarea")) all.push(el.value);
+    for (const store of [localStorage, sessionStorage]) {
+      for (let n = 0; n < store.length; n++) {
+        const k = store.key(n);
+        if (k !== null) all.push(k, store.getItem(k) ?? "");
+      }
+    }
+    return all.some((s) => s.includes(v));
+  }, value);
+}
+
+/** The group card of the source `ip` (each card names its source once). */
+function groupCard(p, ip) {
+  return p.getByTestId("incident-group").filter({ hasText: ip });
+}
+
+/** Wait until `locator`'s text is `want`; else throw with what it reads. */
+async function textIs(locator, want, ms = 10_000) {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    const got = ((await locator.textContent().catch(() => null)) ?? "").trim();
+    if (got === want) return;
+    if (Date.now() > deadline) throw new Error(`reads "${got}", not "${want}"`);
+    await new Promise((r) => setTimeout(r, 250));
+  }
+}
+
+/**
+ * The groups view's fixtures: a token tagged GROUP_TAG, a known network
+ * naming IPG, a suppression of IPS on GROUP_TAG's tokens (both through the
+ * API), three hits from IPG and one from IPS. Answers what to remove after.
+ */
+/** What seedGroups made, filled in as it goes: the finally block removes each one made, even when a later step failed. */
+const seededGroups = { tokenId: null, networkId: null, suppressionId: null };
+
+async function seedGroups() {
+  const token = await apiJson("/api/v1/tokens", {
+    method: "POST",
+    body: JSON.stringify({ type: "web_bug", memo: "e2e incidents groups", tags: [GROUP_TAG] }),
+  });
+  seededGroups.tokenId = token.id;
+  const network = await apiJson("/api/v1/known-networks", {
+    method: "POST",
+    body: JSON.stringify({ cidr: `${IPG}/32`, label: NET_LABEL }),
+  });
+  seededGroups.networkId = network.id;
+  const { suppression } = await apiJson("/api/v1/suppressions", {
+    method: "POST",
+    body: JSON.stringify({
+      cidr: `${IPS}/32`,
+      tokenTags: [GROUP_TAG],
+      endsAt: new Date(Date.now() + 86_400_000).toISOString(),
+      reason: SUPPRESS_REASON,
+    }),
+  });
+  seededGroups.suppressionId = suppression.id;
+  for (let i = 0; i < 3; i++) await forwardIncident(token.id, httpEvent(token.id, IPG, GROUP_UA));
+  const suppressedId = await forwardIncident(token.id, httpEvent(token.id, IPS, GROUP_UA));
+  return { tokenId: token.id, networkId: network.id, suppressionId: suppression.id, suppressedId };
+}
+
 async function check(name, fn) {
   try {
     await fn();
@@ -239,10 +331,16 @@ const reporter = await seedAgentCredential();
 const analyst = await createKey("analyst", `e2e-analyst-${RUN}`);
 const operator = await createKey("operator", `e2e-operator-${RUN}`);
 const browser = await launchBrowser();
+// Two sessions left alone from here to the end, past the step-up window:
+// an analyst's (to reveal) and the suite key's, an admin (to create a key).
+const staleAnalyst = await signedInContext(browser, analyst.key);
+const staleAdmin = await signedInContext(browser);
+const staleSince = Date.now();
 const page = await loginPage(browser);
 let csp = null;
+let groups = null;
 try {
-  await page.goto(`${CONSOLE}/incidents`);
+  await page.goto(`${CONSOLE}/incidents?view=incidents`);
   await page.waitForSelector("text=Trigger events across tokens and sensors");
 
   await check("list renders seeded incidents (marker UA, dns id, acked row)", async () => {
@@ -309,7 +407,7 @@ try {
     // throttle suppressed it; either way the block must say which.
     await page.waitForFunction(() => {
       const t = document.querySelector('[data-testid="incident-alerts"]')?.textContent ?? "";
-      return /\((webhook|syslog|email)\)/.test(t) || /suppressed by throttle|no alert on record/.test(t);
+      return /\((webhook|syslog|email)\)/.test(t) || /held back by the throttle|held back by suppression|no alert on record/.test(t);
     });
     const text = await block.innerText();
     if (/Happened/.test(text)) throw new Error(`unexpected delay line: ${text}`);
@@ -460,7 +558,7 @@ try {
       const p = await ctx.newPage();
       p.setDefaultTimeout(10_000);
       await stubWideIncident(p);
-      await p.goto(`${CONSOLE}/incidents?q=${encodeURIComponent(WIDE_USER)}`);
+      await p.goto(`${CONSOLE}/incidents?view=incidents&q=${encodeURIComponent(WIDE_USER)}`);
       const row = rowCard(p, WIDE_USER);
       await row.waitFor();
       await toggleRow(p, WIDE_USER);
@@ -502,7 +600,7 @@ try {
           await route.fulfill({ response: res, json: [incident, ...(await res.json())] });
         },
       );
-      await p.goto(`${CONSOLE}/incidents?q=${encodeURIComponent(GEO_TOKEN)}`);
+      await p.goto(`${CONSOLE}/incidents?view=incidents&q=${encodeURIComponent(GEO_TOKEN)}`);
       const row = rowCard(p, GEO_TOKEN);
       await row.waitFor();
       await row.locator("span.inline-block.font-mono").first().hover();
@@ -524,7 +622,7 @@ try {
     csp = await builtConsoleUnderCsp(ctx);
     const p = await ctx.newPage();
     p.setDefaultTimeout(15_000);
-    await p.goto(`${csp.origin}/incidents?q=${encodeURIComponent(CRED_USER)}`);
+    await p.goto(`${csp.origin}/incidents?view=incidents&q=${encodeURIComponent(CRED_USER)}`);
     const row = rowCard(p, CRED_USER);
     await row.waitFor();
     await toggleRow(p, CRED_USER);
@@ -533,13 +631,184 @@ try {
     await p.waitForTimeout(1000);
     if (csp.violations.length > 0) throw new Error(csp.violations.slice(0, 5).join(" | "));
   });
+  if (csp) {
+    csp.stop();
+    csp = null;
+  }
+
+  // ---- the groups view (the default) --------------------------------------
+  // Seeded only now: the single view's select-all ack above would have
+  // acknowledged these hits too.
+  groups = await seedGroups();
+
+  await check("three hits from one address on one token show as one group of 3 hits", async () => {
+    await page.goto(`${CONSOLE}/incidents?q=${encodeURIComponent(GROUP_UA)}`);
+    const card = groupCard(page, IPG);
+    await card.waitFor();
+    await textIs(card.getByTestId("group-counts"), "3 hits, 3 unacknowledged");
+    const n = await page.getByTestId("incident-group").count();
+    if (n !== 2) throw new Error(`${n} groups for this run's token: one per source was expected (${IPG}, ${IPS})`);
+  });
+
+  await check("expanding the group lists its three incidents", async () => {
+    const card = groupCard(page, IPG);
+    await card.getByTestId("group-summary").click();
+    const rows = card.getByTestId("group-incident");
+    await rows.nth(2).waitFor();
+    const n = await rows.count();
+    if (n !== 3) throw new Error(`${n} incidents listed`);
+    for (const text of await rows.allTextContents()) {
+      if (!text.includes(IPG)) throw new Error(`a listed incident is not from ${IPG}: ${text}`);
+    }
+    await card.getByTestId("group-summary").click();
+    await card.getByTestId("group-incidents").waitFor({ state: "detached" });
+  });
+
+  await check("ack on the group clears its count; one more hit makes it 1 unacknowledged again", async () => {
+    const card = groupCard(page, IPG);
+    await card.getByRole("button", { name: "ack", exact: true }).click();
+    await page.getByText("3 incident(s) acknowledged").first().waitFor();
+    await textIs(card.getByTestId("group-counts"), "3 hits, 0 unacknowledged");
+    await card.getByRole("button", { name: "ack", exact: true }).waitFor({ state: "detached" });
+    await forwardIncident(groups.tokenId, httpEvent(groups.tokenId, IPG, GROUP_UA));
+    await page.reload();
+    await textIs(groupCard(page, IPG).getByTestId("group-counts"), "4 hits, 1 unacknowledged");
+    await groupCard(page, IPG).getByRole("button", { name: "ack", exact: true }).waitFor();
+  });
+
+  await check("a suppressed hit shows its reason, and hide suppressed removes its group", async () => {
+    const card = groupCard(page, IPS);
+    await textIs(card.getByTestId("suppressed-badge"), `suppressed: ${SUPPRESS_REASON}`);
+    await textIs(card.getByTestId("group-counts"), "1 hit, 1 unacknowledged, 1 suppressed");
+    await page.getByRole("switch", { name: "hide suppressed" }).click();
+    await page.waitForURL(/[?&]suppressed=exclude/);
+    await card.waitFor({ state: "detached" });
+    // The group with hits that were not suppressed stays.
+    await groupCard(page, IPG).waitFor();
+    await page.getByRole("switch", { name: "hide suppressed" }).click();
+    await groupCard(page, IPS).waitFor();
+  });
+
+  await check("a known network's label shows beside the source it contains", async () => {
+    await textIs(groupCard(page, IPG).getByTestId("source-label"), `${NET_LABEL} (${IPG}/32)`);
+    const others = await groupCard(page, IPS).getByTestId("source-label").count();
+    if (others !== 0) throw new Error(`${IPS}, outside the network, is labelled`);
+  });
+
+  // ---- step-up -------------------------------------------------------------
+  await check("a reveal refused for a step-up asks for the key in a dialog, not the sign-in, and keeps the key nowhere", async () => {
+    const p = await incidentsAs(analyst.key, CRED_USER);
+    try {
+      const revealPath = (url) => /^\/api\/v1\/incidents\/[^/]+\/reveal$/.test(url.pathname);
+      let refused = 0;
+      await p.route(revealPath, async (route) => {
+        if (refused > 0) return route.fallback();
+        refused++;
+        await route.fulfill({ status: 401, json: { error: "step_up_required", message: "confirm your access key first" } });
+      });
+      const stepUps = [];
+      p.on("request", (r) => {
+        if (new URL(r.url()).pathname === "/api/v1/auth/step-up") stepUps.push(r.method());
+      });
+      const row = rowCard(p, CRED_USER);
+      await row.waitFor();
+      await toggleRow(p, CRED_USER);
+      await row.getByRole("button", { name: "Reveal", exact: true }).click();
+      const dialog = p.getByTestId("step-up-dialog");
+      await dialog.getByText("Confirm your access key", { exact: true }).waitFor();
+      // Still the signed-in console behind it, not the sign-in screen (the
+      // modal hides the page from the accessibility tree: hidden included).
+      await p.getByRole("button", { name: "Sign out", includeHidden: true }).waitFor({ state: "attached" });
+      if ((await p.getByRole("button", { name: "sign in", includeHidden: true }).count()) !== 0) {
+        throw new Error("the sign-in form is shown");
+      }
+      await rowCard(p, CRED_USER).waitFor({ state: "attached" });
+      const field = dialog.getByLabel("access key", { exact: true });
+      if ((await field.getAttribute("type")) !== "password") throw new Error("the key field is not a password input");
+      await field.fill(analyst.key);
+      const confirmed = p.waitForResponse(
+        (r) => new URL(r.url()).pathname === "/api/v1/auth/step-up" && r.request().method() === "POST",
+      );
+      await dialog.getByRole("button", { name: "Confirm", exact: true }).click();
+      const res = await confirmed;
+      if (res.status() !== 204) throw new Error(`the step-up was answered ${res.status()}`);
+      await row.getByText(PASSWORD, { exact: true }).waitFor();
+      await dialog.waitFor({ state: "hidden" });
+      if (refused !== 1) throw new Error(`${refused} reveals refused`);
+      if (stepUps.join() !== "POST") throw new Error(`step-up requests: ${stepUps.join(", ")}`);
+      if (await pageHolds(p, analyst.key)) throw new Error("the key typed is still in the page, a field, the address or storage");
+    } finally {
+      await p.context().close();
+    }
+  });
+
+  // ---- sessions past the step-up window ----------------------------------
+  const wait = staleSince + STEP_UP_WINDOW_MS + 5_000 - Date.now();
+  if (wait > 0) {
+    console.log(`  waiting ${Math.ceil(wait / 1000)} s: the two sessions opened at the start must pass the 5-minute step-up window`);
+    await new Promise((r) => setTimeout(r, wait));
+  }
+
+  await check("a session signed in over 5 minutes ago is asked for its key before a reveal, then shows the password", async () => {
+    const p = await staleAnalyst.newPage();
+    p.setDefaultTimeout(10_000);
+    const reveals = [];
+    p.on("response", (r) => {
+      if (/^\/api\/v1\/incidents\/[^/]+\/reveal$/.test(new URL(r.url()).pathname)) reveals.push(r.status());
+    });
+    await p.goto(`${CONSOLE}/incidents?view=incidents&q=${encodeURIComponent(CRED_USER)}`);
+    const row = rowCard(p, CRED_USER);
+    await row.waitFor();
+    await toggleRow(p, CRED_USER);
+    await row.getByRole("button", { name: "Reveal", exact: true }).click();
+    if (!(await answerStepUp(p, analyst.key, 10_000))) throw new Error("no step-up dialog was shown");
+    await row.getByText(PASSWORD, { exact: true }).waitFor();
+    if (reveals.join() !== "401,200") throw new Error(`the reveal was answered ${reveals.join(", ")}`);
+    if (await pageHolds(p, analyst.key)) throw new Error("the key typed is still in the page, a field, the address or storage");
+  });
+
+  await check("creating an access key from a session signed in over 5 minutes ago asks for the key, then creates it", async () => {
+    const p = await staleAdmin.newPage();
+    p.setDefaultTimeout(10_000);
+    const mints = [];
+    p.on("response", (r) => {
+      if (new URL(r.url()).pathname === "/api/v1/auth/keys" && r.request().method() === "POST") mints.push(r.status());
+    });
+    await p.goto(`${CONSOLE}/settings`);
+    await p.getByRole("button", { name: "create key", exact: true }).click();
+    const create = p.getByRole("dialog", { name: "New access key" });
+    await create.getByLabel("Label").fill(STALE_KEY_LABEL);
+    await create.getByRole("combobox", { name: "Role" }).click();
+    await p.getByRole("option", { name: "viewer", exact: true }).click();
+    await create.getByRole("button", { name: "Create", exact: true }).click();
+    if (!(await answerStepUp(p, KEY, 10_000))) throw new Error("no step-up dialog was shown");
+    const shown = p.getByRole("dialog", { name: "Copy your new access key" });
+    await shown.getByText("never be shown again").waitFor();
+    const made = await shown.getByLabel("new access key", { exact: true }).inputValue();
+    if (!made.startsWith("f0k_")) throw new Error("no key in the show-once dialog");
+    if (mints.join() !== "401,201") throw new Error(`the key creation was answered ${mints.join(", ")}`);
+    const listed = (await apiJson("/api/v1/auth/keys")).filter((k) => k.label === STALE_KEY_LABEL);
+    if (listed.length !== 1 || listed[0].role !== "viewer") throw new Error(`keys listed: ${JSON.stringify(listed)}`);
+    if (await pageHolds(p, KEY)) throw new Error("the key typed for the step-up is still in the page, a field, the address or storage");
+  });
 } finally {
   await browser.close();
   if (csp) csp.stop();
-  for (const k of [analyst, operator]) {
+  const staleKeys = await apiJson("/api/v1/auth/keys").catch(() => []);
+  for (const k of [analyst, operator, ...staleKeys.filter((x) => x.label === STALE_KEY_LABEL)]) {
     await apiJson(`/api/v1/auth/keys/${k.id}`, { method: "DELETE" }).catch(() => {});
   }
   await apiJson(`/api/v1/agents/${reporter.agentId}`, { method: "DELETE" }).catch(() => {});
+  if (seededGroups.suppressionId) {
+    await apiJson(`/api/v1/suppressions/${seededGroups.suppressionId}/end`, { method: "POST" }).catch(() => {});
+  }
+  if (seededGroups.networkId) {
+    await apiJson(`/api/v1/known-networks/${seededGroups.networkId}`, { method: "DELETE" }).catch(() => {});
+  }
+  // The groups' token and its incidents, so a later suite starts without them.
+  if (seededGroups.tokenId) {
+    await apiJson(`/api/v1/tokens/${seededGroups.tokenId}?hard=true`, { method: "DELETE" }).catch(() => {});
+  }
 }
 
 if (summarize("incident UI checks") > 0) process.exit(1);

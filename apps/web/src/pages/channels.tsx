@@ -7,8 +7,9 @@ import {
   tokenTypeSchema,
   type AlertChannelFilter,
 } from "@f0/deception-shared";
-import { api, ApiError, type AlertChannel, type ChannelDelivery } from "../api.js";
+import { api, ApiError, errorText, type AlertChannel, type ChannelDelivery } from "../api.js";
 import { usePoll } from "@/lib/use-poll";
+import { CHANNEL_FILTER_TAGS_MAX, parseTagInput } from "@/lib/organisation";
 import { Can } from "@/lib/session";
 import { InertText, inertString } from "@/lib/inert-text";
 import { SEVERITY_THRESHOLDS, thresholdLine, type SeverityThreshold } from "@/lib/severity";
@@ -91,7 +92,6 @@ const KIND_LABELS: Record<string, string> = {
 /** Kinds whose backends want every incident (indexing, log shipping). */
 const EVERY_INCIDENT_KINDS = new Set(["elasticsearch", "loki", "syslog"]);
 
-const errText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 /** Config fields that hold a URL, which the API takes up to MAX_CONFIG_URL_CHARS long. */
 const URL_FIELDS = new Set(["url"]);
@@ -116,7 +116,9 @@ function receivesLine(c: AlertChannel): string {
   const sev = thresholdLine(c.filter?.minSeverity);
   const n = c.filter?.tokenTypes?.length ?? 0;
   const types = n > 0 ? `${n} token type${n === 1 ? "" : "s"}` : "all token types";
-  return `receives: ${sev} · ${types} · ${c.throttle ? "throttled" : "every incident"}`;
+  const tags = c.filter?.tags ?? [];
+  const tagged = tags.length > 0 ? ` · tokens tagged ${tags.join(", ")}` : "";
+  return `receives: ${sev} · ${types}${tagged} · ${c.throttle ? "throttled" : "every incident"}`;
 }
 
 function endpointSummary(c: AlertChannel): string {
@@ -154,6 +156,9 @@ function ChannelDialog({
   const [label, setLabel] = useState("");
   const [minSeverity, setMinSeverity] = useState<"any" | SeverityThreshold>("any");
   const [tokenTypes, setTokenTypes] = useState<string[]>([]);
+  // Token tags as typed (any of them routes an incident here).
+  const [tagText, setTagText] = useState("");
+  const tagParse = parseTagInput(tagText, CHANNEL_FILTER_TAGS_MAX);
   const [system, setSystem] = useState(true);
   const [everyIncident, setEveryIncident] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -184,6 +189,7 @@ function ChannelDialog({
       const ms = channel.filter?.minSeverity;
       setMinSeverity(ms === undefined || ms === "low" ? "any" : ms);
       setTokenTypes(channel.filter?.tokenTypes ?? []);
+      setTagText((channel.filter?.tags ?? []).join(", "));
       setSystem(channel.filter?.system ?? true);
       setEveryIncident(!channel.throttle);
     } else {
@@ -203,6 +209,7 @@ function ChannelDialog({
       setLabel("");
       setMinSeverity("any");
       setTokenTypes([]);
+      setTagText("");
       setSystem(true);
     }
   }, [open, channel]);
@@ -232,10 +239,15 @@ function ChannelDialog({
     }
     // A new webhook signs with HMAC; the console offers no other choice.
     if (!channel && kind === "webhook") config["signing"] = "hmac";
+    if (tagParse.error !== null) {
+      toast.error(`Token tags: ${tagParse.error}`);
+      return;
+    }
     // tokenIds is API-only; carry it through an edit untouched.
     const f: AlertChannelFilter = {};
     if (minSeverity !== "any") f.minSeverity = minSeverity;
     if (tokenTypes.length > 0) f.tokenTypes = tokenTypes as AlertChannelFilter["tokenTypes"];
+    if (tagParse.tags.length > 0) f.tags = tagParse.tags;
     if (!system) f.system = false;
     if (channel?.filter?.tokenIds) f.tokenIds = channel.filter.tokenIds;
     const filter = Object.keys(f).length > 0 ? f : null;
@@ -261,9 +273,9 @@ function ChannelDialog({
     } catch (err) {
       if (err instanceof ApiError && err.status === 400 && err.code === CHANNEL_SECRET_REQUIRED) {
         // Shown at the secret field, where the answer goes.
-        setSecretNeeded(err.message.replace(/^400: /, ""));
-      } else if (err instanceof ApiError && err.status === 400) setRefused(err.message);
-      else toast.error(err instanceof Error ? err.message : String(err));
+        setSecretNeeded(err.detail);
+      } else if (err instanceof ApiError && err.status === 400) setRefused(err.detail);
+      else toast.error(errorText(err));
     } finally {
       setBusy(false);
     }
@@ -375,6 +387,29 @@ function ChannelDialog({
             </div>
             <p className="text-xs text-faint">none selected = all token types</p>
           </div>
+          <div className="space-y-1.5">
+            <Label htmlFor="channel-tags">Token tags (any of)</Label>
+            <Input
+              id="channel-tags"
+              placeholder="prod, finance"
+              value={tagText}
+              spellCheck={false}
+              autoComplete="off"
+              aria-invalid={tagParse.error !== null ? true : undefined}
+              aria-describedby="channel-tags-hint"
+              onChange={(e) => setTagText(e.target.value)}
+            />
+            {tagParse.error !== null ? (
+              <p id="channel-tags-hint" className="text-xs text-danger">
+                {tagParse.error}
+              </p>
+            ) : (
+              <p id="channel-tags-hint" className="text-xs text-faint">
+                none = every token; with tags, only incidents on a token carrying one of them (at most{" "}
+                {CHANNEL_FILTER_TAGS_MAX}). System alerts are not routed by tag.
+              </p>
+            )}
+          </div>
           <div className="flex items-center justify-between gap-3">
             <Label htmlFor="channel-system">Pipeline health alerts</Label>
             <Switch id="channel-system" checked={system} onCheckedChange={setSystem} />
@@ -390,7 +425,7 @@ function ChannelDialog({
           )}
         </div>
         <DialogFooter>
-          <Button onClick={() => void create()} disabled={busy}>
+          <Button onClick={() => void create()} disabled={busy || tagParse.error !== null}>
             {busy ? "saving…" : editing ? "Save changes" : "Add channel"}
           </Button>
         </DialogFooter>
@@ -425,7 +460,7 @@ function DeliveriesSheet({
       await reload();
       onChanged();
     } catch (err) {
-      toast.error(errText(err));
+      toast.error(errorText(err));
     }
   }
 
@@ -541,7 +576,7 @@ function ChannelCard({
       setConfirmSigning(false);
       onChanged();
     } catch (err) {
-      toast.error(errText(err));
+      toast.error(errorText(err));
     } finally {
       setBusy(null);
     }
@@ -560,7 +595,7 @@ function ChannelCard({
         toast.success(`test alert delivered via ${channel.kind}`);
       }
     } catch (err) {
-      toast.error(errText(err));
+      toast.error(errorText(err));
     } finally {
       setBusy(null);
     }
@@ -573,7 +608,7 @@ function ChannelCard({
       toast.success(enabled ? "channel enabled" : "channel disabled (failure counter reset)");
       onChanged();
     } catch (err) {
-      toast.error(errText(err));
+      toast.error(errorText(err));
     } finally {
       setBusy(null);
     }
@@ -593,7 +628,7 @@ function ChannelCard({
       toast.success("retry queued");
       onChanged();
     } catch (err) {
-      toast.error(errText(err));
+      toast.error(errorText(err));
     } finally {
       setBusy(null);
     }
@@ -632,7 +667,9 @@ function ChannelCard({
           <p className="truncate font-mono text-xs text-muted">
             <InertText value={endpointSummary(channel)} />
           </p>
-          <p className="mt-0.5 text-xs text-muted">{receivesLine(channel)}</p>
+          <p className="mt-0.5 text-xs text-muted wrap-anywhere">
+            <InertText value={receivesLine(channel)} />
+          </p>
           {signing && (
             <p className="mt-0.5 text-xs text-muted">
               <span className={signing === "hmac" ? "text-accent" : "text-warning"}>
@@ -715,7 +752,7 @@ function ChannelCard({
                   .deleteChannel(channel.id)
                   .then(onChanged)
                   .then(() => toast.success("channel deleted"))
-                  .catch((err: unknown) => toast.error(errText(err)))
+                  .catch((err: unknown) => toast.error(errorText(err)))
               }
             />
           </Can>

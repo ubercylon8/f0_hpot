@@ -7,11 +7,14 @@ import { apiKeys } from "../db/schema.js";
 import { newId } from "../ids.js";
 import { hashApiKey, isOpenMode, newApiKey, type AuthContext } from "../auth.js";
 import { actorOf, ANONYMOUS_ACTOR, recordAudit } from "../audit.js";
+import { hashEquals, secretEquals } from "../secret-compare.js";
 import { principalForBearer, sessionPrincipal, type Principal } from "../principal.js";
 import {
   adminTokenHash,
   clearedCookie,
   closeSession,
+  confirmSession,
+  crossSiteOk,
   openSession,
   parseCookies,
   SESSION_COOKIE,
@@ -28,6 +31,9 @@ const DAY_MS = 86_400_000;
  * nothing. It and POST /auth/logout are scope `open` and authenticate
  * themselves, and write their own audit rows (auth.login, auth.login_failed,
  * auth.logout); a failed sign-in records the address, nothing it was sent.
+ * POST /auth/step-up lets a session confirm its key again before a reveal
+ * (route-access.ts, stepUp); it too is scope `open` and audits itself
+ * (auth.step_up, auth.step_up_failed).
  * GET /auth/me describes the caller. Key management needs
  * `keys:manage` — the first key can be created in open mode, after which a
  * key holding it or the admin token is required.
@@ -100,6 +106,44 @@ export function registerAuthRoutes(
     return reply.code(204).send();
   });
 
+  // Scope `open`: this route authenticates itself. It needs the live
+  // session's cookie, a same-origin request, and in the body the very key
+  // (or admin token) the session was opened with; then the session may
+  // reveal for STEP_UP_WINDOW_MS. The key is compared and dropped: neither
+  // the audit row nor any log line holds it. Limited per address like
+  // sign-in, so it is no oracle for guessing keys.
+  app.post(
+    "/api/v1/auth/step-up",
+    { config: { scope: "open", rateLimit: { max: 10, timeWindow: "1 minute" } } },
+    async (request, reply) => {
+      const t = now();
+      const value = parseCookies(request.headers.cookie)[SESSION_COOKIE];
+      const owner = value === undefined ? null : sessionPrincipal(db, ctx, request, t);
+      if (value === undefined || !owner) return reply.unauthorized("authentication required");
+      if (!crossSiteOk(request)) {
+        request.refusal = { principal: owner, reason: "cross_site", permission: null };
+        return reply.code(403).send({ error: "cross_site" });
+      }
+      const parsed = z.object({ key: z.string().min(1).max(256) }).safeParse(request.body);
+      if (!parsed.success) return reply.badRequest("key: a string of 1 to 256 characters is required");
+      if (!isOwnersKey(db, ctx, owner, parsed.data.key)) {
+        recordAudit(
+          db,
+          { actor: actorOf(owner), action: "auth.step_up_failed", outcome: "denied", sourceIp: request.ip },
+          new Date(t),
+        );
+        return reply.code(401).send({
+          error: "step_up_failed",
+          message: "That is not the key this session was signed in with.",
+        });
+      }
+      // Recorded before the session is confirmed: no row, no confirmation.
+      recordAudit(db, { actor: actorOf(owner), action: "auth.step_up", outcome: "ok", sourceIp: request.ip }, new Date(t));
+      if (!confirmSession(db, value, t)) return reply.unauthorized("authentication required");
+      return reply.code(204).send();
+    },
+  );
+
   app.get("/api/v1/auth/me", { config: { permission: "read" } }, async (request, reply) => {
     const p = request.principal;
     if (!p || p.role === null || (p.kind !== "key" && p.kind !== "env_admin" && p.kind !== "anonymous")) {
@@ -117,7 +161,9 @@ export function registerAuthRoutes(
     return me;
   });
 
-  app.post("/api/v1/auth/keys", { config: { permission: "keys:manage", audit: "key.create" } }, async (request, reply) => {
+  // A new key is a bearer that reveals without being asked: minting one from
+  // a session is a reveal by another road, so it asks for step-up too.
+  app.post("/api/v1/auth/keys", { config: { permission: "keys:manage", audit: "key.create", stepUp: true } }, async (request, reply) => {
     const parsed = accessKeyCreateInputSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.badRequest(parsed.error.issues.map((i) => i.message).join("; "));
@@ -215,6 +261,23 @@ function keyExpired(expiresAt: string | null, t: number): boolean {
   if (expiresAt === null) return false;
   const at = Date.parse(expiresAt);
   return !Number.isFinite(at) || t >= at;
+}
+
+/**
+ * Whether `value` (the key sent to step-up) is the one the session
+ * principal `owner` was opened with: the stored key's hash, or the admin
+ * token for an admin-token session. Compared against the owner alone, so
+ * another credential that is presented is not looked up, and no use of it
+ * is recorded (its last_used_at, the admin token's last use). The owner is
+ * live: sessionPrincipal checked its key's expiry and role, or the token.
+ */
+function isOwnersKey(db: Db, ctx: AuthContext, owner: Principal, value: string): boolean {
+  if (owner.kind === "key") {
+    const row = db.select({ keyHash: apiKeys.keyHash }).from(apiKeys).where(eq(apiKeys.id, owner.id)).get();
+    return row !== undefined && hashEquals(hashApiKey(value), row.keyHash);
+  }
+  if (owner.kind === "env_admin") return ctx.adminToken !== undefined && secretEquals(value, ctx.adminToken);
+  return false;
 }
 
 /** Whom a session opened by `principal` belongs to; null for anything but a console key or the admin token. */

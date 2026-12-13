@@ -8,7 +8,8 @@
  * on unreachable endpoints, delete, and the empty state. Webhook signing:
  * a new webhook signs with HMAC (no choice offered), a legacy one offers
  * "Switch to HMAC". A failing channel shows its reason class next to its
- * last error, the URL field states its length limit, and the BUILT
+ * last error, the URL field states its length limit, token tags set on a
+ * channel are kept and named on its card, and the BUILT
  * console's Channels page loads under the deployment's
  * Content-Security-Policy (see audit-ui.mjs).
  *
@@ -563,6 +564,53 @@ try {
     await c.locator("text=disabled").first().waitFor();
     await c.locator('button[role="switch"]').click();
     await page.waitForSelector("text=channel enabled");
+  });
+
+  await check("token tags set on a channel are kept, named on its card, and cleared", async () => {
+    const run = Date.now().toString(36);
+    const url = `http://127.0.0.1:${http.port}/tagged-${run}`;
+    const tags = [`e2e-ch-${run}`, "prod"];
+    const { id } = await apiJson("/api/v1/alert-channels", {
+      method: "POST",
+      body: JSON.stringify({ kind: "webhook", label: `e2e tagged ${run}`, config: { url, secret: SECRET, signing: "hmac" } }),
+    });
+    try {
+      const openEdit = async () => {
+        await card(page, url).getByRole("button", { name: "edit", exact: true }).click();
+        const d = page.getByRole("dialog", { name: "Edit alert channel" });
+        await d.waitFor();
+        return d;
+      };
+      await page.reload();
+      let d = await openEdit();
+      // Typed out of order, with a comma and a space: stored sorted.
+      await d.locator("#channel-tags").fill(`prod, ${tags[0]}`);
+      await d.getByRole("button", { name: "Save changes", exact: true }).click();
+      await page.waitForSelector("text=channel updated");
+      await settle(page);
+      await page.reload();
+      await card(page, url).getByText(`tokens tagged ${tags.join(", ")}`).waitFor();
+      let stored = (await apiJson("/api/v1/alert-channels")).find((c) => c.id === id);
+      if (JSON.stringify(stored?.filter?.tags) !== JSON.stringify(tags)) throw new Error(`stored tags: ${JSON.stringify(stored?.filter)}`);
+      d = await openEdit();
+      const shown = await d.locator("#channel-tags").inputValue();
+      if (shown !== tags.join(", ")) throw new Error(`the edit dialog shows "${shown}"`);
+      await d.locator("#channel-tags").fill("");
+      await d.getByRole("button", { name: "Save changes", exact: true }).click();
+      await page.waitForSelector("text=channel updated");
+      await settle(page);
+      await page.reload();
+      await card(page, url).getByText(/^receives: /).waitFor();
+      if ((await card(page, url).getByText("tokens tagged").count()) !== 0) throw new Error("the card still names tags");
+      stored = (await apiJson("/api/v1/alert-channels")).find((c) => c.id === id);
+      if ((stored?.filter?.tags ?? []).length !== 0) throw new Error(`tags kept after clearing: ${JSON.stringify(stored?.filter)}`);
+    } finally {
+      await apiJson(`/api/v1/alert-channels/${id}`, { method: "DELETE" }).catch(() => {});
+      // The page must not offer the deleted channel's card to the next check,
+      // and the list must have loaded again before it counts the cards.
+      await page.reload();
+      await card(page, SEEDED_CHANNELS.webhook).waitFor();
+    }
   });
 
   await check("delete removes channels; empty state shows; seeded channels restored", async () => {

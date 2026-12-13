@@ -9,10 +9,12 @@ import {
   MAX_CONFIG_URL_CHARS,
   alertChannelFilterSchema,
   alertPayloadSchema,
+  CHANNEL_FILTER_TAGS_MAX,
   channelFailureClassSchema,
   channelHealthSchema,
   gatewayStatusReportSchema,
   pipelineStatusSchema,
+  systemAlertCodeSchema,
 } from "./index.js";
 
 const basePayload = {
@@ -46,6 +48,23 @@ describe("alert shapes", () => {
   it("rejects unknown filter keys", () => {
     expect(alertChannelFilterSchema.safeParse({ minSeverity: "high" }).success).toBe(true);
     expect(alertChannelFilterSchema.safeParse({ severity: "high" }).success).toBe(false);
+  });
+  it("routes by at most 32 token tags, folded like a token's", () => {
+    const tags = (n: number) => Array.from({ length: n }, (_, i) => `t${i}`);
+    expect(alertChannelFilterSchema.safeParse({ tags: tags(32) }).success).toBe(true);
+    expect(alertChannelFilterSchema.safeParse({ tags: tags(33) }).success).toBe(false);
+    // The console counts against the same number.
+    expect(CHANNEL_FILTER_TAGS_MAX).toBe(32);
+    expect(alertChannelFilterSchema.parse({ tags: ["Prod"] })).toEqual({ tags: ["prod"] });
+    expect(alertChannelFilterSchema.safeParse({ tags: ["-x"] }).success).toBe(false);
+  });
+  it("ends the system alert codes with the review, suppression, channel and tag-change codes", () => {
+    expect(systemAlertCodeSchema.options.slice(-4)).toEqual([
+      "token_review_due",
+      "suppression_changed",
+      "channel_changed",
+      "token_tags_changed",
+    ]);
   });
   it("accepts an agent event in a payload", () => {
     expect(

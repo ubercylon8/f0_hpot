@@ -19,7 +19,8 @@ import type { AuthRefusal } from "./route-access.js";
 /**
  * The audit log: who did what, and with what outcome. The hooks in
  * registerAudit write one row for every request to a route that declares
- * `config.audit` when a console principal made it, and one for every 403.
+ * `config.audit` when a console principal made it, one for every 403, and
+ * one for every 401 step_up_required.
  * Events that are not such a request — sign-in and sign-out, a failed
  * sign-in, a use of an expired key, start-up events — are written by an
  * explicit recordAudit call.
@@ -48,6 +49,11 @@ export const ANONYMOUS_ACTOR: AuditActor = Object.freeze({ kind: "anonymous", id
 export interface AuditRequestInfo {
   target?: { type: string; id: string };
   detail?: Record<string, unknown>;
+  /**
+   * The handler found nothing to change and wrote nothing: a success then
+   * writes no row. A refusal or an error is recorded as ever.
+   */
+  unchanged?: boolean;
 }
 
 declare module "fastify" {
@@ -84,6 +90,16 @@ export function actorOf(p: Principal | null): AuditActor {
       return ANONYMOUS_ACTOR;
     }
   }
+}
+
+/**
+ * Who made a change, in the words of a system alert or a stored row: the
+ * principal's label, or its kind when it has none.
+ */
+export function actorLabel(p: Principal | null): string {
+  const actor = actorOf(p);
+  const label = actor.label?.trim() ?? "";
+  return label !== "" ? label : actor.kind;
 }
 
 export interface AuditEvent {
@@ -221,14 +237,19 @@ function isConsole(p: Principal): boolean {
   return p.kind === "key" || p.kind === "env_admin" || p.kind === "anonymous";
 }
 
-/** The handler's target, or the route's `:id` typed by the action's prefix. */
+/**
+ * The handler's target, or the route's `:id` typed by the route's declared
+ * `auditTarget`, else by the action's prefix.
+ */
 function targetOf(request: FastifyRequest, action: AuditAction | undefined): { type: string; id: string } | undefined {
   if (request.audit?.target) return request.audit.target;
   if (action === undefined) return undefined;
   const params = request.params as Record<string, unknown> | undefined;
   const id = params?.["id"];
   if (typeof id !== "string" || id.length === 0) return undefined;
-  return { type: action.slice(0, action.indexOf(".")), id };
+  const declared = request.routeOptions.config?.auditTarget;
+  const type = typeof declared === "string" && declared.length > 0 ? declared : action.slice(0, action.indexOf("."));
+  return { type, id };
 }
 
 /** The row a finished request writes, or null when it writes none. */
@@ -256,10 +277,24 @@ function auditEventFor(request: FastifyRequest, status: number): AuditEvent | nu
     };
   }
 
+  if (status === 401 && request.refusal?.reason === "step_up") {
+    // A reveal refused until the session confirms its key again.
+    const target = targetOf(request, action);
+    return {
+      actor: actorOf(request.refusal.principal),
+      action: action ?? "auth.forbidden",
+      outcome: "denied",
+      ...(target ? { target } : {}),
+      sourceIp: request.ip,
+      detail: { reason: "step_up" },
+    };
+  }
+
   const p = request.principal;
   if (action === undefined || !p || !isConsole(p)) return null;
   const target = targetOf(request, action);
   const outcome: AuditOutcome = status < 400 ? "ok" : "error";
+  if (outcome === "ok" && request.audit?.unchanged === true) return null;
   const handlerDetail = request.audit?.detail;
   const detail = outcome === "error" ? { ...handlerDetail, status } : handlerDetail;
   return {

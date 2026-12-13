@@ -1,6 +1,34 @@
-import { sqliteTable, text, integer, index, primaryKey, uniqueIndex, unique, check } from "drizzle-orm/sqlite-core";
+import { sqliteTable, text, integer, index, primaryKey, uniqueIndex, unique, check, customType } from "drizzle-orm/sqlite-core";
 import { sql } from "drizzle-orm";
+import { TOKEN_TAG_PATTERN, normalizeTags } from "@f0/deception-shared";
 import type { AlertChannelFilter, IncidentBreadcrumb, IncidentSeverity } from "@f0/deception-shared";
+
+/**
+ * A token's tags as stored: a JSON array of valid tags (parsed, or its JSON
+ * text), sorted and unique. Anything else, text that is not JSON included,
+ * reads as no tags without throwing: a hand-edited value must not stop a
+ * select of its token (ingest reads the whole row).
+ */
+export function storedTags(value: unknown): string[] {
+  let v = value;
+  if (typeof v === "string") {
+    try {
+      v = JSON.parse(v) as unknown;
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(v)) return [];
+  if (!v.every((t): t is string => typeof t === "string" && TOKEN_TAG_PATTERN.test(t))) return [];
+  return normalizeTags(v);
+}
+
+/** tokens.tags: JSON text in the database, read through storedTags (never a throw). */
+const tagsColumn = customType<{ data: string[]; driverData: string }>({
+  dataType: () => "text",
+  toDriver: (tags) => JSON.stringify(tags),
+  fromDriver: (stored) => storedTags(stored),
+});
 
 export const tokens = sqliteTable(
   "tokens",
@@ -13,8 +41,23 @@ export const tokens = sqliteTable(
     createdAt: text("created_at")
       .notNull()
       .$defaultFn(() => new Date().toISOString()),
+    // The operator's organising metadata (token-list.ts; shapes in
+    // @f0/deception-shared token-meta.ts). Tags: a JSON array, sorted and
+    // unique; read only through storedTags. Owner and placement never reach
+    // an artifact, the gateway or an alert payload.
+    tags: tagsColumn("tags").notNull().default(sql`'[]'`),
+    owner: text("owner"),
+    placement: text("placement"),
+    // UTC ISO; the review-due alert compares it as text.
+    reviewAt: text("review_at"),
+    // The review_at value a review-due alert was raised for.
+    reviewAlertedFor: text("review_alerted_for"),
   },
-  (t) => [index("tokens_type_idx").on(t.type)],
+  (t) => [
+    index("tokens_type_idx").on(t.type),
+    index("tokens_created_idx").on(t.createdAt, t.id),
+    index("tokens_review_idx").on(t.reviewAt).where(sql`${t.reviewAt} IS NOT NULL`),
+  ],
 );
 
 export const incidents = sqliteTable(
@@ -54,9 +97,22 @@ export const incidents = sqliteTable(
     // Its id alone, indexed: the throttle asks whether this breadcrumb was
     // already alerted on this token (alerts/pipeline.ts).
     breadcrumbId: text("breadcrumb_id"),
+    // The incident group it joined (triage/groups.ts); null until it joins
+    // one (a join that failed at ingest is retried on a worker tick).
+    groupId: text("group_id"),
+    // The suppression that held back its alert; null: none.
+    suppressedBy: text("suppressed_by"),
   },
   (t) => [
     index("incidents_token_idx").on(t.tokenId),
+    // A group's unacknowledged count (recountUnacknowledged) and its incidents.
+    index("incidents_group_idx").on(t.groupId, t.acknowledged),
+    // The incidents a worker tick still has to place in a group (groupUngrouped).
+    index("incidents_ungrouped_idx").on(t.receivedAt).where(sql`${t.groupId} IS NULL`),
+    // The distinct suppressions of a group (routes/incident-groups.ts).
+    index("incidents_group_suppressed_idx")
+      .on(t.groupId, t.suppressedBy)
+      .where(sql`${t.suppressedBy} IS NOT NULL`),
     // breadcrumbAlertedQuery (alerts/pipeline.ts), the only reader of breadcrumb_id.
     index("incidents_breadcrumb_alerted_idx")
       .on(t.breadcrumbId, t.tokenId, t.throttled, t.receivedAt)
@@ -70,6 +126,41 @@ export const incidents = sqliteTable(
     uniqueIndex("incidents_event_idx")
       .on(t.tokenId, t.eventId)
       .where(sql`${t.eventId} IS NOT NULL`),
+  ],
+);
+
+/**
+ * Incident groups (triage/groups.ts): the incidents of one token from one
+ * source while hits keep coming within INCIDENT_GROUP_WINDOW_MS of the last
+ * by ingest time. Seen times are the events' own; received times open and
+ * close a group. The counters follow its incidents (acknowledgement,
+ * retention); a token's hard delete removes its groups by the foreign key.
+ */
+export const incidentGroups = sqliteTable(
+  "incident_groups",
+  {
+    id: text("id").primaryKey(),
+    tokenId: text("token_id")
+      .notNull()
+      .references(() => tokens.id, { onDelete: "cascade" }),
+    // The source address, `agent:<id>` for an agent's event without one, or `-`.
+    sourceKey: text("source_key").notNull(),
+    firstSeenAt: text("first_seen_at").notNull(),
+    lastSeenAt: text("last_seen_at").notNull(),
+    firstReceivedAt: text("first_received_at").notNull(),
+    lastReceivedAt: text("last_received_at").notNull(),
+    count: integer("count").notNull(),
+    maxSeverity: text("max_severity").$type<IncidentSeverity>().notNull(),
+    unacknowledgedCount: integer("unacknowledged_count").notNull(),
+    suppressedCount: integer("suppressed_count").notNull().default(0),
+    lastIncidentId: text("last_incident_id").notNull(),
+    notes: text("notes"),
+  },
+  (t) => [
+    // The newest group of a token and source (joinGroup).
+    index("incident_groups_key_idx").on(t.tokenId, t.sourceKey, t.lastReceivedAt),
+    // The list, newest first, and its keyset paging.
+    index("incident_groups_recent_idx").on(t.lastReceivedAt, t.id),
   ],
 );
 
@@ -94,6 +185,10 @@ export const agents = sqliteTable("agents", {
   // a json column: it is parsed and checked where it is read, so a damaged
   // value reads as null rather than failing the agent listing.
   hostWrites: text("host_writes"),
+  // The canonical address of the agent's last heartbeat (request.ip, which
+  // F0_TRUSTED_PROXIES decides); null before one, or when it did not parse.
+  // Read only for source labels (triage/networks.ts).
+  lastSourceIp: text("last_source_ip"),
 });
 
 /**
@@ -254,6 +349,9 @@ export const alertDeliveries = sqliteTable(
  * changes neither. `sources` (token-level row only) maps address →
  * suppressed hit count, and `source_severity` address → the most severe of
  * those hits (the digest ranks its top sources by it first).
+ * `first_hit_tags` are the token's tags at the window's first hit (`[]` until
+ * one, and on a row from before it): a digest goes to the channels those
+ * tags or the token's tags at its close select.
  */
 export const alertThrottle = sqliteTable(
   "alert_throttle",
@@ -272,6 +370,7 @@ export const alertThrottle = sqliteTable(
     lastIncidentId: text("last_incident_id").notNull(),
     sources: text("sources", { mode: "json" }).$type<Record<string, number>>(),
     sourceSeverity: text("source_severity", { mode: "json" }).$type<Record<string, IncidentSeverity>>(),
+    firstHitTags: tagsColumn("first_hit_tags").notNull().default(sql`'[]'`),
   },
   (t) => [
     primaryKey({ columns: [t.tokenId, t.sourceIp] }),
@@ -314,6 +413,12 @@ export const sessions = sqliteTable(
     /** SHA-256 (hex) of F0_ADMIN_TOKEN at sign-in. */
     adminTokenHash: text("admin_token_hash"),
     createdAt: text("created_at").notNull(),
+    /**
+     * When the session last confirmed its key: at sign-in, then at each
+     * step-up (route-access.ts). Null for a session from before step-up,
+     * which is asked on its first reveal.
+     */
+    confirmedAt: text("confirmed_at"),
     expiresAt: text("expires_at").notNull(),
     sourceIp: text("source_ip"),
     userAgent: text("user_agent"),
@@ -455,4 +560,52 @@ export const incidentSecrets = sqliteTable(
     createdAt: text("created_at").notNull(),
   },
   (t) => [unique().on(t.incidentId, t.name), index("incident_secrets_created_idx").on(t.createdAt)],
+);
+
+/**
+ * Networks an operator has named (triage/networks.ts): an incident whose
+ * source is inside one is shown with its label. A label only: it never
+ * changes a severity or an alert. `cidr` is canonical (parseCidr's text).
+ */
+export const knownNetworks = sqliteTable(
+  "known_networks",
+  {
+    id: text("id").primaryKey(),
+    cidr: text("cidr").notNull(),
+    label: text("label").notNull(),
+    note: text("note"),
+    createdAt: text("created_at").notNull(),
+    updatedAt: text("updated_at").notNull(),
+  },
+  (t) => [uniqueIndex("known_networks_cidr_idx").on(t.cidr)],
+);
+
+/**
+ * Suppressions (triage/suppressions.ts): for a window, no alert is sent for
+ * the incidents from a network, optionally only on tokens with one of some
+ * tags or of some types. The incidents are recorded as ever, a critical one
+ * is never suppressed, and a row is never deleted: it is ended, and the
+ * incidents it held back name it (`incidents.suppressed_by`). Times are UTC
+ * ISO and compared as text; `token_tags` and `token_types` are JSON arrays
+ * (empty: any), read only through triage/suppressions.ts.
+ */
+export const suppressions = sqliteTable(
+  "suppressions",
+  {
+    id: text("id").primaryKey(),
+    cidr: text("cidr").notNull(),
+    tokenTags: text("token_tags").notNull().default("[]"),
+    tokenTypes: text("token_types").notNull().default("[]"),
+    startsAt: text("starts_at").notNull(),
+    endsAt: text("ends_at").notNull(),
+    reason: text("reason").notNull(),
+    createdAt: text("created_at").notNull(),
+    createdBy: text("created_by").notNull(),
+    updatedAt: text("updated_at").notNull(),
+    revision: integer("revision").notNull().default(1),
+    endedAt: text("ended_at"),
+    endedBy: text("ended_by"),
+  },
+  // The rows not ended, by their end (the ingest lookup and the live count).
+  (t) => [index("suppressions_live_idx").on(t.endsAt).where(sql`${t.endedAt} IS NULL`)],
 );

@@ -1066,6 +1066,7 @@ async function consoleUnderCsp() {
       ["/incidents", "Incidents"],
       ["/agents", "Agents"],
       ["/channels", "Alert Channels"],
+      ["/sources", "Sources"],
       ["/settings", "Settings"],
       ["/audit", "Audit log"],
     ];
@@ -1090,7 +1091,7 @@ async function consoleUnderCsp() {
     await page.getByRole("button", { name: "New token" }).click();
     const dialog = page.getByRole("dialog");
     await dialog.waitFor();
-    await dialog.getByPlaceholder("where this is planted").fill(`security console ${RUN}`);
+    await dialog.getByPlaceholder("a short note").fill(`security console ${RUN}`);
     await dialog.getByRole("button", { name: "Create token" }).click();
     await page.getByText(/^Token \S+ created$/).waitFor();
     await page.waitForTimeout(1_000);

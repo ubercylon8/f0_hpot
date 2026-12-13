@@ -516,9 +516,10 @@ describe("an attacker's view", () => {
   });
 
   it("an operator plants and retires but cannot read a password: the reveal is the analyst's, and nothing else carries it", async () => {
-    // There is no separate re-authentication step for any reveal in this
-    // API: the incident reveal and this one ask for credentials:reveal on
-    // every request, audit it first and limit it; an operator lacks it.
+    // The incident reveal and this one ask for credentials:reveal on every
+    // request, audit it first and limit it (and a console session must have
+    // confirmed its key within 5 minutes, step-up.test.ts); an operator
+    // lacks the permission.
     const s = await setup();
     const operator = bearer(makeKey(s.db, "operator").key);
     const res = await plant(s, sshPlant(s), operator);

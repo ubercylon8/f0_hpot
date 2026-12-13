@@ -9,6 +9,13 @@
  * must keep the pasted secret nowhere once it is sent, and its credentials
  * file downloaded.
  *
+ * Then the list's organisation: a token made with tags, an owner, a
+ * placement and a past review date shows them and is "review due"; the
+ * review-due switch, a two-tag filter (every one must match) and a search
+ * by placement find it; tags added to and removed from a selection; a bulk
+ * add past 16 tags refused in the API's words with nothing changed; and
+ * "load more" past the first 100 rows.
+ *
  * Prerequisites: demo stack running (api + gateway + vite console) and a
  * console API key.
  *
@@ -21,7 +28,10 @@
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import {
+  API,
   CONSOLE,
+  KEY,
+  answerStepUp,
   apiJson,
   gwFetch,
   launchBrowser,
@@ -129,7 +139,7 @@ async function createViaUi(page, t, clonePort) {
     await dialog.getByLabel("Service principal name").fill("MSSQLSvc/db1.example.test:1433");
   }
   if (t.filename) await dialog.getByPlaceholder("e.g. Q4-board-pack.docx").fill(t.filename);
-  await dialog.getByPlaceholder("where this is planted").fill(`e2e ${t.id}`);
+  await dialog.getByPlaceholder("a short note").fill(`e2e ${t.id}`);
   await dialog.getByRole("button", { name: "Create token" }).click();
   await page.waitForSelector("text=ready", { timeout: 15_000 });
 }
@@ -169,6 +179,8 @@ async function cloudCheck(page, provider) {
     throw new Error("the credentials file is offered before arming");
   }
   await section.getByRole("button", { name: "Download Terraform module" }).click();
+  // A download is a reveal: asked for the key when the sign-in is over 5 minutes old.
+  await answerStepUp(page, KEY, 5000);
   const moduleSaid = result.getByText(/^Downloaded main\.tf\.$/).or(result.getByRole("alert").filter({ hasText: ORIGIN_REFUSED }));
   await moduleSaid.first().waitFor();
   const originRefused = ORIGIN_REFUSED.test((await result.textContent()) ?? "");
@@ -221,6 +233,7 @@ async function cloudCheck(page, provider) {
 
     const dl = page.waitForEvent("download", { timeout: 10_000 });
     await section.getByRole("button", { name: "Download credentials file" }).click();
+    await answerStepUp(page, KEY, 5000);
     const file = await dl;
     if (!nameMatches(key.file, file.suggestedFilename())) throw new Error(`credentials saved as ${file.suggestedFilename()}`);
     const body = await readFile(await file.path(), "utf8");
@@ -325,6 +338,205 @@ async function testType(page, t, clonePort) {
   }
 }
 
+// ---- organisation: tags, owner, placement, review date; filters; bulk tags; paging
+
+// Run-unique values: every list below is filtered to this run's tokens.
+const RUN = Date.now().toString(36);
+const TAG_A = `e2e-a-${RUN}`;
+const TAG_B = `e2e-b-${RUN}`;
+const TAG_UI = `e2e-ui-${RUN}`;
+const TAG_BULK = `e2e-bulk-${RUN}`;
+const OWNER_UI = `e2e owner ${RUN}`;
+const SEED_OWNER = `e2e-seed-${RUN}`;
+const PAGE_OWNER = `e2e-page-${RUN}`;
+const PLACEMENT = `e2e placement ${RUN}: behind the finance share's Q4 folder`;
+const pastDay = new Date(Date.now() - 30 * 86_400_000);
+/** A review date 30 days ago, as the date field takes it (local). */
+const PAST_DAY = [pastDay.getFullYear(), pastDay.getMonth() + 1, pastDay.getDate()]
+  .map((n, i) => String(n).padStart(i === 0 ? 4 : 2, "0"))
+  .join("-");
+/** Every token the organisation checks made, deleted at the end. */
+const made = [];
+
+async function check(page, name, fn) {
+  try {
+    await fn();
+    report(name, true);
+  } catch (err) {
+    report(name, false, err instanceof Error ? err.message : String(err));
+    try {
+      await page.keyboard.press("Escape");
+    } catch {}
+    await settle(page);
+  }
+}
+
+async function newToken(body) {
+  const t = await apiJson("/api/v1/tokens", { method: "POST", body: JSON.stringify({ type: "web_bug", ...body }) });
+  made.push(t.id);
+  return t.id;
+}
+
+const tokenRow = (page, id) => page.getByTestId("token-row").filter({ hasText: id });
+
+/** The token list at `query` (address parameters), once it has loaded. */
+async function tokensAt(page, query = "") {
+  await page.goto(`${CONSOLE}/tokens${query ? `?${query}` : ""}`);
+  await page.getByTestId("token-count").or(page.getByText("No tokens match the filter.")).first().waitFor();
+}
+
+/** Wait until the rows shown are exactly the tokens `ids`; else throw naming what is shown. */
+async function rowsAre(page, ids, ms = 10_000) {
+  const want = [...ids].sort().join(" ");
+  const deadline = Date.now() + ms;
+  for (;;) {
+    const got = (await page.getByTestId("token-row").locator("td.font-mono").allTextContents()).sort().join(" ");
+    if (got === want) return;
+    if (Date.now() > deadline) throw new Error(`rows shown: [${got}], expected [${want}]`);
+    await page.waitForTimeout(250);
+  }
+}
+
+async function tagsOf(id) {
+  return (await apiJson(`/api/v1/tokens/${id}`)).tags;
+}
+
+/** Tick the rows of `ids`, open "add tags…" or "remove tags…" and type `tags`; answers the dialog. */
+async function bulkTagDialog(page, ids, mode, tags) {
+  for (const id of ids) await page.getByRole("checkbox", { name: `select ${id}`, exact: true }).check();
+  await page.getByRole("button", { name: `${mode} tags…`, exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: mode === "add" ? "Add tags" : "Remove tags" });
+  await dialog.waitFor();
+  await dialog.getByLabel("Tags", { exact: true }).fill(tags);
+  await dialog.getByRole("button", { name: mode === "add" ? "Add tags" : "Remove tags", exact: true }).click();
+  return dialog;
+}
+
+async function organisationChecks(page) {
+  let uiId = null;
+  await check(page, "a token made with tags, an owner, a placement and a past review date shows them and is review due", async () => {
+    await tokensAt(page);
+    await page.getByRole("button", { name: "New token" }).click();
+    const dialog = page.getByRole("dialog");
+    await dialog.waitFor();
+    await dialog.getByPlaceholder("a short note").fill(`e2e organised ${RUN}`);
+    await dialog.getByLabel("Tags", { exact: true }).fill(`${TAG_UI}, ${TAG_A}`);
+    await dialog.getByLabel("Owner", { exact: true }).fill(OWNER_UI);
+    await dialog.getByLabel("Placement", { exact: true }).fill(PLACEMENT);
+    await dialog.getByLabel("Review date", { exact: true }).fill(PAST_DAY);
+    await dialog.getByRole("button", { name: "Create token" }).click();
+    await dialog.getByText(/ready$/).waitFor({ timeout: 15_000 });
+    uiId = ((await dialog.locator("span.font-mono.text-accent").first().textContent()) ?? "").trim();
+    if (!uiId) throw new Error("no token id in the ready dialog");
+    made.push(uiId);
+    await page.getByRole("button", { name: "done" }).click();
+    await settle(page);
+    const row = tokenRow(page, uiId);
+    await row.waitFor();
+    const chips = (await row.getByTestId("token-tag").allTextContents()).map((s) => s.trim());
+    if (chips.join(" ") !== [TAG_A, TAG_UI].join(" ")) throw new Error(`the row's tags read [${chips.join(" ")}]`);
+    await row.getByTestId("token-owner").getByText(OWNER_UI, { exact: true }).waitFor();
+    await row.getByTestId("review-due").getByText("review due", { exact: true }).waitFor();
+    const stored = await apiJson(`/api/v1/tokens/${uiId}`);
+    if (stored.placement !== PLACEMENT || stored.owner !== OWNER_UI || stored.reviewDue !== true) {
+      throw new Error(`stored: owner ${stored.owner}, placement ${stored.placement}, reviewDue ${stored.reviewDue}`);
+    }
+  });
+
+  // Tokens of this run, made through the API: A has both tags, B and C one each, D 15.
+  const seedA = await newToken({ memo: `e2e seed a ${RUN}`, owner: SEED_OWNER, tags: [TAG_A, TAG_B] });
+  const seedB = await newToken({ memo: `e2e seed b ${RUN}`, owner: SEED_OWNER, tags: [TAG_A] });
+  const seedC = await newToken({ memo: `e2e seed c ${RUN}`, owner: SEED_OWNER, tags: [TAG_B] });
+  const fifteen = Array.from({ length: 15 }, (_, i) => `e2e-d${i}-${RUN}`);
+  const seedD = await newToken({ memo: `e2e seed d ${RUN}`, owner: SEED_OWNER, tags: fifteen });
+
+  await check(page, "the review-due switch lists it, and not a token with no review date", async () => {
+    if (!uiId) throw new Error("no token was made through the dialog");
+    await tokensAt(page);
+    await tokenRow(page, seedA).waitFor();
+    await page.getByRole("switch", { name: "review due" }).click();
+    await page.waitForURL(/[?&]review=due/);
+    await tokenRow(page, uiId).waitFor();
+    await tokenRow(page, seedA).waitFor({ state: "detached" });
+    const rows = await page.getByTestId("token-row").count();
+    const due = await page.getByTestId("token-row").getByTestId("review-due").count();
+    if (rows !== due) throw new Error(`${rows} rows under review due, ${due} of them marked due`);
+  });
+
+  await check(page, "a filter of two tags lists only the tokens carrying both", async () => {
+    await tokensAt(page);
+    await page.getByLabel("Tags (every one must match)", { exact: true }).fill(`${TAG_A} ${TAG_B}`);
+    await page.waitForURL((url) => url.searchParams.getAll("tag").sort().join(" ") === [TAG_A, TAG_B].join(" "));
+    // Not B (TAG_A only), C (TAG_B only) or the dialog's token (TAG_A and another).
+    await rowsAre(page, [seedA]);
+  });
+
+  await check(page, "the search finds a token by its placement text", async () => {
+    if (!uiId) throw new Error("no token was made through the dialog");
+    await tokensAt(page);
+    await page.getByPlaceholder("search id, memo, owner or placement…").fill(`placement ${RUN}: behind`);
+    await rowsAre(page, [uiId]);
+  });
+
+  await check(page, "tags added to two selected tokens, then removed from them", async () => {
+    await tokensAt(page, `owner=${SEED_OWNER}`);
+    await rowsAre(page, [seedA, seedB, seedC, seedD]);
+    let dialog = await bulkTagDialog(page, [seedB, seedC], "add", TAG_BULK);
+    await page.getByText("2 token(s) changed").first().waitFor();
+    await dialog.waitFor({ state: "hidden" });
+    for (const id of [seedB, seedC]) await tokenRow(page, id).getByTestId("token-tag").getByText(TAG_BULK, { exact: true }).waitFor();
+    const after = await Promise.all([seedA, seedB, seedC, seedD].map(tagsOf));
+    if (after.map((t) => t.includes(TAG_BULK)).join() !== "false,true,true,false") throw new Error(`tags after the add: ${JSON.stringify(after)}`);
+    // The selection is kept: remove from the same two.
+    await page.getByRole("button", { name: "remove tags…", exact: true }).click();
+    dialog = page.getByRole("dialog", { name: "Remove tags" });
+    await dialog.getByLabel("Tags", { exact: true }).fill(TAG_BULK);
+    await dialog.getByRole("button", { name: "Remove tags", exact: true }).click();
+    await dialog.waitFor({ state: "hidden" });
+    for (const id of [seedB, seedC]) await tokenRow(page, id).getByText(TAG_BULK).waitFor({ state: "detached" });
+    const removed = await Promise.all([seedB, seedC].map(tagsOf));
+    if (removed.some((t) => t.includes(TAG_BULK))) throw new Error(`tags after the remove: ${JSON.stringify(removed)}`);
+  });
+
+  await check(page, "a bulk add past 16 tags is refused in the API's words and changes nothing", async () => {
+    await tokensAt(page, `owner=${SEED_OWNER}`);
+    await rowsAre(page, [seedA, seedB, seedC, seedD]);
+    const before = await Promise.all([seedB, seedD].map(tagsOf));
+    const extra = [`e2e-x1-${RUN}`, `e2e-x2-${RUN}`];
+    const dialog = await bulkTagDialog(page, [seedB, seedD], "add", extra.join(" "));
+    const shown = ((await dialog.getByTestId("bulk-tags-refused").textContent()) ?? "").trim();
+    // The same request, sent straight to the API: what it says is what the console must show.
+    const res = await fetch(`${API}/api/v1/tokens/bulk-tags`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${KEY}` },
+      body: JSON.stringify({ ids: [seedB, seedD], add: extra, remove: [] }),
+    });
+    const said = await res.json();
+    if (res.status !== 400 || said.error !== "too_many_tags") throw new Error(`the API answered ${res.status} ${JSON.stringify(said)}`);
+    if (shown !== said.message) throw new Error(`the console shows "${shown}", the API says "${said.message}"`);
+    if (!shown.includes(seedD) || shown.includes(seedB)) throw new Error(`the refusal names the wrong tokens: ${shown}`);
+    const after = await Promise.all([seedB, seedD].map(tagsOf));
+    if (JSON.stringify(after) !== JSON.stringify(before)) throw new Error(`tags changed: ${JSON.stringify(after)}`);
+    await page.keyboard.press("Escape");
+    await settle(page);
+  });
+
+  await check(page, "a list of 105 shows 100, and load more shows the other 5", async () => {
+    const paged = [];
+    for (let i = 0; i < 105; i++) paged.push(await newToken({ memo: `e2e page ${i} ${RUN}`, owner: PAGE_OWNER }));
+    // The seeding spent the shared rate-limit bucket: let the console start on a fresh one.
+    await waitForRateBudget(100);
+    await tokensAt(page, `owner=${PAGE_OWNER}`);
+    await page.getByTestId("token-count").getByText("showing 100 of 105", { exact: true }).waitFor();
+    const first = await page.getByTestId("token-row").count();
+    if (first !== 100) throw new Error(`${first} rows before load more`);
+    await page.getByRole("button", { name: "load more", exact: true }).click();
+    await page.getByTestId("token-count").getByText("showing 105 of 105", { exact: true }).waitFor();
+    await rowsAre(page, paged);
+    if ((await page.getByRole("button", { name: "load more" }).count()) !== 0) throw new Error("load more is still offered");
+  });
+}
+
 const { srv: cloneSrv, port: clonePort } = await startCloneSite();
 const browser = await launchBrowser();
 try {
@@ -335,9 +547,15 @@ try {
   for (const t of TYPES) {
     await testType(page, t, clonePort);
   }
+  await organisationChecks(page);
 } finally {
   await browser.close();
   cloneSrv.close();
+  if (made.length > 0) {
+    await apiJson("/api/v1/tokens/bulk", { method: "POST", body: JSON.stringify({ ids: made, action: "delete" }) }).catch((err) =>
+      console.log(`  note: this run's tokens were not deleted: ${err instanceof Error ? err.message : err}`),
+    );
+  }
 }
 
-if (summarize("token types and cloud arm checks") > 0) process.exit(1);
+if (summarize("token types, cloud arm and organisation checks") > 0) process.exit(1);

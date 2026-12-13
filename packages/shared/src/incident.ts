@@ -307,6 +307,31 @@ export function incidentBreadcrumbSentence(link: IncidentBreadcrumb): IncidentBr
   return { subject, outcome, notes };
 }
 
+/** The most agents an incident's source labels name; `agentsMore` counts the rest. */
+export const SOURCE_LABEL_MAX_AGENTS = 5;
+
+/**
+ * How recent an agent's last heartbeat must be for its address to name it
+ * in source labels: an address an agent left long ago may be anyone's now.
+ */
+export const SOURCE_LABEL_AGENT_MAX_AGE_MS = 7 * 86_400_000;
+
+/**
+ * What the console knows about an incident's source address, found at read
+ * time and shown as labels only (never a reason for a severity): the most
+ * specific known network it is inside, and the agents whose last heartbeat
+ * came from it within SOURCE_LABEL_AGENT_MAX_AGE_MS (an address may be
+ * shared, behind NAT), each with the time of that heartbeat.
+ */
+export const sourceLabelsSchema = z.object({
+  network: z.object({ id: z.string(), cidr: z.string(), label: z.string() }).nullable(),
+  agents: z
+    .array(z.object({ id: z.string(), hostname: z.string(), lastSeenAt: z.string() }))
+    .max(SOURCE_LABEL_MAX_AGENTS),
+  agentsMore: z.number().int().min(0),
+});
+export type SourceLabels = z.infer<typeof sourceLabelsSchema>;
+
 export const incidentSchema = z.object({
   id: z.string(),
   tokenId: z.string(),
@@ -325,6 +350,14 @@ export const incidentSchema = z.object({
   agent: z.object({ id: z.string(), hostname: z.string().nullable() }).nullable().optional(),
   /** The breadcrumb the credential came from; null when none; absent from an older API. */
   breadcrumb: incidentBreadcrumbSchema.nullable().optional(),
+  /** The incident group it joined; null while ungrouped; absent from an older API. */
+  groupId: z.string().nullable().optional(),
+  /** The suppression that held back its alert; null when none; absent from an older API. */
+  suppressedBy: z.string().nullable().optional(),
+  /** That suppression's id and reason, while it exists; null when none; absent from an older API. */
+  suppression: z.object({ id: z.string(), reason: z.string() }).nullable().optional(),
+  /** Labels for its source address; null when there is none to label; absent from an older API. */
+  sourceLabels: sourceLabelsSchema.nullable().optional(),
 });
 export type Incident = z.infer<typeof incidentSchema>;
 
@@ -351,6 +384,12 @@ export const tokenResponseSchema = z.object({
   hitCount: z.number().int().nonnegative(),
   /** A cloud token's decoy (aws_keys, azure_config); null for another type; absent from an older API. */
   cloud: tokenCloudSchema,
+  /** The token's metadata (token-meta.ts); each absent from an older API. */
+  tags: z.array(z.string()).optional(),
+  owner: z.string().nullable().optional(),
+  placement: z.string().nullable().optional(),
+  reviewAt: z.string().nullable().optional(),
+  reviewDue: z.boolean().optional(),
 });
 export type TokenResponse = z.infer<typeof tokenResponseSchema>;
 

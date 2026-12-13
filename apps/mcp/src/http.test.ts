@@ -264,7 +264,13 @@ describe("MCP over HTTP", () => {
     const calls: { url: string; auth: string }[] = [];
     const both = http.createServer((q, res) => {
       calls.push({ url: q.url ?? "", auth: q.headers.authorization ?? "" });
-      res.writeHead(200, { "content-type": "application/json" }).end(q.url === "/api/v1/auth/me" ? "{}" : "[]");
+      const body =
+        q.url === "/api/v1/auth/me"
+          ? "{}"
+          : (q.url ?? "").startsWith("/api/v1/tokens?")
+            ? JSON.stringify({ tokens: [], nextCursor: null, total: 0 })
+            : "[]";
+      res.writeHead(200, { "content-type": "application/json" }).end(body);
     });
     await new Promise<void>((r) => both.listen(0, "127.0.0.1", r));
     try {
@@ -277,7 +283,8 @@ describe("MCP over HTTP", () => {
       const per = (k: string) => calls.filter((c) => c.auth === `Bearer ${k}`).length;
       expect(per(KEY)).toBe(per(OTHER));
       expect(per(KEY) + per(OTHER)).toBe(calls.length);
-      expect(calls.length).toBe(20 * 4);
+      // The auth check, the two token counts, the incidents and the agents.
+      expect(calls.length).toBe(20 * 5);
     } finally {
       both.close();
     }

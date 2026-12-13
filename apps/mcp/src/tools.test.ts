@@ -20,14 +20,17 @@ let requests: { method: string; url: string }[];
 /** What the stub answers every request with, and the headers it adds. */
 let answer: string;
 let answerHeaders: Record<string, string>;
+/** When set, what the stub answers a request for this URL with (else `answer`). */
+let answerFor: ((url: string) => string | undefined) | null;
 
 beforeEach(async () => {
   requests = [];
   answer = "{}";
   answerHeaders = {};
+  answerFor = null;
   stub = http.createServer((req, res) => {
     requests.push({ method: req.method ?? "", url: req.url ?? "" });
-    res.writeHead(200, { "content-type": "application/json", ...answerHeaders }).end(answer);
+    res.writeHead(200, { "content-type": "application/json", ...answerHeaders }).end(answerFor?.(req.url ?? "") ?? answer);
   });
   await new Promise<void>((r) => stub.listen(0, "127.0.0.1", r));
   apiBase = `http://127.0.0.1:${(stub.address() as AddressInfo).port}`;
@@ -324,5 +327,30 @@ describe("cloud decoys", () => {
       await call(name, {});
     }
     expect(requests.some((r) => /\/cloud\/|\/reveal/.test(r.url))).toBe(false);
+  });
+});
+
+describe("get_platform_stats", () => {
+  it("counts tokens by the filtered list's total, not the rows of the capped list", async () => {
+    const recent = new Date().toISOString();
+    answerFor = (url) => {
+      if (url === "/api/v1/tokens?limit=1") return JSON.stringify({ tokens: [], nextCursor: "x", total: 7200 });
+      if (url === "/api/v1/tokens?status=active&limit=1") return JSON.stringify({ tokens: [], nextCursor: "x", total: 6100 });
+      if (url.startsWith("/api/v1/incidents")) return JSON.stringify([{ seenAt: recent, acknowledged: false }]);
+      if (url === "/api/v1/agents") return JSON.stringify([]);
+      return undefined;
+    };
+    const out = await call("get_platform_stats", {});
+    expect(out.isError).toBe(false);
+    expect(JSON.parse(out.text)).toMatchObject({ active_tokens: 6100, total_tokens: 7200, incidents_24h: 1 });
+    // The parameterless list (at most 5000 rows) is never read for a count.
+    expect(requests.some((r) => r.url === "/api/v1/tokens")).toBe(false);
+  });
+
+  it("is an error when the token list does not say its total", async () => {
+    answerFor = (url) => (url.startsWith("/api/v1/tokens") ? "[]" : "[]");
+    const out = await call("get_platform_stats", {});
+    expect(out.isError).toBe(true);
+    expect(out.text).toContain("the API's token list did not say how many tokens match");
   });
 });

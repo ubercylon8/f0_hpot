@@ -92,6 +92,8 @@ function weakDeclarations(routes: RouteInfo[]): string[] {
 const ACCESS_TABLE = [
   "POST /api/v1/auth/login - open",
   "POST /api/v1/auth/logout - open",
+  // Authenticates itself: the session's cookie and its key in the body.
+  "POST /api/v1/auth/step-up - open",
   "GET /api/v1/auth/me read -",
   "POST /api/v1/auth/keys keys:manage -",
   "GET /api/v1/auth/keys read -",
@@ -100,6 +102,7 @@ const ACCESS_TABLE = [
   "GET /api/v1/tokens read -",
   "GET /api/v1/tokens/:id read -",
   "POST /api/v1/tokens/bulk tokens:write -",
+  "POST /api/v1/tokens/bulk-tags tokens:write -",
   "DELETE /api/v1/tokens/:id tokens:write -",
   "PATCH /api/v1/tokens/:id/status tokens:write -",
   "PATCH /api/v1/tokens/:id tokens:write -",
@@ -117,6 +120,10 @@ const ACCESS_TABLE = [
   "PATCH /api/v1/incidents/:id/notes incidents:triage -",
   "PATCH /api/v1/incidents/:id/ack incidents:triage -",
   "POST /api/v1/incidents/bulk-ack incidents:triage -",
+  "GET /api/v1/incident-groups read -",
+  "POST /api/v1/incident-groups/:id/ack incidents:triage -",
+  "POST /api/v1/incident-groups/bulk-ack incidents:triage -",
+  "PATCH /api/v1/incident-groups/:id/notes incidents:triage -",
   "GET /api/v1/tokens/:id/internal-config - internal",
   "GET /api/v1/tokens/:id/internal-page - internal",
   "GET /api/v1/tokens/:id/internal-image - internal",
@@ -130,6 +137,14 @@ const ACCESS_TABLE = [
   "POST /api/v1/internal/gateway-status - internal",
   "GET /api/v1/alert-channels/:id/deliveries read -",
   "POST /api/v1/alert-deliveries/:id/retry channels:write -",
+  "GET /api/v1/known-networks read -",
+  "POST /api/v1/known-networks channels:write -",
+  "PATCH /api/v1/known-networks/:id channels:write -",
+  "DELETE /api/v1/known-networks/:id channels:write -",
+  "GET /api/v1/suppressions read -",
+  "POST /api/v1/suppressions channels:write -",
+  "PATCH /api/v1/suppressions/:id channels:write -",
+  "POST /api/v1/suppressions/:id/end channels:write -",
   "POST /api/v1/agent/enroll - open",
   "POST /api/v1/agents/:id/reenroll agents:write -",
   "POST /api/v1/agent/heartbeat - open",
@@ -239,6 +254,35 @@ describe("route declarations", () => {
     }
   });
 
+  it("asks for step-up on every route that reveals a credential, on minting a key and on opening a re-enrollment", async () => {
+    const { routes } = await setup({ admin: true });
+    const name = (r: RouteInfo) => `${r.method} ${r.url}`;
+    const stepUp = routes.filter((r) => r.stepUp === true).map(name).sort();
+    // A new key is a bearer that is never asked: minting one is a reveal by another road.
+    // So is re-enrollment: the key it lets the next enrollment take receives the
+    // agent's delivered breadcrumbs, passwords included. The bootstrap token is
+    // not asked: an agent it enrolls is a new one, which holds no breadcrumb.
+    const BEYOND_REVEAL = ["POST /api/v1/auth/keys", "POST /api/v1/agents/:id/reenroll"];
+    const reveals = routes.filter((r) => r.permission === "credentials:reveal").map(name);
+    expect(stepUp).toEqual([...reveals, ...BEYOND_REVEAL].sort());
+    expect(stepUp.filter((r) => !r.startsWith("HEAD "))).toEqual([
+      "GET /api/v1/tokens/:id/cloud/credentials",
+      "GET /api/v1/tokens/:id/cloud/module",
+      "POST /api/v1/agents/:id/reenroll",
+      "POST /api/v1/auth/keys",
+      "POST /api/v1/breadcrumbs/:id/reveal",
+      "POST /api/v1/incidents/:id/reveal",
+    ]);
+  });
+
+  it("a stepUp that is not a boolean makes the declaration unreadable", async () => {
+    const { app } = await setup({ admin: true }, (a) => {
+      a.get("/api/v1/typo-step-up", { config: { permission: "read", stepUp: "yes" as unknown as boolean } }, async () => "x");
+    });
+    const res = await app.inject({ method: "GET", url: "/api/v1/typo-step-up", headers: bearer(ADMIN) });
+    expect(res.statusCode).toBe(500);
+  });
+
   it("declares the scoped routes exactly as the table says", async () => {
     const { routes } = await setup({ admin: true });
     const find = (method: string, url: string): RouteInfo | undefined =>
@@ -255,7 +299,7 @@ describe("route declarations", () => {
       permission: "agents:write",
       audit: "bootstrap_token.view",
     });
-    for (const url of ["/api/v1/auth/login", "/api/v1/agent/enroll", "/api/v1/agent/heartbeat"]) {
+    for (const url of ["/api/v1/auth/login", "/api/v1/auth/step-up", "/api/v1/agent/enroll", "/api/v1/agent/heartbeat"]) {
       expect(find("POST", url)?.scopes, url).toEqual(["open"]);
     }
   });
