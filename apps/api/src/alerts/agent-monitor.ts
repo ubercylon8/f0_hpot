@@ -9,6 +9,7 @@ import { agents, agentSensors, pipelineState } from "../db/schema.js";
 import { raiseSystemAlert, SYSTEM_ALERT_INTERVAL_MS, systemAlertDue, type SystemAlert } from "./health.js";
 import type { DbOrTx } from "./outbox.js";
 import { hostLabel } from "./render.js";
+import { safeText } from "../safe-text.js";
 
 /** An agent with an enabled sensor that has not sent a heartbeat for this long is silent. */
 export const AGENT_SILENT_MS = 300_000;
@@ -50,23 +51,6 @@ function keysFrom(prefix: string) {
     gte(pipelineState.key, prefix),
     lt(pipelineState.key, prefix.slice(0, -1) + String.fromCharCode(last + 1)),
   );
-}
-
-/** Control, format and line or paragraph separator characters. */
-const UNSAFE_CHARS = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
-
-/**
- * Text from an agent that is not an identity (a sensor's error text, a
- * sensor kind, a token id, an address), made safe to put in a message: each
- * control, format or line-breaking character becomes a space (an injected
- * line break cannot forge a second line in an email or a syslog record), and
- * the result is cut to `max` characters. A hostname, which names a subject
- * and its hourly limit, goes through `hostLabel` instead, which keeps two
- * different names apart.
- */
-export function safeText(value: string, max: number): string {
-  const chars = Array.from(value.replace(UNSAFE_CHARS, " ").trim());
-  return chars.length > max ? chars.slice(0, max).join("") : chars.join("");
 }
 
 /** A held-back `sensor_failed`, kept under `sensor:owed:<agent id>:<sensor id>`. */

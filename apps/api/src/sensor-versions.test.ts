@@ -320,7 +320,7 @@ describe("sensor ids across saves", () => {
       ["smb", "agg_test"],
     ]);
     expect(listed[1]!.id).toBe(groupRow);
-    // An own smb on the group's port clashes with it.
+    // An own http_login on 445, the group smb's port, clashes with it.
     const clash = await s.put(a.agentId, { sensors: [SSH, { kind: "http_login", enabled: true, config: { port: 445 } }], sensorsVersion: 1 });
     expect(clash.statusCode, clash.body).toBe(400);
     expect(clash.json()).toEqual({ error: "port_clash", message: "sensors.1 and sensors.2 both listen on port 445" });

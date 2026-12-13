@@ -18,7 +18,7 @@ import {
   type SensorState,
 } from "@f0/deception-shared";
 import type { DbOrTx } from "../alerts/outbox.js";
-import { safeText } from "../alerts/agent-monitor.js";
+import { safeText } from "../safe-text.js";
 import { hostLabel } from "../alerts/render.js";
 import { recordAudit, SYSTEM_ACTOR, type AuditActor } from "../audit.js";
 import { agents, agentSensors, incidents, tokens } from "../db/schema.js";

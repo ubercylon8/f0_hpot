@@ -14,7 +14,7 @@ import {
   type MemberRefusal,
 } from "@f0/deception-shared";
 import type { DbOrTx } from "./alerts/outbox.js";
-import { safeText } from "./alerts/agent-monitor.js";
+import { safeText } from "./safe-text.js";
 import { agents } from "./db/schema.js";
 
 // What a save of an agent's sensors keeps, and the rules a set of sensors
