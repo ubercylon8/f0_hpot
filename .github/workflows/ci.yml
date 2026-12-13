@@ -232,12 +232,17 @@ jobs:
           $Msi = (Resolve-Path 'msi\f0-deception-agent-0.0.0-windows-amd64.msi').Path
           $MsiNext = (Resolve-Path 'msi\f0-deception-agent-0.0.1-windows-amd64.msi').Path
           $Exe = Join-Path $env:ProgramFiles 'f0_hpot\f0-deception-agent.exe'
-          # msiexec's exit code; the log is printed when it is not the one expected.
+          # msiexec's exit code. When it is not the one expected, the log
+          # around the first action that failed is printed, and its end.
           function Invoke-Msiexec([int]$Want, [string]$Log, [string[]]$Arguments) {
             $logPath = Join-Path $env:RUNNER_TEMP $Log
             $p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList ($Arguments + @('/qn', '/norestart', '/l*v', "`"$logPath`""))
             Write-Host "msiexec $($Arguments -join ' '): exit $($p.ExitCode)"
-            if ($p.ExitCode -ne $Want) { Get-Content $logPath -Tail 120 | Out-Host; throw "msiexec: exit $($p.ExitCode), expected $Want" }
+            if ($p.ExitCode -ne $Want) {
+              Select-String -Path $logPath -Pattern 'Return value 3' -Context 60, 5 | Select-Object -First 1 | ForEach-Object { $_.Context.PreContext; $_.Line; $_.Context.PostContext } | Out-Host
+              Get-Content $logPath -Tail 40 | Out-Host
+              throw "msiexec: exit $($p.ExitCode), expected $Want"
+            }
             return $logPath
           }
           function Assert-NoService {
@@ -401,6 +406,10 @@ jobs:
           icacls.exe $TokenFile /inheritance:r /grant:r '*S-1-5-18:R' '*S-1-5-32-544:R' | Out-Host
           if ($LASTEXITCODE -ne 0) { throw 'icacls failed' }
           $before = Get-TokenFileStamp $TokenFile
+          # The console is up and refuses another token.
+          $probe = Invoke-WebRequest -Method Post -Uri "$env:CONSOLE_URL/api/v1/agent/enroll" -Body '{"enrollment_token":"other"}' -ContentType 'application/json' -SkipHttpErrorCheck
+          Write-Host "fake console answers a wrong token with $($probe.StatusCode)"
+          if ($probe.StatusCode -ne 401) { throw 'the fake console is not answering' }
           $log = Invoke-Msiexec 0 'enrol.log' @('/i', "`"$Msi`"", "SERVER=$env:CONSOLE_URL", "ENROLL_TOKEN_FILE=`"$TokenFile`"")
           Select-String -Path $log -Pattern 'Executing op: CustomActionSchedule\(Action=Enroll|Executing op: ServiceControl' | ForEach-Object { $_.Line } | Out-Host
           if (Select-String -Path $log -SimpleMatch $env:CONSOLE_TOKEN -Quiet) { throw "the token reached msiexec's log" }
@@ -441,6 +450,10 @@ jobs:
         if: always()
         run: |
           $pidFile = Join-Path $env:RUNNER_TEMP 'console.pid'
+          foreach ($f in 'console.out', 'console.err') {
+            $path = Join-Path $env:RUNNER_TEMP $f
+            if (Test-Path $path) { Write-Host "== $f"; Get-Content $path | Out-Host }
+          }
           if (Test-Path $pidFile) {
             Stop-Process -Id ([int](Get-Content $pidFile)) -ErrorAction SilentlyContinue
             Write-Host 'fake console stopped'
