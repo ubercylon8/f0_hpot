@@ -3,6 +3,7 @@
 
 import {
   cidrTooBroad,
+  INCIDENT_GROUP_BULK_ACK_MAX,
   INCIDENT_GROUP_WINDOW_MS,
   parseCidr,
   SUPPRESSION_MAX_LEAD_MS,
@@ -81,6 +82,39 @@ export function bulkAckThrough(
     if (wanted.has(g.id) && (through === null || g.lastReceivedAt > through)) through = g.lastReceivedAt;
   }
   return through;
+}
+
+/**
+ * Acknowledge one shown group: its hits up to its newest one as shown
+ * (`lastReceivedAt`), so a hit received after the read stays unacknowledged.
+ * `client` is the console's `api`, passed in so the bound is tested here.
+ */
+export function ackShownGroup<R>(
+  client: { ackIncidentGroup(id: string, through: string): Promise<R> },
+  g: Pick<IncidentGroup, "id" | "lastReceivedAt">,
+): Promise<R> {
+  return client.ackIncidentGroup(g.id, g.lastReceivedAt);
+}
+
+/**
+ * Acknowledge the selected groups still shown, `INCIDENT_GROUP_BULK_ACK_MAX`
+ * a request, each bounded by `bulkAckThrough`; the count acknowledged, or
+ * null (nothing sent) when none of them is shown.
+ */
+export async function ackShownGroups(
+  client: { bulkAckIncidentGroups(ids: string[], through: string): Promise<{ acknowledged: number }> },
+  shown: readonly Pick<IncidentGroup, "id" | "lastReceivedAt">[],
+  ids: readonly string[],
+): Promise<number | null> {
+  const through = bulkAckThrough(shown, ids);
+  if (through === null) return null;
+  const visible = new Set(shown.map((g) => g.id));
+  const named = ids.filter((id) => visible.has(id));
+  let acknowledged = 0;
+  for (let i = 0; i < named.length; i += INCIDENT_GROUP_BULK_ACK_MAX) {
+    acknowledged += (await client.bulkAckIncidentGroups(named.slice(i, i + INCIDENT_GROUP_BULK_ACK_MAX), through)).acknowledged;
+  }
+  return acknowledged;
 }
 
 /** The group's source: its address, else the reporting agent, else none. */

@@ -5,6 +5,8 @@ import { describe, expect, it } from "vitest";
 import type { IncidentGroup, SourceLabels } from "@f0/deception-shared";
 import { localDateTime } from "./time.js";
 import {
+  ackShownGroup,
+  ackShownGroups,
   bulkAckThrough,
   fromLocalInput,
   groupCountLine,
@@ -125,6 +127,43 @@ describe("group lines", () => {
     expect(bulkAckThrough(shown, ["grp_a", "grp_gone"])).toBe(iso(T0 - 5000));
     expect(bulkAckThrough(shown, ["grp_gone"])).toBeNull();
     expect(bulkAckThrough(shown, [])).toBeNull();
+  });
+
+  it("acknowledges one shown group up to its own newest hit", async () => {
+    const calls: [string, string][] = [];
+    const client = {
+      ackIncidentGroup: async (id: string, through: string) => {
+        calls.push([id, through]);
+        return { acknowledged: 3, unacknowledgedCount: 0 };
+      },
+    };
+    await expect(ackShownGroup(client, group({ id: "grp_a", lastReceivedAt: iso(T0 - 5000) }))).resolves.toEqual({
+      acknowledged: 3,
+      unacknowledgedCount: 0,
+    });
+    expect(calls).toEqual([["grp_a", iso(T0 - 5000)]]);
+  });
+
+  it("acknowledges a shown selection 200 at a time, every request bounded by the newest shown hit", async () => {
+    const calls: { ids: string[]; through: string }[] = [];
+    const client = {
+      bulkAckIncidentGroups: async (ids: string[], through: string) => {
+        calls.push({ ids, through });
+        return { acknowledged: ids.length };
+      },
+    };
+    const id = (n: number) => `grp_${String(n).padStart(12, "0")}`;
+    const shown = Array.from({ length: 250 }, (_, n) => group({ id: id(n), lastReceivedAt: iso(T0 - n * 1000) }));
+    const selected = [...shown.map((g) => g.id).reverse(), "grp_gone"];
+    await expect(ackShownGroups(client, shown, selected)).resolves.toBe(250);
+    expect(calls.map((c) => c.ids.length)).toEqual([200, 50]);
+    expect(calls.every((c) => c.through === iso(T0))).toBe(true);
+    // An id no longer shown is not sent.
+    expect(calls.flatMap((c) => c.ids)).not.toContain("grp_gone");
+    // Nothing shown is selected: nothing is sent.
+    calls.length = 0;
+    await expect(ackShownGroups(client, shown, ["grp_gone"])).resolves.toBeNull();
+    expect(calls).toEqual([]);
   });
 });
 

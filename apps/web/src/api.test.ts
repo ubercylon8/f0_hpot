@@ -142,6 +142,25 @@ describe("organisation and triage reads", () => {
     expect(url).toBe("/api/v1/incident-groups?suppressed=exclude&limit=50");
   });
 
+  // An ack without `through` acknowledges every hit of the group, unseen ones
+  // included: the bound must reach the body.
+  it("acknowledges a group only up to the time it is given", async () => {
+    const through = "2027-03-01T12:00:00.000Z";
+    let fetch = stubAnswer(200, { ok: true, acknowledged: 2, unacknowledgedCount: 0 });
+    await api.ackIncidentGroup("grp_abc123def456", through);
+    let [url, init] = fetch.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("/api/v1/incident-groups/grp_abc123def456/ack");
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(String(init.body))).toEqual({ through });
+
+    fetch = stubAnswer(200, { ok: true, acknowledged: 5 });
+    await api.bulkAckIncidentGroups(["grp_abc123def456", "grp_def456abc123"], through);
+    [url, init] = fetch.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("/api/v1/incident-groups/bulk-ack");
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(String(init.body))).toEqual({ ids: ["grp_abc123def456", "grp_def456abc123"], through });
+  });
+
   it("shows a refusal in the API's own words", async () => {
     stubAnswer(400, { error: "too_many_tags", message: "1 token(s) would have more than 16 tags (abcdefabcdef); nothing was changed" });
     await expect(api.bulkTagTokens(["abcdefabcdef"], ["x"], [])).rejects.toMatchObject({

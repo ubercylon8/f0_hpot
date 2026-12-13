@@ -12,7 +12,8 @@ import { InertText, inertString } from "@/lib/inert-text";
 import { collectPages } from "@/lib/organisation";
 import { localDateTime } from "@/lib/time";
 import {
-  bulkAckThrough,
+  ackShownGroup,
+  ackShownGroups,
   groupCountLine,
   groupLatestIncident,
   groupQuietLine,
@@ -52,8 +53,6 @@ export type IncidentPanelComponent = ComponentType<{ incident: Incident; canTria
 const GROUP_PAGE = 50;
 /** The most groups one request reads. */
 const GROUP_PAGE_MAX = 200;
-/** The most groups one bulk acknowledgement names. */
-const GROUP_BULK_ACK_MAX = 200;
 /** The most incidents an expanded group lists. */
 const GROUP_INCIDENTS_MAX = 200;
 
@@ -305,7 +304,7 @@ function GroupCard({
     setBusy(true);
     try {
       // Only what this row showed: incidents received up to its last hit.
-      const r = await api.ackIncidentGroup(g.id, g.lastReceivedAt);
+      const r = await ackShownGroup(api, g);
       toast.success(`${r.acknowledged} incident(s) acknowledged`);
       onChanged();
     } catch (err) {
@@ -437,18 +436,12 @@ export function IncidentGroupsView({
   }
 
   async function bulkAck() {
-    const ids = [...selected];
-    // Up to the newest hit shown among them: a hit received after the list
-    // was read stays unacknowledged, whatever this browser's clock says.
-    const through = bulkAckThrough(list, ids);
-    if (through === null) return;
     setBusy(true);
     try {
-      let acknowledged = 0;
-      for (let i = 0; i < ids.length; i += GROUP_BULK_ACK_MAX) {
-        const r = await api.bulkAckIncidentGroups(ids.slice(i, i + GROUP_BULK_ACK_MAX), through);
-        acknowledged += r.acknowledged;
-      }
+      // Up to the newest hit shown among them: a hit received after the list
+      // was read stays unacknowledged, whatever this browser's clock says.
+      const acknowledged = await ackShownGroups(api, list, [...selected]);
+      if (acknowledged === null) return;
       toast.success(`${acknowledged} incident(s) acknowledged`);
       setSelected(new Set());
       void reload();
