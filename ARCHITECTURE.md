@@ -11,7 +11,9 @@ Two halves feed one pipeline:
   itself is the sensor; a public **gateway** catches the reach-back.
 - **Endpoint agents** run emulated honeypots (SSH with a shell, SMB with a
   read-only share, RDP up to the NLA logon, fake HTTP login) and local
-  detectors (planted credentials, file-access watches) on hosts you control.
+  detectors (planted credentials, file-access watches, and a reader of a
+  domain controller's Security log that watches decoy accounts in Active
+  Directory) on hosts you control.
   A honeypot holds a real client for as long as it can and reports each
   step, but builds every answer in memory: it runs no process, opens no
   outbound connection and executes nothing a client sends (`AGENTS.md`, invariant
@@ -155,7 +157,8 @@ event could pick its severity and skip the rules.
 Agent detections still report against a **managed token id**, so a honeypot hit
 lands on the same revocable, alertable, filterable entity as a canarytoken hit.
 And an agent may report only a token it was **given** — one a sensor of its
-own references or a deployment queued for it carries (`agent_tokens`). A
+own references, a deployment queued for it or a breadcrumb it plants
+carries, or an enabled `winlog` sensor of its own lists (`agent_tokens`). A
 stolen agent key therefore cannot raise incidents on the rest of the estate's
 tokens. The check runs before the token is looked up, and every token the
 agent was not given answers the same `422 token_not_assigned`, so the answer
@@ -163,8 +166,34 @@ does not reveal which ids exist. A token the agent was given that has since
 been hard-deleted no longer exists to check against, and is refused the
 same way; a revoked or paused one answers `404`. The agent treats `422` as final and drops the
 event from its spool, which keeps a refused report from blocking every report
-behind it. Bindings are never removed while the agent exists, because a
+behind it. Bindings are not removed while the agent exists, because a
 trigger for a sensor removed a minute ago may still be in that agent's spool.
+The one exception is an `ad_account` token: it is bound only while an
+enabled `winlog` sensor of the agent lists it, and a save that stops
+listing it unbinds it in the same transaction. A decoy account is watched
+on purpose, by name; an agent that no longer watches it must not keep
+reporting on it, and the cost, a report of it still in the spool being
+refused, is the smaller one.
+
+### An Active Directory decoy is reported by its domain controller
+
+An `ad_account` token is an account in the operator's own Active Directory,
+made by a PowerShell script the token's files hold and the operator runs
+(`packages/tokens-core/src/directory-tokens.ts`). The product never
+connects to the domain and holds no credential of it; the script draws the
+account's password itself and shows it to no one. Nothing reaches the
+gateway: a `winlog` sensor on a domain controller reads the controller's
+Security log through `agent/internal/winevt` and reports the events that
+name a listed account, on the account's token, by the agent branch above.
+
+So its severity stops at `high`, a successful logon as the decoy
+included. The event is the agent's word for what the log holds, and only
+the API's two proofs make a `critical`. The subscription's query names
+event ids only and the names are matched in the agent: a client chooses
+the case and form of the name it sends, and nothing an event carries is
+ever put in a query. A report's `eventId` is derived from the controller,
+the record, the event id and its time, so an event read again after a
+crash is the same event at ingest.
 
 ### Captured credentials leave the event at ingest
 
@@ -252,7 +281,8 @@ four of an inbox.
 
 An event can be held at three places on its way to a receiver, and each
 retries until the next hop takes it. The sender mints an `eventId` once per
-event and ingest dedupes on `(token id, eventId)`, so a retried post never
+event (a `winlog` report derives its own from the event log record, so a
+record read twice is one event) and ingest dedupes on `(token id, eventId)`, so a retried post never
 makes a second incident; the incident's `seenAt` is the time the event
 happened, not the time it finally arrived.
 
@@ -788,6 +818,28 @@ the reason, so that it is changed on purpose or not at all.
     from their own event by padding their call's record; the cost is
     16 MiB of bodies in flight at most.
 
+45. **An Active Directory decoy is made by the operator's own script, not
+    by the product.** The product holds no credential of the domain and
+    never connects to it; the password is drawn by the script and known to
+    no one.
+46. **A `winlog` report is at most `high`, a successful logon as a decoy
+    included.** It is an agent's report; `critical` stays the API's verdict
+    on its two proofs.
+47. **An `ad_account` token is bound only while an enabled `winlog` sensor
+    lists it.** An agent that no longer watches a decoy must not report on
+    it; a report of it still in the spool is refused.
+48. **The `winlog` query names event ids only; account names are matched
+    in the agent.** A client chooses the name's case and form, and nothing
+    from an event or a token is put in a query; the cost is that every
+    event of those ids on a controller is read.
+49. **An enabled `winlog` sensor is refused for a non-Windows agent,
+    rather than run in an "unsupported" state.** A sensor that cannot run
+    would show failed and page; the save says why instead.
+50. **The event log binding is its own package with its own guards.**
+    `agent/internal/sensors` keeps its ban on `golang.org/x/sys`;
+    `agent/internal/winevt` may load `wevtapi.dll` and its six procedures
+    only, with no callback, and nothing else of the agent may.
+
 ## Where to look
 
 | Question | File |
@@ -812,5 +864,8 @@ the reason, so that it is changed on purpose or not at all.
 | What does a cloud decoy's module make, and what does it report? | `packages/tokens-core/src/cloud-modules.ts`, `cloud-tokens.ts` |
 | How does a cloud's event become a `key_used`? | `apps/gateway/src/cloud-body.ts`, then `apps/api/src/cloud/store.ts` (`cloudSecretVerdict`), `cloud/ingest.ts`, `routes/tokens.ts` |
 | How is a cloud decoy set up and armed? | `apps/api/src/routes/cloud.ts`, `cloud/store.ts` |
+| What do an Active Directory decoy's scripts do? | `packages/tokens-core/src/directory-tokens.ts`, `packages/shared/src/directory.ts` |
+| Which events does the `winlog` sensor report, and how? | `agent/internal/sensors/winlog.go`, `winlog_map.go`, `winlog_event.go`; the binding `agent/internal/winevt/` |
+| Which tokens may a `winlog` sensor list, and when are they bound? | `apps/api/src/routes/agents.ts` (`resolveWinlogAccounts`, the sensor save) |
 | When is the operator told an agent went quiet? | `apps/api/src/alerts/agent-monitor.ts` |
 | What shapes cross app boundaries? | `packages/shared/src/` |
