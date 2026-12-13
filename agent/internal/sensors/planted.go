@@ -98,7 +98,8 @@ func (PlantedCredentialSensor) Start(ctx context.Context, cfg map[string]interfa
 	// again, the sensor shows running and watches again (one log line). A
 	// file that is gone is bait_file_deleted, once, and the sensor ends: a
 	// deleted bait is evidence, and it is not planted again by the sensor
-	// (saving the sensor in the console plants it again).
+	// (changing the sensor in the console, or disabling and enabling it,
+	// plants it again; saving it unchanged does not restart it).
 	tampered, failedWith := "", ""
 	fail := func(msg string) {
 		if msg != failedWith {
@@ -127,9 +128,10 @@ func (PlantedCredentialSensor) Start(ctx context.Context, cfg map[string]interfa
 			// Bait gone: reported once, and the sensor stops. A deleted bait
 			// is evidence and is not planted again by the sensor; nothing
 			// watches the path now, and the state says so (the console
-			// shows the breadcrumb refused) until the sensors are saved.
+			// shows the breadcrumb refused) until the sensor is changed, or
+			// disabled and enabled.
 			trigger(map[string]interface{}{"event": "bait_file_deleted", "label": label, "path": path})
-			msg := path + " was deleted; the sensor stopped: save the sensors to plant it again"
+			msg := path + " was deleted; the sensor stopped: change the sensor, or disable and enable it, to plant it again"
 			log.Printf("[planted_credential] %s", msg)
 			failedWith = ""
 			fail(msg)

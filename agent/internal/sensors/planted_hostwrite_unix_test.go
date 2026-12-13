@@ -409,7 +409,8 @@ func TestPlantedCredentialFlippedEveryMillisecondReportsAtMostOncePerInterval(t 
 }
 
 // A deleted bait is evidence: reported once, and not planted again by the
-// sensor (saving the sensor in the console plants it again).
+// sensor (changing it in the console, or disabling and enabling it,
+// plants it again).
 func TestPlantedCredentialDeletedIsReportedOnceAndNotPlantedAgain(t *testing.T) {
 	f := plantedSetup(t)
 	p := filepath.Join(f.dir, "creds.txt")
@@ -427,7 +428,7 @@ func TestPlantedCredentialDeletedIsReportedOnceAndNotPlantedAgain(t *testing.T) 
 	}
 	// Nothing watches it now, and the state says so (the console shows the
 	// breadcrumb refused), with what to do.
-	if s := rec.snapshot(); s.State != stateFailed || !strings.Contains(s.Error, p+" was deleted") || !strings.Contains(s.Error, "save the sensors to plant it again") {
+	if s := rec.snapshot(); s.State != stateFailed || !strings.Contains(s.Error, p+" was deleted") || !strings.Contains(s.Error, "change the sensor, or disable and enable it, to plant it again") {
 		t.Fatalf("after the deletion the sensor is %+v; want failed, naming the deletion and what to do", s)
 	}
 	time.Sleep(1500 * time.Millisecond)
@@ -436,9 +437,9 @@ func TestPlantedCredentialDeletedIsReportedOnceAndNotPlantedAgain(t *testing.T) 
 	}
 }
 
-// A sensor started again after its bait was deleted (the sensors saved,
-// or any of them changed: every sensor restarts) plants it again, says so
-// in the log, and shows running once it is planted.
+// A sensor started again after its bait was deleted (it was changed, or
+// disabled and enabled) plants it again, says so in the log, and shows
+// running once it is planted.
 func TestPlantedCredentialStartedAgainAfterADeletionPlantsItAgainAndSaysSo(t *testing.T) {
 	f := plantedSetup(t)
 	p := filepath.Join(f.dir, "creds.txt")
@@ -461,6 +462,39 @@ func TestPlantedCredentialStartedAgainAfterADeletionPlantsItAgainAndSaysSo(t *te
 	if got := triggers(); len(got) != 0 {
 		t.Fatalf("planting it again reported %+v", got)
 	}
+}
+
+// What the state of a deleted bait tells the operator works: delivered
+// unchanged, the sensor is kept and the bait stays down; disabled and
+// enabled, it starts again and plants the bait.
+func TestADeletedBaitIsPlantedAgainByWhatItsStateSays(t *testing.T) {
+	f := plantedSetup(t)
+	registerFunc(t, "planted_credential", PlantedCredentialSensor{}.Start)
+	p := filepath.Join(f.dir, "creds.txt")
+	spec := SensorSpec{ID: "sns_p", Kind: "planted_credential", Enabled: true,
+		Config: map[string]interface{}{"path": p, "content": "svc / x\n", "interval_seconds": float64(1)}}
+	off := spec
+	off.Enabled = false
+	applyOK(t, []SensorSpec{spec}, 0, 0, 1)
+	waitFor(t, 10*time.Second, "the file to be planted", func() bool { return len(f.manifest(t)) == 1 })
+	time.Sleep(300 * time.Millisecond)
+	must(t, os.Remove(p))
+	waitFor(t, 10*time.Second, "the sensor to stop", func() bool { return stateOf(t, 0).State == stateFailed })
+	waitEnded(t, "sns_p")
+	if e := stateOf(t, 0).Error; !strings.Contains(e, "change the sensor, or disable and enable it, to plant it again") {
+		t.Fatalf("state error %q does not say what to do", e)
+	}
+
+	applyOK(t, []SensorSpec{spec}, 1, 0, 0)
+	time.Sleep(300 * time.Millisecond)
+	if _, err := os.Lstat(p); !os.IsNotExist(err) {
+		t.Fatalf("an unchanged delivery planted the bait again: %v", err)
+	}
+
+	applyOK(t, []SensorSpec{off}, 0, 1, 0)
+	applyOK(t, []SensorSpec{spec}, 0, 0, 1)
+	waitFor(t, 10*time.Second, "the file to be planted again", func() bool { _, err := os.Lstat(p); return err == nil })
+	holds(t, p, "svc / x\n")
 }
 
 // The same tamper after the file was put back is a new change: reported,
