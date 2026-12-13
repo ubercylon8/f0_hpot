@@ -24,6 +24,8 @@ import { localDateTime } from "@/lib/time";
 import {
   fromLocalInput,
   localInputValue,
+  NOBODY_TOLD,
+  suppressionChangeNotice,
   suppressionFormError,
   suppressionFormStart,
   suppressionScopeLine,
@@ -63,7 +65,6 @@ const SUPPRESSION_SENTENCE =
   "A suppression stops alerts, not detection: matching incidents are still recorded and shown with its reason. Critical incidents are never suppressed. Every change is announced to every channel that receives system alerts.";
 
 /** Said after a change that no channel was told of. */
-const NOBODY_TOLD = "No channel receives system alerts: nobody was told about this change.";
 
 
 // ---- Known networks ---------------------------------------------------------
@@ -516,9 +517,10 @@ function SuppressionsCard() {
   const rows = data ?? [];
 
   function changed(change: SuppressionChange, done: string) {
-    setNobodyTold(!change.announced);
-    if (change.announced) toast.success(done);
-    else toast.warning(NOBODY_TOLD);
+    const notice = suppressionChangeNotice(change, done);
+    setNobodyTold(notice.nobodyTold);
+    if (notice.tone === "success") toast.success(notice.text);
+    else toast.warning(notice.text);
     void reload();
   }
 

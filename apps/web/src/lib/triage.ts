@@ -13,6 +13,7 @@ import {
   type IncidentGroup,
   type SourceLabels,
   type Suppression,
+  type SuppressionChange,
   type SuppressionState,
 } from "@f0/deception-shared";
 import type { Incident } from "../api.js";
@@ -159,6 +160,24 @@ export function suppressionScopeLine(s: Pick<Suppression, "tokenTags" | "tokenTy
   if (s.tokenTags.length > 0) parts.push(`tagged ${s.tokenTags.join(", ")}`);
   if (s.tokenTypes.length > 0) parts.push(`of type${s.tokenTypes.length === 1 ? "" : "s"} ${s.tokenTypes.join(", ")}`);
   return parts.join(" ");
+}
+
+/** Said when a suppression change reached no channel. */
+export const NOBODY_TOLD = "No channel receives system alerts: nobody was told about this change.";
+
+/**
+ * What the console says after a suppression change: `done` when it was
+ * announced, a warning when no channel was told, and "nothing changed" for
+ * an edit the API found to change nothing (it announced nothing, as there
+ * was nothing to tell).
+ */
+export function suppressionChangeNotice(
+  change: SuppressionChange,
+  done: string,
+): { tone: "success" | "warning"; text: string; nobodyTold: boolean } {
+  if (change.unchanged) return { tone: "success", text: "nothing changed", nobodyTold: false };
+  if (change.announced) return { tone: "success", text: done, nobodyTold: false };
+  return { tone: "warning", text: NOBODY_TOLD, nobodyTold: true };
 }
 
 /** A suppression as its form holds it: `startsAt` null is now; times as UTC ISO. */

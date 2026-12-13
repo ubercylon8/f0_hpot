@@ -16,6 +16,7 @@ import {
   localInputValue,
   sourceLabelAgentLines,
   sourceLabelText,
+  suppressionChangeNotice,
   suppressionFormError,
   suppressionFormStart,
   suppressionScopeLine,
@@ -272,5 +273,27 @@ describe("suppressions", () => {
     expect(suppressionFormError({ ...form, startsAt: suppressionFormStart("", stored) }, T0)).toBeNull();
     // Read as "now" it would be 100 days long: refused for a window the API would accept.
     expect(suppressionFormError({ ...form, startsAt: null }, T0)).toBe(SUPPRESSION_REFUSAL_MESSAGES.window_too_long);
+  });
+});
+
+describe("suppressionChangeNotice", () => {
+  const sup = { id: "sup_1" } as never;
+  it("an announced change is done; one nobody was told of says so; one that changed nothing says that", () => {
+    expect(suppressionChangeNotice({ suppression: sup, announced: true }, "suppression saved")).toEqual({
+      tone: "success",
+      text: "suppression saved",
+      nobodyTold: false,
+    });
+    expect(suppressionChangeNotice({ suppression: sup, announced: false }, "suppression saved")).toEqual({
+      tone: "warning",
+      text: "No channel receives system alerts: nobody was told about this change.",
+      nobodyTold: true,
+    });
+    // Nothing changed, nothing to tell: not the warning.
+    expect(suppressionChangeNotice({ suppression: sup, announced: false, unchanged: true }, "suppression saved")).toEqual({
+      tone: "success",
+      text: "nothing changed",
+      nobodyTold: false,
+    });
   });
 });

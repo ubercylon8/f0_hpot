@@ -215,7 +215,13 @@ export function registerSourceRoutes(
     if (!("suppression" in result)) return refuseSuppression(reply, result);
     if (result.announced) deps.onAlert?.();
     request.audit.target = { type: "suppression", id: result.suppression.id };
-    request.audit.detail = { cidr: result.suppression.cidr, startsAt, endsAt: result.suppression.endsAt };
+    request.audit.detail = {
+      cidr: result.suppression.cidr,
+      tokenTags: result.suppression.tokenTags,
+      tokenTypes: result.suppression.tokenTypes,
+      startsAt,
+      endsAt: result.suppression.endsAt,
+    };
     return reply.code(201).send(result);
   });
 
@@ -227,6 +233,7 @@ export function registerSourceRoutes(
     const at = now();
     const atIso = new Date(at).toISOString();
     const actor = actorLabel(request.principal);
+    // An edit that changes nothing writes, announces and audits nothing: the row as it is.
     const result = db.transaction((tx): (SuppressionChange & { fields: string[] }) | SuppressionRefusal => {
       const current = suppressionRow(tx, id);
       if (!current) return { status: 404 };
@@ -255,6 +262,7 @@ export function registerSourceRoutes(
       const fields = (["cidr", "tokenTags", "tokenTypes", "startsAt", "endsAt", "reason"] as const).filter(
         (f) => JSON.stringify(next[f]) !== JSON.stringify(before[f]),
       );
+      if (fields.length === 0) return { suppression: before, announced: false, unchanged: true, fields };
       const updated = {
         ...current,
         ...next,
@@ -281,8 +289,12 @@ export function registerSourceRoutes(
       return { suppression, announced, fields };
     });
     if (!("suppression" in result)) return refuseSuppression(reply, result);
-    if (result.announced) deps.onAlert?.();
     const { fields, ...change } = result;
+    if (change.unchanged) {
+      request.audit.unchanged = true;
+      return reply.send(change);
+    }
+    if (result.announced) deps.onAlert?.();
     request.audit.detail = { fields, cidr: change.suppression.cidr, endsAt: change.suppression.endsAt };
     return reply.send(change);
   });

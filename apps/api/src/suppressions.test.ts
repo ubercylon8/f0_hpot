@@ -254,6 +254,8 @@ describe("suppression routes", () => {
     const audit = s.db.select().from(auditLog).where(eq(auditLog.action, "suppression.create")).all();
     expect(audit).toHaveLength(1);
     expect(audit[0]).toMatchObject({ outcome: "ok", targetType: "suppression", targetId: sup.id });
+    // The audit row holds the scope the alert names.
+    expect(audit[0]?.detail).toEqual({ cidr: sup.cidr, tokenTags: [], tokenTypes: [], startsAt: sup.startsAt, endsAt: sup.endsAt });
 
     const announced = s.systemAlerts();
     expect(announced).toHaveLength(1);
@@ -426,6 +428,33 @@ describe("suppression routes", () => {
 
     expect((await s.call("PATCH", "/api/v1/suppressions/sup_missing00000", { reason: "x" })).statusCode).toBe(404);
     expect((await s.call("PATCH", `/api/v1/suppressions/${active.id}`, {})).statusCode).toBe(400);
+  });
+
+  it("an edit that changes nothing answers the row as it is: no revision, no announcement, no audit row", async () => {
+    const s = await setup();
+    const { suppression: sup } = await s.create({ cidr: "2001:db8::/48", tokenTags: ["lab"], tokenTypes: ["dns"] });
+    const audits = () => s.db.select().from(auditLog).where(eq(auditLog.action, "suppression.update")).all();
+    s.clock.t += 10_000;
+    // Every field sent back as it is, the cidr written another way.
+    const res = await s.call("PATCH", `/api/v1/suppressions/${sup.id}`, {
+      cidr: "2001:DB8:0::/48",
+      tokenTags: ["lab"],
+      tokenTypes: ["dns"],
+      startsAt: sup.startsAt,
+      endsAt: sup.endsAt,
+      reason: sup.reason,
+    });
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.json()).toEqual({ suppression: sup, announced: false, unchanged: true });
+    expect(suppressionChangeSchema.parse(res.json())).toEqual({ suppression: sup, announced: false, unchanged: true });
+    expect(s.systemAlerts()).toHaveLength(1);
+    expect(audits()).toEqual([]);
+    expect((await s.call("GET", "/api/v1/suppressions")).json()).toEqual([sup]);
+    // A real change after it is revision 2, as ever.
+    const changed = await s.call("PATCH", `/api/v1/suppressions/${sup.id}`, { reason: "longer" });
+    expect(suppressionChangeSchema.parse(changed.json())).toMatchObject({ announced: true, suppression: { revision: 2 } });
+    expect(changed.json()).not.toHaveProperty("unchanged");
+    expect(audits()).toHaveLength(1);
   });
 
   it("ends one: announced; then an edit or a second end is refused; an expired one is ended too", async () => {

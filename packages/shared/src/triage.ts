@@ -256,6 +256,14 @@ export const suppressionSchema = z.object({
 });
 export type Suppression = z.infer<typeof suppressionSchema>;
 
-/** The answer to a suppression change: the row, and whether a system alert announcing it was enqueued. */
-export const suppressionChangeSchema = z.object({ suppression: suppressionSchema, announced: z.boolean() });
+/**
+ * The answer to a suppression change: the row, and whether a system alert
+ * announcing it was enqueued. `unchanged` marks an edit whose values were
+ * all the stored ones: nothing was written, announced or audited.
+ */
+export const suppressionChangeSchema = z.object({
+  suppression: suppressionSchema,
+  announced: z.boolean(),
+  unchanged: z.literal(true).optional(),
+});
 export type SuppressionChange = z.infer<typeof suppressionChangeSchema>;
