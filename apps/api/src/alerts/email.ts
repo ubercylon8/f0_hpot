@@ -2,7 +2,7 @@ import nodemailer from "nodemailer";
 import type SMTPConnection from "nodemailer/lib/smtp-connection/index.js";
 import { scrubbedReply, type SentCredentials } from "./http.js";
 import { guardedSmtpSocket } from "./smtp-socket.js";
-import { breadcrumbLine, cloudLine, oneLine, reportedByLine, rendering, sourceText, summaryLine } from "./render.js";
+import { breadcrumbLine, cloudLine, oneLine, reportedByLine, rendering, sourceText, summaryLine, techniquesLine } from "./render.js";
 import { SendError, type AlertPayload, type AlertSender } from "./types.js";
 
 interface EmailConfig {
@@ -117,6 +117,8 @@ export function renderText(alert: AlertPayload): string {
     const lines = [summary, ``];
     if (alert.kind === "digest") lines.push(`Token:   ${alert.tokenType} (${alert.tokenId})`);
     lines.push(`Severity: ${alert.severity}`, `Seen at:  ${alert.seenAt}`);
+    const techniques = techniquesLine(alert);
+    if (techniques) lines.push(techniques);
     return lines.join("\n");
   }
   const e = alert.event;
@@ -134,6 +136,8 @@ export function renderText(alert: AlertPayload): string {
   if (reportedBy) lines.push(reportedBy);
   const breadcrumb = breadcrumbLine(alert);
   if (breadcrumb) lines.push(breadcrumb);
+  const techniques = techniquesLine(alert);
+  if (techniques) lines.push(techniques);
   if (e.http) {
     lines.push(`HTTP: ${oneLine(e.http.method)} ${oneLine(e.http.host)}${oneLine(e.http.path)}`);
     if (e.http.userAgent) lines.push(`User-Agent: ${oneLine(e.http.userAgent)}`);

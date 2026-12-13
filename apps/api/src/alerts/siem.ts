@@ -3,7 +3,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import { discard, postToReceiver, quotedReply } from "./http.js";
-import { alertBreadcrumb, breadcrumbLine, cloudLine, cloudSummary, oneLine, rendering, reportingAgent, sourceText, summaryLine } from "./render.js";
+import {
+  alertAttack,
+  alertBreadcrumb,
+  breadcrumbLine,
+  cloudLine,
+  cloudSummary,
+  ecsThreat,
+  oneLine,
+  rendering,
+  reportingAgent,
+  sourceText,
+  summaryLine,
+  techniqueIds,
+} from "./render.js";
 import { SendError, type AlertSender } from "./types.js";
 
 interface ElasticConfig {
@@ -33,6 +46,8 @@ export const elasticsearchSender: AlertSender = {
     const reporter = reportingAgent(alert);
     const crumb = alertBreadcrumb(alert);
     const cloud = alert.kind === "incident" ? cloudSummary(alert) : null;
+    const attack = alertAttack(alert);
+    const threat = ecsThreat(alert);
     const body = rendering(() =>
       JSON.stringify({
         "@timestamp": alert.seenAt,
@@ -49,6 +64,9 @@ export const elasticsearchSender: AlertSender = {
         ...(reporter ? { agent_id: reporter.id, agent_hostname: reporter.hostname } : {}),
         ...(crumb ? { breadcrumb: crumb, message: breadcrumbLine(alert) } : {}),
         ...(cloud !== null ? { cloud_summary: cloud } : {}),
+        // The techniques as stored, and as ECS reads them.
+        ...(attack !== null ? { attack } : {}),
+        ...(threat !== null ? { threat } : {}),
       }),
     );
     const res = await postToReceiver("elasticsearch", `${cfg.url}/${index}/_doc`, {
@@ -91,8 +109,9 @@ export const lokiSender: AlertSender = {
     const reporter = reportingAgent(alert);
     const crumb = alertBreadcrumb(alert);
     const cloud = cloudLine(alert);
+    const techniques = techniqueIds(alert);
     const body = rendering(() => {
-      const line =
+      const said =
         summaryLine(alert) ??
         `canary_triggered token=${alert.tokenId} type=${alert.tokenType} ` +
           `severity=${alert.severity} source=${lokiValue(sourceText(alert) ?? "not_stated")} ` +
@@ -100,6 +119,8 @@ export const lokiSender: AlertSender = {
           (reporter ? ` agent=${lokiValue(reporter.hostname)} agent_id=${lokiValue(reporter.id)}` : "") +
           (crumb ? ` breadcrumb=${lokiValue(crumb.id)} breadcrumb_match=${lokiValue(crumb.match)}; ${breadcrumbLine(alert)}` : "") +
           (cloud ? `; ${cloud}` : "");
+      // Last, so it ends the line: ids only (attackTechniqueIdSchema), no space in them.
+      const line = said + (techniques !== null ? ` techniques=${techniques}` : "");
       return JSON.stringify({
         streams: [
           {

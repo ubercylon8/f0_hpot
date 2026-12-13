@@ -57,6 +57,7 @@ import { BadCursorError, cloudOf, containsPattern, listTokensLegacy, listTokensP
 import { newId, newTokenId } from "../ids.js";
 import { loadSourceIndex, sourceLabelsFor } from "../triage/networks.js";
 import { acknowledgeIncidents, groupSourceKey, joinGroup } from "../triage/groups.js";
+import { incidentTechniques } from "../attack.js";
 import { matchSuppression } from "../triage/suppressions.js";
 import { tagChangeAnnouncement, tagsInUse } from "../triage/tag-changes.js";
 import type { AlertPipeline } from "../alerts/pipeline.js";
@@ -615,6 +616,7 @@ export function registerTokenRoutes(
         id: incidents.id,
         tokenId: incidents.tokenId,
         tokenType: tokens.type,
+        tokenConfig: tokens.config,
         severity: incidents.severity,
         acknowledged: incidents.acknowledged,
         event: incidents.event,
@@ -641,12 +643,14 @@ export function registerTokenRoutes(
     }
     // Source labels are found as the rows are read, once per request.
     const sources = loadSourceIndex(db, { now: now(), log: request.log });
-    return stmt.all().map(({ suppressionId, suppressionReason, ...row }) => ({
+    // Techniques from the joined token's type and config (attack.ts): no lookup per row.
+    return stmt.all().map(({ suppressionId, suppressionReason, tokenConfig, ...row }) => ({
       ...row,
       suppression: suppressionOf(suppressionId, suppressionReason),
       event: redactStored(row.event),
       breadcrumb: storedBreadcrumb(row.breadcrumb, row.id, request.log),
       sourceLabels: sourceLabelsFor(sources, row.sourceIp),
+      attack: { techniques: incidentTechniques({ tokenType: row.tokenType, tokenConfig, event: row.event }) },
     }));
   });
 
@@ -657,6 +661,7 @@ export function registerTokenRoutes(
         id: incidents.id,
         tokenId: incidents.tokenId,
         tokenType: tokens.type,
+        tokenConfig: tokens.config,
         severity: incidents.severity,
         acknowledged: incidents.acknowledged,
         event: incidents.event,
@@ -682,7 +687,7 @@ export function registerTokenRoutes(
       .where(eq(incidents.id, id))
       .get();
     if (!row) return reply.notFound("incident not found");
-    const { agentHostname, agentFound, suppressionId, suppressionReason, ...incident } = row;
+    const { agentHostname, agentFound, suppressionId, suppressionReason, tokenConfig, ...incident } = row;
     // The reporting agent while its record exists; the id alone stays on
     // the incident after the agent is revoked.
     const agent = agentFound !== null ? { id: agentFound, hostname: agentHostname } : null;
@@ -713,6 +718,7 @@ export function registerTokenRoutes(
       event: redactStored(incident.event),
       breadcrumb: storedBreadcrumb(incident.breadcrumb, incident.id, request.log),
       sourceLabels: sourceLabelsFor(loadSourceIndex(db, { now: now(), log: request.log }), incident.sourceIp),
+      attack: { techniques: incidentTechniques({ tokenType: incident.tokenType, tokenConfig, event: incident.event }) },
       agent,
       alerts: deliveries,
     };
@@ -877,19 +883,23 @@ export function registerTokenRoutes(
   });
 
   app.get("/api/v1/tokens/:id/incidents", { config: { permission: "read" } }, async (request, reply) => {    const { id } = request.params as { id: string };
+    // The token is joined for the techniques (attack.ts), left: an incident
+    // stored while foreign keys were off can outlive it, and lists none.
     const rows = db
-      .select()
+      .select({ incident: incidents, tokenType: tokens.type, tokenConfig: tokens.config })
       .from(incidents)
+      .leftJoin(tokens, eq(tokens.id, incidents.tokenId))
       .where(eq(incidents.tokenId, id))
       .orderBy(desc(incidents.seenAt))
       .limit(200)
       .all();
     const sources = loadSourceIndex(db, { now: now(), log: request.log });
-    return rows.map(({ breadcrumbId: _id, ...row }) => ({
+    return rows.map(({ incident: { breadcrumbId: _id, ...row }, tokenType, tokenConfig }) => ({
       ...row,
       event: redactStored(row.event),
       breadcrumb: storedBreadcrumb(row.breadcrumb, row.id, request.log),
       sourceLabels: sourceLabelsFor(sources, row.sourceIp),
+      attack: { techniques: incidentTechniques({ tokenType, tokenConfig, event: row.event }) },
     }));
   });
 
@@ -1211,6 +1221,7 @@ export function registerTokenRoutes(
               incidentId,
               tokenId: token.id,
               tokenType: token.type,
+              tokenConfig: token.config,
               tokenTags: storedTags(token.tags),
               severity,
               sourceIp,

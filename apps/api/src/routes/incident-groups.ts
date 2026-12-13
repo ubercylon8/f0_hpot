@@ -21,6 +21,7 @@ import { acknowledgeGroups } from "../triage/groups.js";
 import { loadSourceIndex, sourceLabelsFor } from "../triage/networks.js";
 import { redactStored, searchableEvent } from "../vault.js";
 import { containsPattern } from "../token-list.js";
+import { incidentTechniques } from "../attack.js";
 
 /*
  * Incident groups (triage/groups.ts): the list the console triages from,
@@ -103,7 +104,7 @@ export function registerIncidentGroupRoutes(app: FastifyInstance, db: Db, now: (
     if (query.suppressed === "only") conditions.push(gt(incidentGroups.suppressedCount, 0));
 
     const rows = db
-      .select({ group: incidentGroups, tokenType: tokens.type, tokenTags: tokens.tags })
+      .select({ group: incidentGroups, tokenType: tokens.type, tokenTags: tokens.tags, tokenConfig: tokens.config })
       .from(incidentGroups)
       .innerJoin(tokens, eq(tokens.id, incidentGroups.tokenId))
       .where(conditions.length > 0 ? and(...conditions) : undefined)
@@ -134,7 +135,7 @@ export function registerIncidentGroupRoutes(app: FastifyInstance, db: Db, now: (
     );
     const sources = loadSourceIndex(db, { now: now(), log: request.log });
     const at = now();
-    const groups: IncidentGroup[] = page.map(({ group: g, tokenType, tokenTags }) => {
+    const groups: IncidentGroup[] = page.map(({ group: g, tokenType, tokenTags, tokenConfig }) => {
       const { sourceIp, agentId } = sourceOf(g.sourceKey);
       const last = latest.get(g.lastIncidentId);
       const event = last ? redactStored(last.event) : null;
@@ -166,6 +167,10 @@ export function registerIncidentGroupRoutes(app: FastifyInstance, db: Db, now: (
           : null,
         suppressions: held.get(g.id) ?? [],
         sourceLabels: sourceLabelsFor(sources, sourceIp),
+        // Its token's techniques (type and config), and the sensor of its
+        // latest hit when an agent reported it (attack.ts): the joined token
+        // and the latest incident read above, no lookup per group.
+        attack: { techniques: incidentTechniques({ tokenType, tokenConfig, event: last?.event ?? null }) },
       };
     });
     const answer: IncidentGroupPage = { groups, nextCursor };

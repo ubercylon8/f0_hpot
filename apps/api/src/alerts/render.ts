@@ -5,11 +5,15 @@
 import { createHash } from "node:crypto";
 import {
   CLOUD_TOKEN_PROVIDER,
+  attackSchema,
+  attackTacticSchema,
+  type Attack,
   cloudEventDetailSchema,
   cloudOutcomeSchema,
   cloudSecretVerdictSchema,
   incidentBreadcrumbSentence,
 } from "@f0/deception-shared";
+import { ATTACK_TACTIC_NAMES } from "../attack.js";
 import { RenderError, type AlertPayload } from "./types.js";
 
 /**
@@ -214,4 +218,45 @@ export function summaryLine(alert: AlertPayload): string | null {
   }
   const ip = alert.event.sourceIp;
   return oneLine(`${head} from ${ip ? ip : "an unknown source"} ${window}`);
+}
+
+/**
+ * The ATT&CK techniques the alert's payload holds (found when it was
+ * queued, attack.ts), or null: an alert stored before the field existed, a
+ * stored value that is not a well-formed `attack`, and a system alert hold
+ * none. Each channel renders this and nothing else.
+ */
+export function alertAttack(alert: AlertPayload): Attack | null {
+  if (alert.kind === "system") return null;
+  const parsed = attackSchema.safeParse(alert.attack);
+  return parsed.success ? parsed.data : null;
+}
+
+/** The technique ids, comma-separated (`T1021.004,T1110`), or null when there are none. */
+export function techniqueIds(alert: AlertPayload): string | null {
+  const techniques = alertAttack(alert)?.techniques ?? [];
+  return techniques.length === 0 ? null : techniques.map((t) => t.id).join(",");
+}
+
+/** "Techniques: <id> <name>, …" for a text channel (oneLine), or null when there are none. */
+export function techniquesLine(alert: AlertPayload): string | null {
+  const techniques = alertAttack(alert)?.techniques ?? [];
+  if (techniques.length === 0) return null;
+  return oneLine(`Techniques: ${techniques.map((t) => `${t.id} ${t.name}`).join(", ")}`);
+}
+
+/**
+ * ECS `threat.*` for the techniques, or null when there are none: the
+ * framework, each technique's id and name, and their tactics once each in
+ * the matrix's order, by MITRE's display names.
+ */
+export function ecsThreat(alert: AlertPayload): Record<string, unknown> | null {
+  const techniques = alertAttack(alert)?.techniques ?? [];
+  if (techniques.length === 0) return null;
+  const tactics = new Set(techniques.flatMap((t) => t.tactics));
+  return {
+    framework: "MITRE ATT&CK",
+    technique: { id: techniques.map((t) => t.id), name: techniques.map((t) => t.name) },
+    tactic: { name: attackTacticSchema.options.filter((t) => tactics.has(t)).map((t) => ATTACK_TACTIC_NAMES[t]) },
+  };
 }
