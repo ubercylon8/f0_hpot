@@ -156,7 +156,7 @@ func strip(event map[string]interface{}, fields []string) (map[string]interface{
 	if rest == nil {
 		return event, nil
 	}
-	out := make(map[string]interface{}, len(event)+1)
+	out := make(map[string]interface{}, len(event))
 	for k, v := range event {
 		out[k] = v
 	}
