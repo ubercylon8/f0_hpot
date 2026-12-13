@@ -5,7 +5,9 @@
 import { describe, it, expect } from "vitest";
 import { parseCidr, type Cidr } from "./cidr.js";
 import {
+  SUPPRESSION_MAX_LEAD_MS,
   SUPPRESSION_MAX_MS,
+  SUPPRESSION_REFUSAL_MESSAGES,
   cidrTooBroad,
   incidentGroupAckSchema,
   incidentGroupBulkAckSchema,
@@ -43,6 +45,16 @@ describe("suppressionWindowError", () => {
     expect(suppressionWindowError(iso(T0 - 2000), iso(T0), T0)).toBe("window_invalid");
     expect(suppressionWindowError(iso(T0 - 2000), iso(T0 + 1), T0)).toBeNull();
     expect(suppressionWindowError("never", iso(T0 + 1), T0)).toBe("window_invalid");
+  });
+
+  it("starts at most 30 days ahead, in words the API and the console share", () => {
+    expect(SUPPRESSION_MAX_LEAD_MS).toBe(30 * 86_400_000);
+    expect(SUPPRESSION_REFUSAL_MESSAGES).toEqual({
+      cidr_too_broad: "a suppression covers at most a /16 (IPv4) or a /48 (IPv6)",
+      window_invalid: "the end must be after the start and in the future",
+      window_too_long: "a suppression lasts at most 90 days from its start",
+      start_too_late: "a suppression starts at most 30 days from now",
+    });
   });
 });
 

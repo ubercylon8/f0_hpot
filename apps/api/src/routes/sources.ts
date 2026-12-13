@@ -15,6 +15,8 @@ import {
   suppressionInputSchema,
   suppressionPatchSchema,
   suppressionStateOf,
+  SUPPRESSION_MAX_LEAD_MS,
+  SUPPRESSION_REFUSAL_MESSAGES,
   suppressionWindowError,
   type KnownNetwork,
   type Suppression,
@@ -28,7 +30,6 @@ import { actorOf } from "../audit.js";
 import {
   announceSuppression,
   scopeReadable,
-  SUPPRESSION_MAX_LEAD_MS,
   suppressionOf,
   suppressionRow,
 } from "../triage/suppressions.js";
@@ -320,9 +321,9 @@ function actorLabel(request: FastifyRequest): string {
 }
 
 const SUPPRESSION_REFUSALS = {
-  cidr_too_broad: { status: 400, error: "cidr_too_broad", message: "a suppression covers at most a /16 (IPv4) or a /48 (IPv6)" },
-  window_invalid: { status: 400, error: "window_invalid", message: "the end must be after the start and in the future" },
-  window_too_long: { status: 400, error: "window_too_long", message: "a suppression lasts at most 90 days from its start" },
+  cidr_too_broad: { status: 400, error: "cidr_too_broad", message: SUPPRESSION_REFUSAL_MESSAGES.cidr_too_broad },
+  window_invalid: { status: 400, error: "window_invalid", message: SUPPRESSION_REFUSAL_MESSAGES.window_invalid },
+  window_too_long: { status: 400, error: "window_too_long", message: SUPPRESSION_REFUSAL_MESSAGES.window_too_long },
   too_many_suppressions: {
     status: 409,
     error: "too_many_suppressions",
@@ -334,7 +335,7 @@ const SUPPRESSION_REFUSALS = {
     error: "suppression_started",
     message: "the start of a suppression that has begun cannot change",
   },
-  start_too_late: { status: 400, error: "start_too_late", message: "a suppression starts at most 30 days from now" },
+  start_too_late: { status: 400, error: "start_too_late", message: SUPPRESSION_REFUSAL_MESSAGES.start_too_late },
   suppression_unreadable: {
     status: 409,
     error: "suppression_unreadable",

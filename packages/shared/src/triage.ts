@@ -138,6 +138,24 @@ export const SUPPRESSION_MIN_PREFIX = { 4: 16, 6: 48 } as const;
 export const MAX_LIVE_SUPPRESSIONS = 100;
 export const SUPPRESSION_REASON_MAX = 500;
 export const MAX_SUPPRESSION_TYPES = 32;
+/**
+ * The furthest ahead a suppression may start (create and edit): it is
+ * announced when it is made, and a start months away would begin long after
+ * anyone remembers it.
+ */
+export const SUPPRESSION_MAX_LEAD_MS = 30 * 86_400_000;
+
+/**
+ * The API's words when it refuses a suppression's network or window (the
+ * `message` beside each `error` code); the console says the same before it
+ * sends one.
+ */
+export const SUPPRESSION_REFUSAL_MESSAGES = {
+  cidr_too_broad: "a suppression covers at most a /16 (IPv4) or a /48 (IPv6)",
+  window_invalid: "the end must be after the start and in the future",
+  window_too_long: "a suppression lasts at most 90 days from its start",
+  start_too_late: "a suppression starts at most 30 days from now",
+} as const;
 
 const suppressionTypesSchema = z
   .array(tokenTypeSchema)

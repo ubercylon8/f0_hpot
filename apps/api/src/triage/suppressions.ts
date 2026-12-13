@@ -32,13 +32,6 @@ import { pipelineState, suppressions } from "../db/schema.js";
 
 type SuppressionRow = typeof suppressions.$inferSelect;
 
-/**
- * The furthest ahead a suppression may start (create and edit): it is
- * announced when it is made, and a start months away would begin long after
- * anyone remembers it.
- */
-export const SUPPRESSION_MAX_LEAD_MS = 30 * 86_400_000;
-
 /** One hit as the ingest lookup sees it. */
 export interface SuppressionHit {
   sourceIp: string | null;
