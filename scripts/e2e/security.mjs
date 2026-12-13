@@ -145,7 +145,20 @@ const MARKER = `security-marker-${RUN}`;
  * replaced by `<redacted, n chars>` in every line printed.
  */
 const SECRETS = new Set([ADMIN, ENROLL, MASTER_KEY, PASSWORD, WEBHOOK_SECRET, ES_PASSWORD, CODESIGN_PASSPHRASE]);
-const forms = (s) => [s, Buffer.from(s).toString("base64").replace(/=+$/, ""), Buffer.from(s).toString("hex")];
+/**
+ * `s` as text, as hex, and as base64 at each of the three byte alignments it
+ * can have inside a longer base64 text: for an offset of k bytes, the
+ * characters that encode bits of `s` alone (a value base64-encoded with
+ * other bytes before it appears only so).
+ */
+function base64Forms(s) {
+  const bytes = Buffer.from(s);
+  return [0, 1, 2].map((k) => {
+    const encoded = Buffer.concat([Buffer.alloc(k), bytes]).toString("base64");
+    return encoded.slice(Math.ceil((8 * k) / 6), Math.floor((8 * (k + bytes.length)) / 6));
+  });
+}
+const forms = (s) => [s, ...base64Forms(s), Buffer.from(s).toString("hex")];
 
 function redact(text) {
   let out = String(text);
@@ -1210,10 +1223,18 @@ async function capturedOffDisk() {
     return f.length > 0 ? f : null;
   });
   await stopChild(state.agentProc, "SIGTERM");
+  const logFrom = readLog("agent").length;
   const restarted = startAgent(false);
-  await sleep(3_000);
+  // The restarted agent has opened its spool and found the event (its
+  // sensors start only at its first heartbeat, once the API is back).
+  await waitUntil("the restarted agent reading its spool", 30_000, () => {
+    if (exited(restarted)) throw new Error(`the restarted agent exited (${restarted.exitCode ?? restarted.signalCode})`);
+    return /spool: \d+ trigger\(s\) waiting from a previous run/.test(readLog("agent").slice(logFrom));
+  });
   assert(!exited(restarted), `the restarted agent exited (${restarted.exitCode ?? restarted.signalCode})`);
   await startApi();
+  // Its ssh sensor answering: the agent took its first heartbeat.
+  await waitUntil("ssh sensor answering after the restart", 60_000, async () => (await bannerOf(SSH_PORT, 2_000)).startsWith("SSH-"));
   const lost = await credentialIncidentOf(lostUser, 120_000);
   const lostEntry = lost.event.captured?.find((c) => c.name === "password");
   assert(
