@@ -20,6 +20,7 @@ import {
   coverageSchema,
   incidentDetailSchema,
   incidentGroupAckAnswerSchema,
+  incidentGroupAckSchema,
   incidentGroupIdSchema,
   incidentGroupPageSchema,
   incidentGroupsQuerySchema,
@@ -334,10 +335,21 @@ s.tool(
 
 s.tool(
   "acknowledge_incident_group",
-  "Acknowledge every incident of an incident group after triage; a later hit stays unacknowledged.",
-  { groupId: incidentGroupIdSchema.describe("Incident group id (grp_…)") },
-  async ({ groupId }) => {
-    const out = await api(`/incident-groups/${seg(groupId)}/ack`, { method: "POST", body: "{}" });
+  "Acknowledge the incidents of an incident group you have triaged: those received up to `through`, which is the " +
+    "group's lastReceivedAt exactly as list_incident_groups showed it. A hit received after that time, which you have " +
+    "not seen, stays unacknowledged.",
+  {
+    groupId: incidentGroupIdSchema.describe("Incident group id (grp_…)"),
+    through: z
+      .string()
+      .datetime({ offset: true })
+      .describe("The group's lastReceivedAt as list_incident_groups showed it (ISO time)"),
+  },
+  async ({ groupId, through }) => {
+    // Read through the route's own body schema: the time in UTC, as the console sends it.
+    const body = incidentGroupAckSchema.safeParse({ through });
+    if (!body.success) throw new Error("through is not a time the API takes (an ISO time between the years 0000 and 9999)");
+    const out = await api(`/incident-groups/${seg(groupId)}/ack`, { method: "POST", body: JSON.stringify(body.data) });
     return json(answerAs(incidentGroupAckAnswerSchema, out, "incident group acknowledged"));
   },
 );

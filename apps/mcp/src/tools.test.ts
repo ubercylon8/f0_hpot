@@ -137,13 +137,15 @@ const TOOLS = [
   { name: "get_agent", arg: "agentId", valid: AGENT_ID, upper: "agt_0123456789ABCDEF", method: "GET", path: `/api/v1/agents/${AGENT_ID}`, reply: agentRow },
   { name: "acknowledge_incident_group", arg: "groupId", valid: GROUP_ID, upper: "GRP_abcdefghjkmn", method: "POST", path: `/api/v1/incident-groups/${GROUP_ID}/ack`, reply: groupAckAnswer },
 ] as const;
+/** The arguments a tool requires beside its id. */
+const OTHER_ARGS: Record<string, Record<string, unknown>> = { acknowledge_incident_group: { through: AT } };
 
 describe("ids in tool arguments", () => {
   for (const tool of TOOLS) {
     describe(tool.name, () => {
       for (const id of [...HOSTILE, tool.upper]) {
         it(`refuses ${JSON.stringify(id.length > 40 ? `${id.slice(0, 10)}… (${id.length} chars)` : id)} without calling the API`, async () => {
-          const out = await call(tool.name, { [tool.arg]: id });
+          const out = await call(tool.name, { ...OTHER_ARGS[tool.name], [tool.arg]: id });
           expect(out.isError).toBe(true);
           expect(requests).toEqual([]);
         });
@@ -151,7 +153,7 @@ describe("ids in tool arguments", () => {
 
       it("calls exactly the expected route for a valid id", async () => {
         answer = JSON.stringify(tool.reply);
-        const out = await call(tool.name, { [tool.arg]: tool.valid });
+        const out = await call(tool.name, { ...OTHER_ARGS[tool.name], [tool.arg]: tool.valid });
         expect(out.isError).toBe(false);
         expect(requests).toEqual([{ method: tool.method, url: tool.path }]);
       });
@@ -165,9 +167,52 @@ describe("ids in tool arguments", () => {
     expect(inc.text).toMatch(/not a valid incident id/);
     const agent = await call("get_agent", { agentId: "../x" });
     expect(agent.text).toMatch(/not a valid agent id/);
-    const group = await call("acknowledge_incident_group", { groupId: "x?hard=true" });
+    const group = await call("acknowledge_incident_group", { groupId: "x?hard=true", through: AT });
     expect(group.text).toMatch(/not a valid incident group id/);
     expect(requests).toEqual([]);
+  });
+});
+
+describe("acknowledge_incident_group", () => {
+  /** Record each request's body as well. */
+  function bodies(): string[] {
+    const sent: string[] = [];
+    stub.removeAllListeners("request");
+    stub.on("request", (req: http.IncomingMessage, res: http.ServerResponse) => {
+      requests.push({ method: req.method ?? "", url: req.url ?? "" });
+      let body = "";
+      req.setEncoding("utf8");
+      req.on("data", (c: string) => (body += c));
+      req.on("end", () => {
+        sent.push(body);
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(groupAckAnswer));
+      });
+    });
+    return sent;
+  }
+
+  it("acknowledges only the hits up to the time the model read: it sends `through`, in UTC", async () => {
+    const sent = bodies();
+    const out = await call("acknowledge_incident_group", { groupId: GROUP_ID, through: "2026-12-12T11:00:00+01:00" });
+    expect(out.isError).toBe(false);
+    expect(requests).toEqual([{ method: "POST", url: `/api/v1/incident-groups/${GROUP_ID}/ack` }]);
+    expect(sent.map((b) => JSON.parse(b) as unknown)).toEqual([{ through: AT }]);
+  });
+
+  it("refuses without a time, or with one that is not an ISO time, calling nothing", async () => {
+    bodies();
+    for (const args of [{ groupId: GROUP_ID }, { groupId: GROUP_ID, through: "now" }, { groupId: GROUP_ID, through: "" }]) {
+      const out = await call("acknowledge_incident_group", args);
+      expect(out.isError, JSON.stringify(args)).toBe(true);
+    }
+    expect(requests).toEqual([]);
+  });
+
+  it("tells the model which time to pass", async () => {
+    const { tools } = await listedTools();
+    const ack = tools.find((t) => t.name === "acknowledge_incident_group");
+    expect(ack?.description).toContain("lastReceivedAt");
+    expect(ack?.inputSchema.required).toEqual(["groupId", "through"]);
   });
 });
 
@@ -300,13 +345,18 @@ describe("list_breadcrumbs", () => {
   });
 });
 
-async function listedTools(): Promise<{ names: string[]; instructions: string }> {
+async function listedTools(): Promise<{
+  names: string[];
+  tools: { name: string; description?: string; inputSchema: { required?: string[] } }[];
+  instructions: string;
+}> {
   const server = createServer({ apiBase, apiToken: "test-key" });
   const client = new Client({ name: "test", version: "0" });
   const [a, b] = InMemoryTransport.createLinkedPair();
   await Promise.all([server.connect(a), client.connect(b)]);
   try {
-    return { names: (await client.listTools()).tools.map((t) => t.name), instructions: client.getInstructions() ?? "" };
+    const tools = (await client.listTools()).tools;
+    return { names: tools.map((t) => t.name), tools, instructions: client.getInstructions() ?? "" };
   } finally {
     await client.close();
     await server.close();
@@ -343,7 +393,7 @@ describe("the tool set", () => {
   // Valid arguments for every tool; each must call only routes on this list.
   const ARGS: Record<string, Record<string, unknown>> = {
     acknowledge_incident: { incidentId: "inc_abc123" },
-    acknowledge_incident_group: { groupId: GROUP_ID },
+    acknowledge_incident_group: { groupId: GROUP_ID, through: AT },
     create_token: { type: "web_bug", memo: "e2e" },
     get_agent: { agentId: AGENT_ID },
     get_coverage: {},
