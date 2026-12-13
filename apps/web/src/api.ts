@@ -67,6 +67,19 @@ export class UnauthorizedError extends Error {
 }
 
 /**
+ * Thrown when a reveal is refused with 401 step_up_required: the session
+ * last confirmed its key more than 5 minutes ago. The session is still
+ * signed in, so the page asks for the key (lib/step-up.ts) rather than
+ * showing the sign-in screen.
+ */
+export class StepUpRequiredError extends Error {
+  constructor(message = "Confirm your access key to continue.") {
+    super(message);
+    this.name = "StepUpRequiredError";
+  }
+}
+
+/**
  * Thrown when the API answers 403 forbidden: the signed-in role lacks the
  * permission the route declares. Its message is what the console shows.
  */
@@ -387,6 +400,10 @@ async function response(path: string, init?: RequestInit): Promise<Response> {
     headers: init?.body ? { "content-type": "application/json" } : {},
   });
   if (res.status === 401) {
+    // A reveal refused for a step-up keeps the session: only that refusal
+    // is told apart, every other 401 ends at the sign-in screen.
+    const refusal = await stepUpRefusal(res);
+    if (refusal !== null) throw refusal;
     unauthorizedHandler?.();
     throw new UnauthorizedError();
   }
@@ -418,6 +435,20 @@ async function response(path: string, init?: RequestInit): Promise<Response> {
     );
   }
   return res;
+}
+
+/** The StepUpRequiredError a 401 answer carries, or null when it is another 401. */
+async function stepUpRefusal(res: Response): Promise<StepUpRequiredError | null> {
+  let body: { error?: unknown; message?: unknown };
+  try {
+    body = (await res.json()) as typeof body;
+  } catch {
+    return null;
+  }
+  if (body === null || typeof body !== "object" || body.error !== "step_up_required") return null;
+  return typeof body.message === "string" && body.message !== ""
+    ? new StepUpRequiredError(body.message)
+    : new StepUpRequiredError();
 }
 
 /**
@@ -462,6 +493,49 @@ export async function login(key: string): Promise<void> {
   throw new Error(`Sign-in refused (HTTP ${res.status})`);
 }
 
+/**
+ * Confirm this session's access key again, so it may reveal a secret for
+ * the next 5 minutes. The key is sent once, in the body, and kept nowhere.
+ * Throws with words for a key that is not the session's and for too many
+ * attempts; a session that has ended goes to the sign-in screen
+ * (UnauthorizedError).
+ */
+export async function stepUp(key: string): Promise<void> {
+  let res: Response;
+  try {
+    res = await fetch(`${BASE}/auth/step-up`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ key }),
+    });
+  } catch {
+    throw new Error("The server could not be reached. Check the connection and try again.");
+  }
+  if (res.ok) return;
+  let code: unknown = null;
+  try {
+    code = ((await res.json()) as { error?: unknown } | null)?.error ?? null;
+  } catch {
+    // Not JSON: told apart by its status alone.
+  }
+  if (res.status === 401 && code === "step_up_failed") {
+    throw new Error("That is not the key this session was signed in with.");
+  }
+  if (res.status === 401) {
+    unauthorizedHandler?.();
+    throw new UnauthorizedError();
+  }
+  if (res.status === 429) throw new Error("Too many attempts. Wait a minute and try again.");
+  if (res.status === 400) throw new Error("Enter the access key this session was signed in with.");
+  if (res.status === 403 && code === "cross_site") {
+    throw new Error("Request refused: it did not come from this console. Reload the page and try again.");
+  }
+  if (res.status === 502 || res.status === 503 || res.status === 504) {
+    throw new Error(`The server could not be reached (HTTP ${res.status}). Try again later.`);
+  }
+  throw new Error(`The key could not be confirmed (HTTP ${res.status}).`);
+}
+
 /** End the session: the API deletes it and clears the cookie. */
 export async function logout(): Promise<void> {
   const res = await fetch(`${BASE}/auth/logout`, { method: "POST" });
@@ -498,7 +572,8 @@ function attachmentName(disposition: string | null): string | null {
  * component's state, put in an address or logged. Answers the name it was
  * saved under. Throws ApiError (409 `not_armed`, `token_inactive`,
  * `gateway_origin_not_https`; 429; 500 `audit_unavailable`) or
- * ForbiddenError, as every request does.
+ * ForbiddenError, as every request does, and StepUpRequiredError when the
+ * session must confirm its key first (run it through withStepUp).
  */
 export async function downloadCloudFile(tokenId: string, which: "module" | "credentials"): Promise<string> {
   const res = await response(`/tokens/${encodeURIComponent(tokenId)}/cloud/${which}`, { cache: "no-store" });
@@ -514,6 +589,7 @@ export async function downloadCloudFile(tokenId: string, which: "module" | "cred
 
 export const api = {
   getMe: () => request<MeResponse>("/auth/me"),
+  stepUp,
   listTokens: () => request<TokenRow[]>("/tokens"),
   getStats: () => request<DashboardStats>("/stats"),
   createToken: (type: string, memo?: string, config: object = {}) =>
@@ -573,8 +649,9 @@ export const api = {
    * The incident's captured values (audited). Throws ApiError: 410 when
    * every value has expired, 404 when nothing was captured (or no such
    * incident), 500 `secret_unreadable`, 429 past 30 a minute; ForbiddenError
-   * without `credentials:reveal`. The caller holds the values in component
-   * state only.
+   * without `credentials:reveal`; StepUpRequiredError when the session must
+   * confirm its key first (run it through withStepUp). The caller holds the
+   * values in component state only.
    */
   revealIncident: async (id: string): Promise<CredentialReveal> => {
     const parsed = credentialRevealSchema.safeParse(

@@ -8,6 +8,7 @@ import {
   ApiError,
   ForbiddenError,
   incidentBreadcrumbOf,
+  StepUpRequiredError,
   type CapturedEntry,
   type Incident,
   type IncidentAlert,
@@ -19,12 +20,14 @@ import { capturedEntries, capturedLine, geoLabel, geoTitle, incidentSummary } fr
 import { cloudIncidentWords, type CloudIncidentWords } from "@/lib/cloud";
 import { InertText, inertString } from "@/lib/inert-text";
 import { SEVERITIES_HIGHEST_FIRST } from "@/lib/severity";
+import { withStepUp } from "@/lib/step-up";
 import { clockTimeSec, formatDuration } from "@/lib/time";
 import { TOKEN_TYPES } from "@/lib/token-types";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { ClampedText } from "@/components/ClampedText";
 import { CLIPBOARD_STILL_HOLDS, RevealedValue } from "@/components/RevealedValue";
 import { SeverityBadge } from "@/components/SeverityBadge";
+import { useStepUp } from "@/components/StepUpDialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -199,6 +202,9 @@ function ReporterLine({ incident, detail }: { incident: Incident; detail: Incide
 
 /** What a failed Reveal means, in words; `allExpired` when the API said 410. */
 function revealFailure(err: unknown): { message: string; allExpired?: true } {
+  if (err instanceof StepUpRequiredError) {
+    return { message: "Nothing was revealed: your access key was not confirmed." };
+  }
   if (err instanceof ForbiddenError) {
     return { message: "Your role does not allow revealing captured credentials." };
   }
@@ -267,12 +273,14 @@ function CapturedBlock({ incident }: { incident: Incident }) {
   const isExpired = (e: CapturedEntry) => e.expired === true || expiredNow.has(e.name);
   const live = entries.filter((e) => !isExpired(e));
   const canReveal = can("credentials:reveal");
+  // A session that last confirmed its key over 5 minutes ago is asked for it.
+  const stepUp = useStepUp();
 
   async function reveal() {
     setBusy(true);
     setFailure(null);
     try {
-      const r = await api.revealIncident(incident.id);
+      const r = await withStepUp(() => api.revealIncident(incident.id), stepUp.ask);
       setRevealed(new Map(Object.entries(r.secrets)));
       if (r.expired && r.expired.length > 0) setExpiredNow(new Set([...expiredNow, ...r.expired]));
     } catch (err) {
@@ -353,6 +361,7 @@ function CapturedBlock({ incident }: { incident: Incident }) {
           {failure}
         </p>
       )}
+      {stepUp.dialog}
     </div>
   );
 }

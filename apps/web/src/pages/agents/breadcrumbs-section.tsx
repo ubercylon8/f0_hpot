@@ -29,8 +29,9 @@ import {
   type BreadcrumbTokenStatus,
   type HostPathRefusal,
 } from "@f0/deception-shared";
-import { api, ApiError, ForbiddenError, type AgentRow, type Breadcrumb, type TokenRow } from "../../api.js";
+import { api, ApiError, ForbiddenError, StepUpRequiredError, type AgentRow, type Breadcrumb, type TokenRow } from "../../api.js";
 import { useSession } from "@/lib/session";
+import { withStepUp } from "@/lib/step-up";
 import { InertText, inertString } from "@/lib/inert-text";
 import { localDateTime, timeAgo } from "@/lib/time";
 import { CLOUD_TOKEN_STATUS_WORDS, CLOUD_USE_SEEN, PROVIDER_WORDS, cloudRefusalWords, cloudTokenOptions } from "@/lib/cloud";
@@ -47,6 +48,7 @@ import {
 import { ClampedText } from "@/components/ClampedText";
 import { ConfirmButton } from "@/components/ConfirmButton";
 import { CLIPBOARD_STILL_HOLDS, RevealedValue } from "@/components/RevealedValue";
+import { useStepUp } from "@/components/StepUpDialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -289,6 +291,7 @@ function plantRefusal(err: unknown, sent: BreadcrumbPlant): Refusal {
 
 /** What a failed Reveal means, in words (as the incident reveal says it). */
 function revealFailure(err: unknown): string {
+  if (err instanceof StepUpRequiredError) return "Nothing was revealed: your access key was not confirmed.";
   if (err instanceof ForbiddenError) return "Your role does not allow revealing breadcrumb passwords.";
   if (err instanceof ApiError) {
     // A cloud breadcrumb whose file was never written, ended: it no longer
@@ -943,6 +946,9 @@ export function BreadcrumbTable({
     null,
   );
   const asked = useRef(0);
+  // A session that last confirmed its key over 5 minutes ago is asked for it,
+  // in a dialog over the reveal's own.
+  const stepUp = useStepUp();
   // Whether the open reveal's password went to the clipboard: said on close.
   const copied = useRef(false);
   // The Reveal button that opened the dialog: focus goes back to it on close
@@ -1011,7 +1017,7 @@ export function BreadcrumbTable({
     const ticket = ++asked.current;
     setReveal({ crumb, password: null, failure: null });
     try {
-      const { password } = await api.revealBreadcrumb(crumb.id);
+      const { password } = await withStepUp(() => api.revealBreadcrumb(crumb.id), stepUp.ask);
       // A dialog closed (or another opened) meanwhile does not get it.
       if (asked.current === ticket) setReveal({ crumb, password, failure: null });
     } catch (err) {
@@ -1134,6 +1140,8 @@ export function BreadcrumbTable({
           )}
         </DialogContent>
       </Dialog>
+      {/* Beside the reveal's dialog, not in it: an Escape here must not reach its handler. */}
+      {stepUp.dialog}
     </>
   );
 }

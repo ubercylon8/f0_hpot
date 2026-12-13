@@ -7,6 +7,7 @@ import {
   ApiError,
   downloadCloudFile,
   downloadFile,
+  StepUpRequiredError,
   type AgentRow,
   type Incident,
   type TokenArtifact,
@@ -30,6 +31,7 @@ import {
   takeArmBody,
 } from "@/lib/cloud";
 import { InertText } from "@/lib/inert-text";
+import { withStepUp } from "@/lib/step-up";
 import {
   AD_GUID_NOTE,
   AD_KIND_WORDS,
@@ -51,6 +53,7 @@ import { isDirectoryTokenType } from "@f0/deception-shared";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { CopyButton } from "@/components/CopyButton";
 import { SeverityBadge } from "@/components/SeverityBadge";
+import { useStepUp } from "@/components/StepUpDialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -597,6 +600,8 @@ function CloudDecoySection({ token, onChanged }: { token: TokenDetail; onChanged
   // The arm field a refusal named: marked invalid and described by the result.
   const [refusedField, setRefusedField] = useState<string | null>(null);
   const stateLine = useRef<HTMLParagraphElement>(null);
+  // A session that last confirmed its key over 5 minutes ago is asked for it.
+  const stepUp = useStepUp();
   if (provider === null) return null;
   const status = token.cloud ?? { provider, state: "not_armed" as const, keyId: null, armedAt: null, breadcrumbId: null };
   const controls = cloudControls(can, token.status, status);
@@ -608,10 +613,13 @@ function CloudDecoySection({ token, onChanged }: { token: TokenDetail; onChanged
     setBusy(which);
     setResult(null);
     try {
-      const name = await downloadCloudFile(token.id, which);
+      const name = await withStepUp(() => downloadCloudFile(token.id, which), stepUp.ask);
       setResult({ ok: true, text: `Downloaded ${name}.` });
     } catch (err) {
-      setResult({ ok: false, text: cloudFailureWords(err) });
+      setResult({
+        ok: false,
+        text: err instanceof StepUpRequiredError ? "Nothing was downloaded: your access key was not confirmed." : cloudFailureWords(err),
+      });
     } finally {
       setBusy(null);
     }
@@ -721,6 +729,7 @@ function CloudDecoySection({ token, onChanged }: { token: TokenDetail; onChanged
             ))}
         </div>
       </div>
+      {stepUp.dialog}
     </div>
   );
 }

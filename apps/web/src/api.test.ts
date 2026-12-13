@@ -6,7 +6,7 @@
 // at once, so nothing of it stays reachable from the page.
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { downloadCloudFile } from "./api.js";
+import { api, downloadCloudFile, setUnauthorizedHandler, StepUpRequiredError, UnauthorizedError } from "./api.js";
 
 interface FakeLink {
   href: string;
@@ -29,6 +29,73 @@ function stubPage(disposition: string | null) {
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+  setUnauthorizedHandler(null);
+});
+
+/** `fetch` answering every request with `status` and `body` (JSON when an object). */
+function stubAnswer(status: number, body: unknown = null) {
+  const fetch = vi.fn(async () =>
+    body === null
+      ? new Response(null, { status })
+      : new Response(typeof body === "string" ? body : JSON.stringify(body), {
+          status,
+          headers: { "content-type": "application/json" },
+        }),
+  );
+  vi.stubGlobal("fetch", fetch);
+  return fetch;
+}
+
+// A reveal refused for a step-up must not send the console to the sign-in
+// screen: the page asks for the key and tries again (lib/step-up.ts).
+describe("a 401 from the API", () => {
+  it("step_up_required throws StepUpRequiredError, without the unauthorized handler", async () => {
+    const onUnauthorized = vi.fn();
+    setUnauthorizedHandler(onUnauthorized);
+    stubAnswer(401, { error: "step_up_required", message: "Confirm your access key to continue." });
+    const refused = api.revealIncident("inc_abc");
+    await expect(refused).rejects.toBeInstanceOf(StepUpRequiredError);
+    await expect(refused).rejects.toThrow("Confirm your access key to continue.");
+    stubAnswer(401, { error: "step_up_required" });
+    await expect(downloadCloudFile("abcdefabcdef", "module")).rejects.toBeInstanceOf(StepUpRequiredError);
+    expect(onUnauthorized).not.toHaveBeenCalled();
+  });
+
+  it("any other 401 calls the unauthorized handler, as before", async () => {
+    const onUnauthorized = vi.fn();
+    setUnauthorizedHandler(onUnauthorized);
+    for (const body of [{ statusCode: 401, error: "Unauthorized", message: "authentication required" }, null, "not json"]) {
+      stubAnswer(401, body);
+      await expect(api.revealIncident("inc_abc")).rejects.toBeInstanceOf(UnauthorizedError);
+    }
+    expect(onUnauthorized).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe("stepUp", () => {
+  it("posts the key once, in the body, and resolves on 204", async () => {
+    const fetch = stubAnswer(204);
+    await expect(api.stepUp("f0k_typed")).resolves.toBeUndefined();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const [url, init] = fetch.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("/api/v1/auth/step-up");
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(String(init.body))).toEqual({ key: "f0k_typed" });
+    expect(url).not.toContain("f0k_typed");
+  });
+
+  it("says a wrong key and too many attempts in words, and a lost session goes to sign-in", async () => {
+    const onUnauthorized = vi.fn();
+    setUnauthorizedHandler(onUnauthorized);
+    stubAnswer(401, { error: "step_up_failed", message: "from the server" });
+    await expect(api.stepUp("f0k_wrong")).rejects.toThrow("That is not the key this session was signed in with.");
+    stubAnswer(429, { error: "Too Many Requests" });
+    await expect(api.stepUp("f0k_wrong")).rejects.toThrow("Too many attempts. Wait a minute and try again.");
+    expect(onUnauthorized).not.toHaveBeenCalled();
+    stubAnswer(401, { error: "Unauthorized", message: "authentication required" });
+    await expect(api.stepUp("f0k_any")).rejects.toBeInstanceOf(UnauthorizedError);
+    expect(onUnauthorized).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("downloadCloudFile", () => {

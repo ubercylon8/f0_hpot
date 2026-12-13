@@ -1,0 +1,43 @@
+// Copyright 2026 The f0_hpot Authors
+// SPDX-License-Identifier: Apache-2.0
+
+import { api, StepUpRequiredError, UnauthorizedError } from "../api.js";
+
+/**
+ * Run a reveal; when the API refuses it for a step-up (the session last
+ * confirmed its key more than 5 minutes ago), ask for the key, confirm it
+ * with POST /auth/step-up, and run the reveal once more.
+ *
+ * `ask` opens the dialog (components/StepUpDialog.tsx) and answers the key
+ * typed, or null when it is cancelled: the refusal is then thrown as it
+ * came. A key the API does not accept (not the session's, too many tries)
+ * is asked for again with the API's words in `failure`, until one is
+ * accepted or the dialog is cancelled. A session that has ended meanwhile
+ * is not asked again: its UnauthorizedError is thrown and the sign-in
+ * screen takes over. A second refusal after a confirmed key is thrown, not
+ * answered by asking again. The key is passed straight to the API and
+ * kept nowhere here.
+ */
+export async function withStepUp<T>(
+  run: () => Promise<T>,
+  ask: (failure?: string) => Promise<string | null>,
+): Promise<T> {
+  try {
+    return await run();
+  } catch (err) {
+    if (!(err instanceof StepUpRequiredError)) throw err;
+    let failure: string | undefined;
+    for (;;) {
+      const key = await (failure === undefined ? ask() : ask(failure));
+      if (key === null) throw err;
+      try {
+        await api.stepUp(key);
+        break;
+      } catch (refused) {
+        if (refused instanceof UnauthorizedError) throw refused;
+        failure = refused instanceof Error ? refused.message : String(refused);
+      }
+    }
+    return run();
+  }
+}
