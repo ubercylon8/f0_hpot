@@ -14,7 +14,7 @@ PLATFORMS := \
 	darwin/amd64 darwin/arm64 \
 	windows/amd64
 
-.PHONY: build release vet fmt clean
+.PHONY: build release packages vet fmt clean
 
 build:
 	CGO_ENABLED=0 go build -ldflags '$(LDFLAGS)' -o $(OUT)/$(BINARY) .
@@ -39,6 +39,28 @@ release:
 	@if [ -n "$(RELEASE_PRIVKEY)" ]; then \
 		RELEASE_VERSION="$(VERSION)" ./sign_release.sh $(RELEASE_PRIVKEY) $(OUT)/f0-deception-agent-*; \
 	fi
+
+# The deb and rpm packages of the Linux binaries `make release` built, byte
+# for byte, named f0-deception-agent-<version>-linux-<arch>.<deb|rpm>, where
+# <version> is VERSION without its "v". VERSION must be a release tag
+# (check_release_tag.sh). nfpm is $(NFPM); see packaging/README.md.
+NFPM ?= nfpm
+PACKAGE_ARCHS := amd64 arm64
+
+packages:
+	@./check_release_tag.sh '$(VERSION)'
+	@for arch in $(PACKAGE_ARCHS); do \
+		[ -f $(OUT)/$(BINARY)-linux-$$arch ] || { \
+			echo "no $(OUT)/$(BINARY)-linux-$$arch: run make release VERSION=$(VERSION) first" >&2; exit 1; }; \
+	done
+	@for arch in $(PACKAGE_ARCHS); do \
+		for format in deb rpm; do \
+			AGENT_PKG_VERSION='$(patsubst v%,%,$(VERSION))' AGENT_PKG_ARCH=$$arch \
+			AGENT_PKG_BINARY='$(abspath $(OUT))/$(BINARY)-linux-'$$arch \
+				$(NFPM) package --config packaging/nfpm.yaml --packager $$format \
+				--target '$(OUT)/$(BINARY)-$(patsubst v%,%,$(VERSION))-linux-'$$arch.$$format || exit 1; \
+		done; \
+	done
 
 clean:
 	rm -rf $(OUT)
