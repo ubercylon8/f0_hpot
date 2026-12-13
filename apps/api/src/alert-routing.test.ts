@@ -45,13 +45,17 @@ async function setup() {
     expect(res.statusCode).toBe(201);
     return (res.json() as { id: string }).id;
   };
-  const mkToken = async () => {
+  const mkToken = async (meta: { tags?: string[] } = {}) => {
     const res = await app.inject({
       method: "POST",
       url: "/api/v1/tokens",
-      payload: { type: "web_bug", memo: "t", config: {} },
+      payload: { type: "web_bug", memo: "t", config: {}, ...meta },
     });
     return (res.json() as { id: string }).id;
+  };
+  const retag = async (tokenId: string, tags: string[]) => {
+    const res = await app.inject({ method: "PATCH", url: `/api/v1/tokens/${tokenId}`, payload: { tags } });
+    expect(res.statusCode).toBe(200);
   };
   // An agent's report carries its own severity; the token must be assigned to it.
   const agent = await agentFixture(app);
@@ -68,7 +72,7 @@ async function setup() {
       .where(eq(alertDeliveries.channelId, channelId))
       .all()
       .filter((d) => kind === undefined || d.kind === kind).length;
-  return { ...built, clock, calls, channel, mkChannel, mkToken, hit, deliveriesTo };
+  return { ...built, clock, calls, channel, mkChannel, mkToken, retag, hit, deliveriesTo };
 }
 
 describe("alert routing", () => {
@@ -137,6 +141,63 @@ describe("alert routing", () => {
       );
       expect(s.deliveriesTo(quiet)).toBe(0);
       expect(s.deliveriesTo(pager)).toBe(1);
+    } finally {
+      await s.app.close();
+    }
+  });
+
+  it("a tags filter routes by the token's tags at the time of the hit", async () => {
+    const s = await setup();
+    try {
+      const finance = await s.mkToken({ tags: ["finance", "db"] });
+      const plain = await s.mkToken();
+      const tagged = await s.mkChannel(URL_A, { filter: { tags: ["finance"] }, throttle: false });
+      const all = await s.mkChannel(URL_B, { throttle: false });
+
+      await s.hit(finance, "203.0.113.1", "medium");
+      expect([s.deliveriesTo(tagged), s.deliveriesTo(all)]).toEqual([1, 1]);
+      await s.hit(plain, "203.0.113.1", "medium");
+      expect([s.deliveriesTo(tagged), s.deliveriesTo(all)]).toEqual([1, 2]);
+
+      // Re-tagging changes where the next hit goes, both ways.
+      await s.retag(plain, ["finance"]);
+      await s.hit(plain, "203.0.113.2", "medium");
+      expect([s.deliveriesTo(tagged), s.deliveriesTo(all)]).toEqual([2, 3]);
+      await s.retag(finance, ["db"]);
+      await s.hit(finance, "203.0.113.2", "medium");
+      expect([s.deliveriesTo(tagged), s.deliveriesTo(all)]).toEqual([2, 4]);
+
+      // The payload says nothing of tags.
+      while (await s.worker.tick());
+      expect(s.calls.length).toBe(6);
+      for (const c of s.calls) {
+        expect(c.payload).not.toHaveProperty("tokenTags");
+        expect(c.payload).not.toHaveProperty("tags");
+        expect(JSON.stringify(c.payload)).not.toContain("finance");
+      }
+    } finally {
+      await s.app.close();
+    }
+  });
+
+  it("a digest of a tagged token reaches the throttled channel filtered on its tag", async () => {
+    const s = await setup();
+    try {
+      const tokenId = await s.mkToken({ tags: ["finance"] });
+      const tagged = await s.mkChannel(URL_A, { filter: { tags: ["finance"] } });
+      const other = await s.mkChannel(URL_B, { filter: { tags: ["hr"] } });
+
+      for (let i = 0; i < 3; i++) await s.hit(tokenId, "203.0.113.2", "high");
+      expect(s.deliveriesTo(tagged, "incident")).toBe(1);
+      expect(s.deliveriesTo(other)).toBe(0);
+
+      s.clock.t += 61_000;
+      while (await s.worker.tick());
+      expect(s.deliveriesTo(tagged, "digest")).toBe(1);
+      expect(s.deliveriesTo(other)).toBe(0);
+      const digest = s.calls.find((c) => c.payload.kind === "digest");
+      expect(digest?.url).toBe(URL_A);
+      expect(JSON.stringify(digest?.payload)).not.toContain("finance");
     } finally {
       await s.app.close();
     }

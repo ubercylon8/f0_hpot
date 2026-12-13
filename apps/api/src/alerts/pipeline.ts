@@ -9,6 +9,7 @@ import type { Db } from "../db/index.js";
 import { alertChannels, incidents, tokens } from "../db/schema.js";
 import { openChannelConfig, SECRET_UNAVAILABLE } from "../sealed-columns.js";
 import { SealError, type Sealer } from "../sealing.js";
+import { storedTags } from "../token-list.js";
 import { redactEvent, redactStored } from "../vault.js";
 import { enqueueAlert, type DbOrTx } from "./outbox.js";
 import { channelsFor } from "./routing.js";
@@ -22,6 +23,8 @@ export interface IncidentAlert {
   incidentId: string;
   tokenId: string;
   tokenType: string;
+  /** The token's tags, for routing only (`filter.tags`); the payload carries none. */
+  tokenTags: readonly string[];
   severity: IncidentSeverity;
   sourceIp: string | null;
   seenAt: string;
@@ -232,7 +235,13 @@ export class AlertPipeline {
     });
     const channelIds = channelsFor(
       tx,
-      { kind: "incident", severity: inc.severity, tokenType: inc.tokenType, tokenId: inc.tokenId },
+      {
+        kind: "incident",
+        severity: inc.severity,
+        tokenType: inc.tokenType,
+        tokenId: inc.tokenId,
+        tokenTags: inc.tokenTags,
+      },
       { throttleAllowed: alert },
     );
     if (channelIds.length > 0) {
@@ -337,18 +346,25 @@ export class AlertPipeline {
 
   /**
    * One `digest` alert. Its legacy fields describe the latest suppressed
-   * incident; a token that no longer exists gets no digest.
+   * incident; a token that no longer exists gets no digest. It is routed by
+   * the token's tags as they are when the window closes.
    */
   private enqueueDigest(tx: DbOrTx, spec: DigestSpec, now: number): void {
     const token = tx
-      .select({ type: tokens.type })
+      .select({ type: tokens.type, tags: tokens.tags })
       .from(tokens)
       .where(eq(tokens.id, spec.tokenId))
       .get();
     if (!token) return;
     const channelIds = channelsFor(
       tx,
-      { kind: "digest", severity: spec.severity, tokenType: token.type, tokenId: spec.tokenId },
+      {
+        kind: "digest",
+        severity: spec.severity,
+        tokenType: token.type,
+        tokenId: spec.tokenId,
+        tokenTags: storedTags(token.tags),
+      },
       { throttleAllowed: true },
     );
     if (channelIds.length === 0) return;

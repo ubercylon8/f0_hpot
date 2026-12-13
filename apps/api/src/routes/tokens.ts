@@ -1099,6 +1099,7 @@ export function registerTokenRoutes(
             incidentId,
             tokenId: token.id,
             tokenType: token.type,
+            tokenTags: storedTags(token.tags),
             severity,
             sourceIp,
             seenAt: eventTime,

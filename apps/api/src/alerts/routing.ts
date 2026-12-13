@@ -14,13 +14,16 @@ export interface RoutedAlert {
   severity: IncidentSeverity;
   tokenType?: string;
   tokenId?: string;
+  /** The token's tags when the alert is made; none when absent. */
+  tokenTags?: readonly string[];
 }
 
 /**
  * Whether a channel's filter lets the alert through. A system alert is only
  * ever turned off by `system: false`. For incidents and digests
- * `minSeverity`, `tokenTypes` and `tokenIds` combine with AND; an absent
- * field, or an empty list, matches everything. `minSeverity` is a threshold
+ * `minSeverity`, `tokenTypes`, `tokenIds` and `tags` combine with AND; an
+ * absent field, or an empty list, matches everything. `tags` is any-of: one
+ * of the token's tags must be in it. `minSeverity` is a threshold
  * compared by rank, so a filter stored before `critical` existed (its levels
  * are a subset) admits it: every channel that receives `high` receives
  * `critical`.
@@ -38,6 +41,10 @@ export function matchesFilter(filter: AlertChannelFilter | null, a: RoutedAlert)
   }
   if (filter.tokenIds && filter.tokenIds.length > 0) {
     if (a.tokenId === undefined || !filter.tokenIds.includes(a.tokenId)) return false;
+  }
+  const tags = filter.tags;
+  if (tags && tags.length > 0) {
+    if (!a.tokenTags?.some((t) => tags.includes(t))) return false;
   }
   return true;
 }

@@ -58,6 +58,31 @@ describe("matchesFilter", () => {
     expect(matchesFilter({ system: true }, { kind: "system", severity: "high" })).toBe(true);
     expect(matchesFilter({ system: false }, inc)).toBe(true);
   });
+
+  it("tags lets an incident or digest through when one of the token's tags is in it", () => {
+    const f = { tags: ["prod"] };
+    expect(matchesFilter(f, { ...inc, tokenTags: ["db", "prod"] })).toBe(true);
+    expect(matchesFilter(f, { ...inc, tokenTags: ["db"] })).toBe(false);
+    expect(matchesFilter(f, { ...inc, tokenTags: [] })).toBe(false);
+    // Tags not stated are none.
+    expect(matchesFilter(f, inc)).toBe(false);
+    expect(matchesFilter(f, { ...inc, kind: "digest", tokenTags: ["prod"] })).toBe(true);
+    expect(matchesFilter(f, { ...inc, kind: "digest", tokenTags: ["db"] })).toBe(false);
+    // Any of the filter's tags; an empty list matches everything.
+    expect(matchesFilter({ tags: ["finance", "prod"] }, { ...inc, tokenTags: ["prod"] })).toBe(true);
+    expect(matchesFilter({ tags: [] }, { ...inc, tokenTags: [] })).toBe(true);
+    // A system alert carries no tags and is decided by filter.system alone.
+    expect(matchesFilter(f, { kind: "system", severity: "low" })).toBe(true);
+    expect(matchesFilter({ ...f, system: false }, { kind: "system", severity: "low" })).toBe(false);
+  });
+
+  it("tags combine with the other fields by AND", () => {
+    const tagged = { ...inc, tokenType: "web_bug", tokenTags: ["prod"] } as const;
+    expect(matchesFilter({ tags: ["prod"], tokenTypes: ["dns"] }, tagged)).toBe(false);
+    expect(matchesFilter({ tags: ["prod"], tokenTypes: ["web_bug"] }, tagged)).toBe(true);
+    expect(matchesFilter({ tags: ["prod"], minSeverity: "high" }, tagged)).toBe(false);
+    expect(matchesFilter({ tags: ["prod"], tokenIds: ["zzz"] }, tagged)).toBe(false);
+  });
 });
 
 describe("channelsFor and backfillLabels", () => {
