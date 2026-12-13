@@ -107,8 +107,17 @@ export const incidentReportSchema = z.object({
 });
 export type IncidentReport = z.infer<typeof incidentReportSchema>;
 
+/**
+ * The most a POST /incidents body may hold, in bytes (128 KiB); a batch
+ * applies it to each of its events (`too_large`).
+ */
+export const INCIDENT_BODY_LIMIT = 131_072;
+
 /** The most events one POST /incidents/batch carries. */
 export const INCIDENT_BATCH_MAX = 100;
+
+/** The most a POST /incidents/batch body may hold, in bytes (1 MiB); the gateway builds its batches under it. */
+export const INCIDENT_BATCH_BODY_LIMIT = 1_048_576;
 
 /**
  * POST /incidents/batch, the gateway's alone: 1 to 100 events, each the

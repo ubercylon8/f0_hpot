@@ -8,6 +8,8 @@ import {
   incidentNotesSchema,
   incidentBatchEnvelopeSchema,
   incidentReportSchema,
+  INCIDENT_BATCH_BODY_LIMIT,
+  INCIDENT_BODY_LIMIT,
   tokenBulkSchema,
   tokenCreateBodySchema,
   tokenDeleteQuerySchema,
@@ -82,11 +84,6 @@ import {
   storeSecrets,
   UnreadableSecretError,
 } from "../vault.js";
-
-/** The most a POST /api/v1/incidents body may hold, in bytes (128 KiB). */
-export const INCIDENT_BODY_LIMIT = 131_072;
-/** The most a POST /api/v1/incidents/batch body may hold, in bytes (1 MiB): up to INCIDENT_BATCH_MAX events. */
-export const INCIDENT_BATCH_BODY_LIMIT = 1_048_576;
 
 // Whitelist for custom_image uploads (no svg: script-bearing markup).
 const IMAGE_CONTENT_TYPES = new Set([

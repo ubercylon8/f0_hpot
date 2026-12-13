@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import type { TriggerEvent } from "@f0/deception-shared";
+import { INCIDENT_BATCH_BODY_LIMIT, type TriggerEvent } from "@f0/deception-shared";
+import { Deque } from "./deque.js";
 import {
   ForwardQueue,
   classify,
@@ -496,5 +497,504 @@ describe("ForwardQueue", () => {
     expect(q.enqueue(entry("other"))).toBe(false);
     await vi.advanceTimersByTimeAsync(120_000);
     expect(post).toHaveBeenCalledTimes(1);
+  });
+});
+
+// ---- batches ----------------------------------------------------------------
+
+type BatchAnswer = { status: number; retryAfterSec?: number; body?: unknown };
+type BatchResult =
+  | { status: "recorded"; incidentId: string; severity: "medium" }
+  | { status: "duplicate"; incidentId: string }
+  | { status: "rejected"; code: string };
+
+const recorded = (): BatchResult => ({ status: "recorded", incidentId: "inc", severity: "medium" });
+const answered = (results: BatchResult[]): BatchAnswer => ({ status: 200, body: { results } });
+const allRecorded = (entries: ForwardEntry[]): BatchAnswer => answered(entries.map(() => recorded()));
+
+/** A batch-post stub whose every call stays pending until the test settles it. */
+function controllableBatch() {
+  const calls: { entries: ForwardEntry[]; resolve: (r: BatchAnswer) => void; reject: (e: unknown) => void }[] = [];
+  const postBatch = vi.fn(
+    (entries: ForwardEntry[]) =>
+      new Promise<BatchAnswer>((resolve, reject) => {
+        calls.push({ entries, resolve, reject });
+      }),
+  );
+  return { postBatch, calls };
+}
+
+/**
+ * An API as the batch route behaves: it dedupes on (tokenId, eventId) and
+ * answers at once; `failBatch(n)` answers the n-th batch call (1-based) with
+ * that status instead, recording nothing of it.
+ */
+function fakeApi(failBatch: (n: number) => number | null = () => null) {
+  const recordedKeys = new Map<string, number>();
+  const sentAfterRecorded: string[] = [];
+  const sends = new Map<string, number>();
+  let batchCalls = 0;
+  const keyOf = (e: ForwardEntry) => `${e.tokenId}|${e.eventId}`;
+  const ingest = (e: ForwardEntry): BatchResult => {
+    const k = keyOf(e);
+    sends.set(k, (sends.get(k) ?? 0) + 1);
+    if (recordedKeys.has(k)) {
+      sentAfterRecorded.push(k);
+      return { status: "duplicate", incidentId: "inc" };
+    }
+    recordedKeys.set(k, 1);
+    return recorded();
+  };
+  const post = vi.fn(async (e: ForwardEntry): Promise<PostResult> => {
+    const r = ingest(e);
+    return { status: r.status === "recorded" ? 201 : 200 };
+  });
+  const postBatch = vi.fn(async (entries: ForwardEntry[]): Promise<BatchAnswer> => {
+    batchCalls += 1;
+    const fail = failBatch(batchCalls);
+    if (fail !== null) {
+      for (const e of entries) sends.set(keyOf(e), (sends.get(keyOf(e)) ?? 0) + 1);
+      return { status: fail };
+    }
+    return answered(entries.map(ingest));
+  });
+  return { post, postBatch, recordedKeys, sentAfterRecorded, sends, keyOf };
+}
+
+describe("ForwardQueue batches", () => {
+  it("posts a lone event to the single route", async () => {
+    const post = vi.fn(async (): Promise<PostResult> => ({ status: 201 }));
+    const postBatch = vi.fn(async (entries: ForwardEntry[]) => allRecorded(entries));
+    const q = makeQueue({ post, postBatch });
+    q.enqueue(entry());
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(postBatch).not.toHaveBeenCalled();
+  });
+
+  it("batches only when more than one event waits", async () => {
+    const { post, calls } = controllablePost();
+    const batches = controllableBatch();
+    const q = makeQueue({ post, postBatch: batches.postBatch, concurrency: 1 });
+    const a = entry();
+    const b = entry("other");
+    const c = entry();
+    q.enqueue(a);
+    q.enqueue(b);
+    q.enqueue(c);
+    await settle();
+    expect(calls.map((x) => x.entry)).toEqual([a]);
+    calls[0]!.resolve({ status: 201 });
+    await settle();
+    // Two waited when the slot freed: one batch, round-robin in the order
+    // the tokens came to wait (a's token left the round when a was taken).
+    expect(batches.calls.map((x) => x.entries)).toEqual([[b, c]]);
+    batches.calls[0]!.resolve(allRecorded([b, c]));
+    await settle();
+    expect(q.stats().queued).toBe(0);
+    // One waiting again: the single route.
+    const d = entry();
+    q.enqueue(d);
+    await settle();
+    expect(calls.map((x) => x.entry)).toEqual([a, d]);
+    expect(batches.postBatch).toHaveBeenCalledTimes(1);
+  });
+
+  it("takes at most 100 events a batch", async () => {
+    const { post, calls } = controllablePost();
+    const batches = controllableBatch();
+    const q = makeQueue({ post, postBatch: batches.postBatch, concurrency: 1, perTokenMax: 1_000 });
+    for (let i = 0; i < 251; i++) q.enqueue(entry());
+    await settle();
+    calls[0]!.resolve({ status: 201 });
+    await settle();
+    expect(batches.calls[0]!.entries).toHaveLength(100);
+    batches.calls[0]!.resolve(allRecorded(batches.calls[0]!.entries));
+    await settle();
+    expect(batches.calls[1]!.entries).toHaveLength(100);
+    batches.calls[1]!.resolve(allRecorded(batches.calls[1]!.entries));
+    await settle();
+    expect(batches.calls[2]!.entries).toHaveLength(50);
+  });
+
+  it("puts another token's event in the first batch after a 1,000-event flood on one token", async () => {
+    const { post, calls } = controllablePost();
+    const batches = controllableBatch();
+    const q = makeQueue({ post, postBatch: batches.postBatch, concurrency: 1, perTokenMax: 2_000 });
+    const flood = Array.from({ length: 1_000 }, () => entry("flood"));
+    for (const e of flood) expect(q.enqueue(e)).toBe(true);
+    const other = entry("other");
+    expect(q.enqueue(other)).toBe(true);
+    await settle();
+    expect(calls.map((x) => x.entry)).toEqual([flood[0]]);
+    calls[0]!.resolve({ status: 201 });
+    await settle();
+    const first = batches.calls[0]!.entries;
+    expect(first).toHaveLength(100);
+    expect(first).toContain(other);
+    // Round-robin across tokens, FIFO within one.
+    expect(first[0]).toBe(flood[1]);
+    expect(first[1]).toBe(other);
+    expect(first.slice(2)).toEqual(flood.slice(2, 100));
+  });
+
+  it("never puts a later token's event behind more than one batch of a flood", async () => {
+    const { post, calls } = controllablePost();
+    const batches = controllableBatch();
+    const q = makeQueue({ post, postBatch: batches.postBatch, perTokenMax: 5_000 });
+    for (let i = 0; i < 3_000; i++) q.enqueue(entry("flood"));
+    await settle();
+    // Eight slots busy (the first eight went singly, one waiting each time).
+    expect(calls).toHaveLength(8);
+    const critical = entry("cloud");
+    q.enqueue(critical);
+    calls[0]!.resolve({ status: 201 });
+    await settle();
+    expect(batches.calls).toHaveLength(1);
+    expect(batches.calls[0]!.entries).toContain(critical);
+
+    // After a failed batch: its events go back in their place, the pause
+    // passes, and the next batch still carries a token that arrived meanwhile.
+    const second = entry("cloud2");
+    calls[1]!.resolve({ status: 201 });
+    await settle();
+    expect(batches.calls).toHaveLength(2);
+    batches.calls[1]!.resolve({ status: 503 });
+    await settle();
+    q.enqueue(second);
+    await settle();
+    expect(batches.calls).toHaveLength(2); // paused
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(batches.calls).toHaveLength(3);
+    expect(batches.calls[2]!.entries).toContain(second);
+    expect(batches.calls[2]!.entries.slice(0, 1)).toEqual(batches.calls[1]!.entries.slice(0, 1));
+  });
+
+  it("retries every event of a batch answered 500 mid-flood, and records none twice", async () => {
+    const api = fakeApi((n) => (n === 3 ? 500 : null));
+    const q = makeQueue({ post: api.post, postBatch: api.postBatch, perTokenMax: 1_000, concurrency: 2 });
+    const all: ForwardEntry[] = [];
+    for (let i = 0; i < 600; i++) all.push(entry("flood"));
+    for (let i = 0; i < 20; i++) all.push(entry(`tok${i % 5}`));
+    for (const e of all) expect(q.enqueue(e)).toBe(true);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(q.stats()).toMatchObject({ queued: 0, dropped: 0 });
+    expect(new Set(all.map((e) => e.eventId)).size).toBe(all.length);
+    for (const e of all) expect(api.recordedKeys.has(api.keyOf(e))).toBe(true);
+    expect(api.recordedKeys.size).toBe(all.length);
+    // The failed batch's events were sent again; nothing recorded was.
+    expect(api.sentAfterRecorded).toEqual([]);
+    const failed = api.postBatch.mock.calls[2]![0];
+    expect(failed.length).toBeGreaterThan(1);
+    for (const e of failed) expect(api.sends.get(api.keyOf(e))).toBe(2);
+  });
+
+  it("retries only the events a 200 answered internal", async () => {
+    const { post, calls } = controllablePost();
+    const batches = controllableBatch();
+    const q = makeQueue({ post, postBatch: batches.postBatch, concurrency: 1 });
+    const [lead, a, b, c] = [entry("t1"), entry("t1"), entry("t2"), entry("t3")];
+    for (const e of [lead, a, b, c]) q.enqueue(e);
+    await settle();
+    calls[0]!.resolve({ status: 201 });
+    await settle();
+    expect(batches.calls[0]!.entries).toEqual([a, b, c]);
+    batches.calls[0]!.resolve(
+      answered([recorded(), { status: "rejected", code: "internal" }, { status: "rejected", code: "no_match" }]),
+    );
+    await settle();
+    expect(q.stats().queued).toBe(1);
+    // Retried like a 5xx: after the backoff, alone, so on the single route.
+    await vi.advanceTimersByTimeAsync(999);
+    expect(calls).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(calls.map((x) => x.entry)).toEqual([lead, b]);
+    expect(batches.postBatch).toHaveBeenCalledTimes(1);
+  });
+
+  it("retries the whole batch when the answer does not fit it", async () => {
+    for (const bad of [answered([recorded(), recorded()]), { status: 200 }, { status: 200, body: { results: "no" } }]) {
+      const { post, calls } = controllablePost();
+      const batches = controllableBatch();
+      const q = makeQueue({ post, postBatch: batches.postBatch, concurrency: 1 });
+      const [lead, a, b, c] = [entry(), entry(), entry(), entry()];
+      for (const e of [lead, a, b, c]) q.enqueue(e);
+      await settle();
+      calls[0]!.resolve({ status: 201 });
+      await settle();
+      batches.calls[0]!.resolve(bad);
+      await settle();
+      expect(q.stats().queued).toBe(3);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(batches.calls[1]!.entries).toEqual([a, b, c]);
+      q.stop();
+    }
+  });
+
+  it("falls back to single posts for 10 minutes when the API has no batch route", async () => {
+    const { post, calls } = controllablePost();
+    const batches = controllableBatch();
+    const q = makeQueue({ post, postBatch: batches.postBatch, concurrency: 1 });
+    const [lead, a, b] = [entry(), entry(), entry()];
+    for (const e of [lead, a, b]) q.enqueue(e);
+    await settle();
+    calls[0]!.resolve({ status: 201 });
+    await settle();
+    batches.calls[0]!.resolve({ status: 404 });
+    await settle();
+    // At once, no pause, one by one and in order.
+    expect(calls.map((x) => x.entry)).toEqual([lead, a]);
+    calls[1]!.resolve({ status: 201 });
+    await settle();
+    expect(calls.map((x) => x.entry)).toEqual([lead, a, b]);
+    // Remembered: events waiting together still go singly.
+    const [c, d, e] = [entry(), entry(), entry()];
+    for (const x of [c, d, e]) q.enqueue(x);
+    calls[2]!.resolve({ status: 201 });
+    await settle();
+    expect(calls.map((x) => x.entry)).toEqual([lead, a, b, c]);
+    expect(batches.postBatch).toHaveBeenCalledTimes(1);
+    calls[3]!.resolve({ status: 201 });
+    await settle();
+    calls[4]!.resolve({ status: 201 });
+    await settle();
+    calls[5]!.resolve({ status: 201 });
+    await settle();
+    // Ten minutes on, the batch route is tried again.
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    const [f, g, h] = [entry(), entry(), entry()];
+    for (const x of [f, g, h]) q.enqueue(x);
+    await settle();
+    expect(calls.at(-1)!.entry).toBe(f);
+    calls.at(-1)!.resolve({ status: 201 });
+    await settle();
+    expect(batches.calls.at(-1)!.entries).toEqual([g, h]);
+  });
+
+  it("treats 403 gateway_only like a missing batch route, and another 403 as a retry", async () => {
+    const { post, calls } = controllablePost();
+    const batches = controllableBatch();
+    const q = makeQueue({ post, postBatch: batches.postBatch, concurrency: 1 });
+    const [lead, a, b] = [entry(), entry(), entry()];
+    for (const e of [lead, a, b]) q.enqueue(e);
+    await settle();
+    calls[0]!.resolve({ status: 201 });
+    await settle();
+    batches.calls[0]!.resolve({ status: 403, body: { error: "forbidden" } });
+    await settle();
+    expect(calls).toHaveLength(1); // paused, nothing singly
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(batches.calls[1]!.entries).toEqual([a, b]);
+    batches.calls[1]!.resolve({ status: 403, body: { error: "gateway_only", message: "post events one by one" } });
+    await settle();
+    expect(calls.map((x) => x.entry)).toEqual([lead, a]);
+  });
+
+  it("posts every event singly without a batch poster (open mode)", async () => {
+    const { post, calls } = controllablePost();
+    const q = makeQueue({ post, concurrency: 1 });
+    const es = [entry(), entry("other"), entry()];
+    for (const e of es) q.enqueue(e);
+    await settle();
+    calls[0]!.resolve({ status: 201 });
+    await settle();
+    calls[1]!.resolve({ status: 201 });
+    await settle();
+    expect(calls.map((x) => x.entry)).toEqual([es[0], es[1], es[2]]);
+  });
+
+  it("sends a batch's events singly once it failed twice with a 5xx or a 400", async () => {
+    for (const status of [500, 400]) {
+      const { post, calls } = controllablePost();
+      const batches = controllableBatch();
+      const q = makeQueue({ post, postBatch: batches.postBatch, concurrency: 1 });
+      const [lead, a, b] = [entry(), entry("other"), entry()];
+      for (const e of [lead, a, b]) q.enqueue(e);
+      await settle();
+      calls[0]!.resolve({ status: 201 });
+      await settle();
+      batches.calls[0]!.resolve({ status });
+      expect(batches.calls[0]!.entries).toEqual([a, b]);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(batches.calls[1]!.entries).toEqual([a, b]);
+      batches.calls[1]!.resolve({ status });
+      await vi.advanceTimersByTimeAsync(2_000);
+      // Its events go one by one now, in order; a later pair is batched again.
+      expect(calls.map((x) => x.entry)).toEqual([lead, a]);
+      const [c, d] = [entry(), entry()];
+      q.enqueue(c);
+      q.enqueue(d);
+      calls[1]!.resolve({ status: 201 });
+      await settle();
+      expect(calls.map((x) => x.entry)).toEqual([lead, a, b]);
+      calls[2]!.resolve({ status: 201 });
+      await settle();
+      expect(batches.calls[2]!.entries).toEqual([c, d]);
+      expect(batches.postBatch).toHaveBeenCalledTimes(3);
+      q.stop();
+    }
+  });
+
+  it("does not count a network error, 401, 408 or 429 towards sending singly", async () => {
+    const { post, calls } = controllablePost();
+    const batches = controllableBatch();
+    const q = makeQueue({ post, postBatch: batches.postBatch, concurrency: 1 });
+    const [lead, a, b] = [entry(), entry(), entry()];
+    for (const e of [lead, a, b]) q.enqueue(e);
+    await settle();
+    calls[0]!.resolve({ status: 201 });
+    await settle();
+    batches.calls[0]!.reject(new Error("ECONNRESET"));
+    await vi.advanceTimersByTimeAsync(1_000);
+    batches.calls[1]!.resolve({ status: 401 });
+    await vi.advanceTimersByTimeAsync(2_000);
+    batches.calls[2]!.resolve({ status: 408 });
+    await vi.advanceTimersByTimeAsync(4_000);
+    batches.calls[3]!.resolve({ status: 429, retryAfterSec: 7 });
+    await vi.advanceTimersByTimeAsync(6_999);
+    expect(batches.calls).toHaveLength(4);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(batches.calls).toHaveLength(5);
+    expect(batches.calls[4]!.entries).toEqual([a, b]);
+    expect(calls).toHaveLength(1);
+  });
+
+  it("sends a batch's events singly when it is refused with another 4xx", async () => {
+    const { post, calls } = controllablePost();
+    const batches = controllableBatch();
+    const q = makeQueue({ post, postBatch: batches.postBatch, concurrency: 1 });
+    const [lead, a, b] = [entry(), entry(), entry()];
+    for (const e of [lead, a, b]) q.enqueue(e);
+    await settle();
+    calls[0]!.resolve({ status: 201 });
+    await settle();
+    batches.calls[0]!.resolve({ status: 413 });
+    await settle();
+    expect(calls.map((x) => x.entry)).toEqual([lead, a]);
+    calls[1]!.resolve({ status: 201 });
+    await settle();
+    expect(calls.map((x) => x.entry)).toEqual([lead, a, b]);
+  });
+
+  it("builds batches under the batch body limit, measured as it goes", async () => {
+    const { post, calls } = controllablePost();
+    const batches = controllableBatch();
+    const q = makeQueue({ post, postBatch: batches.postBatch, concurrency: 1, perTokenMax: 1_000 });
+    const big = (tokenId: string): ForwardEntry =>
+      entry(tokenId, { ...event, http: { ...event.http!, userAgent: "u".repeat(90_000) } });
+    const es = [big("lead"), ...Array.from({ length: 30 }, (_, i) => big(`t${i}`))];
+    for (const e of es) expect(q.enqueue(e)).toBe(true);
+    await settle();
+    calls[0]!.resolve({ status: 201 });
+    await settle();
+    const bytes = (xs: ForwardEntry[]) => Buffer.byteLength(JSON.stringify({ events: xs }), "utf8");
+    const first = batches.calls[0]!.entries;
+    expect(bytes(first)).toBeLessThanOrEqual(INCIDENT_BATCH_BODY_LIMIT);
+    // Filled: the next event would not have fitted.
+    expect(bytes([...first, es[first.length + 1]!])).toBeGreaterThan(INCIDENT_BATCH_BODY_LIMIT);
+    expect(first).toEqual(es.slice(1, first.length + 1));
+    batches.calls[0]!.resolve(allRecorded(first));
+    await settle();
+    // The event that did not fit leads the next batch.
+    expect(batches.calls[1]!.entries[0]).toBe(es[first.length + 1]);
+  });
+
+  it("sends an event larger than a batch may be on the single route", async () => {
+    const { post, calls } = controllablePost();
+    const batches = controllableBatch();
+    const q = makeQueue({ post, postBatch: batches.postBatch, concurrency: 1, maxBatchBytes: 2_000 });
+    const huge = entry("huge", { ...event, http: { ...event.http!, userAgent: "u".repeat(3_000) } });
+    const [lead, small] = [entry(), entry()];
+    for (const e of [lead, huge, small]) q.enqueue(e);
+    await settle();
+    calls[0]!.resolve({ status: 201 });
+    await settle();
+    // huge fits no batch: it goes alone, then small, alone too.
+    expect(calls.map((x) => x.entry)).toEqual([lead, huge]);
+    calls[1]!.resolve({ status: 201 });
+    await settle();
+    expect(calls.map((x) => x.entry)).toEqual([lead, huge, small]);
+    expect(batches.postBatch).not.toHaveBeenCalled();
+  });
+
+  it("confirms the tokens a batch recorded, not those it rejected", async () => {
+    const { post, calls } = controllablePost();
+    const batches = controllableBatch();
+    const q = makeQueue({ post, postBatch: batches.postBatch, concurrency: 1, maxEntries: 6 });
+    const [lead, a, b] = [entry("lead"), entry("good"), entry("gone")];
+    for (const e of [lead, a, b]) expect(q.enqueue(e)).toBe(true);
+    await settle();
+    calls[0]!.resolve({ status: 404 });
+    await settle();
+    expect(batches.calls[0]!.entries).toEqual([a, b]);
+    batches.calls[0]!.resolve(answered([{ status: "duplicate", incidentId: "inc" }, { status: "rejected", code: "unknown_token" }]));
+    await settle();
+    expect(q.stats()).toMatchObject({ queued: 0, dropped: 0 });
+    // From here nothing settles: "good" may use the confirmed half, "gone" only the other.
+    for (let i = 0; i < 3; i++) expect(q.enqueue(entry("gone"))).toBe(true);
+    expect(q.enqueue(entry("gone"))).toBe(false);
+    for (let i = 0; i < 3; i++) expect(q.enqueue(entry("good"))).toBe(true);
+    expect(q.stats()).toMatchObject({ queued: 6, dropped: 1 });
+  });
+
+  it("drops an entry older than an hour when it is taken for a batch, and counts it", async () => {
+    const { post, calls } = controllablePost();
+    const batches = controllableBatch();
+    const q = makeQueue({ post, postBatch: batches.postBatch, concurrency: 1 });
+    const [lead, old1, old2] = [entry(), entry("a"), entry("b")];
+    for (const e of [lead, old1, old2]) q.enqueue(e);
+    await settle();
+    await vi.advanceTimersByTimeAsync(3_600_001);
+    const fresh = [entry("c"), entry("d")];
+    for (const e of fresh) q.enqueue(e);
+    calls[0]!.resolve({ status: 201 });
+    await settle();
+    expect(batches.calls[0]!.entries).toEqual(fresh);
+    expect(q.stats()).toMatchObject({ queued: 2, dropped: 2, oldestAgeSec: 0 });
+  });
+});
+
+describe("ForwardQueue costs", () => {
+  /** Deque operations run while `fn` runs. */
+  async function dequeOps(fn: () => Promise<void> | void): Promise<number> {
+    const names = ["push", "unshift", "shift", "at", "insertAt", "retain"] as const;
+    const spies = names.map((n) => vi.spyOn(Deque.prototype, n));
+    try {
+      await fn();
+      return spies.reduce((sum, s) => sum + s.mock.calls.length, 0);
+    } finally {
+      for (const s of spies) s.mockRestore();
+    }
+  }
+
+  /** A queue `depth` deep on one token, a batch of 100 in flight: its put-back and a stats() call, counted. */
+  async function costsAt(depth: number): Promise<{ putBack: number; stats: number }> {
+    const { post, calls } = controllablePost();
+    const batches = controllableBatch();
+    const q = makeQueue({ post, postBatch: batches.postBatch, concurrency: 1, perTokenMax: depth, maxEntries: 2 * depth });
+    for (let i = 0; i < depth; i++) q.enqueue(entry());
+    await settle();
+    calls[0]!.resolve({ status: 201 });
+    await settle();
+    expect(batches.calls[0]!.entries).toHaveLength(100);
+    const putBack = await dequeOps(async () => {
+      batches.calls[0]!.resolve({ status: 503 });
+      await settle();
+    });
+    expect(q.stats().queued).toBe(depth - 1);
+    const stats = await dequeOps(() => {
+      q.stats();
+    });
+    q.stop();
+    return { putBack, stats };
+  }
+
+  it("puts a batch back, and answers stats(), at the same cost at any depth", async () => {
+    const shallow = await costsAt(1_000);
+    const deep = await costsAt(10_000);
+    expect(deep).toEqual(shallow);
+    // A constant number of steps per event put back.
+    expect(shallow.putBack).toBeLessThanOrEqual(100 * 4);
+    expect(shallow.stats).toBeLessThanOrEqual(4);
   });
 });

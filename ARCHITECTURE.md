@@ -124,6 +124,25 @@ fails the whole batch with nothing of it recorded. Each event answers
 (`invalid`, `too_large`, `unknown_token`, `no_match`); the worker is nudged
 once per batch, after the commit.
 
+The gateway's forward queue (`apps/gateway/src/forward-queue.ts`) holds its
+waiting events in one FIFO per token and serves the tokens round-robin, so a
+flood on one token holds another token's event back by one round at most.
+One event waiting goes to the single route (the lowest latency); when more
+wait, up to 100 go in one batch, taken round-robin and measured as they are
+taken so the body stays under 1 MiB (an event too large for any batch goes
+alone). Per result: `recorded` and `duplicate` are done, `rejected` is done
+(as a 4xx on the single route), except `internal`, which is retried after the
+backoff. A batch that fails whole (no answer, 5xx, 401, 403, 408, 429) goes
+back in its place, every event of it, and the queue backs off as for a single
+post; an event in two batches that failed with a 5xx, a 400 or an answer that
+does not fit them goes on the single route from then on, so one bad event
+cannot hold back the rest, and a batch refused with another 4xx (413) is sent
+one by one. An API without the batch route (404, an older API: the gateway can
+be upgraded first) or one that refuses it as not the gateway's (403
+`gateway_only`) gets single posts for 10 minutes, then batches are tried
+again; without `F0_INTERNAL_SECRET` (open mode) the gateway posts singly from
+the start. Retrying is safe because the API dedupes on `(tokenId, eventId)`.
+
 ### A 404 is a normal outcome
 
 There are two 404 paths above and **neither is an error**:
@@ -393,7 +412,7 @@ happened, not the time it finally arrived.
 | Where | Holds | Retries | Lost on a crash of that process |
 |---|---|---|---|
 | Agent spool (`agent/internal/spool/`) | One file per trigger under the agent's state directory: at most 10 000 files, 20 MiB, 7 days; the captured values in memory, at most 10 000 events and 4 MiB | 1 s doubling to 60 s, jittered, honouring `Retry-After` (an agent waiting for approval is answered `403` and keeps retrying) | Nothing on disk, but the captured values: their events are sent with those entries marked `lost`. Triggers held in the 256-slot memory fallback (when the spool cannot be written) are lost. Beyond the bounds new triggers are dropped and counted per token, and reported as one `spool_overflow` incident per token once the spool drains |
-| Gateway forward queue (`apps/gateway/src/forward-queue.ts`) | Memory only: `F0_GATEWAY_QUEUE_MAX` entries (10 000), 16 MiB, 200 per token, 1 hour per entry; half of both reserved for tokens the API has accepted before | 1 s doubling to 30 s, honouring `Retry-After` | Everything queued. On SIGTERM it spends up to 5 s flushing first. Overflow drops the new event and counts it; the count reaches the console in the gateway's 30 s status report and raises `gateway_dropped` |
+| Gateway forward queue (`apps/gateway/src/forward-queue.ts`) | Memory only: `F0_GATEWAY_QUEUE_MAX` entries (10 000), 16 MiB, 200 per token, 1 hour per entry; half of both reserved for tokens the API has accepted before | 1 s doubling to 30 s, honouring `Retry-After`; batches of up to 100 events (1 MiB) when several wait, single posts for 10 min after a 404 from an older API | Everything queued. On SIGTERM it spends up to 5 s flushing first. Overflow drops the new event and counts it; the count reaches the console in the gateway's 30 s status report and raises `gateway_dropped` |
 | Alert outbox (`apps/api/src/alerts/`) | `alerts` and `alert_deliveries` rows in SQLite, written in the ingest transaction | 5 s, 30 s, 2 min, 10 min, 30 min, then hourly, ±20 %, until `F0_ALERT_MAX_AGE_HOURS` (24) | Nothing. A send interrupted by the crash is sent again on restart, so a receiver can see the same `alertId` twice |
 
 The gateway is the one hop that can lose events, by design: it keeps no disk

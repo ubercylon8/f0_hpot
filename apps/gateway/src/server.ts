@@ -5,13 +5,8 @@ import { tokenIdCandidates } from "./candidates.js";
 import { artifactResponder } from "./artifacts.js";
 import { parseTrustedProxies } from "./client-ip.js";
 import { matchEventToType } from "@f0/deception-tokens-core";
-import {
-  ForwardQueue,
-  classify,
-  newEventId,
-  parseQueueMax,
-  type ForwardEntry,
-} from "./forward-queue.js";
+import { ForwardQueue, newEventId, parseQueueMax } from "./forward-queue.js";
+import { makeForwarder, readBody } from "./forward-post.js";
 import { runShutdown } from "./shutdown.js";
 import { startBeacon } from "./status-beacon.js";
 import { startupRefusal } from "./startup.js";
@@ -36,8 +31,16 @@ const apiBaseUrl = process.env.F0_API_BASE_URL ?? "http://127.0.0.1:8443";
 const apiInternalSecret = process.env.F0_INTERNAL_SECRET;
 const trustedProxies = parseTrustedProxies(process.env.F0_TRUSTED_PROXIES);
 
+// Events go one by one, or in fair batches when several wait (forward-queue.ts);
+// without the internal secret (open mode) the API takes no batch: one by one.
+const forwarder = makeForwarder({
+  apiBaseUrl,
+  internalSecret: apiInternalSecret,
+  log: (key, message) => logAtMostPerMinute(key, message),
+});
 const forwardQueue = new ForwardQueue({
-  post: postIncident,
+  post: forwarder.postIncident,
+  ...(forwarder.postIncidentBatch ? { postBatch: forwarder.postIncidentBatch } : {}),
   maxEntries: parseQueueMax(process.env.F0_GATEWAY_QUEUE_MAX),
 });
 
@@ -84,78 +87,6 @@ function logAtMostPerMinute(key: string, message: string): void {
   console.error(message);
 }
 
-/** Integer seconds only; the HTTP-date form is ignored (the queue's own backoff applies). */
-function parseRetryAfter(raw: string | null): number | undefined {
-  if (raw === null || !/^\d{1,6}$/.test(raw.trim())) return undefined;
-  return Number(raw.trim());
-}
-
-/**
- * Read and discard the API's answer (a small JSON document) so the keep-alive
- * socket goes back to the pool; past 64 KiB, cancel instead of reading on.
- */
-async function discardBody(res: Response): Promise<void> {
-  const reader = res.body?.getReader();
-  if (!reader) return;
-  let total = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) return;
-      total += value.byteLength;
-      if (total > 64 * 1024) {
-        await reader.cancel();
-        return;
-      }
-    }
-  } catch {
-    // Timed out or reset mid-body: the status is already known.
-  }
-}
-
-function describeFetchError(err: unknown): string {
-  if (!(err instanceof Error)) return String(err);
-  const code = (err.cause as { code?: unknown } | undefined)?.code;
-  return typeof code === "string" ? `${err.message} (${code})` : err.message;
-}
-
-async function postIncident(
-  entry: ForwardEntry,
-): Promise<{ status: number; retryAfterSec?: number }> {
-  let res: Response;
-  try {
-    res = await fetch(`${apiBaseUrl}/api/v1/incidents`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        ...(apiInternalSecret
-          ? { authorization: `Bearer ${apiInternalSecret}` }
-          : {}),
-      },
-      body: JSON.stringify(entry),
-      signal: AbortSignal.timeout(10_000),
-    });
-  } catch (err) {
-    logAtMostPerMinute(
-      "error",
-      `incident forward error (will retry): ${describeFetchError(err)}`,
-    );
-    throw err;
-  }
-  await discardBody(res);
-  const status = res.status;
-  // 404 = forwarded candidate isn't a live token id: expected, benign.
-  if (status !== 404 && (status < 200 || status >= 300)) {
-    const outcome = classify(status) === "done" ? "not retried" : "will retry";
-    logAtMostPerMinute(
-      `status:${status}`,
-      `incident forward failed: API answered ${status} (${outcome}), event ${entry.eventId}`,
-    );
-  }
-  const retryAfterSec = parseRetryAfter(res.headers.get("retry-after"));
-  return retryAfterSec === undefined ? { status } : { status, retryAfterSec };
-}
-
 async function postStatus(report: GatewayStatusReport): Promise<number> {
   const res = await fetch(`${apiBaseUrl}/api/v1/internal/gateway-status`, {
     method: "POST",
@@ -166,7 +97,7 @@ async function postStatus(report: GatewayStatusReport): Promise<number> {
     body: JSON.stringify(report),
     signal: AbortSignal.timeout(10_000),
   });
-  await discardBody(res);
+  await readBody(res);
   return res.status;
 }
 
