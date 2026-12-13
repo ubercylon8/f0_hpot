@@ -2,11 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { describe, expect, it, vi } from "vitest";
+import { MAX_TOKEN_TAGS, TOKEN_LIST_SEARCH_MAX, TOKEN_OWNER_MAX, tokenListQuerySchema } from "@f0/deception-shared";
 import {
   CHANNEL_FILTER_TAGS_MAX,
   collectPages,
   dayToIso,
   EMPTY_TOKEN_FILTERS,
+  keepShown,
   localDay,
   parseTagInput,
   reviewLabel,
@@ -97,6 +99,42 @@ describe("token filters", () => {
       reviewDue: true,
     });
     expect(tokenFiltersFromParams(new URLSearchParams(""))).toEqual(EMPTY_TOKEN_FILTERS);
+  });
+
+  // A copied or hand-made address must not turn into a 400: what the API
+  // refuses is cut to its limits or left out before it is sent.
+  it("never asks for more than the API accepts", () => {
+    const many = Array.from({ length: 20 }, (_, i) => `tag=t${String(i).padStart(2, "0")}`).join("&");
+    const read = tokenFiltersFromParams(
+      new URLSearchParams(`${many}&type=nope&status=gone&owner=${"o".repeat(130)}&q=${"q".repeat(250)}`),
+    );
+    expect(read.tags).toHaveLength(MAX_TOKEN_TAGS);
+    expect(read).toMatchObject({ type: "all", status: "all" });
+    expect(read.owner).toHaveLength(TOKEN_OWNER_MAX);
+    expect(read.q).toHaveLength(TOKEN_LIST_SEARCH_MAX);
+    // The query is cut again, whatever the page holds.
+    const query = tokenFiltersToQuery({
+      ...EMPTY_TOKEN_FILTERS,
+      tags: Array.from({ length: 20 }, (_, i) => `t${i}`),
+      owner: "o".repeat(130),
+      q: "q".repeat(250),
+    });
+    expect(query["tag"]).toHaveLength(MAX_TOKEN_TAGS);
+    expect(query["owner"]).toHaveLength(TOKEN_OWNER_MAX);
+    expect(query["q"]).toHaveLength(TOKEN_LIST_SEARCH_MAX);
+    expect(tokenListQuerySchema.safeParse(query).success).toBe(true);
+  });
+});
+
+describe("keepShown", () => {
+  it("cuts a selection to the rows still shown, and keeps the same set when nothing goes", () => {
+    const selected = new Set(["a", "b", "c"]);
+    const rows = [{ id: "a" }, { id: "c" }, { id: "d" }];
+    expect([...keepShown(selected, rows)]).toEqual(["a", "c"]);
+    const all = new Set(["a", "d"]);
+    // Unchanged: the same object, so a state setter does not render again.
+    expect(keepShown(all, rows)).toBe(all);
+    expect(keepShown(selected, []).size).toBe(0);
   });
 });
 

@@ -96,6 +96,8 @@ export const TOKEN_LIST_PAGE_DEFAULT = 100;
 export const TOKEN_LIST_PAGE_MAX = 500;
 /** The most rows the parameterless GET /api/v1/tokens (older consoles, MCP) answers. */
 export const TOKEN_LIST_LEGACY_CAP = 5000;
+/** The token list's search (`q`), at most this many characters. */
+export const TOKEN_LIST_SEARCH_MAX = 200;
 
 /**
  * The query of the paged GET /api/v1/tokens. `tag` may repeat (every one
@@ -108,7 +110,7 @@ export const tokenListQuerySchema = z
     status: tokenStatusSchema.optional(),
     tag: z.union([tokenTagSchema, z.array(tokenTagSchema).max(MAX_TOKEN_TAGS)]).optional(),
     owner: z.string().trim().min(1).max(TOKEN_OWNER_MAX).optional(),
-    q: z.string().trim().min(1).max(200).optional(),
+    q: z.string().trim().min(1).max(TOKEN_LIST_SEARCH_MAX).optional(),
     review: z.literal("due").optional(),
     limit: z.coerce.number().int().min(1).max(TOKEN_LIST_PAGE_MAX).default(TOKEN_LIST_PAGE_DEFAULT),
     cursor: z.string().min(1).max(200).optional(),

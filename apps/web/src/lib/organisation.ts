@@ -2,7 +2,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { z } from "zod";
-import { isReviewDue, MAX_TOKEN_TAGS, normalizeTags, tokenTagSchema, tokenTagsSchema } from "@f0/deception-shared";
+import {
+  isReviewDue,
+  MAX_TOKEN_TAGS,
+  normalizeTags,
+  TOKEN_LIST_SEARCH_MAX,
+  TOKEN_OWNER_MAX,
+  tokenStatusSchema,
+  tokenTagSchema,
+  tokenTagsSchema,
+  tokenTypeSchema,
+} from "@f0/deception-shared";
 
 /*
  * Words and values for organising tokens: tags as typed, the review date,
@@ -89,29 +99,45 @@ export function tokenFiltersToQuery(f: TokenFilters): Record<string, string | st
   const out: Record<string, string | string[]> = {};
   if (isSet(f.type)) out["type"] = f.type;
   if (isSet(f.status)) out["status"] = f.status;
-  if (f.tags.length > 0) out["tag"] = [...f.tags];
-  const owner = f.owner.trim();
+  // Cut to what the API accepts: an address is anyone's to write.
+  if (f.tags.length > 0) out["tag"] = f.tags.slice(0, MAX_TOKEN_TAGS);
+  const owner = f.owner.trim().slice(0, TOKEN_OWNER_MAX).trim();
   if (owner !== "") out["owner"] = owner;
-  const q = f.q.trim();
+  const q = f.q.trim().slice(0, TOKEN_LIST_SEARCH_MAX).trim();
   if (q !== "") out["q"] = q;
   if (f.reviewDue) out["review"] = "due";
   return out;
 }
 
-/** The filters an address names; a tag that is not one is left out. */
+/**
+ * The filters an address names, as far as the API accepts them: a tag,
+ * type or status that is not one is left out, the tags cut to 16, the
+ * owner and the search to their lengths.
+ */
 export function tokenFiltersFromParams(p: URLSearchParams): TokenFilters {
   const tags = p
     .getAll("tag")
     .map((t) => tokenTagSchema.safeParse(t))
     .flatMap((r) => (r.success ? [r.data] : []));
+  const type = tokenTypeSchema.safeParse(p.get("type"));
+  const status = tokenStatusSchema.safeParse(p.get("status"));
   return {
-    type: p.get("type") ?? "all",
-    status: p.get("status") ?? "all",
-    tags: normalizeTags(tags),
-    owner: p.get("owner") ?? "",
-    q: p.get("q") ?? "",
+    type: type.success ? type.data : "all",
+    status: status.success ? status.data : "all",
+    tags: normalizeTags(tags).slice(0, MAX_TOKEN_TAGS),
+    owner: (p.get("owner") ?? "").slice(0, TOKEN_OWNER_MAX),
+    q: (p.get("q") ?? "").slice(0, TOKEN_LIST_SEARCH_MAX),
     reviewDue: p.get("review") === "due",
   };
+}
+
+/**
+ * A selection cut to the rows still shown, so it never acts on a row a
+ * refresh dropped; the same set when every one is still shown.
+ */
+export function keepShown(selected: ReadonlySet<string>, rows: readonly { id: string }[]): ReadonlySet<string> {
+  const shown = new Set(rows.map((r) => r.id));
+  return [...selected].every((id) => shown.has(id)) ? selected : new Set([...selected].filter((id) => shown.has(id)));
 }
 
 /**

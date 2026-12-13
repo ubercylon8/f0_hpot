@@ -60,6 +60,7 @@ import {
 import {
   collectPages,
   dayToIso,
+  keepShown,
   localDay,
   parseTagInput,
   reviewLabel,
@@ -1514,6 +1515,17 @@ export function TokensPage() {
     setChecked(new Set());
     setConfirmBulkDelete(false);
   }, [queryKey]);
+
+  // A refresh that drops a row drops it from the selection too.
+  useEffect(() => {
+    if (rows === null) return;
+    const kept = keepShown(checked, rows);
+    if (kept !== checked) {
+      setChecked(kept);
+      setConfirmBulkDelete(false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rows]);
 
   const allChecked = list.length > 0 && list.every((t) => checked.has(t.id));
 
