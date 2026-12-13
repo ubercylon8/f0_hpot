@@ -60,9 +60,9 @@ protected, how, and what is not.
 | Component | State |
 |---|---|
 | `apps/gateway` | Public trigger catcher — HTTP catch-all, authoritative DNS, SMTP. The only thing that *should* face the internet, and the only component whose input is attacker-controlled. |
-| `apps/api` | Trigger authority and source of truth: tokens, incidents, agents, alert channels, access keys and roles, the audit log. Fastify + Drizzle + SQLite (WAL). |
-| `apps/web` | React 19 + Vite + Tailwind console: dashboard, tokens, incidents, sources, agents, breadcrumbs, alert channels, audit, settings. |
-| `apps/mcp` | MCP server over stdio and streamable HTTP — 9 management and triage tools for an LLM client. |
+| `apps/api` | Trigger authority and source of truth: tokens, incidents, agents, alert channels, access keys and roles, the audit log. Fastify + Drizzle + SQLite (WAL). Describes itself in OpenAPI 3.1 (`GET /api/v1/openapi.json`, committed as [docs/openapi.json](docs/openapi.json)). |
+| `apps/web` | React 19 + Vite + Tailwind console: dashboard, tokens, incidents, sources, coverage (ATT&CK techniques, hosts and networks with and without a decoy), agents, breadcrumbs, alert channels, audit, settings. |
+| `apps/mcp` | MCP server over stdio and streamable HTTP — 15 management and triage tools for an LLM client; none deletes, revokes or pauses a token, changes a suppression or a sensor, or reveals a secret. |
 | `agent/` | Go endpoint agent: enroll, heartbeat, fleet-managed sensors. Runs as a systemd unit or a Windows SCM service, with Ed25519-signed self-update and a 5-platform cross-build. |
 | `packages/tokens-core` | The 17 token types, each a single `TokenTypeDefinition` pairing `generate()` with the `matchTrigger()` that detects it. |
 | `packages/shared` | zod schemas for shapes that cross app boundaries — validated against by the API and the console. |
@@ -94,6 +94,12 @@ incidents; and a suppression keeps an authorised scanner from paging for
 a set time while its hits are still recorded, never for a `critical`
 incident and never without telling every channel that takes system alerts
 ([docs/USER-GUIDE.md](docs/USER-GUIDE.md)).
+
+**ATT&CK techniques and coverage:** every incident, incident group and
+incident or digest alert names the MITRE ATT&CK techniques its hit points to (a label, never
+a severity; Elasticsearch also gets ECS `threat.*`), and the Coverage page
+shows which techniques, hosts and known networks have a decoy and which
+do not ([docs/TOKEN-TYPES.md](docs/TOKEN-TYPES.md#attck-techniques)).
 
 ## How it compares
 

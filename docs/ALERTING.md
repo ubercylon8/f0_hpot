@@ -40,7 +40,8 @@ than wiring the URL in directly.
 ## Channel kinds and config shapes
 
 Config shapes are enforced server-side by zod schemas
-(`apps/api/src/routes/alerts.ts`); the `kind` itself comes from
+(`ALERT_CHANNEL_CONFIG_SCHEMAS` in `packages/shared/src/api.ts`, applied
+by `apps/api/src/routes/alerts.ts`); the `kind` itself comes from
 `alertChannelKindSchema` in `packages/shared/src/agent.ts`.
 
 - **`email`** — `{ smtp_host, smtp_port?, smtp_user?, smtp_pass?, from, to, subject_prefix? }`.
@@ -408,6 +409,8 @@ interface AlertPayload {
                                              // agent-reported incident
   breadcrumb?: IncidentBreadcrumb | null;    // the breadcrumb a captured
                                              // credential came from
+  attack?: { techniques: { id: string; name: string; tactics: string[] }[] };
+                         // ATT&CK techniques of an incident or digest
 }
 ```
 
@@ -483,6 +486,44 @@ the first time in an hour whatever the throttle holds; a user-name link is
 throttled like any other hit; a `key` link follows the `key_used` rule
 ([Throttle and digests](#throttle-and-digests)).
 
+**`attack`** lists the MITRE ATT&CK (Enterprise) techniques the hit
+points to (`attackSchema` in `packages/shared/src/attack.ts`;
+[`docs/USER-GUIDE.md`](USER-GUIDE.md#attck-techniques)): each technique's
+`id` (`T1110`, or a sub-technique such as `T1021.004`), MITRE's `name` (a
+sub-technique's is `<technique>: <sub-technique>`, as `Remote Services:
+SSH`) and its `tactics` as MITRE's short names (`credential-access`,
+`lateral-movement`), sorted by id. An incident alert carries those of its
+token's type, an `ad_account` token's kind and, for an agent's report,
+the reporting sensor; a digest carries its token's, with the sensor of
+the latest hit it counts. They are worked out when the alert is queued
+and stored with it, so a retry sends what the first attempt sent, and
+the list can be empty (a `honeypot` token's report from a sensor the
+table does not know).
+A system alert carries no `attack`, nor does an alert queued before the
+upgrade that added the field. A label, never a reason for a severity:
+routing, throttling and filters ignore it. Each channel:
+
+- `webhook`: the `attack` object, inside the signed body;
+- `elasticsearch`: `attack` as stored, and, when the list is not empty,
+  the ECS `threat` fields: `threat.framework` (`MITRE ATT&CK`),
+  `threat.technique.id` and `.name` (each technique once, a sub-technique
+  standing as its parent: `T1021`, `Remote Services`),
+  `threat.technique.subtechnique.id` and `.name` (the sub-techniques by
+  their own part of the name: `T1021.004`, `SSH`; absent when there are
+  none) and `threat.tactic.name` (each tactic once, in the matrix's order,
+  as MITRE writes it: `Lateral Movement`). A SIEM rule keyed on the ECS
+  fields reads them there;
+- `syslog`: the structured-data parameter
+  `attack_techniques="T1021.004,T1110"` after the others;
+- `loki`: ` techniques=T1021.004,T1110` at the end of the incident line,
+  and of a digest's line;
+- `email`: a line `Techniques: T1021.004 Remote Services: SSH, T1110 Brute
+  Force`, after the breadcrumb line of an incident and after `Seen at` in
+  a digest.
+
+None of these appears when the list is empty, but for `webhook` and
+`elasticsearch`, which send `attack` with its empty list.
+
 **A cloud token's incident** (`aws_keys`, `azure_config`, not an agent's
 report) carries one more line in `email`, `syslog` and `loki`, and the
 field `cloud_summary` (the same text without its head) in the
@@ -528,7 +569,8 @@ An incident (`event` shortened):
   "seenAt": "2026-12-10T14:01:05.120Z", "receivedAt": "2026-12-10T14:01:05.131Z",
   "event": { "kind": "http", "tokenHint": "", "sourceIp": "198.51.100.7",
              "timestamp": "2026-12-10T14:01:05.120Z",
-             "http": { "method": "GET", "host": "tokens.example.com", "path": "/q7m3x9kd2wpa/pixel.gif" } }
+             "http": { "method": "GET", "host": "tokens.example.com", "path": "/q7m3x9kd2wpa/pixel.gif" } },
+  "attack": { "techniques": [{ "id": "T1005", "name": "Data from Local System", "tactics": ["collection"] }] }
 }
 ```
 
