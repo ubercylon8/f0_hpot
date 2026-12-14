@@ -83,6 +83,14 @@ export function composeEnvValue(text, name) {
     if (m) raw = m[2] ?? "";
   }
   if (raw === undefined) return undefined;
+  // Only installer-owned OIDC and product settings use composeLiteral.
+  // Leave legacy token and master key parsing untouched.
+  if ((name.startsWith("F0_OIDC_") || name === "F0_ACHILLES_URL") && raw.trim().startsWith('"')) {
+    try {
+      const decoded = JSON.parse(raw);
+      if (typeof decoded === "string") return decoded.replaceAll("$$", "$") || undefined;
+    } catch { /* operator-supplied syntax, such as a trailing comment */ }
+  }
   const value = composeValue(raw);
   return value === "" ? undefined : value;
 }
@@ -211,6 +219,18 @@ export const MASTER_KEY_VARS = ["F0_MASTER_KEY_FILE", "F0_MASTER_KEY_OLD", "F0_M
 
 /** Variables the installer owns; every other line of an .env is the operator's. */
 export const OWNED_ENV_VARS = [
+  "F0_CONSOLE_URL",
+  "F0_CONSOLE_KEY_SIGN_IN",
+  "F0_ACHILLES_URL",
+  "F0_OIDC_ISSUER",
+  "F0_OIDC_CLIENT_ID",
+  "F0_OIDC_CLIENT_SECRET",
+  "F0_OIDC_TOKEN_AUTH_METHOD",
+  "F0_OIDC_SCOPES",
+  "F0_OIDC_ROLE_CLAIM",
+  "F0_OIDC_ROLE_MAP",
+  "F0_OIDC_PROVIDER_NAME",
+
   "F0_TOKEN_DOMAINS",
   "F0_GATEWAY_ORIGIN",
   "F0_GATEWAY_IP",
@@ -326,6 +346,15 @@ export function renderEnv(existingText, values) {
   return out.map((l) => l.body + l.eol).join("");
 }
 
+// Single quotes prevent interpolation but a trailing backslash can
+// escape the closing quote. Use double quotes for either ambiguous
+// character, escaping both backslashes and Compose dollar expressions.
+function composeLiteral(value) {
+  if (/^[a-zA-Z0-9_./:=,@+-]+$/.test(value)) return value;
+  if (!/['\\]/.test(value)) return "'" + value + "'";
+  return JSON.stringify(value.replaceAll("$", () => "$$"));
+}
+
 /**
  * Everything phase 3 of the installer does with the .env, without the disk:
  * the new text, the secrets (for the final card) and notes for the operator.
@@ -348,7 +377,21 @@ export function buildEnv(existingText, answers, random) {
     }
   }
   const { values: secrets, generated, notes } = resolveSecrets(existing, random);
+  const o = answers.oidc;
   const values = {
+    F0_CONSOLE_URL: answers.consoleMode === "public" ? "https://" + answers.consoleDomain : "http://127.0.0.1:8080",
+    ...(answers.achillesUrl ? { F0_ACHILLES_URL: composeLiteral(answers.achillesUrl) } : {}),
+    ...(o ? {
+      F0_OIDC_ISSUER: composeLiteral(o.issuer),
+      F0_OIDC_CLIENT_ID: composeLiteral(o.clientId),
+      F0_OIDC_TOKEN_AUTH_METHOD: composeLiteral(o.tokenAuthMethod),
+      F0_OIDC_SCOPES: composeLiteral(o.scopes),
+      F0_OIDC_ROLE_CLAIM: composeLiteral(o.roleClaim),
+      F0_OIDC_ROLE_MAP: composeLiteral(o.roleMap),
+      F0_OIDC_PROVIDER_NAME: composeLiteral(o.providerName),
+      ...(!composeEnvValue(existingText ?? "", "F0_OIDC_CLIENT_SECRET") ? { F0_OIDC_CLIENT_SECRET: composeLiteral(o.secret) } : {}),
+      F0_CONSOLE_KEY_SIGN_IN: existing?.F0_CONSOLE_KEY_SIGN_IN || "off",
+    } : {}),
     F0_TOKEN_DOMAINS: answers.tokenDomain,
     F0_GATEWAY_ORIGIN: `${answers.tlsMode === "http" ? "http" : "https"}://${answers.tokenDomain}`,
     F0_GATEWAY_IP: answers.ip,
@@ -689,4 +732,37 @@ export function initPermsPlaceArgs(deployDir, file, mode, size) {
       "--entrypoint", "/bin/sh", "init-perms", "-c", PLACE_SCRIPT, "place", target, path.basename(file), mode.toString(8), String(size),
     ],
   };
+}
+
+export const plainOutput = (answersPath, tty) => !!answersPath || !tty;
+
+export function guardEnv(text) {
+  assertEnvTokenTlsMode(text);
+  if (text !== null) {
+    assertMasterKeyLinesPlain(text);
+    assertTokenLinesReadable(text);
+  }
+}
+
+export async function waitForDns(seconds, io) {
+  const deadline = io.now() + seconds * 1000;
+  for (;;) {
+    const missing = await io.check();
+    const left = deadline - io.now();
+    if (!missing.length || left <= 0) return missing;
+    await io.sleep(Math.min(left, 30000));
+  }
+}
+
+export function dnsRecords(a) {
+  const ns = "ns1." + a.tokenDomain;
+  const records = [["A", ns, a.ip], ["NS", a.tokenDomain, ns]];
+  if (a.mailDomain !== a.tokenDomain && !a.mailDomain.endsWith("." + a.tokenDomain))
+    records.push(["MX", a.mailDomain, ns]);
+  if (a.consoleMode === "public") records.push(["A", a.consoleDomain, a.ip]);
+  return records;
+}
+
+export function versionOf(value) {
+  return /^[a-f0-9]{40,64}$/.test(value) ? value : "unknown";
 }

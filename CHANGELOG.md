@@ -8,6 +8,10 @@ public release rather than reconstructing a history that predates it.
 
 ## [Unreleased]
 
+The installer accepts `install --answers` for unattended runs, `upgrade`
+for verified backups before rebuilding, and `doctor --json` for read-only
+checks. It configures OIDC and the optional product link through Compose.
+
 Optional [OpenID Connect sign-in](docs/SSO.md) adds named users, claim-based
 roles, provider confirmation and audited APIs for disabling people and
 ending sessions. The console now offers provider sign-in, confirmation,
@@ -970,6 +974,12 @@ back.
     access. Removing a person at the provider can leave sessions active
     for up to 12 hours. Use **Settings → People → Disable** for immediate
     removal.
+
+71. **Plan downtime for the first upgrade from before Phase 5.** The API
+    stops for the length of a cold backup. Keep the old container and its
+    image available. Record the current Git revision and protect a copy
+    of `deploy/.env` before [upgrading](deploy/README.md#upgrading).
+    The installer no longer prints recovery or enrollment tokens.
 
 #### Encrypting secrets at rest
 

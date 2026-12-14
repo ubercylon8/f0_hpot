@@ -237,10 +237,33 @@ meaning it imports only Node builtins, so it runs on a fresh clone with no
    is a subordinate uid; userns-remap is not supported as installed (see
    `deploy/README.md` for what to create first if you use it). Copy, never
    hard-link, files into `deploy/certs`.
-7. **Done** — prints the console URL, the one-time admin token, and a
-   ready-to-paste command to install your first agent.
+7. **Done** — prints the console URL and, with single sign-on, the provider
+   redirect URI. Read the admin and enrollment tokens securely from
+   `deploy/.env`.
 
 Flag: `--dry-run` (writes `.env` + `Caddyfile`, stops before `compose up`).
+
+### Unattended install
+
+Copy [the example answers](../deploy/answers.example.json), edit the JSON
+and run `node deploy/install.mjs --answers /path/to/answers.json`.
+Add `--dry-run` to write configuration without launching. The installer
+asks about optional OIDC and ProjectAchilles in interactive mode. See
+[all fields and exit codes](../deploy/README.md#unattended-install).
+Exit 3 means the stack launched with DNS records still outstanding.
+
+### Upgrading
+
+Record the old revision and save the environment file securely. Check out
+the new release and run `node deploy/install.mjs upgrade`. It verifies a
+backup before rebuilding. Older images need a brief API stop for the cold
+copy. See [Upgrading](../deploy/README.md#upgrading) for manual recovery.
+
+### Checking an install
+
+Run `node deploy/install.mjs doctor` for read-only checks or add `--json`
+for automation. A failed check returns exit 1. See the
+[check list](../deploy/README.md#checking-an-install).
 
 ### TLS: shipped, not something you add
 

@@ -1443,6 +1443,18 @@ the reason, so that it is changed on purpose or not at all.
     enforces key policy. The optional product link uses the shared
     status poll after sign-in and checks the URL before rendering.
 
+80. **Keep installer credentials off the terminal.** Interactive and
+    unattended runs use the same validation and preserve the environment.
+    Compose supplies empty optional sign-in values, which the API treats
+    as unset so existing installations keep their defaults.
+81. **Verify a backup before rebuilding.** Use the running API's online
+    copy when available. Older images require a stopped database and a
+    checked volume archive. Restart only a service the backup stopped.
+    Restoring data stays an explicit operator decision.
+82. **Share health probes with read-only diagnostics.** Doctor runs
+    bounded checks concurrently and reports fixed messages so a command
+    failure cannot disclose its environment.
+
 ## Where to look
 
 | Question | File |

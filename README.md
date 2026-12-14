@@ -243,6 +243,10 @@ With those in place, one command deploys the whole stack:
 
 ```sh
 node deploy/install.mjs
+# Alternatively, after editing a copy of deploy/answers.example.json
+node deploy/install.mjs --answers /path/to/answers.json
+# Check a running installation
+node deploy/install.mjs doctor
 ```
 
 A zero-dependency TUI: it imports nothing but Node builtins, so there is no

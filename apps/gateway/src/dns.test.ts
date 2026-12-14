@@ -98,3 +98,23 @@ describe("dns server", () => {
     sock.close();
   });
 });
+
+it("answers the installer's nonrecursive probe authoritatively only inside the token zone", async () => {
+  const sock = startDnsServer({ port: 0, host: "203.0.113.10", baseDomains: ["tokens.example.com"], onEvent: () => {} });
+  await new Promise(r => sock.once("listening", r));
+  const client = dgram.createSocket("udp4");
+  try {
+    for (const [name, ours] of [["probe.tokens.example.com", true], ["probe.example.com", false]] as const) {
+      const wire = packet.encode({ type: "query", id: 1, questions: [{ type: "A", name }] });
+      const response = new Promise<Buffer>(resolve => client.once("message", resolve));
+      client.send(wire, sock.address().port, "127.0.0.1");
+      const reply = packet.decode(await response);
+      expect(reply.flag_aa).toBe(ours);
+      expect(reply.flag_ra).toBe(false);
+      expect(reply.flag_rd).toBe(false);
+    }
+  } finally {
+    client.close();
+    sock.close();
+  }
+});

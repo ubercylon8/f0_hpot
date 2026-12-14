@@ -20,6 +20,10 @@ COPY packages/tokens-core/ packages/tokens-core/
 COPY apps/api/ apps/api/
 COPY apps/gateway/ apps/gateway/
 COPY apps/web/ apps/web/
+# API test sources compile with the service. Only their declarations are
+# needed here. The fixture implementations stay out of the images.
+COPY scripts/bench/lib/estate.d.mts scripts/bench/lib/
+COPY scripts/lib/fake-oidc-provider.d.mts scripts/lib/
 RUN pnpm build
 # The final stages copy from here and run as uid 1000. COPY keeps the build
 # context's mode bits, so a checkout made under umask 077 would ship 0600

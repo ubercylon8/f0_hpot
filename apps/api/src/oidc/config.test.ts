@@ -117,3 +117,9 @@ describe("role mapping", () => {
     expect(roleFor([...Array(255).fill("x"), "a"], map)).toBe("admin");
   });
 });
+
+it("uses the configured sign-in defaults for empty Compose substitutions", () => {
+  expect(loadConsoleSettings({ F0_CONSOLE_KEY_SIGN_IN: "" }).keySignIn).toBe(true);
+  expect(loadConsoleSettings({ ...env, F0_CONSOLE_KEY_SIGN_IN: "", F0_OIDC_TOKEN_AUTH_METHOD: "",
+    F0_OIDC_PROVIDER_NAME: "", F0_OIDC_SCOPES: "", F0_OIDC_ROLE_CLAIM: "" })).toEqual(loadConsoleSettings(env));
+});

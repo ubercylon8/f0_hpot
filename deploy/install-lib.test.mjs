@@ -148,7 +148,7 @@ test("an on_demand answer is refused, never replaced by another mode", () => {
 
 test("the installer stops on an on_demand .env before it writes anything", () => {
   const dir = mkdtempSync(path.join(tmpdir(), "installer-"));
-  for (const f of ["install.mjs", "install-lib.mjs"]) writeFileSync(path.join(dir, f), readFileSync(path.join(DEPLOY, f)));
+  for (const f of ["install.mjs", "install-lib.mjs", "answers-lib.mjs", "upgrade-lib.mjs", "operations-lib.mjs", "doctor-lib.mjs"]) writeFileSync(path.join(dir, f), readFileSync(path.join(DEPLOY, f)));
   const env = "F0_TOKEN_DOMAINS=tokens.example.com\nTOKEN_TLS_MODE=on_demand\n";
   writeFileSync(path.join(dir, ".env"), env);
   try {
@@ -1125,6 +1125,9 @@ test(".dockerignore keeps secrets, local state and build output out of the image
     .map((m) => m[1].split(/\s+/).filter((t) => !t.startsWith("--")).slice(0, -1))
     .flat();
   assert.ok(copies.includes("pnpm-lock.yaml"), copies.join(" "));
+  for (const declaration of ["scripts/bench/lib/estate.d.mts", "scripts/lib/fake-oidc-provider.d.mts"]) {
+    assert.ok(copies.includes(declaration), "API test compilation needs " + declaration);
+  }
   for (const src of copies) {
     assert.equal(ignored(src.replace(/\/$/, "")), false, `COPY ${src} needs it`);
   }
@@ -1141,4 +1144,28 @@ test(".dockerignore keeps secrets, local state and build output out of the image
     }
   }
   assert.equal(ignored("deploy/.env.example"), false);
+});
+
+import { plainOutput, waitForDns } from "./install-lib.mjs";
+test("unattended and redirected runs are plain", () => {
+  assert.equal(plainOutput("answers", true), true);
+  assert.equal(plainOutput(null, false), true);
+  assert.equal(plainOutput(null, true), false);
+});
+test("DNS checks now, at 30s intervals and returns only remaining records", async () => {
+  for (const visible of [0, 60000, Infinity]) {
+    let now = 0;
+    const calls = [];
+    const missing = await waitForDns(60, {
+      now: () => now, sleep: async ms => { now += ms; },
+      check: () => { calls.push(now); return now >= visible ? [] : ["NS"]; },
+    });
+    assert.deepEqual(calls, visible === 0 ? [0] : [0, 30000, 60000]);
+    assert.deepEqual(missing, visible === Infinity ? ["NS"] : []);
+  }
+});
+test("unattended re-run is byte-identical", () => {
+  const answers = { ...ANSWERS, tlsMode: "http", geoip: true };
+  const first = buildEnv(null, answers, random).text;
+  assert.equal(buildEnv(first, answers, () => assert.fail()).text, first);
 });

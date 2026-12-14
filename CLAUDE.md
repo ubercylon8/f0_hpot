@@ -64,6 +64,12 @@ OIDC on, administrators manage people in Settings. In a private network
 namespace run `node scripts/e2e/oidc.mjs` and then
 `F0_E2E_OIDC=1 node scripts/e2e/run-ui.mjs oidc`.
 
+## Installer
+
+Keep `deploy/` dependency-free. The installer accepts `--answers`, checks
+the backup before rebuilding on `upgrade`, and runs read-only `doctor`
+checks. Run `node --test 'deploy/*.test.mjs'`. See `deploy/README.md`.
+
 ## Non-negotiables (from AGENTS.md)
 
 - Token IDs are lowercase-only (`23456789abcdefghjkmnpqrstuvwxyz`) — DNS is case-insensitive.
