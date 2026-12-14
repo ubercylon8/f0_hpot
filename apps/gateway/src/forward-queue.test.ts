@@ -6,6 +6,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { INCIDENT_BATCH_BODY_LIMIT, type TriggerEvent } from "@f0/deception-shared";
 import { Deque } from "./deque.js";
 import {
+  DEFAULT_MAX_BATCHES_IN_FLIGHT,
   ForwardQueue,
   classify,
   newEventId,
@@ -562,6 +563,53 @@ function fakeApi(failBatch: (n: number) => number | null = () => null) {
 }
 
 describe("ForwardQueue batches", () => {
+  it(`keeps at most ${DEFAULT_MAX_BATCHES_IN_FLIGHT} batches in flight; the other posts wait for one to end`, async () => {
+    const { post, calls } = controllablePost();
+    const batches = controllableBatch();
+    const q = makeQueue({ post, postBatch: batches.postBatch, perTokenMax: 5_000 });
+    // Eight singles take every slot (one event waited each time); then a flood waits.
+    for (let i = 0; i < 8; i++) q.enqueue(entry(`lone${i}`));
+    await settle();
+    expect(calls).toHaveLength(8);
+    for (let i = 0; i < 1_000; i++) q.enqueue(entry(`tok${i % 20}`));
+    // Every single answered: slots free up, but only the cap's batches go.
+    for (const c of calls) c.resolve({ status: 201 });
+    await settle();
+    expect(batches.calls).toHaveLength(DEFAULT_MAX_BATCHES_IN_FLIGHT);
+    expect(calls).toHaveLength(8);
+    // One batch answered: one more goes.
+    batches.calls[0]!.resolve(allRecorded(batches.calls[0]!.entries));
+    await settle();
+    expect(batches.calls).toHaveLength(DEFAULT_MAX_BATCHES_IN_FLIGHT + 1);
+  });
+
+  it("with its batches at the cap, a lone waiting event still goes alone", async () => {
+    const { post, calls } = controllablePost();
+    const batches = controllableBatch();
+    const q = makeQueue({ post, postBatch: batches.postBatch, maxBatchesInFlight: 1, concurrency: 3 });
+    for (let i = 0; i < 3; i++) q.enqueue(entry(`lone${i}`));
+    await settle();
+    for (let i = 0; i < 5; i++) q.enqueue(entry(`tok${i}`));
+    calls[0]!.resolve({ status: 201 });
+    await settle();
+    expect(batches.calls).toHaveLength(1);
+    // Two waiting, the one batch allowed in flight: they wait.
+    q.enqueue(entry("w1"));
+    q.enqueue(entry("w2"));
+    calls[1]!.resolve({ status: 201 });
+    await settle();
+    expect(calls).toHaveLength(3);
+    expect(batches.calls).toHaveLength(1);
+    // The batch ends: the two go as a batch; then a lone event goes alone, though a batch is in flight.
+    batches.calls[0]!.resolve(allRecorded(batches.calls[0]!.entries));
+    await settle();
+    expect(batches.calls).toHaveLength(2);
+    const lone = entry("alone");
+    q.enqueue(lone);
+    await settle();
+    expect(calls.at(-1)?.entry).toBe(lone);
+  });
+
   it("posts a lone event to the single route", async () => {
     const post = vi.fn(async (): Promise<PostResult> => ({ status: 201 }));
     const postBatch = vi.fn(async (entries: ForwardEntry[]) => allRecorded(entries));

@@ -130,7 +130,9 @@ flood on one token holds another token's event back by one round at most.
 One event that can go goes to the single route (the lowest latency); when
 more can, up to 100 go in one batch, taken round-robin and measured as they
 are taken so the body stays under 1 MiB (an event too large for any batch
-goes alone, in its token's turn). Per result: `recorded` and `duplicate` are
+goes alone, in its token's turn). Up to 8 posts are in flight, at most 2 of
+them batches: the API ingests a batch at a time on its one thread, so more
+in flight only lengthen the line a console read waits in. Per result: `recorded` and `duplicate` are
 done, `rejected` is done whatever its code (as a 4xx on the single route),
 except `internal`; a result it cannot read is retried. An event the API
 failed by itself (an `internal` result, a 500 on the single route) waits out

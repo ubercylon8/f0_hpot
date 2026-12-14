@@ -52,6 +52,8 @@ export interface QueueOpts {
   perTokenMax?: number;
   maxAgeMs?: number;
   concurrency?: number;
+  /** Batch posts in flight at most (DEFAULT_MAX_BATCHES_IN_FLIGHT); single posts count against `concurrency` alone. */
+  maxBatchesInFlight?: number;
   confirmedMax?: number;
   maxBatchEvents?: number;
   maxBatchBytes?: number;
@@ -63,6 +65,15 @@ const DEFAULT_MAX_BYTES = 16 * 1024 * 1024;
 const DEFAULT_PER_TOKEN_MAX = 200;
 const DEFAULT_MAX_AGE_MS = 3_600_000;
 const DEFAULT_CONCURRENCY = 8;
+/**
+ * Batch posts in flight at most. The API ingests them one at a time on its
+ * one thread, so more in flight only lengthen the queue a console read
+ * waits in: under a 2,000/s flood (2.5x what it commits) 2 gave reads a
+ * p95 of 466-525 ms against 693-835 ms with 4 or 8, and kept sustained
+ * ingest at 600/s (docs/PERFORMANCE.md, Task 5b fix round). Singles keep
+ * DEFAULT_CONCURRENCY: they carry a lone event, nothing waits behind them.
+ */
+export const DEFAULT_MAX_BATCHES_IN_FLIGHT = 2;
 const DEFAULT_CONFIRMED_MAX = 10_000;
 
 const BACKOFF_MIN_MS = 1_000;
@@ -231,6 +242,7 @@ export class ForwardQueue {
   private readonly perTokenMax: number;
   private readonly maxAgeMs: number;
   private readonly concurrency: number;
+  private readonly maxBatchesInFlight: number;
   private readonly confirmedMax: number;
   private readonly maxBatchEvents: number;
   private readonly maxBatchBytes: number;
@@ -247,6 +259,7 @@ export class ForwardQueue {
   private waitingCount = 0;
   private inFlightCount = 0;
   private postsInFlight = 0;
+  private batchesInFlight = 0;
   /**
    * Every entry in enqueue order, finished ones dropped lazily from the head
    * (and in a sweep when they are most of it): its first live entry is the
@@ -289,6 +302,7 @@ export class ForwardQueue {
     this.perTokenMax = opts.perTokenMax ?? DEFAULT_PER_TOKEN_MAX;
     this.maxAgeMs = opts.maxAgeMs ?? DEFAULT_MAX_AGE_MS;
     this.concurrency = opts.concurrency ?? DEFAULT_CONCURRENCY;
+    this.maxBatchesInFlight = Math.max(1, Math.min(opts.maxBatchesInFlight ?? DEFAULT_MAX_BATCHES_IN_FLIGHT, this.concurrency));
     this.confirmedMax = opts.confirmedMax ?? DEFAULT_CONFIRMED_MAX;
     this.maxBatchEvents = Math.min(opts.maxBatchEvents ?? INCIDENT_BATCH_MAX, INCIDENT_BATCH_MAX);
     this.maxBatchBytes = Math.min(opts.maxBatchBytes ?? INCIDENT_BATCH_BODY_LIMIT, INCIDENT_BATCH_BODY_LIMIT);
@@ -394,6 +408,9 @@ export class ForwardQueue {
   private pump(): void {
     while (!this.stopped && !this.pauseTimer && this.postsInFlight < this.concurrency) {
       if (this.batching()) {
+        // Batches at their cap: a lone waiting event may still go alone;
+        // more wait for a batch to end.
+        if (this.batchesInFlight >= this.maxBatchesInFlight && this.waitingCount !== 1) break;
         const batch = this.takeBatch();
         if (batch.length > 1) this.startBatch(batch);
         else if (batch[0]) this.startSingle(batch[0]);
@@ -509,6 +526,7 @@ export class ForwardQueue {
 
   private startBatch(items: Item[]): void {
     this.postsInFlight += 1;
+    this.batchesInFlight += 1;
     this.inFlightCount += items.length;
     void this.sendBatch(items);
   }
@@ -546,6 +564,7 @@ export class ForwardQueue {
       answer = null; // network error, timeout, or a throwing post: retry
     }
     this.postsInFlight -= 1;
+    this.batchesInFlight -= 1;
     this.inFlightCount -= items.length;
     if (this.stopped) return;
     const verdict = judgeBatch(answer, items.length);
