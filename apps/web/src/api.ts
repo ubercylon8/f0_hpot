@@ -30,6 +30,7 @@ import {
   coverageSchema,
   credentialRevealSchema,
   incidentGroupPageSchema,
+  incidentListPageSchema,
   knownNetworkSchema,
   suppressionChangeSchema,
   suppressionSchema,
@@ -775,13 +776,6 @@ function queryString(params: Record<string, string | readonly string[] | undefin
   return text ? `?${text}` : "";
 }
 
-/**
- * A page of the incident list as the console reads it: the rows are taken
- * as they come (typed as `Incident`, as the bare list always was), the
- * envelope is checked.
- */
-const incidentPageEnvelopeSchema = z.object({ incidents: z.array(z.unknown()), nextCursor: z.string().optional() });
-
 /** A page of the incident list, its `nextCursor` null on the last page (as the other lists' pages). */
 export interface IncidentPage {
   incidents: Incident[];
@@ -896,8 +890,14 @@ export const api = {
    * ApiError 400 `bad_cursor` for a cursor the API did not give.
    */
   listIncidentsPage: async (query: Record<string, string>): Promise<IncidentPage> => {
-    const page = parsedAnswer(incidentPageEnvelopeSchema, await request<unknown>(`/incidents${queryString(query)}`));
-    return { incidents: page.incidents as Incident[], nextCursor: page.nextCursor ?? null };
+    const answer = await request<unknown>(`/incidents${queryString(query)}`);
+    // Every row checked against the shared schema (incidentListPageSchema);
+    // the rows kept are the ones sent, since a parse drops the keys a schema
+    // does not name (a gateway event's `eventId` and `captured`, which the
+    // console reads).
+    const page = parsedAnswer(incidentListPageSchema, answer);
+    const sent = (answer as { incidents: Incident[] }).incidents;
+    return { incidents: sent, nextCursor: page.nextCursor ?? null };
   },
   bulkAckIncidents: (ids: string[]) =>
     request<{ ok: boolean; updated: number }>("/incidents/bulk-ack", {

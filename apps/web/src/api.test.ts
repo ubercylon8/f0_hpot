@@ -132,6 +132,37 @@ describe("downloadCloudFile", () => {
 });
 
 describe("organisation and triage reads", () => {
+  /** A row of GET /incidents as the API answers it (incidentRowSchema), a gateway event with a capture listed. */
+  const incidentRow = {
+    id: "inc_1",
+    tokenId: "abcdefghjkmn",
+    tokenType: "web_bug",
+    severity: "medium",
+    acknowledged: false,
+    event: { kind: "http", tokenHint: "abcdefghjkmn", timestamp: "2026-01-01T00:00:00.000Z", sourceIp: "192.0.2.1", eventId: "e1", captured: [{ name: "password", length: 8 }] },
+    seenAt: "2026-01-01T00:00:00.000Z",
+    receivedAt: "2026-01-01T00:00:00.100Z",
+    sourceIp: "192.0.2.1",
+    geo: null,
+    notes: null,
+  };
+
+  it("reads a page of incidents against the shared schema, every row checked and kept as sent", async () => {
+    const fetch = stubAnswer(200, { incidents: [incidentRow], nextCursor: "cur-1" });
+    const page = await api.listIncidentsPage({ paged: "true", limit: "100" });
+    expect(page).toEqual({ incidents: [incidentRow], nextCursor: "cur-1" });
+    expect((fetch.mock.calls[0] as unknown as [string])[0]).toBe("/api/v1/incidents?paged=true&limit=100");
+    stubAnswer(200, { incidents: [incidentRow] });
+    await expect(api.listIncidentsPage({ paged: "true" })).resolves.toEqual({ incidents: [incidentRow], nextCursor: null });
+  });
+
+  it("refuses a page of incidents whose row is malformed", async () => {
+    stubAnswer(200, { incidents: [incidentRow, { ...incidentRow, severity: "apocalyptic" }], nextCursor: "cur-1" });
+    await expect(api.listIncidentsPage({ paged: "true" })).rejects.toThrow("The server's answer was not understood.");
+    stubAnswer(200, { incidents: [{ id: "inc_2" }] });
+    await expect(api.listIncidentsPage({ paged: "true" })).rejects.toThrow("The server's answer was not understood.");
+  });
+
   it("asks for a token page with every tag repeated, and reads only the shape it knows", async () => {
     const fetch = stubAnswer(200, { tokens: [], nextCursor: null, total: 0, extra: "dropped" });
     await expect(api.listTokensPage({ tag: ["db", "prod"], q: "vault", limit: "100" })).resolves.toEqual({
