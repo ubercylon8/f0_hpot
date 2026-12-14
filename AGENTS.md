@@ -273,7 +273,8 @@ F0_API_PORT=18443 npx vite   # in apps/web: console on http://localhost:5173; it
   worker's jobs on their own cadence (`scheduler.ts`); `/stats` from indexes
   and a map rollup kept by triggers, cached at most 5 s and cleared by a
   `critical`; cursor paging of incidents. The second part: the agent's
-  memory budget (`docs/PERFORMANCE.md`, Agent and heartbeat costs) and an
+  memory budget (`docs/PERFORMANCE.md`, Agent memory: held for typical
+  sensors, missed at the full decoy allowance) and an
   online backup, `docker compose exec api f0-backup [--out <name>] [--keep
   <N>]` (`apps/api/src/backup.ts`, on the API image's PATH: one held read
   snapshot, a copy verified by `integrity_check`, nothing left behind on a

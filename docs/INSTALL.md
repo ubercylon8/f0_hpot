@@ -449,7 +449,8 @@ system's file cache serves the rest of the database: reads stay fast while
 the indexes the console reads fit in free memory. On each monitored host
 the agent, with an rdp, an smb and an ssh sensor, idles at about 16 MiB;
 one whose sensors serve its whole decoy allowance (16 token files of
-256 KiB) holds 54–65 MiB ([Agent memory](PERFORMANCE.md#agent-memory-phase-5-part-2-final-fix-wave)).
+256 KiB) idles at 54–65 MiB and peaks near 75 MiB when the files are
+delivered again, so plan for 75 MiB ([Agent memory](PERFORMANCE.md#agent-memory-phase-5-part-2-final-fix-wave)).
 
 **When to set `F0_INCIDENT_RETENTION_DAYS`:**
 

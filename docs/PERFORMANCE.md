@@ -1318,7 +1318,8 @@ heartbeats). What is live:
 
 Recorded as a miss, not restated: the budget names typical sensors, and
 16 files of 256 KiB on one agent is the allowance's ceiling, but an
-operator who fills it should plan for about 65 MiB. The later path,
+operator who fills it should plan for about 75 MiB: it idles at 54–65 MiB
+and reached 74.2–75.0 MiB on a re-delivery. The later path,
 not built here: decode the answer as a stream (`encoding/json/v2`'s
 `jsontext`, behind `GOEXPERIMENT=jsonv2`, see above), hand the sensors
 the held bytes instead of re-encoding them each heartbeat, and a
