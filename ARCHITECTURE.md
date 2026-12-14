@@ -1263,6 +1263,98 @@ the reason, so that it is changed on purpose or not at all.
     leave reach-backs unanswered during the API's start, and the console
     (which also serves the token surface's TLS) must come up even when
     the API does not.
+69. **One SQLite file and one API process, on one node.** The product is
+    meant to be a `docker compose up` and a volume, run by a security team
+    rather than a database team: one file, backed up with one command
+    (`f0-backup`, decision 67), and no database tier to run, size or
+    patch. One process lets the API keep its coordination in memory and in
+    the order of its one thread: better-sqlite3's synchronous transactions
+    run ingest, the vault split, the attribution, the suppression match,
+    the throttle decision and the outbox write as one unit with no
+    interleaving, and every background job (`scheduler.ts`) and the alert
+    worker assume they are the only ones. Measured on the reference
+    machine (decision 70), that one node holds every Phase 5 budget but
+    the reads during an overload (decision 71), at the design's estate of
+    10,000 tokens, 1,000 agents and a million incidents. Postgres and a
+    second process stay unbuilt until a threshold of decision 72 is met.
+70. **The single writer's ceiling is measured, and so is what grows with
+    the table.** On the reference machine (`docs/PERFORMANCE.md`,
+    Results (Phase 5, final)) the API sustains 600–800 events a second through the gateway,
+    every one synced (`synchronous` FULL), with one core at 92–95 %:
+    the bound is the API's one thread, judging each event and committing
+    its batch, not the disk. An unknown token id, which the gateway
+    forwards because it cannot tell, costs the API about 0.5 ms of that
+    thread to answer `unknown_token` (0.47–0.51 ms), so about 2,000
+    unknown ids a second would take the whole thread by themselves; a
+    scan of 1,000 ids a second, four in five of them unknown, took 78–81 %
+    of it and cost no real event (Results, the scanner). Two costs grow
+    with the incident table: the start, which computes the dashboard
+    once before it listens (3.8–4.3 s at a million incidents; the first
+    start after the Phase 5 upgrade also counts the map's points, about
+    15 s a million, once), and a computed `/stats`, whose counts by
+    severity, token and source walk a covering index (175–179 ms p50 at
+    a million, p95 181–199 ms of the 200 ms budget in the final runs): linear, so about
+    1.8 s at ten million, at most once every 5 s and once at each start,
+    on the thread every commit also needs.
+71. **During an overload, a console read waits behind the ingest in
+    flight; the budget is missed and kept.** A flood of 2,000 events a
+    second on one token is 2.5 to 3.3 times what the API commits; the
+    gateway keeps up to 4 batches of 100 in flight, and the API reads and
+    ingests on one thread, so a read queues behind those batches by
+    construction. Measured, a console read started every 250 ms during
+    the flood answered in 504–593 ms (p50) and 729–828 ms (p95) against
+    200 ms (`flood.reads`), and during the scanner (1,000 hits a second,
+    which the API keeps up with) in 171–222 ms p95 (`scanner.reads`,
+    missed in one run of three). Neither the budget nor detection gives:
+    every event on a real token was recorded once, another token's event
+    within 0.6 s and the `critical` within 0.5 s, in every run. Capping batches in flight at 2 brought the
+    reads to about 0.5 s at the cost of a ramp step of ingest, and
+    committing a batch in chunks did no better (Phase 5's first pull
+    request); the cap stays at 4, because a detection outranks a
+    console's half second. The remedy is reads off the ingest thread
+    (decision 72), not a looser budget.
+72. **When to leave one process, and when to leave SQLite, and what would
+    have to change.** The thresholds, each from a measured figure:
+    - *Console reads must hold during an overload*, or real (not unknown)
+      events run above about half the measured ceiling, 300 a second,
+      for minutes: give reads their own thread first, a second API
+      process on the same file serving reads only (WAL lets it read while
+      the first writes) or a reader connection on a worker thread. This
+      does not raise the write ceiling.
+    - *Sustained real events above the measured ceiling* (600 a second
+      here, less on the design's 4-vCPU machine), or a write load the
+      gateway's queue (10,000 events, 200 a token) cannot absorb: move
+      to Postgres, for writers that are not one thread, or split ingest
+      into its own process.
+    - *An incident table past about ten million rows* (computed `/stats`
+      near 2 s; the file near 11 GB at about 1,100 bytes an incident;
+      a backup about a minute and a copy as large): first keep
+      `/stats`' counts in tables maintained by triggers, as the map's
+      points are (`incident_geo_points`), and set incident retention;
+      Postgres when the file's size itself is the operational problem.
+
+    A second API process on one database would need, before it runs:
+    the rate limits (`@fastify/rate-limit`, in each process's memory) in
+    a shared store, or every limit doubles; the alert worker and every
+    scheduled job (`scheduler.ts`: the monitors, the throttle sweep, the
+    group repair, retention, the backfills, the decoy-hash warm-up) run
+    in one process only, since none claims its work and two would send
+    an alert twice; the monitors' in-memory gates (an agent's refusal or
+    pending alert once an hour per host, a key's last use written once
+    an hour) and the throttle's next due time, which only the ingesting
+    process learns (`nextSweepAt`: a window another process opened would
+    not wake this one's sweep), moved into the database or kept with the
+    one process that ingests; the `/stats` cache, cleared by a `critical`
+    only in the process that recorded it, cleared across processes or
+    accepted 5 s stale for a `critical`; the decoy-hash cache, which is
+    safe (each process checks the file's version) but would be built
+    twice; and one master key for every process, which `rekeyBreadcrumbs`
+    assumes at each start (`breadcrumbs/store.ts`). `plantCloud` already
+    holds with two processes: its checks and write run with no `await`,
+    and the unique index settles a race (the loser is
+    `cloud_token_in_use`). Postgres would also change every transaction
+    that better-sqlite3 runs synchronously (ingest, the outbox, the
+    vault), the backup (decision 67) and the install.
 
 ## Where to look
 

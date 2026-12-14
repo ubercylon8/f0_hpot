@@ -87,11 +87,12 @@ node scripts/e2e/breadcrumbs-ui.mjs  # the agent drawer's breadcrumbs and the cr
 node scripts/bench/seed.mjs --size small|full  # a deterministic estate in .bench/<size>.db (git-ignored, on disk:
                              # never tmpfs, commits are what is measured); full = 10k tokens, 1k agents, 1M
                              # incidents, about 1 GB and a minute; --seed N, --anchor <ISO>, --checksum
-pnpm bench --db .bench/full.db --suite all --report-only   # = node scripts/bench/run.mjs: ingest, reads,
-                             # workers, growth, heartbeat against the built API and gateway in a private
+pnpm bench --db .bench/full.db --suite all --report-only   # = node scripts/bench/run.mjs: ingest (with the
+                             # flood), scanner, reads, workers, growth, heartbeat against the built API and gateway in a private
                              # network namespace (unshare -rnmu, as the e2e scripts; refuses without one),
                              # compared with scripts/bench/budgets.json (exit 1 on a miss unless --report-only);
-                             # about 15 minutes on full; --quick for a smoke run. CI runs none of it: it runs
+                             # about 18 minutes on full (one heavy run at a time); --quick for a smoke run
+                             # (the scanner needs the full estate's tokens unless --quick). CI runs none of it: it runs
                              # apps/api/src/perf-guards.test.ts (statement counts, small vs 10x estate)
 
 # agent packages (from agent/, after `make release VERSION=v1.2.3`; docker needed, see agent/packaging/README.md):
@@ -260,7 +261,7 @@ F0_API_PORT=18443 npx vite   # in apps/web: console on http://localhost:5173; it
   agents never self-update; every enrolment over https or to loopback; the
   console's Package tab. Not exercised: real systemd, an arm64 install, the MSI
   outside CI's `windows-latest`, an apt/dnf repository
-- Performance, measured ✅ (Phase 5, first of two parts) a benchmark harness
+- Performance, measured ✅ (Phase 5, two parts) a benchmark harness
   and budgets (`scripts/bench/`, `docs/PERFORMANCE.md`), statement counts and
   query plans guarded in CI (`perf-guards.test.ts`); the gateway's fair batches
   (round-robin across tokens, at most 4 in flight) to the gateway-only
@@ -273,4 +274,9 @@ F0_API_PORT=18443 npx vite   # in apps/web: console on http://localhost:5173; it
   <N>]` (`apps/api/src/backup.ts`, on the API image's PATH: one held read
   snapshot, a copy verified by `integrity_check`, nothing left behind on a
   failure or a signal; restore by hand, `deploy/README.md`), the API's
-  compose healthcheck, and sizing guidance (`docs/INSTALL.md`, Sizing)
+  compose healthcheck, and sizing guidance (`docs/INSTALL.md`, Sizing);
+  the console reading only what it shows (polls paused while hidden, one
+  `/status`, pickers that search the server); the scanner scenario; and
+  the decision record for one SQLite node and one API process, with the
+  thresholds for Postgres or a second process (`ARCHITECTURE.md`
+  decisions 69 to 72; final results in `docs/PERFORMANCE.md`)

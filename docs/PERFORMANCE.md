@@ -3,11 +3,13 @@
 How f0_hpot is measured, its budgets, and what it does today. The budgets
 are the Phase 5 design's (`docs/superpowers/specs/2026-12-13-performance-design.md`
 §4), kept in [`scripts/bench/budgets.json`](../scripts/bench/budgets.json)
-as the design wrote them (one, console reads during a flood, is missed
-and carried to the second pull request: Results); the harness is [`scripts/bench/`](../scripts/bench/README.md).
-[Results](#results-phase-5-first-pull-request) gives the figures of the
-code as it is; the sections after it are the record of how it got there,
-each measured on the code of its day.
+as the design wrote them; the harness is [`scripts/bench/`](../scripts/bench/README.md).
+[Results (Phase 5, final)](#results-phase-5-final) gives the figures of
+the code as it is: every budget held but console reads during an overload
+(`flood.reads` in every run, `scanner.reads` in one of three), whose cause
+and remedy are `ARCHITECTURE.md` decisions 71 and 72. The sections after
+it are the record of how it got there, each measured on the code of its
+day.
 
 ## Method
 
@@ -24,7 +26,9 @@ each measured on the code of its day.
   (950 MB before Task 5's indexes and the location), built in about a
   minute.
 - **The run** (`scripts/bench/run.mjs --db .bench/full.db --suite all
-  --report-only`): every suite on a fresh copy of the estate, the API and
+  --report-only`, inside `unshare -rn`): every suite (ingest with its
+  flood, the scanner, reads, workers, growth, heartbeat) on a fresh copy
+  of the estate, the API and
   the gateway from their builds with default settings (`synchronous` FULL,
   production logging, plaintext mode), in a private network namespace, a
   load generator and a webhook sink for the three enabled channels in the
@@ -40,6 +44,166 @@ AMD Ryzen AI 9 HX 370 (12 cores, 24 threads), 30 GiB RAM, NVMe SSD;
 Node 26.13.1. The API, the gateway
 and the load generator ran on the same machine; the API is one Node
 process with one SQLite connection, so one core bounds it.
+
+## Results (Phase 5, final)
+
+The code of Phase 5's second pull request at `e9a40b3` (the harness of
+that commit, the API and gateway of `ea2cb12`), built once; a fresh full
+estate, seed 1, located (checksum `d748375922cb…`, as every seed since
+Task 5b), 1,074,667,520 bytes, seeded in 62 s; then `--suite all` three
+times back to back, each run in `unshare -rn`, each suite on its own
+fresh copy, the builds and the estate on one NVMe file system (btrfs),
+nothing else running. Each budget's verdict is taken on the worst of the
+three runs. Raw results: `.bench/t5-final-{1,2,3}.{json,log}` (not
+committed).
+
+| budget | limit | run 1 | run 2 | run 3 | worst | verdict |
+|---|---|---|---|---|---|---|
+| `ingest.sustained` | ≥ 500/s | 600/s | 800/s | 600/s | 600/s | held |
+| `ingest.allRecorded` (unrecorded of those sent) | 0 | 0 of 49,500 | 0 of 64,500 | 0 of 49,500 | 0 | held |
+| `ingest.recordedOnce` (recorded twice) | 0 | 0 of 94,848 | 0 of 109,743 | 0 of 99,578 | 0 | held |
+| `ingest.p95` (steady, 100/s) | ≤ 50 ms | 26.8 ms | 24.2 ms | 28.6 ms | 28.6 ms | held |
+| `flood.otherToken` (max) | ≤ 2,000 ms | 514 ms | 548 ms | 486 ms | 548 ms | held |
+| `flood.critical` | ≤ 2,000 ms | 160 ms | 419 ms | 222 ms | 419 ms | held |
+| `flood.accounted` | = 0 | 0 | 0 | 0 | 0 | held |
+| `flood.reads` (p95 of 240) | ≤ 200 ms | **822 ms** | **828 ms** | **729 ms** | 828 ms | **missed** |
+| `flood.readFailures` | 0 | 0 of 240 | 0 of 240 | 0 of 240 | 0 | held |
+| `scanner.otherToken` (max) | ≤ 2,000 ms | 62 ms | 103 ms | 135 ms | 135 ms | held |
+| `scanner.critical` | ≤ 2,000 ms | 48 ms | 44 ms | 57 ms | 57 ms | held |
+| `scanner.reads` (p95 of 240) | ≤ 200 ms | 185.2 ms | 170.8 ms | **222.4 ms** | 222.4 ms | **missed** |
+| `scanner.readFailures` | 0 | 0 of 240 | 0 of 240 | 0 of 240 | 0 | held |
+| `scanner.allRecorded` (real tokens' events unrecorded) | 0 | 0 of 13,201 | 0 of 13,201 | 0 of 13,201 | 0 | held |
+| `scanner.recordedOnce` | 0 | 0 | 0 | 0 | 0 | held |
+| `reads.p95` (worst hot route: a computed `/stats`) | ≤ 200 ms | 199.4 ms | 186.6 ms | 181.3 ms | 199.4 ms | held |
+| `reads.failures` | 0 | 0 | 0 | 0 | 0 | held |
+| `workers.idle` | ≤ 2 % | 0.3 % | 0.2 % | 0.2 % | 0.3 % | held |
+| `heartbeat.cpu` | ≤ 10 % | 6.3 % | 5.7 % | 6.4 % | 6.4 % | held |
+| `heartbeat.failures` | 0 | 0 of 2,000 | 0 of 2,000 | 0 of 2,000 | 0 | held |
+| `growth.perIncident` | ≤ 4,096 B | 1,137 B | 1,139 B | 1,135 B | 1,139 B | held |
+| agent memory | | | | | | the agent's tests, not this harness: [Agent and heartbeat costs](#agent-and-heartbeat-costs-phase-5-second-pull-request-task-3) |
+| online backup | | | | | | `apps/api/src/backup.test.ts`: [Sizing and backup](#sizing-and-backup-phase-5-part-2-task-4) |
+
+Two budgets are missed, both console reads during an overload, and both
+are stated, not restated: `flood.reads` in every run (729–828 ms against
+200) and `scanner.reads` in one run of three (222.4 ms). Detection did
+not give in either: every event on a real token was recorded, once, in
+every run, another token's event within 548 ms and the `critical` within
+419 ms. Why a read waits during an overload, and what would fix it, is
+`ARCHITECTURE.md` decisions 71 and 72.
+
+The growth runs accounted for every event (20,000 of 20,000 recorded in
+each, none lost, refused, unresolved or recorded twice, the gateway
+dropping none). The API answered 3.8–4.3 s after its start on the full
+estate (18 starts: the dashboard's figures computed once before it
+listens). Heartbeats: p95 5.8–6.0 ms, 2,000 of 2,000 answered `200` in
+each run.
+
+**Against the first pull request's final runs** (Results, first pull
+request, below): `ingest.p95` is 24.2–28.6 ms against 20.2–23.3,
+`flood.reads` 729–828 ms against 647–714, and `reads.p95` 199.4 ms at
+worst against 197.0. None of it is the code. The same harness ran the
+ingest and scanner suites on a build of the first pull request's merge
+(`3a56d64`, in a worktree) and on this one, alternately, twice each, on
+the same estate the same morning:
+
+| | first pull request (`3a56d64`) | this one (`e9a40b3`) |
+|---|---|---|
+| `ingest.p95` (steady) | 26.4, 22.5 ms | 28.7, 24.4 ms |
+| `ingest.sustained` | 600, 800/s | 600, 800/s |
+| `flood.otherToken` | 526, 559 ms | 587, 509 ms |
+| `flood.critical` | 401, 144 ms | 446, 178 ms |
+| `flood.reads` (p95 of 240) | 880, 760 ms | 801, 794 ms |
+| `scanner.reads` (p95 of 240) | 185, 189 ms | 190, 187 ms |
+| unknown id, API CPU an answer | 0.538, 0.494 ms | 0.556, 0.497 ms |
+
+The two builds are within each other's spread on every row. The steady
+latency was higher on this day for both (the first pull request's own
+code measured 22.5–26.4 ms against its recorded 20.2–23.3), and the
+flood's reads are a different sample: 240 reads started every 250 ms
+whatever the one before was doing, where the first pull request read one
+at a time with 500 ms between (about 30 a run), which let each read
+start after the one before had cleared its queue.
+
+### Ingest and the flood, final runs
+
+| ramp step | committed (runs 1, 2, 3) | API CPU | latency p95 (runs 1, 2, 3) |
+|---|---|---|---|
+| 100/s | 100, 100, 100 | 70–72 % | 37, 28, 34 ms |
+| 200/s | 200, 200, 199 | 74–76 % | 69, 43, 76 ms |
+| 300/s | 299, 299, 299 | 78–83 % | 115, 75, 115 ms |
+| 400/s | 397, 397, 397 | 84–88 % | 177, 144, 146 ms |
+| 500/s | 494, 496, 497 | 89–92 % | 264, 245, 234 ms |
+| 600/s | 590, 592, 592 | 92–93 % | 409, 317, 343 ms |
+| 800/s | 740 (not sustained), 776, 714 (not sustained) | 94–96 % | 1,411, 775, 2,257 ms |
+| 1,000/s | –, 799 (not sustained), – | 95 % | –, 4,420, – ms |
+
+The flood, now 60 s: 44,147, 44,042 and 48,877 of its 120,000 events
+recorded, the rest refused by the gateway at the per-token cap and
+counted (`flood.accounted` 0 in each run); its reads' p50 was 593, 581
+and 504 ms. The gateway's resident memory at the end of the ingest suite
+was 173–177 MiB, the API's 313–321 MiB.
+
+### The scanner
+
+The design's §1 names "a scanner hitting thousands of DNS tokens";
+the first pull request left it unmeasured (Known limits, below). The
+`scanner` suite (`scripts/bench/README.md`) hits 5,000 distinct token ids
+at 1,000 a second for 60 s from 32 sources, each id 12 times: 1,000 real
+tokens (700 pixel tokens over HTTP, 300 DNS tokens by DNS) and 4,000 ids
+of the token id shape that the estate does not hold (1,200 by DNS, 2,800
+over HTTP), beside the flood's trickle (1/s on 20 other tokens), one
+`critical` and a console read every 250 ms. The gateway cannot tell an
+unknown id from a real one: it forwards each, and the API answers it
+`unknown_token` (a 404 on the single route). Before the scan, the 4,000
+unknown ids alone for 15 s say what that costs.
+
+| | run 1 | run 2 | run 3 |
+|---|---|---|---|
+| unknown ids alone, 1,000/s: API CPU | 48.8 % | 50.7 % | 46.5 % |
+| API CPU an unknown answered | 0.493 ms | 0.511 ms | 0.469 ms |
+| gateway CPU | 38.3 % | 38.5 % | 36.8 % |
+| scan: API CPU, gateway CPU | 78.1 %, 17.4 % | 78.5 %, 18.1 % | 80.7 %, 18.1 % |
+| real tokens' events recorded (once) | 12,000 of 12,000 | 12,000 of 12,000 | 12,000 of 12,000 |
+| their latency p50 / p95 / max | 25 / 80 / 269 ms | 27 / 77 / 276 ms | 26 / 97 / 365 ms |
+| unknown ids' events answered `unknown_token` | 48,000 of 48,000 | 48,000 of 48,000 | 48,000 of 48,000 |
+| the gateway dropped | 0 | 0 | 0 |
+| other tokens p95 / max | 58 / 62 ms | 63 / 103 ms | 78 / 135 ms |
+| `critical` | 48 ms | 44 ms | 57 ms |
+| reads p50 / p95 / max | 54 / 185 / 244 ms | 59 / 171 / 333 ms | 57 / 222 / 404 ms |
+| gateway RSS: at its start, highest | 111.3, 261.7 MiB | 112.2, 263.7 MiB | 111.9, 264.3 MiB |
+| API RSS: at the suite's start, highest | 279.8, 399.7 MiB | 279.5, 395.1 MiB | 279.5, 401.1 MiB |
+
+What it shows:
+
+- **An unknown id costs the API about half a millisecond** of its one
+  thread (0.47–0.51 ms): the event's validation in the batch, a token
+  lookup and an answer, with nothing written. About 2,000 unknown ids a
+  second would take the whole thread by themselves; at 800 a second,
+  beside 200 real events, the API ran at 78–81 % and kept up: nothing
+  waited in the gateway (it dropped none) and the last unknown event was
+  answered within 65 ms of the scan's end.
+- **Thousands of tokens hit at once cost no detection here.** The first
+  pull request reasoned that a token's first event waits one
+  round-robin turn across every token waiting, about 8 s with 5,000
+  tokens hit twice at 600/s. At 1,000 hits a second, which the API keeps
+  up with, the queue stays short: the slowest real event took 365 ms.
+  The bound in that note holds only when the offered rate is above what
+  the API commits; a scanner past it is the flood's case, spread over
+  more tokens.
+- **Console reads come close to the budget, and missed it once**
+  (222.4 ms, run 3). The reads go through the hot routes in turn, a
+  `GET /stats` every 2 s against its 5 s cache, so about one read in 24
+  computes the dashboard (175–199 ms alone, Results above) and then
+  waits behind the batches in flight; the 95th percentile of 240 reads
+  sits on those. That is an inference: the suite keeps each read's route
+  but reports the summary only.
+- **The gateway's memory more than doubles under the scan** (about
+  112 MiB at its start to 262–264 MiB) and had not come back down at the
+  suite's end, up to 30 s after the scan (238–264 MiB). It holds no per-id state beyond its bounded
+  structures (the queue, at most 10,000 entries and 16 MiB; the
+  confirmed-token set, at most 10,000 ids): the growth is the Node heap
+  under 1,000 requests a second, not measured further. No budget covers
+  the gateway's memory.
 
 ## Results (Phase 5, first pull request)
 
@@ -104,7 +268,8 @@ ms (p50 415–514 ms) with 4 batches in flight; with 2 it was 466–615 ms
 ramp step of ingest. No cap brought it under 200 ms, nor did committing
 a batch in chunks (Task 5b). What would: reads off the ingest thread (a
 second API process or a reader connection on a worker thread), which the
-second pull request's decision record weighs.
+second pull request's decision record weighs (`ARCHITECTURE.md` decisions
+71 and 72).
 
 ### Ingest in the final runs
 
@@ -183,7 +348,7 @@ of a core, its p50 147 ms; a fourth, diagnostic run measured 23.7 ms);
   most once every 5 s per open dashboard and once at every start (the
   warm-up). The remedy, counters kept by SQLite triggers as the map's
   points already are (`incident_geo_points`), is carried to the second
-  pull request's decision record.
+  pull request's decision record (`ARCHITECTURE.md` decisions 70 and 72).
 - **A scanner across many tokens is not measured.** The flood scenario
   hits one token; the design's §1 also names a scanner hitting thousands
   of DNS tokens. The gateway's round-robin gives a token's first event a
@@ -194,7 +359,9 @@ of a core, its p50 147 ms; a fourth, diagnostic run measured 23.7 ms);
   binding bound (§4) is worded for one token, so this is no breach, but
   it is unmeasured: a flood spread over a few thousand tokens is to be
   added to the ingest suite (report-only at first) in the second pull
-  request, and its figure written into the decision record.
+  request, and its figure written into the decision record. (Measured
+  since, as a suite of its own with the flood's budgets: [Results (Phase
+  5, final)](#results-phase-5-final), The scanner.)
 - **A search (`q`) reads at most 50,000 incidents a request**
   (`SEARCH_SCAN_ROWS`), newest first, and a page names the cursor where
   its read stopped, matches or not. Measured on the full estate (seed 1,

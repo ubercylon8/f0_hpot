@@ -85,7 +85,7 @@
       "limit": {
         "max": 200
       },
-      "note": "The hot reads' budget (200 ms) holds during the flood too. Missed in Phase 5's first pull request (docs/PERFORMANCE.md, Known limits): the flood offers 2,000 events/s, 2.5 times what the API commits on the reference machine, and a read queues behind the ingest in flight on the API's one thread. Carried to the second pull request's decision record."
+      "note": "The hot reads' budget (200 ms) holds during the flood too. Missed in Phase 5's first pull request (docs/PERFORMANCE.md, Known limits): the flood offers 2,000 events/s, 2.5 times what the API commits on the reference machine, and a read queues behind the ingest in flight on the API's one thread. Missed again in the second pull request's final runs (729-828 ms, 240 reads a run); the cause and the remedy are ARCHITECTURE.md decisions 71 and 72."
     },
     {
       "id": "flood.readFailures",
