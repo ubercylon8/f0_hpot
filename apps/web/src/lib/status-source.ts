@@ -22,19 +22,29 @@ export interface StatusSource {
   subscribe(listener: () => void): () => void;
   /** Reads the status again: the read on its way if there is one, else a new one. */
   refresh(): Promise<void>;
-  /**
-   * Forgets the status and the read on its way (whose answer, made with
-   * the credentials before, is dropped when it comes): someone else signed
-   * in. The next refresh is a new request.
-   */
-  reset(): void;
+}
+
+/** A status source and the principal (who is signed in) whose status it holds. */
+export interface PrincipalSource {
+  principal: string;
+  source: StatusSource;
+}
+
+/**
+ * The source for `principal`: `held` while it is the same principal, else
+ * a new one, with no status and no read on its way (an admin is sent fields
+ * another role is not, and a read made with the earlier credentials lands
+ * only in the earlier source). StatusProvider calls it while it renders, so
+ * the render that first sees a new principal already hands its pages the
+ * new source: no frame shows the earlier principal's status.
+ */
+export function sourceForPrincipal(held: PrincipalSource | null, principal: string, create: () => StatusSource): PrincipalSource {
+  return held !== null && held.principal === principal ? held : { principal, source: create() };
 }
 
 export function createStatusSource(read: () => Promise<ServerStatus>): StatusSource {
   let snapshot: StatusSnapshot = { status: null, error: null };
   let inFlight: Promise<void> | null = null;
-  // Bumped by reset: an answer to a read of an earlier generation is dropped.
-  let generation = 0;
   const listeners = new Set<() => void>();
   const tell = () => {
     for (const fn of [...listeners]) fn();
@@ -47,7 +57,6 @@ export function createStatusSource(read: () => Promise<ServerStatus>): StatusSou
     },
     refresh() {
       if (inFlight !== null) return inFlight;
-      const mine = generation;
       // A read that throws at once is a rejected one: the body below then
       // settles only after inFlight holds it, so its finally clears it.
       let answer: Promise<ServerStatus>;
@@ -64,21 +73,12 @@ export function createStatusSource(read: () => Promise<ServerStatus>): StatusSou
           if (err instanceof UnauthorizedError) return;
           next = { status: snapshot.status, error: err instanceof Error ? err.message : String(err) };
         } finally {
-          // Within its generation the read on its way is this one; after a
-          // reset it may be a newer one, which is left alone.
-          if (mine === generation) inFlight = null;
+          inFlight = null;
         }
-        if (mine !== generation) return;
         snapshot = next;
         tell();
       })();
       return inFlight;
-    },
-    reset() {
-      generation += 1;
-      inFlight = null;
-      snapshot = { status: null, error: null };
-      tell();
     },
   };
 }

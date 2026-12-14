@@ -6,7 +6,7 @@
 // are that one request.
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createStatusSource } from "./status-source.js";
+import { createStatusSource, sourceForPrincipal } from "./status-source.js";
 import { UnauthorizedError, type ServerStatus } from "../api.js";
 
 afterEach(() => {
@@ -51,37 +51,37 @@ describe("createStatusSource", () => {
     expect(source.get().error).toBeNull();
   });
 
-  it("reset (a new principal): clears the status, drops the answer on its way and reads afresh", async () => {
+  it("a new principal gets a source of its own: no status yet, and the earlier one's read on its way never reaches it", async () => {
     const answers: ((s: ServerStatus) => void)[] = [];
     const read = vi.fn(() => new Promise<ServerStatus>((resolve) => answers.push(resolve)));
-    const source = createStatusSource(read);
-    const first = source.refresh();
+    const create = () => createStatusSource(read);
+    const anonymous = sourceForPrincipal(null, "none", create);
+    // The same principal keeps its source, render after render.
+    expect(sourceForPrincipal(anonymous, "none", create)).toBe(anonymous);
+    const first = anonymous.source.refresh();
     answers[0]?.(STATUS);
     await first;
-    const seen: (ServerStatus | null)[] = [];
-    source.subscribe(() => seen.push(source.get().status));
     // The poll's read, made with the earlier credentials, is on its way.
-    const old = source.refresh();
-    source.reset();
-    expect(source.get()).toEqual({ status: null, error: null });
-    const fresh = source.refresh();
+    const old = anonymous.source.refresh();
+    const signed = sourceForPrincipal(anonymous, "key_reader", create);
+    expect(signed).not.toBe(anonymous);
+    expect(signed.principal).toBe("key_reader");
+    // The very render that sees the new principal hands its pages nothing of the earlier one's.
+    expect(signed.source.get()).toEqual({ status: null, error: null });
+    const seen: (ServerStatus | null)[] = [];
+    signed.source.subscribe(() => seen.push(signed.source.get().status));
+    const fresh = signed.source.refresh();
     // Not coalesced into the earlier principal's read: a request of its own.
     expect(read).toHaveBeenCalledTimes(3);
     const OPEN = { ...STATUS, authOpenMode: true } as unknown as ServerStatus;
     const SIGNED = { ...STATUS, authOpenMode: false } as unknown as ServerStatus;
     answers[1]?.(OPEN);
     await old;
-    expect(source.get().status).toBeNull();
+    expect(signed.source.get().status).toBeNull();
     answers[2]?.(SIGNED);
     await fresh;
-    expect(source.get().status).toBe(SIGNED);
-    expect(seen).toEqual([null, SIGNED]);
-    // A failure of the earlier principal's read is dropped too.
-    const failing = createStatusSource(() => Promise.reject(new Error("503: down")));
-    const lost = failing.refresh();
-    failing.reset();
-    await lost;
-    expect(failing.get()).toEqual({ status: null, error: null });
+    expect(signed.source.get().status).toBe(SIGNED);
+    expect(seen).toEqual([SIGNED]);
   });
 
   it("reads again after a read that throws at once", async () => {

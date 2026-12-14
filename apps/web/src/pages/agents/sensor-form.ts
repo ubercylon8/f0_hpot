@@ -469,3 +469,14 @@ export function rowKey(r: SensorRowState): string {
   }
   return key;
 }
+
+/**
+ * The files blocks' searches (by rowKey) of the rows still in `rows`: a
+ * removed row's goes with it. The same map when nothing was dropped, so an
+ * edit that removes no row changes no state.
+ */
+export function searchesOfRows(searches: ReadonlyMap<string, string>, rows: readonly SensorRowState[]): ReadonlyMap<string, string> {
+  const live = new Set(rows.map(rowKey));
+  if ([...searches.keys()].every((key) => live.has(key))) return searches;
+  return new Map([...searches].filter(([key]) => live.has(key)));
+}

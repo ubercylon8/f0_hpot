@@ -22,6 +22,7 @@ import {
   winlogAccountRows,
   FILE_TOKENS,
   rowKey,
+  searchesOfRows,
   type SensorRowState,
 } from "./sensor-form.js";
 import { TOKEN_LIST_TYPES_MAX, type TokenListRow } from "@f0/deception-shared";
@@ -239,5 +240,18 @@ describe("a sensor row's key (rowKey)", () => {
     // A row removed before it: still its key.
     const after = [one, two].filter((r) => r !== one);
     expect(rowKey(after[0]!)).toBe(rowKey(two));
+  });
+
+  it("a removed row's files search is dropped with it; the rest keep theirs, and nothing removed keeps the same map", () => {
+    const one: SensorRowState = { ...row, stored: {} };
+    const two: SensorRowState = { ...row, stored: {} };
+    const searches: ReadonlyMap<string, string> = new Map([
+      [rowKey(one), "payroll"],
+      [rowKey(two), "vpn"],
+    ]);
+    expect(searchesOfRows(searches, [one, { ...two, share: "other" }])).toBe(searches);
+    const left = searchesOfRows(searches, [two]);
+    expect([...left]).toEqual([[rowKey(two), "vpn"]]);
+    expect([...searchesOfRows(searches, [])]).toEqual([]);
   });
 });

@@ -60,6 +60,7 @@ import {
   winlogSelectAll,
   winlogAccountRows,
   rowKey,
+  searchesOfRows,
   type FieldKey,
   type Refusal,
   type SensorRowState,
@@ -220,7 +221,8 @@ export function SensorEditor(
   const knownAd = useKnownTokens(adTokens);
   // Each files block's search, by its row (rowKey): held here, not in the
   // block, because the rows are keyed by position and a block moves to
-  // another one when a row before it is removed.
+  // another one when a row before it is removed. A removed row's search
+  // goes with it (change, reload).
   const [fileSearches, setFileSearches] = useState<ReadonlyMap<string, string>>(() => new Map());
   const setFileSearch = useCallback(
     (key: string, next: string) => setFileSearches((m) => new Map(m).set(key, next)),
@@ -280,6 +282,7 @@ export function SensorEditor(
 
   function change(next: SensorRowState[]) {
     setRows(next);
+    setFileSearches((m) => searchesOfRows(m, next));
     setRefusal(null);
   }
 
@@ -354,6 +357,7 @@ export function SensorEditor(
       const next = loadedFrom(fresh.sensors, fresh.version);
       setLoaded(next);
       setRows(next.rows);
+      setFileSearches((m) => searchesOfRows(m, next.rows));
       setChanged(null);
       setMembersRefused(null);
       setRefusal(null);
@@ -823,13 +827,6 @@ export function SensorEditor(
 }
 
 /**
- * The accounts a winlog sensor watches: a check list of the active
- * ad_account tokens (a page of them under the search typed), with "select
- * all" (the chosen ones and those shown). A chosen token stays shown
- * (checked) so it can be taken off; one the read says is no longer active
- * (a read that holds them all) says so.
- */
-/**
  * A files block with a token picker of its own: the page read under its
  * row's search (read only while one of its files is a token's). Keyed by
  * its row (rowKey), so a block moved to another position reads its own
@@ -859,6 +856,13 @@ function FilesBlock({
   return <DecoyFilesEditor {...props} picker={{ pick, known, search, onSearch, label: searchLabel }} />;
 }
 
+/**
+ * The accounts a winlog sensor watches: a check list of the active
+ * ad_account tokens (a page of them under the search typed), with "select
+ * all" (the chosen ones and those shown). A chosen token stays shown
+ * (checked) so it can be taken off; one the read says is no longer active
+ * (a read that holds them all) says so.
+ */
 function WinlogAccounts({
   id,
   label,
