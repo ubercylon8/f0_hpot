@@ -28,10 +28,10 @@ console's vault, and an alert says only that one was captured
 | `elasticsearch` | Wire format only — method, path, request body, and the Basic-auth header have been asserted against a local mock sink, not against a real Elasticsearch cluster. Expect to work through index-mapping conflicts on the dynamic `event` object and any TLS/auth specifics of your deployment. |
 | `loki` | Wire format only, same caveat as `elasticsearch` — asserted against a local mock sink (push endpoint, labels, the `X-Scope-OrgID` tenant header), not a real Loki instance. Expect label-cardinality tuning on a real deployment. |
 
-For Slack or Microsoft Teams, use a relay that translates the raw
-`AlertPayload` JSON into the receiver's message format. The webhook
-sender in `apps/api/src/alerts/webhook.ts` sends the platform payload
-directly.
+The webhook sender (`apps/api/src/alerts/webhook.ts`) posts f0_hpot's
+[alert payload](#alert-payload) as JSON to every destination. For Slack
+or Microsoft Teams, point the channel at a relay that converts this
+`AlertPayload` JSON into the message format your receiver expects.
 
 ## Channel kinds and config shapes
 
