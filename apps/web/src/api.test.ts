@@ -8,6 +8,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   api,
+  getAuthConfig, listUsers, disableUser, enableUser, endUserSessions, oidcLoginUrl, oidcStepUpUrl,
   ApiError,
   downloadCloudFile,
   errorText,
@@ -516,5 +517,40 @@ describe("coverage and one agent", () => {
     expect((fetch.mock.calls[0] as unknown as [string])[0]).toBe("/api/v1/agents/agt_1%2F..%2Fx");
     stubAnswer(200, { id: "agt_1" });
     await expect(api.getAgent("agt_1")).rejects.toThrow("The server's answer was not understood.");
+  });
+});
+
+describe("OIDC and people", () => {
+  const id = "usr_23456789abcd";
+  it("validates public choices, people and session counts", async () => {
+    const config = { oidc: { enabled: true, providerName: "Example" }, keySignIn: false };
+    const fetch = stubAnswer(200, { ...config, extra: "ignore" });
+    expect(await getAuthConfig()).toEqual(config);
+    expect(fetch).toHaveBeenCalledWith("/api/v1/auth/config", expect.anything());
+    const row = { id, name: null, email: null, role: "admin", disabledAt: null, createdAt: "now", lastSignInAt: null };
+    stubAnswer(200, { users: [{ ...row, subject: "omit" }] });
+    expect(await listUsers()).toEqual([row]);
+    const end = stubAnswer(200, { ended: 2 });
+    expect(await endUserSessions(id)).toBe(2);
+    expect(end).toHaveBeenCalledWith("/api/v1/auth/users/" + id + "/sessions/end", expect.objectContaining({ method: "POST" }));
+    stubAnswer(200, { users: [null], ended: -1 });
+    for (const read of [getAuthConfig, listUsers, () => endUserSessions(id)]) {
+      await expect(read()).rejects.toThrow("not understood");
+    }
+  });
+
+  it("posts enable and disable without parsing empty responses", async () => {
+    const fetch = stubAnswer(204);
+    await disableUser(id);
+    await enableUser(id);
+    for (const action of ["disable", "enable"]) {
+      expect(fetch).toHaveBeenCalledWith("/api/v1/auth/users/" + id + "/" + action, expect.objectContaining({ method: "POST" }));
+    }
+  });
+
+  it("encodes the whole return path as a single parameter", () => {
+    const path = "/incidents?q=a&b=2";
+    expect(oidcLoginUrl(path)).toBe("/api/v1/auth/oidc/login?returnTo=" + encodeURIComponent(path));
+    expect(oidcStepUpUrl(path)).toBe("/api/v1/auth/oidc/step-up?returnTo=" + encodeURIComponent(path));
   });
 });
