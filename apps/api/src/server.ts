@@ -10,6 +10,7 @@ import { registerAlertRoutes } from "./routes/alerts.js";
 import { registerAgentRoutes } from "./routes/agents.js";
 import { registerAgentGroupRoutes } from "./routes/agent-groups.js";
 import { registerReleaseRoutes } from "./routes/releases.js";
+import { registerUserRoutes } from "./routes/users.js";
 import { registerOidcRoutes } from "./routes/oidc.js";
 import { registerAuthRoutes } from "./routes/auth.js";
 import { dashboardStats, registerStatsRoutes } from "./routes/stats.js";
@@ -434,6 +435,7 @@ export function buildServer(
   app.after(() => {
     registerAuthRoutes(app, db, authCtx, now);
     registerOidcRoutes(app, db, authCtx, now);
+    registerUserRoutes(app, db, now);
     registerTokenRoutes(
       app,
       db,

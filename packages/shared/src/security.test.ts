@@ -45,7 +45,7 @@ describe("vocabulary", () => {
   it("names the captured credential fields", () =>
     expect([...CAPTURED_CREDENTIAL_FIELDS]).toEqual(["password", "hashcat"]));
 
-  it("has 81 audit actions", () => expect(auditActionSchema.options).toHaveLength(81));
+  it("has 82 audit actions", () => expect(auditActionSchema.options).toHaveLength(82));
 
   it("ends the audit actions with the approval, group and enrolment-token actions", () =>
     expect(auditActionSchema.options.slice(-8)).toEqual([
@@ -234,7 +234,7 @@ describe("provider sign-in", () => {
     expect(auditActorKindSchema.parse("user")).toBe("user");
   });
 
-  it.each(["user.disable", "user.enable", "user.sessions_end"])("audits %s", action => {
+  it.each(["user.list", "user.disable", "user.enable", "user.sessions_end"])("audits %s", action => {
     expect(auditActionSchema.parse(action)).toBe(action);
   });
 

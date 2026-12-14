@@ -39,6 +39,7 @@ export type RouteScope = z.infer<typeof routeScopeSchema>;
 export const auditActionSchema = z.enum([
   "auth.login",
   "auth.login_failed",
+  "user.list",
   "user.disable",
   "user.enable",
   "user.sessions_end",
@@ -251,6 +252,7 @@ export const userRowSchema = z.object({
 });
 /** GET /api/v1/auth/users: at most 500 rows, latest sign-in first. */
 export const userListResponseSchema = z.object({ users: z.array(userRowSchema).max(500) });
+export const endUserSessionsResponseSchema = z.object({ ended: z.number().int().nonnegative() });
 export const userIdParamsSchema = z.object({ id: z.string().regex(/^usr_[23456789abcdefghjkmnpqrstuvwxyz]{12}$/) });
 export type AuthConfigResponse = z.infer<typeof authConfigResponseSchema>;
 export type UserRow = z.infer<typeof userRowSchema>;

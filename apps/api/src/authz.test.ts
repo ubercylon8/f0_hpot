@@ -90,6 +90,10 @@ function weakDeclarations(routes: RouteInfo[]): string[] {
 
 /** `METHOD path permission scopes` for every route but the HEADs (`-` for none). */
 const ACCESS_TABLE = [
+  "GET /api/v1/auth/users keys:manage -",
+  "POST /api/v1/auth/users/:id/disable keys:manage -",
+  "POST /api/v1/auth/users/:id/enable keys:manage -",
+  "POST /api/v1/auth/users/:id/sessions/end keys:manage -",
   "GET /api/v1/auth/config - open",
   "GET /api/v1/auth/oidc/login - open",
   "GET /api/v1/auth/oidc/callback - open",
