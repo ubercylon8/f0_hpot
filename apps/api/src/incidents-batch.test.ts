@@ -505,6 +505,50 @@ describe("the batch's own rules", () => {
     expect(again.map((r) => r.status)).toEqual(["duplicate", "recorded"]);
   });
 
+  it("an event that closes a due throttle window and is rolled back leaves the window to the next sweep: one digest, none lost", async () => {
+    const s = await plain();
+    const ch = await s.app.inject({
+      method: "POST",
+      url: "/api/v1/alert-channels",
+      headers: bearer(ADMIN),
+      payload: { kind: "webhook", label: "throttled", config: { url: "http://127.0.0.1:9/b" }, throttle: true },
+    });
+    expect(ch.statusCode).toBe(201);
+    const digests = () =>
+      (s.client.prepare("SELECT count(*) AS n FROM alerts WHERE kind = 'digest'").get() as { n: number }).n;
+    try {
+      // The first hit alerts and opens a window; the second is counted in it.
+      const opened = await batchResults(s, [
+        { tokenId: s.bug, eventId: eid(1), event: bugEvent(s.bug, "192.0.2.20") },
+        { tokenId: s.bug, eventId: eid(2), event: bugEvent(s.bug, "192.0.2.20") },
+      ]);
+      expect(opened.map((r) => r.status)).toEqual(["recorded", "recorded"]);
+      expect(count(s, "alert_throttle")).toBeGreaterThan(0);
+      // Past the window: the next ingest closes it first, in its own savepoint.
+      vi.setSystemTime(START + 10 * 60_000);
+      s.client.exec(
+        `CREATE TRIGGER poison BEFORE INSERT ON incident_secrets
+         WHEN NEW.incident_id IN (SELECT id FROM incidents WHERE source_ip = '192.0.2.66')
+         BEGIN SELECT RAISE(ABORT, 'poisoned by the test'); END`,
+      );
+      const throttleBefore = JSON.stringify(s.client.prepare("SELECT * FROM alert_throttle ORDER BY rowid").all());
+      const results = await batchResults(s, [
+        { tokenId: s.bug, eventId: eid(3), event: bugEvent(s.bug, "192.0.2.66", { detail: { password: "pa55-word" } }) },
+      ]);
+      expect(results).toEqual([{ status: "rejected", code: "internal" }]);
+      // Rolled back with it: the window is still open, its digest not written.
+      expect(digests()).toBe(0);
+      expect(JSON.stringify(s.client.prepare("SELECT * FROM alert_throttle ORDER BY rowid").all())).toBe(throttleBefore);
+      // The pipeline does not believe it closed: the next sweep reads again and closes it, once.
+      s.pipeline.sweep(Date.now());
+      expect(digests()).toBe(1);
+      s.pipeline.sweep(Date.now());
+      expect(digests()).toBe(1);
+    } finally {
+      vi.setSystemTime(START);
+    }
+  });
+
   it("an error that ends the batch's transaction fails the whole batch: nothing of it is recorded, and a retry records all", async () => {
     const s = await plain();
     s.client.exec(
