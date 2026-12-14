@@ -1448,6 +1448,10 @@ export function registerTokenRoutes(
       // The token rows read so far, inside the one transaction: no other
       // writer can change them before it ends, and ingest writes none.
       const tokenRows = new Map<string, TokenRow | undefined>();
+      // IMMEDIATE: the write lock is taken at BEGIN, so busy_timeout covers
+      // a second writer on the file (a DEFERRED one that read first would
+      // fail at its first write with SQLITE_BUSY_SNAPSHOT, every event
+      // answered internal).
       db.transaction((batch) => {
         for (const raw of envelope.data.events) {
           // Each event is checked as the single route checks its body: no
@@ -1483,7 +1487,7 @@ export function registerTokenRoutes(
           if (!client.inTransaction) throw new Error("the batch's transaction ended while an event was ingested");
           results.push(result);
         }
-      });
+      }, { behavior: "immediate" });
       // Refusals that mean the gateway and the API disagree about an event's
       // shape (caps, versions): the single route's request log shows each
       // 400 and 413; here, one line a batch, by count, never the events.

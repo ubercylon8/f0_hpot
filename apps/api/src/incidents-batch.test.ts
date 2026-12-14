@@ -425,6 +425,22 @@ describe("the batch's own rules", () => {
     expect(await batchResults(s, [body])).toEqual([results[1]]);
   });
 
+  it("opens the batch's transaction IMMEDIATE, so busy_timeout covers a second writer", async () => {
+    const s = await plain();
+    const behaviours: string[] = [];
+    const native = s.client.transaction.bind(s.client);
+    vi.spyOn(s.client, "transaction").mockImplementation(((fn: (...a: unknown[]) => unknown) =>
+      new Proxy(native(fn), {
+        get(target, prop, receiver) {
+          if (prop === "deferred" || prop === "immediate" || prop === "exclusive") behaviours.push(prop);
+          return Reflect.get(target, prop, receiver) as unknown;
+        },
+      })) as typeof s.client.transaction);
+    const results = await batchResults(s, [{ tokenId: s.bug, eventId: eid(1), event: bugEvent(s.bug, "192.0.2.10") }]);
+    expect(results[0]).toMatchObject({ status: "recorded" });
+    expect(behaviours).toEqual(["immediate"]);
+  });
+
   it("logs a batch's events refused as invalid or too large, by count, never their content", async () => {
     const s = await plain();
     const results = await batchResults(s, [
