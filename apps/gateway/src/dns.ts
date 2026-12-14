@@ -69,8 +69,8 @@ export function startDnsServer(opts: DnsServerOptions): dgram.Socket {
       const response: packet.Packet = {
         id: query.id,
         type: "response",
-        // 0x0005 = RCODE REFUSED, 0x0080 = RD
-        flags: isOurs ? 0x0080 : 0x0005,
+        // Echo RD, never offer recursion. Only our delegated zones are authoritative.
+        flags: ((query.flags ?? 0) & packet.RECURSION_DESIRED) | (isOurs ? packet.AUTHORITATIVE_ANSWER : 0x0005),
         questions: [question],
         answers:
           isOurs && question.type === "A"
