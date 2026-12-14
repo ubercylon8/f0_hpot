@@ -1,6 +1,6 @@
 # User Guide
 
-How to use f0_deception day-to-day: plant tokens, read alerts, run honeypots.
+Use f0_hpot to plant tokens, investigate incidents and run honeypots.
 
 ---
 
