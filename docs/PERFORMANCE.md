@@ -197,13 +197,37 @@ What it shows:
   waits behind the batches in flight; the 95th percentile of 240 reads
   sits on those. That is an inference: the suite keeps each read's route
   but reports the summary only.
-- **The gateway's memory more than doubles under the scan** (about
-  112 MiB at its start to 262–264 MiB) and had not come back down at the
-  suite's end, up to 30 s after the scan (238–264 MiB). It holds no per-id state beyond its bounded
-  structures (the queue, at most 10,000 entries and 16 MiB; the
-  confirmed-token set, at most 10,000 ids): the growth is the Node heap
-  under 1,000 requests a second, not measured further. No budget covers
-  the gateway's memory.
+- **The gateway's resident memory more than doubles under the scan,
+  and it is not a leak.** RSS went from about 112 MiB at its start to
+  262–264 MiB and was 238–264 MiB at the suite's end. What the gateway
+  keeps per token id or source is released when it empties: a token's
+  lane and its count in the forward queue when its last entry finishes,
+  a source's count of cloud bodies at zero; the confirmed-token set (10,000)
+  and the artifact caches (1,000 each) are capped. A gateway test drives
+  three sweeps of 5,000 ids (4,000 answered unknown) through the queue
+  against a stub API and finds no lane, ring slot, count, retry or age
+  mark left after each, and at most `confirmedMax` confirmed ids
+  (`apps/gateway/src/forward-queue.test.ts`, "ForwardQueue memory"). In
+  the running gateway the scanner suite now asks for the heap before and
+  after a forced collection (`--expose-gc` and a preload of the
+  harness's, `scripts/bench/lib/memory-probe-preload.mjs`; nothing in the
+  gateway's source), at its start, after the unknown ids alone and after
+  the scan. One run on the full estate:
+
+  | | at the start | after the unknown ids alone | after the scan |
+  |---|---|---|---|
+  | heap used, before / after a forced collection | 26.3 / 24.3 MiB | 52.8 / 25.8 MiB | 61.4 / 26.3 MiB |
+  | heap total, before / after | 43.4 / 29.0 MiB | 102.5 / 32.8 MiB | 97.0 / 34.3 MiB |
+  | RSS, before / after | 110.4 / 111.0 MiB | 218.8 / 218.8 MiB | 199.7 / 188.6 MiB |
+
+  What the gateway holds once collected is back to within 2 MiB of its
+  start after about 76,000 events on 5,000 ids. Its RSS is not: the pages the
+  heap grew into, and what the allocator outside it kept, stay with the
+  process, but RSS fell between the two probes while the scan sent four
+  times as many events as the phase before it, so it does not grow with
+  them. That run's RSS peaked at 221.7 MiB (the probe's collection after
+  the first phase made it lower than the three runs above). No budget
+  covers the gateway's memory.
 
 ## Results (Phase 5, first pull request)
 

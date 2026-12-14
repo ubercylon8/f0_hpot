@@ -18,6 +18,8 @@ import { Load } from "./lib/load.mjs";
 import { readsEvery } from "./lib/reads.mjs";
 import { FLOOD, SCANNER, scannerPlan, unknownOutcome } from "./lib/scenarios.mjs";
 import { rssSampler, summary } from "./lib/stats.mjs";
+import { PROBE_SCRIPT, probeLines } from "./lib/memory-probe.mjs";
+import { spawn } from "node:child_process";
 
 const BUDGETS = JSON.parse(readFileSync(new URL("./budgets.json", import.meta.url), "utf8")).budgets;
 const ALL = ["ingest", "scanner", "reads", "workers", "growth", "heartbeat"];
@@ -320,4 +322,33 @@ test("the unknown ids' events: answered unknown by the API, not forwarded, unres
     notAccepted: 1,
     recorded: 1,
   });
+});
+
+test("the memory probe answers SIGUSR2 with the heap before and after a forced collection", async () => {
+  const child = spawn(process.execPath, ["--expose-gc", "--import", PROBE_SCRIPT, "-e", "globalThis.keep = Array.from({ length: 2e5 }, (_, i) => ({ i })); setInterval(() => {}, 1000)"], {
+    stdio: ["ignore", "pipe", "inherit"],
+  });
+  let out = "";
+  child.stdout.on("data", (c) => (out += c));
+  try {
+    const until = async (pred) => {
+      const deadline = Date.now() + 10_000;
+      while (!pred() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+      assert.ok(pred(), out);
+    };
+    await until(() => out.includes("f0-bench-probe ready"));
+    child.kill("SIGUSR2");
+    await until(() => probeLines(out).length === 1);
+    const [m] = probeLines(out);
+    for (const k of ["rss", "heapTotal", "heapUsed", "external", "arrayBuffers"]) {
+      assert.equal(typeof m.before[k], "number", k);
+      assert.equal(typeof m.after[k], "number", k);
+    }
+    assert.equal(m.gc, true, "collected (the process has --expose-gc)");
+    assert.ok(m.after.heapUsed > 0 && m.after.heapUsed <= m.before.heapUsed + 1, JSON.stringify(m));
+  } finally {
+    child.kill("SIGKILL");
+  }
+  // Lines that are not the probe's, and a broken one, are skipped.
+  assert.deepEqual(probeLines('gateway up\nf0-bench-memory {"gc":false,"before":{},"after":{}}\nf0-bench-memory {broken\n'), [{ gc: false, before: {}, after: {} }]);
 });

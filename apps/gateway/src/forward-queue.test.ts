@@ -1470,3 +1470,94 @@ describe("ForwardQueue costs", () => {
     expect(shallow.stats).toBeLessThanOrEqual(4);
   });
 });
+
+/** The queue's per-key and per-entry structures, read past `private` (compile-time only) for these checks. */
+function keyedState(q: ForwardQueue) {
+  const s = q as unknown as {
+    lanes: Map<string, unknown>;
+    ring: Deque<unknown>;
+    perToken: Map<string, number>;
+    confirmed: Map<string, true>;
+    retrying: { length: number };
+    ageLine: Deque<unknown>;
+    flushWaiters: Set<unknown>;
+  };
+  return {
+    lanes: s.lanes.size,
+    ring: s.ring.length,
+    perToken: s.perToken.size,
+    confirmed: s.confirmed.size,
+    retrying: s.retrying.length,
+    ageLine: s.ageLine.length,
+    flushWaiters: s.flushWaiters.size,
+  };
+}
+
+/** 12 characters of the token id alphabet, distinct for each `i`. */
+function idOf(i: number): string {
+  const alphabet = "23456789abcdefghjkmnpqrstuvwxyz";
+  let out = "";
+  for (let n = i, k = 0; k < 12; k++, n = Math.floor(n / alphabet.length)) out += alphabet[n % alphabet.length];
+  return out;
+}
+
+describe("ForwardQueue memory: a scanner's ids leave nothing behind", () => {
+  /** The API as the scanner suite meets it: ids under `real` exist, every other one is unknown. */
+  function scannerApi(real: Set<string>) {
+    const post = vi.fn(async (e: ForwardEntry): Promise<PostResult> => ({ status: real.has(e.tokenId) ? 201 : 404 }));
+    const postBatch = vi.fn(async (entries: ForwardEntry[]) => ({
+      status: 200,
+      body: { results: entries.map((e) => (real.has(e.tokenId) ? { status: "recorded" } : { status: "rejected", code: "unknown_token" })) },
+    }));
+    return { post, postBatch };
+  }
+
+  async function drain(q: ForwardQueue) {
+    for (let i = 0; i < 10_000 && q.stats().queued > 0; i++) await settle();
+  }
+
+  it("keeps no lane, ring slot, count or age mark for any id once the queue drains", async () => {
+    const real = new Set(Array.from({ length: 1_000 }, (_, i) => idOf(1_000_000 + i)));
+    const { post, postBatch } = scannerApi(real);
+    const q = makeQueue({ post, postBatch });
+    // A sweep as the bench's scanner: 4,000 unknown ids and 1,000 real ones, interleaved, three rounds.
+    for (let round = 0; round < 3; round++) {
+      for (let i = 0; i < 5_000; i++) {
+        const id = i % 5 === 0 ? idOf(1_000_000 + i / 5) : idOf(i);
+        expect(q.enqueue(entry(id))).toBe(true);
+      }
+      await drain(q);
+      expect(q.stats()).toEqual({ queued: 0, oldestAgeSec: 0, dropped: 0 });
+      expect(keyedState(q)).toEqual({ lanes: 0, ring: 0, perToken: 0, confirmed: 1_000, retrying: 0, ageLine: 0, flushWaiters: 0 });
+    }
+    // Unknown ids are never confirmed: the API's answers alone decide what is kept.
+    expect(postBatch.mock.calls.length + post.mock.calls.length).toBeGreaterThan(0);
+  });
+
+  it("keeps at most confirmedMax confirmed ids however many real ids it has seen", async () => {
+    const real = new Set(Array.from({ length: 3_000 }, (_, i) => idOf(2_000_000 + i)));
+    const { post, postBatch } = scannerApi(real);
+    const q = makeQueue({ post, postBatch, confirmedMax: 500 });
+    for (const id of real) q.enqueue(entry(id));
+    await drain(q);
+    expect(keyedState(q)).toEqual({ lanes: 0, ring: 0, perToken: 0, confirmed: 500, retrying: 0, ageLine: 0, flushWaiters: 0 });
+  });
+
+  it("empties after entries the API answered internal went back and finished", async () => {
+    const real = new Set<string>();
+    let failNext = 50;
+    const post = vi.fn(async (): Promise<PostResult> => ({ status: 404 }));
+    const postBatch = vi.fn(async (entries: ForwardEntry[]) => ({
+      status: 200,
+      body: { results: entries.map((e) => (failNext-- > 0 || real.has(e.tokenId) ? { status: "rejected", code: "internal" } : { status: "rejected", code: "unknown_token" })) },
+    }));
+    const q = makeQueue({ post, postBatch, maxAgeMs: 120_000 });
+    for (let i = 0; i < 2_000; i++) q.enqueue(entry(idOf(3_000_000 + i)));
+    await settle();
+    // Entries answered `internal` wait out their own backoff; let them go back and finish.
+    await vi.advanceTimersByTimeAsync(60_000);
+    await drain(q);
+    expect(q.stats().queued).toBe(0);
+    expect(keyedState(q)).toEqual({ lanes: 0, ring: 0, perToken: 0, confirmed: 0, retrying: 0, ageLine: 0, flushWaiters: 0 });
+  });
+});

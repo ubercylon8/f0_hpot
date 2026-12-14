@@ -16,6 +16,7 @@ import http from "node:http";
 import { createStack, freeTcpPort, freeUdpPort, stopChild, waitUntil } from "../../e2e/stack.mjs";
 import { API_JS, Database, GATEWAY_JS, ROOT, loadApi } from "./api-modules.mjs";
 import { startApiTap } from "./api-tap.mjs";
+import { PROBE_SCRIPT, probeLines } from "./memory-probe.mjs";
 import { BASE_DOMAIN } from "./load.mjs";
 
 /** A webhook receiver that answers 200 to everything and counts. */
@@ -46,9 +47,12 @@ function startSink() {
  * silent), mints an admin key, then starts the API and (unless `gateway:
  * false`) the gateway. Answers the stack. With `tap: <run>` the gateway
  * reaches the API through a recording pass-through (api-tap.mjs), which
- * keeps every ingest answer the API gave it: `stack.tap`.
+ * keeps every ingest answer the API gave it: `stack.tap`. With
+ * `gatewayProbe: true` the gateway runs with `--expose-gc` and the bench's
+ * memory probe (memory-probe-preload.mjs): `stack.gatewayMemory()` then
+ * answers its heap before and after a forced collection.
  */
-export async function startBench(estateDb, { gateway = true, tap = null, log = () => {} } = {}) {
+export async function startBench(estateDb, { gateway = true, tap = null, gatewayProbe = false, log = () => {} } = {}) {
   const runDb = `${estateDb}.run.db`;
   for (const p of [runDb, `${runDb}-wal`, `${runDb}-shm`]) rmSync(p, { force: true });
   {
@@ -147,7 +151,8 @@ export async function startBench(estateDb, { gateway = true, tap = null, log = (
   const apiStartMs = Math.round(performance.now() - apiStarted);
   let gatewayProc = null;
   if (gateway) {
-    gatewayProc = startChild("gateway", process.execPath, [GATEWAY_JS], gatewayEnv, { cwd: ROOT });
+    const probe = gatewayProbe ? ["--expose-gc", "--import", PROBE_SCRIPT] : [];
+    gatewayProc = startChild("gateway", process.execPath, [...probe, GATEWAY_JS], gatewayEnv, { cwd: ROOT });
     await waitUntil("gateway up", 30_000, async () => {
       if (gatewayProc.exitCode !== null) throw new Error(`the gateway exited: ${readLog("gateway").slice(-2000)}`);
       const status = await new Promise((resolve) => {
@@ -171,9 +176,24 @@ export async function startBench(estateDb, { gateway = true, tap = null, log = (
     }
   };
 
+  /** The gateway's memory before and after a forced collection (gatewayProbe), or null within 10 s. */
+  const gatewayMemory = async () => {
+    if (!gatewayProc || !gatewayProbe) return null;
+    const seen = probeLines(readLog("gateway")).length;
+    process.kill(gatewayProc.pid, "SIGUSR2");
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline) {
+      const lines = probeLines(readLog("gateway"));
+      if (lines.length > seen) return lines[lines.length - 1];
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    return null;
+  };
+
   return {
     runDb,
     key,
+    gatewayMemory,
     sink,
     armedAws,
     apiPid: apiProc.pid,

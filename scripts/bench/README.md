@@ -138,6 +138,11 @@ How it measures:
     of the unknown ids' events (answered unknown, not forwarded, unresolved,
     recorded); `gatewayRssMiB` and `apiRssMiB` are each process's VmRSS
     (`/proc/<pid>/status`) sampled every second through both phases.
+    `gatewayHeapMiB` is the gateway's `process.memoryUsage()` before and
+    after a forced collection, at its start, after the unknown ids alone
+    and after the scan: the suite starts this gateway with `--expose-gc`
+    and a preload of the harness's (`lib/memory-probe-preload.mjs`, which
+    answers SIGUSR2), never anything in the gateway's source.
 - **Reads.** The hot routes one at a time, 30 requests each after a first
   (reported apart), one every 250 ms: the API allows a key 300 requests a
   minute per address, and the harness keeps under it rather than lifting it. An answer

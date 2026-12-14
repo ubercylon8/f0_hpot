@@ -442,6 +442,9 @@ async function suiteScanner() {
         ids: { real: plan.length - unknownTargets.length, unknown: unknownTargets.length },
         sources: SCANNER.sources,
         gatewayRssAtStartMiB: rssMiB(stack.gatewayPid),
+        // The gateway's heap before and after a forced collection (lib/memory-probe-preload.mjs):
+        // at its start, after the unknown ids alone, and after the scan has drained.
+        gatewayHeapMiB: {},
       };
       // A scanner's hit from one of its sources: a DNS query or a pixel fetch, as the id's kind says.
       const hit = (t, i, group) => {
@@ -450,6 +453,7 @@ async function suiteScanner() {
       };
       try {
         await sleep(5_000);
+        out.gatewayHeapMiB.atStart = await stack.gatewayMemory();
 
         // The unknown ids alone: what the gateway forwards and the API answers unknown costs.
         const onlySeconds = T(SCANNER.unknownOnlySeconds, SCANNER.quickUnknownOnlySeconds);
@@ -477,6 +481,7 @@ async function suiteScanner() {
           `scanner: unknown alone: ${only.answeredUnknown} of ${only.sent} answered unknown by the API (not forwarded ${only.notForwarded}, unresolved ${only.unresolved}); ` +
             `API ${out.unknownOnly.apiCpuPercent} % of a core, ${out.unknownOnly.apiCpuMsPerAnswer} ms an answer`,
         );
+        out.gatewayHeapMiB.afterUnknownOnly = await stack.gatewayMemory();
         await sleep(5_000);
 
         // The scan: every id in turn, 1,000/s, beside the trickle, a critical and console reads.
@@ -557,6 +562,9 @@ async function suiteScanner() {
         };
         out.gatewayRssMiB = gatewayRss.stop();
         out.apiRssMiB = apiRss.stop();
+        out.gatewayHeapMiB.afterScan = await stack.gatewayMemory();
+        const heap = out.gatewayHeapMiB.afterScan;
+        if (heap) log(`scanner: gateway after the scan: heap used ${heap.before.heapUsed} -> ${heap.after.heapUsed} MiB after a forced collection, RSS ${heap.before.rss} -> ${heap.after.rss} MiB`);
         log(
           `scanner: real ${out.scan.real.recorded}/${out.scan.real.sent} recorded (unrecorded with the trickle and critical ${out.scan.unrecorded}, recorded twice ${out.scan.integrity.duplicateRecords}); ` +
             `unknown ${out.scan.unknown.answeredUnknown}/${out.scan.unknown.sent} answered unknown, the gateway dropped ${out.scan.droppedByGateway}; ` +
@@ -570,7 +578,7 @@ async function suiteScanner() {
         await load.close();
       }
     },
-    { tap: RUN },
+    { tap: RUN, gatewayProbe: true },
   );
 }
 
