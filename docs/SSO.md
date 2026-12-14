@@ -7,12 +7,12 @@ Two subjects with the same email are different people.
 
 **Removing someone at the provider can leave them signed in for up to
 12 hours.** The API does not periodically contact the provider or retain
-refresh tokens. For immediate removal, use **Disable** in a console with
-People controls, or call the disable endpoint below. This ends all of the
+refresh tokens. For immediate removal, use **Disable** under **Settings → People**,
+or call the disable endpoint below. This ends all of the
 person's sessions and blocks another sign-in. Revoke any separate access
 keys they hold as well.
 
-Use the [installer](https://github.com/ubercylon8/f0_hpot/blob/phase-6/deploy/README.md#unattended-install) or configure
+Use the [installer](OPERATIONS.md#unattended-install) or configure
 the API process directly. The installer reads a host secret file and
 passes the value to the API through Compose.
 
