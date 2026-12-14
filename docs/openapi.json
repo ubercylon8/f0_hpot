@@ -3383,6 +3383,9 @@
               "enum": [
                 "auth.login",
                 "auth.login_failed",
+                "user.disable",
+                "user.enable",
+                "user.sessions_end",
                 "auth.logout",
                 "auth.forbidden",
                 "key.create",
@@ -3534,6 +3537,7 @@
                             "enum": [
                               "key",
                               "env_admin",
+                              "user",
                               "agent",
                               "system",
                               "anonymous"
@@ -3574,6 +3578,9 @@
                             "enum": [
                               "auth.login",
                               "auth.login_failed",
+                              "user.disable",
+                              "user.enable",
+                              "user.sessions_end",
                               "auth.logout",
                               "auth.forbidden",
                               "key.create",
@@ -4106,6 +4113,7 @@
                       "enum": [
                         "key",
                         "env_admin",
+                        "user",
                         "anonymous"
                       ]
                     },
@@ -8265,6 +8273,16 @@
                 "schema": {
                   "type": "object",
                   "properties": {
+                    "achillesUrl": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
                     "geoipEnabled": {
                       "type": "boolean"
                     },

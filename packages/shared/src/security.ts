@@ -39,6 +39,9 @@ export type RouteScope = z.infer<typeof routeScopeSchema>;
 export const auditActionSchema = z.enum([
   "auth.login",
   "auth.login_failed",
+  "user.disable",
+  "user.enable",
+  "user.sessions_end",
   "auth.logout",
   "auth.forbidden",
   "key.create",
@@ -119,7 +122,7 @@ export type AuditAction = z.infer<typeof auditActionSchema>;
 /** How long a console session's confirmation with its key allows a secret reveal (step-up). */
 export const STEP_UP_WINDOW_MS = 300_000;
 
-export const auditActorKindSchema = z.enum(["key", "env_admin", "agent", "system", "anonymous"]);
+export const auditActorKindSchema = z.enum(["key", "env_admin", "user", "agent", "system", "anonymous"]);
 export type AuditActorKind = z.infer<typeof auditActorKindSchema>;
 
 export const auditOutcomeSchema = z.enum(["ok", "denied", "error"]);
@@ -216,7 +219,7 @@ export const accessKeyRowSchema = z.object({
 export type AccessKeyRow = z.infer<typeof accessKeyRowSchema>;
 
 export const meResponseSchema = z.object({
-  kind: z.enum(["key", "env_admin", "anonymous"]),
+  kind: z.enum(["key", "env_admin", "user", "anonymous"]),
   id: z.string(),
   label: z.string(),
   role: roleSchema,
@@ -225,6 +228,34 @@ export const meResponseSchema = z.object({
   sessionExpiresAt: z.string().nullable(),
 });
 export type MeResponse = z.infer<typeof meResponseSchema>;
+
+export const signInErrorCodeSchema = z.enum([
+  "provider_error", "expired", "no_role", "disabled", "step_up_stale", "step_up_mismatch",
+]);
+export type SignInErrorCode = z.infer<typeof signInErrorCodeSchema>;
+
+/** GET /api/v1/auth/config */
+export const authConfigResponseSchema = z.object({
+  oidc: z.object({ enabled: z.boolean(), providerName: z.string().max(64).nullable() }),
+  keySignIn: z.boolean(),
+});
+
+export const userRowSchema = z.object({
+  id: z.string(),
+  email: z.string().max(256).nullable(),
+  name: z.string().max(256).nullable(),
+  role: roleSchema,
+  disabledAt: z.string().nullable(),
+  createdAt: z.string(),
+  lastSignInAt: z.string().nullable(),
+});
+/** GET /api/v1/auth/users: at most 500 rows, latest sign-in first. */
+export const userListResponseSchema = z.object({ users: z.array(userRowSchema).max(500) });
+export const userIdParamsSchema = z.object({ id: z.string().regex(/^usr_[23456789abcdefghjkmnpqrstuvwxyz]{12}$/) });
+export type AuthConfigResponse = z.infer<typeof authConfigResponseSchema>;
+export type UserRow = z.infer<typeof userRowSchema>;
+export type UserListResponse = z.infer<typeof userListResponseSchema>;
+export type UserIdParams = z.infer<typeof userIdParamsSchema>;
 
 export const secretsAtRestSchema = z.enum(["encrypted", "plaintext"]);
 export type SecretsAtRest = z.infer<typeof secretsAtRestSchema>;
