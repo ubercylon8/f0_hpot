@@ -1125,6 +1125,9 @@ test(".dockerignore keeps secrets, local state and build output out of the image
     .map((m) => m[1].split(/\s+/).filter((t) => !t.startsWith("--")).slice(0, -1))
     .flat();
   assert.ok(copies.includes("pnpm-lock.yaml"), copies.join(" "));
+  for (const declaration of ["scripts/bench/lib/estate.d.mts", "scripts/lib/fake-oidc-provider.d.mts"]) {
+    assert.ok(copies.includes(declaration), "API test compilation needs " + declaration);
+  }
   for (const src of copies) {
     assert.equal(ignored(src.replace(/\/$/, "")), false, `COPY ${src} needs it`);
   }
