@@ -3383,6 +3383,10 @@
               "enum": [
                 "auth.login",
                 "auth.login_failed",
+                "user.list",
+                "user.disable",
+                "user.enable",
+                "user.sessions_end",
                 "auth.logout",
                 "auth.forbidden",
                 "key.create",
@@ -3534,6 +3538,7 @@
                             "enum": [
                               "key",
                               "env_admin",
+                              "user",
                               "agent",
                               "system",
                               "anonymous"
@@ -3574,6 +3579,10 @@
                             "enum": [
                               "auth.login",
                               "auth.login_failed",
+                              "user.list",
+                              "user.disable",
+                              "user.enable",
+                              "user.sessions_end",
                               "auth.logout",
                               "auth.forbidden",
                               "key.create",
@@ -3756,6 +3765,74 @@
         "x-f0-permission": "audit:read",
         "x-f0-scopes": [],
         "x-f0-audit": "audit.view"
+      }
+    },
+    "/api/v1/auth/config": {
+      "get": {
+        "operationId": "getAuthConfig",
+        "tags": [
+          "auth"
+        ],
+        "summary": "Public sign-in choices",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "oidc": {
+                      "type": "object",
+                      "properties": {
+                        "enabled": {
+                          "type": "boolean"
+                        },
+                        "providerName": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "maxLength": 64
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        }
+                      },
+                      "required": [
+                        "enabled",
+                        "providerName"
+                      ]
+                    },
+                    "keySignIn": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "oidc",
+                    "keySignIn"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/apiErrorSchema"
+                }
+              }
+            }
+          }
+        },
+        "x-f0-permission": null,
+        "x-f0-scopes": [
+          "open"
+        ]
       }
     },
     "/api/v1/auth/keys": {
@@ -4106,6 +4183,7 @@
                       "enum": [
                         "key",
                         "env_admin",
+                        "user",
                         "anonymous"
                       ]
                     },
@@ -4184,6 +4262,143 @@
         "x-f0-scopes": []
       }
     },
+    "/api/v1/auth/oidc/callback": {
+      "get": {
+        "operationId": "getAuthOidcCallback",
+        "tags": [
+          "auth"
+        ],
+        "summary": "Consume the sign-in transaction",
+        "security": [],
+        "parameters": [
+          {
+            "name": "code",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "error",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "302": {
+            "description": "Found"
+          },
+          "default": {
+            "description": "An error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/apiErrorSchema"
+                }
+              }
+            }
+          }
+        },
+        "x-f0-permission": null,
+        "x-f0-scopes": [
+          "open"
+        ]
+      }
+    },
+    "/api/v1/auth/oidc/login": {
+      "get": {
+        "operationId": "getAuthOidcLogin",
+        "tags": [
+          "auth"
+        ],
+        "summary": "Start provider sign-in",
+        "security": [],
+        "parameters": [
+          {
+            "name": "returnTo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "302": {
+            "description": "Found"
+          },
+          "default": {
+            "description": "An error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/apiErrorSchema"
+                }
+              }
+            }
+          }
+        },
+        "x-f0-permission": null,
+        "x-f0-scopes": [
+          "open"
+        ]
+      }
+    },
+    "/api/v1/auth/oidc/step-up": {
+      "get": {
+        "operationId": "getAuthOidcStepUp",
+        "tags": [
+          "auth"
+        ],
+        "summary": "Confirm the user session at the provider",
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "returnTo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "302": {
+            "description": "Found"
+          },
+          "default": {
+            "description": "An error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/apiErrorSchema"
+                }
+              }
+            }
+          }
+        },
+        "x-f0-permission": null,
+        "x-f0-scopes": [
+          "open"
+        ]
+      }
+    },
     "/api/v1/auth/step-up": {
       "post": {
         "operationId": "postAuthStepUp",
@@ -4226,6 +4441,277 @@
         "x-f0-scopes": [
           "open"
         ]
+      }
+    },
+    "/api/v1/auth/users": {
+      "get": {
+        "operationId": "getAuthUsers",
+        "tags": [
+          "auth"
+        ],
+        "summary": "List up to 500 people by latest sign-in",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "users": {
+                      "maxItems": 500,
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "email": {
+                            "anyOf": [
+                              {
+                                "type": "string",
+                                "maxLength": 256
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "name": {
+                            "anyOf": [
+                              {
+                                "type": "string",
+                                "maxLength": 256
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "role": {
+                            "$ref": "#/components/schemas/roleSchema"
+                          },
+                          "disabledAt": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "createdAt": {
+                            "type": "string"
+                          },
+                          "lastSignInAt": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "email",
+                          "name",
+                          "role",
+                          "disabledAt",
+                          "createdAt",
+                          "lastSignInAt"
+                        ]
+                      }
+                    }
+                  },
+                  "required": [
+                    "users"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/apiErrorSchema"
+                }
+              }
+            }
+          }
+        },
+        "x-f0-permission": "keys:manage",
+        "x-f0-scopes": [],
+        "x-f0-audit": "user.list"
+      }
+    },
+    "/api/v1/auth/users/{id}/disable": {
+      "post": {
+        "operationId": "postAuthUsersByIdDisable",
+        "tags": [
+          "auth"
+        ],
+        "summary": "Disable another person and end their sessions",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^usr_[23456789abcdefghjkmnpqrstuvwxyz]{12}$"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "default": {
+            "description": "An error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/apiErrorSchema"
+                }
+              }
+            }
+          }
+        },
+        "x-f0-permission": "keys:manage",
+        "x-f0-scopes": [],
+        "x-f0-audit": "user.disable"
+      }
+    },
+    "/api/v1/auth/users/{id}/enable": {
+      "post": {
+        "operationId": "postAuthUsersByIdEnable",
+        "tags": [
+          "auth"
+        ],
+        "summary": "Allow a person to sign in again",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^usr_[23456789abcdefghjkmnpqrstuvwxyz]{12}$"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "default": {
+            "description": "An error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/apiErrorSchema"
+                }
+              }
+            }
+          }
+        },
+        "x-f0-permission": "keys:manage",
+        "x-f0-scopes": [],
+        "x-f0-audit": "user.enable"
+      }
+    },
+    "/api/v1/auth/users/{id}/sessions/end": {
+      "post": {
+        "operationId": "postAuthUsersByIdSessionsEnd",
+        "tags": [
+          "auth"
+        ],
+        "summary": "End a person’s sessions",
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^usr_[23456789abcdefghjkmnpqrstuvwxyz]{12}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ended": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "required": [
+                    "ended"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/apiErrorSchema"
+                }
+              }
+            }
+          }
+        },
+        "x-f0-permission": "keys:manage",
+        "x-f0-scopes": [],
+        "x-f0-audit": "user.sessions_end"
       }
     },
     "/api/v1/breadcrumbs": {
@@ -8265,6 +8751,16 @@
                 "schema": {
                   "type": "object",
                   "properties": {
+                    "achillesUrl": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
                     "geoipEnabled": {
                       "type": "boolean"
                     },

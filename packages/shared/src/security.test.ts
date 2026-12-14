@@ -10,6 +10,12 @@ import {
   CAPTURED_CREDENTIAL_FIELDS,
   accessKeyCreateInputSchema,
   auditActionSchema,
+  auditActorKindSchema,
+  meResponseSchema,
+  authConfigResponseSchema,
+  signInErrorCodeSchema,
+  userIdParamsSchema,
+  userListResponseSchema,
   auditQuerySchema,
   CLOUD_AUDIT_ACTIONS,
   heartbeatSensorsSchema,
@@ -39,7 +45,7 @@ describe("vocabulary", () => {
   it("names the captured credential fields", () =>
     expect([...CAPTURED_CREDENTIAL_FIELDS]).toEqual(["password", "hashcat"]));
 
-  it("has 78 audit actions", () => expect(auditActionSchema.options).toHaveLength(78));
+  it("has 82 audit actions", () => expect(auditActionSchema.options).toHaveLength(82));
 
   it("ends the audit actions with the approval, group and enrolment-token actions", () =>
     expect(auditActionSchema.options.slice(-8)).toEqual([
@@ -219,5 +225,48 @@ describe("placeholder secrets", () => {
     // Only a value that begins with the placeholder: one that merely holds it is someone's own.
     expect(placeholderSecretRefusal({ F0_ADMIN_TOKEN: "do-not-change-me" }, NAMES)).toBeNull();
     expect(placeholderSecretRefusal({ F0_OTHER: "change-me" }, NAMES)).toBeNull();
+  });
+});
+
+describe("provider sign-in", () => {
+  it("recognises users in sessions and audit records", () => {
+    expect(meResponseSchema.shape.kind.parse("user")).toBe("user");
+    expect(auditActorKindSchema.parse("user")).toBe("user");
+  });
+
+  it.each(["user.list", "user.disable", "user.enable", "user.sessions_end"])("audits %s", action => {
+    expect(auditActionSchema.parse(action)).toBe(action);
+  });
+
+  it("limits sign-in errors to the fixed codes", () => {
+    expect(signInErrorCodeSchema.options).toEqual([
+      "provider_error", "expired", "no_role", "disabled", "step_up_stale", "step_up_mismatch",
+    ]);
+  });
+
+  it("requires twelve lowercase id characters after usr_", () => {
+    const id = "usr_23456789abcd";
+    expect(userIdParamsSchema.parse({ id })).toEqual({ id });
+    for (const bad of ["usr_23456789abcD", id + "e"]) {
+      expect(userIdParamsSchema.safeParse({ id: bad }).success).toBe(false);
+    }
+  });
+
+  it("bounds the provider name", () => {
+    const config = (size: number) => ({
+      oidc: { enabled: true, providerName: "p".repeat(size) }, keySignIn: false,
+    });
+    expect(authConfigResponseSchema.parse(config(64))).toEqual(config(64));
+    expect(authConfigResponseSchema.safeParse(config(65)).success).toBe(false);
+  });
+
+  it("limits the People list and omits identity fields", () => {
+    const row = {
+      id: "usr_23456789abcd", email: null, name: null, role: "viewer",
+      disabledAt: null, createdAt: new Date(0).toISOString(), lastSignInAt: null,
+    };
+    const users = Array(500).fill({ ...row, issuer: "https://example.com", subject: "1" });
+    expect(userListResponseSchema.parse({ users }).users[0]).toEqual(row);
+    expect(userListResponseSchema.safeParse({ users: [...users, row] }).success).toBe(false);
   });
 });

@@ -389,6 +389,7 @@ export const serverCapabilitiesSchema = z.object({
  * caller that may manage keys.
  */
 export const serverStatusSchema = z.object({
+  achillesUrl: z.string().nullable().optional(),
   geoipEnabled: z.boolean(),
   enrollmentConfigured: z.boolean(),
   alertThrottlePerMinute: z.number(),

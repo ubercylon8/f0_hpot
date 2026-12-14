@@ -665,7 +665,13 @@ a client must tolerate them.
 
 ### Console sessions
 
-The console exchanges a key for a session at sign-in and never keeps the
+With OIDC configured, the browser can start sign-in at
+`GET /api/v1/auth/oidc/login`. The callback verifies the grant, maps the
+role and opens a user session. See decisions 73 to 77 and [Single
+sign-on](docs/SSO.md). User sessions confirm at
+`GET /api/v1/auth/oidc/step-up` and cannot confirm with a key.
+
+For key sign-in, the console exchanges a key for a session and never keeps the
 key (`apps/api/src/sessions.ts`). The cookie is HttpOnly, so script in the
 page cannot read it, and `SameSite=Strict`; a cookie-authenticated write
 must also show it came from the console's own origin (`Sec-Fetch-Site:
@@ -681,7 +687,7 @@ secret declares `stepUp: true` (the incident reveal, the breadcrumb reveal,
 a cloud decoy's two downloads, and minting an access key, since a new key
 is a bearer that reveals without being asked; and opening an agent's
 re-enrollment window and approving an agent, since the agent's key then
-receives its breadcrumbs' files). The hook lets a session
+receives its breadcrumbs' files). The hook lets a key session
 through only within 5 minutes of confirming its key, at sign-in or with
 `POST /api/v1/auth/step-up`, which takes the very key the session was
 opened with; otherwise it answers `401 step_up_required` and the console
@@ -1407,6 +1413,27 @@ the reason, so that it is changed on purpose or not at all.
     `cloud_token_in_use`). Postgres would also change every transaction
     that better-sqlite3 runs synchronously (ingest, the outbox, the
     vault), the backup (decision 67) and the install.
+
+73. **Read the current person on each request.** A session lasts 12 hours.
+    Without refresh tokens, removal at the provider can take that long to
+    take effect. Local disable ends sessions immediately. Identity is the
+    issuer and subject pair, even when two accounts share an email.
+74. **Keep sign-in transactions on the server.** A hashed random ID names
+    a single-use row for ten minutes. The PKCE verifier stays in the cookie.
+    At 10,000 rows, a distributed flood can evict sign-ins in progress.
+    Existing sessions and bearer access continue working. If this becomes
+    a problem, revisit sealed cookies and their key management.
+75. **Only the transaction cookie uses SameSite=Lax.** It must accompany
+    the provider's return navigation. The session stays Strict. Step-up
+    uses the session hash saved before the redirect and checks the same
+    identity and a fresh authentication time before confirming it.
+76. **Access-key sign-in defaults off with OIDC.** This directs people to
+    named sessions while keeping bearer automation and emergency access
+    with the environment admin token available during an outage.
+77. **Use a single mapped role.** Choose the first match in the order
+    admin, operator, analyst, viewer. Roles are not nested. Combining them
+    would give an operator with an analyst mapping the power to reveal
+    captured credentials. An unmapped sign-in ends existing sessions.
 
 ## Where to look
 

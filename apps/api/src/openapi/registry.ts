@@ -4,6 +4,12 @@
  */
 import { z } from "zod";
 import {
+  authConfigResponseSchema,
+  endUserSessionsResponseSchema,
+  userListResponseSchema,
+  userIdParamsSchema,
+  oidcBeginQuerySchema,
+  oidcCallbackQuerySchema,
   accessKeyCreatedSchema,
   accessKeyCreateInputSchema,
   accessKeyRowSchema,
@@ -146,7 +152,7 @@ import {
  * gateway).
  */
 
-export const ANSWER_STATUSES = [200, 201, 202, 204] as const;
+export const ANSWER_STATUSES = [200, 201, 202, 204, 302] as const;
 export type AnswerStatus = (typeof ANSWER_STATUSES)[number];
 
 export interface ApiRoute {
@@ -159,7 +165,7 @@ export interface ApiRoute {
   params?: z.ZodObject;
   query?: z.ZodType;
   body?: z.ZodType;
-  /** Each 2xx status the route answers with its body's schema; null: no JSON body (204, a file). */
+  /** Each successful status the route answers with its body's schema; null: no JSON body (204, a file). */
   answers: Partial<Record<AnswerStatus, z.ZodType | null>>;
   /**
    * A scope `open` route only: the credential its handler checks itself
@@ -184,6 +190,14 @@ const DECOY_FILE_RULES =
 
 export const API_ROUTES: readonly ApiRoute[] = [
   // ---- auth --------------------------------------------------------------
+  { method: "GET", path: `${API}/auth/users`, tag: "auth", summary: "List up to 500 people by latest sign-in", answers: { 200: userListResponseSchema } },
+  { method: "POST", path: `${API}/auth/users/:id/disable`, tag: "auth", summary: "Disable another person and end their sessions", params: userIdParamsSchema, answers: { 204: null } },
+  { method: "POST", path: `${API}/auth/users/:id/enable`, tag: "auth", summary: "Allow a person to sign in again", params: userIdParamsSchema, answers: { 204: null } },
+  { method: "POST", path: `${API}/auth/users/:id/sessions/end`, tag: "auth", summary: "End a person’s sessions", params: userIdParamsSchema, answers: { 200: endUserSessionsResponseSchema } },
+  { method: "GET", path: `${API}/auth/config`, tag: "auth", summary: "Public sign-in choices", answers: { 200: authConfigResponseSchema } },
+  { method: "GET", path: `${API}/auth/oidc/login`, tag: "auth", summary: "Start provider sign-in", query: oidcBeginQuerySchema, answers: { 302: null } },
+  { method: "GET", path: `${API}/auth/oidc/callback`, tag: "auth", summary: "Consume the sign-in transaction", query: oidcCallbackQuerySchema, answers: { 302: null } },
+  { method: "GET", path: `${API}/auth/oidc/step-up`, tag: "auth", summary: "Confirm the user session at the provider", credential: "session", query: oidcBeginQuerySchema, answers: { 302: null } },
   {
     method: "POST",
     path: `${API}/auth/login`,

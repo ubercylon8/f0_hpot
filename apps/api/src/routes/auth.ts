@@ -57,6 +57,10 @@ export function registerAuthRoutes(
         return reply.unauthorized("invalid key");
       };
       const parsed = consoleKeyBodySchema.safeParse(request.body);
+      if (!ctx.console.keySignIn && (!parsed.success || !ctx.adminToken || !secretEquals(parsed.data.key, ctx.adminToken))) {
+        // The 403 audit hook records this as auth.login_failed.
+        return reply.code(403).send({ error: "key_sign_in_disabled" });
+      }
       if (!parsed.success) return failed();
       // Only a console credential signs in: the gateway secret, an agent
       // key or an enrollment token is not one.
@@ -121,6 +125,7 @@ export function registerAuthRoutes(
         request.refusal = { principal: owner, reason: "cross_site", permission: null };
         return reply.code(403).send({ error: "cross_site" });
       }
+      if (owner.kind === "user") return reply.code(400).send({ error: "step_up_via_provider" });
       const parsed = consoleKeyBodySchema.safeParse(request.body);
       if (!parsed.success) return reply.badRequest("key: a string of 1 to 256 characters is required");
       if (!isOwnersKey(db, ctx, owner, parsed.data.key)) {
@@ -143,7 +148,7 @@ export function registerAuthRoutes(
 
   app.get("/api/v1/auth/me", { config: { permission: "read" } }, async (request, reply) => {
     const p = request.principal;
-    if (!p || p.role === null || (p.kind !== "key" && p.kind !== "env_admin" && p.kind !== "anonymous")) {
+    if (!p || p.role === null || (p.kind !== "user" && p.kind !== "key" && p.kind !== "env_admin" && p.kind !== "anonymous")) {
       return reply.unauthorized("authentication required");
     }
     const me: MeResponse = {
@@ -187,7 +192,7 @@ export function registerAuthRoutes(
         role,
         createdAt: new Date(t).toISOString(),
         expiresAt,
-        createdBy: request.principal?.label ?? null,
+        createdBy: request.principal?.kind === "user" ? request.principal.id : request.principal?.label ?? null,
       })
       .run();
     request.audit.target = { type: "key", id };

@@ -2,6 +2,7 @@
  * Copyright 2026 The f0_hpot Authors
  * SPDX-License-Identifier: Apache-2.0
  */
+import { createDb, migrate } from "./db/index.js";
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -482,5 +483,58 @@ describe("parseCookies", () => {
     expect(Object.keys(parsed)).toHaveLength(32);
     expect(parsed.c32).toBeUndefined();
     expect(Object.getPrototypeOf(parseCookies("__proto__=x"))).toBe(Object.prototype);
+  });
+});
+
+describe("session owner migration", () => {
+  it("keeps key and admin sessions and produces the fresh schema exactly once", () => {
+    const db = createDb(":memory:");
+    const fresh = createDb(":memory:");
+    migrate(db);
+    migrate(fresh);
+    const key = makeKey(db, "viewer");
+    db.run("DROP TABLE sessions");
+    db.run(`CREATE TABLE sessions (
+      id_hash TEXT PRIMARY KEY,
+      key_id TEXT REFERENCES api_keys(id) ON DELETE CASCADE,
+      admin_token_hash TEXT,
+      created_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      source_ip TEXT,
+      user_agent TEXT,
+      confirmed_at TEXT,
+      CONSTRAINT sessions_one_owner CHECK ((key_id IS NULL) <> (admin_token_hash IS NULL))
+    )`);
+    db.run("CREATE INDEX sessions_expires_idx ON sessions (expires_at)");
+    db.run(`INSERT INTO sessions VALUES
+      ('k','${key.id}',NULL,'start','end','127.0.0.1','browser','confirmed'),
+      ('a',NULL,'hash','start','end',NULL,NULL,NULL)`);
+    const rows = () => db.all("SELECT * FROM sessions ORDER BY id_hash");
+    const expected = rows().map(row => ({ ...(row as object), user_id: null }));
+    const ddl = (source: typeof db) => source.all(
+      "SELECT name, sql FROM sqlite_master WHERE tbl_name='sessions' ORDER BY name",
+    );
+    migrate(db);
+    expect(rows()).toEqual(expected);
+    expect(ddl(db)).toEqual(ddl(fresh));
+    expect(ddl(db)).toContainEqual(expect.objectContaining({ name: "sessions_expires_idx" }));
+    const version = db.get("PRAGMA schema_version");
+    migrate(db);
+    expect(db.get("PRAGMA schema_version")).toEqual(version);
+    expect(rows()).toEqual(expected);
+    for (const source of [db, fresh]) {
+      const id = makeKey(source, "viewer").id;
+      const insert = (owner: string) => source.run(
+        "INSERT INTO sessions(id_hash,created_at,expires_at,key_id,admin_token_hash) VALUES ('bad','a','b'," + owner + ")",
+      );
+      expect(() => insert("NULL,NULL")).toThrow(expect.objectContaining({
+        cause: expect.objectContaining({ message: expect.stringContaining("sessions_one_owner") }),
+      }));
+      expect(() => insert(`'${id}','hash'`)).toThrow(expect.objectContaining({
+        cause: expect.objectContaining({ message: expect.stringContaining("sessions_one_owner") }),
+      }));
+    }
+    db.delete(apiKeys).where(eq(apiKeys.id, key.id)).run();
+    expect(rows()).toEqual(expected.slice(0, 1));
   });
 });

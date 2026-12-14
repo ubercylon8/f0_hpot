@@ -203,6 +203,7 @@ export function makeAuthHook(
         break;
       case "key":
       case "env_admin":
+      case "user":
         if (access.permission === undefined || !principal.permissions.includes(access.permission)) {
           request.refusal = { principal, reason: "permission", permission: access.permission ?? null };
           return reply.code(403).send({ error: "forbidden", permission: access.permission ?? null });
@@ -221,7 +222,10 @@ export function makeAuthHook(
         // "sign in again", and signing in confirms the key too.)
         if (access.stepUp && principal.via === "session" && !recentlyConfirmed(principal.sessionConfirmedAt, t)) {
           request.refusal = { principal, reason: "step_up", permission: access.permission };
-          return reply.code(401).send(STEP_UP_REQUIRED);
+          return reply.code(401).send(principal.kind === "user" ? {
+            error: "step_up_required",
+            message: "Confirm with your identity provider to continue: this session last confirmed it more than 5 minutes ago.",
+          } : STEP_UP_REQUIRED);
         }
         break;
       default: {

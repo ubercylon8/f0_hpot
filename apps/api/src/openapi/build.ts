@@ -83,6 +83,7 @@ const STATUS_TEXT: Record<(typeof ANSWER_STATUSES)[number], string> = {
   201: "Created",
   202: "Accepted",
   204: "No Content",
+  302: "Found",
 };
 
 const isZod = (v: unknown): v is z.ZodType => typeof v === "object" && v !== null && "_zod" in v;

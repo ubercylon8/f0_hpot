@@ -24,7 +24,7 @@ Six parties meet at these boundaries:
 
 | Party | Reaches | Trusted with |
 |---|---|---|
-| Console users and integrations | The API through the console (Caddy), or the MCP server | What their access key's role allows; nothing else |
+| Console users and integrations | The API through the console (Caddy), or the MCP server | What their role allows |
 | The gateway (`apps/gateway`) | The internet on ports 80, 53/udp and an SMTP port; the API on its internal routes | Forwarding candidate events and reading token artifacts, with `F0_INTERNAL_SECRET`. It decides nothing: the API judges every event |
 | Caddy (the compose `console` service) | The internet on `:443` and, in the private console mode, loopback `:8080` (see below); the API and the gateway inside the compose network | Terminating TLS and proxying: the console and `/api/*` to the API, and with `import` token TLS the token domain to the gateway. It holds the console's certificate in the public console mode and the imported token certificate's key in `import` mode |
 | Agents (`agent/`) | The API: enroll, heartbeat, report | Reporting incidents for the tokens it was given, with its own key |
@@ -61,7 +61,8 @@ In the deployment that `deploy/install.mjs` builds:
   loopback address ([Agent trust](#agent-trust)). In the public console
   mode the console domain on `:443` serves `/api/*` to the internet, and
   agents anywhere reach the API there: the routes that authenticate in
-  their handler (sign-in, sign-out, enrollment, heartbeat) are open to
+  their handler (sign-in, sign-out, enrollment, heartbeat) and the public
+  sign-in configuration are open to
   anyone who can reach the address, and every other route sits behind
   its credential check.
 - The MCP server is not part of that deployment; its HTTP transport
@@ -77,7 +78,8 @@ Every request to the API resolves to at most one principal:
 | Principal | Credential | Allowed |
 |---|---|---|
 | Access key | `Authorization: Bearer f0k_<…>`; stored as a SHA-256 hash with a label, a role, an optional expiry and its creator | The routes its role allows |
-| Console session | Cookie `f0_session`, opened with an access key or the admin token | The role of the key it was opened with, read again on every request; a reveal, a new access key, an agent's re-enrollment window or an agent's approval only within 5 minutes of confirming that key ([step-up](#step-up-for-reveals)) |
+| OIDC user | Cookie `f0_session`, opened with a verified provider identity | The current local role while enabled. Sensitive actions require recent provider confirmation |
+| Key session | Cookie `f0_session`, opened with an access key or the admin token | The role of the key it was opened with, read again on every request; a reveal, a new access key, an agent's re-enrollment window or an agent's approval only within 5 minutes of confirming that key ([step-up](#step-up-for-reveals)) |
 | Environment admin | `F0_ADMIN_TOKEN`, as a bearer or to open a session | `admin` |
 | Gateway | `F0_INTERNAL_SECRET` as a bearer | The internal routes only: forwarding an event (one, or a batch on `POST /api/v1/incidents/batch`, which no other principal may use), reading a token's artifact |
 | Agent | Its agent key as a bearer, with its id in `x-agent-id` (in the body for the heartbeat) | Reporting incidents (`POST /api/v1/incidents`); its heartbeat route checks the key itself |
@@ -87,14 +89,14 @@ The four roles are fixed bundles of permissions (`packages/shared/src/security.t
 
 | Permission | What it allows | viewer | analyst | operator | admin |
 |---|---|:-:|:-:|:-:|:-:|
-| `read` | Every read-only route. Captured credentials are redacted, channel secrets masked, and a channel's URL cut to its scheme, host and port unless the role also has `channels:write`. Tokens' tags, owners and placements, known networks, suppressions, and agents' last heartbeat addresses (in the agent list and in incidents' source labels) are read with it | ✓ | ✓ | ✓ | ✓ |
+| `read` | Ordinary console reads. People and the audit log have separate permissions. Captured credentials are redacted, channel secrets masked, and a channel's URL cut to its scheme, host and port unless the role also has `channels:write`. Tokens' tags, owners and placements, known networks, suppressions, and agents' last heartbeat addresses (in the agent list and in incidents' source labels) are read with it | ✓ | ✓ | ✓ | ✓ |
 | `incidents:triage` | Acknowledge incidents and incident groups, write notes on either | | ✓ | ✓ | ✓ |
 | `credentials:reveal` | Reveal a captured credential ([below](#captured-credentials)) | | ✓ | | ✓ |
 | `tokens:write` | Create, change and delete tokens and their files, their tags, owner, placement and review date (tags on up to 1000 at once); clone a website; post an incident by hand | | | ✓ | ✓ |
 | `agents:write` | Sensors, deployments, rename and retire agents, approve or reject an agent waiting for approval, agent groups and their members, enrollment tokens and whether they hold agents for approval, view the bootstrap enrollment token, open a re-enrollment window | | | ✓ | ✓ |
 | `channels:write` | Alert channels, test sends, retrying a delivery; reading a channel's whole URL; known networks and suppressions | | | ✓ | ✓ |
 | `releases:write` | Build, sign and code-sign agent releases; release keys and signing certificates | | | | ✓ |
-| `keys:manage` | Create and revoke access keys (but not the last admin key, below) | | | | ✓ |
+| `keys:manage` | List and manage people and their sessions, create and revoke access keys (except the last admin key, below) | | | | ✓ |
 | `audit:read` | Read the audit log | | | | ✓ |
 
 The operator role cannot reveal credentials on purpose: the people who
@@ -241,6 +243,24 @@ text lead it to create tokens or tag them.
 
 ## Sessions and the cross-site rule
 
+[Single sign-on](SSO.md) adds an optional provider as a trust boundary.
+The API discovers the configured issuer and verifies authorization code
+grants with PKCE S256, state, nonce and ID-token signature checks. Only
+the public sign-in choices appear in `GET /api/v1/auth/config`. The
+transaction cookie is HttpOnly and SameSite=Lax for the callback. It
+carries a random ID and the verifier. The server stores the hashed ID,
+state, nonce, purpose, return path, optional session hash and times.
+Transactions expire after ten minutes. At 10,000 live rows, new ones
+evict the oldest. A distributed flood can interrupt sign-ins.
+
+A user session reads the local role and disabled state on each request.
+A new sign-in without a role ends the person's sessions. Provider removal
+alone can take 12 hours to take effect. Disable the person locally for
+immediate revocation. Step-up requires the same issuer and subject and an
+authentication time from 300 seconds ago to 60 seconds ahead. The API
+omits query strings from request logs. Configure upstream logs to omit
+callback queries and cookies as well.
+
 The console never stores a key. Signing in (`POST /api/v1/auth/login`,
 10 attempts a minute per address) exchanges an access key or the admin
 token for a session:
@@ -251,8 +271,7 @@ token for a session:
   `X-Forwarded-Proto`, believed only from an address in
   `F0_TRUSTED_PROXIES`. The private console (plain HTTP on loopback,
   reached through an SSH tunnel) therefore gets no `Secure` attribute.
-- The server stores only the SHA-256 of the session id, with the key it
-  belongs to, its times, the address and the user agent.
+- The server stores only the SHA-256 of the session id, with its owner, its times, the address and the user agent.
 - A session lasts 12 hours from sign-in, with no idle timeout (the console
   polls, so an idle timer would never fire).
 - The key is read on every request: its expiry and its revocation take
@@ -335,9 +354,8 @@ request can grow the table by more than that a row.
   token, or open mode's anonymous admin) makes to a route that needs a
   permission other than `read`, whatever the method, with its outcome;
   `POST /api/v1/incidents` writes its own rows instead (below);
-- every `403`, with the route, the method, the reason (missing permission
-  or cross-site) and the permission;
-- sign-in, failed sign-in (address only), sign-out, key created, key
+- every `403`, including refusal of access-key sign-in when disabled;
+- sign-in, failed sign-in (including a fixed reason for OIDC), sign-out, key created, key
   revoked, and a use of an expired key (once an hour per key);
 - every credential reveal (the names revealed, never a value), every view
   of the bootstrap enrollment token, and every read of the audit log
@@ -346,7 +364,10 @@ request can grow the table by more than that a row.
   no value;
 - a channel edit, with the names of the config fields that changed (never
   a value) and whether the destination changed;
-- an incident posted by hand with a console key or the admin token;
+- user listing, disable, enable and ending sessions. Unmapped sign-in
+  details retain up to 256 characters each of issuer and subject locally.
+  The audit API exposes only the reason from these details.
+- an incident posted by hand with a user session, console key or the admin token;
 - an agent enrolled (with whether it waits for approval), an enrollment
   refused, an agent report refused (but for `403 agent_pending`, below),
   an agent approved or rejected (`agent.approve`, with its enrollment
@@ -1630,6 +1651,7 @@ in a minute across all routes is therefore the sum of the budgets, not
 |---|---|
 | Every route without a limit of its own | 300 |
 | `POST /api/v1/auth/login` (sign-in) | 10 |
+| OIDC login, callback and step-up (each) | 60 |
 | `POST /api/v1/auth/step-up` | 10 |
 | `POST /api/v1/agent/enroll` | 10 |
 | `POST /api/v1/agent-releases/build`, `/sign`, `/codesign`, `POST /api/v1/codesign-certs`: each | 10 (40 together) |
@@ -1956,7 +1978,7 @@ nobody assumes it is.
   subdomain plants a second `f0_session` cookie, the first one the browser
   sends wins.
 - **Failed sign-ins are bounded per address only.** Their audit rows come
-  from the sign-in limit of 10 a minute per address. In open mode the
+  from the per-address limits above. In open mode the
   key-creation route has no limit of its own beyond the general one.
 - **Incident searches are logged.** The `?q=` text of an incident search
   appears in the API's request log (it is the operator's own input).

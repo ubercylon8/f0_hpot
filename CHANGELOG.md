@@ -8,7 +8,11 @@ public release rather than reconstructing a history that predates it.
 
 ## [Unreleased]
 
-Security: every action is tied to a named access key with a role and
+Optional [OpenID Connect sign-in](docs/SSO.md) adds named users, claim-based
+roles, provider confirmation and audited APIs for disabling people and
+ending sessions.
+
+Security: actions are tied to a principal with a role and
 written to an audit log; the console holds a session, never a key; stored
 secrets and captured credentials are encrypted under a master key;
 captured credentials leave the API only through an audited reveal and
@@ -954,6 +958,12 @@ back.
     is found by typing part of its id, name, owner or placement (an
     Active Directory account by its account name). Pages poll only while
     their tab is shown, and read once at once when it is shown again.
+
+69. **Existing sessions survive the sessions table rebuild.** With default
+    settings, sign-in is unchanged until you set `F0_OIDC_ISSUER`. Enabling
+    it turns off console access-key sign-in by default. Bearer keys and the
+    environment admin token continue working. Check emergency access before
+    enabling OIDC and read [Single sign-on](docs/SSO.md).
 
 #### Encrypting secrets at rest
 
