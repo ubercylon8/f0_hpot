@@ -333,10 +333,11 @@ docker compose -f deploy/docker-compose.yml exec api f0-backup --keep 7
 - Before it reports success it opens the copy read-only and checks it:
   `PRAGMA integrity_check` must answer `ok`. It then prints the file's
   path, its size and the number of incidents in it. On any failure, and
-  when stopped by Ctrl-C, SIGTERM or SIGHUP, it removes what it wrote and
-  exits non-zero; the hidden `.f0-backup-*.tmp` files of a run killed
-  outright (SIGKILL, the container stopped under it) are removed by the
-  next run.
+  when stopped by Ctrl-C, SIGTERM or SIGHUP while it copies, it removes
+  what it wrote and exits non-zero; once the copy is taken, the check, the
+  naming and `--keep` run to their end. The hidden `.f0-backup-*.tmp`
+  files of a run killed outright (SIGKILL, the container stopped under it)
+  are removed by the next run.
 - It refuses to start when the volume has less free space than the
   database's size plus 10 % and 64 MiB (a file system that cannot report
   its free space gets a warning, and the backup is made).
@@ -344,8 +345,11 @@ docker compose -f deploy/docker-compose.yml exec api f0-backup --keep 7
   oldest timestamp-named backups (`f0_deception-<UTC time>.db`) beyond the
   newest N, the new copy among them and never removed. Files named with
   `--out` are never counted or removed, and nothing is removed when the
-  backup fails. A backup that cannot be removed is a warning, not a
-  failure: the new copy is written and verified.
+  backup fails. Nor is a backup modified less than a minute before the run
+  started, or since: it may be the new copy of a run that overlaps this
+  one (the nightly cron and a manual run), so two overlapping runs can
+  leave one backup too many, never none. A backup that cannot be removed
+  is a warning, not a failure: the new copy is written and verified.
 - It runs as the API's user (uid 1000, what `exec` uses), and refuses to
   run as root: do not add `-u 0`.
 - Each copy is as large as the database (see "Sizing" in

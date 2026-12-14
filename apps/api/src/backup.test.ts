@@ -17,6 +17,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
   writeSync,
 } from "node:fs";
@@ -535,6 +536,12 @@ describe("f0-backup", () => {
 
   // ------------------------------------------------------------ --keep
 
+  /** Back-date a file's modification time, as an earlier night's backup has. */
+  const aged = (file: string, hours = 24) => {
+    const at = new Date(Date.now() - hours * 3600_000);
+    utimesSync(file, at, at);
+  };
+
   function oldBackups(dir: string): { stamped: string[]; others: string[]; outside: string } {
     const b = backupsOf(dir);
     mkdirSync(b, { mode: 0o700 });
@@ -545,7 +552,10 @@ describe("f0-backup", () => {
       "f0_deception-20260104T000000Z.db",
       "f0_deception-20260105T000000Z.db",
     ];
-    for (const f of stamped) writeFileSync(path.join(b, f), f, { mode: 0o600 });
+    for (const f of stamped) {
+      writeFileSync(path.join(b, f), f, { mode: 0o600 });
+      aged(path.join(b, f));
+    }
     const outside = path.join(dir, "outside.db");
     writeFileSync(outside, "outside");
     // Not timestamp-named, or not regular files: never removed.
@@ -597,7 +607,10 @@ describe("f0-backup", () => {
     mkdirSync(b, { mode: 0o700 });
     // A clock set back, or files from one set ahead: these sort after the new copy.
     const future = ["f0_deception-20990101T000000Z.db", "f0_deception-20990102T000000Z.db", "f0_deception-20990103T000000Z.db"];
-    for (const f of future) writeFileSync(path.join(b, f), f, { mode: 0o600 });
+    for (const f of future) {
+      writeFileSync(path.join(b, f), f, { mode: 0o600 });
+      aged(path.join(b, f));
+    }
     const { io, out, err } = capture();
     expect(await main(["--keep", "2"], { F0_DB_PATH: dbPath }, io, { uid: 1000 })).toBe(0);
     expect(err).toEqual([]);
@@ -616,6 +629,75 @@ describe("f0-backup", () => {
     const left = filesIn(backupsOf(dir)).filter((f) => BACKUP_NAME.test(f) && lstatSync(path.join(backupsOf(dir), f)).isFile());
     expect(left).toHaveLength(1);
     expect(stamped).not.toContain(left[0]);
+  });
+
+  it("two overlapping --keep 1 runs never remove each other's new copy; an older backup still goes", async () => {
+    const { dir, dbPath } = seeded(2000, 500);
+    const b = backupsOf(dir);
+    mkdirSync(b, { mode: 0o700 });
+    const older = "f0_deception-20260101T000000Z.db";
+    writeFileSync(path.join(b, older), "older", { mode: 0o600 });
+    aged(path.join(b, older));
+    // Interleaved on one event loop: each yields between steps of its copy,
+    // so the second is still copying when the first prunes, and prunes after
+    // the first's copy has its name.
+    const [first, second] = await Promise.all([
+      createBackup({ dbPath, keep: 1, pagesPerStep: 8, now: new Date("2026-12-14T03:15:00Z") }),
+      createBackup({ dbPath, keep: 1, pagesPerStep: 16, now: new Date("2026-12-14T03:15:01Z") }),
+    ]);
+    expect(existsSync(first.path), "the first run's copy").toBe(true);
+    expect(existsSync(second.path), "the second run's copy").toBe(true);
+    expect(inspect(first.path).incidents).toBe(2000);
+    expect(inspect(second.path).incidents).toBe(2000);
+    expect(filesIn(b)).toEqual([path.basename(first.path), path.basename(second.path)].sort());
+    expect([...first.removed, ...second.removed]).toEqual([older]);
+  });
+
+  it("a signal that arrives once the copy has its name neither removes it nor turns the run into a failure", async () => {
+    const { dir, dbPath } = seeded(50);
+    const { stamped } = oldBackups(dir);
+    // The child signals itself while --keep removes the first old backup.
+    const child = spawn(
+      process.execPath,
+      [
+        "--import",
+        "tsx",
+        "--input-type=module",
+        "-e",
+        `
+        import { rmSync } from "node:fs";
+        const { main } = await import("./src/backup.ts");
+        let signalled = false;
+        const code = await main(["--keep", "1"], { F0_DB_PATH: process.argv[1] }, {
+          out: (l) => process.stdout.write(l + "\\n"),
+          err: (l) => process.stderr.write(l + "\\n"),
+        }, {
+          uid: 1000,
+          signals: true,
+          removeFile: (file) => {
+            if (!signalled) { signalled = true; process.kill(process.pid, "SIGTERM"); }
+            rmSync(file);
+          },
+        });
+        process.exitCode = code;
+        `,
+        dbPath,
+      ],
+      { cwd: apiDir, stdio: ["ignore", "pipe", "pipe"] },
+    );
+    children.push(child);
+    let stdout = "";
+    let stderr = "";
+    child.stdout?.on("data", (c: Buffer) => (stdout += c.toString()));
+    child.stderr?.on("data", (c: Buffer) => (stderr += c.toString()));
+    const code = await new Promise<number | null>((resolve) => child.once("exit", (c) => resolve(c)));
+    expect(stderr).not.toMatch(/partial copy was removed/);
+    expect(code, stderr).toBe(0);
+    const written = /Backup written to (.+)$/m.exec(stdout)?.[1] ?? "";
+    expect(existsSync(written), stdout).toBe(true);
+    expect(inspect(written).incidents).toBe(50);
+    // --keep ran to its end.
+    expect(filesIn(backupsOf(dir)).filter((f) => stamped.includes(f))).toEqual([]);
   });
 
   it("--keep: a backup another run removed first is no error, and any other failure to remove is a warning, not a failed backup", async () => {

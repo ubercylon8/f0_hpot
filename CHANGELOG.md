@@ -1522,9 +1522,10 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   upgrade note 65): an online backup from one held read snapshot,
   written under `<data dir>/backups/` only (`0700`, `0600`), verified with
   `integrity_check` before it reports, `--out <name>` and `--keep <N>`
-  (1 to 365, timestamp-named backups only, after a verified copy), a
-  free-space check, and nothing left behind on a failure, a signal or a
-  killed run.
+  (1 to 365, timestamp-named backups only, after a verified copy, never
+  one written since the run started, so overlapping runs cannot remove
+  each other's new copy), a free-space check, and nothing left behind on
+  a failure, a signal during the copy or a killed run.
 - **A healthcheck for the API's container** (upgrade note 66):
   `GET /api/v1/status` without a key, alive below 500.
 - **`GET /api/v1/breadcrumbs/counts`** (`read`): each agent's breadcrumbs

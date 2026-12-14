@@ -40,11 +40,13 @@ import Database from "better-sqlite3";
  * (rollback journal, so no -wal file belongs to it), opened read-only and
  * checked (`PRAGMA integrity_check` must answer exactly `ok`, and the
  * incidents are counted), and only then given its name, never replacing a
- * file. On any failure, and on SIGINT, SIGTERM or SIGHUP, it removes what it
- * wrote and exits non-zero; the temporary files of a run that could not
- * (SIGKILL, a container stopped under it) are removed by the next run. With
- * --keep, the oldest timestamp-named backups beyond N go once the new copy
- * is verified.
+ * file. On any failure, and on SIGINT, SIGTERM or SIGHUP while it copies,
+ * it removes what it wrote and exits non-zero; once the copy is taken, the
+ * check, the naming and --keep run to their end. The temporary files of a
+ * run that could not clean up (SIGKILL, a container stopped under it) are
+ * removed by the next run. With --keep, the oldest timestamp-named backups
+ * beyond N go once the new copy is verified, never one written since the
+ * run started (an overlapping run's).
  *
  * It writes nowhere but that directory, never prints a configuration value
  * or anything read from the database other than the incident count, and
@@ -68,6 +70,14 @@ const TEMP_NAME = /^\.f0-backup-([1-9]\d{0,9})-[0-9a-f]+\.tmp(?:-journal|-wal|-s
 
 /** Free space the copy needs beyond the database's size: 10 %, plus this. */
 const SPACE_MARGIN_BYTES = 64 * 1024 * 1024;
+
+/**
+ * A timestamp-named backup modified this long before a run started, or
+ * later, is never removed by its --keep: it may be the new copy of a run
+ * that overlaps this one. The margin covers a file system whose clock is
+ * coarser than the process's (FAT keeps 2 s).
+ */
+export const KEEP_SPARES_NEWER_THAN_MS = 60_000;
 
 /** Signals that end a run after it removed its files. */
 const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
@@ -152,6 +162,7 @@ function removeQuietly(file: string): void {
   }
 }
 
+/** fsync a directory, best effort; never throws. */
 function syncDir(dir: string): void {
   let fd: number | undefined;
   try {
@@ -160,7 +171,11 @@ function syncDir(dir: string): void {
   } catch {
     // Not every file system lets a directory be synced; the file itself was.
   } finally {
-    if (fd !== undefined) closeSync(fd);
+    try {
+      if (fd !== undefined) closeSync(fd);
+    } catch {
+      // Nothing was written through this descriptor: nothing is lost with it.
+    }
   }
 }
 
@@ -260,24 +275,44 @@ function verify(file: string): number {
  * --keep: of the timestamp-named backups (regular files of `ownerUid` only)
  * other than `justMade`, the oldest beyond `keep` are removed. `justMade` is
  * never removed, whatever the clock said, and counts as one of the `keep`
- * when it is timestamp-named itself. A file already gone (another run
- * removed it) is no error; any other failure is a warning: the backup is
- * written either way.
+ * when it is timestamp-named itself. Nor is a backup modified since
+ * `startedAt` (less KEEP_SPARES_NEWER_THAN_MS): it may be the new copy of a
+ * run that overlaps this one, so two overlapping runs (a nightly
+ * `--keep 1` and a manual one) can only leave one backup too many, never
+ * none; the run that started last always keeps its own. A file already
+ * gone (another run removed it) is no error; any other failure, listing the
+ * directory included, is a warning: the backup is written either way.
  */
 function pruneTimestamped(
   dir: string,
   justMade: string,
   keep: number,
+  startedAt: number,
   ownerUid: number | undefined,
   removeFile: (file: string) => void,
 ): { removed: string[]; warnings: string[] } {
-  const others = readdirSync(dir)
-    .filter((name) => name !== justMade && BACKUP_NAME.test(name) && ownRegularFile(path.join(dir, name), ownerUid) !== undefined)
-    .sort();
-  const keepOthers = BACKUP_NAME.test(justMade) ? keep - 1 : keep;
-  const old = others.slice(0, Math.max(0, others.length - keepOthers));
   const removed: string[] = [];
   const warnings: string[] = [];
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch (err) {
+    warnings.push(`warning: --keep could not list ${dir} (${message(err)}); nothing was removed, the new backup is written and verified`);
+    return { removed, warnings };
+  }
+  const candidates: string[] = [];
+  let spared = 0;
+  for (const name of names) {
+    if (name === justMade || !BACKUP_NAME.test(name)) continue;
+    const stat = ownRegularFile(path.join(dir, name), ownerUid);
+    if (stat === undefined) continue;
+    if (stat.mtimeMs >= startedAt - KEEP_SPARES_NEWER_THAN_MS) spared += 1;
+    else candidates.push(name);
+  }
+  candidates.sort();
+  // The spared ones count as kept: they are as new as this run's own.
+  const keepOthers = Math.max(0, (BACKUP_NAME.test(justMade) ? keep - 1 : keep) - spared);
+  const old = candidates.slice(0, Math.max(0, candidates.length - keepOthers));
   for (const name of old) {
     try {
       removeFile(path.join(dir, name));
@@ -296,6 +331,8 @@ export async function createBackup(opts: BackupOptions): Promise<BackupResult> {
   const dbPath = path.resolve(opts.dbPath);
   const pagesPerStep = opts.pagesPerStep ?? DEFAULT_PAGES_PER_STEP;
   const ownerUid = opts.ownerUid ?? process.getuid?.();
+  // Wall-clock, as file modification times are (not opts.now, which only names the copy).
+  const startedAt = Date.now();
   const statfs = opts.statfs ?? ((dir: string) => statfsSync(dir));
   const removeFile = opts.removeFile ?? ((file: string) => rmSync(file));
   const warnings: string[] = [];
@@ -309,7 +346,19 @@ export async function createBackup(opts: BackupOptions): Promise<BackupResult> {
   }
 
   const created: string[] = [];
+  // Set once the verified copy has its name: from then on a stop removes nothing.
+  let named: string | undefined;
+  // Node runs this from the event loop, so only while the copy itself runs
+  // (between its steps): what follows it (the check, the naming, --keep)
+  // is synchronous, and a signal that arrives meanwhile is taken by Node
+  // and dropped when the handlers are removed at the end. The run then
+  // finishes and reports as usual. `named` keeps the message true should
+  // that ever change.
   const onSignal = (signal: NodeJS.Signals) => {
+    if (named !== undefined) {
+      process.stderr.write(`f0-backup: stopped by ${signal} after the backup was written and verified (${named}); --keep may have stopped part-way\n`);
+      process.exit(0);
+    }
     for (const file of created) removeQuietly(file);
     process.stderr.write(`f0-backup: stopped by ${signal}; the partial copy was removed\n`);
     process.exit(128 + (osConstants.signals[signal] ?? 1));
@@ -409,18 +458,15 @@ export async function createBackup(opts: BackupOptions): Promise<BackupResult> {
       if ((err as NodeJS.ErrnoException).code === "EEXIST") throw new BackupError(`${target} exists: give another name with --out`);
       throw new BackupError(`cannot name the copy ${target} (it is given its name by a hard link): ${message(err)}`);
     }
+    named = target;
     removeQuietly(tmp);
     syncDir(dir);
     const result: BackupResult = { path: target, bytes: statSync(target).size, incidents, removed: [], warnings };
 
     if (opts.keep !== undefined) {
-      try {
-        const pruned = pruneTimestamped(dir, name, opts.keep, ownerUid, removeFile);
-        result.removed = pruned.removed;
-        warnings.push(...pruned.warnings);
-      } catch (err) {
-        warnings.push(`warning: --keep could not list ${dir} (${message(err)}); nothing was removed, the new backup is written and verified`);
-      }
+      const pruned = pruneTimestamped(dir, name, opts.keep, startedAt, ownerUid, removeFile);
+      result.removed = pruned.removed;
+      warnings.push(...pruned.warnings);
     }
     return result;
   } catch (err) {
