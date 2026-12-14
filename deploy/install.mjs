@@ -42,7 +42,8 @@ import {
 import { ANSWER_FIELDS, parseArgs, validateAnswers, validateOidc, oidcDefaults } from "./answers-lib.mjs";
 
 import { runUpgrade } from "./upgrade-lib.mjs";
-import { command, coldArchive, healthProbes } from "./operations-lib.mjs";
+import { runChecks, report } from "./doctor-lib.mjs";
+import { command, coldArchive, healthProbes, doctorIo } from "./operations-lib.mjs";
 
 const DEPLOY_DIR = fileURLToPath(new URL(".", import.meta.url));
 const REPO_ROOT = path.resolve(DEPLOY_DIR, "..");
@@ -398,8 +399,9 @@ function detectPublicIp() {
   return { ip: src?.[1] ?? "", iface: dev?.[1] ?? "" };
 }
 
+const publicResolver = "@8.8.8.8";
 function dig(query, type) {
-  return run("dig", ["+short", query, type, "@8.8.8.8"], { ignoreError: true });
+  return run("dig", ["+short", query, type, publicResolver], { ignoreError: true });
 }
 
 /** Query a specific server, returning only the given sections (e.g. +answer). */
@@ -1029,5 +1031,14 @@ async function main() {
   }
 }
 
-if (options.command === "upgrade") await upgrade();
+if (options.command === "doctor") {
+  const result = report(await runChecks(doctorIo(DEPLOY_DIR, (name, type, signal) =>
+    command(DEPLOY_DIR, "dig", ["+short", name, type, publicResolver], signal))));
+  if (options.json) console.log(JSON.stringify(result));
+  else {
+    for (const { state, id, detail } of result.checks) console.log(state, id, detail);
+    console.log(["pass", "warn", "fail"].map(state => result.checks.filter(c => c.state === state).length + " " + state).join(", "));
+  }
+  process.exitCode = result.ok ? 0 : 1;
+} else if (options.command === "upgrade") await upgrade();
 else await main();

@@ -4,6 +4,9 @@ import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { closeSync, constants, chmodSync, lstatSync, mkdirSync, openSync, unlinkSync } from "node:fs";
 import path from "node:path";
+import { readFile, stat, statfs } from "node:fs/promises";
+import { dnsRecords } from "./install-lib.mjs";
+
 
 export async function command(cwd, program, args, signal) {
   const { stdout } = await promisify(execFile)(program, args, { cwd, signal, killSignal: "SIGKILL" });
@@ -61,5 +64,53 @@ export function healthProbes(answers, token) {
         "probe." + tokenDomain, "@" + ip], signal);
       return /flags: [^;]*\baa\b/.test(out) && out.split("\n").some(line => line.trim().split(/\s+/).at(-1) === ip);
     },
+  };
+}
+
+export function doctorIo(dir, resolve) {
+  const docker = (signal, ...args) => command(dir, "docker", args, signal);
+  let status;
+  return {
+    read: signal => readFile(path.join(dir, ".env"), { encoding: "utf8", signal }),
+    mode: async () => (await stat(path.join(dir, ".env"))).mode & 0o7777,
+    disk: async () => {
+      const disk = await statfs(dir);
+      return disk.bavail * disk.bsize;
+    },
+    docker: async signal => {
+      await docker(signal, "info");
+      await docker(signal, "compose", "version");
+      return true;
+    },
+    services: async signal => {
+      status ??= docker(signal, "compose", "ps", "-a", "--format", "json");
+      const output = await status;
+      const rows = output.startsWith("[") ? JSON.parse(output) : output.split("\n").map(line => JSON.parse(line));
+      const service = name => rows.find(row => row.Service === name);
+      const init = service("init-perms");
+      return {
+        running: ["api", "gateway", "console"].every(name => service(name)?.State === "running") &&
+          init?.State === "exited" && init.ExitCode === 0,
+        healthy: service("api")?.Health === "healthy",
+      };
+    },
+    probe: (id, answers, token, signal) => healthProbes(answers, token)[id](signal),
+    delegation: async (answers, signal) => {
+      const records = await Promise.all(dnsRecords(answers).map(async ([type, name, value]) => {
+        const data = await resolve(name, type, signal);
+        return data.split("\n").some(line => line.split(/\s+/).at(-1).replace(/\.$/, "").toLowerCase() === value.toLowerCase());
+      }));
+      return records.every(Boolean);
+    },
+    discover: async (issuer, signal) => {
+      const url = new URL(issuer.replace(/\/$/, "") + "/.well-known/openid-configuration");
+      if (url.protocol !== "https:" && !(url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)))
+        throw new Error("invalid issuer");
+      const response = await fetch(url, { signal, redirect: "error" });
+      if (!response.ok) throw new Error("discovery failed");
+      return response.json();
+    },
+    recent: async signal => !!await docker(signal, "compose", "exec", "-T", "api", "find",
+      "/data/backups", "-maxdepth", "1", "-type", "f", "-name", "*.db", "-mtime", "-7", "-print", "-quit"),
   };
 }
