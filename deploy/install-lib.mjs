@@ -211,6 +211,18 @@ export const MASTER_KEY_VARS = ["F0_MASTER_KEY_FILE", "F0_MASTER_KEY_OLD", "F0_M
 
 /** Variables the installer owns; every other line of an .env is the operator's. */
 export const OWNED_ENV_VARS = [
+  "F0_CONSOLE_URL",
+  "F0_CONSOLE_KEY_SIGN_IN",
+  "F0_ACHILLES_URL",
+  "F0_OIDC_ISSUER",
+  "F0_OIDC_CLIENT_ID",
+  "F0_OIDC_CLIENT_SECRET",
+  "F0_OIDC_TOKEN_AUTH_METHOD",
+  "F0_OIDC_SCOPES",
+  "F0_OIDC_ROLE_CLAIM",
+  "F0_OIDC_ROLE_MAP",
+  "F0_OIDC_PROVIDER_NAME",
+
   "F0_TOKEN_DOMAINS",
   "F0_GATEWAY_ORIGIN",
   "F0_GATEWAY_IP",
@@ -348,7 +360,23 @@ export function buildEnv(existingText, answers, random) {
     }
   }
   const { values: secrets, generated, notes } = resolveSecrets(existing, random);
+  const o = answers.oidc;
+  // Compose expands dollar expressions in unquoted and double-quoted fields.
+  const literal = value => /^[a-zA-Z0-9_./:=,@+-]+$/.test(value) ? value : "'" + value.replaceAll("'", "\\'") + "'";
   const values = {
+    F0_CONSOLE_URL: answers.consoleMode === "public" ? "https://" + answers.consoleDomain : "http://127.0.0.1:8080",
+    ...(answers.achillesUrl ? { F0_ACHILLES_URL: literal(answers.achillesUrl) } : {}),
+    ...(o ? {
+      F0_OIDC_ISSUER: literal(o.issuer),
+      F0_OIDC_CLIENT_ID: literal(o.clientId),
+      F0_OIDC_TOKEN_AUTH_METHOD: literal(o.tokenAuthMethod),
+      F0_OIDC_SCOPES: literal(o.scopes),
+      F0_OIDC_ROLE_CLAIM: literal(o.roleClaim),
+      F0_OIDC_ROLE_MAP: literal(o.roleMap),
+      F0_OIDC_PROVIDER_NAME: literal(o.providerName),
+      ...(!composeEnvValue(existingText ?? "", "F0_OIDC_CLIENT_SECRET") ? { F0_OIDC_CLIENT_SECRET: literal(o.secret) } : {}),
+      F0_CONSOLE_KEY_SIGN_IN: existing?.F0_CONSOLE_KEY_SIGN_IN || "off",
+    } : {}),
     F0_TOKEN_DOMAINS: answers.tokenDomain,
     F0_GATEWAY_ORIGIN: `${answers.tlsMode === "http" ? "http" : "https"}://${answers.tokenDomain}`,
     F0_GATEWAY_IP: answers.ip,

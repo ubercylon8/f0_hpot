@@ -82,7 +82,8 @@ export function loadConsoleSettings(
   }
   const achillesUrl = validUrl(env.F0_ACHILLES_URL ?? "", "achilles")?.origin ?? null;
   if (env.F0_ACHILLES_URL && !achillesUrl) problems.push("F0_ACHILLES_URL must be an HTTPS origin");
-  const policy = env.F0_CONSOLE_KEY_SIGN_IN ?? (issuer ? "off" : "on");
+  // Compose passes an empty string for unset optional settings.
+  const policy = env.F0_CONSOLE_KEY_SIGN_IN || (issuer ? "off" : "on");
   if (policy !== "on" && policy !== "off") problems.push("F0_CONSOLE_KEY_SIGN_IN must be on or off");
 
   let oidc: OidcConfig | null = null;
@@ -105,13 +106,13 @@ export function loadConsoleSettings(
     } else if (!clientSecret?.trim()) {
       problems.push("F0_OIDC_CLIENT_SECRET or F0_OIDC_CLIENT_SECRET_FILE is required");
     }
-    const tokenAuthMethod = env.F0_OIDC_TOKEN_AUTH_METHOD ?? "basic";
+    const tokenAuthMethod = env.F0_OIDC_TOKEN_AUTH_METHOD || "basic";
     if (tokenAuthMethod !== "basic" && tokenAuthMethod !== "post") {
       problems.push("F0_OIDC_TOKEN_AUTH_METHOD must be basic or post");
     }
-    const scopes = (env.F0_OIDC_SCOPES ?? "openid profile email").trim().split(/\s+/);
+    const scopes = (env.F0_OIDC_SCOPES || "openid profile email").trim().split(/\s+/);
     if (!scopes.includes("openid")) problems.push("F0_OIDC_SCOPES must include openid");
-    const roleClaim = (env.F0_OIDC_ROLE_CLAIM ?? "roles").trim();
+    const roleClaim = (env.F0_OIDC_ROLE_CLAIM || "roles").trim();
     if (!roleClaim) problems.push("F0_OIDC_ROLE_CLAIM must name a claim");
     let roleMap: ReadonlyMap<string, Role> | undefined;
     try {
@@ -119,7 +120,7 @@ export function loadConsoleSettings(
     } catch (err) {
       problems.push("F0_OIDC_ROLE_MAP " + (err as Error).message);
     }
-    const providerName = env.F0_OIDC_PROVIDER_NAME ?? "your organization";
+    const providerName = env.F0_OIDC_PROVIDER_NAME || "your organization";
     if (providerName.length > 64) problems.push("F0_OIDC_PROVIDER_NAME exceeds 64 characters");
     if (consoleUrl && clientId && clientSecret && roleMap &&
         (tokenAuthMethod === "basic" || tokenAuthMethod === "post")) {

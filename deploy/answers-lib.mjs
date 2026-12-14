@@ -1,9 +1,9 @@
 // Copyright 2026 The f0_hpot Authors
 // SPDX-License-Identifier: Apache-2.0
-import { statSync } from "node:fs";
+import { statSync, readFileSync } from "node:fs";
 import { TOKEN_TLS_MODES } from "./install-lib.mjs";
 
-const realIo = { exists: p => statSync(p, { throwIfNoEntry: false })?.isFile() };
+const realIo = { read: p => readFileSync(p, "utf8"), exists: p => statSync(p, { throwIfNoEntry: false })?.isFile() };
 const domain = v => /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/i.test(v) || "expected a valid domain";
 const pub = a => a.consoleMode === "public";
 const imported = a => a.tlsMode === "import";
@@ -17,6 +17,37 @@ const field = (name, rule, required = () => true, kind = "string", choices) => (
   },
 });
 const choice = (name, choices) => field(name, v => choices.includes(v) || "unsupported choice", undefined, "choice", choices);
+const validUrl = value => {
+  try {
+    const url = new URL(value);
+    return ["https:", "http:"].includes(url.protocol) && !url.username && !url.password || "expected a web URL";
+  } catch { return "expected a web URL"; }
+};
+export const oidcDefaults = {
+  roleClaim: "roles", providerName: "your organization", scopes: "openid profile email", tokenAuthMethod: "basic",
+};
+export function validateOidc(raw, io = realIo) {
+  const problems = [];
+  const oidc = { ...oidcDefaults, ...raw };
+  const fields = ["issuer", "clientId", "clientSecretFile", "roleMap", ...Object.keys(oidcDefaults)];
+  for (const key of Object.keys(raw)) if (!fields.includes(key)) problems.push("unknown oidc field");
+  for (const key of fields) {
+    const v = oidc[key];
+    if (typeof v !== "string" || !v.trim() || /[\r\n\0]/.test(v)) problems.push("oidc." + key + " must be a nonempty string");
+  }
+  if (oidc.issuer && validUrl(oidc.issuer) !== true) problems.push("oidc.issuer must be a URL");
+  if (typeof oidc.roleMap === "string" && !/(^|,)\s*(admin|operator|analyst|viewer)=[^,\s]/.test(oidc.roleMap))
+    problems.push("oidc.roleMap needs at least one role=value");
+  if (typeof oidc.clientSecretFile === "string" && oidc.clientSecretFile) {
+    try {
+      const secret = io.read(oidc.clientSecretFile).trim();
+      if (!secret || /[\r\n\0]/.test(secret)) throw new Error();
+      Object.defineProperty(oidc, "secret", { value: secret });
+    } catch { problems.push("oidc.clientSecretFile must hold a readable, nonempty single line"); }
+  }
+  return { oidc, problems };
+}
+
 export const ANSWER_FIELDS = [
   field("ip", v => /^(\d{1,3}\.){3}\d{1,3}$/.test(v) || "expected an IPv4 address"),
   field("tokenDomain", domain),
@@ -31,6 +62,8 @@ export const ANSWER_FIELDS = [
   field("geoip", () => true, () => false, "boolean"),
   field("buildBinaries", () => true, () => false, "boolean"),
   field("dnsWaitSeconds", v => Number.isInteger(v) && v >= 0 && v <= 3600 || "expected 0 to 3600 seconds", () => false, "number"),
+  field("oidc", v => !!v && !Array.isArray(v) || "expected an object", () => false, "object"),
+  field("achillesUrl", v => validUrl(v) === true && new URL(v).protocol === "https:" || "expected an HTTPS URL", () => false),
 ];
 
 export function validateAnswers(raw, io = realIo) {
@@ -48,6 +81,11 @@ export function validateAnswers(raw, io = realIo) {
     }
     const result = f.validate(value, answers, io);
     if (result !== true) problems.push(f.name + ": " + result);
+  }
+  if (answers.oidc && typeof answers.oidc === "object" && !Array.isArray(answers.oidc)) {
+    const result = validateOidc(answers.oidc, io);
+    problems.push(...result.problems);
+    answers.oidc = result.oidc;
   }
   if (!pub(answers)) Object.assign(answers, { consoleDomain: "localhost", acmeEmail: "" });
   return { answers, problems };

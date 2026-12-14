@@ -32,3 +32,31 @@ test("commands and flags", () => {
   for (const args of [["--answers"], ["--answers","--json"], ["--bad"], ["install","doctor"], ["upgrade","--dry-run"]])
     assert.throws(() => parseArgs(args), /Usage/);
 });
+
+const oidc = { issuer: "https://id.example.com", clientId: "console", clientSecretFile: "file", roleMap: "admin=manage" };
+const vars = ["F0_CONSOLE_URL", "F0_CONSOLE_KEY_SIGN_IN", "F0_ACHILLES_URL",
+  ...["ISSUER","CLIENT_ID","CLIENT_SECRET","TOKEN_AUTH_METHOD","SCOPES","ROLE_CLAIM","ROLE_MAP","PROVIDER_NAME"].map(k => "F0_OIDC_" + k)];
+test("OIDC settings survive reruns and do not disclose the trimmed file", () => {
+  const raw = { ...base, oidc, achillesUrl: "https://achilles.example.com" };
+  const { answers, problems } = validateAnswers(raw, { read: () => "  hidden$fixture\n" });
+  assert.deepEqual(problems, []);
+  const first = buildEnv(null, answers, () => "fixture");
+  const env = parseEnv(first.text);
+  for (const name of vars) assert.ok(env[name], name);
+  assert.equal(env.F0_CONSOLE_URL, "http://127.0.0.1:8080");
+  assert.equal(env.F0_CONSOLE_KEY_SIGN_IN, "off");
+  assert.equal(env.F0_OIDC_CLIENT_SECRET, "'hidden$fixture'");
+  assert.doesNotMatch(JSON.stringify(first.notes), /hidden/);
+  assert.equal(buildEnv(first.text, validateAnswers(base).answers, () => assert.fail()).text, first.text);
+  const second = validateAnswers(raw, { read: () => "replacement" });
+  assert.equal(buildEnv(first.text, second.answers, () => assert.fail()).text, first.text);
+});
+test("rejects malformed sign-in options together", () => {
+  const result = validateAnswers({ ...base, oidc: { ...oidc, clientId: "", issuer: "bad", roleMap: "x" },
+    achillesUrl: "bad" }, { read: () => "" });
+  assert.equal(result.problems.length, 5);
+});
+test("Compose supplies the API with all eleven variables", () => {
+  const api = readFileSync(new URL("docker-compose.yml", import.meta.url), "utf8").split("\n  api:\n")[1].split("\n  gateway:")[0];
+  for (const name of vars) assert.ok(api.includes(name + ": ${" + name + ":-}"), name);
+});

@@ -29,7 +29,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   guardEnv, plainOutput, waitForDns, dnsRecords, versionOf,
-  buildEnv,
+  buildEnv, composeEnvValue,
   ensureReadableByAll,
   initPermsPlaceArgs,
   placeFile,
@@ -39,7 +39,7 @@ import {
   writeEnvFile,
 } from "./install-lib.mjs";
 
-import { ANSWER_FIELDS, parseArgs, validateAnswers } from "./answers-lib.mjs";
+import { ANSWER_FIELDS, parseArgs, validateAnswers, validateOidc, oidcDefaults } from "./answers-lib.mjs";
 
 const DEPLOY_DIR = fileURLToPath(new URL(".", import.meta.url));
 const REPO_ROOT = path.resolve(DEPLOY_DIR, "..");
@@ -664,6 +664,18 @@ async function phaseQuestions() {
   answers.buildBinaries = which("go")
     ? await confirm("Build agent release binaries for all 5 platforms with Go?", true)
     : false;
+  if (await confirm("Sign people in through an OIDC provider?", false)) {
+    const raw = {};
+    for (const name of ["issuer", "clientId", "clientSecretFile", "roleMap", ...Object.keys(oidcDefaults)]) {
+      raw[name] = await prompt("OIDC " + name, { def: oidcDefaults[name] ?? "" });
+    }
+    const result = validateOidc(raw);
+    if (result.problems.length) throw new Error(result.problems.join("\n"));
+    answers.oidc = result.oidc;
+  }
+  answers.achillesUrl = await prompt("ProjectAchilles console URL (empty to skip)", {
+    validate: value => !value || validator("achillesUrl")(value),
+  });
 }
 
 function phaseSecrets() {
@@ -675,6 +687,8 @@ function phaseSecrets() {
   const existingText = existsSync(ENV_PATH) ? readFileSync(ENV_PATH, "utf8") : null;
   const { text, secrets, notes } = buildEnv(existingText, answers, (n) => randomBytes(n).toString("base64"));
   answers.secrets = secrets;
+  if (composeEnvValue(text, "F0_OIDC_ISSUER"))
+    answers.redirect = composeEnvValue(text, "F0_CONSOLE_URL") + "/api/v1/auth/oidc/callback";
   writeEnvFile(DEPLOY_DIR, text);
   sp.succeed(`.env written (${ENV_PATH}, mode 600)`);
   for (const note of notes) info(note);
@@ -897,6 +911,13 @@ async function phaseDeploy() {
     if (out.includes("authOpenMode")) sp.succeed("health: API answering");
     else {
       sp.fail("health: API did not answer");
+      const args = composeArgs(["logs", "--no-color", "--no-log-prefix", "--tail", "30", "api"]);
+      const logs = dockerSudo ? run("sudo", ["docker", ...args], { ignoreError: true }) : run("docker", args, { ignoreError: true });
+      for (const line of logs.split("\n").filter(Boolean)) {
+        // Log records can include headers and secrets. Forward only fixed startup diagnostics.
+        info(/^F0_[A-Z_]+ (must|is required|cannot|exceeds)/.test(line) && !/[{}]/.test(line)
+          ? line.split(" ")[0] + " configuration rejected" : "[API log redacted]");
+      }
       throw new Error("health check failed: api");
     }
   }
@@ -939,6 +960,7 @@ function phaseFinish() {
     "f0_hpot is live",
     [
       `${C.bold}console${C.reset}      ${consoleUrl}`,
+      ...(answers.redirect ? ["Register redirect URI " + answers.redirect] : []),
       ...(tunnelHint ? [tunnelHint] : []),
       "Read F0_ADMIN_TOKEN and F0_ENROLLMENT_TOKEN securely from deploy/.env.",
       "Manage additional access keys in Settings.",
@@ -972,6 +994,7 @@ async function main() {
     if (interactive) await phaseQuestions();
     phaseSecrets();
     if (DRY_RUN) {
+      if (answers.redirect) info("Register redirect URI " + answers.redirect);
       info("--dry-run: .env and Caddyfile ready. DNS and launch skipped.");
       return;
     }
