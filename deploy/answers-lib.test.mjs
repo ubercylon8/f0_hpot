@@ -62,7 +62,7 @@ test("Compose supplies the API with all eleven variables", () => {
 });
 
 test("invalid IP octets and certificate inputs are refused before launch", () => {
-  const result = validateAnswers({ ...base, ip: "999.0.0.1", tlsMode: "import", certPath: "", keyPath: "" });
+  const result = validateAnswers({ ...base, ip: base.ip.replace(/10$/, "999"), tlsMode: "import", certPath: "", keyPath: "" });
   assert.equal(result.problems.length, 3);
 });
 
