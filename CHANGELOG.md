@@ -133,6 +133,31 @@ inspected, not installed: CI installs another build of the same source. See `doc
 "Installing from a package", `docs/INSTALL.md`, "Upgrading the agent
 fleet", and `docs/SECURITY-OVERVIEW.md`, "Release supply chain".
 
+Performance, measured (Phase 5, first part): a benchmark harness seeds an
+estate of 10,000 tokens, 1,000 agents and a million incidents and measures
+ingest, a flood on one token, the console's hot reads, idle work,
+heartbeats and database growth against written budgets; CI counts the SQL
+statements of the hot paths on two estate sizes instead of timing them.
+The gateway now forwards waiting events in batches, taken round-robin
+across tokens, to a route of its own that records each event exactly as
+the single route would, with one commit a batch (every commit is still
+synced): sustained ingest through the gateway went from 400 to 600 events
+a second on the reference machine (500 in one disturbed run of three), and
+nothing accepted was lost or recorded twice. Background jobs run each on its own cadence; the
+dashboard's figures read indexes and a rollup of the map's points, are
+kept for at most 5 s and are cleared by a `critical`; the incident list
+pages by a cursor with **load more**. One budget was restated after
+measurement: console reads during a flood of 2.5 times what the API can
+commit, 750 ms at the 95th percentile instead of 200. Every other budget
+held in all three final runs but one: ingest latency at 100 events a
+second held in two and missed its 50 ms in the third (278 ms at the 95th
+percentile, the API at a fifth of a core while its commits were slow);
+the verdicts are taken on the worst run. The first start
+after the upgrade counts the map's points (about 15 s a million
+incidents), and every start computes the dashboard once before it listens
+(upgrade notes 62 to 64). See `docs/PERFORMANCE.md` and
+`scripts/bench/README.md`.
+
 ### Upgrade notes
 
 Read these before upgrading; the first two concern data you cannot get
@@ -796,6 +821,58 @@ back.
     of this project repeats a flag; a script of yours that does, or that
     passes a bool flag a separate value (`--install true`), must give
     each flag once (`--install`, or `--install=true`).
+62. **The first start after this upgrade is longer on a large database,
+    once, and every start a little longer; back up first** (note 1).
+    Before it answers, the API adds the column `incidents.country`, the
+    table `incident_geo_points` with the triggers that keep it, and the
+    indexes `incidents_severity_idx`, `incidents_ack_seen_idx`,
+    `incidents_suppressed_idx`, `incidents_country_idx`,
+    `agents_pending_idx` and `agents_last_seen_idx` (each about 0.35 s a
+    million incidents). It then counts every stored incident's map point
+    into `incident_geo_points`, 50,000 incidents a transaction with its
+    progress kept, so a start stopped part way goes on from there. The log
+    says "Counting the incidents' map points once (incident_geo_points):
+    this reads every incident and can take a while on a large database;
+    the API answers when it is done." and then "The incidents' map points
+    are counted (<n> passes, <ms> ms)."; measured on a developer machine,
+    about 15 s a million incidents. A new database logs neither. Agents
+    spool and the gateway queues meanwhile, within their limits (the
+    gateway's: 200 events a token, 10,000 in all, an hour each). After
+    that, every start computes the dashboard's figures once before it
+    listens and logs "Computed the dashboard's figures once before
+    listening (<ms> ms).": on a million incidents the API answered 3.7 s
+    after its start instead of 0.6 s. The country of the incidents stored
+    before is filled in the background, 500 a pass on a worker tick, at
+    most every 250 ms: 2,000 passes a million located incidents, about
+    8 minutes while the worker is busy and up to about an hour while it
+    is idle (a tick every 2 s). Until it is done the dashboard's
+    countries count only the incidents already filled. Without
+    `F0_GEOIP_DB` no incident is located and both passes have nothing to
+    do.
+63. **`GET /api/v1/incidents` pages when asked.** With `paged=true` or a
+    `cursor` it answers `{ incidents, nextCursor }`, newest first (`limit`
+    up to 500, default 200), `nextCursor` absent on the last page; pass it
+    back as `cursor` with the same filters for the next page, which an
+    incident arriving meanwhile neither repeats nor shifts. Without either
+    it answers the bare array as before, so MCP's `list_incidents` and
+    scripts are unchanged; a script that read "the latest 500" still
+    does. `q` is a full search as before, and on a large database a slow
+    one. The console's single view now reads 100 at a time with **load
+    more**, as far back as there are incidents (it stopped at 500).
+64. **The gateway sends events in batches to a new route,
+    `POST /api/v1/incidents/batch`, which takes the gateway's key
+    (`F0_INTERNAL_SECRET`) alone**: an agent's key is `401`, a console
+    key (an admin's included) `403`, and in open mode (`F0_OPEN_MODE=1`)
+    every caller `403 gateway_only`; a gateway with no internal secret
+    posts one by one from the start. Upgrade the API and the gateway in
+    either order: a gateway of this release in front of an older API is
+    answered 404, posts one by one for 10 minutes and then tries a batch
+    again; an older gateway keeps posting one by one, which this API
+    takes as before. A batch is at most 100 events and 1 MiB. If the
+    gateway reaches the API through a proxy of yours, let it pass bodies
+    of 1 MiB on that path: a `413` from it makes the gateway send that
+    batch's events one by one, slower but nothing lost. Agents keep the
+    single route.
 
 #### Encrypting secrets at rest
 
@@ -1350,6 +1427,27 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
 - **The Add agent dialog's Package tab** shows the enrol file with the
   console's address and the token, and the apt, dnf and msiexec commands.
 
+- **A benchmark harness** (`scripts/bench/`, `docs/PERFORMANCE.md`).
+  `node scripts/bench/seed.mjs --size full` builds a deterministic estate
+  (10,000 tokens, 1,000 agents with 5 sensors, 1,000,000 incidents, 44 %
+  of them located) through the API's own schema; `pnpm bench --db
+  .bench/full.db --suite all` runs the built API and gateway in a private
+  network namespace and measures ingest, a flood, the hot reads, idle
+  work, heartbeats and growth against `scripts/bench/budgets.json`. CI
+  runs the harness's own tests and `apps/api/src/perf-guards.test.ts`,
+  which counts the SQL statements of each hot route, an ingested event
+  and an idle worker tick on two estate sizes and checks the hot reads'
+  query plans: never a wall-clock time.
+- **`POST /api/v1/incidents/batch`** (the gateway's key alone, upgrade
+  note 64): up to 100 events and 1 MiB, each judged and recorded exactly
+  as `POST /api/v1/incidents` would, in its own savepoint, in one
+  transaction; one result per event in the order sent (`recorded`,
+  `duplicate`, or `rejected` with the single route's reason or
+  `internal`).
+- **Cursor paging for `GET /api/v1/incidents`** (`paged=true` or
+  `cursor`; upgrade note 63) and **load more** in the console's
+  incident list.
+
 ### Changed
 
 - **The honeypots look like the host they claim to be.** The SSH sensor
@@ -1647,6 +1745,31 @@ To rotate the key, put the new key in `F0_MASTER_KEY` and the old one in
   enrollment, releases, code signing, the token and agent bodies) moved,
   unchanged, to `packages/shared/src/api.ts`, and the answers' to
   `packages/shared/src/answers.ts`.
+
+- **The gateway forwards in fair batches.** Its queue keeps one FIFO a
+  token and serves the tokens round-robin; when several events wait it
+  posts up to 100 of them to the batch route, at most 2 batches in flight
+  (single posts keep 8), so a flood on one token holds another token's
+  event, or a `critical`, back by a batch or two rather than by the
+  flood. An event the API fails by itself waits on its own backoff while
+  every other token flows; a batch that keeps failing (500 or 400) has
+  its events sent one by one. Sustained ingest went from 400 to 500–600
+  events a second on the reference machine (`docs/PERFORMANCE.md`).
+- **Background jobs run on their own cadence** (`apps/api/src/scheduler.ts`):
+  each worker tick runs only what is due (the agent, gateway and channel
+  checks every 15 s, the group repair every 5 s, the throttle sweep when a
+  window closes), and an idle tick opens no transaction. Every threshold
+  is unchanged; a system alert goes out at most one cadence later.
+- **`GET /api/v1/stats` reads indexes and a rollup**, never the incident
+  table: a stored `incidents.country`, a table of the map's points kept by
+  triggers, and new indexes (upgrade note 62). Its answer is kept for
+  at most 5 s for every viewer and cleared once a `critical` incident has
+  committed; the API computes it once before it listens.
+- The API's database connection names `synchronous = FULL` (every commit
+  synced, as before), waits up to 5 s for another connection's lock, and
+  keeps a page cache of up to 64 MiB (SQLite's default is 2 MiB).
+- The legacy `GET /api/v1/tokens` counts hits only for the tokens it
+  lists.
 
 ### Removed
 

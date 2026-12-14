@@ -131,8 +131,13 @@ One event that can go goes to the single route (the lowest latency); when
 more can, up to 100 go in one batch, taken round-robin and measured as they
 are taken so the body stays under 1 MiB (an event too large for any batch
 goes alone, in its token's turn). Up to 8 posts are in flight, at most 2 of
-them batches: the API ingests a batch at a time on its one thread, so more
-in flight only lengthen the line a console read waits in. Per result: `recorded` and `duplicate` are
+them batches (`DEFAULT_MAX_BATCHES_IN_FLIGHT`): the API ingests a batch at a
+time on its one thread, so more in flight only lengthen the line a console
+read waits in. With 2 batches in flight nothing more is taken until one
+ends, unless the queue holds exactly one waiting event, which then goes
+alone. That count includes events parked on their own backoff, so at the
+cap a ready event (a `critical` among them) waits for a batch to end
+whenever any other event is in the queue, parked or not. Per result: `recorded` and `duplicate` are
 done, `rejected` is done whatever its code (as a 4xx on the single route),
 except `internal`; a result it cannot read is retried. An event the API
 failed by itself (an `internal` result, a 500 on the single route) waits out
@@ -336,7 +341,18 @@ committed, by either ingest route (after the commit, never inside the
 transaction or a savepoint that could still roll back). An acknowledge, a
 suppression or another incident shows within the 5 s. Computed, each figure
 reads an index, never the incident table (`apps/api/src/perf-guards.test.ts`
-checks the plans).
+checks the plans), and the map's points read a rollup,
+`incident_geo_points`: one count per point, kept by SQLite triggers on
+`incidents` (insert, delete, an update of `geo`), so a token's deletion and
+retention are counted (`apps/api/src/geo-points.ts`). A database from before
+the rollup is counted once, at the first start, before the API listens, in
+transactions of 50,000 incidents with its progress kept, logged at its start
+and end (about 15 s per million incidents). Every start then computes the
+figures once before it listens, so the first `GET /api/v1/stats` does not
+read its indexes from disk in the middle of an attack (a few seconds of
+start-up on a large database). `GET /api/v1/incidents` pages by a cursor
+when asked (`paged=true` or `cursor`: `{ incidents, nextCursor }`, keyset on
+`seen_at` and `id`), and answers the bare array otherwise.
 
 Alerting is an outbox with retries. The incident, the throttle decision and
 the alert (one delivery per enabled channel whose filter and throttle mode

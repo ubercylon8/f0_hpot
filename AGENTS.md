@@ -45,12 +45,12 @@ pnpm e2e                     # the pipeline, security, honeypots, breadcrumbs an
                              # an agent offline only after two missed beats (its suite waits).
                              # Run the stack without F0_MASTER_KEY (deploy/local-demo.env sets
                              # none): settings-ui's plaintext-mode check fails on an encrypted one.
-node scripts/e2e/pipeline.mjs   # outage, crash and burst checks of the alert pipeline;
+node scripts/e2e/pipeline.mjs   # outage, crash, burst and batched-flood checks of the alert pipeline;
                              # self-contained (own API, gateway and agent on free ports,
                              # temp DB); needs `pnpm build` and `make -C agent build` first.
                              # Its API, gateway and sensor listen on all interfaces while
                              # it runs; its own traffic stays on localhost
-node scripts/e2e/security.mjs   # the release's security claims, 13 checks (docs/SECURITY-OVERVIEW.md,
+node scripts/e2e/security.mjs   # the release's security claims, 15 checks (docs/SECURITY-OVERVIEW.md,
                              # "How to verify"); self-contained like the pipeline script: API with a
                              # run-time F0_MASTER_KEY, MCP over HTTP, a real agent (ssh, rdp), a local
                              # alert receiver; also needs the ssh client and Chromium. Its API and
@@ -260,3 +260,12 @@ F0_API_PORT=18443 npx vite   # in apps/web: console on http://localhost:5173; it
   agents never self-update; every enrolment over https or to loopback; the
   console's Package tab. Not exercised: real systemd, an arm64 install, the MSI
   outside CI's `windows-latest`, an apt/dnf repository
+- Performance, measured ✅ (Phase 5, first of two parts) a benchmark harness
+  and budgets (`scripts/bench/`, `docs/PERFORMANCE.md`), statement counts and
+  query plans guarded in CI (`perf-guards.test.ts`); the gateway's fair batches
+  (round-robin across tokens, at most 2 in flight) to the gateway-only
+  `POST /api/v1/incidents/batch`, one commit a batch, `synchronous` FULL; the
+  worker's jobs on their own cadence (`scheduler.ts`); `/stats` from indexes
+  and a map rollup kept by triggers, cached at most 5 s and cleared by a
+  `critical`; cursor paging of incidents. Left for the second part: the
+  agent's memory budget and an online backup
