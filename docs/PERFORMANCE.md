@@ -356,6 +356,8 @@ lifting it), on the API alone with no other load.
   5.4 % of the API's core. The heartbeat route allows 300 a minute per
   source address: the harness sends from 20 addresses of 50 agents each,
   and more than 300 agents behind one NAT address would be refused.
+  Measured again before and after the agent's and the heartbeat's costs
+  were cut: [Agent and heartbeat costs](#agent-and-heartbeat-costs-phase-5-second-pull-request-task-3).
 - **Growth**: 20,000 events through the gateway, all recorded. The
   incident's rows that stay (the incident, its share of the groups) took
   1,047 bytes each, indexes included (922 in the seeded estate, whose
@@ -923,3 +925,89 @@ Limit, from review M4: the rollup keys exact coordinates, as the GROUP BY
 did. With a city-level GeoIP database it holds one row per distinct
 point, possibly tens of thousands. The seeder's 480 points cannot show
 that cost.
+
+## Agent and heartbeat costs (Phase 5, second pull request, Task 3)
+
+**The agent's heartbeat answer.** The agent read the console's answer
+whole (`io.ReadAll` over the 8 MiB limit) and then decoded it. The
+heap's high-water while a 6 MiB answer with 16 decoy files of 256 KiB
+is read and decoded (`TestHeartbeatAnswerHeapHighWater`,
+`agent/internal/api/answer_test.go`; sampled with the collector at
+`GOGC=1`, the lowest of three runs), against the 6.35 MB the decoded
+answer holds:
+
+| path | high-water | × decoded |
+|---|---|---|
+| `io.ReadAll`, then `json.Unmarshal` (before) | 14.96 MB | 2.36 |
+| `json.NewDecoder` over the body | 15.72 MB | 2.48 |
+| `readAnswer`, length declared (after) | 12.62 MB | 1.99 |
+| `readAnswer`, length not declared (after) | 13.56 MB | 2.14 |
+
+A `json.Decoder` was the plan; it does worse. `encoding/json` (v1) reads
+the whole value into a buffer it grows by doubling before it decodes any
+of it, so the raw answer is held either way, and in a larger buffer.
+Streaming the value needs `encoding/json/v2`'s `jsontext` (behind
+`GOEXPERIMENT=jsonv2` in Go 1.27) or a parser of our own; neither was
+taken. With `json.Unmarshal` the floor is the answer's bytes beside what
+is decoded from them, about twice the decoded answer: `readAnswer`
+(`agent/internal/api/client.go`) reaches it when the answer declares its
+length (one buffer of that length), and comes within 8 % of it when it
+does not (64 KiB pieces joined once, where `io.ReadAll`'s pieces grow by
+half each time and the last may be mostly empty). Behind the Caddy of
+`deploy/` the answer is gzip-encoded and declares no length. The bytes
+read and the errors are `io.ReadAll`'s
+(`TestReadAnswerReadsWhatReadAllRead`), and the decoding is unchanged:
+an answer of exactly the limit is applied, one byte over is refused as
+before, and trailing bytes or an answer cut partway are refused with
+nothing applied (`TestHeartbeatReadsUpToTheLimitAndNoMore`).
+
+**The SSH shell's pipes and base64.** A pipeline now passes its stages'
+output through two buffers used in turn (a stage writes to the one whose
+reader has ended), each starting with room for its first stage's input
+and grown by doubling to at most 64 KiB, where every stage had a buffer
+of its own grown by `append`. `base64` decodes the input where it is
+(the decoder passes over line breaks itself; a copy only when `-i` drops
+something) and encodes 57 bytes into one 77-byte line at a time, where
+it copied the input to decode and built the whole encoding before
+cutting it. The output is byte for byte what it was
+(`TestShellBase64PrintsAsBefore`: lengths around the 57-byte and
+76-column boundaries, padding, garbage with and without `-i`, CR LF, an
+error partway). `BenchmarkShellBase64Chain` (`-benchmem`, five runs,
+medians; `cat` of ten `/proc/cpuinfo` through 14 stages):
+
+| | before | after |
+|---|---|---|
+| encode (`base64`, 14 stages) | 7,202,152 B/op, 16,795 allocs/op, 2.12 ms | 602,931 B/op, 866 allocs/op, 0.85 ms |
+| round trip (`base64` then `base64 -d`, 7 times) | 4,725,047 B/op, 6,615 allocs/op, 1.59 ms | 1,025,155 B/op, 938 allocs/op, 0.91 ms |
+
+`TestShellBase64ChainAllocatesLittle` holds both lines under 2 MiB of
+allocation in a session (7.3 and 4.8 MB before, 0.68 and 1.09 MB after).
+
+**Decoy file hashes on the API.** The hashes of the decoy files
+(`decoyHashes`, `apps/api/src/decoy-files.ts`) are kept in memory, so
+after a start the first listing and the first heartbeats read every
+served token file's content between them. A background job on the
+worker's ticks (`DecoyHashWarmUp`, scheduled in `server.ts`) now lists
+the tokens agents' sensors name as decoy files once, then measures 50 a
+tick until each has had its turn, and never runs again in that process;
+a token it has not reached is measured on demand, as before.
+`apps/api/src/decoy-cost.test.ts` checks that after a start and three
+passes over 120 such tokens, a listing and a heartbeat from an agent that
+holds its files read no file's content. Listing the tokens took 28 ms
+cold and 0.7 ms warm on the full estate (5,000 sensors, none naming a
+decoy file).
+
+**Heartbeats, full estate** (`--suite heartbeat`, 1,000 agents every
+60 s for 120 s; before: the build of `020de60`):
+
+| | before | after |
+|---|---|---|
+| beats, all `200` | 2,000 | 2,000 |
+| p50 / p95 / p99 | 4.1 / 5.5 / 7.4 ms | 4.1 / 5.9 / 7.2 ms |
+| API CPU | 5.8 % | 5.9 % |
+| API RSS at the end | 275 MiB | 280 MiB |
+
+The same within the spread: the estate holds no token files and its
+sensors name no decoy file (`scripts/bench/README.md`), so the suite does
+not exercise the warm-up, and the agent's side is not in it (the harness
+sends the heartbeats itself).

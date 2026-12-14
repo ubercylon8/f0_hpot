@@ -673,19 +673,30 @@ func (e *shellEnv) base64(args []string, x *shellIO) int {
 	}
 	data := inputs[0].data
 	if decode {
-		clean := make([]byte, 0, len(data))
+		// The decoder passes over line breaks itself, so the input is
+		// decoded where it is; it is copied, less what -i drops, only when
+		// -i drops something.
+		src, dirty := data, false
 		for _, c := range data {
 			switch {
-			case c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '+' || c == '/' || c == '=':
-				clean = append(clean, c)
-			case c == '\n' || c == '\r' || garbage:
+			case c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '+' || c == '/' || c == '=', c == '\n' || c == '\r':
+			case garbage:
+				dirty = true
 			default:
 				fmt.Fprint(x.err, "base64: invalid input\n")
 				return 1
 			}
 		}
-		out := make([]byte, base64.StdEncoding.DecodedLen(len(clean)))
-		n, err := base64.StdEncoding.Decode(out, clean)
+		if dirty {
+			src = make([]byte, 0, len(data))
+			for _, c := range data {
+				if c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '+' || c == '/' || c == '=' {
+					src = append(src, c)
+				}
+			}
+		}
+		out := make([]byte, base64.StdEncoding.DecodedLen(len(src)))
+		n, err := base64.StdEncoding.Decode(out, src)
 		_, _ = x.out.Write(out[:n])
 		if err != nil {
 			fmt.Fprint(x.err, "base64: invalid input\n")
@@ -693,13 +704,16 @@ func (e *shellEnv) base64(args []string, x *shellIO) int {
 		}
 		return 0
 	}
-	enc := base64.StdEncoding.EncodeToString(data)
-	for len(enc) > 76 {
-		fmt.Fprintln(x.out, enc[:76])
-		enc = enc[76:]
-	}
-	if enc != "" {
-		fmt.Fprintln(x.out, enc)
+	// Lines of 76 columns, each the encoding of 57 bytes, written as it is
+	// made.
+	var line [77]byte
+	for len(data) > 0 {
+		k := min(len(data), 57)
+		n := base64.StdEncoding.EncodedLen(k)
+		base64.StdEncoding.Encode(line[:n], data[:k])
+		line[n] = '\n'
+		_, _ = x.out.Write(line[:n+1])
+		data = data[k:]
 	}
 	return 0
 }

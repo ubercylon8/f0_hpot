@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
 import type Database from "better-sqlite3";
 import { eq } from "drizzle-orm";
+import { clearDecoyHashes, DECOY_WARM_CHUNK, hasCachedDecoyHash } from "./decoy-files.js";
 import { agentSensors, agents } from "./db/schema.js";
 import { newId } from "./ids.js";
 import { buildServer } from "./server.js";
@@ -118,5 +119,94 @@ describe("decoy token files shared by many agents", () => {
     expect(steady.every((f) => f.data === undefined)).toBe(true);
     expect(readsContent()).toEqual([]);
     expect(statements.filter((s) => /"token_files"/.test(s)).length).toBeLessThanOrEqual(FILES);
+  }, 120_000);
+
+  it("are measured after a start by a background pass, 50 tokens a pass, before a listing or a heartbeat asks", async () => {
+    process.env.F0_ADMIN_TOKEN = ADMIN;
+    process.env.F0_INTERNAL_SECRET = "i".repeat(24);
+    process.env.F0_ENROLLMENT_TOKEN = "e".repeat(24);
+    delete process.env.F0_OPEN_MODE;
+    const { app, db, scheduler } = buildServer({ dbPath: ":memory:" });
+    open.push(app);
+    await app.ready();
+    const admin = bearer(ADMIN);
+
+    // 120 tokens with a file, named by eight agents' shares of 15 files.
+    const TOKENS = 120;
+    const PER_AGENT = 15;
+    const tokens: string[] = [];
+    for (let i = 0; i < TOKENS; i++) {
+      const made = await app.inject({ method: "POST", url: "/api/v1/tokens", headers: admin, payload: { type: "custom_image", memo: "t" } });
+      expect(made.statusCode).toBe(201);
+      const id = made.json<{ id: string }>().id;
+      const res = await app.inject({
+        method: "POST",
+        url: `/api/v1/tokens/${id}/image`,
+        headers: admin,
+        payload: { data: randomBytes(512).toString("base64"), contentType: "image/png", filename: "p.png" },
+      });
+      expect(res.statusCode).toBe(200);
+      tokens.push(id);
+    }
+    const agentsMade: { agentId: string; agentKey: string }[] = [];
+    for (let a = 0; a < TOKENS / PER_AGENT; a++) {
+      const agent = await agentFixture(app, { admin });
+      const files = tokens.slice(a * PER_AGENT, (a + 1) * PER_AGENT).map((token_id, i) => ({ name: `p${i}.png`, token_id }));
+      const res = await putSensors(app, admin, agent.agentId, [{ kind: "smb", enabled: true, config: { share: "Finance", files } }]);
+      expect(res.statusCode).toBe(200);
+      agentsMade.push(agent);
+    }
+
+    // A start: nothing is kept (saving the sensors measured every file).
+    clearDecoyHashes();
+    expect(tokens.filter(hasCachedDecoyHash)).toEqual([]);
+
+    const client = (db as unknown as { $client: Database.Database }).$client;
+    const prepare = client.prepare.bind(client);
+    let statements: string[] = [];
+    client.prepare = ((sql: string) => {
+      statements.push(sql);
+      return prepare(sql);
+    }) as typeof client.prepare;
+    const readsContent = () =>
+      statements.filter((s) => s.includes('"token_files"') && /"data"/.test(s.replace(/octet_length\(("token_files"\.)?"data"\)/g, "")));
+
+    // Each worker tick's pass measures the next 50 tokens, then stops.
+    const warm = "decoy hash warm-up";
+    const passes = Math.ceil(TOKENS / DECOY_WARM_CHUNK);
+    for (let pass = 1; pass <= passes; pass++) {
+      expect(scheduler.run(Date.now())).toContain(warm);
+      expect(tokens.filter(hasCachedDecoyHash)).toHaveLength(Math.min(TOKENS, pass * DECOY_WARM_CHUNK));
+    }
+    expect(scheduler.run(Date.now())).not.toContain(warm);
+
+    // A listing then reads no file's content, nor does a heartbeat from an
+    // agent that holds its files.
+    statements = [];
+    const listed = await app.inject({ method: "GET", url: "/api/v1/agents", headers: admin });
+    expect(listed.statusCode).toBe(200);
+    expect(listed.json<unknown[]>()).toHaveLength(agentsMade.length);
+    expect(statements.filter((s) => s.includes('"token_files"')).length).toBeGreaterThan(0);
+    expect(readsContent()).toEqual([]);
+
+    const agent = agentsMade[0]!;
+    const holdsNone = await app.inject({
+      method: "POST",
+      url: "/api/v1/agent/heartbeat",
+      headers: bearer(agent.agentKey),
+      payload: { agent_id: agent.agentId, decoy_have: [] },
+    });
+    expect(holdsNone.statusCode).toBe(200);
+    const have = holdsNone.json<{ sensors: { config: { files: { sha256: string }[] } }[] }>().sensors[0]!.config.files.map((f) => f.sha256);
+    expect(have).toHaveLength(PER_AGENT);
+    statements = [];
+    const beat = await app.inject({
+      method: "POST",
+      url: "/api/v1/agent/heartbeat",
+      headers: bearer(agent.agentKey),
+      payload: { agent_id: agent.agentId, decoy_have: have },
+    });
+    expect(beat.statusCode).toBe(200);
+    expect(readsContent()).toEqual([]);
   }, 120_000);
 });

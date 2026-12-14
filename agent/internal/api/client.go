@@ -328,7 +328,7 @@ func (c *Client) Heartbeat(r HeartbeatReport) (HeartbeatAnswer, error) {
 		Approval            string       `json:"approval"`
 		Message             string       `json:"message"`
 	}
-	raw, err := io.ReadAll(io.LimitReader(res.Body, maxHeartbeatAnswer+1))
+	raw, err := readAnswer(res.Body, res.ContentLength, maxHeartbeatAnswer)
 	if err != nil {
 		return HeartbeatAnswer{}, fmt.Errorf("heartbeat: %w", err)
 	}
@@ -402,6 +402,58 @@ func (c *Client) Heartbeat(r HeartbeatReport) (HeartbeatAnswer, error) {
 		Removals:    readRemovals(out.Removals),
 		Approval:    out.Approval,
 	}, nil
+}
+
+// answerChunk is the size of the pieces readAnswer reads an answer of
+// undeclared length into.
+const answerChunk = 64 << 10
+
+// readAnswer reads body as io.ReadAll(io.LimitReader(body, limit+1)) does
+// (the same bytes, the same error) with less heap at its high-water. An
+// answer that declares its length within limit is read into one buffer of
+// that length and one byte more, where the end is seen; its whole length
+// is then held once, beside what is decoded from it. One that declares
+// none (a compressed or chunked answer) is read in pieces of answerChunk
+// bytes joined once at the end, where io.ReadAll's pieces grow by half
+// each time and the last may be mostly empty. A body longer than declared
+// goes on in pieces; one shorter is the transport's error, as before. A
+// json.Decoder would not do better: it holds the whole value in a buffer
+// it grows by doubling before it decodes any of it.
+func readAnswer(body io.Reader, declared, limit int64) ([]byte, error) {
+	r := io.LimitReader(body, limit+1)
+	size := int64(answerChunk)
+	if declared >= 0 && declared <= limit {
+		size = declared + 1
+	}
+	var pieces [][]byte
+	buf := make([]byte, 0, size)
+	for {
+		if len(buf) == cap(buf) {
+			pieces = append(pieces, buf)
+			buf = make([]byte, 0, answerChunk)
+		}
+		n, err := r.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	if len(pieces) == 0 {
+		return buf, nil
+	}
+	total := len(buf)
+	for _, p := range pieces {
+		total += len(p)
+	}
+	out := make([]byte, 0, total)
+	for i, p := range pieces {
+		out = append(out, p...)
+		pieces[i] = nil // each piece goes as soon as it is copied
+	}
+	return append(out, buf...), nil
 }
 
 // readRemovals is the removals of an answer the agent acts on: the first

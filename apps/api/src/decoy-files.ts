@@ -130,6 +130,81 @@ export function sweepDecoyHashes(db: DbOrTx, nowMs: number, force = false): void
   }
 }
 
+/** Drops every kept hash, as a start does (for tests). */
+export function clearDecoyHashes(): void {
+  decoyHashes.clear();
+}
+
+/** How many tokens one warm-up pass measures (DecoyHashWarmUp). */
+export const DECOY_WARM_CHUNK = 50;
+
+/**
+ * Fills decoyHashes after a start, so that the first listing and the first
+ * heartbeats do not read every decoy file's content between them: each
+ * `pass` (a worker tick, scheduler.ts) measures the next DECOY_WARM_CHUNK
+ * tokens an agent's sensor names as a decoy file (files[].token_id), as a
+ * listing would (tokenFacts: a token with no file, or not active, is
+ * passed over). The tokens are listed at the first pass; one named later
+ * was measured when its sensors were saved. Once every listed token has
+ * had its turn the warm-up is `done` and never runs again. A token whose
+ * file changes meanwhile, or one it has not reached, is measured on demand,
+ * as before. A pass that fails on a token goes on with the rest and then
+ * throws the first error (the scheduler logs it); the failed token is
+ * measured on demand.
+ */
+export class DecoyHashWarmUp {
+  private queue: string[] | null = null;
+  private next = 0;
+  private finished = false;
+
+  constructor(
+    private readonly db: DbOrTx,
+    private readonly sealer: Sealer,
+  ) {}
+
+  /** Every listed token has had its turn: no pass is due again. */
+  get done(): boolean {
+    return this.finished;
+  }
+
+  pass(): void {
+    if (this.finished) return;
+    this.queue ??= namedDecoyTokens(this.db);
+    const batch = this.queue.slice(this.next, this.next + DECOY_WARM_CHUNK);
+    this.next += batch.length;
+    if (this.next >= this.queue.length) {
+      this.finished = true;
+      this.queue = null;
+    }
+    let failed: unknown = null;
+    for (const tokenId of batch) {
+      if (decoyHashes.has(tokenId)) continue;
+      try {
+        tokenFacts(this.db, this.sealer, tokenId);
+      } catch (err) {
+        failed ??= err;
+      }
+    }
+    if (failed !== null) throw failed;
+  }
+}
+
+/** Every token an agent's sensor names as a decoy file, once each. A config SQLite cannot read as JSON names nothing. */
+function namedDecoyTokens(db: DbOrTx): string[] {
+  return db
+    .all<{ id: string }>(
+      // json_each is given NULL (no rows) for a config it cannot read, so
+      // no row of it can fail the query, whatever order SQLite takes.
+      sql`SELECT DISTINCT json_extract(f.value, '$.token_id') AS id
+          FROM ${agentSensors},
+            json_each(CASE WHEN json_valid(${agentSensors.config}) AND json_type(${agentSensors.config}, '$.files') = 'array'
+              THEN ${agentSensors.config} END, '$.files') AS f
+          WHERE f.type = 'object' AND json_type(f.value, '$.token_id') = 'text'
+          ORDER BY id`,
+    )
+    .map((r) => r.id);
+}
+
 /** Whether a hash is kept for a token's file (for tests). */
 export function hasCachedDecoyHash(tokenId: string): boolean {
   return decoyHashes.has(tokenId);

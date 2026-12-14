@@ -164,6 +164,8 @@ describe("each background job runs on its own cadence, not on every tick", () =>
     expect(ranAt.get("token review-due check")).toEqual([0]);
     // Nothing stored before the vault: done on the first tick, then never asked again.
     expect(ranAt.get("vault backfill")).toEqual([0]);
+    // No sensor names a decoy file: the warm-up is done on the first tick.
+    expect(ranAt.get("decoy hash warm-up")).toEqual([0]);
     // No throttle window is open: no sweep at all.
     expect(ranAt.get("pipeline sweep")).toBeUndefined();
   });

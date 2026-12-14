@@ -44,6 +44,7 @@ import { rekeyBreadcrumbs } from "./breadcrumbs/store.js";
 import { SEALED_COLUMNS, sealAllPlaintext, scrubIfPending, scrubPending } from "./sealed-columns.js";
 import { createGeoLookup, type GeoLookup } from "./geoip.js";
 import { backfillCountries, CountryBackfillRunner } from "./incident-country.js";
+import { DecoyHashWarmUp } from "./decoy-files.js";
 import { StatsCache } from "./stats-cache.js";
 import { closeDatabase, installShutdown } from "./shutdown.js";
 import { backfillVault } from "./vault.js";
@@ -375,6 +376,15 @@ export function buildServer(
   scheduler.every("channel health check", JOB_CADENCE_MS.channelHealth, (t) => health.check(t));
   // Every 10 minutes (the first tick after a start runs it).
   scheduler.every("token review-due check", REVIEW_CHECK_INTERVAL_MS, (t) => reviewDue.runIfDue(t));
+  // The decoy files' hashes, measured after a start 50 tokens a tick
+  // (decoy-files.ts) until every token a sensor names is done, so the first
+  // listing and heartbeats find them kept; then never again in this process.
+  const decoyWarmUp = new DecoyHashWarmUp(db, sealer);
+  scheduler.whenDue(
+    "decoy hash warm-up",
+    (t) => (decoyWarmUp.done ? Infinity : t),
+    () => decoyWarmUp.pass(),
+  );
   // Incidents whose group join failed at ingest, 500 a run; with none it is
   // one indexed read. A failed join asks for a run at the next tick.
   scheduler.every("incident group repair", JOB_CADENCE_MS.groupRepair, (t) => {
