@@ -1455,6 +1455,16 @@ the reason, so that it is changed on purpose or not at all.
     bounded checks concurrently and reports fixed messages so a command
     failure cannot disclose its environment.
 
+83. **Build the guides independently.** Docusaurus reads the same Markdown
+    as repository readers. A separate lockfile keeps site dependencies out
+    of product installs. CommonMark preserves the guides' syntax and a
+    local search index and bundled fonts keep readers' requests on site.
+84. **Separate checking from publishing.** CI checks links and anchors with
+    read-only access. The owner can run a manual workflow after enabling
+    Pages. Only its deployment job has Pages write and ID token permissions.
+    The build takes its origin and path from Pages so the same guides work
+    at a domain root and under a repository path.
+
 ## Where to look
 
 | Question | File |

@@ -74,7 +74,7 @@ name an existing, active token, or the whole sensor-set save is rejected
 with a 400 — the field exists so several sensors can deliberately share
 one token, not so you have to mint one by hand for every sensor.
 
-![The agents page: fleet status, sensor chips, release binaries and signing keys](img/console-agents.png)
+![The agents page: fleet status, release binaries and signing keys](img/console-agents.png)
 
 ## Enrollment
 
@@ -104,8 +104,9 @@ start. An agent that waits is listed under **Waiting for approval** on the
 Agents page, raises `agent_pending_approval`, and is given nothing until
 someone with `agents:write` approves it (see
 [Configuration delivery](#configuration-delivery-and-per-sensor-restarts)).
-Approving asks a console session to confirm its key, and, when the agent
-is delivered breadcrumbs, also needs `credentials:reveal`
+Approval requires a console session confirmed within the last five
+minutes. Confirm with the original key or [identity provider](SSO.md).
+When the agent has delivered breadcrumbs, approval also needs `credentials:reveal`
 (`403 breadcrumbs_delivered` otherwise), as allowing a re-enrollment
 does. Rejecting deletes the agent; its host keeps its files.
 

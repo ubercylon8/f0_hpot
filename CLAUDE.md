@@ -68,7 +68,14 @@ namespace run `node scripts/e2e/oidc.mjs` and then
 
 Keep `deploy/` dependency-free. The installer accepts `--answers`, checks
 the backup before rebuilding on `upgrade`, and runs read-only `doctor`
-checks. Run `node --test 'deploy/*.test.mjs'`. See `deploy/README.md`.
+checks. Run `node --test 'deploy/*.test.mjs'`. See `docs/OPERATIONS.md` for recovery
+and `deploy/README.md` for the Compose reference.
+
+## Guides
+
+Edit the Markdown in `docs/`. Use the standalone site commands in
+`AGENTS.md` to verify links, anchors and the search index. CI builds the
+site. Only the owner runs the manual Pages workflow.
 
 ## Non-negotiables (from AGENTS.md)
 

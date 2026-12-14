@@ -29,6 +29,10 @@ pnpm build                   # turbo build all
 pnpm test                    # turbo test all
 pnpm typecheck               # tsc --noEmit everywhere
 pnpm dev                     # parallel dev servers
+
+# Standalone guides. Skip dependency lifecycle scripts for this install only.
+pnpm_config_ignore_scripts=true pnpm --dir site --ignore-workspace install --frozen-lockfile
+pnpm --dir site --ignore-workspace build
 pnpm --filter @f0/deception-api openapi:write   # regenerate docs/openapi.json from the route registry
                              # (after a route or a shape it uses changes; a test fails until it is current)
 pnpm e2e                     # the pipeline, security, honeypots, breadcrumbs, cloud and OIDC checks first (self-contained, below), then
@@ -155,6 +159,8 @@ F0_API_PORT=18443 npx vite   # in apps/web: console on http://localhost:5173; it
 
 | Var | Used by | Default | Purpose |
 |---|---|---|---|
+| `F0_DOCS_URL` | site build | `https://example.com` | Origin supplied by Pages during a manual publish |
+| `F0_DOCS_BASE_URL` | site build | `/` | Base path supplied by Pages during a manual publish |
 | `F0_DB_PATH` | api | `./f0_deception.db` | SQLite file |
 | `F0_API_PORT` | api | `8443` | API listen port |
 | `F0_TOKEN_DOMAINS` | api, gateway | `tokens.example.com` | comma-separated base domains |
@@ -216,7 +222,7 @@ F0_API_PORT=18443 npx vite   # in apps/web: console on http://localhost:5173; it
 
 ## Roadmap snapshot
 
-- Phase 6, sign-in API ✅ Optional OIDC with role mapping, named audit actors, administrator controls and provider step-up (invariant 20). Console sign-in, provider confirmation, Settings → People and the optional f0_csv link are available. The installer supports JSON answers, OIDC, upgrade with verified backups and read-only doctor checks. CI builds images and exercises API health and backups.
+- Phase 6, sign-in API ✅ Optional OIDC with role mapping, named audit actors, administrator controls and provider step-up (invariant 20). Console sign-in, provider confirmation, Settings → People and the optional f0_csv link are available. The installer supports JSON answers, OIDC, upgrade with verified backups and read-only doctor checks. CI builds images and exercises API health and backups. The standalone guides build in CI with strict link and anchor checks. Publishing requires an owner-triggered Pages workflow.
 
 - P0-P2 ✅ scaffold · core tokens · alerts (webhook/email/syslog) + throttling
 - P3 ✅ word/excel/windows_folder/sql_injection (+ qr, email, sensitive_cmd)

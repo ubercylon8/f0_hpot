@@ -7,8 +7,9 @@ and **production** (public VPS with real DNS).
 
 ## Option A: Local test installation (recommended first)
 
-Everything runs on high ports; token triggers work from the same machine or
-your LAN. DNS and email tokens need extra steps noted below.
+Use an isolated test machine. The API and gateway listen on all interfaces
+and this example enables unauthenticated access. Keep the listeners off
+shared networks. DNS and email tokens need extra steps noted below.
 
 ### Prerequisites
 
@@ -245,11 +246,11 @@ Flag: `--dry-run` (writes `.env` + `Caddyfile`, stops before `compose up`).
 
 ### Unattended install
 
-Copy [the example answers](../deploy/answers.example.json), edit the JSON
+Copy [the example answers](https://github.com/ubercylon8/f0_hpot/blob/phase-6/deploy/answers.example.json), edit the JSON
 and run `node deploy/install.mjs --answers /path/to/answers.json`.
 Add `--dry-run` to write configuration without launching. The installer
 asks about optional OIDC and ProjectAchilles in interactive mode. See
-[all fields and exit codes](../deploy/README.md#unattended-install).
+[all fields and exit codes](OPERATIONS.md#unattended-install).
 Exit 3 means the stack launched with DNS records still outstanding.
 
 ### Upgrading
@@ -257,13 +258,13 @@ Exit 3 means the stack launched with DNS records still outstanding.
 Record the old revision and save the environment file securely. Check out
 the new release and run `node deploy/install.mjs upgrade`. It verifies a
 backup before rebuilding. Older images need a brief API stop for the cold
-copy. See [Upgrading](../deploy/README.md#upgrading) for manual recovery.
+copy. See [Upgrading](OPERATIONS.md#upgrading) for manual recovery.
 
 ### Checking an install
 
 Run `node deploy/install.mjs doctor` for read-only checks or add `--json`
 for automation. A failed check returns exit 1. See the
-[check list](../deploy/README.md#checking-an-install).
+[check list](OPERATIONS.md#checking-an-install).
 
 ### TLS: shipped, not something you add
 
@@ -356,9 +357,10 @@ child (gateway) answers instead.
   encrypted as `CHANGELOG.md`, "Encrypting secrets at rest", describes.
   Keep a copy of the key, and keep it out of the database backups: the API
   will not start without it, and a backup holding both protects nothing
-- [ ] Give each person and integration its own access key with the least
-  role that works, and an expiry; keep `F0_ADMIN_TOKEN` for recovery
-  (Settings → Security shows when it was last used)
+- [ ] Set up [single sign-on](SSO.md) for people or issue individual keys.
+  Give each integration a separate expiring [access key](API.md) with the
+  least privilege it needs. Keep `F0_ADMIN_TOKEN` for recovery.
+  **Settings → Security** shows when it was last used.
 - [ ] Decide how long to keep captured credentials, incidents and the audit
   log (`F0_CREDENTIAL_RETENTION_DAYS`, default 30;
   `F0_INCIDENT_RETENTION_DAYS`, default 0 = keep;
@@ -367,7 +369,7 @@ child (gateway) answers instead.
   start with `<variable> must be a whole number of days, 0 or more (0 keeps
   everything).` Take a backup before you turn incident retention on
   (`docker compose -f deploy/docker-compose.yml exec api f0-backup --out
-  before-retention.db`, see `deploy/README.md`, Operations): the
+  before-retention.db`, see [Backups](OPERATIONS.md#backups)): the
   settings are read when the API starts, so it takes a restart, and right
   after that start the sweep deletes every overdue incident, with its
   alerts and captured values, in one run. That cannot be undone
@@ -459,7 +461,7 @@ the file (with `--keep 7`, seven such copies).
   in 6.8 s with 90 MiB of memory (warm file cache, one run; [Sizing and backup](PERFORMANCE.md#sizing-and-backup-phase-5-part-2-task-4)). The
   copies stay on the same volume (`backups/` beside the database) until
   removed: plan room for as many as `--keep` keeps, and copy them off the
-  host (`deploy/README.md`, Backups). `f0-backup` refuses to start with
+  host ([Backups](OPERATIONS.md#backups)). `f0-backup` refuses to start with
   less free space than the database's size plus 10 % and 64 MiB.
 
 **Memory** ([Workers, heartbeats, growth](PERFORMANCE.md#workers-heartbeats-growth),

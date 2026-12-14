@@ -1,6 +1,6 @@
 # User Guide
 
-How to use f0_deception day-to-day: plant tokens, read alerts, run honeypots.
+Use f0_hpot to plant tokens, investigate incidents and run honeypots.
 
 ---
 
@@ -18,7 +18,7 @@ How to use f0_deception day-to-day: plant tokens, read alerts, run honeypots.
 | **Agent** | endpoint software running honeypot sensors + local canary detectors |
 | **Sensor** | one deception component on an agent (SSH, SMB, planted credential…) |
 | **Access key** | a named credential for a person or an integration, with a role and an optional expiry |
-| **Role** | what a key may do: `viewer`, `analyst`, `operator` or `admin` (see below) |
+| **Role** | what a person or key may do: `viewer`, `analyst`, `operator` or `admin` (see below) |
 
 **Golden rule:** every sensor references a *managed token id*, so all
 detections — network or agent-side — appear in the same incident feed and can
@@ -40,7 +40,7 @@ five minutes. The console takes you back to the page you left.
 disable their account immediately. Confirm by clicking the action again.
 **Enable** lets them sign in again. You cannot disable your own account.
 
-For key sign-in, open `http://<console-host>` and sign in with your access key (an
+For key sign-in, open the console URL printed by the installer and sign in with your access key (an
 administrator creates one for you on the Settings page; the first one can
 be made with `F0_ADMIN_TOKEN`). Signing in exchanges the key for a session
 that lasts 12 hours; the browser keeps only the session cookie, never the
@@ -84,7 +84,7 @@ asked.
   incidents by token type, top source IPs and countries, token
   leaderboard (the six tokens with the most hits, over every token), a
   live recent-incidents feed, and what needs attention (among it
-  "<n> agent(s) waiting for approval"). Its figures are computed at most
+  "`<n>` agent(s) waiting for approval"). Its figures are computed at most
   once every 5 seconds for every open console, so an acknowledge, a
   suppression or a non-critical hit can take up to 5 seconds (and the
   next poll) to show; a `critical` incident clears them at once. On a
@@ -130,7 +130,7 @@ asked.
   hours shows "quiet since". A group card shows the highest severity, the
   token, its latest incident, the source with its label, "N hits, M
   unacknowledged, K suppressed", its first and last time and any
-  "suppressed: <reason>" badges (at most three per group); click it for its
+  "suppressed: `<reason>`" badges (at most three per group); click it for its
   incidents (the 200 most recent) and its notes. **ack** on a card
   acknowledges what the API received up to the newest hit the card shows,
   and **ack n selected groups** does the same for the selected cards, up to
@@ -154,12 +154,12 @@ asked.
   the refresh reads the newest 250,000 incidents of a search again and
   keeps what it found further back.
   In the single view, select multiple unacknowledged incidents and
-  **ack selected** in one shot; click a row for the raw event JSON and
+  **ack n selected** in one shot; click a row for the raw event JSON and
   triage notes. A source address inside a known network carries the label
-  of the most specific one, "<label> (<network>)"; an address an
+  of the most specific one, "`<label>` (`<network>`)"; an address an
   enrolled agent's last heartbeat came from names that agent (up to five,
-  then "and N more"), and the tooltip reads "agent <host>: last heartbeat
-  from this address <time>". That says where the agent's heartbeat came
+  then "and N more"), and the tooltip reads "agent `<host>`: last heartbeat
+  from this address `<time>`". That says where the agent's heartbeat came
   from, not that the agent did anything: several hosts behind one NAT
   share an address, and an agent is named only if it was heard from in
   the last 7 days. The agent's address is the one the API sees, through
@@ -176,7 +176,7 @@ asked.
   An incident reported by an agent names the reporting host, with a link
   to it on the Agents page. A captured password or NTLM hash is not shown:
   the event says "password captured (N characters)", and an analyst or
-  admin can press **Reveal** to see the value (confirming the key first
+  admin can press **Reveal** to see the value (confirming your identity first
   when the session asks, above). Every reveal is recorded in
   the audit log. Copying a revealed value puts it on your clipboard, and
   the console does not clear it: when the value is hidden, it says the
@@ -193,7 +193,7 @@ asked.
   of some types, a start (empty for now, at most 30 days ahead), an end
   (required, at most 90 days after the start; quick picks of 1, 7, 30 and
   90 days) and a reason. While it is active, matching incidents are
-  recorded, grouped and shown with "suppressed: <reason>", count as
+  recorded, grouped and shown with "suppressed: `<reason>`", count as
   unacknowledged, and count in hit counts, but send no alert and no
   digest. A `critical` incident (a breadcrumb's password or a cloud key
   used) is never suppressed, so an intruder who uses a planted credential
@@ -329,8 +329,8 @@ asked.
   this agent's sensors since you opened them. Your edit is kept here:
   load the current sensors to start again from them." **Load current
   sensors** does that. An agent in a group lists the group's sensors
-  read-only under "From group <name>" (change them in the group), says
-  "Runs the sensors of group <name> beside its own", and offers **add to
+  read-only under "From group `<name>`" (change them in the group), says
+  "Runs the sensors of group `<name>` beside its own", and offers **add to
   group** or **remove from group** (its group sensors stop on that host;
   its own sensors stay). To reinstall an agent on
   a host that is still listed, open its drawer and choose **Allow
@@ -353,7 +353,7 @@ asked.
   stay on the host, and once the agent is retired no agent can remove
   them, so retire them first and wait until they show `retired` (one
   still `retiring` when the agent is retired becomes `orphaned`). Once
-  it is retired, the console says how many it left: "agent retired; <n>
+  it is retired, the console says how many it left: "agent retired; `<n>`
   breadcrumb file(s) left on its host: see Breadcrumbs".
   Uninstalling the agent on the host removes neither those files nor its
   state directory (`docs/AGENT-GUIDE.md`, "Retirement"). Release binaries and Ed25519 signing keys
@@ -417,15 +417,15 @@ asked.
   announced to the channels that took system alerts before the change
   (`channel_changed`); keep more than one channel with system alerts on,
   since the last one has nobody left to tell.
-- **Audit** (administrators) – who did what: every change made with an
-  access key or the admin token, every action refused for lack of
+- **Audit** (administrators) – who did what: changes made through a provider session,
+  access key or admin token, every action refused for lack of
   permission, sign-ins and failed sign-ins, credential
   reveals, agent enrollments and refused agent reports and enrollments,
   newest first, filtered by action, actor, outcome and time range.
-- **Settings** – **Access keys**: create one per person or integration
-  with a label, a role and an expiry in days (the key is shown once;
-  creating one asks you to confirm your own key when the session has not
-  for 5 minutes), see who created each and when it was last used, revoke. **Security**
+- **Settings** – **Access keys** shows who created each key and when it
+  was last used. Administrators can revoke keys and create new ones with
+  a label, role and optional expiry in days. Creation requires confirmation
+  within the last five minutes. Copy the key when shown. **Security**
   (administrators): whether stored secrets are encrypted at rest, with the
   steps to turn it on, whether the API runs in open mode, when
   `F0_ADMIN_TOKEN` was last used, and how long credentials, incidents and
@@ -435,7 +435,7 @@ asked.
 
 ![The tokens table: types, memos, hit counts and status](img/console-tokens.png)
 
-![The incident feed: severity, geo, captured evidence and triage notes](img/console-incidents.png)
+![Incident groups with severity, source address and unacknowledged hits](img/console-incidents.png)
 
 ### ATT&CK techniques
 
@@ -932,6 +932,9 @@ key only if you want it to create and tag tokens.
 
 ### The API for scripts (OpenAPI)
 
+See [API](API.md) for the permissions each role grants. In these examples,
+`F0` is the console origin and `F0_KEY` holds the script's bearer key.
+
 The API describes itself in an OpenAPI 3.1 document: every route, its
 parameters, request body and answers, and in `x-f0-permission`,
 `x-f0-scopes`, `x-f0-step-up` and `x-f0-audit` what it needs and what it
@@ -977,7 +980,7 @@ tagged `agent` (enrollment and heartbeat) and `internal` (the gateway's).
 6. A source you expect, such as a scheduled authorised scan, belongs on
    **Sources**: name its network as a known network, and, for the time the
    scan runs, add a suppression with the reason. Its incidents are still
-   recorded and shown, marked "suppressed: <reason>", and still need
+   recorded and shown, marked "suppressed: `<reason>`", and still need
    acknowledging, but page nobody; a `critical` one still does. Prefer a
    narrow network and a short window, and end the suppression when the
    scan is over.
