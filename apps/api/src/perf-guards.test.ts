@@ -14,7 +14,7 @@
  * on both estates. So each hot read's statements are also checked against
  * the plan SQLite gives them (EXPLAIN QUERY PLAN): none reads a table that
  * grows with the incidents without an index, or walks a whole index of one
- * unless ALLOWED_WALKS gives that route that walk and its reason.
+ * unless ALLOWED_WALKS gives that route's statement that walk and its reason.
  */
 import { writeFileSync } from "node:fs";
 import { Writable } from "node:stream";
@@ -133,32 +133,74 @@ const PLANNED: Record<string, string> = {
 /** Tables that grow with the incidents: a hot read never scans one without an index. */
 const GROWING = new Set(["incidents", "incident_groups", "incident_secrets", "alerts", "alert_deliveries", "alert_throttle", "audit_log", "cloud_event_keys"]);
 
+/** The incident list's columns, as the route selects them (none decides which index it walks). */
+const LIST = String.raw`select "incidents"\."id", .* from "incidents" inner join "tokens" on "incidents"\."token_id" = "tokens"\."id" left join "suppressions" on "suppressions"\."id" = "incidents"\."suppressed_by" `;
+const NEWEST_FIRST = String.raw`order by "incidents"\."seen_at" desc, "incidents"\."id" desc limit \?$`;
+
 /**
- * The walks through a whole index of a growing table that a hot read may
- * make, each with its reason. A walk stopped by the statement's LIMIT
- * (`bounded`) reads a page of rows, newest first, while the filter keeps
- * most of them; an aggregate reads every incident by design, once per
- * 5 s at most (GET /stats' cache, stats-cache.ts). Any other walk fails:
- * a filter that keeps few rows walks the whole index before the page is
- * full (as `suppressed=only` did on incidents_seen_idx, 217 ms on a
- * million incidents), so a new one is looked at before it is allowed.
+ * The walks through a whole index of a growing table that are allowed: one
+ * route, one statement (matched whole, so a LIMIT must be the statement's
+ * own, at its end, not a subquery's), one step of its plan, and the reason.
+ * Another statement of the same route making the same walk is flagged.
  */
-const ALLOWED_WALKS: { route: string; step: string; bounded: boolean; why: string }[] = [
-  { route: "GET /incidents", step: "SCAN incidents USING INDEX incidents_seen_idx", bounded: true, why: "the newest page, no filter" },
-  { route: "GET /incidents?suppressed=exclude", step: "SCAN incidents USING INDEX incidents_seen_idx", bounded: true, why: "the newest page; most incidents are not suppressed" },
-  { route: "GET /incidents?suppressed=only", step: "SCAN incidents USING INDEX incidents_suppressed_idx", bounded: true, why: "a partial index holding the suppressed incidents alone" },
-  { route: "GET /incident-groups", step: "SCAN incident_groups USING INDEX incident_groups_recent_idx", bounded: true, why: "the most recent page of groups" },
-  { route: "GET /stats", step: "SCAN incidents USING COVERING INDEX incidents_severity_idx", bounded: false, why: "incidents by severity: an aggregate" },
-  { route: "GET /stats", step: "SCAN incidents USING COVERING INDEX incidents_token_idx", bounded: false, why: "incidents by token: an aggregate" },
-  { route: "GET /stats", step: "SCAN incidents USING COVERING INDEX incidents_source_ip_idx", bounded: false, why: "the incidents' total: an aggregate" },
+const ALLOWED_WALKS: { route: string; statement: string; sql: RegExp; step: string; why: string }[] = [
+  {
+    route: "GET /incidents",
+    statement: "the newest page",
+    sql: new RegExp(`^${LIST}${NEWEST_FIRST}`),
+    step: "SCAN incidents USING INDEX incidents_seen_idx",
+    why: "stopped by its LIMIT",
+  },
+  {
+    route: "GET /incidents?suppressed=exclude",
+    statement: "the newest page of the unsuppressed",
+    sql: new RegExp(`^${LIST}where "incidents"\."suppressed_by" is null ${NEWEST_FIRST}`),
+    step: "SCAN incidents USING INDEX incidents_seen_idx",
+    why: "stopped by its LIMIT; most incidents are not suppressed",
+  },
+  {
+    route: "GET /incidents?suppressed=only",
+    statement: "the newest page of the suppressed",
+    sql: new RegExp(`^${LIST}where "incidents"\."suppressed_by" is not null ${NEWEST_FIRST}`),
+    step: "SCAN incidents USING INDEX incidents_suppressed_idx",
+    why: "a partial index holding the suppressed incidents alone, stopped by its LIMIT",
+  },
+  {
+    route: "GET /incident-groups",
+    statement: "the most recent page of groups",
+    sql: /^select "incident_groups"\."id", .* from "incident_groups" inner join "tokens" on "tokens"\."id" = "incident_groups"\."token_id" order by "incident_groups"\."last_received_at" desc, "incident_groups"\."id" desc limit \?$/,
+    step: "SCAN incident_groups USING INDEX incident_groups_recent_idx",
+    why: "stopped by its LIMIT",
+  },
+  {
+    route: "GET /stats",
+    statement: "incidents by severity",
+    sql: /^select "severity", count\(\*\) from "incidents" group by "incidents"\."severity"$/,
+    step: "SCAN incidents USING COVERING INDEX incidents_severity_idx",
+    why: "an aggregate over every incident, from a covering index",
+  },
+  {
+    route: "GET /stats",
+    statement: "incidents by token",
+    sql: /^SELECT t\.id AS id, t\.type AS type, c\.n AS hits FROM \(SELECT token_id, count\(\*\) AS n FROM incidents GROUP BY token_id\) AS c JOIN tokens AS t ON t\.id = c\.token_id$/,
+    step: "SCAN incidents USING COVERING INDEX incidents_token_idx",
+    why: "an aggregate over every incident, from a covering index",
+  },
+  {
+    route: "GET /stats",
+    statement: "the incidents' total",
+    sql: /^select count\(\*\) from "incidents"$/,
+    step: "SCAN incidents USING COVERING INDEX incidents_source_ip_idx",
+    why: "an aggregate over every incident, from the smallest covering index",
+  },
 ];
 
 /**
  * The steps of `plans` (route `route`'s) that read a growing table whole:
  * with no index at all ("SCAN incidents"), or through a whole index ("SCAN
  * incidents USING [COVERING] INDEX x", no range) unless ALLOWED_WALKS lets
- * that route make that walk. A range of an index is a SEARCH, never
- * listed. A plan names a table by its alias when it has one, so the
+ * that route's statement make that walk. A range of an index is a SEARCH,
+ * never listed. A plan names a table by its alias when it has one, so the
  * statements on these tables are written without one.
  */
 function unindexedScans(route: string, plans: { sql: string; plan: string[] }[]): string[] {
@@ -167,7 +209,7 @@ function unindexedScans(route: string, plans: { sql: string; plan: string[] }[])
     for (const step of plan) {
       const m = /^SCAN (\w+)(?: AS \w+)?(?: USING (?:COVERING )?INDEX \w+)?$/.exec(step);
       if (m?.[1] === undefined || !GROWING.has(m[1])) continue;
-      const allowed = ALLOWED_WALKS.some((w) => w.route === route && w.step === step && (!w.bounded || /\blimit\b/i.test(sql)));
+      const allowed = ALLOWED_WALKS.some((w) => w.route === route && w.step === step && w.sql.test(sql));
       if (!allowed) found.push(`${step} :: ${sql}`);
     }
   }
@@ -292,15 +334,22 @@ describe("statements per request do not grow with the estate", () => {
 // index. GET /stats still counts over every incident (by severity, by
 // token, by source address), but from covering indexes, not the table.
 describe("hot reads use an index on every table that grows with the incidents", () => {
-  it("the check flags a table read whole, and a walk through a whole index that no entry allows", () => {
+  it("the check flags a table read whole, and a walk through a whole index that no entry allows that statement", () => {
     const seenWalk = "SCAN incidents USING INDEX incidents_seen_idx";
-    const page = "SELECT * FROM incidents ORDER BY seen_at DESC LIMIT ?";
+    const page =
+      'select "incidents"."id", "incidents"."seen_at" from "incidents" inner join "tokens" on "incidents"."token_id" = "tokens"."id" left join "suppressions" on "suppressions"."id" = "incidents"."suppressed_by" order by "incidents"."seen_at" desc, "incidents"."id" desc limit ?';
     expect(unindexedScans("GET /incidents", [{ sql: page, plan: ["SCAN incidents"] }])).toHaveLength(1);
     expect(unindexedScans("GET /incidents", [{ sql: page, plan: [seenWalk] }])).toEqual([]);
     // Another route, or the same walk with no LIMIT to stop it, is flagged.
     expect(unindexedScans("GET /incidents?type=dns", [{ sql: page, plan: [seenWalk] }])).toHaveLength(1);
-    expect(unindexedScans("GET /incidents", [{ sql: "SELECT * FROM incidents ORDER BY seen_at DESC", plan: [seenWalk] }])).toHaveLength(1);
+    expect(unindexedScans("GET /incidents", [{ sql: page.replace(/ limit \?$/, ""), plan: [seenWalk] }])).toHaveLength(1);
+    // A LIMIT inside a subquery does not stop the outer walk.
+    expect(unindexedScans("GET /incidents", [{ sql: `select * from (${page}) order by "incidents"."seen_at" desc`, plan: [seenWalk] }])).toHaveLength(1);
     expect(unindexedScans("GET /incidents", [{ sql: page, plan: ["SCAN incidents USING COVERING INDEX incidents_token_idx"] }])).toHaveLength(1);
+    // The walk an entry allows, made by another statement of the same route, is flagged.
+    const severity = "SCAN incidents USING COVERING INDEX incidents_severity_idx";
+    expect(unindexedScans("GET /stats", [{ sql: 'select "severity", count(*) from "incidents" group by "incidents"."severity"', plan: [severity] }])).toEqual([]);
+    expect(unindexedScans("GET /stats", [{ sql: 'select "severity", "token_id" from "incidents" where "acknowledged" = ?', plan: [severity] }])).toHaveLength(1);
     // A range is a SEARCH, and a table that does not grow is not looked at.
     expect(unindexedScans("GET /incidents", [{ sql: page, plan: ["SEARCH incidents USING INDEX incidents_seen_idx (seen_at<?)", "SCAN tokens"] }])).toEqual([]);
   });
